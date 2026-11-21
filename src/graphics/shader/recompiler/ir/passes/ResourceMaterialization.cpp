@@ -1316,7 +1316,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		// its format lacks, so a swizzle that only fills those is the identity (upstream 0a87c6cf8).
 		const auto swizzle = DescriptorImageSwizzle(descriptor);
 		if (image.conversion_format != Prospero::BufferFormat::kInvalid ||
-		    (storage && swizzle != FormatFillSwizzle(format))) {
+		    (storage && (image.indirect_root != ImageResource::NoIndirectImage ||
+		                 swizzle != FormatFillSwizzle(format)))) {
 			image.shader_swizzle = swizzle;
 		}
 		if (storage && GetCodegenOptions().storage_swizzle_canon &&
