@@ -5,6 +5,7 @@
 #include "common/hostInputTrace.h"
 #include "common/logging/log.h"
 #include "common/skipInvalid.h"
+#include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/window/hostInputPulse.h"
 #include "graphics/presentation/window/mouseTouch.h"
@@ -284,7 +285,10 @@ public:
 			      binding.key == SDLK_7 || binding.key == SDLK_8 || binding.key == SDLK_9 ||
 			      binding.key == SDLK_KP_4 || binding.key == SDLK_KP_5 ||
 			      binding.key == SDLK_KP_6 || binding.key == SDLK_KP_7 ||
-			      binding.key == SDLK_KP_8 || binding.key == SDLK_KP_9));
+			      binding.key == SDLK_KP_8 || binding.key == SDLK_KP_9)) ||
+			    (CheatKeys::Enabled() &&
+			     (binding.key == SDLK_0 || binding.key == SDLK_MINUS || binding.key == SDLK_KP_0 ||
+			      binding.key == SDLK_KP_MINUS));
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
 				// The launcher keeps the mapping in settings every KytyPS5 build on the PC shares,

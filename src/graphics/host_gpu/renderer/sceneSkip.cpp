@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 
+#include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 
 #include <chrono>
@@ -217,7 +218,18 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		out[n].kind = static_cast<uint8_t>(l.kind);
 		n++;
 	}
-	return n;
+	return CheatKeys::AppendPanel(out, n, cap); // the local cheat section (empty unless NPS5_CHEAT_KEYS=1 and the binary has the patch points)
+}
+
+void ShowToast(const std::string& line1, const std::string& line2) {
+	if (!KeysEnabled()) return;
+	auto& r = R();
+	{
+		std::lock_guard<std::mutex> t(r.toast_mu);
+		r.toast = Toast {line1, line2};
+	}
+	r.toast_until_ms.store(NowMs() + kToastMs, std::memory_order_release);
+	r.toast_revision.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::string OverlayRow() {

@@ -66,6 +66,14 @@ bool KeysEnabled() noexcept {
 }
 } // namespace Libs::Graphics::SceneSkip
 
+// ... and whether the local cheat keys 0 / minus are reserved (NPS5_CHEAT_KEYS=1); unset here.
+#include "graphics/host_gpu/renderer/cheatKeys.h"
+namespace Libs::Graphics::CheatKeys {
+bool Enabled() noexcept {
+	return false;
+}
+} // namespace Libs::Graphics::CheatKeys
+
 #define SDL_GetGamepadFromID Fake::GetGamepadFromID
 #define SDL_GetGamepadAxis   Fake::GetGamepadAxis
 #define SDL_GetTicks         Fake::GetTicks
