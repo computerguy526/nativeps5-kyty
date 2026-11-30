@@ -883,6 +883,7 @@ int main() {
     TestFloatComparisonDescriptorInputs();
     TestSignedConversionDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestNonInvariantPhiSkipsArmWalk();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestOptimizationPipeline();
