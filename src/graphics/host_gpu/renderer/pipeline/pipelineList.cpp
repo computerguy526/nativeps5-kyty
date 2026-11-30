@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -440,7 +441,40 @@ std::vector<ReplayTwin> MissingMipStatsTwins(std::span<const ReplayRecordView> r
 
 } // namespace PipelineList
 
+uint32_t PipelineJournalStageLimit(const char* text) {
+	if (text == nullptr || *text == '\0') return PipelineJournalStagesDefault;
+	char*      end   = nullptr;
+	const auto value = std::strtoull(text, &end, 10);
+	if (end == text || *end != '\0') return PipelineJournalStagesDefault;
+	if (value < PipelineJournalStagesDefault || value > PipelineJournalStagesMax) return PipelineJournalStagesDefault;
+	return static_cast<uint32_t>(value);
+}
+
+uint32_t PipelineJournalStageLimit() {
+	static const uint32_t limit = PipelineJournalStageLimit(std::getenv("KYTY_PIPELINE_JOURNAL_STAGES"));
+	return limit;
+}
+
+int PipelineJournalPayloadStages(std::span<const uint8_t> bytes) {
+	if (bytes.size() % 4 != 0 || bytes.size() < 12) return -1;
+	uint32_t head[3] = {};
+	std::memcpy(head, bytes.data(), sizeof(head));
+	if (head[0] != PipelineJournalPayloadMagic || head[2] > 128) return -1;
+	const size_t position = 3 + (head[2] + 3) / 4;
+	if (position >= bytes.size() / 4) return -1;
+	uint32_t stages = 0;
+	std::memcpy(&stages, bytes.data() + position * 4, sizeof(stages));
+	return stages > 64 ? -1 : static_cast<int>(stages);
+}
+
 bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out) {
+	return DecodePipelineJournalPayload(bytes, out, PipelineJournalStagesDefault);
+}
+
+bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out, uint32_t max_stages) {
+	if (max_stages < PipelineJournalStagesDefault || max_stages > PipelineJournalStagesMax) {
+		max_stages = PipelineJournalStagesDefault;
+	}
 	if (bytes.size() % 4 != 0 || bytes.size() < 12) return false;
 	std::vector<uint32_t> words(bytes.size() / 4);
 	std::memcpy(words.data(), bytes.data(), bytes.size());
@@ -450,7 +484,7 @@ bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJourna
 	out.level.resize(words[2]);
 	if (words[2] != 0) std::memcpy(out.level.data(), words.data() + 3, words[2]);
 	size_t position = 3 + level_words;
-	if (position >= words.size() || words[position] > 2) return false;
+	if (position >= words.size() || words[position] > max_stages) return false;
 	const auto stages = words[position++];
 	if (position + stages * 4 > words.size()) return false;
 	out.identities.clear();
