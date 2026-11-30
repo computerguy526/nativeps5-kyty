@@ -2155,6 +2155,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.has_address_writes         = program.has_address_writes;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
+	std::unordered_map<const Inst*, Value> forwarded; // The clone of an operation that has none.
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
 		const auto* source = value.TryInstruction();
@@ -2164,7 +2165,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		if (source->GetOpcode() == ValueOpcode::Phi) {
 			const auto invariant = ResolveInvariantPhi(program, value);
 			if (!invariant.IsEmpty() && invariant != value) {
-				return Clone(invariant);
+				return forwarded[source] = Clone(invariant);
 			}
 		}
 		if (const auto found = cloned.find(source); found != cloned.end()) {
