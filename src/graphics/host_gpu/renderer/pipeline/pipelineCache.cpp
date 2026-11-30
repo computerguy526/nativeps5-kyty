@@ -695,6 +695,11 @@ public:
 		std::scoped_lock lock(m_mutex);
 		return m_by_hash.contains(hash);
 	}
+	// Whether a live module is published for this permutation identity (any bindings, no pin).
+	[[nodiscard]] bool HasIdentity(uint64_t identity) const {
+		std::scoped_lock lock(m_mutex);
+		return identity != 0 && m_by_identity.contains(identity);
+	}
 	[[nodiscard]] uint64_t HashOf(vk::ShaderModule module) const {
 		std::scoped_lock lock(m_mutex);
 		const auto       found = m_modules.find(static_cast<VkShaderModule>(module));
@@ -7849,8 +7854,9 @@ std::string BootLevelMarker() {
 // The pipeline journal's record payload: EncodePipelineJournalPayload (pipelineList.h).
 using JournalPayload = PipelineJournalPayload;
 
+// The replay's decoder: records of up to KYTY_PIPELINE_JOURNAL_STAGES stages (pipelineList.h; default 2).
 bool DecodeJournalPayload(std::span<const uint8_t> bytes, JournalPayload& out) {
-	return DecodePipelineJournalPayload(bytes, out);
+	return DecodePipelineJournalPayload(bytes, out, PipelineJournalStageLimit());
 }
 
 } // namespace
@@ -8726,6 +8732,11 @@ struct PipelineCache::JournalReplay {
 			                 skipped_full.load(), first_level, Level(), cache_bytes);
 			if (const auto reasons = NotPublishedSummary(); !reasons.empty())
 				PipelineCacheLog("{}", reasons);
+			if (over_stage_limit != 0) {
+				PipelineCacheLog("Pipeline journal: not replayed: {} records with more than {} stages "
+				                 "(KYTY_PIPELINE_JOURNAL_STAGES)",
+				                 over_stage_limit, PipelineJournalStageLimit());
+			}
 			// v14prep: every record was attempted (the replay was not stopped): the preparation is
 			// complete. Failures and records cut by the cache limit are counted and noted in the
 			// stamp; repeating the replay would not change them, so they do not keep the cache
@@ -9230,6 +9241,7 @@ struct PipelineCache::JournalReplay {
 	    retargets {0}, skipped_full {0};
 	std::atomic<uint64_t> twins_built {0}, twins_absent {0}; // KYTY_PIPELINE_LIST_TWINS
 	uint64_t              twins_queued = 0;
+	uint64_t over_stage_limit = 0; // records with more stages than KYTY_PIPELINE_JOURNAL_STAGES: never replayed
 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
 	const bool            early        = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) != 0;
 	const bool            early_rounds = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) >= 2;
@@ -9397,6 +9409,15 @@ void PipelineCache::InitializePipelineJournal() {
 			for (const auto& record: m_journal->Loaded()) {
 				replay.loaded_keys.insert(record.key);
 				replay.items.push_back({record, UINT32_MAX, {}, false});
+				if (const auto stages = PipelineJournalPayloadStages(record.payload);
+				    stages > static_cast<int>(PipelineJournalStageLimit())) {
+					replay.over_stage_limit++;
+				}
+			}
+			if (replay.over_stage_limit != 0 || PipelineJournalStageLimit() != PipelineJournalStagesDefault) {
+				PipelineCacheLog("Pipeline journal: records of up to {} stages are replayed (KYTY_PIPELINE_JOURNAL_STAGES); "
+				                 "{} loaded records have more and are not",
+				                 PipelineJournalStageLimit(), replay.over_stage_limit);
 			}
 			m_journal->ReleaseLoaded();
 			const auto stats = m_journal->GetStats();

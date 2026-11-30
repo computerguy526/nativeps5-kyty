@@ -919,7 +919,59 @@ void TestKillExitsIdentity() {
 
 } // namespace
 
+// gta-heal-stuck: journal records with more than two stages (a rect-list pipeline with its generated
+// hull and domain stages) decode only under a raised limit; the default decoder is unchanged.
+void TestJournalStageLimit() {
+	const std::vector<uint32_t> words = {0x11u, 0x22u, 0x33u, 2u, 0xaau, 0xbbu}; // 3 snapshot words, a 2 word signature
+	const auto payload = [&](size_t stages, const std::string& level = {}) {
+		std::vector<std::pair<uint64_t, uint64_t>> identities;
+		for (size_t i = 0; i < stages; i++) identities.emplace_back(i == 1 || i == 2 ? 0 : 0x1000u + i, 0x50u + i);
+		return EncodePipelineJournalPayload(level, words, 3, identities);
+	};
+	for (size_t stages = 0; stages <= 6; stages++) {
+		const auto            bytes = payload(stages, stages % 2 != 0 ? "lvl_a" : "");
+		PipelineJournalPayload out;
+		CHECK(PipelineJournalPayloadStages(bytes) == static_cast<int>(stages));
+		CHECK(DecodePipelineJournalPayload(bytes, out) == (stages <= 2)); // the default: as before
+		for (uint32_t limit = 2; limit <= 5; limit++) {
+			PipelineJournalPayload decoded;
+			const bool             ok = DecodePipelineJournalPayload(bytes, decoded, limit);
+			CHECK(ok == (stages <= limit));
+			if (!ok) continue;
+			CHECK(decoded.identities.size() == stages);
+			CHECK(decoded.snapshot_words == 3 && decoded.words == words);
+			CHECK(decoded.level == (stages % 2 != 0 ? "lvl_a" : ""));
+			if (stages == 4) {
+				CHECK(decoded.identities[0].first == 0x1000u && decoded.identities[1].first == 0 &&
+				      decoded.identities[3].first == 0x1003u && decoded.identities[3].second == 0x53u);
+			}
+		}
+		// A limit outside 2..5 is the default, never "anything goes".
+		PipelineJournalPayload wide;
+		CHECK(DecodePipelineJournalPayload(bytes, wide, 0) == (stages <= 2));
+		CHECK(DecodePipelineJournalPayload(bytes, wide, 99) == (stages <= 2));
+	}
+	// The environment word: unset, empty, junk and out-of-range values are the default.
+	CHECK(PipelineJournalStageLimit(nullptr) == 2 && PipelineJournalStageLimit("") == 2);
+	CHECK(PipelineJournalStageLimit("2") == 2 && PipelineJournalStageLimit("4") == 4 && PipelineJournalStageLimit("5") == 5);
+	CHECK(PipelineJournalStageLimit("1") == 2 && PipelineJournalStageLimit("6") == 2 && PipelineJournalStageLimit("0") == 2);
+	CHECK(PipelineJournalStageLimit("4x") == 2 && PipelineJournalStageLimit("-4") == 2 && PipelineJournalStageLimit("all") == 2);
+	// Damaged payloads: no stage count, and no decode at any limit.
+	auto torn = payload(4);
+	torn.resize(torn.size() - 4);
+	PipelineJournalPayload out;
+	CHECK(!DecodePipelineJournalPayload(torn, out, 5));
+	torn.resize(10);
+	CHECK(PipelineJournalPayloadStages(torn) == -1 && !DecodePipelineJournalPayload(torn, out, 5));
+	auto magic = payload(2);
+	magic[0] ^= 0xffu;
+	CHECK(PipelineJournalPayloadStages(magic) == -1 && !DecodePipelineJournalPayload(magic, out, 5));
+	const std::vector<uint8_t> none;
+	CHECK(PipelineJournalPayloadStages(none) == -1);
+}
+
 int main() {
+	TestJournalStageLimit();
 	TestExportAndRoundTrip();
 	TestUpgradeVertexLayout();
 	TestDataFiles();
