@@ -16928,6 +16928,7 @@ int main(int argc, char **argv) {
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();
   TestNewShaderRecompilerIrLookupMissFailsExplicitly();
+  TestNewShaderRecompilerMoveRelDestinationReadsExecOnce();
   TestNewShaderRecompilerInteger64CompareEncodings();
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
