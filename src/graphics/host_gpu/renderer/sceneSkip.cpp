@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 
 #include "graphics/host_gpu/renderer/cheatKeys.h"
+#include "graphics/host_gpu/renderer/physLiveKey.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 
 #include <chrono>
@@ -14,6 +15,9 @@
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
+#include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 namespace Libs::Graphics::SceneSkip {
@@ -121,6 +125,89 @@ bool KeysEnabled() noexcept {
 	return on;
 }
 
+// ---- live physics mode key (physLiveKey.h) ----
+namespace {
+
+long ProcessId() {
+#if defined(__APPLE__) || defined(__linux__)
+	return static_cast<long>(getpid());
+#else
+	return static_cast<long>(_getpid());
+#endif
+}
+
+struct PhysRuntime {
+	std::mutex           mu;
+	PhysLive::Controller ctl;
+	std::string          path;
+};
+
+void WritePhysState(const PhysRuntime& p) {
+	const auto tmp = p.path + ".tmp";
+	{
+		std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+		if (!out) {
+			std::fprintf(stderr, "[physkey] W state file %s not writable\n", tmp.c_str());
+			return;
+		}
+		out << PhysLive::StateText(p.ctl.Seq(), p.ctl.Current(), ProcessId());
+	}
+	std::rename(tmp.c_str(), p.path.c_str());
+}
+
+PhysRuntime& P() {
+	static PhysRuntime* rt = [] {
+		auto* p = new PhysRuntime;
+		p->ctl.Init(PhysLive::StartMode(
+		    std::getenv("NPS5_PHYS_SUBSTEP_WORLD_CLAMP"), std::getenv("NPS5_PHYS_DTCLAMP_OBJ"),
+		    std::getenv("NPS5_PHYS_SUBSTEP"), std::getenv("NPS5_PHYS_SUBSTEP_WORLD")));
+		p->path = PhysLive::StatePath(std::getenv("NPS5_PHYS_LIVE_FILE"), std::getenv("TMPDIR"),
+		                              ProcessId());
+		WritePhysState(*p); // seq 0: the launch state (the runtime never switches on seq 0)
+		std::fprintf(stderr, "[physkey] key 0 on: start mode %s, state file %s\n",
+		             PhysLive::ModeName(p->ctl.Current()), p->path.c_str());
+		return p;
+	}();
+	return *rt;
+}
+
+} // namespace
+
+bool PhysKeyEnabled() noexcept {
+	static const bool on = PhysLive::EnvIsOne(std::getenv("NPS5_PHYS_LIVE_KEY"));
+	return on;
+}
+
+bool HandlePhysKey(bool shift, bool pressed) {
+	if (!PhysKeyEnabled()) return false;
+	if (!pressed) return true; // up / repeat of key 0 never reach the game either
+	auto&       p = P();
+	std::string h, l2;
+	{
+		std::lock_guard<std::mutex> lock(p.mu);
+		if (!shift) {
+			p.ctl.Cycle();
+			WritePhysState(p);
+			std::fprintf(stderr, "%s\n", p.ctl.LogLine(p.path).c_str());
+		}
+		h  = p.ctl.Headline();
+		l2 = p.ctl.Line2();
+	}
+	auto& r = R();
+	{
+		std::lock_guard<std::mutex> t(r.toast_mu);
+		r.toast = Toast {h, l2};
+	}
+	{
+		PanelClock pc {r.panel_until_ms.load(std::memory_order_acquire)};
+		pc.Extend(NowMs());
+		r.panel_until_ms.store(pc.until_ms, std::memory_order_release);
+	}
+	r.toast_until_ms.store(NowMs() + kToastMs, std::memory_order_release);
+	r.toast_revision.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 bool HandleKey(Key key, bool shift, bool pressed) {
 	if (!KeysEnabled()) return false;
 	auto&                       r = R();
@@ -171,17 +258,17 @@ void OnCpFlip() {
 }
 
 bool ToastWanted() noexcept {
-	if (!KeysEnabled()) return false;
+	if (!KeysEnabled() && !PhysKeyEnabled()) return false;
 	return NowMs() < R().toast_until_ms.load(std::memory_order_acquire);
 }
 
 uint32_t ToastRevision() noexcept {
-	if (!KeysEnabled()) return 0;
+	if (!KeysEnabled() && !PhysKeyEnabled()) return 0;
 	return R().toast_revision.load(std::memory_order_relaxed);
 }
 
 bool ToastView(char* line1, size_t cap1, char* line2, size_t cap2, float& alpha) {
-	if (!KeysEnabled()) return false;
+	if (!KeysEnabled() && !PhysKeyEnabled()) return false;
 	auto&      r     = R();
 	const auto now   = NowMs();
 	const auto until = r.toast_until_ms.load(std::memory_order_acquire);
@@ -211,6 +298,11 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 	{
 		std::lock_guard<std::mutex> lock(r.mu);
 		lines = r.ctl.MakePanel(r.table, r.scene);
+	}
+	if (PhysKeyEnabled()) {
+		auto&                       p = P();
+		std::lock_guard<std::mutex> lock(p.mu);
+		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});
 	}
 	size_t n = 0;
 	for (const auto& l: lines) {

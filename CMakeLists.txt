@@ -755,6 +755,9 @@ target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # LOCAL cheat keys (renderer/cheatKeys.h, header only core), no GPU.
 add_executable(cheat_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CheatKeysTests.cpp")
 target_include_directories(cheat_keys_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 playtest: the live physics mode key 0 (renderer/physLiveKey.h, header only), no GPU.
+add_executable(phys_live_key_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PhysLiveKeyTests.cpp")
+target_include_directories(phys_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # indirectfix: SET_BASE persistence + skip-not-exit verdicts (command_processor/indirectBase.h, header only), no GPU.
 add_executable(indirect_base_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectBaseTests.cpp")

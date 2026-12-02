@@ -1,0 +1,85 @@
+// nps5 playtest: unit tests of the live physics mode key
+// (renderer/physLiveKey.h, header only). Standalone:
+//   clang++ -std=c++20 -O2 -Isrc tests/PhysLiveKeyTests.cpp -o
+//   /tmp/phys_live_key_tests && /tmp/phys_live_key_tests
+// CMake target: phys_live_key_tests. SYNTHETIC data only.
+#include "graphics/host_gpu/renderer/physLiveKey.h"
+
+#include <cstdio>
+#include <string>
+
+using namespace Libs::Graphics::PhysLive;
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(c)                                                               \
+  do {                                                                         \
+    g_checks++;                                                                \
+    if (!(c)) {                                                                \
+      g_failed++;                                                              \
+      std::printf("FAILED %s:%d %s\n", __FILE__, __LINE__, #c);                \
+    }                                                                          \
+  } while (0)
+
+int main() {
+  // cycle order clamp > split > clamp-noobj > off > clamp
+  CHECK(Next(Mode::Clamp) == Mode::Split);
+  CHECK(Next(Mode::Split) == Mode::ClampNoObj);
+  CHECK(Next(Mode::ClampNoObj) == Mode::Off);
+  CHECK(Next(Mode::Off) == Mode::Clamp);
+  CHECK(std::string(ModeName(Mode::ClampNoObj)) == "clamp-noobj");
+
+  // start mode from the launch switches
+  CHECK(StartMode("1", "all", nullptr, nullptr) ==
+        Mode::Clamp); // the 01.019 profile
+  CHECK(StartMode("1", nullptr, nullptr, nullptr) == Mode::ClampNoObj);
+  CHECK(StartMode("1", "", nullptr, nullptr) == Mode::ClampNoObj);
+  CHECK(StartMode(nullptr, "all", nullptr, nullptr) ==
+        Mode::Split); // runtime default: split
+  CHECK(StartMode("0", "all", nullptr, nullptr) == Mode::Split);
+  CHECK(StartMode("1", "all", "0", nullptr) == Mode::Off);
+  CHECK(StartMode("1", "all", nullptr, "0") == Mode::Off);
+  CHECK(StartMode("1", "all", "1", "1") == Mode::Clamp);
+
+  // state file text (what the runtime's nps5_pl_parse reads)
+  CHECK(StateText(3, Mode::Split, 1234) == "seq=3\nmode=split\npid=1234\n");
+  CHECK(StateText(0, Mode::Clamp, 7) == "seq=0\nmode=clamp\npid=7\n");
+
+  // path: explicit file wins; default in TMPDIR (with or without a trailing
+  // slash) or /tmp
+  CHECK(StatePath("/x/s", "/t", 5) == "/x/s");
+  CHECK(StatePath("", "/t/", 5) == "/t/nps5_physlive_5");
+  CHECK(StatePath(nullptr, "/t", 5) == "/t/nps5_physlive_5");
+  CHECK(StatePath(nullptr, nullptr, 5) == "/tmp/nps5_physlive_5");
+  CHECK(StatePath(nullptr, "", 5) == "/tmp/nps5_physlive_5");
+
+  // key: only 0; shift = show
+  CHECK(ActionFor(false, false) == KeyAction::None);
+  CHECK(ActionFor(false, true) == KeyAction::None);
+  CHECK(ActionFor(true, false) == KeyAction::Cycle);
+  CHECK(ActionFor(true, true) == KeyAction::Show);
+
+  // the switch
+  CHECK(EnvIsOne("1") && !EnvIsOne("0") && !EnvIsOne("11") && !EnvIsOne("") &&
+        !EnvIsOne(nullptr));
+
+  // controller: seq increases per press, four presses come back to the start
+  Controller c;
+  c.Init(Mode::Clamp);
+  CHECK(c.Seq() == 0 && c.Current() == Mode::Clamp);
+  CHECK(c.Cycle() == Mode::Split && c.Seq() == 1);
+  CHECK(c.Headline() == "Physics: split");
+  CHECK(c.PanelLine().find("0  physics") == 0 &&
+        c.PanelLine().find("split") != std::string::npos);
+  CHECK(c.LogLine("/t/f") ==
+        "[physkey] key 0: seq 1 -> split (state file /t/f)");
+  c.Cycle();
+  c.Cycle();
+  CHECK(c.Current() == Mode::Off && c.Line2() == "stock dt");
+  CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 4);
+  c.Init(Mode::Off);
+  CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 1);
+
+  std::printf("phys_live_key_tests: %d checks, %d failed\n", g_checks,
+              g_failed);
+  return g_failed == 0 ? 0 : 1;
+}

@@ -1,0 +1,126 @@
+#pragma once
+
+// nps5 playtest: the live physics mode key (NPS5_PHYS_LIVE_KEY=1, default off: nothing is read,
+// nothing is written, key 0 reaches the game as before).
+//
+// Key 0 (number row or numpad) cycles the physics dt handling of the recompiled title's [physsub]
+// runtime, so one session can compare flicker:
+//   clamp -> split -> clamp-noobj -> off -> clamp
+//     clamp        world step clamped to 1/25 s + the object dt clamps
+//     split        world step substepped (<= 4 x 1/25 s) + attach once + the object dt clamps
+//     clamp-noobj  world step clamped, object dt clamps off
+//     off          stock dt (wrapped physics steps run unchanged)
+// Shift+0 shows the current mode again. Each press writes the state file atomically (write
+// <file>.tmp, rename): "seq=<n>\nmode=<name>\npid=<pid>\n". The runtime (same process) checks it at
+// a frame boundary and logs "[physsub] live mode -> <name> (key ...)".
+//   NPS5_PHYS_LIVE_FILE=<path>  the state file (default ${TMPDIR:-/tmp}/nps5_physlive_<pid>; the
+//                               runtime computes the same default)
+// The start mode shown before any press is derived from the launch switches
+// (NPS5_PHYS_SUBSTEP_WORLD_CLAMP / NPS5_PHYS_DTCLAMP_OBJ / NPS5_PHYS_SUBSTEP(_WORLD)).
+//
+// This header is pure (no emulator, no SDL, no files) so tests/PhysLiveKeyTests.cpp is a plain
+// executable. The runtime half (environment, file, toast, help panel line) is in sceneSkip.cpp.
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace Libs::Graphics::PhysLive {
+
+enum class Mode : uint8_t { Clamp = 0, Split = 1, ClampNoObj = 2, Off = 3 };
+inline constexpr int kModeCount = 4;
+
+inline constexpr const char* ModeName(Mode m) noexcept {
+	switch (m) {
+		case Mode::Clamp: return "clamp";
+		case Mode::Split: return "split";
+		case Mode::ClampNoObj: return "clamp-noobj";
+		case Mode::Off: return "off";
+	}
+	return "clamp";
+}
+
+inline constexpr const char* ModeWhat(Mode m) noexcept {
+	switch (m) {
+		case Mode::Clamp: return "world clamp 1/25 + object clamps";
+		case Mode::Split: return "world substeps + attach once + object clamps";
+		case Mode::ClampNoObj: return "world clamp 1/25, object clamps off";
+		case Mode::Off: return "stock dt";
+	}
+	return "";
+}
+
+inline constexpr Mode Next(Mode m) noexcept {
+	return static_cast<Mode>((static_cast<int>(m) + 1) % kModeCount);
+}
+
+// "1" exactly = on (the switch convention of the other nps5 keys).
+inline bool EnvIsOne(const char* v) noexcept {
+	return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// The mode the launch switches give (shown before the first press; the first press goes to the
+// next one). NULL = not set. The runtime defaults: NPS5_PHYS_SUBSTEP=1, _WORLD=1, WORLD_CLAMP=0.
+inline Mode StartMode(const char* world_clamp, const char* dtclamp_obj, const char* substep,
+                      const char* world) noexcept {
+	const bool off_all   = substep != nullptr && substep[0] == '0' && substep[1] == '\0';
+	const bool off_world = world != nullptr && world[0] == '0' && world[1] == '\0';
+	if (off_all || off_world) return Mode::Off;
+	const bool obj = dtclamp_obj != nullptr && dtclamp_obj[0] != '\0';
+	if (EnvIsOne(world_clamp)) return obj ? Mode::Clamp : Mode::ClampNoObj;
+	return Mode::Split;
+}
+
+// The state file text the runtime parses.
+inline std::string StateText(uint32_t seq, Mode m, long pid) {
+	return "seq=" + std::to_string(seq) + "\nmode=" + ModeName(m) + "\npid=" + std::to_string(pid) +
+	       "\n";
+}
+
+// NPS5_PHYS_LIVE_FILE when set, else <tmpdir or /tmp>/nps5_physlive_<pid>.
+inline std::string StatePath(const char* file, const char* tmpdir, long pid) {
+	if (file != nullptr && file[0] != '\0') return file;
+	std::string d = tmpdir != nullptr && tmpdir[0] != '\0' ? tmpdir : "/tmp";
+	if (d.back() != '/') d += '/';
+	return d + "nps5_physlive_" + std::to_string(pid);
+}
+
+// The key: physical 0 on the number row or the numpad.
+enum class KeyAction : uint8_t { None, Cycle, Show };
+inline constexpr KeyAction ActionFor(bool is_zero_key, bool shift) noexcept {
+	return !is_zero_key ? KeyAction::None : shift ? KeyAction::Show : KeyAction::Cycle;
+}
+
+// The state machine: the current mode and the press counter. Not thread safe (the caller locks).
+class Controller {
+public:
+	void                   Init(Mode start) { m_mode = start, m_seq = 0; }
+	[[nodiscard]] Mode     Current() const { return m_mode; }
+	[[nodiscard]] uint32_t Seq() const { return m_seq; }
+	// Cycle: next mode, seq + 1. -> the new mode.
+	Mode Cycle() {
+		m_mode = Next(m_mode);
+		m_seq++;
+		return m_mode;
+	}
+	[[nodiscard]] std::string Headline() const {
+		return std::string("Physics: ") + ModeName(m_mode);
+	}
+	[[nodiscard]] std::string Line2() const { return ModeWhat(m_mode); }
+	// The help panel (key 4) line.
+	[[nodiscard]] std::string PanelLine() const {
+		return std::string("0  physics    ") + ModeName(m_mode) + "   (" + ModeWhat(m_mode) +
+		       ")  0 cycles";
+	}
+	// "[physkey] key 0: seq 3 -> clamp-noobj (state file ...)"
+	[[nodiscard]] std::string LogLine(std::string_view path) const {
+		return "[physkey] key 0: seq " + std::to_string(m_seq) + " -> " + ModeName(m_mode) +
+		       " (state file " + std::string(path) + ")";
+	}
+
+private:
+	Mode     m_mode = Mode::Clamp;
+	uint32_t m_seq  = 0;
+};
+
+} // namespace Libs::Graphics::PhysLive

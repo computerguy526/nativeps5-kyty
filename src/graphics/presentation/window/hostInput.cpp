@@ -288,7 +288,8 @@ public:
 			      binding.key == SDLK_KP_8 || binding.key == SDLK_KP_9)) ||
 			    (CheatKeys::Enabled() &&
 			     (binding.key == SDLK_0 || binding.key == SDLK_MINUS || binding.key == SDLK_KP_0 ||
-			      binding.key == SDLK_KP_MINUS));
+			      binding.key == SDLK_KP_MINUS)) ||
+			    (SceneSkip::PhysKeyEnabled() && (binding.key == SDLK_0 || binding.key == SDLK_KP_0));
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
 				// The launcher keeps the mapping in settings every KytyPS5 build on the PC shares,
