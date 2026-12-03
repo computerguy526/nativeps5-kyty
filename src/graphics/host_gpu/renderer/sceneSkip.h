@@ -51,13 +51,13 @@ enum Cat : uint8_t { Flowers = 0, Grass = 1, Moss = 2, Other = 3 };
 inline constexpr size_t      kCatCount     = 4;
 inline constexpr const char* kCatNames[]   = {"flowers", "grass", "moss", "other"};
 inline constexpr char        kCatLetters[] = {'F', 'G', 'M', 'O'};
-inline constexpr size_t      kMaxPairs = 64; // per scene (the shape of the diagnostic DrawSkipSet)
+inline constexpr size_t      kMaxPairs = 128; // per scene; the draw path scans only the ACTIVE rows (all their categories off)
 inline constexpr size_t      kMaxPresets  = 8;
 inline constexpr uint64_t    kToastMs     = 4000;
 inline constexpr uint64_t    kToastFadeMs = 500;
 inline constexpr uint64_t    kPanelMs     = 15000; // the 4 panel hides itself after this long
 inline constexpr uint64_t    kPanelFadeMs = 500;
-inline constexpr size_t      kMaxLevels   = 64;
+inline constexpr size_t      kMaxLevels   = 128; // `level` lines (4 help panel); ASTRO 01.019 has 98 levels with rows
 inline constexpr uint8_t     kHowInstant  = 1;
 inline constexpr uint8_t     kHowEntry    = 2;
 

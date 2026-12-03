@@ -68,16 +68,21 @@ static void TestParse() {
 
 static void TestLimits() {
 	std::string text;
-	for (int i = 0; i < 70; i++) {
+	for (size_t i = 0; i < kMaxPairs + 6; i++) {
 		char line[96];
-		std::snprintf(line, sizeof(line), "skip\tbig\tgrass\t%x\t-\n", 0x100 + i);
+		std::snprintf(line, sizeof(line), "skip\tbig\tgrass\t%zx\t-\n", 0x100 + i);
 		text += line;
 	}
 	text += "skip\tother_scene\tgrass\t5\t-\n";
 	const auto t = ParseTable(text);
-	CHECK(t.skips.size() == kMaxPairs + 1); // 64 of "big" and the one of the other scene
+	CHECK(t.skips.size() == kMaxPairs + 1); // kMaxPairs of "big" and the one of the other scene
 	CHECK(t.dropped == 6);
 	CHECK(SelectActive(t, "big", M(100, 0, 100, 100)).size() == kMaxPairs);
+	// level lines: every level of a 98-level title fits; lines over kMaxLevels are bad lines (help panel only)
+	std::string lv;
+	for (size_t i = 0; i < kMaxLevels + 3; i++) lv += "level\tlv" + std::to_string(i) + "\tgrass=entry\n";
+	const auto tl = ParseTable(lv);
+	CHECK(kMaxLevels >= 98 && tl.levels.size() == kMaxLevels && tl.bad_lines == 3);
 	// presets over the limit
 	std::string p;
 	for (int i = 0; i < 12; i++) p += "preset\tp" + std::to_string(i) + "\tflowers=0\n";
@@ -125,9 +130,9 @@ static void TestActiveSet() {
 	CHECK(s.Count() == 0 && !s.Contains(0xa1, 0xb1, true));
 	// the limit
 	std::vector<SkipRow> many;
-	for (uint64_t i = 1; i <= 100; i++) many.push_back({"x", 1, i, 0, false});
+	for (uint64_t i = 1; i <= kMaxPairs + 36; i++) many.push_back({"x", 1, i, 0, false});
 	s.Publish(many);
-	CHECK(s.Count() == kMaxPairs && s.Contains(64, 0, false) && !s.Contains(65, 0, false));
+	CHECK(s.Count() == kMaxPairs && s.Contains(kMaxPairs, 0, false) && !s.Contains(kMaxPairs + 1, 0, false));
 	// the global one starts empty (nothing is active unless the runtime publishes)
 	CHECK(!Active() && !Skips(1, 1, true));
 }
