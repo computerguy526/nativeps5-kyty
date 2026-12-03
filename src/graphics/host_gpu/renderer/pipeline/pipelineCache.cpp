@@ -49,6 +49,7 @@
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
 #include "graphics/host_gpu/renderer/pipeline/levelSchedule.h"
 #include "graphics/host_gpu/renderer/pipeline/levelTier.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCacheMappedFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h"
@@ -10661,10 +10662,30 @@ void PipelineCache::InitializeDriverCache() {
 		m_cache_stamp_path.replace_extension(".cacheprep");
 		m_cache_had_file = cache_exists;
 	}
-	if (cache_exists) {
+	// nps5 shmem16: KYTY_DRIVER_CACHE_PERSIST_MAP=1 (default off; driverCachePersistMap.h): map the
+	// file read-only for the life of the process instead of reading it into the heap, and tell
+	// KosmicKrisp (KK_PIPELINE_CACHE_BORROW) that it may keep pointers into it.
+	static DriverCachePersistMap::Image persist_image; // never unmapped
+	bool persist_mapped = false;
+	if (cache_exists && EnvU64("KYTY_DRIVER_CACHE_PERSIST_MAP", 0) != 0 && persist_image.map == nullptr) {
+		std::string reason;
+		if (DriverCachePersistMap::MapAndValidate(path.c_str(), signature, DriverCacheFileCap(),
+		                                          &persist_image, &reason)) {
+			persist_mapped = true;
+			const auto borrow = DriverCachePersistMap::BorrowText(persist_image.payload,
+			                                                      persist_image.payload_size);
+			::setenv("KK_PIPELINE_CACHE_BORROW", borrow.c_str(), 1);
+			PipelineCacheLog("Vulkan pipeline cache: persist map {} ({} bytes payload, borrow {})",
+			                 path, persist_image.payload_size, borrow);
+		} else {
+			PipelineCacheLog("Vulkan pipeline cache: persist map refused for {} ({}); reading it",
+			                 path, reason);
+		}
+	}
+	if (cache_exists && !persist_mapped) {
 		ReadDriverCacheFile(m_driver_cache_path, signature, initial_data, true);
 	}
-	if (initial_data.empty()) {
+	if (initial_data.empty() && !persist_mapped) {
 		// A save writes "<file>.tmp" and then renames it over the file. Earlier builds deleted the
 		// file before that rename, so a run killed in between left only the complete temporary
 		// file. Its payload hash rejects a partially written one.
@@ -10681,10 +10702,15 @@ void PipelineCache::InitializeDriverCache() {
 	Common::RamStats::Range("driver cache load temporary", initial_data.data(), initial_data.capacity());
 	create.initialDataSize = initial_data.size();
 	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+	if (persist_mapped) {
+		create.initialDataSize = persist_image.payload_size;
+		create.pInitialData    = persist_image.payload;
+	}
 	auto result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+	if (result != vk::Result::eSuccess && (!initial_data.empty() || persist_mapped)) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
+		persist_mapped = false; // the mapping stays (KK may hold nothing from it); no data is used
 		initial_data.clear();
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
@@ -10695,8 +10721,11 @@ void PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return;
 	}
-	m_driver_cache_loaded = !initial_data.empty();
-	if (!initial_data.empty()) {
+	m_driver_cache_loaded = !initial_data.empty() || persist_mapped;
+	if (persist_mapped) {
+		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {} (persist map)",
+		                 static_cast<double>(persist_image.payload_size) / 1'000'000.0, path);
+	} else if (!initial_data.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
 	} else {

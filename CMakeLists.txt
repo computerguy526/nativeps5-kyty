@@ -886,6 +886,11 @@ add_executable(resident_trim_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(resident_trim_tests PRIVATE ${inc_headers})
 
+# nps5 shmem16: KYTY_DRIVER_CACHE_PERSIST_MAP read-only driver cache mapping (driverCachePersistMap.h), no GPU.
+add_executable(driver_cache_persist_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DriverCachePersistMapTests.cpp")
+target_include_directories(driver_cache_persist_map_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_link_libraries(driver_cache_persist_map_tests xxhash)
+
 # nps5 mipclamp: clamp T# mip levels to the extent (mipClamp.h), no GPU.
 add_executable(mip_clamp_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MipClampTests.cpp"
