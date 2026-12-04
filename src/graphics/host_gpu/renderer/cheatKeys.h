@@ -1,12 +1,17 @@
-// LOCAL cheat keys (never in a release or public repo, same policy as KK_BLAME): in-game on/off of the translated title's run-time
-// patch points "cheat_jump" (infinite jumps) and "cheat_godmode" (invincibility) through the recompiler's nps5_patches_live_set.
+// LOCAL cheat keys (never in a release or public repo, same policy as KK_BLAME): in-game on/off of
+// the translated title's run-time patch points "cheat_jump" (infinite jumps) and "cheat_godmode"
+// (invincibility) through the recompiler's nps5_patches_live_set.
 //
-//   NPS5_CHEAT_KEYS=1   (with KYTY_SCENE_KEYS=1, which hosts the help panel and the toast): 0 = infinite jumps on/off, - = invincible on/off
-//                       (physical number-row 0 / minus, numpad 0 / minus too: 1-9 are taken by the keyboard-pad cycles and the scenery keys).
-//                       Shown in the help panel (4) as the "Cheats (local build)" section, and only when the running binary has the patch
-//                       points (nps5_patches_* symbols and both keys found). Default off: the keys then reach the game as before.
+//   NPS5_CHEAT_KEYS=1   (with KYTY_SCENE_KEYS=1, which hosts the help panel and the toast): 0 =
+//   infinite jumps on/off, - = invincible on/off
+//                       (physical number-row 0 / minus, numpad 0 / minus too: 1-9 are taken by the
+//                       keyboard-pad cycles and the scenery keys). Shown in the help panel (4) as
+//                       the "Cheats (local build)" section, and only when the running binary has
+//                       the patch points (nps5_patches_* symbols and both keys found). Default off:
+//                       the keys then reach the game as before.
 //
-// This header is pure (no emulator, no dlsym, no SDL) so tests/CheatKeysTests.cpp is a plain executable. The runtime half is cheatKeys.cpp.
+// This header is pure (no emulator, no dlsym, no SDL) so tests/CheatKeysTests.cpp is a plain
+// executable. The runtime half is cheatKeys.cpp.
 #pragma once
 
 #include "graphics/host_gpu/renderer/sceneSkip.h"
@@ -23,7 +28,8 @@ namespace Libs::Graphics::CheatKeys {
 
 enum class Key : uint8_t { None, Jump, God };
 
-// digit = physical number row / numpad digit (0..9) or -1; minus = the minus key (number row or numpad).
+// digit = physical number row / numpad digit (0..9) or -1; minus = the minus key (number row or
+// numpad).
 inline constexpr Key KeyFromInput(int digit, bool minus) noexcept {
 	if (minus) return Key::God;
 	return digit == 0 ? Key::Jump : Key::None;
@@ -31,9 +37,9 @@ inline constexpr Key KeyFromInput(int digit, bool minus) noexcept {
 
 struct Entry {
 	Key         key;
-	const char* patch;   // the profile's patch key
-	const char* keycap;  // text on the panel
-	const char* label;   // "Infinite jumps"
+	const char* patch;      // the profile's patch key
+	const char* keycap;     // text on the panel
+	const char* label;      // "Infinite jumps"
 	int         index = -1; // nps5 patch index, -1 = this binary does not have it
 	bool        on    = false;
 };
@@ -42,11 +48,13 @@ inline constexpr size_t kEntryCount = 2;
 
 class Controller {
 public:
-	// `find(patch key)` -> index of the patch in the binary or -1; `get(index)` -> its current value.
-	// Enabled only when the gate is on AND every cheat patch was found (a binary without them hides the section and ignores the keys).
-	void Init(bool gate, const std::function<int(const char*)>& find, const std::function<int(int)>& get) {
-		m_e[0] = {Key::Jump, "cheat_jump", "0", "Infinite jumps"};
-		m_e[1] = {Key::God, "cheat_godmode", "-", "Invincible"};
+	// `find(patch key)` -> index of the patch in the binary or -1; `get(index)` -> its current
+	// value. Enabled only when the gate is on AND every cheat patch was found (a binary without
+	// them hides the section and ignores the keys).
+	void Init(bool gate, const std::function<int(const char*)>& find,
+	          const std::function<int(int)>& get) {
+		m_e[0]   = {Key::Jump, "cheat_jump", "0", "Infinite jumps"};
+		m_e[1]   = {Key::God, "cheat_godmode", "-", "Invincible"};
 		bool all = gate;
 		for (auto& e: m_e) {
 			e.index = gate ? find(e.patch) : -1;
@@ -55,7 +63,7 @@ public:
 		}
 		m_enabled = all;
 	}
-	[[nodiscard]] bool Enabled() const { return m_enabled; }
+	[[nodiscard]] bool         Enabled() const { return m_enabled; }
 	[[nodiscard]] const Entry& At(size_t i) const { return m_e[i]; }
 
 	struct Result {
@@ -94,7 +102,8 @@ public:
 		out.push_back({"Cheats (local build)", SceneSkip::PanelKind::Heading});
 		for (const auto& e: m_e) {
 			std::string line = std::string(e.keycap) + "  " + e.label;
-			while (line.size() < 22) line += ' ';
+			while (line.size() < 22)
+				line += ' ';
 			line += e.on ? "ON" : "OFF";
 			out.push_back({line, e.on ? SceneSkip::PanelKind::On : SceneSkip::PanelKind::Off});
 		}
@@ -106,10 +115,12 @@ private:
 	bool  m_enabled = false;
 };
 
-// Scripted cheat-key presses for automated checks (NPS5_CHEAT_KEYS_SCRIPT, default off; needs NPS5_CHEAT_KEYS=1 and
-// KYTY_SCENE_KEYS=1): "<seconds>:<key>[,...]", key 0 (or J) = infinite jumps, - (or G) = invincible, e.g. "40:0,40:-,90:0"
-// (seconds after the scenery runtime started = the first presented frame; decimals ok). Entries sorted by time, at most 64,
-// bad entries counted. A press the setter refuses (patches not resolved yet) is retried by the runtime every 1 s (10 times).
+// Scripted cheat-key presses for automated checks (NPS5_CHEAT_KEYS_SCRIPT, default off; needs
+// NPS5_CHEAT_KEYS=1 and KYTY_SCENE_KEYS=1): "<seconds>:<key>[,...]", key 0 (or J) = infinite jumps,
+// - (or G) = invincible, e.g. "40:0,40:-,90:0" (seconds after the scenery runtime started = the
+// first presented frame; decimals ok). Entries sorted by time, at most 64, bad entries counted. A
+// press the setter refuses (patches not resolved yet) is retried by the runtime every 1 s (10
+// times).
 struct ScriptKey {
 	uint64_t at_ms = 0;
 	Key      key   = Key::None;
@@ -123,7 +134,7 @@ inline KeyScript ParseKeyScript(std::string_view text) {
 	while (!text.empty()) {
 		const size_t     comma = text.find(',');
 		std::string_view item  = text.substr(0, comma);
-		text                   = comma == std::string_view::npos ? std::string_view {} : text.substr(comma + 1);
+		text = comma == std::string_view::npos ? std::string_view {} : text.substr(comma + 1);
 		while (!item.empty() && item.front() == ' ')
 			item.remove_prefix(1);
 		while (!item.empty() && item.back() == ' ')
@@ -144,11 +155,13 @@ inline KeyScript ParseKeyScript(std::string_view text) {
 			else if (c < '0' || c > '9')
 				ok = false;
 		}
-		ok          = ok && dots <= 1;
-		Key k       = Key::None;
+		ok    = ok && dots <= 1;
+		Key k = Key::None;
 		if (what.size() == 1) {
 			const char c = what[0];
-			k            = (c == '0' || c == 'J' || c == 'j') ? Key::Jump : (c == '-' || c == 'G' || c == 'g') ? Key::God : Key::None;
+			k            = (c == '0' || c == 'J' || c == 'j')   ? Key::Jump
+			               : (c == '-' || c == 'G' || c == 'g') ? Key::God
+			                                                    : Key::None;
 		}
 		if (!ok || k == Key::None) {
 			out.bad++;
@@ -165,9 +178,10 @@ inline KeyScript ParseKeyScript(std::string_view text) {
 }
 
 // ---- runtime half (cheatKeys.cpp) ----
-[[nodiscard]] bool Enabled() noexcept; // gate + patch points found (decided once)
+[[nodiscard]] bool Enabled() noexcept;               // gate + patch points found (decided once)
 bool               HandleKey(Key key, bool pressed); // true = consumed
-size_t             AppendPanel(SceneSkip::PanelText* out, size_t used, size_t cap); // after the scenery lines; returns the new count
-void               StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (called once when the scenery runtime starts)
+size_t             AppendPanel(SceneSkip::PanelText* out, size_t used,
+                               size_t cap); // after the scenery lines; returns the new count
+void StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (called once when the scenery runtime starts)
 
 } // namespace Libs::Graphics::CheatKeys

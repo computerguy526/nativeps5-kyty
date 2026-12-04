@@ -219,7 +219,9 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		out[n].kind = static_cast<uint8_t>(l.kind);
 		n++;
 	}
-	return CheatKeys::AppendPanel(out, n, cap); // the local cheat section (empty unless NPS5_CHEAT_KEYS=1 and the binary has the patch points)
+	return CheatKeys::AppendPanel(out, n,
+	                              cap); // the local cheat section (empty unless NPS5_CHEAT_KEYS=1
+	                                    // and the binary has the patch points)
 }
 
 void ShowToast(const std::string& line1, const std::string& line2) {

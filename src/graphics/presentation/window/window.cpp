@@ -13,9 +13,9 @@
 #include "common/timer.h"
 #include "graphics/compileProgress.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
-#include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/autoCap.h"
@@ -603,10 +603,12 @@ void WindowContext::ProcessEvent(double time_s) {
 			} else if (sc == SDL_SCANCODE_0 || sc == SDL_SCANCODE_KP_0) {
 				digit = 0;
 			}
-			// Local cheat keys (NPS5_CHEAT_KEYS=1 and a binary with the patch points; 0 and minus, number row or numpad): never in a release.
-			if (CheatKeys::HandleKey(CheatKeys::KeyFromInput(digit,
-			                                                   sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS),
-			                         pressed)) {
+			// Local cheat keys (NPS5_CHEAT_KEYS=1 and a binary with the patch points; 0 and minus,
+			// number row or numpad): never in a release.
+			if (CheatKeys::HandleKey(
+			        CheatKeys::KeyFromInput(digit, sc == SDL_SCANCODE_MINUS ||
+			                                           sc == SDL_SCANCODE_KP_MINUS),
+			        pressed)) {
 				return;
 			}
 			const Key sk = SceneSkip::KeyFromDigit(digit);
