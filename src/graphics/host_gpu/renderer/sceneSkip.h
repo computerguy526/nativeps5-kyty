@@ -54,13 +54,15 @@ enum Cat : uint8_t { Flowers = 0, Grass = 1, Moss = 2, Other = 3 };
 inline constexpr size_t      kCatCount     = 4;
 inline constexpr const char* kCatNames[]   = {"flowers", "grass", "moss", "other"};
 inline constexpr char        kCatLetters[] = {'F', 'G', 'M', 'O'};
-inline constexpr size_t      kMaxPairs = 128; // per scene; the draw path scans only the ACTIVE rows (all their categories off)
+inline constexpr size_t      kMaxPairs =
+    128; // per scene; the draw path scans only the ACTIVE rows (all their categories off)
 inline constexpr size_t      kMaxPresets  = 8;
 inline constexpr uint64_t    kToastMs     = 4000;
 inline constexpr uint64_t    kToastFadeMs = 500;
 inline constexpr uint64_t    kPanelMs     = 15000; // the 4 panel hides itself after this long
 inline constexpr uint64_t    kPanelFadeMs = 500;
-inline constexpr size_t      kMaxLevels   = 128; // `level` lines (4 help panel); ASTRO 01.019 has 98 levels with rows
+inline constexpr size_t      kMaxLevels =
+    128; // `level` lines (4 help panel); ASTRO 01.019 has 98 levels with rows
 inline constexpr uint8_t     kHowInstant  = 1;
 inline constexpr uint8_t     kHowEntry    = 2;
 
@@ -90,7 +92,7 @@ struct SkipRow {
 	uint64_t    vs     = 0;
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
-	uint32_t    count  = 0; // n=<index count>: only draws of this count (0 = every draw of the pair)
+	uint32_t    count = 0; // n=<index count>: only draws of this count (0 = every draw of the pair)
 };
 
 // How each category applies in one level (bits kHowInstant | kHowEntry per category; 0 = not in
@@ -235,7 +237,8 @@ inline Table ParseTable(std::string_view text) {
 				ok           = ok && n.size() > 2 && n.size() <= 12 && n.substr(0, 2) == "n=";
 				uint64_t v   = 0;
 				for (size_t i = 2; ok && i < n.size(); i++) {
-					if (n[i] < '0' || n[i] > '9') ok = false;
+					if (n[i] < '0' || n[i] > '9')
+						ok = false;
 					else
 						v = v * 10 + static_cast<uint64_t>(n[i] - '0');
 				}
@@ -361,8 +364,8 @@ struct ActiveSet {
 	}
 	[[nodiscard]] uint32_t Count() const { return count.load(std::memory_order_relaxed); }
 	// ps_known: the draw has a pixel program (ps_hash valid). A row with a pixel program never
-	// matches a draw without one. index_count: the draw's index (vertex) count; a row with n= matches
-	// only that count (0 = unknown, e.g. an indirect draw: never matches an n= row).
+	// matches a draw without one. index_count: the draw's index (vertex) count; a row with n=
+	// matches only that count (0 = unknown, e.g. an indirect draw: never matches an n= row).
 	[[nodiscard]] bool Contains(uint64_t vs_hash, uint64_t ps_hash, bool ps_known,
 	                            uint32_t index_count = 0) const {
 		const auto n = count.load(std::memory_order_acquire);
