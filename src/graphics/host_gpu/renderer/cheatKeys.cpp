@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
@@ -83,6 +85,36 @@ bool HandleKey(Key key, bool pressed) {
 		SceneSkip::ShowToast(res.line1, res.line2);
 	}
 	return res.consumed;
+}
+
+void StartScript() {
+	const char* v = std::getenv("NPS5_CHEAT_KEYS_SCRIPT");
+	if (v == nullptr || v[0] == '\0' || !Enabled()) return;
+	const auto script = ParseKeyScript(v);
+	std::fprintf(stderr, "[cheatkeys] key script: %zu presses, %u bad entries\n", script.keys.size(), script.bad);
+	if (script.keys.empty()) return;
+	std::thread([script] {
+		const auto t0 = std::chrono::steady_clock::now();
+		for (const auto& k: script.keys) {
+			std::this_thread::sleep_until(t0 + std::chrono::milliseconds(k.at_ms));
+			for (int attempt = 0; attempt < 10; attempt++) {
+				std::fprintf(stderr, "[cheatkeys] key script: press %s at %.1f s\n", k.key == Key::Jump ? "0" : "-",
+				             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+				auto& r = R();
+				int   v = -1;
+				{
+					std::lock_guard<std::mutex> lock(r.mu);
+					const auto res = r.ctl.OnKey(k.key, true, [&r, &v](int i, int on) { return v = r.api.live_set(i, on); });
+					if (res.changed || res.failed) {
+						std::fprintf(stderr, "[cheatkeys] %s (%s)\n", res.line1.c_str(), res.line2.c_str());
+						SceneSkip::ShowToast(res.line1, res.line2);
+					}
+				}
+				if (v >= 0) break;
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+			}
+		}
+	}).detach();
 }
 
 size_t AppendPanel(SceneSkip::PanelText* out, size_t used, size_t cap) {

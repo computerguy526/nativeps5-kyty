@@ -72,6 +72,7 @@ Runtime& R() {
 		if (const char* s = std::getenv("KYTY_SCENE_STATE_FILE"); s != nullptr) r->state_path = s;
 		r->ctl.Init(r->table);
 		StartKeyScript(*r);
+		CheatKeys::StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (local cheat build, default off)
 		return r;
 	}();
 	return *rt;

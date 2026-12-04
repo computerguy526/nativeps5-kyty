@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 using namespace Libs::Graphics::CheatKeys;
 using Libs::Graphics::SceneSkip::PanelKind;
@@ -103,7 +104,24 @@ static void TestInitialAndFailure() {
 	CHECK(c.MakePanel()[2].kind == PanelKind::On);
 }
 
+static void TestScript() {
+	const auto s = ParseKeyScript(" 40:0, 12.5:-,90:J,91:g, bad, 3:7, :0, 1.2.3:0, x:0, 5:");
+	CHECK(s.keys.size() == 4 && s.bad == 6);
+	CHECK(s.keys[0].at_ms == 12500 && s.keys[0].key == Key::God);
+	CHECK(s.keys[1].at_ms == 40000 && s.keys[1].key == Key::Jump);
+	CHECK(s.keys[2].at_ms == 90000 && s.keys[2].key == Key::Jump && s.keys[3].key == Key::God);
+	CHECK(ParseKeyScript("").keys.empty() && ParseKeyScript("").bad == 0);
+	std::string many;
+	for (int i = 0; i < 70; i++) many += "1:0,";
+	const auto m = ParseKeyScript(many);
+	CHECK(m.keys.size() == 64 && m.bad == 6);
+	// equal times keep their order (stable)
+	const auto e = ParseKeyScript("5:-,5:0");
+	CHECK(e.keys.size() == 2 && e.keys[0].key == Key::God && e.keys[1].key == Key::Jump);
+}
+
 int main() {
+	TestScript();
 	TestKeys();
 	TestGate();
 	TestToggle();

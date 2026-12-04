@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -105,9 +106,68 @@ private:
 	bool  m_enabled = false;
 };
 
+// Scripted cheat-key presses for automated checks (NPS5_CHEAT_KEYS_SCRIPT, default off; needs NPS5_CHEAT_KEYS=1 and
+// KYTY_SCENE_KEYS=1): "<seconds>:<key>[,...]", key 0 (or J) = infinite jumps, - (or G) = invincible, e.g. "40:0,40:-,90:0"
+// (seconds after the scenery runtime started = the first presented frame; decimals ok). Entries sorted by time, at most 64,
+// bad entries counted. A press the setter refuses (patches not resolved yet) is retried by the runtime every 1 s (10 times).
+struct ScriptKey {
+	uint64_t at_ms = 0;
+	Key      key   = Key::None;
+};
+struct KeyScript {
+	std::vector<ScriptKey> keys;
+	uint32_t               bad = 0;
+};
+inline KeyScript ParseKeyScript(std::string_view text) {
+	KeyScript out;
+	while (!text.empty()) {
+		const size_t     comma = text.find(',');
+		std::string_view item  = text.substr(0, comma);
+		text                   = comma == std::string_view::npos ? std::string_view {} : text.substr(comma + 1);
+		while (!item.empty() && item.front() == ' ')
+			item.remove_prefix(1);
+		while (!item.empty() && item.back() == ' ')
+			item.remove_suffix(1);
+		if (item.empty()) continue;
+		const size_t colon = item.find(':');
+		if (colon == std::string_view::npos || out.keys.size() >= 64) {
+			out.bad++;
+			continue;
+		}
+		const auto when = item.substr(0, colon);
+		const auto what = item.substr(colon + 1);
+		bool       ok   = !when.empty() && when.size() <= 8 && when.front() != '.';
+		size_t     dots = 0;
+		for (const char c: when) {
+			if (c == '.')
+				dots++;
+			else if (c < '0' || c > '9')
+				ok = false;
+		}
+		ok          = ok && dots <= 1;
+		Key k       = Key::None;
+		if (what.size() == 1) {
+			const char c = what[0];
+			k            = (c == '0' || c == 'J' || c == 'j') ? Key::Jump : (c == '-' || c == 'G' || c == 'g') ? Key::God : Key::None;
+		}
+		if (!ok || k == Key::None) {
+			out.bad++;
+			continue;
+		}
+		const double ms = std::atof(std::string(when).c_str()) * 1000.0;
+		out.keys.push_back({static_cast<uint64_t>(ms + 0.5), k});
+	}
+	for (size_t i = 1; i < out.keys.size(); i++) { // stable insertion sort by time (at most 64)
+		for (size_t j = i; j > 0 && out.keys[j].at_ms < out.keys[j - 1].at_ms; j--)
+			std::swap(out.keys[j], out.keys[j - 1]);
+	}
+	return out;
+}
+
 // ---- runtime half (cheatKeys.cpp) ----
 [[nodiscard]] bool Enabled() noexcept; // gate + patch points found (decided once)
 bool               HandleKey(Key key, bool pressed); // true = consumed
 size_t             AppendPanel(SceneSkip::PanelText* out, size_t used, size_t cap); // after the scenery lines; returns the new count
+void               StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (called once when the scenery runtime starts)
 
 } // namespace Libs::Graphics::CheatKeys
