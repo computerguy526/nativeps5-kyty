@@ -120,9 +120,9 @@ private:
 	[[nodiscard]] bool Current(const Entry& e) const {
 		return m_get && e.index >= 0 ? m_get(e.index) != 0 : e.on;
 	}
-	Entry                    m_e[kEntryCount];
-	bool                     m_enabled = false;
-	std::function<int(int)>  m_get;
+	Entry                   m_e[kEntryCount];
+	bool                    m_enabled = false;
+	std::function<int(int)> m_get;
 };
 
 // Scripted cheat-key presses for automated checks (NPS5_CHEAT_KEYS_SCRIPT, default off; needs
