@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/skipInvalid.h"
 #include "graphics/host_gpu/renderer/cheatKeys.h"
+#include "graphics/host_gpu/renderer/hostKeyRoute.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/window/hostInputPulse.h"
 #include "graphics/presentation/window/mouseTouch.h"
@@ -277,20 +278,24 @@ public:
 				}
 			}
 
+			// The opt-in number keys (scenery 4-9, cheats 0 / minus, physics 9): reserved exactly
+			// when the router (hostKeyRoute.h) gives them to a key set, never otherwise.
+			int        digit = -1;
+			const bool minus = binding.key == SDLK_MINUS || binding.key == SDLK_KP_MINUS;
+			if (binding.key >= SDLK_0 && binding.key <= SDLK_9) {
+				digit = static_cast<int>(binding.key - SDLK_0);
+			} else if (binding.key >= SDLK_KP_1 && binding.key <= SDLK_KP_9) {
+				digit = static_cast<int>(binding.key - SDLK_KP_1) + 1;
+			} else if (binding.key == SDLK_KP_0) {
+				digit = 0;
+			}
+			const bool scene_keys = SceneSkip::KeysEnabled();
 			const bool reserved =
 			    binding.key == SDLK_ESCAPE || binding.key == SDLK_F1 || binding.key == SDLK_F2 ||
 			    binding.key == SDLK_F7 || binding.key == SDLK_F8 || binding.key == SDLK_F11 ||
-			    (SceneSkip::KeysEnabled() &&
-			     (binding.key == SDLK_4 || binding.key == SDLK_5 || binding.key == SDLK_6 ||
-			      binding.key == SDLK_7 || binding.key == SDLK_8 || binding.key == SDLK_9 ||
-			      binding.key == SDLK_KP_4 || binding.key == SDLK_KP_5 ||
-			      binding.key == SDLK_KP_6 || binding.key == SDLK_KP_7 ||
-			      binding.key == SDLK_KP_8 || binding.key == SDLK_KP_9)) ||
-			    (CheatKeys::Enabled() &&
-			     (binding.key == SDLK_0 || binding.key == SDLK_MINUS || binding.key == SDLK_KP_0 ||
-			      binding.key == SDLK_KP_MINUS)) ||
-			    (SceneSkip::PhysKeyEnabled() &&
-			     (binding.key == SDLK_9 || binding.key == SDLK_KP_9));
+			    ((digit >= 0 || minus) &&
+			     KeyRoute::Reserved(digit, minus, SceneSkip::PhysKeyEnabled(), scene_keys,
+			                        scene_keys && CheatKeys::Enabled()));
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
 				// The launcher keeps the mapping in settings every KytyPS5 build on the PC shares,

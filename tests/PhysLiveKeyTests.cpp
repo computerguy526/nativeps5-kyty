@@ -154,6 +154,30 @@ int main() {
     // the physics digit is the one physLiveKey.h names
     CHECK(Route(kKeyDigit, false, true, true, true) == Owner::Physics);
   }
+  {
+    // keyboard-pad bindings (hostInput.cpp): reserved exactly when the router
+    // gives the key to an opt-in set
+    using Libs::Graphics::KeyRoute::Reserved;
+    for (int d = -1; d <= 9; d++)
+      for (int m = 0; m <= 1; m++)
+        CHECK(!Reserved(d, m != 0, false, false, false));
+    // NPS5_CHEAT_KEYS=1 without KYTY_SCENE_KEYS: the cheat keys are off, so a
+    // binding on 0 / minus stays (the router hands them to the game)
+    CHECK(!Reserved(0, false, false, false, true));
+    CHECK(!Reserved(-1, true, false, false, true));
+    CHECK(Reserved(0, false, false, true, true));
+    CHECK(Reserved(-1, true, false, true, true));
+    // scenery keys 4-9 only, 1-3 stay the keyboard-pad cycles
+    for (int d = 1; d <= 3; d++)
+      CHECK(!Reserved(d, false, true, true, true));
+    for (int d = 4; d <= 9; d++)
+      CHECK(Reserved(d, false, false, true, false));
+    CHECK(!Reserved(0, false, false, true, false));
+    // physics key alone: 9 only
+    CHECK(Reserved(9, false, true, false, false));
+    CHECK(!Reserved(8, false, true, false, false));
+    CHECK(!Reserved(0, false, true, false, false));
+  }
   std::printf("phys_live_key_tests: %d checks, %d failed\n", g_checks,
               g_failed);
   return g_failed == 0 ? 0 : 1;

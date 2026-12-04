@@ -34,4 +34,12 @@ inline constexpr Owner Route(int digit, bool minus, bool phys_on, bool scene_key
 	return Owner::Game;
 }
 
+// The keyboard-pad mapping (hostInput.cpp) leaves out a binding on a key the router hands to an
+// opt-in key set, and only those: the same switches, so a key that still reaches the game (e.g.
+// 0 and minus with NPS5_CHEAT_KEYS=1 but KYTY_SCENE_KEYS unset) keeps its pad binding.
+inline constexpr bool Reserved(int digit, bool minus, bool phys_on, bool scene_keys_on,
+                               bool cheats_on) noexcept {
+	return Route(digit, minus, phys_on, scene_keys_on, cheats_on) != Owner::Game;
+}
+
 } // namespace Libs::Graphics::KeyRoute
