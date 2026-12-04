@@ -3,6 +3,7 @@
 //   clang++ -std=c++20 -O2 -Isrc tests/PhysLiveKeyTests.cpp -o
 //   /tmp/phys_live_key_tests && /tmp/phys_live_key_tests
 // CMake target: phys_live_key_tests. SYNTHETIC data only.
+#include "graphics/host_gpu/renderer/hostKeyRoute.h"
 #include "graphics/host_gpu/renderer/physLiveKey.h"
 
 #include <cstdio>
@@ -58,7 +59,7 @@ int main() {
   CHECK(ActionFor(true, false) == KeyAction::Cycle);
   CHECK(ActionFor(true, true) == KeyAction::Show);
 
-  // the key (2026-12-04): 9 / Shift+9, never 0 or - (the local cheat keys)
+  // the key (2026-12-04): 9 / Shift+9, never 0 or - (the cheat keys)
   CHECK(kKeyDigit == 9 && IsKeyDigit(9) && !IsKeyDigit(0) && !IsKeyDigit(-1));
   CHECK(ActionFor(IsKeyDigit(9), false) == KeyAction::Cycle);
   CHECK(ActionFor(IsKeyDigit(9), true) == KeyAction::Show);
@@ -117,6 +118,41 @@ int main() {
     Controller e;
     e.Init(Mode::Clamp); // default: the four-mode cycle as before
     CHECK(!e.ObjOnly() && e.Cycle() == Mode::Split);
+  }
+  {
+    // key 9 precedence (hostKeyRoute.h): physics key over scenery key 9; cheats 0 / minus; scenery 4-9
+    using Libs::Graphics::KeyRoute::Owner;
+    using Libs::Graphics::KeyRoute::Route;
+    // everything off: every key reaches the game
+    for (int d = -1; d <= 9; d++)
+      CHECK(Route(d, false, false, false, false) == Owner::Game);
+    CHECK(Route(-1, true, false, false, false) == Owner::Game);
+    // scenery keys only: 4-9 scenery (9 = other), 0-3 and minus the game
+    for (int d = 4; d <= 9; d++)
+      CHECK(Route(d, false, false, true, false) == Owner::Scenery);
+    for (int d = 0; d <= 3; d++)
+      CHECK(Route(d, false, false, true, false) == Owner::Game);
+    CHECK(Route(-1, true, false, true, false) == Owner::Game);
+    // physics key AND scenery keys: 9 is physics (wins), 4-8 stay scenery
+    CHECK(Route(9, false, true, true, false) == Owner::Physics);
+    CHECK(Route(9, false, true, true, true) == Owner::Physics);
+    for (int d = 4; d <= 8; d++)
+      CHECK(Route(d, false, true, true, true) == Owner::Scenery);
+    // physics key alone (no scenery keys): 9 physics, every other key the game
+    CHECK(Route(9, false, true, false, false) == Owner::Physics);
+    for (int d = 0; d <= 8; d++)
+      CHECK(Route(d, false, true, false, false) == Owner::Game);
+    // cheats need the scenery keys (panel + toast host) and are 0 / minus only
+    CHECK(Route(0, false, false, true, true) == Owner::Cheat);
+    CHECK(Route(-1, true, false, true, true) == Owner::Cheat);
+    CHECK(Route(0, false, true, true, true) == Owner::Cheat);
+    CHECK(Route(-1, true, true, true, true) == Owner::Cheat);
+    CHECK(Route(0, false, false, false, true) == Owner::Game);
+    // the physics key never takes 0 or minus (the cheat keys)
+    CHECK(Route(0, false, true, false, false) == Owner::Game);
+    CHECK(Route(-1, true, true, false, false) == Owner::Game);
+    // the physics digit is the one physLiveKey.h names
+    CHECK(Route(kKeyDigit, false, true, true, true) == Owner::Physics);
   }
   std::printf("phys_live_key_tests: %d checks, %d failed\n", g_checks,
               g_failed);

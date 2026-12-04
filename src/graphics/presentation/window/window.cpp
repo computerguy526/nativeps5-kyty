@@ -14,7 +14,7 @@
 #include "graphics/compileProgress.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cheatKeys.h"
-#include "graphics/host_gpu/renderer/physLiveKey.h"
+#include "graphics/host_gpu/renderer/hostKeyRoute.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
@@ -589,24 +589,15 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
-		// nps5 playtest (NPS5_PHYS_LIVE_KEY=1, default off): key 9 cycles the live physics mode
-		// (physLiveKey.h), Shift+9 shows it (0 and - stay the local cheat keys).
-		if (SceneSkip::PhysKeyEnabled()) {
-			const SDL_Scancode sc = event->key.scancode;
-			const auto act = PhysLive::ActionFor(sc == SDL_SCANCODE_9 || sc == SDL_SCANCODE_KP_9,
-			                                     (event->key.mod & SDL_KMOD_SHIFT) != 0);
-			if (act != PhysLive::KeyAction::None &&
-			    SceneSkip::HandlePhysKey(act == PhysLive::KeyAction::Show, pressed)) {
-				return;
-			}
-		}
-		// nps5 perfmode (KYTY_SCENE_KEYS=1, default off: the keys then reach the game as before):
-		// scenery keys (digits 4-9; 1-3 stay the keyboard-pad setting cycles).
-		if (SceneSkip::KeysEnabled()) {
-			using SceneSkip::Key;
-			// Physical number row / numpad digits 4..9 (scancodes: layout independent; Shift only
-			// modifies, e.g. Shift+5).
+		// The opt-in number keys (all default off: the keys then reach the game as before). Who owns
+		// a key is KeyRoute::Route (hostKeyRoute.h): the physics key 9 (NPS5_PHYS_LIVE_KEY=1) wins
+		// over the scenery key 9, then the cheat keys 0 / minus (NPS5_CHEAT_KEYS=1), then the scenery
+		// keys 4-9 (KYTY_SCENE_KEYS=1; 1-3 stay the keyboard-pad setting cycles). Physical number
+		// row / numpad (scancodes: layout independent; Shift only modifies, e.g. Shift+5).
+		if (SceneSkip::PhysKeyEnabled() || SceneSkip::KeysEnabled()) {
 			const SDL_Scancode sc    = event->key.scancode;
+			const bool         shift = (event->key.mod & SDL_KMOD_SHIFT) != 0;
+			const bool         minus = sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS;
 			int                digit = -1;
 			if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
 				digit = static_cast<int>(sc - SDL_SCANCODE_1) + 1;
@@ -615,17 +606,19 @@ void WindowContext::ProcessEvent(double time_s) {
 			} else if (sc == SDL_SCANCODE_0 || sc == SDL_SCANCODE_KP_0) {
 				digit = 0;
 			}
-			// Local cheat keys (NPS5_CHEAT_KEYS=1 and a binary with the patch points; 0 and minus,
-			// number row or numpad): never in a release.
-			if (CheatKeys::HandleKey(
-			        CheatKeys::KeyFromInput(digit, sc == SDL_SCANCODE_MINUS ||
-			                                           sc == SDL_SCANCODE_KP_MINUS),
-			        pressed)) {
-				return;
-			}
-			const Key sk = SceneSkip::KeyFromDigit(digit);
-			if (SceneSkip::HandleKey(sk, (event->key.mod & SDL_KMOD_SHIFT) != 0, pressed)) {
-				return;
+			const bool scene_keys = SceneSkip::KeysEnabled();
+			switch (KeyRoute::Route(digit, minus, SceneSkip::PhysKeyEnabled(), scene_keys,
+			                        scene_keys && CheatKeys::Enabled())) {
+				case KeyRoute::Owner::Physics:
+					if (SceneSkip::HandlePhysKey(shift, pressed)) return;
+					break;
+				case KeyRoute::Owner::Cheat:
+					if (CheatKeys::HandleKey(CheatKeys::KeyFromInput(digit, minus), pressed)) return;
+					break;
+				case KeyRoute::Owner::Scenery:
+					if (SceneSkip::HandleKey(SceneSkip::KeyFromDigit(digit), shift, pressed)) return;
+					break;
+				case KeyRoute::Owner::Game: break;
 			}
 		}
 		switch (event->key.key) {
