@@ -49,10 +49,13 @@ inline constexpr size_t kEntryCount = 2;
 class Controller {
 public:
 	// `find(patch key)` -> index of the patch in the binary or -1; `get(index)` -> its current
-	// value. Enabled only when the gate is on AND every cheat patch was found (a binary without
-	// them hides the section and ignores the keys).
+	// value, kept and asked again on every press and panel (the launch words, e.g.
+	// NPS5_ASTRO_CHEAT_JUMP=1, apply only when the patches resolve, which may be after Init).
+	// Enabled only when the gate is on AND every cheat patch was found (a binary without them
+	// hides the section and ignores the keys).
 	void Init(bool gate, const std::function<int(const char*)>& find,
 	          const std::function<int(int)>& get) {
+		m_get    = get;
 		m_e[0]   = {Key::Jump, "cheat_jump", "0", "Infinite jumps"};
 		m_e[1]   = {Key::God, "cheat_godmode", "-", "Invincible"};
 		bool all = gate;
@@ -80,6 +83,7 @@ public:
 		if (!pressed) return r;
 		for (auto& e: m_e) {
 			if (e.key != key) continue;
+			e.on        = Current(e);
 			const int v = set(e.index, e.on ? 0 : 1);
 			if (v < 0) {
 				r.failed = true;
@@ -101,18 +105,24 @@ public:
 		if (!m_enabled) return out;
 		out.push_back({"Cheats", SceneSkip::PanelKind::Heading});
 		for (const auto& e: m_e) {
+			const bool  on   = Current(e);
 			std::string line = std::string(e.keycap) + "  " + e.label;
 			while (line.size() < 22)
 				line += ' ';
-			line += e.on ? "ON" : "OFF";
-			out.push_back({line, e.on ? SceneSkip::PanelKind::On : SceneSkip::PanelKind::Off});
+			line += on ? "ON" : "OFF";
+			out.push_back({line, on ? SceneSkip::PanelKind::On : SceneSkip::PanelKind::Off});
 		}
 		return out;
 	}
 
 private:
-	Entry m_e[kEntryCount];
-	bool  m_enabled = false;
+	// the patch's value now (the getter), else the last one this controller set
+	[[nodiscard]] bool Current(const Entry& e) const {
+		return m_get && e.index >= 0 ? m_get(e.index) != 0 : e.on;
+	}
+	Entry                    m_e[kEntryCount];
+	bool                     m_enabled = false;
+	std::function<int(int)>  m_get;
 };
 
 // Scripted cheat-key presses for automated checks (NPS5_CHEAT_KEYS_SCRIPT, default off; needs

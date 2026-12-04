@@ -51,6 +51,24 @@ static void TestKeys() {
 	CHECK(KeyFromInput(0, true) == Key::God); // minus wins
 }
 
+// A launch word (NPS5_ASTRO_CHEAT_JUMP=1) applies when the patches resolve, which can be after
+// the keys were set up: the panel and the next press follow the patch's value now.
+static void TestValueSetAfterInit() {
+	Fake f;
+	f.resolved = false;
+	auto c     = Make(f, true);
+	CHECK(c.Enabled() && !c.At(0).on);
+	f.val[1]   = 1; // resolve: the launch word turned infinite jumps on
+	f.resolved = true;
+	auto p     = c.MakePanel();
+	CHECK(p.size() == 3 && p[1].text.find("ON") != std::string::npos && p[1].kind == PanelKind::On);
+	auto r = c.OnKey(Key::Jump, true, [&](int i, int on) { return f.Set(i, on); });
+	CHECK(r.changed && f.val[1] == 0 && r.line1 == "Infinite jumps: OFF");
+	CHECK(c.MakePanel()[1].text.find("OFF") != std::string::npos);
+	r = c.OnKey(Key::Jump, true, [&](int i, int on) { return f.Set(i, on); });
+	CHECK(r.changed && f.val[1] == 1 && r.line1 == "Infinite jumps: ON");
+}
+
 static void TestGate() {
 	Fake f;
 	auto off = Make(f, false);
@@ -142,6 +160,7 @@ int main() {
 	TestScript();
 	TestKeys();
 	TestGate();
+	TestValueSetAfterInit();
 	TestToggle();
 	TestInitialAndFailure();
 	std::printf("cheat_keys_tests: %d checks, %d failed\n", g_checks, g_failed);
