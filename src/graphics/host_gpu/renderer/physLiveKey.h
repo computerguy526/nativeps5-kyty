@@ -17,6 +17,9 @@
 //                               runtime computes the same default)
 // The start mode shown before any press is derived from the launch switches
 // (NPS5_PHYS_SUBSTEP_WORLD_CLAMP / NPS5_PHYS_DTCLAMP_OBJ / NPS5_PHYS_SUBSTEP(_WORLD)).
+//   NPS5_PHYS_LIVE_OBJONLY=1  a title whose physics has no world step shim, only object dt clamps
+//                             (PPSA01325): key 0 toggles clamp <-> off (the object clamps on / off),
+//                             start = clamp when NPS5_PHYS_DTCLAMP_OBJ selects slots, else off.
 //
 // This header is pure (no emulator, no SDL, no files) so tests/PhysLiveKeyTests.cpp is a plain
 // executable. The runtime half (environment, file, toast, help panel line) is in sceneSkip.cpp.
@@ -71,6 +74,18 @@ inline Mode StartMode(const char* world_clamp, const char* dtclamp_obj, const ch
 	return Mode::Split;
 }
 
+// Object-only titles (NPS5_PHYS_LIVE_OBJONLY=1): two modes.
+inline constexpr Mode NextObjOnly(Mode m) noexcept {
+	return m == Mode::Clamp ? Mode::Off : Mode::Clamp;
+}
+inline constexpr const char* ModeWhatObjOnly(Mode m) noexcept {
+	return m == Mode::Clamp ? "object dt clamps on" : "object dt clamps off (stock dt)";
+}
+inline bool StartModeObjOnly(const char* dtclamp_obj) noexcept {
+	return dtclamp_obj != nullptr && dtclamp_obj[0] != '\0' &&
+	       !(dtclamp_obj[0] == '0' && dtclamp_obj[1] == '\0');
+}
+
 // The state file text the runtime parses.
 inline std::string StateText(uint32_t seq, Mode m, long pid) {
 	return "seq=" + std::to_string(seq) + "\nmode=" + ModeName(m) + "\npid=" + std::to_string(pid) +
@@ -94,22 +109,27 @@ inline constexpr KeyAction ActionFor(bool is_zero_key, bool shift) noexcept {
 // The state machine: the current mode and the press counter. Not thread safe (the caller locks).
 class Controller {
 public:
-	void                   Init(Mode start) { m_mode = start, m_seq = 0; }
+	void Init(Mode start, bool obj_only = false) {
+		m_obj_only = obj_only;
+		m_mode     = obj_only ? (start == Mode::Clamp ? Mode::Clamp : Mode::Off) : start;
+		m_seq      = 0;
+	}
+	[[nodiscard]] bool     ObjOnly() const { return m_obj_only; }
 	[[nodiscard]] Mode     Current() const { return m_mode; }
 	[[nodiscard]] uint32_t Seq() const { return m_seq; }
 	// Cycle: next mode, seq + 1. -> the new mode.
 	Mode Cycle() {
-		m_mode = Next(m_mode);
+		m_mode = m_obj_only ? NextObjOnly(m_mode) : Next(m_mode);
 		m_seq++;
 		return m_mode;
 	}
 	[[nodiscard]] std::string Headline() const {
 		return std::string("Physics: ") + ModeName(m_mode);
 	}
-	[[nodiscard]] std::string Line2() const { return ModeWhat(m_mode); }
+	[[nodiscard]] std::string Line2() const { return What(); }
 	// The help panel (key 4) line.
 	[[nodiscard]] std::string PanelLine() const {
-		return std::string("0  physics    ") + ModeName(m_mode) + "   (" + ModeWhat(m_mode) +
+		return std::string("0  physics    ") + ModeName(m_mode) + "   (" + What() +
 		       ")  0 cycles";
 	}
 	// "[physkey] key 0: seq 3 -> clamp-noobj (state file ...)"
@@ -119,6 +139,10 @@ public:
 	}
 
 private:
+	[[nodiscard]] std::string What() const {
+		return m_obj_only ? ModeWhatObjOnly(m_mode) : ModeWhat(m_mode);
+	}
+	bool     m_obj_only = false;
 	Mode     m_mode = Mode::Clamp;
 	uint32_t m_seq  = 0;
 };

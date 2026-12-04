@@ -79,6 +79,30 @@ int main() {
   c.Init(Mode::Off);
   CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 1);
 
+  // object-only titles (NPS5_PHYS_LIVE_OBJONLY=1, PPSA01325): clamp <-> off
+  {
+    CHECK(NextObjOnly(Mode::Clamp) == Mode::Off);
+    CHECK(NextObjOnly(Mode::Off) == Mode::Clamp);
+    CHECK(NextObjOnly(Mode::Split) == Mode::Clamp);
+    CHECK(StartModeObjOnly("bigleafplant,acf7910,a248920"));
+    CHECK(!StartModeObjOnly("0"));
+    CHECK(!StartModeObjOnly(""));
+    CHECK(!StartModeObjOnly(nullptr));
+    Controller c;
+    c.Init(Mode::Clamp, true);
+    CHECK(c.ObjOnly() && c.Current() == Mode::Clamp && c.Seq() == 0);
+    CHECK(c.Cycle() == Mode::Off && c.Seq() == 1);
+    CHECK(c.Line2() == "object dt clamps off (stock dt)");
+    CHECK(c.PanelLine().find("0  physics    off") == 0);
+    CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 2);
+    CHECK(c.PanelLine().find("object dt clamps on") != std::string::npos);
+    Controller d;
+    d.Init(Mode::Split, true); // a world mode is not offered: starts off
+    CHECK(d.Current() == Mode::Off);
+    Controller e;
+    e.Init(Mode::Clamp); // default: the four-mode cycle as before
+    CHECK(!e.ObjOnly() && e.Cycle() == Mode::Split);
+  }
   std::printf("phys_live_key_tests: %d checks, %d failed\n", g_checks,
               g_failed);
   return g_failed == 0 ? 0 : 1;

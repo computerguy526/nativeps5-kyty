@@ -158,9 +158,16 @@ void WritePhysState(const PhysRuntime& p) {
 PhysRuntime& P() {
 	static PhysRuntime* rt = [] {
 		auto* p = new PhysRuntime;
-		p->ctl.Init(PhysLive::StartMode(
-		    std::getenv("NPS5_PHYS_SUBSTEP_WORLD_CLAMP"), std::getenv("NPS5_PHYS_DTCLAMP_OBJ"),
-		    std::getenv("NPS5_PHYS_SUBSTEP"), std::getenv("NPS5_PHYS_SUBSTEP_WORLD")));
+		if (PhysLive::EnvIsOne(std::getenv("NPS5_PHYS_LIVE_OBJONLY"))) {
+			p->ctl.Init(PhysLive::StartModeObjOnly(std::getenv("NPS5_PHYS_DTCLAMP_OBJ"))
+			                ? PhysLive::Mode::Clamp
+			                : PhysLive::Mode::Off,
+			            true);
+		} else {
+			p->ctl.Init(PhysLive::StartMode(
+			    std::getenv("NPS5_PHYS_SUBSTEP_WORLD_CLAMP"), std::getenv("NPS5_PHYS_DTCLAMP_OBJ"),
+			    std::getenv("NPS5_PHYS_SUBSTEP"), std::getenv("NPS5_PHYS_SUBSTEP_WORLD")));
+		}
 		p->path = PhysLive::StatePath(std::getenv("NPS5_PHYS_LIVE_FILE"), std::getenv("TMPDIR"),
 		                              ProcessId());
 		WritePhysState(*p); // seq 0: the launch state (the runtime never switches on seq 0)
