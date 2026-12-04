@@ -25,7 +25,10 @@
 //   preset <name> <cat=keep,...>        a preset of the 5 cycle (keep = percent of the category's
 //   objects that stay; 100 = untouched) start  <cat=keep,...>               the mask the launch
 //   starts with skip   <scene> <cat+cat> <vs hex> <ps hex or ->   one program pair that draws only
-//   objects of those categories in that scene level  <scene> <cat=how,...>        (4 help panel)
+//   objects of those categories in that scene; an optional 6th field n=<index count> narrows the
+//   row to the draws of that index (vertex) count, i.e. one mesh of a shared program pair (0 or
+//   no field = every draw of the pair; an indirect draw has count 0 and never matches an n= row)
+//   level  <scene> <cat=how,...>        (4 help panel)
 //   how each category applies in that level: instant | entry | both (entry = the level
 //                                       data of the next level load); a category not named is not
 //                                       in that level. A `skip` row also makes its categories
@@ -87,6 +90,7 @@ struct SkipRow {
 	uint64_t    vs     = 0;
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
+	uint32_t    count  = 0; // n=<index count>: only draws of this count (0 = every draw of the pair)
 };
 
 // How each category applies in one level (bits kHowInstant | kHowEntry per category; 0 = not in
@@ -207,7 +211,7 @@ inline Table ParseTable(std::string_view text) {
 				continue;
 			}
 			t.start = m;
-		} else if (f[0] == "skip" && f.size() == 5) {
+		} else if (f[0] == "skip" && (f.size() == 5 || f.size() == 6)) {
 			SkipRow r;
 			bool    ok = Detail::PlainName(f[1]);
 			r.scene    = std::string(f[1]);
@@ -224,6 +228,19 @@ inline Table ParseTable(std::string_view text) {
 			else {
 				r.has_ps = true;
 				ok       = ok && Detail::ParseHex(f[4], r.ps) && r.ps != 0;
+			}
+			if (f.size() == 6) {
+				// n=<decimal index count>, 1..4294967295
+				const auto n = f[5];
+				ok           = ok && n.size() > 2 && n.size() <= 12 && n.substr(0, 2) == "n=";
+				uint64_t v   = 0;
+				for (size_t i = 2; ok && i < n.size(); i++) {
+					if (n[i] < '0' || n[i] > '9') ok = false;
+					else
+						v = v * 10 + static_cast<uint64_t>(n[i] - '0');
+				}
+				ok      = ok && v != 0 && v <= 0xffffffffull;
+				r.count = static_cast<uint32_t>(v);
 			}
 			if (!ok) {
 				t.bad_lines++;
@@ -326,6 +343,7 @@ struct ActiveSet {
 	std::array<std::atomic<uint64_t>, kMaxPairs> vs {};
 	std::array<std::atomic<uint64_t>, kMaxPairs> ps {};
 	std::array<std::atomic<uint8_t>, kMaxPairs>  has_ps {};
+	std::array<std::atomic<uint32_t>, kMaxPairs> draw_count {}; // 0 = any draw of the pair
 	std::atomic<uint32_t>                        count {0};
 
 	void Publish(const std::vector<SkipRow>& rows) {
@@ -336,17 +354,22 @@ struct ActiveSet {
 			vs[n].store(r.vs, std::memory_order_relaxed);
 			ps[n].store(r.ps, std::memory_order_relaxed);
 			has_ps[n].store(r.has_ps ? 1 : 0, std::memory_order_relaxed);
+			draw_count[n].store(r.count, std::memory_order_relaxed);
 			n++;
 		}
 		count.store(n, std::memory_order_release);
 	}
 	[[nodiscard]] uint32_t Count() const { return count.load(std::memory_order_relaxed); }
 	// ps_known: the draw has a pixel program (ps_hash valid). A row with a pixel program never
-	// matches a draw without one.
-	[[nodiscard]] bool Contains(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) const {
+	// matches a draw without one. index_count: the draw's index (vertex) count; a row with n= matches
+	// only that count (0 = unknown, e.g. an indirect draw: never matches an n= row).
+	[[nodiscard]] bool Contains(uint64_t vs_hash, uint64_t ps_hash, bool ps_known,
+	                            uint32_t index_count = 0) const {
 		const auto n = count.load(std::memory_order_acquire);
 		for (uint32_t i = 0; i < n; i++) {
 			if (vs[i].load(std::memory_order_relaxed) != vs_hash) continue;
+			const uint32_t want = draw_count[i].load(std::memory_order_relaxed);
+			if (want != 0 && want != index_count) continue;
 			if (has_ps[i].load(std::memory_order_relaxed) == 0) return true;
 			if (ps_known && ps[i].load(std::memory_order_relaxed) == ps_hash) return true;
 		}
@@ -689,8 +712,9 @@ inline ActiveSet g_active; // read by the draw path
 [[nodiscard]] inline bool Active() {
 	return g_active.Count() != 0;
 }
-[[nodiscard]] inline bool Skips(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
-	return g_active.Contains(vs_hash, ps_hash, ps_known);
+[[nodiscard]] inline bool Skips(uint64_t vs_hash, uint64_t ps_hash, bool ps_known,
+                                uint32_t index_count = 0) {
+	return g_active.Contains(vs_hash, ps_hash, ps_known, index_count);
 }
 
 [[nodiscard]] bool KeysEnabled() noexcept; // KYTY_SCENE_KEYS=1 (read once)

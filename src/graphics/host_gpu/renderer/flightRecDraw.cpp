@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/flightRecDraw.h"
 
+#include "graphics/host_gpu/renderer/flightRecDrawPack.h"
+
 #include "common/guestAddress.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -203,12 +205,15 @@ void Begin(char kind, std::span<PreparedBindings* const> stages, uint64_t tick) 
 		        : 0;
 	}
 	const uint64_t index = t_index++;
+	// Draws: the index (vertex) count of the draw (NoteIndexCount; flightRecDrawPack.h).
+	const uint64_t count  = kind == 'D' ? Detail::t_index_count : 0;
+	Detail::t_index_count = 0;
 	t_draws++;
 	if (keyed) {
 		t_keyed_n++;
 	}
 	FlightRec::Rec(kind == 'X' ? FlightRec::EvDispatch : FlightRec::EvDraw, hashes[0], hashes[1],
-	               (index << 32u) | (keyed ? 1ull << 31u : 0) | static_cast<uint64_t>(n), tick);
+	               PackA2(index, keyed, count, static_cast<uint64_t>(n)), tick);
 	Detail::t_keyed = keyed;
 }
 

@@ -137,6 +137,44 @@ static void TestActiveSet() {
 	CHECK(!Active() && !Skips(1, 1, true));
 }
 
+// Mesh rows (n=<index count>): one mesh of a shared program pair. SYNTHETIC hashes and counts.
+static void TestMeshRows() {
+	const auto t = ParseTable("skip\tlv\tgrass\t00000000000000c1\t00000000000000d1\tn=3072\n"
+	                          "skip\tlv\tgrass\t00000000000000c1\t00000000000000d1\tn=96\n"
+	                          "skip\tlv\tmoss\t00000000000000c2\t-\tn=4294967295\n"
+	                          "skip\tlv\tflowers\t00000000000000c3\t00000000000000d3\n");
+	CHECK(t.bad_lines == 0 && t.skips.size() == 4);
+	CHECK(t.skips[0].count == 3072 && t.skips[1].count == 96 && t.skips[2].count == 4294967295u && t.skips[3].count == 0);
+	CHECK(!t.skips[2].has_ps);
+	const char* bad[] = {"skip\tlv\tgrass\tc1\td1\tn=",       "skip\tlv\tgrass\tc1\td1\tn=0",
+	                     "skip\tlv\tgrass\tc1\td1\tn=12x",    "skip\tlv\tgrass\tc1\td1\tc=12",
+	                     "skip\tlv\tgrass\tc1\td1\t12",       "skip\tlv\tgrass\tc1\td1\tn=4294967296",
+	                     "skip\tlv\tgrass\tc1\td1\tn=-1",     "skip\tlv\tgrass\tc1\td1\tn=12\tx",
+	                     "skip\tlv\tgrass\tc1\td1\tn=1234567890123"};
+	for (const auto* b: bad) {
+		const auto t2 = ParseTable(std::string(b) + "\nskip\tlv\tgrass\tc1\td1\n");
+		CHECK(t2.bad_lines == 1 && t2.skips.size() == 1 && t2.skips[0].count == 0);
+	}
+	ActiveSet s;
+	s.Publish(SelectActive(t, "lv", M(100, 0, 100, 100))); // grass off: the two mesh rows of c1/d1
+	CHECK(s.Count() == 2);
+	CHECK(s.Contains(0xc1, 0xd1, true, 3072) && s.Contains(0xc1, 0xd1, true, 96));
+	CHECK(!s.Contains(0xc1, 0xd1, true, 3073)); // another mesh of the same pair: drawn
+	CHECK(!s.Contains(0xc1, 0xd1, true, 0));    // count unknown (indirect): never skipped by a mesh row
+	CHECK(!s.Contains(0xc1, 0xd1, true));       // the 3-argument form = count unknown
+	CHECK(!s.Contains(0xc1, 0xd9, true, 3072)); // the count alone is not enough: the pair must match
+	CHECK(!s.Contains(0xc1, 0, false, 3072));   // a row with a pixel program never matches a depth-only draw
+	s.Publish(SelectActive(t, "lv", M(100, 100, 0, 100))); // moss off: c2 ps=- n=max
+	CHECK(s.Contains(0xc2, 0x77, true, 4294967295u) && s.Contains(0xc2, 0, false, 4294967295u) && !s.Contains(0xc2, 0x77, true, 5));
+	s.Publish(SelectActive(t, "lv", M(0, 100, 100, 100))); // flowers off: a pair row (no n=) matches every count
+	CHECK(s.Contains(0xc3, 0xd3, true, 0) && s.Contains(0xc3, 0xd3, true, 12) && s.Contains(0xc3, 0xd3, true));
+	// a republish of fewer rows clears the counts of the rows it no longer lists
+	s.Publish({{"lv", 2, 0xc1, 0xd1, true, 0}});
+	CHECK(s.Count() == 1 && s.Contains(0xc1, 0xd1, true, 3073));
+	s.Publish({});
+	CHECK(!Skips(0xc1, 0xd1, true, 3072));
+}
+
 static void TestCycle() {
 	const auto  t = ParseTable(kTable);
 	Controller  c;
@@ -417,6 +455,7 @@ int main() {
 	TestLimits();
 	TestSelect();
 	TestActiveSet();
+	TestMeshRows();
 	TestCycle();
 	TestToggles();
 	TestKeyMap();

@@ -26,8 +26,15 @@ struct RenderColorInfo;
 namespace Libs::Graphics::FlightRecDraw {
 
 namespace Detail {
-inline thread_local bool t_keyed = false;
+inline thread_local bool     t_keyed       = false;
+inline thread_local uint32_t t_index_count = 0; // the next 'D' Begin's index (vertex) count
 } // namespace Detail
+
+// The draw path, before the bindings: the draw's index (vertex) count. Begin('D') packs it into
+// EvDraw a2 bits 8..30 (saturated at 0x7fffff; 0 = indirect / unknown) and clears it.
+inline void NoteIndexCount(uint32_t index_count) noexcept {
+	Detail::t_index_count = index_count;
+}
 
 // True on this thread while a keyed draw/dispatch resolves its bindings (buffer cache hooks).
 [[nodiscard]] inline bool Keyed() noexcept {

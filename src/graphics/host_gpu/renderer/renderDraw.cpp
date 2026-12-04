@@ -38,6 +38,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
 #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
 #include "graphics/host_gpu/renderer/encodeOffload.h"
+#include "graphics/host_gpu/renderer/flightRecDraw.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -7714,6 +7715,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		return;
 	}
+	// KYTY_FLIGHTREC: the draw's index count goes into its EvDraw record (a thread-local store).
+	FlightRecDraw::NoteIndexCount(draw.index_count);
 	// nps5 perfmode (KYTY_SCENE_SKIP_FILE, default off): the vertex/pixel program pair is one the
 	// player switched off with the scenery keys in the current scene (sceneSkip.h). One relaxed
 	// load per draw when nothing is active.
@@ -7723,7 +7726,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		if (vs_program != nullptr &&
 		    SceneSkip::Skips(vs_program->shader_hash,
 		                     ps_program != nullptr ? ps_program->shader_hash : 0,
-		                     ps_program != nullptr)) {
+		                     ps_program != nullptr, draw.index_count)) {
 			m_run.valid        = false;
 			m_run_active       = false;
 			m_run_targets_kept = false;
