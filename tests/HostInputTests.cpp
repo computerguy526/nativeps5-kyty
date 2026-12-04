@@ -64,6 +64,10 @@ namespace Libs::Graphics::SceneSkip {
 bool KeysEnabled() noexcept {
 	return false;
 }
+// ... and the live physics key 9 (NPS5_PHYS_LIVE_KEY=1); unset here.
+bool PhysKeyEnabled() noexcept {
+	return false;
+}
 } // namespace Libs::Graphics::SceneSkip
 
 // ... and whether the local cheat keys 0 / minus are reserved (NPS5_CHEAT_KEYS=1); unset here.
