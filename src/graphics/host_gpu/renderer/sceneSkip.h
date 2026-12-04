@@ -721,10 +721,10 @@ inline ActiveSet g_active; // read by the draw path
 }
 
 [[nodiscard]] bool KeysEnabled() noexcept; // KYTY_SCENE_KEYS=1 (read once)
-// The live physics mode key 0 (physLiveKey.h; NPS5_PHYS_LIVE_KEY=1, read once, default off). The
-// toast and the 4 panel (a "0 physics" line) are shared with the scenery keys.
+// The live physics mode key 9 (physLiveKey.h; NPS5_PHYS_LIVE_KEY=1, read once, default off). The
+// toast and the 4 panel (a "9 physics" line) are shared with the scenery keys.
 [[nodiscard]] bool PhysKeyEnabled() noexcept;
-// Window thread: key 0 (shift = show only). true = consumed (switch on).
+// Window thread: key 9 (shift = show only). true = consumed (switch on).
 bool HandlePhysKey(bool shift, bool pressed);
 // Window thread: a key event. true = consumed (keys on and a scenery key); false = the game sees it
 // as before.

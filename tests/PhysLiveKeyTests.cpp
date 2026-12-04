@@ -40,6 +40,9 @@ int main() {
   CHECK(StartMode("1", "all", "0", nullptr) == Mode::Off);
   CHECK(StartMode("1", "all", nullptr, "0") == Mode::Off);
   CHECK(StartMode("1", "all", "1", "1") == Mode::Clamp);
+  // "0" selects no object slot (the runtime's nps5_ps_dtclamp_select): not
+  // the clamp-with-objects mode
+  CHECK(StartMode("1", "0", nullptr, nullptr) == Mode::ClampNoObj);
 
   // state file text (what the runtime's nps5_pl_parse reads)
   CHECK(StateText(3, Mode::Split, 1234) == "seq=3\nmode=split\npid=1234\n");

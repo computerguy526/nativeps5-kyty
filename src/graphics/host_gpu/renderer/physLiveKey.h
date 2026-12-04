@@ -66,6 +66,12 @@ inline bool EnvIsOne(const char* v) noexcept {
 	return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+// NPS5_PHYS_DTCLAMP_OBJ selects slots: set, not empty, not "0".
+inline bool StartModeObjOnly(const char* dtclamp_obj) noexcept {
+	return dtclamp_obj != nullptr && dtclamp_obj[0] != '\0' &&
+	       !(dtclamp_obj[0] == '0' && dtclamp_obj[1] == '\0');
+}
+
 // The mode the launch switches give (shown before the first press; the first press goes to the
 // next one). NULL = not set. The runtime defaults: NPS5_PHYS_SUBSTEP=1, _WORLD=1, WORLD_CLAMP=0.
 inline Mode StartMode(const char* world_clamp, const char* dtclamp_obj, const char* substep,
@@ -73,7 +79,7 @@ inline Mode StartMode(const char* world_clamp, const char* dtclamp_obj, const ch
 	const bool off_all   = substep != nullptr && substep[0] == '0' && substep[1] == '\0';
 	const bool off_world = world != nullptr && world[0] == '0' && world[1] == '\0';
 	if (off_all || off_world) return Mode::Off;
-	const bool obj = dtclamp_obj != nullptr && dtclamp_obj[0] != '\0';
+	const bool obj = StartModeObjOnly(dtclamp_obj); // "0" selects no slot (the runtime's reading)
 	if (EnvIsOne(world_clamp)) return obj ? Mode::Clamp : Mode::ClampNoObj;
 	return Mode::Split;
 }
@@ -84,10 +90,6 @@ inline constexpr Mode NextObjOnly(Mode m) noexcept {
 }
 inline constexpr const char* ModeWhatObjOnly(Mode m) noexcept {
 	return m == Mode::Clamp ? "object dt clamps on" : "object dt clamps off (stock dt)";
-}
-inline bool StartModeObjOnly(const char* dtclamp_obj) noexcept {
-	return dtclamp_obj != nullptr && dtclamp_obj[0] != '\0' &&
-	       !(dtclamp_obj[0] == '0' && dtclamp_obj[1] == '\0');
 }
 
 // The state file text the runtime parses.
@@ -119,8 +121,8 @@ inline std::string ShadowedSceneLine() {
 	return std::string(kKeyLabel) + "  (physics key now, see below)";
 }
 enum class KeyAction : uint8_t { None, Cycle, Show };
-inline constexpr KeyAction ActionFor(bool is_zero_key, bool shift) noexcept {
-	return !is_zero_key ? KeyAction::None : shift ? KeyAction::Show : KeyAction::Cycle;
+inline constexpr KeyAction ActionFor(bool is_key, bool shift) noexcept {
+	return !is_key ? KeyAction::None : shift ? KeyAction::Show : KeyAction::Cycle;
 }
 
 // The state machine: the current mode and the press counter. Not thread safe (the caller locks).
