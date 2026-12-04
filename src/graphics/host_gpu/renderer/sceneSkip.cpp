@@ -171,8 +171,8 @@ PhysRuntime& P() {
 		p->path = PhysLive::StatePath(std::getenv("NPS5_PHYS_LIVE_FILE"), std::getenv("TMPDIR"),
 		                              ProcessId());
 		WritePhysState(*p); // seq 0: the launch state (the runtime never switches on seq 0)
-		std::fprintf(stderr, "[physkey] key %s on: start mode %s, state file %s\n", PhysLive::kKeyLabel,
-		             PhysLive::ModeName(p->ctl.Current()), p->path.c_str());
+		std::fprintf(stderr, "[physkey] key %s on: start mode %s, state file %s\n",
+		             PhysLive::kKeyLabel, PhysLive::ModeName(p->ctl.Current()), p->path.c_str());
 		return p;
 	}();
 	return *rt;
@@ -308,7 +308,8 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 	}
 	if (PhysKeyEnabled()) {
 		for (auto& l: lines) { // the scenery line of the same digit is shadowed by the physics key
-			if (PhysLive::ShadowsSceneLine(l.text)) l = {PhysLive::ShadowedSceneLine(), PanelKind::Dim};
+			if (PhysLive::ShadowsSceneLine(l.text))
+				l = {PhysLive::ShadowedSceneLine(), PanelKind::Dim};
 		}
 		auto&                       p = P();
 		std::lock_guard<std::mutex> lock(p.mu);

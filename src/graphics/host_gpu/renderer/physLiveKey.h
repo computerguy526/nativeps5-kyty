@@ -3,7 +3,8 @@
 // nps5 playtest: the live physics mode key (NPS5_PHYS_LIVE_KEY=1, default off: nothing is read,
 // nothing is written, key 9 keeps its scenery meaning).
 // Key: 9 (was 0; moved 2026-12-04 so the local cheat keys keep 0 and -). With the switch on, 9 and
-// Shift+9 are the physics key and the scenery "9 other" toggle is shadowed (its panel line says so).
+// Shift+9 are the physics key and the scenery "9 other" toggle is shadowed (its panel line says
+// so).
 //
 // Key 9 (number row or numpad) cycles the physics dt handling of the recompiled title's [physsub]
 // runtime, so one session can compare flicker:
@@ -20,8 +21,9 @@
 // The start mode shown before any press is derived from the launch switches
 // (NPS5_PHYS_SUBSTEP_WORLD_CLAMP / NPS5_PHYS_DTCLAMP_OBJ / NPS5_PHYS_SUBSTEP(_WORLD)).
 //   NPS5_PHYS_LIVE_OBJONLY=1  a title whose physics has no world step shim, only object dt clamps
-//                             (PPSA01325): key 9 toggles clamp <-> off (the object clamps on / off),
-//                             start = clamp when NPS5_PHYS_DTCLAMP_OBJ selects slots, else off.
+//                             (PPSA01325): key 9 toggles clamp <-> off (the object clamps on /
+//                             off), start = clamp when NPS5_PHYS_DTCLAMP_OBJ selects slots, else
+//                             off.
 //
 // This header is pure (no emulator, no SDL, no files) so tests/PhysLiveKeyTests.cpp is a plain
 // executable. The runtime half (environment, file, toast, help panel line) is in sceneSkip.cpp.
@@ -104,14 +106,18 @@ inline std::string StatePath(const char* file, const char* tmpdir, long pid) {
 
 // The key: physical 9 on the number row or the numpad (kKeyDigit; the caller maps the scancode to
 // the digit 0..9 or -1, as the scenery keys do).
-inline constexpr int  kKeyDigit = 9;
+inline constexpr int  kKeyDigit   = 9;
 inline constexpr char kKeyLabel[] = "9";
-inline constexpr bool IsKeyDigit(int digit) noexcept { return digit == kKeyDigit; }
+inline constexpr bool IsKeyDigit(int digit) noexcept {
+	return digit == kKeyDigit;
+}
 // The scenery panel line of the same digit ("9  ...") is shadowed while the physics key is on.
 inline bool ShadowsSceneLine(std::string_view line) noexcept {
 	return line.size() >= 3 && line[0] == kKeyLabel[0] && line[1] == ' ' && line[2] == ' ';
 }
-inline std::string ShadowedSceneLine() { return std::string(kKeyLabel) + "  (physics key now, see below)"; }
+inline std::string ShadowedSceneLine() {
+	return std::string(kKeyLabel) + "  (physics key now, see below)";
+}
 enum class KeyAction : uint8_t { None, Cycle, Show };
 inline constexpr KeyAction ActionFor(bool is_zero_key, bool shift) noexcept {
 	return !is_zero_key ? KeyAction::None : shift ? KeyAction::Show : KeyAction::Cycle;
@@ -140,13 +146,13 @@ public:
 	[[nodiscard]] std::string Line2() const { return What(); }
 	// The help panel (key 4) line.
 	[[nodiscard]] std::string PanelLine() const {
-		return std::string(kKeyLabel) + "  physics    " + ModeName(m_mode) + "   (" + What() + ")  " +
-		       kKeyLabel + " cycles, Shift+" + kKeyLabel + " shows";
+		return std::string(kKeyLabel) + "  physics    " + ModeName(m_mode) + "   (" + What() +
+		       ")  " + kKeyLabel + " cycles, Shift+" + kKeyLabel + " shows";
 	}
 	// "[physkey] key 9: seq 3 -> clamp-noobj (state file ...)"
 	[[nodiscard]] std::string LogLine(std::string_view path) const {
-		return std::string("[physkey] key ") + kKeyLabel + ": seq " + std::to_string(m_seq) + " -> " + ModeName(m_mode) +
-		       " (state file " + std::string(path) + ")";
+		return std::string("[physkey] key ") + kKeyLabel + ": seq " + std::to_string(m_seq) +
+		       " -> " + ModeName(m_mode) + " (state file " + std::string(path) + ")";
 	}
 
 private:
@@ -154,8 +160,8 @@ private:
 		return m_obj_only ? ModeWhatObjOnly(m_mode) : ModeWhat(m_mode);
 	}
 	bool     m_obj_only = false;
-	Mode     m_mode = Mode::Clamp;
-	uint32_t m_seq  = 0;
+	Mode     m_mode     = Mode::Clamp;
+	uint32_t m_seq      = 0;
 };
 
 } // namespace Libs::Graphics::PhysLive
