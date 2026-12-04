@@ -1,12 +1,14 @@
 #pragma once
 
-// Who owns a number-row / numpad key in the game window (window.cpp ProcessEvent). One place for the
-// precedence of the three opt-in key sets, so it is a test and not an accident of the code order:
+// Who owns a number-row / numpad key in the game window (window.cpp ProcessEvent). One place
+// for the precedence of the three opt-in key sets, so it is a test and not an accident of the
+// code order:
 //
-//   1. physics key  (NPS5_PHYS_LIVE_KEY=1): 9 and Shift+9. It wins over the scenery key 9 ("other"),
-//                   whose help-panel line then says it is shadowed (physLiveKey.h). Reason: the
-//                   physics key is a switch the player names on purpose for a session, while the
-//                   scenery keys come as a set (4-9); key 6 (flowers) and the rest stay usable.
+//   1. physics key  (NPS5_PHYS_LIVE_KEY=1): 9 and Shift+9. It wins over the scenery key 9
+//                   ("other"), whose help-panel line then says it is shadowed (physLiveKey.h). The
+//                   reason: the physics key is a switch the player names on purpose for a session,
+//                   while the scenery keys come as a set (4-9); key 6 (flowers) and the rest stay
+//                   usable.
 //   2. cheat keys   (NPS5_CHEAT_KEYS=1, needs KYTY_SCENE_KEYS=1 for the panel and the toast, and a
 //                   binary with the cheat patch points): 0 and minus.
 //   3. scenery keys (KYTY_SCENE_KEYS=1): 4 help, 5 preset, 6 flowers, 7 grass, 8 moss, 9 other.
