@@ -1,4 +1,4 @@
-// LOCAL cheat keys (never in a release or public repo, same policy as KK_BLAME): in-game on/off of
+// Cheat keys (opt-in, off by default; shipped since v1.4.8): in-game on/off of
 // the translated title's run-time patch points "cheat_jump" (infinite jumps) and "cheat_godmode"
 // (invincibility) through the recompiler's nps5_patches_live_set.
 //
@@ -6,7 +6,7 @@
 //   infinite jumps on/off, - = invincible on/off
 //                       (physical number-row 0 / minus, numpad 0 / minus too: 1-9 are taken by the
 //                       keyboard-pad cycles and the scenery keys). Shown in the help panel (4) as
-//                       the "Cheats (local build)" section, and only when the running binary has
+//                       the "Cheats" section, and only when the running binary has
 //                       the patch points (nps5_patches_* symbols and both keys found). Default off:
 //                       the keys then reach the game as before.
 //
@@ -90,7 +90,7 @@ public:
 			e.on      = v != 0;
 			r.changed = true;
 			r.line1   = std::string(e.label) + (e.on ? ": ON" : ": OFF");
-			r.line2   = "cheat (local build)";
+			r.line2   = "cheat (opt-in)";
 		}
 		return r;
 	}
@@ -99,7 +99,7 @@ public:
 	[[nodiscard]] std::vector<SceneSkip::PanelLine> MakePanel() const {
 		std::vector<SceneSkip::PanelLine> out;
 		if (!m_enabled) return out;
-		out.push_back({"Cheats (local build)", SceneSkip::PanelKind::Heading});
+		out.push_back({"Cheats", SceneSkip::PanelKind::Heading});
 		for (const auto& e: m_e) {
 			std::string line = std::string(e.keycap) + "  " + e.label;
 			while (line.size() < 22)

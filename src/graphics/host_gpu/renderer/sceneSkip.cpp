@@ -76,7 +76,7 @@ Runtime& R() {
 		if (const char* s = std::getenv("KYTY_SCENE_STATE_FILE"); s != nullptr) r->state_path = s;
 		r->ctl.Init(r->table);
 		StartKeyScript(*r);
-		CheatKeys::StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (local cheat build, default off)
+		CheatKeys::StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (opt-in cheat keys, default off)
 		return r;
 	}();
 	return *rt;
@@ -323,7 +323,7 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		n++;
 	}
 	return CheatKeys::AppendPanel(out, n,
-	                              cap); // the local cheat section (empty unless NPS5_CHEAT_KEYS=1
+	                              cap); // the cheat section (empty unless NPS5_CHEAT_KEYS=1
 	                                    // and the binary has the patch points)
 }
 

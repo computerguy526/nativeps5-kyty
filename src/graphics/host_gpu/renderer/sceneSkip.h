@@ -747,7 +747,7 @@ struct PanelText {
 inline constexpr size_t kPanelMaxLines = 20;
 [[nodiscard]] bool      PanelWanted() noexcept;
 size_t PanelView(PanelText* out, size_t cap, float& alpha); // lines written; 0 = closed
-// A toast from outside the scenery keys (the local cheat keys); needs KYTY_SCENE_KEYS=1 (it hosts
+// A toast from outside the scenery keys (the cheat keys); needs KYTY_SCENE_KEYS=1 (it hosts
 // the toast).
 void ShowToast(const std::string& line1, const std::string& line2);
 

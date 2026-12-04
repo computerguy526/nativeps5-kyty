@@ -1,4 +1,4 @@
-// LOCAL cheat keys: unit tests of the pure model (renderer/cheatKeys.h). Standalone:
+// Cheat keys (opt-in): unit tests of the pure model (renderer/cheatKeys.h). Standalone:
 //   clang++ -std=c++20 -O2 -Isrc tests/CheatKeysTests.cpp -o /tmp/cheat_keys_tests && /tmp/cheat_keys_tests
 // CMake target: cheat_keys_tests. SYNTHETIC patch tables only.
 #include "graphics/host_gpu/renderer/cheatKeys.h"
@@ -94,7 +94,7 @@ static void TestInitialAndFailure() {
 	auto c = Make(f, true);
 	CHECK(c.At(0).on && !c.At(1).on);
 	auto lines = c.MakePanel();
-	CHECK(lines.size() == 3 && lines[0].text == "Cheats (local build)");
+	CHECK(lines.size() == 3 && lines[0].text == "Cheats");
 	CHECK(lines[1].text.find("0  Infinite jumps") == 0 && lines[1].text.find("ON") != std::string::npos && lines[1].kind == PanelKind::On);
 	CHECK(lines[2].text.find("-  Invincible") == 0 && lines[2].text.find("OFF") != std::string::npos && lines[2].kind == PanelKind::Off);
 	f.resolved = false; // the game has not started: the setter refuses

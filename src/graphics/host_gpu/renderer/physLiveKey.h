@@ -2,7 +2,7 @@
 
 // nps5 playtest: the live physics mode key (NPS5_PHYS_LIVE_KEY=1, default off: nothing is read,
 // nothing is written, key 9 keeps its scenery meaning).
-// Key: 9 (was 0; moved 2026-12-04 so the local cheat keys keep 0 and -). With the switch on, 9 and
+// Key: 9 (was 0; moved 2026-12-04 so the cheat keys keep 0 and -). With the switch on, 9 and
 // Shift+9 are the physics key and the scenery "9 other" toggle is shadowed (its panel line says
 // so).
 //
