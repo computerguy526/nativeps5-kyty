@@ -171,7 +171,7 @@ PhysRuntime& P() {
 		p->path = PhysLive::StatePath(std::getenv("NPS5_PHYS_LIVE_FILE"), std::getenv("TMPDIR"),
 		                              ProcessId());
 		WritePhysState(*p); // seq 0: the launch state (the runtime never switches on seq 0)
-		std::fprintf(stderr, "[physkey] key 0 on: start mode %s, state file %s\n",
+		std::fprintf(stderr, "[physkey] key %s on: start mode %s, state file %s\n", PhysLive::kKeyLabel,
 		             PhysLive::ModeName(p->ctl.Current()), p->path.c_str());
 		return p;
 	}();
@@ -187,7 +187,7 @@ bool PhysKeyEnabled() noexcept {
 
 bool HandlePhysKey(bool shift, bool pressed) {
 	if (!PhysKeyEnabled()) return false;
-	if (!pressed) return true; // up / repeat of key 0 never reach the game either
+	if (!pressed) return true; // up / repeat of the physics key (9) never reach the game either
 	auto&       p = P();
 	std::string h, l2;
 	{
@@ -307,6 +307,9 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		lines = r.ctl.MakePanel(r.table, r.scene);
 	}
 	if (PhysKeyEnabled()) {
+		for (auto& l: lines) { // the scenery line of the same digit is shadowed by the physics key
+			if (PhysLive::ShadowsSceneLine(l.text)) l = {PhysLive::ShadowedSceneLine(), PanelKind::Dim};
+		}
 		auto&                       p = P();
 		std::lock_guard<std::mutex> lock(p.mu);
 		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});

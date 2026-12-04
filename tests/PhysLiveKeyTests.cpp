@@ -58,6 +58,21 @@ int main() {
   CHECK(ActionFor(true, false) == KeyAction::Cycle);
   CHECK(ActionFor(true, true) == KeyAction::Show);
 
+  // the key (2026-12-04): 9 / Shift+9, never 0 or - (the local cheat keys)
+  CHECK(kKeyDigit == 9 && IsKeyDigit(9) && !IsKeyDigit(0) && !IsKeyDigit(-1));
+  CHECK(ActionFor(IsKeyDigit(9), false) == KeyAction::Cycle);
+  CHECK(ActionFor(IsKeyDigit(9), true) == KeyAction::Show);
+  CHECK(ActionFor(IsKeyDigit(0), false) == KeyAction::None && ActionFor(IsKeyDigit(0), true) == KeyAction::None);
+  CHECK(ShadowsSceneLine("9  Other      ON    instant") && !ShadowsSceneLine("8  Moss") &&
+        !ShadowsSceneLine("9") && !ShadowsSceneLine("90 x") && !ShadowsSceneLine(""));
+  CHECK(ShadowedSceneLine().find("9  ") == 0 && !ShadowsSceneLine("0  physics"));
+  {
+    Controller k;
+    k.Init(Mode::Clamp);
+    CHECK(k.PanelLine().find("9 cycles, Shift+9 shows") != std::string::npos &&
+          k.PanelLine().find(" 0 ") == std::string::npos);
+  }
+
   // the switch
   CHECK(EnvIsOne("1") && !EnvIsOne("0") && !EnvIsOne("11") && !EnvIsOne("") &&
         !EnvIsOne(nullptr));
@@ -68,10 +83,10 @@ int main() {
   CHECK(c.Seq() == 0 && c.Current() == Mode::Clamp);
   CHECK(c.Cycle() == Mode::Split && c.Seq() == 1);
   CHECK(c.Headline() == "Physics: split");
-  CHECK(c.PanelLine().find("0  physics") == 0 &&
+  CHECK(c.PanelLine().find("9  physics") == 0 &&
         c.PanelLine().find("split") != std::string::npos);
   CHECK(c.LogLine("/t/f") ==
-        "[physkey] key 0: seq 1 -> split (state file /t/f)");
+        "[physkey] key 9: seq 1 -> split (state file /t/f)");
   c.Cycle();
   c.Cycle();
   CHECK(c.Current() == Mode::Off && c.Line2() == "stock dt");
@@ -93,7 +108,7 @@ int main() {
     CHECK(c.ObjOnly() && c.Current() == Mode::Clamp && c.Seq() == 0);
     CHECK(c.Cycle() == Mode::Off && c.Seq() == 1);
     CHECK(c.Line2() == "object dt clamps off (stock dt)");
-    CHECK(c.PanelLine().find("0  physics    off") == 0);
+    CHECK(c.PanelLine().find("9  physics    off") == 0);
     CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 2);
     CHECK(c.PanelLine().find("object dt clamps on") != std::string::npos);
     Controller d;

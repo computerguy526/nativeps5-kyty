@@ -589,11 +589,11 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
-		// nps5 playtest (NPS5_PHYS_LIVE_KEY=1, default off): key 0 cycles the live physics mode
-		// (physLiveKey.h), Shift+0 shows it.
+		// nps5 playtest (NPS5_PHYS_LIVE_KEY=1, default off): key 9 cycles the live physics mode
+		// (physLiveKey.h), Shift+9 shows it (0 and - stay the local cheat keys).
 		if (SceneSkip::PhysKeyEnabled()) {
 			const SDL_Scancode sc = event->key.scancode;
-			const auto act = PhysLive::ActionFor(sc == SDL_SCANCODE_0 || sc == SDL_SCANCODE_KP_0,
+			const auto act = PhysLive::ActionFor(sc == SDL_SCANCODE_9 || sc == SDL_SCANCODE_KP_9,
 			                                     (event->key.mod & SDL_KMOD_SHIFT) != 0);
 			if (act != PhysLive::KeyAction::None &&
 			    SceneSkip::HandlePhysKey(act == PhysLive::KeyAction::Show, pressed)) {

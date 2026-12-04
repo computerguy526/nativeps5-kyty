@@ -2,6 +2,8 @@
 //   clang++ -std=c++20 -O2 -Isrc tests/CheatKeysTests.cpp -o /tmp/cheat_keys_tests && /tmp/cheat_keys_tests
 // CMake target: cheat_keys_tests. SYNTHETIC patch tables only.
 #include "graphics/host_gpu/renderer/cheatKeys.h"
+#include "graphics/host_gpu/renderer/physLiveKey.h"
+#include "graphics/host_gpu/renderer/sceneSkip.h"
 
 #include <cstdio>
 #include <cstring>
@@ -120,7 +122,23 @@ static void TestScript() {
 	CHECK(e.keys.size() == 2 && e.keys[0].key == Key::God && e.keys[1].key == Key::Jump);
 }
 
+// Combined playtest build (cheats + live physics key, 2026-12-04): no digit or minus is claimed by
+// two features: cheats 0 and -, physics 9 (it shadows only scenery 9), scenery 4..8 keep theirs.
+void TestNoClash() {
+	using Libs::Graphics::CheatKeys::KeyFromInput;
+	for (int d = -1; d <= 9; d++) {
+		const bool cheat = KeyFromInput(d, false) != Key::None;
+		const bool phys  = Libs::Graphics::PhysLive::IsKeyDigit(d);
+		CHECK(!(cheat && phys));
+		if (d >= 4 && d <= 8) CHECK(!phys && !cheat && Libs::Graphics::SceneSkip::KeyFromDigit(d) != Libs::Graphics::SceneSkip::Key::None);
+	}
+	CHECK(KeyFromInput(0, false) == Key::Jump && KeyFromInput(-1, true) == Key::God);
+	CHECK(!Libs::Graphics::PhysLive::IsKeyDigit(0) && Libs::Graphics::PhysLive::IsKeyDigit(9));
+	CHECK(Libs::Graphics::PhysLive::ActionFor(Libs::Graphics::PhysLive::IsKeyDigit(0), true) == Libs::Graphics::PhysLive::KeyAction::None); // Shift+0 is not physics any more
+}
+
 int main() {
+	TestNoClash();
 	TestScript();
 	TestKeys();
 	TestGate();
