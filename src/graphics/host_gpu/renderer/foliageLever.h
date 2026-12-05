@@ -13,9 +13,11 @@
 //     Shift+7  FAST cycle (only with `fast` rows): off -> 1 -> 2 -> off.
 //              1 = the listed programs' feedback atomic (a buffer atomic whose result the program
 //                  never reads) is left out: the GPU keeps post-transform vertex reuse;
-//              2 = 1 + the listed export words are aliased (e.g. the previous-frame pose exports
-//                  this frame's pose: no second pose integration; motion vectors keep the camera and
-//                  object motion, lose only the sway between two frames - none under STILL).
+//              2 = 1 + the listed export words are aliased while STILL is on (e.g. the previous-frame
+//                  pose exports this frame's pose: no second pose integration; motion vectors keep the
+//                  camera and object motion, lose only the sway between two frames, which STILL has
+//                  frozen). Without STILL level 2 acts as level 1: with sway on, a zero sway in the
+//                  motion vectors would smear in temporal AA / motion blur.
 //   KYTY_FOLIAGE_START=still=1|still=0|fast=0|fast=1|fast=2 (comma list, e.g. still=1,fast=2).
 //
 // Table (tab separated, # comments). Scene `*` = every scene; ps `-` = any pixel program:
@@ -294,7 +296,8 @@ struct Effect {
 };
 
 // The rows that act in `scene` under `st`: still rows while STILL is on, fast rows at the FAST
-// level; a still row and a fast row of the same program (same vs / ps) merge into one entry.
+// level (export aliases only while STILL is on); a still row and a fast row of the same program
+// (same vs / ps) merge into one entry.
 inline std::vector<Row> SelectActive(const Table& table, std::string_view scene, const State& st) {
 	std::vector<Row> out;
 	for (const auto& r: table.rows) {
@@ -306,6 +309,7 @@ inline std::vector<Row> SelectActive(const Table& table, std::string_view scene,
 			c.alias = {};
 		} else {
 			c.ops = OpsAtLevel(r.ops, st.fast);
+			if (!st.still) c.ops &= ~kOpAlias; // aliases (level 2) only under STILL
 			if (c.ops == 0) continue;
 			c.pins = {};
 			if ((c.ops & kOpAlias) == 0) c.alias = {};
@@ -333,7 +337,12 @@ inline uint32_t SceneRows(const Table& table, std::string_view scene) {
 
 // Programs of `scene` with a fast row (panel count of the S+7 line).
 inline uint32_t SceneFastRows(const Table& table, std::string_view scene) {
-	return static_cast<uint32_t>(SelectActive(table, scene, State {false, kFastMax}).size());
+	// every fast row of the scene counts, whatever the level and STILL (alias-only rows act only under
+	// STILL, so SelectActive without STILL would miss them)
+	Table fast;
+	for (const auto& r: table.rows)
+		if (r.kind == Kind::Fast) fast.rows.push_back(r);
+	return static_cast<uint32_t>(SelectActive(fast, scene, State {true, kFastMax}).size());
 }
 
 // The table has fast rows (the S+7 key and panel line exist).
@@ -483,7 +492,7 @@ inline const char* FastName(uint32_t level) {
 	switch (level) {
 		case 0: return "off";
 		case 1: return "no feedback store";
-		default: return "no store + prev pose = current";
+		default: return "no store + prev pose = current (with STILL)";
 	}
 }
 inline std::string FastHeadline(const State& s) {

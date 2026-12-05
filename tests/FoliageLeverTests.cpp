@@ -281,6 +281,24 @@ static void TestFastSelect() {
 
 // Static key words of the fast variants: none when off, distinct per op set
 // and per alias, alias words only with the alias bit.
+// Level 2 without STILL acts as level 1 (no alias: a zero sway in the motion vectors with sway on
+// would smear); with STILL it adds the aliases. Alias-only rows act only under STILL.
+static void TestFastAliasNeedsStill() {
+  const auto t = ParseTable(kFastTable);
+  const auto f1 = SelectActive(t, "level_a", State{false, 1});
+  const auto f2 = SelectActive(t, "level_a", State{false, 2});
+  CHECK(f2.size() == f1.size());
+  for (size_t i = 0; i < f2.size() && i < f1.size(); i++)
+    CHECK(f2[i].vs == f1[i].vs && f2[i].ops == kOpNoStore && f2[i].alias.count == 0);
+  ActiveSet set;
+  set.Publish(f2);
+  CHECK(!set.Lookup(0xc2, 0, false).Any()); // alias-only row: off without STILL
+  set.Publish(SelectActive(t, "level_a", State{true, 2}));
+  CHECK(set.Lookup(0xc2, 0, false).ops == kOpAlias);
+  CHECK(FastName(2) != std::string(FastName(1)) &&
+        std::string(FastName(2)).find("STILL") != std::string::npos);
+}
+
 static void TestFastStaticKey() {
   ShaderVertexInputInfo base;
   std::vector<uint32_t> k0, k1, k2, k3, k4, k5;
@@ -420,15 +438,16 @@ static void TestPrewarmEffects() {
   const auto t = ParseTable(kPrewarmTable);
   CHECK(t.rows.size() == 5 && t.bad_lines == 0);
   const auto c1 = PrewarmEffects(t, 0xc1, 0, false);
-  CHECK(c1.size() == 5); // still, f1, f2, still+f1, still+f2
+  CHECK(c1.size() == 4); // still, f1 (= f2 without STILL), still+f1, still+f2
   int pins = 0, nostore = 0, alias = 0;
   for (const auto &e : c1) {
     CHECK(e.Any());
     pins += e.pins.count != 0;
     nostore += (e.ops & kOpNoStore) != 0;
     alias += (e.ops & kOpAlias) != 0;
+    CHECK((e.ops & kOpAlias) == 0 || e.pins.count != 0); // an alias variant always has STILL's pins
   }
-  CHECK(pins == 3 && nostore == 4 && alias == 2);
+  CHECK(pins == 3 && nostore == 3 && alias == 1);
   CHECK(PrewarmEffects(t, 0xc2, 0, false).size() == 1);
   CHECK(PrewarmEffects(t, 0xc3, 0, false).size() == 1); // its scene's row
   CHECK(PrewarmEffects(t, 0xc9, 0, false).empty());    // no row: stock only
@@ -582,6 +601,7 @@ int main() {
   TestFastParse();
   TestFastStart();
   TestFastSelect();
+  TestFastAliasNeedsStill();
   TestFastStaticKey();
   TestFastText();
   TestRestoreFoliageWords();
