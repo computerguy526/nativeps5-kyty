@@ -3321,6 +3321,8 @@ static uint32_t EmitLaneOrderedLdsAdd(ValueEmitContext& ctx, const IR::Inst& ins
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
+	// nps5 foliage fast wind: an elided atomic (MemoryInfo::elided) returns nothing anyone reads.
+	if (mem.elided) return ConstantU32(ctx.state, 0);
 	const bool  lane_order = GetCodegenOptions().lds_atomic_order &&
 	                         mem.kind == IR::ResourceKind::Lds &&
 	                         (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicIAdd32 ||
@@ -3390,6 +3392,8 @@ uint32_t EmitAtomic64Operation(ValueEmitContext& ctx, const IR::Inst& inst, uint
 }
 
 uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
+	// nps5 foliage fast wind: an elided atomic (MemoryInfo::elided) returns nothing anyone reads.
+	if (ctx.Memory(inst).elided) return ConstantU64(ctx.state, 0);
 	const auto& mem   = ctx.Memory(inst);
 	auto&       state = ctx.state;
 	if (mem.kind == IR::ResourceKind::IndirectBuffer) {
@@ -3473,6 +3477,7 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem       = ctx.Memory(inst);
+	if (mem.elided) return ConstantU32(ctx.state, 0); // nps5 foliage fast wind (MemoryInfo::elided)
 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::BufferAtomicFMax32;
 	return EmitAtomicUpdate(ctx, inst, mem,
 	                        [max_value](EmitterState& state, uint32_t old, uint32_t value) {
@@ -4153,6 +4158,10 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitAtomicIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (inst.GetOpcode() == IR::ValueOpcode::BufferAtomicInc32 ||
+	    inst.GetOpcode() == IR::ValueOpcode::BufferAtomicDec32) {
+		if (ctx.Memory(inst).elided) return ConstantU32(ctx.state, 0); // nps5 foliage fast wind
+	}
 	const auto op          = inst.GetOpcode();
 	const bool increment   = op == IR::ValueOpcode::SharedAtomicInc32 ||
 	                       op == IR::ValueOpcode::BufferAtomicInc32;

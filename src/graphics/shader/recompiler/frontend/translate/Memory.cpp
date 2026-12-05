@@ -600,12 +600,13 @@ void Translator::BUFFER_STORE(const Decoder::Instruction& inst) {
 }
 
 void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
-	if ((wind_ops & kWindOpNoStore) != 0 && !inst.glc) {
-		// nps5 foliage fast wind (SetWindOps, opt-in): an atomic that returns nothing is only a
-		// store; this variant leaves it out (and so the device fence after it).
-		return;
-	}
-	const auto memory   = MemoryInfoFromDecoded(inst);
+	// nps5 foliage fast wind (SetWindOps, opt-in): an atomic that returns nothing is only a store;
+	// this variant marks it elided: it stays in the IR (binding, flags and write range as the stock
+	// program's, so the pipeline layout is the same), but no backend emits it (nor the device fence
+	// after it).
+	const bool elide    = (wind_ops & kWindOpNoStore) != 0 && !inst.glc;
+	auto       memory   = MemoryInfoFromDecoded(inst);
+	memory.elided       = elide;
 	const auto resource = GetBufferResource(memory);
 	const auto address  = ReadBufferAddress(inst, 1);
 	const auto data_src = MemorySourceAt(inst, 0);

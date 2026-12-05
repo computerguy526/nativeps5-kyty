@@ -8,8 +8,13 @@
 //     src/graphics/shader/shaderStaticKey.cpp -o /tmp/foliage_lever_tests &&
 //     /tmp/foliage_lever_tests
 // CMake target: foliage_lever_tests.
+// Also: the static-key restore of a variant (shaderVertexAliases.h
+// ShaderRestoreFoliageWords), the prewarm states (PrewarmEffects) and the
+// pipeline list expansion (pipeline/foliageListExpand.h) on stand-in types.
 #include "graphics/host_gpu/renderer/foliageLever.h"
+#include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "graphics/shader/shaderVertexAliases.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -330,6 +335,243 @@ static void TestText() {
   CHECK(l.size() < 120); // the panel's line buffer
 }
 
+// A variant's pins / wind ops come back from its static key (journal and list
+// replay store the input info without them).
+static void TestRestoreFoliageWords() {
+  const auto stored_copy = [](const ShaderVertexInputInfo &v) {
+    ShaderVertexInputInfo c = v; // what a replay has: no aliases, no foliage words
+    c.param_alias_mask = 0;
+    c.param_alias_source.fill(0);
+    c.cb_pin_count = 0;
+    c.cb_pin_value = 0;
+    for (auto &o : c.cb_pin_offsets) o = 0;
+    c.wind_ops = 0;
+    c.wind_alias_count = 0;
+    for (int i = 0; i < 4; i++) c.wind_alias_dst[i] = c.wind_alias_src[i] = 0;
+    return c;
+  };
+  int variants = 0;
+  for (int lds = 0; lds < 2; lds++)
+    for (int ucp = 0; ucp < 2; ucp++)
+      for (int alias = 0; alias < 2; alias++)
+        for (int pins = 0; pins <= 4; pins += 2)
+          for (int wind = 0; wind < 3; wind++) {
+            ShaderVertexInputInfo v;
+            v.lds_size_dwords = lds ? 64u : 0u;
+            v.user_clip_planes = ucp ? 3u : 0u;
+            if (alias) {
+              v.param_alias_mask = 0x5u;
+              v.param_alias_source[0] = 7;
+              v.param_alias_source[2] = 9;
+            }
+            v.cb_pin_count = static_cast<uint32_t>(pins);
+            for (int i = 0; i < pins; i++)
+              v.cb_pin_offsets[i] = static_cast<uint16_t>(196 + 4 * i);
+            v.cb_pin_value = pins ? 0x3f800000u : 0u;
+            if (wind >= 1) v.wind_ops = kWindOpNoStore;
+            if (wind == 2) {
+              v.wind_ops |= kWindOpAlias;
+              v.wind_alias_count = 2;
+              v.wind_alias_dst[0] = 7;
+              v.wind_alias_src[0] = 0;
+              v.wind_alias_dst[1] = 8;
+              v.wind_alias_src[1] = 1;
+            }
+            std::vector<uint32_t> key, again;
+            BuildStageStaticKey(v, key);
+            auto r = stored_copy(v);
+            CHECK(ShaderRestoreVertexAliases(r, key));
+            CHECK(ShaderRestoreFoliageWords(r, key));
+            BuildStageStaticKey(r, again);
+            CHECK(again == key);
+            CHECK(r.cb_pin_count == v.cb_pin_count && r.wind_ops == v.wind_ops &&
+                  r.wind_alias_count == v.wind_alias_count);
+            variants++;
+          }
+  CHECK(variants == 72);
+  // Malformed: a pin word whose count says 3 but the key ends: false, cleared.
+  ShaderVertexInputInfo v;
+  std::vector<uint32_t> key;
+  BuildStageStaticKey(v, key);
+  std::vector<uint32_t> bad(key.begin(), key.begin() + 8);
+  bad.push_back(0x7A100000u | (3u << 16u) | 196u);
+  auto r = v;
+  r.cb_pin_count = 2; // stale fields are cleared
+  CHECK(!ShaderRestoreFoliageWords(r, bad));
+  CHECK(r.cb_pin_count == 0 && r.wind_ops == 0);
+  // A wind word with alias pairs but no alias bit: false.
+  std::vector<uint32_t> bad2(key.begin(), key.begin() + 8);
+  bad2.push_back(0x3D1B0000u | (kWindOpNoStore << 8u) | 1u);
+  bad2.push_back(0x0007u);
+  CHECK(!ShaderRestoreFoliageWords(r, bad2) && r.wind_ops == 0);
+  // A stock key: true, nothing set.
+  CHECK(ShaderRestoreFoliageWords(r, key) && r.cb_pin_count == 0 && r.wind_ops == 0);
+}
+
+static const char *kPrewarmTable =
+    "still\t*\t00000000000000c1\t-\t196,200\n"
+    "fast\t*\t00000000000000c1\t-\tnostore,1w=0x\n"
+    "still\t*\t00000000000000c2\t-\t196\n"
+    "still\tlevel_x\t00000000000000c3\t-\t8\n"
+    "fast\t*\t00000000000000c4\t00000000000000d4\tnostore\n";
+
+// Every state the keys reach, each effect once; EffectOf reads as Lookup does.
+static void TestPrewarmEffects() {
+  const auto t = ParseTable(kPrewarmTable);
+  CHECK(t.rows.size() == 5 && t.bad_lines == 0);
+  const auto c1 = PrewarmEffects(t, 0xc1, 0, false);
+  CHECK(c1.size() == 5); // still, f1, f2, still+f1, still+f2
+  int pins = 0, nostore = 0, alias = 0;
+  for (const auto &e : c1) {
+    CHECK(e.Any());
+    pins += e.pins.count != 0;
+    nostore += (e.ops & kOpNoStore) != 0;
+    alias += (e.ops & kOpAlias) != 0;
+  }
+  CHECK(pins == 3 && nostore == 4 && alias == 2);
+  CHECK(PrewarmEffects(t, 0xc2, 0, false).size() == 1);
+  CHECK(PrewarmEffects(t, 0xc3, 0, false).size() == 1); // its scene's row
+  CHECK(PrewarmEffects(t, 0xc9, 0, false).empty());    // no row: stock only
+  CHECK(PrewarmEffects(t, 0xc4, 0xd4, true).size() == 1);
+  CHECK(PrewarmEffects(t, 0xc4, 0xd5, true).empty()); // another pixel program
+  CHECK(PrewarmEffects(t, 0xc4, 0, false).empty());
+  // EffectOf == ActiveSet::Lookup after Publish, every state and program.
+  for (uint32_t still = 0; still < 2; still++)
+    for (uint32_t fast = 0; fast <= kFastMax; fast++) {
+      const auto rows = SelectActive(t, "level_x", State{still != 0, fast});
+      ActiveSet set;
+      set.Publish(rows);
+      for (uint64_t vs : {0xc1ull, 0xc2ull, 0xc3ull, 0xc4ull, 0xc9ull})
+        for (uint64_t ps : {0ull, 0xd4ull})
+          CHECK(EffectOf(rows, vs, ps, ps != 0) == set.Lookup(vs, ps, ps != 0));
+    }
+}
+
+// Stand-ins of PipelineList::File / Resolved / ShaderJournal::Source.
+namespace FakeList {
+struct Source {
+  int kind = 0; // 0 vertex, 1 pixel
+  uint64_t hash = 0;
+  std::vector<uint32_t> static_state;
+};
+struct Shader {
+  uint64_t hash = 0;
+  std::vector<uint32_t> static_state;
+};
+struct Permutation {
+  uint32_t shader = 0;
+  uint32_t push_data_cursor = 0;
+};
+struct Stage {
+  uint32_t permutation = 0;
+  uint64_t bindings = 0;
+};
+struct Pipeline {
+  std::vector<uint16_t> levels;
+  std::vector<Stage> stages;
+  std::vector<uint32_t> words;
+};
+struct File {
+  std::vector<Shader> shaders;
+  std::vector<Permutation> permutations;
+  std::vector<Pipeline> pipelines;
+};
+struct Entry {
+  uint32_t source = 0;
+  uint32_t push_data_cursor = 0;
+};
+struct Resolved {
+  std::vector<Source> sources;
+  std::vector<bool> usable, pending;
+  std::vector<Entry> entries;
+  std::vector<uint32_t> entry_permutation, permutation_entry;
+  std::vector<uint64_t> offsets, back_offsets;
+};
+} // namespace FakeList
+
+static void TestListExpand() {
+  using namespace FakeList;
+  File f;
+  Resolved r;
+  // shaders: 0 = wind VS (hash c1), 1 = PS, 2 = plain VS (hash e1), 3 = unusable wind VS
+  const auto add_shader = [&](int kind, uint64_t hash, bool usable) {
+    f.shaders.push_back({hash, {static_cast<uint32_t>(hash)}});
+    r.sources.push_back({kind, hash, {static_cast<uint32_t>(hash)}});
+    r.usable.push_back(usable);
+    r.pending.push_back(false);
+    r.offsets.push_back(100 + hash);
+    r.back_offsets.push_back(0);
+  };
+  add_shader(0, 0xc1, true);
+  add_shader(1, 0xd1, true);
+  add_shader(0, 0xe1, true);
+  add_shader(0, 0xc1, false);
+  const auto add_perm = [&](uint32_t shader, uint32_t cursor, bool usable) {
+    f.permutations.push_back({shader, cursor});
+    if (usable) {
+      r.entries.push_back({shader, cursor});
+      r.entry_permutation.push_back(static_cast<uint32_t>(f.permutations.size() - 1));
+      r.permutation_entry.push_back(static_cast<uint32_t>(r.entries.size() - 1));
+    } else {
+      r.permutation_entry.push_back(UINT32_MAX);
+    }
+  };
+  add_perm(0, 0, true);  // p0 wind VS
+  add_perm(1, 0, true);  // p1 PS
+  add_perm(2, 0, true);  // p2 plain VS
+  add_perm(0, 4, true);  // p3 wind VS, another push cursor
+  add_perm(3, 0, true);  // p4 unusable source
+  f.pipelines.push_back({{0}, {{0, 11}, {1, 22}}, {1, 2, 3}}); // wind
+  f.pipelines.push_back({{1}, {{0, 11}, {1, 22}}, {4, 5, 6}}); // wind, same VS perm
+  f.pipelines.push_back({{0}, {{2, 33}, {1, 22}}, {7}});       // plain
+  f.pipelines.push_back({{0}, {{3, 44}, {1, 22}}, {8}});       // wind, p3
+  f.pipelines.push_back({{0}, {{4, 55}, {1, 22}}, {9}});       // unusable
+  int calls = 0;
+  const auto is_vertex = [](const Source &s) { return s.kind == 0; };
+  const auto is_pixel = [](const Source &s) { return s.kind == 1; };
+  const auto effects_for = [&](const Source &vs, const Source *ps) {
+    calls++;
+    std::vector<uint32_t> out;
+    if (vs.hash == 0xc1 && ps != nullptr && ps->hash == 0xd1) out = {1, 2, 2, 0};
+    return out; // 2 twice: one variant; 0: the stock key, skipped
+  };
+  const auto make_variant = [](const Source &stock, uint32_t e, Source &out) {
+    out = stock;
+    if (e != 0) out.static_state.push_back(0x3D1B0000u | e);
+    return true;
+  };
+  const auto st = FoliageListExpand::ExpandListVariants(f, r, is_vertex, is_pixel,
+                                                        effects_for, make_variant);
+  CHECK(calls == 4); // the 4 pipelines with a usable vertex stage
+  CHECK(st.pipelines_seen == 3);
+  CHECK(st.sources_added == 2);       // c1 x {1, 2}
+  CHECK(st.permutations_added == 4);  // {p0, p3} x 2
+  CHECK(st.pipelines_added == 6);     // 3 wind pipelines x 2
+  CHECK(f.shaders.size() == 6 && r.sources.size() == 6 && r.usable.size() == 6 &&
+        r.pending.size() == 6 && r.offsets.size() == 6 && r.back_offsets.size() == 6);
+  CHECK(f.permutations.size() == 9 && r.permutation_entry.size() == 9);
+  CHECK(r.entries.size() == r.entry_permutation.size() && r.entries.size() == 9);
+  CHECK(f.pipelines.size() == 11);
+  for (size_t i = 5; i < f.pipelines.size(); i++) {
+    const auto &p = f.pipelines[i];
+    const auto vp = p.stages[0].permutation;
+    CHECK(vp >= 5);
+    const auto k = r.permutation_entry[vp];
+    CHECK(k < r.entries.size() && r.entry_permutation[k] == vp);
+    const auto s = r.entries[k].source;
+    CHECK(s >= 4 && f.permutations[vp].shader == s && r.usable[s]);
+    CHECK(r.sources[s].hash == 0xc1 && r.sources[s].static_state.size() == 2);
+    CHECK(f.shaders[s].static_state == r.sources[s].static_state);
+    CHECK(p.stages[1].permutation == 1 && p.stages[1].bindings == 22); // PS unchanged
+    CHECK(p.stages[0].bindings == 11 || p.stages[0].bindings == 44);   // stock bindings
+    CHECK(r.entries[k].push_data_cursor == f.permutations[vp].push_data_cursor);
+  }
+  CHECK(f.pipelines[5].words == f.pipelines[0].words);
+  CHECK(f.pipelines[7].levels == f.pipelines[1].levels);
+  // A second run adds the same again only for new (pipeline, permutation) pairs: the expanded
+  // pipelines have variant vertex sources (effects_for sees no c1 stock key match change).
+}
+
 int main() {
   TestParse();
   TestStart();
@@ -342,6 +584,9 @@ int main() {
   TestFastSelect();
   TestFastStaticKey();
   TestFastText();
+  TestRestoreFoliageWords();
+  TestPrewarmEffects();
+  TestListExpand();
   std::printf("foliage_lever_tests: %d checks, %d failed\n", g_checks,
               g_failed);
   return g_failed == 0 ? 0 : 1;

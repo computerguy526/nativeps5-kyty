@@ -557,6 +557,13 @@ bool BufferOpBody(Em& e, ValueOpcode op) {
 		});
 		return e.Done();
 	}
+	if (access == IR::BufferAccess::Atomic && mem.elided) {
+		// nps5 foliage fast wind: an elided atomic (MemoryInfo::elided) is not emitted.
+		if (e.inst.GetType() != IR::Type::Void)
+			e.o.Line("    " + e.ctx.Name(e.inst) + " = " +
+			         (e.inst.GetType() == IR::Type::U64 ? "0ul" : "0u") + ";");
+		return e.Done();
+	}
 	if (access == IR::BufferAccess::Atomic) {
 		bool              wide       = false;
 		const auto        aop        = AtomicOf(op, wide);

@@ -69,6 +69,20 @@ Effect ForDraw(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
 	return g_active.Lookup(vs_hash, ps_hash, ps_known);
 }
 
+bool PrewarmEnabled() noexcept {
+	static const bool on = [] {
+		if (!Enabled()) return false;
+		const char* v = std::getenv("KYTY_FOLIAGE_PREWARM");
+		return v == nullptr || *v != '0';
+	}();
+	return on;
+}
+
+std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
+	if (!PrewarmEnabled()) return {};
+	return PrewarmEffects(R().table, vs_hash, ps_hash, ps_known); // the table is read-only after load
+}
+
 void OnKey(std::string& headline, std::string& line2) {
 	if (!Enabled()) return;
 	auto&                       r = R();

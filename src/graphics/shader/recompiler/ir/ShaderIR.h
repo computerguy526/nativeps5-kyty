@@ -81,6 +81,10 @@ struct MemoryInfo {
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
+	// nps5 foliage fast wind (wind_ops nostore): a buffer atomic that returns nothing stays in the
+	// IR, so its binding, flags and write range are the stock program's (same pipeline layout and
+	// bindings hash: the stock pipeline list records serve the variant), but no backend emits it.
+	bool                    elided                                                = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
 		return kind == ResourceKind::Buffer && opcode == ValueOpcode::LoadBufferU32x2 && coherent &&

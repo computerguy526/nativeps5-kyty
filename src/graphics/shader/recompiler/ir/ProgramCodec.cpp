@@ -315,6 +315,7 @@ void Write(CodecWriter& w, const MemoryInfo& v) {
 	w.Bool(v.offen);
 	w.Bool(v.coherent);
 	w.Bool(v.planning_only);
+	w.Bool(v.elided);
 }
 
 void Read(CodecReader& r, MemoryInfo& v) {
@@ -344,6 +345,7 @@ void Read(CodecReader& r, MemoryInfo& v) {
 	v.offen                    = r.Bool();
 	v.coherent                 = r.Bool();
 	v.planning_only            = r.Bool();
+	v.elided                   = r.Bool();
 }
 
 void Write(CodecWriter& w, const BufferResource& v) {

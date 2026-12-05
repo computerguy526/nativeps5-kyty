@@ -57,6 +57,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
+#include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListInt21.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
@@ -156,9 +157,7 @@ namespace {
 
 // nps5 foliage still (KYTY_FOLIAGE_FILE, default off): the listed vertex program's const-buffer
 // pins go into its input info (and so into its static key); every other program is untouched.
-void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps_hash,
-                      bool ps_known) {
-	const auto e      = FoliageLever::ForDraw(vs_hash, ps_hash, ps_known);
+void ApplyFoliageEffect(ShaderVertexInputInfo& info, const FoliageLever::Effect& e) {
 	info.cb_pin_count = e.pins.count;
 	for (uint32_t i = 0; i < 4; i++)
 		info.cb_pin_offsets[i] =
@@ -172,6 +171,11 @@ void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps
 		info.wind_alias_dst[i] = on ? e.alias.dst[i] : uint8_t {0};
 		info.wind_alias_src[i] = on ? e.alias.src[i] : uint8_t {0};
 	}
+}
+
+void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps_hash,
+                      bool ps_known) {
+	ApplyFoliageEffect(info, FoliageLever::ForDraw(vs_hash, ps_hash, ps_known));
 }
 
 Live::Switch g_pipeline_prefetch("KYTY_PIPELINE_PREFETCH", Live::ParseDefaultOff);
@@ -5715,6 +5719,8 @@ struct PipelineCache::ProgramCache {
 			    !ShaderRestoreVertexAliases(input_info, source.static_state)) {
 				input_info.param_alias_mask = 0;
 			}
+			// nps5 foliage: a STILL / FAST variant's pins and wind ops (key words only).
+			(void)ShaderRestoreFoliageWords(input_info, source.static_state);
 		}
 		auto& scratch = ThreadScratch();
 		ProgramKey key;
@@ -9543,6 +9549,8 @@ bool NormalizeListSource(const GraphicContext& graphics, ShaderJournal::Source& 
 			// nps5: keep the list source's PS parameter aliases in the key derived again below.
 			if (!ReplayVertexAliases() || !ShaderRestoreVertexAliases(*info, source.static_state))
 				info->param_alias_mask = 0;
+			// nps5 foliage: keep a STILL / FAST variant source's pins and wind ops in its key.
+			(void)ShaderRestoreFoliageWords(*info, source.static_state);
 			store(*info);
 			return true;
 		}
@@ -9615,6 +9623,44 @@ private:
 
 // The part of InitializePipelineList after Resolve: this device's inputs, the permutations'
 // identities and the log lines. Called again by ResolveUe5List once the runtime code is in.
+// nps5 foliage prewarm (KYTY_FOLIAGE_PREWARM, default on with KYTY_FOLIAGE_FILE): every list
+// pipeline whose vertex program has foliage rows is also replayed in each state the keys can
+// switch to (foliageListExpand.h), so a key press never compiles.
+static void ExpandFoliagePrewarm(PipelineList::File& file, PipelineList::Resolved& resolved) {
+	const auto begin = CompileClockNs();
+	const auto is_vertex = [](const ShaderJournal::Source& s) {
+		return s.kind == ShaderJournal::Kind::Vertex;
+	};
+	const auto is_pixel = [](const ShaderJournal::Source& s) {
+		return s.kind == ShaderJournal::Kind::Pixel;
+	};
+	const auto effects_for = [](const ShaderJournal::Source& vs, const ShaderJournal::Source* ps) {
+		return FoliageLever::PrewarmEffectsLoaded(vs.hash, ps != nullptr ? ps->hash : 0,
+		                                          ps != nullptr);
+	};
+	const auto make_variant = [](const ShaderJournal::Source& stock, const FoliageLever::Effect& e,
+	                             ShaderJournal::Source& out) {
+		auto           info   = std::make_unique<ShaderVertexInputInfo>();
+		constexpr auto stored = ShaderStoredInputInfoSize<ShaderVertexInputInfo>();
+		if (stock.input_info.size() != stored) return false;
+		std::memcpy(static_cast<void*>(info.get()), stock.input_info.data(), stored);
+		info->stage = {};
+		ShaderSanitizeStoredInputInfo(*info);
+		if (!ReplayVertexAliases() || !ShaderRestoreVertexAliases(*info, stock.static_state))
+			info->param_alias_mask = 0;
+		ApplyFoliageEffect(*info, e);
+		out.static_state.clear();
+		BuildStageStaticKey(*info, out.static_state);
+		return true;
+	};
+	const auto st = FoliageListExpand::ExpandListVariants(file, resolved, is_vertex, is_pixel,
+	                                                      effects_for, make_variant);
+	PipelineCacheLog("Pipeline list: foliage prewarm: {} wind pipelines -> {} variant pipelines "
+	                 "({} programs, {} permutations) ({:.0f} ms)",
+	                 st.pipelines_seen, st.pipelines_added, st.sources_added,
+	                 st.permutations_added, static_cast<double>(CompileClockNs() - begin) / 1e6);
+}
+
 struct PipelineCache::ListBuild {
 	PipelineList::File*        file = nullptr;
 	PipelineList::Resolved     resolved;
@@ -9864,6 +9910,7 @@ void PipelineCache::InitializePipelineList() {
 	build.title_id  = title_id;
 	build.version   = version;
 	build.begin     = begin;
+	if (!defer && FoliageLever::PrewarmEnabled()) ExpandFoliagePrewarm(file, build.resolved);
 	m_list          = BuildListState(build);
 	if (defer) {
 		auto ue5               = std::make_unique<Ue5Warm>();

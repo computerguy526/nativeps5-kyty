@@ -415,6 +415,60 @@ struct ActiveSet {
 	}
 };
 
+// The effect of one draw under `rows` (SelectActive's result), as ActiveSet::Lookup reads it
+// after Publish(rows): the first row of the program wins, the same clamps.
+inline Effect EffectOf(const std::vector<Row>& rows, uint64_t vs_hash, uint64_t ps_hash,
+                       bool ps_known) {
+	Effect   e;
+	uint32_t n = 0;
+	for (const auto& r: rows) {
+		if (n++ >= kMaxRows) break;
+		if (r.vs != vs_hash) continue;
+		if (r.has_ps && !(ps_known && r.ps == ps_hash)) continue;
+		e.pins.count = std::min(r.pins.count, kMaxPins);
+		e.pins.value = r.pins.value;
+		for (uint32_t k = 0; k < kMaxPins; k++)
+			e.pins.offset[k] = k < e.pins.count ? r.pins.offset[k] : 0u;
+		e.ops = r.ops;
+		if ((e.ops & kOpAlias) != 0) {
+			e.alias.count = std::min(r.alias.count, kMaxAlias);
+			for (uint32_t k = 0; k < e.alias.count; k++) {
+				e.alias.dst[k] = r.alias.dst[k];
+				e.alias.src[k] = r.alias.src[k];
+			}
+		}
+		return e;
+	}
+	return e;
+}
+
+// Every state the keys can switch to (STILL on / off x FAST 0..kFastMax, or 0 only without fast
+// rows), in every scene the table names: the effects one draw of (vs, ps) can get, each once, the
+// stock one (no effect) left out. The pipeline list prepare builds one variant per entry
+// (KYTY_FOLIAGE_PREWARM), so a key press never compiles.
+inline std::vector<Effect> PrewarmEffects(const Table& table, uint64_t vs_hash, uint64_t ps_hash,
+                                          bool ps_known) {
+	std::vector<Effect> out;
+	bool                listed = false;
+	for (const auto& r: table.rows) listed = listed || r.vs == vs_hash;
+	if (!listed) return out;
+	std::vector<std::string> scenes {"*"};
+	for (const auto& r: table.rows)
+		if (r.vs == vs_hash && std::find(scenes.begin(), scenes.end(), r.scene) == scenes.end())
+			scenes.push_back(r.scene);
+	const uint32_t fast_max = HasFast(table) ? kFastMax : 0u;
+	for (const auto& scene: scenes) {
+		for (uint32_t still = 0; still < 2; still++) {
+			for (uint32_t fast = 0; fast <= fast_max; fast++) {
+				const auto rows = SelectActive(table, scene, State {still != 0, fast});
+				const auto e    = EffectOf(rows, vs_hash, ps_hash, ps_known);
+				if (e.Any() && std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+			}
+		}
+	}
+	return out;
+}
+
 // Toast / panel text.
 inline std::string Headline(const State& s) {
 	return std::string("Foliage sway: ") + (s.still ? "STILL" : "on");
@@ -459,6 +513,12 @@ void OnKey(std::string& headline, std::string& line2);
 void OnFastKey(std::string& headline, std::string& line2);
 // Command-processor flip (sceneSkip.cpp OnCpFlip): the scene of the next draws.
 void OnScene(const std::string& scene);
+// KYTY_FOLIAGE_PREWARM (default 1 while KYTY_FOLIAGE_FILE is given; 0 = off): the pipeline list
+// prepare / replay also builds every switchable state of each listed wind pipeline
+// (PrewarmEffects of the loaded table). Empty when off or the program has no row.
+[[nodiscard]] bool                PrewarmEnabled() noexcept;
+[[nodiscard]] std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash,
+                                                       bool ps_known);
 // The 4 panel lines (empty when off).
 [[nodiscard]] std::vector<std::string> Panel();
 
