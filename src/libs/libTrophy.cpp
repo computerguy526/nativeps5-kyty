@@ -11,13 +11,24 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fmt/format.h>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 namespace Libs {
 
@@ -109,7 +120,8 @@ struct TrophyState {
 	Trophies::UnlockData     unlocks;
 	std::filesystem::path    path;
 	// Guests (players 2+) have no profile: nothing is loaded, saved or announced.
-	bool guest = false;
+	bool      guest = false;
+	TrophyKey key {};
 };
 
 struct TrophyContext {
@@ -117,7 +129,23 @@ struct TrophyContext {
 	TrophyState* state = nullptr;
 };
 
+static void PublishTrophyList(const TrophyState& state);
+
 static std::mutex                            g_trophy_mutex;
+
+// Hosted mode (the ps5recomp runtime owns the file system and the title's identity; Kyty's own
+// file system and system content are not running): the host names the title, the folder the game
+// image is in, the folder the unlock files go under and the console language. Unset, the paths come
+// from Kyty's mounts as before.
+struct HostedTrophyPaths {
+	bool                  set = false;
+	std::string           title_id;
+	std::filesystem::path app0;
+	std::filesystem::path data_root;
+	int                   language = -1;
+};
+static HostedTrophyPaths g_hosted;
+
 static std::map<uint32_t, Trophies::Package> g_packages;
 static std::map<TrophyKey, TrophyState>      g_states;
 static std::map<int, TrophyContext>          g_contexts;
@@ -135,12 +163,25 @@ static TrophyState* LoadTrophyState(TrophyKey key) {
 		return &it->second;
 	}
 	std::string title_id;
-	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	if (g_hosted.set) {
+		title_id = g_hosted.title_id;
+	} else {
+		Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	}
+	// The real file of a path below the game image: the host's folder when hosted, else Kyty's
+	// mount.
+	const auto real_file = [](const std::filesystem::path& relative) {
+		return g_hosted.set ? g_hosted.app0 / relative
+		                    : std::filesystem::path(LibKernel::FileSystem::GetRealFilename(
+		                          "/app0/" + relative.generic_string()));
+	};
 	auto& package = g_packages[key.second];
 	if (package.trophies.empty()) {
 		const auto filename = "/app0/" + Trophies::PackagePath(key.second).generic_string();
-		package = Trophies::LoadPackage(LibKernel::FileSystem::GetRealFilename(filename),
-		                                Config::GetConsoleLanguage());
+		package             = Trophies::LoadPackage(real_file(Trophies::PackagePath(key.second)),
+		                                            g_hosted.set && g_hosted.language >= 0
+		                                                ? g_hosted.language
+		                                                : Config::GetConsoleLanguage());
 		if (package.trophies.empty()) {
 			LOGF("[Trophy] could not load trophy package %s for %s\n", filename.c_str(),
 			     title_id.c_str());
@@ -150,7 +191,7 @@ static TrophyState* LoadTrophyState(TrophyKey key) {
 		     package.trophies.size(), title_id.c_str(), key.second);
 		const auto uds_filename = "/app0/" + Trophies::UdsPackagePath(key.second).generic_string();
 		package.event_rules =
-		    Trophies::LoadUdsRules(LibKernel::FileSystem::GetRealFilename(uds_filename));
+		    Trophies::LoadUdsRules(real_file(Trophies::UdsPackagePath(key.second)));
 		if (package.event_rules.empty()) {
 			LOGF("[Trophy] no supported UDS extraction rules in %s\n", uds_filename.c_str());
 		} else {
@@ -158,11 +199,12 @@ static TrophyState* LoadTrophyState(TrophyKey key) {
 			     package.event_rules.size(), uds_filename.c_str());
 		}
 	}
-	const bool guest = Config::IsGuestUserId(key.first);
-	auto       path  = guest ? std::filesystem::path {}
-	                         : Trophies::UnlocksPath({}, title_id, key.first, key.second);
+	const bool                  guest = Config::IsGuestUserId(key.first);
+	const std::filesystem::path root = g_hosted.set ? g_hosted.data_root : std::filesystem::path {};
+	auto path    = guest ? std::filesystem::path {}
+	                     : Trophies::UnlocksPath(root, title_id, key.first, key.second);
 	auto unlocks = guest ? Trophies::UnlockData {}
-	                     : Trophies::LoadUnlockDataMigrating({}, title_id, key.first, key.second);
+	                     : Trophies::LoadUnlockDataMigrating(root, title_id, key.first, key.second);
 	if (!guest) {
 		for (const auto& [event, rules]: package.event_rules) {
 			for (const auto& rule: rules) {
@@ -173,9 +215,12 @@ static TrophyState* LoadTrophyState(TrophyKey key) {
 			}
 		}
 	}
-	return &g_states
-	            .emplace(key, TrophyState {&package, std::move(unlocks), std::move(path), guest})
-	            .first->second;
+	auto* state =
+	    &g_states
+	         .emplace(key, TrophyState {&package, std::move(unlocks), std::move(path), guest, key})
+	         .first->second;
+	PublishTrophyList(*state);
+	return state;
 }
 
 static int GetTrophyState(int context, TrophyState** state) {
@@ -260,6 +305,97 @@ static void FillGroupInfo(const TrophyState& state, int group_id, const std::str
 	}
 }
 
+// Hosted mode: the trophy list as a file for external viewers (the SwiftUI list of nativeps5):
+// <data_root>/_Trophies/<title>/list_<user>_<service>.json and the icons next to it in
+// icons_<service>/<id>.png. Rewritten (temporary file, then rename) at registration and on every
+// change of the unlock record. The file carries every name; a viewer decides what to show of a
+// locked trophy.
+static void PublishTrophyList(const TrophyState& state) {
+	const auto& key = state.key;
+	if (!g_hosted.set || state.guest || state.path.empty() || state.package == nullptr) {
+		return;
+	}
+	namespace fs              = std::filesystem;
+	const auto      directory = state.path.parent_path();
+	const auto      icon_dir  = directory / ("icons_" + std::to_string(key.second));
+	std::error_code error;
+	fs::create_directories(icon_dir, error);
+	const auto     progress = Trophies::GetProgress(*state.package, state.unlocks);
+	nlohmann::json list;
+	list["version"] = 1;
+	list["titleId"] = g_hosted.title_id;
+	list["title"]   = state.package->title;
+	list["user"]    = key.first;
+	list["service"] = key.second;
+	list["updated"] = std::chrono::duration_cast<std::chrono::seconds>(
+	                      std::chrono::system_clock::now().time_since_epoch())
+	                      .count();
+	list["total"]   = progress.total;
+	list["earned"]  = progress.earned;
+	list["percent"] = progress.Percentage();
+	list["groups"]  = nlohmann::json::array();
+	for (const auto& [id, name]: state.package->groups) {
+		list["groups"].push_back({{"id", id}, {"name", name}});
+	}
+	list["trophies"] = nlohmann::json::array();
+	for (const auto& [id, trophy]: state.package->trophies) {
+		const bool     unlocked = state.unlocks.unlocked.contains(id);
+		nlohmann::json entry;
+		entry["id"]          = id;
+		entry["groupId"]     = trophy.group_id;
+		entry["grade"]       = trophy.grade; // 1 platinum, 2 gold, 3 silver, 4 bronze
+		entry["hidden"]      = trophy.hidden;
+		entry["name"]        = trophy.name;
+		entry["description"] = trophy.description;
+		entry["unlocked"]    = unlocked;
+		entry["progressive"] = trophy.progressive && trophy.target.has_value();
+		if (trophy.progressive && trophy.target) {
+			entry["target"]   = *trophy.target;
+			entry["progress"] = unlocked
+			                        ? *trophy.target
+			                        : Trophies::TrophyProgress(trophy, state.unlocks).value_or(0);
+		}
+		if (const auto stamp = state.unlocks.timestamps.find(id);
+		    unlocked && stamp != state.unlocks.timestamps.end() &&
+		    stamp->second >= Trophies::UnixEpochTick) {
+			entry["unlockedAt"] =
+			    (stamp->second - Trophies::UnixEpochTick) / 1000000; // Unix seconds
+		}
+		if (!trophy.icon_png.empty()) {
+			const auto icon = icon_dir / (std::to_string(id) + ".png");
+			if (!fs::exists(icon, error)) {
+				std::ofstream out(icon, std::ios::binary);
+				out.write(reinterpret_cast<const char*>(trophy.icon_png.data()),
+				          static_cast<std::streamsize>(trophy.icon_png.size()));
+			}
+			entry["icon"] = icon_dir.filename().string() + "/" + std::to_string(id) + ".png";
+		}
+		list["trophies"].push_back(std::move(entry));
+	}
+	const auto path = directory / fmt::format("list_{}_{}.json", key.first, key.second);
+	auto       temp = path;
+	temp += ".tmp";
+	{
+		std::ofstream out(temp, std::ios::binary);
+		out << list.dump(1);
+		if (!out) {
+			LOGF("[Trophy] could not write the trophy list %s\n", temp.string().c_str());
+			return;
+		}
+	}
+	fs::rename(temp, path, error);
+	if (error) {
+		LOGF("[Trophy] could not publish the trophy list %s\n", path.string().c_str());
+	}
+}
+
+// Saves the unlock record and republishes the list.
+static bool SaveTrophyState(TrophyState& state) {
+	const bool saved = Trophies::SaveUnlockData(state.path, state.unlocks);
+	PublishTrophyList(state);
+	return saved;
+}
+
 static void RecordTrophyUnlock(TrophyState& state, int trophy_id, bool from_progress = false) {
 	if (state.guest) {
 		LOGF("[Trophy] guest users cannot earn trophies (trophy %d)\n", trophy_id);
@@ -291,7 +427,7 @@ static void RecordTrophyUnlock(TrophyState& state, int trophy_id, bool from_prog
 		state.unlocks.timestamps.emplace(platinum_id, timestamp);
 		earned.push_back(platinum_id);
 	}
-	if (!Trophies::SaveUnlockData(state.path, state.unlocks)) {
+	if (!SaveTrophyState(state)) {
 		LOGF("[Trophy] could not save unlocks to %s\n", state.path.string().c_str());
 	} else {
 		LOGF("[Trophy] recorded unlock %d: %s\n", trophy_id, found->second.name.c_str());
@@ -568,6 +704,113 @@ LIB_DEFINE(InitNet_1_NpTrophy2) {
 	LIB_FUNC("sysY2FHYff4", LibNpTrophy2::NpTrophy2DestroyContext);
 }
 
+// Hosted mode (hybrid/kytyGpuBridge.cpp): the host names the title, the game image folder, the
+// folder the unlock files go under and the console language (-1: Kyty's setting).
+void ConfigureHosted(const char* title_id, const char* app0, const char* data_root, int language) {
+	std::scoped_lock lock(g_trophy_mutex);
+	g_hosted.set       = title_id != nullptr && title_id[0] != '\0' && app0 != nullptr &&
+	                     app0[0] != '\0' && data_root != nullptr && data_root[0] != '\0';
+	g_hosted.title_id  = title_id != nullptr ? title_id : "";
+	g_hosted.app0      = app0 != nullptr ? app0 : "";
+	g_hosted.data_root = data_root != nullptr ? data_root : "";
+	g_hosted.language  = language;
+}
+
+// Hosted mode, the "Trophies Viewer" item of the menu bar: starts the SwiftUI trophy viewer
+// (nativeps5 tools/trophies) on the folder the unlock files and the published list go under. The
+// viewer is found through NPS5_TROPHY_VIEWER (its executable), else under NPS5_ROOT. One viewer
+// at a time: while the one started earlier is still open nothing new starts. Returns false with
+// the reason in `error` when it cannot be started.
+bool OpenViewer(std::string* error) {
+	auto fail = [error](const char* text) {
+		if (error != nullptr) {
+			*error = text;
+		}
+		return false;
+	};
+#if defined(__APPLE__)
+	std::filesystem::path data_root;
+	{
+		std::scoped_lock lock(g_trophy_mutex);
+		if (!g_hosted.set) {
+			return fail("Trophies are off for this run. Start the title with NPS5_TROPHIES=1.");
+		}
+		data_root = g_hosted.data_root;
+	}
+	static pid_t running = 0;
+	if (running > 0) {
+		int status = 0;
+		if (waitpid(running, &status, WNOHANG) == 0) {
+			return true; // still open
+		}
+		running = 0;
+	}
+	std::vector<std::filesystem::path> candidates;
+	if (const char* viewer = std::getenv("NPS5_TROPHY_VIEWER");
+	    viewer != nullptr && viewer[0] != '\0') {
+		candidates.emplace_back(viewer);
+	}
+	if (const char* root = std::getenv("NPS5_ROOT"); root != nullptr && root[0] != '\0') {
+		for (const char* below: {"nativeps5/tools/trophies", "tools/trophies"}) {
+			candidates.push_back(std::filesystem::path(root) / below /
+			                     ".build/release/NPS5Trophies");
+		}
+	}
+	std::string executable;
+	for (const auto& candidate: candidates) {
+		if (access(candidate.c_str(), X_OK) == 0) {
+			executable = candidate.string();
+			break;
+		}
+	}
+	if (executable.empty()) {
+		return fail("The trophy viewer is not in this app. Pack the app again with "
+		            "tools/pack_standalone_app.py, or set NPS5_TROPHY_VIEWER to its executable.");
+	}
+	const std::string folder = (data_root / "_Trophies").string();
+	char*             argv[] = {executable.data(), const_cast<char*>(folder.c_str()), nullptr};
+	pid_t             pid    = 0;
+	if (posix_spawn(&pid, executable.c_str(), nullptr, nullptr, argv, environ) != 0) {
+		return fail("The trophy viewer could not be started.");
+	}
+	running = pid;
+	return true;
+#else
+	return fail("The trophy viewer is available on macOS only.");
+#endif
+}
+
+// Hosted mode, NPS5_TROPHY_SELFTEST=1 (diagnostic): after `delay_seconds` loads the title's trophy
+// package on its own thread, logs what it found and shows the toast of its first trophy, so the
+// package and the toast can be checked without earning a trophy. Nothing is recorded.
+void HostedSelfTest(unsigned delay_seconds) {
+	std::thread([delay_seconds] {
+		std::this_thread::sleep_for(std::chrono::seconds(delay_seconds));
+		std::filesystem::path app0;
+		int                   language = -1;
+		{
+			std::scoped_lock lock(g_trophy_mutex);
+			if (!g_hosted.set) {
+				return;
+			}
+			app0     = g_hosted.app0;
+			language = g_hosted.language;
+		}
+		const auto package =
+		    Trophies::LoadPackage(app0 / Trophies::PackagePath(0),
+		                          language >= 0 ? language : Config::GetConsoleLanguage());
+		LOGF("[Trophy] self test: %zu trophies, %zu groups, title \"%s\"\n",
+		     package.trophies.size(), package.groups.size(), package.title.c_str());
+		if (package.trophies.empty()) {
+			return;
+		}
+		const auto& trophy = package.trophies.begin()->second;
+		LOGF("[Trophy] self test: toast for trophy %d (grade %d, icon %zu bytes)\n", trophy.id,
+		     trophy.grade, trophy.icon_png.size());
+		Graphics::NotifyTrophyUnlocked(trophy.name, trophy.grade, trophy.icon_png);
+	}).detach();
+}
+
 } // namespace LibNpTrophy2
 
 namespace LibNpUniversalDataSystem {
@@ -744,8 +987,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle,
 			if (LibNpTrophy2::Trophies::UpdateTrophyProgress(*state->package, *trophy_id, *progress,
 			                                                 state->unlocks, changed)) {
 				LibNpTrophy2::RecordTrophyUnlock(*state, *trophy_id, true);
-			} else if (changed &&
-			           !LibNpTrophy2::Trophies::SaveUnlockData(state->path, state->unlocks)) {
+			} else if (changed && !LibNpTrophy2::SaveTrophyState(*state)) {
 				LOGF("[Trophy] could not save trophy progress to %s\n",
 				     state->path.string().c_str());
 			}
@@ -759,7 +1001,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle,
 				LibNpTrophy2::RecordTrophyUnlock(*state, trophy_id, true);
 			}
 			if (result.trophies.empty() && result.stats_changed &&
-			    !LibNpTrophy2::Trophies::SaveUnlockData(state->path, state->unlocks)) {
+			    !LibNpTrophy2::SaveTrophyState(*state)) {
 				LOGF("[Trophy] could not save progress to %s\n", state->path.string().c_str());
 			}
 		}
