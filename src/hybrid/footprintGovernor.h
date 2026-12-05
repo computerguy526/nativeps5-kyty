@@ -126,9 +126,12 @@ private:
 // Published by the poll thread (kytyGpuBridge.cpp), read by the graphics layer.
 inline std::atomic<uint32_t> g_footprint_budget_permille {1000};
 inline std::atomic<bool>     g_footprint_pool_flush {false};
+// Published by the same thread while a level release window is open (hybrid/levelRelease.h).
+inline std::atomic<uint32_t> g_level_budget_permille {1000};
 
 [[nodiscard]] inline uint64_t FootprintScaledBudget(uint64_t budget) {
-	return ScaledBudget(budget, g_footprint_budget_permille.load(std::memory_order_relaxed));
+	return ScaledBudget(budget, std::min(g_footprint_budget_permille.load(std::memory_order_relaxed),
+	                                     g_level_budget_permille.load(std::memory_order_relaxed)));
 }
 
 // Env: unset / empty / not a number in [lo, hi] = fallback.

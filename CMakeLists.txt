@@ -1426,6 +1426,10 @@ target_include_directories(prepare_card_note_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(footprint_governor_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FootprintGovernorTests.cpp")
 target_include_directories(footprint_governor_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 level release: KYTY_LEVEL_RELEASE window state machine (hybrid/levelRelease.h), header only.
+add_executable(level_release_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LevelReleaseTests.cpp")
+target_include_directories(level_release_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 side-host-readback: KYTY_SIDE_HOST_READBACK decision (renderer/cache/sideHostReadback.h), header only.
 add_executable(side_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SideHostReadbackTests.cpp")
 target_include_directories(side_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2283,6 +2287,7 @@ if(BUILD_TESTING)
 	add_test(NAME exit_program_flush COMMAND $<TARGET_FILE:exit_program_flush_tests>)
 	add_test(NAME prepare_card_note COMMAND $<TARGET_FILE:prepare_card_note_tests>)
 	add_test(NAME footprint_governor COMMAND $<TARGET_FILE:footprint_governor_tests>)
+	add_test(NAME level_release COMMAND $<TARGET_FILE:level_release_tests>)
 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	# Upstream's gtest targets (not registered upstream; built by name here).

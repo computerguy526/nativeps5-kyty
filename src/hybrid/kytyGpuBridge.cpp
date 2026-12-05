@@ -32,6 +32,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "hybrid/footprintGovernor.h"
+#include "hybrid/levelRelease.h"
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/mainLoopGate.h"
 #include "hybrid/padMotion.h"
@@ -77,6 +78,7 @@
 #include <dlfcn.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -1209,9 +1211,32 @@ void StartSelfMemoryLimit() {
 		    static_cast<unsigned long long>(probe.LeaveMib()), gov_config.hold_ms,
 		    gov_config.factor_permille / 10);
 	}
-	std::thread([limit, gov_config] {
+	// KYTY_LEVEL_RELEASE=1 (default off): see hybrid/levelRelease.h. A new level (nps5_vfs_phase)
+	// opens one release window: reduced budget factor + one native image pool flush + malloc relief.
+	Hybrid::LevelReleaseConfig level_config;
+	{
+		const char* gate         = std::getenv("KYTY_LEVEL_RELEASE");
+		level_config.enabled     = gate != nullptr && gate[0] == '1' && gate[1] == '\0';
+		level_config.limit_mib   = static_cast<uint64_t>(limit);
+		level_config.grace_ms    = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_GRACE_MS"), 3000, 0, 120000);
+		level_config.window_ms   = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_WINDOW_MS"), 6000, 500, 120000);
+		level_config.min_pct     = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_MIN_PCT"), 60, 10, 98);
+		level_config.factor_permille =
+		    Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_FACTOR_PCT"), 50, 20, 100) * 10;
+		if (level_config.enabled) {
+			std::fprintf(stderr,
+			             "[level-release] on: grace %u ms, window %u ms, from %llu MiB, budget factor %u%%\n",
+			             level_config.grace_ms, level_config.window_ms,
+			             static_cast<unsigned long long>(level_config.limit_mib * level_config.min_pct / 100),
+			             level_config.factor_permille / 10);
+		}
+	}
+	std::thread([limit, gov_config, level_config] {
 		uint64_t                  peak = 0;
 		Hybrid::FootprintGovernor governor(gov_config);
+		Hybrid::LevelRelease      level(level_config);
+		const auto* level_phase =
+		    reinterpret_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "nps5_vfs_phase"));
 		Hybrid::LogGate           log_gate(1000);
 		for (;;) {
 			task_vm_info_data_t    info {};
@@ -1243,6 +1268,28 @@ void StartSelfMemoryLimit() {
 							    static_cast<unsigned long long>(governor.SoftMib()), limit,
 							    governor.FactorPermille() / 10);
 						}
+					}
+				}
+				if (level.Usable() && level_phase != nullptr) {
+					const auto now_ms = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::milliseconds>(
+					        std::chrono::steady_clock::now().time_since_epoch())
+					        .count());
+					const auto action =
+					    level.Step(level_phase->load(std::memory_order_relaxed), mib, now_ms);
+					if (action != Hybrid::LevelRelease::Action::None) {
+						const bool begin = action == Hybrid::LevelRelease::Action::Begin;
+						Hybrid::g_level_budget_permille.store(level.FactorPermille(),
+						                                      std::memory_order_relaxed);
+						if (begin) {
+							Hybrid::g_footprint_pool_flush.store(true, std::memory_order_relaxed);
+							malloc_zone_pressure_relief(nullptr, 0);
+						}
+						std::fprintf(stderr,
+						             "[level-release] %s: footprint %llu MiB (limit %ld), budget "
+						             "factor %u%%, window %u\n",
+						             begin ? "BEGIN" : "end", static_cast<unsigned long long>(mib),
+						             limit, level.FactorPermille() / 10, level.Windows());
 					}
 				}
 				if (mib > static_cast<uint64_t>(limit)) {
