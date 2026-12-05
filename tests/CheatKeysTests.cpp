@@ -141,7 +141,7 @@ static void TestScript() {
 }
 
 // Combined playtest build (cheats + live physics key, 2026-12-04): no digit or minus is claimed by
-// two features: cheats 0 and -, physics 9 (it shadows only scenery 9), scenery 4..8 keep theirs.
+// two features: cheats 0 and -, physics Shift+9 (plain 9 stays scenery 9), scenery 4..8 keep theirs.
 void TestNoClash() {
 	using Libs::Graphics::CheatKeys::KeyFromInput;
 	for (int d = -1; d <= 9; d++) {

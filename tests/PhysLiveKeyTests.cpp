@@ -56,24 +56,24 @@ int main() {
   CHECK(StatePath(nullptr, nullptr, 5) == "/tmp/nps5_physlive_5");
   CHECK(StatePath(nullptr, "", 5) == "/tmp/nps5_physlive_5");
 
-  // key: only 0; shift = show
+  // key: Shift+9 only (USER 2026-12-05); every press cycles, there is no
+  // show-only key
   CHECK(ActionFor(false, false) == KeyAction::None);
   CHECK(ActionFor(false, true) == KeyAction::None);
-  CHECK(ActionFor(true, false) == KeyAction::Cycle);
-  CHECK(ActionFor(true, true) == KeyAction::Show);
+  CHECK(ActionFor(true, false) == KeyAction::None); // plain 9: not physics
+  CHECK(ActionFor(true, true) == KeyAction::Cycle); // Shift+9
 
-  // the key (2026-12-04): 9 / Shift+9, never 0 or - (the cheat keys)
+  // the digit is 9, never 0 or - (the cheat keys); the label says Shift+9
   CHECK(kKeyDigit == 9 && IsKeyDigit(9) && !IsKeyDigit(0) && !IsKeyDigit(-1));
-  CHECK(ActionFor(IsKeyDigit(9), false) == KeyAction::Cycle);
-  CHECK(ActionFor(IsKeyDigit(9), true) == KeyAction::Show);
+  CHECK(std::string(kKeyLabel) == "Shift+9");
+  CHECK(ActionFor(IsKeyDigit(9), false) == KeyAction::None);
+  CHECK(ActionFor(IsKeyDigit(9), true) == KeyAction::Cycle);
   CHECK(ActionFor(IsKeyDigit(0), false) == KeyAction::None && ActionFor(IsKeyDigit(0), true) == KeyAction::None);
-  CHECK(ShadowsSceneLine("9  Other      ON    instant") && !ShadowsSceneLine("8  Moss") &&
-        !ShadowsSceneLine("9") && !ShadowsSceneLine("90 x") && !ShadowsSceneLine(""));
-  CHECK(ShadowedSceneLine().find("9  ") == 0 && !ShadowsSceneLine("0  physics"));
   {
     Controller k;
     k.Init(Mode::Clamp);
-    CHECK(k.PanelLine().find("9 cycles, Shift+9 shows") != std::string::npos &&
+    CHECK(k.PanelLine().find("Shift+9 cycles") != std::string::npos &&
+          k.PanelLine().find("shows") == std::string::npos &&
           k.PanelLine().find(" 0 ") == std::string::npos);
   }
 
@@ -87,10 +87,10 @@ int main() {
   CHECK(c.Seq() == 0 && c.Current() == Mode::Clamp);
   CHECK(c.Cycle() == Mode::Split && c.Seq() == 1);
   CHECK(c.Headline() == "Physics: split");
-  CHECK(c.PanelLine().find("9  physics") == 0 &&
+  CHECK(c.PanelLine().find("Shift+9  physics") == 0 &&
         c.PanelLine().find("split") != std::string::npos);
   CHECK(c.LogLine("/t/f") ==
-        "[physkey] key 9: seq 1 -> split (state file /t/f)");
+        "[physkey] key Shift+9: seq 1 -> split (state file /t/f)");
   c.Cycle();
   c.Cycle();
   CHECK(c.Current() == Mode::Off && c.Line2() == "stock dt");
@@ -112,7 +112,7 @@ int main() {
     CHECK(c.ObjOnly() && c.Current() == Mode::Clamp && c.Seq() == 0);
     CHECK(c.Cycle() == Mode::Off && c.Seq() == 1);
     CHECK(c.Line2() == "object dt clamps off (stock dt)");
-    CHECK(c.PanelLine().find("9  physics    off") == 0);
+    CHECK(c.PanelLine().find("Shift+9  physics    off") == 0);
     CHECK(c.Cycle() == Mode::Clamp && c.Seq() == 2);
     CHECK(c.PanelLine().find("object dt clamps on") != std::string::npos);
     Controller d;
@@ -123,39 +123,68 @@ int main() {
     CHECK(!e.ObjOnly() && e.Cycle() == Mode::Split);
   }
   {
-    // key 9 precedence (hostKeyRoute.h): physics key over scenery key 9; cheats 0 / minus; scenery 4-9
+    // key routing (hostKeyRoute.h, USER 2026-12-05): physics = Shift+9 only; plain 9 = scenery
+    // ("other") or the game; cheats 0 / minus; scenery 4-9
     using Libs::Graphics::KeyRoute::Owner;
+    using Libs::Graphics::KeyRoute::Reserved;
     using Libs::Graphics::KeyRoute::Route;
-    // everything off: every key reaches the game
-    for (int d = -1; d <= 9; d++)
-      CHECK(Route(d, false, false, false, false) == Owner::Game);
-    CHECK(Route(-1, true, false, false, false) == Owner::Game);
-    // scenery keys only: 4-9 scenery (9 = other), 0-3 and minus the game
-    for (int d = 4; d <= 9; d++)
-      CHECK(Route(d, false, false, true, false) == Owner::Scenery);
-    for (int d = 0; d <= 3; d++)
-      CHECK(Route(d, false, false, true, false) == Owner::Game);
-    CHECK(Route(-1, true, false, true, false) == Owner::Game);
-    // physics key AND scenery keys: 9 is physics (wins), 4-8 stay scenery
-    CHECK(Route(9, false, true, true, false) == Owner::Physics);
-    CHECK(Route(9, false, true, true, true) == Owner::Physics);
-    for (int d = 4; d <= 8; d++)
-      CHECK(Route(d, false, true, true, true) == Owner::Scenery);
-    // physics key alone (no scenery keys): 9 physics, every other key the game
-    CHECK(Route(9, false, true, false, false) == Owner::Physics);
-    for (int d = 0; d <= 8; d++)
-      CHECK(Route(d, false, true, false, false) == Owner::Game);
+    // everything off: every key reaches the game, with or without Shift
+    for (int sh = 0; sh <= 1; sh++) {
+      for (int d = -1; d <= 9; d++)
+        CHECK(Route(d, false, sh, false, false, false) == Owner::Game);
+      CHECK(Route(-1, true, sh, false, false, false) == Owner::Game);
+    }
+    // scenery keys only: 4-9 scenery (9 = other) with or without Shift, 0-3 and minus the game
+    for (int sh = 0; sh <= 1; sh++) {
+      for (int d = 4; d <= 9; d++)
+        CHECK(Route(d, false, sh, false, true, false) == Owner::Scenery);
+      for (int d = 0; d <= 3; d++)
+        CHECK(Route(d, false, sh, false, true, false) == Owner::Game);
+      CHECK(Route(-1, true, sh, false, true, false) == Owner::Game);
+    }
+    // plain 9 NEVER toggles physics: with every switch combination it is scenery or the game
+    for (int ph = 0; ph <= 1; ph++)
+      for (int sc = 0; sc <= 1; sc++)
+        for (int ch = 0; ch <= 1; ch++) {
+          const Owner o = Route(9, false, false, ph, sc, ch);
+          CHECK(o != Owner::Physics);
+          CHECK(o == (sc ? Owner::Scenery : Owner::Game));
+        }
+    // Shift+9 NEVER changes scenery while the physics key is on: it is the physics key
+    for (int sc = 0; sc <= 1; sc++)
+      for (int ch = 0; ch <= 1; ch++) {
+        CHECK(Route(9, false, true, true, sc, ch) == Owner::Physics);
+        CHECK(Route(9, false, true, true, sc, ch) != Owner::Scenery);
+      }
+    // physics key AND scenery keys: 4-8 stay scenery with or without Shift, plain 9 scenery
+    for (int sh = 0; sh <= 1; sh++)
+      for (int d = 4; d <= 8; d++)
+        CHECK(Route(d, false, sh, true, true, true) == Owner::Scenery);
+    // physics key alone (no scenery keys): Shift+9 physics, every other key the game
+    CHECK(Route(9, false, true, true, false, false) == Owner::Physics);
+    CHECK(Route(9, false, false, true, false, false) == Owner::Game);
+    for (int sh = 0; sh <= 1; sh++)
+      for (int d = 0; d <= 8; d++)
+        CHECK(Route(d, false, sh, true, false, false) == Owner::Game);
     // cheats need the scenery keys (panel + toast host) and are 0 / minus only
-    CHECK(Route(0, false, false, true, true) == Owner::Cheat);
-    CHECK(Route(-1, true, false, true, true) == Owner::Cheat);
-    CHECK(Route(0, false, true, true, true) == Owner::Cheat);
-    CHECK(Route(-1, true, true, true, true) == Owner::Cheat);
-    CHECK(Route(0, false, false, false, true) == Owner::Game);
+    CHECK(Route(0, false, false, false, true, true) == Owner::Cheat);
+    CHECK(Route(-1, true, false, false, true, true) == Owner::Cheat);
+    CHECK(Route(0, false, false, true, true, true) == Owner::Cheat);
+    CHECK(Route(-1, true, false, true, true, true) == Owner::Cheat);
+    CHECK(Route(0, false, true, true, true, true) == Owner::Cheat);
+    CHECK(Route(0, false, false, false, false, true) == Owner::Game);
     // the physics key never takes 0 or minus (the cheat keys)
-    CHECK(Route(0, false, true, false, false) == Owner::Game);
-    CHECK(Route(-1, true, true, false, false) == Owner::Game);
+    for (int sh = 0; sh <= 1; sh++) {
+      CHECK(Route(0, false, sh, true, false, false) == Owner::Game);
+      CHECK(Route(-1, true, sh, true, false, false) == Owner::Game);
+    }
     // the physics digit is the one physLiveKey.h names
-    CHECK(Route(kKeyDigit, false, true, true, true) == Owner::Physics);
+    CHECK(Route(kKeyDigit, false, true, true, true, true) == Owner::Physics);
+    // pad bindings: a binding has no modifier, so 9 is reserved whenever Shift+9 or 9 is taken
+    CHECK(Reserved(9, false, true, false, false));  // Shift+9 is the physics key
+    CHECK(Reserved(9, false, false, true, false));  // scenery 9
+    CHECK(!Reserved(9, false, false, false, false));
+    CHECK(!Reserved(8, false, true, false, false));
   }
   {
     // keyboard-pad bindings (hostInput.cpp): reserved exactly when the router

@@ -185,18 +185,17 @@ bool PhysKeyEnabled() noexcept {
 	return on;
 }
 
-bool HandlePhysKey(bool shift, bool pressed) {
+bool HandlePhysKey(bool pressed) {
 	if (!PhysKeyEnabled()) return false;
-	if (!pressed) return true; // up / repeat of the physics key (9) never reach the game either
+	if (!pressed)
+		return true; // up / repeat of the physics key (Shift+9) never reach the game either
 	auto&       p = P();
 	std::string h, l2;
 	{
 		std::lock_guard<std::mutex> lock(p.mu);
-		if (!shift) {
-			p.ctl.Cycle();
-			WritePhysState(p);
-			std::fprintf(stderr, "%s\n", p.ctl.LogLine(p.path).c_str());
-		}
+		p.ctl.Cycle();
+		WritePhysState(p);
+		std::fprintf(stderr, "%s\n", p.ctl.LogLine(p.path).c_str());
 		h  = p.ctl.Headline();
 		l2 = p.ctl.Line2();
 	}
@@ -306,11 +305,7 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		std::lock_guard<std::mutex> lock(r.mu);
 		lines = r.ctl.MakePanel(r.table, r.scene);
 	}
-	if (PhysKeyEnabled()) {
-		for (auto& l: lines) { // the scenery line of the same digit is shadowed by the physics key
-			if (PhysLive::ShadowsSceneLine(l.text))
-				l = {PhysLive::ShadowedSceneLine(), PanelKind::Dim};
-		}
+	if (PhysKeyEnabled()) { // Shift+9: the scenery line 9 keeps its meaning (plain 9)
 		auto&                       p = P();
 		std::lock_guard<std::mutex> lock(p.mu);
 		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});

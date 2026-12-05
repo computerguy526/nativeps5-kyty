@@ -590,10 +590,11 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		// The opt-in number keys (all default off: the keys then reach the game as before). Who
-		// owns a key is KeyRoute::Route (hostKeyRoute.h): the physics key 9 (NPS5_PHYS_LIVE_KEY=1)
-		// wins over the scenery key 9, then the cheat keys 0 / minus (NPS5_CHEAT_KEYS=1), then the
-		// scenery keys 4-9 (KYTY_SCENE_KEYS=1; 1-3 stay the keyboard-pad setting cycles). Physical
-		// number row / numpad (scancodes: layout independent; Shift only modifies, e.g. Shift+5).
+		// owns a key is KeyRoute::Route (hostKeyRoute.h): the physics key Shift+9 only
+		// (NPS5_PHYS_LIVE_KEY=1; plain 9 stays the scenery key), then the cheat keys 0 / minus
+		// (NPS5_CHEAT_KEYS=1), then the scenery keys 4-9 (KYTY_SCENE_KEYS=1; 1-3 stay the
+		// keyboard-pad setting cycles). Physical number row / numpad (scancodes: layout
+		// independent; Shift only modifies, e.g. Shift+5).
 		if (SceneSkip::PhysKeyEnabled() || SceneSkip::KeysEnabled()) {
 			const SDL_Scancode sc    = event->key.scancode;
 			const bool         shift = (event->key.mod & SDL_KMOD_SHIFT) != 0;
@@ -607,10 +608,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				digit = 0;
 			}
 			const bool scene_keys = SceneSkip::KeysEnabled();
-			switch (KeyRoute::Route(digit, minus, SceneSkip::PhysKeyEnabled(), scene_keys,
+			switch (KeyRoute::Route(digit, minus, shift, SceneSkip::PhysKeyEnabled(), scene_keys,
 			                        scene_keys && CheatKeys::Enabled())) {
 				case KeyRoute::Owner::Physics:
-					if (SceneSkip::HandlePhysKey(shift, pressed)) return;
+					if (SceneSkip::HandlePhysKey(pressed)) return;
 					break;
 				case KeyRoute::Owner::Cheat:
 					if (CheatKeys::HandleKey(CheatKeys::KeyFromInput(digit, minus), pressed))
