@@ -133,12 +133,15 @@ void EliminateDeadCode(const BlockList& blocks) {
 	EliminateDeadCodeImpl(blocks, nullptr);
 }
 
-size_t EliminateDeadCycles(const BlockList& blocks) {
+static size_t EliminateDeadCyclesImpl(const BlockList&                       blocks,
+                                      const std::unordered_set<const Inst*>* keep) {
 	std::unordered_set<const Inst*> live;
 	std::vector<const Inst*>        stack;
 	for (auto* block: blocks) {
 		for (auto& inst: block->Instructions()) {
-			if (inst.MayHaveSideEffects() && live.insert(&inst).second) {
+			const bool root =
+			    inst.MayHaveSideEffects() || (keep != nullptr && keep->contains(&inst));
+			if (root && live.insert(&inst).second) {
 				stack.push_back(&inst);
 			}
 		}
@@ -179,6 +182,14 @@ size_t EliminateDeadCycles(const BlockList& blocks) {
 		}
 	}
 	return dead.size();
+}
+
+size_t EliminateDeadCycles(const BlockList& blocks) {
+	return EliminateDeadCyclesImpl(blocks, nullptr);
+}
+
+size_t EliminateDeadCycles(const BlockList& blocks, const std::unordered_set<const Inst*>& keep) {
+	return EliminateDeadCyclesImpl(blocks, keep.empty() ? nullptr : &keep);
 }
 
 void EliminateDeadCode(const BlockList& blocks, const std::unordered_set<const Inst*>& keep) {

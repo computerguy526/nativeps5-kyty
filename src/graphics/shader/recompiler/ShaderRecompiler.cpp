@@ -1834,6 +1834,15 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		    ir.lane_local || ShaderLanesPerInvocation(ir.stage, ir.wave_size, options.input_info) == 1u;
 		(void)IR::EliminateExecSelects(ir, per_invocation);
 	}
+	if (options.stage == ShaderType::Vertex && options.input_info.vertex != nullptr &&
+	    options.input_info.vertex->wind_ops != 0) {
+		// nps5 foliage fast wind: exec-select elimination drops the false (inactive-lane) arms
+		// that still tied the aliased chain to live registers; sweep the cycles it left dead.
+		const auto removed = IR::EliminateDeadCycles(ir.blocks, IR::PlanTableInstructions(ir));
+		(void)IR::DropDeadPlanReferences(ir);
+		LOGF("%s wind ops 0x%x: %zu dead instructions removed after exec selects\n",
+		     GetDumpLabel(options), options.input_info.vertex->wind_ops, removed);
+	}
 
 	// Copy the export at its original control-flow/EXEC site, not an interface placeholder.
 	// Iterate only original instructions: aliases are never recursively copied.

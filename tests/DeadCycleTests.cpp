@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <unordered_set>
 
 namespace {
 
@@ -82,12 +83,22 @@ void BranchConditionStays() {
 	Check(f.Count() == before, "no instruction removed (condition)");
 }
 
+void KeepRootStays() {
+	Fixture f;
+	const auto seed = f.Emit(ValueOpcode::IAdd32, {Value(uint32_t {7}), Value(uint32_t {8})});
+	const auto step = f.Cycle(seed);
+	const std::unordered_set<const Inst*> keep {step.TryInstruction()}; // a plan-table value
+	Check(EliminateDeadCycles(f.program.blocks, keep) == 0, "a kept value and its cycle stay");
+	Check(EliminateDeadCycles(f.program.blocks) == 3, "without keep: seed, phi and step go");
+}
+
 } // namespace
 
 int main() {
 	DeadCycleGoes();
 	LiveCycleStays();
 	BranchConditionStays();
+	KeepRootStays();
 	std::printf("dead_cycle_tests: %d checks, %d failed\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

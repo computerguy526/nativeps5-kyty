@@ -17,5 +17,7 @@ void EliminateDeadCode(const BlockList& blocks, const std::unordered_set<const I
 // programs with ShaderVertexInputInfo::wind_ops set (ShaderRecompiler.cpp). Returns the number of
 // instructions removed.
 size_t EliminateDeadCycles(const BlockList& blocks);
+// The same with `keep` as extra roots (values the resource plan tables name).
+size_t EliminateDeadCycles(const BlockList& blocks, const std::unordered_set<const Inst*>& keep);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
