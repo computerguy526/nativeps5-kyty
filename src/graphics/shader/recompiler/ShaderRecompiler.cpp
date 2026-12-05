@@ -1633,6 +1633,15 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	IR::ResolveControlFlowIdentities(ir);
 	IR::RemoveIdentities(ir.blocks);
 	IR::EliminateDeadCode(ir.blocks);
+	if (options.stage == ShaderType::Vertex && options.input_info.vertex != nullptr &&
+	    options.input_info.vertex->wind_ops != 0) {
+		// nps5 foliage fast wind (opt-in variant): the dropped feedback store / aliased exports leave
+		// loop-carried chains (e.g. the previous-pose integration) with no reader; remove them here
+		// instead of relying on the driver's compiler.
+		const auto removed = IR::EliminateDeadCycles(ir.blocks);
+		LOGF("%s wind ops 0x%x: %zu dead instructions removed\n", GetDumpLabel(options),
+		     options.input_info.vertex->wind_ops, removed);
+	}
 	// KYTY_FOLD_LANE_MASKS (default off): mask reads that fold can make select conditions and phis
 	// identical, so fold until stable; before read-lane elimination, which then sees the folded
 	// EXEC of a lane reduction (x || !x is every lane).

@@ -133,6 +133,54 @@ void EliminateDeadCode(const BlockList& blocks) {
 	EliminateDeadCodeImpl(blocks, nullptr);
 }
 
+size_t EliminateDeadCycles(const BlockList& blocks) {
+	std::unordered_set<const Inst*> live;
+	std::vector<const Inst*>        stack;
+	for (auto* block: blocks) {
+		for (auto& inst: block->Instructions()) {
+			if (inst.MayHaveSideEffects() && live.insert(&inst).second) {
+				stack.push_back(&inst);
+			}
+		}
+	}
+	while (!stack.empty()) {
+		const auto* inst = stack.back();
+		stack.pop_back();
+		for (size_t i = 0; i < inst->NumArgs(); i++) {
+			const auto* arg = inst->Arg(i).TryInstruction();
+			if (arg != nullptr && live.insert(arg).second) {
+				stack.push_back(arg);
+			}
+		}
+	}
+	std::vector<Inst*> dead;
+	for (auto* block: blocks) {
+		for (auto& inst: block->Instructions()) {
+			if (!live.contains(&inst)) {
+				dead.push_back(&inst);
+			}
+		}
+	}
+	if (dead.empty()) {
+		return 0;
+	}
+	for (auto* inst: dead) {
+		inst->Invalidate();
+	}
+	const std::unordered_set<const Inst*> gone(dead.begin(), dead.end());
+	for (auto* block: blocks) {
+		auto& instructions = block->Instructions();
+		for (auto inst = instructions.begin(); inst != instructions.end();) {
+			if (gone.contains(&*inst)) {
+				inst = instructions.erase(inst);
+			} else {
+				inst++;
+			}
+		}
+	}
+	return dead.size();
+}
+
 void EliminateDeadCode(const BlockList& blocks, const std::unordered_set<const Inst*>& keep) {
 	EliminateDeadCodeImpl(blocks, keep.empty() ? nullptr : &keep);
 }

@@ -947,6 +947,20 @@ add_executable(kk_lowering_tests EXCLUDE_FROM_ALL
 target_link_libraries(kk_lowering_tests common fmt::fmt)
 target_include_directories(kk_lowering_tests PRIVATE ${inc_headers})
 
+# nps5 foliage fast wind: IR::EliminateDeadCycles on hand-built IR (synthetic), no GPU.
+add_executable(dead_cycle_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DeadCycleTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Block.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Type.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Program.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
+)
+target_link_libraries(dead_cycle_tests common fmt::fmt)
+target_include_directories(dead_cycle_tests PRIVATE ${inc_headers})
+
 # nps5 kart: raw-vertex pixel inputs through a generated geometry stage (KYTY_PS_PER_VERTEX=gs) and, kart2,
 # as unpacked smooth fields without one (KYTY_PS_PER_VERTEX=unpack); no GPU.
 add_executable(per_vertex_geometry_tests EXCLUDE_FROM_ALL
