@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
-#include "graphics/host_gpu/renderer/foliageLever.h"
 
 #include "common/assert.h"
 #include "common/compileWatch.h"
@@ -34,6 +33,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+#include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -153,6 +153,18 @@
 namespace Libs::Graphics {
 
 namespace {
+
+// nps5 foliage still (KYTY_FOLIAGE_FILE, default off): the listed vertex program's const-buffer
+// pins go into its input info (and so into its static key); every other program is untouched.
+void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps_hash,
+                      bool ps_known) {
+	const auto e      = FoliageLever::ForDraw(vs_hash, ps_hash, ps_known);
+	info.cb_pin_count = e.pins.count;
+	for (uint32_t i = 0; i < 4; i++)
+		info.cb_pin_offsets[i] =
+		    i < e.pins.count ? static_cast<uint16_t>(e.pins.offset[i]) : uint16_t {0};
+	info.cb_pin_value = e.pins.count != 0 ? e.pins.value : 0u;
+}
 
 Live::Switch g_pipeline_prefetch("KYTY_PIPELINE_PREFETCH", Live::ParseDefaultOff);
 Live::Switch g_program_prefetch("KYTY_PIPELINE_PREFETCH_PROGRAMS", Live::ParseDefaultOff);
@@ -12252,15 +12264,12 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	}
 	ApplyClipSpace(m_graphics, context, vertex_info[tess_active ? 2u : 0u], tess_active,
 	               Prospero::IsRectList(user_config.GetPrimType()));
-	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): a listed pair's vertex program variant.
+	// nps5 foliage still (KYTY_FOLIAGE_FILE, default off): a listed vertex program's pinned
+	// variant.
 	if (!tess_active && !mesh_active && vertex_info[0].logical_stage == ShaderType::Vertex &&
 	    FoliageLever::Active()) [[unlikely]] {
-		const auto lever = FoliageLever::ForDraw(vertex_params[0].hash, pixel_params.hash,
-		                                         pixel_active && pixel_params.hash != 0);
-		vertex_info[0].instance_stride = lever.stride > 1 ? lever.stride : 0u;
-		vertex_info[0].cb_pin          = lever.pin;
-		vertex_info[0].cb_pin_offset   = lever.pin ? lever.offset : 0u;
-		vertex_info[0].cb_pin_value    = lever.pin ? lever.value : 0u;
+		ApplyFoliagePins(vertex_info[0], vertex_params[0].hash, pixel_params.hash,
+		                 pixel_active && pixel_params.hash != 0);
 	}
 	static_zone.End();
 	// The program cache locks internally, so no pipeline lock is held across materialization.
@@ -12421,12 +12430,10 @@ PipelineCache::SpeculativeResult PipelineCache::PrepareGraphicsProgramsSpeculati
 	}
 	ApplyClipSpace(m_graphics, context, vertex_info, false,
 	               Prospero::IsRectList(user_config.GetPrimType()));
-	// nps5 foliage levers: a listed pair goes the serial way while a lever is on (only it knows
-	// whether the draw is direct, which thinning needs).
-	if (FoliageLever::Active() &&
-	    FoliageLever::Listed(vertex_params.hash, pixel_params.hash,
-	                         pixel_active && pixel_params.hash != 0)) [[unlikely]] {
-		return SpeculativeResult::Ineligible;
+	// nps5 foliage still: the same pinned variant as the serial path.
+	if (vertex_info.logical_stage == ShaderType::Vertex && FoliageLever::Active()) [[unlikely]] {
+		ApplyFoliagePins(vertex_info, vertex_params.hash, pixel_params.hash,
+		                 pixel_active && pixel_params.hash != 0);
 	}
 	if (vertex_info.user_clip_planes != 0) {
 		return SpeculativeResult::Ineligible; // the serial path places the plane dwords

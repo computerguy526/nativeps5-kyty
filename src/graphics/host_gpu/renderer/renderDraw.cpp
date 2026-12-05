@@ -55,7 +55,6 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
-#include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/watchRange.h"
@@ -10073,20 +10072,12 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	CommitStats::Mark(CommitStats::Phase::Setup);
 	m_mrt_split_slots   = 0;
 	m_mrt_split_allowed = true;
-	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): only a direct draw (its instance count
-	// known here) may get a thinned vertex program; its count is divided below.
-	const FoliageLever::DirectDrawScope foliage_scope(
-	    FoliageLever::Active() && args.offset_source != DrawOffsetSource::IndirectArgs &&
-	    args.gpu_instance_address == 0);
 	const bool prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
 	m_mrt_split_allowed = false;
 	if (!prepared) {
 		m_mrt_split_slots = 0;
 		ResetBindings();
 		return;
-	}
-	if (const auto stride = state.vertex_info[0].instance_stride; stride > 1) [[unlikely]] {
-		draw.instance_count = FoliageLever::ThinnedCount(draw.instance_count, stride);
 	}
 	// KYTY_GPU_INSTANCE_COUNT: the inherited instance count, on the GPU or read here after all.
 	uint64_t gpu_instance_address = args.gpu_instance_address;
@@ -10262,20 +10253,12 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	CommitStats::Mark(CommitStats::Phase::Setup);
 	m_mrt_split_slots   = 0;
 	m_mrt_split_allowed = true;
-	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): only a direct draw (its instance count
-	// known here) may get a thinned vertex program; its count is divided below.
-	const FoliageLever::DirectDrawScope foliage_scope(
-	    FoliageLever::Active() && args.offset_source != DrawOffsetSource::IndirectArgs &&
-	    args.gpu_instance_address == 0);
 	const bool prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
 	m_mrt_split_allowed = false;
 	if (!prepared) {
 		m_mrt_split_slots = 0;
 		ResetBindings();
 		return;
-	}
-	if (const auto stride = state.vertex_info[0].instance_stride; stride > 1) [[unlikely]] {
-		draw.instance_count = FoliageLever::ThinnedCount(draw.instance_count, stride);
 	}
 	// KYTY_GPU_INSTANCE_COUNT: the inherited instance count, on the GPU or read here after all.
 	uint64_t gpu_instance_address = args.gpu_instance_address;

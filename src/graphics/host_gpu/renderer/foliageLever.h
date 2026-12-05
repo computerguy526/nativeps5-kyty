@@ -1,27 +1,24 @@
 #pragma once
 
-// nps5 foliage levers (opt-in look/cost test keys for instanced foliage; default off, nothing is read
-// and nothing runs without the switch):
-//   KYTY_FOLIAGE_FILE=<table>   vertex/pixel program pairs the two levers act on (game data stays in
-//                               the player's local file; this code names no game).
-//   Keys (need KYTY_SCENE_KEYS=1, which hosts the toast and the 4 help panel):
-//     Shift+7  THIN cycle: off -> 1/2 -> 1/4 -> off. A listed direct draw of n instances draws
-//              ceil(n / s) instances and its vertex program runs guest instance k * s for host
-//              instance k (the program variant carries s in its static key), so exactly the guest
-//              instances 0, s, 2s, ... remain: density thins evenly, nothing is truncated.
-//     Shift+8  STILL toggle: the listed vertex programs read a pinned value for one const-buffer
-//              dword (the row's byte offset, e.g. the wind time), so the foliage stops moving.
-//   KYTY_FOLIAGE_START=thin=2,still=1   the state the launch starts with (default all off).
+// nps5 foliage still (opt-in look/cost option for wind-animated foliage; default off, nothing is
+// read and nothing runs without the switch):
+//   KYTY_FOLIAGE_FILE=<table>   the vertex programs the option acts on and the const-buffer dwords
+//                               it pins (game data stays in the title profile / the player's local
+//                               file; this code names no game).
+//   KYTY_FOLIAGE_START=still=1  the launch state (default off): the profile option.
+//   Key (needs KYTY_SCENE_KEYS=1, which hosts the toast and the 4 help panel):
+//     Shift+8  STILL toggle: the listed vertex programs read a pinned value for their listed
+//              const-buffer dwords (e.g. the wind time of this frame and of the previous frame),
+//              so the foliage stops moving and its motion vectors carry no sway.
 //
 // Table (tab separated, # comments). Scene `*` = every scene; ps `-` = any pixel program:
-//   thin   <scene|*> <vs hex> <ps hex|->
-//   still  <scene|*> <vs hex> <ps hex|-> <byte offset> [<value hex u32>, default 0]
-// Apply THIN to every pass that draws the same instances (depth prepass, G-buffer, shadow), or a
-// depth-equal pass shows holes where the prepass still has the dropped instances.
-//
-// Indirect draws (GPU instance count) are never thinned (their count is not known on the CPU).
+//   still  <scene|*> <vs hex> <ps hex|-> <byte offset>[,<byte offset>...] [<value hex u32>]
+// (value default 0).
+// At most kMaxPins offsets per row (dword aligned). A pin acts on scalar const-buffer loads of that
+// immediate byte offset (no SGPR offset) in the listed program only.
 // This header is pure (no emulator, no GPU) so tests/FoliageLeverTests.cpp is a plain executable.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -32,20 +29,23 @@
 
 namespace Libs::Graphics::FoliageLever {
 
-inline constexpr size_t   kMaxRows      = 64; // per scene (the draw path scans only the published ones)
-inline constexpr uint32_t kMaxStride    = 16;
-inline constexpr std::array<uint32_t, 3> kThinCycle {0, 2, 4}; // Shift+7 steps (0 = off)
+inline constexpr size_t   kMaxRows = 128; // per scene (the draw path scans only the published ones)
+inline constexpr uint32_t kMaxPins = 4;   // const-buffer dwords per program
 
-enum class Kind : uint8_t { Thin, Still };
+// The pinned dwords of one program (also the static-key words of its variant).
+struct Pins {
+	uint32_t                       count = 0;
+	std::array<uint32_t, kMaxPins> offset {}; // byte offsets, dword aligned, ascending, unique
+	uint32_t                       value = 0; // the dword every pinned load reads
+	bool                           operator==(const Pins&) const = default;
+};
 
 struct Row {
-	Kind        kind = Kind::Thin;
 	std::string scene; // "*" = every scene
 	uint64_t    vs     = 0;
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
-	uint32_t    offset = 0; // still: const-buffer byte offset (dword aligned)
-	uint32_t    value  = 0; // still: the pinned dword
+	Pins        pins;
 };
 
 struct Table {
@@ -113,6 +113,24 @@ inline bool SceneName(std::string_view s) {
 
 } // namespace Detail
 
+// "196,200" -> ascending unique dword-aligned offsets (1..kMaxPins). false on anything else.
+inline bool ParseOffsets(std::string_view s, Pins& out) {
+	Pins p;
+	for (const auto item: Detail::Split(s, ',')) {
+		uint64_t o = 0;
+		if (!Detail::ParseDec(item, o) || o % 4 != 0 || o >= 0x10000 || p.count >= kMaxPins)
+			return false;
+		for (uint32_t i = 0; i < p.count; i++)
+			if (p.offset[i] == o) return false;
+		p.offset[p.count++] = static_cast<uint32_t>(o);
+	}
+	for (uint32_t i = 1; i < p.count; i++) // insertion sort: the key is order-free
+		for (uint32_t j = i; j > 0 && p.offset[j - 1] > p.offset[j]; j--)
+			std::swap(p.offset[j - 1], p.offset[j]);
+	out = p;
+	return p.count != 0;
+}
+
 inline Table ParseTable(std::string_view text) {
 	Table t;
 	for (auto line: Detail::Split(text, '\n')) {
@@ -121,17 +139,11 @@ inline Table ParseTable(std::string_view text) {
 		if (line.empty() || line.front() == '#') continue;
 		const auto f = Detail::Split(line, '\t');
 		Row        r;
-		bool       ok = false;
-		if (f[0] == "thin" && f.size() == 4) {
-			r.kind = Kind::Thin;
-			ok     = true;
-		} else if (f[0] == "still" && (f.size() == 5 || f.size() == 6)) {
-			r.kind     = Kind::Still;
-			uint64_t o = 0, v = 0;
-			ok         = Detail::ParseDec(f[4], o) && o % 4 == 0 && o < 0x10000;
-			if (ok && f.size() == 6) ok = Detail::ParseHex(f[5], v, 8);
-			r.offset = static_cast<uint32_t>(o);
-			r.value  = static_cast<uint32_t>(v);
+		bool ok = f[0] == "still" && (f.size() == 5 || f.size() == 6) && ParseOffsets(f[4], r.pins);
+		if (ok && f.size() == 6) {
+			uint64_t v   = 0;
+			ok           = Detail::ParseHex(f[5], v, 8);
+			r.pins.value = static_cast<uint32_t>(v);
 		}
 		if (ok) {
 			ok      = Detail::SceneName(f[1]) && Detail::ParseHex(f[2], r.vs) && r.vs != 0;
@@ -150,164 +162,115 @@ inline Table ParseTable(std::string_view text) {
 	return t;
 }
 
-// The lever state the keys change.
+// The state the key changes.
 struct State {
-	uint32_t stride = 0; // 0 = THIN off, else 2 / 4
-	bool     still  = false;
+	bool still                          = false;
 	bool operator==(const State&) const = default;
 };
 
-// "thin=2,still=1" (either part optional; thin 0/1 = off). false on anything else.
+// "still=1" / "still=0". false on anything else.
 inline bool ParseStart(std::string_view spec, State& out) {
-	State s;
-	if (spec.empty()) return false;
-	for (const auto item: Detail::Split(spec, ',')) {
-		const auto eq = item.find('=');
-		if (eq == std::string_view::npos) return false;
-		uint64_t v = 0;
-		if (!Detail::ParseDec(item.substr(eq + 1), v)) return false;
-		const auto name = item.substr(0, eq);
-		if (name == "thin" && v <= kMaxStride)
-			s.stride = v <= 1 ? 0u : static_cast<uint32_t>(v);
-		else if (name == "still" && v <= 1)
-			s.still = v == 1;
-		else
-			return false;
+	if (spec == "still=1" || spec == "still=0") {
+		out.still = spec.back() == '1';
+		return true;
 	}
-	out = s;
-	return true;
+	return false;
 }
 
-// Shift+7: the next THIN step (a stride outside the cycle, e.g. from KYTY_FOLIAGE_START, goes off).
-inline uint32_t NextStride(uint32_t stride) {
-	for (size_t i = 0; i < kThinCycle.size(); i++) {
-		if (kThinCycle[i] == stride) return kThinCycle[(i + 1) % kThinCycle.size()];
-	}
-	return 0;
-}
-
-// Instances a thinned draw carries, and the guest instance its host instance k runs (what the
-// program variant computes).
-[[nodiscard]] inline constexpr uint32_t ThinnedCount(uint32_t instances, uint32_t stride) {
-	return stride <= 1 ? instances : instances / stride + (instances % stride != 0 ? 1u : 0u);
-}
-[[nodiscard]] inline constexpr uint32_t GuestInstance(uint32_t host_instance, uint32_t stride) {
-	return stride <= 1 ? host_instance : host_instance * stride;
-}
-
-// What the levers do to one draw.
+// What the option does to one draw.
 struct Effect {
-	uint32_t stride = 0; // > 1: thin
-	bool     pin    = false;
-	uint32_t offset = 0;
-	uint32_t value  = 0;
-	[[nodiscard]] bool Any() const { return stride > 1 || pin; }
+	Pins               pins;
+	[[nodiscard]] bool Any() const { return pins.count != 0; }
 	bool               operator==(const Effect&) const = default;
 };
 
-// The rows that act in `scene` under `state` (THIN rows only when thin is on, STILL rows only when
-// still is on).
+// The rows that act in `scene` (none while STILL is off).
 inline std::vector<Row> SelectActive(const Table& table, std::string_view scene, const State& st) {
 	std::vector<Row> out;
+	if (!st.still) return out;
 	for (const auto& r: table.rows) {
 		if (r.scene != "*" && r.scene != scene) continue;
-		if (r.kind == Kind::Thin && st.stride <= 1) continue;
-		if (r.kind == Kind::Still && !st.still) continue;
 		if (out.size() < kMaxRows) out.push_back(r);
 	}
 	return out;
 }
 
+// Rows of `scene` whatever the state (panel count).
+inline uint32_t SceneRows(const Table& table, std::string_view scene) {
+	return static_cast<uint32_t>(SelectActive(table, scene, State {true}).size());
+}
+
 // The published rows the draw path reads: a fixed lock-free array, written by one thread at a time
 // (a flip, a key press). A draw that races a publish sees the old or the new set for one draw.
 struct ActiveSet {
-	std::array<std::atomic<uint64_t>, kMaxRows> vs {};
-	std::array<std::atomic<uint64_t>, kMaxRows> ps {};
-	std::array<std::atomic<uint32_t>, kMaxRows> word {}; // bit 0 has_ps, bit 1 still, bits 8.. stride
-	std::array<std::atomic<uint32_t>, kMaxRows> offset {};
-	std::array<std::atomic<uint32_t>, kMaxRows> value {};
-	std::atomic<uint32_t>                       count {0};
+	std::array<std::atomic<uint64_t>, kMaxRows>                       vs {};
+	std::array<std::atomic<uint64_t>, kMaxRows>                       ps {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       has_ps {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       value {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       count_pins {};
+	std::array<std::array<std::atomic<uint32_t>, kMaxPins>, kMaxRows> offset {};
+	std::atomic<uint32_t>                                             count {0};
 
-	void Publish(const std::vector<Row>& rows, uint32_t stride) {
+	void Publish(const std::vector<Row>& rows) {
 		count.store(0, std::memory_order_release);
 		uint32_t n = 0;
 		for (const auto& r: rows) {
 			if (n >= kMaxRows) break;
 			vs[n].store(r.vs, std::memory_order_relaxed);
 			ps[n].store(r.ps, std::memory_order_relaxed);
-			const uint32_t w = (r.has_ps ? 1u : 0u) | (r.kind == Kind::Still ? 2u : 0u) |
-			                   ((r.kind == Kind::Thin ? stride : 0u) << 8u);
-			word[n].store(w, std::memory_order_relaxed);
-			offset[n].store(r.offset, std::memory_order_relaxed);
-			value[n].store(r.value, std::memory_order_relaxed);
+			has_ps[n].store(r.has_ps ? 1u : 0u, std::memory_order_relaxed);
+			value[n].store(r.pins.value, std::memory_order_relaxed);
+			count_pins[n].store(r.pins.count, std::memory_order_relaxed);
+			for (uint32_t i = 0; i < kMaxPins; i++)
+				offset[n][i].store(r.pins.offset[i], std::memory_order_relaxed);
 			n++;
 		}
 		count.store(n, std::memory_order_release);
 	}
 	[[nodiscard]] uint32_t Count() const { return count.load(std::memory_order_relaxed); }
 	// ps_known: the draw has a pixel program. A row with a pixel program never matches one without.
+	// The first matching row wins.
 	[[nodiscard]] Effect Lookup(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) const {
 		Effect     e;
 		const auto n = count.load(std::memory_order_acquire);
 		for (uint32_t i = 0; i < n; i++) {
 			if (vs[i].load(std::memory_order_relaxed) != vs_hash) continue;
-			const uint32_t w = word[i].load(std::memory_order_relaxed);
-			if ((w & 1u) != 0 && !(ps_known && ps[i].load(std::memory_order_relaxed) == ps_hash))
+			if (has_ps[i].load(std::memory_order_relaxed) != 0 &&
+			    !(ps_known && ps[i].load(std::memory_order_relaxed) == ps_hash))
 				continue;
-			if ((w & 2u) != 0) {
-				if (!e.pin) {
-					e.pin    = true;
-					e.offset = offset[i].load(std::memory_order_relaxed);
-					e.value  = value[i].load(std::memory_order_relaxed);
-				}
-			} else if ((w >> 8u) > 1u && e.stride == 0) {
-				e.stride = w >> 8u;
-			}
+			e.pins.count = std::min(count_pins[i].load(std::memory_order_relaxed), kMaxPins);
+			e.pins.value = value[i].load(std::memory_order_relaxed);
+			for (uint32_t k = 0; k < kMaxPins; k++)
+				e.pins.offset[k] =
+				    k < e.pins.count ? offset[i][k].load(std::memory_order_relaxed) : 0u;
+			return e;
 		}
 		return e;
 	}
 };
 
 // Toast / panel text.
-inline std::string ThinText(uint32_t stride) {
-	return stride <= 1 ? std::string("OFF") : "1/" + std::to_string(stride);
+inline std::string Headline(const State& s) {
+	return std::string("Foliage sway: ") + (s.still ? "STILL" : "on");
 }
-inline std::string Headline(bool thin_key, const State& s) {
-	return thin_key ? "Foliage thin: " + ThinText(s.stride)
-	                : std::string("Foliage sway: ") + (s.still ? "STILL" : "on");
-}
-// The two lines the 4 panel adds (counts = rows of the current scene per lever).
-inline std::vector<std::string> PanelLines(const State& s, uint32_t thin_rows, uint32_t still_rows) {
-	return {"S+7 thin      " + ThinText(s.stride) + "   (" + std::to_string(thin_rows) +
-	            " shader pairs, cycles off > 1/2 > 1/4)",
-	        std::string("S+8 sway      ") + (s.still ? "STILL " : "on    ") + "(" +
-	            std::to_string(still_rows) + " shader pairs, frozen wind)"};
+// The line the 4 panel adds (rows = programs of the current scene).
+inline std::string PanelLine(const State& s, uint32_t rows) {
+	return std::string("S+8 sway      ") + (s.still ? "STILL " : "on    ") + "(" +
+	       std::to_string(rows) + " wind programs, frozen wind)";
 }
 
 // ---- runtime half (foliageLever.cpp) ----
 inline ActiveSet g_active;
 
 // KYTY_FOLIAGE_FILE given (read once).
-[[nodiscard]] bool Enabled() noexcept;
+[[nodiscard]] bool        Enabled() noexcept;
 [[nodiscard]] inline bool Active() {
 	return g_active.Count() != 0;
 }
-// The draw being prepared on this thread is a direct draw (instance count known on the CPU):
-// only those may thin. Set by DrawIndex / DrawAuto around their preparation.
-struct DirectDrawScope {
-	DirectDrawScope(bool direct);
-	~DirectDrawScope();
-	DirectDrawScope(const DirectDrawScope&)            = delete;
-	DirectDrawScope& operator=(const DirectDrawScope&) = delete;
-	bool previous;
-};
-// The levers for one draw's programs (stride only on a direct draw).
+// The pins of one draw's vertex program (none while STILL is off).
 [[nodiscard]] Effect ForDraw(uint64_t vs_hash, uint64_t ps_hash, bool ps_known);
-// The speculative (draw-prep) preparation does not know the draw kind: a listed pair goes the
-// serial way while a lever is on.
-[[nodiscard]] bool Listed(uint64_t vs_hash, uint64_t ps_hash, bool ps_known);
-// Window thread: Shift+7 (thin_key) / Shift+8. -> headline and line 2 for the toast.
-void OnKey(bool thin_key, std::string& headline, std::string& line2);
+// Window thread: Shift+8. -> headline and line 2 for the toast.
+void OnKey(std::string& headline, std::string& line2);
 // Command-processor flip (sceneSkip.cpp OnCpFlip): the scene of the next draws.
 void OnScene(const std::string& scene);
 // The 4 panel lines (empty when off).

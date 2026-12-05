@@ -87,7 +87,7 @@ Runtime& R() {
 bool FeatureOn() {
 	static const bool on = std::getenv("KYTY_SCENE_KEYS") != nullptr ||
 	                       std::getenv("KYTY_SCENE_SKIP_FILE") != nullptr ||
-	                       std::getenv("KYTY_FOLIAGE_FILE") != nullptr; // nps5 foliage levers
+	                       std::getenv("KYTY_FOLIAGE_FILE") != nullptr; // nps5 foliage still
 	return on;
 }
 
@@ -219,12 +219,12 @@ bool HandlePhysKey(bool pressed) {
 bool HandleKey(Key key, bool shift, bool pressed) {
 	if (!KeysEnabled()) return false;
 	auto& r = R();
-	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): Shift+7 thin, Shift+8 still. Without the
-	// file Shift+7 / Shift+8 stay grass / moss as before.
-	if (shift && (key == Key::Grass || key == Key::Moss) && FoliageLever::Enabled()) {
+	// nps5 foliage still (KYTY_FOLIAGE_FILE, default off): Shift+8 toggles the wind. Without the
+	// file Shift+8 stays moss as before.
+	if (shift && key == Key::Moss && FoliageLever::Enabled()) {
 		if (!pressed) return true;
 		std::string h, l2;
-		FoliageLever::OnKey(key == Key::Grass, h, l2);
+		FoliageLever::OnKey(h, l2);
 		{
 			PanelClock pc {r.panel_until_ms.load(std::memory_order_acquire)};
 			pc.Extend(NowMs());
@@ -273,7 +273,7 @@ void OnCpFlip() {
 	if (!FeatureOn()) return;
 	auto& r     = R();
 	auto  scene = CurrentScene();
-	FoliageLever::OnScene(scene); // nps5 foliage levers (no-op without KYTY_FOLIAGE_FILE)
+	FoliageLever::OnScene(scene); // nps5 foliage still (no-op without KYTY_FOLIAGE_FILE)
 	std::lock_guard<std::mutex> lock(r.mu);
 	if (scene != r.scene) {
 		r.scene = std::move(scene);
@@ -332,7 +332,7 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		std::lock_guard<std::mutex> lock(p.mu);
 		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});
 	}
-	for (auto& l: FoliageLever::Panel()) // nps5 foliage levers (empty without KYTY_FOLIAGE_FILE)
+	for (auto& l: FoliageLever::Panel()) // nps5 foliage still (empty without KYTY_FOLIAGE_FILE)
 		lines.push_back({std::move(l), PanelKind::Heading});
 	size_t n = 0;
 	for (const auto& l: lines) {

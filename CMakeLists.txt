@@ -752,7 +752,7 @@ target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(scene_skip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SceneSkipTests.cpp")
 target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
-# nps5 foliage levers (opt-in thin / still keys; renderer/foliageLever.h header-only core + the
+# nps5 foliage still (opt-in frozen wind; renderer/foliageLever.h core + the
 # static-key words in shaderStaticKey.cpp), no GPU.
 add_executable(foliage_lever_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FoliageLeverTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/foliageLever.cpp"

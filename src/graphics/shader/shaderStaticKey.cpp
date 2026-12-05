@@ -51,13 +51,13 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 		// KYTY_INDIRECT_VERTEX_BASE: only when set, so other keys stay as they were.
 		key.push_back(0x1B5E0000u | (static_cast<uint32_t>(info.base_vertex_sgpr) & 0xffffu));
 	}
-	if (info.instance_stride > 1) {
-		// nps5 foliage thin lever: only when set, so other keys stay as they were.
-		key.push_back(0x7A1D0000u | (info.instance_stride & 0xffffu));
-	}
-	if (info.cb_pin) {
-		// nps5 foliage still lever: only when set, so other keys stay as they were.
-		key.insert(key.end(), {0x7A1E0000u | (info.cb_pin_offset & 0xffffu), info.cb_pin_value});
+	if (info.cb_pin_count != 0) {
+		// nps5 foliage still: only when set, so other keys stay as they were. One word per offset
+		// (count in bits 16..19), then the value.
+		const uint32_t n = info.cb_pin_count < 4u ? info.cb_pin_count : 4u;
+		for (uint32_t i = 0; i < n; i++)
+			key.push_back(0x7A100000u | (n << 16u) | info.cb_pin_offsets[i]);
+		key.push_back(info.cb_pin_value);
 	}
 	if (info.clip_space.vte_format != 0) {
 		// KYTY_VTE_CNTL: only when set, so other keys stay as they were.

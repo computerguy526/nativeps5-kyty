@@ -475,12 +475,12 @@ void Translator::S_LOAD(const Decoder::Instruction& inst, bool raw) {
 		scalar.offset += component * sizeof(uint32_t);
 		scalar.data_dwords     = 1u;
 		scalar.component_index = component;
-		if (!raw && const_pin && scalar.offset == const_pin_offset &&
+		if (!raw && const_pin_count != 0 && ConstPinned(scalar.offset) &&
 		    (inst.src1.kind == Decoder::OperandKind::Null ||
 		     (inst.src1.kind == Decoder::OperandKind::IntegerInlineConstant &&
 		      inst.src1.value == 0u) ||
 		     (inst.src1.kind == Decoder::OperandKind::LiteralConstant && inst.src1.value == 0u))) {
-			// nps5 foliage still lever (SetConstPin): the pinned dword, no load.
+			// nps5 foliage still (SetConstPins): the pinned dword, no load.
 			loaded[component] = IR::U32(IR::Value(const_pin_value));
 		} else if (!raw) {
 			loaded[component] = ir.Emit(IR::ValueOpcode::ReadConstBuffer, {resource, offset},

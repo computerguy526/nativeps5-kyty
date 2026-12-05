@@ -4,7 +4,8 @@
 //   [--lanes 1|2] [--no-comments] [--loop-cap N (default 262144, 0 = off)]
 //   [--out F.metal] [--manifest F.json (T2 binding manifest)]
 //   [--mode M (emitter mode of a Metal list row: fix6+vsperf, xf=7 ...;
-//   [--thin N] [--pin OFF:HEXVAL] (vertex: the nps5 foliage lever variants, offline check)
+//   [--pin OFF[,OFF...]:HEXVAL] (vertex: the nps5 foliage still variant, offline check)
+//   --dis (RDNA2 disassembly of the picked source instead of MSL; without --hash/--index: every source)
 //   --mode-list)] kyty_msl_dump
 //   --bin <code.bin> [--stage cs] [--wave 64] [--threads X,Y,Z] [--ud N]
 // programs.bin is Kyty's persistent program cache (source records carry the
@@ -13,6 +14,7 @@
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
+#include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/backend/msl/MslXform.h"
 #include "graphics/shader/recompiler/backend/msl/mslEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
@@ -127,12 +129,14 @@ bool VertexInfoFromKey(const std::vector<uint32_t> &k, ShaderVertexInputInfo &v,
       if (v.param_alias_mask & (1u << d))
         v.param_alias_source[d] = k[i++];
   }
-  // nps5 foliage levers (shaderStaticKey.cpp, only when set).
-  if ((k[i] & 0xffff0000u) == 0x7A1D0000u)
-    v.instance_stride = k[i++] & 0xffffu;
-  if ((k[i] & 0xffff0000u) == 0x7A1E0000u && i + 1 < k.size()) {
-    v.cb_pin = true;
-    v.cb_pin_offset = k[i++] & 0xffffu;
+  // nps5 foliage still (shaderStaticKey.cpp, only when set): n offset words, then the value.
+  if ((k[i] & 0xfff00000u) == 0x7A100000u) {
+    const uint32_t n = (k[i] >> 16u) & 0xfu;
+    if (n == 0 || n > 4 || i + n >= k.size())
+      return false;
+    v.cb_pin_count = n;
+    for (uint32_t j = 0; j < n; j++)
+      v.cb_pin_offsets[j] = static_cast<uint16_t>(k[i++] & 0xffffu);
     v.cb_pin_value = k[i++];
   }
   v.clip_space.enabled = k[i++] != 0;
@@ -242,9 +246,8 @@ bool PixelInfoFromKey(const std::vector<uint32_t> &k, ShaderPixelInputInfo &p) {
 // unbounded loop on synthetic input locked up the GPU, 2026-11-18). --loop-cap
 // 0 = off.
 uint32_t g_loop_cap = 1u << 18u;
-uint32_t g_thin = 0;      // --thin N (nps5 foliage thin lever)
-bool g_pin = false;        // --pin OFF:VAL (nps5 foliage still lever)
-uint32_t g_pin_offset = 0;
+uint32_t g_pin_count = 0; // --pin OFF[,OFF...]:VAL (nps5 foliage still)
+uint16_t g_pin_offsets[4] = {};
 uint32_t g_pin_value = 0;
 
 int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
@@ -263,12 +266,11 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
       std::fprintf(stderr, "cannot decode vertex static key (mesh/tess?)\n");
       return 5;
     }
-    // nps5 foliage levers, offline check: --thin N / --pin OFF:VAL (hex value).
-    if (g_thin > 1)
-      vinfo.instance_stride = g_thin;
-    if (g_pin) {
-      vinfo.cb_pin = true;
-      vinfo.cb_pin_offset = g_pin_offset;
+    // nps5 foliage still, offline check: --pin OFF[,OFF...]:VAL (hex value).
+    if (g_pin_count != 0) {
+      vinfo.cb_pin_count = g_pin_count;
+      for (uint32_t j = 0; j < 4; j++)
+        vinfo.cb_pin_offsets[j] = g_pin_offsets[j];
       vinfo.cb_pin_value = g_pin_value;
     }
     if (link_ps) {
@@ -475,7 +477,7 @@ int main(int argc, char **argv) {
   bool mode_given = false;
 
   uint64_t hash = 0;
-  bool have_hash = false, list = false, comments = true;
+  bool have_hash = false, list = false, comments = true, dis = false;
   uint32_t lanes = 0, wave = 64, ud = 16;
   uint32_t stage = static_cast<uint32_t>(ShaderType::Compute),
            threads[3] = {64, 1, 1};
@@ -518,6 +520,8 @@ int main(int argc, char **argv) {
       }
     } else if (a == "--list")
       list = true;
+    else if (a == "--dis")
+      dis = true;
     else if (a == "--kk-layout")
       kk_layout = next();
     else if (a == "--subset")
@@ -532,18 +536,26 @@ int main(int argc, char **argv) {
       SR::Frontend::SetDppAlwaysUpdate(false);
     else if (a == "--no-comments")
       comments = false;
-    else if (a == "--thin" && i + 1 < argc)
-      g_thin = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
     else if (a == "--pin" && i + 1 < argc) {
       const char *v = argv[++i];
       char *end = nullptr;
-      g_pin_offset = static_cast<uint32_t>(std::strtoul(v, &end, 0));
-      if (end == nullptr || *end != ':') {
-        std::fprintf(stderr, "--pin OFF:VAL\n");
+      g_pin_count = 0;
+      for (;;) {
+        const auto o = std::strtoul(v, &end, 0);
+        if (end == v || g_pin_count >= 4 || o % 4 != 0 || o >= 0x10000) {
+          std::fprintf(stderr, "--pin OFF[,OFF...]:VAL (at most 4 dword-aligned offsets)\n");
+          return 2;
+        }
+        g_pin_offsets[g_pin_count++] = static_cast<uint16_t>(o);
+        if (*end != ',')
+          break;
+        v = end + 1;
+      }
+      if (*end != ':') {
+        std::fprintf(stderr, "--pin OFF[,OFF...]:VAL\n");
         return 2;
       }
       g_pin_value = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16));
-      g_pin = true;
     } else if (a == "--loop-cap")
       g_loop_cap = static_cast<uint32_t>(std::strtoul(next(), nullptr, 0));
     else if (a == "--kk-bda")
@@ -625,6 +637,23 @@ int main(int argc, char **argv) {
       }
       return 0;
     }
+    if (dis && !have_hash && index < 0) { // every source (one forked decode each: the decoder EXITs on gaps)
+      for (const auto &src : srcs) {
+        std::fflush(stdout);
+        const pid_t c = fork();
+        if (c == 0) {
+          SR::Decoder::Program pr;
+          SR::Decoder::DecodeProgram(src.code, pr);
+          std::printf("==== %016" PRIx64 " stage=%u words=%zu\n%s\n", src.hash, src.stage, src.code.size(),
+                      SR::Decoder::ProgramToString(pr).c_str());
+          std::fflush(stdout);
+          _exit(0);
+        }
+        int cs = 0;
+        waitpid(c, &cs, 0);
+      }
+      return 0;
+    }
     long pick = index;
     if (have_hash)
       for (size_t i = 0; i < srcs.size(); i++)
@@ -679,6 +708,19 @@ int main(int argc, char **argv) {
   }
   // The frontend EXITs (handler _exit) on unsupported input: run in a child.
   std::fflush(stdout);
+  if (dis) {
+    const pid_t c = fork();
+    if (c == 0) {
+      SR::Decoder::Program pr;
+      SR::Decoder::DecodeProgram(srcs[0].code, pr);
+      std::printf("%s\n", SR::Decoder::ProgramToString(pr).c_str());
+      std::fflush(stdout);
+      _exit(0);
+    }
+    int cs = 0;
+    waitpid(c, &cs, 0);
+    return WIFEXITED(cs) ? WEXITSTATUS(cs) : 1;
+  }
   Src link_src;
   const Src *link_ptr = nullptr;
   Perm link_perm_rec;
