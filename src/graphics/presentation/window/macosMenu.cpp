@@ -382,7 +382,9 @@ void MacosMenuInit(SDL_Window* window) {
 	void* app_menu = NewObj("NSMenu");
 	AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
 	AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
-	AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
+	if (MenuConfig::TrophyViewerItem(EnvLookup)) {
+		AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
+	}
 	AddSeparator(app_menu);
 	const std::string quit_title = "Quit " + app_name;
 	AddItem(app_menu, quit_title.c_str(), "q", kCmdMask, kQuit, s.target);

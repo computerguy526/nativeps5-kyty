@@ -1,6 +1,7 @@
 #include "common/file.h"
 #include "common/localization.h"
 #include "common/trophies.h"
+#include "graphics/presentation/window/macosMenuConfig.h"
 #include "libs/libTrophy.cpp"
 
 #include <chrono>
@@ -684,6 +685,99 @@ void TestReportedEventHle(const std::filesystem::path &directory) {
   Config::Shutdown();
   std::filesystem::current_path(previous);
 }
+
+// The macOS menu bar's "Trophies Viewer" item is there only with
+// NPS5_TROPHIES=1.
+std::map<std::string, std::string> g_menu_env;
+const char *MenuEnv(const char *name) {
+  const auto it = g_menu_env.find(name);
+  return it == g_menu_env.end() ? nullptr : it->second.c_str();
+}
+
+void TestTrophyViewerMenuItem() {
+  using Libs::Graphics::MenuConfig::TrophyViewerItem;
+  g_menu_env.clear();
+  Check(!TrophyViewerItem(MenuEnv), "no menu item without NPS5_TROPHIES");
+  for (const char *off : {"0", "", "yes"}) {
+    g_menu_env["NPS5_TROPHIES"] = off;
+    Check(!TrophyViewerItem(MenuEnv),
+          "no menu item unless NPS5_TROPHIES is exactly 1");
+  }
+  g_menu_env["NPS5_TROPHIES"] = "1";
+  Check(TrophyViewerItem(MenuEnv), "menu item with NPS5_TROPHIES=1");
+}
+
+// Hosted mode (the ps5recomp runtime owns the file system and the title id):
+// the package comes from the host's game image folder, the unlocks and the list
+// a viewer reads go under the host's data root, the list is published at
+// registration and again after an unlock, and a title id that is not a plain
+// name writes nothing.
+void TestHostedList(const std::filesystem::path &directory) {
+  namespace Trophy = Libs::LibNpTrophy2;
+  using namespace Libs::LibNpUniversalDataSystem;
+  const auto app0 = directory / "hosted_app0";
+  const auto data = directory / "hosted_data";
+  std::filesystem::create_directories(app0 / Trophies::PackageDirectory);
+  std::filesystem::create_directories(data);
+  (void)MakePackage(app0 / Trophies::PackageDirectory);
+  Config::Initialize();
+  const int user = Config::GetUserId();
+
+  Trophy::ConfigureHosted("../bad", app0.c_str(), data.c_str(), 1);
+  int context = 0;
+  Check(Trophy::NpTrophy2CreateContext(&context, user, 0, 0) == 0 &&
+            Trophy::NpTrophy2RegisterContext(context, 1, 0) == 0,
+        "hosted register with an unsafe title id still loads the package");
+  Check(!std::filesystem::exists(data / "_Trophies"),
+        "an unsafe hosted title id writes nothing");
+  Check(Trophy::NpTrophy2DestroyContext(context) == 0,
+        "destroy unsafe context");
+  Trophy::g_states.clear();
+  Trophy::g_packages.clear();
+
+  Trophy::ConfigureHosted("PPSA00002", app0.c_str(), data.c_str(), 1);
+  Check(Trophy::NpTrophy2CreateContext(&context, user, 0, 0) == 0 &&
+            Trophy::NpTrophy2RegisterContext(context, 1, 0) == 0,
+        "hosted register loads the package from the host's game image");
+  const auto folder = data / "_Trophies" / "PPSA00002";
+  const auto list_path = folder / ("list_" + std::to_string(user) + "_0.json");
+  const auto read = [&] {
+    std::ifstream in(list_path);
+    return nlohmann::json::parse(in);
+  };
+  auto list = read();
+  Check(list["version"] == 1 && list["titleId"] == "PPSA00002" &&
+            list["trophies"].size() == 5 && list["earned"] == 0 &&
+            list["trophies"][1]["name"] == "Find All Coins" &&
+            list["trophies"][1]["unlocked"] == false,
+        "registration publishes the whole list, nothing earned");
+  auto temp = list_path;
+  temp += ".tmp";
+  Check(!std::filesystem::exists(temp), "the list is replaced atomically");
+
+  int uds = 0;
+  Check(NpUniversalDataSystemCreateContext(&uds, user, 0, 0) == 0 &&
+            NpUniversalDataSystemRegisterContext(uds, 1, 0) == 0,
+        "register hosted UDS context");
+  NpUniversalDataSystemEvent direct{"_UnlockTrophy",
+                                    {{{"_trophy_id", int32_t{1}}}}};
+  Check(NpUniversalDataSystemPostEvent(uds, 1, &direct, 0) == 0,
+        "post hosted unlock");
+  list = read();
+  Check(list["earned"] == 1 && list["trophies"][1]["unlocked"] == true &&
+            list["trophies"][1].contains("unlockedAt"),
+        "an unlock republishes the list with its time");
+  Check(std::filesystem::exists(
+            folder / ("trophies_" + std::to_string(user) + "_0.json")),
+        "the unlock file is next to the list under the host's data root");
+  Check(NpUniversalDataSystemDestroyContext(uds) == 0 &&
+            Trophy::NpTrophy2DestroyContext(context) == 0,
+        "destroy hosted contexts");
+  Trophy::ConfigureHosted(nullptr, nullptr, nullptr, -1);
+  Trophy::g_states.clear();
+  Trophy::g_packages.clear();
+  Config::Shutdown();
+}
 } // namespace
 
 int main() {
@@ -696,6 +790,8 @@ int main() {
   TestMaximumEventHle(directory.Path(), TestMaximumStats(directory.Path()));
   TestReportedProgress(directory.Path());
   TestReportedEventHle(directory.Path());
+  TestHostedList(directory.Path());
+  TestTrophyViewerMenuItem();
   std::printf("TrophySystemTests: all cases passed\n");
   return 0;
 }

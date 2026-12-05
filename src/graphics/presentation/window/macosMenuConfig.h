@@ -31,6 +31,13 @@ using GetEnvFn = const char* (*)(const char* name);
 	return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// NPS5_TROPHIES=1 (the ps5recomp runtime hands the title's trophy calls to Kyty): the app menu
+// gets "Trophies Viewer" (Cmd+T). Without the switch the item is left out.
+[[nodiscard]] inline bool TrophyViewerItem(GetEnvFn get) {
+	const char* value = get("NPS5_TROPHIES");
+	return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 // An nps5 run (scripts/nps5 run, the title runner, a test session): NPS5_TITLE_RUN=1, or a run tag
 // or class set.
 [[nodiscard]] inline bool UnderNps5Run(GetEnvFn get) {
