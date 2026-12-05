@@ -68,6 +68,10 @@ bool KeysEnabled() noexcept {
 bool PhysKeyEnabled() noexcept {
 	return false;
 }
+// ... and the live patch key Shift+6 (NPS5_PATCH_LIVE_KEY); unset here.
+bool PatchKeyEnabled() noexcept {
+	return false;
+}
 } // namespace Libs::Graphics::SceneSkip
 
 // ... and whether the cheat keys 0 / minus are reserved (NPS5_CHEAT_KEYS=1); unset here.

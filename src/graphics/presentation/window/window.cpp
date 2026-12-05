@@ -14,6 +14,7 @@
 #include "graphics/compileProgress.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cheatKeys.h"
+#include "graphics/host_gpu/renderer/patchLiveKey.h"
 #include "graphics/host_gpu/renderer/hostKeyRoute.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -595,7 +596,7 @@ void WindowContext::ProcessEvent(double time_s) {
 		// (NPS5_CHEAT_KEYS=1), then the scenery keys 4-9 (KYTY_SCENE_KEYS=1; 1-3 stay the
 		// keyboard-pad setting cycles). Physical number row / numpad (scancodes: layout
 		// independent; Shift only modifies, e.g. Shift+5).
-		if (SceneSkip::PhysKeyEnabled() || SceneSkip::KeysEnabled()) {
+		if (SceneSkip::PhysKeyEnabled() || SceneSkip::PatchKeyEnabled() || SceneSkip::KeysEnabled()) {
 			const SDL_Scancode sc    = event->key.scancode;
 			const bool         shift = (event->key.mod & SDL_KMOD_SHIFT) != 0;
 			const bool         minus = sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS;
@@ -609,9 +610,13 @@ void WindowContext::ProcessEvent(double time_s) {
 			}
 			const bool scene_keys = SceneSkip::KeysEnabled();
 			switch (KeyRoute::Route(digit, minus, shift, SceneSkip::PhysKeyEnabled(), scene_keys,
-			                        scene_keys && CheatKeys::Enabled())) {
+			                        scene_keys && CheatKeys::Enabled(),
+			                        SceneSkip::PatchKeyEnabled())) {
 				case KeyRoute::Owner::Physics:
 					if (SceneSkip::HandlePhysKey(pressed)) return;
+					break;
+				case KeyRoute::Owner::PatchLive:
+					if (PatchLive::HandleKey(pressed)) return;
 					break;
 				case KeyRoute::Owner::Cheat:
 					if (CheatKeys::HandleKey(CheatKeys::KeyFromInput(digit, minus), pressed))

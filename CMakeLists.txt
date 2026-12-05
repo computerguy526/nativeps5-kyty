@@ -765,6 +765,9 @@ target_include_directories(cheat_keys_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 playtest: the live physics mode key 9 (renderer/physLiveKey.h, header only), no GPU.
 add_executable(phys_live_key_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PhysLiveKeyTests.cpp")
 target_include_directories(phys_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 playtest: the live patch key Shift+6 (renderer/patchLiveKey.h, header only), no GPU.
+add_executable(patch_live_key_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PatchLiveKeyTests.cpp")
+target_include_directories(patch_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # KYTY_FLIGHTREC EvDraw a2 word with the draw's index count (renderer/flightRecDrawPack.h, header only), no GPU.
 add_executable(flightrec_draw_pack_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FlightRecDrawPackTests.cpp")
 target_include_directories(flightrec_draw_pack_tests PRIVATE "${KYTY_SOURCE_DIR}")

@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
+#include "graphics/host_gpu/renderer/patchLiveKey.h"
 #include "graphics/host_gpu/renderer/physLiveKey.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 
@@ -77,6 +78,7 @@ Runtime& R() {
 		if (const char* s = std::getenv("KYTY_SCENE_STATE_FILE"); s != nullptr) r->state_path = s;
 		r->ctl.Init(r->table);
 		StartKeyScript(*r);
+		PatchLive::StartScript(); // NPS5_PATCH_LIVE_KEY_SCRIPT (opt-in patch key, default off)
 		CheatKeys::StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (opt-in cheat keys, default off)
 		return r;
 	}();
@@ -187,6 +189,14 @@ bool PhysKeyEnabled() noexcept {
 	return on;
 }
 
+bool PatchKeyEnabled() noexcept {
+	static const bool on = []() {
+		const char* v = std::getenv("NPS5_PATCH_LIVE_KEY");
+		return v != nullptr && v[0] != '\0';
+	}();
+	return on;
+}
+
 bool HandlePhysKey(bool pressed) {
 	if (!PhysKeyEnabled()) return false;
 	if (!pressed)
@@ -293,17 +303,17 @@ void OnCpFlip() {
 }
 
 bool ToastWanted() noexcept {
-	if (!KeysEnabled() && !PhysKeyEnabled()) return false;
+	if (!KeysEnabled() && !PhysKeyEnabled() && !PatchKeyEnabled()) return false;
 	return NowMs() < R().toast_until_ms.load(std::memory_order_acquire);
 }
 
 uint32_t ToastRevision() noexcept {
-	if (!KeysEnabled() && !PhysKeyEnabled()) return 0;
+	if (!KeysEnabled() && !PhysKeyEnabled() && !PatchKeyEnabled()) return 0;
 	return R().toast_revision.load(std::memory_order_relaxed);
 }
 
 bool ToastView(char* line1, size_t cap1, char* line2, size_t cap2, float& alpha) {
-	if (!KeysEnabled() && !PhysKeyEnabled()) return false;
+	if (!KeysEnabled() && !PhysKeyEnabled() && !PatchKeyEnabled()) return false;
 	auto&      r     = R();
 	const auto now   = NowMs();
 	const auto until = r.toast_until_ms.load(std::memory_order_acquire);
@@ -339,6 +349,10 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		std::lock_guard<std::mutex> lock(p.mu);
 		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});
 	}
+	if (PatchKeyEnabled()) { // Shift+6 (NPS5_PATCH_LIVE_KEY): "GI on|off"
+		auto l = PatchLive::PanelLine();
+		if (!l.empty()) lines.push_back({std::move(l), PanelKind::Heading});
+	}
 	for (auto& l: FoliageLever::Panel()) // nps5 foliage still (empty without KYTY_FOLIAGE_FILE)
 		lines.push_back({std::move(l), PanelKind::Heading});
 	size_t n = 0;
@@ -354,7 +368,7 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 }
 
 void ShowToast(const std::string& line1, const std::string& line2) {
-	if (!KeysEnabled()) return;
+	if (!KeysEnabled() && !PhysKeyEnabled() && !PatchKeyEnabled()) return;
 	auto& r = R();
 	{
 		std::lock_guard<std::mutex> t(r.toast_mu);

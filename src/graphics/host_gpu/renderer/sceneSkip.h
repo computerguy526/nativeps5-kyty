@@ -726,6 +726,9 @@ inline ActiveSet g_active; // read by the draw path
 [[nodiscard]] bool PhysKeyEnabled() noexcept;
 // Window thread: the physics key Shift+9 (each press cycles). true = consumed (switch on).
 bool HandlePhysKey(bool pressed);
+// The live patch key Shift+6 (patchLiveKey.h; NPS5_PATCH_LIVE_KEY=<patch key>, read once, default
+// off). The toast and the 4 panel line are shared with the scenery keys.
+[[nodiscard]] bool PatchKeyEnabled() noexcept;
 // Window thread: a key event. true = consumed (keys on and a scenery key); false = the game sees it
 // as before.
 bool HandleKey(Key key, bool shift, bool pressed);
