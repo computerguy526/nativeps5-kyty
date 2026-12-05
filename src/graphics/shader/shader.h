@@ -219,6 +219,16 @@ struct ShaderVertexInputInfo {
 	// Not stored in journals and lists (a later build recompiles such a program).
 	bool    indirect_vertex_base = false;
 	int32_t base_vertex_sgpr     = -1;
+	// nps5 foliage levers (renderer/foliageLever.h, opt-in, default 0 = off; not stored in journals
+	// and lists, the static key carries them only when set):
+	// instance_stride > 1: the guest instance ID (v8) is (InstanceIndex - BaseInstance) * stride,
+	// so a draw of ceil(n / stride) instances runs exactly the guest instances 0, s, 2s, ...
+	uint32_t instance_stride = 0;
+	// cb_pin: every scalar const-buffer load of the dword at byte cb_pin_offset (immediate offset,
+	// no SGPR offset) reads cb_pin_value instead (e.g. a wind time frozen).
+	bool     cb_pin        = false;
+	uint32_t cb_pin_offset = 0;
+	uint32_t cb_pin_value  = 0;
 };
 
 // Bytes of an input info that shader journals and pipeline lists store. A vertex input info is

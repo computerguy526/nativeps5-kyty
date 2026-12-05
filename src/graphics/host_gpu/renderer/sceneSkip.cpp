@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 
 #include "graphics/host_gpu/renderer/cheatKeys.h"
+#include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/physLiveKey.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 
@@ -84,8 +85,9 @@ Runtime& R() {
 
 // Whether anything of this feature is on (decided once; the flip hook returns at once when not).
 bool FeatureOn() {
-	static const bool on =
-	    std::getenv("KYTY_SCENE_KEYS") != nullptr || std::getenv("KYTY_SCENE_SKIP_FILE") != nullptr;
+	static const bool on = std::getenv("KYTY_SCENE_KEYS") != nullptr ||
+	                       std::getenv("KYTY_SCENE_SKIP_FILE") != nullptr ||
+	                       std::getenv("KYTY_FOLIAGE_FILE") != nullptr; // nps5 foliage levers
 	return on;
 }
 
@@ -216,7 +218,26 @@ bool HandlePhysKey(bool pressed) {
 
 bool HandleKey(Key key, bool shift, bool pressed) {
 	if (!KeysEnabled()) return false;
-	auto&                       r = R();
+	auto& r = R();
+	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): Shift+7 thin, Shift+8 still. Without the
+	// file Shift+7 / Shift+8 stay grass / moss as before.
+	if (shift && (key == Key::Grass || key == Key::Moss) && FoliageLever::Enabled()) {
+		if (!pressed) return true;
+		std::string h, l2;
+		FoliageLever::OnKey(key == Key::Grass, h, l2);
+		{
+			PanelClock pc {r.panel_until_ms.load(std::memory_order_acquire)};
+			pc.Extend(NowMs());
+			r.panel_until_ms.store(pc.until_ms, std::memory_order_release);
+		}
+		{
+			std::lock_guard<std::mutex> t(r.toast_mu);
+			r.toast = Toast {h, l2};
+		}
+		r.toast_until_ms.store(NowMs() + kToastMs, std::memory_order_release);
+		r.toast_revision.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
 	std::lock_guard<std::mutex> lock(r.mu);
 	const auto                  res = r.ctl.OnKey(true, key, shift, pressed);
 	if (!res.consumed || !pressed) return res.consumed;
@@ -250,8 +271,9 @@ bool HandleKey(Key key, bool shift, bool pressed) {
 
 void OnCpFlip() {
 	if (!FeatureOn()) return;
-	auto&                       r     = R();
-	auto                        scene = CurrentScene();
+	auto& r     = R();
+	auto  scene = CurrentScene();
+	FoliageLever::OnScene(scene); // nps5 foliage levers (no-op without KYTY_FOLIAGE_FILE)
 	std::lock_guard<std::mutex> lock(r.mu);
 	if (scene != r.scene) {
 		r.scene = std::move(scene);
@@ -310,6 +332,8 @@ size_t PanelView(PanelText* out, size_t cap, float& alpha) {
 		std::lock_guard<std::mutex> lock(p.mu);
 		lines.push_back({p.ctl.PanelLine(), PanelKind::Heading});
 	}
+	for (auto& l: FoliageLever::Panel()) // nps5 foliage levers (empty without KYTY_FOLIAGE_FILE)
+		lines.push_back({std::move(l), PanelKind::Heading});
 	size_t n = 0;
 	for (const auto& l: lines) {
 		if (n >= cap) break;

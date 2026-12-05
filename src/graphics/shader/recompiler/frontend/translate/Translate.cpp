@@ -1678,8 +1678,16 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			}
 			// The instance ID counts from 0; the start instance is Vulkan's base instance.
 			const auto base_instance = builtin(IR::StageInputKind::BaseInstance);
+			const auto instance_id =
+			    entry_ir.ISub(builtin(IR::StageInputKind::InstanceIndex), base_instance);
+			// nps5 foliage thin lever (default off): host instance k runs guest instance k * stride;
+			// the draw carries ceil(n / stride) instances (renderer/foliageLever.h).
+			const uint32_t instance_stride =
+			    vertex_input != nullptr ? vertex_input->instance_stride : 0u;
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-			                      entry_ir.ISub(builtin(IR::StageInputKind::InstanceIndex), base_instance));
+			                      instance_stride > 1u
+			                          ? entry_ir.IMul(instance_id, IR::U32(IR::Value(instance_stride)))
+			                          : instance_id);
 			if (options.input_info.vertex != nullptr && options.input_info.vertex->start_instance_sgpr >= 0) {
 				entry_ir.SetScalarReg(
 				    static_cast<IR::ScalarReg>(options.input_info.vertex->start_instance_sgpr), base_instance);
@@ -1711,6 +1719,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		// fallthrough splits so a later S_WAITCNT lgkmcnt(0) still orders them.
 		translator.SetLdsWritePending(lds_write_pending);
 		translator.SetFlatAperture(flat_aperture);
+		if (options.stage == ShaderType::Vertex && options.input_info.vertex != nullptr &&
+		    options.input_info.vertex->cb_pin) {
+			// nps5 foliage still lever (default off; renderer/foliageLever.h).
+			translator.SetConstPin(options.input_info.vertex->cb_pin_offset,
+			                       options.input_info.vertex->cb_pin_value);
+		}
 		translator.SetFloat64Allowed(options.stage != ShaderType::Compute ||
 		                             options.input_info.compute->float_mode == 0xc0u);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {

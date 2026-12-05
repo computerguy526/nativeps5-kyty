@@ -4,6 +4,7 @@
 //   [--lanes 1|2] [--no-comments] [--loop-cap N (default 262144, 0 = off)]
 //   [--out F.metal] [--manifest F.json (T2 binding manifest)]
 //   [--mode M (emitter mode of a Metal list row: fix6+vsperf, xf=7 ...;
+//   [--thin N] [--pin OFF:HEXVAL] (vertex: the nps5 foliage lever variants, offline check)
 //   --mode-list)] kyty_msl_dump
 //   --bin <code.bin> [--stage cs] [--wave 64] [--threads X,Y,Z] [--ud N]
 // programs.bin is Kyty's persistent program cache (source records carry the
@@ -126,6 +127,14 @@ bool VertexInfoFromKey(const std::vector<uint32_t> &k, ShaderVertexInputInfo &v,
       if (v.param_alias_mask & (1u << d))
         v.param_alias_source[d] = k[i++];
   }
+  // nps5 foliage levers (shaderStaticKey.cpp, only when set).
+  if ((k[i] & 0xffff0000u) == 0x7A1D0000u)
+    v.instance_stride = k[i++] & 0xffffu;
+  if ((k[i] & 0xffff0000u) == 0x7A1E0000u && i + 1 < k.size()) {
+    v.cb_pin = true;
+    v.cb_pin_offset = k[i++] & 0xffffu;
+    v.cb_pin_value = k[i++];
+  }
   v.clip_space.enabled = k[i++] != 0;
   if (v.clip_space.enabled) {
     for (int j = 0; j < 2; j++)
@@ -233,6 +242,10 @@ bool PixelInfoFromKey(const std::vector<uint32_t> &k, ShaderPixelInputInfo &p) {
 // unbounded loop on synthetic input locked up the GPU, 2026-11-18). --loop-cap
 // 0 = off.
 uint32_t g_loop_cap = 1u << 18u;
+uint32_t g_thin = 0;      // --thin N (nps5 foliage thin lever)
+bool g_pin = false;        // --pin OFF:VAL (nps5 foliage still lever)
+uint32_t g_pin_offset = 0;
+uint32_t g_pin_value = 0;
 
 int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
               const char *manifest_path = nullptr, const Perm *perm = nullptr,
@@ -249,6 +262,14 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
     if (!VertexInfoFromKey(s.statics, vinfo)) {
       std::fprintf(stderr, "cannot decode vertex static key (mesh/tess?)\n");
       return 5;
+    }
+    // nps5 foliage levers, offline check: --thin N / --pin OFF:VAL (hex value).
+    if (g_thin > 1)
+      vinfo.instance_stride = g_thin;
+    if (g_pin) {
+      vinfo.cb_pin = true;
+      vinfo.cb_pin_offset = g_pin_offset;
+      vinfo.cb_pin_value = g_pin_value;
     }
     if (link_ps) {
       if (!PixelInfoFromKey(link_ps->statics, link_pinfo)) {
@@ -511,7 +532,19 @@ int main(int argc, char **argv) {
       SR::Frontend::SetDppAlwaysUpdate(false);
     else if (a == "--no-comments")
       comments = false;
-    else if (a == "--loop-cap")
+    else if (a == "--thin" && i + 1 < argc)
+      g_thin = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+    else if (a == "--pin" && i + 1 < argc) {
+      const char *v = argv[++i];
+      char *end = nullptr;
+      g_pin_offset = static_cast<uint32_t>(std::strtoul(v, &end, 0));
+      if (end == nullptr || *end != ':') {
+        std::fprintf(stderr, "--pin OFF:VAL\n");
+        return 2;
+      }
+      g_pin_value = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16));
+      g_pin = true;
+    } else if (a == "--loop-cap")
       g_loop_cap = static_cast<uint32_t>(std::strtoul(next(), nullptr, 0));
     else if (a == "--kk-bda")
       setenv("KYTY_MSL_CONVENTION", "kk-bda",

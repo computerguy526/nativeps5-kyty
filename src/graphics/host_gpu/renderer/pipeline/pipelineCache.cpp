@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/foliageLever.h"
 
 #include "common/assert.h"
 #include "common/compileWatch.h"
@@ -12251,6 +12252,16 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	}
 	ApplyClipSpace(m_graphics, context, vertex_info[tess_active ? 2u : 0u], tess_active,
 	               Prospero::IsRectList(user_config.GetPrimType()));
+	// nps5 foliage levers (KYTY_FOLIAGE_FILE, default off): a listed pair's vertex program variant.
+	if (!tess_active && !mesh_active && vertex_info[0].logical_stage == ShaderType::Vertex &&
+	    FoliageLever::Active()) [[unlikely]] {
+		const auto lever = FoliageLever::ForDraw(vertex_params[0].hash, pixel_params.hash,
+		                                         pixel_active && pixel_params.hash != 0);
+		vertex_info[0].instance_stride = lever.stride > 1 ? lever.stride : 0u;
+		vertex_info[0].cb_pin          = lever.pin;
+		vertex_info[0].cb_pin_offset   = lever.pin ? lever.offset : 0u;
+		vertex_info[0].cb_pin_value    = lever.pin ? lever.value : 0u;
+	}
 	static_zone.End();
 	// The program cache locks internally, so no pipeline lock is held across materialization.
 	auto& scratch    = ProgramCache::ThreadScratch();
@@ -12410,6 +12421,13 @@ PipelineCache::SpeculativeResult PipelineCache::PrepareGraphicsProgramsSpeculati
 	}
 	ApplyClipSpace(m_graphics, context, vertex_info, false,
 	               Prospero::IsRectList(user_config.GetPrimType()));
+	// nps5 foliage levers: a listed pair goes the serial way while a lever is on (only it knows
+	// whether the draw is direct, which thinning needs).
+	if (FoliageLever::Active() &&
+	    FoliageLever::Listed(vertex_params.hash, pixel_params.hash,
+	                         pixel_active && pixel_params.hash != 0)) [[unlikely]] {
+		return SpeculativeResult::Ineligible;
+	}
 	if (vertex_info.user_clip_planes != 0) {
 		return SpeculativeResult::Ineligible; // the serial path places the plane dwords
 	}

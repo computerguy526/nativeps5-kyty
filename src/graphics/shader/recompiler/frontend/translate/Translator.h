@@ -115,10 +115,20 @@ private:
 	void    FLAT_APERTURE(const Decoder::Instruction& inst, bool store);
 	// A shared/private aperture register was read: FLAT accesses then route by aperture.
 	bool flat_aperture_seen = false;
+	bool     const_pin        = false; // SetConstPin
+	uint32_t const_pin_offset = 0;
+	uint32_t const_pin_value  = 0;
 
 public:
 	// Every block of a program routes FLAT accesses by aperture once any block reads a base/limit.
 	void SetFlatAperture(bool seen) { flat_aperture_seen = seen; }
+	// nps5 foliage still lever: scalar const-buffer loads of the dword at this immediate byte
+	// offset (no SGPR offset) read `value` instead.
+	void SetConstPin(uint32_t offset, uint32_t value) {
+		const_pin        = true;
+		const_pin_offset = offset;
+		const_pin_value  = value;
+	}
 	// False for a CS whose FLOAT_MODE is not 0xC0: the SPIR-V backend has no Float64 path there.
 	bool float64_allowed = true;
 	void SetFloat64Allowed(bool allowed) { float64_allowed = allowed; }
