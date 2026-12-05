@@ -5,6 +5,7 @@
 #include "graphics/presentation/window/macosMenuConfig.h"
 
 #include <SDL3/SDL.h>
+#include <string>
 
 #if defined(__APPLE__)
 #include <cstdio>
@@ -14,6 +15,10 @@
 #include <objc/runtime.h>
 #include <string>
 #endif
+
+namespace Libs::LibNpTrophy2 {
+bool OpenViewer(std::string* error); // libs/libTrophy.cpp
+}
 
 namespace Libs::Graphics {
 
@@ -38,6 +43,7 @@ enum MenuTag : long {
 	kQuit        = 1,
 	kFullscreen  = 3,
 	kOverlay     = 4,
+	kTrophies    = 5,
 	kScaleOff    = 10,
 	kScaleSpat   = 11,
 	kScaleTemp   = 12,
@@ -224,6 +230,14 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 			}
 			break;
 		case kOverlay: TogglePerformanceOverlay(); break;
+		case kTrophies: {
+			std::string error;
+			if (!LibNpTrophy2::OpenViewer(&error)) {
+				SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Trophies Viewer",
+				                         error.c_str(), s.window);
+			}
+			break;
+		}
 		case kScaleOff:
 			MetalFx::SetUpscaleMode(MetalFx::Mode::Off);
 			SaveInteractiveMenuConfig();
@@ -368,6 +382,7 @@ void MacosMenuInit(SDL_Window* window) {
 	void* app_menu = NewObj("NSMenu");
 	AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
 	AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
+	AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
 	AddSeparator(app_menu);
 	const std::string quit_title = "Quit " + app_name;
 	AddItem(app_menu, quit_title.c_str(), "q", kCmdMask, kQuit, s.target);

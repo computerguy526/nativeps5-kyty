@@ -990,6 +990,9 @@ Common::Subsystems* g_subsystems = nullptr;
 bool                 g_main_queue_loop = false;
 Hybrid::MainLoopGate g_loop_gate;
 
+// Trophy exports (KytyGpuTrophy*): set once the config, log and graphics subsystems are up.
+std::atomic<bool> g_trophy_ready {false};
+
 void RendererBegin() {
 	Common::InitializeThreads();
 	{
@@ -1026,6 +1029,7 @@ void RendererBegin() {
 		subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
 		subsystems.Initialize<Libs::Controller::Lifecycle>();
 		subsystems.Initialize<Libs::Graphics::Lifecycle>();
+		g_trophy_ready.store(true, std::memory_order_release);
 		if (g_hosted_memory) {
 			using Kind       = Hybrid::PendingMemory::Kind;
 			const auto count = g_pending_memory.Drain([](const Hybrid::PendingMemory::Note& note) {
@@ -1787,6 +1791,89 @@ static int ResolvePadAudioController(bool prefer_ps5) {
 		return chosen;
 	}
 	return controller > 0 ? controller : fallback;
+}
+
+// ---- Trophies (hosted mode) -------------------------------------------------------------------
+// The runtime's NpTrophy2 and NpUniversalDataSystem shims forward to Kyty's own implementation
+// (libs/libTrophy.cpp): the host sets the title, the game image folder and the folder for the
+// unlock files, then calls an export by NID with the guest's arguments already translated to host
+// pointers (opaque objects Kyty handed out come back untouched). Toasts go through the presenter's
+// overlay.
+namespace Libs::LibNpTrophy2 {
+void InitNet_1_NpTrophy2(Loader::SymbolDatabase* s);
+void ConfigureHosted(const char* title_id, const char* app0, const char* data_root, int language);
+void HostedSelfTest(unsigned delay_seconds);
+} // namespace Libs::LibNpTrophy2
+namespace Libs::LibNpUniversalDataSystem {
+void InitNet_1_NpUniversalDataSystem(Loader::SymbolDatabase* s);
+}
+
+namespace {
+void* TrophyEntry(const char* nid) {
+	static Loader::SymbolDatabase symbols;
+	static std::once_flag         once;
+	std::call_once(once, [] {
+		Libs::LibNpTrophy2::InitNet_1_NpTrophy2(&symbols);
+		Libs::LibNpUniversalDataSystem::InitNet_1_NpUniversalDataSystem(&symbols);
+	});
+	const auto* record = symbols.FindByNid(nid, Loader::SymbolType::Func);
+	return record != nullptr ? reinterpret_cast<void*>(record->vaddr) : nullptr;
+}
+} // namespace
+
+// Sets where the title's trophy data is. Returns 0, or -1 for an empty argument.
+extern "C" KYTY_GPU_EXPORT int KytyGpuTrophyConfigure(const char* title_id, const char* app0,
+                                                      const char* data_root, int language) {
+	if (title_id == nullptr || title_id[0] == '\0' || app0 == nullptr || app0[0] == '\0' ||
+	    data_root == nullptr || data_root[0] == '\0') {
+		return -1;
+	}
+	Libs::LibNpTrophy2::ConfigureHosted(title_id, app0, data_root, language);
+	if (const char* test = std::getenv("NPS5_TROPHY_SELFTEST"); test != nullptr && test[0] == '1') {
+		Libs::LibNpTrophy2::HostedSelfTest(30);
+	}
+	return 0;
+}
+
+// Calls the Trophy2 / UDS export with `nid` with up to 7 integer arguments. Returns 1 and the
+// export's int result in *result, or 0 when the NID is not served or the library is not up yet (the
+// caller then answers as before).
+extern "C" KYTY_GPU_EXPORT int KytyGpuTrophyCall(const char* nid, const uint64_t* args,
+                                                 int32_t* result) {
+	if (!g_trophy_ready.load(std::memory_order_acquire) || nid == nullptr || args == nullptr ||
+	    result == nullptr) {
+		return 0;
+	}
+	void* entry = TrophyEntry(nid);
+	if (entry == nullptr) {
+		return 0;
+	}
+	using Fn = int (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+	*result =
+	    reinterpret_cast<Fn>(entry)(args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+	return 1;
+}
+
+// The UDS setters that take a float or a double: (object, key, value) and (array, value). The value
+// travels in a floating-point register, which an integer-only call would not fill.
+extern "C" KYTY_GPU_EXPORT int KytyGpuTrophyCallFloat(const char* nid, uint64_t a0, uint64_t a1,
+                                                      double value, int is_float32,
+                                                      int32_t* result) {
+	if (!g_trophy_ready.load(std::memory_order_acquire) || nid == nullptr || result == nullptr) {
+		return 0;
+	}
+	void* entry = TrophyEntry(nid);
+	if (entry == nullptr) {
+		return 0;
+	}
+	if (is_float32 != 0) {
+		using Fn = int (*)(uint64_t, uint64_t, float);
+		*result  = reinterpret_cast<Fn>(entry)(a0, a1, static_cast<float>(value));
+	} else {
+		using Fn = int (*)(uint64_t, uint64_t, double);
+		*result  = reinterpret_cast<Fn>(entry)(a0, a1, value);
+	}
+	return 1;
 }
 
 extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_speaker,
