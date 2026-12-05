@@ -1717,6 +1717,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			const auto* v = options.input_info.vertex;
 			translator.SetConstPins(v->cb_pin_offsets, v->cb_pin_count, v->cb_pin_value);
 		}
+		if (options.stage == ShaderType::Vertex && options.input_info.vertex != nullptr &&
+		    options.input_info.vertex->wind_ops != 0) {
+			// nps5 foliage fast wind (default off; renderer/foliageLever.h).
+			const auto* v = options.input_info.vertex;
+			translator.SetWindOps(v->wind_ops, v->wind_alias_count, v->wind_alias_dst,
+			                      v->wind_alias_src);
+		}
 		translator.SetFloat64Allowed(options.stage != ShaderType::Compute ||
 		                             options.input_info.compute->float_mode == 0xc0u);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {

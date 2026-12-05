@@ -164,6 +164,14 @@ void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps
 		info.cb_pin_offsets[i] =
 		    i < e.pins.count ? static_cast<uint16_t>(e.pins.offset[i]) : uint16_t {0};
 	info.cb_pin_value = e.pins.count != 0 ? e.pins.value : 0u;
+	// nps5 foliage fast wind (same table, Shift+7): the dropped feedback store / export aliases.
+	info.wind_ops         = e.ops;
+	info.wind_alias_count = (e.ops & FoliageLever::kOpAlias) != 0 ? e.alias.count : 0u;
+	for (uint32_t i = 0; i < 4; i++) {
+		const bool on          = i < info.wind_alias_count;
+		info.wind_alias_dst[i] = on ? e.alias.dst[i] : uint8_t {0};
+		info.wind_alias_src[i] = on ? e.alias.src[i] : uint8_t {0};
+	}
 }
 
 Live::Switch g_pipeline_prefetch("KYTY_PIPELINE_PREFETCH", Live::ParseDefaultOff);

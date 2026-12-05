@@ -5,6 +5,7 @@
 //   [--out F.metal] [--manifest F.json (T2 binding manifest)]
 //   [--mode M (emitter mode of a Metal list row: fix6+vsperf, xf=7 ...;
 //   [--pin OFF[,OFF...]:HEXVAL] (vertex: the nps5 foliage still variant, offline check)
+//   [--wind OPS] (vertex: the nps5 foliage fast wind variant, e.g. nostore,1w=0x; offline check)
 //   --dis (RDNA2 disassembly of the picked source instead of MSL; without --hash/--index: every source)
 //   --mode-list)] kyty_msl_dump
 //   --bin <code.bin> [--stage cs] [--wave 64] [--threads X,Y,Z] [--ud N]
@@ -15,6 +16,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/shader/recompiler/backend/msl/MslXform.h"
 #include "graphics/shader/recompiler/backend/msl/mslEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
@@ -139,6 +141,19 @@ bool VertexInfoFromKey(const std::vector<uint32_t> &k, ShaderVertexInputInfo &v,
       v.cb_pin_offsets[j] = static_cast<uint16_t>(k[i++] & 0xffffu);
     v.cb_pin_value = k[i++];
   }
+  // nps5 foliage fast wind (shaderStaticKey.cpp, only when set): ops word, then n alias words.
+  if ((k[i] & 0xffff0000u) == 0x3D1B0000u) {
+    const uint32_t n = k[i] & 0xfu;
+    v.wind_ops = (k[i] >> 8u) & 0xfu;
+    if (n > 4 || i + n >= k.size())
+      return false;
+    i++;
+    v.wind_alias_count = n;
+    for (uint32_t j = 0; j < n; j++, i++) {
+      v.wind_alias_dst[j] = static_cast<uint8_t>(k[i] & 0xffu);
+      v.wind_alias_src[j] = static_cast<uint8_t>((k[i] >> 8u) & 0xffu);
+    }
+  }
   v.clip_space.enabled = k[i++] != 0;
   if (v.clip_space.enabled) {
     for (int j = 0; j < 2; j++)
@@ -249,6 +264,10 @@ uint32_t g_loop_cap = 1u << 18u;
 uint32_t g_pin_count = 0; // --pin OFF[,OFF...]:VAL (nps5 foliage still)
 uint16_t g_pin_offsets[4] = {};
 uint32_t g_pin_value = 0;
+// --wind OPS (nps5 foliage fast wind, offline check): the foliage table's op list, e.g.
+// nostore,1w=0x,2x=0y,2y=0z (renderer/foliageLever.h ParseOps).
+uint32_t g_wind_ops = 0;
+Libs::Graphics::FoliageLever::Alias g_wind_alias;
 
 int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
               const char *manifest_path = nullptr, const Perm *perm = nullptr,
@@ -272,6 +291,14 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
       for (uint32_t j = 0; j < 4; j++)
         vinfo.cb_pin_offsets[j] = g_pin_offsets[j];
       vinfo.cb_pin_value = g_pin_value;
+    }
+    if (g_wind_ops != 0) {
+      vinfo.wind_ops = g_wind_ops;
+      vinfo.wind_alias_count = g_wind_alias.count;
+      for (uint32_t j = 0; j < 4; j++) {
+        vinfo.wind_alias_dst[j] = g_wind_alias.dst[j];
+        vinfo.wind_alias_src[j] = g_wind_alias.src[j];
+      }
     }
     if (link_ps) {
       if (!PixelInfoFromKey(link_ps->statics, link_pinfo)) {
@@ -556,6 +583,12 @@ int main(int argc, char **argv) {
         return 2;
       }
       g_pin_value = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16));
+    } else if (a == "--wind" && i + 1 < argc) {
+      if (!Libs::Graphics::FoliageLever::ParseOps(argv[++i], g_wind_ops,
+                                                  g_wind_alias)) {
+        std::fprintf(stderr, "--wind nostore[,1w=0x,...] (foliageLever.h ops)\n");
+        return 2;
+      }
     } else if (a == "--loop-cap")
       g_loop_cap = static_cast<uint32_t>(std::strtoul(next(), nullptr, 0));
     else if (a == "--kk-bda")

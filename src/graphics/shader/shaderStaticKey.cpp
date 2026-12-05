@@ -59,6 +59,17 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 			key.push_back(0x7A100000u | (n << 16u) | info.cb_pin_offsets[i]);
 		key.push_back(info.cb_pin_value);
 	}
+	if (info.wind_ops != 0) {
+		// nps5 foliage fast wind: only when set, so other keys stay as they were. One word (ops in
+		// bits 8..11, alias count in bits 0..3), then the alias pairs (dst | src << 8 each).
+		const uint32_t n = (info.wind_ops & kWindOpAlias) != 0
+		                       ? (info.wind_alias_count < 4u ? info.wind_alias_count : 4u)
+		                       : 0u;
+		key.push_back(0x3D1B0000u | ((info.wind_ops & 0xfu) << 8u) | n);
+		for (uint32_t i = 0; i < n; i++)
+			key.push_back(static_cast<uint32_t>(info.wind_alias_dst[i]) |
+			              (static_cast<uint32_t>(info.wind_alias_src[i]) << 8u));
+	}
 	if (info.clip_space.vte_format != 0) {
 		// KYTY_VTE_CNTL: only when set, so other keys stay as they were.
 		key.push_back(0x7E7E0000u | info.clip_space.vte_format);

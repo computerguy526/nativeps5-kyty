@@ -226,7 +226,21 @@ struct ShaderVertexInputInfo {
 	uint32_t cb_pin_count = 0;
 	uint16_t cb_pin_offsets[4] {};
 	uint32_t cb_pin_value = 0;
+	// nps5 foliage fast wind (renderer/foliageLever.h, opt-in, default 0 = off; not stored in
+	// journals and lists, the static key carries them only when set). wind_ops bit 0: buffer
+	// atomics without a returned value are not emitted (a feedback store nothing in the program
+	// reads); bit 1: export alias, the parameter word wind_alias_dst[i] (param * 4 + component)
+	// exports the value exported to wind_alias_src[i] (e.g. the previous-frame pose = this frame's,
+	// so the previous-pose integration has no use left).
+	uint32_t wind_ops         = 0;
+	uint32_t wind_alias_count = 0;
+	uint8_t  wind_alias_dst[4] {};
+	uint8_t  wind_alias_src[4] {};
 };
+
+// nps5 foliage fast wind: ShaderVertexInputInfo::wind_ops bits.
+inline constexpr uint32_t kWindOpNoStore = 1u;
+inline constexpr uint32_t kWindOpAlias   = 2u;
 
 // Bytes of an input info that shader journals and pipeline lists store. A vertex input info is
 // stored without its PS parameter aliases (they follow from the pixel program the draw binds), so

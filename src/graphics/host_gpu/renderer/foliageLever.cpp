@@ -35,12 +35,16 @@ Runtime& R() {
 		r->on    = true;
 		if (const char* s = std::getenv("KYTY_FOLIAGE_START"); s != nullptr && s[0] != '\0') {
 			if (!ParseStart(s, r->state))
-				std::fprintf(
-				    stderr,
-				    "[foliage] KYTY_FOLIAGE_START=%s not understood (still=1|still=0): off\n", s);
+				std::fprintf(stderr,
+				             "[foliage] KYTY_FOLIAGE_START=%s not understood "
+				             "(still=0|1,fast=0|1|2): off\n",
+				             s);
 		}
-		std::fprintf(stderr, "[foliage] table %s: %zu rows, %u bad lines; start sway %s\n", f,
-		             r->table.rows.size(), r->table.bad_lines, r->state.still ? "STILL" : "on");
+		if (!HasFast(r->table)) r->state.fast = 0;
+		std::fprintf(stderr,
+		             "[foliage] table %s: %zu rows, %u bad lines; start sway %s, fast %u (%s)\n", f,
+		             r->table.rows.size(), r->table.bad_lines, r->state.still ? "STILL" : "on",
+		             r->state.fast, FastName(r->state.fast));
 		return r;
 	}();
 	return *rt;
@@ -73,10 +77,30 @@ void OnKey(std::string& headline, std::string& line2) {
 	const auto rows = Republish(r);
 	headline        = Headline(r.state);
 	line2 = r.state.still
-	            ? std::to_string(rows) + " wind programs frozen in this level (first use compiles)"
+	            ? std::to_string(SceneRows(r.table, r.scene)) +
+	                  " wind programs frozen in this level (first use compiles)"
 	            : std::string("wind back on");
 	std::fprintf(stderr, "[foliage] key: sway %s, %u rows active in %s\n",
 	             r.state.still ? "STILL" : "on", rows, r.scene.empty() ? "-" : r.scene.c_str());
+}
+
+bool FastEnabled() noexcept {
+	static const bool on = R().on && HasFast(R().table);
+	return on;
+}
+
+void OnFastKey(std::string& headline, std::string& line2) {
+	if (!FastEnabled()) return;
+	auto&                       r = R();
+	std::lock_guard<std::mutex> lock(r.mu);
+	r.state.fast    = r.state.fast >= kFastMax ? 0u : r.state.fast + 1u;
+	const auto rows = Republish(r);
+	headline        = FastHeadline(r.state);
+	line2           = r.state.fast != 0 ? std::to_string(SceneFastRows(r.table, r.scene)) +
+	                                " wind programs in this level (first use compiles)"
+	                                    : std::string("wind programs as the game draws them");
+	std::fprintf(stderr, "[foliage] key: fast %u (%s), %u rows active in %s\n", r.state.fast,
+	             FastName(r.state.fast), rows, r.scene.empty() ? "-" : r.scene.c_str());
 }
 
 void OnScene(const std::string& scene) {
@@ -87,15 +111,18 @@ void OnScene(const std::string& scene) {
 	r.scene         = scene;
 	r.published     = true;
 	const auto rows = Republish(r);
-	std::fprintf(stderr, "[foliage] scene %s: %u rows active (sway %s)\n",
-	             scene.empty() ? "-" : scene.c_str(), rows, r.state.still ? "STILL" : "on");
+	std::fprintf(stderr, "[foliage] scene %s: %u rows active (sway %s, fast %u)\n",
+	             scene.empty() ? "-" : scene.c_str(), rows, r.state.still ? "STILL" : "on",
+	             r.state.fast);
 }
 
 std::vector<std::string> Panel() {
 	if (!Enabled()) return {};
 	auto&                       r = R();
 	std::lock_guard<std::mutex> lock(r.mu);
-	return {PanelLine(r.state, SceneRows(r.table, r.scene))};
+	std::vector<std::string> lines {PanelLine(r.state, SceneRows(r.table, r.scene))};
+	if (HasFast(r.table)) lines.push_back(FastPanelLine(r.state, SceneFastRows(r.table, r.scene)));
+	return lines;
 }
 
 } // namespace Libs::Graphics::FoliageLever

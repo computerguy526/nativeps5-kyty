@@ -221,10 +221,17 @@ bool HandleKey(Key key, bool shift, bool pressed) {
 	auto& r = R();
 	// nps5 foliage still (KYTY_FOLIAGE_FILE, default off): Shift+8 toggles the wind. Without the
 	// file Shift+8 stays moss as before.
-	if (shift && key == Key::Moss && FoliageLever::Enabled()) {
+	// nps5 foliage fast wind (fast rows in KYTY_FOLIAGE_FILE): Shift+7 cycles the FAST level.
+	// Without fast rows Shift+7 stays grass as before.
+	const bool still_key = shift && key == Key::Moss && FoliageLever::Enabled();
+	const bool fast_key  = shift && key == Key::Grass && FoliageLever::FastEnabled();
+	if (still_key || fast_key) {
 		if (!pressed) return true;
 		std::string h, l2;
-		FoliageLever::OnKey(h, l2);
+		if (fast_key)
+			FoliageLever::OnFastKey(h, l2);
+		else
+			FoliageLever::OnKey(h, l2);
 		{
 			PanelClock pc {r.panel_until_ms.load(std::memory_order_acquire)};
 			pc.Extend(NowMs());

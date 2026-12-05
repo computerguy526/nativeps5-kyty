@@ -10,10 +10,20 @@
 //     Shift+8  STILL toggle: the listed vertex programs read a pinned value for their listed
 //              const-buffer dwords (e.g. the wind time of this frame and of the previous frame),
 //              so the foliage stops moving and its motion vectors carry no sway.
+//     Shift+7  FAST cycle (only with `fast` rows): off -> 1 -> 2 -> off.
+//              1 = the listed programs' feedback atomic (a buffer atomic whose result the program
+//                  never reads) is left out: the GPU keeps post-transform vertex reuse;
+//              2 = 1 + the listed export words are aliased (e.g. the previous-frame pose exports
+//                  this frame's pose: no second pose integration; motion vectors keep the camera and
+//                  object motion, lose only the sway between two frames - none under STILL).
+//   KYTY_FOLIAGE_START=still=1|still=0|fast=0|fast=1|fast=2 (comma list, e.g. still=1,fast=2).
 //
 // Table (tab separated, # comments). Scene `*` = every scene; ps `-` = any pixel program:
 //   still  <scene|*> <vs hex> <ps hex|-> <byte offset>[,<byte offset>...] [<value hex u32>]
-// (value default 0).
+//   fast   <scene|*> <vs hex> <ps hex|-> <op>[,<op>...]
+// (value default 0). Ops: `nostore` (level 1), `<dst>=<src>` export word alias (level 2), words
+// written <param><component> (e.g. 1w=0x: parameter 1 component w exports parameter 0's x; the
+// source must be exported before the destination in the program; at most kMaxAlias).
 // At most kMaxPins offsets per row (dword aligned). A pin acts on scalar const-buffer loads of that
 // immediate byte offset (no SGPR offset) in the listed program only.
 // This header is pure (no emulator, no GPU) so tests/FoliageLeverTests.cpp is a plain executable.
@@ -29,8 +39,13 @@
 
 namespace Libs::Graphics::FoliageLever {
 
-inline constexpr size_t   kMaxRows = 128; // per scene (the draw path scans only the published ones)
-inline constexpr uint32_t kMaxPins = 4;   // const-buffer dwords per program
+inline constexpr size_t   kMaxRows  = 128; // per scene (the draw path scans only the published ones)
+inline constexpr uint32_t kMaxPins  = 4;   // const-buffer dwords per program
+inline constexpr uint32_t kMaxAlias = 4;   // export word aliases per program
+// Fast ops (the same bits as ShaderVertexInputInfo::wind_ops).
+inline constexpr uint32_t kOpNoStore = 1u;
+inline constexpr uint32_t kOpAlias   = 2u;
+inline constexpr uint32_t kFastMax   = 2u; // the cycle: 0 (off), 1 (nostore), 2 (nostore + alias)
 
 // The pinned dwords of one program (also the static-key words of its variant).
 struct Pins {
@@ -40,12 +55,25 @@ struct Pins {
 	bool                           operator==(const Pins&) const = default;
 };
 
+// Export word aliases of one program (word = parameter * 4 + component).
+struct Alias {
+	uint32_t                        count = 0;
+	std::array<uint8_t, kMaxAlias> dst {};
+	std::array<uint8_t, kMaxAlias> src {};
+	bool                            operator==(const Alias&) const = default;
+};
+
+enum class Kind : uint8_t { Still, Fast };
+
 struct Row {
 	std::string scene; // "*" = every scene
 	uint64_t    vs     = 0;
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
-	Pins        pins;
+	Kind        kind   = Kind::Still;
+	Pins        pins;     // still rows
+	uint32_t    ops = 0;  // fast rows: kOp* bits
+	Alias       alias;    // fast rows with kOpAlias
 };
 
 struct Table {
@@ -131,6 +159,56 @@ inline bool ParseOffsets(std::string_view s, Pins& out) {
 	return p.count != 0;
 }
 
+// "1w" -> 7 (parameter 1, component w). false on anything else (parameters 0..31).
+inline bool ParseWord(std::string_view s, uint8_t& out) {
+	if (s.size() < 2 || s.size() > 3) return false;
+	const char c = s.back();
+	uint32_t   comp;
+	if (c == 'x')
+		comp = 0;
+	else if (c == 'y')
+		comp = 1;
+	else if (c == 'z')
+		comp = 2;
+	else if (c == 'w')
+		comp = 3;
+	else
+		return false;
+	uint64_t p = 0;
+	if (!Detail::ParseDec(s.substr(0, s.size() - 1), p) || p >= 32) return false;
+	out = static_cast<uint8_t>(p * 4u + comp);
+	return true;
+}
+
+// "nostore,1w=0x,2x=0y" -> ops + aliases. false on an unknown op, a repeated destination, a word
+// aliased to itself, more than kMaxAlias aliases or no op at all.
+inline bool ParseOps(std::string_view s, uint32_t& ops, Alias& alias) {
+	uint32_t o = 0;
+	Alias    a;
+	for (const auto item: Detail::Split(s, ',')) {
+		if (item == "nostore") {
+			if ((o & kOpNoStore) != 0) return false;
+			o |= kOpNoStore;
+			continue;
+		}
+		const auto eq = item.find('=');
+		uint8_t    d = 0, src = 0;
+		if (eq == std::string_view::npos || !ParseWord(item.substr(0, eq), d) ||
+		    !ParseWord(item.substr(eq + 1), src) || d == src || a.count >= kMaxAlias)
+			return false;
+		for (uint32_t i = 0; i < a.count; i++)
+			if (a.dst[i] == d) return false;
+		a.dst[a.count] = d;
+		a.src[a.count] = src;
+		a.count++;
+		o |= kOpAlias;
+	}
+	if (o == 0) return false;
+	ops   = o;
+	alias = a;
+	return true;
+}
+
 inline Table ParseTable(std::string_view text) {
 	Table t;
 	for (auto line: Detail::Split(text, '\n')) {
@@ -139,7 +217,13 @@ inline Table ParseTable(std::string_view text) {
 		if (line.empty() || line.front() == '#') continue;
 		const auto f = Detail::Split(line, '\t');
 		Row        r;
-		bool ok = f[0] == "still" && (f.size() == 5 || f.size() == 6) && ParseOffsets(f[4], r.pins);
+		bool       ok = false;
+		if (f[0] == "still") {
+			ok = (f.size() == 5 || f.size() == 6) && ParseOffsets(f[4], r.pins);
+		} else if (f[0] == "fast") {
+			r.kind = Kind::Fast;
+			ok     = f.size() == 5 && ParseOps(f[4], r.ops, r.alias);
+		}
 		if (ok && f.size() == 6) {
 			uint64_t v   = 0;
 			ok           = Detail::ParseHex(f[5], v, 8);
@@ -162,42 +246,101 @@ inline Table ParseTable(std::string_view text) {
 	return t;
 }
 
-// The state the key changes.
+// The state the keys change.
 struct State {
-	bool still                          = false;
-	bool operator==(const State&) const = default;
+	bool     still                      = false;
+	uint32_t fast                       = 0; // 0..kFastMax
+	bool     operator==(const State&) const = default;
 };
 
-// "still=1" / "still=0". false on anything else.
+// "still=1", "fast=2", "still=1,fast=2" ... (each part once). false on anything else.
 inline bool ParseStart(std::string_view spec, State& out) {
-	if (spec == "still=1" || spec == "still=0") {
-		out.still = spec.back() == '1';
-		return true;
+	State st      = out;
+	bool  seen_s  = false;
+	bool  seen_f  = false;
+	bool  any     = false;
+	for (const auto part: Detail::Split(spec, ',')) {
+		if ((part == "still=1" || part == "still=0") && !seen_s) {
+			st.still = part.back() == '1';
+			seen_s   = true;
+		} else if (part.size() == 6 && part.substr(0, 5) == "fast=" && part[5] >= '0' &&
+		           static_cast<uint32_t>(part[5] - '0') <= kFastMax && !seen_f) {
+			st.fast = static_cast<uint32_t>(part[5] - '0');
+			seen_f  = true;
+		} else {
+			return false;
+		}
+		any = true;
 	}
-	return false;
+	if (!any) return false;
+	out = st;
+	return true;
+}
+
+// The ops a fast row contributes at a level: 1 = nostore only, 2 = every op of the row.
+inline uint32_t OpsAtLevel(uint32_t ops, uint32_t level) {
+	if (level == 0) return 0;
+	if (level == 1) return ops & kOpNoStore;
+	return ops & (kOpNoStore | kOpAlias);
 }
 
 // What the option does to one draw.
 struct Effect {
 	Pins               pins;
-	[[nodiscard]] bool Any() const { return pins.count != 0; }
+	uint32_t           ops = 0;
+	Alias              alias;
+	[[nodiscard]] bool Any() const { return pins.count != 0 || ops != 0; }
 	bool               operator==(const Effect&) const = default;
 };
 
-// The rows that act in `scene` (none while STILL is off).
+// The rows that act in `scene` under `st`: still rows while STILL is on, fast rows at the FAST
+// level; a still row and a fast row of the same program (same vs / ps) merge into one entry.
 inline std::vector<Row> SelectActive(const Table& table, std::string_view scene, const State& st) {
 	std::vector<Row> out;
-	if (!st.still) return out;
 	for (const auto& r: table.rows) {
 		if (r.scene != "*" && r.scene != scene) continue;
-		if (out.size() < kMaxRows) out.push_back(r);
+		Row c = r;
+		if (r.kind == Kind::Still) {
+			if (!st.still) continue;
+			c.ops   = 0;
+			c.alias = {};
+		} else {
+			c.ops = OpsAtLevel(r.ops, st.fast);
+			if (c.ops == 0) continue;
+			c.pins = {};
+			if ((c.ops & kOpAlias) == 0) c.alias = {};
+		}
+		Row* same = nullptr;
+		for (auto& o: out)
+			if (o.vs == c.vs && o.has_ps == c.has_ps && (!c.has_ps || o.ps == c.ps)) same = &o;
+		if (same != nullptr) {
+			if (c.pins.count != 0 && same->pins.count == 0) same->pins = c.pins;
+			if (c.ops != 0 && same->ops == 0) {
+				same->ops   = c.ops;
+				same->alias = c.alias;
+			}
+			continue;
+		}
+		if (out.size() < kMaxRows) out.push_back(c);
 	}
 	return out;
 }
 
-// Rows of `scene` whatever the state (panel count).
+// Programs of `scene` with a still row, whatever the state (panel count of the S+8 line).
 inline uint32_t SceneRows(const Table& table, std::string_view scene) {
-	return static_cast<uint32_t>(SelectActive(table, scene, State {true}).size());
+	return static_cast<uint32_t>(SelectActive(table, scene, State {true, 0}).size());
+}
+
+// Programs of `scene` with a fast row (panel count of the S+7 line).
+inline uint32_t SceneFastRows(const Table& table, std::string_view scene) {
+	return static_cast<uint32_t>(SelectActive(table, scene, State {false, kFastMax}).size());
+}
+
+// The table has fast rows (the S+7 key and panel line exist).
+inline bool HasFast(const Table& table) {
+	for (const auto& r: table.rows)
+		if (r.kind == Kind::Fast) return true;
+	return false;
 }
 
 // The published rows the draw path reads: a fixed lock-free array, written by one thread at a time
@@ -209,6 +352,10 @@ struct ActiveSet {
 	std::array<std::atomic<uint32_t>, kMaxRows>                       value {};
 	std::array<std::atomic<uint32_t>, kMaxRows>                       count_pins {};
 	std::array<std::array<std::atomic<uint32_t>, kMaxPins>, kMaxRows> offset {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       ops {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       alias_count {};
+	std::array<std::atomic<uint32_t>, kMaxRows>                       alias_dst {}; // 4 x u8
+	std::array<std::atomic<uint32_t>, kMaxRows>                       alias_src {}; // 4 x u8
 	std::atomic<uint32_t>                                             count {0};
 
 	void Publish(const std::vector<Row>& rows) {
@@ -223,6 +370,15 @@ struct ActiveSet {
 			count_pins[n].store(r.pins.count, std::memory_order_relaxed);
 			for (uint32_t i = 0; i < kMaxPins; i++)
 				offset[n][i].store(r.pins.offset[i], std::memory_order_relaxed);
+			uint32_t d = 0, sv = 0;
+			for (uint32_t i = 0; i < kMaxAlias; i++) {
+				d |= static_cast<uint32_t>(r.alias.dst[i]) << (8u * i);
+				sv |= static_cast<uint32_t>(r.alias.src[i]) << (8u * i);
+			}
+			ops[n].store(r.ops, std::memory_order_relaxed);
+			alias_count[n].store(r.alias.count, std::memory_order_relaxed);
+			alias_dst[n].store(d, std::memory_order_relaxed);
+			alias_src[n].store(sv, std::memory_order_relaxed);
 			n++;
 		}
 		count.store(n, std::memory_order_release);
@@ -243,6 +399,16 @@ struct ActiveSet {
 			for (uint32_t k = 0; k < kMaxPins; k++)
 				e.pins.offset[k] =
 				    k < e.pins.count ? offset[i][k].load(std::memory_order_relaxed) : 0u;
+			e.ops = ops[i].load(std::memory_order_relaxed);
+			if ((e.ops & kOpAlias) != 0) {
+				e.alias.count = std::min(alias_count[i].load(std::memory_order_relaxed), kMaxAlias);
+				const auto d  = alias_dst[i].load(std::memory_order_relaxed);
+				const auto sv = alias_src[i].load(std::memory_order_relaxed);
+				for (uint32_t k = 0; k < e.alias.count; k++) {
+					e.alias.dst[k] = static_cast<uint8_t>(d >> (8u * k));
+					e.alias.src[k] = static_cast<uint8_t>(sv >> (8u * k));
+				}
+			}
 			return e;
 		}
 		return e;
@@ -258,6 +424,22 @@ inline std::string PanelLine(const State& s, uint32_t rows) {
 	return std::string("S+8 sway      ") + (s.still ? "STILL " : "on    ") + "(" +
 	       std::to_string(rows) + " wind programs, frozen wind)";
 }
+// FAST level names (toast, panel, log).
+inline const char* FastName(uint32_t level) {
+	switch (level) {
+		case 0: return "off";
+		case 1: return "no feedback store";
+		default: return "no store + prev pose = current";
+	}
+}
+inline std::string FastHeadline(const State& s) {
+	return std::string("Foliage wind cost: ") + FastName(s.fast);
+}
+// The S+7 panel line (rows = programs of the current scene with a fast row).
+inline std::string FastPanelLine(const State& s, uint32_t rows) {
+	return std::string("S+7 wind fast ") + std::to_string(s.fast) + " " + FastName(s.fast) + " (" +
+	       std::to_string(rows) + " programs)";
+}
 
 // ---- runtime half (foliageLever.cpp) ----
 inline ActiveSet g_active;
@@ -271,6 +453,10 @@ inline ActiveSet g_active;
 [[nodiscard]] Effect ForDraw(uint64_t vs_hash, uint64_t ps_hash, bool ps_known);
 // Window thread: Shift+8. -> headline and line 2 for the toast.
 void OnKey(std::string& headline, std::string& line2);
+// The table has fast rows (Shift+7 is the FAST key then; else Shift+7 stays grass).
+[[nodiscard]] bool FastEnabled() noexcept;
+// Window thread: Shift+7 (FAST level off -> 1 -> 2 -> off). -> headline and line 2 for the toast.
+void OnFastKey(std::string& headline, std::string& line2);
 // Command-processor flip (sceneSkip.cpp OnCpFlip): the scene of the next draws.
 void OnScene(const std::string& scene);
 // The 4 panel lines (empty when off).

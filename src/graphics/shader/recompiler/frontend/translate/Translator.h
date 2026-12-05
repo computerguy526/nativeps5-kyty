@@ -123,6 +123,14 @@ private:
 			if (const_pin_offsets[i] == offset) return true;
 		return false;
 	}
+	// nps5 foliage fast wind (SetWindOps): kWindOp* bits, alias pairs (param word = param * 4 +
+	// component) and the words this block exported so far (the alias source must come first).
+	uint32_t                  wind_ops         = 0;
+	uint32_t                  wind_alias_count = 0;
+	uint8_t                   wind_alias_dst[4] {};
+	uint8_t                   wind_alias_src[4] {};
+	std::array<IR::Value, 128> exported_param_word {};
+	std::array<bool, 128>      exported_param_set {};
 
 public:
 	// Every block of a program routes FLAT accesses by aperture once any block reads a base/limit.
@@ -134,6 +142,16 @@ public:
 		for (uint32_t i = 0; i < const_pin_count; i++)
 			const_pin_offsets[i] = offsets[i];
 		const_pin_value = value;
+	}
+	// nps5 foliage fast wind: drop buffer atomics that return nothing (kWindOpNoStore) and/or
+	// export the alias sources' values into the alias destinations (kWindOpAlias, count <= 4).
+	void SetWindOps(uint32_t ops, uint32_t count, const uint8_t* dst, const uint8_t* src) {
+		wind_ops         = ops;
+		wind_alias_count = count < 4u ? count : 4u;
+		for (uint32_t i = 0; i < wind_alias_count; i++) {
+			wind_alias_dst[i] = dst[i];
+			wind_alias_src[i] = src[i];
+		}
 	}
 	// False for a CS whose FLOAT_MODE is not 0xC0: the SPIR-V backend has no Float64 path there.
 	bool float64_allowed = true;

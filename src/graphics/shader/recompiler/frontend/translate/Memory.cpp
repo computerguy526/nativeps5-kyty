@@ -600,6 +600,11 @@ void Translator::BUFFER_STORE(const Decoder::Instruction& inst) {
 }
 
 void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
+	if ((wind_ops & kWindOpNoStore) != 0 && !inst.glc) {
+		// nps5 foliage fast wind (SetWindOps, opt-in): an atomic that returns nothing is only a
+		// store; this variant leaves it out (and so the device fence after it).
+		return;
+	}
 	const auto memory   = MemoryInfoFromDecoded(inst);
 	const auto resource = GetBufferResource(memory);
 	const auto address  = ReadBufferAddress(inst, 1);

@@ -132,6 +132,24 @@ void Translator::EXP(const Decoder::Instruction& inst) {
 	for (uint32_t source = 0; source < std::min(inst.src_count, 4u); source++) {
 		components[source] = ReadRawU32(PlainOperand(SourceAt(inst, source)));
 	}
+	if (ExportTargetKindFromTarget(inst.exp.target, index) == IR::ExportTargetKind::Parameter &&
+	    !inst.exp.compr && index < 32u) {
+		// nps5 foliage fast wind (SetWindOps, opt-in): a destination word takes the value its
+		// source word was exported with earlier in this block; the source's chain then has no use
+		// left when nothing else reads it.
+		if ((wind_ops & kWindOpAlias) != 0) {
+			for (uint32_t i = 0; i < wind_alias_count; i++) {
+				const uint32_t dst = wind_alias_dst[i];
+				const uint32_t src = wind_alias_src[i];
+				if (dst / 4u == index && src < exported_param_set.size() && exported_param_set[src])
+					components[dst % 4u] = exported_param_word[src];
+			}
+		}
+		for (uint32_t c = 0; c < 4u; c++) {
+			exported_param_word[index * 4u + c] = components[c];
+			exported_param_set[index * 4u + c]  = true;
+		}
+	}
 	const auto data = ir.Emit(IR::ValueOpcode::CompositeConstructU32x4,
 	                          {components[0], components[1], components[2], components[3]});
 	ir.Emit(IR::ValueOpcode::SetAttribute, {data, ir.GetExec()}, AddExportInfo(inst));
