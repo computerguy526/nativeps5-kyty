@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "gpu_blit_shaders/gpu_blit_color32_to_depth_spv.h"
+#include "graphics/host_gpu/renderer/image/blitPrewarmPlan.h"
 #include "gpu_blit_shaders/gpu_blit_color_to_ms_depth_spv.h"
 #include "gpu_blit_shaders/gpu_blit_depth_to_color32_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
@@ -236,6 +238,25 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	    "create color-to-MS-depth pipeline");
 	m_pipelines.push_back({key, pipeline});
 	return pipeline;
+}
+
+uint32_t BlitHelper::PrewarmPipelines() {
+	const auto attachable = [&](vk::Format format) {
+		return static_cast<bool>(m_graphics.GetFormatProperties(format).optimalTilingFeatures &
+		                         vk::FormatFeatureFlagBits::eDepthStencilAttachment);
+	};
+	const auto plan = BlitPrewarm::PlanFor(m_reinterpret_supported && m_c2d_fragment_shader != nullptr,
+	                                       attachable(vk::Format::eD32Sfloat),
+	                                       attachable(vk::Format::eD32SfloatS8Uint));
+	uint32_t   built = 0;
+	for (const auto [wanted, format]:
+	     {std::pair {plan.d32, vk::Format::eD32Sfloat},
+	      std::pair {plan.d32_s8, vk::Format::eD32SfloatS8Uint}}) {
+		if (wanted && GetPipeline({1, format, PipelineKind::Color32ToDepth}) != nullptr) {
+			built++;
+		}
+	}
+	return built;
 }
 
 void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {

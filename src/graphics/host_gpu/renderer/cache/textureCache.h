@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <array>
+#include <cstdio>
 #include <atomic>
 #include <bitset>
 #include <deque>
@@ -81,7 +82,11 @@ public:
 	std::function<bool(std::span<const CachedImageView>)> on_image_views_dropped;
 
 	// KYTY_HELPER_PREWARM: the internal helper pipelines, built at start-up.
-	void PrewarmHelperPipelines() { m_tiler.PrewarmPipelines(); }
+	void PrewarmHelperPipelines() {
+		m_tiler.PrewarmPipelines();
+		const auto blit = m_blit_helper.PrewarmPipelines();
+		std::fprintf(stderr, "Helper prewarm: %u blit pipelines built (colour32 -> depth)\n", blit);
+	}
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
 
 	// A render-target binding with CMASK fast clears enabled (CB_COLORn_INFO.FAST_CLEAR):

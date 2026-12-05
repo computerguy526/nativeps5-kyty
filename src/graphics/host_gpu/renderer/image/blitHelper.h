@@ -41,6 +41,10 @@ public:
 	void               CopyDepthToColor32(Image& source, Image& destination);
 	void               CopyColor32ToDepth(Image& source, Image& destination);
 
+	// KYTY_HELPER_PREWARM: the colour32 -> depth pipelines (D32, D32S8) built now instead of on the
+	// first alias copy in play (blitPrewarmPlan.h). Returns the number built.
+	uint32_t PrewarmPipelines();
+
 private:
 	enum class PipelineKind : uint32_t {
 		ColorToMsDepth,

@@ -762,6 +762,10 @@ target_include_directories(phys_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(flightrec_draw_pack_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FlightRecDrawPackTests.cpp")
 target_include_directories(flightrec_draw_pack_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# manalive: KYTY_HELPER_PREWARM colour32 -> depth blit pipelines (renderer/image/blitPrewarmPlan.h, header only), no GPU.
+add_executable(blit_prewarm_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BlitPrewarmPlanTests.cpp")
+target_include_directories(blit_prewarm_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # indirectfix: SET_BASE persistence + skip-not-exit verdicts (command_processor/indirectBase.h, header only), no GPU.
 add_executable(indirect_base_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectBaseTests.cpp")
 target_include_directories(indirect_base_tests PRIVATE "${KYTY_SOURCE_DIR}")
