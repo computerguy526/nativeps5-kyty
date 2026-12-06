@@ -84,6 +84,9 @@ void TestParse() {
 	Check(GpuFirst("1", Mode::Drain) && GpuFirst("1", Mode::Skip), "gpu-first=1 turns it on");
 	Check(!GpuFirst("0", Mode::Precise) && !GpuFirst("0", Mode::Verify), "gpu-first=0 turns it off");
 	Check(!GpuFirst("", Mode::Drain) && GpuFirst("yes", Mode::Precise), "other values follow the mode");
+	Check(!Join(nullptr, Mode::Drain) && !Join(nullptr, Mode::Skip) && Join(nullptr, Mode::Precise) &&
+	          Join(nullptr, Mode::Verify) && Join("1", Mode::Drain) && !Join("0", Mode::Precise),
+	      "join follows the mode unless given");
 	Check(!SafeReads(nullptr, Mode::Drain) && !SafeReads(nullptr, Mode::Skip) && SafeReads(nullptr, Mode::Precise) &&
 	          SafeReads(nullptr, Mode::Verify) && SafeReads("1", Mode::Skip) && !SafeReads("0", Mode::Verify),
 	      "safe reads follow the mode unless given");
@@ -1019,6 +1022,65 @@ void TestGpuFirstOrder() {
 	Check(!HostedSpanRegistered(ranges, 0x18000, 0x1000) && HostedSpanRegistered(ranges, 0x10000, 0x8000) &&
 	          HostedSpanRegistered(ranges, 0x38000, 0x18000),
 	      "the outer parts stay registered");
+
+	// KYTY_UNMAP_JOIN: one renderer unmap per contiguous span.
+	{
+		using P = std::pair<uint64_t, uint64_t>;
+		Check(H::JoinContiguous({}).empty(), "join: nothing");
+		Check(H::JoinContiguous({{0x10000, 0x10000}}) == H::Pieces {P {0x10000, 0x10000}}, "join: one piece");
+		Check(H::JoinContiguous({{0x10000, 0x10000}, {0x20000, 0x10000}, {0x30000, 0x8000}}) ==
+		          H::Pieces {P {0x10000, 0x28000}},
+		      "join: adjacent pieces become one span");
+		Check(H::JoinContiguous({{0x10000, 0x10000}, {0x28000, 0x8000}, {0x30000, 0x10000}}) ==
+		          H::Pieces({P {0x10000, 0x10000}, P {0x28000, 0x18000}}),
+		      "join: a gap keeps two spans");
+		H::Map                ring;
+		std::atomic<uint64_t> gen {1};
+		H::Pieces             cut;
+		for (uint64_t page = 0; page < 8; page++) {
+			H::Register<Exclusive>(ring, gen, 0x41c2000000 + page * 0x10000, 0x10000, 0x33, alias, cut);
+		}
+		H::Register<Exclusive>(ring, gen, 0x41c2090000, 0x10000, 0x33, alias, cut); // after a gap
+		uint64_t calls_joined = 0, calls_split = 0, bytes_joined = 0;
+		H::Map   copy = ring;
+		cut.clear();
+		(void)H::UnregisterGpuFirst<Shared, Exclusive>(
+		    ring, gen, 0x41c2000000, 0xa0000,
+		    [&](uint64_t, uint64_t bytes) {
+			    calls_joined++;
+			    bytes_joined += bytes;
+		    },
+		    cut, true);
+		Check(calls_joined == 2 && bytes_joined == 0x90000 && cut.size() == 9 && ring.empty(),
+		      "join: a coalesced unmap of 8 + 1 ring pages is 2 renderer unmaps, the cut removes all 9");
+		cut.clear();
+		(void)H::UnregisterGpuFirst<Shared, Exclusive>(
+		    copy, gen, 0x41c2000000, 0xa0000, [&](uint64_t, uint64_t) { calls_split++; }, cut, false);
+		Check(calls_split == 9, "no join: one renderer unmap per registered range");
+	}
+	// KYTY_UNMAP_JOIN alias swap: the outer part of a cut, registered again with its new alias.
+	{
+		H::Map                outer;
+		std::atomic<uint64_t> gen {1};
+		H::Pieces             cut;
+		const auto*           old_alias = reinterpret_cast<const uint8_t*>(uintptr_t {0x7100000000});
+		const auto*           new_alias = reinterpret_cast<const uint8_t*>(uintptr_t {0x7200000000});
+		H::Register<Exclusive>(outer, gen, 0x100000, 0x30000, 0x33, old_alias, cut);
+		cut.clear();
+		(void)H::Unregister<Exclusive>(outer, gen, 0x110000, 0x10000, cut); // the middle page goes
+		Check(outer.size() == 2 && outer[0x100000].alias == nullptr && outer[0x120000].alias == nullptr,
+		      "swap: the outer parts stay registered without an alias");
+		const auto before = gen.load();
+		Check(!H::SwapAlias<Exclusive>(outer, gen, 0x100000, 0x10000, 0x31, new_alias), "swap: other flags are a real registration");
+		Check(!H::SwapAlias<Exclusive>(outer, gen, 0x100000, 0x8000, 0x33, new_alias), "swap: another size is a real registration");
+		Check(!H::SwapAlias<Exclusive>(outer, gen, 0x100000, 0x10000, 0x33, nullptr), "swap: no alias given");
+		Check(gen.load() == before, "swap: refused swaps change nothing");
+		Check(H::SwapAlias<Exclusive>(outer, gen, 0x100000, 0x10000, 0x33, new_alias) &&
+		          outer[0x100000].alias == new_alias && gen.load() > before,
+		      "swap: the outer part takes its new alias, the generation moves");
+		Check(!H::SwapAlias<Exclusive>(outer, gen, 0x100000, 0x10000, 0x33, old_alias),
+		      "swap: a range that has an alias is a real registration (other pages)");
+	}
 
 	// The recycled ring page under a GPU thread that reads it until its unmap command runs.
 	const auto cut_first = RecycleRun(false, 40);

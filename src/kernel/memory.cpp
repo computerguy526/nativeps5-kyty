@@ -3209,6 +3209,14 @@ bool HostedRegister(uint64_t base, uint64_t size, uint32_t flags, const void* al
 	if (!Hosted::g_active || g_virtual_ranges == nullptr || size == 0 || UINT64_MAX - base < size) {
 		return false;
 	}
+	// KYTY_UNMAP_JOIN: the outer part of a cut registered again with its new alias (same range, same
+	// flags): only the alias changes, the renderer and the tracker keep it mapped as it is.
+	if (Graphics::UnmapDrain::JoinEnabled() &&
+	    Common::HostedRanges::SwapAlias<Hosted::ExclusiveGuard>(
+	        Hosted::g_ranges, Hosted::g_map_generation, base, size, flags,
+	        static_cast<const uint8_t*>(alias))) {
+		return true;
+	}
 	// Replaces what is registered there (the map: kernel/hostedRanges.h), then the tracker's view.
 	Common::HostedRanges::Pieces removed;
 	Common::HostedRanges::Register<Hosted::ExclusiveGuard>(
@@ -3236,16 +3244,27 @@ bool HostedUnregister(uint64_t base, uint64_t size) {
 	}
 	Common::HostedRanges::Pieces
 	    removed; // the parts of registered ranges inside [base, base + size)
+	const bool join = Graphics::UnmapDrain::JoinEnabled();
 	if (Graphics::UnmapDrain::GpuFirstEnabled()) {
 		// KYTY_UNMAP_GPU_FIRST (with KYTY_UNMAP_DRAIN_SKIP=2 / =verify): the renderer lets go of
 		// the parts while they are still registered; UnmapGpuRange below then finds them unmapped
 		// in the renderer already and returns at once.
 		(void)Common::HostedRanges::UnregisterGpuFirst<Hosted::SharedGuard, Hosted::ExclusiveGuard>(
 		    Hosted::g_ranges, Hosted::g_map_generation, base, size,
-		    [](uint64_t start, uint64_t bytes) { UnmapGpuRange(start, bytes); }, removed);
+		    [](uint64_t start, uint64_t bytes) { UnmapGpuRange(start, bytes); }, removed, join);
 	} else {
 		(void)Common::HostedRanges::Unregister<Hosted::ExclusiveGuard>(
 		    Hosted::g_ranges, Hosted::g_map_generation, base, size, removed);
+	}
+	if (join) {
+		// KYTY_UNMAP_JOIN: one renderer unmap per contiguous span of the removed parts.
+		for (const auto& [start, bytes]: Common::HostedRanges::JoinContiguous(removed)) {
+			UnmapGpuRange(start, bytes);
+		}
+		for (const auto& [start, bytes]: removed) {
+			g_virtual_ranges->Remove(start, bytes);
+		}
+		return !removed.empty();
 	}
 	for (const auto& [start, bytes]: removed) {
 		UnmapGpuRange(start, bytes);

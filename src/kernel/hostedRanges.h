@@ -86,6 +86,42 @@ inline void Inside(const Map& ranges, uint64_t base, uint64_t size, Pieces& insi
 	}
 }
 
+// `pieces` (address order, as Cut and Inside give them) joined where one ends where the next starts:
+// one renderer unmap per contiguous span instead of one per registered range (KYTY_UNMAP_JOIN; a
+// coalesced unmap of many adjacent 64 KiB ranges then costs one GPU round trip).
+inline Pieces JoinContiguous(const Pieces& pieces) {
+	Pieces joined;
+	for (const auto& [start, bytes]: pieces) {
+		if (!joined.empty() && joined.back().first + joined.back().second == start) {
+			joined.back().second += bytes;
+		} else {
+			joined.emplace_back(start, bytes);
+		}
+	}
+	return joined;
+}
+
+// register_memory of a range registered exactly so, with the same flags and no alias: the outer part
+// of a cut (Cut keeps it registered without its alias) that the host registers again with the new
+// alias of the same pages. Only the alias changes (KYTY_UNMAP_JOIN): no renderer unmap and map of
+// memory whose bytes did not change. False (nothing changed) in every other case.
+template <typename Exclusive>
+inline bool SwapAlias(Map& ranges, std::atomic<uint64_t>& generation, uint64_t base, uint64_t size,
+                      uint32_t flags, const uint8_t* alias) {
+	if (alias == nullptr) {
+		return false;
+	}
+	const Exclusive lock;
+	const auto      it = ranges.find(base);
+	if (it == ranges.end() || it->second.size != size || it->second.flags != flags ||
+	    it->second.alias != nullptr) {
+		return false;
+	}
+	it->second.alias = alias;
+	generation.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 // unregister_memory with the GPU side first (KYTY_UNMAP_GPU_FIRST, unmapDrainDecision.h): calls
 // gpu_unmap(start, bytes) for every registered part inside [base, base + size) while the parts are
 // still registered, then cuts as Unregister does. Unregister cuts first and the GPU unmap follows
@@ -96,13 +132,18 @@ inline void Inside(const Map& ranges, uint64_t base, uint64_t size, Pieces& insi
 // upload callback), and a drain inside the unmap command could not make them read it any more.
 // The host serialises register_memory and unregister_memory, so the parts do not change between the
 // two steps; `removed` is the cut's own result.
+// `join`: one gpu_unmap per contiguous span (JoinContiguous).
 template <typename Shared, typename Exclusive, typename GpuUnmap>
 inline bool UnregisterGpuFirst(Map& ranges, std::atomic<uint64_t>& generation, uint64_t base,
-                               uint64_t size, GpuUnmap&& gpu_unmap, Pieces& removed) {
+                               uint64_t size, GpuUnmap&& gpu_unmap, Pieces& removed,
+                               bool join = false) {
 	Pieces inside;
 	{
 		const Shared lock;
 		Inside(ranges, base, size, inside);
+	}
+	if (join) {
+		inside = JoinContiguous(inside);
 	}
 	for (const auto& [start, bytes]: inside) {
 		gpu_unmap(start, bytes);

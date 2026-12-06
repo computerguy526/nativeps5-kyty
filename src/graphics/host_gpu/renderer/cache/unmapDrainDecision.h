@@ -28,8 +28,9 @@
 // With =2 and =verify, one "UnmapDrain 10s:" line every 10 s (stdout) and a total at exit, with the
 // host copies that raced an unmap and read zeros (recorder, staging, upload).
 // =2 and =verify also turn on KYTY_UNMAP_GPU_FIRST (the renderer unmaps a hosted range before it is
-// unregistered) and KYTY_UNMAP_SAFE_READS (buffer uploads never fault on a page the guest just
-// unmapped); each can be set to 0 or 1 on its own.
+// unregistered), KYTY_UNMAP_SAFE_READS (buffer uploads never fault on a page the guest just
+// unmapped) and KYTY_UNMAP_JOIN (one renderer unmap per contiguous span, alias swap for a cut's outer
+// part); each can be set to 0 or 1 on its own.
 //
 // The decisions are here (pure, CPU-tested: tests/UnmapDrainPreciseTests.cpp); RenderContext
 // supplies the facts and performs the steps. Unset or =1: RenderContext's previous code path.
@@ -108,6 +109,21 @@ enum class Mode : uint8_t {
 [[nodiscard]] inline bool SafeReadsEnabled() {
 	static const bool on = SafeReads(std::getenv("KYTY_UNMAP_SAFE_READS"),
 	                                 ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP")));
+	return on;
+}
+
+// KYTY_UNMAP_JOIN (kernel/hostedRanges.h JoinContiguous, SwapAlias): an unregister of adjacent
+// registered ranges unmaps them in the renderer as one span per contiguous run (one drain / decision
+// instead of one per 64 KiB range), and the host's re-registration of a cut's outer part (same
+// range, same flags, no alias) only takes the new alias instead of unmapping and mapping it in the
+// renderer. Same values as KYTY_UNMAP_GPU_FIRST: unset follows the mode (on with =2 and =verify).
+[[nodiscard]] constexpr bool Join(const char* value, Mode mode) {
+	return GpuFirst(value, mode);
+}
+
+[[nodiscard]] inline bool JoinEnabled() {
+	static const bool on =
+	    Join(std::getenv("KYTY_UNMAP_JOIN"), ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP")));
 	return on;
 }
 
