@@ -19,9 +19,9 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <array>
-#include <cstdio>
 #include <atomic>
 #include <bitset>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>

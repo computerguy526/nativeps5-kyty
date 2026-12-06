@@ -51,7 +51,8 @@ namespace Libs::Graphics {
 	const auto clear = [&] {
 		info.cb_pin_count = 0;
 		info.cb_pin_value = 0;
-		for (auto& o: info.cb_pin_offsets) o = 0;
+		for (auto& o: info.cb_pin_offsets)
+			o = 0;
 		info.wind_ops         = 0;
 		info.wind_alias_count = 0;
 		for (uint32_t i = 0; i < 4; i++) {

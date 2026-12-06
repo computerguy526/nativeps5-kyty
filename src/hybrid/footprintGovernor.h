@@ -130,8 +130,9 @@ inline std::atomic<bool>     g_footprint_pool_flush {false};
 inline std::atomic<uint32_t> g_level_budget_permille {1000};
 
 [[nodiscard]] inline uint64_t FootprintScaledBudget(uint64_t budget) {
-	return ScaledBudget(budget, std::min(g_footprint_budget_permille.load(std::memory_order_relaxed),
-	                                     g_level_budget_permille.load(std::memory_order_relaxed)));
+	return ScaledBudget(budget,
+	                    std::min(g_footprint_budget_permille.load(std::memory_order_relaxed),
+	                             g_level_budget_permille.load(std::memory_order_relaxed)));
 }
 
 // Env: unset / empty / not a number in [lo, hi] = fallback.

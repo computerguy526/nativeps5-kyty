@@ -13,11 +13,12 @@
 //     Shift+7  FAST cycle (only with `fast` rows): off -> 1 -> 2 -> off.
 //              1 = the listed programs' feedback atomic (a buffer atomic whose result the program
 //                  never reads) is left out: the GPU keeps post-transform vertex reuse;
-//              2 = 1 + the listed export words are aliased while STILL is on (e.g. the previous-frame
-//                  pose exports this frame's pose: no second pose integration; motion vectors keep the
-//                  camera and object motion, lose only the sway between two frames, which STILL has
-//                  frozen). Without STILL level 2 acts as level 1: with sway on, a zero sway in the
-//                  motion vectors would smear in temporal AA / motion blur.
+//              2 = 1 + the listed export words are aliased while STILL is on (e.g. the
+//                  previous-frame pose exports this frame's pose: no second pose integration;
+//                  motion vectors keep the camera and object motion, lose only the sway between
+//                  two frames, which STILL has frozen). Without STILL level 2 acts as level 1:
+//                  with sway on, a zero sway in the motion vectors would smear in temporal AA /
+//                  motion blur.
 //   KYTY_FOLIAGE_START=still=1|still=0|fast=0|fast=1|fast=2 (comma list, e.g. still=1,fast=2).
 //
 // Table (tab separated, # comments). Scene `*` = every scene; ps `-` = any pixel program:
@@ -41,9 +42,9 @@
 
 namespace Libs::Graphics::FoliageLever {
 
-inline constexpr size_t   kMaxRows  = 128; // per scene (the draw path scans only the published ones)
-inline constexpr uint32_t kMaxPins  = 4;   // const-buffer dwords per program
-inline constexpr uint32_t kMaxAlias = 4;   // export word aliases per program
+inline constexpr size_t   kMaxRows = 128; // per scene (the draw path scans only the published ones)
+inline constexpr uint32_t kMaxPins = 4;   // const-buffer dwords per program
+inline constexpr uint32_t kMaxAlias = 4;  // export word aliases per program
 // Fast ops (the same bits as ShaderVertexInputInfo::wind_ops).
 inline constexpr uint32_t kOpNoStore = 1u;
 inline constexpr uint32_t kOpAlias   = 2u;
@@ -59,10 +60,10 @@ struct Pins {
 
 // Export word aliases of one program (word = parameter * 4 + component).
 struct Alias {
-	uint32_t                        count = 0;
+	uint32_t                       count = 0;
 	std::array<uint8_t, kMaxAlias> dst {};
 	std::array<uint8_t, kMaxAlias> src {};
-	bool                            operator==(const Alias&) const = default;
+	bool                           operator==(const Alias&) const = default;
 };
 
 enum class Kind : uint8_t { Still, Fast };
@@ -73,9 +74,9 @@ struct Row {
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
 	Kind        kind   = Kind::Still;
-	Pins        pins;     // still rows
-	uint32_t    ops = 0;  // fast rows: kOp* bits
-	Alias       alias;    // fast rows with kOpAlias
+	Pins        pins;    // still rows
+	uint32_t    ops = 0; // fast rows: kOp* bits
+	Alias       alias;   // fast rows with kOpAlias
 };
 
 struct Table {
@@ -250,17 +251,17 @@ inline Table ParseTable(std::string_view text) {
 
 // The state the keys change.
 struct State {
-	bool     still                      = false;
-	uint32_t fast                       = 0; // 0..kFastMax
+	bool     still                          = false;
+	uint32_t fast                           = 0; // 0..kFastMax
 	bool     operator==(const State&) const = default;
 };
 
 // "still=1", "fast=2", "still=1,fast=2" ... (each part once). false on anything else.
 inline bool ParseStart(std::string_view spec, State& out) {
-	State st      = out;
-	bool  seen_s  = false;
-	bool  seen_f  = false;
-	bool  any     = false;
+	State st     = out;
+	bool  seen_s = false;
+	bool  seen_f = false;
+	bool  any    = false;
 	for (const auto part: Detail::Split(spec, ',')) {
 		if ((part == "still=1" || part == "still=0") && !seen_s) {
 			st.still = part.back() == '1';
@@ -337,8 +338,8 @@ inline uint32_t SceneRows(const Table& table, std::string_view scene) {
 
 // Programs of `scene` with a fast row (panel count of the S+7 line).
 inline uint32_t SceneFastRows(const Table& table, std::string_view scene) {
-	// every fast row of the scene counts, whatever the level and STILL (alias-only rows act only under
-	// STILL, so SelectActive without STILL would miss them)
+	// every fast row of the scene counts, whatever the level and STILL (alias-only rows act only
+	// under STILL, so SelectActive without STILL would miss them)
 	Table fast;
 	for (const auto& r: table.rows)
 		if (r.kind == Kind::Fast) fast.rows.push_back(r);
@@ -459,7 +460,8 @@ inline std::vector<Effect> PrewarmEffects(const Table& table, uint64_t vs_hash, 
                                           bool ps_known) {
 	std::vector<Effect> out;
 	bool                listed = false;
-	for (const auto& r: table.rows) listed = listed || r.vs == vs_hash;
+	for (const auto& r: table.rows)
+		listed = listed || r.vs == vs_hash;
 	if (!listed) return out;
 	std::vector<std::string> scenes {"*"};
 	for (const auto& r: table.rows)

@@ -56,8 +56,8 @@ inline bool EnvIsOne(const char* v) noexcept {
 inline bool PlainText(std::string_view s) noexcept {
 	if (s.empty() || s.size() > 40 || s.front() == '.' || s.front() == ' ') return false;
 	for (const char c: s) {
-		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-		                c == '_' || c == '-' || c == '.' || c == ' ';
+		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		                (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ' ';
 		if (!ok) return false;
 	}
 	return true;
@@ -121,7 +121,7 @@ public:
 		r.consumed = true;
 		if (!pressed) return r;
 		const bool want_feature = !FeatureOn();
-		const int  v            = set(m_index, (m_cfg.invert ? !want_feature : want_feature) ? 1 : 0);
+		const int  v = set(m_index, (m_cfg.invert ? !want_feature : want_feature) ? 1 : 0);
 		if (v < 0) {
 			r.failed = true;
 			r.line1  = m_cfg.label + ": not available yet";
@@ -198,7 +198,7 @@ inline Script ParseScript(std::string_view text) {
 }
 
 // ---- runtime half (patchLiveKey.cpp) ----
-[[nodiscard]] bool Available() noexcept; // enabled + patch found in the binary (decided once)
+[[nodiscard]] bool Available() noexcept;    // enabled + patch found in the binary (decided once)
 bool               HandleKey(bool pressed); // true = consumed
 [[nodiscard]] std::string PanelLine();      // "" unless available
 void                      StartScript();    // NPS5_PATCH_LIVE_KEY_SCRIPT (once, at runtime start)

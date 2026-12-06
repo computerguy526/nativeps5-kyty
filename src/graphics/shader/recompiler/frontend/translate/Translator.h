@@ -125,10 +125,10 @@ private:
 	}
 	// nps5 foliage fast wind (SetWindOps): kWindOp* bits, alias pairs (param word = param * 4 +
 	// component) and the words this block exported so far (the alias source must come first).
-	uint32_t                  wind_ops         = 0;
-	uint32_t                  wind_alias_count = 0;
-	uint8_t                   wind_alias_dst[4] {};
-	uint8_t                   wind_alias_src[4] {};
+	uint32_t                   wind_ops         = 0;
+	uint32_t                   wind_alias_count = 0;
+	uint8_t                    wind_alias_dst[4] {};
+	uint8_t                    wind_alias_src[4] {};
 	std::array<IR::Value, 128> exported_param_word {};
 	std::array<bool, 128>      exported_param_set {};
 

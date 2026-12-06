@@ -1,7 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_DRIVERCACHEPERSISTMAP_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_DRIVERCACHEPERSISTMAP_H_
 
-// nps5 shmem16: KYTY_DRIVER_CACHE_PERSIST_MAP=1 (default off; PipelineCache::InitializeDriverCache).
+// nps5 shmem16: KYTY_DRIVER_CACHE_PERSIST_MAP=1 (default off;
+// PipelineCache::InitializeDriverCache).
 //
 // The driver cache file is mapped read-only (MAP_SHARED, PROT_READ) and the mapping is kept for the
 // life of the process, never unmapped. Its payload is handed to vkCreatePipelineCache as the
@@ -20,10 +21,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
 #include <string_view>
-
-#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -57,8 +57,8 @@ inline bool Validate(const uint8_t* data, size_t size, std::string_view signatur
 // Maps path read-only and validates it. On failure nothing stays mapped and reason names why.
 inline bool MapAndValidate(const char* path, std::string_view signature, size_t cap, Image* out,
                            std::string* reason) {
-	*out    = {};
-	int fd  = ::open(path, O_RDONLY | O_CLOEXEC);
+	*out   = {};
+	int fd = ::open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		*reason = std::string("open: ") + std::strerror(errno);
 		return false;
@@ -91,7 +91,8 @@ inline bool MapAndValidate(const char* path, std::string_view signature, size_t 
 // The KK_PIPELINE_CACHE_BORROW value for the payload range.
 inline std::string BorrowText(const void* payload, size_t size) {
 	char text[64];
-	std::snprintf(text, sizeof(text), "%" PRIxPTR ":%zx", reinterpret_cast<uintptr_t>(payload), size);
+	std::snprintf(text, sizeof(text), "%" PRIxPTR ":%zx", reinterpret_cast<uintptr_t>(payload),
+	              size);
 	return text;
 }
 

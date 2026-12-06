@@ -43,13 +43,14 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/cacheUpgrade.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
+#include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
 #include "graphics/host_gpu/renderer/pipeline/levelSchedule.h"
 #include "graphics/host_gpu/renderer/pipeline/levelTier.h"
-#include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCacheMappedFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h"
@@ -58,7 +59,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
-#include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListInt21.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
@@ -9628,7 +9628,7 @@ private:
 // pipeline whose vertex program has foliage rows is also replayed in each state the keys can
 // switch to (foliageListExpand.h), so a key press never compiles.
 static void ExpandFoliagePrewarm(PipelineList::File& file, PipelineList::Resolved& resolved) {
-	const auto begin = CompileClockNs();
+	const auto begin     = CompileClockNs();
 	const auto is_vertex = [](const ShaderJournal::Source& s) {
 		return s.kind == ShaderJournal::Kind::Vertex;
 	};
@@ -9658,8 +9658,8 @@ static void ExpandFoliagePrewarm(PipelineList::File& file, PipelineList::Resolve
 	                                                      effects_for, make_variant);
 	PipelineCacheLog("Pipeline list: foliage prewarm: {} wind pipelines -> {} variant pipelines "
 	                 "({} programs, {} permutations) ({:.0f} ms)",
-	                 st.pipelines_seen, st.pipelines_added, st.sources_added,
-	                 st.permutations_added, static_cast<double>(CompileClockNs() - begin) / 1e6);
+	                 st.pipelines_seen, st.pipelines_added, st.sources_added, st.permutations_added,
+	                 static_cast<double>(CompileClockNs() - begin) / 1e6);
 }
 
 struct PipelineCache::ListBuild {
@@ -10666,12 +10666,13 @@ void PipelineCache::InitializeDriverCache() {
 	// file read-only for the life of the process instead of reading it into the heap, and tell
 	// KosmicKrisp (KK_PIPELINE_CACHE_BORROW) that it may keep pointers into it.
 	static DriverCachePersistMap::Image persist_image; // never unmapped
-	bool persist_mapped = false;
-	if (cache_exists && EnvU64("KYTY_DRIVER_CACHE_PERSIST_MAP", 0) != 0 && persist_image.map == nullptr) {
+	bool                                persist_mapped = false;
+	if (cache_exists && EnvU64("KYTY_DRIVER_CACHE_PERSIST_MAP", 0) != 0 &&
+	    persist_image.map == nullptr) {
 		std::string reason;
 		if (DriverCachePersistMap::MapAndValidate(path.c_str(), signature, DriverCacheFileCap(),
 		                                          &persist_image, &reason)) {
-			persist_mapped = true;
+			persist_mapped    = true;
 			const auto borrow = DriverCachePersistMap::BorrowText(persist_image.payload,
 			                                                      persist_image.payload_size);
 			::setenv("KK_PIPELINE_CACHE_BORROW", borrow.c_str(), 1);

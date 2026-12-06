@@ -11,8 +11,8 @@
 namespace Libs::Graphics::BlitPrewarm {
 
 struct Plan {
-	bool d32      = false; // Color32ToDepth into D32_SFLOAT
-	bool d32_s8   = false; // Color32ToDepth into D32_SFLOAT_S8_UINT (stencil bound, kept)
+	bool d32    = false; // Color32ToDepth into D32_SFLOAT
+	bool d32_s8 = false; // Color32ToDepth into D32_SFLOAT_S8_UINT (stencil bound, kept)
 	[[nodiscard]] constexpr int Count() const { return (d32 ? 1 : 0) + (d32_s8 ? 1 : 0); }
 };
 

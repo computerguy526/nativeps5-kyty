@@ -27,10 +27,10 @@
 namespace Libs::Graphics::FoliageListExpand {
 
 struct Stats {
-	uint32_t pipelines_seen    = 0; // list pipelines whose vertex program has variants
-	uint32_t sources_added     = 0;
+	uint32_t pipelines_seen     = 0; // list pipelines whose vertex program has variants
+	uint32_t sources_added      = 0;
 	uint32_t permutations_added = 0;
-	uint32_t pipelines_added   = 0;
+	uint32_t pipelines_added    = 0;
 };
 
 template <typename Vec>
@@ -41,17 +41,18 @@ void PushAligned(Vec& v, size_t aligned_size, size_t from) {
 	}
 }
 
-template <typename File, typename Resolved, typename IsVertex, typename IsPixel, typename EffectsFor,
-          typename MakeVariant>
+template <typename File, typename Resolved, typename IsVertex, typename IsPixel,
+          typename EffectsFor, typename MakeVariant>
 Stats ExpandListVariants(File& file, Resolved& r, IsVertex&& is_vertex, IsPixel&& is_pixel,
                          EffectsFor&& effects_for, MakeVariant&& make_variant) {
-	Stats               st;
-	constexpr uint32_t  kNone = UINT32_MAX;
-	const size_t        pipelines = file.pipelines.size();
+	Stats              st;
+	constexpr uint32_t kNone     = UINT32_MAX;
+	const size_t       pipelines = file.pipelines.size();
 	std::map<std::pair<uint32_t, std::vector<uint32_t>>, uint32_t> source_of; // (stock, key) -> new
-	std::map<std::pair<uint32_t, uint32_t>, uint32_t> permutation_of; // (stock perm, new src) -> new
-	std::set<std::pair<size_t, uint32_t>> pipeline_done;              // (pipeline, new perm)
-	const auto source_of_permutation = [&](uint32_t p) -> uint32_t {
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t>
+	                                      permutation_of; // (stock perm, new src) -> new
+	std::set<std::pair<size_t, uint32_t>> pipeline_done;  // (pipeline, new perm)
+	const auto                            source_of_permutation = [&](uint32_t p) -> uint32_t {
 		if (p >= r.permutation_entry.size()) return kNone;
 		const auto k = r.permutation_entry[p];
 		if (k == kNone || k >= r.entries.size()) return kNone;
@@ -105,8 +106,8 @@ Stats ExpandListVariants(File& file, Resolved& r, IsVertex&& is_vertex, IsPixel&
 			if (const auto found = permutation_of.find(pkey); found != permutation_of.end()) {
 				p1 = found->second;
 			} else {
-				p1               = static_cast<uint32_t>(file.permutations.size());
-				auto permutation = file.permutations[p0];
+				p1                 = static_cast<uint32_t>(file.permutations.size());
+				auto permutation   = file.permutations[p0];
 				permutation.shader = s1;
 				file.permutations.push_back(std::move(permutation));
 				auto entry   = r.entries[r.permutation_entry[p0]];
@@ -119,7 +120,7 @@ Stats ExpandListVariants(File& file, Resolved& r, IsVertex&& is_vertex, IsPixel&
 				st.permutations_added++;
 			}
 			if (!pipeline_done.insert({pi, p1}).second) continue;
-			auto pipeline                 = file.pipelines[pi];
+			auto pipeline                  = file.pipelines[pi];
 			pipeline.stages[0].permutation = p1;
 			file.pipelines.push_back(std::move(pipeline));
 			st.pipelines_added++;

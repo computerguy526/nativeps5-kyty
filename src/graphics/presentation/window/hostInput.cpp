@@ -295,7 +295,8 @@ public:
 			    binding.key == SDLK_F7 || binding.key == SDLK_F8 || binding.key == SDLK_F11 ||
 			    ((digit >= 0 || minus) &&
 			     KeyRoute::Reserved(digit, minus, SceneSkip::PhysKeyEnabled(), scene_keys,
-			                        scene_keys && CheatKeys::Enabled(), SceneSkip::PatchKeyEnabled()));
+			                        scene_keys && CheatKeys::Enabled(),
+			                        SceneSkip::PatchKeyEnabled()));
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
 				// The launcher keeps the mapping in settings every KytyPS5 build on the PC shares,

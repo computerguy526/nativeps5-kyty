@@ -19,11 +19,11 @@
 namespace Hybrid {
 
 struct LevelReleaseConfig {
-	bool     enabled         = false;
-	uint64_t limit_mib       = 0;
-	uint32_t grace_ms        = 3000;
-	uint32_t window_ms       = 6000;
-	uint32_t min_pct         = 60;  // act only when the footprint is at least this share of the limit
+	bool     enabled   = false;
+	uint64_t limit_mib = 0;
+	uint32_t grace_ms  = 3000;
+	uint32_t window_ms = 6000;
+	uint32_t min_pct   = 60; // act only when the footprint is at least this share of the limit
 	uint32_t factor_permille = 500; // budget factor during the window
 };
 
@@ -33,8 +33,8 @@ public:
 
 	explicit LevelRelease(const LevelReleaseConfig& config): m_config(config) {}
 
-	[[nodiscard]] bool Usable() const { return m_config.enabled && m_config.limit_mib != 0; }
-	[[nodiscard]] bool Active() const { return m_active; }
+	[[nodiscard]] bool     Usable() const { return m_config.enabled && m_config.limit_mib != 0; }
+	[[nodiscard]] bool     Active() const { return m_active; }
 	[[nodiscard]] uint32_t FactorPermille() const {
 		return Usable() && m_active ? std::min<uint32_t>(m_config.factor_permille, 1000) : 1000;
 	}

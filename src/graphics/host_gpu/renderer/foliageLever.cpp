@@ -80,7 +80,8 @@ bool PrewarmEnabled() noexcept {
 
 std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
 	if (!PrewarmEnabled()) return {};
-	return PrewarmEffects(R().table, vs_hash, ps_hash, ps_known); // the table is read-only after load
+	return PrewarmEffects(R().table, vs_hash, ps_hash,
+	                      ps_known); // the table is read-only after load
 }
 
 void OnKey(std::string& headline, std::string& line2) {
@@ -90,10 +91,9 @@ void OnKey(std::string& headline, std::string& line2) {
 	r.state.still   = !r.state.still;
 	const auto rows = Republish(r);
 	headline        = Headline(r.state);
-	line2 = r.state.still
-	            ? std::to_string(SceneRows(r.table, r.scene)) +
-	                  " wind programs frozen in this level (first use compiles)"
-	            : std::string("wind back on");
+	line2           = r.state.still ? std::to_string(SceneRows(r.table, r.scene)) +
+	                                      " wind programs frozen in this level (first use compiles)"
+	                                : std::string("wind back on");
 	std::fprintf(stderr, "[foliage] key: sway %s, %u rows active in %s\n",
 	             r.state.still ? "STILL" : "on", rows, r.scene.empty() ? "-" : r.scene.c_str());
 }
@@ -111,7 +111,7 @@ void OnFastKey(std::string& headline, std::string& line2) {
 	const auto rows = Republish(r);
 	headline        = FastHeadline(r.state);
 	line2           = r.state.fast != 0 ? std::to_string(SceneFastRows(r.table, r.scene)) +
-	                                " wind programs in this level (first use compiles)"
+	                                          " wind programs in this level (first use compiles)"
 	                                    : std::string("wind programs as the game draws them");
 	std::fprintf(stderr, "[foliage] key: fast %u (%s), %u rows active in %s\n", r.state.fast,
 	             FastName(r.state.fast), rows, r.scene.empty() ? "-" : r.scene.c_str());
@@ -134,7 +134,7 @@ std::vector<std::string> Panel() {
 	if (!Enabled()) return {};
 	auto&                       r = R();
 	std::lock_guard<std::mutex> lock(r.mu);
-	std::vector<std::string> lines {PanelLine(r.state, SceneRows(r.table, r.scene))};
+	std::vector<std::string>    lines {PanelLine(r.state, SceneRows(r.table, r.scene))};
 	if (HasFast(r.table)) lines.push_back(FastPanelLine(r.state, SceneFastRows(r.table, r.scene)));
 	return lines;
 }

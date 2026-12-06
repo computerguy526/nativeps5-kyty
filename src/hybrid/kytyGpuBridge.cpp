@@ -32,8 +32,8 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "hybrid/footprintGovernor.h"
-#include "hybrid/levelRelease.h"
 #include "hybrid/kytyGpuApi.h"
+#include "hybrid/levelRelease.h"
 #include "hybrid/mainLoopGate.h"
 #include "hybrid/padMotion.h"
 #include "hybrid/padTouch.h"
@@ -1212,22 +1212,29 @@ void StartSelfMemoryLimit() {
 		    gov_config.factor_permille / 10);
 	}
 	// KYTY_LEVEL_RELEASE=1 (default off): see hybrid/levelRelease.h. A new level (nps5_vfs_phase)
-	// opens one release window: reduced budget factor + one native image pool flush + malloc relief.
+	// opens one release window: reduced budget factor + one native image pool flush + malloc
+	// relief.
 	Hybrid::LevelReleaseConfig level_config;
 	{
-		const char* gate         = std::getenv("KYTY_LEVEL_RELEASE");
-		level_config.enabled     = gate != nullptr && gate[0] == '1' && gate[1] == '\0';
-		level_config.limit_mib   = static_cast<uint64_t>(limit);
-		level_config.grace_ms    = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_GRACE_MS"), 3000, 0, 120000);
-		level_config.window_ms   = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_WINDOW_MS"), 6000, 500, 120000);
-		level_config.min_pct     = Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_MIN_PCT"), 60, 10, 98);
+		const char* gate       = std::getenv("KYTY_LEVEL_RELEASE");
+		level_config.enabled   = gate != nullptr && gate[0] == '1' && gate[1] == '\0';
+		level_config.limit_mib = static_cast<uint64_t>(limit);
+		level_config.grace_ms =
+		    Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_GRACE_MS"), 3000, 0, 120000);
+		level_config.window_ms = Hybrid::FootprintEnvUint(
+		    std::getenv("KYTY_LEVEL_RELEASE_WINDOW_MS"), 6000, 500, 120000);
+		level_config.min_pct =
+		    Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_MIN_PCT"), 60, 10, 98);
 		level_config.factor_permille =
-		    Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_FACTOR_PCT"), 50, 20, 100) * 10;
+		    Hybrid::FootprintEnvUint(std::getenv("KYTY_LEVEL_RELEASE_FACTOR_PCT"), 50, 20, 100) *
+		    10;
 		if (level_config.enabled) {
 			std::fprintf(stderr,
-			             "[level-release] on: grace %u ms, window %u ms, from %llu MiB, budget factor %u%%\n",
+			             "[level-release] on: grace %u ms, window %u ms, from %llu MiB, budget "
+			             "factor %u%%\n",
 			             level_config.grace_ms, level_config.window_ms,
-			             static_cast<unsigned long long>(level_config.limit_mib * level_config.min_pct / 100),
+			             static_cast<unsigned long long>(level_config.limit_mib *
+			                                             level_config.min_pct / 100),
 			             level_config.factor_permille / 10);
 		}
 	}
@@ -1235,7 +1242,7 @@ void StartSelfMemoryLimit() {
 		uint64_t                  peak = 0;
 		Hybrid::FootprintGovernor governor(gov_config);
 		Hybrid::LevelRelease      level(level_config);
-		const auto* level_phase =
+		const auto*               level_phase =
 		    reinterpret_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "nps5_vfs_phase"));
 		Hybrid::LogGate           log_gate(1000);
 		for (;;) {
