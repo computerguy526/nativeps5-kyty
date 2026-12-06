@@ -8,6 +8,7 @@
 #include "common/spinGate.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
@@ -610,7 +611,10 @@ struct CommandRecorder::NativeExecutor {
 	}
 	// KYTY_STREAM_COPY_DEFER (BufferCache::ObtainBufferNow): the stream copy the CP reserved.
 	void hostCopy(void* destination, uint64_t source, uint64_t size) {
+		// KYTY_UNMAP_DRAIN_SKIP=verify: one acquire load unless an unmap is being watched.
+		UnmapDrain::NoteGuestRead(UnmapDrain::Reader::Recorder, source, size);
 		if (!Libs::LibKernel::Memory::TryReadBackingDirect(source, destination, size)) {
+			UnmapDrain::NoteUnreadable(UnmapDrain::Unreadable::Recorder);
 			std::memset(destination, 0, static_cast<size_t>(size));
 		}
 	}

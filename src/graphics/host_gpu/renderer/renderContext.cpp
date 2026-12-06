@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
 #include "graphics/host_gpu/renderer/sharpen.h"
@@ -35,6 +36,7 @@
 #include <ctime>
 #include <fmt/format.h>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 
@@ -772,6 +774,69 @@ UnmapStatsT& UnmapStats() {
 	static UnmapStatsT stats;
 	return stats;
 }
+
+uint64_t ElapsedNs(std::chrono::steady_clock::time_point start) {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now() - start)
+	                                 .count());
+}
+
+// KYTY_UNMAP_DRAIN_SKIP=2 / =verify: the "UnmapDrain 10s:" line (stdout, every 10 s with unmaps)
+// and the "UnmapDrain total:" line at exit (unmapDrainDecision.h FormatLine).
+struct UnmapDrainStatsT {
+	std::mutex                            mutex;
+	UnmapDrain::Mode                      mode = UnmapDrain::Mode::Precise;
+	UnmapDrain::Counts                    window;
+	UnmapDrain::Counts                    total;
+	std::chrono::steady_clock::time_point window_start {};
+	bool                                  started = false;
+	uint64_t last_unreadable[static_cast<int>(UnmapDrain::Unreadable::Count)] {};
+
+	// The unreadable host copies since the last line (window) or since the start (total).
+	void FillUnreadable(UnmapDrain::Counts& counts, bool since_last) {
+		for (int i = 0; i < static_cast<int>(UnmapDrain::Unreadable::Count); i++) {
+			const auto now = UnmapDrain::g_unreadable[i].load(std::memory_order_relaxed);
+			counts.unreadable[i] = since_last ? now - last_unreadable[i] : now;
+			if (since_last) {
+				last_unreadable[i] = now;
+			}
+		}
+	}
+
+	void Note(UnmapDrain::Mode unmap_mode, const UnmapDrain::Counts& one) {
+		std::lock_guard lock(mutex);
+		mode           = unmap_mode;
+		const auto now = std::chrono::steady_clock::now();
+		if (!started) {
+			started      = true;
+			window_start = now;
+		}
+		UnmapDrain::Add(window, one);
+		UnmapDrain::Add(total, one);
+		if (now - window_start >= std::chrono::seconds(10)) {
+			FillUnreadable(window, true);
+			Print("10s", window);
+			window       = {};
+			window_start = now;
+		}
+	}
+	void Print(const char* label, const UnmapDrain::Counts& counts) const {
+		char line[768];
+		(void)UnmapDrain::FormatLine(line, sizeof(line), label, mode, counts);
+		std::printf("%s\n", line);
+		std::fflush(stdout);
+	}
+	~UnmapDrainStatsT() {
+		if (started) {
+			FillUnreadable(total, false);
+			Print("total", total);
+		}
+	}
+};
+UnmapDrainStatsT& UnmapDrainStats() {
+	static UnmapDrainStatsT stats;
+	return stats;
+}
 } // namespace
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
@@ -801,33 +866,40 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			const auto* value = std::getenv("KYTY_UNMAP_DRAIN_SKIP");
 			return value != nullptr && std::strcmp(value, "1") == 0;
 		}();
-		const bool skip_drain = drain_skip && m_command_scheduler.Active() &&
-		                        GuestRange {vaddr, size}.Valid() &&
-		                        !m_buffer_cache.HasGpuDirtyBytes(vaddr, size) &&
-		                        !m_texture_cache.IsRegionGpuModified(vaddr, size) &&
-		                        !m_buffer_cache.HasPendingBackingPublication(vaddr, size) &&
-		                        (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
-		Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
-		if (skip_drain) {
-			Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
-			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
-		} else if (m_command_scheduler.Active()) {
-			Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitUnmap);
-			const auto drain_start = Common::CruzStats::Enabled() ? Common::CruzStats::NowNs() : 0;
-			const auto                    tick = m_command_scheduler.CurrentTick();
-			const auto                    unmap_t0 = std::chrono::steady_clock::now();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
-			UnmapStats().Note(
-			    vaddr, size,
-			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                              std::chrono::steady_clock::now() - unmap_t0)
-			                              .count()));
-			if (drain_start != 0) {
-				Common::CruzStats::Add(
-				    Common::CruzStats::Counter::UnmapDrainNs,
-				    static_cast<uint64_t>(Common::CruzStats::NowNs() - drain_start));
-				Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrains);
+		// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the precise drain; unset and
+		// =1 take the path below as before.
+		static const auto drain_mode = UnmapDrain::ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP"));
+		if (drain_mode == UnmapDrain::Mode::Precise || drain_mode == UnmapDrain::Mode::Verify) {
+			UnmapDrainPrecise(vaddr, size, drain_mode == UnmapDrain::Mode::Verify);
+		} else {
+			const bool skip_drain = drain_skip && m_command_scheduler.Active() &&
+			                        GuestRange {vaddr, size}.Valid() &&
+			                        !m_buffer_cache.HasGpuDirtyBytes(vaddr, size) &&
+			                        !m_texture_cache.IsRegionGpuModified(vaddr, size) &&
+			                        !m_buffer_cache.HasPendingBackingPublication(vaddr, size) &&
+			                        (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
+			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
+			if (skip_drain) {
+				Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
+				Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
+			} else if (m_command_scheduler.Active()) {
+				Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitUnmap);
+				const auto drain_start = Common::CruzStats::Enabled() ? Common::CruzStats::NowNs() : 0;
+				const auto                    tick = m_command_scheduler.CurrentTick();
+				const auto                    unmap_t0 = std::chrono::steady_clock::now();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+				UnmapStats().Note(
+				    vaddr, size,
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                              std::chrono::steady_clock::now() - unmap_t0)
+				                              .count()));
+				if (drain_start != 0) {
+					Common::CruzStats::Add(
+					    Common::CruzStats::Counter::UnmapDrainNs,
+					    static_cast<uint64_t>(Common::CruzStats::NowNs() - drain_start));
+					Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrains);
+				}
 			}
 		}
 		m_buffer_cache.DropLivePages(vaddr, size); // KYTY_BDA_LIVE_PAGES (I-L2)
@@ -848,6 +920,96 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_gpu->SendCommandSync(unmap);
+}
+
+void RenderContext::UnmapDrainPrecise(uint64_t vaddr, uint64_t size, bool verify) {
+	using UnmapDrain::Mode;
+	const bool active = m_command_scheduler.Active();
+	// =verify: the readers of the range the drain finishes, split at the decision.
+	std::optional<UnmapDrain::VerifyWatch> watch;
+	if (verify && active) {
+		watch.emplace(vaddr, size);
+	}
+	UnmapDrain::Facts facts;
+	facts.active           = active;
+	facts.valid            = GuestRange {vaddr, size}.Valid();
+	facts.gpu_thread       = GuestGpu::IsGpuThread();
+	uint64_t staging_value = 0;
+	if (facts.active && facts.valid && facts.gpu_thread) {
+		// All four conditions of =1 (not short-circuited: the drained line splits them).
+		facts.gpu_dirty           = m_buffer_cache.HasGpuDirtyBytes(vaddr, size);
+		facts.image_gpu_modified  = m_texture_cache.IsRegionGpuModified(vaddr, size);
+		facts.pending_publication = m_buffer_cache.HasPendingBackingPublication(vaddr, size);
+		facts.deferred_label   = m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0;
+		facts.unchecked_reader = m_buffer_cache.HasUncheckedGuestReaders();
+		if (!facts.gpu_dirty && !facts.image_gpu_modified && !facts.pending_publication &&
+		    !facts.deferred_label && !facts.unchecked_reader) {
+			facts.recorder_overlap = m_buffer_cache.StreamCopyPendingOverlap(vaddr, size);
+			staging_value          = m_texture_cache.StagingCopyPendingOverlap(vaddr, size);
+			facts.staging_overlap  = staging_value != 0;
+		}
+	}
+	const auto precise = UnmapDrain::Decide(Mode::Precise, facts);
+	if (watch) {
+		watch->Decided();
+	}
+	// =verify drains as with the switch unset.
+	const auto taken = verify ? UnmapDrain::Decide(Mode::Verify, facts) : precise;
+	Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
+	UnmapDrain::Counts one;
+	if (taken.full_drain) {
+		Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitUnmap);
+		const auto drain_start = Common::CruzStats::Enabled() ? Common::CruzStats::NowNs() : 0;
+		const auto tick        = m_command_scheduler.CurrentTick();
+		const auto unmap_t0    = std::chrono::steady_clock::now();
+		m_command_scheduler.Finish();
+		m_command_scheduler.WaitPriorityOperations(tick);
+		one.drain_ns = ElapsedNs(unmap_t0);
+		UnmapStats().Note(vaddr, size, one.drain_ns);
+		if (drain_start != 0) {
+			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainNs,
+			                       static_cast<uint64_t>(Common::CruzStats::NowNs() - drain_start));
+			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrains);
+		}
+		if (verify && precise.Skipped()) {
+			one.saved_ns = one.drain_ns; // =2 would not have drained here
+		}
+	} else if (taken.Skipped()) {
+		Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
+		Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
+		if (taken.recorder_drain) {
+			// A deferred stream copy reads the range: the recorder makes it before the pages go.
+			const auto t0 = std::chrono::steady_clock::now();
+			m_buffer_cache.DrainStreamCopiesForUnmap();
+			one.recorder_ns = ElapsedNs(t0);
+		}
+		if (taken.staging_wait) {
+			// A texture staging job reads the range: it copies its bytes before the pages go.
+			const auto t0 = std::chrono::steady_clock::now();
+			m_texture_cache.WaitStagingCopy(staging_value);
+			one.staging_ns = ElapsedNs(t0);
+		}
+	}
+	UnmapDrain::Count(one, precise);
+	if (watch) {
+		const auto observed = watch->Finish();
+		const auto verdict  = UnmapDrain::CountVerify(one, precise, observed);
+		if (verdict == UnmapDrain::Verdict::Missed || verdict == UnmapDrain::Verdict::Raced) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::printf("UnmapDrain verify: %s at 0x%016" PRIx64 "+0x%" PRIx64
+				            ": =2 decided recorder %d staging %d (overlap %d/%d), the drain "
+				            "finished recorder %u+%u staging %u+%u copies (deciding+decided)\n",
+				            verdict == UnmapDrain::Verdict::Missed ? "MISS" : "raced", vaddr, size,
+				            precise.recorder_drain ? 1 : 0, precise.staging_wait ? 1 : 0,
+				            facts.recorder_overlap ? 1 : 0, facts.staging_overlap ? 1 : 0,
+				            observed.recorder_deciding, observed.recorder_decided,
+				            observed.staging_deciding, observed.staging_decided);
+				std::fflush(stdout);
+			}
+		}
+	}
+	UnmapDrainStats().Note(verify ? Mode::Verify : Mode::Precise, one);
 }
 
 void RenderContext::PrepareBda() {

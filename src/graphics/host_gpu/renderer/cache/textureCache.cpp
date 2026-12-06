@@ -12691,6 +12691,16 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return !FindImagesInRegion(address, size, false).empty();
 }
 
+uint64_t TextureCache::StagingCopyPendingOverlap(uint64_t address, uint64_t size) {
+	return m_staging_copier ? m_staging_copier->PendingOverlap(address, size) : 0;
+}
+
+void TextureCache::WaitStagingCopy(uint64_t value) {
+	if (m_staging_copier && value != 0) {
+		m_staging_copier->WaitHost(value);
+	}
+}
+
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	if (!GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid unmap range\n");

@@ -369,6 +369,11 @@ bool HostedProtect(uint64_t base, uint64_t size, uint32_t flags);
 // GuestReadPtr's bytes copied to dst; a range spanning several registered ranges is copied piece by
 // piece through their aliases instead of the (possibly watch-protected) guest view (nps5 memtrk).
 void GuestReadCopy(void* dst, uint64_t vaddr, uint64_t size) noexcept;
+// KYTY_UNMAP_SAFE_READS (kernel/guestReadNoFault.h): GuestReadCopy that never faults. Registered
+// bytes with an alias are copied through it; the rest of a hosted range is read from the guest view
+// without faulting, an unreadable page (just unmapped by the guest, or watched) reads as zero. False
+// when any byte read as zero.
+[[nodiscard]] bool GuestReadCopyNoFault(void* dst, uint64_t vaddr, uint64_t size) noexcept;
 template <typename T>
 [[nodiscard]] inline const T* GuestRead(uint64_t vaddr, uint64_t size = sizeof(T)) noexcept {
 	return static_cast<const T*>(GuestReadPtr(vaddr, size));

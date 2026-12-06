@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
 #include "graphics/host_gpu/renderer/cache/readFaultFrameBurst.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/cache/unmapHotDrop.h"
 #include "graphics/host_gpu/renderer/cache/uploadDma.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -5843,6 +5844,25 @@ static bool ZeroUnmappedUpload(uint8_t* destination, uint64_t address, uint64_t 
 	return true;
 }
 
+// The guest bytes of an upload. KYTY_UNMAP_SAFE_READS (unmapDrainDecision.h): never faults; a page
+// the guest has just unmapped (or Kyty watches) reads as zero and is counted, instead of SIGBUS on
+// this thread or a tracker re-entry inside the upload callback.
+static void UploadGuestRead(uint8_t* destination, uint64_t address, uint64_t size) {
+	if (!UnmapDrain::SafeReadsEnabled()) {
+		LibKernel::Memory::GuestReadCopy(destination, address, size);
+		return;
+	}
+	if (!LibKernel::Memory::GuestReadCopyNoFault(destination, address, size)) {
+		UnmapDrain::NoteUnreadable(UnmapDrain::Unreadable::Upload);
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("BufferCache: upload of guest 0x%016" PRIx64 "+0x%" PRIx64
+			     " found unreadable pages: they read as zero (KYTY_UNMAP_SAFE_READS)\n",
+			     address, size);
+		}
+	}
+}
+
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                                      uint64_t total_size, size_t guest_copies,
                                      const uint8_t* host_data, uint64_t host_base,
@@ -5911,8 +5931,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			} else if (index < guest_copies) {
 				if (!ZeroUnmappedUpload(mapped + copy.srcOffset,
 				                        buffer.CpuAddress() + copy.dstOffset, copy.size)) {
-					LibKernel::Memory::GuestReadCopy(
-					    mapped + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset, copy.size);
+					UploadGuestRead(mapped + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset,
+					                copy.size);
 				}
 			} else {
 				std::memcpy(mapped + copy.srcOffset, source_of(index, copy), copy.size);
@@ -5934,8 +5954,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			continue;
 		}
 		if (index < guest_copies) {
-			LibKernel::Memory::GuestReadCopy(temporary->Mapped().data() + copy.srcOffset,
-			                                 buffer.CpuAddress() + copy.dstOffset, copy.size);
+			UploadGuestRead(temporary->Mapped().data() + copy.srcOffset,
+			                buffer.CpuAddress() + copy.dstOffset, copy.size);
 		} else {
 			std::memcpy(temporary->Mapped().data() + copy.srcOffset, source_of(index, copy),
 			            copy.size);
@@ -7282,6 +7302,43 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
 	cache->m_deferred_head = 0;
 	cache->m_deferred_lo   = UINT64_MAX;
 	cache->m_deferred_hi   = 0;
+}
+
+bool BufferCache::StreamCopyPendingOverlap(uint64_t vaddr, uint64_t size) {
+	auto* recorder = m_deferred_recorder;
+	if (recorder == nullptr || size == 0) {
+		return false;
+	}
+	// KYTY_EMIT_SPLIT_COPIES: a held copy is not in the ring yet, and its entry below may already
+	// have been pruned against an older ring position: overlapping, whatever it reads.
+	if (recorder->Encoder().HeldCopies() != 0) {
+		return true;
+	}
+	// [lo, hi) bounds every entry (lo < hi or lo == hi while not empty).
+	if (m_deferred.empty() || m_deferred_hi <= m_deferred_lo ||
+	    !UnmapDrain::Overlaps(vaddr, size, m_deferred_lo, m_deferred_hi - m_deferred_lo)) {
+		return false;
+	}
+	PruneDeferredCopies(*recorder);
+	return UnmapDrain::AnyCopyOverlaps(m_deferred.begin() + static_cast<ptrdiff_t>(m_deferred_head),
+	                                   m_deferred.end(), vaddr, size);
+}
+
+void BufferCache::DrainStreamCopiesForUnmap() {
+	auto* recorder = m_deferred_recorder;
+	if (recorder == nullptr) {
+		return;
+	}
+	recorder->Drain(nullptr, false);
+	m_deferred.clear();
+	m_deferred_head = 0;
+	m_deferred_lo   = UINT64_MAX;
+	m_deferred_hi   = 0;
+}
+
+bool BufferCache::HasUncheckedGuestReaders() const {
+	return (m_upload_dma != nullptr && UploadDmaHostCopyEnabled()) || m_inplace != nullptr ||
+	       m_bda_live != nullptr;
 }
 
 // KYTY_STREAM_COPY_REUSE=1 (live, default off; based on Senaxx/KytyPS5 8bdb5b43f, adapted to the

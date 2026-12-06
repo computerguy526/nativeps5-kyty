@@ -22,6 +22,7 @@
 #define KYTY_ONE_REQUIRE_PPSA34056 1
 #endif
 
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "hybrid/kytyLogConsole.h"
 
 #if __has_include("graphics/shader/recompiler/sarosHandShaders.h")
@@ -154,12 +155,31 @@ void TestLogConsoleSwitch() {
 	std::printf("KytyOneTests: log console switch checked\n");
 }
 
+// KYTY_UNMAP_DRAIN_SKIP / KYTY_UNMAP_GPU_FIRST (unmapDrainDecision.h): unset, empty and "0" keep
+// every title on the full unmap drain and the old unregister order.
+void TestUnmapDrainSwitch() {
+	using namespace Libs::Graphics::UnmapDrain;
+	for (const char* value: {static_cast<const char*>(nullptr), "", "0"}) {
+		const std::string name = value == nullptr ? "unset" : (value[0] == 0 ? "empty" : value);
+		Expect(ParseMode(value) == Mode::Drain, "unmap drain is the full drain when " + name);
+		Expect(!GpuFirst(value, ParseMode(value)), "unmap gpu-first is off when " + name);
+		Expect(!SafeReads(value, ParseMode(value)), "unmap safe reads are off when " + name);
+		Expect(!Join(value, ParseMode(value)), "unmap join is off when " + name);
+	}
+	Expect(!InChild("KYTY_UNMAP_DRAIN_SKIP", nullptr, [] { return GpuFirstEnabled(); }),
+	       "unmap gpu-first off with the environment unset");
+	Expect(InChild("KYTY_UNMAP_DRAIN_SKIP", "2", [] { return GpuFirstEnabled(); }),
+	       "unmap gpu-first on with KYTY_UNMAP_DRAIN_SKIP=2");
+	std::printf("KytyOneTests: unmap drain switch checked\n");
+}
+
 } // namespace
 
 int main() {
 	TestExportTable();
 	TestSarosHandShaders();
 	TestLogConsoleSwitch();
+	TestUnmapDrainSwitch();
 	if (g_failures != 0) {
 		std::printf("KytyOneTests: %d failure(s)\n", g_failures);
 		return 1;
