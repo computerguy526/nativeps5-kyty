@@ -9182,6 +9182,27 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
+		// Which of the three holds and what the image is (open bring-up crash, 1 run in ~9: a colour
+		// target the draw discovered became unregistered, a stencil-plane record or rebind-pending
+		// before its acquisition). One stderr line before the exit; no other effect.
+		const Image* depth = image.depth_id ? m_slot_images.try_get(image.depth_id) : nullptr;
+		std::fprintf(stderr,
+		             "TextureCache: stale color target %u:%u: registered %d depth_id %u%s needs_rebind %d; "
+		             "image 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt %u usage tex %d st %d rt %d dt %d vo %d; "
+		             "desc 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt %u; depth 0x%016" PRIx64 " %ux%u stencil 0x%016" PRIx64 "\n",
+		             id.index, id.generation, image.registered ? 1 : 0, image.depth_id.index,
+		             depth != nullptr ? "" : (image.depth_id ? " (gone)" : ""),
+		             image.binding.needs_rebind ? 1 : 0, image.info.data.address, image.info.data.size,
+		             image.info.extent.width, image.info.extent.height,
+		             static_cast<unsigned>(image.info.guest_format), image.usage.texture ? 1 : 0,
+		             image.usage.storage ? 1 : 0, image.usage.render_target ? 1 : 0,
+		             image.usage.depth_target ? 1 : 0, image.usage.video_out ? 1 : 0,
+		             desc.info.data.address, desc.info.data.size, desc.info.extent.width,
+		             desc.info.extent.height, static_cast<unsigned>(desc.info.guest_format),
+		             depth != nullptr ? depth->info.data.address : 0,
+		             depth != nullptr ? depth->info.extent.width : 0,
+		             depth != nullptr ? depth->info.extent.height : 0,
+		             depth != nullptr ? depth->info.stencil.address : 0);
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
 	RequireFullResidency(id);
