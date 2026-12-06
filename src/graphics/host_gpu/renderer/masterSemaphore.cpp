@@ -212,10 +212,6 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		}
 	}();
 	const CpGaps::Scope gap(gap_cat);
-	// KYTY_LIMITER: a wait on the newest submitted tick empties the queue (a full drain).
-	if (tick + 1 >= CurrentTick()) {
-		Common::Limiter::NoteFullDrain();
-	}
 	// KYTY_WAIT_ATTRIB: the command processor's GPU waits by call site, reason and readback.
 	FaultCost::AttribScope attrib(FaultCost::AttribKind::GpuWait, false);
 	attrib.SetReason(static_cast<uint8_t>(reason));
@@ -249,6 +245,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
+	// KYTY_LIMITER: a wait that blocks on the newest submitted tick empties the queue (a full drain).
+	if (tick + 1 >= CurrentTick()) {
+		Common::Limiter::NoteFullDrain();
+	}
 	std::optional<GpuWaitCallers::Probe> caller_probe;
 	if (GpuWaitCallers::Enabled() && GuestGpu::IsGpuThread()) {
 		caller_probe.emplace();

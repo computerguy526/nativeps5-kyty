@@ -230,16 +230,24 @@ int main() {
 		Summary s;
 		Frame f = Make(50);
 		Set(f, Bucket::WaitDrain, 10);
-		f.present_ns = 50 * kMs;
 		f.gpu_busy_ns = 27 * kMs;
+		s.gpu_source = true;
 		for (int i = 0; i < 4; i++) {
 			s.Add(f, V(f));
 		}
+		for (int i = 0; i < 8; i++) { // several presents per frame all count
+			s.AddInterval(50 * kMs);
+		}
+		CHECK(s.n_intervals == 8);
 		char line[1024];
 		FormatSummary(s, line, sizeof(line));
 		CHECK(std::strncmp(line, "Limiter 10s: frames 4 wall 50.00 ms/frame", 41) == 0);
 		CHECK(std::strstr(line, "SYNC 100% (drain 100 other 0 unmap 0)") != nullptr);
 		CHECK(std::strstr(line, "interval p50 50.00") != nullptr);
+		CHECK(std::strstr(line, "gpu 6.75 (14%)") != nullptr || std::strstr(line, "gpu 27.00 (54%)") != nullptr);
+		s.gpu_source = false;
+		FormatSummary(s, line, sizeof(line));
+		CHECK(std::strstr(line, "gpu n/a ms/frame") != nullptr);
 		char csv[512];
 		CHECK(FormatCsv(f, V(f), csv, sizeof(csv)) > 20);
 		CHECK(std::strstr(csv, ",SYNC,drain,") != nullptr);
@@ -249,6 +257,96 @@ int main() {
 		const double us[] = {10000, 20000, 10000, 20000};
 		const auto st = Stats(us, 4);
 		CHECK(st.judder > 9.99 && st.judder < 10.01);
+	}
+	// BucketStack: exclusive nesting, clock passed in
+	{
+		BucketStack st;
+		st.Enter(Bucket::WaitOther, 100);
+		st.Enter(Bucket::WaitLead, 110); // nested: its 30 ns leave the parent
+		st.Exit(140);
+		st.Exit(160);
+		CHECK(st.ns[static_cast<size_t>(Bucket::WaitLead)] == 30);
+		CHECK(st.ns[static_cast<size_t>(Bucket::WaitOther)] == 30); // 60 total - 30 nested
+		CHECK(st.Depth() == 0 && st.calls[static_cast<size_t>(Bucket::WaitLead)] == 1);
+		// a frame boundary inside open scopes: charged up to the boundary, then restarted
+		BucketStack f;
+		f.Enter(Bucket::Idle, 0);
+		f.Enter(Bucket::Starved, 10);
+		f.Flush(50); // starved 40, idle 10
+		CHECK(f.ns[static_cast<size_t>(Bucket::Starved)] == 40 && f.ns[static_cast<size_t>(Bucket::Idle)] == 10);
+		f.ResetCounts();
+		f.Exit(70); // starved 20 more
+		f.Exit(90); // idle: (90-50) - 20 nested = 20
+		CHECK(f.ns[static_cast<size_t>(Bucket::Starved)] == 20 && f.ns[static_cast<size_t>(Bucket::Idle)] == 20);
+		// buckets plus the rest add up to the wall time
+		BucketStack w;
+		w.Enter(Bucket::WaitDrain, 5);
+		w.Exit(25);
+		w.Enter(Bucket::Blocked, 30);
+		w.Exit(40);
+		uint64_t sum = 0;
+		for (const auto v: w.ns) {
+			sum += v;
+		}
+		CHECK(sum == 30 && sum <= 40);
+		// overflow past the depth limit never corrupts, Exit with nothing open is ignored
+		BucketStack o;
+		for (uint32_t i = 0; i < BucketStack::kMaxDepth + 3; i++) {
+			o.Enter(Bucket::HeadWait, 10 + i);
+		}
+		for (uint32_t i = 0; i < BucketStack::kMaxDepth + 3; i++) {
+			o.Exit(100 + i);
+		}
+		CHECK(o.Depth() == 0);
+		o.Exit(500);
+		CHECK(o.Depth() == 0);
+	}
+	// PendingQueue: a frame waits for the GPU intervals of its window, timeout for an idle GPU
+	{
+		PendingQueue q;
+		int          done = 0;
+		uint64_t     last_end = 0;
+		const auto   fin = [&](PendingFrame& p) { done++; last_end = p.end; };
+		PendingFrame a;
+		a.end = 100;
+		q.Push(a, 50, fin); // newest GPU end 50 < 100: held
+		CHECK(done == 0 && q.Size() == 1);
+		PendingFrame b;
+		b.end = 200;
+		q.Push(b, 120, fin); // 120 >= 100: a released; b held
+		CHECK(done == 1 && last_end == 100 && q.Size() == 1);
+		PendingFrame c;
+		c.end = 300;
+		q.Push(c, 120, fin);
+		q.Push(c, 120, fin);
+		CHECK(done == 1);
+		q.Push(c, 120, fin); // b is now 3 boundaries old: timeout releases it, in order
+		CHECK(done >= 2 && last_end >= 200);
+		PendingQueue idle; // a GPU that never pushes: every frame is released after the timeout
+		int          n = 0;
+		for (int i = 0; i < 20; i++) {
+			PendingFrame p;
+			p.end = 1000 + static_cast<uint64_t>(i);
+			idle.Push(p, 0, [&](PendingFrame&) { n++; });
+		}
+		CHECK(n >= 20 - static_cast<int>(kFinalizeTimeoutFrames) - 1 && idle.Size() <= kFinalizeTimeoutFrames + 1);
+	}
+	// GpuIntervals: newest end, newest-to-oldest scan with an old interval left of the window
+	{
+		GpuIntervals g;
+		CHECK(g.NewestEnd() == 0);
+		g.Push(0, 5 * kMs);
+		g.Push(20 * kMs, 30 * kMs);
+		CHECK(g.NewestEnd() == 30 * kMs);
+		CHECK(g.Busy(10 * kMs, 40 * kMs) == 10 * kMs);
+		CHECK(g.Busy(0, 40 * kMs) == 15 * kMs);
+	}
+	// KYTY_LIMITER value parsing
+	{
+		CHECK(ParseSwitch(nullptr) == -1 && ParseSwitch("") == -1);
+		CHECK(ParseSwitch("0") == 0 && ParseSwitch("off") == 0 && ParseSwitch("OFF") == 0 && ParseSwitch("False") == 0 &&
+		      ParseSwitch("no") == 0);
+		CHECK(ParseSwitch("1") == 1 && ParseSwitch("on") == 1 && ParseSwitch("offx") == 1);
 	}
 	std::printf("limiter_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;

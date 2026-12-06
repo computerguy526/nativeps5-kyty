@@ -7,21 +7,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 namespace Common::Limiter {
 
 namespace L = Libs::Graphics::LimiterLogic;
 
 namespace {
-
-constexpr size_t kMaxDepth = 8;
-
-struct Open {
-	L::Bucket bucket;
-	uint64_t  start;
-	uint64_t  child;
-};
 
 struct CsvRow {
 	L::Frame   frame;
@@ -31,55 +29,77 @@ constexpr size_t kCsvRing = 1024;
 
 // Command-processor-thread state (one thread; no locking).
 struct State {
-	Open                       stack[kMaxDepth] {};
-	uint32_t                   depth     = 0;
-	uint64_t                   window_start = 0;
-	bool                       started   = false;
-	L::Frame                   cur {};
-	L::Frame                   pending {};
-	uint64_t                   pending_start = 0, pending_end = 0;
-	bool                       have_pending = false;
-	uint32_t                   frame_index  = 0;
-	L::RunningMedian           median;
-	L::Summary                 summary;
-	uint64_t                   report_start = 0;
-	uint64_t                   interval_ns  = 10'000'000'000ull;
-	std::array<uint32_t, L::BucketCount> calls {};
+	L::BucketStack   stack;
+	uint64_t         window_start = 0;
+	bool             started      = false;
+	L::PendingQueue  pending;
+	uint32_t         frame_index = 0;
+	L::RunningMedian median;
+	L::Summary       summary;
+	uint64_t         report_start = 0;
+	uint64_t         interval_ns  = 10'000'000'000ull;
+	bool             warned_no_gpu = false;
+	uint64_t         frames_total  = 0;
 };
 
 State* g_state_ptr = nullptr; // leaked on purpose: the CP thread may outlive static destruction
 
-L::GpuIntervals          g_gpu;
-std::atomic<uint64_t>    g_hold_ns {0};
-std::atomic<uint64_t>    g_queue_age_ns {0};
-std::atomic<uint64_t>    g_present_ns {0};
-std::atomic<uint64_t>    g_last_present {0};
-std::atomic<uint32_t>    g_full_drains {0};
+L::GpuIntervals       g_gpu;
+std::atomic<uint64_t> g_hold_ns {0};
+std::atomic<uint64_t> g_queue_age_ns {0};
+std::atomic<uint64_t> g_last_present {0};
+std::atomic<uint32_t> g_full_drains {0};
 
-// CSV: SPSC ring, CP thread produces, a low-priority thread writes.
+// Present intervals: SPSC ring, the present thread produces, the CP thread drains at each frame boundary.
+constexpr size_t      kPresentRing = 256;
+std::atomic<uint64_t> g_present_ring[kPresentRing];
+std::atomic<uint64_t> g_present_head {0};
+std::atomic<uint64_t> g_present_tail {0};
+
+// CSV: SPSC ring, the CP thread produces, a low-priority thread writes. The mutex only serialises the
+// writer thread with the exit flush.
 struct Csv {
 	FILE*                 file = nullptr;
 	CsvRow                rows[kCsvRing] {};
 	std::atomic<uint64_t> head {0};
 	std::atomic<uint64_t> tail {0};
 	std::atomic<uint64_t> dropped {0};
+	std::mutex            write_mutex;
 };
 Csv* g_csv = nullptr;
 
+void CsvDrain(Csv* csv) {
+	std::lock_guard lock(csv->write_mutex);
+	char            line[768];
+	auto            tail       = csv->tail.load(std::memory_order_relaxed);
+	const auto      head       = csv->head.load(std::memory_order_acquire);
+	for (; tail != head; tail++) {
+		const auto& row = csv->rows[tail % kCsvRing];
+		L::FormatCsv(row.frame, row.verdict, line, sizeof(line));
+		std::fputs(line, csv->file);
+		std::fputc('\n', csv->file);
+	}
+	csv->tail.store(tail, std::memory_order_release);
+	std::fflush(csv->file);
+}
+
 void CsvWriter(Csv* csv) {
-	char line[768];
+#if defined(__APPLE__)
+	pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-		auto tail = csv->tail.load(std::memory_order_relaxed);
-		const auto head = csv->head.load(std::memory_order_acquire);
-		for (; tail != head; tail++) {
-			const auto& row = csv->rows[tail % kCsvRing];
-			L::FormatCsv(row.frame, row.verdict, line, sizeof(line));
-			std::fputs(line, csv->file);
-			std::fputc('\n', csv->file);
+		CsvDrain(csv);
+	}
+}
+
+void CsvAtExit() {
+	if (g_csv != nullptr) {
+		CsvDrain(g_csv);
+		if (const auto d = g_csv->dropped.load(); d != 0) {
+			std::printf("Limiter: csv dropped %llu rows\n", static_cast<unsigned long long>(d));
+			std::fflush(stdout);
 		}
-		csv->tail.store(tail, std::memory_order_release);
-		std::fflush(csv->file);
 	}
 }
 
@@ -97,26 +117,9 @@ void CsvPush(const L::Frame& f, const L::Verdict& v) noexcept {
 	csv->head.store(head + 1, std::memory_order_release);
 }
 
-// Charge the time every open scope has accumulated up to `now`, then restart them at `now`.
-void Flush(State& s, uint64_t now) noexcept {
-	const uint32_t depth = std::min<uint32_t>(s.depth, kMaxDepth);
-	for (uint32_t i = depth; i-- > 0;) {
-		auto&      o   = s.stack[i];
-		const auto dur = now - o.start;
-		s.cur.ns[static_cast<size_t>(o.bucket)] += dur - std::min(dur, o.child);
-		if (i != 0) {
-			s.stack[i - 1].child += dur;
-		}
-	}
-	for (uint32_t i = 0; i < depth; i++) {
-		s.stack[i].start = now;
-		s.stack[i].child = 0;
-	}
-}
-
-void Finalize(State& s) noexcept {
-	auto& f = s.pending;
-	f.gpu_busy_ns = g_gpu.Busy(s.pending_start, s.pending_end);
+void Finalize(State& s, L::PendingFrame& p) noexcept {
+	auto& f       = p.frame;
+	f.gpu_busy_ns = g_gpu.Busy(p.start, p.end);
 	const auto verdict = L::Classify(f, s.median.Median(), s.median.Size());
 	s.median.Add(f.window_ns);
 	const auto p1 = L::Pack1(f, verdict);
@@ -132,43 +135,21 @@ void Finalize(State& s) noexcept {
 namespace Detail {
 
 bool Init() noexcept {
-	const char*              env = std::getenv("KYTY_LIMITER");
-	int                      on  = 0;
-	if (env != nullptr && env[0] != '\0') {
-		on = env[0] != '0' ? 1 : 0;
-	} else {
-		on = FlightRec::On() ? 1 : 0;
-	}
-	g_state.store(on, std::memory_order_relaxed);
-	return on != 0;
+	const int  parsed = L::ParseSwitch(std::getenv("KYTY_LIMITER"));
+	const bool on     = parsed >= 0 ? parsed != 0 : FlightRec::On();
+	g_state.store(on ? 1 : 0, std::memory_order_relaxed);
+	return on;
 }
 
 void Enter(Bucket bucket) noexcept {
-	auto* s = g_state_ptr;
-	if (s == nullptr) {
-		return;
+	if (auto* s = g_state_ptr) {
+		s->stack.Enter(bucket, NowNs());
 	}
-	s->calls[static_cast<size_t>(bucket)]++;
-	if (s->depth < kMaxDepth) {
-		s->stack[s->depth] = {bucket, NowNs(), 0};
-	}
-	s->depth++;
 }
 
 void Exit() noexcept {
-	auto* s = g_state_ptr;
-	if (s == nullptr || s->depth == 0) {
-		return;
-	}
-	s->depth--;
-	if (s->depth >= kMaxDepth) {
-		return; // an overflowed scope was never pushed
-	}
-	const auto& o   = s->stack[s->depth];
-	const auto  dur = NowNs() - o.start;
-	s->cur.ns[static_cast<size_t>(o.bucket)] += dur - std::min(dur, o.child);
-	if (s->depth != 0) {
-		s->stack[s->depth - 1].child += dur;
+	if (auto* s = g_state_ptr) {
+		s->stack.Exit(NowNs());
 	}
 }
 
@@ -189,7 +170,7 @@ void AttachCpThread() noexcept {
 	}
 	auto* s = new State();
 	if (const char* ms = std::getenv("KYTY_LIMITER_INTERVAL_MS"); ms != nullptr && ms[0] != '\0') {
-		const auto v = std::strtoull(ms, nullptr, 10);
+		const auto v   = std::strtoull(ms, nullptr, 10);
 		s->interval_ns = std::clamp<uint64_t>(v, 250, 600000) * 1'000'000ull;
 	}
 	if (const char* path = std::getenv("KYTY_LIMITER_LOG"); path != nullptr && path[0] != '\0' && g_csv == nullptr) {
@@ -199,53 +180,74 @@ void AttachCpThread() noexcept {
 			std::fprintf(f, "%s\n", L::CsvHeader());
 			g_csv = csv;
 			std::thread(CsvWriter, csv).detach();
+			std::atexit(CsvAtExit);
 		}
 	}
-	g_state_ptr      = s;
-	Detail::t_cp     = true;
+	g_state_ptr  = s;
+	Detail::t_cp = true;
 	std::printf("Limiter: on (interval %llu ms%s)\n", static_cast<unsigned long long>(s->interval_ns / 1'000'000ull),
 	            g_csv != nullptr ? ", csv" : "");
+	std::fflush(stdout);
 }
 
 void NoteFrame() noexcept {
 	if (!Detail::t_cp) {
 		return;
 	}
-	auto& s   = *g_state_ptr;
+	auto&      s   = *g_state_ptr;
 	const auto now = NowNs();
-	Flush(s, now);
+	s.stack.Flush(now);
+	// Present intervals seen since the last boundary: all of them go to the summary.
+	uint64_t last_present = 0;
+	{
+		auto       tail = g_present_tail.load(std::memory_order_relaxed);
+		const auto head = g_present_head.load(std::memory_order_acquire);
+		if (head - tail > kPresentRing) {
+			tail = head - kPresentRing;
+		}
+		for (; tail != head; tail++) {
+			last_present = g_present_ring[tail % kPresentRing].load(std::memory_order_relaxed);
+			s.summary.AddInterval(last_present);
+		}
+		g_present_tail.store(tail, std::memory_order_relaxed);
+	}
 	if (!s.started) {
 		s.started      = true;
 		s.window_start = now;
 		s.report_start = now;
-		s.cur          = {};
-		s.calls        = {};
+		s.stack.ResetCounts();
 		return;
 	}
-	L::Frame closed = s.cur;
-	closed.window_ns   = now - s.window_start;
-	closed.hold_ns     = g_hold_ns.exchange(0, std::memory_order_relaxed);
-	closed.queue_age_ns = g_queue_age_ns.exchange(0, std::memory_order_relaxed);
-	closed.present_ns  = g_present_ns.load(std::memory_order_relaxed);
-	closed.full_drains = g_full_drains.exchange(0, std::memory_order_relaxed);
-	closed.unmaps      = s.calls[static_cast<size_t>(Bucket::WaitUnmap)];
-	closed.index       = ++s.frame_index;
-	// The previous frame is finalized one boundary late: its command buffers' completions (the GPU
-	// intervals) are observed after the frame closed.
-	if (s.have_pending) {
-		Finalize(s);
-	}
-	s.pending       = closed;
-	s.pending_start = s.window_start;
-	s.pending_end   = now;
-	s.have_pending  = true;
-	s.window_start  = now;
-	s.cur           = {};
-	s.calls         = {};
+	L::PendingFrame closed;
+	closed.frame              = {};
+	closed.frame.ns           = s.stack.ns;
+	closed.frame.window_ns    = now - s.window_start;
+	closed.frame.hold_ns      = g_hold_ns.exchange(0, std::memory_order_relaxed);
+	closed.frame.queue_age_ns = g_queue_age_ns.exchange(0, std::memory_order_relaxed);
+	closed.frame.present_ns   = last_present;
+	closed.frame.full_drains  = g_full_drains.exchange(0, std::memory_order_relaxed);
+	closed.frame.unmaps       = s.stack.calls[static_cast<size_t>(Bucket::WaitUnmap)];
+	closed.frame.index        = ++s.frame_index;
+	closed.start              = s.window_start;
+	closed.end                = now;
+	// A frame is finalized once the GPU-busy intervals of its window have been observed (or after
+	// kFinalizeTimeoutFrames boundaries when the GPU pushes nothing).
+	s.pending.Push(closed, g_gpu.NewestEnd(), [&](L::PendingFrame& p) { Finalize(s, p); });
+	s.window_start = now;
+	s.stack.ResetCounts();
 	if (now - s.report_start >= s.interval_ns && !s.summary.Empty()) {
+		s.summary.gpu_source = g_gpu.NewestEnd() != 0;
+		if (!s.summary.gpu_source && !s.warned_no_gpu) {
+			s.warned_no_gpu = true;
+			std::printf("Limiter: no GPU-busy source (KYTY_EOP_TIMESTAMPS=cbtime is off): gpu n/a, the GPU verdict is disabled\n");
+		}
+		if (g_csv != nullptr) {
+			s.summary.csv_dropped = g_csv->dropped.load(std::memory_order_relaxed);
+		}
 		char line[1024];
 		L::FormatSummary(s.summary, line, sizeof(line));
 		std::printf("%s\n", line);
+		std::fflush(stdout);
 		s.summary.Reset();
 		s.report_start = now;
 	}
@@ -275,7 +277,9 @@ void NotePresented() noexcept {
 	const auto now  = NowNs();
 	const auto prev = g_last_present.exchange(now, std::memory_order_relaxed);
 	if (prev != 0) {
-		g_present_ns.store(now - prev, std::memory_order_relaxed);
+		const auto head = g_present_head.load(std::memory_order_relaxed);
+		g_present_ring[head % kPresentRing].store(now - prev, std::memory_order_relaxed);
+		g_present_head.store(head + 1, std::memory_order_release);
 	}
 }
 

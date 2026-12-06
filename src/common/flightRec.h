@@ -112,6 +112,7 @@ enum Ev : uint16_t {
 	             // reason, a3 range id
 	EvZcEvent,   // zero-copy hook, free form: a0 tag, a1..a3 args
 	EvNote,      // free form: a0 tag, a1..a3 args
+	EvBusyReserved, // 46: the early-submit branch's EvBusy (decode.py "busy"); keep this slot
 	// KYTY_LIMITER (common/limiter.h, renderer/limiterLogic.h packing): one pair per CP frame.
 	EvLimiter,  // a0 frame | hitch bucket << 40 | top reason << 48 | verdict << 56, a1 window us | work us << 32,
 	            // a2 gpu-wait us | idle+starved+blocked us << 32, a3 gpu busy us | present hold us << 32

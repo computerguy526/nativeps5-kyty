@@ -209,29 +209,37 @@ public:
 		const auto h = m_head.load(std::memory_order_relaxed);
 		m_begin[h % kCapacity].store(begin, std::memory_order_relaxed);
 		m_end[h % kCapacity].store(end, std::memory_order_relaxed);
+		if (end > m_newest.load(std::memory_order_relaxed)) {
+			m_newest.store(end, std::memory_order_relaxed);
+		}
 		m_head.store(h + 1, std::memory_order_release);
 	}
-	// Busy ns inside [ws, we): the newest kCapacity intervals, merged where they overlap.
+	// The latest interval end seen (0: nothing was ever pushed, i.e. no GPU-busy source).
+	[[nodiscard]] uint64_t NewestEnd() const noexcept { return m_newest.load(std::memory_order_relaxed); }
+	// Busy ns inside [ws, we): newest to oldest, stopping at the first interval that ended before the
+	// window; overlapping intervals are merged.
 	[[nodiscard]] uint64_t Busy(uint64_t ws, uint64_t we) const noexcept {
 		if (we <= ws) {
 			return 0;
 		}
 		const auto head = m_head.load(std::memory_order_acquire);
 		const auto n    = std::min<uint64_t>(head, kCapacity);
-		uint64_t   sum = 0, cursor = ws;
-		// Oldest to newest: intervals arrive in completion order, which is begin order.
-		for (uint64_t i = head - n; i < head; i++) {
-			auto b = m_begin[i % kCapacity].load(std::memory_order_relaxed);
-			auto e = m_end[i % kCapacity].load(std::memory_order_relaxed);
-			if (e <= ws || b >= we) {
+		uint64_t   sum = 0, cursor = we;
+		for (uint64_t i = head; i-- > head - n;) {
+			const auto b = m_begin[i % kCapacity].load(std::memory_order_relaxed);
+			const auto e = m_end[i % kCapacity].load(std::memory_order_relaxed);
+			if (e <= ws) {
+				break;
+			}
+			if (b >= cursor) {
 				continue;
 			}
-			b = std::max(b, cursor);
-			e = std::min(e, we);
-			if (e > b) {
-				sum += e - b;
-				cursor = e;
+			const auto hi = std::min(e, cursor);
+			const auto lo = std::max(b, ws);
+			if (hi > lo) {
+				sum += hi - lo;
 			}
+			cursor = std::min(cursor, b);
 		}
 		return sum;
 	}
@@ -240,7 +248,134 @@ private:
 	std::array<std::atomic<uint64_t>, kCapacity> m_begin {};
 	std::array<std::atomic<uint64_t>, kCapacity> m_end {};
 	std::atomic<uint64_t>                        m_head {0};
+	std::atomic<uint64_t>                        m_newest {0};
 };
+
+// Frames wait for the GPU-busy intervals of their window (completions are seen after the window
+// closed). A frame is released once the newest interval end reaches the frame's end, after
+// kFinalizeTimeoutFrames more boundaries (an idle GPU pushes nothing), or when the queue is full.
+constexpr uint32_t kFinalizeTimeoutFrames = 3;
+struct PendingFrame {
+	Frame    frame;
+	uint64_t start = 0, end = 0;
+	uint32_t age = 0;
+};
+class PendingQueue {
+public:
+	static constexpr size_t kCapacity = 4;
+	// Adds a closed frame and calls finalize(PendingFrame&) for every frame that is ready, in order.
+	template <typename Fn>
+	void Push(const PendingFrame& frame, uint64_t newest_end, Fn&& finalize) {
+		for (size_t i = 0; i < m_count; i++) {
+			m_items[(m_first + i) % kCapacity].age++;
+		}
+		if (m_count == kCapacity) {
+			Pop(finalize);
+		}
+		m_items[(m_first + m_count) % kCapacity] = frame;
+		m_count++;
+		while (m_count != 0) {
+			auto& front = m_items[m_first];
+			if (newest_end >= front.end || front.age >= kFinalizeTimeoutFrames) {
+				Pop(finalize);
+			} else {
+				break;
+			}
+		}
+	}
+	[[nodiscard]] size_t Size() const noexcept { return m_count; }
+
+private:
+	template <typename Fn>
+	void Pop(Fn&& finalize) {
+		finalize(m_items[m_first]);
+		m_first = (m_first + 1) % kCapacity;
+		m_count--;
+	}
+	std::array<PendingFrame, kCapacity> m_items {};
+	size_t                              m_first = 0, m_count = 0;
+};
+
+// Exclusive timed regions of one thread (the command processor): a nested region's time leaves its
+// parent, so the buckets add up to the wall time. The clock is passed in (tests drive it).
+class BucketStack {
+public:
+	static constexpr uint32_t kMaxDepth = 8;
+
+	void Enter(Bucket bucket, uint64_t now) noexcept {
+		calls[static_cast<size_t>(bucket)]++;
+		if (m_depth < kMaxDepth) {
+			m_stack[m_depth] = {bucket, now, 0};
+		}
+		m_depth++;
+	}
+	void Exit(uint64_t now) noexcept {
+		if (m_depth == 0) {
+			return;
+		}
+		m_depth--;
+		if (m_depth >= kMaxDepth) {
+			return; // an overflowed region was never pushed
+		}
+		const auto& o   = m_stack[m_depth];
+		const auto  dur = now - o.start;
+		ns[static_cast<size_t>(o.bucket)] += dur - std::min(dur, o.child);
+		if (m_depth != 0) {
+			m_stack[m_depth - 1].child += dur;
+		}
+	}
+	// Charges the open regions up to `now` and restarts them there (a frame boundary inside a region).
+	void Flush(uint64_t now) noexcept {
+		const uint32_t depth = std::min(m_depth, kMaxDepth);
+		for (uint32_t i = depth; i-- > 0;) {
+			auto&      o   = m_stack[i];
+			const auto dur = now - o.start;
+			ns[static_cast<size_t>(o.bucket)] += dur - std::min(dur, o.child);
+			if (i != 0) {
+				m_stack[i - 1].child += dur;
+			}
+		}
+		for (uint32_t i = 0; i < depth; i++) {
+			m_stack[i].start = now;
+			m_stack[i].child = 0;
+		}
+	}
+	[[nodiscard]] uint32_t Depth() const noexcept { return m_depth; }
+	void                   ResetCounts() noexcept {
+        ns    = {};
+        calls = {};
+	}
+
+	std::array<uint64_t, BucketCount> ns {};
+	std::array<uint32_t, BucketCount> calls {};
+
+private:
+	struct Open {
+		Bucket   bucket;
+		uint64_t start;
+		uint64_t child;
+	};
+	std::array<Open, kMaxDepth> m_stack {};
+	uint32_t                    m_depth = 0;
+};
+
+// KYTY_LIMITER value: unset/empty = default, "0", "off", "false", "no" (any case) = off, anything else on.
+[[nodiscard]] inline int ParseSwitch(const char* value) noexcept {
+	if (value == nullptr || value[0] == '\0') {
+		return -1;
+	}
+	const auto eq = [&](const char* word) {
+		size_t i = 0;
+		for (; word[i] != '\0'; i++) {
+			const char c = value[i];
+			if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != word[i]) {
+				return false;
+			}
+		}
+		return value[i] == '\0';
+	};
+	return eq("0") || eq("off") || eq("false") || eq("no") ? 0 : 1;
+}
 
 // --- flight recorder packing (EvLimiter, EvLimiter2) ---
 constexpr uint64_t Sat32(uint64_t us) noexcept {
@@ -360,8 +495,11 @@ public:
 		if (v.kind == Kind::Hitch && v.reason <= BucketCount) {
 			hitch_cause[v.reason]++;
 		}
-		if (f.present_ns != 0 && n_intervals < kMaxIntervals) {
-			intervals_us[n_intervals++] = static_cast<double>(f.present_ns) / 1000.0;
+	}
+	// Every present interval of the window (not one per frame).
+	void AddInterval(uint64_t ns) noexcept {
+		if (ns != 0 && n_intervals < kMaxIntervals) {
+			intervals_us[n_intervals++] = static_cast<double>(ns) / 1000.0;
 		}
 	}
 	[[nodiscard]] bool Empty() const noexcept { return frames == 0; }
@@ -375,6 +513,8 @@ public:
 	std::array<uint64_t, BucketCount + 1> hitch_cause {};
 	std::array<double, kMaxIntervals>  intervals_us {};
 	size_t                             n_intervals = 0;
+	bool                               gpu_source  = false; // a GPU-busy interval was ever seen
+	uint64_t                           csv_dropped = 0;
 };
 
 struct IntervalStats {
@@ -426,12 +566,19 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 		waits += s.bucket_ns[i];
 	}
 	const auto st = Stats(s.intervals_us.data(), s.n_intervals);
+	char       gpu[48];
+	if (s.gpu_source) {
+		std::snprintf(gpu, sizeof(gpu), "%.2f (%.0f%%)", ms(s.gpu_ns),
+		              s.wall_ns != 0 ? 100.0 * static_cast<double>(s.gpu_ns) / static_cast<double>(s.wall_ns) : 0.0);
+	} else {
+		std::snprintf(gpu, sizeof(gpu), "n/a");
+	}
 	return std::snprintf(
 	    out, cap,
 	    "Limiter 10s: frames %llu wall %.2f ms/frame | GPU %.0f%% CP %.0f%% SYNC %.0f%% (drain %.0f other %.0f unmap %.0f) "
 	    "GUEST %.0f%% CAP %.0f%% MIXED %.0f%% HITCH %llu (top: compile %llu, unmap %llu) | work %.2f waits %.2f idle %.2f "
-	    "starved %.2f lead %.2f gpu %.2f (%.0f%%) ms/frame | interval p50 %.2f p90 %.2f p99 %.2f sd %.2f judder %.2f ms | "
-	    "queue_age %.2f ms | full drains/f %.2f unmaps/f %.2f",
+	    "starved %.2f lead %.2f gpu %s ms/frame | interval p50 %.2f p90 %.2f p99 %.2f sd %.2f judder %.2f ms | "
+	    "queue_age %.2f ms | full drains/f %.2f unmaps/f %.2f | intervals %zu csv dropped %llu",
 	    static_cast<unsigned long long>(s.frames), ms(s.wall_ns), pc(k(Kind::Gpu)), pc(k(Kind::Cp)), pc(k(Kind::Sync)),
 	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitDrain)]), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitOther)]),
 	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitUnmap)]), pc(k(Kind::Guest)), pc(k(Kind::Cap)),
@@ -439,10 +586,9 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::Compile))),
 	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::WaitUnmap))), ms(s.work_ns), ms(waits),
 	    ms(s.bucket_ns[static_cast<size_t>(Bucket::Idle)]), ms(s.bucket_ns[static_cast<size_t>(Bucket::Starved)]),
-	    ms(s.bucket_ns[static_cast<size_t>(Bucket::WaitLead)]), ms(s.gpu_ns),
-	    s.wall_ns != 0 ? 100.0 * static_cast<double>(s.gpu_ns) / static_cast<double>(s.wall_ns) : 0.0, st.p50, st.p90,
+	    ms(s.bucket_ns[static_cast<size_t>(Bucket::WaitLead)]), gpu, st.p50, st.p90,
 	    st.p99, st.sd, st.judder, ms(s.queue_age_ns), static_cast<double>(s.full_drains) / n,
-	    static_cast<double>(s.unmaps) / n);
+	    static_cast<double>(s.unmaps) / n, s.n_intervals, static_cast<unsigned long long>(s.csv_dropped));
 }
 
 // One CSV row per frame (header: CsvHeader).

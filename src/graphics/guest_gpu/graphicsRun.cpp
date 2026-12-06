@@ -2886,7 +2886,6 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 	if (first_slice) {
 		SyncEpoch::AdvanceSubmission();
 		submission.started = true;
-		Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 		PaceLog::NoteCpSubmission(submission.pace_enqueue_ns, submission.reset_processor);
 		cp.SetSubmitId(++m_submit_id);
 		// The frame fence's ordering point: the sequencer reads a fenced submission's command
@@ -2902,6 +2901,8 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 			Common::Limiter::NoteFrame();
 			Common::PrepPhases::NoteFrame();
 		}
+		// After the frame boundary: the age belongs to the frame this submission starts.
+		Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 	}
 	cp.BufferInit();
 	// KYTY_PM4_BARRIERS=guest (render.h): as in Process.
