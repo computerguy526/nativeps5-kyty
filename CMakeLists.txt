@@ -1490,6 +1490,22 @@ if(NOT WIN32)
 	target_link_libraries(unmap_hot_drop_tests Threads::Threads)
 endif()
 
+# nps5 host overwrite discard (KytyGpuApi.discard_memory, hostOverwriteDiscard.h): the tracker
+# half of handing whole pages a host write overwrites to the CPU without a download. CPU-only,
+# runs on 16 KiB-page hosts.
+add_executable(host_overwrite_discard_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/HostOverwriteDiscardTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/faultCost.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/watchRange.cpp"
+)
+target_link_libraries(host_overwrite_discard_tests fmt::fmt common)
+target_include_directories(host_overwrite_discard_tests PRIVATE ${inc_headers})
+if(NOT WIN32)
+	target_link_libraries(host_overwrite_discard_tests Threads::Threads)
+endif()
+
 # KYTY_BDA_REACH: the reach of device-address reads and the spans the renderer synchronizes.
 add_executable(bda_reach_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BdaReachTests.cpp"
@@ -2121,6 +2137,7 @@ if(BUILD_TESTING)
 	add_test(NAME image_gpu_keep_device
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+	add_test(NAME host_overwrite_discard COMMAND $<TARGET_FILE:host_overwrite_discard_tests>)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)

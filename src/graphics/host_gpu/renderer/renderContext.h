@@ -162,6 +162,11 @@ public:
 	// when resource tracking watches any of its pages, one invalidation of the range (as the
 	// kernel's file reads make) instead of a write fault per page. False: nothing watched.
 	bool PrepareHostOverwrite(uint64_t vaddr, uint64_t size);
+	// nps5 host overwrite discard (KytyGpuApi.discard_memory, hostOverwriteDiscard.h): the host
+	// overwrites every byte of [vaddr, vaddr + size) next. The whole tracker pages inside it are
+	// handed to the CPU without downloading their GPU-written bytes; partly covered pages keep the
+	// fault path. False: no whole page, not mapped, or nothing watched.
+	bool DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);

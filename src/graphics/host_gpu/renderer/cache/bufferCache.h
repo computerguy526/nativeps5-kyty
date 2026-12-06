@@ -153,6 +153,10 @@ public:
 
 	// write_fault: a guest write fault on the range (fault-ahead / hot-page policy applies).
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fault = false);
+	// nps5 host overwrite discard (hostOverwriteDiscard.h): the host overwrites every byte of these
+	// whole tracker pages next; GPU-written bytes there are dropped, not downloaded, and the pages
+	// become CPU-dirty. Any thread (GPU-dirty pages go through the GPU thread).
+	void                   DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
 	// Once per completed guest flip (any thread): the frame clock of hot-page detection.
 	void                   AdvanceFrame() noexcept;
 	// KYTY_INPLACE (inplaceHeap.h): a command-processor CPU write of guest memory (DMA_DATA) is

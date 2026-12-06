@@ -257,6 +257,8 @@ void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t s
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 // RenderContext::PrepareHostOverwrite (KYTY_APR_PREPARE_WRITE): false when nothing was watched.
 bool                   PrepareHostOverwrite(uint64_t vaddr, uint64_t size);
+// RenderContext::DiscardForHostOverwrite (KytyGpuApi.discard_memory): false when nothing was done.
+bool                   DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 // KYTY_TRANSIENT_UNMAP_RETRY (default off): for a fault in a guest range briefly unmapped while the

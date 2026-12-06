@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
 #include "graphics/host_gpu/renderer/sharpen.h"
@@ -543,6 +544,30 @@ bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	return InvalidateMemory(vaddr, size);
+}
+
+bool RenderContext::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
+	const auto span = HostOverwriteDiscard::WholePages(vaddr, size, TRACKER_PAGE_SIZE);
+	if (span.Empty()) {
+		return false;
+	}
+	const auto begin = span.first;
+	const auto bytes = span.Bytes();
+	// Image write-backs over the range land first, as for InvalidateMemory.
+	(void)WaitWriteBacks(begin, bytes);
+	if (!IsMapped(begin, bytes)) {
+		return false;
+	}
+	const auto watched = m_page_manager.CountWatchedPages(begin, bytes);
+	if (watched.write == 0 && watched.access == 0) {
+		return false; // nothing would fault
+	}
+	// One host update per page for both caches, after their locks (KYTY_DEFER_UNPROTECT).
+	const PageManager::DeferUnprotectScope defer_unprotect;
+	m_buffer_cache.DiscardForHostOverwrite(begin, bytes);
+	m_texture_cache.InvalidateMemory(begin, bytes);
+	m_bindless_table.OnCpuWrite(begin, bytes);
+	return true;
 }
 
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {

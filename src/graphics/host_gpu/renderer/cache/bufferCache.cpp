@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/cache/bdaScanWalk.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
 #include "graphics/host_gpu/renderer/cache/faultClass.h"
+#include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
 #include "graphics/host_gpu/renderer/cache/inplaceStats.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
@@ -2383,6 +2384,83 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
 	m_memory_tracker.InvalidateRegionOnWriteFault(
 	    vaddr, size, fault_flush,
 	    [this](uint64_t address, uint64_t bytes) noexcept { ForgetKnownFills(address, bytes); });
+}
+
+namespace {
+// nps5 host overwrite discard counters: one stdout line per 10 s with calls.
+struct HostOverwriteDiscardStats {
+	std::atomic<uint64_t> calls {0};
+	std::atomic<uint64_t> bytes {0};
+	std::atomic<uint64_t> gpu_calls {0}; // calls that found GPU-dirty pages (one GPU-thread trip)
+	std::atomic<uint64_t> dropped {0};   // GPU-written bytes dropped instead of downloaded
+	std::atomic<uint64_t> gpu_ns {0};
+	std::atomic<uint64_t> last_ns {0};
+};
+HostOverwriteDiscardStats g_host_discard;
+
+void ReportHostOverwriteDiscard() {
+	const auto now      = FaultCost::NowNs();
+	auto       previous = g_host_discard.last_ns.load(std::memory_order_relaxed);
+	if (previous == 0) {
+		g_host_discard.last_ns.compare_exchange_strong(previous, now, std::memory_order_relaxed);
+		return;
+	}
+	if (now - previous < 10'000'000'000ull ||
+	    !g_host_discard.last_ns.compare_exchange_strong(previous, now, std::memory_order_relaxed)) {
+		return;
+	}
+	const auto calls     = g_host_discard.calls.exchange(0, std::memory_order_relaxed);
+	const auto bytes     = g_host_discard.bytes.exchange(0, std::memory_order_relaxed);
+	const auto gpu_calls = g_host_discard.gpu_calls.exchange(0, std::memory_order_relaxed);
+	const auto dropped   = g_host_discard.dropped.exchange(0, std::memory_order_relaxed);
+	const auto gpu_ns    = g_host_discard.gpu_ns.exchange(0, std::memory_order_relaxed);
+	std::printf("Host overwrite discard 10s: %" PRIu64 " calls, %.1f MiB of whole pages, %" PRIu64
+	            " with GPU-written pages (%.0f us each on the GPU thread), %.1f MiB GPU-written "
+	            "bytes dropped without a download\n",
+	            calls, static_cast<double>(bytes) / 1048576.0, gpu_calls,
+	            gpu_calls != 0 ? static_cast<double>(gpu_ns) / 1e3 / static_cast<double>(gpu_calls)
+	                           : 0.0,
+	            static_cast<double>(dropped) / 1048576.0);
+	std::fflush(stdout);
+}
+} // namespace
+
+void BufferCache::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		EXIT("BufferCache: invalid host-overwrite range\n");
+	}
+	g_host_discard.calls.fetch_add(1, std::memory_order_relaxed);
+	g_host_discard.bytes.fetch_add(size, std::memory_order_relaxed);
+	ForgetKnownFills(vaddr, size);
+	NoteMetadataWrite(vaddr, size);
+	// Called by InvalidateRegion only when a page of the range is GPU-dirty (at most once per
+	// tracker region; the first call settles the whole range, later regions find it CPU-dirty).
+	const auto drop = [this, vaddr, size] {
+		const auto start = FaultCost::NowNs();
+		const auto body  = [this, vaddr, size] {
+			EXIT_IF(!GuestGpu::IsGpuThread());
+			// Bytes an older readback or download is about to publish into the backing would land
+			// on top of the host's data: let them land first (no wait when none is pending).
+			(void)CompleteSideReadbacks(vaddr, size);
+			WaitBackingPublications(vaddr, size);
+			const auto dropped = HostOverwriteDiscard::DropGpuPages(
+			    m_memory_tracker, m_gpu_modified_ranges, vaddr, size,
+			    [this](uint64_t address, uint64_t bytes) noexcept {
+				    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
+				    m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+			    });
+			g_host_discard.dropped.fetch_add(dropped, std::memory_order_relaxed);
+		};
+		if (GuestGpu::IsGpuThread()) {
+			body();
+		} else {
+			m_scheduler.Context().GetGpu().SendCommandSync([&body] { body(); });
+		}
+		g_host_discard.gpu_calls.fetch_add(1, std::memory_order_relaxed);
+		g_host_discard.gpu_ns.fetch_add(FaultCost::NowNs() - start, std::memory_order_relaxed);
+	};
+	m_memory_tracker.InvalidateRegion(vaddr, size, drop);
+	ReportHostOverwriteDiscard();
 }
 
 BufferCache::UploadBatch::UploadBatch(BufferCache& cache): m_cache(cache) {

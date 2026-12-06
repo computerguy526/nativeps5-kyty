@@ -1553,6 +1553,14 @@ int ApiInvalidateMemory(uint64_t base, uint64_t size) {
 	return KYTY_GPU_OK;
 }
 
+// ABI 1.9 (RenderContext::DiscardForHostOverwrite): 1 when whole pages were handed to the CPU.
+int ApiDiscardMemory(uint64_t base, uint64_t size) {
+	if (!g_hosted_memory || !g_memory_ready.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	return Libs::LibKernel::Memory::DiscardForHostOverwrite(base, size) ? 1 : 0;
+}
+
 int ApiProtectMemory(uint64_t base, uint64_t size, uint32_t flags) {
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
@@ -1755,6 +1763,7 @@ const KytyGpuApi g_api = {
     ApiHandleFault,
     ApiProtectMemory,
     ApiGuestReady,
+    ApiDiscardMemory,
 };
 
 } // namespace
