@@ -614,6 +614,7 @@ struct CommandRecorder::NativeExecutor {
 		// KYTY_UNMAP_DRAIN_SKIP=verify: one acquire load unless an unmap is being watched.
 		UnmapDrain::NoteGuestRead(UnmapDrain::Reader::Recorder, source, size);
 		if (!Libs::LibKernel::Memory::TryReadBackingDirect(source, destination, size)) {
+			UnmapDrain::NoteUnreadable(UnmapDrain::Unreadable::Recorder);
 			std::memset(destination, 0, static_cast<size_t>(size));
 		}
 	}

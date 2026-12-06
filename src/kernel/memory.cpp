@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/watchRange.h"
 #include "graphics/shader/shader.h"
+#include "kernel/guestReadNoFault.h"
 #include "kernel/hostedGuard.h"
 #include "kernel/hostedRanges.h"
 #include "libs/errno.h"
@@ -3355,6 +3356,22 @@ void GuestReadCopy(void* dst, uint64_t vaddr, uint64_t size) noexcept {
 		}
 	}
 	std::memcpy(dst, GuestReadPtr(vaddr, size), size);
+}
+
+bool GuestReadCopyNoFault(void* dst, uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return true;
+	}
+	if (!Hosted::g_active || vaddr == 0 || UINT64_MAX - vaddr < size) {
+		GuestReadCopy(dst, vaddr, size);
+		return true;
+	}
+	// Under the guard: no alias is freed (the host frees it after unregister_memory, which takes the
+	// exclusive guard) while it is read.
+	const Hosted::SharedGuard lock;
+	return Common::GuestReadNoFault::CopyUnlocked(
+	    Hosted::g_ranges, vaddr, size, static_cast<uint8_t*>(dst),
+	    [](uint64_t address) { return Guest::Ptr<const uint8_t>(address); });
 }
 
 void Initialize() {

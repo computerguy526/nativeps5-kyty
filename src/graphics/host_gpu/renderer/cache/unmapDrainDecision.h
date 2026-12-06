@@ -25,7 +25,11 @@
 // host copy and in the StagingCopier job): a reader that ran after the decision and that =2 would
 // not have waited for is a miss (must stay 0); one that ran while the decision was being made is
 // counted as raced (a possible miss).
-// With =2 and =verify, one "UnmapDrain 10s:" line every 10 s (stdout) and a total at exit.
+// With =2 and =verify, one "UnmapDrain 10s:" line every 10 s (stdout) and a total at exit, with the
+// host copies that raced an unmap and read zeros (recorder, staging, upload).
+// =2 and =verify also turn on KYTY_UNMAP_GPU_FIRST (the renderer unmaps a hosted range before it is
+// unregistered) and KYTY_UNMAP_SAFE_READS (buffer uploads never fault on a page the guest just
+// unmapped); each can be set to 0 or 1 on its own.
 //
 // The decisions are here (pure, CPU-tested: tests/UnmapDrainPreciseTests.cpp); RenderContext
 // supplies the facts and performs the steps. Unset or =1: RenderContext's previous code path.
@@ -90,6 +94,31 @@ enum class Mode : uint8_t {
 	static const bool on = GpuFirst(std::getenv("KYTY_UNMAP_GPU_FIRST"),
 	                                ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP")));
 	return on;
+}
+
+// KYTY_UNMAP_SAFE_READS (kernel/guestReadNoFault.h): a buffer upload reads guest bytes the host has
+// not registered (or registered without an alias) without faulting; an unreadable page (the guest
+// unmapped it a moment ago and has not re-mapped it, or Kyty watches it) reads as zero and is
+// counted, instead of SIGBUS on the GPU thread or a tracker re-entry exit. Same values as
+// KYTY_UNMAP_GPU_FIRST: unset follows the mode (on with =2 and =verify).
+[[nodiscard]] constexpr bool SafeReads(const char* value, Mode mode) {
+	return GpuFirst(value, mode);
+}
+
+[[nodiscard]] inline bool SafeReadsEnabled() {
+	static const bool on = SafeReads(std::getenv("KYTY_UNMAP_SAFE_READS"),
+	                                 ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP")));
+	return on;
+}
+
+// Host copies of guest bytes that found (part of) their source unreadable and read it as zero: the
+// recorder's deferred stream copy, a StagingCopier job, a buffer upload (KYTY_UNMAP_SAFE_READS).
+// Each is a copy that raced an unmap. Counted in every mode (failure paths only), printed in the
+// =2 / =verify lines.
+enum class Unreadable : uint8_t { Recorder, Staging, Upload, Count };
+inline std::atomic<uint64_t> g_unreadable[static_cast<int>(Unreadable::Count)] {};
+inline void NoteUnreadable(Unreadable which) noexcept {
+	g_unreadable[static_cast<int>(which)].fetch_add(1, std::memory_order_relaxed);
 }
 
 [[nodiscard]] constexpr const char* ModeName(Mode mode) {
@@ -288,6 +317,9 @@ struct Counts {
 	uint64_t recorder_ns = 0;
 	uint64_t staging_ns  = 0;
 	uint64_t saved_ns    = 0;
+	// Host copies that read part of their source as zero (g_unreadable, by Unreadable), filled in
+	// by the printer.
+	uint64_t unreadable[static_cast<int>(Unreadable::Count)] {};
 };
 
 // One unmap's =2 decision (with =2 the decision taken, with =verify the one evaluated).
@@ -335,12 +367,15 @@ inline void Add(Counts& into, const Counts& c) {
 	into.recorder_ns += c.recorder_ns;
 	into.staging_ns += c.staging_ns;
 	into.saved_ns += c.saved_ns;
+	for (int i = 0; i < static_cast<int>(Unreadable::Count); i++) {
+		into.unreadable[i] += c.unreadable[i];
+	}
 }
 
 // "UnmapDrain <label> (=<mode>): N unmaps, S skippable, R recorder-overlap, T staging-overlap,
-// D drained (dirty / image / publication / label / unchecked / other); ms ..." and with =verify
-// "; verify: needed recorder .. staging .., missed .., raced .., saved .. ms". Returns the length
-// snprintf reports.
+// D drained (dirty / image / publication / label / unchecked / other); ms ...; unreadable recorder ..
+// staging .. upload .." and with =verify "; verify: needed recorder .. staging .., missed ..,
+// raced .., saved .. ms". Returns the length snprintf reports.
 inline int FormatLine(char* out, size_t capacity, const char* label, Mode mode, const Counts& c) {
 	const auto reason = [&c](Reason r) { return c.by_reason[static_cast<int>(r)]; };
 	const auto other  = reason(Reason::Invalid) + reason(Reason::NotGpuThread);
@@ -350,12 +385,15 @@ inline int FormatLine(char* out, size_t capacity, const char* label, Mode mode, 
         "UnmapDrain %s (=%s): %" PRIu64 " unmaps, %" PRIu64 " skippable, %" PRIu64
         " recorder-overlap, %" PRIu64 " staging-overlap, %" PRIu64 " drained (dirty %" PRIu64
         " / image %" PRIu64 " / publication %" PRIu64 " / label %" PRIu64 " / unchecked %" PRIu64
-        " / other %" PRIu64 "); ms: drain %.2f, recorder %.2f, staging %.2f",
+        " / other %" PRIu64 "); ms: drain %.2f, recorder %.2f, staging %.2f; unreadable recorder %" PRIu64
+        " staging %" PRIu64 " upload %" PRIu64,
         label, ModeName(mode), c.unmaps, c.skippable, c.recorder, c.staging, c.drained,
         reason(Reason::GpuDirty), reason(Reason::ImageGpuModified),
         reason(Reason::PendingPublication), reason(Reason::DeferredLabel),
         reason(Reason::UncheckedReader), other, ms(c.drain_ns), ms(c.recorder_ns),
-        ms(c.staging_ns));
+        ms(c.staging_ns), c.unreadable[static_cast<int>(Unreadable::Recorder)],
+        c.unreadable[static_cast<int>(Unreadable::Staging)],
+        c.unreadable[static_cast<int>(Unreadable::Upload)]);
 	if (mode == Mode::Verify && n >= 0 && static_cast<size_t>(n) < capacity) {
 		n += std::snprintf(out + n, capacity - static_cast<size_t>(n),
 		                   "; verify: needed recorder %" PRIu64 " staging %" PRIu64

@@ -163,6 +163,7 @@ void TestUnmapDrainSwitch() {
 		const std::string name = value == nullptr ? "unset" : (value[0] == 0 ? "empty" : value);
 		Expect(ParseMode(value) == Mode::Drain, "unmap drain is the full drain when " + name);
 		Expect(!GpuFirst(value, ParseMode(value)), "unmap gpu-first is off when " + name);
+		Expect(!SafeReads(value, ParseMode(value)), "unmap safe reads are off when " + name);
 	}
 	Expect(!InChild("KYTY_UNMAP_DRAIN_SKIP", nullptr, [] { return GpuFirstEnabled(); }),
 	       "unmap gpu-first off with the environment unset");

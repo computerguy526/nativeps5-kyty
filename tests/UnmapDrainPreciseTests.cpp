@@ -15,6 +15,7 @@
 //    exit); with the GPU side first it never does.
 
 #include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
+#include "kernel/guestReadNoFault.h"
 #include "kernel/hostedGuard.h"
 #include "kernel/hostedRanges.h"
 
@@ -34,6 +35,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -78,6 +84,9 @@ void TestParse() {
 	Check(GpuFirst("1", Mode::Drain) && GpuFirst("1", Mode::Skip), "gpu-first=1 turns it on");
 	Check(!GpuFirst("0", Mode::Precise) && !GpuFirst("0", Mode::Verify), "gpu-first=0 turns it off");
 	Check(!GpuFirst("", Mode::Drain) && GpuFirst("yes", Mode::Precise), "other values follow the mode");
+	Check(!SafeReads(nullptr, Mode::Drain) && !SafeReads(nullptr, Mode::Skip) && SafeReads(nullptr, Mode::Precise) &&
+	          SafeReads(nullptr, Mode::Verify) && SafeReads("1", Mode::Skip) && !SafeReads("0", Mode::Verify),
+	      "safe reads follow the mode unless given");
 	std::printf("UnmapDrainPreciseTests: switches checked\n");
 }
 
@@ -809,6 +818,16 @@ void TestFormatLine() {
 	      "line: " + text);
 	Check(text.find("drain 2.50") != std::string::npos && text.find("verify") == std::string::npos,
 	      "=2 line has the drain ms and no verify part");
+	Counts u;
+	u.unreadable[static_cast<int>(Unreadable::Recorder)] = 1;
+	u.unreadable[static_cast<int>(Unreadable::Staging)]  = 2;
+	u.unreadable[static_cast<int>(Unreadable::Upload)]   = 3;
+	FormatLine(line, sizeof(line), "10s", Mode::Precise, u);
+	Check(std::string(line).find("; unreadable recorder 1 staging 2 upload 3") != std::string::npos,
+	      std::string("unreadable part: ") + line);
+	const auto before = g_unreadable[static_cast<int>(Unreadable::Upload)].load();
+	NoteUnreadable(Unreadable::Upload);
+	Check(g_unreadable[static_cast<int>(Unreadable::Upload)].load() == before + 1, "unreadable counter counts");
 	Observed miss;
 	miss.recorder_decided = 1;
 	Decision skip;
@@ -1010,6 +1029,162 @@ void TestGpuFirstOrder() {
 	            static_cast<unsigned long long>(cut_first), static_cast<unsigned long long>(gpu_first));
 }
 
+// ---- host copies racing an unmap (KYTY_UNMAP_SAFE_READS, kernel/guestReadNoFault.h) ----
+
+namespace R = Common::GuestReadNoFault;
+
+constexpr uint64_t HostPage = 0x4000;
+
+struct GuestView {
+	uint8_t* base  = nullptr; // host view of guest page 0 of the window
+	uint64_t pages = 0;
+	uint64_t guest = 0; // guest address of the first page
+	GuestView(uint64_t guest_base, uint64_t count): pages(count), guest(guest_base) {
+		base = static_cast<uint8_t*>(
+		    mmap(nullptr, count * HostPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+	}
+	~GuestView() { munmap(base, pages * HostPage); }
+	const uint8_t* At(uint64_t address) const { return base + (address - guest); }
+	void Fill(uint64_t page, uint8_t value) const { std::memset(base + page * HostPage, value, HostPage); }
+	void Close(uint64_t page) const { mprotect(base + page * HostPage, HostPage, PROT_NONE); }
+	void Open(uint64_t page) const { mprotect(base + page * HostPage, HostPage, PROT_READ | PROT_WRITE); }
+};
+
+bool AllBytes(const uint8_t* bytes, uint64_t size, uint8_t value) {
+	for (uint64_t i = 0; i < size; i++) {
+		if (bytes[i] != value) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void TestSafeReads() {
+	{
+		GuestView view(0x40006b0000, 4);
+		for (uint64_t page = 0; page < 4; page++) {
+			view.Fill(page, static_cast<uint8_t>(0x10 + page));
+		}
+		std::vector<uint8_t> out(4 * HostPage, 0xee);
+		Check(R::CopyNoFault(out.data(), view.base, out.size()) && AllBytes(out.data() + 2 * HostPage, HostPage, 0x12),
+		      "no-fault copy of readable pages");
+		view.Close(1); // decommitted: the page between the guest's unmap and re-map
+		munmap(view.base + 3 * HostPage, HostPage); // and a page with no mapping at all
+		std::fill(out.begin(), out.end(), 0xee);
+		const bool all = R::CopyNoFault(out.data() + 0x100, view.base + 0x100, out.size() - 0x200);
+		Check(!all, "no-fault copy reports the unreadable pages");
+		Check(AllBytes(out.data() + 0x100, HostPage - 0x100, 0x10) && AllBytes(out.data() + HostPage, HostPage, 0) &&
+		          AllBytes(out.data() + 2 * HostPage, HostPage, 0x12) && AllBytes(out.data() + 3 * HostPage, HostPage - 0x100, 0),
+		      "readable pages copied, unreadable ones read as zero (no SIGBUS)");
+		Check(out[0] == 0xee && out[out.size() - 1] == 0xee, "nothing written outside the copy");
+		view.Open(1);
+		mmap(view.base + 3 * HostPage, HostPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+	}
+	// The hosted map: registered with an alias (alias bytes), registered without one and a gap (guest
+	// view, which may be closed).
+	{
+		constexpr uint64_t guest = 0x40006b0000;
+		GuestView          view(guest, 4);
+		std::vector<uint8_t> alias(HostPage, 0xa1);
+		view.Fill(0, 0x01);
+		view.Fill(1, 0x02);
+		view.Fill(2, 0x03);
+		view.Fill(3, 0x04);
+		H::Map                ranges;
+		std::atomic<uint64_t> generation {1};
+		H::Pieces             removed;
+		H::Register<Exclusive>(ranges, generation, guest, HostPage, 0x33, alias.data(), removed);
+		H::Register<Exclusive>(ranges, generation, guest + HostPage, HostPage, 0x33, nullptr, removed);
+		// guest + 2 pages, + 3 pages: not registered (the ring page the guest unmapped, module memory)
+		const auto viewer = [&](uint64_t address) { return view.At(address); };
+		std::vector<uint8_t> out(4 * HostPage, 0xee);
+		bool all = false;
+		{
+			const Shared lock;
+			all = R::CopyUnlocked(ranges, guest, out.size(), out.data(), viewer);
+		}
+		Check(all && AllBytes(out.data(), HostPage, 0xa1) && AllBytes(out.data() + HostPage, HostPage, 0x02) &&
+		          AllBytes(out.data() + 2 * HostPage, HostPage, 0x03) && AllBytes(out.data() + 3 * HostPage, HostPage, 0x04),
+		      "hosted copy: alias, alias-less view and unregistered view bytes");
+		view.Close(2);
+		view.Close(1);
+		view.Close(0); // the alias is read, never the view of a registered page with an alias
+		{
+			const Shared lock;
+			all = R::CopyUnlocked(ranges, guest + 0x80, out.size() - 0x100, out.data(), viewer);
+		}
+		Check(!all && AllBytes(out.data(), HostPage - 0x80, 0xa1) && AllBytes(out.data() + HostPage - 0x80, 2 * HostPage, 0) &&
+		          AllBytes(out.data() + 3 * HostPage - 0x80, HostPage - 0x80, 0x04),
+		      "hosted copy: closed view pages read as zero, the alias still read");
+	}
+	// The race: the guest thread unmaps and re-maps a ring page (closes and reopens its view, new
+	// bytes) while a Kyty thread uploads the buffer over it. Every copy completes, and each page
+	// reads either whole new bytes, whole old bytes or zeros: never a crash.
+	{
+		constexpr uint64_t guest = 0x41c2050000;
+		GuestView          view(guest, 2);
+		view.Fill(0, 0x55);
+		view.Fill(1, 0x66);
+		H::Map                ranges; // unregistered: the guest view only
+		std::atomic<bool>     stop {false};
+		std::atomic<uint64_t> cycles {0};
+		std::thread           guest_thread([&] {
+			uint8_t value = 0x66;
+			while (!stop.load()) {
+				view.Close(1);
+				std::this_thread::yield();
+				view.Open(1);
+				value = value == 0x66 ? 0x77 : 0x66;
+				view.Fill(1, value);
+				cycles++;
+			}
+		});
+		std::vector<uint8_t> out(2 * HostPage);
+		uint64_t copies = 0, zeroed = 0, torn_first = 0;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+		while (std::chrono::steady_clock::now() < deadline || cycles.load() < 50) {
+			bool all = false;
+			{
+				const Shared lock;
+				all = R::CopyUnlocked(ranges, guest, out.size(), out.data(),
+				                      [&](uint64_t address) { return view.At(address); });
+			}
+			copies++;
+			zeroed += all ? 0 : 1;
+			torn_first += AllBytes(out.data(), HostPage, 0x55) ? 0 : 1;
+		}
+		stop = true;
+		guest_thread.join();
+		Check(copies > 100 && torn_first == 0, "racing copies complete and never touch the steady page");
+		std::printf("UnmapDrainPreciseTests: %llu copies raced %llu unmap/re-map cycles, %llu read zeros, 0 faults\n",
+		            static_cast<unsigned long long>(copies), static_cast<unsigned long long>(cycles.load()),
+		            static_cast<unsigned long long>(zeroed));
+	}
+	// The old path (a plain copy of the guest view, GuestReadCopy's fallback) dies on the same page:
+	// the safe read is what keeps the process alive (mutation: no safe read).
+	{
+		GuestView view(0x40006b0000, 1);
+		view.Close(0);
+		std::fflush(stdout);
+		const pid_t pid = fork();
+		if (pid == 0) {
+			signal(SIGBUS, SIG_DFL);
+			signal(SIGSEGV, SIG_DFL);
+			const volatile uint8_t* page = view.base;
+			_exit(page[0] == 0x7f ? 2 : 0); // a load of the closed page
+		}
+		int status = 0;
+		waitpid(pid, &status, 0);
+		Check(WIFSIGNALED(status) && (WTERMSIG(status) == SIGBUS || WTERMSIG(status) == SIGSEGV),
+		      "mutation: a plain copy of the closed page faults (SIGBUS / SIGSEGV)");
+		std::vector<uint8_t> out(64, 0xee);
+		Check(!R::CopyNoFault(out.data(), view.base, out.size()) && AllBytes(out.data(), out.size(), 0),
+		      "the safe read of the same page reads zeros");
+		view.Open(0);
+	}
+	std::printf("UnmapDrainPreciseTests: safe reads checked\n");
+}
+
 } // namespace
 
 int main() {
@@ -1024,6 +1199,7 @@ int main() {
 	TestWatch();
 	TestFormatLine();
 	TestGpuFirstOrder();
+	TestSafeReads();
 	if (g_failures != 0) {
 		std::printf("UnmapDrainPreciseTests: %d of %d checks failed\n", g_failures, g_checks);
 		return 1;

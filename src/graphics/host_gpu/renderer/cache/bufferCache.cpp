@@ -5844,6 +5844,25 @@ static bool ZeroUnmappedUpload(uint8_t* destination, uint64_t address, uint64_t 
 	return true;
 }
 
+// The guest bytes of an upload. KYTY_UNMAP_SAFE_READS (unmapDrainDecision.h): never faults; a page
+// the guest has just unmapped (or Kyty watches) reads as zero and is counted, instead of SIGBUS on
+// this thread or a tracker re-entry inside the upload callback.
+static void UploadGuestRead(uint8_t* destination, uint64_t address, uint64_t size) {
+	if (!UnmapDrain::SafeReadsEnabled()) {
+		LibKernel::Memory::GuestReadCopy(destination, address, size);
+		return;
+	}
+	if (!LibKernel::Memory::GuestReadCopyNoFault(destination, address, size)) {
+		UnmapDrain::NoteUnreadable(UnmapDrain::Unreadable::Upload);
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("BufferCache: upload of guest 0x%016" PRIx64 "+0x%" PRIx64
+			     " found unreadable pages: they read as zero (KYTY_UNMAP_SAFE_READS)\n",
+			     address, size);
+		}
+	}
+}
+
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                                      uint64_t total_size, size_t guest_copies,
                                      const uint8_t* host_data, uint64_t host_base,
@@ -5912,8 +5931,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			} else if (index < guest_copies) {
 				if (!ZeroUnmappedUpload(mapped + copy.srcOffset,
 				                        buffer.CpuAddress() + copy.dstOffset, copy.size)) {
-					LibKernel::Memory::GuestReadCopy(
-					    mapped + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset, copy.size);
+					UploadGuestRead(mapped + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset,
+					                copy.size);
 				}
 			} else {
 				std::memcpy(mapped + copy.srcOffset, source_of(index, copy), copy.size);
@@ -5935,8 +5954,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			continue;
 		}
 		if (index < guest_copies) {
-			LibKernel::Memory::GuestReadCopy(temporary->Mapped().data() + copy.srcOffset,
-			                                 buffer.CpuAddress() + copy.dstOffset, copy.size);
+			UploadGuestRead(temporary->Mapped().data() + copy.srcOffset,
+			                buffer.CpuAddress() + copy.dstOffset, copy.size);
 		} else {
 			std::memcpy(temporary->Mapped().data() + copy.srcOffset, source_of(index, copy),
 			            copy.size);

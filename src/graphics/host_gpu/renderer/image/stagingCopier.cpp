@@ -102,6 +102,7 @@ void StagingCopier::Run(Job& job) {
 				// job, PendingOverlap; =1 does not). Never leave a submission waiting on a failed
 				// copy.
 				std::memset(dst, 0, bytes);
+				UnmapDrain::NoteUnreadable(UnmapDrain::Unreadable::Staging);
 				if (++m_read_failures <= 16) {
 					LOGF("StagingCopier: failed to read guest image backing 0x%016" PRIx64
 					     " size=0x%" PRIx64 "\n",

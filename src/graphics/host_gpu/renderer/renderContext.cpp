@@ -788,6 +788,18 @@ struct UnmapDrainStatsT {
 	UnmapDrain::Counts                    total;
 	std::chrono::steady_clock::time_point window_start {};
 	bool                                  started = false;
+	uint64_t last_unreadable[static_cast<int>(UnmapDrain::Unreadable::Count)] {};
+
+	// The unreadable host copies since the last line (window) or since the start (total).
+	void FillUnreadable(UnmapDrain::Counts& counts, bool since_last) {
+		for (int i = 0; i < static_cast<int>(UnmapDrain::Unreadable::Count); i++) {
+			const auto now = UnmapDrain::g_unreadable[i].load(std::memory_order_relaxed);
+			counts.unreadable[i] = since_last ? now - last_unreadable[i] : now;
+			if (since_last) {
+				last_unreadable[i] = now;
+			}
+		}
+	}
 
 	void Note(UnmapDrain::Mode unmap_mode, const UnmapDrain::Counts& one) {
 		std::lock_guard lock(mutex);
@@ -800,6 +812,7 @@ struct UnmapDrainStatsT {
 		UnmapDrain::Add(window, one);
 		UnmapDrain::Add(total, one);
 		if (now - window_start >= std::chrono::seconds(10)) {
+			FillUnreadable(window, true);
 			Print("10s", window);
 			window       = {};
 			window_start = now;
@@ -813,6 +826,7 @@ struct UnmapDrainStatsT {
 	}
 	~UnmapDrainStatsT() {
 		if (started) {
+			FillUnreadable(total, false);
 			Print("total", total);
 		}
 	}
