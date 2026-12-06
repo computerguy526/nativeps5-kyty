@@ -104,7 +104,8 @@ struct RtState {
 	uint32_t changed_count;
 	uint32_t pool_cursor;
 	uint32_t pool_overflow;
-	uint32_t pad[2];
+	uint32_t empty_scene; // rt_tlas_walk.comp: the context got valid 2 (every ray misses)
+	uint32_t pad;
 };
 static_assert(sizeof(RtState) == StateSize);
 constexpr uint32_t StateDispatch = offsetof(RtState, dispatch);
@@ -1347,6 +1348,7 @@ void NativeRayTracing::ProcessReadback(Readback& readback) {
 	m_stats.missing += missing_count;
 	m_stats.overflow += state.overflow != 0 || state.pool_overflow != 0 ? 1u : 0u;
 	m_stats.empty += state.instance_count == 0 ? 1u : 0u;
+	m_stats.empty_scenes += state.empty_scene != 0 ? 1u : 0u;
 	if (state.header_va != m_stats.last_header) {
 		m_stats.last_header = state.header_va;
 		m_stats.headers++;
@@ -1372,13 +1374,14 @@ void NativeRayTracing::Report() {
 	     " prepares, instances/prepare %.0f (inactive %.0f, unknown BLAS %.0f), "
 	     "walk builds %" PRIu64 ", gathers %" PRIu64 ", changed %" PRIu64 ", missing %" PRIu64
 	     ", overflows %" PRIu64 ", header changes %u, no instances %" PRIu64
+	     ", traced as empty scenes (null header or no TLAS) %" PRIu64
 	     ", header from the host %" PRIu64 ", reused in the frame %" PRIu64
 	     ", slots %u, arena %.0f/%.0f MiB, last header 0x%" PRIx64 "\n",
 	     s.prepares, static_cast<double>(s.instances) / static_cast<double>(s.prepares),
 	     static_cast<double>(s.inactive) / static_cast<double>(s.prepares),
 	     static_cast<double>(s.unknown) / static_cast<double>(s.prepares), s.builds, s.gathers,
-	     s.changed, s.missing, s.overflow, s.headers, s.empty, s.hinted, s.reused, live_slots,
-	     static_cast<double>(m_arena.Used()) / 1048576.0,
+	     s.changed, s.missing, s.overflow, s.headers, s.empty, s.empty_scenes, s.hinted, s.reused,
+	     live_slots, static_cast<double>(m_arena.Used()) / 1048576.0,
 	     static_cast<double>(m_arena.Reserved()) / 1048576.0, s.last_header);
 	if (s.counters[0] != 0) {
 		const auto rate = [&](uint32_t c) {
@@ -1599,14 +1602,20 @@ void PrefaultNativeRayTracing(BufferCache& buffers, const ShaderRecompiler::IR::
 	if (header == 0 || (header & 255) != 0) {
 		return;
 	}
-	// The header, its nodes and the instance records (160 bytes each, at header + [header + 40]).
-	uint64_t instances = 0;
-	uint32_t nodes     = 0;
-	uint64_t extent    = 64 * 1024;
-	if (LibKernel::Memory::TryReadGpuCleanBacking(header + 40, &instances, 8) &&
-	    LibKernel::Memory::TryReadGpuCleanBacking(header + 80, &nodes, 4) &&
-	    instances < (16u << 20u) && nodes < (1u << 20u)) {
-		extent = std::max<uint64_t>(extent, instances + uint64_t {nodes} * 160u);
+	// Astro's Playroom (the direct header sites): the header, its nodes and the 160-byte instance
+	// records, the array at header + [header + 40], the node count at header + 80. These offsets
+	// are only known for that layout; the Psr 2.0 (vsharp) sites get only the header's page (Miles
+	// Morales traced natively without any prefault).
+	uint64_t extent = 256;
+	if (source.vsharp_offset == NativeRayTracing::DirectHeader) {
+		uint64_t instances = 0;
+		uint32_t nodes     = 0;
+		extent             = 64 * 1024;
+		if (LibKernel::Memory::TryReadGpuCleanBacking(header + 40, &instances, 8) &&
+		    LibKernel::Memory::TryReadGpuCleanBacking(header + 80, &nodes, 4) &&
+		    instances < (16u << 20u) && nodes < (1u << 20u)) {
+			extent = std::max<uint64_t>(extent, instances + uint64_t {nodes} * 160u);
+		}
 	}
 	(void)buffers.MakeResident(header, std::min<uint64_t>(extent, 8u << 20u));
 }

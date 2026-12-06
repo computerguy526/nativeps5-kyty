@@ -675,8 +675,10 @@ private:
 		       IsConstant(m_inst[i + 3].src1, 1) && m_inst[i + 4].opcode == Opcode::S_CBRANCH_SCC1;
 	}
 
-	// A VGPR no instruction of the program uses (above every register it names, with room for the
-	// tuples they start).
+	// A VGPR no instruction of the program uses: the highest one named + 17 (each named register
+	// may start a tuple of up to 16). That is safe because the recompiler does not size a register
+	// file from the program: VGPRs are SSA values over the fixed IR::NumVectorRegs (256) slots, and
+	// the result stays below 251.
 	uint32_t SpareVgpr() const {
 		uint32_t highest = 0;
 		for (const auto& inst: m_inst) {

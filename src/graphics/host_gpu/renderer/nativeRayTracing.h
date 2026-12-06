@@ -280,7 +280,8 @@ private:
 	// Statistics (KYTY_RT_HW_STATS=<prepares>, default 600): sums since the last report.
 	struct Stats {
 		uint64_t prepares = 0, instances = 0, inactive = 0, unknown = 0, builds = 0, gathers = 0,
-		         changed = 0, missing = 0, overflow = 0, empty = 0, hinted = 0, reused = 0;
+		         changed = 0, missing = 0, overflow = 0, empty = 0, empty_scenes = 0, hinted = 0,
+		         reused = 0;
 		std::array<uint64_t, CounterCount> counters {};
 		uint64_t                           last_header = 0;
 		uint32_t                           headers     = 0;

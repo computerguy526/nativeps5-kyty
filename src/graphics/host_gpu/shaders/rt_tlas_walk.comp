@@ -12,6 +12,10 @@
 
 layout(local_size_x = 256) in;
 
+// A BLAS table entry, shared by both record layouts. flags is a 32-bit state (kEntryEmpty 0,
+// kEntryBusy 1, kEntryLive 2, kEntryTombstone 3, below); key and slot are only meaningful while it is
+// kEntryLive. The host writes the slot + 1 at +8, the tombstone {0, 0, 0, 3} (TableTombstone in
+// nativeRayTracing.cpp) and the initial clear (all zero: empty).
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer TableEntry {
 	uint64_t key;
 	uint     slot;
@@ -191,11 +195,13 @@ void main() {
 	barrier();
 	if (s_valid == 0) {
 		if (lid == 0 && pc.context != 0) {
-			// A null header is an empty scene: everything misses natively (valid 2). Anything else
-			// invalid sends the shader to the guest loop (valid 0).
+			// A null header is an empty scene: everything misses natively (valid 2, counted in the
+			// KYTY_RT_HW_STATS line: a header that reads as zero for another reason looks the
+			// same). Anything else invalid sends the shader to the guest loop (valid 0).
 			ContextEntry context = ContextEntry(pc.context);
 			context.header_va    = s_header;
 			context.valid        = s_header == 0 ? 2u : 0u;
+			state.empty_scene    = s_header == 0 ? 1u : 0u;
 		}
 		return;
 	}
@@ -376,7 +382,9 @@ void main() {
 			context.slots          = pc.slots;
 			context.instance_count = count;
 			context.instance_base  = instance_base;
+			// No TLAS (no active instance): valid 2 as for a null header.
 			context.valid          = pc.tlas_address != 0 ? 1u : 2u;
+			state.empty_scene      = pc.tlas_address != 0 ? 0u : 1u;
 		}
 	}
 }
