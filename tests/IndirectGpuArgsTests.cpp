@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace Libs::Graphics;
@@ -349,6 +350,73 @@ void LogFilterChecks() {
 	CHECK(!f.Active());
 }
 
+// Producer barrier + upload keep registry: a consumer registers its record block, a producer
+// write marks it, and a later page upload of a stale backing leaves the block's bytes out.
+void ArgsBlockChecks() {
+	GpuTouched::ArgsBlocks blocks;
+	CHECK(!blocks.Active());
+	CHECK(blocks.Register(kBase + 0x20)); // consumer of record 2
+	CHECK(!blocks.Register(kBase));       // same block
+	CHECK(blocks.Active());
+	// The init (stores) and the classifier (atomics) write the block at tick 588.
+	CHECK(blocks.NoteWrite(kBase, kBase + 64, 588) == 1);
+	CHECK(blocks.NoteWrite(0x5000b00000ull, 0x5000b08f70ull, 588) == 0); // a list: not a block
+	std::array<uint64_t, 8> out {};
+	// A 16 KiB page upload over the block at tick 595 (before the lighting): the block is recent.
+	const uint64_t page = kBase & ~0x3fffull;
+	CHECK(blocks.Recent(page, page + 0x4000, 595, 1024, out) == 1 && out[0] == kBase);
+	// Long after the last producer write (no producer any more): uploads go through again.
+	CHECK(blocks.Recent(page, page + 0x4000, 588 + 2000, 1024, out) == 0);
+	// Not yet written by a producer: nothing kept.
+	GpuTouched::ArgsBlocks fresh;
+	(void)fresh.Register(kBase);
+	CHECK(fresh.Recent(page, page + 0x4000, 10, 1024, out) == 0);
+	// A tick before the write (an older recording): not kept.
+	CHECK(blocks.Recent(page, page + 0x4000, 500, 1024, out) == 0);
+
+	// The split: the page minus the 64-byte block, in two pieces.
+	std::vector<std::pair<uint64_t, uint64_t>> parts;
+	const uint64_t one[1] = {kBase};
+	auto collect = [&](uint64_t a, uint64_t b) { parts.emplace_back(a, b); };
+	CHECK(GpuTouched::SplitAroundBlocks(page, page + 0x4000, one, 1, collect) == 64);
+	CHECK(parts.size() == 2 && parts[0] == std::make_pair(page, kBase) &&
+	      parts[1] == std::make_pair(kBase + 64, page + 0x4000));
+	// A copy that starts inside the block, one that is the block, one that misses it.
+	parts.clear();
+	CHECK(GpuTouched::SplitAroundBlocks(kBase + 0x20, kBase + 0x100, one, 1, collect) == 0x20);
+	CHECK(parts.size() == 1 && parts[0] == std::make_pair(kBase + 64, kBase + 0x100));
+	parts.clear();
+	CHECK(GpuTouched::SplitAroundBlocks(kBase, kBase + 64, one, 1, collect) == 64 && parts.empty());
+	parts.clear();
+	CHECK(GpuTouched::SplitAroundBlocks(kBase + 64, kBase + 128, one, 1, collect) == 0);
+	CHECK(parts.size() == 1 && parts[0] == std::make_pair(kBase + 64, kBase + 128));
+	// Two adjacent blocks.
+	parts.clear();
+	const uint64_t two[2] = {kBase, kBase + 64};
+	CHECK(GpuTouched::SplitAroundBlocks(page, page + 0x4000, two, 2, collect) == 128);
+	CHECK(parts.size() == 2 && parts[1].first == kBase + 128);
+
+	// The model: GPU (2,2,N) after the producer, a page upload of the stale (2,2,0) backing before
+	// the consumer. Without the keep the consumer reads 0; with it, N.
+	std::array<uint32_t, 16> gpu {2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 327, 0, 2, 2, 0, 0};
+	const std::array<uint32_t, 16> backing {2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 0, 0};
+	auto upload = [&](bool keep) {
+		auto copy = gpu;
+		std::array<uint64_t, 8> recent {};
+		const auto n = keep ? blocks.Recent(page, page + 0x4000, 595, 1024, recent) : 0;
+		(void)GpuTouched::SplitAroundBlocks(page, page + 0x4000, recent.data(), n,
+		                                    [&](uint64_t a, uint64_t b) {
+			                                    for (uint64_t x = std::max(a, kBase);
+			                                         x < std::min(b, kBase + 64); x += 4) {
+				                                    copy[(x - kBase) / 4] = backing[(x - kBase) / 4];
+			                                    }
+		                                    });
+		return copy[10];
+	};
+	CHECK(upload(false) == 0);
+	CHECK(upload(true) == 327);
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +428,7 @@ int main() {
 	WriterLogChecks();
 	LogFilterChecks();
 	ProbeRangeChecks();
+	ArgsBlockChecks();
 	std::printf("indirect_gpu_args_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

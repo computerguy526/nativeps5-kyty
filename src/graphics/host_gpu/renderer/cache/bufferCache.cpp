@@ -5237,6 +5237,65 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	return id;
 }
 
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS=1 (renderer/indirectGpuArgs.h): an upload of CPU backing
+// leaves out the 64-byte indirect record blocks a GPU producer wrote within
+// KYTY_INDIRECT_GPU_ARGS_UPLOAD_KEEP_TICKS scheduler ticks (default 1024, about 4 frames; 0 = off):
+// their backing copy is older than the GPU's (the producer rewrites them every frame), so the GPU's
+// bytes win. Guest copies stay first (guest_copies is recounted).
+static uint64_t ArgsUploadKeepTicks() {
+	static const uint64_t ticks = [] {
+		const auto* value = std::getenv("KYTY_INDIRECT_GPU_ARGS_UPLOAD_KEEP_TICKS");
+		return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 0)
+		                                             : uint64_t {1024};
+	}();
+	return ticks;
+}
+std::atomic<uint64_t> g_indirect_args_kept_bytes {0};
+static void KeepGpuArgsBlocks(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
+                              size_t& guest_copies, uint64_t now) {
+	const auto window = ArgsUploadKeepTicks();
+	if (window == 0 || copies.empty()) {
+		return;
+	}
+	std::vector<vk::BufferCopy> kept;
+	size_t                      kept_guest = 0;
+	bool                        changed    = false;
+	for (size_t i = 0; i < copies.size(); i++) {
+		const auto& copy = copies[i];
+		const auto  lo   = buffer.CpuAddress() + copy.dstOffset;
+		const auto  hi   = lo + copy.size;
+		std::array<uint64_t, 8> blocks {};
+		const auto n = GpuTouched::g_args_blocks.Recent(lo, hi, now, window, blocks);
+		if (n == 0) {
+			kept.push_back(copy);
+			kept_guest += i < guest_copies ? 1u : 0u;
+			continue;
+		}
+		changed           = true;
+		const auto skipped = GpuTouched::SplitAroundBlocks(
+		    lo, hi, blocks.data(), n, [&](uint64_t begin, uint64_t end) {
+			    kept.emplace_back(copy.srcOffset + (begin - lo), copy.dstOffset + (begin - lo),
+			                      end - begin);
+			    kept_guest += i < guest_copies ? 1u : 0u;
+		    });
+		g_indirect_args_kept_bytes.fetch_add(skipped, std::memory_order_relaxed);
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16 || GpuTouched::g_probe_ranges.Active()) {
+			std::fprintf(stderr,
+			             "[rykeep] tick %llu upload guest 0x%010llx+0x%llx keeps the GPU's bytes of "
+			             "%zu record block(s) from 0x%010llx (%llu bytes)\n",
+			             static_cast<unsigned long long>(now), static_cast<unsigned long long>(lo),
+			             static_cast<unsigned long long>(copy.size), n,
+			             static_cast<unsigned long long>(blocks[0]),
+			             static_cast<unsigned long long>(skipped));
+		}
+	}
+	if (changed) {
+		copies       = std::move(kept);
+		guest_copies = kept_guest;
+	}
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, BdaSyncStats* stats,
                                     const char* upload_reason) {
@@ -5431,6 +5490,12 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		host_base    = total_size;
 		if (!hot_ranges.empty()) {
 			CollectHotPages(buffer, hot_ranges, copies, total_size, demote_hot, settle_hot);
+		}
+		// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS: a GPU producer's indirect record block keeps the
+		// GPU's bytes over a stale backing copy.
+		if (GpuTouched::IndirectArgsMarksEnabled() && GpuTouched::g_args_blocks.Active())
+		    [[unlikely]] {
+			KeepGpuArgsBlocks(buffer, copies, guest_copies, m_scheduler.CurrentTick());
 		}
 		if (reserved != nullptr && total_size <= reserved_size && guest_copies == copies.size()) {
 			for (auto& copy: copies) {

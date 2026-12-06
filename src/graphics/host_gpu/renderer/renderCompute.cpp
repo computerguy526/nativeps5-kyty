@@ -388,6 +388,7 @@ static bool         IndirectArgsCleanForBackingRead(RenderContext& context, uint
 // decide on the CPU (skip-empty, workgroup images). With the switch, a record any GPU-side
 // transition ever touched is never taken from the backing: the dispatch consumes the GPU's count.
 static std::atomic<uint64_t> g_gpu_args_kept {0}, g_gpu_args_breaks {0};
+extern std::atomic<uint64_t> g_indirect_args_kept_bytes; // bufferCache.cpp
 static IndirectGpuArgs::Source IndirectArgsSource(RenderContext& context, uint64_t address,
                                                   uint64_t size) {
 	const bool clean = IndirectArgsCleanForBackingRead(context, address, size);
@@ -1506,6 +1507,66 @@ void Dispatch(RenderContext& context, CommandBuffer& command,
 }
 } // namespace LiveProbe
 
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS=1: a direct dispatch that writes a registered indirect
+// record block (gpuTouchedPages.h ArgsBlocks) notes the write (the upload keep window) and, with
+// KYTY_INDIRECT_GPU_ARGS_PRODUCER_BARRIER (default 1), gets a full barrier after it (compute
+// writes before indirect reads, shader reads/writes and transfers), ending any overlap chain.
+static std::atomic<uint64_t> g_gpu_args_producer_barriers {0};
+static bool ProducerBarrierEnabled() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_INDIRECT_GPU_ARGS_PRODUCER_BARRIER");
+		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+static void ProducerBarrierAfter(RenderContext& context, CommandBuffer& command,
+                                 const ShaderStageRuntime& stage, const PreparedBindings& bindings) {
+	if (!IndirectGpuArgs::Enabled() || !GpuTouched::g_args_blocks.Active() ||
+	    stage.program == nullptr) {
+		return;
+	}
+	const auto& info  = stage.program->info;
+	const auto  count = std::min(info.buffers.size(), bindings.buffer_sources.size());
+	const auto  tick  = context.GetCommandScheduler().CurrentTick();
+	uint32_t    marked = 0;
+	for (size_t i = 0; i < count; i++) {
+		const auto& source = bindings.buffer_sources[i];
+		if ((info.buffers[i].written || info.buffers[i].atomic) && source.address != 0 &&
+		    source.size != 0) {
+			marked += GpuTouched::g_args_blocks.NoteWrite(source.address,
+			                                              source.address + source.size, tick);
+		}
+	}
+	if (marked == 0 || !ProducerBarrierEnabled()) {
+		return;
+	}
+	g_gpu_args_producer_barriers.fetch_add(1, std::memory_order_relaxed);
+	command.BreakDispatchOverlap();
+	if (BarrierBatchEnabled()) {
+		command.RequestMemoryBarrier(
+		    vk::PipelineStageFlagBits2::eComputeShader,
+		    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite,
+		    vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eComputeShader |
+		        vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eAllGraphics,
+		    vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eShaderRead |
+		        vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferRead |
+		        vk::AccessFlagBits2::eMemoryRead,
+		    BarrierOrigin::IndirectArgs);
+	} else {
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+		                        vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+		                        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
+		command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                                 vk::PipelineStageFlagBits::eDrawIndirect |
+		                                     vk::PipelineStageFlagBits::eComputeShader |
+		                                     vk::PipelineStageFlagBits::eTransfer |
+		                                     vk::PipelineStageFlagBits::eAllGraphics,
+		                                 {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	}
+}
+
 // nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG producer probe: after a direct dispatch whose written
 // or atomic binding covers a watched record block (indirectGpuArgs.h), the 64-byte block as the
 // GPU holds it in the buffer the cache maps it to now (copied right after the dispatch, full
@@ -1518,6 +1579,12 @@ std::mutex                             g_mutex;
 std::unique_ptr<Buffer>                g_download;
 uint64_t                               g_next = 0;
 std::unordered_map<uint64_t, uint64_t> g_counts;
+// Whole lists (written bindings other than the block, up to 64 KiB): nonzero dwords and the last
+// nonzero index, to compare with the counters (slots a classifier's atomics handed out).
+constexpr uint32_t                     ListSlots = 32;
+constexpr uint64_t                     ListBytes = 64 * 1024;
+std::unique_ptr<Buffer>                g_lists;
+uint64_t                               g_next_list = 0;
 void After(RenderContext& context, CommandBuffer& command, const ShaderStageRuntime& stage,
            const PreparedBindings& bindings, bool async) {
 	auto& probes = IndirectGpuArgs::g_probe_ranges;
@@ -1577,7 +1644,8 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
             "{} b{}{} guest 0x{:010x}+0x{:x} bind host 0x{:x}+0x{:x}", head, i,
             info.buffers[i].atomic ? " atomic" : "", source.address, source.size, bind_host,
             bind_off);
-		const auto [peek, peek_off] = cache.DebugPeekBuffer(at, bytes);
+		const auto [peek, peek_off] = cache.DebugPeekBuffer(
+		    at, over ? bytes : std::max<uint64_t>(bytes, std::min<uint64_t>(source.size, ListBytes) & ~3ull));
 		if (peek == nullptr || bytes == 0 || peek_off + bytes > peek->Size()) {
 			std::fprintf(stderr, "%s; cache: none\n", text.c_str());
 			continue;
@@ -1585,6 +1653,38 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 		const auto cache_host = std::bit_cast<uint64_t>(static_cast<VkBuffer>(peek->Handle()));
 		text += fmt::format("; cache host 0x{:x}+0x{:x}{} at 0x{:010x}", cache_host, peek_off,
 		                    cache_host != bind_host ? " ALIAS" : "", at);
+		const auto whole = over ? 0 : std::min<uint64_t>(source.size, ListBytes) & ~3ull;
+		if (whole > Bytes && peek_off + whole <= peek->Size()) {
+			if (g_lists == nullptr) {
+				g_lists = std::make_unique<Buffer>(context.GetGraphics(),
+				                                   context.GetCommandScheduler(),
+				                                   MemoryUsage::Download, 0, AllFlags,
+				                                   uint64_t {ListSlots} * ListBytes);
+			}
+			const auto list_slot = g_next_list++ % ListSlots;
+			g_lists->CopyFrom(command, *peek, peek_off, list_slot * ListBytes, whole);
+			taken++;
+			context.GetCommandScheduler().DeferPriorityOperation(
+			    [list_slot, whole, text = std::move(text)] {
+				    g_lists->Invalidate(list_slot * ListBytes, whole);
+				    const auto* words = reinterpret_cast<const uint32_t*>(
+				        g_lists->Mapped().data() + list_slot * ListBytes);
+				    uint64_t nonzero = 0, last = 0;
+				    for (uint64_t k = 0; k < whole / 4; k++) {
+					    if (words[k] != 0) {
+						    nonzero++;
+						    last = k;
+					    }
+				    }
+				    std::fprintf(stderr, "%s; gpu list %llu of %llu dwords nonzero, last nonzero "
+				                         "index %llu, first %s\n",
+				                 text.c_str(), static_cast<unsigned long long>(nonzero),
+				                 static_cast<unsigned long long>(whole / 4),
+				                 static_cast<unsigned long long>(last),
+				                 IndirectGpuArgs::FormatWords(words, 8).c_str());
+			    });
+			continue;
+		}
 		const auto slot = g_next++ % Slots;
 		g_download->CopyFrom(command, *peek, peek_off, slot * Bytes, bytes);
 		taken++;
@@ -1632,9 +1732,11 @@ static void PrintDispatchOverlap(bool enabled) {
 	if (IndirectGpuArgs::Enabled()) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "IndirectGpuArgs 10s: {} backing decisions refused (GPU-written record), {} overlap "
-		    "hazard breaks\n",
+		    "hazard breaks, {} producer barriers, {} upload bytes kept on the GPU\n",
 		    g_gpu_args_kept.exchange(0, std::memory_order_relaxed),
-		    g_gpu_args_breaks.exchange(0, std::memory_order_relaxed)));
+		    g_gpu_args_breaks.exchange(0, std::memory_order_relaxed),
+		    g_gpu_args_producer_barriers.exchange(0, std::memory_order_relaxed),
+		    g_indirect_args_kept_bytes.exchange(0, std::memory_order_relaxed)));
 	}
 }
 
@@ -3839,6 +3941,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	buffer.NoteGuestDispatch(no_overlap);
+	ProducerBarrierAfter(m_context, buffer, input_info.stage, bindings);
 	RyProbe::After(m_context, buffer, input_info.stage, bindings, async_compute);
 	if (copy_verify_kernel) [[unlikely]] {
 		// rtimage KYTY_COMPUTE_IMAGE_COPY=verify-kernel: the guest shader ran; the destination
@@ -3990,6 +4093,11 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	ShaderProgram compute_program;
 	// KYTY_DRAW_PREP_DISPATCH (drawPrep.h): as in DispatchDirect, from no workgroup counts.
 	auto* const prepared = std::exchange(m_prepared_dispatch, nullptr);
+	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS: the record's block joins the producer-barrier and
+	// upload-keep registry (gpuTouchedPages.h ArgsBlocks).
+	if (IndirectGpuArgs::Enabled()) {
+		(void)GpuTouched::g_args_blocks.Register(args_addr);
+	}
 	// KYTY_SKIP_EMPTY_INDIRECT (live, default on; upstream be5915c24): arguments no GPU write is
 	// pending for, read from guest memory, with a zero group count: the dispatch does nothing.
 	if (g_skip_empty_indirect.Get() != 0) {
