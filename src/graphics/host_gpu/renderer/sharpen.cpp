@@ -157,7 +157,8 @@ const Config& Setting() {
 }
 
 void Prepare(GraphicContext& graphics) {
-	if (!Enabled()) {
+	const bool prepare_run = PrepareRun(std::getenv("KYTY_PIPELINE_LIST_PREPARE"));
+	if (!BuildAtStartup(Enabled(), prepare_run)) {
 		return;
 	}
 	auto&            s = Get();
@@ -222,8 +223,10 @@ void Prepare(GraphicContext& graphics) {
 	const double ms =
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 	if (failed != nullptr) {
-		std::printf("Sharpen: KYTY_SHARPEN=cas:%.2f but the %s could not be created: sharpen off\n",
-		            static_cast<double>(Setting().strength), failed);
+		std::printf("Sharpen: the %s could not be created: sharpen off\n", failed);
+	} else if (!Enabled()) {
+		std::printf(
+		    "Sharpen: pipeline built for the cache (prepare run, KYTY_SHARPEN off; %.1f ms)\n", ms);
 	} else {
 		std::printf("Sharpen: CAS %.2f on the game's temporal upscale output, pipeline built at "
 		            "start-up (%.1f ms)\n",

@@ -28,7 +28,8 @@ namespace Libs::Graphics::Sharpen {
 	return Setting().on;
 }
 
-// Start-up: builds the pipeline when KYTY_SHARPEN is on (logged). Without it the sharpen stays off.
+// Start-up: builds the pipeline when KYTY_SHARPEN is on, and in every cache prepare run (logged;
+// BuildAtStartup). Without KYTY_SHARPEN the sharpen stays off.
 void Prepare(GraphicContext& graphics);
 
 // A pass draw whose output the sharpen takes (counted for the summary line).

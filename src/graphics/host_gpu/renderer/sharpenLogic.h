@@ -64,6 +64,17 @@ struct Config {
 	return {true, strength};
 }
 
+// Whether the start-up builds the pipeline: whenever the sharpen is on, and in every cache prepare
+// run (KYTY_PIPELINE_LIST_PREPARE, a number, non-zero = prepare) even with the sharpen off, so a
+// cache prepared under any upscaling setting already holds its library and pipeline and turning the
+// sharpen on later compiles nothing in play.
+[[nodiscard]] inline bool PrepareRun(const char* list_prepare) {
+	return list_prepare != nullptr && std::strtoull(list_prepare, nullptr, 10) != 0;
+}
+[[nodiscard]] inline bool BuildAtStartup(bool sharpen_on, bool prepare_run) {
+	return sharpen_on || prepare_run;
+}
+
 // Which pass outputs the sharpen takes: the output of the known temporal upscale pass, while the
 // game draws that pass itself (no MetalFX upscale or frame generation in effect).
 [[nodiscard]] inline bool AppliesToPass(bool sharpen_on, bool known_pass, bool layout_supported,

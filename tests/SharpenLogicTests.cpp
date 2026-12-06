@@ -164,6 +164,22 @@ int main() {
     CHECK(!AppliesToPass(true, true, true, false, true)); // frame generation on
   }
 
+  // ---- the start-up build: with the sharpen on, and in every cache prepare
+  // run even with it off (a cache prepared under another upscaling setting
+  // already holds the pipeline), never in a play run with it off
+  {
+    CHECK(PrepareRun("1"));
+    CHECK(PrepareRun("2"));
+    CHECK(!PrepareRun(nullptr));
+    CHECK(!PrepareRun(""));
+    CHECK(!PrepareRun("0"));
+    CHECK(!PrepareRun("x"));
+    CHECK(BuildAtStartup(true, false));
+    CHECK(BuildAtStartup(false, true));
+    CHECK(BuildAtStartup(true, true));
+    CHECK(!BuildAtStartup(false, false));
+  }
+
   // ---- the output image the kernel can write
   {
     CHECK(OutputEligible(true, true, true, 2432, 1368) == Skip::None);
