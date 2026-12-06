@@ -6,6 +6,7 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -76,11 +77,17 @@ void StagingCopier::WaitHost(uint64_t value) {
 	}
 }
 
+uint64_t StagingCopier::PendingOverlap(uint64_t address, uint64_t size) {
+	std::scoped_lock lock(m_mutex);
+	return UnmapDrain::NewestOverlappingJob(m_jobs, address, size);
+}
+
 void StagingCopier::Run(Job& job) {
 	Profiler::ScopedFrameWait timing(Profiler::FrameWait::TextureStagingCopy);
 	// Short slices: TryReadBacking holds the guest address-space lock while it copies.
 	constexpr uint64_t Slice = 256ull * 1024;
 	for (const auto& range: job.ranges) {
+		UnmapDrain::NoteGuestRead(UnmapDrain::Reader::Staging, range.guest_address, range.size);
 		for (uint64_t done = 0; done < range.size;) {
 			const auto bytes = std::min(Slice, range.size - done);
 			auto*      dst   = range.destination + done;
@@ -91,7 +98,9 @@ void StagingCopier::Run(Job& job) {
 			    !LibKernel::Memory::TryReadSparseBacking(src, dst, bytes) &&
 			    !LibKernel::Memory::CopySparseMemory(src, dst, bytes)) {
 				// The range was mapped when the refresh was recorded; unmapping drains the GPU
-				// (and so this job) first. Never leave a submission waiting on a failed copy.
+				// (and so this job) first (KYTY_UNMAP_DRAIN_SKIP=2: waits for an overlapping
+				// job, PendingOverlap; =1 does not). Never leave a submission waiting on a failed
+				// copy.
 				std::memset(dst, 0, bytes);
 				if (++m_read_failures <= 16) {
 					LOGF("StagingCopier: failed to read guest image backing 0x%016" PRIx64
@@ -111,24 +120,31 @@ void StagingCopier::Worker(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("Texture staging copies");
 	(void)stop;
 	for (;;) {
-		Job job;
+		Job* job = nullptr;
 		{
 			std::unique_lock lock(m_mutex);
 			m_available.wait(lock, [this] { return m_stopping || !m_jobs.empty(); });
 			if (m_jobs.empty()) {
 				return; // stopping and drained
 			}
-			job = std::move(m_jobs.front());
+			// The running job stays at the front (PendingOverlap sees it) until it is copied; only
+			// this thread pops, and Enqueue's push_back keeps the reference valid.
+			job = &m_jobs.front();
+		}
+		Run(*job);
+		uint64_t value = 0;
+		{
+			std::scoped_lock lock(m_mutex);
+			value = job->value;
 			m_jobs.pop_front();
 		}
-		Run(job);
-		m_completed.store(job.value, std::memory_order_release);
+		m_completed.store(value, std::memory_order_release);
 		m_completed.notify_all();
 		if (m_semaphore != nullptr) {
 			// KYTY_SUBMIT_WAIT_BEFORE_SIGNAL=1 only: batches already queued may wait for it.
 			vk::SemaphoreSignalInfo signal {};
 			signal.semaphore = m_semaphore;
-			signal.value     = job.value;
+			signal.value     = value;
 			const auto result = m_graphics.device.signalSemaphore(&signal);
 			EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 		}

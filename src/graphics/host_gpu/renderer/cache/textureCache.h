@@ -415,6 +415,11 @@ public:
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// KYTY_UNMAP_DRAIN_SKIP=2 (unmapDrainDecision.h): the newest queued or running async staging
+	// copy (StagingCopier) that reads guest bytes of [address, address + size), 0 when none does
+	// (or KYTY_TEXTURE_ASYNC_STAGING=0), and the host wait until it has copied them.
+	[[nodiscard]] uint64_t StagingCopyPendingOverlap(uint64_t address, uint64_t size);
+	void                   WaitStagingCopy(uint64_t value);
 	void ProcessDownloadImages();
 	// With storage readback (Config::ReadbackStorageImagesEnabled, upstream 9678c59b7), a GL2
 	// writeback makes GPU-written images visible to the CPU; returns whether a download was

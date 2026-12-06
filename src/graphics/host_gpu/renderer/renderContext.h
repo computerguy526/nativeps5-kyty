@@ -241,6 +241,9 @@ private:
 
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the drain part of an unmap
+	// of GPU-mapped memory (UnmapMemory's command; the invalidation after it is shared).
+	void UnmapDrainPrecise(uint64_t vaddr, uint64_t size, bool verify);
 
 	GraphicContext&           m_graphics;
 	RenderMutex               m_mutex;

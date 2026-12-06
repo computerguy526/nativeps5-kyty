@@ -529,6 +529,15 @@ public:
 	                                               uint64_t tick);
 	void EndBackingPublication(uint64_t token);
 	[[nodiscard]] bool HasPendingBackingPublication(uint64_t vaddr, uint64_t size) const;
+	// KYTY_UNMAP_DRAIN_SKIP=2 (unmapDrainDecision.h), GPU thread. Whether a deferred stream copy
+	// (KYTY_STREAM_COPY_DEFER) the recorder has not made yet reads guest bytes of [vaddr, vaddr +
+	// size); copies the encoder still holds back (KYTY_EMIT_SPLIT_COPIES) count as overlapping.
+	[[nodiscard]] bool StreamCopyPendingOverlap(uint64_t vaddr, uint64_t size);
+	// The recorder makes every pending deferred stream copy (it runs in stream order); no GPU wait.
+	void               DrainStreamCopiesForUnmap();
+	// A reader of guest memory =2 has no precise query for: upload DMA host copies, KYTY_INPLACE
+	// windows, KYTY_BDA_LIVE_PAGES imported backing (the unmap keeps the full drain).
+	[[nodiscard]] bool HasUncheckedGuestReaders() const;
 	// GPU thread (KYTY_DIRECT_READ_WAIT): waits until no queued backing publication covers the
 	// range, so a direct read of guest memory sees the bytes a download in flight is about to
 	// publish.

@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/cleanVerdictCache.h"
 #include "graphics/host_gpu/gpuReadDelegate.h"
 #include "graphics/host_gpu/gpuTouchedPages.h"
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/watchRange.h"
@@ -3234,8 +3235,17 @@ bool HostedUnregister(uint64_t base, uint64_t size) {
 	}
 	Common::HostedRanges::Pieces
 	    removed; // the parts of registered ranges inside [base, base + size)
-	(void)Common::HostedRanges::Unregister<Hosted::ExclusiveGuard>(
-	    Hosted::g_ranges, Hosted::g_map_generation, base, size, removed);
+	if (Graphics::UnmapDrain::GpuFirstEnabled()) {
+		// KYTY_UNMAP_GPU_FIRST (with KYTY_UNMAP_DRAIN_SKIP=2 / =verify): the renderer lets go of
+		// the parts while they are still registered; UnmapGpuRange below then finds them unmapped
+		// in the renderer already and returns at once.
+		(void)Common::HostedRanges::UnregisterGpuFirst<Hosted::SharedGuard, Hosted::ExclusiveGuard>(
+		    Hosted::g_ranges, Hosted::g_map_generation, base, size,
+		    [](uint64_t start, uint64_t bytes) { UnmapGpuRange(start, bytes); }, removed);
+	} else {
+		(void)Common::HostedRanges::Unregister<Hosted::ExclusiveGuard>(
+		    Hosted::g_ranges, Hosted::g_map_generation, base, size, removed);
+	}
 	for (const auto& [start, bytes]: removed) {
 		UnmapGpuRange(start, bytes);
 		g_virtual_ranges->Remove(start, bytes);
