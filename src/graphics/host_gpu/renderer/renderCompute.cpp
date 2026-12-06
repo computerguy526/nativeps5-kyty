@@ -3212,6 +3212,11 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		                                          .bindless_patches = bindings.bindless_patches,
 		                                          .groups           = bindings.dispatch_groups,
 		                                          .has_groups       = bindings.has_dispatch_groups};
+		// KYTY_RT_HW: the guest TLAS needs cached buffers before the pass maps the page table.
+		if (program.info.ray_query_sites != 0) {
+			PrefaultNativeRayTracing(m_context.GetBufferCache(), program.info,
+			                         input_info.stage.resources->user_data);
+		}
 		m_context.PrepareBda(std::span<const RenderContext::BdaReachStage>(&reach, 1));
 	}
 	// KYTY_RT_HW: the host acceleration structures of the program's guest TLAS.
@@ -4076,6 +4081,11 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		                                          .bindless_patches = bindings.bindless_patches,
 		                                          .groups           = bindings.dispatch_groups,
 		                                          .has_groups       = bindings.has_dispatch_groups};
+		// KYTY_RT_HW: the guest TLAS needs cached buffers before the pass maps the page table.
+		if (program.info.ray_query_sites != 0) {
+			PrefaultNativeRayTracing(m_context.GetBufferCache(), program.info,
+			                         input_info.stage.resources->user_data);
+		}
 		m_context.PrepareBda(std::span<const RenderContext::BdaReachStage>(&reach, 1));
 	}
 	// KYTY_RT_HW: the host acceleration structures of the program's guest TLAS.

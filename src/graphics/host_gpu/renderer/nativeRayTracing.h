@@ -66,6 +66,10 @@ public:
 	// Whether the device supports host ray tracing and KYTY_RT_HW is on.
 	[[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
 
+	// TlasSource::vsharp_offset of the Playroom layout: the user data pointer points at the header
+	// address itself, and the instance records are 160 bytes (see rt_tlas_walk.comp).
+	static constexpr uint32_t DirectHeader = 0xffffffffu;
+
 	struct TlasSource {
 		uint32_t user_sgpr     = 0;
 		uint32_t vsharp_offset = 0;
@@ -297,6 +301,10 @@ bool PrepareNativeRayTracingRuntime(int gpu_index);
 
 // Before a dispatch of a patched program (ShaderInfo::ray_query_sites): Prepare() for its TLAS, the
 // user data pointer read from user_data.
+// KYTY_RT_HW: the guest TLAS of a dispatch gets cached buffers before its BDA pass (a page
+// without one reads as zeros through the page table, for the walk and the guest loop alike).
+void PrefaultNativeRayTracing(BufferCache& buffers, const ShaderRecompiler::IR::ShaderInfo& info,
+                              std::span<const uint32_t> user_data);
 void PrepareNativeRayTracingDispatch(NativeRayTracing& rt, vk::CommandBuffer command,
                                      const ShaderRecompiler::IR::ShaderInfo& info,
                                      std::span<const uint32_t> user_data, uint64_t frame,

@@ -45,6 +45,17 @@ bool CheckSite(const Program& program, const RayTracingSite& site) {
 		return inst != nullptr && (opcode == Opcode::UNKNOWN || inst->opcode == opcode);
 	};
 	const auto* entry = FindInstruction(program, site.entry_pc);
+	if (site.kind == RayTracingKind::PsrClosestWave32) {
+		return entry != nullptr && EndPc(*entry) == site.loop_pc &&
+		       !IsDirectBranch(entry->opcode) && expect(site.loop_pc, Opcode::S_MOV_B32) &&
+		       expect(site.setup_pc, Opcode::UNKNOWN) &&
+		       expect(site.setup_end_pc, Opcode::UNKNOWN) &&
+		       expect(site.cull_exit_pc, Opcode::UNKNOWN) && expect(site.pre_pc, Opcode::UNKNOWN) &&
+		       expect(site.blas_pc, Opcode::IMAGE_BVH_INTERSECT_RAY) &&
+		       expect(site.leaf_pc, Opcode::UNKNOWN) &&
+		       expect(site.leaf_end_pc, Opcode::S_CBRANCH_SCC1) &&
+		       expect(site.exit_pc, Opcode::UNKNOWN);
+	}
 	return entry != nullptr && EndPc(*entry) == site.loop_pc && !IsDirectBranch(entry->opcode) &&
 	       expect(site.loop_pc, Opcode::S_MOV_B64) && expect(site.setup_pc, Opcode::UNKNOWN) &&
 	       expect(site.cull_exit_pc, Opcode::UNKNOWN) &&
@@ -97,6 +108,8 @@ public:
 		m_items.push_back(std::move(item));
 		return m_items.back().inst;
 	}
+	size_t       Size() const { return m_items.size(); }
+	Instruction& At(size_t index) { return m_items[index].inst; }
 	void SetBranch(Target target, uint32_t value) {
 		m_items.back().target = target;
 		m_items.back().value  = value;
@@ -230,8 +243,140 @@ std::array<uint32_t, 8> VerifyRegisters(const RayTracingSite& site) {
 	        site.result_word,
 	        site.result_node,
 	        site.result_instance,
-	        site.result_instance + 1u,
+	        site.result_instance == NoRegister ? NoRegister : site.result_instance + 1u,
 	        site.alpha_counter};
+}
+
+// The native traversal of a PsrClosestWave32 site (see RayTracingKind): like the PsrClosest one,
+// with the instance setup from the TLAS node type test through the BLAS loop's entry, then the
+// triangle block's scalar code, the test and the leaf code of the lane's candidate.
+bool AddNativeTraversal32(Layout& layout, const Program& program, const RayTracingSite& site,
+                          uint32_t index, bool verify) {
+	// The guest loop header saves EXEC in an SGPR the setup reads.
+	const auto* header = FindInstruction(program, site.loop_pc);
+	if (header == nullptr) {
+		return false;
+	}
+	if (verify) {
+		auto&      snapshot = layout.AddPseudo(Opcode::RT_VERIFY_SAVE, index);
+		const auto regs     = VerifyRegisters(site);
+		for (uint32_t i = 0; i < regs.size(); i++) {
+			snapshot.image_nsa_addr[i] = regs[i];
+		}
+		snapshot.dmask = 2;
+	}
+	auto& init = layout.AddPseudo(Opcode::RT_INIT, index);
+	for (uint32_t i = 0; i < 3; i++) {
+		init.image_nsa_addr[i]     = site.origin[i];
+		init.image_nsa_addr[3 + i] = site.direction[i];
+	}
+	init.image_nsa_addr[6] = site.t_max;
+	init.image_nsa_addr[7] = site.cull_mask;
+	init.src0              = Sgpr(site.header_sgpr);
+	layout.AddBranch(Opcode::S_CBRANCH_SCC0, Layout::Target::Guest, site.loop_pc);
+	layout.AddCopy(*header);
+
+	const auto loop_label = layout.NewLabel(), exit_label = layout.NewLabel();
+	const auto leaf_label = layout.NewLabel(), tail_label = layout.NewLabel();
+	const auto cull_label = layout.NewLabel();
+
+	layout.Bind(loop_label);
+	auto& select = layout.AddPseudo(Opcode::RT_SELECT, index);
+	select.dst   = Sgpr(site.node_sgpr);
+	layout.AddBranch(Opcode::S_CBRANCH_SCC0, Layout::Target::Label, exit_label);
+	// The node type and the lane masks the setup reads (the guest's S_AND_SAVEEXEC after them
+	// would pair with a restore the native loop does not run: RT_SELECT sets EXEC).
+	const auto* type_test = FindInstruction(program, site.type_pc);
+	if (type_test == nullptr) {
+		return false;
+	}
+	layout.AddCopy(*type_test);
+	for (auto it =
+	         std::ranges::lower_bound(program.instructions, site.gate_pc, {}, &Instruction::pc);
+	     it != program.instructions.end() && it->pc < site.gate_end_pc; ++it) {
+		layout.AddCopy(*it);
+	}
+	if (!AddRangeCopy(layout, program, site.setup_pc, site.setup_end_pc, [&](uint32_t target) {
+		    return target == site.setup_end_pc   ? leaf_label
+		           : target == site.cull_exit_pc ? cull_label
+		                                         : UINT32_MAX;
+	    })) {
+		return false;
+	}
+	layout.Bind(leaf_label);
+	// The scalar code of the triangle block (the facing flags and the masks of the leaf code);
+	// not its list loads, waits and the node move (the candidate replaces them).
+	const auto first =
+	    std::ranges::lower_bound(program.instructions, site.pre_pc, {}, &Instruction::pc);
+	for (auto it = first; it != program.instructions.end() && it->pc < site.blas_pc; ++it) {
+		if (it->opcode == Opcode::S_BUFFER_LOAD_DWORD || it->opcode == Opcode::S_WAITCNT ||
+		    IsDirectBranch(it->opcode) ||
+		    (it->opcode == Opcode::V_MOV_B32 && it->dst.kind == OperandKind::Vgpr &&
+		     it->dst.reg == site.leaf_node)) {
+			continue;
+		}
+		layout.AddCopy(*it);
+	}
+	auto& leaf             = layout.AddPseudo(Opcode::RT_LEAF, index);
+	leaf.dst               = Vgpr(site.leaf_node);
+	leaf.dst2              = Vgpr(site.word_vgpr);
+	leaf.image_nsa_addr[0] = site.result_t;
+	leaf.image_nsa_addr[1] = site.result_node;
+	leaf.image_nsa_addr[2] = site.result_t;
+	const auto* test       = FindInstruction(program, site.blas_pc);
+	if (test == nullptr) {
+		return false;
+	}
+	layout.AddCopy(*test);
+	// The leaf code of one triangle; the info word comes from the lane's candidate.
+	const auto leaf_first = layout.Size();
+	if (!AddRangeCopy(layout, program, site.leaf_pc, site.leaf_end_pc, [&](uint32_t target) {
+		    return target == site.leaf_end_pc ? tail_label : UINT32_MAX;
+	    })) {
+		return false;
+	}
+	for (auto i = leaf_first; i < layout.Size(); i++) {
+		auto& inst = layout.At(i);
+		if (inst.opcode != Opcode::V_CNDMASK_B32) {
+			continue;
+		}
+		for (auto* operand: {&inst.src0, &inst.src1, &inst.src2}) {
+			if (operand->kind == OperandKind::Sgpr && operand->reg == site.word_sgpr) {
+				*operand = Vgpr(site.word_vgpr);
+			}
+		}
+	}
+	layout.Bind(tail_label);
+	auto& resolve             = layout.AddPseudo(Opcode::RT_RESOLVE, index);
+	resolve.image_nsa_addr[0] = site.result_t;
+	resolve.image_nsa_addr[1] = site.result_node;
+	resolve.image_nsa_addr[2] = site.result_t;
+	layout.AddBranch(Opcode::S_BRANCH, Layout::Target::Label, loop_label);
+	layout.Bind(cull_label);
+	auto& cull             = layout.AddPseudo(Opcode::RT_RESOLVE, index);
+	cull.image_nsa_addr[0] = site.result_t;
+	cull.image_nsa_addr[1] = site.result_node;
+	cull.image_nsa_addr[2] = site.result_t;
+	cull.dmask             = 1;
+	layout.AddBranch(Opcode::S_BRANCH, Layout::Target::Label, loop_label);
+
+	layout.Bind(exit_label);
+	layout.AddPseudo(Opcode::RT_EXIT, index);
+	if (verify) {
+		auto&      save = layout.AddPseudo(Opcode::RT_VERIFY_SAVE, index);
+		const auto regs = VerifyRegisters(site);
+		for (uint32_t i = 0; i < regs.size(); i++) {
+			save.image_nsa_addr[i] = regs[i];
+		}
+		save.dst              = Sgpr(site.node_sgpr);
+		save.secondary_offset = site.root;
+		save.dst2             = site.stack_sgpr != NoRegister ? Sgpr(site.stack_sgpr) : Operand {};
+		save.data_format      = site.stack_value;
+		layout.AddBranch(Opcode::S_BRANCH, Layout::Target::Guest, site.loop_pc);
+	} else {
+		layout.AddBranch(Opcode::S_BRANCH, Layout::Target::Guest, site.exit_pc);
+	}
+	return true;
 }
 
 // The native traversal of a PsrClosest site, placed between its entry instruction and the loop
@@ -400,7 +545,8 @@ public:
 		std::vector<RayTracingSite> sites;
 		uint32_t user_sgpr = NoRegister, vsharp_offset = 0, header_offset = 0, root = 0;
 		for (size_t header = 1; header + 5 < m_inst.size(); header++) {
-			if (!IsClosestHeader(header)) {
+			const bool wave32 = IsClosestHeader32(header);
+			if (!wave32 && !IsClosestHeader(header)) {
 				continue;
 			}
 			const auto back = BackwardBranchTo(header);
@@ -409,13 +555,16 @@ public:
 			}
 			RayTracingSite site;
 			std::string    why;
-			if (!Derive(header, back, site, why)) {
+			if (!(wave32 ? Derive32(header, back, site, why) : Derive(header, back, site, why))) {
 				patch.unmatched++;
 				patch.report += fmt::format(" loop@0x{:x}: {};", m_inst[header].pc, why);
 				continue;
 			}
-			uint32_t site_user = NoRegister, site_vsharp = 0, site_offset = 0;
-			if (!FindTlasSource(header, site.header_sgpr, site_user, site_vsharp, site_offset)) {
+			uint32_t site_user = NoRegister, site_vsharp = wave32 ? DirectHeaderSource : 0,
+			         site_offset = 0;
+			if (!(wave32 ? FindTlasSourceDirect(header, site.header_sgpr, site_user, site_offset)
+			             : FindTlasSource(header, site.header_sgpr, site_user, site_vsharp,
+			                              site_offset))) {
 				patch.unmatched++;
 				patch.report +=
 				    fmt::format(" loop@0x{:x}: TLAS source not traced;", m_inst[header].pc);
@@ -510,6 +659,224 @@ private:
 		       IsNodeType(i + 1) && m_inst[i + 3].opcode == Opcode::S_CMP_LE_U32 &&
 		       IsVccLo(m_inst[i + 3].src0) && IsConstant(m_inst[i + 3].src1, 2) &&
 		       m_inst[i + 4].opcode == Opcode::S_CBRANCH_SCC1;
+	}
+
+	// The loop header of the wave32 kernels: S_MOV_B32 <e>, exec_lo; S_AND_B32 <x>, <node>, 7;
+	// S_ADD_I32 vcc_lo, <x>, -4; S_CMP_LE_U32 vcc_lo, 1; S_CBRANCH_SCC1 <TLAS box test>.
+	bool IsClosestHeader32(size_t i) const {
+		return i > 0 && i + 4 < m_inst.size() && m_inst[i].opcode == Opcode::S_MOV_B32 &&
+		       m_inst[i].dst.kind == OperandKind::Sgpr && IsExecLo(m_inst[i].src0) &&
+		       m_inst[i + 1].opcode == Opcode::S_AND_B32 &&
+		       m_inst[i + 1].src0.kind == OperandKind::Sgpr && IsConstant(m_inst[i + 1].src1, 7) &&
+		       m_inst[i + 2].opcode == Opcode::S_ADD_I32 && IsVccLo(m_inst[i + 2].dst) &&
+		       m_inst[i + 2].src1.kind == OperandKind::IntegerInlineConstant &&
+		       m_inst[i + 2].src1.signed_val == -4 &&
+		       m_inst[i + 3].opcode == Opcode::S_CMP_LE_U32 && IsVccLo(m_inst[i + 3].src0) &&
+		       IsConstant(m_inst[i + 3].src1, 1) && m_inst[i + 4].opcode == Opcode::S_CBRANCH_SCC1;
+	}
+
+	// A VGPR no instruction of the program uses (above every register it names, with room for the
+	// tuples they start).
+	uint32_t SpareVgpr() const {
+		uint32_t highest = 0;
+		for (const auto& inst: m_inst) {
+			for (const auto* operand:
+			     {&inst.dst, &inst.dst2, &inst.src0, &inst.src1, &inst.src2, &inst.src3}) {
+				if (operand->kind == OperandKind::Vgpr) {
+					highest = std::max(highest, operand->reg + 16u);
+				}
+			}
+			for (uint32_t k = 0; k < inst.image_nsa_dwords * 4u && k < MaxImageNsaAddressComponents;
+			     k++) {
+				highest = std::max(highest, inst.image_nsa_addr[k] + 1u);
+			}
+		}
+		return highest < 250u ? highest + 1u : NoRegister;
+	}
+
+	// PsrClosestWave32 (see RayTracingKind; pcs of the Playroom kernel's TLAS loop):
+	//   loop header   S_MOV_B32 <e>, exec_lo (0xbbc), the node type test, S_CBRANCH_SCC1 <box>
+	//   setup         from the instruction after that branch (the instance node tests) through the
+	//                 S_MOV_B32 <x>, exec_lo before the BLAS loop's own node type test (0xd18); its
+	//                 S_AND_SAVEEXEC_B32 + S_CBRANCH_EXECZ and the mask test leave to the cull exit
+	//   BLAS test     the first IMAGE_BVH_INTERSECT_RAY after the BLAS loop's header (the triangle
+	//                 list block's, 0xd88); the scalar code before it starts after the nearest
+	//                 branch; the leaf code runs to the next S_CBRANCH_SCC1 (the list's end)
+	//   result        the leaf code's V_CNDMASK_B32s keep the distance (the BVH test's t max VGPR)
+	//                 and the info word (an SGPR of the list entry) of the nearest hit
+	bool Derive32(size_t header, size_t back, RayTracingSite& site, std::string& why) const {
+		const auto fail = [&](const char* reason) {
+			why = reason;
+			return false;
+		};
+		site.kind      = RayTracingKind::PsrClosestWave32;
+		site.entry_pc  = m_inst[header - 1].pc;
+		site.loop_pc   = m_inst[header].pc;
+		site.node_sgpr = m_inst[header + 1].src0.reg;
+		if (IsDirectBranch(m_inst[header - 1].opcode)) {
+			return fail("the entry is a branch");
+		}
+		const auto box = IndexOf(m_inst[header + 4].branch_target);
+		if (box == npos || box <= header || box >= back) {
+			return fail("no TLAS box block");
+		}
+		const auto saveexec = Next(header + 5, Opcode::S_AND_SAVEEXEC_B32, header + 14);
+		if (saveexec == npos || m_inst[saveexec + 1].opcode != Opcode::S_CBRANCH_EXECZ) {
+			return fail("no instance branch");
+		}
+		site.cull_exit_pc = m_inst[saveexec + 1].branch_target;
+		site.type_pc      = m_inst[header + 1].pc;
+		site.gate_pc      = m_inst[header + 5].pc;
+		site.gate_end_pc  = m_inst[saveexec].pc;
+		site.setup_pc     = m_inst[saveexec + 2].pc;
+		for (size_t i = header + 5; i < saveexec; i++) {
+			if (m_inst[i].opcode == Opcode::S_AND_SAVEEXEC_B32 ||
+			    IsDirectBranch(m_inst[i].opcode)) {
+				return fail("a branch in the node tests");
+			}
+		}
+		size_t blas_loop = npos;
+		for (size_t i = saveexec + 2; i + 3 < box && blas_loop == npos; i++) {
+			if (IsNodeType(i) && m_inst[i + 2].opcode == Opcode::S_CMP_LE_U32 &&
+			    m_inst[i + 3].opcode == Opcode::S_CBRANCH_SCC1) {
+				blas_loop = i;
+			}
+		}
+		if (blas_loop == npos) {
+			return fail("no BLAS loop");
+		}
+		site.setup_end_pc = m_inst[blas_loop].pc;
+		const auto blas   = Next(blas_loop, Opcode::IMAGE_BVH_INTERSECT_RAY, box);
+		if (blas == npos || m_inst[blas].src0.kind != OperandKind::Vgpr) {
+			return fail("no BLAS test");
+		}
+		site.blas_pc   = m_inst[blas].pc;
+		site.leaf_node = m_inst[blas].src0.reg;
+		site.t_max     = AddressReg(m_inst[blas], 1);
+		if (site.t_max == NoRegister) {
+			return fail("no t max in the BLAS test");
+		}
+		size_t pre = blas;
+		while (pre > blas_loop + 1 && !IsDirectBranch(m_inst[pre - 1].opcode)) {
+			pre--;
+		}
+		site.pre_pc         = m_inst[pre].pc;
+		const auto leaf_end = Next(blas + 1, Opcode::S_CBRANCH_SCC1, back);
+		if (leaf_end == npos || leaf_end <= blas + 1) {
+			return fail("no leaf end");
+		}
+		for (size_t i = blas + 1; i < leaf_end; i++) {
+			if (IsDirectBranch(m_inst[i].opcode)) {
+				return fail("a branch in the leaf code");
+			}
+		}
+		site.leaf_pc     = m_inst[blas + 1].pc;
+		site.leaf_end_pc = m_inst[leaf_end].pc;
+		site.result_t    = site.t_max;
+		site.result_node = NoRegister;
+		bool keeps_t     = false;
+		for (size_t i = blas + 1; i < leaf_end; i++) {
+			const auto& select = m_inst[i];
+			if (select.opcode != Opcode::V_CNDMASK_B32 || select.dst.kind != OperandKind::Vgpr) {
+				continue;
+			}
+			if (IsVgpr(select.dst, site.t_max) && IsVgpr(select.src1, site.t_max)) {
+				keeps_t = true;
+			} else if (select.src0.kind == OperandKind::Sgpr &&
+			           IsVgpr(select.src1, select.dst.reg)) {
+				site.result_node = select.dst.reg;
+				site.word_sgpr   = select.src0.reg;
+			}
+		}
+		if (!keeps_t || site.result_node == NoRegister) {
+			return fail("no distance and info word select");
+		}
+		site.result_instance = NoRegister;
+		site.word_vgpr       = SpareVgpr();
+		if (site.word_vgpr == NoRegister) {
+			return fail("no spare VGPR");
+		}
+		// The TLAS test.
+		const auto tlas = Next(box, Opcode::IMAGE_BVH_INTERSECT_RAY, std::min(back, box + 24));
+		if (tlas == npos || m_inst[tlas].src1.kind != OperandKind::Sgpr) {
+			return fail("no TLAS test");
+		}
+		const auto& test = m_inst[tlas];
+		if (AddressReg(test, 1) != site.t_max) {
+			return fail("the TLAS test has another t max");
+		}
+		for (uint32_t c = 0; c < 3; c++) {
+			site.origin[c]    = AddressReg(test, 2 + c);
+			site.direction[c] = AddressReg(test, 5 + c);
+		}
+		site.header_sgpr = NoRegister;
+		for (size_t i = header; i-- > 0;) {
+			const auto& bfe = m_inst[i];
+			if (bfe.opcode == Opcode::S_BFE_U64 && IsSgpr(bfe.dst, test.src1.reg)) {
+				if (bfe.src0.kind == OperandKind::Sgpr && IsConstant(bfe.src1, 0x280008)) {
+					site.header_sgpr = bfe.src0.reg;
+				}
+				break;
+			}
+		}
+		if (site.header_sgpr == NoRegister) {
+			return fail("no TLAS T# from the header");
+		}
+		// The stack pop before the backward branch and the exit.
+		size_t pop = npos;
+		for (size_t i = back; i-- > box && i + 16 > back && pop == npos;) {
+			if (m_inst[i].opcode == Opcode::S_CMP_LG_U32 && IsConstant(m_inst[i].src0, 0) &&
+			    m_inst[i].src1.kind == OperandKind::Sgpr &&
+			    m_inst[i + 1].opcode == Opcode::S_CBRANCH_SCC0) {
+				pop = i;
+			}
+		}
+		if (pop == npos) {
+			return fail("no stack pop");
+		}
+		site.exit_pc    = m_inst[pop + 1].branch_target;
+		site.stack_sgpr = m_inst[pop].src1.reg;
+		if (IndexOf(site.exit_pc) == npos || site.exit_pc <= m_inst[back].pc) {
+			return fail("the exit is not after the loop");
+		}
+		if (!FindConstant(header, site.node_sgpr, site.root) || site.root != 0x25u) {
+			return fail("no root 0x25");
+		}
+		if (!FindConstant(header, site.stack_sgpr, site.stack_value)) {
+			site.stack_sgpr = NoRegister;
+		}
+		site.result_u = site.result_v = site.result_word = NoRegister;
+		return true;
+	}
+
+	// The TLAS header pair of a wave32 site: S_LOAD_DWORDX2 <header>, <user> @offset from a user
+	// data pointer nothing writes before.
+	bool FindTlasSourceDirect(size_t header, uint32_t header_sgpr, uint32_t& user_sgpr,
+	                          uint32_t& offset) const {
+		size_t load = npos;
+		for (size_t i = header; i-- > 0;) {
+			if (IsSgpr(m_inst[i].dst, header_sgpr)) {
+				load = i;
+				break;
+			}
+		}
+		if (load == npos || m_inst[load].opcode != Opcode::S_LOAD_DWORDX2 ||
+		    m_inst[load].src0.kind != OperandKind::Sgpr ||
+		    (m_inst[load].src1.kind != OperandKind::Unknown &&
+		     m_inst[load].src1.kind != OperandKind::Null)) {
+			return false;
+		}
+		const auto base = m_inst[load].src0.reg;
+		for (size_t j = 0; j < load; j++) {
+			const auto& dst = m_inst[j].dst;
+			if (dst.kind == OperandKind::Sgpr && dst.reg <= base + 1u &&
+			    dst.reg + std::max(m_inst[j].data_dwords, 1u) > base) {
+				return false;
+			}
+		}
+		user_sgpr = base;
+		offset    = m_inst[load].offset;
+		return true;
 	}
 
 	bool Derive(size_t header, size_t back, RayTracingSite& site, std::string& why) const {
@@ -826,8 +1193,10 @@ bool ApplyRayTracingPatch(const RayTracingPatch& patch, Program& program, bool v
 		layout.AddGuest(inst);
 		for (uint32_t index = 0; index < patch.sites.size(); index++) {
 			if (patch.sites[index].entry_pc == inst.pc &&
-			    !AddNativeTraversal(layout, program, patch.sites[index], index, verify,
-			                        verify_labels[index])) {
+			    !(patch.sites[index].kind == RayTracingKind::PsrClosestWave32
+			          ? AddNativeTraversal32(layout, program, patch.sites[index], index, verify)
+			          : AddNativeTraversal(layout, program, patch.sites[index], index, verify,
+			                               verify_labels[index]))) {
 				return fail(inst.pc, "the instance setup or the leaf code cannot be copied");
 			}
 		}
