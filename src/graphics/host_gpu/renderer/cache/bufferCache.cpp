@@ -7734,6 +7734,27 @@ void BufferCache::FillMappedSpans(std::span<const std::pair<uint64_t, uint64_t>>
 	}
 }
 
+void BufferCache::FillBufferKeepMeta(uint64_t vaddr, uint64_t size, uint32_t value,
+                                     bool keep_images) {
+	if ((vaddr & 3u) != 0 || vaddr == 0 || size == 0 || (size & 3u) != 0 ||
+	    !GuestRange {vaddr, size}.Valid()) {
+		EXIT("BufferCache: invalid prefill range 0x%016" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
+	}
+	// FillMappedSpans' body for one span; the images keep their bytes when asked to.
+	const bool preserve_images = ImageWritebackOnGpuWriteEnabled();
+	if (!preserve_images && !keep_images) {
+		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	}
+	HangTrace::ScopedGpuWriteKind trace_kind(HangTrace::GpuWriteKind::Fill);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	if (preserve_images && !keep_images) {
+		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	}
+	TilerTrace::Count("fill.who.prefill", 1, size);
+	dst->Fill(dst_offset, size, value, true);
+	RecordKnownFill(vaddr, size, value);
+}
+
 // KYTY_CP_WRITE_THROUGH (live, default 0): each command-processor write decides on its own.
 static Live::Switch g_cp_write_through("KYTY_CP_WRITE_THROUGH", Live::ParseDefaultOff);
 
