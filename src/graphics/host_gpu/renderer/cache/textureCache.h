@@ -385,6 +385,11 @@ public:
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	// KYTY_CMASK_MSAA: a colour target's CMASK starts at this address (MaterializeCmaskClear).
 	[[nodiscard]] bool IsColorMeta(uint64_t address);
+	// nps5 rylight (KYTY_CS_PREFILL): what metadata starts at `address`: a depth target's HTILE
+	// (m_surface_metas; *size = the largest HTILE size a target bound with it, 0 when not known),
+	// a colour target's CMASK (the KYTY_CMASK_MSAA registry, IsColorMeta), or none.
+	enum class MetaKind : uint8_t { None, HTile, CMask };
+	[[nodiscard]] MetaKind MetaKindAt(uint64_t address, uint64_t* size);
 	// KYTY_META_CLEAR_MEMO=1 (default off; BryanKAdams/KytyPS5 c36bbff): the last answer is kept for
 	// its address while m_surface_meta_generation holds, without m_lock. Called by the GPU (CP)
 	// thread only (the depth-target resolution of draws).

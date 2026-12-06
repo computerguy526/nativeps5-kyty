@@ -1,0 +1,240 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METAREADSTATE_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METAREADSTATE_H_
+
+// nps5 rylight: compute reads of hardware metadata (HTILE / CMASK) as data.
+//
+// On the console the depth block keeps a depth target's HTILE and the colour block a colour
+// target's CMASK up to date for every tile a draw touches; some engines read those bytes from
+// compute as a free "tile has geometry" mask (a compute pass loads the HTILE words through the
+// console's HTILE address equation and keeps the tiles whose zmask is not 0). Kyty never writes
+// them: draws do not update HTILE, and a write-only fill of a registered HTILE is consumed as a
+// clear (the dispatch does not run). A compute read of metadata gets whatever bytes the memory
+// holds (stale bytes of a transient pool, zeros, an old fill), so such a mask is garbage.
+//
+// Stage 1, KYTY_CS_PREFILL=<cs hash>:<buffer index>:<hex word>[,...] (renderer only, default off,
+// read once): before a listed program's dispatch, each listed buffer binding that the program
+// reads and does not write is filled on the GPU with the word over its bound range (base, mapped
+// size rounded down to whole dwords; at most the registered HTILE size when the base is one),
+// ordered before the dispatch. The fill records no metadata clear (BufferCache::
+// FillBufferKeepMeta) and ends any open KYTY_DISPATCH_OVERLAP chain; the reader waits for it.
+// HTILE 0xFFFC000F = expanded, full depth range, zmask 15; CMASK 0xFFFFFFFF = every tile
+// expanded.
+//
+// Header only (no Vulkan objects), unit tested without a GPU (tests/CsPrefillTests.cpp).
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <string_view>
+#include <vector>
+
+namespace Libs::Graphics::MetaReadState {
+
+// One KYTY_CS_PREFILL item.
+struct PrefillEntry {
+	uint64_t hash   = 0; // guest compute shader hash
+	uint32_t buffer = 0; // index of the program's buffer binding
+	uint32_t word   = 0; // the dword the bound range is filled with
+};
+
+// Parses a hexadecimal number of at most `max_digits` digits (0x optional), the whole text.
+[[nodiscard]] constexpr bool ParseHex(std::string_view text, uint32_t max_digits,
+                                      uint64_t& value) noexcept {
+	if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+		text.remove_prefix(2);
+	}
+	if (text.empty() || text.size() > max_digits) {
+		return false;
+	}
+	uint64_t result = 0;
+	for (const char c: text) {
+		uint32_t digit = 0;
+		if (c >= '0' && c <= '9') {
+			digit = static_cast<uint32_t>(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			digit = static_cast<uint32_t>(c - 'a') + 10u;
+		} else if (c >= 'A' && c <= 'F') {
+			digit = static_cast<uint32_t>(c - 'A') + 10u;
+		} else {
+			return false;
+		}
+		result = (result << 4u) | digit;
+	}
+	value = result;
+	return true;
+}
+
+// A decimal buffer index (a program has far fewer bindings than this).
+[[nodiscard]] constexpr bool ParseIndex(std::string_view text, uint32_t& value) noexcept {
+	constexpr uint32_t MaxIndex = 1023;
+	if (text.empty() || text.size() > 4) {
+		return false;
+	}
+	uint32_t result = 0;
+	for (const char c: text) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		result = result * 10u + static_cast<uint32_t>(c - '0');
+	}
+	if (result > MaxIndex) {
+		return false;
+	}
+	value = result;
+	return true;
+}
+
+[[nodiscard]] constexpr std::string_view Trim(std::string_view text) noexcept {
+	while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+		text.remove_prefix(1);
+	}
+	while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
+		text.remove_suffix(1);
+	}
+	return text;
+}
+
+// KYTY_CS_PREFILL's list. Unset, empty or "0" = off. Items are separated by commas; an item that
+// is not <hex hash, nonzero, at most 16 digits>:<decimal index, at most 1023>:<hex word, at most
+// 8 digits> is rejected (counted, the others kept), and so is a repeated (hash, index) pair (the
+// first one stays).
+struct PrefillList {
+	std::vector<PrefillEntry> entries;
+	uint32_t                  rejected = 0;
+
+	[[nodiscard]] bool Active() const noexcept { return !entries.empty(); }
+	[[nodiscard]] bool Lists(uint64_t hash) const noexcept {
+		return std::any_of(entries.begin(), entries.end(),
+		                   [hash](const PrefillEntry& entry) { return entry.hash == hash; });
+	}
+	[[nodiscard]] const PrefillEntry* Find(uint64_t hash, uint32_t buffer) const noexcept {
+		for (const auto& entry: entries) {
+			if (entry.hash == hash && entry.buffer == buffer) {
+				return &entry;
+			}
+		}
+		return nullptr;
+	}
+
+	[[nodiscard]] static PrefillList Parse(const char* text) {
+		PrefillList list;
+		if (text == nullptr) {
+			return list;
+		}
+		std::string_view rest(text);
+		if (Trim(rest).empty() || Trim(rest) == "0") {
+			return list;
+		}
+		while (true) {
+			const auto comma = rest.find(',');
+			const auto item  = Trim(rest.substr(0, comma));
+			if (!item.empty()) {
+				const auto first  = item.find(':');
+				const auto second = first == std::string_view::npos
+				                        ? std::string_view::npos
+				                        : item.find(':', first + 1u);
+				uint64_t   hash = 0, word = 0;
+				uint32_t   index = 0;
+				const bool ok =
+				    second != std::string_view::npos &&
+				    item.find(':', second + 1u) == std::string_view::npos &&
+				    ParseHex(Trim(item.substr(0, first)), 16, hash) && hash != 0 &&
+				    ParseIndex(Trim(item.substr(first + 1u, second - first - 1u)), index) &&
+				    ParseHex(Trim(item.substr(second + 1u)), 8, word);
+				if (!ok || list.Find(hash, index) != nullptr) {
+					list.rejected++;
+				} else {
+					list.entries.push_back({hash, index, static_cast<uint32_t>(word)});
+				}
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			rest.remove_prefix(comma + 1u);
+		}
+		return list;
+	}
+};
+
+// KYTY_CS_PREFILL, read once.
+[[nodiscard]] inline const PrefillList& PrefillRequest() {
+	static const PrefillList list = PrefillList::Parse(std::getenv("KYTY_CS_PREFILL"));
+	return list;
+}
+
+// Why a listed binding is not filled.
+enum class PrefillSkip : uint8_t {
+	None,      // filled
+	Written,   // the program writes the binding (or uses atomics on it): its own data
+	NotRead,   // the program does not read it
+	Unbound,   // no address, or nothing of it is mapped
+	Unaligned, // the base is not dword aligned
+	TooLarge,  // more than MaxPrefillBytes (an unbounded V# that is no metadata surface)
+};
+
+[[nodiscard]] constexpr const char* SkipName(PrefillSkip skip) noexcept {
+	switch (skip) {
+		case PrefillSkip::None: return "none";
+		case PrefillSkip::Written: return "written";
+		case PrefillSkip::NotRead: return "not-read";
+		case PrefillSkip::Unbound: return "unbound";
+		case PrefillSkip::Unaligned: return "unaligned";
+		case PrefillSkip::TooLarge: return "too-large";
+	}
+	return "?";
+}
+
+// Larger metadata surfaces do not exist (an 8K depth target's HTILE is about 2 MiB).
+inline constexpr uint64_t MaxPrefillBytes = uint64_t {64} << 20u;
+
+struct PrefillRange {
+	uint64_t    base = 0;
+	uint64_t    size = 0;
+	PrefillSkip skip = PrefillSkip::None;
+};
+
+// The range a listed binding's prefill writes. mapped_size: the V# size clamped to mapped memory
+// (what the dispatch binds); meta_size: the registered HTILE size at the base (0 = none or not
+// known), which bounds the fill.
+[[nodiscard]] constexpr PrefillRange PrefillTarget(bool read, bool written, uint64_t base,
+                                                   uint64_t mapped_size,
+                                                   uint64_t meta_size) noexcept {
+	if (written) {
+		return {base, 0, PrefillSkip::Written};
+	}
+	if (!read) {
+		return {base, 0, PrefillSkip::NotRead};
+	}
+	if (base == 0) {
+		return {base, 0, PrefillSkip::Unbound};
+	}
+	if ((base & 3u) != 0) {
+		return {base, 0, PrefillSkip::Unaligned};
+	}
+	uint64_t size = mapped_size & ~uint64_t {3};
+	if (meta_size != 0) {
+		size = std::min(size, meta_size & ~uint64_t {3});
+	}
+	if (size == 0) {
+		return {base, 0, PrefillSkip::Unbound};
+	}
+	if (size > MaxPrefillBytes) {
+		return {base, 0, PrefillSkip::TooLarge};
+	}
+	return {base, size, PrefillSkip::None};
+}
+
+// After a dispatch's prefills were recorded and before its bindings are prepared: the fills are
+// commands between the open KYTY_DISPATCH_OVERLAP chain and the reader, so the chain ends (the
+// reader never overlaps the chain's dispatches, which the fills follow) and the reader waits for
+// the fills (`request_read_barrier`: transfer writes -> compute shader reads). Command: the
+// renderer's CommandBuffer, or the test model.
+template <typename Command, typename RequestReadBarrier>
+void OrderReaderAfterPrefill(const Command& command, RequestReadBarrier&& request_read_barrier) {
+	command.BreakDispatchOverlap();
+	request_read_barrier();
+}
+
+} // namespace Libs::Graphics::MetaReadState
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METAREADSTATE_H_

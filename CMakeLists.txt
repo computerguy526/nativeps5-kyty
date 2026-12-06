@@ -788,6 +788,12 @@ add_executable(indirect_gpu_args_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Indir
 target_link_libraries(indirect_gpu_args_tests Vulkan::Headers)
 target_include_directories(indirect_gpu_args_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
 
+# nps5 rylight: KYTY_CS_PREFILL list parser, fill range and the dispatch-order model
+# (renderer/metaReadState.h, header only), no GPU.
+add_executable(cs_prefill_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CsPrefillTests.cpp")
+target_link_libraries(cs_prefill_tests Vulkan::Headers)
+target_include_directories(cs_prefill_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
 # onereg: KYTY_PREDICATION_NO_DRAIN decision (command_processor/predicationDrain.h, header only), no GPU.
 add_executable(predication_drain_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PredicationDrainTests.cpp")
 target_include_directories(predication_drain_tests PRIVATE "${KYTY_SOURCE_DIR}")

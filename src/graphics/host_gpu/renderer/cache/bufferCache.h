@@ -448,6 +448,14 @@ public:
 	// mappings (a compute shader's fill of sparse memory), as the hardware's writes land there;
 	// the holes, where the hardware drops the writes, are left alone.
 	void FillMappedSpans(std::span<const std::pair<uint64_t, uint64_t>> spans, uint32_t value);
+	// GPU thread, nps5 rylight KYTY_CS_PREFILL (renderCompute.cpp, metaReadState.h): FillMappedSpans'
+	// GPU fill of one mapped range, on the GPU timeline after the work recorded before it (also
+	// when no GPU write owns the bytes: FillBuffer's CPU store would not be ordered), recorded as a
+	// known fill. Unlike FillBuffer it records no metadata clear (no ClearMetaRange /
+	// ClearMetaCovered): the fill stands for metadata bytes the console's hardware keeps.
+	// keep_images: the images over the bytes keep their contents and GPU ownership (FillBuffer's
+	// keep_images).
+	void FillBufferKeepMeta(uint64_t vaddr, uint64_t size, uint32_t value, bool keep_images);
 	// CP WRITE_DATA to bytes owned by recorded GPU work: records the write (vkCmdUpdateBuffer)
 	// at its position in the GPU timeline and returns true; false leaves it to the CPU write.
 	[[nodiscard]] bool TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size);

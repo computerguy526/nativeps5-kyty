@@ -12219,6 +12219,26 @@ bool TextureCache::IsColorMeta(uint64_t address) {
 	return !m_color_metas.empty() && m_color_metas.contains(address);
 }
 
+TextureCache::MetaKind TextureCache::MetaKindAt(uint64_t address, uint64_t* size) {
+	std::scoped_lock lock {m_lock};
+	if (size != nullptr) {
+		*size = 0;
+	}
+	if (const auto found = m_surface_metas.find(address); found != m_surface_metas.end()) {
+		if (found->second.type == MetaDataInfo::Type::HTile) {
+			if (size != nullptr) {
+				*size = found->second.size;
+			}
+			return MetaKind::HTile;
+		}
+		if (found->second.type == MetaDataInfo::Type::CMask) {
+			return MetaKind::CMask;
+		}
+	}
+	return !m_color_metas.empty() && m_color_metas.contains(address) ? MetaKind::CMask
+	                                                                  : MetaKind::None;
+}
+
 // Live switch (common/liveSwitch.h). Every change of m_surface_metas bumps m_surface_meta_generation
 // whatever the switch says, so a memo kept from before an off period would only be used if nothing
 // changed since; the on-change hook also starts a new memo epoch (the A/B guide's memo reset), so no

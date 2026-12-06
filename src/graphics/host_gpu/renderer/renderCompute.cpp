@@ -35,6 +35,7 @@
 #include "graphics/host_gpu/renderer/nanProbe.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
 #include "graphics/host_gpu/renderer/passTrace.h"
+#include "graphics/host_gpu/renderer/metaReadState.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
@@ -309,6 +310,9 @@ bool RenderExecutor::IndirectThreadsOnGpu() {
 	return g_indirect_threads_gpu.On();
 }
 static std::atomic<int64_t> g_overlap_last_print_ns {0};
+// nps5 rylight KYTY_CS_PREFILL (metaReadState.h): fills recorded, their bytes, and listed
+// bindings left alone, printed with the overlap line ("[rylight] 10s").
+static std::atomic<uint64_t> g_prefill_fills {0}, g_prefill_bytes {0}, g_prefill_skips {0};
 
 // KYTY_SKIP_EMPTY_LOG=1 (diagnostic, default off): which programs KYTY_SKIP_EMPTY_INDIRECT drops.
 // Per program code address: the first 4 skips, then every 256th, with the time since start and how
@@ -1738,6 +1742,16 @@ static void PrintDispatchOverlap(bool enabled) {
 		    g_gpu_args_producer_barriers.exchange(0, std::memory_order_relaxed),
 		    g_indirect_args_kept_bytes.exchange(0, std::memory_order_relaxed)));
 	}
+	if (const auto& prefill = MetaReadState::PrefillRequest();
+	    prefill.Active() || prefill.rejected != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[rylight] 10s: {} prefills ({} bytes), {} listed bindings left alone; KYTY_CS_PREFILL "
+		    "{} bindings, {} items rejected\n",
+		    g_prefill_fills.exchange(0, std::memory_order_relaxed),
+		    g_prefill_bytes.exchange(0, std::memory_order_relaxed),
+		    g_prefill_skips.exchange(0, std::memory_order_relaxed), prefill.entries.size(),
+		    prefill.rejected));
+	}
 }
 
 static void CountDispatchOverlap(bool unordered, bool enabled) {
@@ -2160,6 +2174,122 @@ static bool TryFillMappedParts(RenderContext& context, const ShaderComputeInputI
 		     base, size, value, input.stage.program->shader_hash, spans.size(), mapped, prefix);
 	}
 	return true;
+}
+
+// nps5 rylight KYTY_CS_PREFILL=<cs hash>:<buffer index>:<hex word>[,...] (metaReadState.h; default
+// off, read once): before a listed program's dispatch (direct or indirect, after the clear and
+// consume checks, before its bindings are prepared), each listed buffer binding the program reads
+// and does not write is filled on the GPU with the word over its bound range, so a compute pass
+// that reads HTILE / CMASK bytes as a tile mask sees the state the console's hardware would have
+// left there. The fill records no metadata clear (BufferCache::FillBufferKeepMeta), the images
+// over a registered metadata range keep their bytes (KYTY_CS_PREFILL_INVALIDATE=1: they lose
+// them, as after any GPU buffer write), the open KYTY_DISPATCH_OVERLAP chain ends and the reader
+// waits for the fill. One "[rylight] prefill" line per binding and range change (8 at most per
+// binding), "[rylight] 10s" counts with the overlap line.
+static void RunCsPrefill(RenderContext& context, const CommandBuffer& buffer,
+                         const ShaderComputeInputInfo& input) {
+	const auto& list = MetaReadState::PrefillRequest();
+	const auto& program = *input.stage.program;
+	if (!list.Lists(program.shader_hash)) {
+		return;
+	}
+	static const bool invalidate = [] {
+		const char* value = std::getenv("KYTY_CS_PREFILL_INVALIDATE");
+		return value != nullptr && value[0] == '1';
+	}();
+	static std::once_flag announced;
+	std::call_once(announced, [&list] {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[rylight] KYTY_CS_PREFILL: {} bindings listed, {} items rejected{}\n",
+		    list.entries.size(), list.rejected,
+		    invalidate ? " (KYTY_CS_PREFILL_INVALIDATE: images lose the filled bytes)" : ""));
+	});
+	struct Logged {
+		uint64_t base = UINT64_MAX, size = UINT64_MAX;
+		uint32_t lines = 0;
+	};
+	static std::mutex                             log_mutex;
+	static std::unordered_map<uint64_t, Logged> logged;
+	const auto& resources = *input.stage.resources;
+	auto&       textures  = context.GetTextureCache();
+	auto&       buffers   = context.GetBufferCache();
+	const auto  count     = std::min(program.info.buffers.size(), resources.buffers.size());
+	bool        filled    = false;
+	for (const auto& entry: list.entries) {
+		if (entry.hash != program.shader_hash) {
+			continue;
+		}
+		MetaReadState::PrefillRange target {};
+		auto        kind      = TextureCache::MetaKind::None;
+		uint32_t    records   = 0;
+		uint32_t    stride    = 0;
+		if (entry.buffer >= count) {
+			target.skip = MetaReadState::PrefillSkip::Unbound;
+		} else {
+			const auto& resource = program.info.buffers[entry.buffer];
+			const auto  descriptor =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[entry.buffer]);
+			const auto base      = descriptor.Base48();
+			const auto requested = descriptor.GetSize();
+			records              = descriptor.NumRecords();
+			stride               = descriptor.Stride();
+			const auto mapped =
+			    base != 0 && requested != 0
+			        ? Libs::LibKernel::Memory::ClampRangeSizeQuiet(base, requested)
+			        : 0;
+			uint64_t meta_size = 0;
+			kind               = base != 0 ? textures.MetaKindAt(base, &meta_size)
+			                               : TextureCache::MetaKind::None;
+			target = MetaReadState::PrefillTarget(resource.read, resource.written || resource.atomic,
+			                                      base, mapped, meta_size);
+		}
+		bool gpu_images = false;
+		if (target.skip == MetaReadState::PrefillSkip::None) {
+			gpu_images = textures.IsRegionGpuModified(target.base, target.size);
+			buffers.FillBufferKeepMeta(target.base, target.size, entry.word,
+			                           kind != TextureCache::MetaKind::None && !invalidate);
+			filled = true;
+			g_prefill_fills.fetch_add(1, std::memory_order_relaxed);
+			g_prefill_bytes.fetch_add(target.size, std::memory_order_relaxed);
+		} else {
+			g_prefill_skips.fetch_add(1, std::memory_order_relaxed);
+		}
+		bool print = false;
+		{
+			std::scoped_lock lock(log_mutex);
+			auto& state = logged[program.shader_hash * 1031u + entry.buffer];
+			if (state.lines < 8 && (state.base != target.base || state.size != target.size)) {
+				state.base = target.base;
+				state.size = target.size;
+				state.lines++;
+				print = true;
+			}
+		}
+		if (print) {
+			const char* meta = kind == TextureCache::MetaKind::HTile   ? "htile"
+			                   : kind == TextureCache::MetaKind::CMask ? "cmask"
+			                                                           : "none";
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[rylight] prefill CS {:016x} b{} 0x{:x}+0x{:x} word 0x{:08x} meta={}{}{} "
+			    "records {} stride {} gpuimg={} frame {}\n",
+			    program.shader_hash, entry.buffer, target.base, target.size, entry.word, meta,
+			    target.skip == MetaReadState::PrefillSkip::None ? "" : " SKIP ",
+			    target.skip == MetaReadState::PrefillSkip::None
+			        ? ""
+			        : MetaReadState::SkipName(target.skip),
+			    records, stride, gpu_images ? 1 : 0, context.GetGpu().GetFrameNum()));
+		}
+	}
+	if (filled) {
+		// Belt and braces: the fill's own post barrier (transfer -> all commands) already orders
+		// it before the dispatch, and recording it ended the chain (CommandBuffer::Sink).
+		MetaReadState::OrderReaderAfterPrefill(buffer, [&buffer] {
+			buffer.RequestMemoryBarrier(vk::PipelineStageFlagBits2::eTransfer,
+			                            vk::AccessFlagBits2::eTransferWrite,
+			                            vk::PipelineStageFlagBits2::eComputeShader,
+			                            vk::AccessFlagBits2::eShaderRead, BarrierOrigin::Upload);
+		});
+	}
 }
 
 // KYTY_PATTERN_FILLS=1 (default off; GT7 fork 83707d403): the SDK's buffer fill compute shader is
@@ -3367,6 +3497,10 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		return;
 	}
 	auto& pipeline = *pipeline_or_null;
+	// nps5 rylight KYTY_CS_PREFILL: listed metadata reads see filled bytes (before the bindings).
+	if (MetaReadState::PrefillRequest().Active()) [[unlikely]] {
+		RunCsPrefill(m_context, buffer, input_info);
+	}
 	const bool peek     = DispatchPeekWanted(input_info);
 	if (peek) DispatchPeek(m_context, buffer, input_info, 0);
 	auto& bindings = m_compute_bindings;
@@ -4278,6 +4412,10 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		return;
 	}
 	auto& pipeline = *pipeline_or_null;
+	// nps5 rylight KYTY_CS_PREFILL: listed metadata reads see filled bytes (before the bindings).
+	if (MetaReadState::PrefillRequest().Active()) [[unlikely]] {
+		RunCsPrefill(m_context, buffer, input_info);
+	}
 	const bool peek     = DispatchPeekWanted(input_info);
 	if (peek) DispatchPeek(m_context, buffer, input_info, 0);
 	auto& bindings = m_compute_bindings;
