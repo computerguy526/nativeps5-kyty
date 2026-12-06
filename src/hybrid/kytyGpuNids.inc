@@ -208,3 +208,8 @@ KYTY_GPU_NID(139, "IxYiarKlXxM", "libSceAgc.prx", "AgcDmaDataPatchSetDstAddressO
 KYTY_GPU_NID(140, "cdDRpqcFGbU", "libSceAgc.prx", "AgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate",
              KYTY_GPU_BINDING_KYTY)
 KYTY_GPU_NID(141, "nApJjpKNBl4", "libSceAgc.prx", "AgcFuseShaderHalves", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(142, "Lkf86B98qPc", "libSceAgc.prx", "AgcGetPacketSize", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(143, "Ikfdt-rIqCE", "libSceAgc.prx", "AgcJumpPatchSetTarget_0300", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(144, "Y3ymLfZ1384", "libSceAgc.prx", "AgcUpdatePrimState", KYTY_GPU_BINDING_KYTY)
+KYTY_GPU_NID(145, "eb-gvTYQcoY", "libSceVideoOut.prx", "VideoOutLatencyControlWaitBeforeInput",
+             KYTY_GPU_BINDING_KYTY)

@@ -18,6 +18,9 @@
 #ifndef KYTY_ONE_REQUIRE_SPARTA
 #define KYTY_ONE_REQUIRE_SPARTA 1
 #endif
+#ifndef KYTY_ONE_REQUIRE_PPSA34056
+#define KYTY_ONE_REQUIRE_PPSA34056 1
+#endif
 
 #if __has_include("graphics/shader/recompiler/sarosHandShaders.h")
 #include "graphics/shader/recompiler/sarosHandShaders.h"
@@ -61,6 +64,10 @@ constexpr Need kSaros[] = {
 constexpr Need kSparta[] = {
 #include "one/sparta_nids.inc"
 };
+// Bring-up title (2026-12): its four extra exports (rows 142-145) are reached only with NPS5_KYTY_OPTIN_ROUTES=1.
+constexpr Need kPpsa34056[] = {
+#include "one/ppsa34056_nids.inc"
+};
 
 template <size_t N>
 int CheckTitle(const char* title, const Need (&needs)[N], bool required) {
@@ -90,6 +97,7 @@ void TestExportTable() {
 	CheckTitle("ASTRO PPSA21564", kAstro, true);
 	CheckTitle("SAROS PPSA07631", kSaros, KYTY_ONE_REQUIRE_SAROS != 0);
 	CheckTitle("Sparta PPSA28997", kSparta, KYTY_ONE_REQUIRE_SPARTA != 0);
+	CheckTitle("PPSA34056", kPpsa34056, KYTY_ONE_REQUIRE_PPSA34056 != 0);
 }
 
 // Runs fn in a child with only `name=value` set (nullptr = unset), so function-local statics that

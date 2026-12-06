@@ -31,7 +31,7 @@ done
 LIB=$B/kyty_gpu.dylib
 if [ -f "$LIB" ]; then
   syms=$(nm -gU "$LIB" 2>/dev/null | awk '{print $3}' | sed 's/^_//' | sort -u)
-  for t in astro saros sparta; do
+  for t in astro saros sparta ppsa34056; do
     f=$SRC/tests/one/${t}_nids.inc; tot=0; miss=""
     while read -r nid name; do tot=$((tot+1)); echo "$syms" | grep -qxF -- "$nid" || miss="$miss $name"; done < <(grep -oE '^\{"[^"]+", "[^"]+"' "$f" | sed -E 's/^\{"([^"]+)", "([^"]+)"/\1 \2/')
     n=$(echo $miss | wc -w | tr -d ' ')
