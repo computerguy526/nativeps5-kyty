@@ -1052,6 +1052,7 @@ struct ShaderReadAttempt {
 	bool Synchronize() const {
 		KYTY_PROFILER_DETAIL_BLOCK("SRT::ReadinessWait");
 		Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::ShaderReadiness);
+		const CpGaps::SiteScope   site(CpGaps::Site::SrtReady); // nps5 ryS3
 		if (overflow) EXIT("resource readiness exceeded 64 missing ranges\n");
 		bool ready = false;
 		for (size_t i = 0; i < count; ++i) {

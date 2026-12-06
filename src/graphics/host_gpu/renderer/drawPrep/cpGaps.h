@@ -282,13 +282,18 @@ constexpr size_t EventCount = static_cast<size_t>(Event::Count);
 // and its publication) is measured where they are entered, so a pass's nested GPU waits can be
 // attributed to the caller (CpPass "nested_<site>_ms/frame", one "CpGapsSites" line per interval):
 // DccReadback / CmaskReadback = TextureCache's CPU fallback of a colour fast-clear decision (and
-// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this thread.
-enum class Site : uint8_t { DccReadback, CmaskReadback, Count };
+// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this thread;
+// CpRead = RenderContext::SynchronizeGpuBackingForRead (the CP's own reads of GPU-written guest
+// bytes: decision packets, indirect / instance counts, SRT readiness); SrtReady = the part of
+// those made for shader resource readiness (PipelineCache's missing-range synchronization).
+enum class Site : uint8_t { DccReadback, CmaskReadback, CpRead, SrtReady, Count };
 constexpr size_t SiteCount = static_cast<size_t>(Site::Count);
 [[nodiscard]] constexpr const char* SiteName(Site site) noexcept {
 	switch (site) {
 		case Site::DccReadback: return "dcc";
 		case Site::CmaskReadback: return "cmask";
+		case Site::CpRead: return "cpread";
+		case Site::SrtReady: return "srt";
 		case Site::Count: break;
 	}
 	return "?";

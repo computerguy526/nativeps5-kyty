@@ -403,8 +403,21 @@ void TestSiteLedger() {
 	const auto clipped = ledger.Since(later);
 	Check(clipped[0] == 0 && clipped[1] == 0, "a reset never yields a wrapped delta");
 	Check(std::string(CpGaps::SiteName(Site::DccReadback)) == "dcc" &&
-	          std::string(CpGaps::SiteName(Site::CmaskReadback)) == "cmask",
+	          std::string(CpGaps::SiteName(Site::CmaskReadback)) == "cmask" &&
+	          std::string(CpGaps::SiteName(Site::CpRead)) == "cpread" &&
+	          std::string(CpGaps::SiteName(Site::SrtReady)) == "srt",
 	      "site names (the CpPass nested_<name>_ms columns)");
+	Check(CpGaps::SiteCount == 4, "four sites");
+	// Different sites nest independently: an SRT readiness read inside a CP read counts in both.
+	CpGaps::SiteLedger nest;
+	const bool         cp  = nest.Enter(Site::CpRead);
+	const bool         srt = nest.Enter(Site::SrtReady);
+	Check(cp && srt, "each site's first entry is its outermost");
+	nest.Exit(Site::SrtReady, srt, 30);
+	nest.Exit(Site::CpRead, cp, 40);
+	Check(nest.ticks[static_cast<size_t>(Site::CpRead)] == 40 &&
+	          nest.ticks[static_cast<size_t>(Site::SrtReady)] == 30,
+	      "nested different sites both count");
 	// DrawPassTotals carry one slot per site, zero by default.
 	CpGaps::DrawPassTotals totals;
 	Check(totals.nested_site.size() == CpGaps::SiteCount && totals.nested_site[0] == 0,

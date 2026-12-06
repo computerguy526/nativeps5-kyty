@@ -347,7 +347,7 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		    "potential_tables_saved/frame=%.1f potential_bytes_saved/frame=%.0f "
 		    "nested_protect_ms/frame=%.3f nested_drain_ms/frame=%.3f nested_side_ms/frame=%.3f "
 		    "nested_upload_ms/frame=%.3f nested_fault_ms/frame=%.3f nested_dcc_ms/frame=%.3f "
-		    "nested_cmask_ms/frame=%.3f\n",
+		    "nested_cmask_ms/frame=%.3f nested_cpread_ms/frame=%.3f nested_srt_ms/frame=%.3f\n",
 		    i + 1 == state.draw_pass_totals.size() ? "overflow"
 		    : key.width == 0                       ? "unclassified"
 		                                           : "attachments",
@@ -367,7 +367,9 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		    static_cast<double>(pass.nested_fault) * ms_tick,
 		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::DccReadback)]) * ms_tick,
 		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::CmaskReadback)]) *
-		        ms_tick);
+		        ms_tick,
+		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::CpRead)]) * ms_tick,
+		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::SrtReady)]) * ms_tick);
 		pass = {};
 	}
 	std::fflush(stdout);
