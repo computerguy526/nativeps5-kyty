@@ -6621,7 +6621,8 @@ bool TextureCache::VerifyCleanChunks(Image& image) {
 // KYTY_DCC_GPU_VIDEOOUT (default off; live): TryMaterializeGpuDccClear.
 static Live::Switch g_dcc_gpu_video_out("KYTY_DCC_GPU_VIDEOOUT", Live::ParseDefaultOff);
 
-// nps5 ryS3: KYTY_DCC_ALIAS_EXACT=0|1|verify (default 0, live; cache/dccAliasExact.h).
+// nps5 ryS3: KYTY_DCC_ALIAS_EXACT=0|1|verify (default 0, live; cache/dccAliasExact.h). ryS3b: its
+// inspections are watched and reused, and a reuse leaves a repeat-lookup certificate (the memo).
 static Live::Switch g_dcc_alias_exact("KYTY_DCC_ALIAS_EXACT", &DccAliasExact::ParseLive);
 // The variable was present at startup (any value): the 10 s line reports from the start.
 static const bool g_dcc_alias_exact_present = std::getenv("KYTY_DCC_ALIAS_EXACT") != nullptr;
@@ -6814,6 +6815,10 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	bool        wide_mismatch = false;
 	bool        alias_exact   = false; // accepted through KYTY_DCC_ALIAS_EXACT (ryS3)
 	bool        watch_reused  = false; // reused only through the metadata watch (KYTY_DCC_GPU_WIDE)
+	// nps5 ryS3b: the switch for this whole decision, and its memo outcome for MaterializeDccClear.
+	const auto exact_mode     = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	const bool exact_verify_on = exact_mode == DccAliasExact::Mode::Verify;
+	m_dcc_alias_exact_reused   = false;
 	const auto& view = desc.view_info;
 	if (!helper.Available()) {
 		return Event::DccFallbackDisabled;
@@ -6852,7 +6857,8 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		// watch, BufferCache::MetadataUnwritten) as unchanged: the buffer's content revision moves
 		// with any write anywhere in the buffer, and every binding would inspect again.
 		bool       reusable = !keep_keys;
-		const bool watched  = DccGpuWide() != 0;
+		// nps5 ryS3b: also with KYTY_DCC_ALIAS_EXACT (its inspections are watched below).
+		const bool watched  = DccAliasExact::ReuseByWatch(DccGpuWide(), exact_mode);
 		for (uint32_t slice = 0; reusable && slice < count; ++slice) {
 			const auto metadata = slice_range(slice);
 			const auto revision = m_buffer_cache.GetContentRevision(metadata.address, metadata.size);
@@ -6869,16 +6875,26 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		// KYTY_DCC_GPU_WIDE_VERIFY: a reuse through the watch is checked below against the bytes
 		// (after a drain): a retained inspection left them deciding "no clear" (consumed keys,
 		// nonuniform bytes or a rejected code); a clear there means the watch missed a write.
-		if (reusable && !(watch_reused && m_dcc_gpu_wide_verify != 0)) {
+		// KYTY_DCC_ALIAS_EXACT=verify checks its watch reuses the same way.
+		if (reusable && !(watch_reused && (m_dcc_gpu_wide_verify != 0 || exact_verify_on))) {
 			if (!cmask) {
 				m_gpu_dcc_reuses += count;
 				Profiler::CountFrameEvent(Event::DccGpuReuses, count);
 			}
+			if (exact_mode != DccAliasExact::Mode::Off) {
+				m_dcc_alias_exact.reuses++;
+				m_dcc_alias_exact_reused =
+				    DccAliasExact::CertifyReuse(true, alias_exact || watch_reused, keep_keys);
+			}
 			return Event::DccGpuReuses;
 		}
 	}
-	if (watch_reused && m_dcc_gpu_wide_verify != 0) {
-		m_buffer_cache.ReadMemory(range.address, range.size, false);
+	if (watch_reused && (m_dcc_gpu_wide_verify != 0 || exact_verify_on)) {
+		{
+			const CpGaps::SiteScope site(cmask ? CpGaps::Site::CmaskReadback
+			                                   : CpGaps::Site::DccReadback);
+			m_buffer_cache.ReadMemory(range.address, range.size, false);
+		}
 		std::vector<uint8_t> bytes(slice_size);
 		uint32_t             wrong = 0;
 		bool                 all   = true;
@@ -6903,10 +6919,18 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		}
 		if (all) {
 			m_dcc_wide_totals.verify_checks.fetch_add(count, std::memory_order_relaxed);
+			if (exact_verify_on) {
+				m_dcc_alias_exact_verify.checks.fetch_add(count, std::memory_order_relaxed);
+				m_dcc_alias_exact_verify.mismatches.fetch_add(wrong, std::memory_order_relaxed);
+			}
 			if (wrong == 0) {
 				if (!cmask) {
 					m_gpu_dcc_reuses += count;
 					Profiler::CountFrameEvent(Event::DccGpuReuses, count);
+				}
+				if (exact_mode != DccAliasExact::Mode::Off) {
+					m_dcc_alias_exact.reuses++;
+					m_dcc_alias_exact_reused = DccAliasExact::CertifyReuse(true, true, keep_keys);
 				}
 				return Event::DccGpuReuses;
 			}
@@ -6927,6 +6951,12 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	if (ImageRangeOverlaps(range, desc.info.data)) {
 		return Event::DccFallbackMetadataAliased;
 	}
+	// nps5 ryS3b: the command processor's GPU waits while recording this inspection (refresh,
+	// buffer acquisition, the helper), without a verify readback's (excluded below).
+	const uint64_t waits_before   = MasterSemaphore::ThreadWaits();
+	const uint64_t wait_ns_before = MasterSemaphore::ThreadWaitNs();
+	uint64_t       verify_waits   = 0;
+	uint64_t       verify_wait_ns = 0;
 	// KYTY_DCC_GPU_REFRESH (textureCache.h): a DCC image that is registered, matches the view and
 	// is fully resident is accepted while waiting for a refresh or not GPU-owned; it is refreshed
 	// right before the inspection, as the CPU fallback's ClearImage refreshes it.
@@ -7026,7 +7056,11 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		{
 			const CpGaps::SiteScope site(cmask ? CpGaps::Site::CmaskReadback
 			                                   : CpGaps::Site::DccReadback);
+			const auto w0 = MasterSemaphore::ThreadWaits();
+			const auto n0 = MasterSemaphore::ThreadWaitNs();
 			m_buffer_cache.ReadMemory(range.address, range.size, false);
+			verify_waits += MasterSemaphore::ThreadWaits() - w0;
+			verify_wait_ns += MasterSemaphore::ThreadWaitNs() - n0;
 		}
 		wide_expected.resize(count);
 		std::vector<uint8_t> bytes(slice_size);
@@ -7123,7 +7157,8 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 			}
 			m_gpu_dcc_inspections.insert_or_assign(
 			    metadata.address, GpuDccInspection {metadata, *revision, decodable});
-			if (DccGpuWide() != 0) {
+			// nps5 ryS3b: an inspection the exact rule accepted is watched too (its memo).
+			if (DccAliasExact::WatchInspection(DccGpuWide(), alias_exact)) {
 				m_buffer_cache.WatchMetadata(metadata.address, metadata.size);
 			}
 		} else {
@@ -7142,6 +7177,13 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	                   range.address, range.size, desc.info.data.address,
 	                   static_cast<uint32_t>(view.format), static_cast<uint32_t>(desc.type), first,
 	                   count, m_scheduler.CurrentTick());
+	if (alias_exact) {
+		m_dcc_alias_exact.inspections++;
+		m_dcc_alias_exact.inspection_waits +=
+		    MasterSemaphore::ThreadWaits() - waits_before - verify_waits;
+		m_dcc_alias_exact.inspection_wait_ns +=
+		    MasterSemaphore::ThreadWaitNs() - wait_ns_before - verify_wait_ns;
+	}
 	return Event::DccGpuRecords;
 }
 
@@ -7662,7 +7704,29 @@ void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
 				     " reused=%" PRIu64 " CPU_fallback=%" PRIu64 "\n",
 				     m_gpu_dcc_attempts, m_gpu_dcc_records, m_gpu_dcc_reuses, m_gpu_dcc_fallbacks);
 			}
-			if (native) return;
+			if (native) {
+				// nps5 ryS3b (KYTY_DCC_ALIAS_EXACT): a reused retained inspection is a provable
+				// no-op; its certificate lets the same lookup skip the decision while the slice
+				// stays watched-unwritten and owned by no image (MetadataStateHolds,
+				// MetadataOwnersHold).
+				if (noop != nullptr && outcome == Profiler::FrameEvent::DccGpuReuses &&
+				    m_dcc_alias_exact_reused && layers == 1) {
+					MetadataNoop decided;
+					bool         pages = false;
+					{
+						std::scoped_lock lock {m_lock};
+						pages = CaptureMetadataPages(range, decided);
+					}
+					if (pages) {
+						decided.alias_cert  = true;
+						decided.alias_range = range;
+						decided.provable    = true;
+						*noop               = decided;
+						m_dcc_alias_exact.certificates++;
+					}
+				}
+				return;
+			}
 		}
 		KYTY_PROFILER_DETAIL_BLOCK("DCC::Readback");
 		if (Profiler::DetailedEnabled() && tracy::ProfilerAvailable() && TracyIsConnected) {
@@ -9084,6 +9148,12 @@ bool TextureCache::MetadataPagesHold(const MetadataNoop& noop) const {
 }
 
 bool TextureCache::MetadataStateHolds(const MetadataNoop& noop) {
+	// nps5 ryS3b: an alias certificate holds while the switch is on and the slice is unwritten.
+	if (noop.alias_cert &&
+	    (static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get()) == DccAliasExact::Mode::Off ||
+	     !m_buffer_cache.MetadataUnwritten(noop.alias_range.address, noop.alias_range.size))) {
+		return false;
+	}
 	if (noop.fill_generation != 0 &&
 	    m_buffer_cache.KnownFillGeneration() != noop.fill_generation) {
 		return false;
@@ -9097,6 +9167,20 @@ bool TextureCache::MetadataStateHolds(const MetadataNoop& noop) {
 	if (noop.guest_key_count != 0 && !GuestKeysHold(noop)) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::CpCommitDccGuestRejects);
 		return false;
+	}
+	return true;
+}
+
+bool TextureCache::MetadataOwnersHold(const MetadataNoop& noop) const {
+	if (!noop.alias_cert) {
+		return true;
+	}
+	for (const auto other:
+	     FindImagesInRegion(noop.alias_range.address, noop.alias_range.size, false)) {
+		const auto* image = m_slot_images.try_get(other);
+		if (image != nullptr && image->OwnsBytesIn(noop.alias_range.address, noop.alias_range.size)) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -9135,6 +9219,11 @@ bool TextureCache::RepeatGpuRangesLost(const RepeatLookup& record) {
 		if (noop->guest_key_count != 0 && !GuestKeysHold(*noop)) {
 			return true;
 		}
+		// nps5 ryS3b: an alias certificate's slice written since.
+		if (noop->alias_cert &&
+		    !m_buffer_cache.MetadataUnwritten(noop->alias_range.address, noop->alias_range.size)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -9158,11 +9247,15 @@ bool TextureCache::TryRepeatLookup(const ImageDesc& desc, bool exact_format,
 	    record.requested_first < image->resident_first ||
 	    (record.has_partner && !SyncAliasReturnsAtOnce(*image)) ||
 	    !image->block_subwrites.empty() || !MetadataPagesHold(record.dcc) ||
-	    !MetadataPagesHold(record.cmask)) {
+	    !MetadataPagesHold(record.cmask) || !MetadataOwnersHold(record.dcc) ||
+	    !MetadataOwnersHold(record.cmask)) {
 		return false;
 	}
 	if (!apply) {
 		return true;
+	}
+	if (record.dcc.alias_cert || record.cmask.alias_cert) {
+		m_dcc_alias_exact.repeat_skips++; // nps5 ryS3b
 	}
 	// FindImage's access bookkeeping, and MaterializeDccClear's for a DCC description (it assigns
 	// the metadata and drops any other interpretation of those bytes before deciding anything).

@@ -133,6 +133,12 @@ public:
 		uint32_t                               guest_key_count = 0;
 		std::array<uint64_t, MaxGuestKeys>     guest_key_addresses {};
 		std::array<uint8_t, MaxGuestKeys>      guest_key_codes {};
+		// nps5 ryS3b (KYTY_DCC_ALIAS_EXACT, cache/dccAliasExact.h): a retained native inspection of
+		// `alias_range` was reused (a provable no-op). The same decision holds while the switch is
+		// on, the range stays watched and unwritten (BufferCache::MetadataUnwritten) and no image
+		// owns any of its bytes (MetadataOwnersHold, under the texture-cache lock).
+		bool       alias_cert = false;
+		GuestRange alias_range {};
 	};
 	// KYTY_DRAW_SEQUENCE_FAST: what a FindImage of a description returned, and why the same
 	// lookup would return it again with nothing to do but its access bookkeeping (see
@@ -805,6 +811,8 @@ private:
 	[[nodiscard]] bool MetadataPagesHold(const MetadataNoop& noop) const;
 	// Without m_lock: the recorded fills and GPU-dirty states are still as recorded.
 	[[nodiscard]] bool MetadataStateHolds(const MetadataNoop& noop);
+	// nps5 ryS3b: an alias certificate's ownership part (m_lock held); true without one.
+	[[nodiscard]] bool MetadataOwnersHold(const MetadataNoop& noop) const;
 	// KYTY_CP_COMMIT=dccguest: the guest-key certificate of `noop` still holds.
 	[[nodiscard]] bool GuestKeysHold(const MetadataNoop& noop);
 	// m_surface_metas.erase(address) (caller holds m_lock); KYTY_CP_COMMIT=metaerase skips it
@@ -1374,6 +1382,9 @@ private:
 	};
 	DccAliasExactVerify m_dcc_alias_exact_verify;
 	int64_t             m_dcc_alias_exact_report_ns = 0;
+	// The last TryMaterializeGpuMetadataClear reused a retained inspection the exact rule accepted
+	// (GPU thread; MaterializeDccClear turns it into a repeat-lookup certificate).
+	bool                m_dcc_alias_exact_reused = false;
 	uint64_t            m_dcc_alias_exact_flips     = 0; // guest flips at the last report
 	void                DccAliasExactNoteReadback(uint64_t ns);
 	void                DccAliasExactReport();

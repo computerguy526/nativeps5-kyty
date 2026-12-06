@@ -195,10 +195,34 @@ void MasterSemaphore::Refresh() {
 	}
 }
 
+namespace {
+// nps5 ryS3: MasterSemaphore::ThreadWaits / ThreadWaitNs.
+thread_local uint64_t t_waits   = 0;
+thread_local uint64_t t_wait_ns = 0;
+struct ThreadWaitNote {
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	~ThreadWaitNote() {
+		t_waits++;
+		t_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                       std::chrono::steady_clock::now() - start)
+		                                       .count());
+	}
+};
+} // namespace
+
+uint64_t MasterSemaphore::ThreadWaits() noexcept {
+	return t_waits;
+}
+
+uint64_t MasterSemaphore::ThreadWaitNs() noexcept {
+	return t_wait_ns;
+}
+
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
 	}
+	const ThreadWaitNote wait_note; // nps5 ryS3
 	// KYTY_CP_GAP_STATS (GPU thread only): readback drains, occlusion publication, the rest.
 	const auto      reason = Profiler::CurrentGpuWaitReason();
 	const auto      gap_cat = [reason] {

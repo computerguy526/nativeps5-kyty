@@ -126,6 +126,12 @@ void TestCountersAndLine() {
 	c.gpu_modified_non_owners = 6;
 	c.fallback_readbacks      = 10;
 	c.fallback_readback_ns    = 20'000'000; // 20 ms over 2 frames
+	c.inspections             = 12;
+	c.reuses                  = 14;
+	c.certificates            = 12;
+	c.repeat_skips            = 4000;
+	c.inspection_waits        = 2;
+	c.inspection_wait_ns      = 3'000'000;
 	const auto line           = Dae::FormatLine(Dae::Mode::Verify, 10.0, 2, c, 7, 0);
 	Check(line.rfind("DccAliasExact 10s: mode verify | frames 2 |", 0) == 0, "line head");
 	Check(line.find("aliased decisions 2.00/f: accepted 1.00/f, refused target 0.50/f owner "
@@ -133,6 +139,9 @@ void TestCountersAndLine() {
 	      "line decisions");
 	Check(line.find("CPU fallback readbacks 5.00/f 10.000 ms/f") != std::string::npos,
 	      "line readbacks per frame");
+	Check(line.find("inspections 6.00/f, memo: reuses 7.00/f certificates 6.00/f repeat skips "
+	                "2000.00/f | waits in inspections 1.00/f 1.500 ms/f |") != std::string::npos,
+	      "line memo and wait fields");
 	Check(line.find("verify checks 7 mismatches 0\n") != std::string::npos, "line verify tail");
 	const auto zero = Dae::FormatLine(Dae::Mode::Off, 10.0, 0, Dae::Counters {}, 0, 0);
 	Check(zero.find("mode 0 | frames 0") != std::string::npos &&
@@ -337,6 +346,135 @@ Outcome Run(Rule rule, uint32_t seeds) {
 	return out;
 }
 
+void TestMemoPredicates() {
+	using Dae::Mode;
+	Check(!Dae::ReuseByWatch(0, Mode::Off), "off and no WIDE: no watch reuse (old path)");
+	Check(Dae::ReuseByWatch(0, Mode::On) && Dae::ReuseByWatch(0, Mode::Verify),
+	      "exact on / verify: watch reuse");
+	Check(Dae::ReuseByWatch(3, Mode::Off), "KYTY_DCC_GPU_WIDE keeps its own watch reuse");
+	Check(!Dae::WatchInspection(0, false), "inspection not accepted by the rule: not watched");
+	Check(Dae::WatchInspection(0, true), "exact-accepted inspection: watched");
+	Check(Dae::WatchInspection(1, false), "WIDE inspections stay watched");
+	Check(Dae::CertifyReuse(true, true, false), "exact reuse: certificate");
+	Check(!Dae::CertifyReuse(false, true, false), "no reuse: no certificate");
+	Check(!Dae::CertifyReuse(true, false, false), "reuse outside the rule: no certificate");
+	Check(!Dae::CertifyReuse(true, true, true), "kept keys (video-out): no certificate");
+}
+
+// The lookup flow of one aliased DCC target (MaterializeDccClear -> TryMaterializeGpuMetadataClear
+// and TryRepeatLookup) over the metadata state the caches keep, composed from the predicates the
+// texture cache uses. `watch_after = false` is the first build (ryS3a): no memo after an inspection.
+struct LookupModel {
+	Dae::Mode mode        = Dae::Mode::On;
+	bool      watch_after = true;
+	// cache state
+	bool gpu_written   = false; // buffer tracker: the metadata is GPU-modified
+	bool watched       = false; // BufferCache metadata watch present ...
+	bool watch_written = false; // ... and written since
+	bool retained      = false; // m_gpu_dcc_inspections entry
+	bool alias_cert    = false; // repeat-lookup record: alias certificate
+	bool guest_cert    = false; // repeat-lookup record: CPU-owned key certificate (dccguest)
+	// counts
+	uint32_t inspections = 0, reuses = 0, skips = 0, readbacks = 0, cpu_decisions = 0;
+
+	// The guest's compute pass writes the keys (every frame).
+	void KeysWritten() {
+		gpu_written   = true;
+		watch_written = true;
+		guest_cert    = false;
+	}
+	void Lookup() {
+		const bool unwritten = watched && !watch_written;
+		if (alias_cert && mode != Dae::Mode::Off && unwritten) {
+			skips++; // TryRepeatLookup: MetadataStateHolds + MetadataOwnersHold
+			return;
+		}
+		if (guest_cert && !gpu_written) {
+			skips++;
+			return;
+		}
+		alias_cert = false;
+		if (!gpu_written) {
+			cpu_decisions++; // guest-owned keys: decided from the backing, certificate
+			guest_cert = true;
+			return;
+		}
+		Dae::Alias non_owner;
+		non_owner.gpu_modified = true;
+		const bool accepted =
+		    mode != Dae::Mode::Off && Dae::Decide(std::span(&non_owner, 1)) == Dae::Verdict::Accept;
+		if (!accepted) {
+			readbacks++; // CPU fallback: consumed into guest memory, CPU-owned afterwards
+			gpu_written = false;
+			return;
+		}
+		if (retained && Dae::ReuseByWatch(0, mode) && unwritten) {
+			reuses++;
+			alias_cert = Dae::CertifyReuse(true, true, false);
+			return;
+		}
+		inspections++;
+		retained    = true;
+		gpu_written = true; // the consumption is a GPU write of the canonical buffer
+		if (watch_after && Dae::WatchInspection(0, true)) {
+			watched       = true; // set after the inspection's own write
+			watch_written = false;
+		}
+	}
+};
+
+void TestMemo() {
+	{
+		LookupModel m;
+		m.KeysWritten();
+		for (int i = 0; i < 2000; i++) m.Lookup();
+		Check(m.inspections == 1, "2,000 decisions on unchanged keys cost one inspection");
+		Check(m.reuses == 1 && m.skips == 1998, "then one reuse (certificate), then skips");
+		Check(m.readbacks == 0, "and no CPU readback");
+	}
+	{
+		LookupModel m;
+		for (int frame = 0; frame < 10; frame++) {
+			m.KeysWritten();
+			for (int i = 0; i < 2000; i++) m.Lookup();
+		}
+		Check(m.inspections == 10, "one inspection per write (per frame)");
+	}
+	{
+		LookupModel old;
+		old.mode = Dae::Mode::Off;
+		for (int frame = 0; frame < 10; frame++) {
+			old.KeysWritten();
+			for (int i = 0; i < 2000; i++) old.Lookup();
+		}
+		Check(old.readbacks == 10 && old.inspections == 0,
+		      "old path: one CPU readback per write; the memo matches it 1:1");
+	}
+	{
+		LookupModel first;
+		first.watch_after = false; // ryS3a
+		first.KeysWritten();
+		for (int i = 0; i < 2000; i++) first.Lookup();
+		Check(first.inspections == 2000, "mutation 'no watch after an inspection' (ryS3a) is caught");
+	}
+	{
+		LookupModel m;
+		m.KeysWritten();
+		for (int i = 0; i < 10; i++) m.Lookup();
+		m.mode = Dae::Mode::Off; // live switch off with a certificate held
+		m.Lookup();
+		Check(m.readbacks == 1, "switch off: the certificate lapses, the old path decides");
+	}
+	{
+		LookupModel m;
+		m.KeysWritten();
+		for (int i = 0; i < 10; i++) m.Lookup();
+		m.KeysWritten(); // written again mid-frame
+		for (int i = 0; i < 10; i++) m.Lookup();
+		Check(m.inspections == 2, "a write ends the memo: one more inspection");
+	}
+}
+
 void TestModel() {
 	constexpr uint32_t seeds = 4000;
 	const auto         exact = Run(Rule::Exact, seeds);
@@ -431,6 +569,8 @@ int main() {
 	TestDecideTable();
 	TestSliceClears();
 	TestCountersAndLine();
+	TestMemoPredicates();
+	TestMemo();
 	TestModel();
 	TestComputeWriteDisowns();
 	TestSiteLedger();
