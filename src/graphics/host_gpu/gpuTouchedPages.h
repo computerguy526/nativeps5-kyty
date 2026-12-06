@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 // P3b (KYTY_CP_SEQ=1, Profiling/analysis/P3-SEQUENCER.md §2.5 (c)): a sticky page bitmap of the
 // guest address space, one bit per 4 KiB page, set for every page a GPU-side transition ever
@@ -213,6 +214,53 @@ inline PagesT<10> g_fine_pages;
 	return enabled;
 }
 inline PagesT<10> g_indirect_args_pages;
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: // the 64-byte blocks of the records the log watches (registered by logged consumers), for the
+// producer probe and the buffer cache's upload/join/download notes. Lock-free reads.
+class ProbeRanges {
+public:
+	static constexpr uint32_t Capacity = 32;
+	static constexpr uint64_t Block    = 64;
+
+	// Registers the block of `address` (false: already known or full).
+	bool Add(uint64_t address) noexcept {
+		const auto block = address & ~(Block - 1u);
+		std::scoped_lock lock(m_mutex);
+		const auto       count = m_count.load(std::memory_order_relaxed);
+		for (uint32_t i = 0; i < count; i++) {
+			if (m_blocks[i].load(std::memory_order_relaxed) == block) {
+				return false;
+			}
+		}
+		if (count >= Capacity) {
+			return false;
+		}
+		m_blocks[count].store(block, std::memory_order_relaxed);
+		m_count.store(count + 1u, std::memory_order_release);
+		return true;
+	}
+	[[nodiscard]] bool Active() const noexcept {
+		return m_count.load(std::memory_order_relaxed) != 0;
+	}
+	// The first registered block overlapping [lo, hi) (0: none).
+	[[nodiscard]] uint64_t Find(uint64_t lo, uint64_t hi) const noexcept {
+		const auto count = m_count.load(std::memory_order_acquire);
+		for (uint32_t i = 0; i < count; i++) {
+			const auto block = m_blocks[i].load(std::memory_order_relaxed);
+			if (block < hi && lo < block + Block) {
+				return block;
+			}
+		}
+		return 0;
+	}
+
+private:
+	std::mutex                                 m_mutex;
+	std::array<std::atomic<uint64_t>, Capacity> m_blocks {};
+	std::atomic<uint32_t>                      m_count {0};
+};
+
+inline ProbeRanges g_probe_ranges;
+
 // Coherence::Log::Append: the sources whose transitions can make a range unclean.
 // `source`: the DiagSource of an unclean source, or DiagSource::Count for the others.
 inline void NoteTransition(uint64_t begin, uint64_t end, DiagSource source) noexcept {

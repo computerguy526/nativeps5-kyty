@@ -5176,6 +5176,26 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
+	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: a join moving a watched record block.
+	if (GpuTouched::g_probe_ranges.Active()) [[unlikely]] {
+		if (const auto block = GpuTouched::g_probe_ranges.Find(
+		        overlap.CpuAddress(), overlap.CpuAddress() + overlap.Size());
+		    block != 0) {
+			std::fprintf(stderr,
+			             "[ryjoin] tick %llu block 0x%010llx: buf 0x%llx (guest 0x%010llx+0x%llx) "
+			             "-> buf 0x%llx (guest 0x%010llx+0x%llx)\n",
+			             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
+			             static_cast<unsigned long long>(block),
+			             static_cast<unsigned long long>(
+			                 std::bit_cast<uint64_t>(static_cast<VkBuffer>(overlap.Handle()))),
+			             static_cast<unsigned long long>(overlap.CpuAddress()),
+			             static_cast<unsigned long long>(overlap.Size()),
+			             static_cast<unsigned long long>(
+			                 std::bit_cast<uint64_t>(static_cast<VkBuffer>(new_buffer.Handle()))),
+			             static_cast<unsigned long long>(new_buffer.CpuAddress()),
+			             static_cast<unsigned long long>(new_buffer.Size()));
+		}
+	}
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
@@ -5764,6 +5784,39 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
                                      std::vector<UploadHostCopy>* deferred) {
 	if (copies.empty()) {
 		return nullptr;
+	}
+	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: CPU -> GPU uploads over a watched record block.
+	if (GpuTouched::g_probe_ranges.Active()) [[unlikely]] {
+		static std::atomic<uint64_t> lines {0};
+		for (size_t index = 0; index < copies.size(); index++) {
+			const auto& copy  = copies[index];
+			const auto  lo    = buffer.CpuAddress() + copy.dstOffset;
+			const auto  block = GpuTouched::g_probe_ranges.Find(lo, lo + copy.size);
+			if (block == 0) {
+				continue;
+			}
+			const auto n = lines.fetch_add(1, std::memory_order_relaxed);
+			if (n < 400 || (n % 512u) == 0) {
+				uint32_t words[16] {};
+				(void)LibKernel::Memory::TryReadBacking(block, words, sizeof(words));
+				std::fprintf(stderr,
+				             "[ryup] #%llu tick %llu upload guest 0x%010llx+0x%llx (%s) over block "
+				             "0x%010llx -> buf 0x%llx+0x%llx; backing block %u,%u,%u,%u %u,%u,%u,%u "
+				             "%u,%u,%u,%u %u,%u,%u,%u\n",
+				             static_cast<unsigned long long>(n),
+				             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
+				             static_cast<unsigned long long>(lo),
+				             static_cast<unsigned long long>(copy.size),
+				             index < guest_copies ? "guest" : "hot-snapshot",
+				             static_cast<unsigned long long>(block),
+				             static_cast<unsigned long long>(
+				                 std::bit_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle()))),
+				             static_cast<unsigned long long>(copy.dstOffset), words[0], words[1],
+				             words[2], words[3], words[4], words[5], words[6], words[7], words[8],
+				             words[9], words[10], words[11], words[12], words[13], words[14],
+				             words[15]);
+			}
+		}
 	}
 	// The first guest_copies read guest memory at their destination; the rest read host_data
 	// at (srcOffset - host_base).

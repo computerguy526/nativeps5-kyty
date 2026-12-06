@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -112,6 +113,10 @@ struct Writer {
 	uint64_t ordinal = 0; // dispatch ordinal (WriterLog::Next)
 	uint32_t frame   = 0;
 	bool     atomic  = false;
+	uint64_t host        = 0; // host VkBuffer of the binding (0: unknown)
+	uint64_t host_offset = 0; // its descriptor offset
+	uint64_t tick        = 0; // scheduler tick (host recording) of the dispatch
+	bool     async       = false;
 };
 
 class WriterLog {
@@ -210,6 +215,11 @@ struct LineInfo {
 	bool        gpu_touched = false; // sticky marks
 	uint64_t    ordinal     = 0;     // WriterLog ordinal at the dispatch
 	std::span<const Writer> writers;
+	uint64_t    host        = 0; // host VkBuffer + offset the dispatch reads the record from
+	uint64_t    host_offset = 0;
+	uint64_t    tick        = 0; // scheduler tick of the consumer's recording
+	uint64_t    gpu_tick    = 0; // newest completed tick when it was recorded
+	bool        async       = false;
 };
 
 [[nodiscard]] inline std::string FormatLine(const LineInfo& info) {
@@ -222,17 +232,40 @@ struct LineInfo {
 	              info.dirty ? " gpu-dirty" : "", info.clean ? " clean" : " owned",
 	              info.gpu_touched ? " touched" : "");
 	std::string line(text);
+	std::snprintf(text, sizeof(text), " host 0x%" PRIx64 "+0x%" PRIx64 " tick %" PRIu64 " done %" PRIu64 " q%d",
+	              info.host, info.host_offset, info.tick, info.gpu_tick, info.async ? 1 : 0);
+	line += text;
 	if (info.writers.empty()) {
 		line += " writers none";
 	}
 	for (const auto& w: info.writers) {
 		std::snprintf(text, sizeof(text), " w[%s0x%016" PRIx64 " 0x%010" PRIx64 "+0x%" PRIx64
-		                                  " f%u -%" PRIu64 "]",
+		                                  " f%u -%" PRIu64 " host 0x%" PRIx64 "+0x%" PRIx64
+		                                  " tick %" PRIu64 " q%d%s]",
 		              w.atomic ? "atomic " : "", w.hash, w.lo, w.hi - w.lo, w.frame,
-		              info.ordinal >= w.ordinal ? info.ordinal - w.ordinal : 0);
+		              info.ordinal >= w.ordinal ? info.ordinal - w.ordinal : 0, w.host,
+		              w.host_offset, w.tick, w.async ? 1 : 0,
+		              w.host == 0 || info.host == 0 ? ""
+		              : w.host != info.host           ? " ALIAS"
+		              : w.host_offset + (info.args - w.lo) != info.host_offset ? " OFFDIFF"
+		                                                                       : "");
 		line += text;
 	}
 	return line;
+}
+
+// The watched record blocks (gpuTouchedPages.h, so the coherence log can note their transitions).
+using GpuTouched::ProbeRanges;
+inline ProbeRanges& g_probe_ranges = GpuTouched::g_probe_ranges;
+
+[[nodiscard]] inline std::string FormatWords(const uint32_t* words, uint32_t count) {
+	std::string text;
+	char        part[16];
+	for (uint32_t i = 0; i < count; i++) {
+		std::snprintf(part, sizeof(part), i == 0 ? "%u" : ",%u", words[i]);
+		text += part;
+	}
+	return text;
 }
 
 [[nodiscard]] inline std::string FormatGpu(const uint32_t* slot_words) {

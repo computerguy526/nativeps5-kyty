@@ -404,8 +404,11 @@ static IndirectGpuArgs::Source IndirectArgsSource(RenderContext& context, uint64
 // bindings (guest ranges), so a logged indirect dispatch names the GPU writers of its record.
 static std::mutex                   g_gpu_args_writers_mutex;
 static IndirectGpuArgs::WriterLog   g_gpu_args_writers;
+static uint64_t HostBits(vk::Buffer handle) {
+	return std::bit_cast<uint64_t>(static_cast<VkBuffer>(handle));
+}
 static void NoteGpuArgsWriters(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
-                               uint32_t frame) {
+                               uint32_t frame, uint64_t tick, bool async) {
 	if (!IndirectGpuArgs::LogRequest().Active() || stage.program == nullptr) {
 		return;
 	}
@@ -419,8 +422,16 @@ static void NoteGpuArgsWriters(const ShaderStageRuntime& stage, const PreparedBi
 		if (!(resource.written || resource.atomic) || source.address == 0 || source.size == 0) {
 			continue;
 		}
-		g_gpu_args_writers.Note({stage.program->shader_hash, source.address,
-		                         source.address + source.size, ordinal, frame, resource.atomic});
+		IndirectGpuArgs::Writer writer {stage.program->shader_hash, source.address,
+		                                source.address + source.size, ordinal, frame,
+		                                resource.atomic};
+		if (i < bindings.buffers.size()) {
+			writer.host        = HostBits(bindings.buffers[i].buffer);
+			writer.host_offset = bindings.buffers[i].offset;
+		}
+		writer.tick  = tick;
+		writer.async = async;
+		g_gpu_args_writers.Note(writer);
 	}
 }
 
@@ -1494,6 +1505,103 @@ void Dispatch(RenderContext& context, CommandBuffer& command,
 	}
 }
 } // namespace LiveProbe
+
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG producer probe: after a direct dispatch whose written
+// or atomic binding covers a watched record block (indirectGpuArgs.h), the 64-byte block as the
+// GPU holds it in the buffer the cache maps it to now (copied right after the dispatch, full
+// barriers, printed at completion), with the binding's own host buffer for comparison. Rate as
+// the [ryind] lines (per shader and block).
+namespace RyProbe {
+constexpr uint32_t                     Slots = 256;
+constexpr uint32_t                     Bytes = 64;
+std::mutex                             g_mutex;
+std::unique_ptr<Buffer>                g_download;
+uint64_t                               g_next = 0;
+std::unordered_map<uint64_t, uint64_t> g_counts;
+void After(RenderContext& context, CommandBuffer& command, const ShaderStageRuntime& stage,
+           const PreparedBindings& bindings, bool async) {
+	auto& probes = IndirectGpuArgs::g_probe_ranges;
+	if (!probes.Active() || stage.program == nullptr) {
+		return;
+	}
+	const auto& info  = stage.program->info;
+	const auto  count = std::min(info.buffers.size(), bindings.buffer_sources.size());
+	const auto  written = [&](size_t i) {
+		const auto& source = bindings.buffer_sources[i];
+		return (info.buffers[i].written || info.buffers[i].atomic) && source.address != 0 &&
+		       source.size != 0;
+	};
+	uint64_t block = 0;
+	for (size_t i = 0; i < count && block == 0; i++) {
+		if (written(i)) {
+			const auto& source = bindings.buffer_sources[i];
+			block              = probes.Find(source.address, source.address + source.size);
+		}
+	}
+	if (block == 0) {
+		return;
+	}
+	std::scoped_lock lock(g_mutex);
+	const auto       n = g_counts[stage.program->shader_hash ^ block]++;
+	if (!IndirectGpuArgs::LogRequest().ShouldPrint(n)) {
+		return;
+	}
+	if (g_download == nullptr) {
+		g_download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
+		                                      MemoryUsage::Download, 0, AllFlags,
+		                                      uint64_t {Slots} * Bytes);
+	}
+	auto&      cache = context.GetBufferCache();
+	const auto head  = fmt::format(
+        "[ryprobe] after CS 0x{:016x} #{} frame {} tick {} done {} q{} block 0x{:010x}",
+        stage.program->shader_hash, n, context.GetGpu().GetFrameNum(),
+        context.GetCommandScheduler().CurrentTick(),
+        context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick(), async ? 1 : 0, block);
+	// Every written binding of the dispatch (up to 6): the one over the block from the block on,
+	// the others from their start (a classifier's lists next to its counters).
+	uint32_t taken = 0;
+	for (size_t i = 0; i < count && taken < 6; i++) {
+		if (!written(i)) {
+			continue;
+		}
+		const auto& source = bindings.buffer_sources[i];
+		const bool  over   = block >= source.address && block < source.address + source.size;
+		const auto  at     = over ? block : source.address;
+		const auto  bytes  = std::min<uint64_t>(Bytes, source.address + source.size - at) & ~3ull;
+		const auto bind_host = i < bindings.buffers.size()
+		                           ? std::bit_cast<uint64_t>(
+		                                 static_cast<VkBuffer>(bindings.buffers[i].buffer))
+		                           : uint64_t {0};
+		const auto bind_off = i < bindings.buffers.size() ? bindings.buffers[i].offset : 0;
+		auto       text     = fmt::format(
+            "{} b{}{} guest 0x{:010x}+0x{:x} bind host 0x{:x}+0x{:x}", head, i,
+            info.buffers[i].atomic ? " atomic" : "", source.address, source.size, bind_host,
+            bind_off);
+		const auto [peek, peek_off] = cache.DebugPeekBuffer(at, bytes);
+		if (peek == nullptr || bytes == 0 || peek_off + bytes > peek->Size()) {
+			std::fprintf(stderr, "%s; cache: none\n", text.c_str());
+			continue;
+		}
+		const auto cache_host = std::bit_cast<uint64_t>(static_cast<VkBuffer>(peek->Handle()));
+		text += fmt::format("; cache host 0x{:x}+0x{:x}{} at 0x{:010x}", cache_host, peek_off,
+		                    cache_host != bind_host ? " ALIAS" : "", at);
+		const auto slot = g_next++ % Slots;
+		g_download->CopyFrom(command, *peek, peek_off, slot * Bytes, bytes);
+		taken++;
+		context.GetCommandScheduler().DeferPriorityOperation(
+		    [slot, bytes, text = std::move(text)] {
+			    // No lock: the op may run on this thread while After() holds g_mutex; the
+			    // download buffer is created once and never replaced.
+			    uint32_t words[Bytes / 4] {};
+			    g_download->Invalidate(slot * Bytes, Bytes);
+			    std::memcpy(words, g_download->Mapped().data() + slot * Bytes, bytes);
+			    std::fprintf(stderr, "%s; gpu %s\n", text.c_str(),
+			                 IndirectGpuArgs::FormatWords(words, static_cast<uint32_t>(bytes / 4))
+			                     .c_str());
+		    });
+	}
+}
+} // namespace RyProbe
 
 static void PrintDispatchOverlap(bool enabled) {
 	const auto now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3364,7 +3472,8 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	NoteGpuArgsWriters(input_info.stage, bindings,
-	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()));
+	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()),
+	                   m_context.GetCommandScheduler().CurrentTick(), async_compute);
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	                          HasShaderBufferWrites(input_info.stage) || program.info.bda_writes;
 	has_storage_writes =
@@ -3730,6 +3839,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	buffer.NoteGuestDispatch(no_overlap);
+	RyProbe::After(m_context, buffer, input_info.stage, bindings, async_compute);
 	if (copy_verify_kernel) [[unlikely]] {
 		// rtimage KYTY_COMPUTE_IMAGE_COPY=verify-kernel: the guest shader ran; the destination
 		// range must now hold the source range's bytes.
@@ -4248,7 +4358,8 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	}
 	RebindBuffers(bindings);
 	NoteGpuArgsWriters(input_info.stage, bindings,
-	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()));
+	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()),
+	                   m_context.GetCommandScheduler().CurrentTick(), async_compute);
 	// KYTY_REBIND_AFTER_JOIN: the bindings' lookups joined the argument buffer (or one another's).
 	if (RebindAfterJoinEnabled()) {
 		auto& cache = m_context.GetBufferCache();
@@ -4316,6 +4427,15 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 					found        = g_gpu_args_writers.Find(args_addr, sizeof(backing), writers);
 				}
 				info.writers = std::span<const IndirectGpuArgs::Writer>(writers.data(), found);
+				info.host        = HostBits(args_buffer->Handle());
+				info.host_offset = args_offset;
+				info.tick        = m_context.GetCommandScheduler().CurrentTick();
+				info.gpu_tick    = m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
+				info.async       = async_compute;
+				if (IndirectGpuArgs::g_probe_ranges.Add(args_addr)) {
+					std::fprintf(stderr, "[ryprobe] watching record block 0x%010" PRIx64 "\n",
+					             args_addr & ~uint64_t {63});
+				}
 				m_dispatch_guard->Trace(guard_slot, IndirectGpuArgs::FormatLine(info));
 			}
 		}

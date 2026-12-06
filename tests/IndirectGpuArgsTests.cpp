@@ -285,12 +285,55 @@ void WriterLogChecks() {
 	const auto line  = IndirectGpuArgs::FormatLine(info);
 	CHECK(line.find("[ryind] CS 0x3333000000000117") == 0);
 	CHECK(line.find("backing 2x2x0 clean touched") != std::string::npos);
-	CHECK(line.find("w[atomic 0x2222000000000c1a 0x5000a1f700+0x40 f775 -2]") != std::string::npos);
+	CHECK(line.find("w[atomic 0x2222000000000c1a 0x5000a1f700+0x40 f775 -2 host 0x0+0x0 tick 0 q0]") != std::string::npos);
 	CHECK(line.find("w[0x1111000000000a11") != std::string::npos);
 	const uint32_t slot[8] = {2, 2, 1200, 0, 2, 2, 1200, 0};
 	CHECK(IndirectGpuArgs::FormatGpu(slot) == " gpu 2x2x1200");
 	info.writers = {};
 	CHECK(IndirectGpuArgs::FormatLine(info).find("writers none") != std::string::npos);
+
+	// Host identity: the consumer reads host buffer 0xb0 at 0x700; a writer bound to the same
+	// buffer at the block's offset is the same memory, another buffer is an alias.
+	IndirectGpuArgs::Writer same {0x2222000000000c1aull, kBase, kBase + 64, 10, 775, true,
+	                              0xb0, 0x700, 41, false};
+	IndirectGpuArgs::Writer alias {0x2222000000000c1aull, kBase, kBase + 64, 10, 775, true,
+	                               0xc0, 0x700, 41, true};
+	IndirectGpuArgs::Writer shifted {0x2222000000000c1aull, kBase, kBase + 64, 10, 775, true,
+	                                 0xb0, 0x740, 41, false};
+	info.host        = 0xb0;
+	info.host_offset = 0x700 + 0x20;
+	info.args        = kBase + 0x20;
+	info.tick        = 42;
+	info.gpu_tick    = 40;
+	info.writers     = std::span<const IndirectGpuArgs::Writer>(&same, 1);
+	auto l2          = IndirectGpuArgs::FormatLine(info);
+	CHECK(l2.find(" host 0xb0+0x720 tick 42 done 40 q0") != std::string::npos);
+	CHECK(l2.find("ALIAS") == std::string::npos && l2.find("OFFDIFF") == std::string::npos);
+	info.writers = std::span<const IndirectGpuArgs::Writer>(&alias, 1);
+	l2           = IndirectGpuArgs::FormatLine(info);
+	CHECK(l2.find("host 0xc0+0x700 tick 41 q1 ALIAS]") != std::string::npos);
+	info.writers = std::span<const IndirectGpuArgs::Writer>(&shifted, 1);
+	CHECK(IndirectGpuArgs::FormatLine(info).find(" OFFDIFF]") != std::string::npos);
+	const uint32_t block[16] = {2, 2, 9, 0, 2, 2, 0, 0, 2, 2, 49, 0, 2, 2, 1113, 0};
+	CHECK(IndirectGpuArgs::FormatWords(block, 16) == "2,2,9,0,2,2,0,0,2,2,49,0,2,2,1113,0");
+}
+
+void ProbeRangeChecks() {
+	GpuTouched::ProbeRanges probes;
+	CHECK(!probes.Active() && probes.Find(0, ~0ull) == 0);
+	CHECK(probes.Add(kBase + 0x30));  // block kBase
+	CHECK(!probes.Add(kBase + 0x10)); // same block
+	CHECK(probes.Active());
+	CHECK(probes.Find(kBase + 0x38, kBase + 0x44) == kBase);
+	CHECK(probes.Find(kBase - 0x100, kBase) == 0);     // ends right before the block
+	CHECK(probes.Find(kBase + 0x40, kBase + 0x80) == 0); // the neighbouring struct
+	CHECK(probes.Find(kBase - 0x1000, kBase + 0x1000) == kBase); // a page-wide upload
+	for (uint64_t i = 1; i < GpuTouched::ProbeRanges::Capacity; i++) {
+		CHECK(probes.Add(0x7000000000ull + i * 0x1000));
+	}
+	CHECK(!probes.Add(0x7100000000ull)); // full
+	CHECK(probes.Find(0x7000000000ull + 5 * 0x1000, 0x7000000000ull + 5 * 0x1000 + 4) ==
+	      0x7000000000ull + 5 * 0x1000);
 }
 
 void LogFilterChecks() {
@@ -316,6 +359,7 @@ int main() {
 	OverlapChainChecks();
 	WriterLogChecks();
 	LogFilterChecks();
+	ProbeRangeChecks();
 	std::printf("indirect_gpu_args_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
