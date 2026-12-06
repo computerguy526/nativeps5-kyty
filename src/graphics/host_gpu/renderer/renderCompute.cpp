@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/image/tilerTrace.h"
+#include "graphics/host_gpu/renderer/indirectGpuArgs.h"
 #include "graphics/host_gpu/renderer/inputProfileDraw.h"
 #include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/host_gpu/renderer/nanProbe.h"
@@ -381,6 +382,46 @@ static bool         IndirectArgsCleanForBackingRead(RenderContext& context, uint
 	}
 	return !buffers.HasPendingBackingPublication(address, size) &&
 	       !context.GetTextureCache().IsRegionGpuModified(address, size);
+}
+
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS=1 (indirectGpuArgs.h, default off): counts that may
+// decide on the CPU (skip-empty, workgroup images). With the switch, a record any GPU-side
+// transition ever touched is never taken from the backing: the dispatch consumes the GPU's count.
+static std::atomic<uint64_t> g_gpu_args_kept {0}, g_gpu_args_breaks {0};
+static IndirectGpuArgs::Source IndirectArgsSource(RenderContext& context, uint64_t address,
+                                                  uint64_t size) {
+	const bool clean = IndirectArgsCleanForBackingRead(context, address, size);
+	const bool gate  = IndirectGpuArgs::Enabled();
+	const bool touched = gate && IndirectGpuArgs::ArgsGpuTouched(address, size);
+	const auto source  = IndirectGpuArgs::ChooseSource(gate, clean, touched);
+	if (gate && clean && source == IndirectGpuArgs::Source::Gpu) {
+		g_gpu_args_kept.fetch_add(1, std::memory_order_relaxed);
+	}
+	return source;
+}
+
+// KYTY_INDIRECT_GPU_ARGS_LOG (indirectGpuArgs.h): every dispatch's written and atomic buffer
+// bindings (guest ranges), so a logged indirect dispatch names the GPU writers of its record.
+static std::mutex                   g_gpu_args_writers_mutex;
+static IndirectGpuArgs::WriterLog   g_gpu_args_writers;
+static void NoteGpuArgsWriters(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
+                               uint32_t frame) {
+	if (!IndirectGpuArgs::LogRequest().Active() || stage.program == nullptr) {
+		return;
+	}
+	const auto&      info = stage.program->info;
+	std::scoped_lock lock(g_gpu_args_writers_mutex);
+	const auto       ordinal = g_gpu_args_writers.Next();
+	const auto       count   = std::min(info.buffers.size(), bindings.buffer_sources.size());
+	for (size_t i = 0; i < count; i++) {
+		const auto& resource = info.buffers[i];
+		const auto& source   = bindings.buffer_sources[i];
+		if (!(resource.written || resource.atomic) || source.address == 0 || source.size == 0) {
+			continue;
+		}
+		g_gpu_args_writers.Note({stage.program->shader_hash, source.address,
+		                         source.address + source.size, ordinal, frame, resource.atomic});
+	}
 }
 
 // KYTY_DISPATCH_TRACE=<hash>[,<hash>...] or all (hexadecimal guest shader hashes, diagnostic): logs
@@ -1480,6 +1521,13 @@ static void PrintDispatchOverlap(bool enabled) {
 	    enabled ? "on" : "off", DispatchOverlapUploadsEnabled() ? ", uploads" : "", direct, pairs,
 	    direct != 0 ? 100.0 * static_cast<double>(pairs) / static_cast<double>(direct) : 0.0, taken,
 	    indirect, empty));
+	if (IndirectGpuArgs::Enabled()) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "IndirectGpuArgs 10s: {} backing decisions refused (GPU-written record), {} overlap "
+		    "hazard breaks\n",
+		    g_gpu_args_kept.exchange(0, std::memory_order_relaxed),
+		    g_gpu_args_breaks.exchange(0, std::memory_order_relaxed)));
+	}
 }
 
 static void CountDispatchOverlap(bool unordered, bool enabled) {
@@ -3315,6 +3363,8 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	buffer.BeginEmission();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	NoteGpuArgsWriters(input_info.stage, bindings,
+	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()));
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	                          HasShaderBufferWrites(input_info.stage) || program.info.bda_writes;
 	has_storage_writes =
@@ -3330,7 +3380,28 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	// its own hazard request. Emulated LDS (one device buffer) and BDA-write settles never overlap.
 	const bool no_overlap      = bindings.shared_memory.buffer != nullptr || program.info.bda_writes;
 	const bool overlap_enabled = DispatchOverlapEnabled();
-	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
+	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS (indirectGpuArgs.h): no overlap with an open chain
+	// this dispatch has a hazard with (a producer of indirect counts: init then atomics, atomics
+	// then a reader), or when either access is not known exactly.
+	static thread_local IndirectGpuArgs::OverlapChain overlap_chain;
+	static thread_local CommandBuffer::DispatchAccess chain_access;
+	const bool chain_gate = overlap_enabled && IndirectGpuArgs::Enabled();
+	if (chain_gate) {
+		CollectDispatchAccess(m_context.GetTextureCache(), input_info.stage, bindings,
+		                      chain_access);
+		if (overlap_chain.MustBreak(&buffer, chain_access.guest,
+		                            chain_access.precise && !no_overlap)) {
+			if (buffer.DispatchOverlapOpen()) {
+				g_gpu_args_breaks.fetch_add(1, std::memory_order_relaxed);
+			}
+			buffer.BreakDispatchOverlap();
+		}
+	}
+	const bool overlap = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
+	if (chain_gate) {
+		overlap_chain.Note(&buffer, overlap, chain_access.guest,
+		                   chain_access.precise && !no_overlap);
+	}
 	dispatch_prep.End();
 	CountDispatchOverlap(overlap, overlap_enabled);
 	// KYTY_GPU_HAZARD (render.h): no barrier against the chain when no range of this dispatch
@@ -3813,9 +3884,10 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	// pending for, read from guest memory, with a zero group count: the dispatch does nothing.
 	if (g_skip_empty_indirect.Get() != 0) {
 		vk::DispatchIndirectCommand args {};
-		if (IndirectArgsCleanForBackingRead(m_context, args_addr, sizeof(args)) &&
-		    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-		    (args.x == 0 || args.y == 0 || args.z == 0)) {
+		const auto source = IndirectArgsSource(m_context, args_addr, sizeof(args));
+		const bool read   = source == IndirectGpuArgs::Source::Backing &&
+		                  LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
+		if (IndirectGpuArgs::SkipEmpty(source, read, args.x, args.y, args.z)) {
 			g_overlap_empty_indirect.fetch_add(1, std::memory_order_relaxed);
 			SkipEmptyLog::NoteSkip(cs_regs.cs_regs.data_addr, args_addr);
 			if (IndirectLogEnabled()) [[unlikely]] {
@@ -3853,10 +3925,14 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		// them from guest memory when no GPU write of them is pending; when one is (or they were
 		// not read), and the program asked for them, synchronize the arguments and retry once.
 		const bool workgroup_images = ShaderRecompiler::GetCodegenOptions().workgroup_images;
-		const auto read_counts      = [&] {
+		// synced: right after SynchronizeGpuBackingForRead (the backing holds the GPU's bytes).
+		const auto read_counts      = [&](bool synced) {
 			vk::DispatchIndirectCommand args {};
-			if (!IndirectArgsCleanForBackingRead(m_context, args_addr, sizeof(args)) ||
-			    !LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+			const bool from_backing =
+			    synced ? IndirectArgsCleanForBackingRead(m_context, args_addr, sizeof(args))
+			           : IndirectArgsSource(m_context, args_addr, sizeof(args)) ==
+			                 IndirectGpuArgs::Source::Backing;
+			if (!from_backing || !LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
 				return false;
 			}
 			input_info.workgroup_counts[0] = args.x;
@@ -3876,7 +3952,7 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		};
 		bool counts_read = false;
 		if (workgroup_images) {
-			counts_read = read_counts();
+			counts_read = read_counts(false);
 			(void)ShaderRecompiler::IR::TakeWorkgroupCountsMissing();
 		}
 		compute_program = m_context.GetPipelineCache().GetComputeProgram(
@@ -3885,7 +3961,7 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		    ShaderRecompiler::IR::TakeWorkgroupCountsMissing() && !counts_read &&
 		    m_context.SynchronizeGpuBackingForRead(args_addr,
 		                                           sizeof(vk::DispatchIndirectCommand)) &&
-		    read_counts()) {
+		    read_counts(true)) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
 				Log::WriteToConsoleAndLog(fmt::format(
@@ -4150,7 +4226,11 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	DispatchGuard::Slot guard_slot {};
 	const bool          guard_checks = DispatchGuard::Enabled();
-	if (guard_checks || thread_counts) {
+	// KYTY_INDIRECT_GPU_ARGS_LOG: the record the GPU consumes, copied through a guard slot (no
+	// limits: the same counts) and printed at completion.
+	const auto& gpu_args_log = IndirectGpuArgs::LogRequest();
+	const bool  trace_args   = gpu_args_log.Active() && gpu_args_log.Wants(program.shader_hash);
+	if (guard_checks || thread_counts || trace_args) {
 		if (m_dispatch_guard == nullptr) {
 			m_dispatch_guard = std::make_unique<DispatchGuard>(m_context);
 		}
@@ -4167,6 +4247,8 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		bindings.shader_data[dword + 2u] = 0u;
 	}
 	RebindBuffers(bindings);
+	NoteGpuArgsWriters(input_info.stage, bindings,
+	                   static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()));
 	// KYTY_REBIND_AFTER_JOIN: the bindings' lookups joined the argument buffer (or one another's).
 	if (RebindAfterJoinEnabled()) {
 		auto& cache = m_context.GetBufferCache();
@@ -4200,6 +4282,43 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		                         program.shader_hash, local_size, guard_checks);
 		dispatch_buffer = guard_slot.buffer;
 		dispatch_offset = guard_slot.offset;
+		if (trace_args) {
+			static std::mutex                             trace_mutex;
+			static std::unordered_map<uint64_t, uint64_t> trace_counts;
+			uint64_t                                      n = 0;
+			{
+				std::scoped_lock trace_lock(trace_mutex);
+				n = trace_counts[program.shader_hash]++;
+			}
+			if (gpu_args_log.ShouldPrint(n)) {
+				IndirectGpuArgs::LineInfo info;
+				info.hash      = program.shader_hash;
+				info.shader_va = cs_regs.cs_regs.data_addr;
+				info.args      = args_addr;
+				info.n         = n;
+				info.frame     = static_cast<uint32_t>(m_context.GetGpu().GetFrameNum());
+				vk::DispatchIndirectCommand backing {};
+				info.backing_ok =
+				    LibKernel::Memory::TryReadBacking(args_addr, &backing, sizeof(backing));
+				info.backing[0] = backing.x;
+				info.backing[1] = backing.y;
+				info.backing[2] = backing.z;
+				info.dirty      = m_context.GetBufferCache().HasGpuDirtyBytes(args_addr,
+				                                                              sizeof(backing));
+				info.clean      = IndirectArgsCleanForBackingRead(m_context, args_addr,
+				                                                  sizeof(backing));
+				info.gpu_touched = IndirectGpuArgs::ArgsGpuTouched(args_addr, sizeof(backing));
+				std::array<IndirectGpuArgs::Writer, 4> writers {};
+				size_t                                 found = 0;
+				{
+					std::scoped_lock writers_lock(g_gpu_args_writers_mutex);
+					info.ordinal = g_gpu_args_writers.Ordinal();
+					found        = g_gpu_args_writers.Find(args_addr, sizeof(backing), writers);
+				}
+				info.writers = std::span<const IndirectGpuArgs::Writer>(writers.data(), found);
+				m_dispatch_guard->Trace(guard_slot, IndirectGpuArgs::FormatLine(info));
+			}
+		}
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});

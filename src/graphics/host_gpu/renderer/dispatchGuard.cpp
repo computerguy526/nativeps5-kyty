@@ -5,6 +5,7 @@
 #include "gpu_mesh_shaders/gpu_dispatch_guard_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/indirectGpuArgs.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
@@ -165,6 +166,18 @@ void DispatchGuard::Record(CommandBuffer& buffer, const Slot& slot, vk::Buffer a
 	if (guard) {
 		scheduler.DeferPriorityOperation([this, slot, shader_hash] { Check(slot, shader_hash); });
 	}
+}
+
+void DispatchGuard::Trace(const Slot& slot, std::string text) {
+	EXIT_IF(m_ring == nullptr || slot.buffer != m_ring->Handle());
+	m_context.GetCommandScheduler().DeferPriorityOperation(
+	    [this, slot, text = std::move(text)] {
+		    m_ring->Invalidate(slot.offset, SlotBytes);
+		    uint32_t words[8] {};
+		    std::memcpy(words, m_ring->Mapped().data() + slot.offset, sizeof(words));
+		    const auto line = text + IndirectGpuArgs::FormatGpu(words) + "\n";
+		    std::fputs(line.c_str(), stderr);
+	    });
 }
 
 void DispatchGuard::Check(const Slot& slot, uint64_t shader_hash) {

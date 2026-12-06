@@ -782,6 +782,12 @@ target_include_directories(blit_prewarm_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(indirect_base_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectBaseTests.cpp")
 target_include_directories(indirect_base_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# ryindirect: KYTY_INDIRECT_GPU_ARGS decisions, overlap hazard chain, writer log (renderer/indirectGpuArgs.h,
+# header only), no GPU.
+add_executable(indirect_gpu_args_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectGpuArgsTests.cpp")
+target_link_libraries(indirect_gpu_args_tests Vulkan::Headers)
+target_include_directories(indirect_gpu_args_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
 # onereg: KYTY_PREDICATION_NO_DRAIN decision (command_processor/predicationDrain.h, header only), no GPU.
 add_executable(predication_drain_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PredicationDrainTests.cpp")
 target_include_directories(predication_drain_tests PRIVATE "${KYTY_SOURCE_DIR}")

@@ -201,6 +201,18 @@ inline PagesT<10> g_fine_pages;
 	return enabled;
 }
 
+// nps5 ryindirect, KYTY_INDIRECT_GPU_ARGS=1 (default off, read once so that no mark is missed;
+// renderer/indirectGpuArgs.h): the same sticky 1 KiB marks, kept independently of KYTY_CP_SEQ, so
+// that an indirect record any GPU-side transition ever touched is never sized or skipped from its
+// backing copy.
+[[nodiscard]] inline bool IndirectArgsMarksEnabled() noexcept {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_INDIRECT_GPU_ARGS");
+		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+inline PagesT<10> g_indirect_args_pages;
 // Coherence::Log::Append: the sources whose transitions can make a range unclean.
 // `source`: the DiagSource of an unclean source, or DiagSource::Count for the others.
 inline void NoteTransition(uint64_t begin, uint64_t end, DiagSource source) noexcept {
@@ -210,6 +222,9 @@ inline void NoteTransition(uint64_t begin, uint64_t end, DiagSource source) noex
 		if (DiagEnabled()) {
 			g_diag_pages[static_cast<size_t>(source)].Mark(begin, end);
 		}
+	}
+	if (source != DiagSource::Count && IndirectArgsMarksEnabled()) {
+		g_indirect_args_pages.Mark(begin, end);
 	}
 }
 

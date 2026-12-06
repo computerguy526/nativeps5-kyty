@@ -410,6 +410,8 @@ public:
 	// Ends the open chain (the command processor executed a packet other than a register write or
 	// a direct dispatch). Recording any command or flushing the batch ends it too.
 	void BreakDispatchOverlap() const noexcept { m_overlap_open = false; }
+	// Whether a chain is open (nps5 ryindirect: counts the hazard breaks of KYTY_INDIRECT_GPU_ARGS).
+	[[nodiscard]] bool DispatchOverlapOpen() const noexcept { return m_overlap_open; }
 	// At the next direct dispatch, after its bindings were committed and before its own barrier
 	// requests: whether the chain is still open, nothing but the previous dispatch's ShaderAccess
 	// request is pending, and neither dispatch uses emulated LDS. Always closes the chain. When it
