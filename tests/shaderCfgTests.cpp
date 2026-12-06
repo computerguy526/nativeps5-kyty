@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -32,6 +33,7 @@
 #include "libs/agc.h"
 #include "spirv-tools/libspirv.hpp"
 #include "xxhash.h"
+#include "KillExitSplitFixture.h"
 
 #include <algorithm>
 #include <array>
@@ -9762,6 +9764,27 @@ void TestNewShaderRecompilerCfgCloneEnteredRegion() {
   ShaderRecompiler::SetCodegenOptions(saved);
 }
 
+// KYTY_KILL_EXITS_SHADERS (pipeline/killExitSplit.h): a pixel program whose discards end the wave
+// early through one kill tail shared by branches before, inside and after a loop
+// (tests/KillExitSplitFixture.h, the shape of a vector-glyph pixel shader) falls back to the
+// dispatcher loop; its rewritten code translates structured and the SPIR-V validates.
+void TestKillExitSplitSpirv() {
+  const auto code = KillExitFixture::Build(KillExitFixture::Variant::Glyph);
+  const auto rewritten = KillExits::Split(code);
+  Check(rewritten.applied, rewritten.reason.c_str());
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  const auto original = RecompileForTest(code, options);
+  Check(original.program.dispatcher_fallback,
+        "kill-exit fixture: the original is expected to fall back to the dispatcher loop");
+  CheckSpirvBinaryValidates(original.spirv);
+  const auto result = RecompileForTest(rewritten.code, options);
+  Check(!result.program.dispatcher_fallback,
+        "kill-exit fixture: the rewritten program fell back to the dispatcher loop");
+  CheckSpirvBinaryValidates(result.spirv);
+  std::printf("kill-exit fixture: SPIR-V %zu words (dispatcher) -> %zu words (structured)\n",
+              original.spirv.size(), result.spirv.size());
+}
+
 void TestNewShaderRecompilerCfgSharedRegionBeforeEarlyBreakLoop() {
   // The first selection needs routing at its externally entered common tail.
   // A later loop has the same lexical shared-arm shape, but its exit branches
@@ -16611,6 +16634,11 @@ int main(int argc, char **argv) {
     TestNewShaderRecompilerCfgCloneEnteredRegion();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--kill-exits-only") == 0) {
+    TestKillExitSplitSpirv();
+    std::printf("shader_cfg --kill-exits-only: ok\n");
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--unused-pixel-inputs-only") == 0) {
     const uint32_t code[] = {0xbf810000u};
     ShaderPixelInputInfo pixel{};
@@ -16809,6 +16837,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerCfgLoopSharedRegion();
   TestNewShaderRecompilerCfgSharedRegionBeforeEarlyBreakLoop();
   TestNewShaderRecompilerCfgCloneEnteredRegion();
+  TestKillExitSplitSpirv();
   TestNewShaderRecompilerCfgOverlappingEarlyExitLadder();
   TestNewShaderRecompilerCfgNestedEarlyExitSharedTerminal();
   TestNewShaderRecompilerCfgEarlyReturnSharedLoopContinuation();

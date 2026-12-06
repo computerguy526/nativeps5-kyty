@@ -46,6 +46,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
@@ -5664,8 +5665,18 @@ struct PipelineCache::ProgramCache {
 		source.user_data_base          = options.user_data_base;
 		source.plain_mip_stats_variant = options.plain_mip_stats_variant;
 		source.static_state            = key.static_state;
+		// KYTY_KILL_EXITS_SHADERS: a rewritten pixel program is journaled with its original code
+		// (what its hash names); the replay rewrites it again.
+		const auto* kill_exits = source.kind == ShaderJournal::Kind::Pixel && params.back_code.empty()
+		                             ? KillExits::FindRewritten(key.hash, code)
+		                             : nullptr;
+		if (kill_exits != nullptr) {
+			source.code_size = static_cast<uint32_t>(kill_exits->original.size());
+		}
 		if (!journal->HasSource(source)) {
-			if (!code_words.empty()) {
+			if (kill_exits != nullptr) {
+				source.code = kill_exits->original;
+			} else if (!code_words.empty()) {
 				source.code = code_words;
 			} else {
 				source.code.resize(code.size());
@@ -5726,9 +5737,13 @@ struct PipelineCache::ProgramCache {
 		auto& scratch = ThreadScratch();
 		ProgramKey key;
 		BuildKey(params, input_info, key);
-		// The journal's key must be what this build derives from the stored input info.
+		// The journal's key must be what this build derives from the stored input info (a program
+		// ReplayEntry rewrote, KYTY_KILL_EXITS_SHADERS: with the rewritten code's size).
+		const auto code_size = params.code.data() == source.code.data()
+		                           ? source.code_size
+		                           : static_cast<uint32_t>(params.code.size());
 		if (key.stage != static_cast<ShaderType>(source.stage) || key.static_state != source.static_state ||
-		    key.code_size != source.code_size) {
+		    key.code_size != code_size) {
 			const char* kind = std::is_same_v<InputInfo, ShaderVertexInputInfo>  ? "vs"
 			                   : std::is_same_v<InputInfo, ShaderPixelInputInfo> ? "ps"
 			                                                                     : "cs";
@@ -5743,7 +5758,7 @@ struct PipelineCache::ProgramCache {
 			} else {
 				g_replay_skips.Note(
 				    ReplaySkipReason::KeyCodeSize, source.hash,
-				    fmt::format("{} stored {} built {}", kind, source.code_size, key.code_size));
+				    fmt::format("{} stored {} built {}", kind, code_size, key.code_size));
 			}
 			return Outcome::Skipped;
 		}
@@ -5817,6 +5832,20 @@ struct PipelineCache::ProgramCache {
 		params.back_code       = source.back_code;
 		params.user_data_count = source.user_data_count;
 		params.hash            = source.hash;
+		// KYTY_KILL_EXITS_SHADERS: a listed pixel program is compiled from its rewritten code, as a
+		// draw would (shader.cpp ApplyKillExits).
+		if (source.kind == ShaderJournal::Kind::Pixel && params.back_code.empty()) {
+			KillExits::Result created;
+			if (const auto* entry = KillExits::Registered(source.hash, params.code, true, &created);
+			    entry != nullptr && !entry->rewritten.empty()) {
+				params.code = entry->rewritten;
+				if (created.applied) {
+					PipelineCacheLog("Program cache: KYTY_KILL_EXITS PS 0x{:016x} rewritten for the "
+					                 "replay ({} -> {} words)",
+					                 source.hash, entry->original.size(), entry->rewritten.size());
+				}
+			}
+		}
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		// Lists and journals recorded before ResourceSpecialization::Image::indirect_group hold
 		// image records four bytes shorter; the compat decoder reads them with "no indirect group"

@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/codeDigestCache.h"
 #include "graphics/host_gpu/renderer/drawPrep/lean.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -2104,6 +2105,42 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	return params;
 }
 
+// KYTY_KILL_EXITS_SHADERS (pipeline/killExitSplit.h, default unset): a listed pixel program is
+// translated from its rewritten code (one table entry per program, rewritten once, kept for the
+// process); the original's guest address stays the program's base. A draw-prep worker only takes
+// an entry that exists (it does not read the code again); without one its preparation fails and
+// the serial path prepares the draw.
+static bool ApplyKillExits(ShaderParams& params) {
+	if (KillExits::EnvList().Empty()) {
+		return true;
+	}
+	const bool        speculative = DrawPrep::Speculative();
+	KillExits::Result created;
+	const auto*       entry = KillExits::Registered(params.hash, params.code, !speculative, &created);
+	if (entry == nullptr) {
+		if (speculative && KillExits::EnvList().Listed(params.hash)) {
+			DrawPrep::FailActive(DrawPrep::ReadFailure::Uncertified);
+			return false;
+		}
+		return true;
+	}
+	if (created.applied) {
+		LOGF("Shader: KYTY_KILL_EXITS PS 0x%016" PRIx64 " rewritten: %u kill branches (%u in loops), "
+		     "%u loop gateways, %u kill-tail copies, %zu -> %zu words, %u blocks -> %u structured\n",
+		     params.hash, created.sites, created.loop_sites, created.gateways, created.tail_copies,
+		     entry->original.size(), entry->rewritten.size(), created.blocks_before,
+		     created.blocks_after);
+	} else if (!created.reason.empty()) {
+		LOGF("Shader: KYTY_KILL_EXITS PS 0x%016" PRIx64 " kept: %s\n", params.hash,
+		     created.reason.c_str());
+	}
+	if (!entry->rewritten.empty()) {
+		params.guest_base = params.Base();
+		params.code       = entry->rewritten;
+	}
+	return true;
+}
+
 ShaderParams PrepareProgram(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
@@ -2120,9 +2157,13 @@ ShaderParams PrepareProgram(
 	} else {
 		ShaderGetStaticInputInfoPS(regs, sh, target_export_mapping, data, ps_info);
 	}
-	return GetShaderParams(
+	auto params = GetShaderParams(
 	    regs.ps_regs.data_addr, "ShaderRecompiler PS", RegisteredOrDeclaredShaderHash(regs.ps_regs.data_addr, data),
 	    std::span<const uint32_t>(regs.ps_user_sgpr.value, regs.ps_regs.rsrc2.user_sgpr), data);
+	if (!ApplyKillExits(params)) {
+		return {};
+	}
+	return params;
 }
 
 ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,

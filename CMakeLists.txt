@@ -1409,6 +1409,25 @@ if (APPLE)
 	target_link_libraries(msl_core_tests "-framework CoreFoundation" "-framework IOKit")
 endif()
 
+# kill_exit_split_tests: KYTY_KILL_EXITS_SHADERS, the kill-exit rewrite of pixel programs
+# (graphics/host_gpu/renderer/pipeline/killExitSplit.h) on hand-assembled programs, with the MSL back
+# end (same sources as kyty_msl_dump without its main). CPU only.
+add_executable(kill_exit_split_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/KillExitSplitTests.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/tools/msl-dump/spirvStubs.cpp"
+	${kyty_msl_dump_src}
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${kyty_codegen_header}"
+)
+target_compile_definitions(kill_exit_split_tests PRIVATE KYTY_MSL_STANDALONE=1)
+target_link_libraries(kill_exit_split_tests common fmt::fmt Zydis::Zydis xbyak::xbyak Vulkan::Headers xxhash)
+target_include_directories(kill_exit_split_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
+if (APPLE)
+	target_link_libraries(kill_exit_split_tests "-framework CoreFoundation" "-framework IOKit")
+endif()
+
 # kprc_loader_tests: the program-cache reader of kyty_msl_dump (tools/msl-dump/kprcLoader.h), std only.
 add_executable(kprc_loader_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KprcLoaderTests.cpp")
 target_include_directories(kprc_loader_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tools/msl-dump")
