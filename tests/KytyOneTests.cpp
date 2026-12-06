@@ -22,6 +22,8 @@
 #define KYTY_ONE_REQUIRE_PPSA34056 1
 #endif
 
+#include "hybrid/kytyLogConsole.h"
+
 #if __has_include("graphics/shader/recompiler/sarosHandShaders.h")
 #include "graphics/shader/recompiler/sarosHandShaders.h"
 #define KYTY_ONE_HAVE_SAROS_HANDSHADERS 1
@@ -138,11 +140,26 @@ void TestSarosHandShaders() {
 #endif
 }
 
+// KYTY_LOG_CONSOLE: only the exact value "1" routes LOGF to stdout; every other value keeps the
+// bridge's silent default.
+void TestLogConsoleSwitch() {
+	using Hybrid::LogConsoleRequested;
+	static_assert(!LogConsoleRequested(nullptr) && LogConsoleRequested("1"));
+	Expect(!LogConsoleRequested(nullptr), "log console off when unset");
+	Expect(!LogConsoleRequested(""), "log console off when empty");
+	Expect(!LogConsoleRequested("0"), "log console off when 0");
+	Expect(!LogConsoleRequested("10"), "log console off for 10");
+	Expect(!LogConsoleRequested("true"), "log console off for other words");
+	Expect(LogConsoleRequested("1"), "log console on for 1");
+	std::printf("KytyOneTests: log console switch checked\n");
+}
+
 } // namespace
 
 int main() {
 	TestExportTable();
 	TestSarosHandShaders();
+	TestLogConsoleSwitch();
 	if (g_failures != 0) {
 		std::printf("KytyOneTests: %d failure(s)\n", g_failures);
 		return 1;

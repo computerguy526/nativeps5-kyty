@@ -33,6 +33,7 @@
 #include "graphics/presentation/window/padFocus.h"
 #include "hybrid/footprintGovernor.h"
 #include "hybrid/kytyGpuApi.h"
+#include "hybrid/kytyLogConsole.h"
 #include "hybrid/levelRelease.h"
 #include "hybrid/mainLoopGate.h"
 #include "hybrid/padMotion.h"
@@ -1021,6 +1022,11 @@ void RendererBegin() {
 		    rumble != nullptr && rumble[0] != '\0') {
 			options.controller_vibration_intensity =
 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+		}
+		// KYTY_LOG_CONSOLE=1 (diagnostic, default off): LOGF text to stdout (kytyLogConsole.h).
+		if (const char* log_console = std::getenv("KYTY_LOG_CONSOLE");
+		    log_console != nullptr && Hybrid::LogConsoleRequested(log_console)) {
+			options.printf_direction = Config::LogDirection::Console;
 		}
 		subsystems.Initialize<Config::Lifecycle>();
 		Config::Load(options);
