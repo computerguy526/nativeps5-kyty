@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_CPGAPS_H_
 
 #include "common/fastTicks.h"
+#include "common/limiter.h"
 #include "common/onceValue.h"
 
 #include <array>
@@ -361,9 +362,39 @@ inline uint64_t (*g_thread_cycles)() noexcept = nullptr;
 	       cat == Cat::Service || cat == Cat::DrawOp || cat == Cat::HeadWaitDeep;
 }
 
+// KYTY_LIMITER (common/limiter.h): the scopes that are command-processor waits. Constant-folded at every
+// call site with a literal category, so the other scopes (draw ops, dispatch phases, ...) pay nothing.
+[[nodiscard]] constexpr bool LimiterBucketOf(Cat cat, Common::Limiter::Bucket& out) noexcept {
+	using B = Common::Limiter::Bucket;
+	switch (cat) {
+		case Cat::GpuWaitDrain: out = B::WaitDrain; return true;
+		case Cat::GpuWaitUnmap: out = B::WaitUnmap; return true;
+		case Cat::GpuWaitOcclusion: out = B::WaitOcclusion; return true;
+		case Cat::GpuWaitPredication: out = B::WaitPredication; return true;
+		case Cat::GpuWaitGds: out = B::WaitGds; return true;
+		case Cat::GpuWaitOther: out = B::WaitOther; return true;
+		case Cat::Idle: out = B::Idle; return true;
+		case Cat::Blocked: out = B::Blocked; return true;
+		case Cat::Starved: out = B::Starved; return true;
+		case Cat::HeadWait:
+		case Cat::HeadWaitStart:
+		case Cat::HeadWaitShallow:
+		case Cat::HeadWaitDeep: out = B::HeadWait; return true;
+		case Cat::RecorderWait:
+		case Cat::SubmitWait: out = B::RecWait; return true;
+		default: return false;
+	}
+}
+
 class Scope {
 public:
 	explicit Scope(Cat cat) noexcept {
+		if (Common::Limiter::Bucket bucket {}; LimiterBucketOf(cat, bucket)) {
+			if (Common::Limiter::Detail::t_cp) [[unlikely]] {
+				m_limiter = true;
+				Common::Limiter::Detail::Enter(bucket);
+			}
+		}
 		if (Enabled()) [[unlikely]] {
 			m_state = t_state;
 			if (m_state != nullptr) {
@@ -381,6 +412,9 @@ public:
 		}
 	}
 	~Scope() {
+		if (m_limiter) [[unlikely]] {
+			Common::Limiter::Detail::Exit();
+		}
 		if (m_state != nullptr) [[unlikely]] {
 			const auto now = Tsc();
 			m_state->ledger.Exit(now);
@@ -403,6 +437,7 @@ private:
 	Cat          m_cat_seen = Cat::Count;
 	uint64_t     m_cycles   = 0;
 	uint64_t     m_tsc      = 0;
+	bool         m_limiter  = false;
 };
 
 // nps5 saroscp: the in-commit ledger totals the per-pass nested split reads (protect, drain,
