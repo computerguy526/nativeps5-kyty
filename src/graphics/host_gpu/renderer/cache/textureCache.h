@@ -914,6 +914,13 @@ private:
 	// The depth image's stencil plane record covering exactly range, or none (upstream 84419aef7).
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
+	// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): FindImage found the stencil association
+	// record `id` for a colour-target binding. Dissolves the association and copies the plane's
+	// current contents into the image's colour backing (when the switch is on and the shapes allow).
+	// Returns the plan taken. Caller holds m_lock.
+	uint8_t StencilRecordToTarget(ImageId id);
+	// A device-local transfer buffer of at least `bytes` (m_stencil_alias_staging, grown as needed).
+	[[nodiscard]] Buffer& StencilStaging(uint64_t bytes);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 

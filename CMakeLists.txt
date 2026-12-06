@@ -844,6 +844,9 @@ target_include_directories(level_schedule_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # v1.4 review M6: the HTile prefix rebind guard (htilePrefixRebind.h, KYTY_HTILE_PREFIX_REBIND, default off). Run with and without an argument.
 add_executable(htile_prefix_rebind_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HtilePrefixRebindTests.cpp")
 target_include_directories(htile_prefix_rebind_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# KYTY_STENCIL_RECORD_TO_TARGET: a colour target on a stencil association record (stencilRecordTarget.h, header only, CPU).
+add_executable(stencil_record_target_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StencilRecordTargetTests.cpp")
+target_include_directories(stencil_record_target_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # v1.4 review M4/M5: the tier-1 hold state machine of the journal replay (tierGate.h), threaded fake Replay.
 add_executable(tier_gate_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/TierGateTests.cpp")
 target_include_directories(tier_gate_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2157,6 +2160,7 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME host_overwrite_discard COMMAND $<TARGET_FILE:host_overwrite_discard_tests>)
+	add_test(NAME stencil_record_target COMMAND $<TARGET_FILE:stencil_record_target_tests>)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)
@@ -3528,6 +3532,7 @@ if(BUILD_TESTING)
 		image_page_table_tests
 		image_clear_range_tests
 		image_gpu_keep_tests
+		stencil_record_target_tests
 		clear_register_decode_tests
 		copy_resolve_plan_tests
 		range_set_tests

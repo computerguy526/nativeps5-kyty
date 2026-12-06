@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/htilePrefixRebind.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
+#include "graphics/host_gpu/renderer/cache/stencilRecordTarget.h"
 #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -8410,6 +8411,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		const char* value = std::getenv("KYTY_STENCIL_TARGETS_APART");
 		return value != nullptr && value[0] == '1';
 	}();
+	// KYTY_STENCIL_RECORD_TO_TARGET: an image whose association a colour-target lookup dissolved
+	// (StencilRecordToTarget) is kept apart too, with or without KYTY_STENCIL_TARGETS_APART.
+	const bool record_to_target = StencilRecordTarget::Enabled();
 	// Not upstream 84419aef7's own-record-first order: an existing image at the stencil address
 	// (e.g. one a shader sampled as the stencil plane) becomes the association, as before
 	// (RenderExecutorStencilBindingDiscovery "existing stencil association selection").
@@ -8418,17 +8422,20 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		const auto owner = m_slot_images.try_get(id);
 		if (owner != nullptr && owner->info.data == stencil &&
 		    owner->info.extent == depth.info.extent) {
-			if (owner->usage.render_target || owner->usage.depth_target) {
+			const bool target_usage = owner->usage.render_target || owner->usage.depth_target;
+			const bool apart = StencilRecordTarget::KeepApart(
+			    targets_apart, record_to_target, target_usage, owner->stencil_record_converted);
+			if (target_usage) {
 				if (static std::atomic<uint32_t> reports {0};
 				    reports.fetch_add(1, std::memory_order_relaxed) < 4) {
 					std::printf("TextureCache: a %s target at 0x%" PRIx64
 					            " shares its range with a depth image's stencil plane: %s\n",
 					            owner->usage.depth_target ? "depth" : "color", stencil.address,
-					            targets_apart ? "kept apart" : "taken as the stencil record");
+					            apart ? "kept apart" : "taken as the stencil record");
 				}
-				if (targets_apart) {
-					continue;
-				}
+			}
+			if (apart) {
+				continue;
 			}
 			association = id;
 		}
@@ -8461,6 +8468,155 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	record.stencil_subresources = depth.stencil_subresources;
 	NoteImageStateChange();
 	return association;
+}
+
+Buffer& TextureCache::StencilStaging(uint64_t bytes) {
+	if (!m_stencil_alias_staging || m_stencil_alias_staging->Size() < bytes) {
+		if (m_stencil_alias_staging) {
+			m_scheduler.DeferOperation([old = m_stencil_alias_staging] { (void)old; });
+		}
+		m_stencil_alias_staging = std::make_shared<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
+		    std::max<uint64_t>(bytes, uint64_t {1920} * 1080));
+	}
+	return *m_stencil_alias_staging;
+}
+
+// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h has the why and the decisions). A colour
+// target lookup found the stencil association record `id`: the image leaves its depth image's
+// records and becomes a colour image of its own again, holding the plane's current contents.
+uint8_t TextureCache::StencilRecordToTarget(ImageId id) {
+	namespace Srt        = StencilRecordTarget;
+	const auto  depth_id = m_slot_images[id].depth_id;
+	const auto* depth    = depth_id ? m_slot_images.try_get(depth_id) : nullptr;
+	const auto& record   = m_slot_images[id];
+	const auto  layer    = record.stencil_subresources.base_layer;
+
+	Srt::Facts facts;
+	facts.gate          = Srt::Enabled();
+	facts.render_target = true;
+	facts.record        = static_cast<bool>(depth_id);
+	facts.depth_alive   = depth != nullptr;
+	facts.plain_r8      = record.backing.image != nullptr && record.info.bytes_per_block == 1u &&
+	                 record.backing.samples == 1u && record.info.samples == 1u &&
+	                 record.info.resources.levels == 1u && record.info.resources.layers == 1u &&
+	                 record.backing.layers == 1u && !record.info.IsVolume() &&
+	                 !record.info.IsDepth() && record.FullyResident() && record.native_first == 0;
+	facts.readable_stencil = depth != nullptr && depth->backing.image != nullptr &&
+	                         depth->backing.samples == 1u && depth->info.samples == 1u &&
+	                         depth->FullyResident() && depth->native_first == 0 &&
+	                         record.stencil_subresources.base_level == 0 &&
+	                         layer < depth->backing.layers;
+	facts.plane_held = StencilPlaneHeld(record);
+	const SavedStencilPlane* saved = nullptr;
+	if (!facts.plane_held && depth != nullptr) {
+		const auto found = m_stencil_planes.find(
+		    StencilPlaneKey(depth->info.data.address, record.info.data.address,
+		                    depth->backing.extent.width, depth->backing.extent.height));
+		if (found != m_stencil_planes.end() && found->second.buffer &&
+		    found->second.width == depth->backing.extent.width &&
+		    found->second.height == depth->backing.extent.height) {
+			saved = &found->second;
+		}
+	}
+	facts.saved_plane = saved != nullptr;
+	// Records of a stencil-compressed or multisample depth image never take guest bytes
+	// (RefreshImage): their dirty marks say nothing about the plane.
+	const bool record_refreshes = depth != nullptr && !depth->info.metadata.stencil_compressed &&
+	                              depth->info.samples == 1u;
+	facts.guest_newer =
+	    record_refreshes && (record.IsBufferModified() || record.IsDefinitelyCpuDirty());
+
+	struct Ops {
+		TextureCache& cache;
+		ImageId       id;
+		ImageId       depth_id;
+		uint32_t      layer;
+		const SavedStencilPlane* saved;
+		bool          copied = false;
+
+		void Detach() const {
+			auto& image = cache.m_slot_images[id];
+			if (auto* owner = depth_id ? cache.m_slot_images.try_get(depth_id) : nullptr;
+			    owner != nullptr) {
+				std::erase(owner->stencil_ids, id);
+			}
+			image.depth_id             = {};
+			image.stencil_subresources = {};
+			// Its native contents are not what its last refresh made them (the depth image's
+			// stencil aspect was the destination while it was a record).
+			image.foreign_since_sync = true;
+			image.gpu_write.active   = false;
+			// Bindings of this image no longer resolve to the depth image (TextureBindingMemo,
+			// repeat lookups).
+			cache.NoteStructureChange(image);
+			NoteImageStateChange();
+		}
+		void CopyHeld() {
+			auto&      depth  = cache.m_slot_images[depth_id];
+			auto&      image  = cache.m_slot_images[id];
+			const auto extent = StencilRecordTarget::Overlap(
+			    depth.backing.extent.width, depth.backing.extent.height, image.backing.extent.width,
+			    image.backing.extent.height);
+			if (extent.Empty()) {
+				return;
+			}
+			auto& staging = cache.StencilStaging(extent.Bytes());
+			auto  stencil_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eStencil);
+			stencil_copy.imageSubresource.baseArrayLayer = layer;
+			stencil_copy.bufferRowLength                 = extent.width;
+			depth.Download({&stencil_copy, 1}, staging.Handle(), 0, extent.Bytes());
+			auto color_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eColor);
+			color_copy.bufferRowLength = extent.width;
+			image.Upload({&color_copy, 1}, staging.Handle(), 0, extent.Bytes());
+			copied = true;
+		}
+		void CopySaved() {
+			auto&      image  = cache.m_slot_images[id];
+			const auto extent = StencilRecordTarget::Overlap(
+			    saved->width, saved->height, image.backing.extent.width, image.backing.extent.height);
+			if (extent.Empty()) {
+				return;
+			}
+			auto color_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eColor);
+			color_copy.bufferRowLength = saved->width;
+			image.Upload({&color_copy, 1}, saved->buffer->Handle(), 0,
+			             uint64_t {saved->width} * (extent.height - 1u) + extent.width);
+			copied = true;
+		}
+		void MarkConverted(StencilRecordTarget::Plan /*plan*/) const {
+			auto& image                    = cache.m_slot_images[id];
+			image.stencil_record_converted = true;
+			if (copied) {
+				// The colour backing holds the plane now, newer than the image's guest bytes (a
+				// maybe-dirty mark stays: its hash check decides as for any image).
+				cache.MarkImageGpuModified(image);
+			}
+		}
+	};
+	Ops        ops {*this, id, depth_id, layer, saved};
+	const auto plan = Srt::Apply(ops, facts);
+	if (plan != Srt::Plan::Keep) {
+		static std::atomic<uint32_t> converted {0};
+		const auto                   n = converted.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 8u || std::has_single_bit(n)) {
+			const auto& image = m_slot_images[id];
+			const auto* owner = depth_id ? m_slot_images.try_get(depth_id) : nullptr;
+			std::printf("TextureCache: stencil record 0x%" PRIx64 " %ux%u of depth 0x%" PRIx64
+			            " is a colour target now (KYTY_STENCIL_RECORD_TO_TARGET #%u): %s%s\n",
+			            image.info.data.address, image.info.extent.width, image.info.extent.height,
+			            owner != nullptr ? owner->info.data.address : 0, n, Srt::Name(plan),
+			            ops.copied || (plan != Srt::Plan::CopyHeld && plan != Srt::Plan::CopySaved)
+			                ? ""
+			                : " (empty extent, nothing copied)");
+			std::fflush(stdout);
+		}
+	}
+	return static_cast<uint8_t>(plan);
 }
 
 // KYTY_VIEW_PLACEMENT=1 (default off; adapted from usa-ratt/KytyPS5-GT7 rounds 71 and 74,
@@ -8678,6 +8834,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
 			    (AliasBytesEnabled() && OtherImagesOwnBytes(inserted.live, result))) {
 				inserted.MarkBufferModified();
 			}
+		}
+		// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): a colour target on a stencil
+		// association record (FindRenderTarget would end the emulator on it).
+		if (desc.type == BindingType::RenderTarget && StencilRecordTarget::Enabled() &&
+		    m_slot_images[result].depth_id) {
+			(void)StencilRecordToTarget(result);
 		}
 		auto& image = m_slot_images[result];
 		m_last_overlap.pure       = m_last_overlap.overlap && !inserted && !m_overlap_impure;
