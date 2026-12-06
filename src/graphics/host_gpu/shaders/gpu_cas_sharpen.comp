@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// nps5 v149sharp (KYTY_SHARPEN, renderer/sharpen.cpp): contrast-adaptive sharpen of the output of
+// a title's own temporal upscale pass. The source is a copy of that output; the destination is the
+// output itself (RGBA16F, linear HDR). Same formula as Sharpen::CasTexel (renderer/sharpenLogic.h,
+// the CPU reference that tests/SharpenLogicTests.cpp checks): per channel, in the local display
+// space T(x) = 2x / (x + peak) of the 4-neighbour cross, gain = strength * 2 * (1 - (max - min)),
+// T' = clamp(Tc + gain * (Tc - mean of the 4 neighbours), min, max), mapped back and clamped to the
+// linear min and max of the 5 texels. Alpha is copied; a black, negative or non-finite
+// neighbourhood, and a channel the kernel leaves as it is, are copied unchanged.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D source;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D destination;
+
+layout(push_constant, std430) uniform Push {
+	uint  width;
+	uint  height;
+	float strength;
+	uint  pad;
+} params;
+
+vec3 ToT(vec3 x, float peak) {
+	return 2.0 * x / (x + peak);
+}
+
+float Max3(vec3 v) {
+	return max(v.r, max(v.g, v.b));
+}
+
+float Min3(vec3 v) {
+	return min(v.r, min(v.g, v.b));
+}
+
+void main() {
+	const uvec2 id = gl_GlobalInvocationID.xy;
+	if (id.x >= params.width || id.y >= params.height) {
+		return;
+	}
+	const ivec2 p   = ivec2(id);
+	const ivec2 lim = ivec2(int(params.width) - 1, int(params.height) - 1);
+	const vec4  c4  = texelFetch(source, p, 0);
+	const vec3  c   = c4.rgb;
+	const vec3  n   = texelFetch(source, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
+	const vec3  s   = texelFetch(source, ivec2(p.x, min(p.y + 1, lim.y)), 0).rgb;
+	const vec3  e   = texelFetch(source, ivec2(min(p.x + 1, lim.x), p.y), 0).rgb;
+	const vec3  w   = texelFetch(source, ivec2(max(p.x - 1, 0), p.y), 0).rgb;
+
+	const vec3  lo   = min(c, min(min(n, s), min(e, w)));
+	const vec3  hi   = max(c, max(max(n, s), max(e, w)));
+	const float peak = Max3(hi);
+	const float low  = Min3(lo);
+	const vec3  sum  = c + n + s + e + w;
+	// 65504 = fp16's largest finite value: an infinity (and a NaN, which fails every comparison)
+	// leaves the texel as it is.
+	if (!(peak > 0.0 && peak <= 65504.0 && low >= 0.0) || any(isnan(sum)) || any(isinf(sum))) {
+		imageStore(destination, p, c4);
+		return;
+	}
+
+	const vec3 tc   = ToT(c, peak);
+	const vec3 tn   = ToT(n, peak);
+	const vec3 ts   = ToT(s, peak);
+	const vec3 te   = ToT(e, peak);
+	const vec3 tw   = ToT(w, peak);
+	const vec3 mn   = min(tc, min(min(tn, ts), min(te, tw)));
+	const vec3 mx   = max(tc, max(max(tn, ts), max(te, tw)));
+	const vec3 mean = (tn + ts + te + tw) * 0.25;
+	const vec3 gain = params.strength * 2.0 * (1.0 - (mx - mn));
+	const vec3 tv   = clamp(tc + gain * (tc - mean), mn, mx);
+	vec3       v    = clamp(peak * tv / (2.0 - tv), lo, hi);
+	v               = mix(v, c, equal(tv, tc));
+	imageStore(destination, p, vec4(v, c4.a));
+}

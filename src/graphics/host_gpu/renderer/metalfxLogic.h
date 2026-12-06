@@ -32,11 +32,12 @@ enum class Mode : uint8_t { Off = 0, Spatial = 1, Temporal = 2 };
 	                            std::strcmp(value, "true") == 0 || std::strcmp(value, "2x") == 0);
 }
 
-// Requested(): true when anything of MetalFX is switched on. With no environment variable set it is
-// false, so a title that never asks for MetalFX takes none of its code paths.
+// Requested(): true when anything of MetalFX is switched on, or the sharpen of the pass output
+// (KYTY_SHARPEN, sharpenLogic.h), which uses the same pass hooks. With no environment variable set
+// it is false, so a title that never asks for either takes none of their code paths.
 [[nodiscard]] inline bool RequestedFlag(Mode mode, bool frame_gen, bool find, bool find_wide,
-                                        bool ue) {
-	return mode != Mode::Off || frame_gen || find || find_wide || ue;
+                                        bool ue, bool sharpen = false) {
+	return mode != Mode::Off || frame_gen || find || find_wide || ue || sharpen;
 }
 
 // A number from the environment inside [low, high]; unset, not a number or out of range = fallback.

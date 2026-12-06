@@ -64,8 +64,12 @@ int main() {
 	CHECK(RequestedFlag(Mode::Off, false, true, false, false));
 	CHECK(RequestedFlag(Mode::Off, false, false, true, false));
 	CHECK(RequestedFlag(Mode::Off, false, false, false, true));
+        // v149sharp: the sharpen of the pass output alone takes the pass hooks
+        // too
+        CHECK(RequestedFlag(Mode::Off, false, false, false, false, true));
+        CHECK(!RequestedFlag(Mode::Off, false, false, false, false, false));
 
-	// FgClampEnv: unset, junk and out-of-range values give the fallback; in-range values pass
+        // FgClampEnv: unset, junk and out-of-range values give the fallback; in-range values pass
 	CHECK(ClampEnvValue(nullptr, 0.06f, 0.001f, 1.0f) == 0.06f);
 	CHECK(ClampEnvValue("", 0.06f, 0.001f, 1.0f) == 0.06f);
 	CHECK(ClampEnvValue("abc", 0.06f, 0.001f, 1.0f) == 0.06f);

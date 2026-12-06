@@ -493,6 +493,8 @@ add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
 add_gpu_blit_shader(gpu_fg_clamp gpu_fg_clamp.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
+# v149sharp KYTY_SHARPEN (renderer/sharpen.cpp): contrast-adaptive sharpen of the temporal upscale output.
+add_gpu_blit_shader(gpu_cas_sharpen gpu_cas_sharpen.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -809,6 +811,10 @@ target_include_directories(metalfx_ue_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # MetalFX frame generation: environment parsing, pacing and projection detection (header only), no GPU.
 add_executable(metalfx_logic_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MetalFxLogicTests.cpp")
 target_include_directories(metalfx_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# v149sharp: KYTY_SHARPEN parsing, eligibility and the CAS kernel's CPU reference (renderer/sharpenLogic.h, header only), no GPU.
+add_executable(sharpen_logic_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SharpenLogicTests.cpp")
+target_include_directories(sharpen_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
 add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")

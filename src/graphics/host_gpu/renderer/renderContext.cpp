@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
+#include "graphics/host_gpu/renderer/sharpen.h"
 #include "graphics/host_gpu/syncEpoch.h"
 #include "graphics/host_gpu/vramStats.h"
 #include "graphics/presentation/videoOut.h"
@@ -201,6 +202,9 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	    prewarm != nullptr && prewarm[0] == '1') {
 		m_texture_cache.PrewarmHelperPipelines();
 	}
+	// v149sharp KYTY_SHARPEN (sharpen.h): its compute pipeline is built here whenever the sharpen
+	// is on, never in play (so a prepare archives it and play compiles nothing).
+	Sharpen::Prepare(m_graphics);
 	m_pipeline_cache.RunListPrepareIfRequested();
 }
 

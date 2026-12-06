@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/metalfxUe.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sharpen.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #if defined(__APPLE__)
@@ -109,9 +110,9 @@ std::atomic<uint64_t> g_history_reset_gen {0};
 std::atomic<double>   g_fg_shown_ratio {1.0};
 
 void UpdateRequestedFlag(bool find, bool find_wide, bool ue) {
-	const bool active =
-	    RequestedFlag(g_upscale_mode.load(std::memory_order_relaxed),
-	                  g_fg_enabled.load(std::memory_order_relaxed), find, find_wide, ue);
+	const bool active = RequestedFlag(g_upscale_mode.load(std::memory_order_relaxed),
+	                                  g_fg_enabled.load(std::memory_order_relaxed), find, find_wide,
+	                                  ue, Sharpen::Enabled());
 	g_requested_fast.store(active, std::memory_order_release);
 }
 
@@ -285,6 +286,13 @@ struct State {
 	std::array<uint64_t, 64>                                   logged_hashes {};
 	uint32_t                                                   logged_count   = 0;
 	uint32_t                                                   find_cb_logged = 0;
+	// v149sharp (KYTY_SHARPEN, sharpen.h): the pass draw whose output FinishMetalFx sharpens next
+	// (none = invalid id), the image sharpened last (SharpenKey, 0 = none) and the latch set when
+	// the pass reads that image (its output is its history: never sharpened from then on).
+	ImageId  sharpen_output;
+	uint64_t sharpen_hash     = 0;
+	uint64_t sharpen_last     = 0;
+	bool     sharpen_feedback = false;
 };
 
 State& Get() {
@@ -1673,8 +1681,9 @@ void ResAudit(const char* kind, const PreparedBindings& bindings, TextureCache& 
 void RenderExecutor::NoteMetalFxTargets(std::span<const RenderColorInfo> colors, ImageId depth) {
 	auto& s = MetalFx::Get();
 	// Called for every draw before TryMetalFxUpscale: an upscale planned for a draw that was then
-	// not recorded (its pipeline not built yet) is dropped.
-	s.pending.valid = false;
+	// not recorded (its pipeline not built yet) is dropped; so is a planned sharpen.
+	s.pending.valid  = false;
+	s.sharpen_output = {};
 	if (!depth) {
 		return;
 	}
@@ -2158,6 +2167,63 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	return 2;
 }
 
+namespace {
+
+// v149sharp: the image id as one number for Sharpen::ReadsSharpenedImage (0 = none; a valid id
+// has a generation >= 1, so its key is never 0).
+uint64_t SharpenKey(ImageId id) {
+	return id ? (static_cast<uint64_t>(id.generation) << 32) | id.index : 0;
+}
+
+// v149sharp (KYTY_SHARPEN): a draw while the game draws its own temporal upscale pass (MetalFX
+// upscale and frame generation off). The known pass (KNOWN_PASSES / KYTY_METALFX_PASS, layouts
+// 1019 and 1007) gets its first target sharpened after the draw (FinishMetalFx), unless it reads
+// the image sharpened last (then never again: the output is its history).
+void NoteSharpenPass(State& s, const PreparedBindings& pixel, ImageId output) {
+	const auto hash   = pixel.runtime->program->shader_hash;
+	bool       known  = false;
+	Layout     layout = Layout::V1007;
+	if (s.pass_hash != 0) {
+		known  = hash == s.pass_hash;
+		layout = s.pass_layout;
+	} else {
+		for (const auto& pass: KNOWN_PASSES) {
+			if (hash == pass.hash) {
+				known  = true;
+				layout = pass.layout;
+			}
+		}
+	}
+	if (!output ||
+	    !Sharpen::AppliesToPass(Sharpen::Enabled(), known,
+	                            layout == Layout::V1019 || layout == Layout::V1007, false, false)) {
+		return;
+	}
+	Sharpen::NotePassDraw();
+	std::array<uint64_t, 32> bound {};
+	size_t                   count = 0;
+	for (const auto& binding: pixel.images) {
+		if (count < bound.size()) {
+			bound[count++] = SharpenKey(binding.image_id);
+		}
+	}
+	if (!s.sharpen_feedback && Sharpen::ReadsSharpenedImage(bound.data(), count, s.sharpen_last)) {
+		s.sharpen_feedback = true;
+		std::printf("Sharpen: shader %016llx reads the image sharpened on its previous draw (its "
+		            "output is its history): not sharpened from now on\n",
+		            static_cast<unsigned long long>(hash));
+		std::fflush(stdout);
+	}
+	if (s.sharpen_feedback) {
+		Sharpen::NoteSkip(Sharpen::Skip::Feedback);
+		return;
+	}
+	s.sharpen_output = output;
+	s.sharpen_hash   = hash;
+}
+
+} // namespace
+
 } // namespace MetalFx
 
 // True: the pass was replaced (V1019), the draw is done. False: the draw runs; when the pass is one
@@ -2169,7 +2235,13 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 	s.pending.valid = false;
 	const Mode live_mode = GetUpscaleMode();
 	const bool fg_on     = FrameGenEnabled();
-	if ((live_mode == Mode::Off && !fg_on) || pixel.runtime == nullptr || !*pixel.runtime) {
+	if (pixel.runtime == nullptr || !*pixel.runtime) {
+		return false;
+	}
+	if (live_mode == Mode::Off && !fg_on) {
+		if (Sharpen::Enabled()) {
+			NoteSharpenPass(s, pixel, output);
+		}
 		return false;
 	}
 	const auto hash   = pixel.runtime->program->shader_hash;
@@ -2640,6 +2712,27 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 bool RenderExecutor::FinishMetalFx(CommandBuffer& buffer) {
 	using namespace MetalFx;
 	auto& s = Get();
+	if (s.sharpen_output) {
+		// v149sharp: the game's own pass drew its output; the sharpen follows (outside rendering,
+		// native recording; the bound state is forgotten afterwards).
+		const ImageId id = s.sharpen_output;
+		s.sharpen_output = {};
+		auto&  cache     = m_context.GetTextureCache();
+		Image* out       = cache.TryGetImage(id);
+		if (out == nullptr) {
+			Sharpen::NoteSkip(Sharpen::Skip::Shape);
+			return false;
+		}
+		buffer.EndRendering();
+		const auto cmd    = buffer.Handle();
+		const auto result = Sharpen::Record(m_context.GetGraphics(), cmd, *out, s.sharpen_hash);
+		buffer.ForgetBoundState();
+		if (result == Sharpen::Skip::None) {
+			cache.CommitGpuWrite(*out);
+			s.sharpen_last = SharpenKey(id);
+		}
+		return true;
+	}
 	if (!s.pending.valid) {
 		return false;
 	}
