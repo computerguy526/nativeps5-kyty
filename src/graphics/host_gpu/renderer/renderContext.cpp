@@ -610,6 +610,8 @@ static bool CpReadDiag() {
 }
 
 bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
+	// nps5 ryS3: timed as the CpGaps site "cpread" (KYTY_CP_GAP_STATS; GPU thread only).
+	const CpGaps::SiteScope site(CpGaps::Site::CpRead);
 	if (!GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation() ||
 	    !m_command_scheduler.Active() || m_command_scheduler.Current().IsInvalid() ||
 	    !IsMapped(vaddr, size)) {

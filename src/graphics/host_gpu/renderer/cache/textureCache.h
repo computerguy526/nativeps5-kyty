@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/dccAliasExact.h"
 #include "graphics/host_gpu/renderer/cache/imageCacheGcPolicy.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -745,8 +746,10 @@ private:
 	// Caller holds m_lock; it also serializes the per-image query epoch.
 	// KYTY_DCC_GPU_ALIASED: whether images over a target's metadata keep its inspection on the CPU
 	// (m_lock held).
-	// *aliased: images lie over the metadata and were accepted (KYTY_DCC_GPU_WIDE / _ALIASED=2).
-	[[nodiscard]] bool MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased = nullptr);
+	// *aliased: images lie over the metadata and were accepted (KYTY_DCC_GPU_WIDE / _ALIASED=2,
+	// or KYTY_DCC_ALIAS_EXACT). *exact: accepted through KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h).
+	[[nodiscard]] bool MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased = nullptr,
+	                                       bool* exact = nullptr);
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
 	                                               bool page_overlap) const;
 	// Caller holds m_lock. Equal backing ranges must begin in the same indexed page.
@@ -1362,9 +1365,23 @@ private:
 	// Caller holds m_lock, after the slices' RecordSlice copied their decisions to `decisions`
 	// (16 bytes per slice, download ring): compares them with the fallback's (`expected`) at
 	// completion.
+	// `exact`: the inspection was accepted through KYTY_DCC_ALIAS_EXACT=verify (counted there too).
 	void RecordDccWideVerify(const uint8_t* decisions, uint64_t download_offset,
-	                         std::vector<uint8_t> expected, GuestRange range, uint32_t type);
+	                         std::vector<uint8_t> expected, GuestRange range, uint32_t type,
+	                         bool exact = false);
 	void ReportDccWide();
+	// nps5 ryS3: KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h). Interval counters (GPU thread), run
+	// verify totals (completion thread), the 10 s report and the refusal log.
+	DccAliasExact::Counters m_dcc_alias_exact;
+	struct DccAliasExactVerify {
+		std::atomic<uint64_t> checks {0};
+		std::atomic<uint64_t> mismatches {0};
+	};
+	DccAliasExactVerify m_dcc_alias_exact_verify;
+	int64_t             m_dcc_alias_exact_report_ns = 0;
+	uint64_t            m_dcc_alias_exact_flips     = 0; // guest flips at the last report
+	void                DccAliasExactNoteReadback(uint64_t ns);
+	void                DccAliasExactReport();
 	struct GpuWriteSkipTotals {
 		std::atomic<uint64_t> skips {0};
 		std::atomic<uint64_t> verify_checks {0};

@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
+#include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
@@ -6620,6 +6621,11 @@ bool TextureCache::VerifyCleanChunks(Image& image) {
 // KYTY_DCC_GPU_VIDEOOUT (default off; live): TryMaterializeGpuDccClear.
 static Live::Switch g_dcc_gpu_video_out("KYTY_DCC_GPU_VIDEOOUT", Live::ParseDefaultOff);
 
+// nps5 ryS3: KYTY_DCC_ALIAS_EXACT=0|1|verify (default 0, live; cache/dccAliasExact.h).
+static Live::Switch g_dcc_alias_exact("KYTY_DCC_ALIAS_EXACT", &DccAliasExact::ParseLive);
+// The variable was present at startup (any value): the 10 s line reports from the start.
+static const bool g_dcc_alias_exact_present = std::getenv("KYTY_DCC_ALIAS_EXACT") != nullptr;
+
 Profiler::FrameEvent TextureCache::TryMaterializeGpuDccClear(ImageId id, const ImageDesc& desc,
                                                               uint32_t metadata_base_layer) {
 	using Event = Profiler::FrameEvent;
@@ -6676,7 +6682,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuDccClear(ImageId id, const I
 // target whose range covers that target's DCC bytes; it is GPU-modified, so =1 keeps that
 // inspection on the CPU (a drain per bind). Accuracy cost: bytes of the metadata such an image
 // wrote and has not written back would be missed by the inspection (the buffer copy is read).
-bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased) {
+bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased, bool* exact) {
 	const auto images = FindImagesInRegion(range.address, range.size, false);
 	if (images.size() == 0) {
 		return false;
@@ -6687,6 +6693,75 @@ bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* alias
 	}();
 	// KYTY_DCC_GPU_WIDE 1 (textureCache.h): as =2.
 	const int relaxed = (DccGpuWide() & 1u) != 0 ? 2 : relaxed_env;
+	// nps5 ryS3: KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h) replaces the =0 / =1 rules (=2 and
+	// KYTY_DCC_GPU_WIDE 1 keep theirs): accept unless the target or an owner of metadata bytes
+	// lies over the metadata.
+	if (const auto mode = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	    mode != DccAliasExact::Mode::Off && relaxed != 2) {
+		std::array<DccAliasExact::Alias, 16> facts {};
+		size_t                               n          = 0;
+		bool                                 overflowed = false;
+		uint64_t                             non_owners = 0;
+		for (const auto other: images) {
+			const auto*          image = m_slot_images.try_get(other);
+			DccAliasExact::Alias fact;
+			fact.is_target = other == id;
+			if (image != nullptr) {
+				fact.gpu_modified        = image->IsGpuModified();
+				fact.owns_metadata_bytes = image->OwnsBytesIn(range.address, range.size);
+			}
+			non_owners += fact.gpu_modified && !fact.owns_metadata_bytes ? 1u : 0u;
+			if (n < facts.size()) {
+				facts[n++] = fact;
+			} else if (fact.is_target || fact.owns_metadata_bytes) {
+				facts[facts.size() - 1] = fact; // keep a refusing fact when the list is long
+				overflowed              = true;
+			}
+		}
+		const auto verdict = DccAliasExact::Decide(std::span(facts.data(), n));
+		// One inspection asks up to three times (before the reuse check and in both eligibility
+		// checks); a refusal ends it, an acceptance sets *exact: count the first ask only.
+		if (exact == nullptr || !*exact) {
+			m_dcc_alias_exact.Note(verdict);
+			m_dcc_alias_exact.gpu_modified_non_owners += non_owners;
+		}
+		if (verdict == DccAliasExact::Verdict::Accept) {
+			if (aliased != nullptr) {
+				*aliased = true;
+			}
+			if (exact != nullptr) {
+				*exact = true;
+			}
+			return false;
+		}
+		// The first refusals of each kind, with every image over the metadata.
+		static std::atomic<uint32_t> logged[3] {};
+		if (logged[static_cast<size_t>(verdict)].fetch_add(1, std::memory_order_relaxed) < 6) {
+			std::fprintf(stderr,
+			             "DccAliasExact: metadata 0x%016" PRIx64 "+0x%" PRIx64
+			             " kept on the CPU path (%s)%s:",
+			             range.address, range.size,
+			             verdict == DccAliasExact::Verdict::RefuseTarget ? "the target overlaps it"
+			                                                             : "an image owns its bytes",
+			             overflowed ? " (more than 16 images)" : "");
+			for (const auto other: images) {
+				const auto* image = m_slot_images.try_get(other);
+				if (image == nullptr) {
+					continue;
+				}
+				std::fprintf(stderr,
+				             " [data 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt=%u target=%d gpu_mod=%d "
+				             "owns=%d buf_mod=%d cpu_dirty=%d]",
+				             image->info.data.address, image->info.data.size, image->info.extent.width,
+				             image->info.extent.height, static_cast<uint32_t>(image->backing.format),
+				             other == id ? 1 : 0, image->IsGpuModified() ? 1 : 0,
+				             image->OwnsBytesIn(range.address, range.size) ? 1 : 0,
+				             image->IsBufferModified() ? 1 : 0, image->IsCpuDirty() ? 1 : 0);
+			}
+			std::fprintf(stderr, "\n");
+		}
+		return true;
+	}
 	if (relaxed == 0) {
 		return true;
 	}
@@ -6737,6 +6812,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	// KYTY_DCC_GPU_WIDE (textureCache.h): what this inspection was accepted through.
 	bool        wide_aliased  = false;
 	bool        wide_mismatch = false;
+	bool        alias_exact   = false; // accepted through KYTY_DCC_ALIAS_EXACT (ryS3)
 	bool        watch_reused  = false; // reused only through the metadata watch (KYTY_DCC_GPU_WIDE)
 	const auto& view = desc.view_info;
 	if (!helper.Available()) {
@@ -6764,7 +6840,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	};
 	{
 		std::scoped_lock lock {m_lock};
-		if (MetadataAliasBlocks(id, range, &wide_aliased)) {
+		if (MetadataAliasBlocks(id, range, &wide_aliased, &alias_exact)) {
 			return Event::DccFallbackMetadataAliased;
 		}
 		// A retained inspection of an unchanged slice leaves consumed keys (0xFF), nonuniform
@@ -6903,7 +6979,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 			case Support::Format: return Event::DccFallbackFormat;
 			case Support::Unsupported: return Event::DccFallbackUnsupported;
 		}
-		if (MetadataAliasBlocks(id, range, &wide_aliased)) {
+		if (MetadataAliasBlocks(id, range, &wide_aliased, &alias_exact)) {
 			return Event::DccFallbackMetadataAliased;
 		}
 		return std::nullopt;
@@ -6942,9 +7018,16 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	// KYTY_DCC_GPU_WIDE_VERIFY: the CPU fallback's decision per slice, from the bytes it would read
 	// (after the same drain), for an inspection accepted only through KYTY_DCC_GPU_WIDE.
 	const bool           wide_used = wide_aliased || wide_mismatch || keep_keys;
+	// KYTY_DCC_ALIAS_EXACT=verify: the same comparison for an inspection the exact rule accepted.
+	const bool exact_verify = alias_exact && static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get()) ==
+	                                             DccAliasExact::Mode::Verify;
 	std::vector<uint8_t> wide_expected;
-	if (wide_used && m_dcc_gpu_wide_verify != 0) {
-		m_buffer_cache.ReadMemory(range.address, range.size, false);
+	if (wide_used && (m_dcc_gpu_wide_verify != 0 || exact_verify)) {
+		{
+			const CpGaps::SiteScope site(cmask ? CpGaps::Site::CmaskReadback
+			                                   : CpGaps::Site::DccReadback);
+			m_buffer_cache.ReadMemory(range.address, range.size, false);
+		}
 		wide_expected.resize(count);
 		std::vector<uint8_t> bytes(slice_size);
 		for (uint32_t slice = 0; slice < count; ++slice) {
@@ -7006,7 +7089,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		}
 		if (decisions != nullptr) {
 			RecordDccWideVerify(decisions, decision_offset, std::move(wide_expected), range,
-			                    static_cast<uint32_t>(desc.type));
+			                    static_cast<uint32_t>(desc.type), exact_verify);
 		}
 	}
 	CommitGpuWrite(image);
@@ -7095,10 +7178,11 @@ void TextureCache::ReportDccWide() {
 
 void TextureCache::RecordDccWideVerify(const uint8_t* decisions, uint64_t download_offset,
                                        std::vector<uint8_t> expected, GuestRange range,
-                                       uint32_t type) {
+                                       uint32_t type, bool exact) {
 	auto& download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
 	m_scheduler.DeferOperation(
-	    [this, &download, decisions, download_offset, expected = std::move(expected), range, type] {
+	    [this, &download, decisions, download_offset, expected = std::move(expected), range, type,
+	     exact] {
 		    download.Invalidate(download_offset, uint64_t {16} * expected.size());
 		    uint32_t wrong = 0;
 		    for (size_t slice = 0; slice < expected.size(); ++slice) {
@@ -7107,6 +7191,10 @@ void TextureCache::RecordDccWideVerify(const uint8_t* decisions, uint64_t downlo
 			    wrong += (groups != 0) != (expected[slice] != 0) ? 1u : 0u;
 		    }
 		    m_dcc_wide_totals.verify_checks.fetch_add(expected.size(), std::memory_order_relaxed);
+		    if (exact) {
+			    m_dcc_alias_exact_verify.checks.fetch_add(expected.size(), std::memory_order_relaxed);
+			    m_dcc_alias_exact_verify.mismatches.fetch_add(wrong, std::memory_order_relaxed);
+		    }
 		    if (wrong == 0) {
 			    return;
 		    }
@@ -7276,9 +7364,46 @@ void TextureCache::DccKnownAliasedDiag(const GuestRange& range, const ImageDesc&
 	std::fflush(stderr);
 }
 
+// nps5 ryS3: KYTY_DCC_ALIAS_EXACT counters (GPU thread).
+void TextureCache::DccAliasExactNoteReadback(uint64_t ns) {
+	m_dcc_alias_exact.fallback_readbacks++;
+	m_dcc_alias_exact.fallback_readback_ns += ns;
+}
+
+void TextureCache::DccAliasExactReport() {
+	const auto mode = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	if (!g_dcc_alias_exact_present && mode == DccAliasExact::Mode::Off) {
+		return;
+	}
+	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	const uint64_t flips = FaultCost::Frame();
+	if (m_dcc_alias_exact_report_ns == 0) {
+		m_dcc_alias_exact_report_ns = now;
+		m_dcc_alias_exact_flips     = flips;
+		m_dcc_alias_exact           = {};
+		return;
+	}
+	if (now - m_dcc_alias_exact_report_ns < 10'000'000'000ll) {
+		return;
+	}
+	const auto line = DccAliasExact::FormatLine(
+	    mode, static_cast<double>(now - m_dcc_alias_exact_report_ns) * 1e-9,
+	    flips - m_dcc_alias_exact_flips, m_dcc_alias_exact,
+	    m_dcc_alias_exact_verify.checks.load(std::memory_order_relaxed),
+	    m_dcc_alias_exact_verify.mismatches.load(std::memory_order_relaxed));
+	std::fputs(line.c_str(), stdout);
+	std::fflush(stdout);
+	m_dcc_alias_exact_report_ns = now;
+	m_dcc_alias_exact_flips     = flips;
+	m_dcc_alias_exact           = {};
+}
+
 void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer, MetadataNoop* noop) {
 	ImageWatch("image DCC clear materialize", m_slot_images[id]);
+	DccAliasExactReport(); // nps5 ryS3: every 10 s while KYTY_DCC_ALIAS_EXACT is set
 	if (noop != nullptr) {
 		*noop = {};
 	}
@@ -7569,8 +7694,15 @@ void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
 		                                            : std::chrono::steady_clock::time_point {};
 		{
 			Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::DccFallback);
+			// nps5 ryS3: the readback's wall time per pass (KYTY_CP_PASS_STATS nested_dcc) and in
+			// the DccAliasExact line.
+			const CpGaps::SiteScope site(CpGaps::Site::DccReadback);
 			const auto                rb_start = std::chrono::steady_clock::now();
 			m_buffer_cache.ReadMemory(range.address, range.size, false);
+			DccAliasExactNoteReadback(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+			                                                         rb_start)
+			        .count()));
 			if (m_dcc_known_fill_aliased != 0) {
 				g_clear_meta.dcc_readbacks.fetch_add(1, std::memory_order_relaxed);
 				g_clear_meta.dcc_readback_ns.fetch_add(
@@ -7991,7 +8123,13 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 		Profiler::CountFrameEvent(Event::CmaskFastClearReadbacks);
 		{
 			Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::DccFallback);
+			const CpGaps::SiteScope   site(CpGaps::Site::CmaskReadback); // nps5 ryS3
+			const auto                rb_start = std::chrono::steady_clock::now();
 			m_buffer_cache.ReadMemory(metadata.address, metadata.size, false);
+			DccAliasExactNoteReadback(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+			                                                         rb_start)
+			        .count()));
 		}
 		std::vector<uint32_t> words(metadata.size / sizeof(uint32_t));
 		if (!LibKernel::Memory::TryReadBacking(metadata.address, words.data(), metadata.size)) {
