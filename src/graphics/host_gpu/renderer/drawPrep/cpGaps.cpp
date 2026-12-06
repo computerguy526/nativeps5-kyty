@@ -65,6 +65,7 @@ DrawCommitScope::DrawCommitScope() noexcept {
 		for (size_t i = 0; i < kPassNestedCats.size(); i++) {
 			m_nested_start[i] = m_state->ledger.InCommit(kPassNestedCats[i]);
 		}
+		m_site_start = m_state->sites.ticks;
 	}
 }
 
@@ -85,6 +86,7 @@ DrawCommitScope::~DrawCommitScope() {
 		m_sample.nested_side    = nested[2];
 		m_sample.nested_upload  = nested[3];
 		m_sample.nested_fault   = nested[4];
+		m_sample.nested_site    = m_state->sites.Since(m_site_start);
 	}
 	auto& totals = m_state->draw_pass_totals;
 	auto* bucket = &totals.back();
@@ -109,6 +111,9 @@ DrawCommitScope::~DrawCommitScope() {
 	bucket->nested_side += m_sample.nested_side;
 	bucket->nested_upload += m_sample.nested_upload;
 	bucket->nested_fault += m_sample.nested_fault;
+	for (size_t i = 0; i < SiteCount; i++) {
+		bucket->nested_site[i] += m_sample.nested_site[i];
+	}
 }
 
 const char* CatName(Cat cat) noexcept {
@@ -310,6 +315,25 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 	}
 	// The console and the emulator log (the launcher's console is not kept).
 	Log::WriteToConsoleAndLog(line + "\n");
+	// nps5 ryS3: named sites (only when one was entered in the interval).
+	{
+		std::string sites;
+		for (size_t i = 0; i < SiteCount; i++) {
+			if (state.sites.calls[i] == 0) {
+				continue;
+			}
+			std::snprintf(text, sizeof(text), " %s %.2f/f %.3f ms/f", SiteName(static_cast<Site>(i)),
+			              static_cast<double>(state.sites.calls[i]) / frames,
+			              static_cast<double>(state.sites.ticks[i]) * ms_tick);
+			sites += text;
+		}
+		if (!sites.empty()) {
+			std::snprintf(text, sizeof(text), "CpGapsSites %.0fs:", seconds);
+			Log::WriteToConsoleAndLog(std::string(text) + sites + "\n");
+		}
+		state.sites.ticks = {};
+		state.sites.calls = {};
+	}
 	for (size_t i = 0; i < state.draw_pass_totals.size(); ++i) {
 		auto& pass = state.draw_pass_totals[i];
 		if (pass.draws == 0) {
@@ -322,7 +346,8 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		    "rebind_ms/frame=%.3f shader_tables/frame=%.1f shader_bytes/frame=%.0f "
 		    "potential_tables_saved/frame=%.1f potential_bytes_saved/frame=%.0f "
 		    "nested_protect_ms/frame=%.3f nested_drain_ms/frame=%.3f nested_side_ms/frame=%.3f "
-		    "nested_upload_ms/frame=%.3f nested_fault_ms/frame=%.3f\n",
+		    "nested_upload_ms/frame=%.3f nested_fault_ms/frame=%.3f nested_dcc_ms/frame=%.3f "
+		    "nested_cmask_ms/frame=%.3f\n",
 		    i + 1 == state.draw_pass_totals.size() ? "overflow"
 		    : key.width == 0                       ? "unclassified"
 		                                           : "attachments",
@@ -339,7 +364,10 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		    static_cast<double>(pass.nested_drain) * ms_tick,
 		    static_cast<double>(pass.nested_side) * ms_tick,
 		    static_cast<double>(pass.nested_upload) * ms_tick,
-		    static_cast<double>(pass.nested_fault) * ms_tick);
+		    static_cast<double>(pass.nested_fault) * ms_tick,
+		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::DccReadback)]) * ms_tick,
+		    static_cast<double>(pass.nested_site[static_cast<size_t>(Site::CmaskReadback)]) *
+		        ms_tick);
 		pass = {};
 	}
 	std::fflush(stdout);

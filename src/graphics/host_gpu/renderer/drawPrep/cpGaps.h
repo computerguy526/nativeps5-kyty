@@ -278,6 +278,51 @@ enum class Event : uint8_t {
 };
 constexpr size_t EventCount = static_cast<size_t>(Event::Count);
 
+// nps5 ryS3: named call sites whose wall time (inclusive: the GPU wait, the readback's recording
+// and its publication) is measured where they are entered, so a pass's nested GPU waits can be
+// attributed to the caller (CpPass "nested_<site>_ms/frame", one "CpGapsSites" line per interval):
+// DccReadback / CmaskReadback = TextureCache's CPU fallback of a colour fast-clear decision (and
+// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this thread.
+enum class Site : uint8_t { DccReadback, CmaskReadback, Count };
+constexpr size_t SiteCount = static_cast<size_t>(Site::Count);
+[[nodiscard]] constexpr const char* SiteName(Site site) noexcept {
+	switch (site) {
+		case Site::DccReadback: return "dcc";
+		case Site::CmaskReadback: return "cmask";
+		case Site::Count: break;
+	}
+	return "?";
+}
+
+// Outermost-entry wall time and calls per site (a site re-entered inside itself counts once).
+struct SiteLedger {
+	std::array<uint64_t, SiteCount> ticks {};
+	std::array<uint64_t, SiteCount> calls {};
+	std::array<uint32_t, SiteCount> depth {};
+
+	// True when this entry is the outermost one of `site` (the caller times it).
+	[[nodiscard]] bool Enter(Site site) noexcept {
+		return depth[static_cast<size_t>(site)]++ == 0;
+	}
+	void Exit(Site site, bool outermost, uint64_t elapsed) noexcept {
+		const auto i = static_cast<size_t>(site);
+		depth[i]--;
+		if (outermost) {
+			ticks[i] += elapsed;
+			calls[i]++;
+		}
+	}
+	// Ticks since `start` (a copy of `ticks`) per site.
+	[[nodiscard]] std::array<uint64_t, SiteCount> Since(
+	    const std::array<uint64_t, SiteCount>& start) const noexcept {
+		std::array<uint64_t, SiteCount> delta {};
+		for (size_t i = 0; i < SiteCount; i++) {
+			delta[i] = ticks[i] > start[i] ? ticks[i] - start[i] : 0;
+		}
+		return delta;
+	}
+};
+
 // The GPU thread's ledger (null on every other thread, and while the diagnostic is off).
 // KYTY_CP_PASS_STATS=1 (with KYTY_CP_GAP_STATS=1): draw commits by the final draw's attachment
 // signature.
@@ -307,6 +352,8 @@ struct DrawPassSample {
 	uint64_t nested_side    = 0;
 	uint64_t nested_upload  = 0;
 	uint64_t nested_fault   = 0;
+	// nps5 ryS3: SiteLedger ticks inside this commit, per site.
+	std::array<uint64_t, SiteCount> nested_site {};
 };
 
 struct DrawPassTotals {
@@ -325,6 +372,7 @@ struct DrawPassTotals {
 	uint64_t    nested_side            = 0;
 	uint64_t    nested_upload          = 0;
 	uint64_t    nested_fault           = 0;
+	std::array<uint64_t, SiteCount> nested_site {};
 };
 
 struct ThreadState {
@@ -338,6 +386,7 @@ struct ThreadState {
 	std::array<uint64_t, CatCount> cpu_wall {};
 	std::array<uint32_t, CatCount> cpu_depth {};
 	DrawPassSample*                draw_pass_sample = nullptr;
+	SiteLedger                     sites; // nps5 ryS3
 	// Last entry is the overflow bucket.
 	std::array<DrawPassTotals, 33> draw_pass_totals {};
 };
@@ -426,6 +475,37 @@ private:
 	DrawPassSample          m_sample;
 	uint64_t                m_start = 0;
 	std::array<uint64_t, 5> m_nested_start {};
+	std::array<uint64_t, SiteCount> m_site_start {};
+};
+
+// nps5 ryS3: times one entry of a named site on the GPU thread (nothing elsewhere or while
+// KYTY_CP_GAP_STATS is off).
+class SiteScope {
+public:
+	explicit SiteScope(Site site) noexcept: m_site(site) {
+		if (Enabled()) [[unlikely]] {
+			m_state = t_state;
+			if (m_state != nullptr) {
+				m_outermost = m_state->sites.Enter(site);
+				if (m_outermost) {
+					m_start = Tsc();
+				}
+			}
+		}
+	}
+	~SiteScope() {
+		if (m_state != nullptr) [[unlikely]] {
+			m_state->sites.Exit(m_site, m_outermost, m_outermost ? Tsc() - m_start : 0);
+		}
+	}
+	SiteScope(const SiteScope&)            = delete;
+	SiteScope& operator=(const SiteScope&) = delete;
+
+private:
+	ThreadState* m_state     = nullptr;
+	uint64_t     m_start     = 0;
+	Site         m_site;
+	bool         m_outermost = false;
 };
 
 [[nodiscard]] inline DrawPassSample* CurrentDrawPassSample() noexcept {
