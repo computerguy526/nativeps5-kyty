@@ -2,6 +2,7 @@
 
 #include "common/guestAddress.h" // nps5: guest bytes are at guest + bias
 #include "common/hangTrace.h"
+#include "common/limiter.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/timer.h"
@@ -528,6 +529,8 @@ uint64_t EopCompletionClock::DeferredValue(uint64_t tick, uint64_t record_value)
 			m_deferred_group =
 			    EopTimestamps::CompletionGroup::Make(m_deferred_previous_end, first, last, now);
 			m_deferred_previous_end = m_deferred_group.gpu_end;
+			// KYTY_LIMITER: the GPU was busy over this group (reference-clock ticks).
+			Common::Limiter::NoteGpuBusyRef(m_deferred_group.gpu_begin, m_deferred_group.gpu_end, now);
 			m_deferred_group_tick   = tick;
 			m_deferred_groups++;
 			m_deferred_span_sum += m_deferred_group.gpu_end - m_deferred_group.gpu_begin;

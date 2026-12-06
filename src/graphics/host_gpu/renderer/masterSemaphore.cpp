@@ -245,6 +245,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
+	// KYTY_LIMITER: a wait that blocks on the newest submitted tick empties the queue (a full drain).
+	if (tick + 1 >= CurrentTick()) {
+		Common::Limiter::NoteFullDrain();
+	}
 	std::optional<GpuWaitCallers::Probe> caller_probe;
 	if (GpuWaitCallers::Enabled() && GuestGpu::IsGpuThread()) {
 		caller_probe.emplace();

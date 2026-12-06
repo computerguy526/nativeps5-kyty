@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/flightRec.h"
+#include "common/limiter.h"
 #include "common/guestAddress.h" // nps5: guest addresses are dereferenced at guest + bias
 #include "common/hangTrace.h"
 #include "common/hangWatchdog.h"
@@ -1322,6 +1323,7 @@ static CpLeadWait WaitCpLeadTick(CommandScheduler& scheduler, uint64_t tick, uin
 		return CpLeadWait::NotDispatched;
 	}
 	const CpGaps::Scope   gap(CpGaps::Cat::GpuWaitOther);
+	const Common::Limiter::Scope lead_bound(Common::Limiter::Bucket::WaitLead); // not SYNC: GPU evidence
 	const auto            semaphore = master.Handle();
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
@@ -2378,7 +2380,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (HangTrace::Enabled()) {
 		submission.enqueue_ns = HangTrace::NowNs();
 	}
-	if (PaceLog::Enabled()) {
+	if (PaceLog::Enabled() || Common::Limiter::Enabled()) {
 		submission.pace_enqueue_ns = PaceLog::NowNs();
 	}
 	Common::LockGuard lock(m_queue_mutex);
@@ -2437,6 +2439,7 @@ void GuestGpu::ThreadRun(void* data) {
 	Common::PlaceCurrentThread(Common::ThreadRole::Cp);
 	// KYTY_CP_GAP_STATS (drawPrep/cpGaps.h): this thread's time by cause.
 	CpGaps::AttachThread();
+	Common::Limiter::AttachCpThread(); // KYTY_LIMITER (common/limiter.h)
 	g_gpu_thread = true;
 	g_gpu_state  = gpu;
 	// KYTY_LIVE_FILE (common/liveSwitch.h): live switches, applied at this thread's flips.
@@ -2750,6 +2753,7 @@ bool GuestGpu::Process(Submission& submission) {
 		ImgSide::OnFrame();
 		NoteCubeFrame();
 		CpGaps::NoteFrame();
+		Common::Limiter::NoteFrame();
 		Common::PrepPhases::NoteFrame();
 	}
 	if (first_slice && RepeatTrace::Enabled()) {
@@ -2765,6 +2769,7 @@ bool GuestGpu::Process(Submission& submission) {
 	if (first_slice) {
 		submission.started = true;
 		if (submission.type == SubmissionType::Graphics) {
+			Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 			PaceLog::NoteCpSubmission(submission.pace_enqueue_ns, submission.reset_processor);
 		}
 		cp.SetSubmitId(++m_submit_id);
@@ -2893,8 +2898,11 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 			ImgSide::OnFrame();
 			NoteCubeFrame();
 			CpGaps::NoteFrame();
+			Common::Limiter::NoteFrame();
 			Common::PrepPhases::NoteFrame();
 		}
+		// After the frame boundary: the age belongs to the frame this submission starts.
+		Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 	}
 	cp.BufferInit();
 	// KYTY_PM4_BARRIERS=guest (render.h): as in Process.

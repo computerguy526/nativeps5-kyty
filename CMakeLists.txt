@@ -750,6 +750,10 @@ target_include_directories(compile_progress_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(cp_lead_bound_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpLeadBoundTests.cpp")
 target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
+add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
+target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # perfmode: scenery keys + scene-gated draw skip (renderer/sceneSkip.h, header only core), no GPU.
 add_executable(scene_skip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SceneSkipTests.cpp")
 target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")

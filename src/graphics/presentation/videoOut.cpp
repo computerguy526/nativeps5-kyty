@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "common/limiter.h"
 #include "graphics/loadCard.h"
 #include "graphics/presentation/autoCap.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -1786,15 +1787,29 @@ bool FlipQueue::Flip() {
 	}
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
+	const bool limiter_on = Common::Limiter::Enabled();
+	uint64_t   hold_ns    = 0;
 	for (auto& request: m_requests) {
 		if (request.group == group) {
 			EXIT_IF(count == requests.size());
 			request.state = RequestState::Presenting;
 			requests[count++] = request;
 			g_pace_flip_ready.store(request.ready_tick, std::memory_order_relaxed);
+			if (limiter_on && request.ready_tick != 0) {
+				// KYTY_LIMITER: how long the ready frame waited for the vblank grid / a frame limit.
+				const auto freq = Common::Timer::QueryPerformanceFrequency();
+				const auto now  = Common::Timer::QueryPerformanceCounter();
+				if (freq != 0 && now > request.ready_tick) {
+					hold_ns = std::max(hold_ns, static_cast<uint64_t>(static_cast<double>(now - request.ready_tick) *
+					                                                  1e9 / static_cast<double>(freq)));
+				}
+			}
 		}
 	}
 	m_mutex.Unlock();
+	if (hold_ns != 0) {
+		Common::Limiter::NoteHold(hold_ns);
+	}
 
 	// Lock each port in bus order, then present and complete the whole group at one Vblank.
 	// KYTY_PRESENT_PORT_UNLOCKED=1 (default off): present without the port locks (the frames belong to
@@ -1927,6 +1942,7 @@ bool FlipQueue::Flip() {
 		Graphics::EopTimestamps::OnGuestFlip();
 		Profiler::PublishFrameWork();
 		HangTrace::RecordFlip();
+		Common::Limiter::NotePresented(); // KYTY_LIMITER present interval
 		m_presenter.Renderer().GetTextureCache().AdvanceFrame();
 		m_presenter.Renderer().GetBufferCache().AdvanceFrame();
 
