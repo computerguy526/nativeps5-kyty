@@ -10,6 +10,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "KillExitSplitFixture.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -75,14 +76,27 @@ void TestGlyphShape() {
 	Check(r.sites == 3u && r.loop_sites == 1u && r.gateways == 1u && r.tail_copies == 2u,
 	      "glyph shape: 3 kill branches, 1 in the loop, 1 gateway, 2 tail copies");
 	Check(Structures(r.code) && r.blocks_after > 0u, "glyph shape: the rewritten CFG structures");
-	Check(r.code.size() == code.size() + 11u, "glyph shape: 11 words appended (gateway 3, tails 2 x 4)");
-	// Only branch words of the original change (in place), and the trailer stays last.
-	const size_t trailer = 2;
-	bool         only_sopp = true;
-	for (size_t i = 0; i + trailer < code.size(); i++) {
-		if (code[i] != r.code[i] && (r.code[i] >> 23u) != 0x17fu) only_sopp = false;
+	Check(r.code.size() == code.size() + 10u, "glyph shape: 10 words added (gateway 2 + its tail 4, a tail copy 4)");
+	// Every original instruction that is not a branch is still there, in the same order, and the
+	// words after the code stay last.
+	{
+		SR::Decoder::Program a;
+		SR::Decoder::Program b;
+		SR::Decoder::DecodeProgram(code, a);
+		SR::Decoder::DecodeProgram(r.code, b);
+		size_t at      = 0;
+		bool   ordered = true;
+		for (const auto& inst: a.instructions) {
+			if (inst.family == SR::Decoder::Family::SOPP) continue;
+			while (at < b.instructions.size() &&
+			       !std::equal(inst.raw, inst.raw + inst.word_count, b.instructions[at].raw)) {
+				at++;
+			}
+			if (at == b.instructions.size()) ordered = false;
+			else at++;
+		}
+		Check(ordered, "glyph shape: the original instructions keep their order");
 	}
-	Check(only_sopp, "glyph shape: only SOPP words of the original change");
 	Check(r.code[r.code.size() - 1] == code[code.size() - 1] && r.code[r.code.size() - 2] == code[code.size() - 2],
 	      "glyph shape: the words after the code stay after the rewritten code");
 	const auto again = KillExits::Split(r.code);
@@ -95,23 +109,27 @@ void TestGlyphShape() {
 	Check(bad == 0u && runs > 1000u && killed_in_loop > 0u, "glyph shape: same visible result on the grid");
 
 	// Two broken rewrites must be caught by the same comparison.
-	auto inverted_gateway = r.code;
-	for (size_t i = 0; i + 1 < inverted_gateway.size(); i++) {
-		if ((inverted_gateway[i] >> 16u) == 0xbf12u) { // S_CMP_EQ_U64
-			inverted_gateway[i + 1] = (inverted_gateway[i + 1] & 0xff00ffffu) | (0x04u << 16u);
+	size_t gateway = 0;
+	for (size_t i = 0; i < r.code.size(); i++) {
+		if ((r.code[i] >> 16u) == 0xbf12u) { // S_CMP_EQ_U64 of the gateway
+			gateway = i;
 			break;
 		}
 	}
+	Check(gateway != 0u, "glyph shape: gateway found");
+	auto inverted_gateway = r.code;
+	inverted_gateway[gateway + 1] = (inverted_gateway[gateway + 1] & 0xff00ffffu) | (0x05u << 16u); // SCC1
 	Check(KillExitFixture::CompareOnGrid(code, inverted_gateway, runs, killed_in_loop) > 0u,
 	      "mutant: a gateway that kills the live waves is caught");
-	auto inverted_site = r.code;
-	for (size_t i = 0; i < code.size(); i++) {
-		if (code[i] != r.code[i] && r.code[i] == 0xbf800000u) { // the in-loop S_NOP
-			inverted_site[i] = 0xbf850000u | (code[i] & 0xffffu); // S_CBRANCH_SCC1 to the tail
+	auto kill_live = r.code;
+	for (size_t i = 0; i < gateway; i++) {
+		if (r.code[i] == 0xbf800000u && code[i] != r.code[i]) { // the in-loop S_NOP
+			const auto simm = static_cast<uint16_t>(static_cast<int32_t>(gateway + 2) - static_cast<int32_t>(i) - 1);
+			kill_live[i]    = 0xbf850000u | simm; // S_CBRANCH_SCC1 to the gateway's tail
 			break;
 		}
 	}
-	Check(KillExitFixture::CompareOnGrid(code, inverted_site, runs, killed_in_loop) > 0u,
+	Check(KillExitFixture::CompareOnGrid(code, kill_live, runs, killed_in_loop) > 0u,
 	      "mutant: an in-loop kill on the wrong condition is caught");
 }
 

@@ -11,12 +11,12 @@
 // then runs as one switch over all its blocks with every register a variable (a vector-glyph
 // pixel shader: 109 blocks, 7 loops, 0.3-1.7 s per command buffer instead of a few ms).
 //
-// The rewrite APPENDS code after the last instruction and changes branch words in place, so every
-// original instruction keeps its pc:
+// The rewrite moves no instruction relative to another: it inserts a gateway before one block,
+// appends copies of K after the last instruction and re-encodes every direct branch:
 //  - a kill site outside loops gets a private copy of K (the first one keeps K);
 //  - a kill site inside a loop L becomes S_NOP, and L's single exit edge (the taken edge of an
-//    `S_CBRANCH_SCC0 T`) goes to an appended gateway X = `S_CMP_EQ_U64 sL, 0;
-//    S_CBRANCH_SCC1 K'; S_BRANCH T` (K' a private copy of K).
+//    `S_CBRANCH_SCC0 T`) goes to a gateway X = `S_CMP_EQ_U64 sL, 0; S_CBRANCH_SCC0 T; K'` placed
+//    right before T (K' a private copy of K; the instruction before T must not fall through).
 // Equivalence (outputs): a kill branch is taken iff its S_ANDN2_B64 left sL == 0. sL is written
 // nowhere else (checked) and S_ANDN2_B64 keeps 0, so once 0 it stays 0. In the original the wave
 // then ends in K: no further side effect, every lane discarded (exec 0, done export with the
@@ -25,11 +25,14 @@
 // every path that took no kill branch sL is nonzero (a pixel wave starts with live lanes), so X
 // passes the exit on to T with SCC = (sL == 0) = 0, which is what the S_CBRANCH_SCC0 exit edge
 // had; the instruction after a removed branch must write SCC before reading it (checked). Copies
-// of K hold no pc-relative content; programs with S_GETPC_B64 / S_SETPC_B64 are left alone, as
-// the words after the code (the metadata trailer) move behind the appended code.
+// of K hold no pc-relative content. Instructions move, so programs with pc-relative code other
+// than direct branches (S_GETPC_B64, S_SETPC_B64, subvector loops, anything the decoder does not
+// know) are left alone; the words after the code (the metadata trailer) move behind it.
 // Cost: a wave whose lanes all die inside L finishes L's iterations before it ends (loop caps
 // still apply). The rewrite is used only when the original CFG does not structure and the
 // rewritten one does (CFG::Structurize, same options); otherwise the code is kept.
+//
+// The rewritten blocks keep the order of their dominators (checked: SPIR-V requires it).
 //
 // Outside the codegen source set (src/codegen_version.cmake): the codegen fingerprint does not
 // change. A listed program's code, part of its program-cache key, is the rewritten code, so its
@@ -135,8 +138,7 @@ using SR::Decoder::Opcode;
 using SR::Decoder::OperandKind;
 
 constexpr uint32_t SoppOpNop         = 0x00;
-constexpr uint32_t SoppOpBranch      = 0x02;
-constexpr uint32_t SoppOpCbranchScc1 = 0x05;
+constexpr uint32_t SoppOpCbranchScc0 = 0x04;
 constexpr uint32_t SopcOpCmpEqU64    = 0x12;
 constexpr uint32_t InlineZero        = 0x80;
 constexpr uint32_t MaxAppendWords    = 4096;
@@ -250,11 +252,19 @@ inline bool IsKillTail(const SR::Decoder::Program& program, const SR::CFG::Basic
 	       end.opcode == Opcode::S_ENDPGM;
 }
 
+// The rewritten program structures, and its blocks are laid out after their dominators (the order
+// the SPIR-V back end emits them in; SPIR-V requires it).
 inline bool Structures(std::span<const uint32_t> code, uint32_t* blocks = nullptr) {
 	SR::Decoder::Program program;
 	SR::Decoder::DecodeProgram(code, program);
 	auto graph = SR::CFG::BuildGraph(program);
 	if (graph.irreducible || graph.unsupported) return false;
+	for (const auto& block: graph.blocks) {
+		for (const auto dominator: block.dominators) {
+			const auto* d = graph.FindBlock(dominator);
+			if (d == nullptr || d->start_pc > block.start_pc) return false;
+		}
+	}
 	if (!SR::CFG::Structurize(graph)) return false;
 	if (blocks != nullptr) *blocks = static_cast<uint32_t>(graph.blocks.size());
 	return true;
@@ -279,8 +289,9 @@ inline Result Split(std::span<const uint32_t> code) {
 		if (inst.opcode == Opcode::UNKNOWN || inst.opcode == Opcode::UNSUPPORTED) {
 			return refuse("an instruction the decoder does not know");
 		}
-		if (inst.opcode == Opcode::S_GETPC_B64 || inst.opcode == Opcode::S_SETPC_B64) {
-			return refuse("pc-relative code (S_GETPC_B64 / S_SETPC_B64)");
+		if (inst.opcode == Opcode::S_GETPC_B64 || inst.opcode == Opcode::S_SETPC_B64 ||
+		    inst.opcode == Opcode::S_SUBVECTOR_LOOP_BEGIN || inst.opcode == Opcode::S_SUBVECTOR_LOOP_END) {
+			return refuse("pc-relative code other than direct branches");
 		}
 	}
 	const auto graph     = SR::CFG::BuildGraph(program);
@@ -378,7 +389,6 @@ inline Result Split(std::span<const uint32_t> code) {
 		uint32_t exit_inst = 0; // instruction index of the exit S_CBRANCH_SCC0
 		uint32_t target_pc = 0; // T
 		uint32_t tail      = 0; // the K to copy
-		uint32_t pc        = 0; // where X is appended
 	};
 	std::vector<Gateway> gateways;
 	for (const auto& site: sites) {
@@ -422,59 +432,114 @@ inline Result Split(std::span<const uint32_t> code) {
 		if (next == nullptr || use != 1) return refuse("SCC may be read after an in-loop kill branch");
 	}
 
-	// The appended code goes right after the last decoded instruction (the decoder stops at an
-	// S_ENDPGM whose next word no earlier branch targets); the words after it (the metadata
-	// trailer) follow the appended code.
+	// Layout. Every original instruction is copied in order; a gateway X and its K' go right
+	// before the loop's exit target T (so X precedes the blocks it dominates: SPIR-V wants every
+	// block after its dominator), copies of K for kill branches outside loops go after the last
+	// instruction, then the words after the code (the metadata trailer). Every direct branch is
+	// re-encoded for the new positions. The instruction before T must not fall through into it.
 	const auto& last      = program.instructions.back();
 	const auto  end_words = static_cast<size_t>(last.pc / 4u) + last.word_count;
 	if (end_words > code.size()) return refuse("decoded past the code");
-	std::vector<uint32_t> out(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(end_words));
-	const auto            retarget = [&](uint32_t inst_index, uint32_t target) {
-        const auto& inst = program.instructions[inst_index];
-        uint32_t    simm = 0;
-        if (!BranchOffset(inst.pc, target, simm)) return false;
-        auto& word = out[inst.pc / 4u];
-        word       = (word & 0xffff0000u) | simm;
-        return true;
-	};
-	const auto append_tail = [&](uint32_t tail) {
-		const auto  pc    = static_cast<uint32_t>(out.size() * 4u);
-		const auto* block = graph.FindBlock(tail);
-		for (uint32_t w = block->start_pc / 4u; w < block->end_pc / 4u; w++) out.push_back(code[w]);
-		result.tail_copies++;
-		return pc;
-	};
-	for (auto& gateway: gateways) {
-		gateway.pc         = static_cast<uint32_t>(out.size() * 4u);
-		const auto tail_pc = gateway.pc + 12u;
-		uint32_t   to_tail = 0;
-		uint32_t   to_exit = 0;
-		if (!BranchOffset(gateway.pc + 4u, tail_pc, to_tail) ||
-		    !BranchOffset(gateway.pc + 8u, gateway.target_pc, to_exit) ||
-		    !retarget(gateway.exit_inst, gateway.pc)) {
-			return refuse("a branch offset out of range");
+	const auto index_at = [&](uint32_t pc) -> int64_t {
+		for (size_t i = 0; i < program.instructions.size(); i++) {
+			if (program.instructions[i].pc == pc) return static_cast<int64_t>(i);
 		}
-		out.push_back(EncodeSopc(SopcOpCmpEqU64, live_mask, InlineZero));
-		out.push_back(EncodeSopp(SoppOpCbranchScc1, to_tail));
-		out.push_back(EncodeSopp(SoppOpBranch, to_exit));
-		append_tail(gateway.tail);
-		result.gateways++;
+		return -1;
+	};
+	const auto tail_words = [&](uint32_t tail) {
+		const auto* block = graph.FindBlock(tail);
+		return std::span<const uint32_t>(code).subspan(block->start_pc / 4u,
+		                                                (block->end_pc - block->start_pc) / 4u);
+	};
+	std::vector<uint32_t> insert_words(program.instructions.size() + 1, 0); // words placed before index i
+	for (const auto& gateway: gateways) {
+		const auto at = index_at(gateway.target_pc);
+		if (at <= 0) return refuse("no instruction at a loop exit target");
+		const auto& before = program.instructions[static_cast<size_t>(at - 1)];
+		if (before.opcode != Opcode::S_BRANCH && before.opcode != Opcode::S_ENDPGM) {
+			return refuse("a loop exit target entered by fall-through");
+		}
+		if (insert_words[static_cast<size_t>(at)] != 0u) return refuse("two loops exit to one target");
+		insert_words[static_cast<size_t>(at)] = 2u + static_cast<uint32_t>(tail_words(gateway.tail).size());
 	}
+	std::vector<uint32_t> new_pc(program.instructions.size() + 1, 0);
+	{
+		uint32_t shift = 0;
+		for (size_t i = 0; i <= program.instructions.size(); i++) {
+			shift += insert_words[i] * 4u;
+			const uint32_t old_pc = i < program.instructions.size() ? program.instructions[i].pc
+			                                                         : static_cast<uint32_t>(end_words * 4u);
+			new_pc[i] = old_pc + shift;
+		}
+	}
+	const auto moved = [&](uint32_t old_pc, uint32_t& pc) {
+		const auto at = index_at(old_pc);
+		if (at < 0) return false;
+		pc = new_pc[static_cast<size_t>(at)];
+		return true;
+	};
+	// Copies of K for the kill branches outside loops (the first branch to a tail keeps it).
 	std::vector<uint32_t> kept_tails;
+	std::vector<std::pair<uint32_t, uint32_t>> copy_of_site; // (instruction index, copy pc)
+	uint32_t end_pc = new_pc[program.instructions.size()];
 	for (const auto& site: sites) {
 		result.sites++;
-		if (site.loop >= 0) {
-			out[program.instructions[site.branch].pc / 4u] = EncodeSopp(SoppOpNop, 0);
-			continue;
-		}
+		if (site.loop >= 0) continue;
 		if (std::ranges::find(kept_tails, site.tail) == kept_tails.end()) {
 			kept_tails.push_back(site.tail);
 			continue;
 		}
-		if (!retarget(site.branch, append_tail(site.tail))) return refuse("a branch offset out of range");
+		copy_of_site.emplace_back(site.branch, end_pc);
+		end_pc += static_cast<uint32_t>(tail_words(site.tail).size()) * 4u;
 	}
-	const auto appended = out.size() - end_words;
-	if (appended > MaxAppendWords) return refuse("too much appended code");
+	std::vector<uint32_t> out;
+	out.reserve(code.size() + 64u);
+	for (size_t i = 0; i < program.instructions.size(); i++) {
+		const auto& inst = program.instructions[i];
+		if (insert_words[i] != 0u) {
+			const auto& gateway = *std::ranges::find_if(gateways, [&](const Gateway& g) {
+				return g.target_pc == inst.pc;
+			});
+			const uint32_t x_pc  = new_pc[i] - insert_words[i] * 4u;
+			uint32_t       to_t  = 0;
+			if (!BranchOffset(x_pc + 4u, new_pc[i], to_t)) return refuse("a branch offset out of range");
+			// X: S_CMP_EQ_U64 sL, 0; S_CBRANCH_SCC0 T (live lanes, SCC = 0); falls into K'.
+			out.push_back(EncodeSopc(SopcOpCmpEqU64, live_mask, InlineZero));
+			out.push_back(EncodeSopp(SoppOpCbranchScc0, to_t));
+			for (const auto w: tail_words(gateway.tail)) out.push_back(w);
+			result.gateways++;
+			result.tail_copies++;
+		}
+		const auto first = out.size();
+		for (uint32_t w = 0; w < inst.word_count; w++) out.push_back(code[inst.pc / 4u + w]);
+		if (std::ranges::any_of(sites, [&](const Site& s) { return s.loop >= 0 && s.branch == i; })) {
+			out[first] = EncodeSopp(SoppOpNop, 0); // an in-loop kill branch
+			continue;
+		}
+		if (!SR::Decoder::IsDirectBranch(inst.opcode)) continue;
+		uint32_t target = 0;
+		if (const auto gateway = std::ranges::find_if(gateways, [&](const Gateway& g) { return g.exit_inst == i; });
+		    gateway != gateways.end()) {
+			const auto at = index_at(gateway->target_pc);
+			target        = new_pc[static_cast<size_t>(at)] - insert_words[static_cast<size_t>(at)] * 4u;
+		} else if (const auto copy = std::ranges::find_if(copy_of_site, [&](const auto& c) { return c.first == i; });
+		           copy != copy_of_site.end()) {
+			target = copy->second;
+		} else if (!moved(inst.branch_target, target)) {
+			return refuse("a branch target that is not an instruction");
+		}
+		uint32_t simm = 0;
+		if (!BranchOffset(new_pc[i], target, simm)) return refuse("a branch offset out of range");
+		out[first] = (out[first] & 0xffff0000u) | simm;
+	}
+	for (const auto& site: sites) {
+		if (std::ranges::any_of(copy_of_site, [&](const auto& c) { return c.first == site.branch; })) {
+			for (const auto w: tail_words(site.tail)) out.push_back(w);
+			result.tail_copies++;
+		}
+	}
+	if (out.size() * 4u != end_pc) return refuse("layout mismatch");
+	if (out.size() - end_words > MaxAppendWords) return refuse("too much added code");
 	out.insert(out.end(), code.begin() + static_cast<std::ptrdiff_t>(end_words), code.end());
 	if (!Structures(out, &result.blocks_after)) {
 		result.reason = "the rewritten CFG does not structure either";

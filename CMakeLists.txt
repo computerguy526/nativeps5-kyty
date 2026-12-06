@@ -3826,6 +3826,12 @@ if(APPLE)
 	target_compile_definitions(precision_spirv_tests PRIVATE KYTY_GPU_DYLIB=1 PRECISION_GOLDEN="${KYTY_TESTS_DIR}/data/precision_census.golden")
 	target_link_libraries(precision_spirv_tests PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
 	target_include_directories(precision_spirv_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
+	# KYTY_KILL_EXITS_SHADERS: the kill-exit rewrite of a pixel program through the SPIR-V back end (spirv-val of the dispatcher
+	# and the structured module; tests/KillExitSpirvTests.cpp). The dylib's objects plus a main, like precision_spirv_tests.
+	add_executable(kill_exit_spirv_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KillExitSpirvTests.cpp" $<TARGET_OBJECTS:kyty_gpu>)
+	target_compile_definitions(kill_exit_spirv_tests PRIVATE KYTY_GPU_DYLIB=1)
+	target_link_libraries(kill_exit_spirv_tests PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
+	target_include_directories(kill_exit_spirv_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
 	# keyfit: kyty_spv_dump = the SPIR-V of one permutation of a program cache under the process env (tools/spirv-dump/kytySpvDump.cpp).
 	# Same sources as the dylib plus a main, like the arm64 unit-test executables, so KYTY_* codegen words act exactly as in the title.
 	add_executable(kyty_spv_dump EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/spirv-dump/kytySpvDump.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
