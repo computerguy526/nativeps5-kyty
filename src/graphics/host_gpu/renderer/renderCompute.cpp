@@ -2341,6 +2341,65 @@ static void ApplyCsImageSwap(RenderContext& context, const ShaderComputeInputInf
 	}
 }
 
+// nps5 rylight KYTY_CS_IMAGE_LOG=<cs hash>[,...] (diagnostic, default off, read once, at most 4
+// hashes; KYTY_CS_IMAGE_LOG_AFTER=<guest frame>, KYTY_CS_IMAGE_LOG_LINES=<n> default 400): one line
+// per dispatch of a listed CS with the guest frame, the T# base of every image slot (w = written)
+// and the first 8 user-data dwords, to see how a pass's resource addresses rotate frame by frame.
+static void LogCsImages(RenderContext& context, const ShaderComputeInputInfo& input) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		const char*           text = std::getenv("KYTY_CS_IMAGE_LOG");
+		std::string_view      rest(text != nullptr ? text : "");
+		while (!rest.empty() && list.size() < 4) {
+			const auto comma = rest.find(',');
+			uint64_t   hash  = 0;
+			if (MetaReadState::ParseHex(MetaReadState::Trim(rest.substr(0, comma)), 16, hash) &&
+			    hash != 0) {
+				list.push_back(hash);
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			rest.remove_prefix(comma + 1u);
+		}
+		return list;
+	}();
+	if (hashes.empty()) {
+		return;
+	}
+	const auto hash = input.stage.program->shader_hash;
+	if (std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) {
+		return;
+	}
+	static const uint64_t after = [] {
+		const char* value = std::getenv("KYTY_CS_IMAGE_LOG_AFTER");
+		return value != nullptr ? std::strtoull(value, nullptr, 0) : 0ull;
+	}();
+	static const uint64_t limit = [] {
+		const char* value = std::getenv("KYTY_CS_IMAGE_LOG_LINES");
+		return value != nullptr ? std::strtoull(value, nullptr, 0) : 400ull;
+	}();
+	static std::atomic<uint64_t> lines {0};
+	const auto frame = static_cast<uint64_t>(context.GetGpu().GetFrameNum());
+	if (frame < after || lines.load(std::memory_order_relaxed) >= limit) {
+		return;
+	}
+	lines.fetch_add(1, std::memory_order_relaxed);
+	std::string text = fmt::format("[rylight] cs-images {:016x} frame {}", hash, frame);
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	for (size_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
+		const auto t = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+		text += fmt::format(" t{}{}=0x{:x}", i, program.info.images[i].written ? "w" : "",
+		                    t.Base40());
+	}
+	text += " ud";
+	for (size_t i = 0; i < resources.user_data.size() && i < 8; i++) {
+		text += fmt::format(" {:08x}", resources.user_data[i]);
+	}
+	Log::WriteToConsoleAndLog(text + "\n");
+}
+
 static Buffer* PrefillScratch(RenderContext& context, uint32_t word, uint64_t range) {
 	struct Scratch {
 		uint32_t word   = 0;
@@ -3817,6 +3876,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (!CsImageWatches().empty()) [[unlikely]] {
 		NoteCsImageWatch(m_context, input_info, bindings); // nps5 rylight KYTY_WATCH_CS_IMAGE
 	}
+	LogCsImages(m_context, input_info); // nps5 rylight KYTY_CS_IMAGE_LOG (diagnostic)
 	if (!CsImageSwaps().empty()) [[unlikely]] {
 		ApplyCsImageSwap(m_context, input_info, bindings); // nps5 rylight KYTY_CS_IMAGE_SWAP
 	}
@@ -4797,6 +4857,7 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	if (!CsImageWatches().empty()) [[unlikely]] {
 		NoteCsImageWatch(m_context, input_info, bindings); // nps5 rylight KYTY_WATCH_CS_IMAGE
 	}
+	LogCsImages(m_context, input_info); // nps5 rylight KYTY_CS_IMAGE_LOG (diagnostic)
 	if (!CsImageSwaps().empty()) [[unlikely]] {
 		ApplyCsImageSwap(m_context, input_info, bindings); // nps5 rylight KYTY_CS_IMAGE_SWAP
 	}
