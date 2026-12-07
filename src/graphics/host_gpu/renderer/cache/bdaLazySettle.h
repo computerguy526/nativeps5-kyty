@@ -193,7 +193,8 @@ struct Program {
 	uint32_t stable      = 0; // settles in a row that added no page
 	uint32_t relearn     = 0; // synchronous settles left after a late event
 	uint32_t late_events = 0;
-	uint32_t max_stores  = 0; // most stores one settle logged
+	uint32_t max_stores  = 0; // most stores one settle logged (diagnostic)
+	uint32_t small_run   = 0; // settles in a row whose store log fit the lazy download (lazyset2)
 	bool     sticky      = false;
 };
 
@@ -268,7 +269,9 @@ public:
 		if (p.stable < kStableSettles) {
 			return Why::Unstable;
 		}
-		if (p.max_stores > kMaxLazyStores) {
+		// lazyset2: recency, not the all-time maximum (one big loading-time settle made a program
+		// synchronous for the whole session); a big settle that does happen lazily is a late event.
+		if (p.small_run < kStableSettles) {
 			return Why::StoreTail;
 		}
 		return Why::Eligible;
@@ -381,6 +384,7 @@ public:
 		p.stable = added == 0 && !observed.overflow ? p.stable + 1 : 0;
 		p.settles++;
 		p.max_stores = std::max(p.max_stores, observed.stores);
+		p.small_run  = observed.stores > kMaxLazyStores ? 0 : p.small_run + 1;
 		if (p.relearn > 0) {
 			p.relearn--;
 		}
@@ -440,6 +444,13 @@ public:
 		return due;
 	}
 	[[nodiscard]] uint64_t Flips() const noexcept { return m_flips; }
+	// lazyset2 diagnostics: every program's history (hash, Program).
+	template <typename Fn>
+	void ForEachProgram(Fn&& fn) const {
+		for (const auto& [hash, program]: m_programs) {
+			fn(hash, program);
+		}
+	}
 
 	// Counters of the current window (the 10 s line) and since start.
 	Counters& Window() noexcept { return m_window; }

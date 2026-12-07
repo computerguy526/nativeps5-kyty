@@ -10638,6 +10638,14 @@ void BufferCache::PrintBdaLazyLine(bool flip) {
 	        1000.0);
 	std::printf("%s | unmapped late pages %llu\n", line, static_cast<unsigned long long>(w.unmapped_late_pages));
 	std::fflush(stdout);
+	// lazyset2: why each program is (not) eligible, so a verify run names the blocking rule.
+	m_bda_lazy.ForEachProgram([&](uint64_t hash, const BdaLazySettle::Program& p) {
+		std::printf("BdaLazySettle program 0x%016llx: settles %u stable %u small_run %u max_stores %u cache pages %zu "
+		            "store pages %zu late_events %u -> %s\n",
+		            static_cast<unsigned long long>(hash), p.settles, p.stable, p.small_run, p.max_stores,
+		            p.cache.Size(), p.store.Size(), p.late_events, BdaLazySettle::WhyName(m_bda_lazy.Decide(hash)));
+	});
+	std::fflush(stdout);
 	m_bda_lazy.ResetWindow();
 	m_bda_lazy_print = now;
 }

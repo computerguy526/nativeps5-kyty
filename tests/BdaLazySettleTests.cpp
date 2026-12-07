@@ -497,6 +497,17 @@ int main(int argc, char** argv) {
 		big.stores   = kMaxLazyStores + 1;
 		for (int k = 0; k < 20; k++) (void)w.Settled(h, nullptr, big);
 		CHECK(w.Decide(h) == Why::StoreTail);
+		// lazyset2: recency. One big settle early in the session no longer blocks forever: 16 settles
+		// in a row that fit the lazy download make the program eligible again; a new big one blocks.
+		Tracker x;
+		for (int k = 0; k < 20; k++) (void)x.Settled(h, nullptr, Obs({CachePage(1)}));
+		CHECK(x.Decide(h) == Why::Eligible);
+		(void)x.Settled(h, nullptr, big);
+		CHECK(x.Decide(h) == Why::StoreTail && x.Find(h)->max_stores == kMaxLazyStores + 1);
+		for (int k = 0; k < 15; k++) (void)x.Settled(h, nullptr, Obs({CachePage(1)}));
+		CHECK(x.Decide(h) == Why::StoreTail);
+		(void)x.Settled(h, nullptr, Obs({CachePage(1)}));
+		CHECK(x.Decide(h) == Why::Eligible); // max_stores stays (diagnostic only)
 	}
 	// R5: a late page is counted, the program relearns; the second late event is sticky; pinned
 	{
