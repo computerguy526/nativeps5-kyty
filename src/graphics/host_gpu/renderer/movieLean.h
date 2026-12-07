@@ -48,6 +48,18 @@
 // unmapped guest memory (an EXIT and a SIGBUS in BufferCache::ObtainBufferForImage), a failure seen in 1 of 60 runs
 // without it. Counted in the 10 s line ("settle").
 //
+// Buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS=0|1|2, default 2 whenever the settle runs).
+// KYTY_MOVIE_LEAN=2 also leaves buffer bytes GPU-dirty: a compute shader binds a whole per-draw-constant buffer
+// writable (every byte marked, written or not), and the window around constants the CPU wrote once is published only
+// when a later CPU fault or command-processor read drains it; the dispatches whose reads did that while the movie
+// played are dropped, so after the movie those constants stay GPU-dirty to the end of the run and every draw reading
+// them fails its certificate. From the first lean flip on, the draw-prep commit notes the 4 KiB pages of refused reads
+// (UncleanReads, at most 64 per interval); each sweep then drops the GPU-dirty marks of a refused page the CPU owns
+// (1 and 2), and (2) queues a GPU-owned refused page that the previous sweep kept and no GPU write touched since, whose
+// writer has completed and over which no publication, readback, address writer or GPU-modified image is pending, for
+// an eager readback at the next submission (BufferCache::SettleRefusedPages / IssueEagerReadbacks): the copy the
+// dropped reader's drain made, without its GPU wait. Counted in the 10 s line ("buffers:").
+//
 // Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
 // KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),
 // KYTY_MOVIE_LEAN_ENTER_FLIPS, KYTY_MOVIE_LEAN_STALE_MS, KYTY_MOVIE_LEAN_TRACE=N (N lean frames, each the 10th of a
@@ -243,6 +255,9 @@ struct Config {
 	uint32_t            trace       = 0;
 	uint32_t            settle_ms   = 1000; // 0: no lean exit settle
 	uint32_t            settle_reads = 0;   // 1: the sweep also publishes refused buffer reads (experimental)
+	// The buffer settle (cache/settleBufferBytes.h): 0 off, 1 drop the GPU-dirty marks of CPU-owned pages, 2 also
+	// publish stuck GPU-owned pages through an eager readback.
+	uint32_t            settle_buffers = 2;
 	// Why the mode stays off although asked for (nullptr: fine).
 	const char* refused = nullptr;
 
@@ -297,6 +312,7 @@ inline Config ParseConfig(EnvFn env) {
 	number("KYTY_MOVIE_LEAN_TRACE", cfg.trace, 0, 16);
 	number("KYTY_MOVIE_LEAN_SETTLE_MS", cfg.settle_ms, 0, 600000);
 	number("KYTY_MOVIE_LEAN_SETTLE_READS", cfg.settle_reads, 0, 1);
+	number("KYTY_MOVIE_LEAN_SETTLE_BUFFERS", cfg.settle_buffers, 0, 2);
 	if (cfg.refused == nullptr && !cfg.Armed()) {
 		cfg.refused = "no keep rule (KYTY_MOVIE_LEAN_KEEP_RT or KYTY_MOVIE_LEAN_KEEP)";
 	}
@@ -568,6 +584,12 @@ struct Counters {
 	uint64_t settle_images = 0;
 	uint64_t settle_bytes  = 0;
 	uint64_t settle_reads  = 0; // refused reads published
+	// buffer settle (cache/settleBufferBytes.h)
+	uint64_t settle_buffer_pages  = 0; // refused pages the sweeps looked at
+	uint64_t settle_buffer_drops  = 0; // pages whose GPU-dirty marks went (CPU-owned)
+	uint64_t settle_buffer_bytes  = 0; // those marks' bytes
+	uint64_t settle_buffer_queued = 0; // stuck GPU-owned pages queued for an eager readback
+	uint64_t settle_buffer_copies = 0; // of them issued (copied, published when the recording completes)
 };
 
 [[nodiscard]] inline const char* PhaseName(Phase p) noexcept {
@@ -591,14 +613,16 @@ inline int FormatLine(char* out, size_t cap, const char* label, const MovieWord&
 	    " | while lean: labels eop %" PRIu64 " release_mem %" PRIu64 " event_write %" PRIu64 " write_data %" PRIu64
 	    " dma %" PRIu64 ", waits %" PRIu64 " (suspended %" PRIu64 "), flips %" PRIu64 ", draws run %" PRIu64
 	    " dispatches run %" PRIu64 " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64
-	    " KiB), published %" PRIu64 " reads",
+	    " KiB), published %" PRIu64 " reads | buffers: refused pages %" PRIu64 ", dropped %" PRIu64 " (%" PRIu64
+	    " KiB), queued %" PRIu64 ", copied %" PRIu64,
 	    label, movie.active ? "on" : "off", movie.width, movie.height, PhaseName(phase), c.flips, c.lean_flips,
 	    c.enters, c.exits, c.draws_kept, c.draws_dropped, static_cast<double>(c.draws_kept) / lf,
 	    static_cast<double>(c.draws_dropped) / lf, c.dispatches_kept, c.dispatches_dropped,
 	    static_cast<double>(c.dispatches_kept) / lf, static_cast<double>(c.dispatches_dropped) / lf, c.cs_unknown,
 	    c.passes_kept, c.passes_skipped, c.eop, c.release_mem, c.event_write, c.write_data, c.dma, c.waits,
 	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed, c.settle_sweeps,
-	    c.settle_images, c.settle_bytes >> 10u, c.settle_reads);
+	    c.settle_images, c.settle_bytes >> 10u, c.settle_reads, c.settle_buffer_pages, c.settle_buffer_drops,
+	    c.settle_buffer_bytes >> 10u, c.settle_buffer_queued, c.settle_buffer_copies);
 }
 
 // ---- process glue (movieLean.cpp) ----
@@ -638,7 +662,13 @@ void NoteResolverOp(ResolverOp op) noexcept;
 [[nodiscard]] bool SettleDue() noexcept;
 // The sweep's result (TextureCache::ReleaseSupersededGpuOwnership, reads published), for the 10 s line.
 void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept;
-// A lean period has ended in this run and KYTY_MOVIE_LEAN_SETTLE_READS=1 (one relaxed load).
+// The buffer settle's part of a sweep (BufferCache::SettleRefusedPages); `copies_total`: eager readbacks it issued so far.
+void NoteSettleBuffers(uint64_t pages, uint64_t drops, uint64_t drop_bytes, uint64_t queued,
+                       uint64_t copies_total) noexcept;
+// KYTY_MOVIE_LEAN_SETTLE_BUFFERS (0 when the mode is off).
+[[nodiscard]] uint32_t SettleBuffersMode() noexcept;
+// Refused reads are noted (one relaxed load): KYTY_MOVIE_LEAN_SETTLE_READS=1 after the first lean exit, or the buffer
+// settle on from the first lean entry (the pages refused while lean are the first sweep's).
 [[nodiscard]] bool SettleArmed() noexcept;
 // A certificate read refused for buffer GPU-dirty bytes / a pending publication (commit, GPU thread).
 void NoteUncleanRead(uint64_t begin, uint64_t size) noexcept;

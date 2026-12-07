@@ -7,6 +7,7 @@
 // LeanDropDraw / LeanDropDispatch / LeanFlip do), and a renderer stand-in that begins a rendering instance lazily at
 // the first draw into a target (as Kyty's dynamic rendering does), ends it at a dispatch or flip, and records every
 // label, fence, write and wait it executes.
+#include "graphics/host_gpu/renderer/cache/settleBufferBytes.h"
 #include "graphics/host_gpu/renderer/cache/supersededImages.h"
 #include "graphics/host_gpu/renderer/drawPrep/certUncleanDiag.h"
 #include "graphics/host_gpu/renderer/movieLean.h"
@@ -339,6 +340,187 @@ static SettleRun RunSettleModel(const Config& cfg, bool with_lean, uint32_t cpu_
 static Config LeanCfg(const char* mode = "1") {
 	return Cfg({{"KYTY_MOVIE_LEAN", mode}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080:37,3840x2160:37"}});
 }
+
+// ---- buffer settle model (cache/settleBufferBytes.h) ----
+// One buffer page S of per-draw constants that 10 draws read every frame (a certificate holds when S has no GPU-dirty
+// bytes and no publication in flight). W, a compute shader, binds the whole buffer writable every 20 frames up to the
+// movie's end (kept while lean) and does write S. D, a reader dispatch, runs every frame up to the movie's end and is
+// dropped while lean; its command-processor read of the buffer drains (publishes) the window S lies in, the path that
+// cleaned S in mode 1. After the movie neither runs, so with D dropped S stays GPU-dirty to the end of the run.
+// Versions are the truth: a read the predicates call clean while the guest bytes are not the newest is a stale read.
+namespace BufModel {
+namespace SB = Libs::Graphics::SettleBufferBytes;
+using DecideFn = SB::Action (*)(const SB::Page&, bool);
+enum class Trk : uint8_t { Clean, Cpu, Gpu };
+struct PageM {
+	Trk      trk   = Trk::Cpu;
+	bool     dirty = false;
+	uint32_t write_tick = 0, done_frame = 0; // newest GPU write registration (frame + 1), its completion frame
+	uint32_t guest_ver = 0, gpu_ver = 0, newest_ver = 0;
+	uint32_t pubs = 0;                        // publications in flight
+	struct Pub {
+		uint32_t land = 0, ver = 0, issue_tick = 0;
+	};
+	std::vector<Pub> flight;
+};
+struct Scenario {
+	bool     lean        = true;
+	uint32_t buffers     = 2;     // KYTY_MOVIE_LEAN_SETTLE_BUFFERS
+	bool     orphan      = false; // the CPU rewrites S after W's last bind through a path that leaves the byte marks
+	bool     live_writer = false; // W keeps binding the buffer every 20 frames after the movie
+	bool     slow_pub    = false; // a readback of S issued at frame 379 lands 200 frames later
+	uint32_t gpu_latency = 1;     // frames from a write's registration to its completion
+	DecideFn decide      = nullptr;
+};
+struct Out {
+	uint64_t certunclean_after_exit = 0, certunclean_last_100 = 0;
+	uint32_t drops = 0, queued = 0, copies = 0, sweeps = 0;
+	uint32_t clean_from = 0; // first frame after the exit from which every read held
+	bool     stale_read = false, overlap = false;
+};
+static SB::Action RealDecide(const SB::Page& p, bool publish) {
+	return SB::Decide(p, publish);
+}
+static void Land(PageM& s, uint32_t f, bool all) {
+	for (auto it = s.flight.begin(); it != s.flight.end();) {
+		if (all || it->land <= f) {
+			s.guest_ver = it->ver;
+			if (s.trk == Trk::Gpu && s.write_tick <= it->issue_tick && !s.dirty) s.trk = Trk::Clean;
+			it = s.flight.erase(it);
+		} else {
+			++it;
+		}
+	}
+	s.pubs = static_cast<uint32_t>(s.flight.size());
+}
+static Out Run(const Scenario& sc) {
+	const auto decide = sc.decide != nullptr ? sc.decide : RealDecide;
+	Config     cfg    = LeanCfg("2");
+	cfg.settle_buffers = sc.buffers;
+	PageM                 s;
+	SB::StuckWatch        watch;
+	SB::PublishQueue      queue;
+	Gate                  gate;
+	Settle                settle;
+	Movie                 movie;
+	Out                   out;
+	bool                  lean = false, refused_since = false, armed = false;
+	uint64_t              now  = 0;
+	const uint32_t        movie_begin = 86, movie_end = 387, frames = 32 * 43;
+	s.newest_ver = s.guest_ver = s.gpu_ver = 1; // written by the CPU at load, uploaded
+	out.clean_from = UINT32_MAX;
+	uint32_t last_unclean = 0;
+	for (uint32_t f = 0; f < frames; f++) {
+		const uint32_t tick = f + 1;
+		Land(s, f, false);
+		const bool movie_on = f >= movie_begin && f < movie_end;
+		// W: a writable binding of the whole buffer (CPU-dirty bytes uploaded first), which writes S.
+		if ((f < movie_end || sc.live_writer) && f % 20 == 0) {
+			if (s.trk == Trk::Cpu) s.gpu_ver = s.guest_ver;
+			s.trk        = Trk::Gpu;
+			s.dirty      = true;
+			s.write_tick = tick;
+			s.done_frame = f + sc.gpu_latency;
+			s.newest_ver = s.gpu_ver = s.newest_ver + 1;
+			watch.NoteWrite(0x10000, 0x8000);
+		}
+		if (sc.slow_pub && f == 379) { // an earlier reader's readback of S, landing late
+			s.flight.push_back({f + 200, s.gpu_ver, tick});
+			s.dirty = false;
+			s.pubs  = static_cast<uint32_t>(s.flight.size());
+		}
+		// D: its read of the buffer drains the window (waits for every writer, lands older publications first).
+		if (f < movie_end && !(sc.lean && lean)) {
+			Land(s, f, true);
+			if (s.dirty) {
+				s.guest_ver = s.gpu_ver;
+				s.dirty     = false;
+				s.trk       = Trk::Clean;
+			}
+		}
+		if (sc.orphan && f == 383) { // the CPU's new constants; the byte marks lag behind the tracker
+			s.trk        = Trk::Cpu;
+			s.newest_ver = s.guest_ver = s.newest_ver + 1;
+		}
+		// The draws.
+		const bool clean = !s.dirty && s.pubs == 0;
+		if (clean && s.guest_ver != s.newest_ver) out.stale_read = true;
+		if (!clean) {
+			last_unclean = f;
+			if (armed) refused_since = true; // MovieLean::NoteUncleanRead (armed from the first lean entry)
+			if (f >= movie_end) {
+				out.certunclean_after_exit += 10;
+				if (f + 100 >= frames) out.certunclean_last_100 += 10;
+			}
+		}
+		// The submission: queued pages become eager readbacks (BufferCache::IssueEagerReadbacks).
+		out.copies += queue.Offer([&](uint64_t) {
+			if (!s.dirty) return SB::PublishQueue::Result::Drop;
+			if (s.pubs != 0) out.overlap = true; // a second publication of the same bytes in flight
+			s.flight.push_back({f + 1, s.gpu_ver, tick});
+			s.pubs  = static_cast<uint32_t>(s.flight.size());
+			s.dirty = false;
+			return SB::PublishQueue::Result::Issued;
+		});
+		// The flip: gate, settle schedule, the resolver's sweep.
+		now += 23 * kMs;
+		movie.active    = movie_on;
+		const auto step = gate.OnFlip(cfg, sc.lean ? movie.Word() : 0, now);
+		armed           = armed || step.lean;
+		if (settle.OnFlip(cfg, step, now)) {
+			out.sweeps++;
+			if (cfg.settle_buffers != 0) {
+				uint64_t pages[1] = {0x11000};
+				size_t   n        = 0;
+				if (refused_since) {
+					SB::Page p;
+					p.dirty_bytes         = s.dirty;
+					p.tracker_gpu         = s.trk == Trk::Gpu;
+					p.tracker_cpu         = s.trk == Trk::Cpu;
+					p.publication_pending = s.pubs != 0;
+					p.writer_done         = f >= s.done_frame;
+					p.written_since_last  = !watch.Quiet(0x11000);
+					const auto a          = decide(p, cfg.settle_buffers == 2);
+					if (a == SB::Action::Drop) {
+						s.dirty = false;
+						out.drops++;
+					} else if (a == SB::Action::Publish) {
+						out.queued += queue.Push(0x11000) ? 1u : 0u;
+					}
+					n = 1;
+				}
+				watch.Reset(pages, n, 0x1000);
+			}
+			refused_since = false;
+		}
+		lean = step.lean;
+	}
+	if (last_unclean + 1 < frames) out.clean_from = last_unclean + 1;
+	return out;
+}
+// Rule mutations: each must break a property of the model.
+static SB::Action DropAnyTracker(const SB::Page& p, bool publish) { // drops GPU-owned bytes too
+	if (p.dirty_bytes && !p.publication_pending && p.writer_done) return SB::Action::Drop;
+	return SB::Decide(p, publish);
+}
+static SB::Action PublishUnwatched(const SB::Page& p, bool publish) { // no stuck interval
+	auto q               = p;
+	q.written_since_last = false;
+	return SB::Decide(q, publish);
+}
+static SB::Action IgnorePending(const SB::Page& p, bool publish) { // publication / readback in flight ignored
+	auto q                = p;
+	q.publication_pending = false;
+	q.readback_pending    = false;
+	return SB::Decide(q, publish);
+}
+static SB::Action CpuPageAsGpu(const SB::Page& p, bool publish) { // a CPU-owned page published (GPU bytes win)
+	auto q        = p;
+	q.tracker_gpu = p.tracker_gpu || p.tracker_cpu;
+	q.tracker_cpu = false;
+	return SB::Decide(q, publish);
+}
+} // namespace BufModel
 
 int main() {
 	// ---- the state word: bit layout shared with the runtime (recomp nps5_vp9host.c) ----
@@ -803,6 +985,179 @@ int main() {
 			step.exited = false;
 		}
 		CHECK(refused == 1 && published == 1 && !dirty);
+	}
+	// ---- buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS) ----
+	{
+		namespace SB = Libs::Graphics::SettleBufferBytes;
+		CHECK(LeanCfg("2").settle_buffers == 2 && LeanCfg().settle_buffers == 2);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "0"}})
+		          .settle_buffers == 0);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "1"}})
+		          .settle_buffers == 1);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "3"}})
+		          .mode == Mode::Off);
+		// The rule on single pages.
+		SB::Page stuck;
+		stuck.dirty_bytes = stuck.tracker_gpu = stuck.writer_done = true;
+		CHECK(SB::Decide(stuck, true) == SB::Action::Publish);
+		CHECK(SB::Decide(stuck, false) == SB::Action::Keep); // mode 1: GPU-owned bytes are never dropped
+		auto p = stuck;
+		p.written_since_last = true; // the title still writes it (or the previous sweep did not watch it)
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p                     = stuck;
+		p.publication_pending = true;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p                  = stuck;
+		p.readback_pending = true;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p                   = stuck;
+		p.unbounded_pending = true;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p             = stuck;
+		p.writer_done = false;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p            = stuck;
+		p.image_over = true;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p             = stuck;
+		p.dirty_bytes = false;
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		SB::Page orphan; // GPU-dirty marks on a page the CPU owns
+		orphan.dirty_bytes = orphan.tracker_cpu = orphan.writer_done = orphan.written_since_last = true;
+		CHECK(SB::Decide(orphan, false) == SB::Action::Drop && SB::Decide(orphan, true) == SB::Action::Drop);
+		p                     = orphan;
+		p.publication_pending = true; // its old bytes are still on their way to the backing
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p             = orphan;
+		p.tracker_cpu = false; // clean (neither CPU- nor GPU-owned): not "the CPU wrote it since"
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		p.written_since_last = false; // ... nor a GPU-owned page to publish, even when quiet
+		CHECK(SB::Decide(p, true) == SB::Action::Keep);
+		CHECK(std::strcmp(SB::ActionName(SB::Action::Publish), "publish") == 0);
+		// StuckWatch: quiet only when the previous sweep watched the page and no GPU write registered over it since.
+		SB::StuckWatch w;
+		const uint64_t pages[] = {0x40'8002'1320u, 0x40'8002'1fffu, 0x40'8002'4000u};
+		CHECK(!w.Quiet(0x40'8002'1000u)); // unwatched counts as written
+		w.Reset(pages, 3, 0x1000);
+		CHECK(w.Count() == 2 && w.Quiet(0x40'8002'1000u) && w.Quiet(0x40'8002'4000u));
+		w.NoteWrite(0x40'8000'0000u, 0x2'0000u); // a write ending right below the pages
+		CHECK(w.Quiet(0x40'8002'1000u));
+		w.NoteWrite(0x40'8002'4ff0u, 0x20); // overlaps the second page only
+		CHECK(w.Quiet(0x40'8002'1000u) && !w.Quiet(0x40'8002'4000u));
+		w.NoteWrite(0x40'8000'0000u, 0x19'0000u); // the whole-buffer binding
+		CHECK(!w.Quiet(0x40'8002'1000u));
+		w.NoteWrite(UINT64_MAX - 8, 64); // wraps: never crashes, marks nothing new
+		w.Reset(nullptr, 0, 0x1000);
+		CHECK(w.Empty() && !w.Quiet(0x40'8002'1000u));
+		std::vector<uint64_t> many;
+		for (uint64_t i = 0; i < 100; i++) many.push_back(0x1000u * (i + 1u));
+		w.Reset(many.data(), many.size(), 0x1000);
+		CHECK(w.Count() == SB::StuckWatch::Capacity);
+		// PublishQueue: bounded, no duplicates, Retry kept for MaxAttempts passes.
+		SB::PublishQueue q;
+		CHECK(q.Push(0x1000) && !q.Push(0x1000) && q.Push(0x2000) && q.Count() == 2);
+		uint32_t offered = 0;
+		CHECK(q.Offer([&](uint64_t page) {
+			offered++;
+			return page == 0x1000 ? SB::PublishQueue::Result::Issued : SB::PublishQueue::Result::Retry;
+		}) == 1);
+		CHECK(offered == 2 && q.Count() == 1);
+		for (uint32_t i = 0; i < SB::PublishQueue::MaxAttempts; i++) {
+			(void)q.Offer([](uint64_t) { return SB::PublishQueue::Result::Retry; });
+		}
+		CHECK(q.Empty() && q.Dropped() == 1);
+		for (uint64_t i = 0; i < 100; i++) (void)q.Push(0x1000u * (i + 1u));
+		CHECK(q.Count() == SB::PublishQueue::Capacity);
+		(void)q.Offer([](uint64_t) { return SB::PublishQueue::Result::Drop; });
+		CHECK(q.Empty());
+		// The model. Control: no lean, D's read drains the window after W's last binding: clean after the movie.
+		using BufModel::Run;
+		using BufModel::Scenario;
+		Scenario sc;
+		sc.lean          = false;
+		sc.buffers       = 0;
+		const auto ctrl  = Run(sc);
+		CHECK(ctrl.certunclean_after_exit == 0 && !ctrl.stale_read);
+		// The bug: D dropped while lean, W kept: S stays GPU-dirty from W's last binding to the end of the run.
+		sc.lean          = true;
+		const auto bug   = Run(sc);
+		CHECK(bug.certunclean_last_100 == 1000 && bug.certunclean_after_exit > 8000 && !bug.stale_read);
+		// The fix: refused at the exit sweep (kept: the sweep before did not watch it), quiet for one interval, published
+		// at the next sweep, clean once the copy lands (one interval + 2 frames after the exit).
+		sc.buffers       = 2;
+		const auto fix   = Run(sc);
+		CHECK(fix.certunclean_last_100 == 0 && !fix.stale_read && !fix.overlap);
+		CHECK(fix.certunclean_after_exit > 0 && fix.certunclean_after_exit <= 10u * (44u + 3u));
+		CHECK(fix.queued == 1 && fix.copies == 1 && fix.drops == 0 && fix.clean_from <= 387u + 44u + 3u);
+		// Mode 1 of the switch (drop only): GPU-owned bytes are never dropped, so the stuck page stays.
+		sc.buffers       = 1;
+		const auto drop1 = Run(sc);
+		CHECK(drop1.certunclean_last_100 == 1000 && drop1.drops == 0 && drop1.copies == 0 && !drop1.stale_read);
+		// The CPU owns the page since W's binding (its byte marks lag): dropped at the exit sweep.
+		sc.orphan          = true;
+		const auto orph1   = Run(sc);
+		CHECK(orph1.drops == 1 && orph1.certunclean_after_exit <= 10u && orph1.certunclean_last_100 == 0);
+		CHECK(!orph1.stale_read && orph1.copies == 0);
+		sc.buffers         = 2;
+		const auto orph2   = Run(sc);
+		CHECK(orph2.drops == 1 && orph2.copies == 0 && !orph2.stale_read && orph2.certunclean_last_100 == 0);
+		sc.buffers         = 0;
+		const auto orph0   = Run(sc);
+		CHECK(orph0.certunclean_last_100 == 1000 && !orph0.stale_read);
+		// GPU-pending ranges are never touched: W keeps writing after the movie (every 20 frames) ...
+		sc                 = Scenario {};
+		sc.live_writer     = true;
+		const auto live    = Run(sc);
+		CHECK(live.copies == 0 && live.drops == 0 && !live.stale_read && live.certunclean_last_100 == 1000);
+		// ... a publication of older bytes is in flight until 200 frames after the movie: kept until it lands, then
+		// published (no second publication of the same bytes in flight).
+		sc                 = Scenario {};
+		sc.slow_pub        = true;
+		const auto slow    = Run(sc);
+		CHECK(!slow.overlap && !slow.stale_read && slow.copies == 1 && slow.certunclean_last_100 == 0);
+		CHECK(slow.clean_from > 579u && slow.clean_from <= 579u + 44u + 3u);
+		// ... the GPU runs 100 frames behind: not published before the writer completed.
+		sc                 = Scenario {};
+		sc.gpu_latency     = 100;
+		const auto behind  = Run(sc);
+		CHECK(!behind.stale_read && behind.copies == 1 && behind.clean_from > 380u + 100u);
+		// Rule mutations, each caught by a property of the model.
+		uint32_t caught = 0;
+		{
+			Scenario m;
+			m.decide = BufModel::DropAnyTracker; // GPU-owned bytes dropped: the reads take the guest's old bytes
+			caught += Run(m).stale_read ? 1u : 0u;
+		}
+		{
+			Scenario m;
+			m.live_writer = true;
+			m.decide      = BufModel::PublishUnwatched; // no stuck interval: a page the title writes is copied anyway
+			caught += Run(m).copies > 0 ? 1u : 0u;
+		}
+		{
+			Scenario m;
+			m.slow_pub = true;
+			m.decide   = BufModel::IgnorePending; // a second publication of the same bytes while one is in flight
+			caught += Run(m).overlap ? 1u : 0u;
+		}
+		{
+			Scenario m;
+			m.orphan = true;
+			m.decide = BufModel::CpuPageAsGpu; // the GPU's old bytes published over the CPU's newer ones
+			caught += Run(m).stale_read ? 1u : 0u;
+		}
+		CHECK(caught == 4);
+		// The 10 s line: buffer part.
+		Counters c;
+		c.settle_sweeps        = 3;
+		c.settle_buffer_pages  = 5;
+		c.settle_buffer_drops  = 1;
+		c.settle_buffer_bytes  = 8192;
+		c.settle_buffer_queued = 2;
+		c.settle_buffer_copies = 2;
+		char line[1024];
+		(void)FormatLine(line, sizeof(line), "10s", {}, Phase::Off, c);
+		CHECK(std::strstr(line, "| buffers: refused pages 5, dropped 1 (8 KiB), queued 2, copied 2") != nullptr);
 	}
 	// ---- KYTY_CERT_UNCLEAN_DIAG tally (drawPrep/certUncleanDiag.h) ----
 	{

@@ -6073,11 +6073,33 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	if (MovieLean::Configured() && MovieLean::SettleDue()) [[unlikely]] {
 		const auto released = m_renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
 		uint64_t   reads    = 0;
-		MovieLean::TakeUncleanReads(
-		    [](uint64_t begin, uint64_t size, void* user) {
-			    *static_cast<uint64_t*>(user) += LibKernel::Memory::SynchronizeGpuBackingForRead(begin, size) ? 1u : 0u;
-		    },
-		    &reads);
+		if (const auto buffers = MovieLean::SettleBuffersMode(); buffers != 0) {
+			// The buffer settle (cache/settleBufferBytes.h): the refused pages' marks dropped or queued for an eager
+			// readback; never the synchronous read path below.
+			struct Pages {
+				std::array<uint64_t, 64> list {};
+				size_t                   count = 0;
+			} pages;
+			MovieLean::TakeUncleanReads(
+			    [](uint64_t begin, uint64_t, void* user) {
+				    auto& p = *static_cast<Pages*>(user);
+				    if (p.count < p.list.size()) {
+					    p.list[p.count++] = begin;
+				    }
+			    },
+			    &pages);
+			auto&      cache  = m_renderer.GetBufferCache();
+			const auto result = cache.SettleRefusedPages({pages.list.data(), pages.count}, buffers == 2);
+			MovieLean::NoteSettleBuffers(result.pages, result.dropped_pages, result.dropped_bytes, result.queued,
+			                             cache.SettleCopies());
+		} else {
+			MovieLean::TakeUncleanReads(
+			    [](uint64_t begin, uint64_t size, void* user) {
+				    *static_cast<uint64_t*>(user) +=
+				        LibKernel::Memory::SynchronizeGpuBackingForRead(begin, size) ? 1u : 0u;
+			    },
+			    &reads);
+		}
 		MovieLean::NoteSettle(released.images, released.bytes, reads);
 	}
 	// KYTY_WATCH_WRITERS_DUMP=1 (diagnostic): every 5 s the tracked pages' writer summary.

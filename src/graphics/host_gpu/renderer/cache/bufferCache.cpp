@@ -3667,6 +3667,11 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
 	std::vector<GuestRange> drained;
 	const bool              main_downloaded =
 	    DownloadBufferMemory(buffer, window_begin, window_end - window_begin);
+	if (main_downloaded && WatchRange::Enabled()) [[unlikely]] {
+		WatchRange::Note(is_write ? "GPU-dirty window downloaded (write-fault drain)"
+		                          : "GPU-dirty window downloaded (read drain)",
+		                 window_begin, window_end - window_begin);
+	}
 	bool downloaded = main_downloaded;
 	for (const auto& [next, range]: neighbours) {
 		if (DownloadBufferMemory(*next, range.address, range.size)) {
@@ -4148,6 +4153,9 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
 		m_gpu_modified_ranges.Subtract(range.address, range.size);
 	}
 	m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
+	if (WatchRange::Enabled()) [[unlikely]] {
+		WatchRange::Note("GPU-dirty window side readback issued", chosen->begin, chosen->end - chosen->begin);
+	}
 	readback->publication = BeginBackingPublication(dirty, producer);
 
 	const auto                 command = slot.command;
@@ -4690,6 +4698,8 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
 		m_cp_fault_writer_next = (m_cp_fault_writer_next + 1) % m_cp_fault_writers.size();
 	}
 	NoteMetadataWrite(vaddr, size);
+	// KYTY_MOVIE_LEAN buffer settle: a GPU write of a kept page (it is not stuck).
+	m_settle_watch.NoteWrite(vaddr, size);
 	if (m_side == nullptr) {
 		return;
 	}
@@ -4919,6 +4929,19 @@ void BufferCache::IssueEagerReadbacks() {
 			}
 		}
 	}
+	// KYTY_MOVIE_LEAN buffer settle: stuck pages queued at the last flip (SettleRefusedPages).
+	if (!m_settle_publish.Empty()) {
+		const auto tick = m_scheduler.CurrentTick();
+		m_settle_copies += m_settle_publish.Offer([this, tick](uint64_t page) {
+			using R = SettleBufferBytes::PublishQueue::Result;
+			switch (TryIssueEagerReadback(page, tick)) {
+				case EagerReadbackPages::IssueResult::Issued: return R::Issued;
+				case EagerReadbackPages::IssueResult::Retry: return R::Retry;
+				case EagerReadbackPages::IssueResult::Drop: break;
+			}
+			return R::Drop;
+		});
+	}
 	if (m_eager.Empty()) {
 		return;
 	}
@@ -5043,6 +5066,9 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 		m_gpu_modified_ranges.Subtract(range.address, range.size);
 	}
 	m_memory_tracker.MarkReadbackPending(page, TRACKER_PAGE_SIZE);
+	if (WatchRange::Enabled()) [[unlikely]] {
+		WatchRange::Note("GPU-dirty page eager readback issued", page, TRACKER_PAGE_SIZE);
+	}
 	readback->publication = BeginBackingPublication(dirty, tick);
 	side.eager_busy[slot].store(true, std::memory_order_relaxed);
 	{
@@ -5060,6 +5086,120 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 	Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerCopies);
 	Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerCopyBytes, bytes);
 	return Result::Issued;
+}
+
+BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const uint64_t> pages,
+                                                               bool                      publish) {
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	SettleBytesResult result;
+	// Publication rides on the eager readback path (its staging slots and completion runner).
+	publish = publish && m_eager_enabled && m_side != nullptr;
+	// An address-writing shader not known complete may still write any of these bytes.
+	const bool unbounded = m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> kept {};
+	size_t                                                       kept_count = 0;
+	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> seen {};
+	size_t                                                       seen_count = 0;
+	for (const auto address: pages) {
+		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+		if (!GuestRange {page, TRACKER_PAGE_SIZE}.Valid() ||
+		    std::find(seen.begin(), seen.begin() + seen_count, page) != seen.begin() + seen_count ||
+		    seen_count == seen.size()) {
+			continue;
+		}
+		seen[seen_count++] = page;
+		result.pages++;
+		SettleBufferBytes::Page state;
+		uint64_t                newest = 0;
+		uint64_t                bytes  = 0;
+		m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+			newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
+			bytes += end - start;
+		});
+		// Pruned ticks were complete when pruned: the floor stands for them.
+		newest                    = std::max(newest, m_write_tick_floor);
+		state.dirty_bytes         = bytes != 0;
+		state.tracker_gpu         = m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+		state.tracker_cpu         = m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE);
+		state.readback_pending    = OverlapsPendingSideReadback(page, page + TRACKER_PAGE_SIZE);
+		state.publication_pending = HasPendingBackingPublication(page, TRACKER_PAGE_SIZE) ||
+		                            (!m_early_released.empty() && OverlapsUnpublished(page, TRACKER_PAGE_SIZE));
+		state.unbounded_pending   = unbounded;
+		state.writer_done         = newest == 0 || m_scheduler.IsFree(newest);
+		state.written_since_last  = !m_settle_watch.Quiet(page);
+		state.image_over          = m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+		const auto action         = SettleBufferBytes::Decide(state, publish);
+		if (WatchRange::Enabled()) [[unlikely]] {
+			WatchRange::Note(fmt::format("movie lean settle: {} (trk gpu {} cpu {}, {} dirty B, newest tick {} "
+			                             "done {}, rb {} pub {} unbounded {} written {} image {})",
+			                             SettleBufferBytes::ActionName(action), state.tracker_gpu ? 1 : 0,
+			                             state.tracker_cpu ? 1 : 0, bytes, newest, state.writer_done ? 1 : 0,
+			                             state.readback_pending ? 1 : 0, state.publication_pending ? 1 : 0,
+			                             state.unbounded_pending ? 1 : 0, state.written_since_last ? 1 : 0,
+			                             state.image_over ? 1 : 0)
+			                     .c_str(),
+			                 page, TRACKER_PAGE_SIZE);
+		}
+		switch (action) {
+			case SettleBufferBytes::Action::Drop: {
+				// The CPU owns the page (the tracker never has it CPU- and GPU-dirty at once): its next GPU use
+				// uploads the CPU's bytes over these. Only the byte marks lag behind; they go, nothing is copied.
+				std::vector<GuestRange> marks;
+				m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+					marks.push_back({start, end - start});
+				});
+				for (const auto& range: marks) {
+					CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
+					m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+					m_gpu_modified_ranges.Subtract(range.address, range.size);
+				}
+				result.dropped_pages++;
+				result.dropped_bytes += bytes;
+				break;
+			}
+			case SettleBufferBytes::Action::Publish:
+				result.queued += m_settle_publish.Push(page) ? 1u : 0u;
+				break;
+			case SettleBufferBytes::Action::Keep:
+				if (state.dirty_bytes && kept_count < kept.size()) {
+					kept[kept_count++] = page;
+				}
+				break;
+		}
+	}
+	// The next sweep publishes only pages this one kept and nothing wrote in between.
+	m_settle_watch.Reset(kept.data(), kept_count, TRACKER_PAGE_SIZE);
+	return result;
+}
+
+std::string BufferCache::DescribeSettlePage(uint64_t vaddr) {
+	if (!GuestGpu::IsGpuThread()) {
+		return "settle page: not on the GPU thread";
+	}
+	const auto page   = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	uint64_t   newest = 0;
+	uint64_t   bytes  = 0;
+	m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+		newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
+		bytes += end - start;
+	});
+	newest = std::max(newest, m_write_tick_floor);
+	uint64_t    buffer_begin = 0;
+	uint64_t    buffer_size  = 0;
+	const auto* owner        = m_page_table.Find(page >> PageTable::kPageBits);
+	if (owner != nullptr && *owner && !IsBufferInvalid(*owner)) {
+		buffer_begin = m_slot_buffers[*owner].CpuAddress();
+		buffer_size  = m_slot_buffers[*owner].Size();
+	}
+	return fmt::format("page 0x{:x} trk gpu {} cpu {} | dirty {} B newest tick {} done {} (now {}) | rb {} pub {} | "
+	                   "watch quiet {} queued {} eager-hot {} | buf 0x{:x}+0x{:x}",
+	                   page, m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0,
+	                   m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0, bytes, newest,
+	                   newest == 0 || m_scheduler.IsFree(newest) ? 1 : 0, m_scheduler.CurrentTick(),
+	                   OverlapsPendingSideReadback(page, page + TRACKER_PAGE_SIZE) ? 1 : 0,
+	                   HasPendingBackingPublication(page, TRACKER_PAGE_SIZE) ? 1 : 0,
+	                   m_settle_watch.Quiet(page) ? 1 : 0, m_settle_publish.Count(),
+	                   m_eager_enabled && m_eager.IsHot(page) ? 1 : 0, buffer_begin, buffer_size);
 }
 
 bool BufferCache::TakeEagerFlushRequest(bool in_rendering) {

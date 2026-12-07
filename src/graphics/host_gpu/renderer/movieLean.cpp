@@ -70,13 +70,14 @@ const Process& GetProcess() {
 			}
 			if (p.on) {
 				std::printf("MovieLean: on, mode %u (%s), streams %s, keep targets %s, keep %zu hashes, drop %zu hashes, "
-				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit (reads %u)\n",
+				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit (reads %u, "
+				            "buffers %u)\n",
 				            static_cast<unsigned>(p.cfg.mode),
 				            p.cfg.mode == Mode::Whitelist ? "draws by pass, dispatches by KEEP only"
 				                                          : "draws by pass, dispatches unless on DROP",
 				            streams[0] != '\0' ? streams : "any", rules[0] != '\0' ? rules : "-", p.cfg.keep.Size(),
 				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace, p.cfg.settle_ms,
-				            p.cfg.settle_reads);
+				            p.cfg.settle_reads, p.cfg.settle_buffers);
 			} else {
 				std::printf("MovieLean: off (%s)\n", p.cfg.refused != nullptr ? p.cfg.refused : "?");
 			}
@@ -110,6 +111,8 @@ struct AtomicCounters {
 	std::atomic<uint64_t> eop {0}, release_mem {0}, event_write {0}, write_data {0}, dma {0}, waits {0},
 	    waits_suspended {0}, flips_executed {0}, draws_executed {0}, dispatches_executed {0};
 	std::atomic<uint64_t> settle_sweeps {0}, settle_images {0}, settle_bytes {0}, settle_reads {0};
+	std::atomic<uint64_t> settle_buffer_pages {0}, settle_buffer_drops {0}, settle_buffer_bytes {0},
+	    settle_buffer_queued {0}, settle_buffer_copies {0};
 };
 AtomicCounters g_counts;
 
@@ -117,6 +120,7 @@ AtomicCounters g_counts;
 std::atomic<uint64_t> g_settle_requested {0};
 std::atomic<bool>     g_settle_armed {false};
 uint64_t              g_settle_taken = 0; // resolver (GPU thread) only
+uint64_t              g_settle_copies_seen = 0; // resolver: BufferCache::SettleCopies at the last sweep
 UncleanReads          g_unclean_reads;    // GPU thread only
 
 // Graphics-front state (the front thread; the mutex orders it with the trace of other fronts).
@@ -275,6 +279,12 @@ void OnFrontFlip() {
 		std::fflush(stdout);
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
+	// The buffer settle notes refused reads from the first lean flip on: the pages refused while lean are what the
+	// exit sweep starts watching.
+	if (step.lean && process.cfg.settle_buffers != 0 && process.cfg.settle_ms != 0 &&
+	    !g_settle_armed.load(std::memory_order_relaxed)) {
+		g_settle_armed.store(true, std::memory_order_relaxed);
+	}
 	if (s.settle.OnFlip(process.cfg, step, now)) {
 		if (process.cfg.settle_reads != 0) {
 			g_settle_armed.store(true, std::memory_order_relaxed);
@@ -329,7 +339,12 @@ void OnFrontFlip() {
 		c.settle_images     = take(g_counts.settle_images);
 		c.settle_bytes      = take(g_counts.settle_bytes);
 		c.settle_reads      = take(g_counts.settle_reads);
-		char line[1024];
+		c.settle_buffer_pages  = take(g_counts.settle_buffer_pages);
+		c.settle_buffer_drops  = take(g_counts.settle_buffer_drops);
+		c.settle_buffer_bytes  = take(g_counts.settle_buffer_bytes);
+		c.settle_buffer_queued = take(g_counts.settle_buffer_queued);
+		c.settle_buffer_copies = take(g_counts.settle_buffer_copies);
+		char line[1536];
 		(void)FormatLine(line, sizeof(line), "10s", s.movie, s.gate.GetPhase(), c);
 		std::printf("%s\n", line);
 		std::fflush(stdout);
@@ -450,6 +465,30 @@ void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept {
 		            images, bytes >> 10u);
 		std::fflush(stdout);
 	}
+}
+
+void NoteSettleBuffers(uint64_t pages, uint64_t drops, uint64_t drop_bytes, uint64_t queued,
+                       uint64_t copies_total) noexcept {
+	const auto copies = copies_total >= g_settle_copies_seen ? copies_total - g_settle_copies_seen : 0;
+	g_settle_copies_seen = copies_total;
+	g_counts.settle_buffer_pages.fetch_add(pages, std::memory_order_relaxed);
+	g_counts.settle_buffer_drops.fetch_add(drops, std::memory_order_relaxed);
+	g_counts.settle_buffer_bytes.fetch_add(drop_bytes, std::memory_order_relaxed);
+	g_counts.settle_buffer_queued.fetch_add(queued, std::memory_order_relaxed);
+	g_counts.settle_buffer_copies.fetch_add(copies, std::memory_order_relaxed);
+	static std::atomic<uint32_t> logged {0};
+	if ((drops != 0 || queued != 0) && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+		std::printf("MovieLean settle: buffers: %" PRIu64 " refused pages, dropped the GPU-dirty marks of %" PRIu64
+		            " CPU-owned page(s) (%" PRIu64 " B), queued %" PRIu64 " stuck page(s) for publication (%" PRIu64
+		            " copied so far)\n",
+		            pages, drops, drop_bytes, queued, copies_total);
+		std::fflush(stdout);
+	}
+}
+
+uint32_t SettleBuffersMode() noexcept {
+	const auto& process = GetProcess();
+	return process.on && process.cfg.settle_ms != 0 ? process.cfg.settle_buffers : 0u;
 }
 
 void NoteResolverOp(ResolverOp op) noexcept {

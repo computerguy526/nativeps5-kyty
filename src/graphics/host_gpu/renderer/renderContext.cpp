@@ -582,11 +582,12 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 
 std::string RenderContext::DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
 	const auto images = m_texture_cache.DescribeGpuModifiedImages(vaddr, size);
-	return fmt::format("mapped {} gpu_dirty {} pending_pub {} gpu_images [{}] writer {}",
+	// The tracker-page ownership as the movie-lean buffer settle sees it (cache/settleBufferBytes.h).
+	return fmt::format("mapped {} gpu_dirty {} pending_pub {} gpu_images [{}] writer {} | {}",
 	                   IsMapped(vaddr, size) ? 1 : 0,
 	                   m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? 1 : 0,
 	                   m_buffer_cache.HasPendingBackingPublication(vaddr, size) ? 1 : 0, images,
-	                   m_buffer_cache.DescribeNewestWriter(vaddr));
+	                   m_buffer_cache.DescribeNewestWriter(vaddr), m_buffer_cache.DescribeSettlePage(vaddr));
 }
 
 // nps5 memtrk: KYTY_CP_READ_IMAGE_SYNC=1 (default off). A command-processor read (indirect

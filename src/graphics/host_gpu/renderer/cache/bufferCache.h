@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/settleBufferBytes.h"
 #include "graphics/host_gpu/renderer/cache/sideHostReadback.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyMemo.h"
@@ -298,6 +299,24 @@ public:
 	// The command processor calls this right before it submits the current recording, between
 	// packets (GPU thread); never from inside another cache operation.
 	void IssueEagerReadbacks();
+	// KYTY_MOVIE_LEAN buffer settle (cache/settleBufferBytes.h; movieLean.h), at a flip (GPU thread, between
+	// packets): for each 4 KiB page of a read that failed a draw-prep certificate since the last sweep, drops the
+	// GPU-dirty marks of a page the CPU owns, and with `publish` queues a GPU-owned page that stayed refused and
+	// unwritten for a whole interval (with its writer complete and nothing pending) for an eager readback at the next
+	// submission (IssueEagerReadbacks). The kept pages are watched for GPU writes until the next sweep.
+	struct SettleBytesResult {
+		uint64_t pages         = 0; // distinct refused pages looked at
+		uint64_t dropped_pages = 0;
+		uint64_t dropped_bytes = 0;
+		uint64_t queued        = 0;
+	};
+	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish);
+	// Eager readbacks the settle's queue issued so far (GPU thread).
+	[[nodiscard]] uint64_t SettleCopies() const noexcept { return m_settle_copies; }
+	// Diagnostics (KYTY_CERT_UNCLEAN_DIAG): the ownership of the tracker page holding `vaddr` as the settle sees it
+	// ("page 0x.. trk gpu 1 cpu 0 | dirty N B newest tick T done 1 | rb 0 pub 0 | watch quiet 0 | buf 0x..+0x..").
+	// GPU thread.
+	[[nodiscard]] std::string DescribeSettlePage(uint64_t vaddr);
 	// True once after a recorded writer of a page the GPU thread reads back, outside a rendering
 	// instance: the command processor then submits the recording right away, so the producer runs
 	// (and its eager copy can complete) before that read, instead of the read draining the GPU.
@@ -1671,6 +1690,11 @@ private:
 	uint32_t           m_eager_flush_budget  = 0;
 	uint32_t           m_eager_flush_frame   = 0;
 	uint32_t           m_eager_flushes       = 0;
+	// KYTY_MOVIE_LEAN buffer settle (GPU thread): the pages the last sweep kept, watched for GPU writes, and the stuck
+	// pages waiting for the next submission's eager pass.
+	SettleBufferBytes::StuckWatch   m_settle_watch;
+	SettleBufferBytes::PublishQueue m_settle_publish;
+	uint64_t                        m_settle_copies = 0;
 };
 
 } // namespace Libs::Graphics
