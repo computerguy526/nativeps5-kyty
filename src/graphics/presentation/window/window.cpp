@@ -1152,7 +1152,9 @@ bool WindowContext::RunStep(int max_wait_ms) {
 		// mode changed).
 		static const bool autocap = [] {
 			const char* v = std::getenv("KYTY_FPS_LIMIT_MILLI");
-			return v != nullptr && std::strcmp(v, "auto") == 0;
+			const char* p = std::getenv("KYTY_PACER"); // nps5 pacer needs the screen's rate too
+			return (v != nullptr && std::strcmp(v, "auto") == 0) ||
+			       (p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0 && std::strcmp(p, "off") != 0);
 		}();
 		static uint64_t last_screen_ms = 0;
 		if (autocap && (last_screen_ms == 0 || now - last_screen_ms >= 500)) {
