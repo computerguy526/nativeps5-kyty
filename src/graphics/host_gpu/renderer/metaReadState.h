@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -321,6 +322,92 @@ struct InputZeroEntry {
                                               bool slot_written) noexcept {
 	return entry.hash == program_hash && entry.slot < program_images &&
 	       entry.slot < bound_images && !slot_written;
+}
+
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// (diagnostic, default off, at most 16 entries): like KYTY_CS_INPUT_ZERO, but the read-only image
+// is cleared to the given raw clear words (hex, 32 bit; the Vulkan clear colour union: float bits
+// for float/unorm/snorm formats, integers for uint formats; missing words are 0). With @<gate>
+// the entry acts only while the file <KYTY_CS_INPUT_FILL_GATE>/<gate> exists (re-checked once
+// per guest frame), so one run can compare with and without the fill.
+struct InputFillEntry {
+	uint64_t    hash  = 0;    // guest compute shader hash
+	uint32_t    slot  = 0;    // index of the program's image binding
+	uint32_t    words[4] {};  // raw clear colour words
+	std::string gate;         // empty: always on
+	uint64_t    count = 0;    // uses, for log throttling
+};
+
+// A gate name: 1..32 characters of [A-Za-z0-9_-] (a plain file name, no paths).
+[[nodiscard]] constexpr bool ValidGateName(std::string_view name) noexcept {
+	if (name.empty() || name.size() > 32) {
+		return false;
+	}
+	for (const char c: name) {
+		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		                (c >= '0' && c <= '9') || c == '_' || c == '-';
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] inline std::vector<InputFillEntry> ParseInputFill(const char* text) {
+	std::vector<InputFillEntry> list;
+	std::string_view            rest(text != nullptr ? text : "");
+	while (!rest.empty() && list.size() < 16) {
+		const auto       comma = rest.find(',');
+		std::string_view item  = Trim(rest.substr(0, comma));
+		InputFillEntry   entry;
+		bool             ok = true;
+		if (const auto at = item.find('@'); at != std::string_view::npos) {
+			const auto gate = Trim(item.substr(at + 1u));
+			ok              = ValidGateName(gate);
+			entry.gate      = std::string(gate);
+			item            = Trim(item.substr(0, at));
+		}
+		// fields: hash, slot, 1..4 words
+		std::string_view fields[6];
+		uint32_t         n = 0;
+		while (ok) {
+			const auto colon = item.find(':');
+			if (n == 6) {
+				ok = false;
+				break;
+			}
+			fields[n++] = Trim(item.substr(0, colon));
+			if (colon == std::string_view::npos) {
+				break;
+			}
+			item.remove_prefix(colon + 1u);
+		}
+		ok = ok && n >= 3;
+		uint64_t hash = 0;
+		ok = ok && ParseHex(fields[0], 16, hash) && hash != 0 && ParseIndex(fields[1], entry.slot);
+		for (uint32_t k = 2; ok && k < n; k++) {
+			uint64_t word = 0;
+			ok            = ParseHex(fields[k], 8, word);
+			entry.words[k - 2u] = static_cast<uint32_t>(word);
+		}
+		if (ok) {
+			entry.hash = hash;
+			list.push_back(std::move(entry));
+		}
+		if (comma == std::string_view::npos) {
+			break;
+		}
+		rest.remove_prefix(comma + 1u);
+	}
+	return list;
+}
+
+// Whether a fill entry acts on this dispatch: as InputZeroApplies, and its gate (if any) is open.
+[[nodiscard]] inline bool InputFillApplies(const InputFillEntry& entry, uint64_t program_hash,
+                                           size_t program_images, size_t bound_images,
+                                           bool slot_written, bool gate_open) noexcept {
+	return entry.hash == program_hash && entry.slot < program_images &&
+	       entry.slot < bound_images && !slot_written && (entry.gate.empty() || gate_open);
 }
 
 } // namespace Libs::Graphics::MetaReadState

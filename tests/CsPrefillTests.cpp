@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -488,6 +489,63 @@ void InputZeroChecks() {
 	}
 }
 
+// nps5 rylight8 KYTY_CS_INPUT_FILL: parser and decision (gate) model.
+void InputFillChecks() {
+	using MetaReadState::InputFillApplies;
+	using MetaReadState::ParseInputFill;
+	CHECK(ParseInputFill(nullptr).empty());
+	CHECK(ParseInputFill("").empty());
+	{
+		const auto l = ParseInputFill("1234abcd5678ef01:13:3c00:80000000");
+		CHECK(l.size() == 1 && l[0].hash == kHashA && l[0].slot == 13);
+		CHECK(l[0].words[0] == 0x3c00u && l[0].words[1] == 0x80000000u && l[0].words[2] == 0 &&
+		      l[0].words[3] == 0 && l[0].gate.empty() && l[0].count == 0);
+	}
+	{
+		const auto l = ParseInputFill(" 0x1234abcd5678ef01 : 5 : 0x3f800000 : 1 : 2 : 3 @ sun , b2:0:ff@gi_1");
+		CHECK(l.size() == 2);
+		CHECK(l[0].slot == 5 && l[0].words[0] == 0x3f800000u && l[0].words[1] == 1 &&
+		      l[0].words[2] == 2 && l[0].words[3] == 3 && l[0].gate == "sun");
+		CHECK(l[1].hash == kHashB && l[1].slot == 0 && l[1].words[0] == 0xffu && l[1].gate == "gi_1");
+	}
+	CHECK(ParseInputFill("1234abcd5678ef01:2").empty());             // no word
+	CHECK(ParseInputFill("1234abcd5678ef01:2:1:2:3:4:5").empty());   // five words
+	CHECK(ParseInputFill("1234abcd5678ef01:2:123456789").empty());   // 9 hex digits
+	CHECK(ParseInputFill("1234abcd5678ef01:x:1").empty());           // bad slot
+	CHECK(ParseInputFill("0:1:1").empty());                          // zero hash
+	CHECK(ParseInputFill("1234abcd5678ef01:1:zz").empty());          // bad word
+	CHECK(ParseInputFill("1234abcd5678ef01:1:1@").empty());          // empty gate
+	CHECK(ParseInputFill("1234abcd5678ef01:1:1@../x").empty());      // path in gate
+	CHECK(ParseInputFill("1234abcd5678ef01:1:1@a/b").empty());
+	{
+		// Invalid items are skipped, valid ones kept; at most 16 entries.
+		const auto l = ParseInputFill("bad,b2:1:7,,1234abcd5678ef01:4:9@g");
+		CHECK(l.size() == 2 && l[0].hash == kHashB && l[0].words[0] == 7 && l[1].gate == "g");
+		std::string many;
+		for (int i = 1; i <= 20; i++) {
+			many += (i > 1 ? "," : "") + std::to_string(i) + ":0:1";
+		}
+		const auto m = ParseInputFill(many.c_str());
+		CHECK(m.size() == 16 && m[15].hash == 0x16);
+	}
+	// Decisions: program, slot range, written slot, gate.
+	{
+		const auto l = ParseInputFill("1234abcd5678ef01:2:1,1234abcd5678ef01:1:1,1234abcd5678ef01:9:1,b2:2:1,1234abcd5678ef01:0:1@gi");
+		const std::vector<bool> written {false, true, false};
+		auto applies = [&](const MetaReadState::InputFillEntry& e, bool gate_open) {
+			const bool w = e.slot < written.size() && written[e.slot];
+			return InputFillApplies(e, kHashA, written.size(), written.size(), w, gate_open);
+		};
+		CHECK(applies(l[0], false));  // ungated, read-only slot
+		CHECK(!applies(l[1], true));  // written slot: never
+		CHECK(!applies(l[2], true));  // slot out of range
+		CHECK(!applies(l[3], true));  // other program
+		CHECK(!applies(l[4], false)); // gate closed
+		CHECK(applies(l[4], true));   // gate open
+		CHECK(!InputFillApplies(l[0], kHashA, 3, 2, false, true)); // fewer bound descriptors
+	}
+}
+
 } // namespace
 
 int main() {
@@ -497,6 +555,7 @@ int main() {
 	AliasRuleChecks();
 	AliasPairChecks();
 	InputZeroChecks();
+	InputFillChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

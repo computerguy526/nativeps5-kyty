@@ -1594,6 +1594,9 @@ private:
 	// nps5 rylight3 KYTY_CS_INPUT_ZERO (renderCompute.cpp): zero-clears listed read-only image
 	// inputs of a listed compute program before its dispatch.
 	void RunCsInputZero(const ShaderComputeInputInfo& input, CommandBuffer& command);
+	// nps5 rylight8 KYTY_CS_INPUT_FILL (renderCompute.cpp): clears listed read-only image inputs of
+	// a listed compute program to given words before its direct or indirect dispatch (gated).
+	void RunCsInputFill(const ShaderComputeInputInfo& input, CommandBuffer& command);
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                               CommandBuffer& command, uint32_t group_x,
 	                                               uint32_t group_y, uint32_t group_z,

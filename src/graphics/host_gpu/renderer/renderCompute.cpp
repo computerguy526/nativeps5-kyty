@@ -2745,6 +2745,109 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 	}
 }
 
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// (diagnostic, default off, read once, at most 16 entries; metaReadState.h): before each direct
+// and indirect dispatch of a listed program, the image bound at the listed read-only slot is
+// cleared to the raw clear words through the texture cache, as if a producer pass had written
+// that value. KYTY_CS_INPUT_FILL_GATE=<dir>: an entry with @<gate> acts only while <dir>/<gate>
+// exists (checked once per guest frame), so one run can show the picture with and without it.
+// For an input whose producer the title dropped (Rayman under -noraytracing: the per-pixel GI image
+// of the tile-lighting kernels is never traced). One "[rylight8] input-fill" line per entry at
+// first use, then every 4096th.
+static std::vector<MetaReadState::InputFillEntry>& CsInputFills() {
+	static std::vector<MetaReadState::InputFillEntry> entries =
+	    MetaReadState::ParseInputFill(std::getenv("KYTY_CS_INPUT_FILL"));
+	return entries;
+}
+
+static bool CsInputFillGateOpen(const std::string& gate, uint64_t frame) {
+	if (gate.empty()) {
+		return true;
+	}
+	static const std::string dir = [] {
+		const char* value = std::getenv("KYTY_CS_INPUT_FILL_GATE");
+		return std::string(value != nullptr ? value : "");
+	}();
+	if (dir.empty()) {
+		return false;
+	}
+	struct State {
+		uint64_t frame = UINT64_MAX;
+		bool     open  = false;
+	};
+	static std::unordered_map<std::string, State> states; // GPU thread only
+	auto& state = states[gate];
+	if (state.frame != frame) {
+		std::error_code error;
+		const bool      open = std::filesystem::exists(std::filesystem::path(dir) / gate, error);
+		if (open != state.open) {
+			Log::WriteToConsoleAndLog(fmt::format("[rylight8] input-fill gate {} {} frame {}\n", gate,
+			                                      open ? "open" : "closed", frame));
+		}
+		state.open  = open;
+		state.frame = frame;
+	}
+	return state.open;
+}
+
+void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, CommandBuffer& command) {
+	if (input.stage.program == nullptr || input.stage.resources == nullptr) {
+		return;
+	}
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	auto&       cache     = command.GetContext().GetTextureCache();
+	const auto  frame     = m_context.GetGpu().GetFrameNum();
+	for (auto& entry: CsInputFills()) {
+		if (entry.hash != program.shader_hash) {
+			continue;
+		}
+		const bool written =
+		    entry.slot < program.info.images.size() && program.info.images[entry.slot].written;
+		if (!MetaReadState::InputFillApplies(entry, program.shader_hash, program.info.images.size(),
+		                                     resources.images.size(), written,
+		                                     CsInputFillGateOpen(entry.gate, frame))) {
+			continue;
+		}
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
+		if (descriptor.IsNull()) {
+			continue;
+		}
+		const auto binding =
+		    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
+		bool        cleared = false;
+		uint64_t    address = 0;
+		std::string format;
+		{
+			std::scoped_lock lock {cache.m_lock};
+			const auto&      image = cache.GetImage(binding.image_id);
+			address                = image.info.data.address;
+			format                 = vk::to_string(image.backing.format);
+			if (!image.info.IsDepth()) {
+				const vk::ImageSubresourceRange range {
+				    vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
+				    image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
+				                          : image.backing.layers};
+				vk::ClearValue clear {};
+				for (uint32_t k = 0; k < 4; k++) {
+					clear.color.uint32[k] = entry.words[k]; // raw words: float bits or integers
+				}
+				cleared = cache.ClearImage(command, binding.image_id, image.backing.format, range,
+				                           clear, "cs-input-fill");
+			}
+		}
+		if (entry.count++ % 4096u == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[rylight8] input-fill CS {:016x} t{} 0x{:x} {} words {:08x} {:08x} {:08x} {:08x} "
+			    "{}{} frame {} #{}\n",
+			    entry.hash, entry.slot, address, format, entry.words[0], entry.words[1],
+			    entry.words[2], entry.words[3], cleared ? "filled" : "refused",
+			    entry.gate.empty() ? "" : " gate " + entry.gate, frame, entry.count));
+		}
+	}
+}
+
 bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
                                                  CommandBuffer& command, uint32_t group_x,
                                                  uint32_t group_y, uint32_t group_z, uint32_t mode,
@@ -3725,6 +3828,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (!CsInputZeros().empty()) [[unlikely]] {
 		RunCsInputZero(input_info, buffer); // nps5 rylight3 KYTY_CS_INPUT_ZERO
 	}
+	if (!CsInputFills().empty()) [[unlikely]] {
+		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL
+	}
 	if (step == nullptr && TryFillMappedParts(m_context, input_info, thread_group_x, thread_group_y,
 	                                          thread_group_z, mode)) {
 		ResetBindings();
@@ -4691,6 +4797,9 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		return;
 	}
 	buffer.EndRendering();
+	if (!CsInputFills().empty()) [[unlikely]] {
+		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL (indirect too)
+	}
 	const bool rt_kernel    = input_info.stage.program->info.uses_bvh;
 	const bool rt_load_hold = RtLoadHold(rt_kernel);
 	auto*      pipeline_or_null =
