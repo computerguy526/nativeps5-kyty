@@ -6,6 +6,7 @@
 //     descriptor moves to the word's scratch buffer with its range and adjustment kept): every
 //     in-range read returns the word, and no image over the range changes state, no guest byte
 //     changes and no known fill is recorded. Mutant: stage 1's guest fill must be caught.
+//  KYTY_CS_INPUT_ZERO parser and decision model.
 //  KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED decisions, and a model of the scene-colour
 //     alias pair (storage record written by lighting, target record with pending buffer bytes).
 #include "graphics/host_gpu/renderer/metaReadState.h"
@@ -344,6 +345,99 @@ void AliasPairChecks() {
 	}
 }
 
+// KYTY_CS_INPUT_ZERO: parser and decision model.
+struct ZeroProgram {
+	uint64_t          hash;
+	std::vector<bool> written; // per image slot
+	std::vector<bool> bound;   // per image slot: a non-null descriptor
+};
+
+// Model of the dispatch path: returns the slots cleared for one dispatch. Only direct
+// dispatches call it (DispatchDirectOne); an empty list is a no-op.
+std::vector<uint32_t> ZeroModel(std::vector<MetaReadState::InputZeroEntry>& list,
+                                const ZeroProgram& p, bool direct) {
+	std::vector<uint32_t> cleared;
+	if (!direct || list.empty()) {
+		return cleared;
+	}
+	for (auto& e: list) {
+		const bool w = e.slot < p.written.size() && p.written[e.slot];
+		if (!MetaReadState::InputZeroApplies(e, p.hash, p.written.size(), p.bound.size(), w)) {
+			continue;
+		}
+		if (!p.bound[e.slot]) {
+			continue; // null descriptor
+		}
+		e.count++;
+		cleared.push_back(e.slot);
+	}
+	return cleared;
+}
+
+void InputZeroChecks() {
+	using MetaReadState::ParseInputZero;
+	// Parser: off / valid / invalid.
+	CHECK(ParseInputZero(nullptr).empty());
+	CHECK(ParseInputZero("").empty());
+	{
+		const auto l = ParseInputZero("1234abcd5678ef01:2");
+		CHECK(l.size() == 1 && l[0].hash == kHashA && l[0].slot == 2 && l[0].count == 0);
+	}
+	{
+		const auto l = ParseInputZero(" 0x1234abcd5678ef01 : 3 , b2:0 ");
+		CHECK(l.size() == 2 && l[0].slot == 3 && l[1].hash == kHashB && l[1].slot == 0);
+	}
+	CHECK(ParseInputZero("zz:1").empty());
+	CHECK(ParseInputZero("1234abcd5678ef01").empty());   // no slot
+	CHECK(ParseInputZero("1234abcd5678ef01:x").empty()); // bad slot
+	CHECK(ParseInputZero("0:1").empty());                // zero hash
+	CHECK(ParseInputZero("12345678901234567:1").empty()); // 17 digits
+	{
+		// Invalid items are skipped, valid ones kept.
+		const auto l = ParseInputZero("bad,b2:1,,1234abcd5678ef01:4");
+		CHECK(l.size() == 2 && l[0].hash == kHashB && l[1].slot == 4);
+	}
+	{
+		// At most 8 entries.
+		const auto l = ParseInputZero("1:0,2:0,3:0,4:0,5:0,6:0,7:0,8:0,9:0,a:0");
+		CHECK(l.size() == 8 && l[7].hash == 8);
+	}
+	// Decisions.
+	const ZeroProgram p {kHashA, {false, true, false}, {true, true, true}};
+	{
+		auto l = ParseInputZero("1234abcd5678ef01:2");
+		CHECK(ZeroModel(l, p, true) == std::vector<uint32_t> {2});
+		CHECK(l[0].count == 1);
+		CHECK(ZeroModel(l, p, false).empty()); // indirect dispatch: untouched
+		CHECK(l[0].count == 1);
+	}
+	{
+		auto l = ParseInputZero("1234abcd5678ef01:1"); // written slot: never cleared
+		CHECK(ZeroModel(l, p, true).empty());
+	}
+	{
+		auto l = ParseInputZero("1234abcd5678ef01:7"); // slot out of range
+		CHECK(ZeroModel(l, p, true).empty());
+	}
+	{
+		auto l = ParseInputZero("b2:0"); // other program
+		CHECK(ZeroModel(l, p, true).empty());
+	}
+	{
+		auto l = ParseInputZero("1234abcd5678ef01:0,1234abcd5678ef01:2,b2:2");
+		CHECK(ZeroModel(l, p, true) == (std::vector<uint32_t> {0, 2})); // only listed + read-only
+	}
+	{
+		const ZeroProgram nullin {kHashA, {false}, {false}}; // null descriptor
+		auto l = ParseInputZero("1234abcd5678ef01:0");
+		CHECK(ZeroModel(l, nullin, true).empty());
+	}
+	{
+		std::vector<MetaReadState::InputZeroEntry> off; // switch unset: no-op
+		CHECK(ZeroModel(off, p, true).empty());
+	}
+}
+
 } // namespace
 
 int main() {
@@ -352,6 +446,7 @@ int main() {
 	SubstitutionChecks();
 	AliasRuleChecks();
 	AliasPairChecks();
+	InputZeroChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

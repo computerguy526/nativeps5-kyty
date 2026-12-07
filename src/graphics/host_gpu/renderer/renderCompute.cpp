@@ -2696,35 +2696,9 @@ static bool ResolveComputeBufferCopy(const ShaderComputeInputInfo& input, uint32
 // temporal filter still scheduled after its injection pass was switched off by a title option):
 // on the console that input is whatever the transient memory held; here it is a defined value.
 // One "[rylight] input-zero" line per entry at first use, then every 4096th.
-struct CsInputZero {
-	uint64_t hash  = 0;
-	uint32_t slot  = 0;
-	uint64_t count = 0;
-};
-static std::vector<CsInputZero>& CsInputZeros() {
-	static std::vector<CsInputZero> entries = [] {
-		std::vector<CsInputZero> list;
-		const char*              text = std::getenv("KYTY_CS_INPUT_ZERO");
-		std::string_view         rest(text != nullptr ? text : "");
-		while (!rest.empty() && list.size() < 8) {
-			const auto comma = rest.find(',');
-			const auto item  = MetaReadState::Trim(rest.substr(0, comma));
-			const auto colon = item.find(':');
-			uint64_t   hash  = 0;
-			uint32_t   slot  = 0;
-			if (colon != std::string_view::npos &&
-			    MetaReadState::ParseHex(MetaReadState::Trim(item.substr(0, colon)), 16, hash) &&
-			    hash != 0 &&
-			    MetaReadState::ParseIndex(MetaReadState::Trim(item.substr(colon + 1u)), slot)) {
-				list.push_back({hash, slot});
-			}
-			if (comma == std::string_view::npos) {
-				break;
-			}
-			rest.remove_prefix(comma + 1u);
-		}
-		return list;
-	}();
+static std::vector<MetaReadState::InputZeroEntry>& CsInputZeros() {
+	static std::vector<MetaReadState::InputZeroEntry> entries =
+	    MetaReadState::ParseInputZero(std::getenv("KYTY_CS_INPUT_ZERO"));
 	return entries;
 }
 
@@ -2733,8 +2707,9 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 	const auto& resources = *input.stage.resources;
 	auto&       cache     = command.GetContext().GetTextureCache();
 	for (auto& entry: CsInputZeros()) {
-		if (entry.hash != program.shader_hash || entry.slot >= program.info.images.size() ||
-		    entry.slot >= resources.images.size() || program.info.images[entry.slot].written) {
+		if (!MetaReadState::InputZeroApplies(
+		        entry, program.shader_hash, program.info.images.size(), resources.images.size(),
+		        entry.slot < program.info.images.size() && program.info.images[entry.slot].written)) {
 			continue;
 		}
 		const auto descriptor =

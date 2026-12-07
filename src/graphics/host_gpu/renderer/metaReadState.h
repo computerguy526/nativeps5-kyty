@@ -256,6 +256,43 @@ struct AliasRecord {
 	return htile && (!owner_live || owner_frame + 1u < frame);
 }
 
+// KYTY_CS_INPUT_ZERO=<cs hash>:<image slot>[,...] (default off, at most 8 entries).
+struct InputZeroEntry {
+	uint64_t hash  = 0; // guest compute shader hash
+	uint32_t slot  = 0; // index of the program's image binding
+	uint64_t count = 0; // uses, for log throttling
+};
+
+[[nodiscard]] inline std::vector<InputZeroEntry> ParseInputZero(const char* text) {
+	std::vector<InputZeroEntry> list;
+	std::string_view            rest(text != nullptr ? text : "");
+	while (!rest.empty() && list.size() < 8) {
+		const auto comma = rest.find(',');
+		const auto item  = Trim(rest.substr(0, comma));
+		const auto colon = item.find(':');
+		uint64_t   hash  = 0;
+		uint32_t   slot  = 0;
+		if (colon != std::string_view::npos && ParseHex(Trim(item.substr(0, colon)), 16, hash) &&
+		    hash != 0 && ParseIndex(Trim(item.substr(colon + 1u)), slot)) {
+			list.push_back({hash, slot, 0});
+		}
+		if (comma == std::string_view::npos) {
+			break;
+		}
+		rest.remove_prefix(comma + 1u);
+	}
+	return list;
+}
+
+// Whether a listed entry clears this program's slot: the program matches, the slot is a bound
+// image of the program, and the program does not write it (read-only input).
+[[nodiscard]] constexpr bool InputZeroApplies(const InputZeroEntry& entry, uint64_t program_hash,
+                                              size_t program_images, size_t bound_images,
+                                              bool slot_written) noexcept {
+	return entry.hash == program_hash && entry.slot < program_images &&
+	       entry.slot < bound_images && !slot_written;
+}
+
 } // namespace Libs::Graphics::MetaReadState
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METAREADSTATE_H_
