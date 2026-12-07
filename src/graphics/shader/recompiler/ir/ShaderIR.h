@@ -878,6 +878,27 @@ struct WriteRangeNode {
 		UMulHi,
 		BitExtract, // (value a, offset b, count c)
 		Union,
+		// Gather descriptions (KYTY_WRITE_RANGE_GATHER; WriteRangeAnalysis.h): appended after the
+		// interval tape for buffers whose store addresses depend on a buffer load, for the host's
+		// per-invocation evaluation at the binding. Each has an interval that contains all its
+		// values, so interval answers are those of the equivalent interval nodes.
+		LocalId,    // the invocation's local id on axis a, in [0, hi - 1]
+		LocalIndex, // the invocation's local index, in [0, hi - 1]
+		LaneId,     // the invocation's lane in its wave, in [0, hi - 1]
+		// The dword of a raw 32-bit load through buffer binding (a & 0xffff) (a binding the
+		// program never writes): component (a >> 16) & 3 of a ((a >> 20) & 3) + 1 dword load at
+		// index b, offset c, immediate lo and soffset node hi. Its interval is unknown.
+		Load,
+		Select, // a != 0 ? b : c
+		ULt,    // a < b (unsigned): 1 or 0
+		ULe,    // a <= b (unsigned)
+		SLt,    // a < b (signed)
+		SLe,    // a <= b (signed)
+		Eq,     // a == b
+		Twin,   // the value of node c; interval: that of node b (an equivalent interval node)
+		// A store index: node c, the store happens only where node a (its EXEC predicate) is not
+		// 0; interval: that of node b.
+		Gather,
 	};
 	Op       op = Op::Range;
 	uint32_t a  = 0;

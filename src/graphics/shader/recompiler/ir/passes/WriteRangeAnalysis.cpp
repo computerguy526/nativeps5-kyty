@@ -58,14 +58,24 @@ uint32_t AccessExtent(ValueOpcode opcode, const MemoryInfo& memory) {
 	}
 }
 
+// Builds the interval tape. With `gather` (the second phase, KYTY_WRITE_RANGE_GATHER) it describes
+// values for the host's per-invocation evaluation instead: invocation ids are identities (LocalId,
+// LocalIndex, LaneId), raw dword loads of bindings the program never writes are Load nodes, U1
+// comparisons and logic are ULt/ULe/SLt/SLe/Eq/And/Or/Xor of 0 and 1, and a select keeps its
+// condition. Everything else is translated as in the interval tape.
 class Builder {
 public:
-	Builder(const Program& program, ShaderStageInputInfo input, WriteRangeProgram& out)
-	    : m_program(program), m_out(out), m_workgroup(ShaderWorkgroupInput(program.stage, input)) {
+	Builder(const Program& program, ShaderStageInputInfo input, WriteRangeProgram& out,
+	        bool gather = false)
+	    : m_program(program), m_out(out), m_workgroup(ShaderWorkgroupInput(program.stage, input)),
+	      m_gather(gather) {
 		m_full = Leaf(0, UINT32_MAX);
 	}
 
-	[[nodiscard]] bool Overflowed() const { return m_overflow; }
+	[[nodiscard]] bool     Overflowed() const { return m_overflow; }
+	[[nodiscard]] uint32_t Loads() const { return m_loads; }
+	uint32_t               Wrap(Op op, uint32_t a, uint32_t b, uint32_t c) { return Node(op, a, b, c); }
+	uint32_t               One() { return Constant(1u); }
 
 	uint32_t Visit(Value value, uint32_t depth = 0) {
 		value = value.Resolve();
@@ -162,6 +172,7 @@ private:
 		switch (kind) {
 			case StageInputKind::LocalInvocationId:
 				if (m_workgroup == nullptr || component >= 3u) return m_full;
+				if (m_gather) return Node(Op::LocalId, component, 0, 0, LocalSize(component));
 				return Leaf(0, LocalSize(component) - 1u);
 			case StageInputKind::LocalInvocationIndex: {
 				if (m_workgroup == nullptr) return m_full;
@@ -169,7 +180,11 @@ private:
 				const uint64_t threads =
 				    static_cast<uint64_t>(LocalSize(0)) * LocalSize(1) * LocalSize(2);
 				const uint64_t padded = (threads + 63u) / 64u * 64u;
-				return padded - 1u > U32Max ? m_full : Leaf(0, static_cast<uint32_t>(padded - 1u));
+				if (padded - 1u > U32Max) return m_full;
+				if (m_gather) {
+					return Node(Op::LocalIndex, 0, 0, 0, static_cast<uint32_t>(padded));
+				}
+				return Leaf(0, static_cast<uint32_t>(padded - 1u));
 			}
 			case StageInputKind::WorkgroupId:
 				if (!compute || m_workgroup == nullptr || component >= 3u) return m_full;
@@ -199,6 +214,12 @@ private:
 			case ValueOpcode::CompositeConstructU32x3:
 			case ValueOpcode::CompositeConstructU32x4:
 				return component < source->NumArgs() ? Visit(source->Arg(component), depth) : m_full;
+			case ValueOpcode::LoadBufferU32x2:
+				return m_gather ? LoadNode(*source, component, 2u, depth) : m_full;
+			case ValueOpcode::LoadBufferU32x3:
+				return m_gather ? LoadNode(*source, component, 3u, depth) : m_full;
+			case ValueOpcode::LoadBufferU32x4:
+				return m_gather ? LoadNode(*source, component, 4u, depth) : m_full;
 			default: return m_full;
 		}
 	}
@@ -228,8 +249,13 @@ private:
 			case ValueOpcode::GetBuiltin: return Builtin(inst);
 			case ValueOpcode::LaneId:
 				// Tessellation-control lanes are control-point invocations.
-				return m_program.stage == ShaderType::TessellationControl ? m_full : Leaf(0, 63);
+				if (m_program.stage == ShaderType::TessellationControl) return m_full;
+				return m_gather ? Node(Op::LaneId, 0, 0, 0, 64) : Leaf(0, 63);
 			case ValueOpcode::SelectU32:
+				if (m_gather) {
+					return Node(Op::Select, Arg(inst, 0, depth), Arg(inst, 1, depth),
+					            Arg(inst, 2, depth));
+				}
 				return Node(Op::Union, Arg(inst, 1, depth), Arg(inst, 2, depth));
 			case ValueOpcode::IAdd32: return Binary(Op::Add, inst, depth);
 			case ValueOpcode::ISub32: return Binary(Op::Sub, inst, depth);
@@ -284,10 +310,72 @@ private:
 			case ValueOpcode::CompositeExtractU32x3:
 			case ValueOpcode::CompositeExtractU32x4: return CompositeExtract(inst, depth);
 			default:
+				if (m_gather) {
+					if (const auto node = GatherOnly(inst, depth); node != UINT32_MAX) {
+						return node;
+					}
+				}
 				// Memory and image loads, lane exchanges (a shuffle from an inactive lane is
 				// undefined), float conversions, 64-bit values, undefined values: unknown.
 				return Unknown(inst.GetOpcode());
 		}
+	}
+
+	// Gather mode: U1 comparisons and logic, raw dword loads. UINT32_MAX: not one of them.
+	uint32_t GatherOnly(const Inst& inst, uint32_t depth) {
+		const auto swap = [&](Op op) { return Node(op, Arg(inst, 1, depth), Arg(inst, 0, depth)); };
+		switch (inst.GetOpcode()) {
+			case ValueOpcode::ULessThan32: return Binary(Op::ULt, inst, depth);
+			case ValueOpcode::ULessThanEqual32: return Binary(Op::ULe, inst, depth);
+			case ValueOpcode::UGreaterThan32: return swap(Op::ULt);
+			case ValueOpcode::UGreaterThanEqual32: return swap(Op::ULe);
+			case ValueOpcode::SLessThan32: return Binary(Op::SLt, inst, depth);
+			case ValueOpcode::SLessThanEqual32: return Binary(Op::SLe, inst, depth);
+			case ValueOpcode::SGreaterThan32: return swap(Op::SLt);
+			case ValueOpcode::SGreaterThanEqual32: return swap(Op::SLe);
+			case ValueOpcode::IEqual32: return Binary(Op::Eq, inst, depth);
+			case ValueOpcode::INotEqual32:
+				return Node(Op::Xor, Binary(Op::Eq, inst, depth), Constant(1u));
+			case ValueOpcode::LogicalAnd: return Binary(Op::And, inst, depth);
+			case ValueOpcode::LogicalOr: return Binary(Op::Or, inst, depth);
+			case ValueOpcode::LogicalXor: return Binary(Op::Xor, inst, depth);
+			case ValueOpcode::LogicalNot: return Node(Op::Xor, Arg(inst, 0, depth), Constant(1u));
+			case ValueOpcode::LoadBufferU32: return LoadNode(inst, 0u, 1u, depth);
+			default: return UINT32_MAX;
+		}
+	}
+
+	// Gather mode: dword `component` of a raw `dwords`-dword load. Only loads of bindings the
+	// program never writes (their bytes are the same for every invocation of the dispatch); the
+	// load's EXEC predicate selects 0, as the emitters do for inactive invocations.
+	uint32_t LoadNode(const Inst& load, uint32_t component, uint32_t dwords, uint32_t depth) {
+		const auto  index   = load.Flags<MemoryFlags>().index;
+		const auto& buffers = m_program.info.buffers;
+		if (index >= m_program.memory_info.size() || load.NumArgs() < 5 || component >= dwords ||
+		    dwords == 0u || dwords > 4u) {
+			return Unknown(load.GetOpcode());
+		}
+		const auto& memory = m_program.memory_info[index];
+		if (memory.kind != ResourceKind::Buffer || memory.resource >= buffers.size() ||
+		    memory.resource > 0xffffu || buffers[memory.resource].written || memory.formatted ||
+		    memory.typed || memory.data_bits != 32u) {
+			return Unknown(load.GetOpcode());
+		}
+		const auto at      = Arg(load, 1, depth);
+		const auto offset  = Arg(load, 2, depth);
+		const auto soffset = Arg(load, 3, depth);
+		auto node = Push({.op = Op::Load,
+		                  .a  = memory.resource | (component << 16u) | ((dwords - 1u) << 20u),
+		                  .b  = at,
+		                  .c  = offset,
+		                  .lo = memory.offset,
+		                  .hi = soffset});
+		m_loads++;
+		const auto predicate = load.Arg(4).Resolve();
+		if (!(predicate.IsImmediate() && predicate.GetType() == Type::U1 && predicate.U1())) {
+			node = Node(Op::Select, Visit(predicate, depth), node, Constant(0u));
+		}
+		return node;
 	}
 
 	const Program&                          m_program;
@@ -299,6 +387,8 @@ private:
 	std::unordered_map<uint32_t, uint32_t>  m_unknown;
 	uint32_t                                m_full     = 0;
 	bool                                    m_overflow = false;
+	bool                                    m_gather   = false;
+	uint32_t                                m_loads    = 0;
 };
 
 // The bits a 32-bit value can have set (UINT32_MAX: unknown). Based on TheCruZ/KytyPS5-GTA
@@ -702,8 +792,81 @@ void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info)
 	                  [](const BufferWriteRange& entry) { return entry.bounded; }))) {
 		result.nodes.clear();
 		result.nodes.shrink_to_fit();
+	} else if (!builder.Overflowed()) {
+		AddGatherDescriptions(program, input_info, result);
 	}
 	program.write_ranges = std::move(result);
+}
+
+// KYTY_WRITE_RANGE_GATHER (the second phase of AnalyzeBufferWriteRanges): a written buffer whose
+// store addresses depend on a raw load gets a gather description of every one of its accesses:
+// index -> Gather(EXEC predicate, interval index, gather index), offset and soffset ->
+// Twin(interval node, gather node). The interval nodes are the phase-1 ones, so every interval
+// answer stays what it was; a buffer without such a load, or one whose description does not fit
+// the node budget, is left exactly as phase 1 built it (its nodes are rolled back).
+void AddGatherDescriptions(const Program& program, ShaderStageInputInfo input_info,
+                           WriteRangeProgram& result) {
+	const auto& buffers = program.info.buffers;
+	for (auto& entry: result.buffers) {
+		if (!entry.bounded || entry.accesses.empty() || entry.buffer >= buffers.size()) {
+			continue;
+		}
+		// The buffer's store and atomic instructions, in the order phase 1 recorded its accesses.
+		std::vector<const Inst*> stores;
+		for (const auto* block: program.blocks) {
+			for (const auto& inst: *block) {
+				const auto access = BufferAccessOf(inst.GetOpcode());
+				if (access != BufferAccess::Write && access != BufferAccess::Atomic) {
+					continue;
+				}
+				const auto index = inst.Flags<MemoryFlags>().index;
+				if (index >= program.memory_info.size() || inst.NumArgs() < 4) {
+					continue;
+				}
+				const auto& memory = program.memory_info[index];
+				if (memory.kind == ResourceKind::Buffer && memory.resource == entry.buffer) {
+					stores.push_back(&inst);
+				}
+			}
+		}
+		if (stores.size() != entry.accesses.size()) {
+			continue;
+		}
+		const auto saved = result.nodes.size();
+		Builder    gather(program, input_info, result, true);
+		struct Described {
+			uint32_t predicate, index, offset, soffset;
+		};
+		std::vector<Described> described;
+		described.reserve(stores.size());
+		for (const auto* store: stores) {
+			const auto predicate = store->Arg(store->NumArgs() - 1u).Resolve();
+			Described  item {};
+			item.index   = gather.Visit(store->Arg(1));
+			item.offset  = gather.Visit(store->Arg(2));
+			item.soffset = gather.Visit(store->Arg(3));
+			item.predicate =
+			    predicate.IsImmediate() && predicate.GetType() == Type::U1 && predicate.U1()
+			        ? gather.One()
+			        : gather.Visit(predicate);
+			described.push_back(item);
+		}
+		std::vector<WriteRangeAccess> accesses = entry.accesses;
+		if (!gather.Overflowed() && gather.Loads() != 0u) {
+			for (size_t k = 0; k < accesses.size(); k++) {
+				auto&       access = accesses[k];
+				const auto& item   = described[k];
+				access.index   = gather.Wrap(Op::Gather, item.predicate, access.index, item.index);
+				access.offset  = gather.Wrap(Op::Twin, access.offset, access.offset, item.offset);
+				access.soffset = gather.Wrap(Op::Twin, access.soffset, access.soffset, item.soffset);
+			}
+		}
+		if (gather.Overflowed() || gather.Loads() == 0u) {
+			result.nodes.resize(saved);
+			continue;
+		}
+		entry.accesses = std::move(accesses);
+	}
 }
 
 void WriteRangeEvaluator::Evaluate(const WriteRangeProgram& program,
@@ -719,11 +882,17 @@ void WriteRangeEvaluator::Evaluate(const WriteRangeProgram& program,
 		// Operands always precede their users; anything else is malformed and unknown.
 		const bool  ordered = node.op == Op::Range || node.op == Op::UserData ||
 		                     node.op == Op::FlatSrt || node.op == Op::WorkgroupId ||
-		                     node.op == Op::GlobalInvocationId ||
+		                     node.op == Op::GlobalInvocationId || node.op == Op::LocalId ||
+		                     node.op == Op::LocalIndex || node.op == Op::LaneId ||
+		                     node.op == Op::Load ||
 		                     (node.a < index && node.b < index && node.c < index);
 		Range       r       = Full();
 		const Range a       = ordered ? value_of(node.a) : Full();
 		const Range b       = ordered ? value_of(node.b) : Full();
+		// Unsigned answer of a comparison: 1, 0, or both possible.
+		const auto  answer  = [](bool yes, bool no) -> Range {
+			return yes ? Range {1, 1} : no ? Range {0, 0} : Range {0, 1};
+		};
 		switch (node.op) {
 			case Op::Range: r = Checked(node.lo, node.hi); break;
 			case Op::UserData:
@@ -789,6 +958,30 @@ void WriteRangeEvaluator::Evaluate(const WriteRangeProgram& program,
 				break;
 			}
 			case Op::Union: r = {std::min(a.lo, b.lo), std::max(a.hi, b.hi)}; break;
+			case Op::LocalId:
+			case Op::LocalIndex:
+			case Op::LaneId:
+				if (node.hi != 0u) r = {0, node.hi - 1u};
+				break;
+			case Op::Load: break; // unknown
+			case Op::Select: {
+				const Range c = ordered ? value_of(node.c) : Full();
+				r = a.lo != 0u ? b : a.hi == 0u ? c : Range {std::min(b.lo, c.lo), std::max(b.hi, c.hi)};
+				break;
+			}
+			case Op::ULt: r = answer(a.hi < b.lo, a.lo >= b.hi); break;
+			case Op::ULe: r = answer(a.hi <= b.lo, a.lo > b.hi); break;
+			case Op::SLt:
+				r = NonNegative(a) && NonNegative(b) ? answer(a.hi < b.lo, a.lo >= b.hi) : Range {0, 1};
+				break;
+			case Op::SLe:
+				r = NonNegative(a) && NonNegative(b) ? answer(a.hi <= b.lo, a.lo > b.hi) : Range {0, 1};
+				break;
+			case Op::Eq:
+				r = answer(a.lo == a.hi && b.lo == b.hi && a.lo == b.lo, a.hi < b.lo || b.hi < a.lo);
+				break;
+			case Op::Twin:
+			case Op::Gather: r = b; break; // the interval twin
 		}
 		m_values[index] = {r.lo, r.hi};
 	}
@@ -1197,11 +1390,17 @@ std::string WriteRangeEvaluator::Describe(const WriteRangeProgram& program, uint
 				case Op::UserData:
 				case Op::FlatSrt:
 				case Op::WorkgroupId:
-				case Op::GlobalInvocationId: break;
+				case Op::GlobalInvocationId:
+				case Op::LocalId:
+				case Op::LocalIndex:
+				case Op::LaneId:
+				case Op::Load: break;
+				case Op::Twin:
+				case Op::Gather: stack.push_back(item.b); break; // the interval twin's origins
 				default:
 					stack.push_back(item.a);
 					stack.push_back(item.b);
-					if (item.op == Op::BitExtract) stack.push_back(item.c);
+					if (item.op == Op::BitExtract || item.op == Op::Select) stack.push_back(item.c);
 					break;
 			}
 		}
@@ -1222,12 +1421,14 @@ std::string WriteRangeEvaluator::Describe(const WriteRangeProgram& program, uint
 		WriteRangeSpan span;
 		const bool     bounded = m_program == &program && AccessSpan(*entry, access, span);
 		const auto     unknown = origins({access.index, access.offset, access.soffset});
-		text += fmt::format(" [idx={:x}..{:x} off={:x}..{:x} soff={:x}..{:x} imm={} ext={} -> {}{}{}]",
+		const bool     gather  = access.index < program.nodes.size() &&
+		                    program.nodes[access.index].op == Op::Gather;
+		text += fmt::format(" [idx={:x}..{:x} off={:x}..{:x} soff={:x}..{:x} imm={} ext={} -> {}{}{}{}]",
 		                    index.lo, index.hi, offset.lo, offset.hi, soffset.lo, soffset.hi,
 		                    access.immediate, access.extent,
 		                    bounded ? fmt::format("{:x}..{:x}", span.begin, span.end)
 		                            : std::string("unbounded"),
-		                    unknown.empty() ? "" : " unknown=", unknown);
+		                    unknown.empty() ? "" : " unknown=", unknown, gather ? " gather" : "");
 	}
 	return text;
 }

@@ -22,6 +22,17 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // user-data leaves from the bound register list.
 void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info);
 
+// Its second phase (KYTY_WRITE_RANGE_GATHER, renderer/pipeline/writeRangeGather.h): a written
+// buffer whose store addresses depend on a raw dword load of a binding the program never writes (a
+// scatter through loaded indices, which no interval can bound) also gets a gather description of
+// each access, for the host to evaluate per invocation at the binding: the access index becomes
+// Gather(EXEC predicate, interval index, gather index), offset and soffset Twin(interval, gather)
+// (WriteRangeNode::Op). Interval answers are unchanged (Gather and Twin take their interval
+// twin's), other buffers are untouched, and a description that does not fit the node budget is
+// dropped. `result` is the phase-1 tape of `program`.
+void AddGatherDescriptions(const Program& program, ShaderStageInputInfo input_info,
+                           WriteRangeProgram& result);
+
 struct WriteRangeInputs {
 	std::span<const uint32_t> user_data;
 	std::span<const uint32_t> flattened_srt;
