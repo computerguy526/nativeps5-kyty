@@ -7,6 +7,7 @@
 // LeanDropDraw / LeanDropDispatch / LeanFlip do), and a renderer stand-in that begins a rendering instance lazily at
 // the first draw into a target (as Kyty's dynamic rendering does), ends it at a dispatch or flip, and records every
 // label, fence, write and wait it executes.
+#include "graphics/host_gpu/renderer/cache/supersededImages.h"
 #include "graphics/host_gpu/renderer/drawPrep/certUncleanDiag.h"
 #include "graphics/host_gpu/renderer/movieLean.h"
 
@@ -207,6 +208,133 @@ struct FrontModel {
 		}
 	}
 };
+
+// ---- lean exit settle: the image-ownership model ("dropped writer -> range stays unclean forever") ----
+// Guest memory with images the title renders into, the clean-for-a-backing-read predicate as Kyty asks it
+// (TextureCache::IsRegionGpuModified: any GPU-modified colour image over the range), and the life of an image as the
+// texture cache keeps it: a GPU write (render / store) refreshes a CPU-dirty image whole and leaves it GPU-modified; a
+// CPU write over it makes it definitely CPU-dirty (or adds a kept range under KYTY_IMAGE_GPU_KEEP); a write of an alias
+// over the same bytes disowns it. Draws prepared ahead read per-draw constants the CPU writes; their commit fails
+// ("certunclean") when the predicate refuses the range.
+struct DepthId {
+	bool valid = false;
+	explicit operator bool() const noexcept { return valid; }
+};
+struct FakeImage {
+	uint64_t begin = 0, end = 0;
+	bool     gpu_modified = false, cpu_dirty = false, kept = false;
+	DepthId  depth_id;
+	[[nodiscard]] bool IsGpuModified() const noexcept { return gpu_modified; }
+	[[nodiscard]] bool IsDefinitelyCpuDirty() const noexcept { return cpu_dirty; }
+	[[nodiscard]] bool HasKeptDirty() const noexcept { return cpu_dirty && kept; }
+	[[nodiscard]] bool Overlaps(uint64_t b, uint64_t e) const noexcept { return b < end && begin < e; }
+};
+struct Memory {
+	std::vector<FakeImage> images;
+	[[nodiscard]] bool Clean(uint64_t b, uint64_t e) const {
+		for (const auto& i: images) {
+			if (i.gpu_modified && !static_cast<bool>(i.depth_id) && i.Overlaps(b, e)) return false;
+		}
+		return true;
+	}
+	void GpuWrite(size_t id) { // the image is bound as a target: refreshed if CPU-dirty, then written
+		auto& i       = images[id];
+		i.cpu_dirty   = false;
+		i.kept        = false;
+		i.gpu_modified = true;
+		for (size_t k = 0; k < images.size(); k++) { // an alias written over the same bytes disowns the others
+			if (k != id && images[k].Overlaps(i.begin, i.end)) images[k].gpu_modified = false;
+		}
+	}
+	void CpuWrite(uint64_t b, uint64_t e, bool keep_gpu_bytes = false) {
+		for (auto& i: images) {
+			if (!i.Overlaps(b, e)) continue;
+			if (keep_gpu_bytes && i.gpu_modified && (!i.cpu_dirty || i.kept)) {
+				i.cpu_dirty = true;
+				i.kept      = true; // KYTY_IMAGE_GPU_KEEP: the other bytes stay the GPU's
+			} else {
+				i.cpu_dirty = true;
+				i.kept      = false;
+			}
+		}
+	}
+	// TextureCache::ReleaseSupersededGpuOwnership.
+	uint32_t Settle() {
+		uint32_t released = 0;
+		for (auto& i: images) {
+			if (Libs::Graphics::SupersededImages::Superseded(i)) {
+				i.gpu_modified = false;
+				released++;
+			}
+		}
+		return released;
+	}
+};
+
+struct SettleRun {
+	uint64_t certunclean_after_exit = 0; // failed commits from the movie's end to the end of the run
+	uint64_t certunclean_last_100   = 0; // ... in the last 100 frames
+	uint32_t sweeps = 0, released = 0;
+	bool     stale_read = false; // a commit took bytes an image still owned (the predicate called them clean wrongly)
+};
+
+// 2 s of title frames, a 7 s movie (lean while it plays when `with_lean`), then 23 s of in-game frames. Memory M holds a
+// colour image (0) a compute shader writes every frame and a depth image (1) over the same bytes that a depth-only pass
+// writes later in the frame; the depth write disowns the colour image (an alias write), so at the end of a frame M is
+// owned by the depth image only, which the clean predicate does not count. While lean the compute shader runs (kept)
+// and the depth pass is dropped: the colour image stays GPU-modified. After the movie neither pass runs (the in-game
+// graph renders elsewhere; `cs_after_movie`: the compute shader keeps writing image 0 every frame), and from `cpu_from`
+// on the CPU writes per-draw constants into M, which 10 draws per frame read.
+static SettleRun RunSettleModel(const Config& cfg, bool with_lean, uint32_t cpu_from, bool cs_after_movie,
+                                bool keep_gpu_bytes = false) {
+	Memory m;
+	m.images.push_back({0x10000, 0x18000});
+	m.images.push_back({0x10000, 0x18000});
+	m.images[1].depth_id.valid = true;
+	const uint64_t c_begin = 0x11000, c_end = 0x11020; // the constants a draw reads
+	Gate      gate;
+	Settle    settle;
+	Movie     movie;
+	SettleRun out;
+	bool      lean = false;
+	uint64_t  now  = 0;
+	const uint32_t movie_begin = 86, movie_end = 387, frames = 32 * 43;
+	for (uint32_t f = 0; f < frames; f++) {
+		const bool movie_on = f >= movie_begin && f < movie_end;
+		if (f < movie_end || cs_after_movie) {
+			m.GpuWrite(0); // the compute pass (dispatches are kept while lean)
+		}
+		if (f < movie_end && !(with_lean && lean)) {
+			m.GpuWrite(1); // the depth-only pass (dropped while lean)
+		}
+		if (f >= cpu_from) {
+			m.CpuWrite(c_begin, c_end, keep_gpu_bytes);
+			const bool clean = m.Clean(c_begin, c_end);
+			bool       owned = false;
+			for (const auto& i: m.images) {
+				if (i.gpu_modified && !static_cast<bool>(i.depth_id) && i.Overlaps(c_begin, c_end) &&
+				    !(i.cpu_dirty && !i.kept)) {
+					owned = true;
+				}
+			}
+			out.stale_read = out.stale_read || (clean && owned);
+			if (!clean && f >= movie_end) {
+				out.certunclean_after_exit += 10;
+				if (f + 100 >= frames) out.certunclean_last_100 += 10;
+			}
+		}
+		// The flip: the front's gate and settle schedule, then the resolver's sweep (ExecFlip).
+		now += 23 * kMs;
+		movie.active    = movie_on;
+		const auto step = gate.OnFlip(cfg, with_lean ? movie.Word() : 0, now);
+		if (settle.OnFlip(cfg, step, now)) {
+			out.sweeps++;
+			out.released += m.Settle();
+		}
+		lean = step.lean;
+	}
+	return out;
+}
 
 static Config LeanCfg(const char* mode = "1") {
 	return Cfg({{"KYTY_MOVIE_LEAN", mode}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080:37,3840x2160:37"}});
@@ -542,6 +670,93 @@ int main() {
 		Counters zero;
 		CHECK(FormatLine(line, sizeof(line), "10s", {}, Phase::Off, zero) > 0 &&
 		      std::strstr(line, "movie off 0x0 (off)") != nullptr);
+	}
+	// ---- lean exit settle (cache/supersededImages.h + Settle) ----
+	{
+		const auto on  = LeanCfg();
+		auto       off = on;
+		off.settle_ms  = 0;
+		CHECK(on.settle_ms == 1000);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_MS", "0"}})
+		          .settle_ms == 0);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_MS", "250"}})
+		          .settle_ms == 250);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"},
+		           {"KYTY_MOVIE_LEAN_SETTLE_MS", "700000"}})
+		          .mode == Mode::Off);
+		// Control: no lean, the depth pass disowns the colour image every frame: the constants are clean after the movie.
+		const auto control = RunSettleModel(off, false, 400, false);
+		CHECK(control.certunclean_after_exit == 0 && !control.stale_read);
+		// The bug: the depth pass is dropped while lean, the colour image stays GPU-modified, the CPU reuses M after the
+		// movie: every draw reading the constants fails its certificate to the end of the run.
+		const auto bug = RunSettleModel(off, true, 400, false);
+		CHECK(bug.certunclean_last_100 == 1000 && bug.certunclean_after_exit > 8000 && bug.sweeps == 0);
+		CHECK(!bug.stale_read);
+		// The CPU already wrote M while lean (the diag's "first seen during the movie"): released at the exit flip.
+		const auto during = RunSettleModel(on, true, 200, false);
+		CHECK(during.certunclean_after_exit <= 10u && !during.stale_read && during.released >= 1); // the exit frame
+		CHECK(during.certunclean_last_100 == 0);
+		const auto during_bug = RunSettleModel(off, true, 200, false);
+		CHECK(during_bug.certunclean_last_100 == 1000);
+		// The CPU writes M after the exit: the next periodic sweep (1 s) releases it.
+		const auto fixed = RunSettleModel(on, true, 400, false);
+		CHECK(fixed.certunclean_last_100 == 0);
+		CHECK(fixed.certunclean_after_exit > 0 && fixed.certunclean_after_exit <= 10u * 44u);
+		CHECK(fixed.sweeps >= 20 && fixed.released >= 1 && !fixed.stale_read);
+		// Late reuse (the level loads 20 s after the movie).
+		const auto late = RunSettleModel(on, true, 387 + 20 * 43, false);
+		CHECK(late.certunclean_last_100 == 0 && late.certunclean_after_exit <= 10u * 44u && !late.stale_read);
+		const auto late_bug = RunSettleModel(off, true, 387 + 20 * 43, false);
+		CHECK(late_bug.certunclean_last_100 == 1000);
+		// The compute shader keeps writing the colour image after the movie: each frame's GPU write makes it the owner
+		// again before the CPU write supersedes it; the settle never lets a commit take bytes an image still owns.
+		const auto live = RunSettleModel(on, true, 400, true);
+		CHECK(!live.stale_read);
+		// KYTY_IMAGE_GPU_KEEP: a CPU write that keeps the image's other bytes leaves it a source: never released.
+		const auto kept = RunSettleModel(on, true, 400, false, true);
+		CHECK(!kept.stale_read && kept.certunclean_last_100 == 1000 && kept.released == 0);
+		// The rule itself.
+		FakeImage img;
+		img.gpu_modified = true;
+		img.cpu_dirty    = true;
+		CHECK(Libs::Graphics::SupersededImages::Superseded(img));
+		img.kept = true;
+		CHECK(!Libs::Graphics::SupersededImages::Superseded(img)); // kept range: still a source
+		img.kept      = false;
+		img.cpu_dirty = false;
+		CHECK(!Libs::Graphics::SupersededImages::Superseded(img)); // GPU bytes current
+		img.cpu_dirty      = true;
+		img.depth_id.valid = true;
+		CHECK(!Libs::Graphics::SupersededImages::Superseded(img)); // depth: not in the predicate
+		img.depth_id.valid = false;
+		img.gpu_modified   = false;
+		CHECK(!Libs::Graphics::SupersededImages::Superseded(img));
+		// Settle schedule: nothing before the first exit, a sweep at the exit flip, none while lean, then every period.
+		Settle   st;
+		GateStep step;
+		CHECK(!st.OnFlip(on, step, 5'000 * kMs));
+		step.exited = true;
+		CHECK(st.OnFlip(on, step, 6'000 * kMs) && st.Armed());
+		step.exited = false;
+		CHECK(!st.OnFlip(on, step, 6'500 * kMs));
+		CHECK(st.OnFlip(on, step, 7'000 * kMs));
+		step.lean = true;
+		CHECK(!st.OnFlip(on, step, 9'000 * kMs));
+		step.lean = false;
+		CHECK(st.OnFlip(on, step, 9'010 * kMs));
+		Settle never;
+		step.exited = true;
+		CHECK(!never.OnFlip(off, step, 1'000 * kMs) && !never.Armed());
+	}
+	// ---- the 10 s line: settle part ----
+	{
+		Counters c;
+		c.settle_sweeps = 12;
+		c.settle_images = 3;
+		c.settle_bytes  = 3u << 20u;
+		char line[1024];
+		(void)FormatLine(line, sizeof(line), "10s", {}, Phase::Off, c);
+		CHECK(std::strstr(line, "| settle sweeps 12 released 3 images (3072 KiB)") != nullptr);
 	}
 	// ---- KYTY_CERT_UNCLEAN_DIAG tally (drawPrep/certUncleanDiag.h) ----
 	{

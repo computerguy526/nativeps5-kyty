@@ -6069,6 +6069,11 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
 
 void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
+	// KYTY_MOVIE_LEAN lean exit settle (movieLean.h): superseded images the dropped passes left GPU-owned.
+	if (MovieLean::Configured() && MovieLean::SettleDue()) [[unlikely]] {
+		const auto released = m_renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
+		MovieLean::NoteSettle(released.images, released.bytes);
+	}
 	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
 	const FlipInfo flip {.handle    = op.handle,
 	                     .index     = op.index,

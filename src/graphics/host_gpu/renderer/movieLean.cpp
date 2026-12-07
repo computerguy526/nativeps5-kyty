@@ -70,12 +70,12 @@ const Process& GetProcess() {
 			}
 			if (p.on) {
 				std::printf("MovieLean: on, mode %u (%s), streams %s, keep targets %s, keep %zu hashes, drop %zu hashes, "
-				            "enter after %u flips, stale after %u ms, trace %u\n",
+				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit\n",
 				            static_cast<unsigned>(p.cfg.mode),
 				            p.cfg.mode == Mode::Whitelist ? "draws by pass, dispatches by KEEP only"
 				                                          : "draws by pass, dispatches unless on DROP",
 				            streams[0] != '\0' ? streams : "any", rules[0] != '\0' ? rules : "-", p.cfg.keep.Size(),
-				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace);
+				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace, p.cfg.settle_ms);
 			} else {
 				std::printf("MovieLean: off (%s)\n", p.cfg.refused != nullptr ? p.cfg.refused : "?");
 			}
@@ -108,13 +108,19 @@ struct AtomicCounters {
 	    cs_unknown {0};
 	std::atomic<uint64_t> eop {0}, release_mem {0}, event_write {0}, write_data {0}, dma {0}, waits {0},
 	    waits_suspended {0}, flips_executed {0}, draws_executed {0}, dispatches_executed {0};
+	std::atomic<uint64_t> settle_sweeps {0}, settle_images {0}, settle_bytes {0};
 };
 AtomicCounters g_counts;
+
+// Lean exit settle: sweeps the front asked for (any thread reads) and the resolver's count of those it ran.
+std::atomic<uint64_t> g_settle_requested {0};
+uint64_t              g_settle_taken = 0; // resolver (GPU thread) only
 
 // Graphics-front state (the front thread; the mutex orders it with the trace of other fronts).
 struct FrontState {
 	std::mutex mutex;
 	Gate       gate;
+	Settle     settle;
 	PassTally  tally;
 	Counters   window; // gate and pass counts of the current 10 s
 	uint64_t   window_start = 0;
@@ -266,6 +272,9 @@ void OnFrontFlip() {
 		std::fflush(stdout);
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
+	if (s.settle.OnFlip(process.cfg, step, now)) {
+		g_settle_requested.fetch_add(1, std::memory_order_release);
+	}
 	if (step.entered || step.exited) {
 		std::printf("MovieLean: %s (movie %ux%u serial %u, %u lean flips before)\n", step.entered ? "enter" : "exit",
 		            s.movie.width, s.movie.height, s.movie.serial, step.exited ? s.lean_frames : 0u);
@@ -310,6 +319,9 @@ void OnFrontFlip() {
 		c.flips_executed    = take(g_counts.flips_executed);
 		c.draws_executed    = take(g_counts.draws_executed);
 		c.dispatches_executed = take(g_counts.dispatches_executed);
+		c.settle_sweeps     = take(g_counts.settle_sweeps);
+		c.settle_images     = take(g_counts.settle_images);
+		c.settle_bytes      = take(g_counts.settle_bytes);
 		char line[1024];
 		(void)FormatLine(line, sizeof(line), "10s", s.movie, s.gate.GetPhase(), c);
 		std::printf("%s\n", line);
@@ -396,6 +408,28 @@ bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z,
 		}
 	}
 	return !decision.keep;
+}
+
+bool SettleDue() noexcept {
+	const auto requested = g_settle_requested.load(std::memory_order_acquire);
+	if (requested == g_settle_taken) [[likely]] {
+		return false;
+	}
+	g_settle_taken = requested; // requests that piled up are one sweep
+	return true;
+}
+
+void NoteSettle(uint64_t images, uint64_t bytes) noexcept {
+	g_counts.settle_sweeps.fetch_add(1, std::memory_order_relaxed);
+	g_counts.settle_images.fetch_add(images, std::memory_order_relaxed);
+	g_counts.settle_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	static std::atomic<uint32_t> logged {0};
+	if (images != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+		std::printf("MovieLean settle: released the GPU ownership of %" PRIu64 " superseded image(s), %" PRIu64
+		            " KiB\n",
+		            images, bytes >> 10u);
+		std::fflush(stdout);
+	}
 }
 
 void NoteResolverOp(ResolverOp op) noexcept {

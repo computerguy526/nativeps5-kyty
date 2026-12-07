@@ -33,6 +33,15 @@
 // Not handled (title-gated for that reason): a kept shader that waits on memory a dropped shader would write (counted:
 // "waits suspended"), and the CPU reading GPU results of dropped work (stale values).
 //
+// Lean exit settle (cache/supersededImages.h). The dropped passes are the ones that rewrite, disown or free the images
+// the title renders into; while they do not run, the title's CPU reuses some of that memory (per-draw constants), and
+// the stale GPU-modified images over it, though superseded by those CPU writes, keep the clean-for-a-backing-read
+// predicate refusing the bytes. Every draw reading them then failed its prepared-slot certificate ("certunclean") for
+// the rest of the run (~600 draws/frame on the serial path, +5 ms/frame in game after the movie). So from the first lean
+// exit on, at the exit flip and then every KYTY_MOVIE_LEAN_SETTLE_MS (default 1000; 0 = off) of flips while not lean, the
+// resolver releases the GPU ownership of every superseded image (TextureCache::ReleaseSupersededGpuOwnership; at a flip,
+// on the GPU thread). Counted in the 10 s line ("settle").
+//
 // Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
 // KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),
 // KYTY_MOVIE_LEAN_ENTER_FLIPS, KYTY_MOVIE_LEAN_STALE_MS, KYTY_MOVIE_LEAN_TRACE=N (N lean frames, each the 10th of a
@@ -226,6 +235,7 @@ struct Config {
 	uint32_t            enter_flips = 3;
 	uint32_t            stale_ms    = 100;
 	uint32_t            trace       = 0;
+	uint32_t            settle_ms   = 1000; // 0: no lean exit settle
 	// Why the mode stays off although asked for (nullptr: fine).
 	const char* refused = nullptr;
 
@@ -278,6 +288,7 @@ inline Config ParseConfig(EnvFn env) {
 	number("KYTY_MOVIE_LEAN_ENTER_FLIPS", cfg.enter_flips, 1, 600);
 	number("KYTY_MOVIE_LEAN_STALE_MS", cfg.stale_ms, 1, 10000);
 	number("KYTY_MOVIE_LEAN_TRACE", cfg.trace, 0, 16);
+	number("KYTY_MOVIE_LEAN_SETTLE_MS", cfg.settle_ms, 0, 600000);
 	if (cfg.refused == nullptr && !cfg.Armed()) {
 		cfg.refused = "no keep rule (KYTY_MOVIE_LEAN_KEEP_RT or KYTY_MOVIE_LEAN_KEEP)";
 	}
@@ -341,6 +352,32 @@ private:
 	bool     m_seen        = false;
 	uint32_t m_serial      = 0;
 	uint64_t m_last_change = 0;
+};
+
+// ---- lean exit settle (front, once per flip) ----
+// True when a settle sweep is due at this flip: the flip that ends a lean period, then every settle_ms while not lean.
+class Settle {
+public:
+	bool OnFlip(const Config& cfg, const GateStep& step, uint64_t now_ns) {
+		if (cfg.settle_ms == 0) {
+			return false;
+		}
+		if (step.exited) {
+			m_armed = true;
+			m_last  = now_ns;
+			return true;
+		}
+		if (!m_armed || step.lean || now_ns - m_last < uint64_t {cfg.settle_ms} * 1'000'000u) {
+			return false;
+		}
+		m_last = now_ns;
+		return true;
+	}
+	[[nodiscard]] bool Armed() const noexcept { return m_armed; }
+
+private:
+	bool     m_armed = false;
+	uint64_t m_last  = 0;
 };
 
 // ---- per-op decisions (front) ----
@@ -482,6 +519,10 @@ struct Counters {
 	uint64_t flips_executed  = 0;
 	uint64_t draws_executed  = 0;
 	uint64_t dispatches_executed = 0;
+	// lean exit settle (resolver)
+	uint64_t settle_sweeps = 0;
+	uint64_t settle_images = 0;
+	uint64_t settle_bytes  = 0;
 };
 
 [[nodiscard]] inline const char* PhaseName(Phase p) noexcept {
@@ -504,13 +545,14 @@ inline int FormatLine(char* out, size_t cap, const char* label, const MovieWord&
 	    " dropped %" PRIu64 " (%.1f / %.1f) unknown %" PRIu64 " | passes kept %" PRIu64 " skipped %" PRIu64
 	    " | while lean: labels eop %" PRIu64 " release_mem %" PRIu64 " event_write %" PRIu64 " write_data %" PRIu64
 	    " dma %" PRIu64 ", waits %" PRIu64 " (suspended %" PRIu64 "), flips %" PRIu64 ", draws run %" PRIu64
-	    " dispatches run %" PRIu64,
+	    " dispatches run %" PRIu64 " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64 " KiB)",
 	    label, movie.active ? "on" : "off", movie.width, movie.height, PhaseName(phase), c.flips, c.lean_flips,
 	    c.enters, c.exits, c.draws_kept, c.draws_dropped, static_cast<double>(c.draws_kept) / lf,
 	    static_cast<double>(c.draws_dropped) / lf, c.dispatches_kept, c.dispatches_dropped,
 	    static_cast<double>(c.dispatches_kept) / lf, static_cast<double>(c.dispatches_dropped) / lf, c.cs_unknown,
 	    c.passes_kept, c.passes_skipped, c.eop, c.release_mem, c.event_write, c.write_data, c.dma, c.waits,
-	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed);
+	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed, c.settle_sweeps,
+	    c.settle_images, c.settle_bytes >> 10u);
 }
 
 // ---- process glue (movieLean.cpp) ----
@@ -546,6 +588,10 @@ void NoteShader(uint64_t address, uint64_t hash) noexcept;
                                 bool async_queue, bool real_front);
 // The resolver executed an op of this class while Active().
 void NoteResolverOp(ResolverOp op) noexcept;
+// Lean exit settle (resolver, GPU thread, at a flip): true once per sweep the front asked for since the last call.
+[[nodiscard]] bool SettleDue() noexcept;
+// The sweep's result (TextureCache::ReleaseSupersededGpuOwnership), for the 10 s line.
+void NoteSettle(uint64_t images, uint64_t bytes) noexcept;
 
 } // namespace Libs::Graphics::MovieLean
 

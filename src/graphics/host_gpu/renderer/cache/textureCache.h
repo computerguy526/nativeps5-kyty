@@ -350,6 +350,15 @@ public:
 	// them like any GPU-written buffer bytes. GPU thread; records GPU work. Returns the bytes
 	// moved.
 	uint64_t MaterializeForRead(uint64_t address, uint64_t size);
+	// KYTY_MOVIE_LEAN settle (cache/supersededImages.h): every GPU-modified colour image that CPU
+	// writes superseded (definitely CPU-dirty, no kept ranges) loses its GPU ownership, so the
+	// clean-for-a-backing-read predicate stops refusing the guest bytes it no longer owns. GPU
+	// thread. Returns the images released and their bytes.
+	struct SupersededRelease {
+		uint64_t images = 0;
+		uint64_t bytes  = 0;
+	};
+	SupersededRelease ReleaseSupersededGpuOwnership();
 	// Diagnostics (KYTY_INDIRECT_ARGS_DIAG / KYTY_READINESS_DIAG): the GPU-modified images over the
 	// range, "image 0x<addr>+0x<size> <format> <w>x<h> ..." joined by "; " (empty when none).
 	[[nodiscard]] std::string DescribeGpuModifiedImages(uint64_t address, uint64_t size);

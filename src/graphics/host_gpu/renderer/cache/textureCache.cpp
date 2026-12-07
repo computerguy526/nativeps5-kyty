@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
+#include "graphics/host_gpu/renderer/cache/supersededImages.h"
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
@@ -12411,6 +12412,27 @@ std::string TextureCache::DescribeGpuModifiedImages(uint64_t address, uint64_t s
 		    image.live.size);
 	}
 	return text;
+}
+
+TextureCache::SupersededRelease TextureCache::ReleaseSupersededGpuOwnership() {
+	SupersededRelease    released;
+	std::vector<ImageId> superseded;
+	std::scoped_lock     lock {m_lock};
+	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+		if (SupersededImages::Superseded(image)) {
+			superseded.push_back(id);
+		}
+	});
+	for (const auto id: superseded) {
+		auto& image = m_slot_images[id];
+		ImageWatch("image superseded GPU ownership released (movie lean settle)", image);
+		// As FreeImage does for a GPU-modified image: the verdicts and proofs go before the state.
+		InvalidateCleanImageProofs(image.live.address, image.live.size, Coherence::Source::ImageGpuClear);
+		image.ClearGpuModified();
+		released.images++;
+		released.bytes += image.info.data.size;
+	}
+	return released;
 }
 
 uint64_t TextureCache::MaterializeForRead(uint64_t address, uint64_t size) {
