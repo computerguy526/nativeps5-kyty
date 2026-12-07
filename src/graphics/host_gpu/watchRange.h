@@ -42,6 +42,9 @@ void SetCurrentOpDetail(uint32_t frame, const uint32_t* user_data, uint32_t user
                         uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) noexcept;
 // The writer history of the page holding `address` ("" when untracked).
 [[nodiscard]] std::string DescribeWriters(uint64_t address);
+// Compact dump of the tracked pages (KYTY_WATCH_WRITERS): per page the writers grouped by
+// (kind, hash, what) with count and the newest op/frame. At most `max_pages` pages, text.
+[[nodiscard]] std::string DumpWriterSummary(size_t max_pages);
 // The first two user-data words of the newest writer of the page holding `address` (false: none).
 bool NewestWriterUd(uint64_t address, uint32_t* ud0, uint32_t* ud1);
 

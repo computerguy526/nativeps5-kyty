@@ -6080,6 +6080,21 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 		    &reads);
 		MovieLean::NoteSettle(released.images, released.bytes, reads);
 	}
+	// KYTY_WATCH_WRITERS_DUMP=1 (diagnostic): every 5 s the tracked pages' writer summary.
+	if (Libs::Graphics::WatchRange::WritersEnabled()) [[unlikely]] {
+		static const bool dump = [] {
+			const char* v = std::getenv("KYTY_WATCH_WRITERS_DUMP");
+			return v != nullptr && std::strcmp(v, "1") == 0;
+		}();
+		static std::atomic<uint64_t> last_ns {0};
+		const auto                   now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+		auto prev = last_ns.load(std::memory_order_relaxed);
+		if (dump && now - prev >= 5'000'000'000ull && last_ns.compare_exchange_strong(prev, now)) {
+			Log::WriteToConsoleAndLog(Libs::Graphics::WatchRange::DumpWriterSummary(64));
+		}
+	}
 	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
 	const FlipInfo flip {.handle    = op.handle,
 	                     .index     = op.index,

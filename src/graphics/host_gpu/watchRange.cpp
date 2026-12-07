@@ -299,6 +299,40 @@ std::string DescribeWriters(uint64_t address) {
 	return text + " ]";
 }
 
+std::string DumpWriterSummary(size_t max_pages) {
+	if (Writers().end == 0) return {};
+	std::scoped_lock lock(g_writers_mutex);
+	std::vector<uint64_t> pages;
+	for (const auto& [page, list]: g_writers)
+		pages.push_back(page);
+	std::sort(pages.begin(), pages.end());
+	std::string text;
+	size_t      shown = 0;
+	for (const auto page: pages) {
+		if (shown++ >= max_pages) break;
+		const auto&                                            list = g_writers[page];
+		std::vector<std::pair<std::string, std::pair<uint32_t, uint64_t>>> groups; // key -> count, newest op
+		for (const auto& e: list) {
+			const auto key = fmt::format("{} 0x{:016x} {}", e.kind, e.hash, e.what);
+			bool       found = false;
+			for (auto& g: groups) {
+				if (g.first == key) {
+					g.second.first += e.count;
+					g.second.second = std::max(g.second.second, e.op);
+					found           = true;
+					break;
+				}
+			}
+			if (!found) groups.push_back({key, {e.count, e.op}});
+		}
+		text += fmt::format("WatchWriters page 0x{:x}:", page);
+		for (const auto& g: groups)
+			text += fmt::format(" [{} x{} newest op#{}]", g.first, g.second.first, g.second.second);
+		text += "\n";
+	}
+	return text;
+}
+
 bool NewestWriterUd(uint64_t address, uint32_t* ud0, uint32_t* ud1) {
 	const auto& config = Writers();
 	if (config.end == 0 || !config.Covers(address, 1)) return false;
