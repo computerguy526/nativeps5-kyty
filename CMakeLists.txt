@@ -977,6 +977,10 @@ target_include_directories(upgrade_completion_tests PRIVATE "${KYTY_SOURCE_DIR}"
 add_executable(autocap_exit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AutoCapExitTests.cpp")
 target_include_directories(autocap_exit_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
 
+# nps5 pacer: KYTY_PACER target selection / due times / switch parsing / summary, header only, no GPU.
+add_executable(pacer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PacerTests.cpp")
+target_include_directories(pacer_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
+
 # nps5 kshaders: KosmicKrisp fallbacks (64-bit buffer atomic forms, min-LOD view range), no GPU.
 add_executable(kk_lowering_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/KkLoweringTests.cpp"
