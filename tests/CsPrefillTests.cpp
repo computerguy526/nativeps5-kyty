@@ -608,6 +608,72 @@ void InputFillRangeChecks() {
 	}
 }
 
+// nps5 rycs KYTY_CS_SKIP_FILL (same syntax as KYTY_CS_INPUT_FILL): decision, all-or-nothing plan,
+// and the KYTY_CS_INPUT_FILL_AFTER_SKIP marks.
+void SkipFillChecks() {
+	using MetaReadState::ParseInputFill;
+	using MetaReadState::PlanSkipFill;
+	using MetaReadState::SkipFillApplies;
+	CHECK(ParseInputFill(nullptr).empty()); // switch unset: no entries, nothing skipped
+	{
+		const auto l = ParseInputFill("1234abcd5678ef01:6:4a00:80000000");
+		CHECK(l.size() == 1 && l[0].slot == 6 && l[0].words[0] == 0x4a00u && l[0].words[1] == 0x80000000u);
+		// Only WRITTEN slots (the opposite of an input fill), in range, of the named program.
+		CHECK(SkipFillApplies(l[0], kHashA, 8, 8, true, false));
+		CHECK(!SkipFillApplies(l[0], kHashA, 8, 8, false, true)); // read-only slot: never
+		CHECK(!SkipFillApplies(l[0], kHashB, 8, 8, true, true));  // other program
+		CHECK(!SkipFillApplies(l[0], kHashA, 6, 8, true, true));  // slot out of the program's range
+		CHECK(!SkipFillApplies(l[0], kHashA, 8, 6, true, true));  // fewer bound descriptors
+	}
+	const std::vector<bool> written {false, false, false, false, true, true, true, false};
+	auto w      = [&](uint32_t slot) { return slot < written.size() && written[slot]; };
+	auto open   = [](const std::string&) { return true; };
+	auto closed = [](const std::string&) { return false; };
+	{
+		// One entry naming a written slot: skip, clear that entry.
+		const auto l = ParseInputFill("b2:1:1,1234abcd5678ef01:6:4a00:80000000");
+		const auto p = PlanSkipFill(l, kHashA, written.size(), written.size(), w, open);
+		CHECK(p.size() == 1 && p[0] == 1);
+		CHECK(PlanSkipFill(l, 0x77, written.size(), written.size(), w, open).empty()); // unlisted program
+	}
+	{
+		// Two outputs of one program: both cleared; one of them read-only -> the program runs.
+		const auto both = ParseInputFill("1234abcd5678ef01:5:0,1234abcd5678ef01:6:4a00:80000000");
+		const auto pb   = PlanSkipFill(both, kHashA, written.size(), written.size(), w, open);
+		CHECK(pb.size() == 2 && pb[0] == 0 && pb[1] == 1);
+		const auto bad = ParseInputFill("1234abcd5678ef01:6:4a00,1234abcd5678ef01:7:1");
+		CHECK(PlanSkipFill(bad, kHashA, written.size(), written.size(), w, open).empty());
+		const auto range = ParseInputFill("1234abcd5678ef01:6:4a00,1234abcd5678ef01:9:1");
+		CHECK(PlanSkipFill(range, kHashA, written.size(), written.size(), w, open).empty());
+	}
+	{
+		// Gates: a closed gate on any entry of the program keeps the dispatch.
+		const auto g = ParseInputFill("1234abcd5678ef01:6:4a00@gi");
+		CHECK(PlanSkipFill(g, kHashA, written.size(), written.size(), w, closed).empty());
+		CHECK(PlanSkipFill(g, kHashA, written.size(), written.size(), w, open).size() == 1);
+	}
+	{
+		// AFTER_SKIP marks: same frame + same image + same words only.
+		MetaReadState::SkipFillMarks m;
+		const uint32_t gi[4] {0x4a00u, 0x80000000u, 0, 0};
+		const uint32_t other[4] {0x3c00u, 0x80000000u, 0, 0};
+		CHECK(!m.Covers(10, 0x100000007ull, gi)); // nothing noted
+		m.Note(10, 0x100000007ull, gi);
+		CHECK(m.Covers(10, 0x100000007ull, gi));
+		CHECK(!m.Covers(10, 0x100000007ull, other)); // other words: fill again
+		CHECK(!m.Covers(10, 0x200000007ull, gi));    // same index, new generation (re-created image)
+		CHECK(!m.Covers(11, 0x100000007ull, gi));    // next frame without the producer: fill again
+		m.Note(11, 0x100000008ull, gi);              // a new frame drops the old marks
+		CHECK(!m.Covers(11, 0x100000007ull, gi) && m.Covers(11, 0x100000008ull, gi));
+		m.Note(11, 0x100000008ull, other);           // re-noted with other words: replaced
+		CHECK(m.Covers(11, 0x100000008ull, other) && !m.Covers(11, 0x100000008ull, gi) && m.marks.size() == 1);
+		for (uint64_t i = 0; i < 100; i++) {
+			m.Note(11, 0x300000000ull + i, gi);
+		}
+		CHECK(m.marks.size() == 64); // bounded
+	}
+}
+
 } // namespace
 
 int main() {
@@ -619,6 +685,7 @@ int main() {
 	InputZeroChecks();
 	InputFillChecks();
 	InputFillRangeChecks();
+	SkipFillChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

@@ -1597,6 +1597,9 @@ private:
 	// nps5 rylight8 KYTY_CS_INPUT_FILL (renderCompute.cpp): clears listed read-only image inputs of
 	// a listed compute program to given words before its direct or indirect dispatch (gated).
 	void RunCsInputFill(const ShaderComputeInputInfo& input, CommandBuffer& command);
+	// nps5 rycs KYTY_CS_SKIP_FILL (renderCompute.cpp): a listed program is not dispatched; its listed
+	// written images are cleared to given words instead. -> true when the dispatch is consumed.
+	[[nodiscard]] bool RunCsSkipFill(const ShaderComputeInputInfo& input, CommandBuffer& command);
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                               CommandBuffer& command, uint32_t group_x,
 	                                               uint32_t group_y, uint32_t group_z,

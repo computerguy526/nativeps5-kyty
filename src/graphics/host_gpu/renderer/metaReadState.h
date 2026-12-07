@@ -442,6 +442,92 @@ struct InputFillSpan {
 	       entry.slot < bound_images && !slot_written && (entry.gate.empty() || gate_open);
 }
 
+// nps5 rycs KYTY_CS_SKIP_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// (default off, at most 16 entries, the KYTY_CS_INPUT_FILL syntax; ParseInputFill reads it): a
+// listed compute program is NOT dispatched; each listed WRITTEN image slot is cleared to the raw
+// words instead, as if the program had written that constant. For a producer whose output is
+// replaced by a constant anyway (Rayman under -noraytracing: the GI upsample kernel whose per-pixel
+// GI image the four tile-lighting kernels read and KYTY_CS_INPUT_FILL overwrites). The other
+// outputs of the program keep their old contents, so list only programs whose unlisted outputs
+// nobody else reads (e.g. their own temporal history).
+[[nodiscard]] inline bool SkipFillApplies(const InputFillEntry& entry, uint64_t program_hash,
+                                          size_t program_images, size_t bound_images,
+                                          bool slot_written, bool gate_open) noexcept {
+	return entry.hash == program_hash && entry.slot < program_images &&
+	       entry.slot < bound_images && slot_written && (entry.gate.empty() || gate_open);
+}
+
+// The entries naming one program: its dispatch is skipped only when at least one entry names it
+// and EVERY entry naming it applies (an output that cannot be cleared means the program runs).
+// -> indices into `list` of the entries to clear; empty = dispatch as usual.
+// written(slot) -> bool: the program writes that image slot; gate_open(gate) -> bool.
+template <typename Written, typename GateOpen>
+[[nodiscard]] std::vector<size_t> PlanSkipFill(const std::vector<InputFillEntry>& list,
+                                               uint64_t program_hash, size_t program_images,
+                                               size_t bound_images, Written written,
+                                               GateOpen gate_open) {
+	std::vector<size_t> out;
+	for (size_t i = 0; i < list.size(); i++) {
+		const auto& entry = list[i];
+		if (entry.hash != program_hash) {
+			continue;
+		}
+		const bool slot_written = entry.slot < program_images && written(entry.slot);
+		if (!SkipFillApplies(entry, program_hash, program_images, bound_images, slot_written,
+		                     entry.gate.empty() || gate_open(entry.gate))) {
+			return {};
+		}
+		out.push_back(i);
+	}
+	return out;
+}
+
+// nps5 rycs KYTY_CS_INPUT_FILL_AFTER_SKIP=1 (default off): an input fill is left out when a skip
+// fill cleared the SAME image (texture cache id incl. generation) with the SAME words earlier in
+// the SAME guest frame: the skipped producer's output already holds the constant. In a frame
+// without the producer (or after the image was re-created) the input fill clears as before.
+// Assumes nothing else writes that image between the producer and its readers in a frame (true
+// for the Rayman GI image: passtrace l6A + 40/40 rygpu1 captures, rycs-2026-12-07.md).
+struct SkipFillMarks {
+	struct Mark {
+		uint64_t image = 0;
+		uint32_t words[4] {};
+	};
+	uint64_t          frame = UINT64_MAX;
+	std::vector<Mark> marks;
+
+	void Note(uint64_t frame_now, uint64_t image, const uint32_t (&words)[4]) {
+		if (frame_now != frame) {
+			frame = frame_now;
+			marks.clear();
+		}
+		for (auto& mark: marks) {
+			if (mark.image == image) {
+				std::copy(std::begin(words), std::end(words), std::begin(mark.words));
+				return;
+			}
+		}
+		if (marks.size() < 64) {
+			Mark mark;
+			mark.image = image;
+			std::copy(std::begin(words), std::end(words), std::begin(mark.words));
+			marks.push_back(mark);
+		}
+	}
+	[[nodiscard]] bool Covers(uint64_t frame_now, uint64_t image,
+	                          const uint32_t (&words)[4]) const noexcept {
+		if (frame_now != frame) {
+			return false;
+		}
+		for (const auto& mark: marks) {
+			if (mark.image == image) {
+				return std::equal(std::begin(words), std::end(words), std::begin(mark.words));
+			}
+		}
+		return false;
+	}
+};
+
 } // namespace Libs::Graphics::MetaReadState
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_METAREADSTATE_H_

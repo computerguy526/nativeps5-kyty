@@ -2807,6 +2807,36 @@ static bool CsInputFillGateOpen(const std::string& gate, uint64_t frame) {
 	return state.open;
 }
 
+// nps5 rycs KYTY_CS_SKIP_FILL=<cs hash>:<written image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// (default off, read once, at most 16 entries; metaReadState.h SkipFillApplies / PlanSkipFill): a
+// listed program is not dispatched; each listed written image is cleared to the raw words through
+// the texture cache instead (KYTY_CS_INPUT_FILL_GATE gates @<gate> entries as for input fills).
+// KYTY_CS_INPUT_FILL_AFTER_SKIP=1: a KYTY_CS_INPUT_FILL entry leaves out its clear when a skip fill
+// already cleared the same image with the same words in this guest frame (SkipFillMarks). One
+// "[rycs] skip-fill" line per entry at first use, then every 4096th.
+static std::vector<MetaReadState::InputFillEntry>& CsSkipFills() {
+	static std::vector<MetaReadState::InputFillEntry> entries =
+	    MetaReadState::ParseInputFill(std::getenv("KYTY_CS_SKIP_FILL"));
+	return entries;
+}
+
+static bool CsInputFillAfterSkip() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CS_INPUT_FILL_AFTER_SKIP");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+static MetaReadState::SkipFillMarks& CsSkipFillMarks() {
+	static MetaReadState::SkipFillMarks marks; // GPU thread only
+	return marks;
+}
+
+static uint64_t CsFillImageKey(const ImageId& id) {
+	return (static_cast<uint64_t>(id.generation) << 32u) | id.index;
+}
+
 void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, CommandBuffer& command) {
 	if (input.stage.program == nullptr || input.stage.resources == nullptr) {
 		return;
@@ -2833,6 +2863,17 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 		}
 		const auto binding =
 		    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
+		// nps5 rycs KYTY_CS_INPUT_FILL_AFTER_SKIP: a skip fill already cleared this image to these
+		// words in this frame (CsSkipFillMarks): nothing to do.
+		if (CsInputFillAfterSkip() &&
+		    CsSkipFillMarks().Covers(frame, CsFillImageKey(binding.image_id), entry.words)) {
+			if (entry.count++ % 4096u == 0) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[rycs] input-fill CS {:016x} t{} covered by skip-fill frame {} #{}\n",
+				    entry.hash, entry.slot, frame, entry.count));
+			}
+			continue;
+		}
 		bool                         cleared = false;
 		uint64_t                     address = 0;
 		std::string                  format;
@@ -2870,6 +2911,66 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 			    entry.gate.empty() ? "" : " gate " + entry.gate, frame, entry.count));
 		}
 	}
+}
+
+bool RenderExecutor::RunCsSkipFill(const ShaderComputeInputInfo& input, CommandBuffer& command) {
+	if (input.stage.program == nullptr || input.stage.resources == nullptr) {
+		return false;
+	}
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	auto&       list      = CsSkipFills();
+	const auto  frame     = m_context.GetGpu().GetFrameNum();
+	const auto  plan      = MetaReadState::PlanSkipFill(
+	    list, program.shader_hash, program.info.images.size(), resources.images.size(),
+	    [&](uint32_t slot) { return program.info.images[slot].written; },
+	    [&](const std::string& gate) { return CsInputFillGateOpen(gate, frame); });
+	if (plan.empty()) {
+		return false;
+	}
+	auto& cache = command.GetContext().GetTextureCache();
+	bool  all   = true;
+	for (const size_t index: plan) {
+		auto&      entry      = list[index];
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
+		bool        cleared = false;
+		uint64_t    address = 0;
+		std::string format;
+		if (!descriptor.IsNull()) {
+			const auto binding =
+			    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
+			std::scoped_lock lock {cache.m_lock};
+			const auto&      image = cache.GetImage(binding.image_id);
+			address                = image.info.data.address;
+			format                 = vk::to_string(image.backing.format);
+			if (!image.info.IsDepth()) {
+				const vk::ImageSubresourceRange range {
+				    vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
+				    image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
+				                          : image.backing.layers};
+				vk::ClearValue clear {};
+				for (uint32_t k = 0; k < 4; k++) {
+					clear.color.uint32[k] = entry.words[k]; // raw words: float bits or integers
+				}
+				cleared = cache.ClearImage(command, binding.image_id, image.backing.format, range,
+				                           clear, "cs-skip-fill");
+				if (cleared) {
+					CsSkipFillMarks().Note(frame, CsFillImageKey(binding.image_id), entry.words);
+				}
+			}
+		}
+		all = all && cleared;
+		if (entry.count++ % 4096u == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[rycs] skip-fill CS {:016x} t{} 0x{:x} {} words {:08x} {:08x} {:08x} {:08x} {}{} "
+			    "frame {} #{}\n",
+			    entry.hash, entry.slot, address, format, entry.words[0], entry.words[1],
+			    entry.words[2], entry.words[3], cleared ? "filled" : "refused (dispatch runs)",
+			    entry.gate.empty() ? "" : " gate " + entry.gate, frame, entry.count));
+		}
+	}
+	// A refused clear leaves the program to run, so its outputs are written the normal way.
+	return all;
 }
 
 bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
@@ -3851,6 +3952,10 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	}
 	if (!CsInputZeros().empty()) [[unlikely]] {
 		RunCsInputZero(input_info, buffer); // nps5 rylight3 KYTY_CS_INPUT_ZERO
+	}
+	if (!CsSkipFills().empty() && RunCsSkipFill(input_info, buffer)) [[unlikely]] {
+		ResetBindings(); // nps5 rycs KYTY_CS_SKIP_FILL: outputs cleared, program not dispatched
+		return;
 	}
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL
@@ -4843,6 +4948,10 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		return;
 	}
 	buffer.EndRendering();
+	if (!CsSkipFills().empty() && RunCsSkipFill(input_info, buffer)) [[unlikely]] {
+		ResetBindings(); // nps5 rycs KYTY_CS_SKIP_FILL (indirect too)
+		return;
+	}
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL (indirect too)
 	}
