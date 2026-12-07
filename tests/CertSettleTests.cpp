@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/settleBufferBytes.h"
 #include "graphics/host_gpu/renderer/drawPrep/certSettle.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -74,12 +75,15 @@ struct Scenario {
 	uint32_t              orphan_frame = 0;
 	uint32_t              slow_pub_frame = UINT32_MAX; // a CP readback of page 1 issued then, landing 100 frames later
 	DecideFn              decide       = nullptr;
+	uint32_t              min_quiet    = 1; // nps5 ryvx: KYTY_CERT_SETTLE_QUIET
+	uint32_t              track_page   = UINT32_MAX; // copies of this page are counted in Out::track_copies
 };
 struct Out {
 	uint64_t certunclean = 0, last_100 = 0, after_first_bind = 0, refused_frames_after_bind = 0;
 	uint32_t clean_from = 0;        // first frame from which every read held to the end
 	uint32_t copies = 0, drops = 0, sweeps = 0;
 	uint32_t first_copy_frame = UINT32_MAX;
+	uint32_t track_copies = 0;
 	bool     stale_read = false, overlap = false, copy_before_done = false;
 };
 static SB::Action RealDecide(const SB::Page& p, bool publish) {
@@ -197,6 +201,7 @@ static Out Run(const Scenario& sc) {
 			// Queued after the writer: lands once the writer and this copy completed.
 			p.flight.push_back({(f > p.done_frame ? f : p.done_frame) + 1, p.gpu_ver, tick});
 			p.dirty = false;
+			if (i == sc.track_page) out.track_copies++;
 			if (out.first_copy_frame == UINT32_MAX) out.first_copy_frame = f;
 			return SB::PublishQueue::Result::Issued;
 		});
@@ -219,7 +224,7 @@ static Out Run(const Scenario& sc) {
 				s.tracker_cpu         = p.trk == Trk::Cpu;
 				s.publication_pending = !p.flight.empty();
 				s.writer_done         = f >= p.done_frame;
-				s.written_since_last  = !watch.Quiet(page);
+				s.written_since_last  = watch.QuietStreak(page) < (sc.min_quiet < 1 ? 1u : sc.min_quiet);
 				const auto a          = decide(s, cfg.mode == 2);
 				if (a == SB::Action::Drop) {
 					p.dirty = false;
@@ -496,6 +501,118 @@ int main() {
 		sc.mode        = 2;
 		const auto two = Model::Run(sc);
 		CHECK(two.last_100 == 0 && two.copies == 0 && !two.stale_read);
+	}
+	// ---- nps5 ryvx: KYTY_CERT_SETTLE_QUIET / _LOG / _GUARD switches ----
+	{
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}}).quiet_sweeps == 1);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_QUIET", "3"}}).quiet_sweeps == 3);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_QUIET", "0"}}).quiet_sweeps == 1);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_QUIET", "999"}}).quiet_sweeps == CS::MaxQuietSweeps);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_QUIET", "2x"}}).quiet_sweeps == 1);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}}).log_lines == 0);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_LOG", "200"}}).log_lines == 200);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_LOG", "9999999"}}).log_lines == CS::MaxLogLines);
+		CHECK(!Cfg({{"KYTY_CERT_SETTLE", "2"}}).guard);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_GUARD", "1"}}).guard);
+		CHECK(!Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_GUARD", "0"}}).guard);
+		char line[768];
+		(void)CS::FormatLine(line, sizeof(line), Cfg({{"KYTY_CERT_SETTLE", "2"}}), CS::Window {}, 10.0);
+		CHECK(std::string(line).rfind("CertSettle 10s: mode 2 period 10 ms | fallbacks", 0) == 0); // default line unchanged
+		(void)CS::FormatLine(line, sizeof(line), Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_QUIET", "3"}}),
+		                     CS::Window {}, 10.0);
+		CHECK(std::string(line).rfind("CertSettle 10s: mode 2 period 10 ms quiet 3 | fallbacks", 0) == 0);
+	}
+	// ---- nps5 ryvx: StuckWatch quiet streaks ----
+	{
+		SB::StuckWatch w;
+		const uint64_t a = 0x1000, b = 0x2000, c = 0x3000;
+		uint64_t       set[3] = {a, b, c};
+		CHECK(w.QuietStreak(a) == 0); // not watched
+		w.Reset(set, 3, 0x1000);
+		CHECK(w.QuietStreak(a) == 1 && w.Quiet(a)); // one whole quiet interval
+		w.NoteWrite(b + 8, 4);
+		CHECK(w.QuietStreak(b) == 0 && !w.Quiet(b));
+		w.Reset(set, 3, 0x1000);
+		CHECK(w.QuietStreak(a) == 2 && w.QuietStreak(b) == 1 && w.QuietStreak(c) == 2);
+		uint64_t only_a[1] = {a};
+		w.Reset(only_a, 1, 0x1000); // b and c leave the watch
+		CHECK(w.QuietStreak(a) == 3 && w.QuietStreak(b) == 0 && w.QuietStreak(c) == 0);
+		w.Reset(set, 3, 0x1000); // c comes back: a new streak
+		CHECK(w.QuietStreak(a) == 4 && w.QuietStreak(c) == 1);
+		w.NoteWrite(0, 0x10000); // a write over all of them
+		CHECK(w.QuietStreak(a) == 0 && w.QuietStreak(c) == 0);
+		w.Reset(set, 3, 0x1000);
+		CHECK(w.QuietStreak(a) == 1);
+		// A page written every other interval never reaches a streak of 2.
+		SB::StuckWatch p;
+		uint32_t       best = 0;
+		for (uint32_t i = 0; i < 40; i++) {
+			if (i % 2 == 1) p.NoteWrite(a, 16);
+			best = std::max(best, p.QuietStreak(a));
+			p.Reset(only_a, 1, 0x1000);
+		}
+		CHECK(best == 1);
+	}
+	// ---- nps5 ryvx: model, a pass that rewrites page 0 every other frame (sweep every flip) ----
+	{
+		Model::Scenario sc;
+		sc.period_ms  = 10;
+		sc.w_frames   = {100};
+		sc.w_every    = 2;
+		sc.w_from     = 100;
+		sc.w_writes   = 0x1;
+		sc.reads      = {0, 1, 2, 6};
+		sc.track_page = 0;
+		sc.min_quiet  = 1;
+		const auto one = Model::Run(sc);
+		CHECK(!one.stale_read && !one.overlap && !one.copy_before_done);
+		CHECK(one.track_copies > 100); // the every-other-frame page is published again and again
+		sc.min_quiet   = 2;
+		const auto two = Model::Run(sc);
+		CHECK(!two.stale_read && !two.overlap && !two.copy_before_done);
+		CHECK(two.track_copies == 0); // never quiet for two sweeps in a row
+		// The stuck pages (1, 2: bound writable, never written) still settle once W stops.
+		sc.w_every       = 0;
+		sc.w_frames      = {100, 102, 104, 106};
+		sc.track_page    = 1;
+		const auto stuck = Model::Run(sc);
+		CHECK(!stuck.stale_read && stuck.last_100 == 0 && stuck.track_copies == 1);
+		CHECK(stuck.clean_from <= 106 + 6);
+		sc.min_quiet      = 4;
+		const auto four   = Model::Run(sc);
+		CHECK(!four.stale_read && four.last_100 == 0 && four.clean_from <= 106 + 8);
+		sc.min_quiet      = 1;
+		const auto base1  = Model::Run(sc);
+		CHECK(base1.clean_from <= stuck.clean_from); // the streak only delays, by about a frame per sweep
+	}
+	// ---- nps5 ryvx: byte-exact write-back (KYTY_CERT_SETTLE_GUARD) ----
+	{
+		std::vector<uint8_t> issue(64, 0x11), now(64, 0x11), staged(64, 0x22), backing;
+		now[10] = 0x33; // a non-faulting writer changed byte 10 in flight
+		now[40] = 0x44; // and byte 40, outside the publication's ranges
+		const std::vector<std::pair<uint64_t, uint64_t>> ranges = {{0, 16}, {32, 4}};
+		const auto apply = [&](bool guard) {
+			backing = now;
+			return SB::PublishRanges(issue.data(), now.data(), staged.data(), ranges, guard,
+			                         [&](uint64_t off, uint64_t n) { std::memcpy(backing.data() + off, staged.data() + off, n); });
+		};
+		const auto off = apply(false);
+		CHECK(off.ranged == 20 && off.written == 20 && off.moved == 1 && off.kept_newer == 0);
+		CHECK(off.changes == 20 && off.first_change == 0 && off.first_moved == 10);
+		CHECK(backing[10] == 0x22 && backing[40] == 0x44 && backing[0] == 0x22 && backing[32] == 0x22 && backing[20] == 0x11);
+		const auto on = apply(true);
+		CHECK(on.ranged == 20 && on.written == 19 && on.moved == 1 && on.kept_newer == 1 && on.changes == 19);
+		CHECK(backing[10] == 0x33 && backing[9] == 0x22 && backing[11] == 0x22 && backing[35] == 0x22 && backing[36] == 0x11);
+		// Nothing moved: the guard writes exactly what the old path writes.
+		now = issue;
+		const auto same_off = apply(false);
+		const auto b_off    = backing;
+		const auto same_on  = apply(true);
+		CHECK(same_on.written == same_off.written && same_on.kept_newer == 0 && backing == b_off);
+		// Staged equal to the backing: written, no changes.
+		staged = now;
+		const auto quiet = apply(true);
+		CHECK(quiet.written == 20 && quiet.changes == 0 && quiet.first_change == UINT32_MAX);
 	}
 	std::printf("CertSettleTests: %d checks, %d failed\n", g_checks, g_failed);
 	if (g_failed != 0) {

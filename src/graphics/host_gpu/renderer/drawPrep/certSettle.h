@@ -50,12 +50,24 @@ namespace Libs::Graphics::CertSettle {
 struct Config {
 	uint32_t mode      = 0;   // 0 off, 1 drop CPU-owned marks + release superseded images, 2 also publish stuck pages
 	uint32_t period_ms = 10;  // buffer sweep period (10: every flip)
+	// nps5 ryvx: KYTY_CERT_SETTLE_QUIET=<n> (default 1 = as before, 1..64): mode 2 publishes a GPU-owned page only after
+	// n consecutive sweeps found it watched and unwritten (1: one whole interval). A page a GPU pass rewrites every
+	// other frame is quiet in every second interval; n >= 2 never publishes it.
+	uint32_t quiet_sweeps = 1;
+	// nps5 ryvx: KYTY_CERT_SETTLE_LOG=<n> (default 0): the first n publications print a "CertSettle publish:" line at
+	// completion (page, owning buffer, dirty bytes, words the copy changes, words the backing changed in flight).
+	uint32_t log_lines = 0;
+	// nps5 ryvx: KYTY_CERT_SETTLE_GUARD=1 (default 0): a publication writes back only the bytes the backing still
+	// holds as at issue; a byte a writer that does not fault changed while the copy was in flight keeps its value.
+	bool guard = false;
 	[[nodiscard]] bool     On() const noexcept { return mode != 0 && period_ms != 0; }
 	[[nodiscard]] uint32_t ImagePeriodMs() const noexcept { return period_ms > 1000u ? period_ms : 1000u; }
 };
 
-constexpr uint32_t MinPeriodMs = 10;
-constexpr uint32_t MaxPeriodMs = 60000;
+constexpr uint32_t MinPeriodMs    = 10;
+constexpr uint32_t MaxPeriodMs    = 60000;
+constexpr uint32_t MaxQuietSweeps = 64;
+constexpr uint32_t MaxLogLines    = 100000;
 
 // `env(name)` returns the value or nullptr (std::getenv in the renderer, a map in the tests).
 template <typename Env>
@@ -73,6 +85,23 @@ template <typename Env>
 			                : value > MaxPeriodMs   ? MaxPeriodMs
 			                                        : static_cast<uint32_t>(value);
 		}
+	}
+	if (const char* v = env("KYTY_CERT_SETTLE_QUIET"); v != nullptr && *v != '\0') {
+		char*      end   = nullptr;
+		const auto value = std::strtoull(v, &end, 10);
+		if (end != nullptr && *end == '\0') {
+			cfg.quiet_sweeps = value < 1 ? 1u : value > MaxQuietSweeps ? MaxQuietSweeps : static_cast<uint32_t>(value);
+		}
+	}
+	if (const char* v = env("KYTY_CERT_SETTLE_LOG"); v != nullptr && *v != '\0') {
+		char*      end   = nullptr;
+		const auto value = std::strtoull(v, &end, 10);
+		if (end != nullptr && *end == '\0') {
+			cfg.log_lines = value > MaxLogLines ? MaxLogLines : static_cast<uint32_t>(value);
+		}
+	}
+	if (const char* v = env("KYTY_CERT_SETTLE_GUARD"); v != nullptr) {
+		cfg.guard = std::strcmp(v, "1") == 0;
 	}
 	if (cfg.period_ms == 0) {
 		cfg.mode = 0;
@@ -183,14 +212,18 @@ struct Window {
 // "CertSettle 10s: ..." (no newline). Returns the length written (snprintf semantics).
 inline int FormatLine(char* out, size_t size, const Config& cfg, const Window& w, double seconds) {
 	const double us_per_sweep = w.sweeps != 0 ? static_cast<double>(w.sweep_ns) / 1000.0 / static_cast<double>(w.sweeps) : 0.0;
+	char         quiet[32]    = "";
+	if (cfg.quiet_sweeps != 1) {
+		(void)std::snprintf(quiet, sizeof(quiet), " quiet %u", cfg.quiet_sweeps);
+	}
 	return std::snprintf(
 	    out, size,
-	    "CertSettle %.0fs: mode %u period %u ms | fallbacks %" PRIu64 " noted %" PRIu64 " pages (set full %" PRIu64
+	    "CertSettle %.0fs: mode %u period %u ms%s | fallbacks %" PRIu64 " noted %" PRIu64 " pages (set full %" PRIu64
 	    ", image %" PRIu64 ", clean %" PRIu64 ") | sweeps %" PRIu64 " (%.1f us each) pages %" PRIu64 ": dropped %" PRIu64
 	    " (%" PRIu64 " KiB) queued %" PRIu64 " copied %" PRIu64 "; kept: clean %" PRIu64 " pending %" PRIu64
 	    " running %" PRIu64 " written %" PRIu64 " image %" PRIu64 " other %" PRIu64 " | images: sweeps %" PRIu64
 	    " released %" PRIu64 " (%" PRIu64 " KiB)",
-	    seconds, cfg.mode, cfg.period_ms, w.fallbacks, w.noted, w.skipped_full, w.image_refusals, w.clean_refusals,
+	    seconds, cfg.mode, cfg.period_ms, quiet, w.fallbacks, w.noted, w.skipped_full, w.image_refusals, w.clean_refusals,
 	    w.sweeps, us_per_sweep, w.pages, w.dropped, w.dropped_bytes >> 10u, w.queued, w.copies, w.kept_clean,
 	    w.kept_pending, w.kept_running, w.kept_written, w.kept_image, w.kept_other, w.image_sweeps, w.images_released,
 	    w.image_bytes >> 10u);

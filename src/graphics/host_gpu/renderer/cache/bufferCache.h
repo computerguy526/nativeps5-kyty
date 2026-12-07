@@ -319,7 +319,15 @@ public:
 		uint64_t kept_image   = 0;
 		uint64_t kept_other   = 0;
 	};
-	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish);
+	// min_quiet (KYTY_CERT_SETTLE_QUIET): consecutive quiet sweeps a GPU-owned page needs before it is published.
+	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish, uint32_t min_quiet = 1);
+	// nps5 ryvx (GPU thread, set once by the CertSettle sweep): KYTY_CERT_SETTLE_LOG lines left for publications
+	// (`log_lines`), and KYTY_CERT_SETTLE_GUARD: a publication writes back only bytes the backing still holds as at
+	// issue (a byte a non-faulting writer changed while the copy was in flight keeps the newer value).
+	void ConfigureSettlePublish(uint32_t log_lines, bool guard) {
+		m_settle_log_budget = log_lines;
+		m_settle_guard      = guard;
+	}
 	// Eager readbacks the settle's queue issued so far (GPU thread).
 	[[nodiscard]] uint64_t SettleCopies() const noexcept { return m_settle_copies; }
 	// Diagnostics (KYTY_CERT_UNCLEAN_DIAG): the ownership of the tracker page holding `vaddr` as the settle sees it
@@ -1232,6 +1240,8 @@ private:
 	                                                  std::shared_ptr<SideReadback>& issued);
 	// Returns true when this call published the readback (false: it was already done).
 	bool CompleteSideReadback(SideReadback& readback);
+	// nps5 ryvx: the write-back of a settle publication that kept its issue-time backing (guard / log).
+	void PublishSettleReadback(const SideReadback& readback, const uint8_t* staged);
 	[[nodiscard]] bool OverlapsPendingSideReadback(uint64_t begin, uint64_t end) const;
 	// Every GPU-side write of cached buffer contents for a guest range (GPU thread).
 	void NoteBufferContentWrite(uint64_t vaddr, uint64_t size);
@@ -1743,6 +1753,10 @@ private:
 	SettleBufferBytes::StuckWatch   m_settle_watch;
 	SettleBufferBytes::PublishQueue m_settle_publish;
 	uint64_t                        m_settle_copies = 0;
+	// nps5 ryvx: ConfigureSettlePublish; m_settle_issuing is true while the settle queue offers its pages.
+	uint32_t                        m_settle_log_budget = 0;
+	bool                            m_settle_guard      = false;
+	bool                            m_settle_issuing    = false;
 };
 
 } // namespace Libs::Graphics

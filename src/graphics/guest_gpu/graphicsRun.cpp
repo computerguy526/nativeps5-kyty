@@ -6107,7 +6107,19 @@ static void CertSettleAtFlip(RenderContext& renderer) {
 			std::array<uint64_t, CS::RefusedPages::Capacity> pages {};
 			const auto count  = state.refused.Take(pages);
 			auto&      cache  = renderer.GetBufferCache();
-			const auto result = cache.SettleRefusedPages({pages.data(), count}, cfg.mode == 2);
+			// nps5 ryvx: KYTY_CERT_SETTLE_LOG / _GUARD reach the buffer cache once.
+			static bool configured = false;
+			if (!configured) {
+				configured = true;
+				if (cfg.log_lines != 0 || cfg.guard) {
+					cache.ConfigureSettlePublish(cfg.log_lines, cfg.guard);
+				}
+				if (cfg.log_lines != 0 || cfg.guard || cfg.quiet_sweeps != 1) {
+					std::printf("CertSettle: quiet %u log %u guard %d\n", cfg.quiet_sweeps, cfg.log_lines,
+					            cfg.guard ? 1 : 0);
+				}
+			}
+			const auto result = cache.SettleRefusedPages({pages.data(), count}, cfg.mode == 2, cfg.quiet_sweeps);
 			w.pages += result.pages;
 			w.dropped += result.dropped_pages;
 			w.dropped_bytes += result.dropped_bytes;

@@ -117,8 +117,12 @@ enum class Kept : uint8_t {
 class StuckWatch {
 public:
 	static constexpr size_t Capacity = 64;
-	// The next interval watches these pages (aligned down to `page_size`, duplicates once, at most Capacity).
+	// The next interval watches these pages (aligned down to `page_size`, duplicates once, at most Capacity). A page
+	// the ending interval watched and found unwritten carries its quiet streak on (QuietStreak); any other page starts
+	// a new streak.
 	void Reset(const uint64_t* pages, size_t count, uint64_t page_size) {
+		const auto                  previous_count = m_count;
+		const std::array<Entry, Capacity> previous = m_entries;
 		m_count = 0;
 		m_low   = UINT64_MAX;
 		m_high  = 0;
@@ -131,7 +135,13 @@ public:
 			if (seen) {
 				continue;
 			}
-			m_entries[m_count++] = {page, page + page_size, false};
+			uint32_t streak = 0;
+			for (size_t k = 0; k < previous_count; k++) {
+				if (previous[k].page == page && !previous[k].written) {
+					streak = previous[k].streak == UINT32_MAX ? UINT32_MAX : previous[k].streak + 1u;
+				}
+			}
+			m_entries[m_count++] = {page, page + page_size, false, streak};
 			m_low                = page < m_low ? page : m_low;
 			m_high               = page + page_size > m_high ? page + page_size : m_high;
 		}
@@ -154,13 +164,18 @@ public:
 		}
 	}
 	// Watched over the whole interval and not written in it.
-	[[nodiscard]] bool Quiet(uint64_t page) const {
+	[[nodiscard]] bool Quiet(uint64_t page) const { return QuietStreak(page) != 0; }
+	// nps5 ryvx (KYTY_CERT_SETTLE_QUIET): the number of consecutive whole intervals, ending with the current one,
+	// over which the page was watched and not written (0: written in the current interval, or not watched).
+	[[nodiscard]] uint32_t QuietStreak(uint64_t page) const {
 		for (size_t i = 0; i < m_count; i++) {
 			if (m_entries[i].page == page) {
-				return !m_entries[i].written;
+				return m_entries[i].written ? 0u
+				       : m_entries[i].streak == UINT32_MAX ? UINT32_MAX
+				                                           : m_entries[i].streak + 1u;
 			}
 		}
-		return false;
+		return 0;
 	}
 	[[nodiscard]] size_t Count() const noexcept { return m_count; }
 	[[nodiscard]] bool   Empty() const noexcept { return m_count == 0; }
@@ -170,6 +185,7 @@ private:
 		uint64_t page    = 0;
 		uint64_t end     = 0;
 		bool     written = false;
+		uint32_t streak  = 0; // whole quiet intervals before the current one
 	};
 	std::array<Entry, Capacity> m_entries {};
 	size_t                      m_count = 0;
@@ -232,6 +248,65 @@ private:
 	size_t                      m_count   = 0;
 	uint64_t                    m_dropped = 0;
 };
+
+// nps5 ryvx (KYTY_CERT_SETTLE_GUARD / KYTY_CERT_SETTLE_LOG): the write-back of one settle publication, byte-exact.
+// `issue` = the backing bytes of the page when the publication was issued, `now` = the backing bytes at completion,
+// `staged` = the GPU copy; all three index the page from its first byte. `ranges` are the publication's dirty ranges as
+// (offset, size) within the page. Without the guard every range is written whole (the old behaviour). With it, a byte
+// the backing changed while the copy was in flight (now != issue: a writer that does not fault wrote it after the
+// decision) keeps that newer value; only runs of unchanged bytes are written. write(offset, size) writes staged bytes.
+struct WriteBack {
+	uint64_t ranged     = 0; // bytes in the publication's ranges
+	uint64_t written    = 0; // bytes written back
+	uint64_t changes    = 0; // written bytes whose value the write changed (staged != now)
+	uint64_t moved      = 0; // bytes the backing changed in flight (now != issue)
+	uint64_t kept_newer = 0; // moved bytes the guard did not overwrite
+	uint32_t first_change = UINT32_MAX; // offset of the first changed written byte
+	uint32_t first_moved  = UINT32_MAX; // offset of the first moved byte
+};
+template <typename Ranges, typename Write>
+WriteBack PublishRanges(const uint8_t* issue, const uint8_t* now, const uint8_t* staged, const Ranges& ranges, bool guard,
+                        Write&& write) {
+	WriteBack r;
+	for (const auto& [offset, size]: ranges) {
+		r.ranged += size;
+		uint64_t run = 0; // start of the current run of bytes to write
+		bool     in  = false;
+		for (uint64_t i = offset; i < offset + size; i++) {
+			const bool moved = now[i] != issue[i];
+			if (moved) {
+				r.moved++;
+				if (r.first_moved == UINT32_MAX) {
+					r.first_moved = static_cast<uint32_t>(i);
+				}
+			}
+			const bool take = !guard || !moved;
+			if (take) {
+				r.written++;
+				if (staged[i] != now[i]) {
+					r.changes++;
+					if (r.first_change == UINT32_MAX) {
+						r.first_change = static_cast<uint32_t>(i);
+					}
+				}
+				if (!in) {
+					run = i;
+					in  = true;
+				}
+			} else {
+				r.kept_newer++;
+				if (in) {
+					write(run, i - run);
+					in = false;
+				}
+			}
+		}
+		if (in) {
+			write(run, offset + size - run);
+		}
+	}
+	return r;
+}
 
 } // namespace Libs::Graphics::SettleBufferBytes
 

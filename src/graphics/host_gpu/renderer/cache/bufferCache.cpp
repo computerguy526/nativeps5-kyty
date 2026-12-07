@@ -1471,6 +1471,13 @@ struct BufferCache::SideReadback {
 	uint64_t                issue_ns    = 0;
 	// Staged at (address - begin) within the slot.
 	std::vector<GuestRange> ranges;
+	// nps5 ryvx (KYTY_CERT_SETTLE_LOG / _GUARD, settle publications only): the backing bytes of [begin, end) at issue,
+	// the owning buffer, and what to do at completion.
+	std::vector<uint8_t>    issue_backing;
+	uint64_t                owner_begin  = 0;
+	uint64_t                owner_size   = 0;
+	bool                    settle_log   = false;
+	bool                    settle_guard = false;
 };
 
 struct BufferCache::SideReadbackState {
@@ -4350,6 +4357,59 @@ static void DiagPrintPublication(const std::vector<GuestRange>& ranges, uint64_t
 	            eager ? "eager" : "side", bytes, text.c_str(), hex.c_str());
 }
 
+// nps5 ryvx (KYTY_CERT_SETTLE_GUARD / KYTY_CERT_SETTLE_LOG): a settle publication's write-back, compared byte by byte
+// with the backing it found at issue and finds now (SettleBufferBytes::PublishRanges). Any thread (the completion
+// runner or a reader completing it).
+void BufferCache::PublishSettleReadback(const SideReadback& readback, const uint8_t* staged) {
+	const auto           size = readback.end - readback.begin;
+	std::vector<uint8_t> now(size);
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(readback.ranges.size());
+	for (const auto& range: readback.ranges) {
+		ranges.emplace_back(range.address - readback.begin, range.size);
+	}
+	const auto write = [&](uint64_t offset, uint64_t bytes) {
+		Libs::LibKernel::Memory::WriteBacking(readback.begin + offset, staged + offset, bytes);
+	};
+	if (readback.issue_backing.size() != size ||
+	    !Libs::LibKernel::Memory::TryReadBacking(readback.begin, now.data(), size)) {
+		for (const auto& [offset, bytes]: ranges) {
+			write(offset, bytes);
+		}
+		return;
+	}
+	const auto r = SettleBufferBytes::PublishRanges(readback.issue_backing.data(), now.data(), staged, ranges,
+	                                                readback.settle_guard, write);
+	static std::atomic<uint64_t> s_publications {0}, s_changed {0}, s_moved {0}, s_kept {0};
+	const auto n = s_publications.fetch_add(1, std::memory_order_relaxed) + 1;
+	s_changed.fetch_add(r.changes != 0 ? 1u : 0u, std::memory_order_relaxed);
+	s_moved.fetch_add(r.moved != 0 ? 1u : 0u, std::memory_order_relaxed);
+	s_kept.fetch_add(r.kept_newer, std::memory_order_relaxed);
+	if (!readback.settle_log) {
+		return;
+	}
+	const auto word = [](const uint8_t* bytes, uint32_t offset) {
+		uint32_t v      = 0;
+		const auto at   = offset & ~3u;
+		std::memcpy(&v, bytes + at, sizeof(v));
+		return v;
+	};
+	std::printf("CertSettle publish: page 0x%" PRIx64 " buf 0x%" PRIx64 "+0x%" PRIx64 " ranges %zu bytes %" PRIu64
+	            " written %" PRIu64 " | changes %" PRIu64 " (first +0x%x %08x->%08x) | moved in flight %" PRIu64
+	            " kept %" PRIu64 " (first +0x%x issue %08x now %08x) guard %d | totals: publications %" PRIu64
+	            " changing %" PRIu64 " moved %" PRIu64 " kept bytes %" PRIu64 "\n",
+	            readback.begin, readback.owner_begin, readback.owner_size, ranges.size(), r.ranged, r.written,
+	            r.changes, r.first_change == UINT32_MAX ? 0u : r.first_change,
+	            r.first_change == UINT32_MAX ? 0u : word(now.data(), r.first_change),
+	            r.first_change == UINT32_MAX ? 0u : word(staged, r.first_change), r.moved, r.kept_newer,
+	            r.first_moved == UINT32_MAX ? 0u : r.first_moved,
+	            r.first_moved == UINT32_MAX ? 0u : word(readback.issue_backing.data(), r.first_moved),
+	            r.first_moved == UINT32_MAX ? 0u : word(now.data(), r.first_moved), readback.settle_guard ? 1 : 0, n,
+	            s_changed.load(std::memory_order_relaxed), s_moved.load(std::memory_order_relaxed),
+	            s_kept.load(std::memory_order_relaxed));
+	std::fflush(stdout);
+}
+
 bool BufferCache::CompleteSideReadback(SideReadback& readback) {
 	FlightRec::Rec(FlightRec::EvSideDone, readback.begin, readback.end, readback.eager ? 1 : 0);
 	HangWatchdog::Scope wait("readback-publication", readback.begin, readback.value, readback.end,
@@ -4415,9 +4475,13 @@ bool BufferCache::CompleteSideReadback(SideReadback& readback) {
 	}
 	staging->Invalidate(staging_base, readback.end - readback.begin);
 	const auto* staged = staging->Mapped().data() + staging_base;
-	for (const auto& range: readback.ranges) {
-		Libs::LibKernel::Memory::WriteBacking(range.address,
-		                                      staged + (range.address - readback.begin), range.size);
+	if (!readback.issue_backing.empty()) [[unlikely]] {
+		PublishSettleReadback(readback, staged);
+	} else {
+		for (const auto& range: readback.ranges) {
+			Libs::LibKernel::Memory::WriteBacking(range.address,
+			                                      staged + (range.address - readback.begin), range.size);
+		}
 	}
 	if (ReadFaultDiag::Covers(readback.begin, readback.end - readback.begin)) {
 		DiagPrintPublication(readback.ranges, readback.begin, readback.eager, staged);
@@ -4933,7 +4997,8 @@ void BufferCache::IssueEagerReadbacks() {
 	}
 	// KYTY_MOVIE_LEAN buffer settle: stuck pages queued at the last flip (SettleRefusedPages).
 	if (!m_settle_publish.Empty()) {
-		const auto tick = m_scheduler.CurrentTick();
+		const auto tick  = m_scheduler.CurrentTick();
+		m_settle_issuing = true;
 		m_settle_copies += m_settle_publish.Offer([this, tick](uint64_t page) {
 			using R = SettleBufferBytes::PublishQueue::Result;
 			switch (TryIssueEagerReadback(page, tick)) {
@@ -4943,6 +5008,7 @@ void BufferCache::IssueEagerReadbacks() {
 			}
 			return R::Drop;
 		});
+		m_settle_issuing = false;
 	}
 	if (m_eager.Empty()) {
 		return;
@@ -5072,6 +5138,21 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 		WatchRange::Note("GPU-dirty page eager readback issued", page, TRACKER_PAGE_SIZE);
 	}
 	readback->publication = BeginBackingPublication(dirty, tick);
+	if (m_settle_issuing && (m_settle_guard || m_settle_log_budget != 0)) [[unlikely]] {
+		// nps5 ryvx: a settle publication keeps the backing bytes as at issue (KYTY_CERT_SETTLE_GUARD / _LOG).
+		readback->issue_backing.resize(TRACKER_PAGE_SIZE);
+		if (!Libs::LibKernel::Memory::TryReadBacking(page, readback->issue_backing.data(), TRACKER_PAGE_SIZE)) {
+			readback->issue_backing.clear();
+		} else {
+			readback->owner_begin  = buffer.CpuAddress();
+			readback->owner_size   = buffer.Size();
+			readback->settle_guard = m_settle_guard;
+			if (m_settle_log_budget != 0) {
+				m_settle_log_budget--;
+				readback->settle_log = true;
+			}
+		}
+	}
 	side.eager_busy[slot].store(true, std::memory_order_relaxed);
 	{
 		std::lock_guard lock(side.pending_mutex);
@@ -5091,7 +5172,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 }
 
 BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const uint64_t> pages,
-                                                               bool                      publish) {
+                                                               bool publish, uint32_t min_quiet) {
 	EXIT_IF(!GuestGpu::IsGpuThread());
 	SettleBytesResult result;
 	// Publication rides on the eager readback path (its staging slots and completion runner).
@@ -5128,7 +5209,8 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		                            (!m_early_released.empty() && OverlapsUnpublished(page, TRACKER_PAGE_SIZE));
 		state.unbounded_pending   = unbounded;
 		state.writer_done         = newest == 0 || m_scheduler.IsFree(newest);
-		state.written_since_last  = !m_settle_watch.Quiet(page);
+		// KYTY_CERT_SETTLE_QUIET (nps5 ryvx): a page needs min_quiet consecutive quiet sweeps (1 = one interval).
+		state.written_since_last  = m_settle_watch.QuietStreak(page) < std::max(min_quiet, 1u);
 		state.image_over          = m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
 		const auto action         = SettleBufferBytes::Decide(state, publish);
 		if (WatchRange::Enabled()) [[unlikely]] {
