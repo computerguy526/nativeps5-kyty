@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/htilePrefixRebind.h"
+#include "graphics/host_gpu/renderer/cache/htileSliceClear.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
 #include "graphics/host_gpu/renderer/cache/stencilRecordTarget.h"
 #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
@@ -9734,9 +9735,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		if (HtileSliceClearEnabled()) {
 			const auto layers = desc.info.resources.layers;
 			const auto size   = desc.info.metadata.range.size;
-			if (layers > 1 && layers == image.info.resources.layers &&
-			    desc.info.data.address == image.info.data.address && size % layers == 0) {
-				metadata->second.slice_size = size / layers;
+			if (const auto slice_size = HtileSliceClear::SliceSizeFromBinding(
+			        layers, image.info.resources.layers,
+			        desc.info.data.address == image.info.data.address, size);
+			    slice_size != 0) {
+				metadata->second.slice_size = slice_size;
 				metadata->second.layers     = layers;
 			}
 		}
@@ -12653,8 +12656,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 
 bool TextureCache::HtileSliceClearEnabled() {
 	static constexpr auto enabled_init = [] {
-		const auto* value = std::getenv("KYTY_HTILE_SLICE_CLEAR");
-		return value != nullptr && value[0] == '1';
+		return HtileSliceClear::Enabled(std::getenv("KYTY_HTILE_SLICE_CLEAR"));
 	};
 	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
 	const bool& enabled = enabled_once.Get(enabled_init);
@@ -12704,48 +12706,22 @@ bool TextureCache::ClearMetaRange(uint64_t address, uint64_t size) {
 			     n, kind, base, address, size, first, first + count - 1u, layers);
 		}
 	};
-	if (const auto found = m_surface_metas.find(address); found != m_surface_metas.end()) {
-		auto&      meta = found->second;
-		const auto ss   = meta.slice_size;
-		if (meta.type == MetaDataInfo::Type::HTile && ss != 0 && meta.layers > 1 && size != 0 &&
-		    size % ss == 0 && size / ss < meta.layers) {
-			const auto count = static_cast<uint32_t>(size / ss);
-			for (uint32_t s = 0; s < count && s < meta.clear_mask.size(); s++) {
-				meta.clear_mask.set(s);
-			}
-			note("first layers of", found->first, 0, count, meta.layers);
-		} else {
-			meta.clear_mask.set();
-		}
-		NoteSurfaceMetaChange();
-		return true;
-	}
-	auto inside = m_surface_metas.upper_bound(address);
-	if (inside == m_surface_metas.begin()) {
+	// The decisions are HtileSliceClear's (cache/htileSliceClear.h, CPU-tested).
+	const auto outcome =
+	    HtileSliceClear::ClearRange(m_surface_metas, address, size, [](const MetaDataInfo& meta) {
+		    return meta.type == MetaDataInfo::Type::HTile;
+	    });
+	const auto& decision = outcome.decision;
+	if (decision.kind == HtileSliceClear::Kind::None) {
 		return false;
-	}
-	--inside;
-	auto&      meta = inside->second;
-	const auto ss   = meta.slice_size;
-	if (meta.type != MetaDataInfo::Type::HTile || ss == 0 || meta.layers <= 1 ||
-	    address <= inside->first) {
-		return false;
-	}
-	const auto offset = address - inside->first;
-	const auto total  = ss * meta.layers;
-	if (offset >= total || offset % ss != 0 || size == 0 || size % ss != 0 ||
-	    size > total - offset) {
-		return false;
-	}
-	const auto first = static_cast<uint32_t>(offset / ss);
-	const auto count = static_cast<uint32_t>(size / ss);
-	for (uint32_t s = first; s < first + count && s < meta.clear_mask.size(); s++) {
-		meta.clear_mask.set(s);
 	}
 	NoteSurfaceMetaChange();
-	note("layers inside", inside->first, first, count, meta.layers);
-	// Not a clear at the base: the caller keeps the write itself (the guest bytes stay current).
-	return false;
+	if (decision.kind == HtileSliceClear::Kind::Layers) {
+		note(decision.at_base ? "first layers of" : "layers inside", outcome.base, decision.first,
+		     decision.count, outcome.layers);
+	}
+	// Not at the base: the caller keeps the write itself (the guest bytes stay current).
+	return decision.at_base;
 }
 
 // KYTY_META_CLEAR_COVER=1 (default off; GT7 course-map preview depth): a buffer clear (compute

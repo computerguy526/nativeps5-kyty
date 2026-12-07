@@ -804,6 +804,11 @@ add_executable(cs_prefill_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CsPrefillTes
 target_link_libraries(cs_prefill_tests Vulkan::Headers)
 target_include_directories(cs_prefill_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
 
+# nps5 rylight5: KYTY_HTILE_SLICE_CLEAR decisions (renderer/cache/htileSliceClear.h, header only:
+# the per-layer HTILE clear of TextureCache::ClearMetaRange and a shadow-array model), no GPU.
+add_executable(htile_slice_clear_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HtileSliceClearTests.cpp")
+target_include_directories(htile_slice_clear_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
 # onereg: KYTY_PREDICATION_NO_DRAIN decision (command_processor/predicationDrain.h, header only), no GPU.
 add_executable(predication_drain_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PredicationDrainTests.cpp")
 target_include_directories(predication_drain_tests PRIVATE "${KYTY_SOURCE_DIR}")
