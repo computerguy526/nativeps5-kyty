@@ -764,6 +764,11 @@ target_include_directories(movie_lean_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(cert_settle_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CertSettleTests.cpp")
 target_include_directories(cert_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_STREAM_COPY_AUDIT: unmap ring, byte compare, race classification and a deferred-copy model
+# (renderer/cache/streamCopyAudit.h, header-only part), no GPU.
+add_executable(stream_copy_audit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StreamCopyAuditTests.cpp")
+target_include_directories(stream_copy_audit_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 lazyset P0: GPU wait naming (gpuwait.bda category, Limiter bucket, GpuWaitSites ledger and line;
 # renderer/drawPrep/gpuWaitSites.h + cpGaps.h mapping, header only), no GPU.
 add_executable(gpu_wait_sites_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GpuWaitSitesTests.cpp")
@@ -2294,6 +2299,7 @@ if(BUILD_TESTING)
 	add_test(NAME unmap_drain_precise COMMAND $<TARGET_FILE:unmap_drain_precise_tests>)
 	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
 	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
+	add_test(NAME stream_copy_audit COMMAND $<TARGET_FILE:stream_copy_audit_tests>)
 	add_test(NAME gpu_wait_sites COMMAND $<TARGET_FILE:gpu_wait_sites_tests>)
 	add_test(NAME bda_lazy_settle COMMAND $<TARGET_FILE:bda_lazy_settle_tests> --model-mutants)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
@@ -3674,6 +3680,7 @@ if(BUILD_TESTING)
 		unmap_drain_precise_tests
 		movie_lean_tests
 		cert_settle_tests
+		stream_copy_audit_tests
 		gpu_wait_sites_tests
 		bda_lazy_settle_tests
 		clear_register_decode_tests

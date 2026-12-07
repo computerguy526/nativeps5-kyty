@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/cache/inplaceStats.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
 #include "graphics/host_gpu/renderer/cache/readFaultFrameBurst.h"
+#include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/cache/unmapHotDrop.h"
@@ -7455,7 +7456,16 @@ bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t s
 		m_deferred_hi       = 0;
 		m_deferred_recorder = recorder;
 	}
+	// KYTY_STREAM_COPY_AUDIT (streamCopyAudit.h): the bytes as the command processor sees them,
+	// kept before the copy is encoded (the recorder may make it at once).
+	const bool audit = StreamCopyAudit::Enabled();
+	if (audit) {
+		StreamCopyAudit::NoteDeferred(mapped, vaddr, size);
+	}
 	if (!CommandSink(command).hostCopy(mapped, vaddr, size)) {
+		if (audit) {
+			StreamCopyAudit::Forget(mapped);
+		}
 		return false; // a direct window: the recorder is drained, copy now
 	}
 	g_defer_cache = this;
@@ -7485,6 +7495,9 @@ bool StreamCopyDefer::LabelWaitsForHostCopies() {
 }
 
 void StreamCopyDefer::NoteFrameBoundary() {
+	if (StreamCopyAudit::Enabled()) {
+		StreamCopyAudit::NoteFlip(); // KYTY_STREAM_COPY_AUDIT: flip counter and per-flip line
+	}
 	if (auto* dma = g_write_drain_dma;
 	    dma != nullptr && UploadDmaWriteDrainEnabled() && GuestGpu::IsGpuThread()) {
 		(void)dma->DrainHostCopies(0, 1, true, true);

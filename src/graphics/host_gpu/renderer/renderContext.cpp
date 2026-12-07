@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
+#include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
@@ -881,6 +882,13 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the precise drain; unset and
 		// =1 take the path below as before.
 		static const auto drain_mode = UnmapDrain::ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP"));
+		// KYTY_STREAM_COPY_AUDIT (streamCopyAudit.h): every unmap, and whether a deferred stream copy
+		// over the range is pending while it goes (the =1 skip below does not look at those).
+		const bool audit = StreamCopyAudit::Enabled() && GuestGpu::IsGpuThread();
+		const bool audit_pending =
+		    audit && GuestRange {vaddr, size}.Valid() &&
+		    m_buffer_cache.StreamCopyPendingOverlap(vaddr, size);
+		bool audit_skipped = false;
 		if (drain_mode == UnmapDrain::Mode::Precise || drain_mode == UnmapDrain::Mode::Verify) {
 			UnmapDrainPrecise(vaddr, size, drain_mode == UnmapDrain::Mode::Verify);
 		} else {
@@ -891,6 +899,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			                        !m_buffer_cache.HasPendingBackingPublication(vaddr, size) &&
 			                        (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
 			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
+			audit_skipped = skip_drain;
 			if (skip_drain) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
 				Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
@@ -913,6 +922,10 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 					Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrains);
 				}
 			}
+		}
+		if (audit) {
+			// After the drain (a copy it made read the still-mapped bytes), before the pages go.
+			StreamCopyAudit::NoteUnmap(vaddr, size, audit_skipped, audit_pending);
 		}
 		m_buffer_cache.DropLivePages(vaddr, size); // KYTY_BDA_LIVE_PAGES (I-L2)
 		(void)m_buffer_cache.DropHotPagesForUnmap(vaddr, size); // KYTY_UNMAP_HOT_DROP

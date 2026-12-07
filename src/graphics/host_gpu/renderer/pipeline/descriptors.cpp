@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+#include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -6164,9 +6165,16 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		} else {
 			const auto stamp = keep_slot ? cache.KeepBegin() : BufferCache::KeepStamp {};
 			std::pair<Buffer*, uint64_t> obtained {nullptr, 0};
+			const bool audit = StreamCopyAudit::Enabled(); // KYTY_STREAM_COPY_AUDIT: names the binding
+			if (audit) {
+				StreamCopyAudit::SetBinding(program.shader_hash, static_cast<uint32_t>(program.stage), i);
+			}
 			const auto info = NativeStorageBuffer(m_context, source, res, program.stage, i,
 			                                      buffer_offset, written, uniform_view,
 			                                      keep_slot ? &obtained : nullptr, object_names);
+			if (audit) {
+				StreamCopyAudit::ClearBinding();
+			}
 			if (keep_valid) {
 				// Verify (2) or the diagnostics' probe: what the keep would have bound.
 				keep_state.checks++;
