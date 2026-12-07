@@ -1084,6 +1084,18 @@ struct CodegenOptions {
 	// ("computes a descriptor at runtime that has no BDA path"), as without the switch: only
 	// programs skipped for such a sampler change.
 	bool sampler_phi = false;
+	// KYTY_PS_FIELD_BITS=1 (nps5 rylight9, default off; with KYTY_PS_PER_VERTEX=unpack): a pixel
+	// shader that interpolates packed vertex data itself may take bit fields that are not 16-bit
+	// words (10:10:10:2 weights and vectors, bytes): float(bits [o, o+w) of P0/P1/P2), blended
+	// with I/J. The unpack pass handed such reads one dword put together from the two
+	// host-interpolated, rounded 16-bit halves: a field that straddles the halves (or sits above
+	// other varying bits) is then a sawtooth inside every triangle whose vertices differ (striped
+	// material blends). On: such a field is its own slot component (ShaderParameterFieldKind
+	// BitsA/B/C), exported by the vertex shader as a float and interpolated by the host, exact
+	// like the 16-bit words. Also on: a field alias exports every component that carries a field
+	// (it copied the source export's component mask, so a two-dword parameter lost components 2/3
+	// of its slots). Changes pixel and vertex programs with such reads only.
+	bool ps_field_bits = false;
 	// KYTY_PS_FLUSH / KYTY_CS_FLUSH / KYTY_VS_FLUSH=off (default exact; strxno/KytyPS5-GT7
 	// 220abc01c, 39a4bc75b): on a device without DenormFlushToZero for f32 (the RTX 3090 and 4090
 	// drivers), skip the shader-side denormal flushes in pixel, compute or geometry (vertex, local,

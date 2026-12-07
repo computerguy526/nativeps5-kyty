@@ -1875,6 +1875,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 							    *block, it, data,
 							    ShaderParameterFieldSlot::Unpack(
 							        destination, vertex.param_alias_source[destination]));
+							if (GetCodegenOptions().ps_field_bits) {
+								// KYTY_PS_FIELD_BITS: the slot's components, not the source
+								// export's (a two-dword source carries up to eight fields).
+								ir.export_info.back().en = IR::ParameterFieldExportMask(
+								    ShaderParameterFieldSlot::Unpack(
+								        destination, vertex.param_alias_source[destination]));
+								ir.export_info.back().compr = false;
+							}
 						}
 						auto copy = block->PrependNewInst(it, IR::ValueOpcode::SetAttribute,
 						                                  {data, inst.Arg(1)});

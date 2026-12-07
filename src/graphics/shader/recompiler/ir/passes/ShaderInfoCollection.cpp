@@ -129,7 +129,7 @@ void ValidateValueReferences(const Program& program, ShaderStageInputInfo input_
 					    inst.Arg(1).GetType() != Type::U32 ||
 					    inst.Arg(0).U32() >= input_info.pixel->input_num ||
 					    inst.Arg(1).U32() >= 64u || (inst.Arg(1).U32() & 7u) == 0u ||
-					    (inst.Arg(1).U32() & 7u) > 4u) {
+					    ((inst.Arg(1).U32() & 7u) > 4u && !GetCodegenOptions().ps_field_bits)) {
 						return Fail("parameter field reference is invalid");
 					}
 					break;

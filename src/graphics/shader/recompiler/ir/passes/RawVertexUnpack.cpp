@@ -1,9 +1,11 @@
 #include "graphics/shader/recompiler/ir/passes/RawVertexUnpack.h"
 
+#include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <initializer_list>
 #include <vector>
 
@@ -80,6 +82,64 @@ WordFloat ClassifyWordUse(Inst& user, size_t operand, bool sign) {
 			return {};
 		default: return {};
 	}
+}
+
+// KYTY_PS_FIELD_BITS: `user` (using the read as `operand`) takes an unsigned bit field of the
+// read that has a field kind: BitFieldUExtract(read, o, w), read & ((1 << w) - 1) (either operand
+// order) or read >> o (the field up to bit 31). The code is ShaderParameterFieldBitsCode's.
+uint32_t BitFieldOf(const Inst& user, size_t operand, uint32_t chan) {
+	const auto low_mask_width = [](uint32_t mask) -> uint32_t {
+		return mask != 0u && (mask & (mask + 1u)) == 0u ? static_cast<uint32_t>(std::popcount(mask))
+		                                                : 0u;
+	};
+	switch (user.GetOpcode()) {
+		case ValueOpcode::BitFieldUExtract:
+			if (operand == 0 && user.Arg(1).IsImmediate() && user.Arg(2).IsImmediate()) {
+				return ShaderParameterFieldBitsCode(user.Arg(1).U32(), user.Arg(2).U32(), chan);
+			}
+			return 0u;
+		case ValueOpcode::BitwiseAnd32: {
+			const auto& other = user.Arg(operand == 0 ? 1 : 0);
+			if (operand < 2 && other.IsImmediate()) {
+				return ShaderParameterFieldBitsCode(0u, low_mask_width(other.U32()), chan);
+			}
+			return 0u;
+		}
+		case ValueOpcode::ShiftRightLogical32:
+			if (operand == 0 && user.Arg(1).IsImmediate() && user.Arg(1).U32() < 32u) {
+				return ShaderParameterFieldBitsCode(user.Arg(1).U32(), 32u - user.Arg(1).U32(),
+				                                    chan);
+			}
+			return 0u;
+		default: return 0u;
+	}
+}
+// A shifted read masked to a field: (read >> o) & ((1 << w) - 1).
+uint32_t ShiftedBitFieldOf(const Inst& shift, const Inst& user, size_t operand, uint32_t chan) {
+	if (shift.GetOpcode() != ValueOpcode::ShiftRightLogical32 || !shift.Arg(1).IsImmediate() ||
+	    shift.Arg(1).U32() >= 32u || user.GetOpcode() != ValueOpcode::BitwiseAnd32 || operand > 1) {
+		return 0u;
+	}
+	const auto& other = user.Arg(operand == 0 ? 1 : 0);
+	if (!other.IsImmediate()) {
+		return 0u;
+	}
+	const auto mask = other.U32();
+	if (mask == 0u || (mask & (mask + 1u)) != 0u) {
+		return 0u;
+	}
+	return ShaderParameterFieldBitsCode(shift.Arg(1).U32(),
+	                                    static_cast<uint32_t>(std::popcount(mask)), chan);
+}
+// The field's number as a float: ConvertF32U32 of it, or ConvertF32S32 when the field is narrower
+// than 32 bits (the same number).
+bool IsFieldFloat(const Inst& user, size_t operand, uint32_t code) {
+	ShaderParameterFieldBits bits;
+	if (operand != 0 || !ShaderParameterFieldBitRange(code, bits)) {
+		return false;
+	}
+	return user.GetOpcode() == ValueOpcode::ConvertF32U32 ||
+	       (user.GetOpcode() == ValueOpcode::ConvertF32S32 && bits.width < 32u);
 }
 
 // Whether anything still consumes the instruction's value (through any chain of users).
@@ -170,10 +230,43 @@ RawVertexUnpackStats UnpackRawVertexParameters(Program&                    progr
 			std::array<Kind, 2> word_kind {Kind::None, Kind::None};
 			bool                integer_use = false;
 			const auto          uses        = inst.Uses(); // copy: the lists change below
+			// KYTY_PS_FIELD_BITS: the float of a bit field that is not a 16-bit word becomes a read
+			// of that field too. Other uses of the field (as an integer) keep the rounded dword.
+			const bool field_bits   = GetCodegenOptions().ps_field_bits;
+			const auto bits_to_field = [&](Inst& bit_value, uint32_t code) {
+				const auto value_uses = bit_value.Uses(); // copy
+				for (const auto& value_use: value_uses) {
+					if (!IsFieldFloat(*value_use.user, value_use.operand, code)) {
+						continue;
+					}
+					const auto value = Value(&*block->PrependNewInst(
+					    it, ValueOpcode::GetParameterField, {Value(attr), Value(code)}));
+					value_use.user->ReplaceUsesWith(value);
+					stats.float_fields++;
+					stats.bit_fields++;
+				}
+			};
 			for (const auto& use: uses) {
 				uint32_t word = 0;
 				bool     sign = false;
 				if (!IsWordExtract(*use.user, use.operand, word, sign)) {
+					if (!field_bits) {
+						continue;
+					}
+					if (use.user->GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+					    use.operand == 0) {
+						const auto shift_uses = use.user->Uses(); // copy
+						for (const auto& shift_use: shift_uses) {
+							if (const auto code = ShiftedBitFieldOf(*use.user, *shift_use.user,
+							                                        shift_use.operand, chan);
+							    code != 0u) {
+								bits_to_field(*shift_use.user, code);
+							}
+						}
+					}
+					if (const auto code = BitFieldOf(*use.user, use.operand, chan); code != 0u) {
+						bits_to_field(*use.user, code);
+					}
 					continue;
 				}
 				const auto extract_uses = use.user->Uses();
@@ -299,11 +392,33 @@ Value EmitParameterFieldExport(Block& block, Block::iterator at, Value data,
 				break;
 			}
 			case Kind::Raw: components[component] = dword; break;
+			case Kind::BitsA:
+			case Kind::BitsB:
+			case Kind::BitsC: {
+				ShaderParameterFieldBits bits;
+				(void)ShaderParameterFieldBitRange(code, bits);
+				components[component] =
+				    emit(ValueOpcode::BitCastU32F32,
+				         {emit(ValueOpcode::ConvertF32U32,
+				               {emit(ValueOpcode::BitFieldUExtract,
+				                     {dword, Value(bits.offset), Value(bits.width)})})});
+				break;
+			}
 			default: break;
 		}
 	}
 	return emit(ValueOpcode::CompositeConstructU32x4,
 	            {components[0], components[1], components[2], components[3]});
+}
+
+uint32_t ParameterFieldExportMask(const ShaderParameterFieldSlot& slot) {
+	uint32_t mask = 0;
+	for (uint32_t component = 0; component < 4u; component++) {
+		if (ShaderParameterFieldCodeKind(slot.codes[component]) != Kind::None) {
+			mask |= 1u << component;
+		}
+	}
+	return mask;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

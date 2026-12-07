@@ -56,6 +56,9 @@ const char* KindName(ShaderParameterFieldKind kind) {
 		case ShaderParameterFieldKind::U16: return "u16";
 		case ShaderParameterFieldKind::F16: return "f16";
 		case ShaderParameterFieldKind::Raw: return "raw";
+		case ShaderParameterFieldKind::BitsA: return "bitsA";
+		case ShaderParameterFieldKind::BitsB: return "bitsB";
+		case ShaderParameterFieldKind::BitsC: return "bitsC";
 		default: return "-";
 	}
 }

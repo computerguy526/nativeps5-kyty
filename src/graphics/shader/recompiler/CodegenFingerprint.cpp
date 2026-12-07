@@ -415,6 +415,9 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.sampler_phi) {
 		b.Text("sampler_phi1");
 	}
+	if (options.ps_field_bits) {
+		b.Text("ps_field_bits1");
+	}
 	if (options.wave64_warps) {
 		b.Text("wave64_warps");
 		if (!options.wave64_warps_deny.empty() || options.wave64_warps_allow_set) {
