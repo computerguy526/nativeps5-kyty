@@ -546,6 +546,68 @@ void InputFillChecks() {
 	}
 }
 
+// nps5 ryfog3 KYTY_CS_INPUT_FILL /<first>[-<last>]: layer / volume-slice range of an entry.
+void InputFillRangeChecks() {
+	using MetaReadState::InputFillLayers;
+	using MetaReadState::ParseInputFill;
+	{
+		// No range: whole image (unchanged rylight8 behaviour), for volumes and arrays alike.
+		const auto l = ParseInputFill("1234abcd5678ef01:0:1:2:3:4");
+		CHECK(l.size() == 1 && l[0].first_layer == 0 && l[0].last_layer == UINT32_MAX);
+		const auto s = InputFillLayers(l[0], 64);
+		CHECK(s.base == 0 && s.count == 64);
+		const auto one = InputFillLayers(l[0], 1);
+		CHECK(one.base == 0 && one.count == 1);
+		CHECK(InputFillLayers(l[0], 0).count == 0);
+	}
+	{
+		// first-last, first only (to the end), with a gate after the range, spaces tolerated.
+		const auto l = ParseInputFill(
+		    "1234abcd5678ef01:0:38a46aae:3992ccf7:3965024e:3ca3d70a/24-63@pB, b2:1:7 / 16 ,b2:1:7/8-8");
+		CHECK(l.size() == 3);
+		CHECK(l[0].first_layer == 24 && l[0].last_layer == 63 && l[0].gate == "pB" &&
+		      l[0].words[0] == 0x38a46aaeu && l[0].words[3] == 0x3ca3d70au);
+		CHECK(l[1].first_layer == 16 && l[1].last_layer == UINT32_MAX && l[1].gate.empty() &&
+		      l[1].words[0] == 7);
+		CHECK(l[2].first_layer == 8 && l[2].last_layer == 8);
+		const auto a = InputFillLayers(l[0], 64);
+		CHECK(a.base == 24 && a.count == 40);
+		const auto b = InputFillLayers(l[1], 64);
+		CHECK(b.base == 16 && b.count == 48);
+		const auto c = InputFillLayers(l[2], 64);
+		CHECK(c.base == 8 && c.count == 1);
+		// Clamped to smaller images; a range past the image clears nothing.
+		const auto d = InputFillLayers(l[0], 32);
+		CHECK(d.base == 24 && d.count == 8);
+		CHECK(InputFillLayers(l[0], 24).count == 0);
+		CHECK(InputFillLayers(l[2], 8).count == 0);
+		const auto e = InputFillLayers(l[2], 9);
+		CHECK(e.base == 8 && e.count == 1);
+	}
+	// Malformed ranges reject the item (others kept).
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/").empty());       // empty range
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/-4").empty());     // no first
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/4-").empty());     // empty last
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/9-3").empty());    // last < first
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/x").empty());      // not decimal
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/2048").empty());   // above the index cap
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1/1-2-3").empty());  // two dashes
+	CHECK(ParseInputFill("1234abcd5678ef01:0:1@a/b").empty());    // a slash in the gate is a path
+	{
+		const auto l = ParseInputFill("1234abcd5678ef01:0:1/9-3,b2:0:5/2");
+		CHECK(l.size() == 1 && l[0].hash == kHashB && l[0].first_layer == 2);
+	}
+	{
+		// List order is kept: a whole-volume entry then a ranged one (the near slices stay at the
+		// first entry's words, the ranged slices get the second's).
+		const auto l = ParseInputFill("1234abcd5678ef01:0:0,1234abcd5678ef01:0:3f800000/20");
+		CHECK(l.size() == 2 && l[0].first_layer == 0 && l[1].first_layer == 20);
+		const auto whole = InputFillLayers(l[0], 64);
+		const auto far   = InputFillLayers(l[1], 64);
+		CHECK(whole.base == 0 && whole.count == 64 && far.base == 20 && far.count == 44);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -556,6 +618,7 @@ int main() {
 	AliasPairChecks();
 	InputZeroChecks();
 	InputFillChecks();
+	InputFillRangeChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

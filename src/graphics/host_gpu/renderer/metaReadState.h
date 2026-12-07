@@ -324,19 +324,40 @@ struct InputZeroEntry {
 	       entry.slot < bound_images && !slot_written;
 }
 
-// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...]
 // (diagnostic, default off, at most 16 entries): like KYTY_CS_INPUT_ZERO, but the read-only image
 // is cleared to the given raw clear words (hex, 32 bit; the Vulkan clear colour union: float bits
 // for float/unorm/snorm formats, integers for uint formats; missing words are 0). With @<gate>
 // the entry acts only while the file <KYTY_CS_INPUT_FILL_GATE>/<gate> exists (re-checked once
 // per guest frame), so one run can compare with and without the fill.
+// nps5 ryfog3: an optional /<first>[-<last>] after the words (before @<gate>) limits the clear to
+// those array layers (volume images: depth slices; decimal, inclusive, clamped to the image; no
+// last = to the end). Entries act in list order, so a ranged entry after a whole-image one
+// overrides its slices (Rayman: froxel fog from a start slice on, near slices left clear).
 struct InputFillEntry {
-	uint64_t    hash  = 0;    // guest compute shader hash
-	uint32_t    slot  = 0;    // index of the program's image binding
-	uint32_t    words[4] {};  // raw clear colour words
-	std::string gate;         // empty: always on
-	uint64_t    count = 0;    // uses, for log throttling
+	uint64_t    hash        = 0;          // guest compute shader hash
+	uint32_t    slot        = 0;          // index of the program's image binding
+	uint32_t    words[4] {};              // raw clear colour words
+	std::string gate;                     // empty: always on
+	uint64_t    count       = 0;          // uses, for log throttling
+	uint32_t    first_layer = 0;          // ryfog3: first cleared layer / slice
+	uint32_t    last_layer  = UINT32_MAX; // ryfog3: last cleared layer / slice (inclusive)
 };
+
+// ryfog3: the layers an entry clears in an image of `total` layers (volume: depth slices);
+// count 0 = none (range starts past the image).
+struct InputFillSpan {
+	uint32_t base  = 0;
+	uint32_t count = 0;
+};
+[[nodiscard]] inline InputFillSpan InputFillLayers(const InputFillEntry& entry,
+                                                   uint32_t              total) noexcept {
+	if (total == 0 || entry.first_layer >= total) {
+		return {};
+	}
+	const uint32_t last = entry.last_layer < total - 1u ? entry.last_layer : total - 1u;
+	return {entry.first_layer, last - entry.first_layer + 1u};
+}
 
 // A gate name: 1..32 characters of [A-Za-z0-9_-] (a plain file name, no paths).
 [[nodiscard]] constexpr bool ValidGateName(std::string_view name) noexcept {
@@ -366,6 +387,17 @@ struct InputFillEntry {
 			ok              = ValidGateName(gate);
 			entry.gate      = std::string(gate);
 			item            = Trim(item.substr(0, at));
+		}
+		// ryfog3: /<first>[-<last>] layer range
+		if (const auto slash = item.find('/'); ok && slash != std::string_view::npos) {
+			const auto range = Trim(item.substr(slash + 1u));
+			const auto dash  = range.find('-');
+			item             = Trim(item.substr(0, slash));
+			ok               = ParseIndex(Trim(range.substr(0, dash)), entry.first_layer);
+			if (ok && dash != std::string_view::npos) {
+				ok = ParseIndex(Trim(range.substr(dash + 1u)), entry.last_layer) &&
+				     entry.last_layer >= entry.first_layer;
+			}
 		}
 		// fields: hash, slot, 1..4 words
 		std::string_view fields[6];

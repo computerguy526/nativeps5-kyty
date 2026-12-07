@@ -2762,7 +2762,7 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 	}
 }
 
-// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...]
 // (diagnostic, default off, read once, at most 16 entries; metaReadState.h): before each direct
 // and indirect dispatch of a listed program, the image bound at the listed read-only slot is
 // cleared to the raw clear words through the texture cache, as if a producer pass had written
@@ -2833,19 +2833,23 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 		}
 		const auto binding =
 		    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
-		bool        cleared = false;
-		uint64_t    address = 0;
-		std::string format;
+		bool                         cleared = false;
+		uint64_t                     address = 0;
+		std::string                  format;
+		MetaReadState::InputFillSpan span;
 		{
 			std::scoped_lock lock {cache.m_lock};
 			const auto&      image = cache.GetImage(binding.image_id);
 			address                = image.info.data.address;
 			format                 = vk::to_string(image.backing.format);
-			if (!image.info.IsDepth()) {
-				const vk::ImageSubresourceRange range {
-				    vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
-				    image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
-				                          : image.backing.layers};
+			// ryfog3: optional layer / slice range (whole image by default)
+			span = MetaReadState::InputFillLayers(
+			    entry, image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
+			                                 : image.backing.layers);
+			if (!image.info.IsDepth() && span.count != 0) {
+				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0,
+				                                       image.info.resources.levels, span.base,
+				                                       span.count};
 				vk::ClearValue clear {};
 				for (uint32_t k = 0; k < 4; k++) {
 					clear.color.uint32[k] = entry.words[k]; // raw words: float bits or integers
@@ -2857,9 +2861,12 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 		if (entry.count++ % 4096u == 0) {
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "[rylight8] input-fill CS {:016x} t{} 0x{:x} {} words {:08x} {:08x} {:08x} {:08x} "
-			    "{}{} frame {} #{}\n",
+			    "{}{}{} frame {} #{}\n",
 			    entry.hash, entry.slot, address, format, entry.words[0], entry.words[1],
 			    entry.words[2], entry.words[3], cleared ? "filled" : "refused",
+			    entry.first_layer != 0 || entry.last_layer != UINT32_MAX
+			        ? fmt::format(" layers {}+{}", span.base, span.count)
+			        : std::string(),
 			    entry.gate.empty() ? "" : " gate " + entry.gate, frame, entry.count));
 		}
 	}
