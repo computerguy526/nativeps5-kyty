@@ -6072,7 +6072,13 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	// KYTY_MOVIE_LEAN lean exit settle (movieLean.h): superseded images the dropped passes left GPU-owned.
 	if (MovieLean::Configured() && MovieLean::SettleDue()) [[unlikely]] {
 		const auto released = m_renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
-		MovieLean::NoteSettle(released.images, released.bytes);
+		uint64_t   reads    = 0;
+		MovieLean::TakeUncleanReads(
+		    [](uint64_t begin, uint64_t size, void* user) {
+			    *static_cast<uint64_t*>(user) += LibKernel::Memory::SynchronizeGpuBackingForRead(begin, size) ? 1u : 0u;
+		    },
+		    &reads);
+		MovieLean::NoteSettle(released.images, released.bytes, reads);
 	}
 	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
 	const FlipInfo flip {.handle    = op.handle,

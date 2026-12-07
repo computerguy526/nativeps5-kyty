@@ -33,6 +33,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/window.h"
 #include "graphics/host_gpu/renderer/drawPrep/workerGate.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
@@ -1248,11 +1249,8 @@ static bool CertUncleanDiagEnabled() {
 	return enabled;
 }
 
-static void NoteCertUnclean(const PreparedDraw& prepared) {
-	static CertUncleanDiag::Tally tally;
-	static uint64_t               window_start = 0;
-	uint64_t begin   = 0;
-	uint64_t size    = 0;
+// The first certified read the exact predicates refuse now and why (CertUncleanDiag::Reason bits; 0: none).
+static uint32_t FirstUncleanRead(const PreparedDraw& prepared, uint64_t& begin, uint64_t& size) {
 	uint32_t reasons = 0;
 	(void)prepared.reads.AllClean([&](uint64_t address, uint64_t bytes) {
 		const auto why = LibKernel::Memory::GpuUncleanReasons(address, bytes);
@@ -1264,6 +1262,15 @@ static void NoteCertUnclean(const PreparedDraw& prepared) {
 		reasons = why;
 		return false;
 	});
+	return reasons;
+}
+
+static void NoteCertUnclean(const PreparedDraw& prepared) {
+	static CertUncleanDiag::Tally tally;
+	static uint64_t               window_start = 0;
+	uint64_t begin   = 0;
+	uint64_t size    = 0;
+	const uint32_t reasons = FirstUncleanRead(prepared, begin, size);
 	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                           std::chrono::steady_clock::now().time_since_epoch())
 	                                           .count());
@@ -1305,6 +1312,15 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 	const auto fail = [&](Failure reason) {
 		if (reason == Failure::CertUnclean && CertUncleanDiagEnabled()) [[unlikely]] {
 			NoteCertUnclean(prepared);
+		}
+		if (reason == Failure::CertUnclean && MovieLean::SettleArmed()) [[unlikely]] {
+			// KYTY_MOVIE_LEAN settle (movieLean.h): the next sweep publishes the refused buffer bytes.
+			uint64_t   begin   = 0;
+			uint64_t   size    = 0;
+			const auto reasons = FirstUncleanRead(prepared, begin, size);
+			if ((reasons & (CertUncleanDiag::Dirty | CertUncleanDiag::Publication)) != 0) {
+				MovieLean::NoteUncleanRead(begin, size);
+			}
 		}
 		failure = reason;
 		return false;

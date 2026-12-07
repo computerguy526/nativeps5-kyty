@@ -756,7 +756,49 @@ int main() {
 		c.settle_bytes  = 3u << 20u;
 		char line[1024];
 		(void)FormatLine(line, sizeof(line), "10s", {}, Phase::Off, c);
-		CHECK(std::strstr(line, "| settle sweeps 12 released 3 images (3072 KiB)") != nullptr);
+		CHECK(std::strstr(line, "| settle sweeps 12 released 3 images (3072 KiB), published 0 reads") != nullptr);
+	}
+	// ---- the settle's refused-read set (buffer GPU-dirty / pending publication reads to publish) ----
+	{
+		UncleanReads set;
+		set.Add(0x40'8002'1320u, 0x20);
+		set.Add(0x40'8002'1340u, 0x20); // same 4 KiB page: once
+		set.Add(0x40'8002'2000u, 0x40);
+		set.Add(0x40'8002'3000u, 0);    // empty: ignored
+		CHECK(set.Count() == 2);
+		std::vector<std::pair<uint64_t, uint64_t>> got;
+		set.Take([&](uint64_t b, uint64_t n) { got.emplace_back(b, n); });
+		CHECK(got.size() == 2 && got[0].first == 0x40'8002'1320u && got[0].second == 0x20 &&
+		      got[1].first == 0x40'8002'2000u && got[1].second == 0x40);
+		CHECK(set.Count() == 0);
+		for (uint64_t i = 0; i < 100; i++) set.Add(0x1000u * (i + 1u), 8);
+		CHECK(set.Count() == UncleanReads::Capacity);
+		size_t n = 0;
+		set.Take([&](uint64_t, uint64_t) { n++; });
+		CHECK(n == UncleanReads::Capacity && set.Count() == 0);
+		// The model's buffer case: a range left GPU-dirty with no writer stays refused every frame until a sweep
+		// publishes it (the publication makes the backing current: the dirty mark goes), once per sweep at most.
+		bool     dirty = true;
+		uint32_t refused = 0, published = 0;
+		Settle   st;
+		GateStep step;
+		step.exited = true;
+		uint64_t now = 0;
+		for (uint32_t f = 0; f < 200; f++) {
+			if (dirty) {
+				refused++;
+				set.Add(0x40'8002'1320u, 0x20);
+			}
+			now += 23 * kMs;
+			if (st.OnFlip(LeanCfg(), step, now)) {
+				set.Take([&](uint64_t, uint64_t) {
+					published++;
+					dirty = false;
+				});
+			}
+			step.exited = false;
+		}
+		CHECK(refused == 1 && published == 1 && !dirty);
 	}
 	// ---- KYTY_CERT_UNCLEAN_DIAG tally (drawPrep/certUncleanDiag.h) ----
 	{

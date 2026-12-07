@@ -40,7 +40,11 @@
 // the rest of the run (~600 draws/frame on the serial path, +5 ms/frame in game after the movie). So from the first lean
 // exit on, at the exit flip and then every KYTY_MOVIE_LEAN_SETTLE_MS (default 1000; 0 = off) of flips while not lean, the
 // resolver releases the GPU ownership of every superseded image (TextureCache::ReleaseSupersededGpuOwnership; at a flip,
-// on the GPU thread). Counted in the 10 s line ("settle").
+// on the GPU thread). The same sweep publishes the reads that failed a certificate since the last sweep on buffer
+// GPU-dirty bytes or a pending publication (KYTY_MOVIE_LEAN=2 leaves such ranges: per-draw constants GPU-dirty for minutes
+// with no GPU writer): RenderContext::SynchronizeGpuBackingForRead, the command processor's own read path (it downloads
+// GPU-dirty bytes as a guest read fault would and waits for pending publications). At most 64 ranges (4 KiB pages) a
+// sweep. Counted in the 10 s line ("settle").
 //
 // Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
 // KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),
@@ -380,6 +384,42 @@ private:
 	uint64_t m_last  = 0;
 };
 
+// The reads a sweep publishes: distinct 4 KiB pages of certificate reads refused for buffer GPU-dirty bytes or a pending
+// publication since the last sweep (GPU thread only).
+class UncleanReads {
+public:
+	static constexpr size_t Capacity = 64;
+	struct Range {
+		uint64_t begin = 0;
+		uint64_t size  = 0;
+	};
+	void Add(uint64_t begin, uint64_t size) {
+		if (size == 0 || m_count >= Capacity) {
+			return;
+		}
+		for (size_t i = 0; i < m_count; i++) {
+			if ((m_ranges[i].begin >> 12u) == (begin >> 12u)) {
+				return;
+			}
+		}
+		m_ranges[m_count++] = {begin, size};
+	}
+	// The pending ranges, oldest first; the set is empty afterwards.
+	template <typename Fn>
+	void Take(Fn&& fn) {
+		const auto count = m_count;
+		m_count          = 0;
+		for (size_t i = 0; i < count; i++) {
+			fn(m_ranges[i].begin, m_ranges[i].size);
+		}
+	}
+	[[nodiscard]] size_t Count() const noexcept { return m_count; }
+
+private:
+	std::array<Range, Capacity> m_ranges {};
+	size_t                      m_count = 0;
+};
+
 // ---- per-op decisions (front) ----
 struct Target {
 	uint32_t w      = 0;
@@ -523,6 +563,7 @@ struct Counters {
 	uint64_t settle_sweeps = 0;
 	uint64_t settle_images = 0;
 	uint64_t settle_bytes  = 0;
+	uint64_t settle_reads  = 0; // refused reads published
 };
 
 [[nodiscard]] inline const char* PhaseName(Phase p) noexcept {
@@ -545,14 +586,15 @@ inline int FormatLine(char* out, size_t cap, const char* label, const MovieWord&
 	    " dropped %" PRIu64 " (%.1f / %.1f) unknown %" PRIu64 " | passes kept %" PRIu64 " skipped %" PRIu64
 	    " | while lean: labels eop %" PRIu64 " release_mem %" PRIu64 " event_write %" PRIu64 " write_data %" PRIu64
 	    " dma %" PRIu64 ", waits %" PRIu64 " (suspended %" PRIu64 "), flips %" PRIu64 ", draws run %" PRIu64
-	    " dispatches run %" PRIu64 " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64 " KiB)",
+	    " dispatches run %" PRIu64 " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64
+	    " KiB), published %" PRIu64 " reads",
 	    label, movie.active ? "on" : "off", movie.width, movie.height, PhaseName(phase), c.flips, c.lean_flips,
 	    c.enters, c.exits, c.draws_kept, c.draws_dropped, static_cast<double>(c.draws_kept) / lf,
 	    static_cast<double>(c.draws_dropped) / lf, c.dispatches_kept, c.dispatches_dropped,
 	    static_cast<double>(c.dispatches_kept) / lf, static_cast<double>(c.dispatches_dropped) / lf, c.cs_unknown,
 	    c.passes_kept, c.passes_skipped, c.eop, c.release_mem, c.event_write, c.write_data, c.dma, c.waits,
 	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed, c.settle_sweeps,
-	    c.settle_images, c.settle_bytes >> 10u);
+	    c.settle_images, c.settle_bytes >> 10u, c.settle_reads);
 }
 
 // ---- process glue (movieLean.cpp) ----
@@ -590,8 +632,14 @@ void NoteShader(uint64_t address, uint64_t hash) noexcept;
 void NoteResolverOp(ResolverOp op) noexcept;
 // Lean exit settle (resolver, GPU thread, at a flip): true once per sweep the front asked for since the last call.
 [[nodiscard]] bool SettleDue() noexcept;
-// The sweep's result (TextureCache::ReleaseSupersededGpuOwnership), for the 10 s line.
-void NoteSettle(uint64_t images, uint64_t bytes) noexcept;
+// The sweep's result (TextureCache::ReleaseSupersededGpuOwnership, reads published), for the 10 s line.
+void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept;
+// A lean period has ended in this run and the settle is on (one relaxed load).
+[[nodiscard]] bool SettleArmed() noexcept;
+// A certificate read refused for buffer GPU-dirty bytes / a pending publication (commit, GPU thread).
+void NoteUncleanRead(uint64_t begin, uint64_t size) noexcept;
+// The sweep (GPU thread): every noted read, then the set is empty.
+void TakeUncleanReads(void (*fn)(uint64_t begin, uint64_t size, void* user), void* user) noexcept;
 
 } // namespace Libs::Graphics::MovieLean
 

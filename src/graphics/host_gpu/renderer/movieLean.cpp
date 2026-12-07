@@ -108,13 +108,15 @@ struct AtomicCounters {
 	    cs_unknown {0};
 	std::atomic<uint64_t> eop {0}, release_mem {0}, event_write {0}, write_data {0}, dma {0}, waits {0},
 	    waits_suspended {0}, flips_executed {0}, draws_executed {0}, dispatches_executed {0};
-	std::atomic<uint64_t> settle_sweeps {0}, settle_images {0}, settle_bytes {0};
+	std::atomic<uint64_t> settle_sweeps {0}, settle_images {0}, settle_bytes {0}, settle_reads {0};
 };
 AtomicCounters g_counts;
 
 // Lean exit settle: sweeps the front asked for (any thread reads) and the resolver's count of those it ran.
 std::atomic<uint64_t> g_settle_requested {0};
+std::atomic<bool>     g_settle_armed {false};
 uint64_t              g_settle_taken = 0; // resolver (GPU thread) only
+UncleanReads          g_unclean_reads;    // GPU thread only
 
 // Graphics-front state (the front thread; the mutex orders it with the trace of other fronts).
 struct FrontState {
@@ -273,6 +275,7 @@ void OnFrontFlip() {
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
 	if (s.settle.OnFlip(process.cfg, step, now)) {
+		g_settle_armed.store(true, std::memory_order_relaxed);
 		g_settle_requested.fetch_add(1, std::memory_order_release);
 	}
 	if (step.entered || step.exited) {
@@ -322,6 +325,7 @@ void OnFrontFlip() {
 		c.settle_sweeps     = take(g_counts.settle_sweeps);
 		c.settle_images     = take(g_counts.settle_images);
 		c.settle_bytes      = take(g_counts.settle_bytes);
+		c.settle_reads      = take(g_counts.settle_reads);
 		char line[1024];
 		(void)FormatLine(line, sizeof(line), "10s", s.movie, s.gate.GetPhase(), c);
 		std::printf("%s\n", line);
@@ -419,10 +423,23 @@ bool SettleDue() noexcept {
 	return true;
 }
 
-void NoteSettle(uint64_t images, uint64_t bytes) noexcept {
+bool SettleArmed() noexcept {
+	return g_settle_armed.load(std::memory_order_relaxed);
+}
+
+void NoteUncleanRead(uint64_t begin, uint64_t size) noexcept {
+	g_unclean_reads.Add(begin, size);
+}
+
+void TakeUncleanReads(void (*fn)(uint64_t begin, uint64_t size, void* user), void* user) noexcept {
+	g_unclean_reads.Take([&](uint64_t begin, uint64_t size) { fn(begin, size, user); });
+}
+
+void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept {
 	g_counts.settle_sweeps.fetch_add(1, std::memory_order_relaxed);
 	g_counts.settle_images.fetch_add(images, std::memory_order_relaxed);
 	g_counts.settle_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	g_counts.settle_reads.fetch_add(reads, std::memory_order_relaxed);
 	static std::atomic<uint32_t> logged {0};
 	if (images != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
 		std::printf("MovieLean settle: released the GPU ownership of %" PRIu64 " superseded image(s), %" PRIu64
