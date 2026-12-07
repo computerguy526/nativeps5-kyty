@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/metaReadState.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -476,9 +477,50 @@ void ClearTrace(const char* site, const char* outcome, uint64_t metadata, uint64
 }
 
 // KYTY_WATCH_RANGE: texture-cache operations that write an image overlapping a watched range.
+// nps5 rylight: with the image's format, extent and state (gpu-modified, buffer-modified, alias
+// owner), so alias records of one range can be told apart.
+void ImageWatchDetail(const char* what, const Image& image, uint64_t address, uint64_t size) {
+	if (!WatchRange::Enabled()) return;
+	WatchRange::Note(fmt::format("{} [{} {}x{} gpu {} buf {} owner {}]", what,
+	                             vk::to_string(image.backing.format), image.info.extent.width,
+	                             image.info.extent.height, image.IsGpuModified() ? 1 : 0,
+	                             image.IsBufferModified() ? 1 : 0, image.alias_owner ? 1 : 0)
+	                     .c_str(),
+	                 address, size);
+}
+
 void ImageWatch(const char* what, const Image& image) {
 	if (WatchRange::Enabled())
-		WatchRange::Note(what, image.info.data.address, image.info.data.size);
+		ImageWatchDetail(what, image, image.info.data.address, image.info.data.size);
+}
+
+// nps5 rylight KYTY_ALIAS_WRITE_SUPERSEDES=1 (default off, read once): a whole GPU write of one
+// record of a texel grid (CommitGpuWrite) ends the pending buffer bytes of the other records of
+// the same grid (same guest range, SameAliasGrid, same samples). Those bytes are older than the
+// write; the record takes this write's contents through the alias sync from the new owner instead
+// of uploading them at its next bind. Seen: a scene-colour target kept as an R32UI storage record
+// (written by tiled lighting) and a B10G11R11 target record; a buffer write over the range marked
+// both as taking the buffer bytes, the lighting rewrote the R32UI record, and the target record
+// uploaded the older buffer bytes at its next bind (hard-edged blocks).
+static bool AliasWriteSupersedesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ALIAS_WRITE_SUPERSEDES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// nps5 rylight KYTY_META_DROP_COVERED=1 (default off, read once): a whole GPU write of a colour or
+// storage image erases the HTILE registrations whose base lies inside the image's guest range
+// when their depth target is gone or was not used in this or the previous guest frame: transient
+// memory reused by a newer surface, whose fills must not be taken as metadata clears any more (a
+// 5.5 MB fill whose base equals such a stale key was consumed as a clear).
+static bool MetaDropCoveredEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_META_DROP_COVERED");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
 }
 
 bool ColourMetadataTargetsDepth(const char* site, ImageId id, const Image& image) {
@@ -9951,6 +9993,66 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
 	}
 }
 
+void TextureCache::SupersedeAliasBufferBytes(const Image& image) {
+	for (const auto id: FindImagesInRegion(image.info.data.address, image.info.data.size, false)) {
+		auto* other = m_slot_images.try_get(id);
+		if (other == nullptr || other == &image ||
+		    !MetaReadState::AliasWriteSupersedes(
+		        {.registered      = other->registered,
+		         .depth           = static_cast<bool>(other->depth_id),
+		         .buffer_modified = other->IsBufferModified(),
+		         .same_range      = other->info.data == image.info.data,
+		         .same_grid       = SameAliasGrid(other->info, image.info),
+		         .same_samples    = other->backing.samples == image.backing.samples})) {
+			continue;
+		}
+		ImageWatch("alias superseded: pending buffer bytes dropped", *other);
+		other->ClearBufferModified();
+		// It takes this write's contents through the alias sync (SyncAliasFromOwner).
+		other->alias_owner        = false;
+		other->foreign_since_sync = true;
+		const auto n = m_alias_superseded.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 8u || std::has_single_bit(n)) {
+			LOGF("[rylight] KYTY_ALIAS_WRITE_SUPERSEDES #%" PRIu64 ": GPU write of 0x%" PRIx64
+			     "+0x%" PRIx64 " %s %ux%u ends the pending buffer bytes of its %s record\n",
+			     n, image.info.data.address, image.info.data.size,
+			     vk::to_string(image.backing.format).c_str(), image.info.extent.width,
+			     image.info.extent.height, vk::to_string(other->backing.format).c_str());
+		}
+	}
+}
+
+void TextureCache::DropCoveredMetas(const Image& image) {
+	const auto begin = image.info.data.address;
+	const auto end   = image.info.data.End();
+	const auto frame = m_frame.load(std::memory_order_relaxed);
+	for (auto it = m_surface_metas.lower_bound(begin);
+	     it != m_surface_metas.end() && it->first < end;) {
+		const auto  address = it->first;
+		const auto& meta    = it->second;
+		const auto* owner   = meta.owner ? m_slot_images.try_get(meta.owner) : nullptr;
+		const bool  stale   = MetaReadState::MetaKeyStale(
+                    meta.type == MetaDataInfo::Type::HTile, owner != nullptr && owner->registered,
+                    owner != nullptr ? owner->frame_accessed_last : 0u, frame);
+		const auto owner_frame = owner != nullptr ? owner->frame_accessed_last : 0u;
+		++it;
+		if (!stale) {
+			continue;
+		}
+		const auto n = m_meta_dropped.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 16u || std::has_single_bit(n)) {
+			LOGF("[rylight] KYTY_META_DROP_COVERED #%" PRIu64 ": HTILE key 0x%" PRIx64
+			     " (depth target %s, last frame %" PRIu64 ", now %" PRIu64
+			     ") inside the GPU write of 0x%" PRIx64 "+0x%" PRIx64 " %s %ux%u: erased\n",
+			     n, address, owner == nullptr ? "gone" : "idle",
+			     static_cast<uint64_t>(owner_frame), static_cast<uint64_t>(frame), begin,
+			     image.info.data.size, vk::to_string(image.backing.format).c_str(),
+			     image.info.extent.width, image.info.extent.height);
+		}
+		EraseSurfaceMeta(address);
+	}
+}
+
 void TextureCache::CommitGpuWrite(Image& image) {
 	CommitGpuWrite(image, WriteClaim {});
 }
@@ -9961,6 +10063,15 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
 	}
 	image.ClearBufferModified();
 	NoteExactRangeRewrite(image); // KYTY_IMAGE_EXACT_RANGE_INVALIDATE bookkeeping only
+	// nps5 rylight: KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED (see their switches).
+	if (claim.ranges == nullptr && !image.depth_id && !image.info.data.Empty()) {
+		if (AliasWriteSupersedesEnabled()) [[unlikely]] {
+			SupersedeAliasBufferBytes(image);
+		}
+		if (MetaDropCoveredEnabled() && !image.info.IsDepth()) [[unlikely]] {
+			DropCoveredMetas(image);
+		}
+	}
 	if (image.IsCpuDirty()) {
 		image.RefreshComplete();
 	}
@@ -11960,6 +12071,10 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		const auto serial = image.ContentSerial();
 		if (!image.IsBufferModified()) {
 			TilerTrace::BufferWrite(image, address, size);
+		}
+		if (WatchRange::Enabled()) [[unlikely]] {
+			// nps5 rylight: which GPU buffer write makes this record take the buffer bytes.
+			ImageWatchDetail("image takes buffer bytes (GPU buffer write)", image, address, size);
 		}
 		image.MarkBufferModified();
 		if (track_ranges) {

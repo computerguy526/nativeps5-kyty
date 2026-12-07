@@ -820,6 +820,12 @@ private:
 	// m_surface_metas.erase(address) (caller holds m_lock); KYTY_CP_COMMIT=metaerase skips it
 	// when it would erase nothing (m_meta_erases).
 	void EraseSurfaceMeta(uint64_t address);
+	// nps5 rylight KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED (textureCache.cpp; caller
+	// holds m_lock, from CommitGpuWrite).
+	void                  SupersedeAliasBufferBytes(const Image& image);
+	void                  DropCoveredMetas(const Image& image);
+	std::atomic<uint64_t> m_alias_superseded {0};
+	std::atomic<uint64_t> m_meta_dropped {0};
 	// SyncAliasFromOwner returns before looking for an owner (caller holds m_lock).
 	[[nodiscard]] static bool SyncAliasReturnsAtOnce(const Image& image);
 	// Whether SyncAliasFromOwner, for `image`, would take `other` (another image of its region) as

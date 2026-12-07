@@ -11,12 +11,13 @@
 // clear (the dispatch does not run). A compute read of metadata gets whatever bytes the memory
 // holds (stale bytes of a transient pool, zeros, an old fill), so such a mask is garbage.
 //
-// Stage 1, KYTY_CS_PREFILL=<cs hash>:<buffer index>:<hex word>[,...] (renderer only, default off,
-// read once): before a listed program's dispatch, each listed buffer binding that the program
-// reads and does not write is filled on the GPU with the word over its bound range (base, mapped
-// size rounded down to whole dwords; at most the registered HTILE size when the base is one),
-// ordered before the dispatch. The fill records no metadata clear (BufferCache::
-// FillBufferKeepMeta) and ends any open KYTY_DISPATCH_OVERLAP chain; the reader waits for it.
+// Stage 1b, KYTY_CS_PREFILL=<cs hash>:<buffer index>:<hex word>[,...] (renderer only, default
+// off, read once): a listed program's listed buffer binding that the program reads and does not
+// write is bound, for that dispatch only, to a host scratch buffer that holds the word in every
+// dword (SubstituteBinding), instead of the guest bytes. Guest memory is never written: the first
+// form filled the guest range on the GPU, and when that range was transient memory that images
+// reuse later in the frame, the fill bytes reached those images (an alias record marked as taking
+// the buffer bytes uploaded them at its next bind: saturated blocks in the scene colour).
 // HTILE 0xFFFC000F = expanded, full depth range, zmask 15; CMASK 0xFFFFFFFF = every tile
 // expanded.
 //
@@ -162,14 +163,13 @@ struct PrefillList {
 	return list;
 }
 
-// Why a listed binding is not filled.
+// Why a listed binding keeps its guest bytes.
 enum class PrefillSkip : uint8_t {
-	None,      // filled
-	Written,   // the program writes the binding (or uses atomics on it): its own data
-	NotRead,   // the program does not read it
-	Unbound,   // no address, or nothing of it is mapped
-	Unaligned, // the base is not dword aligned
-	TooLarge,  // more than MaxPrefillBytes (an unbounded V# that is no metadata surface)
+	None,     // substituted
+	Written,  // the program writes the binding (or uses atomics on it): its own data
+	NotRead,  // the program does not read it
+	Unbound,  // no binding (no address, nothing mapped, or no such buffer index)
+	TooLarge, // more than MaxPrefillBytes (an unbounded V#; no metadata surface is that large)
 };
 
 [[nodiscard]] constexpr const char* SkipName(PrefillSkip skip) noexcept {
@@ -178,7 +178,6 @@ enum class PrefillSkip : uint8_t {
 		case PrefillSkip::Written: return "written";
 		case PrefillSkip::NotRead: return "not-read";
 		case PrefillSkip::Unbound: return "unbound";
-		case PrefillSkip::Unaligned: return "unaligned";
 		case PrefillSkip::TooLarge: return "too-large";
 	}
 	return "?";
@@ -187,52 +186,74 @@ enum class PrefillSkip : uint8_t {
 // Larger metadata surfaces do not exist (an 8K depth target's HTILE is about 2 MiB).
 inline constexpr uint64_t MaxPrefillBytes = uint64_t {64} << 20u;
 
-struct PrefillRange {
-	uint64_t    base = 0;
-	uint64_t    size = 0;
-	PrefillSkip skip = PrefillSkip::None;
-};
-
-// The range a listed binding's prefill writes. mapped_size: the V# size clamped to mapped memory
-// (what the dispatch binds); meta_size: the registered HTILE size at the base (0 = none or not
-// known), which bounds the fill.
-[[nodiscard]] constexpr PrefillRange PrefillTarget(bool read, bool written, uint64_t base,
-                                                   uint64_t mapped_size,
-                                                   uint64_t meta_size) noexcept {
+// Whether a listed binding is served from the word's scratch buffer. range: the descriptor range
+// the renderer bound for it (0 = no binding).
+[[nodiscard]] constexpr PrefillSkip PrefillDecision(bool read, bool written,
+                                                    uint64_t range) noexcept {
 	if (written) {
-		return {base, 0, PrefillSkip::Written};
+		return PrefillSkip::Written;
 	}
 	if (!read) {
-		return {base, 0, PrefillSkip::NotRead};
+		return PrefillSkip::NotRead;
 	}
-	if (base == 0) {
-		return {base, 0, PrefillSkip::Unbound};
+	if (range == 0) {
+		return PrefillSkip::Unbound;
 	}
-	if ((base & 3u) != 0) {
-		return {base, 0, PrefillSkip::Unaligned};
+	if (range > MaxPrefillBytes) {
+		return PrefillSkip::TooLarge;
 	}
-	uint64_t size = mapped_size & ~uint64_t {3};
-	if (meta_size != 0) {
-		size = std::min(size, meta_size & ~uint64_t {3});
-	}
-	if (size == 0) {
-		return {base, 0, PrefillSkip::Unbound};
-	}
-	if (size > MaxPrefillBytes) {
-		return {base, 0, PrefillSkip::TooLarge};
-	}
-	return {base, size, PrefillSkip::None};
+	return PrefillSkip::None;
 }
 
-// After a dispatch's prefills were recorded and before its bindings are prepared: the fills are
-// commands between the open KYTY_DISPATCH_OVERLAP chain and the reader, so the chain ends (the
-// reader never overlaps the chain's dispatches, which the fills follow) and the reader waits for
-// the fills (`request_read_barrier`: transfer writes -> compute shader reads). Command: the
-// renderer's CommandBuffer, or the test model.
-template <typename Command, typename RequestReadBarrier>
-void OrderReaderAfterPrefill(const Command& command, RequestReadBarrier&& request_read_barrier) {
-	command.BreakDispatchOverlap();
-	request_read_barrier();
+// Stage 1b: the substitution of one bound read-only buffer. The renderer bound
+// {buffer, offset, range} for the guest range and packed the offset adjustment (guest base minus
+// the aligned descriptor offset) into the shader data; the shader reads at adjustment + its
+// byte offset, below `range`. The scratch buffer holds the word in every dword from its start, so
+// binding it at offset 0 with the same range (and the adjustment kept) makes every in-range read
+// return the word. Nothing else changes: no guest byte is written, no image or buffer-cache state
+// (ownership, known fills, metadata clears) is touched, and no GPU command is recorded (the
+// scratch is host memory written once before any submission that reads it).
+template <typename Descriptor, typename Handle>
+[[nodiscard]] constexpr bool SubstituteBinding(Descriptor& descriptor, Handle scratch,
+                                               uint64_t scratch_size) noexcept {
+	if (descriptor.range == 0 || descriptor.range > scratch_size) {
+		return false;
+	}
+	descriptor.buffer = scratch;
+	descriptor.offset = 0;
+	return true;
+}
+
+// The scratch size for a range: whole 64 KiB granules, so a few growths cover every binding.
+[[nodiscard]] constexpr uint64_t ScratchBytes(uint64_t range) noexcept {
+	constexpr uint64_t Granule = uint64_t {64} << 10u;
+	return range == 0 ? Granule : (range + Granule - 1u) / Granule * Granule;
+}
+
+// KYTY_ALIAS_WRITE_SUPERSEDES (TextureCache::SupersedeAliasBufferBytes): whether a whole GPU write
+// of one image record ends the pending buffer bytes of `other`: another live colour record of the
+// same texel grid (same guest range, same grid, same samples) that still takes buffer bytes at its
+// next bind. Those bytes are older than the write.
+struct AliasRecord {
+	bool registered      = false;
+	bool depth           = false; // a stencil association record (depth_id)
+	bool buffer_modified = false;
+	bool same_range      = false; // other.info.data == image.info.data
+	bool same_grid       = false; // SameAliasGrid(other, image)
+	bool same_samples    = false;
+};
+[[nodiscard]] constexpr bool AliasWriteSupersedes(const AliasRecord& other) noexcept {
+	return other.registered && !other.depth && other.buffer_modified && other.same_range &&
+	       other.same_grid && other.same_samples;
+}
+
+// KYTY_META_DROP_COVERED (TextureCache::DropCoveredMetas): whether an HTILE key inside a colour or
+// storage image's GPU write is stale: its depth target is gone, or it was not used in this or the
+// previous guest frame (a target used in this frame or the last keeps its key: its next clear may
+// come before its next bind).
+[[nodiscard]] constexpr bool MetaKeyStale(bool htile, bool owner_live, uint64_t owner_frame,
+                                          uint64_t frame) noexcept {
+	return htile && (!owner_live || owner_frame + 1u < frame);
 }
 
 } // namespace Libs::Graphics::MetaReadState

@@ -1,18 +1,16 @@
 // nps5 rylight: unit tests of KYTY_CS_PREFILL (renderer/metaReadState.h) on synthetic data, no
 // GPU. CMake target: cs_prefill_tests.
 //
-//  1. The list parser: items, duplicates, bad hex, empty = off; the range a listed binding fills.
-//  4. The dispatch-order model: a writer dispatch opens a KYTY_DISPATCH_OVERLAP chain, the
-//     prefill of the next (reading) dispatch is recorded in between. The model follows the
-//     renderer's rules (render.h / context.cpp: the barrier batch, Sink() ending the chain,
-//     TakeDispatchOverlap; streamBuffer.cpp Buffer::Fill's batched path) and runs the renderer's
-//     own ordering step (MetaReadState::OrderReaderAfterPrefill) and chain tracker
-//     (IndirectGpuArgs::OverlapChain). The prefill must end the chain and leave a transfer ->
-//     shader read barrier between the fill and the reader; mutants (fill after the dispatch, no
-//     barrier) must be caught.
-#include "graphics/host_gpu/renderer/indirectGpuArgs.h"
+//  1. The list parser: items, duplicates, bad hex, empty = off.
+//  1b. Stage 1b: which listed bindings are substituted, and a model of the substitution (the bound
+//     descriptor moves to the word's scratch buffer with its range and adjustment kept): every
+//     in-range read returns the word, and no image over the range changes state, no guest byte
+//     changes and no known fill is recorded. Mutant: stage 1's guest fill must be caught.
+//  KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED decisions, and a model of the scene-colour
+//     alias pair (storage record written by lighting, target record with pending buffer bytes).
 #include "graphics/host_gpu/renderer/metaReadState.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -20,7 +18,6 @@
 using namespace Libs::Graphics;
 using MetaReadState::PrefillList;
 using MetaReadState::PrefillSkip;
-using MetaReadState::PrefillTarget;
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(c)                                                          \
@@ -107,260 +104,243 @@ void ParseChecks() {
 	}
 }
 
-void TargetChecks() {
-	constexpr uint64_t base = 0x4012340000ull;
-	// A read-only binding: the mapped size, rounded down to whole dwords.
-	{
-		const auto t = PrefillTarget(true, false, base, 0x12003, 0);
-		CHECK(t.skip == PrefillSkip::None && t.base == base && t.size == 0x12000);
-	}
-	// A registered HTILE bounds the fill (an unbounded V# over it).
-	{
-		const auto t = PrefillTarget(true, false, base, uint64_t {256} << 20u, 0x20000);
-		CHECK(t.skip == PrefillSkip::None && t.size == 0x20000);
-		const auto u = PrefillTarget(true, false, base, 0x8000, 0x20000); // the V# is smaller
-		CHECK(u.skip == PrefillSkip::None && u.size == 0x8000);
-	}
-	// The program writes or uses atomics on it: its own data, never filled.
-	CHECK(PrefillTarget(true, true, base, 0x1000, 0).skip == PrefillSkip::Written);
-	CHECK(PrefillTarget(false, true, base, 0x1000, 0).skip == PrefillSkip::Written);
-	CHECK(PrefillTarget(false, false, base, 0x1000, 0).skip == PrefillSkip::NotRead);
-	CHECK(PrefillTarget(true, false, 0, 0x1000, 0).skip == PrefillSkip::Unbound);
-	CHECK(PrefillTarget(true, false, base, 0, 0).skip == PrefillSkip::Unbound);
-	CHECK(PrefillTarget(true, false, base, 3, 0).skip == PrefillSkip::Unbound);
-	CHECK(PrefillTarget(true, false, base + 2, 0x1000, 0).skip == PrefillSkip::Unaligned);
-	// No metadata surface is that large: an unbounded V# outside a registered HTILE is refused.
-	CHECK(PrefillTarget(true, false, base, MetaReadState::MaxPrefillBytes, 0).skip ==
-	      PrefillSkip::None);
-	CHECK(PrefillTarget(true, false, base, MetaReadState::MaxPrefillBytes + 4, 0).skip ==
-	      PrefillSkip::TooLarge);
-	CHECK(PrefillTarget(true, false, base, uint64_t {UINT32_MAX}, 0).skip ==
+void DecisionChecks() {
+	using MetaReadState::PrefillDecision;
+	CHECK(PrefillDecision(true, false, 0x12000) == PrefillSkip::None);
+	// The program writes or uses atomics on it: its own data, never substituted.
+	CHECK(PrefillDecision(true, true, 0x1000) == PrefillSkip::Written);
+	CHECK(PrefillDecision(false, true, 0x1000) == PrefillSkip::Written);
+	CHECK(PrefillDecision(false, false, 0x1000) == PrefillSkip::NotRead);
+	CHECK(PrefillDecision(true, false, 0) == PrefillSkip::Unbound);
+	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes) == PrefillSkip::None);
+	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes + 4) ==
 	      PrefillSkip::TooLarge);
 	for (auto skip: {PrefillSkip::None, PrefillSkip::Written, PrefillSkip::NotRead,
-	                 PrefillSkip::Unbound, PrefillSkip::Unaligned, PrefillSkip::TooLarge}) {
+	                 PrefillSkip::Unbound, PrefillSkip::TooLarge}) {
 		CHECK(MetaReadState::SkipName(skip)[0] != '?');
 	}
+	// Scratch sizes: whole 64 KiB granules.
+	CHECK(MetaReadState::ScratchBytes(0) == 0x10000);
+	CHECK(MetaReadState::ScratchBytes(1) == 0x10000);
+	CHECK(MetaReadState::ScratchBytes(0x10000) == 0x10000);
+	CHECK(MetaReadState::ScratchBytes(0x10004) == 0x20000);
 }
 
-// ---- 4. The dispatch-order model ----
+// ---- Stage 1b model: the substitution touches nothing but the descriptor ----
 
-enum OriginBits : uint32_t {
-	ShaderAccess      = 1u << 0u, // after a dispatch: compute shader accesses -> everything later
-	ShaderWriteHazard = 1u << 1u, // before a dispatch with storage writes: everything -> it
-	Upload            = 1u << 2u, // copy / fill barriers (Buffer::Fill's batched path)
+// The renderer's descriptor (vk::DescriptorBufferInfo's fields).
+struct Descriptor {
+	uint64_t buffer = 0;
+	uint64_t offset = 0;
+	uint64_t range  = 0;
 };
 
-struct Event {
-	enum class Kind { Barrier, Fill, Dispatch } kind;
-	int  id = 0;
-	// A barrier whose first scope holds transfer writes and whose second scope holds compute
-	// shader reads (ShaderAccess: compute -> all does not).
-	bool orders_transfer_before_shader = false;
+// Guest memory, one host cache buffer over it, the images over the range and the known fills:
+// the state a guest-memory fill changed (stage 1) and the substitution must not.
+struct CacheModel {
+	static constexpr uint64_t kGuestBase  = 0x408a0c0000ull; // synthetic transient address
+	static constexpr uint64_t kCacheBuf   = 0x1111;          // host handle of the cache buffer
+	static constexpr uint64_t kCacheOff   = 0x30000;         // its offset of kGuestBase
+	static constexpr uint64_t kScratchBuf = 0x2222;
+	struct ImageState {
+		uint64_t address = 0, size = 0;
+		bool     gpu_modified = false, buffer_modified = false;
+		bool operator==(const ImageState&) const = default;
+	};
+	std::vector<uint32_t>   guest = std::vector<uint32_t>(0x8000, 0xdeadbeefu); // 128 KiB
+	std::vector<ImageState> images {{kGuestBase, 0x20000, true, false},  // R32UI alias record
+	                                {kGuestBase, 0x20000, true, false}}; // B10G11R11 record
+	std::vector<std::pair<uint64_t, uint32_t>> known_fills;
+	std::vector<uint32_t>                      scratch;
+
+	// Stage 1 (the mutant): FillBufferKeepMeta(keep_images = false) of the guest range.
+	void GuestFill(uint64_t size, uint32_t word) {
+		for (auto& image: images) {
+			if (image.address < kGuestBase + size && kGuestBase < image.address + image.size) {
+				image.buffer_modified = true; // InvalidateMemoryFromGPU: takes the buffer bytes
+			}
+		}
+		std::fill(guest.begin(), guest.begin() + static_cast<std::ptrdiff_t>(size / 4u), word);
+		known_fills.emplace_back(kGuestBase, word);
+	}
+	// A shader read through the bound descriptor at byte `at` of the binding (adjustment
+	// included); the cache buffer holds the guest bytes.
+	[[nodiscard]] uint32_t Read(const Descriptor& d, uint64_t at) const {
+		if (at + 4u > d.range) {
+			return 0; // robust access
+		}
+		if (d.buffer == kScratchBuf) {
+			return scratch[(d.offset + at) / 4u];
+		}
+		const auto guest_offset = d.offset + at - kCacheOff;
+		return guest[guest_offset / 4u];
+	}
 };
 
-// The renderer's command buffer, as far as this ordering goes (render.h / context.cpp).
-class CommandModel {
-public:
-	std::vector<Event> timeline;
-	mutable bool       overlap_open = false;
-	bool               fill_post_barrier = true; // mutant switch: Fill without its post barrier
-
-	// CommandBuffer::RequestMemoryBarrier.
-	void RequestMemoryBarrier(uint32_t origin, bool transfer_before_shader) const {
-		m_has_memory = true;
-		m_origins |= origin;
-		m_orders |= transfer_before_shader;
-	}
-	// CommandBuffer::RequestBufferBarrier.
-	void RequestBufferBarrier(bool transfer_before_shader) const {
-		m_buffers++;
-		m_origins |= Upload;
-		m_orders |= transfer_before_shader;
-	}
-	void BreakDispatchOverlap() const noexcept { overlap_open = false; }
-	// CommandBuffer::Sink: the pending batch first, then a foreign command (ends the chain).
-	void Sink() {
-		FlushBarriers();
-		overlap_open = false;
-	}
-	// Buffer::Fill, batched: before barrier (all -> transfer), the fill through HelperSink(), the
-	// post barrier (transfer -> all commands).
-	void Fill(int id) {
-		RequestBufferBarrier(false);
-		Sink();
-		timeline.push_back({Event::Kind::Fill, id, false});
-		if (fill_post_barrier) {
-			RequestBufferBarrier(true);
+void SubstitutionChecks() {
+	constexpr uint32_t word       = 0xfffc000fu;
+	constexpr uint64_t adjustment = 0x40; // guest base minus the aligned descriptor offset
+	constexpr uint64_t size       = 0x11ff0;
+	// Stage 1b.
+	{
+		CacheModel model;
+		const auto before_images = model.images;
+		const auto before_guest  = model.guest;
+		Descriptor bound {CacheModel::kCacheBuf, CacheModel::kCacheOff - adjustment,
+		                  size + adjustment};
+		CHECK(model.Read(bound, adjustment) == 0xdeadbeefu); // the guest bytes before
+		const auto bytes = MetaReadState::ScratchBytes(bound.range);
+		model.scratch.assign(bytes / 4u, word);
+		CHECK(MetaReadState::PrefillDecision(true, false, bound.range) == PrefillSkip::None);
+		CHECK(MetaReadState::SubstituteBinding(bound, CacheModel::kScratchBuf, bytes));
+		CHECK(bound.buffer == CacheModel::kScratchBuf && bound.offset == 0 &&
+		      bound.range == size + adjustment); // the range is kept
+		// Every in-range read returns the word; reads past the range stay robust.
+		bool all = true;
+		for (uint64_t at = adjustment; at + 4u <= bound.range; at += 4u) {
+			all &= model.Read(bound, at) == word;
 		}
+		CHECK(all);
+		CHECK(model.Read(bound, bound.range) == 0);
+		// Nothing else changed: images, guest bytes, known fills.
+		CHECK(model.images == before_images);
+		CHECK(model.guest == before_guest);
+		CHECK(model.known_fills.empty());
 	}
-	// CommandBuffer::TakeDispatchOverlap (no uploads queued, no emulated LDS).
-	bool TakeDispatchOverlap() {
-		const bool open = overlap_open;
-		overlap_open    = false;
-		if (!open || !m_has_memory || m_buffers != 0 || m_origins != ShaderAccess) {
-			return false;
-		}
-		Clear(); // the dropped ShaderAccess request (the next one covers it)
-		return true;
+	// A scratch smaller than the range is refused (the descriptor is left as it was).
+	{
+		Descriptor bound {CacheModel::kCacheBuf, 0x1000, 0x20004};
+		const auto copy = bound;
+		CHECK(!MetaReadState::SubstituteBinding(bound, CacheModel::kScratchBuf, 0x20000));
+		CHECK(bound.buffer == copy.buffer && bound.offset == copy.offset &&
+		      bound.range == copy.range);
+		Descriptor none {CacheModel::kCacheBuf, 0, 0};
+		CHECK(!MetaReadState::SubstituteBinding(none, CacheModel::kScratchBuf, 0x10000));
 	}
-	[[nodiscard]] bool PendingOrdersTransferBeforeShader() const { return m_orders; }
-	// A direct dispatch as renderCompute.cpp records it: the overlap decision, its own hazard
-	// request unless it joined the chain, the dispatch (the pending batch recorded first), then
-	// its ShaderAccess request and NoteGuestDispatch.
-	bool Dispatch(int id, bool storage_writes) {
-		const bool overlap = TakeDispatchOverlap();
-		if (!overlap && storage_writes) {
-			RequestMemoryBarrier(ShaderWriteHazard, true); // everything earlier -> the dispatch
-		}
-		FlushBarriers();
-		timeline.push_back({Event::Kind::Dispatch, id, false});
-		overlap_open = false;
-		RequestMemoryBarrier(ShaderAccess, false);
-		overlap_open = m_has_memory && m_buffers == 0 && m_origins == ShaderAccess;
-		return overlap;
+	// Mutant: stage 1's guest fill changes the images' state and records a known fill (what the
+	// check above must catch).
+	{
+		CacheModel model;
+		const auto before_images = model.images;
+		model.GuestFill(size, word);
+		CHECK(!(model.images == before_images));
+		CHECK(!model.known_fills.empty());
 	}
-
-private:
-	void FlushBarriers() {
-		if (m_has_memory || m_buffers != 0) {
-			timeline.push_back({Event::Kind::Barrier, 0, m_orders});
-		}
-		Clear();
-	}
-	void Clear() const {
-		m_has_memory = false;
-		m_buffers    = 0;
-		m_origins    = 0;
-		m_orders     = false;
-	}
-	mutable bool     m_has_memory = false;
-	mutable uint32_t m_buffers    = 0;
-	mutable uint32_t m_origins    = 0;
-	mutable bool     m_orders     = false;
-};
-
-// The reader sees the fill: a fill precedes it, and a barrier that orders transfer writes before
-// compute shader reads lies between the last such fill and the reader.
-bool ReaderAfterFill(const std::vector<Event>& timeline, int fill_id, int reader_id) {
-	size_t reader = timeline.size();
-	for (size_t i = 0; i < timeline.size(); i++) {
-		if (timeline[i].kind == Event::Kind::Dispatch && timeline[i].id == reader_id) {
-			reader = i;
-			break;
-		}
-	}
-	if (reader == timeline.size()) {
-		return false;
-	}
-	size_t fill = timeline.size();
-	for (size_t i = 0; i < reader; i++) {
-		if (timeline[i].kind == Event::Kind::Fill && timeline[i].id == fill_id) {
-			fill = i;
-		}
-	}
-	if (fill == timeline.size()) {
-		return false;
-	}
-	for (size_t i = fill + 1; i < reader; i++) {
-		if (timeline[i].kind == Event::Kind::Barrier && timeline[i].orders_transfer_before_shader) {
-			return true;
-		}
-	}
-	return false;
 }
 
-// The renderer's prefill step on the model: the fill, then OrderReaderAfterPrefill.
-void Prefill(CommandModel& command, int fill_id) {
-	command.Fill(fill_id);
-	MetaReadState::OrderReaderAfterPrefill(command, [&command] {
-		command.RequestMemoryBarrier(Upload, true); // transfer writes -> compute shader reads
-	});
+// ---- KYTY_ALIAS_WRITE_SUPERSEDES and KYTY_META_DROP_COVERED decisions ----
+
+void AliasRuleChecks() {
+	using MetaReadState::AliasRecord;
+	using MetaReadState::AliasWriteSupersedes;
+	const AliasRecord live {true, false, true, true, true, true};
+	CHECK(AliasWriteSupersedes(live));
+	auto off = [&](auto field) {
+		auto record = live;
+		field(record);
+		return AliasWriteSupersedes(record);
+	};
+	CHECK(!off([](AliasRecord& r) { r.registered = false; }));
+	CHECK(!off([](AliasRecord& r) { r.depth = true; }));
+	CHECK(!off([](AliasRecord& r) { r.buffer_modified = false; })); // nothing pending: untouched
+	CHECK(!off([](AliasRecord& r) { r.same_range = false; }));      // a partly overlapping image
+	CHECK(!off([](AliasRecord& r) { r.same_grid = false; }));       // another texel grid
+	CHECK(!off([](AliasRecord& r) { r.same_samples = false; }));
+
+	using MetaReadState::MetaKeyStale;
+	CHECK(!MetaKeyStale(false, false, 0, 100)); // only HTILE keys
+	CHECK(MetaKeyStale(true, false, 99, 100));  // the depth target is gone
+	CHECK(!MetaKeyStale(true, true, 100, 100)); // used in this frame
+	CHECK(!MetaKeyStale(true, true, 99, 100));  // used in the last frame: its clear may come first
+	CHECK(MetaKeyStale(true, true, 98, 100));
+	CHECK(!MetaKeyStale(true, true, 0, 1));
 }
 
-void OverlapModelChecks() {
-	using Hazard::Range;
-	// The writer chain: a dispatch writing a mask image; the reader reads metadata bytes (no
-	// overlap with the writer's ranges, so nothing but the prefill keeps them apart).
-	const std::vector<Range> writer {{0, 0x5000000000ull, 0x5000010000ull, true}};
-	const std::vector<Range> reader {{0, 0x5100000000ull, 0x5100020000ull, false},
-	                                 {0, 0x5200000000ull, 0x5200004800ull, true}};
-	constexpr int W = 1, R = 2, F = 10;
+// Model of the scene-colour alias pair: a storage record A (written by tiled lighting) and a
+// target record B over the same texels. A buffer write over the range marks both as taking the
+// buffer bytes; A is refreshed and rewritten; B's next bind either uploads the buffer bytes (old
+// rule) or, superseded, takes A's contents through the alias sync.
+struct AliasPairModel {
+	static constexpr uint32_t kTexels = 64;
+	struct Record {
+		std::vector<uint32_t> texels = std::vector<uint32_t>(kTexels, 0x5c5c5c5cu); // last frame
+		bool                  buffer_modified = false;
+		bool                  owner           = false;
+	};
+	std::vector<uint32_t> buffer = std::vector<uint32_t>(kTexels, 0x5c5c5c5cu);
+	Record                a, b;
+	bool                  supersede = false;
 
-	// Without a prefill the reader joins the writer's chain (the two overlap on the GPU).
-	{
-		CommandModel                  command;
-		IndirectGpuArgs::OverlapChain chain;
-		const void*                   cb = &command;
-		CHECK(!command.Dispatch(W, true));
-		chain.Note(cb, false, writer, true);
-		CHECK(command.overlap_open);
-		CHECK(!chain.MustBreak(cb, reader, true)); // disjoint: the gate would let it join
-		CHECK(command.Dispatch(R, true));          // overlapped: no barrier between W and R
-		chain.Note(cb, true, reader, true);
-		CHECK(chain.Size() == 3);
-		// Barrier (before W), W, R: nothing recorded between the two dispatches.
-		CHECK(command.timeline.size() == 3);
-		CHECK(command.timeline[1].kind == Event::Kind::Dispatch && command.timeline[1].id == W);
-		CHECK(command.timeline[2].kind == Event::Kind::Dispatch && command.timeline[2].id == R);
+	void BufferWrite(uint32_t word) { // a fill over the range (InvalidateMemoryFromGPU)
+		std::fill(buffer.begin(), buffer.end(), word);
+		a.buffer_modified = b.buffer_modified = true;
 	}
-	// With the prefill: the chain ends, the barrier stays pending and precedes the reader.
-	for (const bool storage_writes: {true, false}) {
-		CommandModel                  command;
-		IndirectGpuArgs::OverlapChain chain;
-		const void*                   cb = &command;
-		CHECK(!command.Dispatch(W, true));
-		chain.Note(cb, false, writer, true);
-		CHECK(command.overlap_open);
-		Prefill(command, F);
-		CHECK(!command.overlap_open);                    // the chain ended
-		CHECK(command.PendingOrdersTransferBeforeShader()); // the barrier is pending
-		CHECK(!chain.MustBreak(cb, reader, true)); // the gate alone would not have broken it
-		const bool overlap = command.Dispatch(R, storage_writes);
-		CHECK(!overlap); // TakeDispatchOverlap kept the pending barrier
-		chain.Note(cb, overlap, reader, true);
-		CHECK(chain.Size() == reader.size()); // a new chain starts at the reader
-		CHECK(ReaderAfterFill(command.timeline, F, R));
+	void Refresh(Record& r) const {
+		if (r.buffer_modified) {
+			r.texels          = buffer;
+			r.buffer_modified = false;
+		}
 	}
-	// Two prefills of one dispatch (an HTILE and a CMASK binding): both before the reader.
-	{
-		CommandModel command;
-		CHECK(!command.Dispatch(W, true));
-		command.Fill(F);
-		command.Fill(F + 1);
-		MetaReadState::OrderReaderAfterPrefill(
-		    command, [&command] { command.RequestMemoryBarrier(Upload, true); });
-		CHECK(!command.Dispatch(R, false));
-		CHECK(ReaderAfterFill(command.timeline, F, R));
-		CHECK(ReaderAfterFill(command.timeline, F + 1, R));
+	// A's bind for a storage write, then the lighting writes the tiles of the lists.
+	void WriteA(uint32_t first, uint32_t count, uint32_t lit) {
+		Refresh(a);
+		for (uint32_t i = first; i < first + count; i++) {
+			a.texels[i] = lit;
+		}
+		a.owner = true;
+		b.owner = false;
+		if (supersede && MetaReadState::AliasWriteSupersedes({true, false, b.buffer_modified, true,
+		                                                      true, true})) {
+			b.buffer_modified = false;
+		}
 	}
+	// B's bind as a target: the alias sync from the owner (lookup), then the refresh.
+	void BindB() {
+		if (!b.buffer_modified && a.owner) {
+			b.texels = a.texels; // SyncAliasFromOwner: copy of the owner's contents
+			b.owner  = true;
+		}
+		Refresh(b);
+	}
+};
 
-	// Mutant: the fill recorded after the reader's dispatch.
+void AliasPairChecks() {
+	constexpr uint32_t fill = 0xffffffffu, lit = 0x01234567u;
+	// The old rule: B uploads the buffer bytes over the lighting.
 	{
-		CommandModel command;
-		CHECK(!command.Dispatch(W, true));
-		CHECK(command.Dispatch(R, true));
-		Prefill(command, F);
-		CHECK(!ReaderAfterFill(command.timeline, F, R));
+		AliasPairModel m;
+		m.BufferWrite(fill);
+		m.WriteA(0, AliasPairModel::kTexels, lit);
+		m.BindB();
+		CHECK(m.b.texels[10] == fill); // the saturated block
 	}
-	// Mutant: a fill without its post barrier and without the reader barrier, read by a dispatch
-	// without storage writes (no hazard barrier of its own): nothing orders the fill before it.
+	// KYTY_ALIAS_WRITE_SUPERSEDES: B takes A's contents.
 	{
-		CommandModel command;
-		command.fill_post_barrier = false;
-		CHECK(!command.Dispatch(W, true));
-		command.Fill(F);
-		command.BreakDispatchOverlap();
-		CHECK(!command.Dispatch(R, false));
-		CHECK(!ReaderAfterFill(command.timeline, F, R));
+		AliasPairModel m;
+		m.supersede = true;
+		m.BufferWrite(fill);
+		m.WriteA(0, AliasPairModel::kTexels, lit);
+		m.BindB();
+		bool all = true;
+		for (const auto texel: m.b.texels) {
+			all &= texel == lit;
+		}
+		CHECK(all);
 	}
-	// The explicit reader barrier alone (fill without its post barrier) is enough.
+	// Lighting that skips tiles leaves A's refreshed bytes there, with or without the rule: only
+	// a source that writes no guest bytes (stage 1b) keeps fill bytes out of those tiles.
 	{
-		CommandModel command;
-		command.fill_post_barrier = false;
-		CHECK(!command.Dispatch(W, true));
-		Prefill(command, F);
-		CHECK(!command.Dispatch(R, false));
-		CHECK(ReaderAfterFill(command.timeline, F, R));
+		AliasPairModel m;
+		m.supersede = true;
+		m.BufferWrite(fill);
+		m.WriteA(0, 32, lit);
+		m.BindB();
+		CHECK(m.b.texels[0] == lit && m.b.texels[40] == fill);
+		AliasPairModel clean; // no guest fill (stage 1b)
+		clean.supersede = true;
+		clean.WriteA(0, 32, lit);
+		clean.BindB();
+		CHECK(clean.b.texels[0] == lit && clean.b.texels[40] == 0x5c5c5c5cu);
 	}
 }
 
@@ -368,8 +348,10 @@ void OverlapModelChecks() {
 
 int main() {
 	ParseChecks();
-	TargetChecks();
-	OverlapModelChecks();
+	DecisionChecks();
+	SubstitutionChecks();
+	AliasRuleChecks();
+	AliasPairChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

@@ -4,6 +4,7 @@
 #include "common/staticOnce.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,11 @@ const Config& Get() {
 	return config;
 }
 
+// KYTY_WATCH_CS_IMAGE: the dynamic ranges ([begin, end), end 0 = empty), under g_dynamic_mutex.
+std::atomic<bool>                                         g_dynamic_on {false};
+std::mutex                                                g_dynamic_mutex;
+std::array<std::pair<uint64_t, uint64_t>, DynamicSlots> g_dynamic {};
+
 std::atomic<const char*> g_kind {"none"};
 std::atomic<uint64_t>    g_hash {0};
 std::atomic<uint64_t>    g_ops {0};
@@ -55,7 +61,15 @@ std::atomic<uint32_t>    g_lines {0};
 } // namespace
 
 bool Enabled() noexcept {
-	return !Get().ranges.empty();
+	return !Get().ranges.empty() || g_dynamic_on.load(std::memory_order_relaxed);
+}
+
+void SetDynamic(uint32_t slot, uint64_t address, uint64_t size) {
+	if (slot >= DynamicSlots) return;
+	std::scoped_lock lock(g_dynamic_mutex);
+	g_dynamic[slot] = size == 0 ? std::pair<uint64_t, uint64_t> {0, 0}
+	                            : std::pair<uint64_t, uint64_t> {address, address + size};
+	g_dynamic_on.store(true, std::memory_order_relaxed);
 }
 
 bool CpFaultWritersEnabled() noexcept {
@@ -87,11 +101,27 @@ void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept {
 
 void Note(const char* what, uint64_t address, uint64_t size) {
 	const auto& config = Get();
-	if (config.ranges.empty()) return;
-	for (const auto& [begin, end]: config.ranges) {
-		if (address + size <= begin || address >= end) continue;
+	if (config.ranges.empty() && !g_dynamic_on.load(std::memory_order_relaxed)) return;
+	std::vector<std::pair<uint64_t, uint64_t>> dynamic;
+	if (g_dynamic_on.load(std::memory_order_relaxed)) {
+		std::scoped_lock lock(g_dynamic_mutex);
+		for (const auto& range: g_dynamic) {
+			if (range.second != 0) dynamic.push_back(range);
+		}
+	}
+	const auto watched = [&](auto&& each) {
+		for (const auto& range: config.ranges) {
+			if (each(range)) return;
+		}
+		for (const auto& range: dynamic) {
+			if (each(range)) return;
+		}
+	};
+	watched([&](const std::pair<uint64_t, uint64_t>& range) {
+		const auto [begin, end] = range;
+		if (address + size <= begin || address >= end) return false;
 		const auto line = g_lines.fetch_add(1, std::memory_order_relaxed);
-		if (line >= config.lines) return;
+		if (line >= config.lines) return true;
 		const auto id = std::hash<std::thread::id> {}(std::this_thread::get_id());
 		Log::WriteToConsoleAndLog(fmt::format("KYTY_WATCH_RANGE: {} 0x{:x}+0x{:x} (watch "
 		                                      "0x{:x}+0x{:x}) thread {:x}; last GPU op #{} {} "
@@ -101,8 +131,8 @@ void Note(const char* what, uint64_t address, uint64_t size) {
 		                                      g_kind.load(std::memory_order_relaxed),
 		                                      g_hash.load(std::memory_order_relaxed),
 		                                      line + 1u == config.lines ? " (last line)" : ""));
-		return;
-	}
+		return true;
+	});
 }
 
 void NoteDispatch(uint64_t shader_hash, bool async_compute, uint32_t groups_x, uint32_t groups_y,
