@@ -266,7 +266,7 @@ int main() {
 	// ---- switches ----
 	{
 		CHECK(!Cfg({}).On());
-		CHECK(Cfg({}).period_ms == 100);
+		CHECK(Cfg({}).period_ms == 10);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "1"}}).mode == 1);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}}).mode == 2);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}}).On());
@@ -276,7 +276,7 @@ int main() {
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "250"}}).period_ms == 250);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "1"}}).period_ms == CS::MinPeriodMs);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "999999"}}).period_ms == CS::MaxPeriodMs);
-		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "x"}}).period_ms == 100);
+		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "x"}}).period_ms == 10);
 		CHECK(!Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "0"}}).On()); // 0 = off
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}}).ImagePeriodMs() == 1000);
 		CHECK(Cfg({{"KYTY_CERT_SETTLE", "2"}, {"KYTY_CERT_SETTLE_MS", "4000"}}).ImagePeriodMs() == 4000);
@@ -373,7 +373,7 @@ int main() {
 		const auto cfg = Cfg({{"KYTY_CERT_SETTLE", "2"}});
 		const int  n   = CS::FormatLine(line, sizeof(line), cfg, w, 10.0);
 		CHECK(n > 0 && static_cast<size_t>(n) < sizeof(line));
-		CHECK(std::strstr(line, "CertSettle 10s: mode 2 period 100 ms | fallbacks 123456 noted 40 pages") != nullptr);
+		CHECK(std::strstr(line, "CertSettle 10s: mode 2 period 10 ms | fallbacks 123456 noted 40 pages") != nullptr);
 		CHECK(std::strstr(line, "sweeps 100 (25.0 us each) pages 50: dropped 0 (0 KiB) queued 12 copied 11") != nullptr);
 		CHECK(std::strstr(line, "written 3") != nullptr);
 		CHECK(std::strstr(line, "released 2 (8 KiB)") != nullptr);
@@ -407,6 +407,12 @@ int main() {
 		sc.period_ms = 250;
 		auto p250    = Model::Run(sc);
 		CHECK(p250.last_100 == 0 && p250.clean_from <= 100 + 2 * 16 + 3 && !p250.stale_read);
+		// Every flip (the default): two sweeps and the copy, a handful of frames.
+		sc.period_ms = 10;
+		auto p10     = Model::Run(sc);
+		CHECK(p10.last_100 == 0 && !p10.stale_read && !p10.overlap && !p10.copy_before_done);
+		CHECK(p10.clean_from <= 100 + 5);
+		CHECK(p10.copies == 3);
 		// Mutation: the lean-only behaviour (no publication in steady state) keeps the sticky mode.
 		sc.period_ms = 100;
 		sc.decide    = Model::NeverPublish;
@@ -431,6 +437,11 @@ int main() {
 		CHECK(!on.stale_read && !on.overlap && !on.copy_before_done);
 		const uint32_t binds = (sc.frames - 30 + 59) / 60;
 		CHECK(on.copies <= 3 * binds); // at most one copy per stuck page and binding
+		sc.period_ms     = 10; // every flip
+		const auto flip  = Model::Run(sc);
+		CHECK(static_cast<double>(flip.refused_frames_after_bind) / frames_after < 0.12);
+		CHECK(flip.refused_frames_after_bind < on.refused_frames_after_bind);
+		CHECK(!flip.stale_read && !flip.overlap && !flip.copy_before_done && flip.copies <= 3 * binds);
 	}
 	// ---- model: a live writer (W binds and writes page 1 every fourth frame): never copied, never dropped ----
 	// (Every 4th, not 2nd/3rd: those coincide with the 6-frame sweeps, whose writer is then still running.)

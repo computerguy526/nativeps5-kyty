@@ -20,12 +20,14 @@
 // sweep for the whole run, independent of the movie mode:
 //  - The commit notes the 4 KiB page of the first read a certunclean fallback refuses for buffer GPU-dirty bytes or a
 //    pending publication (RefusedPages, at most 64 distinct pages per sweep interval; a full set costs nothing).
-//  - Every KYTY_CERT_SETTLE_MS (default 100) of flips the resolver (CommandProcessor::ExecFlip, GPU thread) hands those
-//    pages to BufferCache::SettleRefusedPages (cache/settleBufferBytes.h): the GPU-dirty marks of a page the CPU owns
+//  - Every KYTY_CERT_SETTLE_MS (default 10, i.e. every flip; at least 10) of flips the resolver (CommandProcessor::
+//    ExecFlip, GPU thread) hands those pages to BufferCache::SettleRefusedPages (cache/settleBufferBytes.h): the GPU-dirty marks of a page the CPU owns
 //    go (1, 2), and with 2 a GPU-owned page that the previous sweep kept and no GPU write touched since, whose newest
 //    writer has completed and over which no publication, readback, address writer or GPU-modified image is pending,
 //    is queued for an eager readback at the next submission: the copy a neighbour fault's drain would make, without
 //    the drain's GPU wait. A page the GPU keeps writing is never copied (it is not quiet for a whole interval).
+//    A sweep costs a few microseconds; every flip it is, because the reaction time is two sweeps plus the copy: a
+//    100 ms period left 12-18 refused frames per binding (title scene: the shader rebinds ~3 times a second).
 //  - Every max(KYTY_CERT_SETTLE_MS, 1000) ms the same sweep releases the GPU ownership of superseded images
 //    (TextureCache::ReleaseSupersededGpuOwnership, 1 and 2).
 // With KYTY_CERT_SETTLE on, KYTY_MOVIE_LEAN's buffer settle and its refused-read publication stand down (they share
@@ -47,7 +49,7 @@ namespace Libs::Graphics::CertSettle {
 
 struct Config {
 	uint32_t mode      = 0;   // 0 off, 1 drop CPU-owned marks + release superseded images, 2 also publish stuck pages
-	uint32_t period_ms = 100; // buffer sweep period
+	uint32_t period_ms = 10;  // buffer sweep period (10: every flip)
 	[[nodiscard]] bool     On() const noexcept { return mode != 0 && period_ms != 0; }
 	[[nodiscard]] uint32_t ImagePeriodMs() const noexcept { return period_ms > 1000u ? period_ms : 1000u; }
 };
