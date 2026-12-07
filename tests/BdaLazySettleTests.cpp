@@ -89,6 +89,10 @@ struct World {
 	bool        lazy = false;
 	Mode        mode = Mode::Off;
 	bool        wide = false;
+	// nps5 ryfence (KYTY_BDA_FENCE=1): a dispatch whose certificate holds (every 3rd is refused)
+	// settles lazily on its fence = its pages plus a neighbour (a superset, as the V# extent is);
+	// fence_drop: the mutant fence loses one written page.
+	bool        fence = false, fence_drop = false;
 	ModelFaults faults;
 	Tracker     t;
 
@@ -192,6 +196,31 @@ struct World {
 			Settle(d);
 			return;
 		}
+		if (fence) {
+			if (id % 3 != 0) {
+				Pending pending;
+				pending.hash = p.hash;
+				for (const int i: d.cache) {
+					pending.cache.Add(CachePage(i));
+					const int n = (i + 1) % kCachePages;
+					if (unmapped_cache.count(n) == 0) pending.cache.Add(CachePage(n)); // over-marking
+				}
+				for (const auto& [pg, w]: d.store) {
+					pending.store.Add(PageOf(StoreDword(pg, w), kStorePageSize));
+					pending.store.Add(PageOf(StoreDword((pg + 1) % kStorePages, 0), kStorePageSize));
+				}
+				if (fence_drop && !d.cache.empty()) {
+					(void)pending.cache.Subtract(CachePage(d.cache.front()), kCachePageSize, kCachePageSize);
+				}
+				RecordPending(t, *this, std::move(pending));
+				max_pending = std::max(max_pending, static_cast<int>(t.PendingCount()));
+				return;
+			}
+			Wait(cur); // no certificate: the synchronous settle, after the older lazy ones
+			(void)Finish(t, *this, t.PendingCount(), Force::None);
+			Settle(d);
+			return;
+		}
 		Why why {};
 		if (Start(t, *this, mode, p.hash, why)) {
 			Record(t, *this, p.hash);
@@ -225,7 +254,8 @@ struct World {
 		return req;
 	}
 	void DoLabel(uint64_t n) {
-		const bool defer = lazy && !faults.no_label_hook && (t.LabelMustDefer() || !deferred.empty());
+		const bool defer = lazy && !faults.no_label_hook &&
+		                   ((fence ? t.LabelMustDeferAny() : t.LabelMustDefer()) || !deferred.empty());
 		if (defer) {
 			deferred.push_back({n, cur, Required()});
 			return;
@@ -305,7 +335,7 @@ struct ScheduleResult {
 };
 
 ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, bool with_unmaps, bool wide,
-                           bool late_programs) {
+                           bool late_programs, bool fence = false, bool fence_drop = false) {
 	Rng rng {seed * 2654435761ull + 17};
 	std::vector<ProgramDef> programs(3);
 	for (int k = 0; k < 3; k++) {
@@ -320,6 +350,8 @@ ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, 
 	lz.mode = mode;
 	lz.wide = wide;
 	lz.faults = faults;
+	lz.fence      = fence;
+	lz.fence_drop = fence_drop;
 	ScheduleResult r;
 	uint64_t id = 0, label = 0; // id: dispatches and remaps share one sequence (newer = larger)
 	for (int step = 0; step < 400; step++) {
@@ -384,7 +416,12 @@ ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, 
 		}
 	}
 	if (lz.guest != ref.guest) { r.equal = false; WHY("final guest differs\n"); }
-	if (!wide && lz.owned != ref.owned) { r.equal = false; WHY("final owned differs\n"); }
+	if (fence) {
+		// The fence over-marks: every page the reference owns is owned, never fewer.
+		for (const int i: ref.owned) {
+			if (lz.owned.count(i) == 0) { r.equal = false; WHY("fence: page %d not owned\n", i); }
+		}
+	} else if (!wide && lz.owned != ref.owned) { r.equal = false; WHY("final owned differs\n"); }
 	if (lz.written_labels.size() != ref.written_labels.size()) WHY("label counts %zu vs %zu\n", lz.written_labels.size(), ref.written_labels.size());
 	if (lz.crashes != 0) r.equal = false;
 	r.lazy_settles = static_cast<int>(lz.t.Window().lazy);
@@ -789,6 +826,48 @@ int main(int argc, char** argv) {
 		char tiny[16];
 		FormatLine(tiny, sizeof(tiny), Mode::On, c, 0, 10.0);
 		CHECK(std::strlen(tiny) == sizeof(tiny) - 1);
+	}
+	{
+		// nps5 ryfence (KYTY_BDA_FENCE=1): 2,000 seeded schedules with fence-driven lazy settles end in
+		// the reference's guest bytes and labels, own a superset of its pages, and see no late page.
+		int unequal = 0, lazy = 0, forced_flip = 0;
+		uint64_t late = 0;
+		for (uint64_t seed = 1; seed <= 2000; seed++) {
+			const auto r = RunSchedule(seed, Mode::On, {}, (seed % 2) == 0, false, false, true);
+			unequal += r.equal ? 0 : 1;
+			lazy += r.lazy_settles;
+			late += r.counters.late_cache_pages + r.counters.late_store_pages;
+			forced_flip += static_cast<int>(r.counters.forced_flip);
+		}
+		CHECK(unequal == 0);
+		CHECK(lazy > 20000);
+		CHECK(late == 0);
+		// F5 as built (finish at the flip; the flip gate needs the GPU-thread hop, see the doc).
+		CHECK(forced_flip > 0);
+		// Mutant: a fence that misses a written page is caught (late pages or a differing world).
+		int caught = 0;
+		for (uint64_t seed = 1; seed <= 200; seed++) {
+			const auto r = RunSchedule(seed, Mode::On, {}, false, false, false, true, true);
+			caught += (!r.equal || r.counters.late_cache_pages != 0) ? 1 : 0;
+		}
+		CHECK(caught > 100);
+		// Mutants of the label rule with the fence: without the label hook labels see older bytes.
+		ModelFaults f;
+		f.no_label_hook = true;
+		int label_caught = 0;
+		for (uint64_t seed = 1; seed <= 200; seed++) {
+			label_caught += RunSchedule(seed, Mode::On, f, false, false, false, true).equal ? 0 : 1;
+		}
+		CHECK(label_caught > 0);
+		// F4: a pending cache-only settle defers labels (R3's store-history test did not).
+		Tracker t;
+		Pending cache_only;
+		cache_only.hash = 0x77;
+		cache_only.cache.Add(CachePage(1));
+		cache_only.store_history = false;
+		t.Push(cache_only);
+		CHECK(t.LabelMustDeferAny());
+		CHECK(!t.LabelMustDefer()); // the old rule (mutant "defer only with store history") misses it
 	}
 	std::printf("bda_lazy_settle_tests: %d checks, %d failed\n", g_checks, g_failed);
 	int rc = g_failed == 0 ? 0 : 1;

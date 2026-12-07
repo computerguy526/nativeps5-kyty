@@ -433,6 +433,9 @@ public:
 
 	// R4 slots: the oldest must finish before another download slot is used.
 	[[nodiscard]] bool SlotsFull() const noexcept { return m_pending.size() >= kSlots; }
+	// nps5 ryfence F4 (KYTY_BDA_FENCE=1): a label recorded while any settle is pending is deferred
+	// (R3 tested store history only: a cache-only settle's late page was not covered).
+	[[nodiscard]] bool LabelMustDeferAny() const { return !m_pending.empty(); }
 	// R3: a label recorded now is deferred to the pending settles' ticks.
 	[[nodiscard]] bool LabelMustDefer() const {
 		for (const auto& pending: m_pending) {
@@ -603,6 +606,36 @@ void Record(Tracker& t, Ops& ops, uint64_t hash) {
 	pending.slot        = ops.RecordSlot();
 	pending.tick        = tick;
 	pending.recorded_ns = ops.NowNs();
+	t.Push(std::move(pending));
+}
+
+// nps5 ryfence (KYTY_BDA_FENCE=1, rysettle design E): a lazy settle whose prediction is given: the
+// certified fence of the dispatch (bdaFence.h), a guaranteed superset of what it writes, so no
+// learning, stability or store-tail rule applies. R1 ownership of `pending.cache`, R2 publication of
+// `pending.store`, then the download slot, as Record. `pending.hash` names the program.
+template <typename Ops>
+void RecordPending(Tracker& t, Ops& ops, Pending pending) {
+	(void)Finish(t, ops, 0, Force::None);
+	if (t.SlotsFull()) {
+		(void)Finish(t, ops, 1, Force::Slots); // R4: the oldest frees its download slot
+	}
+	pending.cache.ForEachRange(kCachePageSize,
+	                           [&](uint64_t begin, uint64_t end) { ops.TakeOwnership(begin, end, pending.hash); }); // R1
+	const auto tick = ops.CurrentTick();
+	if (!pending.store.Empty()) {
+		pending.token = ops.BeginPublication(pending.store, tick); // R2
+	}
+	pending.store_history = true; // F4: labels defer behind it (LabelMustDeferAny covers cache-only too)
+	pending.flip          = t.Flips();
+	pending.slot          = ops.RecordSlot();
+	pending.tick          = tick;
+	pending.recorded_ns   = ops.NowNs();
+	auto& w               = t.Window();
+	w.settles++;
+	w.eligible++;
+	w.lazy++;
+	w.predicted_cache_pages += pending.cache.Size();
+	w.predicted_store_pages += pending.store.Size();
 	t.Push(std::move(pending));
 }
 

@@ -747,6 +747,8 @@ private:
 		BdaFence::Fence          reader_fence;
 		uint64_t                 reader_since_ns = 0;
 		uint64_t                 settles = 0, valid = 0, misses = 0;
+		bool                     sticky  = false; // F7: a miss made the program synchronous for the run
+		bool                     image   = false; // the last certified fence overlapped a GPU-modified image
 		std::array<uint64_t, BdaFence::WhyCount> why {};
 		uint64_t                 fence_bytes = 0;
 	};
@@ -761,6 +763,21 @@ private:
 	void          BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, const FaultManager::BdaWrites& writes,
 	                            const BdaFence::Context* context);
 	void          PrintBdaFenceLine();
+	// KYTY_BDA_FENCE=1: the lazy settle on a certified fence (bdaLazySettle.h RecordPending), and its
+	// finish (F7 miss check, the next witness). The record-time context of each pending one.
+	void SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check, const BdaFence::Context* context);
+	void BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes);
+	struct BdaFencePendingContext {
+		uint64_t          hash = 0, tick = 0;
+		BdaFence::Context context;
+		BdaFence::Fence   fence;
+		bool              has_context = false;
+	};
+	std::deque<BdaFencePendingContext> m_bda_fence_pending;
+public:
+	// KYTY_BDA_FENCE=1: a lazy settle is pending (EOP interrupts then take the GPU-thread hop, F4).
+	[[nodiscard]] bool BdaFenceHasPending() const { return BdaFenceMode() == BdaFence::Mode::On && m_bda_lazy.HasPending(); }
+private:
 	std::unordered_map<uint64_t, BdaFenceProgram> m_bda_fence_programs;
 	BdaFence::Counters                            m_bda_fence_window;
 	std::chrono::steady_clock::time_point         m_bda_fence_print {};

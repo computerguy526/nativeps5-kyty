@@ -10361,6 +10361,14 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 	BdaFenceCheck fence_check;
 	if (fence_info != nullptr && !fence_info->empty() && BdaFenceMode() != BdaFence::Mode::Off) {
 		fence_check = BdaFenceBefore(shader_hash, *fence_info, fence_context);
+		// KYTY_BDA_FENCE=1: a certified dispatch settles lazily on its fence (no wait), unless a miss
+		// made the program synchronous (F7) or the fence overlaps a GPU-modified image (taking
+		// ownership there would drop image bytes the dispatch does not write).
+		if (BdaFenceMode() == BdaFence::Mode::On && fence_check.why == BdaFence::Why::Valid &&
+		    !fence_check.program->sticky && !fence_check.program->image && m_bda_lazy_mode == BdaLazySettle::Mode::Off) {
+			SettleBdaWritesFenceLazy(shader_hash, fence_check, fence_context);
+			return;
+		}
 	}
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
 	// nps5 lazyset P0: CpGaps "gpuwait.bda", Limiter SYNC "bda", GpuWaitSites "bda.settle".
@@ -10539,6 +10547,7 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 			image = image || m_texture_cache.IsRegionGpuModified(begin, end - begin);
 		}
 		w.fence_image += image ? 1u : 0u;
+		program.image = image;
 		w.fence_ranges += check.fence.ranges.size();
 		w.vsharps += program.last.vsharps.size();
 		program.valid++;
@@ -10747,6 +10756,7 @@ struct BufferCache::BdaLazyOps {
 	[[nodiscard]] uint32_t RecordSlot() { return cache.m_fault_manager.RecordBdaWrites(true); }
 	BdaLazySettle::Observed Parse(const BdaLazySettle::Pending& pending) {
 		writes = cache.m_fault_manager.ParseBdaWrites(pending.slot, true);
+		cache.BdaFenceFinishedLazy(pending, writes); // nps5 ryfence: F7 miss check, next witness
 		auto observed = ObservedOf(writes);
 		const auto late = BdaLazySettle::Tracker::CountLate(pending, observed);
 		if (late.Any() && FirstBdaWriteNote(pending.hash, 6)) {
@@ -10805,6 +10815,94 @@ struct BufferCache::BdaLazyOps {
 		return observed;
 	}
 };
+
+void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check,
+                                           const BdaFence::Context* context) {
+	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
+	if (m_bda_lazy_finishing) {
+		return; // unreachable: settles are not recorded inside a finish
+	}
+	BdaLazySettle::Pending pending;
+	pending.hash = shader_hash;
+	for (const auto& [begin, end]: check.fence.ranges) {
+		for (uint64_t page = BdaLazySettle::PageOf(begin, BdaLazySettle::kCachePageSize); page < end;
+		     page += BdaLazySettle::kCachePageSize) {
+			// Never take a page outside the GPU-mapped ranges (the r0b rule).
+			if (m_bda_mapped != nullptr && m_bda_mapped(page, BdaLazySettle::kCachePageSize)) {
+				pending.cache.Add(page);
+			}
+		}
+		pending.store.AddRange(begin, end, BdaLazySettle::kStorePageSize);
+	}
+	m_bda_lazy_finishing = true;
+	BdaLazyOps ops {*this, {}};
+	const auto tick = m_scheduler.CurrentTick();
+	BdaFencePendingContext record;
+	record.hash        = shader_hash;
+	record.tick        = tick;
+	record.fence       = check.fence;
+	record.has_context = context != nullptr;
+	if (context != nullptr) {
+		record.context = *context;
+	}
+	m_bda_fence_pending.push_back(std::move(record));
+	BdaLazySettle::RecordPending(m_bda_lazy, ops, std::move(pending));
+	m_bda_lazy_finishing = false;
+	m_bda_fence_window.lazy++;
+	PrintBdaLazyLine(false);
+	PrintBdaFenceLine();
+}
+
+void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes) {
+	const auto it = std::find_if(m_bda_fence_pending.begin(), m_bda_fence_pending.end(),
+	                             [&](const BdaFencePendingContext& r) { return r.hash == pending.hash && r.tick == pending.tick; });
+	if (it == m_bda_fence_pending.end()) {
+		return; // a lazyset (KYTY_BDA_LAZY_SETTLE) settle
+	}
+	auto  record  = std::move(*it);
+	m_bda_fence_pending.erase(it);
+	auto& program = m_bda_fence_programs[pending.hash];
+	auto& w       = m_bda_fence_window;
+	std::vector<uint64_t> stores;
+	stores.reserve(writes.stores.size());
+	for (const auto& store: writes.stores) {
+		stores.push_back(store.Address());
+	}
+	const auto miss = BdaFence::CheckWrites(record.fence, writes.pages, CACHING_PAGESIZE, stores,
+	                                        writes.overflow || writes.log_tail != 0);
+	if (miss.Any()) {
+		// F7: a bug, not a tolerated late page. The finish still takes the pages (FinishFront).
+		w.miss_settles++;
+		w.miss_cache_pages += miss.cache_pages;
+		w.miss_store_dwords += miss.store_dwords;
+		program.misses++;
+		if (!program.sticky) {
+			program.sticky = true;
+			w.sticky_new++;
+		}
+		if (m_bda_fence_miss_lines < 24) {
+			m_bda_fence_miss_lines++;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "BdaFence on: MISS CS 0x{:016x}: {} cache page(s), {} store dword(s) outside the fence, first 0x{:x}{}; "
+			    "the program settles synchronously from now on\n",
+			    pending.hash, miss.cache_pages, miss.store_dwords, miss.first,
+			    writes.overflow || writes.log_tail != 0 ? " (page list overflow or store tail lost)" : ""));
+		}
+	}
+	if (program.has_info && program.info.eligible) {
+		BdaFence::Context fallback;
+		fallback.incomplete = true;
+		program.last = BdaFence::BuildWitness(program.info, record.has_context ? record.context : fallback,
+		                                      writes.witness, writes.witness_logged,
+		                                      static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		w.witness_entries += writes.witness_logged;
+		w.witness_entries_max = std::max<uint64_t>(w.witness_entries_max, writes.witness_logged);
+		w.witness_words += program.last.words.size();
+	}
+	std::scoped_lock lock(m_bda_fence_mutex);
+	program.reader_fence    = record.fence;
+	program.reader_since_ns = LazyNowNsForFence();
+}
 
 BdaLazySettle::Pending BufferCache::PredictBdaLazy(uint64_t shader_hash) {
 	BdaLazyOps ops {*this, {}};
@@ -10888,6 +10986,14 @@ void BufferCache::ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pend
 }
 
 bool BufferCache::BdaLazyLabelMustDefer() {
+	// nps5 ryfence F4 (KYTY_BDA_FENCE=1): any pending settle defers the label.
+	if (BdaFenceMode() == BdaFence::Mode::On && m_bda_lazy_mode == BdaLazySettle::Mode::Off) {
+		if (m_bda_lazy.LabelMustDeferAny()) {
+			m_bda_lazy.Window().labels_deferred++;
+			return true;
+		}
+		return false;
+	}
 	if (m_bda_lazy_mode == BdaLazySettle::Mode::On) {
 		if (m_bda_lazy.LabelMustDefer()) {
 			m_bda_lazy.Window().labels_deferred++;

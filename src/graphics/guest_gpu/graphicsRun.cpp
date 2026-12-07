@@ -5373,7 +5373,10 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					const auto* v = std::getenv("KYTY_LABEL_ORDERED_INTERRUPTS");
 					return LabelCompletionMode() && (v == nullptr || std::strcmp(v, "0") != 0);
 				}();
-				if (ordered_interrupts) {
+				// nps5 ryfence F4 (KYTY_BDA_FENCE=1): while a lazy BDA settle is pending the interrupt
+				// takes the same GPU-thread hop, after the completed settles applied their stores.
+				const bool bda_fence = m_renderer.GetBufferCache().BdaFenceHasPending();
+				if (ordered_interrupts || bda_fence) {
 					auto*     renderer = &m_renderer;
 					auto&     gpu      = m_renderer.GetGpu();
 					const int event_id = m_interrupt_event_id;
@@ -5381,6 +5384,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					GetScheduler().DeferPriorityOperation(
 					    [renderer, &gpu, event_id, ctx] {
 						    if (!gpu.TrySendCommand([renderer, event_id, ctx] {
+							        (void)renderer->GetBufferCache().FinishBdaLazyCompleted();
 							        renderer->TriggerInterrupt(event_id, ctx);
 						        })) {
 							    renderer->TriggerInterrupt(event_id, ctx);
