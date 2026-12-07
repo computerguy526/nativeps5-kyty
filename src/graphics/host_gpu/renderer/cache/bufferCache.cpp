@@ -10470,7 +10470,7 @@ const BdaFence::Info* BufferCache::BdaFenceInfoOf(uint64_t shader_hash, const st
 	auto& program = m_bda_fence_programs[shader_hash];
 	if (!program.decoded) {
 		program.decoded  = true;
-		program.has_info = BdaFence::Decode(words, program.info);
+		program.has_info = ShaderRecompiler::IR::BdaFence::Decode(words, program.info);
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "BdaFence: CS 0x{:016x} {} (why {}, {} V# sources, {} witness sites, user data mask 0x{:x}, {} SRT "
 		    "words{}{})\n",
