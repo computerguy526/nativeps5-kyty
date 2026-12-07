@@ -34,6 +34,24 @@
 // readback and its drain stay) and compare it with the GPU's per slice at completion (the
 // KYTY_DCC_GPU_WIDE_VERIFY mechanics); mismatches are counted and logged, never fatal.
 //
+// Memo (ryS3b). The CPU fallback consumes a cleared key into guest memory, so the metadata is
+// CPU-owned afterwards: every later lookup of the target decides from guest bytes at once and
+// leaves a repeat-lookup certificate (KYTY_CP_COMMIT=dccguest), and the next readback comes only
+// after the keys' writer runs again (once per frame). The native inspection consumes on the GPU,
+// so the metadata stays GPU-owned; without a memo every draw that binds the target inspects again
+// (about 2,000 inspections per frame instead of 5-7 readbacks, GPU saturated). So, for an
+// inspection the exact rule accepted:
+//   - its slices are watched (BufferCache::WatchMetadata, byte-exact: any buffer write, CPU-dirty
+//     upload or CPU invalidation over them ends the watch) and the next decision on watched,
+//     unwritten slices reuses it (the retained inspection: consumed keys or a "no clear" that
+//     the same bytes give again) with no GPU work: ReuseByWatch / WatchInspection;
+//   - that reuse is a provable no-op, so it leaves a repeat-lookup certificate (MetadataNoop
+//     alias_cert): later lookups of the same description skip the decision while the slices stay
+//     watched-unwritten, no image owns any metadata byte and the image page versions hold.
+// So a range is inspected at most once after each write, as the fallback reads it back at most
+// once; inspections happen only where the old path read back (GPU-written metadata without a
+// memo), i.e. where it waited.
+//
 // One line every 10 s while the switch is set (any value, also 0 at startup, so a live run's
 // off phases report too): "DccAliasExact 10s: ...". Off (unset) = the previous code path.
 
@@ -108,6 +126,20 @@ template <typename Decodable>
 	return true;
 }
 
+// Whether the reuse check may take a retained inspection through the metadata watch, and whether
+// an inspection's slices are watched afterwards (KYTY_DCC_GPU_WIDE does both for its own reasons).
+[[nodiscard]] constexpr bool ReuseByWatch(uint32_t dcc_gpu_wide, Mode mode) noexcept {
+	return dcc_gpu_wide != 0 || mode != Mode::Off;
+}
+[[nodiscard]] constexpr bool WatchInspection(uint32_t dcc_gpu_wide, bool exact_accepted) noexcept {
+	return dcc_gpu_wide != 0 || exact_accepted;
+}
+// The repeat-lookup certificate after a decision: only a reuse the exact rule accepted (a provable
+// no-op), never for a video-out binding (its keys are kept: a clear they select clears again).
+[[nodiscard]] constexpr bool CertifyReuse(bool reused, bool exact_accepted, bool keep_keys) noexcept {
+	return reused && exact_accepted && !keep_keys;
+}
+
 // Per-interval counters (GPU thread only; the verify counters are atomics elsewhere).
 struct Counters {
 	uint64_t decisions      = 0; // aliased metadata seen by the rule
@@ -120,6 +152,15 @@ struct Counters {
 	// CPU fallback readbacks of colour metadata (DCC and CMASK) and their wall time, ns.
 	uint64_t fallback_readbacks  = 0;
 	uint64_t fallback_readback_ns = 0;
+	// Memo (exact-accepted only): native inspections recorded, retained inspections reused
+	// through the watch, certificates issued, repeat lookups the certificate skipped, and GPU
+	// waits the command processor blocked in while recording an inspection (count, ns).
+	uint64_t inspections        = 0;
+	uint64_t reuses             = 0;
+	uint64_t certificates       = 0;
+	uint64_t repeat_skips       = 0;
+	uint64_t inspection_waits   = 0;
+	uint64_t inspection_wait_ns = 0;
 
 	void Note(Verdict verdict) noexcept {
 		decisions++;
@@ -141,22 +182,29 @@ struct Counters {
 }
 
 // "DccAliasExact 10s: mode M | frames F | aliased decisions D/f: accepted A/f, refused target T/f
-// owner O/f (gpu-modified non-owners G/f) | CPU fallback readbacks R/f W ms/f | verify checks C
-// mismatches X (run totals)"
+// owner O/f (gpu-modified non-owners G/f) | inspections I/f, memo: reuses U/f certificates C/f
+// repeat skips S/f | waits in inspections W/f X ms/f | CPU fallback readbacks R/f Y ms/f | verify
+// checks C mismatches X (run totals)"
 [[nodiscard]] inline std::string FormatLine(Mode mode, double seconds, uint64_t frames,
                                             const Counters& c, uint64_t verify_checks,
                                             uint64_t verify_mismatches) {
 	const double f = frames != 0 ? static_cast<double>(frames) : 1.0;
-	char         text[512];
+	char         text[768];
 	std::snprintf(text, sizeof(text),
 	              "DccAliasExact %.0fs: mode %s | frames %llu | aliased decisions %.2f/f: accepted "
 	              "%.2f/f, refused target %.2f/f owner %.2f/f (gpu-modified non-owners %.2f/f) | "
-	              "CPU fallback readbacks %.2f/f %.3f ms/f | verify checks %llu mismatches %llu\n",
+	              "inspections %.2f/f, memo: reuses %.2f/f certificates %.2f/f repeat skips %.2f/f | "
+	              "waits in inspections %.2f/f %.3f ms/f | CPU fallback readbacks %.2f/f %.3f ms/f | "
+	              "verify checks %llu mismatches %llu\n",
 	              seconds, ModeName(mode), static_cast<unsigned long long>(frames),
 	              static_cast<double>(c.decisions) / f, static_cast<double>(c.accepted) / f,
 	              static_cast<double>(c.refused_target) / f,
 	              static_cast<double>(c.refused_owner) / f,
 	              static_cast<double>(c.gpu_modified_non_owners) / f,
+	              static_cast<double>(c.inspections) / f, static_cast<double>(c.reuses) / f,
+	              static_cast<double>(c.certificates) / f, static_cast<double>(c.repeat_skips) / f,
+	              static_cast<double>(c.inspection_waits) / f,
+	              static_cast<double>(c.inspection_wait_ns) * 1e-6 / f,
 	              static_cast<double>(c.fallback_readbacks) / f,
 	              static_cast<double>(c.fallback_readback_ns) * 1e-6 / f,
 	              static_cast<unsigned long long>(verify_checks),
