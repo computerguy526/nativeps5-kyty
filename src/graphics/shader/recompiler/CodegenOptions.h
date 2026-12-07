@@ -1077,8 +1077,12 @@ struct CodegenOptions {
 	// with the Phis on that edge (structurization gives a register an early "all lanes killed"
 	// exit skips Phi [0, bypass], [S#, body]; the bypass leaves no lane active, so the sample's
 	// block is never entered from it); the remaining values must be equivalent (re-loads of the
-	// same S#). Otherwise the program stays skipped ("computes a descriptor at runtime that has no
-	// BDA path"), as without the switch: only programs skipped for such a sampler change.
+	// same S#). A loop whose body re-loads the S# (a stale value in the register before it) drops
+	// its entry value when the first header visit provably cannot exit: in non-pixel programs a
+	// dominating EXECZ skip before the loop decides AnyLane of the entry's active lanes, and the
+	// count test keeps them (count 0 < bound, x | !x). Otherwise the program stays skipped
+	// ("computes a descriptor at runtime that has no BDA path"), as without the switch: only
+	// programs skipped for such a sampler change.
 	bool sampler_phi = false;
 	// KYTY_PS_FLUSH / KYTY_CS_FLUSH / KYTY_VS_FLUSH=off (default exact; strxno/KytyPS5-GT7
 	// 220abc01c, 39a4bc75b): on a device without DenormFlushToZero for f32 (the RTX 3090 and 4090

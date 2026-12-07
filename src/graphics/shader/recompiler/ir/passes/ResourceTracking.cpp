@@ -672,10 +672,10 @@ private:
 	// KYTY_SAMPLER_PHI (CodegenOptions::sampler_phi): the one value an S# dword that is a Phi the
 	// host cannot evaluate has wherever `use` runs, else the dword unchanged. The Phi's incoming
 	// edges that cannot reach `use` (SamplerPhiEdgeExcluded) are dropped, nested Phis are expanded
-	// the same way (towards their own incoming block), and every remaining value must be
-	// EquivalentValue and a value the host evaluates. A value that genuinely differs on a path that
-	// can reach the sample (another S#, a guest zero) is never chosen: the dword stays a Phi and the
-	// program stays unresolved, as without the switch.
+	// the same way (towards their own incoming block and its edge into the outer Phi), and every
+	// remaining value must be EquivalentValue and a value the host evaluates. A value that can reach
+	// the sample and differs (another S#, a guest zero) is never chosen: the dword stays a Phi and
+	// the program stays unresolved, as without the switch.
 	Value ResolveSamplerPhi(Value value, const Block* use) {
 		value           = value.Resolve();
 		const auto* phi = value.TryInstruction();
@@ -688,7 +688,7 @@ private:
 		uint32_t                                          budget   = SamplerPhiBudget;
 		uint32_t                                          excluded = 0;
 		const bool collected =
-		    CollectSamplerPhiLeaves(*phi, use, leaves, visited, budget, excluded);
+		    CollectSamplerPhiLeaves(*phi, use, nullptr, leaves, visited, budget, excluded);
 		bool same = collected && !leaves.empty();
 		for (size_t i = 1; same && i < leaves.size(); i++) {
 			same = EquivalentValue(m_program, leaves.front(), leaves[i]);
@@ -718,11 +718,13 @@ private:
 		return enabled;
 	}
 
-	// The values `phi` can carry into `target` (a block phi's block dominates): its incoming values
-	// except on edges SamplerPhiEdgeExcluded rules out, nested Phis expanded towards their incoming
-	// block. A self reference (unchanged around a loop) and a (Phi, target) pair met again add
-	// nothing. False: the budget ran out or the Phi is malformed (the caller keeps the Phi).
-	bool CollectSamplerPhiLeaves(const Inst& phi, const Block* target, std::vector<Value>& leaves,
+	// The values `phi` can carry to the end of `target` (a block phi's block dominates) and, when
+	// `then` is set, over the edge target -> then: its incoming values except on edges
+	// SamplerPhiEdgeExcluded rules out, nested Phis expanded towards their incoming block. A self
+	// reference (unchanged around a loop) and a (Phi, target) pair met again add nothing. False:
+	// the budget ran out or the Phi is malformed (the caller keeps the Phi).
+	bool CollectSamplerPhiLeaves(const Inst& phi, const Block* target, const Block* then,
+	                             std::vector<Value>&                                leaves,
 	                             std::vector<std::pair<const Inst*, const Block*>>& visited,
 	                             uint32_t& budget, uint32_t& excluded) {
 		if (std::ranges::find(visited, std::pair {&phi, target}) != visited.end()) return true;
@@ -736,12 +738,13 @@ private:
 			const auto* inst     = argument.TryInstruction();
 			if (inst == &phi) continue;
 			if (from == nullptr) return false;
-			if (SamplerPhiEdgeExcluded(phi.Parent(), from, target)) {
+			if (SamplerPhiEdgeExcluded(phi.Parent(), from, target, then)) {
 				excluded++;
 				continue;
 			}
 			if (inst != nullptr && inst->GetOpcode() == ValueOpcode::Phi) {
-				if (!CollectSamplerPhiLeaves(*inst, from, leaves, visited, budget, excluded))
+				if (!CollectSamplerPhiLeaves(*inst, from, phi.Parent(), leaves, visited, budget,
+				                             excluded))
 					return false;
 				continue;
 			}
@@ -750,12 +753,40 @@ private:
 		return true;
 	}
 
-	// No path enters `merge` from `from` and reaches `target` without entering merge again. Every
-	// such path runs, after its last visit of merge, each block X on the dominator chain from target
-	// up to merge; when X's only predecessor ends in a conditional branch, it ran that branch, with
-	// merge's Phis holding the values of the edge from `from`. An edge is excluded when one such
-	// branch then provably goes the other way (EvaluateOnEdge; anything not proven is unknown).
-	bool SamplerPhiEdgeExcluded(const Block* merge, const Block* from, const Block* target) const {
+	// What EvaluateOnEdge knows of a value: a constant, or (U1 only) an atom: the value of an
+	// instruction, or AnyLane of it, possibly negated (the same atom twice is the same value at
+	// one point of the program).
+	struct EdgeValue {
+		enum class Kind : uint8_t { Unknown, Known, Atom, AnyLaneOf };
+		Kind        kind    = Kind::Unknown;
+		uint32_t    value   = 0;
+		const Inst* atom    = nullptr;
+		bool        negated = false;
+
+		static EdgeValue Of(uint32_t v) { return {Kind::Known, v, nullptr, false}; }
+		[[nodiscard]] bool IsKnown() const { return kind == Kind::Known; }
+		[[nodiscard]] bool IsAtom() const { return kind == Kind::Atom || kind == Kind::AnyLaneOf; }
+		[[nodiscard]] bool SameAtom(const EdgeValue& other) const {
+			return IsAtom() && other.kind == kind && other.atom == atom;
+		}
+	};
+
+	struct EdgeContext {
+		const Block* merge = nullptr; // its Phis take their value on the edge from `from`
+		const Block* from  = nullptr;
+		// Atoms (of instructions in blocks merge does not dominate) a dominating branch decided.
+		std::vector<std::pair<EdgeValue, bool>>        facts;
+		std::unordered_map<const Inst*, EdgeValue>     memo;
+	};
+
+	// No path enters `merge` from `from`, reaches `target` without entering merge again and then
+	// (when `then` is set) takes the edge target -> then. Every such path runs, after its last
+	// visit of merge, each block X on the dominator chain from target up to merge; when X's only
+	// predecessor ends in a conditional branch, it ran that branch, with merge's Phis holding
+	// their values of the edge from `from`; and it ran target's own branch towards `then`. The
+	// edge is excluded when one such branch then provably goes the other way (EvaluateOnEdge).
+	bool SamplerPhiEdgeExcluded(const Block* merge, const Block* from, const Block* target,
+	                            const Block* then) const {
 		const auto& dominators = BlockDominators();
 		const auto  merge_at   = m_block_index.find(merge);
 		const auto  target_at  = m_block_index.find(target);
@@ -763,184 +794,293 @@ private:
 		    target_at == m_block_index.end()) {
 			return false;
 		}
-		std::vector<uint32_t> chain;
+		std::vector<std::pair<const Block*, const Block*>> branches; // (branch block, side)
+		if (then != nullptr) branches.emplace_back(target, then);
 		for (uint32_t node = target_at->second; node != merge_at->second;) {
 			if (node >= dominators.size() || dominators[node] == UINT32_MAX ||
 			    dominators[node] == node) {
 				return false; // unreachable, or the root without passing merge
 			}
-			chain.push_back(node);
+			const auto* block = m_program.blocks[node];
+			if (block->ImmPredecessors().size() == 1u) {
+				branches.emplace_back(block->ImmPredecessors()[0], block);
+			}
 			node = dominators[node];
 		}
-		for (const auto node: chain) {
-			const auto* block = m_program.blocks[node];
-			if (block->ImmPredecessors().size() != 1u) continue;
+		EdgeContext context {.merge = merge, .from = from};
+		bool        facts_built = false;
+		for (const auto& [branch, side]: branches) {
 			Value condition;
 			bool  positive = false;
-			if (!ConditionalEdge(block->ImmPredecessors()[0], block, condition, positive)) continue;
-			std::unordered_map<const Inst*, std::optional<uint32_t>> memo;
-			const auto taken = EvaluateOnEdge(condition, merge, from, memo, 0u);
-			if (taken.has_value() && (*taken != 0u) != positive) return true;
+			if (!ConditionalEdge(branch, side, condition, positive)) continue;
+			if (!facts_built) {
+				facts_built = true;
+				CollectEdgeFacts(context);
+			}
+			const auto taken = EvaluateOnEdge(condition, context, 0u);
+			if (taken.IsKnown() && (taken.value != 0u) != positive) return true;
 		}
 		return false;
 	}
 
-	// value as a constant when merge was last entered from `from`, if that is provable: merge's Phis
-	// take their immediate incoming value on that edge (an instruction there was computed before
-	// merge was entered: unknown), other Phis and non-pure instructions are unknown, and the pure
-	// integer and logic operations fold only when the result does not depend on an unknown.
-	std::optional<uint32_t> EvaluateOnEdge(
-	    Value value, const Block* merge, const Block* from,
-	    std::unordered_map<const Inst*, std::optional<uint32_t>>& memo, uint32_t depth) const {
-		value = value.Resolve();
+	// Facts for EvaluateOnEdge: on every path into `from`, the conditional branches whose side
+	// dominates `from` (a single-predecessor block on its dominator chain) went that way at their
+	// last run before the edge. An atom whose instruction's block merge does not dominate is not
+	// computed again between that branch and the edge, nor between the edge and a branch merge
+	// dominates (it would have to pass merge again), so the fact still holds there. Not in pixel
+	// programs: a discarded lane could change what AnyLane sees later.
+	void CollectEdgeFacts(EdgeContext& context) const {
+		if (m_program.stage == ShaderType::Pixel) return;
+		const auto& dominators = BlockDominators();
+		const auto  from_at    = m_block_index.find(context.from);
+		if (from_at == m_block_index.end()) return;
+		EdgeContext plain; // no Phi binding: these conditions ran before merge was entered
+		uint32_t    steps = 0;
+		for (uint32_t node = from_at->second;
+		     node < dominators.size() && dominators[node] != UINT32_MAX && dominators[node] != node &&
+		     steps < 64u;
+		     node = dominators[node], steps++) {
+			const auto* block = m_program.blocks[node];
+			if (block->ImmPredecessors().size() != 1u) continue;
+			const auto* branch = block->ImmPredecessors()[0];
+			Value       condition;
+			bool        positive = false;
+			if (!ConditionalEdge(branch, block, condition, positive)) continue;
+			const auto value = EvaluateOnEdge(condition, plain, 0u);
+			if (value.IsAtom() && !BlockDominatedBy(value.atom->Parent(), context.merge)) {
+				context.facts.emplace_back(value, positive);
+			}
+		}
+	}
+
+	EdgeValue EdgeAtom(const Inst& inst, const EdgeContext& context,
+	                   EdgeValue::Kind kind = EdgeValue::Kind::Atom) const {
+		EdgeValue atom {kind, 0u, &inst, false};
+		for (const auto& [fact, holds]: context.facts) {
+			if (fact.SameAtom(atom)) return EdgeValue::Of(holds != fact.negated ? 1u : 0u);
+		}
+		return atom;
+	}
+
+	// value when merge was last entered from `from`, as far as provable: merge's Phis take their
+	// incoming value on that edge (an immediate, or an instruction of a block merge does not
+	// dominate: it is not computed again before a branch merge dominates), facts decide their
+	// atoms, and the pure integer and logic operations fold when the result does not depend on an
+	// unknown (x | !x, x & !x included). Everything else is unknown (a U1 instruction is an atom:
+	// at one point of the program an SSA value has one value).
+	EdgeValue EvaluateOnEdge(Value value, EdgeContext& context, uint32_t depth) const {
+		using Kind = EdgeValue::Kind;
+		value      = value.Resolve();
 		if (value.IsImmediate()) {
-			if (value.GetType() == Type::U1) return value.U1() ? 1u : 0u;
-			if (value.GetType() == Type::U32) return value.U32();
-			return std::nullopt;
+			if (value.GetType() == Type::U1) return EdgeValue::Of(value.U1() ? 1u : 0u);
+			if (value.GetType() == Type::U32) return EdgeValue::Of(value.U32());
+			return {};
 		}
 		const auto* inst = value.TryInstruction();
-		if (inst == nullptr || depth > 64u) return std::nullopt;
-		if (const auto found = memo.find(inst); found != memo.end()) return found->second;
-		memo.emplace(inst, std::nullopt); // a cycle reads as unknown
+		if (inst == nullptr || depth > 64u) return {};
+		if (const auto found = context.memo.find(inst); found != context.memo.end())
+			return found->second;
+		const bool flag = inst->GetType() == Type::U1;
+		// A cycle reads as the instruction's own (unknown) value.
+		context.memo.emplace(inst, flag ? EdgeAtom(*inst, context) : EdgeValue {});
 		const auto arg = [&](size_t index) {
-			return index < inst->NumArgs()
-			           ? EvaluateOnEdge(inst->Arg(index), merge, from, memo, depth + 1u)
-			           : std::nullopt;
+			return index < inst->NumArgs() ? EvaluateOnEdge(inst->Arg(index), context, depth + 1u)
+			                               : EdgeValue {};
 		};
-		const auto both = [&](auto&& fold) -> std::optional<uint32_t> {
+		const auto fold = [&](auto&& op) -> EdgeValue {
 			const auto a = arg(0);
 			const auto b = arg(1);
-			if (!a || !b) return std::nullopt;
-			return fold(*a, *b);
+			if (!a.IsKnown() || !b.IsKnown()) return {};
+			return EdgeValue::Of(op(a.value, b.value));
 		};
-		std::optional<uint32_t> result;
+		const auto opaque = [&] { return flag ? EdgeAtom(*inst, context) : EdgeValue {}; };
+		const auto negate = [](EdgeValue v) {
+			if (v.IsKnown()) return EdgeValue::Of(v.value != 0u ? 0u : 1u);
+			if (v.IsAtom()) v.negated = !v.negated;
+			return v;
+		};
+		EdgeValue result;
 		switch (inst->GetOpcode()) {
 			case ValueOpcode::Phi: {
-				if (inst->Parent() != merge || inst->NumArgs() != inst->NumPhiBlocks()) break;
-				bool consistent = true;
-				for (size_t index = 0; index < inst->NumArgs() && consistent; index++) {
-					if (inst->PhiBlock(index) != from) continue;
-					const auto incoming = inst->Arg(index).Resolve();
-					std::optional<uint32_t> known;
-					if (incoming.IsImmediate() && incoming.GetType() == Type::U1) {
-						known = incoming.U1() ? 1u : 0u;
-					} else if (incoming.IsImmediate() && incoming.GetType() == Type::U32) {
-						known = incoming.U32();
-					}
-					consistent = known.has_value() && (!result.has_value() || *result == *known);
-					result     = known;
+				result = opaque();
+				if (context.merge == nullptr || inst->Parent() != context.merge ||
+				    inst->NumArgs() != inst->NumPhiBlocks()) {
+					break;
 				}
-				if (!consistent) result.reset();
+				std::optional<Value> incoming;
+				for (size_t index = 0; index < inst->NumArgs(); index++) {
+					if (inst->PhiBlock(index) != context.from) continue;
+					const auto candidate = inst->Arg(index).Resolve();
+					if (incoming.has_value() && !(incoming->Resolve() == candidate)) {
+						incoming.reset();
+						break;
+					}
+					incoming = candidate;
+				}
+				if (!incoming.has_value()) break;
+				const auto* defined = incoming->TryInstruction();
+				if (incoming->IsImmediate() ||
+				    (defined != nullptr && !BlockDominatedBy(defined->Parent(), context.merge))) {
+					result = EvaluateOnEdge(*incoming, context, depth + 1u);
+				}
 				break;
 			}
-			case ValueOpcode::LogicalNot:
-				if (const auto a = arg(0)) result = *a != 0u ? 0u : 1u;
-				break;
-			case ValueOpcode::LogicalAnd: {
-				const auto a = arg(0);
-				const auto b = arg(1);
-				if ((a && *a == 0u) || (b && *b == 0u)) result = 0u;
-				else if (a && b) result = 1u;
-				break;
-			}
+			case ValueOpcode::LogicalNot: result = negate(arg(0)); break;
+			case ValueOpcode::LogicalAnd:
 			case ValueOpcode::LogicalOr: {
-				const auto a = arg(0);
-				const auto b = arg(1);
-				if ((a && *a != 0u) || (b && *b != 0u)) result = 1u;
-				else if (a && b) result = 0u;
+				const bool and_op = inst->GetOpcode() == ValueOpcode::LogicalAnd;
+				const auto a      = arg(0);
+				const auto b      = arg(1);
+				// The absorbing constant (0 for and, 1 for or) and the identity (1 for and).
+				const uint32_t absorbing = and_op ? 0u : 1u;
+				if ((a.IsKnown() && (a.value != 0u ? 1u : 0u) == absorbing) ||
+				    (b.IsKnown() && (b.value != 0u ? 1u : 0u) == absorbing)) {
+					result = EdgeValue::Of(absorbing);
+				} else if (a.IsKnown()) {
+					result = b.kind == Kind::Unknown ? opaque() : b;
+				} else if (b.IsKnown()) {
+					result = a.kind == Kind::Unknown ? opaque() : a;
+				} else if (a.SameAtom(b)) {
+					result = a.negated == b.negated ? a : EdgeValue::Of(absorbing);
+				} else {
+					result = opaque();
+				}
 				break;
 			}
-			case ValueOpcode::LogicalXor:
-				result = both([](uint32_t a, uint32_t b) { return (a != 0u) != (b != 0u) ? 1u : 0u; });
+			case ValueOpcode::LogicalXor: {
+				const auto a = arg(0);
+				const auto b = arg(1);
+				if (a.IsKnown() && b.IsKnown()) {
+					result = EdgeValue::Of((a.value != 0u) != (b.value != 0u) ? 1u : 0u);
+				} else if (a.SameAtom(b)) {
+					result = EdgeValue::Of(a.negated != b.negated ? 1u : 0u);
+				} else {
+					result = opaque();
+				}
 				break;
+			}
 			case ValueOpcode::SelectU1:
 			case ValueOpcode::SelectU32: {
 				const auto condition = arg(0);
 				const auto yes       = arg(1);
 				const auto no        = arg(2);
-				if (condition) result = *condition != 0u ? yes : no;
-				else if (yes && no && *yes == *no) result = yes;
+				if (condition.IsKnown()) {
+					result = condition.value != 0u ? yes : no;
+				} else if ((yes.IsKnown() && no.IsKnown() && yes.value == no.value) ||
+				           (yes.SameAtom(no) && yes.negated == no.negated)) {
+					result = yes;
+				} else {
+					result = opaque();
+				}
+				if (result.kind == Kind::Unknown) result = opaque();
 				break;
 			}
 			// A constant predicate: the invocation asking is active, so some lane holds it.
-			case ValueOpcode::AnyLane: result = arg(0); break;
+			case ValueOpcode::AnyLane: {
+				const auto a = arg(0);
+				if (a.IsKnown()) {
+					result = a;
+				} else if (a.kind == Kind::Atom && !a.negated) {
+					result = EdgeAtom(*a.atom, context, Kind::AnyLaneOf);
+				} else {
+					result = opaque();
+				}
+				break;
+			}
 			case ValueOpcode::BitwiseAnd32: {
 				const auto a = arg(0);
 				const auto b = arg(1);
-				if ((a && *a == 0u) || (b && *b == 0u)) result = 0u;
-				else if (a && b) result = *a & *b;
+				if ((a.IsKnown() && a.value == 0u) || (b.IsKnown() && b.value == 0u))
+					result = EdgeValue::Of(0u);
+				else if (a.IsKnown() && b.IsKnown())
+					result = EdgeValue::Of(a.value & b.value);
 				break;
 			}
 			case ValueOpcode::BitwiseOr32: {
 				const auto a = arg(0);
 				const auto b = arg(1);
-				if ((a && *a == UINT32_MAX) || (b && *b == UINT32_MAX)) result = UINT32_MAX;
-				else if (a && b) result = *a | *b;
+				if ((a.IsKnown() && a.value == UINT32_MAX) || (b.IsKnown() && b.value == UINT32_MAX))
+					result = EdgeValue::Of(UINT32_MAX);
+				else if (a.IsKnown() && b.IsKnown())
+					result = EdgeValue::Of(a.value | b.value);
 				break;
 			}
-			case ValueOpcode::BitwiseXor32:
-				result = both([](uint32_t a, uint32_t b) { return a ^ b; });
+			case ValueOpcode::BitwiseXor32: result = fold([](uint32_t a, uint32_t b) { return a ^ b; }); break;
+			case ValueOpcode::BitwiseNot32: {
+				const auto a = arg(0);
+				if (a.IsKnown()) result = EdgeValue::Of(~a.value);
 				break;
-			case ValueOpcode::BitwiseNot32:
-				if (const auto a = arg(0)) result = ~*a;
-				break;
+			}
 			case ValueOpcode::ShiftLeftLogical32:
 			case ValueOpcode::ShiftRightLogical32: {
-				const auto a = arg(0);
-				const auto b = arg(1);
+				const auto a    = arg(0);
+				const auto b    = arg(1);
 				const bool left = inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32;
-				if (a && *a == 0u) result = 0u;
-				else if (a && b && *b < 32u) result = left ? *a << *b : *a >> *b;
+				if (a.IsKnown() && a.value == 0u)
+					result = EdgeValue::Of(0u);
+				else if (a.IsKnown() && b.IsKnown() && b.value < 32u)
+					result = EdgeValue::Of(left ? a.value << b.value : a.value >> b.value);
 				break;
 			}
-			case ValueOpcode::IAdd32:
-				result = both([](uint32_t a, uint32_t b) { return a + b; });
-				break;
-			case ValueOpcode::ISub32:
-				result = both([](uint32_t a, uint32_t b) { return a - b; });
-				break;
+			case ValueOpcode::IAdd32: result = fold([](uint32_t a, uint32_t b) { return a + b; }); break;
+			case ValueOpcode::ISub32: result = fold([](uint32_t a, uint32_t b) { return a - b; }); break;
 			case ValueOpcode::IEqual32:
-				result = both([](uint32_t a, uint32_t b) { return a == b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a == b ? 1u : 0u; });
 				break;
 			case ValueOpcode::INotEqual32:
-				result = both([](uint32_t a, uint32_t b) { return a != b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a != b ? 1u : 0u; });
 				break;
 			case ValueOpcode::ULessThan32:
-				result = both([](uint32_t a, uint32_t b) { return a < b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a < b ? 1u : 0u; });
 				break;
 			case ValueOpcode::ULessThanEqual32:
-				result = both([](uint32_t a, uint32_t b) { return a <= b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a <= b ? 1u : 0u; });
 				break;
 			case ValueOpcode::UGreaterThan32:
-				result = both([](uint32_t a, uint32_t b) { return a > b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a > b ? 1u : 0u; });
 				break;
 			case ValueOpcode::UGreaterThanEqual32:
-				result = both([](uint32_t a, uint32_t b) { return a >= b ? 1u : 0u; });
+				result = fold([](uint32_t a, uint32_t b) { return a >= b ? 1u : 0u; });
 				break;
 			case ValueOpcode::SLessThan32:
-				result = both([](uint32_t a, uint32_t b) {
+				result = fold([](uint32_t a, uint32_t b) {
 					return static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u;
 				});
 				break;
 			case ValueOpcode::SLessThanEqual32:
-				result = both([](uint32_t a, uint32_t b) {
+				result = fold([](uint32_t a, uint32_t b) {
 					return static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? 1u : 0u;
 				});
 				break;
 			case ValueOpcode::SGreaterThan32:
-				result = both([](uint32_t a, uint32_t b) {
+				result = fold([](uint32_t a, uint32_t b) {
 					return static_cast<int32_t>(a) > static_cast<int32_t>(b) ? 1u : 0u;
 				});
 				break;
 			case ValueOpcode::SGreaterThanEqual32:
-				result = both([](uint32_t a, uint32_t b) {
+				result = fold([](uint32_t a, uint32_t b) {
 					return static_cast<int32_t>(a) >= static_cast<int32_t>(b) ? 1u : 0u;
 				});
 				break;
 			default: break;
 		}
-		memo[inst] = result;
+		if (result.kind == Kind::Unknown) result = opaque();
+		context.memo[inst] = result;
 		return result;
+	}
+
+	// block is dominated by `dominator` (also when block is not reachable: callers then make no
+	// use of it).
+	bool BlockDominatedBy(const Block* block, const Block* dominator) const {
+		const auto& dominators = BlockDominators();
+		const auto  block_at   = m_block_index.find(block);
+		const auto  target_at  = m_block_index.find(dominator);
+		if (block_at == m_block_index.end() || target_at == m_block_index.end()) return true;
+		for (uint32_t node = block_at->second;; node = dominators[node]) {
+			if (node >= dominators.size() || dominators[node] == UINT32_MAX) return true;
+			if (node == target_at->second) return true;
+			if (dominators[node] == node) return false;
+		}
 	}
 
 	// Immediate dominators of m_program.blocks (by index; the first block is the entry; UINT32_MAX:
