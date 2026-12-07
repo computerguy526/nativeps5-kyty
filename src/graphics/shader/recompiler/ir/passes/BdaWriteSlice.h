@@ -3,6 +3,7 @@
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,6 +63,17 @@ enum class BdaWitnessKind : uint8_t {
 	Bound = 2,    // a bound buffer: (dense binding, byte offset)
 };
 
+// The four words of a store V# as the program computes them, shared by every handle built from
+// the same four values (resource tracking materializes one GetBufferResource per use). The witness
+// logs the words once per wave right after the last of the word-defining instructions (`log_after`,
+// all of them in one block); a source whose words are all constants or host-known (user data, SRT)
+// has no log point.
+struct BdaVsharpSource {
+	std::array<Value, 4>  words;
+	const Inst*           log_after = nullptr;
+	std::vector<uint32_t> groups; // indices into BdaWriteSliceResult::groups
+};
+
 // Static facts of the stores through one handle (F3 extent rule).
 struct BdaStoreGroup {
 	const Inst* handle = nullptr;
@@ -83,7 +95,14 @@ struct BdaWriteSliceResult {
 	uint32_t    why_pc     = 0;
 	ValueOpcode why_opcode = ValueOpcode::Void;
 
-	std::vector<BdaStoreGroup> groups;
+	std::vector<BdaStoreGroup>   groups;
+	std::vector<BdaVsharpSource> sources;
+	// ReadFirstLane(Select(e, a, b), e) reads `a` of the first lane in e, or lane 0's `b` when e is
+	// empty. When every BDA store's EXEC implies e and the read only feeds V# word addresses, an
+	// empty e stores nothing, so `b` is left out of the slice ("guarded" reads, counted here). When
+	// that does not hold the analysis runs again without the rule (guarded_fallback).
+	uint32_t guarded_reads    = 0;
+	bool     guarded_fallback = false;
 	// Slice loads the witness logs, in program order, with their kind.
 	std::vector<const Inst*>    witness_loads;
 	std::vector<BdaWitnessKind> witness_kinds;
@@ -108,6 +127,10 @@ struct BdaWriteSliceOptions {
 	bool control_dependence = true;
 	bool lds_writers        = true;
 	bool phi_predecessors   = true;
+	bool invariant_phis     = true; // a phi whose incomings are one value is that value
+	bool guarded_reads      = true;
+	// Mutant: apply the guarded-read rule without checking the stores' EXEC (unsound).
+	bool guarded_skip_store_check = false;
 };
 
 [[nodiscard]] BdaWriteSliceResult AnalyzeBdaWriteSlice(const Program&              program,

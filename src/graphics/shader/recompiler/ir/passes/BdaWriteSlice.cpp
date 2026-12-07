@@ -101,12 +101,25 @@ public:
 			return;
 		}
 		ComputeControlDependence();
+		if (!FindSources()) {
+			return;
+		}
 		for (const auto& group: m_out.groups) {
 			Visit(group.handle);
 		}
 		Drain();
 		if (m_out.why != BdaSliceWhy::Eligible) {
 			return;
+		}
+		if (!m_options.guarded_skip_store_check) {
+			for (const auto exec: m_guarded_execs) {
+				for (const auto* store: m_stores) {
+					if (!Implies(store->Arg(store->NumArgs() - 1), exec, 0)) {
+						m_out.guarded_fallback = true;
+						return;
+					}
+				}
+			}
 		}
 		m_out.eligible    = true;
 		m_out.slice_insts = static_cast<uint32_t>(m_slice.size());
@@ -198,6 +211,7 @@ private:
 					Fail(BdaSliceWhy::Handle, &inst);
 					return false;
 				}
+				m_stores.push_back(&inst);
 				auto [it, inserted] = group_of.try_emplace(hinst, m_out.groups.size());
 				if (inserted) {
 					m_out.groups.push_back({.handle = hinst});
@@ -222,6 +236,125 @@ private:
 		if (m_out.groups.empty()) {
 			m_out.why = BdaSliceWhy::NotBdaWriter;
 			return false;
+		}
+		return true;
+	}
+
+	// One V# source per distinct four-word tuple; its word instructions must share a block.
+	bool FindSources() {
+		for (uint32_t g = 0; g < m_out.groups.size(); g++) {
+			std::array<Value, 4> words;
+			for (uint32_t k = 0; k < 4; k++) {
+				words[k] = Strict(m_out.groups[g].handle->Arg(k));
+			}
+			auto it = std::ranges::find_if(m_out.sources, [&](const BdaVsharpSource& source) {
+				return source.words == words;
+			});
+			if (it == m_out.sources.end()) {
+				m_out.sources.push_back({.words = words});
+				it = m_out.sources.end() - 1;
+			}
+			it->groups.push_back(g);
+		}
+		for (auto& source: m_out.sources) {
+			const Block* block = nullptr;
+			std::unordered_set<const Inst*> words;
+			for (const auto& word: source.words) {
+				const auto* inst = word.TryInstruction();
+				if (inst == nullptr) continue;
+				const auto op = inst->GetOpcode();
+				if (op == ValueOpcode::GetUserData || op == ValueOpcode::ReadConst) continue;
+				if (block != nullptr && inst->Parent() != block) {
+					Fail(BdaSliceWhy::Handle, inst);
+					return false;
+				}
+				block = inst->Parent();
+				words.insert(inst);
+			}
+			if (block == nullptr) continue;
+			for (const auto& inst: *block) {
+				if (words.contains(&inst)) source.log_after = &inst;
+			}
+			for (const auto* word: words) m_word_insts.insert(word);
+		}
+		return true;
+	}
+
+	// The value a chain of identities and phis stands for when every incoming is that one value
+	// (strict SSA identity, not EquivalentValue); else the value itself.
+	Value Strict(Value value) const {
+		value = value.Resolve();
+		if (!m_options.invariant_phis) return value;
+		const auto* root = value.TryInstruction();
+		if (root == nullptr || root->GetOpcode() != ValueOpcode::Phi) return value;
+		Value                           only;
+		std::vector<Value>              pending {value};
+		std::unordered_set<const Inst*> seen;
+		while (!pending.empty()) {
+			const auto current = pending.back().Resolve();
+			pending.pop_back();
+			const auto* inst = current.TryInstruction();
+			if (inst != nullptr && inst->GetOpcode() == ValueOpcode::Phi) {
+				if (seen.insert(inst).second) {
+					for (size_t i = 0; i < inst->NumArgs(); i++) pending.push_back(inst->Arg(i));
+				}
+				continue;
+			}
+			if (only.IsEmpty()) {
+				only = current;
+			} else if (!(only == current)) {
+				return value;
+			}
+		}
+		return only.IsEmpty() ? value : only;
+	}
+
+	// Whether lane predicate `a` implies `e` (a is e, or an AND with a side that implies e).
+	bool Implies(Value a, Value e, uint32_t depth) const {
+		a = Strict(a);
+		e = Strict(e);
+		if (a == e) return true;
+		const auto* inst = a.TryInstruction();
+		if (inst == nullptr || depth > 8u || inst->GetOpcode() != ValueOpcode::LogicalAnd) return false;
+		return Implies(inst->Arg(0), e, depth + 1) || Implies(inst->Arg(1), e, depth + 1);
+	}
+
+	// The guarded-read rule's use condition: the read's value only reaches V# word addresses (through
+	// pure arithmetic and address resources), never a branch, an LDS write, another load or a store.
+	bool FeedsOnlyWordAddresses(const Inst& read) const {
+		std::vector<const Inst*>        pending {&read};
+		std::unordered_set<const Inst*> seen {&read};
+		std::unordered_set<const Inst*> conditions;
+		for (const auto& info: m_program.block_info) {
+			for (const auto value: {info.condition, info.indirect_target}) {
+				if (const auto* inst = value.IsEmpty() || value.IsImmediate() ? nullptr : value.TryInstruction()) {
+					conditions.insert(inst);
+				}
+			}
+		}
+		while (!pending.empty()) {
+			const auto* inst = pending.back();
+			pending.pop_back();
+			if (conditions.contains(inst)) return false;
+			for (const auto& use: inst->Uses()) {
+				const auto* user = use.user;
+				const auto  op   = user->GetOpcode();
+				if (m_word_insts.contains(user)) {
+					if (AddressOpcodeInfoOf(op).access == AddressAccess::Read && use.operand != user->NumArgs() - 1) {
+						continue; // an address operand of a V# word load
+					}
+					return false;
+				}
+				if (op == ValueOpcode::GetAddressResource || op == ValueOpcode::Identity ||
+				    (!HasSideEffects(op) && op != ValueOpcode::Phi && op != ValueOpcode::Reference &&
+				     BufferAccessOf(op) == BufferAccess::None && SharedAccessOf(op) == SharedAccess::None &&
+				     AddressOpcodeInfoOf(op).access == AddressAccess::None &&
+				     ImageOpcodeInfoOf(op).access == ImageAccess::None && op != ValueOpcode::ReadConstBuffer)) {
+					if (seen.insert(user).second) pending.push_back(user);
+					continue;
+				}
+				return false;
+			}
 		}
 		return true;
 	}
@@ -393,6 +526,13 @@ private:
 
 	void Process(const Inst& inst) {
 		const auto op = inst.GetOpcode();
+		if (op == ValueOpcode::Phi) {
+			if (const auto only = Strict(Value(const_cast<Inst*>(&inst)));
+			    m_options.invariant_phis && !(only == Value(const_cast<Inst*>(&inst)))) {
+				UseValue(only); // the same value on every path: no path decision to record
+				return;
+			}
+		}
 		MarkBlockControl(inst.Parent());
 		if (op == ValueOpcode::Phi) {
 			for (size_t i = 0; i < inst.NumArgs(); i++) {
@@ -439,6 +579,20 @@ private:
 				return;
 			case ValueOpcode::LaneId:
 			case ValueOpcode::GetSrtResource: return;
+			case ValueOpcode::ReadFirstLane: {
+				const auto exec = Strict(inst.Arg(1));
+				const auto* sel = Strict(inst.Arg(0)).TryInstruction();
+				if (m_options.guarded_reads && sel != nullptr && sel->GetOpcode() == ValueOpcode::SelectU32 &&
+				    Strict(sel->Arg(0)) == exec && FeedsOnlyWordAddresses(inst)) {
+					m_out.guarded_reads++;
+					m_guarded_execs.push_back(exec);
+					MarkBlockControl(sel->Parent());
+					UseValue(sel->Arg(1));
+					UseValue(inst.Arg(1));
+					return;
+				}
+				break;
+			}
 			case ValueOpcode::ReadClockRealtime64: Fail(BdaSliceWhy::Clock, &inst); return;
 			case ValueOpcode::UndefU1:
 			case ValueOpcode::UndefU8:
@@ -567,6 +721,9 @@ private:
 	std::unordered_set<const Inst*>               m_lds_writers;
 	std::unordered_map<const Inst*, BdaWitnessKind> m_loads;
 	std::vector<const Inst*>                      m_work;
+	std::vector<const Inst*>                      m_stores;
+	std::unordered_set<const Inst*>               m_word_insts;
+	std::vector<Value>                            m_guarded_execs;
 };
 
 } // namespace
@@ -574,6 +731,14 @@ private:
 BdaWriteSliceResult AnalyzeBdaWriteSlice(const Program& program, const BdaWriteSliceOptions& options) {
 	BdaWriteSliceResult result;
 	Slicer(program, options, result).Run();
+	if (result.guarded_fallback) {
+		// A guarded read whose EXEC some store does not imply: analyse again without the rule.
+		auto strict          = options;
+		strict.guarded_reads = false;
+		result               = {};
+		Slicer(program, strict, result).Run();
+		result.guarded_fallback = true;
+	}
 	if (!result.eligible) {
 		result.witness_loads.clear();
 		result.witness_kinds.clear();
@@ -594,7 +759,7 @@ std::string DescribeBdaWriteSlice(const Program& program, const BdaWriteSliceRes
 	auto line = fmt::format(
 	    "BdaFence program 0x{:016x}: {} {}{} | store handles {} sites {} | slice {} insts, witness "
 	    "loads {} (address {} indirect {} bound {}), user data mask 0x{:x}{}, srt slots {}{}, "
-	    "builtins {}, lds writers {}, control blocks {}{}",
+	    "builtins {}, lds writers {}, control blocks {}{}, V# sources {}, guarded reads {}{}",
 	    program.shader_hash, result.eligible ? "ELIGIBLE" : "not eligible",
 	    BdaSliceWhyName(result.why),
 	    result.eligible ? std::string()
@@ -603,7 +768,8 @@ std::string DescribeBdaWriteSlice(const Program& program, const BdaWriteSliceRes
 	    result.groups.size(), sites, result.slice_insts, result.witness_loads.size(), address,
 	    indirect, bound, result.user_data_mask, result.user_data_high ? "+high" : "",
 	    result.srt_slots.size(), result.srt_dynamic ? "+dynamic" : "", result.builtins ? 1 : 0,
-	    result.lds_writers, result.control_blocks, result.cfg_no_exit ? " (cfg without exit)" : "");
+	    result.lds_writers, result.control_blocks, result.cfg_no_exit ? " (cfg without exit)" : "",
+	    result.sources.size(), result.guarded_reads, result.guarded_fallback ? " (guarded fallback)" : "");
 	for (size_t g = 0; g < result.groups.size(); g++) {
 		const auto& group = result.groups[g];
 		line += fmt::format("\n  handle {}: {} sites, index {}, soffset {}, payload {}", g, group.sites,

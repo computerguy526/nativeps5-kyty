@@ -108,8 +108,9 @@ struct Fixture {
 		}
 		return Emit(b, ValueOpcode::GetBufferResource, {words[0], words[1], words[2], words[3]});
 	}
-	void Store(uint32_t b, Value vsharp, Value index = Value(0u), Value soffset = Value(0u)) {
-		Emit(b, ValueOpcode::StoreBufferU32, {vsharp, index, Value(0u), soffset, Value(7u), Value(true)},
+	void Store(uint32_t b, Value vsharp, Value index = Value(0u), Value soffset = Value(0u),
+	           Value exec = Value(true)) {
+		Emit(b, ValueOpcode::StoreBufferU32, {vsharp, index, Value(0u), soffset, Value(7u), exec},
 		     Memory(ResourceKind::IndirectBuffer, NoIndirectBufferResource, 0, 0x300));
 	}
 	Value ImageRead(uint32_t b) {
@@ -448,6 +449,143 @@ void TestSrtSlots() {
 	Check(r.eligible && r.srt_dynamic, "dynamic SRT slot: eligible, compare the whole SRT");
 }
 
+// slot = ReadFirstLane(Select(e, LDS[84], old), e) with `old` from an image (the inactive lanes'
+// register value): with every store under e an empty e stores nothing, so `old` stays out.
+void TestGuardedRead() {
+	struct Shape {
+		bool store_under_e   = true;
+		bool read_to_branch  = false;
+	};
+	auto build = [](Fixture& f, Shape shape) {
+		const auto job  = f.Job(0, f.WorkgroupX(0));
+		const auto e    = f.Emit(0, ValueOpcode::INotEqual32, {job, Value(0u)});
+		f.Emit(0, ValueOpcode::WriteSharedU32, {Value(84u), f.Job(0, Value(9u)), Value(true)}, f.Memory(ResourceKind::Lds));
+		const auto lds  = f.Emit(0, ValueOpcode::LoadSharedU32, {Value(84u), e}, f.Memory(ResourceKind::Lds));
+		const auto old  = f.ImageRead(0);
+		const auto x    = f.Emit(0, ValueOpcode::SelectU32, {e, lds, old});
+		const auto slot = f.Emit(0, ValueOpcode::ReadFirstLane, {x, e});
+		if (shape.read_to_branch) {
+			f.Condition(0, f.Emit(0, ValueOpcode::INotEqual32, {slot, Value(0u)}));
+			f.Branch(0, 1);
+			f.Branch(0, 2);
+			f.Branch(1, 2);
+		}
+		const auto vsharp = f.TableVsharp(0, slot);
+		const auto exec   = shape.store_under_e ? f.Emit(0, ValueOpcode::LogicalAnd, {f.Emit(0, ValueOpcode::INotEqual32, {job, Value(7u)}), e})
+		                                        : f.Emit(0, ValueOpcode::INotEqual32, {job, Value(7u)});
+		f.Store(0, vsharp, Value(0u), Value(0u), exec);
+	};
+	{
+		Fixture f;
+		build(f, {});
+		const auto r = f.Analyze();
+		Check(r.eligible && r.guarded_reads == 1u && !r.guarded_fallback,
+		      "guarded read, stores under e: eligible, 1 guarded read (" + Why(r) + ")");
+	}
+	{
+		Fixture f;
+		build(f, {.store_under_e = false});
+		const auto r = f.Analyze();
+		Check(!r.eligible && r.why == BdaSliceWhy::Image && r.guarded_fallback,
+		      "guarded read, a store not under e: fallback, image (" + Why(r) + ")");
+	}
+	{
+		Fixture f;
+		build(f, {.store_under_e = false});
+		const auto r = f.Analyze({.guarded_skip_store_check = true});
+		Check(r.eligible, "mutant without the store EXEC check: wrongly eligible (caught)");
+	}
+	{
+		Fixture f(3);
+		build(f, {.read_to_branch = true});
+		const auto r = f.Analyze();
+		Check(!r.eligible && r.why == BdaSliceWhy::Image && r.guarded_reads == 0u,
+		      "guarded read that also feeds a branch: rule not applied, image (" + Why(r) + ")");
+	}
+}
+
+// EXEC restored after an image-bounded loop: the exec phi's incomings are one value.
+void TestInvariantPhi() {
+	auto build = [](Fixture& f) {
+		const auto job = f.Job(0, f.WorkgroupX(0));
+		const auto e0  = f.Emit(0, ValueOpcode::INotEqual32, {job, Value(0u)});
+		const auto lim = f.ImageRead(0);
+		f.Branch(0, 1);
+		auto& i_phi = f.blocks[1]->AppendNewInst(ValueOpcode::Phi, {});
+		auto& e_phi = f.blocks[1]->AppendNewInst(ValueOpcode::Phi, {});
+		f.Condition(1, f.Emit(1, ValueOpcode::ULessThan32, {Value(&i_phi), lim}));
+		f.Branch(1, 2);
+		f.Branch(1, 3);
+		const auto next = f.Emit(2, ValueOpcode::IAdd32, {Value(&i_phi), Value(1u)});
+		f.Branch(2, 1);
+		i_phi.AddPhiOperand(f.blocks[0], Value(0u));
+		i_phi.AddPhiOperand(f.blocks[2], next);
+		e_phi.AddPhiOperand(f.blocks[0], e0);
+		e_phi.AddPhiOperand(f.blocks[2], Value(&e_phi));
+		const auto e = Value(&e_phi);
+		f.Emit(3, ValueOpcode::WriteSharedU32, {Value(84u), f.Job(3, Value(9u)), Value(true)}, f.Memory(ResourceKind::Lds));
+		const auto lds  = f.Emit(3, ValueOpcode::LoadSharedU32, {Value(84u), e}, f.Memory(ResourceKind::Lds));
+		const auto x    = f.Emit(3, ValueOpcode::SelectU32, {e, lds, Value(&i_phi)});
+		const auto slot = f.Emit(3, ValueOpcode::ReadFirstLane, {x, e});
+		f.Store(3, f.TableVsharp(3, slot), Value(0u), Value(0u), e);
+	};
+	{
+		Fixture f(4);
+		build(f);
+		const auto r = f.Analyze();
+		Check(r.eligible && r.guarded_reads == 1u, "EXEC phi over an image loop is e0: eligible (" + Why(r) + ")");
+	}
+	{
+		Fixture f(4);
+		build(f);
+		const auto r = f.Analyze({.invariant_phis = false});
+		Check(!r.eligible && r.why == BdaSliceWhy::Image, "without invariant phis: image (precision only) (" + Why(r) + ")");
+	}
+}
+
+void TestSources() {
+	{
+		Fixture f;
+		const auto slot  = f.Job(0, f.WorkgroupX(0));
+		const auto table = f.Emit(0, ValueOpcode::GetAddressResource, {f.UserData(0, 4), f.UserData(0, 5)});
+		std::array<Value, 4> w;
+		for (uint32_t k = 0; k < 4; k++) {
+			w[k] = f.Emit(0, ValueOpcode::LoadAddressU32, {table, slot, Value(0u), Value(true)},
+			              f.Memory(ResourceKind::ScalarAddress, 0, k * 4u));
+		}
+		for (int i = 0; i < 3; i++) {
+			f.Store(0, f.Emit(0, ValueOpcode::GetBufferResource, {w[0], w[1], w[2], w[3]}));
+		}
+		const auto r = f.Analyze();
+		Check(r.eligible && r.groups.size() == 3u && r.sources.size() == 1u &&
+		          r.sources[0].groups.size() == 3u && r.sources[0].log_after == w[3].TryInstruction(),
+		      "three handles of one V#: one source, logged after its last word (" + Why(r) + ")");
+	}
+	{
+		Fixture f(2);
+		const auto table = f.Emit(0, ValueOpcode::GetAddressResource, {f.UserData(0, 4), f.UserData(0, 5)});
+		const auto w0 = f.Emit(0, ValueOpcode::LoadAddressU32, {table, Value(0u), Value(0u), Value(true)},
+		                       f.Memory(ResourceKind::ScalarAddress, 0, 0));
+		f.Branch(0, 1);
+		std::array<Value, 3> w;
+		for (uint32_t k = 0; k < 3; k++) {
+			w[k] = f.Emit(1, ValueOpcode::LoadAddressU32, {table, Value(0u), Value(0u), Value(true)},
+			              f.Memory(ResourceKind::ScalarAddress, 0, 4 + k * 4u));
+		}
+		f.Store(1, f.Emit(1, ValueOpcode::GetBufferResource, {w0, w[0], w[1], w[2]}));
+		const auto r = f.Analyze();
+		Check(!r.eligible && r.why == BdaSliceWhy::Handle, "V# words in two blocks: handle (" + Why(r) + ")");
+	}
+	{
+		Fixture f; // a host-known V# (user data words): no log point
+		f.Store(0, f.Emit(0, ValueOpcode::GetBufferResource,
+		                  {f.UserData(0, 8), f.UserData(0, 9), f.UserData(0, 10), f.UserData(0, 11)}));
+		const auto r = f.Analyze();
+		Check(r.eligible && r.sources.size() == 1u && r.sources[0].log_after == nullptr && r.witness_loads.empty(),
+		      "V# from user data: eligible, nothing to log (" + Why(r) + ")");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -460,6 +598,9 @@ int main() {
 	TestLds();
 	TestTwoTablesAndStoreFacts();
 	TestSrtSlots();
+	TestGuardedRead();
+	TestInvariantPhi();
+	TestSources();
 	std::printf("bda_write_slice_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
