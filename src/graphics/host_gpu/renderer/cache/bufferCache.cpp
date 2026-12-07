@@ -10524,6 +10524,21 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 		w.valid++;
 		w.fences++;
 		w.fence_bytes += check.fence.Bytes();
+		bool image = false;
+		for (const auto& [begin, end]: check.fence.ranges) {
+			auto it = m_buffers.upper_bound(begin);
+			if (it != m_buffers.begin()) {
+				--it;
+			}
+			for (; it != m_buffers.end() && it->first < end; ++it) {
+				const auto& buffer = m_slot_buffers[it->second];
+				const auto  first  = std::max(buffer.CpuAddress(), begin);
+				const auto  last   = std::min(buffer.CpuAddress() + buffer.Size(), end);
+				w.fence_cache_bytes += last > first ? last - first : 0u;
+			}
+			image = image || m_texture_cache.IsRegionGpuModified(begin, end - begin);
+		}
+		w.fence_image += image ? 1u : 0u;
 		w.fence_ranges += check.fence.ranges.size();
 		w.vsharps += program.last.vsharps.size();
 		program.valid++;

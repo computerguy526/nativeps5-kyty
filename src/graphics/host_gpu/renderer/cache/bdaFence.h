@@ -392,6 +392,10 @@ struct Counters {
 	uint64_t                       settles = 0, eligible = 0, valid = 0, fences = 0;
 	std::array<uint64_t, WhyCount> why {};
 	uint64_t                       fence_bytes = 0, fence_ranges = 0, vsharps = 0;
+	// Of the certified fences: bytes inside cache buffers (R1 ownership on), settles whose fence
+	// overlaps a GPU-modified image (the on mode settles those synchronously: taking ownership there
+	// would drop image bytes the dispatch does not write).
+	uint64_t                       fence_cache_bytes = 0, fence_image = 0;
 	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
 	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
 	uint64_t                       certify_ns = 0;
@@ -414,12 +418,13 @@ inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, doubl
 	    out, cap,
 	    "BdaFence %.0fs: mode %s | settles %llu eligible %llu cert valid %llu (first %llu ineligible %llu empty %llu "
 	    "overflow %llu shape %llu conflict %llu context %llu value %llu unreadable %llu extent %llu) | fences %llu "
-	    "%llu KiB %llu ranges %llu V# | fence miss %llu settles (cache pages %llu, store dwords %llu) | witness "
+	    "%llu KiB (cache %llu KiB) %llu ranges %llu V# image-overlap %llu | fence miss %llu settles (cache pages %llu, store dwords %llu) | witness "
 	    "entries avg %.0f max %llu words %llu | certify %.3f ms | readers in fence by age <1/1-5/5-15/>15 ms: read "
 	    "%llu/%llu/%llu/%llu write %llu/%llu/%llu/%llu raw %llu/%llu/%llu/%llu",
 	    seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.valid), w(Why::First), w(Why::Ineligible),
 	    w(Why::Empty), w(Why::Overflow), w(Why::Shape), w(Why::Conflict), w(Why::Context), w(Why::Value),
-	    w(Why::Unreadable), w(Why::Extent), u(c.fences), u(c.fence_bytes / 1024u), u(c.fence_ranges), u(c.vsharps),
+	    w(Why::Unreadable), w(Why::Extent), u(c.fences), u(c.fence_bytes / 1024u), u(c.fence_cache_bytes / 1024u),
+	    u(c.fence_ranges), u(c.vsharps), u(c.fence_image),
 	    u(c.miss_settles), u(c.miss_cache_pages), u(c.miss_store_dwords),
 	    c.eligible != 0 ? static_cast<double>(c.witness_entries) / static_cast<double>(c.eligible) : 0.0,
 	    u(c.witness_entries_max), u(c.witness_words), static_cast<double>(c.certify_ns) / 1e6, u(c.read_age[0]),
