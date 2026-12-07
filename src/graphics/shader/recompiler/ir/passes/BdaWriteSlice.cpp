@@ -92,6 +92,7 @@ public:
 	    : m_program(program), m_options(options), m_out(out) {}
 
 	void Run() {
+		m_out.why = BdaSliceWhy::Eligible;
 		if (!IndexBlocks()) {
 			Fail(BdaSliceWhy::Cfg, nullptr);
 			return;
@@ -222,7 +223,6 @@ private:
 			m_out.why = BdaSliceWhy::NotBdaWriter;
 			return false;
 		}
-		m_out.why = BdaSliceWhy::Eligible;
 		return true;
 	}
 
