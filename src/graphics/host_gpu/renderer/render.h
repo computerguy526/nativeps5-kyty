@@ -1591,6 +1591,9 @@ private:
 	// (KYTY_CMASK_MSAA), whose dispatch must still run.
 	bool UpdateComputeMetaClears(const ShaderComputeInputInfo& input, const CommandBuffer& buffer,
 	                             bool* keep_dispatch = nullptr);
+	// nps5 rylight3 KYTY_CS_INPUT_ZERO (renderCompute.cpp): zero-clears listed read-only image
+	// inputs of a listed compute program before its dispatch.
+	void RunCsInputZero(const ShaderComputeInputInfo& input, CommandBuffer& command);
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                               CommandBuffer& command, uint32_t group_x,
 	                                               uint32_t group_y, uint32_t group_z,

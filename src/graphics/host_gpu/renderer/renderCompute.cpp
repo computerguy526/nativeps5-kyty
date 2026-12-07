@@ -2689,6 +2689,87 @@ static bool ResolveComputeBufferCopy(const ShaderComputeInputInfo& input, uint32
 	return true;
 }
 
+// nps5 rylight3 KYTY_CS_INPUT_ZERO=<cs hash>:<image slot>[,...] (default off, read once, at most 8
+// entries): before each direct dispatch of a listed program, the image bound at the listed
+// read-only slot is cleared to zero through the texture cache, exactly as if a producer pass had
+// written zeros. For a pass whose input no pass writes because the title dropped the producer (a
+// temporal filter still scheduled after its injection pass was switched off by a title option):
+// on the console that input is whatever the transient memory held; here it is a defined value.
+// One "[rylight] input-zero" line per entry at first use, then every 4096th.
+struct CsInputZero {
+	uint64_t hash  = 0;
+	uint32_t slot  = 0;
+	uint64_t count = 0;
+};
+static std::vector<CsInputZero>& CsInputZeros() {
+	static std::vector<CsInputZero> entries = [] {
+		std::vector<CsInputZero> list;
+		const char*              text = std::getenv("KYTY_CS_INPUT_ZERO");
+		std::string_view         rest(text != nullptr ? text : "");
+		while (!rest.empty() && list.size() < 8) {
+			const auto comma = rest.find(',');
+			const auto item  = MetaReadState::Trim(rest.substr(0, comma));
+			const auto colon = item.find(':');
+			uint64_t   hash  = 0;
+			uint32_t   slot  = 0;
+			if (colon != std::string_view::npos &&
+			    MetaReadState::ParseHex(MetaReadState::Trim(item.substr(0, colon)), 16, hash) &&
+			    hash != 0 &&
+			    MetaReadState::ParseIndex(MetaReadState::Trim(item.substr(colon + 1u)), slot)) {
+				list.push_back({hash, slot});
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			rest.remove_prefix(comma + 1u);
+		}
+		return list;
+	}();
+	return entries;
+}
+
+void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, CommandBuffer& command) {
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	auto&       cache     = command.GetContext().GetTextureCache();
+	for (auto& entry: CsInputZeros()) {
+		if (entry.hash != program.shader_hash || entry.slot >= program.info.images.size() ||
+		    entry.slot >= resources.images.size() || program.info.images[entry.slot].written) {
+			continue;
+		}
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
+		if (descriptor.IsNull()) {
+			continue;
+		}
+		const auto binding =
+		    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
+		bool        cleared = false;
+		uint64_t    address = 0;
+		{
+			std::scoped_lock lock {cache.m_lock};
+			const auto&      image = cache.GetImage(binding.image_id);
+			address                = image.info.data.address;
+			if (!image.info.IsDepth()) {
+				const vk::ImageSubresourceRange range {
+				    vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
+				    image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
+				                          : image.backing.layers};
+				vk::ClearValue clear {};
+				clear.color = vk::ClearColorValue {std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f}};
+				cleared = cache.ClearImage(command, binding.image_id, image.backing.format, range,
+				                           clear, "cs-input-zero");
+			}
+		}
+		if (entry.count++ % 4096u == 0) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("[rylight] input-zero CS {:016x} t{} 0x{:x} {} frame {} #{}\n",
+			                entry.hash, entry.slot, address, cleared ? "cleared" : "refused",
+			                m_context.GetGpu().GetFrameNum(), entry.count));
+		}
+	}
+}
+
 bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
                                                  CommandBuffer& command, uint32_t group_x,
                                                  uint32_t group_y, uint32_t group_z, uint32_t mode,
@@ -3665,6 +3746,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (MetalFx::CsKnockoutEnabled() && MetalFx::CsKnockout(program.shader_hash)) [[unlikely]] {
 		ResetBindings();
 		return;
+	}
+	if (!CsInputZeros().empty()) [[unlikely]] {
+		RunCsInputZero(input_info, buffer); // nps5 rylight3 KYTY_CS_INPUT_ZERO
 	}
 	if (step == nullptr && TryFillMappedParts(m_context, input_info, thread_group_x, thread_group_y,
 	                                          thread_group_z, mode)) {
