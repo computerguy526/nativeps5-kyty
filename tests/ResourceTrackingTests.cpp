@@ -3633,6 +3633,159 @@ void TestSamplerPhiResolve() {
   }
 }
 
+// KYTY_SAMPLER_PHI, a texture-fetching vertex program's loop: the S# register holds another value
+// (a stale descriptor) before a loop whose body re-loads the S#; the sample after the loop sees a
+// Phi of the header's Phi from its two exit tests. The program enters the loop only when some lane
+// is active (EXECZ skip before the preheader), so the first EXECZ exit test cannot leave at once,
+// and the count test (count < 8 with count 0) keeps every active lane: x | !x. Mutants: no skip
+// before the loop, the skip on the other side, a pixel program (no facts), a broken tautology.
+void TestSamplerPhiLoopExits() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  namespace SR = Libs::Graphics::ShaderRecompiler;
+  enum class Shape { Guarded, NoSkip, SkipOtherSide, Pixel, BrokenTautology, Disabled };
+  const auto build = [](Shape shape) {
+    const auto saved = SR::GetCodegenOptions();
+    auto options = saved;
+    options.sampler_phi = shape != Shape::Disabled;
+    SR::SetCodegenOptions(options);
+    struct Restore {
+      SR::CodegenOptions saved;
+      ~Restore() { SR::SetCodegenOptions(saved); }
+    } restore{saved};
+    auto fixture = std::make_unique<Fixture>(shape == Shape::Pixel ? ShaderType::Pixel
+                                                                   : ShaderType::Vertex);
+    auto &f = *fixture;
+    const auto phi = [](Block *block, Type type) -> Inst & {
+      return block->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(type));
+    };
+    const auto branch = [&](uint32_t block, Value condition, uint32_t yes, uint32_t no) {
+      f.program.block_info[block].condition = condition;
+      f.program.block_info[block].terminator = {
+          .kind = CFG::TerminatorKind::ConditionalBranch, .true_block = yes, .false_block = no};
+    };
+    const auto jump = [&](uint32_t block, uint32_t to) {
+      f.program.block_info[block].terminator = {.kind = CFG::TerminatorKind::Branch,
+                                                .true_block = to};
+    };
+    // 0 entry, 1 preheader, 2 header, 3 EXECZ test, 4 count test, 5 body, 6 latch, 7 after the
+    // loop (sample), 8 skip, 9 tail.
+    auto *entry = f.block;
+    std::array<Block *, 10> b{};
+    b[0] = entry;
+    for (uint32_t index = 1; index < b.size(); ++index) b[index] = f.AddBlock();
+    const bool skip = shape != Shape::NoSkip;
+    if (skip) {
+      b[0]->AddBranch(b[1]);
+      b[0]->AddBranch(b[8]);
+    } else {
+      b[0]->AddBranch(b[1]);
+    }
+    b[1]->AddBranch(b[2]);
+    b[2]->AddBranch(b[3]);
+    b[3]->AddBranch(b[7]);
+    b[3]->AddBranch(b[4]);
+    b[4]->AddBranch(b[7]);
+    b[4]->AddBranch(b[5]);
+    b[5]->AddBranch(b[6]);
+    b[6]->AddBranch(b[2]);
+    b[7]->AddBranch(b[9]);
+    b[8]->AddBranch(b[9]);
+    // The stale S# register (another descriptor's words) and the entry's active lanes.
+    std::array<Value, 4> stale;
+    for (uint32_t word = 0; word < 4u; ++word) stale[word] = f.UserData(4u + word);
+    const auto active =
+        f.Emit(ValueOpcode::IEqual32, {f.Emit(ValueOpcode::LaneId), Value(0u)});
+    if (skip) {
+      const auto none = f.Emit(ValueOpcode::LogicalNot, {f.Emit(ValueOpcode::AnyLane, {active})});
+      if (shape == Shape::SkipOtherSide) {
+        branch(0, none, 1, 8);
+      } else {
+        branch(0, none, 8, 1);
+      }
+    } else {
+      jump(0, 1);
+    }
+    jump(1, 2);
+    jump(2, 3);
+    auto &live = phi(b[2], Type::U1);
+    auto &count = phi(b[2], Type::U32);
+    std::array<Inst *, 4> header_words{};
+    for (auto &word : header_words) word = &phi(b[2], Type::U32);
+    f.block = b[3];
+    branch(3, f.Emit(ValueOpcode::LogicalNot, {f.Emit(ValueOpcode::AnyLane, {Value(&live)})}), 7,
+           4);
+    f.block = b[4];
+    const auto below = f.Emit(ValueOpcode::SLessThan32, {Value(&count), Value(8u)});
+    const auto other = f.Emit(ValueOpcode::IEqual32, {f.Emit(ValueOpcode::LaneId), Value(2u)});
+    const auto keep = f.Emit(
+        ValueOpcode::LogicalOr,
+        {f.Emit(ValueOpcode::LogicalAnd, {below, Value(&live)}),
+         f.Emit(ValueOpcode::LogicalNot,
+                {shape == Shape::BrokenTautology ? other : Value(&live)})});
+    branch(4, f.Emit(ValueOpcode::LogicalNot, {f.Emit(ValueOpcode::AnyLane, {keep})}), 7, 5);
+    f.block = b[5];
+    std::array<Value, 4> loaded;
+    for (uint32_t word = 0; word < 4u; ++word) loaded[word] = f.UserData(word);
+    const auto next_count = f.Emit(ValueOpcode::IAdd32, {Value(&count), Value(1u)});
+    const auto next_live =
+        f.Emit(ValueOpcode::LogicalAnd,
+               {Value(&live), f.Emit(ValueOpcode::IEqual32, {f.Emit(ValueOpcode::LaneId), Value(1u)})});
+    jump(5, 6);
+    jump(6, 2);
+    live.AddPhiOperand(b[1], active);
+    live.AddPhiOperand(b[6], next_live);
+    count.AddPhiOperand(b[1], Value(0u));
+    count.AddPhiOperand(b[6], next_count);
+    for (uint32_t word = 0; word < 4u; ++word) {
+      header_words[word]->AddPhiOperand(b[1], stale[word]);
+      header_words[word]->AddPhiOperand(b[6], loaded[word]);
+    }
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      auto &after = phi(b[7], Type::U32);
+      after.AddPhiOperand(b[3], Value(header_words[word]));
+      after.AddPhiOperand(b[4], Value(header_words[word]));
+      words[word] = Value(&after);
+    }
+    jump(7, 9);
+    jump(8, 9);
+    f.program.block_info[9].terminator = {.kind = CFG::TerminatorKind::Return};
+    f.block = b[7];
+    std::array<Value, 8> image_words;
+    for (uint32_t word = 0; word < 8u; ++word) image_words[word] = f.UserData(8u + word);
+    const auto image = f.Image(image_words);
+    const auto sampler = f.Sampler(words);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Image;
+    memory.image_dimension = Decoder::ImageDimension::Dim2D;
+    f.Emit(ValueOpcode::ImageSampleRaw, {image, sampler, f.ImageAddress()},
+           f.AddMemory(memory, 0xb78));
+    f.PlanAndTrack();
+    auto plan = ExtractResourcePlan(f.program);
+    return std::pair{std::move(fixture), std::move(plan)};
+  };
+  std::array<uint32_t, 32> user_data{};
+  for (uint32_t index = 0; index < user_data.size(); ++index) {
+    user_data[index] = 0x6b000000u + index * 0x13u;
+  }
+  {
+    const auto [fixture, plan] = build(Shape::Guarded);
+    Check(fixture->program.resource_tracking_complete && plan.info.samplers.size() == 1u,
+          "KYTY_SAMPLER_PHI did not resolve the loop exits' S#");
+    DescriptorValue selected;
+    Check(SrtWalker(plan, {.user_data = user_data})
+                  .EvaluateDescriptor(plan.info.samplers[0].source, selected) &&
+              std::equal(user_data.begin(), user_data.begin() + 4, selected.dwords.begin()),
+          "KYTY_SAMPLER_PHI resolved the loop exits to the stale S#");
+  }
+  for (const auto shape :
+       {Shape::NoSkip, Shape::SkipOtherSide, Shape::Pixel, Shape::BrokenTautology,
+        Shape::Disabled}) {
+    CheckFatal([&] { build(shape); }, "GetSamplerResource dword 0 is not a valid runtime value",
+               "KYTY_SAMPLER_PHI dropped a loop entry value an exit can carry");
+  }
+}
+
 void TestLoopCycleEnteredThroughRuntimeValue() {
   Fixture fixture;
   auto *entry = fixture.block;
@@ -4917,6 +5070,7 @@ int main() {
     Run("conditional sampler phi", TestConditionalSamplerPhi);
     Run("guarded sampler phi", TestGuardedSamplerPhi);
     Run("sampler phi resolve (KYTY_SAMPLER_PHI)", TestSamplerPhiResolve);
+    Run("sampler phi loop exits (KYTY_SAMPLER_PHI)", TestSamplerPhiLoopExits);
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
     Run("loop-variant record reads", TestLoopVariantRecordReads);
