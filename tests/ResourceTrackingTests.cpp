@@ -3786,6 +3786,88 @@ void TestSamplerPhiLoopExits() {
   }
 }
 
+// KYTY_SAMPLER_PHI: a loop-carried flag computed in the body must not be evaluated with the header's
+// Phis of the back edge (they are the next iteration's values). Header: S# Phi [S_A, entry],
+// [S_B, latch]; flag Phi [entry lanes, entry], [k != 0, latch] with k Phi [0, entry], [1, latch]
+// (k != 0 was computed in the body while k still held the previous value: false after the first
+// body run). The exit after a later header visit carries S_B, the first S_A: two S#s, refused.
+void TestSamplerPhiLoopCarriedFlag() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  namespace SR = Libs::Graphics::ShaderRecompiler;
+  const auto saved = SR::GetCodegenOptions();
+  auto options = saved;
+  options.sampler_phi = true;
+  SR::SetCodegenOptions(options);
+  struct Restore {
+    SR::CodegenOptions saved;
+    ~Restore() { SR::SetCodegenOptions(saved); }
+  } restore{saved};
+  CheckFatal(
+      [&] {
+        Fixture f(ShaderType::Vertex);
+        // 0 entry, 1 header, 2 flag test, 3 body, 4 latch, 5 exit (sample).
+        auto *entry = f.block;
+        std::array<Block *, 6> b{entry};
+        for (uint32_t index = 1; index < b.size(); ++index) b[index] = f.AddBlock();
+        b[0]->AddBranch(b[1]);
+        b[1]->AddBranch(b[2]);
+        b[2]->AddBranch(b[3]);
+        b[2]->AddBranch(b[5]);
+        b[3]->AddBranch(b[4]);
+        b[4]->AddBranch(b[1]);
+        const auto jump = [&](uint32_t block, uint32_t to) {
+          f.program.block_info[block].terminator = {.kind = CFG::TerminatorKind::Branch,
+                                                    .true_block = to};
+        };
+        jump(0, 1);
+        jump(1, 2);
+        jump(3, 4);
+        jump(4, 1);
+        f.program.block_info[5].terminator = {.kind = CFG::TerminatorKind::Return};
+        std::array<Value, 4> first;
+        for (uint32_t word = 0; word < 4u; ++word) first[word] = f.UserData(word);
+        const auto lanes =
+            f.Emit(ValueOpcode::IEqual32, {f.Emit(ValueOpcode::LaneId), Value(0u)});
+        auto &flag = b[1]->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(Type::U1));
+        auto &k = b[1]->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(Type::U32));
+        std::array<Value, 4> words;
+        std::array<Inst *, 4> header{};
+        for (uint32_t word = 0; word < 4u; ++word) {
+          header[word] =
+              &b[1]->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(Type::U32));
+          words[word] = Value(header[word]);
+        }
+        f.program.block_info[2].condition = Value(&flag);
+        f.program.block_info[2].terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                                              .true_block = 3u, .false_block = 5u};
+        f.block = b[3];
+        const auto next_flag = f.Emit(ValueOpcode::INotEqual32, {Value(&k), Value(0u)});
+        std::array<Value, 4> second;
+        for (uint32_t word = 0; word < 4u; ++word) second[word] = f.UserData(4u + word);
+        flag.AddPhiOperand(b[0], lanes);
+        flag.AddPhiOperand(b[4], next_flag);
+        k.AddPhiOperand(b[0], Value(0u));
+        k.AddPhiOperand(b[4], Value(1u));
+        for (uint32_t word = 0; word < 4u; ++word) {
+          header[word]->AddPhiOperand(b[0], first[word]);
+          header[word]->AddPhiOperand(b[4], second[word]);
+        }
+        f.block = b[5];
+        std::array<Value, 8> image_words;
+        for (uint32_t word = 0; word < 8u; ++word) image_words[word] = f.UserData(8u + word);
+        const auto image = f.Image(image_words);
+        const auto sampler = f.Sampler(words);
+        MemoryInfo memory;
+        memory.kind = ResourceKind::Image;
+        memory.image_dimension = Decoder::ImageDimension::Dim2D;
+        f.Emit(ValueOpcode::ImageSampleRaw, {image, sampler, f.ImageAddress()},
+               f.AddMemory(memory, 0x40));
+        f.PlanAndTrack();
+      },
+      "GetSamplerResource dword 0 is not a valid runtime value",
+      "KYTY_SAMPLER_PHI evaluated a loop-carried flag with the next iteration's values");
+}
+
 void TestLoopCycleEnteredThroughRuntimeValue() {
   Fixture fixture;
   auto *entry = fixture.block;
@@ -5071,6 +5153,7 @@ int main() {
     Run("guarded sampler phi", TestGuardedSamplerPhi);
     Run("sampler phi resolve (KYTY_SAMPLER_PHI)", TestSamplerPhiResolve);
     Run("sampler phi loop exits (KYTY_SAMPLER_PHI)", TestSamplerPhiLoopExits);
+    Run("sampler phi loop-carried flag (KYTY_SAMPLER_PHI)", TestSamplerPhiLoopCarriedFlag);
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
     Run("loop-variant record reads", TestLoopVariantRecordReads);
