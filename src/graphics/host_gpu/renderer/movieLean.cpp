@@ -266,6 +266,11 @@ void OnFrontFlip() {
 		std::fflush(stdout);
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
+	if (step.entered || step.exited) {
+		std::printf("MovieLean: %s (movie %ux%u serial %u, %u lean flips before)\n", step.entered ? "enter" : "exit",
+		            s.movie.width, s.movie.height, s.movie.serial, step.exited ? s.lean_frames : 0u);
+		std::fflush(stdout);
+	}
 	s.window.flips++;
 	s.window.lean_flips += step.lean ? 1u : 0u;
 	s.window.enters += step.entered ? 1u : 0u;

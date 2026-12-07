@@ -7,6 +7,7 @@
 // LeanDropDraw / LeanDropDispatch / LeanFlip do), and a renderer stand-in that begins a rendering instance lazily at
 // the first draw into a target (as Kyty's dynamic rendering does), ends it at a dispatch or flip, and records every
 // label, fence, write and wait it executes.
+#include "graphics/host_gpu/renderer/drawPrep/certUncleanDiag.h"
 #include "graphics/host_gpu/renderer/movieLean.h"
 
 #include <cstdio>
@@ -541,6 +542,32 @@ int main() {
 		Counters zero;
 		CHECK(FormatLine(line, sizeof(line), "10s", {}, Phase::Off, zero) > 0 &&
 		      std::strstr(line, "movie off 0x0 (off)") != nullptr);
+	}
+	// ---- KYTY_CERT_UNCLEAN_DIAG tally (drawPrep/certUncleanDiag.h) ----
+	{
+		namespace D = Libs::Graphics::DrawPrep::CertUncleanDiag;
+		D::Tally t;
+		for (int i = 0; i < 50; i++) {
+			t.Note(0x10'0001'0040u + static_cast<uint64_t>(i) * 64u, 64, D::Image, 1000);
+		}
+		for (int i = 0; i < 20; i++) {
+			t.Note(0x20'0000'0000u, 256, D::Dirty | D::Publication, 2000);
+		}
+		t.Note(0x30'0000'0000u, 16, 0, 3000);
+		CHECK(t.Failures() == 71);
+		CHECK(t.ByReason(D::Image) == 50 && t.ByReason(D::Dirty | D::Publication) == 20 && t.ByReason(0) == 1);
+		auto top = t.Top(2);
+		CHECK(top.size() == 2 && t.Blocks() == 3);
+		CHECK(top[0].block == (0x10'0001'0040u >> 16u) && top[0].count == 50 && top[0].reasons == D::Image &&
+		      top[0].begin == 0x10'0001'0040u && top[0].size == 64 && top[0].first_seen == 1000);
+		CHECK(top[1].count == 20 && std::strcmp(D::ReasonName(top[1].reasons), "dirty|pub") == 0);
+		CHECK(std::strcmp(D::ReasonName(0), "clean-now") == 0);
+		// a new window keeps the age of a block it sees again
+		t.ResetWindow();
+		CHECK(t.Failures() == 0 && t.Blocks() == 0);
+		t.Note(0x10'0001'0000u, 8, D::Image, 9000);
+		top = t.Top(8);
+		CHECK(top.size() == 1 && top[0].first_seen == 1000 && top[0].count == 1);
 	}
 	std::printf("movie_lean_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;

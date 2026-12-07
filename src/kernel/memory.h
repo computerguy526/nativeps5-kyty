@@ -231,6 +231,10 @@ bool                   SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t siz
 bool               TryReadGpuBackingOverStaleImages(uint64_t vaddr, void* data, uint64_t size);
 // Diagnostics: RenderContext::DescribeGpuBackingForRead (GPU thread; "no GPU" without a renderer).
 std::string            DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size);
+// Diagnostics (KYTY_CERT_UNCLEAN_DIAG, GPU thread; 0 elsewhere): which exact clean predicate refuses
+// [vaddr, vaddr + size): bit 0 buffer GPU-dirty bytes, bit 1 a pending backing publication, bit 2 a
+// GPU-modified image over it.
+[[nodiscard]] uint32_t GpuUncleanReasons(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 // Upstream's descriptor-dependency reader (57cf08688/783d9f8d6): on the GPU thread, GPU-dirty
 // buffer bytes are read back first, then the backing is read.

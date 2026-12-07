@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drawPrep/adaptivePool.h"
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+#include "graphics/host_gpu/renderer/drawPrep/certUncleanDiag.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
@@ -1235,10 +1236,76 @@ static Coherence::CheckOutcome SummaryCheck(uint64_t from, std::span<const Coher
 	return exact;
 }
 
+// KYTY_CERT_UNCLEAN_DIAG=1 (diagnostic, default off, read once; certUncleanDiag.h): every
+// certunclean fallback is attributed to the first read range the exact predicates refuse, tallied
+// per 64 KiB block and printed every 10 s with the renderer's description of the top blocks. GPU
+// thread (commits).
+static bool CertUncleanDiagEnabled() {
+	static const bool enabled = [] {
+		const auto* value = EnvValue("KYTY_CERT_UNCLEAN_DIAG");
+		return value != nullptr && std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+static void NoteCertUnclean(const PreparedDraw& prepared) {
+	static CertUncleanDiag::Tally tally;
+	static uint64_t               window_start = 0;
+	uint64_t begin   = 0;
+	uint64_t size    = 0;
+	uint32_t reasons = 0;
+	(void)prepared.reads.AllClean([&](uint64_t address, uint64_t bytes) {
+		const auto why = LibKernel::Memory::GpuUncleanReasons(address, bytes);
+		if (why == 0) {
+			return true;
+		}
+		begin   = address;
+		size    = bytes;
+		reasons = why;
+		return false;
+	});
+	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                           std::chrono::steady_clock::now().time_since_epoch())
+	                                           .count());
+	if (reasons == 0 && !prepared.reads.Ranges().empty()) {
+		begin = prepared.reads.Ranges().front().begin;
+		size  = prepared.reads.Ranges().front().end - begin;
+	}
+	tally.Note(begin, size, reasons, now);
+	if (window_start == 0) {
+		window_start = now;
+	}
+	if (now - window_start < 10'000'000'000ull) {
+		return;
+	}
+	const auto top = tally.Top(8);
+	std::printf("CertUncleanDiag 10s: %" PRIu64 " certunclean, %zu blocks; dirty %" PRIu64 " pub %" PRIu64
+	            " image %" PRIu64 " mixed %" PRIu64 " clean-now %" PRIu64 "\n",
+	            tally.Failures(), tally.Blocks(), tally.ByReason(CertUncleanDiag::Dirty),
+	            tally.ByReason(CertUncleanDiag::Publication), tally.ByReason(CertUncleanDiag::Image),
+	            tally.Failures() - tally.ByReason(0) - tally.ByReason(CertUncleanDiag::Dirty) -
+	                tally.ByReason(CertUncleanDiag::Publication) - tally.ByReason(CertUncleanDiag::Image),
+	            tally.ByReason(0));
+	for (const auto& e: top) {
+		const auto age_s = static_cast<double>(now - e.first_seen) / 1e9;
+		std::printf("CertUncleanDiag top: block 0x%" PRIx64 "0000 %s n=%" PRIu64 " age %.0f s range 0x%" PRIx64
+		            "+0x%" PRIx64 " | %s\n",
+		            e.block, CertUncleanDiag::ReasonName(e.reasons), e.count, age_s, e.begin, e.size,
+		            e.reasons != 0 ? LibKernel::Memory::DescribeGpuBackingForRead(e.begin, e.size).c_str()
+		                           : "-");
+	}
+	std::fflush(stdout);
+	tally.ResetWindow();
+	window_start = now;
+}
+
 // The certificate part of Validate (draws) and ValidateDispatch: the shader map, then the log or
 // value check of every read. False with `failure` set when it does not hold.
 static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 	const auto fail = [&](Failure reason) {
+		if (reason == Failure::CertUnclean && CertUncleanDiagEnabled()) [[unlikely]] {
+			NoteCertUnclean(prepared);
+		}
 		failure = reason;
 		return false;
 	};

@@ -2909,6 +2909,19 @@ std::string DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
 	return GetGpuResources().DescribeGpuBackingForRead(vaddr, size);
 }
 
+uint32_t GpuUncleanReasons(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
+	    !Graphics::GuestGpu::IsGpuThread()) {
+		return 0;
+	}
+	auto&    resources = GetGpuResources();
+	uint32_t reasons   = 0;
+	reasons |= resources.GetBufferCache().HasGpuDirtyBytes(vaddr, size) ? 1u : 0u;
+	reasons |= resources.GetBufferCache().HasPendingBackingPublication(vaddr, size) ? 2u : 0u;
+	reasons |= resources.GetTextureCache().IsRegionGpuModified(vaddr, size) ? 4u : 0u;
+	return reasons;
+}
+
 uint64_t ClampRangeSizeQuiet(uint64_t vaddr, uint64_t size) {
 	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampRangeSize(vaddr, size) : 0;
 }
