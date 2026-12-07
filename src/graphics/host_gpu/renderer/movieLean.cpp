@@ -70,12 +70,13 @@ const Process& GetProcess() {
 			}
 			if (p.on) {
 				std::printf("MovieLean: on, mode %u (%s), streams %s, keep targets %s, keep %zu hashes, drop %zu hashes, "
-				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit\n",
+				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit (reads %u)\n",
 				            static_cast<unsigned>(p.cfg.mode),
 				            p.cfg.mode == Mode::Whitelist ? "draws by pass, dispatches by KEEP only"
 				                                          : "draws by pass, dispatches unless on DROP",
 				            streams[0] != '\0' ? streams : "any", rules[0] != '\0' ? rules : "-", p.cfg.keep.Size(),
-				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace, p.cfg.settle_ms);
+				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace, p.cfg.settle_ms,
+				            p.cfg.settle_reads);
 			} else {
 				std::printf("MovieLean: off (%s)\n", p.cfg.refused != nullptr ? p.cfg.refused : "?");
 			}
@@ -275,7 +276,9 @@ void OnFrontFlip() {
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
 	if (s.settle.OnFlip(process.cfg, step, now)) {
-		g_settle_armed.store(true, std::memory_order_relaxed);
+		if (process.cfg.settle_reads != 0) {
+			g_settle_armed.store(true, std::memory_order_relaxed);
+		}
 		g_settle_requested.fetch_add(1, std::memory_order_release);
 	}
 	if (step.entered || step.exited) {

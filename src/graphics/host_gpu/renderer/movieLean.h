@@ -40,11 +40,13 @@
 // the rest of the run (~600 draws/frame on the serial path, +5 ms/frame in game after the movie). So from the first lean
 // exit on, at the exit flip and then every KYTY_MOVIE_LEAN_SETTLE_MS (default 1000; 0 = off) of flips while not lean, the
 // resolver releases the GPU ownership of every superseded image (TextureCache::ReleaseSupersededGpuOwnership; at a flip,
-// on the GPU thread). The same sweep publishes the reads that failed a certificate since the last sweep on buffer
-// GPU-dirty bytes or a pending publication (KYTY_MOVIE_LEAN=2 leaves such ranges: per-draw constants GPU-dirty for minutes
-// with no GPU writer): RenderContext::SynchronizeGpuBackingForRead, the command processor's own read path (it downloads
-// GPU-dirty bytes as a guest read fault would and waits for pending publications). At most 64 ranges (4 KiB pages) a
-// sweep. Counted in the 10 s line ("settle").
+// on the GPU thread). KYTY_MOVIE_LEAN_SETTLE_READS=1 (default 0, EXPERIMENTAL): the same sweep also publishes the reads
+// that failed a certificate since the last sweep on buffer GPU-dirty bytes or a pending publication (KYTY_MOVIE_LEAN=2
+// leaves such ranges: per-draw constants GPU-dirty for minutes with no GPU writer) through
+// RenderContext::SynchronizeGpuBackingForRead, the command processor's own read path; at most 64 ranges (4 KiB pages)
+// a sweep. Off by default: both title runs with it (mode 2) ended at the cinematic's start in an image upload from
+// unmapped guest memory (an EXIT and a SIGBUS in BufferCache::ObtainBufferForImage), a failure seen in 1 of 60 runs
+// without it. Counted in the 10 s line ("settle").
 //
 // Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
 // KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),
@@ -240,6 +242,7 @@ struct Config {
 	uint32_t            stale_ms    = 100;
 	uint32_t            trace       = 0;
 	uint32_t            settle_ms   = 1000; // 0: no lean exit settle
+	uint32_t            settle_reads = 0;   // 1: the sweep also publishes refused buffer reads (experimental)
 	// Why the mode stays off although asked for (nullptr: fine).
 	const char* refused = nullptr;
 
@@ -293,6 +296,7 @@ inline Config ParseConfig(EnvFn env) {
 	number("KYTY_MOVIE_LEAN_STALE_MS", cfg.stale_ms, 1, 10000);
 	number("KYTY_MOVIE_LEAN_TRACE", cfg.trace, 0, 16);
 	number("KYTY_MOVIE_LEAN_SETTLE_MS", cfg.settle_ms, 0, 600000);
+	number("KYTY_MOVIE_LEAN_SETTLE_READS", cfg.settle_reads, 0, 1);
 	if (cfg.refused == nullptr && !cfg.Armed()) {
 		cfg.refused = "no keep rule (KYTY_MOVIE_LEAN_KEEP_RT or KYTY_MOVIE_LEAN_KEEP)";
 	}
@@ -634,7 +638,7 @@ void NoteResolverOp(ResolverOp op) noexcept;
 [[nodiscard]] bool SettleDue() noexcept;
 // The sweep's result (TextureCache::ReleaseSupersededGpuOwnership, reads published), for the 10 s line.
 void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept;
-// A lean period has ended in this run and the settle is on (one relaxed load).
+// A lean period has ended in this run and KYTY_MOVIE_LEAN_SETTLE_READS=1 (one relaxed load).
 [[nodiscard]] bool SettleArmed() noexcept;
 // A certificate read refused for buffer GPU-dirty bytes / a pending publication (commit, GPU thread).
 void NoteUncleanRead(uint64_t begin, uint64_t size) noexcept;

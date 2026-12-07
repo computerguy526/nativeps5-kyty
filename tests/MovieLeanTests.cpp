@@ -676,7 +676,11 @@ int main() {
 		const auto on  = LeanCfg();
 		auto       off = on;
 		off.settle_ms  = 0;
-		CHECK(on.settle_ms == 1000);
+		CHECK(on.settle_ms == 1000 && on.settle_reads == 0);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_READS", "1"}})
+		          .settle_reads == 1);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_READS", "2"}})
+		          .mode == Mode::Off);
 		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_MS", "0"}})
 		          .settle_ms == 0);
 		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_MS", "250"}})
