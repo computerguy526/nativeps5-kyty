@@ -12,7 +12,7 @@
 // pages stay CPU-dirty, so the write does not fault). With the audit the command processor keeps
 // its own copy of the bytes when it defers one (BufferCache::TryDeferStreamCopy, before the copy is
 // encoded) and the recorder compares the bytes it copied with it (CommandRecorder hostCopy). Each
-// difference is counted by kind; the first ones are logged on stderr (interleaved with the
+// difference is counted by kind; up to 8 per flip are logged on stderr (interleaved with the
 // [kyty-dump] frame lines) with the guest range, the binding (program hash, stage, slot), the flips
 // at the defer and at the copy and the first differing dwords. Also counted: guest unmaps that let a
 // deferred copy over their range stay pending (=1 skipped the drain), and a line per flip with any.

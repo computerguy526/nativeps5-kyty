@@ -65,6 +65,7 @@ std::atomic<uint64_t> g_counts[CounterCount] {};
 std::atomic<uint64_t> g_lag_max_ns {0};
 std::atomic<uint64_t> g_lag_max_flips {0};
 std::atomic<uint32_t> g_change_lines {0};
+std::atomic<uint32_t> g_flip_lines {0}; // change lines since the last flip
 std::atomic<uint32_t> g_unmap_lines {0};
 
 void Add(Counter c, uint64_t n = 1) {
@@ -199,8 +200,12 @@ void Check(const void* destination, uint64_t source, uint64_t size, bool unreada
 	if (kind == Kind::Same || kind == Kind::CpUnreadable) {
 		return;
 	}
+	// At most 8 lines per flip (so every part of a run is covered), 30,000 in all.
+	if (g_flip_lines.fetch_add(1, std::memory_order_relaxed) >= 8) {
+		return;
+	}
 	const auto line = g_change_lines.fetch_add(1, std::memory_order_relaxed);
-	if (line >= 400 && (line % 50) != 0) {
+	if (line >= 30000) {
 		return;
 	}
 	char cp_words[64];
@@ -243,6 +248,7 @@ void NoteUnmap(uint64_t vaddr, uint64_t size, bool drain_skipped, bool pending_c
 
 void NoteFlip() {
 	const uint64_t flip = g_flip.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_flip_lines.store(0, std::memory_order_relaxed);
 	uint64_t       now[CounterCount];
 	for (uint32_t i = 0; i < CounterCount; i++) {
 		now[i] = g_counts[i].load(std::memory_order_relaxed);
