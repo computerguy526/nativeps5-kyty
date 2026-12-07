@@ -3386,6 +3386,7 @@ void TestSamplerPhiResolve() {
     SecondEntry,      // mutant: the sample block is also entered from the tail
     LoopBounded,      // loop: header Phi [0, entry], [S#, latch]; counter 0 < 8 cannot exit first
     LoopUnbounded,    // loop: unknown exit condition, the entry zero may reach the sample
+    HostSelect,       // the exit branch is host-evaluable: the existing runtime select stays
   };
   struct Built {
     std::unique_ptr<Fixture> fixture;
@@ -3481,8 +3482,15 @@ void TestSamplerPhiResolve() {
       guard->AddBranch(tail);
       sample->AddBranch(tail);
       if (shape == Shape::SecondEntry) tail->AddBranch(sample);
-      branch(0, f.Emit(ValueOpcode::INotEqual32, {f.UserData(20), Value(0u)}), 1, 2);
-      const auto exit_exec = shape == Shape::GuestZero ? f.UserData(22)
+      // The early exit is per lane (a kill), so the host cannot select the incoming value
+      // (LowerDescriptorPhi); HostSelect branches on user data instead.
+      branch(0,
+             shape == Shape::HostSelect
+                 ? f.Emit(ValueOpcode::INotEqual32, {f.UserData(20), Value(0u)})
+                 : f.Emit(ValueOpcode::IEqual32, {f.Emit(ValueOpcode::LaneId), Value(0u)}),
+             1, 2);
+      const auto exit_exec = shape == Shape::GuestZero || shape == Shape::HostSelect
+                                 ? f.UserData(22)
                              : shape == Shape::LiveExitLanes ? Value(1u)
                                                              : Value(0u);
       std::array<Value, 4> exit_words;
@@ -3606,6 +3614,22 @@ void TestSamplerPhiResolve() {
           "KYTY_SAMPLER_PHI dropped a loop entry value that can exit at once");
   for (const auto shape : {Shape::Filler, Shape::FillerReloads, Shape::LoopBounded}) {
     refuses(shape, false, "a sampler Phi resolved without KYTY_SAMPLER_PHI");
+  }
+  // A host-evaluable exit branch: the host selects the incoming S# (zero when the exit is taken),
+  // with or without the switch; KYTY_SAMPLER_PHI only acts on an S# that fails as it is.
+  for (const bool enabled : {false, true}) {
+    const auto built = build(Shape::HostSelect, enabled);
+    for (const uint32_t taken : {0u, 1u}) {
+      auto data = user_data;
+      data[20] = taken;
+      DescriptorValue selected;
+      Check(SrtWalker(built.plan, {.user_data = data})
+                    .EvaluateDescriptor(built.plan.info.samplers[0].source, selected) &&
+                (taken != 0u ? std::equal(data.begin(), data.begin() + 4, selected.dwords.begin())
+                             : std::all_of(selected.dwords.begin(), selected.dwords.begin() + 4,
+                                           [](uint32_t word) { return word == 0u; })),
+            "KYTY_SAMPLER_PHI changed the host-selected S# of an evaluable branch");
+    }
   }
 }
 
