@@ -227,8 +227,8 @@ int main() {
 	// ---- lists ----
 	{
 		HashSet h;
-		CHECK(h.Parse("f124ef1988332aca, 0x54F5A55072630E39,a1") && h.Size() == 3);
-		CHECK(h.Contains(0xf124ef1988332acaull) && h.Contains(0x54f5a55072630e39ull) && h.Contains(0xa1));
+		CHECK(h.Parse("0123456789abcdef, 0xFEDCBA9876543210,a1") && h.Size() == 3);
+		CHECK(h.Contains(0x0123456789abcdefull) && h.Contains(0xfedcba9876543210ull) && h.Contains(0xa1));
 		CHECK(!h.Contains(0) && !h.Contains(0xa2));
 		CHECK(h.Parse("a1,a1,,a1") && h.Size() == 1);
 		CHECK(!h.Parse("a1,zz") && h.Empty());
