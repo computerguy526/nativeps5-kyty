@@ -101,6 +101,7 @@ constexpr uint32_t kStickyLateEvents = 2;  // R5: late events that make a progra
 constexpr uint32_t kSlots            = 8;  // R4: download slots (FaultManager::BdaSlots)
 constexpr uint64_t kCachePageSize    = uint64_t {1} << 14; // BufferCache::CACHING_PAGESIZE
 constexpr uint64_t kStorePageSize    = 4096;               // R2 publication granule
+constexpr uint64_t kStorePredictGranule = uint64_t {1} << 16;  // lazyset3: store prediction block
 // R6: a lazy settle downloads the store log's prefix (BufferCache::BDA_STORE_LOG_PREFIX) plus this
 // many entries past it (its slot's tail window); a program whose settles logged more stays
 // synchronous (the synchronous settle fetches any tail).
@@ -317,12 +318,34 @@ public:
 				clipped++;
 			}
 		}
-		pending.store         = p.store;
+		// lazyset3: store pages are predicted per 64 KiB block (the guest maps direct memory in 64 KiB
+		// pieces), not per 4 KiB page: lzv2 saw 18 late store pages from a slowly walking page set.
+		// Over-marking is safe (a publication a reader waits on, never an extra byte copied).
+		for (const auto page: p.store.Pages()) {
+			const auto block = page & ~(kStorePredictGranule - 1);
+			pending.store.AddRange(block, block + kStorePredictGranule, kStorePageSize);
+		}
 		pending.store_history = !p.store.Empty();
 		m_window.predicted_cache_pages += pending.cache.Size();
 		m_window.predicted_store_pages += pending.store.Size();
 		m_window.clipped_pages += clipped;
 		return pending;
+	}
+
+	// lazyset3 diagnostics: the pages CountLate counts (cache page base / store page base, first 16).
+	struct LatePage { uint64_t address; bool store; };
+	[[nodiscard]] static std::vector<LatePage> LatePages(const Pending& prediction, const Observed& observed) {
+		std::vector<LatePage> out;
+		PageSet seen, seen_store;
+		for (const auto page: observed.cache_pages) {
+			const auto base = PageOf(page, kCachePageSize);
+			if (seen.Add(base) && !prediction.cache.Contains(base) && out.size() < 16) out.push_back({base, false});
+		}
+		for (const auto address: observed.store_addresses) {
+			const auto base = PageOf(address, kStorePageSize);
+			if (seen_store.Add(base) && !prediction.store.Contains(base) && out.size() < 16) out.push_back({base, true});
+		}
+		return out;
 	}
 
 	// Pages written outside a prediction (R5); tail_lost stores count as late store pages.

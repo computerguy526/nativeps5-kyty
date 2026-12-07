@@ -10563,11 +10563,36 @@ void BufferCache::ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pend
                                  const FaultManager::BdaWrites& writes) {
 	const auto observed = BdaLazyOps::ObservedOf(writes);
 	const auto late     = m_bda_lazy.Settled(shader_hash, prediction, observed);
-	if (late.Any() && FirstBdaWriteNote(shader_hash, 6)) {
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "KYTY_BDA_LAZY_SETTLE verify: CS shader 0x{:016x} wrote {} cache page(s) and {} store page(s) "
-		    "outside the prediction the on mode would have used (late).\n",
-		    shader_hash, late.cache, late.store));
+	if (late.Any() && prediction != nullptr) {
+		// lazyset3: name the late pages (global budget 24 lines): address, kind, the cache buffer holding it, whether
+		// that buffer touches a predicted page, distance to the nearest predicted page of the same kind.
+		static uint32_t budget = 24;
+		for (const auto& lp: BdaLazySettle::Tracker::LatePages(*prediction, observed)) {
+			if (budget == 0) {
+				break;
+			}
+			budget--;
+			uint64_t    buf_begin = 0, buf_end = 0;
+			for (const auto& [vaddr, id]: m_buffers) {
+				const auto size = m_slot_buffers[id].Size();
+				if (lp.address >= vaddr && lp.address < vaddr + size) {
+					buf_begin = vaddr;
+					buf_end   = vaddr + size;
+					break;
+				}
+			}
+			const auto&    set  = lp.store ? prediction->store : prediction->cache;
+			const uint64_t gran = lp.store ? BdaLazySettle::kStorePageSize : BdaLazySettle::kCachePageSize;
+			uint64_t       dist = ~uint64_t {0};
+			const auto     it   = set.Pages().lower_bound(lp.address);
+			if (it != set.Pages().end()) dist = *it - lp.address;
+			if (it != set.Pages().begin()) dist = std::min<uint64_t>(dist, lp.address - *std::prev(it) );
+			const bool buffer_hit = buf_end != 0 && prediction->cache.Intersects(buf_begin, buf_end - buf_begin, BdaLazySettle::kCachePageSize);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "KYTY_BDA_LAZY_SETTLE verify: LATE CS 0x{:016x} {} page 0x{:x} (gran {}) buffer [0x{:x},0x{:x}) {} predicted-buffer-hit {} nearest-predicted {} B\n",
+			    shader_hash, lp.store ? "store" : "cache", lp.address, gran, buf_begin, buf_end,
+			    buf_end == 0 ? "NO-BUFFER" : "in-buffer", buffer_hit ? 1 : 0, dist));
+		}
 	}
 }
 

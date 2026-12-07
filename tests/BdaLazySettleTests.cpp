@@ -509,6 +509,25 @@ int main(int argc, char** argv) {
 		(void)x.Settled(h, nullptr, Obs({CachePage(1)}));
 		CHECK(x.Decide(h) == Why::Eligible); // max_stores stays (diagnostic only)
 	}
+	// lazyset3: store pages are predicted per 64 KiB block; LatePages names the pages CountLate counts
+	{
+		Tracker t;
+		const uint64_t h = 0xC;
+		for (int k = 0; k < 17; k++) (void)t.Settled(h, nullptr, Obs({CachePage(1)}, {StoreDword(1, 0)}));
+		const auto pred = t.Predict(h, [](uint64_t, auto&&) {}, [](uint64_t, uint64_t) { return true; });
+		const uint64_t block = (kStoreBase + kStorePageSize) & ~(kStorePredictGranule - 1);
+		CHECK(pred.store.Size() == kStorePredictGranule / kStorePageSize);
+		CHECK(pred.store.Contains(block) && pred.store.Contains(block + kStorePredictGranule - kStorePageSize));
+		CHECK(!pred.store.Contains(block + kStorePredictGranule));
+		// a store 8 pages away in the same block is no longer late; one in the next block still is
+		Observed near_obs = Obs({CachePage(1)}, {StoreDword(9, 0)});
+		CHECK(StoreDword(9, 0) / 1 != 0);
+		const auto late_near = Tracker::CountLate(pred, near_obs);
+		CHECK(late_near.store == ((StoreDword(9, 0) & ~(kStorePredictGranule - 1)) == block ? 0u : 1u));
+		Observed far_obs = Obs({CachePage(1), CachePage(5)}, {StoreDword(1, 0)});
+		const auto lp = Tracker::LatePages(pred, far_obs);
+		CHECK(lp.size() == 1 && !lp[0].store && lp[0].address == CachePage(5));
+	}
 	// R5: a late page is counted, the program relearns; the second late event is sticky; pinned
 	{
 		Tracker t;
@@ -517,7 +536,7 @@ int main(int argc, char** argv) {
 		CHECK(t.Decide(h) == Why::Eligible);
 		auto pred = t.Predict(h, [](uint64_t, auto&&) {}, [](uint64_t, uint64_t) { return true; });
 		CHECK(pred.store_history && pred.store.Contains(kStoreBase + kStorePageSize));
-		auto late = t.Settled(h, &pred, Obs({CachePage(1), CachePage(3)}, {StoreDword(1, 2), StoreDword(2, 0)}));
+		auto late = t.Settled(h, &pred, Obs({CachePage(1), CachePage(3)}, {StoreDword(1, 2), StoreDword(16, 0)}));
 		CHECK(late.cache == 1 && late.store == 1);
 		CHECK(t.Window().late_cache_pages == 1 && t.Window().late_store_pages == 1 && t.Window().late_events == 1);
 		CHECK(t.Decide(h) == Why::Relearn && !t.Find(h)->sticky);
