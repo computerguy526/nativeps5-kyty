@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -398,6 +399,7 @@ struct Counters {
 	uint64_t                       fence_cache_bytes = 0, fence_image = 0;
 	// On: settles run lazily on their fence; programs made synchronous by a miss (F7).
 	uint64_t                       lazy = 0, sticky_new = 0;
+	uint64_t                       flips_gated = 0; // F5 gate: flips recorded with pending settles
 	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
 	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
 	uint64_t                       certify_ns = 0;
@@ -418,12 +420,12 @@ inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, doubl
 	const auto w = [&](Why why) { return u(c.why[static_cast<size_t>(why)]); };
 	return std::snprintf(
 	    out, cap,
-	    "BdaFence %.0fs: mode %s | settles %llu eligible %llu cert valid %llu lazy %llu sticky-new %llu (first %llu ineligible %llu empty %llu "
+	    "BdaFence %.0fs: mode %s | settles %llu eligible %llu cert valid %llu lazy %llu sticky-new %llu flips gated %llu (first %llu ineligible %llu empty %llu "
 	    "overflow %llu shape %llu conflict %llu context %llu value %llu unreadable %llu extent %llu) | fences %llu "
 	    "%llu KiB (cache %llu KiB) %llu ranges %llu V# image-overlap %llu | fence miss %llu settles (cache pages %llu, store dwords %llu) | witness "
 	    "entries avg %.0f max %llu words %llu | certify %.3f ms | readers in fence by age <1/1-5/5-15/>15 ms: read "
 	    "%llu/%llu/%llu/%llu write %llu/%llu/%llu/%llu raw %llu/%llu/%llu/%llu",
-	    seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.valid), u(c.lazy), u(c.sticky_new), w(Why::First),
+	    seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.valid), u(c.lazy), u(c.sticky_new), u(c.flips_gated), w(Why::First),
 	    w(Why::Ineligible),
 	    w(Why::Empty), w(Why::Overflow), w(Why::Shape), w(Why::Conflict), w(Why::Context), w(Why::Value),
 	    w(Why::Unreadable), w(Why::Extent), u(c.fences), u(c.fence_bytes / 1024u), u(c.fence_cache_bytes / 1024u),
@@ -434,6 +436,48 @@ inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, doubl
 	    u(c.read_age[1]), u(c.read_age[2]), u(c.read_age[3]), u(c.write_age[0]), u(c.write_age[1]),
 	    u(c.write_age[2]), u(c.write_age[3]), u(c.raw_age[0]), u(c.raw_age[1]), u(c.raw_age[2]), u(c.raw_age[3]));
 }
+
+// F5 flip gate (KYTY_BDA_FENCE_FLIP=gate with KYTY_BDA_FENCE=1): a flip recorded while lazy settles are
+// pending completes (VideoOut::CompleteFlip, its guest-visible point) only after the GPU thread finished
+// the settles its tick covers. The completion runner moves a gated request to `ready` when the flip's
+// tick completed and wakes the GPU thread, which finishes the completed settles, then completes the
+// ready flips (Sync::ServiceBdaFenceFlips; also called inside the flip-queue waits the GPU thread may
+// block in, so a full flip queue cannot deadlock). Thread-safe bookkeeping only.
+class FlipGate {
+public:
+	void Gate(uint64_t request) {
+		std::scoped_lock lock(m_mutex);
+		m_gated.push_back(request);
+	}
+	// The completion runner: true when `request` was gated (now ready; the caller wakes the GPU thread).
+	bool TakeGated(uint64_t request) {
+		std::scoped_lock lock(m_mutex);
+		const auto it = std::find(m_gated.begin(), m_gated.end(), request);
+		if (it == m_gated.end()) return false;
+		m_gated.erase(it);
+		m_ready.push_back(request);
+		return true;
+	}
+	// The GPU thread: the ready requests, oldest first (cleared).
+	std::vector<uint64_t> TakeReady() {
+		std::scoped_lock lock(m_mutex);
+		std::vector<uint64_t> out;
+		out.swap(m_ready);
+		return out;
+	}
+	[[nodiscard]] bool AnyReady() {
+		std::scoped_lock lock(m_mutex);
+		return !m_ready.empty();
+	}
+	[[nodiscard]] size_t Gated() {
+		std::scoped_lock lock(m_mutex);
+		return m_gated.size();
+	}
+
+private:
+	std::mutex            m_mutex;
+	std::vector<uint64_t> m_gated, m_ready;
+};
 
 } // namespace Libs::Graphics::BdaFence
 

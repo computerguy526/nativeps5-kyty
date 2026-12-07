@@ -6161,6 +6161,17 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
 	// nps5 lazyset R4 (KYTY_BDA_LAZY_SETTLE): pending lazy settles finish at the frame boundary.
 	m_renderer.GetBufferCache().BdaLazyAtFlip();
+	// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): with settles still pending the flip's completion waits
+	// for them (Sync::ServiceBdaFenceFlips on this thread, also inside the flip-queue waits), and a
+	// flip label is deferred behind them (TryDeferLabel's lazy-settle rule).
+	const bool fence_gate = m_renderer.GetBufferCache().BdaFenceFlipGated();
+	if (BufferCache::BdaFenceFlipGateMode()) {
+		static std::once_flag service_once;
+		std::call_once(service_once, [this] {
+			m_renderer.GetVideoOut().SetFlipWaitService(
+			    [](void* renderer) { Sync::ServiceBdaFenceFlips(*static_cast<RenderContext*>(renderer)); }, &m_renderer);
+		});
+	}
 	if (CertSettle::Enabled()) [[unlikely]] {
 		CertSettleAtFlip(m_renderer);
 	}
@@ -6233,6 +6244,9 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 			auto& command = CurrentBuffer();
 			auto  request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 			                                          flip.flip_mode, flip.flip_arg);
+			if (fence_gate) {
+				m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+			}
 			Sync::WriteAtEndOfPipeOnlyFlip(m_submit_id, command, flip.handle, flip.index,
 			                               flip.flip_mode, flip.flip_arg, request);
 			GetScheduler().Flush();
@@ -6256,13 +6270,17 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 				     reinterpret_cast<uint64_t>(dst_gpu_addr), value);
 			}
 
-			if (!DeferFlipLabel(dst_gpu_addr, value, false)) {
+			if (!DeferFlipLabel(dst_gpu_addr, value, false) &&
+			    !(fence_gate && TryDeferLabel(dst_gpu_addr, value, sizeof(value), false, 0))) {
 				StreamCopyDefer::NoteGuestWrite(op.dst, sizeof(value));
 				std::memcpy(Guest::Host(dst_gpu_addr), &value, sizeof(value));
 				NoteCpWrite(op.dst, sizeof(value));
 			}
 			auto request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 			                                         flip.flip_mode, flip.flip_arg);
+			if (fence_gate) {
+				m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+			}
 			Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command,
 			                                 static_cast<uint32_t*>(dst_gpu_addr), value,
 			                                 flip.handle, flip.index, flip.flip_mode,
@@ -6295,10 +6313,14 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 			if (eop_event_type != 0x00000004 || cache_action != 0x00000038) {
 				EXIT("unknown event type\n");
 			}
-			if (DeferFlipLabel(dst_gpu_addr, value, true)) {
+			if (DeferFlipLabel(dst_gpu_addr, value, true) ||
+			    (fence_gate && TryDeferLabel(dst_gpu_addr, value, sizeof(value), true, 0))) {
 				// The deferred label raises the flip's interrupt after its write.
 				auto request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 				                                         flip.flip_mode, flip.flip_arg);
+				if (fence_gate) {
+					m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+				}
 				Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command,
 				                                 static_cast<uint32_t*>(dst_gpu_addr), value,
 				                                 flip.handle, flip.index, flip.flip_mode,
@@ -6342,8 +6364,12 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
 
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): a CPU flip behind pending settles is gated as well.
+	if (m_renderer.GetBufferCache().BdaFenceFlipGated()) {
+		m_renderer.GetBufferCache().BdaFenceGateFlip(request_id);
+	}
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [this, request_id] { Sync::CompleteFlipFromRunner(m_renderer, request_id); });
 	GetScheduler().Flush();
 	CpFlipHooks();
 	CpDecide::Report();

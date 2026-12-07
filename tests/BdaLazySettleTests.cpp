@@ -93,6 +93,13 @@ struct World {
 	// settles lazily on its fence = its pages plus a neighbour (a superset, as the V# extent is);
 	// fence_drop: the mutant fence loses one written page.
 	bool        fence = false, fence_drop = false;
+	// F5 gate (KYTY_BDA_FENCE_FLIP=gate): a flip does not finish pending settles; its completion (the
+	// guest-visible point) waits for the flip's tick and then finishes the completed settles first.
+	// gate_no_finish: the mutant completion that skips the finish.
+	bool        flip_gate = false, gate_no_finish = false;
+	struct GatedFlip { uint64_t tick = 0; std::map<uint64_t, uint64_t> required; };
+	std::deque<GatedFlip> gated_flips;
+	int flip_stale = 0, flips_completed = 0, flip_waits = 0;
 	ModelFaults faults;
 	Tracker     t;
 
@@ -264,6 +271,15 @@ struct World {
 	}
 	// The completion runner + GPU thread: deferred labels whose tick completed are written.
 	void ServiceLabels() {
+		while (!gated_flips.empty() && Complete(gated_flips.front().tick)) {
+			if (!gate_no_finish) (void)Finish(t, *this, 0, Force::None);
+			for (const auto& [addr, idv]: gated_flips.front().required) {
+				const auto it = guest.find(addr);
+				if ((it == guest.end() ? 0 : it->second) < idv) flip_stale++;
+			}
+			flips_completed++;
+			gated_flips.pop_front();
+		}
 		while (!deferred.empty() && Complete(deferred.front().tick)) {
 			if (!faults.label_without_finish) (void)Finish(t, *this, 0, Force::None);
 			written_labels.push_back({deferred.front().n, guest});
@@ -317,6 +333,13 @@ struct World {
 		for (int w = 0; w < kDwords; w++) guest[StoreDword(p, w)] = remap_id; // a new allocation (same sequence as ids)
 	}
 	void DoFlip() {
+		if (lazy && fence && flip_gate) {
+			t.Flip();
+			(void)Finish(t, *this, 0, Force::None); // completed ones only: no wait at the flip
+			if (t.HasPending()) gated_flips.push_back({cur, Required()});
+			ServiceLabels();
+			return;
+		}
 		if (lazy && !faults.no_flip_hook) AtFlip(t, *this, false);
 		ServiceLabels();
 	}
@@ -330,12 +353,14 @@ struct World {
 // One seeded schedule on both worlds; returns false when they disagree.
 struct ScheduleResult {
 	bool equal = true;
+	int  flips_completed = 0;
 	int  lazy_settles = 0, crashes = 0, max_pending = 0;
 	Counters counters;
 };
 
 ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, bool with_unmaps, bool wide,
-                           bool late_programs, bool fence = false, bool fence_drop = false) {
+                           bool late_programs, bool fence = false, bool fence_drop = false, bool flip_gate = false,
+                           bool gate_no_finish = false) {
 	Rng rng {seed * 2654435761ull + 17};
 	std::vector<ProgramDef> programs(3);
 	for (int k = 0; k < 3; k++) {
@@ -352,6 +377,8 @@ ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, 
 	lz.faults = faults;
 	lz.fence      = fence;
 	lz.fence_drop = fence_drop;
+	lz.flip_gate      = flip_gate;
+	lz.gate_no_finish = gate_no_finish;
 	ScheduleResult r;
 	uint64_t id = 0, label = 0; // id: dispatches and remaps share one sequence (newer = larger)
 	for (int step = 0; step < 400; step++) {
@@ -424,6 +451,8 @@ ScheduleResult RunSchedule(uint64_t seed, Mode mode, const ModelFaults& faults, 
 	} else if (!wide && lz.owned != ref.owned) { r.equal = false; WHY("final owned differs\n"); }
 	if (lz.written_labels.size() != ref.written_labels.size()) WHY("label counts %zu vs %zu\n", lz.written_labels.size(), ref.written_labels.size());
 	if (lz.crashes != 0) r.equal = false;
+	if (lz.flip_stale != 0) { r.equal = false; WHY("a gated flip completed before %d store(s)\n", lz.flip_stale); }
+	r.flips_completed = lz.flips_completed;
 	r.lazy_settles = static_cast<int>(lz.t.Window().lazy);
 	r.crashes      = lz.crashes;
 	r.max_pending  = lz.max_pending;
@@ -868,6 +897,23 @@ int main(int argc, char** argv) {
 		t.Push(cache_only);
 		CHECK(t.LabelMustDeferAny());
 		CHECK(!t.LabelMustDefer()); // the old rule (mutant "defer only with store history") misses it
+		// F5 gate: 2,000 schedules where flips never wait; every gated flip completes after the stores
+		// recorded before it; the mutant completion without the finish is caught.
+		int gate_unequal = 0, gated = 0, gate_forced = 0;
+		for (uint64_t seed = 1; seed <= 2000; seed++) {
+			const auto r = RunSchedule(seed, Mode::On, {}, (seed % 2) == 0, false, false, true, false, true);
+			gate_unequal += r.equal ? 0 : 1;
+			gated += r.flips_completed;
+			gate_forced += static_cast<int>(r.counters.forced_flip);
+		}
+		CHECK(gate_unequal == 0);
+		CHECK(gated > 1000);
+		CHECK(gate_forced == 0); // the flip itself never waits
+		int gate_caught = 0;
+		for (uint64_t seed = 1; seed <= 400; seed++) {
+			gate_caught += RunSchedule(seed, Mode::On, {}, false, false, false, true, false, true, true).equal ? 0 : 1;
+		}
+		CHECK(gate_caught > 0);
 	}
 	std::printf("bda_lazy_settle_tests: %d checks, %d failed\n", g_checks, g_failed);
 	int rc = g_failed == 0 ? 0 : 1;

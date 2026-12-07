@@ -366,6 +366,18 @@ void TestLine() {
 	      "reader age buckets");
 }
 
+void TestFlipGate() {
+	FlipGate gate;
+	Check(!gate.TakeGated(5), "flip gate: an ungated request completes directly");
+	gate.Gate(5);
+	gate.Gate(6);
+	Check(gate.Gated() == 2 && !gate.AnyReady(), "flip gate: two gated, none ready");
+	Check(gate.TakeGated(6) && gate.TakeGated(5) && gate.AnyReady(), "flip gate: completed ticks move to ready");
+	const auto ready = gate.TakeReady();
+	Check(ready == std::vector<uint64_t> {6, 5} && !gate.AnyReady() && gate.Gated() == 0, "flip gate: ready taken once, in order");
+	Check(!gate.TakeGated(5), "flip gate: a request is gated once");
+}
+
 } // namespace
 
 int main() {
@@ -378,6 +390,7 @@ int main() {
 	TestMissCheck();
 	TestScheduleModel();
 	TestLine();
+	TestFlipGate();
 	std::printf("bda_fence_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

@@ -774,9 +774,18 @@ private:
 		bool              has_context = false;
 	};
 	std::deque<BdaFencePendingContext> m_bda_fence_pending;
+	BdaFence::FlipGate m_bda_flip_gate;
 public:
 	// KYTY_BDA_FENCE=1: a lazy settle is pending (EOP interrupts then take the GPU-thread hop, F4).
 	[[nodiscard]] bool BdaFenceHasPending() const { return BdaFenceMode() == BdaFence::Mode::On && m_bda_lazy.HasPending(); }
+	// F5 flip gate (KYTY_BDA_FENCE_FLIP=gate): on, and whether this flip must wait for pending settles.
+	[[nodiscard]] static bool BdaFenceFlipGateMode();
+	[[nodiscard]] bool        BdaFenceFlipGated() const { return BdaFenceFlipGateMode() && BdaFenceHasPending(); }
+	void                      BdaFenceGateFlip(uint64_t request) {
+		m_bda_flip_gate.Gate(request);
+		m_bda_fence_window.flips_gated++;
+	}
+	[[nodiscard]] BdaFence::FlipGate& BdaFenceFlipGate() { return m_bda_flip_gate; }
 private:
 	std::unordered_map<uint64_t, BdaFenceProgram> m_bda_fence_programs;
 	BdaFence::Counters                            m_bda_fence_window;

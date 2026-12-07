@@ -296,6 +296,29 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	uint64_t             m_next_request_id = 1;
+
+public:
+	// nps5 ryfence F5: the wait service (VideoOutDriver::SetFlipWaitService).
+	std::atomic<void (*)(void*)> m_wait_service {nullptr};
+	std::atomic<void*>           m_wait_service_user {nullptr};
+	// Waits on `cv` until `done()`; with a service, in 1 ms steps, calling it unlocked in between.
+	template <typename Done>
+	void ServicedWait(Common::CondVar& cv, Done&& done) {
+		while (!done()) {
+			auto* service = m_wait_service.load(std::memory_order_acquire);
+			if (service == nullptr) {
+				cv.Wait(&m_mutex);
+				continue;
+			}
+			m_mutex.Unlock();
+			service(m_wait_service_user.load(std::memory_order_acquire));
+			m_mutex.Lock();
+			if (done()) {
+				break;
+			}
+			(void)cv.WaitFor(&m_mutex, 1000);
+		}
+	}
 };
 
 struct VideoOutDriver::Impl {
@@ -1820,14 +1843,17 @@ void FlipQueue::Complete(uint64_t request_id) {
 void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 	Common::LockGuard lock(m_mutex);
 	auto belongs_to_port = [&cfg](const auto& request) { return request.cfg == &cfg; };
-	while (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
-	           std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port) >=
-	       VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+	ServicedWait(m_submit_slot_cond_var, [&] {
+		if (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
+		        std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port) <
+		    VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+			return true;
+		}
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
-		m_submit_slot_cond_var.Wait(&m_mutex);
-	}
+		return false;
+	});
 }
 
 // `before`: only requests older than this id count (KYTY_FLIP_WATERMARK; UINT64_MAX: all). The
@@ -1843,9 +1869,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index, uint64_t before) {
 		return std::any_of(m_requests.begin(), m_requests.end(), matches) ||
 		       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
 	};
-	while (has_request()) {
-		m_done_cond_var.Wait(&m_mutex);
-	}
+	ServicedWait(m_done_cond_var, [&] { return !has_request(); });
 }
 
 bool FlipQueue::IsPending(VideoOutConfig& cfg, int index, uint64_t before) {
@@ -2472,6 +2496,12 @@ void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& b
 
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {
 	m_impl->GetFlipQueue().Complete(request_id);
+}
+
+void VideoOutDriver::SetFlipWaitService(void (*service)(void*), void* user) {
+	auto& queue = m_impl->GetFlipQueue();
+	queue.m_wait_service_user.store(user, std::memory_order_release);
+	queue.m_wait_service.store(service, std::memory_order_release);
 }
 
 void VideoOutDriver::WaitForSubmitSlot(int handle) {

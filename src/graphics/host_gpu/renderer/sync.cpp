@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/sync.h"
 
+#include "graphics/guest_gpu/graphicsRun.h"
+
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -157,6 +159,48 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	}
 }
 
+void ServiceBdaFenceFlips(RenderContext& renderer) {
+	if (!GuestGpu::IsGpuThread()) {
+		return;
+	}
+	auto& cache = renderer.GetBufferCache();
+	if (!cache.BdaFenceFlipGate().AnyReady()) {
+		return;
+	}
+	// The flips' ticks completed, so every settle recorded before them completed: they finish here.
+	(void)cache.FinishBdaLazyCompleted();
+	for (const auto request: cache.BdaFenceFlipGate().TakeReady()) {
+		renderer.GetVideoOut().CompleteFlip(request);
+	}
+}
+
+// The completion runner: a flip's completion, through the F5 gate when it is gated (then `after` runs
+// on the GPU thread after it, e.g. the write-back flip's interrupt).
+template <typename After>
+static void CompleteFlipGated(RenderContext& renderer, uint64_t request_id, After&& after) {
+	if (renderer.GetBufferCache().BdaFenceFlipGate().TakeGated(request_id)) {
+		auto* r = &renderer;
+		if (renderer.GetGpu().TrySendCommand([r, after] {
+			    ServiceBdaFenceFlips(*r);
+			    after();
+		    })) {
+			return;
+		}
+		// Shutdown: the GPU thread runs no commands any more.
+		for (const auto request: renderer.GetBufferCache().BdaFenceFlipGate().TakeReady()) {
+			renderer.GetVideoOut().CompleteFlip(request);
+		}
+		after();
+		return;
+	}
+	renderer.GetVideoOut().CompleteFlip(request_id);
+	after();
+}
+
+void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id) {
+	CompleteFlipGated(renderer, request_id, [] {});
+}
+
 void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t submit_id, CommandBuffer& buffer,
                                                   uint32_t* dst_gpu_addr, uint32_t value,
                                                   int handle, int index, int flip_mode,
@@ -174,8 +218,7 @@ void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t submit_id, CommandBuf
 	auto& scheduler = renderer.GetCommandScheduler();
 	EXIT_IF(!scheduler.Active() || &buffer != &scheduler.Current());
 	scheduler.DeferPriorityOperation([&renderer, event_id, request_id] {
-		renderer.GetVideoOut().CompleteFlip(request_id);
-		renderer.TriggerInterrupt(event_id, 0);
+		CompleteFlipGated(renderer, request_id, [&renderer, event_id] { renderer.TriggerInterrupt(event_id, 0); });
 	});
 }
 
@@ -194,7 +237,7 @@ void WriteAtEndOfPipeWithFlip32(uint64_t submit_id, CommandBuffer& buffer, uint3
 	auto& scheduler = renderer.GetCommandScheduler();
 	EXIT_IF(!scheduler.Active() || &buffer != &scheduler.Current());
 	scheduler.DeferPriorityOperation(
-	    [&renderer, request_id] { renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [&renderer, request_id] { CompleteFlipGated(renderer, request_id, [] {}); });
 }
 
 void WriteAtEndOfPipeOnlyFlip(uint64_t submit_id, CommandBuffer& buffer, int handle, int index,
@@ -210,7 +253,7 @@ void WriteAtEndOfPipeOnlyFlip(uint64_t submit_id, CommandBuffer& buffer, int han
 	auto& scheduler = renderer.GetCommandScheduler();
 	EXIT_IF(!scheduler.Active() || &buffer != &scheduler.Current());
 	scheduler.DeferPriorityOperation(
-	    [&renderer, request_id] { renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [&renderer, request_id] { CompleteFlipGated(renderer, request_id, [] {}); });
 }
 
 void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id) {

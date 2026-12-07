@@ -10474,6 +10474,17 @@ BdaFence::Mode BufferCache::BdaFenceMode() {
 	return mode;
 }
 
+// KYTY_BDA_FENCE_FLIP=gate (with KYTY_BDA_FENCE=1): F5 as designed, the flip's completion waits for the
+// pending settles instead of the CP waiting for them at the flip (default: they finish at the flip,
+// so a settle recorded right before a flip still waits for the frame's GPU tail).
+bool BufferCache::BdaFenceFlipGateMode() {
+	static const bool gate = [] {
+		const char* value = std::getenv("KYTY_BDA_FENCE_FLIP");
+		return BdaFenceMode() == BdaFence::Mode::On && value != nullptr && std::strcmp(value, "gate") == 0;
+	}();
+	return gate;
+}
+
 const BdaFence::Info* BufferCache::BdaFenceInfoOf(uint64_t shader_hash, const std::vector<uint32_t>& words) {
 	auto& program = m_bda_fence_programs[shader_hash];
 	if (!program.decoded) {
@@ -11031,7 +11042,12 @@ void BufferCache::BdaLazyAtFlip() {
 		const auto* value = std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP");
 		return value != nullptr && std::strcmp(value, "frame") == 0;
 	}();
-	if (!m_bda_lazy_finishing) {
+	if (BdaFenceFlipGateMode() && m_bda_lazy_mode == BdaLazySettle::Mode::Off) {
+		// nps5 ryfence F5 gate: no wait here; completed settles finish, the rest gate the flip's
+		// completion (graphicsRun ExecFlip -> BdaFenceGateFlip, Sync::ServiceBdaFenceFlips).
+		m_bda_lazy.Flip();
+		(void)FinishBdaLazyCompleted();
+	} else if (!m_bda_lazy_finishing) {
 		m_bda_lazy_finishing = true;
 		BdaLazyOps ops {*this, {}};
 		BdaLazySettle::AtFlip(m_bda_lazy, ops, one_frame);
