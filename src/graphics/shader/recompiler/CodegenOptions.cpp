@@ -349,6 +349,11 @@ CodegenOptions FromEnvironment() {
 	options.rt_type6     = EnvFlag("KYTY_RT_TYPE6", options.rt_type6);
 	options.bda_writes        = EnvFlag("KYTY_BDA_WRITES", options.bda_writes);
 	options.bda_store_log     = EnvFlag("KYTY_BDA_STORE_LOG", options.bda_store_log);
+	if (const auto* mode = std::getenv("KYTY_BDA_FENCE"); mode != nullptr && mode[0] != '\0') {
+		options.bda_fence = std::strcmp(mode, "verify") == 0 ? 1u
+		                    : std::strcmp(mode, "0") == 0 || std::strcmp(mode, "off") == 0 ? 0u
+		                                                                                    : 2u;
+	}
 	if (const auto* budget = std::getenv("KYTY_RT_NODE_BUDGET");
 	    budget != nullptr && budget[0] != '\0') {
 		options.rt_node_budget = static_cast<uint32_t>(std::strtoul(budget, nullptr, 0));

@@ -14,6 +14,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/BdaWriteSlice.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
@@ -1771,6 +1772,28 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	return result;
 }
 
+// KYTY_BDA_FENCE / KYTY_BDA_FENCE_DIAG: the V# fence slice of a BDA-writing program, once per shader
+// on the log (rysettle design E, F0; ir/passes/BdaWriteSlice.h).
+static uint32_t BdaFenceDiag() {
+	static const uint32_t level = [] {
+		const char* value = std::getenv("KYTY_BDA_FENCE_DIAG");
+		return value != nullptr && value[0] != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+	}();
+	return level;
+}
+
+static void NoteBdaFenceSlice(const IR::Program& ir, const IR::BdaWriteSliceResult& slice) {
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> noted;
+	{
+		std::scoped_lock lock(mutex);
+		if (!noted.insert(ir.shader_hash).second) {
+			return;
+		}
+	}
+	Log::WriteToConsoleAndLog(IR::DescribeBdaWriteSlice(ir, slice, BdaFenceDiag() >= 2u) + "\n");
+}
+
 // A shader with BVH instructions: its module size on the log (one line per shader) and, with
 // KYTY_RT_DUMP_DIR=<dir>, the module itself (rt_<stage>_<hash>.spv) for spirv-val and spirv-opt.
 static void NoteBvhKernelModule(const IR::Program& ir, const std::vector<uint32_t>& spirv,
@@ -1913,6 +1936,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                     ir.stage == ShaderType::Compute && options.input_info.compute != nullptr &&
 	                         options.input_info.compute->lds_storage);
 	IR::AnalyzeBufferWriteRanges(ir, options.input_info);
+	if (ir.info.bda_writes && (GetCodegenOptions().bda_fence != 0u || BdaFenceDiag() != 0u)) {
+		NoteBdaFenceSlice(ir, IR::AnalyzeBdaWriteSlice(ir));
+	}
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);

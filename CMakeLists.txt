@@ -1643,6 +1643,32 @@ if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
 		target_link_options(${t} PRIVATE -fsanitize=address,undefined)
 	endforeach()
 endif()
+# nps5 ryfence (KYTY_BDA_FENCE, rysettle design E rule F0): the V# selection slice of a BDA-writing
+# program on synthetic IR (ir/passes/BdaWriteSlice.cpp), with mutants. No GPU.
+add_executable(bda_write_slice_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BdaWriteSliceTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/NullTrace.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BdaWriteSlice.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(bda_write_slice_tests common fmt::fmt xbyak::xbyak)
+target_include_directories(bda_write_slice_tests PRIVATE ${inc_headers})
+if(NOT KYTY_CLANG_CL)
+	target_compile_options(bda_write_slice_tests PRIVATE -fexceptions)
+endif()
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined)
+endif()
 add_executable(inplace_candidates_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/InplaceCandidatesTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/inplaceCandidates.cpp"
