@@ -105,8 +105,9 @@ struct PrefillEntry {
 // KYTY_CS_PREFILL's list. Unset, empty or "0" = off. Items are separated by commas; an item that
 // is not <hex hash, nonzero, at most 16 digits>:<decimal index, at most 1023>:<hex word, at most
 // 8 digits>[:<hex byte size, nonzero, at most 16 digits>] is rejected (counted, the others kept),
-// and so is a repeated (hash, index) pair (the first one stays; one item per binding, with or
-// without a size).
+// and so is a repeated (hash, index) pair (the first one stays), unless both items carry a size and
+// the sizes differ (nps5 rylight6: one word per byte range of the same binding, e.g. a 0x4000
+// surface "every tile expanded" and a 0x1000 surface "no tile touched" read by one kernel).
 struct PrefillList {
 	std::vector<PrefillEntry> entries;
 	uint32_t                  rejected = 0;
@@ -123,6 +124,14 @@ struct PrefillList {
 			}
 		}
 		return nullptr;
+	}
+	// nps5 rylight6: whether a new item {hash, buffer, size} would serve a byte range an earlier
+	// item already serves (an unsized item serves every range).
+	[[nodiscard]] bool Conflicts(uint64_t hash, uint32_t buffer, uint64_t size) const noexcept {
+		return std::any_of(entries.begin(), entries.end(), [=](const PrefillEntry& entry) {
+			return entry.hash == hash && entry.buffer == buffer &&
+			       (entry.size == 0 || size == 0 || entry.size == size);
+		});
 	}
 
 	[[nodiscard]] static PrefillList Parse(const char* text) {
@@ -157,7 +166,7 @@ struct PrefillList {
 				    ParseHex(Trim(item.substr(second + 1u, sized ? third - second - 1u
 				                                                  : std::string_view::npos)),
 				             8, word);
-				if (!ok || list.Find(hash, index) != nullptr) {
+				if (!ok || list.Conflicts(hash, index, size)) {
 					list.rejected++;
 				} else {
 					list.entries.push_back({hash, index, static_cast<uint32_t>(word), size});

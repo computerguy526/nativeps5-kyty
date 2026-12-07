@@ -137,9 +137,31 @@ void DecisionChecks() {
 		const auto spaced = PrefillList::Parse(" b2 : 0 : ff : 0x1000 ");
 		CHECK(spaced.entries.size() == 1 && spaced.entries[0].size == 0x1000 &&
 		      spaced.entries[0].word == 0xffu);
-		// One item per binding: a second item for the same (hash, index) is rejected.
-		const auto twice = PrefillList::Parse("b2:0:ff:1000,b2:0:ff:4000");
-		CHECK(twice.entries.size() == 1 && twice.rejected == 1 && twice.entries[0].size == 0x1000);
+		// nps5 rylight6: one item per (binding, byte range). Two sized items with different sizes
+		// both stay; the same size twice, or an unsized item next to any other, is rejected (the
+		// first one stays).
+		const auto two = PrefillList::Parse("b2:0:ffffffff:4000,b2:0:0:1000");
+		CHECK(two.entries.size() == 2 && two.rejected == 0);
+		CHECK(two.entries[0].size == 0x4000 && two.entries[0].word == 0xffffffffu);
+		CHECK(two.entries[1].size == 0x1000 && two.entries[1].word == 0u);
+		CHECK(two.Conflicts(0xb2, 0, 0x4000) && two.Conflicts(0xb2, 0, 0x1000));
+		CHECK(two.Conflicts(0xb2, 0, 0) && !two.Conflicts(0xb2, 0, 0x2000));
+		CHECK(!two.Conflicts(0xb2, 1, 0x4000) && !two.Conflicts(0xb3, 0, 0x4000));
+		// Each item decides on its own range: exactly one of the two serves a binding.
+		CHECK(PrefillDecision(true, false, 0x4000, two.entries[0].size) == PrefillSkip::None);
+		CHECK(PrefillDecision(true, false, 0x4000, two.entries[1].size) == PrefillSkip::OtherSize);
+		CHECK(PrefillDecision(true, false, 0x1000, two.entries[0].size) == PrefillSkip::OtherSize);
+		CHECK(PrefillDecision(true, false, 0x1000, two.entries[1].size) == PrefillSkip::None);
+		CHECK(PrefillDecision(true, false, 0x2000, two.entries[0].size) == PrefillSkip::OtherSize);
+		CHECK(PrefillDecision(true, false, 0x2000, two.entries[1].size) == PrefillSkip::OtherSize);
+		const auto same = PrefillList::Parse("b2:0:ff:1000,b2:0:0f:1000");
+		CHECK(same.entries.size() == 1 && same.rejected == 1 && same.entries[0].word == 0xffu);
+		const auto any_first = PrefillList::Parse("b2:0:ff,b2:0:0f:1000");
+		CHECK(any_first.entries.size() == 1 && any_first.rejected == 1 &&
+		      any_first.entries[0].size == 0);
+		const auto any_second = PrefillList::Parse("b2:0:ff:1000,b2:0:0f");
+		CHECK(any_second.entries.size() == 1 && any_second.rejected == 1 &&
+		      any_second.entries[0].size == 0x1000);
 	}
 	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes) == PrefillSkip::None);
 	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes + 4) ==

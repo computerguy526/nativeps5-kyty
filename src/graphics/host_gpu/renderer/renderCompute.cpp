@@ -2498,7 +2498,7 @@ static void ApplyCsPrefill(RenderContext& context, const ShaderComputeInputInfo&
 		bool print = false;
 		{
 			std::scoped_lock lock(log_mutex);
-			auto& state = logged[program.shader_hash * 1031u + entry.buffer];
+			auto& state = logged[(program.shader_hash * 1031u + entry.buffer) ^ (entry.size * 0x9e3779b97f4a7c15ull)];
 			if (state.lines < 8 && (state.base != base || state.size != range)) {
 				state.base = base;
 				state.size = range;
