@@ -989,7 +989,9 @@ int main() {
 	// ---- buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS) ----
 	{
 		namespace SB = Libs::Graphics::SettleBufferBytes;
-		CHECK(LeanCfg("2").settle_buffers == 2 && LeanCfg().settle_buffers == 2);
+		CHECK(LeanCfg("2").settle_buffers == 0 && LeanCfg().settle_buffers == 0); // opt-in
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "2"}})
+		          .settle_buffers == 2);
 		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "0"}})
 		          .settle_buffers == 0);
 		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "2"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_SETTLE_BUFFERS", "1"}})

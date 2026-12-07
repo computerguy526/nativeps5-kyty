@@ -48,7 +48,9 @@
 // unmapped guest memory (an EXIT and a SIGBUS in BufferCache::ObtainBufferForImage), a failure seen in 1 of 60 runs
 // without it. Counted in the 10 s line ("settle").
 //
-// Buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS=0|1|2, default 2 whenever the settle runs).
+// Buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS=0|1|2, default 0 = off; 2 is the fix for
+// KYTY_MOVIE_LEAN=2, opt-in until an in-game A/B shows it neutral: the one complete title run with it, n=1, had the
+// residue gone but in-game frames slower for reasons not attributed).
 // KYTY_MOVIE_LEAN=2 also leaves buffer bytes GPU-dirty: a compute shader binds a whole per-draw-constant buffer
 // writable (every byte marked, written or not), and the window around constants the CPU wrote once is published only
 // when a later CPU fault or command-processor read drains it; the dispatches whose reads did that while the movie
@@ -255,9 +257,9 @@ struct Config {
 	uint32_t            trace       = 0;
 	uint32_t            settle_ms   = 1000; // 0: no lean exit settle
 	uint32_t            settle_reads = 0;   // 1: the sweep also publishes refused buffer reads (experimental)
-	// The buffer settle (cache/settleBufferBytes.h): 0 off, 1 drop the GPU-dirty marks of CPU-owned pages, 2 also
-	// publish stuck GPU-owned pages through an eager readback.
-	uint32_t            settle_buffers = 2;
+	// The buffer settle (cache/settleBufferBytes.h): 0 off (default until an A/B shows it neutral in game), 1 drop
+	// the GPU-dirty marks of CPU-owned pages, 2 also publish stuck GPU-owned pages through an eager readback.
+	uint32_t            settle_buffers = 0;
 	// Why the mode stays off although asked for (nullptr: fine).
 	const char* refused = nullptr;
 
