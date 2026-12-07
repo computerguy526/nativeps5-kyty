@@ -1594,6 +1594,40 @@ target_include_directories(bda_reach_tests PRIVATE ${inc_headers})
 if(NOT KYTY_CLANG_CL)
 	target_compile_options(bda_reach_tests PRIVATE -fexceptions)
 endif()
+# KYTY_WRITE_RANGE_GATHER: the host evaluation of gather descriptions on hand-built tapes
+# (renderer/pipeline/writeRangeGather.h, header only) and the recompiler's second write-range phase
+# end to end on synthetic IR (WriteRangeAnalysis.cpp AddGatherDescriptions). No GPU.
+# KYTY_TESTS_SANITIZE=ON (test targets only; CMAKE_CXX_FLAGS and the codegen version unchanged):
+# both with AddressSanitizer and UndefinedBehaviorSanitizer.
+option(KYTY_TESTS_SANITIZE "Build the write-range gather tests with ASan and UBSan" OFF)
+add_executable(write_range_gather_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WriteRangeGatherTests.cpp")
+target_include_directories(write_range_gather_tests PRIVATE ${inc_headers})
+target_link_libraries(write_range_gather_tests fmt::fmt)
+add_executable(write_range_gather_ir_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/WriteRangeGatherIrTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/NullTrace.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(write_range_gather_ir_tests common fmt::fmt xbyak::xbyak)
+target_include_directories(write_range_gather_ir_tests PRIVATE ${inc_headers})
+if(NOT KYTY_CLANG_CL)
+	target_compile_options(write_range_gather_ir_tests PRIVATE -fexceptions)
+endif()
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	foreach(t write_range_gather_tests write_range_gather_ir_tests)
+		target_compile_options(${t} PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+		target_link_options(${t} PRIVATE -fsanitize=address,undefined)
+	endforeach()
+endif()
 add_executable(inplace_candidates_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/InplaceCandidatesTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/inplaceCandidates.cpp"
@@ -2214,6 +2248,8 @@ if(BUILD_TESTING)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)
+	add_test(NAME write_range_gather COMMAND $<TARGET_FILE:write_range_gather_tests>)
+	add_test(NAME write_range_gather_ir COMMAND $<TARGET_FILE:write_range_gather_ir_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	if(KYTY_X86_64_V3)
 		add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)

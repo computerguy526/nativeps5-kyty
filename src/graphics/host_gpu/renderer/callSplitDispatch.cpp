@@ -555,6 +555,7 @@ void RenderExecutor::DispatchCallSplit(CommandBuffer&                     buffer
 		}
 		bindings.dispatch_groups     = {groups_x, groups_y, groups_z};
 		bindings.has_dispatch_groups = indirect == nullptr;
+		bindings.has_gather_groups   = false; // KYTY_WRITE_RANGE_GATHER: no indirect count here
 		FindBuffers(bindings);
 		if (program.info.uses_dma) {
 			m_context.PrepareBda();

@@ -40,6 +40,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/writeRangeGather.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/rtBvhDump.h"
@@ -3936,6 +3937,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	// The native dispatch size bounds workgroup ids for write-range proofs.
 	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
 	bindings.has_dispatch_groups = true;
+	bindings.has_gather_groups   = false;
 	if (program.info.uses_dma) {
 		PrefaultDmaPointers(m_context.GetBufferCache(), input_info.stage);
 	}
@@ -4851,6 +4853,18 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	}
 	// GPU-produced dispatch arguments: workgroup ids stay unbounded for write-range proofs.
 	bindings.has_dispatch_groups = false;
+	// KYTY_WRITE_RANGE_GATHER: arguments the dispatch takes from guest memory (clean now) give the
+	// gather evaluation its workgroup counts; GPU-produced ones leave it unknown (whole binding).
+	bindings.has_gather_groups = false;
+	if (WriteRangeGather::Enabled() && !thread_counts) {
+		vk::DispatchIndirectCommand args {};
+		if (IndirectArgsSource(m_context, args_addr, sizeof(args)) ==
+		        IndirectGpuArgs::Source::Backing &&
+		    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+			bindings.gather_groups     = {args.x, args.y, args.z};
+			bindings.has_gather_groups = true;
+		}
+	}
 	if (input_info.stage.program->info.uses_dma) {
 		PrefaultDmaPointers(m_context.GetBufferCache(), input_info.stage);
 	}

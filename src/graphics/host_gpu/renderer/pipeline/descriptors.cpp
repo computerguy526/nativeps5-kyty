@@ -49,6 +49,8 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorEncode.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/writeRangeGather.h"
+#include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/syncEpoch.h"
@@ -5550,6 +5552,157 @@ static void NoteGpuFillWriteRange(bool whole) {
 // whole; a larger one reads the dword on the host for an exact range, as without the fill.
 constexpr uint64_t GpuFillWholeBindingLimit = 16ull * 1024 * 1024;
 
+// KYTY_WRITE_RANGE_GATHER (writeRangeGather.h): counts behind the "WriteRangeGather 10s:" line,
+// printed every 10 s while the switch is on. GPU thread.
+namespace GatherCounters {
+enum Reason : uint32_t {
+	Thread = static_cast<uint32_t>(WriteRangeGather::Failure::Count), // off the GPU thread / recorder
+	Writes,                                                            // address or image writes
+	Fill,                                                              // a GPU-filled flat dword
+	ReasonCount,
+};
+struct Window {
+	uint64_t tries = 0, gathered = 0, written = 0, bound = 0, eval_ns = 0;
+	std::array<uint64_t, ReasonCount> whole {};
+	uint64_t start_ns = 0;
+};
+inline Window& Get() {
+	static Window window;
+	return window;
+}
+inline void Print(Window& w, const WriteRangeGather::Stats& stats, uint64_t now) {
+	std::printf("WriteRangeGather 10s: tries %" PRIu64 " gathered %" PRIu64 " (written 0x%" PRIx64
+	            " of 0x%" PRIx64 " bytes) whole: thread %" PRIu64 " writes %" PRIu64 " fill %" PRIu64
+	            " groups %" PRIu64 " combos %" PRIu64 " address %" PRIu64 " stride %" PRIu64
+	            " | combos %" PRIu64 " stores %" PRIu64 " pages %" PRIu64 " unreadable %" PRIu64
+	            " eval %.2f ms\n",
+	            w.tries, w.gathered, w.written, w.bound, w.whole[Thread], w.whole[Writes], w.whole[Fill],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Groups)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Combos)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Address)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], stats.combos,
+	            stats.stores, stats.pages_read, stats.unreadable,
+	            static_cast<double>(w.eval_ns) / 1e6);
+	std::fflush(stdout);
+	w          = {};
+	w.start_ns = now;
+}
+} // namespace GatherCounters
+
+static uint64_t GatherNowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// KYTY_WRITE_RANGE_GATHER=1: the bytes a compute scatter through loaded indices can write, from
+// its gather description (WriteRangeAnalysis.h) evaluated per invocation with the guest bytes its
+// loads read (writeRangeGather.h). Only on the GPU thread outside draw-prep recording (the reads
+// are the exact clean reads), for programs without device-address or image writes, and only for
+// loads of bindings that do not overlap a binding the dispatch writes. False: the whole binding.
+static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const PreparedBindings& prepared,
+                               uint32_t index, uint32_t packed_stride, WriteRangeScratch& scratch) {
+	const auto& program  = *runtime.program;
+	const auto& snapshot = *runtime.resources;
+	if (program.stage != ShaderType::Compute ||
+	    !WriteRangeGather::Evaluator::HasGather(program.write_ranges, index)) {
+		return false;
+	}
+	auto&      window = GatherCounters::Get();
+	const auto start  = GatherNowNs();
+	if (window.start_ns == 0) {
+		window.start_ns = start;
+	}
+	window.tries++;
+	const auto& source = prepared.buffer_sources[index];
+	window.bound += source.size;
+	thread_local WriteRangeGather::Evaluator evaluator;
+	const auto finish = [&](bool gathered, uint32_t reason) {
+		if (gathered) {
+			window.gathered++;
+		} else {
+			window.whole[reason]++;
+		}
+		const auto now = GatherNowNs();
+		window.eval_ns += now - start;
+		if (now - window.start_ns >= 10'000'000'000ull) {
+			GatherCounters::Print(window, evaluator.GetStats(), now);
+			evaluator.ResetStats();
+		}
+		return gathered;
+	};
+	if (!GuestGpu::IsGpuThread() || DrawPrep::ActiveRecorder() != nullptr) {
+		return finish(false, GatherCounters::Thread);
+	}
+	const bool image_writes = std::ranges::any_of(
+	    program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
+		    return image.written || image.atomic;
+	    });
+	if (program.has_address_writes || image_writes) {
+		return finish(false, GatherCounters::Writes);
+	}
+	// KYTY_SRT_GPU_FILL: a flat dword the GPU fills is a placeholder in the snapshot.
+	if (!snapshot.gpu_fills.empty() && WriteRangesReadGpuFills(program.write_ranges, snapshot.gpu_fills)) {
+		return finish(false, GatherCounters::Fill);
+	}
+	const auto& buffers = program.info.buffers;
+	thread_local std::vector<WriteRangeGather::LoadBinding> bindings;
+	thread_local std::vector<uint64_t>                      bases;
+	bindings.assign(buffers.size(), {});
+	bases.assign(buffers.size(), 0);
+	for (uint32_t j = 0; j < buffers.size() && j < prepared.buffer_sources.size(); j++) {
+		const auto& from = prepared.buffer_sources[j];
+		const auto& res  = buffers[j];
+		auto&       load = bindings[j];
+		load.size          = from.size;
+		load.packed_stride = res.packed_stride;
+		bases[j]           = from.address;
+		if (res.written || from.address == 0 || from.size == 0 || from.size > 0x7ffffffcu ||
+		    j >= snapshot.buffers.size() ||
+		    SpecializedPackedStride(DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[j])) !=
+		        (res.packed_stride & ~ShaderRecompiler::IR::BufferOobOffsetCheck)) {
+			continue;
+		}
+		// The dispatch must not write the bytes it loads indices from.
+		bool overlaps = false;
+		for (uint32_t k = 0; k < buffers.size() && k < prepared.buffer_sources.size(); k++) {
+			const auto& other = prepared.buffer_sources[k];
+			if (buffers[k].written && other.address != 0 && other.size != 0 &&
+			    other.address < from.address + from.size && from.address < other.address + other.size) {
+				overlaps = true;
+				break;
+			}
+		}
+		load.readable = !overlaps;
+	}
+	WriteRangeGather::Inputs inputs;
+	inputs.user_data     = snapshot.user_data;
+	inputs.flattened_srt = snapshot.flattened_srt;
+	if (prepared.has_dispatch_groups) {
+		inputs.groups     = prepared.dispatch_groups;
+		inputs.has_groups = true;
+	} else if (prepared.has_gather_groups) {
+		inputs.groups     = prepared.gather_groups;
+		inputs.has_groups = true;
+	}
+	inputs.bindings = bindings;
+	inputs.read     = [](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
+		return binding < bases.size() &&
+		       LibKernel::Memory::TryReadGpuCleanBacking(bases[binding] + offset, data, size);
+	};
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> pairs;
+	WriteRangeGather::Failure why = WriteRangeGather::Failure::None;
+	if (!evaluator.Spans(program.write_ranges, index, source.size, packed_stride, inputs, pairs, why)) {
+		return finish(false, static_cast<uint32_t>(why));
+	}
+	scratch.spans.clear();
+	for (const auto& [begin, end]: pairs) {
+		scratch.spans.push_back({begin, end});
+		window.written += end - begin;
+	}
+	return finish(true, 0);
+}
+
 // Guest ranges the shader can write through writable buffer `index`, or nullptr when the whole
 // binding must be treated as written (no proof, proof covers everything, or disabled).
 static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&            context,
@@ -5611,6 +5764,12 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&       
 		}
 		proven = scratch.evaluator.Spans(program.write_ranges, index, source.size, scratch.spans);
 		result = proven ? "narrowed" : "unbounded";
+		// KYTY_WRITE_RANGE_GATHER: a scatter through loaded indices, evaluated per invocation.
+		if (!proven && WriteRangeGather::Enabled() &&
+		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch)) {
+			proven = true;
+			result = "gathered";
+		}
 	}
 	uint64_t written_bytes = source.size;
 	scratch.ranges.clear();
