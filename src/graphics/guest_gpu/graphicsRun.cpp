@@ -42,6 +42,7 @@
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/certSettle.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
@@ -6067,13 +6068,76 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
 	return deferred;
 }
 
+// KYTY_CERT_SETTLE (drawPrep/certSettle.h): the steady-state settle of certificate-refused reads, at a flip (GPU
+// thread, between packets): the refused pages noted since the last sweep go to BufferCache::SettleRefusedPages (drop
+// CPU-owned marks; with 2 queue stuck GPU-owned pages for an eager readback), superseded images lose their GPU
+// ownership at the slower image period. One "CertSettle 10s:" line every 10 s.
+static void CertSettleAtFlip(RenderContext& renderer) {
+	namespace CS      = CertSettle;
+	const auto& cfg   = CS::ProcessConfig();
+	auto&       state = CS::ProcessState();
+	const auto  now   = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+	const auto due = state.schedule.OnFlip(cfg, now);
+	if (due.buffers || due.images) {
+		auto& w = state.window;
+		if (due.images) {
+			const auto released = renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
+			w.image_sweeps++;
+			w.images_released += released.images;
+			w.image_bytes += released.bytes;
+		}
+		if (due.buffers) {
+			std::array<uint64_t, CS::RefusedPages::Capacity> pages {};
+			const auto count  = state.refused.Take(pages);
+			auto&      cache  = renderer.GetBufferCache();
+			const auto result = cache.SettleRefusedPages({pages.data(), count}, cfg.mode == 2);
+			w.pages += result.pages;
+			w.dropped += result.dropped_pages;
+			w.dropped_bytes += result.dropped_bytes;
+			w.queued += result.queued;
+			w.kept_clean += result.kept_clean;
+			w.kept_pending += result.kept_pending;
+			w.kept_running += result.kept_running;
+			w.kept_written += result.kept_written;
+			w.kept_image += result.kept_image;
+			w.kept_other += result.kept_other;
+			const auto copies = cache.SettleCopies();
+			w.copies += copies >= state.copies_seen ? copies - state.copies_seen : 0;
+			state.copies_seen = copies;
+		}
+		w.sweeps++;
+		w.sweep_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                        std::chrono::steady_clock::now().time_since_epoch())
+		                                        .count()) -
+		              now;
+	}
+	if (state.window_start_ns == 0) {
+		state.window_start_ns = now;
+	} else if (now - state.window_start_ns >= 10'000'000'000ull) {
+		char line[768];
+		(void)CS::FormatLine(line, sizeof(line), cfg, state.window,
+		                     static_cast<double>(now - state.window_start_ns) / 1e9);
+		std::printf("%s\n", line);
+		std::fflush(stdout);
+		state.window          = {};
+		state.window_start_ns = now;
+	}
+}
+
 void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
+	if (CertSettle::Enabled()) [[unlikely]] {
+		CertSettleAtFlip(m_renderer);
+	}
 	// KYTY_MOVIE_LEAN lean exit settle (movieLean.h): superseded images the dropped passes left GPU-owned.
 	if (MovieLean::Configured() && MovieLean::SettleDue()) [[unlikely]] {
 		const auto released = m_renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
 		uint64_t   reads    = 0;
-		if (const auto buffers = MovieLean::SettleBuffersMode(); buffers != 0) {
+		// With KYTY_CERT_SETTLE on, its sweep owns the buffer settle (shared watch and queue; it notes the reads,
+		// so the lean's refused-read set stays empty and the publication below finds nothing).
+		if (const auto buffers = CertSettle::Enabled() ? 0u : MovieLean::SettleBuffersMode(); buffers != 0) {
 			// The buffer settle (cache/settleBufferBytes.h): the refused pages' marks dropped or queued for an eager
 			// readback; never the synchronous read path below.
 			struct Pages {

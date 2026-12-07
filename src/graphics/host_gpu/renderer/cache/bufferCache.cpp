@@ -5164,6 +5164,15 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 				if (state.dirty_bytes && kept_count < kept.size()) {
 					kept[kept_count++] = page;
 				}
+				switch (SettleBufferBytes::KeepReason(state, publish)) {
+					case SettleBufferBytes::Kept::Clean: result.kept_clean++; break;
+					case SettleBufferBytes::Kept::Pending: result.kept_pending++; break;
+					case SettleBufferBytes::Kept::Running: result.kept_running++; break;
+					case SettleBufferBytes::Kept::Written: result.kept_written++; break;
+					case SettleBufferBytes::Kept::Image: result.kept_image++; break;
+					case SettleBufferBytes::Kept::Other:
+					case SettleBufferBytes::Kept::None: result.kept_other++; break;
+				}
 				break;
 		}
 	}

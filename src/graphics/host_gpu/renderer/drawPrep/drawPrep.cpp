@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drawPrep/adaptivePool.h"
 #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+#include "graphics/host_gpu/renderer/drawPrep/certSettle.h"
 #include "graphics/host_gpu/renderer/drawPrep/certUncleanDiag.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
@@ -1313,7 +1314,28 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 		if (reason == Failure::CertUnclean && CertUncleanDiagEnabled()) [[unlikely]] {
 			NoteCertUnclean(prepared);
 		}
-		if (reason == Failure::CertUnclean && MovieLean::SettleArmed()) [[unlikely]] {
+		if (reason == Failure::CertUnclean && CertSettle::Enabled()) [[unlikely]] {
+			// KYTY_CERT_SETTLE (certSettle.h): the next sweep looks at the refused page. A full set skips the walk.
+			// (It replaces the movie-lean note below; GPU-thread state.)
+			if (GuestGpu::IsGpuThread()) {
+				auto& state = CertSettle::ProcessState();
+				state.window.fallbacks++;
+				if (state.refused.Full()) {
+					state.window.skipped_full++;
+				} else {
+					uint64_t   begin   = 0;
+					uint64_t   size    = 0;
+					const auto reasons = FirstUncleanRead(prepared, begin, size);
+					if ((reasons & (CertUncleanDiag::Dirty | CertUncleanDiag::Publication)) != 0) {
+						state.window.noted += state.refused.Add(begin) ? 1u : 0u;
+					} else if ((reasons & CertUncleanDiag::Image) != 0) {
+						state.window.image_refusals++;
+					} else {
+						state.window.clean_refusals++;
+					}
+				}
+			}
+		} else if (reason == Failure::CertUnclean && MovieLean::SettleArmed()) [[unlikely]] {
 			// KYTY_MOVIE_LEAN settle (movieLean.h): the next sweep publishes the refused buffer bytes.
 			uint64_t   begin   = 0;
 			uint64_t   size    = 0;

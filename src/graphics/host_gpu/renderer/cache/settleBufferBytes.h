@@ -68,6 +68,39 @@ enum class Action : uint8_t {
 	return Action::Keep;
 }
 
+// Why Decide keeps a page (diagnostics: the KYTY_CERT_SETTLE 10 s line); None when it does not keep it.
+enum class Kept : uint8_t {
+	None,
+	Clean,   // no GPU-dirty bytes on the page
+	Pending, // a readback, publication or address writer pending
+	Running, // the newest writer has not completed
+	Written, // GPU-owned and stuck, but not watched for a whole interval or written in it
+	Image,   // GPU-owned and stuck, but a GPU-modified image covers bytes of the page
+	Other,   // no rule applies (publication off, or neither tracker state)
+};
+
+[[nodiscard]] constexpr Kept KeepReason(const Page& p, bool publish) noexcept {
+	if (Decide(p, publish) != Action::Keep) {
+		return Kept::None;
+	}
+	if (!p.dirty_bytes) {
+		return Kept::Clean;
+	}
+	if (p.readback_pending || p.publication_pending || p.unbounded_pending) {
+		return Kept::Pending;
+	}
+	if (!p.writer_done) {
+		return Kept::Running;
+	}
+	if (publish && p.tracker_gpu && p.written_since_last) {
+		return Kept::Written;
+	}
+	if (publish && p.tracker_gpu && p.image_over) {
+		return Kept::Image;
+	}
+	return Kept::Other;
+}
+
 [[nodiscard]] constexpr const char* ActionName(Action a) noexcept {
 	switch (a) {
 		case Action::Keep: return "keep";

@@ -309,6 +309,13 @@ public:
 		uint64_t dropped_pages = 0;
 		uint64_t dropped_bytes = 0;
 		uint64_t queued        = 0;
+		// Kept pages by reason (SettleBufferBytes::KeepReason; the KYTY_CERT_SETTLE 10 s line).
+		uint64_t kept_clean   = 0;
+		uint64_t kept_pending = 0;
+		uint64_t kept_running = 0;
+		uint64_t kept_written = 0;
+		uint64_t kept_image   = 0;
+		uint64_t kept_other   = 0;
 	};
 	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish);
 	// Eager readbacks the settle's queue issued so far (GPU thread).

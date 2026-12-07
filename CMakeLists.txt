@@ -759,6 +759,11 @@ target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(movie_lean_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MovieLeanTests.cpp")
 target_include_directories(movie_lean_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_CERT_SETTLE: steady-state settle of certificate-refused reads on a synthetic buffer-ownership model
+# (renderer/drawPrep/certSettle.h + cache/settleBufferBytes.h, header only), no GPU.
+add_executable(cert_settle_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CertSettleTests.cpp")
+target_include_directories(cert_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # perfmode: scenery keys + scene-gated draw skip (renderer/sceneSkip.h, header only core), no GPU.
 add_executable(scene_skip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SceneSkipTests.cpp")
 target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2205,6 +2210,7 @@ if(BUILD_TESTING)
 	add_test(NAME dcc_alias_exact COMMAND $<TARGET_FILE:dcc_alias_exact_tests>)
 	add_test(NAME unmap_drain_precise COMMAND $<TARGET_FILE:unmap_drain_precise_tests>)
 	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
+	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)
@@ -3580,6 +3586,7 @@ if(BUILD_TESTING)
 		dcc_alias_exact_tests
 		unmap_drain_precise_tests
 		movie_lean_tests
+		cert_settle_tests
 		clear_register_decode_tests
 		copy_resolve_plan_tests
 		range_set_tests
