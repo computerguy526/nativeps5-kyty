@@ -251,8 +251,22 @@ void TestWitnessAndCertificate() {
 	Check(Certify(w, ctx, read) == Why::Unreadable, "certificate: unreadable / GPU-modified word: unreadable");
 	memory[0x4100000040ull] = 3;
 	Check(Certify(w, TableContext(0x1004), read) == Why::Context, "certificate: user data changed: context");
-	Check(Certify(w, TableContext(0x1000, 0x4100010000ull), read) == Why::Context,
-	      "certificate: the job binding moved: context");
+	// The job binding moved (a per-frame ring): the words are read at the new base + the same offsets.
+	Check(Certify(w, TableContext(0x1000, 0x4100010000ull), read) == Why::Unreadable,
+	      "certificate: binding moved, nothing at the new place: unreadable");
+	memory[0x4100010040ull] = 3;
+	bool relocated = false;
+	Check(Certify(w, TableContext(0x1000, 0x4100010000ull), read, nullptr, true, &relocated) == Why::Valid && relocated,
+	      "certificate: binding moved, same bytes at the new place: valid (relocated)");
+	memory[0x4100010040ull] = 5;
+	Check(Certify(w, TableContext(0x1000, 0x4100010000ull), read) == Why::Value,
+	      "certificate: binding moved, other bytes at the new place: value");
+	memory[0x4100010040ull] = 3;
+	Check(Certify(w, TableContext(0x1000, 0x4100010000ull), read, nullptr, false) == Why::Context,
+	      "certificate without relocation: a moved binding is a context change");
+	auto other = TableContext(0x1000, 0x4100010000ull);
+	other.bindings[0].second[2] = 0x2000; // num_records changed as well
+	Check(Certify(w, other, read) == Why::Context, "certificate: a moved binding with other V# fields changed: context");
 	Check(Certify(w, TableContext(0x1000, 0x4100000000ull, {16, 10, 1}), read) == Why::Context,
 	      "certificate: dispatch size changed: context");
 	Check(Certify(Witness {}, ctx, read) == Why::First, "certificate: no witness: first");
@@ -289,7 +303,8 @@ void TestScheduleModel() {
 	uint64_t valid = 0, invalid = 0, misses = 0;
 	for (uint32_t seed = 0; seed < 2000; seed++) {
 		std::mt19937_64 rng(seed);
-		const uint64_t job_base = 0x4100000000ull, table = 0x4200000000ull;
+		uint64_t       job_base = 0x4100000000ull;
+		const uint64_t table    = 0x4200000000ull;
 		std::map<uint64_t, uint32_t> memory;
 		for (uint32_t g = 0; g < 4; g++) memory[job_base + 4u * g] = static_cast<uint32_t>(rng() % 8u);
 		for (uint32_t s = 0; s < 8; s++) memory[table + 16u * s] = 0x1000u * (s + 1u);
@@ -305,6 +320,17 @@ void TestScheduleModel() {
 			if (change == 1) memory[table + 16u * (rng() % 8u)] = 0x1000u * static_cast<uint32_t>(1u + rng() % 16u);
 			if (change == 2) memory[0x4300000000ull] = static_cast<uint32_t>(rng());
 			if (change == 3) gpu_pending[rng() % 4u] = true; // an earlier dispatch writes a job word
+			if (change == 4) {
+				// The job binding moves to the next ring slot: the guest copied the records (same bytes) or
+				// wrote new ones there.
+				const bool copy = rng() % 2u == 0;
+				const auto next = job_base + 0x10000u;
+				for (uint32_t g = 0; g < 4; g++) {
+					memory[next + 4u * g] = copy ? memory[job_base + 4u * g] : static_cast<uint32_t>(rng() % 8u);
+				}
+				job_base = next;
+				ctx      = TableContext(0x1000, job_base);
+			}
 			const auto read = [&](uint64_t a, uint32_t& v) {
 				if (a >= job_base && a < job_base + 16u && gpu_pending[(a - job_base) / 4u]) return false;
 				const auto it = memory.find(a);
@@ -344,7 +370,8 @@ void TestScheduleModel() {
 	}
 	Check(valid > 5000 && invalid > 1000, "schedule model: both outcomes occur (" + std::to_string(valid) + " valid, " +
 	                                          std::to_string(invalid) + " not)");
-	Check(misses == 0, "schedule model: 0 stores outside a certified fence (" + std::to_string(misses) + ")");
+	Check(misses == 0, "schedule model: 0 stores outside a certified fence, moving ring bindings included (" +
+	                       std::to_string(misses) + ")");
 }
 
 void TestLine() {

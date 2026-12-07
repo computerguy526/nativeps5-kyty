@@ -11,6 +11,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -160,13 +161,49 @@ struct Vsharp {
 };
 
 // What dispatch k read and stored through, with its context: the certificate candidate of k+1.
-struct Witness {
-	Why                 why = Why::First; // Valid when usable
-	Context             context;
-	std::vector<Word>   words;   // sorted by address, one per address
-	std::vector<Vsharp> vsharps; // unique
-	uint32_t            entries = 0;
+// A witnessed dword of a bound buffer, relative to the binding's V# base: the certificate reads it at
+// the base of the NEXT dispatch's binding. The shader reads a binding only relative to its base and the
+// base is no slice value (bound loads leave their handle out of the slice; a V# word the slice reads as
+// data is an SRT word compared by value), so a binding that moved with equal other V# fields and equal
+// bytes at the same offsets gives the same loaded values (a per-frame ring buffer).
+struct BoundWord {
+	uint32_t binding = 0;
+	bool     scalar  = false; // S_BUFFER_LOAD addressing: base and offset aligned on their own
+	uint32_t offset  = 0;
+	uint32_t k       = 0; // dword index past the element start
+	uint32_t value   = 0;
+	bool operator==(const BoundWord&) const = default;
+	[[nodiscard]] uint64_t Address(uint64_t base) const {
+		return (scalar ? (base & ~uint64_t {3}) + (offset & ~3u) : (base + offset) & ~uint64_t {3}) + 4u * k;
+	}
 };
+
+struct Witness {
+	Why                    why = Why::First; // Valid when usable
+	Context                context;
+	std::vector<Word>      words;   // sorted by address, one per address (address loads, and bound words at
+	                                // the witnessed dispatch's bases, for the conflict check and diagnostics)
+	std::vector<Word>      address_words; // address-load words only (absolute)
+	std::vector<BoundWord> bound;         // bound-buffer words (relative to their binding)
+	std::vector<Vsharp>    vsharps;       // unique
+	uint32_t               entries = 0;
+};
+
+// Contexts equal except for the V# base of their bindings (word 0 and the low 16 bits of word 1).
+[[nodiscard]] inline bool SameExceptBindingBases(const Context& a, const Context& b) {
+	if (a.user_data != b.user_data || a.srt != b.srt || a.groups != b.groups || a.groups_known != b.groups_known ||
+	    a.incomplete != b.incomplete || a.bindings.size() != b.bindings.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.bindings.size(); i++) {
+		const auto& [ba, wa] = a.bindings[i];
+		const auto& [bb, wb] = b.bindings[i];
+		if (ba != bb || (wa[1] >> 16u) != (wb[1] >> 16u) || wa[2] != wb[2] || wa[3] != wb[3]) {
+			return false;
+		}
+	}
+	return true;
+}
 
 [[nodiscard]] inline Witness BuildWitness(const Info& info, const Context& ctx, std::span<const Entry> entries,
                                           uint32_t logged, uint32_t capacity) {
@@ -228,6 +265,11 @@ struct Witness {
 		}
 		for (uint32_t c = 0; c < count; c++) {
 			w.words.push_back({first + 4u * c, e[4 + c]});
+			if (kind == EntryKind::Address) {
+				w.address_words.push_back({first + 4u * c, e[4 + c]});
+			} else {
+				w.bound.push_back({e[2], kind == EntryKind::BoundScalar, e[1], c, e[4 + c]});
+			}
 		}
 	}
 	std::sort(w.words.begin(), w.words.end(), [](const Word& a, const Word& b) {
@@ -240,6 +282,14 @@ struct Witness {
 		}
 	}
 	w.words.erase(std::unique(w.words.begin(), w.words.end()), w.words.end());
+	std::sort(w.address_words.begin(), w.address_words.end(), [](const Word& a, const Word& b) {
+		return a.address != b.address ? a.address < b.address : a.value < b.value;
+	});
+	w.address_words.erase(std::unique(w.address_words.begin(), w.address_words.end()), w.address_words.end());
+	std::sort(w.bound.begin(), w.bound.end(), [](const BoundWord& a, const BoundWord& b) {
+		return std::tie(a.binding, a.scalar, a.offset, a.k, a.value) < std::tie(b.binding, b.scalar, b.offset, b.k, b.value);
+	});
+	w.bound.erase(std::unique(w.bound.begin(), w.bound.end()), w.bound.end());
 	std::sort(w.vsharps.begin(), w.vsharps.end(), [](const Vsharp& a, const Vsharp& b) {
 		return a.source != b.source ? a.source < b.source : a.words < b.words;
 	});
@@ -325,19 +375,32 @@ struct ContextDiff {
 // GPU-modified or with a pending GPU write: no certificate). Called after the dispatch's bindings
 // were synchronized.
 template <typename Read>
-[[nodiscard]] Why Certify(const Witness& previous, const Context& now, Read&& read, Word* mismatch = nullptr) {
+[[nodiscard]] Why Certify(const Witness& previous, const Context& now, Read&& read, Word* mismatch = nullptr,
+                          bool relocate_bindings = true, bool* relocated = nullptr) {
 	if (previous.why != Why::Valid) return previous.why;
-	if (now.incomplete || !(previous.context == now)) return Why::Context;
-	for (const auto& word: previous.words) {
+	if (now.incomplete) return Why::Context;
+	const bool same = previous.context == now;
+	if (!same && !(relocate_bindings && SameExceptBindingBases(previous.context, now))) return Why::Context;
+	if (relocated != nullptr) *relocated = !same;
+	const auto check = [&](uint64_t address, uint32_t expected) {
 		uint32_t value = 0;
-		if (!read(word.address, value)) {
-			if (mismatch != nullptr) *mismatch = {word.address, word.value};
+		if (!read(address, value)) {
+			if (mismatch != nullptr) *mismatch = {address, expected};
 			return Why::Unreadable;
 		}
-		if (value != word.value) {
-			if (mismatch != nullptr) *mismatch = {word.address, value};
+		if (value != expected) {
+			if (mismatch != nullptr) *mismatch = {address, value};
 			return Why::Value;
 		}
+		return Why::Valid;
+	};
+	for (const auto& word: previous.address_words) {
+		if (const auto why = check(word.address, word.value); why != Why::Valid) return why;
+	}
+	for (const auto& word: previous.bound) {
+		const auto* binding = now.Binding(word.binding);
+		if (binding == nullptr) return Why::Context;
+		if (const auto why = check(word.Address(VsharpBase(*binding)), word.value); why != Why::Valid) return why;
 	}
 	return Why::Valid;
 }
@@ -497,6 +560,7 @@ struct Counters {
 	// dispatch logged the same V# set as the previous one of its program.
 	uint64_t ctx_incomplete = 0, ctx_user_data = 0, ctx_srt = 0, ctx_groups = 0, ctx_bind_base = 0, ctx_bind_other = 0;
 	uint64_t words_only_valid = 0, vsharp_same = 0, vsharp_changed = 0, would_fence_bytes = 0, would_fences = 0;
+	uint64_t relocated = 0; // valid certificates whose bindings moved (read at the new bases)
 	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
 	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
 	uint64_t                       certify_ns = 0;
@@ -540,11 +604,11 @@ inline int FormatDiagLine(char* out, size_t cap, const Counters& c, double secon
 	return std::snprintf(out, cap,
 	                     "BdaFence diag %.0fs: context moved: incomplete %llu user-data %llu srt %llu groups %llu "
 	                     "binding-base %llu binding-other %llu | words-only certificate valid %llu | logged V# set "
-	                     "same %llu changed %llu | would-be fence avg %llu KiB over %llu",
+	                     "same %llu changed %llu | would-be fence avg %llu KiB over %llu | relocated valid %llu",
 	                     seconds, u(c.ctx_incomplete), u(c.ctx_user_data), u(c.ctx_srt), u(c.ctx_groups),
 	                     u(c.ctx_bind_base), u(c.ctx_bind_other), u(c.words_only_valid), u(c.vsharp_same),
 	                     u(c.vsharp_changed), u(c.would_fences != 0 ? c.would_fence_bytes / c.would_fences / 1024u : 0u),
-	                     u(c.would_fences));
+	                     u(c.would_fences), u(c.relocated));
 }
 
 // F5 flip gate (KYTY_BDA_FENCE_FLIP=gate with KYTY_BDA_FENCE=1): a flip recorded while lazy settles are

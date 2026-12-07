@@ -10527,7 +10527,9 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 				return ReadGuestForBdaReach(address, std::span<uint32_t>(&value, 1));
 			};
 			BdaFence::Word mismatch;
-			check.why = BdaFence::Certify(program.last, *context, read, &mismatch);
+			bool           relocated = false;
+			check.why = BdaFence::Certify(program.last, *context, read, &mismatch, true, &relocated);
+			w.relocated += check.why == BdaFence::Why::Valid && relocated ? 1u : 0u;
 			// verify diagnostics: what moved, and what the words alone would say.
 			if (check.why == BdaFence::Why::Context || check.why == BdaFence::Why::Value ||
 			    check.why == BdaFence::Why::Unreadable) {
