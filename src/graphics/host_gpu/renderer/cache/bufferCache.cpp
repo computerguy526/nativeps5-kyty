@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/readFaultDiag.h"
 #include "graphics/host_gpu/renderer/cache/bdaScanWalk.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+#include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/faultClass.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
@@ -8127,6 +8128,19 @@ std::optional<uint32_t> BufferCache::KnownFill(uint64_t vaddr, uint64_t size,
 	std::scoped_lock lock(m_known_fill_mutex);
 	generation = m_known_fill_generation.load(std::memory_order_relaxed);
 	return KnownFillLocked(vaddr, size);
+}
+
+std::optional<uint32_t> BufferCache::TakeKnownFill(uint64_t vaddr, uint64_t size,
+                                                   uint32_t want) {
+	if (size == 0 || !m_has_known_fills.load(std::memory_order_acquire)) {
+		return std::nullopt;
+	}
+	std::scoped_lock lock(m_known_fill_mutex);
+	const auto       known = KnownFillLocked(vaddr, size);
+	if (CmaskFillClear::Takes(known, want)) {
+		ForgetKnownFillsLocked(vaddr, size);
+	}
+	return known;
 }
 
 std::optional<uint32_t> BufferCache::KnownFillLocked(uint64_t vaddr, uint64_t size) const {

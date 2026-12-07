@@ -814,6 +814,11 @@ target_include_directories(cs_prefill_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_h
 add_executable(htile_slice_clear_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HtileSliceClearTests.cpp")
 target_include_directories(htile_slice_clear_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
 
+# nps5 layerclr: KYTY_CMASK_FILL_CLEAR decisions (renderer/cache/cmaskFillClear.h, header only: the
+# aliased CMASK slice cleared from the recorded fills, the take rule, a frame model with mutants), no GPU.
+add_executable(cmask_fill_clear_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CmaskFillClearTests.cpp")
+target_include_directories(cmask_fill_clear_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
 # onereg: KYTY_PREDICATION_NO_DRAIN decision (command_processor/predicationDrain.h, header only), no GPU.
 add_executable(predication_drain_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PredicationDrainTests.cpp")
 target_include_directories(predication_drain_tests PRIVATE "${KYTY_SOURCE_DIR}")

@@ -496,6 +496,10 @@ public:
 	// while it is unchanged KnownFill answers every range as it did (KYTY_DRAW_SEQUENCE_FAST).
 	[[nodiscard]] std::optional<uint32_t> KnownFill(uint64_t vaddr, uint64_t size,
 	                                                uint64_t& generation) const;
+	// nps5 layerclr KYTY_CMASK_FILL_CLEAR (cmaskFillClear.h): KnownFill(vaddr, size); when that word
+	// is `want`, the range is also forgotten from the recorded fills (consumed: until a newer fill,
+	// the same question answers nothing). The parts of the fills outside the range stay.
+	[[nodiscard]] std::optional<uint32_t> TakeKnownFill(uint64_t vaddr, uint64_t size, uint32_t want);
 	[[nodiscard]] uint64_t KnownFillGeneration() const noexcept {
 		return m_known_fill_generation.load(std::memory_order_acquire);
 	}

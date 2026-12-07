@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
@@ -24,6 +25,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_set>
 
 namespace Libs::Graphics {
 
@@ -63,6 +66,51 @@ bool CmaskMsaaEnabled() {
 		return value != nullptr && std::strcmp(value, "1") == 0;
 	}();
 	return enabled;
+}
+
+bool CmaskFillClearEnabled() {
+	static const bool enabled = CmaskFillClear::Enabled(std::getenv("KYTY_CMASK_FILL_CLEAR"));
+	return enabled;
+}
+
+// nps5 layerclr (KYTY_CMASK_FILL_CLEAR): one line per colour target with a CMASK address (the first
+// 48 distinct target/CMASK pairs): whether its CMASK fast clears are materialized and, when not, why.
+static void LogCmaskTarget(const HW::RenderTarget& rt, uint32_t width, uint32_t height,
+                           uint32_t samples, uint32_t levels, uint32_t layers, bool has_dcc,
+                           bool tile, bool texture_tile, bool volume, uint64_t cmask_size,
+                           bool valid) {
+	static std::atomic<uint32_t> lines {0};
+	if (lines.load(std::memory_order_relaxed) >= 48) {
+		return;
+	}
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	{
+		std::scoped_lock lock(mutex);
+		if (!seen.insert(rt.base.addr ^ (rt.cmask.addr * 0x9e3779b97f4a7c15ull)).second) {
+			return;
+		}
+	}
+	if (lines.fetch_add(1, std::memory_order_relaxed) >= 48) {
+		return;
+	}
+	const char* why = valid                              ? "materialized"
+	                  : !rt.info.cmask_fast_clear_enable ? "fast-clear-off"
+	                  : has_dcc                          ? "dcc"
+	                  : !CmaskFastClearEnabled()         ? "switch-off"
+	                  : !tile || texture_tile || volume  ? "layout"
+	                  : levels != 1                      ? "mips"
+	                  : samples != 1                     ? "msaa"
+	                                                     : "size";
+	std::fprintf(stderr,
+	             "[layerclr] target 0x%010llx %ux%u fmt %u samples %u levels %u layers %u "
+	             "fast_clear %d dcc %d cmask 0x%010llx+0x%llx clear %08x %08x -> %s\n",
+	             static_cast<unsigned long long>(rt.base.addr), width, height,
+	             static_cast<uint32_t>(rt.info.format), samples, levels, layers,
+	             rt.info.cmask_fast_clear_enable ? 1 : 0, has_dcc ? 1 : 0,
+	             static_cast<unsigned long long>(rt.cmask.addr),
+	             static_cast<unsigned long long>(cmask_size), rt.clear_word0.word0,
+	             rt.clear_word1.word1, why);
 }
 
 bool DrawSequenceEnabled(DrawSequencePart part) {
@@ -630,6 +678,12 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 			desc.cmask.clear_word1 = rt.clear_word1.word1;
 			desc.cmask.valid       = true;
 		}
+	}
+	if (rt.cmask.addr != 0 && CmaskFillClearEnabled()) [[unlikely]] {
+		TileSizeAlign cmask_size {};
+		(void)TileGetCmaskSize(width, height, view.image_layers, cmask_size);
+		LogCmaskTarget(rt, width, height, samples, levels, view.image_layers, has_dcc, tile,
+		               texture_tile, volume, cmask_size.size, desc.cmask.valid);
 	}
 	for (uint32_t level = 0; level < levels; level++) {
 		if (volume) {

@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/htilePrefixRebind.h"
 #include "graphics/host_gpu/renderer/cache/htileSliceClear.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
@@ -427,6 +428,50 @@ static bool DccClearKey10Enabled() {
 		tiles.back().surface_z = layer;
 	}
 	return tiles;
+}
+
+// nps5 layerclr KYTY_CMASK_FILL_CLEAR: the aliased-slice decisions (one line per CMASK slice and
+// outcome, at most 64, then the totals every 4096 decisions).
+static void LayerClrTrace(CmaskFillClear::Outcome outcome, std::optional<uint32_t> covering,
+                          uint64_t metadata, uint64_t metadata_size, uint64_t data, uint32_t width,
+                          uint32_t height, uint32_t format, size_t aliases, bool applied,
+                          uint64_t gc_tick) {
+	static std::array<std::atomic<uint64_t>, 4> counts {};
+	static std::atomic<uint64_t>                decisions {0};
+	static std::atomic<uint32_t>                lines {0};
+	counts[static_cast<size_t>(outcome) & 3u].fetch_add(1, std::memory_order_relaxed);
+	const auto n     = decisions.fetch_add(1, std::memory_order_relaxed) + 1u;
+	bool       print = n % 4096u == 0;
+	if (!print && lines.load(std::memory_order_relaxed) < 64) {
+		static std::mutex                   mutex;
+		static std::unordered_set<uint64_t> seen;
+		std::scoped_lock                    lock(mutex);
+		print = seen.insert(metadata ^ (static_cast<uint64_t>(outcome) << 60u) ^
+		                    (applied ? 1ull << 59u : 0ull))
+		            .second &&
+		        lines.fetch_add(1, std::memory_order_relaxed) < 64;
+	}
+	if (!print) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "[layerclr] CMASK 0x%010llx+0x%llx of target 0x%010llx %ux%u vk%u: %s%s (fill %s0x%08x, "
+	             "%zu aliasing images) gc %llu; totals clear %llu no-fill %llu not-cleared %llu of %llu\n",
+	             static_cast<unsigned long long>(metadata),
+	             static_cast<unsigned long long>(metadata_size),
+	             static_cast<unsigned long long>(data), width, height, format,
+	             CmaskFillClear::Name(outcome),
+	             outcome == CmaskFillClear::Outcome::Clear && !applied ? " REJECTED" : "",
+	             covering ? "" : "none ", covering.value_or(0u), aliases,
+	             static_cast<unsigned long long>(gc_tick),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::Clear)].load()),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::NoFill)].load()),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::NotCleared)].load()),
+	             static_cast<unsigned long long>(n));
+	std::fflush(stderr);
 }
 
 // DCC/CMASK describe colour surfaces. A lookup of such a description can resolve to an image that
@@ -7985,7 +8030,9 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 		// a depth target's HTile can start where a (multisampled) colour target keeps its CMASK
 		// (the in-car map). A compute fill there clears the depth target's HTile and must still
 		// run, so this target reads the filled CMASK too (IsColorMeta, UpdateComputeMetaClears).
-		if (CmaskMsaaEnabled() && desc.cmask.range.Valid()) {
+		// nps5 layerclr: KYTY_CMASK_FILL_CLEAR registers it as well (its fills keep running).
+		if (CmaskFillClear::RegistersColorMeta(CmaskMsaaEnabled(), CmaskFillClearEnabled(),
+		                                       desc.cmask.range.Valid())) {
 			if (m_color_metas.size() >= 4096) {
 				m_color_metas.clear();
 			}
@@ -8030,9 +8077,11 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 	}
 	// Slices whose GPU-owned bytes only a native inspection or a readback can decide.
 	std::vector<uint8_t> native(view.layer_count, 0);
+	const bool           fill_clear = CmaskFillClearEnabled(); // nps5 layerclr
 	for (uint32_t slice = 0; slice < view.layer_count; slice++) {
 		const GuestRange metadata {range.address + slice_size * (metadata_base_layer + slice),
 		                           slice_size};
+		size_t fill_clear_aliases = 0; // nps5 layerclr: an aliased slice decided from the fills
 		{
 			std::scoped_lock lock {m_lock};
 			// Bytes some image also covers are not proven to be this surface's CMASK.
@@ -8104,8 +8153,39 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 				Profiler::CountFrameEvent(Event::CmaskFastClearAliased);
 				ClearTrace("CMASK", "aliased", metadata.address, metadata.size, desc.info.data.address,
 				           desc.info.data.size, desc.info.extent.width, desc.info.extent.height, slice);
-				continue;
+				if (!fill_clear) {
+					continue;
+				}
+				fill_clear_aliases = aliases.size();
 			}
+		}
+		// nps5 layerclr KYTY_CMASK_FILL_CLEAR (cache/cmaskFillClear.h): the CMASK bytes are covered
+		// by other images too, so they are not read; the game's recorded fills decide. Fills that
+		// cover all of them with the cleared word clear the slice and are consumed (a later bind of
+		// this frame keeps what the draws wrote); the CMASK bytes are left as they are.
+		if (fill_clear_aliases != 0) {
+			provable = provable && CmaskFillClear::AliasedSliceProvable(fill_clear);
+			const auto covering = m_buffer_cache.TakeKnownFill(metadata.address, metadata.size,
+			                                                   CmaskFillClear::ClearedWord);
+			const auto outcome  = CmaskFillClear::AliasedSlice(fill_clear, covering);
+			bool       applied  = false;
+			if (outcome == CmaskFillClear::Outcome::Clear) {
+				std::scoped_lock lock {m_lock};
+				applied = ClearImage(m_scheduler.Current(), id, view.format,
+				                     {vk::ImageAspectFlagBits::eColor, view.base_level,
+				                      view.level_count, view.base_layer + slice, 1},
+				                     clear, "cmask-fill-clear");
+				if (applied) {
+					Profiler::CountFrameEvent(Event::CmaskFastClears);
+				}
+			}
+			ClearTrace("CMASK", CmaskFillClear::Name(outcome), metadata.address, metadata.size,
+			           desc.info.data.address, desc.info.data.size, desc.info.extent.width,
+			           desc.info.extent.height, covering.value_or(0u));
+			LayerClrTrace(outcome, covering, metadata.address, metadata.size, desc.info.data.address,
+			              desc.info.extent.width, desc.info.extent.height,
+			              static_cast<uint32_t>(view.format), fill_clear_aliases, applied, m_gc_tick);
+			continue;
 		}
 		// The proof that every tile of the slice is fast-cleared: all CMASK bytes are 0. Guest
 		// memory holds bytes the GPU does not own. GPU-owned bytes are decided here only while a

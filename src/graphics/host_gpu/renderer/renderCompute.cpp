@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -2073,9 +2074,24 @@ bool RenderExecutor::UpdateComputeMetaClears(const ShaderComputeInputInfo& input
 				cleared |= meta_cleared;
 				// KYTY_CMASK_MSAA (usa-ratt/KytyPS5-GT7 8a0b6058f): a colour target keeps its
 				// CMASK at the same address as this HTile: the fill still runs for it.
-				if (meta_cleared && keep_dispatch != nullptr && CmaskMsaaEnabled() &&
-				    cache.IsColorMeta(descriptor.Base48())) {
+				// nps5 layerclr: KYTY_CMASK_FILL_CLEAR registers colour CMASK bases too, so the fill
+				// leaves its cleared word in memory and its known-fill record for the bind.
+				if (keep_dispatch != nullptr && meta_cleared &&
+				    (CmaskMsaaEnabled() || CmaskFillClearEnabled()) &&
+				    CmaskFillClear::KeepsFillDispatch(CmaskMsaaEnabled(), CmaskFillClearEnabled(),
+				                                      meta_cleared,
+				                                      cache.IsColorMeta(descriptor.Base48()))) {
 					*keep_dispatch = true;
+					if (CmaskFillClearEnabled()) {
+						static std::atomic<uint32_t> logged {0};
+						if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+							std::fprintf(stderr,
+							             "[layerclr] CS %016" PRIx64 " fill 0x%" PRIx64 "+0x%" PRIx64
+							             " of a colour CMASK also matched an HTILE key: kept running\n",
+							             program.shader_hash, descriptor.Base48(),
+							             descriptor.GetSize());
+						}
+					}
 				}
 			}
 		}
@@ -4526,6 +4542,27 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		                             mode, known_descriptor, known_value, known_size)) {
 			m_context.GetBufferCache().RecordKnownFill(known_descriptor.Base48(), known_size,
 			                                           known_value);
+			// nps5 layerclr KYTY_CMASK_FILL_CLEAR: the fills of registered colour CMASK ranges (first
+			// 32 distinct base/word pairs).
+			if (CmaskFillClearEnabled() &&
+			    m_context.GetTextureCache().IsColorMeta(known_descriptor.Base48())) [[unlikely]] {
+				static std::mutex                   mutex;
+				static std::unordered_set<uint64_t> seen;
+				bool                                print = false;
+				{
+					std::scoped_lock lock(mutex);
+					print = seen.size() < 32 &&
+					        seen.insert(known_descriptor.Base48() ^ (uint64_t {known_value} << 40u))
+					            .second;
+				}
+				if (print) {
+					std::fprintf(stderr,
+					             "[layerclr] CS %016" PRIx64 " filled colour CMASK 0x%" PRIx64
+					             "+0x%" PRIx64 " with 0x%08x (frame %d)\n",
+					             program.shader_hash, known_descriptor.Base48(), known_size,
+					             known_value, static_cast<int>(m_context.GetGpu().GetFrameNum()));
+				}
+			}
 		}
 	}
 	// Observe only dispatches that actually reached the native path. This reuses the
