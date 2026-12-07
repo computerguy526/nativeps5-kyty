@@ -10520,12 +10520,37 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 			check.why = BdaFence::Why::Context;
 		} else {
 			m_bda_fence_certifying = true;
-			check.why = BdaFence::Certify(program.last, *context, [&](uint64_t address, uint32_t& value) {
+			const auto read = [&](uint64_t address, uint32_t& value) {
 				if (HasPendingBackingPublication(address, sizeof(uint32_t))) {
 					return false;
 				}
 				return ReadGuestForBdaReach(address, std::span<uint32_t>(&value, 1));
-			});
+			};
+			BdaFence::Word mismatch;
+			check.why = BdaFence::Certify(program.last, *context, read, &mismatch);
+			// verify diagnostics: what moved, and what the words alone would say.
+			if (check.why == BdaFence::Why::Context || check.why == BdaFence::Why::Value ||
+			    check.why == BdaFence::Why::Unreadable) {
+				const auto diff = BdaFence::DiffContext(program.last.context, *context);
+				w.ctx_incomplete += diff.incomplete ? 1u : 0u;
+				w.ctx_user_data += diff.user_data ? 1u : 0u;
+				w.ctx_srt += diff.srt ? 1u : 0u;
+				w.ctx_groups += diff.groups ? 1u : 0u;
+				w.ctx_bind_base += diff.binding_base ? 1u : 0u;
+				w.ctx_bind_other += diff.binding_other ? 1u : 0u;
+				const auto words_only = BdaFence::CertifyWordsOnly(program.last, read);
+				w.words_only_valid += words_only == BdaFence::Why::Valid ? 1u : 0u;
+				if (program.diag_lines < 12 || (program.settles % 500u) == 0) {
+					program.diag_lines++;
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "BdaFence verify: CS 0x{:016x} settle {} {}:{}{} | words only: {}\n", shader_hash, program.settles,
+					    BdaFence::WhyName(check.why), diff.text,
+					    check.why != BdaFence::Why::Context
+					        ? fmt::format(" word 0x{:x} now 0x{:x}", mismatch.address, mismatch.value)
+					        : std::string(),
+					    BdaFence::WhyName(words_only)));
+				}
+			}
 			m_bda_fence_certifying = false;
 		}
 		if (check.why == BdaFence::Why::Valid) {
@@ -10603,9 +10628,31 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 	if (program.has_info && program.info.eligible) {
 		BdaFence::Context fallback;
 		fallback.incomplete = true;
-		program.last = BdaFence::BuildWitness(program.info, context != nullptr ? *context : fallback, writes.witness,
-		                                      writes.witness_logged,
-		                                      static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		auto next = BdaFence::BuildWitness(program.info, context != nullptr ? *context : fallback, writes.witness,
+		                                   writes.witness_logged, static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		// verify diagnostics: does the program store through the same V#s as last time, and how big would the
+		// fence of this witness be (with its V#s named for the first settles)?
+		if (next.why == BdaFence::Why::Valid) {
+			const bool same = !program.last.vsharps.empty() && next.vsharps == program.last.vsharps;
+			(same ? w.vsharp_same : w.vsharp_changed)++;
+			const auto would = BdaFence::BuildFence(program.info, next);
+			if (would.ok) {
+				w.would_fences++;
+				w.would_fence_bytes += would.Bytes();
+			}
+			if (program.diag_lines < 16 && !same) {
+				program.diag_lines++;
+				std::string vs;
+				for (size_t i = 0; i < next.vsharps.size() && i < 6; i++) {
+					vs += " [" + BdaFence::DescribeVsharp(next.vsharps[i].words) + "]";
+				}
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "BdaFence verify: CS 0x{:016x} settle {} logged {} V#(s), fence {} ({} KiB, {} ranges):{}\n", shader_hash,
+				    program.settles, next.vsharps.size(), would.ok ? "bounded" : "UNBOUNDED", would.Bytes() / 1024u,
+				    would.ranges.size(), vs));
+			}
+		}
+		program.last = std::move(next);
 		w.witness_entries += writes.witness_logged;
 		w.witness_entries_max = std::max<uint64_t>(w.witness_entries_max, writes.witness_logged);
 		w.witness_words += program.last.words.size();
@@ -10645,10 +10692,17 @@ void BufferCache::PrintBdaFenceLine() {
 	{
 		std::scoped_lock lock(m_bda_fence_mutex);
 		(void)BdaFence::FormatLine(line, sizeof(line), BdaFenceMode(), m_bda_fence_window, seconds);
-		m_bda_fence_window = {};
+		m_bda_fence_last_window = m_bda_fence_window;
+		m_bda_fence_window      = {};
 	}
 	std::string text = line;
 	text += "\n";
+	{
+		char diag[512];
+		(void)BdaFence::FormatDiagLine(diag, sizeof(diag), m_bda_fence_last_window, seconds);
+		text += diag;
+		text += "\n";
+	}
 	for (auto& [hash, program]: m_bda_fence_programs) {
 		if (program.settles == 0) continue;
 		std::string why;

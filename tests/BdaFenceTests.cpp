@@ -366,6 +366,22 @@ void TestLine() {
 	      "reader age buckets");
 }
 
+void TestContextDiff() {
+	const auto a = TableContext();
+	Check(!DiffContext(a, a).Any(), "diff: same context, nothing moved");
+	auto d = DiffContext(a, TableContext(0x1000, 0x4100010000ull));
+	Check(d.binding_base && !d.binding_other && !d.user_data && d.text.find("bind0 base") != std::string::npos,
+	      "diff: a moved binding base is told apart");
+	auto b = TableContext();
+	b.bindings[0].second[2] = 0x2000;
+	d = DiffContext(a, b);
+	Check(d.binding_other && !d.binding_base, "diff: num_records changed: binding-other");
+	d = DiffContext(a, TableContext(0x1004));
+	Check(d.user_data && d.text.find("ud4 0x1000->0x1004") != std::string::npos, "diff: user data register named");
+	const auto v = DescribeVsharp(MakeVsharp(0x4000005000ull, 0, 0x800, 3));
+	Check(v.find("base 0x4000005000 records 0x800 stride 0 mode 3") == 0, "describe V#");
+}
+
 void TestFlipGate() {
 	FlipGate gate;
 	Check(!gate.TakeGated(5), "flip gate: an ungated request completes directly");
@@ -391,6 +407,7 @@ int main() {
 	TestScheduleModel();
 	TestLine();
 	TestFlipGate();
+	TestContextDiff();
 	std::printf("bda_fence_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

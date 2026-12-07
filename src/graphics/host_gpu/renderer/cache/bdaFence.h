@@ -10,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -246,13 +247,105 @@ struct Witness {
 	return w;
 }
 
+// Diagnostics (verify): which part of the context moved between two dispatches. The bindings' V# base
+// (word 0 and the low 16 bits of word 1) is told apart from their other fields.
+struct ContextDiff {
+	bool        incomplete = false, user_data = false, srt = false, groups = false, binding_base = false,
+	     binding_other = false;
+	std::string text;
+	[[nodiscard]] bool Any() const {
+		return incomplete || user_data || srt || groups || binding_base || binding_other;
+	}
+};
+
+[[nodiscard]] inline ContextDiff DiffContext(const Context& a, const Context& b) {
+	ContextDiff d;
+	char        buf[160];
+	const auto  add = [&](const char* fmt, auto... args) {
+        if (d.text.size() < 900) {
+            std::snprintf(buf, sizeof(buf), fmt, args...);
+            d.text += buf;
+        }
+	};
+	if (a.incomplete || b.incomplete) {
+		d.incomplete = true;
+		add(" incomplete %d->%d", a.incomplete ? 1 : 0, b.incomplete ? 1 : 0);
+	}
+	for (size_t i = 0; i < std::max(a.user_data.size(), b.user_data.size()); i++) {
+		const auto x = i < a.user_data.size() ? a.user_data[i] : std::pair<uint32_t, uint32_t> {~0u, 0};
+		const auto y = i < b.user_data.size() ? b.user_data[i] : std::pair<uint32_t, uint32_t> {~0u, 0};
+		if (x != y) {
+			d.user_data = true;
+			add(" ud%u 0x%x->0x%x", y.first, x.second, y.second);
+		}
+	}
+	for (size_t i = 0; i < std::max(a.srt.size(), b.srt.size()); i++) {
+		const auto x = i < a.srt.size() ? a.srt[i] : 0u, y = i < b.srt.size() ? b.srt[i] : 0u;
+		if (x != y || a.srt.size() != b.srt.size()) {
+			d.srt = true;
+			add(" srt[%zu] 0x%x->0x%x", i, x, y);
+		}
+	}
+	if (a.groups != b.groups || a.groups_known != b.groups_known) {
+		d.groups = true;
+		add(" groups %ux%ux%u->%ux%ux%u", a.groups[0], a.groups[1], a.groups[2], b.groups[0], b.groups[1], b.groups[2]);
+	}
+	for (const auto& [binding, words]: b.bindings) {
+		const auto* old = a.Binding(binding);
+		if (old == nullptr) {
+			d.binding_other = true;
+			add(" bind%u new", binding);
+			continue;
+		}
+		if (VsharpBase(*old) != VsharpBase(words)) {
+			d.binding_base = true;
+			add(" bind%u base 0x%llx->0x%llx", binding, static_cast<unsigned long long>(VsharpBase(*old)),
+			    static_cast<unsigned long long>(VsharpBase(words)));
+		}
+		if ((*old)[1] >> 16u != words[1] >> 16u || (*old)[2] != words[2] || (*old)[3] != words[3]) {
+			d.binding_other = true;
+			add(" bind%u w1hi/w2/w3 %08x/%08x/%08x->%08x/%08x/%08x", binding, (*old)[1] >> 16u, (*old)[2], (*old)[3],
+			    words[1] >> 16u, words[2], words[3]);
+		}
+	}
+	return d;
+}
+
+// "base 0x.. records .. stride .. mode .. fmt .." of a V# (diagnostics).
+[[nodiscard]] inline std::string DescribeVsharp(const std::array<uint32_t, 4>& w) {
+	char buf[160];
+	std::snprintf(buf, sizeof(buf), "base 0x%llx records 0x%x stride %u mode %u fmt %u%s%s",
+	              static_cast<unsigned long long>(VsharpBase(w)), w[2], (w[1] >> 16u) & 0x3fffu, (w[3] >> 28u) & 3u,
+	              (w[3] >> 12u) & 0x7fu, ((w[3] >> 23u) & 1u) != 0 ? " add_tid" : "",
+	              ((w[1] >> 31u) & 1u) != 0 && ((w[1] >> 16u) & 0x3fffu) != 0 ? " swizzle" : "");
+	return buf;
+}
+
 // F2. `read(address, value)`: the dword the GPU will read at `address` now (false: unmapped,
 // GPU-modified or with a pending GPU write: no certificate). Called after the dispatch's bindings
 // were synchronized.
 template <typename Read>
-[[nodiscard]] Why Certify(const Witness& previous, const Context& now, Read&& read) {
+[[nodiscard]] Why Certify(const Witness& previous, const Context& now, Read&& read, Word* mismatch = nullptr) {
 	if (previous.why != Why::Valid) return previous.why;
 	if (now.incomplete || !(previous.context == now)) return Why::Context;
+	for (const auto& word: previous.words) {
+		uint32_t value = 0;
+		if (!read(word.address, value)) {
+			if (mismatch != nullptr) *mismatch = {word.address, word.value};
+			return Why::Unreadable;
+		}
+		if (value != word.value) {
+			if (mismatch != nullptr) *mismatch = {word.address, value};
+			return Why::Value;
+		}
+	}
+	return Why::Valid;
+}
+
+// Diagnostics: the certificate with the context compare left out (what the words alone would say).
+template <typename Read>
+[[nodiscard]] Why CertifyWordsOnly(const Witness& previous, Read&& read) {
+	if (previous.why != Why::Valid) return previous.why;
 	for (const auto& word: previous.words) {
 		uint32_t value = 0;
 		if (!read(word.address, value)) return Why::Unreadable;
@@ -400,6 +493,10 @@ struct Counters {
 	// On: settles run lazily on their fence; programs made synchronous by a miss (F7).
 	uint64_t                       lazy = 0, sticky_new = 0;
 	uint64_t                       flips_gated = 0; // F5 gate: flips recorded with pending settles
+	// verify diagnostics: what moved in a context mismatch; the words-only certificate; whether the
+	// dispatch logged the same V# set as the previous one of its program.
+	uint64_t ctx_incomplete = 0, ctx_user_data = 0, ctx_srt = 0, ctx_groups = 0, ctx_bind_base = 0, ctx_bind_other = 0;
+	uint64_t words_only_valid = 0, vsharp_same = 0, vsharp_changed = 0, would_fence_bytes = 0, would_fences = 0;
 	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
 	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
 	uint64_t                       certify_ns = 0;
@@ -435,6 +532,19 @@ inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, doubl
 	    u(c.witness_entries_max), u(c.witness_words), static_cast<double>(c.certify_ns) / 1e6, u(c.read_age[0]),
 	    u(c.read_age[1]), u(c.read_age[2]), u(c.read_age[3]), u(c.write_age[0]), u(c.write_age[1]),
 	    u(c.write_age[2]), u(c.write_age[3]), u(c.raw_age[0]), u(c.raw_age[1]), u(c.raw_age[2]), u(c.raw_age[3]));
+}
+
+// The verify diagnostics line ("BdaFence diag 10s: ...").
+inline int FormatDiagLine(char* out, size_t cap, const Counters& c, double seconds) {
+	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+	return std::snprintf(out, cap,
+	                     "BdaFence diag %.0fs: context moved: incomplete %llu user-data %llu srt %llu groups %llu "
+	                     "binding-base %llu binding-other %llu | words-only certificate valid %llu | logged V# set "
+	                     "same %llu changed %llu | would-be fence avg %llu KiB over %llu",
+	                     seconds, u(c.ctx_incomplete), u(c.ctx_user_data), u(c.ctx_srt), u(c.ctx_groups),
+	                     u(c.ctx_bind_base), u(c.ctx_bind_other), u(c.words_only_valid), u(c.vsharp_same),
+	                     u(c.vsharp_changed), u(c.would_fences != 0 ? c.would_fence_bytes / c.would_fences / 1024u : 0u),
+	                     u(c.would_fences));
 }
 
 // F5 flip gate (KYTY_BDA_FENCE_FLIP=gate with KYTY_BDA_FENCE=1): a flip recorded while lazy settles are

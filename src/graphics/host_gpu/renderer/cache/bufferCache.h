@@ -749,6 +749,7 @@ private:
 		uint64_t                 settles = 0, valid = 0, misses = 0;
 		bool                     sticky  = false; // F7: a miss made the program synchronous for the run
 		bool                     image   = false; // the last certified fence overlapped a GPU-modified image
+		uint32_t                 diag_lines = 0;  // verify diagnostics lines printed for this program
 		std::array<uint64_t, BdaFence::WhyCount> why {};
 		uint64_t                 fence_bytes = 0;
 	};
@@ -789,6 +790,7 @@ public:
 private:
 	std::unordered_map<uint64_t, BdaFenceProgram> m_bda_fence_programs;
 	BdaFence::Counters                            m_bda_fence_window;
+	BdaFence::Counters                            m_bda_fence_last_window; // the window being printed
 	std::chrono::steady_clock::time_point         m_bda_fence_print {};
 	std::mutex                                    m_bda_fence_mutex; // reader fences and age counters
 	bool                                          m_bda_fence_certifying = false;
