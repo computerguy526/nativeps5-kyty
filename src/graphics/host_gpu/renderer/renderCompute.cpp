@@ -2477,8 +2477,8 @@ static void ApplyCsPrefill(RenderContext& context, const ShaderComputeInputInfo&
 			auto&       bound    = bindings.buffers[entry.buffer];
 			base                 = source.address;
 			range = source.address != 0 && source.size != 0 ? bound.range : 0;
-			skip  = MetaReadState::PrefillDecision(resource.read,
-			                                       resource.written || resource.atomic, range);
+			skip  = MetaReadState::PrefillDecision(
+			    resource.read, resource.written || resource.atomic, range, entry.size);
 			if (skip == MetaReadState::PrefillSkip::None) {
 				auto* scratch = PrefillScratch(context, entry.word, range);
 				if (scratch == nullptr ||

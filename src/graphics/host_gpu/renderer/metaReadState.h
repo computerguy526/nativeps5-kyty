@@ -20,6 +20,12 @@
 // the buffer bytes uploaded them at its next bind: saturated blocks in the scene colour).
 // HTILE 0xFFFC000F = expanded, full depth range, zmask 15; CMASK 0xFFFFFFFF = every tile
 // expanded.
+// nps5 rylight5: an item may end in :<hex byte size> (hash:index:word:size). It then serves only a
+// binding of exactly that range; a binding of another size keeps its guest bytes. For a program
+// that reads the metadata of several targets when not all of them are in the state the word
+// stands for: "every tile expanded" is only true of a target Kyty cleared and drew. A target
+// whose draws all were dropped (a program Kyty skips) was never written on the host; its guest
+// metadata bytes still hold the game's own clear fill, which is its true state (no tile touched).
 //
 // Header only (no Vulkan objects), unit tested without a GPU (tests/CsPrefillTests.cpp).
 
@@ -36,6 +42,7 @@ struct PrefillEntry {
 	uint64_t hash   = 0; // guest compute shader hash
 	uint32_t buffer = 0; // index of the program's buffer binding
 	uint32_t word   = 0; // the dword the bound range is filled with
+	uint64_t size   = 0; // nps5 rylight5: only a binding of this byte range (0 = any)
 };
 
 // Parses a hexadecimal number of at most `max_digits` digits (0x optional), the whole text.
@@ -97,8 +104,9 @@ struct PrefillEntry {
 
 // KYTY_CS_PREFILL's list. Unset, empty or "0" = off. Items are separated by commas; an item that
 // is not <hex hash, nonzero, at most 16 digits>:<decimal index, at most 1023>:<hex word, at most
-// 8 digits> is rejected (counted, the others kept), and so is a repeated (hash, index) pair (the
-// first one stays).
+// 8 digits>[:<hex byte size, nonzero, at most 16 digits>] is rejected (counted, the others kept),
+// and so is a repeated (hash, index) pair (the first one stays; one item per binding, with or
+// without a size).
 struct PrefillList {
 	std::vector<PrefillEntry> entries;
 	uint32_t                  rejected = 0;
@@ -134,18 +142,25 @@ struct PrefillList {
 				const auto second = first == std::string_view::npos
 				                        ? std::string_view::npos
 				                        : item.find(':', first + 1u);
-				uint64_t   hash = 0, word = 0;
+				const auto third = second == std::string_view::npos
+				                       ? std::string_view::npos
+				                       : item.find(':', second + 1u);
+				const bool sized = third != std::string_view::npos;
+				uint64_t   hash = 0, word = 0, size = 0;
 				uint32_t   index = 0;
 				const bool ok =
 				    second != std::string_view::npos &&
-				    item.find(':', second + 1u) == std::string_view::npos &&
+				    (!sized || (item.find(':', third + 1u) == std::string_view::npos &&
+				                ParseHex(Trim(item.substr(third + 1u)), 16, size) && size != 0)) &&
 				    ParseHex(Trim(item.substr(0, first)), 16, hash) && hash != 0 &&
 				    ParseIndex(Trim(item.substr(first + 1u, second - first - 1u)), index) &&
-				    ParseHex(Trim(item.substr(second + 1u)), 8, word);
+				    ParseHex(Trim(item.substr(second + 1u, sized ? third - second - 1u
+				                                                  : std::string_view::npos)),
+				             8, word);
 				if (!ok || list.Find(hash, index) != nullptr) {
 					list.rejected++;
 				} else {
-					list.entries.push_back({hash, index, static_cast<uint32_t>(word)});
+					list.entries.push_back({hash, index, static_cast<uint32_t>(word), size});
 				}
 			}
 			if (comma == std::string_view::npos) {
@@ -170,6 +185,7 @@ enum class PrefillSkip : uint8_t {
 	NotRead,  // the program does not read it
 	Unbound,  // no binding (no address, nothing mapped, or no such buffer index)
 	TooLarge, // more than MaxPrefillBytes (an unbounded V#; no metadata surface is that large)
+	OtherSize, // nps5 rylight5: the item names another byte range (hash:index:word:size)
 };
 
 [[nodiscard]] constexpr const char* SkipName(PrefillSkip skip) noexcept {
@@ -179,6 +195,7 @@ enum class PrefillSkip : uint8_t {
 		case PrefillSkip::NotRead: return "not-read";
 		case PrefillSkip::Unbound: return "unbound";
 		case PrefillSkip::TooLarge: return "too-large";
+		case PrefillSkip::OtherSize: return "other-size";
 	}
 	return "?";
 }
@@ -188,8 +205,9 @@ inline constexpr uint64_t MaxPrefillBytes = uint64_t {64} << 20u;
 
 // Whether a listed binding is served from the word's scratch buffer. range: the descriptor range
 // the renderer bound for it (0 = no binding).
-[[nodiscard]] constexpr PrefillSkip PrefillDecision(bool read, bool written,
-                                                    uint64_t range) noexcept {
+// only_size: the item's byte range (0 = any).
+[[nodiscard]] constexpr PrefillSkip PrefillDecision(bool read, bool written, uint64_t range,
+                                                    uint64_t only_size = 0) noexcept {
 	if (written) {
 		return PrefillSkip::Written;
 	}
@@ -201,6 +219,9 @@ inline constexpr uint64_t MaxPrefillBytes = uint64_t {64} << 20u;
 	}
 	if (range > MaxPrefillBytes) {
 		return PrefillSkip::TooLarge;
+	}
+	if (only_size != 0 && range != only_size) {
+		return PrefillSkip::OtherSize;
 	}
 	return PrefillSkip::None;
 }

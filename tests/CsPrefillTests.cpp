@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 using namespace Libs::Graphics;
@@ -82,7 +83,8 @@ void ParseChecks() {
 	    ":0:1",                  // empty hash
 	    "b2:0:",                 // empty word
 	    "b2:0",                  // two fields
-	    "b2:0:1:2",              // four fields
+	    "b2:0:1:2:3",            // five fields (the fourth is the byte size, nps5 rylight5)
+	    "b2:0:1:0",              // size 0
 	    "b2:1024:1",             // index too large
 	    "b2:x:1",                // index not decimal
 	    "b2:-1:1",               // negative index
@@ -113,6 +115,32 @@ void DecisionChecks() {
 	CHECK(PrefillDecision(false, true, 0x1000) == PrefillSkip::Written);
 	CHECK(PrefillDecision(false, false, 0x1000) == PrefillSkip::NotRead);
 	CHECK(PrefillDecision(true, false, 0) == PrefillSkip::Unbound);
+	// nps5 rylight5: an item with a byte size serves that range only.
+	CHECK(PrefillDecision(true, false, 0x4000, 0x4000) == PrefillSkip::None);
+	CHECK(PrefillDecision(true, false, 0x1000, 0x4000) == PrefillSkip::OtherSize);
+	CHECK(PrefillDecision(true, false, 0x4000, 0) == PrefillSkip::None);
+	CHECK(PrefillDecision(true, true, 0x1000, 0x4000) == PrefillSkip::Written);
+	CHECK(PrefillDecision(false, false, 0x1000, 0x4000) == PrefillSkip::NotRead);
+	CHECK(PrefillDecision(true, false, 0, 0x4000) == PrefillSkip::Unbound);
+	CHECK(std::string_view(MetaReadState::SkipName(PrefillSkip::OtherSize)) == "other-size");
+	{
+		// Parser: hash:index:word:size; size is hex, nonzero; a fifth field or a bad size rejects.
+		const auto list = PrefillList::Parse("1234abcd5678ef01:0:ffffffff:4000,b2:1:0f");
+		CHECK(list.entries.size() == 2 && list.rejected == 0);
+		CHECK(list.entries[0].word == 0xffffffffu && list.entries[0].size == 0x4000);
+		CHECK(list.entries[1].word == 0x0fu && list.entries[1].size == 0);
+		CHECK(PrefillList::Parse("b2:0:ff:0").rejected == 1);
+		CHECK(PrefillList::Parse("b2:0:ff:").rejected == 1);
+		CHECK(PrefillList::Parse("b2:0:ff:zz").rejected == 1);
+		CHECK(PrefillList::Parse("b2:0:ff:1000:2").rejected == 1);
+		CHECK(PrefillList::Parse("b2:0::1000").rejected == 1);
+		const auto spaced = PrefillList::Parse(" b2 : 0 : ff : 0x1000 ");
+		CHECK(spaced.entries.size() == 1 && spaced.entries[0].size == 0x1000 &&
+		      spaced.entries[0].word == 0xffu);
+		// One item per binding: a second item for the same (hash, index) is rejected.
+		const auto twice = PrefillList::Parse("b2:0:ff:1000,b2:0:ff:4000");
+		CHECK(twice.entries.size() == 1 && twice.rejected == 1 && twice.entries[0].size == 0x1000);
+	}
 	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes) == PrefillSkip::None);
 	CHECK(PrefillDecision(true, false, MetaReadState::MaxPrefillBytes + 4) ==
 	      PrefillSkip::TooLarge);
