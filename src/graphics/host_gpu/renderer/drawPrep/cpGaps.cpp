@@ -154,6 +154,7 @@ const char* CatName(Cat cat) noexcept {
 	                                        "gpuwait.unmap",
 	                                        "gpuwait.predication",
 	                                        "gpuwait.gds",
+	                                        "gpuwait.bda",
 	                                        "recorder",
 	                                        "submitwait",
 	                                        "texupload",
@@ -333,6 +334,13 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 		}
 		state.sites.ticks = {};
 		state.sites.calls = {};
+	}
+	// nps5 lazyset P0: every blocking GPU wait of this thread by its site (only when one waited).
+	if (state.wait_sites.TotalCalls() != 0) {
+		char wline[2048];
+		(void)GpuWaitSites::FormatLine(state.wait_sites, seconds, frames, wline, sizeof(wline));
+		Log::WriteToConsoleAndLog(std::string(wline) + "\n");
+		state.wait_sites.Reset();
 	}
 	for (size_t i = 0; i < state.draw_pass_totals.size(); ++i) {
 		auto& pass = state.draw_pass_totals[i];

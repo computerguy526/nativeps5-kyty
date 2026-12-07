@@ -799,6 +799,7 @@ constexpr std::array<const char*, kFrameWaitCount> kFrameWaitCallNames {
     "FrameWait.CpSeqPrefetch.Calls.Cumulative",
     "FrameWait.SubmitDependencyWait.Calls.Cumulative",
     "FrameWait.BdaSettle.Calls.Cumulative",
+    "FrameWait.GpuWaitBda.Calls.Cumulative",
 };
 static_assert(kFrameWaitCallNames.back() != nullptr, "FrameWait names must match the enum");
 constexpr std::array<const char*, kFrameWaitCount> kFrameWaitTimeNames {
@@ -868,6 +869,7 @@ constexpr std::array<const char*, kFrameWaitCount> kFrameWaitTimeNames {
     "FrameWait.CpSeqPrefetch.Nanoseconds.Cumulative",
     "FrameWait.SubmitDependencyWait.Nanoseconds.Cumulative",
     "FrameWait.BdaSettle.Nanoseconds.Cumulative",
+    "FrameWait.GpuWaitBda.Nanoseconds.Cumulative",
 };
 static_assert(kFrameWaitTimeNames.back() != nullptr, "FrameWait names must match the enum");
 

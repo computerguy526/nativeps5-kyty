@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -182,6 +183,7 @@ RenderContext::RenderContext(GraphicContext& graphics)
 				case CpGaps::Cat::GpuWaitUnmap:
 				case CpGaps::Cat::GpuWaitPredication:
 				case CpGaps::Cat::GpuWaitGds:
+				case CpGaps::Cat::GpuWaitBda:
 				case CpGaps::Cat::RecorderWait:
 				case CpGaps::Cat::SubmitWait:
 				case CpGaps::Cat::TextureUpload:
@@ -513,6 +515,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::WriteBacks); // lazyset P0
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (m_gpu != nullptr && tick == m_command_scheduler.CurrentTick()) {
@@ -669,6 +672,7 @@ bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) 
 	// here (already submitted, so this never waits for the current recording).
 	m_buffer_cache.CompleteSideReadbacks(vaddr, size);
 	if (const auto tick = m_buffer_cache.PendingBackingPublicationTick(vaddr, size)) {
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::CpRead); // lazyset P0
 		m_command_scheduler.Wait(*tick);
 		m_command_scheduler.WaitPriorityOperations(*tick);
 	}

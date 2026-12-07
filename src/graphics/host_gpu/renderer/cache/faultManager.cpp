@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "common/profiler.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/assert.h"
 #include "common/liveSwitch.h"
@@ -127,6 +129,7 @@ bool FaultManager::ScanMappedActive() noexcept {
 void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint64_t>>& mappings) {
 	KYTY_GPU_OP_SITE("fault.process");
 	if (const auto wait_tick = m_fault_areas[m_current_area]; wait_tick != 0) {
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FaultArea); // lazyset P0
 		m_scheduler.Wait(wait_tick);
 		m_scheduler.PopPendingOperations();
 	}
@@ -392,7 +395,11 @@ void FaultManager::FetchBdaStoreLogTail(BdaWrites& writes) {
 	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(after.size());
 	dependency.pBufferMemoryBarriers    = after.data();
 	command.pipelineBarrier2(dependency);
-	m_scheduler.Wait(m_scheduler.CurrentTick());
+	{
+		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaTail);
+		m_scheduler.Wait(m_scheduler.CurrentTick());
+	}
 	m_bda_tail_download->Invalidate(0, bytes);
 	const auto first = writes.stores.size();
 	writes.stores.resize(first + writes.log_tail);

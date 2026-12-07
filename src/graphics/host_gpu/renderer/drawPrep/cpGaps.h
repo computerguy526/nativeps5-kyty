@@ -4,6 +4,7 @@
 #include "common/fastTicks.h"
 #include "common/limiter.h"
 #include "common/onceValue.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include <array>
 #include <cstdint>
@@ -87,6 +88,8 @@ enum class Cat : uint8_t {
 	GpuWaitUnmap,
 	GpuWaitPredication,
 	GpuWaitGds,
+	// nps5 lazyset P0: BDA write settles (synchronous, early finish of a pending one, downloads).
+	GpuWaitBda,
 	RecorderWait,
 	SubmitWait,
 	TextureUpload,
@@ -393,10 +396,34 @@ struct ThreadState {
 	std::array<uint32_t, CatCount> cpu_depth {};
 	DrawPassSample*                draw_pass_sample = nullptr;
 	SiteLedger                     sites; // nps5 ryS3
+	GpuWaitSites::Ledger           wait_sites; // nps5 lazyset P0: "GpuWaitSites" line
 	// Last entry is the overflow bucket.
 	std::array<DrawPassTotals, 33> draw_pass_totals {};
 };
 inline constinit thread_local ThreadState* t_state = nullptr;
+
+// nps5 lazyset P0: the CpGaps category of a GPU wait by its caller's Profiler::FrameWait reason
+// (MasterSemaphore::Wait). A template so the unit tests use a stand-in enum with the same names.
+template <typename Reason>
+[[nodiscard]] constexpr Cat GapCatOf(Reason reason) noexcept {
+	switch (reason) {
+		case Reason::GpuWaitDrain: return Cat::GpuWaitDrain;
+		case Reason::GpuWaitOcclusion: return Cat::GpuWaitOcclusion;
+		case Reason::GpuWaitUnmap: return Cat::GpuWaitUnmap;
+		case Reason::GpuWaitPredication: return Cat::GpuWaitPredication;
+		case Reason::GpuWaitGds: return Cat::GpuWaitGds;
+		case Reason::GpuWaitBda: return Cat::GpuWaitBda;
+		default: return Cat::GpuWaitOther;
+	}
+}
+
+// nps5 lazyset P0: books one blocking GPU wait of this thread under its site (no-op off the GPU
+// thread and while KYTY_CP_GAP_STATS is off).
+inline void NoteWaitSite(GpuWaitSites::Site site, uint64_t wait_ns, bool full_drain) noexcept {
+	if (t_state != nullptr) [[unlikely]] {
+		t_state->wait_sites.Note(site, wait_ns, full_drain);
+	}
+}
 
 // KYTY_CP_GAP_CPU (diagnostic, default off; needs KYTY_CP_GAP_STATS=1).
 [[nodiscard]] inline bool CpuEnabled() noexcept {
@@ -426,6 +453,7 @@ inline uint64_t (*g_thread_cycles)() noexcept = nullptr;
 		case Cat::GpuWaitOcclusion: out = B::WaitOcclusion; return true;
 		case Cat::GpuWaitPredication: out = B::WaitPredication; return true;
 		case Cat::GpuWaitGds: out = B::WaitGds; return true;
+		case Cat::GpuWaitBda: out = B::WaitBda; return true;
 		case Cat::GpuWaitOther: out = B::WaitOther; return true;
 		case Cat::Idle: out = B::Idle; return true;
 		case Cat::Blocked: out = B::Blocked; return true;

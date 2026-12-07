@@ -20,11 +20,12 @@ namespace Libs::Graphics::LimiterLogic {
 
 enum class Bucket : uint8_t {
 	WaitDrain, // CP blocked in MasterSemaphore::Wait, by Profiler::CurrentGpuWaitReason:
-	WaitUnmap, //   readback drain, unmap, occlusion publication, predication, GDS, other
-	WaitOcclusion,
+	WaitUnmap, //   readback drain, unmap, occlusion publication, predication, GDS, other,
+	WaitOcclusion, // BDA write settles (nps5 lazyset P0)
 	WaitPredication,
 	WaitGds,
 	WaitOther,
+	WaitBda,
 	WaitLead, // the KYTY_CP_LEAD_MAX_MS bound (GPU evidence, never SYNC)
 	Idle,     // no submission or command at all
 	Blocked,  // every queue suspended on a wait
@@ -36,14 +37,14 @@ enum class Bucket : uint8_t {
 	Count
 };
 constexpr size_t BucketCount = static_cast<size_t>(Bucket::Count);
-constexpr size_t kWaitReasons = 6; // WaitDrain .. WaitOther are the reasons, in this order
+constexpr size_t kWaitReasons = 7; // WaitDrain .. WaitBda are the reasons, in this order
 
 [[nodiscard]] constexpr bool IsGpuWait(Bucket b) noexcept {
 	return static_cast<size_t>(b) < kWaitReasons;
 }
 
 [[nodiscard]] constexpr const char* BucketName(size_t b) noexcept {
-	constexpr const char* names[] = {"drain", "unmap", "occlusion", "predication", "gds",     "other", "lead",
+	constexpr const char* names[] = {"drain", "unmap", "occlusion", "predication", "gds",     "other", "bda", "lead",
 	                                 "idle",  "blocked", "starved", "headwait",    "recwait", "compile", "lock",
 	                                 "work"};
 	return b <= BucketCount ? names[b] : "?";
@@ -575,13 +576,14 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 	}
 	return std::snprintf(
 	    out, cap,
-	    "Limiter 10s: frames %llu wall %.2f ms/frame | GPU %.0f%% CP %.0f%% SYNC %.0f%% (drain %.0f other %.0f unmap %.0f) "
+	    "Limiter 10s: frames %llu wall %.2f ms/frame | GPU %.0f%% CP %.0f%% SYNC %.0f%% (drain %.0f other %.0f unmap %.0f bda %.0f) "
 	    "GUEST %.0f%% CAP %.0f%% MIXED %.0f%% HITCH %llu (top: compile %llu, unmap %llu) | work %.2f waits %.2f idle %.2f "
 	    "starved %.2f lead %.2f gpu %s ms/frame | interval p50 %.2f p90 %.2f p99 %.2f sd %.2f judder %.2f ms | "
 	    "queue_age %.2f ms | full drains/f %.2f unmaps/f %.2f | intervals %zu csv dropped %llu",
 	    static_cast<unsigned long long>(s.frames), ms(s.wall_ns), pc(k(Kind::Gpu)), pc(k(Kind::Cp)), pc(k(Kind::Sync)),
 	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitDrain)]), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitOther)]),
-	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitUnmap)]), pc(k(Kind::Guest)), pc(k(Kind::Cap)),
+	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitUnmap)]), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitBda)]),
+	    pc(k(Kind::Guest)), pc(k(Kind::Cap)),
 	    pc(k(Kind::Mixed)), static_cast<unsigned long long>(k(Kind::Hitch)),
 	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::Compile))),
 	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::WaitUnmap))), ms(s.work_ns), ms(waits),
@@ -594,7 +596,7 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 // One CSV row per frame (header: CsvHeader).
 [[nodiscard]] inline const char* CsvHeader() noexcept {
 	return "frame,verdict,reason,window_us,work_us,wait_drain_us,wait_unmap_us,wait_occlusion_us,wait_predication_us,"
-	       "wait_gds_us,wait_other_us,wait_lead_us,idle_us,blocked_us,starved_us,headwait_us,recwait_us,compile_us,"
+	       "wait_gds_us,wait_other_us,wait_bda_us,wait_lead_us,idle_us,blocked_us,starved_us,headwait_us,recwait_us,compile_us,"
 	       "lock_us,gpu_us,hold_us,queue_age_us,present_us,full_drains,unmaps";
 }
 inline int FormatCsv(const Frame& f, const Verdict& v, char* out, size_t cap) noexcept {
@@ -602,7 +604,7 @@ inline int FormatCsv(const Frame& f, const Verdict& v, char* out, size_t cap) no
 	                     : v.kind == Kind::Hitch ? BucketName(v.reason)
 	                                             : "-";
 	return std::snprintf(
-	    out, cap, "%u,%s,%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u",
+	    out, cap, "%u,%s,%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u",
 	    f.index, KindName(v.kind), reason, static_cast<unsigned long long>(f.window_ns / 1000),
 	    static_cast<unsigned long long>(f.Work() / 1000),
 	    static_cast<unsigned long long>(f.ns[0] / 1000), static_cast<unsigned long long>(f.ns[1] / 1000),
@@ -612,6 +614,7 @@ inline int FormatCsv(const Frame& f, const Verdict& v, char* out, size_t cap) no
 	    static_cast<unsigned long long>(f.ns[8] / 1000), static_cast<unsigned long long>(f.ns[9] / 1000),
 	    static_cast<unsigned long long>(f.ns[10] / 1000), static_cast<unsigned long long>(f.ns[11] / 1000),
 	    static_cast<unsigned long long>(f.ns[12] / 1000), static_cast<unsigned long long>(f.ns[13] / 1000),
+	    static_cast<unsigned long long>(f.ns[14] / 1000),
 	    static_cast<unsigned long long>(f.gpu_busy_ns / 1000), static_cast<unsigned long long>(f.hold_ns / 1000),
 	    static_cast<unsigned long long>(f.queue_age_ns / 1000), static_cast<unsigned long long>(f.present_ns / 1000),
 	    f.full_drains, f.unmaps);

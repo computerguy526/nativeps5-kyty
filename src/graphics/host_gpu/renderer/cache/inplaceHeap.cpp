@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -236,6 +237,7 @@ void InplaceHeap::BeforeCpWrite(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_cp_waits.fetch_add(1, std::memory_order_relaxed);
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::InplaceHeap); // lazyset P0
 	if (tick >= m_scheduler.CurrentTick()) {
 		m_scheduler.FlushAndWait();
 	} else {

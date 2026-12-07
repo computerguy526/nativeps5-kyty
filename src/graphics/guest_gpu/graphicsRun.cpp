@@ -1331,7 +1331,14 @@ static CpLeadWait WaitCpLeadTick(CommandScheduler& scheduler, uint64_t tick, uin
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &semaphore;
 	wait_info.pValues        = &tick;
+	const auto lead_t0       = std::chrono::steady_clock::now();
 	const auto result        = scheduler.Graphics().device.waitSemaphores(&wait_info, timeout_ns);
+	// nps5 lazyset P0: the bound's wait in the GpuWaitSites ledger ("lead"; never a full drain here).
+	CpGaps::NoteWaitSite(GpuWaitSites::Site::Lead,
+	                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                               std::chrono::steady_clock::now() - lead_t0)
+	                                               .count()),
+	                     tick + 1 >= scheduler.CurrentTick());
 	if (result == vk::Result::eTimeout) {
 		return CpLeadWait::Timeout;
 	}
@@ -1797,11 +1804,13 @@ void CommandProcessor::MaybeYieldSlice() {
 
 void CommandProcessor::BufferFlushAndWait() {
 	KYTY_PROFILER_DETAIL_FUNCTION();
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
 	GetScheduler().FlushAndWait();
 }
 
 void CommandProcessor::BufferWait() {
 	BufferInit();
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
 	GetScheduler().Finish();
 }
 

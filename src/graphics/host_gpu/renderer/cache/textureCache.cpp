@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/metaReadState.h"
 
 #include "common/alignment.h"
@@ -13217,7 +13218,10 @@ int TextureCache::VerifyGcFixRoundTrip(ImageId id) {
 	m_scheduler.EndRendering();
 	m_slot_images[id].Download(transfer.texture.regions, a->Handle(), 0, linear_size);
 	m_slot_images[copy].Download(transfer.texture.regions, b->Handle(), 0, linear_size);
-	m_scheduler.FlushAndWait();
+	{
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
+		m_scheduler.FlushAndWait();
+	}
 	a->Invalidate(0, linear_size);
 	b->Invalidate(0, linear_size);
 	const auto* pa     = a->Mapped().data();

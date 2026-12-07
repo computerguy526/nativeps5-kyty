@@ -242,7 +242,7 @@ int main() {
 		char line[1024];
 		FormatSummary(s, line, sizeof(line));
 		CHECK(std::strncmp(line, "Limiter 10s: frames 4 wall 50.00 ms/frame", 41) == 0);
-		CHECK(std::strstr(line, "SYNC 100% (drain 100 other 0 unmap 0)") != nullptr);
+		CHECK(std::strstr(line, "SYNC 100% (drain 100 other 0 unmap 0 bda 0)") != nullptr);
 		CHECK(std::strstr(line, "interval p50 50.00") != nullptr);
 		CHECK(std::strstr(line, "gpu 6.75 (14%)") != nullptr || std::strstr(line, "gpu 27.00 (54%)") != nullptr);
 		s.gpu_source = false;
@@ -257,6 +257,44 @@ int main() {
 		const double us[] = {10000, 20000, 10000, 20000};
 		const auto st = Stats(us, 4);
 		CHECK(st.judder > 9.99 && st.judder < 10.01);
+	}
+	// nps5 lazyset P0: BDA write settles are their own SYNC reason (the Rayman-like in-game frame:
+	// 2.3 settles per frame, every one a full drain, used to land in "other")
+	{
+		CHECK(kWaitReasons == 7 && IsGpuWait(Bucket::WaitBda) && !IsGpuWait(Bucket::WaitLead));
+		CHECK(std::strcmp(BucketName(static_cast<size_t>(Bucket::WaitBda)), "bda") == 0);
+		CHECK(std::strcmp(BucketName(static_cast<size_t>(Bucket::WaitLead)), "lead") == 0);
+		CHECK(std::strcmp(BucketName(BucketCount), "work") == 0);
+		Frame f = Make(32.8);
+		Set(f, Bucket::WaitBda, 11.3);
+		Set(f, Bucket::WaitOther, 0.4);
+		Set(f, Bucket::Starved, 1.0);
+		f.gpu_busy_ns = static_cast<uint64_t>(22.2 * 1e6);
+		auto v = V(f);
+		CHECK(v.kind == Kind::Sync && v.reason == static_cast<uint8_t>(Bucket::WaitBda));
+		CHECK(f.GpuWaits() == static_cast<uint64_t>(11.3 * 1e6) + static_cast<uint64_t>(0.4 * 1e6));
+		Summary s;
+		f.full_drains = 2;
+		for (int i = 0; i < 4; i++) {
+			s.Add(f, V(f));
+		}
+		char line[1024];
+		FormatSummary(s, line, sizeof(line));
+		CHECK(std::strstr(line, "SYNC 100% (drain 0 other 0 unmap 0 bda 100)") != nullptr);
+		CHECK(std::strstr(line, "full drains/f 2.00") != nullptr);
+		char csv[512];
+		CHECK(FormatCsv(f, v, csv, sizeof(csv)) > 20);
+		CHECK(std::strstr(csv, ",SYNC,bda,") != nullptr);
+		CHECK(std::strstr(CsvHeader(), "wait_other_us,wait_bda_us,wait_lead_us,") != nullptr);
+		// one column per bucket: header and row have the same number of fields
+		size_t header_fields = 1, row_fields = 1;
+		for (const char* c = CsvHeader(); *c != 0; c++) header_fields += *c == ',' ? 1u : 0u;
+		for (const char* c = csv; *c != 0; c++) row_fields += *c == ',' ? 1u : 0u;
+		CHECK(header_fields == row_fields && header_fields == 5 + BucketCount + 6);
+		// other 400 us, then the bda column (11300 us), then lead 0
+		CHECK(std::strstr(csv, ",400,11300,0,") != nullptr);
+		const auto e = Unpack1(Pack1(f, v));
+		CHECK(e.reason == static_cast<uint8_t>(Bucket::WaitBda) && e.wait_us == 11700);
 	}
 	// BucketStack: exclusive nesting, clock passed in
 	{

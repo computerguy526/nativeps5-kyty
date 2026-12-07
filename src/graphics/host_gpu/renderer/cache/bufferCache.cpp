@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -8690,6 +8691,7 @@ std::optional<uint64_t> BufferCache::PendingBackingPublicationTick(uint64_t vadd
 // (a few rounds, as a later download can queue another one), else drains everything recorded.
 void BufferCache::WaitBackingPublications(uint64_t vaddr, uint64_t size) {
 	EXIT_IF(!GuestGpu::IsGpuThread());
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::PublicationWait); // lazyset P0
 	for (int round = 0; round < 8; round++) {
 		const auto tick = PendingBackingPublicationTick(vaddr, size);
 		if (!tick) {
@@ -9017,7 +9019,10 @@ void BufferCache::RunGarbageCollector() {
 		});
 		return;
 	}
-	m_scheduler.Wait(completion_tick);
+	{
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::GcDownload); // lazyset P0
+		m_scheduler.Wait(completion_tick);
+	}
 	m_scheduler.WaitPriorityOperations(completion_tick);
 	for (const auto id: dirty_buffers) {
 		auto& buffer = m_slot_buffers[id];
@@ -10088,6 +10093,8 @@ static Live::Switch
 void BufferCache::ProcessPendingBdaSettles(bool wait_oldest) {
 	if (wait_oldest && !m_bda_pending.empty()) {
 		Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
+		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaPending);
 		m_scheduler.Wait(m_bda_pending.front().tick);
 	}
 	while (!m_bda_pending.empty() && m_scheduler.IsFree(m_bda_pending.front().tick)) {
@@ -10215,6 +10222,9 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 	}
 	ProcessPendingBdaSettles(!m_bda_pending.empty());
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
+	// nps5 lazyset P0: CpGaps "gpuwait.bda", Limiter SYNC "bda", GpuWaitSites "bda.settle".
+	Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda);
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaSettle);
 	// Records the compaction after the dispatch, submits and waits: the pages it wrote.
 	auto writes = m_fault_manager.CollectBdaWrites();
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
@@ -10369,7 +10379,11 @@ bool BufferCache::MergeBdaCpuDirtyPage(Buffer& buffer, uint64_t page, uint64_t s
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
-	m_scheduler.Wait(m_scheduler.CurrentTick());
+	{
+		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaMerge);
+		m_scheduler.Wait(m_scheduler.CurrentTick());
+	}
 	m_bda_merge_download->Invalidate(0, CACHING_PAGESIZE);
 	const auto* gpu      = reinterpret_cast<const uint32_t*>(m_bda_merge_download->Mapped().data());
 	const auto* original = reinterpret_cast<const uint32_t*>(snapshot->second.data());
