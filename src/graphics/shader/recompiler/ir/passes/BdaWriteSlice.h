@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -50,6 +51,8 @@ enum class BdaSliceWhy : uint8_t {
 	RayTracing,       // BVH / ray query state in the slice
 	CallState,        // call-split state in the slice
 	Cfg,              // block info does not match the blocks
+	WitnessShape,     // a slice load the witness codegen does not log (subword, formatted or
+	                  // computed-V# load, device-address load)
 	Other,            // another instruction with side effects or no known semantics
 	Count,
 };
@@ -135,6 +138,31 @@ struct BdaWriteSliceOptions {
 
 [[nodiscard]] BdaWriteSliceResult AnalyzeBdaWriteSlice(const Program&              program,
                                                        const BdaWriteSliceOptions& options = {});
+
+// The words ShaderInfo::bda_fence keeps (ir/BdaFenceInfo.h) for an analysed program.
+[[nodiscard]] std::vector<uint32_t> EncodeBdaFence(const Program& program, const BdaWriteSliceResult& result);
+
+// What the SPIR-V emitter logs (KYTY_BDA_FENCE): witness load -> site id, V# log point -> sources,
+// and per source one handle whose arguments are the four words.
+struct BdaFenceEmitPlan {
+	std::unordered_map<const Inst*, uint32_t>              sites;
+	std::unordered_map<const Inst*, std::vector<uint32_t>> sources_after;
+	std::vector<const Inst*>                               source_handles;
+};
+[[nodiscard]] BdaFenceEmitPlan MakeBdaFenceEmitPlan(const BdaWriteSliceResult& result);
+// The plan of the program this thread's SPIR-V emitter translates (null: emit no witness).
+// CompileProgram sets it around Spirv::EmitProgram with the scope below.
+[[nodiscard]] const BdaFenceEmitPlan* BdaFenceCurrentPlan();
+class BdaFenceEmitScope {
+public:
+	explicit BdaFenceEmitScope(const BdaFenceEmitPlan* plan);
+	~BdaFenceEmitScope();
+	BdaFenceEmitScope(const BdaFenceEmitScope&)            = delete;
+	BdaFenceEmitScope& operator=(const BdaFenceEmitScope&) = delete;
+
+private:
+	const BdaFenceEmitPlan* m_previous;
+};
 
 // One line (and with `verbose` one line per witnessed load / control block) for the log.
 [[nodiscard]] std::string DescribeBdaWriteSlice(const Program& program,

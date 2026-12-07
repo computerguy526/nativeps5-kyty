@@ -1669,6 +1669,14 @@ if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
 	target_compile_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
 	target_link_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined)
 endif()
+# nps5 ryfence (KYTY_BDA_FENCE): V# extents, witness, certificate, fence and miss check
+# (renderer/cache/bdaFence.h + recompiler/ir/BdaFenceInfo.h, header only), with mutants. No GPU.
+add_executable(bda_fence_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaFenceTests.cpp")
+target_include_directories(bda_fence_tests PRIVATE "${KYTY_SOURCE_DIR}")
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(bda_fence_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(bda_fence_tests PRIVATE -fsanitize=address,undefined)
+endif()
 add_executable(inplace_candidates_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/InplaceCandidatesTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/inplaceCandidates.cpp"

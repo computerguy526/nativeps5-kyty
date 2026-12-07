@@ -2874,6 +2874,7 @@ private:
 } // namespace
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
+	NoteBdaFenceReader(is_write ? 1u : 0u, vaddr, size); // nps5 ryfence verify (KYTY_BDA_FENCE)
 	std::optional<ReadFaultDiagScope> diag;
 	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
 		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
@@ -3488,6 +3489,7 @@ bool BufferCache::TryLiftFaultPages(uint64_t page_begin, uint64_t page_end) {
 
 bool BufferCache::TryReadCleanBytes(uint64_t vaddr, uint64_t size, void* data) {
 	EXIT_IF(!GuestGpu::IsGpuThread());
+	NoteBdaFenceReader(2u, vaddr, size); // nps5 ryfence verify (KYTY_BDA_FENCE)
 	if (size == 0 || data == nullptr || !GuestRange {vaddr, size}.Valid()) {
 		return false;
 	}
@@ -10313,7 +10315,14 @@ void BufferCache::SettleBdaWritesAsync(uint64_t shader_hash) {
 	}
 }
 
-void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
+static uint64_t LazyNowNsForFence() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32_t>* fence_info,
+                                  const BdaFence::Context* fence_context) {
 	EXIT_IF(!BdaWritesEnabled());
 	// nps5 lazyset: KYTY_BDA_LAZY_SETTLE (cache/bdaLazySettle.h). On: an eligible program settles
 	// lazily; verify: the synchronous settle below, with the prediction it would have had.
@@ -10347,6 +10356,12 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 		learn = true;
 	}
 	ProcessPendingBdaSettles(!m_bda_pending.empty());
+	// nps5 ryfence KYTY_BDA_FENCE: the certificate and the fence of this dispatch, before the wait
+	// (verify: computed beside the synchronous settle; cache/bdaFence.h).
+	BdaFenceCheck fence_check;
+	if (fence_info != nullptr && !fence_info->empty() && BdaFenceMode() != BdaFence::Mode::Off) {
+		fence_check = BdaFenceBefore(shader_hash, *fence_info, fence_context);
+	}
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
 	// nps5 lazyset P0: CpGaps "gpuwait.bda", Limiter SYNC "bda", GpuWaitSites "bda.settle".
 	Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda);
@@ -10434,6 +10449,185 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 		ObserveBdaLazy(shader_hash, lazy_shadow ? &*lazy_shadow : nullptr, writes);
 		PrintBdaLazyLine(false);
 	}
+	if (fence_check.active) {
+		BdaFenceAfter(shader_hash, fence_check, writes, fence_context);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// nps5 ryfence: KYTY_BDA_FENCE=0|verify|1 (default 0; rysettle design E, cache/bdaFence.h). verify:
+// before each synchronous settle of a program whose slice is host-checkable, the witness of its
+// previous settle is certified against the current guest memory and dispatch context and the fence
+// built from its V#s; after the settle every written page and logged store is checked against the
+// fence (a miss is a bug: loud line, counted). The settle's own witness is the next candidate.
+// "BdaFence 10s" line plus one line per program.
+BdaFence::Mode BufferCache::BdaFenceMode() {
+	static const BdaFence::Mode mode = BdaFence::ParseMode(std::getenv("KYTY_BDA_FENCE"));
+	return mode;
+}
+
+const BdaFence::Info* BufferCache::BdaFenceInfoOf(uint64_t shader_hash, const std::vector<uint32_t>& words) {
+	auto& program = m_bda_fence_programs[shader_hash];
+	if (!program.decoded) {
+		program.decoded  = true;
+		program.has_info = BdaFence::Decode(words, program.info);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "BdaFence: CS 0x{:016x} {} (why {}, {} V# sources, {} witness sites, user data mask 0x{:x}, {} SRT "
+		    "words{}{})\n",
+		    shader_hash, !program.has_info ? "has no fence info" : program.info.eligible ? "eligible" : "not eligible",
+		    program.info.why, program.info.sources.size(), program.info.site_bindings.size(),
+		    program.info.user_data_mask, program.info.srt_flat.size(), program.info.srt_dynamic ? " (whole SRT)" : "",
+		    program.info.builtins ? ", dispatch size" : ""));
+	}
+	return program.has_info ? &program.info : nullptr;
+}
+
+BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, const std::vector<uint32_t>& words,
+                                                       const BdaFence::Context* context) {
+	BdaFenceCheck check;
+	check.active    = true;
+	const auto* info = BdaFenceInfoOf(shader_hash, words);
+	auto&       program = m_bda_fence_programs[shader_hash];
+	check.program   = &program;
+	auto& w         = m_bda_fence_window;
+	w.settles++;
+	program.settles++;
+	if (info == nullptr || !info->eligible) {
+		check.why = BdaFence::Why::Ineligible;
+	} else {
+		w.eligible++;
+		const auto start = std::chrono::steady_clock::now();
+		if (context == nullptr) {
+			check.why = BdaFence::Why::Context;
+		} else {
+			m_bda_fence_certifying = true;
+			check.why = BdaFence::Certify(program.last, *context, [&](uint64_t address, uint32_t& value) {
+				if (HasPendingBackingPublication(address, sizeof(uint32_t))) {
+					return false;
+				}
+				return ReadGuestForBdaReach(address, std::span<uint32_t>(&value, 1));
+			});
+			m_bda_fence_certifying = false;
+		}
+		if (check.why == BdaFence::Why::Valid) {
+			check.fence = BdaFence::BuildFence(*info, program.last);
+			if (!check.fence.ok) {
+				check.why = BdaFence::Why::Extent;
+			}
+		}
+		w.certify_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+	}
+	w.why[static_cast<size_t>(check.why)]++;
+	program.why[static_cast<size_t>(check.why)]++;
+	if (check.why == BdaFence::Why::Valid) {
+		w.valid++;
+		w.fences++;
+		w.fence_bytes += check.fence.Bytes();
+		w.fence_ranges += check.fence.ranges.size();
+		w.vsharps += program.last.vsharps.size();
+		program.valid++;
+		program.fence_bytes += check.fence.Bytes();
+	}
+	return check;
+}
+
+void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, const FaultManager::BdaWrites& writes,
+                                const BdaFence::Context* context) {
+	auto& program = *check.program;
+	auto& w       = m_bda_fence_window;
+	if (check.why == BdaFence::Why::Valid) {
+		std::vector<uint64_t> stores;
+		stores.reserve(writes.stores.size());
+		for (const auto& store: writes.stores) {
+			stores.push_back(store.Address());
+		}
+		const auto miss = BdaFence::CheckWrites(check.fence, writes.pages, CACHING_PAGESIZE, stores, writes.overflow);
+		if (miss.Any()) {
+			w.miss_settles++;
+			w.miss_cache_pages += miss.cache_pages;
+			w.miss_store_dwords += miss.store_dwords;
+			program.misses++;
+			if (m_bda_fence_miss_lines < 24) {
+				m_bda_fence_miss_lines++;
+				std::string ranges;
+				for (size_t i = 0; i < check.fence.ranges.size() && i < 6; i++) {
+					ranges += fmt::format(" [0x{:x},0x{:x})", check.fence.ranges[i].first, check.fence.ranges[i].second);
+				}
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "BdaFence verify: MISS CS 0x{:016x}: {} cache page(s), {} store dword(s) outside the fence, first "
+				    "0x{:x}{}; fence {} range(s){}\n",
+				    shader_hash, miss.cache_pages, miss.store_dwords, miss.first, writes.overflow ? " (page list overflow)" : "",
+				    check.fence.ranges.size(), ranges));
+			}
+		}
+		std::scoped_lock lock(m_bda_fence_mutex);
+		program.reader_fence    = check.fence;
+		program.reader_since_ns = LazyNowNsForFence();
+	}
+	if (program.has_info && program.info.eligible) {
+		BdaFence::Context fallback;
+		fallback.incomplete = true;
+		program.last = BdaFence::BuildWitness(program.info, context != nullptr ? *context : fallback, writes.witness,
+		                                      writes.witness_logged,
+		                                      static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		w.witness_entries += writes.witness_logged;
+		w.witness_entries_max = std::max<uint64_t>(w.witness_entries_max, writes.witness_logged);
+		w.witness_words += program.last.words.size();
+	}
+	PrintBdaFenceLine();
+}
+
+void BufferCache::NoteBdaFenceReader(uint32_t kind, uint64_t vaddr, uint64_t size) {
+	if (BdaFenceMode() == BdaFence::Mode::Off || m_bda_fence_certifying || size == 0) {
+		return;
+	}
+	std::scoped_lock lock(m_bda_fence_mutex);
+	for (const auto& [hash, program]: m_bda_fence_programs) {
+		if (program.reader_fence.ok && program.reader_fence.Intersects(vaddr, size)) {
+			const auto now    = LazyNowNsForFence();
+			const auto bucket = BdaFence::AgeBucket(now > program.reader_since_ns ? now - program.reader_since_ns : 0);
+			auto&      ages   = kind == 0 ? m_bda_fence_window.read_age
+			                    : kind == 1 ? m_bda_fence_window.write_age
+			                                : m_bda_fence_window.raw_age;
+			ages[bucket]++;
+			return;
+		}
+	}
+}
+
+void BufferCache::PrintBdaFenceLine() {
+	const auto now = std::chrono::steady_clock::now();
+	if (m_bda_fence_print.time_since_epoch().count() == 0) {
+		m_bda_fence_print = now;
+		return;
+	}
+	if (now - m_bda_fence_print < std::chrono::seconds(10)) {
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - m_bda_fence_print).count();
+	char         line[1536];
+	{
+		std::scoped_lock lock(m_bda_fence_mutex);
+		(void)BdaFence::FormatLine(line, sizeof(line), BdaFenceMode(), m_bda_fence_window, seconds);
+		m_bda_fence_window = {};
+	}
+	std::string text = line;
+	text += "\n";
+	for (auto& [hash, program]: m_bda_fence_programs) {
+		if (program.settles == 0) continue;
+		std::string why;
+		for (size_t i = 0; i < BdaFence::WhyCount; i++) {
+			if (program.why[i] != 0) why += fmt::format(" {} {}", BdaFence::WhyName(static_cast<BdaFence::Why>(i)), program.why[i]);
+		}
+		text += fmt::format("BdaFence program 0x{:016x}: settles {} valid {} misses {} fence avg {} KiB |{}\n", hash,
+		                    program.settles, program.valid, program.misses,
+		                    program.valid != 0 ? program.fence_bytes / program.valid / 1024u : 0u, why);
+		program.settles = program.valid = program.misses = program.fence_bytes = 0;
+		program.why = {};
+	}
+	Log::WriteToConsoleAndLog(text);
+	m_bda_fence_print = now;
 }
 
 // ---------------------------------------------------------------------------------------------

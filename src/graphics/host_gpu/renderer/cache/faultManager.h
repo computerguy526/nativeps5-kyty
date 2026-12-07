@@ -56,6 +56,10 @@ public:
 		uint32_t              log_overflow = 0;
 		uint32_t              log_tail     = 0;
 		bool                  overflow     = false;
+		// KYTY_BDA_FENCE (nps5 ryfence): the dispatch's witness entries (8 words each,
+		// ir/BdaFenceInfo.h) and how many it tried to log (more than kept: overflow).
+		std::vector<std::array<uint32_t, 8>> witness;
+		uint32_t                             witness_logged = 0;
 	};
 	[[nodiscard]] BdaWrites CollectBdaWrites();
 	// KYTY_BDA_ASYNC_SETTLE: CollectBdaWrites in two halves. RecordBdaWrites records the compaction
@@ -86,6 +90,7 @@ private:
 	vk::Pipeline                               m_bda_pages_pipeline = nullptr;
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_downloads;
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_tail_windows; // RecordBdaWrites(wide)
+	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_witness_downloads; // KYTY_BDA_FENCE
 	// The store log past its downloaded prefix (created on first use, FetchBdaStoreLogTail).
 	std::unique_ptr<Buffer>                    m_bda_tail_download;
 	void                                       FetchBdaStoreLogTail(BdaWrites& writes);

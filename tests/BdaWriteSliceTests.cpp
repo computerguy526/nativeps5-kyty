@@ -4,6 +4,7 @@
 // reason, the witnessed loads and the host-checked sources. Mutants switch off one part of the
 // analysis (control dependence, LDS writers, phi predecessors); a case must then give a wrong
 // answer, so the tests show they would catch the missing part. No GPU, no game data.
+#include "graphics/shader/recompiler/ir/BdaFenceInfo.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BdaWriteSlice.h"
 #include "graphics/shader/shader.h"
@@ -581,9 +582,36 @@ void TestSources() {
 		f.Store(0, f.Emit(0, ValueOpcode::GetBufferResource,
 		                  {f.UserData(0, 8), f.UserData(0, 9), f.UserData(0, 10), f.UserData(0, 11)}));
 		const auto r = f.Analyze();
-		Check(r.eligible && r.sources.size() == 1u && r.sources[0].log_after == nullptr && r.witness_loads.empty(),
-		      "V# from user data: eligible, nothing to log (" + Why(r) + ")");
+		Check(r.eligible && r.sources.size() == 1u && r.sources[0].log_after != nullptr && r.witness_loads.empty(),
+		      "V# from user data: eligible, logged after its last word, no witnessed load (" + Why(r) + ")");
 	}
+}
+
+// The words ShaderInfo keeps and the emitter plan of an eligible program.
+void TestEncodingAndPlan() {
+	Fixture f;
+	const auto srt  = f.Emit(0, ValueOpcode::GetSrtResource, {});
+	f.program.srt_reads.push_back({.value = Value(), .flat_offset = 41});
+	const auto base = f.Emit(0, ValueOpcode::ReadConst, {srt, Value(0u)});
+	const auto slot = f.Job(0, f.Emit(0, ValueOpcode::IAdd32, {base, f.WorkgroupX(0)}));
+	f.Store(0, f.TableVsharp(0, slot));
+	const auto r = f.Analyze();
+	Libs::Graphics::ShaderRecompiler::IR::BdaFence::Info info;
+	const auto words = EncodeBdaFence(f.program, r);
+	Check(Libs::Graphics::ShaderRecompiler::IR::BdaFence::Decode(words, info) && info.eligible &&
+	          info.srt_flat == std::vector<uint32_t> {41} && info.site_bindings.size() == 5u &&
+	          info.site_bindings[0] == 0u && info.site_bindings[1] == UINT32_MAX && info.sources.size() == 1u &&
+	          info.user_data_mask == ((1ull << 4) | (1ull << 5)) && info.builtins,
+	      "encoding: SRT slot -> flat offset 41, sites (bound binding 0, 4 address), 1 source");
+	const auto plan = MakeBdaFenceEmitPlan(r);
+	Check(plan.sites.size() == 5u && plan.sources_after.size() == 1u && plan.source_handles.size() == 1u,
+	      "plan: 5 witnessed loads, 1 V# log point");
+	Fixture g;
+	g.Store(0, g.TableVsharp(0, g.ImageRead(0)));
+	const auto rg = g.Analyze();
+	Check(Libs::Graphics::ShaderRecompiler::IR::BdaFence::Decode(EncodeBdaFence(g.program, rg), info) && !info.eligible &&
+	          info.why == static_cast<uint32_t>(BdaSliceWhy::Image) && MakeBdaFenceEmitPlan(rg).sites.empty(),
+	      "encoding of an ineligible program: the reason, no plan");
 }
 
 } // namespace
@@ -601,6 +629,7 @@ int main() {
 	TestGuardedRead();
 	TestInvariantPhi();
 	TestSources();
+	TestEncodingAndPlan();
 	std::printf("bda_write_slice_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

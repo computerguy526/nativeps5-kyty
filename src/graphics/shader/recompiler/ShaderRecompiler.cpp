@@ -1936,9 +1936,20 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                     ir.stage == ShaderType::Compute && options.input_info.compute != nullptr &&
 	                         options.input_info.compute->lds_storage);
 	IR::AnalyzeBufferWriteRanges(ir, options.input_info);
+	// KYTY_BDA_FENCE (nps5 ryfence): the slice decides whether the program logs a witness; its
+	// static half goes to ShaderInfo::bda_fence for the renderer.
+	IR::BdaFenceEmitPlan fence_plan;
 	if (ir.info.bda_writes && (GetCodegenOptions().bda_fence != 0u || BdaFenceDiag() != 0u)) {
-		NoteBdaFenceSlice(ir, IR::AnalyzeBdaWriteSlice(ir));
+		const auto slice = IR::AnalyzeBdaWriteSlice(ir);
+		NoteBdaFenceSlice(ir, slice);
+		if (GetCodegenOptions().bda_fence != 0u) {
+			ir.info.bda_fence = IR::EncodeBdaFence(ir, slice);
+			fence_plan        = IR::MakeBdaFenceEmitPlan(slice);
+		}
 	}
+	const IR::BdaFenceEmitScope fence_scope(fence_plan.sites.empty() && fence_plan.sources_after.empty()
+	                                            ? nullptr
+	                                            : &fence_plan);
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);

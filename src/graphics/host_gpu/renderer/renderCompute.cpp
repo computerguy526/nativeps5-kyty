@@ -3694,6 +3694,37 @@ static void BundleLogNoProgram(const char* path, const Cs& cs, Cache& cache, uin
 	BundleHex("out-trailer", out + 8u + n * r, std::min(tail, 256u));
 }
 
+// nps5 ryfence KYTY_BDA_FENCE (cache/bdaFence.h): the values of a BDA-writing dispatch's host-checked
+// slice sources at record time; none when the switch is off or the program has no fence info.
+template <typename InputInfo>
+static std::optional<BdaFence::Context> BdaFenceContextOf(BufferCache& cache, const InputInfo& input_info,
+                                                          const std::array<uint32_t, 3>& groups,
+                                                          bool groups_known) {
+	const auto* program = input_info.stage.program;
+	if (BufferCache::BdaFenceMode() == BdaFence::Mode::Off || program == nullptr ||
+	    program->info.bda_fence.empty() || input_info.stage.resources == nullptr) {
+		return std::nullopt;
+	}
+	const auto* info = cache.BdaFenceInfoOf(program->shader_hash, program->info.bda_fence);
+	if (info == nullptr || !info->eligible) {
+		return std::nullopt;
+	}
+	const auto& resources = *input_info.stage.resources;
+	return BdaFence::MakeContext(
+	    *info, resources.user_data, resources.flattened_srt, groups, groups_known,
+	    [&](uint32_t binding, std::array<uint32_t, 4>& words) {
+		    if (binding >= resources.buffers.size() || resources.buffers[binding].dword_count < 4u) {
+			    return false;
+		    }
+		    std::copy_n(resources.buffers[binding].dwords.begin(), 4, words.begin());
+		    return true;
+	    },
+	    [&](uint32_t offset) {
+		    return std::any_of(resources.gpu_fills.begin(), resources.gpu_fills.end(),
+		                       [&](const auto& fill) { return fill.flat_offset == offset; });
+	    });
+}
+
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool async_compute) {
@@ -4635,7 +4666,13 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		}
 	}
 	if (program.info.bda_writes) {
-		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+		// nps5 ryfence KYTY_BDA_FENCE: the record-time context of the certificate (a partitioned
+		// dispatch's workgroup ids are not the whole grid: no dispatch size then).
+		const auto fence_context = BdaFenceContextOf(m_context.GetBufferCache(), input_info,
+		                                             {thread_group_x, thread_group_y, thread_group_z},
+		                                             step == nullptr);
+		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash, &program.info.bda_fence,
+		                                           fence_context ? &*fence_context : nullptr);
 	}
 	if (peek) DispatchPeek(m_context, buffer, input_info, 1);
 	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
@@ -5333,7 +5370,11 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	if (program.info.bda_writes) {
-		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+		// nps5 ryfence KYTY_BDA_FENCE: an indirect dispatch's size is GPU data: no dispatch size.
+		const auto fence_context =
+		    BdaFenceContextOf(m_context.GetBufferCache(), input_info, {0, 0, 0}, false);
+		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash, &program.info.bda_fence,
+		                                           fence_context ? &*fence_context : nullptr);
 	}
 	if (peek) DispatchPeek(m_context, buffer, input_info, 1);
 	if (MetalFx::Requested() && !MetalFx::ComputeReplace(program.shader_hash)) [[unlikely]] {

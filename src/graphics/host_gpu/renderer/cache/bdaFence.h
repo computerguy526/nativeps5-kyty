@@ -1,0 +1,432 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BDAFENCE_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BDAFENCE_H_
+
+#include "graphics/shader/recompiler/ir/BdaFenceInfo.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <span>
+#include <utility>
+#include <vector>
+
+// KYTY_BDA_FENCE=0|verify|1 (default 0; nps5 ryfence = rysettle design E). A program that stores
+// through BDA (ShaderInfo::bda_writes) is settled synchronously after each dispatch: the GPU is
+// drained to learn the pages it wrote (BufferCache::SettleBdaWrites). Design E bounds those pages at
+// record time instead:
+//  F0 the recompiler proves which sources decide the program's store V#s (BdaWriteSlice.h);
+//  F1 the program logs a witness: every word that decision read (where, which value) and the V#s;
+//  F2 certificate: before dispatch k+1 every witnessed word of dispatch k still holds its value at
+//     the same place (guest memory readable and not GPU-modified), and the host-checked sources
+//     (user data words, SRT words, dispatch size, the bound V#s the slice reads) are equal. The
+//     program then computes the same V#s;
+//  F3 fence: the union of those V#s' extents under the emitter's OOB_SELECT rules (VsharpExtent);
+//     a mode or shape whose extent is not bounded gives no fence;
+//  F7 after the settle every written page and logged store must lie inside the fence (a miss is
+//     a bug: counted, logged, the program stays synchronous).
+// verify: the synchronous settle runs unchanged; certificate, fence and the miss check are computed
+// beside it (this header). 1: the lazy settle on the fence (S2, bdaLazySettle.h).
+// Pure logic (no Vulkan, no logging): tests/BdaFenceTests.cpp drives it with synthetic data.
+namespace Libs::Graphics::BdaFence {
+
+using Info        = ShaderRecompiler::IR::BdaFence::Info;
+using SourceFacts = ShaderRecompiler::IR::BdaFence::SourceFacts;
+using EntryKind   = ShaderRecompiler::IR::BdaFence::EntryKind;
+using Entry       = std::array<uint32_t, 8>;
+
+enum class Mode : uint8_t { Off, Verify, On };
+
+[[nodiscard]] inline Mode ParseMode(const char* value) noexcept {
+	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
+		return Mode::Off;
+	}
+	return std::strcmp(value, "verify") == 0 ? Mode::Verify : Mode::On;
+}
+
+[[nodiscard]] constexpr const char* ModeName(Mode mode) noexcept {
+	return mode == Mode::On ? "on" : mode == Mode::Verify ? "verify" : "off";
+}
+
+// Why a settle has no valid certificate (or fence).
+enum class Why : uint8_t {
+	Valid,
+	First,      // no witness of the previous dispatch
+	Ineligible, // the static slice is not host-checkable
+	Empty,      // the previous dispatch logged nothing (e.g. a host MSL override)
+	Overflow,   // more entries than the witness holds
+	Shape,      // an entry the program info does not describe
+	Conflict,   // one address witnessed with two values
+	Context,    // user data, SRT, dispatch size or a bound V# changed
+	Value,      // a witnessed word changed
+	Unreadable, // a witnessed word is unmapped, GPU-modified or pending a GPU write
+	Extent,     // a V# whose store extent is not bounded (OOB mode, swizzle, index)
+	Count,
+};
+constexpr size_t WhyCount = static_cast<size_t>(Why::Count);
+[[nodiscard]] constexpr const char* WhyName(Why why) noexcept {
+	constexpr const char* names[] = {"valid",    "first",   "ineligible", "empty",      "overflow", "shape",
+	                                 "conflict", "context", "value",      "unreadable", "extent"};
+	return static_cast<size_t>(why) < WhyCount ? names[static_cast<size_t>(why)] : "?";
+}
+
+[[nodiscard]] constexpr uint64_t VsharpBase(const std::array<uint32_t, 4>& w) noexcept {
+	return w[0] | (static_cast<uint64_t>(w[1] & 0xffffu) << 32u);
+}
+
+// The record-time values of the host-checked sources of one dispatch.
+struct Context {
+	std::vector<std::pair<uint32_t, uint32_t>> user_data; // (register, value) of the slice's registers
+	std::vector<uint32_t>                      srt;       // the slice's SRT words (or the whole SRT)
+	std::array<uint32_t, 3>                    groups {};
+	bool                                       groups_known = false;
+	// Dense binding -> its V# words (first four dwords), for the bindings the slice reads.
+	std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>> bindings;
+	bool                                                       incomplete = false; // a source the host cannot read
+
+	bool operator==(const Context&) const = default;
+
+	[[nodiscard]] const std::array<uint32_t, 4>* Binding(uint32_t binding) const {
+		for (const auto& [b, words]: bindings) {
+			if (b == binding) return &words;
+		}
+		return nullptr;
+	}
+};
+
+// Builds a dispatch's context. `binding_words(b, words)` fills dense binding b's V# words (false:
+// unknown); `srt_gpu_filled(offset)` tells a flat SRT word the GPU fills (its host value is a
+// placeholder).
+template <typename BindingWords, typename SrtGpuFilled>
+[[nodiscard]] Context MakeContext(const Info& info, std::span<const uint32_t> user_data, std::span<const uint32_t> flat,
+                                  const std::array<uint32_t, 3>& groups, bool groups_known,
+                                  BindingWords&& binding_words, SrtGpuFilled&& srt_gpu_filled) {
+	Context ctx;
+	for (uint32_t reg = 0; reg < user_data.size(); reg++) {
+		if (info.user_data_high || (reg < 64u && ((info.user_data_mask >> reg) & 1u) != 0)) {
+			ctx.user_data.emplace_back(reg, user_data[reg]);
+		}
+	}
+	for (uint32_t reg = static_cast<uint32_t>(user_data.size()); !info.user_data_high && reg < 64u; reg++) {
+		if (((info.user_data_mask >> reg) & 1u) != 0) {
+			ctx.incomplete = true; // a register past the snapshot
+		}
+	}
+	if (info.srt_dynamic) {
+		ctx.srt.assign(flat.begin(), flat.end());
+		for (uint32_t o = 0; o < flat.size(); o++) {
+			if (srt_gpu_filled(o)) ctx.incomplete = true;
+		}
+	} else {
+		for (const auto offset: info.srt_flat) {
+			if (offset >= flat.size() || srt_gpu_filled(offset)) {
+				ctx.incomplete = true;
+				ctx.srt.push_back(0);
+			} else {
+				ctx.srt.push_back(flat[offset]);
+			}
+		}
+	}
+	ctx.groups       = groups;
+	ctx.groups_known = info.builtins ? groups_known : true;
+	if (!info.builtins) ctx.groups = {};
+	if (info.builtins && !groups_known) ctx.incomplete = true;
+	std::vector<uint32_t> seen;
+	for (const auto binding: info.site_bindings) {
+		if (binding == UINT32_MAX || std::find(seen.begin(), seen.end(), binding) != seen.end()) continue;
+		seen.push_back(binding);
+		std::array<uint32_t, 4> words {};
+		if (!binding_words(binding, words)) {
+			ctx.incomplete = true;
+		}
+		ctx.bindings.emplace_back(binding, words);
+	}
+	return ctx;
+}
+
+struct Word {
+	uint64_t address = 0;
+	uint32_t value   = 0;
+	bool operator==(const Word&) const = default;
+};
+
+struct Vsharp {
+	uint32_t                source = 0;
+	std::array<uint32_t, 4> words {};
+	bool operator==(const Vsharp&) const = default;
+};
+
+// What dispatch k read and stored through, with its context: the certificate candidate of k+1.
+struct Witness {
+	Why                 why = Why::First; // Valid when usable
+	Context             context;
+	std::vector<Word>   words;   // sorted by address, one per address
+	std::vector<Vsharp> vsharps; // unique
+	uint32_t            entries = 0;
+};
+
+[[nodiscard]] inline Witness BuildWitness(const Info& info, const Context& ctx, std::span<const Entry> entries,
+                                          uint32_t logged, uint32_t capacity) {
+	Witness w;
+	w.context = ctx;
+	w.entries = logged;
+	if (!info.eligible) {
+		w.why = Why::Ineligible;
+		return w;
+	}
+	if (ctx.incomplete) {
+		w.why = Why::Context;
+		return w;
+	}
+	if (logged > capacity || entries.size() < std::min(logged, capacity)) {
+		w.why = Why::Overflow;
+		return w;
+	}
+	if (entries.empty()) {
+		w.why = Why::Empty;
+		return w;
+	}
+	for (const auto& e: entries) {
+		const auto kind  = ShaderRecompiler::IR::BdaFence::TagKind(e[0]);
+		const auto site  = ShaderRecompiler::IR::BdaFence::TagSite(e[0]);
+		const auto count = e[3];
+		if (kind == EntryKind::Vsharp) {
+			if (site >= info.sources.size() || count != 4u) {
+				w.why = Why::Shape;
+				return w;
+			}
+			const Vsharp v {site, {e[4], e[5], e[6], e[7]}};
+			if (std::find(w.vsharps.begin(), w.vsharps.end(), v) == w.vsharps.end()) w.vsharps.push_back(v);
+			continue;
+		}
+		if (site >= info.site_bindings.size() || count == 0u || count > 4u) {
+			w.why = Why::Shape;
+			return w;
+		}
+		uint64_t first = 0;
+		if (kind == EntryKind::Address) {
+			if (info.site_bindings[site] != UINT32_MAX) {
+				w.why = Why::Shape;
+				return w;
+			}
+			first = (e[1] | (static_cast<uint64_t>(e[2]) << 32u)) & ~uint64_t {3};
+		} else if (kind == EntryKind::Bound || kind == EntryKind::BoundScalar) {
+			const auto* binding = info.site_bindings[site] == e[2] ? ctx.Binding(e[2]) : nullptr;
+			if (binding == nullptr) {
+				w.why = Why::Shape;
+				return w;
+			}
+			const auto base = VsharpBase(*binding);
+			first = kind == EntryKind::BoundScalar ? (base & ~uint64_t {3}) + (e[1] & ~3u)
+			                                       : (base + e[1]) & ~uint64_t {3};
+		} else {
+			w.why = Why::Shape;
+			return w;
+		}
+		for (uint32_t c = 0; c < count; c++) {
+			w.words.push_back({first + 4u * c, e[4 + c]});
+		}
+	}
+	std::sort(w.words.begin(), w.words.end(), [](const Word& a, const Word& b) {
+		return a.address != b.address ? a.address < b.address : a.value < b.value;
+	});
+	for (size_t i = 1; i < w.words.size(); i++) {
+		if (w.words[i].address == w.words[i - 1].address && w.words[i].value != w.words[i - 1].value) {
+			w.why = Why::Conflict;
+			return w;
+		}
+	}
+	w.words.erase(std::unique(w.words.begin(), w.words.end()), w.words.end());
+	std::sort(w.vsharps.begin(), w.vsharps.end(), [](const Vsharp& a, const Vsharp& b) {
+		return a.source != b.source ? a.source < b.source : a.words < b.words;
+	});
+	w.why = Why::Valid;
+	return w;
+}
+
+// F2. `read(address, value)`: the dword the GPU will read at `address` now (false: unmapped,
+// GPU-modified or with a pending GPU write: no certificate). Called after the dispatch's bindings
+// were synchronized.
+template <typename Read>
+[[nodiscard]] Why Certify(const Witness& previous, const Context& now, Read&& read) {
+	if (previous.why != Why::Valid) return previous.why;
+	if (now.incomplete || !(previous.context == now)) return Why::Context;
+	for (const auto& word: previous.words) {
+		uint32_t value = 0;
+		if (!read(word.address, value)) return Why::Unreadable;
+		if (value != word.value) return Why::Value;
+	}
+	return Why::Valid;
+}
+
+// F3: the bytes a store through V# `w` may write, by the emitter's rules
+// (spirvEmitterMemory.cpp IndirectBufferElementFromWords; address = base + index * stride + offset +
+// soffset, offset = VGPR offset + immediate + 4 k):
+//  FORMAT 0: no store lands (empty);
+//  swizzle (stride != 0 and word 1 bit 31): not bounded here;
+//  OOB_SELECT 3 (raw): offset + soffset + payload <= num_records, so with index * stride = 0 the
+//    bytes lie in [base, base + num_records); with ADD_TID (index = lane) or a dynamic index and a
+//    stride, [base, base + max_index * stride + num_records) if max_index is known;
+//  OOB_SELECT 0 (structured): index < num_records, offset < stride: [base, base + num_records *
+//    stride + soffset_max + payload) when SOFFSET is known (index bounded by the V# itself);
+//  OOB_SELECT 1 / 2: the offset is not bounded: no extent.
+// Begin is rounded down to a dword, end includes the last dword (+3).
+struct Extent {
+	bool     ok    = false;
+	uint64_t begin = 0;
+	uint64_t end   = 0; // exclusive; begin == end: no store lands
+};
+
+[[nodiscard]] inline Extent VsharpExtent(const std::array<uint32_t, 4>& w, const SourceFacts& f) {
+	const uint64_t base    = VsharpBase(w);
+	const uint64_t stride  = (w[1] >> 16u) & 0x3fffu;
+	const bool     swizzle = stride != 0 && ((w[1] >> 31u) & 1u) != 0;
+	const uint64_t records = w[2];
+	const uint32_t format  = (w[3] >> 12u) & 0x7fu;
+	const bool     add_tid = ((w[3] >> 23u) & 1u) != 0;
+	const uint32_t mode    = (w[3] >> 28u) & 3u;
+	if (format == 0) return {true, 0, 0};
+	if (swizzle) return {};
+	const auto limit = uint64_t {1} << 32u; // the emitter's byte address is 32-bit
+	if (mode == 3u) {
+		uint64_t index_bytes = 0;
+		if (stride != 0) {
+			if (f.index_dynamic) return {};
+			index_bytes = add_tid ? 63u * stride : 0u;
+		}
+		const uint64_t hi = index_bytes + records;
+		if (hi >= limit) return {};
+		if (records == 0) return {true, 0, 0};
+		return {true, base & ~uint64_t {3}, base + hi + 3u};
+	}
+	if (mode == 0u) {
+		if (f.soffset_unknown) return {};
+		if (records == 0 || stride == 0) return {true, 0, 0};
+		const uint64_t hi = records * stride + f.soffset_max;
+		if (hi >= limit) return {};
+		// The element's start is checked (offset < stride), not its end: a payload past it.
+		return {true, base & ~uint64_t {3}, base + hi + std::max<uint64_t>(f.payload, 4u)};
+	}
+	return {};
+}
+
+// The fence of a certified dispatch: merged byte ranges.
+struct Fence {
+	bool                                       ok = false;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	[[nodiscard]] uint64_t Bytes() const {
+		uint64_t b = 0;
+		for (const auto& [x, y]: ranges) b += y - x;
+		return b;
+	}
+	[[nodiscard]] bool Contains(uint64_t address) const {
+		auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
+		                           [](uint64_t a, const std::pair<uint64_t, uint64_t>& r) { return a < r.first; });
+		return it != ranges.begin() && address < std::prev(it)->second;
+	}
+	[[nodiscard]] bool Intersects(uint64_t begin, uint64_t size) const {
+		const auto end = begin + size;
+		auto it = std::lower_bound(ranges.begin(), ranges.end(), begin,
+		                           [](const std::pair<uint64_t, uint64_t>& r, uint64_t a) { return r.second <= a; });
+		return it != ranges.end() && it->first < end;
+	}
+};
+
+[[nodiscard]] inline Fence BuildFence(const Info& info, const Witness& witness) {
+	Fence fence;
+	for (const auto& v: witness.vsharps) {
+		if (v.source >= info.sources.size()) return {};
+		const auto e = VsharpExtent(v.words, info.sources[v.source]);
+		if (!e.ok) return {};
+		if (e.end > e.begin) fence.ranges.emplace_back(e.begin, e.end);
+	}
+	std::sort(fence.ranges.begin(), fence.ranges.end());
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	for (const auto& r: fence.ranges) {
+		if (!merged.empty() && r.first <= merged.back().second) {
+			merged.back().second = std::max(merged.back().second, r.second);
+		} else {
+			merged.push_back(r);
+		}
+	}
+	fence.ranges = std::move(merged);
+	fence.ok     = true;
+	return fence;
+}
+
+// F7: written cache pages (page_size granules; a set page means some byte in it was written) and
+// logged store dwords outside the fence.
+struct Miss {
+	uint64_t cache_pages  = 0;
+	uint64_t store_dwords = 0;
+	uint64_t first        = 0; // first missing address
+	[[nodiscard]] bool Any() const noexcept { return cache_pages != 0 || store_dwords != 0; }
+};
+
+[[nodiscard]] inline Miss CheckWrites(const Fence& fence, std::span<const uint64_t> cache_pages, uint64_t page_size,
+                                      std::span<const uint64_t> store_addresses, bool overflow) {
+	Miss miss;
+	if (overflow) {
+		miss.cache_pages = 1; // the written-page list lost pages: nothing can be proven
+		return miss;
+	}
+	for (const auto page: cache_pages) {
+		const auto base = page & ~(page_size - 1);
+		if (!fence.Intersects(base, page_size)) {
+			if (!miss.Any()) miss.first = base;
+			miss.cache_pages++;
+		}
+	}
+	for (const auto address: store_addresses) {
+		if (!fence.Contains(address & ~uint64_t {3})) {
+			if (!miss.Any()) miss.first = address;
+			miss.store_dwords++;
+		}
+	}
+	return miss;
+}
+
+// Window counters (the 10 s line).
+struct Counters {
+	uint64_t                       settles = 0, eligible = 0, valid = 0, fences = 0;
+	std::array<uint64_t, WhyCount> why {};
+	uint64_t                       fence_bytes = 0, fence_ranges = 0, vsharps = 0;
+	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
+	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
+	uint64_t                       certify_ns = 0;
+	// Readers of the latest fence of each program after its settle, by age: guest/CP reads that went
+	// through the cache's readback (ReadMemory), CPU writes (InvalidateMemory), raw reads
+	// (TryReadCleanBytes / BDA reach reads).
+	std::array<uint64_t, 4> read_age {}, write_age {}, raw_age {};
+	bool operator==(const Counters&) const = default;
+};
+
+// Age bucket of a reader `age_ns` after the settle: <1, 1-5, 5-15, >15 ms.
+[[nodiscard]] constexpr size_t AgeBucket(uint64_t age_ns) noexcept {
+	return age_ns < 1000000u ? 0u : age_ns < 5000000u ? 1u : age_ns < 15000000u ? 2u : 3u;
+}
+
+inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, double seconds) {
+	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+	const auto w = [&](Why why) { return u(c.why[static_cast<size_t>(why)]); };
+	return std::snprintf(
+	    out, cap,
+	    "BdaFence %.0fs: mode %s | settles %llu eligible %llu cert valid %llu (first %llu ineligible %llu empty %llu "
+	    "overflow %llu shape %llu conflict %llu context %llu value %llu unreadable %llu extent %llu) | fences %llu "
+	    "%llu KiB %llu ranges %llu V# | fence miss %llu settles (cache pages %llu, store dwords %llu) | witness "
+	    "entries avg %.0f max %llu words %llu | certify %.3f ms | readers in fence by age <1/1-5/5-15/>15 ms: read "
+	    "%llu/%llu/%llu/%llu write %llu/%llu/%llu/%llu raw %llu/%llu/%llu/%llu",
+	    seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.valid), w(Why::First), w(Why::Ineligible),
+	    w(Why::Empty), w(Why::Overflow), w(Why::Shape), w(Why::Conflict), w(Why::Context), w(Why::Value),
+	    w(Why::Unreadable), w(Why::Extent), u(c.fences), u(c.fence_bytes / 1024u), u(c.fence_ranges), u(c.vsharps),
+	    u(c.miss_settles), u(c.miss_cache_pages), u(c.miss_store_dwords),
+	    c.eligible != 0 ? static_cast<double>(c.witness_entries) / static_cast<double>(c.eligible) : 0.0,
+	    u(c.witness_entries_max), u(c.witness_words), static_cast<double>(c.certify_ns) / 1e6, u(c.read_age[0]),
+	    u(c.read_age[1]), u(c.read_age[2]), u(c.read_age[3]), u(c.write_age[0]), u(c.write_age[1]),
+	    u(c.write_age[2]), u(c.write_age[3]), u(c.raw_age[0]), u(c.raw_age[1]), u(c.raw_age[2]), u(c.raw_age[3]));
+}
+
+} // namespace Libs::Graphics::BdaFence
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BDAFENCE_H_

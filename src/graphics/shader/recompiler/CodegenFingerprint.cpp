@@ -142,6 +142,8 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U8(options.bda_store_log ? 1u : 0u);
 	if (options.bda_fence != 0u) {
 		b.Text("bda_fence_log"); // absent when off: fingerprints unchanged (verify and 1 alike)
+		b.U64(BufferCache::BDA_FENCE_WITNESS_WORD);
+		b.U64(BufferCache::BDA_FENCE_WITNESS_ENTRIES);
 	}
 	b.U32(options.rt_node_budget);
 	b.U8(options.rt_node_stats ? 1u : 0u);

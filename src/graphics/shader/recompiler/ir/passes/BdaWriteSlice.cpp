@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/BdaWriteSlice.h"
 
+#include "graphics/shader/recompiler/ir/BdaFenceInfo.h"
+
 #include <algorithm>
 #include <fmt/format.h>
 #include <unordered_map>
@@ -25,6 +27,7 @@ const char* BdaSliceWhyName(BdaSliceWhy why) {
 		case BdaSliceWhy::RayTracing: return "ray-tracing";
 		case BdaSliceWhy::CallState: return "call-state";
 		case BdaSliceWhy::Cfg: return "cfg";
+		case BdaSliceWhy::WitnessShape: return "witness-shape";
 		case BdaSliceWhy::Other: return "other";
 		case BdaSliceWhy::Count: break;
 	}
@@ -262,8 +265,6 @@ private:
 			for (const auto& word: source.words) {
 				const auto* inst = word.TryInstruction();
 				if (inst == nullptr) continue;
-				const auto op = inst->GetOpcode();
-				if (op == ValueOpcode::GetUserData || op == ValueOpcode::ReadConst) continue;
 				if (block != nullptr && inst->Parent() != block) {
 					Fail(BdaSliceWhy::Handle, inst);
 					return false;
@@ -271,7 +272,11 @@ private:
 				block = inst->Parent();
 				words.insert(inst);
 			}
-			if (block == nullptr) continue;
+			if (block == nullptr) {
+				// Four constants: nothing to log (rare; not supported).
+				Fail(BdaSliceWhy::Handle, m_out.groups[source.groups[0]].handle);
+				return false;
+			}
 			for (const auto& inst: *block) {
 				if (words.contains(&inst)) source.log_after = &inst;
 			}
@@ -604,10 +609,7 @@ private:
 			case ValueOpcode::GetAddressResource:
 				for (size_t i = 0; i < inst.NumArgs(); i++) UseValue(inst.Arg(i));
 				return;
-			case ValueOpcode::LoadDeviceAddressU32:
-				AddLoad(inst, BdaWitnessKind::Address);
-				for (size_t i = 0; i < inst.NumArgs(); i++) UseValue(inst.Arg(i));
-				return;
+			case ValueOpcode::LoadDeviceAddressU32: Fail(BdaSliceWhy::WitnessShape, &inst); return;
 			default: break;
 		}
 		const auto name = ValueOpcodeName(op);
@@ -633,6 +635,10 @@ private:
 				Fail(BdaSliceWhy::Scratch, &inst);
 				return;
 			}
+			if (op != ValueOpcode::LoadAddressU32) {
+				Fail(BdaSliceWhy::WitnessShape, &inst); // subword address loads
+				return;
+			}
 			AddLoad(inst, BdaWitnessKind::Address);
 			for (size_t i = 0; i < inst.NumArgs(); i++) UseValue(inst.Arg(i));
 			return;
@@ -649,8 +655,11 @@ private:
 				return;
 			}
 			if (memory->kind == ResourceKind::IndirectBuffer) {
-				AddLoad(inst, BdaWitnessKind::Indirect);
-				for (size_t i = 0; i < inst.NumArgs(); i++) UseValue(inst.Arg(i));
+				Fail(BdaSliceWhy::WitnessShape, &inst); // a load through a computed V#
+				return;
+			}
+			if (op == ValueOpcode::LoadBufferU8 || op == ValueOpcode::LoadBufferU16 || memory->typed) {
+				Fail(BdaSliceWhy::WitnessShape, &inst);
 				return;
 			}
 			if (memory->kind == ResourceKind::Buffer || memory->kind == ResourceKind::ScalarBuffer) {
@@ -744,6 +753,80 @@ BdaWriteSliceResult AnalyzeBdaWriteSlice(const Program& program, const BdaWriteS
 		result.witness_kinds.clear();
 	}
 	return result;
+}
+
+std::vector<uint32_t> EncodeBdaFence(const Program& program, const BdaWriteSliceResult& result) {
+	BdaFence::Info info;
+	info.eligible       = result.eligible;
+	info.why            = static_cast<uint32_t>(result.why);
+	info.user_data_mask = result.user_data_mask;
+	info.user_data_high = result.user_data_high;
+	info.srt_dynamic    = result.srt_dynamic;
+	info.builtins       = result.builtins;
+	if (result.eligible) {
+		for (const auto& source: result.sources) {
+			BdaFence::SourceFacts facts;
+			for (const auto g: source.groups) {
+				const auto& group = result.groups[g];
+				facts.index_dynamic   = facts.index_dynamic || !group.index_zero;
+				facts.soffset_unknown = facts.soffset_unknown || !group.soffset_known;
+				facts.soffset_max     = std::max(facts.soffset_max, group.soffset_max);
+				facts.payload         = std::max(facts.payload, group.payload);
+			}
+			info.sources.push_back(facts);
+		}
+		for (size_t i = 0; i < result.witness_loads.size(); i++) {
+			const auto& inst = *result.witness_loads[i];
+			const auto  index = inst.Flags<MemoryFlags>().index;
+			info.site_bindings.push_back(result.witness_kinds[i] == BdaWitnessKind::Bound &&
+			                                     index < program.memory_info.size()
+			                                 ? program.memory_info[index].resource
+			                                 : UINT32_MAX);
+		}
+		for (const auto slot: result.srt_slots) {
+			// An unknown slot keeps the whole SRT in the comparison.
+			if (slot < program.srt_reads.size()) {
+				info.srt_flat.push_back(program.srt_reads[slot].flat_offset);
+			} else {
+				info.srt_dynamic = true;
+			}
+		}
+		std::ranges::sort(info.srt_flat);
+		info.srt_flat.erase(std::unique(info.srt_flat.begin(), info.srt_flat.end()), info.srt_flat.end());
+	}
+	return BdaFence::Encode(info);
+}
+
+BdaFenceEmitPlan MakeBdaFenceEmitPlan(const BdaWriteSliceResult& result) {
+	BdaFenceEmitPlan plan;
+	if (!result.eligible) {
+		return plan;
+	}
+	for (size_t i = 0; i < result.witness_loads.size(); i++) {
+		plan.sites.emplace(result.witness_loads[i], static_cast<uint32_t>(i));
+	}
+	for (size_t s = 0; s < result.sources.size(); s++) {
+		const auto& source = result.sources[s];
+		plan.source_handles.push_back(result.groups[source.groups[0]].handle);
+		plan.sources_after[source.log_after].push_back(static_cast<uint32_t>(s));
+	}
+	return plan;
+}
+
+namespace {
+thread_local const BdaFenceEmitPlan* g_bda_fence_plan = nullptr;
+} // namespace
+
+const BdaFenceEmitPlan* BdaFenceCurrentPlan() {
+	return g_bda_fence_plan;
+}
+
+BdaFenceEmitScope::BdaFenceEmitScope(const BdaFenceEmitPlan* plan): m_previous(g_bda_fence_plan) {
+	g_bda_fence_plan = plan;
+}
+
+BdaFenceEmitScope::~BdaFenceEmitScope() {
+	g_bda_fence_plan = m_previous;
 }
 
 std::string DescribeBdaWriteSlice(const Program& program, const BdaWriteSliceResult& result,

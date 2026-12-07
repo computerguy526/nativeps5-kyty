@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/eagerReadbackPages.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/bdaFence.h"
 #include "graphics/host_gpu/renderer/cache/bdaLazySettle.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
@@ -148,6 +149,14 @@ public:
 	// wrapping) after the largest layout; the fault buffer grows by 16 bytes for them.
 	static constexpr uint64_t BDA_TAG_COUNTER_WORD =
 	    BDA_WRITES_FAULT_BUFFER_SIZE / sizeof(uint32_t);
+	// KYTY_BDA_FENCE (nps5 ryfence): the witness after the tag counters: a u32 count, three spare
+	// words, then BDA_FENCE_WITNESS_ENTRIES entries of 8 words (ir/BdaFenceInfo.h). Constants of the
+	// generated shaders (the codegen fingerprint records them while the switch is on).
+	static constexpr uint64_t BDA_FENCE_WITNESS_WORD    = BDA_TAG_COUNTER_WORD + 4;
+	static constexpr uint64_t BDA_FENCE_WITNESS_ENTRIES = 16384;
+	static constexpr uint64_t BDA_FENCE_WITNESS_BYTES   = (4 + 8 * BDA_FENCE_WITNESS_ENTRIES) * sizeof(uint32_t);
+	static constexpr uint64_t BDA_FENCE_FAULT_BUFFER_SIZE =
+	    BDA_FENCE_WITNESS_WORD * sizeof(uint32_t) + BDA_FENCE_WITNESS_BYTES;
 
 	BufferCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
 	            TextureCache& texture_cache);
@@ -676,7 +685,16 @@ public:
 	// Right after recording that dispatch: waits for it (a synchronous settle, before the command
 	// processor continues) and takes every page it wrote into GPU ownership exactly as a writable
 	// binding over the page would, so no later reader sees the page as clean. GPU thread.
-	void SettleBdaWrites(uint64_t shader_hash);
+	// fence_info / fence_context (KYTY_BDA_FENCE, nps5 ryfence, cache/bdaFence.h): the program's
+	// ShaderInfo::bda_fence words and the dispatch's record-time context (null: none).
+	void SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32_t>* fence_info = nullptr,
+	                     const BdaFence::Context* fence_context = nullptr);
+	// KYTY_BDA_FENCE: the mode, and the decoded static info of a program (null when it has none).
+	[[nodiscard]] static BdaFence::Mode BdaFenceMode();
+	[[nodiscard]] const BdaFence::Info* BdaFenceInfoOf(uint64_t shader_hash, const std::vector<uint32_t>& words);
+	// KYTY_BDA_FENCE verify: a reader of guest memory (kind 0 readback, 1 CPU write, 2 raw read)
+	// over [vaddr, vaddr + size); counted by its age when it overlaps a program's latest fence.
+	void NoteBdaFenceReader(uint32_t kind, uint64_t vaddr, uint64_t size);
 	// KYTY_BDA_CPU_MERGE=1 (default 0): before a BDA-writing dispatch is prepared (before any
 	// upload), the guest bytes of the pages this shader's earlier settles found CPU-dirty
 	// (the guest wrote them while the dispatch ran). GPU thread.
@@ -719,6 +737,36 @@ private:
 	void     ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pending* prediction,
 	                        const FaultManager::BdaWrites& writes);
 	void     PrintBdaLazyLine(bool flip);
+	// KYTY_BDA_FENCE (nps5 ryfence): per program the decoded static info, the witness of its last
+	// settle (the next certificate's candidate) and its latest certified fence (reader counters).
+	struct BdaFenceProgram {
+		bool                     decoded = false;
+		bool                     has_info = false;
+		BdaFence::Info           info;
+		BdaFence::Witness        last;
+		BdaFence::Fence          reader_fence;
+		uint64_t                 reader_since_ns = 0;
+		uint64_t                 settles = 0, valid = 0, misses = 0;
+		std::array<uint64_t, BdaFence::WhyCount> why {};
+		uint64_t                 fence_bytes = 0;
+	};
+	struct BdaFenceCheck {
+		bool               active = false;
+		BdaFence::Why      why    = BdaFence::Why::First;
+		BdaFence::Fence    fence;
+		BdaFenceProgram*   program = nullptr;
+	};
+	BdaFenceCheck BdaFenceBefore(uint64_t shader_hash, const std::vector<uint32_t>& words,
+	                             const BdaFence::Context* context);
+	void          BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, const FaultManager::BdaWrites& writes,
+	                            const BdaFence::Context* context);
+	void          PrintBdaFenceLine();
+	std::unordered_map<uint64_t, BdaFenceProgram> m_bda_fence_programs;
+	BdaFence::Counters                            m_bda_fence_window;
+	std::chrono::steady_clock::time_point         m_bda_fence_print {};
+	std::mutex                                    m_bda_fence_mutex; // reader fences and age counters
+	bool                                          m_bda_fence_certifying = false;
+	uint32_t                                      m_bda_fence_miss_lines = 0;
 	BdaLazySettle::Tracker                   m_bda_lazy;
 	BdaLazySettle::Mode                      m_bda_lazy_mode = BdaLazySettle::Mode::Off;
 	std::function<bool(uint64_t, uint64_t)>  m_bda_mapped;
