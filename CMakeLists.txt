@@ -769,6 +769,11 @@ target_include_directories(cert_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(gpu_wait_sites_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GpuWaitSitesTests.cpp")
 target_include_directories(gpu_wait_sites_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 lazyset: KYTY_BDA_LAZY_SETTLE decisions and ordering on a synthetic GPU / guest model
+# (renderer/cache/bdaLazySettle.h, header only), no GPU.
+add_executable(bda_lazy_settle_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaLazySettleTests.cpp")
+target_include_directories(bda_lazy_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # perfmode: scenery keys + scene-gated draw skip (renderer/sceneSkip.h, header only core), no GPU.
 add_executable(scene_skip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SceneSkipTests.cpp")
 target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2256,6 +2261,7 @@ if(BUILD_TESTING)
 	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
 	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
 	add_test(NAME gpu_wait_sites COMMAND $<TARGET_FILE:gpu_wait_sites_tests>)
+	add_test(NAME bda_lazy_settle COMMAND $<TARGET_FILE:bda_lazy_settle_tests> --model-mutants)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)
@@ -3635,6 +3641,7 @@ if(BUILD_TESTING)
 		movie_lean_tests
 		cert_settle_tests
 		gpu_wait_sites_tests
+		bda_lazy_settle_tests
 		clear_register_decode_tests
 		copy_resolve_plan_tests
 		range_set_tests

@@ -407,7 +407,7 @@ void FaultManager::FetchBdaStoreLogTail(BdaWrites& writes) {
 	writes.log_tail = 0;
 }
 
-uint32_t FaultManager::RecordBdaWrites() {
+uint32_t FaultManager::RecordBdaWrites(bool wide) {
 	KYTY_GPU_OP_SITE("fault.bda-writes");
 	EXIT_IF(!m_bda_region_cleared);
 	if (m_bda_pages_pipeline == nullptr) {
@@ -486,6 +486,22 @@ uint32_t FaultManager::RecordBdaWrites() {
 		                               BufferCache::BDA_STORE_LOG_PREFIX_BYTES};
 		command.copyBuffer(m_fault_buffer.Handle(), m_bda_download->Handle(), 1, &log_copy);
 	}
+	// nps5 lazyset: the lazy settle's slot keeps a window of the log past the prefix (fixed size:
+	// the count is on the GPU; the log's capacity covers prefix + window).
+	static_assert(BufferCache::BDA_STORE_LOG_PREFIX + BdaLazyTailWindow <= BufferCache::BDA_STORE_LOG_ENTRIES);
+	constexpr uint64_t tail_window_offset =
+	    (BufferCache::BDA_STORE_LOG_WORD + 4 + 4 * BufferCache::BDA_STORE_LOG_PREFIX) * sizeof(uint32_t);
+	constexpr uint64_t tail_window_bytes = uint64_t {BdaLazyTailWindow} * sizeof(BdaStore);
+	const bool         window            = wide && store_log;
+	if (window) {
+		auto& tail = m_bda_tail_windows[slot];
+		if (tail == nullptr) {
+			tail = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags,
+			                                tail_window_bytes);
+		}
+		const vk::BufferCopy tail_copy {tail_window_offset, 0, tail_window_bytes};
+		command.copyBuffer(m_fault_buffer.Handle(), tail->Handle(), 1, &tail_copy);
+	}
 	// The counter and the store log's count (the words between them are unused) are cleared.
 	constexpr auto counters_size = log_offset + sizeof(uint32_t) - dropped_offset;
 	vk::BufferMemoryBarrier2 cleared {};
@@ -523,10 +539,18 @@ uint32_t FaultManager::RecordBdaWrites() {
 	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(after.size());
 	dependency.pBufferMemoryBarriers    = after.data();
 	command.pipelineBarrier2(dependency);
+	if (window) {
+		vk::BufferMemoryBarrier2 host = after[1];
+		host.buffer                         = m_bda_tail_windows[slot]->Handle();
+		host.size                           = tail_window_bytes;
+		dependency.bufferMemoryBarrierCount = 1;
+		dependency.pBufferMemoryBarriers    = &host;
+		command.pipelineBarrier2(dependency);
+	}
 	return slot;
 }
 
-FaultManager::BdaWrites FaultManager::ParseBdaWrites(uint32_t slot) {
+FaultManager::BdaWrites FaultManager::ParseBdaWrites(uint32_t slot, bool wide) {
 	auto&      m_bda_download = m_bda_downloads[slot % BdaSlots];
 	const bool store_log      = StoreLogEnabled();
 	auto*      mapped         = m_bda_download->Mapped().data();
@@ -559,6 +583,16 @@ FaultManager::BdaWrites FaultManager::ParseBdaWrites(uint32_t slot) {
 			m_bda_download->Invalidate(first, entries * sizeof(BdaStore));
 			result.stores.resize(entries);
 			std::memcpy(result.stores.data(), mapped + first, entries * sizeof(BdaStore));
+		}
+		// nps5 lazyset: the slot's window past the prefix (RecordBdaWrites(wide)).
+		auto& tail = m_bda_tail_windows[slot % BdaSlots];
+		if (wide && result.log_tail != 0 && tail != nullptr) {
+			const auto more  = std::min<size_t>(result.log_tail, BdaLazyTailWindow);
+			const auto first = result.stores.size();
+			tail->Invalidate(0, more * sizeof(BdaStore));
+			result.stores.resize(first + more);
+			std::memcpy(result.stores.data() + first, tail->Mapped().data(), more * sizeof(BdaStore));
+			result.log_tail -= static_cast<uint32_t>(more);
 		}
 	}
 	return result;

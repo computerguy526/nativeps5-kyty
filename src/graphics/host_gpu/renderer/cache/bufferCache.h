@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/eagerReadbackPages.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/bdaLazySettle.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/settleBufferBytes.h"
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -682,9 +684,44 @@ public:
 	// KYTY_BDA_ASYNC_SETTLE (bufferCache.cpp): finishes the settles whose dispatch completed (with
 	// wait_oldest, waits for the oldest first). GPU thread.
 	void ProcessPendingBdaSettles(bool wait_oldest);
+	// nps5 lazyset: KYTY_BDA_LAZY_SETTLE (cache/bdaLazySettle.h). All GPU thread.
+	// The GPU-mapped ranges query (RenderContext::IsMapped): R1 predictions are clipped to it.
+	void SetBdaMappedQuery(std::function<bool(uint64_t, uint64_t)> mapped) { m_bda_mapped = std::move(mapped); }
+	// R3: an end-of-pipe label recorded now must be deferred to the pending lazy settles' ticks
+	// (counted; in verify mode counts the labels the on mode would defer and returns false).
+	[[nodiscard]] bool BdaLazyLabelMustDefer();
+	// R4: before an unmap of [vaddr, vaddr + size): pending lazy settles whose prediction
+	// intersects it finish first; predictions drop the range.
+	void BdaLazyBeforeUnmap(uint64_t vaddr, uint64_t size);
+	// R4: at a flip, pending lazy settles finish (KYTY_BDA_LAZY_SETTLE_FLIP=frame: only those
+	// recorded before the previous flip); prints the 10 s line.
+	void BdaLazyAtFlip();
+	// Finishes the lazy settles whose dispatch completed (no wait); returns how many. A reader that
+	// waited for a pending publication calls it (counted as a reader wait when it finished one).
+	uint32_t FinishBdaLazyCompleted(bool reader = false);
 
 private:
 	void SettleBdaWritesAsync(uint64_t shader_hash);
+	struct BdaLazyOps; // bufferCache.cpp: the bdaLazySettle.h Ops of this cache
+	friend struct BdaLazyOps;
+	[[nodiscard]] BdaLazySettle::Mode BdaLazyModeNow();
+	[[nodiscard]] BdaLazySettle::Pending PredictBdaLazy(uint64_t shader_hash);
+	void     SettleBdaWritesLazy(uint64_t shader_hash);
+	uint32_t FinishBdaLazySettles(size_t wait_count, BdaLazySettle::Force why);
+	void     ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pending* prediction,
+	                        const FaultManager::BdaWrites& writes);
+	void     PrintBdaLazyLine(bool flip);
+	BdaLazySettle::Tracker                   m_bda_lazy;
+	BdaLazySettle::Mode                      m_bda_lazy_mode = BdaLazySettle::Mode::Off;
+	std::function<bool(uint64_t, uint64_t)>  m_bda_mapped;
+	std::chrono::steady_clock::time_point    m_bda_lazy_print {};
+	bool                                     m_bda_lazy_shadow_store = false; // verify: R3 label window
+	bool                                     m_bda_lazy_finishing    = false; // re-entry guard
+	// R2 publication tokens of pending lazy settles: their stores never refuse each other's
+	// pending ranges (FIFO finish = program order, the newer settle's stores land later).
+	std::vector<uint64_t>                    m_bda_lazy_tokens;
+	[[nodiscard]] bool HasPendingBackingPublicationExcept(uint64_t vaddr, uint64_t size,
+	                                                      std::span<const uint64_t> tokens) const;
 	struct PendingBdaSettle {
 		uint64_t tick = 0;
 		uint64_t hash = 0;

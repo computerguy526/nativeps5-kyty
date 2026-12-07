@@ -143,6 +143,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
       m_occlusion_counter(*this), m_lod_stats(*this),
       m_bindless_table(graphics, m_command_scheduler, m_page_manager) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// nps5 lazyset (KYTY_BDA_LAZY_SETTLE): lazy settles take pages only inside the GPU mappings.
+	m_buffer_cache.SetBdaMappedQuery([this](uint64_t vaddr, uint64_t size) { return IsMapped(vaddr, size); });
 	// Bindless table (Senaxx): images the texture cache drops leave the table's slots first.
 	m_texture_cache.on_bindless_unregister = [this](ImageId id, bool replaced) {
 		m_bindless_table.OnImageUnregistered(id, replaced);
@@ -675,6 +677,8 @@ bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) 
 		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::CpRead); // lazyset P0
 		m_command_scheduler.Wait(*tick);
 		m_command_scheduler.WaitPriorityOperations(*tick);
+		// nps5 lazyset R2: a lazy settle's publication ends when it finishes (stores applied).
+		(void)m_buffer_cache.FinishBdaLazyCompleted(true);
 	}
 	if (m_buffer_cache.HasGpuDirtyBytes(vaddr, size)) {
 		// Retain the CPU fault path's canonical-buffer discovery, clipped readback window,
@@ -860,6 +864,9 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	const auto unmap = [this, vaddr, size] {
+		// nps5 lazyset R4 (KYTY_BDA_LAZY_SETTLE): pending lazy settles over the range finish while
+		// its pages are still mapped; predictions drop it.
+		m_buffer_cache.BdaLazyBeforeUnmap(vaddr, size);
 		// KYTY_UNMAP_DRAIN_SKIP=1 (default off; adapted from TheCruZ/KytyPS5-GTA 1f331bb7): the
 		// full GPU drain is skipped when nothing in the range is owned by GPU work or written by a
 		// pending completion: no GPU-dirty buffer bytes, no GPU-modified image, no pending backing

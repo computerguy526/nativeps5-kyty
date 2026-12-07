@@ -8684,6 +8684,28 @@ std::optional<uint64_t> BufferCache::PendingBackingPublicationTick(uint64_t vadd
 	return latest;
 }
 
+// nps5 lazyset: PendingBackingPublicationTick's scan, skipping the given tokens (locked scan).
+bool BufferCache::HasPendingBackingPublicationExcept(uint64_t vaddr, uint64_t size,
+                                                     std::span<const uint64_t> tokens) const {
+	const GuestRange query {vaddr, size};
+	EXIT_IF(!query.Valid());
+	if (m_backing_publication_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	std::lock_guard lock(m_backing_publication_mutex);
+	for (const auto& entry: m_backing_publications) {
+		if (std::find(tokens.begin(), tokens.end(), entry.token) != tokens.end()) {
+			continue;
+		}
+		for (const auto& range: entry.ranges) {
+			if (range.address < query.End() && query.address < range.End()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // KYTY_DIRECT_READ_WAIT (adapted from KytyPS5-Frank 1c9ad7586): a direct read of guest memory
 // that bypasses page protection (TryReadBufferBacking: the SRT walker's buffer reads) found bytes a
 // queued download still has to publish: their older value is in the backing until the
@@ -8701,6 +8723,7 @@ void BufferCache::WaitBackingPublications(uint64_t vaddr, uint64_t size) {
 			m_scheduler.Wait(*tick);
 		}
 		m_scheduler.WaitPriorityOperations(*tick);
+		(void)FinishBdaLazyCompleted(true); // nps5 lazyset R2: ends a finished lazy settle's publication
 	}
 	if (HasPendingBackingPublication(vaddr, size)) {
 		const auto tick = m_scheduler.CurrentTick();
@@ -10091,6 +10114,9 @@ static Live::Switch
     });
 
 void BufferCache::ProcessPendingBdaSettles(bool wait_oldest) {
+	if (m_bda_lazy.HasPending()) {
+		(void)FinishBdaLazyCompleted(); // nps5 lazyset (the garbage collector and settles call here)
+	}
 	if (wait_oldest && !m_bda_pending.empty()) {
 		Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
 		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
@@ -10207,8 +10233,26 @@ void BufferCache::SettleBdaWritesAsync(uint64_t shader_hash) {
 
 void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 	EXIT_IF(!BdaWritesEnabled());
+	// nps5 lazyset: KYTY_BDA_LAZY_SETTLE (cache/bdaLazySettle.h). On: an eligible program settles
+	// lazily; verify: the synchronous settle below, with the prediction it would have had.
+	const auto                            lazy_mode = BdaLazyModeNow();
+	std::optional<BdaLazySettle::Pending> lazy_shadow;
+	if (lazy_mode != BdaLazySettle::Mode::Off) {
+		BdaLazySettle::Why why {};
+		// (bdaLazySettle.h Start) completed lazy settles finish first: the decision sees their pages.
+		(void)FinishBdaLazyCompleted();
+		if (m_bda_lazy.Begin(lazy_mode, shader_hash, why)) {
+			SettleBdaWritesLazy(shader_hash);
+			return;
+		}
+		if (why == BdaLazySettle::Why::Eligible) {
+			lazy_shadow = PredictBdaLazy(shader_hash);
+			m_bda_lazy_shadow_store = m_bda_lazy_shadow_store || lazy_shadow->store_history;
+		}
+	}
 	bool learn = false;
-	if (g_bda_async_settle.On()) {
+	// KYTY_BDA_ASYNC_SETTLE keeps its meaning only while KYTY_BDA_LAZY_SETTLE is 0.
+	if (lazy_mode == BdaLazySettle::Mode::Off && g_bda_async_settle.On()) {
 		// A shader settles synchronously until its prediction is warm (BdaWarmSettles) and again
 		// for a few settles after a late page, so every page it writes then is known before the
 		// command processor continues.
@@ -10227,6 +10271,10 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaSettle);
 	// Records the compaction after the dispatch, submits and waits: the pages it wrote.
 	auto writes = m_fault_manager.CollectBdaWrites();
+	// nps5 lazyset: the wait completed every older lazy settle; their stores land before this one's.
+	if (m_bda_lazy.HasPending()) {
+		(void)FinishBdaLazySettles(m_bda_lazy.PendingCount(), BdaLazySettle::Force::None);
+	}
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
 	if (!writes.stores.empty()) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaLoggedStores, writes.stores.size());
@@ -10300,6 +10348,298 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash) {
 		    [&](uint64_t start, uint64_t end) { history.newer.Add(start, end - start); });
 		m_bda_async_totals.sync_learn++;
 	}
+	if (lazy_mode != BdaLazySettle::Mode::Off) {
+		ObserveBdaLazy(shader_hash, lazy_shadow ? &*lazy_shadow : nullptr, writes);
+		PrintBdaLazyLine(false);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// nps5 lazyset: KYTY_BDA_LAZY_SETTLE=0|verify|1 (live, default 0). Decisions: cache/bdaLazySettle.h
+// (R1-R6 there). Here the renderer side: the record-time ownership grab (R1, clipped to the
+// GPU-mapped ranges: the r0b crash read an unmapped hole of a widened cache buffer), the pending
+// publication of the store pages (R2), the finish (stores, then late pages), the ordering points
+// (R3 labels via BdaLazyLabelMustDefer, R4 unmap / flip / slots / switch) and the 10 s line.
+static Live::Switch g_bda_lazy_settle("KYTY_BDA_LAZY_SETTLE", [](const char* value) -> int64_t {
+	return static_cast<int64_t>(BdaLazySettle::ParseMode(value));
+});
+// KYTY_BDA_LAZY_SETTLE_WIDE=1 (live, default 0): R1 widens the prediction to the whole cache
+// buffers the predicted pages lie in (cpdesign's mode-3 prediction: covers ring allocators, but
+// over-marks GPU ownership and drops overlapping image contents). 0: the pages the program wrote.
+static Live::Switch g_bda_lazy_wide("KYTY_BDA_LAZY_SETTLE_WIDE", Live::ParseDefaultOff);
+
+static uint64_t LazyNowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+BdaLazySettle::Mode BufferCache::BdaLazyModeNow() {
+	const auto mode = static_cast<BdaLazySettle::Mode>(g_bda_lazy_settle.Get());
+	if (mode != m_bda_lazy_mode) [[unlikely]] {
+		static bool pinned_read = false;
+		if (!pinned_read) {
+			pinned_read = true;
+			m_bda_lazy.SetPinned(BdaLazySettle::ParseSyncList(std::getenv("KYTY_BDA_LAZY_SETTLE_SYNC")));
+		}
+		// A live change finishes what the old mode left pending.
+		if (m_bda_lazy.HasPending()) {
+			(void)FinishBdaLazySettles(m_bda_lazy.PendingCount(), BdaLazySettle::Force::Switch);
+		}
+		std::printf("BdaLazySettle: mode %s (was %s), wide %d, flip %s\n", BdaLazySettle::ModeName(mode),
+		            BdaLazySettle::ModeName(m_bda_lazy_mode), g_bda_lazy_wide.On() ? 1 : 0,
+		            std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP") != nullptr ? std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP")
+		                                                               : "all");
+		std::fflush(stdout);
+		m_bda_lazy_mode = mode;
+	}
+	return mode;
+}
+
+struct BufferCache::BdaLazyOps {
+	BufferCache&              cache;
+	FaultManager::BdaWrites   writes; // Parse -> ApplyStores of the same settle
+
+	[[nodiscard]] bool     Complete(uint64_t tick) const { return cache.m_scheduler.IsFree(tick); }
+	void                   Wait(uint64_t tick) {
+        Profiler::ScopedFrameWait          wait(Profiler::FrameWait::BdaSettle);
+        Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda);
+        const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaPending);
+        cache.m_scheduler.Wait(tick);
+	}
+	[[nodiscard]] uint64_t CurrentTick() const { return cache.m_scheduler.CurrentTick(); }
+	[[nodiscard]] uint64_t NowNs() const { return LazyNowNs(); }
+	template <typename Add>
+	void BuffersOf(uint64_t page, Add&& add) const {
+		if (!g_bda_lazy_wide.On()) {
+			return;
+		}
+		auto it = cache.m_buffers.upper_bound(page);
+		if (it != cache.m_buffers.begin()) {
+			--it;
+		}
+		for (; it != cache.m_buffers.end() && it->first < page + CACHING_PAGESIZE; ++it) {
+			const auto& buffer = cache.m_slot_buffers[it->second];
+			if (buffer.CpuAddress() + buffer.Size() > page) {
+				add(buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size());
+			}
+		}
+	}
+	// Never take (upload) a page outside the GPU-mapped ranges: PrepareBda leaves such pages
+	// CPU-dirty, and their guest bytes may be gone (the r0b crash).
+	[[nodiscard]] bool Mapped(uint64_t page, uint64_t size) const {
+		return cache.m_bda_mapped != nullptr && cache.m_bda_mapped(page, size);
+	}
+	void TakeOwnership(uint64_t begin, uint64_t end, uint64_t hash) {
+		uint64_t pages = 0;
+		cache.SettleBdaWrittenRange(begin, end - begin, hash, pages);
+		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettlePages, pages);
+	}
+	uint64_t BeginPublication(const BdaLazySettle::PageSet& store, uint64_t tick) {
+		std::vector<GuestRange> ranges;
+		store.ForEachRange(BdaLazySettle::kStorePageSize, [&](uint64_t begin, uint64_t end) {
+			if (GuestRange {begin, end - begin}.Valid()) {
+				ranges.push_back(GuestRange {begin, end - begin});
+			}
+		});
+		if (ranges.empty()) {
+			return 0;
+		}
+		const auto token = cache.BeginBackingPublication(ranges, tick);
+		cache.m_bda_lazy_tokens.push_back(token);
+		return token;
+	}
+	void EndPublication(uint64_t token) {
+		cache.EndBackingPublication(token);
+		std::erase(cache.m_bda_lazy_tokens, token);
+	}
+	[[nodiscard]] uint32_t RecordSlot() { return cache.m_fault_manager.RecordBdaWrites(true); }
+	BdaLazySettle::Observed Parse(const BdaLazySettle::Pending& pending) {
+		writes = cache.m_fault_manager.ParseBdaWrites(pending.slot, true);
+		auto observed = ObservedOf(writes);
+		const auto late = BdaLazySettle::Tracker::CountLate(pending, observed);
+		if (late.Any() && FirstBdaWriteNote(pending.hash, 6)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "KYTY_BDA_LAZY_SETTLE: CS shader 0x{:016x} wrote {} cache page(s) and {} store page(s) "
+			    "outside its prediction (late); it settles synchronously again.\n",
+			    pending.hash, late.cache, late.store));
+		}
+		return observed;
+	}
+	void ApplyStores(const BdaLazySettle::Pending& pending) {
+		// Stores past the slot's window are lost (counted late; the program went synchronous).
+		writes.dropped += writes.log_tail;
+		if (!writes.stores.empty()) {
+			Profiler::CountFrameEvent(Profiler::FrameEvent::BdaLoggedStores, writes.stores.size());
+			writes.dropped += cache.ApplyBdaStoreLog(writes.stores, pending.hash);
+		}
+		NoteBdaSettleStats(writes.stores.size(), writes.dropped);
+		if (writes.dropped != 0) {
+			Profiler::CountFrameEvent(Profiler::FrameEvent::BdaDroppedWrites, writes.dropped);
+			if (FirstBdaWriteNote(pending.hash, 0)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "KYTY_BDA_WRITES: CS shader 0x{:016x} dropped {} write(s) (lazy settle).\n", pending.hash,
+				    writes.dropped));
+			}
+			if (BdaWritesVerify()) {
+				EXIT("KYTY_BDA_WRITES=verify: shader 0x%016" PRIx64 " dropped %u BDA write(s)\n", pending.hash,
+				     writes.dropped);
+			}
+		}
+	}
+	template <typename Add>
+	void AllBufferPages(Add&& add) const {
+		for (const auto& [vaddr, id]: cache.m_buffers) {
+			add(vaddr, vaddr + cache.m_slot_buffers[id].Size());
+		}
+	}
+	static BdaLazySettle::Observed ObservedOf(const FaultManager::BdaWrites& writes) {
+		BdaLazySettle::Observed observed;
+		observed.cache_pages = writes.pages;
+		observed.store_addresses.reserve(writes.stores.size());
+		for (const auto& store: writes.stores) {
+			const auto address = store.Address() & ~uint64_t {3};
+			if (GuestRange {address, sizeof(uint32_t)}.Valid()) {
+				observed.store_addresses.push_back(address);
+			}
+		}
+		observed.stores   = static_cast<uint32_t>(writes.stores.size()) + writes.log_tail;
+		observed.overflow = writes.overflow;
+		// A lazy finish lost what its slot did not keep; a synchronous settle (verify's shadow) would
+		// have lost what does not fit the lazy download.
+		observed.tail_lost = writes.log_tail != 0 ? writes.log_tail
+		                     : observed.stores > BdaLazySettle::kMaxLazyStores
+		                         ? observed.stores - BdaLazySettle::kMaxLazyStores
+		                         : 0;
+		return observed;
+	}
+};
+
+BdaLazySettle::Pending BufferCache::PredictBdaLazy(uint64_t shader_hash) {
+	BdaLazyOps ops {*this, {}};
+	return m_bda_lazy.Predict(
+	    shader_hash, [&](uint64_t page, auto&& add) { ops.BuffersOf(page, add); },
+	    [&](uint64_t page, uint64_t size) { return ops.Mapped(page, size); });
+}
+
+void BufferCache::SettleBdaWritesLazy(uint64_t shader_hash) {
+	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
+	if (m_bda_lazy_finishing) {
+		return; // unreachable: settles are not recorded inside a finish
+	}
+	m_bda_lazy_finishing = true;
+	BdaLazyOps ops {*this, {}};
+	BdaLazySettle::Record(m_bda_lazy, ops, shader_hash);
+	m_bda_lazy_finishing = false;
+	PrintBdaLazyLine(false);
+}
+
+uint32_t BufferCache::FinishBdaLazySettles(size_t wait_count, BdaLazySettle::Force why) {
+	if (m_bda_lazy_finishing || !m_bda_lazy.HasPending()) {
+		return 0; // a finish's own bookkeeping reached a hook again
+	}
+	m_bda_lazy_finishing = true;
+	BdaLazyOps ops {*this, {}};
+	const auto finished  = BdaLazySettle::Finish(m_bda_lazy, ops, wait_count, why);
+	m_bda_lazy_finishing = false;
+	return finished;
+}
+
+uint32_t BufferCache::FinishBdaLazyCompleted(bool reader) {
+	if (!m_bda_lazy.HasPending()) {
+		return 0;
+	}
+	const auto start    = LazyNowNs();
+	const auto finished = FinishBdaLazySettles(0, BdaLazySettle::Force::None);
+	if (reader && finished != 0) {
+		auto& w = m_bda_lazy.Window();
+		w.reader_waits++;
+		w.reader_wait_ns += LazyNowNs() - start;
+	}
+	return finished;
+}
+
+void BufferCache::ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pending* prediction,
+                                 const FaultManager::BdaWrites& writes) {
+	const auto observed = BdaLazyOps::ObservedOf(writes);
+	const auto late     = m_bda_lazy.Settled(shader_hash, prediction, observed);
+	if (late.Any() && FirstBdaWriteNote(shader_hash, 6)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_BDA_LAZY_SETTLE verify: CS shader 0x{:016x} wrote {} cache page(s) and {} store page(s) "
+		    "outside the prediction the on mode would have used (late).\n",
+		    shader_hash, late.cache, late.store));
+	}
+}
+
+bool BufferCache::BdaLazyLabelMustDefer() {
+	if (m_bda_lazy_mode == BdaLazySettle::Mode::On) {
+		if (m_bda_lazy.LabelMustDefer()) {
+			m_bda_lazy.Window().labels_deferred++;
+			return true;
+		}
+		return false;
+	}
+	if (m_bda_lazy_mode == BdaLazySettle::Mode::Verify && m_bda_lazy_shadow_store) {
+		// verify: settles that would have deferred at least one label in their frame
+		m_bda_lazy.Window().labels_deferred++;
+		m_bda_lazy_shadow_store = false;
+	}
+	return false;
+}
+
+void BufferCache::BdaLazyBeforeUnmap(uint64_t vaddr, uint64_t size) {
+	if (m_bda_lazy_finishing || !m_bda_lazy.HasPending()) {
+		return;
+	}
+	m_bda_lazy_finishing = true;
+	BdaLazyOps ops {*this, {}};
+	BdaLazySettle::BeforeUnmap(m_bda_lazy, ops, vaddr, size);
+	m_bda_lazy_finishing = false;
+}
+
+void BufferCache::BdaLazyAtFlip() {
+	const auto mode = BdaLazyModeNow();
+	if (mode == BdaLazySettle::Mode::Off && !m_bda_lazy.HasPending()) {
+		return;
+	}
+	m_bda_lazy_shadow_store = false;
+	// KYTY_BDA_LAZY_SETTLE_FLIP=frame (measurement): settles may stay pending for one frame;
+	// default: every pending settle finishes at the flip.
+	static const bool one_frame = [] {
+		const auto* value = std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP");
+		return value != nullptr && std::strcmp(value, "frame") == 0;
+	}();
+	if (!m_bda_lazy_finishing) {
+		m_bda_lazy_finishing = true;
+		BdaLazyOps ops {*this, {}};
+		BdaLazySettle::AtFlip(m_bda_lazy, ops, one_frame);
+		m_bda_lazy_finishing = false;
+	}
+	PrintBdaLazyLine(true);
+}
+
+void BufferCache::PrintBdaLazyLine(bool flip) {
+	const auto now = std::chrono::steady_clock::now();
+	if (m_bda_lazy_print.time_since_epoch().count() == 0) {
+		m_bda_lazy_print = now;
+		return;
+	}
+	if (now - m_bda_lazy_print < std::chrono::seconds(10)) {
+		return;
+	}
+	const auto& w = m_bda_lazy.Window();
+	if (w.settles == 0 && w.finished == 0 && !flip) {
+		return;
+	}
+	char line[1024];
+	(void)BdaLazySettle::FormatLine(
+	    line, sizeof(line), m_bda_lazy_mode, w, m_bda_lazy.StickyPrograms(),
+	    static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(now - m_bda_lazy_print).count()) /
+	        1000.0);
+	std::printf("%s | unmapped late pages %llu\n", line, static_cast<unsigned long long>(w.unmapped_late_pages));
+	std::fflush(stdout);
+	m_bda_lazy.ResetWindow();
+	m_bda_lazy_print = now;
 }
 
 // KYTY_BDA_CPU_MERGE=1 (default 0): see BufferCache::MergeBdaCpuDirtyPage.
@@ -10561,8 +10901,11 @@ uint32_t BufferCache::ApplyBdaStoreLog(std::span<const FaultManager::BdaStore> s
 	RangeSet refused;
 	dwords.ForEach([&](uint64_t start, uint64_t end) {
 		const auto bytes = end - start;
-		if (HasGpuDirtyBytes(start, bytes) || HasPendingBackingPublication(start, bytes) ||
-		    m_texture_cache.IsRegionGpuModified(start, bytes)) {
+		// nps5 lazyset: the pending publications of lazy BDA settles do not refuse each other.
+		const bool published = m_bda_lazy_tokens.empty()
+		                           ? HasPendingBackingPublication(start, bytes)
+		                           : HasPendingBackingPublicationExcept(start, bytes, m_bda_lazy_tokens);
+		if (HasGpuDirtyBytes(start, bytes) || published || m_texture_cache.IsRegionGpuModified(start, bytes)) {
 			refused.Add(start, bytes);
 			return;
 		}

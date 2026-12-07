@@ -62,8 +62,12 @@ public:
 	// into one of BdaSlots download slots (the caller keeps at most BdaSlots unparsed) and returns
 	// it; ParseBdaWrites reads a slot once the recording's tick completed.
 	static constexpr uint32_t BdaSlots = 8;
-	[[nodiscard]] uint32_t    RecordBdaWrites();
-	[[nodiscard]] BdaWrites   ParseBdaWrites(uint32_t slot);
+	// wide (KYTY_BDA_LAZY_SETTLE, bdaLazySettle.h): the slot also keeps BdaLazyTailWindow store-log
+	// entries past the prefix (a lazy settle cannot fetch the tail later: the next BDA writer logs
+	// over it); ParseBdaWrites(slot, true) appends them, and log_tail is what is still missing.
+	static constexpr uint32_t BdaLazyTailWindow = 12288;
+	[[nodiscard]] uint32_t    RecordBdaWrites(bool wide = false);
+	[[nodiscard]] BdaWrites   ParseBdaWrites(uint32_t slot, bool wide = false);
 
 private:
 	GraphicContext&                            m_graphics;
@@ -81,6 +85,7 @@ private:
 	// KYTY_BDA_WRITES only (created on first use).
 	vk::Pipeline                               m_bda_pages_pipeline = nullptr;
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_downloads;
+	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_tail_windows; // RecordBdaWrites(wide)
 	// The store log past its downloaded prefix (created on first use, FetchBdaStoreLogTail).
 	std::unique_ptr<Buffer>                    m_bda_tail_download;
 	void                                       FetchBdaStoreLogTail(BdaWrites& writes);

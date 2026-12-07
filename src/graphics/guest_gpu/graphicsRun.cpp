@@ -4925,7 +4925,11 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 	// completion (after the transfer the worker submits behind the copies).
 	const bool copies =
 	    !proxy && !all && !selected && !ordered && StreamCopyDefer::LabelWaitsForHostCopies();
-	if (!proxy && !all && !selected && !ordered && !copies) {
+	// nps5 lazyset R3 (KYTY_BDA_LAZY_SETTLE): a lazy BDA settle with logged stores is pending; the
+	// label is written at its tick's completion, after the settle applied the stores (below).
+	const bool bda_lazy = !proxy && !all && !selected && !ordered && !copies &&
+	                      m_renderer.GetBufferCache().BdaLazyLabelMustDefer();
+	if (!proxy && !all && !selected && !ordered && !copies && !bda_lazy) {
 		return false;
 	}
 	if (copies) {
@@ -5016,6 +5020,8 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 						             : "");
 					    }
 				    }
+				    // nps5 lazyset R3: lazy BDA settles of completed ticks apply their stores first.
+				    (void)renderer->GetBufferCache().FinishBdaLazyCompleted();
 				    if (!gpu.DeferredLabelSuperseded(address, tick)) {
 					    StreamCopyDefer::NoteGpuOnlyWrite(address, size); // after its tick completed
 					    std::memcpy(Guest::Ptr<void>(address), &written, size);
@@ -6137,6 +6143,8 @@ static void CertSettleAtFlip(RenderContext& renderer) {
 
 void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
+	// nps5 lazyset R4 (KYTY_BDA_LAZY_SETTLE): pending lazy settles finish at the frame boundary.
+	m_renderer.GetBufferCache().BdaLazyAtFlip();
 	if (CertSettle::Enabled()) [[unlikely]] {
 		CertSettleAtFlip(m_renderer);
 	}
