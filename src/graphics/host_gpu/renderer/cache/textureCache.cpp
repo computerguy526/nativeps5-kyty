@@ -10013,7 +10013,7 @@ void TextureCache::SupersedeAliasBufferBytes(const Image& image) {
 		other->foreign_since_sync = true;
 		const auto n = m_alias_superseded.fetch_add(1, std::memory_order_relaxed) + 1u;
 		if (n <= 8u || std::has_single_bit(n)) {
-			LOGF("[rylight] KYTY_ALIAS_WRITE_SUPERSEDES #%" PRIu64 ": GPU write of 0x%" PRIx64
+			std::fprintf(stderr, "[rylight] KYTY_ALIAS_WRITE_SUPERSEDES #%" PRIu64 ": GPU write of 0x%" PRIx64
 			     "+0x%" PRIx64 " %s %ux%u ends the pending buffer bytes of its %s record\n",
 			     n, image.info.data.address, image.info.data.size,
 			     vk::to_string(image.backing.format).c_str(), image.info.extent.width,
@@ -10041,7 +10041,7 @@ void TextureCache::DropCoveredMetas(const Image& image) {
 		}
 		const auto n = m_meta_dropped.fetch_add(1, std::memory_order_relaxed) + 1u;
 		if (n <= 16u || std::has_single_bit(n)) {
-			LOGF("[rylight] KYTY_META_DROP_COVERED #%" PRIu64 ": HTILE key 0x%" PRIx64
+			std::fprintf(stderr, "[rylight] KYTY_META_DROP_COVERED #%" PRIu64 ": HTILE key 0x%" PRIx64
 			     " (depth target %s, last frame %" PRIu64 ", now %" PRIu64
 			     ") inside the GPU write of 0x%" PRIx64 "+0x%" PRIx64 " %s %ux%u: erased\n",
 			     n, address, owner == nullptr ? "gone" : "idle",

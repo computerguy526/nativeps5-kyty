@@ -2265,6 +2265,82 @@ static void NoteCsImageWatch(RenderContext& context, const ShaderComputeInputInf
 	}
 }
 
+// nps5 rylight KYTY_CS_IMAGE_SWAP=<cs hash>:<slot a>:<slot b>[,...] (diagnostic, default off, read
+// once, at most 4 entries): for a listed program's dispatches, image slot a is bound to the image
+// slot b resolved to (same format and extent only). Tests whether a pass reads the wrong one of two
+// bound volumes (a temporal pass whose history slot points at memory no pass writes while the
+// previous output sits in another slot). One "[rylight] swap" line per entry, then every 1024th.
+struct CsImageSwap {
+	uint64_t hash = 0;
+	uint32_t a = 0, b = 0;
+	uint64_t count = 0;
+};
+
+static std::vector<CsImageSwap>& CsImageSwaps() {
+	static std::vector<CsImageSwap> swaps = [] {
+		std::vector<CsImageSwap> list;
+		const char*              text = std::getenv("KYTY_CS_IMAGE_SWAP");
+		std::string_view         rest(text != nullptr ? text : "");
+		while (!rest.empty() && list.size() < 4) {
+			const auto comma  = rest.find(',');
+			const auto item   = MetaReadState::Trim(rest.substr(0, comma));
+			const auto first  = item.find(':');
+			const auto second = first == std::string_view::npos ? std::string_view::npos
+			                                                    : item.find(':', first + 1u);
+			uint64_t   hash   = 0;
+			uint32_t   a = 0, b = 0;
+			if (second != std::string_view::npos &&
+			    MetaReadState::ParseHex(MetaReadState::Trim(item.substr(0, first)), 16, hash) &&
+			    hash != 0 &&
+			    MetaReadState::ParseIndex(
+			        MetaReadState::Trim(item.substr(first + 1u, second - first - 1u)), a) &&
+			    MetaReadState::ParseIndex(MetaReadState::Trim(item.substr(second + 1u)), b) &&
+			    a != b) {
+				list.push_back({hash, a, b});
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			rest.remove_prefix(comma + 1u);
+		}
+		return list;
+	}();
+	return swaps;
+}
+
+static void ApplyCsImageSwap(RenderContext& context, const ShaderComputeInputInfo& input,
+                             PreparedBindings& bindings) {
+	const auto hash = input.stage.program->shader_hash;
+	const auto& images = input.stage.program->info.images;
+	for (auto& swap: CsImageSwaps()) {
+		if (swap.hash != hash || swap.a >= bindings.images.size() ||
+		    swap.b >= bindings.images.size() || swap.a >= images.size() ||
+		    swap.b >= images.size() || images[swap.a].written || images[swap.b].written) {
+			continue;
+		}
+		auto&       to   = bindings.images[swap.a];
+		const auto& from = bindings.images[swap.b];
+		auto&       cache = context.GetTextureCache();
+		auto*       ia    = to.image_id ? cache.TryGetImage(to.image_id) : nullptr;
+		auto*       ib    = from.image_id ? cache.TryGetImage(from.image_id) : nullptr;
+		const bool  same  = ia != nullptr && ib != nullptr &&
+		                  ia->backing.format == ib->backing.format &&
+		                  ia->info.extent == ib->info.extent && to.layout == from.layout;
+		if (same) {
+			to.image_id   = from.image_id;
+			to.image_view = from.image_view;
+			to.mip_views  = from.mip_views;
+		}
+		if (swap.count++ % 1024u == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[rylight] swap CS {:016x} t{} <- t{} ({}) 0x{:x} <- 0x{:x} frame {} #{}\n", hash,
+			    swap.a, swap.b, same ? "bound" : "refused: other format, extent or layout",
+			    ia != nullptr ? ia->info.data.address : 0, ib != nullptr ? ib->info.data.address : 0,
+			    context.GetGpu().GetFrameNum(), swap.count));
+		}
+	}
+}
+
 static Buffer* PrefillScratch(RenderContext& context, uint32_t word, uint64_t range) {
 	struct Scratch {
 		uint32_t word   = 0;
@@ -3741,6 +3817,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (!CsImageWatches().empty()) [[unlikely]] {
 		NoteCsImageWatch(m_context, input_info, bindings); // nps5 rylight KYTY_WATCH_CS_IMAGE
 	}
+	if (!CsImageSwaps().empty()) [[unlikely]] {
+		ApplyCsImageSwap(m_context, input_info, bindings); // nps5 rylight KYTY_CS_IMAGE_SWAP
+	}
 	FlightRecDraw::End(m_context.GetTextureCache(),
 	                   std::span<PreparedBindings* const>(&flight_stage, 1), {});
 	InputProfileDraw::Note(m_context.GetBufferCache(),
@@ -4717,6 +4796,9 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (!CsImageWatches().empty()) [[unlikely]] {
 		NoteCsImageWatch(m_context, input_info, bindings); // nps5 rylight KYTY_WATCH_CS_IMAGE
+	}
+	if (!CsImageSwaps().empty()) [[unlikely]] {
+		ApplyCsImageSwap(m_context, input_info, bindings); // nps5 rylight KYTY_CS_IMAGE_SWAP
 	}
 	FlightRecDraw::End(m_context.GetTextureCache(),
 	                   std::span<PreparedBindings* const>(&flight_stage, 1), {});
