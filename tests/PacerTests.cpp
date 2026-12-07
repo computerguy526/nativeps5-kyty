@@ -71,8 +71,9 @@ int main() {
 	NEARV(PickInterval(0.0333, 60, 12, 0), 3.0 / 60, 1e-9);       // 33.3 is inside the margin: next step
 	// movie hint: whole film frames
 	NEARV(PickInterval(0.020, 120, 12, 30), 1.0 / 30, 1e-9);
-	NEARV(PickInterval(0.040, 120, 12, 30), 2.0 / 30, 1e-9);
-	CHECK(PickInterval(0.080, 120, 12, 30) == 0.0);               // 100 ms is below the floor
+	NEARV(PickInterval(0.040, 120, 12, 30), 5.0 / 120, 1e-9);   // above 33.3 the screen grid applies
+	NEARV(PickInterval(0.080, 120, 12, 30), 10.0 / 120, 1e-9);
+	CHECK(PickInterval(0.090, 120, 12, 30) == 0.0);               // below the floor
 	NEARV(NextLonger(1.0 / 30, 120, 12, 0), 5.0 / 120, 1e-9);
 	NEARV(NextShorter(1.0 / 30, 120, 12, 0), 3.0 / 120, 1e-9);
 	CHECK(NextShorter(1.0 / 120, 120, 12, 0) == 0.0);
@@ -153,6 +154,46 @@ int main() {
 	// floor respected: KYTY_PACER_MIN raises it
 	{
 		Sim s(Mode{Kind::Auto, 0}, 120.0, 30.0); s.Run(6, 0.057, 0.004); CHECK(s.c.T() == 0.0);
+	}
+	// ---- p13 regressions: auto mode on a 36-41 ms (p90 ~44 ms) title must settle on 50 ms (120 Hz)
+	// / 53.3 ms (75 Hz), also through a movie hint that is on then flaps, never on 66.7 ms.
+	{
+		Sim s(Mode{Kind::Auto, 0}, 120.0); s.Run(10, 0.039, 0.0035); NEARV(s.c.T(), 6.0 / 120, 1e-9);
+		s.Run(30, 0.039, 0.0035); NEARV(s.c.T(), 6.0 / 120, 1e-9); CHECK(s.c.Steps() <= 4);
+	}
+	{
+		Sim s(Mode{Kind::Auto, 0}, 75.0); s.Run(10, 0.039, 0.0035); NEARV(s.c.T(), 4.0 / 75, 1e-9);
+		s.Run(30, 0.039, 0.0035); NEARV(s.c.T(), 4.0 / 75, 1e-9); CHECK(s.c.Steps() <= 4);
+	}
+	{ // movie hint on for a cinematic whose cost is above 33 ms: whole-film-frame grid ends at 33.3,
+	  // above it the screen grid applies (40 ms cost -> 50 ms, not 66.7)
+		NEARV(PickInterval(0.044, 120, 12, 30), 6.0 / 120, 1e-9);
+		NEARV(PickInterval(0.044, 75, 12, 30), 4.0 / 75, 1e-9);
+		NEARV(PickInterval(0.030, 75, 12, 30), 1.0 / 30, 1e-9);
+		Sim s(Mode{Kind::Auto, 0}, 75.0); s.Run(8, 0.039, 0.0035);
+		s.c.SetMovie(true); s.Run(12, 0.039, 0.0035); NEARV(s.c.T(), 4.0 / 75, 1e-9);
+		const int st = s.c.Steps();
+		s.c.SetMovie(false); s.Run(20, 0.039, 0.0035); NEARV(s.c.T(), 4.0 / 75, 1e-9);
+		CHECK(s.c.Steps() - st <= 2);
+	}
+	{ // the movie hint flaps (on 0.8 s / off 0.4 s, as the movie player does between clips): the
+	  // debounced hint must not drag T around; the target stays at 50 ms after the first pick
+		Sim s(Mode{Kind::Auto, 0}, 120.0); s.Run(8, 0.039, 0.0035);
+		const int st = s.c.Steps();
+		for (int i = 0; i < 25; i++) { s.c.SetMovie(true); s.Run(0.8, 0.039, 0.0035); s.c.SetMovie(false); s.Run(0.4, 0.039, 0.0035); }
+		NEARV(s.c.T(), 6.0 / 120, 1e-9); CHECK(s.c.Steps() - st <= 2);
+	}
+	{ // normal jitter (p90 inside T) does not trip the step-up rule: no step in 60 s, backoff stays 1
+		Sim s(Mode{Kind::Auto, 0}, 120.0); s.Run(10, 0.039, 0.0035);
+		const int st = s.c.Steps(); s.Run(60, 0.039, 0.0035); CHECK(s.c.Steps() == st);
+		CHECK(s.c.Backoff() == 1);
+	}
+	{ // probe-failure doubling is capped (4x) and decays: after a long calm stretch a real headroom
+	  // is taken within ~10 s (the old 8x / 60 s decay made it 24 s+)
+		Sim s(Mode{Kind::Auto, 0}, 120.0); s.Run(8, 0.057, 0.004); NEARV(s.c.T(), 8.0 / 120, 1e-9);
+		for (int i = 0; i < 4; i++) { s.Run(3.5, 0.030, 0.002); s.Run(1.5, 0.075, 0.004); } // failing probes
+		CHECK(s.c.Backoff() <= 4);
+		s.Run(40, 0.057, 0.004); s.Run(12, 0.030, 0.002); CHECK(s.c.T() < 8.0 / 120 - 1e-6);
 	}
 	// stats
 	{

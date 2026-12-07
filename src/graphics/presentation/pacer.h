@@ -76,15 +76,21 @@ inline double RefreshOf(const AutoCap::Screen& s, double fallback_hz = 60.0) {
 	return s.refresh_hz > 0.0 ? s.refresh_hz : fallback_hz;
 }
 
-// Candidate intervals (s), ascending, none below floor_fps. film_fps > 0: whole film frames.
+// Candidate intervals (s), ascending, none below floor_fps. film_fps > 0: 1 / film_fps joins the
+// screen grid and replaces every screen step at or below it.
 inline std::vector<double> Candidates(double refresh_hz, double floor_fps, double film_fps) {
 	std::vector<double> c;
-	const double        base = film_fps > 0.0 ? film_fps : refresh_hz;
-	if (base <= 0.0) return c;
+	if (refresh_hz <= 0.0 && film_fps <= 0.0) return c;
+	// film grid only for the one step that matters (every film frame shown once, T = 1 / film);
+	// slower than that, whole film frames (m / film) would skip 33.3 / 66.7 and make a 44 ms title
+	// 15 fps on a screen that offers 50 ms, so the screen grid applies above it
+	const double first = film_fps > 0.0 ? 1.0 / film_fps : 0.0;
+	if (first > 0.0 && 1.0 / first >= floor_fps - 1e-9) c.push_back(first);
+	if (refresh_hz <= 0.0) return c;
 	for (int k = 1; k < 1000; k++) {
-		const double T = k / base;
+		const double T = k / refresh_hz;
 		if (1.0 / T < floor_fps - 1e-9) break;
-		c.push_back(T);
+		if (T > first + 1e-6) c.push_back(T);
 	}
 	return c;
 }
@@ -181,17 +187,19 @@ class Controller {
 public:
 	static constexpr double kCostWindowS   = 2.0;
 	static constexpr double kHeadroomS     = 3.0;
-	static constexpr double kMissWindowS   = 0.5;
-	static constexpr double kMissShare     = 0.4;
+	static constexpr double kMissWindowS   = 1.0;
+	static constexpr double kMissShare     = 0.5;
 	static constexpr double kHeadroom      = 0.9;
 	static constexpr double kCostOverT     = 1.10; // p90 cost this far above T = clearly too short
-	static constexpr double kProbeFailS    = 30.0;
+	static constexpr double kProbeFailS    = 10.0; // a step down that is undone within this long is a failed probe
 	static constexpr double kMaxGapS       = 0.25; // cost samples above this are stalls
 	static constexpr double kSettleS       = 1.0;
 	static constexpr size_t kMinSamples    = 20;
-	static constexpr size_t kMinMissFrames = 4;
+	static constexpr size_t kMinMissFrames = 8;
 	static constexpr size_t kMinHeadroomSamples = 30; // 3 s at the floor interval (83 ms) = 36
-	static constexpr int    kMaxBackoff    = 8;
+	static constexpr int    kMaxBackoff    = 4;
+	static constexpr double kBackoffDecayS = 20.0;
+	static constexpr double kMovieHoldS   = 1.5; // the movie hint must be false this long to count as off
 
 	explicit Controller(Mode mode = Mode(), double floor_fps = kDefaultFloorFps)
 	    : m_mode(mode), m_floor(floor_fps) {
@@ -209,17 +217,15 @@ public:
 		}
 	}
 	// A full-screen movie plays (hint): candidates become whole film frames. Re-picks at once.
-	void SetMovie(bool playing) {
-		if (playing != m_movie) {
-			m_movie  = playing;
-			m_repick = true;
-		}
-	}
+	// The hint is debounced (on at once, off after kMovieHoldS): a player that drops the flag between
+	// clips must not re-pick the target each time.
+	void SetMovie(bool playing) { m_movie_raw = playing; }
 	bool   Movie() const { return m_movie; }
 	Mode   GetMode() const { return m_mode; }
 	double T() const { return m_t; }
 	bool   Changed() const { return m_changed; }
 	int    Steps() const { return m_steps; }
+	int    Backoff() const { return m_backoff; }
 
 	void OnCost(double t, double cost_s) {
 		if (cost_s > 0.0 && cost_s <= kMaxGapS) m_cost.Push(t, cost_s);
@@ -244,7 +250,13 @@ public:
 		}
 		if (t < m_settle || t < m_next_eval) return m_t;
 		m_next_eval = t + 0.1;
-		if (t - m_last_change > 60.0 && m_backoff > 1) m_backoff = 1;
+		if (m_movie_raw) m_movie_true = t;
+		const bool movie_eff = m_movie_raw || t - m_movie_true < kMovieHoldS;
+		if (movie_eff != m_movie) {
+			m_movie  = movie_eff;
+			m_repick = true;
+		}
+		if (t - m_last_change > kBackoffDecayS && m_backoff > 1) m_backoff = 1;
 		const double film = m_movie ? kFilmFps : 0.0;
 		size_t       n2 = 0, n3 = 0;
 		const double p90 = m_cost.Quantile(t, kCostWindowS, 0.9, n2);
@@ -316,6 +328,9 @@ private:
 		m_next_eval   = 0.0;
 		m_changed     = false;
 		m_repick      = false;
+		m_movie       = false;
+		m_movie_raw   = false;
+		m_movie_true  = -1e9;
 		m_last_up_fail = false;
 		m_cost.Clear();
 		m_flips.Clear();
@@ -341,6 +356,8 @@ private:
 	int    m_steps        = 0;
 	bool   m_changed      = false;
 	bool   m_movie        = false;
+	bool   m_movie_raw    = false;
+	double m_movie_true   = -1e9;
 	bool   m_repick       = false;
 	bool   m_last_up_fail = false;
 	Window m_cost {10.0}, m_flips {10.0};
