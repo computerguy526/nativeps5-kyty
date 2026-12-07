@@ -327,6 +327,13 @@ public:
 		uint64_t kept_written = 0;
 		uint64_t kept_image   = 0;
 		uint64_t kept_other   = 0;
+		// nps5 rylean3: the drain-window settle's part (KYTY_SETTLE_WINDOW_KB; SettleBufferBytes::SweepWindows).
+		uint64_t window_windows = 0;
+		uint64_t window_pages   = 0;
+		uint64_t window_queued  = 0;
+		uint64_t window_dropped = 0;
+		uint64_t window_kept    = 0;
+		uint64_t window_capped  = 0;
 	};
 	// min_quiet (KYTY_CERT_SETTLE_QUIET): consecutive quiet sweeps a GPU-owned page needs before it is published.
 	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish, uint32_t min_quiet = 1);
@@ -339,6 +346,8 @@ public:
 	}
 	// Eager readbacks the settle's queue issued so far (GPU thread).
 	[[nodiscard]] uint64_t SettleCopies() const noexcept { return m_settle_copies; }
+	// nps5 rylean3: eager readbacks the drain-window settle's queue issued so far (GPU thread).
+	[[nodiscard]] uint64_t SettleWindowCopies() const noexcept { return m_settle_window_copies; }
 	// Diagnostics (KYTY_CERT_UNCLEAN_DIAG): the ownership of the tracker page holding `vaddr` as the settle sees it
 	// ("page 0x.. trk gpu 1 cpu 0 | dirty N B newest tick T done 1 | rb 0 pub 0 | watch quiet 0 | buf 0x..+0x..").
 	// GPU thread.
@@ -1829,6 +1838,10 @@ private:
 	SettleBufferBytes::StuckWatch   m_settle_watch;
 	SettleBufferBytes::PublishQueue m_settle_publish;
 	uint64_t                        m_settle_copies = 0;
+	// nps5 rylean3: the drain-window settle (KYTY_SETTLE_WINDOW_KB, default off): the window pages' watch and queue.
+	SettleBufferBytes::WindowWatch            m_settle_window_watch;
+	SettleBufferBytes::BasicPublishQueue<512> m_settle_window_publish;
+	uint64_t                                  m_settle_window_copies = 0;
 	// nps5 ryvx: ConfigureSettlePublish; m_settle_issuing is true while the settle queue offers its pages.
 	uint32_t                        m_settle_log_budget = 0;
 	bool                            m_settle_guard      = false;

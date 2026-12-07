@@ -61,6 +61,9 @@
 // writer has completed and over which no publication, readback, address writer or GPU-modified image is pending, for
 // an eager readback at the next submission (BufferCache::SettleRefusedPages / IssueEagerReadbacks): the copy the
 // dropped reader's drain made, without its GPU wait. Counted in the 10 s line ("buffers:").
+// nps5 rylean3: a drain publishes the whole 512 KiB window around the byte it reads, not only the refused page;
+// KYTY_SETTLE_WINDOW_KB=512 (cache/settleBufferBytes.h SweepWindows, default off) makes the settle take a stuck refused
+// page's window in too (KYTY_CERT_SETTLE's sweep or this one, whichever runs).
 //
 // Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
 // KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),

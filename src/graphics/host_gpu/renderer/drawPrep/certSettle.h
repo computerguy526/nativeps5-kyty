@@ -30,6 +30,10 @@
 //    100 ms period left 12-18 refused frames per binding (title scene: the shader rebinds ~3 times a second).
 //  - Every max(KYTY_CERT_SETTLE_MS, 1000) ms the same sweep releases the GPU ownership of superseded images
 //    (TextureCache::ReleaseSupersededGpuOwnership, 1 and 2).
+// nps5 rylean3: KYTY_SETTLE_WINDOW_KB=<n> (default off, cache/settleBufferBytes.h SweepWindows): a refused page that is
+// stuck by its own facts also takes the GPU-dirty pages of its aligned n KiB drain window (512 = the read-drain window),
+// inside its cache buffer, into the sweep, under the same rules with a 2-sweep quiet watch of their own; a
+// "SettleWindow 10s:" line counts them. Both this sweep and the movie-lean buffer settle use it.
 // With KYTY_CERT_SETTLE on, KYTY_MOVIE_LEAN's buffer settle and its refused-read publication stand down (they share
 // the buffer cache's stuck-page watch and publish queue); its image settle still runs.
 // Every 10 s while on: "CertSettle 10s:" (stdout): fallbacks seen, pages noted, the sweep's decisions (dropped,

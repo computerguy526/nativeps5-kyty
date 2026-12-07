@@ -4769,6 +4769,8 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
 	NoteMetadataWrite(vaddr, size);
 	// KYTY_MOVIE_LEAN buffer settle: a GPU write of a kept page (it is not stuck).
 	m_settle_watch.NoteWrite(vaddr, size);
+	// nps5 rylean3: the same for the drain-window settle's watched pages (empty unless KYTY_SETTLE_WINDOW_KB).
+	m_settle_window_watch.NoteWrite(vaddr, size);
 	if (m_side == nullptr) {
 		return;
 	}
@@ -5013,6 +5015,21 @@ void BufferCache::IssueEagerReadbacks() {
 		});
 		m_settle_issuing = false;
 	}
+	// nps5 rylean3: the drain-window settle's pages, after the refused pages (same issue rules).
+	if (!m_settle_window_publish.Empty()) {
+		const auto tick  = m_scheduler.CurrentTick();
+		m_settle_issuing = true;
+		m_settle_window_copies += m_settle_window_publish.Offer([this, tick](uint64_t page) {
+			using R = SettleBufferBytes::PublishResult;
+			switch (TryIssueEagerReadback(page, tick)) {
+				case EagerReadbackPages::IssueResult::Issued: return R::Issued;
+				case EagerReadbackPages::IssueResult::Retry: return R::Retry;
+				case EagerReadbackPages::IssueResult::Drop: break;
+			}
+			return R::Drop;
+		});
+		m_settle_issuing = false;
+	}
 	if (m_eager.Empty()) {
 		return;
 	}
@@ -5174,6 +5191,22 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 	return Result::Issued;
 }
 
+// nps5 rylean3: KYTY_SETTLE_WINDOW_KB / _QUIET / _PAGES / _AGE (SettleBufferBytes::WindowConfig; read once).
+static const SettleBufferBytes::WindowConfig& SettleWindowConfig() {
+	static const SettleBufferBytes::WindowConfig cfg = [] {
+		const auto parsed =
+		    SettleBufferBytes::ParseWindowConfig([](const char* name) -> const char* { return std::getenv(name); });
+		if (parsed.On()) {
+			std::printf("SettleWindow: on, window %" PRIu64 " KiB, quiet %u sweeps, at most %u window pages a sweep, "
+			            "watched for %u sweeps\n",
+			            parsed.window_bytes >> 10u, parsed.quiet, parsed.max_pages, parsed.max_age);
+			std::fflush(stdout);
+		}
+		return parsed;
+	}();
+	return cfg;
+}
+
 BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const uint64_t> pages,
                                                                bool publish, uint32_t min_quiet) {
 	EXIT_IF(!GuestGpu::IsGpuThread());
@@ -5182,22 +5215,12 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 	publish = publish && m_eager_enabled && m_side != nullptr;
 	// An address-writing shader not known complete may still write any of these bytes.
 	const bool unbounded = m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
-	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> kept {};
-	size_t                                                       kept_count = 0;
-	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> seen {};
-	size_t                                                       seen_count = 0;
-	for (const auto address: pages) {
-		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
-		if (!GuestRange {page, TRACKER_PAGE_SIZE}.Valid() ||
-		    std::find(seen.begin(), seen.begin() + seen_count, page) != seen.begin() + seen_count ||
-		    seen_count == seen.size()) {
-			continue;
-		}
-		seen[seen_count++] = page;
-		result.pages++;
+	// The facts of one page (SettleBufferBytes::Page); `bytes`: its GPU-dirty bytes, `newest`: the
+	// newest write tick over them.
+	const auto page_facts = [&](uint64_t page, bool written_since_last, uint64_t& bytes, uint64_t& newest) {
 		SettleBufferBytes::Page state;
-		uint64_t                newest = 0;
-		uint64_t                bytes  = 0;
+		newest = 0;
+		bytes  = 0;
 		m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
 			newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
 			bytes += end - start;
@@ -5212,10 +5235,47 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		                            (!m_early_released.empty() && OverlapsUnpublished(page, TRACKER_PAGE_SIZE));
 		state.unbounded_pending   = unbounded;
 		state.writer_done         = newest == 0 || m_scheduler.IsFree(newest);
-		// KYTY_CERT_SETTLE_QUIET (nps5 ryvx): a page needs min_quiet consecutive quiet sweeps (1 = one interval).
-		state.written_since_last  = m_settle_watch.QuietStreak(page) < std::max(min_quiet, 1u);
+		state.written_since_last  = written_since_last;
 		state.image_over          = m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
-		const auto action         = SettleBufferBytes::Decide(state, publish);
+		return state;
+	};
+	// The CPU owns the page (the tracker never has it CPU- and GPU-dirty at once): its next GPU use uploads the CPU's
+	// bytes over these. Only the byte marks lag behind; they go, nothing is copied.
+	const auto drop_marks = [&](uint64_t page) {
+		std::vector<GuestRange> marks;
+		m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+			marks.push_back({start, end - start});
+		});
+		for (const auto& range: marks) {
+			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
+			m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+			m_gpu_modified_ranges.Subtract(range.address, range.size);
+		}
+	};
+	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> kept {};
+	size_t                                                       kept_count = 0;
+	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> seen {};
+	size_t                                                       seen_count = 0;
+	// nps5 rylean3: the refused pages that are stuck by their own facts (their windows go to the window settle).
+	std::array<bool, SettleBufferBytes::StuckWatch::Capacity> stuck {};
+	for (const auto address: pages) {
+		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+		if (!GuestRange {page, TRACKER_PAGE_SIZE}.Valid() ||
+		    std::find(seen.begin(), seen.begin() + seen_count, page) != seen.begin() + seen_count ||
+		    seen_count == seen.size()) {
+			continue;
+		}
+		const auto index   = seen_count;
+		seen[seen_count++] = page;
+		result.pages++;
+		uint64_t newest = 0;
+		uint64_t bytes  = 0;
+		// KYTY_CERT_SETTLE_QUIET (nps5 ryvx): a page needs min_quiet consecutive quiet sweeps (1 = one interval).
+		// nps5 rylean3: a page the window settle watched carries that streak in (both watches see every GPU write).
+		const auto streak = SettleBufferBytes::RefusedQuietStreak(m_settle_watch, m_settle_window_watch, page);
+		const auto state  = page_facts(page, streak < std::max(min_quiet, 1u), bytes, newest);
+		stuck[index]      = SettleBufferBytes::ExpandsWindow(state);
+		const auto action = SettleBufferBytes::Decide(state, publish);
 		if (WatchRange::Enabled()) [[unlikely]] {
 			WatchRange::Note(fmt::format("movie lean settle: {} (trk gpu {} cpu {}, {} dirty B, newest tick {} "
 			                             "done {}, rb {} pub {} unbounded {} written {} image {})",
@@ -5229,17 +5289,7 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		}
 		switch (action) {
 			case SettleBufferBytes::Action::Drop: {
-				// The CPU owns the page (the tracker never has it CPU- and GPU-dirty at once): its next GPU use
-				// uploads the CPU's bytes over these. Only the byte marks lag behind; they go, nothing is copied.
-				std::vector<GuestRange> marks;
-				m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
-					marks.push_back({start, end - start});
-				});
-				for (const auto& range: marks) {
-					CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
-					m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
-					m_gpu_modified_ranges.Subtract(range.address, range.size);
-				}
+				drop_marks(page);
 				result.dropped_pages++;
 				result.dropped_bytes += bytes;
 				break;
@@ -5265,6 +5315,89 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 	}
 	// The next sweep publishes only pages this one kept and nothing wrote in between.
 	m_settle_watch.Reset(kept.data(), kept_count, TRACKER_PAGE_SIZE);
+
+	// nps5 rylean3 (KYTY_SETTLE_WINDOW_KB, default off): the drain windows of the stuck refused pages
+	// (settleBufferBytes.h SweepWindows); publication only (it stands in for drains, which publish).
+	const auto& window = SettleWindowConfig();
+	if (window.On() && publish) {
+		const auto sweep = SettleBufferBytes::SweepWindows(
+		    window, m_settle_window_watch, std::span<const uint64_t> {seen.data(), seen_count}, TRACKER_PAGE_SIZE,
+		    [&](uint64_t page) {
+			    const auto at = std::find(seen.begin(), seen.begin() + seen_count, page);
+			    return at != seen.begin() + seen_count && stuck[static_cast<size_t>(at - seen.begin())];
+		    },
+		    [&](uint64_t page, SettleBufferBytes::Span& span) {
+			    const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+			    if (owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+				    return false;
+			    }
+			    const auto& buffer = m_slot_buffers[*owner];
+			    span               = {buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size()};
+			    return true;
+		    },
+		    [&](const SettleBufferBytes::Span& span, auto&& fn) {
+			    uint64_t last = UINT64_MAX;
+			    m_gpu_modified_ranges.ForEachInRange(span.begin, span.end - span.begin, [&](uint64_t start, uint64_t end) {
+				    const auto first = Common::AlignDown(std::max(start, span.begin), TRACKER_PAGE_SIZE);
+				    const auto stop  = std::min(end, span.end);
+				    for (auto page = first; page < stop; page += TRACKER_PAGE_SIZE) {
+					    if (page != last) {
+						    fn(page);
+						    last = page;
+					    }
+				    }
+			    });
+		    },
+		    [&](uint64_t page, bool written_since_last) {
+			    uint64_t bytes  = 0;
+			    uint64_t newest = 0;
+			    return page_facts(page, written_since_last, bytes, newest);
+		    },
+		    [&](uint64_t page, SettleBufferBytes::Action action) {
+			    if (action == SettleBufferBytes::Action::Drop) {
+				    drop_marks(page);
+				    return true;
+			    }
+			    return action == SettleBufferBytes::Action::Publish && m_settle_window_publish.Push(page);
+		    });
+		result.window_windows = sweep.windows;
+		result.window_pages   = sweep.pages;
+		result.window_queued  = sweep.queued;
+		result.window_dropped = sweep.dropped;
+		result.window_kept    = sweep.kept;
+		result.window_capped  = sweep.capped;
+		// One "SettleWindow 10s:" line (whichever settle calls this).
+		static uint64_t window_start = 0;
+		static SettleBufferBytes::WindowSweepResult total {};
+		static uint64_t                             sweeps = 0;
+		static uint64_t                             copies_seen = 0;
+		sweeps++;
+		total.windows += sweep.windows;
+		total.pages += sweep.pages;
+		total.queued += sweep.queued;
+		total.dropped += sweep.dropped;
+		total.aged_out += sweep.aged_out;
+		total.capped += sweep.capped;
+		total.full += sweep.full;
+		const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                           std::chrono::steady_clock::now().time_since_epoch())
+		                                           .count());
+		if (window_start == 0) {
+			window_start = now;
+		} else if (now - window_start >= 10'000'000'000ull) {
+			std::printf("SettleWindow 10s: sweeps %" PRIu64 " | windows taken in %" PRIu64 ", pages looked at %" PRIu64
+			            " | queued %" PRIu64 " copied %" PRIu64 " dropped %" PRIu64 " | watched now %zu, aged out %" PRIu64
+			            ", capped %" PRIu64 ", queue full %" PRIu64 " (queue dropped %" PRIu64 " total)\n",
+			            sweeps, total.windows, total.pages, total.queued, m_settle_window_copies - copies_seen,
+			            total.dropped, m_settle_window_watch.Count(), total.aged_out, total.capped, total.full,
+			            m_settle_window_publish.Dropped());
+			std::fflush(stdout);
+			copies_seen  = m_settle_window_copies;
+			total        = {};
+			sweeps       = 0;
+			window_start = now;
+		}
+	}
 	return result;
 }
 

@@ -267,6 +267,232 @@ static SB::Action NeverPublish(const SB::Page& p, bool) { // the lean-only behav
 }
 } // namespace Model
 
+// ---- nps5 rylean3: the drain-window settle (KYTY_SETTLE_WINDOW_KB; settleBufferBytes.h SweepWindows) ----
+// A second buffer-ownership model at drain-window scale: cache buffer A (200 pages = window 0 of 128 pages and most of
+// window 1) holds per-draw constants; cache buffer B (56 pages) is A's neighbour inside A's second 512 KiB window. A
+// compute shader binds A (and B) writable whole at `bind` and writes none of the constants: every page GPU-dirty and
+// GPU-owned, nothing drains them (the lean movie dropped the readers whose drains would have). 100 draws read three
+// constant pages each; a refused draw notes only its first refused read (FirstUncleanRead), at most 64 pages a sweep.
+// The sweep runs every flip (KYTY_CERT_SETTLE_MS 10). Optional: a page a pass rewrites every other frame, a page a
+// GPU-modified image covers, a page the CPU rewrites through a path that leaves the byte marks behind. Properties: no
+// stale read, no overlapping publications, no copy before the writer completed, B never published through A's
+// window, the every-other-frame page and the image page never published.
+namespace WModel {
+using Trk                    = Model::Trk;
+constexpr uint64_t Base      = 0x40'8000'0000ull; // 512 KiB aligned
+constexpr uint64_t PageBytes = 0x1000;
+constexpr uint32_t APages    = 200;
+constexpr uint32_t BPages    = 56;
+constexpr uint32_t Pages     = APages + BPages;
+struct Pg: Model::PageM {
+	bool image = false; // a GPU-modified image covers the page
+};
+struct Sc {
+	uint64_t window_kb      = 512;
+	uint32_t win_quiet      = 2;
+	uint32_t max_pages      = 256;
+	uint32_t max_age        = 64;
+	uint32_t min_quiet      = 1;
+	uint32_t frames         = 260;
+	uint32_t bind           = 100;
+	uint32_t gpu_latency    = 1;
+	uint32_t reads_per_draw = 3;
+	uint32_t draws          = 100;
+	uint32_t pingpong       = UINT32_MAX; // rewritten every other frame from `bind` (never read)
+	uint32_t image_page     = UINT32_MAX; // a GPU-modified image covers it (never read)
+	uint32_t cpu_page       = UINT32_MAX; // the CPU rewrites it at cpu_frame; the byte marks lag (never read)
+	uint32_t cpu_frame      = 0;
+	bool     bind_b         = true;
+	// Mutations (each must break a property).
+	bool owner_ignored = false; // the window is not clamped to the page's cache buffer
+	bool quiet_ignored = false; // window pages need no quiet interval
+	bool image_ignored = false; // a GPU-modified image over a window page is ignored
+};
+struct Out {
+	uint64_t certunclean = 0;
+	uint32_t refused_frames = 0, clean_from = 0, copies = 0, b_copies = 0, pp_copies = 0, img_copies = 0;
+	uint64_t windows = 0, window_queued = 0, window_dropped = 0, window_pages = 0, capped = 0, max_watched = 0;
+	bool     stale = false, overlap = false, before_done = false, cpu_page_clean = false;
+};
+static uint64_t Addr(uint32_t page) {
+	return Base + uint64_t {page} * PageBytes;
+}
+static uint32_t Index(uint64_t addr) {
+	return static_cast<uint32_t>((addr - Base) / PageBytes);
+}
+// The readable constant pages: A without the pages 120..127 and 190..199 (the special pages live there).
+static std::vector<uint32_t> Readable() {
+	std::vector<uint32_t> l;
+	for (uint32_t i = 0; i < APages; i++) {
+		if ((i < 120) || (i >= 128 && i < 190)) l.push_back(i);
+	}
+	return l;
+}
+static Out Run(const Sc& sc) {
+	const auto            readable = Readable();
+	std::array<Pg, Pages> pg {};
+	CS::RefusedPages      refused;
+	SB::StuckWatch        watch;
+	SB::PublishQueue      queue;
+	SB::WindowWatch       wwatch;
+	SB::BasicPublishQueue<512> wqueue;
+	SB::WindowConfig      wcfg;
+	wcfg.window_bytes = sc.window_kb * 1024u;
+	wcfg.quiet        = sc.win_quiet;
+	wcfg.max_pages    = sc.max_pages;
+	wcfg.max_age      = sc.max_age;
+	if (sc.image_page < Pages) pg[sc.image_page].image = true;
+	Out      out;
+	uint32_t last_unclean = 0;
+	bool     any          = false;
+	const auto gpu_write  = [&](uint32_t i, uint32_t f, uint32_t tick, bool writes) {
+		auto& p = pg[i];
+		if (p.trk == Trk::Cpu) p.gpu_ver = p.guest_ver;
+		p.trk        = Trk::Gpu;
+		p.dirty      = true;
+		p.write_tick = tick;
+		p.done_frame = f + sc.gpu_latency;
+		if (writes) p.newest_ver = p.gpu_ver = p.newest_ver + 1;
+		watch.NoteWrite(Addr(i), PageBytes);
+		wwatch.NoteWrite(Addr(i), PageBytes);
+	};
+	for (uint32_t f = 0; f < sc.frames; f++) {
+		const uint32_t tick = f + 1;
+		for (auto& p: pg) Model::Land(p, f, false);
+		if (f == sc.bind) {
+			for (uint32_t i = 0; i < (sc.bind_b ? Pages : APages); i++) gpu_write(i, f, tick, false);
+		}
+		if (sc.pingpong < Pages && f >= sc.bind && (f - sc.bind) % 2 == 0) gpu_write(sc.pingpong, f, tick, true);
+		if (sc.cpu_page < Pages && f == sc.cpu_frame) {
+			auto& p = pg[sc.cpu_page];
+			Model::Land(p, f, true);
+			p.trk        = Trk::Cpu;
+			p.newest_ver = p.guest_ver = p.newest_ver + 1;
+		}
+		bool frame_unclean = false;
+		for (uint32_t d = 0; d < sc.draws; d++) {
+			bool noted = false;
+			for (uint32_t k = 0; k < sc.reads_per_draw; k++) {
+				const auto  i     = readable[(d * 2u + k * 61u) % readable.size()];
+				const auto& p     = pg[i];
+				const bool  clean = !p.dirty && p.flight.empty();
+				if (clean && p.guest_ver != p.newest_ver) out.stale = true;
+				if (!clean && !noted) {
+					noted = true;
+					(void)refused.Add(Addr(i) + 0x20);
+				}
+			}
+			if (noted) {
+				out.certunclean++;
+				frame_unclean = true;
+			}
+		}
+		if (frame_unclean) {
+			out.refused_frames++;
+			last_unclean = f;
+			any          = true;
+		}
+		const auto issue = [&](uint64_t addr) {
+			const auto i = Index(addr);
+			auto&      p = pg[i];
+			if (!p.dirty) return SB::PublishResult::Drop;
+			if (p.write_tick >= tick) return SB::PublishResult::Retry;
+			if (p.trk != Trk::Gpu) return SB::PublishResult::Drop;
+			if (!p.flight.empty()) out.overlap = true;
+			if (f < p.done_frame) out.before_done = true;
+			p.flight.push_back({(f > p.done_frame ? f : p.done_frame) + 1, p.gpu_ver, tick});
+			p.dirty = false;
+			out.copies++;
+			out.b_copies += i >= APages ? 1u : 0u;
+			out.pp_copies += i == sc.pingpong ? 1u : 0u;
+			out.img_copies += i == sc.image_page ? 1u : 0u;
+			return SB::PublishResult::Issued;
+		};
+		(void)queue.Offer(issue);
+		(void)wqueue.Offer(issue);
+		// The sweep (BufferCache::SettleRefusedPages), every flip.
+		std::array<uint64_t, CS::RefusedPages::Capacity> pages {};
+		const auto                                         count = refused.Take(pages);
+		std::array<uint64_t, SB::StuckWatch::Capacity>     kept {};
+		size_t                                             kept_count = 0;
+		std::vector<uint64_t>                              stuck_pages;
+		const auto facts = [&](uint32_t i, bool written) {
+			const auto& p = pg[i];
+			SB::Page    s;
+			s.dirty_bytes         = p.dirty;
+			s.tracker_gpu         = p.trk == Trk::Gpu;
+			s.tracker_cpu         = p.trk == Trk::Cpu;
+			s.publication_pending = !p.flight.empty();
+			s.writer_done         = f >= p.done_frame;
+			s.written_since_last  = written;
+			s.image_over          = p.image;
+			return s;
+		};
+		for (size_t k = 0; k < count; k++) {
+			const auto page = pages[k] & ~(PageBytes - 1);
+			const auto i    = Index(page);
+			const auto st   = facts(i, SB::RefusedQuietStreak(watch, wwatch, page) < sc.min_quiet);
+			if (SB::ExpandsWindow(st)) stuck_pages.push_back(page);
+			const auto a = SB::Decide(st, true);
+			if (a == SB::Action::Drop) {
+				pg[i].dirty = false;
+			} else if (a == SB::Action::Publish) {
+				(void)queue.Push(page);
+			} else if (st.dirty_bytes) {
+				kept[kept_count++] = page;
+			}
+		}
+		watch.Reset(kept.data(), kept_count, PageBytes);
+		std::vector<uint64_t> refused_list;
+		for (size_t k = 0; k < count; k++) refused_list.push_back(pages[k] & ~(PageBytes - 1));
+		const auto r = SB::SweepWindows(
+		    wcfg, wwatch, std::span<const uint64_t> {refused_list.data(), refused_list.size()}, PageBytes,
+		    [&](uint64_t page) { return std::find(stuck_pages.begin(), stuck_pages.end(), page) != stuck_pages.end(); },
+		    [&](uint64_t page, SB::Span& span) {
+			    const auto i = Index(page);
+			    if (sc.owner_ignored) {
+				    span = {Base, Base + Pages * PageBytes};
+			    } else {
+				    span = i < APages ? SB::Span {Base, Addr(APages)} : SB::Span {Addr(APages), Addr(Pages)};
+			    }
+			    return true;
+		    },
+		    [&](const SB::Span& span, auto&& fn) {
+			    for (uint64_t a = span.begin; a < span.end; a += PageBytes) {
+				    if (pg[Index(a)].dirty) fn(a);
+			    }
+		    },
+		    [&](uint64_t page, bool written) {
+			    auto st = facts(Index(page), sc.quiet_ignored ? false : written);
+			    if (sc.image_ignored) st.image_over = false;
+			    return st;
+		    },
+		    [&](uint64_t page, SB::Action a) {
+			    if (a == SB::Action::Drop) {
+				    pg[Index(page)].dirty = false;
+				    return true;
+			    }
+			    return wqueue.Push(page);
+		    });
+		out.windows += r.windows;
+		out.window_queued += r.queued;
+		out.window_dropped += r.dropped;
+		out.window_pages += r.pages;
+		out.capped += r.capped;
+		out.max_watched = std::max<uint64_t>(out.max_watched, wwatch.Count());
+	}
+	if (sc.cpu_page < Pages) {
+		const auto& p      = pg[sc.cpu_page];
+		out.cpu_page_clean = !p.dirty && p.guest_ver == p.newest_ver;
+	}
+	out.clean_from = any ? last_unclean + 1 : 0;
+	return out;
+}
+static bool Sound(const Out& o) {
+	return !o.stale && !o.overlap && !o.before_done && o.b_copies == 0 && o.pp_copies == 0 && o.img_copies == 0;
+}
+} // namespace WModel
+
 int main() {
 	// ---- switches ----
 	{
@@ -613,6 +839,239 @@ int main() {
 		staged = now;
 		const auto quiet = apply(true);
 		CHECK(quiet.written == 20 && quiet.changes == 0 && quiet.first_change == UINT32_MAX);
+	}
+	// ---- nps5 rylean3: drain-window settle: switch parsing ----
+	{
+		const auto W = [](std::map<std::string, std::string> env) {
+			g_env = std::move(env);
+			return SB::ParseWindowConfig([](const char* name) -> const char* {
+				const auto it = g_env.find(name);
+				return it == g_env.end() ? nullptr : it->second.c_str();
+			});
+		};
+		const auto off = W({});
+		CHECK(!off.On() && off.quiet == 2 && off.max_pages == 256 && off.max_age == 64);
+		CHECK(W({{"KYTY_SETTLE_WINDOW_KB", "512"}}).window_bytes == 512u * 1024u);
+		CHECK(W({{"KYTY_SETTLE_WINDOW_KB", "4"}}).window_bytes == 4096u);
+		CHECK(W({{"KYTY_SETTLE_WINDOW_KB", "4096"}}).window_bytes == 4096u * 1024u);
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", "0"}}).On());
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", "500"}}).On());  // not a power of two
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", "2"}}).On());    // below a page
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", "8192"}}).On()); // above 4 MiB
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", "512k"}}).On());
+		CHECK(!W({{"KYTY_SETTLE_WINDOW_KB", ""}}).On());
+		const auto all = W({{"KYTY_SETTLE_WINDOW_KB", "256"}, {"KYTY_SETTLE_WINDOW_QUIET", "3"},
+		                    {"KYTY_SETTLE_WINDOW_PAGES", "64"}, {"KYTY_SETTLE_WINDOW_AGE", "10"}});
+		CHECK(all.window_bytes == 256u * 1024u && all.quiet == 3 && all.max_pages == 64 && all.max_age == 10);
+		const auto bad = W({{"KYTY_SETTLE_WINDOW_KB", "512"}, {"KYTY_SETTLE_WINDOW_QUIET", "0"},
+		                    {"KYTY_SETTLE_WINDOW_PAGES", "5000"}, {"KYTY_SETTLE_WINDOW_AGE", "x"}});
+		CHECK(bad.On() && bad.quiet == 2 && bad.max_pages == 256 && bad.max_age == 64); // out of range: defaults
+	}
+	// ---- nps5 rylean3: the window span (whole pages of the aligned window inside the owner) ----
+	{
+		constexpr uint64_t P = 0x1000, Wn = 512 * 1024, B0 = 0x40'8000'0000ull;
+		auto s = SB::WindowSpan(B0 + 5 * P, Wn, B0, B0 + 0x200000, P);
+		CHECK(s.begin == B0 && s.end == B0 + Wn);
+		s = SB::WindowSpan(B0 + Wn + 3 * P, Wn, B0, B0 + 0x200000, P);
+		CHECK(s.begin == B0 + Wn && s.end == B0 + 2 * Wn);
+		s = SB::WindowSpan(B0 + 0x180000 + P, Wn, B0, B0 + 0x190000, P); // owner ends inside the window
+		CHECK(s.begin == B0 + 0x180000 && s.end == B0 + 0x190000);
+		s = SB::WindowSpan(B0 + 0x23000, Wn, B0 + 0x22800, B0 + 0x40800, P); // owner starts/ends mid-page
+		CHECK(s.begin == B0 + 0x23000 && s.end == B0 + 0x40000);
+		CHECK(SB::WindowSpan(B0 - P, Wn, B0, B0 + Wn, P).Empty());  // page outside the owner
+		CHECK(SB::WindowSpan(B0 + Wn, Wn, B0, B0 + Wn, P).Empty()); // at the owner's end
+		CHECK(SB::WindowSpan(B0, 0, B0, B0 + Wn, P).Empty());       // off
+		s = SB::WindowSpan(UINT64_MAX & ~(P - 1), Wn, UINT64_MAX - Wn, UINT64_MAX, P); // top of the address space
+		CHECK(s.end <= UINT64_MAX && s.begin <= s.end);
+	}
+	// ---- nps5 rylean3: which refused pages take their window in ----
+	{
+		SB::Page p;
+		p.dirty_bytes = p.tracker_gpu = p.writer_done = true;
+		CHECK(SB::ExpandsWindow(p));
+		p.written_since_last = true; // the quiet watch does not matter for the window
+		CHECK(SB::ExpandsWindow(p));
+		auto q = p;
+		q.dirty_bytes = false;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.tracker_gpu = false, q.tracker_cpu = true;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.writer_done = false;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.readback_pending = true;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.publication_pending = true;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.unbounded_pending = true;
+		CHECK(!SB::ExpandsWindow(q));
+		q = p, q.image_over = true;
+		CHECK(!SB::ExpandsWindow(q));
+	}
+	// ---- nps5 rylean3: WindowWatch ----
+	{
+		SB::WindowWatch w;
+		const uint64_t  a = 0x1000, b = 0x2000, c = 0x3000;
+		CHECK(w.Empty() && w.QuietStreak(a) == 0 && !w.Watched(a));
+		SB::WindowWatch::Kept k3[3] = {{c, 5}, {a, 1}, {b, 2}}; // unsorted
+		w.Reset(k3, 3, 0x1000);
+		CHECK(w.Count() == 3 && w.QuietStreak(a) == 1 && w.Age(c) == 5 && w.Age(a) == 1);
+		w.NoteWrite(b - 1, 1); // ends where b begins: not b
+		CHECK(w.QuietStreak(b) == 1 && w.QuietStreak(a) == 0);
+		w.NoteWrite(c + 0xfff, 1); // the last byte of c
+		CHECK(w.QuietStreak(c) == 0);
+		w.Reset(k3, 3, 0x1000);
+		CHECK(w.QuietStreak(a) == 1 && w.QuietStreak(b) == 2 && w.QuietStreak(c) == 1);
+		w.NoteWrite(UINT64_MAX - 8, 100); // wraps: clamped, touches nothing here
+		CHECK(w.QuietStreak(b) == 2);
+		SB::WindowWatch::Kept dup[3] = {{a + 8, 7}, {a, 3}, {b, 0}}; // a twice (unaligned too): smallest age kept
+		w.Reset(dup, 3, 0x1000);
+		CHECK(w.Count() == 2 && w.Age(a) == 3 && w.QuietStreak(a) == 2);
+		w.NoteWrite(0, 0x100000);
+		CHECK(w.QuietStreak(a) == 0 && w.QuietStreak(b) == 0);
+		std::vector<SB::WindowWatch::Kept> many;
+		for (uint64_t i = 0; i < 3000; i++) many.push_back({0x10'0000'0000ull + i * 0x1000, 0});
+		w.Reset(many.data(), many.size(), 0x1000);
+		CHECK(w.Count() == SB::MaxWindowPages);
+		w.NoteWrite(0x10'0000'0000ull + 10 * 0x1000, 3 * 0x1000); // pages 10..12 only
+		uint32_t written = 0;
+		w.ForEach([&](uint64_t page, uint32_t) { written += w.QuietStreak(page) == 0 ? 1u : 0u; });
+		CHECK(written == 3);
+		// A page written every other interval never reaches a streak of 2.
+		SB::WindowWatch p;
+		SB::WindowWatch::Kept one[1] = {{a, 0}};
+		uint32_t best = 0;
+		for (uint32_t i = 0; i < 40; i++) {
+			if (i % 2 == 1) p.NoteWrite(a, 16);
+			best = std::max(best, p.QuietStreak(a));
+			p.Reset(one, 1, 0x1000);
+		}
+		CHECK(best == 1);
+		// The refused pages' streak takes the window watch's when it is longer.
+		SB::StuckWatch s;
+		CHECK(SB::RefusedQuietStreak(s, p, a) == p.QuietStreak(a));
+		uint64_t only_a[1] = {a};
+		s.Reset(only_a, 1, 0x1000);
+		s.Reset(only_a, 1, 0x1000);
+		SB::WindowWatch empty;
+		CHECK(SB::RefusedQuietStreak(s, empty, a) == 2);
+	}
+	// ---- nps5 rylean3: the window queue (capacity 512, same rules as the refused pages' queue) ----
+	{
+		SB::BasicPublishQueue<512> q;
+		for (uint64_t i = 0; i < 600; i++) (void)q.Push(i * 0x1000);
+		CHECK(q.Count() == 512 && !q.Push(0) && !q.Push(0x1000'0000));
+		uint32_t offered = 0;
+		CHECK(q.Offer([&](uint64_t) { offered++; return SB::PublishResult::Issued; }) == 512 && offered == 512 && q.Empty());
+		static_assert(SB::PublishQueue::Capacity == 64);
+	}
+	// ---- nps5 rylean3: SweepWindows on synthetic facts (caps, ages, refused pages left to their own sweep) ----
+	{
+		SB::WindowConfig cfg;
+		cfg.window_bytes = 64 * 0x1000; // 64 pages
+		cfg.max_pages    = 16;
+		cfg.max_age      = 3;
+		SB::WindowWatch w;
+		const uint64_t  B0      = 0x40'0000'0000ull;
+		uint64_t        refused[1] = {B0 + 5 * 0x1000};
+		const auto      sweep   = [&](bool with_refusal, bool written) {
+            return SB::SweepWindows(
+                cfg, w, std::span<const uint64_t> {refused, with_refusal ? 1u : 0u}, 0x1000, [](uint64_t) { return true; },
+                [&](uint64_t, SB::Span& s) {
+                    s = {B0, B0 + 0x100000};
+                    return true;
+                },
+                [&](const SB::Span& s, auto&& fn) {
+                    for (uint64_t a = s.begin; a < s.end; a += 0x1000) fn(a);
+                },
+                [&](uint64_t, bool w_since) {
+                    SB::Page p;
+                    p.dirty_bytes = p.tracker_gpu = p.writer_done = true;
+                    p.written_since_last = written || w_since;
+                    return p;
+                },
+                [](uint64_t, SB::Action) { return true; });
+		};
+		auto r = sweep(true, true);
+		CHECK(r.windows == 1 && r.pages == 16 && r.capped == 63 - 16 && r.kept == 16 && r.queued == 0);
+		CHECK(!w.Watched(refused[0])); // the refused page is its own sweep's
+		r = sweep(false, true); // no refusal: watched pages age
+		CHECK(r.windows == 0 && r.pages == 16 && w.Age(B0) == 1);
+		r = sweep(false, true);
+		r = sweep(false, true);
+		CHECK(w.Age(B0) == 3);
+		r = sweep(false, true); // age 4 > 3: out
+		CHECK(r.aged_out == 16 && w.Empty());
+		r = sweep(true, false); // a refusal again: fresh pages, not watched yet = not quiet
+		CHECK(r.queued == 0 && r.kept == 16);
+		r = sweep(true, false); // one quiet interval: quiet 2 still keeps them
+		CHECK(r.queued == 0 && w.Age(B0) == 0); // re-taken in: age restarts
+		r = sweep(true, false);
+		CHECK(r.queued == 16 && w.Empty()); // two quiet intervals: published
+		cfg.window_bytes = 0;
+		SB::WindowWatch::Kept k[1] = {{B0, 0}};
+		w.Reset(k, 1, 0x1000);
+		r = sweep(true, false);
+		CHECK(r.pages == 0 && w.Empty()); // off: nothing, the watch is cleared
+	}
+	// ---- nps5 rylean3: the model (stuck constants after a whole-buffer binding, multi-page draws) ----
+	{
+		WModel::Sc sc;
+		sc.window_kb   = 0; // off: the settle as it is
+		const auto off = WModel::Run(sc);
+		sc.window_kb   = 512;
+		const auto on  = WModel::Run(sc);
+		std::printf("  window model: off certunclean %llu refused frames %u clean from %u copies %u | on %llu / %u / %u "
+		            "copies %u (window queued %llu, windows %llu, max watched %llu)\n",
+		            static_cast<unsigned long long>(off.certunclean), off.refused_frames, off.clean_from, off.copies,
+		            static_cast<unsigned long long>(on.certunclean), on.refused_frames, on.clean_from, on.copies,
+		            static_cast<unsigned long long>(on.window_queued), static_cast<unsigned long long>(on.windows),
+		            static_cast<unsigned long long>(on.max_watched));
+		CHECK(WModel::Sound(off) && WModel::Sound(on));
+		CHECK(off.window_queued == 0 && off.max_watched == 0); // off: no window state at all
+		CHECK(on.clean_from != 0 && on.clean_from < off.clean_from);
+		CHECK(on.certunclean < off.certunclean && on.refused_frames < off.refused_frames);
+		CHECK(on.clean_from <= sc.bind + 8);
+		CHECK(on.window_queued > 0 && on.windows > 0);
+		// One read per draw: the window still takes the unread stuck pages in, the reads clean no later.
+		sc.reads_per_draw = 1;
+		sc.window_kb      = 0;
+		const auto off1   = WModel::Run(sc);
+		sc.window_kb      = 512;
+		const auto on1    = WModel::Run(sc);
+		CHECK(WModel::Sound(off1) && WModel::Sound(on1) && on1.clean_from <= off1.clean_from);
+		// A page rewritten every other frame in a taken-in window, an image page, a CPU-rewritten page with lagging
+		// marks; B (stuck, in A's second window, never read) is never published through A's windows.
+		sc                = {};
+		sc.pingpong       = 122;
+		sc.image_page     = 123;
+		sc.cpu_page       = 124;
+		sc.cpu_frame      = 101; // after the binding, before any publication
+		const auto mixed  = WModel::Run(sc);
+		CHECK(WModel::Sound(mixed) && mixed.clean_from <= sc.bind + 8);
+		CHECK(mixed.window_dropped >= 1 && mixed.cpu_page_clean); // the CPU page's marks dropped, its bytes current
+		// The writer still running for 6 frames: nothing copied before it completed.
+		sc.gpu_latency    = 6;
+		const auto slow   = WModel::Run(sc);
+		CHECK(WModel::Sound(slow) && slow.clean_from <= sc.bind + 6 + 8);
+		sc.gpu_latency    = 1;
+		// Every window page decided through a cap of 8 pages a sweep: still sound, still settles.
+		sc.max_pages      = 8;
+		const auto capped = WModel::Run(sc);
+		CHECK(WModel::Sound(capped) && capped.capped > 0 && capped.clean_from <= sc.bind + 20);
+		sc.max_pages      = 256;
+		// Mutations: each breaks a property.
+		auto m            = sc;
+		m.owner_ignored   = true;
+		CHECK(WModel::Run(m).b_copies > 0); // B's pages published through A's window
+		m                 = sc;
+		m.quiet_ignored   = true;
+		CHECK(WModel::Run(m).pp_copies > 0); // the every-other-frame page published
+		m                 = sc;
+		m.win_quiet       = 1;
+		CHECK(WModel::Run(m).pp_copies > 0); // quiet 1 publishes it as well (why the default is 2)
+		m                 = sc;
+		m.image_ignored   = true;
+		CHECK(WModel::Run(m).img_copies > 0); // the image page published
 	}
 	std::printf("CertSettleTests: %d checks, %d failed\n", g_checks, g_failed);
 	if (g_failed != 0) {
