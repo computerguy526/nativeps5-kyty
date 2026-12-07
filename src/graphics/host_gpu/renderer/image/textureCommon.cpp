@@ -164,6 +164,20 @@ RenderTargetFormatInfo TextureGetRenderTargetFormat(Prospero::ChannelLayout layo
 	     static_cast<uint32_t>(layout), static_cast<uint32_t>(type), static_cast<uint32_t>(order));
 }
 
+uint32_t TextureRenderTargetFormatNumber(Prospero::ChannelLayout layout, Prospero::ChannelType type,
+                                         Prospero::ChannelOrder order) {
+	auto encoding = Prospero::ResolveRenderTargetFormat(layout, type);
+	if (encoding.buffer_format == Prospero::BufferFormat::k11_11_10UNorm &&
+	    Prospero::Fmt30AsFloat()) {
+		encoding.buffer_format = Prospero::BufferFormat::k11_11_10Float; // as TextureGetRenderTargetFormat
+	}
+	if (!encoding.IsValid() || !encoding.SupportsOrder(order) ||
+	    Prospero::RenderTargetBytesPerElement(encoding.buffer_format) == 0) {
+		return 0;
+	}
+	return static_cast<uint32_t>(ResolveHostFormat(encoding.buffer_format, order).format);
+}
+
 vk::ComponentMapping TextureGetComponentMapping(uint32_t                        swizzle,
                                                 Prospero::ColorComponentMapping host_to_storage) {
 	constexpr std::array host_components {vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG,
