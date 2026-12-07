@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/codeDigestCache.h"
 #include "graphics/host_gpu/renderer/drawPrep/lean.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
@@ -650,6 +651,8 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, uin
 	std::copy(user_data.begin(), user_data.end(), params.user_data.begin() + user_data_base);
 	// KYTY_GPU_BREADCRUMBS: names the shaders of the operations a device-loss report lists.
 	GpuBreadcrumbs::NoteShader(shader_addr, params.hash);
+	// KYTY_MOVIE_LEAN: the front decides by the hash of the program a shader address last gave (movieLean.h).
+	MovieLean::NoteShader(shader_addr, params.hash);
 	return params;
 }
 

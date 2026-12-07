@@ -1,0 +1,547 @@
+// KYTY_MOVIE_LEAN unit test (renderer/movieLean.h, header only; synthetic command streams, no GPU, no title data).
+// Standalone:
+//   clang++ -std=c++20 -O2 -Isrc tests/MovieLeanTests.cpp -o /tmp/movie_lean_tests && /tmp/movie_lean_tests
+// CMake target: movie_lean_tests.
+//
+// The model: a front that applies the gate at every flip and the per-op decisions while lean (as CommandProcessor's
+// LeanDropDraw / LeanDropDispatch / LeanFlip do), and a renderer stand-in that begins a rendering instance lazily at
+// the first draw into a target (as Kyty's dynamic rendering does), ends it at a dispatch or flip, and records every
+// label, fence, write and wait it executes.
+#include "graphics/host_gpu/renderer/movieLean.h"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace Libs::Graphics::MovieLean;
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(c)                                                                                   \
+	do {                                                                                           \
+		g_checks++;                                                                                \
+		if (!(c)) {                                                                                \
+			g_failed++;                                                                            \
+			std::printf("FAILED %s:%d %s\n", __FILE__, __LINE__, #c);                              \
+		}                                                                                          \
+	} while (0)
+
+static constexpr uint64_t kMs = 1'000'000u;
+
+// ---- fake environment for ParseConfig ----
+static std::map<std::string, std::string> g_env;
+static const char*                        FakeEnv(const char* name) {
+    const auto it = g_env.find(name);
+    return it == g_env.end() ? nullptr : it->second.c_str();
+}
+static Config Cfg(std::map<std::string, std::string> env) {
+	g_env = std::move(env);
+	return ParseConfig(FakeEnv);
+}
+
+// ---- synthetic command stream ----
+enum class K { Draw, Dispatch, Eop, ReleaseMem, EventWrite, WriteData, Wait, Flip };
+struct Op {
+	K        k       = K::Eop;
+	uint64_t target  = 0; // colour target address (0: depth-only)
+	uint32_t w = 0, h = 0, fmt = 0;
+	uint64_t vs = 0, ps = 0, cs = 0;
+	uint32_t value = 0; // label / write value
+};
+
+static Op Draw(uint64_t target, uint32_t w, uint32_t h, uint32_t fmt, uint64_t vs, uint64_t ps) {
+	Op o;
+	o.k      = K::Draw;
+	o.target = target;
+	o.w      = w;
+	o.h      = h;
+	o.fmt    = fmt;
+	o.vs     = vs;
+	o.ps     = ps;
+	return o;
+}
+static Op Depth(uint64_t vs) {
+	return Draw(0, 0, 0, 0, vs, 0);
+}
+static Op Dispatch(uint64_t cs) {
+	Op o;
+	o.k  = K::Dispatch;
+	o.cs = cs;
+	return o;
+}
+static Op Label(K k, uint32_t value) {
+	Op o;
+	o.k     = k;
+	o.value = value;
+	return o;
+}
+
+// Shader hashes and targets of the model title.
+constexpr uint64_t CsCull = 0xa1, CsLight = 0xa2, CsVideo = 0xc1, CsComposite = 0xc2;
+constexpr uint64_t VsWorld = 0xf1, PsWorld = 0xb1, VsDepth = 0xf124, VsVideo = 0xe1, PsVideo = 0xe2, VsUi = 0xd1,
+                   PsUi = 0xd2, PsText = 0xd3;
+constexpr uint64_t TgWorld = 0x1000, TgVideo = 0x3000, TgUi = 0x4000, TgSmall = 0x5000;
+
+// One frame: world cull + G-buffer + shadow (depth-only) + lighting, a label, the video pass, the UI pass, the
+// composite, writes / fences / a wait, the flip.
+static void Frame(std::vector<Op>& s, uint32_t frame) {
+	s.push_back(Dispatch(CsCull));
+	for (int i = 0; i < 50; i++) s.push_back(Draw(TgWorld, 1440, 810, 43, VsWorld, PsWorld));
+	for (int i = 0; i < 30; i++) s.push_back(Depth(VsDepth));
+	s.push_back(Draw(TgSmall, 64, 64, 37, VsWorld, PsWorld)); // a small world pass of the UI's format
+	s.push_back(Dispatch(CsLight));
+	s.push_back(Label(K::Eop, frame * 10u + 1u));
+	s.push_back(Dispatch(CsVideo));
+	s.push_back(Draw(TgVideo, 3840, 2160, 37, VsVideo, PsVideo));
+	for (int i = 0; i < 4; i++) s.push_back(Draw(TgUi, 1920, 1080, 37, VsUi, PsUi));
+	s.push_back(Draw(TgUi, 1920, 1080, 37, VsUi, PsText));
+	s.push_back(Dispatch(CsComposite));
+	s.push_back(Label(K::WriteData, frame * 10u + 2u));
+	s.push_back(Label(K::ReleaseMem, frame * 10u + 3u));
+	s.push_back(Label(K::EventWrite, frame * 10u + 4u));
+	s.push_back(Label(K::Wait, frame * 10u + 5u));
+	s.push_back(Label(K::Flip, frame));
+}
+
+struct Renderer {
+	uint64_t                     active = 0; // target of the open rendering instance
+	std::map<uint64_t, uint32_t> begins;     // BeginRendering per target
+	uint32_t                     draws = 0, dispatches = 0;
+	std::vector<std::pair<K, uint32_t>> signalled; // every non-draw op, in order
+	std::vector<uint64_t>               cs_run;
+
+	void End() { active = 0; }
+	void DoDraw(const Op& o) {
+		const uint64_t key = o.target != 0 ? o.target : 0xdee9;
+		if (active != key) {
+			End();
+			active = key;
+			begins[key]++;
+		}
+		draws++;
+	}
+	void DoDispatch(const Op& o) {
+		End();
+		dispatches++;
+		cs_run.push_back(o.cs);
+	}
+	void DoOther(const Op& o) {
+		if (o.k == K::Flip) End();
+		signalled.emplace_back(o.k, o.value);
+	}
+};
+
+// The movie as the runtime reports it at each flip.
+struct Movie {
+	bool     active = true;
+	uint32_t w = 3840, h = 2160;
+	bool     advancing = true; // the serial moves each flip
+	uint32_t serial    = 0;
+	uint64_t Word() {
+		if (advancing) serial++;
+		return EncodeWord({active, w, h, serial});
+	}
+};
+
+struct FrontModel {
+	Config    cfg;
+	Gate      gate;
+	bool      lean = false;
+	Renderer  r;
+	PassTally tally;
+	uint64_t  now      = 0;
+	uint32_t  dropped  = 0;
+	uint32_t  bad_drop = 0; // a dropped draw with a kept target or a kept hash
+
+	// `movie(frame)` gives the runtime word for a flip.
+	template <typename MovieFn>
+	void Run(const std::vector<Op>& s, MovieFn&& movie, std::vector<bool>* lean_per_frame = nullptr) {
+		uint32_t frame = 0;
+		for (const auto& o: s) {
+			switch (o.k) {
+				case K::Draw: {
+					if (lean) {
+						DrawFacts f;
+						f.vs = o.vs;
+						f.ps = o.ps;
+						if (o.target != 0) {
+							f.colors[0]   = {o.w, o.h, o.fmt};
+							f.color_count = 1;
+						}
+						const auto d = DecideDraw(cfg, f);
+						tally.Note(o.target, d.keep);
+						if (!d.keep) {
+							dropped++;
+							const bool on_drop = cfg.drop.Contains(o.vs) || cfg.drop.Contains(o.ps);
+							for (const auto& rule: cfg.keep_rt) {
+								if (o.target != 0 && TargetMatches(rule, f.colors[0]) && !on_drop) bad_drop++;
+							}
+							if (cfg.keep.Contains(o.vs) || cfg.keep.Contains(o.ps)) bad_drop++;
+							break;
+						}
+					}
+					r.DoDraw(o);
+					break;
+				}
+				case K::Dispatch:
+					if (lean && !DecideDispatch(cfg, o.cs).keep) {
+						dropped++;
+						break;
+					}
+					r.DoDispatch(o);
+					break;
+				case K::Flip: {
+					now += 16 * kMs;
+					const auto step = gate.OnFlip(cfg, movie(frame), now);
+					tally.Close();
+					if (lean_per_frame != nullptr) lean_per_frame->push_back(lean);
+					lean = step.lean;
+					frame++;
+					r.DoOther(o);
+					break;
+				}
+				default: r.DoOther(o); break;
+			}
+		}
+	}
+};
+
+static Config LeanCfg(const char* mode = "1") {
+	return Cfg({{"KYTY_MOVIE_LEAN", mode}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080:37,3840x2160:37"}});
+}
+
+int main() {
+	// ---- the state word: bit layout shared with the runtime (recomp nps5_vp9host.c) ----
+	{
+		const MovieWord m {true, 3840, 2160, 0x123456};
+		const auto      w = EncodeWord(m);
+		CHECK((w & 1u) == 1u);
+		CHECK(((w >> 8u) & 0xffffu) == 3840u && ((w >> 24u) & 0xffffu) == 2160u && (w >> 40u) == 0x123456u);
+		const auto d = DecodeWord(w);
+		CHECK(d.active && d.width == 3840 && d.height == 2160 && d.serial == 0x123456);
+		CHECK(!DecodeWord(0).active && DecodeWord(EncodeWord({false, 1, 2, 3})).serial == 3);
+		CHECK(DecodeWord(EncodeWord({true, 0x1ffff, 5, 0x1ffffff})).width == 0xffff); // fields clip, never spill
+		CHECK(DecodeWord(EncodeWord({true, 0x1ffff, 5, 0x1ffffff})).height == 5);
+	}
+	// ---- lists ----
+	{
+		HashSet h;
+		CHECK(h.Parse("0123456789abcdef, 0xFEDCBA9876543210,a1") && h.Size() == 3);
+		CHECK(h.Contains(0x0123456789abcdefull) && h.Contains(0xfedcba9876543210ull) && h.Contains(0xa1));
+		CHECK(!h.Contains(0) && !h.Contains(0xa2));
+		CHECK(h.Parse("a1,a1,,a1") && h.Size() == 1);
+		CHECK(!h.Parse("a1,zz") && h.Empty());
+		CHECK(!h.Parse("11112222333344445") && h.Empty()); // 17 digits
+		CHECK(!h.Parse("a1;b2") && h.Empty());
+		CHECK(h.Parse(nullptr) && h.Empty() && h.Parse("") && h.Empty());
+		std::vector<RtRule> rt;
+		CHECK(ParseRtList("1920x1080:37, 3840x2160", rt) && rt.size() == 2);
+		CHECK(rt[0].w == 1920 && rt[0].h == 1080 && rt[0].format == 37 && rt[1].format == 0);
+		CHECK(!ParseRtList("1920x", rt) && rt.empty());
+		CHECK(!ParseRtList("0x1080", rt) && !ParseRtList("1920*1080", rt) && !ParseRtList("1920x1080:", rt));
+		CHECK(!ParseRtList("1920x1080x3", rt));
+		std::vector<Size> st;
+		CHECK(ParseSizeList("3840x2160,2560x1440", st) && st.size() == 2 && st[1].h == 1440);
+		CHECK(!ParseSizeList("3840x2160:37", st)); // a stream size has no format
+	}
+	// ---- configuration ----
+	{
+		CHECK(Cfg({}).mode == Mode::Off && Cfg({}).refused == nullptr);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "0"}}).mode == Mode::Off);
+		const auto no_keep = Cfg({{"KYTY_MOVIE_LEAN", "1"}});
+		CHECK(no_keep.mode == Mode::Off && no_keep.refused != nullptr); // nothing kept = the movie dropped too
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "3"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}}).mode == Mode::Off);
+		const auto c = LeanCfg();
+		CHECK(c.mode == Mode::Draws && c.Armed() && c.refused == nullptr);
+		CHECK(c.streams.size() == 1 && c.streams[0].w == 3840 && c.streams[0].h == 2160); // the default stream size
+		CHECK(c.enter_flips == 3 && c.stale_ms == 100 && c.trace == 0);
+		CHECK(LeanCfg("2").mode == Mode::Whitelist);
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP", "d2"}}).Armed()); // a hash keep rule arms too
+		const auto bad = Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"},
+		                      {"KYTY_MOVIE_LEAN_DROP", "xyz"}});
+		CHECK(bad.mode == Mode::Off && bad.refused != nullptr); // a malformed list never half-applies
+		CHECK(Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_ENTER_FLIPS", "0"}})
+		          .mode == Mode::Off);
+		const auto tuned = Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"},
+		                        {"KYTY_MOVIE_LEAN_STREAMS", ""}, {"KYTY_MOVIE_LEAN_ENTER_FLIPS", "5"},
+		                        {"KYTY_MOVIE_LEAN_STALE_MS", "250"}, {"KYTY_MOVIE_LEAN_TRACE", "2"}});
+		CHECK(tuned.mode == Mode::Draws && tuned.streams.empty() && tuned.enter_flips == 5 && tuned.stale_ms == 250 &&
+		      tuned.trace == 2);
+	}
+	// ---- decisions ----
+	{
+		auto c = LeanCfg();
+		CHECK(c.keep.Parse("e9") && c.drop.Parse("d3,e9,a1"));
+		DrawFacts ui;
+		ui.colors[0]   = {1920, 1080, 37};
+		ui.color_count = 1;
+		ui.vs          = VsUi;
+		ui.ps          = PsUi;
+		CHECK(DecideDraw(c, ui).keep && DecideDraw(c, ui).why == Why::KeepTarget);
+		ui.colors[0].format = 43; // same size, another format: not the UI pass
+		CHECK(!DecideDraw(c, ui).keep && DecideDraw(c, ui).why == Why::NoTarget);
+		ui.colors[0].format = 37;
+		ui.ps               = PsText; // on DROP: dropped even inside a kept pass
+		CHECK(!DecideDraw(c, ui).keep && DecideDraw(c, ui).why == Why::DropHash);
+		ui.vs = 0xe9; // KEEP beats DROP
+		CHECK(DecideDraw(c, ui).keep && DecideDraw(c, ui).why == Why::KeepHash);
+		DrawFacts depth; // depth-only, unknown hashes: dropped
+		CHECK(!DecideDraw(c, depth).keep);
+		depth.vs = 0xe9;
+		CHECK(DecideDraw(c, depth).keep);
+		DrawFacts mrt; // a kept target in a later slot keeps the draw
+		mrt.colors[0]   = {1440, 810, 43};
+		mrt.colors[1]   = {3840, 2160, 37};
+		mrt.color_count = 2;
+		CHECK(DecideDraw(c, mrt).keep);
+		mrt.color_count = 1;
+		CHECK(!DecideDraw(c, mrt).keep);
+		RtRule any {1920, 1080, 0};
+		CHECK(TargetMatches(any, {1920, 1080, 43}) && !TargetMatches(any, {1920, 1081, 43}));
+		// dispatches: mode 1 runs all but DROP; unknown runs; mode 2 runs KEEP (and unknown) only
+		CHECK(!DecideDispatch(c, 0xa1).keep && DecideDispatch(c, 0xa1).why == Why::DropHash);
+		CHECK(DecideDispatch(c, 0xa2).keep && DecideDispatch(c, 0xa2).why == Why::CsDefault);
+		CHECK(DecideDispatch(c, 0).keep && DecideDispatch(c, 0).why == Why::CsUnknown);
+		CHECK(DecideDispatch(c, 0xe9).keep);
+		auto w = LeanCfg("2");
+		CHECK(w.keep.Parse("c1,c2"));
+		CHECK(DecideDispatch(w, CsVideo).keep && DecideDispatch(w, CsComposite).keep);
+		CHECK(!DecideDispatch(w, CsLight).keep && DecideDispatch(w, CsLight).why == Why::CsNotKept);
+		CHECK(DecideDispatch(w, 0).keep);
+	}
+	// ---- the targets of register state ----
+	{
+		struct Rt {
+			struct {
+				uint64_t addr = 0;
+			} base;
+			struct {
+				uint32_t format = 0;
+			} info;
+			struct {
+				uint32_t width = 0, height = 0;
+			} attrib2;
+		};
+		struct Ctx {
+			std::array<Rt, 8> rts {};
+			uint32_t          mask = 0;
+			[[nodiscard]] const Rt& GetRenderTarget(uint32_t slot) const { return rts[slot]; }
+			[[nodiscard]] uint32_t  GetRenderTargetMask() const { return mask; }
+		};
+		struct Probe {
+			[[nodiscard]] static bool     Bound(const Rt& rt) { return rt.info.format != 0; }
+			[[nodiscard]] static uint32_t Format(const Rt& rt) { return rt.info.format == 9 ? 0 : rt.info.format; }
+		};
+		Ctx ctx;
+		ctx.rts[0].base.addr      = 0x4000;
+		ctx.rts[0].info.format    = 37;
+		ctx.rts[0].attrib2.width  = 1919;
+		ctx.rts[0].attrib2.height = 1079;
+		ctx.rts[1].base.addr      = 0x5000; // masked off
+		ctx.rts[1].info.format    = 43;
+		ctx.rts[2].base.addr      = 0x6000; // no format: unbound
+		ctx.rts[3].base.addr      = 0x7000; // format without a host format: kept as 0
+		ctx.rts[3].info.format    = 9;
+		ctx.rts[3].attrib2        = {63, 63};
+		ctx.mask                  = 0x0000f00fu | 0x0f00u;
+		DrawFacts f;
+		CHECK(CollectTargets(ctx, Probe {}, f) == 2);
+		CHECK(f.colors[0].w == 1920 && f.colors[0].h == 1080 && f.colors[0].format == 37);
+		CHECK(f.colors[1].w == 64 && f.colors[1].format == 0);
+		ctx.mask = 0;
+		CHECK(CollectTargets(ctx, Probe {}, f) == 0 && f.color_count == 0);
+	}
+	// ---- the gate ----
+	{
+		const auto c = LeanCfg();
+		Gate       g;
+		uint64_t   t = 0;
+		Movie      m;
+		// entry after exactly 3 qualifying flips
+		auto s1 = g.OnFlip(c, m.Word(), t += 16 * kMs);
+		auto s2 = g.OnFlip(c, m.Word(), t += 16 * kMs);
+		CHECK(s1.qualifies && !s1.lean && s2.qualifies && !s2.lean && g.GetPhase() == Phase::Arming);
+		auto s3 = g.OnFlip(c, m.Word(), t += 16 * kMs);
+		CHECK(s3.lean && s3.entered && g.GetPhase() == Phase::Lean);
+		auto s4 = g.OnFlip(c, m.Word(), t += 16 * kMs);
+		CHECK(s4.lean && !s4.entered);
+		// a 30 fps movie on 60 Hz flips: the serial moves every other flip, still fresh
+		m.advancing = false;
+		CHECK(g.OnFlip(c, m.Word(), t += 16 * kMs).lean);
+		m.advancing = true;
+		CHECK(g.OnFlip(c, m.Word(), t += 16 * kMs).lean);
+		// the movie ends (destroy clears the bit): out at once
+		m.active = false;
+		auto e   = g.OnFlip(c, m.Word(), t += 16 * kMs);
+		CHECK(!e.lean && e.exited && g.GetPhase() == Phase::Off && g.Streak() == 0);
+		CHECK(!g.OnFlip(c, m.Word(), t += 16 * kMs).exited); // one exit only
+		// frozen picture with the bit still set (last frame shown, decoder alive): out after the stale time
+		m.active = true;
+		for (int i = 0; i < 3; i++) g.OnFlip(c, m.Word(), t += 16 * kMs);
+		CHECK(g.GetPhase() == Phase::Lean);
+		m.advancing = false;
+		CHECK(g.OnFlip(c, m.Word(), t += 50 * kMs).lean);
+		auto st = g.OnFlip(c, m.Word(), t += 60 * kMs); // 110 ms without a new frame
+		CHECK(!st.lean && st.exited);
+		m.advancing = true;
+	}
+	{
+		// probes (one frame, then destroy) never enter; nor do other sizes; nor does an unarmed mode
+		const auto c = LeanCfg();
+		Gate       g;
+		uint64_t   t = 0;
+		for (int probe = 0; probe < 30; probe++) {
+			CHECK(!g.OnFlip(c, EncodeWord({true, 3840, 2160, 1}), t += 16 * kMs).lean);
+			CHECK(!g.OnFlip(c, EncodeWord({false, 0, 0, 0}), t += 16 * kMs).lean);
+		}
+		CHECK(g.GetPhase() == Phase::Off);
+		Gate     g2;
+		uint32_t serial = 0;
+		for (int i = 0; i < 20; i++) CHECK(!g2.OnFlip(c, EncodeWord({true, 2560, 1440, ++serial}), t += 16 * kMs).lean);
+		auto any = Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_STREAMS", ""}});
+		Gate g3;
+		bool entered = false;
+		for (int i = 0; i < 5; i++) entered = g3.OnFlip(any, EncodeWord({true, 2560, 1440, ++serial}), t += 16 * kMs).lean;
+		CHECK(entered); // empty stream list = any size
+		Config off;
+		Gate   g4;
+		for (int i = 0; i < 20; i++) CHECK(!g4.OnFlip(off, EncodeWord({true, 3840, 2160, ++serial}), t += 16 * kMs).lean);
+		auto five = Cfg({{"KYTY_MOVIE_LEAN", "1"}, {"KYTY_MOVIE_LEAN_KEEP_RT", "1920x1080"}, {"KYTY_MOVIE_LEAN_ENTER_FLIPS", "5"}});
+		Gate g5;
+		int  first = -1;
+		for (int i = 0; i < 8 && first < 0; i++)
+			if (g5.OnFlip(five, EncodeWord({true, 3840, 2160, ++serial}), t += 16 * kMs).lean) first = i;
+		CHECK(first == 4);
+	}
+	// ---- synthetic streams through the model front and renderer ----
+	{
+		std::vector<Op> s;
+		for (uint32_t f = 0; f < 12; f++) Frame(s, f);
+		Movie      off_movie;
+		FrontModel off; // KYTY_MOVIE_LEAN unset
+		off.Run(s, [&](uint32_t) { return off_movie.Word(); });
+		CHECK(off.dropped == 0 && off.r.draws == 12u * 87u && off.r.dispatches == 12u * 4u);
+		CHECK(off.r.begins[TgWorld] == 12 && off.r.begins[0xdee9] == 12 && off.r.begins[TgUi] == 12);
+
+		Movie      lean_movie;
+		FrontModel on;
+		on.cfg = LeanCfg();
+		std::vector<bool> lean_frames;
+		on.Run(s, [&](uint32_t) { return lean_movie.Word(); }, &lean_frames);
+		// frames 0-2 full (the gate arms on flips 0, 1, 2), frames 3-11 lean
+		CHECK(lean_frames.size() == 12 && !lean_frames[2] && lean_frames[3] && lean_frames[11]);
+		// skipped passes never begin rendering in lean frames: the world, small and depth-only passes begin only in
+		// the 3 full frames; the video and UI passes in all 12
+		CHECK(on.r.begins[TgWorld] == 3 && on.r.begins[0xdee9] == 3 && on.r.begins[TgSmall] == 3);
+		CHECK(on.r.begins[TgVideo] == 12 && on.r.begins[TgUi] == 12);
+		CHECK(on.r.draws == 3u * 87u + 9u * 6u && on.bad_drop == 0);
+		// every label, fence, write, wait and flip runs exactly as with the switch off, in the same order
+		CHECK(on.r.signalled == off.r.signalled);
+		// mode 1 without a DROP list keeps every dispatch
+		CHECK(on.r.dispatches == off.r.dispatches);
+		CHECK(on.tally.kept == 9u * 2u && on.tally.skipped == 9u * 3u);
+
+		// with world compute on DROP: cull and lighting go, video and composite run; labels unchanged
+		FrontModel dropcs;
+		dropcs.cfg = LeanCfg();
+		CHECK(dropcs.cfg.drop.Parse("a1,a2"));
+		Movie m3;
+		dropcs.Run(s, [&](uint32_t) { return m3.Word(); });
+		CHECK(dropcs.r.dispatches == 3u * 4u + 9u * 2u && dropcs.r.signalled == off.r.signalled);
+		// whitelist with the video and composite kernels
+		FrontModel white;
+		white.cfg = LeanCfg("2");
+		CHECK(white.cfg.keep.Parse("c1,c2"));
+		Movie m4;
+		white.Run(s, [&](uint32_t) { return m4.Word(); });
+		uint32_t late_world_cs = 0;
+		for (size_t i = 3u * 4u; i < white.r.cs_run.size(); i++) late_world_cs += white.r.cs_run[i] == CsCull || white.r.cs_run[i] == CsLight;
+		CHECK(white.r.dispatches == 3u * 4u + 9u * 2u && late_world_cs == 0 && white.r.signalled == off.r.signalled);
+
+		// the movie ends after frame 7: the flip ending frame 8 sees it, frame 9 runs the whole graph again, nothing
+		// else changes
+		Movie      ending;
+		FrontModel resume;
+		resume.cfg = LeanCfg();
+		std::vector<bool> lf;
+		resume.Run(s, [&](uint32_t frame) {
+			ending.active = frame < 8;
+			return ending.Word();
+		}, &lf);
+		CHECK(lf[8] && !lf[9] && !lf[11]);
+		CHECK(resume.r.begins[TgWorld] == 3u + 3u && resume.r.signalled == off.r.signalled);
+		// a 2560x1440 movie is not listed: the full graph throughout
+		Movie      small;
+		small.w = 2560;
+		small.h = 1440;
+		FrontModel other;
+		other.cfg = LeanCfg();
+		other.Run(s, [&](uint32_t) { return small.Word(); });
+		CHECK(other.dropped == 0 && other.r.begins[TgWorld] == 12);
+	}
+	// ---- seeded random streams: the invariants hold for any op mix ----
+	{
+		uint32_t rng      = 7;
+		auto     next     = [&] { return rng = rng * 1664525u + 1013904223u, rng >> 8; };
+		uint32_t failures = 0;
+		for (int run = 0; run < 2000; run++) {
+			std::vector<Op> s;
+			const uint32_t  frames = 4 + next() % 8;
+			for (uint32_t f = 0; f < frames; f++) {
+				const uint32_t ops = 5 + next() % 60;
+				for (uint32_t i = 0; i < ops; i++) {
+					switch (next() % 8) {
+						case 0: s.push_back(Dispatch(0xa0 + next() % 4)); break;
+						case 1: s.push_back(Label(static_cast<K>(2 + next() % 5), next())); break;
+						case 2: s.push_back(Depth(0xf0 + next() % 3)); break;
+						case 3: s.push_back(Draw(TgUi, 1920, 1080, 37, VsUi, 0xd0 + next() % 4)); break;
+						case 4: s.push_back(Draw(TgVideo, 3840, 2160, 37, VsVideo, PsVideo)); break;
+						default:
+							s.push_back(Draw(0x10000 + 0x1000 * (next() % 5), 64u << (next() % 4), 64, 37 + next() % 3,
+							                 0xf0 + next() % 3, 0xb0 + next() % 3));
+							break;
+					}
+				}
+				s.push_back(Label(K::Flip, f));
+			}
+			Movie a, b;
+			b.active = (next() & 1u) != 0;
+			FrontModel off, on;
+			on.cfg = LeanCfg((next() & 1u) != 0 ? "1" : "2");
+			(void)on.cfg.keep.Parse((next() & 1u) != 0 ? "a1,d2" : "");
+			(void)on.cfg.drop.Parse((next() & 1u) != 0 ? "a2,d3,f1" : "");
+			off.Run(s, [&](uint32_t) { return a.Word(); });
+			on.Run(s, [&](uint32_t) { return b.Word(); });
+			const bool ok = on.r.signalled == off.r.signalled && on.bad_drop == 0 &&
+			                on.r.draws + on.r.dispatches + on.dropped == off.r.draws + off.r.dispatches &&
+			                (b.active || on.dropped == 0);
+			failures += ok ? 0u : 1u;
+		}
+		CHECK(failures == 0);
+	}
+	// ---- the 10 s line ----
+	{
+		Counters c;
+		c.flips          = 300;
+		c.lean_flips     = 290;
+		c.enters         = 1;
+		c.draws_kept     = 1450;
+		c.draws_dropped  = 652000;
+		c.passes_skipped = 55000;
+		c.eop            = 2900;
+		c.waits          = 800;
+		char line[1024];
+		const int n = FormatLine(line, sizeof(line), "10s", {true, 3840, 2160, 9}, Phase::Lean, c);
+		CHECK(n > 0 && static_cast<size_t>(n) < sizeof(line));
+		CHECK(std::strstr(line, "MovieLean 10s: movie on 3840x2160 (lean), flips 300 lean 290 enter 1 exit 0") == line);
+		CHECK(std::strstr(line, "draws kept 1450 dropped 652000 (5.0 / 2248.3 per lean flip)") != nullptr);
+		CHECK(std::strstr(line, "passes kept 0 skipped 55000") != nullptr);
+		CHECK(std::strstr(line, "labels eop 2900") != nullptr && std::strstr(line, "waits 800 (suspended 0)") != nullptr);
+		Counters zero;
+		CHECK(FormatLine(line, sizeof(line), "10s", {}, Phase::Off, zero) > 0 &&
+		      std::strstr(line, "movie off 0x0 (off)") != nullptr);
+	}
+	std::printf("movie_lean_tests: %d checks, %d failed\n", g_checks, g_failed);
+	return g_failed == 0 ? 0 : 1;
+}

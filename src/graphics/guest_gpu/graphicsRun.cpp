@@ -50,6 +50,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
@@ -3617,6 +3618,9 @@ static void AttachDrawRegisters(Op& op, Args args, DrawPrep::Engine* engine,
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawIndexOp op;
 	op.index_addr                 = reinterpret_cast<uint64_t>(args.index_addr);
 	op.index_count                = args.index_count;
@@ -3993,6 +3997,9 @@ static CpSeq::DrawIndexOp CpuIndirectIndexDraw(uint64_t index_addr, uint32_t ind
 void CommandProcessor::DrawIndirect(uint32_t                               data_offset,
                                     [[maybe_unused]] IndirectDrawRegisters registers,
                                     uint32_t draw_initiator, bool indexed, uint32_t records) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return; // the front's instance count stays as before the packet (IndirectDrawOp not run)
+	}
 	// KYTY_DRAW_PREP_INDIRECT (drawPrep.h): the draw's programs are prepared in a window slot.
 	auto*      engine  = m_draw_prep.get();
 	const bool prepare = m_front_mode == FrontMode::Thread && engine != nullptr &&
@@ -4283,6 +4290,9 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          [[maybe_unused]] IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed,
                                          int32_t draw_index_sgpr) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawIndirectOp op;
 	if (!IndirectDrawOp(data_offset, draw_initiator, indexed, op)) {
 		return;
@@ -4506,6 +4516,10 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		(void)Submit(bundle);
 		return;
 	}
+	if (MovieLean::Active() && LeanDropDispatch(thread_group_x, thread_group_y, thread_group_z, false))
+	    [[unlikely]] {
+		return;
+	}
 	CpSeq::DispatchDirectOp op;
 	op.x    = thread_group_x;
 	op.y    = thread_group_y;
@@ -4597,6 +4611,9 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	if (MovieLean::Active() && LeanDropDispatch(0, 0, 0, true)) [[unlikely]] {
+		return;
+	}
 	// KYTY_DRAW_PREP_DISPATCH: the program of a native indirect dispatch does not depend on its
 	// (GPU-written) arguments. One with thread dimensions reads them on the CPU and runs as a direct
 	// dispatch, unprepared.
@@ -4663,6 +4680,9 @@ void CommandProcessor::ReportLodStats(uint64_t destination, uint32_t size, uint3
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawAutoOp op;
 	op.vertex_count               = args.vertex_count;
 	op.instance_count             = args.instance_count;
@@ -5972,17 +5992,56 @@ static CpSeq::FlipOp FlipPayload(const CommandProcessor::FlipInfo& flip, CpSeq::
 }
 
 void CommandProcessor::Flip() {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::Plain, nullptr, 0, 0, 0));
 }
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::Label, dst_gpu_addr, value, 0, 0));
 }
 
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::LabelInterrupt, dst_gpu_addr, value,
 	                         eop_event_type, cache_action));
+}
+
+// KYTY_MOVIE_LEAN (renderer/movieLean.h). The decision is made where a draw or dispatch packet would become an op,
+// before anything else of it runs: no draw-prep slot, no op, no program, no target lookup, no rendering begun. The
+// prefetch and reference fronts parse the same packets again and make the same decision (uncounted); when the lean
+// state changes between them, the adoption check retires the speculative slots as for any other mismatch.
+void CommandProcessor::LeanFlip() {
+	if (m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference) {
+		MovieLean::OnFrontFlip();
+	}
+}
+
+bool CommandProcessor::LeanDropDraw() {
+	const bool real = m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference;
+	if (!MovieLean::DropDraw(m_ctx, m_sh_ctx, IsAsyncComputeQueue(), real)) {
+		return false;
+	}
+	if (m_fence_overlap) {
+		// KYTY_DRAW_PREP_FENCE_OVERLAP (direct front): the handler consumes the deferred fence; with no op of its
+		// own it commits the window as the fence would have.
+		m_fence_overlap = false;
+		m_draw_prep->Drain();
+	}
+	return true;
+}
+
+bool CommandProcessor::LeanDropDispatch(uint32_t x, uint32_t y, uint32_t z, bool indirect) {
+	const bool real = m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference;
+	if (!MovieLean::DropDispatch(m_sh_ctx, x, y, z, indirect, IsAsyncComputeQueue(), real)) {
+		return false;
+	}
+	if (m_fence_overlap) {
+		m_fence_overlap = false;
+		m_draw_prep->Drain();
+	}
+	return true;
 }
 
 // KYTY_LABEL_MODE=completion/split: a flip's end-of-pipe label is written at completion like any
@@ -6330,6 +6389,29 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
 	}
 }
 
+// KYTY_MOVIE_LEAN: the class an executed op is counted in while lean (the 10 s line's "while lean" part).
+static MovieLean::ResolverOp LeanOpClass(CpSeq::OpKind kind) {
+	using CpSeq::OpKind;
+	using MovieLean::ResolverOp;
+	switch (kind) {
+		case OpKind::DrawIndex:
+		case OpKind::DrawAuto:
+		case OpKind::DrawIndirect:
+		case OpKind::DrawIndirectMulti: return ResolverOp::Draw;
+		case OpKind::DispatchDirect:
+		case OpKind::DispatchIndirect: return ResolverOp::Dispatch;
+		case OpKind::EndOfPipe: return ResolverOp::EndOfPipe;
+		case OpKind::ReleaseMem: return ResolverOp::ReleaseMem;
+		case OpKind::EventWrite: return ResolverOp::EventWrite;
+		case OpKind::WriteData: return ResolverOp::WriteData;
+		case OpKind::DmaData: return ResolverOp::Dma;
+		case OpKind::WaitRegMem:
+		case OpKind::WaitFlipDone: return ResolverOp::Wait;
+		case OpKind::Flip: return ResolverOp::Flip;
+		default: return ResolverOp::Other;
+	}
+}
+
 CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payload,
                                           const void* data) {
 	using CpSeq::OpKind;
@@ -6382,6 +6464,10 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 		m_renderer.GetBufferCache().NewStreamEpoch();
 	}
 	CommitStats::StepMark(CommitStats::Step::GapOpHead);
+	const bool lean = MovieLean::Active();
+	if (lean) [[unlikely]] {
+		MovieLean::NoteResolverOp(LeanOpClass(kind));
+	}
 	switch (kind) {
 		case OpKind::DrawIndex: ExecDrawIndex(*static_cast<const CpSeq::DrawIndexOp*>(payload)); break;
 		case OpKind::DrawAuto: ExecDrawAuto(*static_cast<const CpSeq::DrawAutoOp*>(payload)); break;
@@ -6418,8 +6504,13 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 		case OpKind::LodStats: ExecLodStats(*static_cast<const CpSeq::LodStatsOp*>(payload)); break;
 		case OpKind::Pssr: ExecPssr(*static_cast<const CpSeq::PssrOp*>(payload)); break;
 		case OpKind::Flip: ExecFlip(*static_cast<const CpSeq::FlipOp*>(payload)); break;
-		case OpKind::WaitRegMem:
-			return ExecWaitRegMem(*static_cast<const CpSeq::WaitRegMemOp*>(payload));
+		case OpKind::WaitRegMem: {
+			const auto result = ExecWaitRegMem(*static_cast<const CpSeq::WaitRegMemOp*>(payload));
+			if (lean && result.suspended) [[unlikely]] {
+				MovieLean::NoteResolverOp(MovieLean::ResolverOp::WaitSuspended);
+			}
+			return result;
+		}
 		case OpKind::WaitFlipDone:
 			return ExecWaitFlipDone(*static_cast<const CpSeq::WaitFlipDoneOp*>(payload));
 		case OpKind::DumpConstRam:
