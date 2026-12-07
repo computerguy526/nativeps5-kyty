@@ -1070,6 +1070,16 @@ struct CodegenOptions {
 	// failed). Off: the walk collects it in place, as before (other titles' binding layouts stay as
 	// they were).
 	bool sampler_reads_deferred = false;
+	// KYTY_SAMPLER_PHI=1 (default off): an ordinary S# whose dwords are Phis the host cannot
+	// evaluate (no single value: ResolveInvariantPhi) resolves to the one value that reaches the
+	// sample (ResourceTracking ResolveSamplerPhi). An incoming edge is dropped only when a
+	// conditional branch every path from it to the sample takes is proven to go the other way
+	// with the Phis on that edge (structurization gives a register an early "all lanes killed"
+	// exit skips Phi [0, bypass], [S#, body]; the bypass leaves no lane active, so the sample's
+	// block is never entered from it); the remaining values must be equivalent (re-loads of the
+	// same S#). Otherwise the program stays skipped ("computes a descriptor at runtime that has no
+	// BDA path"), as without the switch: only programs skipped for such a sampler change.
+	bool sampler_phi = false;
 	// KYTY_PS_FLUSH / KYTY_CS_FLUSH / KYTY_VS_FLUSH=off (default exact; strxno/KytyPS5-GT7
 	// 220abc01c, 39a4bc75b): on a device without DenormFlushToZero for f32 (the RTX 3090 and 4090
 	// drivers), skip the shader-side denormal flushes in pixel, compute or geometry (vertex, local,

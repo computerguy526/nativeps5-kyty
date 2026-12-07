@@ -3368,6 +3368,247 @@ void TestGuardedSamplerPhi() {
               "not a valid runtime value", "sampler guard discarded a reachable alternative");
 }
 
+// KYTY_SAMPLER_PHI (CodegenOptions::sampler_phi): an S# whose dwords are Phis the host cannot
+// evaluate. Synthetic programs shaped like a structurized early "all lanes killed" exit (the S#
+// register is a Phi [S#, body], [0, exit]; the exit's EXEC is 0, and the sample's block is entered
+// only when AnyLane of the EXEC bit holds), its mutants, re-loads and loops.
+void TestSamplerPhiResolve() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  namespace SR = Libs::Graphics::ShaderRecompiler;
+  enum class Shape {
+    Filler,           // A1: resolves to the body's S#
+    FillerReloads,    // A + B: the body loads the same S# in both arms of an if
+    Reloads,          // B1 alone: equal values on both edges (resolved without the switch too)
+    GuestZero,        // A2: the exit edge's EXEC is unknown, so its zero may reach the sample
+    WrongSide,        // mutant: the guard enters the sample when no lane is active
+    LiveExitLanes,    // mutant: the exit edge keeps lane 0 active (EXEC 1)
+    DifferentReloads, // B2 under the filler: the arms load different S#s
+    SecondEntry,      // mutant: the sample block is also entered from the tail
+    LoopBounded,      // loop: header Phi [0, entry], [S#, latch]; counter 0 < 8 cannot exit first
+    LoopUnbounded,    // loop: unknown exit condition, the entry zero may reach the sample
+  };
+  struct Built {
+    std::unique_ptr<Fixture> fixture;
+    ResourcePlan plan;
+  };
+  const auto build = [](Shape shape, bool enabled) {
+    const auto saved = SR::GetCodegenOptions();
+    auto options = saved;
+    options.sampler_phi = enabled;
+    SR::SetCodegenOptions(options);
+    struct Restore {
+      SR::CodegenOptions saved;
+      ~Restore() { SR::SetCodegenOptions(saved); }
+    } restore{saved};
+    auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
+    auto &f = *fixture;
+    const auto phi = [](Block *block, Type type) -> Inst & {
+      return block->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(type));
+    };
+    const auto branch = [&](uint32_t block, Value condition, uint32_t yes, uint32_t no) {
+      f.program.block_info[block].condition = condition;
+      f.program.block_info[block].terminator = {
+          .kind = CFG::TerminatorKind::ConditionalBranch, .true_block = yes, .false_block = no};
+    };
+    const auto jump = [&](uint32_t block, uint32_t to) {
+      f.program.block_info[block].terminator = {.kind = CFG::TerminatorKind::Branch,
+                                                .true_block = to};
+    };
+    std::array<Value, 4> words;
+    Block *sample = nullptr;
+    if (shape == Shape::LoopBounded || shape == Shape::LoopUnbounded) {
+      auto *entry = f.block;
+      auto *header = f.AddBlock();
+      auto *body = f.AddBlock();
+      auto *latch = f.AddBlock();
+      sample = f.AddBlock();
+      entry->AddBranch(header);
+      header->AddBranch(body);
+      header->AddBranch(sample);
+      body->AddBranch(latch);
+      latch->AddBranch(header);
+      jump(0, 1);
+      jump(2, 3);
+      jump(3, 1);
+      f.program.block_info[4].terminator = {.kind = CFG::TerminatorKind::Return};
+      auto &counter = phi(header, Type::U32);
+      std::array<Inst *, 4> loop_words{};
+      for (auto &word : loop_words) word = &phi(header, Type::U32);
+      f.block = header;
+      branch(1,
+             shape == Shape::LoopBounded
+                 ? f.Emit(ValueOpcode::ULessThan32, {Value(&counter), Value(8u)})
+                 : f.Emit(ValueOpcode::INotEqual32, {f.UserData(24), Value(0u)}),
+             2, 4);
+      f.block = body;
+      const auto next = f.Emit(ValueOpcode::IAdd32, {Value(&counter), Value(1u)});
+      counter.AddPhiOperand(entry, Value(0u));
+      counter.AddPhiOperand(latch, next);
+      for (uint32_t word = 0; word < 4u; ++word) {
+        loop_words[word]->AddPhiOperand(entry, Value(0u));
+        loop_words[word]->AddPhiOperand(latch, f.UserData(word));
+        words[word] = Value(loop_words[word]);
+      }
+    } else {
+      // 0 entry, 1 body, 2 exit (bypass), 3 merge, 4 guard, 5 sample, 6 tail; re-load shapes add
+      // 7 left, 8 right, 9 join between the body and the merge.
+      auto *entry = f.block;
+      auto *body = f.AddBlock();
+      auto *bypass = f.AddBlock();
+      auto *merge = f.AddBlock();
+      auto *guard = f.AddBlock();
+      sample = f.AddBlock();
+      auto *tail = f.AddBlock();
+      const bool reloads = shape == Shape::FillerReloads || shape == Shape::DifferentReloads;
+      Block *left = nullptr, *right = nullptr, *join = nullptr;
+      entry->AddBranch(body);
+      entry->AddBranch(bypass);
+      if (reloads) {
+        left = f.AddBlock();
+        right = f.AddBlock();
+        join = f.AddBlock();
+        body->AddBranch(left);
+        body->AddBranch(right);
+        left->AddBranch(join);
+        right->AddBranch(join);
+        join->AddBranch(merge);
+      } else {
+        body->AddBranch(merge);
+      }
+      bypass->AddBranch(merge);
+      merge->AddBranch(guard);
+      guard->AddBranch(sample);
+      guard->AddBranch(tail);
+      sample->AddBranch(tail);
+      if (shape == Shape::SecondEntry) tail->AddBranch(sample);
+      branch(0, f.Emit(ValueOpcode::INotEqual32, {f.UserData(20), Value(0u)}), 1, 2);
+      const auto exit_exec = shape == Shape::GuestZero ? f.UserData(22)
+                             : shape == Shape::LiveExitLanes ? Value(1u)
+                                                             : Value(0u);
+      std::array<Value, 4> exit_words;
+      for (uint32_t word = 0; word < 4u; ++word) {
+        // Reloads: the same S# on the exit edge too (an equal, not a filler, value).
+        exit_words[word] = shape == Shape::Reloads ? f.UserData(word) : Value(0u);
+      }
+      f.block = body;
+      const auto mask = f.UserData(21);
+      std::array<Value, 4> body_words;
+      if (reloads) {
+        branch(1, f.Emit(ValueOpcode::INotEqual32, {f.UserData(23), Value(0u)}), 7, 8);
+        jump(7, 9);
+        jump(8, 9);
+        jump(9, 3);
+        for (uint32_t word = 0; word < 4u; ++word) {
+          f.block = left;
+          const auto first = f.UserData(word);
+          f.block = right;
+          const auto second =
+              f.UserData(shape == Shape::DifferentReloads ? word + 4u : word);
+          auto &joined = phi(join, Type::U32);
+          joined.AddPhiOperand(left, first);
+          joined.AddPhiOperand(right, second);
+          body_words[word] = Value(&joined);
+        }
+      } else {
+        jump(1, 3);
+        for (uint32_t word = 0; word < 4u; ++word) body_words[word] = f.UserData(word);
+      }
+      jump(2, 3);
+      jump(3, 4);
+      auto *incoming = reloads ? join : body;
+      auto &exec = phi(merge, Type::U32);
+      exec.AddPhiOperand(incoming, mask);
+      exec.AddPhiOperand(bypass, exit_exec);
+      for (uint32_t word = 0; word < 4u; ++word) {
+        auto &merged = phi(merge, Type::U32);
+        merged.AddPhiOperand(incoming, body_words[word]);
+        merged.AddPhiOperand(bypass, exit_words[word]);
+        words[word] = Value(&merged);
+      }
+      // The exit's EXEC word: (exec >> (lane & 31)) & 1 for the lane's half, as translated.
+      f.block = guard;
+      const auto lane = f.Emit(ValueOpcode::LaneId);
+      const auto half = f.Emit(ValueOpcode::SelectU32,
+                               {f.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)}),
+                                Value(&exec), Value(&exec)});
+      const auto bit = f.Emit(
+          ValueOpcode::INotEqual32,
+          {f.Emit(ValueOpcode::BitwiseAnd32,
+                  {f.Emit(ValueOpcode::ShiftRightLogical32,
+                          {half, f.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)})}),
+                   Value(1u)}),
+           Value(0u)});
+      const auto none =
+          f.Emit(ValueOpcode::LogicalNot, {f.Emit(ValueOpcode::AnyLane, {bit})});
+      if (shape == Shape::WrongSide) {
+        branch(4, none, 5, 6);
+      } else {
+        branch(4, none, 6, 5);
+      }
+      jump(5, 6);
+      f.program.block_info[6].terminator =
+          shape == Shape::SecondEntry
+              ? CFG::Terminator{.kind = CFG::TerminatorKind::Branch, .true_block = 5u}
+              : CFG::Terminator{.kind = CFG::TerminatorKind::Return};
+    }
+    f.block = sample;
+    std::array<Value, 8> image_words;
+    for (uint32_t word = 0; word < 8u; ++word) image_words[word] = f.UserData(8u + word);
+    const auto image = f.Image(image_words);
+    const auto sampler = f.Sampler(words);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Image;
+    memory.image_dimension = Decoder::ImageDimension::Dim2D;
+    f.Emit(ValueOpcode::ImageSampleRaw, {image, sampler, f.ImageAddress()},
+           f.AddMemory(memory, 0x33c));
+    f.PlanAndTrack();
+    Check(words[0].ResolveInstruction()->GetOpcode() == ValueOpcode::Phi,
+          "sampler Phi resolution rewrote the GPU Phi");
+    Built built{std::move(fixture), {}};
+    built.plan = ExtractResourcePlan(built.fixture->program);
+    return built;
+  };
+  std::array<uint32_t, 32> user_data{};
+  for (uint32_t index = 0; index < user_data.size(); ++index) {
+    user_data[index] = 0x5a000000u + index * 0x11u;
+  }
+  const auto resolves = [&](Shape shape, bool enabled, const char *message) {
+    const auto built = build(shape, enabled);
+    const auto &program = built.fixture->program;
+    Check(program.resource_tracking_complete && program.info.samplers.size() == 1u &&
+              program.info.images.size() == 1u,
+          message);
+    DescriptorValue selected;
+    Check(SrtWalker(built.plan, {.user_data = user_data})
+                  .EvaluateDescriptor(built.plan.info.samplers[0].source, selected) &&
+              selected.dword_count == 4u &&
+              std::equal(user_data.begin(), user_data.begin() + 4, selected.dwords.begin()),
+          message);
+  };
+  const auto refuses = [&](Shape shape, bool enabled, const char *message) {
+    CheckFatal([&] { build(shape, enabled); }, "GetSamplerResource dword 0 is not a valid runtime value",
+               message);
+  };
+  resolves(Shape::Filler, true, "KYTY_SAMPLER_PHI did not resolve the early-exit filler S#");
+  resolves(Shape::FillerReloads, true,
+           "KYTY_SAMPLER_PHI did not resolve equal re-loads under the early-exit filler");
+  resolves(Shape::Reloads, true, "KYTY_SAMPLER_PHI changed an S# the host already evaluates");
+  resolves(Shape::Reloads, false, "equal re-loads no longer resolve without KYTY_SAMPLER_PHI");
+  resolves(Shape::LoopBounded, true,
+           "KYTY_SAMPLER_PHI did not prove the loop's first header visit cannot exit");
+  refuses(Shape::GuestZero, true, "KYTY_SAMPLER_PHI dropped a zero that can reach the sample");
+  refuses(Shape::WrongSide, true, "KYTY_SAMPLER_PHI dropped the edge the guard lets through");
+  refuses(Shape::LiveExitLanes, true, "KYTY_SAMPLER_PHI dropped an exit edge with live lanes");
+  refuses(Shape::DifferentReloads, true, "KYTY_SAMPLER_PHI chose one of two different S#s");
+  refuses(Shape::SecondEntry, true,
+          "KYTY_SAMPLER_PHI dropped an edge when the sample has another entry");
+  refuses(Shape::LoopUnbounded, true,
+          "KYTY_SAMPLER_PHI dropped a loop entry value that can exit at once");
+  for (const auto shape : {Shape::Filler, Shape::FillerReloads, Shape::LoopBounded}) {
+    refuses(shape, false, "a sampler Phi resolved without KYTY_SAMPLER_PHI");
+  }
+}
+
 void TestLoopCycleEnteredThroughRuntimeValue() {
   Fixture fixture;
   auto *entry = fixture.block;
@@ -4651,6 +4892,7 @@ int main() {
     Run("phi validation", TestPhiValidation);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
     Run("guarded sampler phi", TestGuardedSamplerPhi);
+    Run("sampler phi resolve (KYTY_SAMPLER_PHI)", TestSamplerPhiResolve);
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
     Run("loop-variant record reads", TestLoopVariantRecordReads);
