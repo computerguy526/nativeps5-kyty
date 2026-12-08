@@ -5639,6 +5639,14 @@ bool WriteRangeGatherOn() {
 // reads the bytes as the dispatch will (BufferCache::TryReadGpuView).
 static Live::Switch g_gather_gpu_reads("KYTY_WRITE_RANGE_GATHER_GPU_READS", GatherGpuReads::ParseLive);
 
+// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_EXACT_TAIL=1 (live, default 0; writeRangeGather.h LoadBinding::visible): a Load
+// binding at a dword-aligned guest address shows exactly AlignDown(size, 4) bytes to the shader (BindBuffer below: the
+// cache buffers start on caching pages, stream copies at the uniform offset alignment, the range is AlignDown(size +
+// adjustment, 4) with a dword-aligned adjustment), so its last whole dword is known instead of refused by the 3-byte
+// slack. Rayman CS 767501249fd1c77a: its source holds exactly count 36-byte records; the last record's index dword ends
+// at the binding end and failed every evaluation ("address", loads unknown: other 1).
+static Live::Switch g_gather_exact_tail("KYTY_WRITE_RANGE_GATHER_EXACT_TAIL", GatherGpuReads::ParseLive);
+
 static bool GatherShaderAllowed(uint64_t hash) {
 	static const std::vector<uint64_t> list =
 	    WriteRangeGather::ParseShaderList(std::getenv("KYTY_WRITE_RANGE_GATHER_SHADERS"));
@@ -5658,7 +5666,7 @@ static uint64_t GatherNowNs() {
 // loads of bindings that do not overlap a binding the dispatch writes. False: the whole binding.
 static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const PreparedBindings& prepared,
                                uint32_t index, uint32_t packed_stride, WriteRangeScratch& scratch,
-                               BufferCache* buffer_cache) {
+                               BufferCache* buffer_cache, uint64_t exact_tail_cap) {
 	const auto& program  = *runtime.program;
 	const auto& snapshot = *runtime.resources;
 	if (program.stage != ShaderType::Compute ||
@@ -5749,6 +5757,11 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 		auto&       load = bindings[j];
 		load.size          = from.size;
 		load.packed_stride = res.packed_stride;
+		// (At most 16 KiB: never cut by a uniform view's range, KYTY_UNIFORM_BUFFERS / KYTY_SRT_UNIFORM.)
+		load.visible = exact_tail_cap != 0 && (from.address & 3u) == 0 && from.size <= 16384u &&
+		                       from.size + 256u <= exact_tail_cap
+		                   ? Common::AlignDown(from.size, uint64_t {4})
+		                   : 0;
 		bases[j]           = from.address;
 		if (res.written || from.address == 0 || from.size == 0 || from.size > 0x7ffffffcu ||
 		    j >= snapshot.buffers.size() ||
@@ -5814,6 +5827,19 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 	return finish(true, 0);
 }
 
+// KYTY_WRITE_RANGE_GATHER_EXACT_TAIL: the storage range cap when the binding offsets are dword-aligned (0: off / not).
+static uint64_t GatherExactTailCap(RenderContext& context) {
+	if (!g_gather_exact_tail.On()) {
+		return 0;
+	}
+	const auto& graphics = context.GetGraphics();
+	const auto  uniform  = graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment;
+	if (graphics.StorageMinAlignment() % 4u != 0 || uniform % 4u != 0 || uniform == 0) {
+		return 0;
+	}
+	return StorageRangeCap(graphics);
+}
+
 // Guest ranges the shader can write through writable buffer `index`, or nullptr when the whole
 // binding must be treated as written (no proof, proof covers everything, or disabled).
 static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&            context,
@@ -5877,7 +5903,8 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&       
 		result = proven ? "narrowed" : "unbounded";
 		// KYTY_WRITE_RANGE_GATHER: a scatter through loaded indices, evaluated per invocation.
 		if (!proven && WriteRangeGatherOn() &&
-		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch, &context.GetBufferCache())) {
+		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch, &context.GetBufferCache(),
+		                       GatherExactTailCap(context))) {
 			proven = true;
 			result = "gathered";
 		}

@@ -112,6 +112,11 @@ struct LoadBinding {
 	uint64_t size          = 0;
 	uint32_t packed_stride = 0;
 	bool     readable      = false;
+	// nps5 ryhitch2 (KYTY_WRITE_RANGE_GATHER_EXACT_TAIL): the bytes of the binding the shader sees when the renderer knows
+	// them (0: unknown, the 3-byte slack below). A storage binding is bound in whole dwords from a dword-aligned host
+	// offset (descriptors.cpp BindBuffer: range = AlignDown(size + adjustment, 4)), so a binding whose host offset is
+	// dword-aligned shows exactly AlignDown(size, 4) bytes.
+	uint64_t visible = 0;
 };
 
 struct Inputs {
@@ -582,9 +587,10 @@ private:
 			m_stats.load_other++;
 			return false;
 		}
-		// Inside the binding by every rounding the renderer may bind (down to 3 bytes less).
-		if ((start & 3u) != 0u || start + bytes > uint64_t {UINT32_MAX} - 512u ||
-		    start + bytes + 3u > load.size) {
+		// Inside the binding by every rounding the renderer may bind (down to 3 bytes less), or inside the bytes it is
+		// known to show (visible).
+		const uint64_t limit = load.visible != 0 ? std::min(load.visible, load.size) : (load.size >= 3u ? load.size - 3u : 0u);
+		if ((start & 3u) != 0u || start + bytes > uint64_t {UINT32_MAX} - 512u || start + bytes > limit) {
 			m_stats.load_other++;
 			return false;
 		}

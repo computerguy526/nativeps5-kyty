@@ -302,6 +302,51 @@ void TestUnreadableSource() {
 	}
 }
 
+// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_EXACT_TAIL: a known visible size admits the last whole dword.
+void TestExactTail() {
+	const auto program = Scatter();
+	Source source(10);
+	for (uint32_t r = 0; r < 10; r++) source.SetIndex(r, r);
+	{
+		Run run(source, 10, 1);
+		run.bindings[0].size = 9 * kSrcStride + 36; // record 9's index ends at the size
+		Evaluator evaluator;
+		SpanList  spans;
+		Failure   why = Failure::None;
+		Check(!evaluator.Spans(program, 1, kDstSize, kDstStride, run.inputs, spans, why) && why == Failure::Address &&
+		          evaluator.GetStats().load_other >= 1,
+		      "exact tail off: the dword at the binding end is unknown (counted as other)");
+		run.bindings[0].visible = run.bindings[0].size; // a multiple of 4 seen whole
+		Evaluator e2;
+		SpanList  s2;
+		Check(e2.Spans(program, 1, kDstSize, kDstStride, run.inputs, s2, why) && Bytes(s2) == 10u * 32u,
+		      "exact tail: the last record's index is known, all 10 records");
+		run.bindings[0].visible = run.bindings[0].size - 4; // a visible size one dword short
+		Evaluator e3;
+		SpanList  s3;
+		Check(!e3.Spans(program, 1, kDstSize, kDstStride, run.inputs, s3, why),
+		      "exact tail: a dword past the visible size stays unknown");
+		run.bindings[0].visible = run.bindings[0].size + 64; // larger than the binding: clamped to the size
+		Evaluator e4;
+		SpanList  s4;
+		Check(e4.Spans(program, 1, kDstSize, kDstStride, run.inputs, s4, why) && Bytes(s4) == 10u * 32u,
+		      "exact tail: visible is clamped to the binding size");
+	}
+	{
+		// 3 records but the binding ends 2 bytes into record 2's index dword: unknown with any visible size <= size.
+		Source src3(3);
+		for (uint32_t r = 0; r < 3; r++) src3.SetIndex(r, r);
+		Run run(src3, 3, 1);
+		run.bindings[0].size    = 2 * kSrcStride + 34;
+		run.bindings[0].visible = (run.bindings[0].size / 4) * 4; // AlignDown(size, 4) = 2*48+32: the dword is outside
+		Evaluator evaluator;
+		SpanList  spans;
+		Failure   why = Failure::None;
+		Check(!evaluator.Spans(program, 1, kDstSize, kDstStride, run.inputs, spans, why),
+		      "exact tail: a partly bound dword is unknown");
+	}
+}
+
 void TestShaderList() {
 	Check(ParseShaderList(nullptr).empty() && ParseShaderList("").empty() && ParseShaderList("zz").empty(),
 	      "shader list: unset / empty / malformed = every program");
@@ -667,6 +712,7 @@ int main() {
 	TestNormalize();
 	TestSwitch();
 	TestShaderList();
+	TestExactTail();
 	TestRebindModel();
 	std::printf("write_range_gather_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
