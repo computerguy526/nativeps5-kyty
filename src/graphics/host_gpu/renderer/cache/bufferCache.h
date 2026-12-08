@@ -637,6 +637,10 @@ public:
 	[[nodiscard]] uint64_t      UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t& first_miss);
 	// Whether any 16 KiB guest page under the parts' GPU-dirty bytes has a backing now.
 	[[nodiscard]] bool UnmapDirtyBacked(const std::vector<UnmapPart>& parts) const;
+	// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_GPU_READS (pipeline/gatherGpuReads.h), GPU thread: [vaddr, vaddr + size) as a
+	// dispatch recorded now reads it (backing for pages the GPU does not own, the device buffer for GPU-owned pages whose
+	// writers completed). false: not decidable (nothing written to data is meaningful).
+	[[nodiscard]] bool TryReadGpuView(uint64_t vaddr, void* data, uint64_t size);
 	// The newest recorded GPU buffer write over `vaddr` (KYTY_CP_FAULT_WRITERS=1): false when none.
 	[[nodiscard]] bool NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const;
 	// GPU thread (KYTY_DIRECT_READ_WAIT): waits until no queued backing publication covers the

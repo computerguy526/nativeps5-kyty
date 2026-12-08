@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/faultClass.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
+#include "graphics/host_gpu/renderer/pipeline/gatherGpuReads.h"
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
 #include "graphics/host_gpu/renderer/cache/inplaceStats.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
@@ -4009,6 +4010,69 @@ uint64_t BufferCache::UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t&
 		                            });
 	}
 	return differing;
+}
+
+bool BufferCache::TryReadGpuView(uint64_t vaddr, void* data, uint64_t size) {
+	using GatherGpuReads::Source;
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	GatherGpuReads::Range r;
+	r.unbounded_pending = m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	// KYTY_FALSE_SHARING_WRITES' early-released bytes: an upload skips them until their publication lands.
+	r.pending   = HasPendingBackingPublication(vaddr, size) || OverlapsPendingSideReadback(vaddr, vaddr + size) ||
+	            (!m_early_released.empty() && OverlapsUnpublished(vaddr, size));
+	r.gpu_image = m_texture_cache.IsRegionGpuModified(vaddr, size);
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	r.one_buffer      = owner != nullptr && *owner && !IsBufferInvalid(*owner) && m_slot_buffers[*owner].IsInBounds(vaddr, size);
+	if (!r.one_buffer || r.pending || r.gpu_image) {
+		return false;
+	}
+	auto&      buffer = m_slot_buffers[*owner];
+	auto*      out    = static_cast<uint8_t*>(data);
+	const auto end    = vaddr + size;
+	for (uint64_t page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < end; page += TRACKER_PAGE_SIZE) {
+		GatherGpuReads::Page        p;
+		MemoryTracker::DirtyState   state;
+		p.known = m_memory_tracker.QueryDirtyRelaxed(page, TRACKER_PAGE_SIZE, state);
+		p.cpu_dirty = state.cpu;
+		p.gpu_owned = state.gpu;
+		if (p.known && p.gpu_owned) {
+			uint64_t newest = m_write_tick_floor;
+			m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start_in, uint64_t end_in) {
+				p.has_exact = true;
+				newest      = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
+			});
+			p.newest = newest;
+			if (p.has_exact) {
+				(void)m_scheduler.IsFree(newest); // refreshes the known GPU tick when needed
+			}
+		}
+		const auto src = GatherGpuReads::PageSource(r, p, m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		if (src == Source::Refuse) {
+			return false;
+		}
+		const auto from  = std::max(page, vaddr);
+		const auto to    = std::min(page + TRACKER_PAGE_SIZE, end);
+		auto*      piece = out + (from - vaddr);
+		if (src == Source::Backing) {
+			if (!Libs::LibKernel::Memory::TryReadBacking(from, piece, to - from)) {
+				return false;
+			}
+			continue;
+		}
+		bool copied = false;
+		if (!buffer.ReadHostRanges({{buffer.Offset(from), to - from}},
+		                           [&](uint64_t, const uint8_t* bytes, uint64_t n) {
+			                           std::memcpy(piece, bytes, std::min<uint64_t>(n, to - from));
+			                           copied = true;
+		                           }) ||
+		    !copied) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool BufferCache::NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const {

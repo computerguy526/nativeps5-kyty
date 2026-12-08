@@ -51,6 +51,7 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorEncode.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/gatherGpuReads.h"
 #include "graphics/host_gpu/renderer/pipeline/writeRangeGather.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -5569,7 +5570,7 @@ enum Reason : uint32_t {
 struct ShaderRow {
 	uint64_t tries = 0, gathered = 0, filtered = 0, written = 0, bound = 0, eval_ns = 0;
 	std::array<uint64_t, ReasonCount> whole {};
-	uint64_t load_closed = 0, load_refused = 0, load_other = 0;
+	uint64_t load_closed = 0, load_refused = 0, load_other = 0, gpu_view = 0;
 	uint64_t refused_dirty = 0, refused_pub = 0, refused_image = 0, refused_other = 0;
 	uint32_t detailed = 0;
 };
@@ -5607,13 +5608,13 @@ inline void Print(Window& w, const WriteRangeGather::Stats& stats, uint64_t now)
 		            " (written 0x%" PRIx64 " of 0x%" PRIx64 ") whole: thread %" PRIu64 " writes %" PRIu64 " fill %" PRIu64
 		            " groups %" PRIu64 " combos %" PRIu64 " address %" PRIu64 " stride %" PRIu64 " | loads unknown: closed %" PRIu64
 		            " refused %" PRIu64 " (dirty %" PRIu64 " pub %" PRIu64 " image %" PRIu64 " other %" PRIu64 ") other %" PRIu64
-		            " | eval %.2f ms\n",
+		            " | GPU-view reads %" PRIu64 " | eval %.2f ms\n",
 		            rows[i].first, r.tries, r.gathered, r.filtered, r.written, r.bound, r.whole[Thread], r.whole[Writes],
 		            r.whole[Fill], r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Groups)],
 		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Combos)],
 		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Address)],
 		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], r.load_closed, r.load_refused,
-		            r.refused_dirty, r.refused_pub, r.refused_image, r.refused_other, r.load_other,
+		            r.refused_dirty, r.refused_pub, r.refused_image, r.refused_other, r.load_other, r.gpu_view,
 		            static_cast<double>(r.eval_ns) / 1e6);
 	}
 	std::fflush(stdout);
@@ -5634,6 +5635,10 @@ bool WriteRangeGatherOn() {
 	return g_write_range_gather.On();
 }
 
+// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_GPU_READS=1 (live, default 0; gatherGpuReads.h): a Load the clean gate refuses
+// reads the bytes as the dispatch will (BufferCache::TryReadGpuView).
+static Live::Switch g_gather_gpu_reads("KYTY_WRITE_RANGE_GATHER_GPU_READS", GatherGpuReads::ParseLive);
+
 static bool GatherShaderAllowed(uint64_t hash) {
 	static const std::vector<uint64_t> list =
 	    WriteRangeGather::ParseShaderList(std::getenv("KYTY_WRITE_RANGE_GATHER_SHADERS"));
@@ -5652,7 +5657,8 @@ static uint64_t GatherNowNs() {
 // are the exact clean reads), for programs without device-address or image writes, and only for
 // loads of bindings that do not overlap a binding the dispatch writes. False: the whole binding.
 static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const PreparedBindings& prepared,
-                               uint32_t index, uint32_t packed_stride, WriteRangeScratch& scratch) {
+                               uint32_t index, uint32_t packed_stride, WriteRangeScratch& scratch,
+                               BufferCache* buffer_cache) {
 	const auto& program  = *runtime.program;
 	const auto& snapshot = *runtime.resources;
 	if (program.stage != ShaderType::Compute ||
@@ -5773,11 +5779,16 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 		inputs.has_groups = true;
 	}
 	inputs.bindings = bindings;
-	inputs.read     = [&row](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
+	const bool gpu_reads = buffer_cache != nullptr && g_gather_gpu_reads.On();
+	inputs.read          = [&row, gpu_reads, buffer_cache](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
 		if (binding >= bases.size()) {
 			return false;
 		}
 		if (LibKernel::Memory::TryReadGpuCleanBacking(bases[binding] + offset, data, size)) {
+			return true;
+		}
+		if (gpu_reads && buffer_cache->TryReadGpuView(bases[binding] + offset, data, size)) {
+			row.gpu_view++;
 			return true;
 		}
 		// nps5 ryhitch2 (diagnostic): why the page is not clean for a backing read.
@@ -5866,7 +5877,7 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&       
 		result = proven ? "narrowed" : "unbounded";
 		// KYTY_WRITE_RANGE_GATHER: a scatter through loaded indices, evaluated per invocation.
 		if (!proven && WriteRangeGatherOn() &&
-		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch)) {
+		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch, &context.GetBufferCache())) {
 			proven = true;
 			result = "gathered";
 		}
