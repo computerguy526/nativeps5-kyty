@@ -183,6 +183,29 @@ public:
 	// formats when the submission completed; the line names `label` (op order, shader, image).
 	// False when the image is not cached or its format cannot hold NaN.
 	bool DebugNanScan(uint64_t address, uint32_t width, uint32_t height, const std::string& label);
+	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp, diagnostic): one colour target of a
+	// verified draw, the view range its attachment uses, and where its texels go in a copy buffer.
+	struct KillExitTarget {
+		ImageId  id;
+		uint32_t base_level  = 0;
+		uint32_t level_count = 1;
+		uint32_t base_layer  = 0;
+		uint32_t layer_count = 1;
+		uint32_t width       = 0; // the render area
+		uint32_t height      = 0;
+		uint32_t bytes       = 0; // per texel (filled by KillExitPrepare)
+		uint32_t vk_format   = 0; // the backing format (filled by KillExitPrepare)
+		uint64_t offset      = 0; // in the copy buffer (filled by KillExitPrepare)
+		uint64_t size        = 0;
+	};
+	// Fills bytes, format, offset and size of each target; the copy buffer size, or 0 when a target
+	// cannot be copied as is (MSAA, layered, trimmed, depth, block-compressed, unknown image).
+	[[nodiscard]] uint64_t KillExitPrepare(std::span<KillExitTarget> targets);
+	// Records the copy of every target into `buffer` (to_buffer) or from it into the target (the
+	// texels written back), each target transited back to its attachment layout and access after.
+	// Outside rendering (the copies end it); GPU thread, at an emission safe point.
+	void KillExitCopy(std::span<const KillExitTarget> targets, vk::Buffer buffer, uint64_t size,
+	                  bool to_buffer, vk::CommandBuffer identity);
 	// One image of DebugDumpImage (m_lock held).
 	bool DebugDumpOne(ImageId id, uint64_t address, const std::string& prefix);
 	// KYTY_PASS_DUMP (renderCompute.cpp, diagnostic): samples every `step`-th row and column of the

@@ -881,6 +881,9 @@ target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 ryvel: KYTY_DRAW_VERIFY_VSB_TRIGGER / _DEREF parsing, window selection and arming (vsbDeref.h, header only), no GPU.
 add_executable(vsb_deref_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VsbDerefTests.cpp")
 target_include_directories(vsb_deref_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 rylevels: KYTY_KILL_EXITS_VERIFY limits, budget, texel compare and report (killExitVerify.h, header only), no GPU.
+add_executable(kill_exit_verify_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KillExitVerifyTests.cpp")
+target_include_directories(kill_exit_verify_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")

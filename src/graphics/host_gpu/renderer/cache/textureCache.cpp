@@ -2946,6 +2946,51 @@ bool TextureCache::DebugNanScan(uint64_t address, uint32_t want_width, uint32_t 
 	return true;
 }
 
+// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp): the dual-render verifier's target copies.
+uint64_t TextureCache::KillExitPrepare(std::span<KillExitTarget> targets) {
+	std::scoped_lock lock {m_lock};
+	uint64_t         total = 0;
+	for (auto& t: targets) {
+		auto* image = m_slot_images.try_get(t.id);
+		if (image == nullptr || image->native_first != 0 || image->info.IsDepth() ||
+		    image->backing.samples != 1 || t.layer_count != 1 || t.width == 0 || t.height == 0) {
+			return 0;
+		}
+		const auto format = image->backing.format;
+		// (A colour attachment is never block-compressed.)
+		if (vk::componentCount(format) == 0) return 0;
+		t.bytes     = vk::blockSize(format);
+		t.vk_format = static_cast<uint32_t>(format);
+		if (t.bytes == 0) return 0;
+		t.offset = Common::AlignUp(total, uint64_t {256});
+		t.size   = uint64_t {t.width} * t.height * t.bytes;
+		total    = t.offset + t.size;
+	}
+	return total;
+}
+
+void TextureCache::KillExitCopy(std::span<const KillExitTarget> targets, vk::Buffer buffer,
+                                uint64_t size, bool to_buffer, vk::CommandBuffer identity) {
+	std::scoped_lock lock {m_lock};
+	for (const auto& t: targets) {
+		auto* image = m_slot_images.try_get(t.id);
+		EXIT_IF(image == nullptr || t.offset + t.size > size);
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = t.offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, t.base_level, t.base_layer, 1};
+		copy.imageOffset      = vk::Offset3D {0, 0, 0};
+		copy.imageExtent      = vk::Extent3D {t.width, t.height, 1};
+		if (to_buffer) {
+			image->Download({&copy, 1}, buffer, t.offset, t.size);
+		} else {
+			image->Upload({&copy, 1}, buffer, t.offset, t.size);
+		}
+		image->Transit(image->binding.attachment_layout, image->binding.attachment_access,
+		               ImageSubresourceRange {t.base_level, t.level_count, t.base_layer, t.layer_count},
+		               identity, false);
+	}
+}
+
 // KYTY_PASS_DUMP: one texel of a sampled row as float RGBA (raw integer values for integer
 // formats; colour channels as stored, no sRGB decoding or swizzle).
 static float PassSampleHalf(uint16_t h) {

@@ -43,6 +43,8 @@
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/inputProfileDraw.h"
+#include "graphics/host_gpu/renderer/killExitVerify.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/lodStatsEarlyDraw.h"
 #include "graphics/host_gpu/renderer/meshIndirect.h"
 #include "graphics/host_gpu/renderer/meshIndirectStats.h"
@@ -7702,6 +7704,272 @@ static bool UnityWarmupNoSkip() {
 	return on;
 }
 
+// nps5 rylevels KYTY_KILL_EXITS_VERIFY (killExitVerify.h, pipeline/killExitSplit.h VerifyList;
+// diagnostic, default off): the dual-render verifier of the kill-exit rewrite. ExecutePreparedDraw
+// plans a candidate draw before its rendering begins (KevPlan: the other form's program and
+// pipeline, the target copies), saves the targets right after the rendering began (S), and after
+// the frame form's draw records: targets -> A, S -> targets, the draw again with the other form's
+// pipeline, targets -> B, A -> targets (the frame keeps the frame form's result), then compares
+// A and B on the CPU once the submission completed. Only plain direct draws (no mesh, indirect,
+// GPU instance count, spliced segment, split or offloaded emit, SPIR-V variant), no clear at the
+// instance's begin, no depth/stencil writes, no counted occlusion query, a pixel program without
+// memory writes, single-sample unlayered untrimmed colour targets, the other form with the same
+// bindings and pipeline layout. Off (VerifyList empty), none of this runs.
+namespace Kev {
+struct Alt {
+	std::array<ShaderVertexInputInfo, 3> vertex_info;
+	ShaderPixelInputInfo                 ps_info;
+	PipelineCache::GraphicsStagePreps    preps;
+	PipelineCache::GraphicsPrograms      programs;
+};
+struct Plan {
+	bool                                      active          = false;
+	const PipelineCache::Pipeline*            alt             = nullptr;
+	uint64_t                                  ps_hash         = 0;
+	bool                                      frame_rewritten = false;
+	std::vector<TextureCache::KillExitTarget> targets;
+	uint64_t                                  size  = 0;
+	std::shared_ptr<Buffer>                   s, a, b;
+	int64_t                                   frame = 0;
+	uint32_t                                  draw  = 0;
+};
+struct State {
+	KillExitVerify::Budget budget {
+	    KillExitVerify::ParseLimits(std::getenv("KYTY_KILL_EXITS_VERIFY_LIMITS"))};
+	KillExitVerify::SkipCensus census;
+	uint64_t                   tolerance = [] {
+		const char* v = std::getenv("KYTY_KILL_EXITS_VERIFY_ULP");
+		return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
+	}();
+	const char* trigger = [] {
+		const char* v = std::getenv("KYTY_KILL_EXITS_VERIFY_TRIGGER");
+		return v != nullptr && v[0] != '\0' ? v : nullptr;
+	}();
+	int64_t                            trigger_frame = -1;
+	bool                               trigger_open  = false;
+	int64_t                            ordinal_frame = -1;
+	uint32_t                           ordinal       = 0;
+	std::unique_ptr<Alt>               alt;
+	std::unordered_map<uint64_t, bool> has_rewrite;
+	std::atomic<uint64_t>              passed {0}, failed {0}, vacuous {0};
+};
+// The command-processor thread's verifier state (created on first use).
+static State& Get() {
+	static State state;
+	return state;
+}
+static void NoteSkip(KillExitVerify::Skip skip) {
+	const auto line = Get().census.Note(skip);
+	if (!line.empty()) std::printf("%s\n", line.c_str());
+}
+// Counts the skip; false (the draw is not verified).
+static bool Refuse(KillExitVerify::Skip skip) {
+	NoteSkip(skip);
+	return false;
+}
+// The pixel program's memory writes (the second draw would repeat them).
+static bool HasSideEffects(const ShaderRecompiler::IR::CompiledShaderInfo& p) {
+	if (p.has_address_writes || p.info.bda_writes) return true;
+	for (const auto& b: p.info.buffers) {
+		if (b.written || b.atomic) return true;
+	}
+	for (const auto& i: p.info.images) {
+		if (i.written || i.atomic || i.atomic64) return true;
+	}
+	return false;
+}
+// The bindings a draw committed for `a` serve `b` too: equal layouts and resources (first-use pcs
+// aside: a kill-exit gateway shifts the code after it).
+static bool SameBindings(const ShaderRecompiler::IR::CompiledShaderInfo& a,
+                         const ShaderRecompiler::IR::CompiledShaderInfo& b) {
+	if (a.bindings != b.bindings || a.user_data_count != b.user_data_count ||
+	    a.user_data_base != b.user_data_base || a.scratch_dwords != b.scratch_dwords ||
+	    a.info.sampled_pairs != b.info.sampled_pairs || a.info.inputs != b.info.inputs ||
+	    a.info.outputs != b.info.outputs) {
+		return false;
+	}
+	const auto strip = [](auto v) {
+		for (auto& r: v) r.first_use_pc = 0;
+		return v;
+	};
+	return strip(a.info.buffers) == strip(b.info.buffers) &&
+	       strip(a.info.images) == strip(b.info.images) &&
+	       strip(a.info.samplers) == strip(b.info.samplers);
+}
+} // namespace Kev
+
+// Decides whether this draw is verified and prepares the other form; false = not verified (a
+// skip reason is counted when the draw was a candidate).
+static bool KevPlan(RenderContext& context, CommandBuffer& buffer, const DrawRenderState& state,
+                    const RenderState& rendering, const PipelineCache::Pipeline& pipeline,
+                    const PipelineCache::GraphicsPrograms& programs, bool plain_pixel,
+                    bool plain_draw, std::span<const RenderColorInfo> colors,
+                    std::span<const ShaderVertexInputInfo> vertex_stages,
+                    vk::PrimitiveTopology topology, bool primitive_restart_enable, Kev::Plan& plan) {
+	using KillExitVerify::Skip;
+	plan.active        = false;
+	const auto* program = state.ps_active ? state.ps_input_info.stage.program : nullptr;
+	if (program == nullptr) return false;
+	auto& kev = Kev::Get();
+	// Whether the program has a rewrite (its entry exists once its first preparation ran, before
+	// its first commit), remembered per hash.
+	auto known = kev.has_rewrite.find(program->shader_hash);
+	if (known == kev.has_rewrite.end()) {
+		known = kev.has_rewrite
+		            .emplace(program->shader_hash,
+		                     KillExits::FindEntry(program->shader_hash) != nullptr)
+		            .first;
+	}
+	if (!known->second) return false;
+	const auto frame = static_cast<int64_t>(context.GetGpu().GetFrameNum());
+	if (kev.trigger != nullptr) {
+		if (frame != kev.trigger_frame) {
+			kev.trigger_frame = frame;
+			std::FILE* f      = std::fopen(kev.trigger, "rb");
+			kev.trigger_open  = f != nullptr;
+			if (f != nullptr) std::fclose(f);
+		}
+		if (!kev.trigger_open) return false;
+	}
+	const auto hash = program->shader_hash;
+	if (!plain_draw) return Kev::Refuse(Skip::NotPlain);
+	for (uint32_t i = 0; i < rendering.num_color_attachments; i++) {
+		if (rendering.color_attachments[i].is_clear) return Kev::Refuse(Skip::Clear);
+	}
+	const auto& ds = rendering.depth_stencil_attachment;
+	if (ds.depth_clear || ds.stencil_clear) return Kev::Refuse(Skip::Clear);
+	if (state.depth_info.image_id && state.depth_info.AttachmentWriteAspects()) {
+		return Kev::Refuse(Skip::DepthWrite);
+	}
+	if (context.GetOcclusionCounter().Active()) return Kev::Refuse(Skip::Occlusion);
+	if (Kev::HasSideEffects(*program)) return Kev::Refuse(Skip::SideEffects);
+	if (state.color_count == 0 || rendering.num_layers != 1) {
+		return Kev::Refuse(Skip::Target);
+	}
+	plan.targets.clear();
+	for (uint32_t i = 0; i < state.color_count; i++) {
+		const auto&                   target = state.color_info[i];
+		const auto&                   view   = target.desc.view_info;
+		TextureCache::KillExitTarget t;
+		t.id          = target.image_id;
+		t.base_level  = view.base_level;
+		t.level_count = view.level_count;
+		t.base_layer  = view.base_layer;
+		t.layer_count = view.layer_count;
+		t.width       = rendering.width;
+		t.height      = rendering.height;
+		plan.targets.push_back(t);
+	}
+	plan.size = context.GetTextureCache().KillExitPrepare(plan.targets);
+	if (plan.size == 0) return Kev::Refuse(Skip::Target);
+	// The other form: the same preparation as RefreshShaders' serial path inside an AltScope.
+	if (kev.alt == nullptr) kev.alt = std::make_unique<Kev::Alt>();
+	auto&       alt    = *kev.alt;
+	auto&       ctx    = buffer.GetRegisters();
+	auto&       sh_ctx = buffer.GetShaders();
+	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+	const auto output_filter = DrawColorOutputFilter(ctx);
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		const auto& rt = ctx.GetRenderTarget(slot);
+		if (render_target_bound(rt) && render_target_mask_slot(ctx.GetRenderTargetMask(), slot) != 0 &&
+		    (output_filter & (1u << slot)) != 0) {
+			mapping[slot] =
+			    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type, rt.info.channel_order)
+			        .export_mapping;
+		}
+	}
+	auto& pipeline_cache = context.GetPipelineCache();
+	{
+		const KillExits::AltScope scope;
+		alt.programs = pipeline_cache.GetGraphicsPrograms(
+		    sh_ctx.GetVs(), sh_ctx.GetPs(), ctx.GetShaderRegisters(), ctx, buffer.GetUserConfig(), mapping,
+		    true, alt.vertex_info, alt.ps_info, alt.preps);
+	}
+	const auto* alt_program = alt.ps_info.stage.program;
+	if (alt.programs.translation_pending || !alt.programs.pixel || alt_program == nullptr ||
+	    alt_program->shader_hash != hash || alt.programs.pixel.id == state.programs.pixel.id ||
+	    alt.programs.vertex[0].id != state.programs.vertex[0].id) {
+		return Kev::Refuse(Skip::NoAlt);
+	}
+	if (!Kev::SameBindings(*program, *alt_program)) return Kev::Refuse(Skip::Bindings);
+	PipelineCache::GraphicsPrograms alt_programs = programs;
+	alt_programs.pixel = plain_pixel ? PipelineCache::PlainPixelProgram(alt.preps.pixel)
+	                                 : alt.programs.pixel;
+	if (!alt_programs.pixel) return Kev::Refuse(Skip::NoAlt);
+	const auto* alt_pipeline =
+	    pipeline_cache.TryGetGraphicsPipeline(colors, state.depth_info, vertex_stages, buffer,
+	                                          &alt.ps_info, topology, primitive_restart_enable,
+	                                          alt_programs, true);
+	if (alt_pipeline == nullptr || alt_pipeline->pipeline == nullptr ||
+	    alt_pipeline->pipeline == pipeline.pipeline ||
+	    alt_pipeline->pipeline_layout != pipeline.pipeline_layout ||
+	    alt_pipeline->descriptor_set_layout != pipeline.descriptor_set_layout ||
+	    alt_pipeline->uses_push_descriptors != pipeline.uses_push_descriptors ||
+	    alt_pipeline->uses_bindless != pipeline.uses_bindless) {
+		return Kev::Refuse(Skip::AltPipeline);
+	}
+	if (!kev.budget.Take(frame, hash)) return Kev::Refuse(Skip::Budget);
+	if (frame != kev.ordinal_frame) {
+		kev.ordinal_frame = frame;
+		kev.ordinal       = 0;
+	}
+	const auto make = [&] {
+		return std::make_shared<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
+		                                MemoryUsage::Download, 0, AllFlags, plan.size);
+	};
+	plan.s               = make();
+	plan.a               = make();
+	plan.b               = make();
+	plan.alt             = alt_pipeline;
+	plan.ps_hash         = hash;
+	plan.frame_rewritten = KillExits::EnvList().Listed(hash);
+	plan.frame           = frame;
+	plan.draw            = kev.ordinal++;
+	plan.active          = true;
+	return true;
+}
+
+// After the three copies: the CPU comparison once the submission completed.
+static void KevReport(RenderContext& context, const Kev::Plan& plan) {
+	vk::MemoryBarrier2 to_host {};
+	to_host.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	to_host.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	to_host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
+	dependency.pMemoryBarriers    = &to_host;
+	context.GetCommandScheduler().Current().HelperSink().pipelineBarrier2(dependency);
+	const auto tolerance = Kev::Get().tolerance;
+	context.GetCommandScheduler().DeferOperation(
+	    [s = plan.s, a = plan.a, b = plan.b, targets = plan.targets, size = plan.size,
+	     hash = plan.ps_hash, rewritten = plan.frame_rewritten, frame = plan.frame,
+	     draw = plan.draw, tolerance] {
+		    s->Invalidate(0, size);
+		    a->Invalidate(0, size);
+		    b->Invalidate(0, size);
+		    auto& kev = Kev::Get();
+		    for (size_t i = 0; i < targets.size(); i++) {
+			    const auto& t  = targets[i];
+			    const auto  st = KillExitVerify::Compare(
+                    s->Mapped().data() + t.offset, a->Mapped().data() + t.offset,
+                    b->Mapped().data() + t.offset, t.width, t.height, uint64_t {t.width} * t.bytes,
+                    t.bytes, KillExitVerify::KindOfVkFormat(t.vk_format), tolerance, 4);
+			    (st.Pass() ? (st.covered != 0 ? kev.passed : kev.vacuous) : kev.failed)
+			        .fetch_add(1, std::memory_order_relaxed);
+			    std::printf("%s\n", KillExitVerify::ReportLine(hash, rewritten, frame, draw,
+			                                                   static_cast<uint32_t>(i),
+			                                                   t.vk_format, t.width, t.height, st,
+			                                                   tolerance)
+			                            .c_str());
+		    }
+		    std::printf("KillExitVerify: totals pass %llu fail %llu vacuous %llu\n",
+		                static_cast<unsigned long long>(kev.passed.load()),
+		                static_cast<unsigned long long>(kev.failed.load()),
+		                static_cast<unsigned long long>(kev.vacuous.load()));
+	    });
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -9319,8 +9587,27 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			IndirectArgumentsBarrier(buffer, vk_buffer);
 		}
 	}
+	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (KevPlan above): the draw is planned before its rendering
+	// begins; off (no verify list), nothing runs.
+	static thread_local Kev::Plan kev_plan;
+	kev_plan.active = false;
+	if (!KillExits::VerifyList().Empty()) [[unlikely]] {
+		const bool plain_draw = !mesh_active && !mesh_indirect && indirect == nullptr &&
+		                        !instance_record && m_segment_splice == nullptr && !split &&
+		                        offload_b == nullptr && !variant_used;
+		(void)KevPlan(m_context, buffer, state, rendering, pipeline, *programs, plain_pixel,
+		              plain_draw, colors_span, vertex_stages, topology, primitive_restart_enable,
+		              kev_plan);
+	}
 	{
 		const CommitStats::SubScope begin_scope(CommitStats::Sub::Begin);
+		m_context.GetCommandScheduler().BeginRendering(rendering);
+	}
+	if (kev_plan.active) [[unlikely]] {
+		// S: the targets as the draw finds them (after the instance's begin).
+		m_context.GetCommandScheduler().EndRendering();
+		m_context.GetTextureCache().KillExitCopy(kev_plan.targets, kev_plan.s->Handle(), kev_plan.size,
+		                                         true, buffer.Identity());
 		m_context.GetCommandScheduler().BeginRendering(rendering);
 	}
 	if (m_depth_feedback.valid) {
@@ -9599,6 +9886,45 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		DrawStats::End(vk_buffer, stats_query);
 		draw_cmd_scope.Stop();
+	}
+	// nps5 rylevels KYTY_KILL_EXITS_VERIFY: the other form's draw on the same target contents.
+	if (kev_plan.active) [[unlikely]] {
+		kev_plan.active = false;
+		if (!inline_d || skip_draw || m_segment_splice != nullptr) {
+			Kev::NoteSkip(KillExitVerify::Skip::NotPlain);
+		} else {
+			auto& cache = m_context.GetTextureCache();
+			auto& sched = m_context.GetCommandScheduler();
+			sched.EndRendering();
+			// A: the frame form's result; S back; the other form; B; A back.
+			cache.KillExitCopy(kev_plan.targets, kev_plan.a->Handle(), kev_plan.size, true,
+			                   buffer.Identity());
+			cache.KillExitCopy(kev_plan.targets, kev_plan.s->Handle(), kev_plan.size, false,
+			                   buffer.Identity());
+			sched.BeginRendering(rendering);
+			buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, kev_plan.alt->pipeline);
+			{
+				auto sink = buffer.EmissionSink();
+				EmitDrawPrimitives(ucfg, sink, draw, emit);
+			}
+			sched.EndRendering();
+			cache.KillExitCopy(kev_plan.targets, kev_plan.b->Handle(), kev_plan.size, true,
+			                   buffer.Identity());
+			cache.KillExitCopy(kev_plan.targets, kev_plan.a->Handle(), kev_plan.size, false,
+			                   buffer.Identity());
+			buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+			KevReport(m_context, kev_plan);
+			// The instance ended: no draw-run record continues across the verification.
+			m_run.valid        = false;
+			m_run_active       = false;
+			m_run_targets_kept = false;
+			for (auto& record: m_run_kept) {
+				record.valid = false;
+			}
+		}
+		kev_plan.s.reset();
+		kev_plan.a.reset();
+		kev_plan.b.reset();
 	}
 	if (offload_d != nullptr && offload_d->verify) {
 		OffloadVerifyPart(offload_d, buffer, verify_ring_d, verify_from_d);
