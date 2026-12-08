@@ -769,6 +769,11 @@ target_include_directories(cert_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(stream_copy_audit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StreamCopyAuditTests.cpp")
 target_include_directories(stream_copy_audit_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_DMA_PREFAULT_EXTENT_KB: switch, mapped-extent rule, memo and a first-touch model of a deep-indexed table
+# (renderer/cache/dmaPrefaultExtent.h, header only), no GPU.
+add_executable(dma_prefault_extent_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DmaPrefaultExtentTests.cpp")
+target_include_directories(dma_prefault_extent_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 lazyset P0: GPU wait naming (gpuwait.bda category, Limiter bucket, GpuWaitSites ledger and line;
 # renderer/drawPrep/gpuWaitSites.h + cpGaps.h mapping, header only), no GPU.
 add_executable(gpu_wait_sites_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GpuWaitSitesTests.cpp")
@@ -2300,6 +2305,7 @@ if(BUILD_TESTING)
 	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
 	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
 	add_test(NAME stream_copy_audit COMMAND $<TARGET_FILE:stream_copy_audit_tests>)
+	add_test(NAME dma_prefault_extent COMMAND $<TARGET_FILE:dma_prefault_extent_tests>)
 	add_test(NAME gpu_wait_sites COMMAND $<TARGET_FILE:gpu_wait_sites_tests>)
 	add_test(NAME bda_lazy_settle COMMAND $<TARGET_FILE:bda_lazy_settle_tests> --model-mutants)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
@@ -3681,6 +3687,7 @@ if(BUILD_TESTING)
 		movie_lean_tests
 		cert_settle_tests
 		stream_copy_audit_tests
+		dma_prefault_extent_tests
 		gpu_wait_sites_tests
 		bda_lazy_settle_tests
 		clear_register_decode_tests

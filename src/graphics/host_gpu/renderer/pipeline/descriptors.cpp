@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
@@ -6700,7 +6701,11 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 		return (value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 0ull)
 		       << 10u;
 	}();
-	if (span == 0 || stage.program == nullptr || stage.resources == nullptr) {
+	// KYTY_DMA_PREFAULT_EXTENT_KB (cache/dmaPrefaultExtent.h): a table base pointer's whole
+	// contiguous GPU-mapped extent (up to n KiB), not only the first KYTY_DMA_PREFAULT_KB.
+	static const uint64_t extent_cap =
+	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {
 		return;
 	}
 	const auto& program = *stage.program;
@@ -6714,7 +6719,35 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 			continue;
 		}
 		const uint64_t address = low | (uint64_t {high} << 32u);
-		const auto     made    = buffers.MakeResident(address, span);
+		auto           made    = span != 0 ? buffers.MakeResident(address, span) : 0u;
+		if (extent_cap != 0) {
+			// Per thread (the callers run on the GPU thread; thread_local keeps it lock-free anyway).
+			thread_local DmaPrefaultExtent::Memo memo;
+			const auto generation = LibKernel::Memory::VirtualRangesGeneration();
+			uint64_t   extent     = 0;
+			if (!memo.Find(address, generation, &extent)) {
+				extent = DmaPrefaultExtent::Extent(
+				    address, extent_cap, [](uint64_t a, uint64_t* start, uint64_t* size) {
+					    return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
+				    });
+				memo.Store(address, generation, extent);
+			}
+			if (extent > span) {
+				const auto extra = buffers.MakeResident(address + span, extent - span);
+				made += extra;
+				if (extra != 0) {
+					static std::atomic<uint64_t> lines {0};
+					const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+					if (line < 64 || (line & (line - 1u)) == 0) {
+						LOGF("BufferCache: %u pages of the %" PRIu64 " KiB mapped extent behind shader %016" PRIx64
+						     " user data s[%zu:%zu] 0x%012" PRIx64
+						     " had no cached buffer: cached before it runs (KYTY_DMA_PREFAULT_EXTENT_KB)\n",
+						     extra, extent >> 10u, program.shader_hash, program.user_data_base + reg,
+						     program.user_data_base + reg + 1u, address);
+					}
+				}
+			}
+		}
 		if (made == 0) {
 			continue;
 		}
