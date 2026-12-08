@@ -785,6 +785,59 @@ UnmapStatsT& UnmapStats() {
 	return stats;
 }
 
+// nps5 ryhitch KYTY_UNMAP_REASON_STATS=1 (diagnostic, default off, read once; KYTY_UNMAP_DRAIN_SKIP unset or =1): which of
+// the four drain conditions held at each guest unmap of GPU-mapped memory (GPU-dirty buffer bytes, a GPU-modified image,
+// a pending backing publication, a deferred label write; all four evaluated, not short-circuited) and the drain time
+// per condition set. Every 10 s (GPU thread): "UnmapReasons 10s: unmaps N skipped S drained D (X ms) | dirty .. image
+// .. publication .. label .. (unmaps with the condition among the drained, and their drain ms)".
+struct UnmapReasonStatsT {
+	enum : uint32_t { Dirty = 1, Image = 2, Publication = 4, Label = 8 };
+	uint64_t unmaps = 0, skipped = 0, drained = 0, drain_ns = 0;
+	std::array<uint64_t, 4> with {}, with_ns {};
+	std::chrono::steady_clock::time_point start {};
+	static bool Enabled() {
+		static const bool on = [] {
+			const auto* v = std::getenv("KYTY_UNMAP_REASON_STATS");
+			return v != nullptr && std::strcmp(v, "1") == 0;
+		}();
+		return on;
+	}
+	void Note(uint32_t reasons, bool drain, uint64_t ns) {
+		const auto now = std::chrono::steady_clock::now();
+		if (start.time_since_epoch().count() == 0) start = now;
+		unmaps++;
+		if (!drain) {
+			skipped++;
+		} else {
+			drained++;
+			drain_ns += ns;
+			for (uint32_t i = 0; i < 4; i++) {
+				if (((reasons >> i) & 1u) != 0) {
+					with[i]++;
+					with_ns[i] += ns;
+				}
+			}
+		}
+		if (now - start >= std::chrono::seconds(10)) {
+			std::printf("UnmapReasons 10s: unmaps %llu skipped %llu drained %llu (%.1f ms) | dirty %llu (%.1f ms) image %llu (%.1f ms) "
+			            "publication %llu (%.1f ms) label %llu (%.1f ms)\n",
+			            static_cast<unsigned long long>(unmaps), static_cast<unsigned long long>(skipped),
+			            static_cast<unsigned long long>(drained), static_cast<double>(drain_ns) * 1e-6,
+			            static_cast<unsigned long long>(with[0]), static_cast<double>(with_ns[0]) * 1e-6,
+			            static_cast<unsigned long long>(with[1]), static_cast<double>(with_ns[1]) * 1e-6,
+			            static_cast<unsigned long long>(with[2]), static_cast<double>(with_ns[2]) * 1e-6,
+			            static_cast<unsigned long long>(with[3]), static_cast<double>(with_ns[3]) * 1e-6);
+			std::fflush(stdout);
+			*this = {};
+			start = now;
+		}
+	}
+};
+UnmapReasonStatsT& UnmapReasonStats() {
+	static UnmapReasonStatsT stats;
+	return stats;
+}
+
 uint64_t ElapsedNs(std::chrono::steady_clock::time_point start) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now() - start)
@@ -900,6 +953,17 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			                        (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
 			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
 			audit_skipped = skip_drain;
+			// nps5 ryhitch KYTY_UNMAP_REASON_STATS: the four conditions, each evaluated.
+			uint32_t   reasons      = 0;
+			const bool reason_stats = UnmapReasonStatsT::Enabled() && m_command_scheduler.Active() &&
+			                          GuestRange {vaddr, size}.Valid();
+			if (reason_stats) {
+				reasons |= m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? UnmapReasonStatsT::Dirty : 0u;
+				reasons |= m_texture_cache.IsRegionGpuModified(vaddr, size) ? UnmapReasonStatsT::Image : 0u;
+				reasons |= m_buffer_cache.HasPendingBackingPublication(vaddr, size) ? UnmapReasonStatsT::Publication : 0u;
+				reasons |= m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0 ? UnmapReasonStatsT::Label : 0u;
+			}
+			uint64_t reason_drain_ns = 0;
 			if (skip_drain) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
 				Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
@@ -910,17 +974,18 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 				const auto                    unmap_t0 = std::chrono::steady_clock::now();
 				m_command_scheduler.Finish();
 				m_command_scheduler.WaitPriorityOperations(tick);
-				UnmapStats().Note(
-				    vaddr, size,
-				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-				                              std::chrono::steady_clock::now() - unmap_t0)
-				                              .count()));
+				reason_drain_ns = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - unmap_t0).count());
+				UnmapStats().Note(vaddr, size, reason_drain_ns);
 				if (drain_start != 0) {
 					Common::CruzStats::Add(
 					    Common::CruzStats::Counter::UnmapDrainNs,
 					    static_cast<uint64_t>(Common::CruzStats::NowNs() - drain_start));
 					Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrains);
 				}
+			}
+			if (reason_stats) {
+				UnmapReasonStats().Note(reasons, !skip_drain, reason_drain_ns);
 			}
 		}
 		if (audit) {
