@@ -154,6 +154,17 @@ void               FindLog(const char* kind, const PreparedBindings& bindings, T
 //   row succeeded (KYTY_METALFX_UE_SKIP=0 keeps them); a refusal leaves FSR3's own picture and
 //   stops the skipping for 300 flips. KYTY_METALFX_CYCLE=<flips>,gt alternates FSR3 (g) and the
 //   adapter (t). Signs: KYTY_METALFX_MV_SIGN, KYTY_METALFX_JITTER_SIGN, KYTY_METALFX_JITTER_SIGN_Y.
+// KYTY_METALFX_UE=log30|fsr30 (rygpu; Snowdrop's FidelityFX SDK 1.0 "FSR 3.0" upscaler, FSR 2.2
+//   block layout, ParseFsr30Constants; Rayman Legends Retold PPSA34056): the same adapter for that
+//   block under dynamic resolution, where every input sits in the top-left render-size content of a
+//   larger texture (the KK driver makes the scaler for the texture with input content enabled; a
+//   change of the content size does not restart the history). Sizes cannot tell the images apart
+//   there, so fsr30 takes them from KYTY_METALFX_UE_ROLES (metalfxUe.h UeRoles: colour / depth /
+//   motion / output as <hash>:<binding>, keep=<hash>); without a valid list it only logs. The
+//   output's dispatch is replaced; every other dispatch with the block is not recorded once 8
+//   evaluations in a row succeeded, except the keep= ones. The motion vectors are the game's
+//   (texture value x the block's scale = UV; its jitter cancellation becomes the KK motion bias).
+//   log30: the "MetalFX ue:" lines for that block only.
 // Returns 0: record the dispatch; 1: do not record it; 2: MetalFX was recorded in its place and the
 // caller commits the GPU write of UeOutput().
 [[nodiscard]] ImageId UeOutput();

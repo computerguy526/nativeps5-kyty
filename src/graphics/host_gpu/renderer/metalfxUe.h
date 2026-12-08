@@ -10,8 +10,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 namespace Libs::Graphics::MetalFx {
 
@@ -22,6 +24,15 @@ struct Fsr3Frame {
 	float    mv_scale[2] {};
 	uint32_t word31 =
 	    0; // FSR 3.1 frameIndex (unverified: Fsr3ResetTracker only trusts it once it counts up)
+	// rygpu (FSR 3.0 block, ParseFsr30Constants): the block has no previous jitter (the reset
+	// tracker then only follows the frame index, which is carried in word31), and its motion
+	// vector jitter cancellation in UV (subtracted after the scale) and the pre-exposure.
+	bool  has_prev_jitter = true;
+	float mv_cancel[2] {};
+	float pre_exposure = 1.0f;
+	// FSR 2.x/3.0 deviceToViewDepth[0] is -c of the projection: about 1 for a standard depth range,
+	// about 0 (or a tiny negative number) for an inverted one (FFX_FSR*_ENABLE_DEPTH_INVERTED).
+	bool depth_inverted = false;
 };
 
 [[nodiscard]] inline bool ParseFsr3Constants(const uint32_t* w, size_t bytes, Fsr3Frame& out) {
@@ -62,6 +73,166 @@ struct Fsr3Frame {
 	out.mv_scale[0] = f[20];
 	out.mv_scale[1] = f[21];
 	return true;
+}
+
+// rygpu (KYTY_METALFX_UE=fsr30; Rayman Legends Retold PPSA34056, Snowdrop): the FidelityFX SDK 1.0
+// "FSR 3.0" upscaler block (the FSR 2.2 layout; passes luminance pyramid, reconstruct previous depth,
+// depth clip, lock, accumulate [, rcas]). 32-bit words: 0-1 render size, 2-3 max render size, 4-5
+// display (= upscale) size, 6-7 input colour resource size, 8-9 luma mip size, 10 luma mip level,
+// 11 frame index, 12-15 device-to-view depth, 16-17 jitter in render pixels, 18-19 motion vector
+// scale (texture value -> UV of the render size), 20-21 downscale factor (render / display), 22-23
+// motion vector jitter cancellation (UV), 24 pre-exposure, 25 previous pre-exposure. A FSR 3.1 block
+// never parses here (its words 2-3 are the previous render size, so 6-7 / 20-21 do not hold) and a
+// FSR 3.0 block never parses as 3.1 (word 10 is the luma mip level, not the max upscale width).
+[[nodiscard]] inline bool ParseFsr30Constants(const uint32_t* w, size_t bytes, Fsr3Frame& out) {
+	if (w == nullptr || bytes < 96 || bytes > 256) {
+		return false;
+	}
+	for (const int i: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+		if (w[i] == 0 || w[i] > 8192) {
+			return false;
+		}
+	}
+	// render <= max render <= input colour resource; render <= display; luma mips inside max render
+	if (w[0] > w[2] || w[1] > w[3] || w[0] > w[4] || w[1] > w[5] || w[0] > w[6] || w[1] > w[7] ||
+	    w[8] > w[2] || w[9] > w[3] || w[10] > 16) {
+		return false;
+	}
+	float        f[26] {};
+	const size_t words = bytes / 4 < 26 ? bytes / 4 : 26;
+	std::memcpy(f, w, words * sizeof(float));
+	for (const int i: {16, 17, 18, 19, 20, 21, 22, 23}) {
+		if (!std::isfinite(f[i])) {
+			return false;
+		}
+	}
+	if (std::fabs(f[16]) > 1.0f || std::fabs(f[17]) > 1.0f || f[18] == 0.0f || f[19] == 0.0f ||
+	    std::fabs(f[22]) > 1.0f || std::fabs(f[23]) > 1.0f) {
+		return false;
+	}
+	if (std::fabs(f[20] - static_cast<float>(w[0]) / static_cast<float>(w[4])) > 0.01f ||
+	    std::fabs(f[21] - static_cast<float>(w[1]) / static_cast<float>(w[5])) > 0.01f) {
+		return false;
+	}
+	out.in_w            = w[0];
+	out.in_h            = w[1];
+	out.max_w           = w[2];
+	out.max_h           = w[3];
+	out.out_w           = w[4];
+	out.out_h           = w[5];
+	out.jitter[0]       = f[16];
+	out.jitter[1]       = f[17];
+	out.prev_jitter[0]  = 0.0f;
+	out.prev_jitter[1]  = 0.0f;
+	out.has_prev_jitter = false;
+	out.mv_scale[0]     = f[18];
+	out.mv_scale[1]     = f[19];
+	out.mv_cancel[0]    = f[22];
+	out.mv_cancel[1]    = f[23];
+	out.word31          = w[11]; // the frame index (Fsr3ResetTracker trusts it once it counts up)
+	float d2v           = 0.0f;
+	std::memcpy(&d2v, &w[12], 4);
+	out.depth_inverted = std::isfinite(d2v) && d2v < 0.5f;
+	out.pre_exposure =
+	    words > 24 && std::isfinite(f[24]) && f[24] > 0.0f && f[24] < 1.0e6f ? f[24] : 1.0f;
+	return true;
+}
+
+// rygpu: which image of which upscaler dispatch is the MetalFX colour / depth / motion input and the
+// output when the size alone cannot tell (under dynamic resolution Snowdrop allocates the render-size
+// inputs at the maximum render size, which equals the display size of the FSR pass: every image is
+// 1440x810). KYTY_METALFX_UE_ROLES=color=<hex hash>:<binding>,depth=..,motion=..,output=..
+// [,reactive=..][,keep=<hex hash>]...: binding = index in the dispatch's image bindings (the order the
+// "MetalFX find3:" lines print). output names the dispatch MetalFX replaces (the last one); keep =
+// upscaler dispatches that still run when the others are skipped (one that writes an input above).
+struct UeRole {
+	uint64_t hash    = 0;
+	int      binding = -1;
+	[[nodiscard]] bool Set() const noexcept { return hash != 0 && binding >= 0; }
+};
+struct UeRoles {
+	UeRole   color, depth, motion, output, reactive;
+	uint64_t keep[8] {};
+	uint32_t keep_count = 0;
+	[[nodiscard]] bool Valid() const noexcept {
+		return color.Set() && motion.Set() && output.Set();
+	}
+	[[nodiscard]] bool Keeps(uint64_t hash) const noexcept {
+		for (uint32_t i = 0; i < keep_count; i++) {
+			if (keep[i] == hash) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+// Parses KYTY_METALFX_UE_ROLES (see UeRoles). Any malformed item = false (the caller then turns the
+// adapter off and says so): a half-read role list must never pick a wrong image.
+[[nodiscard]] inline bool ParseUeRoles(const char* text, UeRoles& out) {
+	out = {};
+	if (text == nullptr || *text == '\0') {
+		return false;
+	}
+	const char* at = text;
+	while (*at != '\0') {
+		const char* eq = std::strchr(at, '=');
+		if (eq == nullptr) {
+			return false;
+		}
+		const std::string name(at, static_cast<size_t>(eq - at));
+		char*             end  = nullptr;
+		const uint64_t    hash = std::strtoull(eq + 1, &end, 16);
+		if (end == eq + 1 || hash == 0) {
+			return false;
+		}
+		if (name == "keep") {
+			if (out.keep_count >= 8 || (*end != ',' && *end != '\0')) {
+				return false;
+			}
+			out.keep[out.keep_count++] = hash;
+		} else {
+			if (*end != ':') {
+				return false;
+			}
+			const char* num = end + 1;
+			const long  b   = std::strtol(num, &end, 10);
+			if (end == num || b < 0 || b > 63 || (*end != ',' && *end != '\0')) {
+				return false;
+			}
+			UeRole* r = name == "color"      ? &out.color
+			            : name == "depth"    ? &out.depth
+			            : name == "motion"   ? &out.motion
+			            : name == "output"   ? &out.output
+			            : name == "reactive" ? &out.reactive
+			                                 : nullptr;
+			if (r == nullptr || r->Set()) {
+				return false;
+			}
+			r->hash    = hash;
+			r->binding = static_cast<int>(b);
+		}
+		at = *end == ',' ? end + 1 : end;
+	}
+	return out.Valid();
+}
+
+// rygpu: an input image of a dynamic-resolution upscale holds its content in the top-left
+// content_w x content_h of a larger texture. MetalFX takes that (inputContentWidth/Height, the KK
+// driver makes the scaler for the texture size); the colour, depth and motion textures must have one
+// size, at least the content.
+[[nodiscard]] inline bool ContentFits(uint32_t tex_w, uint32_t tex_h, uint32_t content_w,
+                                      uint32_t content_h, uint32_t color_w, uint32_t color_h) {
+	return content_w != 0 && content_h != 0 && tex_w == color_w && tex_h == color_h &&
+	       content_w <= tex_w && content_h <= tex_h;
+}
+
+// FSR's motion vector jitter cancellation is subtracted after the scale (uv = value * scale -
+// cancel); KK's motion fix pass subtracts a bias from the texture value before MetalFX scales it:
+// bias = cancel / scale (0 when there is nothing to cancel or no scale).
+[[nodiscard]] inline float MotionBiasFromCancel(float cancel, float scale) {
+	return cancel == 0.0f || scale == 0.0f || !std::isfinite(cancel / scale) ? 0.0f
+	                                                                        : cancel / scale;
 }
 
 // ---- mfxreact: reactive mask + history reset (pure, unit-tested; metalfx.cpp wires them) ----
@@ -142,8 +313,8 @@ struct Fsr3ResetTracker {
 		bool reset = false;
 		if (have_last) {
 			if (consecutive_frame) {
-				if (std::fabs(f.prev_jitter[0] - last_jitter[0]) > 1e-3f ||
-				    std::fabs(f.prev_jitter[1] - last_jitter[1]) > 1e-3f) {
+				if (f.has_prev_jitter && (std::fabs(f.prev_jitter[0] - last_jitter[0]) > 1e-3f ||
+				                          std::fabs(f.prev_jitter[1] - last_jitter[1]) > 1e-3f)) {
 					reset = true;
 					jitter_breaks++;
 				}
