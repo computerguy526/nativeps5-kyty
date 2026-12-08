@@ -2123,15 +2123,17 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 // process); the original's guest address stays the program's base. A draw-prep worker only takes
 // an entry that exists (it does not read the code again); without one its preparation fails and
 // the serial path prepares the draw.
+// nps5 rylevels: KYTY_KILL_EXITS_VERIFY programs get their entry too; the code a preparation uses
+// is EnvList's choice, the other form inside a KillExits::AltScope (the dual-render verifier).
 static bool ApplyKillExits(ShaderParams& params) {
-	if (KillExits::EnvList().Empty()) {
+	if (!KillExits::AnyListed()) {
 		return true;
 	}
 	const bool        speculative = DrawPrep::Speculative();
 	KillExits::Result created;
 	const auto*       entry = KillExits::Registered(params.hash, params.code, !speculative, &created);
 	if (entry == nullptr) {
-		if (speculative && KillExits::EnvList().Listed(params.hash)) {
+		if (speculative && KillExits::ListedAny(params.hash)) {
 			DrawPrep::FailActive(DrawPrep::ReadFailure::Uncertified);
 			return false;
 		}
@@ -2147,7 +2149,7 @@ static bool ApplyKillExits(ShaderParams& params) {
 		LOGF("Shader: KYTY_KILL_EXITS PS 0x%016" PRIx64 " kept: %s\n", params.hash,
 		     created.reason.c_str());
 	}
-	if (!entry->rewritten.empty()) {
+	if (!entry->rewritten.empty() && KillExits::UseRewritten(params.hash)) {
 		params.guest_base = params.Base();
 		params.code       = entry->rewritten;
 	}

@@ -1,5 +1,8 @@
 #pragma once
-// KYTY_KILL_EXITS_SHADERS=<hex>[,<hex>...] (default unset; `*` = every pixel program): rewrites
+// KYTY_KILL_EXITS_SHADERS=<hex>[,<hex>...] | auto | * | 0 (default unset = off; `auto` and `*` =
+// every pixel program: the rewrite is tried on each one and used only where the original CFG does
+// not structure and the rewritten one does, so a program that structures is never touched; `0`,
+// `off` or `none` = off, as unset): rewrites
 // the guest code of a listed pixel program whose CFG falls back to the dispatcher loop because of
 // AMD's "every lane discarded" early exits, so that the unchanged structurizer accepts it.
 //
@@ -58,9 +61,11 @@
 
 namespace Libs::Graphics::KillExits {
 
-// The parsed switch value: `*` (every pixel program) or a list of 64-bit hex hashes.
+// The parsed switch value: `*` / `auto` (every pixel program), a list of 64-bit hex hashes, or an
+// explicit off (`0`, `off`, `none`: empty, `off` set).
 struct List {
 	bool                  all = false;
+	bool                  off = false; // nps5 rylevels: the value said off (an empty list either way)
 	std::vector<uint64_t> hashes;
 
 	[[nodiscard]] bool Empty() const { return !all && hashes.empty(); }
@@ -80,8 +85,13 @@ inline List ParseList(std::string_view text) {
 		auto item = text.substr(pos, end - pos);
 		pos       = end + 1;
 		if (item.empty()) continue;
-		if (item == "*") {
+		if (item == "*" || item == "auto") {
 			list.all = true;
+			continue;
+		}
+		// nps5 rylevels: an explicit off (a hash of 0 is no program); it wins over any other item.
+		if (item == "0" || item == "off" || item == "none") {
+			list.off = true;
 			continue;
 		}
 		if (item.size() > 2 && item[0] == '0' && (item[1] == 'x' || item[1] == 'X')) {
@@ -104,18 +114,80 @@ inline List ParseList(std::string_view text) {
 			}
 			value = (value << 4u) | digit;
 		}
-		if (ok) list.hashes.push_back(value);
+		if (ok && value != 0) list.hashes.push_back(value);
+	}
+	if (list.off) {
+		List off;
+		off.off = true;
+		return off;
 	}
 	return list;
 }
 
-// The process-wide list from KYTY_KILL_EXITS_SHADERS (read once).
+// The process-wide list from KYTY_KILL_EXITS_SHADERS (read once): the programs a draw (and a
+// journal replay) uses the rewritten code of.
 inline const List& EnvList() {
 	static const List list = [] {
 		const char* value = std::getenv("KYTY_KILL_EXITS_SHADERS");
 		return value != nullptr ? ParseList(value) : List {};
 	}();
 	return list;
+}
+
+// nps5 rylevels KYTY_KILL_EXITS_VERIFY=auto|*|1|<hex>[,<hex>...]|0 (diagnostic, default unset =
+// off; renderDraw.cpp, killExitVerify.h): the programs whose OTHER form a draw also renders for
+// comparison (the rewritten form of a program the frame draws in its original, the original of
+// one EnvList rewrites). The frame keeps EnvList's choice. `1` = every pixel program, as `auto`.
+// A listed program gets its table entry (the rewrite attempt) like an EnvList one.
+inline List ParseVerifyList(std::string_view text) {
+	if (text == "1") {
+		List all;
+		all.all = true;
+		return all;
+	}
+	return ParseList(text);
+}
+inline const List& VerifyList() {
+	static const List list = [] {
+		const char* value = std::getenv("KYTY_KILL_EXITS_VERIFY");
+		return value != nullptr ? ParseVerifyList(value) : List {};
+	}();
+	return list;
+}
+
+// Whether a program gets a table entry: listed for the frame or for verification.
+[[nodiscard]] inline bool ListedAny(uint64_t hash) {
+	return EnvList().Listed(hash) || VerifyList().Listed(hash);
+}
+[[nodiscard]] inline bool AnyListed() {
+	return !EnvList().Empty() || !VerifyList().Empty();
+}
+
+// The verifier's alternate preparation (renderDraw.cpp): while an AltScope lives on this thread,
+// program preparation picks the form the frame does NOT use.
+namespace detail {
+inline thread_local bool t_alt = false;
+} // namespace detail
+class AltScope {
+public:
+	AltScope() noexcept: m_previous(detail::t_alt) { detail::t_alt = true; }
+	~AltScope() { detail::t_alt = m_previous; }
+	AltScope(const AltScope&)            = delete;
+	AltScope& operator=(const AltScope&) = delete;
+
+private:
+	bool m_previous;
+};
+[[nodiscard]] inline bool AltActive() noexcept {
+	return detail::t_alt;
+}
+// The form a preparation uses for a program that has a rewrite: the frame's (EnvList), or the
+// other one inside an AltScope.
+[[nodiscard]] constexpr bool UseRewrittenFor(bool frame_listed, bool alt) noexcept {
+	return frame_listed != alt;
+}
+[[nodiscard]] inline bool UseRewritten(uint64_t hash) {
+	return UseRewrittenFor(EnvList().Listed(hash), AltActive());
 }
 
 struct Result {
@@ -575,8 +647,7 @@ inline Table& GetTable() {
 // known and `create` is false.
 inline const Entry* Registered(uint64_t hash, std::span<const uint32_t> code, bool create,
                                Result* created = nullptr) {
-	const auto& list = EnvList();
-	if (list.Empty() || code.empty() || !list.Listed(hash)) return nullptr;
+	if (!AnyListed() || code.empty() || !ListedAny(hash)) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
 	for (const auto& entry: table.entries) {
@@ -595,7 +666,7 @@ inline const Entry* Registered(uint64_t hash, std::span<const uint32_t> code, bo
 
 // The entry whose rewritten code `code` is (the same words), or null.
 inline const Entry* FindRewritten(uint64_t hash, std::span<const uint32_t> code) {
-	if (EnvList().Empty() || code.empty()) return nullptr;
+	if (!AnyListed() || code.empty()) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
 	for (const auto& entry: table.entries) {
@@ -603,6 +674,18 @@ inline const Entry* FindRewritten(uint64_t hash, std::span<const uint32_t> code)
 		    (entry->rewritten.data() == code.data() || std::ranges::equal(entry->rewritten, code))) {
 			return entry.get();
 		}
+	}
+	return nullptr;
+}
+
+// nps5 rylevels: the entry of a program (by its guest hash) that has a rewrite, or null (the
+// verifier asks with the drawn program's hash).
+inline const Entry* FindEntry(uint64_t hash) {
+	if (!AnyListed()) return nullptr;
+	auto&            table = detail::GetTable();
+	std::scoped_lock lock(table.mutex);
+	for (const auto& entry: table.entries) {
+		if (entry->hash == hash && !entry->rewritten.empty()) return entry.get();
 	}
 	return nullptr;
 }

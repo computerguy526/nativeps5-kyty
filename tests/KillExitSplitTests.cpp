@@ -65,6 +65,38 @@ void TestList() {
 	const auto all = KillExits::ParseList(" * ");
 	Check(all.all && all.Listed(1u) && !all.Empty(), "list: * lists every program");
 	Check(KillExits::ParseList("").Empty() && KillExits::ParseList(",,").Empty(), "list: empty");
+	// nps5 rylevels: `auto` = every program, the explicit offs, and an off that wins.
+	const auto autom = KillExits::ParseList("auto");
+	Check(autom.all && !autom.off && autom.Listed(0x1234u), "list: auto lists every program");
+	for (const char* off: {"0", "off", "none", " off ", "auto,off", "227b56e1c9a0820d;0"}) {
+		const auto l = KillExits::ParseList(off);
+		Check(l.off && l.Empty() && !l.Listed(0x227b56e1c9a0820dull),
+		      std::string("list: '") + off + "' is off");
+	}
+	Check(!KillExits::ParseList("00").Listed(0u) && KillExits::ParseList("00").Empty(),
+	      "list: a zero hash is no program");
+	// KYTY_KILL_EXITS_VERIFY: `1` = every program; the rest parses as the list.
+	Check(KillExits::ParseVerifyList("1").all, "verify list: 1 = every program");
+	Check(!KillExits::ParseVerifyList("10").all && KillExits::ParseVerifyList("10").Listed(0x10u),
+	      "verify list: other numbers are hashes");
+	Check(KillExits::ParseVerifyList("0").off && KillExits::ParseVerifyList("0").Empty(),
+	      "verify list: 0 = off");
+	// The form a preparation uses: the frame's choice, the other one inside an AltScope.
+	Check(KillExits::UseRewrittenFor(true, false) && !KillExits::UseRewrittenFor(false, false),
+	      "form: frame choice outside a scope");
+	Check(!KillExits::UseRewrittenFor(true, true) && KillExits::UseRewrittenFor(false, true),
+	      "form: the other one inside a scope");
+	Check(!KillExits::AltActive(), "alt scope: off by default");
+	{
+		const KillExits::AltScope outer;
+		Check(KillExits::AltActive(), "alt scope: on inside");
+		{
+			const KillExits::AltScope inner;
+			Check(KillExits::AltActive(), "alt scope: nested");
+		}
+		Check(KillExits::AltActive(), "alt scope: still on after the nested one");
+	}
+	Check(!KillExits::AltActive(), "alt scope: restored");
 }
 
 void TestGlyphShape() {

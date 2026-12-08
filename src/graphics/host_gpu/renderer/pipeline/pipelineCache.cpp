@@ -5842,7 +5842,8 @@ struct PipelineCache::ProgramCache {
 		if (source.kind == ShaderJournal::Kind::Pixel && params.back_code.empty()) {
 			KillExits::Result created;
 			if (const auto* entry = KillExits::Registered(source.hash, params.code, true, &created);
-			    entry != nullptr && !entry->rewritten.empty()) {
+			    entry != nullptr && !entry->rewritten.empty() &&
+			    KillExits::UseRewritten(source.hash)) {
 				params.code = entry->rewritten;
 				if (created.applied) {
 					PipelineCacheLog("Program cache: KYTY_KILL_EXITS PS 0x{:016x} rewritten for the "
