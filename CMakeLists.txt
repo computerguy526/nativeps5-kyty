@@ -1536,6 +1536,10 @@ target_include_directories(level_release_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(side_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SideHostReadbackTests.cpp")
 target_include_directories(side_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 ryrestart: KYTY_CP_FAULT_WRITERS raw-read sites (graphics/host_gpu/watchRange.h).
+add_executable(cp_read_site_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpReadSiteTests.cpp")
+target_include_directories(cp_read_site_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
 add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
 target_link_libraries(device_compat_tests Vulkan::Headers)
@@ -2287,6 +2291,7 @@ if(BUILD_TESTING)
 	add_test(NAME emit_split COMMAND $<TARGET_FILE:emit_split_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
 	add_test(NAME side_host_readback COMMAND $<TARGET_FILE:side_host_readback_tests>)
+	add_test(NAME cp_read_site COMMAND $<TARGET_FILE:cp_read_site_tests>)
 	add_test(NAME unmap_hot_drop COMMAND $<TARGET_FILE:unmap_hot_drop_tests>)
 	add_test(NAME image_exact_lookup
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-exact-lookup-only)
