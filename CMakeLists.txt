@@ -1694,6 +1694,14 @@ if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
 endif()
 # nps5 ryfence (KYTY_BDA_FENCE): V# extents, witness, certificate, fence and miss check
 # (renderer/cache/bdaFence.h + recompiler/ir/BdaFenceInfo.h, header only), with mutants. No GPU.
+# nps5 ryhitch2 (KYTY_UNMAP_HOST_READBACK): the unmap's writer-wait / host-copy / drop decision
+# (renderer/cache/unmapHostReadback.h, header only): golden table, GPU timeline model, mutants. No GPU.
+add_executable(unmap_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UnmapHostReadbackTests.cpp")
+target_include_directories(unmap_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(unmap_host_readback_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(unmap_host_readback_tests PRIVATE -fsanitize=address,undefined)
+endif()
 add_executable(bda_fence_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaFenceTests.cpp")
 target_include_directories(bda_fence_tests PRIVATE "${KYTY_SOURCE_DIR}")
 if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
@@ -2317,6 +2325,7 @@ if(BUILD_TESTING)
 	add_test(NAME stencil_record_target COMMAND $<TARGET_FILE:stencil_record_target_tests>)
 	add_test(NAME dcc_alias_exact COMMAND $<TARGET_FILE:dcc_alias_exact_tests>)
 	add_test(NAME unmap_drain_precise COMMAND $<TARGET_FILE:unmap_drain_precise_tests>)
+	add_test(NAME unmap_host_readback COMMAND $<TARGET_FILE:unmap_host_readback_tests>)
 	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
 	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
 	add_test(NAME stream_copy_audit COMMAND $<TARGET_FILE:stream_copy_audit_tests>)

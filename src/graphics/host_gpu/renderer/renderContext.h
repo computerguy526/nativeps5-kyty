@@ -244,6 +244,9 @@ private:
 	// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the drain part of an unmap
 	// of GPU-mapped memory (UnmapMemory's command; the invalidation after it is shared).
 	void UnmapDrainPrecise(uint64_t vaddr, uint64_t size, bool verify);
+	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h): the =1 drain of a range with GPU-dirty
+	// buffer bytes, or the writer wait / host copy / drop instead of it. GPU thread; returns the drain ns.
+	uint64_t UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drain_skip);
 
 	GraphicContext&           m_graphics;
 	RenderMutex               m_mutex;

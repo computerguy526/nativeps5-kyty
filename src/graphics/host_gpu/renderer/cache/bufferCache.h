@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/cache/sideHostReadback.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyMemo.h"
+#include "graphics/host_gpu/renderer/cache/unmapHostReadback.h"
 #include "graphics/host_gpu/writeTickMap.h"
 
 #include <array>
@@ -598,6 +599,46 @@ public:
 	// A reader of guest memory =2 has no precise query for: upload DMA host copies, KYTY_INPLACE
 	// windows, KYTY_BDA_LIVE_PAGES imported backing (the unmap keeps the full drain).
 	[[nodiscard]] bool HasUncheckedGuestReaders() const;
+	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h), GPU thread: the GPU-dirty bytes of a guest
+	// unmap's range, one part per cache buffer it touches. UnmapDirtyGather fills `parts` and returns the worst class,
+	// `unbacked` (no 16 KiB page under the parts' GPU-dirty bytes has a backing) and the newest writer tick.
+	struct UnmapPart {
+		uint64_t                                   begin = 0, end = 0; // guest range of the part
+		BufferId                                   buffer {};
+		uint64_t                                   buffer_begin = 0; // the buffer's guest address
+		UnmapHostReadback::PartFacts               facts;
+		UnmapHostReadback::Class                   cls = UnmapHostReadback::Class::Clean;
+		std::vector<std::pair<uint64_t, uint64_t>> ranges; // (buffer offset, size) of exact GPU-dirty bytes
+	};
+	struct UnmapGathered {
+		UnmapHostReadback::Class worst       = UnmapHostReadback::Class::Clean;
+		bool                     unbacked    = false;
+		uint64_t                 newest      = 0;
+		uint64_t                 current     = 0;
+		uint64_t                 known       = 0;
+		uint64_t                 first_dirty = 0; // first GPU-dirty byte (writer naming)
+	};
+	[[nodiscard]] UnmapGathered UnmapDirtyGather(uint64_t vaddr, uint64_t size, std::vector<UnmapPart>& parts);
+	// The action for the gathered parts: HostCopy (KYTY_FAULT_HOST_READBACK's copy, mode 1, per part), WaitThenCopy
+	// (mode 2: wait for the part's newest writer, then copy) or Drop (DropGpuPages over [vaddr, vaddr + size)).
+	// true: the range has no GPU-owned tracker page left (no full drain needed); bytes / wait_ns accumulate.
+	[[nodiscard]] bool UnmapDirtyExecute(uint64_t vaddr, uint64_t size, std::vector<UnmapPart>& parts,
+	                                     UnmapHostReadback::Action action, uint64_t& copied_bytes,
+	                                     uint64_t& dropped_bytes, uint64_t& wait_ns);
+	// verify: (address, bytes) the host copy would publish, read from the device buffers after the queued writers'
+	// waits; UnmapDirtyCompare reads them again (after the drain) and returns the differing bytes. unreadable: a part's
+	// buffer could not be read on the host.
+	struct UnmapSnapshot {
+		std::vector<std::pair<uint64_t, std::vector<uint8_t>>> bytes;
+		uint64_t                                               unreadable = 0;
+		uint64_t                                               wait_ns    = 0;
+	};
+	[[nodiscard]] UnmapSnapshot UnmapDirtySnapshot(const std::vector<UnmapPart>& parts);
+	[[nodiscard]] uint64_t      UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t& first_miss);
+	// Whether any 16 KiB guest page under the parts' GPU-dirty bytes has a backing now.
+	[[nodiscard]] bool UnmapDirtyBacked(const std::vector<UnmapPart>& parts) const;
+	// The newest recorded GPU buffer write over `vaddr` (KYTY_CP_FAULT_WRITERS=1): false when none.
+	[[nodiscard]] bool NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const;
 	// GPU thread (KYTY_DIRECT_READ_WAIT): waits until no queued backing publication covers the
 	// range, so a direct read of guest memory sees the bytes a download in flight is about to
 	// publish.

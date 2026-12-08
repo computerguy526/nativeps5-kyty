@@ -3823,6 +3823,208 @@ BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_beg
 	return result;
 }
 
+// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (unmapHostReadback.h): the unmap's GPU-dirty bytes, per cache buffer part.
+// The facts are TryHostReadback's (same guards, same exact ranges on GPU-owned tracker pages, same newest tick), taken
+// without a copy so that the unmap can classify every part first.
+BufferCache::UnmapGathered BufferCache::UnmapDirtyGather(uint64_t vaddr, uint64_t size,
+                                                         std::vector<UnmapPart>& parts) {
+	using UnmapHostReadback::Class;
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	parts.clear();
+	UnmapGathered g;
+	g.current        = m_scheduler.CurrentTick();
+	const auto end   = vaddr + size;
+	const bool unbounded =
+	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	auto it = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	bool any_owned = false;
+	for (; it != m_buffers.end() && it->first < end; ++it) {
+		auto&      buffer = m_slot_buffers[it->second];
+		const auto begin  = std::max(buffer.CpuAddress(), vaddr);
+		const auto finish = std::min(buffer.CpuAddress() + buffer.Size(), end);
+		if (begin >= finish) {
+			continue;
+		}
+		UnmapPart part;
+		part.begin            = begin;
+		part.end              = finish;
+		part.buffer           = it->second;
+		part.buffer_begin     = buffer.CpuAddress();
+		const auto bytes      = finish - begin;
+		auto&      p          = part.facts;
+		p.gpu_owned           = m_memory_tracker.IsRegionGpuModified(begin, bytes);
+		p.aligned             = ((begin | finish) % TRACKER_PAGE_SIZE) == 0;
+		p.current             = g.current;
+		if (p.gpu_owned && p.aligned) {
+			p.unbounded_pending = unbounded;
+			p.pending = HasPendingBackingPublication(begin, bytes) || OverlapsPendingSideReadback(begin, finish);
+			p.gpu_image          = m_texture_cache.IsRegionGpuModified(begin, bytes);
+			uint64_t   newest       = m_write_tick_floor;
+			const auto buffer_begin = buffer.CpuAddress();
+			m_memory_tracker.ForEachDownloadRange<false>(
+			    begin, bytes, [&](uint64_t address, uint64_t size_in) noexcept {
+				    m_gpu_modified_ranges.ForEachInRange(address, size_in, [&](uint64_t start_in, uint64_t end_in) {
+					    part.ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
+					    newest = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
+				    });
+			    });
+			p.has_dirty = !part.ranges.empty();
+			p.newest    = newest;
+			if (p.has_dirty) {
+				(void)m_scheduler.IsFree(newest); // refreshes the known GPU tick when needed
+				if (g.first_dirty == 0) {
+					g.first_dirty = buffer_begin + part.ranges.front().first;
+				}
+			}
+			p.known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			g.newest = std::max(g.newest, p.has_dirty ? newest : 0);
+		}
+		any_owned |= p.gpu_owned;
+		part.cls = UnmapHostReadback::Classify(p);
+		g.worst  = UnmapHostReadback::Worst(g.worst, part.cls);
+		parts.push_back(std::move(part));
+	}
+	g.known    = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	// Unbacked: GPU-owned parts exist, their GPU-dirty bytes are known, and none of their 16 KiB pages has a backing.
+	g.unbacked = any_owned && g.worst != Class::NoDirty && g.worst != Class::Unaligned && !UnmapDirtyBacked(parts);
+	return g;
+}
+
+bool BufferCache::UnmapDirtyBacked(const std::vector<UnmapPart>& parts) const {
+	constexpr uint64_t GuestPage = 0x4000;
+	bool               checked   = false;
+	for (const auto& part: parts) {
+		if (!part.facts.gpu_owned) {
+			continue;
+		}
+		if (part.ranges.empty()) {
+			return true; // nothing exact to look at: assume backed
+		}
+		const auto buffer_begin = part.buffer_begin;
+		for (const auto& [offset, bytes]: part.ranges) {
+			const auto first = Common::AlignDown(buffer_begin + offset, GuestPage);
+			for (uint64_t page = first; page < buffer_begin + offset + bytes; page += GuestPage) {
+				const auto probe = std::max(page, buffer_begin + offset);
+				uint8_t    byte  = 0;
+				checked          = true;
+				if (Libs::LibKernel::Memory::TryReadBacking(probe, &byte, 1)) {
+					return true;
+				}
+			}
+		}
+	}
+	return !checked;
+}
+
+bool BufferCache::UnmapDirtyExecute(uint64_t vaddr, uint64_t size, std::vector<UnmapPart>& parts,
+                                    UnmapHostReadback::Action action, uint64_t& copied_bytes,
+                                    uint64_t& dropped_bytes, uint64_t& wait_ns) {
+	using UnmapHostReadback::Action;
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	if (action == Action::Drop) {
+		// As DiscardForHostOverwrite's body: nothing pending over the range (the unmap refused those), the GPU-dirty
+		// runs of whole tracker pages leave the GPU-dirty set, the pages become CPU-dirty.
+		const auto span = HostOverwriteDiscard::WholePages(vaddr, size, TRACKER_PAGE_SIZE);
+		if (span.Empty() || span.first != vaddr || span.end != vaddr + size) {
+			return false;
+		}
+		dropped_bytes += HostOverwriteDiscard::DropGpuPages(
+		    m_memory_tracker, m_gpu_modified_ranges, vaddr, size, [this](uint64_t address, uint64_t bytes) noexcept {
+			    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
+			    m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+		    });
+		return !m_memory_tracker.IsRegionGpuModified(vaddr, size);
+	}
+	if (action != Action::HostCopy && action != Action::WaitThenCopy) {
+		return false;
+	}
+	const auto mode =
+	    action == Action::WaitThenCopy ? SideHostReadback::Mode::WaitWriter : SideHostReadback::Mode::Complete;
+	for (auto& part: parts) {
+		if (!part.facts.gpu_owned) {
+			continue;
+		}
+		const auto result = TryHostReadback(part.begin, part.end, m_slot_buffers[part.buffer], mode);
+		wait_ns += result.wait_ns;
+		if (!result.copied) {
+			return false; // the full drain takes the rest
+		}
+		copied_bytes += result.bytes;
+	}
+	return !m_memory_tracker.IsRegionGpuModified(vaddr, size);
+}
+
+BufferCache::UnmapSnapshot BufferCache::UnmapDirtySnapshot(const std::vector<UnmapPart>& parts) {
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	UnmapSnapshot snap;
+	for (const auto& part: parts) {
+		if (!part.facts.gpu_owned || part.ranges.empty()) {
+			continue;
+		}
+		if (part.cls == UnmapHostReadback::Class::Queued) {
+			// mode 2's wait: the part's newest writer, not the backlog.
+			const auto start = ReadFaultDiag::NowNs();
+			m_scheduler.GetMasterSemaphore().Wait(part.facts.newest);
+			snap.wait_ns += ReadFaultDiag::NowNs() - start;
+		}
+		const auto& buffer       = m_slot_buffers[part.buffer];
+		const auto  buffer_begin = buffer.CpuAddress();
+		const bool  read         = buffer.ReadHostRanges(part.ranges, [&](uint64_t offset, const uint8_t* data,
+		                                                                  uint64_t bytes) {
+            snap.bytes.emplace_back(buffer_begin + offset, std::vector<uint8_t>(data, data + bytes));
+        });
+		if (!read) {
+			snap.unreadable++;
+		}
+	}
+	return snap;
+}
+
+uint64_t BufferCache::UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t& first_miss) {
+	EXIT_IF(!GuestGpu::IsGpuThread());
+	uint64_t differing = 0;
+	first_miss         = 0;
+	for (const auto& [address, before]: snapshot.bytes) {
+		const auto* owner = m_page_table.Find(address >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+			continue;
+		}
+		const auto& buffer = m_slot_buffers[*owner];
+		if (!buffer.IsInBounds(address, before.size())) {
+			continue;
+		}
+		(void)buffer.ReadHostRanges({{buffer.Offset(address), before.size()}},
+		                            [&](uint64_t, const uint8_t* data, uint64_t bytes) {
+			                            for (uint64_t i = 0; i < bytes && i < before.size(); i++) {
+				                            if (data[i] != before[i]) {
+					                            differing++;
+					                            if (first_miss == 0) {
+						                            first_miss = address + i;
+					                            }
+				                            }
+			                            }
+		                            });
+	}
+	return differing;
+}
+
+bool BufferCache::NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const {
+	const size_t count = m_cp_fault_writers.size();
+	for (size_t i = 0; i < count; i++) {
+		const auto& w = m_cp_fault_writers[(m_cp_fault_writer_next + count - 1 - i) % count];
+		if (w.size != 0 && vaddr >= w.vaddr && vaddr < w.vaddr + w.size) {
+			hash = w.hash;
+			kind = w.kind != nullptr ? w.kind : "?";
+			tick = w.tick;
+			return true;
+		}
+	}
+	return false;
+}
+
 bool BufferCache::TrySideHostReadback(uint64_t vaddr, uint64_t size) {
 	using SideHostReadback::Action;
 	using SideHostReadback::Refusal;
