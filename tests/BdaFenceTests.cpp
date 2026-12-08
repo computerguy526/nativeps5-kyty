@@ -6,6 +6,7 @@
 // OOB_SELECT 1/2 as bounded, a certificate that skips the value compare, a context compare that
 // ignores bindings. No GPU, no game data.
 #include "graphics/host_gpu/renderer/cache/bdaFence.h"
+#include "graphics/host_gpu/renderer/cache/bdaFenceExact.h"
 
 #include <cstdio>
 #include <map>
@@ -541,6 +542,219 @@ void TestBoundedLine() {
 
 } // namespace
 
+
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT: the fence of a dispatch from its own witness log (V# entries only).
+void TestOwnFence() {
+	const auto info    = TableInfo();
+	auto       entries = TableEntries(3, 0x5000);
+	auto       more    = TableEntries(5, 0x9000);
+	more[0][1]         = 0x44; // the second job's record
+	entries.insert(entries.end(), more.begin(), more.end());
+	auto own = OwnFence(info, entries, static_cast<uint32_t>(entries.size()), 16384);
+	Check(own.ok && own.ranges.size() == 2 && own.Contains(0x4000005000ull) && own.Contains(0x40000097fcull) &&
+	          !own.Contains(0x4000007000ull),
+	      "own fence: the union of the logged V#s' extents");
+	// No context is needed: an incomplete or changed context does not matter for the dispatch's own log.
+	auto with_ctx = BuildWitness(info, TableContext(), entries, static_cast<uint32_t>(entries.size()), 16384);
+	Check(with_ctx.why == Why::Valid && BuildFence(info, with_ctx).ranges == own.ranges,
+	      "own fence: same as the fence of the full witness");
+	Check(!OwnFence(info, entries, 20000, 16384).ok, "own fence: an overflowed log gives none");
+	auto truncated = entries;
+	truncated.pop_back();
+	Check(!OwnFence(info, truncated, static_cast<uint32_t>(entries.size()), 16384).ok,
+	      "own fence: fewer entries than logged gives none");
+	auto shape = entries;
+	shape[2][0] = IRF::Tag(EntryKind::Vsharp, 7); // a V# source the program does not have
+	Check(!OwnFence(info, shape, static_cast<uint32_t>(shape.size()), 16384).ok, "own fence: unknown V# source gives none");
+	auto badcount  = entries;
+	badcount[2][3] = 3; // a V# entry must carry four words
+	Check(!OwnFence(info, badcount, static_cast<uint32_t>(badcount.size()), 16384).ok,
+	      "own fence: a V# entry without four words gives none");
+	auto unbounded = entries;
+	const auto v1  = MakeVsharp(0x4000005000ull, 0, 0x800, 1); // OOB_SELECT 1: offset not bounded
+	unbounded[2]   = {IRF::Tag(EntryKind::Vsharp, 0), 0, 0, 4, v1[0], v1[1], v1[2], v1[3]};
+	Check(!OwnFence(info, unbounded, static_cast<uint32_t>(unbounded.size()), 16384).ok,
+	      "own fence: an unbounded V# extent gives none");
+	auto ineligible     = info;
+	ineligible.eligible = false;
+	Check(!OwnFence(ineligible, entries, static_cast<uint32_t>(entries.size()), 16384).ok, "own fence: ineligible gives none");
+	auto empty = OwnFence(info, {}, 0, 16384);
+	Check(empty.ok && empty.ranges.empty(), "own fence: an empty log gives an empty fence");
+	std::vector<uint64_t> pages {0x4000004000ull};
+	Check(CheckWrites(empty, pages, 16384, {}, false).Any(), "own fence: a written page outside an empty fence misses");
+	// The settle takes only page bytes inside the own fence (bdaFenceExact.h on the normalized ranges).
+	const auto exact = Libs::Graphics::BdaFenceExact::Normalize(own.ranges);
+	Check(Libs::Graphics::BdaFenceExact::BytesInside(exact, 0x4000004000ull, 0x4000008000ull) == 0x804,
+	      "own fence: 0x804 of the 16 KiB page are taken (V# 0x800 bytes + last dword widening)");
+}
+
+// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: certificate against earlier witnesses.
+void TestWitnessHistory() {
+	const auto info = TableInfo();
+	std::map<uint64_t, uint32_t> memory {{0x4100000040ull, 3}, {0x4200000030ull, 0x5000}, {0x4200000050ull, 0x9000}};
+	const auto read = [&](uint64_t a, uint32_t& v) {
+		const auto it = memory.find(a);
+		if (it == memory.end()) return false;
+		v = it->second;
+		return true;
+	};
+	const auto e9   = TableEntries(3, 0x5000);
+	const auto w9   = BuildWitness(info, TableContext(0x1000, 0x4100000000ull, {16, 9, 1}), e9, static_cast<uint32_t>(e9.size()), 16384);
+	const auto e10  = TableEntries(5, 0x9000);
+	auto       c10  = TableContext(0x1000, 0x4100000000ull, {16, 10, 1});
+	c10.bindings[0].second[2] = 0x1100; // the job binding grew with the job count
+	const auto w10  = BuildWitness(info, c10, e10, static_cast<uint32_t>(e10.size()), 16384);
+	WitnessHistory h;
+	h.Push(w9, 8);
+	h.Push(Witness {}, 8); // an invalid witness is not kept
+	Check(h.Size() == 1, "history: only valid witnesses are kept");
+	uint32_t tries = 0;
+	// Newest witness is w10 (10 jobs); the dispatch is back to 9 jobs with the same records: w9 certifies.
+	Check(Certify(w10, TableContext(), read) == Why::Context, "history: the newest witness (other job count) fails: context");
+	Check(h.Find(TableContext(), read, 8, tries) == 0 && tries == 1, "history: the earlier 9-job witness certifies");
+	// Relocated ring binding: the 9-job records at the new base certify too.
+	memory[0x4100010040ull] = 3;
+	Check(h.Find(TableContext(0x1000, 0x4100010000ull), read, 8, tries) == 0, "history: moved binding, same bytes: certifies");
+	memory[0x4100010040ull] = 4;
+	Check(h.Find(TableContext(0x1000, 0x4100010000ull), read, 8, tries) == -1 && tries == 1,
+	      "history: moved binding, other job record: no certificate");
+	// A table word the earlier dispatch read changed: no stale fence.
+	memory[0x4200000030ull] = 0x6000;
+	Check(h.Find(TableContext(), read, 8, tries) == -1, "history: a witnessed table word changed: no certificate");
+	memory[0x4200000030ull] = 0x5000;
+	// Only witnesses with the same context are tried; none: 0 tries.
+	Check(h.Find(TableContext(0x1004), read, 8, tries) == -1 && tries == 0, "history: user data changed: nothing tried");
+	auto incomplete       = TableContext();
+	incomplete.incomplete = true;
+	Check(h.Find(incomplete, read, 8, tries) == -1 && tries == 0, "history: incomplete context: nothing tried");
+	// Repeats move to the front; capacity bounds the list; max_tries bounds the work.
+	h.Push(w10, 8);
+	h.Push(w9, 8);
+	Check(h.Size() == 2 && SameShape(h.At(0), w9) && SameShape(h.At(1), w10), "history: a repeat moves to the front");
+	auto w9moved = w9;
+	w9moved.context.bindings[0].second[0] += 0x100; // the same shape at another ring slot
+	h.Push(w9moved, 8);
+	Check(h.Size() == 2, "history: the same shape at a moved binding is one entry");
+	for (uint32_t i = 0; i < 12; i++) {
+		auto e  = TableEntries(i % 8u, 0x1000u * (i + 1u));
+		auto ci = TableContext(0x1000, 0x4100000000ull, {16, 20u + i, 1});
+		h.Push(BuildWitness(info, ci, e, static_cast<uint32_t>(e.size()), 16384), 8);
+	}
+	Check(h.Size() == 8, "history: capacity 8");
+	h.Trim(3);
+	Check(h.Size() == 3, "history: trim to a smaller capacity");
+	Check(h.Find(TableContext(0x1000, 0x4100000000ull, {16, 31, 1}), read, 0, tries) == -1 && tries == 0,
+	      "history: max_tries 0 tries nothing");
+}
+
+// End to end: jobs[g] for g < count selects slot -> table V#; the job count moves between 2..4 (dispatch size and
+// the job binding's num_records with it), records change, the ring moves, earlier GPU work rewrites job words.
+// Whenever the history certifies, the dispatch's stores stay in the fence of that witness; a mutant history
+// that ignores the value compare (any same-context witness) is caught.
+void TestHistoryScheduleModel() {
+	uint64_t valid = 0, by_history = 0, invalid = 0, misses = 0, mutant_misses = 0;
+	auto     info = TableInfo();
+	for (uint32_t seed = 0; seed < 2000; seed++) {
+		std::mt19937_64 rng(seed + 77u);
+		uint64_t       job_base = 0x4100000000ull;
+		const uint64_t table    = 0x4200000000ull;
+		std::map<uint64_t, uint32_t> memory;
+		for (uint32_t g = 0; g < 4; g++) memory[job_base + 4u * g] = static_cast<uint32_t>(rng() % 8u);
+		for (uint32_t s = 0; s < 8; s++) memory[table + 16u * s] = 0x1000u * (s + 1u);
+		std::vector<bool> gpu_pending(4, false);
+		uint32_t          count = 4;
+		const auto ctx_of = [&](uint64_t base, uint32_t n) {
+			auto c = TableContext(0x1000, base, {16, n, 1});
+			c.bindings[0].second[2] = 4u * n; // num_records follows the job count
+			return c;
+		};
+		Witness        previous;
+		WitnessHistory history;
+		std::vector<Witness> all; // the mutant's pool
+		for (int step = 0; step < 16; step++) {
+			const auto change = rng() % 7u;
+			if (change == 0) memory[job_base + 4u * (rng() % 4u)] = static_cast<uint32_t>(rng() % 8u);
+			if (change == 1) memory[table + 16u * (rng() % 8u)] = 0x1000u * static_cast<uint32_t>(1u + rng() % 16u);
+			if (change == 2) gpu_pending[rng() % 4u] = true;
+			if (change == 3 || change == 4) count = 2u + static_cast<uint32_t>(rng() % 3u); // the camera moved
+			if (change == 5) {
+				const bool copy = rng() % 2u == 0;
+				const auto next = job_base + 0x10000u;
+				for (uint32_t g = 0; g < 4; g++) {
+					memory[next + 4u * g] = copy ? memory[job_base + 4u * g] : static_cast<uint32_t>(rng() % 8u);
+				}
+				job_base = next;
+			}
+			const auto ctx  = ctx_of(job_base, count);
+			const auto read = [&](uint64_t a, uint32_t& v) {
+				if (a >= job_base && a < job_base + 16u && gpu_pending[(a - job_base) / 4u]) return false;
+				const auto it = memory.find(a);
+				if (it == memory.end()) return false;
+				v = it->second;
+				return true;
+			};
+			auto     why  = Certify(previous, ctx, read);
+			Fence    fence = why == Why::Valid ? BuildFence(info, previous) : Fence {};
+			bool     hist  = false;
+			uint32_t tries = 0;
+			if (why != Why::Valid) {
+				const int found = history.Find(ctx, read, 8, tries);
+				if (found >= 0) {
+					fence = BuildFence(info, history.At(static_cast<size_t>(found)));
+					why   = Why::Valid;
+					hist  = true;
+				}
+			}
+			// Mutant: the newest same-context witness of the whole run, no word check.
+			Fence mutant;
+			for (auto it = all.rbegin(); it != all.rend(); ++it) {
+				if (SameExceptBindingBases(it->context, ctx) || it->context == ctx) {
+					mutant = BuildFence(info, *it);
+					break;
+				}
+			}
+			for (uint32_t g = 0; g < 4; g++) {
+				if (gpu_pending[g]) {
+					memory[job_base + 4u * g] = static_cast<uint32_t>(rng() % 8u);
+					gpu_pending[g]             = false;
+				}
+			}
+			std::vector<Entry>    entries;
+			std::vector<uint64_t> stores;
+			for (uint32_t g = 0; g < count; g++) {
+				const auto slot = memory[job_base + 4u * g] % 8u;
+				const auto word = memory[table + 16u * slot];
+				entries.push_back({IRF::Tag(EntryKind::Bound, 0), 4u * g, 0, 1, memory[job_base + 4u * g], 0, 0, 0});
+				const uint64_t at = table + 16u * slot;
+				entries.push_back({IRF::Tag(EntryKind::Address, 1), static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32u), 1, word, 0, 0, 0});
+				const auto v = MakeVsharp(0x4000000000ull + word, 0, 0x800, 3);
+				entries.push_back({IRF::Tag(EntryKind::Vsharp, 0), 0, 0, 4, v[0], v[1], v[2], v[3]});
+				stores.push_back(0x4000000000ull + word + 4u * (rng() % 0x200u));
+			}
+			if (why == Why::Valid) {
+				valid++;
+				by_history += hist ? 1u : 0u;
+				misses += CheckWrites(fence, {}, 16384, stores, false).Any() ? 1u : 0u;
+			} else {
+				invalid++;
+			}
+			if (mutant.ok) mutant_misses += CheckWrites(mutant, {}, 16384, stores, false).Any() ? 1u : 0u;
+			// Own fence of this dispatch (KYTY_BDA_SYNC_EXACT) always holds its stores.
+			const auto own = OwnFence(info, entries, static_cast<uint32_t>(entries.size()), 16384);
+			misses += own.ok && !CheckWrites(own, {}, 16384, stores, false).Any() ? 0u : 1u;
+			auto next = BuildWitness(info, ctx, entries, static_cast<uint32_t>(entries.size()), 16384);
+			history.Push(std::move(previous), 8);
+			previous = next;
+			all.push_back(next);
+		}
+	}
+	Check(valid > 5000 && by_history > 1000 && invalid > 1000,
+	      "history model: newest, history and failed certificates all occur (" + std::to_string(valid) + " valid, " +
+	          std::to_string(by_history) + " by history, " + std::to_string(invalid) + " not)");
+	Check(misses == 0, "history model: 0 stores outside a certified or own fence (" + std::to_string(misses) + ")");
+	Check(mutant_misses > 0, "history model: a history without the word check misses (caught: " + std::to_string(mutant_misses) + ")");
+}
+
 int main() {
 	TestExtentRules();
 	TestModeOneMutant();
@@ -556,6 +770,9 @@ int main() {
 	TestUnboundedMark();
 	TestUnboundedScheduleModel();
 	TestBoundedLine();
+	TestOwnFence();
+	TestWitnessHistory();
+	TestHistoryScheduleModel();
 	std::printf("bda_fence_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

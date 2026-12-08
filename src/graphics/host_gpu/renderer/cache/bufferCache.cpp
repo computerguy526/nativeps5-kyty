@@ -10498,6 +10498,40 @@ static uint64_t LazyNowNsForFence() {
 	                                 .count());
 }
 
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT=0|1|verify|exit (live, default 0; bdaFence.h OwnFence): a SYNCHRONOUS
+// settle (no certificate: Rayman's job programs while the camera moves, the job count changes every few
+// frames) takes GPU ownership of only the written pages' bytes inside the fence of its own witness log
+// (the V#s it logged), not the whole 16 KiB pages; with no own fence (ineligible, overflowed log, unbounded
+// V#) or a written page / logged store outside it (F7), the whole pages as before. The whole-page grab made
+// every draw reading constants or code that share those pages fail its prepared certificate (certunclean:
+// the serial path, 5-36k per 10 s while walking) until the CertSettle sweep published the pages.
+// verify (2): 1, then the written pages' bytes outside the fence are compared buffer vs backing (a
+// difference is a store outside the own fence: counted, logged); exit (3): stop at the first one.
+static Live::Switch g_bda_sync_exact("KYTY_BDA_SYNC_EXACT", [](const char* value) -> int64_t {
+	return static_cast<int64_t>(BdaFenceExact::ParseMode(value));
+});
+// nps5 ryhitch KYTY_BDA_FENCE_HISTORY=<n>|count (live, default 0; bdaFence.h WitnessHistory): with
+// KYTY_BDA_FENCE=1, a settle whose certificate against the program's newest witness fails (context, value,
+// unreadable) is certified against the n (1..16) newest earlier valid witnesses of the program whose
+// context matches up to binding bases. count: the history is kept (8) and tried, but only counted (the
+// settle stays synchronous): the hit rate at the cost of the extra guest reads.
+static Live::Switch g_bda_fence_history("KYTY_BDA_FENCE_HISTORY", [](const char* value) -> int64_t {
+	if (value == nullptr || value[0] == '\0') return 0;
+	if (std::strcmp(value, "count") == 0) return -8;
+	const auto n = std::strtol(value, nullptr, 10);
+	return n <= 0 ? 0 : n > 16 ? 16 : n;
+});
+struct BdaSyncExactCounters {
+	uint64_t sync = 0, exact = 0, nofence = 0, miss = 0, page_bytes = 0, exact_bytes = 0;
+	uint64_t verified = 0, checked_bytes = 0, skipped_bytes = 0, diffs = 0, diff_bytes = 0;
+	uint64_t hist_failed = 0, hist_tries = 0, hist_valid = 0, hist_would = 0, hist_ns = 0;
+};
+static BdaSyncExactCounters g_bda_sync_exact_window;
+static size_t BdaFenceHistoryCapacity() {
+	const auto v = g_bda_fence_history.Get();
+	return static_cast<size_t>(v < 0 ? -v : v);
+}
+
 void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32_t>* fence_info,
                                   const BdaFence::Context* fence_context) {
 	EXIT_IF(!BdaWritesEnabled());
@@ -10619,10 +10653,60 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 			    ranges));
 		}
 	}
+	// nps5 ryhitch KYTY_BDA_SYNC_EXACT: the written pages' bytes inside this dispatch's own fence only.
+	BdaFenceExact::Ranges sync_exact;
+	bool                  sync_exact_on = false;
+	const auto            sync_mode     = static_cast<BdaFenceExact::Mode>(g_bda_sync_exact.Get());
+	if (sync_mode != BdaFenceExact::Mode::Off && fence_check.active && fence_check.program != nullptr &&
+	    fence_check.program->has_info) {
+		auto& st = g_bda_sync_exact_window;
+		st.sync++;
+		const auto own = BdaFence::OwnFence(fence_check.program->info, writes.witness, writes.witness_logged,
+		                                    static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		// A lost store-log part (log_overflow / log_tail) cannot be checked against the fence: whole pages.
+		if (!own.ok || writes.overflow || writes.log_overflow != 0 || writes.log_tail != 0) {
+			st.nofence++;
+		} else {
+			std::vector<uint64_t> stores;
+			stores.reserve(writes.stores.size());
+			for (const auto& store: writes.stores) {
+				stores.push_back(store.Address());
+			}
+			const auto miss = BdaFence::CheckWrites(own, writes.pages, CACHING_PAGESIZE, stores, writes.overflow);
+			if (miss.Any()) {
+				st.miss++;
+				static uint32_t miss_lines = 0;
+				if (miss_lines < 16u) {
+					miss_lines++;
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "BdaSyncExact: CS 0x{:016x}: {} written page(s), {} store dword(s) outside its own fence (first 0x{:x}): "
+					    "whole pages\n",
+					    shader_hash, miss.cache_pages, miss.store_dwords, miss.first));
+				}
+			} else {
+				sync_exact    = BdaFenceExact::Normalize(own.ranges);
+				sync_exact_on = true;
+				st.exact++;
+				written.ForEach([&](uint64_t start, uint64_t end) {
+					st.page_bytes += end - start;
+					st.exact_bytes += BdaFenceExact::BytesInside(sync_exact, start, end);
+				});
+			}
+		}
+	}
 	uint64_t settled_pages = 0;
 	written.ForEach([&](uint64_t start, uint64_t end) {
-		SettleBdaWrittenRange(start, end - start, shader_hash, settled_pages);
+		if (sync_exact_on) {
+			BdaFenceExact::ForEachInside(sync_exact, start, end, [&](uint64_t b, uint64_t e) {
+				SettleBdaWrittenRange(b, e - b, shader_hash, settled_pages);
+			});
+		} else {
+			SettleBdaWrittenRange(start, end - start, shader_hash, settled_pages);
+		}
 	});
+	if (sync_exact_on && sync_mode >= BdaFenceExact::Mode::Verify) {
+		VerifyBdaSyncExact(shader_hash, written, sync_exact);
+	}
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettlePages, settled_pages);
 	if (learn) {
 		auto& history = m_bda_predict[shader_hash];
@@ -10710,6 +10794,7 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 	} else {
 		w.eligible++;
 		const auto start = std::chrono::steady_clock::now();
+		const BdaFence::Witness* certified_by = &program.last; // the witness whose V#s give the fence
 		if (context == nullptr) {
 			check.why = BdaFence::Why::Context;
 		} else {
@@ -10747,10 +10832,33 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 					    BdaFence::WhyName(words_only)));
 				}
 			}
+			// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the newest certifying earlier witness of the program.
+			if ((check.why == BdaFence::Why::Context || check.why == BdaFence::Why::Value ||
+			     check.why == BdaFence::Why::Unreadable) &&
+			    g_bda_fence_history.Get() != 0 && program.history.Size() != 0) {
+				const auto hist_start = std::chrono::steady_clock::now();
+				auto&      hs         = g_bda_sync_exact_window;
+				uint32_t   tries      = 0;
+				const int  found      = program.history.Find(*context, read, BdaFenceHistoryCapacity(), tries);
+				hs.hist_failed++;
+				hs.hist_tries += tries;
+				if (found >= 0) {
+					if (g_bda_fence_history.Get() > 0) {
+						hs.hist_valid++;
+						check.why     = BdaFence::Why::Valid;
+						certified_by  = &program.history.At(static_cast<size_t>(found));
+					} else {
+						hs.hist_would++;
+					}
+				}
+				hs.hist_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                        std::chrono::steady_clock::now() - hist_start)
+				                                        .count());
+			}
 			m_bda_fence_certifying = false;
 		}
 		if (check.why == BdaFence::Why::Valid) {
-			check.fence = BdaFence::BuildFence(*info, program.last);
+			check.fence = BdaFence::BuildFence(*info, *certified_by);
 			if (!check.fence.ok) {
 				check.why = BdaFence::Why::Extent;
 			}
@@ -10848,6 +10956,10 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 				    would.ranges.size(), vs));
 			}
 		}
+		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the replaced witness stays a certificate candidate.
+		if (g_bda_fence_history.Get() != 0) {
+			program.history.Push(std::move(program.last), BdaFenceHistoryCapacity());
+		}
 		program.last = std::move(next);
 		w.witness_entries += writes.witness_logged;
 		w.witness_entries_max = std::max<uint64_t>(w.witness_entries_max, writes.witness_logged);
@@ -10907,6 +11019,18 @@ void BufferCache::PrintBdaFenceLine() {
 		                    "checked {} KiB, skipped {} KiB, diffs {} ({} B)\n",
 		                    seconds, g_bda_fence_exact.Get(), st.settles, st.exact_bytes / 1024u, st.page_bytes / 1024u,
 		                    st.verified, st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs, st.diff_bytes);
+		st = {};
+	}
+	{
+		// nps5 ryhitch KYTY_BDA_SYNC_EXACT / KYTY_BDA_FENCE_HISTORY
+		auto& st = g_bda_sync_exact_window;
+		text += fmt::format("BdaSyncExact {:.0f}s: mode {} | sync settles {} exact {} nofence {} miss {} | owned {} KiB of {} KiB "
+		                    "pages | verify {} settles, checked {} KiB, skipped {} KiB, diffs {} ({} B) | history {}: failed "
+		                    "certificates {} tries {} valid {} would {} ({:.3f} ms)\n",
+		                    seconds, g_bda_sync_exact.Get(), st.sync, st.exact, st.nofence, st.miss, st.exact_bytes / 1024u,
+		                    st.page_bytes / 1024u, st.verified, st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs,
+		                    st.diff_bytes, g_bda_fence_history.Get(), st.hist_failed, st.hist_tries, st.hist_valid,
+		                    st.hist_would, static_cast<double>(st.hist_ns) / 1e6);
 		st = {};
 	}
 	{
@@ -11180,6 +11304,69 @@ void BufferCache::VerifyBdaFenceExact(const BdaLazySettle::Pending& pending) {
 	});
 }
 
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify|exit (GPU thread, right after a synchronous settle: its dispatch
+// completed and the bytes inside its own fence were taken). In the written pages, the bytes outside that fence
+// that are neither CPU-dirty, GPU-dirty, pending a publication nor under a GPU-modified image must hold the
+// same bytes in the cache buffer and in the backing; a difference is a store of the dispatch outside the fence
+// of its own logged V#s.
+void BufferCache::VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written, const BdaFenceExact::Ranges& exact) {
+	constexpr uint64_t kBlock = 256;
+	auto&              st     = g_bda_sync_exact_window;
+	st.verified++;
+	const auto mode = static_cast<BdaFenceExact::Mode>(g_bda_sync_exact.Get());
+	written.ForEach([&](uint64_t page_begin, uint64_t page_end) {
+		BdaFenceExact::ForEachOutside(exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
+			uint64_t next = begin;
+			for (uint64_t at = begin; at < end; at = next) {
+				next              = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
+				const auto  n     = next - at;
+				const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
+				if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
+				    HasPendingBackingPublication(at, n) || m_texture_cache.IsRegionGpuModified(at, n) ||
+				    owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				const auto& buffer  = m_slot_buffers[*owner];
+				const auto* backing = static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
+				if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				uint64_t   differing = 0;
+				const bool read      = buffer.ReadHostRanges(
+                    {{buffer.Offset(at), n}}, [&](uint64_t, const uint8_t* data, uint64_t size) {
+                        for (uint64_t i = 0; i < size; i++) {
+                            differing += data[i] != backing[i] ? 1u : 0u;
+                        }
+                    });
+				if (!read) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				st.checked_bytes += n;
+				if (differing == 0) {
+					continue;
+				}
+				st.diffs++;
+				st.diff_bytes += differing;
+				static uint32_t logged = 0;
+				if (logged < 32u) {
+					logged++;
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "BdaSyncExact verify: CS 0x{:016x}: {} byte(s) of 0x{:x}+0x{:x} differ between the buffer and the "
+					    "backing outside its own fence ({} ranges)\n",
+					    shader_hash, differing, at, n, exact.size()));
+				}
+				if (mode == BdaFenceExact::Mode::VerifyExit) {
+					EXIT("KYTY_BDA_SYNC_EXACT=exit: CS 0x%016" PRIx64 " bytes outside its own fence differ at 0x%016" PRIx64 "\n",
+					     shader_hash, at);
+				}
+			}
+		});
+	});
+}
+
 void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check,
                                            const BdaFence::Context* context) {
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
@@ -11275,6 +11462,10 @@ void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, co
 	if (program.has_info && program.info.eligible) {
 		BdaFence::Context fallback;
 		fallback.incomplete = true;
+		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the replaced witness stays a certificate candidate.
+		if (g_bda_fence_history.Get() != 0) {
+			program.history.Push(std::move(program.last), BdaFenceHistoryCapacity());
+		}
 		program.last = BdaFence::BuildWitness(program.info, record.has_context ? record.context : fallback,
 		                                      writes.witness, writes.witness_logged,
 		                                      static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));

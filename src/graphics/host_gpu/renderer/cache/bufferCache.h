@@ -763,6 +763,8 @@ private:
 		uint32_t                 diag_lines = 0;  // verify diagnostics lines printed for this program
 		std::array<uint64_t, BdaFence::WhyCount> why {};
 		uint64_t                 fence_bytes = 0;
+		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: earlier valid witnesses (newest first, `last` not included).
+		BdaFence::WitnessHistory history;
 	};
 	struct BdaFenceCheck {
 		bool               active = false;
@@ -780,6 +782,9 @@ private:
 	void SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check, const BdaFence::Context* context);
 	// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify (bdaFenceExact.h): the bytes outside a finished settle's fence.
 	void VerifyBdaFenceExact(const BdaLazySettle::Pending& pending);
+	// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify: after a synchronous settle that took only its own fence's bytes,
+	// the bytes of the written pages outside that fence (bdaFence.h OwnFence).
+	void VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written, const BdaFenceExact::Ranges& exact);
 	void BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes);
 	struct BdaFencePendingContext {
 		uint64_t          hash = 0, tick = 0;

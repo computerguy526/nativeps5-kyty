@@ -512,6 +512,79 @@ struct Fence {
 	return fence;
 }
 
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT (live, default 0): the fence of a dispatch from its OWN witness log,
+// read after a synchronous settle (the dispatch completed). Only the logged V# entries are used: the
+// fence premise (every store goes through a logged V#, its bytes inside VsharpExtent) needs no
+// certificate for the dispatch that logged them, so it holds whatever the context did (a job-count
+// change, a moved word). Not ok (no fence: the caller settles the whole written pages as before) for an
+// ineligible program, a log that overflowed the witness, an entry the program info does not describe,
+// or a V# whose extent is not bounded. An empty log gives an empty fence (every written page then
+// misses it in CheckWrites).
+[[nodiscard]] inline Fence OwnFence(const Info& info, std::span<const Entry> entries, uint32_t logged, uint32_t capacity) {
+	if (!info.eligible || logged > capacity || entries.size() < std::min(logged, capacity)) return {};
+	Witness w;
+	for (const auto& e: entries) {
+		if (ShaderRecompiler::IR::BdaFence::TagKind(e[0]) != EntryKind::Vsharp) continue;
+		const auto site = ShaderRecompiler::IR::BdaFence::TagSite(e[0]);
+		if (site >= info.sources.size() || e[3] != 4u) return {};
+		const Vsharp v {site, {e[4], e[5], e[6], e[7]}};
+		if (std::find(w.vsharps.begin(), w.vsharps.end(), v) == w.vsharps.end()) w.vsharps.push_back(v);
+	}
+	return BuildFence(info, w);
+}
+
+// nps5 ryhitch KYTY_BDA_FENCE_HISTORY=<n> (live, default 0): the certificate (F2) holds for ANY earlier
+// witness of the program, not only the newest one: equal host-checked sources (the bindings may have
+// moved) and every word that dispatch's decision read still holding its value give the same V#s as that
+// dispatch computed. While the camera moves, the job count of Rayman's per-frame BDA programs changes
+// every few frames (a context change: synchronous settle); a count the program had a little earlier
+// certifies against the witness of that dispatch. History keeps the newest `capacity` VALID witnesses
+// other than the program's `last`, one per shape (context except binding bases, words, V#s): a repeat
+// moves to the front instead of filling the list.
+[[nodiscard]] inline bool SameShape(const Witness& a, const Witness& b) {
+	if (a.why != Why::Valid || b.why != Why::Valid) return false;
+	if (!(a.context == b.context) && !SameExceptBindingBases(a.context, b.context)) return false;
+	return a.address_words == b.address_words && a.bound == b.bound && a.vsharps == b.vsharps;
+}
+
+class WitnessHistory {
+public:
+	// `w` is the witness the program's `last` replaces (only a valid one is kept).
+	void Push(Witness w, size_t capacity) {
+		if (capacity == 0 || w.why != Why::Valid) return;
+		for (size_t i = 0; i < m_items.size(); i++) {
+			if (SameShape(m_items[i], w)) {
+				m_items.erase(m_items.begin() + static_cast<std::ptrdiff_t>(i));
+				break;
+			}
+		}
+		m_items.insert(m_items.begin(), std::move(w));
+		if (m_items.size() > capacity) m_items.resize(capacity);
+	}
+	void Trim(size_t capacity) {
+		if (m_items.size() > capacity) m_items.resize(capacity);
+	}
+	[[nodiscard]] size_t         Size() const { return m_items.size(); }
+	[[nodiscard]] const Witness& At(size_t i) const { return m_items[i]; }
+	// The newest history witness that certifies `now` (-1: none). `tries` counts the Certify calls made
+	// (only witnesses whose context matches up to binding bases are tried; at most `max_tries`).
+	template <typename Read>
+	[[nodiscard]] int Find(const Context& now, Read&& read, size_t max_tries, uint32_t& tries) const {
+		tries = 0;
+		if (now.incomplete) return -1;
+		for (size_t i = 0; i < m_items.size() && tries < max_tries; i++) {
+			const auto& w = m_items[i];
+			if (!(w.context == now) && !SameExceptBindingBases(w.context, now)) continue;
+			tries++;
+			if (Certify(w, now, read) == Why::Valid) return static_cast<int>(i);
+		}
+		return -1;
+	}
+
+private:
+	std::vector<Witness> m_items; // newest first
+};
+
 // F7: written cache pages (page_size granules; a set page means some byte in it was written) and
 // logged store dwords outside the fence.
 struct Miss {
