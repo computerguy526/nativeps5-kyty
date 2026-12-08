@@ -7086,10 +7086,65 @@ static const VerifyVsbRequest& VerifyVsb() {
 	return request;
 }
 
+// ryvel: what the draw itself bound for one of its VS buffers (PreparedBindings: the descriptor's
+// buffer and offset plus the packed memory-offset byte), so a copy reads the bytes the draw read
+// (a fresh ObtainBuffer may upload newer guest bytes first).
+struct VsbBoundRef {
+	vk::Buffer buffer;
+	uint64_t   offset   = 0; // buffer offset of `address`
+	uint64_t   address  = 0; // guest address of the binding
+	uint64_t   range    = 0; // bytes from `offset` that the binding covers
+	[[nodiscard]] bool Covers(uint64_t guest, uint64_t bytes) const {
+		return buffer && guest >= address && guest - address + bytes <= range;
+	}
+};
+static VsbBoundRef VsbBound(const PreparedBindings* prepared, uint32_t index) {
+	VsbBoundRef ref;
+	if (prepared == nullptr || prepared->runtime == nullptr || prepared->runtime->program == nullptr ||
+	    index >= prepared->buffers.size() || index >= prepared->buffer_sources.size()) {
+		return ref;
+	}
+	const auto& layout = prepared->runtime->program->bindings;
+	const auto& desc   = prepared->buffers[index];
+	uint32_t    adjust = 0;
+	const auto  dword  = layout.memory_offset_dword + index / 4u;
+	if (index < layout.memory_offset_count && dword < prepared->shader_data.size()) {
+		adjust = (prepared->shader_data[dword] >> ((index % 4u) * 8u)) & 0xffu;
+	}
+	if (desc.buffer == nullptr || desc.range == VK_WHOLE_SIZE || desc.range <= adjust) return ref;
+	ref.buffer  = desc.buffer;
+	ref.offset  = desc.offset + adjust;
+	ref.address = prepared->buffer_sources[index].address;
+	ref.range   = desc.range - adjust;
+	return ref;
+}
+// A copy from a raw bound buffer into a download buffer (global barriers around it).
+static void VsbRawCopy(CommandBuffer& command, vk::Buffer source, uint64_t source_offset,
+                       const Buffer& destination, uint64_t destination_offset, uint64_t size) {
+	command.EndRendering();
+	const auto              native = command.HelperSink();
+	vk::MemoryBarrier before;
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+	                       vk::DependencyFlags {}, 1, &before, 0, nullptr, 0, nullptr);
+	const vk::BufferCopy copy {source_offset, destination_offset, size};
+	native.copyBuffer(source, destination.Handle(), 1, &copy);
+	vk::MemoryBarrier after;
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eMemoryRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::DependencyFlags {}, 1, &after, 0, nullptr, 0, nullptr);
+}
+
 // ryvel: the deref windows of one draw (see above). Called with VerifyVsbDraw's mutex held.
+// With `bound` (the draw's own pool binding) the "GPU" view is the bytes the draw read (flag bit 3);
+// otherwise a fresh ObtainBuffer of the window.
 static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_t frame,
                            uint32_t draw_index, uint64_t vs_hash, uint64_t pool_base,
-                           const VsbDeref::Request& deref, std::vector<VsbDeref::Window> selected) {
+                           const VsbDeref::Request& deref, std::vector<VsbDeref::Window> selected,
+                           const VsbBoundRef& bound) {
 	// a byte ring (64 MiB) shared by every captured draw: no slot is reused before its frame completed
 	constexpr uint64_t             RingBytes = 64ull << 20;
 	static std::unique_ptr<Buffer> download;
@@ -7107,12 +7162,24 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 	// per window: bit 0 guest read (bit 2: through the backing alias), bit 1 GPU bytes copied
 	auto  flags = std::make_shared<std::vector<uint8_t>>(count * 2u, 0);
 	auto& cache = context.GetBufferCache();
+	// The draw's own bytes first: an ObtainBuffer below may record an upload of newer guest bytes.
+	for (size_t i = 0; i < count; i++) {
+		for (uint32_t which = 0; which < 2u; which++) {
+			const auto& w    = (*windows)[i];
+			const auto  addr = pool_base + (which == 0 ? w.cur_offset : w.prev_offset);
+			if (bound.Covers(addr, wb)) {
+				VsbRawCopy(buffer, bound.buffer, bound.offset + (addr - bound.address), *download,
+				           slot_at + (i * 2u + which) * wb, wb);
+				(*flags)[i * 2u + which] |= 2u | 8u;
+			}
+		}
+	}
 	for (size_t i = 0; i < count; i++) {
 		for (uint32_t which = 0; which < 2u; which++) {
 			const auto& w    = (*windows)[i];
 			const auto  addr = pool_base + (which == 0 ? w.cur_offset : w.prev_offset);
 			const auto  at   = (i * 2u + which) * wb;
-			uint8_t     f    = 0;
+			uint8_t     f    = (*flags)[i * 2u + which];
 			if (LibKernel::Memory::TryReadBacking(addr, guest->data() + at, wb)) {
 				f |= 1u;
 			} else if (const auto* alias = LibKernel::Memory::GuestBackingAlias(addr, wb);
@@ -7120,7 +7187,9 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 				std::memcpy(guest->data() + at, alias, wb);
 				f |= 5u;
 			}
-			const auto [source, offset] = cache.ObtainBuffer(addr, wb, false);
+			const auto [source, offset] =
+			    (f & 8u) != 0 ? std::pair<Buffer*, uint64_t> {nullptr, 0}
+			                  : cache.ObtainBuffer(addr, wb, false);
 			if (source != nullptr) {
 				download->CopyFrom(buffer, *source, offset, slot_at + at, wb,
 				                   vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eHostRead,
@@ -7238,11 +7307,12 @@ static bool VerifyVsbWanted(RenderContext& context, uint64_t hash) {
 }
 
 static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const DrawCallInfo& draw,
-                          const DrawRenderState& state) {
+                          const DrawRenderState& state, std::span<PreparedBindings* const> stages) {
 	constexpr uint64_t             MaxBytes = 256 * 1024;
 	constexpr uint32_t             Slots    = 64;
 	static std::mutex              mutex;
 	static std::unique_ptr<Buffer> download;
+	static std::unique_ptr<Buffer> bound_download; // ryvel: the draw's own bytes of each buffer
 	static uint32_t                next_slot  = 0;
 	static int64_t                 last_frame = -1;
 	static uint32_t                ordinal    = 0;
@@ -7262,6 +7332,15 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 	if (download == nullptr) {
 		download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
 		                                    MemoryUsage::Download, 0, AllFlags, MaxBytes * Slots);
+		bound_download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
+		                                          MemoryUsage::Download, 0, AllFlags, MaxBytes * Slots);
+	}
+	const PreparedBindings* vertex_prepared = nullptr;
+	for (auto* prepared: stages) {
+		if (prepared != nullptr && prepared->runtime != nullptr && prepared->runtime->program == program) {
+			vertex_prepared = prepared;
+			break;
+		}
 	}
 	auto& cache = context.GetBufferCache();
 	for (const auto index: VerifyVsb().buffers) {
@@ -7280,6 +7359,14 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			const auto* alias = LibKernel::Memory::GuestBackingAlias(base, bytes);
 			if (alias == nullptr) continue;
 			std::memcpy(guest->data(), alias, bytes);
+		}
+		// ryvel: the draw's own bytes of this buffer, before any ObtainBuffer below.
+		const auto bound      = VsbBound(vertex_prepared, index);
+		const auto bound_slot = next_slot % Slots;
+		const bool bound_ok   = bound.Covers(base, bytes);
+		if (bound_ok) {
+			VsbRawCopy(buffer, bound.buffer, bound.offset + (base - bound.address), *bound_download,
+			           uint64_t {bound_slot} * MaxBytes, bytes);
 		}
 		if (deref.enabled && index == VerifyVsb().buffers.front()) {
 			uint32_t pool_index = deref.pool_index;
@@ -7304,7 +7391,7 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 				    draw.instance_count != 0 ? uint64_t {draw.instance_count} : UINT64_MAX);
 				if (pool.Base48() != 0 && !windows.empty()) {
 					VerifyVsbDeref(context, buffer, frame, draw_index, vs_hash, pool.Base48(), deref,
-					               std::move(windows));
+					               std::move(windows), VsbBound(vertex_prepared, pool_index));
 				}
 			}
 		}
@@ -7317,9 +7404,15 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 		                   vk::AccessFlagBits::eHostRead);
 		const auto inst = draw.instance_count;
 		context.GetCommandScheduler().DeferOperation(
-		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst, vs_hash] {
+		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst, vs_hash, bound_ok] {
 			    download->Invalidate(uint64_t {slot} * MaxBytes, bytes);
 			    const auto* gpu = download->Mapped().data() + uint64_t {slot} * MaxBytes;
+			    // ryvel: the draw's own bytes (its bound buffer), compared with the guest's at recording.
+			    const uint8_t* drew = nullptr;
+			    if (bound_ok) {
+				    bound_download->Invalidate(uint64_t {slot} * MaxBytes, bytes);
+				    drew = bound_download->Mapped().data() + uint64_t {slot} * MaxBytes;
+			    }
 			    // KYTY_DRAW_VERIFY_VSB_DIR=<folder>: the GPU bytes are also written to a file per
 			    // draw and buffer.
 			    if (const auto* dir = std::getenv("KYTY_DRAW_VERIFY_VSB_DIR");
@@ -7330,8 +7423,25 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 					    std::fwrite(gpu, 1, bytes, f);
 					    std::fclose(f);
 				    }
+				    if (drew != nullptr) {
+					    const auto bpath = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}_bound.bin", dir,
+					                                   frame, draw_index, vs_hash, index, base, stride);
+					    if (auto* f = std::fopen(bpath.c_str(), "wb"); f != nullptr) {
+						    std::fwrite(drew, 1, bytes, f);
+						    std::fclose(f);
+					    }
+				    }
 			    }
 			    const uint32_t record = stride != 0 ? stride : 16u;
+			    uint32_t       bound_diff = 0, bound_first = UINT32_MAX;
+			    if (drew != nullptr) {
+				    for (uint64_t k = 0; k < bytes / record; k++) {
+					    if (std::memcmp(drew + k * record, guest->data() + k * record, record) != 0) {
+						    if (bound_first == UINT32_MAX) bound_first = static_cast<uint32_t>(k);
+						    bound_diff++;
+					    }
+				    }
+			    }
 			    uint32_t       diff = 0, first = UINT32_MAX;
 			    const uint64_t records = bytes / record;
 			    for (uint64_t k = 0; k < records; k++) {
@@ -7367,9 +7477,25 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			    std::string text =
 			        fmt::format("VsbVerify: frame={} #{} vs={:016x} vsb{} base=0x{:x} stride={} records={} "
 			                    "inst={} clean={} diff={} "
-			                    "guest_changed_by_completion={} gpu_max_abs={:g} gpu_non_finite={}",
+			                    "guest_changed_by_completion={} gpu_max_abs={:g} gpu_non_finite={} "
+			                    "bound={} bound_diff={}",
 			                    frame, draw_index, vs_hash, index, base, stride, records, inst,
-			                    clean ? 1 : 0, diff, now_diff, max_abs, non_finite);
+			                    clean ? 1 : 0, diff, now_diff, max_abs, non_finite, drew != nullptr ? 1 : 0,
+			                    bound_diff);
+			    if (bound_diff != 0) {
+				    text += fmt::format(" bound_first={} drew:", bound_first);
+				    for (uint32_t w = 0; w < std::min<uint32_t>(record, 32u) / 4u; w++) {
+					    uint32_t value = 0;
+					    std::memcpy(&value, drew + uint64_t {bound_first} * record + w * 4u, 4);
+					    text += fmt::format(" {:08x}", value);
+				    }
+				    text += " guest:";
+				    for (uint32_t w = 0; w < std::min<uint32_t>(record, 32u) / 4u; w++) {
+					    uint32_t value = 0;
+					    std::memcpy(&value, guest->data() + uint64_t {bound_first} * record + w * 4u, 4);
+					    text += fmt::format(" {:08x}", value);
+				    }
+			    }
 			    if (diff != 0) {
 				    text += fmt::format(" first={} gpu:", first);
 				    for (uint32_t w = 0; w < std::min<uint32_t>(record, 32u) / 4u; w++) {
@@ -9567,7 +9693,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	    VerifyVsbWanted(m_context, state.vertex_info[0].stage.program->shader_hash)) [[unlikely]] {
 		buffer.EndRendering();
 		m_run_active = false;
-		VerifyVsbDraw(m_context, buffer, draw, state);
+		VerifyVsbDraw(m_context, buffer, draw, state, stages);
 	}
 	// KYTY_PASS_DUMP (renderCompute.cpp): the draw and the targets it wrote.
 	if (PassDump::Capturing()) {
