@@ -147,7 +147,105 @@ int main() {
 	{
 		CHECK(std::strcmp(ViolationName(Violation::BufferOverrun), "buffer-overrun") == 0);
 		CHECK(std::strcmp(ViolationName(Violation::AspectMask), "aspect-mask") == 0);
+		CHECK(std::strcmp(ViolationName(Violation::StagingSlices), "staging-slices") == 0);
 		CHECK(std::strcmp(ViolationName(Violation::Count), "?") == 0);
+	}
+	// 8. ryrtfault3: image copies on KosmicKrisp's texture -> buffer -> texture path (formats differ). Synthetic 3D
+	//    volume 160x90x30 of 4-byte texels: KK allocates one 57,600-byte slice and copies 30 (1,728,000 bytes).
+	{
+		CopyImageSide a3;
+		a3.is_3d = true, a3.format = 98 /* R32_SFLOAT */, a3.layers = 1;
+		CopyImageSide b3 = a3;
+		b3.format        = 100 /* R32_UINT */;
+		ImageCopy r;
+		r.src_aspect = r.dst_aspect = AspectColor;
+		r.w = 160, r.h = 90, r.d = 30;
+		CHECK(ThroughBuffer(a3, b3));
+		CHECK(!ThroughBuffer(a3, a3));
+		CHECK(ThroughBufferSlices(r, a3, b3) == 30u);
+		CHECK(ThroughBufferSlices(r, a3, a3) == 1u); // same format: texture -> texture, correct as is
+		const auto bytes = ThroughBufferBytes(r, a3, b3, 1, 1, 4);
+		CHECK(bytes.allocated == 57600u && bytes.used == 1728000u);
+		// Slices: depth 1, z advanced on both sides, layers untouched (3D).
+		r.src_z = 2, r.dst_z = 5;
+		bool ok = true;
+		for (uint32_t i = 0; i < 30; i++) {
+			const auto s = ThroughBufferSlice(r, a3, b3, i);
+			ok = ok && s.d == 1 && s.src_z == 2 + int32_t(i) && s.dst_z == 5 + int32_t(i) && s.w == 160 &&
+			     s.h == 90 && s.src_base_layer == 0 && s.src_layer_count == 1 && s.dst_layer_count == 1;
+			// Each slice fits KK's one-slice buffer.
+			const auto sb = ThroughBufferBytes(s, a3, b3, 1, 1, 4);
+			ok            = ok && sb.used == sb.allocated && ThroughBufferSlices(s, a3, b3) == 1u;
+		}
+		CHECK(ok);
+		// Different sample counts also take the buffer path.
+		CopyImageSide ms = a3;
+		ms.samples       = 4;
+		CHECK(ThroughBuffer(a3, ms));
+		// Depth 1: nothing to split.
+		ImageCopy one = r;
+		one.d         = 1;
+		CHECK(ThroughBufferSlices(one, a3, b3) == 1u);
+		// Empty and absurd regions are left to Vulkan.
+		ImageCopy empty = r;
+		empty.w         = 0;
+		CHECK(ThroughBufferSlices(empty, a3, b3) == 1u);
+		ImageCopy huge = r;
+		huge.d         = kMaxSlices + 1;
+		CHECK(ThroughBufferSlices(huge, a3, b3) == 1u);
+		huge.d = kMaxSlices;
+		CHECK(ThroughBufferSlices(huge, a3, b3) == kMaxSlices);
+	}
+	// 9. 2D <-> 3D on the buffer path: one 2D layer per 3D slice.
+	{
+		CopyImageSide two;
+		two.is_3d = false, two.format = 37 /* RGBA8_UNORM */, two.layers = 8;
+		CopyImageSide three;
+		three.is_3d = true, three.format = 98, three.layers = 1;
+		ImageCopy r;
+		r.src_aspect = r.dst_aspect = AspectColor;
+		r.src_base_layer = 2, r.src_layer_count = 6, r.dst_layer_count = 1;
+		r.dst_z = 1;
+		r.w = 64, r.h = 64, r.d = 6;
+		CHECK(ThroughBufferSlices(r, two, three) == 6u);
+		bool ok = true;
+		for (uint32_t i = 0; i < 6; i++) {
+			const auto s = ThroughBufferSlice(r, two, three, i);
+			ok = ok && s.d == 1 && s.src_base_layer == 2 + i && s.src_layer_count == 1 && s.src_z == 0 &&
+			     s.dst_z == 1 + int32_t(i) && s.dst_base_layer == 0 && s.dst_layer_count == 1;
+		}
+		CHECK(ok);
+		// VK_REMAINING_ARRAY_LAYERS resolves against the image: layers 2..7 = 6.
+		ImageCopy rem       = r;
+		rem.src_layer_count = kRemainingLayers;
+		CHECK(ThroughBufferSlices(rem, two, three) == 6u);
+		// 3D -> 2D layers: the destination layer count drives it.
+		ImageCopy back;
+		back.src_aspect = back.dst_aspect = AspectColor;
+		back.src_z = 3, back.dst_base_layer = 1, back.dst_layer_count = 4;
+		back.w = 64, back.h = 64, back.d = 4;
+		CHECK(ThroughBufferSlices(back, three, two) == 4u);
+		const auto s3 = ThroughBufferSlice(back, three, two, 3);
+		CHECK(s3.src_z == 6 && s3.dst_base_layer == 4 && s3.dst_layer_count == 1 && s3.d == 1 &&
+		      s3.src_layer_count == 1);
+		// 2D -> 2D on the buffer path: KK sizes layers correctly, never split.
+		CopyImageSide two_b = two;
+		two_b.format        = 44 /* BGRA8_UNORM */;
+		ImageCopy flat;
+		flat.src_aspect = flat.dst_aspect = AspectColor;
+		flat.src_layer_count = flat.dst_layer_count = 8;
+		flat.w = 32, flat.h = 32, flat.d = 1;
+		CHECK(ThroughBufferSlices(flat, two, two_b) == 1u);
+		const auto fb = ThroughBufferBytes(flat, two, two_b, 1, 1, 4);
+		CHECK(fb.allocated == 32u * 32u * 4u * 8u && fb.used == fb.allocated);
+		// Block formats: BC slice bytes count 4x4 blocks (synthetic 3D BC 16-byte blocks, 30x30 -> 8x8 blocks).
+		ImageCopy bc;
+		bc.src_aspect = bc.dst_aspect = AspectColor;
+		bc.w = 30, bc.h = 30, bc.d = 3;
+		CopyImageSide three_b = three;
+		three_b.format        = 146 /* BC7_UNORM, any other format */;
+		const auto bb         = ThroughBufferBytes(bc, three, three_b, 4, 4, 16);
+		CHECK(bb.allocated == 64u * 16u && bb.used == 3u * 64u * 16u);
 	}
 	std::printf("CopyGuardTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;

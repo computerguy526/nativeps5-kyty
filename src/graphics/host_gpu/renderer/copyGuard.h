@@ -24,6 +24,12 @@ namespace Libs::Graphics::CopyGuard {
 	return Mode() != 0;
 }
 
+// ryrtfault3 KYTY_COPY_SLICES=1 (default off; also on with KYTY_COPY_GUARD=2): vkCmdCopyImage regions between images
+// of different formats / sample counts that span several slices (3D depth, 2D <-> 3D) are recorded as one region per
+// slice. KosmicKrisp copies those through a temporary buffer sized for one slice and writes the other slices past it
+// (copyGuardLogic.h ThroughBufferSlices). Only the image registry and the vkCmdCopyImage hook are installed for it.
+[[nodiscard]] bool SlicesEnabled() noexcept;
+
 // Registry (no-ops while off). A handle registered again replaces the old entry (Vulkan reuses handles).
 void NoteBuffer(vk::Buffer buffer, uint64_t size) noexcept;
 void ForgetBuffer(vk::Buffer buffer) noexcept;
@@ -46,6 +52,8 @@ void ForgetImage(vk::Image image) noexcept;
 // vkCmdCopyImageToBuffer are checked ("vk"), so copies recorded on raw command-buffer handles (not through
 // CommandSink) and buffers created outside Buffer / tiler scratch are covered too. With the CP recorder a CommandSink
 // copy is checked twice (encode "sink" + replay "vk"); only a "vk" report without a "sink" twin is a raw-handle copy.
+// vkCmdCopyImage is hooked too (ryrtfault3): "staging-slices" report (KYTY_COPY_GUARD >= 1) and the per-slice split
+// (SlicesEnabled). With only KYTY_COPY_SLICES=1: vkCreateImage / vkDestroyImage + vkCmdCopyImage, nothing else.
 void InstallHooks() noexcept;
 
 } // namespace Libs::Graphics::CopyGuard
