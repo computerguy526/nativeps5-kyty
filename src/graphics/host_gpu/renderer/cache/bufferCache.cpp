@@ -4618,8 +4618,10 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 	                     ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull) ^ site_key;
 	auto& stats = m_cp_fault_stats[key];
 	if (stats.faults == 0) {
-		stats.site   = site;
-		stats.detail = detail;
+		stats.site         = site;
+		stats.detail       = detail;
+		stats.writer_vaddr = writer != nullptr ? writer->vaddr : 0;
+		stats.writer_size  = writer != nullptr ? writer->size : 0;
 		stats.sample = vaddr;
 		stats.kind   = writer != nullptr ? writer->kind : "none";
 		stats.tick_delta =
@@ -4648,7 +4650,8 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		const auto& s = rows[i].second;
 		std::printf(
 		    "  CpFaultWriters: %llu faults %.1f ms sample 0x%016llx written by %s 0x%016llx "
-		    "(%lld ticks before the first fault), last op %s 0x%016llx site %s 0x%016llx\n",
+		    "(%lld ticks before the first fault), last op %s 0x%016llx site %s 0x%016llx "
+		    "writer range 0x%llx+0x%llx\n",
 		    static_cast<unsigned long long>(s.faults), static_cast<double>(s.ns) * 1e-6,
 		    static_cast<unsigned long long>(s.sample), s.kind,
 		    static_cast<unsigned long long>(
@@ -4658,7 +4661,9 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		         0xc2b2ae3d27d4eb4full)),
 		    static_cast<long long>(s.tick_delta), s.reader_kind,
 		    static_cast<unsigned long long>(s.reader), s.site,
-		    static_cast<unsigned long long>(s.detail));
+		    static_cast<unsigned long long>(s.detail),
+		    static_cast<unsigned long long>(s.writer_vaddr),
+		    static_cast<unsigned long long>(s.writer_size));
 	}
 	std::fflush(stdout);
 	m_cp_fault_stats.clear();
