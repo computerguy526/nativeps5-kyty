@@ -567,8 +567,10 @@ public:
 	[[nodiscard]] std::optional<BufferContentRevision> GetContentRevision(uint64_t vaddr,
 	                                                                    uint64_t size);
 	// Invalidate retained results before commands whose writes cannot be bounded to one buffer.
-	// Also disables side readbacks until the current recording is submitted.
-	void InvalidateContentRevisions();
+	// Also disables side readbacks until the current recording is submitted. writer_hash: the one
+	// address-writing program of the command (0: several or unknown), so a certified lazy fence
+	// settle of that program can undo the unbounded mark (KYTY_BDA_FENCE_BOUNDED, bdaFence.h F8).
+	void InvalidateContentRevisions(uint64_t writer_hash = 0);
 	// KYTY_UNMAP_HOT_DROP=1 (default off; unmapHotDrop.h): the guest unmaps the range. Its hot
 	// pages return to normal tracking and their shadows are forgotten, so no later settle or
 	// hot-page collection reads pages that no longer exist. Returns the hot pages dropped. GPU
@@ -1823,6 +1825,7 @@ private:
 	size_t       m_write_tick_prune_size = 1024;
 	// Recording tick that holds an unbounded (address) GPU writer; 0 when none.
 	uint64_t     m_unbounded_write_tick  = 0;
+	BdaFence::UnboundedMark m_unbounded_mark; // nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED)
 	uint64_t     m_unbounded_write_serial = 0;
 	std::unique_ptr<SideReadbackState> m_side;
 	// Eager readback publication (GPU thread): read-hot pages, and the early-submission request a

@@ -561,6 +561,8 @@ struct Counters {
 	uint64_t ctx_incomplete = 0, ctx_user_data = 0, ctx_srt = 0, ctx_groups = 0, ctx_bind_base = 0, ctx_bind_other = 0;
 	uint64_t words_only_valid = 0, vsharp_same = 0, vsharp_changed = 0, would_fence_bytes = 0, would_fences = 0;
 	uint64_t relocated = 0; // valid certificates whose bindings moved (read at the new bases)
+	// F8 (KYTY_BDA_FENCE_BOUNDED): lazy settles whose unbounded mark was undone / kept (not their own or re-marked).
+	uint64_t bounded = 0, bounded_kept = 0;
 	uint64_t                       miss_settles = 0, miss_cache_pages = 0, miss_store_dwords = 0;
 	uint64_t                       witness_entries = 0, witness_entries_max = 0, witness_words = 0;
 	uint64_t                       certify_ns = 0;
@@ -579,7 +581,7 @@ struct Counters {
 inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, double seconds) {
 	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
 	const auto w = [&](Why why) { return u(c.why[static_cast<size_t>(why)]); };
-	return std::snprintf(
+	const int  n = std::snprintf(
 	    out, cap,
 	    "BdaFence %.0fs: mode %s | settles %llu eligible %llu cert valid %llu lazy %llu sticky-new %llu flips gated %llu (first %llu ineligible %llu empty %llu "
 	    "overflow %llu shape %llu conflict %llu context %llu value %llu unreadable %llu extent %llu) | fences %llu "
@@ -596,6 +598,13 @@ inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, doubl
 	    u(c.witness_entries_max), u(c.witness_words), static_cast<double>(c.certify_ns) / 1e6, u(c.read_age[0]),
 	    u(c.read_age[1]), u(c.read_age[2]), u(c.read_age[3]), u(c.write_age[0]), u(c.write_age[1]),
 	    u(c.write_age[2]), u(c.write_age[3]), u(c.raw_age[0]), u(c.raw_age[1]), u(c.raw_age[2]), u(c.raw_age[3]));
+	// F8 (KYTY_BDA_FENCE_BOUNDED): only when it acted, so the line keeps its form otherwise.
+	if (n > 0 && static_cast<size_t>(n) < cap && (c.bounded != 0 || c.bounded_kept != 0)) {
+		const int m = std::snprintf(out + n, cap - static_cast<size_t>(n), " | bounded %llu kept %llu", u(c.bounded),
+		                            u(c.bounded_kept));
+		return m > 0 ? n + m : n;
+	}
+	return n;
 }
 
 // The verify diagnostics line ("BdaFence diag 10s: ...").
@@ -610,6 +619,43 @@ inline int FormatDiagLine(char* out, size_t cap, const Counters& c, double secon
 	                     u(c.vsharp_changed), u(c.would_fences != 0 ? c.would_fence_bytes / c.would_fences / 1024u : 0u),
 	                     u(c.would_fences), u(c.relocated));
 }
+
+// F8 bounded writer (KYTY_BDA_FENCE_BOUNDED=1 with KYTY_BDA_FENCE=1, nps5 rynext; live, default 0). A commit
+// with an address-writing program marks the recording "unbounded" (BufferCache::InvalidateContentRevisions:
+// its bytes carry no writer tick, so no side readback may skip the recording, and clean reads, page lifts,
+// false-sharing writes and certificate publications wait for it). A synchronous settle drains that recording
+// at once; a lazy settle on a certified fence leaves it pending for the whole GPU backlog, so every command-
+// processor read of GPU-written bytes in the same recording drains the GPU (Rayman rnx1: ~1 full drain/f,
+// 6 ms/f in draw commit). With the certificate the dispatch writes only inside its fence, and R1 already made
+// those pages GPU-owned with this recording's writer tick: it is not unbounded. RestoreForFence undoes the
+// mark the certified dispatch made, but only while that mark is the newest one (another address writer
+// marked after it, or a mark by an unknown program, keeps the recording unbounded). The unbounded serial
+// (image ordering) and the content-revision invalidations of the mark stay (conservative).
+struct UnboundedMark {
+	uint64_t prev  = 0; // the unbounded writer tick before the mark
+	uint64_t tick  = 0; // the tick the mark set
+	uint64_t hash  = 0; // the address-writing program of the mark (0: several or unknown)
+	bool     valid = false;
+
+	// A commit with address-writing program(s): `unbounded` becomes `current` (as before F8).
+	void Mark(uint64_t& unbounded, uint64_t current, uint64_t writer_hash) noexcept {
+		prev      = unbounded;
+		tick      = current;
+		hash      = writer_hash;
+		valid     = writer_hash != 0;
+		unbounded = current;
+	}
+	// The certified lazy settle of `writer_hash`: true (and `unbounded` back to the value before the mark) when
+	// the newest mark is this program's own and nothing re-marked since. Consumes the mark either way.
+	bool RestoreForFence(uint64_t& unbounded, uint64_t writer_hash) noexcept {
+		const bool own = valid && writer_hash != 0 && hash == writer_hash && unbounded == tick;
+		valid          = false;
+		if (own) {
+			unbounded = prev;
+		}
+		return own;
+	}
+};
 
 // F5 flip gate (KYTY_BDA_FENCE_FLIP=gate with KYTY_BDA_FENCE=1): a flip recorded while lazy settles are
 // pending completes (VideoOut::CompleteFlip, its guest-visible point) only after the GPU thread finished

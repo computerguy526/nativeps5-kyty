@@ -7317,10 +7317,20 @@ void RenderExecutor::CommitBindingsSideEffects(CommandBuffer&                   
 	// metadata-inspection memo created during preparation of this same command.
 	// Read-only BDA access leaves contents unchanged; tracked descriptor writes carry
 	// their own canonical-buffer revisions.
-	if (std::ranges::any_of(prepared_bindings, [](const auto* prepared) {
-		    return prepared->runtime->program->has_address_writes;
-	    })) {
-		m_context.GetBufferCache().InvalidateContentRevisions();
+	// nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED): the mark names its one address-writing program, so that
+	// program's certified lazy fence settle can undo it (bdaFence.h UnboundedMark).
+	{
+		uint32_t address_writers = 0;
+		uint64_t writer_hash     = 0;
+		for (const auto* prepared: prepared_bindings) {
+			if (prepared->runtime->program->has_address_writes) {
+				address_writers++;
+				writer_hash = prepared->runtime->program->shader_hash;
+			}
+		}
+		if (address_writers != 0) {
+			m_context.GetBufferCache().InvalidateContentRevisions(address_writers == 1 ? writer_hash : 0);
+		}
 	}
 	// State commands only: image transitions and the GDS dependency below go through the barrier
 	// batcher and are recorded at the caller's next flush point (the draw's BeginRendering, the

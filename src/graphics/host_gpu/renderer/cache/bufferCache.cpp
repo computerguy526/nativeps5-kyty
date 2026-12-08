@@ -523,6 +523,10 @@ std::atomic<uint64_t> g_readback_side_writes_copies {0};
 // mapped device buffer straight into the guest backing: the same bytes the download would
 // publish, without the GPU copy and without the wait. Anything not eligible drains as before.
 // =2 evaluates eligibility and counts it but always drains (stats for the off arm).
+// nps5 rynext: command-processor reads of GPU-written bytes whose side copy was refused, by reason
+// (unbounded address writer in the open recording / writer in the open recording / other); printed
+// as "BdaFence cp-drains 10s" with KYTY_BDA_FENCE on.
+static std::atomic<uint64_t> g_cp_read_drains[3] {};
 Live::Switch g_fault_host_readback("KYTY_FAULT_HOST_READBACK", [](const char* value) -> int64_t {
 	return value != nullptr && value[0] == '1' ? 1 : value != nullptr && value[0] == '2' ? 2 : 0;
 });
@@ -3236,6 +3240,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 				break;
 			default: Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackSideFallbackOther); break;
 		}
+		// nps5 rynext: why the command processor's own reads drain (the "BdaFence cp-drains" line).
+		g_cp_read_drains[result == SideIssueResult::Unbounded       ? 0
+		                 : result == SideIssueResult::CurrentWriter ? 1
+		                                                            : 2]
+		    .fetch_add(1, std::memory_order_relaxed);
 		Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackGpuThreadDrains);
 		CpGaps::Note(CpGaps::Event::DrainGpuThread);
 		const FaultCost::AttribReadbackScope attrib(vaddr, FaultCost::AttribPath::CpReadDrain);
@@ -8719,7 +8728,7 @@ std::optional<BufferContentRevision> BufferCache::GetContentRevision(uint64_t va
 	return BufferContentRevision {*owner, buffer.ContentRevision(), m_content_revision_epoch};
 }
 
-void BufferCache::InvalidateContentRevisions() {
+void BufferCache::InvalidateContentRevisions(uint64_t writer_hash) {
 	EXIT_IF(!GuestGpu::IsGpuThread() || m_content_revision_epoch == UINT64_MAX);
 	// Unbounded GPU writes may change any watched metadata byte.
 	NoteMetadataWrite(0, UINT64_MAX);
@@ -8728,8 +8737,9 @@ void BufferCache::InvalidateContentRevisions() {
 	++m_content_revision_epoch;
 	// They may change any buffer byte, including bytes of hot pages.
 	SettleHotPages(0, 0);
-	// Their bytes carry no writer tick, so no readback may skip this recording.
-	m_unbounded_write_tick = m_scheduler.CurrentTick();
+	// Their bytes carry no writer tick, so no readback may skip this recording (nps5 rynext F8: the
+	// mark is remembered so a certified lazy fence settle of `writer_hash` can undo it, bdaFence.h).
+	m_unbounded_mark.Mark(m_unbounded_write_tick, m_scheduler.CurrentTick(), writer_hash);
 	// Nor do they clear the GPU ownership of images they may overwrite: order them against image
 	// writes instead (TextureCache::SupersedesGpuDirtyBytes).
 	m_unbounded_write_serial = Image::NextContentSerial();
@@ -10620,6 +10630,12 @@ BdaFence::Mode BufferCache::BdaFenceMode() {
 	return mode;
 }
 
+// nps5 rynext: KYTY_BDA_FENCE_BOUNDED=1 (live, default 0; with KYTY_BDA_FENCE=1): a certified lazy fence
+// settle undoes the "unbounded writer" mark its dispatch's commit made (bdaFence.h F8), so command-processor
+// readbacks, clean reads, page lifts and certificate publications outside the fence need not wait for the
+// whole recording. Counted on the BdaFence 10s line ("bounded N kept M").
+static Live::Switch g_bda_fence_bounded("KYTY_BDA_FENCE_BOUNDED", Live::ParseDefaultOff);
+
 // KYTY_BDA_FENCE_FLIP=gate (with KYTY_BDA_FENCE=1): F5 as designed, the flip's completion waits for the
 // pending settles instead of the CP waiting for them at the flip (default: they finish at the flip,
 // so a settle recorded right before a flip still waits for the frame's GPU tail).
@@ -10846,6 +10862,13 @@ void BufferCache::PrintBdaFenceLine() {
 	std::string text = line;
 	text += "\n";
 	{
+		const auto unbounded = g_cp_read_drains[0].exchange(0, std::memory_order_relaxed);
+		const auto current   = g_cp_read_drains[1].exchange(0, std::memory_order_relaxed);
+		const auto other     = g_cp_read_drains[2].exchange(0, std::memory_order_relaxed);
+		text += fmt::format("BdaFence cp-drains {:.0f}s: unbounded {} current-writer {} other {} | bounded switch {}\n",
+		                    seconds, unbounded, current, other, g_bda_fence_bounded.Get());
+	}
+	{
 		char diag[512];
 		(void)BdaFence::FormatDiagLine(diag, sizeof(diag), m_bda_fence_last_window, seconds);
 		text += diag;
@@ -11062,6 +11085,15 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 	BdaLazySettle::RecordPending(m_bda_lazy, ops, std::move(pending));
 	m_bda_lazy_finishing = false;
 	m_bda_fence_window.lazy++;
+	// nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED, bdaFence.h): the certificate bounds this dispatch's writes to its
+	// fence, whose pages R1 just took with this recording's writer tick: undo the unbounded mark it made.
+	if (g_bda_fence_bounded.Get() != 0) {
+		if (m_unbounded_mark.RestoreForFence(m_unbounded_write_tick, shader_hash)) {
+			m_bda_fence_window.bounded++;
+		} else {
+			m_bda_fence_window.bounded_kept++;
+		}
+	}
 	PrintBdaLazyLine(false);
 	PrintBdaFenceLine();
 }

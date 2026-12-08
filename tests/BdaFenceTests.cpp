@@ -421,6 +421,124 @@ void TestFlipGate() {
 	Check(!gate.TakeGated(5), "flip gate: a request is gated once");
 }
 
+// F8 (KYTY_BDA_FENCE_BOUNDED): the unbounded-writer mark and its undo by a certified lazy fence settle.
+void TestUnboundedMark() {
+	UnboundedMark mark;
+	uint64_t      unbounded = 7; // an older unbounded writer (tick 7)
+	mark.Mark(unbounded, 10, 0xb809);
+	Check(unbounded == 10, "F8: a mark sets the open recording");
+	Check(mark.RestoreForFence(unbounded, 0xb809) && unbounded == 7, "F8: the certified program's own mark is undone");
+	Check(!mark.RestoreForFence(unbounded, 0xb809) && unbounded == 7, "F8: a mark is undone once");
+	mark.Mark(unbounded, 11, 0xb809);
+	Check(!mark.RestoreForFence(unbounded, 0x3370) && unbounded == 11, "F8: another program's mark stays");
+	mark.Mark(unbounded, 12, 0);
+	Check(!mark.RestoreForFence(unbounded, 0xb809) && unbounded == 12, "F8: a mark of several/unknown writers stays");
+	// an uncertified writer marked the open recording first: undoing the certified one keeps it unbounded
+	unbounded = 3;
+	mark.Mark(unbounded, 20, 0xaaaa); // uncertified (its settle is synchronous: no restore call)
+	mark.Mark(unbounded, 20, 0xb809);
+	Check(mark.RestoreForFence(unbounded, 0xb809) && unbounded == 20, "F8: an earlier uncertified writer in the recording keeps it");
+	// re-marked after the certified commit (another address writer before the settle): nothing undone
+	unbounded = 3;
+	mark.Mark(unbounded, 30, 0xb809);
+	mark.Mark(unbounded, 30, 0xcccc);
+	Check(!mark.RestoreForFence(unbounded, 0xb809) && unbounded == 30, "F8: a later mark wins");
+	// the tick moved on its own (the mark is stale): nothing undone
+	unbounded = 3;
+	mark.Mark(unbounded, 40, 0xb809);
+	unbounded = 41;
+	Check(!mark.RestoreForFence(unbounded, 0xb809) && unbounded == 41, "F8: a stale mark is not applied");
+}
+
+// F8 schedule model: random commits of certified (lazy, restore) and uncertified (synchronous) address writers,
+// recording submissions between a commit and its settle, and stray settles. Invariant after every step: the
+// unbounded tick equals the newest tick holding an uncertified address writer (or the start value): never
+// lower (unsafe: a readback could skip a recording with untracked writes), never higher (a certified writer no
+// longer pins readbacks once its own mark is undone). `restore` is the undo under test (mutants plug in here).
+template <typename Restore>
+int UnboundedScheduleViolations(Restore&& restore, int rounds) {
+	std::mt19937_64 rng(0x5eedf8ull);
+	int             bad = 0;
+	for (int round = 0; round < rounds; round++) {
+		UnboundedMark mark;
+		uint64_t      tick = 1, unbounded = 0, reference = 0;
+		for (int step = 0; step < 64; step++) {
+			const auto     op   = rng() % 7;
+			const uint64_t hash = 0x100 + rng() % 3;
+			if (op == 0) {
+				tick++; // the recording is submitted
+			} else if (op == 1) {
+				mark.Mark(unbounded, tick, hash); // certified: commit, dispatch, lazy fence settle
+				(void)restore(mark, unbounded, hash);
+			} else if (op == 2) {
+				mark.Mark(unbounded, tick, hash); // certified, an upload submits the recording before the settle
+				tick++;
+				(void)restore(mark, unbounded, hash);
+			} else if (op == 3) {
+				mark.Mark(unbounded, tick, 0x900 + rng() % 2); // uncertified: stays unbounded (its settle drains)
+				reference = tick;
+			} else if (op == 4) {
+				mark.Mark(unbounded, tick, 0); // several address writers in one command
+				reference = tick;
+			} else if (op == 5) {
+				mark.Mark(unbounded, tick, hash); // certified commit, then an uncertified one, then the settle
+				mark.Mark(unbounded, tick, 0x900);
+				reference = tick;
+				(void)restore(mark, unbounded, hash);
+			} else {
+				(void)restore(mark, unbounded, hash); // a stray settle (no own mark): must not lower it
+			}
+			if (unbounded != reference) {
+				bad++;
+				break;
+			}
+		}
+	}
+	return bad;
+}
+
+void TestUnboundedScheduleModel() {
+	const auto real = [](UnboundedMark& m, uint64_t& u, uint64_t h) { return m.RestoreForFence(u, h); };
+	Check(UnboundedScheduleViolations(real, 2000) == 0,
+	      "F8 schedule model: 2,000 schedules, unbounded tick == newest uncertified writer");
+	// mutants: the undo ignores the owner / the newest-mark test / consumes nothing
+	const auto no_owner = [](UnboundedMark& m, uint64_t& u, uint64_t) {
+		const bool ok = m.valid && u == m.tick;
+		m.valid       = false;
+		if (ok) u = m.prev;
+		return ok;
+	};
+	const auto to_zero = [](UnboundedMark& m, uint64_t& u, uint64_t h) {
+		const bool ok = m.valid && m.hash == h && u == m.tick;
+		m.valid       = false;
+		if (ok) u = 0; // forgets an older uncertified writer
+		return ok;
+	};
+	const auto never = [](UnboundedMark& m, uint64_t&, uint64_t) {
+		m.valid = false;
+		return false;
+	};
+	Check(UnboundedScheduleViolations(no_owner, 2000) > 0, "F8 mutant caught: undo without the owner check");
+	Check(UnboundedScheduleViolations(to_zero, 2000) > 0, "F8 mutant caught: undo to 0 instead of the previous writer");
+	Check(UnboundedScheduleViolations(never, 2000) > 0, "F8 mutant caught: no undo (the certified writer keeps pinning)");
+}
+
+void TestBoundedLine() {
+	Counters c;
+	char     line[1536];
+	int      n = FormatLine(line, sizeof(line), Mode::On, c, 10.0);
+	Check(std::string(line, n > 0 ? static_cast<size_t>(n) : 0u).find("bounded") == std::string::npos,
+	      "F8 line: no suffix while the switch never acted");
+	c.bounded      = 5;
+	c.bounded_kept = 2;
+	n              = FormatLine(line, sizeof(line), Mode::On, c, 10.0);
+	const std::string text(line, n > 0 ? static_cast<size_t>(n) : 0u);
+	const std::string suffix = " | bounded 5 kept 2";
+	Check(text.size() > suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+	          text.find("BdaFence 10s: mode on") == 0,
+	      "F8 line: bounded / kept counted at the end");
+}
+
 } // namespace
 
 int main() {
@@ -435,6 +553,9 @@ int main() {
 	TestLine();
 	TestFlipGate();
 	TestContextDiff();
+	TestUnboundedMark();
+	TestUnboundedScheduleModel();
+	TestBoundedLine();
 	std::printf("bda_fence_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
