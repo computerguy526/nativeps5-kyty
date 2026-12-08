@@ -7710,7 +7710,7 @@ static bool UnityWarmupNoSkip() {
 // pipeline, the target copies), saves the targets right after the rendering began (S), and after
 // the frame form's draw records: targets -> A, S -> targets, the draw again with the other form's
 // pipeline, targets -> B, A -> targets (the frame keeps the frame form's result), then compares
-// A and B on the CPU once the submission completed. Only plain direct draws (no mesh, indirect,
+// A and B on the CPU once the submission completed. Only direct or indirect non-mesh draws (no
 // GPU instance count, spliced segment, split or offloaded emit, SPIR-V variant), no clear at the
 // instance's begin, no depth/stencil writes, no counted occlusion query, a pixel program without
 // memory writes, single-sample unlayered untrimmed colour targets, the other form with the same
@@ -9592,9 +9592,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	static thread_local Kev::Plan kev_plan;
 	kev_plan.active = false;
 	if (!KillExits::VerifyList().Empty()) [[unlikely]] {
-		const bool plain_draw = !mesh_active && !mesh_indirect && indirect == nullptr &&
-		                        !instance_record && m_segment_splice == nullptr && !split &&
-		                        offload_b == nullptr && !variant_used;
+		// Indirect (non-mesh) draws too: the second draw reads the same GPU arguments.
+		const bool plain_draw = !mesh_active && !mesh_indirect && !instance_record &&
+		                        m_segment_splice == nullptr && !split && offload_b == nullptr &&
+		                        !variant_used;
 		(void)KevPlan(m_context, buffer, state, rendering, pipeline, *programs, plain_pixel,
 		              plain_draw, colors_span, vertex_stages, topology, primitive_restart_enable,
 		              kev_plan);
@@ -9905,7 +9906,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, kev_plan.alt->pipeline);
 			{
 				auto sink = buffer.EmissionSink();
-				EmitDrawPrimitives(ucfg, sink, draw, emit);
+				if (indirect != nullptr) {
+					EmitIndirectDraw(sink, *indirect, indirect_buffers);
+				} else {
+					EmitDrawPrimitives(ucfg, sink, draw, emit);
+				}
 			}
 			sched.EndRendering();
 			cache.KillExitCopy(kev_plan.targets, kev_plan.b->Handle(), kev_plan.size, true,
