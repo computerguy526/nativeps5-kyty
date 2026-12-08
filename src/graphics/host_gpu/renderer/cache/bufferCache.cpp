@@ -10656,6 +10656,17 @@ BdaFence::Mode BufferCache::BdaFenceMode() {
 // readbacks, clean reads, page lifts and certificate publications outside the fence need not wait for the
 // whole recording. Counted on the BdaFence 10s line ("bounded N kept M").
 static Live::Switch g_bda_fence_bounded("KYTY_BDA_FENCE_BOUNDED", Live::ParseDefaultOff);
+// nps5 ryrestart KYTY_BDA_FENCE_EXACT (bdaFenceExact.h, live, default 0): a certified lazy fence settle
+// takes GPU ownership of (R1) and publishes (R2) only its fence bytes, not the whole pages around them.
+static Live::Switch g_bda_fence_exact("KYTY_BDA_FENCE_EXACT", [](const char* value) -> int64_t {
+	return static_cast<int64_t>(BdaFenceExact::ParseMode(value));
+});
+// Its counters for the "BdaFenceExact" line (GPU thread).
+struct BdaFenceExactCounters {
+	uint64_t settles = 0, page_bytes = 0, exact_bytes = 0;
+	uint64_t verified = 0, checked_bytes = 0, skipped_bytes = 0, diffs = 0, diff_bytes = 0;
+};
+static BdaFenceExactCounters g_bda_fence_exact_window;
 
 // KYTY_BDA_FENCE_FLIP=gate (with KYTY_BDA_FENCE=1): F5 as designed, the flip's completion waits for the
 // pending settles instead of the CP waiting for them at the flip (default: they finish at the flip,
@@ -10890,6 +10901,15 @@ void BufferCache::PrintBdaFenceLine() {
 		                    seconds, unbounded, current, other, g_bda_fence_bounded.Get());
 	}
 	{
+		// nps5 ryrestart KYTY_BDA_FENCE_EXACT
+		auto& st = g_bda_fence_exact_window;
+		text += fmt::format("BdaFenceExact {:.0f}s: mode {} | settles {} | owned {} KiB of {} KiB pages | verify {} settles, "
+		                    "checked {} KiB, skipped {} KiB, diffs {} ({} B)\n",
+		                    seconds, g_bda_fence_exact.Get(), st.settles, st.exact_bytes / 1024u, st.page_bytes / 1024u,
+		                    st.verified, st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs, st.diff_bytes);
+		st = {};
+	}
+	{
 		char diag[512];
 		(void)BdaFence::FormatDiagLine(diag, sizeof(diag), m_bda_fence_last_window, seconds);
 		text += diag;
@@ -11006,6 +11026,22 @@ struct BufferCache::BdaLazyOps {
 		cache.m_bda_lazy_tokens.push_back(token);
 		return token;
 	}
+	// KYTY_BDA_FENCE_EXACT: R2 over byte ranges (the Normalize'd fence).
+	uint64_t BeginPublicationRanges(const BdaFenceExact::Ranges& exact, uint64_t tick) {
+		std::vector<GuestRange> ranges;
+		ranges.reserve(exact.size());
+		for (const auto& [begin, end]: exact) {
+			if (GuestRange {begin, end - begin}.Valid()) {
+				ranges.push_back(GuestRange {begin, end - begin});
+			}
+		}
+		if (ranges.empty()) {
+			return 0;
+		}
+		const auto token = cache.BeginBackingPublication(ranges, tick);
+		cache.m_bda_lazy_tokens.push_back(token);
+		return token;
+	}
 	void EndPublication(uint64_t token) {
 		cache.EndBackingPublication(token);
 		std::erase(cache.m_bda_lazy_tokens, token);
@@ -11025,6 +11061,14 @@ struct BufferCache::BdaLazyOps {
 		return observed;
 	}
 	void ApplyStores(const BdaLazySettle::Pending& pending) {
+		ApplyStoresLogged(pending);
+		// KYTY_BDA_FENCE_EXACT=verify|exit: the bytes outside the fence, after its stores landed.
+		if (!pending.exact.empty() &&
+		    static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get()) >= BdaFenceExact::Mode::Verify) {
+			cache.VerifyBdaFenceExact(pending);
+		}
+	}
+	void ApplyStoresLogged(const BdaLazySettle::Pending& pending) {
 		// Stores past the slot's window are lost (counted late; the program went synchronous).
 		writes.dropped += writes.log_tail;
 		if (!writes.stores.empty()) {
@@ -11073,6 +11117,69 @@ struct BufferCache::BdaLazyOps {
 	}
 };
 
+// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify|exit (GPU thread, the settle's finish: its dispatch completed and
+// its stores landed). In the pages R1 would have taken whole, the bytes outside the fence that are neither
+// CPU-dirty, GPU-dirty, pending a publication nor under a GPU-modified image must hold the same bytes in the
+// cache buffer and in the backing; a difference is a store of the dispatch outside its certified fence.
+void BufferCache::VerifyBdaFenceExact(const BdaLazySettle::Pending& pending) {
+	constexpr uint64_t kBlock = 256;
+	auto&              st     = g_bda_fence_exact_window;
+	st.verified++;
+	const auto mode = static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get());
+	pending.cache.ForEachRange(BdaLazySettle::kCachePageSize, [&](uint64_t page_begin, uint64_t page_end) {
+		BdaFenceExact::ForEachOutside(pending.exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
+			uint64_t next = begin;
+			for (uint64_t at = begin; at < end; at = next) {
+				next           = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
+				const auto n   = next - at;
+				const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
+				if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
+				    HasPendingBackingPublication(at, n) || m_texture_cache.IsRegionGpuModified(at, n) ||
+				    owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				const auto& buffer  = m_slot_buffers[*owner];
+				const auto* backing = static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
+				if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				uint64_t   differing = 0;
+				const bool read      = buffer.ReadHostRanges(
+                    {{buffer.Offset(at), n}}, [&](uint64_t, const uint8_t* data, uint64_t size) {
+                        for (uint64_t i = 0; i < size; i++) {
+                            differing += data[i] != backing[i] ? 1u : 0u;
+                        }
+                    });
+				if (!read) {
+					st.skipped_bytes += n;
+					continue;
+				}
+				st.checked_bytes += n;
+				if (differing == 0) {
+					continue;
+				}
+				st.diffs++;
+				st.diff_bytes += differing;
+				static uint32_t logged = 0;
+				if (logged < 32u) {
+					logged++;
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "BdaFenceExact verify: CS 0x{:016x}: {} byte(s) of 0x{:x}+0x{:x} differ between the buffer and "
+					    "the backing outside the fence ({} fence ranges)\n",
+					    pending.hash, differing, at, n, pending.exact.size()));
+				}
+				if (mode == BdaFenceExact::Mode::VerifyExit) {
+					EXIT("KYTY_BDA_FENCE_EXACT=exit: CS 0x%016" PRIx64 " bytes outside its fence differ at 0x%016" PRIx64
+					     "\n",
+					     pending.hash, at);
+				}
+			}
+		});
+	});
+}
+
 void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check,
                                            const BdaFence::Context* context) {
 	Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSettles);
@@ -11090,6 +11197,16 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 			}
 		}
 		pending.store.AddRange(begin, end, BdaLazySettle::kStorePageSize);
+	}
+	// nps5 ryrestart KYTY_BDA_FENCE_EXACT: R1/R2 over the fence bytes only (RecordPending).
+	if (static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get()) != BdaFenceExact::Mode::Off) {
+		pending.exact = BdaFenceExact::Normalize(check.fence.ranges);
+		auto& st      = g_bda_fence_exact_window;
+		st.settles++;
+		pending.cache.ForEachRange(BdaLazySettle::kCachePageSize, [&](uint64_t begin, uint64_t end) {
+			st.page_bytes += end - begin;
+			st.exact_bytes += BdaFenceExact::BytesInside(pending.exact, begin, end);
+		});
 	}
 	m_bda_lazy_finishing = true;
 	BdaLazyOps ops {*this, {}};

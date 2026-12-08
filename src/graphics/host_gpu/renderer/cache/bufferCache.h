@@ -778,6 +778,8 @@ private:
 	// KYTY_BDA_FENCE=1: the lazy settle on a certified fence (bdaLazySettle.h RecordPending), and its
 	// finish (F7 miss check, the next witness). The record-time context of each pending one.
 	void SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check, const BdaFence::Context* context);
+	// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify (bdaFenceExact.h): the bytes outside a finished settle's fence.
+	void VerifyBdaFenceExact(const BdaLazySettle::Pending& pending);
 	void BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes);
 	struct BdaFencePendingContext {
 		uint64_t          hash = 0, tick = 0;

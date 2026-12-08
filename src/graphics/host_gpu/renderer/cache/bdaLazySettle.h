@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BDALAZYSETTLE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BDALAZYSETTLE_H_
 
+#include "graphics/host_gpu/renderer/cache/bdaFenceExact.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -225,6 +227,10 @@ struct Pending {
 	bool     store_history = false;
 	PageSet  cache; // R1 prediction (whole buffers, clipped to mapped ranges)
 	PageSet  store; // R2 prediction
+	// KYTY_BDA_FENCE_EXACT (bdaFenceExact.h; RecordPending only): the certified fence's byte ranges,
+	// Normalize'd. Non-empty: R1 takes only these bytes of the `cache` pages and R2 publishes only
+	// these bytes; `cache` / `store` stay the page prediction (late pages, F7, unmap, counters).
+	BdaFenceExact::Ranges exact;
 };
 
 struct Counters {
@@ -507,6 +513,8 @@ private:
 //   bool Mapped(uint64_t page, uint64_t size)  inside the GPU-mapped ranges
 //   void TakeOwnership(uint64_t begin, uint64_t end, uint64_t hash)  R1 (and late pages): GPU-owned now
 //   uint64_t BeginPublication(const PageSet& store, uint64_t tick)    R2: returns the token
+//   uint64_t BeginPublicationRanges(const BdaFenceExact::Ranges&, uint64_t tick)  optional: R2 of
+//                                           byte ranges (RecordPending with Pending::exact)
 //   void EndPublication(uint64_t token)
 //   uint32_t RecordSlot()                    the download of the written-page list and store log
 //   Observed Parse(const Pending&)          what the finished dispatch wrote (keeps its stores)
@@ -619,11 +627,26 @@ void RecordPending(Tracker& t, Ops& ops, Pending pending) {
 	if (t.SlotsFull()) {
 		(void)Finish(t, ops, 1, Force::Slots); // R4: the oldest frees its download slot
 	}
-	pending.cache.ForEachRange(kCachePageSize,
-	                           [&](uint64_t begin, uint64_t end) { ops.TakeOwnership(begin, end, pending.hash); }); // R1
+	// R1; with `pending.exact` (KYTY_BDA_FENCE_EXACT) only the fence bytes of those pages.
+	pending.cache.ForEachRange(kCachePageSize, [&](uint64_t begin, uint64_t end) {
+		if (pending.exact.empty()) {
+			ops.TakeOwnership(begin, end, pending.hash);
+		} else {
+			BdaFenceExact::ForEachInside(pending.exact, begin, end, [&](uint64_t b, uint64_t e) {
+				ops.TakeOwnership(b, e, pending.hash);
+			});
+		}
+	});
 	const auto tick = ops.CurrentTick();
 	if (!pending.store.Empty()) {
-		pending.token = ops.BeginPublication(pending.store, tick); // R2
+		// R2; with `pending.exact` only the fence bytes (the store pages cover them), when the Ops
+		// can publish byte ranges (BeginPublicationRanges); otherwise the pages, as before.
+		if constexpr (requires { ops.BeginPublicationRanges(pending.exact, tick); }) {
+			pending.token = pending.exact.empty() ? ops.BeginPublication(pending.store, tick)
+			                                      : ops.BeginPublicationRanges(pending.exact, tick);
+		} else {
+			pending.token = ops.BeginPublication(pending.store, tick);
+		}
 	}
 	pending.store_history = true; // F4: labels defer behind it (LabelMustDeferAny covers cache-only too)
 	pending.flip          = t.Flips();
