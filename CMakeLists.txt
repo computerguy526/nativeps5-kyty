@@ -812,6 +812,9 @@ add_executable(devlost_ring_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DevlostRin
 target_include_directories(devlost_ring_tests PRIVATE "${KYTY_SOURCE_DIR}")
 find_package(Threads REQUIRED)
 target_link_libraries(devlost_ring_tests PRIVATE Threads::Threads)
+# nps5 ryrtfault2 KYTY_COPY_GUARD: transfer-region bounds rules (renderer/copyGuardLogic.h, header only), no GPU.
+add_executable(copy_guard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CopyGuardTests.cpp")
+target_include_directories(copy_guard_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # manalive: KYTY_HELPER_PREWARM colour32 -> depth blit pipelines (renderer/image/blitPrewarmPlan.h, header only), no GPU.
 add_executable(blit_prewarm_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BlitPrewarmPlanTests.cpp")

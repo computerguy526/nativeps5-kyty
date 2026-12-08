@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/queueSubmission.h"
 #include "graphics/host_gpu/renderer/commandStream.h"
+#include "graphics/host_gpu/renderer/copyGuard.h"
 #include "graphics/host_gpu/renderer/drawEncode.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
@@ -769,6 +770,11 @@ public:
 	}
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
 	                const vk::BufferCopy* regions) const {
+		std::vector<vk::BufferCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferCopy(source, destination, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyBuffer(source, destination, count, regions);
 		} else {
@@ -777,6 +783,11 @@ public:
 	}
 	void copyBufferToImage(vk::Buffer source, vk::Image destination, vk::ImageLayout layout,
 	                       uint32_t count, const vk::BufferImageCopy* regions) const {
+		std::vector<vk::BufferImageCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferImage(true, source, destination, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyBufferToImage(source, destination, layout, count, regions);
 		} else {
@@ -785,6 +796,11 @@ public:
 	}
 	void copyImageToBuffer(vk::Image source, vk::ImageLayout layout, vk::Buffer destination,
 	                       uint32_t count, const vk::BufferImageCopy* regions) const {
+		std::vector<vk::BufferImageCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferImage(false, destination, source, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyImageToBuffer(source, layout, destination, count, regions);
 		} else {

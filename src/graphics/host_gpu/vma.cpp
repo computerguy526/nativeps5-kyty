@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/copyGuard.h"
 #include "graphics/host_gpu/vramBudget.h"
 #include "graphics/host_gpu/vramStats.h"
 #include "hybrid/footprintGovernor.h"
@@ -268,6 +269,7 @@ bool MemtrimBigImage(const vk::ImageCreateInfo& info) {
 }
 
 void DestroyNativeImage(VmaAllocator allocator, vk::Image image, VmaAllocation allocation) {
+	CopyGuard::ForgetImage(image); // KYTY_COPY_GUARD
 	if (ImageDestroyWorkerEnabled()) {
 		Graveyard().Push(allocator, image, allocation);
 		return;
@@ -1099,6 +1101,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		VramStats::Note(VramStats::Kind::Image, true, static_cast<int64_t>(allocation_info.size));
 	}
 
+	CopyGuard::NoteImage(image.image, image_info); // KYTY_COPY_GUARD
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
 	image.extent     = image_info.extent;
@@ -1128,6 +1131,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		VramStats::Note(VramStats::Kind::Image, true, -static_cast<int64_t>(image.sparse->bytes));
 		{
 			Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageDestroy);
+			CopyGuard::ForgetImage(image.image); // KYTY_COPY_GUARD
 			device.destroyImage(image.image, nullptr);
 			for (const auto allocation: image.sparse->allocations) {
 				vmaFreeMemory(allocator, allocation);
