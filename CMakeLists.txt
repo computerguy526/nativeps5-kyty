@@ -807,6 +807,11 @@ target_include_directories(patch_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # KYTY_FLIGHTREC EvDraw a2 word with the draw's index count (renderer/flightRecDrawPack.h, header only), no GPU.
 add_executable(flightrec_draw_pack_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FlightRecDrawPackTests.cpp")
 target_include_directories(flightrec_draw_pack_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryrtfault KYTY_DEVLOST_RING: the last draws/dispatches printed on a device loss (renderer/devlostRing.h, header only), no GPU.
+add_executable(devlost_ring_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DevlostRingTests.cpp")
+target_include_directories(devlost_ring_tests PRIVATE "${KYTY_SOURCE_DIR}")
+find_package(Threads REQUIRED)
+target_link_libraries(devlost_ring_tests PRIVATE Threads::Threads)
 
 # manalive: KYTY_HELPER_PREWARM colour32 -> depth blit pipelines (renderer/image/blitPrewarmPlan.h, header only), no GPU.
 add_executable(blit_prewarm_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BlitPrewarmPlanTests.cpp")

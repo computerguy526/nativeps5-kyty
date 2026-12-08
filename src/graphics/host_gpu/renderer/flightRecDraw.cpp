@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/devlostRing.h"
 #include "graphics/host_gpu/renderer/flightRecDrawPack.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -152,6 +153,58 @@ void NewFlip(uint32_t flip, const Config& cfg) {
 	g_pending.resize(keep);
 }
 
+// nps5 ryrtfault KYTY_DEVLOST_RING=1 (devlostRing.h; default off, read once, needs the recorder on): every
+// draw / dispatch is noted in a ring printed on a device loss (SetDeviceLossNote).
+using DevRing = DevlostRing::Ring<4096>;
+DevRing& Devlost() {
+	static DevRing ring;
+	return ring;
+}
+void DevlostNote() {
+	const auto& ring    = Devlost();
+	const auto  entries = ring.Snapshot();
+	for (const auto& line: DevlostRing::FormatReport(entries, ring.Count(), 160, 6)) {
+		std::printf("%s\n", line.c_str());
+	}
+	std::fflush(stdout);
+}
+bool DevlostEnabled() {
+	static const bool enabled = [] {
+		const char* v  = std::getenv("KYTY_DEVLOST_RING");
+		const bool  on = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+		if (on) {
+			SetDeviceLossNote(&DevlostNote);
+			std::printf("Kyty device-loss ring (KYTY_DEVLOST_RING): the last 4096 draws/dispatches are "
+			            "printed if the GPU is lost\n");
+			std::fflush(stdout);
+		}
+		return on;
+	}();
+	return enabled;
+}
+// The VS / PS (CS) hashes FlightRecDraw::Begin records: draws the last two stages, one stage ps 0.
+void StageHashes(std::span<PreparedBindings* const> stages, uint64_t (&hashes)[2], int& n) {
+	const auto hash_of = [](PreparedBindings* stage) -> uint64_t {
+		return stage != nullptr && stage->runtime != nullptr && *stage->runtime
+		           ? stage->runtime->program->shader_hash
+		           : 0;
+	};
+	n = 0;
+	for (auto* stage: stages) {
+		if (stage == nullptr || stage->runtime == nullptr || !*stage->runtime) {
+			continue;
+		}
+		if (n < 2) {
+			hashes[n] = stage->runtime->program->shader_hash;
+		}
+		n++;
+	}
+	if (n > 2) {
+		hashes[0] = hash_of(stages[stages.size() - 2]);
+		hashes[1] = hash_of(stages.back());
+	}
+}
+
 uint64_t Id(Common::SlotId id) {
 	return id ? (static_cast<uint64_t>(id.index) << 32u) | (id.generation & 0x3fffffffu) : 0;
 }
@@ -161,6 +214,12 @@ uint64_t Id(Common::SlotId id) {
 void Begin(char kind, std::span<PreparedBindings* const> stages, uint64_t tick) noexcept {
 	if (!FlightRec::On()) [[likely]] {
 		return;
+	}
+	if (DevlostEnabled()) [[unlikely]] {
+		uint64_t ring_hashes[2] = {0, 0};
+		int      ring_n         = 0;
+		StageHashes(stages, ring_hashes, ring_n);
+		Devlost().Note(kind == 'X' ? 'X' : 'D', ring_hashes[0], kind == 'X' ? 0 : ring_hashes[1], tick);
 	}
 	const auto&    cfg  = Cfg();
 	const uint32_t flip = FlightRec::Detail::g_flip.load(std::memory_order_relaxed);
