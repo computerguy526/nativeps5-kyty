@@ -7088,20 +7088,21 @@ static const VerifyVsbRequest& VerifyVsb() {
 
 // ryvel: the deref windows of one draw (see above). Called with VerifyVsbDraw's mutex held.
 static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_t frame,
-                           uint32_t draw_index, uint64_t pool_base, const VsbDeref::Request& deref,
-                           std::vector<VsbDeref::Window> selected) {
-	constexpr uint32_t             Slots = 4;
+                           uint32_t draw_index, uint64_t vs_hash, uint64_t pool_base,
+                           const VsbDeref::Request& deref, std::vector<VsbDeref::Window> selected) {
+	// a byte ring (64 MiB) shared by every captured draw: no slot is reused before its frame completed
+	constexpr uint64_t             RingBytes = 64ull << 20;
 	static std::unique_ptr<Buffer> download;
-	static uint32_t                next_slot = 0;
-	const uint32_t                 wb        = deref.window_bytes;
-	const uint64_t slot_bytes = uint64_t {VsbDeref::kMaxRecords} * 2u * VsbDeref::kMaxWindowBytes;
+	static VsbDeref::Ring          ring {RingBytes, 0};
+	const uint32_t                 wb = deref.window_bytes;
 	if (download == nullptr) {
 		download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
-		                                    MemoryUsage::Download, 0, AllFlags, slot_bytes * Slots);
+		                                    MemoryUsage::Download, 0, AllFlags, RingBytes);
 	}
-	const auto slot    = next_slot++ % Slots;
 	auto       windows = std::make_shared<std::vector<VsbDeref::Window>>(std::move(selected));
 	const auto count   = windows->size();
+	const auto slot_at = ring.Take(count * 2u * wb);
+	if (slot_at == UINT64_MAX) return;
 	auto       guest   = std::make_shared<std::vector<uint8_t>>(count * 2u * wb, 0);
 	// per window: bit 0 guest read (bit 2: through the backing alias), bit 1 GPU bytes copied
 	auto  flags = std::make_shared<std::vector<uint8_t>>(count * 2u, 0);
@@ -7121,7 +7122,7 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 			}
 			const auto [source, offset] = cache.ObtainBuffer(addr, wb, false);
 			if (source != nullptr) {
-				download->CopyFrom(buffer, *source, offset, uint64_t {slot} * slot_bytes + at, wb,
+				download->CopyFrom(buffer, *source, offset, slot_at + at, wb,
 				                   vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eHostRead,
 				                   vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
 				                   vk::AccessFlagBits::eHostRead);
@@ -7130,11 +7131,11 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 			(*flags)[i * 2u + which] = f;
 		}
 	}
-	context.GetCommandScheduler().DeferOperation([slot, slot_bytes, wb, frame, draw_index, pool_base,
+	context.GetCommandScheduler().DeferOperation([slot_at, wb, frame, draw_index, vs_hash, pool_base,
 	                                              windows, guest, flags] {
 		const auto count = windows->size();
-		download->Invalidate(uint64_t {slot} * slot_bytes, count * 2u * wb);
-		const auto*    gpu  = download->Mapped().data() + uint64_t {slot} * slot_bytes;
+		download->Invalidate(slot_at, count * 2u * wb);
+		const auto*    gpu  = download->Mapped().data() + slot_at;
 		const uint32_t rows = wb / VsbDeref::kRowBytes;
 		uint32_t unread = 0, gpu_eq = 0, guest_eq = 0, gpu_guest_cur = 0, gpu_guest_prev = 0;
 		uint32_t now_cur = 0, now_prev = 0;
@@ -7176,7 +7177,7 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 		}
 		if (const auto* dir = std::getenv("KYTY_DRAW_VERIFY_VSB_DIR");
 		    dir != nullptr && dir[0] != '\0') {
-			const auto path = fmt::format("{}/f{}_d{}_deref.bin", dir, frame, draw_index);
+			const auto path = fmt::format("{}/f{}_d{}_{:016x}_deref.bin", dir, frame, draw_index, vs_hash);
 			if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
 				// {'VSBD', version 1, i64 frame, u32 draw, u32 windows, u32 bytes, u64 pool base}, then per
 				// window {u32 record, u32 words[4], u64 cur offset, u64 prev offset, u8 flags[2], u8 pad[2],
@@ -7203,14 +7204,36 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 				std::fclose(f);
 			}
 		}
-		LOGF("VsbDeref: frame=%lld #%u pool=0x%llx windows=%u bytes=%u unread=%u gpu_cur==prev=%u "
+		LOGF("VsbDeref: frame=%lld #%u vs=%016llx pool=0x%llx windows=%u bytes=%u unread=%u gpu_cur==prev=%u "
 		     "guest_cur==prev=%u gpu!=guest cur=%u prev=%u guest_rewritten cur=%u prev=%u rows "
 		     "gpu_eq=%llu guest_eq=%llu of %llu%s\n",
-		     static_cast<long long>(frame), draw_index, static_cast<unsigned long long>(pool_base),
+		     static_cast<long long>(frame), draw_index, static_cast<unsigned long long>(vs_hash),
+		     static_cast<unsigned long long>(pool_base),
 		     static_cast<uint32_t>(count), wb, unread, gpu_eq, guest_eq, gpu_guest_cur,
 		     gpu_guest_prev, now_cur, now_prev, static_cast<unsigned long long>(rows_gpu_eq),
 		     static_cast<unsigned long long>(rows_guest_eq),
 		     static_cast<unsigned long long>(rows_total), sample.c_str());
+	});
+}
+
+// ryvel: whether a draw with vertex program `hash` is verified now: KYTY_DRAW_VERIFY_VSB's hash or one of
+// KYTY_DRAW_VERIFY_VSB_HASHES, and (with KYTY_DRAW_VERIFY_VSB_TRIGGER) a frame the trigger file armed.
+// Checked before the draw's render pass is ended, so an unarmed frame costs nothing.
+static bool VerifyVsbWanted(RenderContext& context, uint64_t hash) {
+	static const std::vector<uint64_t> extra =
+	    VsbDeref::ParseHashList(std::getenv("KYTY_DRAW_VERIFY_VSB_HASHES"));
+	if (hash == 0 || (hash != VerifyVsb().hash &&
+	                  std::find(extra.begin(), extra.end(), hash) == extra.end())) {
+		return false;
+	}
+	static const VsbDeref::Trigger trigger =
+	    VsbDeref::ParseTrigger(std::getenv("KYTY_DRAW_VERIFY_VSB_TRIGGER"));
+	if (trigger.file.empty()) return true;
+	static std::mutex         mutex;
+	static VsbDeref::ArmState arm;
+	std::scoped_lock          lock(mutex);
+	return VsbDeref::Armed(arm, static_cast<int64_t>(context.GetGpu().GetFrameNum()), trigger.frames, [] {
+		return std::rename(trigger.file.c_str(), (trigger.file + ".taken").c_str()) == 0;
 	});
 }
 
@@ -7233,15 +7256,7 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 		ordinal    = 0;
 	}
 	const auto draw_index = ordinal++;
-	// ryvel: KYTY_DRAW_VERIFY_VSB_TRIGGER (vsbDeref.h): only the frames a trigger file armed.
-	static const VsbDeref::Trigger trigger =
-	    VsbDeref::ParseTrigger(std::getenv("KYTY_DRAW_VERIFY_VSB_TRIGGER"));
-	static VsbDeref::ArmState arm;
-	if (!trigger.file.empty() && !VsbDeref::Armed(arm, frame, trigger.frames, [] {
-		    return std::rename(trigger.file.c_str(), (trigger.file + ".taken").c_str()) == 0;
-	    })) {
-		return;
-	}
+	const auto vs_hash    = program->shader_hash;
 	static const VsbDeref::Request deref =
 	    VsbDeref::ParseRequest(std::getenv("KYTY_DRAW_VERIFY_VSB_DEREF"));
 	if (download == nullptr) {
@@ -7266,18 +7281,31 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			if (alias == nullptr) continue;
 			std::memcpy(guest->data(), alias, bytes);
 		}
-		if (deref.enabled && index == VerifyVsb().buffers.front() &&
-		    deref.pool_index < program->info.buffers.size() &&
-		    deref.pool_index < resources->buffers.size()) {
-			const auto pool =
-			    DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[deref.pool_index]);
-			const uint64_t pool_bytes = pool.Stride() != 0
-			                                ? uint64_t {pool.Stride()} * pool.NumRecords()
-			                                : uint64_t {pool.NumRecords()};
-			auto windows = VsbDeref::SelectWindows(guest->data(), bytes, pool_bytes, deref);
-			if (pool.Base48() != 0 && !windows.empty()) {
-				VerifyVsbDeref(context, buffer, frame, draw_index, pool.Base48(), deref,
-				               std::move(windows));
+		if (deref.enabled && index == VerifyVsb().buffers.front()) {
+			uint32_t pool_index = deref.pool_index;
+			if (deref.pool_address != 0) {
+				pool_index = UINT32_MAX;
+				for (uint32_t i = 0; i < resources->buffers.size(); i++) {
+					if (DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[i]).Base48() ==
+					    deref.pool_address) {
+						pool_index = i;
+						break;
+					}
+				}
+			}
+			if (pool_index < program->info.buffers.size() && pool_index < resources->buffers.size()) {
+				const auto pool =
+				    DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[pool_index]);
+				const uint64_t pool_bytes = pool.Stride() != 0
+				                                ? uint64_t {pool.Stride()} * pool.NumRecords()
+				                                : uint64_t {pool.NumRecords()};
+				auto windows = VsbDeref::SelectWindows(
+				    guest->data(), bytes, pool_bytes, deref,
+				    draw.instance_count != 0 ? uint64_t {draw.instance_count} : UINT64_MAX);
+				if (pool.Base48() != 0 && !windows.empty()) {
+					VerifyVsbDeref(context, buffer, frame, draw_index, vs_hash, pool.Base48(), deref,
+					               std::move(windows));
+				}
 			}
 		}
 		const auto [source, offset] = cache.ObtainBuffer(base, bytes, false);
@@ -7289,15 +7317,15 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 		                   vk::AccessFlagBits::eHostRead);
 		const auto inst = draw.instance_count;
 		context.GetCommandScheduler().DeferOperation(
-		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst] {
+		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst, vs_hash] {
 			    download->Invalidate(uint64_t {slot} * MaxBytes, bytes);
 			    const auto* gpu = download->Mapped().data() + uint64_t {slot} * MaxBytes;
 			    // KYTY_DRAW_VERIFY_VSB_DIR=<folder>: the GPU bytes are also written to a file per
 			    // draw and buffer.
 			    if (const auto* dir = std::getenv("KYTY_DRAW_VERIFY_VSB_DIR");
 			        dir != nullptr && dir[0] != '\0') {
-				    const auto path = fmt::format("{}/f{}_d{}_vsb{}_{:x}_s{}.bin", dir, frame,
-				                                  draw_index, index, base, stride);
+				    const auto path = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}.bin", dir, frame,
+				                                  draw_index, vs_hash, index, base, stride);
 				    if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
 					    std::fwrite(gpu, 1, bytes, f);
 					    std::fclose(f);
@@ -7337,10 +7365,10 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 				    }
 			    }
 			    std::string text =
-			        fmt::format("VsbVerify: frame={} #{} vsb{} base=0x{:x} stride={} records={} "
+			        fmt::format("VsbVerify: frame={} #{} vs={:016x} vsb{} base=0x{:x} stride={} records={} "
 			                    "inst={} clean={} diff={} "
 			                    "guest_changed_by_completion={} gpu_max_abs={:g} gpu_non_finite={}",
-			                    frame, draw_index, index, base, stride, records, inst,
+			                    frame, draw_index, vs_hash, index, base, stride, records, inst,
 			                    clean ? 1 : 0, diff, now_diff, max_abs, non_finite);
 			    if (diff != 0) {
 				    text += fmt::format(" first={} gpu:", first);
@@ -9535,9 +9563,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		DrawPeek(m_context, buffer, draw, state, indirect);
 	}
 	// KYTY_DRAW_VERIFY_VSB (above): the draw's VS buffers on the GPU vs the guest's bytes.
-	if (const auto verify_hash = VerifyVsb().hash;
-	    verify_hash != 0 && state.vertex_info[0].stage.program != nullptr &&
-	    state.vertex_info[0].stage.program->shader_hash == verify_hash) [[unlikely]] {
+	if (VerifyVsb().hash != 0 && state.vertex_info[0].stage.program != nullptr &&
+	    VerifyVsbWanted(m_context, state.vertex_info[0].stage.program->shader_hash)) [[unlikely]] {
 		buffer.EndRendering();
 		m_run_active = false;
 		VerifyVsbDraw(m_context, buffer, draw, state);
