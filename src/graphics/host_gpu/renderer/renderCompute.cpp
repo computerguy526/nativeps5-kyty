@@ -3843,6 +3843,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		input_info.stage.resources = &m_compute_prep.resources;
 		compute_program            = prepared->compute_program;
 	} else {
+		const WatchRange::CpReadSiteScope cp_read_site("dispatch.prog"); // KYTY_CP_FAULT_WRITERS
 		compute_program = m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
 		                                                                 m_compute_prep);
 	}

@@ -3681,6 +3681,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	CommitStats::StepMark(CommitStats::Step::PsActive);
 	{
 		KYTY_PROFILER_DETAIL_BLOCK("Draw::RefreshShaders");
+		const WatchRange::CpReadSiteScope cp_read_site("draw.refresh"); // KYTY_CP_FAULT_WRITERS
 		RefreshShaders(buffer, draw, state);
 	}
 	CommitStats::Mark(CommitStats::Phase::Programs);

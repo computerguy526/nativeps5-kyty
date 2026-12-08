@@ -5927,6 +5927,8 @@ struct PipelineCache::ProgramCache {
 	                  ProgramScratch& scratch, ShaderRecompiler::IR::EvaluationScratch& evaluation,
 	                  bool speculative = false, uint64_t* compile_ns = nullptr) {
 		KYTY_PROFILER_DETAIL_BLOCK("ProgramCache::Get");
+		// KYTY_CP_FAULT_WRITERS: the lookup outside the walk (key, memo, permutation, bind).
+		const WatchRange::CpReadSiteScope cp_read_site("prog.get", params.hash);
 		std::unique_lock<std::mutex> reuse_lock;
 		if (ResourceReuseEnabled()) reuse_lock = std::unique_lock(m_reuse_mutex);
 
