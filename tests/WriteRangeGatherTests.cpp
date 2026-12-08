@@ -256,6 +256,9 @@ void TestUnreadableSource() {
 		Check(!evaluator.Spans(program, 1, kDstSize, kDstStride, run.inputs, spans, why) &&
 		          why == Failure::Address,
 		      "an active invocation's unreadable index fails the whole evaluation");
+		// nps5 ryhitch2: the failure is counted as a refused page read, not a closed binding.
+		Check(evaluator.GetStats().load_refused >= 1 && evaluator.GetStats().load_closed == 0,
+		      "diag: unreadable index counted as refused");
 	}
 	{
 		// Only invocations 0..80 active (records up to 80 * 48 + 36 < 4096): the refused page holds
@@ -280,7 +283,36 @@ void TestUnreadableSource() {
 		Check(!evaluator.Spans(program, 1, kDstSize, kDstStride, run.inputs, spans, why) &&
 		          why == Failure::Address,
 		      "a source the dispatch may write is never read");
+		Check(evaluator.GetStats().load_closed >= 1 && evaluator.GetStats().load_refused == 0 &&
+		          evaluator.GetStats().pages_read == 0,
+		      "diag: a closed binding is counted as closed, nothing read");
 	}
+	{
+		// Every read succeeds: no load failure counted.
+		Source source2;
+		for (uint32_t r = 0; r < kSrcRecords; r++) source2.SetIndex(r, r);
+		Run       run(source2, 5, 1);
+		Evaluator evaluator;
+		SpanList  spans;
+		Failure   why = Failure::None;
+		Check(evaluator.Spans(program, 1, kDstSize, kDstStride, run.inputs, spans, why) &&
+		          evaluator.GetStats().load_closed == 0 && evaluator.GetStats().load_refused == 0 &&
+		          evaluator.GetStats().load_other == 0,
+		      "diag: no load failures on a clean source");
+	}
+}
+
+void TestShaderList() {
+	Check(ParseShaderList(nullptr).empty() && ParseShaderList("").empty() && ParseShaderList("zz").empty(),
+	      "shader list: unset / empty / malformed = every program");
+	const auto one = ParseShaderList("767501249fd1c77a");
+	Check(one.size() == 1 && one[0] == 0x767501249fd1c77aull, "shader list: one hash");
+	const auto two = ParseShaderList("0x1a,ff");
+	Check(two.size() == 2 && two[0] == 0x1a && two[1] == 0xff, "shader list: two hashes, 0x prefix");
+	const auto bad = ParseShaderList("12,3g,45");
+	Check(bad.size() == 1 && bad[0] == 0x12, "shader list: stops at a malformed item");
+	Check(ShaderAllowed({}, 7) && ShaderAllowed(two, 0xff) && !ShaderAllowed(two, 0x1b),
+	      "shader list: empty allows all, else membership");
 }
 
 void TestLoadBounds() {
@@ -634,6 +666,7 @@ int main() {
 	TestWidening();
 	TestNormalize();
 	TestSwitch();
+	TestShaderList();
 	TestRebindModel();
 	std::printf("write_range_gather_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;

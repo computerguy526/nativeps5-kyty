@@ -136,6 +136,8 @@ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
 // its per-probe constants that way, a new page per probe; pages it read as zeros wrote whole cubes
 // of NaN (black or tinted lighting, different from load to load).
 void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage);
+// KYTY_WRITE_RANGE_GATHER (live since ryhitch2; writeRangeGather.h): the gather evaluation of unbounded scatters is on.
+[[nodiscard]] bool WriteRangeGatherOn();
 
 [[nodiscard]] vk::DescriptorType
 NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);

@@ -86,6 +86,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <tuple>
 #include <unordered_set>
 #include <vector>
@@ -5563,10 +5564,21 @@ enum Reason : uint32_t {
 	Fill,                                                              // a GPU-filled flat dword
 	ReasonCount,
 };
+// nps5 ryhitch2 (diagnostic, while the switch is on): per program, the outcome and why its Loads were unknown
+// (closed binding / refused page by its reason: buffer GPU-dirty, pending publication, GPU-modified image, other).
+struct ShaderRow {
+	uint64_t tries = 0, gathered = 0, filtered = 0, written = 0, bound = 0, eval_ns = 0;
+	std::array<uint64_t, ReasonCount> whole {};
+	uint64_t load_closed = 0, load_refused = 0, load_other = 0;
+	uint64_t refused_dirty = 0, refused_pub = 0, refused_image = 0, refused_other = 0;
+	uint32_t detailed = 0;
+};
 struct Window {
-	uint64_t tries = 0, gathered = 0, written = 0, bound = 0, eval_ns = 0;
+	uint64_t tries = 0, gathered = 0, written = 0, bound = 0, eval_ns = 0, filtered = 0;
 	std::array<uint64_t, ReasonCount> whole {};
 	uint64_t start_ns = 0;
+	std::unordered_map<uint64_t, ShaderRow> shaders;
+	uint32_t detailed = 0;
 };
 inline Window& Get() {
 	static Window window;
@@ -5585,11 +5597,48 @@ inline void Print(Window& w, const WriteRangeGather::Stats& stats, uint64_t now)
 	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], stats.combos,
 	            stats.stores, stats.pages_read, stats.unreadable,
 	            static_cast<double>(w.eval_ns) / 1e6);
+	std::vector<std::pair<uint64_t, ShaderRow>> rows(w.shaders.begin(), w.shaders.end());
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.tries > b.second.tries; });
+	std::printf("WriteRangeGather shaders 10s: %zu programs, %" PRIu64 " filtered (KYTY_WRITE_RANGE_GATHER_SHADERS)\n",
+	            rows.size(), w.filtered);
+	for (size_t i = 0; i < rows.size() && i < 8; i++) {
+		const auto& r = rows[i].second;
+		std::printf("  WriteRangeGather shader %016" PRIx64 ": tries %" PRIu64 " gathered %" PRIu64 " filtered %" PRIu64
+		            " (written 0x%" PRIx64 " of 0x%" PRIx64 ") whole: thread %" PRIu64 " writes %" PRIu64 " fill %" PRIu64
+		            " groups %" PRIu64 " combos %" PRIu64 " address %" PRIu64 " stride %" PRIu64 " | loads unknown: closed %" PRIu64
+		            " refused %" PRIu64 " (dirty %" PRIu64 " pub %" PRIu64 " image %" PRIu64 " other %" PRIu64 ") other %" PRIu64
+		            " | eval %.2f ms\n",
+		            rows[i].first, r.tries, r.gathered, r.filtered, r.written, r.bound, r.whole[Thread], r.whole[Writes],
+		            r.whole[Fill], r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Groups)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Combos)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Address)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], r.load_closed, r.load_refused,
+		            r.refused_dirty, r.refused_pub, r.refused_image, r.refused_other, r.load_other,
+		            static_cast<double>(r.eval_ns) / 1e6);
+	}
 	std::fflush(stdout);
 	w          = {};
 	w.start_ns = now;
 }
 } // namespace GatherCounters
+
+// nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER is a live switch ("1" on, as before; it may change at any flip: each binding
+// decides on its own, and the whole binding is always sound). KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once;
+// default unset = every program, as before): only these programs are evaluated, the others keep the whole binding
+// without an evaluation (its cost was ~0.9 s per 10 s on Rayman for scatters that never gathered).
+static Live::Switch g_write_range_gather("KYTY_WRITE_RANGE_GATHER", [](const char* value) -> int64_t {
+	return WriteRangeGather::ParseEnabled(value) ? 1 : 0;
+});
+
+bool WriteRangeGatherOn() {
+	return g_write_range_gather.On();
+}
+
+static bool GatherShaderAllowed(uint64_t hash) {
+	static const std::vector<uint64_t> list =
+	    WriteRangeGather::ParseShaderList(std::getenv("KYTY_WRITE_RANGE_GATHER_SHADERS"));
+	return WriteRangeGather::ShaderAllowed(list, hash);
+}
 
 static uint64_t GatherNowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -5615,18 +5664,54 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 	if (window.start_ns == 0) {
 		window.start_ns = start;
 	}
+	auto& row = window.shaders[program.shader_hash];
+	if (!GatherShaderAllowed(program.shader_hash)) {
+		window.filtered++;
+		row.filtered++;
+		return false;
+	}
 	window.tries++;
+	row.tries++;
 	const auto& source = prepared.buffer_sources[index];
 	window.bound += source.size;
+	row.bound += source.size;
 	thread_local WriteRangeGather::Evaluator evaluator;
+	const auto loads_before = evaluator.GetStats();
+	thread_local uint64_t first_refused = 0;
+	first_refused                       = 0;
 	const auto finish = [&](bool gathered, uint32_t reason) {
 		if (gathered) {
 			window.gathered++;
+			row.gathered++;
 		} else {
 			window.whole[reason]++;
+			row.whole[reason]++;
 		}
+		const auto& after = evaluator.GetStats();
+		row.load_closed += after.load_closed - loads_before.load_closed;
+		row.load_refused += after.load_refused - loads_before.load_refused;
+		row.load_other += after.load_other - loads_before.load_other;
 		const auto now = GatherNowNs();
 		window.eval_ns += now - start;
+		row.eval_ns += now - start;
+		// The first failures of a program: its bindings (address, size, written, offered) and the first refused read.
+		if (!gathered && row.detailed < 3 && window.detailed < 24) {
+			row.detailed++;
+			window.detailed++;
+			std::string text;
+			const auto& bufs = program.info.buffers;
+			for (uint32_t j = 0; j < bufs.size() && j < prepared.buffer_sources.size(); j++) {
+				const auto& from = prepared.buffer_sources[j];
+				text += fmt::format(" b{}=0x{:x}+0x{:x}{}", j, from.address, from.size, bufs[j].written ? "w" : "");
+			}
+			std::printf("WriteRangeGather fail: shader %016" PRIx64 " buffer %u reason %u loads closed %" PRIu64
+			            " refused %" PRIu64 " other %" PRIu64 " first refused 0x%" PRIx64 " (unclean %u) |%s\n",
+			            program.shader_hash, index, reason, after.load_closed - loads_before.load_closed,
+			            after.load_refused - loads_before.load_refused, after.load_other - loads_before.load_other,
+			            first_refused, first_refused != 0 ? LibKernel::Memory::GpuUncleanReasons(first_refused, 4) : 0u,
+			            text.c_str());
+			std::fflush(stdout);
+		}
 		if (now - window.start_ns >= 10'000'000'000ull) {
 			GatherCounters::Print(window, evaluator.GetStats(), now);
 			evaluator.ResetStats();
@@ -5688,9 +5773,21 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 		inputs.has_groups = true;
 	}
 	inputs.bindings = bindings;
-	inputs.read     = [](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
-		return binding < bases.size() &&
-		       LibKernel::Memory::TryReadGpuCleanBacking(bases[binding] + offset, data, size);
+	inputs.read     = [&row](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
+		if (binding >= bases.size()) {
+			return false;
+		}
+		if (LibKernel::Memory::TryReadGpuCleanBacking(bases[binding] + offset, data, size)) {
+			return true;
+		}
+		// nps5 ryhitch2 (diagnostic): why the page is not clean for a backing read.
+		const auto why = LibKernel::Memory::GpuUncleanReasons(bases[binding] + offset, size);
+		((why & 1u) != 0 ? row.refused_dirty : (why & 2u) != 0 ? row.refused_pub : (why & 4u) != 0 ? row.refused_image
+		                                                                                         : row.refused_other)++;
+		if (first_refused == 0) {
+			first_refused = bases[binding] + offset;
+		}
+		return false;
 	};
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> pairs;
 	WriteRangeGather::Failure why = WriteRangeGather::Failure::None;
@@ -5701,6 +5798,7 @@ static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const Prepared
 	for (const auto& [begin, end]: pairs) {
 		scratch.spans.push_back({begin, end});
 		window.written += end - begin;
+		row.written += end - begin;
 	}
 	return finish(true, 0);
 }
@@ -5767,7 +5865,7 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&       
 		proven = scratch.evaluator.Spans(program.write_ranges, index, source.size, scratch.spans);
 		result = proven ? "narrowed" : "unbounded";
 		// KYTY_WRITE_RANGE_GATHER: a scatter through loaded indices, evaluated per invocation.
-		if (!proven && WriteRangeGather::Enabled() &&
+		if (!proven && WriteRangeGatherOn() &&
 		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch)) {
 			proven = true;
 			result = "gathered";

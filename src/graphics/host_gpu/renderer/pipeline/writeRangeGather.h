@@ -54,6 +54,27 @@ namespace Libs::Graphics::WriteRangeGather {
 [[nodiscard]] inline bool ParseEnabled(const char* value) {
 	return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
+// nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once): the programs the evaluation is limited to;
+// empty (unset, or nothing parsable) = every program. Parsing stops at the first malformed item.
+[[nodiscard]] inline std::vector<uint64_t> ParseShaderList(const char* value) {
+	std::vector<uint64_t> out;
+	while (value != nullptr && *value != '\0') {
+		char*      end = nullptr;
+		const auto h   = std::strtoull(value, &end, 16);
+		if (end == value || (*end != ',' && *end != '\0')) {
+			break;
+		}
+		out.push_back(h);
+		if (*end == '\0') {
+			break;
+		}
+		value = end + 1;
+	}
+	return out;
+}
+[[nodiscard]] inline bool ShaderAllowed(const std::vector<uint64_t>& list, uint64_t hash) {
+	return list.empty() || std::find(list.begin(), list.end(), hash) != list.end();
+}
 [[nodiscard]] inline bool Enabled() {
 	static const bool enabled = ParseEnabled(std::getenv("KYTY_WRITE_RANGE_GATHER"));
 	return enabled;
@@ -111,6 +132,12 @@ struct Stats {
 	uint64_t stores     = 0; // stores that contributed bytes
 	uint64_t pages_read = 0; // 4 KiB pieces read through Inputs::read
 	uint64_t unreadable = 0; // of those, refused
+	// nps5 ryhitch2 (diagnostic): why Loads were unknown. closed = the binding is not offered (it overlaps a
+	// written binding, or a stride / range the evaluator does not model); refused = its page read failed (not
+	// clean for a backing read); other = alignment, bounds, unknown index or offset.
+	uint64_t load_closed  = 0;
+	uint64_t load_refused = 0;
+	uint64_t load_other   = 0;
 };
 
 class Evaluator {
@@ -531,8 +558,12 @@ private:
 		const uint32_t binding   = item.a & 0xffffu;
 		const uint32_t component = (item.a >> 16u) & 3u;
 		const uint32_t dwords    = ((item.a >> 20u) & 3u) + 1u;
-		if (binding >= m_inputs->bindings.size() || !m_inputs->bindings[binding].readable ||
-		    !k_offset || !k_soffset || component >= dwords) {
+		if (binding >= m_inputs->bindings.size() || !m_inputs->bindings[binding].readable) {
+			m_stats.load_closed++;
+			return false;
+		}
+		if (!k_offset || !k_soffset || component >= dwords) {
+			m_stats.load_other++;
 			return false;
 		}
 		const auto&    load   = m_inputs->bindings[binding];
@@ -540,6 +571,7 @@ private:
 		const uint64_t stride = packed & 0x3fffu;
 		if ((stride != 0u && (packed & (1u << 14u)) != 0u) || (packed & (1u << 20u)) != 0u ||
 		    (stride != 0u && !k_index)) {
+			m_stats.load_other++;
 			return false;
 		}
 		const uint64_t in_record = uint64_t {offset} + item.lo + soffset;
@@ -547,11 +579,13 @@ private:
 		const uint64_t bytes     = uint64_t {dwords} * 4u;
 		// KYTY_BUFFER_OOB_MODES (BufferOobOffsetCheck): an offset past the stride is out of range.
 		if ((packed & (1u << 23u)) != 0u && stride != 0u && in_record + bytes > stride) {
+			m_stats.load_other++;
 			return false;
 		}
 		// Inside the binding by every rounding the renderer may bind (down to 3 bytes less).
 		if ((start & 3u) != 0u || start + bytes > uint64_t {UINT32_MAX} - 512u ||
 		    start + bytes + 3u > load.size) {
+			m_stats.load_other++;
 			return false;
 		}
 		const uint64_t at   = start + uint64_t {component} * 4u;
@@ -571,6 +605,7 @@ private:
 		const auto& piece = found->second;
 		const auto  local = static_cast<size_t>(at - page * PageBytes);
 		if (!piece.ok || local + 4u > piece.bytes.size()) {
+			(piece.ok ? m_stats.load_other : m_stats.load_refused)++;
 			return false;
 		}
 		std::memcpy(&r, piece.bytes.data() + local, sizeof(r));

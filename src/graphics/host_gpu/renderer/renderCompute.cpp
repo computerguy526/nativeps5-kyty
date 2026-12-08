@@ -5049,7 +5049,7 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_WRITE_RANGE_GATHER: arguments the dispatch takes from guest memory (clean now) give the
 	// gather evaluation its workgroup counts; GPU-produced ones leave it unknown (whole binding).
 	bindings.has_gather_groups = false;
-	if (WriteRangeGather::Enabled() && !thread_counts) {
+	if (WriteRangeGatherOn() && !thread_counts) {
 		vk::DispatchIndirectCommand args {};
 		if (IndirectArgsSource(m_context, args_addr, sizeof(args)) ==
 		        IndirectGpuArgs::Source::Backing &&
