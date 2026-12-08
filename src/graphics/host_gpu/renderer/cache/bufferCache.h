@@ -851,6 +851,7 @@ private:
 		const char* kind        = "";
 		const char* reader_kind = "";
 		const char* site        = "-"; // WatchRange::CurrentCpReadSite at the first fault
+		uint64_t    detail      = 0;   // WatchRange::CurrentCpReadDetail (a program hash)
 	};
 	std::vector<CpFaultWriter>                 m_cp_fault_writers;
 	size_t                                     m_cp_fault_writer_next = 0;

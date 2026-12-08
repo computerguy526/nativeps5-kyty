@@ -85,6 +85,7 @@
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
 #include "graphics/shader/recompiler/ir/passes/NullTrace.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "graphics/host_gpu/watchRange.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shaderVertexAliases.h"
 #include "kernel/fileSystem.h"
@@ -4178,6 +4179,9 @@ struct PipelineCache::ProgramCache {
 	bool Materialize(const SourceEntry& source, const ShaderRecompiler::IR::SrtRuntime& runtime,
 	                 ShaderRecompiler::IR::EvaluationScratch& evaluation, ProgramScratch& scratch,
 	                 StagePrep& prep, ShaderReadAttempt& read_attempt) {
+		// KYTY_CP_FAULT_WRITERS: raw flat SRT reads of the walk (SrtWalker::ReadRawWord).
+		const WatchRange::CpReadSiteScope site_scope("srt.materialize",
+		                                             source.resource_plan.shader_hash);
 		read_attempt.count = 0;
 		read_attempt.materialization_failed = false;
 		PassCensus::SetShader(source.resource_plan.shader_hash); // KYTY_TRACE_PASS_CENSUS

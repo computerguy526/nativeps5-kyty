@@ -10726,7 +10726,12 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
 	auto& state = *m_draw_state;
 	IndirectStats::Timer prep_timer(IndirectStats::Part::Prepare);
 	state.Reset();
-	if (!PrepareDrawRenderState(buffer, draw, 0, state)) {
+	bool prepared = false;
+	{
+		const WatchRange::CpReadSiteScope prepare_scope("draw.indirect.prepare");
+		prepared = PrepareDrawRenderState(buffer, draw, 0, state);
+	}
+	if (!prepared) {
 		ResetBindings();
 		return true;
 	}

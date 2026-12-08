@@ -26,23 +26,34 @@ void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept;
 [[nodiscard]] const char* CurrentOpKind() noexcept;
 [[nodiscard]] bool        CpFaultWritersEnabled() noexcept;
 // nps5 ryrestart (KYTY_CP_FAULT_WRITERS): the command-processor code that reads guest memory
-// directly ("-" outside a tagged scope), per thread. A CpReadSiteScope names a scope; nested scopes
-// restore the outer name. One thread-local store per scope, no other effect.
-inline thread_local const char* t_cp_read_site = "-";
+// directly ("-" outside a tagged scope) and a detail value (a program hash, 0 if none), per thread.
+// A CpReadSiteScope names a scope; nested scopes restore the outer name and detail. Two
+// thread-local stores per scope, no other effect.
+inline thread_local const char* t_cp_read_site   = "-";
+inline thread_local uint64_t    t_cp_read_detail = 0;
 [[nodiscard]] inline const char* CurrentCpReadSite() noexcept {
 	return t_cp_read_site;
 }
+[[nodiscard]] inline uint64_t CurrentCpReadDetail() noexcept {
+	return t_cp_read_detail;
+}
 class CpReadSiteScope {
 public:
-	explicit CpReadSiteScope(const char* site) noexcept: m_prev(t_cp_read_site) {
-		t_cp_read_site = site;
+	explicit CpReadSiteScope(const char* site, uint64_t detail = 0) noexcept
+	    : m_prev(t_cp_read_site), m_prev_detail(t_cp_read_detail) {
+		t_cp_read_site   = site;
+		t_cp_read_detail = detail;
 	}
-	~CpReadSiteScope() { t_cp_read_site = m_prev; }
+	~CpReadSiteScope() {
+		t_cp_read_site   = m_prev;
+		t_cp_read_detail = m_prev_detail;
+	}
 	CpReadSiteScope(const CpReadSiteScope&)            = delete;
 	CpReadSiteScope& operator=(const CpReadSiteScope&) = delete;
 
 private:
 	const char* m_prev;
+	uint64_t    m_prev_detail;
 };
 // KYTY_WATCH_SHADERS=<hash>[,<hash>...] (hex): logs each dispatch of those compute shaders with its
 // queue, groups and the GPU-op ordinal (KYTY_WATCH_RANGE_LINES lines), to see their order.

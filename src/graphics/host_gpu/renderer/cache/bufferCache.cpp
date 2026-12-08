@@ -2601,6 +2601,7 @@ uint64_t BufferCache::DropHotPagesForUnmap(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::SettleHotPages(uint64_t vaddr, uint64_t size) {
+	const WatchRange::CpReadSiteScope site_scope("buf.hotpages"); // KYTY_CP_FAULT_WRITERS
 	if (m_memory_tracker.HotPageCount() == 0) {
 		return;
 	}
@@ -4608,14 +4609,17 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		}
 	}
 	// nps5 ryrestart: the raw-read site is part of the group (its pointer is a string literal).
-	const char*    site = WatchRange::CurrentCpReadSite();
+	const char*    site   = WatchRange::CurrentCpReadSite();
+	const uint64_t detail = WatchRange::CurrentCpReadDetail();
 	const uint64_t site_key =
-	    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(site)) * 0xc2b2ae3d27d4eb4full;
+	    (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(site)) ^ (detail * 0x165667b19e3779f9ull)) *
+	    0xc2b2ae3d27d4eb4full;
 	const uint64_t key = (writer != nullptr ? writer->hash : 0) ^
 	                     ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull) ^ site_key;
 	auto& stats = m_cp_fault_stats[key];
 	if (stats.faults == 0) {
-		stats.site = site;
+		stats.site   = site;
+		stats.detail = detail;
 		stats.sample = vaddr;
 		stats.kind   = writer != nullptr ? writer->kind : "none";
 		stats.tick_delta =
@@ -4644,15 +4648,17 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		const auto& s = rows[i].second;
 		std::printf(
 		    "  CpFaultWriters: %llu faults %.1f ms sample 0x%016llx written by %s 0x%016llx "
-		    "(%lld ticks before the first fault), last op %s 0x%016llx site %s\n",
+		    "(%lld ticks before the first fault), last op %s 0x%016llx site %s 0x%016llx\n",
 		    static_cast<unsigned long long>(s.faults), static_cast<double>(s.ns) * 1e-6,
 		    static_cast<unsigned long long>(s.sample), s.kind,
 		    static_cast<unsigned long long>(
 		        rows[i].first ^ ((s.sample >> 16u) * 0x9e3779b97f4a7c15ull) ^
-		        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.site)) *
+		        ((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.site)) ^
+		          (s.detail * 0x165667b19e3779f9ull)) *
 		         0xc2b2ae3d27d4eb4full)),
 		    static_cast<long long>(s.tick_delta), s.reader_kind,
-		    static_cast<unsigned long long>(s.reader), s.site);
+		    static_cast<unsigned long long>(s.reader), s.site,
+		    static_cast<unsigned long long>(s.detail));
 	}
 	std::fflush(stdout);
 	m_cp_fault_stats.clear();
@@ -6233,6 +6239,7 @@ static bool ZeroUnmappedUpload(uint8_t* destination, uint64_t address, uint64_t 
 // the guest has just unmapped (or Kyty watches) reads as zero and is counted, instead of SIGBUS on
 // this thread or a tracker re-entry inside the upload callback.
 static void UploadGuestRead(uint8_t* destination, uint64_t address, uint64_t size) {
+	const WatchRange::CpReadSiteScope site_scope("buf.upload"); // KYTY_CP_FAULT_WRITERS
 	if (!UnmapDrain::SafeReadsEnabled()) {
 		LibKernel::Memory::GuestReadCopy(destination, address, size);
 		return;
@@ -7765,6 +7772,7 @@ static void NoteStreamCopyReuse(bool reused, uint64_t size) {
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
                                                           bool is_written, bool is_texel_buffer,
                                                           BufferId id, BufferId* obtained) {
+	const WatchRange::CpReadSiteScope site_scope("buf.obtain"); // KYTY_CP_FAULT_WRITERS
 	if (!is_written && size <= CACHING_PAGESIZE) {
 		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
 		// KYTY_BUFFER_RANGE_MEMO: the decision depends only on the range's tracker bits, so a
@@ -8494,6 +8502,7 @@ void BufferCache::ForgetKnownFillsLocked(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	const WatchRange::CpReadSiteScope site_scope("buf.copy"); // KYTY_CP_FAULT_WRITERS
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
