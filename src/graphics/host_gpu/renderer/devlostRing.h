@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,26 @@ public:
 	}
 
 	[[nodiscard]] uint64_t Count() const noexcept { return m_head.load(std::memory_order_acquire); }
+
+	// The newest `tail` entries, oldest first, without allocation (a signal handler may call it: GPU watchdog).
+	template <typename F>
+	void ForEachNewest(size_t tail, F&& f) const noexcept {
+		const uint64_t head = m_head.load(std::memory_order_acquire);
+		const uint64_t n    = std::min<uint64_t>(std::min<uint64_t>(head, N), tail);
+		for (uint64_t seq = head - n + 1; n != 0 && seq <= head; seq++) {
+			const Slot& slot = m_slots[(seq - 1) & (N - 1)];
+			if (slot.seq.load(std::memory_order_acquire) != seq) continue;
+			Entry e;
+			e.seq  = seq;
+			e.h0   = slot.h0.load(std::memory_order_relaxed);
+			e.h1   = slot.h1.load(std::memory_order_relaxed);
+			e.tick = slot.tick.load(std::memory_order_relaxed);
+			e.kind = static_cast<char>(slot.kind.load(std::memory_order_relaxed));
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (slot.seq.load(std::memory_order_relaxed) != seq) continue;
+			f(e);
+		}
+	}
 
 	// Oldest first; only slots that hold their own sequence number at both ends of the copy.
 	[[nodiscard]] std::vector<Entry> Snapshot() const {
@@ -159,6 +180,37 @@ struct TickSummary {
 		}
 	}
 	return lines;
+}
+
+// nps5 ryrtfault2: the GPU-watchdog form of the report (kk-safe ends a hang with SIGUSR2 + _exit(70), not a device
+// loss): the newest `tail` entries, one per line (oldest first), into buf without allocation; lines that do not fit
+// are left out whole. Returns the bytes written (buf is NUL terminated when cap != 0).
+template <size_t N>
+[[nodiscard]] size_t FormatTail(const Ring<N>& ring, char* buf, size_t cap, size_t tail) noexcept {
+	if (cap == 0) return 0;
+	size_t len = 0;
+	buf[0]     = '\0';
+	const auto put = [&](const char* line, int w) {
+		if (w > 0 && static_cast<size_t>(w) < cap - len) {
+			std::memcpy(buf + len, line, static_cast<size_t>(w));
+			len += static_cast<size_t>(w);
+			buf[len] = '\0';
+		}
+	};
+	char line[160];
+	put(line, std::snprintf(line, sizeof(line),
+	                        "[devlost-ring] GPU watchdog: %" PRIu64 " draws/dispatches noted; newest %zu (newest last):\n",
+	                        ring.Count(), std::min<size_t>(tail, N)));
+	ring.ForEachNewest(tail, [&](const Entry& e) {
+		const int w = e.kind == 'X'
+		                  ? std::snprintf(line, sizeof(line), "[devlost-ring]  #%" PRIu64 " tick %" PRIu64 " dispatch cs %016" PRIx64 "\n",
+		                                  e.seq, e.tick, e.h0)
+		                  : std::snprintf(line, sizeof(line),
+		                                  "[devlost-ring]  #%" PRIu64 " tick %" PRIu64 " draw vs %016" PRIx64 " ps %016" PRIx64 "\n",
+		                                  e.seq, e.tick, e.h0, e.h1);
+		put(line, w);
+	});
+	return len;
 }
 
 } // namespace Libs::Graphics::DevlostRing

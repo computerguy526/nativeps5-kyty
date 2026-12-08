@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/flightRecDraw.h"
 
+#include "common/gpuSafety.h"
 #include "common/guestAddress.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace Libs::Graphics::FlightRecDraw {
@@ -168,12 +170,20 @@ void DevlostNote() {
 	}
 	std::fflush(stdout);
 }
+// nps5 ryrtfault2: the same ring from kk-safe's GPU-watchdog SIGUSR2 (a hang ends in _exit(70), not in a device loss).
+// Signal handler: a static buffer, no allocation, write(2) only.
+void DevlostWatchdogNote(int fd) {
+	static char  buf[96 * 1024];
+	const size_t n = DevlostRing::FormatTail(Devlost(), buf, sizeof(buf), 640);
+	(void)!write(fd, buf, n);
+}
 bool DevlostEnabled() {
 	static const bool enabled = [] {
 		const char* v  = std::getenv("KYTY_DEVLOST_RING");
 		const bool  on = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 		if (on) {
 			SetDeviceLossNote(&DevlostNote);
+			GpuSafety::SetWatchdogNote(&DevlostWatchdogNote);
 			std::printf("Kyty device-loss ring (KYTY_DEVLOST_RING): the last 4096 draws/dispatches are "
 			            "printed if the GPU is lost\n");
 			std::fflush(stdout);

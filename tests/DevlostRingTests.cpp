@@ -119,6 +119,32 @@ int main() {
 		CHECK(s.size() == 256);
 		for (size_t i = 1; i < s.size(); i++) CHECK(s[i].seq > s[i - 1].seq);
 	}
+	// ryrtfault2: the GPU-watchdog form (no allocation): newest `tail` entries oldest first, whole lines only.
+	{
+		Ring<16> r;
+		char     buf[4096];
+		CHECK(FormatTail(r, buf, 0, 8) == 0);
+		size_t n = FormatTail(r, buf, sizeof(buf), 8);
+		CHECK(n == std::strlen(buf) && std::strstr(buf, "GPU watchdog: 0 draws/dispatches noted") != nullptr);
+		for (uint64_t i = 1; i <= 20; i++) r.Note(i % 2 ? 'X' : 'D', 0x100 + i, i % 2 ? 0 : 0x200 + i, 1000 + i / 4);
+		n = FormatTail(r, buf, sizeof(buf), 3);
+		const std::string s(buf, n);
+		CHECK(s.find("20 draws/dispatches noted; newest 3") != std::string::npos);
+		CHECK(s.find("#18 tick 1004 draw vs 0000000000000112 ps 0000000000000212") != std::string::npos);
+		CHECK(s.find("#19 tick 1004 dispatch cs 0000000000000113") != std::string::npos);
+		CHECK(s.find("#20 tick 1005 draw vs 0000000000000114") != std::string::npos);
+		CHECK(s.find("#17 ") == std::string::npos);                   // only the newest 3
+		CHECK(s.find("#18") < s.find("#19") && s.find("#19") < s.find("#20")); // oldest first
+		// tail past the capacity: at most the ring (16 kept of 20).
+		n = FormatTail(r, buf, sizeof(buf), 100);
+		const std::string all(buf, n);
+		CHECK(all.find("#5 ") != std::string::npos && all.find("#4 ") == std::string::npos);
+		// a small buffer keeps whole lines and stays terminated.
+		char small[120];
+		n = FormatTail(r, small, sizeof(small), 16);
+		CHECK(n < sizeof(small) && small[n] == '\0' && n == std::strlen(small));
+		CHECK(n == 0 || small[n - 1] == '\n');
+	}
 	std::printf("DevlostRingTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
