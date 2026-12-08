@@ -2845,8 +2845,127 @@ uint32_t DrawPrep::PrimitiveRestartIndex(const HW::Context& registers, uint32_t 
 	return registers.GetPrimitiveResetIndex() & (UINT32_MAX >> ((4 - element_size) * 8));
 }
 
+// nps5 ryrestart KYTY_RESTART_SCAN_STATS=1 (diagnostic, default off, read once): the index scans of
+// ResolvePrimitiveRestart (strip/fan draws with a custom reset index) per vertex/pixel program,
+// primitive type, index size, reset value and argument source (DrawIndex from the draw state or
+// from CPU-read indirect arguments): scans, bytes, how many scanned ranges held GPU-written bytes
+// (BufferCache::HasGpuDirtyBytes) or a pending backing publication when the scan began, the wall
+// time of the scans (with the read faults they took), and how many scanned ranges held the native
+// maximum value of their index size. Also the native indirect draws that took the CPU path because
+// only a scan could decide (ResolveNativePrimitiveRestart nullopt). One console block every 10 s
+// ("RestartScan 10s: ..."). Nothing it measures feeds back into emulation.
+namespace RestartScanStats {
+static bool Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_RESTART_SCAN_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+struct Key {
+	uint64_t vs = 0, ps = 0;
+	uint32_t prim = 0, element_size = 0, reset = 0, indirect = 0;
+	bool     operator==(const Key&) const = default;
+};
+struct KeyHash {
+	size_t operator()(const Key& k) const {
+		uint64_t h = k.vs * 0x9e3779b97f4a7c15ull ^ k.ps;
+		h ^= (static_cast<uint64_t>(k.prim) << 48u) ^ (static_cast<uint64_t>(k.element_size) << 40u) ^
+		     (static_cast<uint64_t>(k.indirect) << 36u) ^ k.reset;
+		return static_cast<size_t>(h * 0xc2b2ae3d27d4eb4full);
+	}
+};
+struct Row {
+	uint64_t scans = 0, bytes = 0, max_bytes = 0, dirty = 0, pending = 0, ns = 0, native_max = 0,
+	         sample = 0;
+};
+struct State {
+	std::mutex                                       mutex;
+	std::unordered_map<Key, Row, KeyHash>            rows;
+	uint64_t                                         fallback_restart = 0;
+	std::unordered_map<uint64_t, uint64_t>           fallback_by_reset; // (esz << 32 | reset) -> n
+	std::chrono::steady_clock::time_point            last {};
+};
+static State& Get() {
+	static State state;
+	return state;
+}
+static void MaybePrintLocked(State& st) {
+	const auto now = std::chrono::steady_clock::now();
+	if (st.last.time_since_epoch().count() == 0) {
+		st.last = now;
+		return;
+	}
+	if (now - st.last < std::chrono::seconds(10)) {
+		return;
+	}
+	st.last = now;
+	std::vector<std::pair<Key, Row>> rows(st.rows.begin(), st.rows.end());
+	std::sort(rows.begin(), rows.end(),
+	          [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+	uint64_t scans = 0, dirty = 0, pending = 0, ns = 0, bytes = 0;
+	for (const auto& [k, r]: rows) {
+		scans += r.scans;
+		dirty += r.dirty;
+		pending += r.pending;
+		ns += r.ns;
+		bytes += r.bytes;
+	}
+	std::printf("RestartScan 10s: scans %" PRIu64 " (gpu-dirty %" PRIu64 ", pending %" PRIu64
+	            ") bytes %" PRIu64 " in %.2f ms | indirect native->cpu for a scan %" PRIu64
+	            " | %zu groups\n",
+	            scans, dirty, pending, bytes, static_cast<double>(ns) * 1e-6, st.fallback_restart,
+	            rows.size());
+	for (size_t i = 0; i < rows.size() && i < 12; i++) {
+		const auto& [k, r] = rows[i];
+		std::printf("  RestartScan: vs 0x%016" PRIx64 " ps 0x%016" PRIx64
+		            " prim %u esz %u reset 0x%x %s: %" PRIu64 " scans, %" PRIu64
+		            " B avg (max %" PRIu64 "), gpu-dirty %" PRIu64 " pending %" PRIu64
+		            ", %.3f ms (%.1f us each), native-max present %" PRIu64 ", sample 0x%" PRIx64 "\n",
+		            k.vs, k.ps, k.prim, k.element_size, k.reset, k.indirect != 0 ? "cpu-indirect" : "direct",
+		            r.scans, r.scans != 0 ? r.bytes / r.scans : 0, r.max_bytes, r.dirty, r.pending,
+		            static_cast<double>(r.ns) * 1e-6,
+		            r.scans != 0 ? static_cast<double>(r.ns) * 1e-3 / static_cast<double>(r.scans) : 0.0,
+		            r.native_max, r.sample);
+	}
+	for (const auto& [key, n]: st.fallback_by_reset) {
+		std::printf("  RestartScan: indirect native->cpu esz %u reset 0x%x: %" PRIu64 "\n",
+		            static_cast<uint32_t>(key >> 32u), static_cast<uint32_t>(key), n);
+	}
+	std::fflush(stdout);
+	st.rows.clear();
+	st.fallback_restart = 0;
+	st.fallback_by_reset.clear();
+}
+static void Note(const Key& key, uint64_t address, uint64_t bytes, bool dirty, bool pending,
+                 uint64_t ns, bool native_max) {
+	auto&           st = Get();
+	std::scoped_lock lock(st.mutex);
+	auto&           r = st.rows[key];
+	if (r.scans == 0) {
+		r.sample = address;
+	}
+	r.scans++;
+	r.bytes += bytes;
+	r.max_bytes = std::max(r.max_bytes, bytes);
+	r.dirty += dirty ? 1u : 0u;
+	r.pending += pending ? 1u : 0u;
+	r.ns += ns;
+	r.native_max += native_max ? 1u : 0u;
+	MaybePrintLocked(st);
+}
+static void NoteFallback(uint32_t element_size, uint32_t reset) {
+	auto&           st = Get();
+	std::scoped_lock lock(st.mutex);
+	st.fallback_restart++;
+	st.fallback_by_reset[(static_cast<uint64_t>(element_size) << 32u) | reset]++;
+	MaybePrintLocked(st);
+}
+} // namespace RestartScanStats
+
 static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
-                                    const DrawIndexBufferSource& source, bool allow_custom = false) {
+                                    const DrawIndexBufferSource& source, bool allow_custom = false,
+                                    bool* native_max_seen = nullptr) {
 	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
 	EXIT_NOT_IMPLEMENTED((control & ~0x3u) != 0);
 	const auto element_size = source.guest_element_size;
@@ -2863,12 +2982,19 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	// Keep restart off in that case; fail if we actually find the value.
 	// Scan before final binding preparation: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
+	const WatchRange::CpReadSiteScope site_scope("restart.scan");
 	const auto* indices =
 	    static_cast<const uint8_t*>(LibKernel::Memory::GuestReadPtr(source.address, source.size));
+	const uint32_t native_max = UINT32_MAX >> ((4 - element_size) * 8);
+	bool           seen_max   = false;
 	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
 		EXIT_NOT_IMPLEMENTED(index == restart_index);
+		seen_max |= index == native_max;
+	}
+	if (native_max_seen != nullptr) {
+		*native_max_seen = seen_max;
 	}
 	return false;
 }
@@ -9938,6 +10064,7 @@ bool RenderExecutor::ContinuationKernel(uint64_t submit_id, CommandBuffer& buffe
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_GPU_OP_SITE("draw.index");
+	const WatchRange::CpReadSiteScope draw_site_scope("draw.index");
 	KYTY_PROFILER_FUNCTION();
 	Profiler::CountFrameWork(Profiler::FrameWork::DrawIndex);
 
@@ -10072,7 +10199,11 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	CommitStats::Mark(CommitStats::Phase::Setup);
 	m_mrt_split_slots   = 0;
 	m_mrt_split_allowed = true;
-	const bool prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
+	bool prepared = false;
+	{
+		const WatchRange::CpReadSiteScope prepare_scope("draw.index.prepare");
+		prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
+	}
 	m_mrt_split_allowed = false;
 	if (!prepared) {
 		m_mrt_split_slots = 0;
@@ -10091,11 +10222,42 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 
-	const bool primitive_restart = ResolvePrimitiveRestart(buffer, index_source,
-	    MeshRestartEnabled() && state.vertex_info[0].stage.program->stage == ShaderType::Mesh);
+	const bool allow_custom_restart =
+	    MeshRestartEnabled() && state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
+	bool primitive_restart = false;
+	if (RestartScanStats::Enabled() && index_source.guest_element_size != 1 &&
+	    DrawPrep::DecidePrimitiveRestart(buffer.GetUserConfig(), buffer.GetRegisters(),
+	                                     index_source.guest_element_size, allow_custom_restart) ==
+	        DrawPrep::RestartDecision::Scan) [[unlikely]] {
+		// KYTY_RESTART_SCAN_STATS: the same scan, timed, with the range's state before it.
+		auto&      cache   = m_context.GetBufferCache();
+		const bool dirty   = cache.HasGpuDirtyBytes(index_source.address, index_source.size);
+		const bool pending = cache.HasPendingBackingPublication(index_source.address, index_source.size);
+		bool       native_max = false;
+		const auto start      = std::chrono::steady_clock::now();
+		primitive_restart = ResolvePrimitiveRestart(buffer, index_source, allow_custom_restart,
+		                                            &native_max);
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                          std::chrono::steady_clock::now() - start)
+		                                          .count());
+		const auto* ps = state.ps_active ? state.ps_input_info.stage.program : nullptr;
+		RestartScanStats::Note(
+		    {.vs           = state.vertex_info[0].stage.program->shader_hash,
+		     .ps           = ps != nullptr ? ps->shader_hash : 0,
+		     .prim         = static_cast<uint32_t>(ucfg.GetPrimType()),
+		     .element_size = index_source.guest_element_size,
+		     .reset        = DrawPrep::PrimitiveRestartIndex(buffer.GetRegisters(),
+		                                                     index_source.guest_element_size),
+		     .indirect     = args.offset_source == DrawOffsetSource::IndirectArgs ? 1u : 0u},
+		    index_source.address, index_source.size, dirty, pending, ns, native_max);
+	} else {
+		const WatchRange::CpReadSiteScope site_scope("restart.scan");
+		primitive_restart = ResolvePrimitiveRestart(buffer, index_source, allow_custom_restart);
+	}
 
 	std::vector<uint16_t> expanded_indices;
 	if (index_source.guest_element_size == 1) {
+		const WatchRange::CpReadSiteScope index8_scope("index8");
 		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
 		const auto* src = static_cast<const uint8_t*>(args.index_addr);
 		expanded_indices.resize(args.index_count);
@@ -10138,8 +10300,11 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	emit.gpu_instance_address = gpu_instance_address;
 
 	CommitStats::StepMark(CommitStats::Step::Restart);
-	ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source,
-	                    primitive_restart);
+	{
+		const WatchRange::CpReadSiteScope execute_scope("draw.index.execute");
+		ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source,
+		                    primitive_restart);
+	}
 	ResetBindings();
 	CommitStats::StepMark(CommitStats::Step::ResetBindings);
 	if (const auto split = std::exchange(m_mrt_split_slots, 0u); split != 0u) {
@@ -10163,6 +10328,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_GPU_OP_SITE("draw.auto");
+	const WatchRange::CpReadSiteScope draw_site_scope("draw.auto");
 	KYTY_PROFILER_FUNCTION();
 	Profiler::CountFrameWork(Profiler::FrameWork::DrawAuto);
 
@@ -10412,6 +10578,7 @@ private:
 bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffer,
                                         const DrawIndirectSource& source) {
 	KYTY_PROFILER_FUNCTION();
+	const WatchRange::CpReadSiteScope draw_site_scope("draw.indirect");
 	EXIT_IF(buffer.IsInvalid() || source.args_addr == 0 || source.max_count == 0);
 	const auto& graphics = m_context.GetGraphics();
 	const auto& limits   = graphics.GetPhysicalDeviceProperties().limits;
@@ -10542,6 +10709,12 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
 		    ResolveNativePrimitiveRestart(buffer, index_source.guest_element_size);
 		if (!restart) {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallbackRestart);
+			if (RestartScanStats::Enabled()) [[unlikely]] {
+				RestartScanStats::NoteFallback(
+				    index_source.guest_element_size,
+				    DrawPrep::PrimitiveRestartIndex(buffer.GetRegisters(),
+				                                    index_source.guest_element_size));
+			}
 			return false;
 		}
 		primitive_restart = *restart;

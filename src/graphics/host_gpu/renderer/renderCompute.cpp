@@ -3745,6 +3745,7 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
                                        uint32_t thread_group_z, uint32_t mode, bool async_compute,
                                        const PartitionStep*         step,
                                        std::shared_ptr<const void>* partition_run) {
+	const WatchRange::CpReadSiteScope site_scope("dispatch"); // KYTY_CP_FAULT_WRITERS
 	KYTY_GPU_OP_SITE("dispatch");
 	// KYTY_CP_GAP_STATS: this scope's phases (drawPrep/cpGaps.h).
 	const CpGaps::Scope gap(CpGaps::Cat::DispatchOp);
@@ -4786,6 +4787,7 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
                                          const PartitionStep*         step,
                                          std::shared_ptr<const void>* partition_run) {
 	KYTY_GPU_OP_SITE("dispatch.indirect");
+	const WatchRange::CpReadSiteScope site_scope("dispatch"); // KYTY_CP_FAULT_WRITERS
 	g_overlap_indirect.fetch_add(1, std::memory_order_relaxed);
 	const CpGaps::Scope gap(CpGaps::Cat::DispatchOp);
 	EXIT_IF(buffer.IsInvalid() || args_addr == 0 || (args_addr & 3u) != 0);

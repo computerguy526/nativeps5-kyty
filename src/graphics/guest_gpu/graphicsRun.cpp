@@ -208,6 +208,7 @@ void ReadGuestForCp(uint64_t vaddr, uint64_t size, void* dst) {
 	    LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size)) {
 		return;
 	}
+	const WatchRange::CpReadSiteScope site_scope("cpread.raw"); // KYTY_CP_FAULT_WRITERS
 	std::memcpy(dst, LibKernel::Memory::GuestReadPtr(vaddr, size), size);
 }
 
@@ -7403,6 +7404,7 @@ uint32_t CommandProcessor::ReadDecision(uint32_t site, uint64_t vaddr, uint64_t 
 	const auto start = stats ? CpDecide::NowNs() : 0;
 	if (!(LibKernel::Memory::SynchronizeGpuBackingForRead(vaddr, size) &&
 	      LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size))) {
+		const WatchRange::CpReadSiteScope site_scope("decide.raw"); // KYTY_CP_FAULT_WRITERS
 		std::memcpy(dst, Guest::Ptr<const void>(vaddr), size); // nps5: guest + bias
 	}
 	if (stats) {

@@ -850,6 +850,7 @@ private:
 		uint64_t    faults = 0, ns = 0, sample = 0, tick_delta = 0, reader = 0;
 		const char* kind        = "";
 		const char* reader_kind = "";
+		const char* site        = "-"; // WatchRange::CurrentCpReadSite at the first fault
 	};
 	std::vector<CpFaultWriter>                 m_cp_fault_writers;
 	size_t                                     m_cp_fault_writer_next = 0;

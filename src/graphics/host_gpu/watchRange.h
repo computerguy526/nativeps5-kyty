@@ -25,6 +25,25 @@ void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept;
 [[nodiscard]] uint64_t    CurrentOpHash() noexcept;
 [[nodiscard]] const char* CurrentOpKind() noexcept;
 [[nodiscard]] bool        CpFaultWritersEnabled() noexcept;
+// nps5 ryrestart (KYTY_CP_FAULT_WRITERS): the command-processor code that reads guest memory
+// directly ("-" outside a tagged scope), per thread. A CpReadSiteScope names a scope; nested scopes
+// restore the outer name. One thread-local store per scope, no other effect.
+inline thread_local const char* t_cp_read_site = "-";
+[[nodiscard]] inline const char* CurrentCpReadSite() noexcept {
+	return t_cp_read_site;
+}
+class CpReadSiteScope {
+public:
+	explicit CpReadSiteScope(const char* site) noexcept: m_prev(t_cp_read_site) {
+		t_cp_read_site = site;
+	}
+	~CpReadSiteScope() { t_cp_read_site = m_prev; }
+	CpReadSiteScope(const CpReadSiteScope&)            = delete;
+	CpReadSiteScope& operator=(const CpReadSiteScope&) = delete;
+
+private:
+	const char* m_prev;
+};
 // KYTY_WATCH_SHADERS=<hash>[,<hash>...] (hex): logs each dispatch of those compute shaders with its
 // queue, groups and the GPU-op ordinal (KYTY_WATCH_RANGE_LINES lines), to see their order.
 void NoteDispatch(uint64_t shader_hash, bool async_compute, uint32_t groups_x, uint32_t groups_y,

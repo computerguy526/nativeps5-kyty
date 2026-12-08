@@ -4607,10 +4607,15 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 			writer = &w;
 		}
 	}
-	const uint64_t key =
-	    (writer != nullptr ? writer->hash : 0) ^ ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull);
+	// nps5 ryrestart: the raw-read site is part of the group (its pointer is a string literal).
+	const char*    site = WatchRange::CurrentCpReadSite();
+	const uint64_t site_key =
+	    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(site)) * 0xc2b2ae3d27d4eb4full;
+	const uint64_t key = (writer != nullptr ? writer->hash : 0) ^
+	                     ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull) ^ site_key;
 	auto& stats = m_cp_fault_stats[key];
 	if (stats.faults == 0) {
+		stats.site = site;
 		stats.sample = vaddr;
 		stats.kind   = writer != nullptr ? writer->kind : "none";
 		stats.tick_delta =
@@ -4639,13 +4644,15 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		const auto& s = rows[i].second;
 		std::printf(
 		    "  CpFaultWriters: %llu faults %.1f ms sample 0x%016llx written by %s 0x%016llx "
-		    "(%lld ticks before the first fault), last op %s 0x%016llx\n",
+		    "(%lld ticks before the first fault), last op %s 0x%016llx site %s\n",
 		    static_cast<unsigned long long>(s.faults), static_cast<double>(s.ns) * 1e-6,
 		    static_cast<unsigned long long>(s.sample), s.kind,
-		    static_cast<unsigned long long>(rows[i].first ^
-		                                    ((s.sample >> 16u) * 0x9e3779b97f4a7c15ull)),
+		    static_cast<unsigned long long>(
+		        rows[i].first ^ ((s.sample >> 16u) * 0x9e3779b97f4a7c15ull) ^
+		        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.site)) *
+		         0xc2b2ae3d27d4eb4full)),
 		    static_cast<long long>(s.tick_delta), s.reader_kind,
-		    static_cast<unsigned long long>(s.reader));
+		    static_cast<unsigned long long>(s.reader), s.site);
 	}
 	std::fflush(stdout);
 	m_cp_fault_stats.clear();
