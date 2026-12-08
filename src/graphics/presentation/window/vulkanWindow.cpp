@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/uploadDma.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/copyGuard.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
@@ -2847,6 +2848,8 @@ void WindowContext::CreateVulkan() {
 	CommandRecorder::InstallVerifyHooks();
 	// KYTY_CMD_GUARD command-buffer state hooks wrap both.
 	CommandRecorder::InstallGuardHooks(graphic_ctx.device);
+	// KYTY_COPY_GUARD (copyGuard.h): buffer / image registry and transfer-region checks at the dispatcher.
+	CopyGuard::InstallHooks();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	// KYTY_F32_FLUSH_HOST=nvidia: keep the switch only if this device passes its self-test (before
