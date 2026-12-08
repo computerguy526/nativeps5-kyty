@@ -623,6 +623,9 @@ public:
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	ImageId          depth_id {};
+	// KYTY_STENCIL_WRITE_PARTIAL (cache/stencilWritePartial.h), depth images with a stencil plane: the association record
+	// of the plane the stencil aspect holds (the last plane AssociateStencil associated).
+	ImageId          stencil_holder {};
 	// KYTY_STENCIL_RECORD_TO_TARGET (cache/stencilRecordTarget.h): a colour-target lookup dissolved
 	// this image's stencil association; AssociateStencil does not take it as a record again.
 	bool             stencil_record_converted = false;

@@ -7,6 +7,7 @@
 #include "common/lruCache.h"
 #include "common/profiler.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/cache/stencilWritePartial.h"
 #include "graphics/host_gpu/coherenceLog.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -750,6 +751,10 @@ private:
 	// KYTY_IMAGE_PARTIAL_GPU_WRITE (see UploadGpuWrittenRanges).
 	[[nodiscard]] bool                     GpuWriteTrackEligible(const Image& image) const;
 	[[nodiscard]] bool                     GpuWritePartialCandidate(const Image& image);
+	// KYTY_STENCIL_WRITE_PARTIAL (cache/stencilWritePartial.h): the facts of a stencil plane record `id`, and whether its
+	// refresh may rebuild only the GPU-written ranges.
+	[[nodiscard]] StencilWritePartial::Facts StencilPartialFacts(ImageId id, const Image& image) const;
+	[[nodiscard]] bool                     StencilPartialCandidate(ImageId id, const Image& image) const;
 	void                                   MaterializeForRebuild(ImageId id, RefreshIntent intent);
 	[[nodiscard]] PartialUploadResult      UploadGpuWrittenRanges(ImageId id, RefreshIntent intent);
 	[[nodiscard]] std::optional<ImageInfo> GpuWriteDepthInfo(const Image& image) const;

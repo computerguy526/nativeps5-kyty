@@ -885,6 +885,10 @@ target_include_directories(vsb_deref_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(kill_exit_verify_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KillExitVerifyTests.cpp")
 target_include_directories(kill_exit_verify_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 ryflick3: KYTY_STENCIL_WRITE_PARTIAL decisions (graphics/host_gpu/renderer/cache/stencilWritePartial.h, header only), no GPU.
+add_executable(stencil_write_partial_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StencilWritePartialTests.cpp")
+target_include_directories(stencil_write_partial_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")
 target_include_directories(progress_overlay_tests PRIVATE "${KYTY_SOURCE_DIR}")

@@ -2476,6 +2476,30 @@ bool TextureCache::GpuWritePartialCandidate(const Image& image) {
 	return true;
 }
 
+StencilWritePartial::Facts TextureCache::StencilPartialFacts(ImageId id, const Image& image) const {
+	StencilWritePartial::Facts f;
+	f.gate   = StencilWritePartial::Enabled();
+	f.record = static_cast<bool>(image.depth_id);
+	if (!f.gate || !f.record) return f;
+	const auto* depth = m_slot_images.try_get(image.depth_id);
+	f.depth_alive     = depth != nullptr;
+	f.holder          = depth != nullptr && depth->stencil_holder == id;
+	f.plane_swaps     = PreserveStencilEnabled();
+	f.registered      = image.registered && !image.info.data.Empty();
+	f.resident        = image.FullyResident();
+	f.single_sample   = image.info.samples == 1 && depth != nullptr && depth->info.samples == 1 &&
+	                  depth->backing.samples == 1;
+	f.cpu_dirty    = image.IsCpuDirty() || image.HasKeptDirty();
+	f.self_written = image.IsGpuModified();
+	f.uploaded     = image.WasEverUploaded();
+	return f;
+}
+
+bool TextureCache::StencilPartialCandidate(ImageId id, const Image& image) const {
+	return StencilWritePartial::PartialRefresh(StencilPartialFacts(id, image), image.IsBufferModified(),
+	                                           image.gpu_write.active, !image.gpu_write.ranges.empty());
+}
+
 void TextureCache::NoteRefreshSync(ImageId id, bool gpu_partial) {
 	auto& image = m_slot_images[id];
 	if (gpu_partial) {
@@ -5969,7 +5993,8 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 	bool       guest_refresh = false;
 	// KYTY_IMAGE_PARTIAL_GPU_WRITE: only GPU buffer writes over known ranges changed the image's
 	// bytes; it moves bytes through the buffer for those ranges only (UploadGpuWrittenRanges).
-	const bool gpu_partial_candidate = upload && GpuWritePartialCandidate(image);
+	const bool gpu_partial_candidate =
+	    upload && (GpuWritePartialCandidate(image) || StencilPartialCandidate(id, image));
 	// KYTY_ALIAS_REBUILD_PARTIAL: replaces the owned-byte round trip of MaterializeForRebuild when
 	// it applies (it moves the bytes the rebuild needs itself, including the other images' ones for
 	// a read).
@@ -6013,6 +6038,19 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 			if (!partial.done) {
 				// Nothing was recorded or moved: the whole rebuild as without the switch.
 				MaterializeForRebuild(id, intent);
+			}
+			// KYTY_STENCIL_WRITE_PARTIAL: how often a stencil plane keeps its draw-written stencil (census).
+			if (image.depth_id && StencilWritePartial::Enabled()) [[unlikely]] {
+				static std::atomic<uint64_t> kept {0}, whole {0};
+				const auto                   n = (partial.done ? kept : whole).fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n <= 4 || std::has_single_bit(n)) {
+					LOGF("StencilWritePartial: plane 0x%" PRIx64 "+0x%" PRIx64 " of depth %u.%u: %s (%" PRIu64
+					     " bytes over %zu written ranges); totals partial %" PRIu64 " whole %" PRIu64 "\n",
+					     image.info.data.address, image.info.data.size, image.depth_id.index, image.depth_id.generation,
+					     partial.done ? "partial refresh" : "whole refresh (fallback)", partial.bytes,
+					     image.gpu_write.ranges.size(), kept.load(std::memory_order_relaxed),
+					     whole.load(std::memory_order_relaxed));
+				}
 			}
 		} else if (image.HasKeptDirty()) {
 			// KYTY_IMAGE_GPU_KEEP: only the subresources over the replaced bytes.
@@ -8838,6 +8876,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	}
 	record.depth_id             = depth_id;
 	record.stencil_subresources = depth.stencil_subresources;
+	// KYTY_STENCIL_WRITE_PARTIAL: the stencil aspect is this plane's native copy from now on (its draws write it).
+	depth.stencil_holder = association;
 	NoteImageStateChange();
 	return association;
 }
@@ -12259,9 +12299,13 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		}
 		// KYTY_IMAGE_PARTIAL_GPU_WRITE: decided before the write takes the bytes.
 		const bool first_write = !image.IsBufferModified();
+		// KYTY_STENCIL_WRITE_PARTIAL: a write into part of a held stencil plane is tracked as well.
+		const bool stencil_track =
+		    image.depth_id && StencilWritePartial::Enabled() &&
+		    (first_write ? StencilWritePartial::TrackEligible(StencilPartialFacts(id, image)) : image.gpu_write.active);
 		const bool track_ranges =
-		    m_partial_gpu_write != 0 &&
-		    (first_write ? GpuWriteTrackEligible(image) : image.gpu_write.active);
+		    stencil_track || (m_partial_gpu_write != 0 &&
+		                      (first_write ? GpuWriteTrackEligible(image) : image.gpu_write.active));
 		if (TilerTrace::Enabled() && !image.coherence.Empty()) {
 			TilerTrace::EventWithReason("coh.gpuwrite", image, size);
 		}
