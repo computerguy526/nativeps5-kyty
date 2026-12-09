@@ -8709,6 +8709,8 @@ struct PipelineCache::JournalReplay {
 			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6, retargets.load(),
 			                 built_list.load(), skipped_known.load(), missing.load(), failed.load(),
 			                 skipped_full.load(), first_level, Level(), cache_bytes);
+			if (const auto reasons = NotPublishedSummary(); !reasons.empty())
+				PipelineCacheLog("{}", reasons);
 			// v14prep: every record was attempted (the replay was not stopped): the preparation is
 			// complete. Failures and records cut by the cache limit are counted and noted in the
 			// stamp; repeating the replay would not change them, so they do not keep the cache
@@ -9094,19 +9096,30 @@ struct PipelineCache::JournalReplay {
 	// producer key), the stage, its permutation identity and bindings, and why: no module with that
 	// identity, or one with other bindings. Gates and list tools match the key to the list's
 	// pipeline.
+	// Every such record is also counted by reason (ReplayNotPublishedKind; the line after "replay
+	// done"), whatever the log limit.
 	void NoteNotPublished(const Item& item, uint64_t key, size_t stage, uint64_t hash,
 	                      const std::vector<std::pair<uint64_t, uint64_t>>& identities) {
 		static const uint64_t limit = EnvU64("KYTY_PIPELINE_REPLAY_MISSING_LOG", 64);
-		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
 		const auto identity =
 		    stage < identities.size() ? identities[stage] : std::pair<uint64_t, uint64_t> {0, 0};
 		const auto [present, bindings] = g_shader_modules.IdentityBindings(identity.first);
+		const auto kind = ClassifyReplayNotPublished(identity.first, present, bindings, identity.second);
+		not_published_kinds[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
 		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity "
 		                 "{:016x} bindings {:016x}"
 		                 " module {:016x}: {}",
 		                 item.from_list ? "list" : "journal", key, stage, identity.first,
 		                 identity.second, hash,
-		                 ReplayNotPublishedReason(identity.first, present, bindings));
+		                 ReplayNotPublishedReason(identity.first, present, bindings, identity.second));
+	}
+
+	[[nodiscard]] std::string NotPublishedSummary() const {
+		std::array<uint64_t, static_cast<size_t>(ReplayNotPublishedKind::Count)> counts {};
+		for (size_t i = 0; i < counts.size(); i++)
+			counts[i] = not_published_kinds[i].load(std::memory_order_relaxed);
+		return ReplayNotPublishedSummary(counts);
 	}
 
 	void NoteReplayKey(uint64_t key) {
@@ -9211,6 +9224,8 @@ struct PipelineCache::JournalReplay {
 	                    // built or the final pass
 	std::atomic<uint64_t> created {0}, unpredicted {0}, logged_misses {0}, already_created {0};
 	std::atomic<uint64_t> logged_not_published {0};
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(ReplayNotPublishedKind::Count)>
+	    not_published_kinds {};
 	std::mutex            game_keys_mutex; // KYTY_PIPELINE_ADOPT: content keys the game created
 	std::unordered_set<uint64_t> game_keys;
 	std::mutex                   keys_mutex;

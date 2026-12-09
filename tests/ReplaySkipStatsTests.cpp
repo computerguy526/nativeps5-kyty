@@ -1,7 +1,9 @@
 #include "graphics/host_gpu/renderer/pipeline/replaySkipStats.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 using namespace Libs::Graphics;
@@ -51,10 +53,29 @@ int main() {
 	Check(ClassifyReplayPublish(false, false) == ReplayPublishOutcome::Skipped, "nothing returned: skipped");
 
 	// The pipeline replay's not-published reason.
-	Check(ReplayNotPublishedReason(0, true, 0x52) == "no identity", "no identity wins");
-	Check(ReplayNotPublishedReason(0x2222, false, 0) == "no module with this identity", "no module");
-	Check(ReplayNotPublishedReason(0x2222, true, 0xabc) == "the module has bindings 0000000000000abc",
+	Check(ReplayNotPublishedReason(0, true, 0x52, 0x52) == "no identity", "no identity wins");
+	Check(ReplayNotPublishedReason(0x2222, false, 0, 0x52) == "no module with this identity", "no module");
+	Check(ReplayNotPublishedReason(0x2222, true, 0xabc, 0x52) == "the module has bindings 0000000000000abc",
 	      "other bindings named, 16 hex digits");
+	// ryjournal: the module has the record's bindings, so the code differs (an older state's record),
+	// not the bindings; the text must not name a bindings hash (it read like binding drift).
+	const auto code = ReplayNotPublishedReason(0x2222, true, 0x52, 0x52);
+	Check(code.find("other code") != std::string::npos && code.find("has bindings") == std::string::npos,
+	      "same bindings: other code");
+	using Kind = ReplayNotPublishedKind;
+	Check(ClassifyReplayNotPublished(0, false, 0, 0) == Kind::NoIdentity, "classify: no identity");
+	Check(ClassifyReplayNotPublished(7, false, 0x52, 0x52) == Kind::NoModule, "classify: absent module wins over equal bindings");
+	Check(ClassifyReplayNotPublished(7, true, 0x53, 0x52) == Kind::OtherBindings, "classify: other bindings");
+	Check(ClassifyReplayNotPublished(7, true, 0x52, 0x52) == Kind::OtherCode, "classify: other code");
+	std::array<uint64_t, static_cast<size_t>(Kind::Count)> counts {};
+	Check(ReplayNotPublishedSummary(counts).empty(), "summary: nothing set aside, no line");
+	counts[static_cast<size_t>(Kind::OtherCode)]     = 370;
+	counts[static_cast<size_t>(Kind::NoModule)]      = 13;
+	counts[static_cast<size_t>(Kind::OtherBindings)] = 2;
+	const auto line = ReplayNotPublishedSummary(counts);
+	Check(line.find("370 other code") != std::string::npos && line.find("2 other bindings") != std::string::npos &&
+	          line.find("13 no module with the identity") != std::string::npos && line.find("0 no identity") != std::string::npos,
+	      "summary: each reason counted in its place");
 	std::printf("replay skip stats tests passed\n");
 	return 0;
 }

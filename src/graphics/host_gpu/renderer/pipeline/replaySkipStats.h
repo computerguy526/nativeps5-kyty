@@ -46,14 +46,62 @@ inline ReplayPublishOutcome ClassifyReplayPublish(bool published_new, bool has_p
 
 // Why a pipeline replay record's stage has no module (the "not published" line,
 // KYTY_PIPELINE_REPLAY_MISSING_LOG): the record names no identity, no module carries the identity,
-// or the module published for it has other bindings.
+// the module published for it has other bindings, or (ryjournal 12-09: 370 of Rayman's 383) the
+// module has the record's identity AND bindings but other code: the record names a module hash this
+// run does not publish (a record of an older translator or rig state; with
+// KYTY_PIPELINE_JOURNAL_RETARGET=0 it is not rebuilt with today's module). The old text "the module
+// has bindings X" with X equal to the record's own bindings read like binding drift.
+enum class ReplayNotPublishedKind : uint32_t {
+	NoIdentity,
+	NoModule,
+	OtherBindings,
+	OtherCode,
+	Count,
+};
+
+inline ReplayNotPublishedKind ClassifyReplayNotPublished(uint64_t identity, bool module_present,
+                                                         uint64_t module_bindings,
+                                                         uint64_t record_bindings) {
+	if (identity == 0) return ReplayNotPublishedKind::NoIdentity;
+	if (!module_present) return ReplayNotPublishedKind::NoModule;
+	return module_bindings == record_bindings ? ReplayNotPublishedKind::OtherCode
+	                                          : ReplayNotPublishedKind::OtherBindings;
+}
+
 inline std::string ReplayNotPublishedReason(uint64_t identity, bool module_present,
-                                            uint64_t module_bindings) {
-	if (identity == 0) return "no identity";
-	if (!module_present) return "no module with this identity";
+                                            uint64_t module_bindings, uint64_t record_bindings) {
+	switch (ClassifyReplayNotPublished(identity, module_present, module_bindings, record_bindings)) {
+		case ReplayNotPublishedKind::NoIdentity: return "no identity";
+		case ReplayNotPublishedKind::NoModule: return "no module with this identity";
+		case ReplayNotPublishedKind::OtherCode:
+			return "the module has the record's bindings but other code (a record of an older "
+			       "translator or rig state)";
+		default: break;
+	}
 	char text[64];
 	std::snprintf(text, sizeof(text), "the module has bindings %016llx",
 	              static_cast<unsigned long long>(module_bindings));
+	return text;
+}
+
+// The replay's per-reason line after "replay done" (empty when nothing was set aside).
+inline std::string ReplayNotPublishedSummary(
+    const std::array<uint64_t, static_cast<size_t>(ReplayNotPublishedKind::Count)>& counts) {
+	uint64_t total = 0;
+	for (const auto n: counts) total += n;
+	if (total == 0) return {};
+	char text[320];
+	std::snprintf(
+	    text, sizeof(text),
+	    "Pipeline journal: not published by reason: %llu other code (records of an older "
+	    "translator or rig state), %llu other bindings, %llu no module with the identity, %llu no "
+	    "identity",
+	    static_cast<unsigned long long>(counts[static_cast<size_t>(ReplayNotPublishedKind::OtherCode)]),
+	    static_cast<unsigned long long>(
+	        counts[static_cast<size_t>(ReplayNotPublishedKind::OtherBindings)]),
+	    static_cast<unsigned long long>(counts[static_cast<size_t>(ReplayNotPublishedKind::NoModule)]),
+	    static_cast<unsigned long long>(
+	        counts[static_cast<size_t>(ReplayNotPublishedKind::NoIdentity)]));
 	return text;
 }
 
