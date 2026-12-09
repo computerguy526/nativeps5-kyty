@@ -187,7 +187,13 @@ int main() {
 		CHECK(GroupOfName("R8G8B8A8Srgb") == NumericGroup::Norm);
 		CHECK(GroupOfName("A2B10G10R10UnormPack32") == NumericGroup::Norm);
 		CHECK(GroupOfName("R16Snorm") == NumericGroup::Norm);
-		CHECK(GroupOfName("Bc4UnormBlock") == NumericGroup::Norm);
+		// block-compressed: Unknown (a uint storage view writing BC blocks must reach the compressed image; sJ1 level 1:
+		// R32G32Uint written over a Bc4UnormBlock image)
+		CHECK(GroupOfName("Bc4UnormBlock") == NumericGroup::Unknown);
+		CHECK(GroupOfName("Bc7SrgbBlock") == NumericGroup::Unknown);
+		CHECK(GroupOfName("Astc4x4UnormBlock") == NumericGroup::Unknown);
+		CHECK(GroupOfName("Bc6HUfloatBlock") == NumericGroup::Unknown);
+		CHECK(!FormatSeparate(true, true, 104, 139, NumericGroup::Int, GroupOfName("Bc4UnormBlock")));
 		// depth / stencil / unknown: never separated
 		CHECK(GroupOfName("D32SfloatS8Uint") == NumericGroup::Unknown);
 		CHECK(GroupOfName("D16Unorm") == NumericGroup::Unknown);

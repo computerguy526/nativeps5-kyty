@@ -140,6 +140,9 @@ enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
 	if (name == nullptr) return NumericGroup::Unknown;
 	const auto has = [&](const char* s) { return std::strstr(name, s) != nullptr; };
 	if (name[0] == 'D' || name[0] == 'S' || has("Undefined")) return NumericGroup::Unknown; // D16Unorm, S8Uint, D32Sfloat..
+	// Block-compressed formats (Bc4UnormBlock, Astc..Block, Etc2..Block): a storage write through an uncompressed uint
+	// view (GPU block compression, "block-texel-compatible views") must reach the compressed image: never separated.
+	if (has("Block")) return NumericGroup::Unknown;
 	if (has("Uint") || has("Sint")) return NumericGroup::Int;
 	if (has("Sfloat") || has("Ufloat")) return NumericGroup::Float;
 	if (has("Unorm") || has("Snorm") || has("Srgb")) return NumericGroup::Norm;
