@@ -442,6 +442,69 @@ struct InputFillSpan {
 	       entry.slot < bound_images && !slot_written && (entry.gate.empty() || gate_open);
 }
 
+// nps5 rayreview: what a list switch's parser kept. ParseInputZero (at most 8 entries) and ParseInputFill (KYTY_CS_INPUT_FILL,
+// KYTY_CS_SKIP_FILL; at most 16) skip a malformed item and every valid item past their cap without a word, so a typo in a
+// rig row (a hash digit, a missing slot) silently loses that fill. ReportList re-parses item by item: the items in the text
+// (empty ones between commas do not count), the entries kept, the refused items (the first one quoted) and the valid
+// items past the cap. renderCompute.cpp prints FormatListReport once when the variable is set.
+struct ListReport {
+	uint32_t    items    = 0;
+	uint32_t    kept     = 0;
+	uint32_t    refused  = 0;
+	uint32_t    over_cap = 0;
+	std::string first_refused;
+	[[nodiscard]] bool Clean() const noexcept { return refused == 0 && over_cap == 0; }
+};
+
+// `parse(text)` is the list's parser (ParseInputZero / ParseInputFill), `cap` its entry cap.
+template <typename Parse>
+[[nodiscard]] inline ListReport ReportList(const char* text, size_t cap, Parse&& parse) {
+	ListReport       r;
+	std::string_view rest(text != nullptr ? text : "");
+	size_t           valid = 0;
+	while (!rest.empty()) {
+		const auto comma = rest.find(',');
+		const auto item  = Trim(rest.substr(0, comma));
+		if (!item.empty()) {
+			r.items++;
+			const std::string one(item);
+			if (parse(one.c_str()).size() == 1u) {
+				valid++;
+			} else {
+				r.refused++;
+				if (r.first_refused.empty()) {
+					r.first_refused = one;
+				}
+			}
+		}
+		if (comma == std::string_view::npos) {
+			break;
+		}
+		rest.remove_prefix(comma + 1u);
+	}
+	r.over_cap = valid > cap ? static_cast<uint32_t>(valid - cap) : 0u;
+	r.kept     = static_cast<uint32_t>(valid) - r.over_cap;
+	return r;
+}
+
+// "KYTY_CS_INPUT_FILL: 7 entries kept of 7 items" (+ "; WARNING: 1 refused (first 'x'), 2 past the 16-entry cap").
+[[nodiscard]] inline std::string FormatListReport(std::string_view name, const ListReport& r, size_t cap) {
+	std::string line = std::string(name) + ": " + std::to_string(r.kept) + " entries kept of " +
+	                   std::to_string(r.items) + " items";
+	if (!r.Clean()) {
+		line += "; WARNING:";
+		if (r.refused != 0) {
+			std::string first = r.first_refused.substr(0, 80);
+			line += " " + std::to_string(r.refused) + " refused (malformed; first '" + first + "')";
+		}
+		if (r.over_cap != 0) {
+			line += std::string(r.refused != 0 ? "," : "") + " " + std::to_string(r.over_cap) + " past the " +
+			        std::to_string(cap) + "-entry cap (dropped)";
+		}
+	}
+	return line;
+}
+
 // nps5 rycs KYTY_CS_SKIP_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
 // (default off, at most 16 entries, the KYTY_CS_INPUT_FILL syntax; ParseInputFill reads it): a
 // listed compute program is NOT dispatched; each listed WRITTEN image slot is cleared to the raw

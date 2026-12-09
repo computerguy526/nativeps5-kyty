@@ -2817,9 +2817,23 @@ static bool ResolveComputeBufferCopy(const ShaderComputeInputInfo& input, uint32
 // temporal filter still scheduled after its injection pass was switched off by a title option):
 // on the console that input is whatever the transient memory held; here it is a defined value.
 // One "[rylight] input-zero" line per entry at first use, then every 4096th.
+// nps5 rayreview: one line per set list switch, naming refused items and items past the cap (metaReadState.h ReportList).
+template <typename Parse>
+static void ReportCsList(const char* name, size_t cap, Parse&& parse) {
+	const char* text = std::getenv(name);
+	if (text == nullptr || text[0] == '\0') {
+		return;
+	}
+	const auto report = MetaReadState::ReportList(text, cap, parse);
+	std::printf("%s\n", MetaReadState::FormatListReport(name, report, cap).c_str());
+	std::fflush(stdout);
+}
+
 static std::vector<MetaReadState::InputZeroEntry>& CsInputZeros() {
-	static std::vector<MetaReadState::InputZeroEntry> entries =
-	    MetaReadState::ParseInputZero(std::getenv("KYTY_CS_INPUT_ZERO"));
+	static std::vector<MetaReadState::InputZeroEntry> entries = [] {
+		ReportCsList("KYTY_CS_INPUT_ZERO", 8, MetaReadState::ParseInputZero);
+		return MetaReadState::ParseInputZero(std::getenv("KYTY_CS_INPUT_ZERO"));
+	}();
 	return entries;
 }
 
@@ -2876,8 +2890,10 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 // of the tile-lighting kernels is never traced). One "[rylight8] input-fill" line per entry at
 // first use, then every 4096th.
 static std::vector<MetaReadState::InputFillEntry>& CsInputFills() {
-	static std::vector<MetaReadState::InputFillEntry> entries =
-	    MetaReadState::ParseInputFill(std::getenv("KYTY_CS_INPUT_FILL"));
+	static std::vector<MetaReadState::InputFillEntry> entries = [] {
+		ReportCsList("KYTY_CS_INPUT_FILL", 16, MetaReadState::ParseInputFill);
+		return MetaReadState::ParseInputFill(std::getenv("KYTY_CS_INPUT_FILL"));
+	}();
 	return entries;
 }
 
@@ -2919,8 +2935,10 @@ static bool CsInputFillGateOpen(const std::string& gate, uint64_t frame) {
 // already cleared the same image with the same words in this guest frame (SkipFillMarks). One
 // "[rycs] skip-fill" line per entry at first use, then every 4096th.
 static std::vector<MetaReadState::InputFillEntry>& CsSkipFills() {
-	static std::vector<MetaReadState::InputFillEntry> entries =
-	    MetaReadState::ParseInputFill(std::getenv("KYTY_CS_SKIP_FILL"));
+	static std::vector<MetaReadState::InputFillEntry> entries = [] {
+		ReportCsList("KYTY_CS_SKIP_FILL", 16, MetaReadState::ParseInputFill);
+		return MetaReadState::ParseInputFill(std::getenv("KYTY_CS_SKIP_FILL"));
+	}();
 	return entries;
 }
 

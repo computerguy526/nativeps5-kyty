@@ -676,6 +676,90 @@ void SkipFillChecks() {
 
 } // namespace
 
+// nps5 rayreview: ReportList / FormatListReport (the start-up line of KYTY_CS_INPUT_ZERO / _FILL / KYTY_CS_SKIP_FILL).
+void ListReportChecks() {
+	using MetaReadState::FormatListReport;
+	using MetaReadState::ParseInputFill;
+	using MetaReadState::ParseInputZero;
+	using MetaReadState::ReportList;
+	// a rig-shaped fill list: four plain entries, a ranged one, a zero entry and a ranged entry on one program
+	const char* rig = "2e55ee1d616fab97:9:4a00:80000000,61a61b1015daf34b:13:4a00:80000000,"
+	                  "a611ec53bad34a00:8:4a00:80000000,4360d3c46a990139:11:4a00:80000000,"
+	                  "e2e5d3d7510d7bc4:0:390cedba:39fba882:39c44b1e:3cf5c28f/24,"
+	                  "b48ff38a1ed5b1c3:0:0:0:0:0,b48ff38a1ed5b1c3:0:390cedba:39fba882:39c44b1e:3cf5c28f/24";
+	auto r = ReportList(rig, 16, ParseInputFill);
+	CHECK(r.items == 7 && r.kept == 7 && r.refused == 0 && r.over_cap == 0 && r.Clean());
+	CHECK(r.kept == ParseInputFill(rig).size());
+	CHECK(FormatListReport("KYTY_CS_INPUT_FILL", r, 16) == "KYTY_CS_INPUT_FILL: 7 entries kept of 7 items");
+	// one hash digit wrong ('z'), one entry without words: both refused, the first one quoted
+	const char* typo = "2e55ee1d616fab9z:9:4a00:80000000,61a61b1015daf34b:13,a611ec53bad34a00:8:4a00:80000000";
+	r = ReportList(typo, 16, ParseInputFill);
+	CHECK(r.items == 3 && r.kept == 1 && r.refused == 2 && !r.Clean());
+	CHECK(r.first_refused == "2e55ee1d616fab9z:9:4a00:80000000");
+	CHECK(r.kept == ParseInputFill(typo).size());
+	const auto line = FormatListReport("KYTY_CS_INPUT_FILL", r, 16);
+	CHECK(line.find("WARNING: 2 refused") != std::string::npos && line.find("'2e55ee1d616fab9z") != std::string::npos);
+	// a bad layer range, a bad gate, a zero hash, a range with last < first: refused
+	const char* bad = "e2e5d3d7510d7bc4:0:1/x,e2e5d3d7510d7bc4:0:1@a/b,0000000000000000:0:1,e2e5d3d7510d7bc4:0:1/9-3";
+	r = ReportList(bad, 16, ParseInputFill);
+	CHECK(r.items == 4 && r.refused == 4 && r.kept == 0 && ParseInputFill(bad).empty());
+	// past the cap: 18 valid entries, 16 kept (the parser's own cap), 2 reported
+	std::string many;
+	for (int i = 0; i < 18; i++) {
+		char item[64];
+		std::snprintf(item, sizeof(item), "%s%016x:%d:3f800000", i ? "," : "", static_cast<unsigned>(0x1000 + i), i);
+		many += item;
+	}
+	r = ReportList(many.c_str(), 16, ParseInputFill);
+	CHECK(r.items == 18 && r.kept == 16 && r.over_cap == 2 && r.refused == 0);
+	CHECK(r.kept == ParseInputFill(many.c_str()).size());
+	CHECK(FormatListReport("KYTY_CS_SKIP_FILL", r, 16).find("2 past the 16-entry cap") != std::string::npos);
+	// refused items do not count towards the cap (the parser caps kept entries only)
+	r = ReportList(("zz," + many).c_str(), 16, ParseInputFill);
+	CHECK(r.items == 19 && r.refused == 1 && r.kept == 16 && r.over_cap == 2);
+	CHECK(r.kept == ParseInputFill(("zz," + many).c_str()).size());
+	// empty items between commas and blanks are not items; nullptr and "" report nothing
+	r = ReportList(" , 2e55ee1d616fab97:9:4a00 ,, ", 16, ParseInputFill);
+	CHECK(r.items == 1 && r.kept == 1 && r.Clean());
+	CHECK(ReportList(nullptr, 16, ParseInputFill).items == 0 && ReportList("", 16, ParseInputFill).items == 0);
+	// the zero list: cap 8, items hash:slot
+	std::string zeros;
+	for (int i = 0; i < 9; i++) {
+		char item[48];
+		std::snprintf(item, sizeof(item), "%s%016x:%d", i ? "," : "", static_cast<unsigned>(0x2000 + i), i);
+		zeros += item;
+	}
+	r = ReportList(zeros.c_str(), 8, ParseInputZero);
+	CHECK(r.items == 9 && r.kept == 8 && r.over_cap == 1 && r.kept == ParseInputZero(zeros.c_str()).size());
+	r = ReportList("e2e5d3d7510d7bc4:0,e2e5d3d7510d7bc4,:3", 8, ParseInputZero);
+	CHECK(r.items == 3 && r.kept == 1 && r.refused == 2 && r.first_refused == "e2e5d3d7510d7bc4");
+	// property: kept always equals what the parser keeps (a fixed pseudo-random mix of good and bad items)
+	uint32_t seed = 12345u;
+	bool     same = true;
+	for (int round = 0; round < 200; round++) {
+		std::string text;
+		const int   n = static_cast<int>(seed % 24u);
+		for (int i = 0; i < n; i++) {
+			seed = seed * 1103515245u + 12345u;
+			char item[80];
+			switch ((seed >> 16u) % 5u) {
+				case 0: std::snprintf(item, sizeof(item), "%016x:%u:%x", 0x100u + (seed & 0xffu), seed % 4u, seed); break;
+				case 1: std::snprintf(item, sizeof(item), "%016x:%u", 0x100u + (seed & 0xffu), seed % 4u); break;
+				case 2: std::snprintf(item, sizeof(item), "%016x:%u:1:2:3:4:5", 0x100u + (seed & 0xffu), seed % 4u); break;
+				case 3: std::snprintf(item, sizeof(item), "%016x:%u:1/%u", 0x100u + (seed & 0xffu), seed % 4u, seed % 40u); break;
+				default: std::snprintf(item, sizeof(item), " "); break;
+			}
+			text += (i ? "," : "") + std::string(item);
+		}
+		const auto rf = ReportList(text.c_str(), 16, ParseInputFill);
+		const auto rz = ReportList(text.c_str(), 8, ParseInputZero);
+		same = same && rf.kept == ParseInputFill(text.c_str()).size() && rz.kept == ParseInputZero(text.c_str()).size() &&
+		       rf.kept + rf.refused + rf.over_cap == rf.items && rz.kept + rz.refused + rz.over_cap == rz.items;
+		seed = seed * 1103515245u + 12345u;
+	}
+	CHECK(same);
+}
+
 int main() {
 	ParseChecks();
 	DecisionChecks();
@@ -686,6 +770,7 @@ int main() {
 	InputFillChecks();
 	InputFillRangeChecks();
 	SkipFillChecks();
+	ListReportChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
