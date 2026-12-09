@@ -668,6 +668,28 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 	for (size_t i = 0; i < resources.flattened_srt.size() && i < 512; i++)
 		text += fmt::format(" {:08x}", resources.flattened_srt[i]);
 	std::printf("%s\n", text.c_str());
+	// The guest tables the leading SRT pointers name (dword pairs 0-1 and 2-3 that look like 40-bit
+	// guest addresses), as the CPU sees them now (the program reads them through device
+	// addresses): 512 bytes each, printed as words and written to <prefix>_p<i>_<addr>.bin.
+	for (size_t i = 0; i + 1 < resources.flattened_srt.size() && i < 4; i += 2) {
+		const uint64_t lo = resources.flattened_srt[i];
+		const uint64_t hi = resources.flattened_srt[i + 1];
+		if (lo == 0 || hi == 0 || hi > 0xffu) continue;
+		const uint64_t address = lo | (hi << 32u);
+		uint32_t       words[128] {};
+		const bool     ok = LibKernel::Memory::TryReadBacking(address, words, sizeof(words));
+		std::string    line = fmt::format("CsDumpFull table: cs=0x{:016x} n={} srt[{}] 0x{:x} {}:",
+		                                  program.shader_hash, ordinal, i, address, ok ? "cpu" : "unreadable");
+		for (const auto w: words) line += fmt::format(" {:08x}", w);
+		std::printf("%s\n", line.c_str());
+		if (ok) {
+			if (std::FILE* f = std::fopen(fmt::format("{}_p{}_{:x}.bin", prefix, i, address).c_str(), "wb");
+			    f != nullptr) {
+				std::fwrite(words, 1, sizeof(words), f);
+				std::fclose(f);
+			}
+		}
+	}
 	std::fflush(stdout);
 	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
 		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
