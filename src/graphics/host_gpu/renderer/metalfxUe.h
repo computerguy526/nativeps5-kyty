@@ -148,6 +148,9 @@ struct Fsr3Frame {
 struct UeRole {
 	uint64_t hash    = 0;
 	int      binding = -1;
+	// motion only (<hash>:<binding>:uv): the image already holds UV motion (FSR's own dilated motion
+	// vectors, jitter cancelled): MetalFX scales it by the render size alone, no block scale or bias.
+	bool     uv = false;
 	[[nodiscard]] bool Set() const noexcept { return hash != 0 && binding >= 0; }
 };
 struct UeRoles {
@@ -197,7 +200,13 @@ struct UeRoles {
 			}
 			const char* num = end + 1;
 			const long  b   = std::strtol(num, &end, 10);
-			if (end == num || b < 0 || b > 63 || (*end != ',' && *end != '\0')) {
+			bool        uv  = false;
+			if (end != num && std::strncmp(end, ":uv", 3) == 0) {
+				uv = true;
+				end += 3;
+			}
+			if (end == num || b < 0 || b > 63 || (*end != ',' && *end != '\0') ||
+			    (uv && name != "motion")) {
 				return false;
 			}
 			UeRole* r = name == "color"      ? &out.color
@@ -211,10 +220,27 @@ struct UeRoles {
 			}
 			r->hash    = hash;
 			r->binding = static_cast<int>(b);
+			r->uv      = uv;
 		}
 		at = *end == ',' ? end + 1 : end;
 	}
 	return out.Valid();
+}
+
+// rygpu: where a FSR 3.0 block sits. Snowdrop's converted FSR shaders bind no constant buffer:
+// the block is inline in the flattened shader resource table (or the user data). Scans every word
+// offset; the strict parser makes a false match practically impossible. Returns the offset or -1.
+[[nodiscard]] inline int FindFsr30Block(const uint32_t* words, size_t count, Fsr3Frame& out) {
+	if (words == nullptr) {
+		return -1;
+	}
+	for (size_t o = 0; o + 24 <= count; o++) {
+		const size_t bytes = (count - o) * 4 < 128 ? (count - o) * 4 : 128;
+		if (ParseFsr30Constants(words + o, bytes, out)) {
+			return static_cast<int>(o);
+		}
+	}
+	return -1;
 }
 
 // rygpu: an input image of a dynamic-resolution upscale holds its content in the top-left

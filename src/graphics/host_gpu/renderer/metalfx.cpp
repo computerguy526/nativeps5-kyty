@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sharpen.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 
 #if defined(__APPLE__)
 #include <cerrno>
@@ -1900,6 +1901,9 @@ struct UeState {
 	bool     fsr30 = false;
 	UeRoles  roles;
 	ImageId  color30, reactive30;
+	Fsr3Frame                    block30;            // the last block seen, and its flip
+	uint64_t                     block30_flip = ~0ull;
+	std::unordered_set<uint64_t> seen30;             // shaders that carried a block themselves
 	uint64_t         flip  = ~0ull;
 	uint32_t index = 0;
 	ImageId  depth, depth_r32, motion, replaced;
@@ -1967,7 +1971,60 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			break;
 		}
 	}
+	// rygpu fsr30: Snowdrop's converted FSR shaders bind no constant buffer; the block is inline in
+	// the flattened shader resource table (or the user data).
+	char block_where = found ? 'b' : '-';
+	int  block_at    = -1;
+	if (!found && u.fsr30 && bindings.runtime->resources != nullptr) {
+		const auto& res = *bindings.runtime->resources;
+		if ((block_at = FindFsr30Block(res.flattened_srt.data(), res.flattened_srt.size(), f)) >=
+		    0) {
+			found       = true;
+			block_where = 's';
+		} else if ((block_at = FindFsr30Block(res.user_data.data(), res.user_data.size(), f)) >=
+		           0) {
+			found       = true;
+			block_where = 'u';
+		}
+	}
+	if (u.fsr30) {
+		// rygpu: a dispatch of the upscaler without a block of its own uses the block an earlier
+		// dispatch of this flip had (the passes share one block)
+		const auto now_flip = g_flips.load(std::memory_order_relaxed);
+		if (found) {
+			u.block30      = f;
+			u.block30_flip = now_flip;
+		} else if (u.block30_flip == now_flip) {
+			const auto h = bindings.runtime->program->shader_hash;
+			if (h == u.roles.output.hash || h == u.roles.color.hash || h == u.roles.depth.hash ||
+			    h == u.roles.motion.hash || u.roles.Keeps(h) || u.seen30.count(h) != 0) {
+				f           = u.block30;
+				found       = true;
+				block_where = 'p';
+			}
+		}
+		if (found && block_where != 'p') {
+			u.seen30.insert(bindings.runtime->program->shader_hash);
+		}
+	}
 	if (!found) {
+		// rygpu log30/fsr30: a role dispatch without a block says once what its tables hold
+		if (u.fsr30 && bindings.runtime->resources != nullptr) {
+			const auto h = bindings.runtime->program->shader_hash;
+			if ((h == u.roles.output.hash || h == u.roles.color.hash || u.roles.Keeps(h)) &&
+			    LogOnce(Get(), h ^ 0x5555555555555555ull)) {
+				const auto& res = *bindings.runtime->resources;
+				std::string words;
+				for (size_t i = 0; i < res.flattened_srt.size() && i < 48; i++) {
+					words += fmt::format(" {}:{:x}", i, res.flattened_srt[i]);
+				}
+				std::printf("MetalFX ue: fsr30 shader %016llx has no FSR 3.0 block (srt %zu words, "
+				            "user data %zu, buffers %zu); srt:%s\n",
+				            static_cast<unsigned long long>(h), res.flattened_srt.size(),
+				            res.user_data.size(), bindings.buffer_sources.size(), words.c_str());
+				std::fflush(stdout);
+			}
+		}
 		return 0;
 	}
 	auto&      s     = Get();
@@ -2055,14 +2112,16 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	if (u.fsr30 && LogOnce(s, hash ^ 0x7777777777777777ull)) {
 		std::printf("MetalFX ue: fsr30 #%u shader %016llx role %s render %ux%u (max %ux%u) display "
 		            "%ux%u jitter %.4f %.4f mv scale %.6g %.6g cancel %.6g %.6g frame %u pre-exposure "
-		            "%.4g | picked colour %d depth %d motion %d output %d keep %d\n",
+		            "%.4g depth-inverted %d block %c+%d | picked colour %d depth %d motion %d%s output "
+		            "%d keep %d\n",
 		            index, static_cast<unsigned long long>(hash), last ? "last" : "other", f.in_w,
 		            f.in_h, f.max_w, f.max_h, f.out_w, f.out_h, static_cast<double>(f.jitter[0]),
 		            static_cast<double>(f.jitter[1]), static_cast<double>(f.mv_scale[0]),
 		            static_cast<double>(f.mv_scale[1]), static_cast<double>(f.mv_cancel[0]),
 		            static_cast<double>(f.mv_cancel[1]), f.word31,
-		            static_cast<double>(f.pre_exposure), u.color30 ? 1 : 0, u.depth ? 1 : 0,
-		            u.motion ? 1 : 0, output ? 1 : 0, u.roles.Keeps(hash) ? 1 : 0);
+		            static_cast<double>(f.pre_exposure), f.depth_inverted ? 1 : 0, block_where,
+		            block_at, u.color30 ? 1 : 0, u.depth ? 1 : 0, u.motion ? 1 : 0,
+		            u.roles.motion.uv ? " (uv)" : "", output ? 1 : 0, u.roles.Keeps(hash) ? 1 : 0);
 		std::fflush(stdout);
 	} else if (!u.fsr30 && LogOnce(s, hash ^ 0x7777777777777777ull)) {
 		std::printf("MetalFX ue: fsr3 #%u shader %016llx role %s render %ux%u (max %ux%u) upscale "
@@ -2191,9 +2250,12 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	p.cut         = changed || u.last_eval_flip + 1 != flips;
 	p.force_reset = block_reset;
 	if (u.fsr30) {
-		p.content          = true;
-		p.mv_bias_extra[0] = MotionBiasFromCancel(f.mv_cancel[0], f.mv_scale[0]);
-		p.mv_bias_extra[1] = MotionBiasFromCancel(f.mv_cancel[1], f.mv_scale[1]);
+		p.content = true;
+		if (!u.roles.motion.uv) {
+			// the game's raw vectors: FSR's jitter cancellation becomes the KK motion bias
+			p.mv_bias_extra[0] = MotionBiasFromCancel(f.mv_cancel[0], f.mv_scale[0]);
+			p.mv_bias_extra[1] = MotionBiasFromCancel(f.mv_cancel[1], f.mv_scale[1]);
+		}
 		p.reactive         = s.reactive ? u.reactive30 : ImageId {};
 		p.react_channel    = 4;
 		p.depth_reversed   = f.depth_inverted ? 1 : 0;
@@ -2225,8 +2287,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	p.jitter_uv[1] = s.jitter_sign_y * f.jitter[1] / static_cast<float>(f.in_h);
 	p.jitter_uv[2] = p.jitter_uv[0];
 	p.jitter_uv[3] = p.jitter_uv[1];
-	p.mv_mul[0]    = f.mv_scale[0];
-	p.mv_mul[1]    = f.mv_scale[1];
+	// rygpu fsr30 with UV motion (FSR's dilated vectors): the block scale is for the raw texture
+	p.mv_mul[0]    = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[0];
+	p.mv_mul[1]    = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[1];
 	// mfxlexec: cycle letters a/b/c flip the jitter sign, the motion sign, both
 	// (KYTY_METALFX_CYCLE=80,tabc).
 	bool executed = true;

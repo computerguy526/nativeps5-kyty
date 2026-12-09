@@ -14,6 +14,7 @@ using Libs::Graphics::MetalFx::ReactiveChannel;
 using Libs::Graphics::MetalFx::ReactiveValue;
 using Libs::Graphics::MetalFx::Fsr3ResetTracker;
 using Libs::Graphics::MetalFx::ContentFits;
+using Libs::Graphics::MetalFx::FindFsr30Block;
 using Libs::Graphics::MetalFx::MotionBiasFromCancel;
 using Libs::Graphics::MetalFx::ParseFsr30Constants;
 using Libs::Graphics::MetalFx::ParseUeRoles;
@@ -267,6 +268,39 @@ int main() {
 		CHECK(!ParseUeRoles("color=1:0,motion=2:3,output=3:4,keep=1,keep=2,keep=3,keep=4,keep=5,keep=6,keep=7,"
 		                    "keep=8,keep=9",
 		                    r)); // more than 8 keeps
+	}
+	// rygpu: motion role with ":uv" (FSR's dilated vectors), only for motion
+	{
+		UeRoles r;
+		CHECK(ParseUeRoles("color=1:6,depth=1:1,motion=1:3:uv,output=2:13,keep=1", r));
+		CHECK(r.motion.uv && r.motion.binding == 3 && !r.color.uv && r.Keeps(1));
+		CHECK(ParseUeRoles("color=1:6,motion=1:3,output=2:13", r) && !r.motion.uv);
+		CHECK(!ParseUeRoles("color=1:6:uv,motion=1:3,output=2:13", r)); // uv only for motion
+		CHECK(!ParseUeRoles("color=1:6,motion=1:3:uvx,output=2:13", r));
+		CHECK(!ParseUeRoles("color=1:6,motion=1::uv,output=2:13", r));
+	}
+	// rygpu: the block inline in a resource table at any word offset
+	{
+		uint32_t table[64];
+		for (uint32_t i = 0; i < 64; i++) {
+			table[i] = 0x40000000u + i * 0x1000u; // address-like words around it
+		}
+		uint32_t b[32];
+		MakeBlock30(b);
+		std::memcpy(table + 17, b, 26 * 4);
+		Fsr3Frame g;
+		CHECK(FindFsr30Block(table, 64, g) == 17 && g.in_w == 1280u && g.out_w == 1440u);
+		CHECK(FindFsr30Block(table, 17 + 24, g) == 17);  // exactly 24 words left: still a block
+		CHECK(FindFsr30Block(table, 17 + 23, g) == -1);  // 23 words: too short
+		CHECK(FindFsr30Block(table, 17, g) == -1);       // cut before the block
+		CHECK(FindFsr30Block(nullptr, 64, g) == -1);
+		uint32_t none[64];
+		for (uint32_t i = 0; i < 64; i++) {
+			none[i] = i * 37u;
+		}
+		CHECK(FindFsr30Block(none, 64, g) == -1);
+		std::memcpy(table, b, 26 * 4); // two blocks: the first one wins
+		CHECK(FindFsr30Block(table, 64, g) == 0);
 	}
 	// rygpu: content inside a larger texture, one texture size for all inputs
 	CHECK(ContentFits(1440, 810, 1280, 720, 1440, 810));
