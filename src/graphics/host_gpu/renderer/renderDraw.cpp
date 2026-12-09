@@ -107,7 +107,7 @@ static Live::Switch g_depth_equal_relax("KYTY_DEPTH_EQUAL_RELAX", [](const char*
 // KYTY_FRAME_TRACE (renderCompute.cpp).
 bool FrameTraceTake();
 // KYTY_NAN_SCAN (renderCompute.cpp).
-uint32_t NanScanTake();
+uint32_t NanScanTake(uint64_t frame);
 // KYTY_PASS_DUMP (renderCompute.cpp).
 namespace PassDump {
 bool Before(RenderContext& context);
@@ -10051,23 +10051,35 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 		}
 	}
-	// KYTY_NAN_SCAN (renderCompute.cpp): the draw's colour targets, after it (ends the rendering).
-	if (const auto op = NanScanTake(); op != 0) {
+	// KYTY_NAN_SCAN (renderCompute.cpp): the draw's colour targets, after it (ends the rendering),
+	// and (v2, nps5 rynan) the images its pixel shader binds (the draw's inputs).
+	if (const auto op = NanScanTake(m_context.GetGpu().GetFrameNum()); op != 0) {
 		buffer.EndRendering();
 		m_run_active = false;
+		const auto  frame = m_context.GetGpu().GetFrameNum();
+		const auto* ps    = state.ps_active ? state.ps_input_info.stage.program : nullptr;
+		const auto  head  = fmt::format(
+            "f{} op {} DRAW vs 0x{:016x} ps 0x{:016x}", frame, op,
+            state.vertex_info[0].stage.program ? state.vertex_info[0].stage.program->shader_hash
+                                                : 0,
+            ps != nullptr ? ps->shader_hash : 0);
 		for (uint32_t i = 0; i < state.color_count; i++) {
 			const auto& target = state.color_info[i];
 			(void)m_context.GetTextureCache().DebugNanScan(
 			    target.desc.info.data.address, target.desc.info.extent.width,
-			    target.desc.info.extent.height,
-			    fmt::format("op {} DRAW vs 0x{:016x} ps 0x{:016x} target {}", op,
-			                state.vertex_info[0].stage.program
-			                    ? state.vertex_info[0].stage.program->shader_hash
-			                    : 0,
-			                state.ps_active && state.ps_input_info.stage.program
-			                    ? state.ps_input_info.stage.program->shader_hash
-			                    : 0,
-			                i));
+			    target.desc.info.extent.height, fmt::format("{} target {}", head, i));
+		}
+		if (ps != nullptr && state.ps_input_info.stage.resources != nullptr) {
+			const auto& resources = *state.ps_input_info.stage.resources;
+			for (uint32_t i = 0; i < ps->info.images.size() && i < resources.images.size(); i++) {
+				const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+				if (r.Base40() == 0) continue;
+				(void)m_context.GetTextureCache().DebugNanScan(
+				    r.Base40(), static_cast<uint32_t>(r.Width5()) + 1u,
+				    static_cast<uint32_t>(r.Height5()) + 1u,
+				    fmt::format("{} image {} {}", head, i,
+				                ps->info.images[i].written ? "written" : "read"));
+			}
 		}
 	}
 	// KYTY_GRAPHICS_BDA_WRITES: the pages a stage wrote through BDA, settled as after a dispatch

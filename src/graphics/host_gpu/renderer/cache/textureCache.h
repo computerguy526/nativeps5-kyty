@@ -179,10 +179,11 @@ public:
 	// width/height 0: any extent; otherwise an image of that extent is preferred.
 	bool DebugDumpImage(uint64_t address, uint32_t width, uint32_t height,
 	                    const std::string& prefix);
-	// KYTY_NAN_SCAN (renderCompute.cpp, diagnostics): downloads a band of rows of the cached image
-	// at `address` (layer 0, mip 0) after the current recording and counts NaN/Inf texels of float
-	// formats when the submission completed; the line names `label` (op order, shader, image).
-	// False when the image is not cached or its format cannot hold NaN.
+	// KYTY_NAN_SCAN (renderCompute.cpp, diagnostics): downloads rows of the cached image(s) at
+	// `address` (mip 0; v2: rows over the whole height, slices / layers, every alias with the wanted
+	// extent; cache/nanScan.h) after the current recording and counts NaN / Inf / huge texels of
+	// float formats when the submission completed; the line names `label` (op order, shader,
+	// image). False when no such image is cached or its format cannot hold NaN.
 	bool DebugNanScan(uint64_t address, uint32_t width, uint32_t height, const std::string& label);
 	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp, diagnostic): one colour target of a
 	// verified draw, the view range its attachment uses, and where its texels go in a copy buffer.

@@ -627,7 +627,12 @@ static void RunCsImageDump(RenderContext& context, const CsImageDump& dump) {
 // their colour targets (draws) checked for NaN/Inf after they ran (TextureCache::DebugNanScan: a
 // band of rows, float formats only); "NanScan:" lines in submission order name the op, the shader
 // and the image. Then the file is removed. Returns the op's ordinal (0: not scanning).
-uint32_t NanScanTake() {
+// v2 (nps5 rynan; cache/nanScan.h): the scan starts at the first frame boundary after the trigger
+// was seen, prints "NanScan: frame <n> begins at op <k>" at every frame boundary inside the scan,
+// reads rows over the whole height (KYTY_NAN_SCAN_ROWS), slices / layers (KYTY_NAN_SCAN_SLICES)
+// and, for draws, also the pixel shader's images; every line starts with f<frame> op <k>.
+// KYTY_NAN_SCAN_VERBOSE=1 prints the clean images too.
+uint32_t NanScanTake(uint64_t frame) {
 	struct Request {
 		std::filesystem::path trigger;
 		uint32_t              count = 8000;
@@ -643,23 +648,43 @@ uint32_t NanScanTake() {
 				text.resize(colon);
 			}
 			parsed.trigger = std::filesystem::path(text) / "scan.now";
+			parsed.count   = std::max(parsed.count, 1u);
 		}
 		return parsed;
 	};
 	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(request_init())>> request_once;
 	const Request& request = request_once.Get(request_init);
 	if (request.trigger.empty()) return 0;
-	static uint32_t left  = 0; // GPU thread only
-	static uint32_t polls = 0;
-	static uint32_t scan  = 0;
+	static uint32_t left       = 0; // GPU thread only
+	static uint32_t polls      = 0;
+	static uint32_t scan       = 0;
+	static bool     armed      = false;
+	static uint64_t arm_frame  = 0;
+	static uint64_t last_frame = 0;
 	if (left == 0) {
-		if ((polls++ & 255u) != 0u) return 0;
-		std::error_code error;
-		if (!std::filesystem::exists(request.trigger, error)) return 0;
-		std::filesystem::remove(request.trigger, error);
+		if (!armed) {
+			if ((polls++ & 255u) != 0u) return 0;
+			std::error_code error;
+			if (!std::filesystem::exists(request.trigger, error)) return 0;
+			std::filesystem::remove(request.trigger, error);
+			armed     = true;
+			arm_frame = frame;
+			std::printf("NanScan: armed at frame %llu (starts at the next frame)\n",
+			            static_cast<unsigned long long>(frame));
+			return 0;
+		}
+		if (frame == arm_frame) return 0;
+		armed = false;
 		scan++;
-		std::printf("NanScan: start of scan %u, %u operations\n", scan, request.count);
-		left = request.count;
+		std::printf("NanScan: start of scan %u at frame %llu, %u operations\n", scan,
+		            static_cast<unsigned long long>(frame), request.count);
+		left       = request.count;
+		last_frame = frame;
+	}
+	if (frame != last_frame) {
+		std::printf("NanScan: frame %llu begins at op %u\n", static_cast<unsigned long long>(frame),
+		            request.count - left + 1);
+		last_frame = frame;
 	}
 	left--;
 	if (left == 0)
@@ -4620,15 +4645,18 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		RunCsImageDump(m_context, image_dump);
 	}
 	PassDumpNoteDispatch(input_info); // KYTY_PASS_DUMP
-	if (const auto op = NanScanTake(); op != 0) {
+	if (const auto op = NanScanTake(m_context.GetGpu().GetFrameNum()); op != 0) {
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
-		for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		const auto frame = m_context.GetGpu().GetFrameNum();
+		for (uint32_t i = 0;
+		     i < program.info.images.size() && i < input_info.stage.resources->images.size(); i++) {
 			const auto r = DecodeNativeDescriptor<ShaderTextureResource>(
 			    input_info.stage.resources->images[i]);
+			if (r.Base40() == 0) continue;
 			(void)m_context.GetTextureCache().DebugNanScan(
 			    r.Base40(), static_cast<uint32_t>(r.Width5()) + 1u,
 			    static_cast<uint32_t>(r.Height5()) + 1u,
-			    fmt::format("op {} CS 0x{:016x} groups {}x{}x{} image {} {}", op,
+			    fmt::format("f{} op {} CS 0x{:016x} groups {}x{}x{} image {} {}", frame, op,
 			                program.shader_hash, thread_group_x, thread_group_y, thread_group_z, i,
 			                program.info.images[i].written ? "written" : "read"));
 		}
@@ -5360,15 +5388,19 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	PassDumpNoteDispatch(input_info); // KYTY_PASS_DUMP
-	if (const auto op = NanScanTake(); op != 0) {
+	if (const auto op = NanScanTake(m_context.GetGpu().GetFrameNum()); op != 0) {
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
-		for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		const auto frame = m_context.GetGpu().GetFrameNum();
+		for (uint32_t i = 0;
+		     i < program.info.images.size() && i < input_info.stage.resources->images.size(); i++) {
 			const auto r = DecodeNativeDescriptor<ShaderTextureResource>(
 			    input_info.stage.resources->images[i]);
+			if (r.Base40() == 0) continue;
 			(void)m_context.GetTextureCache().DebugNanScan(
 			    r.Base40(), static_cast<uint32_t>(r.Width5()) + 1u,
 			    static_cast<uint32_t>(r.Height5()) + 1u,
-			    fmt::format("op {} CS 0x{:016x} indirect image {} {}", op, program.shader_hash, i,
+			    fmt::format("f{} op {} CS 0x{:016x} indirect image {} {}", frame, op,
+			                program.shader_hash, i,
 			                program.info.images[i].written ? "written" : "read"));
 		}
 	}
