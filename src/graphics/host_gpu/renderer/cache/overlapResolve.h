@@ -147,18 +147,37 @@ enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
 }
 
 // The decision: true = the request must not get the cached image (as a view); it gets an image of its own.
+// `alias_bytes` = TextureCache::AliasBytesEnabled(): the two images over the same bytes stay coherent only through the
+// alias-bytes ownership rules (without them, e.g. KYTY_IMAGE_ALIAS_AGE=ticks, they would diverge): switch on without alias
+// bytes == off. A cached video-out image or one with a depth / stencil association is never separated from.
 [[nodiscard]] constexpr bool FormatSeparate(bool enabled, bool writes, uint32_t requested_format, uint32_t cached_format,
-                                            NumericGroup requested, NumericGroup cached) {
-	return enabled && writes && requested_format != cached_format && requested != NumericGroup::Unknown &&
-	       cached != NumericGroup::Unknown && requested != cached;
+                                            NumericGroup requested, NumericGroup cached, bool alias_bytes = true,
+                                            bool cached_video_out = false, bool cached_depth_assoc = false) {
+	return enabled && alias_bytes && writes && !cached_video_out && !cached_depth_assoc &&
+	       requested_format != cached_format && requested != NumericGroup::Unknown && cached != NumericGroup::Unknown &&
+	       requested != cached;
+}
+
+// Log-only census (Fable round 3): a WRITING request of another format but the SAME numeric group than the image it gets
+// as a view (B10G11R11 written over an R16G16 float image, RGBA8 over A2B10G10R10): the same reuse with another channel
+// layout, kept as a view (not separated), counted to see where else it happens.
+[[nodiscard]] constexpr bool SameGroupOtherLayout(bool writes, uint32_t requested_format, uint32_t cached_format,
+                                                  NumericGroup requested, NumericGroup cached) {
+	return writes && requested_format != cached_format && requested != NumericGroup::Unknown && requested == cached;
 }
 
 // The same-backing lookup (TextureCache::FindImageWithSameBacking) returns the last match at the address, which can be a
-// view-compatible image of another format. With the switch, an image of the request's own format at the address (the
-// one a separated writing lookup made) is preferred, so the next lookup does not separate again and every reader sees
-// the image the writer wrote. true = return the exact-format match.
-[[nodiscard]] constexpr bool PickSameBacking(bool enabled, bool any_match, bool exact_match) {
-	return enabled && any_match && exact_match;
+// view-compatible image of another format. With the switch the preference is: an image of the request's own format (the
+// one a separated writing lookup made), then one of the request's numeric group (a view that FormatSeparate would keep),
+// then the last match as before - so a third format at the address does not separate again (one more image each time),
+// and every reader sees the image the writer wrote.
+enum class Pick : uint8_t { Last, Exact, SameGroup };
+
+[[nodiscard]] constexpr Pick PickSameBacking(bool enabled, bool any_match, bool exact_match, bool same_group_match) {
+	if (!enabled || !any_match) return Pick::Last;
+	if (exact_match) return Pick::Exact;
+	if (same_group_match) return Pick::SameGroup;
+	return Pick::Last;
 }
 
 // Log throttle: the first 16 events, then powers of two.

@@ -609,6 +609,42 @@ void LogFormatSeparate(const ImageInfo& requested, uint32_t binding, ImageId ref
 	std::fflush(stdout);
 }
 
+// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): whether the lookup
+// `requested` (binding) must not take `cached` as a view; logs the decision, and (log only) a writing
+// request of another format but the same numeric group ("[fmtsep] census"). Callers check the
+// switch and that the formats differ first.
+bool FormatSeparateFor(const ImageInfo& requested, TextureCache::BindingType binding, ImageId cached_id,
+                       const Image& cached, const char* where) {
+	const bool writes = binding == TextureCache::BindingType::RenderTarget ||
+	                    binding == TextureCache::BindingType::Storage;
+	if (!writes) return false;
+	const auto req_group = OverlapResolve::GroupOfName(vk::to_string(requested.pixel_format).c_str());
+	const auto res_group = OverlapResolve::GroupOfName(vk::to_string(cached.info.pixel_format).c_str());
+	const auto req_fmt   = static_cast<uint32_t>(requested.pixel_format);
+	const auto res_fmt   = static_cast<uint32_t>(cached.info.pixel_format);
+	if (OverlapResolve::FormatSeparate(true, writes, req_fmt, res_fmt, req_group, res_group,
+	                                   TextureCache::AliasBytesEnabled(), cached.usage.video_out,
+	                                   static_cast<bool>(cached.depth_id))) {
+		LogFormatSeparate(requested, static_cast<uint32_t>(binding), cached_id, cached.info, where);
+		return true;
+	}
+	if (OverlapResolve::SameGroupOtherLayout(writes, req_fmt, res_fmt, req_group, res_group)) {
+		static std::atomic<uint64_t> census {0};
+		const auto                   n = census.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (OverlapResolve::LogThis(n)) {
+			std::printf("%s\n", fmt::format("[fmtsep] census 0x{:x} {}x{} binding {} ({}): a {} write takes "
+			                                "image {} ({}) as a view (same group, kept) (#{})",
+			                                requested.data.address, requested.extent.width,
+			                                requested.extent.height, static_cast<uint32_t>(binding), where,
+			                                vk::to_string(requested.pixel_format), cached_id.index,
+			                                vk::to_string(cached.info.pixel_format), n)
+			                        .c_str());
+			std::fflush(stdout);
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 // KYTY_IMAGE_CONTAINS (see ImageSubresources::Contains).
@@ -3629,7 +3665,13 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
 		return {};
 	}
 	ImageId result {};
-	ImageId same_format {}; // nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: the exact-format match
+	// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: the exact-format and same-numeric-group matches
+	ImageId    same_format {};
+	ImageId    same_group {};
+	const bool separate = OverlapResolve::FormatSeparateEnabled() && AliasBytesEnabled();
+	const auto req_group =
+	    separate ? OverlapResolve::GroupOfName(vk::to_string(requested.pixel_format).c_str())
+	             : OverlapResolve::NumericGroup::Unknown;
 	// SameBacking requires an identical start address, so every possible exact match is
 	// already present on the first page. Preserve the last-match ordering used by the
 	// full region search without visiting the remaining pages or building a candidate list.
@@ -3640,15 +3682,27 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
 		if (image != nullptr && image->registered &&
 		    SameBacking(image->info, requested, exact_format)) {
 			result = id;
-			if (image->info.pixel_format == requested.pixel_format) same_format = id;
+			if (separate) [[unlikely]] {
+				if (image->info.pixel_format == requested.pixel_format) {
+					same_format = id;
+				} else if (req_group != OverlapResolve::NumericGroup::Unknown &&
+				           OverlapResolve::GroupOfName(
+				               vk::to_string(image->info.pixel_format).c_str()) == req_group) {
+					same_group = id;
+				}
+			}
 		}
 	});
-	// KYTY_TEXCACHE_FORMAT_SEPARATE: with an image of the request's own format at the address (made
-	// by a separated writing lookup), that one, not a view of another format (overlapResolve.h).
-	return OverlapResolve::PickSameBacking(OverlapResolve::FormatSeparateEnabled(),
-	                                       static_cast<bool>(result), static_cast<bool>(same_format))
-	           ? same_format
-	           : result;
+	// KYTY_TEXCACHE_FORMAT_SEPARATE: the request's own format first (the image a separated writing
+	// lookup made), then its numeric group, then the last match (overlapResolve.h PickSameBacking).
+	switch (OverlapResolve::PickSameBacking(separate, static_cast<bool>(result),
+	                                        static_cast<bool>(same_format),
+	                                        static_cast<bool>(same_group))) {
+		case OverlapResolve::Pick::Exact: return same_format;
+		case OverlapResolve::Pick::SameGroup: return same_group;
+		case OverlapResolve::Pick::Last: break;
+	}
+	return result;
 }
 
 bool TextureCache::HasGpuWrittenImageOverlap(uint64_t address, uint64_t size) {
@@ -5738,20 +5792,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): a writing
 			// request (colour target / storage) of another numeric group than the image it would
 			// get as a view gets an image of its own, as for a format the size class does not allow.
-			if (result != nullptr && OverlapResolve::FormatSeparateEnabled()) [[unlikely]] {
-				const bool writes =
-				    binding == BindingType::RenderTarget || binding == BindingType::Storage;
-				const auto req_group = OverlapResolve::GroupOfName(
-				    vk::to_string(requested.pixel_format).c_str());
-				const auto res_group = OverlapResolve::GroupOfName(
-				    vk::to_string(result->info.pixel_format).c_str());
-				if (OverlapResolve::FormatSeparate(
-				        true, writes, static_cast<uint32_t>(requested.pixel_format),
-				        static_cast<uint32_t>(result->info.pixel_format), req_group, res_group)) {
-					LogFormatSeparate(requested, static_cast<uint32_t>(binding), result_id,
-					                  result->info, "overlap");
-					return {ImageId {}};
-				}
+			if (result != nullptr && OverlapResolve::FormatSeparateEnabled() &&
+			    result->info.pixel_format != requested.pixel_format &&
+			    FormatSeparateFor(requested, binding, result_id, *result, "overlap")) [[unlikely]] {
+				return {ImageId {}};
 			}
 			return {result != nullptr && ImageViewOps::FormatsCompatible(result->info.pixel_format,
 			                                                             requested.pixel_format)
@@ -9451,20 +9495,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
 				result = {};
 			} else if (OverlapResolve::FormatSeparateEnabled() &&
 			           resolved.info.pixel_format != desc.info.pixel_format &&
-			           OverlapResolve::FormatSeparate(
-			               true,
-			               desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage,
-			               static_cast<uint32_t>(desc.info.pixel_format),
-			               static_cast<uint32_t>(resolved.info.pixel_format),
-			               OverlapResolve::GroupOfName(vk::to_string(desc.info.pixel_format).c_str()),
-			               OverlapResolve::GroupOfName(
-			                   vk::to_string(resolved.info.pixel_format).c_str()))) [[unlikely]] {
+			           FormatSeparateFor(desc.info, desc.type, result, resolved, "same-backing"))
+			    [[unlikely]] {
 				// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: a writing binding found (same backing or
 				// an overlap) an image of another numeric group to take as a view: it gets its own
 				// image instead (created below); later lookups prefer that exact-format image
 				// (FindImageWithSameBacking).
-				LogFormatSeparate(desc.info, static_cast<uint32_t>(desc.type), result, resolved.info,
-				                  "same-backing");
 				result = {};
 			} else if (ImageContainsEnabled()
 			               ? !resolved.info.resources.Contains(desc.info.resources)
