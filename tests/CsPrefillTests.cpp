@@ -910,6 +910,21 @@ void ListReportChecks() {
 	CHECK(same);
 }
 
+// rayreview 12-09: the _HOLD value parser (strict decimal, capped; everything else = 0 = per frame).
+void HoldParseChecks() {
+	using MetaReadState::ParseHoldFrames;
+	CHECK(ParseHoldFrames(nullptr) == 0 && ParseHoldFrames("") == 0 && ParseHoldFrames("0") == 0);
+	CHECK(ParseHoldFrames("8") == 8 && ParseHoldFrames("120") == 120 && ParseHoldFrames("00012") == 12);
+	CHECK(ParseHoldFrames("100000") == MetaReadState::kMaxHoldFrames && ParseHoldFrames("100001") == 0);
+	CHECK(ParseHoldFrames("-1") == 0 && ParseHoldFrames("+5") == 0 && ParseHoldFrames("5f") == 0);
+	CHECK(ParseHoldFrames("0x10") == 0 && ParseHoldFrames(" 5") == 0 && ParseHoldFrames("99999999999999999999") == 0);
+	// a parsed hold drives FillHoldYield as before: yield for exactly `hold` frames after a counting write
+	uint64_t last = UINT64_MAX;
+	const uint32_t hold = ParseHoldFrames("2");
+	CHECK(MetaReadState::FillHoldYield(0xabc, 10, hold, last) && last == 10);
+	CHECK(MetaReadState::FillHoldYield(0, 12, hold, last) && !MetaReadState::FillHoldYield(0, 13, hold, last));
+}
+
 int main() {
 	ParseChecks();
 	DecisionChecks();
@@ -922,6 +937,7 @@ int main() {
 	SkipFillChecks();
 	ListReportChecks();
 	UnlessWrittenChecks();
+	HoldParseChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

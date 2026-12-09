@@ -2887,10 +2887,8 @@ static void CsNoteImageWrites(const ShaderComputeInputInfo& input, uint64_t fram
 // FillHoldYield): after a counting write the entry keeps yielding that many frames (no single
 // fill frames between producer frames). The live _PAUSE overrides it (pause = fills as before).
 static uint32_t CsFillHoldFrames() {
-	static const uint32_t hold = [] {
-		const char* value = std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD");
-		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
-	}();
+	static const uint32_t hold =
+	    MetaReadState::ParseHoldFrames(std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD"));
 	return hold;
 }
 

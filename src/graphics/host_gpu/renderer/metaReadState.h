@@ -720,6 +720,26 @@ struct CsWriteMarks {
 // frames (a fill frame inside a temporal filter = a flash). After `hold` frames without a counting
 // write the entry acts again (a level without the producer). `last` = the entry's last yield frame
 // (UINT64_MAX = never). -> true = leave the image alone.
+// The _HOLD value (rayreview 12-09): decimal frames 0..kMaxHoldFrames; anything else (a sign, a unit, hex, a value past
+// the cap) is 0 = per frame, so a typo never holds a fill off for the rest of the run ("-1" through strtoul was ~4e9).
+constexpr uint32_t kMaxHoldFrames = 100000;
+[[nodiscard]] constexpr uint32_t ParseHoldFrames(const char* value) noexcept {
+	if (value == nullptr || value[0] == '\0') {
+		return 0;
+	}
+	uint32_t n = 0;
+	for (const char* p = value; *p != '\0'; p++) {
+		if (*p < '0' || *p > '9') {
+			return 0;
+		}
+		n = n * 10u + static_cast<uint32_t>(*p - '0');
+		if (n > kMaxHoldFrames) {
+			return 0;
+		}
+	}
+	return n;
+}
+
 [[nodiscard]] inline bool FillHoldYield(uint64_t writer, uint64_t frame, uint32_t hold,
                                         uint64_t& last) noexcept {
 	if (writer != 0) {
