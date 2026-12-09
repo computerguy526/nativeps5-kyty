@@ -12,6 +12,10 @@
 
 layout(local_size_x = 256) in;
 
+// A BLAS table entry, shared by both record layouts. flags is a 32-bit state (kEntryEmpty 0,
+// kEntryBusy 1, kEntryLive 2, kEntryTombstone 3, below); key and slot are only meaningful while it is
+// kEntryLive. The host writes the slot + 1 at +8, the tombstone {0, 0, 0, 3} (TableTombstone in
+// nativeRayTracing.cpp) and the initial clear (all zero: empty).
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer TableEntry {
 	uint64_t key;
 	uint     slot;
@@ -60,6 +64,12 @@ layout(push_constant, std430) uniform Push {
 	uint     flip_parity;
 } pc;
 
+// pc.vsharp_offset == kDirectHeader: the user data pointer points at the header address itself and
+// the instance records are the 160-byte ones of the wave32 kernels of Astro's Playroom (flags and
+// mask at +0, the BLAS address at +8, the world-to-object matrix as three 16-byte columns at +16
+// and its translation at +64, the BLAS root at +152).
+const uint kDirectHeader = 0xffffffffu;
+
 shared uint s_head;
 shared uint s_tail;
 shared uint s_next_tail;
@@ -67,13 +77,22 @@ shared uint s_valid;
 shared uint64_t s_header;
 
 const uint kSlotPending = 0xffffffffu;
-// The key of a table entry the host released (an evicted slot, a BLAS to report again): lookups
-// probe past it and new keys reuse it. Real keys are multiples of 8.
-const uint64_t kTombstone = uint64_t(1);
+// The state of a table entry (TableEntry::flags), changed by 32-bit compare-and-swaps only (Metal
+// has no 64-bit buffer compare-and-swap): the key and slot are valid while it is kEntryLive. An
+// entry that is kEntryBusy is being claimed by another invocation; a lookup that meets one
+// reports the BLAS as pending (the next preparation finds it) instead of waiting for it.
+const uint kEntryEmpty     = 0u; // never used: ends a probe chain
+const uint kEntryBusy      = 1u;
+const uint kEntryLive      = 2u;
+const uint kEntryTombstone = 3u; // released by the host: probes pass it, new keys reuse it
 const uint kNoEntry = 0xffffffffu;
 
 TableEntry TableAt(uint index) {
 	return TableEntry(pc.table + uint64_t(index) * 16);
+}
+
+uint EntryState(TableEntry entry) {
+	return atomicAdd(entry.flags, 0u);
 }
 
 // The slot of the BLAS an entry with its key holds; pending until the host writes slot + 1.
@@ -82,9 +101,9 @@ uint SlotOf(TableEntry entry) {
 	return slot == 0 ? kSlotPending : slot - 1;
 }
 
-// Reports a BLAS whose entry was just claimed (the key was `previous` before); when the report
-// list is full the entry is given back so the BLAS is reported again next time.
-uint ReportMissing(TableEntry entry, uint index, uint64_t previous, uint64_t blas_va, uint root) {
+// Reports a BLAS whose entry was just claimed (its state was `previous`); when the report list is
+// full the entry is given back so the BLAS is reported again next time.
+uint ReportMissing(TableEntry entry, uint index, uint previous, uint64_t blas_va, uint root) {
 	const uint missing = atomicAdd(RtState(pc.state).missing_count, 1u);
 	if (missing < pc.missing_capacity) {
 		MissingEntry report = MissingEntry(pc.missing + uint64_t(missing) * kMissingStride);
@@ -96,7 +115,8 @@ uint ReportMissing(TableEntry entry, uint index, uint64_t previous, uint64_t bla
 		report.node_limit   = 0;
 		report.flags        = 0;
 	} else {
-		atomicExchange(entry.key, previous);
+		memoryBarrierBuffer();
+		atomicExchange(entry.flags, previous);
 	}
 	return kSlotPending;
 }
@@ -107,50 +127,46 @@ uint FindSlot(uint64_t blas_va, uint root) {
 	const uint64_t key  = blas_va ^ (uint64_t(root) << 48);
 	uint           hash = uint(key >> 6) * 0x9e3779b1u ^ uint(key >> 32) * 0x85ebca6bu;
 	uint           released = kNoEntry;
+	uint           empty    = kNoEntry;
 	for (uint probe = 0; probe < 64; probe++) {
 		const uint index = (hash + probe) & pc.table_mask;
 		TableEntry entry = TableAt(index);
-		uint64_t   found = entry.key;
-		if (found == kTombstone) {
+		const uint state = EntryState(entry);
+		if (state == kEntryTombstone) {
 			if (released == kNoEntry) {
 				released = index;
 			}
 			continue;
 		}
-		if (found == 0) {
-			if (released != kNoEntry) {
-				TableEntry reuse = TableAt(released);
-				const uint64_t taken = atomicCompSwap(reuse.key, kTombstone, key);
-				if (taken == kTombstone) {
-					return ReportMissing(reuse, released, kTombstone, blas_va, root);
-				}
-				if (taken == key) {
-					return SlotOf(reuse);
-				}
-				// Claimed for another BLAS meanwhile: the empty entry takes it.
-			}
-			found = atomicCompSwap(entry.key, uint64_t(0), key);
-			if (found == 0) {
-				return ReportMissing(entry, index, uint64_t(0), blas_va, root);
-			}
+		if (state == kEntryBusy) {
+			// Another invocation is claiming it; it may be this BLAS's.
+			return kSlotPending;
 		}
-		if (found == key) {
+		if (state == kEntryEmpty) {
+			empty = index;
+			break;
+		}
+		memoryBarrierBuffer();
+		if (entry.key == key) {
 			// The host writes slot + 1 once it has allocated the slot.
 			return SlotOf(entry);
 		}
 	}
-	if (released != kNoEntry) {
-		// A full chain: reuse a released entry.
-		TableEntry reuse = TableAt(released);
-		const uint64_t taken = atomicCompSwap(reuse.key, kTombstone, key);
-		if (taken == kTombstone) {
-			return ReportMissing(reuse, released, kTombstone, blas_va, root);
-		}
-		if (taken == key) {
-			return SlotOf(reuse);
-		}
+	const uint target = released != kNoEntry ? released : empty;
+	if (target == kNoEntry) {
+		return kSlotPending;
 	}
-	return kSlotPending;
+	// Claim the entry (a tombstone is reused, a full chain gets nothing).
+	TableEntry claimed        = TableAt(target);
+	const uint previous_state = released != kNoEntry ? kEntryTombstone : kEntryEmpty;
+	if (atomicCompSwap(claimed.flags, previous_state, kEntryBusy) != previous_state) {
+		return kSlotPending;
+	}
+	claimed.key  = key;
+	claimed.slot = 0;
+	memoryBarrierBuffer();
+	atomicExchange(claimed.flags, kEntryLive);
+	return ReportMissing(claimed, target, previous_state, blas_va, root);
 }
 
 void main() {
@@ -158,8 +174,10 @@ void main() {
 	RtState    state = RtState(pc.state);
 	if (lid == 0) {
 		// The V# base (48 bits), then the header address in the buffer.
-		const uvec4    vsharp = LoadGuestU32x4(pc.user_ptr_va + pc.vsharp_offset);
-		const uint64_t base   = uint64_t(vsharp.x) | (uint64_t(vsharp.y & 0xffffu) << 32);
+		const bool     direct = pc.vsharp_offset == kDirectHeader;
+		const uvec4    vsharp = direct ? uvec4(0) : LoadGuestU32x4(pc.user_ptr_va + pc.vsharp_offset);
+		const uint64_t base   = direct ? pc.user_ptr_va
+		                               : uint64_t(vsharp.x) | (uint64_t(vsharp.y & 0xffffu) << 32);
 		const uint64_t header = pc.header_hint != 0 ? pc.header_hint
 		                        : base != 0         ? LoadGuestU64(base + pc.header_offset)
 		                                            : uint64_t(0);
@@ -177,7 +195,13 @@ void main() {
 	barrier();
 	if (s_valid == 0) {
 		if (lid == 0 && pc.context != 0) {
-			ContextEntry(pc.context).valid = 0;
+			// A null header is an empty scene: everything misses natively (valid 2, counted in the
+			// KYTY_RT_HW_STATS line: a header that reads as zero for another reason looks the
+			// same). Anything else invalid sends the shader to the guest loop (valid 0).
+			ContextEntry context = ContextEntry(pc.context);
+			context.header_va    = s_header;
+			context.valid        = s_header == 0 ? 2u : 0u;
+			state.empty_scene    = s_header == 0 ? 1u : 0u;
 		}
 		return;
 	}
@@ -240,16 +264,43 @@ void main() {
 	const uint count = min(state.instance_count, pc.instance_capacity);
 	for (uint i = lid; i < count; i += gl_WorkGroupSize.x) {
 		const uint     node   = U32Ref(pc.instance_nodes + uint64_t(i) * 4).v;
-		const uint64_t record = instance_base + (uint64_t(node >> 3) << 7);
-		// The 128-byte record: BLAS address at +0, a column-major 3x4 world-to-object matrix at +8,
-		// the BLAS root at +56, the flags (low 4 bits) and the mask (bits 8-31) at +60.
-		const uvec4    r0     = LoadGuestU32x4(record);
-		const uvec4    r1     = LoadGuestU32x4(record + 16);
-		const uvec4    r2     = LoadGuestU32x4(record + 32);
-		const uvec4    extra  = LoadGuestU32x4(record + 48);
-		const uint64_t blas   = uint64_t(r0.x) | (uint64_t(r0.y & 0xffffu) << 32);
-		const uint     root   = extra.z;
-		const uint     mask   = (extra.w >> 8) != 0 ? 0xffu : 0u;
+		const bool     direct = pc.vsharp_offset == kDirectHeader;
+		const uint64_t record = direct ? instance_base + uint64_t(node >> 3) * 160ul
+		                               : instance_base + (uint64_t(node >> 3) << 7);
+		// Psr 2.0 (Miles Morales): the 128-byte record has the BLAS address at +0, a column-major
+		// 3x4 world-to-object matrix at +8, the BLAS root at +56, the flags (low 4 bits) and the
+		// mask (bits 8-31) at +60. Direct header (Playroom): see kDirectHeader.
+		uint64_t       blas;
+		uint           root;
+		uint           mask;
+		mat3           a;
+		vec3           t;
+		if (direct) {
+			const uvec4 head = LoadGuestU32x4(record);
+			const uvec4 c0   = LoadGuestU32x4(record + 16);
+			const uvec4 c1   = LoadGuestU32x4(record + 32);
+			const uvec4 c2   = LoadGuestU32x4(record + 48);
+			const uvec4 tr   = LoadGuestU32x4(record + 64);
+			blas             = uint64_t(head.z) | (uint64_t(head.w & 0xffffu) << 32);
+			root             = LoadGuestU32(record + 152);
+			mask             = (head.x & 0x0fffff00u) != 0 ? 0xffu : 0u;
+			a = mat3(uintBitsToFloat(c0.xyz), uintBitsToFloat(c1.xyz), uintBitsToFloat(c2.xyz));
+			t = uintBitsToFloat(tr.xyz);
+		} else {
+			const uvec4 r0    = LoadGuestU32x4(record);
+			const uvec4 r1    = LoadGuestU32x4(record + 16);
+			const uvec4 r2    = LoadGuestU32x4(record + 32);
+			const uvec4 extra = LoadGuestU32x4(record + 48);
+			blas              = uint64_t(r0.x) | (uint64_t(r0.y & 0xffffu) << 32);
+			root              = extra.z;
+			mask              = (extra.w >> 8) != 0 ? 0xffu : 0u;
+			// Matrix floats m[c * 3 + r] at +8: m0..m1 = r0.zw, m2..m5 = r1, m6..m9 = r2,
+			// m10..m11 = extra.xy.
+			a = mat3(uintBitsToFloat(uvec3(r0.z, r0.w, r1.x)),
+			         uintBitsToFloat(uvec3(r1.y, r1.z, r1.w)),
+			         uintBitsToFloat(uvec3(r2.x, r2.y, r2.z)));
+			t = uintBitsToFloat(uvec3(r2.w, extra.x, extra.y));
+		}
 		// Every triangle is a candidate the guest leaf code tests (facing, alpha, distance): no
 		// host culling. Host instance flags: 1 = facing cull disable, 8 = force no opaque.
 		const uint     host_flags = 1u | 8u;
@@ -274,11 +325,6 @@ void main() {
 			}
 		}
 		// The guest matrix maps world to object space; the host instance needs its inverse.
-		// Matrix floats m[c * 3 + r] at +8: m0..m1 = r0.zw, m2..m5 = r1, m6..m9 = r2, m10..m11 = extra.xy.
-		const mat3 a  = mat3(uintBitsToFloat(uvec3(r0.z, r0.w, r1.x)),
-		                     uintBitsToFloat(uvec3(r1.y, r1.z, r1.w)),
-		                     uintBitsToFloat(uvec3(r2.x, r2.y, r2.z)));
-		const vec3 t  = uintBitsToFloat(uvec3(r2.w, extra.x, extra.y));
 		const float d = determinant(a);
 		if (reference == 0 || !(abs(d) > 1e-30) || isnan(d) || isinf(d)) {
 			atomicAdd(state.inactive, 1u);
@@ -336,7 +382,9 @@ void main() {
 			context.slots          = pc.slots;
 			context.instance_count = count;
 			context.instance_base  = instance_base;
-			context.valid          = pc.tlas_address != 0 ? 1u : 0u;
+			// No TLAS (no active instance): valid 2 as for a null header.
+			context.valid          = pc.tlas_address != 0 ? 1u : 2u;
+			state.empty_scene      = pc.tlas_address != 0 ? 0u : 1u;
 		}
 	}
 }

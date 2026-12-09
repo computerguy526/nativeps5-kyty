@@ -382,6 +382,13 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	lane_ok = LogicalAnd(
 	    s, lane_ok, Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], ConstantF32Value(s, 0.0f)));
+	// Valid 2 is an empty scene: native, but nothing to trace.
+	const auto ready =
+	    EmitValueOrDefaultIfCondition(s, has_context, b, ConstantBool(s, false), [&] {
+		    return Binary(s, spv::OpIEqual, b,
+		                  LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 1));
+	    });
+	lane_ok = LogicalAnd(s, lane_ok, ready);
 	Store(s, lane.state,
 	      Or(s, Select(s, u, traversal, U32(s, TraversalBit), U32(s, 0)),
 	         Select(s, u, lane_ok, U32(s, 0), U32(s, DoneBit))));

@@ -4,7 +4,6 @@
 
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_atomic_int64 : require
 
 #ifndef CACHING_PAGEBITS
 #error CACHING_PAGEBITS must be defined
@@ -142,7 +141,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer RtState {
 	uint     changed_count;
 	uint     pool_cursor;
 	uint     pool_overflow;
-	uint     pad0;
+	uint     empty_scene; // 1: the context got valid 2 (no TLAS: every ray misses natively)
 	uint     pad1;
 };
 

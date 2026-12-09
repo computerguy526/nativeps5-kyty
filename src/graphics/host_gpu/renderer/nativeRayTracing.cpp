@@ -64,7 +64,8 @@ constexpr uint64_t LruMinAge         = 60;
 constexpr uint64_t BudgetMin         = uint64_t {512} << 20u;
 constexpr uint64_t BudgetMax         = uint64_t {4096} << 20u;
 constexpr size_t   MaxRetryKeys      = 4096;
-constexpr uint64_t TableTombstone    = 1;
+// A released table entry: key 0, no slot, state 3 (kEntryTombstone in rt_tlas_walk.comp).
+constexpr std::array<uint32_t, 4> TableTombstone {0u, 0u, 0u, 3u};
 // Gathered builds of a slot before it walks the guest BVH again.
 constexpr uint32_t MaxGathers = 30;
 // MODE_VERIFY reports a changed slot with this bit when its leaf count changed (not a refit).
@@ -103,7 +104,8 @@ struct RtState {
 	uint32_t changed_count;
 	uint32_t pool_cursor;
 	uint32_t pool_overflow;
-	uint32_t pad[2];
+	uint32_t empty_scene; // rt_tlas_walk.comp: the context got valid 2 (every ray misses)
+	uint32_t pad;
 };
 static_assert(sizeof(RtState) == StateSize);
 constexpr uint32_t StateDispatch = offsetof(RtState, dispatch);
@@ -1101,9 +1103,8 @@ void NativeRayTracing::Prepare(vk::CommandBuffer command, uint64_t user_pointer,
 	                  vk::AccessFlagBits2::eTransferWrite |
 	                  vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
 	const auto forget = [&](uint32_t table_index) {
-		const std::array<uint64_t, 2> tombstone {TableTombstone, 0};
 		UpdateBuffer(command, m_table->Handle(), uint64_t {table_index} * TableStride,
-		             tombstone.data(), sizeof(tombstone));
+		             TableTombstone.data(), sizeof(TableTombstone));
 	};
 	for (const auto index: retry) {
 		forget(index);
@@ -1347,6 +1348,7 @@ void NativeRayTracing::ProcessReadback(Readback& readback) {
 	m_stats.missing += missing_count;
 	m_stats.overflow += state.overflow != 0 || state.pool_overflow != 0 ? 1u : 0u;
 	m_stats.empty += state.instance_count == 0 ? 1u : 0u;
+	m_stats.empty_scenes += state.empty_scene != 0 ? 1u : 0u;
 	if (state.header_va != m_stats.last_header) {
 		m_stats.last_header = state.header_va;
 		m_stats.headers++;
@@ -1372,13 +1374,14 @@ void NativeRayTracing::Report() {
 	     " prepares, instances/prepare %.0f (inactive %.0f, unknown BLAS %.0f), "
 	     "walk builds %" PRIu64 ", gathers %" PRIu64 ", changed %" PRIu64 ", missing %" PRIu64
 	     ", overflows %" PRIu64 ", header changes %u, no instances %" PRIu64
+	     ", traced as empty scenes (null header or no TLAS) %" PRIu64
 	     ", header from the host %" PRIu64 ", reused in the frame %" PRIu64
 	     ", slots %u, arena %.0f/%.0f MiB, last header 0x%" PRIx64 "\n",
 	     s.prepares, static_cast<double>(s.instances) / static_cast<double>(s.prepares),
 	     static_cast<double>(s.inactive) / static_cast<double>(s.prepares),
 	     static_cast<double>(s.unknown) / static_cast<double>(s.prepares), s.builds, s.gathers,
-	     s.changed, s.missing, s.overflow, s.headers, s.empty, s.hinted, s.reused, live_slots,
-	     static_cast<double>(m_arena.Used()) / 1048576.0,
+	     s.changed, s.missing, s.overflow, s.headers, s.empty, s.empty_scenes, s.hinted, s.reused,
+	     live_slots, static_cast<double>(m_arena.Used()) / 1048576.0,
 	     static_cast<double>(m_arena.Reserved()) / 1048576.0, s.last_header);
 	if (s.counters[0] != 0) {
 		const auto rate = [&](uint32_t c) {
@@ -1564,6 +1567,59 @@ bool PrepareNativeRayTracingRuntime(int gpu_index) {
 #endif
 }
 
+void PrefaultNativeRayTracing(BufferCache& buffers, const ShaderRecompiler::IR::ShaderInfo& info,
+                              std::span<const uint32_t> user_data) {
+	NativeRayTracing::TlasSource source;
+	if (!NativeRayTracing::FindTlasSource(info, source) ||
+	    source.user_sgpr + 1u >= user_data.size()) {
+		return;
+	}
+	const uint64_t user = (uint64_t {user_data[source.user_sgpr]} |
+	                       (uint64_t {user_data[source.user_sgpr + 1u]} << 32u)) &
+	                      0xffffffffffffull;
+	if (user == 0) {
+		return;
+	}
+	uint64_t header = 0;
+	if (source.vsharp_offset == NativeRayTracing::DirectHeader) {
+		(void)buffers.MakeResident(user + source.header_offset, 8);
+		if (!LibKernel::Memory::TryReadGpuCleanBacking(user + source.header_offset, &header, 8)) {
+			return;
+		}
+	} else {
+		uint32_t vsharp[2] {};
+		(void)buffers.MakeResident(user + source.vsharp_offset, 16);
+		if (!LibKernel::Memory::TryReadGpuCleanBacking(user + source.vsharp_offset, vsharp, 8)) {
+			return;
+		}
+		const uint64_t base = uint64_t {vsharp[0]} | (uint64_t {vsharp[1] & 0xffffu} << 32u);
+		if (base == 0 ||
+		    !LibKernel::Memory::TryReadGpuCleanBacking(base + source.header_offset, &header, 8)) {
+			return;
+		}
+	}
+	header &= 0xffffffffffffull;
+	if (header == 0 || (header & 255) != 0) {
+		return;
+	}
+	// Astro's Playroom (the direct header sites): the header, its nodes and the 160-byte instance
+	// records, the array at header + [header + 40], the node count at header + 80. These offsets
+	// are only known for that layout; the Psr 2.0 (vsharp) sites get only the header's page (Miles
+	// Morales traced natively without any prefault).
+	uint64_t extent = 256;
+	if (source.vsharp_offset == NativeRayTracing::DirectHeader) {
+		uint64_t instances = 0;
+		uint32_t nodes     = 0;
+		extent             = 64 * 1024;
+		if (LibKernel::Memory::TryReadGpuCleanBacking(header + 40, &instances, 8) &&
+		    LibKernel::Memory::TryReadGpuCleanBacking(header + 80, &nodes, 4) &&
+		    instances < (16u << 20u) && nodes < (1u << 20u)) {
+			extent = std::max<uint64_t>(extent, instances + uint64_t {nodes} * 160u);
+		}
+	}
+	(void)buffers.MakeResident(header, std::min<uint64_t>(extent, 8u << 20u));
+}
+
 void PrepareNativeRayTracingDispatch(NativeRayTracing& rt, vk::CommandBuffer command,
                                      const ShaderRecompiler::IR::ShaderInfo& info,
                                      std::span<const uint32_t> user_data, uint64_t frame,
@@ -1580,7 +1636,14 @@ void PrepareNativeRayTracingDispatch(NativeRayTracing& rt, vk::CommandBuffer com
 	// where a buffer caches it); else the walk reads it.
 	const uint64_t user   = user_pointer & 0xffffffffffffull;
 	uint64_t       header = 0;
-	if (user != 0 && readable(user + source.vsharp_offset, 16)) {
+	if (user != 0 && source.vsharp_offset == NativeRayTracing::DirectHeader) {
+		// The user data pointer points at the header address itself (rt_tlas_walk.comp).
+		if (readable(user + source.header_offset, 8) &&
+		    !LibKernel::Memory::TryReadGpuCleanBacking(user + source.header_offset, &header,
+		                                               sizeof(header))) {
+			header = 0;
+		}
+	} else if (user != 0 && readable(user + source.vsharp_offset, 16)) {
 		uint32_t vsharp[2] {};
 		if (!LibKernel::Memory::TryReadGpuCleanBacking(user + source.vsharp_offset, vsharp,
 		                                               sizeof(vsharp))) {

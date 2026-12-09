@@ -48,9 +48,22 @@ namespace Libs::Graphics::ShaderRecompiler::Decoder {
 //   RT_VERIFY_SAVE  (KYTY_RT_HW_VERIFY) keeps the native results of image_nsa_addr[0..7] and
 //              restores their values at RT_INIT, then the guest loop runs again.
 //   RT_VERIFY_CHECK compares the guest loop's results with the kept ones (counted per ray).
+// Site kind PsrClosestWave32 (Astro's Playroom, kernel 0xd0c04d63...): the same traversal as a
+// wave32 compile with 160-byte instance records; the BLAS walk is a wave uniform loop whose
+// triangle leaf is inline (the hardware triangle test of one list entry, then the facing and
+// distance checks, then the nearest hit's distance and info word). The patch runs the guest code
+// that sets an instance up (from the TLAS node type test through the BLAS loop's entry), then the
+// scalar code of the triangle block before the test, the test of the lane's candidate and the leaf
+// code with the entry's info word taken from a VGPR (RT_LEAF's word) instead of an SGPR.
 enum class RayTracingKind : uint32_t {
 	PsrClosest,
+	PsrClosestWave32,
 };
+
+// RayTracingPatch::vsharp_offset of a site whose user data pointer points at the TLAS header
+// address itself (the instance records are then the 160-byte ones; see
+// NativeRayTracing::DirectHeader).
+constexpr uint32_t DirectHeaderSource = 0xffffffffu;
 
 // A register a site does not have.
 constexpr uint32_t NoRegister = 0xffffffffu;
@@ -94,6 +107,19 @@ struct RayTracingSite {
 	uint32_t alpha_counter   = NoRegister;
 	// Where the loop exits to.
 	uint32_t exit_pc = 0;
+	// PsrClosestWave32: the SGPR the loop header saves EXEC in (loop_pc), the end of the instance
+	// setup (the BLAS loop's header, setup_pc is the instruction after the TLAS node type test),
+	// the first instruction of the scalar code before the triangle test (up to blas_pc), the SGPR
+	// holding the info word in the leaf code and a VGPR that holds it natively.
+	uint32_t setup_end_pc = 0;
+	// The scalar code that gates the instance setup, run natively without its S_AND_SAVEEXEC (the
+	// node type: type_pc, and [gate_pc, gate_end_pc) the node tests and the lane masks).
+	uint32_t type_pc     = 0;
+	uint32_t gate_pc     = 0;
+	uint32_t gate_end_pc = 0;
+	uint32_t pre_pc      = 0;
+	uint32_t word_sgpr   = NoRegister;
+	uint32_t word_vgpr   = NoRegister;
 };
 
 struct RayTracingPatch {

@@ -1727,9 +1727,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	// KYTY_RT_HW: host ray queries over acceleration structures that mirror the guest BVHs
 	// (NativeRayTracing). Without the features the switch is cleared before any shader compiles.
+	// Only with KYTY_RT_HW=1: other titles keep a device without them (the extensions are requested
+	// under the same switch, VulkanCreateDevice).
 	vk::PhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure {};
 	vk::PhysicalDeviceRayQueryFeaturesKHR              ray_query {};
-	if (HasExtension(device_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+	if (ShaderRecompiler::GetCodegenOptions().rt_hw &&
+	    HasExtension(device_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
 	    HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
 		vk::PhysicalDeviceAccelerationStructureFeaturesKHR supported_acceleration {};
 		vk::PhysicalDeviceRayQueryFeaturesKHR              supported_query {};
