@@ -446,8 +446,16 @@ NativeRayTracing::~NativeRayTracing() {
 
 namespace {
 
+// The first step of CreateWalkPipelines that failed and its result (step nullptr: all built).
+struct WalkFailure {
+	const char* step   = nullptr;
+	vk::Result  result = vk::Result::eSuccess;
+};
+
 // The TLAS and BLAS walk pipelines (NativeRayTracing::CreatePipelines, PrewarmNativeRayTracing).
-void CreateWalkPipelines(NativeRayTracingPipelines& out) {
+// Stops at the first step that fails; what it created stays in `out`, whose destructor frees it.
+// The caller decides: NativeRayTracing exits (as it always did), the prewarm goes on without them.
+WalkFailure CreateWalkPipelines(NativeRayTracingPipelines& out) {
 	auto                                 device = out.device;
 	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
 	                                              vk::ShaderStageFlagBits::eCompute, nullptr};
@@ -455,19 +463,26 @@ void CreateWalkPipelines(NativeRayTracingPipelines& out) {
 	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
 	layout_info.bindingCount = 1;
 	layout_info.pBindings    = &binding;
-	RequireVulkanSuccess(
-	    device.createDescriptorSetLayout(&layout_info, nullptr, &out.descriptor_layout),
-	    "create native ray tracing descriptor layout");
+	if (const auto result =
+	        device.createDescriptorSetLayout(&layout_info, nullptr, &out.descriptor_layout);
+	    result != vk::Result::eSuccess) {
+		out.descriptor_layout = nullptr;
+		return {"create native ray tracing descriptor layout", result};
+	}
 	const auto make = [&](std::span<const uint32_t> code, uint32_t push_size,
-	                      vk::PipelineLayout& layout, vk::Pipeline& pipeline, const char* name) {
+	                      vk::PipelineLayout& layout, vk::Pipeline& pipeline,
+	                      const char* name) -> WalkFailure {
 		const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, push_size};
 		vk::PipelineLayoutCreateInfo info {};
 		info.setLayoutCount         = 1;
 		info.pSetLayouts            = &out.descriptor_layout;
 		info.pushConstantRangeCount = 1;
 		info.pPushConstantRanges    = &push;
-		RequireVulkanSuccess(device.createPipelineLayout(&info, nullptr, &layout),
-		                     "create native ray tracing pipeline layout");
+		if (const auto result = device.createPipelineLayout(&info, nullptr, &layout);
+		    result != vk::Result::eSuccess) {
+			layout = nullptr;
+			return {"create native ray tracing pipeline layout", result};
+		}
 		const auto                        module = CompileSPV(code, device);
 		vk::PipelineShaderStageCreateInfo stage {};
 		stage.stage  = vk::ShaderStageFlagBits::eCompute;
@@ -479,11 +494,20 @@ void CreateWalkPipelines(NativeRayTracingPipelines& out) {
 		const auto result =
 		    device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline);
 		device.destroyShaderModule(module, nullptr);
-		RequireVulkanSuccess(result, "create native ray tracing pipeline");
+		if (result != vk::Result::eSuccess) {
+			pipeline = nullptr;
+			return {"create native ray tracing pipeline", result};
+		}
 		SetVulkanObjectNameF(device, pipeline, "{}", name);
+		return {};
 	};
-	make(RT_TLAS_WALK_SPV, sizeof(TlasPush), out.tlas_layout, out.tlas_pipeline, "RT TLAS walk");
-	make(RT_BLAS_WALK_SPV, sizeof(BlasPush), out.blas_layout, out.blas_pipeline, "RT BLAS walk");
+	if (const auto failed = make(RT_TLAS_WALK_SPV, sizeof(TlasPush), out.tlas_layout,
+	                             out.tlas_pipeline, "RT TLAS walk");
+	    failed.step != nullptr) {
+		return failed;
+	}
+	return make(RT_BLAS_WALK_SPV, sizeof(BlasPush), out.blas_layout, out.blas_pipeline,
+	            "RT BLAS walk");
 }
 
 // KosmicKrisp's helper kernels of the first preparation (rtPrewarmPlan.h), built while this
@@ -610,25 +634,37 @@ std::unique_ptr<NativeRayTracingPipelines> PrewarmNativeRayTracing(GraphicContex
 	const auto start     = std::chrono::steady_clock::now();
 	auto       pipelines = std::make_unique<NativeRayTracingPipelines>();
 	pipelines->device    = graphics.device;
-	CreateWalkPipelines(*pipelines);
-	const char* failed = RecordDriverHelpers(graphics, scheduler);
+	// Best effort, both parts: a walk pipeline that fails here is not fatal (the start goes on, as
+	// it did before the prewarm); NativeRayTracing builds its own at the first ray tracing work.
+	const auto  walk    = CreateWalkPipelines(*pipelines);
+	const char* helpers = RecordDriverHelpers(graphics, scheduler);
+	const char* failed  = RtPrewarm::FirstFailure(walk.step, helpers);
 	const auto  ms =
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 	// stdout, not the Kyty log (silent in nps5 runs): the proof that the start-up built them.
 	std::printf("[kyty] NativeRayTracing prewarm: 2 walk pipelines + driver helpers (%zu buffer "
-	            "updates, 2 fills, 1 TLAS build of %u instance, not submitted) %s%s in %.1f ms\n",
-	            RtPrewarm::Updates().size(), RtPrewarm::TlasInstances,
-	            failed == nullptr ? "ok" : "FAILED at ", failed == nullptr ? "" : failed, ms);
+	            "updates, 2 fills, 1 TLAS build of %u instance, not submitted) %s%s%s%s in %.1f "
+	            "ms\n",
+	            RtPrewarm::Updates().size(), RtPrewarm::TlasInstances, RtPrewarm::Status(failed),
+	            failed == nullptr ? "" : failed, walk.step == nullptr ? "" : ": ",
+	            walk.step == nullptr ? "" : vk::to_string(walk.result).c_str(), ms);
 	std::fflush(stdout);
+	if (walk.step != nullptr) {
+		return nullptr; // the partial set is destroyed here
+	}
 	return pipelines;
 }
 
 void NativeRayTracing::CreatePipelines(std::unique_ptr<NativeRayTracingPipelines> prewarmed) {
 	NativeRayTracingPipelines  own;
 	NativeRayTracingPipelines* source = prewarmed.get();
-	if (source == nullptr || !source->Complete() || source->device != m_graphics.device) {
+	if (source == nullptr ||
+	    !RtPrewarm::Adopt(source->Complete(), source->device == m_graphics.device)) {
 		own.device = m_graphics.device;
-		CreateWalkPipelines(own);
+		// Fatal here, as before the prewarm: NativeRayTracing cannot run without them.
+		if (const auto failed = CreateWalkPipelines(own); failed.step != nullptr) {
+			RequireVulkanSuccess(failed.result, failed.step);
+		}
 		source = &own;
 	}
 	m_descriptor_layout = std::exchange(source->descriptor_layout, nullptr);

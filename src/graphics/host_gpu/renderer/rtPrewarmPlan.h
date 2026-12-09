@@ -12,7 +12,9 @@
 // driver's own upload memory (16-byte aligned or better) and NativeRayTracing's updates are dword
 // multiples at dword offsets (UpdateBuffer), so they reach the chunks 4, 8 and 16. Without the
 // prewarm these six pipelines were compiled in play at the first ray tracing frame of a level
-// (about 0.5 s in one measured title; no cache prepare reached them).
+// (about 0.5 s in one measured title; no cache prepare reached them). The prewarm is best effort:
+// a failed pipeline, structure or command step is named on its stdout line and the start goes on
+// (shader module creation and buffer allocation stay fatal, as everywhere in the renderer).
 #include <array>
 #include <cstdint>
 
@@ -71,6 +73,25 @@ constexpr uint32_t NativeChunks = 4u | 8u | 16u;
 // inactive instance; KosmicKrisp converts it to mask 0). The command buffer is never submitted:
 // KosmicKrisp builds its helper pipelines while the commands are recorded.
 constexpr uint32_t TlasInstances = 1;
+
+// Best effort: the prewarm's two parts (the walk pipelines, the recorded driver helpers) each name
+// the step that failed (nullptr: done). The start goes on either way; the stdout line names the
+// first failure, the walk pipelines' before the helpers'.
+constexpr const char* FirstFailure(const char* walk, const char* helpers) noexcept {
+	return walk != nullptr ? walk : helpers;
+}
+
+// The status word of the stdout line ("ok", or "FAILED at " followed by the step).
+constexpr const char* Status(const char* failed) noexcept {
+	return failed == nullptr ? "ok" : "FAILED at ";
+}
+
+// Whether NativeRayTracing adopts the prewarmed walk pipelines: a complete set made on its own
+// device. Otherwise it builds them itself at the first ray tracing work (fatal there on a failure,
+// as without the prewarm).
+constexpr bool Adopt(bool complete, bool same_device) noexcept {
+	return complete && same_device;
+}
 
 } // namespace Libs::Graphics::RtPrewarm
 

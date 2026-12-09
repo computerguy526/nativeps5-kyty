@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace RtPrewarm = Libs::Graphics::RtPrewarm;
 
@@ -22,6 +23,7 @@ static int g_checks = 0, g_failed = 0;
 static_assert(RtPrewarm::Wanted(true, true, nullptr));
 static_assert(RtPrewarm::MetaCopyChunk(0x1000, 0x2000, 16) == 16);
 static_assert(RtPrewarm::ChunksReached(0x10000, 0x20000) == RtPrewarm::NativeChunks);
+static_assert(RtPrewarm::FirstFailure(nullptr, nullptr) == nullptr && RtPrewarm::Adopt(true, true));
 
 int main() {
 	// The switch: only where NativeRayTracing would be enabled; KYTY_RT_HW_PREWARM=0 turns it off,
@@ -89,6 +91,26 @@ int main() {
 	// kernel, the pipeline it has to build).
 	{
 		CHECK(RtPrewarm::TlasInstances == 1);
+	}
+	// Best effort: the stdout line names the first failure (the walk pipelines before the driver
+	// helpers), "ok" when both parts are done.
+	{
+		const char* walk    = "create native ray tracing pipeline";
+		const char* helpers = "create TLAS";
+		CHECK(RtPrewarm::FirstFailure(nullptr, nullptr) == nullptr);
+		CHECK(RtPrewarm::FirstFailure(walk, nullptr) == walk);
+		CHECK(RtPrewarm::FirstFailure(nullptr, helpers) == helpers);
+		CHECK(RtPrewarm::FirstFailure(walk, helpers) == walk);
+		CHECK(std::strcmp(RtPrewarm::Status(nullptr), "ok") == 0);
+		CHECK(std::strcmp(RtPrewarm::Status(helpers), "FAILED at ") == 0);
+	}
+	// NativeRayTracing adopts only a complete set made on its own device; anything else (a failed
+	// prewarm, a device made again) and it builds its own at the first ray tracing work.
+	{
+		CHECK(RtPrewarm::Adopt(true, true));
+		CHECK(!RtPrewarm::Adopt(false, true));
+		CHECK(!RtPrewarm::Adopt(true, false));
+		CHECK(!RtPrewarm::Adopt(false, false));
 	}
 
 	std::printf("rt_prewarm_plan_tests: %d checks, %d failed\n", g_checks, g_failed);
