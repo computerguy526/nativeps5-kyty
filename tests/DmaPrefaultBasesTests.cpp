@@ -308,6 +308,15 @@ void TestSpecPages() {
 	Check(rel.size() == 1, "spec: a page made again starts its frame count over");
 	const auto top = s.Top(1);
 	Check(top.size() == 1 && top[0] == h, "spec: top origin by writes");
+	// buffer tags: a release retires the rule's own buffer only
+	SpecPages t(Page, 2);
+	const auto to = t.AddOrigin({});
+	t.NoteMade(A, to, 0x100000007ull);
+	Check(t.Tag(A) == 0x100000007ull && t.Tag(B) == 0, "tag: recorded per page, 0 for a page no rule made");
+	t.NoteMade(A, to, 0x200000003ull);
+	Check(t.Tag(A) == 0x200000003ull, "tag: a page made again records its new buffer");
+	t.NoteMade(B, to);
+	Check(t.Tag(B) == 0, "tag: unknown buffer = 0 (the release refuses it)");
 	SpecPages off(Page, 0);
 	const auto o = off.AddOrigin({});
 	off.NoteMade(A, o);

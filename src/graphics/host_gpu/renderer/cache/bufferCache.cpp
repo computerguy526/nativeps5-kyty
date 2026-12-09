@@ -5832,6 +5832,11 @@ uint32_t BufferCache::MakeResident(uint64_t vaddr, uint64_t size) {
 
 static_assert(DmaPrefaultBases::SpecPageSize == BufferCache::CACHING_PAGESIZE, "speculative pages are caching pages");
 
+// The tag a speculative page records for the buffer a rule made (never 0).
+static uint64_t SpecTag(BufferId id) {
+	return ((static_cast<uint64_t>(id.index) + 1u) << 32u) | id.generation;
+}
+
 uint32_t BufferCache::MakeResidentSpeculative(uint64_t vaddr, uint64_t size, uint32_t origin) {
 	if (!DmaPrefaultBases::TrackingOn() || origin == DmaPrefaultBases::SpecPages::NoOrigin) {
 		return MakeResident(vaddr, size);
@@ -5863,8 +5868,10 @@ uint32_t BufferCache::MakeResidentSpeculative(uint64_t vaddr, uint64_t size, uin
 		}
 		(void)ObtainBuffer(page, CACHING_PAGESIZE, false, false);
 		made++;
+		const auto* made_owner = m_page_table.Find(page >> PageTable::kPageBits);
+		const auto  tag        = made_owner != nullptr && *made_owner ? SpecTag(*made_owner) : uint64_t {0};
 		std::scoped_lock lock(spec.mutex); // not held across ObtainBuffer (its guest access may fault)
-		spec.pages.NoteMade(page, origin);
+		spec.pages.NoteMade(page, origin, tag);
 	}
 	return made;
 }
@@ -5878,12 +5885,18 @@ void BufferCache::ReleaseSpeculativePages() {
 	CompleteAllSideReadbacks();
 	auto& spec = DmaPrefaultBases::Spec();
 	for (const auto page: pages) {
+		uint64_t tag = 0;
+		{
+			std::scoped_lock lock(spec.mutex);
+			tag = spec.pages.Tag(page);
+		}
 		bool        done  = false;
 		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
-		if (owner != nullptr && *owner && !IsBufferInvalid(*owner)) {
+		if (owner != nullptr && *owner && !IsBufferInvalid(*owner) && tag != 0 && SpecTag(*owner) == tag) {
 			const BufferId id     = *owner;
 			auto&          buffer = m_slot_buffers[id];
-			// Only the rule's own one-page buffer, never one a lookup grew or the GPU wrote.
+			// Only the rule's own one-page buffer (same slot and generation), never one a lookup grew, one a read
+			// faulted in after an unmap dropped the rule's buffer, or one the GPU wrote.
 			if (!buffer.is_deleted && buffer.CpuAddress() == page && buffer.Size() == CACHING_PAGESIZE &&
 			    !m_gpu_modified_ranges.Intersects(page, CACHING_PAGESIZE) &&
 			    !m_memory_tracker.IsRegionGpuModified(page, CACHING_PAGESIZE)) {

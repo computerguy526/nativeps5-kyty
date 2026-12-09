@@ -403,8 +403,10 @@ public:
 		return it == m_pages.end() || !it->second.released;
 	}
 
-	// A rule made the page resident. A page made again (its buffer was dropped by an unmap) starts over.
-	void NoteMade(uint64_t page, uint32_t origin) {
+	// A rule made the page resident; `tag` names the buffer it made (BufferCache: slot index + generation), so a
+	// release retires that buffer only, never one made later at the page (a read that faulted it in after an unmap
+	// dropped the rule's buffer). A page made again starts over.
+	void NoteMade(uint64_t page, uint32_t origin, uint64_t tag = 0) {
 		page &= ~(m_page - 1u);
 		if (origin >= m_origins.size()) return;
 		auto it = m_pages.find(page);
@@ -417,9 +419,16 @@ public:
 		} else if (it->second.released) {
 			return;
 		}
-		it->second = Entry {origin, 0, 0, false, false};
+		it->second     = Entry {origin, 0, 0, false, false, false};
+		it->second.tag = tag;
 		m_origins[origin].pages++;
 		m_made++;
+	}
+
+	// The buffer tag NoteMade recorded (0: none / unknown page).
+	[[nodiscard]] uint64_t Tag(uint64_t page) const {
+		const auto it = m_pages.find(page & ~(m_page - 1u));
+		return it == m_pages.end() ? 0 : it->second.tag;
 	}
 
 	// A guest CPU write fault over [vaddr, vaddr + size) in `frame`: counted on the speculative pages it touches; the
@@ -452,7 +461,8 @@ public:
 	}
 
 	// The release of a queued page was done (`done`) or refused (its buffer is not the rule's one-page buffer any
-	// more, or the GPU wrote it): either way the page is dynamic now (no rule backs it again).
+	// more: another tag, grown by a lookup, or the GPU wrote it): either way the page is dynamic now (no rule backs
+	// it again).
 	void NoteReleased(uint64_t page, bool done) {
 		auto it = m_pages.find(page & ~(m_page - 1u));
 		if (it == m_pages.end()) return;
@@ -495,6 +505,7 @@ private:
 		bool     written    = false;
 		bool     queued     = false;
 		bool     released   = false;
+		uint64_t tag        = 0; // the buffer the rule made
 	};
 	std::unordered_map<uint64_t, Entry> m_pages;
 	std::vector<Origin>                 m_origins;
