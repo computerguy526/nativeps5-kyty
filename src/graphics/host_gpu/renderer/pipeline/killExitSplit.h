@@ -56,6 +56,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -632,13 +633,58 @@ struct Entry {
 };
 
 namespace detail {
+// nps5 rayreview: with KYTY_KILL_EXITS_SHADERS=auto every pixel program gets an entry, and every
+// pixel preparation (per draw, also on the draw-prep workers) asks the table under its mutex, so
+// the entries are indexed by hash (the lookups used to walk every entry: O(programs) per draw).
+// The per-hash lists keep insertion order, so each lookup returns what the walk returned.
 struct Table {
-	std::mutex                          mutex;
-	std::vector<std::unique_ptr<Entry>> entries; // entries never move or go away
+	std::mutex                                        mutex;
+	std::vector<std::unique_ptr<Entry>>               entries; // entries never move or go away
+	std::unordered_map<uint64_t, std::vector<Entry*>> by_hash; // insertion order per hash
 };
 inline Table& GetTable() {
 	static Table table;
 	return table;
+}
+
+// The lookups on a locked table (pure; tests/KillExitSplitTests.cpp TestTableIndex).
+// The entry of (hash, original code size), or null.
+[[nodiscard]] inline Entry* FindOriginalLocked(const Table& table, uint64_t hash, size_t size) {
+	const auto it = table.by_hash.find(hash);
+	if (it == table.by_hash.end()) return nullptr;
+	for (auto* entry: it->second) {
+		if (entry->original.size() == size) return entry;
+	}
+	return nullptr;
+}
+// The entry whose rewritten code is `code` (the same words), or null.
+[[nodiscard]] inline Entry* FindRewrittenLocked(const Table& table, uint64_t hash,
+                                                std::span<const uint32_t> code) {
+	const auto it = table.by_hash.find(hash);
+	if (it == table.by_hash.end()) return nullptr;
+	for (auto* entry: it->second) {
+		if (!entry->rewritten.empty() &&
+		    (entry->rewritten.data() == code.data() || std::ranges::equal(entry->rewritten, code))) {
+			return entry;
+		}
+	}
+	return nullptr;
+}
+// The first entry of `hash` that has a rewrite, or null.
+[[nodiscard]] inline Entry* FindEntryLocked(const Table& table, uint64_t hash) {
+	const auto it = table.by_hash.find(hash);
+	if (it == table.by_hash.end()) return nullptr;
+	for (auto* entry: it->second) {
+		if (!entry->rewritten.empty()) return entry;
+	}
+	return nullptr;
+}
+// Appends an entry (indexed); returns it.
+inline Entry* InsertLocked(Table& table, std::unique_ptr<Entry> entry) {
+	auto* raw = entry.get();
+	table.entries.push_back(std::move(entry));
+	table.by_hash[raw->hash].push_back(raw);
+	return raw;
 }
 } // namespace detail
 
@@ -650,8 +696,8 @@ inline const Entry* Registered(uint64_t hash, std::span<const uint32_t> code, bo
 	if (!AnyListed() || code.empty() || !ListedAny(hash)) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
-	for (const auto& entry: table.entries) {
-		if (entry->hash == hash && entry->original.size() == code.size()) return entry.get();
+	if (const auto* known = detail::FindOriginalLocked(table, hash, code.size()); known != nullptr) {
+		return known;
 	}
 	if (!create) return nullptr;
 	auto entry      = std::make_unique<Entry>();
@@ -660,8 +706,7 @@ inline const Entry* Registered(uint64_t hash, std::span<const uint32_t> code, bo
 	auto result = Split(entry->original);
 	if (result.applied) entry->rewritten = result.code;
 	if (created != nullptr) *created = std::move(result);
-	table.entries.push_back(std::move(entry));
-	return table.entries.back().get();
+	return detail::InsertLocked(table, std::move(entry));
 }
 
 // The entry whose rewritten code `code` is (the same words), or null.
@@ -669,13 +714,7 @@ inline const Entry* FindRewritten(uint64_t hash, std::span<const uint32_t> code)
 	if (!AnyListed() || code.empty()) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
-	for (const auto& entry: table.entries) {
-		if (entry->hash == hash && !entry->rewritten.empty() &&
-		    (entry->rewritten.data() == code.data() || std::ranges::equal(entry->rewritten, code))) {
-			return entry.get();
-		}
-	}
-	return nullptr;
+	return detail::FindRewrittenLocked(table, hash, code);
 }
 
 // nps5 rylevels: the entry of a program (by its guest hash) that has a rewrite, or null (the
@@ -684,10 +723,7 @@ inline const Entry* FindEntry(uint64_t hash) {
 	if (!AnyListed()) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
-	for (const auto& entry: table.entries) {
-		if (entry->hash == hash && !entry->rewritten.empty()) return entry.get();
-	}
-	return nullptr;
+	return detail::FindEntryLocked(table, hash);
 }
 
 } // namespace Libs::Graphics::KillExits

@@ -206,13 +206,114 @@ void TestMsl() {
 	}
 }
 
+// nps5 rayreview: the program table's lookups (detail::*Locked on a local table, no switch): the
+// per-hash index answers exactly what the old walk over every entry answered (first in insertion
+// order), across thousands of programs, several code sizes per hash and entries without a rewrite.
+void TestTableIndex() {
+	using KillExits::Entry;
+	namespace D = KillExits::detail;
+	D::Table table;
+	const auto make = [](uint64_t hash, size_t size, bool rewrite, uint32_t fill) {
+		auto e  = std::make_unique<Entry>();
+		e->hash = hash;
+		e->original.assign(size, fill);
+		if (rewrite) e->rewritten.assign(size + 10u, fill ^ 0xa5a5a5a5u);
+		return e;
+	};
+	Check(D::FindOriginalLocked(table, 1, 4) == nullptr && D::FindEntryLocked(table, 1) == nullptr,
+	      "table: empty table finds nothing");
+	// 5000 programs, every third without a rewrite.
+	std::vector<Entry*> raw;
+	for (uint32_t i = 0; i < 5000u; i++) {
+		raw.push_back(D::InsertLocked(table, make(0x1000u + i, 16u + (i % 7u), i % 3u != 0u, i)));
+	}
+	bool all = true;
+	for (uint32_t i = 0; i < 5000u; i++) {
+		all = all && D::FindOriginalLocked(table, 0x1000u + i, 16u + (i % 7u)) == raw[i];
+		all = all && D::FindOriginalLocked(table, 0x1000u + i, 15u) == nullptr; // another size
+		all = all && D::FindEntryLocked(table, 0x1000u + i) == (i % 3u != 0u ? raw[i] : nullptr);
+	}
+	Check(all, "table: every program found by (hash, size); entries without a rewrite are not entries of FindEntry");
+	Check(D::FindOriginalLocked(table, 0x1000u + 5000u, 16u) == nullptr, "table: an unknown hash finds nothing");
+	// pointer stability: the first entry's address is unchanged after 5000 insertions
+	Check(table.entries.front().get() == raw.front() && table.entries.size() == 5000u,
+	      "table: entries never move");
+	// one hash, three code sizes (the program cache's identity is hash + size): the first without a
+	// rewrite, the next two with one
+	const uint64_t h  = 0xfeedu;
+	auto*          s8 = D::InsertLocked(table, make(h, 8, false, 1));
+	auto*          s9 = D::InsertLocked(table, make(h, 9, true, 2));
+	auto*          sA = D::InsertLocked(table, make(h, 10, true, 3));
+	Check(D::FindOriginalLocked(table, h, 8) == s8 && D::FindOriginalLocked(table, h, 9) == s9 &&
+	          D::FindOriginalLocked(table, h, 10) == sA,
+	      "table: one hash, three sizes, each its own entry");
+	Check(D::FindEntryLocked(table, h) == s9, "table: FindEntry = the first entry of the hash WITH a rewrite");
+	// FindRewritten: by content (a copy) and by identity (the entry's own words)
+	const std::vector<uint32_t> copy10 = sA->rewritten;
+	Check(D::FindRewrittenLocked(table, h, copy10) == sA, "table: rewritten code found by content");
+	Check(D::FindRewrittenLocked(table, h, sA->rewritten) == sA, "table: rewritten code found by identity");
+	Check(D::FindRewrittenLocked(table, h, sA->original) == nullptr, "table: original code is not a rewrite");
+	Check(D::FindRewrittenLocked(table, h + 1u, copy10) == nullptr, "table: rewritten code of another hash");
+	std::vector<uint32_t> changed = copy10;
+	changed.back() ^= 1u;
+	Check(D::FindRewrittenLocked(table, h, changed) == nullptr, "table: one word different = not the rewrite");
+	Check(D::FindRewrittenLocked(table, h, std::span<const uint32_t> {}) == nullptr,
+	      "table: empty code finds no rewrite");
+	// mutant guard: an index that kept only the newest entry per hash would lose these
+	Check(table.by_hash.at(h).size() == 3u && table.by_hash.at(h).front() == s8, "table: per-hash lists keep insertion order");
+}
+
+// Registered / FindRewritten / FindEntry / UseRewritten through the process switch
+// (KYTY_KILL_EXITS_SHADERS=auto, set by main before anything reads it).
+void TestRegisteredAuto() {
+	Check(KillExits::EnvList().all && KillExits::AnyListed(), "auto: every program listed");
+	const auto glyph = KillExitFixture::Build(Variant::Glyph);
+	const auto plain = KillExitFixture::Build(Variant::NoLoop);
+	KillExits::Result created;
+	Check(KillExits::Registered(0x51u, glyph, false) == nullptr, "registered: unseen and create = false: null");
+	const auto* g = KillExits::Registered(0x51u, glyph, true, &created);
+	Check(g != nullptr && created.applied && !g->rewritten.empty() && g->original == glyph,
+	      "registered: the glyph program is rewritten on first preparation");
+	Check(KillExits::Registered(0x51u, glyph, true) == g && KillExits::Registered(0x51u, glyph, false) == g,
+	      "registered: the second preparation finds the same entry (no second rewrite)");
+	KillExits::Result kept;
+	const auto*       p = KillExits::Registered(0x52u, plain, true, &kept);
+	Check(p != nullptr && !kept.applied && p->rewritten.empty(), "registered: a structuring program gets an entry without a rewrite");
+	Check(KillExits::FindEntry(0x51u) == g && KillExits::FindEntry(0x52u) == nullptr, "find entry: only programs with a rewrite");
+	Check(KillExits::FindRewritten(0x51u, g->rewritten) == g && KillExits::FindRewritten(0x51u, glyph) == nullptr,
+	      "find rewritten: the rewrite, not the original");
+	// the same hash with other code words of another size is another program-cache identity
+	std::vector<uint32_t> longer = plain;
+	longer.insert(longer.begin(), 0xbf800000u); // S_NOP first
+	const auto* q = KillExits::Registered(0x51u, longer, true);
+	Check(q != nullptr && q != g && KillExits::FindEntry(0x51u) == g, "registered: same hash, another size = its own entry");
+	Check(KillExits::Registered(0x53u, std::span<const uint32_t> {}, true) == nullptr, "registered: empty code: null");
+	// the frame's form, the other inside an AltScope
+	Check(KillExits::UseRewritten(0x51u), "auto: the frame uses the rewritten form");
+	{
+		const KillExits::AltScope alt;
+		Check(!KillExits::UseRewritten(0x51u), "auto: inside an AltScope the original form");
+	}
+	Check(KillExits::UseRewritten(0x51u), "auto: after the AltScope the frame form again");
+	// many programs: every one found again (the index), none rewritten twice
+	bool same = true;
+	std::vector<const KillExits::Entry*> seen;
+	for (uint64_t i = 0; i < 2000u; i++) seen.push_back(KillExits::Registered(0x10000u + i, plain, true));
+	for (uint64_t i = 0; i < 2000u; i++) same = same && KillExits::Registered(0x10000u + i, plain, false) == seen[i];
+	Check(same, "registered: 2000 programs found again by hash");
+}
+
 } // namespace
 
 int main() {
+	// before anything reads it (EnvList is read once); the other tests do not use the process switch
+	setenv("KYTY_KILL_EXITS_SHADERS", "auto", 1);
 	TestList();
 	TestGlyphShape();
 	TestRefusals();
 	TestMsl();
+	TestTableIndex();
+	TestRegisteredAuto();
 	std::printf("kill_exit_split_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

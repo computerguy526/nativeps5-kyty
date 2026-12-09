@@ -921,10 +921,12 @@ static std::atomic<uint64_t> g_pacer_ticks {0};
 
 static uint32_t LimitMilli() {
 	const auto v = g_live_limit_milli.Get();
-	if (v == 0 && g_pacer_ticks.load(std::memory_order_relaxed) != 0) {
+	// nps5 rayreview: one load (the check and the division used to load it twice: a 0 stored in between,
+	// by PacerTick or any later writer, would divide by zero).
+	if (const auto pace = g_pacer_ticks.load(std::memory_order_relaxed); v == 0 && pace != 0) {
 		// the exact interval travels in g_pacer_ticks; this is the (rounded) fps for the limit key
 		const auto f = Common::Timer::QueryPerformanceFrequency();
-		return static_cast<uint32_t>(f * 1000ull / g_pacer_ticks.load(std::memory_order_relaxed));
+		return static_cast<uint32_t>(f * 1000ull / pace);
 	}
 	return v < 0 ? AutoCap::State().cap_milli.load(std::memory_order_relaxed)
 	             : static_cast<uint32_t>(v);
