@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/cleanVerdictCache.h"
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/memoryStats.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultBases.h"
 #include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
@@ -1465,6 +1466,8 @@ void RenderContext::NoteGuestProtection(uint64_t vaddr, uint64_t size, bool allo
 
 void RenderContext::RunGarbageCollector() {
 	const CpGaps::Scope gap(CpGaps::Cat::Gc);
+	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): the frame its memo walks bases by.
+	DmaPrefaultBases::Frame().store(GetGpu().GetFrameNum(), std::memory_order_relaxed);
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		if (FaultAttrib::Enabled()) [[unlikely]] {

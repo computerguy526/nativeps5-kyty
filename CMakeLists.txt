@@ -917,6 +917,9 @@ target_include_directories(address_bases_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 ryvx3: KYTY_FAULT_ATTRIB reader attribution of first-touch faults (graphics/host_gpu/renderer/cache/faultAttrib.h, header only), no GPU.
 add_executable(fault_attrib_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FaultAttribTests.cpp")
 target_include_directories(fault_attrib_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryvx3: KYTY_DMA_PREFAULT_BASES_KB / KYTY_BDA_FAULT_NEIGHBOURS_KB decisions (graphics/host_gpu/renderer/cache/dmaPrefaultBases.h, header only), no GPU.
+add_executable(dma_prefault_bases_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DmaPrefaultBasesTests.cpp")
+target_include_directories(dma_prefault_bases_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")

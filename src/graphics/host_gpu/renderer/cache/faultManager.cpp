@@ -8,6 +8,8 @@
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultBases.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 #include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
@@ -331,6 +333,25 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 		fault_ranges.ForEach([this](uint64_t start, uint64_t end) {
 			EXIT_IF(end - start > std::numeric_limits<uint32_t>::max());
 			(void)m_buffer_cache.FindBuffer(start, end - start);
+			// KYTY_BDA_FAULT_NEIGHBOURS_KB (dmaPrefaultBases.h): the window around the fault.
+			static const uint64_t neighbours =
+			    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
+			if (neighbours != 0) {
+				const auto window =
+				    DmaPrefaultBases::NeighbourWindow(start, neighbours, BufferCache::CACHING_PAGESIZE);
+				const auto made = window.size != 0 ? m_buffer_cache.MakeResident(window.start, window.size) : 0u;
+				static std::atomic<uint64_t> lines {0};
+				if (made != 0) {
+					const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+					if (line < 256 || (line & (line - 1u)) == 0) {
+						std::fprintf(stderr,
+						             "BufferCache: fault at 0x%010" PRIx64 ": %u more page(s) of its %" PRIu64
+						             " KiB window 0x%010" PRIx64 " cached (KYTY_BDA_FAULT_NEIGHBOURS_KB, line %" PRIu64
+						             ")\n",
+						             start, made, window.size >> 10u, window.start, line);
+					}
+				}
+			}
 			m_buffer_cache.NoteBdaFault(start, end - start);
 			m_buffer_cache.NoteBdaReachFault(start, end - start); // KYTY_BDA_REACH=verify
 			m_buffer_cache.NoteBdaTagFault(start, end - start);   // KYTY_BDA_ACCESS_TAGS

@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/cache/addressBases.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultBases.h"
 #include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 #include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
@@ -6883,6 +6884,44 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 		    std::span<const uint32_t>(stage.resources->flattened_srt.data(),
 		                              stage.resources->flattened_srt.size()),
 		    std::span<const std::array<uint32_t, 2>>(bases.data(), bases.size()));
+	}
+	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): heap bases in user data or anywhere in the
+	// flattened SRT get the committed pages of [base, base + n KiB) resident.
+	static const uint64_t heap_span =
+	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_BASES_KB"));
+	if (heap_span != 0 && stage.program != nullptr && stage.resources != nullptr) {
+		thread_local DmaPrefaultBases::Memo memo;
+		const auto& user = stage.resources->user_data;
+		const auto& flat = stage.resources->flattened_srt;
+		const auto  generation = LibKernel::Memory::VirtualRangesGeneration();
+		const auto  frame      = DmaPrefaultBases::Frame().load(std::memory_order_relaxed);
+		for (const auto& base: DmaPrefaultBases::Candidates(
+		         std::span<const uint32_t>(user.data(), user.size()), stage.program->user_data_base,
+		         std::span<const uint32_t>(flat.data(), flat.size()))) {
+			if (!DmaPrefaultBases::IsHeapBase(base.address,
+			                                  [](uint64_t a, uint64_t* start, uint64_t* size) {
+				                                  return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
+			                                  }) ||
+			    !memo.ShouldWalk(base.address, generation, frame)) {
+				continue;
+			}
+			const auto made = buffers.MakeResident(base.address, AddressBases::SpanAfter(base.address, heap_span));
+			if (made == 0) {
+				continue;
+			}
+			static std::atomic<uint64_t> lines {0};
+			const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+			if (line < 256 || (line & (line - 1u)) == 0) {
+				std::fprintf(stderr,
+				             "BufferCache: %u page(s) of the %" PRIu64 " KiB after heap base 0x%010" PRIx64
+				             " (%s 0x%016" PRIx64 " %s[%u:%u]) had no cached buffer: cached before it runs "
+				             "(KYTY_DMA_PREFAULT_BASES_KB, frame %" PRIu64 ", line %" PRIu64 ")\n",
+				             made, heap_span >> 10u, base.address,
+				             FaultAttrib::StageName(static_cast<uint32_t>(stage.program->stage)),
+				             stage.program->shader_hash, base.srt ? "srt" : "ud s", base.index, base.index + 1u,
+				             frame, line);
+			}
+		}
 	}
 	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {
 		return;
