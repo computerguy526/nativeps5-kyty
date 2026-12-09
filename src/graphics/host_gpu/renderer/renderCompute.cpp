@@ -2883,6 +2883,17 @@ static void CsNoteImageWrites(const ShaderComputeInputInfo& input, uint64_t fram
 	}
 }
 
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD=<frames> (default 0; metaReadState.h
+// FillHoldYield): after a counting write the entry keeps yielding that many frames (no single
+// fill frames between producer frames). The live _PAUSE overrides it (pause = fills as before).
+static uint32_t CsFillHoldFrames() {
+	static const uint32_t hold = [] {
+		const char* value = std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+	}();
+	return hold;
+}
+
 // True when the zero / fill entry leaves this dispatch's image alone; logs the changes.
 template <typename Entry>
 static bool CsFillYield(Entry& entry, const char* what, uint64_t address, uint64_t frame) {
@@ -2890,24 +2901,42 @@ static bool CsFillYield(Entry& entry, const char* what, uint64_t address, uint64
 	if (!setup.Enabled()) {
 		return false;
 	}
-	const uint64_t writer = MetaReadState::FillYieldsTo(setup, CsFrameWrites(),
-	                                                    g_fill_unless_pause.On(), entry.hash,
+	const bool     paused = g_fill_unless_pause.On();
+	const uint64_t writer = MetaReadState::FillYieldsTo(setup, CsFrameWrites(), paused, entry.hash,
 	                                                    address, frame);
-	const bool yield = writer != 0;
+	const bool     yield =
+	    !paused && MetaReadState::FillHoldYield(writer, frame, CsFillHoldFrames(), entry.last_yield);
+	if (yield && writer == 0) {
+		entry.holds++;
+	}
+	if (writer != 0) {
+		for (auto& w: entry.writers) {
+			if (w == writer) break;
+			if (w == 0) {
+				w = writer;
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[ryfog] {} CS {:016x} t{} new writer CS {:016x} at 0x{:x} frame {}\n", what,
+				    entry.hash, entry.slot, writer, address, frame));
+				break;
+			}
+		}
+	}
 	if (yield != entry.yielding && entry.flips++ < 64u) {
 		Log::WriteToConsoleAndLog(
-		    yield ? fmt::format("[ryfog] {} CS {:016x} t{} 0x{:x} yields to CS {:016x} frame {} "
-		                        "(yields so far {})\n",
-		                        what, entry.hash, entry.slot, address, writer, frame, entry.yields)
+		    yield ? fmt::format("[ryfog] {} CS {:016x} t{} 0x{:x} yields to CS {:016x}{} frame {} "
+		                        "(yields so far {}, by hold {})\n",
+		                        what, entry.hash, entry.slot, address, writer,
+		                        writer == 0 ? " (hold)" : "", frame, entry.yields, entry.holds)
 		          : fmt::format("[ryfog] {} CS {:016x} t{} 0x{:x} acts again frame {}{} (yields so "
-		                        "far {})\n",
+		                        "far {}, by hold {})\n",
 		                        what, entry.hash, entry.slot, address, frame,
-		                        g_fill_unless_pause.On() ? " (paused)" : "", entry.yields));
+		                        paused ? " (paused)" : "", entry.yields, entry.holds));
 	}
 	entry.yielding = yield;
 	if (yield && entry.yields++ % 4096u == 4095u) {
-		Log::WriteToConsoleAndLog(fmt::format("[ryfog] {} CS {:016x} t{} yields {} frame {}\n",
-		                                      what, entry.hash, entry.slot, entry.yields, frame));
+		Log::WriteToConsoleAndLog(fmt::format("[ryfog] {} CS {:016x} t{} yields {} (by hold {}) frame {}\n",
+		                                      what, entry.hash, entry.slot, entry.yields, entry.holds,
+		                                      frame));
 	}
 	return yield;
 }

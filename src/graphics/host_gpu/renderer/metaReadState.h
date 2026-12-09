@@ -297,6 +297,9 @@ struct InputZeroEntry {
 	uint64_t yields   = 0;
 	uint32_t flips    = 0;
 	bool     yielding = false;
+	uint64_t last_yield = UINT64_MAX; // ryfog _HOLD: last frame a counting write was seen
+	uint64_t holds      = 0;          // dispatches left alone by the hold alone
+	uint64_t writers[4] {};           // distinct counting writers seen (log)
 };
 
 [[nodiscard]] inline std::vector<InputZeroEntry> ParseInputZero(const char* text) {
@@ -351,6 +354,9 @@ struct InputFillEntry {
 	uint64_t    yields      = 0;
 	uint32_t    flips       = 0;
 	bool        yielding    = false;
+	uint64_t    last_yield  = UINT64_MAX; // ryfog _HOLD: last frame a counting write was seen
+	uint64_t    holds       = 0;          // dispatches left alone by the hold alone
+	uint64_t    writers[4] {};            // distinct counting writers seen (log)
 };
 
 // ryfog3: the layers an entry clears in an image of `total` layers (volume: depth slices);
@@ -705,6 +711,22 @@ struct CsWriteMarks {
 		return 0;
 	}
 	return marks.OtherWriter(frame, address, reader);
+}
+
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD=<frames> (default 0 = decide per frame): once an
+// entry yielded to a counting writer, it keeps yielding for that many guest frames even in a frame
+// where no counting write of its image was seen (the producer wrote another transient copy, or ran
+// a frame earlier): the stand-in fill never comes back for single frames between real producer
+// frames (a fill frame inside a temporal filter = a flash). After `hold` frames without a counting
+// write the entry acts again (a level without the producer). `last` = the entry's last yield frame
+// (UINT64_MAX = never). -> true = leave the image alone.
+[[nodiscard]] inline bool FillHoldYield(uint64_t writer, uint64_t frame, uint32_t hold,
+                                        uint64_t& last) noexcept {
+	if (writer != 0) {
+		last = frame;
+		return true;
+	}
+	return hold != 0 && last != UINT64_MAX && frame >= last && frame - last <= hold;
 }
 
 // Notes one dispatch's written images (guest bases) when the guard is on and the writer counts.

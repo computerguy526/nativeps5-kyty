@@ -781,6 +781,36 @@ void UnlessWrittenChecks() {
 		CHECK(FillYieldsTo(some, m, false, kReader, kVol, 4) == 0);
 		CHECK(FillYieldsTo(some, m, false, kHashB, kVol, 4) == kInject);
 	}
+	// _HOLD: once the producer was seen the entry keeps yielding for `hold` frames, also in frames
+	// whose read image the producer did not write (another transient copy); hold 0 = per frame
+	{
+		using MetaReadState::FillHoldYield;
+		uint64_t last = UINT64_MAX;
+		CHECK(!FillHoldYield(0, 10, 600, last));        // never seen: acts
+		CHECK(FillHoldYield(kInject, 11, 600, last) && last == 11);
+		CHECK(FillHoldYield(0, 12, 600, last) && last == 11); // held
+		CHECK(FillHoldYield(0, 611, 600, last));        // 600 frames after: still held
+		CHECK(!FillHoldYield(0, 612, 600, last));       // 601: acts again (a level without it)
+		CHECK(FillHoldYield(kInject, 700, 600, last) && last == 700);
+		uint64_t l0 = UINT64_MAX;
+		CHECK(FillHoldYield(kInject, 5, 0, l0) && !FillHoldYield(0, 6, 0, l0)); // hold 0 = per frame
+		// a frame counter that went backwards (new run state): not held
+		uint64_t lb = 50;
+		CHECK(!FillHoldYield(0, 40, 600, lb));
+		// model: producer writes the read image in 9 of 10 frames, another transient copy in the
+		// 10th: per frame = 1 fill frame in 10 (a flash), hold = none
+		CsWriteMarks m;
+		uint64_t     lp = UINT64_MAX, lh = UINT64_MAX;
+		int          fill_per_frame = 0, fill_hold = 0;
+		for (uint64_t f = 200; f < 300; f++) {
+			const uint64_t img = (f % 10 == 9) ? kVolB : kVol;
+			NoteCsWrite(on, m, f, kInject, img);
+			const uint64_t w = FillYieldsTo(on, m, false, kReader, kVol, f); // the reader reads kVol
+			fill_per_frame += FillHoldYield(w, f, 0, lp) ? 0 : 1;
+			fill_hold += FillHoldYield(w, f, 600, lh) ? 0 : 1;
+		}
+		CHECK(fill_per_frame == 10 && fill_hold == 0);
+	}
 	// address 0 / writer 0 are never noted; the table is bounded
 	{
 		CsWriteMarks m;
