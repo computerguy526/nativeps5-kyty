@@ -117,6 +117,7 @@ private:
 };
 
 class NativeRayTracing;
+struct NativeRayTracingPipelines;
 struct ShaderStageRuntime;
 
 class RenderContext {
@@ -259,6 +260,9 @@ private:
 	GuestGpu*                 m_gpu_notify = nullptr;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	std::unique_ptr<NativeRayTracing> m_native_ray_tracing;
+	// KYTY_RT_HW prewarm (PrewarmNativeRayTracing): the walk pipelines built at start-up, handed
+	// to m_native_ray_tracing when it is created.
+	std::unique_ptr<NativeRayTracingPipelines> m_rt_prewarm;
 	bool                      m_fault_process_pending = false;
 	// KYTY_BDA_REACH state (renderContextReach.cpp; shared_ptr: complete only there).
 	struct BdaReach;

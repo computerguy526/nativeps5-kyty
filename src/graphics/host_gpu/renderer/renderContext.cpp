@@ -123,8 +123,8 @@ void RenderMutex::RequesterUnlock() {
 
 NativeRayTracing& RenderContext::GetNativeRayTracing() {
 	if (m_native_ray_tracing == nullptr) {
-		m_native_ray_tracing =
-		    std::make_unique<NativeRayTracing>(m_graphics, m_command_scheduler, m_buffer_cache);
+		m_native_ray_tracing = std::make_unique<NativeRayTracing>(
+		    m_graphics, m_command_scheduler, m_buffer_cache, std::move(m_rt_prewarm));
 	}
 	return *m_native_ray_tracing;
 }
@@ -205,6 +205,9 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	// v149sharp KYTY_SHARPEN (sharpen.h): its compute pipeline is built here whenever the sharpen
 	// is on, never in play (so a prepare archives it and play compiles nothing).
 	Sharpen::Prepare(m_graphics);
+	// KYTY_RT_HW: the pipelines of the first ray tracing work (nativeRayTracing.h), built here so a
+	// prepare stores them and the first ray tracing frame compiles nothing.
+	m_rt_prewarm = PrewarmNativeRayTracing(m_graphics, m_command_scheduler);
 	m_pipeline_cache.RunListPrepareIfRequested();
 }
 

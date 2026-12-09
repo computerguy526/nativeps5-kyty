@@ -8,17 +8,21 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/rtPrewarmPlan.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <span>
+#include <utility>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #ifndef WIN32_LEAN_AND_MEAN
@@ -379,14 +383,15 @@ void NativeRayTracing::Arena::Free(const Allocation& allocation) {
 }
 
 NativeRayTracing::NativeRayTracing(GraphicContext& graphics, CommandScheduler& scheduler,
-                                   BufferCache& buffer_cache)
+                                   BufferCache&                               buffer_cache,
+                                   std::unique_ptr<NativeRayTracingPipelines> prewarmed)
     : m_graphics(graphics), m_scheduler(scheduler), m_buffer_cache(buffer_cache),
       m_arena(graphics, scheduler) {
 	m_enabled = graphics.native_ray_tracing_enabled && ShaderRecompiler::GetCodegenOptions().rt_hw;
 	if (!m_enabled) {
 		return;
 	}
-	CreatePipelines();
+	CreatePipelines(std::move(prewarmed));
 	CreateBuffers();
 	CreateTlas(InstanceCapacity);
 	if (const char* limit = std::getenv("KYTY_RT_ARENA_MB"); limit != nullptr && limit[0] != 0) {
@@ -439,8 +444,11 @@ NativeRayTracing::~NativeRayTracing() {
 	device.destroyDescriptorSetLayout(m_descriptor_layout);
 }
 
-void NativeRayTracing::CreatePipelines() {
-	auto                                 device = m_graphics.device;
+namespace {
+
+// The TLAS and BLAS walk pipelines (NativeRayTracing::CreatePipelines, PrewarmNativeRayTracing).
+void CreateWalkPipelines(NativeRayTracingPipelines& out) {
+	auto                                 device = out.device;
 	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
 	                                              vk::ShaderStageFlagBits::eCompute, nullptr};
 	vk::DescriptorSetLayoutCreateInfo    layout_info {};
@@ -448,14 +456,14 @@ void NativeRayTracing::CreatePipelines() {
 	layout_info.bindingCount = 1;
 	layout_info.pBindings    = &binding;
 	RequireVulkanSuccess(
-	    device.createDescriptorSetLayout(&layout_info, nullptr, &m_descriptor_layout),
+	    device.createDescriptorSetLayout(&layout_info, nullptr, &out.descriptor_layout),
 	    "create native ray tracing descriptor layout");
 	const auto make = [&](std::span<const uint32_t> code, uint32_t push_size,
 	                      vk::PipelineLayout& layout, vk::Pipeline& pipeline, const char* name) {
 		const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, push_size};
 		vk::PipelineLayoutCreateInfo info {};
 		info.setLayoutCount         = 1;
-		info.pSetLayouts            = &m_descriptor_layout;
+		info.pSetLayouts            = &out.descriptor_layout;
 		info.pushConstantRangeCount = 1;
 		info.pPushConstantRanges    = &push;
 		RequireVulkanSuccess(device.createPipelineLayout(&info, nullptr, &layout),
@@ -474,8 +482,160 @@ void NativeRayTracing::CreatePipelines() {
 		RequireVulkanSuccess(result, "create native ray tracing pipeline");
 		SetVulkanObjectNameF(device, pipeline, "{}", name);
 	};
-	make(RT_TLAS_WALK_SPV, sizeof(TlasPush), m_tlas_layout, m_tlas_pipeline, "RT TLAS walk");
-	make(RT_BLAS_WALK_SPV, sizeof(BlasPush), m_blas_layout, m_blas_pipeline, "RT BLAS walk");
+	make(RT_TLAS_WALK_SPV, sizeof(TlasPush), out.tlas_layout, out.tlas_pipeline, "RT TLAS walk");
+	make(RT_BLAS_WALK_SPV, sizeof(BlasPush), out.blas_layout, out.blas_pipeline, "RT BLAS walk");
+}
+
+// KosmicKrisp's helper kernels of the first preparation (rtPrewarmPlan.h), built while this
+// command buffer is recorded; it is never submitted, so the GPU runs none of it. Best effort: a
+// failing step is reported (the step's name, nullptr = all recorded) and the start goes on; the
+// first ray tracing work then builds what is missing, as without the prewarm.
+const char* RecordDriverHelpers(GraphicContext& graphics, CommandScheduler& scheduler) {
+	auto device = graphics.device;
+	// The update and fill target; one instance of zeros (a null BLAS reference); a TLAS for it and
+	// its build scratch.
+	Buffer target(graphics, scheduler, MemoryUsage::DeviceLocal, 0, DataFlags,
+	              RtPrewarm::TargetBytes);
+	Buffer instances(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AsFlags,
+	                 uint64_t {RtPrewarm::TlasInstances} * InstanceStride);
+	vk::AccelerationStructureGeometryKHR geometry {};
+	geometry.geometryType = vk::GeometryTypeKHR::eInstances;
+	geometry.geometry.instances.sType =
+	    vk::StructureType::eAccelerationStructureGeometryInstancesDataKHR;
+	geometry.geometry.instances.arrayOfPointers    = VK_FALSE;
+	geometry.geometry.instances.data.deviceAddress = instances.BufferDeviceAddress();
+	vk::AccelerationStructureBuildGeometryInfoKHR info {};
+	info.type          = vk::AccelerationStructureTypeKHR::eTopLevel;
+	info.flags         = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild;
+	info.mode          = vk::BuildAccelerationStructureModeKHR::eBuild;
+	info.geometryCount = 1;
+	info.pGeometries   = &geometry;
+	const uint32_t                             count = RtPrewarm::TlasInstances;
+	vk::AccelerationStructureBuildSizesInfoKHR sizes {};
+	device.getAccelerationStructureBuildSizesKHR(vk::AccelerationStructureBuildTypeKHR::eDevice,
+	                                             &info, &count, &sizes);
+	Buffer storage(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AsFlags,
+	               std::max<uint64_t>(sizes.accelerationStructureSize, 256));
+	Buffer scratch(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AsFlags,
+	               std::max<uint64_t>(sizes.buildScratchSize, 256));
+	vk::AccelerationStructureCreateInfoKHR create {};
+	create.buffer                     = storage.Handle();
+	create.size                       = sizes.accelerationStructureSize;
+	create.type                       = vk::AccelerationStructureTypeKHR::eTopLevel;
+	vk::AccelerationStructureKHR tlas = nullptr;
+	if (device.createAccelerationStructureKHR(&create, nullptr, &tlas) != vk::Result::eSuccess) {
+		return "create TLAS";
+	}
+	vk::CommandPool   pool    = nullptr;
+	vk::CommandBuffer command = nullptr;
+	const auto        done    = [&](const char* failed) {
+		if (command) {
+			device.freeCommandBuffers(pool, 1, &command);
+		}
+		if (pool) {
+			device.destroyCommandPool(pool, nullptr);
+		}
+		device.destroyAccelerationStructureKHR(tlas);
+		return failed;
+	};
+	vk::CommandPoolCreateInfo pool_info {};
+	pool_info.flags            = vk::CommandPoolCreateFlagBits::eTransient;
+	pool_info.queueFamilyIndex = graphics.queue_family;
+	if (device.createCommandPool(&pool_info, nullptr, &pool) != vk::Result::eSuccess) {
+		pool = nullptr;
+		return done("create command pool");
+	}
+	vk::CommandBufferAllocateInfo command_info {};
+	command_info.commandPool        = pool;
+	command_info.level              = vk::CommandBufferLevel::ePrimary;
+	command_info.commandBufferCount = 1;
+	if (device.allocateCommandBuffers(&command_info, &command) != vk::Result::eSuccess) {
+		command = nullptr;
+		return done("allocate command buffer");
+	}
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	if (command.begin(&begin) != vk::Result::eSuccess) {
+		return done("begin");
+	}
+	const std::array<uint32_t, 4> zeros {};
+	for (const auto& update: RtPrewarm::Updates()) {
+		UpdateBuffer(command, target.Handle(), update.offset, zeros.data(), update.size);
+	}
+	command.fillBuffer(target.Handle(), 0, RtPrewarm::TargetBytes, 0);
+	command.fillBuffer(instances.Handle(), 0, uint64_t {count} * InstanceStride, 0);
+	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer,
+	              vk::AccessFlagBits2::eTransferWrite, AsBuildStage,
+	              vk::AccessFlagBits2::eShaderRead);
+	info.dstAccelerationStructure  = tlas;
+	info.scratchData.deviceAddress = scratch.BufferDeviceAddress();
+	vk::AccelerationStructureBuildRangeInfoKHR        range {count, 0, 0, 0};
+	const vk::AccelerationStructureBuildRangeInfoKHR* ranges = &range;
+	command.buildAccelerationStructuresKHR(1, &info, &ranges);
+	// A command buffer error (a refused build) shows here.
+	return done(command.end() != vk::Result::eSuccess ? "end (a recorded command failed)"
+	                                                  : nullptr);
+}
+
+} // namespace
+
+NativeRayTracingPipelines::~NativeRayTracingPipelines() {
+	if (!device) {
+		return;
+	}
+	if (tlas_pipeline) {
+		device.destroyPipeline(tlas_pipeline);
+	}
+	if (blas_pipeline) {
+		device.destroyPipeline(blas_pipeline);
+	}
+	if (tlas_layout) {
+		device.destroyPipelineLayout(tlas_layout);
+	}
+	if (blas_layout) {
+		device.destroyPipelineLayout(blas_layout);
+	}
+	if (descriptor_layout) {
+		device.destroyDescriptorSetLayout(descriptor_layout);
+	}
+}
+
+std::unique_ptr<NativeRayTracingPipelines> PrewarmNativeRayTracing(GraphicContext&   graphics,
+                                                                   CommandScheduler& scheduler) {
+	if (!RtPrewarm::Wanted(graphics.native_ray_tracing_enabled,
+	                       ShaderRecompiler::GetCodegenOptions().rt_hw,
+	                       std::getenv("KYTY_RT_HW_PREWARM"))) {
+		return nullptr;
+	}
+	const auto start     = std::chrono::steady_clock::now();
+	auto       pipelines = std::make_unique<NativeRayTracingPipelines>();
+	pipelines->device    = graphics.device;
+	CreateWalkPipelines(*pipelines);
+	const char* failed = RecordDriverHelpers(graphics, scheduler);
+	const auto  ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	// stdout, not the Kyty log (silent in nps5 runs): the proof that the start-up built them.
+	std::printf("[kyty] NativeRayTracing prewarm: 2 walk pipelines + driver helpers (%zu buffer "
+	            "updates, 2 fills, 1 TLAS build of %u instance, not submitted) %s%s in %.1f ms\n",
+	            RtPrewarm::Updates().size(), RtPrewarm::TlasInstances,
+	            failed == nullptr ? "ok" : "FAILED at ", failed == nullptr ? "" : failed, ms);
+	std::fflush(stdout);
+	return pipelines;
+}
+
+void NativeRayTracing::CreatePipelines(std::unique_ptr<NativeRayTracingPipelines> prewarmed) {
+	NativeRayTracingPipelines  own;
+	NativeRayTracingPipelines* source = prewarmed.get();
+	if (source == nullptr || !source->Complete() || source->device != m_graphics.device) {
+		own.device = m_graphics.device;
+		CreateWalkPipelines(own);
+		source = &own;
+	}
+	m_descriptor_layout = std::exchange(source->descriptor_layout, nullptr);
+	m_tlas_layout       = std::exchange(source->tlas_layout, nullptr);
+	m_blas_layout       = std::exchange(source->blas_layout, nullptr);
+	m_tlas_pipeline     = std::exchange(source->tlas_pipeline, nullptr);
+	m_blas_pipeline     = std::exchange(source->blas_pipeline, nullptr);
 }
 
 void NativeRayTracing::CreateBuffers() {

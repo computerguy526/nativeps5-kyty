@@ -26,6 +26,27 @@ class BufferCache;
 class CommandScheduler;
 struct GraphicContext;
 
+// The TLAS and BLAS walk pipelines of NativeRayTracing, built by PrewarmNativeRayTracing at
+// start-up and adopted by the NativeRayTracing created at the first ray tracing work. Whatever is
+// still set when this is destroyed is destroyed with it.
+struct NativeRayTracingPipelines {
+	vk::Device              device            = nullptr;
+	vk::DescriptorSetLayout descriptor_layout = nullptr;
+	vk::PipelineLayout      tlas_layout       = nullptr;
+	vk::PipelineLayout      blas_layout       = nullptr;
+	vk::Pipeline            tlas_pipeline     = nullptr;
+	vk::Pipeline            blas_pipeline     = nullptr;
+
+	NativeRayTracingPipelines() = default;
+	~NativeRayTracingPipelines();
+	KYTY_CLASS_NO_COPY(NativeRayTracingPipelines);
+
+	[[nodiscard]] bool Complete() const noexcept {
+		return device && descriptor_layout && tlas_layout && blas_layout && tlas_pipeline &&
+		       blas_pipeline;
+	}
+};
+
 // Host acceleration structures for guest ray tracing (KYTY_RT_HW; VK_KHR_acceleration_structure and
 // VK_KHR_ray_query). Adapted from TheCruZ's native-hardware-raytracing branch of KytyPS5-GTA:
 // the GTA V HLE stages (native TLAS builds, HLE refits) and the host table of sce::Psr builds the
@@ -58,8 +79,11 @@ struct GraphicContext;
 // pointer + vsharp_offset (its base) + header_offset.
 class NativeRayTracing {
 public:
+	// prewarmed: the walk pipelines PrewarmNativeRayTracing built (adopted when complete; built
+	// here otherwise).
 	NativeRayTracing(GraphicContext& graphics, CommandScheduler& scheduler,
-	                 BufferCache& buffer_cache);
+	                 BufferCache&                               buffer_cache,
+	                 std::unique_ptr<NativeRayTracingPipelines> prewarmed = nullptr);
 	~NativeRayTracing();
 	KYTY_CLASS_NO_COPY(NativeRayTracing);
 
@@ -200,7 +224,7 @@ private:
 		uint64_t                frame      = 0;
 	};
 
-	void CreatePipelines();
+	void CreatePipelines(std::unique_ptr<NativeRayTracingPipelines> prewarmed);
 	void CreateBuffers();
 	void CreateTlas(uint32_t capacity);
 	bool CreateSlot(const PendingSlot& pending);
@@ -299,6 +323,16 @@ private:
 // is reserved, so the driver's runtime owns the low virtual addresses it needs (adapted from
 // ace31d73d's PrepareHardwareRuntime). Returns whether a device was created.
 bool PrepareNativeRayTracingRuntime(int gpu_index);
+
+// KYTY_RT_HW prewarm (nps5, rtPrewarmPlan.h): at start-up, before a cache prepare builds its list
+// and ends the process, the compute pipelines the first ray tracing work needs: the TLAS and BLAS
+// walks (returned, for NativeRayTracing to adopt) and KosmicKrisp's helper kernels that the first
+// preparation's commands reach (instance conversion, vkCmdUpdateBuffer copies of every chunk size,
+// fill), from a command buffer that is recorded and never submitted. A prepare stores them, so
+// play compiles none of them. Only where NativeRayTracing would be enabled (device ray tracing and
+// KYTY_RT_HW); KYTY_RT_HW_PREWARM=0 turns it off. Null when off.
+std::unique_ptr<NativeRayTracingPipelines> PrewarmNativeRayTracing(GraphicContext&   graphics,
+                                                                   CommandScheduler& scheduler);
 
 // Before a dispatch of a patched program (ShaderInfo::ray_query_sites): Prepare() for its TLAS, the
 // user data pointer read from user_data.
