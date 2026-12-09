@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::MetaReadState {
@@ -292,6 +293,10 @@ struct InputZeroEntry {
 	uint64_t hash  = 0; // guest compute shader hash
 	uint32_t slot  = 0; // index of the program's image binding
 	uint64_t count = 0; // uses, for log throttling
+	// ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: dispatches left alone, yield/act changes (log)
+	uint64_t yields   = 0;
+	uint32_t flips    = 0;
+	bool     yielding = false;
 };
 
 [[nodiscard]] inline std::vector<InputZeroEntry> ParseInputZero(const char* text) {
@@ -342,6 +347,10 @@ struct InputFillEntry {
 	uint64_t    count       = 0;          // uses, for log throttling
 	uint32_t    first_layer = 0;          // ryfog3: first cleared layer / slice
 	uint32_t    last_layer  = UINT32_MAX; // ryfog3: last cleared layer / slice (inclusive)
+	// ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: dispatches left alone, yield/act changes (log)
+	uint64_t    yields      = 0;
+	uint32_t    flips       = 0;
+	bool        yielding    = false;
 };
 
 // ryfog3: the layers an entry clears in an image of `total` layers (volume: depth slices);
@@ -590,6 +599,121 @@ struct SkipFillMarks {
 		return false;
 	}
 };
+
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN=1 | <cs hash>[,<cs hash>...] (default off): a
+// KYTY_CS_INPUT_ZERO / KYTY_CS_INPUT_FILL entry leaves its image alone for a dispatch when ANOTHER
+// compute program (a different shader hash) wrote that image (same guest base address) earlier in
+// the SAME guest frame: the producer the fill stands in for ran, so its output is kept. "1" = every
+// entry; a hash list = only entries whose reader program is listed. In a frame where no other
+// program wrote the image the entry acts as before. For a stand-in fill of a pass the title skips
+// under one option and runs under another (Rayman fog: the froxel injection, KYTY_CS_INPUT_FILL on
+// the temporal pass e2e5d3d7 / integration b48ff38a).
+// KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_BY=<cs hash>[,...] (optional): only writes by these programs
+// count (default: any other program).
+struct UnlessWrittenSetup {
+	bool                  all = false;
+	std::vector<uint64_t> readers; // empty with all = false: off
+	std::vector<uint64_t> writers; // empty: any writer
+	[[nodiscard]] bool    Enabled() const noexcept { return all || !readers.empty(); }
+	[[nodiscard]] bool    Guards(uint64_t reader) const noexcept {
+        return all || std::find(readers.begin(), readers.end(), reader) != readers.end();
+	}
+	[[nodiscard]] bool Counts(uint64_t writer) const noexcept {
+		return writers.empty() || std::find(writers.begin(), writers.end(), writer) != writers.end();
+	}
+};
+
+// A comma list of 16-digit-max hex hashes (at most 64; bad items are skipped).
+[[nodiscard]] inline std::vector<uint64_t> ParseHashList(const char* text) {
+	std::vector<uint64_t> out;
+	std::string_view      rest(text != nullptr ? text : "");
+	while (!rest.empty() && out.size() < 64) {
+		const auto comma = rest.find(',');
+		uint64_t   hash  = 0;
+		if (ParseHex(Trim(rest.substr(0, comma)), 16, hash) && hash != 0) {
+			out.push_back(hash);
+		}
+		if (comma == std::string_view::npos) {
+			break;
+		}
+		rest.remove_prefix(comma + 1u);
+	}
+	return out;
+}
+
+[[nodiscard]] inline UnlessWrittenSetup ParseUnlessWritten(const char* readers, const char* writers) {
+	UnlessWrittenSetup setup;
+	const std::string_view r = Trim(std::string_view(readers != nullptr ? readers : ""));
+	if (r == "1") {
+		setup.all = true;
+	} else if (!r.empty() && r != "0") {
+		setup.readers = ParseHashList(readers);
+	}
+	setup.writers = ParseHashList(writers);
+	return setup;
+}
+
+// The compute writes of the current guest frame: guest image base -> the first two different
+// writer programs (enough to tell "another program than the reader" for any reader).
+struct CsWriteMarks {
+	struct Mark {
+		uint64_t first  = 0;
+		uint64_t second = 0; // a writer different from first, 0 = none yet
+	};
+	uint64_t                               frame = UINT64_MAX;
+	std::unordered_map<uint64_t, Mark>     marks; // newest frame only; at most 4096 images
+	static constexpr size_t                kMaxMarks = 4096;
+
+	void Note(uint64_t frame_now, uint64_t address, uint64_t writer) {
+		if (address == 0 || writer == 0) {
+			return;
+		}
+		if (frame_now != frame) {
+			frame = frame_now;
+			marks.clear();
+		}
+		if (const auto it = marks.find(address); it != marks.end()) {
+			if (it->second.first != writer && it->second.second == 0) {
+				it->second.second = writer;
+			}
+			return;
+		}
+		if (marks.size() < kMaxMarks) {
+			marks.emplace(address, Mark {writer, 0});
+		}
+	}
+	// The writer of `address` in this frame that is not `reader`, or 0.
+	[[nodiscard]] uint64_t OtherWriter(uint64_t frame_now, uint64_t address,
+	                                   uint64_t reader) const noexcept {
+		if (frame_now != frame || address == 0) {
+			return 0;
+		}
+		const auto it = marks.find(address);
+		if (it == marks.end()) {
+			return 0;
+		}
+		return it->second.first != reader ? it->second.first : it->second.second;
+	}
+};
+
+// The decision for one zero / fill entry at one dispatch: the writer that makes it yield (0 = act
+// as before). paused = the live KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE (guard off, fills as before).
+[[nodiscard]] inline uint64_t FillYieldsTo(const UnlessWrittenSetup& setup, const CsWriteMarks& marks,
+                                           bool paused, uint64_t reader, uint64_t address,
+                                           uint64_t frame) noexcept {
+	if (paused || !setup.Enabled() || !setup.Guards(reader)) {
+		return 0;
+	}
+	return marks.OtherWriter(frame, address, reader);
+}
+
+// Notes one dispatch's written images (guest bases) when the guard is on and the writer counts.
+inline void NoteCsWrite(const UnlessWrittenSetup& setup, CsWriteMarks& marks, uint64_t frame,
+                        uint64_t writer, uint64_t address) {
+	if (setup.Enabled() && setup.Counts(writer)) {
+		marks.Note(frame, address, writer);
+	}
+}
 
 } // namespace Libs::Graphics::MetaReadState
 

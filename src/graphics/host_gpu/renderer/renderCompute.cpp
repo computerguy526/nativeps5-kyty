@@ -2837,6 +2837,70 @@ static std::vector<MetaReadState::InputZeroEntry>& CsInputZeros() {
 	return entries;
 }
 
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN=1|<cs hash>[,...] (default off; metaReadState.h
+// UnlessWrittenSetup / CsWriteMarks): a KYTY_CS_INPUT_ZERO / KYTY_CS_INPUT_FILL entry leaves its
+// image alone when another compute program wrote that image (guest base) earlier in the same guest
+// frame (the real producer ran). KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_BY=<cs hash>[,...]: only these
+// writers count. Live KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE=1: guard off (zeros / fills as
+// before), writes still noted, so one run shows both pictures. Log: "[ryfog] input-zero|input-fill
+// CS .. yields to CS .." / ".. acts again" at each change (first 64 per entry), every 4096th yield.
+static const MetaReadState::UnlessWrittenSetup& CsFillUnlessWritten() {
+	static const auto setup =
+	    MetaReadState::ParseUnlessWritten(std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN"),
+	                                      std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_BY"));
+	return setup;
+}
+static Live::Switch g_fill_unless_pause("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE",
+                                        Live::ParseDefaultOff);
+static MetaReadState::CsWriteMarks& CsFrameWrites() {
+	static MetaReadState::CsWriteMarks marks; // GPU thread only
+	return marks;
+}
+
+// Every image the dispatch writes, as a write of this frame (only with the guard on).
+static void CsNoteImageWrites(const ShaderComputeInputInfo& input, uint64_t frame) {
+	const auto& setup = CsFillUnlessWritten();
+	if (!setup.Enabled() || input.stage.program == nullptr || input.stage.resources == nullptr) {
+		return;
+	}
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
+		if (!program.info.images[i].written) continue;
+		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+		MetaReadState::NoteCsWrite(setup, CsFrameWrites(), frame, program.shader_hash, r.Base40());
+	}
+}
+
+// True when the zero / fill entry leaves this dispatch's image alone; logs the changes.
+template <typename Entry>
+static bool CsFillYield(Entry& entry, const char* what, uint64_t address, uint64_t frame) {
+	const auto& setup = CsFillUnlessWritten();
+	if (!setup.Enabled()) {
+		return false;
+	}
+	const uint64_t writer = MetaReadState::FillYieldsTo(setup, CsFrameWrites(),
+	                                                    g_fill_unless_pause.On(), entry.hash,
+	                                                    address, frame);
+	const bool yield = writer != 0;
+	if (yield != entry.yielding && entry.flips++ < 64u) {
+		Log::WriteToConsoleAndLog(
+		    yield ? fmt::format("[ryfog] {} CS {:016x} t{} 0x{:x} yields to CS {:016x} frame {} "
+		                        "(yields so far {})\n",
+		                        what, entry.hash, entry.slot, address, writer, frame, entry.yields)
+		          : fmt::format("[ryfog] {} CS {:016x} t{} 0x{:x} acts again frame {}{} (yields so "
+		                        "far {})\n",
+		                        what, entry.hash, entry.slot, address, frame,
+		                        g_fill_unless_pause.On() ? " (paused)" : "", entry.yields));
+	}
+	entry.yielding = yield;
+	if (yield && entry.yields++ % 4096u == 4095u) {
+		Log::WriteToConsoleAndLog(fmt::format("[ryfog] {} CS {:016x} t{} yields {} frame {}\n",
+		                                      what, entry.hash, entry.slot, entry.yields, frame));
+	}
+	return yield;
+}
+
 void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, CommandBuffer& command) {
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
@@ -2850,6 +2914,10 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 		const auto descriptor =
 		    DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
 		if (descriptor.IsNull()) {
+			continue;
+		}
+		// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: the real producer wrote it this frame
+		if (CsFillYield(entry, "input-zero", descriptor.Base40(), m_context.GetGpu().GetFrameNum())) {
 			continue;
 		}
 		const auto binding =
@@ -2981,6 +3049,10 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 		const auto descriptor =
 		    DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
 		if (descriptor.IsNull()) {
+			continue;
+		}
+		// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: the real producer wrote it this frame
+		if (CsFillYield(entry, "input-fill", descriptor.Base40(), frame)) {
 			continue;
 		}
 		const auto binding =
@@ -4124,6 +4196,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL
 	}
+	if (CsFillUnlessWritten().Enabled()) [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
+		CsNoteImageWrites(input_info, m_context.GetGpu().GetFrameNum());
+	}
 	if (step == nullptr && TryFillMappedParts(m_context, input_info, thread_group_x, thread_group_y,
 	                                          thread_group_z, mode)) {
 		ResetBindings();
@@ -5132,6 +5207,9 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL (indirect too)
+	}
+	if (CsFillUnlessWritten().Enabled()) [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
+		CsNoteImageWrites(input_info, m_context.GetGpu().GetFrameNum());
 	}
 	const bool rt_kernel    = input_info.stage.program->info.uses_bvh;
 	const bool rt_load_hold = RtLoadHold(rt_kernel);

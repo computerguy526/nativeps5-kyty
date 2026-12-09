@@ -674,6 +674,126 @@ void SkipFillChecks() {
 	}
 }
 
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: parser, and the guard over synthetic dispatch
+// sequences (made-up hashes and addresses): written by another program this frame -> the entry
+// yields; written last frame only -> it acts; switch off / paused -> it always acts; the reader's
+// own write does not count; ping-pong images; the BY writer filter.
+void UnlessWrittenChecks() {
+	using MetaReadState::CsWriteMarks;
+	using MetaReadState::FillYieldsTo;
+	using MetaReadState::NoteCsWrite;
+	using MetaReadState::ParseUnlessWritten;
+	constexpr uint64_t kReader = 0x00000000000e2e01ull; // the pass with the stand-in fill
+	constexpr uint64_t kInject = 0x0000000000f13a01ull; // the real producer
+	constexpr uint64_t kOther  = 0x00000000000c1e01ull; // an unrelated writer
+	constexpr uint64_t kVol    = 0x40000000ull;
+	constexpr uint64_t kVolB   = 0x40100000ull;
+
+	// parser
+	CHECK(!ParseUnlessWritten(nullptr, nullptr).Enabled());
+	CHECK(!ParseUnlessWritten("", "").Enabled());
+	CHECK(!ParseUnlessWritten("0", nullptr).Enabled());
+	{
+		const auto all = ParseUnlessWritten("1", nullptr);
+		CHECK(all.Enabled() && all.all && all.Guards(kReader) && all.Guards(kHashA) && all.Counts(kOther));
+	}
+	{
+		const auto some = ParseUnlessWritten(" e2e01 , zz, b2 ", "f13a01");
+		CHECK(some.Enabled() && !some.all && some.readers.size() == 2 && some.Guards(kReader) &&
+		      some.Guards(kHashB) && !some.Guards(kInject));
+		CHECK(some.writers.size() == 1 && some.Counts(kInject) && !some.Counts(kOther));
+	}
+	CHECK(!ParseUnlessWritten("zz", nullptr).Enabled()); // only bad items: off
+
+	const auto on  = ParseUnlessWritten("1", nullptr);
+	const auto off = ParseUnlessWritten(nullptr, nullptr);
+
+	// written this frame by the producer -> yields to it
+	{
+		CsWriteMarks m;
+		NoteCsWrite(on, m, 5, kInject, kVol);
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 5) == kInject);
+		CHECK(FillYieldsTo(on, m, true, kReader, kVol, 5) == 0);  // paused: acts as before
+		CHECK(FillYieldsTo(off, m, false, kReader, kVol, 5) == 0); // switch off: acts
+		CHECK(FillYieldsTo(on, m, false, kReader, kVolB, 5) == 0); // another image: acts
+		// next frame without the producer: acts (the marks are of the last frame)
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 6) == 0);
+		NoteCsWrite(on, m, 6, kOther, kVolB); // a write in frame 6 drops frame 5's marks
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 6) == 0 && m.marks.size() == 1);
+	}
+	// switch off: nothing is noted
+	{
+		CsWriteMarks m;
+		NoteCsWrite(off, m, 5, kInject, kVol);
+		CHECK(m.marks.empty());
+	}
+	// the reader's own write does not count; its write plus another writer's does
+	{
+		CsWriteMarks m;
+		NoteCsWrite(on, m, 7, kReader, kVol);
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 7) == 0);
+		NoteCsWrite(on, m, 7, kReader, kVol); // same writer again: no second writer
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 7) == 0);
+		NoteCsWrite(on, m, 7, kInject, kVol);
+		CHECK(FillYieldsTo(on, m, false, kReader, kVol, 7) == kInject);
+		// and for a different reader the first writer is the other program
+		CHECK(FillYieldsTo(on, m, false, kHashB, kVol, 7) == kReader);
+	}
+	// ping-pong: the producer writes A in even frames and B in odd frames; the reader reads the
+	// image written this frame -> yields every frame; reading last frame's image -> acts
+	{
+		CsWriteMarks m;
+		int          yields = 0, acts = 0;
+		for (uint64_t f = 10; f < 20; f++) {
+			const uint64_t cur  = (f % 2) ? kVolB : kVol;
+			const uint64_t prev = (f % 2) ? kVol : kVolB;
+			NoteCsWrite(on, m, f, kInject, cur);
+			(FillYieldsTo(on, m, false, kReader, cur, f) != 0 ? yields : acts)++;
+			(FillYieldsTo(on, m, false, kReader, prev, f) != 0 ? yields : acts)++;
+		}
+		CHECK(yields == 10 && acts == 10);
+	}
+	// a level without the producer (some frames only): the fill acts exactly in those frames
+	{
+		CsWriteMarks m;
+		int          filled = 0;
+		for (uint64_t f = 100; f < 110; f++) {
+			NoteCsWrite(on, m, f, kOther, kVolB); // other traffic every frame
+			if (f < 105) NoteCsWrite(on, m, f, kInject, kVol);
+			if (FillYieldsTo(on, m, false, kReader, kVol, f) == 0) filled++;
+		}
+		CHECK(filled == 5);
+	}
+	// BY filter: only the listed writer counts
+	{
+		const auto by = ParseUnlessWritten("1", "f13a01");
+		CsWriteMarks m;
+		NoteCsWrite(by, m, 3, kOther, kVol);
+		CHECK(FillYieldsTo(by, m, false, kReader, kVol, 3) == 0);
+		NoteCsWrite(by, m, 3, kInject, kVol);
+		CHECK(FillYieldsTo(by, m, false, kReader, kVol, 3) == kInject);
+	}
+	// readers not listed are not guarded
+	{
+		const auto some = ParseUnlessWritten("b2", nullptr);
+		CsWriteMarks m;
+		NoteCsWrite(some, m, 4, kInject, kVol);
+		CHECK(FillYieldsTo(some, m, false, kReader, kVol, 4) == 0);
+		CHECK(FillYieldsTo(some, m, false, kHashB, kVol, 4) == kInject);
+	}
+	// address 0 / writer 0 are never noted; the table is bounded
+	{
+		CsWriteMarks m;
+		NoteCsWrite(on, m, 1, kInject, 0);
+		NoteCsWrite(on, m, 1, 0, kVol);
+		CHECK(m.marks.empty() && FillYieldsTo(on, m, false, kReader, 0, 1) == 0);
+		for (uint64_t i = 0; i < CsWriteMarks::kMaxMarks + 10; i++) {
+			NoteCsWrite(on, m, 1, kInject, 0x50000000ull + i * 0x100ull);
+		}
+		CHECK(m.marks.size() == CsWriteMarks::kMaxMarks);
+	}
+}
+
 } // namespace
 
 // nps5 rayreview: ReportList / FormatListReport (the start-up line of KYTY_CS_INPUT_ZERO / _FILL / KYTY_CS_SKIP_FILL).
@@ -771,6 +891,7 @@ int main() {
 	InputFillRangeChecks();
 	SkipFillChecks();
 	ListReportChecks();
+	UnlessWrittenChecks();
 	std::printf("cs_prefill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
