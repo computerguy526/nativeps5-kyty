@@ -7,10 +7,12 @@
 #include "common/lruCache.h"
 #include "common/profiler.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/cache/stencilWritePartial.h"
 #include "graphics/host_gpu/coherenceLog.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/dccAliasExact.h"
 #include "graphics/host_gpu/renderer/cache/imageCacheGcPolicy.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -132,6 +134,12 @@ public:
 		uint32_t                               guest_key_count = 0;
 		std::array<uint64_t, MaxGuestKeys>     guest_key_addresses {};
 		std::array<uint8_t, MaxGuestKeys>      guest_key_codes {};
+		// nps5 ryS3b (KYTY_DCC_ALIAS_EXACT, cache/dccAliasExact.h): a retained native inspection of
+		// `alias_range` was reused (a provable no-op). The same decision holds while the switch is
+		// on, the range stays watched and unwritten (BufferCache::MetadataUnwritten) and no image
+		// owns any of its bytes (MetadataOwnersHold, under the texture-cache lock).
+		bool       alias_cert = false;
+		GuestRange alias_range {};
 	};
 	// KYTY_DRAW_SEQUENCE_FAST: what a FindImage of a description returned, and why the same
 	// lookup would return it again with nothing to do but its access bookkeeping (see
@@ -171,11 +179,43 @@ public:
 	// width/height 0: any extent; otherwise an image of that extent is preferred.
 	bool DebugDumpImage(uint64_t address, uint32_t width, uint32_t height,
 	                    const std::string& prefix);
-	// KYTY_NAN_SCAN (renderCompute.cpp, diagnostics): downloads a band of rows of the cached image
-	// at `address` (layer 0, mip 0) after the current recording and counts NaN/Inf texels of float
-	// formats when the submission completed; the line names `label` (op order, shader, image).
-	// False when the image is not cached or its format cannot hold NaN.
+	// KYTY_NAN_SCAN (renderCompute.cpp, diagnostics): downloads rows of the cached image(s) at
+	// `address` (mip 0; v2: rows over the whole height, slices / layers, every alias with the wanted
+	// extent; cache/nanScan.h) after the current recording and counts NaN / Inf / huge texels of
+	// float formats when the submission completed; the line names `label` (op order, shader,
+	// image). False when no such image is cached or its format cannot hold NaN.
 	bool DebugNanScan(uint64_t address, uint32_t width, uint32_t height, const std::string& label);
+	// KYTY_DRAW_DUMP (renderDraw.cpp, nps5 rynan diagnostic): every cached non-depth image at
+	// `address` (the wanted extent first, else any) written whole at mip 0 -- every slice of a
+	// volume, up to 64 layers of an array, block-compressed formats as blocks -- to
+	// <prefix>_<address>_i<id>_<w>x<h>x<d>_vk<format>_b<block bytes>_t<tile>.raw once the tick
+	// completed, plus its guest bytes (info.data, at most 64 MiB) as the same name with .guest;
+	// one "DrawDump image" line per image. False when nothing was dumped.
+	bool DebugDumpImageFull(uint64_t address, uint32_t width, uint32_t height,
+	                        const std::string& prefix);
+	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp, diagnostic): one colour target of a
+	// verified draw, the view range its attachment uses, and where its texels go in a copy buffer.
+	struct KillExitTarget {
+		ImageId  id;
+		uint32_t base_level  = 0;
+		uint32_t level_count = 1;
+		uint32_t base_layer  = 0;
+		uint32_t layer_count = 1;
+		uint32_t width       = 0; // the render area
+		uint32_t height      = 0;
+		uint32_t bytes       = 0; // per texel (filled by KillExitPrepare)
+		uint32_t vk_format   = 0; // the backing format (filled by KillExitPrepare)
+		uint64_t offset      = 0; // in the copy buffer (filled by KillExitPrepare)
+		uint64_t size        = 0;
+	};
+	// Fills bytes, format, offset and size of each target; the copy buffer size, or 0 when a target
+	// cannot be copied as is (MSAA, layered, trimmed, depth, block-compressed, unknown image).
+	[[nodiscard]] uint64_t KillExitPrepare(std::span<KillExitTarget> targets);
+	// Records the copy of every target into `buffer` (to_buffer) or from it into the target (the
+	// texels written back), each target transited back to its attachment layout and access after.
+	// Outside rendering (the copies end it); GPU thread, at an emission safe point.
+	void KillExitCopy(std::span<const KillExitTarget> targets, vk::Buffer buffer, uint64_t size,
+	                  bool to_buffer, vk::CommandBuffer identity);
 	// One image of DebugDumpImage (m_lock held).
 	bool DebugDumpOne(ImageId id, uint64_t address, const std::string& prefix);
 	// KYTY_PASS_DUMP (renderCompute.cpp, diagnostic): samples every `step`-th row and column of the
@@ -343,6 +383,15 @@ public:
 	// them like any GPU-written buffer bytes. GPU thread; records GPU work. Returns the bytes
 	// moved.
 	uint64_t MaterializeForRead(uint64_t address, uint64_t size);
+	// KYTY_MOVIE_LEAN settle (cache/supersededImages.h): every GPU-modified colour image that CPU
+	// writes superseded (definitely CPU-dirty, no kept ranges) loses its GPU ownership, so the
+	// clean-for-a-backing-read predicate stops refusing the guest bytes it no longer owns. GPU
+	// thread. Returns the images released and their bytes.
+	struct SupersededRelease {
+		uint64_t images = 0;
+		uint64_t bytes  = 0;
+	};
+	SupersededRelease ReleaseSupersededGpuOwnership();
 	// Diagnostics (KYTY_INDIRECT_ARGS_DIAG / KYTY_READINESS_DIAG): the GPU-modified images over the
 	// range, "image 0x<addr>+0x<size> <format> <w>x<h> ..." joined by "; " (empty when none).
 	[[nodiscard]] std::string DescribeGpuModifiedImages(uint64_t address, uint64_t size);
@@ -385,6 +434,11 @@ public:
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	// KYTY_CMASK_MSAA: a colour target's CMASK starts at this address (MaterializeCmaskClear).
 	[[nodiscard]] bool IsColorMeta(uint64_t address);
+	// nps5 rylight (KYTY_CS_PREFILL): what metadata starts at `address`: a depth target's HTILE
+	// (m_surface_metas; *size = the largest HTILE size a target bound with it, 0 when not known),
+	// a colour target's CMASK (the KYTY_CMASK_MSAA registry, IsColorMeta), or none.
+	enum class MetaKind : uint8_t { None, HTile, CMask };
+	[[nodiscard]] MetaKind MetaKindAt(uint64_t address, uint64_t* size);
 	// KYTY_META_CLEAR_MEMO=1 (default off; BryanKAdams/KytyPS5 c36bbff): the last answer is kept for
 	// its address while m_surface_meta_generation holds, without m_lock. Called by the GPU (CP)
 	// thread only (the depth-target resolution of draws).
@@ -415,6 +469,11 @@ public:
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// KYTY_UNMAP_DRAIN_SKIP=2 (unmapDrainDecision.h): the newest queued or running async staging
+	// copy (StagingCopier) that reads guest bytes of [address, address + size), 0 when none does
+	// (or KYTY_TEXTURE_ASYNC_STAGING=0), and the host wait until it has copied them.
+	[[nodiscard]] uint64_t StagingCopyPendingOverlap(uint64_t address, uint64_t size);
+	void                   WaitStagingCopy(uint64_t value);
 	void ProcessDownloadImages();
 	// With storage readback (Config::ReadbackStorageImagesEnabled, upstream 9678c59b7), a GL2
 	// writeback makes GPU-written images visible to the CPU; returns whether a download was
@@ -701,6 +760,10 @@ private:
 	// KYTY_IMAGE_PARTIAL_GPU_WRITE (see UploadGpuWrittenRanges).
 	[[nodiscard]] bool                     GpuWriteTrackEligible(const Image& image) const;
 	[[nodiscard]] bool                     GpuWritePartialCandidate(const Image& image);
+	// KYTY_STENCIL_WRITE_PARTIAL (cache/stencilWritePartial.h): the facts of a stencil plane record `id`, and whether its
+	// refresh may rebuild only the GPU-written ranges.
+	[[nodiscard]] StencilWritePartial::Facts StencilPartialFacts(ImageId id, const Image& image) const;
+	[[nodiscard]] bool                     StencilPartialCandidate(ImageId id, const Image& image) const;
 	void                                   MaterializeForRebuild(ImageId id, RefreshIntent intent);
 	[[nodiscard]] PartialUploadResult      UploadGpuWrittenRanges(ImageId id, RefreshIntent intent);
 	[[nodiscard]] std::optional<ImageInfo> GpuWriteDepthInfo(const Image& image) const;
@@ -740,8 +803,10 @@ private:
 	// Caller holds m_lock; it also serializes the per-image query epoch.
 	// KYTY_DCC_GPU_ALIASED: whether images over a target's metadata keep its inspection on the CPU
 	// (m_lock held).
-	// *aliased: images lie over the metadata and were accepted (KYTY_DCC_GPU_WIDE / _ALIASED=2).
-	[[nodiscard]] bool MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased = nullptr);
+	// *aliased: images lie over the metadata and were accepted (KYTY_DCC_GPU_WIDE / _ALIASED=2,
+	// or KYTY_DCC_ALIAS_EXACT). *exact: accepted through KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h).
+	[[nodiscard]] bool MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased = nullptr,
+	                                       bool* exact = nullptr);
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
 	                                               bool page_overlap) const;
 	// Caller holds m_lock. Equal backing ranges must begin in the same indexed page.
@@ -802,11 +867,19 @@ private:
 	[[nodiscard]] bool MetadataPagesHold(const MetadataNoop& noop) const;
 	// Without m_lock: the recorded fills and GPU-dirty states are still as recorded.
 	[[nodiscard]] bool MetadataStateHolds(const MetadataNoop& noop);
+	// nps5 ryS3b: an alias certificate's ownership part (m_lock held); true without one.
+	[[nodiscard]] bool MetadataOwnersHold(const MetadataNoop& noop) const;
 	// KYTY_CP_COMMIT=dccguest: the guest-key certificate of `noop` still holds.
 	[[nodiscard]] bool GuestKeysHold(const MetadataNoop& noop);
 	// m_surface_metas.erase(address) (caller holds m_lock); KYTY_CP_COMMIT=metaerase skips it
 	// when it would erase nothing (m_meta_erases).
 	void EraseSurfaceMeta(uint64_t address);
+	// nps5 rylight KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED (textureCache.cpp; caller
+	// holds m_lock, from CommitGpuWrite).
+	void                  SupersedeAliasBufferBytes(const Image& image);
+	void                  DropCoveredMetas(const Image& image);
+	std::atomic<uint64_t> m_alias_superseded {0};
+	std::atomic<uint64_t> m_meta_dropped {0};
 	// SyncAliasFromOwner returns before looking for an owner (caller holds m_lock).
 	[[nodiscard]] static bool SyncAliasReturnsAtOnce(const Image& image);
 	// Whether SyncAliasFromOwner, for `image`, would take `other` (another image of its region) as
@@ -914,6 +987,13 @@ private:
 	// The depth image's stencil plane record covering exactly range, or none (upstream 84419aef7).
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
+	// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): FindImage found the stencil association
+	// record `id` for a colour-target binding. Dissolves the association and copies the plane's
+	// current contents into the image's colour backing (when the switch is on and the shapes allow).
+	// Returns the plan taken. Caller holds m_lock.
+	uint8_t StencilRecordToTarget(ImageId id);
+	// A device-local transfer buffer of at least `bytes` (m_stencil_alias_staging, grown as needed).
+	[[nodiscard]] Buffer& StencilStaging(uint64_t bytes);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
@@ -1350,9 +1430,26 @@ private:
 	// Caller holds m_lock, after the slices' RecordSlice copied their decisions to `decisions`
 	// (16 bytes per slice, download ring): compares them with the fallback's (`expected`) at
 	// completion.
+	// `exact`: the inspection was accepted through KYTY_DCC_ALIAS_EXACT=verify (counted there too).
 	void RecordDccWideVerify(const uint8_t* decisions, uint64_t download_offset,
-	                         std::vector<uint8_t> expected, GuestRange range, uint32_t type);
+	                         std::vector<uint8_t> expected, GuestRange range, uint32_t type,
+	                         bool exact = false);
 	void ReportDccWide();
+	// nps5 ryS3: KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h). Interval counters (GPU thread), run
+	// verify totals (completion thread), the 10 s report and the refusal log.
+	DccAliasExact::Counters m_dcc_alias_exact;
+	struct DccAliasExactVerify {
+		std::atomic<uint64_t> checks {0};
+		std::atomic<uint64_t> mismatches {0};
+	};
+	DccAliasExactVerify m_dcc_alias_exact_verify;
+	int64_t             m_dcc_alias_exact_report_ns = 0;
+	// The last TryMaterializeGpuMetadataClear reused a retained inspection the exact rule accepted
+	// (GPU thread; MaterializeDccClear turns it into a repeat-lookup certificate).
+	bool                m_dcc_alias_exact_reused = false;
+	uint64_t            m_dcc_alias_exact_flips     = 0; // guest flips at the last report
+	void                DccAliasExactNoteReadback(uint64_t ns);
+	void                DccAliasExactReport();
 	struct GpuWriteSkipTotals {
 		std::atomic<uint64_t> skips {0};
 		std::atomic<uint64_t> verify_checks {0};

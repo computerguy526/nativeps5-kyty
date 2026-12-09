@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/flightRec.h"
+#include "common/limiter.h"
 #include "common/guestAddress.h" // nps5: guest addresses are dereferenced at guest + bias
 #include "common/hangTrace.h"
 #include "common/hangWatchdog.h"
@@ -41,6 +42,7 @@
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/certSettle.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
@@ -49,6 +51,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
 #include "graphics/host_gpu/renderer/eopTimestamps.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
@@ -205,6 +208,7 @@ void ReadGuestForCp(uint64_t vaddr, uint64_t size, void* dst) {
 	    LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size)) {
 		return;
 	}
+	const WatchRange::CpReadSiteScope site_scope("cpread.raw"); // KYTY_CP_FAULT_WRITERS
 	std::memcpy(dst, LibKernel::Memory::GuestReadPtr(vaddr, size), size);
 }
 
@@ -1322,12 +1326,20 @@ static CpLeadWait WaitCpLeadTick(CommandScheduler& scheduler, uint64_t tick, uin
 		return CpLeadWait::NotDispatched;
 	}
 	const CpGaps::Scope   gap(CpGaps::Cat::GpuWaitOther);
+	const Common::Limiter::Scope lead_bound(Common::Limiter::Bucket::WaitLead); // not SYNC: GPU evidence
 	const auto            semaphore = master.Handle();
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &semaphore;
 	wait_info.pValues        = &tick;
+	const auto lead_t0       = std::chrono::steady_clock::now();
 	const auto result        = scheduler.Graphics().device.waitSemaphores(&wait_info, timeout_ns);
+	// nps5 lazyset P0: the bound's wait in the GpuWaitSites ledger ("lead"; never a full drain here).
+	CpGaps::NoteWaitSite(GpuWaitSites::Site::Lead,
+	                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                               std::chrono::steady_clock::now() - lead_t0)
+	                                               .count()),
+	                     tick + 1 >= scheduler.CurrentTick());
 	if (result == vk::Result::eTimeout) {
 		return CpLeadWait::Timeout;
 	}
@@ -1793,11 +1805,13 @@ void CommandProcessor::MaybeYieldSlice() {
 
 void CommandProcessor::BufferFlushAndWait() {
 	KYTY_PROFILER_DETAIL_FUNCTION();
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
 	GetScheduler().FlushAndWait();
 }
 
 void CommandProcessor::BufferWait() {
 	BufferInit();
+	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
 	GetScheduler().Finish();
 }
 
@@ -2378,7 +2392,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (HangTrace::Enabled()) {
 		submission.enqueue_ns = HangTrace::NowNs();
 	}
-	if (PaceLog::Enabled()) {
+	if (PaceLog::Enabled() || Common::Limiter::Enabled()) {
 		submission.pace_enqueue_ns = PaceLog::NowNs();
 	}
 	Common::LockGuard lock(m_queue_mutex);
@@ -2437,6 +2451,7 @@ void GuestGpu::ThreadRun(void* data) {
 	Common::PlaceCurrentThread(Common::ThreadRole::Cp);
 	// KYTY_CP_GAP_STATS (drawPrep/cpGaps.h): this thread's time by cause.
 	CpGaps::AttachThread();
+	Common::Limiter::AttachCpThread(); // KYTY_LIMITER (common/limiter.h)
 	g_gpu_thread = true;
 	g_gpu_state  = gpu;
 	// KYTY_LIVE_FILE (common/liveSwitch.h): live switches, applied at this thread's flips.
@@ -2750,6 +2765,7 @@ bool GuestGpu::Process(Submission& submission) {
 		ImgSide::OnFrame();
 		NoteCubeFrame();
 		CpGaps::NoteFrame();
+		Common::Limiter::NoteFrame();
 		Common::PrepPhases::NoteFrame();
 	}
 	if (first_slice && RepeatTrace::Enabled()) {
@@ -2765,6 +2781,7 @@ bool GuestGpu::Process(Submission& submission) {
 	if (first_slice) {
 		submission.started = true;
 		if (submission.type == SubmissionType::Graphics) {
+			Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 			PaceLog::NoteCpSubmission(submission.pace_enqueue_ns, submission.reset_processor);
 		}
 		cp.SetSubmitId(++m_submit_id);
@@ -2893,8 +2910,11 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
 			ImgSide::OnFrame();
 			NoteCubeFrame();
 			CpGaps::NoteFrame();
+			Common::Limiter::NoteFrame();
 			Common::PrepPhases::NoteFrame();
 		}
+		// After the frame boundary: the age belongs to the frame this submission starts.
+		Common::Limiter::NoteQueueAge(submission.pace_enqueue_ns);
 	}
 	cp.BufferInit();
 	// KYTY_PM4_BARRIERS=guest (render.h): as in Process.
@@ -3609,6 +3629,9 @@ static void AttachDrawRegisters(Op& op, Args args, DrawPrep::Engine* engine,
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawIndexOp op;
 	op.index_addr                 = reinterpret_cast<uint64_t>(args.index_addr);
 	op.index_count                = args.index_count;
@@ -3985,6 +4008,9 @@ static CpSeq::DrawIndexOp CpuIndirectIndexDraw(uint64_t index_addr, uint32_t ind
 void CommandProcessor::DrawIndirect(uint32_t                               data_offset,
                                     [[maybe_unused]] IndirectDrawRegisters registers,
                                     uint32_t draw_initiator, bool indexed, uint32_t records) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return; // the front's instance count stays as before the packet (IndirectDrawOp not run)
+	}
 	// KYTY_DRAW_PREP_INDIRECT (drawPrep.h): the draw's programs are prepared in a window slot.
 	auto*      engine  = m_draw_prep.get();
 	const bool prepare = m_front_mode == FrontMode::Thread && engine != nullptr &&
@@ -4275,6 +4301,9 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          [[maybe_unused]] IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed,
                                          int32_t draw_index_sgpr) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawIndirectOp op;
 	if (!IndirectDrawOp(data_offset, draw_initiator, indexed, op)) {
 		return;
@@ -4498,6 +4527,10 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		(void)Submit(bundle);
 		return;
 	}
+	if (MovieLean::Active() && LeanDropDispatch(thread_group_x, thread_group_y, thread_group_z, false))
+	    [[unlikely]] {
+		return;
+	}
 	CpSeq::DispatchDirectOp op;
 	op.x    = thread_group_x;
 	op.y    = thread_group_y;
@@ -4589,6 +4622,9 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	if (MovieLean::Active() && LeanDropDispatch(0, 0, 0, true)) [[unlikely]] {
+		return;
+	}
 	// KYTY_DRAW_PREP_DISPATCH: the program of a native indirect dispatch does not depend on its
 	// (GPU-written) arguments. One with thread dimensions reads them on the CPU and runs as a direct
 	// dispatch, unprepared.
@@ -4655,6 +4691,9 @@ void CommandProcessor::ReportLodStats(uint64_t destination, uint32_t size, uint3
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	if (MovieLean::Active() && LeanDropDraw()) [[unlikely]] {
+		return;
+	}
 	CpSeq::DrawAutoOp op;
 	op.vertex_count               = args.vertex_count;
 	op.instance_count             = args.instance_count;
@@ -4887,7 +4926,11 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 	// completion (after the transfer the worker submits behind the copies).
 	const bool copies =
 	    !proxy && !all && !selected && !ordered && StreamCopyDefer::LabelWaitsForHostCopies();
-	if (!proxy && !all && !selected && !ordered && !copies) {
+	// nps5 lazyset R3 (KYTY_BDA_LAZY_SETTLE): a lazy BDA settle with logged stores is pending; the
+	// label is written at its tick's completion, after the settle applied the stores (below).
+	const bool bda_lazy = !proxy && !all && !selected && !ordered && !copies &&
+	                      m_renderer.GetBufferCache().BdaLazyLabelMustDefer();
+	if (!proxy && !all && !selected && !ordered && !copies && !bda_lazy) {
 		return false;
 	}
 	if (copies) {
@@ -4978,6 +5021,8 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 						             : "");
 					    }
 				    }
+				    // nps5 lazyset R3: lazy BDA settles of completed ticks apply their stores first.
+				    (void)renderer->GetBufferCache().FinishBdaLazyCompleted();
 				    if (!gpu.DeferredLabelSuperseded(address, tick)) {
 					    StreamCopyDefer::NoteGpuOnlyWrite(address, size); // after its tick completed
 					    std::memcpy(Guest::Ptr<void>(address), &written, size);
@@ -5329,7 +5374,10 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					const auto* v = std::getenv("KYTY_LABEL_ORDERED_INTERRUPTS");
 					return LabelCompletionMode() && (v == nullptr || std::strcmp(v, "0") != 0);
 				}();
-				if (ordered_interrupts) {
+				// nps5 ryfence F4 (KYTY_BDA_FENCE=1): while a lazy BDA settle is pending the interrupt
+				// takes the same GPU-thread hop, after the completed settles applied their stores.
+				const bool bda_fence = m_renderer.GetBufferCache().BdaFenceHasPending();
+				if (ordered_interrupts || bda_fence) {
 					auto*     renderer = &m_renderer;
 					auto&     gpu      = m_renderer.GetGpu();
 					const int event_id = m_interrupt_event_id;
@@ -5337,6 +5385,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					GetScheduler().DeferPriorityOperation(
 					    [renderer, &gpu, event_id, ctx] {
 						    if (!gpu.TrySendCommand([renderer, event_id, ctx] {
+							        (void)renderer->GetBufferCache().FinishBdaLazyCompleted();
 							        renderer->TriggerInterrupt(event_id, ctx);
 						        })) {
 							    renderer->TriggerInterrupt(event_id, ctx);
@@ -5964,17 +6013,56 @@ static CpSeq::FlipOp FlipPayload(const CommandProcessor::FlipInfo& flip, CpSeq::
 }
 
 void CommandProcessor::Flip() {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::Plain, nullptr, 0, 0, 0));
 }
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::Label, dst_gpu_addr, value, 0, 0));
 }
 
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
+	LeanFlip();
 	(void)Submit(FlipPayload(m_flip, CpSeq::FlipVariant::LabelInterrupt, dst_gpu_addr, value,
 	                         eop_event_type, cache_action));
+}
+
+// KYTY_MOVIE_LEAN (renderer/movieLean.h). The decision is made where a draw or dispatch packet would become an op,
+// before anything else of it runs: no draw-prep slot, no op, no program, no target lookup, no rendering begun. The
+// prefetch and reference fronts parse the same packets again and make the same decision (uncounted); when the lean
+// state changes between them, the adoption check retires the speculative slots as for any other mismatch.
+void CommandProcessor::LeanFlip() {
+	if (m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference) {
+		MovieLean::OnFrontFlip();
+	}
+}
+
+bool CommandProcessor::LeanDropDraw() {
+	const bool real = m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference;
+	if (!MovieLean::DropDraw(m_ctx, m_sh_ctx, IsAsyncComputeQueue(), real)) {
+		return false;
+	}
+	if (m_fence_overlap) {
+		// KYTY_DRAW_PREP_FENCE_OVERLAP (direct front): the handler consumes the deferred fence; with no op of its
+		// own it commits the window as the fence would have.
+		m_fence_overlap = false;
+		m_draw_prep->Drain();
+	}
+	return true;
+}
+
+bool CommandProcessor::LeanDropDispatch(uint32_t x, uint32_t y, uint32_t z, bool indirect) {
+	const bool real = m_front_mode != FrontMode::Prefetch && m_front_mode != FrontMode::Reference;
+	if (!MovieLean::DropDispatch(m_sh_ctx, x, y, z, indirect, IsAsyncComputeQueue(), real)) {
+		return false;
+	}
+	if (m_fence_overlap) {
+		m_fence_overlap = false;
+		m_draw_prep->Drain();
+	}
+	return true;
 }
 
 // KYTY_LABEL_MODE=completion/split: a flip's end-of-pipe label is written at completion like any
@@ -6000,8 +6088,144 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
 	return deferred;
 }
 
+// KYTY_CERT_SETTLE (drawPrep/certSettle.h): the steady-state settle of certificate-refused reads, at a flip (GPU
+// thread, between packets): the refused pages noted since the last sweep go to BufferCache::SettleRefusedPages (drop
+// CPU-owned marks; with 2 queue stuck GPU-owned pages for an eager readback), superseded images lose their GPU
+// ownership at the slower image period. One "CertSettle 10s:" line every 10 s.
+static void CertSettleAtFlip(RenderContext& renderer) {
+	namespace CS      = CertSettle;
+	const auto& cfg   = CS::ProcessConfig();
+	auto&       state = CS::ProcessState();
+	const auto  now   = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+	const auto due = state.schedule.OnFlip(cfg, now);
+	if (due.buffers || due.images) {
+		auto& w = state.window;
+		if (due.images) {
+			const auto released = renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
+			w.image_sweeps++;
+			w.images_released += released.images;
+			w.image_bytes += released.bytes;
+		}
+		if (due.buffers) {
+			std::array<uint64_t, CS::RefusedPages::Capacity> pages {};
+			const auto count  = state.refused.Take(pages);
+			auto&      cache  = renderer.GetBufferCache();
+			// nps5 ryvx: KYTY_CERT_SETTLE_LOG / _GUARD reach the buffer cache once.
+			static bool configured = false;
+			if (!configured) {
+				configured = true;
+				if (cfg.log_lines != 0 || cfg.guard) {
+					cache.ConfigureSettlePublish(cfg.log_lines, cfg.guard);
+				}
+				if (cfg.log_lines != 0 || cfg.guard || cfg.quiet_sweeps != 1) {
+					std::printf("CertSettle: quiet %u log %u guard %d\n", cfg.quiet_sweeps, cfg.log_lines,
+					            cfg.guard ? 1 : 0);
+				}
+			}
+			const auto result = cache.SettleRefusedPages({pages.data(), count}, cfg.mode == 2, cfg.quiet_sweeps);
+			w.pages += result.pages;
+			w.dropped += result.dropped_pages;
+			w.dropped_bytes += result.dropped_bytes;
+			w.queued += result.queued;
+			w.kept_clean += result.kept_clean;
+			w.kept_pending += result.kept_pending;
+			w.kept_running += result.kept_running;
+			w.kept_written += result.kept_written;
+			w.kept_image += result.kept_image;
+			w.kept_other += result.kept_other;
+			const auto copies = cache.SettleCopies();
+			w.copies += copies >= state.copies_seen ? copies - state.copies_seen : 0;
+			state.copies_seen = copies;
+		}
+		w.sweeps++;
+		w.sweep_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                        std::chrono::steady_clock::now().time_since_epoch())
+		                                        .count()) -
+		              now;
+	}
+	if (state.window_start_ns == 0) {
+		state.window_start_ns = now;
+	} else if (now - state.window_start_ns >= 10'000'000'000ull) {
+		char line[768];
+		(void)CS::FormatLine(line, sizeof(line), cfg, state.window,
+		                     static_cast<double>(now - state.window_start_ns) / 1e9);
+		std::printf("%s\n", line);
+		std::fflush(stdout);
+		state.window          = {};
+		state.window_start_ns = now;
+	}
+}
+
 void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
+	// nps5 lazyset R4 (KYTY_BDA_LAZY_SETTLE): pending lazy settles finish at the frame boundary.
+	m_renderer.GetBufferCache().BdaLazyAtFlip();
+	// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): with settles still pending the flip's completion waits
+	// for them (Sync::ServiceBdaFenceFlips on this thread, also inside the flip-queue waits), and a
+	// flip label is deferred behind them (TryDeferLabel's lazy-settle rule).
+	const bool fence_gate = m_renderer.GetBufferCache().BdaFenceFlipGated();
+	if (BufferCache::BdaFenceFlipGateMode()) {
+		static std::once_flag service_once;
+		std::call_once(service_once, [this] {
+			m_renderer.GetVideoOut().SetFlipWaitService(
+			    [](void* renderer) { Sync::ServiceBdaFenceFlips(*static_cast<RenderContext*>(renderer)); }, &m_renderer);
+		});
+	}
+	if (CertSettle::Enabled()) [[unlikely]] {
+		CertSettleAtFlip(m_renderer);
+	}
+	// KYTY_MOVIE_LEAN lean exit settle (movieLean.h): superseded images the dropped passes left GPU-owned.
+	if (MovieLean::Configured() && MovieLean::SettleDue()) [[unlikely]] {
+		const auto released = m_renderer.GetTextureCache().ReleaseSupersededGpuOwnership();
+		uint64_t   reads    = 0;
+		// With KYTY_CERT_SETTLE on, its sweep owns the buffer settle (shared watch and queue; it notes the reads,
+		// so the lean's refused-read set stays empty and the publication below finds nothing).
+		if (const auto buffers = CertSettle::Enabled() ? 0u : MovieLean::SettleBuffersMode(); buffers != 0) {
+			// The buffer settle (cache/settleBufferBytes.h): the refused pages' marks dropped or queued for an eager
+			// readback; never the synchronous read path below.
+			struct Pages {
+				std::array<uint64_t, 64> list {};
+				size_t                   count = 0;
+			} pages;
+			MovieLean::TakeUncleanReads(
+			    [](uint64_t begin, uint64_t, void* user) {
+				    auto& p = *static_cast<Pages*>(user);
+				    if (p.count < p.list.size()) {
+					    p.list[p.count++] = begin;
+				    }
+			    },
+			    &pages);
+			auto&      cache  = m_renderer.GetBufferCache();
+			const auto result = cache.SettleRefusedPages({pages.list.data(), pages.count}, buffers == 2);
+			MovieLean::NoteSettleBuffers(result.pages, result.dropped_pages, result.dropped_bytes, result.queued,
+			                             cache.SettleCopies());
+		} else {
+			MovieLean::TakeUncleanReads(
+			    [](uint64_t begin, uint64_t size, void* user) {
+				    *static_cast<uint64_t*>(user) +=
+				        LibKernel::Memory::SynchronizeGpuBackingForRead(begin, size) ? 1u : 0u;
+			    },
+			    &reads);
+		}
+		MovieLean::NoteSettle(released.images, released.bytes, reads);
+	}
+	// KYTY_WATCH_WRITERS_DUMP=1 (diagnostic): every 5 s the tracked pages' writer summary.
+	if (Libs::Graphics::WatchRange::WritersEnabled()) [[unlikely]] {
+		static const bool dump = [] {
+			const char* v = std::getenv("KYTY_WATCH_WRITERS_DUMP");
+			return v != nullptr && std::strcmp(v, "1") == 0;
+		}();
+		static std::atomic<uint64_t> last_ns {0};
+		const auto                   now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+		auto prev = last_ns.load(std::memory_order_relaxed);
+		if (dump && now - prev >= 5'000'000'000ull && last_ns.compare_exchange_strong(prev, now)) {
+			Log::WriteToConsoleAndLog(Libs::Graphics::WatchRange::DumpWriterSummary(64));
+		}
+	}
 	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
 	const FlipInfo flip {.handle    = op.handle,
 	                     .index     = op.index,
@@ -6021,6 +6245,9 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 			auto& command = CurrentBuffer();
 			auto  request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 			                                          flip.flip_mode, flip.flip_arg);
+			if (fence_gate) {
+				m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+			}
 			Sync::WriteAtEndOfPipeOnlyFlip(m_submit_id, command, flip.handle, flip.index,
 			                               flip.flip_mode, flip.flip_arg, request);
 			GetScheduler().Flush();
@@ -6044,13 +6271,17 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 				     reinterpret_cast<uint64_t>(dst_gpu_addr), value);
 			}
 
-			if (!DeferFlipLabel(dst_gpu_addr, value, false)) {
+			if (!DeferFlipLabel(dst_gpu_addr, value, false) &&
+			    !(fence_gate && TryDeferLabel(dst_gpu_addr, value, sizeof(value), false, 0))) {
 				StreamCopyDefer::NoteGuestWrite(op.dst, sizeof(value));
 				std::memcpy(Guest::Host(dst_gpu_addr), &value, sizeof(value));
 				NoteCpWrite(op.dst, sizeof(value));
 			}
 			auto request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 			                                         flip.flip_mode, flip.flip_arg);
+			if (fence_gate) {
+				m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+			}
 			Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command,
 			                                 static_cast<uint32_t*>(dst_gpu_addr), value,
 			                                 flip.handle, flip.index, flip.flip_mode,
@@ -6083,10 +6314,14 @@ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
 			if (eop_event_type != 0x00000004 || cache_action != 0x00000038) {
 				EXIT("unknown event type\n");
 			}
-			if (DeferFlipLabel(dst_gpu_addr, value, true)) {
+			if (DeferFlipLabel(dst_gpu_addr, value, true) ||
+			    (fence_gate && TryDeferLabel(dst_gpu_addr, value, sizeof(value), true, 0))) {
 				// The deferred label raises the flip's interrupt after its write.
 				auto request = Sync::PrepareVideoOutFlip(command, flip.handle, flip.index,
 				                                         flip.flip_mode, flip.flip_arg);
+				if (fence_gate) {
+					m_renderer.GetBufferCache().BdaFenceGateFlip(request);
+				}
 				Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command,
 				                                 static_cast<uint32_t*>(dst_gpu_addr), value,
 				                                 flip.handle, flip.index, flip.flip_mode,
@@ -6130,8 +6365,12 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	StreamCopyDefer::NoteFrameBoundary(); // KYTY_UPLOAD_DMA_WRITE_DRAIN=frame
 
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): a CPU flip behind pending settles is gated as well.
+	if (m_renderer.GetBufferCache().BdaFenceFlipGated()) {
+		m_renderer.GetBufferCache().BdaFenceGateFlip(request_id);
+	}
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [this, request_id] { Sync::CompleteFlipFromRunner(m_renderer, request_id); });
 	GetScheduler().Flush();
 	CpFlipHooks();
 	CpDecide::Report();
@@ -6322,6 +6561,29 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
 	}
 }
 
+// KYTY_MOVIE_LEAN: the class an executed op is counted in while lean (the 10 s line's "while lean" part).
+static MovieLean::ResolverOp LeanOpClass(CpSeq::OpKind kind) {
+	using CpSeq::OpKind;
+	using MovieLean::ResolverOp;
+	switch (kind) {
+		case OpKind::DrawIndex:
+		case OpKind::DrawAuto:
+		case OpKind::DrawIndirect:
+		case OpKind::DrawIndirectMulti: return ResolverOp::Draw;
+		case OpKind::DispatchDirect:
+		case OpKind::DispatchIndirect: return ResolverOp::Dispatch;
+		case OpKind::EndOfPipe: return ResolverOp::EndOfPipe;
+		case OpKind::ReleaseMem: return ResolverOp::ReleaseMem;
+		case OpKind::EventWrite: return ResolverOp::EventWrite;
+		case OpKind::WriteData: return ResolverOp::WriteData;
+		case OpKind::DmaData: return ResolverOp::Dma;
+		case OpKind::WaitRegMem:
+		case OpKind::WaitFlipDone: return ResolverOp::Wait;
+		case OpKind::Flip: return ResolverOp::Flip;
+		default: return ResolverOp::Other;
+	}
+}
+
 CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payload,
                                           const void* data) {
 	using CpSeq::OpKind;
@@ -6374,6 +6636,10 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 		m_renderer.GetBufferCache().NewStreamEpoch();
 	}
 	CommitStats::StepMark(CommitStats::Step::GapOpHead);
+	const bool lean = MovieLean::Active();
+	if (lean) [[unlikely]] {
+		MovieLean::NoteResolverOp(LeanOpClass(kind));
+	}
 	switch (kind) {
 		case OpKind::DrawIndex: ExecDrawIndex(*static_cast<const CpSeq::DrawIndexOp*>(payload)); break;
 		case OpKind::DrawAuto: ExecDrawAuto(*static_cast<const CpSeq::DrawAutoOp*>(payload)); break;
@@ -6410,8 +6676,13 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 		case OpKind::LodStats: ExecLodStats(*static_cast<const CpSeq::LodStatsOp*>(payload)); break;
 		case OpKind::Pssr: ExecPssr(*static_cast<const CpSeq::PssrOp*>(payload)); break;
 		case OpKind::Flip: ExecFlip(*static_cast<const CpSeq::FlipOp*>(payload)); break;
-		case OpKind::WaitRegMem:
-			return ExecWaitRegMem(*static_cast<const CpSeq::WaitRegMemOp*>(payload));
+		case OpKind::WaitRegMem: {
+			const auto result = ExecWaitRegMem(*static_cast<const CpSeq::WaitRegMemOp*>(payload));
+			if (lean && result.suspended) [[unlikely]] {
+				MovieLean::NoteResolverOp(MovieLean::ResolverOp::WaitSuspended);
+			}
+			return result;
+		}
 		case OpKind::WaitFlipDone:
 			return ExecWaitFlipDone(*static_cast<const CpSeq::WaitFlipDoneOp*>(payload));
 		case OpKind::DumpConstRam:
@@ -7133,6 +7404,7 @@ uint32_t CommandProcessor::ReadDecision(uint32_t site, uint64_t vaddr, uint64_t 
 	const auto start = stats ? CpDecide::NowNs() : 0;
 	if (!(LibKernel::Memory::SynchronizeGpuBackingForRead(vaddr, size) &&
 	      LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size))) {
+		const WatchRange::CpReadSiteScope site_scope("decide.raw"); // KYTY_CP_FAULT_WRITERS
 		std::memcpy(dst, Guest::Ptr<const void>(vaddr), size); // nps5: guest + bias
 	}
 	if (stats) {

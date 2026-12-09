@@ -72,6 +72,12 @@ size_t FormatRing(char* buf, size_t cap, size_t max) noexcept {
 	return len;
 }
 
+static std::atomic<WatchdogNote> g_watchdog_note {nullptr};
+
+void SetWatchdogNote(WatchdogNote note) noexcept {
+	g_watchdog_note.store(note, std::memory_order_release);
+}
+
 #if !defined(_WIN32)
 // The SIGUSR2 action found at InitSlow: the host process's own handler, called after the ring dump.
 static struct sigaction  g_previous_usr2;
@@ -85,6 +91,9 @@ static void Sigusr2(int sig, siginfo_t* info, void* context) {
 	(void)!write(2, head, sizeof(head) - 1);
 	const size_t n = FormatRing(buf, sizeof(buf), 24);
 	(void)!write(2, buf, n);
+	if (const auto note = g_watchdog_note.load(std::memory_order_acquire); note != nullptr) {
+		note(2); // nps5 ryrtfault2: e.g. the KYTY_DEVLOST_RING draws/dispatches
+	}
 	if (g_previous_usr2_valid.load(std::memory_order_acquire)) {
 		if ((g_previous_usr2.sa_flags & SA_SIGINFO) != 0) {
 			if (g_previous_usr2.sa_sigaction != nullptr) {

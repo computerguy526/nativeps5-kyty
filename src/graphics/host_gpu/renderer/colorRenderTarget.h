@@ -18,6 +18,10 @@ namespace Libs::Graphics {
 // KYTY_CMASK_MSAA=1 (default off; upstream fe3857a17, PPSA13794): CMASK fast clears of
 // multisampled targets are materialized as well (all samples take the clear colour).
 [[nodiscard]] bool CmaskMsaaEnabled();
+// nps5 layerclr KYTY_CMASK_FILL_CLEAR=1 (default off, renderer only; cache/cmaskFillClear.h): a
+// colour target's CMASK fill clears the host image also where other images cover the CMASK bytes
+// (TextureCache::MaterializeCmaskClear's aliased slices, decided from the recorded fills).
+[[nodiscard]] bool CmaskFillClearEnabled();
 // KYTY_EQAA_MIXED=1 (default off; usa-ratt/KytyPS5-GT7 18979e65b): EQAA colour targets of any
 // coverage/fragment ratio get a host image at the fragment count, and their draws use mixed
 // attachment samples (or the single-sample fallback) against the depth target's count.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/limiter.h"
+
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -56,6 +58,8 @@ private:
 	uint64_t    m_hash     = 0;
 	Kind        m_kind     = Kind::Count;
 	const char* m_who      = nullptr;
+	// KYTY_LIMITER: counts on the command-processor thread only.
+	Common::Limiter::Scope m_limiter {Common::Limiter::Bucket::Compile};
 };
 
 // Builds queued and not yet started, shown by name in the periodic line. Registered for its

@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/queueSubmission.h"
 #include "graphics/host_gpu/renderer/commandStream.h"
+#include "graphics/host_gpu/renderer/copyGuard.h"
 #include "graphics/host_gpu/renderer/drawEncode.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
@@ -410,6 +411,8 @@ public:
 	// Ends the open chain (the command processor executed a packet other than a register write or
 	// a direct dispatch). Recording any command or flushing the batch ends it too.
 	void BreakDispatchOverlap() const noexcept { m_overlap_open = false; }
+	// Whether a chain is open (nps5 ryindirect: counts the hazard breaks of KYTY_INDIRECT_GPU_ARGS).
+	[[nodiscard]] bool DispatchOverlapOpen() const noexcept { return m_overlap_open; }
 	// At the next direct dispatch, after its bindings were committed and before its own barrier
 	// requests: whether the chain is still open, nothing but the previous dispatch's ShaderAccess
 	// request is pending, and neither dispatch uses emulated LDS. Always closes the chain. When it
@@ -767,6 +770,11 @@ public:
 	}
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
 	                const vk::BufferCopy* regions) const {
+		std::vector<vk::BufferCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferCopy(source, destination, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyBuffer(source, destination, count, regions);
 		} else {
@@ -775,6 +783,11 @@ public:
 	}
 	void copyBufferToImage(vk::Buffer source, vk::Image destination, vk::ImageLayout layout,
 	                       uint32_t count, const vk::BufferImageCopy* regions) const {
+		std::vector<vk::BufferImageCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferImage(true, source, destination, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyBufferToImage(source, destination, layout, count, regions);
 		} else {
@@ -783,6 +796,11 @@ public:
 	}
 	void copyImageToBuffer(vk::Image source, vk::ImageLayout layout, vk::Buffer destination,
 	                       uint32_t count, const vk::BufferImageCopy* regions) const {
+		std::vector<vk::BufferImageCopy> guarded; // KYTY_COPY_GUARD (copyGuard.h)
+		if (CopyGuard::Enabled()) [[unlikely]] {
+			regions = CopyGuard::BufferImage(false, destination, source, count, regions, guarded);
+			if (count == 0) return;
+		}
 		if (m_owner->Encoding()) {
 			m_owner->m_encoder->copyImageToBuffer(source, layout, destination, count, regions);
 		} else {
@@ -1589,6 +1607,15 @@ private:
 	// (KYTY_CMASK_MSAA), whose dispatch must still run.
 	bool UpdateComputeMetaClears(const ShaderComputeInputInfo& input, const CommandBuffer& buffer,
 	                             bool* keep_dispatch = nullptr);
+	// nps5 rylight3 KYTY_CS_INPUT_ZERO (renderCompute.cpp): zero-clears listed read-only image
+	// inputs of a listed compute program before its dispatch.
+	void RunCsInputZero(const ShaderComputeInputInfo& input, CommandBuffer& command);
+	// nps5 rylight8 KYTY_CS_INPUT_FILL (renderCompute.cpp): clears listed read-only image inputs of
+	// a listed compute program to given words before its direct or indirect dispatch (gated).
+	void RunCsInputFill(const ShaderComputeInputInfo& input, CommandBuffer& command);
+	// nps5 rycs KYTY_CS_SKIP_FILL (renderCompute.cpp): a listed program is not dispatched; its listed
+	// written images are cleared to given words instead. -> true when the dispatch is consumed.
+	[[nodiscard]] bool RunCsSkipFill(const ShaderComputeInputInfo& input, CommandBuffer& command);
 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
 	                                               CommandBuffer& command, uint32_t group_x,
 	                                               uint32_t group_y, uint32_t group_z,

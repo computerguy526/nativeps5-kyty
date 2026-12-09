@@ -1070,6 +1070,32 @@ struct CodegenOptions {
 	// failed). Off: the walk collects it in place, as before (other titles' binding layouts stay as
 	// they were).
 	bool sampler_reads_deferred = false;
+	// KYTY_SAMPLER_PHI=1 (default off): an ordinary S# whose dwords are Phis the host cannot
+	// evaluate (no single value: ResolveInvariantPhi) resolves to the one value that reaches the
+	// sample (ResourceTracking ResolveSamplerPhi). An incoming edge is dropped only when a
+	// conditional branch every path from it to the sample takes is proven to go the other way
+	// with the Phis on that edge (structurization gives a register an early "all lanes killed"
+	// exit skips Phi [0, bypass], [S#, body]; the bypass leaves no lane active, so the sample's
+	// block is never entered from it); the remaining values must be equivalent (re-loads of the
+	// same S#). A loop whose body re-loads the S# (a stale value in the register before it) drops
+	// its entry value when the first header visit provably cannot exit: in non-pixel programs a
+	// dominating EXECZ skip before the loop decides AnyLane of the entry's active lanes, and the
+	// count test keeps them (count 0 < bound, x | !x). Otherwise the program stays skipped
+	// ("computes a descriptor at runtime that has no BDA path"), as without the switch: only
+	// programs skipped for such a sampler change.
+	bool sampler_phi = false;
+	// KYTY_PS_FIELD_BITS=1 (nps5 rylight9, default off; with KYTY_PS_PER_VERTEX=unpack): a pixel
+	// shader that interpolates packed vertex data itself may take bit fields that are not 16-bit
+	// words (10:10:10:2 weights and vectors, bytes): float(bits [o, o+w) of P0/P1/P2), blended
+	// with I/J. The unpack pass handed such reads one dword put together from the two
+	// host-interpolated, rounded 16-bit halves: a field that straddles the halves (or sits above
+	// other varying bits) is then a sawtooth inside every triangle whose vertices differ (striped
+	// material blends). On: such a field is its own slot component (ShaderParameterFieldKind
+	// BitsA/B/C), exported by the vertex shader as a float and interpolated by the host, exact
+	// like the 16-bit words. Also on: a field alias exports every component that carries a field
+	// (it copied the source export's component mask, so a two-dword parameter lost components 2/3
+	// of its slots). Changes pixel and vertex programs with such reads only.
+	bool ps_field_bits = false;
 	// KYTY_PS_FLUSH / KYTY_CS_FLUSH / KYTY_VS_FLUSH=off (default exact; strxno/KytyPS5-GT7
 	// 220abc01c, 39a4bc75b): on a device without DenormFlushToZero for f32 (the RTX 3090 and 4090
 	// drivers), skip the shader-side denormal flushes in pixel, compute or geometry (vertex, local,
@@ -1107,6 +1133,15 @@ struct CodegenOptions {
 	// every float compare (cmp: selects, kills, branches, loop bounds) and of the data of every
 	// buffer/image/address store (stores: resources a later pass or frame reads back).
 	uint8_t gpu_accuracy_extra = 0; // bit 0 cmp, bit 1 stores
+	// KYTY_BDA_FENCE=verify|1 (default 0; nps5 rysettle design E): a program that writes through BDA
+	// (bda_writes) and whose store V# selection the static slice (ir/passes/BdaWriteSlice.h) proves
+	// host-checkable logs a witness of the words the selection read and the V#s its stores go through
+	// into the fault buffer (BufferCache::BDA_FENCE_WITNESS_WORD); the renderer turns the witness into
+	// a certificate and a fence for the next dispatch of the program (renderer/cache/bdaFence.h).
+	// verify and 1 emit the same code (one fingerprint tag); they differ only in the renderer.
+	// 1 = verify, 2 = on. KYTY_BDA_FENCE_DIAG=1|2 (diagnostic only, not in the fingerprint) logs the
+	// slice of every BDA-writing program (2: every witnessed load).
+	uint8_t bda_fence = 0;
 };
 inline constexpr uint8_t SelectorKeysBitscan     = 1u;
 inline constexpr uint8_t SelectorKeysExcluded    = 2u;

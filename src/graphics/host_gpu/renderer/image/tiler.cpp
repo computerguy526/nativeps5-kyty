@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
+#include "graphics/host_gpu/renderer/copyGuard.h"
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -113,6 +115,7 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 TileManager::~TileManager() {
 	for (const auto& scratch: m_scratch_pool) {
 		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(scratch.capacity));
+		CopyGuard::ForgetBuffer(scratch.buffer); // KYTY_COPY_GUARD
 		vmaDestroyBuffer(m_graphics.allocator, scratch.buffer, scratch.allocation);
 	}
 	m_scratch_pool.clear();
@@ -210,6 +213,7 @@ TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 		for (const auto& old: idle) {
 			freed += old.capacity;
 			VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(old.capacity));
+			CopyGuard::ForgetBuffer(old.buffer); // KYTY_COPY_GUARD
 			vmaDestroyBuffer(m_graphics.allocator, old.buffer, old.allocation);
 		}
 		static std::atomic_bool logged {false};
@@ -268,6 +272,7 @@ TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 	}
 	RequireVulkanSuccess(static_cast<vk::Result>(result), "allocate TileManager scratch buffer");
 	VramStats::Note(VramStats::Kind::TilerScratch, true, static_cast<int64_t>(capacity));
+	CopyGuard::NoteBuffer(vk::Buffer(buffer), capacity); // KYTY_COPY_GUARD
 	return {buffer, memory, size, capacity};
 }
 
@@ -300,6 +305,7 @@ void TileManager::TrimScratchPool() {
 	}
 	for (const auto& old: expired) {
 		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(old.capacity));
+		CopyGuard::ForgetBuffer(old.buffer); // KYTY_COPY_GUARD
 		vmaDestroyBuffer(m_graphics.allocator, old.buffer, old.allocation);
 	}
 }
@@ -346,6 +352,7 @@ void TileManager::DeferRelease(Scratch scratch) {
 	auto allocator = m_graphics.allocator;
 	m_scheduler.DeferOperation([allocator, scratch] {
 		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(scratch.capacity));
+		CopyGuard::ForgetBuffer(scratch.buffer); // KYTY_COPY_GUARD
 		vmaDestroyBuffer(allocator, scratch.buffer, scratch.allocation);
 	});
 }
@@ -370,6 +377,7 @@ void TileManager::ReleaseScratch(Scratch scratch) {
 	}
 	for (const auto& old: evicted) {
 		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(old.capacity));
+		CopyGuard::ForgetBuffer(old.buffer); // KYTY_COPY_GUARD
 		vmaDestroyBuffer(m_graphics.allocator, old.buffer, old.allocation);
 	}
 }

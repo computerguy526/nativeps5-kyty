@@ -37,6 +37,9 @@ public:
 	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
+	// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): called (unlocked) about every millisecond while a
+	// flip-queue wait blocks, so the GPU thread can complete gated flips it would otherwise wait for.
+	void SetFlipWaitService(void (*service)(void*), void* user);
 	// `before` (KYTY_FLIP_WATERMARK): only flip requests with an id below it count (UINT64_MAX:
 	// all).
 	void WaitFlipDone(int handle, int index, uint64_t before = UINT64_MAX);

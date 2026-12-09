@@ -42,6 +42,7 @@
 //   KYTY_BDA_LIVE_MAX_MB (default 1024): cap of imported (pinned) memory.
 
 #include "common/liveSwitch.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bdaLiveWindows.h"
@@ -847,6 +848,7 @@ void BufferCache::LivePagesBeforeCpWrite(uint64_t vaddr, uint64_t size) {
 			std::scoped_lock lock(live.mutex);
 			live.totals.cp_waits++;
 		}
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BufferLive); // lazyset P0
 		m_scheduler.Wait(tick);
 	}
 }

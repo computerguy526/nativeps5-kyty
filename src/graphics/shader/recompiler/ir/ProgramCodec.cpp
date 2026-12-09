@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
 
+#include "graphics/shader/recompiler/CodegenOptions.h"
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -706,6 +708,11 @@ void Write(CodecWriter& w, const ShaderInfo& v) {
 	w.U32(v.ray_query_vsharp_offset);
 	w.U32(v.ray_query_header_offset);
 	w.U32(v.ray_query_root);
+	// KYTY_BDA_FENCE: only while the switch is on (its files have their own fingerprint), so the
+	// encoding of every other configuration is unchanged.
+	if (GetCodegenOptions().bda_fence != 0u) {
+		w.Words(v.bda_fence);
+	}
 }
 
 void Read(CodecReader& r, ShaderInfo& v) {
@@ -732,6 +739,9 @@ void Read(CodecReader& r, ShaderInfo& v) {
 	v.ray_query_vsharp_offset = r.U32();
 	v.ray_query_header_offset = r.U32();
 	v.ray_query_root          = r.U32();
+	if (GetCodegenOptions().bda_fence != 0u) {
+		v.bda_fence = r.Words();
+	}
 }
 
 void Write(CodecWriter& w, const BindingLayout& v) {

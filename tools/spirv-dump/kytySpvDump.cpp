@@ -13,6 +13,7 @@
 // programs.bin is Kyty's persistent program cache (source records carry the
 // guest code). The translation runs in a forked child (the frontend EXITs on
 // unsupported encodings). Game-derived output stays local; never commit it.
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
@@ -248,6 +249,27 @@ bool PixelInfoFromKey(const std::vector<uint32_t>& k, ShaderPixelInputInfo& p) {
 // GPU test harness, where an unbounded loop on synthetic input locked up the GPU, 2026-11-18). --loop-cap 0 = off.
 uint32_t g_loop_cap = 1u << 18u;
 
+// KYTY_KILL_EXITS_SHADERS (graphics/host_gpu/renderer/pipeline/killExitSplit.h): a listed pixel
+// program is translated from its rewritten code, as the title does (stderr says what happened).
+std::vector<uint32_t> KillExitsCode(uint32_t stage, uint64_t hash,
+                                    const std::vector<uint32_t> &code) {
+  if (stage != static_cast<uint32_t>(ShaderType::Pixel) ||
+      !Libs::Graphics::KillExits::EnvList().Listed(hash))
+    return code;
+  auto r = Libs::Graphics::KillExits::Split(code);
+  if (r.applied)
+    std::fprintf(stderr,
+                 "kill-exits: PS %016" PRIx64 " rewritten: %u kill branches (%u in "
+                 "loops), %u gateways, %u tail copies, %zu -> %zu words, %u blocks "
+                 "-> %u structured\n",
+                 hash, r.sites, r.loop_sites, r.gateways, r.tail_copies,
+                 code.size(), r.code.size(), r.blocks_before, r.blocks_after);
+  else
+    std::fprintf(stderr, "kill-exits: PS %016" PRIx64 " kept: %s\n", hash,
+                 r.reason.c_str());
+  return r.applied ? std::move(r.code) : code;
+}
+
 int Translate(const Src& s, const char* out_path, bool comments, uint32_t lanes, const char* manifest_path = nullptr, const Perm* perm = nullptr, const Src* link_ps = nullptr) {
 	ShaderComputeInputInfo info;
 	ShaderVertexInputInfo  vinfo;
@@ -282,7 +304,8 @@ int Translate(const Src& s, const char* out_path, bool comments, uint32_t lanes,
 	if (s.stage == static_cast<uint32_t>(ShaderType::Vertex) || s.stage == static_cast<uint32_t>(ShaderType::Mesh)) options.input_info.vertex = &vinfo;
 	else if (s.stage == static_cast<uint32_t>(ShaderType::Pixel)) options.input_info.pixel = &pinfo;
 	else options.input_info.compute = &info;
-	auto translated = SR::TranslateProgram(s.code, options);
+	const auto code       = KillExitsCode(s.stage, s.hash, s.code);
+	auto       translated = SR::TranslateProgram(code, options);
 	if (translated.skip_dispatch) {
           std::fprintf(stderr, "skip_dispatch: the recompiler gave up on the "
                                "program (unsupported call)\n");

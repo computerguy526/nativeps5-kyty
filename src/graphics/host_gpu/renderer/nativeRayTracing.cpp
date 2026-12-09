@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/assert.h"
 #include "common/liveSwitch.h"
@@ -1197,6 +1198,7 @@ void NativeRayTracing::Prepare(vk::CommandBuffer command, uint64_t user_pointer,
 	auto& readback    = m_readbacks[m_readback_index];
 	if (readback.tick != 0) {
 		// The ring is full: the oldest readback must complete first (rare).
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::RtReadback); // lazyset P0
 		m_scheduler.Wait(readback.tick);
 		m_scheduler.PopPendingOperations();
 	}

@@ -12,6 +12,8 @@
 
 #include "graphics/host_gpu/gpuTouchedPages.h"
 
+#include <cstdio>
+
 // Draw-prep S4: the coherence generation and its range log.
 //
 // Every transition that can change whether a guest range is clean for a GPU-backing read, or
@@ -102,6 +104,32 @@ public:
 	// Claims the next generation and records [range) for it. The seq_cst RMW is sequenced before
 	// the caller's state change, so any thread that later observes that change (through the lock
 	// or atomic publishing it) also observes this generation.
+	static void NoteProbe(Range range, Source source, uint64_t generation) noexcept {
+		const auto block = GpuTouched::g_probe_ranges.Find(range.begin, range.end);
+		if (block == 0) {
+			return;
+		}
+		static constexpr const char* names[] = {
+		    "universe",       "dirty-add",       "dirty-subtract",  "publication-begin",
+		    "publication-end", "content-revisions", "image-register", "image-unregister",
+		    "image-gpu-modified", "image-gpu-clear", "tracker-gpu-mark", "tracker-gpu-unmark",
+		    "tracker-download", "tracker-readback-unmark", "map", "unmap", "occlusion-write",
+		    "lod-stats-write", "cp-write", "test"};
+		static std::atomic<uint64_t> lines {0};
+		const auto n = lines.fetch_add(1, std::memory_order_relaxed);
+		if (n < 400 || (n % 512u) == 0) {
+			const auto index = static_cast<size_t>(source);
+			std::fprintf(stderr,
+			             "[rycoh] #%llu gen %llu %s 0x%010llx+0x%llx over block 0x%010llx\n",
+			             static_cast<unsigned long long>(n),
+			             static_cast<unsigned long long>(generation),
+			             index < sizeof(names) / sizeof(names[0]) ? names[index] : "?",
+			             static_cast<unsigned long long>(range.begin),
+			             static_cast<unsigned long long>(range.end - range.begin),
+			             static_cast<unsigned long long>(block));
+		}
+	}
+
 	uint64_t Append(Range range, Source source) noexcept {
 		// KYTY_CP_SEQ=1: the sticky GPU-touched pages (gpuTouchedPages.h), set before the
 		// transition becomes observable, for the transitions that can make a range unclean.
@@ -114,6 +142,10 @@ public:
 		    : source == Source::PublicationBegin ? DiagSource::PublicationBegin
 		                                         : DiagSource::Count);
 		const auto generation = m_generation.fetch_add(1, std::memory_order_seq_cst) + 1u;
+		// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: transitions over a watched record block.
+		if (GpuTouched::g_probe_ranges.Active()) [[unlikely]] {
+			NoteProbe(range, source, generation);
+		}
 		auto&      entry      = m_entries[generation & (Capacity - 1u)];
 		// Slots are written in turn: the writer of this lap waits until the previous lap's writer
 		// of the slot has published (the slot starts at 0), so two writers never interleave on

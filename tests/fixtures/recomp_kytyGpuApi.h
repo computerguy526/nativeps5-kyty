@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 #define KYTY_GPU_ABI_VERSION_MAJOR 1u
-#define KYTY_GPU_ABI_VERSION_MINOR 8u
+#define KYTY_GPU_ABI_VERSION_MINOR 9u
 #define KYTY_GPU_ABI_VERSION ((KYTY_GPU_ABI_VERSION_MAJOR << 16u) | KYTY_GPU_ABI_VERSION_MINOR)
 
 #if defined(_WIN32)
@@ -351,11 +351,21 @@ typedef struct KytyGpuApi {
 	 * main thread keeps running its window loop meanwhile). extract_ue5_shader_groups may be called from inside it, and from
 	 * other host threads. */
 	int (*guest_ready)(void);
+
+	/* ---- ABI 1.9 (nativeps5) ---- May be null (struct_size tells).
+	 * The host is about to overwrite every byte of [base, base + size) with data that does not depend
+	 * on the old contents (a file read into guest memory). The whole tracker pages inside the range
+	 * become the CPU's without downloading what the GPU wrote there (no write fault and no drain per
+	 * page); a page the range covers only partly keeps the fault path. Any host thread, before the
+	 * write; the write itself still goes through the host's prepare (handle_fault) for pages armed
+	 * again meanwhile. Returns 1 when pages were handed over, 0 when there was nothing to do. */
+	int (*discard_memory)(uint64_t base, uint64_t size);
         /* clang-format on */
 } KytyGpuApi;
 
 #define KYTY_GPU_API_SIZE_1_5 offsetof(KytyGpuApi, pointer_mode)
 #define KYTY_GPU_API_SIZE_1_7 offsetof(KytyGpuApi, guest_ready)
+#define KYTY_GPU_API_SIZE_1_8 offsetof(KytyGpuApi, discard_memory)
 
 /* The library's only C entry point; the host asks for the version it was built with. Returns null for
  * an unsupported version. */
@@ -382,6 +392,8 @@ static_assert(offsetof(KytyGpuHostCallbacks, extract_ue5_shader_groups) ==
               "ABI 1.8 host callback follows fault_load_apply");
 static_assert(offsetof(KytyGpuApi, guest_ready) == offsetof(KytyGpuApi, protect_memory) + sizeof(void *),
               "ABI 1.8 guest_ready follows protect_memory");
+static_assert(offsetof(KytyGpuApi, discard_memory) == offsetof(KytyGpuApi, guest_ready) + sizeof(void *),
+              "ABI 1.9 discard_memory follows guest_ready");
 #else
 _Static_assert(sizeof(KytyGpuPadState) == 28, "KytyGpuPadState layout");
 _Static_assert(sizeof(KytyGpuPacket) == 16, "KytyGpuPacket layout");
@@ -398,6 +410,8 @@ _Static_assert(offsetof(KytyGpuHostCallbacks, extract_ue5_shader_groups) ==
                "ABI 1.8 host callback follows fault_load_apply");
 _Static_assert(offsetof(KytyGpuApi, guest_ready) == offsetof(KytyGpuApi, protect_memory) + sizeof(void *),
                "ABI 1.8 guest_ready follows protect_memory");
+_Static_assert(offsetof(KytyGpuApi, discard_memory) == offsetof(KytyGpuApi, guest_ready) + sizeof(void *),
+               "ABI 1.9 discard_memory follows guest_ready");
 #endif
 
 #endif /* KYTY_HYBRID_KYTYGPUAPI_H_ */

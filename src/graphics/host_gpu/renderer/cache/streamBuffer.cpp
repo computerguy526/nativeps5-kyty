@@ -8,6 +8,7 @@
 #include "common/ramStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/copyGuard.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/tilerTrace.h"
 #include "graphics/host_gpu/vramStats.h"
@@ -102,6 +103,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		                     "create sparse residency buffer");
 		m_buffer = sparse_buffer;
 		m_sparse = true;
+		CopyGuard::NoteBuffer(m_buffer, size); // KYTY_COPY_GUARD
 		return;
 	}
 
@@ -198,6 +200,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		}
 	}
 	m_buffer = native_buffer;
+	CopyGuard::NoteBuffer(m_buffer, size); // KYTY_COPY_GUARD
 	if (with_bda) {
 		vk::BufferDeviceAddressInfo address_info {};
 		address_info.buffer = m_buffer;
@@ -289,6 +292,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, void* host
 		return;
 	}
 	m_buffer          = buffer;
+	CopyGuard::NoteBuffer(m_buffer, size); // KYTY_COPY_GUARD
 	m_imported_memory = memory;
 	m_coherent        = true;
 	vk::BufferDeviceAddressInfo address_info {};
@@ -297,6 +301,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, void* host
 }
 
 Buffer::~Buffer() {
+	CopyGuard::ForgetBuffer(m_buffer); // KYTY_COPY_GUARD
 	if (m_imported_memory != nullptr) {
 		m_graphics->device.destroyBuffer(m_buffer, nullptr);
 		m_graphics->device.freeMemory(m_imported_memory, nullptr);

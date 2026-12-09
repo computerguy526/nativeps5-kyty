@@ -46,6 +46,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
@@ -84,6 +85,7 @@
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
 #include "graphics/shader/recompiler/ir/passes/NullTrace.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "graphics/host_gpu/watchRange.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shaderVertexAliases.h"
 #include "kernel/fileSystem.h"
@@ -1051,6 +1053,7 @@ struct ShaderReadAttempt {
 	bool Synchronize() const {
 		KYTY_PROFILER_DETAIL_BLOCK("SRT::ReadinessWait");
 		Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::ShaderReadiness);
+		const CpGaps::SiteScope   site(CpGaps::Site::SrtReady); // nps5 ryS3
 		if (overflow) EXIT("resource readiness exceeded 64 missing ranges\n");
 		bool ready = false;
 		for (size_t i = 0; i < count; ++i) {
@@ -4176,6 +4179,9 @@ struct PipelineCache::ProgramCache {
 	bool Materialize(const SourceEntry& source, const ShaderRecompiler::IR::SrtRuntime& runtime,
 	                 ShaderRecompiler::IR::EvaluationScratch& evaluation, ProgramScratch& scratch,
 	                 StagePrep& prep, ShaderReadAttempt& read_attempt) {
+		// KYTY_CP_FAULT_WRITERS: raw flat SRT reads of the walk (SrtWalker::ReadRawWord).
+		const WatchRange::CpReadSiteScope site_scope("srt.materialize",
+		                                             source.resource_plan.shader_hash);
 		read_attempt.count = 0;
 		read_attempt.materialization_failed = false;
 		PassCensus::SetShader(source.resource_plan.shader_hash); // KYTY_TRACE_PASS_CENSUS
@@ -5587,7 +5593,17 @@ struct PipelineCache::ProgramCache {
 			                   push_data_cursor, permutation.specialization, specialization_bytes,
 			                   code_words);
 		}
-		if (identify_modules) IdentifyModules(key, options, push_data_cursor, permutation, specialization_bytes);
+		if (identify_modules) {
+			// KYTY_KILL_EXITS_SHADERS: a rewritten pixel program is identified by its original code size, as its
+			// journal source is (JournalPermutation), so a list made from the journal finds its module.
+			const KillExits::Entry* kill_exits = nullptr;
+			if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+				if (params.back_code.empty()) kill_exits = KillExits::FindRewritten(key.hash, translation_code);
+			}
+			IdentifyModules(key, options, push_data_cursor, permutation, specialization_bytes,
+			                JournalIdentityCodeSize(key.code_size,
+			                                        kill_exits != nullptr ? kill_exits->original.size() : 0));
+		}
 		return publish_index(*source, permutation);
 	}
 
@@ -5600,12 +5616,12 @@ struct PipelineCache::ProgramCache {
 	// push-data cursor and encoded specialization) and its layout bindings, for its modules.
 	void IdentifyModules(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                     uint32_t push_data_cursor, const Permutation& permutation,
-	                     std::vector<uint8_t>& specialization_bytes) {
+	                     std::vector<uint8_t>& specialization_bytes, uint32_t identity_code_size) {
 		if (specialization_bytes.empty()) {
 			ShaderRecompiler::IR::EncodeSpecialization(permutation.specialization, specialization_bytes);
 		}
 		const auto identity =
-		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, key.code_size,
+		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, identity_code_size,
 		                        options.wave_size, options.user_data_base, options.plain_mip_stats_variant,
 		                        push_data_cursor, key.static_state, specialization_bytes);
 		std::vector<uint32_t> layout;
@@ -5664,8 +5680,18 @@ struct PipelineCache::ProgramCache {
 		source.user_data_base          = options.user_data_base;
 		source.plain_mip_stats_variant = options.plain_mip_stats_variant;
 		source.static_state            = key.static_state;
+		// KYTY_KILL_EXITS_SHADERS: a rewritten pixel program is journaled with its original code
+		// (what its hash names); the replay rewrites it again.
+		const auto* kill_exits = source.kind == ShaderJournal::Kind::Pixel && params.back_code.empty()
+		                             ? KillExits::FindRewritten(key.hash, code)
+		                             : nullptr;
+		if (kill_exits != nullptr) {
+			source.code_size = static_cast<uint32_t>(kill_exits->original.size());
+		}
 		if (!journal->HasSource(source)) {
-			if (!code_words.empty()) {
+			if (kill_exits != nullptr) {
+				source.code = kill_exits->original;
+			} else if (!code_words.empty()) {
 				source.code = code_words;
 			} else {
 				source.code.resize(code.size());
@@ -5726,9 +5752,13 @@ struct PipelineCache::ProgramCache {
 		auto& scratch = ThreadScratch();
 		ProgramKey key;
 		BuildKey(params, input_info, key);
-		// The journal's key must be what this build derives from the stored input info.
+		// The journal's key must be what this build derives from the stored input info (a program
+		// ReplayEntry rewrote, KYTY_KILL_EXITS_SHADERS: with the rewritten code's size).
+		const auto code_size = params.code.data() == source.code.data()
+		                           ? source.code_size
+		                           : static_cast<uint32_t>(params.code.size());
 		if (key.stage != static_cast<ShaderType>(source.stage) || key.static_state != source.static_state ||
-		    key.code_size != source.code_size) {
+		    key.code_size != code_size) {
 			const char* kind = std::is_same_v<InputInfo, ShaderVertexInputInfo>  ? "vs"
 			                   : std::is_same_v<InputInfo, ShaderPixelInputInfo> ? "ps"
 			                                                                     : "cs";
@@ -5743,7 +5773,7 @@ struct PipelineCache::ProgramCache {
 			} else {
 				g_replay_skips.Note(
 				    ReplaySkipReason::KeyCodeSize, source.hash,
-				    fmt::format("{} stored {} built {}", kind, source.code_size, key.code_size));
+				    fmt::format("{} stored {} built {}", kind, code_size, key.code_size));
 			}
 			return Outcome::Skipped;
 		}
@@ -5817,6 +5847,21 @@ struct PipelineCache::ProgramCache {
 		params.back_code       = source.back_code;
 		params.user_data_count = source.user_data_count;
 		params.hash            = source.hash;
+		// KYTY_KILL_EXITS_SHADERS: a listed pixel program is compiled from its rewritten code, as a
+		// draw would (shader.cpp ApplyKillExits).
+		if (source.kind == ShaderJournal::Kind::Pixel && params.back_code.empty()) {
+			KillExits::Result created;
+			if (const auto* entry = KillExits::Registered(source.hash, params.code, true, &created);
+			    entry != nullptr && !entry->rewritten.empty() &&
+			    KillExits::UseRewritten(source.hash)) {
+				params.code = entry->rewritten;
+				if (created.applied) {
+					PipelineCacheLog("Program cache: KYTY_KILL_EXITS PS 0x{:016x} rewritten for the "
+					                 "replay ({} -> {} words)",
+					                 source.hash, entry->original.size(), entry->rewritten.size());
+				}
+			}
+		}
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		// Lists and journals recorded before ResourceSpecialization::Image::indirect_group hold
 		// image records four bytes shorter; the compat decoder reads them with "no indirect group"
@@ -5893,6 +5938,8 @@ struct PipelineCache::ProgramCache {
 	                  ProgramScratch& scratch, ShaderRecompiler::IR::EvaluationScratch& evaluation,
 	                  bool speculative = false, uint64_t* compile_ns = nullptr) {
 		KYTY_PROFILER_DETAIL_BLOCK("ProgramCache::Get");
+		// KYTY_CP_FAULT_WRITERS: the lookup outside the walk (key, memo, permutation, bind).
+		const WatchRange::CpReadSiteScope cp_read_site("prog.get", params.hash);
 		std::unique_lock<std::mutex> reuse_lock;
 		if (ResourceReuseEnabled()) reuse_lock = std::unique_lock(m_reuse_mutex);
 
@@ -8672,6 +8719,8 @@ struct PipelineCache::JournalReplay {
 			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6, retargets.load(),
 			                 built_list.load(), skipped_known.load(), missing.load(), failed.load(),
 			                 skipped_full.load(), first_level, Level(), cache_bytes);
+			if (const auto reasons = NotPublishedSummary(); !reasons.empty())
+				PipelineCacheLog("{}", reasons);
 			// v14prep: every record was attempted (the replay was not stopped): the preparation is
 			// complete. Failures and records cut by the cache limit are counted and noted in the
 			// stamp; repeating the replay would not change them, so they do not keep the cache
@@ -9057,19 +9106,30 @@ struct PipelineCache::JournalReplay {
 	// producer key), the stage, its permutation identity and bindings, and why: no module with that
 	// identity, or one with other bindings. Gates and list tools match the key to the list's
 	// pipeline.
+	// Every such record is also counted by reason (ReplayNotPublishedKind; the line after "replay
+	// done"), whatever the log limit.
 	void NoteNotPublished(const Item& item, uint64_t key, size_t stage, uint64_t hash,
 	                      const std::vector<std::pair<uint64_t, uint64_t>>& identities) {
 		static const uint64_t limit = EnvU64("KYTY_PIPELINE_REPLAY_MISSING_LOG", 64);
-		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
 		const auto identity =
 		    stage < identities.size() ? identities[stage] : std::pair<uint64_t, uint64_t> {0, 0};
 		const auto [present, bindings] = g_shader_modules.IdentityBindings(identity.first);
+		const auto kind = ClassifyReplayNotPublished(identity.first, present, bindings, identity.second);
+		not_published_kinds[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+		if (logged_not_published.fetch_add(1, std::memory_order_relaxed) >= limit) return;
 		PipelineCacheLog("Pipeline replay: not published: {} record {:016x} stage {} identity "
 		                 "{:016x} bindings {:016x}"
 		                 " module {:016x}: {}",
 		                 item.from_list ? "list" : "journal", key, stage, identity.first,
 		                 identity.second, hash,
-		                 ReplayNotPublishedReason(identity.first, present, bindings));
+		                 ReplayNotPublishedReason(identity.first, present, bindings, identity.second));
+	}
+
+	[[nodiscard]] std::string NotPublishedSummary() const {
+		std::array<uint64_t, static_cast<size_t>(ReplayNotPublishedKind::Count)> counts {};
+		for (size_t i = 0; i < counts.size(); i++)
+			counts[i] = not_published_kinds[i].load(std::memory_order_relaxed);
+		return ReplayNotPublishedSummary(counts);
 	}
 
 	void NoteReplayKey(uint64_t key) {
@@ -9174,6 +9234,8 @@ struct PipelineCache::JournalReplay {
 	                    // built or the final pass
 	std::atomic<uint64_t> created {0}, unpredicted {0}, logged_misses {0}, already_created {0};
 	std::atomic<uint64_t> logged_not_published {0};
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(ReplayNotPublishedKind::Count)>
+	    not_published_kinds {};
 	std::mutex            game_keys_mutex; // KYTY_PIPELINE_ADOPT: content keys the game created
 	std::unordered_set<uint64_t> game_keys;
 	std::mutex                   keys_mutex;

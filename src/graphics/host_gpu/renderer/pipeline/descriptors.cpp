@@ -25,6 +25,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
+#include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -49,6 +51,9 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorEncode.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/gatherGpuReads.h"
+#include "graphics/host_gpu/renderer/pipeline/writeRangeGather.h"
+#include "graphics/host_gpu/renderer/drawPrep/readSet.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/syncEpoch.h"
@@ -82,6 +87,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <tuple>
 #include <unordered_set>
 #include <vector>
@@ -5550,6 +5556,290 @@ static void NoteGpuFillWriteRange(bool whole) {
 // whole; a larger one reads the dword on the host for an exact range, as without the fill.
 constexpr uint64_t GpuFillWholeBindingLimit = 16ull * 1024 * 1024;
 
+// KYTY_WRITE_RANGE_GATHER (writeRangeGather.h): counts behind the "WriteRangeGather 10s:" line,
+// printed every 10 s while the switch is on. GPU thread.
+namespace GatherCounters {
+enum Reason : uint32_t {
+	Thread = static_cast<uint32_t>(WriteRangeGather::Failure::Count), // off the GPU thread / recorder
+	Writes,                                                            // address or image writes
+	Fill,                                                              // a GPU-filled flat dword
+	ReasonCount,
+};
+// nps5 ryhitch2 (diagnostic, while the switch is on): per program, the outcome and why its Loads were unknown
+// (closed binding / refused page by its reason: buffer GPU-dirty, pending publication, GPU-modified image, other).
+struct ShaderRow {
+	uint64_t tries = 0, gathered = 0, filtered = 0, written = 0, bound = 0, eval_ns = 0;
+	std::array<uint64_t, ReasonCount> whole {};
+	uint64_t load_closed = 0, load_refused = 0, load_other = 0, gpu_view = 0;
+	uint64_t refused_dirty = 0, refused_pub = 0, refused_image = 0, refused_other = 0;
+	uint32_t detailed = 0;
+};
+struct Window {
+	uint64_t tries = 0, gathered = 0, written = 0, bound = 0, eval_ns = 0, filtered = 0;
+	std::array<uint64_t, ReasonCount> whole {};
+	uint64_t start_ns = 0;
+	std::unordered_map<uint64_t, ShaderRow> shaders;
+	uint32_t detailed = 0;
+};
+inline Window& Get() {
+	static Window window;
+	return window;
+}
+inline void Print(Window& w, const WriteRangeGather::Stats& stats, uint64_t now) {
+	std::printf("WriteRangeGather 10s: tries %" PRIu64 " gathered %" PRIu64 " (written 0x%" PRIx64
+	            " of 0x%" PRIx64 " bytes) whole: thread %" PRIu64 " writes %" PRIu64 " fill %" PRIu64
+	            " groups %" PRIu64 " combos %" PRIu64 " address %" PRIu64 " stride %" PRIu64
+	            " | combos %" PRIu64 " stores %" PRIu64 " pages %" PRIu64 " unreadable %" PRIu64
+	            " eval %.2f ms\n",
+	            w.tries, w.gathered, w.written, w.bound, w.whole[Thread], w.whole[Writes], w.whole[Fill],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Groups)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Combos)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Address)],
+	            w.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], stats.combos,
+	            stats.stores, stats.pages_read, stats.unreadable,
+	            static_cast<double>(w.eval_ns) / 1e6);
+	std::vector<std::pair<uint64_t, ShaderRow>> rows(w.shaders.begin(), w.shaders.end());
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.tries > b.second.tries; });
+	std::printf("WriteRangeGather shaders 10s: %zu programs, %" PRIu64 " filtered (KYTY_WRITE_RANGE_GATHER_SHADERS)\n",
+	            rows.size(), w.filtered);
+	for (size_t i = 0; i < rows.size() && i < 8; i++) {
+		const auto& r = rows[i].second;
+		std::printf("  WriteRangeGather shader %016" PRIx64 ": tries %" PRIu64 " gathered %" PRIu64 " filtered %" PRIu64
+		            " (written 0x%" PRIx64 " of 0x%" PRIx64 ") whole: thread %" PRIu64 " writes %" PRIu64 " fill %" PRIu64
+		            " groups %" PRIu64 " combos %" PRIu64 " address %" PRIu64 " stride %" PRIu64 " | loads unknown: closed %" PRIu64
+		            " refused %" PRIu64 " (dirty %" PRIu64 " pub %" PRIu64 " image %" PRIu64 " other %" PRIu64 ") other %" PRIu64
+		            " | GPU-view reads %" PRIu64 " | eval %.2f ms\n",
+		            rows[i].first, r.tries, r.gathered, r.filtered, r.written, r.bound, r.whole[Thread], r.whole[Writes],
+		            r.whole[Fill], r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Groups)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Combos)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Address)],
+		            r.whole[static_cast<uint32_t>(WriteRangeGather::Failure::Stride)], r.load_closed, r.load_refused,
+		            r.refused_dirty, r.refused_pub, r.refused_image, r.refused_other, r.load_other, r.gpu_view,
+		            static_cast<double>(r.eval_ns) / 1e6);
+	}
+	std::fflush(stdout);
+	w          = {};
+	w.start_ns = now;
+}
+} // namespace GatherCounters
+
+// nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER is a live switch ("1" on, as before; it may change at any flip: each binding
+// decides on its own, and the whole binding is always sound). KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once;
+// default unset = every program, as before): only these programs are evaluated, the others keep the whole binding
+// without an evaluation (its cost was ~0.9 s per 10 s on PPSA34056 for scatters that never gathered).
+static Live::Switch g_write_range_gather("KYTY_WRITE_RANGE_GATHER", [](const char* value) -> int64_t {
+	return WriteRangeGather::ParseEnabled(value) ? 1 : 0;
+});
+
+bool WriteRangeGatherOn() {
+	return g_write_range_gather.On();
+}
+
+// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_GPU_READS=1 (live, default 0; gatherGpuReads.h): a Load the clean gate refuses
+// reads the bytes as the dispatch will (BufferCache::TryReadGpuView).
+static Live::Switch g_gather_gpu_reads("KYTY_WRITE_RANGE_GATHER_GPU_READS", GatherGpuReads::ParseLive);
+
+// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_EXACT_TAIL=1 (live, default 0; writeRangeGather.h LoadBinding::visible): a Load
+// binding at a dword-aligned guest address shows exactly AlignDown(size, 4) bytes to the shader (BindBuffer below: the
+// cache buffers start on caching pages, stream copies at the uniform offset alignment, the range is AlignDown(size +
+// adjustment, 4) with a dword-aligned adjustment), so its last whole dword is known instead of refused by the 3-byte
+// slack. PPSA34056 CS 767501249fd1c77a: its source holds exactly count 36-byte records; the last record's index dword ends
+// at the binding end and failed every evaluation ("address", loads unknown: other 1).
+static Live::Switch g_gather_exact_tail("KYTY_WRITE_RANGE_GATHER_EXACT_TAIL", GatherGpuReads::ParseLive);
+
+static bool GatherShaderAllowed(uint64_t hash) {
+	static const std::vector<uint64_t> list =
+	    WriteRangeGather::ParseShaderList(std::getenv("KYTY_WRITE_RANGE_GATHER_SHADERS"));
+	return WriteRangeGather::ShaderAllowed(list, hash);
+}
+
+static uint64_t GatherNowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// KYTY_WRITE_RANGE_GATHER=1: the bytes a compute scatter through loaded indices can write, from
+// its gather description (WriteRangeAnalysis.h) evaluated per invocation with the guest bytes its
+// loads read (writeRangeGather.h). Only on the GPU thread outside draw-prep recording (the reads
+// are the exact clean reads), for programs without device-address or image writes, and only for
+// loads of bindings that do not overlap a binding the dispatch writes. False: the whole binding.
+static bool GatherWrittenSpans(const ShaderStageRuntime& runtime, const PreparedBindings& prepared,
+                               uint32_t index, uint32_t packed_stride, WriteRangeScratch& scratch,
+                               BufferCache* buffer_cache, uint64_t exact_tail_cap) {
+	const auto& program  = *runtime.program;
+	const auto& snapshot = *runtime.resources;
+	if (program.stage != ShaderType::Compute ||
+	    !WriteRangeGather::Evaluator::HasGather(program.write_ranges, index)) {
+		return false;
+	}
+	auto&      window = GatherCounters::Get();
+	const auto start  = GatherNowNs();
+	if (window.start_ns == 0) {
+		window.start_ns = start;
+	}
+	auto& row = window.shaders[program.shader_hash];
+	if (!GatherShaderAllowed(program.shader_hash)) {
+		window.filtered++;
+		row.filtered++;
+		return false;
+	}
+	window.tries++;
+	row.tries++;
+	const auto& source = prepared.buffer_sources[index];
+	window.bound += source.size;
+	row.bound += source.size;
+	thread_local WriteRangeGather::Evaluator evaluator;
+	const auto loads_before = evaluator.GetStats();
+	thread_local uint64_t first_refused = 0;
+	first_refused                       = 0;
+	const auto finish = [&](bool gathered, uint32_t reason) {
+		if (gathered) {
+			window.gathered++;
+			row.gathered++;
+		} else {
+			window.whole[reason]++;
+			row.whole[reason]++;
+		}
+		const auto& after = evaluator.GetStats();
+		row.load_closed += after.load_closed - loads_before.load_closed;
+		row.load_refused += after.load_refused - loads_before.load_refused;
+		row.load_other += after.load_other - loads_before.load_other;
+		const auto now = GatherNowNs();
+		window.eval_ns += now - start;
+		row.eval_ns += now - start;
+		// The first failures of a program: its bindings (address, size, written, offered) and the first refused read.
+		if (!gathered && row.detailed < 3 && window.detailed < 24) {
+			row.detailed++;
+			window.detailed++;
+			std::string text;
+			const auto& bufs = program.info.buffers;
+			for (uint32_t j = 0; j < bufs.size() && j < prepared.buffer_sources.size(); j++) {
+				const auto& from = prepared.buffer_sources[j];
+				text += fmt::format(" b{}=0x{:x}+0x{:x}{}", j, from.address, from.size, bufs[j].written ? "w" : "");
+			}
+			std::printf("WriteRangeGather fail: shader %016" PRIx64 " buffer %u reason %u loads closed %" PRIu64
+			            " refused %" PRIu64 " other %" PRIu64 " first refused 0x%" PRIx64 " (unclean %u) |%s\n",
+			            program.shader_hash, index, reason, after.load_closed - loads_before.load_closed,
+			            after.load_refused - loads_before.load_refused, after.load_other - loads_before.load_other,
+			            first_refused, first_refused != 0 ? LibKernel::Memory::GpuUncleanReasons(first_refused, 4) : 0u,
+			            text.c_str());
+			std::fflush(stdout);
+		}
+		if (now - window.start_ns >= 10'000'000'000ull) {
+			GatherCounters::Print(window, evaluator.GetStats(), now);
+			evaluator.ResetStats();
+		}
+		return gathered;
+	};
+	if (!GuestGpu::IsGpuThread() || DrawPrep::ActiveRecorder() != nullptr) {
+		return finish(false, GatherCounters::Thread);
+	}
+	const bool image_writes = std::ranges::any_of(
+	    program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
+		    return image.written || image.atomic;
+	    });
+	if (program.has_address_writes || image_writes) {
+		return finish(false, GatherCounters::Writes);
+	}
+	// KYTY_SRT_GPU_FILL: a flat dword the GPU fills is a placeholder in the snapshot.
+	if (!snapshot.gpu_fills.empty() && WriteRangesReadGpuFills(program.write_ranges, snapshot.gpu_fills)) {
+		return finish(false, GatherCounters::Fill);
+	}
+	const auto& buffers = program.info.buffers;
+	thread_local std::vector<WriteRangeGather::LoadBinding> bindings;
+	thread_local std::vector<uint64_t>                      bases;
+	bindings.assign(buffers.size(), {});
+	bases.assign(buffers.size(), 0);
+	for (uint32_t j = 0; j < buffers.size() && j < prepared.buffer_sources.size(); j++) {
+		const auto& from = prepared.buffer_sources[j];
+		const auto& res  = buffers[j];
+		auto&       load = bindings[j];
+		load.size          = from.size;
+		load.packed_stride = res.packed_stride;
+		// (At most 16 KiB: never cut by a uniform view's range, KYTY_UNIFORM_BUFFERS / KYTY_SRT_UNIFORM.)
+		load.visible = exact_tail_cap != 0 && (from.address & 3u) == 0 && from.size <= 16384u &&
+		                       from.size + 256u <= exact_tail_cap
+		                   ? Common::AlignDown(from.size, uint64_t {4})
+		                   : 0;
+		bases[j]           = from.address;
+		if (res.written || from.address == 0 || from.size == 0 || from.size > 0x7ffffffcu ||
+		    j >= snapshot.buffers.size() ||
+		    SpecializedPackedStride(DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[j])) !=
+		        (res.packed_stride & ~ShaderRecompiler::IR::BufferOobOffsetCheck)) {
+			continue;
+		}
+		// The dispatch must not write the bytes it loads indices from.
+		bool overlaps = false;
+		for (uint32_t k = 0; k < buffers.size() && k < prepared.buffer_sources.size(); k++) {
+			const auto& other = prepared.buffer_sources[k];
+			if (buffers[k].written && other.address != 0 && other.size != 0 &&
+			    other.address < from.address + from.size && from.address < other.address + other.size) {
+				overlaps = true;
+				break;
+			}
+		}
+		load.readable = !overlaps;
+	}
+	WriteRangeGather::Inputs inputs;
+	inputs.user_data     = snapshot.user_data;
+	inputs.flattened_srt = snapshot.flattened_srt;
+	if (prepared.has_dispatch_groups) {
+		inputs.groups     = prepared.dispatch_groups;
+		inputs.has_groups = true;
+	} else if (prepared.has_gather_groups) {
+		inputs.groups     = prepared.gather_groups;
+		inputs.has_groups = true;
+	}
+	inputs.bindings = bindings;
+	const bool gpu_reads = buffer_cache != nullptr && g_gather_gpu_reads.On();
+	inputs.read          = [&row, gpu_reads, buffer_cache](uint32_t binding, uint64_t offset, void* data, uint64_t size) {
+		if (binding >= bases.size()) {
+			return false;
+		}
+		if (LibKernel::Memory::TryReadGpuCleanBacking(bases[binding] + offset, data, size)) {
+			return true;
+		}
+		if (gpu_reads && buffer_cache->TryReadGpuView(bases[binding] + offset, data, size)) {
+			row.gpu_view++;
+			return true;
+		}
+		// nps5 ryhitch2 (diagnostic): why the page is not clean for a backing read.
+		const auto why = LibKernel::Memory::GpuUncleanReasons(bases[binding] + offset, size);
+		((why & 1u) != 0 ? row.refused_dirty : (why & 2u) != 0 ? row.refused_pub : (why & 4u) != 0 ? row.refused_image
+		                                                                                         : row.refused_other)++;
+		if (first_refused == 0) {
+			first_refused = bases[binding] + offset;
+		}
+		return false;
+	};
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> pairs;
+	WriteRangeGather::Failure why = WriteRangeGather::Failure::None;
+	if (!evaluator.Spans(program.write_ranges, index, source.size, packed_stride, inputs, pairs, why)) {
+		return finish(false, static_cast<uint32_t>(why));
+	}
+	scratch.spans.clear();
+	for (const auto& [begin, end]: pairs) {
+		scratch.spans.push_back({begin, end});
+		window.written += end - begin;
+		row.written += end - begin;
+	}
+	return finish(true, 0);
+}
+
+// KYTY_WRITE_RANGE_GATHER_EXACT_TAIL: the storage range cap when the binding offsets are dword-aligned (0: off / not).
+static uint64_t GatherExactTailCap(RenderContext& context) {
+	if (!g_gather_exact_tail.On()) {
+		return 0;
+	}
+	const auto& graphics = context.GetGraphics();
+	const auto  uniform  = graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment;
+	if (graphics.StorageMinAlignment() % 4u != 0 || uniform % 4u != 0 || uniform == 0) {
+		return 0;
+	}
+	return StorageRangeCap(graphics);
+}
+
 // Guest ranges the shader can write through writable buffer `index`, or nullptr when the whole
 // binding must be treated as written (no proof, proof covers everything, or disabled).
 static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&            context,
@@ -5611,6 +5901,13 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&       
 		}
 		proven = scratch.evaluator.Spans(program.write_ranges, index, source.size, scratch.spans);
 		result = proven ? "narrowed" : "unbounded";
+		// KYTY_WRITE_RANGE_GATHER: a scatter through loaded indices, evaluated per invocation.
+		if (!proven && WriteRangeGatherOn() &&
+		    GatherWrittenSpans(runtime, prepared, index, entry->packed_stride, scratch, &context.GetBufferCache(),
+		                       GatherExactTailCap(context))) {
+			proven = true;
+			result = "gathered";
+		}
 	}
 	uint64_t written_bytes = source.size;
 	scratch.ranges.clear();
@@ -6005,9 +6302,16 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		} else {
 			const auto stamp = keep_slot ? cache.KeepBegin() : BufferCache::KeepStamp {};
 			std::pair<Buffer*, uint64_t> obtained {nullptr, 0};
+			const bool audit = StreamCopyAudit::Enabled(); // KYTY_STREAM_COPY_AUDIT: names the binding
+			if (audit) {
+				StreamCopyAudit::SetBinding(program.shader_hash, static_cast<uint32_t>(program.stage), i);
+			}
 			const auto info = NativeStorageBuffer(m_context, source, res, program.stage, i,
 			                                      buffer_offset, written, uniform_view,
 			                                      keep_slot ? &obtained : nullptr, object_names);
+			if (audit) {
+				StreamCopyAudit::ClearBinding();
+			}
 			if (keep_valid) {
 				// Verify (2) or the diagnostics' probe: what the keep would have bound.
 				keep_state.checks++;
@@ -6533,7 +6837,11 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 		return (value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 0ull)
 		       << 10u;
 	}();
-	if (span == 0 || stage.program == nullptr || stage.resources == nullptr) {
+	// KYTY_DMA_PREFAULT_EXTENT_KB (cache/dmaPrefaultExtent.h): a table base pointer's whole
+	// contiguous GPU-mapped extent (up to n KiB), not only the first KYTY_DMA_PREFAULT_KB.
+	static const uint64_t extent_cap =
+	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {
 		return;
 	}
 	const auto& program = *stage.program;
@@ -6547,7 +6855,35 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 			continue;
 		}
 		const uint64_t address = low | (uint64_t {high} << 32u);
-		const auto     made    = buffers.MakeResident(address, span);
+		auto           made    = span != 0 ? buffers.MakeResident(address, span) : 0u;
+		if (extent_cap != 0) {
+			// Per thread (the callers run on the GPU thread; thread_local keeps it lock-free anyway).
+			thread_local DmaPrefaultExtent::Memo memo;
+			const auto generation = LibKernel::Memory::VirtualRangesGeneration();
+			uint64_t   extent     = 0;
+			if (!memo.Find(address, generation, &extent)) {
+				extent = DmaPrefaultExtent::Extent(
+				    address, extent_cap, [](uint64_t a, uint64_t* start, uint64_t* size) {
+					    return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
+				    });
+				memo.Store(address, generation, extent);
+			}
+			if (extent > span) {
+				const auto extra = buffers.MakeResident(address + span, extent - span);
+				made += extra;
+				if (extra != 0) {
+					static std::atomic<uint64_t> lines {0};
+					const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+					if (line < 64 || (line & (line - 1u)) == 0) {
+						LOGF("BufferCache: %u pages of the %" PRIu64 " KiB mapped extent behind shader %016" PRIx64
+						     " user data s[%zu:%zu] 0x%012" PRIx64
+						     " had no cached buffer: cached before it runs (KYTY_DMA_PREFAULT_EXTENT_KB)\n",
+						     extra, extent >> 10u, program.shader_hash, program.user_data_base + reg,
+						     program.user_data_base + reg + 1u, address);
+					}
+				}
+			}
+		}
 		if (made == 0) {
 			continue;
 		}
@@ -7117,10 +7453,20 @@ void RenderExecutor::CommitBindingsSideEffects(CommandBuffer&                   
 	// metadata-inspection memo created during preparation of this same command.
 	// Read-only BDA access leaves contents unchanged; tracked descriptor writes carry
 	// their own canonical-buffer revisions.
-	if (std::ranges::any_of(prepared_bindings, [](const auto* prepared) {
-		    return prepared->runtime->program->has_address_writes;
-	    })) {
-		m_context.GetBufferCache().InvalidateContentRevisions();
+	// nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED): the mark names its one address-writing program, so that
+	// program's certified lazy fence settle can undo it (bdaFence.h UnboundedMark).
+	{
+		uint32_t address_writers = 0;
+		uint64_t writer_hash     = 0;
+		for (const auto* prepared: prepared_bindings) {
+			if (prepared->runtime->program->has_address_writes) {
+				address_writers++;
+				writer_hash = prepared->runtime->program->shader_hash;
+			}
+		}
+		if (address_writers != 0) {
+			m_context.GetBufferCache().InvalidateContentRevisions(address_writers == 1 ? writer_hash : 0);
+		}
 	}
 	// State commands only: image transitions and the GDS dependency below go through the barrier
 	// batcher and are recorded at the caller's next flush point (the draw's BeginRendering, the

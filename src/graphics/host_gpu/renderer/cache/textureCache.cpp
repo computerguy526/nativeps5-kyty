@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
+#include "graphics/host_gpu/renderer/metaReadState.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -19,12 +21,19 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryStats.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/htilePrefixRebind.h"
+#include "graphics/host_gpu/renderer/cache/htileSliceClear.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
+#include "graphics/host_gpu/renderer/cache/nanScan.h"
+#include "graphics/host_gpu/renderer/cache/overlapResolve.h"
+#include "graphics/host_gpu/renderer/cache/stencilRecordTarget.h"
 #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
+#include "graphics/host_gpu/renderer/cache/supersededImages.h"
+#include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
 #include "graphics/host_gpu/renderer/drawPrep/imgSide.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
@@ -424,6 +433,50 @@ static bool DccClearKey10Enabled() {
 	return tiles;
 }
 
+// nps5 layerclr KYTY_CMASK_FILL_CLEAR: the aliased-slice decisions (one line per CMASK slice and
+// outcome, at most 64, then the totals every 4096 decisions).
+static void LayerClrTrace(CmaskFillClear::Outcome outcome, std::optional<uint32_t> covering,
+                          uint64_t metadata, uint64_t metadata_size, uint64_t data, uint32_t width,
+                          uint32_t height, uint32_t format, size_t aliases, bool applied,
+                          uint64_t gc_tick) {
+	static std::array<std::atomic<uint64_t>, 4> counts {};
+	static std::atomic<uint64_t>                decisions {0};
+	static std::atomic<uint32_t>                lines {0};
+	counts[static_cast<size_t>(outcome) & 3u].fetch_add(1, std::memory_order_relaxed);
+	const auto n     = decisions.fetch_add(1, std::memory_order_relaxed) + 1u;
+	bool       print = n % 4096u == 0;
+	if (!print && lines.load(std::memory_order_relaxed) < 64) {
+		static std::mutex                   mutex;
+		static std::unordered_set<uint64_t> seen;
+		std::scoped_lock                    lock(mutex);
+		print = seen.insert(metadata ^ (static_cast<uint64_t>(outcome) << 60u) ^
+		                    (applied ? 1ull << 59u : 0ull))
+		            .second &&
+		        lines.fetch_add(1, std::memory_order_relaxed) < 64;
+	}
+	if (!print) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "[layerclr] CMASK 0x%010llx+0x%llx of target 0x%010llx %ux%u vk%u: %s%s (fill %s0x%08x, "
+	             "%zu aliasing images) gc %llu; totals clear %llu no-fill %llu not-cleared %llu of %llu\n",
+	             static_cast<unsigned long long>(metadata),
+	             static_cast<unsigned long long>(metadata_size),
+	             static_cast<unsigned long long>(data), width, height, format,
+	             CmaskFillClear::Name(outcome),
+	             outcome == CmaskFillClear::Outcome::Clear && !applied ? " REJECTED" : "",
+	             covering ? "" : "none ", covering.value_or(0u), aliases,
+	             static_cast<unsigned long long>(gc_tick),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::Clear)].load()),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::NoFill)].load()),
+	             static_cast<unsigned long long>(
+	                 counts[static_cast<size_t>(CmaskFillClear::Outcome::NotCleared)].load()),
+	             static_cast<unsigned long long>(n));
+	std::fflush(stderr);
+}
+
 // DCC/CMASK describe colour surfaces. A lookup of such a description can resolve to an image that
 // holds depth (same memory reused as depth and colour, e.g. Astro Bot's D32S8 targets reused as
 // RG16F DCC targets) or to a stencil plane record. Neither can take a colour clear and the
@@ -474,9 +527,50 @@ void ClearTrace(const char* site, const char* outcome, uint64_t metadata, uint64
 }
 
 // KYTY_WATCH_RANGE: texture-cache operations that write an image overlapping a watched range.
+// nps5 rylight: with the image's format, extent and state (gpu-modified, buffer-modified, alias
+// owner), so alias records of one range can be told apart.
+void ImageWatchDetail(const char* what, const Image& image, uint64_t address, uint64_t size) {
+	if (!WatchRange::Enabled()) return;
+	WatchRange::Note(fmt::format("{} [{} {}x{} gpu {} buf {} owner {}]", what,
+	                             vk::to_string(image.backing.format), image.info.extent.width,
+	                             image.info.extent.height, image.IsGpuModified() ? 1 : 0,
+	                             image.IsBufferModified() ? 1 : 0, image.alias_owner ? 1 : 0)
+	                     .c_str(),
+	                 address, size);
+}
+
 void ImageWatch(const char* what, const Image& image) {
 	if (WatchRange::Enabled())
-		WatchRange::Note(what, image.info.data.address, image.info.data.size);
+		ImageWatchDetail(what, image, image.info.data.address, image.info.data.size);
+}
+
+// nps5 rylight KYTY_ALIAS_WRITE_SUPERSEDES=1 (default off, read once): a whole GPU write of one
+// record of a texel grid (CommitGpuWrite) ends the pending buffer bytes of the other records of
+// the same grid (same guest range, SameAliasGrid, same samples). Those bytes are older than the
+// write; the record takes this write's contents through the alias sync from the new owner instead
+// of uploading them at its next bind. Seen: a scene-colour target kept as an R32UI storage record
+// (written by tiled lighting) and a B10G11R11 target record; a buffer write over the range marked
+// both as taking the buffer bytes, the lighting rewrote the R32UI record, and the target record
+// uploaded the older buffer bytes at its next bind (hard-edged blocks).
+static bool AliasWriteSupersedesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ALIAS_WRITE_SUPERSEDES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// nps5 rylight KYTY_META_DROP_COVERED=1 (default off, read once): a whole GPU write of a colour or
+// storage image erases the HTILE registrations whose base lies inside the image's guest range
+// when their depth target is gone or was not used in this or the previous guest frame: transient
+// memory reused by a newer surface, whose fills must not be taken as metadata clears any more (a
+// 5.5 MB fill whose base equals such a stale key was consumed as a clear).
+static bool MetaDropCoveredEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_META_DROP_COVERED");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
 }
 
 bool ColourMetadataTargetsDepth(const char* site, ImageId id, const Image& image) {
@@ -2384,6 +2478,30 @@ bool TextureCache::GpuWritePartialCandidate(const Image& image) {
 	return true;
 }
 
+StencilWritePartial::Facts TextureCache::StencilPartialFacts(ImageId id, const Image& image) const {
+	StencilWritePartial::Facts f;
+	f.gate   = StencilWritePartial::Enabled();
+	f.record = static_cast<bool>(image.depth_id);
+	if (!f.gate || !f.record) return f;
+	const auto* depth = m_slot_images.try_get(image.depth_id);
+	f.depth_alive     = depth != nullptr;
+	f.holder          = depth != nullptr && depth->stencil_holder == id;
+	f.plane_swaps     = PreserveStencilEnabled();
+	f.registered      = image.registered && !image.info.data.Empty();
+	f.resident        = image.FullyResident();
+	f.single_sample   = image.info.samples == 1 && depth != nullptr && depth->info.samples == 1 &&
+	                  depth->backing.samples == 1;
+	f.cpu_dirty    = image.IsCpuDirty() || image.HasKeptDirty();
+	f.self_written = image.IsGpuModified();
+	f.uploaded     = image.WasEverUploaded();
+	return f;
+}
+
+bool TextureCache::StencilPartialCandidate(ImageId id, const Image& image) const {
+	return StencilWritePartial::PartialRefresh(StencilPartialFacts(id, image), image.IsBufferModified(),
+	                                           image.gpu_write.active, !image.gpu_write.ranges.empty());
+}
+
 void TextureCache::NoteRefreshSync(ImageId id, bool gpu_partial) {
 	auto& image = m_slot_images[id];
 	if (gpu_partial) {
@@ -2748,110 +2866,234 @@ bool TextureCache::DebugDumpImage(uint64_t address, uint32_t want_width, uint32_
 
 bool TextureCache::DebugNanScan(uint64_t address, uint32_t want_width, uint32_t want_height,
                                 const std::string& label) {
-	std::scoped_lock lock {m_lock};
-	ImageId          found {};
+	// v2 (nps5 rynan, cache/nanScan.h): rows over the whole height, slices / layers, every
+	// non-depth image at the address with the wanted extent (aliases of other formats), and the
+	// census line (NaN / Inf / huge / negative, max, box of the bad texels).
+	static const NanScan::Config config =
+	    NanScan::ParseConfig(std::getenv("KYTY_NAN_SCAN_ROWS"), std::getenv("KYTY_NAN_SCAN_SLICES"),
+	                         std::getenv("KYTY_NAN_SCAN_VERBOSE"));
+	std::scoped_lock     lock {m_lock};
+	ImageId              found {};
+	std::vector<ImageId> exact;
 	FindImagesInRegion(address, 1, false).ForEach([&](ImageId id) {
 		const auto& image = m_slot_images[id];
 		if (image.info.data.address != address || image.depth_id) return;
-		if (!found ||
-		    (image.info.extent.width == want_width && image.info.extent.height == want_height)) {
-			found = id;
+		if (!found) found = id;
+		if (image.info.extent.width == want_width && image.info.extent.height == want_height &&
+		    std::find(exact.begin(), exact.end(), id) == exact.end()) {
+			exact.push_back(id);
 		}
 	});
-	if (!found) {
-		return false;
+	if (exact.empty() && found) exact.push_back(found);
+	bool scanned = false;
+	for (const auto id: exact) {
+		auto&          image  = m_slot_images[id];
+		const auto     format = image.backing.format;
+		const auto     name   = vk::to_string(format);
+		const auto     block  = vk::blockExtent(format);
+		const auto     kind   = NanScan::Classify(format == vk::Format::eB10G11R11UfloatPack32,
+		                                          name.find("Sfloat") != std::string::npos,
+		                                          vk::blockSize(format), vk::componentCount(format));
+		if (kind.kind == NanScan::Kind::None || image.info.samples != 1 ||
+		    image.backing.samples != 1 || image.info.IsDepth() || block[0] != 1 || block[1] != 1 ||
+		    image.native_first != 0 || image.backing.image == nullptr) {
+			continue;
+		}
+		// The native image's own extent (mip 0 = guest level 0 since native_first == 0).
+		const uint32_t width  = image.backing.extent.width;
+		const uint32_t height = image.backing.extent.height;
+		const bool     volume = image.backing.image_type == vk::ImageType::e3D;
+		const uint32_t depth  = volume ? std::max(image.backing.extent.depth, 1u)
+		                               : std::max(image.backing.layers, 1u);
+		const auto     rows   = NanScan::Spread(height, config.rows);
+		auto           slices = NanScan::Spread(depth, config.slices);
+		if (rows.empty() || slices.empty() || width == 0) continue;
+		const uint64_t                   stride = NanScan::RowStride(width, kind.bytes);
+		std::vector<vk::BufferImageCopy> copies;
+		copies.reserve(rows.size() * slices.size());
+		for (const auto z: slices) {
+			for (const auto y: rows) {
+				vk::BufferImageCopy copy {};
+				copy.bufferOffset     = stride * copies.size();
+				copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, volume ? 0u : z, 1};
+				copy.imageOffset      = vk::Offset3D {0, static_cast<int32_t>(y),
+                                                 volume ? static_cast<int32_t>(z) : 0};
+				copy.imageExtent      = vk::Extent3D {width, 1, 1};
+				copies.push_back(copy);
+			}
+		}
+		const uint64_t size   = stride * copies.size();
+		auto           buffer = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download,
+                                                0, vk::BufferUsageFlagBits::eTransferDst,
+                                                Common::AlignUp(size, uint64_t {4}));
+		image.Download({copies.data(), copies.size()}, buffer->Handle(), 0, size);
+		vk::MemoryBarrier2 to_host {};
+		to_host.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		to_host.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+		to_host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+		to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+		vk::DependencyInfo dependency {};
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &to_host;
+		m_scheduler.Current().HelperSink().pipelineBarrier2(dependency);
+		const auto line = fmt::format("{} base 0x{:x} id {} {}x{}x{} {} rows {} slices {}{}", label,
+		                              address, id.index, width, height, depth, name, rows.size(),
+		                              slices.size(), image.resident_first != 0 ? " nonresident" : "");
+		const bool small   = uint64_t {width} * height <= 16;
+		const bool verbose = config.verbose;
+		m_scheduler.DeferOperation(
+		    [buffer, size, line, kind, stride, width, rows, slices, small, verbose] {
+			    buffer->Invalidate(0, size);
+			    const auto*      data = buffer->Mapped().data();
+			    NanScan::Census  census;
+			    size_t           k = 0;
+			    for (const auto z: slices) {
+				    for (const auto y: rows) {
+					    NanScan::AddRow(census, kind, data + stride * k, width, y, z);
+					    k++;
+				    }
+			    }
+			    if (census.Bad() || verbose) {
+				    std::printf("NanScan: %s: %s\n", line.c_str(),
+				                NanScan::Describe(census, small).c_str());
+			    }
+		    });
+		scanned = true;
 	}
-	auto&          image  = m_slot_images[found];
-	const auto     format = image.backing.format;
-	const auto     name   = vk::to_string(format);
-	const uint32_t bytes  = vk::blockSize(format);
-	const uint32_t comps  = vk::componentCount(format);
-	const bool     packed = format == vk::Format::eB10G11R11UfloatPack32;
-	const bool     sfloat = name.find("Sfloat") != std::string::npos && comps != 0 &&
-	                        (bytes / comps == 2 || bytes / comps == 4);
-	if (image.info.samples != 1 || (!packed && !sfloat) || image.info.IsDepth()) {
-		return false;
-	}
-	const uint32_t width  = image.info.extent.width;
-	const uint32_t height = image.info.extent.height;
-	// Rows 30 %..60 % of the height in 8 bands of 2 rows: the torii, the hat and the village.
-	constexpr uint32_t                     Bands      = 8;
-	constexpr uint32_t                     Rows       = 2;
-	const uint64_t                         band_bytes = uint64_t {width} * Rows * bytes;
-	std::array<vk::BufferImageCopy, Bands> copies {};
-	uint32_t                               count = 0;
-	for (uint32_t b = 0; b < Bands; b++) {
-		const uint32_t y = static_cast<uint32_t>(uint64_t {height} * (30u + b * 4u) / 100u);
-		if (y + Rows > height) continue;
-		auto& copy            = copies[count];
-		copy.bufferOffset     = band_bytes * count;
-		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-		copy.imageOffset      = vk::Offset3D {0, static_cast<int32_t>(y), 0};
-		copy.imageExtent      = vk::Extent3D {width, Rows, 1};
-		count++;
-	}
-	if (count == 0) {
-		return false;
-	}
-	const uint64_t size = band_bytes * count;
-	auto buffer = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
-	                                       vk::BufferUsageFlagBits::eTransferDst,
-	                                       Common::AlignUp(size, uint64_t {4}));
-	image.Download({copies.data(), count}, buffer->Handle(), 0, size);
-	vk::MemoryBarrier2 to_host {};
-	to_host.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	to_host.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
-	to_host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
-	to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
-	vk::DependencyInfo dependency {};
-	dependency.memoryBarrierCount = 1;
-	dependency.pMemoryBarriers    = &to_host;
-	m_scheduler.Current().HelperSink().pipelineBarrier2(dependency);
-	const auto line = fmt::format("{} base 0x{:x} {}x{} {}", label, address, width, height, name);
-	m_scheduler.DeferOperation([buffer, size, line, packed, bytes, comps] {
-		buffer->Invalidate(0, size);
-		const auto* data   = buffer->Mapped().data();
-		uint64_t    nan    = 0;
-		uint64_t    inf    = 0;
-		uint64_t    texels = size / bytes;
-		const auto  half   = [&](uint16_t v) {
-			if ((v & 0x7c00u) == 0x7c00u) ((v & 0x3ffu) != 0 ? nan : inf)++;
-		};
-		const auto single = [&](uint32_t v) {
-			if ((v & 0x7f800000u) == 0x7f800000u) ((v & 0x7fffffu) != 0 ? nan : inf)++;
-		};
-		if (packed) {
-			for (uint64_t at = 0; at + 4 <= size; at += 4) {
-				uint32_t v = 0;
-				std::memcpy(&v, data + at, 4);
-				const uint32_t channels[3] = {v & 0x7ffu, (v >> 11u) & 0x7ffu, (v >> 22u) & 0x3ffu};
-				const uint32_t mant[3]     = {0x3fu, 0x3fu, 0x1fu};
-				const uint32_t shift[3]    = {6u, 6u, 5u};
-				for (int c = 0; c < 3; c++) {
-					if ((channels[c] >> shift[c]) == 0x1fu)
-						((channels[c] & mant[c]) != 0 ? nan : inf)++;
+	return scanned;
+}
+
+bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width,
+                                      uint32_t want_height, const std::string& prefix) {
+	std::scoped_lock     lock {m_lock};
+	ImageId              found {};
+	std::vector<ImageId> exact;
+	FindImagesInRegion(address, 1, false).ForEach([&](ImageId id) {
+		const auto& image = m_slot_images[id];
+		if (image.info.data.address != address || image.depth_id) return;
+		if (!found) found = id;
+		if (image.info.extent.width == want_width && image.info.extent.height == want_height &&
+		    std::find(exact.begin(), exact.end(), id) == exact.end()) {
+			exact.push_back(id);
+		}
+	});
+	if (exact.empty() && found) exact.push_back(found);
+	bool dumped = false;
+	for (const auto id: exact) {
+		auto&          image  = m_slot_images[id];
+		const auto     format = image.backing.format;
+		const auto     block  = vk::blockExtent(format);
+		const uint32_t bytes  = vk::blockSize(format);
+		if (image.info.samples != 1 || image.backing.samples != 1 || image.info.IsDepth() ||
+		    bytes == 0 || block[0] == 0 || block[1] == 0 || image.native_first != 0 ||
+		    image.backing.image == nullptr) {
+			std::printf("DrawDump image 0x%" PRIx64 " id %u: not dumpable (vk%u samples %u native_first %u)\n",
+			     address, id.index, static_cast<uint32_t>(format), image.info.samples,
+			     image.native_first);
+			continue;
+		}
+		const bool     volume = image.backing.image_type == vk::ImageType::e3D;
+		const uint32_t width  = image.backing.extent.width;
+		const uint32_t height = image.backing.extent.height;
+		const uint32_t depth  = volume ? std::max(image.backing.extent.depth, 1u) : 1u;
+		const uint32_t layers = volume ? 1u : std::min(std::max(image.backing.layers, 1u), 64u);
+		const uint64_t row    = uint64_t {(width + block[0] - 1) / block[0]} * bytes;
+		const uint64_t slice  = row * ((height + block[1] - 1) / block[1]);
+		const uint64_t size   = slice * depth * layers;
+		if (size == 0 || size > (uint64_t {256} << 20u)) continue;
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, layers};
+		copy.imageExtent      = vk::Extent3D {width, height, depth};
+		auto buffer = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                       vk::BufferUsageFlagBits::eTransferDst,
+		                                       Common::AlignUp(size, uint64_t {4}));
+		image.Download({&copy, 1}, buffer->Handle(), 0, size);
+		vk::MemoryBarrier2 to_host {};
+		to_host.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		to_host.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+		to_host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+		to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+		vk::DependencyInfo dependency {};
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &to_host;
+		m_scheduler.Current().HelperSink().pipelineBarrier2(dependency);
+		const auto path = fmt::format("{}_{:x}_i{}_{}x{}x{}_vk{}_b{}_t{}", prefix, address, id.index,
+		                              width, height, volume ? depth : layers,
+		                              static_cast<uint32_t>(format), bytes,
+		                              static_cast<uint32_t>(image.info.tile_mode));
+		// The guest bytes as they are now (tiled), for an offline detile check.
+		const uint64_t guest_size = std::min<uint64_t>(image.info.data.size, uint64_t {64} << 20u);
+		if (guest_size != 0) {
+			std::vector<uint8_t> guest(guest_size);
+			if (LibKernel::Memory::TryReadBacking(address, guest.data(), guest_size)) {
+				if (std::FILE* file = std::fopen((path + ".guest").c_str(), "wb"); file != nullptr) {
+					std::fwrite(guest.data(), 1, guest.size(), file);
+					std::fclose(file);
 				}
 			}
-		} else if (bytes / comps == 2) {
-			for (uint64_t at = 0; at + 2 <= size; at += 2) {
-				uint16_t v = 0;
-				std::memcpy(&v, data + at, 2);
-				half(v);
+		}
+		std::printf("DrawDump image 0x%" PRIx64 " id %u %ux%ux%u %s vk%u type %u tile %u levels %u guest "
+		     "0x%" PRIx64 " bytes, cpu-dirty %d gpu-modified %d buffer-modified %d -> %s.raw\n",
+		     address, id.index, width, height, volume ? depth : layers,
+		     volume ? "volume" : "layers", static_cast<uint32_t>(format),
+		     static_cast<uint32_t>(image.info.type), static_cast<uint32_t>(image.info.tile_mode),
+		     image.info.resources.levels, image.info.data.size, image.IsCpuDirty() ? 1 : 0,
+		     image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0, path.c_str());
+		m_scheduler.DeferOperation([buffer, size, path] {
+			buffer->Invalidate(0, size);
+			if (std::FILE* file = std::fopen((path + ".raw").c_str(), "wb"); file != nullptr) {
+				std::fwrite(buffer->Mapped().data(), 1, size, file);
+				std::fclose(file);
 			}
+		});
+		dumped = true;
+	}
+	return dumped;
+}
+
+// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp): the dual-render verifier's target copies.
+uint64_t TextureCache::KillExitPrepare(std::span<KillExitTarget> targets) {
+	std::scoped_lock lock {m_lock};
+	uint64_t         total = 0;
+	for (auto& t: targets) {
+		auto* image = m_slot_images.try_get(t.id);
+		if (image == nullptr || image->native_first != 0 || image->info.IsDepth() ||
+		    image->backing.samples != 1 || t.layer_count != 1 || t.width == 0 || t.height == 0) {
+			return 0;
+		}
+		const auto format = image->backing.format;
+		// (A colour attachment is never block-compressed.)
+		if (vk::componentCount(format) == 0) return 0;
+		t.bytes     = vk::blockSize(format);
+		t.vk_format = static_cast<uint32_t>(format);
+		if (t.bytes == 0) return 0;
+		t.offset = Common::AlignUp(total, uint64_t {256});
+		t.size   = uint64_t {t.width} * t.height * t.bytes;
+		total    = t.offset + t.size;
+	}
+	return total;
+}
+
+void TextureCache::KillExitCopy(std::span<const KillExitTarget> targets, vk::Buffer buffer,
+                                uint64_t size, bool to_buffer, vk::CommandBuffer identity) {
+	std::scoped_lock lock {m_lock};
+	for (const auto& t: targets) {
+		auto* image = m_slot_images.try_get(t.id);
+		EXIT_IF(image == nullptr || t.offset + t.size > size);
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = t.offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, t.base_level, t.base_layer, 1};
+		copy.imageOffset      = vk::Offset3D {0, 0, 0};
+		copy.imageExtent      = vk::Extent3D {t.width, t.height, 1};
+		if (to_buffer) {
+			image->Download({&copy, 1}, buffer, t.offset, t.size);
 		} else {
-			for (uint64_t at = 0; at + 4 <= size; at += 4) {
-				uint32_t v = 0;
-				std::memcpy(&v, data + at, 4);
-				single(v);
-			}
+			image->Upload({&copy, 1}, buffer, t.offset, t.size);
 		}
-		if (nan != 0 || inf != 0) {
-			std::printf("NanScan: %s: nan %llu inf %llu of %llu texels sampled\n", line.c_str(),
-			            static_cast<unsigned long long>(nan), static_cast<unsigned long long>(inf),
-			            static_cast<unsigned long long>(texels));
-		}
-	});
-	return true;
+		image->Transit(image->binding.attachment_layout, image->binding.attachment_access,
+		               ImageSubresourceRange {t.base_level, t.level_count, t.base_layer, t.layer_count},
+		               identity, false);
+	}
 }
 
 // KYTY_PASS_DUMP: one texel of a sampled row as float RGBA (raw integer values for integer
@@ -5281,6 +5523,50 @@ ImageId TextureCache::GrowDepthTarget(const ImageInfo& requested, ImageId cached
 	return grown_id;
 }
 
+// KYTY_TEXCACHE_OVERLAP_RESOLVE (overlapResolve.h): an ImageInfo as the pure rules see it.
+static OverlapResolve::Desc OverlapResolveDesc(const ImageInfo& info) {
+	OverlapResolve::Desc d;
+	d.address         = info.data.address;
+	d.size            = info.data.size;
+	d.width           = info.extent.width;
+	d.height          = info.extent.height;
+	d.depth           = info.extent.depth;
+	d.pitch           = info.pitch;
+	d.levels          = info.resources.levels;
+	d.guest_levels    = info.GuestLevels();
+	d.layers          = info.resources.layers;
+	d.pixel_format    = static_cast<uint32_t>(info.pixel_format);
+	d.guest_format    = static_cast<uint32_t>(info.guest_format);
+	d.type            = static_cast<uint32_t>(info.type);
+	d.tile            = static_cast<uint32_t>(info.tile_mode);
+	d.bytes_per_block = info.bytes_per_block;
+	d.samples         = info.samples;
+	d.mip0_offset     = info.mip_layout[0].offset;
+	d.mip0_size       = info.mip_layout[0].size;
+	return d;
+}
+
+// One line with both descriptions and the cached image's state (stdout: run.out).
+static void LogOverlapResolve(const char* what, uint64_t n, uint32_t binding,
+                              const OverlapResolve::Desc& requested, const OverlapResolve::Desc& cached,
+                              OverlapResolve::Cause cause, const Image& image, ImageId cached_id,
+                              uint64_t frame_now, bool safe_to_delete) {
+	char r[320];
+	char c[320];
+	(void)OverlapResolve::FormatDesc(r, sizeof(r), requested);
+	(void)OverlapResolve::FormatDesc(c, sizeof(c), cached);
+	const auto& u = image.usage;
+	std::printf("TexOverlapResolve %s #%" PRIu64 " cause=%s binding=%u requested[%s] cached[%s id=%u.%u "
+	            "usage=%s%s%s%s%s gpu=%d buf=%d target=%d bound=%d depth_id=%d age_frames=%" PRIu64 " safe=%d]\n",
+	            what, n, OverlapResolve::CauseName(cause), binding, r, c, cached_id.index,
+	            cached_id.generation, u.texture ? "t" : "", u.storage ? "s" : "", u.render_target ? "r" : "",
+	            u.depth_target ? "d" : "", u.video_out ? "v" : "", image.IsGpuModified() ? 1 : 0,
+	            image.IsBufferModified() ? 1 : 0, image.binding.is_target ? 1 : 0, image.binding.is_bound ? 1 : 0,
+	            image.depth_id ? 1 : 0, frame_now - std::min(frame_now, image.frame_accessed_last),
+	            safe_to_delete ? 1 : 0);
+	std::fflush(stdout);
+}
+
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
                                                          ImageId merged_id) {
@@ -5400,12 +5686,54 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
+			// KYTY_TEXCACHE_OVERLAP_RESOLVE: census of the reverse order (unchanged behaviour).
+			if (OverlapResolve::Enabled()) [[unlikely]] {
+				const auto r = OverlapResolveDesc(requested);
+				const auto c = OverlapResolveDesc(cached.info);
+				if (OverlapResolve::ReverseDeclared(r, c)) {
+					static std::atomic<uint64_t> reverse {0};
+					const auto n = reverse.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (OverlapResolve::LogThis(n)) {
+						LogOverlapResolve("reverse (cached image taken, unchanged)", n,
+						                  static_cast<uint32_t>(binding), r, c,
+						                  OverlapResolve::CauseOf(r, c), cached, cached_id,
+						                  m_frame.load(std::memory_order_relaxed), safe_to_delete);
+					}
+				}
+			}
 			const auto result_id = merged_id ? merged_id : cached_id;
 			const auto result    = m_slot_images.try_get(result_id);
 			return {result != nullptr && ImageViewOps::FormatsCompatible(result->info.pixel_format,
 			                                                             requested.pixel_format)
 			            ? result_id
 			            : ImageId {}};
+		}
+		// KYTY_TEXCACHE_OVERLAP_RESOLVE (overlapResolve.h): same host description, larger guest range (a different
+		// declared level count under the mip clamp): separate guest layouts, as the tile-mode rule above. Off: the
+		// abort, with both descriptions printed first.
+		{
+			const auto r       = OverlapResolveDesc(requested);
+			const auto c       = OverlapResolveDesc(cached.info);
+			const auto verdict = OverlapResolve::Decide(OverlapResolve::Enabled(), r, c);
+			const auto frame   = m_frame.load(std::memory_order_relaxed);
+			if (verdict.action == OverlapResolve::Action::Separate) {
+				static std::atomic<uint64_t> resolved {0};
+				const auto n = resolved.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (OverlapResolve::LogThis(n)) {
+					LogOverlapResolve(safe_to_delete ? "separate (cached retired)"
+					                                 : "separate (cached kept, in use)",
+					                  n, static_cast<uint32_t>(binding), r, c, verdict.cause, cached,
+					                  cached_id, frame, safe_to_delete);
+				}
+				note_timed(); // a time-dependent decision (safe_to_delete)
+				if (safe_to_delete) {
+					FreeImage(cached_id, HangTrace::ImageFreeReason::OverlapLayout);
+				}
+				return {merged_id};
+			}
+			LogOverlapResolve("abort (KYTY_TEXCACHE_OVERLAP_RESOLVE off)", 1,
+			                  static_cast<uint32_t>(binding), r, c, verdict.cause, cached, cached_id,
+			                  frame, safe_to_delete);
 		}
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
@@ -5832,7 +6160,8 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 	bool       guest_refresh = false;
 	// KYTY_IMAGE_PARTIAL_GPU_WRITE: only GPU buffer writes over known ranges changed the image's
 	// bytes; it moves bytes through the buffer for those ranges only (UploadGpuWrittenRanges).
-	const bool gpu_partial_candidate = upload && GpuWritePartialCandidate(image);
+	const bool gpu_partial_candidate =
+	    upload && (GpuWritePartialCandidate(image) || StencilPartialCandidate(id, image));
 	// KYTY_ALIAS_REBUILD_PARTIAL: replaces the owned-byte round trip of MaterializeForRebuild when
 	// it applies (it moves the bytes the rebuild needs itself, including the other images' ones for
 	// a read).
@@ -5876,6 +6205,19 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
 			if (!partial.done) {
 				// Nothing was recorded or moved: the whole rebuild as without the switch.
 				MaterializeForRebuild(id, intent);
+			}
+			// KYTY_STENCIL_WRITE_PARTIAL: how often a stencil plane keeps its draw-written stencil (census).
+			if (image.depth_id && StencilWritePartial::Enabled()) [[unlikely]] {
+				static std::atomic<uint64_t> kept {0}, whole {0};
+				const auto                   n = (partial.done ? kept : whole).fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n <= 4 || std::has_single_bit(n)) {
+					LOGF("StencilWritePartial: plane 0x%" PRIx64 "+0x%" PRIx64 " of depth %u.%u: %s (%" PRIu64
+					     " bytes over %zu written ranges); totals partial %" PRIu64 " whole %" PRIu64 "\n",
+					     image.info.data.address, image.info.data.size, image.depth_id.index, image.depth_id.generation,
+					     partial.done ? "partial refresh" : "whole refresh (fallback)", partial.bytes,
+					     image.gpu_write.ranges.size(), kept.load(std::memory_order_relaxed),
+					     whole.load(std::memory_order_relaxed));
+				}
 			}
 		} else if (image.HasKeptDirty()) {
 			// KYTY_IMAGE_GPU_KEEP: only the subresources over the replaced bytes.
@@ -6619,6 +6961,12 @@ bool TextureCache::VerifyCleanChunks(Image& image) {
 // KYTY_DCC_GPU_VIDEOOUT (default off; live): TryMaterializeGpuDccClear.
 static Live::Switch g_dcc_gpu_video_out("KYTY_DCC_GPU_VIDEOOUT", Live::ParseDefaultOff);
 
+// nps5 ryS3: KYTY_DCC_ALIAS_EXACT=0|1|verify (default 0, live; cache/dccAliasExact.h). ryS3b: its
+// inspections are watched and reused, and a reuse leaves a repeat-lookup certificate (the memo).
+static Live::Switch g_dcc_alias_exact("KYTY_DCC_ALIAS_EXACT", &DccAliasExact::ParseLive);
+// The variable was present at startup (any value): the 10 s line reports from the start.
+static const bool g_dcc_alias_exact_present = std::getenv("KYTY_DCC_ALIAS_EXACT") != nullptr;
+
 Profiler::FrameEvent TextureCache::TryMaterializeGpuDccClear(ImageId id, const ImageDesc& desc,
                                                               uint32_t metadata_base_layer) {
 	using Event = Profiler::FrameEvent;
@@ -6675,7 +7023,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuDccClear(ImageId id, const I
 // target whose range covers that target's DCC bytes; it is GPU-modified, so =1 keeps that
 // inspection on the CPU (a drain per bind). Accuracy cost: bytes of the metadata such an image
 // wrote and has not written back would be missed by the inspection (the buffer copy is read).
-bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased) {
+bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased, bool* exact) {
 	const auto images = FindImagesInRegion(range.address, range.size, false);
 	if (images.size() == 0) {
 		return false;
@@ -6686,6 +7034,75 @@ bool TextureCache::MetadataAliasBlocks(ImageId id, GuestRange range, bool* alias
 	}();
 	// KYTY_DCC_GPU_WIDE 1 (textureCache.h): as =2.
 	const int relaxed = (DccGpuWide() & 1u) != 0 ? 2 : relaxed_env;
+	// nps5 ryS3: KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h) replaces the =0 / =1 rules (=2 and
+	// KYTY_DCC_GPU_WIDE 1 keep theirs): accept unless the target or an owner of metadata bytes
+	// lies over the metadata.
+	if (const auto mode = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	    mode != DccAliasExact::Mode::Off && relaxed != 2) {
+		std::array<DccAliasExact::Alias, 16> facts {};
+		size_t                               n          = 0;
+		bool                                 overflowed = false;
+		uint64_t                             non_owners = 0;
+		for (const auto other: images) {
+			const auto*          image = m_slot_images.try_get(other);
+			DccAliasExact::Alias fact;
+			fact.is_target = other == id;
+			if (image != nullptr) {
+				fact.gpu_modified        = image->IsGpuModified();
+				fact.owns_metadata_bytes = image->OwnsBytesIn(range.address, range.size);
+			}
+			non_owners += fact.gpu_modified && !fact.owns_metadata_bytes ? 1u : 0u;
+			if (n < facts.size()) {
+				facts[n++] = fact;
+			} else if (fact.is_target || fact.owns_metadata_bytes) {
+				facts[facts.size() - 1] = fact; // keep a refusing fact when the list is long
+				overflowed              = true;
+			}
+		}
+		const auto verdict = DccAliasExact::Decide(std::span(facts.data(), n));
+		// One inspection asks up to three times (before the reuse check and in both eligibility
+		// checks); a refusal ends it, an acceptance sets *exact: count the first ask only.
+		if (exact == nullptr || !*exact) {
+			m_dcc_alias_exact.Note(verdict);
+			m_dcc_alias_exact.gpu_modified_non_owners += non_owners;
+		}
+		if (verdict == DccAliasExact::Verdict::Accept) {
+			if (aliased != nullptr) {
+				*aliased = true;
+			}
+			if (exact != nullptr) {
+				*exact = true;
+			}
+			return false;
+		}
+		// The first refusals of each kind, with every image over the metadata.
+		static std::atomic<uint32_t> logged[3] {};
+		if (logged[static_cast<size_t>(verdict)].fetch_add(1, std::memory_order_relaxed) < 6) {
+			std::fprintf(stderr,
+			             "DccAliasExact: metadata 0x%016" PRIx64 "+0x%" PRIx64
+			             " kept on the CPU path (%s)%s:",
+			             range.address, range.size,
+			             verdict == DccAliasExact::Verdict::RefuseTarget ? "the target overlaps it"
+			                                                             : "an image owns its bytes",
+			             overflowed ? " (more than 16 images)" : "");
+			for (const auto other: images) {
+				const auto* image = m_slot_images.try_get(other);
+				if (image == nullptr) {
+					continue;
+				}
+				std::fprintf(stderr,
+				             " [data 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt=%u target=%d gpu_mod=%d "
+				             "owns=%d buf_mod=%d cpu_dirty=%d]",
+				             image->info.data.address, image->info.data.size, image->info.extent.width,
+				             image->info.extent.height, static_cast<uint32_t>(image->backing.format),
+				             other == id ? 1 : 0, image->IsGpuModified() ? 1 : 0,
+				             image->OwnsBytesIn(range.address, range.size) ? 1 : 0,
+				             image->IsBufferModified() ? 1 : 0, image->IsCpuDirty() ? 1 : 0);
+			}
+			std::fprintf(stderr, "\n");
+		}
+		return true;
+	}
 	if (relaxed == 0) {
 		return true;
 	}
@@ -6736,7 +7153,12 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	// KYTY_DCC_GPU_WIDE (textureCache.h): what this inspection was accepted through.
 	bool        wide_aliased  = false;
 	bool        wide_mismatch = false;
+	bool        alias_exact   = false; // accepted through KYTY_DCC_ALIAS_EXACT (ryS3)
 	bool        watch_reused  = false; // reused only through the metadata watch (KYTY_DCC_GPU_WIDE)
+	// nps5 ryS3b: the switch for this whole decision, and its memo outcome for MaterializeDccClear.
+	const auto exact_mode     = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	const bool exact_verify_on = exact_mode == DccAliasExact::Mode::Verify;
+	m_dcc_alias_exact_reused   = false;
 	const auto& view = desc.view_info;
 	if (!helper.Available()) {
 		return Event::DccFallbackDisabled;
@@ -6763,7 +7185,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	};
 	{
 		std::scoped_lock lock {m_lock};
-		if (MetadataAliasBlocks(id, range, &wide_aliased)) {
+		if (MetadataAliasBlocks(id, range, &wide_aliased, &alias_exact)) {
 			return Event::DccFallbackMetadataAliased;
 		}
 		// A retained inspection of an unchanged slice leaves consumed keys (0xFF), nonuniform
@@ -6775,7 +7197,8 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		// watch, BufferCache::MetadataUnwritten) as unchanged: the buffer's content revision moves
 		// with any write anywhere in the buffer, and every binding would inspect again.
 		bool       reusable = !keep_keys;
-		const bool watched  = DccGpuWide() != 0;
+		// nps5 ryS3b: also with KYTY_DCC_ALIAS_EXACT (its inspections are watched below).
+		const bool watched  = DccAliasExact::ReuseByWatch(DccGpuWide(), exact_mode);
 		for (uint32_t slice = 0; reusable && slice < count; ++slice) {
 			const auto metadata = slice_range(slice);
 			const auto revision = m_buffer_cache.GetContentRevision(metadata.address, metadata.size);
@@ -6792,16 +7215,26 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		// KYTY_DCC_GPU_WIDE_VERIFY: a reuse through the watch is checked below against the bytes
 		// (after a drain): a retained inspection left them deciding "no clear" (consumed keys,
 		// nonuniform bytes or a rejected code); a clear there means the watch missed a write.
-		if (reusable && !(watch_reused && m_dcc_gpu_wide_verify != 0)) {
+		// KYTY_DCC_ALIAS_EXACT=verify checks its watch reuses the same way.
+		if (reusable && !(watch_reused && (m_dcc_gpu_wide_verify != 0 || exact_verify_on))) {
 			if (!cmask) {
 				m_gpu_dcc_reuses += count;
 				Profiler::CountFrameEvent(Event::DccGpuReuses, count);
 			}
+			if (exact_mode != DccAliasExact::Mode::Off) {
+				m_dcc_alias_exact.reuses++;
+				m_dcc_alias_exact_reused =
+				    DccAliasExact::CertifyReuse(true, alias_exact || watch_reused, keep_keys);
+			}
 			return Event::DccGpuReuses;
 		}
 	}
-	if (watch_reused && m_dcc_gpu_wide_verify != 0) {
-		m_buffer_cache.ReadMemory(range.address, range.size, false);
+	if (watch_reused && (m_dcc_gpu_wide_verify != 0 || exact_verify_on)) {
+		{
+			const CpGaps::SiteScope site(cmask ? CpGaps::Site::CmaskReadback
+			                                   : CpGaps::Site::DccReadback);
+			m_buffer_cache.ReadMemory(range.address, range.size, false);
+		}
 		std::vector<uint8_t> bytes(slice_size);
 		uint32_t             wrong = 0;
 		bool                 all   = true;
@@ -6826,10 +7259,18 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		}
 		if (all) {
 			m_dcc_wide_totals.verify_checks.fetch_add(count, std::memory_order_relaxed);
+			if (exact_verify_on) {
+				m_dcc_alias_exact_verify.checks.fetch_add(count, std::memory_order_relaxed);
+				m_dcc_alias_exact_verify.mismatches.fetch_add(wrong, std::memory_order_relaxed);
+			}
 			if (wrong == 0) {
 				if (!cmask) {
 					m_gpu_dcc_reuses += count;
 					Profiler::CountFrameEvent(Event::DccGpuReuses, count);
+				}
+				if (exact_mode != DccAliasExact::Mode::Off) {
+					m_dcc_alias_exact.reuses++;
+					m_dcc_alias_exact_reused = DccAliasExact::CertifyReuse(true, true, keep_keys);
 				}
 				return Event::DccGpuReuses;
 			}
@@ -6850,6 +7291,12 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	if (ImageRangeOverlaps(range, desc.info.data)) {
 		return Event::DccFallbackMetadataAliased;
 	}
+	// nps5 ryS3b: the command processor's GPU waits while recording this inspection (refresh,
+	// buffer acquisition, the helper), without a verify readback's (excluded below).
+	const uint64_t waits_before   = MasterSemaphore::ThreadWaits();
+	const uint64_t wait_ns_before = MasterSemaphore::ThreadWaitNs();
+	uint64_t       verify_waits   = 0;
+	uint64_t       verify_wait_ns = 0;
 	// KYTY_DCC_GPU_REFRESH (textureCache.h): a DCC image that is registered, matches the view and
 	// is fully resident is accepted while waiting for a refresh or not GPU-owned; it is refreshed
 	// right before the inspection, as the CPU fallback's ClearImage refreshes it.
@@ -6902,7 +7349,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 			case Support::Format: return Event::DccFallbackFormat;
 			case Support::Unsupported: return Event::DccFallbackUnsupported;
 		}
-		if (MetadataAliasBlocks(id, range, &wide_aliased)) {
+		if (MetadataAliasBlocks(id, range, &wide_aliased, &alias_exact)) {
 			return Event::DccFallbackMetadataAliased;
 		}
 		return std::nullopt;
@@ -6941,9 +7388,20 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	// KYTY_DCC_GPU_WIDE_VERIFY: the CPU fallback's decision per slice, from the bytes it would read
 	// (after the same drain), for an inspection accepted only through KYTY_DCC_GPU_WIDE.
 	const bool           wide_used = wide_aliased || wide_mismatch || keep_keys;
+	// KYTY_DCC_ALIAS_EXACT=verify: the same comparison for an inspection the exact rule accepted.
+	const bool exact_verify = alias_exact && static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get()) ==
+	                                             DccAliasExact::Mode::Verify;
 	std::vector<uint8_t> wide_expected;
-	if (wide_used && m_dcc_gpu_wide_verify != 0) {
-		m_buffer_cache.ReadMemory(range.address, range.size, false);
+	if (wide_used && (m_dcc_gpu_wide_verify != 0 || exact_verify)) {
+		{
+			const CpGaps::SiteScope site(cmask ? CpGaps::Site::CmaskReadback
+			                                   : CpGaps::Site::DccReadback);
+			const auto w0 = MasterSemaphore::ThreadWaits();
+			const auto n0 = MasterSemaphore::ThreadWaitNs();
+			m_buffer_cache.ReadMemory(range.address, range.size, false);
+			verify_waits += MasterSemaphore::ThreadWaits() - w0;
+			verify_wait_ns += MasterSemaphore::ThreadWaitNs() - n0;
+		}
 		wide_expected.resize(count);
 		std::vector<uint8_t> bytes(slice_size);
 		for (uint32_t slice = 0; slice < count; ++slice) {
@@ -7005,7 +7463,7 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 		}
 		if (decisions != nullptr) {
 			RecordDccWideVerify(decisions, decision_offset, std::move(wide_expected), range,
-			                    static_cast<uint32_t>(desc.type));
+			                    static_cast<uint32_t>(desc.type), exact_verify);
 		}
 	}
 	CommitGpuWrite(image);
@@ -7039,7 +7497,8 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 			}
 			m_gpu_dcc_inspections.insert_or_assign(
 			    metadata.address, GpuDccInspection {metadata, *revision, decodable});
-			if (DccGpuWide() != 0) {
+			// nps5 ryS3b: an inspection the exact rule accepted is watched too (its memo).
+			if (DccAliasExact::WatchInspection(DccGpuWide(), alias_exact)) {
 				m_buffer_cache.WatchMetadata(metadata.address, metadata.size);
 			}
 		} else {
@@ -7058,6 +7517,13 @@ Profiler::FrameEvent TextureCache::TryMaterializeGpuMetadataClear(
 	                   range.address, range.size, desc.info.data.address,
 	                   static_cast<uint32_t>(view.format), static_cast<uint32_t>(desc.type), first,
 	                   count, m_scheduler.CurrentTick());
+	if (alias_exact) {
+		m_dcc_alias_exact.inspections++;
+		m_dcc_alias_exact.inspection_waits +=
+		    MasterSemaphore::ThreadWaits() - waits_before - verify_waits;
+		m_dcc_alias_exact.inspection_wait_ns +=
+		    MasterSemaphore::ThreadWaitNs() - wait_ns_before - verify_wait_ns;
+	}
 	return Event::DccGpuRecords;
 }
 
@@ -7094,10 +7560,11 @@ void TextureCache::ReportDccWide() {
 
 void TextureCache::RecordDccWideVerify(const uint8_t* decisions, uint64_t download_offset,
                                        std::vector<uint8_t> expected, GuestRange range,
-                                       uint32_t type) {
+                                       uint32_t type, bool exact) {
 	auto& download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
 	m_scheduler.DeferOperation(
-	    [this, &download, decisions, download_offset, expected = std::move(expected), range, type] {
+	    [this, &download, decisions, download_offset, expected = std::move(expected), range, type,
+	     exact] {
 		    download.Invalidate(download_offset, uint64_t {16} * expected.size());
 		    uint32_t wrong = 0;
 		    for (size_t slice = 0; slice < expected.size(); ++slice) {
@@ -7106,6 +7573,10 @@ void TextureCache::RecordDccWideVerify(const uint8_t* decisions, uint64_t downlo
 			    wrong += (groups != 0) != (expected[slice] != 0) ? 1u : 0u;
 		    }
 		    m_dcc_wide_totals.verify_checks.fetch_add(expected.size(), std::memory_order_relaxed);
+		    if (exact) {
+			    m_dcc_alias_exact_verify.checks.fetch_add(expected.size(), std::memory_order_relaxed);
+			    m_dcc_alias_exact_verify.mismatches.fetch_add(wrong, std::memory_order_relaxed);
+		    }
 		    if (wrong == 0) {
 			    return;
 		    }
@@ -7275,9 +7746,46 @@ void TextureCache::DccKnownAliasedDiag(const GuestRange& range, const ImageDesc&
 	std::fflush(stderr);
 }
 
+// nps5 ryS3: KYTY_DCC_ALIAS_EXACT counters (GPU thread).
+void TextureCache::DccAliasExactNoteReadback(uint64_t ns) {
+	m_dcc_alias_exact.fallback_readbacks++;
+	m_dcc_alias_exact.fallback_readback_ns += ns;
+}
+
+void TextureCache::DccAliasExactReport() {
+	const auto mode = static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get());
+	if (!g_dcc_alias_exact_present && mode == DccAliasExact::Mode::Off) {
+		return;
+	}
+	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	const uint64_t flips = FaultCost::Frame();
+	if (m_dcc_alias_exact_report_ns == 0) {
+		m_dcc_alias_exact_report_ns = now;
+		m_dcc_alias_exact_flips     = flips;
+		m_dcc_alias_exact           = {};
+		return;
+	}
+	if (now - m_dcc_alias_exact_report_ns < 10'000'000'000ll) {
+		return;
+	}
+	const auto line = DccAliasExact::FormatLine(
+	    mode, static_cast<double>(now - m_dcc_alias_exact_report_ns) * 1e-9,
+	    flips - m_dcc_alias_exact_flips, m_dcc_alias_exact,
+	    m_dcc_alias_exact_verify.checks.load(std::memory_order_relaxed),
+	    m_dcc_alias_exact_verify.mismatches.load(std::memory_order_relaxed));
+	std::fputs(line.c_str(), stdout);
+	std::fflush(stdout);
+	m_dcc_alias_exact_report_ns = now;
+	m_dcc_alias_exact_flips     = flips;
+	m_dcc_alias_exact           = {};
+}
+
 void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer, MetadataNoop* noop) {
 	ImageWatch("image DCC clear materialize", m_slot_images[id]);
+	DccAliasExactReport(); // nps5 ryS3: every 10 s while KYTY_DCC_ALIAS_EXACT is set
 	if (noop != nullptr) {
 		*noop = {};
 	}
@@ -7536,7 +8044,29 @@ void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
 				     " reused=%" PRIu64 " CPU_fallback=%" PRIu64 "\n",
 				     m_gpu_dcc_attempts, m_gpu_dcc_records, m_gpu_dcc_reuses, m_gpu_dcc_fallbacks);
 			}
-			if (native) return;
+			if (native) {
+				// nps5 ryS3b (KYTY_DCC_ALIAS_EXACT): a reused retained inspection is a provable
+				// no-op; its certificate lets the same lookup skip the decision while the slice
+				// stays watched-unwritten and owned by no image (MetadataStateHolds,
+				// MetadataOwnersHold).
+				if (noop != nullptr && outcome == Profiler::FrameEvent::DccGpuReuses &&
+				    m_dcc_alias_exact_reused && layers == 1) {
+					MetadataNoop decided;
+					bool         pages = false;
+					{
+						std::scoped_lock lock {m_lock};
+						pages = CaptureMetadataPages(range, decided);
+					}
+					if (pages) {
+						decided.alias_cert  = true;
+						decided.alias_range = range;
+						decided.provable    = true;
+						*noop               = decided;
+						m_dcc_alias_exact.certificates++;
+					}
+				}
+				return;
+			}
 		}
 		KYTY_PROFILER_DETAIL_BLOCK("DCC::Readback");
 		if (Profiler::DetailedEnabled() && tracy::ProfilerAvailable() && TracyIsConnected) {
@@ -7568,8 +8098,15 @@ void TextureCache::MaterializeDccClear(ImageId id, const ImageDesc& desc,
 		                                            : std::chrono::steady_clock::time_point {};
 		{
 			Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::DccFallback);
+			// nps5 ryS3: the readback's wall time per pass (KYTY_CP_PASS_STATS nested_dcc) and in
+			// the DccAliasExact line.
+			const CpGaps::SiteScope site(CpGaps::Site::DccReadback);
 			const auto                rb_start = std::chrono::steady_clock::now();
 			m_buffer_cache.ReadMemory(range.address, range.size, false);
+			DccAliasExactNoteReadback(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+			                                                         rb_start)
+			        .count()));
 			if (m_dcc_known_fill_aliased != 0) {
 				g_clear_meta.dcc_readbacks.fetch_add(1, std::memory_order_relaxed);
 				g_clear_meta.dcc_readback_ns.fetch_add(
@@ -7744,7 +8281,9 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 		// a depth target's HTile can start where a (multisampled) colour target keeps its CMASK
 		// (the in-car map). A compute fill there clears the depth target's HTile and must still
 		// run, so this target reads the filled CMASK too (IsColorMeta, UpdateComputeMetaClears).
-		if (CmaskMsaaEnabled() && desc.cmask.range.Valid()) {
+		// nps5 layerclr: KYTY_CMASK_FILL_CLEAR registers it as well (its fills keep running).
+		if (CmaskFillClear::RegistersColorMeta(CmaskMsaaEnabled(), CmaskFillClearEnabled(),
+		                                       desc.cmask.range.Valid())) {
 			if (m_color_metas.size() >= 4096) {
 				m_color_metas.clear();
 			}
@@ -7789,9 +8328,11 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 	}
 	// Slices whose GPU-owned bytes only a native inspection or a readback can decide.
 	std::vector<uint8_t> native(view.layer_count, 0);
+	const bool           fill_clear = CmaskFillClearEnabled(); // nps5 layerclr
 	for (uint32_t slice = 0; slice < view.layer_count; slice++) {
 		const GuestRange metadata {range.address + slice_size * (metadata_base_layer + slice),
 		                           slice_size};
+		size_t fill_clear_aliases = 0; // nps5 layerclr: an aliased slice decided from the fills
 		{
 			std::scoped_lock lock {m_lock};
 			// Bytes some image also covers are not proven to be this surface's CMASK.
@@ -7863,8 +8404,39 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 				Profiler::CountFrameEvent(Event::CmaskFastClearAliased);
 				ClearTrace("CMASK", "aliased", metadata.address, metadata.size, desc.info.data.address,
 				           desc.info.data.size, desc.info.extent.width, desc.info.extent.height, slice);
-				continue;
+				if (!fill_clear) {
+					continue;
+				}
+				fill_clear_aliases = aliases.size();
 			}
+		}
+		// nps5 layerclr KYTY_CMASK_FILL_CLEAR (cache/cmaskFillClear.h): the CMASK bytes are covered
+		// by other images too, so they are not read; the game's recorded fills decide. Fills that
+		// cover all of them with the cleared word clear the slice and are consumed (a later bind of
+		// this frame keeps what the draws wrote); the CMASK bytes are left as they are.
+		if (fill_clear_aliases != 0) {
+			provable = provable && CmaskFillClear::AliasedSliceProvable(fill_clear);
+			const auto covering = m_buffer_cache.TakeKnownFill(metadata.address, metadata.size,
+			                                                   CmaskFillClear::ClearedWord);
+			const auto outcome  = CmaskFillClear::AliasedSlice(fill_clear, covering);
+			bool       applied  = false;
+			if (outcome == CmaskFillClear::Outcome::Clear) {
+				std::scoped_lock lock {m_lock};
+				applied = ClearImage(m_scheduler.Current(), id, view.format,
+				                     {vk::ImageAspectFlagBits::eColor, view.base_level,
+				                      view.level_count, view.base_layer + slice, 1},
+				                     clear, "cmask-fill-clear");
+				if (applied) {
+					Profiler::CountFrameEvent(Event::CmaskFastClears);
+				}
+			}
+			ClearTrace("CMASK", CmaskFillClear::Name(outcome), metadata.address, metadata.size,
+			           desc.info.data.address, desc.info.data.size, desc.info.extent.width,
+			           desc.info.extent.height, covering.value_or(0u));
+			LayerClrTrace(outcome, covering, metadata.address, metadata.size, desc.info.data.address,
+			              desc.info.extent.width, desc.info.extent.height,
+			              static_cast<uint32_t>(view.format), fill_clear_aliases, applied, m_gc_tick);
+			continue;
 		}
 		// The proof that every tile of the slice is fast-cleared: all CMASK bytes are 0. Guest
 		// memory holds bytes the GPU does not own. GPU-owned bytes are decided here only while a
@@ -7990,7 +8562,13 @@ void TextureCache::MaterializeCmaskClear(ImageId id, const ImageDesc& desc,
 		Profiler::CountFrameEvent(Event::CmaskFastClearReadbacks);
 		{
 			Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::DccFallback);
+			const CpGaps::SiteScope   site(CpGaps::Site::CmaskReadback); // nps5 ryS3
+			const auto                rb_start = std::chrono::steady_clock::now();
 			m_buffer_cache.ReadMemory(metadata.address, metadata.size, false);
+			DccAliasExactNoteReadback(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+			                                                         rb_start)
+			        .count()));
 		}
 		std::vector<uint32_t> words(metadata.size / sizeof(uint32_t));
 		if (!LibKernel::Memory::TryReadBacking(metadata.address, words.data(), metadata.size)) {
@@ -8410,6 +8988,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		const char* value = std::getenv("KYTY_STENCIL_TARGETS_APART");
 		return value != nullptr && value[0] == '1';
 	}();
+	// KYTY_STENCIL_RECORD_TO_TARGET: an image whose association a colour-target lookup dissolved
+	// (StencilRecordToTarget) is kept apart too, with or without KYTY_STENCIL_TARGETS_APART.
+	const bool record_to_target = StencilRecordTarget::Enabled();
 	// Not upstream 84419aef7's own-record-first order: an existing image at the stencil address
 	// (e.g. one a shader sampled as the stencil plane) becomes the association, as before
 	// (RenderExecutorStencilBindingDiscovery "existing stencil association selection").
@@ -8418,17 +8999,20 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		const auto owner = m_slot_images.try_get(id);
 		if (owner != nullptr && owner->info.data == stencil &&
 		    owner->info.extent == depth.info.extent) {
-			if (owner->usage.render_target || owner->usage.depth_target) {
+			const bool target_usage = owner->usage.render_target || owner->usage.depth_target;
+			const bool apart = StencilRecordTarget::KeepApart(
+			    targets_apart, record_to_target, target_usage, owner->stencil_record_converted);
+			if (target_usage) {
 				if (static std::atomic<uint32_t> reports {0};
 				    reports.fetch_add(1, std::memory_order_relaxed) < 4) {
 					std::printf("TextureCache: a %s target at 0x%" PRIx64
 					            " shares its range with a depth image's stencil plane: %s\n",
 					            owner->usage.depth_target ? "depth" : "color", stencil.address,
-					            targets_apart ? "kept apart" : "taken as the stencil record");
+					            apart ? "kept apart" : "taken as the stencil record");
 				}
-				if (targets_apart) {
-					continue;
-				}
+			}
+			if (apart) {
+				continue;
 			}
 			association = id;
 		}
@@ -8459,8 +9043,159 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	}
 	record.depth_id             = depth_id;
 	record.stencil_subresources = depth.stencil_subresources;
+	// KYTY_STENCIL_WRITE_PARTIAL: the stencil aspect is this plane's native copy from now on (its draws write it).
+	depth.stencil_holder = association;
 	NoteImageStateChange();
 	return association;
+}
+
+Buffer& TextureCache::StencilStaging(uint64_t bytes) {
+	if (!m_stencil_alias_staging || m_stencil_alias_staging->Size() < bytes) {
+		if (m_stencil_alias_staging) {
+			m_scheduler.DeferOperation([old = m_stencil_alias_staging] { (void)old; });
+		}
+		m_stencil_alias_staging = std::make_shared<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
+		    std::max<uint64_t>(bytes, uint64_t {1920} * 1080));
+	}
+	return *m_stencil_alias_staging;
+}
+
+// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h has the why and the decisions). A colour
+// target lookup found the stencil association record `id`: the image leaves its depth image's
+// records and becomes a colour image of its own again, holding the plane's current contents.
+uint8_t TextureCache::StencilRecordToTarget(ImageId id) {
+	namespace Srt        = StencilRecordTarget;
+	const auto  depth_id = m_slot_images[id].depth_id;
+	const auto* depth    = depth_id ? m_slot_images.try_get(depth_id) : nullptr;
+	const auto& record   = m_slot_images[id];
+	const auto  layer    = record.stencil_subresources.base_layer;
+
+	Srt::Facts facts;
+	facts.gate          = Srt::Enabled();
+	facts.render_target = true;
+	facts.record        = static_cast<bool>(depth_id);
+	facts.depth_alive   = depth != nullptr;
+	facts.plain_r8      = record.backing.image != nullptr && record.info.bytes_per_block == 1u &&
+	                 record.backing.samples == 1u && record.info.samples == 1u &&
+	                 record.info.resources.levels == 1u && record.info.resources.layers == 1u &&
+	                 record.backing.layers == 1u && !record.info.IsVolume() &&
+	                 !record.info.IsDepth() && record.FullyResident() && record.native_first == 0;
+	facts.readable_stencil = depth != nullptr && depth->backing.image != nullptr &&
+	                         depth->backing.samples == 1u && depth->info.samples == 1u &&
+	                         depth->FullyResident() && depth->native_first == 0 &&
+	                         record.stencil_subresources.base_level == 0 &&
+	                         layer < depth->backing.layers;
+	facts.plane_held = StencilPlaneHeld(record);
+	const SavedStencilPlane* saved = nullptr;
+	if (!facts.plane_held && depth != nullptr) {
+		const auto found = m_stencil_planes.find(
+		    StencilPlaneKey(depth->info.data.address, record.info.data.address,
+		                    depth->backing.extent.width, depth->backing.extent.height));
+		if (found != m_stencil_planes.end() && found->second.buffer &&
+		    found->second.width == depth->backing.extent.width &&
+		    found->second.height == depth->backing.extent.height) {
+			saved = &found->second;
+		}
+	}
+	facts.saved_plane = saved != nullptr;
+	// Records of a stencil-compressed or multisample depth image never take guest bytes
+	// (RefreshImage): their dirty marks say nothing about the plane.
+	const bool record_refreshes = depth != nullptr && !depth->info.metadata.stencil_compressed &&
+	                              depth->info.samples == 1u;
+	facts.guest_newer =
+	    record_refreshes && (record.IsBufferModified() || record.IsDefinitelyCpuDirty());
+
+	struct Ops {
+		TextureCache& cache;
+		ImageId       id;
+		ImageId       depth_id;
+		uint32_t      layer;
+		const SavedStencilPlane* saved;
+		bool          copied = false;
+
+		void Detach() const {
+			auto& image = cache.m_slot_images[id];
+			if (auto* owner = depth_id ? cache.m_slot_images.try_get(depth_id) : nullptr;
+			    owner != nullptr) {
+				std::erase(owner->stencil_ids, id);
+			}
+			image.depth_id             = {};
+			image.stencil_subresources = {};
+			// Its native contents are not what its last refresh made them (the depth image's
+			// stencil aspect was the destination while it was a record).
+			image.foreign_since_sync = true;
+			image.gpu_write.active   = false;
+			// Bindings of this image no longer resolve to the depth image (TextureBindingMemo,
+			// repeat lookups).
+			cache.NoteStructureChange(image);
+			NoteImageStateChange();
+		}
+		void CopyHeld() {
+			auto&      depth  = cache.m_slot_images[depth_id];
+			auto&      image  = cache.m_slot_images[id];
+			const auto extent = StencilRecordTarget::Overlap(
+			    depth.backing.extent.width, depth.backing.extent.height, image.backing.extent.width,
+			    image.backing.extent.height);
+			if (extent.Empty()) {
+				return;
+			}
+			auto& staging = cache.StencilStaging(extent.Bytes());
+			auto  stencil_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eStencil);
+			stencil_copy.imageSubresource.baseArrayLayer = layer;
+			stencil_copy.bufferRowLength                 = extent.width;
+			depth.Download({&stencil_copy, 1}, staging.Handle(), 0, extent.Bytes());
+			auto color_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eColor);
+			color_copy.bufferRowLength = extent.width;
+			image.Upload({&color_copy, 1}, staging.Handle(), 0, extent.Bytes());
+			copied = true;
+		}
+		void CopySaved() {
+			auto&      image  = cache.m_slot_images[id];
+			const auto extent = StencilRecordTarget::Overlap(
+			    saved->width, saved->height, image.backing.extent.width, image.backing.extent.height);
+			if (extent.Empty()) {
+				return;
+			}
+			auto color_copy =
+			    StencilPlaneCopy(extent.width, extent.height, vk::ImageAspectFlagBits::eColor);
+			color_copy.bufferRowLength = saved->width;
+			image.Upload({&color_copy, 1}, saved->buffer->Handle(), 0,
+			             uint64_t {saved->width} * (extent.height - 1u) + extent.width);
+			copied = true;
+		}
+		void MarkConverted(StencilRecordTarget::Plan /*plan*/) const {
+			auto& image                    = cache.m_slot_images[id];
+			image.stencil_record_converted = true;
+			if (copied) {
+				// The colour backing holds the plane now, newer than the image's guest bytes (a
+				// maybe-dirty mark stays: its hash check decides as for any image).
+				cache.MarkImageGpuModified(image);
+			}
+		}
+	};
+	Ops        ops {*this, id, depth_id, layer, saved};
+	const auto plan = Srt::Apply(ops, facts);
+	if (plan != Srt::Plan::Keep) {
+		static std::atomic<uint32_t> converted {0};
+		const auto                   n = converted.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 8u || std::has_single_bit(n)) {
+			const auto& image = m_slot_images[id];
+			const auto* owner = depth_id ? m_slot_images.try_get(depth_id) : nullptr;
+			std::printf("TextureCache: stencil record 0x%" PRIx64 " %ux%u of depth 0x%" PRIx64
+			            " is a colour target now (KYTY_STENCIL_RECORD_TO_TARGET #%u): %s%s\n",
+			            image.info.data.address, image.info.extent.width, image.info.extent.height,
+			            owner != nullptr ? owner->info.data.address : 0, n, Srt::Name(plan),
+			            ops.copied || (plan != Srt::Plan::CopyHeld && plan != Srt::Plan::CopySaved)
+			                ? ""
+			                : " (empty extent, nothing copied)");
+			std::fflush(stdout);
+		}
+	}
+	return static_cast<uint8_t>(plan);
 }
 
 // KYTY_VIEW_PLACEMENT=1 (default off; adapted from usa-ratt/KytyPS5-GT7 rounds 71 and 74,
@@ -8679,6 +9414,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
 				inserted.MarkBufferModified();
 			}
 		}
+		// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): a colour target on a stencil
+		// association record (FindRenderTarget would end the emulator on it).
+		if (desc.type == BindingType::RenderTarget && StencilRecordTarget::Enabled() &&
+		    m_slot_images[result].depth_id) {
+			(void)StencilRecordToTarget(result);
+		}
 		auto& image = m_slot_images[result];
 		m_last_overlap.pure       = m_last_overlap.overlap && !inserted && !m_overlap_impure;
 		m_last_overlap.inserted   = inserted;
@@ -8784,6 +9525,12 @@ bool TextureCache::MetadataPagesHold(const MetadataNoop& noop) const {
 }
 
 bool TextureCache::MetadataStateHolds(const MetadataNoop& noop) {
+	// nps5 ryS3b: an alias certificate holds while the switch is on and the slice is unwritten.
+	if (noop.alias_cert &&
+	    (static_cast<DccAliasExact::Mode>(g_dcc_alias_exact.Get()) == DccAliasExact::Mode::Off ||
+	     !m_buffer_cache.MetadataUnwritten(noop.alias_range.address, noop.alias_range.size))) {
+		return false;
+	}
 	if (noop.fill_generation != 0 &&
 	    m_buffer_cache.KnownFillGeneration() != noop.fill_generation) {
 		return false;
@@ -8797,6 +9544,20 @@ bool TextureCache::MetadataStateHolds(const MetadataNoop& noop) {
 	if (noop.guest_key_count != 0 && !GuestKeysHold(noop)) {
 		Profiler::CountFrameEvent(Profiler::FrameEvent::CpCommitDccGuestRejects);
 		return false;
+	}
+	return true;
+}
+
+bool TextureCache::MetadataOwnersHold(const MetadataNoop& noop) const {
+	if (!noop.alias_cert) {
+		return true;
+	}
+	for (const auto other:
+	     FindImagesInRegion(noop.alias_range.address, noop.alias_range.size, false)) {
+		const auto* image = m_slot_images.try_get(other);
+		if (image != nullptr && image->OwnsBytesIn(noop.alias_range.address, noop.alias_range.size)) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -8835,6 +9596,11 @@ bool TextureCache::RepeatGpuRangesLost(const RepeatLookup& record) {
 		if (noop->guest_key_count != 0 && !GuestKeysHold(*noop)) {
 			return true;
 		}
+		// nps5 ryS3b: an alias certificate's slice written since.
+		if (noop->alias_cert &&
+		    !m_buffer_cache.MetadataUnwritten(noop->alias_range.address, noop->alias_range.size)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -8858,11 +9624,15 @@ bool TextureCache::TryRepeatLookup(const ImageDesc& desc, bool exact_format,
 	    record.requested_first < image->resident_first ||
 	    (record.has_partner && !SyncAliasReturnsAtOnce(*image)) ||
 	    !image->block_subwrites.empty() || !MetadataPagesHold(record.dcc) ||
-	    !MetadataPagesHold(record.cmask)) {
+	    !MetadataPagesHold(record.cmask) || !MetadataOwnersHold(record.dcc) ||
+	    !MetadataOwnersHold(record.cmask)) {
 		return false;
 	}
 	if (!apply) {
 		return true;
+	}
+	if (record.dcc.alias_cert || record.cmask.alias_cert) {
+		m_dcc_alias_exact.repeat_skips++; // nps5 ryS3b
 	}
 	// FindImage's access bookkeeping, and MaterializeDccClear's for a DCC description (it assigns
 	// the metadata and drops any other interpretation of those bytes before deciding anything).
@@ -9182,6 +9952,27 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
+		// Which of the three holds and what the image is (open bring-up crash, 1 run in ~9: a colour
+		// target the draw discovered became unregistered, a stencil-plane record or rebind-pending
+		// before its acquisition). One stderr line before the exit; no other effect.
+		const Image* depth = image.depth_id ? m_slot_images.try_get(image.depth_id) : nullptr;
+		std::fprintf(stderr,
+		             "TextureCache: stale color target %u:%u: registered %d depth_id %u%s needs_rebind %d; "
+		             "image 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt %u usage tex %d st %d rt %d dt %d vo %d; "
+		             "desc 0x%016" PRIx64 "+0x%" PRIx64 " %ux%u fmt %u; depth 0x%016" PRIx64 " %ux%u stencil 0x%016" PRIx64 "\n",
+		             id.index, id.generation, image.registered ? 1 : 0, image.depth_id.index,
+		             depth != nullptr ? "" : (image.depth_id ? " (gone)" : ""),
+		             image.binding.needs_rebind ? 1 : 0, image.info.data.address, image.info.data.size,
+		             image.info.extent.width, image.info.extent.height,
+		             static_cast<unsigned>(image.info.guest_format), image.usage.texture ? 1 : 0,
+		             image.usage.storage ? 1 : 0, image.usage.render_target ? 1 : 0,
+		             image.usage.depth_target ? 1 : 0, image.usage.video_out ? 1 : 0,
+		             desc.info.data.address, desc.info.data.size, desc.info.extent.width,
+		             desc.info.extent.height, static_cast<unsigned>(desc.info.guest_format),
+		             depth != nullptr ? depth->info.data.address : 0,
+		             depth != nullptr ? depth->info.extent.width : 0,
+		             depth != nullptr ? depth->info.extent.height : 0,
+		             depth != nullptr ? depth->info.stencil.address : 0);
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
 	RequireFullResidency(id);
@@ -9278,9 +10069,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		if (HtileSliceClearEnabled()) {
 			const auto layers = desc.info.resources.layers;
 			const auto size   = desc.info.metadata.range.size;
-			if (layers > 1 && layers == image.info.resources.layers &&
-			    desc.info.data.address == image.info.data.address && size % layers == 0) {
-				metadata->second.slice_size = size / layers;
+			if (const auto slice_size = HtileSliceClear::SliceSizeFromBinding(
+			        layers, image.info.resources.layers,
+			        desc.info.data.address == image.info.data.address, size);
+			    slice_size != 0) {
+				metadata->second.slice_size = slice_size;
 				metadata->second.layers     = layers;
 			}
 		}
@@ -9630,6 +10423,66 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
 	}
 }
 
+void TextureCache::SupersedeAliasBufferBytes(const Image& image) {
+	for (const auto id: FindImagesInRegion(image.info.data.address, image.info.data.size, false)) {
+		auto* other = m_slot_images.try_get(id);
+		if (other == nullptr || other == &image ||
+		    !MetaReadState::AliasWriteSupersedes(
+		        {.registered      = other->registered,
+		         .depth           = static_cast<bool>(other->depth_id),
+		         .buffer_modified = other->IsBufferModified(),
+		         .same_range      = other->info.data == image.info.data,
+		         .same_grid       = SameAliasGrid(other->info, image.info),
+		         .same_samples    = other->backing.samples == image.backing.samples})) {
+			continue;
+		}
+		ImageWatch("alias superseded: pending buffer bytes dropped", *other);
+		other->ClearBufferModified();
+		// It takes this write's contents through the alias sync (SyncAliasFromOwner).
+		other->alias_owner        = false;
+		other->foreign_since_sync = true;
+		const auto n = m_alias_superseded.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 8u || std::has_single_bit(n)) {
+			std::fprintf(stderr, "[rylight] KYTY_ALIAS_WRITE_SUPERSEDES #%" PRIu64 ": GPU write of 0x%" PRIx64
+			     "+0x%" PRIx64 " %s %ux%u ends the pending buffer bytes of its %s record\n",
+			     n, image.info.data.address, image.info.data.size,
+			     vk::to_string(image.backing.format).c_str(), image.info.extent.width,
+			     image.info.extent.height, vk::to_string(other->backing.format).c_str());
+		}
+	}
+}
+
+void TextureCache::DropCoveredMetas(const Image& image) {
+	const auto begin = image.info.data.address;
+	const auto end   = image.info.data.End();
+	const auto frame = m_frame.load(std::memory_order_relaxed);
+	for (auto it = m_surface_metas.lower_bound(begin);
+	     it != m_surface_metas.end() && it->first < end;) {
+		const auto  address = it->first;
+		const auto& meta    = it->second;
+		const auto* owner   = meta.owner ? m_slot_images.try_get(meta.owner) : nullptr;
+		const bool  stale   = MetaReadState::MetaKeyStale(
+                    meta.type == MetaDataInfo::Type::HTile, owner != nullptr && owner->registered,
+                    owner != nullptr ? owner->frame_accessed_last : 0u, frame);
+		const auto owner_frame = owner != nullptr ? owner->frame_accessed_last : 0u;
+		++it;
+		if (!stale) {
+			continue;
+		}
+		const auto n = m_meta_dropped.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (n <= 16u || std::has_single_bit(n)) {
+			std::fprintf(stderr, "[rylight] KYTY_META_DROP_COVERED #%" PRIu64 ": HTILE key 0x%" PRIx64
+			     " (depth target %s, last frame %" PRIu64 ", now %" PRIu64
+			     ") inside the GPU write of 0x%" PRIx64 "+0x%" PRIx64 " %s %ux%u: erased\n",
+			     n, address, owner == nullptr ? "gone" : "idle",
+			     static_cast<uint64_t>(owner_frame), static_cast<uint64_t>(frame), begin,
+			     image.info.data.size, vk::to_string(image.backing.format).c_str(),
+			     image.info.extent.width, image.info.extent.height);
+		}
+		EraseSurfaceMeta(address);
+	}
+}
+
 void TextureCache::CommitGpuWrite(Image& image) {
 	CommitGpuWrite(image, WriteClaim {});
 }
@@ -9640,6 +10493,15 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
 	}
 	image.ClearBufferModified();
 	NoteExactRangeRewrite(image); // KYTY_IMAGE_EXACT_RANGE_INVALIDATE bookkeeping only
+	// nps5 rylight: KYTY_ALIAS_WRITE_SUPERSEDES / KYTY_META_DROP_COVERED (see their switches).
+	if (claim.ranges == nullptr && !image.depth_id && !image.info.data.Empty()) {
+		if (AliasWriteSupersedesEnabled()) [[unlikely]] {
+			SupersedeAliasBufferBytes(image);
+		}
+		if (MetaDropCoveredEnabled() && !image.info.IsDepth()) [[unlikely]] {
+			DropCoveredMetas(image);
+		}
+	}
 	if (image.IsCpuDirty()) {
 		image.RefreshComplete();
 	}
@@ -11604,9 +12466,13 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		}
 		// KYTY_IMAGE_PARTIAL_GPU_WRITE: decided before the write takes the bytes.
 		const bool first_write = !image.IsBufferModified();
+		// KYTY_STENCIL_WRITE_PARTIAL: a write into part of a held stencil plane is tracked as well.
+		const bool stencil_track =
+		    image.depth_id && StencilWritePartial::Enabled() &&
+		    (first_write ? StencilWritePartial::TrackEligible(StencilPartialFacts(id, image)) : image.gpu_write.active);
 		const bool track_ranges =
-		    m_partial_gpu_write != 0 &&
-		    (first_write ? GpuWriteTrackEligible(image) : image.gpu_write.active);
+		    stencil_track || (m_partial_gpu_write != 0 &&
+		                      (first_write ? GpuWriteTrackEligible(image) : image.gpu_write.active));
 		if (TilerTrace::Enabled() && !image.coherence.Empty()) {
 			TilerTrace::EventWithReason("coh.gpuwrite", image, size);
 		}
@@ -11639,6 +12505,10 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		const auto serial = image.ContentSerial();
 		if (!image.IsBufferModified()) {
 			TilerTrace::BufferWrite(image, address, size);
+		}
+		if (WatchRange::Enabled()) [[unlikely]] {
+			// nps5 rylight: which GPU buffer write makes this record take the buffer bytes.
+			ImageWatchDetail("image takes buffer bytes (GPU buffer write)", image, address, size);
 		}
 		image.MarkBufferModified();
 		if (track_ranges) {
@@ -11881,6 +12751,27 @@ std::string TextureCache::DescribeGpuModifiedImages(uint64_t address, uint64_t s
 	return text;
 }
 
+TextureCache::SupersededRelease TextureCache::ReleaseSupersededGpuOwnership() {
+	SupersededRelease    released;
+	std::vector<ImageId> superseded;
+	std::scoped_lock     lock {m_lock};
+	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+		if (SupersededImages::Superseded(image)) {
+			superseded.push_back(id);
+		}
+	});
+	for (const auto id: superseded) {
+		auto& image = m_slot_images[id];
+		ImageWatch("image superseded GPU ownership released (movie lean settle)", image);
+		// As FreeImage does for a GPU-modified image: the verdicts and proofs go before the state.
+		InvalidateCleanImageProofs(image.live.address, image.live.size, Coherence::Source::ImageGpuClear);
+		image.ClearGpuModified();
+		released.images++;
+		released.bytes += image.info.data.size;
+	}
+	return released;
+}
+
 uint64_t TextureCache::MaterializeForRead(uint64_t address, uint64_t size) {
 	if (!GuestRange {address, size}.Valid()) {
 		return 0;
@@ -12036,6 +12927,26 @@ bool TextureCache::IsColorMeta(uint64_t address) {
 	return !m_color_metas.empty() && m_color_metas.contains(address);
 }
 
+TextureCache::MetaKind TextureCache::MetaKindAt(uint64_t address, uint64_t* size) {
+	std::scoped_lock lock {m_lock};
+	if (size != nullptr) {
+		*size = 0;
+	}
+	if (const auto found = m_surface_metas.find(address); found != m_surface_metas.end()) {
+		if (found->second.type == MetaDataInfo::Type::HTile) {
+			if (size != nullptr) {
+				*size = found->second.size;
+			}
+			return MetaKind::HTile;
+		}
+		if (found->second.type == MetaDataInfo::Type::CMask) {
+			return MetaKind::CMask;
+		}
+	}
+	return !m_color_metas.empty() && m_color_metas.contains(address) ? MetaKind::CMask
+	                                                                  : MetaKind::None;
+}
+
 // Live switch (common/liveSwitch.h). Every change of m_surface_metas bumps m_surface_meta_generation
 // whatever the switch says, so a memo kept from before an off period would only be used if nothing
 // changed since; the on-change hook also starts a new memo epoch (the A/B guide's memo reset), so no
@@ -12104,8 +13015,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 
 bool TextureCache::HtileSliceClearEnabled() {
 	static constexpr auto enabled_init = [] {
-		const auto* value = std::getenv("KYTY_HTILE_SLICE_CLEAR");
-		return value != nullptr && value[0] == '1';
+		return HtileSliceClear::Enabled(std::getenv("KYTY_HTILE_SLICE_CLEAR"));
 	};
 	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
 	const bool& enabled = enabled_once.Get(enabled_init);
@@ -12155,48 +13065,22 @@ bool TextureCache::ClearMetaRange(uint64_t address, uint64_t size) {
 			     n, kind, base, address, size, first, first + count - 1u, layers);
 		}
 	};
-	if (const auto found = m_surface_metas.find(address); found != m_surface_metas.end()) {
-		auto&      meta = found->second;
-		const auto ss   = meta.slice_size;
-		if (meta.type == MetaDataInfo::Type::HTile && ss != 0 && meta.layers > 1 && size != 0 &&
-		    size % ss == 0 && size / ss < meta.layers) {
-			const auto count = static_cast<uint32_t>(size / ss);
-			for (uint32_t s = 0; s < count && s < meta.clear_mask.size(); s++) {
-				meta.clear_mask.set(s);
-			}
-			note("first layers of", found->first, 0, count, meta.layers);
-		} else {
-			meta.clear_mask.set();
-		}
-		NoteSurfaceMetaChange();
-		return true;
-	}
-	auto inside = m_surface_metas.upper_bound(address);
-	if (inside == m_surface_metas.begin()) {
+	// The decisions are HtileSliceClear's (cache/htileSliceClear.h, CPU-tested).
+	const auto outcome =
+	    HtileSliceClear::ClearRange(m_surface_metas, address, size, [](const MetaDataInfo& meta) {
+		    return meta.type == MetaDataInfo::Type::HTile;
+	    });
+	const auto& decision = outcome.decision;
+	if (decision.kind == HtileSliceClear::Kind::None) {
 		return false;
-	}
-	--inside;
-	auto&      meta = inside->second;
-	const auto ss   = meta.slice_size;
-	if (meta.type != MetaDataInfo::Type::HTile || ss == 0 || meta.layers <= 1 ||
-	    address <= inside->first) {
-		return false;
-	}
-	const auto offset = address - inside->first;
-	const auto total  = ss * meta.layers;
-	if (offset >= total || offset % ss != 0 || size == 0 || size % ss != 0 ||
-	    size > total - offset) {
-		return false;
-	}
-	const auto first = static_cast<uint32_t>(offset / ss);
-	const auto count = static_cast<uint32_t>(size / ss);
-	for (uint32_t s = first; s < first + count && s < meta.clear_mask.size(); s++) {
-		meta.clear_mask.set(s);
 	}
 	NoteSurfaceMetaChange();
-	note("layers inside", inside->first, first, count, meta.layers);
-	// Not a clear at the base: the caller keeps the write itself (the guest bytes stay current).
-	return false;
+	if (decision.kind == HtileSliceClear::Kind::Layers) {
+		note(decision.at_base ? "first layers of" : "layers inside", outcome.base, decision.first,
+		     decision.count, outcome.layers);
+	}
+	// Not at the base: the caller keeps the write itself (the guest bytes stay current).
+	return decision.at_base;
 }
 
 // KYTY_META_CLEAR_COVER=1 (default off; GT7 course-map preview depth): a buffer clear (compute
@@ -12348,6 +13232,16 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	}
 	std::scoped_lock lock {m_lock};
 	return !FindImagesInRegion(address, size, false).empty();
+}
+
+uint64_t TextureCache::StagingCopyPendingOverlap(uint64_t address, uint64_t size) {
+	return m_staging_copier ? m_staging_copier->PendingOverlap(address, size) : 0;
+}
+
+void TextureCache::WaitStagingCopy(uint64_t value) {
+	if (m_staging_copier && value != 0) {
+		m_staging_copier->WaitHost(value);
+	}
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
@@ -12580,7 +13474,10 @@ int TextureCache::VerifyGcFixRoundTrip(ImageId id) {
 	m_scheduler.EndRendering();
 	m_slot_images[id].Download(transfer.texture.regions, a->Handle(), 0, linear_size);
 	m_slot_images[copy].Download(transfer.texture.regions, b->Handle(), 0, linear_size);
-	m_scheduler.FlushAndWait();
+	{
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FlushAndWait); // lazyset P0
+		m_scheduler.FlushAndWait();
+	}
 	a->Invalidate(0, linear_size);
 	b->Invalidate(0, linear_size);
 	const auto* pa     = a->Mapped().data();

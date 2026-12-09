@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "common/flightRec.h"
 #include "common/nps5Frame.h"
 #ifdef __APPLE__
@@ -3286,6 +3287,7 @@ bool Presenter::Impl::PresentSingle(Frame* source, bool draw_system_overlay, con
 			const auto tick = swapchain.Submit(present_scheduler);
 			LumaProbe::Instance().Submitted(tick);
 			if (auto& dump = FrameDump::Instance(); dump.TakeRecorded()) {
+				const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::FrameDump); // lazyset P0
 				present_scheduler.Wait(tick);
 				dump.Write();
 			}

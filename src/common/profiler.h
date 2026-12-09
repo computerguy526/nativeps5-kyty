@@ -1391,6 +1391,10 @@ enum class FrameWait : uint32_t {
 	// KYTY_BDA_WRITES: GPU-thread time of the synchronous settle after a BDA-writing dispatch
 	// (compaction, the drain and the ownership bookkeeping).
 	BdaSettle,
+	// nps5 lazyset P0: a GPU wait for a BDA write settle (ScopedGpuWaitReason; CpGaps
+	// "gpuwait.bda", Limiter SYNC reason "bda"): the synchronous settle's drain, an early finish
+	// of a pending async/lazy settle, the store-log tail and CPU-merge downloads.
+	GpuWaitBda,
 	Count,
 };
 

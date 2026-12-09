@@ -42,6 +42,7 @@ struct RawVertexUnpackStats {
 	uint32_t signed_fields   = 0; // of float_fields
 	uint32_t unsigned_fields = 0;
 	uint32_t half_fields     = 0;
+	uint32_t bit_fields      = 0; // KYTY_PS_FIELD_BITS: bit fields read as floats (of float_fields)
 
 	[[nodiscard]] bool Any() const { return raw_reads != 0 || zero_deltas != 0 || half_reads != 0; }
 };
@@ -53,8 +54,12 @@ RawVertexUnpackStats UnpackRawVertexParameters(Program& program, const ShaderPix
 
 // The vertex side: the export data (U32x4, the dwords of a parameter) of a field alias, built
 // before `at`: component c holds the field slot.codes[c] of the source dwords as float bits (S16,
-// U16: the word converted; F16: the half widened; Raw: the dword), zero without a field.
+// U16: the word converted; F16: the half widened; Raw: the dword; BitsA/B/C: the bit field
+// converted), zero without a field.
 Value EmitParameterFieldExport(Block& block, Block::iterator at, Value data,
                                const ShaderParameterFieldSlot& slot);
+// The component-enable mask of a field alias export: the components that carry a field
+// (KYTY_PS_FIELD_BITS; the alias used to copy the source export's mask).
+[[nodiscard]] uint32_t ParameterFieldExportMask(const ShaderParameterFieldSlot& slot);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

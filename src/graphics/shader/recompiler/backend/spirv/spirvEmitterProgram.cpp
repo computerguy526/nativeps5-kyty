@@ -953,6 +953,10 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+		// KYTY_BDA_FENCE (nps5 ryfence): the witness of a slice load / V# word, right after it.
+		if (const auto* fence = IR::BdaFenceCurrentPlan(); fence != nullptr) [[unlikely]] {
+			EmitBdaFenceWitness(ctx, inst, *fence);
+		}
 		if (lds_write_sync) {
 			// A write is followed by a barrier, so the other half's later reads see it; a read
 			// leaves the halves unsynchronized for the next write.

@@ -17,6 +17,7 @@
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/shader/recompiler/backend/msl/MslXform.h"
 #include "graphics/shader/recompiler/backend/msl/mslEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
@@ -58,6 +59,27 @@ namespace {
 
 using Kprc::Perm;
 using Kprc::Src;
+
+// KYTY_KILL_EXITS_SHADERS (graphics/host_gpu/renderer/pipeline/killExitSplit.h): a listed pixel
+// program is translated from its rewritten code, as the title does (stderr says what happened).
+std::vector<uint32_t> KillExitsCode(uint32_t stage, uint64_t hash,
+                                    const std::vector<uint32_t> &code) {
+  if (stage != static_cast<uint32_t>(ShaderType::Pixel) ||
+      !Libs::Graphics::KillExits::EnvList().Listed(hash))
+    return code;
+  auto r = Libs::Graphics::KillExits::Split(code);
+  if (r.applied)
+    std::fprintf(stderr,
+                 "kill-exits: PS %016" PRIx64 " rewritten: %u kill branches (%u in "
+                 "loops), %u gateways, %u tail copies, %zu -> %zu words, %u blocks "
+                 "-> %u structured\n",
+                 hash, r.sites, r.loop_sites, r.gateways, r.tail_copies,
+                 code.size(), r.code.size(), r.blocks_before, r.blocks_after);
+  else
+    std::fprintf(stderr, "kill-exits: PS %016" PRIx64 " kept: %s\n", hash,
+                 r.reason.c_str());
+  return r.applied ? std::move(r.code) : code;
+}
 
 bool ReadAll(const char *path, std::vector<uint8_t> &d) {
   return Kprc::ReadFile(path, d);
@@ -323,7 +345,9 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
       std::vector<uint32_t> ps_ud(std::max(link_ps->user_data_count, 16u), 0u);
       po.user_data = ps_ud;
       po.input_info.pixel = &ps_info;
-      auto pt = SR::TranslateProgram(link_ps->code, po);
+      const auto link_code =
+          KillExitsCode(link_ps->stage, link_ps->hash, link_ps->code);
+      auto pt = SR::TranslateProgram(link_code, po);
       if (pt.skip_dispatch) {
         std::fprintf(stderr, "linked pixel shader: skip_dispatch\n");
         return 4;
@@ -406,7 +430,8 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
     options.input_info.pixel = &pinfo;
   else
     options.input_info.compute = &info;
-  auto translated = SR::TranslateProgram(s.code, options);
+  const auto code = KillExitsCode(s.stage, s.hash, s.code);
+  auto translated = SR::TranslateProgram(code, options);
   if (translated.skip_dispatch) {
     std::fprintf(stderr, "skip_dispatch (unsupported call)\n");
     return 4;
@@ -745,7 +770,9 @@ int main(int argc, char **argv) {
     const pid_t c = fork();
     if (c == 0) {
       SR::Decoder::Program pr;
-      SR::Decoder::DecodeProgram(srcs[0].code, pr);
+      const auto dis_code =
+          KillExitsCode(srcs[0].stage, srcs[0].hash, srcs[0].code);
+      SR::Decoder::DecodeProgram(dis_code, pr);
       std::printf("%s\n", SR::Decoder::ProgramToString(pr).c_str());
       std::fflush(stdout);
       _exit(0);

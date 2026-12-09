@@ -18,6 +18,12 @@
 #ifndef KYTY_ONE_REQUIRE_SPARTA
 #define KYTY_ONE_REQUIRE_SPARTA 1
 #endif
+#ifndef KYTY_ONE_REQUIRE_PPSA34056
+#define KYTY_ONE_REQUIRE_PPSA34056 1
+#endif
+
+#include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
+#include "hybrid/kytyLogConsole.h"
 
 #if __has_include("graphics/shader/recompiler/sarosHandShaders.h")
 #include "graphics/shader/recompiler/sarosHandShaders.h"
@@ -61,6 +67,10 @@ constexpr Need kSaros[] = {
 constexpr Need kSparta[] = {
 #include "one/sparta_nids.inc"
 };
+// Bring-up title (2026-12): its four extra exports (rows 142-145) are reached only with NPS5_KYTY_OPTIN_ROUTES=1.
+constexpr Need kPpsa34056[] = {
+#include "one/ppsa34056_nids.inc"
+};
 
 template <size_t N>
 int CheckTitle(const char* title, const Need (&needs)[N], bool required) {
@@ -90,6 +100,7 @@ void TestExportTable() {
 	CheckTitle("ASTRO PPSA21564", kAstro, true);
 	CheckTitle("SAROS PPSA07631", kSaros, KYTY_ONE_REQUIRE_SAROS != 0);
 	CheckTitle("Sparta PPSA28997", kSparta, KYTY_ONE_REQUIRE_SPARTA != 0);
+	CheckTitle("PPSA34056", kPpsa34056, KYTY_ONE_REQUIRE_PPSA34056 != 0);
 }
 
 // Runs fn in a child with only `name=value` set (nullptr = unset), so function-local statics that
@@ -130,11 +141,45 @@ void TestSarosHandShaders() {
 #endif
 }
 
+// KYTY_LOG_CONSOLE: only the exact value "1" routes LOGF to stdout; every other value keeps the
+// bridge's silent default.
+void TestLogConsoleSwitch() {
+	using Hybrid::LogConsoleRequested;
+	static_assert(!LogConsoleRequested(nullptr) && LogConsoleRequested("1"));
+	Expect(!LogConsoleRequested(nullptr), "log console off when unset");
+	Expect(!LogConsoleRequested(""), "log console off when empty");
+	Expect(!LogConsoleRequested("0"), "log console off when 0");
+	Expect(!LogConsoleRequested("10"), "log console off for 10");
+	Expect(!LogConsoleRequested("true"), "log console off for other words");
+	Expect(LogConsoleRequested("1"), "log console on for 1");
+	std::printf("KytyOneTests: log console switch checked\n");
+}
+
+// KYTY_UNMAP_DRAIN_SKIP / KYTY_UNMAP_GPU_FIRST (unmapDrainDecision.h): unset, empty and "0" keep
+// every title on the full unmap drain and the old unregister order.
+void TestUnmapDrainSwitch() {
+	using namespace Libs::Graphics::UnmapDrain;
+	for (const char* value: {static_cast<const char*>(nullptr), "", "0"}) {
+		const std::string name = value == nullptr ? "unset" : (value[0] == 0 ? "empty" : value);
+		Expect(ParseMode(value) == Mode::Drain, "unmap drain is the full drain when " + name);
+		Expect(!GpuFirst(value, ParseMode(value)), "unmap gpu-first is off when " + name);
+		Expect(!SafeReads(value, ParseMode(value)), "unmap safe reads are off when " + name);
+		Expect(!Join(value, ParseMode(value)), "unmap join is off when " + name);
+	}
+	Expect(!InChild("KYTY_UNMAP_DRAIN_SKIP", nullptr, [] { return GpuFirstEnabled(); }),
+	       "unmap gpu-first off with the environment unset");
+	Expect(InChild("KYTY_UNMAP_DRAIN_SKIP", "2", [] { return GpuFirstEnabled(); }),
+	       "unmap gpu-first on with KYTY_UNMAP_DRAIN_SKIP=2");
+	std::printf("KytyOneTests: unmap drain switch checked\n");
+}
+
 } // namespace
 
 int main() {
 	TestExportTable();
 	TestSarosHandShaders();
+	TestLogConsoleSwitch();
+	TestUnmapDrainSwitch();
 	if (g_failures != 0) {
 		std::printf("KytyOneTests: %d failure(s)\n", g_failures);
 		return 1;

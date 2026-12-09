@@ -750,6 +750,40 @@ target_include_directories(compile_progress_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(cp_lead_bound_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpLeadBoundTests.cpp")
 target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
+add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
+target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# KYTY_MOVIE_LEAN: movie state word, gate, keep/drop decisions and pass tally on synthetic command streams
+# (renderer/movieLean.h, header only), no GPU.
+add_executable(movie_lean_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MovieLeanTests.cpp")
+target_include_directories(movie_lean_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# KYTY_CERT_SETTLE: steady-state settle of certificate-refused reads on a synthetic buffer-ownership model
+# (renderer/drawPrep/certSettle.h + cache/settleBufferBytes.h, header only), no GPU.
+add_executable(cert_settle_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CertSettleTests.cpp")
+target_include_directories(cert_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# KYTY_STREAM_COPY_AUDIT: unmap ring, byte compare, race classification and a deferred-copy model
+# (renderer/cache/streamCopyAudit.h, header-only part), no GPU.
+add_executable(stream_copy_audit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StreamCopyAuditTests.cpp")
+target_include_directories(stream_copy_audit_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# KYTY_DMA_PREFAULT_EXTENT_KB: switch, mapped-extent rule, memo and a first-touch model of a deep-indexed table
+# (renderer/cache/dmaPrefaultExtent.h, header only), no GPU.
+add_executable(dma_prefault_extent_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DmaPrefaultExtentTests.cpp")
+target_include_directories(dma_prefault_extent_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# nps5 lazyset P0: GPU wait naming (gpuwait.bda category, Limiter bucket, GpuWaitSites ledger and line;
+# renderer/drawPrep/gpuWaitSites.h + cpGaps.h mapping, header only), no GPU.
+add_executable(gpu_wait_sites_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GpuWaitSitesTests.cpp")
+target_include_directories(gpu_wait_sites_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# nps5 lazyset: KYTY_BDA_LAZY_SETTLE decisions and ordering on a synthetic GPU / guest model
+# (renderer/cache/bdaLazySettle.h, header only), no GPU.
+add_executable(bda_lazy_settle_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaLazySettleTests.cpp")
+target_include_directories(bda_lazy_settle_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # perfmode: scenery keys + scene-gated draw skip (renderer/sceneSkip.h, header only core), no GPU.
 add_executable(scene_skip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SceneSkipTests.cpp")
 target_include_directories(scene_skip_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -773,6 +807,18 @@ target_include_directories(patch_live_key_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # KYTY_FLIGHTREC EvDraw a2 word with the draw's index count (renderer/flightRecDrawPack.h, header only), no GPU.
 add_executable(flightrec_draw_pack_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FlightRecDrawPackTests.cpp")
 target_include_directories(flightrec_draw_pack_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryrtfault KYTY_DEVLOST_RING: the last draws/dispatches printed on a device loss (renderer/devlostRing.h, header only), no GPU.
+add_executable(devlost_ring_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DevlostRingTests.cpp")
+target_include_directories(devlost_ring_tests PRIVATE "${KYTY_SOURCE_DIR}")
+find_package(Threads REQUIRED)
+target_link_libraries(devlost_ring_tests PRIVATE Threads::Threads)
+# nps5 ryrtfault2 KYTY_COPY_GUARD: transfer-region bounds rules (renderer/copyGuardLogic.h, header only), no GPU.
+add_executable(copy_guard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CopyGuardTests.cpp")
+target_include_directories(copy_guard_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 texov KYTY_TEXCACHE_OVERLAP_RESOLVE: equal-address overlap of two declared level counts = separate guest layouts
+# (renderer/cache/overlapResolve.h, header only), no GPU.
+add_executable(overlap_resolve_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OverlapResolveTests.cpp")
+target_include_directories(overlap_resolve_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # manalive: KYTY_HELPER_PREWARM colour32 -> depth blit pipelines (renderer/image/blitPrewarmPlan.h, header only), no GPU.
 add_executable(blit_prewarm_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BlitPrewarmPlanTests.cpp")
@@ -790,6 +836,29 @@ target_include_directories(rt_host_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # indirectfix: SET_BASE persistence + skip-not-exit verdicts (command_processor/indirectBase.h, header only), no GPU.
 add_executable(indirect_base_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectBaseTests.cpp")
 target_include_directories(indirect_base_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# ryindirect: KYTY_INDIRECT_GPU_ARGS decisions, overlap hazard chain, writer log (renderer/indirectGpuArgs.h,
+# header only), no GPU.
+add_executable(indirect_gpu_args_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectGpuArgsTests.cpp")
+target_link_libraries(indirect_gpu_args_tests Vulkan::Headers)
+target_include_directories(indirect_gpu_args_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
+# nps5 rylight: KYTY_CS_PREFILL list parser and scratch substitution model, the alias-supersede and
+# stale-HTILE-key decisions with the scene-colour alias-pair model (renderer/metaReadState.h,
+# header only), no GPU.
+add_executable(cs_prefill_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CsPrefillTests.cpp")
+target_link_libraries(cs_prefill_tests Vulkan::Headers)
+target_include_directories(cs_prefill_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
+# nps5 rylight5: KYTY_HTILE_SLICE_CLEAR decisions (renderer/cache/htileSliceClear.h, header only:
+# the per-layer HTILE clear of TextureCache::ClearMetaRange and a shadow-array model), no GPU.
+add_executable(htile_slice_clear_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HtileSliceClearTests.cpp")
+target_include_directories(htile_slice_clear_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
+
+# nps5 layerclr: KYTY_CMASK_FILL_CLEAR decisions (renderer/cache/cmaskFillClear.h, header only: the
+# aliased CMASK slice cleared from the recorded fills, the take rule, a frame model with mutants), no GPU.
+add_executable(cmask_fill_clear_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CmaskFillClearTests.cpp")
+target_include_directories(cmask_fill_clear_tests PRIVATE "${KYTY_SOURCE_DIR}" ${inc_headers})
 
 # onereg: KYTY_PREDICATION_NO_DRAIN decision (command_processor/predicationDrain.h, header only), no GPU.
 add_executable(predication_drain_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PredicationDrainTests.cpp")
@@ -828,6 +897,22 @@ target_include_directories(sharpen_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
 add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")
 target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryvel: KYTY_DRAW_VERIFY_VSB_TRIGGER / _DEREF parsing, window selection and arming (vsbDeref.h, header only), no GPU.
+add_executable(vsb_deref_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VsbDerefTests.cpp")
+target_include_directories(vsb_deref_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 rylevels: KYTY_KILL_EXITS_VERIFY limits, budget, texel compare and report (killExitVerify.h, header only), no GPU.
+add_executable(kill_exit_verify_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KillExitVerifyTests.cpp")
+target_include_directories(kill_exit_verify_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# nps5 ryflick3: KYTY_STENCIL_WRITE_PARTIAL decisions (graphics/host_gpu/renderer/cache/stencilWritePartial.h, header only), no GPU.
+add_executable(stencil_write_partial_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StencilWritePartialTests.cpp")
+target_include_directories(stencil_write_partial_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 rynan: KYTY_NAN_SCAN v2 census + row / slice spread (graphics/host_gpu/renderer/cache/nanScan.h, header only), no GPU.
+add_executable(nan_scan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/NanScanTests.cpp")
+target_include_directories(nan_scan_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 rynan: KYTY_BACK_ADDRESS_BASES address choice (graphics/host_gpu/renderer/cache/addressBases.h, header only), no GPU.
+add_executable(address_bases_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AddressBasesTests.cpp")
+target_include_directories(address_bases_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")
@@ -853,6 +938,19 @@ target_include_directories(level_schedule_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # v1.4 review M6: the HTile prefix rebind guard (htilePrefixRebind.h, KYTY_HTILE_PREFIX_REBIND, default off). Run with and without an argument.
 add_executable(htile_prefix_rebind_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HtilePrefixRebindTests.cpp")
 target_include_directories(htile_prefix_rebind_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# KYTY_STENCIL_RECORD_TO_TARGET: a colour target on a stencil association record (stencilRecordTarget.h, header only, CPU).
+add_executable(stencil_record_target_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StencilRecordTargetTests.cpp")
+target_include_directories(stencil_record_target_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryS3: KYTY_DCC_ALIAS_EXACT rule + CpGaps site ledger (header-only, synthetic data).
+add_executable(dcc_alias_exact_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DccAliasExactTests.cpp")
+target_include_directories(dcc_alias_exact_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# KYTY_UNMAP_DRAIN_SKIP=2 / =verify and KYTY_UNMAP_GPU_FIRST: the precise unmap drain decisions, models of the
+# staging copier and the recorder, the =verify counts and the hosted unregister order (unmapDrainDecision.h,
+# kernel/hostedRanges.h; header only, CPU, threads).
+add_executable(unmap_drain_precise_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UnmapDrainPreciseTests.cpp")
+target_include_directories(unmap_drain_precise_tests PRIVATE "${KYTY_SOURCE_DIR}")
+find_package(Threads)
+target_link_libraries(unmap_drain_precise_tests PRIVATE Threads::Threads)
 # v1.4 review M4/M5: the tier-1 hold state machine of the journal replay (tierGate.h), threaded fake Replay.
 add_executable(tier_gate_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/TierGateTests.cpp")
 target_include_directories(tier_gate_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -956,6 +1054,10 @@ target_include_directories(upgrade_completion_tests PRIVATE "${KYTY_SOURCE_DIR}"
 # nps5 archfix T5: AutoCap shared state survives exit() (static destructors) while the window loop keeps publishing, no GPU.
 add_executable(autocap_exit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AutoCapExitTests.cpp")
 target_include_directories(autocap_exit_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
+
+# nps5 pacer: KYTY_PACER target selection / due times / switch parsing / summary, header only, no GPU.
+add_executable(pacer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PacerTests.cpp")
+target_include_directories(pacer_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
 
 # nps5 kshaders: KosmicKrisp fallbacks (64-bit buffer atomic forms, min-LOD view range), no GPU.
 add_executable(kk_lowering_tests EXCLUDE_FROM_ALL
@@ -1418,6 +1520,25 @@ if (APPLE)
 	target_link_libraries(msl_core_tests "-framework CoreFoundation" "-framework IOKit")
 endif()
 
+# kill_exit_split_tests: KYTY_KILL_EXITS_SHADERS, the kill-exit rewrite of pixel programs
+# (graphics/host_gpu/renderer/pipeline/killExitSplit.h) on hand-assembled programs, with the MSL back
+# end (same sources as kyty_msl_dump without its main). CPU only.
+add_executable(kill_exit_split_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/KillExitSplitTests.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/tools/msl-dump/spirvStubs.cpp"
+	${kyty_msl_dump_src}
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${kyty_codegen_header}"
+)
+target_compile_definitions(kill_exit_split_tests PRIVATE KYTY_MSL_STANDALONE=1)
+target_link_libraries(kill_exit_split_tests common fmt::fmt Zydis::Zydis xbyak::xbyak Vulkan::Headers xxhash)
+target_include_directories(kill_exit_split_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
+if (APPLE)
+	target_link_libraries(kill_exit_split_tests "-framework CoreFoundation" "-framework IOKit")
+endif()
+
 # kprc_loader_tests: the program-cache reader of kyty_msl_dump (tools/msl-dump/kprcLoader.h), std only.
 add_executable(kprc_loader_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KprcLoaderTests.cpp")
 target_include_directories(kprc_loader_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tools/msl-dump")
@@ -1451,6 +1572,14 @@ target_include_directories(level_release_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 side-host-readback: KYTY_SIDE_HOST_READBACK decision (renderer/cache/sideHostReadback.h), header only.
 add_executable(side_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SideHostReadbackTests.cpp")
 target_include_directories(side_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# nps5 ryrestart: KYTY_CP_FAULT_WRITERS raw-read sites (graphics/host_gpu/watchRange.h).
+add_executable(cp_read_site_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpReadSiteTests.cpp")
+target_include_directories(cp_read_site_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# nps5 ryrestart: KYTY_BDA_FENCE_EXACT (renderer/cache/bdaFenceExact.h + bdaLazySettle.h RecordPending), no GPU.
+add_executable(bda_fence_exact_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaFenceExactTests.cpp")
+target_include_directories(bda_fence_exact_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
 add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
@@ -1499,6 +1628,22 @@ if(NOT WIN32)
 	target_link_libraries(unmap_hot_drop_tests Threads::Threads)
 endif()
 
+# nps5 host overwrite discard (KytyGpuApi.discard_memory, hostOverwriteDiscard.h): the tracker
+# half of handing whole pages a host write overwrites to the CPU without a download. CPU-only,
+# runs on 16 KiB-page hosts.
+add_executable(host_overwrite_discard_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/HostOverwriteDiscardTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/faultCost.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/watchRange.cpp"
+)
+target_link_libraries(host_overwrite_discard_tests fmt::fmt common)
+target_include_directories(host_overwrite_discard_tests PRIVATE ${inc_headers})
+if(NOT WIN32)
+	target_link_libraries(host_overwrite_discard_tests Threads::Threads)
+endif()
+
 # KYTY_BDA_REACH: the reach of device-address reads and the spans the renderer synchronizes.
 add_executable(bda_reach_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BdaReachTests.cpp"
@@ -1518,6 +1663,86 @@ target_link_libraries(bda_reach_tests common fmt::fmt xbyak::xbyak)
 target_include_directories(bda_reach_tests PRIVATE ${inc_headers})
 if(NOT KYTY_CLANG_CL)
 	target_compile_options(bda_reach_tests PRIVATE -fexceptions)
+endif()
+# KYTY_WRITE_RANGE_GATHER: the host evaluation of gather descriptions on hand-built tapes
+# (renderer/pipeline/writeRangeGather.h, header only) and the recompiler's second write-range phase
+# end to end on synthetic IR (WriteRangeAnalysis.cpp AddGatherDescriptions). No GPU.
+# KYTY_TESTS_SANITIZE=ON (test targets only; CMAKE_CXX_FLAGS and the codegen version unchanged):
+# both with AddressSanitizer and UndefinedBehaviorSanitizer.
+option(KYTY_TESTS_SANITIZE "Build the write-range gather tests with ASan and UBSan" OFF)
+add_executable(write_range_gather_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WriteRangeGatherTests.cpp")
+target_include_directories(write_range_gather_tests PRIVATE ${inc_headers})
+target_link_libraries(write_range_gather_tests fmt::fmt)
+add_executable(write_range_gather_ir_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/WriteRangeGatherIrTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/NullTrace.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(write_range_gather_ir_tests common fmt::fmt xbyak::xbyak)
+target_include_directories(write_range_gather_ir_tests PRIVATE ${inc_headers})
+if(NOT KYTY_CLANG_CL)
+	target_compile_options(write_range_gather_ir_tests PRIVATE -fexceptions)
+endif()
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	foreach(t write_range_gather_tests write_range_gather_ir_tests)
+		target_compile_options(${t} PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+		target_link_options(${t} PRIVATE -fsanitize=address,undefined)
+	endforeach()
+endif()
+# nps5 ryfence (KYTY_BDA_FENCE, rysettle design E rule F0): the V# selection slice of a BDA-writing
+# program on synthetic IR (ir/passes/BdaWriteSlice.cpp), with mutants. No GPU.
+add_executable(bda_write_slice_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BdaWriteSliceTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/NullTrace.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BdaWriteSlice.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(bda_write_slice_tests common fmt::fmt xbyak::xbyak)
+target_include_directories(bda_write_slice_tests PRIVATE ${inc_headers})
+if(NOT KYTY_CLANG_CL)
+	target_compile_options(bda_write_slice_tests PRIVATE -fexceptions)
+endif()
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(bda_write_slice_tests PRIVATE -fsanitize=address,undefined)
+endif()
+# nps5 ryfence (KYTY_BDA_FENCE): V# extents, witness, certificate, fence and miss check
+# (renderer/cache/bdaFence.h + recompiler/ir/BdaFenceInfo.h, header only), with mutants. No GPU.
+# nps5 ryhitch2 (KYTY_UNMAP_HOST_READBACK): the unmap's writer-wait / host-copy / drop decision
+# (renderer/cache/unmapHostReadback.h, header only): golden table, GPU timeline model, mutants. No GPU.
+# nps5 ryhitch2 (KYTY_WRITE_RANGE_GATHER_GPU_READS): where a gather Load reads what the dispatch reads
+# (renderer/pipeline/gatherGpuReads.h, header only): truth table, page model, mutants. No GPU.
+add_executable(gather_gpu_reads_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GatherGpuReadsTests.cpp")
+target_include_directories(gather_gpu_reads_tests PRIVATE "${KYTY_SOURCE_DIR}")
+add_executable(unmap_host_readback_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UnmapHostReadbackTests.cpp")
+target_include_directories(unmap_host_readback_tests PRIVATE "${KYTY_SOURCE_DIR}")
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(unmap_host_readback_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(unmap_host_readback_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_executable(bda_fence_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BdaFenceTests.cpp")
+target_include_directories(bda_fence_tests PRIVATE "${KYTY_SOURCE_DIR}")
+if(KYTY_TESTS_SANITIZE AND NOT KYTY_CLANG_CL)
+	target_compile_options(bda_fence_tests PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+	target_link_options(bda_fence_tests PRIVATE -fsanitize=address,undefined)
 endif()
 add_executable(inplace_candidates_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/InplaceCandidatesTests.cpp"
@@ -2132,6 +2357,8 @@ if(BUILD_TESTING)
 	add_test(NAME emit_split COMMAND $<TARGET_FILE:emit_split_tests>)
 	add_test(NAME cp_sequencer COMMAND $<TARGET_FILE:cp_sequencer_tests>)
 	add_test(NAME side_host_readback COMMAND $<TARGET_FILE:side_host_readback_tests>)
+	add_test(NAME cp_read_site COMMAND $<TARGET_FILE:cp_read_site_tests>)
+	add_test(NAME bda_fence_exact COMMAND $<TARGET_FILE:bda_fence_exact_tests> --mutants)
 	add_test(NAME unmap_hot_drop COMMAND $<TARGET_FILE:unmap_hot_drop_tests>)
 	add_test(NAME image_exact_lookup
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-exact-lookup-only)
@@ -2143,9 +2370,23 @@ if(BUILD_TESTING)
 	add_test(NAME image_gpu_keep_device
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+	add_test(NAME host_overwrite_discard COMMAND $<TARGET_FILE:host_overwrite_discard_tests>)
+	add_test(NAME stencil_record_target COMMAND $<TARGET_FILE:stencil_record_target_tests>)
+	add_test(NAME dcc_alias_exact COMMAND $<TARGET_FILE:dcc_alias_exact_tests>)
+	add_test(NAME unmap_drain_precise COMMAND $<TARGET_FILE:unmap_drain_precise_tests>)
+	add_test(NAME unmap_host_readback COMMAND $<TARGET_FILE:unmap_host_readback_tests>)
+	add_test(NAME gather_gpu_reads COMMAND $<TARGET_FILE:gather_gpu_reads_tests>)
+	add_test(NAME movie_lean COMMAND $<TARGET_FILE:movie_lean_tests>)
+	add_test(NAME cert_settle COMMAND $<TARGET_FILE:cert_settle_tests>)
+	add_test(NAME stream_copy_audit COMMAND $<TARGET_FILE:stream_copy_audit_tests>)
+	add_test(NAME dma_prefault_extent COMMAND $<TARGET_FILE:dma_prefault_extent_tests>)
+	add_test(NAME gpu_wait_sites COMMAND $<TARGET_FILE:gpu_wait_sites_tests>)
+	add_test(NAME bda_lazy_settle COMMAND $<TARGET_FILE:bda_lazy_settle_tests> --model-mutants)
 	add_test(NAME inplace_candidates COMMAND $<TARGET_FILE:inplace_candidates_tests>)
 	add_test(NAME bda_live_windows COMMAND $<TARGET_FILE:bda_live_windows_tests>)
 	add_test(NAME bda_reach COMMAND $<TARGET_FILE:bda_reach_tests>)
+	add_test(NAME write_range_gather COMMAND $<TARGET_FILE:write_range_gather_tests>)
+	add_test(NAME write_range_gather_ir COMMAND $<TARGET_FILE:write_range_gather_ir_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	if(KYTY_X86_64_V3)
 		add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
@@ -3514,6 +3755,15 @@ if(BUILD_TESTING)
 		image_page_table_tests
 		image_clear_range_tests
 		image_gpu_keep_tests
+		stencil_record_target_tests
+		dcc_alias_exact_tests
+		unmap_drain_precise_tests
+		movie_lean_tests
+		cert_settle_tests
+		stream_copy_audit_tests
+		dma_prefault_extent_tests
+		gpu_wait_sites_tests
+		bda_lazy_settle_tests
 		clear_register_decode_tests
 		copy_resolve_plan_tests
 		range_set_tests
@@ -3812,6 +4062,12 @@ if(APPLE)
 	target_compile_definitions(precision_spirv_tests PRIVATE KYTY_GPU_DYLIB=1 PRECISION_GOLDEN="${KYTY_TESTS_DIR}/data/precision_census.golden")
 	target_link_libraries(precision_spirv_tests PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
 	target_include_directories(precision_spirv_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
+	# KYTY_KILL_EXITS_SHADERS: the kill-exit rewrite of a pixel program through the SPIR-V back end (spirv-val of the dispatcher
+	# and the structured module; tests/KillExitSpirvTests.cpp). The dylib's objects plus a main, like precision_spirv_tests.
+	add_executable(kill_exit_spirv_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KillExitSpirvTests.cpp" $<TARGET_OBJECTS:kyty_gpu>)
+	target_compile_definitions(kill_exit_spirv_tests PRIVATE KYTY_GPU_DYLIB=1)
+	target_link_libraries(kill_exit_spirv_tests PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
+	target_include_directories(kill_exit_spirv_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
 	# keyfit: kyty_spv_dump = the SPIR-V of one permutation of a program cache under the process env (tools/spirv-dump/kytySpvDump.cpp).
 	# Same sources as the dylib plus a main, like the arm64 unit-test executables, so KYTY_* codegen words act exactly as in the title.
 	add_executable(kyty_spv_dump EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/spirv-dump/kytySpvDump.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})

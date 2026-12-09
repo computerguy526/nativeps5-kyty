@@ -56,14 +56,22 @@ public:
 		uint32_t              log_overflow = 0;
 		uint32_t              log_tail     = 0;
 		bool                  overflow     = false;
+		// KYTY_BDA_FENCE (nps5 ryfence): the dispatch's witness entries (8 words each,
+		// ir/BdaFenceInfo.h) and how many it tried to log (more than kept: overflow).
+		std::vector<std::array<uint32_t, 8>> witness;
+		uint32_t                             witness_logged = 0;
 	};
 	[[nodiscard]] BdaWrites CollectBdaWrites();
 	// KYTY_BDA_ASYNC_SETTLE: CollectBdaWrites in two halves. RecordBdaWrites records the compaction
 	// into one of BdaSlots download slots (the caller keeps at most BdaSlots unparsed) and returns
 	// it; ParseBdaWrites reads a slot once the recording's tick completed.
 	static constexpr uint32_t BdaSlots = 8;
-	[[nodiscard]] uint32_t    RecordBdaWrites();
-	[[nodiscard]] BdaWrites   ParseBdaWrites(uint32_t slot);
+	// wide (KYTY_BDA_LAZY_SETTLE, bdaLazySettle.h): the slot also keeps BdaLazyTailWindow store-log
+	// entries past the prefix (a lazy settle cannot fetch the tail later: the next BDA writer logs
+	// over it); ParseBdaWrites(slot, true) appends them, and log_tail is what is still missing.
+	static constexpr uint32_t BdaLazyTailWindow = 12288;
+	[[nodiscard]] uint32_t    RecordBdaWrites(bool wide = false);
+	[[nodiscard]] BdaWrites   ParseBdaWrites(uint32_t slot, bool wide = false);
 
 private:
 	GraphicContext&                            m_graphics;
@@ -81,6 +89,8 @@ private:
 	// KYTY_BDA_WRITES only (created on first use).
 	vk::Pipeline                               m_bda_pages_pipeline = nullptr;
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_downloads;
+	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_tail_windows; // RecordBdaWrites(wide)
+	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_witness_downloads; // KYTY_BDA_FENCE
 	// The store log past its downloaded prefix (created on first use, FetchBdaStoreLogTail).
 	std::unique_ptr<Buffer>                    m_bda_tail_download;
 	void                                       FetchBdaStoreLogTail(BdaWrites& writes);

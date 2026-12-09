@@ -472,7 +472,43 @@ enum class ShaderParameterFieldKind : uint8_t {
 	U16  = 2, // the word, zero-extended, as a float
 	F16  = 3, // the word as a half float (V_INTERP_P2_F16)
 	Raw  = 4, // the dword's bits, flat (a parameter only read at P0)
+	// KYTY_PS_FIELD_BITS (nps5 rylight9): an unsigned bit field of the dword that is not a 16-bit
+	// word, as a float. The code's word bit picks the field (ShaderParameterFieldBitRange):
+	BitsA = 5, // word 0: bits 0..9,   word 1: bits 10..19   (10:10:10:2 packing)
+	BitsB = 6, // word 0: bits 20..29, word 1: bits 30..31
+	BitsC = 7, // word 0: bits 8..15,  word 1: bits 0..7     (bytes of the low word)
 };
+// The bit range (offset, width) of a bit-field code; false: not a bit-field kind.
+struct ShaderParameterFieldBits {
+	uint32_t offset = 0;
+	uint32_t width  = 0;
+};
+[[nodiscard]] constexpr bool ShaderParameterFieldBitRange(uint32_t code,
+                                                          ShaderParameterFieldBits& bits) {
+	const bool second = ((code >> 5u) & 1u) != 0;
+	switch (static_cast<ShaderParameterFieldKind>(code & 7u)) {
+		case ShaderParameterFieldKind::BitsA: bits = second ? ShaderParameterFieldBits {10, 10} : ShaderParameterFieldBits {0, 10}; return true;
+		case ShaderParameterFieldKind::BitsB: bits = second ? ShaderParameterFieldBits {30, 2} : ShaderParameterFieldBits {20, 10}; return true;
+		case ShaderParameterFieldKind::BitsC: bits = second ? ShaderParameterFieldBits {0, 8} : ShaderParameterFieldBits {8, 8}; return true;
+		default: return false;
+	}
+}
+// The bit-field code of bits [offset, offset + width) of a channel; zero: no such field kind
+// (16-bit words have their own kinds).
+[[nodiscard]] constexpr uint32_t ShaderParameterFieldBitsCode(uint32_t offset, uint32_t width,
+                                                              uint32_t channel) {
+	for (uint32_t kind = 5u; kind <= 7u; kind++) {
+		for (uint32_t word = 0; word < 2u; word++) {
+			const uint32_t           code = kind | ((channel & 3u) << 3u) | (word << 5u);
+			ShaderParameterFieldBits bits;
+			if (ShaderParameterFieldBitRange(code, bits) && bits.offset == offset &&
+			    bits.width == width) {
+				return code;
+			}
+		}
+	}
+	return 0u;
+}
 // kind | channel << 3 | word << 5; zero: no field.
 [[nodiscard]] constexpr uint32_t ShaderParameterFieldCode(ShaderParameterFieldKind kind,
                                                           uint32_t channel, uint32_t word) {

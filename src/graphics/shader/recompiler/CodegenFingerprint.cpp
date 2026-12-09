@@ -55,6 +55,12 @@ std::string_view FingerprintSwitchValue(std::string_view name, std::string_view 
 	// Path-valued switches: the list's CONTENT is in the fingerprint (fast_math_acl); where the
 	// file lives is not codegen.
 	if (name == "KYTY_FAST_MATH_DENY" || name == "KYTY_FAST_MATH_ALLOW") return {};
+	// KYTY_BDA_FENCE: verify and 1 emit the same code (the "bda_fence_log" tag below); 0 / off emit
+	// none. KYTY_BDA_FENCE_DIAG only logs.
+	if (name == "KYTY_BDA_FENCE") {
+		return value.empty() || value == "0" || value == "off" ? std::string_view() : std::string_view("1");
+	}
+	if (name == "KYTY_BDA_FENCE_DIAG") return {};
 	return value;
 }
 
@@ -134,6 +140,11 @@ std::vector<uint8_t> CodegenFingerprint() {
 	b.U8(options.rt_type6 ? 1u : 0u);
 	b.U8(options.bda_writes ? 1u : 0u);
 	b.U8(options.bda_store_log ? 1u : 0u);
+	if (options.bda_fence != 0u) {
+		b.Text("bda_fence_log"); // absent when off: fingerprints unchanged (verify and 1 alike)
+		b.U64(BufferCache::BDA_FENCE_WITNESS_WORD);
+		b.U64(BufferCache::BDA_FENCE_WITNESS_ENTRIES);
+	}
 	b.U32(options.rt_node_budget);
 	b.U8(options.rt_node_stats ? 1u : 0u);
 	// Only when on, so the default fingerprint is unchanged.
@@ -411,6 +422,12 @@ std::vector<uint8_t> CodegenFingerprint() {
 	}
 	if (options.sampler_reads_deferred) {
 		b.Text("sampler_reads_deferred");
+	}
+	if (options.sampler_phi) {
+		b.Text("sampler_phi1");
+	}
+	if (options.ps_field_bits) {
+		b.Text("ps_field_bits1");
 	}
 	if (options.wave64_warps) {
 		b.Text("wave64_warps");

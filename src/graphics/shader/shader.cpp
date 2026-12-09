@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/guestAddress.h" // nps5: guest bytes are at guest + bias
+#include "graphics/host_gpu/watchRange.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/skipInvalid.h"
@@ -15,6 +16,8 @@
 #include "graphics/host_gpu/renderer/drawPrep/codeDigestCache.h"
 #include "graphics/host_gpu/renderer/drawPrep/lean.h"
 #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -108,6 +111,7 @@ void ShaderInit() {
 }
 
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("shader.map", addr); // KYTY_CP_FAULT_WRITERS
 	EXIT_IF(g_shader_map == nullptr);
 
 	ShaderMapEntry entry;
@@ -340,6 +344,7 @@ static bool CopyMetadataForPreparation(const ShaderMappedData& data, Preparation
 }
 
 static uint64_t GetDeclaredShaderHash(uint64_t shader_addr, uint32_t code_size_bytes) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("shader.code", shader_addr); // KYTY_CP_FAULT_WRITERS
 	static const bool use_clean_backing = [] {
 		const auto* value = std::getenv("KYTY_SHADER_METADATA_BACKING");
 		// nps5: on by default with hosted memory (guest view != backing alias). There the mapped
@@ -540,6 +545,7 @@ static bool LeanCodeDigest(uint64_t address, uint64_t size, uint64_t& digest) {
 }
 
 static uint64_t HashShaderCodeCertified(std::span<const uint32_t> code) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("shader.code", 0); // KYTY_CP_FAULT_WRITERS
 	if (!DrawPrepCodeCertEnabled()) {
 		DrawPrep::FailActive(DrawPrep::ReadFailure::Uncertified);
 		return 0;
@@ -576,6 +582,7 @@ static uint64_t HashShaderCodeCertified(std::span<const uint32_t> code) {
 }
 
 static uint64_t HashShaderCode(std::span<const uint32_t> code) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("shader.code", 0); // KYTY_CP_FAULT_WRITERS
 	if (DrawPrep::Speculative()) {
 		// A draw-prep preparation must not read code outside its certificate, nor fall back to
 		// the mapping: it hashes through its recorder instead.
@@ -607,6 +614,7 @@ static uint64_t HashShaderCode(std::span<const uint32_t> code) {
 static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, uint64_t declared_hash,
 	                                std::span<const uint32_t> user_data,
 	                                const ShaderMapEntry& data, uint32_t user_data_base = 0) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("prog.params", shader_addr); // KYTY_CP_FAULT_WRITERS
 	if (DrawPrep::SpeculativeFailed()) {
 		return {};
 	}
@@ -649,6 +657,8 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, uin
 	std::copy(user_data.begin(), user_data.end(), params.user_data.begin() + user_data_base);
 	// KYTY_GPU_BREADCRUMBS: names the shaders of the operations a device-loss report lists.
 	GpuBreadcrumbs::NoteShader(shader_addr, params.hash);
+	// KYTY_MOVIE_LEAN: the front decides by the hash of the program a shader address last gave (movieLean.h).
+	MovieLean::NoteShader(shader_addr, params.hash);
 	return params;
 }
 
@@ -1362,6 +1372,7 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
                                            uint32_t user_sgpr_num, const HW::ShaderRegisters& sh,
                                            const ShaderMappedData& data,
                                            ShaderVertexInputInfo&  info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("vs.tables", shader_addr); // KYTY_CP_FAULT_WRITERS
 	KYTY_PROFILER_FUNCTION();
 
 	info = {};
@@ -1430,6 +1441,7 @@ static void ShaderGetStaticInputInfoPS(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
 	const ShaderMappedData& data, ShaderPixelInputInfo& ps_info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("ps.input", 0); // KYTY_CP_FAULT_WRITERS
 	KYTY_PROFILER_FUNCTION();
 
 	ps_info = {};
@@ -1518,6 +1530,7 @@ static void ShaderGetStaticInputInfoPS(
 static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
                                        const HW::ShaderRegisters& /*sh*/,
                                        const ShaderMappedData& data, ShaderComputeInputInfo& info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("cs.input", 0); // KYTY_CP_FAULT_WRITERS
 	const bool async_compute             = info.async_compute;
 	const bool dispatch_thread_dimensions = info.dispatch_thread_dimensions;
 	const bool dispatch_dimensions_indirect = info.dispatch_dimensions_indirect;
@@ -1547,6 +1560,7 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
 
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,
                             const HW::UserConfig& user_config, ShaderVertexInputInfo& info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("prog.prepare"); // KYTY_CP_FAULT_WRITERS
 	const auto& sh     = context.GetShaderRegisters();
 	const auto data = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoVS():");
 	const bool merged = (context.GetShaderStages() & 0x20u) != 0;
@@ -2104,10 +2118,49 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	return params;
 }
 
+// KYTY_KILL_EXITS_SHADERS (pipeline/killExitSplit.h, default unset): a listed pixel program is
+// translated from its rewritten code (one table entry per program, rewritten once, kept for the
+// process); the original's guest address stays the program's base. A draw-prep worker only takes
+// an entry that exists (it does not read the code again); without one its preparation fails and
+// the serial path prepares the draw.
+// nps5 rylevels: KYTY_KILL_EXITS_VERIFY programs get their entry too; the code a preparation uses
+// is EnvList's choice, the other form inside a KillExits::AltScope (the dual-render verifier).
+static bool ApplyKillExits(ShaderParams& params) {
+	if (!KillExits::AnyListed()) {
+		return true;
+	}
+	const bool        speculative = DrawPrep::Speculative();
+	KillExits::Result created;
+	const auto*       entry = KillExits::Registered(params.hash, params.code, !speculative, &created);
+	if (entry == nullptr) {
+		if (speculative && KillExits::ListedAny(params.hash)) {
+			DrawPrep::FailActive(DrawPrep::ReadFailure::Uncertified);
+			return false;
+		}
+		return true;
+	}
+	if (created.applied) {
+		LOGF("Shader: KYTY_KILL_EXITS PS 0x%016" PRIx64 " rewritten: %u kill branches (%u in loops), "
+		     "%u loop gateways, %u kill-tail copies, %zu -> %zu words, %u blocks -> %u structured\n",
+		     params.hash, created.sites, created.loop_sites, created.gateways, created.tail_copies,
+		     entry->original.size(), entry->rewritten.size(), created.blocks_before,
+		     created.blocks_after);
+	} else if (!created.reason.empty()) {
+		LOGF("Shader: KYTY_KILL_EXITS PS 0x%016" PRIx64 " kept: %s\n", params.hash,
+		     created.reason.c_str());
+	}
+	if (!entry->rewritten.empty() && KillExits::UseRewritten(params.hash)) {
+		params.guest_base = params.Base();
+		params.code       = entry->rewritten;
+	}
+	return true;
+}
+
 ShaderParams PrepareProgram(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
     ShaderPixelInputInfo&                               ps_info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("prog.prepare"); // KYTY_CP_FAULT_WRITERS
 	const auto data = ShaderGetMappedData(regs.ps_regs.data_addr, "ShaderGetInputInfoPS():");
 	if (DrawPrep::Speculative()) {
 		PreparationMetadata metadata_copy;
@@ -2120,13 +2173,18 @@ ShaderParams PrepareProgram(
 	} else {
 		ShaderGetStaticInputInfoPS(regs, sh, target_export_mapping, data, ps_info);
 	}
-	return GetShaderParams(
+	auto params = GetShaderParams(
 	    regs.ps_regs.data_addr, "ShaderRecompiler PS", RegisteredOrDeclaredShaderHash(regs.ps_regs.data_addr, data),
 	    std::span<const uint32_t>(regs.ps_user_sgpr.value, regs.ps_regs.rsrc2.user_sgpr), data);
+	if (!ApplyKillExits(params)) {
+		return {};
+	}
+	return params;
 }
 
 ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
                             ShaderComputeInputInfo& info) {
+	const Libs::Graphics::WatchRange::CpReadSiteScope cp_read_site("prog.prepare"); // KYTY_CP_FAULT_WRITERS
 	const auto data = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():");
 	ShaderGetStaticInputInfoCS(regs, sh, data, info);
 	return GetShaderParams(

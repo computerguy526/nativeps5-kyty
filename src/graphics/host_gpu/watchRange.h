@@ -14,12 +14,47 @@ namespace Libs::Graphics::WatchRange {
 [[nodiscard]] bool Enabled() noexcept;
 // Logs `what` when [address, address + size) overlaps a watched range.
 void Note(const char* what, uint64_t address, uint64_t size);
+// nps5 rylight KYTY_WATCH_CS_IMAGE (renderCompute.cpp): ranges set while the game runs, watched
+// like KYTY_WATCH_RANGE's (slot < DynamicSlots; size 0 clears the slot). The first call makes
+// Enabled() true for the rest of the run.
+inline constexpr uint32_t DynamicSlots = 16;
+void SetDynamic(uint32_t slot, uint64_t address, uint64_t size);
 // The GPU operation being recorded (GPU thread): kind ("CS", "draw") and the shader hash.
 void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept;
 // The last SetCurrentOp (tracked with KYTY_WATCH_RANGE or KYTY_CP_FAULT_WRITERS=1).
 [[nodiscard]] uint64_t    CurrentOpHash() noexcept;
 [[nodiscard]] const char* CurrentOpKind() noexcept;
 [[nodiscard]] bool        CpFaultWritersEnabled() noexcept;
+// nps5 ryrestart (KYTY_CP_FAULT_WRITERS): the command-processor code that reads guest memory
+// directly ("-" outside a tagged scope) and a detail value (a program hash, 0 if none), per thread.
+// A CpReadSiteScope names a scope; nested scopes restore the outer name and detail. Two
+// thread-local stores per scope, no other effect.
+inline thread_local const char* t_cp_read_site   = "-";
+inline thread_local uint64_t    t_cp_read_detail = 0;
+[[nodiscard]] inline const char* CurrentCpReadSite() noexcept {
+	return t_cp_read_site;
+}
+[[nodiscard]] inline uint64_t CurrentCpReadDetail() noexcept {
+	return t_cp_read_detail;
+}
+class CpReadSiteScope {
+public:
+	explicit CpReadSiteScope(const char* site, uint64_t detail = 0) noexcept
+	    : m_prev(t_cp_read_site), m_prev_detail(t_cp_read_detail) {
+		t_cp_read_site   = site;
+		t_cp_read_detail = detail;
+	}
+	~CpReadSiteScope() {
+		t_cp_read_site   = m_prev;
+		t_cp_read_detail = m_prev_detail;
+	}
+	CpReadSiteScope(const CpReadSiteScope&)            = delete;
+	CpReadSiteScope& operator=(const CpReadSiteScope&) = delete;
+
+private:
+	const char* m_prev;
+	uint64_t    m_prev_detail;
+};
 // KYTY_WATCH_SHADERS=<hash>[,<hash>...] (hex): logs each dispatch of those compute shaders with its
 // queue, groups and the GPU-op ordinal (KYTY_WATCH_RANGE_LINES lines), to see their order.
 void NoteDispatch(uint64_t shader_hash, bool async_compute, uint32_t groups_x, uint32_t groups_y,
@@ -37,6 +72,9 @@ void SetCurrentOpDetail(uint32_t frame, const uint32_t* user_data, uint32_t user
                         uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) noexcept;
 // The writer history of the page holding `address` ("" when untracked).
 [[nodiscard]] std::string DescribeWriters(uint64_t address);
+// Compact dump of the tracked pages (KYTY_WATCH_WRITERS): per page the writers grouped by
+// (kind, hash, what) with count and the newest op/frame. At most `max_pages` pages, text.
+[[nodiscard]] std::string DumpWriterSummary(size_t max_pages);
 // The first two user-data words of the newest writer of the page holding `address` (false: none).
 bool NewestWriterUd(uint64_t address, uint32_t* ud0, uint32_t* ud1);
 

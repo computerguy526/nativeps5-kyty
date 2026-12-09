@@ -42,6 +42,11 @@ void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t submit_id, CommandBuffer&
                                               uint64_t* dst_gpu_addr, uint64_t value, int event_id,
                                               uint32_t context_id = 0);
 
+// nps5 ryfence F5 (KYTY_BDA_FENCE_FLIP=gate): on the GPU thread, finishes the completed lazy BDA settles
+// and then completes the flips whose ticks completed while they were gated (no-op elsewhere).
+void ServiceBdaFenceFlips(RenderContext& renderer);
+// A flip's completion from the completion runner, through the F5 gate when the flip was gated.
+void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id);
 [[nodiscard]] uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index,
                                            int flip_mode, int64_t flip_arg);
 void WriteAtEndOfPipeOnlyFlip(uint64_t submit_id, CommandBuffer& buffer, int handle, int index,

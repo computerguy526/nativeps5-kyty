@@ -1227,6 +1227,158 @@ void TestUnpackStructure() {
 	SetPsPerVertexModeForTests(-1);
 }
 
+// KYTY_PS_FIELD_BITS (nps5 rylight9): bit fields that are not 16-bit words (10:10:10:2 packing,
+// bytes), read from the three raw vertices as floats and blended by the shader.
+Unpack BitField(uint32_t offset, uint32_t width, int form) {
+	return [=](Shader& s, IR::Value read) {
+		IR::Value bits;
+		const auto mask = IR::Value(uint32_t {(1u << width) - 1u});
+		switch (form) {
+			case 0: bits = s.Emit(IR::ValueOpcode::BitFieldUExtract, {read, IR::Value(offset), IR::Value(width)}); break;
+			case 1: bits = s.Emit(IR::ValueOpcode::BitwiseAnd32, {mask, read}); break; // offset 0 only
+			default:
+				bits = s.Emit(IR::ValueOpcode::BitwiseAnd32,
+				              {s.Emit(IR::ValueOpcode::ShiftRightLogical32, {read, IR::Value(offset)}), mask});
+				break;
+		}
+		return s.Emit(IR::ValueOpcode::FPMul32,
+		              {IR::Value::F32(1.0f / 511.0f), s.Emit(IR::ValueOpcode::ConvertF32U32, {bits})});
+	};
+}
+
+void TestFieldBits() {
+	namespace SR = Libs::Graphics::ShaderRecompiler;
+	SetPsPerVertexModeForTests(2);
+	// The code table: every field kind names one range, and the lookup finds it again.
+	const uint32_t ranges[][2] = {{0, 10}, {10, 10}, {20, 10}, {30, 2}, {8, 8}, {0, 8}};
+	std::set<uint32_t> seen;
+	for (const auto& r: ranges) {
+		for (uint32_t chan = 0; chan < 4; chan++) {
+			const auto               code = ShaderParameterFieldBitsCode(r[0], r[1], chan);
+			ShaderParameterFieldBits bits;
+			Check(code != 0 && code < 64u && ShaderParameterFieldBitRange(code, bits) && bits.offset == r[0] &&
+			          bits.width == r[1] && ShaderParameterFieldCodeChannel(code) == chan && seen.insert(code).second,
+			      "field bits: code of a range");
+		}
+	}
+	ShaderParameterFieldBits none;
+	Check(ShaderParameterFieldBitsCode(0, 16, 0) == 0 && ShaderParameterFieldBitsCode(16, 16, 1) == 0 &&
+	          ShaderParameterFieldBitsCode(4, 10, 0) == 0 && ShaderParameterFieldBitsCode(0, 0, 0) == 0 &&
+	          !ShaderParameterFieldBitRange(ShaderParameterFieldCode(Kind::S16, 1, 1), none) &&
+	          !ShaderParameterFieldBitRange(ShaderParameterFieldCode(Kind::Raw, 0, 0), none),
+	      "field bits: words and other ranges have no bit-field code");
+	// The vertex export of each field, and the alias export mask.
+	std::mt19937 rng(77);
+	for (uint32_t round = 0; round < 200; round++) {
+		Words dwords;
+		for (auto& dword: dwords) {
+			dword = round == 0 ? 0xffffffffu : round == 1 ? 0u : static_cast<uint32_t>(rng());
+		}
+		for (uint32_t chan = 0; chan < 4; chan++) {
+			const ShaderParameterFieldSlot a {31, 0,
+			                                  {ShaderParameterFieldBitsCode(0, 10, chan), ShaderParameterFieldBitsCode(10, 10, chan),
+			                                   ShaderParameterFieldBitsCode(20, 10, chan), ShaderParameterFieldBitsCode(30, 2, chan)}};
+			const auto out = ExportOf(dwords, a);
+			const auto d   = dwords[chan];
+			Check(std::bit_cast<float>(out[0]) == static_cast<float>(d & 1023u) &&
+			          std::bit_cast<float>(out[1]) == static_cast<float>((d >> 10u) & 1023u) &&
+			          std::bit_cast<float>(out[2]) == static_cast<float>((d >> 20u) & 1023u) &&
+			          std::bit_cast<float>(out[3]) == static_cast<float>(d >> 30u),
+			      "field bits: vertex export of a 10:10:10:2 dword");
+			const ShaderParameterFieldSlot b {30, 0,
+			                                  {ShaderParameterFieldBitsCode(8, 8, chan), ShaderParameterFieldBitsCode(0, 8, chan), 0, 0}};
+			const auto bytes = ExportOf(dwords, b);
+			Check(std::bit_cast<float>(bytes[0]) == static_cast<float>((d >> 8u) & 255u) &&
+			          std::bit_cast<float>(bytes[1]) == static_cast<float>(d & 255u) && bytes[2] == 0 && bytes[3] == 0,
+			      "field bits: vertex export of bytes");
+			Check(IR::ParameterFieldExportMask(a) == 0xfu && IR::ParameterFieldExportMask(b) == 0x3u, "field bits: export mask");
+		}
+	}
+	Check(IR::ParameterFieldExportMask({31, 0, {0, 0, 0, 0}}) == 0u &&
+	          IR::ParameterFieldExportMask({31, 0, {ShaderParameterFieldCode(Kind::S16, 0, 0), 0,
+	                                                ShaderParameterFieldCode(Kind::F16, 1, 1), 0}}) == 0x5u,
+	      "field bits: export mask follows the slot's components");
+
+	const auto any_word = [](std::mt19937& r) { return r() & 0xffffu; };
+	const auto run      = [&](bool enabled) {
+		const auto saved   = SR::GetCodegenOptions();
+		auto       options = saved;
+		options.ps_field_bits = enabled;
+		SR::SetCodegenOptions(options);
+		const float points[][2] = {{0.25f, 0.5f}, {0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {0.7f, 0.2f}, {0.3f, 0.3f}};
+		const struct {
+			uint32_t offset, width;
+			int      form;
+		} shapes[] = {{0, 10, 0}, {0, 10, 1}, {10, 10, 0}, {10, 10, 2}, {20, 10, 0}, {20, 10, 2}, {30, 2, 0}, {8, 8, 2}, {8, 8, 0}, {0, 8, 1}};
+		uint32_t seed = 9000;
+		for (const auto& shape: shapes) {
+			for (uint32_t chan = 0; chan < 4; chan += 3) {
+				for (const auto& p: points) {
+					Flow flow;
+					flow.name = std::string(enabled ? "field bits on " : "field bits off ") + std::to_string(shape.offset) + "+" +
+					            std::to_string(shape.width) + " form " + std::to_string(shape.form) + " chan " + std::to_string(chan);
+					const float i = p[0], j = p[1];
+					flow.build = [=](Shader& s) {
+						s.Sink(s.Bits(Interpolate(s, BitField(shape.offset, shape.width, shape.form), 0, chan, i, j)));
+					};
+					flow.word = any_word;
+					flow.i    = i;
+					flow.j    = j;
+					if (enabled) {
+						// Exact up to float rounding of the blend (values up to 1023/511).
+						flow.tolerance = 2e-5;
+						flow.expect    = [](const IR::RawVertexUnpackStats& stats, const std::string& name) {
+							Check(stats.raw_reads == 3 && stats.bit_fields == 3 && stats.float_fields == 3 &&
+							          stats.rounded_reads == 0 && stats.stale_reads == 0,
+							      name + ": three bit-field reads, nothing rounded");
+						};
+					} else {
+						// As before the switch: the dword rebuilt from rounded halves (wrong inside a
+						// triangle whose vertices differ: no bound; only the counts are checked).
+						flow.tolerance = 1e9;
+						flow.expect    = [](const IR::RawVertexUnpackStats& stats, const std::string& name) {
+							Check(stats.raw_reads == 3 && stats.bit_fields == 0 && stats.float_fields == 0 &&
+							          stats.rounded_reads == 3,
+							      name + ": unchanged without the switch");
+						};
+					}
+					RunFlow(flow, 60, seed++);
+				}
+			}
+		}
+		// Two fields that straddle the 16-bit halves in one program plus an integer use of a
+		// third: the floats are fields, the integer use keeps the rounded dword.
+		if (enabled) {
+			ShaderPixelInputInfo pixel;
+			pixel.input_num                 = 1;
+			pixel.custom_interpolation_mask = 1u;
+			pixel.interpolator_settings[0]  = 2;
+			Shader s;
+			const auto p0  = s.Read(0, 1, 2);
+			const auto p10 = s.Read(0, 1, 0);
+			const auto f   = BitField(10, 10, 0);
+			const auto g   = BitField(20, 10, 2);
+			const auto low = s.Emit(IR::ValueOpcode::BitwiseAnd32, {p0, IR::Value(uint32_t {1023})});
+			s.Sink(s.Bits(f(s, p0)), s.Bits(g(s, p10)), low);
+			const auto stats = IR::UnpackRawVertexParameters(s.program, pixel);
+			Check(stats.bit_fields == 2 && stats.rounded_reads == 1, "field bits: float fields and an integer use");
+			std::set<uint32_t> codes;
+			for (const auto& inst: *s.block) {
+				if (inst.GetOpcode() == IR::ValueOpcode::GetParameterField && inst.HasUses()) {
+					codes.insert(inst.Arg(1).U32());
+				}
+			}
+			Check(codes == std::set<uint32_t> {ShaderParameterFieldBitsCode(10, 10, 1), ShaderParameterFieldBitsCode(20, 10, 1),
+			                                   ShaderParameterFieldCode(Kind::S16, 1, 0), ShaderParameterFieldCode(Kind::S16, 1, 1)},
+			      "field bits: codes of the mixed program");
+		}
+		SR::SetCodegenOptions(saved);
+	};
+	run(false);
+	run(true);
+	SetPsPerVertexModeForTests(-1);
+}
+
 } // namespace
 
 int main() {
@@ -1242,6 +1394,7 @@ int main() {
 	TestUnpackExport();
 	TestUnpackFlow();
 	TestUnpackStructure();
+	TestFieldBits();
 	std::printf("per_vertex_geometry_tests: unpack %d checks\n", g_checks - gs_checks);
 	std::printf("per_vertex_geometry_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;

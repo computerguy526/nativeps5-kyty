@@ -28,8 +28,11 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "common/limiter.h"
 #include "graphics/loadCard.h"
 #include "graphics/presentation/autoCap.h"
+#include "graphics/presentation/pacer.h"
+#include <dlfcn.h>
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -230,6 +233,15 @@ static std::atomic<uint64_t> g_autocap_work_ticks {0};
 static std::atomic<uint32_t> g_autocap_work_count {0};
 static std::atomic<uint64_t> g_autocap_prev_ready {0};
 
+// nps5 pacer (KYTY_PACER, pacer.h): per-frame cost samples (ready tick, cost in ticks), one writer
+// (FlipQueue::Complete under its mutex), drained by PacerTick on the vblank thread.
+static std::atomic<uint64_t> g_pacer_last_present {0};
+static std::atomic<bool>     g_pacer_on_flag {false}; // KYTY_PACER on (mirrors the live switch)
+static constexpr uint64_t    kPacerRing = 256;
+static std::atomic<uint64_t> g_pacer_ring_ready[kPacerRing];
+static std::atomic<uint64_t> g_pacer_ring_cost[kPacerRing];
+static std::atomic<uint64_t> g_pacer_ring_head {0};
+
 class FlipQueue {
 public:
 	FlipQueue(Graphics::Presenter& presenter, uint32_t width, uint32_t height)
@@ -284,6 +296,29 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	uint64_t             m_next_request_id = 1;
+
+public:
+	// nps5 ryfence F5: the wait service (VideoOutDriver::SetFlipWaitService).
+	std::atomic<void (*)(void*)> m_wait_service {nullptr};
+	std::atomic<void*>           m_wait_service_user {nullptr};
+	// Waits on `cv` until `done()`; with a service, in 1 ms steps, calling it unlocked in between.
+	template <typename Done>
+	void ServicedWait(Common::CondVar& cv, Done&& done) {
+		while (!done()) {
+			auto* service = m_wait_service.load(std::memory_order_acquire);
+			if (service == nullptr) {
+				cv.Wait(&m_mutex);
+				continue;
+			}
+			m_mutex.Unlock();
+			service(m_wait_service_user.load(std::memory_order_acquire));
+			m_mutex.Lock();
+			if (done()) {
+				break;
+			}
+			(void)cv.WaitFor(&m_mutex, 1000);
+		}
+	}
 };
 
 struct VideoOutDriver::Impl {
@@ -878,8 +913,21 @@ static Live::Switch g_live_limit_milli("KYTY_FPS_LIMIT_MILLI", [](const char* va
 // KYTY_FPS_LIMIT_MILLI=auto: the cap in milli-fps in force (0 = none), from
 // AutoCap::State().cap_milli (maintained by AutoCapTick on the vblank thread); a numeric value is
 // returned as is.
+// KYTY_PACER=off|0|1|30|60 (live, default off; pacer.h): even present cadence. An explicit
+// KYTY_FPS_LIMIT_MILLI (number or auto) wins over it.
+static Live::Switch g_pacer("KYTY_PACER", [](const char* v) -> int64_t { return Pacer::ParseSwitchValue(v); });
+// Pacer target interval in QPC ticks (0 = unpaced), written by PacerTick.
+static std::atomic<uint64_t> g_pacer_ticks {0};
+
 static uint32_t LimitMilli() {
 	const auto v = g_live_limit_milli.Get();
+	// nps5 rayreview: one load (the check and the division used to load it twice: a 0 stored in between,
+	// by PacerTick or any later writer, would divide by zero).
+	if (const auto pace = g_pacer_ticks.load(std::memory_order_relaxed); v == 0 && pace != 0) {
+		// the exact interval travels in g_pacer_ticks; this is the (rounded) fps for the limit key
+		const auto f = Common::Timer::QueryPerformanceFrequency();
+		return static_cast<uint32_t>(f * 1000ull / pace);
+	}
 	return v < 0 ? AutoCap::State().cap_milli.load(std::memory_order_relaxed)
 	             : static_cast<uint32_t>(v);
 }
@@ -963,6 +1011,101 @@ static void AutoCapTick(AutoCapRun& r, bool enabled) {
 		             s.name.c_str(), s.refresh_hz, s.adaptive ? "adaptive" : "fixed",
 		             cap_milli != 0 ? "cap" : "uncapped", cap_milli / 1000.0, r.estimator.Fps(),
 		             r.work.Fps(), AutoCapFloor());
+	}
+}
+
+// ---- KYTY_PACER (pacer.h): vblank thread only, except the atomics above --------------------------
+struct PacerRun {
+	Pacer::Controller ctl;
+	Pacer::Stats      stats;
+	int64_t           seen_value = 0;
+	uint64_t          ring_tail  = 0;
+	uint32_t          seen_seq   = 0;
+	double            due_s      = 0.0; // due time the next flip is held to (0 = none)
+	double            last_logged_t = -1.0;
+	void*             movie_fn   = nullptr;
+	double            next_movie = 0.0;
+	bool              movie_tried = false;
+};
+static PacerRun g_pacer_run;
+
+static double PacerNowS() {
+	return static_cast<double>(Common::Timer::QueryPerformanceCounter()) /
+	       static_cast<double>(Common::Timer::QueryPerformanceFrequency());
+}
+
+static double PacerFloor() {
+	const char*  v = std::getenv("KYTY_PACER_MIN");
+	const double f = v != nullptr ? std::strtod(v, nullptr) : 0.0;
+	return f >= 1.0 && f <= 240.0 ? f : Pacer::kDefaultFloorFps;
+}
+
+static const char* PacerModeName(const Pacer::Mode& m, char* buf, size_t n) {
+	if (m.kind == Pacer::Kind::Auto) return "auto";
+	if (m.kind == Pacer::Kind::Fixed) {
+		std::snprintf(buf, n, "%g", m.fixed_fps);
+		return buf;
+	}
+	return "off";
+}
+
+// Movie hint: nps5_host_movie_state() (bit 0 = a full-screen movie plays), exported by the recomp
+// runtime's vp9 shim when present; a missing symbol means no hint.
+static bool PacerMovieHint(PacerRun& r, double now) {
+	if (r.movie_fn == nullptr) {
+		if (now < r.next_movie) return false;
+		r.next_movie = now + 2.0;
+		r.movie_fn   = dlsym(RTLD_DEFAULT, "nps5_host_movie_state");
+		if (r.movie_fn == nullptr) return false;
+	}
+	return (reinterpret_cast<uint64_t (*)()>(r.movie_fn)() & 1u) != 0;
+}
+
+static void PacerTick(PacerRun& r) {
+	const int64_t value = g_pacer.Get();
+	const double  now   = PacerNowS();
+	const bool    explicit_limit = g_live_limit_milli.Get() != 0;
+	if (value != r.seen_value) {
+		r.seen_value = value;
+		r.ctl.SetMode(Pacer::ModeFromValue(value), now);
+		r.stats.Take(now, 0.0);
+		r.due_s     = 0.0;
+		r.ring_tail = g_pacer_ring_head.load(std::memory_order_acquire);
+	}
+	g_pacer_on_flag.store(value != 0 && !explicit_limit, std::memory_order_relaxed);
+	if (value == 0 || explicit_limit) {
+		g_pacer_ticks.store(0, std::memory_order_relaxed);
+		return;
+	}
+	const auto freq = static_cast<double>(Common::Timer::QueryPerformanceFrequency());
+	const auto seq  = AutoCap::State().seq.load();
+	if (seq != 0) {
+		r.ctl.SetRefresh(Pacer::RefreshOf(AutoCap::Snapshot()), now);
+	} else {
+		r.ctl.SetRefresh(static_cast<double>(std::max(Config::GetVblankFrequency(), 1u)), now);
+	}
+	// cost samples
+	const auto head = g_pacer_ring_head.load(std::memory_order_acquire);
+	if (head - r.ring_tail > kPacerRing) r.ring_tail = head - kPacerRing;
+	for (; r.ring_tail < head; r.ring_tail++) {
+		const auto i = r.ring_tail % kPacerRing;
+		r.ctl.OnCost(static_cast<double>(g_pacer_ring_ready[i].load(std::memory_order_relaxed)) / freq,
+		             static_cast<double>(g_pacer_ring_cost[i].load(std::memory_order_relaxed)) / freq);
+	}
+	r.ctl.SetMovie(PacerMovieHint(r, now));
+	const double T = r.ctl.Tick(now);
+	g_pacer_ticks.store(T > 0.0 ? static_cast<uint64_t>(T * freq + 0.5) : 0, std::memory_order_relaxed);
+	char mb[16];
+	if (r.ctl.Changed()) {
+		std::fprintf(stderr, "[pacer] mode=%s target %.2f ms (%.2f fps) movie=%d\n",
+		             PacerModeName(r.ctl.GetMode(), mb, sizeof mb), T * 1000.0, T > 0.0 ? 1.0 / T : 0.0,
+		             r.ctl.Movie() ? 1 : 0);
+	}
+	if (r.stats.Due(now)) {
+		const auto sm = r.stats.Take(now, T);
+		const auto ln = Pacer::Stats::Format(sm, PacerModeName(r.ctl.GetMode(), mb, sizeof mb),
+		                                     r.ctl.Movie(), r.ctl.Steps());
+		std::fprintf(stderr, "%s\n", ln.c_str());
 	}
 }
 
@@ -1245,6 +1388,13 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (limit == 0) {
 			const bool flipped = m_flip_queue.Flip();
 			if (flipped) {
+				if (g_pacer_on_flag.load(std::memory_order_relaxed)) {
+					// KYTY_PACER on but not pacing (collecting the cost, or above the floor)
+					const auto n = now_ticks();
+					g_pacer_run.stats.OnFlip(static_cast<double>(n) / static_cast<double>(frequency),
+					                         Pacer::FlipClass());
+					g_pacer_last_present.store(n, std::memory_order_relaxed);
+				}
 				g_pace_interval.store(0, std::memory_order_relaxed);
 				UpdateGameStep(game_step, now_ticks(), frequency, 0);
 			}
@@ -1261,8 +1411,22 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const int64_t  late  = next_flip != 0 ? static_cast<int64_t>(now - next_flip)
 		                                      : 0; // >= 0: now >= next_flip here
 		const auto     milli = static_cast<uint64_t>(LimitMilli());
+		const auto     pace_ticks = g_pacer_ticks.load(std::memory_order_relaxed);
 		const uint64_t interval_ticks =
-		    milli != 0 ? frequency * 1000u / milli : (frequency + limit - 1) / limit;
+		    pace_ticks != 0 ? pace_ticks
+		    : milli != 0 ? frequency * 1000u / milli : (frequency + limit - 1) / limit;
+		if (pace_ticks != 0) {
+			// KYTY_PACER: classify the flip against the due time it was held to
+			const auto  ready = g_pace_flip_ready.load(std::memory_order_relaxed);
+			const double fq   = static_cast<double>(frequency);
+			const auto  cls   = Pacer::Classify(
+                static_cast<double>(now) / fq, static_cast<double>(next_flip) / fq,
+                ready != 0 && ready <= now ? static_cast<double>(ready) / fq : 0.0,
+                static_cast<double>(pace_ticks) / fq);
+			g_pacer_run.stats.OnFlip(static_cast<double>(now) / fq, cls);
+			g_pacer_run.ctl.OnFlip(static_cast<double>(now) / fq, cls.missed, cls.hitch);
+			g_pacer_last_present.store(now, std::memory_order_relaxed);
+		}
 		next_flip = (on_cadence ? next_flip : now) + interval_ticks;
 		if (const auto ready = g_pace_flip_ready.load(std::memory_order_relaxed);
 		    ready != 0 && ready <= now) {
@@ -1283,6 +1447,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			Common::SamplePlacement(Common::ThreadRole::Host);
 		}
 		AutoCapTick(g_autocap, g_live_limit_milli.Get() < 0);
+		PacerTick(g_pacer_run);
 		const auto live_milli = LimitMilli();
 		const auto live_limit = live_milli != 0 ? (live_milli + 500) / 1000
 		                                        : static_cast<uint32_t>(g_live_frame_limit.Get());
@@ -1643,6 +1808,18 @@ void FlipQueue::Complete(uint64_t request_id) {
 		{
 			const auto prev =
 			    g_autocap_prev_ready.exchange(request->ready_tick, std::memory_order_relaxed);
+			if (g_pacer_on_flag.load(std::memory_order_relaxed) && prev != 0) {
+				// Cost = ready - (the later of the previous ready and the previous present, if that
+				// one is before this ready): ready-to-ready when unpaced, without the hold when paced.
+				const auto lp    = g_pacer_last_present.load(std::memory_order_relaxed);
+				const auto begin = (lp > prev && lp < request->ready_tick) ? lp : prev;
+				if (request->ready_tick > begin) {
+					const auto h = g_pacer_ring_head.load(std::memory_order_relaxed);
+					g_pacer_ring_ready[h % kPacerRing].store(request->ready_tick, std::memory_order_relaxed);
+					g_pacer_ring_cost[h % kPacerRing].store(request->ready_tick - begin, std::memory_order_relaxed);
+					g_pacer_ring_head.store(h + 1, std::memory_order_release);
+				}
+			}
 			const auto start = std::max(request->submit_tick, prev);
 			if (request->ready_tick > start) {
 				g_autocap_work_ticks.fetch_add(request->ready_tick - start,
@@ -1668,14 +1845,17 @@ void FlipQueue::Complete(uint64_t request_id) {
 void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 	Common::LockGuard lock(m_mutex);
 	auto belongs_to_port = [&cfg](const auto& request) { return request.cfg == &cfg; };
-	while (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
-	           std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port) >=
-	       VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+	ServicedWait(m_submit_slot_cond_var, [&] {
+		if (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
+		        std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port) <
+		    VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+			return true;
+		}
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
-		m_submit_slot_cond_var.Wait(&m_mutex);
-	}
+		return false;
+	});
 }
 
 // `before`: only requests older than this id count (KYTY_FLIP_WATERMARK; UINT64_MAX: all). The
@@ -1691,9 +1871,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index, uint64_t before) {
 		return std::any_of(m_requests.begin(), m_requests.end(), matches) ||
 		       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
 	};
-	while (has_request()) {
-		m_done_cond_var.Wait(&m_mutex);
-	}
+	ServicedWait(m_done_cond_var, [&] { return !has_request(); });
 }
 
 bool FlipQueue::IsPending(VideoOutConfig& cfg, int index, uint64_t before) {
@@ -1786,15 +1964,29 @@ bool FlipQueue::Flip() {
 	}
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
+	const bool limiter_on = Common::Limiter::Enabled();
+	uint64_t   hold_ns    = 0;
 	for (auto& request: m_requests) {
 		if (request.group == group) {
 			EXIT_IF(count == requests.size());
 			request.state = RequestState::Presenting;
 			requests[count++] = request;
 			g_pace_flip_ready.store(request.ready_tick, std::memory_order_relaxed);
+			if (limiter_on && request.ready_tick != 0) {
+				// KYTY_LIMITER: how long the ready frame waited for the vblank grid / a frame limit.
+				const auto freq = Common::Timer::QueryPerformanceFrequency();
+				const auto now  = Common::Timer::QueryPerformanceCounter();
+				if (freq != 0 && now > request.ready_tick) {
+					hold_ns = std::max(hold_ns, static_cast<uint64_t>(static_cast<double>(now - request.ready_tick) *
+					                                                  1e9 / static_cast<double>(freq)));
+				}
+			}
 		}
 	}
 	m_mutex.Unlock();
+	if (hold_ns != 0) {
+		Common::Limiter::NoteHold(hold_ns);
+	}
 
 	// Lock each port in bus order, then present and complete the whole group at one Vblank.
 	// KYTY_PRESENT_PORT_UNLOCKED=1 (default off): present without the port locks (the frames belong to
@@ -1927,6 +2119,7 @@ bool FlipQueue::Flip() {
 		Graphics::EopTimestamps::OnGuestFlip();
 		Profiler::PublishFrameWork();
 		HangTrace::RecordFlip();
+		Common::Limiter::NotePresented(); // KYTY_LIMITER present interval
 		m_presenter.Renderer().GetTextureCache().AdvanceFrame();
 		m_presenter.Renderer().GetBufferCache().AdvanceFrame();
 
@@ -2305,6 +2498,12 @@ void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& b
 
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {
 	m_impl->GetFlipQueue().Complete(request_id);
+}
+
+void VideoOutDriver::SetFlipWaitService(void (*service)(void*), void* user) {
+	auto& queue = m_impl->GetFlipQueue();
+	queue.m_wait_service_user.store(user, std::memory_order_release);
+	queue.m_wait_service.store(service, std::memory_order_release);
 }
 
 void VideoOutDriver::WaitForSubmitSlot(int handle) {

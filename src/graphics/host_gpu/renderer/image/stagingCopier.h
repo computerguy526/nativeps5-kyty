@@ -54,6 +54,10 @@ public:
 	}
 	void WaitSubmittable(uint64_t value) override { WaitHost(value); }
 	void WaitHost(uint64_t value) override;
+	// KYTY_UNMAP_DRAIN_SKIP=2 (any thread): the value of the newest queued or running job that
+	// reads guest bytes of [address, address + size), 0 when none does. WaitHost(value) returns
+	// once it (and every job before it) has copied its bytes.
+	[[nodiscard]] uint64_t PendingOverlap(uint64_t address, uint64_t size);
 
 private:
 	struct Job {
@@ -71,6 +75,8 @@ private:
 	vk::Semaphore           m_semaphore = nullptr;
 	std::mutex              m_mutex;
 	std::condition_variable m_available;
+	// Queued jobs, and at the front the one the worker is running (it leaves the deque once its
+	// bytes are copied; push_back keeps references to the elements valid).
 	std::deque<Job>         m_jobs;
 	uint64_t                m_enqueued = 0; // recording thread
 	std::atomic<uint64_t>   m_completed {0};

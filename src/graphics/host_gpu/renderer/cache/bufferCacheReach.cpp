@@ -308,6 +308,7 @@ BufferCache::BdaReachVerifyTotals BufferCache::GetBdaReachVerifyTotals() const {
 
 bool BufferCache::ReadGuestForBdaReach(uint64_t address, std::span<uint32_t> words) {
 	const auto bytes = words.size_bytes();
+	NoteBdaFenceReader(2u, address, bytes); // nps5 ryfence verify (KYTY_BDA_FENCE); not its own certificate reads
 	if ((address & 3u) != 0u || bytes == 0 || IsRegionGpuModified(address, bytes)) {
 		return false;
 	}

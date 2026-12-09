@@ -3,6 +3,8 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/atomic64Lowering.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/ir/BdaFenceInfo.h"
+#include "graphics/shader/recompiler/ir/passes/BdaWriteSlice.h"
 
 #include <algorithm>
 #include <bit>
@@ -4335,6 +4337,143 @@ static void DefineIndirectRawFunctions(EmitterState& state) {
 void DefineIndirectFormatFunction(EmitterState& state) {
 	DefineIndirectFormatFunctionImpl(state);
 	DefineIndirectRawFunctions(state);
+}
+
+// ---------------------------------------------------------------------------------------------
+// KYTY_BDA_FENCE (nps5 ryfence, rysettle design E F1): the witness of a BDA-writing program whose
+// store V# selection slice is host-checkable (ir/passes/BdaWriteSlice.h). After each slice load the
+// program appends what it read (where and which dwords), and after the last word of each store V#
+// the four words, to the fault buffer's witness (BufferCache::BDA_FENCE_WITNESS_WORD: a u32 count,
+// three spare words, then 8-word entries, ir/BdaFenceInfo.h); past its capacity entries are dropped
+// and the count says so. Scalar (wave-uniform) loads log once per host subgroup, vector loads once
+// per active guest lane. Only with the switch on (CompileProgram sets the plan).
+namespace {
+
+void AppendBdaFenceWitness(EmitterState& state, uint32_t predicate, uint32_t tag, uint32_t low,
+                           uint32_t high, uint32_t count, const std::array<uint32_t, 4>& values) {
+	EmitIfCondition(state, predicate, [&]() {
+		const auto index = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpAtomicIAdd, TypeU32(state), index,
+		    FaultElementPointer(state, ConstantU32(state, static_cast<uint32_t>(
+		                                                       BufferCache::BDA_FENCE_WITNESS_WORD))),
+		    ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
+		    ConstantU32(state, 1));
+		const auto fits = Binary(
+		    state, spv::OpULessThan, TypeBool(state), index,
+		    ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_ENTRIES)));
+		EmitIfCondition(state, fits, [&]() {
+			const auto first = Binary(
+			    state, spv::OpIAdd, TypeU32(state),
+			    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index, ConstantU32(state, 3)),
+			    ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_WORD + 4u)));
+			const std::array<uint32_t, IR::BdaFence::EntryWords> words {
+			    ConstantU32(state, tag), low, high, ConstantU32(state, count),
+			    values[0],               values[1], values[2], values[3]};
+			for (uint32_t k = 0; k < words.size(); k++) {
+				const auto element =
+				    k == 0 ? first : Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, k));
+				state.builder.AddFunction(spv::OpStore, FaultElementPointer(state, element), words[k]);
+			}
+		});
+	});
+}
+
+uint32_t ElectOne(EmitterState& state) {
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpGroupNonUniformElect, TypeBool(state), result,
+	                          ConstantU32(state, spv::ScopeSubgroup));
+	return result;
+}
+
+std::array<uint32_t, 4> ComponentsOf(EmitterState& state, uint32_t value, uint32_t components) {
+	std::array<uint32_t, 4> out {};
+	for (uint32_t c = 0; c < 4; c++) {
+		if (c >= components) {
+			out[c] = ConstantU32(state, 0);
+		} else if (components == 1u) {
+			out[c] = value;
+		} else {
+			out[c] = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), out[c], value, c);
+		}
+	}
+	return out;
+}
+
+// A witnessed slice load in one guest lane (half) of the invocation.
+void EmitBdaFenceLoadWitness(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t site) {
+	auto&       state = ctx.state;
+	const auto& mem   = ctx.Memory(inst);
+	const auto  op    = inst.GetOpcode();
+	const auto  value = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
+	if (op == IR::ValueOpcode::LoadAddressU32) {
+		const bool scalar  = mem.kind == IR::ResourceKind::ScalarAddress;
+		if (scalar && ctx.half != 0u) return;
+		const auto address = Binary(state, spv::OpBitwiseAnd, TypeU64(state), GuestAddress(ctx, inst, mem),
+		                            ConstantDeviceAddress(state, ~uint64_t {3}));
+		const auto low     = Unary(state, spv::OpUConvert, TypeU32(state), address);
+		const auto high    = Unary(state, spv::OpUConvert, TypeU32(state),
+		                           Binary(state, spv::OpShiftRightLogical, TypeU64(state), address,
+		                                  ConstantDeviceAddress(state, 32)));
+		AppendBdaFenceWitness(state, scalar ? ElectOne(state) : ctx.Arg(inst, inst.NumArgs() - 1),
+		                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::Address, site), low, high, 1u,
+		                      ComponentsOf(state, value, 1u));
+		return;
+	}
+	if (op == IR::ValueOpcode::ReadConstBuffer) {
+		if (ctx.half != 0u) return;
+		const auto offset = Binary(state, spv::OpIAdd, TypeU32(state), ctx.Arg(inst, 1),
+		                           ConstantU32(state, mem.offset));
+		AppendBdaFenceWitness(state, ElectOne(state),
+		                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::BoundScalar, site), offset,
+		                      ConstantU32(state, mem.resource), 1u, ComponentsOf(state, value, 1u));
+		return;
+	}
+	// A bound vector load: the guest dwords it covers. A formatted load's value is converted, so the
+	// raw dwords are read again (the certificate compares guest bytes).
+	const auto components = std::max(IR::BufferComponentCount(op), 1u);
+	const auto offset     = BufferByteAddress(ctx, inst, mem);
+	auto       values     = ComponentsOf(state, value, components);
+	if (mem.formatted) {
+		const auto resource = PrepareMemoryResourceAccess(state, mem);
+		const auto first    = Binary(state, spv::OpShiftRightLogical, TypeU32(state), ByteAddress(ctx, inst, mem),
+		                             ConstantU32(state, 2));
+		for (uint32_t c = 0; c < components; c++) {
+			const auto index = c == 0 ? first : Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, c));
+			values[c] = EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, resource, index),
+			                                       [&]() { return LoadWordInBounds(ctx, resource, index); });
+		}
+	}
+	AppendBdaFenceWitness(state, ctx.Arg(inst, inst.NumArgs() - 1),
+	                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::Bound, site), offset,
+	                      ConstantU32(state, mem.resource), components, values);
+}
+
+} // namespace
+
+void EmitBdaFenceWitness(ValueEmitContext& ctx, const IR::Inst& inst, const IR::BdaFenceEmitPlan& plan) {
+	auto& state = ctx.state;
+	if (const auto it = plan.sites.find(&inst); it != plan.sites.end()) {
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			auto& lane      = half == 0 ? ctx : *ctx.other_half;
+			state.lane_half = half;
+			EmitBdaFenceLoadWitness(lane, inst, it->second);
+		}
+		state.lane_half = 0;
+	}
+	if (const auto it = plan.sources_after.find(&inst); it != plan.sources_after.end()) {
+		for (const auto source: it->second) {
+			const auto&             handle = *plan.source_handles[source];
+			std::array<uint32_t, 4> words {};
+			for (uint32_t k = 0; k < 4; k++) {
+				words[k] = ctx.Arg(handle, k);
+			}
+			AppendBdaFenceWitness(state, ElectOne(state),
+			                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::Vsharp, source),
+			                      ConstantU32(state, 0), ConstantU32(state, 0), 4u, words);
+		}
+	}
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

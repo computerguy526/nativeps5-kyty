@@ -62,6 +62,11 @@ struct PreparedBindings {
 	// by workgroup ids. Unknown for draws and indirect dispatches.
 	std::array<uint32_t, 3>               dispatch_groups {};
 	bool                                  has_dispatch_groups = false;
+	// KYTY_WRITE_RANGE_GATHER (writeRangeGather.h): the workgroup count of an indirect dispatch
+	// whose arguments it reads from guest memory (clean), for the gather evaluation only; the
+	// interval proofs keep the indirect count unknown. Reset wherever dispatch_groups is set.
+	std::array<uint32_t, 3>               gather_groups {};
+	bool                                  has_gather_groups = false;
 	// GET_LOD_STATS: some image of the stage has a mip-statistics counter (its per-draw field lacks
 	// the no-counter flag), set with the fields in RebindBuffers. mip_stats_canary: bind the
 	// verify canary instead of the counters (KYTY_LOD_STATS_PLAIN_VARIANT=verify, draw path).
@@ -131,6 +136,8 @@ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
 // its per-probe constants that way, a new page per probe; pages it read as zeros wrote whole cubes
 // of NaN (black or tinted lighting, different from load to load).
 void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage);
+// KYTY_WRITE_RANGE_GATHER (live since ryhitch2; writeRangeGather.h): the gather evaluation of unbounded scatters is on.
+[[nodiscard]] bool WriteRangeGatherOn();
 
 [[nodiscard]] vk::DescriptorType
 NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);

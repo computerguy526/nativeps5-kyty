@@ -381,6 +381,11 @@ private:
 	// matches (sets DrawFlagPublished and the window position); false: publish as usual.
 	template <typename Op>
 	[[nodiscard]] bool AdoptSpeculativeDraw(Op& op);
+	// KYTY_MOVIE_LEAN (renderer/movieLean.h): while a full-screen movie plays, a draw or dispatch outside the kept
+	// passes never becomes an op (true: the front drops it). Every front decides; only the real parse counts.
+	[[nodiscard]] bool LeanDropDraw();
+	[[nodiscard]] bool LeanDropDispatch(uint32_t x, uint32_t y, uint32_t z, bool indirect);
+	void               LeanFlip();
 	// Both fronts after a wait: the packets and bytes consumed so far (the adoption key).
 	void TrackAdoptPacket(const uint32_t* packet, uint32_t packet_dw, uint64_t guest_address);
 	void TrackAdoptInputs(const void* data, uint64_t size, uint64_t guest_address);

@@ -2,7 +2,9 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_CPGAPS_H_
 
 #include "common/fastTicks.h"
+#include "common/limiter.h"
 #include "common/onceValue.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include <array>
 #include <cstdint>
@@ -86,6 +88,8 @@ enum class Cat : uint8_t {
 	GpuWaitUnmap,
 	GpuWaitPredication,
 	GpuWaitGds,
+	// nps5 lazyset P0: BDA write settles (synchronous, early finish of a pending one, downloads).
+	GpuWaitBda,
 	RecorderWait,
 	SubmitWait,
 	TextureUpload,
@@ -278,6 +282,56 @@ enum class Event : uint8_t {
 };
 constexpr size_t EventCount = static_cast<size_t>(Event::Count);
 
+// nps5 ryS3: named call sites whose wall time (inclusive: the GPU wait, the readback's recording
+// and its publication) is measured where they are entered, so a pass's nested GPU waits can be
+// attributed to the caller (CpPass "nested_<site>_ms/frame", one "CpGapsSites" line per interval):
+// DccReadback / CmaskReadback = TextureCache's CPU fallback of a colour fast-clear decision (and
+// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this thread;
+// CpRead = RenderContext::SynchronizeGpuBackingForRead (the CP's own reads of GPU-written guest
+// bytes: decision packets, indirect / instance counts, SRT readiness); SrtReady = the part of
+// those made for shader resource readiness (PipelineCache's missing-range synchronization).
+enum class Site : uint8_t { DccReadback, CmaskReadback, CpRead, SrtReady, Count };
+constexpr size_t SiteCount = static_cast<size_t>(Site::Count);
+[[nodiscard]] constexpr const char* SiteName(Site site) noexcept {
+	switch (site) {
+		case Site::DccReadback: return "dcc";
+		case Site::CmaskReadback: return "cmask";
+		case Site::CpRead: return "cpread";
+		case Site::SrtReady: return "srt";
+		case Site::Count: break;
+	}
+	return "?";
+}
+
+// Outermost-entry wall time and calls per site (a site re-entered inside itself counts once).
+struct SiteLedger {
+	std::array<uint64_t, SiteCount> ticks {};
+	std::array<uint64_t, SiteCount> calls {};
+	std::array<uint32_t, SiteCount> depth {};
+
+	// True when this entry is the outermost one of `site` (the caller times it).
+	[[nodiscard]] bool Enter(Site site) noexcept {
+		return depth[static_cast<size_t>(site)]++ == 0;
+	}
+	void Exit(Site site, bool outermost, uint64_t elapsed) noexcept {
+		const auto i = static_cast<size_t>(site);
+		depth[i]--;
+		if (outermost) {
+			ticks[i] += elapsed;
+			calls[i]++;
+		}
+	}
+	// Ticks since `start` (a copy of `ticks`) per site.
+	[[nodiscard]] std::array<uint64_t, SiteCount> Since(
+	    const std::array<uint64_t, SiteCount>& start) const noexcept {
+		std::array<uint64_t, SiteCount> delta {};
+		for (size_t i = 0; i < SiteCount; i++) {
+			delta[i] = ticks[i] > start[i] ? ticks[i] - start[i] : 0;
+		}
+		return delta;
+	}
+};
+
 // The GPU thread's ledger (null on every other thread, and while the diagnostic is off).
 // KYTY_CP_PASS_STATS=1 (with KYTY_CP_GAP_STATS=1): draw commits by the final draw's attachment
 // signature.
@@ -307,6 +361,8 @@ struct DrawPassSample {
 	uint64_t nested_side    = 0;
 	uint64_t nested_upload  = 0;
 	uint64_t nested_fault   = 0;
+	// nps5 ryS3: SiteLedger ticks inside this commit, per site.
+	std::array<uint64_t, SiteCount> nested_site {};
 };
 
 struct DrawPassTotals {
@@ -325,6 +381,7 @@ struct DrawPassTotals {
 	uint64_t    nested_side            = 0;
 	uint64_t    nested_upload          = 0;
 	uint64_t    nested_fault           = 0;
+	std::array<uint64_t, SiteCount> nested_site {};
 };
 
 struct ThreadState {
@@ -338,10 +395,35 @@ struct ThreadState {
 	std::array<uint64_t, CatCount> cpu_wall {};
 	std::array<uint32_t, CatCount> cpu_depth {};
 	DrawPassSample*                draw_pass_sample = nullptr;
+	SiteLedger                     sites; // nps5 ryS3
+	GpuWaitSites::Ledger           wait_sites; // nps5 lazyset P0: "GpuWaitSites" line
 	// Last entry is the overflow bucket.
 	std::array<DrawPassTotals, 33> draw_pass_totals {};
 };
 inline constinit thread_local ThreadState* t_state = nullptr;
+
+// nps5 lazyset P0: the CpGaps category of a GPU wait by its caller's Profiler::FrameWait reason
+// (MasterSemaphore::Wait). A template so the unit tests use a stand-in enum with the same names.
+template <typename Reason>
+[[nodiscard]] constexpr Cat GapCatOf(Reason reason) noexcept {
+	switch (reason) {
+		case Reason::GpuWaitDrain: return Cat::GpuWaitDrain;
+		case Reason::GpuWaitOcclusion: return Cat::GpuWaitOcclusion;
+		case Reason::GpuWaitUnmap: return Cat::GpuWaitUnmap;
+		case Reason::GpuWaitPredication: return Cat::GpuWaitPredication;
+		case Reason::GpuWaitGds: return Cat::GpuWaitGds;
+		case Reason::GpuWaitBda: return Cat::GpuWaitBda;
+		default: return Cat::GpuWaitOther;
+	}
+}
+
+// nps5 lazyset P0: books one blocking GPU wait of this thread under its site (no-op off the GPU
+// thread and while KYTY_CP_GAP_STATS is off).
+inline void NoteWaitSite(GpuWaitSites::Site site, uint64_t wait_ns, bool full_drain) noexcept {
+	if (t_state != nullptr) [[unlikely]] {
+		t_state->wait_sites.Note(site, wait_ns, full_drain);
+	}
+}
 
 // KYTY_CP_GAP_CPU (diagnostic, default off; needs KYTY_CP_GAP_STATS=1).
 [[nodiscard]] inline bool CpuEnabled() noexcept {
@@ -361,9 +443,40 @@ inline uint64_t (*g_thread_cycles)() noexcept = nullptr;
 	       cat == Cat::Service || cat == Cat::DrawOp || cat == Cat::HeadWaitDeep;
 }
 
+// KYTY_LIMITER (common/limiter.h): the scopes that are command-processor waits. Constant-folded at every
+// call site with a literal category, so the other scopes (draw ops, dispatch phases, ...) pay nothing.
+[[nodiscard]] constexpr bool LimiterBucketOf(Cat cat, Common::Limiter::Bucket& out) noexcept {
+	using B = Common::Limiter::Bucket;
+	switch (cat) {
+		case Cat::GpuWaitDrain: out = B::WaitDrain; return true;
+		case Cat::GpuWaitUnmap: out = B::WaitUnmap; return true;
+		case Cat::GpuWaitOcclusion: out = B::WaitOcclusion; return true;
+		case Cat::GpuWaitPredication: out = B::WaitPredication; return true;
+		case Cat::GpuWaitGds: out = B::WaitGds; return true;
+		case Cat::GpuWaitBda: out = B::WaitBda; return true;
+		case Cat::GpuWaitOther: out = B::WaitOther; return true;
+		case Cat::Idle: out = B::Idle; return true;
+		case Cat::Blocked: out = B::Blocked; return true;
+		case Cat::Starved: out = B::Starved; return true;
+		case Cat::HeadWait:
+		case Cat::HeadWaitStart:
+		case Cat::HeadWaitShallow:
+		case Cat::HeadWaitDeep: out = B::HeadWait; return true;
+		case Cat::RecorderWait:
+		case Cat::SubmitWait: out = B::RecWait; return true;
+		default: return false;
+	}
+}
+
 class Scope {
 public:
 	explicit Scope(Cat cat) noexcept {
+		if (Common::Limiter::Bucket bucket {}; LimiterBucketOf(cat, bucket)) {
+			if (Common::Limiter::Detail::t_cp) [[unlikely]] {
+				m_limiter = true;
+				Common::Limiter::Detail::Enter(bucket);
+			}
+		}
 		if (Enabled()) [[unlikely]] {
 			m_state = t_state;
 			if (m_state != nullptr) {
@@ -381,6 +494,9 @@ public:
 		}
 	}
 	~Scope() {
+		if (m_limiter) [[unlikely]] {
+			Common::Limiter::Detail::Exit();
+		}
 		if (m_state != nullptr) [[unlikely]] {
 			const auto now = Tsc();
 			m_state->ledger.Exit(now);
@@ -403,6 +519,7 @@ private:
 	Cat          m_cat_seen = Cat::Count;
 	uint64_t     m_cycles   = 0;
 	uint64_t     m_tsc      = 0;
+	bool         m_limiter  = false;
 };
 
 // nps5 saroscp: the in-commit ledger totals the per-pass nested split reads (protect, drain,
@@ -426,6 +543,37 @@ private:
 	DrawPassSample          m_sample;
 	uint64_t                m_start = 0;
 	std::array<uint64_t, 5> m_nested_start {};
+	std::array<uint64_t, SiteCount> m_site_start {};
+};
+
+// nps5 ryS3: times one entry of a named site on the GPU thread (nothing elsewhere or while
+// KYTY_CP_GAP_STATS is off).
+class SiteScope {
+public:
+	explicit SiteScope(Site site) noexcept: m_site(site) {
+		if (Enabled()) [[unlikely]] {
+			m_state = t_state;
+			if (m_state != nullptr) {
+				m_outermost = m_state->sites.Enter(site);
+				if (m_outermost) {
+					m_start = Tsc();
+				}
+			}
+		}
+	}
+	~SiteScope() {
+		if (m_state != nullptr) [[unlikely]] {
+			m_state->sites.Exit(m_site, m_outermost, m_outermost ? Tsc() - m_start : 0);
+		}
+	}
+	SiteScope(const SiteScope&)            = delete;
+	SiteScope& operator=(const SiteScope&) = delete;
+
+private:
+	ThreadState* m_state     = nullptr;
+	uint64_t     m_start     = 0;
+	Site         m_site;
+	bool         m_outermost = false;
 };
 
 [[nodiscard]] inline DrawPassSample* CurrentDrawPassSample() noexcept {

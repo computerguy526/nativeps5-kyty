@@ -33,6 +33,7 @@
 #include "graphics/presentation/window/padFocus.h"
 #include "hybrid/footprintGovernor.h"
 #include "hybrid/kytyGpuApi.h"
+#include "hybrid/kytyLogConsole.h"
 #include "hybrid/levelRelease.h"
 #include "hybrid/mainLoopGate.h"
 #include "hybrid/padMotion.h"
@@ -1022,6 +1023,11 @@ void RendererBegin() {
 			options.controller_vibration_intensity =
 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
 		}
+		// KYTY_LOG_CONSOLE=1 (diagnostic, default off): LOGF text to stdout (kytyLogConsole.h).
+		if (const char* log_console = std::getenv("KYTY_LOG_CONSOLE");
+		    log_console != nullptr && Hybrid::LogConsoleRequested(log_console)) {
+			options.printf_direction = Config::LogDirection::Console;
+		}
 		subsystems.Initialize<Config::Lifecycle>();
 		Config::Load(options);
 		subsystems.Initialize<Log::Lifecycle>();
@@ -1547,6 +1553,14 @@ int ApiInvalidateMemory(uint64_t base, uint64_t size) {
 	return KYTY_GPU_OK;
 }
 
+// ABI 1.9 (RenderContext::DiscardForHostOverwrite): 1 when whole pages were handed to the CPU.
+int ApiDiscardMemory(uint64_t base, uint64_t size) {
+	if (!g_hosted_memory || !g_memory_ready.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	return Libs::LibKernel::Memory::DiscardForHostOverwrite(base, size) ? 1 : 0;
+}
+
 int ApiProtectMemory(uint64_t base, uint64_t size, uint32_t flags) {
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
@@ -1749,6 +1763,7 @@ const KytyGpuApi g_api = {
     ApiHandleFault,
     ApiProtectMemory,
     ApiGuestReady,
+    ApiDiscardMemory,
 };
 
 } // namespace

@@ -195,23 +195,58 @@ void MasterSemaphore::Refresh() {
 	}
 }
 
+namespace {
+// nps5 ryS3: MasterSemaphore::ThreadWaits / ThreadWaitNs.
+thread_local uint64_t t_waits   = 0;
+thread_local uint64_t t_wait_ns = 0;
+struct ThreadWaitNote {
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	~ThreadWaitNote() {
+		t_waits++;
+		t_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                       std::chrono::steady_clock::now() - start)
+		                                       .count());
+	}
+};
+} // namespace
+
+uint64_t MasterSemaphore::ThreadWaits() noexcept {
+	return t_waits;
+}
+
+uint64_t MasterSemaphore::ThreadWaitNs() noexcept {
+	return t_wait_ns;
+}
+
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
 	}
+	const ThreadWaitNote wait_note; // nps5 ryS3
 	// KYTY_CP_GAP_STATS (GPU thread only): readback drains, occlusion publication, the rest.
 	const auto      reason = Profiler::CurrentGpuWaitReason();
-	const auto      gap_cat = [reason] {
-		switch (reason) {
-			case Profiler::FrameWait::GpuWaitDrain: return CpGaps::Cat::GpuWaitDrain;
-			case Profiler::FrameWait::GpuWaitOcclusion: return CpGaps::Cat::GpuWaitOcclusion;
-			case Profiler::FrameWait::GpuWaitUnmap: return CpGaps::Cat::GpuWaitUnmap;
-			case Profiler::FrameWait::GpuWaitPredication: return CpGaps::Cat::GpuWaitPredication;
-			case Profiler::FrameWait::GpuWaitGds: return CpGaps::Cat::GpuWaitGds;
-			default: return CpGaps::Cat::GpuWaitOther;
-		}
-	}();
+	const auto      gap_cat = CpGaps::GapCatOf(reason); // nps5 lazyset P0: + gpuwait.bda
 	const CpGaps::Scope gap(gap_cat);
+	// nps5 lazyset P0: the GpuWaitSites ledger (KYTY_CP_GAP_STATS, GPU thread): booked once at
+	// exit under the innermost ScopedWaitSite, else the reason's name.
+	struct SiteBooking {
+		GpuWaitSites::Site                    site;
+		bool                                  on   = CpGaps::t_state != nullptr;
+		bool                                  full = false;
+		std::chrono::steady_clock::time_point start {};
+		~SiteBooking() {
+			if (on) {
+				CpGaps::NoteWaitSite(site,
+				                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                               std::chrono::steady_clock::now() - start)
+				                                               .count()),
+				                     full);
+			}
+		}
+	} site_booking {GpuWaitSites::SiteOf(GpuWaitSites::CurrentSite(), reason)};
+	if (site_booking.on) {
+		site_booking.start = std::chrono::steady_clock::now();
+	}
 	// KYTY_WAIT_ATTRIB: the command processor's GPU waits by call site, reason and readback.
 	FaultCost::AttribScope attrib(FaultCost::AttribKind::GpuWait, false);
 	attrib.SetReason(static_cast<uint8_t>(reason));
@@ -245,6 +280,11 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
+	// KYTY_LIMITER: a wait that blocks on the newest submitted tick empties the queue (a full drain).
+	if (tick + 1 >= CurrentTick()) {
+		Common::Limiter::NoteFullDrain();
+		site_booking.full = true;
+	}
 	std::optional<GpuWaitCallers::Probe> caller_probe;
 	if (GpuWaitCallers::Enabled() && GuestGpu::IsGpuThread()) {
 		caller_probe.emplace();
