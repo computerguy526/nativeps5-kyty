@@ -2987,7 +2987,7 @@ bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width,
 		if (image.info.samples != 1 || image.backing.samples != 1 || image.info.IsDepth() ||
 		    bytes == 0 || block[0] == 0 || block[1] == 0 || image.native_first != 0 ||
 		    image.backing.image == nullptr) {
-			LOGF("DrawDump image 0x%" PRIx64 " id %u: not dumpable (vk%u samples %u native_first %u)\n",
+			std::printf("DrawDump image 0x%" PRIx64 " id %u: not dumpable (vk%u samples %u native_first %u)\n",
 			     address, id.index, static_cast<uint32_t>(format), image.info.samples,
 			     image.native_first);
 			continue;
@@ -3032,7 +3032,7 @@ bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width,
 				}
 			}
 		}
-		LOGF("DrawDump image 0x%" PRIx64 " id %u %ux%ux%u %s vk%u type %u tile %u levels %u guest "
+		std::printf("DrawDump image 0x%" PRIx64 " id %u %ux%ux%u %s vk%u type %u tile %u levels %u guest "
 		     "0x%" PRIx64 " bytes, cpu-dirty %d gpu-modified %d buffer-modified %d -> %s.raw\n",
 		     address, id.index, width, height, volume ? depth : layers,
 		     volume ? "volume" : "layers", static_cast<uint32_t>(format),

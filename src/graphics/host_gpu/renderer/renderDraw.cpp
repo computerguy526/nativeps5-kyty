@@ -10122,7 +10122,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 				text += " | ud:";
 				for (const auto word: res.user_data) text += fmt::format(" {:08x}", word);
-				LOGF("%s\n", text.c_str());
+				// The flattened SRT the program reads as srt[] (constants such as exposure).
+				text += fmt::format(" | srt({}):", res.flattened_srt.size());
+				for (size_t i = 0; i < res.flattened_srt.size() && i < 512; i++)
+					text += fmt::format(" {:08x}", res.flattened_srt[i]);
+				std::printf("%s\n", text.c_str());
+				std::fflush(stdout);
 				for (uint32_t i = 0; i < ps->info.images.size() && i < res.images.size(); i++) {
 					const auto r = DecodeNativeDescriptor<ShaderTextureResource>(res.images[i]);
 					if (r.Base40() == 0) continue;
