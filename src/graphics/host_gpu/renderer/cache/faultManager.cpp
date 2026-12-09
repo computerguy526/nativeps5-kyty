@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -334,12 +335,35 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 			EXIT_IF(end - start > std::numeric_limits<uint32_t>::max());
 			(void)m_buffer_cache.FindBuffer(start, end - start);
 			// KYTY_BDA_FAULT_NEIGHBOURS_KB (dmaPrefaultBases.h): the window around the fault.
-			static const uint64_t neighbours =
-			    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
+			const uint64_t neighbours = DmaPrefaultBases::NeighbourBytes();
 			if (neighbours != 0) {
 				const auto window =
 				    DmaPrefaultBases::NeighbourWindow(start, neighbours, BufferCache::CACHING_PAGESIZE);
-				const auto made = window.size != 0 ? m_buffer_cache.MakeResident(window.start, window.size) : 0u;
+				// KYTY_DMA_PREFAULT_LEAN: only a page's first fault walks its window (a page faulting again lost
+				// its buffer to an unmap: remapped memory, its window was walked at the first fault).
+				thread_local DmaPrefaultBases::Once faulted(size_t {1} << 16u);
+				const bool  stats = DmaPrefaultBases::StatsEnabled();
+				auto&       c     = DmaPrefaultBases::Spec().counters;
+				const bool  walk  = window.size != 0 && (!DmaPrefaultBases::LeanEnabled() || faulted.First(start));
+				const auto  t0    = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+				uint32_t    made  = 0;
+				if (walk) {
+					uint32_t origin = DmaPrefaultBases::SpecPages::NoOrigin;
+					if (DmaPrefaultBases::TrackingOn()) {
+						auto&            spec = DmaPrefaultBases::Spec();
+						std::scoped_lock lock(spec.mutex);
+						origin = spec.pages.AddOrigin({window.start, 0, DmaPrefaultBases::Kind::Window, 0, 0, false});
+					}
+					made = m_buffer_cache.MakeResidentSpeculative(window.start, window.size, origin);
+				}
+				if (stats) {
+					(walk ? c.windows : c.window_skips).fetch_add(window.size != 0 ? 1u : 0u, std::memory_order_relaxed);
+					c.window_pages.fetch_add(made, std::memory_order_relaxed);
+					c.window_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                                                std::chrono::steady_clock::now() - t0)
+					                                                .count()),
+					                      std::memory_order_relaxed);
+				}
 				static std::atomic<uint64_t> lines {0};
 				if (made != 0) {
 					const auto line = lines.fetch_add(1, std::memory_order_relaxed);

@@ -212,6 +212,218 @@ void TestMapSameFrame() {
 	Check(run(true) == 0, "same frame: the map queue backs it before the reader");
 }
 
+// ---- KYTY_DMA_PREFAULT_LEAN / _RELEASE / _STATS (rycheap) ----
+
+void TestLeanSwitches() {
+	Check(ParseSwitch("1") && !ParseSwitch("0") && !ParseSwitch("10") && !ParseSwitch("") && !ParseSwitch(nullptr),
+	      "lean switch: exactly 1");
+	Check(ParseReleaseFrames("3") == 3 && ParseReleaseFrames("2") == 2 && ParseReleaseFrames("255") == 255,
+	      "release: 2..255 frames");
+	Check(ParseReleaseFrames("1") == 0 && ParseReleaseFrames("0") == 0 && ParseReleaseFrames("256") == 0 &&
+	          ParseReleaseFrames("3x") == 0 && ParseReleaseFrames("") == 0 && ParseReleaseFrames(nullptr) == 0,
+	      "release: anything else off");
+	Check(StageTakesHeapRule(false, 2) && StageTakesHeapRule(false, 1) && StageTakesHeapRule(false, ComputeStage),
+	      "stage: without lean every DMA stage takes the heap rule");
+	Check(StageTakesHeapRule(true, ComputeStage) && !StageTakesHeapRule(true, 1) && !StageTakesHeapRule(true, 2),
+	      "stage: lean = compute only");
+}
+
+void TestCandidatesInto() {
+	const std::vector<uint32_t> user = {0x0u, 0x40u, 0x7u, 0x0u};
+	const std::vector<uint32_t> flat = {0x3f800000u, 0x0u, 0x50u, 0x0u, 0x40u, 0x00010000u, 0x30u};
+	std::vector<Base>           out  = {{0x1234ull, true, 9}};
+	CandidatesInto(user, 2, flat, out);
+	const auto ref = Candidates(user, 2, flat);
+	bool       same = out.size() == ref.size();
+	for (size_t i = 0; same && i < out.size(); i++)
+		same = out[i].address == ref[i].address && out[i].srt == ref[i].srt && out[i].index == ref[i].index;
+	Check(same, "candidates into: the same list as Candidates, old contents cleared");
+	CandidatesInto({}, 0, {}, out);
+	Check(out.empty(), "candidates into: empty input empties the buffer");
+}
+
+void TestOnceAndNotHeap() {
+	Once o(3);
+	Check(o.First(0x5000000000ull) && !o.First(0x5000000000ull) && o.Contains(0x5000000000ull), "once: first only");
+	Check(o.First(1) && o.First(2) && o.Size() == 3, "once: three keys");
+	Check(o.First(3) && o.Size() == 1 && !o.Contains(0x5000000000ull), "once: past the bound it starts over");
+	Check(o.First(0x5000000000ull), "once: a forgotten key is first again");
+	NotHeap n(2);
+	Check(!n.Known(0x100000000ull, 7), "not-heap: unknown");
+	n.Note(0x100000000ull, 7);
+	Check(n.Known(0x100000000ull, 7) && !n.Known(0x100000000ull, 8), "not-heap: valid in its generation only");
+	n.Note(0x200000000ull, 7);
+	n.Note(0x200000000ull, 8);
+	Check(n.Size() == 2 && n.Known(0x200000000ull, 8) && !n.Known(0x200000000ull, 7), "not-heap: a note updates");
+	n.Note(0x300000000ull, 8);
+	Check(n.Size() == 1 && n.Known(0x300000000ull, 8) && !n.Known(0x100000000ull, 7), "not-heap: bounded");
+}
+
+void TestSpecPages() {
+	SpecPages s(Page, 3, 4, 2);
+	const auto h = s.AddOrigin({0x5000000000ull, 0xabcull, Kind::Heap, ComputeStage, 93, true});
+	const auto w = s.AddOrigin({0x3000000000ull, 0, Kind::Window, 0, 0, false});
+	Check(h == 0 && w == 1, "spec: origins indexed");
+	Check(s.AddOrigin({}) == 1, "spec: past max origins the last one is reused");
+	const uint64_t A = 0x5000058000ull, B = 0x500005c000ull, C = 0x3000004000ull;
+	s.NoteMade(A, h);
+	s.NoteMade(B, h);
+	s.NoteMade(C, w);
+	s.NoteMade(0x7000000000ull, 9); // unknown origin: ignored
+	Check(s.Pages() == 3 && s.Made() == 3 && s.Origins()[h].pages == 2 && s.Origins()[w].pages == 1,
+	      "spec: pages made per origin");
+	std::vector<uint64_t> rel;
+	s.NoteWrite(A + 0x100, 8, 1, rel);
+	s.NoteWrite(A + 0x2000, 8, 1, rel);
+	Check(s.Writes() == 2 && s.Origins()[h].written == 1 && s.TwoFrames() == 0 && rel.empty(),
+	      "spec: two writes in one frame = one page written, one frame");
+	s.NoteWrite(0x6000000000ull, 0x1000, 1, rel);
+	Check(s.Writes() == 2, "spec: a write to a page no rule made is not counted");
+	s.NoteWrite(A + 0x3000, 0x2000, 2, rel); // straddles A and B
+	Check(s.Writes() == 4 && s.Origins()[h].written == 2 && s.TwoFrames() == 1 && rel.empty(),
+	      "spec: a range over two pages counts both; A in its second frame");
+	s.NoteWrite(A, 4, 3, rel);
+	Check(rel.size() == 1 && rel[0] == A, "spec: third distinct frame queues the release");
+	s.NoteWrite(A, 4, 4, rel);
+	Check(rel.size() == 1, "spec: queued once");
+	Check(s.MayBack(A), "spec: still backable until the release is done");
+	s.NoteReleased(A, true);
+	Check(!s.MayBack(A) && s.Released() == 1 && s.Origins()[h].released == 1, "spec: released = dynamic");
+	s.NoteMade(A, h);
+	Check(s.Origins()[h].pages == 2 && s.Made() == 3, "spec: a dynamic page is not made again");
+	const auto writes = s.Writes();
+	s.NoteWrite(A, 4, 5, rel);
+	Check(s.Writes() == writes && rel.size() == 1, "spec: writes to a released page are not counted");
+	s.NoteReleased(B, false);
+	Check(!s.MayBack(B) && s.Kept() == 1 && s.Released() == 1, "spec: a refused release still marks the page dynamic");
+	Check(s.MayBack(C) && s.MayBack(0x7000000000ull), "spec: other pages backable");
+	s.NoteMade(0x3000008000ull, w);
+	s.NoteMade(0x300000c000ull, w); // fifth page: past max_pages
+	Check(s.Pages() == 4 && s.Dropped() == 1, "spec: bounded page record");
+	// re-made after an unmap dropped its buffer: starts over
+	s.NoteWrite(C, 4, 6, rel);
+	s.NoteMade(C, w);
+	s.NoteWrite(C, 4, 7, rel);
+	s.NoteWrite(C, 4, 8, rel);
+	Check(rel.size() == 1, "spec: a page made again starts its frame count over");
+	const auto top = s.Top(1);
+	Check(top.size() == 1 && top[0] == h, "spec: top origin by writes");
+	SpecPages off(Page, 0);
+	const auto o = off.AddOrigin({});
+	off.NoteMade(A, o);
+	for (uint64_t f = 1; f <= 10; f++) off.NoteWrite(A, 4, f, rel);
+	Check(rel.size() == 1 && off.Writes() == 10, "spec: release off never queues (census only)");
+}
+
+// Cost + correctness model of one level: a compute reader takes a sparse heap base in SRT dwords 93/94 and reads pages
+// deep in it; a pixel stage takes a base into a heap the CPU rewrites every frame (all its pages); the title maps a new
+// page into the sparse heap in frame 6. Counted per rule set over 20 frames: page visits of the walks (CPU cost),
+// speculative pages the CPU rewrites (write fault + upload + protection per frame each), zero reads of the reader.
+struct LevelModel {
+	uint64_t visits = 0, dynamic_frames = 0;
+	int      zero_reads = 0;
+};
+
+LevelModel RunLevel(bool lean, uint32_t release_frames) {
+	Guest g;
+	for (uint64_t off: {0x0ull, 0x50000ull, 0x60000ull, 0x100000ull, 0x110000ull})
+		g.starts.insert(0x5000000000ull + off);
+	for (uint64_t off = 0; off < 0x100000ull; off += Map) g.starts.insert(0x2013600000ull + off); // CPU-rewritten heap
+	std::vector<uint32_t> cs_flat(100, 0x3f800000u), ps_flat(10, 0x3f800000u);
+	cs_flat[93] = 0x0u;
+	cs_flat[94] = 0x50u;
+	ps_flat[2]  = 0x13600000u;
+	ps_flat[3]  = 0x20u;
+	const uint64_t span = 16ull << 20u;
+	LevelModel     m;
+	Memo           memo;
+	Once           walked;
+	HeapSpans      spans;
+	SpecPages      spec(Page, release_frames);
+	std::set<uint64_t> cached;
+	uint64_t           generation = 1;
+	auto               back       = [&](uint64_t start, uint64_t bytes, uint32_t origin) {
+        for (uint64_t p = start; p < start + bytes; p += Page) {
+            m.visits++;
+            if (cached.contains(p) || !g.Committed(p) || !spec.MayBack(p)) continue;
+            cached.insert(p);
+            spec.NoteMade(p, origin);
+        }
+	};
+	auto stage = [&](uint32_t kind, const std::vector<uint32_t>& flat, uint64_t frame) {
+		for (const auto& r: spans.TakePending()) back(r.start, r.size, 0);
+		if (!StageTakesHeapRule(lean, kind)) return;
+		for (const auto& b: Candidates({}, 0, flat)) {
+			if (lean && walked.Contains(b.address)) continue;
+			if (!IsHeapBase(b.address, [&](uint64_t a, uint64_t* s, uint64_t* z) { return g.Query(a, s, z); })) continue;
+			if (lean ? !walked.First(b.address) : !memo.ShouldWalk(b.address, generation, frame)) continue;
+			spans.Register(b.address, span);
+			back(b.address, span, spec.AddOrigin({b.address, 0, Kind::Heap, kind, 0, true}));
+		}
+	};
+	const std::vector<uint64_t> reads = {0x5000058000ull, 0x5000104000ull, 0x5000c0c000ull};
+	for (uint64_t frame = 1; frame <= 20; frame++) {
+		generation++; // the title maps and unmaps every frame
+		if (frame == 6) {
+			g.starts.insert(0x5000c00000ull);
+			(void)spans.NoteMap(0x5000c00000ull, Map);
+		}
+		// the CPU rewrites its heap every frame: write faults on every page that has a buffer
+		std::vector<uint64_t> rel;
+		for (uint64_t p = 0x2013600000ull; p < 0x2013700000ull; p += Page) {
+			if (!cached.contains(p)) continue;
+			m.dynamic_frames++;
+			spec.NoteWrite(p, 4, frame, rel);
+		}
+		for (const auto p: rel) { // the collector pass
+			cached.erase(p);
+			spec.NoteReleased(p, true);
+		}
+		stage(2, ps_flat, frame);           // pixel stage
+		stage(ComputeStage, cs_flat, frame); // the reader
+		for (const auto r: reads) {
+			if (frame < 6 && r == 0x5000c0c000ull) continue; // mapped in frame 6
+			if (!cached.contains(r)) {
+				m.zero_reads++;
+				cached.insert(r);
+			}
+		}
+	}
+	return m;
+}
+
+void TestLeanLevelModel() {
+	const auto plain = RunLevel(false, 0);
+	const auto lean  = RunLevel(true, 0);
+	const auto rel   = RunLevel(true, 3);
+	const auto relp  = RunLevel(false, 3);
+	Check(plain.zero_reads == 0 && lean.zero_reads == 0 && rel.zero_reads == 0 && relp.zero_reads == 0,
+	      "level: the reader never reads zeros (plain, lean, lean + release, plain + release)");
+	Check(plain.visits == 20u * 2u * 1024u + 4u,
+	      "level: plain walks both bases in every frame (20 x 2 x 1024 page visits + the queued map)");
+	Check(lean.visits <= 1024u + 8u, "level: lean walks the reader's base once (+ the queued map)");
+	Check(plain.dynamic_frames == 19u * 64u, "level: plain backs the CPU-rewritten heap (64 pages x 19 frames)");
+	Check(lean.dynamic_frames == 0, "level: lean never backs it (pixel stage)");
+	Check(relp.dynamic_frames == 3u * 64u, "level: plain + release 3 stops paying after 3 frames");
+}
+
+// A window is walked at a page's first fault only (lean); a refault (buffer dropped by an unmap) does not walk it again.
+void TestLeanWindowRefault() {
+	Once faulted;
+	int  walks = 0;
+	auto fault = [&](uint64_t page, bool lean) {
+		if (!lean || faulted.First(page)) walks++;
+	};
+	fault(0x4175000000ull, true);
+	fault(0x4175000000ull, true); // refault after a remap
+	fault(0x4175004000ull, true); // another page's first fault: walks
+	Check(walks == 2, "window: lean walks on first faults only");
+	walks = 0;
+	fault(0x4175000000ull, false);
+	fault(0x4175000000ull, false);
+	Check(walks == 2, "window: plain walks on every fault");
+}
+
 } // namespace
 
 int main() {
@@ -222,6 +434,12 @@ int main() {
 	TestFirstTouchModel();
 	TestHeapSpans();
 	TestMapSameFrame();
+	TestLeanSwitches();
+	TestCandidatesInto();
+	TestOnceAndNotHeap();
+	TestSpecPages();
+	TestLeanLevelModel();
+	TestLeanWindowRefault();
 	std::printf("dma_prefault_bases_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

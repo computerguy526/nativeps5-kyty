@@ -373,6 +373,14 @@ public:
 	// committed pages of [vaddr, vaddr + size) without a cached buffer get one, filled from guest
 	// memory; those with one are kept fresh in the LRU. Returns how many pages had none.
 	uint32_t MakeResident(uint64_t vaddr, uint64_t size);
+	// MakeResident for a first-touch rule (KYTY_DMA_PREFAULT_BASES_KB / KYTY_BDA_FAULT_NEIGHBOURS_KB,
+	// dmaPrefaultBases.h). With the speculative-page record on (KYTY_DMA_PREFAULT_STATS /
+	// KYTY_DMA_PREFAULT_RELEASE) page by page: pages released as dynamic are skipped and every page
+	// made is noted under `origin` (DmaPrefaultBases::SpecPages index); otherwise MakeResident.
+	uint32_t MakeResidentSpeculative(uint64_t vaddr, uint64_t size, uint32_t origin);
+	// KYTY_DMA_PREFAULT_RELEASE (collector pass, GPU thread): the queued speculative pages that the
+	// guest keeps rewriting lose their one-page buffers (as an idle buffer is retired).
+	void ReleaseSpeculativePages();
 	// KYTY_BDA_HEAPS: a BDA access faulted at [vaddr, vaddr + size): the GPU-mapped allocation
 	// holding it becomes resident now and before every later BDA-writing dispatch (its other pages
 	// are the destinations of that and the next dispatches, which would drop their stores and

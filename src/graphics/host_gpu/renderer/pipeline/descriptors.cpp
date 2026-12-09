@@ -6889,6 +6889,18 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	// flattened SRT get the committed pages of [base, base + n KiB) resident.
 	const uint64_t heap_span = DmaPrefaultBases::SpanBytes();
 	if (heap_span != 0 && stage.program != nullptr && stage.resources != nullptr) {
+		// KYTY_DMA_PREFAULT_LEAN / _STATS / _RELEASE (cache/dmaPrefaultBases.h).
+		const bool lean     = DmaPrefaultBases::LeanEnabled();
+		const bool stats    = DmaPrefaultBases::StatsEnabled();
+		const bool tracking = DmaPrefaultBases::TrackingOn();
+		auto&      counters = DmaPrefaultBases::Spec().counters;
+		const auto t0       = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		const auto add_origin = [&](const DmaPrefaultBases::Origin& o) {
+			if (!tracking) return DmaPrefaultBases::SpecPages::NoOrigin;
+			auto&            spec = DmaPrefaultBases::Spec();
+			std::scoped_lock lock(spec.mutex);
+			return spec.pages.AddOrigin(o);
+		};
 		// Mappings made inside walked heaps since the last DMA operation (RenderContext::MapMemory).
 		auto& heaps = DmaPrefaultBases::Heaps();
 		if (heaps.pending.load(std::memory_order_acquire)) [[unlikely]] {
@@ -6898,9 +6910,14 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				ranges = heaps.spans.TakePending();
 				heaps.pending.store(false, std::memory_order_relaxed);
 			}
-			uint32_t made = 0;
+			// one origin for every map-time backing (the census groups them)
+			static const uint32_t map_origin = add_origin({0, 0, DmaPrefaultBases::Kind::Map, 0, 0, false});
+			uint32_t              made       = 0;
 			for (const auto& r: ranges) {
-				made += buffers.MakeResident(r.start, r.size);
+				made += buffers.MakeResidentSpeculative(r.start, r.size, map_origin);
+			}
+			if (stats) {
+				counters.map_pages.fetch_add(made, std::memory_order_relaxed);
 			}
 			static std::atomic<uint64_t> map_lines {0};
 			if (made != 0) {
@@ -6913,19 +6930,53 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				}
 			}
 		}
-		thread_local DmaPrefaultBases::Memo memo;
+		const auto stage_kind = static_cast<uint32_t>(stage.program->stage);
+		if (stats) {
+			counters.stages.fetch_add(1, std::memory_order_relaxed);
+		}
+		// Lean: compute stages only (DmaPrefaultBases::StageTakesHeapRule).
+		thread_local DmaPrefaultBases::Memo              memo;
+		thread_local DmaPrefaultBases::Once              walked;   // lean: each base once
+		thread_local DmaPrefaultBases::NotHeap           not_heap; // lean: per mapping generation
+		thread_local std::vector<DmaPrefaultBases::Base> candidates;
 		const auto& user = stage.resources->user_data;
 		const auto& flat = stage.resources->flattened_srt;
 		const auto  generation = LibKernel::Memory::VirtualRangesGeneration();
 		const auto  frame      = DmaPrefaultBases::Frame().load(std::memory_order_relaxed);
-		for (const auto& base: DmaPrefaultBases::Candidates(
-		         std::span<const uint32_t>(user.data(), user.size()), stage.program->user_data_base,
-		         std::span<const uint32_t>(flat.data(), flat.size()))) {
-			if (!DmaPrefaultBases::IsHeapBase(base.address,
-			                                  [](uint64_t a, uint64_t* start, uint64_t* size) {
-				                                  return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
-			                                  }) ||
-			    !memo.ShouldWalk(base.address, generation, frame)) {
+		if (DmaPrefaultBases::StageTakesHeapRule(lean, stage_kind)) {
+			DmaPrefaultBases::CandidatesInto(std::span<const uint32_t>(user.data(), user.size()),
+			                                 stage.program->user_data_base,
+			                                 std::span<const uint32_t>(flat.data(), flat.size()), candidates);
+			if (stats) {
+				counters.heap_stages.fetch_add(1, std::memory_order_relaxed);
+				counters.candidates.fetch_add(candidates.size(), std::memory_order_relaxed);
+			}
+		} else {
+			candidates.clear();
+		}
+		for (const auto& base: candidates) {
+			if (lean) {
+				if (walked.Contains(base.address)) {
+					if (stats) counters.known.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				if (not_heap.Known(base.address, generation)) {
+					if (stats) counters.not_heap.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+			}
+			if (stats) {
+				counters.lookups.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (!DmaPrefaultBases::IsHeapBase(base.address, [](uint64_t a, uint64_t* start, uint64_t* size) {
+				    return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
+			    })) {
+				if (lean) {
+					not_heap.Note(base.address, generation);
+				}
+				continue;
+			}
+			if (lean ? !walked.First(base.address) : !memo.ShouldWalk(base.address, generation, frame)) {
 				continue;
 			}
 			const auto bytes = AddressBases::SpanAfter(base.address, heap_span);
@@ -6933,7 +6984,13 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				std::scoped_lock lock(heaps.mutex);
 				heaps.spans.Register(base.address, bytes);
 			}
-			const auto made = buffers.MakeResident(base.address, bytes);
+			const auto origin = add_origin({base.address, stage.program->shader_hash, DmaPrefaultBases::Kind::Heap,
+			                                stage_kind, base.index, base.srt});
+			const auto made   = buffers.MakeResidentSpeculative(base.address, bytes, origin);
+			if (stats) {
+				counters.walks.fetch_add(1, std::memory_order_relaxed);
+				counters.walk_pages.fetch_add(made, std::memory_order_relaxed);
+			}
 			if (made == 0) {
 				continue;
 			}
@@ -6949,6 +7006,12 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				             stage.program->shader_hash, base.srt ? "srt" : "ud s", base.index, base.index + 1u,
 				             frame, line);
 			}
+		}
+		if (stats) {
+			counters.heap_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                                     std::chrono::steady_clock::now() - t0)
+			                                                     .count()),
+			                           std::memory_order_relaxed);
 		}
 	}
 	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {

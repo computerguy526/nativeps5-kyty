@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/cache/bdaScanWalk.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
 #include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultBases.h"
 #include "graphics/host_gpu/renderer/cache/faultClass.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
@@ -2391,6 +2392,12 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
 	if (m_inplace != nullptr) {
 		m_inplace->NoteFault(vaddr);
 	}
+	// KYTY_DMA_PREFAULT_STATS / KYTY_DMA_PREFAULT_RELEASE (dmaPrefaultBases.h): guest writes on the
+	// pages a first-touch rule made resident.
+	const bool spec = DmaPrefaultBases::TrackingOn();
+	if (spec) [[unlikely]] {
+		DmaPrefaultBases::NoteCpuWrite(vaddr, size);
+	}
 	// KYTY_READBACK_SIDE_WRITES: only a fault taken by the exception handler is retried.
 	const auto fault_flush = [this, vaddr, size] {
 		ReadMemory(vaddr, size, true, FaultCost::InRetriedFault());
@@ -2398,8 +2405,12 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
 	// Pages fault-ahead opens take writes without faulting: forget their fills first, exactly as
 	// for the faulting range (never GPU-dirty pages, so fills of GPU-owned ranges survive).
 	m_memory_tracker.InvalidateRegionOnWriteFault(
-	    vaddr, size, fault_flush,
-	    [this](uint64_t address, uint64_t bytes) noexcept { ForgetKnownFills(address, bytes); });
+	    vaddr, size, fault_flush, [this, spec](uint64_t address, uint64_t bytes) noexcept {
+		    ForgetKnownFills(address, bytes);
+		    if (spec) [[unlikely]] {
+			    DmaPrefaultBases::NoteCpuWrite(address, bytes);
+		    }
+	    });
 }
 
 namespace {
@@ -5817,6 +5828,131 @@ uint32_t BufferCache::MakeResident(uint64_t vaddr, uint64_t size) {
 		made++;
 	}
 	return made;
+}
+
+static_assert(DmaPrefaultBases::SpecPageSize == BufferCache::CACHING_PAGESIZE, "speculative pages are caching pages");
+
+uint32_t BufferCache::MakeResidentSpeculative(uint64_t vaddr, uint64_t size, uint32_t origin) {
+	if (!DmaPrefaultBases::TrackingOn() || origin == DmaPrefaultBases::SpecPages::NoOrigin) {
+		return MakeResident(vaddr, size);
+	}
+	if (size == 0 || vaddr > UINT64_MAX - size) {
+		return 0;
+	}
+	auto&      spec  = DmaPrefaultBases::Spec();
+	uint32_t   made  = 0;
+	const auto first = vaddr & ~(CACHING_PAGESIZE - 1u);
+	const auto last  = (vaddr + size - 1u) & ~(CACHING_PAGESIZE - 1u);
+	for (uint64_t page = first; page <= last; page += CACHING_PAGESIZE) {
+		if (!GuestRange {page, CACHING_PAGESIZE}.Valid()) {
+			break;
+		}
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if (owner != nullptr && *owner) {
+			TouchBuffer(m_slot_buffers[*owner]);
+			continue;
+		}
+		{
+			std::scoped_lock lock(spec.mutex);
+			if (!spec.pages.MayBack(page)) {
+				continue; // released as dynamic
+			}
+		}
+		if (Libs::LibKernel::Memory::ClampRangeSizeQuiet(page, CACHING_PAGESIZE) != CACHING_PAGESIZE) {
+			continue;
+		}
+		(void)ObtainBuffer(page, CACHING_PAGESIZE, false, false);
+		made++;
+		std::scoped_lock lock(spec.mutex); // not held across ObtainBuffer (its guest access may fault)
+		spec.pages.NoteMade(page, origin);
+	}
+	return made;
+}
+
+void BufferCache::ReleaseSpeculativePages() {
+	const auto pages = DmaPrefaultBases::TakeReleases();
+	if (pages.empty()) {
+		return;
+	}
+	// As RetireUnusedBuffers: settle pending side readbacks before the ownership checks.
+	CompleteAllSideReadbacks();
+	auto& spec = DmaPrefaultBases::Spec();
+	for (const auto page: pages) {
+		bool        done  = false;
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if (owner != nullptr && *owner && !IsBufferInvalid(*owner)) {
+			const BufferId id     = *owner;
+			auto&          buffer = m_slot_buffers[id];
+			// Only the rule's own one-page buffer, never one a lookup grew or the GPU wrote.
+			if (!buffer.is_deleted && buffer.CpuAddress() == page && buffer.Size() == CACHING_PAGESIZE &&
+			    !m_gpu_modified_ranges.Intersects(page, CACHING_PAGESIZE) &&
+			    !m_memory_tracker.IsRegionGpuModified(page, CACHING_PAGESIZE)) {
+				m_memory_tracker.UntrackMemory(page, CACHING_PAGESIZE);
+				FlightRec::Rec(FlightRec::EvIdleRetire, page, CACHING_PAGESIZE,
+				               (static_cast<uint64_t>(id.index) << 32u) | id.generation);
+				DeleteBuffer(id);
+				done = true;
+			}
+		}
+		std::scoped_lock lock(spec.mutex);
+		spec.pages.NoteReleased(page, done);
+	}
+}
+
+// KYTY_DMA_PREFAULT_STATS (dmaPrefaultBases.h): one census line per 10 s (collector pass, GPU thread).
+static void PrintDmaPrefaultCensus() {
+	using namespace DmaPrefaultBases;
+	static uint64_t last_ns    = 0;
+	static uint64_t last_frame = 0;
+	const auto      now        = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now().time_since_epoch())
+                                               .count());
+	const auto      frame      = Frame().load(std::memory_order_relaxed);
+	if (last_ns == 0) {
+		last_ns    = now;
+		last_frame = frame;
+		return;
+	}
+	if (now - last_ns < 10'000'000'000ull) {
+		return;
+	}
+	const double secs   = static_cast<double>(now - last_ns) / 1e9;
+	const auto   frames = std::max<uint64_t>(frame - last_frame, 1);
+	last_ns             = now;
+	last_frame          = frame;
+	auto&      s        = Spec();
+	auto&      c        = s.counters;
+	const auto take     = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+	const auto stages = take(c.stages), heap_stages = take(c.heap_stages), candidates = take(c.candidates),
+	           known = take(c.known), not_heap = take(c.not_heap), lookups = take(c.lookups), walks = take(c.walks),
+	           walk_pages = take(c.walk_pages), map_pages = take(c.map_pages), windows = take(c.windows),
+	           window_skips = take(c.window_skips), window_pages = take(c.window_pages), heap_ns = take(c.heap_ns),
+	           window_ns = take(c.window_ns);
+	std::scoped_lock lock(s.mutex);
+	const auto&      p = s.pages;
+	std::fprintf(stderr,
+	             "DmaPrefaultLean %.0fs: frames %" PRIu64 " | stages %" PRIu64 " (heap rule %" PRIu64 ") candidates %" PRIu64
+	             " known %" PRIu64 " not-heap %" PRIu64 " lookups %" PRIu64 " | walks %" PRIu64 " pages %" PRIu64
+	             " | map pages %" PRIu64 " | windows %" PRIu64 " (refaults not walked %" PRIu64 ") pages %" PRIu64
+	             " | heap rule %.3f ms/f, windows %.3f ms/f | speculative pages %zu (made %" PRIu64 ", dropped %" PRIu64
+	             "): guest writes %" PRIu64 ", pages written in >= 2 frames %" PRIu64 ", released %" PRIu64
+	             " (refused %" PRIu64 ") (lean %d, release %u)\n",
+	             secs, frames, stages, heap_stages, candidates, known, not_heap, lookups, walks, walk_pages, map_pages,
+	             windows, window_skips, window_pages, static_cast<double>(heap_ns) / 1e6 / static_cast<double>(frames),
+	             static_cast<double>(window_ns) / 1e6 / static_cast<double>(frames), p.Pages(), p.Made(), p.Dropped(),
+	             p.Writes(), p.TwoFrames(), p.Released(), p.Kept(), LeanEnabled() ? 1 : 0, ReleaseFrames());
+	static constexpr const char* KindNames[] = {"heap", "map", "window"};
+	for (const auto i: p.Top(8)) {
+		const auto& o = p.Origins()[i];
+		if (o.writes == 0) {
+			break;
+		}
+		std::fprintf(stderr,
+		             "DmaPrefaultLean   origin %s 0x%010" PRIx64 " (stage %u 0x%016" PRIx64 " %s[%u]): pages %" PRIu64
+		             ", written %" PRIu64 ", guest writes %" PRIu64 ", released %" PRIu64 "\n",
+		             KindNames[static_cast<uint32_t>(o.kind)], o.base, o.stage, o.hash, o.srt ? "srt" : "ud", o.index,
+		             o.pages, o.written, o.writes, o.released);
+	}
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
@@ -9386,6 +9522,13 @@ void BufferCache::RunGarbageCollector() {
 		}
 	} gc_flight;
 	MaintainHotPages();
+	// KYTY_DMA_PREFAULT_RELEASE / KYTY_DMA_PREFAULT_STATS (dmaPrefaultBases.h).
+	if (DmaPrefaultBases::TrackingOn()) [[unlikely]] {
+		ReleaseSpeculativePages();
+		if (DmaPrefaultBases::StatsEnabled()) {
+			PrintDmaPrefaultCensus();
+		}
+	}
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
