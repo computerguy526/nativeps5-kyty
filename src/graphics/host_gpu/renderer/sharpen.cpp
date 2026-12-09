@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/sharpen.h"
 
+#include "gpu_blit_shaders/gpu_cas_sharpen_r11_spv.h"
 #include "gpu_blit_shaders/gpu_cas_sharpen_spv.h"
 #include "graphics/compileProgress.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -29,6 +30,7 @@ static_assert(sizeof(Push) == 16);
 // A copy of the pass output (the kernel's source), one per output size, kept until exit: a frame
 // in flight may still read it (the MetalFX input copies are kept the same way).
 struct Scratch {
+	Format        format = Format::None;
 	VulkanImage   image;
 	vk::ImageView view = nullptr;
 };
@@ -38,7 +40,8 @@ struct State {
 	bool                                                   prepared        = false;
 	vk::DescriptorSetLayout                                set_layout      = nullptr;
 	vk::PipelineLayout                                     pipeline_layout = nullptr;
-	vk::Pipeline                                           pipeline        = nullptr;
+	// one pipeline per output format (Format::Rgba16f, Format::R11G11B10), same layout
+	std::array<vk::Pipeline, static_cast<size_t>(Format::Count)> pipeline {};
 	std::vector<std::unique_ptr<Scratch>>                  scratch;
 	bool                                                   logged_first = false;
 	uint64_t                                               pass_draws   = 0;
@@ -109,20 +112,23 @@ void Barrier(vk::CommandBuffer cmd, VulkanImage& img, vk::ImageLayout layout,
 }
 
 // Caller holds the mutex. Null when the device refuses the image or its view.
-Scratch* ScratchFor(State& s, GraphicContext& graphics, uint32_t width, uint32_t height) {
+Scratch* ScratchFor(State& s, GraphicContext& graphics, Format format, vk::Format vk_format,
+                    uint32_t width, uint32_t height) {
 	for (auto& entry: s.scratch) {
-		if (entry->image.extent.width == width && entry->image.extent.height == height) {
+		if (entry->format == format && entry->image.extent.width == width &&
+		    entry->image.extent.height == height) {
 			return entry.get();
 		}
 	}
 	auto                entry = std::make_unique<Scratch>();
+	entry->format         = format;
 	vk::ImageCreateInfo create {};
 	create.sType         = vk::StructureType::eImageCreateInfo;
 	create.imageType     = vk::ImageType::e2D;
 	create.extent        = vk::Extent3D {width, height, 1};
 	create.mipLevels     = 1;
 	create.arrayLayers   = 1;
-	create.format        = vk::Format::eR16G16B16A16Sfloat;
+	create.format        = vk_format;
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
@@ -134,7 +140,7 @@ Scratch* ScratchFor(State& s, GraphicContext& graphics, uint32_t width, uint32_t
 	vk::ImageViewCreateInfo view_info {};
 	view_info.image    = entry->image.image;
 	view_info.viewType = vk::ImageViewType::e2D;
-	view_info.format   = vk::Format::eR16G16B16A16Sfloat;
+	view_info.format   = vk_format;
 	view_info.subresourceRange =
 	    vk::ImageSubresourceRange {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 	if (graphics.device.createImageView(&view_info, nullptr, &entry->view) !=
@@ -142,8 +148,10 @@ Scratch* ScratchFor(State& s, GraphicContext& graphics, uint32_t width, uint32_t
 		graphics.DeleteImage(entry->image);
 		return nullptr;
 	}
-	std::printf("Sharpen: scratch copy %ux%u RGBA16F (%.1f MiB, kept until exit)\n", width, height,
-	            static_cast<double>(width) * height * 8.0 / (1024.0 * 1024.0));
+	std::printf("Sharpen: scratch copy %ux%u %s (%.1f MiB, kept until exit)\n", width, height,
+	            FORMAT_NAMES[static_cast<size_t>(format)],
+	            static_cast<double>(width) * height *
+	                (format == Format::Rgba16f ? 8.0 : 4.0) / (1024.0 * 1024.0));
 	std::fflush(stdout);
 	s.scratch.push_back(std::move(entry));
 	return s.scratch.back().get();
@@ -198,10 +206,14 @@ void Prepare(GraphicContext& graphics) {
 			failed            = "pipeline layout";
 		}
 	}
-	if (failed == nullptr) {
-		const auto module = CompileSPV(
-		    std::span<const uint32_t> {GPU_CAS_SHARPEN_SPV, std::size(GPU_CAS_SHARPEN_SPV)},
-		    graphics.device);
+	// RGBA16F (the 01.019 pass output) and B10G11R11 (the FSR 3.0 upscaled output): two SPIR-V
+	// variants of one kernel, built together on the same progress unit.
+	const std::array<std::span<const uint32_t>, static_cast<size_t>(Format::Count)> spvs {
+	    std::span<const uint32_t> {},
+	    std::span<const uint32_t> {GPU_CAS_SHARPEN_SPV, std::size(GPU_CAS_SHARPEN_SPV)},
+	    std::span<const uint32_t> {GPU_CAS_SHARPEN_R11_SPV, std::size(GPU_CAS_SHARPEN_R11_SPV)}};
+	for (size_t f = 1; f < spvs.size() && failed == nullptr; f++) {
+		const auto module = CompileSPV(spvs[f], graphics.device);
 		vk::PipelineShaderStageCreateInfo stage {};
 		stage.stage  = vk::ShaderStageFlagBits::eCompute;
 		stage.module = module;
@@ -210,10 +222,10 @@ void Prepare(GraphicContext& graphics) {
 		create.stage  = stage;
 		create.layout = s.pipeline_layout;
 		if (module == nullptr ||
-		    graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &s.pipeline) !=
+		    graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &s.pipeline[f]) !=
 		        vk::Result::eSuccess) {
-			s.pipeline = nullptr;
-			failed     = "compute pipeline";
+			s.pipeline[f] = nullptr;
+			failed        = "compute pipeline";
 		}
 		if (module != nullptr) {
 			graphics.device.destroyShaderModule(module, nullptr);
@@ -256,21 +268,22 @@ Skip Record(GraphicContext& graphics, vk::CommandBuffer cmd, Image& output, uint
 		SummaryLocked(s);
 		return reason;
 	};
-	if (s.pipeline == nullptr) {
+	const auto&    b       = output.backing;
+	const Format   format  = FormatOf(static_cast<uint32_t>(static_cast<VkFormat>(b.format)));
+	if (format != Format::None && s.pipeline[static_cast<size_t>(format)] == nullptr) {
 		return skip(Skip::Pipeline);
 	}
-	const auto&    b       = output.backing;
 	const uint32_t width   = b.extent.width;
 	const uint32_t height  = b.extent.height;
 	const Skip     verdict = OutputEligible(
-	    b.format == vk::Format::eR16G16B16A16Sfloat,
+	    format != Format::None,
 	    b.image != nullptr && b.image_type == vk::ImageType::e2D && b.samples == 1 &&
 	        b.extent.depth == 1 && b.layers == 1 && b.mip_levels >= 1,
 	    static_cast<bool>(b.usage & vk::ImageUsageFlagBits::eStorage), width, height);
 	if (verdict != Skip::None) {
 		return skip(verdict);
 	}
-	Scratch* scratch = ScratchFor(s, graphics, width, height);
+	Scratch* scratch = ScratchFor(s, graphics, format, b.format, width, height);
 	if (scratch == nullptr) {
 		return skip(Skip::Pipeline);
 	}
@@ -291,7 +304,7 @@ Skip Record(GraphicContext& graphics, vk::CommandBuffer cmd, Image& output, uint
 	Barrier(cmd, scratch->image, vk::ImageLayout::eShaderReadOnlyOptimal,
 	        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderSampledRead);
 	ImageViewInfo view_info {};
-	view_info.format      = vk::Format::eR16G16B16A16Sfloat;
+	view_info.format      = b.format;
 	view_info.type        = vk::ImageViewType::e2D;
 	view_info.aspect      = vk::ImageAspectFlagBits::eColor;
 	view_info.level_count = 1;
@@ -314,7 +327,7 @@ Skip Record(GraphicContext& graphics, vk::CommandBuffer cmd, Image& output, uint
 	writes[1].descriptorCount = 1;
 	writes[1].descriptorType  = vk::DescriptorType::eStorageImage;
 	writes[1].pImageInfo      = &destination;
-	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, s.pipeline);
+	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, s.pipeline[static_cast<size_t>(format)]);
 	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.pipeline_layout, 0,
 	                         static_cast<uint32_t>(writes.size()), writes.data());
 	const Push push {width, height, Setting().strength, 0};
@@ -325,9 +338,10 @@ Skip Record(GraphicContext& graphics, vk::CommandBuffer cmd, Image& output, uint
 	s.sharpened++;
 	if (!s.logged_first) {
 		s.logged_first = true;
-		std::printf("Sharpen: first pass output sharpened (shader %016llx, %ux%u RGBA16F, cas "
+		std::printf("Sharpen: first pass output sharpened (shader %016llx, %ux%u %s, cas "
 		            "%.2f, copy + compute %ux%u groups)\n",
 		            static_cast<unsigned long long>(shader_hash), width, height,
+		            FORMAT_NAMES[static_cast<size_t>(format)],
 		            static_cast<double>(Setting().strength), (width + 7u) / 8u, (height + 7u) / 8u);
 		std::fflush(stdout);
 	}

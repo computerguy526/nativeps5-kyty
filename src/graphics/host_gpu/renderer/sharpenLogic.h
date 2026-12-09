@@ -82,6 +82,32 @@ struct Config {
 	return sharpen_on && known_pass && layout_supported && !metalfx_upscale_on && !frame_gen_on;
 }
 
+// rymfxcas: the sharpen also follows OUR MetalFX temporal scaler on the UE/FSR 3.0 adapter path
+// (KYTY_METALFX_UE=fsr30|ue, layout Ue; metalfx.cpp Execute). MetalFX has no sharpen of its own
+// (the FSR 3.0 pass it replaces ends in RCAS), so without this the upscale looks softer. Same
+// kernel, same KYTY_SHARPEN setting (default off, opt in per profile), applied right after the
+// scaler wrote the output and only on a frame where MetalFX really produced it: a frame where the
+// game's own FSR ran (cycle window g, a refusal, a cool-down) is left alone, and so is every
+// other MetalFX layout (the ASTRO passes keep today's behaviour: no sharpen under MetalFX).
+[[nodiscard]] inline bool AppliesToMetalFxOutput(bool sharpen_on, bool ue_layout,
+                                                 bool metalfx_executed) {
+	return sharpen_on && ue_layout && metalfx_executed;
+}
+
+// The output formats the kernel has a pipeline for (Vulkan format numbers, so this header needs no
+// Vulkan): RGBA16F (the 01.019 pass output) and B10G11R11 (the FSR 3.0 upscaled output, written
+// back unsigned, so the kernel's min/max clamp keeps it in range).
+enum class Format : uint8_t { None = 0, Rgba16f, R11G11B10, Count };
+inline constexpr uint32_t kVkFormatRgba16f   = 97;  // VK_FORMAT_R16G16B16A16_SFLOAT
+inline constexpr uint32_t kVkFormatB10G11R11 = 122; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+inline constexpr const char* FORMAT_NAMES[] = {"none", "RGBA16F", "B10G11R11"};
+static_assert(sizeof(FORMAT_NAMES) / sizeof(FORMAT_NAMES[0]) == static_cast<size_t>(Format::Count));
+[[nodiscard]] inline Format FormatOf(uint32_t vk_format) {
+	return vk_format == kVkFormatRgba16f   ? Format::Rgba16f
+	       : vk_format == kVkFormatB10G11R11 ? Format::R11G11B10
+	                                         : Format::None;
+}
+
 // Why an output is not sharpened (counted in the "Sharpen 10s:" line). Pipeline: the start-up
 // build failed (or the device refused the scratch image).
 enum class Skip : uint8_t { None = 0, Format, Shape, Usage, Feedback, Pipeline, Count };
@@ -89,11 +115,11 @@ inline constexpr const char* SKIP_NAMES[] = {"none",  "format",   "shape",
                                              "usage", "feedback", "pipeline"};
 static_assert(sizeof(SKIP_NAMES) / sizeof(SKIP_NAMES[0]) == static_cast<size_t>(Skip::Count));
 
-// The pass output the kernel can write: RGBA16F (the format the shader stores), a single-sample
+// The pass output the kernel can write: a Format above (the format the shader stores), a single-sample
 // 2D image with one layer, storage usage (for the shader's write) and a size of at least 2x2.
-[[nodiscard]] inline Skip OutputEligible(bool rgba16f, bool single_sample_2d, bool storage_usage,
+[[nodiscard]] inline Skip OutputEligible(bool format_ok, bool single_sample_2d, bool storage_usage,
                                          uint32_t width, uint32_t height) {
-	if (!rgba16f) {
+	if (!format_ok) {
 		return Skip::Format;
 	}
 	if (!single_sample_2d || width < 2 || height < 2) {

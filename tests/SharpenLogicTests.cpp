@@ -352,6 +352,96 @@ int main() {
     CHECK(ok);
   }
 
+  // ---- rymfxcas: the sharpen follows OUR MetalFX temporal scaler (UE/FSR 3.0 adapter)
+  {
+    // truth table: only (on, Ue layout, MetalFX really produced the frame) applies
+    for (int m = 0; m < 8; m++) {
+      const bool on = m & 1, ue = m & 2, exec = m & 4;
+      CHECK(AppliesToMetalFxOutput(on, ue, exec) == (on && ue && exec));
+    }
+    // the 01.019 rule is untouched: under MetalFX it still does not apply
+    CHECK(!AppliesToPass(true, true, true, true, false));
+    CHECK(AppliesToPass(true, true, true, false, false));
+    // output formats: RGBA16F (97) and B10G11R11 (122); an integer / 8-bit / 32F target is not
+    CHECK(FormatOf(97) == Format::Rgba16f);
+    CHECK(FormatOf(122) == Format::R11G11B10);
+    CHECK(FormatOf(0) == Format::None);
+    CHECK(FormatOf(37) == Format::None);  // R8G8B8A8_UNORM
+    CHECK(FormatOf(109) == Format::None); // R32G32B32A32_SFLOAT is not handled
+    CHECK(std::string_view(FORMAT_NAMES[static_cast<size_t>(Format::R11G11B10)]) ==
+          "B10G11R11");
+    // an eligible B10G11R11 output passes the same shape / usage rules
+    const bool b10 = FormatOf(122) != Format::None;
+    CHECK(OutputEligible(b10, true, true, 1440, 810) == Skip::None);
+    CHECK(OutputEligible(FormatOf(37) != Format::None, true, true, 1440, 810) == Skip::Format);
+    CHECK(OutputEligible(b10, true, false, 1440, 810) == Skip::Usage);
+  }
+
+  // ---- rymfxcas: B10G11R11 write-back (unsigned 11/11/10-bit floats, 6/6/5 mantissa bits).
+  // The kernel's result stays inside its neighbourhood's linear min / max, so after the
+  // target's re-quantisation it is within one quantisation step of it, never negative, and a
+  // soft edge still gets steeper.
+  {
+    const auto quant = [](float v, int mant) {
+      if (!(v > 0.0f)) {
+        return 0.0f;
+      }
+      int e = 0;
+      const float f = std::frexp(v, &e); // v = f * 2^e, f in [0.5, 1)
+      const float step = std::ldexp(1.0f, -(mant + 1));
+      return std::ldexp(std::round(f / step) * step, e);
+    };
+    const uint32_t w = 32, h = 8;
+    Image in(static_cast<size_t>(w) * h * 4);
+    for (uint32_t y = 0; y < h; y++) {
+      for (uint32_t x = 0; x < w; x++) {
+        const float t = std::clamp((static_cast<float>(x) - 14.0f) / 4.0f, 0.0f, 1.0f);
+        const float v = 0.2f + 3.0f * t * t * (3.0f - 2.0f * t); // a soft HDR edge
+        At(in, w, x, y, 0) = quant(v, 6);
+        At(in, w, x, y, 1) = quant(v * 0.8f, 6);
+        At(in, w, x, y, 2) = quant(v * 0.6f, 5);
+        At(in, w, x, y, 3) = 1.0f;
+      }
+    }
+    const Image out = CasReference(in.data(), w, h, 0.8f);
+    bool ok = true;
+    for (uint32_t y = 0; y < h; y++) {
+      for (uint32_t x = 0; x < w; x++) {
+        for (uint32_t ch = 0; ch < 3; ch++) {
+          const int mant = ch == 2 ? 5 : 6;
+          const float q = quant(Val(out, w, x, y, ch), mant);
+          float lo = 1e30f, hi = -1.0f;
+          for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+              if ((dx != 0) && (dy != 0)) {
+                continue;
+              }
+              const uint32_t xx = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(x) + dx, 0, static_cast<int>(w) - 1));
+              const uint32_t yy = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(y) + dy, 0, static_cast<int>(h) - 1));
+              lo = std::min(lo, Val(in, w, xx, yy, ch));
+              hi = std::max(hi, Val(in, w, xx, yy, ch));
+            }
+          }
+          const float slack = hi * std::ldexp(1.0f, -mant);
+          ok = ok && q >= 0.0f && q >= lo - slack && q <= hi + slack;
+        }
+      }
+    }
+    CHECK(ok);
+    // steeper: the largest step between neighbours grows
+    float g_in = 0.0f, g_out = 0.0f;
+    for (uint32_t x = 1; x < w; x++) {
+      g_in = std::max(g_in, std::fabs(Val(in, w, x, 4, 0) - Val(in, w, x - 1, 4, 0)));
+      g_out = std::max(g_out, std::fabs(Val(out, w, x, 4, 0) - Val(out, w, x - 1, 4, 0)));
+    }
+    CHECK(g_out > g_in);
+    // flat and fully black regions are untouched
+    const Image flat = CasReference(Flat(8, 8, 0.5f, 0.4f, 0.3f).data(), 8, 8, 0.8f);
+    CHECK(flat == Flat(8, 8, 0.5f, 0.4f, 0.3f));
+    const Image black = CasReference(Flat(8, 8, 0, 0, 0).data(), 8, 8, 0.8f);
+    CHECK(black == Flat(8, 8, 0, 0, 0));
+  }
+
   std::printf("SharpenLogicTests: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

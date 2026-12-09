@@ -2360,6 +2360,24 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			u.kept++;
 			return 0;
 		}
+		// rymfxcas (KYTY_SHARPEN, sharpen.h): MetalFX has no sharpen of its own (the FSR 3.0 pass it
+		// replaces ends in RCAS): the CAS follows the scaler's output, same kernel and setting as
+		// the 01.019 pass. Only on a frame MetalFX really produced; the output is not the scaler's
+		// history (MetalFX keeps that itself), so it is sharpened every time. Recorded outside
+		// rendering after the driver command (Execute already forgot the bound state).
+		if (context != nullptr &&
+		    Sharpen::AppliesToMetalFxOutput(Sharpen::Enabled(), p.layout == Layout::Ue, executed)) {
+			Sharpen::NotePassDraw();
+			Image* sharp_out = cache.TryGetImage(p.output);
+			if (sharp_out == nullptr) {
+				Sharpen::NoteSkip(Sharpen::Skip::Shape);
+			} else {
+				const auto sharp_cmd = buffer.Handle();
+				const auto sharp = Sharpen::Record(context->GetGraphics(), sharp_cmd, *sharp_out, hash);
+				buffer.ForgetBoundState();
+				(void)sharp; // Skip::None: the output was written (the caller commits the write)
+			}
+		}
 	}
 	if (fg_on) {
 		CaptureFgSnapshot(s, cache, buffer, p);

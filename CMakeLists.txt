@@ -495,6 +495,7 @@ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 # v149sharp KYTY_SHARPEN (renderer/sharpen.cpp): contrast-adaptive sharpen of the temporal upscale output.
 add_gpu_blit_shader(gpu_cas_sharpen gpu_cas_sharpen.comp)
+add_gpu_blit_shader(gpu_cas_sharpen_r11 gpu_cas_sharpen.comp -DCAS_R11G11B10)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
