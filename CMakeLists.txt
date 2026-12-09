@@ -782,6 +782,11 @@ target_include_directories(blit_prewarm_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(rt_prewarm_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RtPrewarmPlanTests.cpp")
 target_include_directories(rt_prewarm_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_RT_HW host decisions: user data pointer, header hint, prefault ranges, TLAS capacity,
+# once-per-frame reuse, BLAS table layout (renderer/rtHostPlan.h, header only), no GPU.
+add_executable(rt_host_plan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RtHostPlanTests.cpp")
+target_include_directories(rt_host_plan_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # indirectfix: SET_BASE persistence + skip-not-exit verdicts (command_processor/indirectBase.h, header only), no GPU.
 add_executable(indirect_base_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/IndirectBaseTests.cpp")
 target_include_directories(indirect_base_tests PRIVATE "${KYTY_SOURCE_DIR}")
