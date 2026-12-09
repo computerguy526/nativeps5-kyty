@@ -337,46 +337,53 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 			// KYTY_BDA_FAULT_NEIGHBOURS_KB (dmaPrefaultBases.h): the window around the fault.
 			const uint64_t neighbours = DmaPrefaultBases::NeighbourBytes();
 			if (neighbours != 0) {
-				const auto window =
-				    DmaPrefaultBases::NeighbourWindow(start, neighbours, BufferCache::CACHING_PAGESIZE);
-				// KYTY_DMA_PREFAULT_LEAN: only a page's first fault walks its window (a page faulting again lost
-				// its buffer to an unmap: remapped memory, its window was walked at the first fault).
+				const auto window = DmaPrefaultBases::NeighbourWindow(
+				    start, neighbours, BufferCache::CACHING_PAGESIZE);
+				// KYTY_DMA_PREFAULT_LEAN: only a page's first fault walks its window (a page
+				// faulting again lost its buffer to an unmap: remapped memory, its window was
+				// walked at the first fault).
 				thread_local DmaPrefaultBases::Once faulted(size_t {1} << 16u);
-				const bool  stats = DmaPrefaultBases::StatsEnabled();
-				auto&       c     = DmaPrefaultBases::Spec().counters;
-				const bool  walk  = window.size != 0 && (!DmaPrefaultBases::LeanEnabled() || faulted.First(start));
-				const auto  t0    = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-				uint32_t    made  = 0;
+				const bool                          stats = DmaPrefaultBases::StatsEnabled();
+				auto&                               c     = DmaPrefaultBases::Spec().counters;
+				const bool                          walk =
+				    window.size != 0 && (!DmaPrefaultBases::LeanEnabled() || faulted.First(start));
+				const auto t0   = stats ? std::chrono::steady_clock::now()
+				                        : std::chrono::steady_clock::time_point {};
+				uint32_t   made = 0;
 				if (walk) {
 					uint32_t origin = DmaPrefaultBases::SpecPages::NoOrigin;
 					if (DmaPrefaultBases::TrackingOn()) {
 						auto&            spec = DmaPrefaultBases::Spec();
 						std::scoped_lock lock(spec.mutex);
-						origin = spec.pages.AddOrigin({window.start, 0, DmaPrefaultBases::Kind::Window, 0, 0, false});
+						origin = spec.pages.AddOrigin(
+						    {window.start, 0, DmaPrefaultBases::Kind::Window, 0, 0, false});
 					}
-					made = m_buffer_cache.MakeResidentSpeculative(window.start, window.size, origin);
-					// KYTY_BDA_FAULT_WINDOW_SPANS (ryvx3 94fd06949, opt-in): later mappings inside the window are
-					// cached before the next DMA operation
+					made =
+					    m_buffer_cache.MakeResidentSpeculative(window.start, window.size, origin);
+					// KYTY_BDA_FAULT_WINDOW_SPANS (ryvx3 94fd06949, opt-in): later mappings inside
+					// the window are cached before the next DMA operation
 					if (DmaPrefaultBases::WindowSpansEnabled()) {
 						DmaPrefaultBases::RegisterSpan(window.start, window.size);
 					}
 				}
 				if (stats) {
-					(walk ? c.windows : c.window_skips).fetch_add(window.size != 0 ? 1u : 0u, std::memory_order_relaxed);
+					(walk ? c.windows : c.window_skips)
+					    .fetch_add(window.size != 0 ? 1u : 0u, std::memory_order_relaxed);
 					c.window_pages.fetch_add(made, std::memory_order_relaxed);
-					c.window_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                                                std::chrono::steady_clock::now() - t0)
-					                                                .count()),
-					                      std::memory_order_relaxed);
+					c.window_ns.fetch_add(
+					    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                              std::chrono::steady_clock::now() - t0)
+					                              .count()),
+					    std::memory_order_relaxed);
 				}
 				static std::atomic<uint64_t> lines {0};
 				if (made != 0) {
 					const auto line = lines.fetch_add(1, std::memory_order_relaxed);
 					if (line < 256 || (line & (line - 1u)) == 0) {
 						std::fprintf(stderr,
-						             "BufferCache: fault at 0x%010" PRIx64 ": %u more page(s) of its %" PRIu64
-						             " KiB window 0x%010" PRIx64 " cached (KYTY_BDA_FAULT_NEIGHBOURS_KB, line %" PRIu64
-						             ")\n",
+						             "BufferCache: fault at 0x%010" PRIx64
+						             ": %u more page(s) of its %" PRIu64 " KiB window 0x%010" PRIx64
+						             " cached (KYTY_BDA_FAULT_NEIGHBOURS_KB, line %" PRIu64 ")\n",
 						             start, made, window.size >> 10u, window.start, line);
 					}
 				}

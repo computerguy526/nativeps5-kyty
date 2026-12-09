@@ -12,7 +12,8 @@
 // that looks like a guest pointer. A fault page is then matched against the pointers at most
 // KYTY_FAULT_ATTRIB_REACH_KB (default 2048) below it that were noted around the fault scan that
 // found it; the nearest few (distinct programs) are printed to stderr with the scan's frame:
-//   [faultattr] scan <w> frame <f> page 0x<page>: VS 0x<hash> (ps 0x<hash>) srt-base[a:b] 0x<ptr> +0x<off>; ...
+//   [faultattr] scan <w> frame <f> page 0x<page>: VS 0x<hash> (ps 0x<hash>) srt-base[a:b] 0x<ptr>
+//   +0x<off>; ...
 // n = 1: at most 4096 lines; n > 1: at most n lines. Lines go to stderr so they interleave with
 // the [kyty-dump] frame-dump lines (event frames map to the faults printed next to them).
 //
@@ -76,7 +77,8 @@ void ScanPairs(std::span<const uint32_t> words, F&& note) {
 // max_entries, entries older than `keep` windows are dropped (all of them if none is that old).
 class Table {
 public:
-	explicit Table(size_t max_entries = size_t {1} << 18u, uint32_t keep = 4): m_max(max_entries), m_keep(keep) {}
+	explicit Table(size_t max_entries = size_t {1} << 18u, uint32_t keep = 4)
+	    : m_max(max_entries), m_keep(keep) {}
 
 	void Note(const Candidate& c) {
 		m_entries[{c.pointer, c.hash}] = c;
@@ -87,9 +89,10 @@ public:
 
 	// Candidates for a fault on [page, page + page_size): pointers p < page + page_size with
 	// page + page_size - p <= reach, noted in a window within `slack` of `window`; nearest first
-	// (distance = page - p, 0 for a pointer inside the page), one per program and stage, at most `max`.
-	[[nodiscard]] std::vector<Candidate> Find(uint64_t page, uint64_t page_size, uint64_t reach, uint32_t window,
-	                                          uint32_t slack, size_t max) const {
+	// (distance = page - p, 0 for a pointer inside the page), one per program and stage, at most
+	// `max`.
+	[[nodiscard]] std::vector<Candidate> Find(uint64_t page, uint64_t page_size, uint64_t reach,
+	                                          uint32_t window, uint32_t slack, size_t max) const {
 		std::vector<Candidate> out;
 		if (max == 0 || page_size == 0 || page > UINT64_MAX - page_size) {
 			return out;
@@ -141,8 +144,9 @@ private:
 
 // One stage's candidates: user-data pairs, then SRT pairs, then the recorded SRT bases (a base's
 // SrtBase note replaces the SrtPair note of the same pointer).
-inline void NoteStage(Table& table, uint64_t hash, uint32_t stage, uint64_t partner, uint32_t window,
-                      uint32_t user_data_base, std::span<const uint32_t> user, std::span<const uint32_t> flat,
+inline void NoteStage(Table& table, uint64_t hash, uint32_t stage, uint64_t partner,
+                      uint32_t window, uint32_t user_data_base, std::span<const uint32_t> user,
+                      std::span<const uint32_t>                flat,
                       std::span<const std::array<uint32_t, 2>> bases) {
 	auto note = [&](Source source, uint32_t index, uint64_t pointer) {
 		Candidate c;
@@ -166,14 +170,19 @@ inline void NoteStage(Table& table, uint64_t hash, uint32_t stage, uint64_t part
 
 [[nodiscard]] inline std::string Describe(const Candidate& c, uint64_t page) {
 	char        text[192];
-	const char* kind = c.source == Source::UserData ? "ud s" : c.source == Source::SrtBase ? "srt-base" : "srt";
+	const char* kind = c.source == Source::UserData  ? "ud s"
+	                   : c.source == Source::SrtBase ? "srt-base"
+	                                                 : "srt";
 	const auto  off  = page >= c.pointer ? page - c.pointer : 0;
 	if (c.partner != 0) {
-		std::snprintf(text, sizeof(text), "%s 0x%016" PRIx64 " (with 0x%016" PRIx64 ") %s[%u:%u] 0x%010" PRIx64 " +0x%" PRIx64,
-		              StageName(c.stage), c.hash, c.partner, kind, c.index, c.index + 1u, c.pointer, off);
+		std::snprintf(
+		    text, sizeof(text),
+		    "%s 0x%016" PRIx64 " (with 0x%016" PRIx64 ") %s[%u:%u] 0x%010" PRIx64 " +0x%" PRIx64,
+		    StageName(c.stage), c.hash, c.partner, kind, c.index, c.index + 1u, c.pointer, off);
 	} else {
-		std::snprintf(text, sizeof(text), "%s 0x%016" PRIx64 " %s[%u:%u] 0x%010" PRIx64 " +0x%" PRIx64, StageName(c.stage),
-		              c.hash, kind, c.index, c.index + 1u, c.pointer, off);
+		std::snprintf(text, sizeof(text),
+		              "%s 0x%016" PRIx64 " %s[%u:%u] 0x%010" PRIx64 " +0x%" PRIx64,
+		              StageName(c.stage), c.hash, kind, c.index, c.index + 1u, c.pointer, off);
 	}
 	return text;
 }
@@ -190,12 +199,15 @@ inline void NoteStage(Table& table, uint64_t hash, uint32_t stage, uint64_t part
 	return budget;
 }
 
-[[nodiscard]] inline bool Enabled() { return LineBudget() != 0; }
+[[nodiscard]] inline bool Enabled() {
+	return LineBudget() != 0;
+}
 
 [[nodiscard]] inline uint64_t ReachBytes() {
 	static const uint64_t reach = [] {
 		const char* value = std::getenv("KYTY_FAULT_ATTRIB_REACH_KB");
-		const auto  kb    = value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 2048ull;
+		const auto  kb =
+		    value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 2048ull;
 		return (kb == 0 ? 2048ull : kb) << 10u;
 	}();
 	return reach;
@@ -208,7 +220,7 @@ struct State {
 	std::atomic<uint64_t> frame {0};
 	std::atomic<uint32_t> lines {0};
 	// the other stage of the draw being prepared (PrepareGraphicsBindings; GPU thread)
-	uint64_t              partner = 0;
+	uint64_t partner = 0;
 };
 
 [[nodiscard]] inline State& Global() {
@@ -216,7 +228,9 @@ struct State {
 	return state;
 }
 
-inline void NoteFrame(uint64_t frame) { Global().frame.store(frame, std::memory_order_relaxed); }
+inline void NoteFrame(uint64_t frame) {
+	Global().frame.store(frame, std::memory_order_relaxed);
+}
 
 // Called where the fault buffer is scanned: the scan covers the stages noted in this window.
 [[nodiscard]] inline uint32_t BeginScan() {
@@ -225,8 +239,9 @@ inline void NoteFrame(uint64_t frame) { Global().frame.store(frame, std::memory_
 	return s.window++;
 }
 
-inline void NoteRuntimeStage(uint64_t hash, uint32_t stage, uint32_t user_data_base, std::span<const uint32_t> user,
-                             std::span<const uint32_t> flat, std::span<const std::array<uint32_t, 2>> bases) {
+inline void NoteRuntimeStage(uint64_t hash, uint32_t stage, uint32_t user_data_base,
+                             std::span<const uint32_t> user, std::span<const uint32_t> flat,
+                             std::span<const std::array<uint32_t, 2>> bases) {
 	auto&            s = Global();
 	std::scoped_lock lock(s.mutex);
 	NoteStage(s.table, hash, stage, s.partner, s.window, user_data_base, user, flat, bases);
@@ -249,7 +264,8 @@ inline void ReportFault(uint64_t page, uint64_t page_size, uint32_t scan) {
 	}
 	std::fprintf(stderr, "[faultattr] scan %u frame %" PRIu64 " page 0x%010" PRIx64 ": %s\n", scan,
 	             s.frame.load(std::memory_order_relaxed), page,
-	             found.empty() ? "no pointer candidate within reach (second-level pointer?)" : text.c_str());
+	             found.empty() ? "no pointer candidate within reach (second-level pointer?)"
+	                           : text.c_str());
 }
 
 } // namespace Libs::Graphics::FaultAttrib

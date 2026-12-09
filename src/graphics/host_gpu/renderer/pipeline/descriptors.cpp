@@ -6875,26 +6875,28 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	static const uint64_t extent_cap =
 	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
 	// KYTY_FAULT_ATTRIB (cache/faultAttrib.h, diagnostic): the pointers this DMA reader was given.
-	if (FaultAttrib::Enabled() && stage.program != nullptr && stage.resources != nullptr) [[unlikely]] {
+	if (FaultAttrib::Enabled() && stage.program != nullptr && stage.resources != nullptr)
+	    [[unlikely]] {
 		const auto& bases = stage.program->info.address_bases;
 		FaultAttrib::NoteRuntimeStage(
 		    stage.program->shader_hash, static_cast<uint32_t>(stage.program->stage),
 		    stage.program->user_data_base,
-		    std::span<const uint32_t>(stage.resources->user_data.data(), stage.resources->user_data.size()),
+		    std::span<const uint32_t>(stage.resources->user_data.data(),
+		                              stage.resources->user_data.size()),
 		    std::span<const uint32_t>(stage.resources->flattened_srt.data(),
 		                              stage.resources->flattened_srt.size()),
 		    std::span<const std::array<uint32_t, 2>>(bases.data(), bases.size()));
 	}
-	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): heap bases in user data or anywhere in the
-	// flattened SRT get the committed pages of [base, base + n KiB) resident.
+	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): heap bases in user data or anywhere in
+	// the flattened SRT get the committed pages of [base, base + n KiB) resident.
 	const uint64_t heap_span = DmaPrefaultBases::SpanBytes();
 	// KYTY_DMA_PREFAULT_LEAN / _STATS / _RELEASE (cache/dmaPrefaultBases.h).
-	const bool lean     = DmaPrefaultBases::LeanEnabled();
-	const bool stats    = DmaPrefaultBases::StatsEnabled();
-	const bool tracking = DmaPrefaultBases::TrackingOn();
-	auto&      counters = DmaPrefaultBases::Spec().counters;
-	const auto t0       = stats && heap_span != 0 ? std::chrono::steady_clock::now()
-	                                              : std::chrono::steady_clock::time_point {};
+	const bool lean       = DmaPrefaultBases::LeanEnabled();
+	const bool stats      = DmaPrefaultBases::StatsEnabled();
+	const bool tracking   = DmaPrefaultBases::TrackingOn();
+	auto&      counters   = DmaPrefaultBases::Spec().counters;
+	const auto t0         = stats && heap_span != 0 ? std::chrono::steady_clock::now()
+	                                                : std::chrono::steady_clock::time_point {};
 	const auto add_origin = [&](const DmaPrefaultBases::Origin& o) {
 		if (!tracking) return DmaPrefaultBases::SpecPages::NoOrigin;
 		auto&            spec = DmaPrefaultBases::Spec();
@@ -6903,8 +6905,9 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	};
 	auto& heaps = DmaPrefaultBases::Heaps();
 	// Mappings made inside walked heaps / registered fault windows since the last DMA operation
-	// (RenderContext::MapMemory; only queued while DmaPrefaultBases::MapQueueOn: KYTY_DMA_PREFAULT_BASES_KB, or
-	// KYTY_BDA_FAULT_NEIGHBOURS_KB with KYTY_BDA_FAULT_WINDOW_SPANS).
+	// (RenderContext::MapMemory; only queued while DmaPrefaultBases::MapQueueOn:
+	// KYTY_DMA_PREFAULT_BASES_KB, or KYTY_BDA_FAULT_NEIGHBOURS_KB with
+	// KYTY_BDA_FAULT_WINDOW_SPANS).
 	if (stage.program != nullptr) {
 		if (heaps.pending.load(std::memory_order_acquire)) [[unlikely]] {
 			std::vector<DmaPrefaultBases::HeapSpans::Range> ranges;
@@ -6914,8 +6917,9 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				heaps.pending.store(false, std::memory_order_relaxed);
 			}
 			// one origin for every map-time backing (the census groups them)
-			static const uint32_t map_origin = add_origin({0, 0, DmaPrefaultBases::Kind::Map, 0, 0, false});
-			uint32_t              made       = 0;
+			static const uint32_t map_origin =
+			    add_origin({0, 0, DmaPrefaultBases::Kind::Map, 0, 0, false});
+			uint32_t made = 0;
 			for (const auto& r: ranges) {
 				made += buffers.MakeResidentSpeculative(r.start, r.size, map_origin);
 			}
@@ -6927,9 +6931,10 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				const auto line = map_lines.fetch_add(1, std::memory_order_relaxed);
 				if (line < 256 || (line & (line - 1u)) == 0) {
 					std::fprintf(stderr,
-					             "BufferCache: %u page(s) of %zu new mapping(s) inside walked heaps / fault windows "
-					             "cached before shader %016" PRIx64 " runs (KYTY_DMA_PREFAULT_BASES_KB, line %" PRIu64
-					             ")\n",
+					             "BufferCache: %u page(s) of %zu new mapping(s) inside walked "
+					             "heaps / fault windows "
+					             "cached before shader %016" PRIx64
+					             " runs (KYTY_DMA_PREFAULT_BASES_KB, line %" PRIu64 ")\n",
 					             made, ranges.size(), stage.program->shader_hash, line);
 				}
 			}
@@ -6945,14 +6950,14 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 		thread_local DmaPrefaultBases::Once              walked;   // lean: each base once
 		thread_local DmaPrefaultBases::NotHeap           not_heap; // lean: per mapping generation
 		thread_local std::vector<DmaPrefaultBases::Base> candidates;
-		const auto& user = stage.resources->user_data;
-		const auto& flat = stage.resources->flattened_srt;
-		const auto  generation = LibKernel::Memory::VirtualRangesGeneration();
-		const auto  frame      = DmaPrefaultBases::Frame().load(std::memory_order_relaxed);
+		const auto&                                      user = stage.resources->user_data;
+		const auto&                                      flat = stage.resources->flattened_srt;
+		const auto generation = LibKernel::Memory::VirtualRangesGeneration();
+		const auto frame      = DmaPrefaultBases::Frame().load(std::memory_order_relaxed);
 		if (DmaPrefaultBases::StageTakesHeapRule(lean, stage_kind)) {
-			DmaPrefaultBases::CandidatesInto(std::span<const uint32_t>(user.data(), user.size()),
-			                                 stage.program->user_data_base,
-			                                 std::span<const uint32_t>(flat.data(), flat.size()), candidates);
+			DmaPrefaultBases::CandidatesInto(
+			    std::span<const uint32_t>(user.data(), user.size()), stage.program->user_data_base,
+			    std::span<const uint32_t>(flat.data(), flat.size()), candidates);
 			if (stats) {
 				counters.heap_stages.fetch_add(1, std::memory_order_relaxed);
 				counters.candidates.fetch_add(candidates.size(), std::memory_order_relaxed);
@@ -6974,22 +6979,25 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 			if (stats) {
 				counters.lookups.fetch_add(1, std::memory_order_relaxed);
 			}
-			if (!DmaPrefaultBases::IsHeapBase(base.address, [](uint64_t a, uint64_t* start, uint64_t* size) {
-				    return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
-			    })) {
+			if (!DmaPrefaultBases::IsHeapBase(
+			        base.address, [](uint64_t a, uint64_t* start, uint64_t* size) {
+				        return LibKernel::Memory::GetGpuBufferMapping(a, start, size);
+			        })) {
 				if (lean) {
 					not_heap.Note(base.address, generation);
 				}
 				continue;
 			}
-			if (lean ? !walked.First(base.address) : !memo.ShouldWalk(base.address, generation, frame)) {
+			if (lean ? !walked.First(base.address)
+			         : !memo.ShouldWalk(base.address, generation, frame)) {
 				continue;
 			}
 			const auto bytes = AddressBases::SpanAfter(base.address, heap_span);
 			DmaPrefaultBases::RegisterSpan(base.address, bytes);
-			const auto origin = add_origin({base.address, stage.program->shader_hash, DmaPrefaultBases::Kind::Heap,
-			                                stage_kind, base.index, base.srt});
-			const auto made   = buffers.MakeResidentSpeculative(base.address, bytes, origin);
+			const auto origin =
+			    add_origin({base.address, stage.program->shader_hash, DmaPrefaultBases::Kind::Heap,
+			                stage_kind, base.index, base.srt});
+			const auto made = buffers.MakeResidentSpeculative(base.address, bytes, origin);
 			if (stats) {
 				counters.walks.fetch_add(1, std::memory_order_relaxed);
 				counters.walk_pages.fetch_add(made, std::memory_order_relaxed);
@@ -6998,23 +7006,25 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				continue;
 			}
 			static std::atomic<uint64_t> lines {0};
-			const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+			const auto                   line = lines.fetch_add(1, std::memory_order_relaxed);
 			if (line < 256 || (line & (line - 1u)) == 0) {
 				std::fprintf(stderr,
-				             "BufferCache: %u page(s) of the %" PRIu64 " KiB after heap base 0x%010" PRIx64
-				             " (%s 0x%016" PRIx64 " %s[%u:%u]) had no cached buffer: cached before it runs "
+				             "BufferCache: %u page(s) of the %" PRIu64
+				             " KiB after heap base 0x%010" PRIx64 " (%s 0x%016" PRIx64
+				             " %s[%u:%u]) had no cached buffer: cached before it runs "
 				             "(KYTY_DMA_PREFAULT_BASES_KB, frame %" PRIu64 ", line %" PRIu64 ")\n",
 				             made, heap_span >> 10u, base.address,
 				             FaultAttrib::StageName(static_cast<uint32_t>(stage.program->stage)),
-				             stage.program->shader_hash, base.srt ? "srt" : "ud s", base.index, base.index + 1u,
-				             frame, line);
+				             stage.program->shader_hash, base.srt ? "srt" : "ud s", base.index,
+				             base.index + 1u, frame, line);
 			}
 		}
 		if (stats) {
-			counters.heap_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                                                     std::chrono::steady_clock::now() - t0)
-			                                                     .count()),
-			                           std::memory_order_relaxed);
+			counters.heap_ns.fetch_add(
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              std::chrono::steady_clock::now() - t0)
+			                              .count()),
+			    std::memory_order_relaxed);
 		}
 	}
 	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {
@@ -7104,7 +7114,7 @@ static void BackGraphicsAddressBases(BufferCache& buffers, const ShaderStageRunt
 			continue;
 		}
 		static std::atomic<uint64_t> lines {0};
-		const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+		const auto                   line = lines.fetch_add(1, std::memory_order_relaxed);
 		if (line < 256 || (line & (line - 1u)) == 0) {
 			std::fprintf(stderr,
 			             "BackAddressBases: %s 0x%016" PRIx64 " base 0x%010" PRIx64
@@ -7127,7 +7137,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 				// the draw's other stage, for the attribution lines (GPU thread)
 				uint64_t partner = 0;
 				for (const auto* other: stages) {
-					if (other != stage && other->runtime != nullptr && other->runtime->program != nullptr) {
+					if (other != stage && other->runtime != nullptr &&
+					    other->runtime->program != nullptr) {
 						partner = other->runtime->program->shader_hash;
 						break;
 					}

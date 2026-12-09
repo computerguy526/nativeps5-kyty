@@ -71,7 +71,8 @@ constexpr uint32_t PagesPerBase = 3;
 		const uint64_t base = uint64_t {flat[low]} | (uint64_t {flat[high]} << 32u);
 		if (base == 0 || base >= GuestLimit) continue;
 		bool repeated = false;
-		for (const auto s: out) repeated |= s == base;
+		for (const auto s: out)
+			repeated |= s == base;
 		if (!repeated) out.push_back(base);
 	}
 	return out;

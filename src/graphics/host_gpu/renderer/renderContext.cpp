@@ -733,7 +733,8 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.InvalidateBdaSynchronization();
 		SyncEpoch::Advance();
 	}
-	DmaPrefaultBases::NoteGpuMap(vaddr, size); // KYTY_DMA_PREFAULT_BASES_KB: a new mapping in a walked heap
+	// KYTY_DMA_PREFAULT_BASES_KB: a new mapping in a walked heap
+	DmaPrefaultBases::NoteGpuMap(vaddr, size);
 	if (!MapInvalidateEnabled() || !GuestRange {vaddr, size}.Valid()) {
 		return;
 	}

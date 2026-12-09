@@ -9044,15 +9044,18 @@ void TextureCache::RefreshImage(ImageId id, RefreshIntent intent) {
 	if (image.depth_id && PreserveStencilEnabled() && !StencilPlaneHeld(image)) {
 		return;
 	}
-	// KYTY_STENCIL_SAME_PLANE (cache/stencilSamePlane.h): a second record of the plane the depth image holds is
-	// refreshed through the holder and then in sync (its own guest bytes would rebuild the shared stencil aspect).
+	// KYTY_STENCIL_SAME_PLANE (cache/stencilSamePlane.h): a second record of the plane the depth
+	// image holds is refreshed through the holder and then in sync (its own guest bytes would
+	// rebuild the shared stencil aspect).
 	if (image.depth_id && StencilSamePlane::Enabled()) [[unlikely]] {
 		const auto* depth     = m_slot_images.try_get(image.depth_id);
 		const auto  holder_id = depth != nullptr ? depth->stencil_holder : ImageId {};
-		const auto* holder    = holder_id && holder_id != id ? m_slot_images.try_get(holder_id) : nullptr;
-		const auto  plane_of  = [](const Image& r) {
-			return StencilSamePlane::Plane {r.info.data.address, r.info.data.size, r.stencil_subresources.base_layer,
-			                                r.stencil_subresources.layer_count, r.stencil_subresources.level_count};
+		const auto* holder =
+		    holder_id && holder_id != id ? m_slot_images.try_get(holder_id) : nullptr;
+		const auto plane_of = [](const Image& r) {
+			return StencilSamePlane::Plane {
+			    r.info.data.address, r.info.data.size, r.stencil_subresources.base_layer,
+			    r.stencil_subresources.layer_count, r.stencil_subresources.level_count};
 		};
 		StencilSamePlane::Facts f;
 		f.gate          = true;
@@ -9077,14 +9080,17 @@ void TextureCache::RefreshImage(ImageId id, RefreshIntent intent) {
 			}
 			record.ClearDirtySpan();
 			static std::atomic<uint64_t> forwarded {0}, synced {0};
-			const auto n = forwarded.fetch_add(1, std::memory_order_relaxed) + 1;
-			const auto s = synced.fetch_add(pending ? 1u : 0u, std::memory_order_relaxed) + (pending ? 1u : 0u);
+			const auto                   n = forwarded.fetch_add(1, std::memory_order_relaxed) + 1;
+			const auto s = synced.fetch_add(pending ? 1u : 0u, std::memory_order_relaxed) +
+			               (pending ? 1u : 0u);
 			if (pending && (s <= 4 || std::has_single_bit(s))) {
-				LOGF("StencilSamePlane: record %u.%u of plane 0x%" PRIx64 "+0x%" PRIx64 " (depth %u.%u) refreshed through "
-				     "holder %u.%u, its pending guest bytes dropped; totals forwarded %" PRIu64 " with pending %" PRIu64
-				     "\n",
-				     id.index, id.generation, record.info.data.address, record.info.data.size, record.depth_id.index,
-				     record.depth_id.generation, holder_id.index, holder_id.generation, n, s);
+				LOGF("StencilSamePlane: record %u.%u of plane 0x%" PRIx64 "+0x%" PRIx64
+				     " (depth %u.%u) refreshed through "
+				     "holder %u.%u, its pending guest bytes dropped; totals forwarded %" PRIu64
+				     " with pending %" PRIu64 "\n",
+				     id.index, id.generation, record.info.data.address, record.info.data.size,
+				     record.depth_id.index, record.depth_id.generation, holder_id.index,
+				     holder_id.generation, n, s);
 			}
 			return;
 		}
@@ -11117,17 +11123,20 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	if (stencil_id) {
 		TrackImage(stencil_id);
 		CommitGpuWrite(m_slot_images[stencil_id]);
-		// KYTY_STENCIL_SAME_PLANE (cache/stencilSamePlane.h): every record of exactly this plane takes the clear,
-		// not only the one found (a write into the plane before the fill would stay pending on the others).
-		if (aspect == vk::ImageAspectFlagBits::eStencil && StencilSamePlane::Enabled()) [[unlikely]] {
-			const StencilSamePlane::Plane fill {address, size, subresources.base_layer, subresources.layer_count,
-			                                    subresources.level_count};
+		// KYTY_STENCIL_SAME_PLANE (cache/stencilSamePlane.h): every record of exactly this plane
+		// takes the clear, not only the one found (a write into the plane before the fill would
+		// stay pending on the others).
+		if (aspect == vk::ImageAspectFlagBits::eStencil && StencilSamePlane::Enabled())
+		    [[unlikely]] {
+			const StencilSamePlane::Plane fill {address, size, subresources.base_layer,
+			                                    subresources.layer_count, subresources.level_count};
 			for (const auto record_id: std::vector<ImageId>(m_slot_images[selected].stencil_ids)) {
 				auto* record = record_id != stencil_id ? m_slot_images.try_get(record_id) : nullptr;
 				if (record == nullptr || !record->registered) {
 					continue;
 				}
-				const StencilSamePlane::Plane plane {record->info.data.address, record->info.data.size,
+				const StencilSamePlane::Plane plane {record->info.data.address,
+				                                     record->info.data.size,
 				                                     record->stencil_subresources.base_layer,
 				                                     record->stencil_subresources.layer_count,
 				                                     record->stencil_subresources.level_count};
@@ -11141,7 +11150,8 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 				if (n <= 4 || std::has_single_bit(n)) {
 					LOGF("StencilSamePlane: record %u.%u of plane 0x%" PRIx64 "+0x%" PRIx64
 					     " (depth %u.%u) takes the fill clear too; totals %" PRIu64 "\n",
-					     record_id.index, record_id.generation, address, size, selected.index, selected.generation, n);
+					     record_id.index, record_id.generation, address, size, selected.index,
+					     selected.generation, n);
 				}
 			}
 		}

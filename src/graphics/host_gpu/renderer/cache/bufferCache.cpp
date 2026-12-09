@@ -5830,7 +5830,8 @@ uint32_t BufferCache::MakeResident(uint64_t vaddr, uint64_t size) {
 	return made;
 }
 
-static_assert(DmaPrefaultBases::SpecPageSize == BufferCache::CACHING_PAGESIZE, "speculative pages are caching pages");
+static_assert(DmaPrefaultBases::SpecPageSize == BufferCache::CACHING_PAGESIZE,
+              "speculative pages are caching pages");
 
 // The tag a speculative page records for the buffer a rule made (never 0).
 static uint64_t SpecTag(BufferId id) {
@@ -5863,14 +5864,16 @@ uint32_t BufferCache::MakeResidentSpeculative(uint64_t vaddr, uint64_t size, uin
 				continue; // released as dynamic
 			}
 		}
-		if (Libs::LibKernel::Memory::ClampRangeSizeQuiet(page, CACHING_PAGESIZE) != CACHING_PAGESIZE) {
+		if (Libs::LibKernel::Memory::ClampRangeSizeQuiet(page, CACHING_PAGESIZE) !=
+		    CACHING_PAGESIZE) {
 			continue;
 		}
 		(void)ObtainBuffer(page, CACHING_PAGESIZE, false, false);
 		made++;
 		const auto* made_owner = m_page_table.Find(page >> PageTable::kPageBits);
-		const auto  tag        = made_owner != nullptr && *made_owner ? SpecTag(*made_owner) : uint64_t {0};
-		std::scoped_lock lock(spec.mutex); // not held across ObtainBuffer (its guest access may fault)
+		const auto tag = made_owner != nullptr && *made_owner ? SpecTag(*made_owner) : uint64_t {0};
+		// not held across ObtainBuffer (its guest access may fault)
+		std::scoped_lock lock(spec.mutex);
 		spec.pages.NoteMade(page, origin, tag);
 	}
 	return made;
@@ -5892,12 +5895,15 @@ void BufferCache::ReleaseSpeculativePages() {
 		}
 		bool        done  = false;
 		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
-		if (owner != nullptr && *owner && !IsBufferInvalid(*owner) && tag != 0 && SpecTag(*owner) == tag) {
+		if (owner != nullptr && *owner && !IsBufferInvalid(*owner) && tag != 0 &&
+		    SpecTag(*owner) == tag) {
 			const BufferId id     = *owner;
 			auto&          buffer = m_slot_buffers[id];
-			// Only the rule's own one-page buffer (same slot and generation), never one a lookup grew, one a read
-			// faulted in after an unmap dropped the rule's buffer, or one the GPU wrote.
-			if (!buffer.is_deleted && buffer.CpuAddress() == page && buffer.Size() == CACHING_PAGESIZE &&
+			// Only the rule's own one-page buffer (same slot and generation), never one a lookup
+			// grew, one a read faulted in after an unmap dropped the rule's buffer, or one the GPU
+			// wrote.
+			if (!buffer.is_deleted && buffer.CpuAddress() == page &&
+			    buffer.Size() == CACHING_PAGESIZE &&
 			    !m_gpu_modified_ranges.Intersects(page, CACHING_PAGESIZE) &&
 			    !m_memory_tracker.IsRegionGpuModified(page, CACHING_PAGESIZE)) {
 				m_memory_tracker.UntrackMemory(page, CACHING_PAGESIZE);
@@ -5912,15 +5918,16 @@ void BufferCache::ReleaseSpeculativePages() {
 	}
 }
 
-// KYTY_DMA_PREFAULT_STATS (dmaPrefaultBases.h): one census line per 10 s (collector pass, GPU thread).
+// KYTY_DMA_PREFAULT_STATS (dmaPrefaultBases.h): one census line per 10 s (collector pass, GPU
+// thread).
 static void PrintDmaPrefaultCensus() {
-	namespace Dpb = DmaPrefaultBases;
+	namespace Dpb              = DmaPrefaultBases;
 	static uint64_t last_ns    = 0;
 	static uint64_t last_frame = 0;
-	const auto      now        = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                               std::chrono::steady_clock::now().time_since_epoch())
-                                               .count());
-	const auto      frame      = Dpb::Frame().load(std::memory_order_relaxed);
+	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                           std::chrono::steady_clock::now().time_since_epoch())
+	                                           .count());
+	const auto frame = Dpb::Frame().load(std::memory_order_relaxed);
 	if (last_ns == 0) {
 		last_ns    = now;
 		last_frame = frame;
@@ -5935,25 +5942,32 @@ static void PrintDmaPrefaultCensus() {
 	last_frame          = frame;
 	auto&      s        = Dpb::Spec();
 	auto&      c        = s.counters;
-	const auto take     = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
-	const auto stages = take(c.stages), heap_stages = take(c.heap_stages), candidates = take(c.candidates),
-	           known = take(c.known), not_heap = take(c.not_heap), lookups = take(c.lookups), walks = take(c.walks),
-	           walk_pages = take(c.walk_pages), map_pages = take(c.map_pages), windows = take(c.windows),
-	           window_skips = take(c.window_skips), window_pages = take(c.window_pages), heap_ns = take(c.heap_ns),
-	           window_ns = take(c.window_ns);
+	const auto take     = [](std::atomic<uint64_t>& a) {
+		return a.exchange(0, std::memory_order_relaxed);
+	};
+	const auto stages = take(c.stages), heap_stages = take(c.heap_stages),
+	           candidates = take(c.candidates), known = take(c.known), not_heap = take(c.not_heap),
+	           lookups = take(c.lookups), walks = take(c.walks), walk_pages = take(c.walk_pages),
+	           map_pages = take(c.map_pages), windows = take(c.windows),
+	           window_skips = take(c.window_skips), window_pages = take(c.window_pages),
+	           heap_ns = take(c.heap_ns), window_ns = take(c.window_ns);
 	std::scoped_lock lock(s.mutex);
 	const auto&      p = s.pages;
-	std::fprintf(stderr,
-	             "DmaPrefaultLean %.0fs: frames %" PRIu64 " | stages %" PRIu64 " (heap rule %" PRIu64 ") candidates %" PRIu64
-	             " known %" PRIu64 " not-heap %" PRIu64 " lookups %" PRIu64 " | walks %" PRIu64 " pages %" PRIu64
-	             " | map pages %" PRIu64 " | windows %" PRIu64 " (refaults not walked %" PRIu64 ") pages %" PRIu64
-	             " | heap rule %.3f ms/f, windows %.3f ms/f | speculative pages %zu (made %" PRIu64 ", dropped %" PRIu64
-	             "): guest writes %" PRIu64 ", pages written in >= 2 frames %" PRIu64 ", released %" PRIu64
-	             " (refused %" PRIu64 ") (lean %d, release %u)\n",
-	             secs, frames, stages, heap_stages, candidates, known, not_heap, lookups, walks, walk_pages, map_pages,
-	             windows, window_skips, window_pages, static_cast<double>(heap_ns) / 1e6 / static_cast<double>(frames),
-	             static_cast<double>(window_ns) / 1e6 / static_cast<double>(frames), p.Pages(), p.Made(), p.Dropped(),
-	             p.Writes(), p.TwoFrames(), p.Released(), p.Kept(), Dpb::LeanEnabled() ? 1 : 0, Dpb::ReleaseFrames());
+	std::fprintf(
+	    stderr,
+	    "DmaPrefaultLean %.0fs: frames %" PRIu64 " | stages %" PRIu64 " (heap rule %" PRIu64
+	    ") candidates %" PRIu64 " known %" PRIu64 " not-heap %" PRIu64 " lookups %" PRIu64
+	    " | walks %" PRIu64 " pages %" PRIu64 " | map pages %" PRIu64 " | windows %" PRIu64
+	    " (refaults not walked %" PRIu64 ") pages %" PRIu64
+	    " | heap rule %.3f ms/f, windows %.3f ms/f | speculative pages %zu (made %" PRIu64
+	    ", dropped %" PRIu64 "): guest writes %" PRIu64 ", pages written in >= 2 frames %" PRIu64
+	    ", released %" PRIu64 " (refused %" PRIu64 ") (lean %d, release %u)\n",
+	    secs, frames, stages, heap_stages, candidates, known, not_heap, lookups, walks, walk_pages,
+	    map_pages, windows, window_skips, window_pages,
+	    static_cast<double>(heap_ns) / 1e6 / static_cast<double>(frames),
+	    static_cast<double>(window_ns) / 1e6 / static_cast<double>(frames), p.Pages(), p.Made(),
+	    p.Dropped(), p.Writes(), p.TwoFrames(), p.Released(), p.Kept(), Dpb::LeanEnabled() ? 1 : 0,
+	    Dpb::ReleaseFrames());
 	static constexpr const char* KindNames[] = {"heap", "map", "window"};
 	for (const auto i: p.Top(8)) {
 		const auto& o = p.Origins()[i];
@@ -5961,10 +5975,11 @@ static void PrintDmaPrefaultCensus() {
 			break;
 		}
 		std::fprintf(stderr,
-		             "DmaPrefaultLean   origin %s 0x%010" PRIx64 " (stage %u 0x%016" PRIx64 " %s[%u]): pages %" PRIu64
-		             ", written %" PRIu64 ", guest writes %" PRIu64 ", released %" PRIu64 "\n",
-		             KindNames[static_cast<uint32_t>(o.kind)], o.base, o.stage, o.hash, o.srt ? "srt" : "ud", o.index,
-		             o.pages, o.written, o.writes, o.released);
+		             "DmaPrefaultLean   origin %s 0x%010" PRIx64 " (stage %u 0x%016" PRIx64
+		             " %s[%u]): pages %" PRIu64 ", written %" PRIu64 ", guest writes %" PRIu64
+		             ", released %" PRIu64 "\n",
+		             KindNames[static_cast<uint32_t>(o.kind)], o.base, o.stage, o.hash,
+		             o.srt ? "srt" : "ud", o.index, o.pages, o.written, o.writes, o.released);
 	}
 }
 
