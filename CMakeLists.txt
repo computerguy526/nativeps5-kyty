@@ -903,6 +903,9 @@ target_include_directories(stencil_write_partial_tests PRIVATE "${KYTY_SOURCE_DI
 # nps5 rynan: KYTY_NAN_SCAN v2 census + row / slice spread (graphics/host_gpu/renderer/cache/nanScan.h, header only), no GPU.
 add_executable(nan_scan_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/NanScanTests.cpp")
 target_include_directories(nan_scan_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 rynan: KYTY_BACK_ADDRESS_BASES address choice (graphics/host_gpu/renderer/cache/addressBases.h, header only), no GPU.
+add_executable(address_bases_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AddressBasesTests.cpp")
+target_include_directories(address_bases_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")

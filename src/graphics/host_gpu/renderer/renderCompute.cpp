@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/addressBases.h"
 #include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/nanScan.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -3220,23 +3221,32 @@ static bool BackAddressBasesEnabled() {
 	return enabled;
 }
 
+// nps5 rynan: the addresses come from cache/addressBases.h (tested); a bounded census names the
+// programs whose bases get backed ("BackAddressBases:" lines, first 64 programs).
 static void BackAddressBases(RenderContext& context, const ShaderStageRuntime& stage) {
-	if (!BackAddressBasesEnabled() || !stage) {
+	if (!BackAddressBasesEnabled() || !stage || stage.program->info.address_bases.empty()) {
 		return;
 	}
-	constexpr uint64_t Page = BufferCache::CACHING_PAGESIZE;
-	const auto&        flat = stage.resources->flattened_srt;
-	for (const auto [low, high]: stage.program->info.address_bases) {
-		if (low >= flat.size() || high >= flat.size()) {
-			continue;
+	const auto& flat      = stage.resources->flattened_srt;
+	const auto  addresses = AddressBases::Addresses(
+        std::span<const uint32_t>(flat.data(), flat.size()),
+        std::span<const std::array<uint32_t, 2>>(stage.program->info.address_bases.data(),
+                                                 stage.program->info.address_bases.size()),
+        BufferCache::CACHING_PAGESIZE);
+	uint32_t backed = 0;
+	for (const auto address: addresses) {
+		if (context.IsMapped(address, 1)) {
+			(void)context.GetBufferCache().FindBuffer(address, 1);
+			backed++;
 		}
-		const auto base = flat[low] | uint64_t {flat[high]} << 32u;
-		for (uint64_t index = 0; index <= 2; ++index) {
-			const auto page = base + index * Page;
-			if (context.IsMapped(page, 1)) {
-				(void)context.GetBufferCache().FindBuffer(page, 1);
-			}
-		}
+	}
+	static std::unordered_map<uint64_t, uint32_t> seen; // GPU thread only
+	if (seen.size() < 64 && seen.emplace(stage.program->shader_hash, backed).second) {
+		std::printf("BackAddressBases: CS 0x%016" PRIx64 " %zu base(s), first 0x%" PRIx64
+		            ", %u mapped page address(es) backed\n",
+		            stage.program->shader_hash, stage.program->info.address_bases.size(),
+		            addresses.empty() ? uint64_t {0} : addresses.front(), backed);
+		std::fflush(stdout);
 	}
 }
 
