@@ -890,6 +890,33 @@ void TestMipStatsTwins() {
 	CHECK(PipelineList::MissingMipStatsTwins({}).empty());
 }
 
+// ryjournal: a KYTY_KILL_EXITS_SHADERS pixel program reaches the translator rewritten (another code size) but is journaled with
+// its original code. Its module identity must equal the journal source's, or a list exported from the journal loses its pipelines.
+void TestKillExitsIdentity() {
+	ShaderJournal::Source source;
+	source.stage           = 1;
+	source.kind            = ShaderJournal::Kind::Pixel;
+	source.hash            = 0xabcdef0123456789ull;
+	source.user_data_count = 12;
+	source.wave_size       = 32;
+	source.static_state    = {3, 1, 4, 1, 5};
+	source.code.assign(844, 0xbf810000u); // the original program (what the hash names)
+	source.code_size = static_cast<uint32_t>(source.code.size());
+	ShaderJournal::Entry entry;
+	entry.push_data_cursor = 7;
+	entry.specialization   = {1, 2, 3, 4};
+	const uint32_t rewritten_size = 860; // the program cache key's code size after the rewrite
+	const auto     module = [&](uint32_t code_size) {
+        return PermutationIdentity(source.stage, source.hash, source.user_data_count, code_size, source.wave_size,
+		                               source.user_data_base, source.plain_mip_stats_variant, entry.push_data_cursor,
+		                               source.static_state, entry.specialization);
+	};
+	CHECK(module(JournalIdentityCodeSize(rewritten_size, source.code.size())) == PermutationIdentity(source, entry));
+	CHECK(module(rewritten_size) != PermutationIdentity(source, entry)); // the old identity: no list finds the module
+	CHECK(JournalIdentityCodeSize(rewritten_size, 0) == rewritten_size);   // not rewritten: the key's size
+	CHECK(JournalIdentityCodeSize(900, 900) == 900);
+}
+
 } // namespace
 
 int main() {
@@ -906,6 +933,7 @@ int main() {
 	TestRewrite();
 	TestRetarget();
 	TestMipStatsTwins();
+	TestKillExitsIdentity();
 	if (g_failed != 0) {
 		std::printf("PipelineListTests: %d check(s) failed\n", g_failed);
 		return 1;

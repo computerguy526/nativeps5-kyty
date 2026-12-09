@@ -5593,7 +5593,17 @@ struct PipelineCache::ProgramCache {
 			                   push_data_cursor, permutation.specialization, specialization_bytes,
 			                   code_words);
 		}
-		if (identify_modules) IdentifyModules(key, options, push_data_cursor, permutation, specialization_bytes);
+		if (identify_modules) {
+			// KYTY_KILL_EXITS_SHADERS: a rewritten pixel program is identified by its original code size, as its
+			// journal source is (JournalPermutation), so a list made from the journal finds its module.
+			const KillExits::Entry* kill_exits = nullptr;
+			if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+				if (params.back_code.empty()) kill_exits = KillExits::FindRewritten(key.hash, translation_code);
+			}
+			IdentifyModules(key, options, push_data_cursor, permutation, specialization_bytes,
+			                JournalIdentityCodeSize(key.code_size,
+			                                        kill_exits != nullptr ? kill_exits->original.size() : 0));
+		}
 		return publish_index(*source, permutation);
 	}
 
@@ -5606,12 +5616,12 @@ struct PipelineCache::ProgramCache {
 	// push-data cursor and encoded specialization) and its layout bindings, for its modules.
 	void IdentifyModules(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                     uint32_t push_data_cursor, const Permutation& permutation,
-	                     std::vector<uint8_t>& specialization_bytes) {
+	                     std::vector<uint8_t>& specialization_bytes, uint32_t identity_code_size) {
 		if (specialization_bytes.empty()) {
 			ShaderRecompiler::IR::EncodeSpecialization(permutation.specialization, specialization_bytes);
 		}
 		const auto identity =
-		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, key.code_size,
+		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, identity_code_size,
 		                        options.wave_size, options.user_data_base, options.plain_mip_stats_variant,
 		                        push_data_cursor, key.static_state, specialization_bytes);
 		std::vector<uint32_t> layout;
