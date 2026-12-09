@@ -18,6 +18,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
+#include "graphics/host_gpu/renderer/cache/nanScan.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -619,6 +620,61 @@ static void RunCsImageDump(RenderContext& context, const CsImageDump& dump) {
 		                                      item.base, item.width, item.height, item.prefix);
 		LOGF("KYTY_DUMP_CS_IMAGES: %s base 0x%" PRIx64 ": %s\n", item.what.c_str(), item.base,
 		     ok ? "dumped" : "not cached");
+	}
+}
+
+// nps5 rynan KYTY_CS_DUMP_FULL=<cs hash>[,<cs hash>...];<folder> (diagnostic, default off): the
+// first KYTY_CS_DUMP_FULL_COUNT (default 4) dispatches of each listed compute program, no trigger
+// (a program that runs once at a level load is caught): one "CsDumpFull" line with every image
+// descriptor (base, guest format, type, tile mode, extent, levels, written) and every image dumped
+// whole after the dispatch (TextureCache::DebugDumpImageFull: all slices, guest bytes too).
+static const NanScan::DrawDumpSetup& CsDumpFullSetup() {
+	static const auto setup = NanScan::ParseDrawDump(std::getenv("KYTY_CS_DUMP_FULL"));
+	return setup;
+}
+// True when this dispatch's program is listed (the caller then orders the writes and calls
+// CsDumpFull).
+static bool CsDumpFullListed(const ShaderComputeInputInfo& input_info) {
+	const auto& setup = CsDumpFullSetup();
+	return !setup.hashes.empty() && input_info.stage.program != nullptr &&
+	       input_info.stage.resources != nullptr &&
+	       std::find(setup.hashes.begin(), setup.hashes.end(),
+	                 input_info.stage.program->shader_hash) != setup.hashes.end();
+}
+static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& input_info) {
+	if (!CsDumpFullListed(input_info)) return;
+	const auto& setup   = CsDumpFullSetup();
+	const auto& program = *input_info.stage.program;
+	static const uint32_t max_count =
+	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_COUNT"), 4, 1, 64);
+	static std::unordered_map<uint64_t, uint32_t> counts; // GPU thread only
+	const auto ordinal = ++counts[program.shader_hash];
+	if (ordinal > max_count) return;
+	const auto& resources = *input_info.stage.resources;
+	const auto  prefix    = fmt::format("{}/cs{:016x}_n{}", setup.folder, program.shader_hash, ordinal);
+	std::string text      = fmt::format("CsDumpFull: cs=0x{:016x} n={} frame={}", program.shader_hash,
+	                                    ordinal, context.GetGpu().GetFrameNum());
+	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
+		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+		text += fmt::format(" | t{}{}=0x{:x}/f{}/type{}/tile{}/{}x{}x{}/lv{}-{}/sel{:03x}", i,
+		                    program.info.images[i].written ? "w" : "", r.Base40(),
+		                    static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.Type()),
+		                    static_cast<uint32_t>(r.TileMode()), static_cast<uint32_t>(r.Width5()) + 1u,
+		                    static_cast<uint32_t>(r.Height5()) + 1u, static_cast<uint32_t>(r.Depth()) + 1u,
+		                    static_cast<uint32_t>(r.BaseLevel()), static_cast<uint32_t>(r.LastLevel()),
+		                    r.DstSelXYZW());
+	}
+	text += fmt::format(" | srt({}):", resources.flattened_srt.size());
+	for (size_t i = 0; i < resources.flattened_srt.size() && i < 512; i++)
+		text += fmt::format(" {:08x}", resources.flattened_srt[i]);
+	std::printf("%s\n", text.c_str());
+	std::fflush(stdout);
+	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
+		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+		if (r.Base40() == 0) continue;
+		(void)context.GetTextureCache().DebugDumpImageFull(
+		    r.Base40(), static_cast<uint32_t>(r.Width5()) + 1u,
+		    static_cast<uint32_t>(r.Height5()) + 1u, fmt::format("{}_t{}", prefix, i));
 	}
 }
 
@@ -4645,6 +4701,10 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		RunCsImageDump(m_context, image_dump);
 	}
 	PassDumpNoteDispatch(input_info); // KYTY_PASS_DUMP
+	if (CsDumpFullListed(input_info)) [[unlikely]] { // nps5 rynan KYTY_CS_DUMP_FULL
+		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+		CsDumpFull(m_context, input_info);
+	}
 	if (const auto op = NanScanTake(m_context.GetGpu().GetFrameNum()); op != 0) {
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 		const auto frame = m_context.GetGpu().GetFrameNum();
@@ -5388,6 +5448,10 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	PassDumpNoteDispatch(input_info); // KYTY_PASS_DUMP
+	if (CsDumpFullListed(input_info)) [[unlikely]] { // nps5 rynan KYTY_CS_DUMP_FULL
+		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+		CsDumpFull(m_context, input_info);
+	}
 	if (const auto op = NanScanTake(m_context.GetGpu().GetFrameNum()); op != 0) {
 		ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
 		const auto frame = m_context.GetGpu().GetFrameNum();

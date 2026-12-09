@@ -166,6 +166,9 @@ void TestDrawDumpParse() {
 	Check(ParseDrawDump("zz;d").hashes.empty() && ParseDrawDump("zz;d").folder.empty() && ParseDrawDump("0;d").hashes.empty(),
 	      "draw dump: off without a valid hash");
 	Check(ParseDrawDump("12x,34;d").hashes.size() == 1, "draw dump: junk item dropped");
+	// KYTY_CS_DUMP_FULL uses the same syntax; KYTY_CS_DUMP_FULL_COUNT the count parser
+	Check(ParseCount("8", 4, 1, 64) == 8 && ParseCount(nullptr, 4, 1, 64) == 4 && ParseCount("65", 4, 1, 64) == 4,
+	      "cs dump full: count parse");
 }
 
 } // namespace
