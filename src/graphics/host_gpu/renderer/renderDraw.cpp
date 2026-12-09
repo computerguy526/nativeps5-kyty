@@ -22,6 +22,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/nanScan.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandStreamLog.h"
@@ -82,6 +83,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
 #include <limits>
 #include <memory>
@@ -10048,6 +10050,92 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			if (aspects & vk::ImageAspectFlagBits::eStencil) {
 				PassDump::NoteOutput(depth.desc.info.data.address, depth.desc.info.extent.width,
 				                     depth.desc.info.extent.height, 2);
+			}
+		}
+	}
+	// nps5 rynan KYTY_DRAW_DUMP=<ps hash>[,<ps hash>...];<folder> (diagnostic, default off): while
+	// <folder>/dump.now exists (its number = how many draws, default 1; the file is removed), the
+	// next draws with a listed pixel program write one "DrawDump" line (every PS image descriptor:
+	// base, guest format, type, tile mode, extent, levels; every PS buffer: base, stride, records,
+	// its first 64 guest dwords) and dump every PS image whole (TextureCache::DebugDumpImageFull,
+	// with its guest bytes) and the colour targets after the draw. Local files only.
+	if (state.ps_active && state.ps_input_info.stage.program != nullptr) [[unlikely]] {
+		static constexpr auto draw_dump_init = [] {
+			return NanScan::ParseDrawDump(std::getenv("KYTY_DRAW_DUMP"));
+		};
+		static constinit Common::StaticOnce<std::remove_cvref_t<decltype(draw_dump_init())>>
+		            draw_dump_once;
+		const auto& dd = draw_dump_once.Get(draw_dump_init);
+		const auto  ps_hash = state.ps_input_info.stage.program->shader_hash;
+		if (!dd.hashes.empty() &&
+		    std::find(dd.hashes.begin(), dd.hashes.end(), ps_hash) != dd.hashes.end()) {
+			static uint32_t left    = 0; // GPU thread only
+			static uint32_t ordinal = 0;
+			if (left == 0) {
+				std::error_code error;
+				const auto      trigger = std::filesystem::path(dd.folder) / "dump.now";
+				if (std::filesystem::exists(trigger, error)) {
+					unsigned n = 1;
+					if (std::FILE* f = std::fopen(trigger.string().c_str(), "rb"); f != nullptr) {
+						if (std::fscanf(f, "%u", &n) != 1) n = 1;
+						std::fclose(f);
+					}
+					std::filesystem::remove(trigger, error);
+					left = std::clamp(n, 1u, 64u);
+				}
+			}
+			if (left != 0) {
+				left--;
+				ordinal++;
+				buffer.EndRendering();
+				m_run_active        = false;
+				const auto* ps      = state.ps_input_info.stage.program;
+				const auto& res     = *state.ps_input_info.stage.resources;
+				const auto  prefix  = fmt::format("{}/d{}_ps{:016x}", dd.folder, ordinal, ps_hash);
+				std::string text    = fmt::format(
+                    "DrawDump: d{} frame={} vs=0x{:016x} ps=0x{:016x} n={} inst={}", ordinal,
+                    m_context.GetGpu().GetFrameNum(),
+                    state.vertex_info[0].stage.program
+                           ? state.vertex_info[0].stage.program->shader_hash
+                           : 0,
+                    ps_hash, draw.index_count, draw.instance_count);
+				for (uint32_t i = 0; i < ps->info.images.size() && i < res.images.size(); i++) {
+					const auto r = DecodeNativeDescriptor<ShaderTextureResource>(res.images[i]);
+					text += fmt::format(
+					    " | t{}{}=0x{:x}/f{}/type{}/tile{}/{}x{}x{}/lv{}-{}/sel{:03x}", i,
+					    ps->info.images[i].written ? "w" : "", r.Base40(),
+					    static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.Type()),
+					    static_cast<uint32_t>(r.TileMode()), static_cast<uint32_t>(r.Width5()) + 1u,
+					    static_cast<uint32_t>(r.Height5()) + 1u, static_cast<uint32_t>(r.Depth()) + 1u,
+					    static_cast<uint32_t>(r.BaseLevel()), static_cast<uint32_t>(r.LastLevel()),
+					    r.DstSelXYZW());
+				}
+				for (uint32_t i = 0; i < ps->info.buffers.size() && i < res.buffers.size(); i++) {
+					const auto r    = DecodeNativeDescriptor<ShaderBufferResource>(res.buffers[i]);
+					const auto base = r.Base48();
+					text += fmt::format(" | b{}=0x{:x}/s{}/n{}:", i, base, r.Stride(), r.NumRecords());
+					uint32_t words[64] {};
+					if (base != 0 &&
+					    LibKernel::Memory::TryReadBacking(base, words, sizeof(words))) {
+						for (const auto word: words) text += fmt::format(" {:08x}", word);
+					}
+				}
+				text += " | ud:";
+				for (const auto word: res.user_data) text += fmt::format(" {:08x}", word);
+				LOGF("%s\n", text.c_str());
+				for (uint32_t i = 0; i < ps->info.images.size() && i < res.images.size(); i++) {
+					const auto r = DecodeNativeDescriptor<ShaderTextureResource>(res.images[i]);
+					if (r.Base40() == 0) continue;
+					(void)m_context.GetTextureCache().DebugDumpImageFull(
+					    r.Base40(), static_cast<uint32_t>(r.Width5()) + 1u,
+					    static_cast<uint32_t>(r.Height5()) + 1u, fmt::format("{}_t{}", prefix, i));
+				}
+				for (uint32_t i = 0; i < state.color_count; i++) {
+					const auto& target = state.color_info[i];
+					(void)m_context.GetTextureCache().DebugDumpImageFull(
+					    target.desc.info.data.address, target.desc.info.extent.width,
+					    target.desc.info.extent.height, fmt::format("{}_c{}", prefix, i));
+				}
 			}
 		}
 	}

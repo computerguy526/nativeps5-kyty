@@ -185,6 +185,14 @@ public:
 	// float formats when the submission completed; the line names `label` (op order, shader,
 	// image). False when no such image is cached or its format cannot hold NaN.
 	bool DebugNanScan(uint64_t address, uint32_t width, uint32_t height, const std::string& label);
+	// KYTY_DRAW_DUMP (renderDraw.cpp, nps5 rynan diagnostic): every cached non-depth image at
+	// `address` (the wanted extent first, else any) written whole at mip 0 -- every slice of a
+	// volume, up to 64 layers of an array, block-compressed formats as blocks -- to
+	// <prefix>_<address>_i<id>_<w>x<h>x<d>_vk<format>_b<block bytes>_t<tile>.raw once the tick
+	// completed, plus its guest bytes (info.data, at most 64 MiB) as the same name with .guest;
+	// one "DrawDump image" line per image. False when nothing was dumped.
+	bool DebugDumpImageFull(uint64_t address, uint32_t width, uint32_t height,
+	                        const std::string& prefix);
 	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp, diagnostic): one colour target of a
 	// verified draw, the view range its attachment uses, and where its texels go in a copy buffer.
 	struct KillExitTarget {

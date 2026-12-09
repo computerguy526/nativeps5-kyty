@@ -2963,6 +2963,94 @@ bool TextureCache::DebugNanScan(uint64_t address, uint32_t want_width, uint32_t 
 	return scanned;
 }
 
+bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width,
+                                      uint32_t want_height, const std::string& prefix) {
+	std::scoped_lock     lock {m_lock};
+	ImageId              found {};
+	std::vector<ImageId> exact;
+	FindImagesInRegion(address, 1, false).ForEach([&](ImageId id) {
+		const auto& image = m_slot_images[id];
+		if (image.info.data.address != address || image.depth_id) return;
+		if (!found) found = id;
+		if (image.info.extent.width == want_width && image.info.extent.height == want_height &&
+		    std::find(exact.begin(), exact.end(), id) == exact.end()) {
+			exact.push_back(id);
+		}
+	});
+	if (exact.empty() && found) exact.push_back(found);
+	bool dumped = false;
+	for (const auto id: exact) {
+		auto&          image  = m_slot_images[id];
+		const auto     format = image.backing.format;
+		const auto     block  = vk::blockExtent(format);
+		const uint32_t bytes  = vk::blockSize(format);
+		if (image.info.samples != 1 || image.backing.samples != 1 || image.info.IsDepth() ||
+		    bytes == 0 || block[0] == 0 || block[1] == 0 || image.native_first != 0 ||
+		    image.backing.image == nullptr) {
+			LOGF("DrawDump image 0x%" PRIx64 " id %u: not dumpable (vk%u samples %u native_first %u)\n",
+			     address, id.index, static_cast<uint32_t>(format), image.info.samples,
+			     image.native_first);
+			continue;
+		}
+		const bool     volume = image.backing.image_type == vk::ImageType::e3D;
+		const uint32_t width  = image.backing.extent.width;
+		const uint32_t height = image.backing.extent.height;
+		const uint32_t depth  = volume ? std::max(image.backing.extent.depth, 1u) : 1u;
+		const uint32_t layers = volume ? 1u : std::min(std::max(image.backing.layers, 1u), 64u);
+		const uint64_t row    = uint64_t {(width + block[0] - 1) / block[0]} * bytes;
+		const uint64_t slice  = row * ((height + block[1] - 1) / block[1]);
+		const uint64_t size   = slice * depth * layers;
+		if (size == 0 || size > (uint64_t {256} << 20u)) continue;
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, layers};
+		copy.imageExtent      = vk::Extent3D {width, height, depth};
+		auto buffer = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                       vk::BufferUsageFlagBits::eTransferDst,
+		                                       Common::AlignUp(size, uint64_t {4}));
+		image.Download({&copy, 1}, buffer->Handle(), 0, size);
+		vk::MemoryBarrier2 to_host {};
+		to_host.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		to_host.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+		to_host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+		to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+		vk::DependencyInfo dependency {};
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &to_host;
+		m_scheduler.Current().HelperSink().pipelineBarrier2(dependency);
+		const auto path = fmt::format("{}_{:x}_i{}_{}x{}x{}_vk{}_b{}_t{}", prefix, address, id.index,
+		                              width, height, volume ? depth : layers,
+		                              static_cast<uint32_t>(format), bytes,
+		                              static_cast<uint32_t>(image.info.tile_mode));
+		// The guest bytes as they are now (tiled), for an offline detile check.
+		const uint64_t guest_size = std::min<uint64_t>(image.info.data.size, uint64_t {64} << 20u);
+		if (guest_size != 0) {
+			std::vector<uint8_t> guest(guest_size);
+			if (LibKernel::Memory::TryReadBacking(address, guest.data(), guest_size)) {
+				if (std::FILE* file = std::fopen((path + ".guest").c_str(), "wb"); file != nullptr) {
+					std::fwrite(guest.data(), 1, guest.size(), file);
+					std::fclose(file);
+				}
+			}
+		}
+		LOGF("DrawDump image 0x%" PRIx64 " id %u %ux%ux%u %s vk%u type %u tile %u levels %u guest "
+		     "0x%" PRIx64 " bytes, cpu-dirty %d gpu-modified %d buffer-modified %d -> %s.raw\n",
+		     address, id.index, width, height, volume ? depth : layers,
+		     volume ? "volume" : "layers", static_cast<uint32_t>(format),
+		     static_cast<uint32_t>(image.info.type), static_cast<uint32_t>(image.info.tile_mode),
+		     image.info.resources.levels, image.info.data.size, image.IsCpuDirty() ? 1 : 0,
+		     image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0, path.c_str());
+		m_scheduler.DeferOperation([buffer, size, path] {
+			buffer->Invalidate(0, size);
+			if (std::FILE* file = std::fopen((path + ".raw").c_str(), "wb"); file != nullptr) {
+				std::fwrite(buffer->Mapped().data(), 1, size, file);
+				std::fclose(file);
+			}
+		});
+		dumped = true;
+	}
+	return dumped;
+}
+
 // nps5 rylevels KYTY_KILL_EXITS_VERIFY (renderDraw.cpp): the dual-render verifier's target copies.
 uint64_t TextureCache::KillExitPrepare(std::span<KillExitTarget> targets) {
 	std::scoped_lock lock {m_lock};

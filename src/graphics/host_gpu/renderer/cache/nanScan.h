@@ -237,4 +237,33 @@ inline void AddRow(Census& c, const Format& f, const uint8_t* row, uint32_t widt
 	return text;
 }
 
+// KYTY_DRAW_DUMP=<ps hash>[,<ps hash>...];<folder> (renderDraw.cpp, diagnostic): the pixel
+// programs whose next draws are dumped and the folder (dump.now trigger, files). No folder or no
+// valid hash = off (empty hashes).
+struct DrawDumpSetup {
+	std::vector<uint64_t> hashes;
+	std::string           folder;
+};
+[[nodiscard]] inline DrawDumpSetup ParseDrawDump(const char* value) {
+	DrawDumpSetup s;
+	if (value == nullptr) return s;
+	std::string text(value);
+	const auto  semi = text.find(';');
+	if (semi == std::string::npos || semi + 1 >= text.size()) return s;
+	s.folder = text.substr(semi + 1);
+	text.resize(semi);
+	size_t at = 0;
+	while (at <= text.size()) {
+		const auto comma = text.find(',', at);
+		const auto item  = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+		char*      end   = nullptr;
+		const auto hash  = std::strtoull(item.c_str(), &end, 16);
+		if (!item.empty() && end != nullptr && *end == '\0' && hash != 0) s.hashes.push_back(hash);
+		if (comma == std::string::npos) break;
+		at = comma + 1;
+	}
+	if (s.hashes.empty()) s.folder.clear();
+	return s;
+}
+
 } // namespace Libs::Graphics::NanScan

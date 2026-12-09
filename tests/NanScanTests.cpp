@@ -156,9 +156,22 @@ void TestCensus() {
 	Check(none.texels == 0, "census: unsupported format adds nothing");
 }
 
+void TestDrawDumpParse() {
+	const auto a = ParseDrawDump("ef3b0f6e3c8c2a20;/tmp/x");
+	Check(a.hashes.size() == 1 && a.hashes[0] == 0xef3b0f6e3c8c2a20ull && a.folder == "/tmp/x", "draw dump: one hash");
+	const auto b = ParseDrawDump("1,abc,;dir");
+	Check(b.hashes.size() == 2 && b.hashes[1] == 0xabc && b.folder == "dir", "draw dump: list, empty item skipped");
+	Check(ParseDrawDump(nullptr).hashes.empty() && ParseDrawDump("abc").hashes.empty() && ParseDrawDump("abc;").hashes.empty(),
+	      "draw dump: off without a folder");
+	Check(ParseDrawDump("zz;d").hashes.empty() && ParseDrawDump("zz;d").folder.empty() && ParseDrawDump("0;d").hashes.empty(),
+	      "draw dump: off without a valid hash");
+	Check(ParseDrawDump("12x,34;d").hashes.size() == 1, "draw dump: junk item dropped");
+}
+
 } // namespace
 
 int main() {
+	TestDrawDumpParse();
 	TestClassify();
 	TestParse();
 	TestSpread();
