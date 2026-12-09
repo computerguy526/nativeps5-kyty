@@ -174,6 +174,75 @@ int main() {
 		CHECK(std::strlen(cut) == sizeof(cut) - 1); // the text is cut and terminated
 	}
 
+	// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: numeric groups from vk::to_string names (synthetic format numbers: the
+	// decision only compares them for equality)
+	{
+		CHECK(GroupOfName("B10G11R11UfloatPack32") == NumericGroup::Float);
+		CHECK(GroupOfName("R16G16B16A16Sfloat") == NumericGroup::Float);
+		CHECK(GroupOfName("E5B9G9R9UfloatPack32") == NumericGroup::Float);
+		CHECK(GroupOfName("R32Uint") == NumericGroup::Int);
+		CHECK(GroupOfName("R16G16Sint") == NumericGroup::Int);
+		CHECK(GroupOfName("R8G8B8A8Unorm") == NumericGroup::Norm);
+		CHECK(GroupOfName("R8G8B8A8Srgb") == NumericGroup::Norm);
+		CHECK(GroupOfName("A2B10G10R10UnormPack32") == NumericGroup::Norm);
+		CHECK(GroupOfName("R16Snorm") == NumericGroup::Norm);
+		CHECK(GroupOfName("Bc4UnormBlock") == NumericGroup::Norm);
+		// depth / stencil / unknown: never separated
+		CHECK(GroupOfName("D32SfloatS8Uint") == NumericGroup::Unknown);
+		CHECK(GroupOfName("D16Unorm") == NumericGroup::Unknown);
+		CHECK(GroupOfName("S8Uint") == NumericGroup::Unknown);
+		CHECK(GroupOfName("Undefined") == NumericGroup::Unknown);
+		CHECK(GroupOfName(nullptr) == NumericGroup::Unknown);
+
+		constexpr uint32_t kB10 = 122, kR32U = 98, kRgba8 = 37, kRgba8Srgb = 43, kRgb10a2 = 64, kR32F = 100;
+		const auto F = NumericGroup::Float, N = NumericGroup::Norm, I = NumericGroup::Int, U = NumericGroup::Unknown;
+		// LVD3: a B10G11R11 colour target / storage write over a cached R32Uint image -> its own image
+		CHECK(FormatSeparate(true, true, kB10, kR32U, F, I));
+		// uint written over a cached float image: separated too (the other order)
+		CHECK(FormatSeparate(true, true, kR32U, kB10, I, F));
+		// unorm vs float (RGBA8 target over a cached R32F / B10G11R11 image) and float over unorm
+		CHECK(FormatSeparate(true, true, kRgba8, kR32F, N, F));
+		CHECK(FormatSeparate(true, true, kB10, kRgb10a2, F, N));
+		// same group (UNORM vs sRGB view of one image): unchanged = view
+		CHECK(!FormatSeparate(true, true, kRgba8, kRgba8Srgb, N, N));
+		CHECK(!FormatSeparate(true, true, kB10, kR32F, F, F));
+		// same format: unchanged
+		CHECK(!FormatSeparate(true, true, kR32U, kR32U, I, I));
+		// sampled-only reads: unchanged
+		CHECK(!FormatSeparate(true, false, kB10, kR32U, F, I));
+		// switch off == today
+		CHECK(!FormatSeparate(false, true, kB10, kR32U, F, I));
+		CHECK(!FormatSeparate(false, false, kRgba8, kR32F, N, F));
+		// an unknown group (depth / stencil) on either side: unchanged
+		CHECK(!FormatSeparate(true, true, kB10, 130, F, U));
+		CHECK(!FormatSeparate(true, true, 126, kR32U, U, I));
+		// the same-backing preference: only with the switch, a match and an exact-format match
+		CHECK(PickSameBacking(true, true, true));
+		CHECK(!PickSameBacking(false, true, true));
+		CHECK(!PickSameBacking(true, true, false));
+		CHECK(!PickSameBacking(true, false, false));
+		// a model of the LVD3 set-A lookup sequence with two images at the address (R32Uint first, then the separated
+		// B10G11R11 one): the writer separates once, every later lookup (writer or reader) gets the B10G11R11 image
+		{
+			int  created = 0;
+			bool have_b10 = false;
+			auto lookup   = [&](bool writes) -> uint32_t {
+                // same-backing pass: the last match is the newest image; prefer the exact format
+                uint32_t found = have_b10 ? kB10 : kR32U;
+                if (!PickSameBacking(true, true, have_b10)) found = kR32U;
+                if (found != kB10 && FormatSeparate(true, writes, kB10, found, F, GroupOfName("R32Uint"))) {
+                    created++;
+                    have_b10 = true;
+                    return kB10;
+                }
+                return found;
+			};
+			CHECK(lookup(true) == kB10 && created == 1);  // the lighting kernel's first write: own image
+			CHECK(lookup(false) == kB10 && created == 1); // a reader: the B10G11R11 image, no new one
+			CHECK(lookup(true) == kB10 && created == 1);  // the next frame's write: still the same image
+		}
+	}
+
 	std::printf("overlap_resolve_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

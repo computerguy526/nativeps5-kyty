@@ -592,6 +592,23 @@ bool ColourMetadataTargetsDepth(const char* site, ImageId id, const Image& image
 // descriptor resolution right before it looks the image up on this thread).
 thread_local uint32_t t_null_compare_funcs = 0;
 
+// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: one "[fmtsep]" line per separated lookup (the first
+// 16, then powers of two).
+void LogFormatSeparate(const ImageInfo& requested, uint32_t binding, ImageId refused,
+                       const ImageInfo& refused_info, const char* where) {
+	static std::atomic<uint64_t> separated {0};
+	const auto                   n = separated.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (!OverlapResolve::LogThis(n)) return;
+	std::printf("%s\n",
+	            fmt::format("[fmtsep] 0x{:x} {}x{} binding {} ({}): a {} request does not take image "
+	                        "{} ({}) as a view: own image (#{})",
+	                        requested.data.address, requested.extent.width, requested.extent.height,
+	                        binding, where, vk::to_string(requested.pixel_format), refused.index,
+	                        vk::to_string(refused_info.pixel_format), n)
+	                .c_str());
+	std::fflush(stdout);
+}
+
 } // namespace
 
 // KYTY_IMAGE_CONTAINS (see ImageSubresources::Contains).
@@ -3612,6 +3629,7 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
 		return {};
 	}
 	ImageId result {};
+	ImageId same_format {}; // nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: the exact-format match
 	// SameBacking requires an identical start address, so every possible exact match is
 	// already present on the first page. Preserve the last-match ordering used by the
 	// full region search without visiting the remaining pages or building a candidate list.
@@ -3622,9 +3640,15 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
 		if (image != nullptr && image->registered &&
 		    SameBacking(image->info, requested, exact_format)) {
 			result = id;
+			if (image->info.pixel_format == requested.pixel_format) same_format = id;
 		}
 	});
-	return result;
+	// KYTY_TEXCACHE_FORMAT_SEPARATE: with an image of the request's own format at the address (made
+	// by a separated writing lookup), that one, not a view of another format (overlapResolve.h).
+	return OverlapResolve::PickSameBacking(OverlapResolve::FormatSeparateEnabled(),
+	                                       static_cast<bool>(result), static_cast<bool>(same_format))
+	           ? same_format
+	           : result;
 }
 
 bool TextureCache::HasGpuWrittenImageOverlap(uint64_t address, uint64_t size) {
@@ -5711,6 +5735,24 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			const auto result_id = merged_id ? merged_id : cached_id;
 			const auto result    = m_slot_images.try_get(result_id);
+			// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): a writing
+			// request (colour target / storage) of another numeric group than the image it would
+			// get as a view gets an image of its own, as for a format the size class does not allow.
+			if (result != nullptr && OverlapResolve::FormatSeparateEnabled()) [[unlikely]] {
+				const bool writes =
+				    binding == BindingType::RenderTarget || binding == BindingType::Storage;
+				const auto req_group = OverlapResolve::GroupOfName(
+				    vk::to_string(requested.pixel_format).c_str());
+				const auto res_group = OverlapResolve::GroupOfName(
+				    vk::to_string(result->info.pixel_format).c_str());
+				if (OverlapResolve::FormatSeparate(
+				        true, writes, static_cast<uint32_t>(requested.pixel_format),
+				        static_cast<uint32_t>(result->info.pixel_format), req_group, res_group)) {
+					LogFormatSeparate(requested, static_cast<uint32_t>(binding), result_id,
+					                  result->info, "overlap");
+					return {ImageId {}};
+				}
+			}
 			return {result != nullptr && ImageViewOps::FormatsCompatible(result->info.pixel_format,
 			                                                             requested.pixel_format)
 			            ? result_id
@@ -9406,6 +9448,23 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
 		if (result) {
 			auto& resolved = m_slot_images[result];
 			if (exact_format && resolved.info.pixel_format != desc.info.pixel_format) {
+				result = {};
+			} else if (OverlapResolve::FormatSeparateEnabled() &&
+			           resolved.info.pixel_format != desc.info.pixel_format &&
+			           OverlapResolve::FormatSeparate(
+			               true,
+			               desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage,
+			               static_cast<uint32_t>(desc.info.pixel_format),
+			               static_cast<uint32_t>(resolved.info.pixel_format),
+			               OverlapResolve::GroupOfName(vk::to_string(desc.info.pixel_format).c_str()),
+			               OverlapResolve::GroupOfName(
+			                   vk::to_string(resolved.info.pixel_format).c_str()))) [[unlikely]] {
+				// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: a writing binding found (same backing or
+				// an overlap) an image of another numeric group to take as a view: it gets its own
+				// image instead (created below); later lookups prefer that exact-format image
+				// (FindImageWithSameBacking).
+				LogFormatSeparate(desc.info, static_cast<uint32_t>(desc.type), result, resolved.info,
+				                  "same-backing");
 				result = {};
 			} else if (ImageContainsEnabled()
 			               ? !resolved.info.resources.Contains(desc.info.resources)

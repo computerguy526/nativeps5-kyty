@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics::OverlapResolve {
 
@@ -115,6 +116,49 @@ struct Verdict {
 	return requested.address == cached.address && requested.type == cached.type &&
 	       requested.pixel_format == cached.pixel_format && requested.size < cached.size &&
 	       requested.levels == cached.levels && requested.guest_levels != cached.guest_levels;
+}
+
+// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE=1 (default off): an equal-address request whose pixel format differs from
+// the cached image's is handed the cached image as a view when the two formats are in one size class
+// (ImageViewOps::FormatsCompatible: R32Uint, B10G11R11Ufloat, RGBA8 and A2B10G10R10 are all "32-bit"). A frame graph
+// that reuses transient memory can put a float colour target on the bytes a uint image used earlier: the lit scene
+// colour (B10G11R11) of one of two per-frame sets then lives on an R32Uint native image (LVD3: every frame of that
+// set black). With the switch a WRITING request (colour target or storage image) of another numeric group than the
+// cached image gets an image of its own (the same path as a format the size class does not allow); reads (sampled
+// textures), same-format and same-group pairs keep the view as before. Groups: float (Sfloat, Ufloat), normalised
+// (Unorm, Snorm, Srgb), integer (Uint, Sint).
+enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
+
+[[nodiscard]] inline bool FormatSeparateEnabled() {
+	static const bool on = ParseSwitch(std::getenv("KYTY_TEXCACHE_FORMAT_SEPARATE"));
+	return on;
+}
+
+// From a format's name (vk::to_string, e.g. "B10G11R11UfloatPack32", "R32Uint", "R8G8B8A8Srgb"); depth / stencil and
+// unknown names: Unknown (never separated).
+[[nodiscard]] inline NumericGroup GroupOfName(const char* name) {
+	if (name == nullptr) return NumericGroup::Unknown;
+	const auto has = [&](const char* s) { return std::strstr(name, s) != nullptr; };
+	if (name[0] == 'D' || name[0] == 'S' || has("Undefined")) return NumericGroup::Unknown; // D16Unorm, S8Uint, D32Sfloat..
+	if (has("Uint") || has("Sint")) return NumericGroup::Int;
+	if (has("Sfloat") || has("Ufloat")) return NumericGroup::Float;
+	if (has("Unorm") || has("Snorm") || has("Srgb")) return NumericGroup::Norm;
+	return NumericGroup::Unknown;
+}
+
+// The decision: true = the request must not get the cached image (as a view); it gets an image of its own.
+[[nodiscard]] constexpr bool FormatSeparate(bool enabled, bool writes, uint32_t requested_format, uint32_t cached_format,
+                                            NumericGroup requested, NumericGroup cached) {
+	return enabled && writes && requested_format != cached_format && requested != NumericGroup::Unknown &&
+	       cached != NumericGroup::Unknown && requested != cached;
+}
+
+// The same-backing lookup (TextureCache::FindImageWithSameBacking) returns the last match at the address, which can be a
+// view-compatible image of another format. With the switch, an image of the request's own format at the address (the
+// one a separated writing lookup made) is preferred, so the next lookup does not separate again and every reader sees
+// the image the writer wrote. true = return the exact-format match.
+[[nodiscard]] constexpr bool PickSameBacking(bool enabled, bool any_match, bool exact_match) {
+	return enabled && any_match && exact_match;
 }
 
 // Log throttle: the first 16 events, then powers of two.
