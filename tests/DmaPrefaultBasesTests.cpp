@@ -474,6 +474,130 @@ void TestLeanWindowRefault() {
 	Check(walks == 2, "window: plain walks on every fault");
 }
 
+// ---- v1.5.2: LEAN releases CPU-rewritten rule pages by default (b13lean playtest SIGBUS) ----
+
+void TestLeanReleaseDefault() {
+	Check(EffectiveReleaseFrames(nullptr, true) == LeanReleaseFrames && LeanReleaseFrames == 3u &&
+	          EffectiveReleaseFrames("", true) == LeanReleaseFrames,
+	      "release default: on (3 frames) with lean when unset");
+	Check(EffectiveReleaseFrames(nullptr, false) == 0 && EffectiveReleaseFrames("", false) == 0,
+	      "release default: off without lean (plain rules unchanged)");
+	Check(EffectiveReleaseFrames("0", true) == 0 && EffectiveReleaseFrames("1", true) == 0,
+	      "release default: an explicit 0 (or 1) turns it off with lean");
+	Check(EffectiveReleaseFrames("5", true) == 5 && EffectiveReleaseFrames("5", false) == 5 &&
+	          EffectiveReleaseFrames("x", true) == 0,
+	      "release default: an explicit value wins");
+	Check(LeanReleaseFrames <= 3u, "release default: not above the hot-page threshold (3), or hot pages never release");
+}
+
+// The runtime's fault livelock guard (ps5recomp nps5_diag.c livelock_tripped): more than `limit` claimed faults at one
+// address on one thread, each within 50 ms of the previous one, end in a crash report.
+struct LivelockGuard {
+	uint64_t limit = 20000, addr = 0, last_ms = 0, count = 0, max_run = 0;
+	bool     tripped = false;
+	void     Claimed(uint64_t at, uint64_t now_ms) {
+        if (at == addr && count != 0 && now_ms - last_ms < 50) {
+            count++;
+        } else {
+            addr  = at;
+            count = 1;
+        }
+        last_ms = now_ms;
+        if (count > max_run) max_run = count;
+        if (count > limit) tripped = true;
+	}
+};
+
+// The b13lean playtest sequence on synthetic data: a compute stage's SRT names the start of a heap only the CPU uses
+// (I/O request objects at base + 0xbc0000, a 16 MiB walk covers them; a second pair names the real sparse heap the
+// reader reads). The lean rule walks both once. A rule page keeps its buffer; the incremental sync re-protects a
+// CPU-dirty page with a buffer twice per frame (graphics + compute submits, 30 fps). An I/O thread spins on a lock word
+// on that page (a CAS every 5 ms): every first write after a re-protect is a guest write fault the seam claims. The
+// collector pass runs once per frame. Counted: the guard's longest same-address run, the write faults, the reader's
+// zero reads. 600 s of play (18000 frames).
+struct GuardModel {
+	uint64_t max_run = 0, faults = 0;
+	bool     tripped    = false;
+	int      zero_reads = 0;
+};
+
+GuardModel RunGuardModel(uint32_t release_frames) {
+	Guest g;
+	for (uint64_t off = 0; off < 0x1000000ull; off += Map) g.starts.insert(0x2000000000ull + off); // CPU heap, 16 MiB
+	for (uint64_t off: {0x0ull, 0x50000ull, 0x100000ull}) g.starts.insert(0x5000000000ull + off); // sparse reader heap
+	std::vector<uint32_t> cs_flat(200, 0x3f800000u);
+	cs_flat[147] = 0x0u; // the CPU heap's start, through an SRT pair
+	cs_flat[148] = 0x20u;
+	cs_flat[93]  = 0x0u; // the real reader heap
+	cs_flat[94]  = 0x50u;
+	const uint64_t     span = 16ull << 20u;
+	const uint64_t     lock = 0x2000bc0028ull; // the lock word
+	const uint64_t     lock_page = lock & ~(Page - 1u);
+	Once               walked;
+	SpecPages          spec(Page, release_frames);
+	std::set<uint64_t> cached;   // pages with a buffer
+	std::set<uint64_t> armed;    // pages write-protected now
+	LivelockGuard      guard;
+	GuardModel         m;
+	const auto         stage = [&] {
+        for (const auto& b: Candidates({}, 0, cs_flat)) {
+            if (walked.Contains(b.address)) continue;
+            if (!IsHeapBase(b.address, [&](uint64_t a, uint64_t* s, uint64_t* z) { return g.Query(a, s, z); })) continue;
+            if (!walked.First(b.address)) continue;
+            const auto origin = spec.AddOrigin({b.address, 0, Kind::Heap, ComputeStage, 0, true});
+            for (uint64_t p = b.address; p < b.address + span; p += Page) {
+                if (cached.contains(p) || !g.Committed(p) || !spec.MayBack(p)) continue;
+                cached.insert(p);
+                armed.insert(p); // a new buffer is clean: write-watched
+                spec.NoteMade(p, origin);
+            }
+        }
+	};
+	const std::vector<uint64_t> reads = {0x5000058000ull, 0x5000104000ull};
+	for (uint64_t frame = 1; frame <= 18000; frame++) {
+		const uint64_t t0 = (frame - 1) * 1000 / 30; // ms
+		stage();
+		for (const auto r: reads) {
+			if (!cached.contains(r)) {
+				m.zero_reads++;
+				cached.insert(r);
+			}
+		}
+		std::vector<uint64_t> rel;
+		for (uint64_t t = t0; t < t0 + 33; t += 5) {
+			if (t == t0 + 15 && cached.contains(lock_page)) armed.insert(lock_page); // the compute submit's sync
+			if (armed.contains(lock_page)) { // the CAS faults; the owner opens the page, the retry runs
+				m.faults++;
+				guard.Claimed(lock, t);
+				spec.NoteWrite(lock, 4, frame, rel);
+				armed.erase(lock_page);
+			}
+		}
+		for (const auto p: rel) { // the collector pass: the rule's own buffer is retired
+			cached.erase(p);
+			armed.erase(p);
+			spec.NoteReleased(p, true);
+		}
+		if (cached.contains(lock_page)) armed.insert(lock_page); // the graphics submit's sync at the frame end
+	}
+	m.max_run = guard.max_run;
+	m.tripped = guard.tripped;
+	return m;
+}
+
+void TestCpuHeapGuardModel() {
+	const auto old_lean = RunGuardModel(EffectiveReleaseFrames("0", true)); // lean as shipped in rycheap-3
+	const auto new_lean = RunGuardModel(EffectiveReleaseFrames(nullptr, true));
+	Check(old_lean.tripped && old_lean.max_run > 20000,
+	      "guard model: lean without the release re-arms the lock page every sync and trips the runtime guard");
+	Check(old_lean.faults >= 2u * 18000u - 2u, "guard model: lean without the release takes two write faults per frame");
+	Check(!new_lean.tripped && new_lean.max_run <= 2u * LeanReleaseFrames,
+	      "guard model: lean (release by default) stops after the release threshold");
+	Check(new_lean.faults <= 2u * LeanReleaseFrames, "guard model: no write faults on the released page after that");
+	Check(old_lean.zero_reads == 0 && new_lean.zero_reads == 0,
+	      "guard model: the reader's sparse heap is still backed before its first read");
+}
+
 } // namespace
 
 int main() {
@@ -492,6 +616,8 @@ int main() {
 	TestSpecPages();
 	TestLeanLevelModel();
 	TestLeanWindowRefault();
+	TestLeanReleaseDefault();
+	TestCpuHeapGuardModel();
 	std::printf("dma_prefault_bases_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

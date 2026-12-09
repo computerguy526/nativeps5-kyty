@@ -406,14 +406,15 @@ private:
 //
 // KYTY_DMA_PREFAULT_STATS=1 (diagnostic, default off): one census line per 10 s (rule work, pages
 // made, ms/f) and the origins whose pages take the most guest writes ("DmaPrefaultLean ..." on
-// stderr). KYTY_DMA_PREFAULT_RELEASE=<n> (default 0 = off; 2..255): a speculative page that takes
+// stderr). KYTY_DMA_PREFAULT_RELEASE=<n> (2..255; default off, 3 with KYTY_DMA_PREFAULT_LEAN=1, see
+// EffectiveReleaseFrames; 0 = off): a speculative page that takes
 // guest CPU write faults in n distinct frames is released at the next collector pass (its one-page
 // buffer retired as an idle buffer would be) and remembered as dynamic: no rule backs it again (a
 // read still faults it in, as without the rules). CPU-rewritten data that no DMA reader reads
 // otherwise costs a write fault, an upload and a protection change every frame. A page that the GPU
 // does read through its page table while the CPU rewrites it reads zero once after the release (as
-// its first read would without the rules); hence off by default. Hot pages (3 write-fault frames in
-// a row by default) stop faulting, so n above 3 never releases them.
+// its first read would without the rules); hence off by default without LEAN. Hot pages (3
+// write-fault frames in a row by default) stop faulting, so n above 3 never releases them.
 enum class Kind : uint8_t { Heap, Map, Window };
 
 struct Origin {
@@ -585,8 +586,26 @@ private:
 	return n >= 2u ? n : 0u;
 }
 
+// With KYTY_DMA_PREFAULT_LEAN=1 the release is on by default (LeanReleaseFrames frames): the lean
+// heap rule backs every heap a COMPUTE stage names, and a compute SRT may name the start of a heap
+// that only the CPU uses (I/O request objects, locks). Such pages stay rule buffers that the
+// incremental sync re-protects every frame, so every CPU write there faults every frame (b13lean
+// playtest: 230 write faults and 2200 protection calls per frame against 100 and 555 without the
+// rule) and a thread that spins on a lock word there takes a claimed fault at the same address
+// after every re-protect, which the runtime's fault livelock guard (more than 20000 such faults,
+// each within 50 ms of the last) ends as a crash after about 8 minutes. Releasing the pages that
+// take guest writes in LeanReleaseFrames distinct frames ends both. An explicit value wins (`0`
+// turns the release off again); without LEAN the default stays off.
+constexpr uint32_t LeanReleaseFrames = 3;
+
+[[nodiscard]] constexpr uint32_t EffectiveReleaseFrames(const char* value, bool lean) {
+	if (value == nullptr || *value == '\0') return lean ? LeanReleaseFrames : 0u;
+	return ParseReleaseFrames(value);
+}
+
 [[nodiscard]] inline uint32_t ReleaseFrames() {
-	static const uint32_t n = ParseReleaseFrames(std::getenv("KYTY_DMA_PREFAULT_RELEASE"));
+	static const uint32_t n =
+	    EffectiveReleaseFrames(std::getenv("KYTY_DMA_PREFAULT_RELEASE"), LeanEnabled());
 	return n;
 }
 
