@@ -1904,6 +1904,7 @@ struct UeState {
 	Fsr3Frame                    block30;            // the last block seen, and its flip
 	uint64_t                     block30_flip = ~0ull;
 	std::unordered_set<uint64_t> seen30;             // shaders that carried a block themselves
+	std::unordered_map<uint64_t, int> ptr_hint;      // table word of the block pointer, per shader
 	uint64_t         flip  = ~0ull;
 	uint32_t index = 0;
 	ImageId  depth, depth_r32, motion, replaced;
@@ -1959,7 +1960,8 @@ ImageId UeOutput() {
 	return Ue().replaced;
 }
 
-int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureCache& cache) {
+int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureCache& cache,
+               const RenderContext* context) {
 	if (bindings.runtime == nullptr || !*bindings.runtime) {
 		return 0;
 	}
@@ -1989,6 +1991,21 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 		           0) {
 			found       = true;
 			block_where = 'u';
+		} else if (context != nullptr) {
+			// rygpu: the block in guest memory behind a 64-bit address of the table (Snowdrop)
+			const auto h    = bindings.runtime->program->shader_hash;
+			const auto hint = u.ptr_hint.find(h);
+			const auto read = [context](uint64_t address, size_t bytes) -> const uint32_t* {
+				return context->IsMapped(address, bytes) ? Guest::Ptr<const uint32_t>(address)
+				                                         : nullptr;
+			};
+			block_at = FindFsr30Pointer(res.flattened_srt.data(), res.flattened_srt.size(), read, f,
+			                            hint != u.ptr_hint.end() ? hint->second : -1);
+			if (block_at >= 0) {
+				found          = true;
+				block_where    = 'P';
+				u.ptr_hint[h]  = block_at;
+			}
 		}
 	}
 	if (u.fsr30) {

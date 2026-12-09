@@ -15,6 +15,7 @@ using Libs::Graphics::MetalFx::ReactiveValue;
 using Libs::Graphics::MetalFx::Fsr3ResetTracker;
 using Libs::Graphics::MetalFx::ContentFits;
 using Libs::Graphics::MetalFx::FindFsr30Block;
+using Libs::Graphics::MetalFx::FindFsr30Pointer;
 using Libs::Graphics::MetalFx::MotionBiasFromCancel;
 using Libs::Graphics::MetalFx::ParseFsr30Constants;
 using Libs::Graphics::MetalFx::ParseUeRoles;
@@ -301,6 +302,40 @@ int main() {
 		CHECK(FindFsr30Block(none, 64, g) == -1);
 		std::memcpy(table, b, 26 * 4); // two blocks: the first one wins
 		CHECK(FindFsr30Block(table, 64, g) == 0);
+	}
+	// rygpu: the block behind a 64-bit guest address in the table (Snowdrop: table words 0-1 and 2-3 are
+	// addresses 0x40_88c4_9400 / 0x40_88c4_9300); the reader maps only the block's 128 bytes
+	{
+		uint32_t blk[32];
+		MakeBlock30(blk);
+		uint32_t other[32] {};
+		const uint64_t a_blk = 0x4088c49300ull, a_other = 0x4088c49400ull;
+		int reads_unmapped = 0;
+		const auto read = [&](uint64_t addr, size_t bytes) -> const uint32_t* {
+			if (bytes != 128) return nullptr;
+			if (addr == a_blk) return blk;
+			if (addr == a_other) return other;
+			reads_unmapped++;
+			return nullptr; // not mapped: must never be dereferenced
+		};
+		const uint32_t table[8] = {0x88c49400u, 0x40u, 0x88c49300u, 0x40u, 0x2d3u, 0x2ddu, 0x5a0u, 0x32au};
+		Fsr3Frame g;
+		CHECK(FindFsr30Pointer(table, 8, read, g) == 2 && g.in_w == 1280u && g.jitter[0] == 0.25f);
+		CHECK(FindFsr30Pointer(table, 8, read, g, 2) == 2);       // the hint is tried first
+		CHECK(FindFsr30Pointer(table, 8, read, g, 6) == 2);       // a stale hint falls back to the scan
+		CHECK(FindFsr30Pointer(table, 2, read, g) == -1);         // only the address of another buffer
+		CHECK(FindFsr30Pointer(nullptr, 8, read, g) == -1);
+		const uint32_t unaligned[2] = {0x88c49302u, 0x40u};
+		CHECK(FindFsr30Pointer(unaligned, 2, read, g) == -1);      // not 4-byte aligned: not tried
+		const uint32_t high[2] = {0x88c49300u, 0x1000u};
+		CHECK(FindFsr30Pointer(high, 2, read, g) == -1);          // above 2^40: not tried
+		MakeBlock30(blk);
+		blk[0] = 5000; // the pointed-to bytes are no block: none
+		CHECK(FindFsr30Pointer(table, 8, read, g) == -1);
+		MakeBlock30(blk);
+		const uint32_t with_unmapped[4] = {0x10000000u, 0x41u, 0x88c49300u, 0x40u};
+		CHECK(FindFsr30Pointer(with_unmapped, 4, read, g) == 2);
+		CHECK(reads_unmapped == 1); // the unmapped candidate was asked about, never dereferenced
 	}
 	// rygpu: content inside a larger texture, one texture size for all inputs
 	CHECK(ContentFits(1440, 810, 1280, 720, 1440, 810));

@@ -42,6 +42,7 @@
 
 namespace Libs::Graphics {
 class CommandBuffer;
+class RenderContext;
 struct GraphicContext;
 }
 
@@ -169,8 +170,10 @@ void               FindLog(const char* kind, const PreparedBindings& bindings, T
 // caller commits the GPU write of UeOutput().
 [[nodiscard]] ImageId UeOutput();
 [[nodiscard]] bool    UeEnabled();
+// rygpu: `context` (optional) lets fsr30 read a FSR 3.0 block through a guest pointer of the shader
+// resource table, only where RenderContext::IsMapped says the bytes are mapped.
 [[nodiscard]] int     UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings,
-                                 TextureCache& cache);
+                                 TextureCache& cache, const RenderContext* context = nullptr);
 [[nodiscard]] bool    CsKnockoutEnabled();
 [[nodiscard]] bool    CsKnockout(uint64_t shader_hash);
 [[nodiscard]] bool    ComputeReplace(uint64_t shader_hash);

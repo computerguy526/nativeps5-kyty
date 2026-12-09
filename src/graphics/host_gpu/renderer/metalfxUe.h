@@ -243,6 +243,36 @@ struct UeRoles {
 	return -1;
 }
 
+// rygpu: Snowdrop's FSR passes keep the block in guest memory and put its 64-bit address in the shader
+// resource table (two words, low first). Tries every aligned word pair whose high word makes an
+// address below 2^40 and that `read(address, 128)` maps (nullptr = not mapped: never dereferenced);
+// returns the word offset of the pointer or -1. `hint` (>= 0) is tried first (the offset a shader
+// had last time).
+template <typename Read>
+[[nodiscard]] inline int FindFsr30Pointer(const uint32_t* words, size_t count, Read&& read,
+                                          Fsr3Frame& out, int hint = -1) {
+	if (words == nullptr || count < 2) {
+		return -1;
+	}
+	const auto try_at = [&](size_t i) {
+		const uint64_t lo = words[i], hi = words[i + 1];
+		if (hi == 0 || hi > 0xffu || (lo & 3u) != 0) {
+			return false;
+		}
+		const uint32_t* block = read((hi << 32u) | lo, size_t {128});
+		return block != nullptr && ParseFsr30Constants(block, 128, out);
+	};
+	if (hint >= 0 && static_cast<size_t>(hint) + 1 < count && try_at(static_cast<size_t>(hint))) {
+		return hint;
+	}
+	for (size_t i = 0; i + 1 < count; i++) {
+		if (static_cast<int>(i) != hint && try_at(i)) {
+			return static_cast<int>(i);
+		}
+	}
+	return -1;
+}
+
 // rygpu: an input image of a dynamic-resolution upscale holds its content in the top-left
 // content_w x content_h of a larger texture. MetalFX takes that (inputContentWidth/Height, the KK
 // driver makes the scaler for the texture size); the colour, depth and motion textures must have one
