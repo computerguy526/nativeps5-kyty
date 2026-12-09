@@ -487,7 +487,7 @@ void DumpDeviceLossDiagnostics(GraphicContext& graphics, uint64_t tick, bool que
 	}
 	// nps5 ryrtfault: with the flight recorder on (KYTY_FLIGHTREC), a synchronous dump
 	// "<tag>.<n>.devlost.flightrec" while the process still runs: the loss ends in EXIT -> _Exit, so the
-	// recorder's exit dump never runs and a GPU address fault left no record (Rayman RT runs 12-08).
+	// recorder's exit dump never runs and a GPU address fault left no record (PPSA34056 RT runs 12-08).
 	// KYTY_FLIGHTREC_DEVLOST=0 skips it. The recorder is off by default, so a default run is unchanged.
 	if (FlightRec::On()) {
 		const char* skip = std::getenv("KYTY_FLIGHTREC_DEVLOST");

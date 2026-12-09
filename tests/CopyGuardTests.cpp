@@ -1,6 +1,6 @@
 // KYTY_COPY_GUARD (renderer/copyGuardLogic.h, pure): bounds rules of transfer regions. Standalone:
 //   clang++ -std=c++20 -O2 -Isrc tests/CopyGuardTests.cpp -o /tmp/cgt && /tmp/cgt
-// CMake target: copy_guard_tests. SYNTHETIC values only (sizes shaped like the Metal validation reports of a Rayman RT
+// CMake target: copy_guard_tests. SYNTHETIC values only (sizes shaped like the Metal validation reports of a PPSA34056 RT
 // run, no game data).
 #include "graphics/host_gpu/renderer/copyGuardLogic.h"
 

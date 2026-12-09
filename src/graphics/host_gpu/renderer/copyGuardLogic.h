@@ -1,7 +1,7 @@
 #pragma once
 
 // nps5 ryrtfault2 KYTY_COPY_GUARD (renderer/copyGuard.h): the bounds rules of transfer commands, pure logic (no Vulkan
-// headers; tests/CopyGuardTests.cpp, synthetic values). Metal API validation in a Rayman RT run (rp2, 12-08) saw a
+// headers; tests/CopyGuardTests.cpp, synthetic values). Metal API validation in a PPSA34056 RT run (rp2, 12-08) saw a
 // texture-to-buffer copy of 1,762,560 bytes into a 131,072-byte buffer, the buffer-to-buffer copy that read them
 // back, a depth+stencil image copied with both aspects in one region, and blits 4 texels wide into 2-texel mips. On
 // Metal such a copy writes or reads outside its allocation: other allocations' memory, or a GPU address fault when
@@ -128,7 +128,7 @@ constexpr uint32_t AspectColor = 1u, AspectDepth = 2u, AspectStencil = 4u;
 // extent.depth slices of a 3D image (sourceSize.depth = extent.depth, bytesPerImage = slice bytes): a 3D region of depth
 // D writes D - 1 slices PAST the temporary buffer (other command buffers' upload data, or unmapped memory) and reads them
 // back. For 2D <-> 3D regions it passes sourceSize.depth = layers for a single 2D slice (KK TODO: "not handled"). Metal
-// API validation, Rayman RT run rp2 12-08: "totalBytesUsed(1762560) must be <= [destinationBuffer length](131072)".
+// API validation, PPSA34056 RT run rp2 12-08: "totalBytesUsed(1762560) must be <= [destinationBuffer length](131072)".
 // Fix (KYTY_COPY_SLICES=1, or KYTY_COPY_GUARD=2): such a region is recorded as one region per slice (depth 1, one
 // layer); KK sizes and copies each of those correctly.
 

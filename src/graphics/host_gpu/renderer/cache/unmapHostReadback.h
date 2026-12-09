@@ -10,7 +10,7 @@
 // InvalidateMemory flush (ReadMemory -> ReadMemoryDrain -> a host copy with KYTY_FAULT_HOST_READBACK) reads the bytes
 // with every writer complete. Only the WRITERS of those bytes have to be complete, not the backlog behind them: their
 // newest write tick is known per range (the facts KYTY_FAULT_HOST_READBACK / KYTY_SIDE_HOST_READBACK decide on,
-// sideHostReadback.h). Rayman (PPSA34056) walking: 230-355 such drains per 10 s, 1.3-1.5 ms each plus the GPU bubble.
+// sideHostReadback.h). PPSA34056 walking: 230-355 such drains per 10 s, 1.3-1.5 ms each plus the GPU bubble.
 //
 // Per cache buffer the range touches (a part), the class (worst first in the enum order below is the mildest):
 //   clean      no GPU-owned tracker page (only lagging marks on CPU-owned pages: the flush never runs for those)

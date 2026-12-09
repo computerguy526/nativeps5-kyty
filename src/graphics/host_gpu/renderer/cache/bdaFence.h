@@ -536,7 +536,7 @@ struct Fence {
 // nps5 ryhitch KYTY_BDA_FENCE_HISTORY=<n> (live, default 0): the certificate (F2) holds for ANY earlier
 // witness of the program, not only the newest one: equal host-checked sources (the bindings may have
 // moved) and every word that dispatch's decision read still holding its value give the same V#s as that
-// dispatch computed. While the camera moves, the job count of Rayman's per-frame BDA programs changes
+// dispatch computed. While the camera moves, the job count of PPSA34056's per-frame BDA programs changes
 // every few frames (a context change: synchronous settle); a count the program had a little earlier
 // certifies against the witness of that dispatch. History keeps the newest `capacity` VALID witnesses
 // other than the program's `last`, one per shape (context except binding bases, words, V#s): a repeat
@@ -698,7 +698,7 @@ inline int FormatDiagLine(char* out, size_t cap, const Counters& c, double secon
 // its bytes carry no writer tick, so no side readback may skip the recording, and clean reads, page lifts,
 // false-sharing writes and certificate publications wait for it). A synchronous settle drains that recording
 // at once; a lazy settle on a certified fence leaves it pending for the whole GPU backlog, so every command-
-// processor read of GPU-written bytes in the same recording drains the GPU (Rayman rnx1: ~1 full drain/f,
+// processor read of GPU-written bytes in the same recording drains the GPU (PPSA34056 rnx1: ~1 full drain/f,
 // 6 ms/f in draw commit). With the certificate the dispatch writes only inside its fence, and R1 already made
 // those pages GPU-owned with this recording's writer tick: it is not unbounded. RestoreForFence undoes the
 // mark the certified dispatch made, but only while that mark is the newest one (another address writer

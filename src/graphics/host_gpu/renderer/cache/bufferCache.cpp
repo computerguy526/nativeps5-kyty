@@ -10765,7 +10765,7 @@ static uint64_t LazyNowNsForFence() {
 }
 
 // nps5 ryhitch KYTY_BDA_SYNC_EXACT=0|1|verify|exit (live, default 0; bdaFence.h OwnFence): a SYNCHRONOUS
-// settle (no certificate: Rayman's job programs while the camera moves, the job count changes every few
+// settle (no certificate: PPSA34056's job programs while the camera moves, the job count changes every few
 // frames) takes GPU ownership of only the written pages' bytes inside the fence of its own witness log
 // (the V#s it logged), not the whole 16 KiB pages; with no own fence (ineligible, overflowed log, unbounded
 // V#) or a written page / logged store outside it (F7), the whole pages as before. The whole-page grab made

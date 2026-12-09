@@ -5626,7 +5626,7 @@ inline void Print(Window& w, const WriteRangeGather::Stats& stats, uint64_t now)
 // nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER is a live switch ("1" on, as before; it may change at any flip: each binding
 // decides on its own, and the whole binding is always sound). KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once;
 // default unset = every program, as before): only these programs are evaluated, the others keep the whole binding
-// without an evaluation (its cost was ~0.9 s per 10 s on Rayman for scatters that never gathered).
+// without an evaluation (its cost was ~0.9 s per 10 s on PPSA34056 for scatters that never gathered).
 static Live::Switch g_write_range_gather("KYTY_WRITE_RANGE_GATHER", [](const char* value) -> int64_t {
 	return WriteRangeGather::ParseEnabled(value) ? 1 : 0;
 });
@@ -5643,7 +5643,7 @@ static Live::Switch g_gather_gpu_reads("KYTY_WRITE_RANGE_GATHER_GPU_READS", Gath
 // binding at a dword-aligned guest address shows exactly AlignDown(size, 4) bytes to the shader (BindBuffer below: the
 // cache buffers start on caching pages, stream copies at the uniform offset alignment, the range is AlignDown(size +
 // adjustment, 4) with a dword-aligned adjustment), so its last whole dword is known instead of refused by the 3-byte
-// slack. Rayman CS 767501249fd1c77a: its source holds exactly count 36-byte records; the last record's index dword ends
+// slack. PPSA34056 CS 767501249fd1c77a: its source holds exactly count 36-byte records; the last record's index dword ends
 // at the binding end and failed every evaluation ("address", loads unknown: other 1).
 static Live::Switch g_gather_exact_tail("KYTY_WRITE_RANGE_GATHER_EXACT_TAIL", GatherGpuReads::ParseLive);
 

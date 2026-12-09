@@ -9,7 +9,7 @@
 // pending publication, no GPU-modified image. A scatter that binds a whole buffer writable marks every byte of it
 // GPU-dirty with its tick (the store index is a loaded value), and when its next dispatch's CPU-written source records
 // lie in bytes an earlier whole-binding mark left GPU-dirty, every Load is refused -> "address" -> the whole binding is
-// marked again (Rayman CS 767501249fd1c77a, the per-draw-constant buffer: the certunclean storm).
+// marked again (PPSA34056 CS 767501249fd1c77a, the per-draw-constant buffer: the certunclean storm).
 // What the dispatch reads is the cache buffer's content after its bindings' uploads, i.e. per 4 KiB tracker page:
 //   - a page the GPU does not own (CPU-dirty, clean, or only lagging marks): the backing (the read binding's upload
 //     copies CPU-dirty pages in; a clean page's buffer bytes equal the backing);

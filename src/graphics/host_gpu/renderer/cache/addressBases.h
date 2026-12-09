@@ -5,7 +5,7 @@
 // and only record the fault, so the pages after each base the shader reads from its flattened SRT
 // (ShaderInfo::address_bases: the SRT dword slots of the low and high half) get a buffer before
 // the dispatch. A table the game writes once into a fresh slot of a constant ring and reads in the
-// next dispatch is read before any fault could have cached it (Rayman PPSA34056: the colour
+// next dispatch is read before any fault could have cached it (PPSA34056: the colour
 // grading LUT builder reads its per-segment grading parameters through such a pointer at boot;
 // with zeros the 64^3 LUT it bakes is black outside one luma band: the grey wash with black
 // blotches of every non-first level).

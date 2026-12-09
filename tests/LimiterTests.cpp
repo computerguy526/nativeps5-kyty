@@ -258,7 +258,7 @@ int main() {
 		const auto st = Stats(us, 4);
 		CHECK(st.judder > 9.99 && st.judder < 10.01);
 	}
-	// nps5 lazyset P0: BDA write settles are their own SYNC reason (the Rayman-like in-game frame:
+	// nps5 lazyset P0: BDA write settles are their own SYNC reason (the PPSA34056-like in-game frame:
 	// 2.3 settles per frame, every one a full drain, used to land in "other")
 	{
 		CHECK(kWaitReasons == 7 && IsGpuWait(Bucket::WaitBda) && !IsGpuWait(Bucket::WaitLead));

@@ -333,7 +333,7 @@ struct InputZeroEntry {
 // nps5 ryfog3: an optional /<first>[-<last>] after the words (before @<gate>) limits the clear to
 // those array layers (volume images: depth slices; decimal, inclusive, clamped to the image; no
 // last = to the end). Entries act in list order, so a ranged entry after a whole-image one
-// overrides its slices (Rayman: froxel fog from a start slice on, near slices left clear).
+// overrides its slices (PPSA34056: froxel fog from a start slice on, near slices left clear).
 struct InputFillEntry {
 	uint64_t    hash        = 0;          // guest compute shader hash
 	uint32_t    slot        = 0;          // index of the program's image binding
@@ -446,7 +446,7 @@ struct InputFillSpan {
 // (default off, at most 16 entries, the KYTY_CS_INPUT_FILL syntax; ParseInputFill reads it): a
 // listed compute program is NOT dispatched; each listed WRITTEN image slot is cleared to the raw
 // words instead, as if the program had written that constant. For a producer whose output is
-// replaced by a constant anyway (Rayman under -noraytracing: the GI upsample kernel whose per-pixel
+// replaced by a constant anyway (PPSA34056 under -noraytracing: the GI upsample kernel whose per-pixel
 // GI image the four tile-lighting kernels read and KYTY_CS_INPUT_FILL overwrites). The other
 // outputs of the program keep their old contents, so list only programs whose unlisted outputs
 // nobody else reads (e.g. their own temporal history).
@@ -487,7 +487,7 @@ template <typename Written, typename GateOpen>
 // the SAME guest frame: the skipped producer's output already holds the constant. In a frame
 // without the producer (or after the image was re-created) the input fill clears as before.
 // Assumes nothing else writes that image between the producer and its readers in a frame (true
-// for the Rayman GI image: passtrace l6A + 40/40 rygpu1 captures, rycs-2026-12-07.md).
+// for the PPSA34056 GI image: passtrace l6A + 40/40 rygpu1 captures, rycs-2026-12-07.md).
 struct SkipFillMarks {
 	struct Mark {
 		uint64_t image = 0;

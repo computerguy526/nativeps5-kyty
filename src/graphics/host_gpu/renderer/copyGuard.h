@@ -8,7 +8,7 @@
 //   2 (fix): also, a region whose buffer range overruns is dropped, and an image region that leaves its mip
 //     level only by its extent (BC blocks rounded up past a small mip) is clamped to the level. Combined
 //     depth+stencil regions are reported only.
-// Why: a GPU copy past its allocation writes other allocations' memory or faults (Metal API validation, Rayman
+// Why: a GPU copy past its allocation writes other allocations' memory or faults (Metal API validation, PPSA34056
 // RT run rp2 12-08: 1,762,560 bytes copied into a 131,072-byte buffer). Rules: copyGuardLogic.h (pure, tested).
 
 #include "graphics/host_gpu/vulkanCommon.h"

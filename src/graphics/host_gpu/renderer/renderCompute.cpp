@@ -2872,7 +2872,7 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 // cleared to the raw clear words through the texture cache, as if a producer pass had written
 // that value. KYTY_CS_INPUT_FILL_GATE=<dir>: an entry with @<gate> acts only while <dir>/<gate>
 // exists (checked once per guest frame), so one run can show the picture with and without it.
-// For an input whose producer the title dropped (Rayman under -noraytracing: the per-pixel GI image
+// For an input whose producer the title dropped (PPSA34056 under -noraytracing: the per-pixel GI image
 // of the tile-lighting kernels is never traced). One "[rylight8] input-fill" line per entry at
 // first use, then every 4096th.
 static std::vector<MetaReadState::InputFillEntry>& CsInputFills() {

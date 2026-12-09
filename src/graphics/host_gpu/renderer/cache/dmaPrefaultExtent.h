@@ -7,7 +7,7 @@
 //
 // A DMA read of a 16 KiB page no cached buffer covers reads zero and only records the fault; the
 // buffer exists from the next submission on. KYTY_DMA_PREFAULT_KB covers the first KiB at every
-// pointer, enough for per-draw constants, not for a table the shader indexes deep into. Rayman
+// pointer, enough for per-draw constants, not for a table the shader indexes deep into. PPSA34056
 // (PPSA34056): a compute pass reads a 1 MiB table through its base pointer; the title maps the
 // table's 64 KiB pages long before gameplay but the GPU first reads some of them minutes later, one
 // page at a time: each first read gave zeros for one frame (the hero's triangles thrown across the

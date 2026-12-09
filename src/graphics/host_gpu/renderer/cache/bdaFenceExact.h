@@ -12,7 +12,7 @@
 // of every 16 KiB cache page its fence ranges touch, and a pending backing publication (R2) over
 // every 4 KiB page of them. Bytes of those pages outside the fence are then GPU-dirty until the
 // settle finishes, although the certificate bounds the dispatch's stores to the fence ranges (the
-// union of its store V#s' extents under the emitter's OOB rules). Rayman PPSA34056: shader code
+// union of its store V#s' extents under the emitter's OOB rules). PPSA34056: shader code
 // shares a cache page with the fence of a per-frame BDA program; every program preparation then
 // hashes that code through the guest view (the clean backing read is refused), faults and waits
 // for the dispatch (~1 CP read fault per frame, 6-10 ms each).

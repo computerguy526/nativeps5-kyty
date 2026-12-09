@@ -5,7 +5,7 @@
 //    a base at a mapping start, a base inside a merged mapping, runs of 64 KiB mappings, a gap, a
 //    non-GPU mapping, the cap, the address-space end;
 //  - the memo (generation change, other base, collisions);
-//  - a first-touch model of the Rayman table (a 1 MiB table of 64 KiB mappings, a page table that
+//  - a first-touch model of the PPSA34056 table (a 1 MiB table of 64 KiB mappings, a page table that
 //    reads zero for pages without a buffer, a compute pass reading entries deep in the table through
 //    its base pointer): with the extent prefault no read ever sees zero; with KYTY_DMA_PREFAULT_KB's
 //    64 KiB span alone (the sk2 run) and with three rule mutations the zero reads come back.
