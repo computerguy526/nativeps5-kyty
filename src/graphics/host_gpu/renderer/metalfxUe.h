@@ -273,6 +273,16 @@ template <typename Read>
 	return -1;
 }
 
+// rygpu: the colour role must be a float or normalized colour format MetalFX can filter. The same
+// guest memory can be cached under an integer view (mf1b: the input colour came as R32Uint in a boot
+// phase); such a frame keeps the game's own upscale. VkFormat values: B10G11R11_UFLOAT_PACK32 122,
+// R16G16B16A16_SFLOAT 97, R32G32B32A32_SFLOAT 109, R8G8B8A8_UNORM 37, B8G8R8A8_UNORM 44,
+// A2B10G10R10_UNORM_PACK32 64, A2R10G10B10_UNORM_PACK32 58.
+[[nodiscard]] constexpr bool UpscaleColourFormatOk(uint32_t vk_format) {
+	return vk_format == 122 || vk_format == 97 || vk_format == 109 || vk_format == 37 ||
+	       vk_format == 44 || vk_format == 64 || vk_format == 58;
+}
+
 // rygpu: an input image of a dynamic-resolution upscale holds its content in the top-left
 // content_w x content_h of a larger texture. MetalFX takes that (inputContentWidth/Height, the KK
 // driver makes the scaler for the texture size); the colour, depth and motion textures must have one

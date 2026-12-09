@@ -2263,6 +2263,14 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	if (u.fsr30 && (!color || !output)) {
 		return fail(Fallback::Bindings);
 	}
+	// rygpu: an integer view of the colour (seen in a boot phase) keeps the game's upscale
+	if (u.fsr30) {
+		const Image* ci = cache.TryGetImage(color);
+		if (ci == nullptr ||
+		    !UpscaleColourFormatOk(static_cast<uint32_t>(static_cast<VkFormat>(ci->backing.format)))) {
+			return fail(Fallback::Sizes);
+		}
+	}
 	if (!u.motion) {
 		return fail(Fallback::NoMotionVectors);
 	}

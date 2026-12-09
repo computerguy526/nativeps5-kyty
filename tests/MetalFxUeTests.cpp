@@ -16,6 +16,7 @@ using Libs::Graphics::MetalFx::Fsr3ResetTracker;
 using Libs::Graphics::MetalFx::ContentFits;
 using Libs::Graphics::MetalFx::FindFsr30Block;
 using Libs::Graphics::MetalFx::FindFsr30Pointer;
+using Libs::Graphics::MetalFx::UpscaleColourFormatOk;
 using Libs::Graphics::MetalFx::MotionBiasFromCancel;
 using Libs::Graphics::MetalFx::ParseFsr30Constants;
 using Libs::Graphics::MetalFx::ParseUeRoles;
@@ -337,6 +338,10 @@ int main() {
 		CHECK(FindFsr30Pointer(with_unmapped, 4, read, g) == 2);
 		CHECK(reads_unmapped == 1); // the unmapped candidate was asked about, never dereferenced
 	}
+	// rygpu: colour formats MetalFX may take (float / unorm colour), integer views refused
+	CHECK(UpscaleColourFormatOk(122) && UpscaleColourFormatOk(97) && UpscaleColourFormatOk(37));
+	CHECK(UpscaleColourFormatOk(58) && UpscaleColourFormatOk(64) && UpscaleColourFormatOk(44));
+	CHECK(!UpscaleColourFormatOk(98) /* R32_UINT */ && !UpscaleColourFormatOk(0) && !UpscaleColourFormatOk(95) /* R16G16B16A16_UINT */);
 	// rygpu: content inside a larger texture, one texture size for all inputs
 	CHECK(ContentFits(1440, 810, 1280, 720, 1440, 810));
 	CHECK(ContentFits(1440, 810, 1440, 810, 1440, 810));
