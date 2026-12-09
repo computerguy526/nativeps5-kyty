@@ -5901,13 +5901,13 @@ void BufferCache::ReleaseSpeculativePages() {
 
 // KYTY_DMA_PREFAULT_STATS (dmaPrefaultBases.h): one census line per 10 s (collector pass, GPU thread).
 static void PrintDmaPrefaultCensus() {
-	using namespace DmaPrefaultBases;
+	namespace Dpb = DmaPrefaultBases;
 	static uint64_t last_ns    = 0;
 	static uint64_t last_frame = 0;
 	const auto      now        = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                std::chrono::steady_clock::now().time_since_epoch())
                                                .count());
-	const auto      frame      = Frame().load(std::memory_order_relaxed);
+	const auto      frame      = Dpb::Frame().load(std::memory_order_relaxed);
 	if (last_ns == 0) {
 		last_ns    = now;
 		last_frame = frame;
@@ -5920,7 +5920,7 @@ static void PrintDmaPrefaultCensus() {
 	const auto   frames = std::max<uint64_t>(frame - last_frame, 1);
 	last_ns             = now;
 	last_frame          = frame;
-	auto&      s        = Spec();
+	auto&      s        = Dpb::Spec();
 	auto&      c        = s.counters;
 	const auto take     = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 	const auto stages = take(c.stages), heap_stages = take(c.heap_stages), candidates = take(c.candidates),
@@ -5940,7 +5940,7 @@ static void PrintDmaPrefaultCensus() {
 	             secs, frames, stages, heap_stages, candidates, known, not_heap, lookups, walks, walk_pages, map_pages,
 	             windows, window_skips, window_pages, static_cast<double>(heap_ns) / 1e6 / static_cast<double>(frames),
 	             static_cast<double>(window_ns) / 1e6 / static_cast<double>(frames), p.Pages(), p.Made(), p.Dropped(),
-	             p.Writes(), p.TwoFrames(), p.Released(), p.Kept(), LeanEnabled() ? 1 : 0, ReleaseFrames());
+	             p.Writes(), p.TwoFrames(), p.Released(), p.Kept(), Dpb::LeanEnabled() ? 1 : 0, Dpb::ReleaseFrames());
 	static constexpr const char* KindNames[] = {"heap", "map", "window"};
 	for (const auto i: p.Top(8)) {
 		const auto& o = p.Origins()[i];
