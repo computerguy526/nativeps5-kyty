@@ -888,8 +888,6 @@ target_include_directories(sharpen_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
 add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")
 target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
-# nps5 liveko: KYTY_KO_CTL skip-list / rt.txt parsing and list window (koCtlParse.h, header only), no GPU.
-# nps5: KYTY_DUMP_FRAMES_TRIGGER semantics (presentation/window/frameDumpTrigger.h, header only) on real files, no GPU.
 # nps5 ryvel: KYTY_DRAW_VERIFY_VSB_TRIGGER / _DEREF parsing, window selection and arming (vsbDeref.h, header only), no GPU.
 add_executable(vsb_deref_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VsbDerefTests.cpp")
 target_include_directories(vsb_deref_tests PRIVATE "${KYTY_SOURCE_DIR}")
