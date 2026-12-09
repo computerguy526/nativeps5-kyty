@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/cache/htilePrefixRebind.h"
 #include "graphics/host_gpu/renderer/cache/htileSliceClear.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
+#include "graphics/host_gpu/renderer/cache/overlapResolve.h"
 #include "graphics/host_gpu/renderer/cache/stencilRecordTarget.h"
 #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -5442,6 +5443,50 @@ ImageId TextureCache::GrowDepthTarget(const ImageInfo& requested, ImageId cached
 	return grown_id;
 }
 
+// KYTY_TEXCACHE_OVERLAP_RESOLVE (overlapResolve.h): an ImageInfo as the pure rules see it.
+static OverlapResolve::Desc OverlapResolveDesc(const ImageInfo& info) {
+	OverlapResolve::Desc d;
+	d.address         = info.data.address;
+	d.size            = info.data.size;
+	d.width           = info.extent.width;
+	d.height          = info.extent.height;
+	d.depth           = info.extent.depth;
+	d.pitch           = info.pitch;
+	d.levels          = info.resources.levels;
+	d.guest_levels    = info.GuestLevels();
+	d.layers          = info.resources.layers;
+	d.pixel_format    = static_cast<uint32_t>(info.pixel_format);
+	d.guest_format    = static_cast<uint32_t>(info.guest_format);
+	d.type            = static_cast<uint32_t>(info.type);
+	d.tile            = static_cast<uint32_t>(info.tile_mode);
+	d.bytes_per_block = info.bytes_per_block;
+	d.samples         = info.samples;
+	d.mip0_offset     = info.mip_layout[0].offset;
+	d.mip0_size       = info.mip_layout[0].size;
+	return d;
+}
+
+// One line with both descriptions and the cached image's state (stdout: run.out).
+static void LogOverlapResolve(const char* what, uint64_t n, uint32_t binding,
+                              const OverlapResolve::Desc& requested, const OverlapResolve::Desc& cached,
+                              OverlapResolve::Cause cause, const Image& image, ImageId cached_id,
+                              uint64_t frame_now, bool safe_to_delete) {
+	char r[320];
+	char c[320];
+	(void)OverlapResolve::FormatDesc(r, sizeof(r), requested);
+	(void)OverlapResolve::FormatDesc(c, sizeof(c), cached);
+	const auto& u = image.usage;
+	std::printf("TexOverlapResolve %s #%" PRIu64 " cause=%s binding=%u requested[%s] cached[%s id=%u.%u "
+	            "usage=%s%s%s%s%s gpu=%d buf=%d target=%d bound=%d depth_id=%d age_frames=%" PRIu64 " safe=%d]\n",
+	            what, n, OverlapResolve::CauseName(cause), binding, r, c, cached_id.index,
+	            cached_id.generation, u.texture ? "t" : "", u.storage ? "s" : "", u.render_target ? "r" : "",
+	            u.depth_target ? "d" : "", u.video_out ? "v" : "", image.IsGpuModified() ? 1 : 0,
+	            image.IsBufferModified() ? 1 : 0, image.binding.is_target ? 1 : 0, image.binding.is_bound ? 1 : 0,
+	            image.depth_id ? 1 : 0, frame_now - std::min(frame_now, image.frame_accessed_last),
+	            safe_to_delete ? 1 : 0);
+	std::fflush(stdout);
+}
+
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
                                                          ImageId merged_id) {
@@ -5561,12 +5606,54 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
+			// KYTY_TEXCACHE_OVERLAP_RESOLVE: census of the reverse order (unchanged behaviour).
+			if (OverlapResolve::Enabled()) [[unlikely]] {
+				const auto r = OverlapResolveDesc(requested);
+				const auto c = OverlapResolveDesc(cached.info);
+				if (OverlapResolve::ReverseDeclared(r, c)) {
+					static std::atomic<uint64_t> reverse {0};
+					const auto n = reverse.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (OverlapResolve::LogThis(n)) {
+						LogOverlapResolve("reverse (cached image taken, unchanged)", n,
+						                  static_cast<uint32_t>(binding), r, c,
+						                  OverlapResolve::CauseOf(r, c), cached, cached_id,
+						                  m_frame.load(std::memory_order_relaxed), safe_to_delete);
+					}
+				}
+			}
 			const auto result_id = merged_id ? merged_id : cached_id;
 			const auto result    = m_slot_images.try_get(result_id);
 			return {result != nullptr && ImageViewOps::FormatsCompatible(result->info.pixel_format,
 			                                                             requested.pixel_format)
 			            ? result_id
 			            : ImageId {}};
+		}
+		// KYTY_TEXCACHE_OVERLAP_RESOLVE (overlapResolve.h): same host description, larger guest range (a different
+		// declared level count under the mip clamp): separate guest layouts, as the tile-mode rule above. Off: the
+		// abort, with both descriptions printed first.
+		{
+			const auto r       = OverlapResolveDesc(requested);
+			const auto c       = OverlapResolveDesc(cached.info);
+			const auto verdict = OverlapResolve::Decide(OverlapResolve::Enabled(), r, c);
+			const auto frame   = m_frame.load(std::memory_order_relaxed);
+			if (verdict.action == OverlapResolve::Action::Separate) {
+				static std::atomic<uint64_t> resolved {0};
+				const auto n = resolved.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (OverlapResolve::LogThis(n)) {
+					LogOverlapResolve(safe_to_delete ? "separate (cached retired)"
+					                                 : "separate (cached kept, in use)",
+					                  n, static_cast<uint32_t>(binding), r, c, verdict.cause, cached,
+					                  cached_id, frame, safe_to_delete);
+				}
+				note_timed(); // a time-dependent decision (safe_to_delete)
+				if (safe_to_delete) {
+					FreeImage(cached_id, HangTrace::ImageFreeReason::OverlapLayout);
+				}
+				return {merged_id};
+			}
+			LogOverlapResolve("abort (KYTY_TEXCACHE_OVERLAP_RESOLVE off)", 1,
+			                  static_cast<uint32_t>(binding), r, c, verdict.cause, cached, cached_id,
+			                  frame, safe_to_delete);
 		}
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
