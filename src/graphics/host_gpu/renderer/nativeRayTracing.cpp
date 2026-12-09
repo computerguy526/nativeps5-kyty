@@ -1186,8 +1186,8 @@ void NativeRayTracing::Prepare(vk::CommandBuffer command, uint64_t user_pointer,
 	}
 	// KYTY_RT_HW_ONCE_PER_FRAME (live, default 1): the TLAS of a header the host already prepared
 	// in this frame (Miles' two RT kernels trace the same one) is used again.
-	if (RtHost::ReuseInFrame(g_once_per_frame.On(), m_context_valid, header_hint,
-	                         m_prepared_header, frame, m_prepared_frame)) {
+	if (RtHost::ReuseInFrame(g_once_per_frame.On(), m_context_valid, header_hint, m_prepared_header,
+	                         frame, m_prepared_frame)) {
 		m_stats.reused++;
 		return;
 	}
@@ -1779,8 +1779,8 @@ void PrefaultNativeRayTracing(BufferCache& buffers, const ShaderRecompiler::IR::
 		return;
 	}
 	// Astro's Playroom (the direct header sites): the header, its nodes and the 160-byte instance
-	// records (rtHostPlan.h PrefaultBytes). These offsets are only known for that layout; the Psr 2.0
-	// (vsharp) sites get only the header's page (Miles Morales traced natively without any
+	// records (rtHostPlan.h PrefaultBytes). These offsets are only known for that layout; the
+	// Psr 2.0 (vsharp) sites get only the header's page (Miles Morales traced natively without any
 	// prefault).
 	RtHost::PrefaultTlas(
 	    user, source.vsharp_offset, source.header_offset,
@@ -1803,11 +1803,11 @@ void PrepareNativeRayTracingDispatch(NativeRayTracing& rt, vk::CommandBuffer com
 	// The header address as the guest wrote it, when its memory holds no newer GPU writes (the
 	// table the shader reads it from is plain guest memory, which the walk on the GPU sees only
 	// where a buffer caches it); else the walk reads it (rtHostPlan.h HeaderHint).
-	const uint64_t header = RtHost::HeaderHint(
-	    user, source.vsharp_offset, source.header_offset, readable,
-	    [](uint64_t va, void* out, uint64_t size) {
-		    return LibKernel::Memory::TryReadGpuCleanBacking(va, out, size);
-	    });
+	const uint64_t header =
+	    RtHost::HeaderHint(user, source.vsharp_offset, source.header_offset, readable,
+	                       [](uint64_t va, void* out, uint64_t size) {
+		                       return LibKernel::Memory::TryReadGpuCleanBacking(va, out, size);
+	                       });
 	rt.Prepare(command, user, source, frame, header);
 }
 

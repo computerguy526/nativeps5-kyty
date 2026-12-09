@@ -34,8 +34,8 @@ constexpr bool UserPointer(std::span<const uint32_t> user_data, uint32_t user_sg
 	if (uint64_t {user_sgpr} + 1u >= user_data.size()) {
 		return false;
 	}
-	address = Address48(uint64_t {user_data[user_sgpr]} |
-	                    (uint64_t {user_data[user_sgpr + 1u]} << 32u));
+	address =
+	    Address48(uint64_t {user_data[user_sgpr]} | (uint64_t {user_data[user_sgpr + 1u]} << 32u));
 	return true;
 }
 
@@ -76,8 +76,7 @@ uint64_t HeaderHint(uint64_t user, uint32_t vsharp_offset, uint32_t header_offse
 		vsharp[0] = vsharp[1] = 0;
 	}
 	const uint64_t base = VsharpBase(vsharp[0], vsharp[1]);
-	if (base != 0 && readable(base + header_offset, 8) &&
-	    !read(base + header_offset, &header, 8)) {
+	if (base != 0 && readable(base + header_offset, 8) && !read(base + header_offset, &header, 8)) {
 		header = 0;
 	}
 	return header;
@@ -140,10 +139,10 @@ void PrefaultTlas(uint64_t user, uint32_t vsharp_offset, uint32_t header_offset,
 	if (!UsableHeader(header)) {
 		return;
 	}
-	uint64_t instance_base = 0;
-	uint32_t nodes         = 0;
-	const bool counts      = direct && read(header + HeaderInstanceBase, &instance_base, 8) &&
-	                    read(header + HeaderNodeCount, &nodes, 4);
+	uint64_t   instance_base = 0;
+	uint32_t   nodes         = 0;
+	const bool counts        = direct && read(header + HeaderInstanceBase, &instance_base, 8) &&
+	                           read(header + HeaderNodeCount, &nodes, 4);
 	resident(header, PrefaultBytes(direct, counts, instance_base, nodes));
 }
 
@@ -166,9 +165,9 @@ constexpr bool ReuseInFrame(bool once_per_frame, bool context_valid, uint64_t he
 }
 
 // The BLAS table entry (rt_tlas_walk.comp TableEntry, 16 bytes): the key and the slot are valid
-// while the state is EntryLive; the walk changes the state with 32-bit compare-and-swaps only (Metal
-// has no 64-bit buffer compare-and-swap). The host clears the table to zeros (EntryEmpty), writes
-// the slot + 1 at TableSlotOffset once it allocated the slot, and releases an entry with
+// while the state is EntryLive; the walk changes the state with 32-bit compare-and-swaps only
+// (Metal has no 64-bit buffer compare-and-swap). The host clears the table to zeros (EntryEmpty),
+// writes the slot + 1 at TableSlotOffset once it allocated the slot, and releases an entry with
 // TableTombstone (key 0, no slot, EntryTombstone).
 struct TableEntry {
 	uint64_t key   = 0;
@@ -176,13 +175,13 @@ struct TableEntry {
 	uint32_t state = 0;
 };
 static_assert(sizeof(TableEntry) == 16);
-constexpr uint32_t TableStride     = 16;
-constexpr uint32_t TableSlotOffset = 8;
-constexpr uint32_t TableStateDword = 3;
-constexpr uint32_t EntryEmpty      = 0;
-constexpr uint32_t EntryBusy       = 1;
-constexpr uint32_t EntryLive       = 2;
-constexpr uint32_t EntryTombstone  = 3;
+constexpr uint32_t                TableStride     = 16;
+constexpr uint32_t                TableSlotOffset = 8;
+constexpr uint32_t                TableStateDword = 3;
+constexpr uint32_t                EntryEmpty      = 0;
+constexpr uint32_t                EntryBusy       = 1;
+constexpr uint32_t                EntryLive       = 2;
+constexpr uint32_t                EntryTombstone  = 3;
 constexpr std::array<uint32_t, 4> TableTombstone {0u, 0u, 0u, EntryTombstone};
 
 } // namespace Libs::Graphics::RtHost
