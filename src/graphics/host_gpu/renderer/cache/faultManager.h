@@ -89,7 +89,7 @@ private:
 	// KYTY_BDA_WRITES only (created on first use).
 	vk::Pipeline                               m_bda_pages_pipeline = nullptr;
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_downloads;
-	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_tail_windows; // RecordBdaWrites(wide)
+	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_tail_windows;      // RecordBdaWrites(wide)
 	std::array<std::unique_ptr<Buffer>, BdaSlots> m_bda_witness_downloads; // KYTY_BDA_FENCE
 	// The store log past its downloaded prefix (created on first use, FetchBdaStoreLogTail).
 	std::unique_ptr<Buffer>                    m_bda_tail_download;

@@ -49,8 +49,8 @@ const Config& Get() {
 }
 
 // KYTY_WATCH_CS_IMAGE: the dynamic ranges ([begin, end), end 0 = empty), under g_dynamic_mutex.
-std::atomic<bool>                                         g_dynamic_on {false};
-std::mutex                                                g_dynamic_mutex;
+std::atomic<bool>                                       g_dynamic_on {false};
+std::mutex                                              g_dynamic_mutex;
 std::array<std::pair<uint64_t, uint64_t>, DynamicSlots> g_dynamic {};
 
 std::atomic<const char*> g_kind {"none"};
@@ -301,7 +301,7 @@ std::string DescribeWriters(uint64_t address) {
 
 std::string DumpWriterSummary(size_t max_pages) {
 	if (Writers().end == 0) return {};
-	std::scoped_lock lock(g_writers_mutex);
+	std::scoped_lock      lock(g_writers_mutex);
 	std::vector<uint64_t> pages;
 	for (const auto& [page, list]: g_writers)
 		pages.push_back(page);
@@ -310,10 +310,11 @@ std::string DumpWriterSummary(size_t max_pages) {
 	size_t      shown = 0;
 	for (const auto page: pages) {
 		if (shown++ >= max_pages) break;
-		const auto&                                            list = g_writers[page];
-		std::vector<std::pair<std::string, std::pair<uint32_t, uint64_t>>> groups; // key -> count, newest op
+		const auto& list = g_writers[page];
+		std::vector<std::pair<std::string, std::pair<uint32_t, uint64_t>>>
+		    groups; // key -> count, newest op
 		for (const auto& e: list) {
-			const auto key = fmt::format("{} 0x{:016x} {}", e.kind, e.hash, e.what);
+			const auto key   = fmt::format("{} 0x{:016x} {}", e.kind, e.hash, e.what);
 			bool       found = false;
 			for (auto& g: groups) {
 				if (g.first == key) {

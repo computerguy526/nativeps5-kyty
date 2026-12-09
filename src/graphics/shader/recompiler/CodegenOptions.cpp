@@ -241,8 +241,8 @@ CodegenOptions FromEnvironment() {
 	    EnvFlag("KYTY_NATIVE_WAVE64_BRANCH", options.native_wave64_branch);
 	options.sampler_reads_deferred =
 	    EnvFlag("KYTY_SAMPLER_READS_DEFER", options.sampler_reads_deferred);
-	options.sampler_phi = EnvFlag("KYTY_SAMPLER_PHI", options.sampler_phi);
-	options.ps_field_bits = EnvFlag("KYTY_PS_FIELD_BITS", options.ps_field_bits);
+	options.sampler_phi      = EnvFlag("KYTY_SAMPLER_PHI", options.sampler_phi);
+	options.ps_field_bits    = EnvFlag("KYTY_PS_FIELD_BITS", options.ps_field_bits);
 	options.call_trace_reach = EnvFlag("KYTY_CALL_TRACE_REACH", options.call_trace_reach);
 	if (const auto* cap = std::getenv("KYTY_CALL_LOOP_CAP"); cap != nullptr && cap[0] != '\0') {
 		options.call_loop_cap = static_cast<uint32_t>(std::strtoul(cap, nullptr, 0));
@@ -350,9 +350,9 @@ CodegenOptions FromEnvironment() {
 	options.bda_writes        = EnvFlag("KYTY_BDA_WRITES", options.bda_writes);
 	options.bda_store_log     = EnvFlag("KYTY_BDA_STORE_LOG", options.bda_store_log);
 	if (const auto* mode = std::getenv("KYTY_BDA_FENCE"); mode != nullptr && mode[0] != '\0') {
-		options.bda_fence = std::strcmp(mode, "verify") == 0 ? 1u
+		options.bda_fence = std::strcmp(mode, "verify") == 0                               ? 1u
 		                    : std::strcmp(mode, "0") == 0 || std::strcmp(mode, "off") == 0 ? 0u
-		                                                                                    : 2u;
+		                                                                                   : 2u;
 	}
 	if (const auto* budget = std::getenv("KYTY_RT_NODE_BUDGET");
 	    budget != nullptr && budget[0] != '\0') {

@@ -214,8 +214,9 @@ inline PagesT<10> g_fine_pages;
 	return enabled;
 }
 inline PagesT<10> g_indirect_args_pages;
-// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: // the 64-byte blocks of the records the log watches (registered by logged consumers), for the
-// producer probe and the buffer cache's upload/join/download notes. Lock-free reads.
+// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: // the 64-byte blocks of the records the log watches
+// (registered by logged consumers), for the producer probe and the buffer cache's
+// upload/join/download notes. Lock-free reads.
 class ProbeRanges {
 public:
 	static constexpr uint32_t Capacity = 32;
@@ -223,7 +224,7 @@ public:
 
 	// Registers the block of `address` (false: already known or full).
 	bool Add(uint64_t address) noexcept {
-		const auto block = address & ~(Block - 1u);
+		const auto       block = address & ~(Block - 1u);
 		std::scoped_lock lock(m_mutex);
 		const auto       count = m_count.load(std::memory_order_relaxed);
 		for (uint32_t i = 0; i < count; i++) {
@@ -254,9 +255,9 @@ public:
 	}
 
 private:
-	std::mutex                                 m_mutex;
+	std::mutex                                  m_mutex;
 	std::array<std::atomic<uint64_t>, Capacity> m_blocks {};
-	std::atomic<uint32_t>                      m_count {0};
+	std::atomic<uint32_t>                       m_count {0};
 };
 
 inline ProbeRanges g_probe_ranges;
@@ -271,7 +272,7 @@ public:
 	static constexpr uint64_t Block    = 64;
 
 	bool Register(uint64_t address) noexcept {
-		const auto block = address & ~(Block - 1u);
+		const auto       block = address & ~(Block - 1u);
 		std::scoped_lock lock(m_mutex);
 		const auto       count = m_count.load(std::memory_order_relaxed);
 		for (uint32_t i = 0; i < count; i++) {

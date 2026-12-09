@@ -6,14 +6,15 @@
 #include <atomic>
 #include <cstdint>
 
-// KYTY_LIMITER=0|1 (unset: on when KYTY_FLIGHTREC is on, so on in every local run and off for players):
-// what limited each frame. Per frame a verdict (GPU / CP / SYNC:<reason> / GUEST / CAP / HITCH / MIXED)
-// from the command-processor thread's wait buckets, written to the flight recorder (EvLimiter,
-// EvLimiter2); every KYTY_LIMITER_INTERVAL_MS (default 10000) a console line "Limiter 10s: ...";
-// KYTY_LIMITER_LOG=<file> adds a CSV row per frame, written by a low-priority thread from a lock-free
-// ring. Scopes cost two clock reads and only on the command-processor thread; every other thread, and
-// every thread while the limiter is off, pays one thread-local flag test. No lock on the CP path.
-// Design: smooth-design-2026-12-06 section 4. Logic and tests: renderer/limiterLogic.h.
+// KYTY_LIMITER=0|1 (unset: on when KYTY_FLIGHTREC is on, so on in every local run and off for
+// players): what limited each frame. Per frame a verdict (GPU / CP / SYNC:<reason> / GUEST / CAP /
+// HITCH / MIXED) from the command-processor thread's wait buckets, written to the flight recorder
+// (EvLimiter, EvLimiter2); every KYTY_LIMITER_INTERVAL_MS (default 10000) a console line "Limiter
+// 10s: ..."; KYTY_LIMITER_LOG=<file> adds a CSV row per frame, written by a low-priority thread
+// from a lock-free ring. Scopes cost two clock reads and only on the command-processor thread;
+// every other thread, and every thread while the limiter is off, pays one thread-local flag test.
+// No lock on the CP path. Design: smooth-design-2026-12-06 section 4. Logic and tests:
+// renderer/limiterLogic.h.
 namespace Common::Limiter {
 
 using Bucket = Libs::Graphics::LimiterLogic::Bucket;
@@ -37,7 +38,8 @@ void                               Exit() noexcept;
 // Command-processor thread: start accounting on this thread (when enabled).
 void AttachCpThread() noexcept;
 
-// An exclusive timed region of the command-processor thread; a nested scope's time leaves its parent.
+// An exclusive timed region of the command-processor thread; a nested scope's time leaves its
+// parent.
 class Scope {
 public:
 	explicit Scope(Bucket bucket) noexcept {
@@ -62,13 +64,15 @@ private:
 inline void NoteFullDrain() noexcept;
 // Command-processor thread: a guest frame boundary (next to CpGaps::NoteFrame).
 void NoteFrame() noexcept;
-// Any thread: the GPU was busy in [begin, end) (reference-clock 10 ns ticks; now = the reference clock now).
+// Any thread: the GPU was busy in [begin, end) (reference-clock 10 ns ticks; now = the reference
+// clock now).
 void NoteGpuBusyRef(uint64_t begin, uint64_t end, uint64_t now) noexcept;
 // Any thread: a flip waited `ns` for a frame limit / the vblank grid before it was presented.
 void NoteHold(uint64_t ns) noexcept;
 // Any thread: a frame was presented (interval since the previous one).
 void NotePresented() noexcept;
-// Command-processor thread: the first submission of a frame, enqueued by the guest at enqueue_ns (NowNs clock).
+// Command-processor thread: the first submission of a frame, enqueued by the guest at enqueue_ns
+// (NowNs clock).
 void NoteQueueAge(uint64_t enqueue_ns) noexcept;
 
 namespace Detail {

@@ -23,7 +23,8 @@ public:
 	KYTY_CLASS_NO_COPY(MasterSemaphore);
 
 	// nps5 ryS3: Wait calls on the calling thread that did not find the tick complete at once, and
-	// their wall time (ns), since the thread started (KYTY_DCC_ALIAS_EXACT's "waits in inspections").
+	// their wall time (ns), since the thread started (KYTY_DCC_ALIAS_EXACT's "waits in
+	// inspections").
 	[[nodiscard]] static uint64_t ThreadWaits() noexcept;
 	[[nodiscard]] static uint64_t ThreadWaitNs() noexcept;
 

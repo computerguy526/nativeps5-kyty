@@ -1,11 +1,11 @@
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "kernel/memory.h"
 
 #include <algorithm>

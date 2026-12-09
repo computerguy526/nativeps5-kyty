@@ -1,18 +1,17 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_COHERENCELOG_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_COHERENCELOG_H_
 
+#include "graphics/host_gpu/gpuTouchedPages.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
 #include <thread>
-
-#include "graphics/host_gpu/gpuTouchedPages.h"
-
-#include <cstdio>
 
 // Draw-prep S4: the coherence generation and its range log.
 //
@@ -109,24 +108,37 @@ public:
 		if (block == 0) {
 			return;
 		}
-		static constexpr const char* names[] = {
-		    "universe",       "dirty-add",       "dirty-subtract",  "publication-begin",
-		    "publication-end", "content-revisions", "image-register", "image-unregister",
-		    "image-gpu-modified", "image-gpu-clear", "tracker-gpu-mark", "tracker-gpu-unmark",
-		    "tracker-download", "tracker-readback-unmark", "map", "unmap", "occlusion-write",
-		    "lod-stats-write", "cp-write", "test"};
+		static constexpr const char* names[] = {"universe",
+		                                        "dirty-add",
+		                                        "dirty-subtract",
+		                                        "publication-begin",
+		                                        "publication-end",
+		                                        "content-revisions",
+		                                        "image-register",
+		                                        "image-unregister",
+		                                        "image-gpu-modified",
+		                                        "image-gpu-clear",
+		                                        "tracker-gpu-mark",
+		                                        "tracker-gpu-unmark",
+		                                        "tracker-download",
+		                                        "tracker-readback-unmark",
+		                                        "map",
+		                                        "unmap",
+		                                        "occlusion-write",
+		                                        "lod-stats-write",
+		                                        "cp-write",
+		                                        "test"};
 		static std::atomic<uint64_t> lines {0};
-		const auto n = lines.fetch_add(1, std::memory_order_relaxed);
+		const auto                   n = lines.fetch_add(1, std::memory_order_relaxed);
 		if (n < 400 || (n % 512u) == 0) {
 			const auto index = static_cast<size_t>(source);
-			std::fprintf(stderr,
-			             "[rycoh] #%llu gen %llu %s 0x%010llx+0x%llx over block 0x%010llx\n",
-			             static_cast<unsigned long long>(n),
-			             static_cast<unsigned long long>(generation),
-			             index < sizeof(names) / sizeof(names[0]) ? names[index] : "?",
-			             static_cast<unsigned long long>(range.begin),
-			             static_cast<unsigned long long>(range.end - range.begin),
-			             static_cast<unsigned long long>(block));
+			std::fprintf(
+			    stderr, "[rycoh] #%llu gen %llu %s 0x%010llx+0x%llx over block 0x%010llx\n",
+			    static_cast<unsigned long long>(n), static_cast<unsigned long long>(generation),
+			    index < sizeof(names) / sizeof(names[0]) ? names[index] : "?",
+			    static_cast<unsigned long long>(range.begin),
+			    static_cast<unsigned long long>(range.end - range.begin),
+			    static_cast<unsigned long long>(block));
 		}
 	}
 

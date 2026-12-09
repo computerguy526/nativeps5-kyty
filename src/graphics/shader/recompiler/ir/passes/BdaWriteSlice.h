@@ -36,24 +36,24 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // The result is diagnostic until the codegen consumes it; the pass reads the program only.
 enum class BdaSliceWhy : uint8_t {
 	Eligible = 0,
-	NotBdaWriter,     // no IndirectBuffer store or atomic
-	Handle,           // a BDA store whose handle is not a four-word GetBufferResource
-	FormattedStore,   // a formatted store through a computed V# (other bounds rule)
-	AddressStore,     // the program also stores through a raw address (no V# bound)
-	Image,            // an image read or query in the slice
-	Atomic,           // an atomic result in the slice
-	LdsAtomic,        // an LDS atomic / append / consume that a slice LDS read may observe
-	Scratch,          // scratch memory in the slice
-	Gds,              // GDS in the slice
-	WrittenBinding,   // a slice read of a bound buffer the program writes
-	Clock,            // a clock read in the slice
-	Undef,            // an undefined value in the slice
-	RayTracing,       // BVH / ray query state in the slice
-	CallState,        // call-split state in the slice
-	Cfg,              // block info does not match the blocks
-	WitnessShape,     // a slice load the witness codegen does not log (subword, formatted or
-	                  // computed-V# load, device-address load)
-	Other,            // another instruction with side effects or no known semantics
+	NotBdaWriter,   // no IndirectBuffer store or atomic
+	Handle,         // a BDA store whose handle is not a four-word GetBufferResource
+	FormattedStore, // a formatted store through a computed V# (other bounds rule)
+	AddressStore,   // the program also stores through a raw address (no V# bound)
+	Image,          // an image read or query in the slice
+	Atomic,         // an atomic result in the slice
+	LdsAtomic,      // an LDS atomic / append / consume that a slice LDS read may observe
+	Scratch,        // scratch memory in the slice
+	Gds,            // GDS in the slice
+	WrittenBinding, // a slice read of a bound buffer the program writes
+	Clock,          // a clock read in the slice
+	Undef,          // an undefined value in the slice
+	RayTracing,     // BVH / ray query state in the slice
+	CallState,      // call-split state in the slice
+	Cfg,            // block info does not match the blocks
+	WitnessShape,   // a slice load the witness codegen does not log (subword, formatted or
+	                // computed-V# load, device-address load)
+	Other,          // another instruction with side effects or no known semantics
 	Count,
 };
 
@@ -61,9 +61,9 @@ enum class BdaSliceWhy : uint8_t {
 
 // How the witness logs a slice load (codegen) and how the host re-reads it (certificate).
 enum class BdaWitnessKind : uint8_t {
-	Address = 0,  // guest memory at a computed address (ScalarAddress / Global / Flat loads)
+	Address  = 0, // guest memory at a computed address (ScalarAddress / Global / Flat loads)
 	Indirect = 1, // guest memory through a V# the shader computed (IndirectBuffer loads)
-	Bound = 2,    // a bound buffer: (dense binding, byte offset)
+	Bound    = 2, // a bound buffer: (dense binding, byte offset)
 };
 
 // The four words of a store V# as the program computes them, shared by every handle built from
@@ -140,7 +140,8 @@ struct BdaWriteSliceOptions {
                                                        const BdaWriteSliceOptions& options = {});
 
 // The words ShaderInfo::bda_fence keeps (ir/BdaFenceInfo.h) for an analysed program.
-[[nodiscard]] std::vector<uint32_t> EncodeBdaFence(const Program& program, const BdaWriteSliceResult& result);
+[[nodiscard]] std::vector<uint32_t> EncodeBdaFence(const Program&             program,
+                                                   const BdaWriteSliceResult& result);
 
 // What the SPIR-V emitter logs (KYTY_BDA_FENCE): witness load -> site id, V# log point -> sources,
 // and per source one handle whose arguments are the four words.
@@ -165,7 +166,7 @@ private:
 };
 
 // One line (and with `verbose` one line per witnessed load / control block) for the log.
-[[nodiscard]] std::string DescribeBdaWriteSlice(const Program& program,
+[[nodiscard]] std::string DescribeBdaWriteSlice(const Program&             program,
                                                 const BdaWriteSliceResult& result, bool verbose);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

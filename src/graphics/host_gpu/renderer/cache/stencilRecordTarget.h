@@ -42,7 +42,7 @@ inline std::atomic<int>& Override() {
 }
 
 [[nodiscard]] inline bool Enabled() {
-	static const bool on = ParseSwitch(std::getenv("KYTY_STENCIL_RECORD_TO_TARGET"));
+	static const bool on     = ParseSwitch(std::getenv("KYTY_STENCIL_RECORD_TO_TARGET"));
 	const int         forced = Override().load(std::memory_order_relaxed);
 	return forced < 0 ? on : forced != 0;
 }
@@ -117,8 +117,8 @@ enum class Plan : uint8_t {
 }
 
 struct CopyExtent {
-	uint32_t width  = 0;
-	uint32_t height = 0;
+	uint32_t                         width  = 0;
+	uint32_t                         height = 0;
 	[[nodiscard]] constexpr bool     Empty() const { return width == 0 || height == 0; }
 	[[nodiscard]] constexpr uint64_t Bytes() const { return uint64_t {width} * height; }
 };

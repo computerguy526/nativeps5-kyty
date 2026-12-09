@@ -36,8 +36,8 @@ struct State {
 	uint32_t         frame_index = 0;
 	L::RunningMedian median;
 	L::Summary       summary;
-	uint64_t         report_start = 0;
-	uint64_t         interval_ns  = 10'000'000'000ull;
+	uint64_t         report_start  = 0;
+	uint64_t         interval_ns   = 10'000'000'000ull;
 	bool             warned_no_gpu = false;
 	uint64_t         frames_total  = 0;
 };
@@ -50,14 +50,15 @@ std::atomic<uint64_t> g_queue_age_ns {0};
 std::atomic<uint64_t> g_last_present {0};
 std::atomic<uint32_t> g_full_drains {0};
 
-// Present intervals: SPSC ring, the present thread produces, the CP thread drains at each frame boundary.
+// Present intervals: SPSC ring, the present thread produces, the CP thread drains at each frame
+// boundary.
 constexpr size_t      kPresentRing = 256;
 std::atomic<uint64_t> g_present_ring[kPresentRing];
 std::atomic<uint64_t> g_present_head {0};
 std::atomic<uint64_t> g_present_tail {0};
 
-// CSV: SPSC ring, the CP thread produces, a low-priority thread writes. The mutex only serialises the
-// writer thread with the exit flush.
+// CSV: SPSC ring, the CP thread produces, a low-priority thread writes. The mutex only serialises
+// the writer thread with the exit flush.
 struct Csv {
 	FILE*                 file = nullptr;
 	CsvRow                rows[kCsvRing] {};
@@ -71,8 +72,8 @@ Csv* g_csv = nullptr;
 void CsvDrain(Csv* csv) {
 	std::lock_guard lock(csv->write_mutex);
 	char            line[768];
-	auto            tail       = csv->tail.load(std::memory_order_relaxed);
-	const auto      head       = csv->head.load(std::memory_order_acquire);
+	auto            tail = csv->tail.load(std::memory_order_relaxed);
+	const auto      head = csv->head.load(std::memory_order_acquire);
 	for (; tail != head; tail++) {
 		const auto& row = csv->rows[tail % kCsvRing];
 		L::FormatCsv(row.frame, row.verdict, line, sizeof(line));
@@ -118,8 +119,8 @@ void CsvPush(const L::Frame& f, const L::Verdict& v) noexcept {
 }
 
 void Finalize(State& s, L::PendingFrame& p) noexcept {
-	auto& f       = p.frame;
-	f.gpu_busy_ns = g_gpu.Busy(p.start, p.end);
+	auto& f            = p.frame;
+	f.gpu_busy_ns      = g_gpu.Busy(p.start, p.end);
 	const auto verdict = L::Classify(f, s.median.Median(), s.median.Size());
 	s.median.Add(f.window_ns);
 	const auto p1 = L::Pack1(f, verdict);
@@ -160,8 +161,9 @@ void NoteFullDrainSlow() noexcept {
 } // namespace Detail
 
 uint64_t NowNs() noexcept {
-	return static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
 }
 
 void AttachCpThread() noexcept {
@@ -173,7 +175,8 @@ void AttachCpThread() noexcept {
 		const auto v   = std::strtoull(ms, nullptr, 10);
 		s->interval_ns = std::clamp<uint64_t>(v, 250, 600000) * 1'000'000ull;
 	}
-	if (const char* path = std::getenv("KYTY_LIMITER_LOG"); path != nullptr && path[0] != '\0' && g_csv == nullptr) {
+	if (const char* path = std::getenv("KYTY_LIMITER_LOG");
+	    path != nullptr && path[0] != '\0' && g_csv == nullptr) {
 		if (FILE* f = std::fopen(path, "w")) {
 			auto* csv = new Csv();
 			csv->file = f;
@@ -185,7 +188,8 @@ void AttachCpThread() noexcept {
 	}
 	g_state_ptr  = s;
 	Detail::t_cp = true;
-	std::printf("Limiter: on (interval %llu ms%s)\n", static_cast<unsigned long long>(s->interval_ns / 1'000'000ull),
+	std::printf("Limiter: on (interval %llu ms%s)\n",
+	            static_cast<unsigned long long>(s->interval_ns / 1'000'000ull),
 	            g_csv != nullptr ? ", csv" : "");
 	std::fflush(stdout);
 }
@@ -239,7 +243,8 @@ void NoteFrame() noexcept {
 		s.summary.gpu_source = g_gpu.NewestEnd() != 0;
 		if (!s.summary.gpu_source && !s.warned_no_gpu) {
 			s.warned_no_gpu = true;
-			std::printf("Limiter: no GPU-busy source (KYTY_EOP_TIMESTAMPS=cbtime is off): gpu n/a, the GPU verdict is disabled\n");
+			std::printf("Limiter: no GPU-busy source (KYTY_EOP_TIMESTAMPS=cbtime is off): gpu n/a, "
+			            "the GPU verdict is disabled\n");
 		}
 		if (g_csv != nullptr) {
 			s.summary.csv_dropped = g_csv->dropped.load(std::memory_order_relaxed);
@@ -259,7 +264,8 @@ void NoteGpuBusyRef(uint64_t begin, uint64_t end, uint64_t now) noexcept {
 	}
 	const auto steady = static_cast<int64_t>(NowNs());
 	const auto conv   = [&](uint64_t t) {
-		return static_cast<uint64_t>(t <= now ? steady - static_cast<int64_t>(now - t) * 10 : steady + static_cast<int64_t>(t - now) * 10);
+		return static_cast<uint64_t>(t <= now ? steady - static_cast<int64_t>(now - t) * 10
+		                                      : steady + static_cast<int64_t>(t - now) * 10);
 	};
 	g_gpu.Push(conv(begin), conv(end));
 }

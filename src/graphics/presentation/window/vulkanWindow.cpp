@@ -2851,7 +2851,8 @@ void WindowContext::CreateVulkan() {
 	CommandRecorder::InstallVerifyHooks();
 	// KYTY_CMD_GUARD command-buffer state hooks wrap both.
 	CommandRecorder::InstallGuardHooks(graphic_ctx.device);
-	// KYTY_COPY_GUARD (copyGuard.h): buffer / image registry and transfer-region checks at the dispatcher.
+	// KYTY_COPY_GUARD (copyGuard.h): buffer / image registry and transfer-region checks at the
+	// dispatcher.
 	CopyGuard::InstallHooks();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);

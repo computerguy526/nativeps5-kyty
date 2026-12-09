@@ -3222,8 +3222,8 @@ bool HostedRegister(uint64_t base, uint64_t size, uint32_t flags, const void* al
 	if (!Hosted::g_active || g_virtual_ranges == nullptr || size == 0 || UINT64_MAX - base < size) {
 		return false;
 	}
-	// KYTY_UNMAP_JOIN: the outer part of a cut registered again with its new alias (same range, same
-	// flags): only the alias changes, the renderer and the tracker keep it mapped as it is.
+	// KYTY_UNMAP_JOIN: the outer part of a cut registered again with its new alias (same range,
+	// same flags): only the alias changes, the renderer and the tracker keep it mapped as it is.
 	if (Graphics::UnmapDrain::JoinEnabled() &&
 	    Common::HostedRanges::SwapAlias<Hosted::ExclusiveGuard>(
 	        Hosted::g_ranges, Hosted::g_map_generation, base, size, flags,
@@ -3398,8 +3398,8 @@ bool GuestReadCopyNoFault(void* dst, uint64_t vaddr, uint64_t size) noexcept {
 		GuestReadCopy(dst, vaddr, size);
 		return true;
 	}
-	// Under the guard: no alias is freed (the host frees it after unregister_memory, which takes the
-	// exclusive guard) while it is read.
+	// Under the guard: no alias is freed (the host frees it after unregister_memory, which takes
+	// the exclusive guard) while it is read.
 	const Hosted::SharedGuard lock;
 	return Common::GuestReadNoFault::CopyUnlocked(
 	    Hosted::g_ranges, vaddr, size, static_cast<uint8_t*>(dst),

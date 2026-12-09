@@ -643,8 +643,8 @@ private:
 		return Value(&selected);
 	}
 
-	// resolve_phi (KYTY_SAMPLER_PHI, GetHandle's retry for an ordinary sampler only): a dword that is
-	// still a Phi the host cannot evaluate goes through ResolveSamplerPhi.
+	// resolve_phi (KYTY_SAMPLER_PHI, GetHandle's retry for an ordinary sampler only): a dword that
+	// is still a Phi the host cannot evaluate goes through ResolveSamplerPhi.
 	void MakeSource(const Inst& handle, uint32_t width, bool sampler, bool sample_adjust,
 	                DescriptorSource& descriptor, uint32_t pc, bool resolve_phi = false) {
 		if (handle.NumArgs() != width) {
@@ -673,9 +673,9 @@ private:
 	// host cannot evaluate has wherever `use` runs, else the dword unchanged. The Phi's incoming
 	// edges that cannot reach `use` (SamplerPhiEdgeExcluded) are dropped, nested Phis are expanded
 	// the same way (towards their own incoming block and its edge into the outer Phi), and every
-	// remaining value must be EquivalentValue and a value the host evaluates. A value that can reach
-	// the sample and differs (another S#, a guest zero) is never chosen: the dword stays a Phi and
-	// the program stays unresolved, as without the switch.
+	// remaining value must be EquivalentValue and a value the host evaluates. A value that can
+	// reach the sample and differs (another S#, a guest zero) is never chosen: the dword stays a
+	// Phi and the program stays unresolved, as without the switch.
 	Value ResolveSamplerPhi(Value value, const Block* use) {
 		value           = value.Resolve();
 		const auto* phi = value.TryInstruction();
@@ -687,7 +687,7 @@ private:
 		std::vector<std::pair<const Inst*, const Block*>> visited;
 		uint32_t                                          budget   = SamplerPhiBudget;
 		uint32_t                                          excluded = 0;
-		const bool collected =
+		const bool                                        collected =
 		    CollectSamplerPhiLeaves(*phi, use, nullptr, leaves, visited, budget, excluded);
 		bool same = collected && !leaves.empty();
 		for (size_t i = 1; same && i < leaves.size(); i++) {
@@ -700,10 +700,11 @@ private:
 				described += ' ';
 				described += DescribeValue(leaf, 0);
 			}
-			Log::WriteToConsoleAndLog(fmt::format(
-			    "KYTY_SAMPLER_PHI: shader 0x{:016x} {} collected={} excluded_edges={} leaves=[{} ]\n",
-			    m_program.shader_hash, same ? "resolved" : "refused", collected ? 1 : 0, excluded,
-			    described));
+			Log::WriteToConsoleAndLog(fmt::format("KYTY_SAMPLER_PHI: shader 0x{:016x} {} "
+			                                      "collected={} excluded_edges={} leaves=[{} ]\n",
+			                                      m_program.shader_hash,
+			                                      same ? "resolved" : "refused", collected ? 1 : 0,
+			                                      excluded, described));
 		}
 		return same ? leaves.front().Resolve() : value;
 	}
@@ -763,7 +764,7 @@ private:
 		const Inst* atom    = nullptr;
 		bool        negated = false;
 
-		static EdgeValue Of(uint32_t v) { return {Kind::Known, v, nullptr, false}; }
+		static EdgeValue   Of(uint32_t v) { return {Kind::Known, v, nullptr, false}; }
 		[[nodiscard]] bool IsKnown() const { return kind == Kind::Known; }
 		[[nodiscard]] bool IsAtom() const { return kind == Kind::Atom || kind == Kind::AnyLaneOf; }
 		[[nodiscard]] bool SameAtom(const EdgeValue& other) const {
@@ -775,8 +776,8 @@ private:
 		const Block* merge = nullptr; // its Phis take their value on the edge from `from`
 		const Block* from  = nullptr;
 		// Atoms (of instructions in blocks merge does not dominate) a dominating branch decided.
-		std::vector<std::pair<EdgeValue, bool>>        facts;
-		std::unordered_map<const Inst*, EdgeValue>     memo;
+		std::vector<std::pair<EdgeValue, bool>>    facts;
+		std::unordered_map<const Inst*, EdgeValue> memo;
 	};
 
 	// No path enters `merge` from `from`, reaches `target` without entering merge again and then
@@ -837,8 +838,8 @@ private:
 		EdgeContext plain; // no Phi binding: these conditions ran before merge was entered
 		uint32_t    steps = 0;
 		for (uint32_t node = from_at->second;
-		     node < dominators.size() && dominators[node] != UINT32_MAX && dominators[node] != node &&
-		     steps < 64u;
+		     node < dominators.size() && dominators[node] != UINT32_MAX &&
+		     dominators[node] != node && steps < 64u;
 		     node = dominators[node], steps++) {
 			const auto* block = m_program.blocks[node];
 			if (block->ImmPredecessors().size() != 1u) continue;
@@ -999,13 +1000,16 @@ private:
 			case ValueOpcode::BitwiseOr32: {
 				const auto a = arg(0);
 				const auto b = arg(1);
-				if ((a.IsKnown() && a.value == UINT32_MAX) || (b.IsKnown() && b.value == UINT32_MAX))
+				if ((a.IsKnown() && a.value == UINT32_MAX) ||
+				    (b.IsKnown() && b.value == UINT32_MAX))
 					result = EdgeValue::Of(UINT32_MAX);
 				else if (a.IsKnown() && b.IsKnown())
 					result = EdgeValue::Of(a.value | b.value);
 				break;
 			}
-			case ValueOpcode::BitwiseXor32: result = fold([](uint32_t a, uint32_t b) { return a ^ b; }); break;
+			case ValueOpcode::BitwiseXor32:
+				result = fold([](uint32_t a, uint32_t b) { return a ^ b; });
+				break;
 			case ValueOpcode::BitwiseNot32: {
 				const auto a = arg(0);
 				if (a.IsKnown()) result = EdgeValue::Of(~a.value);
@@ -1022,8 +1026,12 @@ private:
 					result = EdgeValue::Of(left ? a.value << b.value : a.value >> b.value);
 				break;
 			}
-			case ValueOpcode::IAdd32: result = fold([](uint32_t a, uint32_t b) { return a + b; }); break;
-			case ValueOpcode::ISub32: result = fold([](uint32_t a, uint32_t b) { return a - b; }); break;
+			case ValueOpcode::IAdd32:
+				result = fold([](uint32_t a, uint32_t b) { return a + b; });
+				break;
+			case ValueOpcode::ISub32:
+				result = fold([](uint32_t a, uint32_t b) { return a - b; });
+				break;
 			case ValueOpcode::IEqual32:
 				result = fold([](uint32_t a, uint32_t b) { return a == b ? 1u : 0u; });
 				break;
@@ -1119,8 +1127,10 @@ private:
 		}
 		const auto intersect = [&](uint32_t a, uint32_t b) {
 			while (a != b) {
-				while (rank[a] > rank[b]) a = m_dominators[a];
-				while (rank[b] > rank[a]) b = m_dominators[b];
+				while (rank[a] > rank[b])
+					a = m_dominators[a];
+				while (rank[b] > rank[a])
+					b = m_dominators[b];
 			}
 			return a;
 		};
@@ -5656,7 +5666,7 @@ private:
 	std::vector<std::pair<const Inst*, Value>> m_descriptor_selections;
 	bool                                       m_shader_writes = false;
 	bool                                       m_logged_runtime_image    = false;
-	bool                                       m_logged_sampler_phi      = false;
+	bool                                               m_logged_sampler_phi      = false;
 	// KYTY_SAMPLER_PHI: BlockDominators' immediate dominators.
 	mutable bool                               m_dominators_built = false;
 	mutable std::vector<uint32_t>              m_dominators;

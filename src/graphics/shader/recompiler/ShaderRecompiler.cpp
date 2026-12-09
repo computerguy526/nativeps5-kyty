@@ -1772,12 +1772,14 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	return result;
 }
 
-// KYTY_BDA_FENCE / KYTY_BDA_FENCE_DIAG: the V# fence slice of a BDA-writing program, once per shader
-// on the log (rysettle design E, F0; ir/passes/BdaWriteSlice.h).
+// KYTY_BDA_FENCE / KYTY_BDA_FENCE_DIAG: the V# fence slice of a BDA-writing program, once per
+// shader on the log (rysettle design E, F0; ir/passes/BdaWriteSlice.h).
 static uint32_t BdaFenceDiag() {
 	static const uint32_t level = [] {
 		const char* value = std::getenv("KYTY_BDA_FENCE_DIAG");
-		return value != nullptr && value[0] != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+		return value != nullptr && value[0] != '\0'
+		           ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10))
+		           : 0u;
 	}();
 	return level;
 }
@@ -1901,8 +1903,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 							if (GetCodegenOptions().ps_field_bits) {
 								// KYTY_PS_FIELD_BITS: the slot's components, not the source
 								// export's (a two-dword source carries up to eight fields).
-								ir.export_info.back().en = IR::ParameterFieldExportMask(
-								    ShaderParameterFieldSlot::Unpack(
+								ir.export_info.back().en =
+								    IR::ParameterFieldExportMask(ShaderParameterFieldSlot::Unpack(
 								        destination, vertex.param_alias_source[destination]));
 								ir.export_info.back().compr = false;
 							}
@@ -1947,9 +1949,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			fence_plan        = IR::MakeBdaFenceEmitPlan(slice);
 		}
 	}
-	const IR::BdaFenceEmitScope fence_scope(fence_plan.sites.empty() && fence_plan.sources_after.empty()
-	                                            ? nullptr
-	                                            : &fence_plan);
+	const IR::BdaFenceEmitScope fence_scope(
+	    fence_plan.sites.empty() && fence_plan.sources_after.empty() ? nullptr : &fence_plan);
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);

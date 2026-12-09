@@ -34,8 +34,8 @@
 #include "graphics/host_gpu/renderer/drawPrep/window.h"
 #include "graphics/host_gpu/renderer/drawPrep/workerGate.h"
 #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
-#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/movieLean.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/syncEpoch.h"
@@ -1250,7 +1250,8 @@ static bool CertUncleanDiagEnabled() {
 	return enabled;
 }
 
-// The first certified read the exact predicates refuse now and why (CertUncleanDiag::Reason bits; 0: none).
+// The first certified read the exact predicates refuse now and why (CertUncleanDiag::Reason bits;
+// 0: none).
 static uint32_t FirstUncleanRead(const PreparedDraw& prepared, uint64_t& begin, uint64_t& size) {
 	uint32_t reasons = 0;
 	(void)prepared.reads.AllClean([&](uint64_t address, uint64_t bytes) {
@@ -1269,9 +1270,9 @@ static uint32_t FirstUncleanRead(const PreparedDraw& prepared, uint64_t& begin, 
 static void NoteCertUnclean(const PreparedDraw& prepared) {
 	static CertUncleanDiag::Tally tally;
 	static uint64_t               window_start = 0;
-	uint64_t begin   = 0;
-	uint64_t size    = 0;
-	const uint32_t reasons = FirstUncleanRead(prepared, begin, size);
+	uint64_t                      begin        = 0;
+	uint64_t                      size         = 0;
+	const uint32_t                reasons      = FirstUncleanRead(prepared, begin, size);
 	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                           std::chrono::steady_clock::now().time_since_epoch())
 	                                           .count());
@@ -1287,20 +1288,22 @@ static void NoteCertUnclean(const PreparedDraw& prepared) {
 		return;
 	}
 	const auto top = tally.Top(8);
-	std::printf("CertUncleanDiag 10s: %" PRIu64 " certunclean, %zu blocks; dirty %" PRIu64 " pub %" PRIu64
-	            " image %" PRIu64 " mixed %" PRIu64 " clean-now %" PRIu64 "\n",
-	            tally.Failures(), tally.Blocks(), tally.ByReason(CertUncleanDiag::Dirty),
-	            tally.ByReason(CertUncleanDiag::Publication), tally.ByReason(CertUncleanDiag::Image),
-	            tally.Failures() - tally.ByReason(0) - tally.ByReason(CertUncleanDiag::Dirty) -
-	                tally.ByReason(CertUncleanDiag::Publication) - tally.ByReason(CertUncleanDiag::Image),
-	            tally.ByReason(0));
+	std::printf(
+	    "CertUncleanDiag 10s: %" PRIu64 " certunclean, %zu blocks; dirty %" PRIu64 " pub %" PRIu64
+	    " image %" PRIu64 " mixed %" PRIu64 " clean-now %" PRIu64 "\n",
+	    tally.Failures(), tally.Blocks(), tally.ByReason(CertUncleanDiag::Dirty),
+	    tally.ByReason(CertUncleanDiag::Publication), tally.ByReason(CertUncleanDiag::Image),
+	    tally.Failures() - tally.ByReason(0) - tally.ByReason(CertUncleanDiag::Dirty) -
+	        tally.ByReason(CertUncleanDiag::Publication) - tally.ByReason(CertUncleanDiag::Image),
+	    tally.ByReason(0));
 	for (const auto& e: top) {
 		const auto age_s = static_cast<double>(now - e.first_seen) / 1e9;
-		std::printf("CertUncleanDiag top: block 0x%" PRIx64 "0000 %s n=%" PRIu64 " age %.0f s range 0x%" PRIx64
-		            "+0x%" PRIx64 " | %s\n",
-		            e.block, CertUncleanDiag::ReasonName(e.reasons), e.count, age_s, e.begin, e.size,
-		            e.reasons != 0 ? LibKernel::Memory::DescribeGpuBackingForRead(e.begin, e.size).c_str()
-		                           : "-");
+		std::printf(
+		    "CertUncleanDiag top: block 0x%" PRIx64 "0000 %s n=%" PRIu64
+		    " age %.0f s range 0x%" PRIx64 "+0x%" PRIx64 " | %s\n",
+		    e.block, CertUncleanDiag::ReasonName(e.reasons), e.count, age_s, e.begin, e.size,
+		    e.reasons != 0 ? LibKernel::Memory::DescribeGpuBackingForRead(e.begin, e.size).c_str()
+		                   : "-");
 	}
 	std::fflush(stdout);
 	tally.ResetWindow();
@@ -1315,8 +1318,8 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 			NoteCertUnclean(prepared);
 		}
 		if (reason == Failure::CertUnclean && CertSettle::Enabled()) [[unlikely]] {
-			// KYTY_CERT_SETTLE (certSettle.h): the next sweep looks at the refused page. A full set skips the walk.
-			// (It replaces the movie-lean note below; GPU-thread state.)
+			// KYTY_CERT_SETTLE (certSettle.h): the next sweep looks at the refused page. A full set
+			// skips the walk. (It replaces the movie-lean note below; GPU-thread state.)
 			if (GuestGpu::IsGpuThread()) {
 				auto& state = CertSettle::ProcessState();
 				state.window.fallbacks++;
@@ -1336,7 +1339,8 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
 				}
 			}
 		} else if (reason == Failure::CertUnclean && MovieLean::SettleArmed()) [[unlikely]] {
-			// KYTY_MOVIE_LEAN settle (movieLean.h): the next sweep publishes the refused buffer bytes.
+			// KYTY_MOVIE_LEAN settle (movieLean.h): the next sweep publishes the refused buffer
+			// bytes.
 			uint64_t   begin   = 0;
 			uint64_t   size    = 0;
 			const auto reasons = FirstUncleanRead(prepared, begin, size);

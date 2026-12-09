@@ -104,20 +104,23 @@ enum Ev : uint16_t {
 	EvCounters, // 1 Hz deltas: a0 draws+dispatches, a1 uploads | skips << 32, a2 faults | snapreads
 	            // << 32, a3 cp writes | compiles << 32
 	EvStall,    // monitor: a0 kind (1 present gap, 2 main-thread gap, 3 frame > 2 s), a1 gap ms
-	EvBacktrace, // monitor: flags = group index | kind << 5 (1 present gap, 2 main-thread gap);
-	             // a0..a3 = 4 frame addresses of the main thread (pc, lr, ..; 0 ends)
-	EvZcImport,  // zero-copy hook: a0 guest addr, a1 size, a2 range id, a3 flags
-	EvZcUnmap,   // zero-copy hook: a0 guest addr, a1 size, a2 range id, a3 reason
-	EvZcSkip,    // zero-copy hook: readback skipped / upload skipped: a0 guest addr, a1 size, a2
-	             // reason, a3 range id
-	EvZcEvent,   // zero-copy hook, free form: a0 tag, a1..a3 args
-	EvNote,      // free form: a0 tag, a1..a3 args
+	EvBacktrace,    // monitor: flags = group index | kind << 5 (1 present gap, 2 main-thread gap);
+	                // a0..a3 = 4 frame addresses of the main thread (pc, lr, ..; 0 ends)
+	EvZcImport,     // zero-copy hook: a0 guest addr, a1 size, a2 range id, a3 flags
+	EvZcUnmap,      // zero-copy hook: a0 guest addr, a1 size, a2 range id, a3 reason
+	EvZcSkip,       // zero-copy hook: readback skipped / upload skipped: a0 guest addr, a1 size, a2
+	                // reason, a3 range id
+	EvZcEvent,      // zero-copy hook, free form: a0 tag, a1..a3 args
+	EvNote,         // free form: a0 tag, a1..a3 args
 	EvBusyReserved, // 46: the early-submit branch's EvBusy (decode.py "busy"); keep this slot
 	// KYTY_LIMITER (common/limiter.h, renderer/limiterLogic.h packing): one pair per CP frame.
-	EvLimiter,  // a0 frame | hitch bucket << 40 | top reason << 48 | verdict << 56, a1 window us | work us << 32,
-	            // a2 gpu-wait us | idle+starved+blocked us << 32, a3 gpu busy us | present hold us << 32
-	EvLimiter2, // a0 top-wait us | full drains << 32 | unmaps << 48, a1 compile us | lock us << 32,
-	            // a2 queue age us | guest cpu us << 32, a3 present interval us | draws << 32
+	// EvLimiter: a0 frame | hitch bucket << 40 | top reason << 48 | verdict << 56, a1 window us |
+	// work us << 32, a2 gpu-wait us | idle+starved+blocked us << 32, a3 gpu busy us | present hold
+	// us << 32
+	EvLimiter,
+	// EvLimiter2: a0 top-wait us | full drains << 32 | unmaps << 48, a1 compile us | lock us << 32,
+	// a2 queue age us | guest cpu us << 32, a3 present interval us | draws << 32
+	EvLimiter2,
 	EvCount
 };
 

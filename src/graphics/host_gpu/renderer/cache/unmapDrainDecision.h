@@ -5,10 +5,10 @@
 // A guest unmap of GPU-mapped memory (RenderContext::UnmapMemory) drains the whole GPU: the
 // current recording is submitted, every tick waited for, then the priority operations. A game that
 // hands its per-frame transient memory back in 64 KiB pages unmaps about 180 times per frame: 55 ms
-// of drains per frame. KYTY_UNMAP_DRAIN_SKIP=1 skips the drain when nothing in the range is owned by
-// GPU work or written by a pending completion (GPU-dirty buffer bytes, GPU-modified images, pending
-// backing publications, deferred label writes). Two readers of the range's guest bytes that the
-// full drain also finished are not looked at by =1:
+// of drains per frame. KYTY_UNMAP_DRAIN_SKIP=1 skips the drain when nothing in the range is owned
+// by GPU work or written by a pending completion (GPU-dirty buffer bytes, GPU-modified images,
+// pending backing publications, deferred label writes). Two readers of the range's guest bytes that
+// the full drain also finished are not looked at by =1:
 //  - deferred stream copies (KYTY_STREAM_COPY_DEFER): the recorder thread copies small CPU-dirty
 //    read bindings later, in stream order; an unmapped source reads as zeros, a re-mapped one as
 //    another page's bytes (a draw then reads zeros or another frame's constants);
@@ -29,8 +29,8 @@
 // host copies that raced an unmap and read zeros (recorder, staging, upload).
 // =2 and =verify also turn on KYTY_UNMAP_GPU_FIRST (the renderer unmaps a hosted range before it is
 // unregistered), KYTY_UNMAP_SAFE_READS (buffer uploads never fault on a page the guest just
-// unmapped) and KYTY_UNMAP_JOIN (one renderer unmap per contiguous span, alias swap for a cut's outer
-// part); each can be set to 0 or 1 on its own.
+// unmapped) and KYTY_UNMAP_JOIN (one renderer unmap per contiguous span, alias swap for a cut's
+// outer part); each can be set to 0 or 1 on its own.
 //
 // The decisions are here (pure, CPU-tested: tests/UnmapDrainPreciseTests.cpp); RenderContext
 // supplies the facts and performs the steps. Unset or =1: RenderContext's previous code path.
@@ -113,10 +113,11 @@ enum class Mode : uint8_t {
 }
 
 // KYTY_UNMAP_JOIN (kernel/hostedRanges.h JoinContiguous, SwapAlias): an unregister of adjacent
-// registered ranges unmaps them in the renderer as one span per contiguous run (one drain / decision
-// instead of one per 64 KiB range), and the host's re-registration of a cut's outer part (same
-// range, same flags, no alias) only takes the new alias instead of unmapping and mapping it in the
-// renderer. Same values as KYTY_UNMAP_GPU_FIRST: unset follows the mode (on with =2 and =verify).
+// registered ranges unmaps them in the renderer as one span per contiguous run (one drain /
+// decision instead of one per 64 KiB range), and the host's re-registration of a cut's outer part
+// (same range, same flags, no alias) only takes the new alias instead of unmapping and mapping it
+// in the renderer. Same values as KYTY_UNMAP_GPU_FIRST: unset follows the mode (on with =2 and
+// =verify).
 [[nodiscard]] constexpr bool Join(const char* value, Mode mode) {
 	return GpuFirst(value, mode);
 }
@@ -133,7 +134,7 @@ enum class Mode : uint8_t {
 // =2 / =verify lines.
 enum class Unreadable : uint8_t { Recorder, Staging, Upload, Count };
 inline std::atomic<uint64_t> g_unreadable[static_cast<int>(Unreadable::Count)] {};
-inline void NoteUnreadable(Unreadable which) noexcept {
+inline void                  NoteUnreadable(Unreadable which) noexcept {
 	g_unreadable[static_cast<int>(which)].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -389,27 +390,28 @@ inline void Add(Counts& into, const Counts& c) {
 }
 
 // "UnmapDrain <label> (=<mode>): N unmaps, S skippable, R recorder-overlap, T staging-overlap,
-// D drained (dirty / image / publication / label / unchecked / other); ms ...; unreadable recorder ..
-// staging .. upload .." and with =verify "; verify: needed recorder .. staging .., missed ..,
+// D drained (dirty / image / publication / label / unchecked / other); ms ...; unreadable recorder
+// .. staging .. upload .." and with =verify "; verify: needed recorder .. staging .., missed ..,
 // raced .., saved .. ms". Returns the length snprintf reports.
 inline int FormatLine(char* out, size_t capacity, const char* label, Mode mode, const Counts& c) {
 	const auto reason = [&c](Reason r) { return c.by_reason[static_cast<int>(r)]; };
 	const auto other  = reason(Reason::Invalid) + reason(Reason::NotGpuThread);
 	const auto ms     = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
-	int        n      = std::snprintf(
-        out, capacity,
-        "UnmapDrain %s (=%s): %" PRIu64 " unmaps, %" PRIu64 " skippable, %" PRIu64
-        " recorder-overlap, %" PRIu64 " staging-overlap, %" PRIu64 " drained (dirty %" PRIu64
-        " / image %" PRIu64 " / publication %" PRIu64 " / label %" PRIu64 " / unchecked %" PRIu64
-        " / other %" PRIu64 "); ms: drain %.2f, recorder %.2f, staging %.2f; unreadable recorder %" PRIu64
-        " staging %" PRIu64 " upload %" PRIu64,
-        label, ModeName(mode), c.unmaps, c.skippable, c.recorder, c.staging, c.drained,
-        reason(Reason::GpuDirty), reason(Reason::ImageGpuModified),
-        reason(Reason::PendingPublication), reason(Reason::DeferredLabel),
-        reason(Reason::UncheckedReader), other, ms(c.drain_ns), ms(c.recorder_ns),
-        ms(c.staging_ns), c.unreadable[static_cast<int>(Unreadable::Recorder)],
-        c.unreadable[static_cast<int>(Unreadable::Staging)],
-        c.unreadable[static_cast<int>(Unreadable::Upload)]);
+	int        n =
+	    std::snprintf(out, capacity,
+	                  "UnmapDrain %s (=%s): %" PRIu64 " unmaps, %" PRIu64 " skippable, %" PRIu64
+	                  " recorder-overlap, %" PRIu64 " staging-overlap, %" PRIu64
+	                  " drained (dirty %" PRIu64 " / image %" PRIu64 " / publication %" PRIu64
+	                  " / label %" PRIu64 " / unchecked %" PRIu64 " / other %" PRIu64
+	                  "); ms: drain %.2f, recorder %.2f, staging %.2f; unreadable recorder %" PRIu64
+	                  " staging %" PRIu64 " upload %" PRIu64,
+	                  label, ModeName(mode), c.unmaps, c.skippable, c.recorder, c.staging,
+	                  c.drained, reason(Reason::GpuDirty), reason(Reason::ImageGpuModified),
+	                  reason(Reason::PendingPublication), reason(Reason::DeferredLabel),
+	                  reason(Reason::UncheckedReader), other, ms(c.drain_ns), ms(c.recorder_ns),
+	                  ms(c.staging_ns), c.unreadable[static_cast<int>(Unreadable::Recorder)],
+	                  c.unreadable[static_cast<int>(Unreadable::Staging)],
+	                  c.unreadable[static_cast<int>(Unreadable::Upload)]);
 	if (mode == Mode::Verify && n >= 0 && static_cast<size_t>(n) < capacity) {
 		n += std::snprintf(out + n, capacity - static_cast<size_t>(n),
 		                   "; verify: needed recorder %" PRIu64 " staging %" PRIu64
@@ -464,7 +466,7 @@ public:
 	VerifyWatch(const VerifyWatch&)            = delete;
 	VerifyWatch& operator=(const VerifyWatch&) = delete;
 
-	void Decided() { g_watch.phase.store(2, std::memory_order_seq_cst); }
+	void     Decided() { g_watch.phase.store(2, std::memory_order_seq_cst); }
 	Observed Finish() {
 		if (!m_finished) {
 			m_finished = true;

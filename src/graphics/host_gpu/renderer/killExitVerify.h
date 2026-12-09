@@ -92,10 +92,10 @@ enum class TexelKind : uint8_t {
 // The kind for a Vulkan format number (VkFormat); `bytes` = the texel size the caller knows.
 [[nodiscard]] constexpr TexelKind KindOfVkFormat(uint32_t vk_format) {
 	switch (vk_format) {
-		case 76:  // R16_SFLOAT
-		case 83:  // R16G16_SFLOAT
-		case 90:  // R16G16B16_SFLOAT
-		case 97:  // R16G16B16A16_SFLOAT
+		case 76: // R16_SFLOAT
+		case 83: // R16G16_SFLOAT
+		case 90: // R16G16B16_SFLOAT
+		case 97: // R16G16B16A16_SFLOAT
 			return TexelKind::Half;
 		case 100: // R32_SFLOAT
 		case 103: // R32G32_SFLOAT
@@ -150,7 +150,8 @@ enum class TexelKind : uint8_t {
 				const uint32_t fx[3] = {x & 0x7ffu, (x >> 11u) & 0x7ffu, (x >> 22u) & 0x3ffu};
 				const uint32_t fy[3] = {y & 0x7ffu, (y >> 11u) & 0x7ffu, (y >> 22u) & 0x3ffu};
 				for (int c = 0; c < 3; c++) {
-					worst = std::max<uint64_t>(worst, fx[c] > fy[c] ? fx[c] - fy[c] : fy[c] - fx[c]);
+					worst =
+					    std::max<uint64_t>(worst, fx[c] > fy[c] ? fx[c] - fy[c] : fy[c] - fx[c]);
 				}
 			}
 			return worst;
@@ -164,8 +165,8 @@ enum class TexelKind : uint8_t {
 }
 
 struct Mismatch {
-	uint32_t                x = 0;
-	uint32_t                y = 0;
+	uint32_t                x        = 0;
+	uint32_t                y        = 0;
 	uint64_t                distance = 0;
 	std::array<uint32_t, 4> frame {}; // the first 16 bytes of the frame form's texel
 	std::array<uint32_t, 4> other {}; // ... of the other form's
@@ -177,7 +178,7 @@ struct Stats {
 	uint64_t              differing        = 0; // A != B bitwise
 	uint64_t              beyond_tolerance = 0; // differing by more than the tolerance
 	uint64_t              max_distance     = 0;
-	std::vector<Mismatch> first;                // the first `keep` texels beyond the tolerance
+	std::vector<Mismatch> first; // the first `keep` texels beyond the tolerance
 
 	[[nodiscard]] bool Pass() const { return beyond_tolerance == 0; }
 };
@@ -185,9 +186,8 @@ struct Stats {
 // s = the target before the draw, a = after the frame form's draw, b = after the other form's;
 // `pitch` bytes per row in all three, `bytes` per texel.
 [[nodiscard]] inline Stats Compare(const uint8_t* s, const uint8_t* a, const uint8_t* b,
-                                   uint32_t width, uint32_t height, uint64_t pitch,
-                                   uint32_t bytes, TexelKind kind, uint64_t tolerance,
-                                   uint32_t keep) {
+                                   uint32_t width, uint32_t height, uint64_t pitch, uint32_t bytes,
+                                   TexelKind kind, uint64_t tolerance, uint32_t keep) {
 	Stats st;
 	if (bytes == 0 || width == 0 || height == 0) return st;
 	for (uint32_t y = 0; y < height; y++) {
@@ -249,15 +249,15 @@ struct Stats {
 // Why a candidate draw was not verified (census).
 enum class Skip : uint8_t {
 	Budget,
-	NotPlain,      // mesh, indirect, GPU instance count, spliced segment, split or offloaded emit
-	Clear,         // the rendering instance begins with a clear
-	DepthWrite,    // depth or stencil writes (the alternate draw would change them)
-	Occlusion,     // an occlusion query counts the draw
-	SideEffects,   // the program writes memory
-	Target,        // MSAA, layered, trimmed, block-compressed or depth colour target
-	NoAlt,         // the alternate preparation gave no other program
-	Bindings,      // the alternate program's bindings differ
-	AltPipeline,   // the alternate pipeline is not built yet, or its layout differs
+	NotPlain,    // mesh, indirect, GPU instance count, spliced segment, split or offloaded emit
+	Clear,       // the rendering instance begins with a clear
+	DepthWrite,  // depth or stencil writes (the alternate draw would change them)
+	Occlusion,   // an occlusion query counts the draw
+	SideEffects, // the program writes memory
+	Target,      // MSAA, layered, trimmed, block-compressed or depth colour target
+	NoAlt,       // the alternate preparation gave no other program
+	Bindings,    // the alternate program's bindings differ
+	AltPipeline, // the alternate pipeline is not built yet, or its layout differs
 	Count
 };
 [[nodiscard]] constexpr const char* SkipName(Skip s) {

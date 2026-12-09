@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <cstdio>
 
-// nps5 lazyset P0 (cpdesign-2026-12-07 section 5): where the command processor's GPU waits come from.
-// With KYTY_CP_GAP_STATS=1 every blocking MasterSemaphore::Wait on the GPU thread (and the
+// nps5 lazyset P0 (cpdesign-2026-12-07 section 5): where the command processor's GPU waits come
+// from. With KYTY_CP_GAP_STATS=1 every blocking MasterSemaphore::Wait on the GPU thread (and the
 // KYTY_CP_LEAD_MAX_MS bound's own wait) is booked once under a site: the innermost ScopedWaitSite
 // of the calling thread, else the caller's Profiler::ScopedGpuWaitReason (drain, unmap, bda, ...),
 // else "other" (still unnamed). One console line per CpGaps interval:
@@ -19,10 +19,10 @@ namespace Libs::Graphics::GpuWaitSites {
 enum class Site : uint8_t {
 	None, // no explicit site: the wait reason names it
 	// explicit call sites (ScopedWaitSite)
-	BdaSettle,       // BufferCache::SettleBdaWrites: the synchronous settle after a BDA-writing dispatch
-	BdaPending,      // BufferCache::ProcessPendingBdaSettles(true): an async/lazy settle finished early
-	BdaTail,         // FaultManager::FetchBdaStoreLogTail: the store-log entries past the prefix
-	BdaMerge,        // KYTY_BDA_CPU_MERGE: the page download
+	BdaSettle,  // BufferCache::SettleBdaWrites: the synchronous settle after a BDA-writing dispatch
+	BdaPending, // BufferCache::ProcessPendingBdaSettles(true): an async/lazy settle finished early
+	BdaTail,    // FaultManager::FetchBdaStoreLogTail: the store-log entries past the prefix
+	BdaMerge,   // KYTY_BDA_CPU_MERGE: the page download
 	PublicationWait, // BufferCache::WaitBackingPublications (direct reads of published bytes)
 	CpRead,          // RenderContext::SynchronizeGpuBackingForRead's publication wait
 	WriteBacks,      // RenderContext::WaitWriteBacks (image write-backs)
@@ -31,9 +31,9 @@ enum class Site : uint8_t {
 	InplaceHeap,     // KYTY_INPLACE heap slot reuse
 	BufferLive,      // KYTY_BDA_LIVE_PAGES (bufferCacheLive.cpp)
 	RtReadback,      // native ray tracing readback
-	FlushAndWait,    // CommandProcessor::BufferFlushAndWait / BufferWait, TextureCache flush-and-wait
-	FrameDump,       // swapchain frame dump (diagnostic)
-	Lead,            // KYTY_CP_LEAD_MAX_MS bound (its own semaphore wait)
+	FlushAndWait, // CommandProcessor::BufferFlushAndWait / BufferWait, TextureCache flush-and-wait
+	FrameDump,    // swapchain frame dump (diagnostic)
+	Lead,         // KYTY_CP_LEAD_MAX_MS bound (its own semaphore wait)
 	// reason-derived names (no explicit site; Profiler::FrameWait of the caller)
 	ReasonDrain,
 	ReasonOcclusion,
@@ -50,12 +50,12 @@ enum class Site : uint8_t {
 constexpr size_t SiteCount = static_cast<size_t>(Site::Count);
 
 [[nodiscard]] constexpr const char* SiteName(Site site) noexcept {
-	constexpr const char* names[] = {"none",       "bda.settle",  "bda.pending", "bda.tail",     "bda.merge",
-	                                 "pubwait",    "cpread",      "writebacks",  "gc.download",  "faultarea",
-	                                 "inplace",    "bdalive",     "rt",          "flushwait",    "framedump",
-	                                 "lead",       "drain",       "occlusion",   "streamwrap",   "lodstats",
-	                                 "unmap",      "predication", "gds",         "sidecopy",     "bda",
-	                                 "other"};
+	constexpr const char* names[] = {
+	    "none",       "bda.settle", "bda.pending", "bda.tail",    "bda.merge", "pubwait",
+	    "cpread",     "writebacks", "gc.download", "faultarea",   "inplace",   "bdalive",
+	    "rt",         "flushwait",  "framedump",   "lead",        "drain",     "occlusion",
+	    "streamwrap", "lodstats",   "unmap",       "predication", "gds",       "sidecopy",
+	    "bda",        "other"};
 	static_assert(sizeof(names) / sizeof(names[0]) == SiteCount, "one name per site");
 	const auto i = static_cast<size_t>(site);
 	return i < SiteCount ? names[i] : "?";
@@ -127,12 +127,13 @@ struct Ledger {
 // "GpuWaitSites <s>s: <site> <n>/f <ms>/f full <n>/f ..." sorted by time (largest first), rows with
 // no wait omitted; "GpuWaitSites <s>s: none" when nothing waited. Returns the snprintf result of
 // the last write (the line is truncated to `cap`).
-inline int FormatLine(const Ledger& ledger, double seconds, double frames, char* out, size_t cap) noexcept {
+inline int FormatLine(const Ledger& ledger, double seconds, double frames, char* out,
+                      size_t cap) noexcept {
 	if (cap == 0) {
 		return 0;
 	}
-	const double f = frames > 0.0 ? frames : 1.0;
-	int          n = std::snprintf(out, cap, "GpuWaitSites %.0fs:", seconds);
+	const double                  f = frames > 0.0 ? frames : 1.0;
+	int                           n = std::snprintf(out, cap, "GpuWaitSites %.0fs:", seconds);
 	std::array<size_t, SiteCount> order {};
 	size_t                        count = 0;
 	for (size_t i = 0; i < SiteCount; i++) {
@@ -153,9 +154,10 @@ inline int FormatLine(const Ledger& ledger, double seconds, double frames, char*
 	}
 	for (size_t k = 0; k < count && n >= 0 && static_cast<size_t>(n) < cap; k++) {
 		const auto i = order[k];
-		n += std::snprintf(out + n, cap - static_cast<size_t>(n), " %s %.2f/f %.3f ms/f full %.2f/f",
-		                   SiteName(static_cast<Site>(i)), static_cast<double>(ledger.calls[i]) / f,
-		                   static_cast<double>(ledger.ns[i]) * 1e-6 / f, static_cast<double>(ledger.full[i]) / f);
+		n += std::snprintf(
+		    out + n, cap - static_cast<size_t>(n), " %s %.2f/f %.3f ms/f full %.2f/f",
+		    SiteName(static_cast<Site>(i)), static_cast<double>(ledger.calls[i]) / f,
+		    static_cast<double>(ledger.ns[i]) * 1e-6 / f, static_cast<double>(ledger.full[i]) / f);
 	}
 	return n;
 }

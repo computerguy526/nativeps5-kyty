@@ -150,13 +150,11 @@ struct PrefillList {
 			const auto item  = Trim(rest.substr(0, comma));
 			if (!item.empty()) {
 				const auto first  = item.find(':');
-				const auto second = first == std::string_view::npos
-				                        ? std::string_view::npos
-				                        : item.find(':', first + 1u);
-				const auto third = second == std::string_view::npos
-				                       ? std::string_view::npos
-				                       : item.find(':', second + 1u);
-				const bool sized = third != std::string_view::npos;
+				const auto second = first == std::string_view::npos ? std::string_view::npos
+				                                                    : item.find(':', first + 1u);
+				const auto third  = second == std::string_view::npos ? std::string_view::npos
+				                                                     : item.find(':', second + 1u);
+				const bool sized  = third != std::string_view::npos;
 				uint64_t   hash = 0, word = 0, size = 0;
 				uint32_t   index = 0;
 				const bool ok =
@@ -166,7 +164,7 @@ struct PrefillList {
 				    ParseHex(Trim(item.substr(0, first)), 16, hash) && hash != 0 &&
 				    ParseIndex(Trim(item.substr(first + 1u, second - first - 1u)), index) &&
 				    ParseHex(Trim(item.substr(second + 1u, sized ? third - second - 1u
-				                                                  : std::string_view::npos)),
+				                                                 : std::string_view::npos)),
 				             8, word);
 				if (!ok || list.Conflicts(hash, index, size)) {
 					list.rejected++;
@@ -191,11 +189,11 @@ struct PrefillList {
 
 // Why a listed binding keeps its guest bytes.
 enum class PrefillSkip : uint8_t {
-	None,     // substituted
-	Written,  // the program writes the binding (or uses atomics on it): its own data
-	NotRead,  // the program does not read it
-	Unbound,  // no binding (no address, nothing mapped, or no such buffer index)
-	TooLarge, // more than MaxPrefillBytes (an unbounded V#; no metadata surface is that large)
+	None,      // substituted
+	Written,   // the program writes the binding (or uses atomics on it): its own data
+	NotRead,   // the program does not read it
+	Unbound,   // no binding (no address, nothing mapped, or no such buffer index)
+	TooLarge,  // more than MaxPrefillBytes (an unbounded V#; no metadata surface is that large)
 	OtherSize, // nps5 rylight5: the item names another byte range (hash:index:word:size)
 };
 
@@ -294,9 +292,9 @@ struct InputZeroEntry {
 	uint32_t slot  = 0; // index of the program's image binding
 	uint64_t count = 0; // uses, for log throttling
 	// ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: dispatches left alone, yield/act changes (log)
-	uint64_t yields   = 0;
-	uint32_t flips    = 0;
-	bool     yielding = false;
+	uint64_t yields     = 0;
+	uint32_t flips      = 0;
+	bool     yielding   = false;
 	uint64_t last_yield = UINT64_MAX; // ryfog _HOLD: last frame a counting write was seen
 	uint64_t holds      = 0;          // dispatches left alone by the hold alone
 	uint64_t writers[4] {};           // distinct counting writers seen (log)
@@ -328,35 +326,36 @@ struct InputZeroEntry {
 [[nodiscard]] constexpr bool InputZeroApplies(const InputZeroEntry& entry, uint64_t program_hash,
                                               size_t program_images, size_t bound_images,
                                               bool slot_written) noexcept {
-	return entry.hash == program_hash && entry.slot < program_images &&
-	       entry.slot < bound_images && !slot_written;
+	return entry.hash == program_hash && entry.slot < program_images && entry.slot < bound_images &&
+	       !slot_written;
 }
 
-// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...]
-// (diagnostic, default off, at most 16 entries): like KYTY_CS_INPUT_ZERO, but the read-only image
-// is cleared to the given raw clear words (hex, 32 bit; the Vulkan clear colour union: float bits
-// for float/unorm/snorm formats, integers for uint formats; missing words are 0). With @<gate>
-// the entry acts only while the file <KYTY_CS_INPUT_FILL_GATE>/<gate> exists (re-checked once
-// per guest frame), so one run can compare with and without the fill.
-// nps5 ryfog3: an optional /<first>[-<last>] after the words (before @<gate>) limits the clear to
-// those array layers (volume images: depth slices; decimal, inclusive, clamped to the image; no
-// last = to the end). Entries act in list order, so a ranged entry after a whole-image one
-// overrides its slices (PPSA34056: froxel fog from a start slice on, near slices left clear).
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image
+// slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...] (diagnostic, default off, at
+// most 16 entries): like KYTY_CS_INPUT_ZERO, but the read-only image is cleared to the given raw
+// clear words (hex, 32 bit; the Vulkan clear colour union: float bits for float/unorm/snorm
+// formats, integers for uint formats; missing words are 0). With @<gate> the entry acts only while
+// the file <KYTY_CS_INPUT_FILL_GATE>/<gate> exists (re-checked once per guest frame), so one run
+// can compare with and without the fill. nps5 ryfog3: an optional /<first>[-<last>] after the words
+// (before @<gate>) limits the clear to those array layers (volume images: depth slices; decimal,
+// inclusive, clamped to the image; no last = to the end). Entries act in list order, so a ranged
+// entry after a whole-image one overrides its slices (PPSA34056: froxel fog from a start slice on,
+// near slices left clear).
 struct InputFillEntry {
-	uint64_t    hash        = 0;          // guest compute shader hash
-	uint32_t    slot        = 0;          // index of the program's image binding
+	uint64_t    hash = 0;                 // guest compute shader hash
+	uint32_t    slot = 0;                 // index of the program's image binding
 	uint32_t    words[4] {};              // raw clear colour words
 	std::string gate;                     // empty: always on
 	uint64_t    count       = 0;          // uses, for log throttling
 	uint32_t    first_layer = 0;          // ryfog3: first cleared layer / slice
 	uint32_t    last_layer  = UINT32_MAX; // ryfog3: last cleared layer / slice (inclusive)
 	// ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: dispatches left alone, yield/act changes (log)
-	uint64_t    yields      = 0;
-	uint32_t    flips       = 0;
-	bool        yielding    = false;
-	uint64_t    last_yield  = UINT64_MAX; // ryfog _HOLD: last frame a counting write was seen
-	uint64_t    holds       = 0;          // dispatches left alone by the hold alone
-	uint64_t    writers[4] {};            // distinct counting writers seen (log)
+	uint64_t yields     = 0;
+	uint32_t flips      = 0;
+	bool     yielding   = false;
+	uint64_t last_yield = UINT64_MAX; // ryfog _HOLD: last frame a counting write was seen
+	uint64_t holds      = 0;          // dispatches left alone by the hold alone
+	uint64_t writers[4] {};           // distinct counting writers seen (log)
 };
 
 // ryfog3: the layers an entry clears in an image of `total` layers (volume: depth slices);
@@ -429,12 +428,12 @@ struct InputFillSpan {
 			}
 			item.remove_prefix(colon + 1u);
 		}
-		ok = ok && n >= 3;
+		ok            = ok && n >= 3;
 		uint64_t hash = 0;
 		ok = ok && ParseHex(fields[0], 16, hash) && hash != 0 && ParseIndex(fields[1], entry.slot);
 		for (uint32_t k = 2; ok && k < n; k++) {
-			uint64_t word = 0;
-			ok            = ParseHex(fields[k], 8, word);
+			uint64_t word       = 0;
+			ok                  = ParseHex(fields[k], 8, word);
 			entry.words[k - 2u] = static_cast<uint32_t>(word);
 		}
 		if (ok) {
@@ -453,21 +452,23 @@ struct InputFillSpan {
 [[nodiscard]] inline bool InputFillApplies(const InputFillEntry& entry, uint64_t program_hash,
                                            size_t program_images, size_t bound_images,
                                            bool slot_written, bool gate_open) noexcept {
-	return entry.hash == program_hash && entry.slot < program_images &&
-	       entry.slot < bound_images && !slot_written && (entry.gate.empty() || gate_open);
+	return entry.hash == program_hash && entry.slot < program_images && entry.slot < bound_images &&
+	       !slot_written && (entry.gate.empty() || gate_open);
 }
 
-// nps5 rayreview: what a list switch's parser kept. ParseInputZero (at most 8 entries) and ParseInputFill (KYTY_CS_INPUT_FILL,
-// KYTY_CS_SKIP_FILL; at most 16) skip a malformed item and every valid item past their cap without a word, so a typo in a
-// rig row (a hash digit, a missing slot) silently loses that fill. ReportList re-parses item by item: the items in the text
-// (empty ones between commas do not count), the entries kept, the refused items (the first one quoted) and the valid
-// items past the cap. renderCompute.cpp prints FormatListReport once when the variable is set.
+// nps5 rayreview: what a list switch's parser kept. ParseInputZero (at most 8 entries) and
+// ParseInputFill (KYTY_CS_INPUT_FILL, KYTY_CS_SKIP_FILL; at most 16) skip a malformed item and
+// every valid item past their cap without a word, so a typo in a rig row (a hash digit, a missing
+// slot) silently loses that fill. ReportList re-parses item by item: the items in the text (empty
+// ones between commas do not count), the entries kept, the refused items (the first one quoted) and
+// the valid items past the cap. renderCompute.cpp prints FormatListReport once when the variable is
+// set.
 struct ListReport {
-	uint32_t    items    = 0;
-	uint32_t    kept     = 0;
-	uint32_t    refused  = 0;
-	uint32_t    over_cap = 0;
-	std::string first_refused;
+	uint32_t           items    = 0;
+	uint32_t           kept     = 0;
+	uint32_t           refused  = 0;
+	uint32_t           over_cap = 0;
+	std::string        first_refused;
 	[[nodiscard]] bool Clean() const noexcept { return refused == 0 && over_cap == 0; }
 };
 
@@ -502,8 +503,10 @@ template <typename Parse>
 	return r;
 }
 
-// "KYTY_CS_INPUT_FILL: 7 entries kept of 7 items" (+ "; WARNING: 1 refused (first 'x'), 2 past the 16-entry cap").
-[[nodiscard]] inline std::string FormatListReport(std::string_view name, const ListReport& r, size_t cap) {
+// "KYTY_CS_INPUT_FILL: 7 entries kept of 7 items" (+ "; WARNING: 1 refused (first 'x'), 2 past the
+// 16-entry cap").
+[[nodiscard]] inline std::string FormatListReport(std::string_view name, const ListReport& r,
+                                                  size_t cap) {
 	std::string line = std::string(name) + ": " + std::to_string(r.kept) + " entries kept of " +
 	                   std::to_string(r.items) + " items";
 	if (!r.Clean()) {
@@ -513,8 +516,8 @@ template <typename Parse>
 			line += " " + std::to_string(r.refused) + " refused (malformed; first '" + first + "')";
 		}
 		if (r.over_cap != 0) {
-			line += std::string(r.refused != 0 ? "," : "") + " " + std::to_string(r.over_cap) + " past the " +
-			        std::to_string(cap) + "-entry cap (dropped)";
+			line += std::string(r.refused != 0 ? "," : "") + " " + std::to_string(r.over_cap) +
+			        " past the " + std::to_string(cap) + "-entry cap (dropped)";
 		}
 	}
 	return line;
@@ -524,15 +527,15 @@ template <typename Parse>
 // (default off, at most 16 entries, the KYTY_CS_INPUT_FILL syntax; ParseInputFill reads it): a
 // listed compute program is NOT dispatched; each listed WRITTEN image slot is cleared to the raw
 // words instead, as if the program had written that constant. For a producer whose output is
-// replaced by a constant anyway (PPSA34056 under -noraytracing: the GI upsample kernel whose per-pixel
-// GI image the four tile-lighting kernels read and KYTY_CS_INPUT_FILL overwrites). The other
-// outputs of the program keep their old contents, so list only programs whose unlisted outputs
-// nobody else reads (e.g. their own temporal history).
+// replaced by a constant anyway (PPSA34056 under -noraytracing: the GI upsample kernel whose
+// per-pixel GI image the four tile-lighting kernels read and KYTY_CS_INPUT_FILL overwrites). The
+// other outputs of the program keep their old contents, so list only programs whose unlisted
+// outputs nobody else reads (e.g. their own temporal history).
 [[nodiscard]] inline bool SkipFillApplies(const InputFillEntry& entry, uint64_t program_hash,
                                           size_t program_images, size_t bound_images,
                                           bool slot_written, bool gate_open) noexcept {
-	return entry.hash == program_hash && entry.slot < program_images &&
-	       entry.slot < bound_images && slot_written && (entry.gate.empty() || gate_open);
+	return entry.hash == program_hash && entry.slot < program_images && entry.slot < bound_images &&
+	       slot_written && (entry.gate.empty() || gate_open);
 }
 
 // The entries naming one program: its dispatch is skipped only when at least one entry names it
@@ -540,10 +543,9 @@ template <typename Parse>
 // -> indices into `list` of the entries to clear; empty = dispatch as usual.
 // written(slot) -> bool: the program writes that image slot; gate_open(gate) -> bool.
 template <typename Written, typename GateOpen>
-[[nodiscard]] std::vector<size_t> PlanSkipFill(const std::vector<InputFillEntry>& list,
-                                               uint64_t program_hash, size_t program_images,
-                                               size_t bound_images, Written written,
-                                               GateOpen gate_open) {
+[[nodiscard]] std::vector<size_t>
+PlanSkipFill(const std::vector<InputFillEntry>& list, uint64_t program_hash, size_t program_images,
+             size_t bound_images, Written written, GateOpen gate_open) {
 	std::vector<size_t> out;
 	for (size_t i = 0; i < list.size(); i++) {
 		const auto& entry = list[i];
@@ -622,10 +624,11 @@ struct UnlessWrittenSetup {
 	std::vector<uint64_t> writers; // empty: any writer
 	[[nodiscard]] bool    Enabled() const noexcept { return all || !readers.empty(); }
 	[[nodiscard]] bool    Guards(uint64_t reader) const noexcept {
-        return all || std::find(readers.begin(), readers.end(), reader) != readers.end();
+		return all || std::find(readers.begin(), readers.end(), reader) != readers.end();
 	}
 	[[nodiscard]] bool Counts(uint64_t writer) const noexcept {
-		return writers.empty() || std::find(writers.begin(), writers.end(), writer) != writers.end();
+		return writers.empty() ||
+		       std::find(writers.begin(), writers.end(), writer) != writers.end();
 	}
 };
 
@@ -647,8 +650,9 @@ struct UnlessWrittenSetup {
 	return out;
 }
 
-[[nodiscard]] inline UnlessWrittenSetup ParseUnlessWritten(const char* readers, const char* writers) {
-	UnlessWrittenSetup setup;
+[[nodiscard]] inline UnlessWrittenSetup ParseUnlessWritten(const char* readers,
+                                                           const char* writers) {
+	UnlessWrittenSetup     setup;
 	const std::string_view r = Trim(std::string_view(readers != nullptr ? readers : ""));
 	if (r == "1") {
 		setup.all = true;
@@ -666,9 +670,9 @@ struct CsWriteMarks {
 		uint64_t first  = 0;
 		uint64_t second = 0; // a writer different from first, 0 = none yet
 	};
-	uint64_t                               frame = UINT64_MAX;
-	std::unordered_map<uint64_t, Mark>     marks; // newest frame only; at most 4096 images
-	static constexpr size_t                kMaxMarks = 4096;
+	uint64_t                           frame = UINT64_MAX;
+	std::unordered_map<uint64_t, Mark> marks; // newest frame only; at most 4096 images
+	static constexpr size_t            kMaxMarks = 4096;
 
 	void Note(uint64_t frame_now, uint64_t address, uint64_t writer) {
 		if (address == 0 || writer == 0) {
@@ -703,26 +707,28 @@ struct CsWriteMarks {
 };
 
 // The decision for one zero / fill entry at one dispatch: the writer that makes it yield (0 = act
-// as before). paused = the live KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE (guard off, fills as before).
-[[nodiscard]] inline uint64_t FillYieldsTo(const UnlessWrittenSetup& setup, const CsWriteMarks& marks,
-                                           bool paused, uint64_t reader, uint64_t address,
-                                           uint64_t frame) noexcept {
+// as before). paused = the live KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE (guard off, fills as
+// before).
+[[nodiscard]] inline uint64_t FillYieldsTo(const UnlessWrittenSetup& setup,
+                                           const CsWriteMarks& marks, bool paused, uint64_t reader,
+                                           uint64_t address, uint64_t frame) noexcept {
 	if (paused || !setup.Enabled() || !setup.Guards(reader)) {
 		return 0;
 	}
 	return marks.OtherWriter(frame, address, reader);
 }
 
-// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD=<frames> (default 0 = decide per frame): once an
-// entry yielded to a counting writer, it keeps yielding for that many guest frames even in a frame
-// where no counting write of its image was seen (the producer wrote another transient copy, or ran
-// a frame earlier): the stand-in fill never comes back for single frames between real producer
-// frames (a fill frame inside a temporal filter = a flash). After `hold` frames without a counting
-// write the entry acts again (a level without the producer). `last` = the entry's last yield frame
-// (UINT64_MAX = never). -> true = leave the image alone.
-// The _HOLD value (rayreview 12-09): decimal frames 0..kMaxHoldFrames; anything else (a sign, a unit, hex, a value past
-// the cap) is 0 = per frame, so a typo never holds a fill off for the rest of the run ("-1" through strtoul was ~4e9).
-constexpr uint32_t kMaxHoldFrames = 100000;
+// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_HOLD=<frames> (default 0 = decide per frame): once
+// an entry yielded to a counting writer, it keeps yielding for that many guest frames even in a
+// frame where no counting write of its image was seen (the producer wrote another transient copy,
+// or ran a frame earlier): the stand-in fill never comes back for single frames between real
+// producer frames (a fill frame inside a temporal filter = a flash). After `hold` frames without a
+// counting write the entry acts again (a level without the producer). `last` = the entry's last
+// yield frame (UINT64_MAX = never). -> true = leave the image alone. The _HOLD value (rayreview
+// 12-09): decimal frames 0..kMaxHoldFrames; anything else (a sign, a unit, hex, a value past the
+// cap) is 0 = per frame, so a typo never holds a fill off for the rest of the run ("-1" through
+// strtoul was ~4e9).
+constexpr uint32_t               kMaxHoldFrames = 100000;
 [[nodiscard]] constexpr uint32_t ParseHoldFrames(const char* value) noexcept {
 	if (value == nullptr || value[0] == '\0') {
 		return 0;

@@ -1,11 +1,10 @@
 #include "graphics/host_gpu/renderer/sync.h"
 
-#include "graphics/guest_gpu/graphicsRun.h"
-
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -174,8 +173,8 @@ void ServiceBdaFenceFlips(RenderContext& renderer) {
 	}
 }
 
-// The completion runner: a flip's completion, through the F5 gate when it is gated (then `after` runs
-// on the GPU thread after it, e.g. the write-back flip's interrupt).
+// The completion runner: a flip's completion, through the F5 gate when it is gated (then `after`
+// runs on the GPU thread after it, e.g. the write-back flip's interrupt).
 template <typename After>
 static void CompleteFlipGated(RenderContext& renderer, uint64_t request_id, After&& after) {
 	if (renderer.GetBufferCache().BdaFenceFlipGate().TakeGated(request_id)) {
@@ -218,7 +217,8 @@ void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t submit_id, CommandBuf
 	auto& scheduler = renderer.GetCommandScheduler();
 	EXIT_IF(!scheduler.Active() || &buffer != &scheduler.Current());
 	scheduler.DeferPriorityOperation([&renderer, event_id, request_id] {
-		CompleteFlipGated(renderer, request_id, [&renderer, event_id] { renderer.TriggerInterrupt(event_id, 0); });
+		CompleteFlipGated(renderer, request_id,
+		                  [&renderer, event_id] { renderer.TriggerInterrupt(event_id, 0); });
 	});
 }
 

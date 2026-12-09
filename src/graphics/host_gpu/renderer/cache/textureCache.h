@@ -7,7 +7,6 @@
 #include "common/lruCache.h"
 #include "common/profiler.h"
 #include "common/slotVector.h"
-#include "graphics/host_gpu/renderer/cache/stencilWritePartial.h"
 #include "graphics/host_gpu/coherenceLog.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -15,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/dccAliasExact.h"
 #include "graphics/host_gpu/renderer/cache/imageCacheGcPolicy.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/stencilWritePartial.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/dccClear.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -180,10 +180,10 @@ public:
 	bool DebugDumpImage(uint64_t address, uint32_t width, uint32_t height,
 	                    const std::string& prefix);
 	// KYTY_NAN_SCAN (renderCompute.cpp, diagnostics): downloads rows of the cached image(s) at
-	// `address` (mip 0; v2: rows over the whole height, slices / layers, every alias with the wanted
-	// extent; cache/nanScan.h) after the current recording and counts NaN / Inf / huge texels of
-	// float formats when the submission completed; the line names `label` (op order, shader,
-	// image). False when no such image is cached or its format cannot hold NaN.
+	// `address` (mip 0; v2: rows over the whole height, slices / layers, every alias with the
+	// wanted extent; cache/nanScan.h) after the current recording and counts NaN / Inf / huge
+	// texels of float formats when the submission completed; the line names `label` (op order,
+	// shader, image). False when no such image is cached or its format cannot hold NaN.
 	bool DebugNanScan(uint64_t address, uint32_t width, uint32_t height, const std::string& label);
 	// KYTY_DRAW_DUMP (renderDraw.cpp, nps5 rynan diagnostic): every cached non-depth image at
 	// `address` (the wanted extent first, else any) written whole at mip 0 -- every slice of a
@@ -760,10 +760,11 @@ private:
 	// KYTY_IMAGE_PARTIAL_GPU_WRITE (see UploadGpuWrittenRanges).
 	[[nodiscard]] bool                     GpuWriteTrackEligible(const Image& image) const;
 	[[nodiscard]] bool                     GpuWritePartialCandidate(const Image& image);
-	// KYTY_STENCIL_WRITE_PARTIAL (cache/stencilWritePartial.h): the facts of a stencil plane record `id`, and whether its
-	// refresh may rebuild only the GPU-written ranges.
-	[[nodiscard]] StencilWritePartial::Facts StencilPartialFacts(ImageId id, const Image& image) const;
-	[[nodiscard]] bool                     StencilPartialCandidate(ImageId id, const Image& image) const;
+	// KYTY_STENCIL_WRITE_PARTIAL (cache/stencilWritePartial.h): the facts of a stencil plane record
+	// `id`, and whether its refresh may rebuild only the GPU-written ranges.
+	[[nodiscard]] StencilWritePartial::Facts StencilPartialFacts(ImageId      id,
+	                                                             const Image& image) const;
+	[[nodiscard]] bool StencilPartialCandidate(ImageId id, const Image& image) const;
 	void                                   MaterializeForRebuild(ImageId id, RefreshIntent intent);
 	[[nodiscard]] PartialUploadResult      UploadGpuWrittenRanges(ImageId id, RefreshIntent intent);
 	[[nodiscard]] std::optional<ImageInfo> GpuWriteDepthInfo(const Image& image) const;
@@ -804,7 +805,8 @@ private:
 	// KYTY_DCC_GPU_ALIASED: whether images over a target's metadata keep its inspection on the CPU
 	// (m_lock held).
 	// *aliased: images lie over the metadata and were accepted (KYTY_DCC_GPU_WIDE / _ALIASED=2,
-	// or KYTY_DCC_ALIAS_EXACT). *exact: accepted through KYTY_DCC_ALIAS_EXACT (cache/dccAliasExact.h).
+	// or KYTY_DCC_ALIAS_EXACT). *exact: accepted through KYTY_DCC_ALIAS_EXACT
+	// (cache/dccAliasExact.h).
 	[[nodiscard]] bool MetadataAliasBlocks(ImageId id, GuestRange range, bool* aliased = nullptr,
 	                                       bool* exact = nullptr);
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
@@ -987,12 +989,13 @@ private:
 	// The depth image's stencil plane record covering exactly range, or none (upstream 84419aef7).
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
-	// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): FindImage found the stencil association
-	// record `id` for a colour-target binding. Dissolves the association and copies the plane's
-	// current contents into the image's colour backing (when the switch is on and the shapes allow).
-	// Returns the plan taken. Caller holds m_lock.
+	// KYTY_STENCIL_RECORD_TO_TARGET (stencilRecordTarget.h): FindImage found the stencil
+	// association record `id` for a colour-target binding. Dissolves the association and copies the
+	// plane's current contents into the image's colour backing (when the switch is on and the
+	// shapes allow). Returns the plan taken. Caller holds m_lock.
 	uint8_t StencilRecordToTarget(ImageId id);
-	// A device-local transfer buffer of at least `bytes` (m_stencil_alias_staging, grown as needed).
+	// A device-local transfer buffer of at least `bytes` (m_stencil_alias_staging, grown as
+	// needed).
 	[[nodiscard]] Buffer& StencilStaging(uint64_t bytes);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
@@ -1446,10 +1449,10 @@ private:
 	int64_t             m_dcc_alias_exact_report_ns = 0;
 	// The last TryMaterializeGpuMetadataClear reused a retained inspection the exact rule accepted
 	// (GPU thread; MaterializeDccClear turns it into a repeat-lookup certificate).
-	bool                m_dcc_alias_exact_reused = false;
-	uint64_t            m_dcc_alias_exact_flips     = 0; // guest flips at the last report
-	void                DccAliasExactNoteReadback(uint64_t ns);
-	void                DccAliasExactReport();
+	bool     m_dcc_alias_exact_reused = false;
+	uint64_t m_dcc_alias_exact_flips  = 0; // guest flips at the last report
+	void     DccAliasExactNoteReadback(uint64_t ns);
+	void     DccAliasExactReport();
 	struct GpuWriteSkipTotals {
 		std::atomic<uint64_t> skips {0};
 		std::atomic<uint64_t> verify_checks {0};

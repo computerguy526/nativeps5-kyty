@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/assert.h"
 #include "common/liveSwitch.h"
@@ -9,6 +8,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/rtHostPlan.h"
 #include "graphics/host_gpu/renderer/rtPrewarmPlan.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"

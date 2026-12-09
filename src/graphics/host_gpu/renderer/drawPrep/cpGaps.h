@@ -286,12 +286,12 @@ constexpr size_t EventCount = static_cast<size_t>(Event::Count);
 // and its publication) is measured where they are entered, so a pass's nested GPU waits can be
 // attributed to the caller (CpPass "nested_<site>_ms/frame", one "CpGapsSites" line per interval):
 // DccReadback / CmaskReadback = TextureCache's CPU fallback of a colour fast-clear decision (and
-// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this thread;
-// CpRead = RenderContext::SynchronizeGpuBackingForRead (the CP's own reads of GPU-written guest
-// bytes: decision packets, indirect / instance counts, SRT readiness); SrtReady = the part of
+// KYTY_DCC_ALIAS_EXACT=verify's readback), a BufferCache::ReadMemory of the metadata on this
+// thread; CpRead = RenderContext::SynchronizeGpuBackingForRead (the CP's own reads of GPU-written
+// guest bytes: decision packets, indirect / instance counts, SRT readiness); SrtReady = the part of
 // those made for shader resource readiness (PipelineCache's missing-range synchronization).
 enum class Site : uint8_t { DccReadback, CmaskReadback, CpRead, SrtReady, Count };
-constexpr size_t SiteCount = static_cast<size_t>(Site::Count);
+constexpr size_t                    SiteCount = static_cast<size_t>(Site::Count);
 [[nodiscard]] constexpr const char* SiteName(Site site) noexcept {
 	switch (site) {
 		case Site::DccReadback: return "dcc";
@@ -310,10 +310,8 @@ struct SiteLedger {
 	std::array<uint32_t, SiteCount> depth {};
 
 	// True when this entry is the outermost one of `site` (the caller times it).
-	[[nodiscard]] bool Enter(Site site) noexcept {
-		return depth[static_cast<size_t>(site)]++ == 0;
-	}
-	void Exit(Site site, bool outermost, uint64_t elapsed) noexcept {
+	[[nodiscard]] bool Enter(Site site) noexcept { return depth[static_cast<size_t>(site)]++ == 0; }
+	void               Exit(Site site, bool outermost, uint64_t elapsed) noexcept {
 		const auto i = static_cast<size_t>(site);
 		depth[i]--;
 		if (outermost) {
@@ -322,8 +320,8 @@ struct SiteLedger {
 		}
 	}
 	// Ticks since `start` (a copy of `ticks`) per site.
-	[[nodiscard]] std::array<uint64_t, SiteCount> Since(
-	    const std::array<uint64_t, SiteCount>& start) const noexcept {
+	[[nodiscard]] std::array<uint64_t, SiteCount>
+	Since(const std::array<uint64_t, SiteCount>& start) const noexcept {
 		std::array<uint64_t, SiteCount> delta {};
 		for (size_t i = 0; i < SiteCount; i++) {
 			delta[i] = ticks[i] > start[i] ? ticks[i] - start[i] : 0;
@@ -395,7 +393,7 @@ struct ThreadState {
 	std::array<uint64_t, CatCount> cpu_wall {};
 	std::array<uint32_t, CatCount> cpu_depth {};
 	DrawPassSample*                draw_pass_sample = nullptr;
-	SiteLedger                     sites; // nps5 ryS3
+	SiteLedger                     sites;      // nps5 ryS3
 	GpuWaitSites::Ledger           wait_sites; // nps5 lazyset P0: "GpuWaitSites" line
 	// Last entry is the overflow bucket.
 	std::array<DrawPassTotals, 33> draw_pass_totals {};
@@ -443,8 +441,9 @@ inline uint64_t (*g_thread_cycles)() noexcept = nullptr;
 	       cat == Cat::Service || cat == Cat::DrawOp || cat == Cat::HeadWaitDeep;
 }
 
-// KYTY_LIMITER (common/limiter.h): the scopes that are command-processor waits. Constant-folded at every
-// call site with a literal category, so the other scopes (draw ops, dispatch phases, ...) pay nothing.
+// KYTY_LIMITER (common/limiter.h): the scopes that are command-processor waits. Constant-folded at
+// every call site with a literal category, so the other scopes (draw ops, dispatch phases, ...) pay
+// nothing.
 [[nodiscard]] constexpr bool LimiterBucketOf(Cat cat, Common::Limiter::Bucket& out) noexcept {
 	using B = Common::Limiter::Bucket;
 	switch (cat) {
@@ -570,8 +569,8 @@ public:
 	SiteScope& operator=(const SiteScope&) = delete;
 
 private:
-	ThreadState* m_state     = nullptr;
-	uint64_t     m_start     = 0;
+	ThreadState* m_state = nullptr;
+	uint64_t     m_start = 0;
 	Site         m_site;
 	bool         m_outermost = false;
 };

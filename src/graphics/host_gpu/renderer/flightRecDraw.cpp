@@ -155,8 +155,8 @@ void NewFlip(uint32_t flip, const Config& cfg) {
 	g_pending.resize(keep);
 }
 
-// nps5 ryrtfault KYTY_DEVLOST_RING=1 (devlostRing.h; default off, read once, needs the recorder on): every
-// draw / dispatch is noted in a ring printed on a device loss (SetDeviceLossNote).
+// nps5 ryrtfault KYTY_DEVLOST_RING=1 (devlostRing.h; default off, read once, needs the recorder
+// on): every draw / dispatch is noted in a ring printed on a device loss (SetDeviceLossNote).
 using DevRing = DevlostRing::Ring<4096>;
 DevRing& Devlost() {
 	static DevRing ring;
@@ -170,8 +170,8 @@ void DevlostNote() {
 	}
 	std::fflush(stdout);
 }
-// nps5 ryrtfault2: the same ring from kk-safe's GPU-watchdog SIGUSR2 (a hang ends in _exit(70), not in a device loss).
-// Signal handler: a static buffer, no allocation, write(2) only.
+// nps5 ryrtfault2: the same ring from kk-safe's GPU-watchdog SIGUSR2 (a hang ends in _exit(70), not
+// in a device loss). Signal handler: a static buffer, no allocation, write(2) only.
 void DevlostWatchdogNote(int fd) {
 	static char  buf[96 * 1024];
 	const size_t n = DevlostRing::FormatTail(Devlost(), buf, sizeof(buf), 640);
@@ -184,8 +184,9 @@ bool DevlostEnabled() {
 		if (on) {
 			SetDeviceLossNote(&DevlostNote);
 			GpuSafety::SetWatchdogNote(&DevlostWatchdogNote);
-			std::printf("Kyty device-loss ring (KYTY_DEVLOST_RING): the last 4096 draws/dispatches are "
-			            "printed if the GPU is lost\n");
+			std::printf(
+			    "Kyty device-loss ring (KYTY_DEVLOST_RING): the last 4096 draws/dispatches are "
+			    "printed if the GPU is lost\n");
 			std::fflush(stdout);
 		}
 		return on;
@@ -229,7 +230,8 @@ void Begin(char kind, std::span<PreparedBindings* const> stages, uint64_t tick) 
 		uint64_t ring_hashes[2] = {0, 0};
 		int      ring_n         = 0;
 		StageHashes(stages, ring_hashes, ring_n);
-		Devlost().Note(kind == 'X' ? 'X' : 'D', ring_hashes[0], kind == 'X' ? 0 : ring_hashes[1], tick);
+		Devlost().Note(kind == 'X' ? 'X' : 'D', ring_hashes[0], kind == 'X' ? 0 : ring_hashes[1],
+		               tick);
 	}
 	const auto&    cfg  = Cfg();
 	const uint32_t flip = FlightRec::Detail::g_flip.load(std::memory_order_relaxed);

@@ -54,8 +54,9 @@ namespace Libs::Graphics::WriteRangeGather {
 [[nodiscard]] inline bool ParseEnabled(const char* value) {
 	return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
-// nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once): the programs the evaluation is limited to;
-// empty (unset, or nothing parsable) = every program. Parsing stops at the first malformed item.
+// nps5 ryhitch2: KYTY_WRITE_RANGE_GATHER_SHADERS=<hex>[,<hex>...] (read once): the programs the
+// evaluation is limited to; empty (unset, or nothing parsable) = every program. Parsing stops at
+// the first malformed item.
 [[nodiscard]] inline std::vector<uint64_t> ParseShaderList(const char* value) {
 	std::vector<uint64_t> out;
 	while (value != nullptr && *value != '\0') {
@@ -112,10 +113,11 @@ struct LoadBinding {
 	uint64_t size          = 0;
 	uint32_t packed_stride = 0;
 	bool     readable      = false;
-	// nps5 ryhitch2 (KYTY_WRITE_RANGE_GATHER_EXACT_TAIL): the bytes of the binding the shader sees when the renderer knows
-	// them (0: unknown, the 3-byte slack below). A storage binding is bound in whole dwords from a dword-aligned host
-	// offset (descriptors.cpp BindBuffer: range = AlignDown(size + adjustment, 4)), so a binding whose host offset is
-	// dword-aligned shows exactly AlignDown(size, 4) bytes.
+	// nps5 ryhitch2 (KYTY_WRITE_RANGE_GATHER_EXACT_TAIL): the bytes of the binding the shader sees
+	// when the renderer knows them (0: unknown, the 3-byte slack below). A storage binding is bound
+	// in whole dwords from a dword-aligned host offset (descriptors.cpp BindBuffer: range =
+	// AlignDown(size + adjustment, 4)), so a binding whose host offset is dword-aligned shows
+	// exactly AlignDown(size, 4) bytes.
 	uint64_t visible = 0;
 };
 
@@ -137,9 +139,10 @@ struct Stats {
 	uint64_t stores     = 0; // stores that contributed bytes
 	uint64_t pages_read = 0; // 4 KiB pieces read through Inputs::read
 	uint64_t unreadable = 0; // of those, refused
-	// nps5 ryhitch2 (diagnostic): why Loads were unknown. closed = the binding is not offered (it overlaps a
-	// written binding, or a stride / range the evaluator does not model); refused = its page read failed (not
-	// clean for a backing read); other = alignment, bounds, unknown index or offset.
+	// nps5 ryhitch2 (diagnostic): why Loads were unknown. closed = the binding is not offered (it
+	// overlaps a written binding, or a stride / range the evaluator does not model); refused = its
+	// page read failed (not clean for a backing read); other = alignment, bounds, unknown index or
+	// offset.
 	uint64_t load_closed  = 0;
 	uint64_t load_refused = 0;
 	uint64_t load_other   = 0;
@@ -151,7 +154,7 @@ public:
 
 	// Whether the program describes `buffer`'s accesses for this evaluation.
 	[[nodiscard]] static bool HasGather(const ShaderRecompiler::IR::WriteRangeProgram& program,
-	                                    uint32_t                                        buffer) {
+	                                    uint32_t                                       buffer) {
 		const auto* entry = program.Find(buffer);
 		if (entry == nullptr || !entry->bounded || entry->accesses.empty()) {
 			return false;
@@ -170,14 +173,14 @@ public:
 	           uint64_t size, uint32_t packed_stride, const Inputs& inputs,
 	           std::vector<std::pair<uint64_t, uint64_t>>& spans, Failure& why) {
 		spans.clear();
-		why = Failure::None;
+		why       = Failure::None;
 		m_program = &program;
 		m_inputs  = &inputs;
 		m_pages.clear();
 		if (!HasGather(program, buffer)) {
 			return Fail(Failure::NotGather, why);
 		}
-		const auto& entry   = *program.Find(buffer);
+		const auto&    entry  = *program.Find(buffer);
 		const uint64_t stride = packed_stride & 0x3fffu;
 		if ((stride != 0u && (packed_stride & (1u << 14u)) != 0u) ||
 		    (packed_stride & (1u << 20u)) != 0u) {
@@ -188,10 +191,11 @@ public:
 		m_value.assign(count, 0);
 		m_known.assign(count, 0);
 		m_stamp.assign(count, 0);
-		std::vector<uint8_t> needed(count, 0);
+		std::vector<uint8_t>  needed(count, 0);
 		std::vector<uint32_t> stack;
-		const auto concrete = [&](uint32_t node) {
-			return node < count && program.nodes[node].op == Op::Twin ? program.nodes[node].c : node;
+		const auto            concrete = [&](uint32_t node) {
+			return node < count && program.nodes[node].op == Op::Twin ? program.nodes[node].c
+			                                                          : node;
 		};
 		for (const auto& access: entry.accesses) {
 			const auto& gather = program.nodes[access.index];
@@ -212,7 +216,7 @@ public:
 		m_dims.clear();
 		for (uint32_t node = 0; node < count; node++) {
 			if (needed[node] == 0) continue;
-			const auto& item = program.nodes[node];
+			const auto& item   = program.nodes[node];
 			uint64_t    extent = 0;
 			switch (item.op) {
 				case Op::WorkgroupId:
@@ -235,8 +239,8 @@ public:
 			// One dimension per identity (the same builtin twice is one value per invocation).
 			const auto key = Key(item);
 			if (std::ranges::none_of(m_dims, [&](const Dim& d) { return d.key == key; })) {
-				m_dims.push_back({key, extent, 0, item.op == Op::WorkgroupId ||
-				                                      item.op == Op::GlobalInvocationId});
+				m_dims.push_back({key, extent, 0,
+				                  item.op == Op::WorkgroupId || item.op == Op::GlobalInvocationId});
 			}
 		}
 		uint64_t combos = 1;
@@ -280,7 +284,8 @@ public:
 					return Fail(Failure::Address, why);
 				}
 				const uint64_t begin = start & ~uint64_t {7};
-				const uint64_t end   = std::min<uint64_t>((start + access.extent + 7u) & ~uint64_t {7}, size);
+				const uint64_t end =
+				    std::min<uint64_t>((start + access.extent + 7u) & ~uint64_t {7}, size);
 				if (begin < end) {
 					m_raw.emplace_back(begin, end);
 					m_stats.stores++;
@@ -354,7 +359,7 @@ private:
 	static std::array<uint32_t, 3> NoOperands() { return {UINT32_MAX, UINT32_MAX, UINT32_MAX}; }
 	static std::array<uint32_t, 3> Operands(const Node& item, uint32_t self) {
 		std::array<uint32_t, 3> result = NoOperands();
-		const auto              below  = [&](uint32_t node) { return node < self ? node : UINT32_MAX; };
+		const auto below = [&](uint32_t node) { return node < self ? node : UINT32_MAX; };
 		switch (item.op) {
 			case Op::Range:
 			case Op::UserData:
@@ -479,7 +484,8 @@ private:
 			case Op::LocalIndex:
 			case Op::LaneId:
 			case Op::GlobalInvocationId: {
-				if ((item.op == Op::WorkgroupId || item.op == Op::GlobalInvocationId) && item.a >= 3u) {
+				if ((item.op == Op::WorkgroupId || item.op == Op::GlobalInvocationId) &&
+				    item.a >= 3u) {
 					return false;
 				}
 				const auto key = Key(item);
@@ -519,18 +525,18 @@ private:
 			case Op::UMin: r = std::min(a, b); return ka && kb;
 			case Op::UMax: r = std::max(a, b); return ka && kb;
 			case Op::SMin:
-				r = static_cast<uint32_t>(std::min(static_cast<int32_t>(a), static_cast<int32_t>(b)));
+				r = static_cast<uint32_t>(
+				    std::min(static_cast<int32_t>(a), static_cast<int32_t>(b)));
 				return ka && kb;
 			case Op::SMax:
-				r = static_cast<uint32_t>(std::max(static_cast<int32_t>(a), static_cast<int32_t>(b)));
+				r = static_cast<uint32_t>(
+				    std::max(static_cast<int32_t>(a), static_cast<int32_t>(b)));
 				return ka && kb;
 			case Op::UDiv:
 				if (!ka || !kb || b == 0u) return false;
 				r = a / b;
 				return true;
-			case Op::UMulHi:
-				r = static_cast<uint32_t>((uint64_t {a} * b) >> 32u);
-				return ka && kb;
+			case Op::UMulHi: r = static_cast<uint32_t>((uint64_t {a} * b) >> 32u); return ka && kb;
 			case Op::BitExtract:
 				if (!ka || !kb || !kc || uint64_t {b} + c > 32u) return false;
 				r = c == 0u ? 0u : c == 32u ? a : (a >> b) & ((uint32_t {1} << c) - 1u);
@@ -548,10 +554,14 @@ private:
 				return kb && kc && b == c;
 			case Op::ULt: r = a < b ? 1u : 0u; return ka && kb;
 			case Op::ULe: r = a <= b ? 1u : 0u; return ka && kb;
-			case Op::SLt: r = static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u; return ka && kb;
-			case Op::SLe: r = static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? 1u : 0u; return ka && kb;
+			case Op::SLt:
+				r = static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u;
+				return ka && kb;
+			case Op::SLe:
+				r = static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? 1u : 0u;
+				return ka && kb;
 			case Op::Eq: r = a == b ? 1u : 0u; return ka && kb;
-			case Op::Twin: r = a; return ka; // operand 0 is the gather twin (node c)
+			case Op::Twin: r = a; return ka;   // operand 0 is the gather twin (node c)
 			case Op::Gather: r = b; return kb; // the index (node c)
 			case Op::Load: return Load(item, ka, a, kb, b, kc, c, r);
 		}
@@ -587,23 +597,26 @@ private:
 			m_stats.load_other++;
 			return false;
 		}
-		// Inside the binding by every rounding the renderer may bind (down to 3 bytes less), or inside the bytes it is
-		// known to show (visible).
-		const uint64_t limit = load.visible != 0 ? std::min(load.visible, load.size) : (load.size >= 3u ? load.size - 3u : 0u);
-		if ((start & 3u) != 0u || start + bytes > uint64_t {UINT32_MAX} - 512u || start + bytes > limit) {
+		// Inside the binding by every rounding the renderer may bind (down to 3 bytes less), or
+		// inside the bytes it is known to show (visible).
+		const uint64_t limit = load.visible != 0 ? std::min(load.visible, load.size)
+		                                         : (load.size >= 3u ? load.size - 3u : 0u);
+		if ((start & 3u) != 0u || start + bytes > uint64_t {UINT32_MAX} - 512u ||
+		    start + bytes > limit) {
 			m_stats.load_other++;
 			return false;
 		}
-		const uint64_t at   = start + uint64_t {component} * 4u;
-		const uint64_t page = at / PageBytes;
-		const uint64_t key  = (uint64_t {binding} << 48u) | page;
+		const uint64_t at    = start + uint64_t {component} * 4u;
+		const uint64_t page  = at / PageBytes;
+		const uint64_t key   = (uint64_t {binding} << 48u) | page;
 		auto           found = m_pages.find(key);
 		if (found == m_pages.end()) {
-			Page fresh;
+			Page           fresh;
 			const uint64_t begin = page * PageBytes;
 			const uint64_t end   = std::min(begin + PageBytes, load.size);
 			fresh.bytes.resize(static_cast<size_t>(end - begin));
-			fresh.ok = m_inputs->read && m_inputs->read(binding, begin, fresh.bytes.data(), end - begin);
+			fresh.ok =
+			    m_inputs->read && m_inputs->read(binding, begin, fresh.bytes.data(), end - begin);
 			m_stats.pages_read++;
 			m_stats.unreadable += fresh.ok ? 0u : 1u;
 			found = m_pages.emplace(key, std::move(fresh)).first;

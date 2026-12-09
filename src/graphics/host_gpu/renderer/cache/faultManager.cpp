@@ -1,15 +1,15 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
-#include "common/profiler.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/assert.h"
 #include "common/liveSwitch.h"
 #include "common/logging/log.h"
+#include "common/profiler.h"
 #include "gpu_tiler_shaders/bda_write_pages_process_spv.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/tilerTrace.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -80,13 +80,13 @@ Live::Switch g_fault_scan_mapped("KYTY_FAULT_SCAN_MAPPED", Live::ParseDefaultOff
 FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler,
                            BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_buffer_cache(buffer_cache),
-      m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                     ShaderRecompiler::GetCodegenOptions().bda_tags_gpu_count && !FenceWitnessEnabled()
-                         ? BufferCache::BDA_TAG_COUNTER_WORD * sizeof(uint32_t) +
-                               16 // KYTY_BDA_TAGS_GPU_COUNT
-                     : BdaWritesEnabled() && FenceWitnessEnabled() ? BufferCache::BDA_FENCE_FAULT_BUFFER_SIZE
-                     : BdaWritesEnabled() ? BufferCache::BDA_WRITES_FAULT_BUFFER_SIZE
-                                          : BufferCache::CACHING_NUMPAGES / 8),
+      m_fault_buffer(
+          graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+          ShaderRecompiler::GetCodegenOptions().bda_tags_gpu_count && !FenceWitnessEnabled()
+              ? BufferCache::BDA_TAG_COUNTER_WORD * sizeof(uint32_t) + 16 // KYTY_BDA_TAGS_GPU_COUNT
+          : BdaWritesEnabled() && FenceWitnessEnabled() ? BufferCache::BDA_FENCE_FAULT_BUFFER_SIZE
+          : BdaWritesEnabled()                          ? BufferCache::BDA_WRITES_FAULT_BUFFER_SIZE
+                                                        : BufferCache::CACHING_NUMPAGES / 8),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
                         MaxPendingFaults * PageFaultAreaSize) {
 	SetVulkanObjectNameF(m_graphics.device, m_fault_buffer.Handle(), "Fault Buffer");
@@ -411,7 +411,7 @@ void FaultManager::FetchBdaStoreLogTail(BdaWrites& writes) {
 	dependency.pBufferMemoryBarriers    = after.data();
 	command.pipelineBarrier2(dependency);
 	{
-		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
 		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaTail);
 		m_scheduler.Wait(m_scheduler.CurrentTick());
 	}
@@ -503,16 +503,18 @@ uint32_t FaultManager::RecordBdaWrites(bool wide) {
 	}
 	// nps5 lazyset: the lazy settle's slot keeps a window of the log past the prefix (fixed size:
 	// the count is on the GPU; the log's capacity covers prefix + window).
-	static_assert(BufferCache::BDA_STORE_LOG_PREFIX + BdaLazyTailWindow <= BufferCache::BDA_STORE_LOG_ENTRIES);
+	static_assert(BufferCache::BDA_STORE_LOG_PREFIX + BdaLazyTailWindow <=
+	              BufferCache::BDA_STORE_LOG_ENTRIES);
 	constexpr uint64_t tail_window_offset =
-	    (BufferCache::BDA_STORE_LOG_WORD + 4 + 4 * BufferCache::BDA_STORE_LOG_PREFIX) * sizeof(uint32_t);
+	    (BufferCache::BDA_STORE_LOG_WORD + 4 + 4 * BufferCache::BDA_STORE_LOG_PREFIX) *
+	    sizeof(uint32_t);
 	constexpr uint64_t tail_window_bytes = uint64_t {BdaLazyTailWindow} * sizeof(BdaStore);
 	const bool         window            = wide && store_log;
 	if (window) {
 		auto& tail = m_bda_tail_windows[slot];
 		if (tail == nullptr) {
-			tail = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags,
-			                                tail_window_bytes);
+			tail = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+			                                AllFlags, tail_window_bytes);
 		}
 		const vk::BufferCopy tail_copy {tail_window_offset, 0, tail_window_bytes};
 		command.copyBuffer(m_fault_buffer.Handle(), tail->Handle(), 1, &tail_copy);
@@ -524,8 +526,8 @@ uint32_t FaultManager::RecordBdaWrites(bool wide) {
 	if (witness) {
 		auto& download = m_bda_witness_downloads[slot];
 		if (download == nullptr) {
-			download = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags,
-			                                    BufferCache::BDA_FENCE_WITNESS_BYTES);
+			download = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+			                                    AllFlags, BufferCache::BDA_FENCE_WITNESS_BYTES);
 		}
 		const vk::BufferCopy witness_copy {witness_offset, 0, BufferCache::BDA_FENCE_WITNESS_BYTES};
 		command.copyBuffer(m_fault_buffer.Handle(), download->Handle(), 1, &witness_copy);
@@ -576,7 +578,7 @@ uint32_t FaultManager::RecordBdaWrites(bool wide) {
 	dependency.pBufferMemoryBarriers    = after.data();
 	command.pipelineBarrier2(dependency);
 	if (window) {
-		vk::BufferMemoryBarrier2 host = after[1];
+		vk::BufferMemoryBarrier2 host       = after[1];
 		host.buffer                         = m_bda_tail_windows[slot]->Handle();
 		host.size                           = tail_window_bytes;
 		dependency.bufferMemoryBarrierCount = 1;
@@ -584,7 +586,7 @@ uint32_t FaultManager::RecordBdaWrites(bool wide) {
 		command.pipelineBarrier2(dependency);
 	}
 	if (witness) {
-		vk::BufferMemoryBarrier2 host = after[1];
+		vk::BufferMemoryBarrier2 host       = after[1];
 		host.buffer                         = m_bda_witness_downloads[slot]->Handle();
 		host.size                           = BufferCache::BDA_FENCE_WITNESS_BYTES;
 		dependency.bufferMemoryBarrierCount = 1;
@@ -635,16 +637,19 @@ FaultManager::BdaWrites FaultManager::ParseBdaWrites(uint32_t slot, bool wide) {
 			const auto first = result.stores.size();
 			tail->Invalidate(0, more * sizeof(BdaStore));
 			result.stores.resize(first + more);
-			std::memcpy(result.stores.data() + first, tail->Mapped().data(), more * sizeof(BdaStore));
+			std::memcpy(result.stores.data() + first, tail->Mapped().data(),
+			            more * sizeof(BdaStore));
 			result.log_tail -= static_cast<uint32_t>(more);
 		}
 	}
 	// KYTY_BDA_FENCE: the witness the dispatch logged.
-	if (auto& download = m_bda_witness_downloads[slot % BdaSlots]; FenceWitnessEnabled() && download != nullptr) {
+	if (auto& download = m_bda_witness_downloads[slot % BdaSlots];
+	    FenceWitnessEnabled() && download != nullptr) {
 		auto* words = download->Mapped().data();
 		download->Invalidate(0, sizeof(uint32_t));
 		std::memcpy(&result.witness_logged, words, sizeof(uint32_t));
-		const auto kept = std::min<size_t>(result.witness_logged, BufferCache::BDA_FENCE_WITNESS_ENTRIES);
+		const auto kept =
+		    std::min<size_t>(result.witness_logged, BufferCache::BDA_FENCE_WITNESS_ENTRIES);
 		if (kept != 0) {
 			constexpr size_t first = 4 * sizeof(uint32_t);
 			download->Invalidate(first, kept * 8 * sizeof(uint32_t));

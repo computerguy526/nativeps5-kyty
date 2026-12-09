@@ -19,8 +19,8 @@
 namespace Libs::Graphics::LimiterLogic {
 
 enum class Bucket : uint8_t {
-	WaitDrain, // CP blocked in MasterSemaphore::Wait, by Profiler::CurrentGpuWaitReason:
-	WaitUnmap, //   readback drain, unmap, occlusion publication, predication, GDS, other,
+	WaitDrain,     // CP blocked in MasterSemaphore::Wait, by Profiler::CurrentGpuWaitReason:
+	WaitUnmap,     //   readback drain, unmap, occlusion publication, predication, GDS, other,
 	WaitOcclusion, // BDA write settles (nps5 lazyset P0)
 	WaitPredication,
 	WaitGds,
@@ -36,7 +36,7 @@ enum class Bucket : uint8_t {
 	Lock,     // reserved (VirtualRanges mutex); not hooked yet
 	Count
 };
-constexpr size_t BucketCount = static_cast<size_t>(Bucket::Count);
+constexpr size_t BucketCount  = static_cast<size_t>(Bucket::Count);
 constexpr size_t kWaitReasons = 7; // WaitDrain .. WaitBda are the reasons, in this order
 
 [[nodiscard]] constexpr bool IsGpuWait(Bucket b) noexcept {
@@ -44,9 +44,9 @@ constexpr size_t kWaitReasons = 7; // WaitDrain .. WaitBda are the reasons, in t
 }
 
 [[nodiscard]] constexpr const char* BucketName(size_t b) noexcept {
-	constexpr const char* names[] = {"drain", "unmap", "occlusion", "predication", "gds",     "other", "bda", "lead",
-	                                 "idle",  "blocked", "starved", "headwait",    "recwait", "compile", "lock",
-	                                 "work"};
+	constexpr const char* names[] = {
+	    "drain", "unmap",   "occlusion", "predication", "gds",     "other",   "bda",  "lead",
+	    "idle",  "blocked", "starved",   "headwait",    "recwait", "compile", "lock", "work"};
 	return b <= BucketCount ? names[b] : "?";
 }
 
@@ -54,7 +54,8 @@ enum class Kind : uint8_t { Mixed, Gpu, Cp, Sync, Guest, Cap, Hitch, Count };
 
 [[nodiscard]] constexpr const char* KindName(Kind k) noexcept {
 	constexpr const char* names[] = {"MIXED", "GPU", "CP", "SYNC", "GUEST", "CAP", "HITCH"};
-	return static_cast<size_t>(k) < static_cast<size_t>(Kind::Count) ? names[static_cast<size_t>(k)] : "?";
+	return static_cast<size_t>(k) < static_cast<size_t>(Kind::Count) ? names[static_cast<size_t>(k)]
+	                                                                 : "?";
 }
 
 // Thresholds, shares of the window W (smooth-design-2026-12-06 section 4).
@@ -70,15 +71,15 @@ constexpr size_t   kHitchMinFrames = 16; // warm-up: the median of fewer frames 
 
 // One closed frame: the window, the buckets, and the side readings.
 struct Frame {
-	uint64_t                       window_ns = 0;
+	uint64_t                          window_ns = 0;
 	std::array<uint64_t, BucketCount> ns {};
-	uint64_t                       gpu_busy_ns    = 0; // clipped to the window
-	uint64_t                       hold_ns        = 0; // flip held by a frame limit / pacer
-	uint64_t                       queue_age_ns   = 0; // guest submit to CP start
-	uint64_t                       present_ns     = 0; // present interval seen in the window
-	uint32_t                       full_drains    = 0;
-	uint32_t                       unmaps         = 0;
-	uint32_t                       index          = 0;
+	uint64_t                          gpu_busy_ns  = 0; // clipped to the window
+	uint64_t                          hold_ns      = 0; // flip held by a frame limit / pacer
+	uint64_t                          queue_age_ns = 0; // guest submit to CP start
+	uint64_t                          present_ns   = 0; // present interval seen in the window
+	uint32_t                          full_drains  = 0;
+	uint32_t                          unmaps       = 0;
+	uint32_t                          index        = 0;
 
 	[[nodiscard]] uint64_t Accounted() const noexcept {
 		uint64_t sum = 0;
@@ -107,8 +108,9 @@ struct Frame {
 };
 
 struct Verdict {
-	Kind    kind   = Kind::Mixed;
-	uint8_t reason = 0; // SYNC: the top wait reason (Bucket index); HITCH: largest bucket (BucketCount = work)
+	Kind    kind = Kind::Mixed;
+	uint8_t reason =
+	    0; // SYNC: the top wait reason (Bucket index); HITCH: largest bucket (BucketCount = work)
 };
 
 // Index of the largest GPU-wait bucket (WaitDrain when all are zero).
@@ -143,8 +145,9 @@ struct Verdict {
 		return {};
 	}
 	if (samples >= kHitchMinFrames && median_ns != 0 &&
-	    f.window_ns > std::max<uint64_t>(static_cast<uint64_t>(kHitchFactor * static_cast<double>(median_ns)),
-	                                    median_ns + kHitchAddNs)) {
+	    f.window_ns >
+	        std::max<uint64_t>(static_cast<uint64_t>(kHitchFactor * static_cast<double>(median_ns)),
+	                           median_ns + kHitchAddNs)) {
 		return {Kind::Hitch, LargestBucket(f)};
 	}
 	if (static_cast<double>(f.hold_ns) >= kCapShare * W) {
@@ -157,7 +160,8 @@ struct Verdict {
 		return {Kind::Sync, TopWait(f)};
 	}
 	const auto cp = f.Work() + f.ns[static_cast<size_t>(Bucket::HeadWait)] +
-	                f.ns[static_cast<size_t>(Bucket::RecWait)] + f.ns[static_cast<size_t>(Bucket::Lock)];
+	                f.ns[static_cast<size_t>(Bucket::RecWait)] +
+	                f.ns[static_cast<size_t>(Bucket::Lock)];
 	if (static_cast<double>(cp) >= kCpShare * W) {
 		return {Kind::Cp, 0};
 	}
@@ -174,19 +178,24 @@ public:
 	void Add(uint64_t value) noexcept {
 		if (m_count == kMedianFrames) {
 			const auto old = m_order[m_next];
-			const auto at  = std::lower_bound(m_sorted.begin(), m_sorted.begin() + static_cast<long>(m_count), old);
+			const auto at  = std::lower_bound(m_sorted.begin(),
+			                                  m_sorted.begin() + static_cast<long>(m_count), old);
 			std::move(at + 1, m_sorted.begin() + static_cast<long>(m_count), at);
 			m_count--;
 		}
-		const auto at = std::lower_bound(m_sorted.begin(), m_sorted.begin() + static_cast<long>(m_count), value);
-		std::move_backward(at, m_sorted.begin() + static_cast<long>(m_count), m_sorted.begin() + static_cast<long>(m_count) + 1);
-		*at           = value;
+		const auto at = std::lower_bound(m_sorted.begin(),
+		                                 m_sorted.begin() + static_cast<long>(m_count), value);
+		std::move_backward(at, m_sorted.begin() + static_cast<long>(m_count),
+		                   m_sorted.begin() + static_cast<long>(m_count) + 1);
+		*at             = value;
 		m_order[m_next] = value;
-		m_next        = (m_next + 1) % kMedianFrames;
+		m_next          = (m_next + 1) % kMedianFrames;
 		m_count++;
 	}
 	[[nodiscard]] size_t   Size() const noexcept { return m_count; }
-	[[nodiscard]] uint64_t Median() const noexcept { return m_count == 0 ? 0 : m_sorted[m_count / 2]; }
+	[[nodiscard]] uint64_t Median() const noexcept {
+		return m_count == 0 ? 0 : m_sorted[m_count / 2];
+	}
 
 private:
 	std::array<uint64_t, kMedianFrames> m_sorted {};
@@ -216,9 +225,11 @@ public:
 		m_head.store(h + 1, std::memory_order_release);
 	}
 	// The latest interval end seen (0: nothing was ever pushed, i.e. no GPU-busy source).
-	[[nodiscard]] uint64_t NewestEnd() const noexcept { return m_newest.load(std::memory_order_relaxed); }
-	// Busy ns inside [ws, we): newest to oldest, stopping at the first interval that ended before the
-	// window; overlapping intervals are merged.
+	[[nodiscard]] uint64_t NewestEnd() const noexcept {
+		return m_newest.load(std::memory_order_relaxed);
+	}
+	// Busy ns inside [ws, we): newest to oldest, stopping at the first interval that ended before
+	// the window; overlapping intervals are merged.
 	[[nodiscard]] uint64_t Busy(uint64_t ws, uint64_t we) const noexcept {
 		if (we <= ws) {
 			return 0;
@@ -264,7 +275,8 @@ struct PendingFrame {
 class PendingQueue {
 public:
 	static constexpr size_t kCapacity = 4;
-	// Adds a closed frame and calls finalize(PendingFrame&) for every frame that is ready, in order.
+	// Adds a closed frame and calls finalize(PendingFrame&) for every frame that is ready, in
+	// order.
 	template <typename Fn>
 	void Push(const PendingFrame& frame, uint64_t newest_end, Fn&& finalize) {
 		for (size_t i = 0; i < m_count; i++) {
@@ -325,7 +337,8 @@ public:
 			m_stack[m_depth - 1].child += dur;
 		}
 	}
-	// Charges the open regions up to `now` and restarts them there (a frame boundary inside a region).
+	// Charges the open regions up to `now` and restarts them there (a frame boundary inside a
+	// region).
 	void Flush(uint64_t now) noexcept {
 		const uint32_t depth = std::min(m_depth, kMaxDepth);
 		for (uint32_t i = depth; i-- > 0;) {
@@ -343,8 +356,8 @@ public:
 	}
 	[[nodiscard]] uint32_t Depth() const noexcept { return m_depth; }
 	void                   ResetCounts() noexcept {
-        ns    = {};
-        calls = {};
+		ns    = {};
+		calls = {};
 	}
 
 	std::array<uint64_t, BucketCount> ns {};
@@ -360,7 +373,8 @@ private:
 	uint32_t                    m_depth = 0;
 };
 
-// KYTY_LIMITER value: unset/empty = default, "0", "off", "false", "no" (any case) = off, anything else on.
+// KYTY_LIMITER value: unset/empty = default, "0", "off", "false", "no" (any case) = off, anything
+// else on.
 [[nodiscard]] inline int ParseSwitch(const char* value) noexcept {
 	if (value == nullptr || value[0] == '\0') {
 		return -1;
@@ -390,12 +404,13 @@ struct Packed {
 	uint64_t a[4] {};
 };
 struct Event1 {
-	uint64_t frame = 0, window_us = 0, work_us = 0, wait_us = 0, guest_us = 0, gpu_us = 0, hold_us = 0;
+	uint64_t frame = 0, window_us = 0, work_us = 0, wait_us = 0, guest_us = 0, gpu_us = 0,
+	         hold_us = 0;
 	uint8_t  verdict = 0, reason = 0, hitch = 0;
 };
 struct Event2 {
-	uint64_t top_wait_us = 0, full_drains = 0, unmaps = 0, compile_us = 0, lock_us = 0, queue_age_us = 0,
-	         guest_cpu_us = 0, present_us = 0, draws = 0;
+	uint64_t top_wait_us = 0, full_drains = 0, unmaps = 0, compile_us = 0, lock_us = 0,
+	         queue_age_us = 0, guest_cpu_us = 0, present_us = 0, draws = 0;
 };
 
 // a0 frame (low 40 bits) | hitch bucket << 40 | top reason << 48 | verdict << 56
@@ -506,16 +521,16 @@ public:
 	[[nodiscard]] bool Empty() const noexcept { return frames == 0; }
 	void               Reset() noexcept { *this = Summary(); }
 
-	uint64_t                           frames = 0, wall_ns = 0, work_ns = 0, gpu_ns = 0, queue_age_ns = 0;
-	uint64_t                           full_drains = 0, unmaps = 0;
-	std::array<uint64_t, BucketCount>  bucket_ns {};
-	std::array<uint64_t, 8>            kinds {};
-	std::array<uint64_t, kWaitReasons> sync_reason {};
+	uint64_t frames = 0, wall_ns = 0, work_ns = 0, gpu_ns = 0, queue_age_ns = 0;
+	uint64_t full_drains = 0, unmaps = 0;
+	std::array<uint64_t, BucketCount>     bucket_ns {};
+	std::array<uint64_t, 8>               kinds {};
+	std::array<uint64_t, kWaitReasons>    sync_reason {};
 	std::array<uint64_t, BucketCount + 1> hitch_cause {};
-	std::array<double, kMaxIntervals>  intervals_us {};
-	size_t                             n_intervals = 0;
-	bool                               gpu_source  = false; // a GPU-busy interval was ever seen
-	uint64_t                           csv_dropped = 0;
+	std::array<double, kMaxIntervals>     intervals_us {};
+	size_t                                n_intervals = 0;
+	bool                                  gpu_source  = false; // a GPU-busy interval was ever seen
+	uint64_t                              csv_dropped = 0;
 };
 
 struct IntervalStats {
@@ -531,10 +546,12 @@ struct IntervalStats {
 	std::array<double, Summary::kMaxIntervals> sorted {};
 	std::copy(us, us + n, sorted.begin());
 	std::sort(sorted.begin(), sorted.begin() + static_cast<long>(n));
-	const auto q = [&](double p) { return sorted[std::min(n - 1, static_cast<size_t>(p * static_cast<double>(n)))] / 1000.0; };
-	s.p50 = q(0.50);
-	s.p90 = q(0.90);
-	s.p99 = q(0.99);
+	const auto q = [&](double p) {
+		return sorted[std::min(n - 1, static_cast<size_t>(p * static_cast<double>(n)))] / 1000.0;
+	};
+	s.p50      = q(0.50);
+	s.p90      = q(0.90);
+	s.p99      = q(0.99);
 	double sum = 0, jd = 0;
 	for (size_t i = 0; i < n; i++) {
 		sum += us[i];
@@ -557,11 +574,11 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 	if (s.frames == 0) {
 		return std::snprintf(out, cap, "Limiter 10s: frames 0");
 	}
-	const double n   = static_cast<double>(s.frames);
-	const auto   pc  = [&](uint64_t c) { return 100.0 * static_cast<double>(c) / n; };
-	const auto   ms  = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / n; };
-	const auto   k   = [&](Kind kind) { return s.kinds[static_cast<size_t>(kind)]; };
-	const auto   top = [&](size_t i) { return s.hitch_cause[i]; };
+	const double n     = static_cast<double>(s.frames);
+	const auto   pc    = [&](uint64_t c) { return 100.0 * static_cast<double>(c) / n; };
+	const auto   ms    = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / n; };
+	const auto   k     = [&](Kind kind) { return s.kinds[static_cast<size_t>(kind)]; };
+	const auto   top   = [&](size_t i) { return s.hitch_cause[i]; };
 	uint64_t     waits = 0;
 	for (size_t i = 0; i < kWaitReasons; i++) {
 		waits += s.bucket_ns[i];
@@ -570,54 +587,74 @@ inline int FormatSummary(const Summary& s, char* out, size_t cap) noexcept {
 	char       gpu[48];
 	if (s.gpu_source) {
 		std::snprintf(gpu, sizeof(gpu), "%.2f (%.0f%%)", ms(s.gpu_ns),
-		              s.wall_ns != 0 ? 100.0 * static_cast<double>(s.gpu_ns) / static_cast<double>(s.wall_ns) : 0.0);
+		              s.wall_ns != 0
+		                  ? 100.0 * static_cast<double>(s.gpu_ns) / static_cast<double>(s.wall_ns)
+		                  : 0.0);
 	} else {
 		std::snprintf(gpu, sizeof(gpu), "n/a");
 	}
 	return std::snprintf(
 	    out, cap,
-	    "Limiter 10s: frames %llu wall %.2f ms/frame | GPU %.0f%% CP %.0f%% SYNC %.0f%% (drain %.0f other %.0f unmap %.0f bda %.0f) "
-	    "GUEST %.0f%% CAP %.0f%% MIXED %.0f%% HITCH %llu (top: compile %llu, unmap %llu) | work %.2f waits %.2f idle %.2f "
-	    "starved %.2f lead %.2f gpu %s ms/frame | interval p50 %.2f p90 %.2f p99 %.2f sd %.2f judder %.2f ms | "
+	    "Limiter 10s: frames %llu wall %.2f ms/frame | GPU %.0f%% CP %.0f%% SYNC %.0f%% (drain "
+	    "%.0f other %.0f unmap %.0f bda %.0f) "
+	    "GUEST %.0f%% CAP %.0f%% MIXED %.0f%% HITCH %llu (top: compile %llu, unmap %llu) | work "
+	    "%.2f waits %.2f idle %.2f "
+	    "starved %.2f lead %.2f gpu %s ms/frame | interval p50 %.2f p90 %.2f p99 %.2f sd %.2f "
+	    "judder %.2f ms | "
 	    "queue_age %.2f ms | full drains/f %.2f unmaps/f %.2f | intervals %zu csv dropped %llu",
-	    static_cast<unsigned long long>(s.frames), ms(s.wall_ns), pc(k(Kind::Gpu)), pc(k(Kind::Cp)), pc(k(Kind::Sync)),
-	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitDrain)]), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitOther)]),
-	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitUnmap)]), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitBda)]),
-	    pc(k(Kind::Guest)), pc(k(Kind::Cap)),
-	    pc(k(Kind::Mixed)), static_cast<unsigned long long>(k(Kind::Hitch)),
+	    static_cast<unsigned long long>(s.frames), ms(s.wall_ns), pc(k(Kind::Gpu)), pc(k(Kind::Cp)),
+	    pc(k(Kind::Sync)), pc(s.sync_reason[static_cast<size_t>(Bucket::WaitDrain)]),
+	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitOther)]),
+	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitUnmap)]),
+	    pc(s.sync_reason[static_cast<size_t>(Bucket::WaitBda)]), pc(k(Kind::Guest)),
+	    pc(k(Kind::Cap)), pc(k(Kind::Mixed)), static_cast<unsigned long long>(k(Kind::Hitch)),
 	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::Compile))),
-	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::WaitUnmap))), ms(s.work_ns), ms(waits),
-	    ms(s.bucket_ns[static_cast<size_t>(Bucket::Idle)]), ms(s.bucket_ns[static_cast<size_t>(Bucket::Starved)]),
-	    ms(s.bucket_ns[static_cast<size_t>(Bucket::WaitLead)]), gpu, st.p50, st.p90,
-	    st.p99, st.sd, st.judder, ms(s.queue_age_ns), static_cast<double>(s.full_drains) / n,
-	    static_cast<double>(s.unmaps) / n, s.n_intervals, static_cast<unsigned long long>(s.csv_dropped));
+	    static_cast<unsigned long long>(top(static_cast<size_t>(Bucket::WaitUnmap))), ms(s.work_ns),
+	    ms(waits), ms(s.bucket_ns[static_cast<size_t>(Bucket::Idle)]),
+	    ms(s.bucket_ns[static_cast<size_t>(Bucket::Starved)]),
+	    ms(s.bucket_ns[static_cast<size_t>(Bucket::WaitLead)]), gpu, st.p50, st.p90, st.p99, st.sd,
+	    st.judder, ms(s.queue_age_ns), static_cast<double>(s.full_drains) / n,
+	    static_cast<double>(s.unmaps) / n, s.n_intervals,
+	    static_cast<unsigned long long>(s.csv_dropped));
 }
 
 // One CSV row per frame (header: CsvHeader).
 [[nodiscard]] inline const char* CsvHeader() noexcept {
-	return "frame,verdict,reason,window_us,work_us,wait_drain_us,wait_unmap_us,wait_occlusion_us,wait_predication_us,"
-	       "wait_gds_us,wait_other_us,wait_bda_us,wait_lead_us,idle_us,blocked_us,starved_us,headwait_us,recwait_us,compile_us,"
+	return "frame,verdict,reason,window_us,work_us,wait_drain_us,wait_unmap_us,wait_occlusion_us,"
+	       "wait_predication_us,"
+	       "wait_gds_us,wait_other_us,wait_bda_us,wait_lead_us,idle_us,blocked_us,starved_us,"
+	       "headwait_us,recwait_us,compile_us,"
 	       "lock_us,gpu_us,hold_us,queue_age_us,present_us,full_drains,unmaps";
 }
 inline int FormatCsv(const Frame& f, const Verdict& v, char* out, size_t cap) noexcept {
-	const char* reason = v.kind == Kind::Sync   ? BucketName(v.reason)
+	const char* reason = v.kind == Kind::Sync    ? BucketName(v.reason)
 	                     : v.kind == Kind::Hitch ? BucketName(v.reason)
 	                                             : "-";
 	return std::snprintf(
-	    out, cap, "%u,%s,%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u",
+	    out, cap,
+	    "%u,%s,%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%"
+	    "llu,%llu,%llu,%llu,%llu,%u,%u",
 	    f.index, KindName(v.kind), reason, static_cast<unsigned long long>(f.window_ns / 1000),
 	    static_cast<unsigned long long>(f.Work() / 1000),
-	    static_cast<unsigned long long>(f.ns[0] / 1000), static_cast<unsigned long long>(f.ns[1] / 1000),
-	    static_cast<unsigned long long>(f.ns[2] / 1000), static_cast<unsigned long long>(f.ns[3] / 1000),
-	    static_cast<unsigned long long>(f.ns[4] / 1000), static_cast<unsigned long long>(f.ns[5] / 1000),
-	    static_cast<unsigned long long>(f.ns[6] / 1000), static_cast<unsigned long long>(f.ns[7] / 1000),
-	    static_cast<unsigned long long>(f.ns[8] / 1000), static_cast<unsigned long long>(f.ns[9] / 1000),
-	    static_cast<unsigned long long>(f.ns[10] / 1000), static_cast<unsigned long long>(f.ns[11] / 1000),
-	    static_cast<unsigned long long>(f.ns[12] / 1000), static_cast<unsigned long long>(f.ns[13] / 1000),
+	    static_cast<unsigned long long>(f.ns[0] / 1000),
+	    static_cast<unsigned long long>(f.ns[1] / 1000),
+	    static_cast<unsigned long long>(f.ns[2] / 1000),
+	    static_cast<unsigned long long>(f.ns[3] / 1000),
+	    static_cast<unsigned long long>(f.ns[4] / 1000),
+	    static_cast<unsigned long long>(f.ns[5] / 1000),
+	    static_cast<unsigned long long>(f.ns[6] / 1000),
+	    static_cast<unsigned long long>(f.ns[7] / 1000),
+	    static_cast<unsigned long long>(f.ns[8] / 1000),
+	    static_cast<unsigned long long>(f.ns[9] / 1000),
+	    static_cast<unsigned long long>(f.ns[10] / 1000),
+	    static_cast<unsigned long long>(f.ns[11] / 1000),
+	    static_cast<unsigned long long>(f.ns[12] / 1000),
+	    static_cast<unsigned long long>(f.ns[13] / 1000),
 	    static_cast<unsigned long long>(f.ns[14] / 1000),
-	    static_cast<unsigned long long>(f.gpu_busy_ns / 1000), static_cast<unsigned long long>(f.hold_ns / 1000),
-	    static_cast<unsigned long long>(f.queue_age_ns / 1000), static_cast<unsigned long long>(f.present_ns / 1000),
-	    f.full_drains, f.unmaps);
+	    static_cast<unsigned long long>(f.gpu_busy_ns / 1000),
+	    static_cast<unsigned long long>(f.hold_ns / 1000),
+	    static_cast<unsigned long long>(f.queue_age_ns / 1000),
+	    static_cast<unsigned long long>(f.present_ns / 1000), f.full_drains, f.unmaps);
 }
 
 } // namespace Libs::Graphics::LimiterLogic

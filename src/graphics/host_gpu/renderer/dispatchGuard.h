@@ -41,8 +41,8 @@ public:
 	            bool guard = true);
 	// Device address of the slot's copy of the record's raw counts (dwords 4-6).
 	[[nodiscard]] vk::DeviceAddress SlotThreads(const Slot& slot) const;
-	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: after Record into `slot`, prints `text` followed by
-	// the raw counts the GPU copied (" gpu XxYxZ") once the recording completed (stderr).
+	// nps5 ryindirect KYTY_INDIRECT_GPU_ARGS_LOG: after Record into `slot`, prints `text` followed
+	// by the raw counts the GPU copied (" gpu XxYxZ") once the recording completed (stderr).
 	void Trace(const Slot& slot, std::string text);
 
 private:

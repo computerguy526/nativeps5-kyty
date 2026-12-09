@@ -48,12 +48,11 @@ template <typename OnDropped>
 uint64_t DropGpuPages(MemoryTracker& tracker, RangeSet& gpu_modified_ranges, uint64_t vaddr,
                       uint64_t size, OnDropped&& on_dropped) {
 	uint64_t dropped = 0;
-	tracker.ForEachDownloadRange<true>(vaddr, size,
-	                                   [&](uint64_t address, uint64_t bytes) noexcept {
-		                                   on_dropped(address, bytes);
-		                                   gpu_modified_ranges.Subtract(address, bytes);
-		                                   dropped += bytes;
-	                                   });
+	tracker.ForEachDownloadRange<true>(vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
+		on_dropped(address, bytes);
+		gpu_modified_ranges.Subtract(address, bytes);
+		dropped += bytes;
+	});
 	tracker.MarkRegionAsCpuModified(vaddr, size);
 	return dropped;
 }

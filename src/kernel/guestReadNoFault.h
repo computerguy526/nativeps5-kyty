@@ -12,15 +12,16 @@
 #include <mach/mach_vm.h>
 #endif
 
-// nps5 ryP1 (KYTY_UNMAP_SAFE_READS, graphics/host_gpu/renderer/cache/unmapDrainDecision.h): a copy of
-// guest bytes on a Kyty thread that never faults. A buffer upload (BufferCache::UploadCopies ->
+// nps5 ryP1 (KYTY_UNMAP_SAFE_READS, graphics/host_gpu/renderer/cache/unmapDrainDecision.h): a copy
+// of guest bytes on a Kyty thread that never faults. A buffer upload (BufferCache::UploadCopies ->
 // LibKernel::Memory::GuestReadCopy) reads the guest view for bytes the host has not registered, or
 // registered without an alias. When the guest has just unmapped such a page (a 64 KiB ring page
-// between its unmap and its re-map), or Kyty watches it, that read faulted on the GPU thread: SIGBUS
-// in UploadCopies (decommitted page, ry_r3) or a tracker re-entry exit (watched page, inside the
-// upload callback). Here registered bytes with an alias are copied through it (as before), and every
-// other byte is read with mach_vm_read_overwrite, which reports an unreadable page instead of
-// faulting; such a page reads as zero (as a GPU read of unmapped memory gives nothing useful either).
+// between its unmap and its re-map), or Kyty watches it, that read faulted on the GPU thread:
+// SIGBUS in UploadCopies (decommitted page, ry_r3) or a tracker re-entry exit (watched page, inside
+// the upload callback). Here registered bytes with an alias are copied through it (as before), and
+// every other byte is read with mach_vm_read_overwrite, which reports an unreadable page instead of
+// faulting; such a page reads as zero (as a GPU read of unmapped memory gives nothing useful
+// either).
 namespace Common::GuestReadNoFault {
 
 // The read granularity for unreadable bytes: the largest host page we run on (16 KiB).
@@ -62,12 +63,12 @@ inline bool CopyNoFault(uint8_t* out, const uint8_t* src, uint64_t size) noexcep
 }
 
 // [vaddr, vaddr + size) of guest memory (no overflow; caller checked): bytes of registered ranges
-// with an alias through the alias, every other byte (not registered, or registered without an alias)
-// from the guest view `view(address)` with CopyNoFault. Caller holds the map's shared guard, so no
-// alias is freed while it is read. False when any byte read as zero.
+// with an alias through the alias, every other byte (not registered, or registered without an
+// alias) from the guest view `view(address)` with CopyNoFault. Caller holds the map's shared guard,
+// so no alias is freed while it is read. False when any byte read as zero.
 template <typename View>
-inline bool CopyUnlocked(const HostedRanges::Map& ranges, uint64_t vaddr, uint64_t size, uint8_t* out,
-                         View&& view) noexcept {
+inline bool CopyUnlocked(const HostedRanges::Map& ranges, uint64_t vaddr, uint64_t size,
+                         uint8_t* out, View&& view) noexcept {
 	bool           all     = true;
 	const uint64_t end     = vaddr + size;
 	uint64_t       current = vaddr;
@@ -81,9 +82,9 @@ inline bool CopyUnlocked(const HostedRanges::Map& ranges, uint64_t vaddr, uint64
 		}
 		if (it == ranges.end() || it->first > current) {
 			const uint64_t stop = it == ranges.end() ? end : std::min(end, it->first);
-			const bool     read = CopyNoFault(out + (current - vaddr), view(current), stop - current);
-			all                 = all && read;
-			current             = stop;
+			const bool read = CopyNoFault(out + (current - vaddr), view(current), stop - current);
+			all             = all && read;
+			current         = stop;
 			continue;
 		}
 		const auto offset = current - it->first;

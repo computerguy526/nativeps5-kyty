@@ -151,11 +151,12 @@ public:
 	static constexpr uint64_t BDA_TAG_COUNTER_WORD =
 	    BDA_WRITES_FAULT_BUFFER_SIZE / sizeof(uint32_t);
 	// KYTY_BDA_FENCE (nps5 ryfence): the witness after the tag counters: a u32 count, three spare
-	// words, then BDA_FENCE_WITNESS_ENTRIES entries of 8 words (ir/BdaFenceInfo.h). Constants of the
-	// generated shaders (the codegen fingerprint records them while the switch is on).
+	// words, then BDA_FENCE_WITNESS_ENTRIES entries of 8 words (ir/BdaFenceInfo.h). Constants of
+	// the generated shaders (the codegen fingerprint records them while the switch is on).
 	static constexpr uint64_t BDA_FENCE_WITNESS_WORD    = BDA_TAG_COUNTER_WORD + 4;
 	static constexpr uint64_t BDA_FENCE_WITNESS_ENTRIES = 16384;
-	static constexpr uint64_t BDA_FENCE_WITNESS_BYTES   = (4 + 8 * BDA_FENCE_WITNESS_ENTRIES) * sizeof(uint32_t);
+	static constexpr uint64_t BDA_FENCE_WITNESS_BYTES =
+	    (4 + 8 * BDA_FENCE_WITNESS_ENTRIES) * sizeof(uint32_t);
 	static constexpr uint64_t BDA_FENCE_FAULT_BUFFER_SIZE =
 	    BDA_FENCE_WITNESS_WORD * sizeof(uint32_t) + BDA_FENCE_WITNESS_BYTES;
 
@@ -169,7 +170,7 @@ public:
 	// nps5 host overwrite discard (hostOverwriteDiscard.h): the host overwrites every byte of these
 	// whole tracker pages next; GPU-written bytes there are dropped, not downloaded, and the pages
 	// become CPU-dirty. Any thread (GPU-dirty pages go through the GPU thread).
-	void                   DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
+	void DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
 	// Once per completed guest flip (any thread): the frame clock of hot-page detection.
 	void                   AdvanceFrame() noexcept;
 	// KYTY_INPLACE (inplaceHeap.h): a command-processor CPU write of guest memory (DMA_DATA) is
@@ -311,11 +312,12 @@ public:
 	// The command processor calls this right before it submits the current recording, between
 	// packets (GPU thread); never from inside another cache operation.
 	void IssueEagerReadbacks();
-	// KYTY_MOVIE_LEAN buffer settle (cache/settleBufferBytes.h; movieLean.h), at a flip (GPU thread, between
-	// packets): for each 4 KiB page of a read that failed a draw-prep certificate since the last sweep, drops the
-	// GPU-dirty marks of a page the CPU owns, and with `publish` queues a GPU-owned page that stayed refused and
-	// unwritten for a whole interval (with its writer complete and nothing pending) for an eager readback at the next
-	// submission (IssueEagerReadbacks). The kept pages are watched for GPU writes until the next sweep.
+	// KYTY_MOVIE_LEAN buffer settle (cache/settleBufferBytes.h; movieLean.h), at a flip (GPU
+	// thread, between packets): for each 4 KiB page of a read that failed a draw-prep certificate
+	// since the last sweep, drops the GPU-dirty marks of a page the CPU owns, and with `publish`
+	// queues a GPU-owned page that stayed refused and unwritten for a whole interval (with its
+	// writer complete and nothing pending) for an eager readback at the next submission
+	// (IssueEagerReadbacks). The kept pages are watched for GPU writes until the next sweep.
 	struct SettleBytesResult {
 		uint64_t pages         = 0; // distinct refused pages looked at
 		uint64_t dropped_pages = 0;
@@ -328,7 +330,8 @@ public:
 		uint64_t kept_written = 0;
 		uint64_t kept_image   = 0;
 		uint64_t kept_other   = 0;
-		// nps5 rylean3: the drain-window settle's part (KYTY_SETTLE_WINDOW_KB; SettleBufferBytes::SweepWindows).
+		// nps5 rylean3: the drain-window settle's part (KYTY_SETTLE_WINDOW_KB;
+		// SettleBufferBytes::SweepWindows).
 		uint64_t window_windows = 0;
 		uint64_t window_pages   = 0;
 		uint64_t window_queued  = 0;
@@ -336,11 +339,15 @@ public:
 		uint64_t window_kept    = 0;
 		uint64_t window_capped  = 0;
 	};
-	// min_quiet (KYTY_CERT_SETTLE_QUIET): consecutive quiet sweeps a GPU-owned page needs before it is published.
-	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish, uint32_t min_quiet = 1);
-	// nps5 ryvx (GPU thread, set once by the CertSettle sweep): KYTY_CERT_SETTLE_LOG lines left for publications
-	// (`log_lines`), and KYTY_CERT_SETTLE_GUARD: a publication writes back only bytes the backing still holds as at
-	// issue (a byte a non-faulting writer changed while the copy was in flight keeps the newer value).
+	// min_quiet (KYTY_CERT_SETTLE_QUIET): consecutive quiet sweeps a GPU-owned page needs before it
+	// is published.
+	SettleBytesResult SettleRefusedPages(std::span<const uint64_t> pages, bool publish,
+	                                     uint32_t min_quiet = 1);
+	// nps5 ryvx (GPU thread, set once by the CertSettle sweep): KYTY_CERT_SETTLE_LOG lines left for
+	// publications
+	// (`log_lines`), and KYTY_CERT_SETTLE_GUARD: a publication writes back only bytes the backing
+	// still holds as at issue (a byte a non-faulting writer changed while the copy was in flight
+	// keeps the newer value).
 	void ConfigureSettlePublish(uint32_t log_lines, bool guard) {
 		m_settle_log_budget = log_lines;
 		m_settle_guard      = guard;
@@ -349,9 +356,10 @@ public:
 	[[nodiscard]] uint64_t SettleCopies() const noexcept { return m_settle_copies; }
 	// nps5 rylean3: eager readbacks the drain-window settle's queue issued so far (GPU thread).
 	[[nodiscard]] uint64_t SettleWindowCopies() const noexcept { return m_settle_window_copies; }
-	// Diagnostics (KYTY_CERT_UNCLEAN_DIAG): the ownership of the tracker page holding `vaddr` as the settle sees it
-	// ("page 0x.. trk gpu 1 cpu 0 | dirty N B newest tick T done 1 | rb 0 pub 0 | watch quiet 0 | buf 0x..+0x..").
-	// GPU thread.
+	// Diagnostics (KYTY_CERT_UNCLEAN_DIAG): the ownership of the tracker page holding `vaddr` as
+	// the settle sees it
+	// ("page 0x.. trk gpu 1 cpu 0 | dirty N B newest tick T done 1 | rb 0 pub 0 | watch quiet 0 |
+	// buf 0x..+0x.."). GPU thread.
 	[[nodiscard]] std::string DescribeSettlePage(uint64_t vaddr);
 	// True once after a recorded writer of a page the GPU thread reads back, outside a rendering
 	// instance: the command processor then submits the recording right away, so the producer runs
@@ -525,10 +533,11 @@ public:
 	// while it is unchanged KnownFill answers every range as it did (KYTY_DRAW_SEQUENCE_FAST).
 	[[nodiscard]] std::optional<uint32_t> KnownFill(uint64_t vaddr, uint64_t size,
 	                                                uint64_t& generation) const;
-	// nps5 layerclr KYTY_CMASK_FILL_CLEAR (cmaskFillClear.h): KnownFill(vaddr, size); when that word
-	// is `want`, the range is also forgotten from the recorded fills (consumed: until a newer fill,
-	// the same question answers nothing). The parts of the fills outside the range stay.
-	[[nodiscard]] std::optional<uint32_t> TakeKnownFill(uint64_t vaddr, uint64_t size, uint32_t want);
+	// nps5 layerclr KYTY_CMASK_FILL_CLEAR (cmaskFillClear.h): KnownFill(vaddr, size); when that
+	// word is `want`, the range is also forgotten from the recorded fills (consumed: until a newer
+	// fill, the same question answers nothing). The parts of the fills outside the range stay.
+	[[nodiscard]] std::optional<uint32_t> TakeKnownFill(uint64_t vaddr, uint64_t size,
+	                                                    uint32_t want);
 	[[nodiscard]] uint64_t KnownFillGeneration() const noexcept {
 		return m_known_fill_generation.load(std::memory_order_acquire);
 	}
@@ -595,20 +604,22 @@ public:
 	// size); copies the encoder still holds back (KYTY_EMIT_SPLIT_COPIES) count as overlapping.
 	[[nodiscard]] bool StreamCopyPendingOverlap(uint64_t vaddr, uint64_t size);
 	// The recorder makes every pending deferred stream copy (it runs in stream order); no GPU wait.
-	void               DrainStreamCopiesForUnmap();
+	void DrainStreamCopiesForUnmap();
 	// A reader of guest memory =2 has no precise query for: upload DMA host copies, KYTY_INPLACE
 	// windows, KYTY_BDA_LIVE_PAGES imported backing (the unmap keeps the full drain).
 	[[nodiscard]] bool HasUncheckedGuestReaders() const;
-	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h), GPU thread: the GPU-dirty bytes of a guest
-	// unmap's range, one part per cache buffer it touches. UnmapDirtyGather fills `parts` and returns the worst class,
-	// `unbacked` (no 16 KiB page under the parts' GPU-dirty bytes has a backing) and the newest writer tick.
+	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h), GPU thread: the GPU-dirty
+	// bytes of a guest unmap's range, one part per cache buffer it touches. UnmapDirtyGather fills
+	// `parts` and returns the worst class, `unbacked` (no 16 KiB page under the parts' GPU-dirty
+	// bytes has a backing) and the newest writer tick.
 	struct UnmapPart {
-		uint64_t                                   begin = 0, end = 0; // guest range of the part
-		BufferId                                   buffer {};
-		uint64_t                                   buffer_begin = 0; // the buffer's guest address
-		UnmapHostReadback::PartFacts               facts;
-		UnmapHostReadback::Class                   cls = UnmapHostReadback::Class::Clean;
-		std::vector<std::pair<uint64_t, uint64_t>> ranges; // (buffer offset, size) of exact GPU-dirty bytes
+		uint64_t                     begin = 0, end = 0; // guest range of the part
+		BufferId                     buffer {};
+		uint64_t                     buffer_begin = 0; // the buffer's guest address
+		UnmapHostReadback::PartFacts facts;
+		UnmapHostReadback::Class     cls = UnmapHostReadback::Class::Clean;
+		std::vector<std::pair<uint64_t, uint64_t>>
+		    ranges; // (buffer offset, size) of exact GPU-dirty bytes
 	};
 	struct UnmapGathered {
 		UnmapHostReadback::Class worst       = UnmapHostReadback::Class::Clean;
@@ -618,31 +629,36 @@ public:
 		uint64_t                 known       = 0;
 		uint64_t                 first_dirty = 0; // first GPU-dirty byte (writer naming)
 	};
-	[[nodiscard]] UnmapGathered UnmapDirtyGather(uint64_t vaddr, uint64_t size, std::vector<UnmapPart>& parts);
-	// The action for the gathered parts: HostCopy (KYTY_FAULT_HOST_READBACK's copy, mode 1, per part), WaitThenCopy
-	// (mode 2: wait for the part's newest writer, then copy) or Drop (DropGpuPages over [vaddr, vaddr + size)).
-	// true: the range has no GPU-owned tracker page left (no full drain needed); bytes / wait_ns accumulate.
-	[[nodiscard]] bool UnmapDirtyExecute(uint64_t vaddr, uint64_t size, std::vector<UnmapPart>& parts,
+	[[nodiscard]] UnmapGathered UnmapDirtyGather(uint64_t vaddr, uint64_t size,
+	                                             std::vector<UnmapPart>& parts);
+	// The action for the gathered parts: HostCopy (KYTY_FAULT_HOST_READBACK's copy, mode 1, per
+	// part), WaitThenCopy (mode 2: wait for the part's newest writer, then copy) or Drop
+	// (DropGpuPages over [vaddr, vaddr + size)). true: the range has no GPU-owned tracker page left
+	// (no full drain needed); bytes / wait_ns accumulate.
+	[[nodiscard]] bool UnmapDirtyExecute(uint64_t vaddr, uint64_t size,
+	                                     std::vector<UnmapPart>&   parts,
 	                                     UnmapHostReadback::Action action, uint64_t& copied_bytes,
 	                                     uint64_t& dropped_bytes, uint64_t& wait_ns);
-	// verify: (address, bytes) the host copy would publish, read from the device buffers after the queued writers'
-	// waits; UnmapDirtyCompare reads them again (after the drain) and returns the differing bytes. unreadable: a part's
-	// buffer could not be read on the host.
+	// verify: (address, bytes) the host copy would publish, read from the device buffers after the
+	// queued writers' waits; UnmapDirtyCompare reads them again (after the drain) and returns the
+	// differing bytes. unreadable: a part's buffer could not be read on the host.
 	struct UnmapSnapshot {
 		std::vector<std::pair<uint64_t, std::vector<uint8_t>>> bytes;
 		uint64_t                                               unreadable = 0;
 		uint64_t                                               wait_ns    = 0;
 	};
 	[[nodiscard]] UnmapSnapshot UnmapDirtySnapshot(const std::vector<UnmapPart>& parts);
-	[[nodiscard]] uint64_t      UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t& first_miss);
+	[[nodiscard]] uint64_t UnmapDirtyCompare(const UnmapSnapshot& snapshot, uint64_t& first_miss);
 	// Whether any 16 KiB guest page under the parts' GPU-dirty bytes has a backing now.
 	[[nodiscard]] bool UnmapDirtyBacked(const std::vector<UnmapPart>& parts) const;
-	// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_GPU_READS (pipeline/gatherGpuReads.h), GPU thread: [vaddr, vaddr + size) as a
-	// dispatch recorded now reads it (backing for pages the GPU does not own, the device buffer for GPU-owned pages whose
-	// writers completed). false: not decidable (nothing written to data is meaningful).
+	// nps5 ryhitch2 KYTY_WRITE_RANGE_GATHER_GPU_READS (pipeline/gatherGpuReads.h), GPU thread:
+	// [vaddr, vaddr + size) as a dispatch recorded now reads it (backing for pages the GPU does not
+	// own, the device buffer for GPU-owned pages whose writers completed). false: not decidable
+	// (nothing written to data is meaningful).
 	[[nodiscard]] bool TryReadGpuView(uint64_t vaddr, void* data, uint64_t size);
 	// The newest recorded GPU buffer write over `vaddr` (KYTY_CP_FAULT_WRITERS=1): false when none.
-	[[nodiscard]] bool NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const;
+	[[nodiscard]] bool NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind,
+	                                  uint64_t& tick) const;
 	// GPU thread (KYTY_DIRECT_READ_WAIT): waits until no queued backing publication covers the
 	// range, so a direct read of guest memory sees the bytes a download in flight is about to
 	// publish.
@@ -747,7 +763,8 @@ public:
 	                     const BdaFence::Context* fence_context = nullptr);
 	// KYTY_BDA_FENCE: the mode, and the decoded static info of a program (null when it has none).
 	[[nodiscard]] static BdaFence::Mode BdaFenceMode();
-	[[nodiscard]] const BdaFence::Info* BdaFenceInfoOf(uint64_t shader_hash, const std::vector<uint32_t>& words);
+	[[nodiscard]] const BdaFence::Info* BdaFenceInfoOf(uint64_t                     shader_hash,
+	                                                   const std::vector<uint32_t>& words);
 	// KYTY_BDA_FENCE verify: a reader of guest memory (kind 0 readback, 1 CPU write, 2 raw read)
 	// over [vaddr, vaddr + size); counted by its age when it overlaps a program's latest fence.
 	void NoteBdaFenceReader(uint32_t kind, uint64_t vaddr, uint64_t size);
@@ -768,7 +785,9 @@ public:
 	void ProcessPendingBdaSettles(bool wait_oldest);
 	// nps5 lazyset: KYTY_BDA_LAZY_SETTLE (cache/bdaLazySettle.h). All GPU thread.
 	// The GPU-mapped ranges query (RenderContext::IsMapped): R1 predictions are clipped to it.
-	void SetBdaMappedQuery(std::function<bool(uint64_t, uint64_t)> mapped) { m_bda_mapped = std::move(mapped); }
+	void SetBdaMappedQuery(std::function<bool(uint64_t, uint64_t)> mapped) {
+		m_bda_mapped = std::move(mapped);
+	}
 	// R3: an end-of-pipe label recorded now must be deferred to the pending lazy settles' ticks
 	// (counted; in verify mode counts the labels the on mode would defer and returns false).
 	[[nodiscard]] bool BdaLazyLabelMustDefer();
@@ -786,9 +805,9 @@ private:
 	void SettleBdaWritesAsync(uint64_t shader_hash);
 	struct BdaLazyOps; // bufferCache.cpp: the bdaLazySettle.h Ops of this cache
 	friend struct BdaLazyOps;
-	[[nodiscard]] BdaLazySettle::Mode BdaLazyModeNow();
+	[[nodiscard]] BdaLazySettle::Mode    BdaLazyModeNow();
 	[[nodiscard]] BdaLazySettle::Pending PredictBdaLazy(uint64_t shader_hash);
-	void     SettleBdaWritesLazy(uint64_t shader_hash);
+	void                                 SettleBdaWritesLazy(uint64_t shader_hash);
 	uint32_t FinishBdaLazySettles(size_t wait_count, BdaLazySettle::Force why);
 	void     ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pending* prediction,
 	                        const FaultManager::BdaWrites& writes);
@@ -796,41 +815,46 @@ private:
 	// KYTY_BDA_FENCE (nps5 ryfence): per program the decoded static info, the witness of its last
 	// settle (the next certificate's candidate) and its latest certified fence (reader counters).
 	struct BdaFenceProgram {
-		bool                     decoded = false;
-		bool                     has_info = false;
-		BdaFence::Info           info;
-		BdaFence::Witness        last;
-		BdaFence::Fence          reader_fence;
-		uint64_t                 reader_since_ns = 0;
-		uint64_t                 settles = 0, valid = 0, misses = 0;
-		bool                     sticky  = false; // F7: a miss made the program synchronous for the run
-		bool                     image   = false; // the last certified fence overlapped a GPU-modified image
-		uint32_t                 diag_lines = 0;  // verify diagnostics lines printed for this program
+		bool              decoded  = false;
+		bool              has_info = false;
+		BdaFence::Info    info;
+		BdaFence::Witness last;
+		BdaFence::Fence   reader_fence;
+		uint64_t          reader_since_ns = 0;
+		uint64_t          settles = 0, valid = 0, misses = 0;
+		bool              sticky = false; // F7: a miss made the program synchronous for the run
+		bool              image = false; // the last certified fence overlapped a GPU-modified image
+		uint32_t          diag_lines = 0; // verify diagnostics lines printed for this program
 		std::array<uint64_t, BdaFence::WhyCount> why {};
-		uint64_t                 fence_bytes = 0;
-		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: earlier valid witnesses (newest first, `last` not included).
+		uint64_t                                 fence_bytes = 0;
+		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: earlier valid witnesses (newest first, `last` not
+		// included).
 		BdaFence::WitnessHistory history;
 	};
 	struct BdaFenceCheck {
-		bool               active = false;
-		BdaFence::Why      why    = BdaFence::Why::First;
-		BdaFence::Fence    fence;
-		BdaFenceProgram*   program = nullptr;
+		bool             active = false;
+		BdaFence::Why    why    = BdaFence::Why::First;
+		BdaFence::Fence  fence;
+		BdaFenceProgram* program = nullptr;
 	};
 	BdaFenceCheck BdaFenceBefore(uint64_t shader_hash, const std::vector<uint32_t>& words,
 	                             const BdaFence::Context* context);
-	void          BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, const FaultManager::BdaWrites& writes,
-	                            const BdaFence::Context* context);
-	void          PrintBdaFenceLine();
-	// KYTY_BDA_FENCE=1: the lazy settle on a certified fence (bdaLazySettle.h RecordPending), and its
-	// finish (F7 miss check, the next witness). The record-time context of each pending one.
-	void SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check, const BdaFence::Context* context);
-	// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify (bdaFenceExact.h): the bytes outside a finished settle's fence.
+	void BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check,
+	                   const FaultManager::BdaWrites& writes, const BdaFence::Context* context);
+	void PrintBdaFenceLine();
+	// KYTY_BDA_FENCE=1: the lazy settle on a certified fence (bdaLazySettle.h RecordPending), and
+	// its finish (F7 miss check, the next witness). The record-time context of each pending one.
+	void SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceCheck& check,
+	                              const BdaFence::Context* context);
+	// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify (bdaFenceExact.h): the bytes outside a finished
+	// settle's fence.
 	void VerifyBdaFenceExact(const BdaLazySettle::Pending& pending);
-	// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify: after a synchronous settle that took only its own fence's bytes,
-	// the bytes of the written pages outside that fence (bdaFence.h OwnFence).
-	void VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written, const BdaFenceExact::Ranges& exact);
-	void BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes);
+	// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify: after a synchronous settle that took only its own
+	// fence's bytes, the bytes of the written pages outside that fence (bdaFence.h OwnFence).
+	void VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written,
+	                        const BdaFenceExact::Ranges& exact);
+	void BdaFenceFinishedLazy(const BdaLazySettle::Pending&  pending,
+	                          const FaultManager::BdaWrites& writes);
 	struct BdaFencePendingContext {
 		uint64_t          hash = 0, tick = 0;
 		BdaFence::Context context;
@@ -838,35 +862,42 @@ private:
 		bool              has_context = false;
 	};
 	std::deque<BdaFencePendingContext> m_bda_fence_pending;
-	BdaFence::FlipGate m_bda_flip_gate;
+	BdaFence::FlipGate                 m_bda_flip_gate;
+
 public:
 	// KYTY_BDA_FENCE=1: a lazy settle is pending (EOP interrupts then take the GPU-thread hop, F4).
-	[[nodiscard]] bool BdaFenceHasPending() const { return BdaFenceMode() == BdaFence::Mode::On && m_bda_lazy.HasPending(); }
-	// F5 flip gate (KYTY_BDA_FENCE_FLIP=gate): on, and whether this flip must wait for pending settles.
+	[[nodiscard]] bool BdaFenceHasPending() const {
+		return BdaFenceMode() == BdaFence::Mode::On && m_bda_lazy.HasPending();
+	}
+	// F5 flip gate (KYTY_BDA_FENCE_FLIP=gate): on, and whether this flip must wait for pending
+	// settles.
 	[[nodiscard]] static bool BdaFenceFlipGateMode();
-	[[nodiscard]] bool        BdaFenceFlipGated() const { return BdaFenceFlipGateMode() && BdaFenceHasPending(); }
-	void                      BdaFenceGateFlip(uint64_t request) {
+	[[nodiscard]] bool        BdaFenceFlipGated() const {
+		return BdaFenceFlipGateMode() && BdaFenceHasPending();
+	}
+	void BdaFenceGateFlip(uint64_t request) {
 		m_bda_flip_gate.Gate(request);
 		m_bda_fence_window.flips_gated++;
 	}
 	[[nodiscard]] BdaFence::FlipGate& BdaFenceFlipGate() { return m_bda_flip_gate; }
+
 private:
 	std::unordered_map<uint64_t, BdaFenceProgram> m_bda_fence_programs;
 	BdaFence::Counters                            m_bda_fence_window;
-	BdaFence::Counters                            m_bda_fence_last_window; // the window being printed
-	std::chrono::steady_clock::time_point         m_bda_fence_print {};
-	std::mutex                                    m_bda_fence_mutex; // reader fences and age counters
-	bool                                          m_bda_fence_certifying = false;
-	uint32_t                                      m_bda_fence_miss_lines = 0;
-	BdaLazySettle::Tracker                   m_bda_lazy;
-	BdaLazySettle::Mode                      m_bda_lazy_mode = BdaLazySettle::Mode::Off;
-	std::function<bool(uint64_t, uint64_t)>  m_bda_mapped;
-	std::chrono::steady_clock::time_point    m_bda_lazy_print {};
-	bool                                     m_bda_lazy_shadow_store = false; // verify: R3 label window
-	bool                                     m_bda_lazy_finishing    = false; // re-entry guard
+	BdaFence::Counters                      m_bda_fence_last_window; // the window being printed
+	std::chrono::steady_clock::time_point   m_bda_fence_print {};
+	std::mutex                              m_bda_fence_mutex; // reader fences and age counters
+	bool                                    m_bda_fence_certifying = false;
+	uint32_t                                m_bda_fence_miss_lines = 0;
+	BdaLazySettle::Tracker                  m_bda_lazy;
+	BdaLazySettle::Mode                     m_bda_lazy_mode = BdaLazySettle::Mode::Off;
+	std::function<bool(uint64_t, uint64_t)> m_bda_mapped;
+	std::chrono::steady_clock::time_point   m_bda_lazy_print {};
+	bool m_bda_lazy_shadow_store = false; // verify: R3 label window
+	bool m_bda_lazy_finishing    = false; // re-entry guard
 	// R2 publication tokens of pending lazy settles: their stores never refuse each other's
 	// pending ranges (FIFO finish = program order, the newer settle's stores land later).
-	std::vector<uint64_t>                    m_bda_lazy_tokens;
+	std::vector<uint64_t> m_bda_lazy_tokens;
 	[[nodiscard]] bool HasPendingBackingPublicationExcept(uint64_t vaddr, uint64_t size,
 	                                                      std::span<const uint64_t> tokens) const;
 	struct PendingBdaSettle {
@@ -902,8 +933,8 @@ private:
 		uint64_t    faults = 0, ns = 0, sample = 0, tick_delta = 0, reader = 0;
 		const char* kind        = "";
 		const char* reader_kind = "";
-		const char* site        = "-"; // WatchRange::CurrentCpReadSite at the first fault
-		uint64_t    detail      = 0;   // WatchRange::CurrentCpReadDetail (a program hash)
+		const char* site         = "-"; // WatchRange::CurrentCpReadSite at the first fault
+		uint64_t    detail       = 0;   // WatchRange::CurrentCpReadDetail (a program hash)
 		uint64_t    writer_vaddr = 0, writer_size = 0; // the matched writer's recorded range
 	};
 	std::vector<CpFaultWriter>                 m_cp_fault_writers;
@@ -1382,8 +1413,9 @@ private:
 	                                                  std::shared_ptr<SideReadback>& issued);
 	// Returns true when this call published the readback (false: it was already done).
 	bool CompleteSideReadback(SideReadback& readback);
-	// nps5 ryvx: the write-back of a settle publication that kept its issue-time backing (guard / log).
-	void PublishSettleReadback(const SideReadback& readback, const uint8_t* staged);
+	// nps5 ryvx: the write-back of a settle publication that kept its issue-time backing (guard /
+	// log).
+	void               PublishSettleReadback(const SideReadback& readback, const uint8_t* staged);
 	[[nodiscard]] bool OverlapsPendingSideReadback(uint64_t begin, uint64_t end) const;
 	// Every GPU-side write of cached buffer contents for a guest range (GPU thread).
 	void NoteBufferContentWrite(uint64_t vaddr, uint64_t size);
@@ -1880,7 +1912,7 @@ private:
 	size_t       m_write_tick_prune_size = 1024;
 	// Recording tick that holds an unbounded (address) GPU writer; 0 when none.
 	uint64_t     m_unbounded_write_tick  = 0;
-	BdaFence::UnboundedMark m_unbounded_mark; // nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED)
+	BdaFence::UnboundedMark            m_unbounded_mark; // nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED)
 	uint64_t     m_unbounded_write_serial = 0;
 	std::unique_ptr<SideReadbackState> m_side;
 	// Eager readback publication (GPU thread): read-hot pages, and the early-submission request a
@@ -1891,19 +1923,21 @@ private:
 	uint32_t           m_eager_flush_budget  = 0;
 	uint32_t           m_eager_flush_frame   = 0;
 	uint32_t           m_eager_flushes       = 0;
-	// KYTY_MOVIE_LEAN buffer settle (GPU thread): the pages the last sweep kept, watched for GPU writes, and the stuck
-	// pages waiting for the next submission's eager pass.
+	// KYTY_MOVIE_LEAN buffer settle (GPU thread): the pages the last sweep kept, watched for GPU
+	// writes, and the stuck pages waiting for the next submission's eager pass.
 	SettleBufferBytes::StuckWatch   m_settle_watch;
 	SettleBufferBytes::PublishQueue m_settle_publish;
 	uint64_t                        m_settle_copies = 0;
-	// nps5 rylean3: the drain-window settle (KYTY_SETTLE_WINDOW_KB, default off): the window pages' watch and queue.
+	// nps5 rylean3: the drain-window settle (KYTY_SETTLE_WINDOW_KB, default off): the window pages'
+	// watch and queue.
 	SettleBufferBytes::WindowWatch            m_settle_window_watch;
 	SettleBufferBytes::BasicPublishQueue<512> m_settle_window_publish;
 	uint64_t                                  m_settle_window_copies = 0;
-	// nps5 ryvx: ConfigureSettlePublish; m_settle_issuing is true while the settle queue offers its pages.
-	uint32_t                        m_settle_log_budget = 0;
-	bool                            m_settle_guard      = false;
-	bool                            m_settle_issuing    = false;
+	// nps5 ryvx: ConfigureSettlePublish; m_settle_issuing is true while the settle queue offers its
+	// pages.
+	uint32_t m_settle_log_budget = 0;
+	bool     m_settle_guard      = false;
+	bool     m_settle_issuing    = false;
 };
 
 } // namespace Libs::Graphics

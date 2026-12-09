@@ -36,23 +36,25 @@ struct Process {
 const Process& GetProcess() {
 	static const Process process = [] {
 		Process p;
-		p.cfg               = ParseConfig(RealEnv);
-		const char* asked   = std::getenv("KYTY_MOVIE_LEAN");
-		const bool  request = asked != nullptr && asked[0] != '\0' && !(asked[0] == '0' && asked[1] == '\0');
+		p.cfg             = ParseConfig(RealEnv);
+		const char* asked = std::getenv("KYTY_MOVIE_LEAN");
+		const bool  request =
+		    asked != nullptr && asked[0] != '\0' && !(asked[0] == '0' && asked[1] == '\0');
 		if (p.cfg.mode != Mode::Off) {
 			p.state = reinterpret_cast<StateFn>(dlsym(RTLD_DEFAULT, "nps5_host_movie_state"));
 			if (p.state == nullptr) {
 				p.cfg.mode    = Mode::Off;
-				p.cfg.refused = "the runtime exports no nps5_host_movie_state (a translation without the movie state)";
+				p.cfg.refused = "the runtime exports no nps5_host_movie_state (a translation "
+				                "without the movie state)";
 			}
 		}
 		p.on = p.cfg.mode != Mode::Off;
 		if (request) {
-			char rules[512] = "";
-			size_t used      = 0;
+			char   rules[512] = "";
+			size_t used       = 0;
 			for (const auto& r: p.cfg.keep_rt) {
-				const int n = std::snprintf(rules + used, sizeof(rules) - used, "%s%ux%u:%u", used != 0 ? "," : "",
-				                            r.w, r.h, r.format);
+				const int n = std::snprintf(rules + used, sizeof(rules) - used, "%s%ux%u:%u",
+				                            used != 0 ? "," : "", r.w, r.h, r.format);
 				if (n < 0 || static_cast<size_t>(n) >= sizeof(rules) - used) {
 					break;
 				}
@@ -61,25 +63,29 @@ const Process& GetProcess() {
 			char streams[256] = "";
 			used              = 0;
 			for (const auto& s: p.cfg.streams) {
-				const int n =
-				    std::snprintf(streams + used, sizeof(streams) - used, "%s%ux%u", used != 0 ? "," : "", s.w, s.h);
+				const int n = std::snprintf(streams + used, sizeof(streams) - used, "%s%ux%u",
+				                            used != 0 ? "," : "", s.w, s.h);
 				if (n < 0 || static_cast<size_t>(n) >= sizeof(streams) - used) {
 					break;
 				}
 				used += static_cast<size_t>(n);
 			}
 			if (p.on) {
-				std::printf("MovieLean: on, mode %u (%s), streams %s, keep targets %s, keep %zu hashes, drop %zu hashes, "
-				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms after an exit (reads %u, "
+				std::printf("MovieLean: on, mode %u (%s), streams %s, keep targets %s, keep %zu "
+				            "hashes, drop %zu hashes, "
+				            "enter after %u flips, stale after %u ms, trace %u, settle every %u ms "
+				            "after an exit (reads %u, "
 				            "buffers %u)\n",
 				            static_cast<unsigned>(p.cfg.mode),
-				            p.cfg.mode == Mode::Whitelist ? "draws by pass, dispatches by KEEP only"
-				                                          : "draws by pass, dispatches unless on DROP",
-				            streams[0] != '\0' ? streams : "any", rules[0] != '\0' ? rules : "-", p.cfg.keep.Size(),
-				            p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms, p.cfg.trace, p.cfg.settle_ms,
-				            p.cfg.settle_reads, p.cfg.settle_buffers);
+				            p.cfg.mode == Mode::Whitelist
+				                ? "draws by pass, dispatches by KEEP only"
+				                : "draws by pass, dispatches unless on DROP",
+				            streams[0] != '\0' ? streams : "any", rules[0] != '\0' ? rules : "-",
+				            p.cfg.keep.Size(), p.cfg.drop.Size(), p.cfg.enter_flips, p.cfg.stale_ms,
+				            p.cfg.trace, p.cfg.settle_ms, p.cfg.settle_reads, p.cfg.settle_buffers);
 			} else {
-				std::printf("MovieLean: off (%s)\n", p.cfg.refused != nullptr ? p.cfg.refused : "?");
+				std::printf("MovieLean: off (%s)\n",
+				            p.cfg.refused != nullptr ? p.cfg.refused : "?");
 			}
 			std::fflush(stdout);
 		}
@@ -92,36 +98,38 @@ const Process& GetProcess() {
 std::atomic<bool>     g_lean {false};
 std::atomic<uint64_t> g_last_flip_ns {0};
 
-// Guest shader address -> hash of the program last prepared from it (direct mapped; an overwritten slot only turns a
-// hash unknown, and an unknown dispatch runs).
+// Guest shader address -> hash of the program last prepared from it (direct mapped; an overwritten
+// slot only turns a hash unknown, and an unknown dispatch runs).
 struct ShaderSlot {
 	std::atomic<uint64_t> address {0};
 	std::atomic<uint64_t> hash {0};
 };
-constexpr uint32_t                     ShaderSlots = 8192;
-std::array<ShaderSlot, ShaderSlots>    g_shaders;
-constexpr uint32_t ShaderIndex(uint64_t address) {
+constexpr uint32_t                  ShaderSlots = 8192;
+std::array<ShaderSlot, ShaderSlots> g_shaders;
+constexpr uint32_t                  ShaderIndex(uint64_t address) {
 	return static_cast<uint32_t>(((address >> 8u) ^ (address >> 21u)) & (ShaderSlots - 1u));
 }
 
 // Counters (front threads and the resolver).
 struct AtomicCounters {
-	std::atomic<uint64_t> draws_kept {0}, draws_dropped {0}, dispatches_kept {0}, dispatches_dropped {0},
-	    cs_unknown {0};
-	std::atomic<uint64_t> eop {0}, release_mem {0}, event_write {0}, write_data {0}, dma {0}, waits {0},
-	    waits_suspended {0}, flips_executed {0}, draws_executed {0}, dispatches_executed {0};
+	std::atomic<uint64_t> draws_kept {0}, draws_dropped {0}, dispatches_kept {0},
+	    dispatches_dropped {0}, cs_unknown {0};
+	std::atomic<uint64_t> eop {0}, release_mem {0}, event_write {0}, write_data {0}, dma {0},
+	    waits {0}, waits_suspended {0}, flips_executed {0}, draws_executed {0},
+	    dispatches_executed {0};
 	std::atomic<uint64_t> settle_sweeps {0}, settle_images {0}, settle_bytes {0}, settle_reads {0};
 	std::atomic<uint64_t> settle_buffer_pages {0}, settle_buffer_drops {0}, settle_buffer_bytes {0},
 	    settle_buffer_queued {0}, settle_buffer_copies {0};
 };
 AtomicCounters g_counts;
 
-// Lean exit settle: sweeps the front asked for (any thread reads) and the resolver's count of those it ran.
+// Lean exit settle: sweeps the front asked for (any thread reads) and the resolver's count of those
+// it ran.
 std::atomic<uint64_t> g_settle_requested {0};
 std::atomic<bool>     g_settle_armed {false};
 uint64_t              g_settle_taken = 0; // resolver (GPU thread) only
-uint64_t              g_settle_copies_seen = 0; // resolver: BufferCache::SettleCopies at the last sweep
-UncleanReads          g_unclean_reads;    // GPU thread only
+uint64_t     g_settle_copies_seen    = 0; // resolver: BufferCache::SettleCopies at the last sweep
+UncleanReads g_unclean_reads;             // GPU thread only
 
 // Graphics-front state (the front thread; the mutex orders it with the trace of other fronts).
 struct FrontState {
@@ -132,16 +140,16 @@ struct FrontState {
 	Counters   window; // gate and pass counts of the current 10 s
 	uint64_t   window_start = 0;
 	MovieWord  movie;
-	uint32_t   lean_frames  = 0; // lean flips since the last entry
-	uint32_t   traced       = 0; // traced frames so far
+	uint32_t   lean_frames = 0; // lean flips since the last entry
+	uint32_t   traced      = 0; // traced frames so far
 	// trace of the current frame
-	std::atomic<bool> tracing {false};
-	uint32_t trace_id = 0;
-	uint32_t trace_index = 0;
-	bool     seg_open = false;
-	uint64_t seg_key  = 0;
-	DrawFacts seg_facts;
-	uint32_t  seg_draws = 0, seg_kept = 0;
+	std::atomic<bool>       tracing {false};
+	uint32_t                trace_id    = 0;
+	uint32_t                trace_index = 0;
+	bool                    seg_open    = false;
+	uint64_t                seg_key     = 0;
+	DrawFacts               seg_facts;
+	uint32_t                seg_draws = 0, seg_kept = 0;
 	std::array<uint64_t, 4> seg_vs {}, seg_ps {};
 	uint32_t                seg_nvs = 0, seg_nps = 0;
 };
@@ -165,13 +173,13 @@ void FlushSegment(FrontState& s) {
 	if (!s.seg_open) {
 		return;
 	}
-	s.seg_open = false;
-	char targets[160] = "";
-	size_t used       = 0;
+	s.seg_open          = false;
+	char   targets[160] = "";
+	size_t used         = 0;
 	for (uint32_t i = 0; i < s.seg_facts.color_count; i++) {
 		const auto& t = s.seg_facts.colors[i];
-		const int   n = std::snprintf(targets + used, sizeof(targets) - used, "%s%ux%u:%u", i != 0 ? "," : "", t.w,
-		                              t.h, t.format);
+		const int   n = std::snprintf(targets + used, sizeof(targets) - used, "%s%ux%u:%u",
+		                              i != 0 ? "," : "", t.w, t.h, t.format);
 		if (n < 0 || static_cast<size_t>(n) >= sizeof(targets) - used) {
 			break;
 		}
@@ -181,16 +189,17 @@ void FlushSegment(FrontState& s) {
 	char ps[80] = "";
 	used        = 0;
 	for (uint32_t i = 0; i < s.seg_nvs; i++) {
-		used += static_cast<size_t>(
-		    std::snprintf(vs + used, sizeof(vs) - used, "%s%016" PRIx64, i != 0 ? "," : "", s.seg_vs[i]));
+		used += static_cast<size_t>(std::snprintf(vs + used, sizeof(vs) - used, "%s%016" PRIx64,
+		                                          i != 0 ? "," : "", s.seg_vs[i]));
 	}
 	used = 0;
 	for (uint32_t i = 0; i < s.seg_nps; i++) {
-		used += static_cast<size_t>(
-		    std::snprintf(ps + used, sizeof(ps) - used, "%s%016" PRIx64, i != 0 ? "," : "", s.seg_ps[i]));
+		used += static_cast<size_t>(std::snprintf(ps + used, sizeof(ps) - used, "%s%016" PRIx64,
+		                                          i != 0 ? "," : "", s.seg_ps[i]));
 	}
-	std::printf("MovieLeanTrace t%u #%u draws %u kept %u targets %s vs %s ps %s %s\n", s.trace_id, s.trace_index++,
-	            s.seg_draws, s.seg_kept, targets[0] != '\0' ? targets : "depth-only", vs[0] != '\0' ? vs : "-",
+	std::printf("MovieLeanTrace t%u #%u draws %u kept %u targets %s vs %s ps %s %s\n", s.trace_id,
+	            s.trace_index++, s.seg_draws, s.seg_kept,
+	            targets[0] != '\0' ? targets : "depth-only", vs[0] != '\0' ? vs : "-",
 	            ps[0] != '\0' ? ps : "-",
 	            s.seg_kept == s.seg_draws ? "K" : (s.seg_kept == 0 ? "D" : "mixed"));
 }
@@ -213,7 +222,8 @@ struct TargetProbe {
 		return rt.info.format != Prospero::ChannelLayout::kInvalid;
 	}
 	[[nodiscard]] static uint32_t Format(const HW::RenderTarget& rt) {
-		return TextureRenderTargetFormatNumber(rt.info.format, rt.info.channel_type, rt.info.channel_order);
+		return TextureRenderTargetFormatNumber(rt.info.format, rt.info.channel_type,
+		                                       rt.info.channel_order);
 	}
 };
 
@@ -263,12 +273,12 @@ void OnFrontFlip() {
 	if (!process.on) {
 		return;
 	}
-	auto&            s = Front();
+	auto&           s = Front();
 	std::lock_guard lock(s.mutex);
-	const auto       now  = NowNs();
-	const auto       word = process.state();
-	const auto       step = s.gate.OnFlip(process.cfg, word, now);
-	s.movie               = DecodeWord(word);
+	const auto      now  = NowNs();
+	const auto      word = process.state();
+	const auto      step = s.gate.OnFlip(process.cfg, word, now);
+	s.movie              = DecodeWord(word);
 	g_last_flip_ns.store(now, std::memory_order_relaxed);
 	g_lean.store(step.lean, std::memory_order_relaxed);
 	// The flip ends the frame's last pass and its trace.
@@ -279,8 +289,8 @@ void OnFrontFlip() {
 		std::fflush(stdout);
 		s.tracing.store(false, std::memory_order_relaxed);
 	}
-	// The buffer settle notes refused reads from the first lean flip on: the pages refused while lean are what the
-	// exit sweep starts watching.
+	// The buffer settle notes refused reads from the first lean flip on: the pages refused while
+	// lean are what the exit sweep starts watching.
 	if (step.lean && process.cfg.settle_buffers != 0 && process.cfg.settle_ms != 0 &&
 	    !g_settle_armed.load(std::memory_order_relaxed)) {
 		g_settle_armed.store(true, std::memory_order_relaxed);
@@ -292,8 +302,9 @@ void OnFrontFlip() {
 		g_settle_requested.fetch_add(1, std::memory_order_release);
 	}
 	if (step.entered || step.exited) {
-		std::printf("MovieLean: %s (movie %ux%u serial %u, %u lean flips before)\n", step.entered ? "enter" : "exit",
-		            s.movie.width, s.movie.height, s.movie.serial, step.exited ? s.lean_frames : 0u);
+		std::printf("MovieLean: %s (movie %ux%u serial %u, %u lean flips before)\n",
+		            step.entered ? "enter" : "exit", s.movie.width, s.movie.height, s.movie.serial,
+		            step.exited ? s.lean_frames : 0u);
 		std::fflush(stdout);
 	}
 	s.window.flips++;
@@ -307,38 +318,40 @@ void OnFrontFlip() {
 		s.trace_id    = ++s.traced;
 		s.trace_index = 0;
 		s.seg_open    = false;
-		std::printf("MovieLeanTrace t%u begin: movie %ux%u serial %u\n", s.trace_id, s.movie.width, s.movie.height,
-		            s.movie.serial);
+		std::printf("MovieLeanTrace t%u begin: movie %ux%u serial %u\n", s.trace_id, s.movie.width,
+		            s.movie.height, s.movie.serial);
 	}
 	if (s.window_start == 0) {
 		s.window_start = now;
 	}
 	if (now - s.window_start >= 10'000'000'000u) {
-		Counters c          = s.window;
-		c.passes_kept       = s.tally.kept;
-		c.passes_skipped    = s.tally.skipped;
-		s.tally.kept        = 0;
-		s.tally.skipped     = 0;
-		const auto take     = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
-		c.draws_kept        = take(g_counts.draws_kept);
-		c.draws_dropped     = take(g_counts.draws_dropped);
-		c.dispatches_kept   = take(g_counts.dispatches_kept);
-		c.dispatches_dropped = take(g_counts.dispatches_dropped);
-		c.cs_unknown        = take(g_counts.cs_unknown);
-		c.eop               = take(g_counts.eop);
-		c.release_mem       = take(g_counts.release_mem);
-		c.event_write       = take(g_counts.event_write);
-		c.write_data        = take(g_counts.write_data);
-		c.dma               = take(g_counts.dma);
-		c.waits             = take(g_counts.waits);
-		c.waits_suspended   = take(g_counts.waits_suspended);
-		c.flips_executed    = take(g_counts.flips_executed);
-		c.draws_executed    = take(g_counts.draws_executed);
-		c.dispatches_executed = take(g_counts.dispatches_executed);
-		c.settle_sweeps     = take(g_counts.settle_sweeps);
-		c.settle_images     = take(g_counts.settle_images);
-		c.settle_bytes      = take(g_counts.settle_bytes);
-		c.settle_reads      = take(g_counts.settle_reads);
+		Counters c       = s.window;
+		c.passes_kept    = s.tally.kept;
+		c.passes_skipped = s.tally.skipped;
+		s.tally.kept     = 0;
+		s.tally.skipped  = 0;
+		const auto take  = [](std::atomic<uint64_t>& a) {
+			return a.exchange(0, std::memory_order_relaxed);
+		};
+		c.draws_kept           = take(g_counts.draws_kept);
+		c.draws_dropped        = take(g_counts.draws_dropped);
+		c.dispatches_kept      = take(g_counts.dispatches_kept);
+		c.dispatches_dropped   = take(g_counts.dispatches_dropped);
+		c.cs_unknown           = take(g_counts.cs_unknown);
+		c.eop                  = take(g_counts.eop);
+		c.release_mem          = take(g_counts.release_mem);
+		c.event_write          = take(g_counts.event_write);
+		c.write_data           = take(g_counts.write_data);
+		c.dma                  = take(g_counts.dma);
+		c.waits                = take(g_counts.waits);
+		c.waits_suspended      = take(g_counts.waits_suspended);
+		c.flips_executed       = take(g_counts.flips_executed);
+		c.draws_executed       = take(g_counts.draws_executed);
+		c.dispatches_executed  = take(g_counts.dispatches_executed);
+		c.settle_sweeps        = take(g_counts.settle_sweeps);
+		c.settle_images        = take(g_counts.settle_images);
+		c.settle_bytes         = take(g_counts.settle_bytes);
+		c.settle_reads         = take(g_counts.settle_reads);
 		c.settle_buffer_pages  = take(g_counts.settle_buffer_pages);
 		c.settle_buffer_drops  = take(g_counts.settle_buffer_drops);
 		c.settle_buffer_bytes  = take(g_counts.settle_buffer_bytes);
@@ -353,11 +366,12 @@ void OnFrontFlip() {
 	}
 }
 
-bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queue, bool real_front) {
+bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queue,
+              bool real_front) {
 	const auto& cfg = GetProcess().cfg;
 	DrawFacts   facts;
 	CollectTargets(ctx, TargetProbe {}, facts);
-	auto& s = Front();
+	auto&      s       = Front();
 	const bool tracing = real_front && s.tracing.load(std::memory_order_relaxed);
 	if (tracing || !cfg.keep.Empty() || !cfg.drop.Empty()) {
 		facts.vs = HashAt(shaders.GetVs().es_regs.data_addr);
@@ -365,9 +379,11 @@ bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queu
 	}
 	const auto decision = DecideDraw(cfg, facts);
 	if (!real_front) {
-		return !decision.keep; // the prefetch / reference front: same decision, counted by the real parse
+		return !decision.keep; // the prefetch / reference front: same decision, counted by the real
+		                       // parse
 	}
-	(decision.keep ? g_counts.draws_kept : g_counts.draws_dropped).fetch_add(1, std::memory_order_relaxed);
+	(decision.keep ? g_counts.draws_kept : g_counts.draws_dropped)
+	    .fetch_add(1, std::memory_order_relaxed);
 	if (!async_queue) {
 		const auto& depth = ctx.GetDepthRenderTarget();
 		uint64_t    key   = depth.z_write_base_addr;
@@ -400,8 +416,8 @@ bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queu
 	return !decision.keep;
 }
 
-bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z, bool indirect, bool async_queue,
-                  bool real_front) {
+bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z, bool indirect,
+                  bool async_queue, bool real_front) {
 	const auto& cfg      = GetProcess().cfg;
 	const auto  cs       = HashAt(shaders.GetCs().cs_regs.data_addr);
 	const auto  decision = DecideDispatch(cfg, cs);
@@ -419,13 +435,13 @@ bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z,
 		if (s.tracing.load(std::memory_order_relaxed)) {
 			FlushSegment(s);
 			if (indirect) {
-				std::printf("MovieLeanTrace t%u #%u dispatch %016" PRIx64 " indirect %s %s%s\n", s.trace_id,
-				            s.trace_index++, cs, decision.keep ? "K" : "D", WhyName(decision.why),
-				            async_queue ? " async" : "");
+				std::printf("MovieLeanTrace t%u #%u dispatch %016" PRIx64 " indirect %s %s%s\n",
+				            s.trace_id, s.trace_index++, cs, decision.keep ? "K" : "D",
+				            WhyName(decision.why), async_queue ? " async" : "");
 			} else {
-				std::printf("MovieLeanTrace t%u #%u dispatch %016" PRIx64 " %ux%ux%u %s %s%s\n", s.trace_id,
-				            s.trace_index++, cs, x, y, z, decision.keep ? "K" : "D", WhyName(decision.why),
-				            async_queue ? " async" : "");
+				std::printf("MovieLeanTrace t%u #%u dispatch %016" PRIx64 " %ux%ux%u %s %s%s\n",
+				            s.trace_id, s.trace_index++, cs, x, y, z, decision.keep ? "K" : "D",
+				            WhyName(decision.why), async_queue ? " async" : "");
 			}
 		}
 	}
@@ -460,8 +476,8 @@ void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept {
 	g_counts.settle_reads.fetch_add(reads, std::memory_order_relaxed);
 	static std::atomic<uint32_t> logged {0};
 	if (images != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-		std::printf("MovieLean settle: released the GPU ownership of %" PRIu64 " superseded image(s), %" PRIu64
-		            " KiB\n",
+		std::printf("MovieLean settle: released the GPU ownership of %" PRIu64
+		            " superseded image(s), %" PRIu64 " KiB\n",
 		            images, bytes >> 10u);
 		std::fflush(stdout);
 	}
@@ -469,7 +485,8 @@ void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept {
 
 void NoteSettleBuffers(uint64_t pages, uint64_t drops, uint64_t drop_bytes, uint64_t queued,
                        uint64_t copies_total) noexcept {
-	const auto copies = copies_total >= g_settle_copies_seen ? copies_total - g_settle_copies_seen : 0;
+	const auto copies =
+	    copies_total >= g_settle_copies_seen ? copies_total - g_settle_copies_seen : 0;
 	g_settle_copies_seen = copies_total;
 	g_counts.settle_buffer_pages.fetch_add(pages, std::memory_order_relaxed);
 	g_counts.settle_buffer_drops.fetch_add(drops, std::memory_order_relaxed);
@@ -478,9 +495,10 @@ void NoteSettleBuffers(uint64_t pages, uint64_t drops, uint64_t drop_bytes, uint
 	g_counts.settle_buffer_copies.fetch_add(copies, std::memory_order_relaxed);
 	static std::atomic<uint32_t> logged {0};
 	if ((drops != 0 || queued != 0) && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-		std::printf("MovieLean settle: buffers: %" PRIu64 " refused pages, dropped the GPU-dirty marks of %" PRIu64
-		            " CPU-owned page(s) (%" PRIu64 " B), queued %" PRIu64 " stuck page(s) for publication (%" PRIu64
-		            " copied so far)\n",
+		std::printf("MovieLean settle: buffers: %" PRIu64
+		            " refused pages, dropped the GPU-dirty marks of %" PRIu64
+		            " CPU-owned page(s) (%" PRIu64 " B), queued %" PRIu64
+		            " stuck page(s) for publication (%" PRIu64 " copied so far)\n",
 		            pages, drops, drop_bytes, queued, copies_total);
 		std::fflush(stdout);
 	}

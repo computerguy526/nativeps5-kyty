@@ -47,8 +47,8 @@ SurfaceFormatInfo      TextureGetSurfaceFormatInfo(Prospero::BufferFormat format
 RenderTargetFormatInfo TextureGetRenderTargetFormat(Prospero::ChannelLayout layout,
                                                     Prospero::ChannelType   type,
                                                     Prospero::ChannelOrder  order);
-// The VkFormat number TextureGetRenderTargetFormat would give, 0 where it would exit (KYTY_MOVIE_LEAN pass
-// signatures: register state the renderer may never resolve).
+// The VkFormat number TextureGetRenderTargetFormat would give, 0 where it would exit
+// (KYTY_MOVIE_LEAN pass signatures: register state the renderer may never resolve).
 [[nodiscard]] uint32_t TextureRenderTargetFormatNumber(Prospero::ChannelLayout layout,
                                                        Prospero::ChannelType   type,
                                                        Prospero::ChannelOrder  order);

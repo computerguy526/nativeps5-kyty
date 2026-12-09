@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -7,9 +6,9 @@
 #include "common/flightRec.h"
 #include "common/hangTrace.h"
 #include "common/liveSwitch.h"
-#include "common/skipInvalid.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/skipInvalid.h"
 #include "common/staticOnce.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/cleanVerdictCache.h"
@@ -20,11 +19,12 @@
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
 #include "graphics/host_gpu/renderer/sharpen.h"
 #include "graphics/host_gpu/syncEpoch.h"
-#include "graphics/host_gpu/watchRange.h"
 #include "graphics/host_gpu/vramStats.h"
+#include "graphics/host_gpu/watchRange.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -150,7 +150,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
       m_bindless_table(graphics, m_command_scheduler, m_page_manager) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	// nps5 lazyset (KYTY_BDA_LAZY_SETTLE): lazy settles take pages only inside the GPU mappings.
-	m_buffer_cache.SetBdaMappedQuery([this](uint64_t vaddr, uint64_t size) { return IsMapped(vaddr, size); });
+	m_buffer_cache.SetBdaMappedQuery(
+	    [this](uint64_t vaddr, uint64_t size) { return IsMapped(vaddr, size); });
 	// Bindless table (Senaxx): images the texture cache drops leave the table's slots first.
 	m_texture_cache.on_bindless_unregister = [this](ImageId id, bool replaced) {
 		m_bindless_table.OnImageUnregistered(id, replaced);
@@ -596,12 +597,13 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 
 std::string RenderContext::DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
 	const auto images = m_texture_cache.DescribeGpuModifiedImages(vaddr, size);
-	// The tracker-page ownership as the movie-lean buffer settle sees it (cache/settleBufferBytes.h).
-	return fmt::format("mapped {} gpu_dirty {} pending_pub {} gpu_images [{}] writer {} | {}",
-	                   IsMapped(vaddr, size) ? 1 : 0,
-	                   m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? 1 : 0,
-	                   m_buffer_cache.HasPendingBackingPublication(vaddr, size) ? 1 : 0, images,
-	                   m_buffer_cache.DescribeNewestWriter(vaddr), m_buffer_cache.DescribeSettlePage(vaddr));
+	// The tracker-page ownership as the movie-lean buffer settle sees it
+	// (cache/settleBufferBytes.h).
+	return fmt::format(
+	    "mapped {} gpu_dirty {} pending_pub {} gpu_images [{}] writer {} | {}",
+	    IsMapped(vaddr, size) ? 1 : 0, m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? 1 : 0,
+	    m_buffer_cache.HasPendingBackingPublication(vaddr, size) ? 1 : 0, images,
+	    m_buffer_cache.DescribeNewestWriter(vaddr), m_buffer_cache.DescribeSettlePage(vaddr));
 }
 
 // nps5 memtrk: KYTY_CP_READ_IMAGE_SYNC=1 (default off). A command-processor read (indirect
@@ -793,17 +795,18 @@ UnmapStatsT& UnmapStats() {
 	return stats;
 }
 
-// nps5 ryhitch KYTY_UNMAP_REASON_STATS=1 (diagnostic, default off, read once; KYTY_UNMAP_DRAIN_SKIP unset or =1): which of
-// the four drain conditions held at each guest unmap of GPU-mapped memory (GPU-dirty buffer bytes, a GPU-modified image,
-// a pending backing publication, a deferred label write; all four evaluated, not short-circuited) and the drain time
-// per condition set. Every 10 s (GPU thread): "UnmapReasons 10s: unmaps N skipped S drained D (X ms) | dirty .. image
+// nps5 ryhitch KYTY_UNMAP_REASON_STATS=1 (diagnostic, default off, read once; KYTY_UNMAP_DRAIN_SKIP
+// unset or =1): which of the four drain conditions held at each guest unmap of GPU-mapped memory
+// (GPU-dirty buffer bytes, a GPU-modified image, a pending backing publication, a deferred label
+// write; all four evaluated, not short-circuited) and the drain time per condition set. Every 10 s
+// (GPU thread): "UnmapReasons 10s: unmaps N skipped S drained D (X ms) | dirty .. image
 // .. publication .. label .. (unmaps with the condition among the drained, and their drain ms)".
 struct UnmapReasonStatsT {
 	enum : uint32_t { Dirty = 1, Image = 2, Publication = 4, Label = 8 };
-	uint64_t unmaps = 0, skipped = 0, drained = 0, drain_ns = 0;
-	std::array<uint64_t, 4> with {}, with_ns {};
+	uint64_t                              unmaps = 0, skipped = 0, drained = 0, drain_ns = 0;
+	std::array<uint64_t, 4>               with {}, with_ns {};
 	std::chrono::steady_clock::time_point start {};
-	static bool Enabled() {
+	static bool                           Enabled() {
 		static const bool on = [] {
 			const auto* v = std::getenv("KYTY_UNMAP_REASON_STATS");
 			return v != nullptr && std::strcmp(v, "1") == 0;
@@ -827,14 +830,16 @@ struct UnmapReasonStatsT {
 			}
 		}
 		if (now - start >= std::chrono::seconds(10)) {
-			std::printf("UnmapReasons 10s: unmaps %llu skipped %llu drained %llu (%.1f ms) | dirty %llu (%.1f ms) image %llu (%.1f ms) "
-			            "publication %llu (%.1f ms) label %llu (%.1f ms)\n",
-			            static_cast<unsigned long long>(unmaps), static_cast<unsigned long long>(skipped),
-			            static_cast<unsigned long long>(drained), static_cast<double>(drain_ns) * 1e-6,
-			            static_cast<unsigned long long>(with[0]), static_cast<double>(with_ns[0]) * 1e-6,
-			            static_cast<unsigned long long>(with[1]), static_cast<double>(with_ns[1]) * 1e-6,
-			            static_cast<unsigned long long>(with[2]), static_cast<double>(with_ns[2]) * 1e-6,
-			            static_cast<unsigned long long>(with[3]), static_cast<double>(with_ns[3]) * 1e-6);
+			std::printf(
+			    "UnmapReasons 10s: unmaps %llu skipped %llu drained %llu (%.1f ms) | dirty %llu "
+			    "(%.1f ms) image %llu (%.1f ms) "
+			    "publication %llu (%.1f ms) label %llu (%.1f ms)\n",
+			    static_cast<unsigned long long>(unmaps), static_cast<unsigned long long>(skipped),
+			    static_cast<unsigned long long>(drained), static_cast<double>(drain_ns) * 1e-6,
+			    static_cast<unsigned long long>(with[0]), static_cast<double>(with_ns[0]) * 1e-6,
+			    static_cast<unsigned long long>(with[1]), static_cast<double>(with_ns[1]) * 1e-6,
+			    static_cast<unsigned long long>(with[2]), static_cast<double>(with_ns[2]) * 1e-6,
+			    static_cast<unsigned long long>(with[3]), static_cast<double>(with_ns[3]) * 1e-6);
 			std::fflush(stdout);
 			*this = {};
 			start = now;
@@ -866,7 +871,7 @@ struct UnmapDrainStatsT {
 	// The unreadable host copies since the last line (window) or since the start (total).
 	void FillUnreadable(UnmapDrain::Counts& counts, bool since_last) {
 		for (int i = 0; i < static_cast<int>(UnmapDrain::Unreadable::Count); i++) {
-			const auto now = UnmapDrain::g_unreadable[i].load(std::memory_order_relaxed);
+			const auto now       = UnmapDrain::g_unreadable[i].load(std::memory_order_relaxed);
 			counts.unreadable[i] = since_last ? now - last_unreadable[i] : now;
 			if (since_last) {
 				last_unreadable[i] = now;
@@ -909,9 +914,10 @@ UnmapDrainStatsT& UnmapDrainStats() {
 	return stats;
 }
 
-// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h; live, default 0): the "UnmapHostReadback 10s:"
-// line (GPU thread, every 10 s with eligible unmaps), the first 12 eligible unmaps in detail, and with
-// KYTY_CP_FAULT_WRITERS=1 the newest writers of the unmapped GPU-dirty bytes ("UnmapHostReadback writer:" lines).
+// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h; live, default 0): the
+// "UnmapHostReadback 10s:" line (GPU thread, every 10 s with eligible unmaps), the first 12
+// eligible unmaps in detail, and with KYTY_CP_FAULT_WRITERS=1 the newest writers of the unmapped
+// GPU-dirty bytes ("UnmapHostReadback writer:" lines).
 Live::Switch g_unmap_host_readback("KYTY_UNMAP_HOST_READBACK", UnmapHostReadback::ParseLive);
 
 struct UnmapHostReadbackStatsT {
@@ -944,13 +950,16 @@ struct UnmapHostReadbackStatsT {
 		std::printf("%s\n", line);
 		if (!writers.empty() || unnamed != 0) {
 			std::vector<std::pair<uint64_t, Writer>> rows(writers.begin(), writers.end());
-			std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+			std::sort(rows.begin(), rows.end(),
+			          [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
 			std::string text;
 			for (size_t i = 0; i < rows.size() && i < 6; i++) {
 				const auto& w = rows[i].second;
-				text += fmt::format(" {} 0x{:016x} n={} (complete {} queued {} current {}, {:.0f} ticks ago);", w.kind,
-				                    rows[i].first, w.count, w.complete, w.queued, w.current,
-				                    w.count != 0 ? static_cast<double>(w.ticks) / static_cast<double>(w.count) : 0.0);
+				text += fmt::format(
+				    " {} 0x{:016x} n={} (complete {} queued {} current {}, {:.0f} ticks ago);",
+				    w.kind, rows[i].first, w.count, w.complete, w.queued, w.current,
+				    w.count != 0 ? static_cast<double>(w.ticks) / static_cast<double>(w.count)
+				                 : 0.0);
 			}
 			std::printf("UnmapHostReadback writers 10s: %zu named, %llu unnamed:%s\n", rows.size(),
 			            static_cast<unsigned long long>(unnamed), text.c_str());
@@ -998,43 +1007,51 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			const auto* value = std::getenv("KYTY_UNMAP_DRAIN_SKIP");
 			return value != nullptr && std::strcmp(value, "1") == 0;
 		}();
-		// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the precise drain; unset and
-		// =1 take the path below as before.
+		// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the precise drain; unset
+		// and =1 take the path below as before.
 		static const auto drain_mode = UnmapDrain::ParseMode(std::getenv("KYTY_UNMAP_DRAIN_SKIP"));
-		// KYTY_STREAM_COPY_AUDIT (streamCopyAudit.h): every unmap, and whether a deferred stream copy
-		// over the range is pending while it goes (the =1 skip below does not look at those).
-		const bool audit = StreamCopyAudit::Enabled() && GuestGpu::IsGpuThread();
-		const bool audit_pending =
-		    audit && GuestRange {vaddr, size}.Valid() &&
-		    m_buffer_cache.StreamCopyPendingOverlap(vaddr, size);
-		bool audit_skipped = false;
+		// KYTY_STREAM_COPY_AUDIT (streamCopyAudit.h): every unmap, and whether a deferred stream
+		// copy over the range is pending while it goes (the =1 skip below does not look at those).
+		const bool audit         = StreamCopyAudit::Enabled() && GuestGpu::IsGpuThread();
+		const bool audit_pending = audit && GuestRange {vaddr, size}.Valid() &&
+		                           m_buffer_cache.StreamCopyPendingOverlap(vaddr, size);
+		bool       audit_skipped = false;
 		if (drain_mode == UnmapDrain::Mode::Precise || drain_mode == UnmapDrain::Mode::Verify) {
 			UnmapDrainPrecise(vaddr, size, drain_mode == UnmapDrain::Mode::Verify);
 		} else {
-			const bool skip_drain = drain_skip && m_command_scheduler.Active() &&
-			                        GuestRange {vaddr, size}.Valid() &&
-			                        !m_buffer_cache.HasGpuDirtyBytes(vaddr, size) &&
-			                        !m_texture_cache.IsRegionGpuModified(vaddr, size) &&
-			                        !m_buffer_cache.HasPendingBackingPublication(vaddr, size) &&
-			                        (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
+			const bool skip_drain =
+			    drain_skip && m_command_scheduler.Active() && GuestRange {vaddr, size}.Valid() &&
+			    !m_buffer_cache.HasGpuDirtyBytes(vaddr, size) &&
+			    !m_texture_cache.IsRegionGpuModified(vaddr, size) &&
+			    !m_buffer_cache.HasPendingBackingPublication(vaddr, size) &&
+			    (m_gpu == nullptr || m_gpu->DeferredLabelTick(vaddr, size) == 0);
 			Common::CruzStats::Add(Common::CruzStats::Counter::UnmapCalls);
 			audit_skipped = skip_drain;
 			// nps5 ryhitch KYTY_UNMAP_REASON_STATS: the four conditions, each evaluated.
 			uint32_t   reasons      = 0;
-			const bool reason_stats = UnmapReasonStatsT::Enabled() && m_command_scheduler.Active() &&
+			const bool reason_stats = UnmapReasonStatsT::Enabled() &&
+			                          m_command_scheduler.Active() &&
 			                          GuestRange {vaddr, size}.Valid();
 			if (reason_stats) {
-				reasons |= m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? UnmapReasonStatsT::Dirty : 0u;
-				reasons |= m_texture_cache.IsRegionGpuModified(vaddr, size) ? UnmapReasonStatsT::Image : 0u;
-				reasons |= m_buffer_cache.HasPendingBackingPublication(vaddr, size) ? UnmapReasonStatsT::Publication : 0u;
-				reasons |= m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0 ? UnmapReasonStatsT::Label : 0u;
+				reasons |=
+				    m_buffer_cache.HasGpuDirtyBytes(vaddr, size) ? UnmapReasonStatsT::Dirty : 0u;
+				reasons |= m_texture_cache.IsRegionGpuModified(vaddr, size)
+				               ? UnmapReasonStatsT::Image
+				               : 0u;
+				reasons |= m_buffer_cache.HasPendingBackingPublication(vaddr, size)
+				               ? UnmapReasonStatsT::Publication
+				               : 0u;
+				reasons |= m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0
+				               ? UnmapReasonStatsT::Label
+				               : 0u;
 			}
 			uint64_t reason_drain_ns = 0;
 			if (skip_drain) {
 				Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
 				Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
 			} else if (m_command_scheduler.Active()) {
-				// nps5 ryhitch2: the drain as before, or (KYTY_UNMAP_HOST_READBACK) the writer wait / copy / drop.
+				// nps5 ryhitch2: the drain as before, or (KYTY_UNMAP_HOST_READBACK) the writer wait
+				// / copy / drop.
 				reason_drain_ns = UnmapDirtyDrain(vaddr, size, drain_skip);
 			}
 			if (reason_stats) {
@@ -1085,8 +1102,10 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 	};
 	using UnmapHostReadback::Action;
 	using UnmapHostReadback::Mode;
-	// Only on the =1 path: its rules (no reader of guest memory but the copies the drain finishes) carry the skip.
-	const auto mode = drain_skip ? UnmapHostReadback::FromLive(g_unmap_host_readback.Get()) : Mode::Off;
+	// Only on the =1 path: its rules (no reader of guest memory but the copies the drain finishes)
+	// carry the skip.
+	const auto mode =
+	    drain_skip ? UnmapHostReadback::FromLive(g_unmap_host_readback.Get()) : Mode::Off;
 	if (mode == Mode::Off) {
 		return full_drain();
 	}
@@ -1109,27 +1128,28 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 			facts.unbacked = gathered.unbacked;
 		}
 	}
-	const auto              decision = UnmapHostReadback::Decide(mode, facts);
+	const auto                decision = UnmapHostReadback::Decide(mode, facts);
 	UnmapHostReadback::Counts one;
-	auto&                   stats = UnmapHostReadbackStats();
+	auto&                     stats = UnmapHostReadbackStats();
 	if (!decision.eligible) {
-		one.refused = facts.dirty ? 1 : 0;
+		one.refused                                    = facts.dirty ? 1 : 0;
 		one.taken[static_cast<int>(Action::FullDrain)] = 1;
-		const auto ns = full_drain();
+		const auto ns                                  = full_drain();
 		if (facts.dirty) {
 			stats.Note(mode, one);
 		}
 		return ns;
 	}
-	one.unmaps = 1;
-	one.parts  = parts.size();
+	one.unmaps                                  = 1;
+	one.parts                                   = parts.size();
 	one.by_class[static_cast<int>(facts.worst)] = 1;
-	one.unbacked = facts.unbacked ? 1 : 0;
+	one.unbacked                                = facts.unbacked ? 1 : 0;
 	one.would[static_cast<int>(decision.would)] = 1;
 	if (facts.worst == UnmapHostReadback::Class::Queued && gathered.current > gathered.newest + 1) {
 		one.queued_ticks = gathered.current - 1 - gathered.newest;
 	}
-	// Writer naming (KYTY_CP_FAULT_WRITERS=1): the newest recorded writer over the first GPU-dirty byte.
+	// Writer naming (KYTY_CP_FAULT_WRITERS=1): the newest recorded writer over the first GPU-dirty
+	// byte.
 	if (WatchRange::CpFaultWritersEnabled() && gathered.first_dirty != 0) {
 		uint64_t    hash = 0, tick = 0;
 		const char* kind = "";
@@ -1148,14 +1168,17 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 	if (stats.detailed < 12) {
 		stats.detailed++;
 		uint64_t    hash = 0, tick = 0;
-		const char* kind = "-";
+		const char* kind  = "-";
 		const bool  named = WatchRange::CpFaultWritersEnabled() && gathered.first_dirty != 0 &&
-		                   m_buffer_cache.NewestCpWriter(gathered.first_dirty, hash, kind, tick);
-		std::printf("UnmapHostReadback unmap 0x%016" PRIx64 "+0x%" PRIx64 ": %zu parts, worst %s, unbacked %d, "
-		            "newest tick %" PRIu64 " current %" PRIu64 " known %" PRIu64 ", would %s, taken %s, writer %s "
+		                    m_buffer_cache.NewestCpWriter(gathered.first_dirty, hash, kind, tick);
+		std::printf("UnmapHostReadback unmap 0x%016" PRIx64 "+0x%" PRIx64
+		            ": %zu parts, worst %s, unbacked %d, "
+		            "newest tick %" PRIu64 " current %" PRIu64 " known %" PRIu64
+		            ", would %s, taken %s, writer %s "
 		            "0x%016" PRIx64 " (tick %" PRIu64 ")\n",
-		            vaddr, size, parts.size(), UnmapHostReadback::ClassName(facts.worst), facts.unbacked ? 1 : 0,
-		            gathered.newest, gathered.current, gathered.known, UnmapHostReadback::ActionName(decision.would),
+		            vaddr, size, parts.size(), UnmapHostReadback::ClassName(facts.worst),
+		            facts.unbacked ? 1 : 0, gathered.newest, gathered.current, gathered.known,
+		            UnmapHostReadback::ActionName(decision.would),
 		            UnmapHostReadback::ActionName(decision.taken), named ? kind : "-", hash, tick);
 		std::fflush(stdout);
 	}
@@ -1163,12 +1186,13 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 	if (decision.taken == Action::FullDrain) {
 		// count / verify / a class the mode leaves to the drain.
 		std::optional<BufferCache::UnmapSnapshot> snapshot;
-		if (decision.verify && decision.would != Action::FullDrain && decision.would != Action::Drop) {
+		if (decision.verify && decision.would != Action::FullDrain &&
+		    decision.would != Action::Drop) {
 			snapshot = m_buffer_cache.UnmapDirtySnapshot(parts);
 			one.wait_ns += snapshot->wait_ns;
 		}
-		drain_ns    = full_drain();
-		one.drain_ns = drain_ns;
+		drain_ns                                       = full_drain();
+		one.drain_ns                                   = drain_ns;
 		one.taken[static_cast<int>(Action::FullDrain)] = 1;
 		if (snapshot) {
 			uint64_t   first_miss = 0;
@@ -1182,11 +1206,13 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 				one.verify_miss_bytes  = differing;
 				one.verify_miss_unmaps = 1;
 				if (stats.misses++ < 16) {
-					std::printf("UnmapHostReadback verify: MISS at 0x%016" PRIx64 "+0x%" PRIx64 ": %" PRIu64
-					            " bytes differ after the drain (first 0x%016" PRIx64 "), worst %s newest %" PRIu64
-					            " current %" PRIu64 " known %" PRIu64 "\n",
-					            vaddr, size, differing, first_miss, UnmapHostReadback::ClassName(facts.worst),
-					            gathered.newest, gathered.current, gathered.known);
+					std::printf("UnmapHostReadback verify: MISS at 0x%016" PRIx64 "+0x%" PRIx64
+					            ": %" PRIu64 " bytes differ after the drain (first 0x%016" PRIx64
+					            "), worst %s newest %" PRIu64 " current %" PRIu64 " known %" PRIu64
+					            "\n",
+					            vaddr, size, differing, first_miss,
+					            UnmapHostReadback::ClassName(facts.worst), gathered.newest,
+					            gathered.current, gathered.known);
 					std::fflush(stdout);
 				}
 			}
@@ -1199,7 +1225,8 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 		stats.Note(mode, one);
 		return drain_ns;
 	}
-	// The precise path. Readers of the range without a GPU tick finish first (as KYTY_UNMAP_DRAIN_SKIP=2).
+	// The precise path. Readers of the range without a GPU tick finish first (as
+	// KYTY_UNMAP_DRAIN_SKIP=2).
 	if (m_buffer_cache.StreamCopyPendingOverlap(vaddr, size)) {
 		m_buffer_cache.DrainStreamCopiesForUnmap();
 	}
@@ -1209,18 +1236,19 @@ uint64_t RenderContext::UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drai
 	bool done = false;
 	{
 		Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitUnmap);
-		done = m_buffer_cache.UnmapDirtyExecute(vaddr, size, parts, decision.taken, one.copied_bytes,
-		                                         one.dropped_bytes, one.wait_ns);
+		done = m_buffer_cache.UnmapDirtyExecute(vaddr, size, parts, decision.taken,
+		                                        one.copied_bytes, one.dropped_bytes, one.wait_ns);
 	}
 	if (done) {
 		one.taken[static_cast<int>(decision.taken)] = 1;
 		Profiler::CountFrameEvent(Profiler::FrameEvent::UnmapDrainSkips);
 		Common::CruzStats::Add(Common::CruzStats::Counter::UnmapDrainSkips);
 	} else {
-		// A part refused at the copy, or GPU-owned pages are left: the drain takes the rest (as before).
-		one.residue  = 1;
-		drain_ns     = full_drain();
-		one.drain_ns = drain_ns;
+		// A part refused at the copy, or GPU-owned pages are left: the drain takes the rest (as
+		// before).
+		one.residue                                    = 1;
+		drain_ns                                       = full_drain();
+		one.drain_ns                                   = drain_ns;
 		one.taken[static_cast<int>(Action::FullDrain)] = 1;
 	}
 	stats.Note(mode, one);
@@ -1245,8 +1273,8 @@ void RenderContext::UnmapDrainPrecise(uint64_t vaddr, uint64_t size, bool verify
 		facts.gpu_dirty           = m_buffer_cache.HasGpuDirtyBytes(vaddr, size);
 		facts.image_gpu_modified  = m_texture_cache.IsRegionGpuModified(vaddr, size);
 		facts.pending_publication = m_buffer_cache.HasPendingBackingPublication(vaddr, size);
-		facts.deferred_label   = m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0;
-		facts.unchecked_reader = m_buffer_cache.HasUncheckedGuestReaders();
+		facts.deferred_label      = m_gpu != nullptr && m_gpu->DeferredLabelTick(vaddr, size) != 0;
+		facts.unchecked_reader    = m_buffer_cache.HasUncheckedGuestReaders();
 		if (!facts.gpu_dirty && !facts.image_gpu_modified && !facts.pending_publication &&
 		    !facts.deferred_label && !facts.unchecked_reader) {
 			facts.recorder_overlap = m_buffer_cache.StreamCopyPendingOverlap(vaddr, size);

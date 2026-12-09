@@ -7,11 +7,11 @@
 //
 // Today such metadata goes to the CPU fallback (DccFallbackMetadataAliased unless
 // KYTY_DCC_GPU_ALIASED / KYTY_DCC_GPU_WIDE relax it): a BufferCache::ReadMemory of the metadata on
-// the command-processor thread, which drains the GPU when the metadata's writer (typically a compute
-// pass that wrote the keys as a storage buffer in the same frame) is still in the current recording,
-// or waits for a side copy behind the GPU backlog otherwise. A title whose transient heap places
-// other surfaces over its targets' metadata (every DCC target, every frame) pays one full drain
-// plus several side copies per frame.
+// the command-processor thread, which drains the GPU when the metadata's writer (typically a
+// compute pass that wrote the keys as a storage buffer in the same frame) is still in the current
+// recording, or waits for a side copy behind the GPU backlog otherwise. A title whose transient
+// heap places other surfaces over its targets' metadata (every DCC target, every frame) pays one
+// full drain plus several side copies per frame.
 //
 // Both paths decide from the same bytes: the CPU fallback reads the guest backing after
 // ReadMemory brought the canonical buffer's GPU-written bytes there; the native inspection reads
@@ -136,7 +136,8 @@ template <typename Decodable>
 }
 // The repeat-lookup certificate after a decision: only a reuse the exact rule accepted (a provable
 // no-op), never for a video-out binding (its keys are kept: a clear they select clears again).
-[[nodiscard]] constexpr bool CertifyReuse(bool reused, bool exact_accepted, bool keep_keys) noexcept {
+[[nodiscard]] constexpr bool CertifyReuse(bool reused, bool exact_accepted,
+                                          bool keep_keys) noexcept {
 	return reused && exact_accepted && !keep_keys;
 }
 
@@ -150,7 +151,7 @@ struct Counters {
 	// rule, refused by KYTY_DCC_GPU_ALIASED=1).
 	uint64_t gpu_modified_non_owners = 0;
 	// CPU fallback readbacks of colour metadata (DCC and CMASK) and their wall time, ns.
-	uint64_t fallback_readbacks  = 0;
+	uint64_t fallback_readbacks   = 0;
 	uint64_t fallback_readback_ns = 0;
 	// Memo (exact-accepted only): native inspections recorded, retained inspections reused
 	// through the watch, certificates issued, repeat lookups the certificate skipped, and GPU
@@ -190,25 +191,24 @@ struct Counters {
                                             uint64_t verify_mismatches) {
 	const double f = frames != 0 ? static_cast<double>(frames) : 1.0;
 	char         text[768];
-	std::snprintf(text, sizeof(text),
-	              "DccAliasExact %.0fs: mode %s | frames %llu | aliased decisions %.2f/f: accepted "
-	              "%.2f/f, refused target %.2f/f owner %.2f/f (gpu-modified non-owners %.2f/f) | "
-	              "inspections %.2f/f, memo: reuses %.2f/f certificates %.2f/f repeat skips %.2f/f | "
-	              "waits in inspections %.2f/f %.3f ms/f | CPU fallback readbacks %.2f/f %.3f ms/f | "
-	              "verify checks %llu mismatches %llu\n",
-	              seconds, ModeName(mode), static_cast<unsigned long long>(frames),
-	              static_cast<double>(c.decisions) / f, static_cast<double>(c.accepted) / f,
-	              static_cast<double>(c.refused_target) / f,
-	              static_cast<double>(c.refused_owner) / f,
-	              static_cast<double>(c.gpu_modified_non_owners) / f,
-	              static_cast<double>(c.inspections) / f, static_cast<double>(c.reuses) / f,
-	              static_cast<double>(c.certificates) / f, static_cast<double>(c.repeat_skips) / f,
-	              static_cast<double>(c.inspection_waits) / f,
-	              static_cast<double>(c.inspection_wait_ns) * 1e-6 / f,
-	              static_cast<double>(c.fallback_readbacks) / f,
-	              static_cast<double>(c.fallback_readback_ns) * 1e-6 / f,
-	              static_cast<unsigned long long>(verify_checks),
-	              static_cast<unsigned long long>(verify_mismatches));
+	std::snprintf(
+	    text, sizeof(text),
+	    "DccAliasExact %.0fs: mode %s | frames %llu | aliased decisions %.2f/f: accepted "
+	    "%.2f/f, refused target %.2f/f owner %.2f/f (gpu-modified non-owners %.2f/f) | "
+	    "inspections %.2f/f, memo: reuses %.2f/f certificates %.2f/f repeat skips %.2f/f | "
+	    "waits in inspections %.2f/f %.3f ms/f | CPU fallback readbacks %.2f/f %.3f ms/f | "
+	    "verify checks %llu mismatches %llu\n",
+	    seconds, ModeName(mode), static_cast<unsigned long long>(frames),
+	    static_cast<double>(c.decisions) / f, static_cast<double>(c.accepted) / f,
+	    static_cast<double>(c.refused_target) / f, static_cast<double>(c.refused_owner) / f,
+	    static_cast<double>(c.gpu_modified_non_owners) / f, static_cast<double>(c.inspections) / f,
+	    static_cast<double>(c.reuses) / f, static_cast<double>(c.certificates) / f,
+	    static_cast<double>(c.repeat_skips) / f, static_cast<double>(c.inspection_waits) / f,
+	    static_cast<double>(c.inspection_wait_ns) * 1e-6 / f,
+	    static_cast<double>(c.fallback_readbacks) / f,
+	    static_cast<double>(c.fallback_readback_ns) * 1e-6 / f,
+	    static_cast<unsigned long long>(verify_checks),
+	    static_cast<unsigned long long>(verify_mismatches));
 	return text;
 }
 

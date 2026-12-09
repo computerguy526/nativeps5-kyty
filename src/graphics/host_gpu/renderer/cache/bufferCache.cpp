@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -27,7 +26,6 @@
 #include "graphics/host_gpu/renderer/cache/cmaskFillClear.h"
 #include "graphics/host_gpu/renderer/cache/faultClass.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
-#include "graphics/host_gpu/renderer/pipeline/gatherGpuReads.h"
 #include "graphics/host_gpu/renderer/cache/inplaceHeap.h"
 #include "graphics/host_gpu/renderer/cache/inplaceStats.h"
 #include "graphics/host_gpu/renderer/cache/memtrimUtil.h"
@@ -42,9 +40,11 @@
 #include "graphics/host_gpu/renderer/cpCommit.h"
 #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
 #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/flightRecDraw.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 #include "graphics/host_gpu/renderer/image/tilerTrace.h"
+#include "graphics/host_gpu/renderer/pipeline/gatherGpuReads.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/syncEpoch.h"
@@ -1477,13 +1477,13 @@ struct BufferCache::SideReadback {
 	uint64_t                issue_ns    = 0;
 	// Staged at (address - begin) within the slot.
 	std::vector<GuestRange> ranges;
-	// nps5 ryvx (KYTY_CERT_SETTLE_LOG / _GUARD, settle publications only): the backing bytes of [begin, end) at issue,
-	// the owning buffer, and what to do at completion.
-	std::vector<uint8_t>    issue_backing;
-	uint64_t                owner_begin  = 0;
-	uint64_t                owner_size   = 0;
-	bool                    settle_log   = false;
-	bool                    settle_guard = false;
+	// nps5 ryvx (KYTY_CERT_SETTLE_LOG / _GUARD, settle publications only): the backing bytes of
+	// [begin, end) at issue, the owning buffer, and what to do at completion.
+	std::vector<uint8_t> issue_backing;
+	uint64_t             owner_begin  = 0;
+	uint64_t             owner_size   = 0;
+	bool                 settle_log   = false;
+	bool                 settle_guard = false;
 };
 
 struct BufferCache::SideReadbackState {
@@ -2462,7 +2462,8 @@ void BufferCache::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
 			const auto dropped = HostOverwriteDiscard::DropGpuPages(
 			    m_memory_tracker, m_gpu_modified_ranges, vaddr, size,
 			    [this](uint64_t address, uint64_t bytes) noexcept {
-				    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
+				    CleanVerdict::Invalidate(address, bytes,
+				                             Coherence::Source::BufferDirtySubtract);
 				    m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
 			    });
 			g_host_discard.dropped.fetch_add(dropped, std::memory_order_relaxed);
@@ -3824,17 +3825,18 @@ BufferCache::HostReadbackResult BufferCache::TryHostReadback(uint64_t window_beg
 	return result;
 }
 
-// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (unmapHostReadback.h): the unmap's GPU-dirty bytes, per cache buffer part.
-// The facts are TryHostReadback's (same guards, same exact ranges on GPU-owned tracker pages, same newest tick), taken
-// without a copy so that the unmap can classify every part first.
+// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (unmapHostReadback.h): the unmap's GPU-dirty bytes, per
+// cache buffer part. The facts are TryHostReadback's (same guards, same exact ranges on GPU-owned
+// tracker pages, same newest tick), taken without a copy so that the unmap can classify every part
+// first.
 BufferCache::UnmapGathered BufferCache::UnmapDirtyGather(uint64_t vaddr, uint64_t size,
                                                          std::vector<UnmapPart>& parts) {
 	using UnmapHostReadback::Class;
 	EXIT_IF(!GuestGpu::IsGpuThread());
 	parts.clear();
 	UnmapGathered g;
-	g.current        = m_scheduler.CurrentTick();
-	const auto end   = vaddr + size;
+	g.current      = m_scheduler.CurrentTick();
+	const auto end = vaddr + size;
 	const bool unbounded =
 	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
 	auto it = m_buffers.upper_bound(vaddr);
@@ -3850,27 +3852,30 @@ BufferCache::UnmapGathered BufferCache::UnmapDirtyGather(uint64_t vaddr, uint64_
 			continue;
 		}
 		UnmapPart part;
-		part.begin            = begin;
-		part.end              = finish;
-		part.buffer           = it->second;
-		part.buffer_begin     = buffer.CpuAddress();
-		const auto bytes      = finish - begin;
-		auto&      p          = part.facts;
-		p.gpu_owned           = m_memory_tracker.IsRegionGpuModified(begin, bytes);
-		p.aligned             = ((begin | finish) % TRACKER_PAGE_SIZE) == 0;
-		p.current             = g.current;
+		part.begin        = begin;
+		part.end          = finish;
+		part.buffer       = it->second;
+		part.buffer_begin = buffer.CpuAddress();
+		const auto bytes  = finish - begin;
+		auto&      p      = part.facts;
+		p.gpu_owned       = m_memory_tracker.IsRegionGpuModified(begin, bytes);
+		p.aligned         = ((begin | finish) % TRACKER_PAGE_SIZE) == 0;
+		p.current         = g.current;
 		if (p.gpu_owned && p.aligned) {
-			p.unbounded_pending = unbounded;
-			p.pending = HasPendingBackingPublication(begin, bytes) || OverlapsPendingSideReadback(begin, finish);
-			p.gpu_image          = m_texture_cache.IsRegionGpuModified(begin, bytes);
+			p.unbounded_pending     = unbounded;
+			p.pending               = HasPendingBackingPublication(begin, bytes) ||
+			                          OverlapsPendingSideReadback(begin, finish);
+			p.gpu_image             = m_texture_cache.IsRegionGpuModified(begin, bytes);
 			uint64_t   newest       = m_write_tick_floor;
 			const auto buffer_begin = buffer.CpuAddress();
 			m_memory_tracker.ForEachDownloadRange<false>(
 			    begin, bytes, [&](uint64_t address, uint64_t size_in) noexcept {
-				    m_gpu_modified_ranges.ForEachInRange(address, size_in, [&](uint64_t start_in, uint64_t end_in) {
-					    part.ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
-					    newest = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
-				    });
+				    m_gpu_modified_ranges.ForEachInRange(
+				        address, size_in, [&](uint64_t start_in, uint64_t end_in) {
+					        part.ranges.emplace_back(start_in - buffer_begin, end_in - start_in);
+					        newest = std::max(newest,
+					                          m_write_ticks.MaxTick(start_in, end_in - start_in));
+				        });
 			    });
 			p.has_dirty = !part.ranges.empty();
 			p.newest    = newest;
@@ -3880,7 +3885,7 @@ BufferCache::UnmapGathered BufferCache::UnmapDirtyGather(uint64_t vaddr, uint64_
 					g.first_dirty = buffer_begin + part.ranges.front().first;
 				}
 			}
-			p.known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			p.known  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
 			g.newest = std::max(g.newest, p.has_dirty ? newest : 0);
 		}
 		any_owned |= p.gpu_owned;
@@ -3888,9 +3893,11 @@ BufferCache::UnmapGathered BufferCache::UnmapDirtyGather(uint64_t vaddr, uint64_
 		g.worst  = UnmapHostReadback::Worst(g.worst, part.cls);
 		parts.push_back(std::move(part));
 	}
-	g.known    = m_scheduler.GetMasterSemaphore().KnownGpuTick();
-	// Unbacked: GPU-owned parts exist, their GPU-dirty bytes are known, and none of their 16 KiB pages has a backing.
-	g.unbacked = any_owned && g.worst != Class::NoDirty && g.worst != Class::Unaligned && !UnmapDirtyBacked(parts);
+	g.known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	// Unbacked: GPU-owned parts exist, their GPU-dirty bytes are known, and none of their 16 KiB
+	// pages has a backing.
+	g.unbacked = any_owned && g.worst != Class::NoDirty && g.worst != Class::Unaligned &&
+	             !UnmapDirtyBacked(parts);
 	return g;
 }
 
@@ -3926,14 +3933,16 @@ bool BufferCache::UnmapDirtyExecute(uint64_t vaddr, uint64_t size, std::vector<U
 	using UnmapHostReadback::Action;
 	EXIT_IF(!GuestGpu::IsGpuThread());
 	if (action == Action::Drop) {
-		// As DiscardForHostOverwrite's body: nothing pending over the range (the unmap refused those), the GPU-dirty
-		// runs of whole tracker pages leave the GPU-dirty set, the pages become CPU-dirty.
+		// As DiscardForHostOverwrite's body: nothing pending over the range (the unmap refused
+		// those), the GPU-dirty runs of whole tracker pages leave the GPU-dirty set, the pages
+		// become CPU-dirty.
 		const auto span = HostOverwriteDiscard::WholePages(vaddr, size, TRACKER_PAGE_SIZE);
 		if (span.Empty() || span.first != vaddr || span.end != vaddr + size) {
 			return false;
 		}
 		dropped_bytes += HostOverwriteDiscard::DropGpuPages(
-		    m_memory_tracker, m_gpu_modified_ranges, vaddr, size, [this](uint64_t address, uint64_t bytes) noexcept {
+		    m_memory_tracker, m_gpu_modified_ranges, vaddr, size,
+		    [this](uint64_t address, uint64_t bytes) noexcept {
 			    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
 			    m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
 		    });
@@ -3942,13 +3951,14 @@ bool BufferCache::UnmapDirtyExecute(uint64_t vaddr, uint64_t size, std::vector<U
 	if (action != Action::HostCopy && action != Action::WaitThenCopy) {
 		return false;
 	}
-	const auto mode =
-	    action == Action::WaitThenCopy ? SideHostReadback::Mode::WaitWriter : SideHostReadback::Mode::Complete;
+	const auto mode = action == Action::WaitThenCopy ? SideHostReadback::Mode::WaitWriter
+	                                                 : SideHostReadback::Mode::Complete;
 	for (auto& part: parts) {
 		if (!part.facts.gpu_owned) {
 			continue;
 		}
-		const auto result = TryHostReadback(part.begin, part.end, m_slot_buffers[part.buffer], mode);
+		const auto result =
+		    TryHostReadback(part.begin, part.end, m_slot_buffers[part.buffer], mode);
 		wait_ns += result.wait_ns;
 		if (!result.copied) {
 			return false; // the full drain takes the rest
@@ -3973,10 +3983,11 @@ BufferCache::UnmapSnapshot BufferCache::UnmapDirtySnapshot(const std::vector<Unm
 		}
 		const auto& buffer       = m_slot_buffers[part.buffer];
 		const auto  buffer_begin = buffer.CpuAddress();
-		const bool  read         = buffer.ReadHostRanges(part.ranges, [&](uint64_t offset, const uint8_t* data,
-		                                                                  uint64_t bytes) {
-            snap.bytes.emplace_back(buffer_begin + offset, std::vector<uint8_t>(data, data + bytes));
-        });
+		const bool  read         = buffer.ReadHostRanges(
+		    part.ranges, [&](uint64_t offset, const uint8_t* data, uint64_t bytes) {
+			    snap.bytes.emplace_back(buffer_begin + offset,
+			                            std::vector<uint8_t>(data, data + bytes));
+		    });
 		if (!read) {
 			snap.unreadable++;
 		}
@@ -4019,37 +4030,44 @@ bool BufferCache::TryReadGpuView(uint64_t vaddr, void* data, uint64_t size) {
 		return false;
 	}
 	GatherGpuReads::Range r;
-	r.unbounded_pending = m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
-	// KYTY_FALSE_SHARING_WRITES' early-released bytes: an upload skips them until their publication lands.
-	r.pending   = HasPendingBackingPublication(vaddr, size) || OverlapsPendingSideReadback(vaddr, vaddr + size) ||
-	            (!m_early_released.empty() && OverlapsUnpublished(vaddr, size));
-	r.gpu_image = m_texture_cache.IsRegionGpuModified(vaddr, size);
+	r.unbounded_pending =
+	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	// KYTY_FALSE_SHARING_WRITES' early-released bytes: an upload skips them until their publication
+	// lands.
+	r.pending         = HasPendingBackingPublication(vaddr, size) ||
+	                    OverlapsPendingSideReadback(vaddr, vaddr + size) ||
+	                    (!m_early_released.empty() && OverlapsUnpublished(vaddr, size));
+	r.gpu_image       = m_texture_cache.IsRegionGpuModified(vaddr, size);
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
-	r.one_buffer      = owner != nullptr && *owner && !IsBufferInvalid(*owner) && m_slot_buffers[*owner].IsInBounds(vaddr, size);
+	r.one_buffer      = owner != nullptr && *owner && !IsBufferInvalid(*owner) &&
+	                    m_slot_buffers[*owner].IsInBounds(vaddr, size);
 	if (!r.one_buffer || r.pending || r.gpu_image) {
 		return false;
 	}
 	auto&      buffer = m_slot_buffers[*owner];
 	auto*      out    = static_cast<uint8_t*>(data);
 	const auto end    = vaddr + size;
-	for (uint64_t page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < end; page += TRACKER_PAGE_SIZE) {
-		GatherGpuReads::Page        p;
-		MemoryTracker::DirtyState   state;
-		p.known = m_memory_tracker.QueryDirtyRelaxed(page, TRACKER_PAGE_SIZE, state);
+	for (uint64_t page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < end;
+	     page += TRACKER_PAGE_SIZE) {
+		GatherGpuReads::Page      p;
+		MemoryTracker::DirtyState state;
+		p.known     = m_memory_tracker.QueryDirtyRelaxed(page, TRACKER_PAGE_SIZE, state);
 		p.cpu_dirty = state.cpu;
 		p.gpu_owned = state.gpu;
 		if (p.known && p.gpu_owned) {
 			uint64_t newest = m_write_tick_floor;
-			m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start_in, uint64_t end_in) {
-				p.has_exact = true;
-				newest      = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
-			});
+			m_gpu_modified_ranges.ForEachInRange(
+			    page, TRACKER_PAGE_SIZE, [&](uint64_t start_in, uint64_t end_in) {
+				    p.has_exact = true;
+				    newest = std::max(newest, m_write_ticks.MaxTick(start_in, end_in - start_in));
+			    });
 			p.newest = newest;
 			if (p.has_exact) {
 				(void)m_scheduler.IsFree(newest); // refreshes the known GPU tick when needed
 			}
 		}
-		const auto src = GatherGpuReads::PageSource(r, p, m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		const auto src =
+		    GatherGpuReads::PageSource(r, p, m_scheduler.GetMasterSemaphore().KnownGpuTick());
 		if (src == Source::Refuse) {
 			return false;
 		}
@@ -4075,7 +4093,8 @@ bool BufferCache::TryReadGpuView(uint64_t vaddr, void* data, uint64_t size) {
 	return true;
 }
 
-bool BufferCache::NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind, uint64_t& tick) const {
+bool BufferCache::NewestCpWriter(uint64_t vaddr, uint64_t& hash, const char*& kind,
+                                 uint64_t& tick) const {
 	const size_t count = m_cp_fault_writers.size();
 	for (size_t i = 0; i < count; i++) {
 		const auto& w = m_cp_fault_writers[(m_cp_fault_writer_next + count - 1 - i) % count];
@@ -4442,7 +4461,8 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
 	}
 	m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
 	if (WatchRange::Enabled()) [[unlikely]] {
-		WatchRange::Note("GPU-dirty window side readback issued", chosen->begin, chosen->end - chosen->begin);
+		WatchRange::Note("GPU-dirty window side readback issued", chosen->begin,
+		                 chosen->end - chosen->begin);
 	}
 	readback->publication = BeginBackingPublication(dirty, producer);
 
@@ -4636,12 +4656,12 @@ static void DiagPrintPublication(const std::vector<GuestRange>& ranges, uint64_t
 	            eager ? "eager" : "side", bytes, text.c_str(), hex.c_str());
 }
 
-// nps5 ryvx (KYTY_CERT_SETTLE_GUARD / KYTY_CERT_SETTLE_LOG): a settle publication's write-back, compared byte by byte
-// with the backing it found at issue and finds now (SettleBufferBytes::PublishRanges). Any thread (the completion
-// runner or a reader completing it).
+// nps5 ryvx (KYTY_CERT_SETTLE_GUARD / KYTY_CERT_SETTLE_LOG): a settle publication's write-back,
+// compared byte by byte with the backing it found at issue and finds now
+// (SettleBufferBytes::PublishRanges). Any thread (the completion runner or a reader completing it).
 void BufferCache::PublishSettleReadback(const SideReadback& readback, const uint8_t* staged) {
-	const auto           size = readback.end - readback.begin;
-	std::vector<uint8_t> now(size);
+	const auto                                 size = readback.end - readback.begin;
+	std::vector<uint8_t>                       now(size);
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	ranges.reserve(readback.ranges.size());
 	for (const auto& range: readback.ranges) {
@@ -4657,10 +4677,10 @@ void BufferCache::PublishSettleReadback(const SideReadback& readback, const uint
 		}
 		return;
 	}
-	const auto r = SettleBufferBytes::PublishRanges(readback.issue_backing.data(), now.data(), staged, ranges,
-	                                                readback.settle_guard, write);
+	const auto r = SettleBufferBytes::PublishRanges(readback.issue_backing.data(), now.data(),
+	                                                staged, ranges, readback.settle_guard, write);
 	static std::atomic<uint64_t> s_publications {0}, s_changed {0}, s_moved {0}, s_kept {0};
-	const auto n = s_publications.fetch_add(1, std::memory_order_relaxed) + 1;
+	const auto                   n = s_publications.fetch_add(1, std::memory_order_relaxed) + 1;
 	s_changed.fetch_add(r.changes != 0 ? 1u : 0u, std::memory_order_relaxed);
 	s_moved.fetch_add(r.moved != 0 ? 1u : 0u, std::memory_order_relaxed);
 	s_kept.fetch_add(r.kept_newer, std::memory_order_relaxed);
@@ -4668,24 +4688,26 @@ void BufferCache::PublishSettleReadback(const SideReadback& readback, const uint
 		return;
 	}
 	const auto word = [](const uint8_t* bytes, uint32_t offset) {
-		uint32_t v      = 0;
-		const auto at   = offset & ~3u;
+		uint32_t   v  = 0;
+		const auto at = offset & ~3u;
 		std::memcpy(&v, bytes + at, sizeof(v));
 		return v;
 	};
-	std::printf("CertSettle publish: page 0x%" PRIx64 " buf 0x%" PRIx64 "+0x%" PRIx64 " ranges %zu bytes %" PRIu64
-	            " written %" PRIu64 " | changes %" PRIu64 " (first +0x%x %08x->%08x) | moved in flight %" PRIu64
-	            " kept %" PRIu64 " (first +0x%x issue %08x now %08x) guard %d | totals: publications %" PRIu64
+	std::printf("CertSettle publish: page 0x%" PRIx64 " buf 0x%" PRIx64 "+0x%" PRIx64
+	            " ranges %zu bytes %" PRIu64 " written %" PRIu64 " | changes %" PRIu64
+	            " (first +0x%x %08x->%08x) | moved in flight %" PRIu64 " kept %" PRIu64
+	            " (first +0x%x issue %08x now %08x) guard %d | totals: publications %" PRIu64
 	            " changing %" PRIu64 " moved %" PRIu64 " kept bytes %" PRIu64 "\n",
-	            readback.begin, readback.owner_begin, readback.owner_size, ranges.size(), r.ranged, r.written,
-	            r.changes, r.first_change == UINT32_MAX ? 0u : r.first_change,
+	            readback.begin, readback.owner_begin, readback.owner_size, ranges.size(), r.ranged,
+	            r.written, r.changes, r.first_change == UINT32_MAX ? 0u : r.first_change,
 	            r.first_change == UINT32_MAX ? 0u : word(now.data(), r.first_change),
-	            r.first_change == UINT32_MAX ? 0u : word(staged, r.first_change), r.moved, r.kept_newer,
-	            r.first_moved == UINT32_MAX ? 0u : r.first_moved,
-	            r.first_moved == UINT32_MAX ? 0u : word(readback.issue_backing.data(), r.first_moved),
-	            r.first_moved == UINT32_MAX ? 0u : word(now.data(), r.first_moved), readback.settle_guard ? 1 : 0, n,
-	            s_changed.load(std::memory_order_relaxed), s_moved.load(std::memory_order_relaxed),
-	            s_kept.load(std::memory_order_relaxed));
+	            r.first_change == UINT32_MAX ? 0u : word(staged, r.first_change), r.moved,
+	            r.kept_newer, r.first_moved == UINT32_MAX ? 0u : r.first_moved,
+	            r.first_moved == UINT32_MAX ? 0u
+	                                        : word(readback.issue_backing.data(), r.first_moved),
+	            r.first_moved == UINT32_MAX ? 0u : word(now.data(), r.first_moved),
+	            readback.settle_guard ? 1 : 0, n, s_changed.load(std::memory_order_relaxed),
+	            s_moved.load(std::memory_order_relaxed), s_kept.load(std::memory_order_relaxed));
 	std::fflush(stdout);
 }
 
@@ -4758,8 +4780,8 @@ bool BufferCache::CompleteSideReadback(SideReadback& readback) {
 		PublishSettleReadback(readback, staged);
 	} else {
 		for (const auto& range: readback.ranges) {
-			Libs::LibKernel::Memory::WriteBacking(range.address,
-			                                      staged + (range.address - readback.begin), range.size);
+			Libs::LibKernel::Memory::WriteBacking(
+			    range.address, staged + (range.address - readback.begin), range.size);
 		}
 	}
 	if (ReadFaultDiag::Covers(readback.begin, readback.end - readback.begin)) {
@@ -4875,13 +4897,13 @@ void BufferCache::NoteCpFault(uint64_t vaddr, uint64_t handler_ns) {
 		}
 	}
 	// nps5 ryrestart: the raw-read site is part of the group (its pointer is a string literal).
-	const char*    site   = WatchRange::CurrentCpReadSite();
-	const uint64_t detail = WatchRange::CurrentCpReadDetail();
-	const uint64_t site_key =
-	    (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(site)) ^ (detail * 0x165667b19e3779f9ull)) *
-	    0xc2b2ae3d27d4eb4full;
-	const uint64_t key = (writer != nullptr ? writer->hash : 0) ^
-	                     ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull) ^ site_key;
+	const char*    site     = WatchRange::CurrentCpReadSite();
+	const uint64_t detail   = WatchRange::CurrentCpReadDetail();
+	const uint64_t site_key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(site)) ^
+	                           (detail * 0x165667b19e3779f9ull)) *
+	                          0xc2b2ae3d27d4eb4full;
+	const uint64_t key      = (writer != nullptr ? writer->hash : 0) ^
+	                          ((vaddr >> 16u) * 0x9e3779b97f4a7c15ull) ^ site_key;
 	auto& stats = m_cp_fault_stats[key];
 	if (stats.faults == 0) {
 		stats.site         = site;
@@ -5062,7 +5084,8 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
 	NoteMetadataWrite(vaddr, size);
 	// KYTY_MOVIE_LEAN buffer settle: a GPU write of a kept page (it is not stuck).
 	m_settle_watch.NoteWrite(vaddr, size);
-	// nps5 rylean3: the same for the drain-window settle's watched pages (empty unless KYTY_SETTLE_WINDOW_KB).
+	// nps5 rylean3: the same for the drain-window settle's watched pages (empty unless
+	// KYTY_SETTLE_WINDOW_KB).
 	m_settle_window_watch.NoteWrite(vaddr, size);
 	if (m_side == nullptr) {
 		return;
@@ -5452,9 +5475,11 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 	}
 	readback->publication = BeginBackingPublication(dirty, tick);
 	if (m_settle_issuing && (m_settle_guard || m_settle_log_budget != 0)) [[unlikely]] {
-		// nps5 ryvx: a settle publication keeps the backing bytes as at issue (KYTY_CERT_SETTLE_GUARD / _LOG).
+		// nps5 ryvx: a settle publication keeps the backing bytes as at issue
+		// (KYTY_CERT_SETTLE_GUARD / _LOG).
 		readback->issue_backing.resize(TRACKER_PAGE_SIZE);
-		if (!Libs::LibKernel::Memory::TryReadBacking(page, readback->issue_backing.data(), TRACKER_PAGE_SIZE)) {
+		if (!Libs::LibKernel::Memory::TryReadBacking(page, readback->issue_backing.data(),
+		                                             TRACKER_PAGE_SIZE)) {
 			readback->issue_backing.clear();
 		} else {
 			readback->owner_begin  = buffer.CpuAddress();
@@ -5484,13 +5509,15 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
 	return Result::Issued;
 }
 
-// nps5 rylean3: KYTY_SETTLE_WINDOW_KB / _QUIET / _PAGES / _AGE (SettleBufferBytes::WindowConfig; read once).
+// nps5 rylean3: KYTY_SETTLE_WINDOW_KB / _QUIET / _PAGES / _AGE (SettleBufferBytes::WindowConfig;
+// read once).
 static const SettleBufferBytes::WindowConfig& SettleWindowConfig() {
 	static const SettleBufferBytes::WindowConfig cfg = [] {
-		const auto parsed =
-		    SettleBufferBytes::ParseWindowConfig([](const char* name) -> const char* { return std::getenv(name); });
+		const auto parsed = SettleBufferBytes::ParseWindowConfig(
+		    [](const char* name) -> const char* { return std::getenv(name); });
 		if (parsed.On()) {
-			std::printf("SettleWindow: on, window %" PRIu64 " KiB, quiet %u sweeps, at most %u window pages a sweep, "
+			std::printf("SettleWindow: on, window %" PRIu64
+			            " KiB, quiet %u sweeps, at most %u window pages a sweep, "
 			            "watched for %u sweeps\n",
 			            parsed.window_bytes >> 10u, parsed.quiet, parsed.max_pages, parsed.max_age);
 			std::fflush(stdout);
@@ -5507,49 +5534,56 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 	// Publication rides on the eager readback path (its staging slots and completion runner).
 	publish = publish && m_eager_enabled && m_side != nullptr;
 	// An address-writing shader not known complete may still write any of these bytes.
-	const bool unbounded = m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
+	const bool unbounded =
+	    m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick);
 	// The facts of one page (SettleBufferBytes::Page); `bytes`: its GPU-dirty bytes, `newest`: the
 	// newest write tick over them.
-	const auto page_facts = [&](uint64_t page, bool written_since_last, uint64_t& bytes, uint64_t& newest) {
+	const auto page_facts = [&](uint64_t page, bool written_since_last, uint64_t& bytes,
+	                            uint64_t& newest) {
 		SettleBufferBytes::Page state;
 		newest = 0;
 		bytes  = 0;
-		m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
-			newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
-			bytes += end - start;
-		});
+		m_gpu_modified_ranges.ForEachInRange(
+		    page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+			    newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
+			    bytes += end - start;
+		    });
 		// Pruned ticks were complete when pruned: the floor stands for them.
-		newest                    = std::max(newest, m_write_tick_floor);
-		state.dirty_bytes         = bytes != 0;
-		state.tracker_gpu         = m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
-		state.tracker_cpu         = m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE);
-		state.readback_pending    = OverlapsPendingSideReadback(page, page + TRACKER_PAGE_SIZE);
-		state.publication_pending = HasPendingBackingPublication(page, TRACKER_PAGE_SIZE) ||
-		                            (!m_early_released.empty() && OverlapsUnpublished(page, TRACKER_PAGE_SIZE));
-		state.unbounded_pending   = unbounded;
-		state.writer_done         = newest == 0 || m_scheduler.IsFree(newest);
-		state.written_since_last  = written_since_last;
-		state.image_over          = m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+		newest                 = std::max(newest, m_write_tick_floor);
+		state.dirty_bytes      = bytes != 0;
+		state.tracker_gpu      = m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+		state.tracker_cpu      = m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE);
+		state.readback_pending = OverlapsPendingSideReadback(page, page + TRACKER_PAGE_SIZE);
+		state.publication_pending =
+		    HasPendingBackingPublication(page, TRACKER_PAGE_SIZE) ||
+		    (!m_early_released.empty() && OverlapsUnpublished(page, TRACKER_PAGE_SIZE));
+		state.unbounded_pending  = unbounded;
+		state.writer_done        = newest == 0 || m_scheduler.IsFree(newest);
+		state.written_since_last = written_since_last;
+		state.image_over         = m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
 		return state;
 	};
-	// The CPU owns the page (the tracker never has it CPU- and GPU-dirty at once): its next GPU use uploads the CPU's
-	// bytes over these. Only the byte marks lag behind; they go, nothing is copied.
+	// The CPU owns the page (the tracker never has it CPU- and GPU-dirty at once): its next GPU use
+	// uploads the CPU's bytes over these. Only the byte marks lag behind; they go, nothing is
+	// copied.
 	const auto drop_marks = [&](uint64_t page) {
 		std::vector<GuestRange> marks;
-		m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
-			marks.push_back({start, end - start});
-		});
+		m_gpu_modified_ranges.ForEachInRange(
+		    page, TRACKER_PAGE_SIZE,
+		    [&](uint64_t start, uint64_t end) { marks.push_back({start, end - start}); });
 		for (const auto& range: marks) {
-			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
+			CleanVerdict::Invalidate(range.address, range.size,
+			                         Coherence::Source::BufferDirtySubtract);
 			m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
 			m_gpu_modified_ranges.Subtract(range.address, range.size);
 		}
 	};
 	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> kept {};
-	size_t                                                       kept_count = 0;
+	size_t                                                        kept_count = 0;
 	std::array<uint64_t, SettleBufferBytes::StuckWatch::Capacity> seen {};
-	size_t                                                       seen_count = 0;
-	// nps5 rylean3: the refused pages that are stuck by their own facts (their windows go to the window settle).
+	size_t                                                        seen_count = 0;
+	// nps5 rylean3: the refused pages that are stuck by their own facts (their windows go to the
+	// window settle).
 	std::array<bool, SettleBufferBytes::StuckWatch::Capacity> stuck {};
 	for (const auto address: pages) {
 		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -5563,22 +5597,25 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		result.pages++;
 		uint64_t newest = 0;
 		uint64_t bytes  = 0;
-		// KYTY_CERT_SETTLE_QUIET (nps5 ryvx): a page needs min_quiet consecutive quiet sweeps (1 = one interval).
-		// nps5 rylean3: a page the window settle watched carries that streak in (both watches see every GPU write).
-		const auto streak = SettleBufferBytes::RefusedQuietStreak(m_settle_watch, m_settle_window_watch, page);
+		// KYTY_CERT_SETTLE_QUIET (nps5 ryvx): a page needs min_quiet consecutive quiet sweeps (1 =
+		// one interval). nps5 rylean3: a page the window settle watched carries that streak in
+		// (both watches see every GPU write).
+		const auto streak =
+		    SettleBufferBytes::RefusedQuietStreak(m_settle_watch, m_settle_window_watch, page);
 		const auto state  = page_facts(page, streak < std::max(min_quiet, 1u), bytes, newest);
 		stuck[index]      = SettleBufferBytes::ExpandsWindow(state);
 		const auto action = SettleBufferBytes::Decide(state, publish);
 		if (WatchRange::Enabled()) [[unlikely]] {
-			WatchRange::Note(fmt::format("movie lean settle: {} (trk gpu {} cpu {}, {} dirty B, newest tick {} "
-			                             "done {}, rb {} pub {} unbounded {} written {} image {})",
-			                             SettleBufferBytes::ActionName(action), state.tracker_gpu ? 1 : 0,
-			                             state.tracker_cpu ? 1 : 0, bytes, newest, state.writer_done ? 1 : 0,
-			                             state.readback_pending ? 1 : 0, state.publication_pending ? 1 : 0,
-			                             state.unbounded_pending ? 1 : 0, state.written_since_last ? 1 : 0,
-			                             state.image_over ? 1 : 0)
-			                     .c_str(),
-			                 page, TRACKER_PAGE_SIZE);
+			WatchRange::Note(
+			    fmt::format("movie lean settle: {} (trk gpu {} cpu {}, {} dirty B, newest tick {} "
+			                "done {}, rb {} pub {} unbounded {} written {} image {})",
+			                SettleBufferBytes::ActionName(action), state.tracker_gpu ? 1 : 0,
+			                state.tracker_cpu ? 1 : 0, bytes, newest, state.writer_done ? 1 : 0,
+			                state.readback_pending ? 1 : 0, state.publication_pending ? 1 : 0,
+			                state.unbounded_pending ? 1 : 0, state.written_since_last ? 1 : 0,
+			                state.image_over ? 1 : 0)
+			        .c_str(),
+			    page, TRACKER_PAGE_SIZE);
 		}
 		switch (action) {
 			case SettleBufferBytes::Action::Drop: {
@@ -5609,15 +5646,18 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 	// The next sweep publishes only pages this one kept and nothing wrote in between.
 	m_settle_watch.Reset(kept.data(), kept_count, TRACKER_PAGE_SIZE);
 
-	// nps5 rylean3 (KYTY_SETTLE_WINDOW_KB, default off): the drain windows of the stuck refused pages
-	// (settleBufferBytes.h SweepWindows); publication only (it stands in for drains, which publish).
+	// nps5 rylean3 (KYTY_SETTLE_WINDOW_KB, default off): the drain windows of the stuck refused
+	// pages (settleBufferBytes.h SweepWindows); publication only (it stands in for drains, which
+	// publish).
 	const auto& window = SettleWindowConfig();
 	if (window.On() && publish) {
 		const auto sweep = SettleBufferBytes::SweepWindows(
-		    window, m_settle_window_watch, std::span<const uint64_t> {seen.data(), seen_count}, TRACKER_PAGE_SIZE,
+		    window, m_settle_window_watch, std::span<const uint64_t> {seen.data(), seen_count},
+		    TRACKER_PAGE_SIZE,
 		    [&](uint64_t page) {
 			    const auto at = std::find(seen.begin(), seen.begin() + seen_count, page);
-			    return at != seen.begin() + seen_count && stuck[static_cast<size_t>(at - seen.begin())];
+			    return at != seen.begin() + seen_count &&
+			           stuck[static_cast<size_t>(at - seen.begin())];
 		    },
 		    [&](uint64_t page, SettleBufferBytes::Span& span) {
 			    const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
@@ -5630,16 +5670,18 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		    },
 		    [&](const SettleBufferBytes::Span& span, auto&& fn) {
 			    uint64_t last = UINT64_MAX;
-			    m_gpu_modified_ranges.ForEachInRange(span.begin, span.end - span.begin, [&](uint64_t start, uint64_t end) {
-				    const auto first = Common::AlignDown(std::max(start, span.begin), TRACKER_PAGE_SIZE);
-				    const auto stop  = std::min(end, span.end);
-				    for (auto page = first; page < stop; page += TRACKER_PAGE_SIZE) {
-					    if (page != last) {
-						    fn(page);
-						    last = page;
-					    }
-				    }
-			    });
+			    m_gpu_modified_ranges.ForEachInRange(
+			        span.begin, span.end - span.begin, [&](uint64_t start, uint64_t end) {
+				        const auto first =
+				            Common::AlignDown(std::max(start, span.begin), TRACKER_PAGE_SIZE);
+				        const auto stop = std::min(end, span.end);
+				        for (auto page = first; page < stop; page += TRACKER_PAGE_SIZE) {
+					        if (page != last) {
+						        fn(page);
+						        last = page;
+					        }
+				        }
+			        });
 		    },
 		    [&](uint64_t page, bool written_since_last) {
 			    uint64_t bytes  = 0;
@@ -5651,7 +5693,8 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 				    drop_marks(page);
 				    return true;
 			    }
-			    return action == SettleBufferBytes::Action::Publish && m_settle_window_publish.Push(page);
+			    return action == SettleBufferBytes::Action::Publish &&
+			           m_settle_window_publish.Push(page);
 		    });
 		result.window_windows = sweep.windows;
 		result.window_pages   = sweep.pages;
@@ -5660,9 +5703,9 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		result.window_kept    = sweep.kept;
 		result.window_capped  = sweep.capped;
 		// One "SettleWindow 10s:" line (whichever settle calls this).
-		static uint64_t window_start = 0;
+		static uint64_t                             window_start = 0;
 		static SettleBufferBytes::WindowSweepResult total {};
-		static uint64_t                             sweeps = 0;
+		static uint64_t                             sweeps      = 0;
 		static uint64_t                             copies_seen = 0;
 		sweeps++;
 		total.windows += sweep.windows;
@@ -5672,18 +5715,21 @@ BufferCache::SettleBytesResult BufferCache::SettleRefusedPages(std::span<const u
 		total.aged_out += sweep.aged_out;
 		total.capped += sweep.capped;
 		total.full += sweep.full;
-		const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                                           std::chrono::steady_clock::now().time_since_epoch())
-		                                           .count());
+		const auto now =
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                              std::chrono::steady_clock::now().time_since_epoch())
+		                              .count());
 		if (window_start == 0) {
 			window_start = now;
 		} else if (now - window_start >= 10'000'000'000ull) {
-			std::printf("SettleWindow 10s: sweeps %" PRIu64 " | windows taken in %" PRIu64 ", pages looked at %" PRIu64
-			            " | queued %" PRIu64 " copied %" PRIu64 " dropped %" PRIu64 " | watched now %zu, aged out %" PRIu64
-			            ", capped %" PRIu64 ", queue full %" PRIu64 " (queue dropped %" PRIu64 " total)\n",
-			            sweeps, total.windows, total.pages, total.queued, m_settle_window_copies - copies_seen,
-			            total.dropped, m_settle_window_watch.Count(), total.aged_out, total.capped, total.full,
-			            m_settle_window_publish.Dropped());
+			std::printf(
+			    "SettleWindow 10s: sweeps %" PRIu64 " | windows taken in %" PRIu64
+			    ", pages looked at %" PRIu64 " | queued %" PRIu64 " copied %" PRIu64
+			    " dropped %" PRIu64 " | watched now %zu, aged out %" PRIu64 ", capped %" PRIu64
+			    ", queue full %" PRIu64 " (queue dropped %" PRIu64 " total)\n",
+			    sweeps, total.windows, total.pages, total.queued,
+			    m_settle_window_copies - copies_seen, total.dropped, m_settle_window_watch.Count(),
+			    total.aged_out, total.capped, total.full, m_settle_window_publish.Dropped());
 			std::fflush(stdout);
 			copies_seen  = m_settle_window_copies;
 			total        = {};
@@ -5701,11 +5747,12 @@ std::string BufferCache::DescribeSettlePage(uint64_t vaddr) {
 	const auto page   = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	uint64_t   newest = 0;
 	uint64_t   bytes  = 0;
-	m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
-		newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
-		bytes += end - start;
-	});
-	newest = std::max(newest, m_write_tick_floor);
+	m_gpu_modified_ranges.ForEachInRange(
+	    page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+		    newest = std::max(newest, m_write_ticks.MaxTick(start, end - start));
+		    bytes += end - start;
+	    });
+	newest                   = std::max(newest, m_write_tick_floor);
 	uint64_t    buffer_begin = 0;
 	uint64_t    buffer_size  = 0;
 	const auto* owner        = m_page_table.Find(page >> PageTable::kPageBits);
@@ -5713,11 +5760,13 @@ std::string BufferCache::DescribeSettlePage(uint64_t vaddr) {
 		buffer_begin = m_slot_buffers[*owner].CpuAddress();
 		buffer_size  = m_slot_buffers[*owner].Size();
 	}
-	return fmt::format("page 0x{:x} trk gpu {} cpu {} | dirty {} B newest tick {} done {} (now {}) | rb {} pub {} | "
+	return fmt::format("page 0x{:x} trk gpu {} cpu {} | dirty {} B newest tick {} done {} (now {}) "
+	                   "| rb {} pub {} | "
 	                   "watch quiet {} queued {} eager-hot {} | buf 0x{:x}+0x{:x}",
 	                   page, m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0,
-	                   m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0, bytes, newest,
-	                   newest == 0 || m_scheduler.IsFree(newest) ? 1 : 0, m_scheduler.CurrentTick(),
+	                   m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0, bytes,
+	                   newest, newest == 0 || m_scheduler.IsFree(newest) ? 1 : 0,
+	                   m_scheduler.CurrentTick(),
 	                   OverlapsPendingSideReadback(page, page + TRACKER_PAGE_SIZE) ? 1 : 0,
 	                   HasPendingBackingPublication(page, TRACKER_PAGE_SIZE) ? 1 : 0,
 	                   m_settle_watch.Quiet(page) ? 1 : 0, m_settle_publish.Count(),
@@ -5909,13 +5958,13 @@ static uint64_t ArgsUploadKeepTicks() {
 	static const uint64_t ticks = [] {
 		const auto* value = std::getenv("KYTY_INDIRECT_GPU_ARGS_UPLOAD_KEEP_TICKS");
 		return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 0)
-		                                             : uint64_t {1024};
+		                                            : uint64_t {1024};
 	}();
 	return ticks;
 }
 std::atomic<uint64_t> g_indirect_args_kept_bytes {0};
-static void KeepGpuArgsBlocks(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
-                              size_t& guest_copies, uint64_t now) {
+static void           KeepGpuArgsBlocks(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
+                                        size_t& guest_copies, uint64_t now) {
 	const auto window = ArgsUploadKeepTicks();
 	if (window == 0 || copies.empty()) {
 		return;
@@ -5924,17 +5973,17 @@ static void KeepGpuArgsBlocks(const Buffer& buffer, std::vector<vk::BufferCopy>&
 	size_t                      kept_guest = 0;
 	bool                        changed    = false;
 	for (size_t i = 0; i < copies.size(); i++) {
-		const auto& copy = copies[i];
-		const auto  lo   = buffer.CpuAddress() + copy.dstOffset;
-		const auto  hi   = lo + copy.size;
+		const auto&             copy = copies[i];
+		const auto              lo   = buffer.CpuAddress() + copy.dstOffset;
+		const auto              hi   = lo + copy.size;
 		std::array<uint64_t, 8> blocks {};
-		const auto n = GpuTouched::g_args_blocks.Recent(lo, hi, now, window, blocks);
+		const auto              n = GpuTouched::g_args_blocks.Recent(lo, hi, now, window, blocks);
 		if (n == 0) {
 			kept.push_back(copy);
 			kept_guest += i < guest_copies ? 1u : 0u;
 			continue;
 		}
-		changed           = true;
+		changed            = true;
 		const auto skipped = GpuTouched::SplitAroundBlocks(
 		    lo, hi, blocks.data(), n, [&](uint64_t begin, uint64_t end) {
 			    kept.emplace_back(copy.srcOffset + (begin - lo), copy.dstOffset + (begin - lo),
@@ -5943,14 +5992,16 @@ static void KeepGpuArgsBlocks(const Buffer& buffer, std::vector<vk::BufferCopy>&
 		    });
 		g_indirect_args_kept_bytes.fetch_add(skipped, std::memory_order_relaxed);
 		static std::atomic<uint32_t> logged {0};
-		if (logged.fetch_add(1, std::memory_order_relaxed) < 16 || GpuTouched::g_probe_ranges.Active()) {
-			std::fprintf(stderr,
-			             "[rykeep] tick %llu upload guest 0x%010llx+0x%llx keeps the GPU's bytes of "
-			             "%zu record block(s) from 0x%010llx (%llu bytes)\n",
-			             static_cast<unsigned long long>(now), static_cast<unsigned long long>(lo),
-			             static_cast<unsigned long long>(copy.size), n,
-			             static_cast<unsigned long long>(blocks[0]),
-			             static_cast<unsigned long long>(skipped));
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16 ||
+		    GpuTouched::g_probe_ranges.Active()) {
+			std::fprintf(
+			    stderr,
+			    "[rykeep] tick %llu upload guest 0x%010llx+0x%llx keeps the GPU's bytes of "
+			    "%zu record block(s) from 0x%010llx (%llu bytes)\n",
+			    static_cast<unsigned long long>(now), static_cast<unsigned long long>(lo),
+			    static_cast<unsigned long long>(copy.size), n,
+			    static_cast<unsigned long long>(blocks[0]),
+			    static_cast<unsigned long long>(skipped));
 		}
 	}
 	if (changed) {
@@ -6547,22 +6598,21 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			if (n < 400 || (n % 512u) == 0) {
 				uint32_t words[16] {};
 				(void)LibKernel::Memory::TryReadBacking(block, words, sizeof(words));
-				std::fprintf(stderr,
-				             "[ryup] #%llu tick %llu upload guest 0x%010llx+0x%llx (%s) over block "
-				             "0x%010llx -> buf 0x%llx+0x%llx; backing block %u,%u,%u,%u %u,%u,%u,%u "
-				             "%u,%u,%u,%u %u,%u,%u,%u\n",
-				             static_cast<unsigned long long>(n),
-				             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
-				             static_cast<unsigned long long>(lo),
-				             static_cast<unsigned long long>(copy.size),
-				             index < guest_copies ? "guest" : "hot-snapshot",
-				             static_cast<unsigned long long>(block),
-				             static_cast<unsigned long long>(
-				                 std::bit_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle()))),
-				             static_cast<unsigned long long>(copy.dstOffset), words[0], words[1],
-				             words[2], words[3], words[4], words[5], words[6], words[7], words[8],
-				             words[9], words[10], words[11], words[12], words[13], words[14],
-				             words[15]);
+				std::fprintf(
+				    stderr,
+				    "[ryup] #%llu tick %llu upload guest 0x%010llx+0x%llx (%s) over block "
+				    "0x%010llx -> buf 0x%llx+0x%llx; backing block %u,%u,%u,%u %u,%u,%u,%u "
+				    "%u,%u,%u,%u %u,%u,%u,%u\n",
+				    static_cast<unsigned long long>(n),
+				    static_cast<unsigned long long>(m_scheduler.CurrentTick()),
+				    static_cast<unsigned long long>(lo), static_cast<unsigned long long>(copy.size),
+				    index < guest_copies ? "guest" : "hot-snapshot",
+				    static_cast<unsigned long long>(block),
+				    static_cast<unsigned long long>(
+				        std::bit_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle()))),
+				    static_cast<unsigned long long>(copy.dstOffset), words[0], words[1], words[2],
+				    words[3], words[4], words[5], words[6], words[7], words[8], words[9], words[10],
+				    words[11], words[12], words[13], words[14], words[15]);
 			}
 		}
 	}
@@ -8656,8 +8706,7 @@ std::optional<uint32_t> BufferCache::KnownFill(uint64_t vaddr, uint64_t size,
 	return KnownFillLocked(vaddr, size);
 }
 
-std::optional<uint32_t> BufferCache::TakeKnownFill(uint64_t vaddr, uint64_t size,
-                                                   uint32_t want) {
+std::optional<uint32_t> BufferCache::TakeKnownFill(uint64_t vaddr, uint64_t size, uint32_t want) {
 	if (size == 0 || !m_has_known_fills.load(std::memory_order_acquire)) {
 		return std::nullopt;
 	}
@@ -9025,7 +9074,8 @@ void BufferCache::InvalidateContentRevisions(uint64_t writer_hash) {
 	// They may change any buffer byte, including bytes of hot pages.
 	SettleHotPages(0, 0);
 	// Their bytes carry no writer tick, so no readback may skip this recording (nps5 rynext F8: the
-	// mark is remembered so a certified lazy fence settle of `writer_hash` can undo it, bdaFence.h).
+	// mark is remembered so a certified lazy fence settle of `writer_hash` can undo it,
+	// bdaFence.h).
 	m_unbounded_mark.Mark(m_unbounded_write_tick, m_scheduler.CurrentTick(), writer_hash);
 	// Nor do they clear the GPU ownership of images they may overwrite: order them against image
 	// writes instead (TextureCache::SupersedesGpuDirtyBytes).
@@ -9250,7 +9300,8 @@ void BufferCache::WaitBackingPublications(uint64_t vaddr, uint64_t size) {
 			m_scheduler.Wait(*tick);
 		}
 		m_scheduler.WaitPriorityOperations(*tick);
-		(void)FinishBdaLazyCompleted(true); // nps5 lazyset R2: ends a finished lazy settle's publication
+		(void)FinishBdaLazyCompleted(
+		    true); // nps5 lazyset R2: ends a finished lazy settle's publication
 	}
 	if (HasPendingBackingPublication(vaddr, size)) {
 		const auto tick = m_scheduler.CurrentTick();
@@ -10642,11 +10693,12 @@ static Live::Switch
 
 void BufferCache::ProcessPendingBdaSettles(bool wait_oldest) {
 	if (m_bda_lazy.HasPending()) {
-		(void)FinishBdaLazyCompleted(); // nps5 lazyset (the garbage collector and settles call here)
+		(void)
+		    FinishBdaLazyCompleted(); // nps5 lazyset (the garbage collector and settles call here)
 	}
 	if (wait_oldest && !m_bda_pending.empty()) {
 		Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
-		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
 		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaPending);
 		m_scheduler.Wait(m_bda_pending.front().tick);
 	}
@@ -10764,23 +10816,24 @@ static uint64_t LazyNowNsForFence() {
 	                                 .count());
 }
 
-// nps5 ryhitch KYTY_BDA_SYNC_EXACT=0|1|verify|exit (live, default 0; bdaFence.h OwnFence): a SYNCHRONOUS
-// settle (no certificate: PPSA34056's job programs while the camera moves, the job count changes every few
-// frames) takes GPU ownership of only the written pages' bytes inside the fence of its own witness log
-// (the V#s it logged), not the whole 16 KiB pages; with no own fence (ineligible, overflowed log, unbounded
-// V#) or a written page / logged store outside it (F7), the whole pages as before. The whole-page grab made
-// every draw reading constants or code that share those pages fail its prepared certificate (certunclean:
-// the serial path, 5-36k per 10 s while walking) until the CertSettle sweep published the pages.
-// verify (2): 1, then the written pages' bytes outside the fence are compared buffer vs backing (a
-// difference is a store outside the own fence: counted, logged); exit (3): stop at the first one.
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT=0|1|verify|exit (live, default 0; bdaFence.h OwnFence): a
+// SYNCHRONOUS settle (no certificate: PPSA34056's job programs while the camera moves, the job
+// count changes every few frames) takes GPU ownership of only the written pages' bytes inside the
+// fence of its own witness log (the V#s it logged), not the whole 16 KiB pages; with no own fence
+// (ineligible, overflowed log, unbounded V#) or a written page / logged store outside it (F7), the
+// whole pages as before. The whole-page grab made every draw reading constants or code that share
+// those pages fail its prepared certificate (certunclean: the serial path, 5-36k per 10 s while
+// walking) until the CertSettle sweep published the pages. verify (2): 1, then the written pages'
+// bytes outside the fence are compared buffer vs backing (a difference is a store outside the own
+// fence: counted, logged); exit (3): stop at the first one.
 static Live::Switch g_bda_sync_exact("KYTY_BDA_SYNC_EXACT", [](const char* value) -> int64_t {
 	return static_cast<int64_t>(BdaFenceExact::ParseMode(value));
 });
 // nps5 ryhitch KYTY_BDA_FENCE_HISTORY=<n>|count (live, default 0; bdaFence.h WitnessHistory): with
-// KYTY_BDA_FENCE=1, a settle whose certificate against the program's newest witness fails (context, value,
-// unreadable) is certified against the n (1..16) newest earlier valid witnesses of the program whose
-// context matches up to binding bases. count: the history is kept (8) and tried, but only counted (the
-// settle stays synchronous): the hit rate at the cost of the extra guest reads.
+// KYTY_BDA_FENCE=1, a settle whose certificate against the program's newest witness fails (context,
+// value, unreadable) is certified against the n (1..16) newest earlier valid witnesses of the
+// program whose context matches up to binding bases. count: the history is kept (8) and tried, but
+// only counted (the settle stays synchronous): the hit rate at the cost of the extra guest reads.
 static Live::Switch g_bda_fence_history("KYTY_BDA_FENCE_HISTORY", [](const char* value) -> int64_t {
 	if (value == nullptr || value[0] == '\0') return 0;
 	if (std::strcmp(value, "count") == 0) return -8;
@@ -10793,7 +10846,7 @@ struct BdaSyncExactCounters {
 	uint64_t hist_failed = 0, hist_tries = 0, hist_valid = 0, hist_would = 0, hist_ns = 0;
 };
 static BdaSyncExactCounters g_bda_sync_exact_window;
-static size_t BdaFenceHistoryCapacity() {
+static size_t               BdaFenceHistoryCapacity() {
 	const auto v = g_bda_fence_history.Get();
 	return static_cast<size_t>(v < 0 ? -v : v);
 }
@@ -10807,14 +10860,15 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 	std::optional<BdaLazySettle::Pending> lazy_shadow;
 	if (lazy_mode != BdaLazySettle::Mode::Off) {
 		BdaLazySettle::Why why {};
-		// (bdaLazySettle.h Start) completed lazy settles finish first: the decision sees their pages.
+		// (bdaLazySettle.h Start) completed lazy settles finish first: the decision sees their
+		// pages.
 		(void)FinishBdaLazyCompleted();
 		if (m_bda_lazy.Begin(lazy_mode, shader_hash, why)) {
 			SettleBdaWritesLazy(shader_hash);
 			return;
 		}
 		if (why == BdaLazySettle::Why::Eligible) {
-			lazy_shadow = PredictBdaLazy(shader_hash);
+			lazy_shadow             = PredictBdaLazy(shader_hash);
 			m_bda_lazy_shadow_store = m_bda_lazy_shadow_store || lazy_shadow->store_history;
 		}
 	}
@@ -10838,22 +10892,24 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 	BdaFenceCheck fence_check;
 	if (fence_info != nullptr && !fence_info->empty() && BdaFenceMode() != BdaFence::Mode::Off) {
 		fence_check = BdaFenceBefore(shader_hash, *fence_info, fence_context);
-		// KYTY_BDA_FENCE=1: a certified dispatch settles lazily on its fence (no wait), unless a miss
-		// made the program synchronous (F7) or the fence overlaps a GPU-modified image (taking
+		// KYTY_BDA_FENCE=1: a certified dispatch settles lazily on its fence (no wait), unless a
+		// miss made the program synchronous (F7) or the fence overlaps a GPU-modified image (taking
 		// ownership there would drop image bytes the dispatch does not write).
 		if (BdaFenceMode() == BdaFence::Mode::On && fence_check.why == BdaFence::Why::Valid &&
-		    !fence_check.program->sticky && !fence_check.program->image && m_bda_lazy_mode == BdaLazySettle::Mode::Off) {
+		    !fence_check.program->sticky && !fence_check.program->image &&
+		    m_bda_lazy_mode == BdaLazySettle::Mode::Off) {
 			SettleBdaWritesFenceLazy(shader_hash, fence_check, fence_context);
 			return;
 		}
 	}
 	Profiler::ScopedFrameWait wait(Profiler::FrameWait::BdaSettle);
 	// nps5 lazyset P0: CpGaps "gpuwait.bda", Limiter SYNC "bda", GpuWaitSites "bda.settle".
-	Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda);
+	Profiler::ScopedGpuWaitReason      wait_reason(Profiler::FrameWait::GpuWaitBda);
 	const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaSettle);
 	// Records the compaction after the dispatch, submits and waits: the pages it wrote.
 	auto writes = m_fault_manager.CollectBdaWrites();
-	// nps5 lazyset: the wait completed every older lazy settle; their stores land before this one's.
+	// nps5 lazyset: the wait completed every older lazy settle; their stores land before this
+	// one's.
 	if (m_bda_lazy.HasPending()) {
 		(void)FinishBdaLazySettles(m_bda_lazy.PendingCount(), BdaLazySettle::Force::None);
 	}
@@ -10919,17 +10975,20 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 			    ranges));
 		}
 	}
-	// nps5 ryhitch KYTY_BDA_SYNC_EXACT: the written pages' bytes inside this dispatch's own fence only.
+	// nps5 ryhitch KYTY_BDA_SYNC_EXACT: the written pages' bytes inside this dispatch's own fence
+	// only.
 	BdaFenceExact::Ranges sync_exact;
 	bool                  sync_exact_on = false;
 	const auto            sync_mode     = static_cast<BdaFenceExact::Mode>(g_bda_sync_exact.Get());
-	if (sync_mode != BdaFenceExact::Mode::Off && fence_check.active && fence_check.program != nullptr &&
-	    fence_check.program->has_info) {
+	if (sync_mode != BdaFenceExact::Mode::Off && fence_check.active &&
+	    fence_check.program != nullptr && fence_check.program->has_info) {
 		auto& st = g_bda_sync_exact_window;
 		st.sync++;
-		const auto own = BdaFence::OwnFence(fence_check.program->info, writes.witness, writes.witness_logged,
-		                                    static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
-		// A lost store-log part (log_overflow / log_tail) cannot be checked against the fence: whole pages.
+		const auto own =
+		    BdaFence::OwnFence(fence_check.program->info, writes.witness, writes.witness_logged,
+		                       static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		// A lost store-log part (log_overflow / log_tail) cannot be checked against the fence:
+		// whole pages.
 		if (!own.ok || writes.overflow || writes.log_overflow != 0 || writes.log_tail != 0) {
 			st.nofence++;
 		} else {
@@ -10938,16 +10997,18 @@ void BufferCache::SettleBdaWrites(uint64_t shader_hash, const std::vector<uint32
 			for (const auto& store: writes.stores) {
 				stores.push_back(store.Address());
 			}
-			const auto miss = BdaFence::CheckWrites(own, writes.pages, CACHING_PAGESIZE, stores, writes.overflow);
+			const auto miss =
+			    BdaFence::CheckWrites(own, writes.pages, CACHING_PAGESIZE, stores, writes.overflow);
 			if (miss.Any()) {
 				st.miss++;
 				static uint32_t miss_lines = 0;
 				if (miss_lines < 16u) {
 					miss_lines++;
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "BdaSyncExact: CS 0x{:016x}: {} written page(s), {} store dword(s) outside its own fence (first 0x{:x}): "
-					    "whole pages\n",
-					    shader_hash, miss.cache_pages, miss.store_dwords, miss.first));
+					Log::WriteToConsoleAndLog(
+					    fmt::format("BdaSyncExact: CS 0x{:016x}: {} written page(s), {} store "
+					                "dword(s) outside its own fence (first 0x{:x}): "
+					                "whole pages\n",
+					                shader_hash, miss.cache_pages, miss.store_dwords, miss.first));
 				}
 			} else {
 				sync_exact    = BdaFenceExact::Normalize(own.ranges);
@@ -11001,13 +11062,15 @@ BdaFence::Mode BufferCache::BdaFenceMode() {
 	return mode;
 }
 
-// nps5 rynext: KYTY_BDA_FENCE_BOUNDED=1 (live, default 0; with KYTY_BDA_FENCE=1): a certified lazy fence
-// settle undoes the "unbounded writer" mark its dispatch's commit made (bdaFence.h F8), so command-processor
-// readbacks, clean reads, page lifts and certificate publications outside the fence need not wait for the
-// whole recording. Counted on the BdaFence 10s line ("bounded N kept M").
+// nps5 rynext: KYTY_BDA_FENCE_BOUNDED=1 (live, default 0; with KYTY_BDA_FENCE=1): a certified lazy
+// fence settle undoes the "unbounded writer" mark its dispatch's commit made (bdaFence.h F8), so
+// command-processor readbacks, clean reads, page lifts and certificate publications outside the
+// fence need not wait for the whole recording. Counted on the BdaFence 10s line ("bounded N kept
+// M").
 static Live::Switch g_bda_fence_bounded("KYTY_BDA_FENCE_BOUNDED", Live::ParseDefaultOff);
-// nps5 ryrestart KYTY_BDA_FENCE_EXACT (bdaFenceExact.h, live, default 0): a certified lazy fence settle
-// takes GPU ownership of (R1) and publishes (R2) only its fence bytes, not the whole pages around them.
+// nps5 ryrestart KYTY_BDA_FENCE_EXACT (bdaFenceExact.h, live, default 0): a certified lazy fence
+// settle takes GPU ownership of (R1) and publishes (R2) only its fence bytes, not the whole pages
+// around them.
 static Live::Switch g_bda_fence_exact("KYTY_BDA_FENCE_EXACT", [](const char* value) -> int64_t {
 	return static_cast<int64_t>(BdaFenceExact::ParseMode(value));
 });
@@ -11018,54 +11081,63 @@ struct BdaFenceExactCounters {
 };
 static BdaFenceExactCounters g_bda_fence_exact_window;
 
-// KYTY_BDA_FENCE_FLIP=gate (with KYTY_BDA_FENCE=1): F5 as designed, the flip's completion waits for the
-// pending settles instead of the CP waiting for them at the flip (default: they finish at the flip,
-// so a settle recorded right before a flip still waits for the frame's GPU tail).
+// KYTY_BDA_FENCE_FLIP=gate (with KYTY_BDA_FENCE=1): F5 as designed, the flip's completion waits for
+// the pending settles instead of the CP waiting for them at the flip (default: they finish at the
+// flip, so a settle recorded right before a flip still waits for the frame's GPU tail).
 bool BufferCache::BdaFenceFlipGateMode() {
 	static const bool gate = [] {
 		const char* value = std::getenv("KYTY_BDA_FENCE_FLIP");
-		return BdaFenceMode() == BdaFence::Mode::On && value != nullptr && std::strcmp(value, "gate") == 0;
+		return BdaFenceMode() == BdaFence::Mode::On && value != nullptr &&
+		       std::strcmp(value, "gate") == 0;
 	}();
 	return gate;
 }
 
-const BdaFence::Info* BufferCache::BdaFenceInfoOf(uint64_t shader_hash, const std::vector<uint32_t>& words) {
+const BdaFence::Info* BufferCache::BdaFenceInfoOf(uint64_t                     shader_hash,
+                                                  const std::vector<uint32_t>& words) {
 	auto& program = m_bda_fence_programs[shader_hash];
 	if (!program.decoded) {
 		program.decoded  = true;
 		program.has_info = ShaderRecompiler::IR::BdaFence::Decode(words, program.info);
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "BdaFence: CS 0x{:016x} {} (why {}, {} V# sources, {} witness sites, user data mask 0x{:x}, {} SRT "
+		    "BdaFence: CS 0x{:016x} {} (why {}, {} V# sources, {} witness sites, user data mask "
+		    "0x{:x}, {} SRT "
 		    "words{}{})\n",
-		    shader_hash, !program.has_info ? "has no fence info" : program.info.eligible ? "eligible" : "not eligible",
+		    shader_hash,
+		    !program.has_info       ? "has no fence info"
+		    : program.info.eligible ? "eligible"
+		                            : "not eligible",
 		    program.info.why, program.info.sources.size(), program.info.site_bindings.size(),
-		    program.info.user_data_mask, program.info.srt_flat.size(), program.info.srt_dynamic ? " (whole SRT)" : "",
+		    program.info.user_data_mask, program.info.srt_flat.size(),
+		    program.info.srt_dynamic ? " (whole SRT)" : "",
 		    program.info.builtins ? ", dispatch size" : ""));
 	}
 	return program.has_info ? &program.info : nullptr;
 }
 
-BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, const std::vector<uint32_t>& words,
-                                                       const BdaFence::Context* context) {
+BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t                     shader_hash,
+                                                       const std::vector<uint32_t>& words,
+                                                       const BdaFence::Context*     context) {
 	BdaFenceCheck check;
-	check.active    = true;
-	const auto* info = BdaFenceInfoOf(shader_hash, words);
+	check.active        = true;
+	const auto* info    = BdaFenceInfoOf(shader_hash, words);
 	auto&       program = m_bda_fence_programs[shader_hash];
-	check.program   = &program;
-	auto& w         = m_bda_fence_window;
+	check.program       = &program;
+	auto& w             = m_bda_fence_window;
 	w.settles++;
 	program.settles++;
 	if (info == nullptr || !info->eligible) {
 		check.why = BdaFence::Why::Ineligible;
 	} else {
 		w.eligible++;
-		const auto start = std::chrono::steady_clock::now();
-		const BdaFence::Witness* certified_by = &program.last; // the witness whose V#s give the fence
+		const auto               start = std::chrono::steady_clock::now();
+		const BdaFence::Witness* certified_by =
+		    &program.last; // the witness whose V#s give the fence
 		if (context == nullptr) {
 			check.why = BdaFence::Why::Context;
 		} else {
 			m_bda_fence_certifying = true;
-			const auto read = [&](uint64_t address, uint32_t& value) {
+			const auto read        = [&](uint64_t address, uint32_t& value) {
 				if (HasPendingBackingPublication(address, sizeof(uint32_t))) {
 					return false;
 				}
@@ -11073,7 +11145,8 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 			};
 			BdaFence::Word mismatch;
 			bool           relocated = false;
-			check.why = BdaFence::Certify(program.last, *context, read, &mismatch, true, &relocated);
+			check.why =
+			    BdaFence::Certify(program.last, *context, read, &mismatch, true, &relocated);
 			w.relocated += check.why == BdaFence::Why::Valid && relocated ? 1u : 0u;
 			// verify diagnostics: what moved, and what the words alone would say.
 			if (check.why == BdaFence::Why::Context || check.why == BdaFence::Why::Value ||
@@ -11090,36 +11163,40 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 				if (program.diag_lines < 12 || (program.settles % 500u) == 0) {
 					program.diag_lines++;
 					Log::WriteToConsoleAndLog(fmt::format(
-					    "BdaFence verify: CS 0x{:016x} settle {} {}:{}{} | words only: {}\n", shader_hash, program.settles,
-					    BdaFence::WhyName(check.why), diff.text,
+					    "BdaFence verify: CS 0x{:016x} settle {} {}:{}{} | words only: {}\n",
+					    shader_hash, program.settles, BdaFence::WhyName(check.why), diff.text,
 					    check.why != BdaFence::Why::Context
-					        ? fmt::format(" word 0x{:x} now 0x{:x}", mismatch.address, mismatch.value)
+					        ? fmt::format(" word 0x{:x} now 0x{:x}", mismatch.address,
+					                      mismatch.value)
 					        : std::string(),
 					    BdaFence::WhyName(words_only)));
 				}
 			}
-			// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the newest certifying earlier witness of the program.
+			// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the newest certifying earlier witness of the
+			// program.
 			if ((check.why == BdaFence::Why::Context || check.why == BdaFence::Why::Value ||
 			     check.why == BdaFence::Why::Unreadable) &&
 			    g_bda_fence_history.Get() != 0 && program.history.Size() != 0) {
 				const auto hist_start = std::chrono::steady_clock::now();
 				auto&      hs         = g_bda_sync_exact_window;
 				uint32_t   tries      = 0;
-				const int  found      = program.history.Find(*context, read, BdaFenceHistoryCapacity(), tries);
+				const int  found =
+				    program.history.Find(*context, read, BdaFenceHistoryCapacity(), tries);
 				hs.hist_failed++;
 				hs.hist_tries += tries;
 				if (found >= 0) {
 					if (g_bda_fence_history.Get() > 0) {
 						hs.hist_valid++;
-						check.why     = BdaFence::Why::Valid;
-						certified_by  = &program.history.At(static_cast<size_t>(found));
+						check.why    = BdaFence::Why::Valid;
+						certified_by = &program.history.At(static_cast<size_t>(found));
 					} else {
 						hs.hist_would++;
 					}
 				}
-				hs.hist_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-				                                        std::chrono::steady_clock::now() - hist_start)
-				                                        .count());
+				hs.hist_ns +=
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                              std::chrono::steady_clock::now() - hist_start)
+				                              .count());
 			}
 			m_bda_fence_certifying = false;
 		}
@@ -11129,8 +11206,9 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 				check.why = BdaFence::Why::Extent;
 			}
 		}
-		w.certify_ns += static_cast<uint64_t>(
-		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		w.certify_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                          std::chrono::steady_clock::now() - start)
+		                                          .count());
 	}
 	w.why[static_cast<size_t>(check.why)]++;
 	program.why[static_cast<size_t>(check.why)]++;
@@ -11162,8 +11240,9 @@ BufferCache::BdaFenceCheck BufferCache::BdaFenceBefore(uint64_t shader_hash, con
 	return check;
 }
 
-void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, const FaultManager::BdaWrites& writes,
-                                const BdaFence::Context* context) {
+void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check,
+                                const FaultManager::BdaWrites& writes,
+                                const BdaFence::Context*       context) {
 	auto& program = *check.program;
 	auto& w       = m_bda_fence_window;
 	if (check.why == BdaFence::Why::Valid) {
@@ -11172,7 +11251,8 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 		for (const auto& store: writes.stores) {
 			stores.push_back(store.Address());
 		}
-		const auto miss = BdaFence::CheckWrites(check.fence, writes.pages, CACHING_PAGESIZE, stores, writes.overflow);
+		const auto miss = BdaFence::CheckWrites(check.fence, writes.pages, CACHING_PAGESIZE, stores,
+		                                        writes.overflow);
 		if (miss.Any()) {
 			w.miss_settles++;
 			w.miss_cache_pages += miss.cache_pages;
@@ -11182,13 +11262,16 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 				m_bda_fence_miss_lines++;
 				std::string ranges;
 				for (size_t i = 0; i < check.fence.ranges.size() && i < 6; i++) {
-					ranges += fmt::format(" [0x{:x},0x{:x})", check.fence.ranges[i].first, check.fence.ranges[i].second);
+					ranges += fmt::format(" [0x{:x},0x{:x})", check.fence.ranges[i].first,
+					                      check.fence.ranges[i].second);
 				}
-				Log::WriteToConsoleAndLog(fmt::format(
-				    "BdaFence verify: MISS CS 0x{:016x}: {} cache page(s), {} store dword(s) outside the fence, first "
-				    "0x{:x}{}; fence {} range(s){}\n",
-				    shader_hash, miss.cache_pages, miss.store_dwords, miss.first, writes.overflow ? " (page list overflow)" : "",
-				    check.fence.ranges.size(), ranges));
+				Log::WriteToConsoleAndLog(
+				    fmt::format("BdaFence verify: MISS CS 0x{:016x}: {} cache page(s), {} store "
+				                "dword(s) outside the fence, first "
+				                "0x{:x}{}; fence {} range(s){}\n",
+				                shader_hash, miss.cache_pages, miss.store_dwords, miss.first,
+				                writes.overflow ? " (page list overflow)" : "",
+				                check.fence.ranges.size(), ranges));
 			}
 		}
 		std::scoped_lock lock(m_bda_fence_mutex);
@@ -11198,10 +11281,11 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 	if (program.has_info && program.info.eligible) {
 		BdaFence::Context fallback;
 		fallback.incomplete = true;
-		auto next = BdaFence::BuildWitness(program.info, context != nullptr ? *context : fallback, writes.witness,
-		                                   writes.witness_logged, static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
-		// verify diagnostics: does the program store through the same V#s as last time, and how big would the
-		// fence of this witness be (with its V#s named for the first settles)?
+		auto next = BdaFence::BuildWitness(program.info, context != nullptr ? *context : fallback,
+		                                   writes.witness, writes.witness_logged,
+		                                   static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		// verify diagnostics: does the program store through the same V#s as last time, and how big
+		// would the fence of this witness be (with its V#s named for the first settles)?
 		if (next.why == BdaFence::Why::Valid) {
 			const bool same = !program.last.vsharps.empty() && next.vsharps == program.last.vsharps;
 			(same ? w.vsharp_same : w.vsharp_changed)++;
@@ -11216,10 +11300,12 @@ void BufferCache::BdaFenceAfter(uint64_t shader_hash, BdaFenceCheck& check, cons
 				for (size_t i = 0; i < next.vsharps.size() && i < 6; i++) {
 					vs += " [" + BdaFence::DescribeVsharp(next.vsharps[i].words) + "]";
 				}
-				Log::WriteToConsoleAndLog(fmt::format(
-				    "BdaFence verify: CS 0x{:016x} settle {} logged {} V#(s), fence {} ({} KiB, {} ranges):{}\n", shader_hash,
-				    program.settles, next.vsharps.size(), would.ok ? "bounded" : "UNBOUNDED", would.Bytes() / 1024u,
-				    would.ranges.size(), vs));
+				Log::WriteToConsoleAndLog(
+				    fmt::format("BdaFence verify: CS 0x{:016x} settle {} logged {} V#(s), fence {} "
+				                "({} KiB, {} ranges):{}\n",
+				                shader_hash, program.settles, next.vsharps.size(),
+				                would.ok ? "bounded" : "UNBOUNDED", would.Bytes() / 1024u,
+				                would.ranges.size(), vs));
 			}
 		}
 		// nps5 ryhitch KYTY_BDA_FENCE_HISTORY: the replaced witness stays a certificate candidate.
@@ -11242,10 +11328,11 @@ void BufferCache::NoteBdaFenceReader(uint32_t kind, uint64_t vaddr, uint64_t siz
 	for (const auto& [hash, program]: m_bda_fence_programs) {
 		if (program.reader_fence.ok && program.reader_fence.Intersects(vaddr, size)) {
 			const auto now    = LazyNowNsForFence();
-			const auto bucket = BdaFence::AgeBucket(now > program.reader_since_ns ? now - program.reader_since_ns : 0);
-			auto&      ages   = kind == 0 ? m_bda_fence_window.read_age
-			                    : kind == 1 ? m_bda_fence_window.write_age
-			                                : m_bda_fence_window.raw_age;
+			const auto bucket = BdaFence::AgeBucket(
+			    now > program.reader_since_ns ? now - program.reader_since_ns : 0);
+			auto& ages = kind == 0   ? m_bda_fence_window.read_age
+			             : kind == 1 ? m_bda_fence_window.write_age
+			                         : m_bda_fence_window.raw_age;
 			ages[bucket]++;
 			return;
 		}
@@ -11275,28 +11362,34 @@ void BufferCache::PrintBdaFenceLine() {
 		const auto unbounded = g_cp_read_drains[0].exchange(0, std::memory_order_relaxed);
 		const auto current   = g_cp_read_drains[1].exchange(0, std::memory_order_relaxed);
 		const auto other     = g_cp_read_drains[2].exchange(0, std::memory_order_relaxed);
-		text += fmt::format("BdaFence cp-drains {:.0f}s: unbounded {} current-writer {} other {} | bounded switch {}\n",
+		text += fmt::format("BdaFence cp-drains {:.0f}s: unbounded {} current-writer {} other {} | "
+		                    "bounded switch {}\n",
 		                    seconds, unbounded, current, other, g_bda_fence_bounded.Get());
 	}
 	{
 		// nps5 ryrestart KYTY_BDA_FENCE_EXACT
 		auto& st = g_bda_fence_exact_window;
-		text += fmt::format("BdaFenceExact {:.0f}s: mode {} | settles {} | owned {} KiB of {} KiB pages | verify {} settles, "
+		text += fmt::format("BdaFenceExact {:.0f}s: mode {} | settles {} | owned {} KiB of {} KiB "
+		                    "pages | verify {} settles, "
 		                    "checked {} KiB, skipped {} KiB, diffs {} ({} B)\n",
-		                    seconds, g_bda_fence_exact.Get(), st.settles, st.exact_bytes / 1024u, st.page_bytes / 1024u,
-		                    st.verified, st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs, st.diff_bytes);
+		                    seconds, g_bda_fence_exact.Get(), st.settles, st.exact_bytes / 1024u,
+		                    st.page_bytes / 1024u, st.verified, st.checked_bytes / 1024u,
+		                    st.skipped_bytes / 1024u, st.diffs, st.diff_bytes);
 		st = {};
 	}
 	{
 		// nps5 ryhitch KYTY_BDA_SYNC_EXACT / KYTY_BDA_FENCE_HISTORY
 		auto& st = g_bda_sync_exact_window;
-		text += fmt::format("BdaSyncExact {:.0f}s: mode {} | sync settles {} exact {} nofence {} miss {} | owned {} KiB of {} KiB "
-		                    "pages | verify {} settles, checked {} KiB, skipped {} KiB, diffs {} ({} B) | history {}: failed "
+		text += fmt::format("BdaSyncExact {:.0f}s: mode {} | sync settles {} exact {} nofence {} "
+		                    "miss {} | owned {} KiB of {} KiB "
+		                    "pages | verify {} settles, checked {} KiB, skipped {} KiB, diffs {} "
+		                    "({} B) | history {}: failed "
 		                    "certificates {} tries {} valid {} would {} ({:.3f} ms)\n",
-		                    seconds, g_bda_sync_exact.Get(), st.sync, st.exact, st.nofence, st.miss, st.exact_bytes / 1024u,
-		                    st.page_bytes / 1024u, st.verified, st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs,
-		                    st.diff_bytes, g_bda_fence_history.Get(), st.hist_failed, st.hist_tries, st.hist_valid,
-		                    st.hist_would, static_cast<double>(st.hist_ns) / 1e6);
+		                    seconds, g_bda_sync_exact.Get(), st.sync, st.exact, st.nofence, st.miss,
+		                    st.exact_bytes / 1024u, st.page_bytes / 1024u, st.verified,
+		                    st.checked_bytes / 1024u, st.skipped_bytes / 1024u, st.diffs,
+		                    st.diff_bytes, g_bda_fence_history.Get(), st.hist_failed, st.hist_tries,
+		                    st.hist_valid, st.hist_would, static_cast<double>(st.hist_ns) / 1e6);
 		st = {};
 	}
 	{
@@ -11309,13 +11402,16 @@ void BufferCache::PrintBdaFenceLine() {
 		if (program.settles == 0) continue;
 		std::string why;
 		for (size_t i = 0; i < BdaFence::WhyCount; i++) {
-			if (program.why[i] != 0) why += fmt::format(" {} {}", BdaFence::WhyName(static_cast<BdaFence::Why>(i)), program.why[i]);
+			if (program.why[i] != 0)
+				why += fmt::format(" {} {}", BdaFence::WhyName(static_cast<BdaFence::Why>(i)),
+				                   program.why[i]);
 		}
-		text += fmt::format("BdaFence program 0x{:016x}: settles {} valid {} misses {} fence avg {} KiB |{}\n", hash,
-		                    program.settles, program.valid, program.misses,
-		                    program.valid != 0 ? program.fence_bytes / program.valid / 1024u : 0u, why);
+		text += fmt::format(
+		    "BdaFence program 0x{:016x}: settles {} valid {} misses {} fence avg {} KiB |{}\n",
+		    hash, program.settles, program.valid, program.misses,
+		    program.valid != 0 ? program.fence_bytes / program.valid / 1024u : 0u, why);
 		program.settles = program.valid = program.misses = program.fence_bytes = 0;
-		program.why = {};
+		program.why                                                            = {};
 	}
 	Log::WriteToConsoleAndLog(text);
 	m_bda_fence_print = now;
@@ -11347,16 +11443,19 @@ BdaLazySettle::Mode BufferCache::BdaLazyModeNow() {
 		static bool pinned_read = false;
 		if (!pinned_read) {
 			pinned_read = true;
-			m_bda_lazy.SetPinned(BdaLazySettle::ParseSyncList(std::getenv("KYTY_BDA_LAZY_SETTLE_SYNC")));
+			m_bda_lazy.SetPinned(
+			    BdaLazySettle::ParseSyncList(std::getenv("KYTY_BDA_LAZY_SETTLE_SYNC")));
 		}
 		// A live change finishes what the old mode left pending.
 		if (m_bda_lazy.HasPending()) {
 			(void)FinishBdaLazySettles(m_bda_lazy.PendingCount(), BdaLazySettle::Force::Switch);
 		}
-		std::printf("BdaLazySettle: mode %s (was %s), wide %d, flip %s\n", BdaLazySettle::ModeName(mode),
-		            BdaLazySettle::ModeName(m_bda_lazy_mode), g_bda_lazy_wide.On() ? 1 : 0,
-		            std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP") != nullptr ? std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP")
-		                                                               : "all");
+		std::printf("BdaLazySettle: mode %s (was %s), wide %d, flip %s\n",
+		            BdaLazySettle::ModeName(mode), BdaLazySettle::ModeName(m_bda_lazy_mode),
+		            g_bda_lazy_wide.On() ? 1 : 0,
+		            std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP") != nullptr
+		                ? std::getenv("KYTY_BDA_LAZY_SETTLE_FLIP")
+		                : "all");
 		std::fflush(stdout);
 		m_bda_lazy_mode = mode;
 	}
@@ -11364,15 +11463,15 @@ BdaLazySettle::Mode BufferCache::BdaLazyModeNow() {
 }
 
 struct BufferCache::BdaLazyOps {
-	BufferCache&              cache;
-	FaultManager::BdaWrites   writes; // Parse -> ApplyStores of the same settle
+	BufferCache&            cache;
+	FaultManager::BdaWrites writes; // Parse -> ApplyStores of the same settle
 
-	[[nodiscard]] bool     Complete(uint64_t tick) const { return cache.m_scheduler.IsFree(tick); }
-	void                   Wait(uint64_t tick) {
-        Profiler::ScopedFrameWait          wait(Profiler::FrameWait::BdaSettle);
-        Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda);
-        const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaPending);
-        cache.m_scheduler.Wait(tick);
+	[[nodiscard]] bool Complete(uint64_t tick) const { return cache.m_scheduler.IsFree(tick); }
+	void               Wait(uint64_t tick) {
+		Profiler::ScopedFrameWait          wait(Profiler::FrameWait::BdaSettle);
+		Profiler::ScopedGpuWaitReason      wait_reason(Profiler::FrameWait::GpuWaitBda);
+		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaPending);
+		cache.m_scheduler.Wait(tick);
 	}
 	[[nodiscard]] uint64_t CurrentTick() const { return cache.m_scheduler.CurrentTick(); }
 	[[nodiscard]] uint64_t NowNs() const { return LazyNowNs(); }
@@ -11436,25 +11535,26 @@ struct BufferCache::BdaLazyOps {
 		cache.EndBackingPublication(token);
 		std::erase(cache.m_bda_lazy_tokens, token);
 	}
-	[[nodiscard]] uint32_t RecordSlot() { return cache.m_fault_manager.RecordBdaWrites(true); }
+	[[nodiscard]] uint32_t  RecordSlot() { return cache.m_fault_manager.RecordBdaWrites(true); }
 	BdaLazySettle::Observed Parse(const BdaLazySettle::Pending& pending) {
 		writes = cache.m_fault_manager.ParseBdaWrites(pending.slot, true);
 		cache.BdaFenceFinishedLazy(pending, writes); // nps5 ryfence: F7 miss check, next witness
-		auto observed = ObservedOf(writes);
-		const auto late = BdaLazySettle::Tracker::CountLate(pending, observed);
+		auto       observed = ObservedOf(writes);
+		const auto late     = BdaLazySettle::Tracker::CountLate(pending, observed);
 		if (late.Any() && FirstBdaWriteNote(pending.hash, 6)) {
-			Log::WriteToConsoleAndLog(fmt::format(
-			    "KYTY_BDA_LAZY_SETTLE: CS shader 0x{:016x} wrote {} cache page(s) and {} store page(s) "
-			    "outside its prediction (late); it settles synchronously again.\n",
-			    pending.hash, late.cache, late.store));
+			Log::WriteToConsoleAndLog(
+			    fmt::format("KYTY_BDA_LAZY_SETTLE: CS shader 0x{:016x} wrote {} cache page(s) and "
+			                "{} store page(s) "
+			                "outside its prediction (late); it settles synchronously again.\n",
+			                pending.hash, late.cache, late.store));
 		}
 		return observed;
 	}
 	void ApplyStores(const BdaLazySettle::Pending& pending) {
 		ApplyStoresLogged(pending);
 		// KYTY_BDA_FENCE_EXACT=verify|exit: the bytes outside the fence, after its stores landed.
-		if (!pending.exact.empty() &&
-		    static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get()) >= BdaFenceExact::Mode::Verify) {
+		if (!pending.exact.empty() && static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get()) >=
+		                                  BdaFenceExact::Mode::Verify) {
 			cache.VerifyBdaFenceExact(pending);
 		}
 	}
@@ -11470,12 +11570,12 @@ struct BufferCache::BdaLazyOps {
 			Profiler::CountFrameEvent(Profiler::FrameEvent::BdaDroppedWrites, writes.dropped);
 			if (FirstBdaWriteNote(pending.hash, 0)) {
 				Log::WriteToConsoleAndLog(fmt::format(
-				    "KYTY_BDA_WRITES: CS shader 0x{:016x} dropped {} write(s) (lazy settle).\n", pending.hash,
-				    writes.dropped));
+				    "KYTY_BDA_WRITES: CS shader 0x{:016x} dropped {} write(s) (lazy settle).\n",
+				    pending.hash, writes.dropped));
 			}
 			if (BdaWritesVerify()) {
-				EXIT("KYTY_BDA_WRITES=verify: shader 0x%016" PRIx64 " dropped %u BDA write(s)\n", pending.hash,
-				     writes.dropped);
+				EXIT("KYTY_BDA_WRITES=verify: shader 0x%016" PRIx64 " dropped %u BDA write(s)\n",
+				     pending.hash, writes.dropped);
 			}
 		}
 	}
@@ -11497,8 +11597,8 @@ struct BufferCache::BdaLazyOps {
 		}
 		observed.stores   = static_cast<uint32_t>(writes.stores.size()) + writes.log_tail;
 		observed.overflow = writes.overflow;
-		// A lazy finish lost what its slot did not keep; a synchronous settle (verify's shadow) would
-		// have lost what does not fit the lazy download.
+		// A lazy finish lost what its slot did not keep; a synchronous settle (verify's shadow)
+		// would have lost what does not fit the lazy download.
 		observed.tail_lost = writes.log_tail != 0 ? writes.log_tail
 		                     : observed.stores > BdaLazySettle::kMaxLazyStores
 		                         ? observed.stores - BdaLazySettle::kMaxLazyStores
@@ -11507,129 +11607,143 @@ struct BufferCache::BdaLazyOps {
 	}
 };
 
-// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify|exit (GPU thread, the settle's finish: its dispatch completed and
-// its stores landed). In the pages R1 would have taken whole, the bytes outside the fence that are neither
-// CPU-dirty, GPU-dirty, pending a publication nor under a GPU-modified image must hold the same bytes in the
-// cache buffer and in the backing; a difference is a store of the dispatch outside its certified fence.
+// nps5 ryrestart KYTY_BDA_FENCE_EXACT=verify|exit (GPU thread, the settle's finish: its dispatch
+// completed and its stores landed). In the pages R1 would have taken whole, the bytes outside the
+// fence that are neither CPU-dirty, GPU-dirty, pending a publication nor under a GPU-modified image
+// must hold the same bytes in the cache buffer and in the backing; a difference is a store of the
+// dispatch outside its certified fence.
 void BufferCache::VerifyBdaFenceExact(const BdaLazySettle::Pending& pending) {
 	constexpr uint64_t kBlock = 256;
 	auto&              st     = g_bda_fence_exact_window;
 	st.verified++;
 	const auto mode = static_cast<BdaFenceExact::Mode>(g_bda_fence_exact.Get());
-	pending.cache.ForEachRange(BdaLazySettle::kCachePageSize, [&](uint64_t page_begin, uint64_t page_end) {
-		BdaFenceExact::ForEachOutside(pending.exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
-			uint64_t next = begin;
-			for (uint64_t at = begin; at < end; at = next) {
-				next           = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
-				const auto n   = next - at;
-				const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
-				if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
-				    HasPendingBackingPublication(at, n) || m_texture_cache.IsRegionGpuModified(at, n) ||
-				    owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				const auto& buffer  = m_slot_buffers[*owner];
-				const auto* backing = static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
-				if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				uint64_t   differing = 0;
-				const bool read      = buffer.ReadHostRanges(
-                    {{buffer.Offset(at), n}}, [&](uint64_t, const uint8_t* data, uint64_t size) {
-                        for (uint64_t i = 0; i < size; i++) {
-                            differing += data[i] != backing[i] ? 1u : 0u;
-                        }
-                    });
-				if (!read) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				st.checked_bytes += n;
-				if (differing == 0) {
-					continue;
-				}
-				st.diffs++;
-				st.diff_bytes += differing;
-				static uint32_t logged = 0;
-				if (logged < 32u) {
-					logged++;
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "BdaFenceExact verify: CS 0x{:016x}: {} byte(s) of 0x{:x}+0x{:x} differ between the buffer and "
-					    "the backing outside the fence ({} fence ranges)\n",
-					    pending.hash, differing, at, n, pending.exact.size()));
-				}
-				if (mode == BdaFenceExact::Mode::VerifyExit) {
-					EXIT("KYTY_BDA_FENCE_EXACT=exit: CS 0x%016" PRIx64 " bytes outside its fence differ at 0x%016" PRIx64
-					     "\n",
-					     pending.hash, at);
-				}
-			}
-		});
+	pending.cache.ForEachRange(BdaLazySettle::kCachePageSize, [&](uint64_t page_begin,
+	                                                              uint64_t page_end) {
+		BdaFenceExact::ForEachOutside(
+		    pending.exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
+			    uint64_t next = begin;
+			    for (uint64_t at = begin; at < end; at = next) {
+				    next              = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
+				    const auto  n     = next - at;
+				    const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
+				    if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
+				        HasPendingBackingPublication(at, n) ||
+				        m_texture_cache.IsRegionGpuModified(at, n) || owner == nullptr || !*owner ||
+				        IsBufferInvalid(*owner)) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    const auto& buffer = m_slot_buffers[*owner];
+				    const auto* backing =
+				        static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
+				    if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    uint64_t   differing = 0;
+				    const bool read =
+				        buffer.ReadHostRanges({{buffer.Offset(at), n}},
+				                              [&](uint64_t, const uint8_t* data, uint64_t size) {
+					                              for (uint64_t i = 0; i < size; i++) {
+						                              differing += data[i] != backing[i] ? 1u : 0u;
+					                              }
+				                              });
+				    if (!read) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    st.checked_bytes += n;
+				    if (differing == 0) {
+					    continue;
+				    }
+				    st.diffs++;
+				    st.diff_bytes += differing;
+				    static uint32_t logged = 0;
+				    if (logged < 32u) {
+					    logged++;
+					    Log::WriteToConsoleAndLog(
+					        fmt::format("BdaFenceExact verify: CS 0x{:016x}: {} byte(s) of "
+					                    "0x{:x}+0x{:x} differ between the buffer and "
+					                    "the backing outside the fence ({} fence ranges)\n",
+					                    pending.hash, differing, at, n, pending.exact.size()));
+				    }
+				    if (mode == BdaFenceExact::Mode::VerifyExit) {
+					    EXIT("KYTY_BDA_FENCE_EXACT=exit: CS 0x%016" PRIx64
+					         " bytes outside its fence differ at 0x%016" PRIx64 "\n",
+					         pending.hash, at);
+				    }
+			    }
+		    });
 	});
 }
 
-// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify|exit (GPU thread, right after a synchronous settle: its dispatch
-// completed and the bytes inside its own fence were taken). In the written pages, the bytes outside that fence
-// that are neither CPU-dirty, GPU-dirty, pending a publication nor under a GPU-modified image must hold the
-// same bytes in the cache buffer and in the backing; a difference is a store of the dispatch outside the fence
-// of its own logged V#s.
-void BufferCache::VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written, const BdaFenceExact::Ranges& exact) {
+// nps5 ryhitch KYTY_BDA_SYNC_EXACT=verify|exit (GPU thread, right after a synchronous settle: its
+// dispatch completed and the bytes inside its own fence were taken). In the written pages, the
+// bytes outside that fence that are neither CPU-dirty, GPU-dirty, pending a publication nor under a
+// GPU-modified image must hold the same bytes in the cache buffer and in the backing; a difference
+// is a store of the dispatch outside the fence of its own logged V#s.
+void BufferCache::VerifyBdaSyncExact(uint64_t shader_hash, const RangeSet& written,
+                                     const BdaFenceExact::Ranges& exact) {
 	constexpr uint64_t kBlock = 256;
 	auto&              st     = g_bda_sync_exact_window;
 	st.verified++;
 	const auto mode = static_cast<BdaFenceExact::Mode>(g_bda_sync_exact.Get());
 	written.ForEach([&](uint64_t page_begin, uint64_t page_end) {
-		BdaFenceExact::ForEachOutside(exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
-			uint64_t next = begin;
-			for (uint64_t at = begin; at < end; at = next) {
-				next              = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
-				const auto  n     = next - at;
-				const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
-				if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
-				    HasPendingBackingPublication(at, n) || m_texture_cache.IsRegionGpuModified(at, n) ||
-				    owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				const auto& buffer  = m_slot_buffers[*owner];
-				const auto* backing = static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
-				if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				uint64_t   differing = 0;
-				const bool read      = buffer.ReadHostRanges(
-                    {{buffer.Offset(at), n}}, [&](uint64_t, const uint8_t* data, uint64_t size) {
-                        for (uint64_t i = 0; i < size; i++) {
-                            differing += data[i] != backing[i] ? 1u : 0u;
-                        }
-                    });
-				if (!read) {
-					st.skipped_bytes += n;
-					continue;
-				}
-				st.checked_bytes += n;
-				if (differing == 0) {
-					continue;
-				}
-				st.diffs++;
-				st.diff_bytes += differing;
-				static uint32_t logged = 0;
-				if (logged < 32u) {
-					logged++;
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "BdaSyncExact verify: CS 0x{:016x}: {} byte(s) of 0x{:x}+0x{:x} differ between the buffer and the "
-					    "backing outside its own fence ({} ranges)\n",
-					    shader_hash, differing, at, n, exact.size()));
-				}
-				if (mode == BdaFenceExact::Mode::VerifyExit) {
-					EXIT("KYTY_BDA_SYNC_EXACT=exit: CS 0x%016" PRIx64 " bytes outside its own fence differ at 0x%016" PRIx64 "\n",
-					     shader_hash, at);
-				}
-			}
-		});
+		BdaFenceExact::ForEachOutside(
+		    exact, page_begin, page_end, [&](uint64_t begin, uint64_t end) {
+			    uint64_t next = begin;
+			    for (uint64_t at = begin; at < end; at = next) {
+				    next              = std::min(end, Common::AlignDown(at, kBlock) + kBlock);
+				    const auto  n     = next - at;
+				    const auto* owner = m_page_table.Find(at >> PageTable::kPageBits);
+				    if (m_memory_tracker.IsRegionCpuModified(at, n) || HasGpuDirtyBytes(at, n) ||
+				        HasPendingBackingPublication(at, n) ||
+				        m_texture_cache.IsRegionGpuModified(at, n) || owner == nullptr || !*owner ||
+				        IsBufferInvalid(*owner)) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    const auto& buffer = m_slot_buffers[*owner];
+				    const auto* backing =
+				        static_cast<const uint8_t*>(LibKernel::Memory::GuestBackingAlias(at, n));
+				    if (buffer.is_deleted || !buffer.IsInBounds(at, n) || backing == nullptr) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    uint64_t   differing = 0;
+				    const bool read =
+				        buffer.ReadHostRanges({{buffer.Offset(at), n}},
+				                              [&](uint64_t, const uint8_t* data, uint64_t size) {
+					                              for (uint64_t i = 0; i < size; i++) {
+						                              differing += data[i] != backing[i] ? 1u : 0u;
+					                              }
+				                              });
+				    if (!read) {
+					    st.skipped_bytes += n;
+					    continue;
+				    }
+				    st.checked_bytes += n;
+				    if (differing == 0) {
+					    continue;
+				    }
+				    st.diffs++;
+				    st.diff_bytes += differing;
+				    static uint32_t logged = 0;
+				    if (logged < 32u) {
+					    logged++;
+					    Log::WriteToConsoleAndLog(
+					        fmt::format("BdaSyncExact verify: CS 0x{:016x}: {} byte(s) of "
+					                    "0x{:x}+0x{:x} differ between the buffer and the "
+					                    "backing outside its own fence ({} ranges)\n",
+					                    shader_hash, differing, at, n, exact.size()));
+				    }
+				    if (mode == BdaFenceExact::Mode::VerifyExit) {
+					    EXIT("KYTY_BDA_SYNC_EXACT=exit: CS 0x%016" PRIx64
+					         " bytes outside its own fence differ at 0x%016" PRIx64 "\n",
+					         shader_hash, at);
+				    }
+			    }
+		    });
 	});
 }
 
@@ -11642,8 +11756,8 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 	BdaLazySettle::Pending pending;
 	pending.hash = shader_hash;
 	for (const auto& [begin, end]: check.fence.ranges) {
-		for (uint64_t page = BdaLazySettle::PageOf(begin, BdaLazySettle::kCachePageSize); page < end;
-		     page += BdaLazySettle::kCachePageSize) {
+		for (uint64_t page = BdaLazySettle::PageOf(begin, BdaLazySettle::kCachePageSize);
+		     page < end; page += BdaLazySettle::kCachePageSize) {
 			// Never take a page outside the GPU-mapped ranges (the r0b rule).
 			if (m_bda_mapped != nullptr && m_bda_mapped(page, BdaLazySettle::kCachePageSize)) {
 				pending.cache.Add(page);
@@ -11656,14 +11770,15 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 		pending.exact = BdaFenceExact::Normalize(check.fence.ranges);
 		auto& st      = g_bda_fence_exact_window;
 		st.settles++;
-		pending.cache.ForEachRange(BdaLazySettle::kCachePageSize, [&](uint64_t begin, uint64_t end) {
-			st.page_bytes += end - begin;
-			st.exact_bytes += BdaFenceExact::BytesInside(pending.exact, begin, end);
-		});
+		pending.cache.ForEachRange(
+		    BdaLazySettle::kCachePageSize, [&](uint64_t begin, uint64_t end) {
+			    st.page_bytes += end - begin;
+			    st.exact_bytes += BdaFenceExact::BytesInside(pending.exact, begin, end);
+		    });
 	}
 	m_bda_lazy_finishing = true;
-	BdaLazyOps ops {*this, {}};
-	const auto tick = m_scheduler.CurrentTick();
+	BdaLazyOps             ops {*this, {}};
+	const auto             tick = m_scheduler.CurrentTick();
 	BdaFencePendingContext record;
 	record.hash        = shader_hash;
 	record.tick        = tick;
@@ -11676,8 +11791,9 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 	BdaLazySettle::RecordPending(m_bda_lazy, ops, std::move(pending));
 	m_bda_lazy_finishing = false;
 	m_bda_fence_window.lazy++;
-	// nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED, bdaFence.h): the certificate bounds this dispatch's writes to its
-	// fence, whose pages R1 just took with this recording's writer tick: undo the unbounded mark it made.
+	// nps5 rynext F8 (KYTY_BDA_FENCE_BOUNDED, bdaFence.h): the certificate bounds this dispatch's
+	// writes to its fence, whose pages R1 just took with this recording's writer tick: undo the
+	// unbounded mark it made.
 	if (g_bda_fence_bounded.Get() != 0) {
 		if (m_unbounded_mark.RestoreForFence(m_unbounded_write_tick, shader_hash)) {
 			m_bda_fence_window.bounded++;
@@ -11689,16 +11805,19 @@ void BufferCache::SettleBdaWritesFenceLazy(uint64_t shader_hash, const BdaFenceC
 	PrintBdaFenceLine();
 }
 
-void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, const FaultManager::BdaWrites& writes) {
+void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending&  pending,
+                                       const FaultManager::BdaWrites& writes) {
 	const auto it = std::find_if(m_bda_fence_pending.begin(), m_bda_fence_pending.end(),
-	                             [&](const BdaFencePendingContext& r) { return r.hash == pending.hash && r.tick == pending.tick; });
+	                             [&](const BdaFencePendingContext& r) {
+		                             return r.hash == pending.hash && r.tick == pending.tick;
+	                             });
 	if (it == m_bda_fence_pending.end()) {
 		return; // a lazyset (KYTY_BDA_LAZY_SETTLE) settle
 	}
-	auto  record  = std::move(*it);
+	auto record = std::move(*it);
 	m_bda_fence_pending.erase(it);
-	auto& program = m_bda_fence_programs[pending.hash];
-	auto& w       = m_bda_fence_window;
+	auto&                 program = m_bda_fence_programs[pending.hash];
+	auto&                 w       = m_bda_fence_window;
 	std::vector<uint64_t> stores;
 	stores.reserve(writes.stores.size());
 	for (const auto& store: writes.stores) {
@@ -11719,10 +11838,12 @@ void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, co
 		if (m_bda_fence_miss_lines < 24) {
 			m_bda_fence_miss_lines++;
 			Log::WriteToConsoleAndLog(fmt::format(
-			    "BdaFence on: MISS CS 0x{:016x}: {} cache page(s), {} store dword(s) outside the fence, first 0x{:x}{}; "
+			    "BdaFence on: MISS CS 0x{:016x}: {} cache page(s), {} store dword(s) outside the "
+			    "fence, first 0x{:x}{}; "
 			    "the program settles synchronously from now on\n",
 			    pending.hash, miss.cache_pages, miss.store_dwords, miss.first,
-			    writes.overflow || writes.log_tail != 0 ? " (page list overflow or store tail lost)" : ""));
+			    writes.overflow || writes.log_tail != 0 ? " (page list overflow or store tail lost)"
+			                                            : ""));
 		}
 	}
 	if (program.has_info && program.info.eligible) {
@@ -11732,9 +11853,9 @@ void BufferCache::BdaFenceFinishedLazy(const BdaLazySettle::Pending& pending, co
 		if (g_bda_fence_history.Get() != 0) {
 			program.history.Push(std::move(program.last), BdaFenceHistoryCapacity());
 		}
-		program.last = BdaFence::BuildWitness(program.info, record.has_context ? record.context : fallback,
-		                                      writes.witness, writes.witness_logged,
-		                                      static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
+		program.last = BdaFence::BuildWitness(
+		    program.info, record.has_context ? record.context : fallback, writes.witness,
+		    writes.witness_logged, static_cast<uint32_t>(BDA_FENCE_WITNESS_ENTRIES));
 		w.witness_entries += writes.witness_logged;
 		w.witness_entries_max = std::max<uint64_t>(w.witness_entries_max, writes.witness_logged);
 		w.witness_words += program.last.words.size();
@@ -11793,15 +11914,16 @@ void BufferCache::ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pend
 	const auto observed = BdaLazyOps::ObservedOf(writes);
 	const auto late     = m_bda_lazy.Settled(shader_hash, prediction, observed);
 	if (late.Any() && prediction != nullptr) {
-		// lazyset3: name the late pages (global budget 24 lines): address, kind, the cache buffer holding it, whether
-		// that buffer touches a predicted page, distance to the nearest predicted page of the same kind.
+		// lazyset3: name the late pages (global budget 24 lines): address, kind, the cache buffer
+		// holding it, whether that buffer touches a predicted page, distance to the nearest
+		// predicted page of the same kind.
 		static uint32_t budget = 24;
 		for (const auto& lp: BdaLazySettle::Tracker::LatePages(*prediction, observed)) {
 			if (budget == 0) {
 				break;
 			}
 			budget--;
-			uint64_t    buf_begin = 0, buf_end = 0;
+			uint64_t buf_begin = 0, buf_end = 0;
 			for (const auto& [vaddr, id]: m_buffers) {
 				const auto size = m_slot_buffers[id].Size();
 				if (lp.address >= vaddr && lp.address < vaddr + size) {
@@ -11810,15 +11932,20 @@ void BufferCache::ObserveBdaLazy(uint64_t shader_hash, const BdaLazySettle::Pend
 					break;
 				}
 			}
-			const auto&    set  = lp.store ? prediction->store : prediction->cache;
-			const uint64_t gran = lp.store ? BdaLazySettle::kStorePageSize : BdaLazySettle::kCachePageSize;
-			uint64_t       dist = ~uint64_t {0};
-			const auto     it   = set.Pages().lower_bound(lp.address);
+			const auto&    set = lp.store ? prediction->store : prediction->cache;
+			const uint64_t gran =
+			    lp.store ? BdaLazySettle::kStorePageSize : BdaLazySettle::kCachePageSize;
+			uint64_t   dist = ~uint64_t {0};
+			const auto it   = set.Pages().lower_bound(lp.address);
 			if (it != set.Pages().end()) dist = *it - lp.address;
-			if (it != set.Pages().begin()) dist = std::min<uint64_t>(dist, lp.address - *std::prev(it) );
-			const bool buffer_hit = buf_end != 0 && prediction->cache.Intersects(buf_begin, buf_end - buf_begin, BdaLazySettle::kCachePageSize);
+			if (it != set.Pages().begin())
+				dist = std::min<uint64_t>(dist, lp.address - *std::prev(it));
+			const bool buffer_hit =
+			    buf_end != 0 && prediction->cache.Intersects(buf_begin, buf_end - buf_begin,
+			                                                 BdaLazySettle::kCachePageSize);
 			Log::WriteToConsoleAndLog(fmt::format(
-			    "KYTY_BDA_LAZY_SETTLE verify: LATE CS 0x{:016x} {} page 0x{:x} (gran {}) buffer [0x{:x},0x{:x}) {} predicted-buffer-hit {} nearest-predicted {} B\n",
+			    "KYTY_BDA_LAZY_SETTLE verify: LATE CS 0x{:016x} {} page 0x{:x} (gran {}) buffer "
+			    "[0x{:x},0x{:x}) {} predicted-buffer-hit {} nearest-predicted {} B\n",
 			    shader_hash, lp.store ? "store" : "cache", lp.address, gran, buf_begin, buf_end,
 			    buf_end == 0 ? "NO-BUFFER" : "in-buffer", buffer_hit ? 1 : 0, dist));
 		}
@@ -11901,16 +12028,20 @@ void BufferCache::PrintBdaLazyLine(bool flip) {
 	char line[1024];
 	(void)BdaLazySettle::FormatLine(
 	    line, sizeof(line), m_bda_lazy_mode, w, m_bda_lazy.StickyPrograms(),
-	    static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(now - m_bda_lazy_print).count()) /
+	    static_cast<double>(
+	        std::chrono::duration_cast<std::chrono::milliseconds>(now - m_bda_lazy_print).count()) /
 	        1000.0);
-	std::printf("%s | unmapped late pages %llu\n", line, static_cast<unsigned long long>(w.unmapped_late_pages));
+	std::printf("%s | unmapped late pages %llu\n", line,
+	            static_cast<unsigned long long>(w.unmapped_late_pages));
 	std::fflush(stdout);
 	// lazyset2: why each program is (not) eligible, so a verify run names the blocking rule.
 	m_bda_lazy.ForEachProgram([&](uint64_t hash, const BdaLazySettle::Program& p) {
-		std::printf("BdaLazySettle program 0x%016llx: settles %u stable %u small_run %u max_stores %u cache pages %zu "
+		std::printf("BdaLazySettle program 0x%016llx: settles %u stable %u small_run %u max_stores "
+		            "%u cache pages %zu "
 		            "store pages %zu late_events %u -> %s\n",
-		            static_cast<unsigned long long>(hash), p.settles, p.stable, p.small_run, p.max_stores,
-		            p.cache.Size(), p.store.Size(), p.late_events, BdaLazySettle::WhyName(m_bda_lazy.Decide(hash)));
+		            static_cast<unsigned long long>(hash), p.settles, p.stable, p.small_run,
+		            p.max_stores, p.cache.Size(), p.store.Size(), p.late_events,
+		            BdaLazySettle::WhyName(m_bda_lazy.Decide(hash)));
 	});
 	std::fflush(stdout);
 	m_bda_lazy.ResetWindow();
@@ -11995,7 +12126,7 @@ bool BufferCache::MergeBdaCpuDirtyPage(Buffer& buffer, uint64_t page, uint64_t s
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
 	{
-		Profiler::ScopedGpuWaitReason       wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
+		Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitBda); // lazyset P0
 		const GpuWaitSites::ScopedWaitSite wait_site(GpuWaitSites::Site::BdaMerge);
 		m_scheduler.Wait(m_scheduler.CurrentTick());
 	}
@@ -12177,10 +12308,12 @@ uint32_t BufferCache::ApplyBdaStoreLog(std::span<const FaultManager::BdaStore> s
 	dwords.ForEach([&](uint64_t start, uint64_t end) {
 		const auto bytes = end - start;
 		// nps5 lazyset: the pending publications of lazy BDA settles do not refuse each other.
-		const bool published = m_bda_lazy_tokens.empty()
-		                           ? HasPendingBackingPublication(start, bytes)
-		                           : HasPendingBackingPublicationExcept(start, bytes, m_bda_lazy_tokens);
-		if (HasGpuDirtyBytes(start, bytes) || published || m_texture_cache.IsRegionGpuModified(start, bytes)) {
+		const bool published =
+		    m_bda_lazy_tokens.empty()
+		        ? HasPendingBackingPublication(start, bytes)
+		        : HasPendingBackingPublicationExcept(start, bytes, m_bda_lazy_tokens);
+		if (HasGpuDirtyBytes(start, bytes) || published ||
+		    m_texture_cache.IsRegionGpuModified(start, bytes)) {
 			refused.Add(start, bytes);
 			return;
 		}

@@ -22,13 +22,17 @@ using namespace CopyGuardLogic;
 int Mode() noexcept {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_COPY_GUARD");
-		const int   m = v == nullptr || v[0] == '\0' ? 0 : std::strcmp(v, "2") == 0 || std::strcmp(v, "fix") == 0 ? 2
-		                                                 : std::strcmp(v, "0") == 0                             ? 0
-		                                                                                                        : 1;
+		const int   m = v == nullptr || v[0] == '\0'                             ? 0
+		                : std::strcmp(v, "2") == 0 || std::strcmp(v, "fix") == 0 ? 2
+		                : std::strcmp(v, "0") == 0                               ? 0
+		                                                                         : 1;
 		if (m != 0) {
-			std::printf("Kyty copy guard (KYTY_COPY_GUARD=%s): transfer regions checked against their buffers and "
+			std::printf("Kyty copy guard (KYTY_COPY_GUARD=%s): transfer regions checked against "
+			            "their buffers and "
 			            "images (%s)\n",
-			            v, m == 2 ? "fix: overrunning regions dropped, extents clamped to the mip" : "report only");
+			            v,
+			            m == 2 ? "fix: overrunning regions dropped, extents clamped to the mip"
+			                   : "report only");
 			std::fflush(stdout);
 		}
 		return m;
@@ -41,8 +45,10 @@ bool SlicesEnabled() noexcept {
 		const char* v  = std::getenv("KYTY_COPY_SLICES");
 		const bool  sw = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 		if (sw) {
-			std::printf("Kyty copy slices (KYTY_COPY_SLICES=%s): vkCmdCopyImage regions between different formats that "
-			            "span several slices are recorded one slice per region (KosmicKrisp stages one slice)\n",
+			std::printf("Kyty copy slices (KYTY_COPY_SLICES=%s): vkCmdCopyImage regions between "
+			            "different formats that "
+			            "span several slices are recorded one slice per region (KosmicKrisp stages "
+			            "one slice)\n",
 			            v);
 			std::fflush(stdout);
 		}
@@ -64,13 +70,13 @@ struct ImageEntry {
 	uint32_t      samples = 1;
 };
 
-std::mutex                                  g_mutex;
-std::unordered_map<uint64_t, uint64_t>      g_buffers; // VkBuffer -> size
-std::unordered_map<uint64_t, ImageEntry>    g_images;  // VkImage -> create info
+std::mutex                               g_mutex;
+std::unordered_map<uint64_t, uint64_t>   g_buffers; // VkBuffer -> size
+std::unordered_map<uint64_t, ImageEntry> g_images;  // VkImage -> create info
 std::array<std::atomic<uint64_t>, static_cast<size_t>(Violation::Count)> g_counts {};
-std::atomic<uint64_t>                       g_checked {0}, g_fixed {0}, g_dropped {0};
-std::atomic<uint64_t>                       g_split_regions {0}, g_split_pieces {0}, g_image_unknown {0};
-std::atomic<int64_t>                        g_last_print_ns {0};
+std::atomic<uint64_t> g_checked {0}, g_fixed {0}, g_dropped {0};
+std::atomic<uint64_t> g_split_regions {0}, g_split_pieces {0}, g_image_unknown {0};
+std::atomic<int64_t>  g_last_print_ns {0};
 
 uint64_t Key(vk::Buffer b) noexcept {
 	return reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b));
@@ -94,10 +100,12 @@ bool FindImage(vk::Image i, ImageEntry& out) {
 }
 
 bool IsDepthStencil(vk::Format f) noexcept {
-	return f == vk::Format::eD16UnormS8Uint || f == vk::Format::eD24UnormS8Uint || f == vk::Format::eD32SfloatS8Uint;
+	return f == vk::Format::eD16UnormS8Uint || f == vk::Format::eD24UnormS8Uint ||
+	       f == vk::Format::eD32SfloatS8Uint;
 }
 
-// The copied aspect's texel block in buffer memory (Vulkan: depth of D24S8 = 4 bytes, stencil = 1 byte).
+// The copied aspect's texel block in buffer memory (Vulkan: depth of D24S8 = 4 bytes, stencil = 1
+// byte).
 Image ToLogic(const ImageEntry& e, uint32_t aspect_bits) {
 	Image img;
 	img.width         = e.width;
@@ -109,7 +117,8 @@ Image ToLogic(const ImageEntry& e, uint32_t aspect_bits) {
 	if (aspect_bits == AspectStencil) {
 		img.block_bytes = 1;
 	} else if (aspect_bits == AspectDepth) {
-		img.block_bytes = e.format == vk::Format::eD16Unorm || e.format == vk::Format::eD16UnormS8Uint ? 2u : 4u;
+		img.block_bytes =
+		    e.format == vk::Format::eD16Unorm || e.format == vk::Format::eD16UnormS8Uint ? 2u : 4u;
 	} else if (aspect_bits == AspectColor && e.format != vk::Format::eUndefined) {
 		const auto extent = vk::blockExtent(e.format);
 		img.block_w       = extent[0];
@@ -132,18 +141,21 @@ bool ShouldPrint(Violation v) {
 }
 
 void PrintTotals() {
-	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                     std::chrono::steady_clock::now().time_since_epoch())
-	                     .count();
-	auto last = g_last_print_ns.load(std::memory_order_relaxed);
-	if (now - last < 10'000'000'000ll || !g_last_print_ns.compare_exchange_strong(last, now)) return;
-	std::printf("CopyGuard 10s: checked %" PRIu64 " regions | buffer-overrun %" PRIu64 " image-outside %" PRIu64
-	            " aspect-mask %" PRIu64 " source-overrun %" PRIu64 " target-overrun %" PRIu64
-	            " staging-slices %" PRIu64 " | fixed %" PRIu64 " dropped %" PRIu64 " | split %" PRIu64
-	            " regions into %" PRIu64 " (image copies with an unregistered image %" PRIu64 ")\n",
-	            g_checked.load(), g_counts[1].load(), g_counts[2].load(), g_counts[3].load(), g_counts[4].load(),
-	            g_counts[5].load(), g_counts[6].load(), g_fixed.load(), g_dropped.load(), g_split_regions.load(),
-	            g_split_pieces.load(), g_image_unknown.load());
+	const auto now  = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                      std::chrono::steady_clock::now().time_since_epoch())
+	                      .count();
+	auto       last = g_last_print_ns.load(std::memory_order_relaxed);
+	if (now - last < 10'000'000'000ll || !g_last_print_ns.compare_exchange_strong(last, now))
+		return;
+	std::printf("CopyGuard 10s: checked %" PRIu64 " regions | buffer-overrun %" PRIu64
+	            " image-outside %" PRIu64 " aspect-mask %" PRIu64 " source-overrun %" PRIu64
+	            " target-overrun %" PRIu64 " staging-slices %" PRIu64 " | fixed %" PRIu64
+	            " dropped %" PRIu64 " | split %" PRIu64 " regions into %" PRIu64
+	            " (image copies with an unregistered image %" PRIu64 ")\n",
+	            g_checked.load(), g_counts[1].load(), g_counts[2].load(), g_counts[3].load(),
+	            g_counts[4].load(), g_counts[5].load(), g_counts[6].load(), g_fixed.load(),
+	            g_dropped.load(), g_split_regions.load(), g_split_pieces.load(),
+	            g_image_unknown.load());
 	std::fflush(stdout);
 }
 
@@ -182,9 +194,10 @@ VkImageCopy ToVk(const ImageCopy& r) noexcept {
 	return v;
 }
 
-// vkCmdCopyImage regions (dispatcher hook): report / split the regions KosmicKrisp would push through its one-slice
-// temporary buffer. Returns `regions` or `storage` (count updated).
-const VkImageCopy* ImageCopies(VkImage source, VkImage destination, uint32_t& count, const VkImageCopy* regions,
+// vkCmdCopyImage regions (dispatcher hook): report / split the regions KosmicKrisp would push
+// through its one-slice temporary buffer. Returns `regions` or `storage` (count updated).
+const VkImageCopy* ImageCopies(VkImage source, VkImage destination, uint32_t& count,
+                               const VkImageCopy*        regions,
                                std::vector<VkImageCopy>& storage) noexcept {
 	if (count == 0 || regions == nullptr) return regions;
 	ImageEntry src_entry, dst_entry;
@@ -215,24 +228,31 @@ const VkImageCopy* ImageCopies(VkImage source, VkImage destination, uint32_t& co
 			                    : r.src_aspect == AspectDepth ? AspectDepth
 			                                                  : AspectColor;
 			const auto blk    = ToLogic(src_entry, aspect);
-			const auto bytes  = ThroughBufferBytes(r, src, dst, blk.block_w, blk.block_h, blk.block_bytes);
-			std::printf("CopyGuard[vk]: %s image->image region %u/%u: %u slices through a one-slice staging buffer "
-			            "(KK allocates ~%" PRIu64 " bytes, copies ~%" PRIu64 ")%s | source 0x%" PRIx64
-			            " %s vk%u %ux%ux%u levels %u layers %u samples %u: aspect 0x%x level %u layers %u+%u offset "
-			            "%d,%d,%d | destination 0x%" PRIx64 " %s vk%u %ux%ux%u levels %u layers %u samples %u: aspect "
-			            "0x%x level %u layers %u+%u offset %d,%d,%d | extent %ux%ux%u\n",
-			            ViolationName(Violation::StagingSlices), i, count, n, bytes.allocated, bytes.used,
-			            split ? " (split)" : "", reinterpret_cast<uint64_t>(source), src.is_3d ? "3D" : "2D",
-			            static_cast<uint32_t>(src_entry.format), src_entry.width, src_entry.height, src_entry.depth,
-			            src_entry.levels, src_entry.layers, src_entry.samples, r.src_aspect, r.src_level,
-			            r.src_base_layer, r.src_layer_count, r.src_x, r.src_y, r.src_z,
-			            reinterpret_cast<uint64_t>(destination), dst.is_3d ? "3D" : "2D",
-			            static_cast<uint32_t>(dst_entry.format), dst_entry.width, dst_entry.height, dst_entry.depth,
-			            dst_entry.levels, dst_entry.layers, dst_entry.samples, r.dst_aspect, r.dst_level,
-			            r.dst_base_layer, r.dst_layer_count, r.dst_x, r.dst_y, r.dst_z, r.w, r.h, r.d);
+			const auto bytes =
+			    ThroughBufferBytes(r, src, dst, blk.block_w, blk.block_h, blk.block_bytes);
+			std::printf(
+			    "CopyGuard[vk]: %s image->image region %u/%u: %u slices through a "
+			    "one-slice staging buffer "
+			    "(KK allocates ~%" PRIu64 " bytes, copies ~%" PRIu64 ")%s | source 0x%" PRIx64
+			    " %s vk%u %ux%ux%u levels %u layers %u samples %u: aspect 0x%x level %u "
+			    "layers %u+%u offset "
+			    "%d,%d,%d | destination 0x%" PRIx64
+			    " %s vk%u %ux%ux%u levels %u layers %u samples %u: aspect "
+			    "0x%x level %u layers %u+%u offset %d,%d,%d | extent %ux%ux%u\n",
+			    ViolationName(Violation::StagingSlices), i, count, n, bytes.allocated, bytes.used,
+			    split ? " (split)" : "", reinterpret_cast<uint64_t>(source),
+			    src.is_3d ? "3D" : "2D", static_cast<uint32_t>(src_entry.format), src_entry.width,
+			    src_entry.height, src_entry.depth, src_entry.levels, src_entry.layers,
+			    src_entry.samples, r.src_aspect, r.src_level, r.src_base_layer, r.src_layer_count,
+			    r.src_x, r.src_y, r.src_z, reinterpret_cast<uint64_t>(destination),
+			    dst.is_3d ? "3D" : "2D", static_cast<uint32_t>(dst_entry.format), dst_entry.width,
+			    dst_entry.height, dst_entry.depth, dst_entry.levels, dst_entry.layers,
+			    dst_entry.samples, r.dst_aspect, r.dst_level, r.dst_base_layer, r.dst_layer_count,
+			    r.dst_x, r.dst_y, r.dst_z, r.w, r.h, r.d);
 			Backtrace();
 		} else if (!Enabled()) {
-			g_counts[static_cast<size_t>(Violation::StagingSlices)].fetch_add(1, std::memory_order_relaxed);
+			g_counts[static_cast<size_t>(Violation::StagingSlices)].fetch_add(
+			    1, std::memory_order_relaxed);
 		}
 	}
 	if (Enabled()) PrintTotals();
@@ -245,14 +265,16 @@ const VkImageCopy* ImageCopies(VkImage source, VkImage destination, uint32_t& co
 			storage.push_back(regions[i]);
 			continue;
 		}
-		for (uint32_t k = 0; k < n; k++) storage.push_back(ToVk(ThroughBufferSlice(r, src, dst, k)));
+		for (uint32_t k = 0; k < n; k++)
+			storage.push_back(ToVk(ThroughBufferSlice(r, src, dst, k)));
 		const auto done = g_split_regions.fetch_add(1, std::memory_order_relaxed) + 1;
 		g_split_pieces.fetch_add(n, std::memory_order_relaxed);
 		if (!Enabled() && (done <= 4 || std::has_single_bit(done))) {
-			std::printf("Kyty copy slices: image copy %s vk%u -> %s vk%u, extent %ux%ux%u: %u slices recorded one per "
+			std::printf("Kyty copy slices: image copy %s vk%u -> %s vk%u, extent %ux%ux%u: %u "
+			            "slices recorded one per "
 			            "region (%" PRIu64 " regions split so far)\n",
-			            src.is_3d ? "3D" : "2D", src.format, dst.is_3d ? "3D" : "2D", dst.format, r.w, r.h, r.d, n,
-			            done);
+			            src.is_3d ? "3D" : "2D", src.format, dst.is_3d ? "3D" : "2D", dst.format,
+			            r.w, r.h, r.d, n, done);
 			std::fflush(stdout);
 		}
 	}
@@ -292,9 +314,10 @@ void ForgetImage(vk::Image image) noexcept {
 	g_images.erase(Key(image));
 }
 
-const vk::BufferImageCopy* BufferImage(bool to_image, vk::Buffer buffer, vk::Image image, uint32_t& count,
-                                       const vk::BufferImageCopy* regions, std::vector<vk::BufferImageCopy>& storage,
-                                       const char* via) noexcept {
+const vk::BufferImageCopy* BufferImage(bool to_image, vk::Buffer buffer, vk::Image image,
+                                       uint32_t& count, const vk::BufferImageCopy* regions,
+                                       std::vector<vk::BufferImageCopy>& storage,
+                                       const char*                       via) noexcept {
 	ImageEntry entry;
 	if (!Enabled() || count == 0 || regions == nullptr || !FindImage(image, entry)) return regions;
 	const uint64_t buffer_size = BufferSize(buffer);
@@ -313,7 +336,8 @@ const vk::BufferImageCopy* BufferImage(bool to_image, vk::Buffer buffer, vk::Ima
 		r.layer_count   = vr.imageSubresource.layerCount;
 		r.x = vr.imageOffset.x, r.y = vr.imageOffset.y, r.z = vr.imageOffset.z;
 		r.w = vr.imageExtent.width, r.h = vr.imageExtent.height, r.d = vr.imageExtent.depth;
-		const auto img = ToLogic(entry, r.aspect_bits & (AspectColor | AspectDepth | AspectStencil));
+		const auto img =
+		    ToLogic(entry, r.aspect_bits & (AspectColor | AspectDepth | AspectStencil));
 		g_checked.fetch_add(1, std::memory_order_relaxed);
 		const auto v       = CheckBufferImage(r, buffer_size, img);
 		auto       kept    = vr;
@@ -328,14 +352,19 @@ const vk::BufferImageCopy* BufferImage(bool to_image, vk::Buffer buffer, vk::Ima
 			}
 		}
 		if (v != Violation::None && ShouldPrint(v)) {
-			std::printf("CopyGuard[%s]: %s %s region %u/%u: buffer 0x%" PRIx64 " size %" PRIu64 " offset %" PRIu64
-			            " row %u height %u -> footprint end %" PRIu64 " | image 0x%" PRIx64 " vk%u %ux%ux%u levels %u "
-			            "layers %u: aspect 0x%x level %u layers %u+%u offset %d,%d,%d extent %ux%ux%u%s\n",
-			            via, ViolationName(v), to_image ? "buffer->image" : "image->buffer", i, count, Key(buffer),
-			            buffer_size, r.buffer_offset, r.row_length, r.image_height, BufferEnd(r, img), Key(image),
-			            static_cast<uint32_t>(entry.format), entry.width, entry.height, entry.depth, entry.levels,
-			            entry.layers, r.aspect_bits, r.level, r.base_layer, r.layer_count, r.x, r.y, r.z, r.w, r.h,
-			            r.d, v == Violation::BufferOverrun && fix ? " (dropped)" : clamped ? " (clamped to the level)" : "");
+			std::printf(
+			    "CopyGuard[%s]: %s %s region %u/%u: buffer 0x%" PRIx64 " size %" PRIu64
+			    " offset %" PRIu64 " row %u height %u -> footprint end %" PRIu64
+			    " | image 0x%" PRIx64 " vk%u %ux%ux%u levels %u "
+			    "layers %u: aspect 0x%x level %u layers %u+%u offset %d,%d,%d extent %ux%ux%u%s\n",
+			    via, ViolationName(v), to_image ? "buffer->image" : "image->buffer", i, count,
+			    Key(buffer), buffer_size, r.buffer_offset, r.row_length, r.image_height,
+			    BufferEnd(r, img), Key(image), static_cast<uint32_t>(entry.format), entry.width,
+			    entry.height, entry.depth, entry.levels, entry.layers, r.aspect_bits, r.level,
+			    r.base_layer, r.layer_count, r.x, r.y, r.z, r.w, r.h, r.d,
+			    v == Violation::BufferOverrun && fix ? " (dropped)"
+			    : clamped                            ? " (clamped to the level)"
+			                                         : "");
 			Backtrace();
 		}
 		if (fix && v == Violation::BufferOverrun) {
@@ -352,8 +381,8 @@ const vk::BufferImageCopy* BufferImage(bool to_image, vk::Buffer buffer, vk::Ima
 }
 
 const vk::BufferCopy* BufferCopy(vk::Buffer source, vk::Buffer destination, uint32_t& count,
-                                 const vk::BufferCopy* regions, std::vector<vk::BufferCopy>& storage,
-                                 const char* via) noexcept {
+                                 const vk::BufferCopy*        regions,
+                                 std::vector<vk::BufferCopy>& storage, const char* via) noexcept {
 	if (!Enabled() || count == 0 || regions == nullptr) return regions;
 	const uint64_t src_size = BufferSize(source);
 	const uint64_t dst_size = BufferSize(destination);
@@ -366,11 +395,11 @@ const vk::BufferCopy* BufferCopy(vk::Buffer source, vk::Buffer destination, uint
 		g_checked.fetch_add(1, std::memory_order_relaxed);
 		const auto v = CheckBufferCopy(r.srcOffset, r.dstOffset, r.size, src_size, dst_size);
 		if (v != Violation::None && ShouldPrint(v)) {
-			std::printf("CopyGuard[%s]: %s buffer->buffer region %u/%u: source 0x%" PRIx64 " size %" PRIu64
-			            " offset %" PRIu64 " | destination 0x%" PRIx64 " size %" PRIu64 " offset %" PRIu64
-			            " | bytes %" PRIu64 "%s\n",
-			            via, ViolationName(v), i, count, Key(source), src_size, r.srcOffset, Key(destination), dst_size,
-			            r.dstOffset, r.size, fix ? " (dropped)" : "");
+			std::printf("CopyGuard[%s]: %s buffer->buffer region %u/%u: source 0x%" PRIx64
+			            " size %" PRIu64 " offset %" PRIu64 " | destination 0x%" PRIx64
+			            " size %" PRIu64 " offset %" PRIu64 " | bytes %" PRIu64 "%s\n",
+			            via, ViolationName(v), i, count, Key(source), src_size, r.srcOffset,
+			            Key(destination), dst_size, r.dstOffset, r.size, fix ? " (dropped)" : "");
 			Backtrace();
 		}
 		if (fix && v != Violation::None) {
@@ -397,53 +426,67 @@ PFN_vkCmdCopyImageToBuffer g_real_image_buffer   = nullptr;
 PFN_vkCmdCopyImage         g_real_copy_image     = nullptr;
 
 VKAPI_ATTR VkResult VKAPI_CALL HookCreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
-                                                const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
+                                                const VkAllocationCallbacks* allocator,
+                                                VkBuffer*                    buffer) {
 	const VkResult result = g_real_create_buffer(device, info, allocator, buffer);
-	if (result == VK_SUCCESS && info != nullptr && buffer != nullptr) NoteBuffer(vk::Buffer(*buffer), info->size);
+	if (result == VK_SUCCESS && info != nullptr && buffer != nullptr)
+		NoteBuffer(vk::Buffer(*buffer), info->size);
 	return result;
 }
-VKAPI_ATTR void VKAPI_CALL HookDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
+VKAPI_ATTR void VKAPI_CALL HookDestroyBuffer(VkDevice device, VkBuffer buffer,
+                                             const VkAllocationCallbacks* allocator) {
 	ForgetBuffer(vk::Buffer(buffer));
 	g_real_destroy_buffer(device, buffer, allocator);
 }
 VKAPI_ATTR VkResult VKAPI_CALL HookCreateImage(VkDevice device, const VkImageCreateInfo* info,
-                                               const VkAllocationCallbacks* allocator, VkImage* image) {
+                                               const VkAllocationCallbacks* allocator,
+                                               VkImage*                     image) {
 	const VkResult result = g_real_create_image(device, info, allocator, image);
 	if (result == VK_SUCCESS && info != nullptr && image != nullptr) {
 		NoteImage(vk::Image(*image), *reinterpret_cast<const vk::ImageCreateInfo*>(info));
 	}
 	return result;
 }
-VKAPI_ATTR void VKAPI_CALL HookDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+VKAPI_ATTR void VKAPI_CALL HookDestroyImage(VkDevice device, VkImage image,
+                                            const VkAllocationCallbacks* allocator) {
 	ForgetImage(vk::Image(image));
 	g_real_destroy_image(device, image, allocator);
 }
-VKAPI_ATTR void VKAPI_CALL HookCopyBuffer(VkCommandBuffer command, VkBuffer source, VkBuffer destination,
-                                          uint32_t count, const VkBufferCopy* regions) {
+VKAPI_ATTR void VKAPI_CALL HookCopyBuffer(VkCommandBuffer command, VkBuffer source,
+                                          VkBuffer destination, uint32_t count,
+                                          const VkBufferCopy* regions) {
 	std::vector<vk::BufferCopy> storage;
 	const auto* kept = BufferCopy(vk::Buffer(source), vk::Buffer(destination), count,
 	                              reinterpret_cast<const vk::BufferCopy*>(regions), storage, "vk");
 	if (count == 0) return;
-	g_real_copy_buffer(command, source, destination, count, reinterpret_cast<const VkBufferCopy*>(kept));
+	g_real_copy_buffer(command, source, destination, count,
+	                   reinterpret_cast<const VkBufferCopy*>(kept));
 }
-VKAPI_ATTR void VKAPI_CALL HookCopyBufferToImage(VkCommandBuffer command, VkBuffer source, VkImage destination,
-                                                 VkImageLayout layout, uint32_t count, const VkBufferImageCopy* regions) {
+VKAPI_ATTR void VKAPI_CALL HookCopyBufferToImage(VkCommandBuffer command, VkBuffer source,
+                                                 VkImage destination, VkImageLayout layout,
+                                                 uint32_t count, const VkBufferImageCopy* regions) {
 	std::vector<vk::BufferImageCopy> storage;
-	const auto* kept = BufferImage(true, vk::Buffer(source), vk::Image(destination), count,
-	                               reinterpret_cast<const vk::BufferImageCopy*>(regions), storage, "vk");
+	const auto*                      kept =
+	    BufferImage(true, vk::Buffer(source), vk::Image(destination), count,
+	                reinterpret_cast<const vk::BufferImageCopy*>(regions), storage, "vk");
 	if (count == 0) return;
-	g_real_buffer_image(command, source, destination, layout, count, reinterpret_cast<const VkBufferImageCopy*>(kept));
+	g_real_buffer_image(command, source, destination, layout, count,
+	                    reinterpret_cast<const VkBufferImageCopy*>(kept));
 }
-VKAPI_ATTR void VKAPI_CALL HookCopyImageToBuffer(VkCommandBuffer command, VkImage source, VkImageLayout layout,
-                                                 VkBuffer destination, uint32_t count, const VkBufferImageCopy* regions) {
+VKAPI_ATTR void VKAPI_CALL HookCopyImageToBuffer(VkCommandBuffer command, VkImage source,
+                                                 VkImageLayout layout, VkBuffer destination,
+                                                 uint32_t count, const VkBufferImageCopy* regions) {
 	std::vector<vk::BufferImageCopy> storage;
-	const auto* kept = BufferImage(false, vk::Buffer(destination), vk::Image(source), count,
-	                               reinterpret_cast<const vk::BufferImageCopy*>(regions), storage, "vk");
+	const auto*                      kept =
+	    BufferImage(false, vk::Buffer(destination), vk::Image(source), count,
+	                reinterpret_cast<const vk::BufferImageCopy*>(regions), storage, "vk");
 	if (count == 0) return;
-	g_real_image_buffer(command, source, layout, destination, count, reinterpret_cast<const VkBufferImageCopy*>(kept));
+	g_real_image_buffer(command, source, layout, destination, count,
+	                    reinterpret_cast<const VkBufferImageCopy*>(kept));
 }
-VKAPI_ATTR void VKAPI_CALL HookCopyImage(VkCommandBuffer command, VkImage source, VkImageLayout source_layout,
-                                         VkImage destination, VkImageLayout destination_layout, uint32_t count,
+VKAPI_ATTR void VKAPI_CALL HookCopyImage(VkCommandBuffer command, VkImage source,
+                                         VkImageLayout source_layout, VkImage destination,
+                                         VkImageLayout destination_layout, uint32_t count,
                                          const VkImageCopy* regions) {
 	std::vector<VkImageCopy> storage;
 	const auto*              kept = ImageCopies(source, destination, count, regions, storage);
@@ -463,9 +506,10 @@ void InstallHooks() noexcept {
 				slot = hook;
 			}
 		};
-		// A hook whose real entry is missing would call null: install the image-copy pieces only together.
-		const bool image_copy =
-		    d.vkCreateImage != nullptr && d.vkDestroyImage != nullptr && d.vkCmdCopyImage != nullptr;
+		// A hook whose real entry is missing would call null: install the image-copy pieces only
+		// together.
+		const bool image_copy = d.vkCreateImage != nullptr && d.vkDestroyImage != nullptr &&
+		                        d.vkCmdCopyImage != nullptr;
 		if (image_copy) {
 			swap(d.vkCreateImage, g_real_create_image, &HookCreateImage);
 			swap(d.vkDestroyImage, g_real_destroy_image, &HookDestroyImage);
@@ -479,8 +523,10 @@ void InstallHooks() noexcept {
 			swap(d.vkCmdCopyImageToBuffer, g_real_image_buffer, &HookCopyImageToBuffer);
 		}
 		std::printf("Kyty copy guard: dispatcher hooks installed (%s%s)\n",
-		            image_copy ? "vkCreate/DestroyImage, vkCmdCopyImage" : "NO image-copy hooks: an entry is missing",
-		            Enabled() ? ", vkCreate/DestroyBuffer, vkCmdCopyBuffer, vkCmdCopyBufferToImage, vkCmdCopyImageToBuffer"
+		            image_copy ? "vkCreate/DestroyImage, vkCmdCopyImage"
+		                       : "NO image-copy hooks: an entry is missing",
+		            Enabled() ? ", vkCreate/DestroyBuffer, vkCmdCopyBuffer, "
+		                        "vkCmdCopyBufferToImage, vkCmdCopyImageToBuffer"
 		                      : "");
 		std::fflush(stdout);
 	});

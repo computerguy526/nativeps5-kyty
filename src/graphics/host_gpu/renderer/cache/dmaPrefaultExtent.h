@@ -13,8 +13,8 @@
 // page at a time: each first read gave zeros for one frame (the hero's triangles thrown across the
 // view, the zeroed depth then culled the scene behind for the next frame). The base pointer was the
 // start of the first 64 KiB mapping of the run; the extent is the rest of the base's mapping plus
-// every following mapping that starts where the previous one ends. Only committed, GPU-mapped pages are
-// made resident, so the cost is page-table lookups for pages that already have a buffer and one
+// every following mapping that starts where the previous one ends. Only committed, GPU-mapped pages
+// are made resident, so the cost is page-table lookups for pages that already have a buffer and one
 // buffer per page that has none; the extent walk is memoised per base until a mapping changes.
 //
 // The decisions are pure (CPU-tested: tests/DmaPrefaultExtentTests.cpp).
@@ -81,7 +81,7 @@ template <typename Query>
 class Memo {
 public:
 	static constexpr size_t Slots = 64;
-	[[nodiscard]] bool Find(uint64_t base, uint64_t generation, uint64_t* extent) const {
+	[[nodiscard]] bool      Find(uint64_t base, uint64_t generation, uint64_t* extent) const {
 		const auto& e = m_slots[Slot(base)];
 		if (e.base == base && e.generation == generation && e.valid) {
 			*extent = e.extent;

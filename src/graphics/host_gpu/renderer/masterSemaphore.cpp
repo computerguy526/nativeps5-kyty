@@ -225,7 +225,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	const ThreadWaitNote wait_note; // nps5 ryS3
 	// KYTY_CP_GAP_STATS (GPU thread only): readback drains, occlusion publication, the rest.
 	const auto      reason = Profiler::CurrentGpuWaitReason();
-	const auto      gap_cat = CpGaps::GapCatOf(reason); // nps5 lazyset P0: + gpuwait.bda
+	const auto          gap_cat = CpGaps::GapCatOf(reason); // nps5 lazyset P0: + gpuwait.bda
 	const CpGaps::Scope gap(gap_cat);
 	// nps5 lazyset P0: the GpuWaitSites ledger (KYTY_CP_GAP_STATS, GPU thread): booked once at
 	// exit under the innermost ScopedWaitSite, else the reason's name.
@@ -236,11 +236,12 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		std::chrono::steady_clock::time_point start {};
 		~SiteBooking() {
 			if (on) {
-				CpGaps::NoteWaitSite(site,
-				                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-				                                               std::chrono::steady_clock::now() - start)
-				                                               .count()),
-				                     full);
+				CpGaps::NoteWaitSite(
+				    site,
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                              std::chrono::steady_clock::now() - start)
+				                              .count()),
+				    full);
 			}
 		}
 	} site_booking {GpuWaitSites::SiteOf(GpuWaitSites::CurrentSite(), reason)};
@@ -280,7 +281,8 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
-	// KYTY_LIMITER: a wait that blocks on the newest submitted tick empties the queue (a full drain).
+	// KYTY_LIMITER: a wait that blocks on the newest submitted tick empties the queue (a full
+	// drain).
 	if (tick + 1 >= CurrentTick()) {
 		Common::Limiter::NoteFullDrain();
 		site_booking.full = true;

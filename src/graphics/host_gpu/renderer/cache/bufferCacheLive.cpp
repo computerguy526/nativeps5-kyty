@@ -42,13 +42,13 @@
 //   KYTY_BDA_LIVE_MAX_MB (default 1024): cap of imported (pinned) memory.
 
 #include "common/liveSwitch.h"
-#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bdaLiveWindows.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/watchRange.h"
 #include "kernel/memory.h"
 

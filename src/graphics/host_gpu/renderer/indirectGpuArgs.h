@@ -107,12 +107,12 @@ private:
 
 // The newest GPU writers (written or atomic buffer bindings of a dispatch), for the log.
 struct Writer {
-	uint64_t hash    = 0; // guest shader hash
-	uint64_t lo      = 0; // binding guest range [lo, hi)
-	uint64_t hi      = 0;
-	uint64_t ordinal = 0; // dispatch ordinal (WriterLog::Next)
-	uint32_t frame   = 0;
-	bool     atomic  = false;
+	uint64_t hash        = 0; // guest shader hash
+	uint64_t lo          = 0; // binding guest range [lo, hi)
+	uint64_t hi          = 0;
+	uint64_t ordinal     = 0; // dispatch ordinal (WriterLog::Next)
+	uint32_t frame       = 0;
+	bool     atomic      = false;
 	uint64_t host        = 0; // host VkBuffer of the binding (0: unknown)
 	uint64_t host_offset = 0; // its descriptor offset
 	uint64_t tick        = 0; // scheduler tick (host recording) of the dispatch
@@ -131,9 +131,10 @@ public:
 		m_count++;
 	}
 	// Writers whose range overlaps [address, address + size), newest first, at most out.size().
-	[[nodiscard]] size_t Find(uint64_t address, uint64_t size, std::span<Writer> out) const noexcept {
-		size_t found = 0;
-		const auto kept = std::min<uint64_t>(m_count, Capacity);
+	[[nodiscard]] size_t Find(uint64_t address, uint64_t size,
+	                          std::span<Writer> out) const noexcept {
+		size_t     found = 0;
+		const auto kept  = std::min<uint64_t>(m_count, Capacity);
 		for (uint64_t i = 0; i < kept && found < out.size(); i++) {
 			const auto& w = m_ring[(m_count - 1u - i) % Capacity];
 			if (w.lo < address + size && address < w.hi) {
@@ -151,7 +152,7 @@ private:
 
 // KYTY_INDIRECT_GPU_ARGS_LOG=<hash>[,<hash>...]|all (hexadecimal, 0x optional).
 struct LogFilter {
-	bool                  all   = false;
+	bool                  all = false;
 	std::vector<uint64_t> hashes;
 	uint32_t              limit = 48;
 
@@ -172,7 +173,7 @@ struct LogFilter {
 			while (begin <= text.size()) {
 				const auto comma = text.find(',', begin);
 				const auto item  = text.substr(begin, comma == std::string::npos ? std::string::npos
-				                                                                  : comma - begin);
+				                                                                 : comma - begin);
 				if (item == "all") {
 					filter.all = true;
 				} else if (!item.empty() && item != "0") {
@@ -196,57 +197,58 @@ struct LogFilter {
 };
 
 [[nodiscard]] inline const LogFilter& LogRequest() {
-	static const LogFilter filter = LogFilter::Parse(std::getenv("KYTY_INDIRECT_GPU_ARGS_LOG"),
-	                                                 std::getenv("KYTY_INDIRECT_GPU_ARGS_LOG_LIMIT"));
+	static const LogFilter filter = LogFilter::Parse(
+	    std::getenv("KYTY_INDIRECT_GPU_ARGS_LOG"), std::getenv("KYTY_INDIRECT_GPU_ARGS_LOG_LIMIT"));
 	return filter;
 }
 
 // One log line's CPU-side part (the GPU counts are appended at completion).
 struct LineInfo {
-	uint64_t    hash        = 0;
-	uint64_t    shader_va   = 0;
-	uint64_t    args        = 0;
-	uint64_t    n           = 0; // dispatch ordinal of this shader
-	uint32_t    frame       = 0;
-	uint32_t    backing[3]  = {0, 0, 0};
-	bool        backing_ok  = false;
-	bool        dirty       = false; // HasGpuDirtyBytes
-	bool        clean       = false; // clean for a backing read (the strict test)
-	bool        gpu_touched = false; // sticky marks
-	uint64_t    ordinal     = 0;     // WriterLog ordinal at the dispatch
+	uint64_t                hash        = 0;
+	uint64_t                shader_va   = 0;
+	uint64_t                args        = 0;
+	uint64_t                n           = 0; // dispatch ordinal of this shader
+	uint32_t                frame       = 0;
+	uint32_t                backing[3]  = {0, 0, 0};
+	bool                    backing_ok  = false;
+	bool                    dirty       = false; // HasGpuDirtyBytes
+	bool                    clean       = false; // clean for a backing read (the strict test)
+	bool                    gpu_touched = false; // sticky marks
+	uint64_t                ordinal     = 0;     // WriterLog ordinal at the dispatch
 	std::span<const Writer> writers;
-	uint64_t    host        = 0; // host VkBuffer + offset the dispatch reads the record from
-	uint64_t    host_offset = 0;
-	uint64_t    tick        = 0; // scheduler tick of the consumer's recording
-	uint64_t    gpu_tick    = 0; // newest completed tick when it was recorded
-	bool        async       = false;
+	uint64_t                host = 0; // host VkBuffer + offset the dispatch reads the record from
+	uint64_t                host_offset = 0;
+	uint64_t                tick        = 0; // scheduler tick of the consumer's recording
+	uint64_t                gpu_tick    = 0; // newest completed tick when it was recorded
+	bool                    async       = false;
 };
 
 [[nodiscard]] inline std::string FormatLine(const LineInfo& info) {
 	char text[256];
 	std::snprintf(text, sizeof(text),
-	              "[ryind] CS 0x%016" PRIx64 " va 0x%010" PRIx64 " #%" PRIu64 " frame %u args 0x%010" PRIx64
-	              " backing %s%ux%ux%u%s%s%s",
+	              "[ryind] CS 0x%016" PRIx64 " va 0x%010" PRIx64 " #%" PRIu64
+	              " frame %u args 0x%010" PRIx64 " backing %s%ux%ux%u%s%s%s",
 	              info.hash, info.shader_va, info.n, info.frame, info.args,
 	              info.backing_ok ? "" : "?", info.backing[0], info.backing[1], info.backing[2],
 	              info.dirty ? " gpu-dirty" : "", info.clean ? " clean" : " owned",
 	              info.gpu_touched ? " touched" : "");
 	std::string line(text);
-	std::snprintf(text, sizeof(text), " host 0x%" PRIx64 "+0x%" PRIx64 " tick %" PRIu64 " done %" PRIu64 " q%d",
+	std::snprintf(text, sizeof(text),
+	              " host 0x%" PRIx64 "+0x%" PRIx64 " tick %" PRIu64 " done %" PRIu64 " q%d",
 	              info.host, info.host_offset, info.tick, info.gpu_tick, info.async ? 1 : 0);
 	line += text;
 	if (info.writers.empty()) {
 		line += " writers none";
 	}
 	for (const auto& w: info.writers) {
-		std::snprintf(text, sizeof(text), " w[%s0x%016" PRIx64 " 0x%010" PRIx64 "+0x%" PRIx64
-		                                  " f%u -%" PRIu64 " host 0x%" PRIx64 "+0x%" PRIx64
-		                                  " tick %" PRIu64 " q%d%s]",
+		std::snprintf(text, sizeof(text),
+		              " w[%s0x%016" PRIx64 " 0x%010" PRIx64 "+0x%" PRIx64 " f%u -%" PRIu64
+		              " host 0x%" PRIx64 "+0x%" PRIx64 " tick %" PRIu64 " q%d%s]",
 		              w.atomic ? "atomic " : "", w.hash, w.lo, w.hi - w.lo, w.frame,
 		              info.ordinal >= w.ordinal ? info.ordinal - w.ordinal : 0, w.host,
 		              w.host_offset, w.tick, w.async ? 1 : 0,
-		              w.host == 0 || info.host == 0 ? ""
-		              : w.host != info.host           ? " ALIAS"
+		              w.host == 0 || info.host == 0                            ? ""
+		              : w.host != info.host                                    ? " ALIAS"
 		              : w.host_offset + (info.args - w.lo) != info.host_offset ? " OFFDIFF"
 		                                                                       : "");
 		line += text;
@@ -270,8 +272,7 @@ inline ProbeRanges& g_probe_ranges = GpuTouched::g_probe_ranges;
 
 [[nodiscard]] inline std::string FormatGpu(const uint32_t* slot_words) {
 	char text[96];
-	std::snprintf(text, sizeof(text), " gpu %ux%ux%u", slot_words[4], slot_words[5],
-	              slot_words[6]);
+	std::snprintf(text, sizeof(text), " gpu %ux%ux%u", slot_words[4], slot_words[5], slot_words[6]);
 	return text;
 }
 

@@ -7,12 +7,12 @@
 //
 // A colour target bound with CMASK fast clears (CB_COLORn_INFO.FAST_CLEAR, no DCC) reads every
 // CMASK tile whose code is 0 as the CLEAR_WORD colour. Kyty applies that at the bind
-// (TextureCache::MaterializeCmaskClear): when all CMASK bytes of a slice are 0, the host image slice
-// is cleared. It refuses ("aliased") a slice whose CMASK bytes another image also covers, since
-// those bytes may be that image's texels. Engines with a transient memory pool (one memory block
-// reused by several targets within a frame) place a target's CMASK inside other targets' memory,
-// so every bind is refused: the target is never cleared and keeps whatever the host image held
-// (an older surface of the same memory, reinterpreted), and its draws blend onto that.
+// (TextureCache::MaterializeCmaskClear): when all CMASK bytes of a slice are 0, the host image
+// slice is cleared. It refuses ("aliased") a slice whose CMASK bytes another image also covers,
+// since those bytes may be that image's texels. Engines with a transient memory pool (one memory
+// block reused by several targets within a frame) place a target's CMASK inside other targets'
+// memory, so every bind is refused: the target is never cleared and keeps whatever the host image
+// held (an older surface of the same memory, reinterpreted), and its draws blend onto that.
 //
 // With the switch, an aliased slice is decided by the recorded GPU fills instead of the bytes: when
 // the uniform fills the game recorded since the last decision (BufferCache known fills: a
@@ -64,7 +64,7 @@ enum class Outcome : uint8_t {
 
 // An aliased CMASK slice. covering: the word of the recorded fills covering all of the slice's
 // CMASK bytes when they agree (BufferCache::KnownFill), nullopt otherwise.
-[[nodiscard]] constexpr Outcome AliasedSlice(bool enabled,
+[[nodiscard]] constexpr Outcome AliasedSlice(bool                    enabled,
                                              std::optional<uint32_t> covering) noexcept {
 	if (!enabled) {
 		return Outcome::Refused;
@@ -118,9 +118,9 @@ struct SliceBytes {
 }
 
 // A model of BufferCache's recorded fills with the same semantics (RecordKnownFill: forget what the
-// new fill overlaps, then record it, at most 64 kept; KnownFill: the agreeing word of adjacent fills
-// covering the whole range; ForgetKnownFills: keep the parts outside a write), plus TakeKnownFill.
-// Used by the tests to run fill / bind / draw sequences through the decisions above.
+// new fill overlaps, then record it, at most 64 kept; KnownFill: the agreeing word of adjacent
+// fills covering the whole range; ForgetKnownFills: keep the parts outside a write), plus
+// TakeKnownFill. Used by the tests to run fill / bind / draw sequences through the decisions above.
 struct FillTable {
 	struct Fill {
 		uint64_t address = 0;

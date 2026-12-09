@@ -483,13 +483,19 @@ struct ShaderParameterFieldBits {
 	uint32_t offset = 0;
 	uint32_t width  = 0;
 };
-[[nodiscard]] constexpr bool ShaderParameterFieldBitRange(uint32_t code,
+[[nodiscard]] constexpr bool ShaderParameterFieldBitRange(uint32_t                  code,
                                                           ShaderParameterFieldBits& bits) {
 	const bool second = ((code >> 5u) & 1u) != 0;
 	switch (static_cast<ShaderParameterFieldKind>(code & 7u)) {
-		case ShaderParameterFieldKind::BitsA: bits = second ? ShaderParameterFieldBits {10, 10} : ShaderParameterFieldBits {0, 10}; return true;
-		case ShaderParameterFieldKind::BitsB: bits = second ? ShaderParameterFieldBits {30, 2} : ShaderParameterFieldBits {20, 10}; return true;
-		case ShaderParameterFieldKind::BitsC: bits = second ? ShaderParameterFieldBits {0, 8} : ShaderParameterFieldBits {8, 8}; return true;
+		case ShaderParameterFieldKind::BitsA:
+			bits = second ? ShaderParameterFieldBits {10, 10} : ShaderParameterFieldBits {0, 10};
+			return true;
+		case ShaderParameterFieldKind::BitsB:
+			bits = second ? ShaderParameterFieldBits {30, 2} : ShaderParameterFieldBits {20, 10};
+			return true;
+		case ShaderParameterFieldKind::BitsC:
+			bits = second ? ShaderParameterFieldBits {0, 8} : ShaderParameterFieldBits {8, 8};
+			return true;
 		default: return false;
 	}
 }

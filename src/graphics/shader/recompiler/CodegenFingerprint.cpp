@@ -58,7 +58,8 @@ std::string_view FingerprintSwitchValue(std::string_view name, std::string_view 
 	// KYTY_BDA_FENCE: verify and 1 emit the same code (the "bda_fence_log" tag below); 0 / off emit
 	// none. KYTY_BDA_FENCE_DIAG only logs.
 	if (name == "KYTY_BDA_FENCE") {
-		return value.empty() || value == "0" || value == "off" ? std::string_view() : std::string_view("1");
+		return value.empty() || value == "0" || value == "off" ? std::string_view()
+		                                                       : std::string_view("1");
 	}
 	if (name == "KYTY_BDA_FENCE_DIAG") return {};
 	return value;

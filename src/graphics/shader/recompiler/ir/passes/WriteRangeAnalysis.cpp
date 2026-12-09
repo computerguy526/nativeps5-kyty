@@ -74,8 +74,8 @@ public:
 
 	[[nodiscard]] bool     Overflowed() const { return m_overflow; }
 	[[nodiscard]] uint32_t Loads() const { return m_loads; }
-	uint32_t               Wrap(Op op, uint32_t a, uint32_t b, uint32_t c) { return Node(op, a, b, c); }
-	uint32_t               One() { return Constant(1u); }
+	uint32_t Wrap(Op op, uint32_t a, uint32_t b, uint32_t c) { return Node(op, a, b, c); }
+	uint32_t One() { return Constant(1u); }
 
 	uint32_t Visit(Value value, uint32_t depth = 0) {
 		value = value.Resolve();
@@ -364,12 +364,12 @@ private:
 		const auto at      = Arg(load, 1, depth);
 		const auto offset  = Arg(load, 2, depth);
 		const auto soffset = Arg(load, 3, depth);
-		auto node = Push({.op = Op::Load,
-		                  .a  = memory.resource | (component << 16u) | ((dwords - 1u) << 20u),
-		                  .b  = at,
-		                  .c  = offset,
-		                  .lo = memory.offset,
-		                  .hi = soffset});
+		auto       node = Push({.op = Op::Load,
+		                        .a  = memory.resource | (component << 16u) | ((dwords - 1u) << 20u),
+		                        .b  = at,
+		                        .c  = offset,
+		                        .lo = memory.offset,
+		                        .hi = soffset});
 		m_loads++;
 		const auto predicate = load.Arg(4).Resolve();
 		if (!(predicate.IsImmediate() && predicate.GetType() == Type::U1 && predicate.U1())) {
@@ -387,8 +387,8 @@ private:
 	std::unordered_map<uint32_t, uint32_t>  m_unknown;
 	uint32_t                                m_full     = 0;
 	bool                                    m_overflow = false;
-	bool                                    m_gather   = false;
-	uint32_t                                m_loads    = 0;
+	bool                                      m_gather   = false;
+	uint32_t                                  m_loads    = 0;
 };
 
 // The bits a 32-bit value can have set (UINT32_MAX: unknown). Based on TheCruZ/KytyPS5-GTA
@@ -856,9 +856,10 @@ void AddGatherDescriptions(const Program& program, ShaderStageInputInfo input_in
 			for (size_t k = 0; k < accesses.size(); k++) {
 				auto&       access = accesses[k];
 				const auto& item   = described[k];
-				access.index   = gather.Wrap(Op::Gather, item.predicate, access.index, item.index);
-				access.offset  = gather.Wrap(Op::Twin, access.offset, access.offset, item.offset);
-				access.soffset = gather.Wrap(Op::Twin, access.soffset, access.soffset, item.soffset);
+				access.index  = gather.Wrap(Op::Gather, item.predicate, access.index, item.index);
+				access.offset = gather.Wrap(Op::Twin, access.offset, access.offset, item.offset);
+				access.soffset =
+				    gather.Wrap(Op::Twin, access.soffset, access.soffset, item.soffset);
 			}
 		}
 		if (gather.Overflowed() || gather.Loads() == 0u) {
@@ -880,17 +881,16 @@ void WriteRangeEvaluator::Evaluate(const WriteRangeProgram& program,
 	for (size_t index = 0; index < program.nodes.size(); index++) {
 		const auto& node = program.nodes[index];
 		// Operands always precede their users; anything else is malformed and unknown.
-		const bool  ordered = node.op == Op::Range || node.op == Op::UserData ||
-		                     node.op == Op::FlatSrt || node.op == Op::WorkgroupId ||
-		                     node.op == Op::GlobalInvocationId || node.op == Op::LocalId ||
-		                     node.op == Op::LocalIndex || node.op == Op::LaneId ||
-		                     node.op == Op::Load ||
-		                     (node.a < index && node.b < index && node.c < index);
+		const bool ordered =
+		    node.op == Op::Range || node.op == Op::UserData || node.op == Op::FlatSrt ||
+		    node.op == Op::WorkgroupId || node.op == Op::GlobalInvocationId ||
+		    node.op == Op::LocalId || node.op == Op::LocalIndex || node.op == Op::LaneId ||
+		    node.op == Op::Load || (node.a < index && node.b < index && node.c < index);
 		Range       r       = Full();
 		const Range a       = ordered ? value_of(node.a) : Full();
 		const Range b       = ordered ? value_of(node.b) : Full();
 		// Unsigned answer of a comparison: 1, 0, or both possible.
-		const auto  answer  = [](bool yes, bool no) -> Range {
+		const auto answer = [](bool yes, bool no) -> Range {
 			return yes ? Range {1, 1} : no ? Range {0, 0} : Range {0, 1};
 		};
 		switch (node.op) {
@@ -966,19 +966,24 @@ void WriteRangeEvaluator::Evaluate(const WriteRangeProgram& program,
 			case Op::Load: break; // unknown
 			case Op::Select: {
 				const Range c = ordered ? value_of(node.c) : Full();
-				r = a.lo != 0u ? b : a.hi == 0u ? c : Range {std::min(b.lo, c.lo), std::max(b.hi, c.hi)};
+				r             = a.lo != 0u   ? b
+				                : a.hi == 0u ? c
+				                             : Range {std::min(b.lo, c.lo), std::max(b.hi, c.hi)};
 				break;
 			}
 			case Op::ULt: r = answer(a.hi < b.lo, a.lo >= b.hi); break;
 			case Op::ULe: r = answer(a.hi <= b.lo, a.lo > b.hi); break;
 			case Op::SLt:
-				r = NonNegative(a) && NonNegative(b) ? answer(a.hi < b.lo, a.lo >= b.hi) : Range {0, 1};
+				r = NonNegative(a) && NonNegative(b) ? answer(a.hi < b.lo, a.lo >= b.hi)
+				                                     : Range {0, 1};
 				break;
 			case Op::SLe:
-				r = NonNegative(a) && NonNegative(b) ? answer(a.hi <= b.lo, a.lo > b.hi) : Range {0, 1};
+				r = NonNegative(a) && NonNegative(b) ? answer(a.hi <= b.lo, a.lo > b.hi)
+				                                     : Range {0, 1};
 				break;
 			case Op::Eq:
-				r = answer(a.lo == a.hi && b.lo == b.hi && a.lo == b.lo, a.hi < b.lo || b.hi < a.lo);
+				r = answer(a.lo == a.hi && b.lo == b.hi && a.lo == b.lo,
+				           a.hi < b.lo || b.hi < a.lo);
 				break;
 			case Op::Twin:
 			case Op::Gather: r = b; break; // the interval twin
@@ -1421,14 +1426,13 @@ std::string WriteRangeEvaluator::Describe(const WriteRangeProgram& program, uint
 		WriteRangeSpan span;
 		const bool     bounded = m_program == &program && AccessSpan(*entry, access, span);
 		const auto     unknown = origins({access.index, access.offset, access.soffset});
-		const bool     gather  = access.index < program.nodes.size() &&
-		                    program.nodes[access.index].op == Op::Gather;
-		text += fmt::format(" [idx={:x}..{:x} off={:x}..{:x} soff={:x}..{:x} imm={} ext={} -> {}{}{}{}]",
-		                    index.lo, index.hi, offset.lo, offset.hi, soffset.lo, soffset.hi,
-		                    access.immediate, access.extent,
-		                    bounded ? fmt::format("{:x}..{:x}", span.begin, span.end)
-		                            : std::string("unbounded"),
-		                    unknown.empty() ? "" : " unknown=", unknown, gather ? " gather" : "");
+		const bool     gather =
+		    access.index < program.nodes.size() && program.nodes[access.index].op == Op::Gather;
+		text += fmt::format(
+		    " [idx={:x}..{:x} off={:x}..{:x} soff={:x}..{:x} imm={} ext={} -> {}{}{}{}]", index.lo,
+		    index.hi, offset.lo, offset.hi, soffset.lo, soffset.hi, access.immediate, access.extent,
+		    bounded ? fmt::format("{:x}..{:x}", span.begin, span.end) : std::string("unbounded"),
+		    unknown.empty() ? "" : " unknown=", unknown, gather ? " gather" : "");
 	}
 	return text;
 }

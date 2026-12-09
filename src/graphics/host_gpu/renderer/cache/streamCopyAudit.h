@@ -7,17 +7,17 @@
 // With the deferral the command processor reserves the stream-ring space of a small CPU-dirty read
 // binding and the recorder thread copies the guest bytes later, in stream order. A write between
 // the two that nothing orders against the pending copy reaches the draw: the source unmapped
-// meanwhile (KYTY_UNMAP_DRAIN_SKIP=1 does not look at deferred copies; the copy reads zeros), unmapped
-// and mapped again (the copy reads another page's bytes), or written by a guest CPU thread (stream
-// pages stay CPU-dirty, so the write does not fault). With the audit the command processor keeps
-// its own copy of the bytes when it defers one (BufferCache::TryDeferStreamCopy, before the copy is
-// encoded) and the recorder compares the bytes it copied with it (CommandRecorder hostCopy). Each
-// difference is counted by kind; up to 8 per flip are logged on stderr (interleaved with the
-// [kyty-dump] frame lines) with the guest range, the binding (program hash, stage, slot), the flips
-// at the defer and at the copy and the first differing dwords. Also counted: guest unmaps that let a
-// deferred copy over their range stay pending (=1 skipped the drain), and a line per flip with any.
-// Costs one host copy per deferred binding on the command processor (what the deferral saves) and a
-// compare on the recorder: for diagnostic runs only.
+// meanwhile (KYTY_UNMAP_DRAIN_SKIP=1 does not look at deferred copies; the copy reads zeros),
+// unmapped and mapped again (the copy reads another page's bytes), or written by a guest CPU thread
+// (stream pages stay CPU-dirty, so the write does not fault). With the audit the command processor
+// keeps its own copy of the bytes when it defers one (BufferCache::TryDeferStreamCopy, before the
+// copy is encoded) and the recorder compares the bytes it copied with it (CommandRecorder
+// hostCopy). Each difference is counted by kind; up to 8 per flip are logged on stderr (interleaved
+// with the [kyty-dump] frame lines) with the guest range, the binding (program hash, stage, slot),
+// the flips at the defer and at the copy and the first differing dwords. Also counted: guest unmaps
+// that let a deferred copy over their range stay pending (=1 skipped the drain), and a line per
+// flip with any. Costs one host copy per deferred binding on the command processor (what the
+// deferral saves) and a compare on the recorder: for diagnostic runs only.
 //
 // The decisions below are pure (CPU-tested: tests/StreamCopyAuditTests.cpp); streamCopyAudit.cpp
 // keeps the pending entries and prints.
@@ -47,7 +47,7 @@ public:
 
 	// Returns the unmap's serial (1, 2, ...).
 	uint64_t Note(uint64_t vaddr, uint64_t size) {
-		const uint64_t serial = ++m_last;
+		const uint64_t serial        = ++m_last;
 		m_entries[serial % Capacity] = {serial, vaddr, size};
 		return serial;
 	}
@@ -83,9 +83,9 @@ private:
 // Where two byte strings of the same size differ: the number of differing 4-byte words (a short
 // tail counts as one word) and the byte offsets of the first and the last differing byte.
 struct Diff {
-	uint64_t words = 0;
-	uint64_t first = 0;
-	uint64_t last  = 0;
+	uint64_t           words = 0;
+	uint64_t           first = 0;
+	uint64_t           last  = 0;
 	[[nodiscard]] bool Same() const { return words == 0; }
 };
 

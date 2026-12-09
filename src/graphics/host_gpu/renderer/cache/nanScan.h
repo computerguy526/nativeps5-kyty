@@ -76,12 +76,14 @@ struct Config {
 	if (count == 0 || want == 0) return out;
 	if (count <= want) {
 		out.resize(count);
-		for (uint32_t i = 0; i < count; i++) out[i] = i;
+		for (uint32_t i = 0; i < count; i++)
+			out[i] = i;
 		return out;
 	}
 	out.reserve(want);
 	for (uint32_t b = 0; b < want; b++) {
-		const auto at = static_cast<uint32_t>((uint64_t {2} * b + 1) * count / (uint64_t {2} * want));
+		const auto at =
+		    static_cast<uint32_t>((uint64_t {2} * b + 1) * count / (uint64_t {2} * want));
 		if (out.empty() || out.back() != at) out.push_back(at);
 	}
 	return out;
@@ -93,7 +95,8 @@ struct Config {
 	if (bytes == 0) return 0;
 	const uint64_t row  = uint64_t {width} * bytes;
 	uint64_t       unit = bytes;
-	while (unit % 4 != 0) unit += bytes;
+	while (unit % 4 != 0)
+		unit += bytes;
 	return (row + unit - 1) / unit * unit;
 }
 
@@ -107,7 +110,7 @@ struct Census {
 	uint64_t neg    = 0; // finite texels with a negative channel (signed formats)
 	double   max    = 0; // largest finite |v|
 	uint32_t x0 = UINT32_MAX, x1 = 0, y0 = UINT32_MAX, y1 = 0, z0 = UINT32_MAX, z1 = 0;
-	double   first[4] = {0, 0, 0, 0}; // channels of the first texel read (texel 0 of row 0)
+	double   first[4]   = {0, 0, 0, 0}; // channels of the first texel read (texel 0 of row 0)
 	bool     have_first = false;
 	[[nodiscard]] bool Bad() const noexcept { return nan + inf + huge != 0; }
 };
@@ -128,8 +131,8 @@ struct Census {
 	const uint32_t m = x & ((1u << mb) - 1u);
 	if (e == 31) return m != 0 ? std::nan("") : HUGE_VAL;
 	if (e == 0) return std::ldexp(static_cast<double>(m), -14 - static_cast<int>(mb));
-	return std::ldexp(static_cast<double>(m | (1u << mb)), static_cast<int>(e) - 15 -
-	                                                           static_cast<int>(mb));
+	return std::ldexp(static_cast<double>(m | (1u << mb)),
+	                  static_cast<int>(e) - 15 - static_cast<int>(mb));
 }
 
 [[nodiscard]] inline double Single(uint32_t v) noexcept {
@@ -180,7 +183,8 @@ inline void AddRow(Census& c, const Format& f, const uint8_t* row, uint32_t widt
 		double         v[4] = {0, 0, 0, 0};
 		const uint32_t n    = Decode(f, row + uint64_t {x} * f.bytes, v);
 		if (!c.have_first) {
-			for (uint32_t k = 0; k < 4; k++) c.first[k] = v[k];
+			for (uint32_t k = 0; k < 4; k++)
+				c.first[k] = v[k];
 			c.have_first = true;
 		}
 		bool nan = false, inf = false, huge = false, neg = false;
@@ -219,13 +223,11 @@ inline void AddRow(Census& c, const Format& f, const uint8_t* row, uint32_t widt
 // "texels T nan N inf I huge H neg G max M[ bad x0-x1 y0-y1 z0-z1][ first a,b,c,d]"
 [[nodiscard]] inline std::string Describe(const Census& c, bool with_first) {
 	char text[320];
-	int  n = std::snprintf(text, sizeof(text),
-	                       "texels %llu nan %llu inf %llu huge %llu neg %llu max %.6g",
-	                       static_cast<unsigned long long>(c.texels),
-	                       static_cast<unsigned long long>(c.nan),
-	                       static_cast<unsigned long long>(c.inf),
-	                       static_cast<unsigned long long>(c.huge),
-	                       static_cast<unsigned long long>(c.neg), c.max);
+	int  n = std::snprintf(
+	    text, sizeof(text), "texels %llu nan %llu inf %llu huge %llu neg %llu max %.6g",
+	    static_cast<unsigned long long>(c.texels), static_cast<unsigned long long>(c.nan),
+	    static_cast<unsigned long long>(c.inf), static_cast<unsigned long long>(c.huge),
+	    static_cast<unsigned long long>(c.neg), c.max);
 	if (c.Bad() && n > 0 && n < static_cast<int>(sizeof(text))) {
 		n += std::snprintf(text + n, sizeof(text) - n, " bad x%u-%u y%u-%u z%u-%u", c.x0, c.x1,
 		                   c.y0, c.y1, c.z0, c.z1);
@@ -255,9 +257,10 @@ struct DrawDumpSetup {
 	size_t at = 0;
 	while (at <= text.size()) {
 		const auto comma = text.find(',', at);
-		const auto item  = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-		char*      end   = nullptr;
-		const auto hash  = std::strtoull(item.c_str(), &end, 16);
+		const auto item =
+		    text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+		char*      end  = nullptr;
+		const auto hash = std::strtoull(item.c_str(), &end, 16);
 		if (!item.empty() && end != nullptr && *end == '\0' && hash != 0) s.hashes.push_back(hash);
 		if (comma == std::string::npos) break;
 		at = comma + 1;

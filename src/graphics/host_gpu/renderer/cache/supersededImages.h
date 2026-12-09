@@ -21,8 +21,8 @@ namespace Libs::Graphics::SupersededImages {
 // converts to bool (Image, or a test stand-in). Depth images are not part of the clean predicate.
 template <typename ImageT>
 [[nodiscard]] bool Superseded(const ImageT& image) {
-	return image.IsGpuModified() && !static_cast<bool>(image.depth_id) && image.IsDefinitelyCpuDirty() &&
-	       !image.HasKeptDirty();
+	return image.IsGpuModified() && !static_cast<bool>(image.depth_id) &&
+	       image.IsDefinitelyCpuDirty() && !image.HasKeptDirty();
 }
 
 } // namespace Libs::Graphics::SupersededImages

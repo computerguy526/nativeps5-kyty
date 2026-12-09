@@ -33,7 +33,7 @@ namespace Libs::Graphics::HtileSliceClear {
 // `htile_size` bytes: only a binding of all layers of the image at the image's own address tells
 // it. 0 = this binding does not tell.
 [[nodiscard]] constexpr uint64_t SliceSizeFromBinding(uint32_t bound_layers, uint32_t image_layers,
-                                                      bool same_address,
+                                                      bool     same_address,
                                                       uint64_t htile_size) noexcept {
 	if (bound_layers <= 1 || bound_layers != image_layers || !same_address || htile_size == 0 ||
 	    htile_size % bound_layers != 0) {
@@ -92,8 +92,8 @@ struct Outcome {
 template <typename Map, typename IsHtile>
 [[nodiscard]] Outcome ClearRange(Map& metas, uint64_t address, uint64_t size, IsHtile&& is_htile) {
 	const auto set = [](auto& meta, uint32_t first, uint32_t count) {
-		for (uint64_t s = first; s < static_cast<uint64_t>(first) + count && s < meta.clear_mask.size();
-		     s++) {
+		for (uint64_t s = first;
+		     s < static_cast<uint64_t>(first) + count && s < meta.clear_mask.size(); s++) {
 			meta.clear_mask.set(static_cast<size_t>(s));
 		}
 	};

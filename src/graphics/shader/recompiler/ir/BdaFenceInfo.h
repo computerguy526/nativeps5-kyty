@@ -21,8 +21,8 @@ enum class EntryKind : uint32_t {
 	// at (V# base & ~3) + (offset [1] & ~3) of dense binding [2].
 	BoundScalar = 1,
 	// A vector buffer load: dword k at ((V# base + offset [1]) & ~3) + 4 k of dense binding [2].
-	Bound   = 2,
-	Vsharp  = 3, // the four words of V# source [0] & 0xffff
+	Bound  = 2,
+	Vsharp = 3, // the four words of V# source [0] & 0xffff
 };
 constexpr uint32_t EntryWords = 8;
 
@@ -47,8 +47,8 @@ struct SourceFacts {
 };
 
 struct Info {
-	bool                     eligible = false;
-	uint32_t                 why      = 0; // BdaSliceWhy
+	bool                     eligible       = false;
+	uint32_t                 why            = 0; // BdaSliceWhy
 	uint64_t                 user_data_mask = 0;
 	bool                     user_data_high = false; // compare every user data word
 	bool                     srt_dynamic    = false; // compare the whole flattened SRT
@@ -66,8 +66,8 @@ constexpr uint32_t Magic = 0xbf0e0001u;
 [[nodiscard]] inline std::vector<uint32_t> Encode(const Info& info) {
 	std::vector<uint32_t> w;
 	w.push_back(Magic);
-	w.push_back((info.eligible ? 1u : 0u) | (info.user_data_high ? 2u : 0u) | (info.srt_dynamic ? 4u : 0u) |
-	            (info.builtins ? 8u : 0u) | (info.why << 8u));
+	w.push_back((info.eligible ? 1u : 0u) | (info.user_data_high ? 2u : 0u) |
+	            (info.srt_dynamic ? 4u : 0u) | (info.builtins ? 8u : 0u) | (info.why << 8u));
 	w.push_back(static_cast<uint32_t>(info.user_data_mask));
 	w.push_back(static_cast<uint32_t>(info.user_data_mask >> 32u));
 	w.push_back(static_cast<uint32_t>(info.sources.size()));
@@ -87,14 +87,15 @@ constexpr uint32_t Magic = 0xbf0e0001u;
 [[nodiscard]] inline bool Decode(std::span<const uint32_t> w, Info& info) {
 	info = {};
 	if (w.size() < 7u || w[0] != Magic) return false;
-	info.eligible       = (w[1] & 1u) != 0;
-	info.user_data_high = (w[1] & 2u) != 0;
-	info.srt_dynamic    = (w[1] & 4u) != 0;
-	info.builtins       = (w[1] & 8u) != 0;
-	info.why            = w[1] >> 8u;
-	info.user_data_mask = w[2] | (static_cast<uint64_t>(w[3]) << 32u);
+	info.eligible          = (w[1] & 1u) != 0;
+	info.user_data_high    = (w[1] & 2u) != 0;
+	info.srt_dynamic       = (w[1] & 4u) != 0;
+	info.builtins          = (w[1] & 8u) != 0;
+	info.why               = w[1] >> 8u;
+	info.user_data_mask    = w[2] | (static_cast<uint64_t>(w[3]) << 32u);
 	const uint64_t sources = w[4], sites = w[5], srt = w[6];
-	if (w.size() != 7u + sources * 3u + sites + srt || sources > 0xffffu || sites > 0xffffu) return false;
+	if (w.size() != 7u + sources * 3u + sites + srt || sources > 0xffffu || sites > 0xffffu)
+		return false;
 	size_t i = 7;
 	for (uint64_t s = 0; s < sources; s++, i += 3) {
 		info.sources.push_back({.index_dynamic   = (w[i] & 1u) != 0,

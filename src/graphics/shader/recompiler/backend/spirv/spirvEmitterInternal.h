@@ -725,7 +725,8 @@ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t m
                                    uint32_t search_iterations, uint32_t default_resource);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem);
 // KYTY_BDA_FENCE (nps5 ryfence): the witness entries after `inst` (spirvEmitterMemory.cpp).
-void EmitBdaFenceWitness(ValueEmitContext& ctx, const IR::Inst& inst, const IR::BdaFenceEmitPlan& plan);
+void EmitBdaFenceWitness(ValueEmitContext& ctx, const IR::Inst& inst,
+                         const IR::BdaFenceEmitPlan& plan);
 
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState&         state,
                                                         const IR::MemoryInfo& mem,

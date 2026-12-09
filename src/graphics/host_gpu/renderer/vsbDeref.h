@@ -2,15 +2,16 @@
 // KYTY_DRAW_VERIFY_VSB_DEREF (renderDraw.cpp VerifyVsbDraw). Header only, unit tested
 // (tests/VsbDerefTests.cpp, synthetic data). Never changes rendering.
 //
-// KYTY_DRAW_VERIFY_VSB_TRIGGER=<file>[:<frames>]: VerifyVsb captures only while armed. A draw that finds
-// <file> renames it to <file>.taken and arms that frame and the next <frames> - 1 (default 3).
-// KYTY_DRAW_VERIFY_VSB_DEREF=<pool vsb>:<window bytes>[:<max records>[:all]]: the first verified VS
-// buffer is read as 16-byte instance records {w0, w1, w2, w3}; record k names two 16-byte-row windows
-// of VS buffer <pool vsb>: "cur" at row w0 + lo16(w3) and "prev" at row w1 (a skinned mesh's current
-// and previous bone palette). Records whose two windows coincide are skipped unless ":all".
-// <pool vsb> may be "@<hex base>": the VS buffer whose base is that guest address (the same pool sits
-// at different buffer indices in different programs). Only the draw's own instances are read.
-// KYTY_DRAW_VERIFY_VSB_HASHES=<hex>,<hex>,...: more vertex programs verified like KYTY_DRAW_VERIFY_VSB's.
+// KYTY_DRAW_VERIFY_VSB_TRIGGER=<file>[:<frames>]: VerifyVsb captures only while armed. A draw that
+// finds <file> renames it to <file>.taken and arms that frame and the next <frames> - 1 (default
+// 3). KYTY_DRAW_VERIFY_VSB_DEREF=<pool vsb>:<window bytes>[:<max records>[:all]]: the first
+// verified VS buffer is read as 16-byte instance records {w0, w1, w2, w3}; record k names two
+// 16-byte-row windows of VS buffer <pool vsb>: "cur" at row w0 + lo16(w3) and "prev" at row w1 (a
+// skinned mesh's current and previous bone palette). Records whose two windows coincide are skipped
+// unless ":all". <pool vsb> may be "@<hex base>": the VS buffer whose base is that guest address
+// (the same pool sits at different buffer indices in different programs). Only the draw's own
+// instances are read. KYTY_DRAW_VERIFY_VSB_HASHES=<hex>,<hex>,...: more vertex programs verified
+// like KYTY_DRAW_VERIFY_VSB's.
 #ifndef KYTY_GRAPHICS_HOST_GPU_RENDERER_VSBDEREF_H_
 #define KYTY_GRAPHICS_HOST_GPU_RENDERER_VSBDEREF_H_
 
@@ -41,9 +42,9 @@ struct Request {
 inline Request ParseRequest(const char* v) {
 	Request r;
 	if (v == nullptr || *v == '\0') return r;
-	char*    end          = nullptr;
-	uint64_t pool_address = 0;
-	unsigned long pool    = 0;
+	char*         end          = nullptr;
+	uint64_t      pool_address = 0;
+	unsigned long pool         = 0;
 	if (*v == '@') {
 		pool_address = std::strtoull(v + 1, &end, 16);
 		if (end == v + 1 || *end != ':' || pool_address == 0) return r;
@@ -56,15 +57,16 @@ inline Request ParseRequest(const char* v) {
 	if (end == p || bytes == 0) return r;
 	r.pool_index   = static_cast<uint32_t>(pool);
 	r.pool_address = pool_address;
-	r.window_bytes = std::clamp<uint32_t>(static_cast<uint32_t>(std::min<unsigned long>(bytes, kMaxWindowBytes)),
-	                                      kRowBytes, kMaxWindowBytes) &
-	                 ~(kRowBytes - 1u);
+	r.window_bytes =
+	    std::clamp<uint32_t>(static_cast<uint32_t>(std::min<unsigned long>(bytes, kMaxWindowBytes)),
+	                         kRowBytes, kMaxWindowBytes) &
+	    ~(kRowBytes - 1u);
 	if (*end == ':') {
 		p                = end + 1;
 		const auto count = std::strtoul(p, &end, 10);
 		if (end == p) return Request {};
-		r.max_records = std::clamp<uint32_t>(static_cast<uint32_t>(std::min<unsigned long>(count, kMaxRecords)), 1u,
-		                                     kMaxRecords);
+		r.max_records = std::clamp<uint32_t>(
+		    static_cast<uint32_t>(std::min<unsigned long>(count, kMaxRecords)), 1u, kMaxRecords);
 		if (*end == ':') {
 			if (std::strcmp(end + 1, "all") != 0) return Request {};
 			r.all = true;
@@ -85,11 +87,12 @@ struct Window {
 	uint64_t prev_offset = 0;
 };
 
-// The windows of the first `limit` records in [records, records + bytes) (16 bytes each) whose cur and
-// prev windows both lie inside a pool of pool_bytes; distinct ones only unless request.all; at most
-// max_records.
-inline std::vector<Window> SelectWindows(const uint8_t* records, uint64_t bytes, uint64_t pool_bytes,
-                                         const Request& request, uint64_t limit = UINT64_MAX) {
+// The windows of the first `limit` records in [records, records + bytes) (16 bytes each) whose cur
+// and prev windows both lie inside a pool of pool_bytes; distinct ones only unless request.all; at
+// most max_records.
+inline std::vector<Window> SelectWindows(const uint8_t* records, uint64_t bytes,
+                                         uint64_t pool_bytes, const Request& request,
+                                         uint64_t limit = UINT64_MAX) {
 	std::vector<Window> out;
 	if (!request.enabled || records == nullptr) return out;
 	const uint64_t n = std::min<uint64_t>(bytes / kRowBytes, limit);
@@ -100,7 +103,8 @@ inline std::vector<Window> SelectWindows(const uint8_t* records, uint64_t bytes,
 		w.cur_offset  = (uint64_t {w.words[0]} + (w.words[3] & 0xffffu)) * kRowBytes;
 		w.prev_offset = uint64_t {w.words[1]} * kRowBytes;
 		if (!request.all && w.cur_offset == w.prev_offset) continue;
-		if (w.cur_offset + request.window_bytes > pool_bytes || w.prev_offset + request.window_bytes > pool_bytes) {
+		if (w.cur_offset + request.window_bytes > pool_bytes ||
+		    w.prev_offset + request.window_bytes > pool_bytes) {
 			continue;
 		}
 		out.push_back(w);
@@ -131,8 +135,8 @@ inline std::vector<uint64_t> ParseHashList(const char* v) {
 	return out;
 }
 
-// Byte ring for the download copies: Take(n) returns an offset with n bytes free (wrapping to 0 when the
-// tail is too short), or UINT64_MAX when n exceeds the ring.
+// Byte ring for the download copies: Take(n) returns an offset with n bytes free (wrapping to 0
+// when the tail is too short), or UINT64_MAX when n exceeds the ring.
 struct Ring {
 	uint64_t size = 0;
 	uint64_t next = 0;
@@ -157,15 +161,16 @@ inline Trigger ParseTrigger(const char* v) {
 	const auto  colon = s.rfind(':');
 	if (colon != std::string::npos && colon + 1 < s.size() &&
 	    s.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
-		t.frames = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s.c_str() + colon + 1, nullptr, 10)), 1u, 64u);
+		t.frames = std::clamp<uint32_t>(
+		    static_cast<uint32_t>(std::strtoul(s.c_str() + colon + 1, nullptr, 10)), 1u, 64u);
 		s.resize(colon);
 	}
 	t.file = s;
 	return t;
 }
 
-// Arming state: armed for frames [first, first + frames). take() is called when not armed: it returns
-// true when the trigger file was there and is now consumed.
+// Arming state: armed for frames [first, first + frames). take() is called when not armed: it
+// returns true when the trigger file was there and is now consumed.
 struct ArmState {
 	int64_t first = -1;
 	int64_t last  = -1; // inclusive

@@ -167,7 +167,7 @@ public:
 	// overwrites every byte of [vaddr, vaddr + size) next. The whole tracker pages inside it are
 	// handed to the CPU without downloading their GPU-written bytes; partly covered pages keep the
 	// fault path. False: no whole page, not mapped, or nothing watched.
-	bool DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
+	bool               DiscardForHostOverwrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);
@@ -245,8 +245,9 @@ private:
 	// KYTY_UNMAP_DRAIN_SKIP=2 / =verify (cache/unmapDrainDecision.h): the drain part of an unmap
 	// of GPU-mapped memory (UnmapMemory's command; the invalidation after it is shared).
 	void UnmapDrainPrecise(uint64_t vaddr, uint64_t size, bool verify);
-	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h): the =1 drain of a range with GPU-dirty
-	// buffer bytes, or the writer wait / host copy / drop instead of it. GPU thread; returns the drain ns.
+	// nps5 ryhitch2 KYTY_UNMAP_HOST_READBACK (cache/unmapHostReadback.h): the =1 drain of a range
+	// with GPU-dirty buffer bytes, or the writer wait / host copy / drop instead of it. GPU thread;
+	// returns the drain ns.
 	uint64_t UnmapDirtyDrain(uint64_t vaddr, uint64_t size, bool drain_skip);
 
 	GraphicContext&           m_graphics;

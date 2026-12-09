@@ -30,7 +30,8 @@ constexpr uint32_t PagesPerBase = 3;
 // address stays inside 40 bits (the guest space).
 [[nodiscard]] inline std::vector<uint64_t> Addresses(std::span<const uint32_t>                flat,
                                                      std::span<const std::array<uint32_t, 2>> bases,
-                                                     uint64_t page_size, uint32_t pages = PagesPerBase) {
+                                                     uint64_t page_size,
+                                                     uint32_t pages = PagesPerBase) {
 	std::vector<uint64_t> out;
 	std::vector<uint64_t> seen;
 	constexpr uint64_t    GuestLimit = uint64_t {1} << 40u;
@@ -39,7 +40,8 @@ constexpr uint32_t PagesPerBase = 3;
 		const uint64_t base = uint64_t {flat[low]} | (uint64_t {flat[high]} << 32u);
 		if (base == 0 || base >= GuestLimit) continue;
 		bool repeated = false;
-		for (const auto s: seen) repeated |= s == base;
+		for (const auto s: seen)
+			repeated |= s == base;
 		if (repeated) continue;
 		seen.push_back(base);
 		for (uint32_t k = 0; k < pages; k++) {

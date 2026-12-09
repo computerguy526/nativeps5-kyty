@@ -323,7 +323,8 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
 			if (state.sites.calls[i] == 0) {
 				continue;
 			}
-			std::snprintf(text, sizeof(text), " %s %.2f/f %.3f ms/f", SiteName(static_cast<Site>(i)),
+			std::snprintf(text, sizeof(text), " %s %.2f/f %.3f ms/f",
+			              SiteName(static_cast<Site>(i)),
 			              static_cast<double>(state.sites.calls[i]) / frames,
 			              static_cast<double>(state.sites.ticks[i]) * ms_tick);
 			sites += text;

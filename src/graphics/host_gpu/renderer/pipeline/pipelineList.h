@@ -44,11 +44,13 @@ inline constexpr uint32_t PipelineJournalPayloadMagic = 0x314a4c50u; // "PLJ1"
                                            uint32_t push_data_cursor, std::span<const uint32_t> static_state,
                                            std::span<const uint8_t> specialization);
 [[nodiscard]] uint64_t PermutationIdentity(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry);
-// The code size a published module's identity names: its journal source's. A program the translator received rewritten
-// (KYTY_KILL_EXITS_SHADERS) is journaled with its original code (what its hash names), so its identity must name the original
-// size too, or no pipeline list made from the journal finds its module (ryjournal 12-09: 17 rewritten PS, 44 pipelines left
-// out of a list export). original_code_words 0 = not rewritten.
-[[nodiscard]] inline uint32_t JournalIdentityCodeSize(uint32_t key_code_size, size_t original_code_words) {
+// The code size a published module's identity names: its journal source's. A program the translator
+// received rewritten (KYTY_KILL_EXITS_SHADERS) is journaled with its original code (what its hash
+// names), so its identity must name the original size too, or no pipeline list made from the
+// journal finds its module (ryjournal 12-09: 17 rewritten PS, 44 pipelines left out of a list
+// export). original_code_words 0 = not rewritten.
+[[nodiscard]] inline uint32_t JournalIdentityCodeSize(uint32_t key_code_size,
+                                                      size_t   original_code_words) {
 	return original_code_words != 0 ? static_cast<uint32_t>(original_code_words) : key_code_size;
 }
 // A program source's guest hash from its code: XXH3-64 of the code, or for a merged stage the XXH3-64

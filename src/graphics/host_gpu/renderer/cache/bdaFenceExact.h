@@ -83,8 +83,9 @@ void ForEachInside(const Ranges& exact, uint64_t begin, uint64_t end, Emit&& emi
 	if (end <= begin) {
 		return;
 	}
-	auto it = std::upper_bound(exact.begin(), exact.end(), begin,
-	                           [](uint64_t a, const std::pair<uint64_t, uint64_t>& r) { return a < r.first; });
+	auto it = std::upper_bound(
+	    exact.begin(), exact.end(), begin,
+	    [](uint64_t a, const std::pair<uint64_t, uint64_t>& r) { return a < r.first; });
 	if (it != exact.begin()) {
 		--it;
 	}

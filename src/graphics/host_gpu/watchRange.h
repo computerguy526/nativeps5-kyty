@@ -18,7 +18,7 @@ void Note(const char* what, uint64_t address, uint64_t size);
 // like KYTY_WATCH_RANGE's (slot < DynamicSlots; size 0 clears the slot). The first call makes
 // Enabled() true for the rest of the run.
 inline constexpr uint32_t DynamicSlots = 16;
-void SetDynamic(uint32_t slot, uint64_t address, uint64_t size);
+void                      SetDynamic(uint32_t slot, uint64_t address, uint64_t size);
 // The GPU operation being recorded (GPU thread): kind ("CS", "draw") and the shader hash.
 void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept;
 // The last SetCurrentOp (tracked with KYTY_WATCH_RANGE or KYTY_CP_FAULT_WRITERS=1).
@@ -29,8 +29,8 @@ void SetCurrentOp(const char* kind, uint64_t shader_hash) noexcept;
 // directly ("-" outside a tagged scope) and a detail value (a program hash, 0 if none), per thread.
 // A CpReadSiteScope names a scope; nested scopes restore the outer name and detail. Two
 // thread-local stores per scope, no other effect.
-inline thread_local const char* t_cp_read_site   = "-";
-inline thread_local uint64_t    t_cp_read_detail = 0;
+inline thread_local const char*  t_cp_read_site   = "-";
+inline thread_local uint64_t     t_cp_read_detail = 0;
 [[nodiscard]] inline const char* CurrentCpReadSite() noexcept {
 	return t_cp_read_site;
 }

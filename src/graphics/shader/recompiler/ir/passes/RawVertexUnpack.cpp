@@ -232,7 +232,7 @@ RawVertexUnpackStats UnpackRawVertexParameters(Program&                    progr
 			const auto          uses        = inst.Uses(); // copy: the lists change below
 			// KYTY_PS_FIELD_BITS: the float of a bit field that is not a 16-bit word becomes a read
 			// of that field too. Other uses of the field (as an integer) keep the rounded dword.
-			const bool field_bits   = GetCodegenOptions().ps_field_bits;
+			const bool field_bits    = GetCodegenOptions().ps_field_bits;
 			const auto bits_to_field = [&](Inst& bit_value, uint32_t code) {
 				const auto value_uses = bit_value.Uses(); // copy
 				for (const auto& value_use: value_uses) {

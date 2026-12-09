@@ -1,78 +1,94 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MOVIELEAN_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MOVIELEAN_H_
 
-// KYTY_MOVIE_LEAN (default off; nps5 rymovie P4, "movie lean mode"): while a full-screen movie plays, the
-// command processor does not record the hidden 3D frame graph the title keeps rendering behind it.
+// KYTY_MOVIE_LEAN (default off; nps5 rymovie P4, "movie lean mode"): while a full-screen movie
+// plays, the command processor does not record the hidden 3D frame graph the title keeps rendering
+// behind it.
 //
-// Signal. The recomp runtime exports `uint64_t nps5_host_movie_state(void)` (nps5_vp9host.c, NPS5_MOVIE_STATE=1),
-// resolved once with dlsym(RTLD_DEFAULT); a missing symbol keeps the feature off. The word (MovieWord):
-//   bit 0       a decoder delivered >= 3 frames through get_frame within the last 250 ms (probes, one frame then
+// Signal. The recomp runtime exports `uint64_t nps5_host_movie_state(void)` (nps5_vp9host.c,
+// NPS5_MOVIE_STATE=1), resolved once with dlsym(RTLD_DEFAULT); a missing symbol keeps the feature
+// off. The word (MovieWord):
+//   bit 0       a decoder delivered >= 3 frames through get_frame within the last 250 ms (probes,
+//   one frame then
 //               destroy, never qualify; destroy clears it at once)
 //   bits 8..23  that stream's frame width, bits 24..39 its height
 //   bits 40..63 its delivered-frame serial (wraps)
-// The graphics front polls it once per FLIP packet (Gate::OnFlip). A flip qualifies when the word is active, the
-// stream size is listed (KYTY_MOVIE_LEAN_STREAMS, default 3840x2160: the stage-1 rule "a listed stream size is
-// full-screen") and the serial advanced within KYTY_MOVIE_LEAN_STALE_MS (default 100 ms; the runtime's own window is
-// 250 ms, the movie's end is noticed sooner this way). Lean starts after KYTY_MOVIE_LEAN_ENTER_FLIPS (default 3)
-// consecutive qualifying flips and stops at the first flip that does not qualify; the frames after that run the
+// The graphics front polls it once per FLIP packet (Gate::OnFlip). A flip qualifies when the word
+// is active, the stream size is listed (KYTY_MOVIE_LEAN_STREAMS, default 3840x2160: the stage-1
+// rule "a listed stream size is full-screen") and the serial advanced within
+// KYTY_MOVIE_LEAN_STALE_MS (default 100 ms; the runtime's own window is 250 ms, the movie's end is
+// noticed sooner this way). Lean starts after KYTY_MOVIE_LEAN_ENTER_FLIPS (default 3) consecutive
+// qualifying flips and stops at the first flip that does not qualify; the frames after that run the
 // whole graph again (the title's own temporal history warms up as after a load).
 //
-// What is skipped. Decided at the front, where the PM4 draw/dispatch packet becomes an op: a skipped draw or dispatch
-// never becomes an op, so no draw-prep slot is published, no program is prepared, no target is looked up and no
-// rendering instance is begun for it (cut before BeginRendering: a per-draw skip after BeginRendering left empty
-// passes that cost more than the draws, ryintro R2b). The title emits no debug markers, so a pass is recognised by
-// its colour targets, as KYTY_CP_PASS_STATS names them ("1920x1080 c1 color0=37"):
-//   draws (DecideDraw)       a VS or PS hash on KYTY_MOVIE_LEAN_KEEP keeps the draw; else a VS or PS hash on
-//                            KYTY_MOVIE_LEAN_DROP drops it; else a bound colour target matching KYTY_MOVIE_LEAN_KEEP_RT
-//                            (WxH[:vkformat],...) keeps it; every other draw is dropped (depth-only passes included).
-//   dispatches (DecideDispatch) a CS hash on KEEP runs; on DROP is dropped; a CS whose hash is not known yet (never
-//                            prepared) runs; otherwise KYTY_MOVIE_LEAN=1 runs it and KYTY_MOVIE_LEAN=2 (whitelist)
-//                            drops it.
-// Everything else is untouched: end-of-pipe / RELEASE_MEM / EVENT_WRITE labels and interrupts, WRITE_DATA, DMA_DATA,
-// waits, predication, flips, register state, memory maps. The guest's fences keep completing; only GPU work goes.
-// Not handled (title-gated for that reason): a kept shader that waits on memory a dropped shader would write (counted:
-// "waits suspended"), and the CPU reading GPU results of dropped work (stale values).
+// What is skipped. Decided at the front, where the PM4 draw/dispatch packet becomes an op: a
+// skipped draw or dispatch never becomes an op, so no draw-prep slot is published, no program is
+// prepared, no target is looked up and no rendering instance is begun for it (cut before
+// BeginRendering: a per-draw skip after BeginRendering left empty passes that cost more than the
+// draws, ryintro R2b). The title emits no debug markers, so a pass is recognised by its colour
+// targets, as KYTY_CP_PASS_STATS names them ("1920x1080 c1 color0=37"):
+//   draws (DecideDraw)       a VS or PS hash on KYTY_MOVIE_LEAN_KEEP keeps the draw; else a VS or
+//   PS hash on
+//                            KYTY_MOVIE_LEAN_DROP drops it; else a bound colour target matching
+//                            KYTY_MOVIE_LEAN_KEEP_RT (WxH[:vkformat],...) keeps it; every other
+//                            draw is dropped (depth-only passes included).
+//   dispatches (DecideDispatch) a CS hash on KEEP runs; on DROP is dropped; a CS whose hash is not
+//   known yet (never
+//                            prepared) runs; otherwise KYTY_MOVIE_LEAN=1 runs it and
+//                            KYTY_MOVIE_LEAN=2 (whitelist) drops it.
+// Everything else is untouched: end-of-pipe / RELEASE_MEM / EVENT_WRITE labels and interrupts,
+// WRITE_DATA, DMA_DATA, waits, predication, flips, register state, memory maps. The guest's fences
+// keep completing; only GPU work goes. Not handled (title-gated for that reason): a kept shader
+// that waits on memory a dropped shader would write (counted: "waits suspended"), and the CPU
+// reading GPU results of dropped work (stale values).
 //
-// Lean exit settle (cache/supersededImages.h). The dropped passes are the ones that rewrite, disown or free the images
-// the title renders into; while they do not run, the title's CPU reuses some of that memory (per-draw constants), and
-// the stale GPU-modified images over it, though superseded by those CPU writes, keep the clean-for-a-backing-read
-// predicate refusing the bytes. Every draw reading them then failed its prepared-slot certificate ("certunclean") for
-// the rest of the run (~600 draws/frame on the serial path, +5 ms/frame in game after the movie). So from the first lean
-// exit on, at the exit flip and then every KYTY_MOVIE_LEAN_SETTLE_MS (default 1000; 0 = off) of flips while not lean, the
-// resolver releases the GPU ownership of every superseded image (TextureCache::ReleaseSupersededGpuOwnership; at a flip,
-// on the GPU thread). KYTY_MOVIE_LEAN_SETTLE_READS=1 (default 0, EXPERIMENTAL): the same sweep also publishes the reads
-// that failed a certificate since the last sweep on buffer GPU-dirty bytes or a pending publication (KYTY_MOVIE_LEAN=2
-// leaves such ranges: per-draw constants GPU-dirty for minutes with no GPU writer) through
-// RenderContext::SynchronizeGpuBackingForRead, the command processor's own read path; at most 64 ranges (4 KiB pages)
-// a sweep. Off by default: both title runs with it (mode 2) ended at the cinematic's start in an image upload from
-// unmapped guest memory (an EXIT and a SIGBUS in BufferCache::ObtainBufferForImage), a failure seen in 1 of 60 runs
-// without it. Counted in the 10 s line ("settle").
+// Lean exit settle (cache/supersededImages.h). The dropped passes are the ones that rewrite, disown
+// or free the images the title renders into; while they do not run, the title's CPU reuses some of
+// that memory (per-draw constants), and the stale GPU-modified images over it, though superseded by
+// those CPU writes, keep the clean-for-a-backing-read predicate refusing the bytes. Every draw
+// reading them then failed its prepared-slot certificate ("certunclean") for the rest of the run
+// (~600 draws/frame on the serial path, +5 ms/frame in game after the movie). So from the first
+// lean exit on, at the exit flip and then every KYTY_MOVIE_LEAN_SETTLE_MS (default 1000; 0 = off)
+// of flips while not lean, the resolver releases the GPU ownership of every superseded image
+// (TextureCache::ReleaseSupersededGpuOwnership; at a flip, on the GPU thread).
+// KYTY_MOVIE_LEAN_SETTLE_READS=1 (default 0, EXPERIMENTAL): the same sweep also publishes the reads
+// that failed a certificate since the last sweep on buffer GPU-dirty bytes or a pending publication
+// (KYTY_MOVIE_LEAN=2 leaves such ranges: per-draw constants GPU-dirty for minutes with no GPU
+// writer) through RenderContext::SynchronizeGpuBackingForRead, the command processor's own read
+// path; at most 64 ranges (4 KiB pages) a sweep. Off by default: both title runs with it (mode 2)
+// ended at the cinematic's start in an image upload from unmapped guest memory (an EXIT and a
+// SIGBUS in BufferCache::ObtainBufferForImage), a failure seen in 1 of 60 runs without it. Counted
+// in the 10 s line ("settle").
 //
-// Buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS=0|1|2, default 0 = off; 2 is the fix for
-// KYTY_MOVIE_LEAN=2, opt-in until an in-game A/B shows it neutral: the one complete title run with it, n=1, had the
-// residue gone but in-game frames slower for reasons not attributed).
-// KYTY_MOVIE_LEAN=2 also leaves buffer bytes GPU-dirty: a compute shader binds a whole per-draw-constant buffer
-// writable (every byte marked, written or not), and the window around constants the CPU wrote once is published only
-// when a later CPU fault or command-processor read drains it; the dispatches whose reads did that while the movie
-// played are dropped, so after the movie those constants stay GPU-dirty to the end of the run and every draw reading
-// them fails its certificate. From the first lean flip on, the draw-prep commit notes the 4 KiB pages of refused reads
-// (UncleanReads, at most 64 per interval); each sweep then drops the GPU-dirty marks of a refused page the CPU owns
-// (1 and 2), and (2) queues a GPU-owned refused page that the previous sweep kept and no GPU write touched since, whose
-// writer has completed and over which no publication, readback, address writer or GPU-modified image is pending, for
-// an eager readback at the next submission (BufferCache::SettleRefusedPages / IssueEagerReadbacks): the copy the
-// dropped reader's drain made, without its GPU wait. Counted in the 10 s line ("buffers:").
-// nps5 rylean3: a drain publishes the whole 512 KiB window around the byte it reads, not only the refused page;
-// KYTY_SETTLE_WINDOW_KB=512 (cache/settleBufferBytes.h SweepWindows, default off) makes the settle take a stuck refused
-// page's window in too (KYTY_CERT_SETTLE's sweep or this one, whichever runs).
+// Buffer settle (cache/settleBufferBytes.h; KYTY_MOVIE_LEAN_SETTLE_BUFFERS=0|1|2, default 0 = off;
+// 2 is the fix for KYTY_MOVIE_LEAN=2, opt-in until an in-game A/B shows it neutral: the one
+// complete title run with it, n=1, had the residue gone but in-game frames slower for reasons not
+// attributed). KYTY_MOVIE_LEAN=2 also leaves buffer bytes GPU-dirty: a compute shader binds a whole
+// per-draw-constant buffer writable (every byte marked, written or not), and the window around
+// constants the CPU wrote once is published only when a later CPU fault or command-processor read
+// drains it; the dispatches whose reads did that while the movie played are dropped, so after the
+// movie those constants stay GPU-dirty to the end of the run and every draw reading them fails its
+// certificate. From the first lean flip on, the draw-prep commit notes the 4 KiB pages of refused
+// reads (UncleanReads, at most 64 per interval); each sweep then drops the GPU-dirty marks of a
+// refused page the CPU owns (1 and 2), and (2) queues a GPU-owned refused page that the previous
+// sweep kept and no GPU write touched since, whose writer has completed and over which no
+// publication, readback, address writer or GPU-modified image is pending, for an eager readback at
+// the next submission (BufferCache::SettleRefusedPages / IssueEagerReadbacks): the copy the dropped
+// reader's drain made, without its GPU wait. Counted in the 10 s line ("buffers:"). nps5 rylean3: a
+// drain publishes the whole 512 KiB window around the byte it reads, not only the refused page;
+// KYTY_SETTLE_WINDOW_KB=512 (cache/settleBufferBytes.h SweepWindows, default off) makes the settle
+// take a stuck refused page's window in too (KYTY_CERT_SETTLE's sweep or this one, whichever runs).
 //
-// Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any size),
-// KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma separated),
-// KYTY_MOVIE_LEAN_ENTER_FLIPS, KYTY_MOVIE_LEAN_STALE_MS, KYTY_MOVIE_LEAN_TRACE=N (N lean frames, each the 10th of a
-// lean period, printed pass by pass: "MovieLeanTrace" lines; for building keep lists). With neither KEEP_RT nor KEEP
-// set the mode does not arm (it would drop the movie too). Every 10 s with the mode on: "MovieLean 10s:" (stdout).
+// Switches (all read once): KYTY_MOVIE_LEAN=0|1|2, KYTY_MOVIE_LEAN_STREAMS=WxH[,..] (empty = any
+// size), KYTY_MOVIE_LEAN_KEEP_RT, KYTY_MOVIE_LEAN_KEEP, KYTY_MOVIE_LEAN_DROP (hex hashes, comma
+// separated), KYTY_MOVIE_LEAN_ENTER_FLIPS, KYTY_MOVIE_LEAN_STALE_MS, KYTY_MOVIE_LEAN_TRACE=N (N
+// lean frames, each the 10th of a lean period, printed pass by pass: "MovieLeanTrace" lines; for
+// building keep lists). With neither KEEP_RT nor KEEP set the mode does not arm (it would drop the
+// movie too). Every 10 s with the mode on: "MovieLean 10s:" (stdout).
 //
-// This header is the switch-independent logic (tests/MovieLeanTests.cpp, synthetic command streams); movieLean.cpp
-// holds the process state, the runtime symbol, the shader hash table and the log.
+// This header is the switch-independent logic (tests/MovieLeanTests.cpp, synthetic command
+// streams); movieLean.cpp holds the process state, the runtime symbol, the shader hash table and
+// the log.
 
 #include <algorithm>
 #include <array>
@@ -133,7 +149,8 @@ class HashSet {
 public:
 	static constexpr size_t MaxEntries = 4096;
 
-	// "a,b,c" in hex (optional 0x, spaces ignored). Returns false (and keeps nothing) on a malformed list.
+	// "a,b,c" in hex (optional 0x, spaces ignored). Returns false (and keeps nothing) on a
+	// malformed list.
 	bool Parse(const char* text) {
 		m_hashes.clear();
 		if (text == nullptr) {
@@ -154,11 +171,14 @@ public:
 			int      digits = 0;
 			while (std::isxdigit(static_cast<unsigned char>(*p)) != 0) {
 				const auto c = static_cast<unsigned char>(*p);
-				value        = (value << 4u) | static_cast<uint64_t>(std::isdigit(c) != 0 ? c - '0' : (std::tolower(c) - 'a' + 10));
+				value = (value << 4u) |
+				        static_cast<uint64_t>(std::isdigit(c) != 0 ? c - '0'
+				                                                   : (std::tolower(c) - 'a' + 10));
 				digits++;
 				p++;
 			}
-			if (digits == 0 || digits > 16 || (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') ||
+			if (digits == 0 || digits > 16 ||
+			    (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') ||
 			    m_hashes.size() >= MaxEntries) {
 				m_hashes.clear();
 				return false;
@@ -197,7 +217,8 @@ inline bool ParseU32(const char*& p, uint32_t& out) {
 }
 } // namespace Detail
 
-// "WxH[:fmt],WxH[:fmt]" -> rules; `allow_format` false for stream sizes. False (and nothing kept) when malformed.
+// "WxH[:fmt],WxH[:fmt]" -> rules; `allow_format` false for stream sizes. False (and nothing kept)
+// when malformed.
 inline bool ParseRtList(const char* text, std::vector<RtRule>& out, bool allow_format = true) {
 	out.clear();
 	if (text == nullptr) {
@@ -259,10 +280,11 @@ struct Config {
 	uint32_t            stale_ms    = 100;
 	uint32_t            trace       = 0;
 	uint32_t            settle_ms   = 1000; // 0: no lean exit settle
-	uint32_t            settle_reads = 0;   // 1: the sweep also publishes refused buffer reads (experimental)
-	// The buffer settle (cache/settleBufferBytes.h): 0 off (default until an A/B shows it neutral in game), 1 drop
-	// the GPU-dirty marks of CPU-owned pages, 2 also publish stuck GPU-owned pages through an eager readback.
-	uint32_t            settle_buffers = 0;
+	uint32_t settle_reads = 0; // 1: the sweep also publishes refused buffer reads (experimental)
+	// The buffer settle (cache/settleBufferBytes.h): 0 off (default until an A/B shows it neutral
+	// in game), 1 drop the GPU-dirty marks of CPU-owned pages, 2 also publish stuck GPU-owned pages
+	// through an eager readback.
+	uint32_t settle_buffers = 0;
 	// Why the mode stays off although asked for (nullptr: fine).
 	const char* refused = nullptr;
 
@@ -287,7 +309,8 @@ inline Config ParseConfig(EnvFn env) {
 		cfg.refused = "KYTY_MOVIE_LEAN must be 0, 1 or 2";
 		return cfg;
 	}
-	if (const char* v = env("KYTY_MOVIE_LEAN_STREAMS"); v != nullptr && !ParseSizeList(v, cfg.streams)) {
+	if (const char* v = env("KYTY_MOVIE_LEAN_STREAMS");
+	    v != nullptr && !ParseSizeList(v, cfg.streams)) {
 		cfg.refused = "KYTY_MOVIE_LEAN_STREAMS is not a WxH list";
 	}
 	if (const char* v = env("KYTY_MOVIE_LEAN_KEEP_RT"); !ParseRtList(v, cfg.keep_rt)) {
@@ -348,8 +371,8 @@ public:
 			m_serial      = m.serial;
 			m_last_change = now_ns;
 		}
-		const bool fresh = m.active && m_seen &&
-		                   now_ns - m_last_change <= uint64_t {cfg.stale_ms} * 1'000'000u;
+		const bool fresh =
+		    m.active && m_seen && now_ns - m_last_change <= uint64_t {cfg.stale_ms} * 1'000'000u;
 		bool size_ok = cfg.streams.empty();
 		for (const auto& s: cfg.streams) {
 			size_ok = size_ok || (s.w == m.width && s.h == m.height);
@@ -384,7 +407,8 @@ private:
 };
 
 // ---- lean exit settle (front, once per flip) ----
-// True when a settle sweep is due at this flip: the flip that ends a lean period, then every settle_ms while not lean.
+// True when a settle sweep is due at this flip: the flip that ends a lean period, then every
+// settle_ms while not lean.
 class Settle {
 public:
 	bool OnFlip(const Config& cfg, const GateStep& step, uint64_t now_ns) {
@@ -409,8 +433,8 @@ private:
 	uint64_t m_last  = 0;
 };
 
-// The reads a sweep publishes: distinct 4 KiB pages of certificate reads refused for buffer GPU-dirty bytes or a pending
-// publication since the last sweep (GPU thread only).
+// The reads a sweep publishes: distinct 4 KiB pages of certificate reads refused for buffer
+// GPU-dirty bytes or a pending publication since the last sweep (GPU thread only).
 class UncleanReads {
 public:
 	static constexpr size_t Capacity = 64;
@@ -507,13 +531,14 @@ struct Decision {
 	if (cs == 0) {
 		return {true, Why::CsUnknown};
 	}
-	return cfg.mode == Mode::Whitelist ? Decision {false, Why::CsNotKept} : Decision {true, Why::CsDefault};
+	return cfg.mode == Mode::Whitelist ? Decision {false, Why::CsNotKept}
+	                                   : Decision {true, Why::CsDefault};
 }
 
-// The bound colour targets of the front's register state as the pass signature sees them: every slot with a base
-// address, a valid format (`probe.Bound(rt)`) and a non-zero CB_TARGET_MASK nibble; extent ATTRIB2 + 1;
-// `probe.Format(rt)` the host format number (0 when it has none, never an exit). `Ctx` is HW::Context (a test passes a
-// stand-in of the same shape).
+// The bound colour targets of the front's register state as the pass signature sees them: every
+// slot with a base address, a valid format (`probe.Bound(rt)`) and a non-zero CB_TARGET_MASK
+// nibble; extent ATTRIB2 + 1; `probe.Format(rt)` the host format number (0 when it has none, never
+// an exit). `Ctx` is HW::Context (a test passes a stand-in of the same shape).
 template <typename Ctx, typename Probe>
 uint32_t CollectTargets(const Ctx& ctx, const Probe& probe, DrawFacts& facts) {
 	facts.color_count = 0;
@@ -574,15 +599,15 @@ struct Counters {
 	uint64_t passes_skipped     = 0;
 	uint64_t cs_unknown         = 0;
 	// resolver: ops executed while lean (the fences, labels and waits that still run)
-	uint64_t eop             = 0;
-	uint64_t release_mem     = 0;
-	uint64_t event_write     = 0;
-	uint64_t write_data      = 0;
-	uint64_t dma             = 0;
-	uint64_t waits           = 0;
-	uint64_t waits_suspended = 0;
-	uint64_t flips_executed  = 0;
-	uint64_t draws_executed  = 0;
+	uint64_t eop                 = 0;
+	uint64_t release_mem         = 0;
+	uint64_t event_write         = 0;
+	uint64_t write_data          = 0;
+	uint64_t dma                 = 0;
+	uint64_t waits               = 0;
+	uint64_t waits_suspended     = 0;
+	uint64_t flips_executed      = 0;
+	uint64_t draws_executed      = 0;
 	uint64_t dispatches_executed = 0;
 	// lean exit settle (resolver)
 	uint64_t settle_sweeps = 0;
@@ -594,7 +619,8 @@ struct Counters {
 	uint64_t settle_buffer_drops  = 0; // pages whose GPU-dirty marks went (CPU-owned)
 	uint64_t settle_buffer_bytes  = 0; // those marks' bytes
 	uint64_t settle_buffer_queued = 0; // stuck GPU-owned pages queued for an eager readback
-	uint64_t settle_buffer_copies = 0; // of them issued (copied, published when the recording completes)
+	uint64_t settle_buffer_copies =
+	    0; // of them issued (copied, published when the recording completes)
 };
 
 [[nodiscard]] inline const char* PhaseName(Phase p) noexcept {
@@ -612,22 +638,26 @@ inline int FormatLine(char* out, size_t cap, const char* label, const MovieWord&
 	const double lf = c.lean_flips != 0 ? static_cast<double>(c.lean_flips) : 1.0;
 	return std::snprintf(
 	    out, cap,
-	    "MovieLean %s: movie %s %ux%u (%s), flips %" PRIu64 " lean %" PRIu64 " enter %" PRIu64 " exit %" PRIu64
-	    " | draws kept %" PRIu64 " dropped %" PRIu64 " (%.1f / %.1f per lean flip) | dispatches kept %" PRIu64
-	    " dropped %" PRIu64 " (%.1f / %.1f) unknown %" PRIu64 " | passes kept %" PRIu64 " skipped %" PRIu64
-	    " | while lean: labels eop %" PRIu64 " release_mem %" PRIu64 " event_write %" PRIu64 " write_data %" PRIu64
-	    " dma %" PRIu64 ", waits %" PRIu64 " (suspended %" PRIu64 "), flips %" PRIu64 ", draws run %" PRIu64
-	    " dispatches run %" PRIu64 " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64
-	    " KiB), published %" PRIu64 " reads | buffers: refused pages %" PRIu64 ", dropped %" PRIu64 " (%" PRIu64
-	    " KiB), queued %" PRIu64 ", copied %" PRIu64,
-	    label, movie.active ? "on" : "off", movie.width, movie.height, PhaseName(phase), c.flips, c.lean_flips,
-	    c.enters, c.exits, c.draws_kept, c.draws_dropped, static_cast<double>(c.draws_kept) / lf,
-	    static_cast<double>(c.draws_dropped) / lf, c.dispatches_kept, c.dispatches_dropped,
-	    static_cast<double>(c.dispatches_kept) / lf, static_cast<double>(c.dispatches_dropped) / lf, c.cs_unknown,
-	    c.passes_kept, c.passes_skipped, c.eop, c.release_mem, c.event_write, c.write_data, c.dma, c.waits,
-	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed, c.settle_sweeps,
-	    c.settle_images, c.settle_bytes >> 10u, c.settle_reads, c.settle_buffer_pages, c.settle_buffer_drops,
-	    c.settle_buffer_bytes >> 10u, c.settle_buffer_queued, c.settle_buffer_copies);
+	    "MovieLean %s: movie %s %ux%u (%s), flips %" PRIu64 " lean %" PRIu64 " enter %" PRIu64
+	    " exit %" PRIu64 " | draws kept %" PRIu64 " dropped %" PRIu64
+	    " (%.1f / %.1f per lean flip) | dispatches kept %" PRIu64 " dropped %" PRIu64
+	    " (%.1f / %.1f) unknown %" PRIu64 " | passes kept %" PRIu64 " skipped %" PRIu64
+	    " | while lean: labels eop %" PRIu64 " release_mem %" PRIu64 " event_write %" PRIu64
+	    " write_data %" PRIu64 " dma %" PRIu64 ", waits %" PRIu64 " (suspended %" PRIu64
+	    "), flips %" PRIu64 ", draws run %" PRIu64 " dispatches run %" PRIu64
+	    " | settle sweeps %" PRIu64 " released %" PRIu64 " images (%" PRIu64
+	    " KiB), published %" PRIu64 " reads | buffers: refused pages %" PRIu64 ", dropped %" PRIu64
+	    " (%" PRIu64 " KiB), queued %" PRIu64 ", copied %" PRIu64,
+	    label, movie.active ? "on" : "off", movie.width, movie.height, PhaseName(phase), c.flips,
+	    c.lean_flips, c.enters, c.exits, c.draws_kept, c.draws_dropped,
+	    static_cast<double>(c.draws_kept) / lf, static_cast<double>(c.draws_dropped) / lf,
+	    c.dispatches_kept, c.dispatches_dropped, static_cast<double>(c.dispatches_kept) / lf,
+	    static_cast<double>(c.dispatches_dropped) / lf, c.cs_unknown, c.passes_kept,
+	    c.passes_skipped, c.eop, c.release_mem, c.event_write, c.write_data, c.dma, c.waits,
+	    c.waits_suspended, c.flips_executed, c.draws_executed, c.dispatches_executed,
+	    c.settle_sweeps, c.settle_images, c.settle_bytes >> 10u, c.settle_reads,
+	    c.settle_buffer_pages, c.settle_buffer_drops, c.settle_buffer_bytes >> 10u,
+	    c.settle_buffer_queued, c.settle_buffer_copies);
 }
 
 // ---- process glue (movieLean.cpp) ----
@@ -656,26 +686,32 @@ void OnFrontFlip();
 void NoteShader(uint64_t address, uint64_t hash) noexcept;
 // The hash of the last program prepared from `address`, 0 when none is known.
 [[nodiscard]] uint64_t HashAt(uint64_t address) noexcept;
-// Front decisions while Active(): true = drop. `real_front` false (the prefetch or reference front, which parse the
-// same packets again): the same decision, not counted or traced.
-[[nodiscard]] bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queue, bool real_front);
-[[nodiscard]] bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z, bool indirect,
-                                bool async_queue, bool real_front);
+// Front decisions while Active(): true = drop. `real_front` false (the prefetch or reference front,
+// which parse the same packets again): the same decision, not counted or traced.
+[[nodiscard]] bool DropDraw(const HW::Context& ctx, const HW::Shader& shaders, bool async_queue,
+                            bool real_front);
+[[nodiscard]] bool DropDispatch(const HW::Shader& shaders, uint32_t x, uint32_t y, uint32_t z,
+                                bool indirect, bool async_queue, bool real_front);
 // The resolver executed an op of this class while Active().
 void NoteResolverOp(ResolverOp op) noexcept;
-// Lean exit settle (resolver, GPU thread, at a flip): true once per sweep the front asked for since the last call.
+// Lean exit settle (resolver, GPU thread, at a flip): true once per sweep the front asked for since
+// the last call.
 [[nodiscard]] bool SettleDue() noexcept;
-// The sweep's result (TextureCache::ReleaseSupersededGpuOwnership, reads published), for the 10 s line.
+// The sweep's result (TextureCache::ReleaseSupersededGpuOwnership, reads published), for the 10 s
+// line.
 void NoteSettle(uint64_t images, uint64_t bytes, uint64_t reads) noexcept;
-// The buffer settle's part of a sweep (BufferCache::SettleRefusedPages); `copies_total`: eager readbacks it issued so far.
+// The buffer settle's part of a sweep (BufferCache::SettleRefusedPages); `copies_total`: eager
+// readbacks it issued so far.
 void NoteSettleBuffers(uint64_t pages, uint64_t drops, uint64_t drop_bytes, uint64_t queued,
                        uint64_t copies_total) noexcept;
 // KYTY_MOVIE_LEAN_SETTLE_BUFFERS (0 when the mode is off).
 [[nodiscard]] uint32_t SettleBuffersMode() noexcept;
-// Refused reads are noted (one relaxed load): KYTY_MOVIE_LEAN_SETTLE_READS=1 after the first lean exit, or the buffer
-// settle on from the first lean entry (the pages refused while lean are the first sweep's).
+// Refused reads are noted (one relaxed load): KYTY_MOVIE_LEAN_SETTLE_READS=1 after the first lean
+// exit, or the buffer settle on from the first lean entry (the pages refused while lean are the
+// first sweep's).
 [[nodiscard]] bool SettleArmed() noexcept;
-// A certificate read refused for buffer GPU-dirty bytes / a pending publication (commit, GPU thread).
+// A certificate read refused for buffer GPU-dirty bytes / a pending publication (commit, GPU
+// thread).
 void NoteUncleanRead(uint64_t begin, uint64_t size) noexcept;
 // The sweep (GPU thread): every noted read, then the set is empty.
 void TakeUncleanReads(void (*fn)(uint64_t begin, uint64_t size, void* user), void* user) noexcept;

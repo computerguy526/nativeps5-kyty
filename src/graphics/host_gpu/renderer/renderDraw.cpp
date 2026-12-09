@@ -45,7 +45,6 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/inputProfileDraw.h"
 #include "graphics/host_gpu/renderer/killExitVerify.h"
-#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/lodStatsEarlyDraw.h"
 #include "graphics/host_gpu/renderer/meshIndirect.h"
 #include "graphics/host_gpu/renderer/meshIndirectStats.h"
@@ -53,6 +52,7 @@
 #include "graphics/host_gpu/renderer/nanProbe.h"
 #include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pixelRateVariant.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -2875,7 +2875,8 @@ struct Key {
 struct KeyHash {
 	size_t operator()(const Key& k) const {
 		uint64_t h = k.vs * 0x9e3779b97f4a7c15ull ^ k.ps;
-		h ^= (static_cast<uint64_t>(k.prim) << 48u) ^ (static_cast<uint64_t>(k.element_size) << 40u) ^
+		h ^= (static_cast<uint64_t>(k.prim) << 48u) ^
+		     (static_cast<uint64_t>(k.element_size) << 40u) ^
 		     (static_cast<uint64_t>(k.indirect) << 36u) ^ k.reset;
 		return static_cast<size_t>(h * 0xc2b2ae3d27d4eb4full);
 	}
@@ -2885,11 +2886,11 @@ struct Row {
 	         sample = 0;
 };
 struct State {
-	std::mutex                                       mutex;
-	std::unordered_map<Key, Row, KeyHash>            rows;
-	uint64_t                                         fallback_restart = 0;
-	std::unordered_map<uint64_t, uint64_t>           fallback_by_reset; // (esz << 32 | reset) -> n
-	std::chrono::steady_clock::time_point            last {};
+	std::mutex                             mutex;
+	std::unordered_map<Key, Row, KeyHash>  rows;
+	uint64_t                               fallback_restart = 0;
+	std::unordered_map<uint64_t, uint64_t> fallback_by_reset; // (esz << 32 | reset) -> n
+	std::chrono::steady_clock::time_point  last {};
 };
 static State& Get() {
 	static State state;
@@ -2923,15 +2924,17 @@ static void MaybePrintLocked(State& st) {
 	            rows.size());
 	for (size_t i = 0; i < rows.size() && i < 12; i++) {
 		const auto& [k, r] = rows[i];
-		std::printf("  RestartScan: vs 0x%016" PRIx64 " ps 0x%016" PRIx64
-		            " prim %u esz %u reset 0x%x %s: %" PRIu64 " scans, %" PRIu64
-		            " B avg (max %" PRIu64 "), gpu-dirty %" PRIu64 " pending %" PRIu64
-		            ", %.3f ms (%.1f us each), native-max present %" PRIu64 ", sample 0x%" PRIx64 "\n",
-		            k.vs, k.ps, k.prim, k.element_size, k.reset, k.indirect != 0 ? "cpu-indirect" : "direct",
-		            r.scans, r.scans != 0 ? r.bytes / r.scans : 0, r.max_bytes, r.dirty, r.pending,
-		            static_cast<double>(r.ns) * 1e-6,
-		            r.scans != 0 ? static_cast<double>(r.ns) * 1e-3 / static_cast<double>(r.scans) : 0.0,
-		            r.native_max, r.sample);
+		std::printf(
+		    "  RestartScan: vs 0x%016" PRIx64 " ps 0x%016" PRIx64
+		    " prim %u esz %u reset 0x%x %s: %" PRIu64 " scans, %" PRIu64 " B avg (max %" PRIu64
+		    "), gpu-dirty %" PRIu64 " pending %" PRIu64
+		    ", %.3f ms (%.1f us each), native-max present %" PRIu64 ", sample 0x%" PRIx64 "\n",
+		    k.vs, k.ps, k.prim, k.element_size, k.reset,
+		    k.indirect != 0 ? "cpu-indirect" : "direct", r.scans,
+		    r.scans != 0 ? r.bytes / r.scans : 0, r.max_bytes, r.dirty, r.pending,
+		    static_cast<double>(r.ns) * 1e-6,
+		    r.scans != 0 ? static_cast<double>(r.ns) * 1e-3 / static_cast<double>(r.scans) : 0.0,
+		    r.native_max, r.sample);
 	}
 	for (const auto& [key, n]: st.fallback_by_reset) {
 		std::printf("  RestartScan: indirect native->cpu esz %u reset 0x%x: %" PRIu64 "\n",
@@ -2944,9 +2947,9 @@ static void MaybePrintLocked(State& st) {
 }
 static void Note(const Key& key, uint64_t address, uint64_t bytes, bool dirty, bool pending,
                  uint64_t ns, bool native_max) {
-	auto&           st = Get();
+	auto&            st = Get();
 	std::scoped_lock lock(st.mutex);
-	auto&           r = st.rows[key];
+	auto&            r = st.rows[key];
 	if (r.scans == 0) {
 		r.sample = address;
 	}
@@ -2960,7 +2963,7 @@ static void Note(const Key& key, uint64_t address, uint64_t bytes, bool dirty, b
 	MaybePrintLocked(st);
 }
 static void NoteFallback(uint32_t element_size, uint32_t reset) {
-	auto&           st = Get();
+	auto&            st = Get();
 	std::scoped_lock lock(st.mutex);
 	st.fallback_restart++;
 	st.fallback_by_reset[(static_cast<uint64_t>(element_size) << 32u) | reset]++;
@@ -2968,7 +2971,7 @@ static void NoteFallback(uint32_t element_size, uint32_t reset) {
 }
 } // namespace RestartScanStats
 
-static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
+static bool ResolvePrimitiveRestart(const CommandBuffer&         buffer,
                                     const DrawIndexBufferSource& source, bool allow_custom = false,
                                     bool* native_max_seen = nullptr) {
 	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
@@ -7065,9 +7068,10 @@ static void End(const CommandSink& sink, uint32_t query) {
 // shows. Ends the rendering instance after each such draw.
 // ryvel (LOCAL diagnostic, default off; vsbDeref.h): KYTY_DRAW_VERIFY_VSB_TRIGGER=<file>[:<frames>]
 // limits the verification to the frames a trigger file arms; KYTY_DRAW_VERIFY_VSB_DEREF=<pool vsb>:
-// <bytes>[:<records>[:all]] also captures, for the instance records of the first verified buffer, the
-// "cur" and "prev" windows of the pool buffer they name (GPU bytes after the draw and the guest's
-// bytes at recording), compares them and writes f<frame>_d<draw>_deref.bin to KYTY_DRAW_VERIFY_VSB_DIR.
+// <bytes>[:<records>[:all]] also captures, for the instance records of the first verified buffer,
+// the "cur" and "prev" windows of the pool buffer they name (GPU bytes after the draw and the
+// guest's bytes at recording), compares them and writes f<frame>_d<draw>_deref.bin to
+// KYTY_DRAW_VERIFY_VSB_DIR.
 struct VerifyVsbRequest {
 	uint64_t              hash = 0;
 	std::vector<uint32_t> buffers;
@@ -7094,18 +7098,19 @@ static const VerifyVsbRequest& VerifyVsb() {
 // buffer and offset plus the packed memory-offset byte), so a copy reads the bytes the draw read
 // (a fresh ObtainBuffer may upload newer guest bytes first).
 struct VsbBoundRef {
-	vk::Buffer buffer;
-	uint64_t   offset   = 0; // buffer offset of `address`
-	uint64_t   address  = 0; // guest address of the binding
-	uint64_t   range    = 0; // bytes from `offset` that the binding covers
+	vk::Buffer         buffer;
+	uint64_t           offset  = 0; // buffer offset of `address`
+	uint64_t           address = 0; // guest address of the binding
+	uint64_t           range   = 0; // bytes from `offset` that the binding covers
 	[[nodiscard]] bool Covers(uint64_t guest, uint64_t bytes) const {
 		return buffer && guest >= address && guest - address + bytes <= range;
 	}
 };
 static VsbBoundRef VsbBound(const PreparedBindings* prepared, uint32_t index) {
 	VsbBoundRef ref;
-	if (prepared == nullptr || prepared->runtime == nullptr || prepared->runtime->program == nullptr ||
-	    index >= prepared->buffers.size() || index >= prepared->buffer_sources.size()) {
+	if (prepared == nullptr || prepared->runtime == nullptr ||
+	    prepared->runtime->program == nullptr || index >= prepared->buffers.size() ||
+	    index >= prepared->buffer_sources.size()) {
 		return ref;
 	}
 	const auto& layout = prepared->runtime->program->bindings;
@@ -7126,30 +7131,33 @@ static VsbBoundRef VsbBound(const PreparedBindings* prepared, uint32_t index) {
 static void VsbRawCopy(CommandBuffer& command, vk::Buffer source, uint64_t source_offset,
                        const Buffer& destination, uint64_t destination_offset, uint64_t size) {
 	command.EndRendering();
-	const auto              native = command.HelperSink();
+	const auto        native = command.HelperSink();
 	vk::MemoryBarrier before;
 	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
-	                       vk::DependencyFlags {}, 1, &before, 0, nullptr, 0, nullptr);
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
 	native.copyBuffer(source, destination.Handle(), 1, &copy);
 	vk::MemoryBarrier after;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eMemoryRead;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eHost |
+	                           vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlags {}, 1, &after, 0, nullptr, 0, nullptr);
 }
 
 // ryvel: the deref windows of one draw (see above). Called with VerifyVsbDraw's mutex held.
-// With `bound` (the draw's own pool binding) the "GPU" view is the bytes the draw read (flag bit 3);
-// otherwise a fresh ObtainBuffer of the window.
+// With `bound` (the draw's own pool binding) the "GPU" view is the bytes the draw read (flag bit
+// 3); otherwise a fresh ObtainBuffer of the window.
 static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_t frame,
                            uint32_t draw_index, uint64_t vs_hash, uint64_t pool_base,
                            const VsbDeref::Request& deref, std::vector<VsbDeref::Window> selected,
                            const VsbBoundRef& bound) {
-	// a byte ring (64 MiB) shared by every captured draw: no slot is reused before its frame completed
+	// a byte ring (64 MiB) shared by every captured draw: no slot is reused before its frame
+	// completed
 	constexpr uint64_t             RingBytes = 64ull << 20;
 	static std::unique_ptr<Buffer> download;
 	static VsbDeref::Ring          ring {RingBytes, 0};
@@ -7162,7 +7170,7 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 	const auto count   = windows->size();
 	const auto slot_at = ring.Take(count * 2u * wb);
 	if (slot_at == UINT64_MAX) return;
-	auto       guest   = std::make_shared<std::vector<uint8_t>>(count * 2u * wb, 0);
+	auto guest = std::make_shared<std::vector<uint8_t>>(count * 2u * wb, 0);
 	// per window: bit 0 guest read (bit 2: through the backing alias), bit 1 GPU bytes copied
 	auto  flags = std::make_shared<std::vector<uint8_t>>(count * 2u, 0);
 	auto& cache = context.GetBufferCache();
@@ -7191,28 +7199,28 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 				std::memcpy(guest->data() + at, alias, wb);
 				f |= 5u;
 			}
-			const auto [source, offset] =
-			    (f & 8u) != 0 ? std::pair<Buffer*, uint64_t> {nullptr, 0}
-			                  : cache.ObtainBuffer(addr, wb, false);
+			const auto [source, offset] = (f & 8u) != 0 ? std::pair<Buffer*, uint64_t> {nullptr, 0}
+			                                            : cache.ObtainBuffer(addr, wb, false);
 			if (source != nullptr) {
 				download->CopyFrom(buffer, *source, offset, slot_at + at, wb,
 				                   vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eHostRead,
-				                   vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+				                   vk::AccessFlagBits::eMemoryRead |
+				                       vk::AccessFlagBits::eMemoryWrite,
 				                   vk::AccessFlagBits::eHostRead);
 				f |= 2u;
 			}
 			(*flags)[i * 2u + which] = f;
 		}
 	}
-	context.GetCommandScheduler().DeferOperation([slot_at, wb, frame, draw_index, vs_hash, pool_base,
-	                                              windows, guest, flags] {
+	context.GetCommandScheduler().DeferOperation([slot_at, wb, frame, draw_index, vs_hash,
+	                                              pool_base, windows, guest, flags] {
 		const auto count = windows->size();
 		download->Invalidate(slot_at, count * 2u * wb);
-		const auto*    gpu  = download->Mapped().data() + slot_at;
-		const uint32_t rows = wb / VsbDeref::kRowBytes;
-		uint32_t unread = 0, gpu_eq = 0, guest_eq = 0, gpu_guest_cur = 0, gpu_guest_prev = 0;
-		uint32_t now_cur = 0, now_prev = 0;
-		uint64_t rows_total = 0, rows_gpu_eq = 0, rows_guest_eq = 0;
+		const auto*    gpu    = download->Mapped().data() + slot_at;
+		const uint32_t rows   = wb / VsbDeref::kRowBytes;
+		uint32_t       unread = 0, gpu_eq = 0, guest_eq = 0, gpu_guest_cur = 0, gpu_guest_prev = 0;
+		uint32_t       now_cur = 0, now_prev = 0;
+		uint64_t       rows_total = 0, rows_gpu_eq = 0, rows_guest_eq = 0;
 		std::vector<uint8_t> now(wb);
 		std::string          sample;
 		for (size_t i = 0; i < count; i++) {
@@ -7250,11 +7258,12 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 		}
 		if (const auto* dir = std::getenv("KYTY_DRAW_VERIFY_VSB_DIR");
 		    dir != nullptr && dir[0] != '\0') {
-			const auto path = fmt::format("{}/f{}_d{}_{:016x}_deref.bin", dir, frame, draw_index, vs_hash);
+			const auto path =
+			    fmt::format("{}/f{}_d{}_{:016x}_deref.bin", dir, frame, draw_index, vs_hash);
 			if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
-				// {'VSBD', version 1, i64 frame, u32 draw, u32 windows, u32 bytes, u64 pool base}, then per
-				// window {u32 record, u32 words[4], u64 cur offset, u64 prev offset, u8 flags[2], u8 pad[2],
-				// gpu cur, gpu prev, guest cur, guest prev}.
+				// {'VSBD', version 1, i64 frame, u32 draw, u32 windows, u32 bytes, u64 pool base},
+				// then per window {u32 record, u32 words[4], u64 cur offset, u64 prev offset, u8
+				// flags[2], u8 pad[2], gpu cur, gpu prev, guest cur, guest prev}.
 				const uint32_t head[2] = {0x44425356u, 1u};
 				const uint32_t n32     = static_cast<uint32_t>(count);
 				std::fwrite(head, 4, 2, f);
@@ -7264,7 +7273,7 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 				std::fwrite(&wb, 4, 1, f);
 				std::fwrite(&pool_base, 8, 1, f);
 				for (size_t i = 0; i < count; i++) {
-					const auto&   w      = (*windows)[i];
+					const auto&   w     = (*windows)[i];
 					const uint8_t fl[4] = {(*flags)[i * 2u], (*flags)[i * 2u + 1u], 0, 0};
 					std::fwrite(&w.record, 4, 1, f);
 					std::fwrite(w.words, 4, 4, f);
@@ -7277,26 +7286,27 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 				std::fclose(f);
 			}
 		}
-		LOGF("VsbDeref: frame=%lld #%u vs=%016llx pool=0x%llx windows=%u bytes=%u unread=%u gpu_cur==prev=%u "
+		LOGF("VsbDeref: frame=%lld #%u vs=%016llx pool=0x%llx windows=%u bytes=%u unread=%u "
+		     "gpu_cur==prev=%u "
 		     "guest_cur==prev=%u gpu!=guest cur=%u prev=%u guest_rewritten cur=%u prev=%u rows "
 		     "gpu_eq=%llu guest_eq=%llu of %llu%s\n",
 		     static_cast<long long>(frame), draw_index, static_cast<unsigned long long>(vs_hash),
-		     static_cast<unsigned long long>(pool_base),
-		     static_cast<uint32_t>(count), wb, unread, gpu_eq, guest_eq, gpu_guest_cur,
-		     gpu_guest_prev, now_cur, now_prev, static_cast<unsigned long long>(rows_gpu_eq),
+		     static_cast<unsigned long long>(pool_base), static_cast<uint32_t>(count), wb, unread,
+		     gpu_eq, guest_eq, gpu_guest_cur, gpu_guest_prev, now_cur, now_prev,
+		     static_cast<unsigned long long>(rows_gpu_eq),
 		     static_cast<unsigned long long>(rows_guest_eq),
 		     static_cast<unsigned long long>(rows_total), sample.c_str());
 	});
 }
 
-// ryvel: whether a draw with vertex program `hash` is verified now: KYTY_DRAW_VERIFY_VSB's hash or one of
-// KYTY_DRAW_VERIFY_VSB_HASHES, and (with KYTY_DRAW_VERIFY_VSB_TRIGGER) a frame the trigger file armed.
-// Checked before the draw's render pass is ended, so an unarmed frame costs nothing.
+// ryvel: whether a draw with vertex program `hash` is verified now: KYTY_DRAW_VERIFY_VSB's hash or
+// one of KYTY_DRAW_VERIFY_VSB_HASHES, and (with KYTY_DRAW_VERIFY_VSB_TRIGGER) a frame the trigger
+// file armed. Checked before the draw's render pass is ended, so an unarmed frame costs nothing.
 static bool VerifyVsbWanted(RenderContext& context, uint64_t hash) {
 	static const std::vector<uint64_t> extra =
 	    VsbDeref::ParseHashList(std::getenv("KYTY_DRAW_VERIFY_VSB_HASHES"));
-	if (hash == 0 || (hash != VerifyVsb().hash &&
-	                  std::find(extra.begin(), extra.end(), hash) == extra.end())) {
+	if (hash == 0 ||
+	    (hash != VerifyVsb().hash && std::find(extra.begin(), extra.end(), hash) == extra.end())) {
 		return false;
 	}
 	static const VsbDeref::Trigger trigger =
@@ -7305,9 +7315,9 @@ static bool VerifyVsbWanted(RenderContext& context, uint64_t hash) {
 	static std::mutex         mutex;
 	static VsbDeref::ArmState arm;
 	std::scoped_lock          lock(mutex);
-	return VsbDeref::Armed(arm, static_cast<int64_t>(context.GetGpu().GetFrameNum()), trigger.frames, [] {
-		return std::rename(trigger.file.c_str(), (trigger.file + ".taken").c_str()) == 0;
-	});
+	return VsbDeref::Armed(
+	    arm, static_cast<int64_t>(context.GetGpu().GetFrameNum()), trigger.frames,
+	    [] { return std::rename(trigger.file.c_str(), (trigger.file + ".taken").c_str()) == 0; });
 }
 
 static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const DrawCallInfo& draw,
@@ -7330,18 +7340,20 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 		ordinal    = 0;
 	}
 	const auto draw_index = ordinal++;
-	const auto vs_hash    = program->shader_hash;
+	const auto                     vs_hash    = program->shader_hash;
 	static const VsbDeref::Request deref =
 	    VsbDeref::ParseRequest(std::getenv("KYTY_DRAW_VERIFY_VSB_DEREF"));
 	if (download == nullptr) {
 		download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
 		                                    MemoryUsage::Download, 0, AllFlags, MaxBytes * Slots);
-		bound_download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
-		                                          MemoryUsage::Download, 0, AllFlags, MaxBytes * Slots);
+		bound_download =
+		    std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
+		                             MemoryUsage::Download, 0, AllFlags, MaxBytes * Slots);
 	}
 	const PreparedBindings* vertex_prepared = nullptr;
 	for (auto* prepared: stages) {
-		if (prepared != nullptr && prepared->runtime != nullptr && prepared->runtime->program == program) {
+		if (prepared != nullptr && prepared->runtime != nullptr &&
+		    prepared->runtime->program == program) {
 			vertex_prepared = prepared;
 			break;
 		}
@@ -7377,25 +7389,27 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			if (deref.pool_address != 0) {
 				pool_index = UINT32_MAX;
 				for (uint32_t i = 0; i < resources->buffers.size(); i++) {
-					if (DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[i]).Base48() ==
-					    deref.pool_address) {
+					if (DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[i])
+					        .Base48() == deref.pool_address) {
 						pool_index = i;
 						break;
 					}
 				}
 			}
-			if (pool_index < program->info.buffers.size() && pool_index < resources->buffers.size()) {
+			if (pool_index < program->info.buffers.size() &&
+			    pool_index < resources->buffers.size()) {
 				const auto pool =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources->buffers[pool_index]);
 				const uint64_t pool_bytes = pool.Stride() != 0
 				                                ? uint64_t {pool.Stride()} * pool.NumRecords()
 				                                : uint64_t {pool.NumRecords()};
-				auto windows = VsbDeref::SelectWindows(
+				auto           windows    = VsbDeref::SelectWindows(
 				    guest->data(), bytes, pool_bytes, deref,
 				    draw.instance_count != 0 ? uint64_t {draw.instance_count} : UINT64_MAX);
 				if (pool.Base48() != 0 && !windows.empty()) {
-					VerifyVsbDeref(context, buffer, frame, draw_index, vs_hash, pool.Base48(), deref,
-					               std::move(windows), VsbBound(vertex_prepared, pool_index));
+					VerifyVsbDeref(context, buffer, frame, draw_index, vs_hash, pool.Base48(),
+					               deref, std::move(windows),
+					               VsbBound(vertex_prepared, pool_index));
 				}
 			}
 		}
@@ -7408,10 +7422,12 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 		                   vk::AccessFlagBits::eHostRead);
 		const auto inst = draw.instance_count;
 		context.GetCommandScheduler().DeferOperation(
-		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst, vs_hash, bound_ok] {
+		    [slot, guest, base, bytes, stride, clean, frame, draw_index, index, inst, vs_hash,
+		     bound_ok] {
 			    download->Invalidate(uint64_t {slot} * MaxBytes, bytes);
 			    const auto* gpu = download->Mapped().data() + uint64_t {slot} * MaxBytes;
-			    // ryvel: the draw's own bytes (its bound buffer), compared with the guest's at recording.
+			    // ryvel: the draw's own bytes (its bound buffer), compared with the guest's at
+			    // recording.
 			    const uint8_t* drew = nullptr;
 			    if (bound_ok) {
 				    bound_download->Invalidate(uint64_t {slot} * MaxBytes, bytes);
@@ -7421,15 +7437,16 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			    // draw and buffer.
 			    if (const auto* dir = std::getenv("KYTY_DRAW_VERIFY_VSB_DIR");
 			        dir != nullptr && dir[0] != '\0') {
-				    const auto path = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}.bin", dir, frame,
-				                                  draw_index, vs_hash, index, base, stride);
+				    const auto path = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}.bin", dir,
+				                                  frame, draw_index, vs_hash, index, base, stride);
 				    if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
 					    std::fwrite(gpu, 1, bytes, f);
 					    std::fclose(f);
 				    }
 				    if (drew != nullptr) {
-					    const auto bpath = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}_bound.bin", dir,
-					                                   frame, draw_index, vs_hash, index, base, stride);
+					    const auto bpath =
+					        fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}_bound.bin", dir, frame,
+					                    draw_index, vs_hash, index, base, stride);
 					    if (auto* f = std::fopen(bpath.c_str(), "wb"); f != nullptr) {
 						    std::fwrite(drew, 1, bytes, f);
 						    std::fclose(f);
@@ -7440,7 +7457,8 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			    uint32_t       bound_diff = 0, bound_first = UINT32_MAX;
 			    if (drew != nullptr) {
 				    for (uint64_t k = 0; k < bytes / record; k++) {
-					    if (std::memcmp(drew + k * record, guest->data() + k * record, record) != 0) {
+					    if (std::memcmp(drew + k * record, guest->data() + k * record, record) !=
+					        0) {
 						    if (bound_first == UINT32_MAX) bound_first = static_cast<uint32_t>(k);
 						    bound_diff++;
 					    }
@@ -7478,14 +7496,13 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 					    max_abs = std::max(max_abs, std::fabs(value));
 				    }
 			    }
-			    std::string text =
-			        fmt::format("VsbVerify: frame={} #{} vs={:016x} vsb{} base=0x{:x} stride={} records={} "
-			                    "inst={} clean={} diff={} "
-			                    "guest_changed_by_completion={} gpu_max_abs={:g} gpu_non_finite={} "
-			                    "bound={} bound_diff={}",
-			                    frame, draw_index, vs_hash, index, base, stride, records, inst,
-			                    clean ? 1 : 0, diff, now_diff, max_abs, non_finite, drew != nullptr ? 1 : 0,
-			                    bound_diff);
+			    std::string text = fmt::format(
+			        "VsbVerify: frame={} #{} vs={:016x} vsb{} base=0x{:x} stride={} records={} "
+			        "inst={} clean={} diff={} "
+			        "guest_changed_by_completion={} gpu_max_abs={:g} gpu_non_finite={} "
+			        "bound={} bound_diff={}",
+			        frame, draw_index, vs_hash, index, base, stride, records, inst, clean ? 1 : 0,
+			        diff, now_diff, max_abs, non_finite, drew != nullptr ? 1 : 0, bound_diff);
 			    if (bound_diff != 0) {
 				    text += fmt::format(" bound_first={} drew:", bound_first);
 				    for (uint32_t w = 0; w < std::min<uint32_t>(record, 32u) / 4u; w++) {
@@ -7496,7 +7513,8 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 				    text += " guest:";
 				    for (uint32_t w = 0; w < std::min<uint32_t>(record, 32u) / 4u; w++) {
 					    uint32_t value = 0;
-					    std::memcpy(&value, guest->data() + uint64_t {bound_first} * record + w * 4u, 4);
+					    std::memcpy(&value,
+					                guest->data() + uint64_t {bound_first} * record + w * 4u, 4);
 					    text += fmt::format(" {:08x}", value);
 				    }
 			    }
@@ -7730,7 +7748,7 @@ struct Plan {
 	uint64_t                                  ps_hash         = 0;
 	bool                                      frame_rewritten = false;
 	std::vector<TextureCache::KillExitTarget> targets;
-	uint64_t                                  size  = 0;
+	uint64_t                                  size = 0;
 	std::shared_ptr<Buffer>                   s, a, b;
 	int64_t                                   frame = 0;
 	uint32_t                                  draw  = 0;
@@ -7791,7 +7809,8 @@ static bool SameBindings(const ShaderRecompiler::IR::CompiledShaderInfo& a,
 		return false;
 	}
 	const auto strip = [](auto v) {
-		for (auto& r: v) r.first_use_pc = 0;
+		for (auto& r: v)
+			r.first_use_pc = 0;
 		return v;
 	};
 	return strip(a.info.buffers) == strip(b.info.buffers) &&
@@ -7807,9 +7826,10 @@ static bool KevPlan(RenderContext& context, CommandBuffer& buffer, const DrawRen
                     const PipelineCache::GraphicsPrograms& programs, bool plain_pixel,
                     bool plain_draw, std::span<const RenderColorInfo> colors,
                     std::span<const ShaderVertexInputInfo> vertex_stages,
-                    vk::PrimitiveTopology topology, bool primitive_restart_enable, Kev::Plan& plan) {
+                    vk::PrimitiveTopology topology, bool primitive_restart_enable,
+                    Kev::Plan& plan) {
 	using KillExitVerify::Skip;
-	plan.active        = false;
+	plan.active         = false;
 	const auto* program = state.ps_active ? state.ps_input_info.stage.program : nullptr;
 	if (program == nullptr) return false;
 	auto& kev = Kev::Get();
@@ -7850,8 +7870,8 @@ static bool KevPlan(RenderContext& context, CommandBuffer& buffer, const DrawRen
 	}
 	plan.targets.clear();
 	for (uint32_t i = 0; i < state.color_count; i++) {
-		const auto&                   target = state.color_info[i];
-		const auto&                   view   = target.desc.view_info;
+		const auto&                  target = state.color_info[i];
+		const auto&                  view   = target.desc.view_info;
 		TextureCache::KillExitTarget t;
 		t.id          = target.image_id;
 		t.base_level  = view.base_level;
@@ -7866,26 +7886,27 @@ static bool KevPlan(RenderContext& context, CommandBuffer& buffer, const DrawRen
 	if (plan.size == 0) return Kev::Refuse(Skip::Target);
 	// The other form: the same preparation as RefreshShaders' serial path inside an AltScope.
 	if (kev.alt == nullptr) kev.alt = std::make_unique<Kev::Alt>();
-	auto&       alt    = *kev.alt;
-	auto&       ctx    = buffer.GetRegisters();
-	auto&       sh_ctx = buffer.GetShaders();
+	auto& alt    = *kev.alt;
+	auto& ctx    = buffer.GetRegisters();
+	auto& sh_ctx = buffer.GetShaders();
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
 	const auto output_filter = DrawColorOutputFilter(ctx);
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		const auto& rt = ctx.GetRenderTarget(slot);
-		if (render_target_bound(rt) && render_target_mask_slot(ctx.GetRenderTargetMask(), slot) != 0 &&
+		if (render_target_bound(rt) &&
+		    render_target_mask_slot(ctx.GetRenderTargetMask(), slot) != 0 &&
 		    (output_filter & (1u << slot)) != 0) {
-			mapping[slot] =
-			    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type, rt.info.channel_order)
-			        .export_mapping;
+			mapping[slot] = TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type,
+			                                             rt.info.channel_order)
+			                    .export_mapping;
 		}
 	}
 	auto& pipeline_cache = context.GetPipelineCache();
 	{
 		const KillExits::AltScope scope;
 		alt.programs = pipeline_cache.GetGraphicsPrograms(
-		    sh_ctx.GetVs(), sh_ctx.GetPs(), ctx.GetShaderRegisters(), ctx, buffer.GetUserConfig(), mapping,
-		    true, alt.vertex_info, alt.ps_info, alt.preps);
+		    sh_ctx.GetVs(), sh_ctx.GetPs(), ctx.GetShaderRegisters(), ctx, buffer.GetUserConfig(),
+		    mapping, true, alt.vertex_info, alt.ps_info, alt.preps);
 	}
 	const auto* alt_program = alt.ps_info.stage.program;
 	if (alt.programs.translation_pending || !alt.programs.pixel || alt_program == nullptr ||
@@ -7895,13 +7916,12 @@ static bool KevPlan(RenderContext& context, CommandBuffer& buffer, const DrawRen
 	}
 	if (!Kev::SameBindings(*program, *alt_program)) return Kev::Refuse(Skip::Bindings);
 	PipelineCache::GraphicsPrograms alt_programs = programs;
-	alt_programs.pixel = plain_pixel ? PipelineCache::PlainPixelProgram(alt.preps.pixel)
-	                                 : alt.programs.pixel;
+	alt_programs.pixel =
+	    plain_pixel ? PipelineCache::PlainPixelProgram(alt.preps.pixel) : alt.programs.pixel;
 	if (!alt_programs.pixel) return Kev::Refuse(Skip::NoAlt);
-	const auto* alt_pipeline =
-	    pipeline_cache.TryGetGraphicsPipeline(colors, state.depth_info, vertex_stages, buffer,
-	                                          &alt.ps_info, topology, primitive_restart_enable,
-	                                          alt_programs, true);
+	const auto* alt_pipeline = pipeline_cache.TryGetGraphicsPipeline(
+	    colors, state.depth_info, vertex_stages, buffer, &alt.ps_info, topology,
+	    primitive_restart_enable, alt_programs, true);
 	if (alt_pipeline == nullptr || alt_pipeline->pipeline == nullptr ||
 	    alt_pipeline->pipeline == pipeline.pipeline ||
 	    alt_pipeline->pipeline_layout != pipeline.pipeline_layout ||
@@ -7954,15 +7974,14 @@ static void KevReport(RenderContext& context, const Kev::Plan& plan) {
 		    for (size_t i = 0; i < targets.size(); i++) {
 			    const auto& t  = targets[i];
 			    const auto  st = KillExitVerify::Compare(
-                    s->Mapped().data() + t.offset, a->Mapped().data() + t.offset,
-                    b->Mapped().data() + t.offset, t.width, t.height, uint64_t {t.width} * t.bytes,
-                    t.bytes, KillExitVerify::KindOfVkFormat(t.vk_format), tolerance, 4);
+			        s->Mapped().data() + t.offset, a->Mapped().data() + t.offset,
+			        b->Mapped().data() + t.offset, t.width, t.height, uint64_t {t.width} * t.bytes,
+			        t.bytes, KillExitVerify::KindOfVkFormat(t.vk_format), tolerance, 4);
 			    (st.Pass() ? (st.covered != 0 ? kev.passed : kev.vacuous) : kev.failed)
 			        .fetch_add(1, std::memory_order_relaxed);
-			    std::printf("%s\n", KillExitVerify::ReportLine(hash, rewritten, frame, draw,
-			                                                   static_cast<uint32_t>(i),
-			                                                   t.vk_format, t.width, t.height, st,
-			                                                   tolerance)
+			    std::printf("%s\n", KillExitVerify::ReportLine(
+			                            hash, rewritten, frame, draw, static_cast<uint32_t>(i),
+			                            t.vk_format, t.width, t.height, st, tolerance)
 			                            .c_str());
 		    }
 		    std::printf("KillExitVerify: totals pass %llu fail %llu vacuous %llu\n",
@@ -9589,8 +9608,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			IndirectArgumentsBarrier(buffer, vk_buffer);
 		}
 	}
-	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (KevPlan above): the draw is planned before its rendering
-	// begins; off (no verify list), nothing runs.
+	// nps5 rylevels KYTY_KILL_EXITS_VERIFY (KevPlan above): the draw is planned before its
+	// rendering begins; off (no verify list), nothing runs.
 	static thread_local Kev::Plan kev_plan;
 	kev_plan.active = false;
 	if (!KillExits::VerifyList().Empty()) [[unlikely]] {
@@ -9609,8 +9628,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (kev_plan.active) [[unlikely]] {
 		// S: the targets as the draw finds them (after the instance's begin).
 		m_context.GetCommandScheduler().EndRendering();
-		m_context.GetTextureCache().KillExitCopy(kev_plan.targets, kev_plan.s->Handle(), kev_plan.size,
-		                                         true, buffer.Identity());
+		m_context.GetTextureCache().KillExitCopy(kev_plan.targets, kev_plan.s->Handle(),
+		                                         kev_plan.size, true, buffer.Identity());
 		m_context.GetCommandScheduler().BeginRendering(rendering);
 	}
 	if (m_depth_feedback.valid) {
@@ -10065,7 +10084,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		};
 		static constinit Common::StaticOnce<std::remove_cvref_t<decltype(draw_dump_init())>>
 		            draw_dump_once;
-		const auto& dd = draw_dump_once.Get(draw_dump_init);
+		const auto& dd      = draw_dump_once.Get(draw_dump_init);
 		const auto  ps_hash = state.ps_input_info.stage.program->shader_hash;
 		if (!dd.hashes.empty() &&
 		    std::find(dd.hashes.begin(), dd.hashes.end(), ps_hash) != dd.hashes.end()) {
@@ -10088,17 +10107,17 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				left--;
 				ordinal++;
 				buffer.EndRendering();
-				m_run_active        = false;
-				const auto* ps      = state.ps_input_info.stage.program;
-				const auto& res     = *state.ps_input_info.stage.resources;
-				const auto  prefix  = fmt::format("{}/d{}_ps{:016x}", dd.folder, ordinal, ps_hash);
-				std::string text    = fmt::format(
-                    "DrawDump: d{} frame={} vs=0x{:016x} ps=0x{:016x} n={} inst={}", ordinal,
-                    m_context.GetGpu().GetFrameNum(),
-                    state.vertex_info[0].stage.program
-                           ? state.vertex_info[0].stage.program->shader_hash
-                           : 0,
-                    ps_hash, draw.index_count, draw.instance_count);
+				m_run_active       = false;
+				const auto* ps     = state.ps_input_info.stage.program;
+				const auto& res    = *state.ps_input_info.stage.resources;
+				const auto  prefix = fmt::format("{}/d{}_ps{:016x}", dd.folder, ordinal, ps_hash);
+				std::string text =
+				    fmt::format("DrawDump: d{} frame={} vs=0x{:016x} ps=0x{:016x} n={} inst={}",
+				                ordinal, m_context.GetGpu().GetFrameNum(),
+				                state.vertex_info[0].stage.program
+				                    ? state.vertex_info[0].stage.program->shader_hash
+				                    : 0,
+				                ps_hash, draw.index_count, draw.instance_count);
 				for (uint32_t i = 0; i < ps->info.images.size() && i < res.images.size(); i++) {
 					const auto r = DecodeNativeDescriptor<ShaderTextureResource>(res.images[i]);
 					text += fmt::format(
@@ -10106,22 +10125,25 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					    ps->info.images[i].written ? "w" : "", r.Base40(),
 					    static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.Type()),
 					    static_cast<uint32_t>(r.TileMode()), static_cast<uint32_t>(r.Width5()) + 1u,
-					    static_cast<uint32_t>(r.Height5()) + 1u, static_cast<uint32_t>(r.Depth()) + 1u,
-					    static_cast<uint32_t>(r.BaseLevel()), static_cast<uint32_t>(r.LastLevel()),
-					    r.DstSelXYZW());
+					    static_cast<uint32_t>(r.Height5()) + 1u,
+					    static_cast<uint32_t>(r.Depth()) + 1u, static_cast<uint32_t>(r.BaseLevel()),
+					    static_cast<uint32_t>(r.LastLevel()), r.DstSelXYZW());
 				}
 				for (uint32_t i = 0; i < ps->info.buffers.size() && i < res.buffers.size(); i++) {
 					const auto r    = DecodeNativeDescriptor<ShaderBufferResource>(res.buffers[i]);
 					const auto base = r.Base48();
-					text += fmt::format(" | b{}=0x{:x}/s{}/n{}:", i, base, r.Stride(), r.NumRecords());
+					text +=
+					    fmt::format(" | b{}=0x{:x}/s{}/n{}:", i, base, r.Stride(), r.NumRecords());
 					uint32_t words[64] {};
 					if (base != 0 &&
 					    LibKernel::Memory::TryReadBacking(base, words, sizeof(words))) {
-						for (const auto word: words) text += fmt::format(" {:08x}", word);
+						for (const auto word: words)
+							text += fmt::format(" {:08x}", word);
 					}
 				}
 				text += " | ud:";
-				for (const auto word: res.user_data) text += fmt::format(" {:08x}", word);
+				for (const auto word: res.user_data)
+					text += fmt::format(" {:08x}", word);
 				// The flattened SRT the program reads as srt[] (constants such as exposure).
 				text += fmt::format(" | srt({}):", res.flattened_srt.size());
 				for (size_t i = 0; i < res.flattened_srt.size() && i < 512; i++)
@@ -10151,11 +10173,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		m_run_active = false;
 		const auto  frame = m_context.GetGpu().GetFrameNum();
 		const auto* ps    = state.ps_active ? state.ps_input_info.stage.program : nullptr;
-		const auto  head  = fmt::format(
-            "f{} op {} DRAW vs 0x{:016x} ps 0x{:016x}", frame, op,
-            state.vertex_info[0].stage.program ? state.vertex_info[0].stage.program->shader_hash
-                                                : 0,
-            ps != nullptr ? ps->shader_hash : 0);
+		const auto  head  = fmt::format("f{} op {} DRAW vs 0x{:016x} ps 0x{:016x}", frame, op,
+		                                state.vertex_info[0].stage.program
+		                                    ? state.vertex_info[0].stage.program->shader_hash
+		                                    : 0,
+		                                ps != nullptr ? ps->shader_hash : 0);
 		for (uint32_t i = 0; i < state.color_count; i++) {
 			const auto& target = state.color_info[i];
 			(void)m_context.GetTextureCache().DebugNanScan(
@@ -10948,7 +10970,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	CommitStats::Mark(CommitStats::Phase::Setup);
 	m_mrt_split_slots   = 0;
 	m_mrt_split_allowed = true;
-	bool prepared = false;
+	bool prepared       = false;
 	{
 		const WatchRange::CpReadSiteScope prepare_scope("draw.index.prepare");
 		prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
@@ -10979,16 +11001,17 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	                                     index_source.guest_element_size, allow_custom_restart) ==
 	        DrawPrep::RestartDecision::Scan) [[unlikely]] {
 		// KYTY_RESTART_SCAN_STATS: the same scan, timed, with the range's state before it.
-		auto&      cache   = m_context.GetBufferCache();
-		const bool dirty   = cache.HasGpuDirtyBytes(index_source.address, index_source.size);
-		const bool pending = cache.HasPendingBackingPublication(index_source.address, index_source.size);
+		auto&      cache = m_context.GetBufferCache();
+		const bool dirty = cache.HasGpuDirtyBytes(index_source.address, index_source.size);
+		const bool pending =
+		    cache.HasPendingBackingPublication(index_source.address, index_source.size);
 		bool       native_max = false;
 		const auto start      = std::chrono::steady_clock::now();
-		primitive_restart = ResolvePrimitiveRestart(buffer, index_source, allow_custom_restart,
-		                                            &native_max);
-		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                                          std::chrono::steady_clock::now() - start)
-		                                          .count());
+		primitive_restart =
+		    ResolvePrimitiveRestart(buffer, index_source, allow_custom_restart, &native_max);
+		const auto  ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                           std::chrono::steady_clock::now() - start)
+		                                           .count());
 		const auto* ps = state.ps_active ? state.ps_input_info.stage.program : nullptr;
 		RestartScanStats::Note(
 		    {.vs           = state.vertex_info[0].stage.program->shader_hash,

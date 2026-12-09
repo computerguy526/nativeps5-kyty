@@ -70,7 +70,8 @@ inline ReplayNotPublishedKind ClassifyReplayNotPublished(uint64_t identity, bool
 
 inline std::string ReplayNotPublishedReason(uint64_t identity, bool module_present,
                                             uint64_t module_bindings, uint64_t record_bindings) {
-	switch (ClassifyReplayNotPublished(identity, module_present, module_bindings, record_bindings)) {
+	switch (
+	    ClassifyReplayNotPublished(identity, module_present, module_bindings, record_bindings)) {
 		case ReplayNotPublishedKind::NoIdentity: return "no identity";
 		case ReplayNotPublishedKind::NoModule: return "no module with this identity";
 		case ReplayNotPublishedKind::OtherCode:
@@ -88,7 +89,8 @@ inline std::string ReplayNotPublishedReason(uint64_t identity, bool module_prese
 inline std::string ReplayNotPublishedSummary(
     const std::array<uint64_t, static_cast<size_t>(ReplayNotPublishedKind::Count)>& counts) {
 	uint64_t total = 0;
-	for (const auto n: counts) total += n;
+	for (const auto n: counts)
+		total += n;
 	if (total == 0) return {};
 	char text[320];
 	std::snprintf(
@@ -96,10 +98,12 @@ inline std::string ReplayNotPublishedSummary(
 	    "Pipeline journal: not published by reason: %llu other code (records of an older "
 	    "translator or rig state), %llu other bindings, %llu no module with the identity, %llu no "
 	    "identity",
-	    static_cast<unsigned long long>(counts[static_cast<size_t>(ReplayNotPublishedKind::OtherCode)]),
+	    static_cast<unsigned long long>(
+	        counts[static_cast<size_t>(ReplayNotPublishedKind::OtherCode)]),
 	    static_cast<unsigned long long>(
 	        counts[static_cast<size_t>(ReplayNotPublishedKind::OtherBindings)]),
-	    static_cast<unsigned long long>(counts[static_cast<size_t>(ReplayNotPublishedKind::NoModule)]),
+	    static_cast<unsigned long long>(
+	        counts[static_cast<size_t>(ReplayNotPublishedKind::NoModule)]),
 	    static_cast<unsigned long long>(
 	        counts[static_cast<size_t>(ReplayNotPublishedKind::NoIdentity)]));
 	return text;

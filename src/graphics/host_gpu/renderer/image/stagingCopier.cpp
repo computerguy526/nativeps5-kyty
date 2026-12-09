@@ -145,7 +145,7 @@ void StagingCopier::Worker(std::stop_token stop) {
 			// KYTY_SUBMIT_WAIT_BEFORE_SIGNAL=1 only: batches already queued may wait for it.
 			vk::SemaphoreSignalInfo signal {};
 			signal.semaphore = m_semaphore;
-			signal.value     = value;
+			signal.value      = value;
 			const auto result = m_graphics.device.signalSemaphore(&signal);
 			EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 		}

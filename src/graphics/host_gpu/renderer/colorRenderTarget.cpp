@@ -74,7 +74,8 @@ bool CmaskFillClearEnabled() {
 }
 
 // nps5 layerclr (KYTY_CMASK_FILL_CLEAR): one line per colour target with a CMASK address (the first
-// 48 distinct target/CMASK pairs): whether its CMASK fast clears are materialized and, when not, why.
+// 48 distinct target/CMASK pairs): whether its CMASK fast clears are materialized and, when not,
+// why.
 static void LogCmaskTarget(const HW::RenderTarget& rt, uint32_t width, uint32_t height,
                            uint32_t samples, uint32_t levels, uint32_t layers, bool has_dcc,
                            bool tile, bool texture_tile, bool volume, uint64_t cmask_size,

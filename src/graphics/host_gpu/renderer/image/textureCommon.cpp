@@ -169,7 +169,8 @@ uint32_t TextureRenderTargetFormatNumber(Prospero::ChannelLayout layout, Prosper
 	auto encoding = Prospero::ResolveRenderTargetFormat(layout, type);
 	if (encoding.buffer_format == Prospero::BufferFormat::k11_11_10UNorm &&
 	    Prospero::Fmt30AsFloat()) {
-		encoding.buffer_format = Prospero::BufferFormat::k11_11_10Float; // as TextureGetRenderTargetFormat
+		encoding.buffer_format =
+		    Prospero::BufferFormat::k11_11_10Float; // as TextureGetRenderTargetFormat
 	}
 	if (!encoding.IsValid() || !encoding.SupportsOrder(order) ||
 	    Prospero::RenderTargetBytesPerElement(encoding.buffer_format) == 0) {

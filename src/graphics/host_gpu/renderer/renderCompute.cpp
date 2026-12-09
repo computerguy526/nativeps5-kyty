@@ -34,11 +34,11 @@
 #include "graphics/host_gpu/renderer/image/tilerTrace.h"
 #include "graphics/host_gpu/renderer/indirectGpuArgs.h"
 #include "graphics/host_gpu/renderer/inputProfileDraw.h"
+#include "graphics/host_gpu/renderer/metaReadState.h"
 #include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/host_gpu/renderer/nanProbe.h"
 #include "graphics/host_gpu/renderer/nativeRayTracing.h"
 #include "graphics/host_gpu/renderer/passTrace.h"
-#include "graphics/host_gpu/renderer/metaReadState.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
@@ -395,12 +395,12 @@ static bool         IndirectArgsCleanForBackingRead(RenderContext& context, uint
 // nps5 ryindirect KYTY_INDIRECT_GPU_ARGS=1 (indirectGpuArgs.h, default off): counts that may
 // decide on the CPU (skip-empty, workgroup images). With the switch, a record any GPU-side
 // transition ever touched is never taken from the backing: the dispatch consumes the GPU's count.
-static std::atomic<uint64_t> g_gpu_args_kept {0}, g_gpu_args_breaks {0};
-extern std::atomic<uint64_t> g_indirect_args_kept_bytes; // bufferCache.cpp
+static std::atomic<uint64_t>   g_gpu_args_kept {0}, g_gpu_args_breaks {0};
+extern std::atomic<uint64_t>   g_indirect_args_kept_bytes; // bufferCache.cpp
 static IndirectGpuArgs::Source IndirectArgsSource(RenderContext& context, uint64_t address,
                                                   uint64_t size) {
-	const bool clean = IndirectArgsCleanForBackingRead(context, address, size);
-	const bool gate  = IndirectGpuArgs::Enabled();
+	const bool clean   = IndirectArgsCleanForBackingRead(context, address, size);
+	const bool gate    = IndirectGpuArgs::Enabled();
 	const bool touched = gate && IndirectGpuArgs::ArgsGpuTouched(address, size);
 	const auto source  = IndirectGpuArgs::ChooseSource(gate, clean, touched);
 	if (gate && clean && source == IndirectGpuArgs::Source::Gpu) {
@@ -411,9 +411,9 @@ static IndirectGpuArgs::Source IndirectArgsSource(RenderContext& context, uint64
 
 // KYTY_INDIRECT_GPU_ARGS_LOG (indirectGpuArgs.h): every dispatch's written and atomic buffer
 // bindings (guest ranges), so a logged indirect dispatch names the GPU writers of its record.
-static std::mutex                   g_gpu_args_writers_mutex;
-static IndirectGpuArgs::WriterLog   g_gpu_args_writers;
-static uint64_t HostBits(vk::Buffer handle) {
+static std::mutex                 g_gpu_args_writers_mutex;
+static IndirectGpuArgs::WriterLog g_gpu_args_writers;
+static uint64_t                   HostBits(vk::Buffer handle) {
 	return std::bit_cast<uint64_t>(static_cast<VkBuffer>(handle));
 }
 static void NoteGpuArgsWriters(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
@@ -431,8 +431,11 @@ static void NoteGpuArgsWriters(const ShaderStageRuntime& stage, const PreparedBi
 		if (!(resource.written || resource.atomic) || source.address == 0 || source.size == 0) {
 			continue;
 		}
-		IndirectGpuArgs::Writer writer {stage.program->shader_hash, source.address,
-		                                source.address + source.size, ordinal, frame,
+		IndirectGpuArgs::Writer writer {stage.program->shader_hash,
+		                                source.address,
+		                                source.address + source.size,
+		                                ordinal,
+		                                frame,
 		                                resource.atomic};
 		if (i < bindings.buffers.size()) {
 			writer.host        = HostBits(bindings.buffers[i].buffer);
@@ -646,31 +649,33 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 	if (!CsDumpFullListed(input_info)) return;
 	const auto& setup   = CsDumpFullSetup();
 	const auto& program = *input_info.stage.program;
-	// nps5 ryblack (ported by ryfog): KYTY_CS_DUMP_FULL_SKIP / _EVERY (NanScan::CsDumpTake; defaults
-	// 0 / 1 = the first KYTY_CS_DUMP_FULL_COUNT dispatches as before)
+	// nps5 ryblack (ported by ryfog): KYTY_CS_DUMP_FULL_SKIP / _EVERY (NanScan::CsDumpTake;
+	// defaults 0 / 1 = the first KYTY_CS_DUMP_FULL_COUNT dispatches as before)
 	static const NanScan::CsDumpSchedule schedule {
 	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_SKIP"), 0, 0, 100000000),
 	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_EVERY"), 1, 1, 1000000),
 	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_COUNT"), 4, 1, 64)};
 	static std::unordered_map<uint64_t, uint64_t> counts; // GPU thread only
-	const auto ordinal = ++counts[program.shader_hash];
+	const auto                                    ordinal = ++counts[program.shader_hash];
 	if (!NanScan::CsDumpTake(ordinal, schedule)) return;
 	const auto& resources = *input_info.stage.resources;
-	const auto  prefix    = fmt::format("{}/cs{:016x}_n{}", setup.folder, program.shader_hash, ordinal);
-	std::string text      = fmt::format("CsDumpFull: cs=0x{:016x} n={} frame={}", program.shader_hash,
-	                                    ordinal, context.GetGpu().GetFrameNum());
+	const auto prefix = fmt::format("{}/cs{:016x}_n{}", setup.folder, program.shader_hash, ordinal);
+	std::string text  = fmt::format("CsDumpFull: cs=0x{:016x} n={} frame={}", program.shader_hash,
+	                                ordinal, context.GetGpu().GetFrameNum());
 	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
 		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
-		text += fmt::format(" | t{}{}=0x{:x}/f{}/type{}/tile{}/{}x{}x{}/lv{}-{}/sel{:03x}", i,
-		                    program.info.images[i].written ? "w" : "", r.Base40(),
-		                    static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.Type()),
-		                    static_cast<uint32_t>(r.TileMode()), static_cast<uint32_t>(r.Width5()) + 1u,
-		                    static_cast<uint32_t>(r.Height5()) + 1u, static_cast<uint32_t>(r.Depth()) + 1u,
-		                    static_cast<uint32_t>(r.BaseLevel()), static_cast<uint32_t>(r.LastLevel()),
-		                    r.DstSelXYZW());
+		text +=
+		    fmt::format(" | t{}{}=0x{:x}/f{}/type{}/tile{}/{}x{}x{}/lv{}-{}/sel{:03x}", i,
+		                program.info.images[i].written ? "w" : "", r.Base40(),
+		                static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.Type()),
+		                static_cast<uint32_t>(r.TileMode()), static_cast<uint32_t>(r.Width5()) + 1u,
+		                static_cast<uint32_t>(r.Height5()) + 1u,
+		                static_cast<uint32_t>(r.Depth()) + 1u, static_cast<uint32_t>(r.BaseLevel()),
+		                static_cast<uint32_t>(r.LastLevel()), r.DstSelXYZW());
 	}
 	text += fmt::format(" | srt({}):", resources.flattened_srt.size());
-	for (size_t i = 0; i < resources.flattened_srt.size() && i < 1024; i++) // ryblack: 512 -> 1024 words
+	for (size_t i = 0; i < resources.flattened_srt.size() && i < 1024;
+	     i++) // ryblack: 512 -> 1024 words
 		text += fmt::format(" {:08x}", resources.flattened_srt[i]);
 	std::printf("%s\n", text.c_str());
 	// The guest tables the leading SRT pointers name (dword pairs 0-1 and 2-3 that look like 40-bit
@@ -682,13 +687,16 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 		if (lo == 0 || hi == 0 || hi > 0xffu) continue;
 		const uint64_t address = lo | (hi << 32u);
 		uint32_t       words[128] {};
-		const bool     ok = LibKernel::Memory::TryReadBacking(address, words, sizeof(words));
-		std::string    line = fmt::format("CsDumpFull table: cs=0x{:016x} n={} srt[{}] 0x{:x} {}:",
-		                                  program.shader_hash, ordinal, i, address, ok ? "cpu" : "unreadable");
-		for (const auto w: words) line += fmt::format(" {:08x}", w);
+		const bool     ok   = LibKernel::Memory::TryReadBacking(address, words, sizeof(words));
+		std::string    line = fmt::format(
+		    "CsDumpFull table: cs=0x{:016x} n={} srt[{}] 0x{:x} {}:", program.shader_hash, ordinal,
+		    i, address, ok ? "cpu" : "unreadable");
+		for (const auto w: words)
+			line += fmt::format(" {:08x}", w);
 		std::printf("%s\n", line.c_str());
 		if (ok) {
-			if (std::FILE* f = std::fopen(fmt::format("{}_p{}_{:x}.bin", prefix, i, address).c_str(), "wb");
+			if (std::FILE* f =
+			        std::fopen(fmt::format("{}_p{}_{:x}.bin", prefix, i, address).c_str(), "wb");
 			    f != nullptr) {
 				std::fwrite(words, 1, sizeof(words), f);
 				std::fclose(f);
@@ -696,9 +704,9 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 		}
 	}
 	std::fflush(stdout);
-	// nps5 ryfog: KYTY_CS_DUMP_FULL_IMAGES=0 keeps the lines (descriptors, SRT, tables) and skips the
-	// whole-image files (ryblack's ";text"); KYTY_CS_DUMP_FULL_IMAGES=<n> dumps images only for the
-	// first n dumps of each program (default: every dump)
+	// nps5 ryfog: KYTY_CS_DUMP_FULL_IMAGES=0 keeps the lines (descriptors, SRT, tables) and skips
+	// the whole-image files (ryblack's ";text"); KYTY_CS_DUMP_FULL_IMAGES=<n> dumps images only for
+	// the first n dumps of each program (default: every dump)
 	static const uint32_t image_dumps =
 	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_IMAGES"), 64, 0, 64);
 	static std::unordered_map<uint64_t, uint32_t> imaged; // GPU thread only
@@ -1633,7 +1641,7 @@ void Dispatch(RenderContext& context, CommandBuffer& command,
 // KYTY_INDIRECT_GPU_ARGS_PRODUCER_BARRIER (default 1), gets a full barrier after it (compute
 // writes before indirect reads, shader reads/writes and transfers), ending any overlap chain.
 static std::atomic<uint64_t> g_gpu_args_producer_barriers {0};
-static bool ProducerBarrierEnabled() {
+static bool                  ProducerBarrierEnabled() {
 	static const bool enabled = [] {
 		const auto* value = std::getenv("KYTY_INDIRECT_GPU_ARGS_PRODUCER_BARRIER");
 		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
@@ -1641,14 +1649,15 @@ static bool ProducerBarrierEnabled() {
 	return enabled;
 }
 static void ProducerBarrierAfter(RenderContext& context, CommandBuffer& command,
-                                 const ShaderStageRuntime& stage, const PreparedBindings& bindings) {
+                                 const ShaderStageRuntime& stage,
+                                 const PreparedBindings&   bindings) {
 	if (!IndirectGpuArgs::Enabled() || !GpuTouched::g_args_blocks.Active() ||
 	    stage.program == nullptr) {
 		return;
 	}
-	const auto& info  = stage.program->info;
-	const auto  count = std::min(info.buffers.size(), bindings.buffer_sources.size());
-	const auto  tick  = context.GetCommandScheduler().CurrentTick();
+	const auto& info   = stage.program->info;
+	const auto  count  = std::min(info.buffers.size(), bindings.buffer_sources.size());
+	const auto  tick   = context.GetCommandScheduler().CurrentTick();
 	uint32_t    marked = 0;
 	for (size_t i = 0; i < count; i++) {
 		const auto& source = bindings.buffer_sources[i];
@@ -1679,12 +1688,11 @@ static void ProducerBarrierAfter(RenderContext& context, CommandBuffer& command,
 		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
 		                        vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
 		                        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
-		command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-		                                 vk::PipelineStageFlagBits::eDrawIndirect |
-		                                     vk::PipelineStageFlagBits::eComputeShader |
-		                                     vk::PipelineStageFlagBits::eTransfer |
-		                                     vk::PipelineStageFlagBits::eAllGraphics,
-		                                 {}, 1, &barrier, 0, nullptr, 0, nullptr);
+		command.Handle().pipelineBarrier(
+		    vk::PipelineStageFlagBits::eComputeShader,
+		    vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eComputeShader |
+		        vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eAllGraphics,
+		    {}, 1, &barrier, 0, nullptr, 0, nullptr);
 	}
 }
 
@@ -1702,18 +1710,18 @@ uint64_t                               g_next = 0;
 std::unordered_map<uint64_t, uint64_t> g_counts;
 // Whole lists (written bindings other than the block, up to 64 KiB): nonzero dwords and the last
 // nonzero index, to compare with the counters (slots a classifier's atomics handed out).
-constexpr uint32_t                     ListSlots = 32;
-constexpr uint64_t                     ListBytes = 64 * 1024;
-std::unique_ptr<Buffer>                g_lists;
-uint64_t                               g_next_list = 0;
+constexpr uint32_t      ListSlots = 32;
+constexpr uint64_t      ListBytes = 64 * 1024;
+std::unique_ptr<Buffer> g_lists;
+uint64_t                g_next_list = 0;
 void After(RenderContext& context, CommandBuffer& command, const ShaderStageRuntime& stage,
            const PreparedBindings& bindings, bool async) {
 	auto& probes = IndirectGpuArgs::g_probe_ranges;
 	if (!probes.Active() || stage.program == nullptr) {
 		return;
 	}
-	const auto& info  = stage.program->info;
-	const auto  count = std::min(info.buffers.size(), bindings.buffer_sources.size());
+	const auto& info    = stage.program->info;
+	const auto  count   = std::min(info.buffers.size(), bindings.buffer_sources.size());
 	const auto  written = [&](size_t i) {
 		const auto& source = bindings.buffer_sources[i];
 		return (info.buffers[i].written || info.buffers[i].atomic) && source.address != 0 &&
@@ -1735,16 +1743,16 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 		return;
 	}
 	if (g_download == nullptr) {
-		g_download = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
-		                                      MemoryUsage::Download, 0, AllFlags,
-		                                      uint64_t {Slots} * Bytes);
+		g_download =
+		    std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(),
+		                             MemoryUsage::Download, 0, AllFlags, uint64_t {Slots} * Bytes);
 	}
 	auto&      cache = context.GetBufferCache();
 	const auto head  = fmt::format(
-        "[ryprobe] after CS 0x{:016x} #{} frame {} tick {} done {} q{} block 0x{:010x}",
-        stage.program->shader_hash, n, context.GetGpu().GetFrameNum(),
-        context.GetCommandScheduler().CurrentTick(),
-        context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick(), async ? 1 : 0, block);
+	    "[ryprobe] after CS 0x{:016x} #{} frame {} tick {} done {} q{} block 0x{:010x}",
+	    stage.program->shader_hash, n, context.GetGpu().GetFrameNum(),
+	    context.GetCommandScheduler().CurrentTick(),
+	    context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick(), async ? 1 : 0, block);
 	// Every written binding of the dispatch (up to 6): the one over the block from the block on,
 	// the others from their start (a classifier's lists next to its counters).
 	uint32_t taken = 0;
@@ -1756,17 +1764,18 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 		const bool  over   = block >= source.address && block < source.address + source.size;
 		const auto  at     = over ? block : source.address;
 		const auto  bytes  = std::min<uint64_t>(Bytes, source.address + source.size - at) & ~3ull;
-		const auto bind_host = i < bindings.buffers.size()
-		                           ? std::bit_cast<uint64_t>(
-		                                 static_cast<VkBuffer>(bindings.buffers[i].buffer))
-		                           : uint64_t {0};
+		const auto  bind_host =
+		    i < bindings.buffers.size()
+		        ? std::bit_cast<uint64_t>(static_cast<VkBuffer>(bindings.buffers[i].buffer))
+		        : uint64_t {0};
 		const auto bind_off = i < bindings.buffers.size() ? bindings.buffers[i].offset : 0;
-		auto       text     = fmt::format(
-            "{} b{}{} guest 0x{:010x}+0x{:x} bind host 0x{:x}+0x{:x}", head, i,
-            info.buffers[i].atomic ? " atomic" : "", source.address, source.size, bind_host,
-            bind_off);
+		auto text = fmt::format("{} b{}{} guest 0x{:010x}+0x{:x} bind host 0x{:x}+0x{:x}", head, i,
+		                        info.buffers[i].atomic ? " atomic" : "", source.address,
+		                        source.size, bind_host, bind_off);
 		const auto [peek, peek_off] = cache.DebugPeekBuffer(
-		    at, over ? bytes : std::max<uint64_t>(bytes, std::min<uint64_t>(source.size, ListBytes) & ~3ull));
+		    at,
+		    over ? bytes
+		         : std::max<uint64_t>(bytes, std::min<uint64_t>(source.size, ListBytes) & ~3ull));
 		if (peek == nullptr || bytes == 0 || peek_off + bytes > peek->Size()) {
 			std::fprintf(stderr, "%s; cache: none\n", text.c_str());
 			continue;
@@ -1777,10 +1786,9 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 		const auto whole = over ? 0 : std::min<uint64_t>(source.size, ListBytes) & ~3ull;
 		if (whole > Bytes && peek_off + whole <= peek->Size()) {
 			if (g_lists == nullptr) {
-				g_lists = std::make_unique<Buffer>(context.GetGraphics(),
-				                                   context.GetCommandScheduler(),
-				                                   MemoryUsage::Download, 0, AllFlags,
-				                                   uint64_t {ListSlots} * ListBytes);
+				g_lists = std::make_unique<Buffer>(
+				    context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::Download, 0,
+				    AllFlags, uint64_t {ListSlots} * ListBytes);
 			}
 			const auto list_slot = g_next_list++ % ListSlots;
 			g_lists->CopyFrom(command, *peek, peek_off, list_slot * ListBytes, whole);
@@ -1788,17 +1796,18 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 			context.GetCommandScheduler().DeferPriorityOperation(
 			    [list_slot, whole, text = std::move(text)] {
 				    g_lists->Invalidate(list_slot * ListBytes, whole);
-				    const auto* words = reinterpret_cast<const uint32_t*>(
-				        g_lists->Mapped().data() + list_slot * ListBytes);
-				    uint64_t nonzero = 0, last = 0;
+				    const auto* words = reinterpret_cast<const uint32_t*>(g_lists->Mapped().data() +
+				                                                          list_slot * ListBytes);
+				    uint64_t    nonzero = 0, last = 0;
 				    for (uint64_t k = 0; k < whole / 4; k++) {
 					    if (words[k] != 0) {
 						    nonzero++;
 						    last = k;
 					    }
 				    }
-				    std::fprintf(stderr, "%s; gpu list %llu of %llu dwords nonzero, last nonzero "
-				                         "index %llu, first %s\n",
+				    std::fprintf(stderr,
+				                 "%s; gpu list %llu of %llu dwords nonzero, last nonzero "
+				                 "index %llu, first %s\n",
 				                 text.c_str(), static_cast<unsigned long long>(nonzero),
 				                 static_cast<unsigned long long>(whole / 4),
 				                 static_cast<unsigned long long>(last),
@@ -1809,17 +1818,16 @@ void After(RenderContext& context, CommandBuffer& command, const ShaderStageRunt
 		const auto slot = g_next++ % Slots;
 		g_download->CopyFrom(command, *peek, peek_off, slot * Bytes, bytes);
 		taken++;
-		context.GetCommandScheduler().DeferPriorityOperation(
-		    [slot, bytes, text = std::move(text)] {
-			    // No lock: the op may run on this thread while After() holds g_mutex; the
-			    // download buffer is created once and never replaced.
-			    uint32_t words[Bytes / 4] {};
-			    g_download->Invalidate(slot * Bytes, Bytes);
-			    std::memcpy(words, g_download->Mapped().data() + slot * Bytes, bytes);
-			    std::fprintf(stderr, "%s; gpu %s\n", text.c_str(),
-			                 IndirectGpuArgs::FormatWords(words, static_cast<uint32_t>(bytes / 4))
-			                     .c_str());
-		    });
+		context.GetCommandScheduler().DeferPriorityOperation([slot, bytes, text = std::move(text)] {
+			// No lock: the op may run on this thread while After() holds g_mutex; the
+			// download buffer is created once and never replaced.
+			uint32_t words[Bytes / 4] {};
+			g_download->Invalidate(slot * Bytes, Bytes);
+			std::memcpy(words, g_download->Mapped().data() + slot * Bytes, bytes);
+			std::fprintf(
+			    stderr, "%s; gpu %s\n", text.c_str(),
+			    IndirectGpuArgs::FormatWords(words, static_cast<uint32_t>(bytes / 4)).c_str());
+		});
 	}
 }
 } // namespace RyProbe
@@ -2189,8 +2197,8 @@ bool RenderExecutor::UpdateComputeMetaClears(const ShaderComputeInputInfo& input
 				cleared |= meta_cleared;
 				// KYTY_CMASK_MSAA (usa-ratt/KytyPS5-GT7 8a0b6058f): a colour target keeps its
 				// CMASK at the same address as this HTile: the fill still runs for it.
-				// nps5 layerclr: KYTY_CMASK_FILL_CLEAR registers colour CMASK bases too, so the fill
-				// leaves its cleared word in memory and its known-fill record for the bind.
+				// nps5 layerclr: KYTY_CMASK_FILL_CLEAR registers colour CMASK bases too, so the
+				// fill leaves its cleared word in memory and its known-fill record for the bind.
 				if (keep_dispatch != nullptr && meta_cleared &&
 				    (CmaskMsaaEnabled() || CmaskFillClearEnabled()) &&
 				    CmaskFillClear::KeepsFillDispatch(CmaskMsaaEnabled(), CmaskFillClearEnabled(),
@@ -2200,11 +2208,11 @@ bool RenderExecutor::UpdateComputeMetaClears(const ShaderComputeInputInfo& input
 					if (CmaskFillClearEnabled()) {
 						static std::atomic<uint32_t> logged {0};
 						if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
-							std::fprintf(stderr,
-							             "[layerclr] CS %016" PRIx64 " fill 0x%" PRIx64 "+0x%" PRIx64
-							             " of a colour CMASK also matched an HTILE key: kept running\n",
-							             program.shader_hash, descriptor.Base48(),
-							             descriptor.GetSize());
+							std::fprintf(
+							    stderr,
+							    "[layerclr] CS %016" PRIx64 " fill 0x%" PRIx64 "+0x%" PRIx64
+							    " of a colour CMASK also matched an HTILE key: kept running\n",
+							    program.shader_hash, descriptor.Base48(), descriptor.GetSize());
 						}
 					}
 				}
@@ -2325,10 +2333,10 @@ static bool TryFillMappedParts(RenderContext& context, const ShaderComputeInputI
 // fill) with the GPU op that ran last. Raise KYTY_WATCH_RANGE_LINES (default 400). One
 // "[rylight] watch" line per new range.
 struct CsImageWatch {
-	uint64_t                                    hash = 0;
-	uint32_t                                    slot = 0;
+	uint64_t                                     hash = 0;
+	uint32_t                                     slot = 0;
 	std::array<std::pair<uint64_t, uint64_t>, 4> ranges {};
-	uint32_t                                    next = 0;
+	uint32_t                                     next = 0;
 };
 
 static std::vector<CsImageWatch>& CsImageWatches() {
@@ -2385,13 +2393,13 @@ static void NoteCsImageWatch(RenderContext& context, const ShaderComputeInputInf
 		if (std::find(watch.ranges.begin(), watch.ranges.end(), range) != watch.ranges.end()) {
 			continue;
 		}
-		const auto ring        = watch.next++ % watch.ranges.size();
-		watch.ranges[ring]     = range;
+		const auto ring    = watch.next++ % watch.ranges.size();
+		watch.ranges[ring] = range;
 		WatchRange::SetDynamic(static_cast<uint32_t>(e * watch.ranges.size() + ring), range.first,
 		                       range.second);
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "[rylight] watch CS {:016x} t{} 0x{:x}+0x{:x} {} {}x{} (watch slot {}) frame {}\n", hash,
-		    watch.slot, range.first, range.second, vk::to_string(image->backing.format),
+		    "[rylight] watch CS {:016x} t{} 0x{:x}+0x{:x} {} {}x{} (watch slot {}) frame {}\n",
+		    hash, watch.slot, range.first, range.second, vk::to_string(image->backing.format),
 		    image->info.extent.width, image->info.extent.height, e * watch.ranges.size() + ring,
 		    frame));
 	}
@@ -2442,7 +2450,7 @@ static std::vector<CsImageSwap>& CsImageSwaps() {
 
 static void ApplyCsImageSwap(RenderContext& context, const ShaderComputeInputInfo& input,
                              PreparedBindings& bindings) {
-	const auto hash = input.stage.program->shader_hash;
+	const auto  hash   = input.stage.program->shader_hash;
 	const auto& images = input.stage.program->info.images;
 	for (auto& swap: CsImageSwaps()) {
 		if (swap.hash != hash || swap.a >= bindings.images.size() ||
@@ -2450,14 +2458,14 @@ static void ApplyCsImageSwap(RenderContext& context, const ShaderComputeInputInf
 		    swap.b >= images.size() || images[swap.a].written || images[swap.b].written) {
 			continue;
 		}
-		auto&       to   = bindings.images[swap.a];
-		const auto& from = bindings.images[swap.b];
+		auto&       to    = bindings.images[swap.a];
+		const auto& from  = bindings.images[swap.b];
 		auto&       cache = context.GetTextureCache();
 		auto*       ia    = to.image_id ? cache.TryGetImage(to.image_id) : nullptr;
 		auto*       ib    = from.image_id ? cache.TryGetImage(from.image_id) : nullptr;
 		const bool  same  = ia != nullptr && ib != nullptr &&
-		                  ia->backing.format == ib->backing.format &&
-		                  ia->info.extent == ib->info.extent && to.layout == from.layout;
+		                    ia->backing.format == ib->backing.format &&
+		                    ia->info.extent == ib->info.extent && to.layout == from.layout;
 		if (same) {
 			to.image_id   = from.image_id;
 			to.image_view = from.image_view;
@@ -2467,8 +2475,9 @@ static void ApplyCsImageSwap(RenderContext& context, const ShaderComputeInputInf
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "[rylight] swap CS {:016x} t{} <- t{} ({}) 0x{:x} <- 0x{:x} frame {} #{}\n", hash,
 			    swap.a, swap.b, same ? "bound" : "refused: other format, extent or layout",
-			    ia != nullptr ? ia->info.data.address : 0, ib != nullptr ? ib->info.data.address : 0,
-			    context.GetGpu().GetFrameNum(), swap.count));
+			    ia != nullptr ? ia->info.data.address : 0,
+			    ib != nullptr ? ib->info.data.address : 0, context.GetGpu().GetFrameNum(),
+			    swap.count));
 		}
 	}
 }
@@ -2512,18 +2521,18 @@ static void LogCsImages(RenderContext& context, const ShaderComputeInputInfo& in
 		return value != nullptr ? std::strtoull(value, nullptr, 0) : 400ull;
 	}();
 	static std::atomic<uint64_t> lines {0};
-	const auto frame = static_cast<uint64_t>(context.GetGpu().GetFrameNum());
+	const auto                   frame = static_cast<uint64_t>(context.GetGpu().GetFrameNum());
 	if (frame < after || lines.load(std::memory_order_relaxed) >= limit) {
 		return;
 	}
 	lines.fetch_add(1, std::memory_order_relaxed);
-	std::string text = fmt::format("[rylight] cs-images {:016x} frame {}", hash, frame);
+	std::string text      = fmt::format("[rylight] cs-images {:016x} frame {}", hash, frame);
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
 	for (size_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
 		const auto t = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
-		text += fmt::format(" t{}{}=0x{:x}", i, program.info.images[i].written ? "w" : "",
-		                    t.Base40());
+		text +=
+		    fmt::format(" t{}{}=0x{:x}", i, program.info.images[i].written ? "w" : "", t.Base40());
 	}
 	text += " ud";
 	for (size_t i = 0; i < resources.user_data.size() && i < 8; i++) {
@@ -2545,8 +2554,8 @@ static Buffer* PrefillScratch(RenderContext& context, uint32_t word, uint64_t ra
 	}
 	const auto bytes = MetaReadState::ScratchBytes(range);
 	// Never freed: a smaller predecessor may still be read by recorded work (they stay few).
-	auto* buffer = new Buffer(context.GetGraphics(), context.GetCommandScheduler(),
-	                          MemoryUsage::Upload, 0, AllFlags, bytes);
+	auto*      buffer = new Buffer(context.GetGraphics(), context.GetCommandScheduler(),
+	                               MemoryUsage::Upload, 0, AllFlags, bytes);
 	const auto mapped = buffer->Mapped();
 	if (buffer->Handle() == nullptr || mapped.size() < bytes) {
 		static std::atomic<uint32_t> failed {0};
@@ -2592,9 +2601,9 @@ static void ApplyCsPrefill(RenderContext& context, const ShaderComputeInputInfo&
 	};
 	static std::mutex                           log_mutex;
 	static std::unordered_map<uint64_t, Logged> logged;
-	auto&       textures = context.GetTextureCache();
-	const auto  count    = std::min({program.info.buffers.size(), bindings.buffers.size(),
-	                                 bindings.buffer_sources.size()});
+	auto&                                       textures = context.GetTextureCache();
+	const auto                                  count    = std::min(
+	    {program.info.buffers.size(), bindings.buffers.size(), bindings.buffer_sources.size()});
 	for (const auto& entry: list.entries) {
 		if (entry.hash != program.shader_hash) {
 			continue;
@@ -2608,8 +2617,8 @@ static void ApplyCsPrefill(RenderContext& context, const ShaderComputeInputInfo&
 			const auto& source   = bindings.buffer_sources[entry.buffer];
 			auto&       bound    = bindings.buffers[entry.buffer];
 			base                 = source.address;
-			range = source.address != 0 && source.size != 0 ? bound.range : 0;
-			skip  = MetaReadState::PrefillDecision(
+			range                = source.address != 0 && source.size != 0 ? bound.range : 0;
+			skip                 = MetaReadState::PrefillDecision(
 			    resource.read, resource.written || resource.atomic, range, entry.size);
 			if (skip == MetaReadState::PrefillSkip::None) {
 				auto* scratch = PrefillScratch(context, entry.word, range);
@@ -2630,7 +2639,8 @@ static void ApplyCsPrefill(RenderContext& context, const ShaderComputeInputInfo&
 		bool print = false;
 		{
 			std::scoped_lock lock(log_mutex);
-			auto& state = logged[(program.shader_hash * 1031u + entry.buffer) ^ (entry.size * 0x9e3779b97f4a7c15ull)];
+			auto&            state = logged[(program.shader_hash * 1031u + entry.buffer) ^
+			                                (entry.size * 0x9e3779b97f4a7c15ull)];
 			if (state.lines < 8 && (state.base != base || state.size != range)) {
 				state.base = base;
 				state.size = range;
@@ -2828,7 +2838,8 @@ static bool ResolveComputeBufferCopy(const ShaderComputeInputInfo& input, uint32
 // temporal filter still scheduled after its injection pass was switched off by a title option):
 // on the console that input is whatever the transient memory held; here it is a defined value.
 // One "[rylight] input-zero" line per entry at first use, then every 4096th.
-// nps5 rayreview: one line per set list switch, naming refused items and items past the cap (metaReadState.h ReportList).
+// nps5 rayreview: one line per set list switch, naming refused items and items past the cap
+// (metaReadState.h ReportList).
 template <typename Parse>
 static void ReportCsList(const char* name, size_t cap, Parse&& parse) {
 	const char* text = std::getenv(name);
@@ -2861,8 +2872,8 @@ static const MetaReadState::UnlessWrittenSetup& CsFillUnlessWritten() {
 	                                      std::getenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_BY"));
 	return setup;
 }
-static Live::Switch g_fill_unless_pause("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE",
-                                        Live::ParseDefaultOff);
+static Live::Switch                 g_fill_unless_pause("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN_PAUSE",
+                                                        Live::ParseDefaultOff);
 static MetaReadState::CsWriteMarks& CsFrameWrites() {
 	static MetaReadState::CsWriteMarks marks; // GPU thread only
 	return marks;
@@ -2900,10 +2911,10 @@ static bool CsFillYield(Entry& entry, const char* what, uint64_t address, uint64
 		return false;
 	}
 	const bool     paused = g_fill_unless_pause.On();
-	const uint64_t writer = MetaReadState::FillYieldsTo(setup, CsFrameWrites(), paused, entry.hash,
-	                                                    address, frame);
-	const bool     yield =
-	    !paused && MetaReadState::FillHoldYield(writer, frame, CsFillHoldFrames(), entry.last_yield);
+	const uint64_t writer =
+	    MetaReadState::FillYieldsTo(setup, CsFrameWrites(), paused, entry.hash, address, frame);
+	const bool yield = !paused && MetaReadState::FillHoldYield(writer, frame, CsFillHoldFrames(),
+	                                                           entry.last_yield);
 	if (yield && writer == 0) {
 		entry.holds++;
 	}
@@ -2932,9 +2943,9 @@ static bool CsFillYield(Entry& entry, const char* what, uint64_t address, uint64
 	}
 	entry.yielding = yield;
 	if (yield && entry.yields++ % 4096u == 4095u) {
-		Log::WriteToConsoleAndLog(fmt::format("[ryfog] {} CS {:016x} t{} yields {} (by hold {}) frame {}\n",
-		                                      what, entry.hash, entry.slot, entry.yields, entry.holds,
-		                                      frame));
+		Log::WriteToConsoleAndLog(
+		    fmt::format("[ryfog] {} CS {:016x} t{} yields {} (by hold {}) frame {}\n", what,
+		                entry.hash, entry.slot, entry.yields, entry.holds, frame));
 	}
 	return yield;
 }
@@ -2944,9 +2955,10 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 	const auto& resources = *input.stage.resources;
 	auto&       cache     = command.GetContext().GetTextureCache();
 	for (auto& entry: CsInputZeros()) {
-		if (!MetaReadState::InputZeroApplies(
-		        entry, program.shader_hash, program.info.images.size(), resources.images.size(),
-		        entry.slot < program.info.images.size() && program.info.images[entry.slot].written)) {
+		if (!MetaReadState::InputZeroApplies(entry, program.shader_hash, program.info.images.size(),
+		                                     resources.images.size(),
+		                                     entry.slot < program.info.images.size() &&
+		                                         program.info.images[entry.slot].written)) {
 			continue;
 		}
 		const auto descriptor =
@@ -2955,13 +2967,14 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 			continue;
 		}
 		// nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN: the real producer wrote it this frame
-		if (CsFillYield(entry, "input-zero", descriptor.Base40(), m_context.GetGpu().GetFrameNum())) {
+		if (CsFillYield(entry, "input-zero", descriptor.Base40(),
+		                m_context.GetGpu().GetFrameNum())) {
 			continue;
 		}
 		const auto binding =
 		    ResolveTexture(program.info.images[entry.slot], resources.images[entry.slot]);
-		bool        cleared = false;
-		uint64_t    address = 0;
+		bool     cleared = false;
+		uint64_t address = 0;
 		{
 			std::scoped_lock lock {cache.m_lock};
 			const auto&      image = cache.GetImage(binding.image_id);
@@ -2986,15 +2999,15 @@ void RenderExecutor::RunCsInputZero(const ShaderComputeInputInfo& input, Command
 	}
 }
 
-// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...]
-// (diagnostic, default off, read once, at most 16 entries; metaReadState.h): before each direct
-// and indirect dispatch of a listed program, the image bound at the listed read-only slot is
-// cleared to the raw clear words through the texture cache, as if a producer pass had written
-// that value. KYTY_CS_INPUT_FILL_GATE=<dir>: an entry with @<gate> acts only while <dir>/<gate>
-// exists (checked once per guest frame), so one run can show the picture with and without it.
-// For an input whose producer the title dropped (PPSA34056 under -noraytracing: the per-pixel GI image
-// of the tile-lighting kernels is never traced). One "[rylight8] input-fill" line per entry at
-// first use, then every 4096th.
+// nps5 rylight8 KYTY_CS_INPUT_FILL=<cs hash>:<image
+// slot>:<w0>[:<w1>[:<w2>[:<w3>]]][/<first>[-<last>]][@<gate>][,...] (diagnostic, default off, read
+// once, at most 16 entries; metaReadState.h): before each direct and indirect dispatch of a listed
+// program, the image bound at the listed read-only slot is cleared to the raw clear words through
+// the texture cache, as if a producer pass had written that value. KYTY_CS_INPUT_FILL_GATE=<dir>:
+// an entry with @<gate> acts only while <dir>/<gate> exists (checked once per guest frame), so one
+// run can show the picture with and without it. For an input whose producer the title dropped
+// (PPSA34056 under -noraytracing: the per-pixel GI image of the tile-lighting kernels is never
+// traced). One "[rylight8] input-fill" line per entry at first use, then every 4096th.
 static std::vector<MetaReadState::InputFillEntry>& CsInputFills() {
 	static std::vector<MetaReadState::InputFillEntry> entries = [] {
 		ReportCsList("KYTY_CS_INPUT_FILL", 16, MetaReadState::ParseInputFill);
@@ -3019,13 +3032,13 @@ static bool CsInputFillGateOpen(const std::string& gate, uint64_t frame) {
 		bool     open  = false;
 	};
 	static std::unordered_map<std::string, State> states; // GPU thread only
-	auto& state = states[gate];
+	auto&                                         state = states[gate];
 	if (state.frame != frame) {
 		std::error_code error;
 		const bool      open = std::filesystem::exists(std::filesystem::path(dir) / gate, error);
 		if (open != state.open) {
-			Log::WriteToConsoleAndLog(fmt::format("[rylight8] input-fill gate {} {} frame {}\n", gate,
-			                                      open ? "open" : "closed", frame));
+			Log::WriteToConsoleAndLog(fmt::format("[rylight8] input-fill gate {} {} frame {}\n",
+			                                      gate, open ? "open" : "closed", frame));
 		}
 		state.open  = open;
 		state.frame = frame;
@@ -3033,10 +3046,11 @@ static bool CsInputFillGateOpen(const std::string& gate, uint64_t frame) {
 	return state.open;
 }
 
-// nps5 rycs KYTY_CS_SKIP_FILL=<cs hash>:<written image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
-// (default off, read once, at most 16 entries; metaReadState.h SkipFillApplies / PlanSkipFill): a
-// listed program is not dispatched; each listed written image is cleared to the raw words through
-// the texture cache instead (KYTY_CS_INPUT_FILL_GATE gates @<gate> entries as for input fills).
+// nps5 rycs KYTY_CS_SKIP_FILL=<cs hash>:<written image
+// slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...] (default off, read once, at most 16 entries;
+// metaReadState.h SkipFillApplies / PlanSkipFill): a listed program is not dispatched; each listed
+// written image is cleared to the raw words through the texture cache instead
+// (KYTY_CS_INPUT_FILL_GATE gates @<gate> entries as for input fills).
 // KYTY_CS_INPUT_FILL_AFTER_SKIP=1: a KYTY_CS_INPUT_FILL entry leaves out its clear when a skip fill
 // already cleared the same image with the same words in this guest frame (SkipFillMarks). One
 // "[rycs] skip-fill" line per entry at first use, then every 4096th.
@@ -3116,14 +3130,14 @@ void RenderExecutor::RunCsInputFill(const ShaderComputeInputInfo& input, Command
 			address                = image.info.data.address;
 			format                 = vk::to_string(image.backing.format);
 			// ryfog3: optional layer / slice range (whole image by default)
-			span = MetaReadState::InputFillLayers(
-			    entry, image.info.IsVolume() ? std::max(image.info.extent.depth, 1u)
-			                                 : image.backing.layers);
+			span = MetaReadState::InputFillLayers(entry, image.info.IsVolume()
+			                                                 ? std::max(image.info.extent.depth, 1u)
+			                                                 : image.backing.layers);
 			if (!image.info.IsDepth() && span.count != 0) {
 				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0,
 				                                       image.info.resources.levels, span.base,
 				                                       span.count};
-				vk::ClearValue clear {};
+				vk::ClearValue                  clear {};
 				for (uint32_t k = 0; k < 4; k++) {
 					clear.color.uint32[k] = entry.words[k]; // raw words: float bits or integers
 				}
@@ -3163,8 +3177,9 @@ bool RenderExecutor::RunCsSkipFill(const ShaderComputeInputInfo& input, CommandB
 	auto& cache = command.GetContext().GetTextureCache();
 	bool  all   = true;
 	for (const size_t index: plan) {
-		auto&      entry      = list[index];
-		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
+		auto&      entry = list[index];
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderTextureResource>(resources.images[entry.slot]);
 		bool        cleared = false;
 		uint64_t    address = 0;
 		std::string format;
@@ -3357,10 +3372,10 @@ static void BackAddressBases(RenderContext& context, const ShaderStageRuntime& s
 	}
 	const auto& flat      = stage.resources->flattened_srt;
 	const auto  addresses = AddressBases::Addresses(
-        std::span<const uint32_t>(flat.data(), flat.size()),
-        std::span<const std::array<uint32_t, 2>>(stage.program->info.address_bases.data(),
-                                                 stage.program->info.address_bases.size()),
-        BufferCache::CACHING_PAGESIZE);
+	    std::span<const uint32_t>(flat.data(), flat.size()),
+	    std::span<const std::array<uint32_t, 2>>(stage.program->info.address_bases.data(),
+	                                             stage.program->info.address_bases.size()),
+	    BufferCache::CACHING_PAGESIZE);
 	uint32_t backed = 0;
 	for (const auto address: addresses) {
 		if (context.IsMapped(address, 1)) {
@@ -3935,12 +3950,13 @@ static void BundleLogNoProgram(const char* path, const Cs& cs, Cache& cache, uin
 	BundleHex("out-trailer", out + 8u + n * r, std::min(tail, 256u));
 }
 
-// nps5 ryfence KYTY_BDA_FENCE (cache/bdaFence.h): the values of a BDA-writing dispatch's host-checked
-// slice sources at record time; none when the switch is off or the program has no fence info.
+// nps5 ryfence KYTY_BDA_FENCE (cache/bdaFence.h): the values of a BDA-writing dispatch's
+// host-checked slice sources at record time; none when the switch is off or the program has no
+// fence info.
 template <typename InputInfo>
-static std::optional<BdaFence::Context> BdaFenceContextOf(BufferCache& cache, const InputInfo& input_info,
-                                                          const std::array<uint32_t, 3>& groups,
-                                                          bool groups_known) {
+static std::optional<BdaFence::Context>
+BdaFenceContextOf(BufferCache& cache, const InputInfo& input_info,
+                  const std::array<uint32_t, 3>& groups, bool groups_known) {
 	const auto* program = input_info.stage.program;
 	if (BufferCache::BdaFenceMode() == BdaFence::Mode::Off || program == nullptr ||
 	    program->info.bda_fence.empty() || input_info.stage.resources == nullptr) {
@@ -3954,7 +3970,8 @@ static std::optional<BdaFence::Context> BdaFenceContextOf(BufferCache& cache, co
 	return BdaFence::MakeContext(
 	    *info, resources.user_data, resources.flattened_srt, groups, groups_known,
 	    [&](uint32_t binding, std::array<uint32_t, 4>& words) {
-		    if (binding >= resources.buffers.size() || resources.buffers[binding].dword_count < 4u) {
+		    if (binding >= resources.buffers.size() ||
+		        resources.buffers[binding].dword_count < 4u) {
 			    return false;
 		    }
 		    std::copy_n(resources.buffers[binding].dwords.begin(), 4, words.begin());
@@ -4234,7 +4251,8 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL
 	}
-	if (CsFillUnlessWritten().Enabled()) [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
+	if (CsFillUnlessWritten().Enabled())
+	    [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
 		CsNoteImageWrites(input_info, m_context.GetGpu().GetFrameNum());
 	}
 	if (step == nullptr && TryFillMappedParts(m_context, input_info, thread_group_x, thread_group_y,
@@ -4926,9 +4944,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	if (program.info.bda_writes) {
 		// nps5 ryfence KYTY_BDA_FENCE: the record-time context of the certificate (a partitioned
 		// dispatch's workgroup ids are not the whole grid: no dispatch size then).
-		const auto fence_context = BdaFenceContextOf(m_context.GetBufferCache(), input_info,
-		                                             {thread_group_x, thread_group_y, thread_group_z},
-		                                             step == nullptr);
+		const auto fence_context =
+		    BdaFenceContextOf(m_context.GetBufferCache(), input_info,
+		                      {thread_group_x, thread_group_y, thread_group_z}, step == nullptr);
 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash, &program.info.bda_fence,
 		                                           fence_context ? &*fence_context : nullptr);
 	}
@@ -4949,8 +4967,8 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 		                             mode, known_descriptor, known_value, known_size)) {
 			m_context.GetBufferCache().RecordKnownFill(known_descriptor.Base48(), known_size,
 			                                           known_value);
-			// nps5 layerclr KYTY_CMASK_FILL_CLEAR: the fills of registered colour CMASK ranges (first
-			// 32 distinct base/word pairs).
+			// nps5 layerclr KYTY_CMASK_FILL_CLEAR: the fills of registered colour CMASK ranges
+			// (first 32 distinct base/word pairs).
 			if (CmaskFillClearEnabled() &&
 			    m_context.GetTextureCache().IsColorMeta(known_descriptor.Base48())) [[unlikely]] {
 				static std::mutex                   mutex;
@@ -5084,8 +5102,8 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	// pending for, read from guest memory, with a zero group count: the dispatch does nothing.
 	if (g_skip_empty_indirect.Get() != 0) {
 		vk::DispatchIndirectCommand args {};
-		const auto source = IndirectArgsSource(m_context, args_addr, sizeof(args));
-		const bool read   = source == IndirectGpuArgs::Source::Backing &&
+		const auto                  source = IndirectArgsSource(m_context, args_addr, sizeof(args));
+		const bool read = source == IndirectGpuArgs::Source::Backing &&
 		                  LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
 		if (IndirectGpuArgs::SkipEmpty(source, read, args.x, args.y, args.z)) {
 			g_overlap_empty_indirect.fetch_add(1, std::memory_order_relaxed);
@@ -5126,13 +5144,14 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 		// not read), and the program asked for them, synchronize the arguments and retry once.
 		const bool workgroup_images = ShaderRecompiler::GetCodegenOptions().workgroup_images;
 		// synced: right after SynchronizeGpuBackingForRead (the backing holds the GPU's bytes).
-		const auto read_counts      = [&](bool synced) {
+		const auto read_counts = [&](bool synced) {
 			vk::DispatchIndirectCommand args {};
-			const bool from_backing =
+			const bool                  from_backing =
 			    synced ? IndirectArgsCleanForBackingRead(m_context, args_addr, sizeof(args))
 			           : IndirectArgsSource(m_context, args_addr, sizeof(args)) ==
 			                 IndirectGpuArgs::Source::Backing;
-			if (!from_backing || !LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+			if (!from_backing ||
+			    !LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
 				return false;
 			}
 			input_info.workgroup_counts[0] = args.x;
@@ -5251,7 +5270,8 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	if (!CsInputFills().empty()) [[unlikely]] {
 		RunCsInputFill(input_info, buffer); // nps5 rylight8 KYTY_CS_INPUT_FILL (indirect too)
 	}
-	if (CsFillUnlessWritten().Enabled()) [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
+	if (CsFillUnlessWritten().Enabled())
+	    [[unlikely]] { // nps5 ryfog KYTY_CS_INPUT_FILL_UNLESS_WRITTEN
 		CsNoteImageWrites(input_info, m_context.GetGpu().GetFrameNum());
 	}
 	const bool rt_kernel    = input_info.stage.program->info.uses_bvh;
@@ -5542,10 +5562,9 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 				info.backing[0] = backing.x;
 				info.backing[1] = backing.y;
 				info.backing[2] = backing.z;
-				info.dirty      = m_context.GetBufferCache().HasGpuDirtyBytes(args_addr,
-				                                                              sizeof(backing));
-				info.clean      = IndirectArgsCleanForBackingRead(m_context, args_addr,
-				                                                  sizeof(backing));
+				info.dirty =
+				    m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(backing));
+				info.clean = IndirectArgsCleanForBackingRead(m_context, args_addr, sizeof(backing));
 				info.gpu_touched = IndirectGpuArgs::ArgsGpuTouched(args_addr, sizeof(backing));
 				std::array<IndirectGpuArgs::Writer, 4> writers {};
 				size_t                                 found = 0;
@@ -5554,12 +5573,12 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 					info.ordinal = g_gpu_args_writers.Ordinal();
 					found        = g_gpu_args_writers.Find(args_addr, sizeof(backing), writers);
 				}
-				info.writers = std::span<const IndirectGpuArgs::Writer>(writers.data(), found);
+				info.writers     = std::span<const IndirectGpuArgs::Writer>(writers.data(), found);
 				info.host        = HostBits(args_buffer->Handle());
 				info.host_offset = args_offset;
 				info.tick        = m_context.GetCommandScheduler().CurrentTick();
-				info.gpu_tick    = m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
-				info.async       = async_compute;
+				info.gpu_tick = m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
+				info.async    = async_compute;
 				if (IndirectGpuArgs::g_probe_ranges.Add(args_addr)) {
 					std::fprintf(stderr, "[ryprobe] watching record block 0x%010" PRIx64 "\n",
 					             args_addr & ~uint64_t {63});

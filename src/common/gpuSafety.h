@@ -61,9 +61,10 @@ inline void NoteSubmit(uint64_t tick, uint64_t submit, uint32_t op, uint32_t arg
 // tolerant: no allocation (snprintf of integers only).
 size_t FormatRing(char* buf, size_t cap, size_t max) noexcept;
 
-// nps5 ryrtfault2: one extra report the SIGUSR2 handler writes after the submission ring (fd 2), e.g. the
-// KYTY_DEVLOST_RING draws/dispatches, so a GPU hang (which ends in kk-safe's _exit(70), not in Kyty's device-loss
-// path) names the work in flight too. The note runs in the signal handler: no allocation, write(2) only.
+// nps5 ryrtfault2: one extra report the SIGUSR2 handler writes after the submission ring (fd 2),
+// e.g. the KYTY_DEVLOST_RING draws/dispatches, so a GPU hang (which ends in kk-safe's _exit(70),
+// not in Kyty's device-loss path) names the work in flight too. The note runs in the signal
+// handler: no allocation, write(2) only.
 using WatchdogNote = void (*)(int fd);
 void SetWatchdogNote(WatchdogNote note) noexcept;
 

@@ -1133,14 +1133,15 @@ struct CodegenOptions {
 	// every float compare (cmp: selects, kills, branches, loop bounds) and of the data of every
 	// buffer/image/address store (stores: resources a later pass or frame reads back).
 	uint8_t gpu_accuracy_extra = 0; // bit 0 cmp, bit 1 stores
-	// KYTY_BDA_FENCE=verify|1 (default 0; nps5 rysettle design E): a program that writes through BDA
-	// (bda_writes) and whose store V# selection the static slice (ir/passes/BdaWriteSlice.h) proves
-	// host-checkable logs a witness of the words the selection read and the V#s its stores go through
-	// into the fault buffer (BufferCache::BDA_FENCE_WITNESS_WORD); the renderer turns the witness into
-	// a certificate and a fence for the next dispatch of the program (renderer/cache/bdaFence.h).
-	// verify and 1 emit the same code (one fingerprint tag); they differ only in the renderer.
-	// 1 = verify, 2 = on. KYTY_BDA_FENCE_DIAG=1|2 (diagnostic only, not in the fingerprint) logs the
-	// slice of every BDA-writing program (2: every witnessed load).
+	// KYTY_BDA_FENCE=verify|1 (default 0; nps5 rysettle design E): a program that writes through
+	// BDA (bda_writes) and whose store V# selection the static slice (ir/passes/BdaWriteSlice.h)
+	// proves host-checkable logs a witness of the words the selection read and the V#s its stores
+	// go through into the fault buffer (BufferCache::BDA_FENCE_WITNESS_WORD); the renderer turns
+	// the witness into a certificate and a fence for the next dispatch of the program
+	// (renderer/cache/bdaFence.h). verify and 1 emit the same code (one fingerprint tag); they
+	// differ only in the renderer. 1 = verify, 2 = on. KYTY_BDA_FENCE_DIAG=1|2 (diagnostic only,
+	// not in the fingerprint) logs the slice of every BDA-writing program (2: every witnessed
+	// load).
 	uint8_t bda_fence = 0;
 };
 inline constexpr uint8_t SelectorKeysBitscan     = 1u;

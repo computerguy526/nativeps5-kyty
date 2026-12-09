@@ -38,8 +38,8 @@ struct Entry {
 
 class Tally {
 public:
-	// A certunclean fallback whose first refused range is [begin, begin + size) for `reasons` (0: none
-	// refused now).
+	// A certunclean fallback whose first refused range is [begin, begin + size) for `reasons` (0:
+	// none refused now).
 	void Note(uint64_t begin, uint64_t size, uint32_t reasons, uint64_t now_ns) {
 		m_failures++;
 		m_by_reason[reasons & 7u]++;
@@ -73,8 +73,9 @@ public:
 			all.push_back(e);
 		}
 		std::sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) {
-			return a.count != b.count ? a.count > b.count
-			                          : (a.block != b.block ? a.block < b.block : a.reasons < b.reasons);
+			return a.count != b.count
+			           ? a.count > b.count
+			           : (a.block != b.block ? a.block < b.block : a.reasons < b.reasons);
 		});
 		if (all.size() > n) {
 			all.resize(n);
@@ -94,7 +95,7 @@ public:
 
 private:
 	static constexpr size_t MaxRemembered = 65536;
-	static uint64_t         Key(uint64_t block, uint32_t reasons) { return (block << 3u) | (reasons & 7u); }
+	static uint64_t Key(uint64_t block, uint32_t reasons) { return (block << 3u) | (reasons & 7u); }
 
 	std::unordered_map<uint64_t, Entry>    m_entries;
 	std::unordered_map<uint64_t, uint64_t> m_first_seen;
@@ -104,8 +105,9 @@ private:
 
 // "dirty|pub|image" or "clean-now".
 [[nodiscard]] inline const char* ReasonName(uint32_t reasons) noexcept {
-	static const char* const names[8] = {"clean-now",   "dirty",        "pub",        "dirty|pub",
-	                                     "image",       "dirty|image",  "pub|image",  "dirty|pub|image"};
+	static const char* const names[8] = {"clean-now", "dirty",          "pub",
+	                                     "dirty|pub", "image",          "dirty|image",
+	                                     "pub|image", "dirty|pub|image"};
 	return names[reasons & 7u];
 }
 

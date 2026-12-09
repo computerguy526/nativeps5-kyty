@@ -46,11 +46,10 @@
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
-#include <magic_enum.hpp>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <magic_enum.hpp>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -65,8 +64,8 @@ namespace Libs::Graphics::KillExits {
 // The parsed switch value: `*` / `auto` (every pixel program), a list of 64-bit hex hashes, or an
 // explicit off (`0`, `off`, `none`: empty, `off` set).
 struct List {
-	bool                  all = false;
-	bool                  off = false; // nps5 rylevels: the value said off (an empty list either way)
+	bool all = false;
+	bool off = false; // nps5 rylevels: the value said off (an empty list either way)
 	std::vector<uint64_t> hashes;
 
 	[[nodiscard]] bool Empty() const { return !all && hashes.empty(); }
@@ -193,8 +192,8 @@ private:
 
 struct Result {
 	bool                  applied = false;
-	std::vector<uint32_t> code;   // the rewritten words when applied
-	std::string           reason; // why it was not applied
+	std::vector<uint32_t> code;              // the rewritten words when applied
+	std::string           reason;            // why it was not applied
 	uint32_t              sites         = 0; // kill branches
 	uint32_t              loop_sites    = 0; // of them inside loops (now S_NOP)
 	uint32_t              gateways      = 0;
@@ -277,17 +276,20 @@ inline int SccUse(const SR::Decoder::Instruction& inst) {
 	switch (inst.family) {
 		case Family::SOPC: return 1;
 		case Family::SOPP:
-			return inst.opcode == Opcode::S_CBRANCH_SCC0 || inst.opcode == Opcode::S_CBRANCH_SCC1 ? -1
-			                                                                                      : 0;
+			return inst.opcode == Opcode::S_CBRANCH_SCC0 || inst.opcode == Opcode::S_CBRANCH_SCC1
+			           ? -1
+			           : 0;
 		case Family::SOP1:
 		case Family::SOP2:
 		case Family::SOPK:
 			if (NameStarts(inst.opcode, {"S_CSELECT", "S_CMOV", "S_ADDC", "S_SUBB"})) return -1;
 			if (NameStarts(inst.opcode,
-			               {"S_AND_", "S_OR_", "S_XOR_", "S_ANDN2_", "S_ORN2_", "S_NAND_", "S_NOR_",
-			                "S_XNOR_", "S_ADD_U32", "S_ADD_I32", "S_SUB_U32", "S_SUB_I32", "S_LSHL",
-			                "S_LSHR", "S_ASHR", "S_BFE_", "S_MIN_", "S_MAX_", "S_CMPK_", "S_NOT_",
-			                "S_BCNT", "S_WQM_", "S_ABS_", "S_ABSDIFF", "S_ADDK_", "S_QUADMASK"})) {
+			               {"S_AND_",    "S_OR_",     "S_XOR_",  "S_ANDN2_",  "S_ORN2_",
+			                "S_NAND_",   "S_NOR_",    "S_XNOR_", "S_ADD_U32", "S_ADD_I32",
+			                "S_SUB_U32", "S_SUB_I32", "S_LSHL",  "S_LSHR",    "S_ASHR",
+			                "S_BFE_",    "S_MIN_",    "S_MAX_",  "S_CMPK_",   "S_NOT_",
+			                "S_BCNT",    "S_WQM_",    "S_ABS_",  "S_ABSDIFF", "S_ADDK_",
+			                "S_QUADMASK"})) {
 				return 1;
 			}
 			if (NameStarts(inst.opcode, {"S_MOV_", "S_MOVK_", "S_MUL_I32", "S_GETREG", "S_BREV",
@@ -349,7 +351,7 @@ inline bool Structures(std::span<const uint32_t> code, uint32_t* blocks = nullpt
 inline Result Split(std::span<const uint32_t> code) {
 	namespace SR = ShaderRecompiler;
 	using namespace detail;
-	Result result;
+	Result     result;
 	const auto refuse = [&](const char* why) {
 		result.reason = why;
 		return result;
@@ -363,7 +365,8 @@ inline Result Split(std::span<const uint32_t> code) {
 			return refuse("an instruction the decoder does not know");
 		}
 		if (inst.opcode == Opcode::S_GETPC_B64 || inst.opcode == Opcode::S_SETPC_B64 ||
-		    inst.opcode == Opcode::S_SUBVECTOR_LOOP_BEGIN || inst.opcode == Opcode::S_SUBVECTOR_LOOP_END) {
+		    inst.opcode == Opcode::S_SUBVECTOR_LOOP_BEGIN ||
+		    inst.opcode == Opcode::S_SUBVECTOR_LOOP_END) {
 			return refuse("pc-relative code other than direct branches");
 		}
 	}
@@ -381,7 +384,8 @@ inline Result Split(std::span<const uint32_t> code) {
 	// Kill tails, and the kill branches into them.
 	std::vector<uint32_t> tails;
 	for (const auto& block: graph.blocks) {
-		if (block.inst_end > block.inst_begin && IsKillTail(program, block)) tails.push_back(block.id);
+		if (block.inst_end > block.inst_begin && IsKillTail(program, block))
+			tails.push_back(block.id);
 	}
 	if (tails.empty()) return refuse("no kill tail");
 	struct Site {
@@ -423,7 +427,8 @@ inline Result Split(std::span<const uint32_t> code) {
 	if (sites.empty()) return refuse("no kill branch");
 	for (const auto tail: tails) {
 		for (const auto pred: graph.FindBlock(tail)->predecessors) {
-			if (std::ranges::none_of(sites, [&](const Site& s) { return s.block == pred && s.tail == tail; })) {
+			if (std::ranges::none_of(
+			        sites, [&](const Site& s) { return s.block == pred && s.tail == tail; })) {
 				return refuse("a kill tail entered other than by a kill branch");
 			}
 		}
@@ -443,10 +448,11 @@ inline Result Split(std::span<const uint32_t> code) {
 			    })) {
 				continue;
 			}
-			if (std::ranges::any_of(sites, [&](const Site& s) { return s.branch == i + 1u; })) continue;
-			if (init == UINT32_MAX && inst.opcode == Opcode::S_MOV_B64 && IsSgpr(inst.dst, live_mask) &&
-			    inst.src0.kind == OperandKind::ExecLo && entry != nullptr && i >= entry->inst_begin &&
-			    i < entry->inst_end) {
+			if (std::ranges::any_of(sites, [&](const Site& s) { return s.branch == i + 1u; }))
+				continue;
+			if (init == UINT32_MAX && inst.opcode == Opcode::S_MOV_B64 &&
+			    IsSgpr(inst.dst, live_mask) && inst.src0.kind == OperandKind::ExecLo &&
+			    entry != nullptr && i >= entry->inst_begin && i < entry->inst_end) {
 				init = i;
 				continue;
 			}
@@ -467,17 +473,19 @@ inline Result Split(std::span<const uint32_t> code) {
 	for (const auto& site: sites) {
 		if (site.loop < 0) continue;
 		result.loop_sites++;
-		if (std::ranges::any_of(gateways, [&](const Gateway& g) { return g.loop == site.loop; })) continue;
+		if (std::ranges::any_of(gateways, [&](const Gateway& g) { return g.loop == site.loop; }))
+			continue;
 		const auto& loop    = graph.natural_loops[static_cast<size_t>(site.loop)];
 		const auto  in_loop = [&](uint32_t id) {
-            return std::ranges::find(loop.body_blocks, id) != loop.body_blocks.end();
+			return std::ranges::find(loop.body_blocks, id) != loop.body_blocks.end();
 		};
 		uint32_t exits = 0;
 		Gateway  gateway {.loop = site.loop, .tail = site.tail};
 		for (const auto id: loop.body_blocks) {
 			const auto* block = graph.FindBlock(id);
 			for (uint32_t i = block->inst_begin; i < block->inst_end; i++) {
-				if (HasSideEffect(program.instructions[i])) return refuse("a side effect in a loop with a kill branch");
+				if (HasSideEffect(program.instructions[i]))
+					return refuse("a side effect in a loop with a kill branch");
 			}
 			for (const auto succ: block->successors) {
 				if (in_loop(succ) || std::ranges::find(tails, succ) != tails.end()) continue;
@@ -502,7 +510,8 @@ inline Result Split(std::span<const uint32_t> code) {
 		     next != nullptr && i < next->inst_end && use == 0; i++) {
 			use = SccUse(program.instructions[i]);
 		}
-		if (next == nullptr || use != 1) return refuse("SCC may be read after an in-loop kill branch");
+		if (next == nullptr || use != 1)
+			return refuse("SCC may be read after an in-loop kill branch");
 	}
 
 	// Layout. Every original instruction is copied in order; a gateway X and its K' go right
@@ -522,9 +531,10 @@ inline Result Split(std::span<const uint32_t> code) {
 	const auto tail_words = [&](uint32_t tail) {
 		const auto* block = graph.FindBlock(tail);
 		return std::span<const uint32_t>(code).subspan(block->start_pc / 4u,
-		                                                (block->end_pc - block->start_pc) / 4u);
+		                                               (block->end_pc - block->start_pc) / 4u);
 	};
-	std::vector<uint32_t> insert_words(program.instructions.size() + 1, 0); // words placed before index i
+	std::vector<uint32_t> insert_words(program.instructions.size() + 1,
+	                                   0); // words placed before index i
 	for (const auto& gateway: gateways) {
 		const auto at = index_at(gateway.target_pc);
 		if (at <= 0) return refuse("no instruction at a loop exit target");
@@ -532,17 +542,20 @@ inline Result Split(std::span<const uint32_t> code) {
 		if (before.opcode != Opcode::S_BRANCH && before.opcode != Opcode::S_ENDPGM) {
 			return refuse("a loop exit target entered by fall-through");
 		}
-		if (insert_words[static_cast<size_t>(at)] != 0u) return refuse("two loops exit to one target");
-		insert_words[static_cast<size_t>(at)] = 2u + static_cast<uint32_t>(tail_words(gateway.tail).size());
+		if (insert_words[static_cast<size_t>(at)] != 0u)
+			return refuse("two loops exit to one target");
+		insert_words[static_cast<size_t>(at)] =
+		    2u + static_cast<uint32_t>(tail_words(gateway.tail).size());
 	}
 	std::vector<uint32_t> new_pc(program.instructions.size() + 1, 0);
 	{
 		uint32_t shift = 0;
 		for (size_t i = 0; i <= program.instructions.size(); i++) {
 			shift += insert_words[i] * 4u;
-			const uint32_t old_pc = i < program.instructions.size() ? program.instructions[i].pc
-			                                                         : static_cast<uint32_t>(end_words * 4u);
-			new_pc[i] = old_pc + shift;
+			const uint32_t old_pc = i < program.instructions.size()
+			                            ? program.instructions[i].pc
+			                            : static_cast<uint32_t>(end_words * 4u);
+			new_pc[i]             = old_pc + shift;
 		}
 	}
 	const auto moved = [&](uint32_t old_pc, uint32_t& pc) {
@@ -552,9 +565,9 @@ inline Result Split(std::span<const uint32_t> code) {
 		return true;
 	};
 	// Copies of K for the kill branches outside loops (the first branch to a tail keeps it).
-	std::vector<uint32_t> kept_tails;
+	std::vector<uint32_t>                      kept_tails;
 	std::vector<std::pair<uint32_t, uint32_t>> copy_of_site; // (instruction index, copy pc)
-	uint32_t end_pc = new_pc[program.instructions.size()];
+	uint32_t                                   end_pc = new_pc[program.instructions.size()];
 	for (const auto& site: sites) {
 		result.sites++;
 		if (site.loop >= 0) continue;
@@ -570,32 +583,37 @@ inline Result Split(std::span<const uint32_t> code) {
 	for (size_t i = 0; i < program.instructions.size(); i++) {
 		const auto& inst = program.instructions[i];
 		if (insert_words[i] != 0u) {
-			const auto& gateway = *std::ranges::find_if(gateways, [&](const Gateway& g) {
-				return g.target_pc == inst.pc;
-			});
-			const uint32_t x_pc  = new_pc[i] - insert_words[i] * 4u;
-			uint32_t       to_t  = 0;
-			if (!BranchOffset(x_pc + 4u, new_pc[i], to_t)) return refuse("a branch offset out of range");
+			const auto& gateway = *std::ranges::find_if(
+			    gateways, [&](const Gateway& g) { return g.target_pc == inst.pc; });
+			const uint32_t x_pc = new_pc[i] - insert_words[i] * 4u;
+			uint32_t       to_t = 0;
+			if (!BranchOffset(x_pc + 4u, new_pc[i], to_t))
+				return refuse("a branch offset out of range");
 			// X: S_CMP_EQ_U64 sL, 0; S_CBRANCH_SCC0 T (live lanes, SCC = 0); falls into K'.
 			out.push_back(EncodeSopc(SopcOpCmpEqU64, live_mask, InlineZero));
 			out.push_back(EncodeSopp(SoppOpCbranchScc0, to_t));
-			for (const auto w: tail_words(gateway.tail)) out.push_back(w);
+			for (const auto w: tail_words(gateway.tail))
+				out.push_back(w);
 			result.gateways++;
 			result.tail_copies++;
 		}
 		const auto first = out.size();
-		for (uint32_t w = 0; w < inst.word_count; w++) out.push_back(code[inst.pc / 4u + w]);
-		if (std::ranges::any_of(sites, [&](const Site& s) { return s.loop >= 0 && s.branch == i; })) {
+		for (uint32_t w = 0; w < inst.word_count; w++)
+			out.push_back(code[inst.pc / 4u + w]);
+		if (std::ranges::any_of(sites,
+		                        [&](const Site& s) { return s.loop >= 0 && s.branch == i; })) {
 			out[first] = EncodeSopp(SoppOpNop, 0); // an in-loop kill branch
 			continue;
 		}
 		if (!SR::Decoder::IsDirectBranch(inst.opcode)) continue;
 		uint32_t target = 0;
-		if (const auto gateway = std::ranges::find_if(gateways, [&](const Gateway& g) { return g.exit_inst == i; });
+		if (const auto gateway =
+		        std::ranges::find_if(gateways, [&](const Gateway& g) { return g.exit_inst == i; });
 		    gateway != gateways.end()) {
 			const auto at = index_at(gateway->target_pc);
-			target        = new_pc[static_cast<size_t>(at)] - insert_words[static_cast<size_t>(at)] * 4u;
-		} else if (const auto copy = std::ranges::find_if(copy_of_site, [&](const auto& c) { return c.first == i; });
+			target = new_pc[static_cast<size_t>(at)] - insert_words[static_cast<size_t>(at)] * 4u;
+		} else if (const auto copy = std::ranges::find_if(
+		               copy_of_site, [&](const auto& c) { return c.first == i; });
 		           copy != copy_of_site.end()) {
 			target = copy->second;
 		} else if (!moved(inst.branch_target, target)) {
@@ -606,8 +624,10 @@ inline Result Split(std::span<const uint32_t> code) {
 		out[first] = (out[first] & 0xffff0000u) | simm;
 	}
 	for (const auto& site: sites) {
-		if (std::ranges::any_of(copy_of_site, [&](const auto& c) { return c.first == site.branch; })) {
-			for (const auto w: tail_words(site.tail)) out.push_back(w);
+		if (std::ranges::any_of(copy_of_site,
+		                        [&](const auto& c) { return c.first == site.branch; })) {
+			for (const auto w: tail_words(site.tail))
+				out.push_back(w);
 			result.tail_copies++;
 		}
 	}
@@ -663,8 +683,8 @@ inline Table& GetTable() {
 	const auto it = table.by_hash.find(hash);
 	if (it == table.by_hash.end()) return nullptr;
 	for (auto* entry: it->second) {
-		if (!entry->rewritten.empty() &&
-		    (entry->rewritten.data() == code.data() || std::ranges::equal(entry->rewritten, code))) {
+		if (!entry->rewritten.empty() && (entry->rewritten.data() == code.data() ||
+		                                  std::ranges::equal(entry->rewritten, code))) {
 			return entry;
 		}
 	}
@@ -696,12 +716,13 @@ inline const Entry* Registered(uint64_t hash, std::span<const uint32_t> code, bo
 	if (!AnyListed() || code.empty() || !ListedAny(hash)) return nullptr;
 	auto&            table = detail::GetTable();
 	std::scoped_lock lock(table.mutex);
-	if (const auto* known = detail::FindOriginalLocked(table, hash, code.size()); known != nullptr) {
+	if (const auto* known = detail::FindOriginalLocked(table, hash, code.size());
+	    known != nullptr) {
 		return known;
 	}
 	if (!create) return nullptr;
-	auto entry      = std::make_unique<Entry>();
-	entry->hash     = hash;
+	auto entry  = std::make_unique<Entry>();
+	entry->hash = hash;
 	entry->original.assign(code.begin(), code.end());
 	auto result = Split(entry->original);
 	if (result.applied) entry->rewritten = result.code;

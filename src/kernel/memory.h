@@ -231,9 +231,9 @@ bool                   SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t siz
 bool               TryReadGpuBackingOverStaleImages(uint64_t vaddr, void* data, uint64_t size);
 // Diagnostics: RenderContext::DescribeGpuBackingForRead (GPU thread; "no GPU" without a renderer).
 std::string            DescribeGpuBackingForRead(uint64_t vaddr, uint64_t size);
-// Diagnostics (KYTY_CERT_UNCLEAN_DIAG, GPU thread; 0 elsewhere): which exact clean predicate refuses
-// [vaddr, vaddr + size): bit 0 buffer GPU-dirty bytes, bit 1 a pending backing publication, bit 2 a
-// GPU-modified image over it.
+// Diagnostics (KYTY_CERT_UNCLEAN_DIAG, GPU thread; 0 elsewhere): which exact clean predicate
+// refuses [vaddr, vaddr + size): bit 0 buffer GPU-dirty bytes, bit 1 a pending backing publication,
+// bit 2 a GPU-modified image over it.
 [[nodiscard]] uint32_t GpuUncleanReasons(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 // Upstream's descriptor-dependency reader (57cf08688/783d9f8d6): on the GPU thread, GPU-dirty
@@ -375,8 +375,8 @@ bool HostedProtect(uint64_t base, uint64_t size, uint32_t flags);
 void GuestReadCopy(void* dst, uint64_t vaddr, uint64_t size) noexcept;
 // KYTY_UNMAP_SAFE_READS (kernel/guestReadNoFault.h): GuestReadCopy that never faults. Registered
 // bytes with an alias are copied through it; the rest of a hosted range is read from the guest view
-// without faulting, an unreadable page (just unmapped by the guest, or watched) reads as zero. False
-// when any byte read as zero.
+// without faulting, an unreadable page (just unmapped by the guest, or watched) reads as zero.
+// False when any byte read as zero.
 [[nodiscard]] bool GuestReadCopyNoFault(void* dst, uint64_t vaddr, uint64_t size) noexcept;
 template <typename T>
 [[nodiscard]] inline const T* GuestRead(uint64_t vaddr, uint64_t size = sizeof(T)) noexcept {

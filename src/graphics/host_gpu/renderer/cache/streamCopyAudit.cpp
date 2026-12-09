@@ -18,14 +18,14 @@ namespace Libs::Graphics::StreamCopyAudit {
 namespace {
 
 struct Entry {
-	uint64_t             vaddr        = 0;
-	uint64_t             size         = 0;
-	uint64_t             flip         = 0;
-	uint64_t             ns           = 0;
-	uint64_t             unmap_serial = 0;
-	uint64_t             program      = 0;
-	uint32_t             stage        = 0;
-	uint32_t             slot         = 0;
+	uint64_t             vaddr         = 0;
+	uint64_t             size          = 0;
+	uint64_t             flip          = 0;
+	uint64_t             ns            = 0;
+	uint64_t             unmap_serial  = 0;
+	uint64_t             program       = 0;
+	uint32_t             stage         = 0;
+	uint32_t             slot          = 0;
 	bool                 cp_unreadable = false;
 	std::vector<uint8_t> bytes;
 };
@@ -38,10 +38,10 @@ struct Binding {
 
 thread_local Binding t_binding;
 
-std::mutex                              g_mutex; // g_entries, g_ring
-std::unordered_map<uintptr_t, Entry>    g_entries;
-UnmapRing                               g_ring;
-std::atomic<uint64_t>                   g_flip {0};
+std::mutex                           g_mutex; // g_entries, g_ring
+std::unordered_map<uintptr_t, Entry> g_entries;
+UnmapRing                            g_ring;
+std::atomic<uint64_t>                g_flip {0};
 
 enum Counter : uint32_t {
 	Deferred,
@@ -86,7 +86,8 @@ uint64_t NowNs() {
 
 const char* StageName(uint32_t stage) {
 	// graphics/shader/shader.h ShaderType order.
-	static constexpr const char* names[] = {"?", "vs", "ps", "fetch", "cs", "mesh", "ls", "hs", "ds"};
+	static constexpr const char* names[] = {"?",    "vs", "ps", "fetch", "cs",
+	                                        "mesh", "ls", "hs", "ds"};
 	return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "?";
 }
 
@@ -156,7 +157,7 @@ void NoteDeferred(const void* destination, uint64_t vaddr, uint64_t size) {
 	Add(Deferred);
 	Add(DeferredBytes, size);
 	std::scoped_lock lock(g_mutex);
-	e.unmap_serial = g_ring.Last();
+	e.unmap_serial      = g_ring.Last();
 	auto [it, inserted] = g_entries.try_emplace(reinterpret_cast<uintptr_t>(destination));
 	if (!inserted) {
 		Add(Lost); // never checked: the recorder did not make that copy
@@ -249,32 +250,31 @@ void NoteUnmap(uint64_t vaddr, uint64_t size, bool drain_skipped, bool pending_c
 void NoteFlip() {
 	const uint64_t flip = g_flip.fetch_add(1, std::memory_order_relaxed) + 1;
 	g_flip_lines.store(0, std::memory_order_relaxed);
-	uint64_t       now[CounterCount];
+	uint64_t now[CounterCount];
 	for (uint32_t i = 0; i < CounterCount; i++) {
 		now[i] = g_counts[i].load(std::memory_order_relaxed);
 	}
-	const auto delta = [&](Counter c) { return now[c] - g_last_line[c]; };
-	const uint64_t changed = delta(KindZero) + delta(KindRemapped) + delta(KindWritten) +
-	                         delta(KindUnknown);
+	const auto     delta = [&](Counter c) { return now[c] - g_last_line[c]; };
+	const uint64_t changed =
+	    delta(KindZero) + delta(KindRemapped) + delta(KindWritten) + delta(KindUnknown);
 	const uint64_t pending = delta(UnmapsSkippedPending) + delta(UnmapsPending);
 	if (changed == 0 && pending == 0 && (flip % 300) != 0) {
 		return;
 	}
-	std::fprintf(stderr,
-	             "[scaudit] flip %" PRIu64 ": deferred %" PRIu64 " (%.1f KB) checked %" PRIu64
-	             " changed %" PRIu64 " (zero %" PRIu64 " remapped %" PRIu64 " written %" PRIu64
-	             " unknown %" PRIu64 ") cp-unreadable %" PRIu64 " unmatched %" PRIu64
-	             " | unmaps %" PRIu64 " skipped %" PRIu64 " skipped-with-pending %" PRIu64
-	             " kept-with-pending %" PRIu64 " | lag max %.2f ms %" PRIu64 " flips | totals: changed %" PRIu64
-	             " of %" PRIu64 "\n",
-	             flip, delta(Deferred), static_cast<double>(delta(DeferredBytes)) / 1024.0,
-	             delta(Checked), changed, delta(KindZero), delta(KindRemapped), delta(KindWritten),
-	             delta(KindUnknown), delta(KindCpUnreadable), delta(Unmatched), delta(Unmaps),
-	             delta(UnmapsSkipped), delta(UnmapsSkippedPending), delta(UnmapsPending),
-	             static_cast<double>(g_lag_max_ns.exchange(0, std::memory_order_relaxed)) / 1.0e6,
-	             g_lag_max_flips.exchange(0, std::memory_order_relaxed),
-	             now[KindZero] + now[KindRemapped] + now[KindWritten] + now[KindUnknown],
-	             now[Checked]);
+	std::fprintf(
+	    stderr,
+	    "[scaudit] flip %" PRIu64 ": deferred %" PRIu64 " (%.1f KB) checked %" PRIu64
+	    " changed %" PRIu64 " (zero %" PRIu64 " remapped %" PRIu64 " written %" PRIu64
+	    " unknown %" PRIu64 ") cp-unreadable %" PRIu64 " unmatched %" PRIu64 " | unmaps %" PRIu64
+	    " skipped %" PRIu64 " skipped-with-pending %" PRIu64 " kept-with-pending %" PRIu64
+	    " | lag max %.2f ms %" PRIu64 " flips | totals: changed %" PRIu64 " of %" PRIu64 "\n",
+	    flip, delta(Deferred), static_cast<double>(delta(DeferredBytes)) / 1024.0, delta(Checked),
+	    changed, delta(KindZero), delta(KindRemapped), delta(KindWritten), delta(KindUnknown),
+	    delta(KindCpUnreadable), delta(Unmatched), delta(Unmaps), delta(UnmapsSkipped),
+	    delta(UnmapsSkippedPending), delta(UnmapsPending),
+	    static_cast<double>(g_lag_max_ns.exchange(0, std::memory_order_relaxed)) / 1.0e6,
+	    g_lag_max_flips.exchange(0, std::memory_order_relaxed),
+	    now[KindZero] + now[KindRemapped] + now[KindWritten] + now[KindUnknown], now[Checked]);
 	std::fflush(stderr);
 	std::copy(std::begin(now), std::end(now), std::begin(g_last_line));
 }

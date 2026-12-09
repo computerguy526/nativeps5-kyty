@@ -10,6 +10,7 @@
 #include "common/hangTrace.h"
 #include "common/hleWaitStats.h"
 #include "common/latTrace.h"
+#include "common/limiter.h"
 #include "common/liveSwitch.h"
 #include "common/logging/log.h"
 #include "common/paceLog.h"
@@ -28,11 +29,9 @@
 #include "graphics/host_gpu/renderer/passTrace.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
-#include "common/limiter.h"
 #include "graphics/loadCard.h"
 #include "graphics/presentation/autoCap.h"
 #include "graphics/presentation/pacer.h"
-#include <dlfcn.h>
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -53,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -915,14 +915,15 @@ static Live::Switch g_live_limit_milli("KYTY_FPS_LIMIT_MILLI", [](const char* va
 // returned as is.
 // KYTY_PACER=off|0|1|30|60 (live, default off; pacer.h): even present cadence. An explicit
 // KYTY_FPS_LIMIT_MILLI (number or auto) wins over it.
-static Live::Switch g_pacer("KYTY_PACER", [](const char* v) -> int64_t { return Pacer::ParseSwitchValue(v); });
+static Live::Switch g_pacer("KYTY_PACER",
+                            [](const char* v) -> int64_t { return Pacer::ParseSwitchValue(v); });
 // Pacer target interval in QPC ticks (0 = unpaced), written by PacerTick.
 static std::atomic<uint64_t> g_pacer_ticks {0};
 
 static uint32_t LimitMilli() {
 	const auto v = g_live_limit_milli.Get();
-	// nps5 rayreview: one load (the check and the division used to load it twice: a 0 stored in between,
-	// by PacerTick or any later writer, would divide by zero).
+	// nps5 rayreview: one load (the check and the division used to load it twice: a 0 stored in
+	// between, by PacerTick or any later writer, would divide by zero).
 	if (const auto pace = g_pacer_ticks.load(std::memory_order_relaxed); v == 0 && pace != 0) {
 		// the exact interval travels in g_pacer_ticks; this is the (rounded) fps for the limit key
 		const auto f = Common::Timer::QueryPerformanceFrequency();
@@ -1014,18 +1015,19 @@ static void AutoCapTick(AutoCapRun& r, bool enabled) {
 	}
 }
 
-// ---- KYTY_PACER (pacer.h): vblank thread only, except the atomics above --------------------------
+// ---- KYTY_PACER (pacer.h): vblank thread only, except the atomics above
+// --------------------------
 struct PacerRun {
 	Pacer::Controller ctl;
 	Pacer::Stats      stats;
-	int64_t           seen_value = 0;
-	uint64_t          ring_tail  = 0;
-	uint32_t          seen_seq   = 0;
-	double            due_s      = 0.0; // due time the next flip is held to (0 = none)
+	int64_t           seen_value    = 0;
+	uint64_t          ring_tail     = 0;
+	uint32_t          seen_seq      = 0;
+	double            due_s         = 0.0; // due time the next flip is held to (0 = none)
 	double            last_logged_t = -1.0;
-	void*             movie_fn   = nullptr;
-	double            next_movie = 0.0;
-	bool              movie_tried = false;
+	void*             movie_fn      = nullptr;
+	double            next_movie    = 0.0;
+	bool              movie_tried   = false;
 };
 static PacerRun g_pacer_run;
 
@@ -1062,8 +1064,8 @@ static bool PacerMovieHint(PacerRun& r, double now) {
 }
 
 static void PacerTick(PacerRun& r) {
-	const int64_t value = g_pacer.Get();
-	const double  now   = PacerNowS();
+	const int64_t value          = g_pacer.Get();
+	const double  now            = PacerNowS();
 	const bool    explicit_limit = g_live_limit_milli.Get() != 0;
 	if (value != r.seen_value) {
 		r.seen_value = value;
@@ -1089,17 +1091,19 @@ static void PacerTick(PacerRun& r) {
 	if (head - r.ring_tail > kPacerRing) r.ring_tail = head - kPacerRing;
 	for (; r.ring_tail < head; r.ring_tail++) {
 		const auto i = r.ring_tail % kPacerRing;
-		r.ctl.OnCost(static_cast<double>(g_pacer_ring_ready[i].load(std::memory_order_relaxed)) / freq,
-		             static_cast<double>(g_pacer_ring_cost[i].load(std::memory_order_relaxed)) / freq);
+		r.ctl.OnCost(
+		    static_cast<double>(g_pacer_ring_ready[i].load(std::memory_order_relaxed)) / freq,
+		    static_cast<double>(g_pacer_ring_cost[i].load(std::memory_order_relaxed)) / freq);
 	}
 	r.ctl.SetMovie(PacerMovieHint(r, now));
 	const double T = r.ctl.Tick(now);
-	g_pacer_ticks.store(T > 0.0 ? static_cast<uint64_t>(T * freq + 0.5) : 0, std::memory_order_relaxed);
+	g_pacer_ticks.store(T > 0.0 ? static_cast<uint64_t>(T * freq + 0.5) : 0,
+	                    std::memory_order_relaxed);
 	char mb[16];
 	if (r.ctl.Changed()) {
 		std::fprintf(stderr, "[pacer] mode=%s target %.2f ms (%.2f fps) movie=%d\n",
-		             PacerModeName(r.ctl.GetMode(), mb, sizeof mb), T * 1000.0, T > 0.0 ? 1.0 / T : 0.0,
-		             r.ctl.Movie() ? 1 : 0);
+		             PacerModeName(r.ctl.GetMode(), mb, sizeof mb), T * 1000.0,
+		             T > 0.0 ? 1.0 / T : 0.0, r.ctl.Movie() ? 1 : 0);
 	}
 	if (r.stats.Due(now)) {
 		const auto sm = r.stats.Take(now, T);
@@ -1391,7 +1395,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				if (g_pacer_on_flag.load(std::memory_order_relaxed)) {
 					// KYTY_PACER on but not pacing (collecting the cost, or above the floor)
 					const auto n = now_ticks();
-					g_pacer_run.stats.OnFlip(static_cast<double>(n) / static_cast<double>(frequency),
+					g_pacer_run.stats.OnFlip(static_cast<double>(n) /
+					                             static_cast<double>(frequency),
 					                         Pacer::FlipClass());
 					g_pacer_last_present.store(n, std::memory_order_relaxed);
 				}
@@ -1411,18 +1416,18 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const int64_t  late  = next_flip != 0 ? static_cast<int64_t>(now - next_flip)
 		                                      : 0; // >= 0: now >= next_flip here
 		const auto     milli = static_cast<uint64_t>(LimitMilli());
-		const auto     pace_ticks = g_pacer_ticks.load(std::memory_order_relaxed);
-		const uint64_t interval_ticks =
-		    pace_ticks != 0 ? pace_ticks
-		    : milli != 0 ? frequency * 1000u / milli : (frequency + limit - 1) / limit;
+		const auto     pace_ticks     = g_pacer_ticks.load(std::memory_order_relaxed);
+		const uint64_t interval_ticks = pace_ticks != 0 ? pace_ticks
+		                                : milli != 0    ? frequency * 1000u / milli
+		                                                : (frequency + limit - 1) / limit;
 		if (pace_ticks != 0) {
 			// KYTY_PACER: classify the flip against the due time it was held to
-			const auto  ready = g_pace_flip_ready.load(std::memory_order_relaxed);
-			const double fq   = static_cast<double>(frequency);
-			const auto  cls   = Pacer::Classify(
-                static_cast<double>(now) / fq, static_cast<double>(next_flip) / fq,
-                ready != 0 && ready <= now ? static_cast<double>(ready) / fq : 0.0,
-                static_cast<double>(pace_ticks) / fq);
+			const auto   ready = g_pace_flip_ready.load(std::memory_order_relaxed);
+			const double fq    = static_cast<double>(frequency);
+			const auto   cls =
+			    Pacer::Classify(static_cast<double>(now) / fq, static_cast<double>(next_flip) / fq,
+			                    ready != 0 && ready <= now ? static_cast<double>(ready) / fq : 0.0,
+			                    static_cast<double>(pace_ticks) / fq);
 			g_pacer_run.stats.OnFlip(static_cast<double>(now) / fq, cls);
 			g_pacer_run.ctl.OnFlip(static_cast<double>(now) / fq, cls.missed, cls.hitch);
 			g_pacer_last_present.store(now, std::memory_order_relaxed);
@@ -1810,13 +1815,16 @@ void FlipQueue::Complete(uint64_t request_id) {
 			    g_autocap_prev_ready.exchange(request->ready_tick, std::memory_order_relaxed);
 			if (g_pacer_on_flag.load(std::memory_order_relaxed) && prev != 0) {
 				// Cost = ready - (the later of the previous ready and the previous present, if that
-				// one is before this ready): ready-to-ready when unpaced, without the hold when paced.
+				// one is before this ready): ready-to-ready when unpaced, without the hold when
+				// paced.
 				const auto lp    = g_pacer_last_present.load(std::memory_order_relaxed);
 				const auto begin = (lp > prev && lp < request->ready_tick) ? lp : prev;
 				if (request->ready_tick > begin) {
 					const auto h = g_pacer_ring_head.load(std::memory_order_relaxed);
-					g_pacer_ring_ready[h % kPacerRing].store(request->ready_tick, std::memory_order_relaxed);
-					g_pacer_ring_cost[h % kPacerRing].store(request->ready_tick - begin, std::memory_order_relaxed);
+					g_pacer_ring_ready[h % kPacerRing].store(request->ready_tick,
+					                                         std::memory_order_relaxed);
+					g_pacer_ring_cost[h % kPacerRing].store(request->ready_tick - begin,
+					                                        std::memory_order_relaxed);
 					g_pacer_ring_head.store(h + 1, std::memory_order_release);
 				}
 			}
@@ -1973,12 +1981,14 @@ bool FlipQueue::Flip() {
 			requests[count++] = request;
 			g_pace_flip_ready.store(request.ready_tick, std::memory_order_relaxed);
 			if (limiter_on && request.ready_tick != 0) {
-				// KYTY_LIMITER: how long the ready frame waited for the vblank grid / a frame limit.
+				// KYTY_LIMITER: how long the ready frame waited for the vblank grid / a frame
+				// limit.
 				const auto freq = Common::Timer::QueryPerformanceFrequency();
 				const auto now  = Common::Timer::QueryPerformanceCounter();
 				if (freq != 0 && now > request.ready_tick) {
-					hold_ns = std::max(hold_ns, static_cast<uint64_t>(static_cast<double>(now - request.ready_tick) *
-					                                                  1e9 / static_cast<double>(freq)));
+					hold_ns = std::max(hold_ns, static_cast<uint64_t>(
+					                                static_cast<double>(now - request.ready_tick) *
+					                                1e9 / static_cast<double>(freq)));
 				}
 			}
 		}

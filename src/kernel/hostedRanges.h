@@ -86,9 +86,10 @@ inline void Inside(const Map& ranges, uint64_t base, uint64_t size, Pieces& insi
 	}
 }
 
-// `pieces` (address order, as Cut and Inside give them) joined where one ends where the next starts:
-// one renderer unmap per contiguous span instead of one per registered range (KYTY_UNMAP_JOIN; a
-// coalesced unmap of many adjacent 64 KiB ranges then costs one GPU round trip).
+// `pieces` (address order, as Cut and Inside give them) joined where one ends where the next
+// starts: one renderer unmap per contiguous span instead of one per registered range
+// (KYTY_UNMAP_JOIN; a coalesced unmap of many adjacent 64 KiB ranges then costs one GPU round
+// trip).
 inline Pieces JoinContiguous(const Pieces& pieces) {
 	Pieces joined;
 	for (const auto& [start, bytes]: pieces) {
@@ -101,10 +102,10 @@ inline Pieces JoinContiguous(const Pieces& pieces) {
 	return joined;
 }
 
-// register_memory of a range registered exactly so, with the same flags and no alias: the outer part
-// of a cut (Cut keeps it registered without its alias) that the host registers again with the new
-// alias of the same pages. Only the alias changes (KYTY_UNMAP_JOIN): no renderer unmap and map of
-// memory whose bytes did not change. False (nothing changed) in every other case.
+// register_memory of a range registered exactly so, with the same flags and no alias: the outer
+// part of a cut (Cut keeps it registered without its alias) that the host registers again with the
+// new alias of the same pages. Only the alias changes (KYTY_UNMAP_JOIN): no renderer unmap and map
+// of memory whose bytes did not change. False (nothing changed) in every other case.
 template <typename Exclusive>
 inline bool SwapAlias(Map& ranges, std::atomic<uint64_t>& generation, uint64_t base, uint64_t size,
                       uint32_t flags, const uint8_t* alias) {

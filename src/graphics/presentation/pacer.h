@@ -15,7 +15,8 @@
 //    miss), with a doubling back-off (max 8x) after a probe that failed within 30 s.
 //  - cost above the largest candidate (floor): no pacing (present when ready), re-checked at once.
 //  - KYTY_PACER=30|60 (or another 10..240 value) pins T; no adaptation.
-//  - due times: NextDue() carries timer overshoot of <= 1 ms and re-anchors after a late frame (never
+//  - due times: NextDue() carries timer overshoot of <= 1 ms and re-anchors after a late frame
+//  (never
 //    a catch-up burst), exactly like the existing limiter path.
 // Pure (no SDL / no objc / no clock): tests/PacerTests.cpp compiles it standalone.
 
@@ -64,7 +65,9 @@ inline Mode ModeFromValue(int64_t v) {
 	}
 	return m;
 }
-inline Mode ParseMode(const char* v) { return ModeFromValue(ParseSwitchValue(v)); }
+inline Mode ParseMode(const char* v) {
+	return ModeFromValue(ParseSwitchValue(v));
+}
 
 constexpr double kDefaultFloorFps = 12.0;
 constexpr double kFilmFps         = 30.0;
@@ -96,21 +99,22 @@ inline std::vector<double> Candidates(double refresh_hz, double floor_fps, doubl
 }
 
 // Smallest candidate >= p90 * margin. 0 = none (cost above the floor interval: do not pace).
-inline double PickInterval(double p90_cost_s, double refresh_hz, double floor_fps, double film_fps) {
-	for (double T : Candidates(refresh_hz, floor_fps, film_fps)) {
+inline double PickInterval(double p90_cost_s, double refresh_hz, double floor_fps,
+                           double film_fps) {
+	for (double T: Candidates(refresh_hz, floor_fps, film_fps)) {
 		if (T + 1e-9 >= p90_cost_s * kPickMargin) return T;
 	}
 	return 0.0;
 }
 // Next longer / shorter candidate than T (0 = none).
 inline double NextLonger(double T, double refresh_hz, double floor_fps, double film_fps) {
-	for (double c : Candidates(refresh_hz, floor_fps, film_fps))
+	for (double c: Candidates(refresh_hz, floor_fps, film_fps))
 		if (c > T * 1.0001) return c;
 	return 0.0;
 }
 inline double NextShorter(double T, double refresh_hz, double floor_fps, double film_fps) {
 	double best = 0.0;
-	for (double c : Candidates(refresh_hz, floor_fps, film_fps))
+	for (double c: Candidates(refresh_hz, floor_fps, film_fps))
 		if (c < T * 0.9999) best = c;
 	return best;
 }
@@ -128,10 +132,10 @@ inline double NextDue(double now, double prev_due, double T, double tol = kOnCad
 }
 
 struct FlipClass {
-	bool held_early = false; // ready before its due time, held to it
-	bool missed     = false; // not ready at its due time and presented late (not a hitch)
-	bool hitch      = false;
-	double late_s   = 0.0;
+	bool   held_early = false; // ready before its due time, held to it
+	bool   missed     = false; // not ready at its due time and presented late (not a hitch)
+	bool   hitch      = false;
+	double late_s     = 0.0;
 };
 // prev_due = the due time this flip was held to (0 = first / unpaced); ready = when the frame
 // finished (0 = unknown).
@@ -169,7 +173,8 @@ public:
 		return v[k];
 	}
 
-	template <class F> void ForEach(double t, double win_s, F f) const {
+	template <class F>
+	void ForEach(double t, double win_s, F f) const {
 		for (auto it = m_q.rbegin(); it != m_q.rend() && t - it->t <= win_s; ++it)
 			f(it->v);
 	}
@@ -185,21 +190,23 @@ private:
 // ---- target controller -----------------------------------------------------------------------
 class Controller {
 public:
-	static constexpr double kCostWindowS   = 2.0;
-	static constexpr double kHeadroomS     = 3.0;
-	static constexpr double kMissWindowS   = 1.0;
-	static constexpr double kMissShare     = 0.5;
-	static constexpr double kHeadroom      = 0.9;
-	static constexpr double kCostOverT     = 1.10; // p90 cost this far above T = clearly too short
-	static constexpr double kProbeFailS    = 10.0; // a step down that is undone within this long is a failed probe
-	static constexpr double kMaxGapS       = 0.25; // cost samples above this are stalls
-	static constexpr double kSettleS       = 1.0;
-	static constexpr size_t kMinSamples    = 20;
-	static constexpr size_t kMinMissFrames = 8;
+	static constexpr double kCostWindowS = 2.0;
+	static constexpr double kHeadroomS   = 3.0;
+	static constexpr double kMissWindowS = 1.0;
+	static constexpr double kMissShare   = 0.5;
+	static constexpr double kHeadroom    = 0.9;
+	static constexpr double kCostOverT   = 1.10; // p90 cost this far above T = clearly too short
+	static constexpr double kProbeFailS =
+	    10.0; // a step down that is undone within this long is a failed probe
+	static constexpr double kMaxGapS            = 0.25; // cost samples above this are stalls
+	static constexpr double kSettleS            = 1.0;
+	static constexpr size_t kMinSamples         = 20;
+	static constexpr size_t kMinMissFrames      = 8;
 	static constexpr size_t kMinHeadroomSamples = 30; // 3 s at the floor interval (83 ms) = 36
-	static constexpr int    kMaxBackoff    = 4;
-	static constexpr double kBackoffDecayS = 20.0;
-	static constexpr double kMovieHoldS   = 1.5; // the movie hint must be false this long to count as off
+	static constexpr int    kMaxBackoff         = 4;
+	static constexpr double kBackoffDecayS      = 20.0;
+	static constexpr double kMovieHoldS =
+	    1.5; // the movie hint must be false this long to count as off
 
 	explicit Controller(Mode mode = Mode(), double floor_fps = kDefaultFloorFps)
 	    : m_mode(mode), m_floor(floor_fps) {
@@ -217,9 +224,9 @@ public:
 		}
 	}
 	// A full-screen movie plays (hint): candidates become whole film frames. Re-picks at once.
-	// The hint is debounced (on at once, off after kMovieHoldS): a player that drops the flag between
-	// clips must not re-pick the target each time.
-	void SetMovie(bool playing) { m_movie_raw = playing; }
+	// The hint is debounced (on at once, off after kMovieHoldS): a player that drops the flag
+	// between clips must not re-pick the target each time.
+	void   SetMovie(bool playing) { m_movie_raw = playing; }
 	bool   Movie() const { return m_movie; }
 	Mode   GetMode() const { return m_mode; }
 	double T() const { return m_t; }
@@ -273,23 +280,27 @@ public:
 			return m_t;
 		}
 		if (m_t == 0.0) {
-			if (n2 >= kMinSamples && t - m_last_change >= kHeadroomS * (m_last_up_fail ? m_backoff : 1)) {
+			if (n2 >= kMinSamples &&
+			    t - m_last_change >= kHeadroomS * (m_last_up_fail ? m_backoff : 1)) {
 				const double pick = PickInterval(p90, m_r, m_floor, film);
 				if (pick > 0.0) Apply(pick, t, false);
 			}
 			return m_t;
 		}
-		const auto   mc   = Counts(t, kMissWindowS);
-		const size_t nm   = mc.first;
-		const double miss = nm == 0 ? 0.0 : static_cast<double>(mc.second) / static_cast<double>(nm);
+		const auto   mc = Counts(t, kMissWindowS);
+		const size_t nm = mc.first;
+		const double miss =
+		    nm == 0 ? 0.0 : static_cast<double>(mc.second) / static_cast<double>(nm);
 		const bool too_short = (nm >= kMinMissFrames && miss >= kMissShare) ||
 		                       (n2 >= kMinSamples && p90 > kCostOverT * m_t);
 		if (too_short) {
 			double nt = NextLonger(m_t, m_r, m_floor, film);
 			if (n2 >= kMinSamples) {
 				const double pick = PickInterval(p90, m_r, m_floor, film);
-				if (pick == 0.0) nt = 0.0; // above the floor: stop pacing
-				else if (pick > nt && nt != 0.0) nt = pick;
+				if (pick == 0.0)
+					nt = 0.0; // above the floor: stop pacing
+				else if (pick > nt && nt != 0.0)
+					nt = pick;
 			}
 			if (t - m_last_up < kProbeFailS && m_backoff < kMaxBackoff) m_backoff *= 2;
 			m_last_up_fail = nt == 0.0;
@@ -320,25 +331,25 @@ private:
 	}
 
 	void Reset(double t) {
-		m_t           = 0.0;
-		m_backoff     = 1;
-		m_last_up     = -1e9;
-		m_last_change = t;
-		m_settle      = t + kSettleS;
-		m_next_eval   = 0.0;
-		m_changed     = false;
-		m_repick      = false;
-		m_movie       = false;
-		m_movie_raw   = false;
-		m_movie_true  = -1e9;
+		m_t            = 0.0;
+		m_backoff      = 1;
+		m_last_up      = -1e9;
+		m_last_change  = t;
+		m_settle       = t + kSettleS;
+		m_next_eval    = 0.0;
+		m_changed      = false;
+		m_repick       = false;
+		m_movie        = false;
+		m_movie_raw    = false;
+		m_movie_true   = -1e9;
 		m_last_up_fail = false;
 		m_cost.Clear();
 		m_flips.Clear();
 	}
 	void Apply(double T, double t, bool up) {
 		const bool changed = std::fabs(T - m_t) > 1e-9;
-		m_t           = T;
-		m_changed     = changed;
+		m_t                = T;
+		m_changed          = changed;
 		if (changed) m_steps++;
 		m_last_change = t;
 		if (up) m_last_up = t;
@@ -349,9 +360,9 @@ private:
 
 	Mode   m_mode;
 	double m_floor;
-	double m_r            = 60.0;
-	double m_t            = 0.0;
-	double m_last_up      = -1e9, m_last_change = 0.0, m_settle = 0.0, m_next_eval = 0.0;
+	double m_r       = 60.0;
+	double m_t       = 0.0;
+	double m_last_up = -1e9, m_last_change = 0.0, m_settle = 0.0, m_next_eval = 0.0;
 	int    m_backoff      = 1;
 	int    m_steps        = 0;
 	bool   m_changed      = false;
@@ -365,7 +376,7 @@ private:
 
 // ---- 10 s summary ----------------------------------------------------------------------------
 struct Summary {
-	size_t n = 0;
+	size_t n         = 0;
 	double target_ms = 0, p50 = 0, p90 = 0, p99 = 0, sd = 0; // intervals, ms
 	size_t held_early = 0, missed = 0, gaps = 0;
 };
@@ -375,8 +386,10 @@ public:
 	void OnFlip(double now_s, const FlipClass& c) {
 		if (m_last >= 0.0) {
 			const double dt = now_s - m_last;
-			if (dt > 0.0 && dt <= 0.5) m_iv.push_back(dt * 1000.0);
-			else if (dt > 0.5) m_gaps++;
+			if (dt > 0.0 && dt <= 0.5)
+				m_iv.push_back(dt * 1000.0);
+			else if (dt > 0.5)
+				m_gaps++;
 		}
 		m_last = now_s;
 		if (c.held_early) m_held++;
@@ -400,18 +413,20 @@ public:
 			const auto q = [&](double p) {
 				return v[static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5)];
 			};
-			s.p50 = q(0.5);
-			s.p90 = q(0.9);
-			s.p99 = q(0.99);
+			s.p50       = q(0.5);
+			s.p90       = q(0.9);
+			s.p99       = q(0.99);
 			double mean = 0, sq = 0;
-			for (double x : v) mean += x;
+			for (double x: v)
+				mean += x;
 			mean /= static_cast<double>(v.size());
-			for (double x : v) sq += (x - mean) * (x - mean);
+			for (double x: v)
+				sq += (x - mean) * (x - mean);
 			s.sd = std::sqrt(sq / static_cast<double>(v.size()));
 		}
 		m_iv.clear();
 		m_held = m_missed = m_gaps = 0;
-		m_next = now_s + period_s;
+		m_next                     = now_s + period_s;
 		return s;
 	}
 	static std::string Format(const Summary& s, const char* mode, bool movie, int steps) {

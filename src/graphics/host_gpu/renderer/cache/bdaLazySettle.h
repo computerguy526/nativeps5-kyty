@@ -51,7 +51,8 @@ namespace Libs::Graphics::BdaLazySettle {
 enum class Mode : uint8_t { Off, Verify, On };
 
 [[nodiscard]] inline Mode ParseMode(const char* value) noexcept {
-	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
+	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0 ||
+	    std::strcmp(value, "off") == 0) {
 		return Mode::Off;
 	}
 	if (std::strcmp(value, "verify") == 0 || std::strcmp(value, "2") == 0) {
@@ -96,20 +97,21 @@ enum class Mode : uint8_t { Off, Verify, On };
 	return hashes;
 }
 
-constexpr uint32_t kLearnSettles     = 16; // R6: synchronous settles before a program may go lazy
-constexpr uint32_t kStableSettles    = 16; // R6: ... and that many settles in a row without a new page
-constexpr uint32_t kRelearnSettles   = 4;  // R5: synchronous settles after a late event
-constexpr uint32_t kStickyLateEvents = 2;  // R5: late events that make a program synchronous for good
-constexpr uint32_t kSlots            = 8;  // R4: download slots (FaultManager::BdaSlots)
-constexpr uint64_t kCachePageSize    = uint64_t {1} << 14; // BufferCache::CACHING_PAGESIZE
-constexpr uint64_t kStorePageSize    = 4096;               // R2 publication granule
-constexpr uint64_t kStorePredictGranule = uint64_t {1} << 16;  // lazyset3: store prediction block
+constexpr uint32_t kLearnSettles  = 16; // R6: synchronous settles before a program may go lazy
+constexpr uint32_t kStableSettles = 16; // R6: ... and that many settles in a row without a new page
+constexpr uint32_t kRelearnSettles = 4; // R5: synchronous settles after a late event
+constexpr uint32_t kStickyLateEvents =
+    2; // R5: late events that make a program synchronous for good
+constexpr uint32_t kSlots               = 8; // R4: download slots (FaultManager::BdaSlots)
+constexpr uint64_t kCachePageSize       = uint64_t {1} << 14; // BufferCache::CACHING_PAGESIZE
+constexpr uint64_t kStorePageSize       = 4096;               // R2 publication granule
+constexpr uint64_t kStorePredictGranule = uint64_t {1} << 16; // lazyset3: store prediction block
 // R6: a lazy settle downloads the store log's prefix (BufferCache::BDA_STORE_LOG_PREFIX) plus this
 // many entries past it (its slot's tail window); a program whose settles logged more stays
 // synchronous (the synchronous settle fetches any tail).
-constexpr uint32_t kStoreLogPrefix   = 4096;
-constexpr uint32_t kStoreTailWindow  = 12288;
-constexpr uint32_t kMaxLazyStores    = kStoreLogPrefix + kStoreTailWindow;
+constexpr uint32_t kStoreLogPrefix  = 4096;
+constexpr uint32_t kStoreTailWindow = 12288;
+constexpr uint32_t kMaxLazyStores   = kStoreLogPrefix + kStoreTailWindow;
 
 [[nodiscard]] constexpr uint64_t PageOf(uint64_t address, uint64_t page_size) noexcept {
 	return address & ~(page_size - 1);
@@ -174,17 +176,27 @@ public:
 		}
 	}
 	[[nodiscard]] const std::set<uint64_t>& Pages() const noexcept { return m_pages; }
-	bool operator==(const PageSet&) const = default;
+	bool                                    operator==(const PageSet&) const = default;
 
 private:
 	std::set<uint64_t> m_pages;
 };
 
 // Why a settle runs (or would run) synchronously.
-enum class Why : uint8_t { Eligible, Learning, Unstable, Relearn, Pinned, Sticky, StoreTail, Count };
-constexpr size_t WhyCount = static_cast<size_t>(Why::Count);
+enum class Why : uint8_t {
+	Eligible,
+	Learning,
+	Unstable,
+	Relearn,
+	Pinned,
+	Sticky,
+	StoreTail,
+	Count
+};
+constexpr size_t                    WhyCount = static_cast<size_t>(Why::Count);
 [[nodiscard]] constexpr const char* WhyName(Why why) noexcept {
-	constexpr const char* names[] = {"eligible", "learning", "unstable", "relearn", "pinned", "sticky", "storetail"};
+	constexpr const char* names[] = {"eligible", "learning", "unstable", "relearn",
+	                                 "pinned",   "sticky",   "storetail"};
 	return static_cast<size_t>(why) < WhyCount ? names[static_cast<size_t>(why)] : "?";
 }
 
@@ -203,53 +215,54 @@ struct Program {
 
 // What one settle's dispatch wrote (from its written-page list and store log).
 struct Observed {
-	std::vector<uint64_t> cache_pages; // 16 KiB page addresses (BDA written-page list)
-	std::vector<uint64_t> store_addresses; // logged store addresses (dword granular)
+	std::vector<uint64_t> cache_pages;       // 16 KiB page addresses (BDA written-page list)
+	std::vector<uint64_t> store_addresses;   // logged store addresses (dword granular)
 	uint32_t              stores    = 0;     // logged stores (incl. ones past the download)
 	uint32_t              tail_lost = 0;     // stores past the lazy download (lost; counts late)
 	bool                  overflow  = false; // more pages than the list holds
 };
 
 struct Late {
-	uint64_t cache = 0; // written cache pages outside the prediction
-	uint64_t store = 0; // store pages outside the prediction (or lost past the window)
+	uint64_t           cache = 0; // written cache pages outside the prediction
+	uint64_t           store = 0; // store pages outside the prediction (or lost past the window)
 	[[nodiscard]] bool Any() const noexcept { return cache != 0 || store != 0; }
 };
 
 // A settle recorded lazily (or, in verify mode, the prediction it would have had).
 struct Pending {
-	uint64_t hash        = 0;
-	uint64_t tick        = 0;
-	uint64_t flip        = 0; // Tracker::flips when recorded
-	uint64_t recorded_ns = 0;
-	uint64_t token       = 0; // the R2 publication (0: none)
-	uint32_t slot        = 0;
+	uint64_t hash          = 0;
+	uint64_t tick          = 0;
+	uint64_t flip          = 0; // Tracker::flips when recorded
+	uint64_t recorded_ns   = 0;
+	uint64_t token         = 0; // the R2 publication (0: none)
+	uint32_t slot          = 0;
 	bool     store_history = false;
 	PageSet  cache; // R1 prediction (whole buffers, clipped to mapped ranges)
 	PageSet  store; // R2 prediction
-	// KYTY_BDA_FENCE_EXACT (bdaFenceExact.h; RecordPending only): the certified fence's byte ranges,
-	// Normalize'd. Non-empty: R1 takes only these bytes of the `cache` pages and R2 publishes only
-	// these bytes; `cache` / `store` stay the page prediction (late pages, F7, unmap, counters).
+	// KYTY_BDA_FENCE_EXACT (bdaFenceExact.h; RecordPending only): the certified fence's byte
+	// ranges, Normalize'd. Non-empty: R1 takes only these bytes of the `cache` pages and R2
+	// publishes only these bytes; `cache` / `store` stay the page prediction (late pages, F7,
+	// unmap, counters).
 	BdaFenceExact::Ranges exact;
 };
 
 struct Counters {
-	uint64_t                          settles = 0, eligible = 0, lazy = 0;
-	std::array<uint64_t, WhyCount>    why {};
-	uint64_t                          late_cache_pages = 0, late_store_pages = 0, late_events = 0, tail_lost = 0;
-	uint64_t                          predicted_cache_pages = 0, predicted_store_pages = 0, clipped_pages = 0;
-	uint64_t                          labels_deferred = 0;
-	uint64_t                          forced_unmap = 0, forced_flip = 0, forced_slots = 0, forced_switch = 0;
-	uint64_t                          reader_waits = 0, reader_wait_ns = 0;
-	uint64_t                          finished = 0, window_ns = 0, window_max_ns = 0;
-	uint64_t                          sticky_new = 0, unmapped_late_pages = 0;
-	bool operator==(const Counters&) const = default;
+	uint64_t                       settles = 0, eligible = 0, lazy = 0;
+	std::array<uint64_t, WhyCount> why {};
+	uint64_t late_cache_pages = 0, late_store_pages = 0, late_events = 0, tail_lost = 0;
+	uint64_t predicted_cache_pages = 0, predicted_store_pages = 0, clipped_pages = 0;
+	uint64_t labels_deferred = 0;
+	uint64_t forced_unmap = 0, forced_flip = 0, forced_slots = 0, forced_switch = 0;
+	uint64_t reader_waits = 0, reader_wait_ns = 0;
+	uint64_t finished = 0, window_ns = 0, window_max_ns = 0;
+	uint64_t sticky_new = 0, unmapped_late_pages = 0;
+	bool     operator==(const Counters&) const = default;
 };
 
 // The decision state of the whole process (GPU thread).
 class Tracker {
 public:
-	void SetPinned(std::vector<uint64_t> hashes) { m_pinned = std::move(hashes); }
+	void               SetPinned(std::vector<uint64_t> hashes) { m_pinned = std::move(hashes); }
 	[[nodiscard]] bool Pinned(uint64_t hash) const {
 		return std::find(m_pinned.begin(), m_pinned.end(), hash) != m_pinned.end();
 	}
@@ -304,8 +317,8 @@ public:
 	template <typename BuffersOf, typename Mapped>
 	[[nodiscard]] Pending Predict(uint64_t hash, BuffersOf&& buffers_of, Mapped&& mapped) {
 		Pending pending;
-		pending.hash = hash;
-		pending.flip = m_flips;
+		pending.hash  = hash;
+		pending.flip  = m_flips;
 		const auto it = m_programs.find(hash);
 		if (it == m_programs.end()) {
 			return pending;
@@ -314,7 +327,9 @@ public:
 		PageSet     wide;
 		for (const auto page: p.cache.Pages()) {
 			wide.Add(page);
-			buffers_of(page, [&](uint64_t begin, uint64_t end) { wide.AddRange(begin, end, kCachePageSize); });
+			buffers_of(page, [&](uint64_t begin, uint64_t end) {
+				wide.AddRange(begin, end, kCachePageSize);
+			});
 		}
 		uint64_t clipped = 0;
 		for (const auto page: wide.Pages()) {
@@ -324,9 +339,9 @@ public:
 				clipped++;
 			}
 		}
-		// lazyset3: store pages are predicted per 64 KiB block (the guest maps direct memory in 64 KiB
-		// pieces), not per 4 KiB page: lzv2 saw 18 late store pages from a slowly walking page set.
-		// Over-marking is safe (a publication a reader waits on, never an extra byte copied).
+		// lazyset3: store pages are predicted per 64 KiB block (the guest maps direct memory in 64
+		// KiB pieces), not per 4 KiB page: lzv2 saw 18 late store pages from a slowly walking page
+		// set. Over-marking is safe (a publication a reader waits on, never an extra byte copied).
 		for (const auto page: p.store.Pages()) {
 			const auto block = page & ~(kStorePredictGranule - 1);
 			pending.store.AddRange(block, block + kStorePredictGranule, kStorePageSize);
@@ -338,18 +353,25 @@ public:
 		return pending;
 	}
 
-	// lazyset3 diagnostics: the pages CountLate counts (cache page base / store page base, first 16).
-	struct LatePage { uint64_t address; bool store; };
-	[[nodiscard]] static std::vector<LatePage> LatePages(const Pending& prediction, const Observed& observed) {
+	// lazyset3 diagnostics: the pages CountLate counts (cache page base / store page base, first
+	// 16).
+	struct LatePage {
+		uint64_t address;
+		bool     store;
+	};
+	[[nodiscard]] static std::vector<LatePage> LatePages(const Pending&  prediction,
+	                                                     const Observed& observed) {
 		std::vector<LatePage> out;
-		PageSet seen, seen_store;
+		PageSet               seen, seen_store;
 		for (const auto page: observed.cache_pages) {
 			const auto base = PageOf(page, kCachePageSize);
-			if (seen.Add(base) && !prediction.cache.Contains(base) && out.size() < 16) out.push_back({base, false});
+			if (seen.Add(base) && !prediction.cache.Contains(base) && out.size() < 16)
+				out.push_back({base, false});
 		}
 		for (const auto address: observed.store_addresses) {
 			const auto base = PageOf(address, kStorePageSize);
-			if (seen_store.Add(base) && !prediction.store.Contains(base) && out.size() < 16) out.push_back({base, true});
+			if (seen_store.Add(base) && !prediction.store.Contains(base) && out.size() < 16)
+				out.push_back({base, true});
 		}
 		return out;
 	}
@@ -375,9 +397,9 @@ public:
 		return late;
 	}
 
-	// After a settle's writes are known (a synchronous settle, verify's shadow of an eligible one, or
-	// a lazy one finishing): R5 for an eligible prediction, then R6 learning. `prediction` is null
-	// for settles that were not eligible.
+	// After a settle's writes are known (a synchronous settle, verify's shadow of an eligible one,
+	// or a lazy one finishing): R5 for an eligible prediction, then R6 learning. `prediction` is
+	// null for settles that were not eligible.
 	Late Settled(uint64_t hash, const Pending* prediction, const Observed& observed) {
 		Late  late;
 		auto& p = m_programs[hash];
@@ -420,7 +442,7 @@ public:
 	}
 
 	// --- pending lazy settles (mode On) ---
-	void Push(Pending pending) { m_pending.push_back(std::move(pending)); }
+	void                         Push(Pending pending) { m_pending.push_back(std::move(pending)); }
 	[[nodiscard]] bool           HasPending() const noexcept { return !m_pending.empty(); }
 	[[nodiscard]] size_t         PendingCount() const noexcept { return m_pending.size(); }
 	[[nodiscard]] const Pending& Front() const { return m_pending.front(); }
@@ -463,7 +485,7 @@ public:
 	}
 	// R4 flip: settles recorded before the previous flip must finish now (at most one frame of
 	// exposure). Call at each flip, then finish FlipDue() pending settles from the front.
-	void Flip() { m_flips++; }
+	void                 Flip() { m_flips++; }
 	[[nodiscard]] size_t FlipDue() const {
 		size_t due = 0;
 		for (const auto& pending: m_pending) {
@@ -485,7 +507,7 @@ public:
 	}
 
 	// Counters of the current window (the 10 s line) and since start.
-	Counters& Window() noexcept { return m_window; }
+	Counters&                     Window() noexcept { return m_window; }
 	[[nodiscard]] const Counters& Window() const noexcept { return m_window; }
 	[[nodiscard]] uint64_t        StickyPrograms() const noexcept { return m_sticky; }
 	void                          ResetWindow() noexcept { m_window = {}; }
@@ -508,11 +530,12 @@ private:
 //   bool Complete(uint64_t tick)            the GPU finished `tick`
 //   void Wait(uint64_t tick)                block until it did (a GPU wait tagged bda)
 //   uint64_t CurrentTick(), NowNs()
-//   void BuffersOf(uint64_t page, Add add)  add(begin, end) per cache buffer over the page (R1 widening;
+//   void BuffersOf(uint64_t page, Add add)  add(begin, end) per cache buffer over the page (R1
+//   widening;
 //                                           no call = exact pages)
 //   bool Mapped(uint64_t page, uint64_t size)  inside the GPU-mapped ranges
-//   void TakeOwnership(uint64_t begin, uint64_t end, uint64_t hash)  R1 (and late pages): GPU-owned now
-//   uint64_t BeginPublication(const PageSet& store, uint64_t tick)    R2: returns the token
+//   void TakeOwnership(uint64_t begin, uint64_t end, uint64_t hash)  R1 (and late pages): GPU-owned
+//   now uint64_t BeginPublication(const PageSet& store, uint64_t tick)    R2: returns the token
 //   uint64_t BeginPublicationRanges(const BdaFenceExact::Ranges&, uint64_t tick)  optional: R2 of
 //                                           byte ranges (RecordPending with Pending::exact)
 //   void EndPublication(uint64_t token)
@@ -536,7 +559,8 @@ void FinishFront(Tracker& t, Ops& ops) {
 	// R5: written cache pages outside the prediction are taken now, only inside mapped ranges.
 	PageSet written;
 	if (observed.overflow) {
-		ops.AllBufferPages([&](uint64_t begin, uint64_t end) { written.AddRange(begin, end, kCachePageSize); });
+		ops.AllBufferPages(
+		    [&](uint64_t begin, uint64_t end) { written.AddRange(begin, end, kCachePageSize); });
 	} else {
 		for (const auto page: observed.cache_pages) {
 			written.Add(PageOf(page, kCachePageSize));
@@ -605,8 +629,9 @@ void Record(Tracker& t, Ops& ops, uint64_t hash) {
 	auto pending = t.Predict(
 	    hash, [&](uint64_t page, auto&& add) { ops.BuffersOf(page, add); },
 	    [&](uint64_t page, uint64_t size) { return ops.Mapped(page, size); });
-	pending.cache.ForEachRange(kCachePageSize,
-	                           [&](uint64_t begin, uint64_t end) { ops.TakeOwnership(begin, end, hash); }); // R1
+	pending.cache.ForEachRange(kCachePageSize, [&](uint64_t begin, uint64_t end) {
+		ops.TakeOwnership(begin, end, hash);
+	}); // R1
 	const auto tick = ops.CurrentTick();
 	if (!pending.store.Empty()) {
 		pending.token = ops.BeginPublication(pending.store, tick); // R2
@@ -619,8 +644,8 @@ void Record(Tracker& t, Ops& ops, uint64_t hash) {
 
 // nps5 ryfence (KYTY_BDA_FENCE=1, rysettle design E): a lazy settle whose prediction is given: the
 // certified fence of the dispatch (bdaFence.h), a guaranteed superset of what it writes, so no
-// learning, stability or store-tail rule applies. R1 ownership of `pending.cache`, R2 publication of
-// `pending.store`, then the download slot, as Record. `pending.hash` names the program.
+// learning, stability or store-tail rule applies. R1 ownership of `pending.cache`, R2 publication
+// of `pending.store`, then the download slot, as Record. `pending.hash` names the program.
 template <typename Ops>
 void RecordPending(Tracker& t, Ops& ops, Pending pending) {
 	(void)Finish(t, ops, 0, Force::None);
@@ -648,12 +673,13 @@ void RecordPending(Tracker& t, Ops& ops, Pending pending) {
 			pending.token = ops.BeginPublication(pending.store, tick);
 		}
 	}
-	pending.store_history = true; // F4: labels defer behind it (LabelMustDeferAny covers cache-only too)
-	pending.flip          = t.Flips();
-	pending.slot          = ops.RecordSlot();
-	pending.tick          = tick;
-	pending.recorded_ns   = ops.NowNs();
-	auto& w               = t.Window();
+	pending.store_history =
+	    true; // F4: labels defer behind it (LabelMustDeferAny covers cache-only too)
+	pending.flip        = t.Flips();
+	pending.slot        = ops.RecordSlot();
+	pending.tick        = tick;
+	pending.recorded_ns = ops.NowNs();
+	auto& w             = t.Window();
 	w.settles++;
 	w.eligible++;
 	w.lazy++;
@@ -683,27 +709,36 @@ void AtFlip(Tracker& t, Ops& ops, bool one_frame) {
 }
 
 // "BdaLazySettle 10s: ..." (no newline).
-inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, uint64_t sticky_programs, double seconds) {
-	const auto w  = [&](Why why) { return static_cast<unsigned long long>(c.why[static_cast<size_t>(why)]); };
-	const auto u  = [](uint64_t v) { return static_cast<unsigned long long>(v); };
-	int        n  = std::snprintf(
-        out, cap,
-        "BdaLazySettle %.0fs: mode %s | settles %llu eligible %llu lazy %llu (learning %llu unstable %llu relearn %llu "
-        "pinned %llu sticky %llu storetail %llu) | late cache pages %llu, late store pages %llu, late events %llu, "
-        "tail lost %llu | predicted pages %llu (%llu KiB), store pages %llu, clipped unmapped %llu | labels deferred "
-        "%llu | forced: unmap %llu flip %llu slots %llu switch %llu | sticky programs %llu",
-        seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.lazy), w(Why::Learning), w(Why::Unstable),
-        w(Why::Relearn), w(Why::Pinned), w(Why::Sticky), w(Why::StoreTail), u(c.late_cache_pages),
-        u(c.late_store_pages), u(c.late_events), u(c.tail_lost), u(c.predicted_cache_pages),
-        u(c.predicted_cache_pages * (kCachePageSize / 1024)), u(c.predicted_store_pages), u(c.clipped_pages),
-        u(c.labels_deferred), u(c.forced_unmap), u(c.forced_flip), u(c.forced_slots), u(c.forced_switch),
-        u(sticky_programs));
+inline int FormatLine(char* out, size_t cap, Mode mode, const Counters& c, uint64_t sticky_programs,
+                      double seconds) {
+	const auto w = [&](Why why) {
+		return static_cast<unsigned long long>(c.why[static_cast<size_t>(why)]);
+	};
+	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+	int        n = std::snprintf(
+	    out, cap,
+	    "BdaLazySettle %.0fs: mode %s | settles %llu eligible %llu lazy %llu (learning %llu "
+	    "unstable %llu relearn %llu "
+	    "pinned %llu sticky %llu storetail %llu) | late cache pages %llu, late store pages %llu, "
+	    "late events %llu, "
+	    "tail lost %llu | predicted pages %llu (%llu KiB), store pages %llu, clipped unmapped %llu "
+	    "| labels deferred "
+	    "%llu | forced: unmap %llu flip %llu slots %llu switch %llu | sticky programs %llu",
+	    seconds, ModeName(mode), u(c.settles), u(c.eligible), u(c.lazy), w(Why::Learning),
+	    w(Why::Unstable), w(Why::Relearn), w(Why::Pinned), w(Why::Sticky), w(Why::StoreTail),
+	    u(c.late_cache_pages), u(c.late_store_pages), u(c.late_events), u(c.tail_lost),
+	    u(c.predicted_cache_pages), u(c.predicted_cache_pages * (kCachePageSize / 1024)),
+	    u(c.predicted_store_pages), u(c.clipped_pages), u(c.labels_deferred), u(c.forced_unmap),
+	    u(c.forced_flip), u(c.forced_slots), u(c.forced_switch), u(sticky_programs));
 	if (mode == Mode::On && n >= 0 && static_cast<size_t>(n) < cap) {
-		n += std::snprintf(out + n, cap - static_cast<size_t>(n),
-		                   " | reader waits %llu (%.2f ms) | window avg %.3f max %.3f ms (%llu finished)",
-		                   u(c.reader_waits), static_cast<double>(c.reader_wait_ns) / 1e6,
-		                   c.finished != 0 ? static_cast<double>(c.window_ns) / 1e6 / static_cast<double>(c.finished) : 0.0,
-		                   static_cast<double>(c.window_max_ns) / 1e6, u(c.finished));
+		n += std::snprintf(
+		    out + n, cap - static_cast<size_t>(n),
+		    " | reader waits %llu (%.2f ms) | window avg %.3f max %.3f ms (%llu finished)",
+		    u(c.reader_waits), static_cast<double>(c.reader_wait_ns) / 1e6,
+		    c.finished != 0
+		        ? static_cast<double>(c.window_ns) / 1e6 / static_cast<double>(c.finished)
+		        : 0.0,
+		    static_cast<double>(c.window_max_ns) / 1e6, u(c.finished));
 	}
 	return n;
 }

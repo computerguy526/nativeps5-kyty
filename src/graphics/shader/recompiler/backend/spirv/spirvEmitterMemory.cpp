@@ -4355,25 +4355,35 @@ void AppendBdaFenceWitness(EmitterState& state, uint32_t predicate, uint32_t tag
 		const auto index = state.builder.AllocateId();
 		state.builder.AddFunction(
 		    spv::OpAtomicIAdd, TypeU32(state), index,
-		    FaultElementPointer(state, ConstantU32(state, static_cast<uint32_t>(
-		                                                       BufferCache::BDA_FENCE_WITNESS_WORD))),
+		    FaultElementPointer(
+		        state,
+		        ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_WORD))),
 		    ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
 		    ConstantU32(state, 1));
 		const auto fits = Binary(
 		    state, spv::OpULessThan, TypeBool(state), index,
 		    ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_ENTRIES)));
 		EmitIfCondition(state, fits, [&]() {
-			const auto first = Binary(
-			    state, spv::OpIAdd, TypeU32(state),
-			    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index, ConstantU32(state, 3)),
-			    ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_WORD + 4u)));
-			const std::array<uint32_t, IR::BdaFence::EntryWords> words {
-			    ConstantU32(state, tag), low, high, ConstantU32(state, count),
-			    values[0],               values[1], values[2], values[3]};
+			const auto first =
+			    Binary(state, spv::OpIAdd, TypeU32(state),
+			           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index,
+			                  ConstantU32(state, 3)),
+			           ConstantU32(
+			               state, static_cast<uint32_t>(BufferCache::BDA_FENCE_WITNESS_WORD + 4u)));
+			const std::array<uint32_t, IR::BdaFence::EntryWords> words {ConstantU32(state, tag),
+			                                                            low,
+			                                                            high,
+			                                                            ConstantU32(state, count),
+			                                                            values[0],
+			                                                            values[1],
+			                                                            values[2],
+			                                                            values[3]};
 			for (uint32_t k = 0; k < words.size(); k++) {
-				const auto element =
-				    k == 0 ? first : Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, k));
-				state.builder.AddFunction(spv::OpStore, FaultElementPointer(state, element), words[k]);
+				const auto element = k == 0 ? first
+				                            : Binary(state, spv::OpIAdd, TypeU32(state), first,
+				                                     ConstantU32(state, k));
+				state.builder.AddFunction(spv::OpStore, FaultElementPointer(state, element),
+				                          words[k]);
 			}
 		});
 	});
@@ -4408,17 +4418,18 @@ void EmitBdaFenceLoadWitness(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	const auto  op    = inst.GetOpcode();
 	const auto  value = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
 	if (op == IR::ValueOpcode::LoadAddressU32) {
-		const bool scalar  = mem.kind == IR::ResourceKind::ScalarAddress;
+		const bool scalar = mem.kind == IR::ResourceKind::ScalarAddress;
 		if (scalar && ctx.half != 0u) return;
-		const auto address = Binary(state, spv::OpBitwiseAnd, TypeU64(state), GuestAddress(ctx, inst, mem),
-		                            ConstantDeviceAddress(state, ~uint64_t {3}));
-		const auto low     = Unary(state, spv::OpUConvert, TypeU32(state), address);
-		const auto high    = Unary(state, spv::OpUConvert, TypeU32(state),
-		                           Binary(state, spv::OpShiftRightLogical, TypeU64(state), address,
-		                                  ConstantDeviceAddress(state, 32)));
+		const auto address =
+		    Binary(state, spv::OpBitwiseAnd, TypeU64(state), GuestAddress(ctx, inst, mem),
+		           ConstantDeviceAddress(state, ~uint64_t {3}));
+		const auto low  = Unary(state, spv::OpUConvert, TypeU32(state), address);
+		const auto high = Unary(state, spv::OpUConvert, TypeU32(state),
+		                        Binary(state, spv::OpShiftRightLogical, TypeU64(state), address,
+		                               ConstantDeviceAddress(state, 32)));
 		AppendBdaFenceWitness(state, scalar ? ElectOne(state) : ctx.Arg(inst, inst.NumArgs() - 1),
-		                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::Address, site), low, high, 1u,
-		                      ComponentsOf(state, value, 1u));
+		                      IR::BdaFence::Tag(IR::BdaFence::EntryKind::Address, site), low, high,
+		                      1u, ComponentsOf(state, value, 1u));
 		return;
 	}
 	if (op == IR::ValueOpcode::ReadConstBuffer) {
@@ -4430,19 +4441,22 @@ void EmitBdaFenceLoadWitness(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		                      ConstantU32(state, mem.resource), 1u, ComponentsOf(state, value, 1u));
 		return;
 	}
-	// A bound vector load: the guest dwords it covers. A formatted load's value is converted, so the
-	// raw dwords are read again (the certificate compares guest bytes).
+	// A bound vector load: the guest dwords it covers. A formatted load's value is converted, so
+	// the raw dwords are read again (the certificate compares guest bytes).
 	const auto components = std::max(IR::BufferComponentCount(op), 1u);
 	const auto offset     = BufferByteAddress(ctx, inst, mem);
 	auto       values     = ComponentsOf(state, value, components);
 	if (mem.formatted) {
 		const auto resource = PrepareMemoryResourceAccess(state, mem);
-		const auto first    = Binary(state, spv::OpShiftRightLogical, TypeU32(state), ByteAddress(ctx, inst, mem),
-		                             ConstantU32(state, 2));
+		const auto first    = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+		                             ByteAddress(ctx, inst, mem), ConstantU32(state, 2));
 		for (uint32_t c = 0; c < components; c++) {
-			const auto index = c == 0 ? first : Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, c));
-			values[c] = EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, resource, index),
-			                                       [&]() { return LoadWordInBounds(ctx, resource, index); });
+			const auto index =
+			    c == 0 ? first
+			           : Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, c));
+			values[c] = EmitValueOrZeroIfCondition(
+			    state, EmitMemoryElementInBounds(state, resource, index),
+			    [&]() { return LoadWordInBounds(ctx, resource, index); });
 		}
 	}
 	AppendBdaFenceWitness(state, ctx.Arg(inst, inst.NumArgs() - 1),
@@ -4452,7 +4466,8 @@ void EmitBdaFenceLoadWitness(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 
 } // namespace
 
-void EmitBdaFenceWitness(ValueEmitContext& ctx, const IR::Inst& inst, const IR::BdaFenceEmitPlan& plan) {
+void EmitBdaFenceWitness(ValueEmitContext& ctx, const IR::Inst& inst,
+                         const IR::BdaFenceEmitPlan& plan) {
 	auto& state = ctx.state;
 	if (const auto it = plan.sites.find(&inst); it != plan.sites.end()) {
 		for (uint32_t half = 0; half < state.lane_count; half++) {
