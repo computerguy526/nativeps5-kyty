@@ -2021,8 +2021,21 @@ add_executable(psml_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
 target_link_libraries(psml_tests common kyty_test_gtest)
 target_include_directories(psml_tests PRIVATE ${inc_headers})
-# Native ray tracing patch (KYTY_RT_HW, frontend/decode/RayTracingPatch.h) on a synthetic program.
-add_kyty_full_emulator_test(rt_patch_tests "${KYTY_TESTS_DIR}/RtPatchTests.cpp")
+# Native ray tracing patch (KYTY_RT_HW, frontend/decode/RayTracingPatch.h) on a synthetic program:
+# the patch and the decoder only (as lane_local_tests), so it builds on arm64 too (the full-emulator
+# form did not: x86-only guest code) and runs from .nps5-check-tests.
+add_executable(rt_patch_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/RtPatchTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/RayTracingPatch.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+)
+target_link_libraries(rt_patch_tests common fmt::fmt)
+target_include_directories(rt_patch_tests PRIVATE ${inc_headers})
 target_compile_definitions(virtual_memory_allocation_tests PRIVATE
 	KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS=1)
 
