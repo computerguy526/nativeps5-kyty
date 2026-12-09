@@ -4384,8 +4384,8 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 	}
 	// mfxlayer KYTY_METALFX_UE (metalfx.h, default off): UE's FSR3 upscaler slot.
 	if (MetalFx::UeEnabled()) [[unlikely]] {
-		if (const int ue = MetalFx::UeDispatch(buffer, bindings, m_context.GetTextureCache(),
-		                                         &m_context);
+		if (const int ue =
+		        MetalFx::UeDispatch(buffer, bindings, m_context.GetTextureCache(), &m_context);
 		    ue != 0) {
 			if (ue == 2) {
 				auto& ue_cache = m_context.GetTextureCache();
@@ -5359,8 +5359,8 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 	}
 	// mfxlayer KYTY_METALFX_UE (metalfx.h, default off): UE's FSR3 upscaler slot.
 	if (MetalFx::UeEnabled()) [[unlikely]] {
-		if (const int ue = MetalFx::UeDispatch(buffer, bindings, m_context.GetTextureCache(),
-		                                         &m_context);
+		if (const int ue =
+		        MetalFx::UeDispatch(buffer, bindings, m_context.GetTextureCache(), &m_context);
 		    ue != 0) {
 			if (ue == 2) {
 				auto& ue_cache = m_context.GetTextureCache();

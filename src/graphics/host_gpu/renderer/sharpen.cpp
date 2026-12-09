@@ -121,7 +121,7 @@ Scratch* ScratchFor(State& s, GraphicContext& graphics, Format format, vk::Forma
 		}
 	}
 	auto                entry = std::make_unique<Scratch>();
-	entry->format         = format;
+	entry->format             = format;
 	vk::ImageCreateInfo create {};
 	create.sType         = vk::StructureType::eImageCreateInfo;
 	create.imageType     = vk::ImageType::e2D;
@@ -150,8 +150,8 @@ Scratch* ScratchFor(State& s, GraphicContext& graphics, Format format, vk::Forma
 	}
 	std::printf("Sharpen: scratch copy %ux%u %s (%.1f MiB, kept until exit)\n", width, height,
 	            FORMAT_NAMES[static_cast<size_t>(format)],
-	            static_cast<double>(width) * height *
-	                (format == Format::Rgba16f ? 8.0 : 4.0) / (1024.0 * 1024.0));
+	            static_cast<double>(width) * height * (format == Format::Rgba16f ? 8.0 : 4.0) /
+	                (1024.0 * 1024.0));
 	std::fflush(stdout);
 	s.scratch.push_back(std::move(entry));
 	return s.scratch.back().get();
@@ -213,7 +213,7 @@ void Prepare(GraphicContext& graphics) {
 	    std::span<const uint32_t> {GPU_CAS_SHARPEN_SPV, std::size(GPU_CAS_SHARPEN_SPV)},
 	    std::span<const uint32_t> {GPU_CAS_SHARPEN_R11_SPV, std::size(GPU_CAS_SHARPEN_R11_SPV)}};
 	for (size_t f = 1; f < spvs.size() && failed == nullptr; f++) {
-		const auto module = CompileSPV(spvs[f], graphics.device);
+		const auto                        module = CompileSPV(spvs[f], graphics.device);
 		vk::PipelineShaderStageCreateInfo stage {};
 		stage.stage  = vk::ShaderStageFlagBits::eCompute;
 		stage.module = module;
@@ -268,8 +268,8 @@ Skip Record(GraphicContext& graphics, vk::CommandBuffer cmd, Image& output, uint
 		SummaryLocked(s);
 		return reason;
 	};
-	const auto&    b       = output.backing;
-	const Format   format  = FormatOf(static_cast<uint32_t>(static_cast<VkFormat>(b.format)));
+	const auto&  b      = output.backing;
+	const Format format = FormatOf(static_cast<uint32_t>(static_cast<VkFormat>(b.format)));
 	if (format != Format::None && s.pipeline[static_cast<size_t>(format)] == nullptr) {
 		return skip(Skip::Pipeline);
 	}

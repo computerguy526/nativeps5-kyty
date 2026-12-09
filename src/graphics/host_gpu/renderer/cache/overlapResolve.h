@@ -118,15 +118,16 @@ struct Verdict {
 	       requested.levels == cached.levels && requested.guest_levels != cached.guest_levels;
 }
 
-// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE=1 (default off): an equal-address request whose pixel format differs from
-// the cached image's is handed the cached image as a view when the two formats are in one size class
-// (ImageViewOps::FormatsCompatible: R32Uint, B10G11R11Ufloat, RGBA8 and A2B10G10R10 are all "32-bit"). A frame graph
-// that reuses transient memory can put a float colour target on the bytes a uint image used earlier: the lit scene
-// colour (B10G11R11) of one of two per-frame sets then lives on an R32Uint native image (LVD3: every frame of that
-// set black). With the switch a WRITING request (colour target or storage image) of another numeric group than the
-// cached image gets an image of its own (the same path as a format the size class does not allow); reads (sampled
-// textures), same-format and same-group pairs keep the view as before. Groups: float (Sfloat, Ufloat), normalised
-// (Unorm, Snorm, Srgb), integer (Uint, Sint).
+// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE=1 (default off): an equal-address request whose pixel
+// format differs from the cached image's is handed the cached image as a view when the two formats
+// are in one size class (ImageViewOps::FormatsCompatible: R32Uint, B10G11R11Ufloat, RGBA8 and
+// A2B10G10R10 are all "32-bit"). A frame graph that reuses transient memory can put a float colour
+// target on the bytes a uint image used earlier: the lit scene colour (B10G11R11) of one of two
+// per-frame sets then lives on an R32Uint native image (LVD3: every frame of that set black). With
+// the switch a WRITING request (colour target or storage image) of another numeric group than the
+// cached image gets an image of its own (the same path as a format the size class does not allow);
+// reads (sampled textures), same-format and same-group pairs keep the view as before. Groups: float
+// (Sfloat, Ufloat), normalised (Unorm, Snorm, Srgb), integer (Uint, Sint).
 enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
 
 [[nodiscard]] inline bool FormatSeparateEnabled() {
@@ -134,14 +135,16 @@ enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
 	return on;
 }
 
-// From a format's name (vk::to_string, e.g. "B10G11R11UfloatPack32", "R32Uint", "R8G8B8A8Srgb"); depth / stencil and
-// unknown names: Unknown (never separated).
+// From a format's name (vk::to_string, e.g. "B10G11R11UfloatPack32", "R32Uint", "R8G8B8A8Srgb");
+// depth / stencil and unknown names: Unknown (never separated).
 [[nodiscard]] inline NumericGroup GroupOfName(const char* name) {
 	if (name == nullptr) return NumericGroup::Unknown;
 	const auto has = [&](const char* s) { return std::strstr(name, s) != nullptr; };
-	if (name[0] == 'D' || name[0] == 'S' || has("Undefined")) return NumericGroup::Unknown; // D16Unorm, S8Uint, D32Sfloat..
-	// Block-compressed formats (Bc4UnormBlock, Astc..Block, Etc2..Block): a storage write through an uncompressed uint
-	// view (GPU block compression, "block-texel-compatible views") must reach the compressed image: never separated.
+	if (name[0] == 'D' || name[0] == 'S' || has("Undefined"))
+		return NumericGroup::Unknown; // D16Unorm, S8Uint, D32Sfloat..
+	// Block-compressed formats (Bc4UnormBlock, Astc..Block, Etc2..Block): a storage write through
+	// an uncompressed uint view (GPU block compression, "block-texel-compatible views") must reach
+	// the compressed image: never separated.
 	if (has("Block")) return NumericGroup::Unknown;
 	if (has("Uint") || has("Sint")) return NumericGroup::Int;
 	if (has("Sfloat") || has("Ufloat")) return NumericGroup::Float;
@@ -149,34 +152,42 @@ enum class NumericGroup : uint8_t { Unknown, Float, Norm, Int };
 	return NumericGroup::Unknown;
 }
 
-// The decision: true = the request must not get the cached image (as a view); it gets an image of its own.
-// `alias_bytes` = TextureCache::AliasBytesEnabled(): the two images over the same bytes stay coherent only through the
-// alias-bytes ownership rules (without them, e.g. KYTY_IMAGE_ALIAS_AGE=ticks, they would diverge): switch on without alias
-// bytes == off. A cached video-out image or one with a depth / stencil association is never separated from.
-[[nodiscard]] constexpr bool FormatSeparate(bool enabled, bool writes, uint32_t requested_format, uint32_t cached_format,
-                                            NumericGroup requested, NumericGroup cached, bool alias_bytes = true,
-                                            bool cached_video_out = false, bool cached_depth_assoc = false) {
+// The decision: true = the request must not get the cached image (as a view); it gets an image of
+// its own. `alias_bytes` = TextureCache::AliasBytesEnabled(): the two images over the same bytes
+// stay coherent only through the alias-bytes ownership rules (without them, e.g.
+// KYTY_IMAGE_ALIAS_AGE=ticks, they would diverge): switch on without alias bytes == off. A cached
+// video-out image or one with a depth / stencil association is never separated from.
+[[nodiscard]] constexpr bool FormatSeparate(bool enabled, bool writes, uint32_t requested_format,
+                                            uint32_t cached_format, NumericGroup requested,
+                                            NumericGroup cached, bool alias_bytes = true,
+                                            bool cached_video_out   = false,
+                                            bool cached_depth_assoc = false) {
 	return enabled && alias_bytes && writes && !cached_video_out && !cached_depth_assoc &&
-	       requested_format != cached_format && requested != NumericGroup::Unknown && cached != NumericGroup::Unknown &&
-	       requested != cached;
+	       requested_format != cached_format && requested != NumericGroup::Unknown &&
+	       cached != NumericGroup::Unknown && requested != cached;
 }
 
-// Log-only census (Fable round 3): a WRITING request of another format but the SAME numeric group than the image it gets
-// as a view (B10G11R11 written over an R16G16 float image, RGBA8 over A2B10G10R10): the same reuse with another channel
-// layout, kept as a view (not separated), counted to see where else it happens.
-[[nodiscard]] constexpr bool SameGroupOtherLayout(bool writes, uint32_t requested_format, uint32_t cached_format,
-                                                  NumericGroup requested, NumericGroup cached) {
-	return writes && requested_format != cached_format && requested != NumericGroup::Unknown && requested == cached;
+// Log-only census (Fable round 3): a WRITING request of another format but the SAME numeric group
+// than the image it gets as a view (B10G11R11 written over an R16G16 float image, RGBA8 over
+// A2B10G10R10): the same reuse with another channel layout, kept as a view (not separated), counted
+// to see where else it happens.
+[[nodiscard]] constexpr bool SameGroupOtherLayout(bool writes, uint32_t requested_format,
+                                                  uint32_t cached_format, NumericGroup requested,
+                                                  NumericGroup cached) {
+	return writes && requested_format != cached_format && requested != NumericGroup::Unknown &&
+	       requested == cached;
 }
 
-// The same-backing lookup (TextureCache::FindImageWithSameBacking) returns the last match at the address, which can be a
-// view-compatible image of another format. With the switch the preference is: an image of the request's own format (the
-// one a separated writing lookup made), then one of the request's numeric group (a view that FormatSeparate would keep),
-// then the last match as before - so a third format at the address does not separate again (one more image each time),
-// and every reader sees the image the writer wrote.
+// The same-backing lookup (TextureCache::FindImageWithSameBacking) returns the last match at the
+// address, which can be a view-compatible image of another format. With the switch the preference
+// is: an image of the request's own format (the one a separated writing lookup made), then one of
+// the request's numeric group (a view that FormatSeparate would keep), then the last match as
+// before - so a third format at the address does not separate again (one more image each time), and
+// every reader sees the image the writer wrote.
 enum class Pick : uint8_t { Last, Exact, SameGroup };
 
-[[nodiscard]] constexpr Pick PickSameBacking(bool enabled, bool any_match, bool exact_match, bool same_group_match) {
+[[nodiscard]] constexpr Pick PickSameBacking(bool enabled, bool any_match, bool exact_match,
+                                             bool same_group_match) {
 	if (!enabled || !any_match) return Pick::Last;
 	if (exact_match) return Pick::Exact;
 	if (same_group_match) return Pick::SameGroup;

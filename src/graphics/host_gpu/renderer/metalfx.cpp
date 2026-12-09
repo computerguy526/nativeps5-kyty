@@ -177,9 +177,10 @@ struct Pending {
 	bool     force_reset   = false; // Ue: the FSR3 block says the history is broken
 	// rygpu (KYTY_METALFX_UE=fsr30): the inputs hold in_w x in_h in the top-left of larger textures
 	// (dynamic resolution); the motion bias from the block's jitter cancellation (texture units).
-	bool     content = false;
-	float    mv_bias_extra[2] {};
-	int8_t   depth_reversed = -1; // rygpu fsr30: from the block unless KYTY_METALFX_DEPTH_REVERSED is set
+	bool   content = false;
+	float  mv_bias_extra[2] {};
+	int8_t depth_reversed =
+	    -1; // rygpu fsr30: from the block unless KYTY_METALFX_DEPTH_REVERSED is set
 };
 
 std::atomic<uint64_t> g_flips {0};
@@ -263,7 +264,8 @@ struct State {
 	float    jitter_sign    = 1.0f;
 	float    mv_jitter      = 1.0f;
 	bool     depth_reversed = false;
-	bool     depth_reversed_set = false; // KYTY_METALFX_DEPTH_REVERSED given (rygpu: wins over the block)
+	bool        depth_reversed_set =
+	    false; // KYTY_METALFX_DEPTH_REVERSED given (rygpu: wins over the block)
 	// mfxreact (default off): KYTY_METALFX_REACTIVE=1, _REACTIVE_IMG=<binding>,
 	// _REACTIVE_CH=r|g|b|a|max, _REACTIVE_GAIN=<f>, KYTY_METALFX_PRE_EXPOSURE=<f>,
 	// KYTY_METALFX_AUTO_EXPOSURE=0|1.
@@ -285,7 +287,7 @@ struct State {
 	SnapshotPool                                               fg_pool;
 	uint32_t                  last_frame   = 0;
 	uint32_t                  in_w = 0, in_h = 0, out_w = 0, out_h = 0;
-	uint32_t                  content_tex_w = 0, content_tex_h = 0; // rygpu: content-mode texture size
+	uint32_t content_tex_w = 0, content_tex_h = 0; // rygpu: content-mode texture size
 	float                     last_jitter[2] {};
 	uint64_t                  evaluations = 0;
 	uint64_t                  resets      = 0;
@@ -1746,12 +1748,12 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 		react = &cache.GetImage(p.reactive);
 	}
 	// rygpu: content mode = the render-size content inside textures of one larger size
-	const uint32_t cw  = color.info.extent.width, ch = color.info.extent.height;
+	const uint32_t cw = color.info.extent.width, ch = color.info.extent.height;
 	const auto     fit = [&](const Image& image) {
-        return p.content ? image.backing.image != nullptr && image.info.samples == 1 &&
-                               ContentFits(image.info.extent.width, image.info.extent.height,
-                                           p.in_w, p.in_h, cw, ch)
-                             : SameSize(image, p.in_w, p.in_h);
+		return p.content ? image.backing.image != nullptr && image.info.samples == 1 &&
+		                       ContentFits(image.info.extent.width, image.info.extent.height,
+		                                   p.in_w, p.in_h, cw, ch)
+		                 : SameSize(image, p.in_w, p.in_h);
 	};
 	if (react != nullptr && !fit(*react)) {
 		react = nullptr;
@@ -1806,21 +1808,21 @@ bool Execute(State& s, TextureCache& cache, CommandBuffer& buffer, const Pending
 	info.jitter[1]   = s.jitter_sign * p.jitter_uv[1] * static_cast<float>(p.in_h);
 	info.mv_scale[0] = -s.mv_sign * static_cast<float>(p.in_w) * p.mv_mul[0];
 	info.mv_scale[1] = -s.mv_sign * static_cast<float>(p.in_h) * p.mv_mul[1];
-	info.mv_bias[0]  = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]) + p.mv_bias_extra[0];
-	info.mv_bias[1]  = s.mv_jitter * (p.jitter_uv[1] - p.jitter_uv[3]) + p.mv_bias_extra[1];
+	info.mv_bias[0]      = s.mv_jitter * (p.jitter_uv[0] - p.jitter_uv[2]) + p.mv_bias_extra[0];
+	info.mv_bias[1]      = s.mv_jitter * (p.jitter_uv[1] - p.jitter_uv[3]) + p.mv_bias_extra[1];
 	const auto rgen      = g_history_reset_gen.load(std::memory_order_acquire);
 	// rygpu: in content mode a new content size (the game's dynamic resolution) keeps the history
 	const bool size_reset = p.content ? (s.content_tex_w != cw || s.content_tex_h != ch)
 	                                  : (p.in_w != s.in_w || p.in_h != s.in_h);
-	const bool reset_now = p.cut || p.force_reset || s.last_reset_gen != rgen ||
-	                       (s.last_frame != 0 && p.frame != s.last_frame + 1) || size_reset ||
-	                       p.out_w != s.out_w || p.out_h != s.out_h;
+	const bool reset_now  = p.cut || p.force_reset || s.last_reset_gen != rgen ||
+	                        (s.last_frame != 0 && p.frame != s.last_frame + 1) || size_reset ||
+	                        p.out_w != s.out_w || p.out_h != s.out_h;
 	s.last_reset_gen     = rgen;
 	info.reset           = reset_now ? 1 : 0;
-	info.depth_reversed =
-	    (p.depth_reversed >= 0 && !s.depth_reversed_set) ? static_cast<uint32_t>(p.depth_reversed)
-	    : s.depth_reversed                               ? 1
-	                                                     : 0;
+	info.depth_reversed   = (p.depth_reversed >= 0 && !s.depth_reversed_set)
+	                            ? static_cast<uint32_t>(p.depth_reversed)
+	                        : s.depth_reversed ? 1
+	                                           : 0;
 	info.auto_exposure  = s.auto_exposure ? 1 : 0;
 	info.depth_mode     = p.temporal && depth == nullptr ? 1 : 0;
 	info.depth_near     = s.depth_near;
@@ -1898,13 +1900,13 @@ char CycleConfig(State& s, bool& changed) {
 struct UeState {
 	bool     log = false, adapter = false, skip = true;
 	// rygpu: KYTY_METALFX_UE=log30|fsr30 (the FSR 3.0 block) and its role list
-	bool     fsr30 = false;
-	UeRoles  roles;
-	ImageId  color30, reactive30;
-	Fsr3Frame                    block30;            // the last block seen, and its flip
-	uint64_t                     block30_flip = ~0ull;
-	std::unordered_set<uint64_t> seen30;             // shaders that carried a block themselves
-	std::unordered_map<uint64_t, int> ptr_hint;      // table word of the block pointer, per shader
+	bool                              fsr30 = false;
+	UeRoles                           roles;
+	ImageId                           color30, reactive30;
+	Fsr3Frame                         block30; // the last block seen, and its flip
+	uint64_t                          block30_flip = ~0ull;
+	std::unordered_set<uint64_t>      seen30;   // shaders that carried a block themselves
+	std::unordered_map<uint64_t, int> ptr_hint; // table word of the block pointer, per shader
 	uint64_t         flip  = ~0ull;
 	uint32_t index = 0;
 	ImageId  depth, depth_r32, motion, replaced;
@@ -1934,10 +1936,11 @@ UeState& Ue() {
 			if (std::strcmp(value, "fsr30") == 0) {
 				const char* roles = std::getenv("KYTY_METALFX_UE_ROLES");
 				u.adapter         = ParseUeRoles(roles, u.roles);
-				std::printf("MetalFX ue: fsr30 roles %s: %s\n", roles != nullptr ? roles : "(unset)",
-				            u.adapter ? "ok"
-				                      : "missing or malformed (color/motion/output = <hex>:<binding>): "
-				                        "log only");
+				std::printf(
+				    "MetalFX ue: fsr30 roles %s: %s\n", roles != nullptr ? roles : "(unset)",
+				    u.adapter ? "ok"
+				              : "missing or malformed (color/motion/output = <hex>:<binding>): "
+				                "log only");
 				std::fflush(stdout);
 			}
 		}
@@ -1970,9 +1973,10 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	bool      found = false;
 	for (const auto& source: bindings.buffer_sources) {
 		if (source.address != 0 && source.size >= 96 && source.size <= 256 &&
-		    (u.fsr30 ? ParseFsr30Constants(Guest::Ptr<const uint32_t>(source.address), source.size, f)
-		             : ParseFsr3Constants(Guest::Ptr<const uint32_t>(source.address), source.size,
-		                                  f))) {
+		    (u.fsr30
+		         ? ParseFsr30Constants(Guest::Ptr<const uint32_t>(source.address), source.size, f)
+		         : ParseFsr3Constants(Guest::Ptr<const uint32_t>(source.address), source.size,
+		                              f))) {
 			found = true;
 			break;
 		}
@@ -2002,9 +2006,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			block_at = FindFsr30Pointer(res.flattened_srt.data(), res.flattened_srt.size(), read, f,
 			                            hint != u.ptr_hint.end() ? hint->second : -1);
 			if (block_at >= 0) {
-				found          = true;
-				block_where    = 'P';
-				u.ptr_hint[h]  = block_at;
+				found         = true;
+				block_where   = 'P';
+				u.ptr_hint[h] = block_at;
 			}
 		}
 	}
@@ -2071,7 +2075,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	if (u.fsr30) {
 		// rygpu: by role (every image has the maximum size under dynamic resolution)
 		const auto pick = [&](const UeRole& r, ImageId& dst) {
-			if (r.Set() && r.hash == hash && static_cast<size_t>(r.binding) < bindings.images.size()) {
+			if (r.Set() && r.hash == hash &&
+			    static_cast<size_t>(r.binding) < bindings.images.size()) {
 				const ImageId id = bindings.images[static_cast<size_t>(r.binding)].image_id;
 				if (id && cache.TryGetImage(id) != nullptr) {
 					dst = id;
@@ -2131,18 +2136,19 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	}
 	const bool last = u.fsr30 ? last30 : color && out_colors >= 2;
 	if (u.fsr30 && LogOnce(s, hash ^ 0x7777777777777777ull)) {
-		std::printf("MetalFX ue: fsr30 #%u shader %016llx role %s render %ux%u (max %ux%u) display "
-		            "%ux%u jitter %.4f %.4f mv scale %.6g %.6g cancel %.6g %.6g frame %u pre-exposure "
-		            "%.4g depth-inverted %d block %c+%d | picked colour %d depth %d motion %d%s output "
-		            "%d keep %d\n",
-		            index, static_cast<unsigned long long>(hash), last ? "last" : "other", f.in_w,
-		            f.in_h, f.max_w, f.max_h, f.out_w, f.out_h, static_cast<double>(f.jitter[0]),
-		            static_cast<double>(f.jitter[1]), static_cast<double>(f.mv_scale[0]),
-		            static_cast<double>(f.mv_scale[1]), static_cast<double>(f.mv_cancel[0]),
-		            static_cast<double>(f.mv_cancel[1]), f.word31,
-		            static_cast<double>(f.pre_exposure), f.depth_inverted ? 1 : 0, block_where,
-		            block_at, u.color30 ? 1 : 0, u.depth ? 1 : 0, u.motion ? 1 : 0,
-		            u.roles.motion.uv ? " (uv)" : "", output ? 1 : 0, u.roles.Keeps(hash) ? 1 : 0);
+		std::printf(
+		    "MetalFX ue: fsr30 #%u shader %016llx role %s render %ux%u (max %ux%u) display "
+		    "%ux%u jitter %.4f %.4f mv scale %.6g %.6g cancel %.6g %.6g frame %u pre-exposure "
+		    "%.4g depth-inverted %d block %c+%d | picked colour %d depth %d motion %d%s output "
+		    "%d keep %d\n",
+		    index, static_cast<unsigned long long>(hash), last ? "last" : "other", f.in_w, f.in_h,
+		    f.max_w, f.max_h, f.out_w, f.out_h, static_cast<double>(f.jitter[0]),
+		    static_cast<double>(f.jitter[1]), static_cast<double>(f.mv_scale[0]),
+		    static_cast<double>(f.mv_scale[1]), static_cast<double>(f.mv_cancel[0]),
+		    static_cast<double>(f.mv_cancel[1]), f.word31, static_cast<double>(f.pre_exposure),
+		    f.depth_inverted ? 1 : 0, block_where, block_at, u.color30 ? 1 : 0, u.depth ? 1 : 0,
+		    u.motion ? 1 : 0, u.roles.motion.uv ? " (uv)" : "", output ? 1 : 0,
+		    u.roles.Keeps(hash) ? 1 : 0);
 		std::fflush(stdout);
 	} else if (!u.fsr30 && LogOnce(s, hash ^ 0x7777777777777777ull)) {
 		std::printf("MetalFX ue: fsr3 #%u shader %016llx role %s render %ux%u (max %ux%u) upscale "
@@ -2188,10 +2194,11 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 		u.win_n++;
 		if (const auto t = NowNs(); t - u.win_ns > 10'000'000'000LL) {
 			if (u.win_ns != 0) {
-				std::printf("MetalFX ue30 10s: blocks %u render %ux%u (height %u..%u) display %ux%u "
-				            "max |jitter x| %.3f frame %u\n",
-				            u.win_n, f.in_w, f.in_h, u.win_min_h, u.win_max_h, f.out_w, f.out_h,
-				            static_cast<double>(u.win_jx), f.word31);
+				std::printf(
+				    "MetalFX ue30 10s: blocks %u render %ux%u (height %u..%u) display %ux%u "
+				    "max |jitter x| %.3f frame %u\n",
+				    u.win_n, f.in_w, f.in_h, u.win_min_h, u.win_max_h, f.out_w, f.out_h,
+				    static_cast<double>(u.win_jx), f.word31);
 				std::fflush(stdout);
 			}
 			u.win_ns    = t;
@@ -2266,8 +2273,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	// rygpu: an integer view of the colour (seen in a boot phase) keeps the game's upscale
 	if (u.fsr30) {
 		const Image* ci = cache.TryGetImage(color);
-		if (ci == nullptr ||
-		    !UpscaleColourFormatOk(static_cast<uint32_t>(static_cast<VkFormat>(ci->backing.format)))) {
+		if (ci == nullptr || !UpscaleColourFormatOk(static_cast<uint32_t>(
+		                         static_cast<VkFormat>(ci->backing.format)))) {
 			return fail(Fallback::Sizes);
 		}
 	}
@@ -2306,9 +2313,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			p.mv_bias_extra[0] = MotionBiasFromCancel(f.mv_cancel[0], f.mv_scale[0]);
 			p.mv_bias_extra[1] = MotionBiasFromCancel(f.mv_cancel[1], f.mv_scale[1]);
 		}
-		p.reactive         = s.reactive ? u.reactive30 : ImageId {};
-		p.react_channel    = 4;
-		p.depth_reversed   = f.depth_inverted ? 1 : 0;
+		p.reactive       = s.reactive ? u.reactive30 : ImageId {};
+		p.react_channel  = 4;
+		p.depth_reversed = f.depth_inverted ? 1 : 0;
 	}
 	if (s.reactive && !s.react_refused && !u.fsr30) {
 		const int pick = PickReactiveMask(masks.data(), mask_count, f.in_w, f.in_h, s.reactive_img);
@@ -2338,8 +2345,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	p.jitter_uv[2] = p.jitter_uv[0];
 	p.jitter_uv[3] = p.jitter_uv[1];
 	// rygpu fsr30 with UV motion (FSR's dilated vectors): the block scale is for the raw texture
-	p.mv_mul[0]    = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[0];
-	p.mv_mul[1]    = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[1];
+	p.mv_mul[0] = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[0];
+	p.mv_mul[1] = u.fsr30 && u.roles.motion.uv ? 1.0f : f.mv_scale[1];
 	// mfxlexec: cycle letters a/b/c flip the jitter sign, the motion sign, both
 	// (KYTY_METALFX_CYCLE=80,tabc).
 	bool executed = true;
@@ -2360,11 +2367,11 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 			u.kept++;
 			return 0;
 		}
-		// rymfxcas (KYTY_SHARPEN, sharpen.h): MetalFX has no sharpen of its own (the FSR 3.0 pass it
-		// replaces ends in RCAS): the CAS follows the scaler's output, same kernel and setting as
-		// the 01.019 pass. Only on a frame MetalFX really produced; the output is not the scaler's
-		// history (MetalFX keeps that itself), so it is sharpened every time. Recorded outside
-		// rendering after the driver command (Execute already forgot the bound state).
+		// rymfxcas (KYTY_SHARPEN, sharpen.h): MetalFX has no sharpen of its own (the FSR 3.0 pass
+		// it replaces ends in RCAS): the CAS follows the scaler's output, same kernel and setting
+		// as the 01.019 pass. Only on a frame MetalFX really produced; the output is not the
+		// scaler's history (MetalFX keeps that itself), so it is sharpened every time. Recorded
+		// outside rendering after the driver command (Execute already forgot the bound state).
 		if (context != nullptr &&
 		    Sharpen::AppliesToMetalFxOutput(Sharpen::Enabled(), p.layout == Layout::Ue, executed)) {
 			Sharpen::NotePassDraw();
@@ -2373,7 +2380,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 				Sharpen::NoteSkip(Sharpen::Skip::Shape);
 			} else {
 				const auto sharp_cmd = buffer.Handle();
-				const auto sharp = Sharpen::Record(context->GetGraphics(), sharp_cmd, *sharp_out, hash);
+				const auto sharp =
+				    Sharpen::Record(context->GetGraphics(), sharp_cmd, *sharp_out, hash);
 				buffer.ForgetBoundState();
 				(void)sharp; // Skip::None: the output was written (the caller commits the write)
 			}

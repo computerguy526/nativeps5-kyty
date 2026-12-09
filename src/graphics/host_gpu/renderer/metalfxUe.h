@@ -76,14 +76,15 @@ struct Fsr3Frame {
 }
 
 // rygpu (KYTY_METALFX_UE=fsr30; Rayman Legends Retold PPSA34056, Snowdrop): the FidelityFX SDK 1.0
-// "FSR 3.0" upscaler block (the FSR 2.2 layout; passes luminance pyramid, reconstruct previous depth,
-// depth clip, lock, accumulate [, rcas]). 32-bit words: 0-1 render size, 2-3 max render size, 4-5
-// display (= upscale) size, 6-7 input colour resource size, 8-9 luma mip size, 10 luma mip level,
-// 11 frame index, 12-15 device-to-view depth, 16-17 jitter in render pixels, 18-19 motion vector
-// scale (texture value -> UV of the render size), 20-21 downscale factor (render / display), 22-23
-// motion vector jitter cancellation (UV), 24 pre-exposure, 25 previous pre-exposure. A FSR 3.1 block
-// never parses here (its words 2-3 are the previous render size, so 6-7 / 20-21 do not hold) and a
-// FSR 3.0 block never parses as 3.1 (word 10 is the luma mip level, not the max upscale width).
+// "FSR 3.0" upscaler block (the FSR 2.2 layout; passes luminance pyramid, reconstruct previous
+// depth, depth clip, lock, accumulate [, rcas]). 32-bit words: 0-1 render size, 2-3 max render
+// size, 4-5 display (= upscale) size, 6-7 input colour resource size, 8-9 luma mip size, 10 luma
+// mip level, 11 frame index, 12-15 device-to-view depth, 16-17 jitter in render pixels, 18-19
+// motion vector scale (texture value -> UV of the render size), 20-21 downscale factor (render /
+// display), 22-23 motion vector jitter cancellation (UV), 24 pre-exposure, 25 previous
+// pre-exposure. A FSR 3.1 block never parses here (its words 2-3 are the previous render size, so
+// 6-7 / 20-21 do not hold) and a FSR 3.0 block never parses as 3.1 (word 10 is the luma mip level,
+// not the max upscale width).
 [[nodiscard]] inline bool ParseFsr30Constants(const uint32_t* w, size_t bytes, Fsr3Frame& out) {
 	if (w == nullptr || bytes < 96 || bytes > 256) {
 		return false;
@@ -138,25 +139,28 @@ struct Fsr3Frame {
 	return true;
 }
 
-// rygpu: which image of which upscaler dispatch is the MetalFX colour / depth / motion input and the
-// output when the size alone cannot tell (under dynamic resolution Snowdrop allocates the render-size
-// inputs at the maximum render size, which equals the display size of the FSR pass: every image is
-// 1440x810). KYTY_METALFX_UE_ROLES=color=<hex hash>:<binding>,depth=..,motion=..,output=..
-// [,reactive=..][,keep=<hex hash>]...: binding = index in the dispatch's image bindings (the order the
-// "MetalFX find3:" lines print). output names the dispatch MetalFX replaces (the last one); keep =
-// upscaler dispatches that still run when the others are skipped (one that writes an input above).
+// rygpu: which image of which upscaler dispatch is the MetalFX colour / depth / motion input and
+// the output when the size alone cannot tell (under dynamic resolution Snowdrop allocates the
+// render-size inputs at the maximum render size, which equals the display size of the FSR pass:
+// every image is 1440x810). KYTY_METALFX_UE_ROLES=color=<hex
+// hash>:<binding>,depth=..,motion=..,output=..
+// [,reactive=..][,keep=<hex hash>]...: binding = index in the dispatch's image bindings (the order
+// the "MetalFX find3:" lines print). output names the dispatch MetalFX replaces (the last one);
+// keep = upscaler dispatches that still run when the others are skipped (one that writes an input
+// above).
 struct UeRole {
 	uint64_t hash    = 0;
 	int      binding = -1;
-	// motion only (<hash>:<binding>:uv): the image already holds UV motion (FSR's own dilated motion
-	// vectors, jitter cancelled): MetalFX scales it by the render size alone, no block scale or bias.
-	bool     uv = false;
+	// motion only (<hash>:<binding>:uv): the image already holds UV motion (FSR's own dilated
+	// motion vectors, jitter cancelled): MetalFX scales it by the render size alone, no block scale
+	// or bias.
+	bool               uv = false;
 	[[nodiscard]] bool Set() const noexcept { return hash != 0 && binding >= 0; }
 };
 struct UeRoles {
-	UeRole   color, depth, motion, output, reactive;
-	uint64_t keep[8] {};
-	uint32_t keep_count = 0;
+	UeRole             color, depth, motion, output, reactive;
+	uint64_t           keep[8] {};
+	uint32_t           keep_count = 0;
 	[[nodiscard]] bool Valid() const noexcept {
 		return color.Set() && motion.Set() && output.Set();
 	}
@@ -243,11 +247,11 @@ struct UeRoles {
 	return -1;
 }
 
-// rygpu: Snowdrop's FSR passes keep the block in guest memory and put its 64-bit address in the shader
-// resource table (two words, low first). Tries every aligned word pair whose high word makes an
-// address below 2^40 and that `read(address, 128)` maps (nullptr = not mapped: never dereferenced);
-// returns the word offset of the pointer or -1. `hint` (>= 0) is tried first (the offset a shader
-// had last time).
+// rygpu: Snowdrop's FSR passes keep the block in guest memory and put its 64-bit address in the
+// shader resource table (two words, low first). Tries every aligned word pair whose high word makes
+// an address below 2^40 and that `read(address, 128)` maps (nullptr = not mapped: never
+// dereferenced); returns the word offset of the pointer or -1. `hint` (>= 0) is tried first (the
+// offset a shader had last time).
 template <typename Read>
 [[nodiscard]] inline int FindFsr30Pointer(const uint32_t* words, size_t count, Read&& read,
                                           Fsr3Frame& out, int hint = -1) {
@@ -274,9 +278,9 @@ template <typename Read>
 }
 
 // rygpu: the colour role must be a float or normalized colour format MetalFX can filter. The same
-// guest memory can be cached under an integer view (mf1b: the input colour came as R32Uint in a boot
-// phase); such a frame keeps the game's own upscale. VkFormat values: B10G11R11_UFLOAT_PACK32 122,
-// R16G16B16A16_SFLOAT 97, R32G32B32A32_SFLOAT 109, R8G8B8A8_UNORM 37, B8G8R8A8_UNORM 44,
+// guest memory can be cached under an integer view (mf1b: the input colour came as R32Uint in a
+// boot phase); such a frame keeps the game's own upscale. VkFormat values: B10G11R11_UFLOAT_PACK32
+// 122, R16G16B16A16_SFLOAT 97, R32G32B32A32_SFLOAT 109, R8G8B8A8_UNORM 37, B8G8R8A8_UNORM 44,
 // A2B10G10R10_UNORM_PACK32 64, A2R10G10B10_UNORM_PACK32 58.
 [[nodiscard]] constexpr bool UpscaleColourFormatOk(uint32_t vk_format) {
 	return vk_format == 122 || vk_format == 97 || vk_format == 109 || vk_format == 37 ||
@@ -285,8 +289,8 @@ template <typename Read>
 
 // rygpu: an input image of a dynamic-resolution upscale holds its content in the top-left
 // content_w x content_h of a larger texture. MetalFX takes that (inputContentWidth/Height, the KK
-// driver makes the scaler for the texture size); the colour, depth and motion textures must have one
-// size, at least the content.
+// driver makes the scaler for the texture size); the colour, depth and motion textures must have
+// one size, at least the content.
 [[nodiscard]] inline bool ContentFits(uint32_t tex_w, uint32_t tex_h, uint32_t content_w,
                                       uint32_t content_h, uint32_t color_w, uint32_t color_h) {
 	return content_w != 0 && content_h != 0 && tex_w == color_w && tex_h == color_h &&
@@ -298,7 +302,7 @@ template <typename Read>
 // bias = cancel / scale (0 when there is nothing to cancel or no scale).
 [[nodiscard]] inline float MotionBiasFromCancel(float cancel, float scale) {
 	return cancel == 0.0f || scale == 0.0f || !std::isfinite(cancel / scale) ? 0.0f
-	                                                                        : cancel / scale;
+	                                                                         : cancel / scale;
 }
 
 // ---- mfxreact: reactive mask + history reset (pure, unit-tested; metalfx.cpp wires them) ----

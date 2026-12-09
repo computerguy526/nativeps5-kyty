@@ -175,132 +175,163 @@ int main() {
 		CHECK(std::strlen(cut) == sizeof(cut) - 1); // the text is cut and terminated
 	}
 
-	// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: numeric groups from vk::to_string names (synthetic format numbers: the
-	// decision only compares them for equality)
-	{
-		CHECK(GroupOfName("B10G11R11UfloatPack32") == NumericGroup::Float);
-		CHECK(GroupOfName("R16G16B16A16Sfloat") == NumericGroup::Float);
-		CHECK(GroupOfName("E5B9G9R9UfloatPack32") == NumericGroup::Float);
-		CHECK(GroupOfName("R32Uint") == NumericGroup::Int);
-		CHECK(GroupOfName("R16G16Sint") == NumericGroup::Int);
-		CHECK(GroupOfName("R8G8B8A8Unorm") == NumericGroup::Norm);
-		CHECK(GroupOfName("R8G8B8A8Srgb") == NumericGroup::Norm);
-		CHECK(GroupOfName("A2B10G10R10UnormPack32") == NumericGroup::Norm);
-		CHECK(GroupOfName("R16Snorm") == NumericGroup::Norm);
-		// block-compressed: Unknown (a uint storage view writing BC blocks must reach the compressed image; sJ1 level 1:
-		// R32G32Uint written over a Bc4UnormBlock image)
-		CHECK(GroupOfName("Bc4UnormBlock") == NumericGroup::Unknown);
-		CHECK(GroupOfName("Bc7SrgbBlock") == NumericGroup::Unknown);
-		CHECK(GroupOfName("Astc4x4UnormBlock") == NumericGroup::Unknown);
-		CHECK(GroupOfName("Bc6HUfloatBlock") == NumericGroup::Unknown);
-		CHECK(!FormatSeparate(true, true, 104, 139, NumericGroup::Int, GroupOfName("Bc4UnormBlock")));
-		// depth / stencil / unknown: never separated
-		CHECK(GroupOfName("D32SfloatS8Uint") == NumericGroup::Unknown);
-		CHECK(GroupOfName("D16Unorm") == NumericGroup::Unknown);
-		CHECK(GroupOfName("S8Uint") == NumericGroup::Unknown);
-		CHECK(GroupOfName("Undefined") == NumericGroup::Unknown);
-		CHECK(GroupOfName(nullptr) == NumericGroup::Unknown);
+        // nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: numeric groups from
+        // vk::to_string names (synthetic format numbers: the decision only
+        // compares them for equality)
+        {
+          CHECK(GroupOfName("B10G11R11UfloatPack32") == NumericGroup::Float);
+          CHECK(GroupOfName("R16G16B16A16Sfloat") == NumericGroup::Float);
+          CHECK(GroupOfName("E5B9G9R9UfloatPack32") == NumericGroup::Float);
+          CHECK(GroupOfName("R32Uint") == NumericGroup::Int);
+          CHECK(GroupOfName("R16G16Sint") == NumericGroup::Int);
+          CHECK(GroupOfName("R8G8B8A8Unorm") == NumericGroup::Norm);
+          CHECK(GroupOfName("R8G8B8A8Srgb") == NumericGroup::Norm);
+          CHECK(GroupOfName("A2B10G10R10UnormPack32") == NumericGroup::Norm);
+          CHECK(GroupOfName("R16Snorm") == NumericGroup::Norm);
+          // block-compressed: Unknown (a uint storage view writing BC blocks
+          // must reach the compressed image; sJ1 level 1: R32G32Uint written
+          // over a Bc4UnormBlock image)
+          CHECK(GroupOfName("Bc4UnormBlock") == NumericGroup::Unknown);
+          CHECK(GroupOfName("Bc7SrgbBlock") == NumericGroup::Unknown);
+          CHECK(GroupOfName("Astc4x4UnormBlock") == NumericGroup::Unknown);
+          CHECK(GroupOfName("Bc6HUfloatBlock") == NumericGroup::Unknown);
+          CHECK(!FormatSeparate(true, true, 104, 139, NumericGroup::Int,
+                                GroupOfName("Bc4UnormBlock")));
+          // depth / stencil / unknown: never separated
+          CHECK(GroupOfName("D32SfloatS8Uint") == NumericGroup::Unknown);
+          CHECK(GroupOfName("D16Unorm") == NumericGroup::Unknown);
+          CHECK(GroupOfName("S8Uint") == NumericGroup::Unknown);
+          CHECK(GroupOfName("Undefined") == NumericGroup::Unknown);
+          CHECK(GroupOfName(nullptr) == NumericGroup::Unknown);
 
-		constexpr uint32_t kB10 = 122, kR32U = 98, kRgba8 = 37, kRgba8Srgb = 43, kRgb10a2 = 64, kR32F = 100;
-		const auto F = NumericGroup::Float, N = NumericGroup::Norm, I = NumericGroup::Int, U = NumericGroup::Unknown;
-		// LVD3: a B10G11R11 colour target / storage write over a cached R32Uint image -> its own image
-		CHECK(FormatSeparate(true, true, kB10, kR32U, F, I));
-		// uint written over a cached float image: separated too (the other order)
-		CHECK(FormatSeparate(true, true, kR32U, kB10, I, F));
-		// unorm vs float (RGBA8 target over a cached R32F / B10G11R11 image) and float over unorm
-		CHECK(FormatSeparate(true, true, kRgba8, kR32F, N, F));
-		CHECK(FormatSeparate(true, true, kB10, kRgb10a2, F, N));
-		// same group (UNORM vs sRGB view of one image): unchanged = view
-		CHECK(!FormatSeparate(true, true, kRgba8, kRgba8Srgb, N, N));
-		CHECK(!FormatSeparate(true, true, kB10, kR32F, F, F));
-		// same format: unchanged
-		CHECK(!FormatSeparate(true, true, kR32U, kR32U, I, I));
-		// sampled-only reads: unchanged
-		CHECK(!FormatSeparate(true, false, kB10, kR32U, F, I));
-		// switch off == today
-		CHECK(!FormatSeparate(false, true, kB10, kR32U, F, I));
-		CHECK(!FormatSeparate(false, false, kRgba8, kR32F, N, F));
-		// an unknown group (depth / stencil) on either side: unchanged
-		CHECK(!FormatSeparate(true, true, kB10, 130, F, U));
-		CHECK(!FormatSeparate(true, true, 126, kR32U, U, I));
-		// Fable round 3: switch on without alias bytes == off; never separated from a video-out image or one with a
-		// depth / stencil association
-		CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I, /*alias_bytes*/ false));
-		CHECK(FormatSeparate(true, true, kB10, kR32U, F, I, /*alias_bytes*/ true));
-		CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I, true, /*video_out*/ true));
-		CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I, true, false, /*depth_assoc*/ true));
-		// log-only census: a writing request of another format, same group (B10G11R11 over R16G16 float, RGBA8 over
-		// A2B10G10R10); not for reads, not for the same format, not across groups, not for unknown groups
-		constexpr uint32_t kRg16F = 83;
-		CHECK(SameGroupOtherLayout(true, kB10, kRg16F, F, F));
-		CHECK(SameGroupOtherLayout(true, kRgba8, kRgb10a2, N, N));
-		CHECK(!SameGroupOtherLayout(false, kB10, kRg16F, F, F));
-		CHECK(!SameGroupOtherLayout(true, kB10, kB10, F, F));
-		CHECK(!SameGroupOtherLayout(true, kB10, kR32U, F, I));
-		CHECK(!SameGroupOtherLayout(true, 126, 130, U, U));
-		// the same-backing preference: exact format, then the request's numeric group, then the last match; off = last
-		CHECK(PickSameBacking(true, true, true, true) == Pick::Exact);
-		CHECK(PickSameBacking(true, true, true, false) == Pick::Exact);
-		CHECK(PickSameBacking(true, true, false, true) == Pick::SameGroup);
-		CHECK(PickSameBacking(true, true, false, false) == Pick::Last);
-		CHECK(PickSameBacking(false, true, true, true) == Pick::Last);
-		CHECK(PickSameBacking(true, false, false, false) == Pick::Last);
-		// A model of the lookups at one address with the switch: images present = a list of formats in creation order
-		// (the same-backing pass returns the pick of PickSameBacking over them, else the last); a writing lookup of
-		// another group than the picked image creates an image of its own format.
-		struct Model {
-			std::vector<uint32_t> images;
-			int                   created = 0;
-			static NumericGroup   Group(uint32_t f) {
-                return f == kR32U ? NumericGroup::Int : f == kRgba8 || f == kRgb10a2 ? NumericGroup::Norm
-                                                                                     : NumericGroup::Float;
-			}
-			uint32_t Lookup(uint32_t want, bool writes) {
-				bool exact = false, group = false;
-				for (auto f: images) {
-					exact |= f == want;
-					group |= f != want && Group(f) == Group(want);
-				}
-				uint32_t found = images.back();
-				switch (PickSameBacking(true, !images.empty(), exact, group)) {
-					case Pick::Exact: found = want; break;
-					case Pick::SameGroup:
-						for (auto f: images)
-							if (f != want && Group(f) == Group(want)) found = f;
-						break;
-					case Pick::Last: break;
-				}
-				if (found != want && FormatSeparate(true, writes, want, found, Group(want), Group(found))) {
-					images.push_back(want);
-					created++;
-					return want;
-				}
-				return found;
-			}
-		};
-		// LVD3 set A: R32Uint cached first; the B10G11R11 writer separates ONCE, a reader and the next write get it
-		{
-			Model m;
-			m.images = {kR32U};
-			CHECK(m.Lookup(kB10, true) == kB10 && m.created == 1);
-			CHECK(m.Lookup(kB10, false) == kB10 && m.created == 1);
-			CHECK(m.Lookup(kB10, true) == kB10 && m.created == 1);
-			// the R32Uint user still gets its own image
-			CHECK(m.Lookup(kR32U, true) == kR32U && m.created == 1);
-		}
-		// a third format after the separation: same group as an existing image -> that image as a view (no new one);
-		// exact -> itself; another group -> its own image once
-		{
-			Model m;
-			m.images = {kR32U, kB10};                                   // after the LVD3 separation
-			CHECK(m.Lookup(kR32F, true) == kB10 && m.created == 0);     // R32F (float): the B10G11R11 image, kept view
-			CHECK(m.Lookup(kB10, true) == kB10 && m.created == 0);      // exact
-			CHECK(m.Lookup(kRgba8, true) == kRgba8 && m.created == 1);  // RGBA8 (norm): own image, once
-			CHECK(m.Lookup(kRgba8, false) == kRgba8 && m.created == 1); // its readers find it
-			CHECK(m.Lookup(kRgba8, true) == kRgba8 && m.created == 1);  // no second separation
-		}
-	}
+          constexpr uint32_t kB10 = 122, kR32U = 98, kRgba8 = 37,
+                             kRgba8Srgb = 43, kRgb10a2 = 64, kR32F = 100;
+          const auto F = NumericGroup::Float, N = NumericGroup::Norm,
+                     I = NumericGroup::Int, U = NumericGroup::Unknown;
+          // LVD3: a B10G11R11 colour target / storage write over a cached
+          // R32Uint image -> its own image
+          CHECK(FormatSeparate(true, true, kB10, kR32U, F, I));
+          // uint written over a cached float image: separated too (the other
+          // order)
+          CHECK(FormatSeparate(true, true, kR32U, kB10, I, F));
+          // unorm vs float (RGBA8 target over a cached R32F / B10G11R11 image)
+          // and float over unorm
+          CHECK(FormatSeparate(true, true, kRgba8, kR32F, N, F));
+          CHECK(FormatSeparate(true, true, kB10, kRgb10a2, F, N));
+          // same group (UNORM vs sRGB view of one image): unchanged = view
+          CHECK(!FormatSeparate(true, true, kRgba8, kRgba8Srgb, N, N));
+          CHECK(!FormatSeparate(true, true, kB10, kR32F, F, F));
+          // same format: unchanged
+          CHECK(!FormatSeparate(true, true, kR32U, kR32U, I, I));
+          // sampled-only reads: unchanged
+          CHECK(!FormatSeparate(true, false, kB10, kR32U, F, I));
+          // switch off == today
+          CHECK(!FormatSeparate(false, true, kB10, kR32U, F, I));
+          CHECK(!FormatSeparate(false, false, kRgba8, kR32F, N, F));
+          // an unknown group (depth / stencil) on either side: unchanged
+          CHECK(!FormatSeparate(true, true, kB10, 130, F, U));
+          CHECK(!FormatSeparate(true, true, 126, kR32U, U, I));
+          // Fable round 3: switch on without alias bytes == off; never
+          // separated from a video-out image or one with a depth / stencil
+          // association
+          CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I,
+                                /*alias_bytes*/ false));
+          CHECK(FormatSeparate(true, true, kB10, kR32U, F, I,
+                               /*alias_bytes*/ true));
+          CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I, true,
+                                /*video_out*/ true));
+          CHECK(!FormatSeparate(true, true, kB10, kR32U, F, I, true, false,
+                                /*depth_assoc*/ true));
+          // log-only census: a writing request of another format, same group
+          // (B10G11R11 over R16G16 float, RGBA8 over A2B10G10R10); not for
+          // reads, not for the same format, not across groups, not for unknown
+          // groups
+          constexpr uint32_t kRg16F = 83;
+          CHECK(SameGroupOtherLayout(true, kB10, kRg16F, F, F));
+          CHECK(SameGroupOtherLayout(true, kRgba8, kRgb10a2, N, N));
+          CHECK(!SameGroupOtherLayout(false, kB10, kRg16F, F, F));
+          CHECK(!SameGroupOtherLayout(true, kB10, kB10, F, F));
+          CHECK(!SameGroupOtherLayout(true, kB10, kR32U, F, I));
+          CHECK(!SameGroupOtherLayout(true, 126, 130, U, U));
+          // the same-backing preference: exact format, then the request's
+          // numeric group, then the last match; off = last
+          CHECK(PickSameBacking(true, true, true, true) == Pick::Exact);
+          CHECK(PickSameBacking(true, true, true, false) == Pick::Exact);
+          CHECK(PickSameBacking(true, true, false, true) == Pick::SameGroup);
+          CHECK(PickSameBacking(true, true, false, false) == Pick::Last);
+          CHECK(PickSameBacking(false, true, true, true) == Pick::Last);
+          CHECK(PickSameBacking(true, false, false, false) == Pick::Last);
+          // A model of the lookups at one address with the switch: images
+          // present = a list of formats in creation order (the same-backing
+          // pass returns the pick of PickSameBacking over them, else the last);
+          // a writing lookup of another group than the picked image creates an
+          // image of its own format.
+          struct Model {
+            std::vector<uint32_t> images;
+            int created = 0;
+            static NumericGroup Group(uint32_t f) {
+              return f == kR32U                     ? NumericGroup::Int
+                     : f == kRgba8 || f == kRgb10a2 ? NumericGroup::Norm
+                                                    : NumericGroup::Float;
+            }
+            uint32_t Lookup(uint32_t want, bool writes) {
+              bool exact = false, group = false;
+              for (auto f : images) {
+                exact |= f == want;
+                group |= f != want && Group(f) == Group(want);
+              }
+              uint32_t found = images.back();
+              switch (PickSameBacking(true, !images.empty(), exact, group)) {
+              case Pick::Exact:
+                found = want;
+                break;
+              case Pick::SameGroup:
+                for (auto f : images)
+                  if (f != want && Group(f) == Group(want))
+                    found = f;
+                break;
+              case Pick::Last:
+                break;
+              }
+              if (found != want && FormatSeparate(true, writes, want, found,
+                                                  Group(want), Group(found))) {
+                images.push_back(want);
+                created++;
+                return want;
+              }
+              return found;
+            }
+          };
+          // LVD3 set A: R32Uint cached first; the B10G11R11 writer separates
+          // ONCE, a reader and the next write get it
+          {
+            Model m;
+            m.images = {kR32U};
+            CHECK(m.Lookup(kB10, true) == kB10 && m.created == 1);
+            CHECK(m.Lookup(kB10, false) == kB10 && m.created == 1);
+            CHECK(m.Lookup(kB10, true) == kB10 && m.created == 1);
+            // the R32Uint user still gets its own image
+            CHECK(m.Lookup(kR32U, true) == kR32U && m.created == 1);
+          }
+          // a third format after the separation: same group as an existing
+          // image -> that image as a view (no new one); exact -> itself;
+          // another group -> its own image once
+          {
+            Model m;
+            m.images = {kR32U, kB10}; // after the LVD3 separation
+            CHECK(m.Lookup(kR32F, true) == kB10 &&
+                  m.created ==
+                      0); // R32F (float): the B10G11R11 image, kept view
+            CHECK(m.Lookup(kB10, true) == kB10 && m.created == 0); // exact
+            CHECK(m.Lookup(kRgba8, true) == kRgba8 &&
+                  m.created == 1); // RGBA8 (norm): own image, once
+            CHECK(m.Lookup(kRgba8, false) == kRgba8 &&
+                  m.created == 1); // its readers find it
+            CHECK(m.Lookup(kRgba8, true) == kRgba8 &&
+                  m.created == 1); // no second separation
+          }
+        }
 
-	std::printf("overlap_resolve_tests: %d checks, %d failed\n", g_checks, g_failed);
+        std::printf("overlap_resolve_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

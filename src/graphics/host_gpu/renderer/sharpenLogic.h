@@ -98,12 +98,12 @@ struct Config {
 // Vulkan): RGBA16F (the 01.019 pass output) and B10G11R11 (the FSR 3.0 upscaled output, written
 // back unsigned, so the kernel's min/max clamp keeps it in range).
 enum class Format : uint8_t { None = 0, Rgba16f, R11G11B10, Count };
-inline constexpr uint32_t kVkFormatRgba16f   = 97;  // VK_FORMAT_R16G16B16A16_SFLOAT
-inline constexpr uint32_t kVkFormatB10G11R11 = 122; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
-inline constexpr const char* FORMAT_NAMES[] = {"none", "RGBA16F", "B10G11R11"};
+inline constexpr uint32_t    kVkFormatRgba16f   = 97;  // VK_FORMAT_R16G16B16A16_SFLOAT
+inline constexpr uint32_t    kVkFormatB10G11R11 = 122; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+inline constexpr const char* FORMAT_NAMES[]     = {"none", "RGBA16F", "B10G11R11"};
 static_assert(sizeof(FORMAT_NAMES) / sizeof(FORMAT_NAMES[0]) == static_cast<size_t>(Format::Count));
 [[nodiscard]] inline Format FormatOf(uint32_t vk_format) {
-	return vk_format == kVkFormatRgba16f   ? Format::Rgba16f
+	return vk_format == kVkFormatRgba16f     ? Format::Rgba16f
 	       : vk_format == kVkFormatB10G11R11 ? Format::R11G11B10
 	                                         : Format::None;
 }
@@ -115,8 +115,9 @@ inline constexpr const char* SKIP_NAMES[] = {"none",  "format",   "shape",
                                              "usage", "feedback", "pipeline"};
 static_assert(sizeof(SKIP_NAMES) / sizeof(SKIP_NAMES[0]) == static_cast<size_t>(Skip::Count));
 
-// The pass output the kernel can write: a Format above (the format the shader stores), a single-sample
-// 2D image with one layer, storage usage (for the shader's write) and a size of at least 2x2.
+// The pass output the kernel can write: a Format above (the format the shader stores), a
+// single-sample 2D image with one layer, storage usage (for the shader's write) and a size of at
+// least 2x2.
 [[nodiscard]] inline Skip OutputEligible(bool format_ok, bool single_sample_2d, bool storage_usage,
                                          uint32_t width, uint32_t height) {
 	if (!format_ok) {

@@ -599,29 +599,32 @@ void LogFormatSeparate(const ImageInfo& requested, uint32_t binding, ImageId ref
 	static std::atomic<uint64_t> separated {0};
 	const auto                   n = separated.fetch_add(1, std::memory_order_relaxed) + 1;
 	if (!OverlapResolve::LogThis(n)) return;
-	std::printf("%s\n",
-	            fmt::format("[fmtsep] 0x{:x} {}x{} binding {} ({}): a {} request does not take image "
-	                        "{} ({}) as a view: own image (#{})",
-	                        requested.data.address, requested.extent.width, requested.extent.height,
-	                        binding, where, vk::to_string(requested.pixel_format), refused.index,
-	                        vk::to_string(refused_info.pixel_format), n)
-	                .c_str());
+	std::printf(
+	    "%s\n",
+	    fmt::format("[fmtsep] 0x{:x} {}x{} binding {} ({}): a {} request does not take image "
+	                "{} ({}) as a view: own image (#{})",
+	                requested.data.address, requested.extent.width, requested.extent.height,
+	                binding, where, vk::to_string(requested.pixel_format), refused.index,
+	                vk::to_string(refused_info.pixel_format), n)
+	        .c_str());
 	std::fflush(stdout);
 }
 
 // nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): whether the lookup
-// `requested` (binding) must not take `cached` as a view; logs the decision, and (log only) a writing
-// request of another format but the same numeric group ("[fmtsep] census"). Callers check the
-// switch and that the formats differ first.
-bool FormatSeparateFor(const ImageInfo& requested, TextureCache::BindingType binding, ImageId cached_id,
-                       const Image& cached, const char* where) {
+// `requested` (binding) must not take `cached` as a view; logs the decision, and (log only) a
+// writing request of another format but the same numeric group ("[fmtsep] census"). Callers check
+// the switch and that the formats differ first.
+bool FormatSeparateFor(const ImageInfo& requested, TextureCache::BindingType binding,
+                       ImageId cached_id, const Image& cached, const char* where) {
 	const bool writes = binding == TextureCache::BindingType::RenderTarget ||
 	                    binding == TextureCache::BindingType::Storage;
 	if (!writes) return false;
-	const auto req_group = OverlapResolve::GroupOfName(vk::to_string(requested.pixel_format).c_str());
-	const auto res_group = OverlapResolve::GroupOfName(vk::to_string(cached.info.pixel_format).c_str());
-	const auto req_fmt   = static_cast<uint32_t>(requested.pixel_format);
-	const auto res_fmt   = static_cast<uint32_t>(cached.info.pixel_format);
+	const auto req_group =
+	    OverlapResolve::GroupOfName(vk::to_string(requested.pixel_format).c_str());
+	const auto res_group =
+	    OverlapResolve::GroupOfName(vk::to_string(cached.info.pixel_format).c_str());
+	const auto req_fmt = static_cast<uint32_t>(requested.pixel_format);
+	const auto res_fmt = static_cast<uint32_t>(cached.info.pixel_format);
 	if (OverlapResolve::FormatSeparate(true, writes, req_fmt, res_fmt, req_group, res_group,
 	                                   TextureCache::AliasBytesEnabled(), cached.usage.video_out,
 	                                   static_cast<bool>(cached.depth_id))) {
@@ -632,13 +635,15 @@ bool FormatSeparateFor(const ImageInfo& requested, TextureCache::BindingType bin
 		static std::atomic<uint64_t> census {0};
 		const auto                   n = census.fetch_add(1, std::memory_order_relaxed) + 1;
 		if (OverlapResolve::LogThis(n)) {
-			std::printf("%s\n", fmt::format("[fmtsep] census 0x{:x} {}x{} binding {} ({}): a {} write takes "
-			                                "image {} ({}) as a view (same group, kept) (#{})",
-			                                requested.data.address, requested.extent.width,
-			                                requested.extent.height, static_cast<uint32_t>(binding), where,
-			                                vk::to_string(requested.pixel_format), cached_id.index,
-			                                vk::to_string(cached.info.pixel_format), n)
-			                        .c_str());
+			std::printf(
+			    "%s\n",
+			    fmt::format("[fmtsep] census 0x{:x} {}x{} binding {} ({}): a {} write takes "
+			                "image {} ({}) as a view (same group, kept) (#{})",
+			                requested.data.address, requested.extent.width, requested.extent.height,
+			                static_cast<uint32_t>(binding), where,
+			                vk::to_string(requested.pixel_format), cached_id.index,
+			                vk::to_string(cached.info.pixel_format), n)
+			        .c_str());
 			std::fflush(stdout);
 		}
 	}
@@ -5789,9 +5794,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			const auto result_id = merged_id ? merged_id : cached_id;
 			const auto result    = m_slot_images.try_get(result_id);
-			// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): a writing
-			// request (colour target / storage) of another numeric group than the image it would
-			// get as a view gets an image of its own, as for a format the size class does not allow.
+			// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE (overlapResolve.h FormatSeparate): a
+			// writing request (colour target / storage) of another numeric group than the image it
+			// would get as a view gets an image of its own, as for a format the size class does not
+			// allow.
 			if (result != nullptr && OverlapResolve::FormatSeparateEnabled() &&
 			    result->info.pixel_format != requested.pixel_format &&
 			    FormatSeparateFor(requested, binding, result_id, *result, "overlap")) [[unlikely]] {
@@ -9497,10 +9503,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
 			           resolved.info.pixel_format != desc.info.pixel_format &&
 			           FormatSeparateFor(desc.info, desc.type, result, resolved, "same-backing"))
 			    [[unlikely]] {
-				// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: a writing binding found (same backing or
-				// an overlap) an image of another numeric group to take as a view: it gets its own
-				// image instead (created below); later lookups prefer that exact-format image
-				// (FindImageWithSameBacking).
+				// nps5 rystrobe KYTY_TEXCACHE_FORMAT_SEPARATE: a writing binding found (same
+				// backing or an overlap) an image of another numeric group to take as a view: it
+				// gets its own image instead (created below); later lookups prefer that
+				// exact-format image (FindImageWithSameBacking).
 				result = {};
 			} else if (ImageContainsEnabled()
 			               ? !resolved.info.resources.Contains(desc.info.resources)
