@@ -1915,6 +1915,10 @@ struct UeState {
 	uint64_t         last_seen_flip = ~0ull;
 	uint64_t         block_resets   = 0;
 	uint32_t         react_logged   = 0;
+	// rygpu: the 10 s render-size line (log30 / fsr30)
+	int64_t  win_ns = 0;
+	uint32_t win_n = 0, win_min_h = 0, win_max_h = 0;
+	float    win_jx = 0.0f;
 };
 UeState& Ue() {
 	static UeState state = [] {
@@ -2156,6 +2160,27 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 				            raw[35]);
 				std::fflush(stdout);
 			}
+		}
+	}
+	// rygpu log30/fsr30: the render size the block carries, once per 10 s (the game's dynamic
+	// resolution: smallest / largest / last of the window, and the jitter range), in every mode.
+	if (u.fsr30 && last) {
+		u.win_min_h = u.win_n == 0 ? f.in_h : std::min(u.win_min_h, f.in_h);
+		u.win_max_h = std::max(u.win_max_h, f.in_h);
+		u.win_jx    = std::max(u.win_jx, std::fabs(f.jitter[0]));
+		u.win_n++;
+		if (const auto t = NowNs(); t - u.win_ns > 10'000'000'000LL) {
+			if (u.win_ns != 0) {
+				std::printf("MetalFX ue30 10s: blocks %u render %ux%u (height %u..%u) display %ux%u "
+				            "max |jitter x| %.3f frame %u\n",
+				            u.win_n, f.in_w, f.in_h, u.win_min_h, u.win_max_h, f.out_w, f.out_h,
+				            static_cast<double>(u.win_jx), f.word31);
+				std::fflush(stdout);
+			}
+			u.win_ns    = t;
+			u.win_n     = 0;
+			u.win_max_h = 0;
+			u.win_jx    = 0.0f;
 		}
 	}
 	const Mode live_mode = GetUpscaleMode();
