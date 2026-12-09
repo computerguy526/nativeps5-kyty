@@ -17,14 +17,20 @@
 // frame; a reload is clean because the pages have buffers by then.
 //
 // Cost bound: a base is walked again only when the mapping generation changed AND a new frame
-// started since its last walk (mappings change many times per frame in some titles); new mappings
-// inside a walked range are therefore covered from the next frame's first use on.
+// started since its last walk (mappings change many times per frame in some titles). A mapping made
+// later inside a walked heap (a heap mapped and used in the same frame, a remapped page whose buffer
+// the unmap dropped) is queued at map time (HeapSpans) and made resident before the next DMA-reading
+// operation.
 //
 // The decisions are pure (CPU-tested: tests/DmaPrefaultBasesTests.cpp).
+
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -138,6 +144,92 @@ struct Window {
 		return {};
 	}
 	return {start, size < GuestLimit - start ? size : GuestLimit - start};
+}
+
+// Heaps that were walked: a GPU mapping made later inside one of them (a heap the title maps and uses
+// in the same frame, or a page it remaps: an unmap drops the page's buffer) is queued by
+// RenderContext::MapMemory and made resident before the next DMA-reading operation, i.e. before the
+// dispatch the guest submitted after mapping and writing it. Bounded: at most max_spans heaps
+// (later ones are not tracked) and max_pending queued ranges (the oldest are dropped; the memo walk
+// still covers them a frame later).
+class HeapSpans {
+public:
+	struct Range {
+		uint64_t start = 0;
+		uint64_t size  = 0;
+	};
+
+	explicit HeapSpans(size_t max_spans = 256, size_t max_pending = 4096): m_max_spans(max_spans), m_max_pending(max_pending) {}
+
+	// A walked heap [base, base + size); an existing span of the same base keeps the larger size.
+	void Register(uint64_t base, uint64_t size) {
+		if (size == 0) return;
+		for (auto& s: m_spans) {
+			if (s.start == base) {
+				s.size = s.size > size ? s.size : size;
+				return;
+			}
+		}
+		if (m_spans.size() < m_max_spans) m_spans.push_back({base, size});
+	}
+
+	[[nodiscard]] bool Inside(uint64_t vaddr, uint64_t size) const {
+		if (size == 0) return false;
+		for (const auto& s: m_spans) {
+			if (vaddr < s.start + s.size && s.start < vaddr + size) return true;
+		}
+		return false;
+	}
+
+	// A new mapping: queued when it overlaps a walked heap. Returns whether it was queued.
+	bool NoteMap(uint64_t vaddr, uint64_t size) {
+		if (!Inside(vaddr, size)) return false;
+		if (m_pending.size() >= m_max_pending) m_pending.erase(m_pending.begin());
+		m_pending.push_back({vaddr, size});
+		return true;
+	}
+
+	[[nodiscard]] bool HasPending() const noexcept { return !m_pending.empty(); }
+
+	[[nodiscard]] std::vector<Range> TakePending() {
+		std::vector<Range> out;
+		out.swap(m_pending);
+		return out;
+	}
+
+	[[nodiscard]] size_t Spans() const noexcept { return m_spans.size(); }
+
+private:
+	std::vector<Range> m_spans;
+	std::vector<Range> m_pending;
+	size_t             m_max_spans;
+	size_t             m_max_pending;
+};
+
+// Process-wide: the walked heaps (GPU thread registers, the guest's map calls queue), the switch.
+struct SharedHeaps {
+	std::mutex        mutex;
+	HeapSpans         spans;
+	std::atomic<bool> pending {false};
+};
+
+[[nodiscard]] inline SharedHeaps& Heaps() {
+	static SharedHeaps heaps;
+	return heaps;
+}
+
+// KYTY_DMA_PREFAULT_BASES_KB in bytes (0 = off).
+[[nodiscard]] inline uint64_t SpanBytes() {
+	static const uint64_t bytes = DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_BASES_KB"));
+	return bytes;
+}
+
+// RenderContext::MapMemory: queue a new GPU mapping inside a walked heap.
+inline void NoteGpuMap(uint64_t vaddr, uint64_t size) {
+	if (SpanBytes() == 0) return;
+	auto&            h = Heaps();
+	std::scoped_lock lock(h.mutex);
+	if (h.spans.NoteMap(vaddr, size)) h.pending.store(true, std::memory_order_release);
 }
 
 // The guest frame number the memo uses (RenderContext::RunGarbageCollector stores it).

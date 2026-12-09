@@ -6887,9 +6887,32 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	}
 	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): heap bases in user data or anywhere in the
 	// flattened SRT get the committed pages of [base, base + n KiB) resident.
-	static const uint64_t heap_span =
-	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_BASES_KB"));
+	const uint64_t heap_span = DmaPrefaultBases::SpanBytes();
 	if (heap_span != 0 && stage.program != nullptr && stage.resources != nullptr) {
+		// Mappings made inside walked heaps since the last DMA operation (RenderContext::MapMemory).
+		auto& heaps = DmaPrefaultBases::Heaps();
+		if (heaps.pending.load(std::memory_order_acquire)) [[unlikely]] {
+			std::vector<DmaPrefaultBases::HeapSpans::Range> ranges;
+			{
+				std::scoped_lock lock(heaps.mutex);
+				ranges = heaps.spans.TakePending();
+				heaps.pending.store(false, std::memory_order_relaxed);
+			}
+			uint32_t made = 0;
+			for (const auto& r: ranges) {
+				made += buffers.MakeResident(r.start, r.size);
+			}
+			static std::atomic<uint64_t> map_lines {0};
+			if (made != 0) {
+				const auto line = map_lines.fetch_add(1, std::memory_order_relaxed);
+				if (line < 256 || (line & (line - 1u)) == 0) {
+					std::fprintf(stderr,
+					             "BufferCache: %u page(s) of %zu new mapping(s) inside walked heaps cached before "
+					             "shader %016" PRIx64 " runs (KYTY_DMA_PREFAULT_BASES_KB, line %" PRIu64 ")\n",
+					             made, ranges.size(), stage.program->shader_hash, line);
+				}
+			}
+		}
 		thread_local DmaPrefaultBases::Memo memo;
 		const auto& user = stage.resources->user_data;
 		const auto& flat = stage.resources->flattened_srt;
@@ -6905,7 +6928,12 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 			    !memo.ShouldWalk(base.address, generation, frame)) {
 				continue;
 			}
-			const auto made = buffers.MakeResident(base.address, AddressBases::SpanAfter(base.address, heap_span));
+			const auto bytes = AddressBases::SpanAfter(base.address, heap_span);
+			{
+				std::scoped_lock lock(heaps.mutex);
+				heaps.spans.Register(base.address, bytes);
+			}
+			const auto made = buffers.MakeResident(base.address, bytes);
 			if (made == 0) {
 				continue;
 			}

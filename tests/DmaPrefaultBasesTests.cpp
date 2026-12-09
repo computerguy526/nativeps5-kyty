@@ -154,6 +154,64 @@ void TestFirstTouchModel() {
 	Check(run(1ull << 20u) == 2, "model: a 1 MiB span misses the pages past +1 MiB (+0x104000, +0x164000)");
 }
 
+void TestHeapSpans() {
+	HeapSpans h(2, 3);
+	Check(!h.NoteMap(0x4000570000ull, Map) && !h.HasPending(), "spans: nothing walked, nothing queued");
+	h.Register(0x4000000000ull, 16ull << 20u);
+	h.Register(0x4000000000ull, 1ull << 20u);
+	Check(h.Spans() == 1, "spans: a base registered twice is one span (the larger size kept)");
+	Check(h.Inside(0x4000570000ull, Map) && h.Inside(0x4000ff0000ull, Map) && !h.Inside(0x4001000000ull, Map),
+	      "spans: inside [base, base + 16 MiB)");
+	Check(h.Inside(0x3fffff0000ull, 0x20000), "spans: a mapping straddling the base overlaps");
+	Check(!h.Inside(0x4000570000ull, 0), "spans: empty mapping");
+	Check(h.NoteMap(0x4000570000ull, Map) && h.HasPending(), "spans: a new mapping inside is queued");
+	Check(!h.NoteMap(0x6000000000ull, Map), "spans: outside every heap: not queued");
+	h.Register(0x5000000000ull, 16ull << 20u);
+	h.Register(0x6000000000ull, 16ull << 20u);
+	Check(h.Spans() == 2, "spans: bounded number of heaps");
+	(void)h.NoteMap(0x5000010000ull, Map);
+	(void)h.NoteMap(0x5000020000ull, Map);
+	(void)h.NoteMap(0x5000030000ull, Map);
+	auto p = h.TakePending();
+	Check(p.size() == 3 && p[0].start == 0x5000010000ull && p[2].start == 0x5000030000ull,
+	      "spans: bounded queue, the oldest dropped first");
+	Check(!h.HasPending() && h.TakePending().empty(), "spans: the queue is empty after taking it");
+}
+
+// A heap page the title maps and reads in the same frame, after the heap was walked in that frame:
+// the memo skips the second walk of the frame, the map-time queue still backs the page first.
+void TestMapSameFrame() {
+	Guest g;
+	g.starts = {0x4000000000ull, 0x4000010000ull};
+	std::vector<uint32_t> flat = {0x0u, 0x40u};
+	auto run = [&](bool queue) {
+		Guest     guest = g;
+		Memo      memo;
+		HeapSpans spans;
+		std::set<uint64_t> cached;
+		auto walk = [&](uint64_t frame, uint64_t generation) {
+			for (const auto& b: Candidates({}, 0, flat)) {
+				if (!IsHeapBase(b.address, [&](uint64_t a, uint64_t* s, uint64_t* z) { return guest.Query(a, s, z); }) ||
+				    !memo.ShouldWalk(b.address, generation, frame))
+					continue;
+				spans.Register(b.address, 16ull << 20u);
+				for (uint64_t p = b.address; p < b.address + (16ull << 20u); p += Page)
+					if (guest.Committed(p)) cached.insert(p);
+			}
+			for (const auto& r: spans.TakePending())
+				if (queue)
+					for (uint64_t p = r.start; p < r.start + r.size; p += Page) cached.insert(p);
+		};
+		walk(1, 1);                            // frame 1: a dispatch walks the heap
+		guest.starts.insert(0x4000570000ull);  // frame 1: the title maps a new heap page ...
+		(void)spans.NoteMap(0x4000570000ull, Map);
+		walk(1, 2);                            // ... and dispatches the reader in the same frame
+		return cached.contains(0x4000570000ull) ? 0 : 1;
+	};
+	Check(run(false) == 1, "same frame: without the map queue the new page is read as zeros");
+	Check(run(true) == 0, "same frame: the map queue backs it before the reader");
+}
+
 } // namespace
 
 int main() {
@@ -162,6 +220,8 @@ int main() {
 	TestMemo();
 	TestWindow();
 	TestFirstTouchModel();
+	TestHeapSpans();
+	TestMapSameFrame();
 	std::printf("dma_prefault_bases_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
