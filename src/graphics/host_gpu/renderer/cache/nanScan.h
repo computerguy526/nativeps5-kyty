@@ -266,4 +266,21 @@ struct DrawDumpSetup {
 	return s;
 }
 
+// nps5 ryblack (ported by ryfog from 3a8cc5d7d): which dispatches of a listed program
+// KYTY_CS_DUMP_FULL dumps. `ordinal` = 1-based count of the program's dispatches. The first `skip`
+// are passed over (KYTY_CS_DUMP_FULL_SKIP, default 0: a program that runs at boot / a level load
+// first is caught as before), then every `every`-th one (KYTY_CS_DUMP_FULL_EVERY, default 1) until
+// `count` dumps were taken (KYTY_CS_DUMP_FULL_COUNT). Lets a long run sample a per-frame program's
+// SRT inside the level.
+struct CsDumpSchedule {
+	uint32_t skip  = 0;
+	uint32_t every = 1;
+	uint32_t count = 4;
+};
+[[nodiscard]] constexpr bool CsDumpTake(uint64_t ordinal, const CsDumpSchedule& s) noexcept {
+	if (ordinal == 0 || ordinal <= s.skip || s.every == 0 || s.count == 0) return false;
+	const uint64_t after = ordinal - s.skip - 1u; // 0-based past the skip
+	return after % s.every == 0 && after / s.every < s.count;
+}
+
 } // namespace Libs::Graphics::NanScan

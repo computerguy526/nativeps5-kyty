@@ -646,11 +646,15 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 	if (!CsDumpFullListed(input_info)) return;
 	const auto& setup   = CsDumpFullSetup();
 	const auto& program = *input_info.stage.program;
-	static const uint32_t max_count =
-	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_COUNT"), 4, 1, 64);
-	static std::unordered_map<uint64_t, uint32_t> counts; // GPU thread only
+	// nps5 ryblack (ported by ryfog): KYTY_CS_DUMP_FULL_SKIP / _EVERY (NanScan::CsDumpTake; defaults
+	// 0 / 1 = the first KYTY_CS_DUMP_FULL_COUNT dispatches as before)
+	static const NanScan::CsDumpSchedule schedule {
+	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_SKIP"), 0, 0, 100000000),
+	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_EVERY"), 1, 1, 1000000),
+	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_COUNT"), 4, 1, 64)};
+	static std::unordered_map<uint64_t, uint64_t> counts; // GPU thread only
 	const auto ordinal = ++counts[program.shader_hash];
-	if (ordinal > max_count) return;
+	if (!NanScan::CsDumpTake(ordinal, schedule)) return;
 	const auto& resources = *input_info.stage.resources;
 	const auto  prefix    = fmt::format("{}/cs{:016x}_n{}", setup.folder, program.shader_hash, ordinal);
 	std::string text      = fmt::format("CsDumpFull: cs=0x{:016x} n={} frame={}", program.shader_hash,
@@ -666,7 +670,7 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 		                    r.DstSelXYZW());
 	}
 	text += fmt::format(" | srt({}):", resources.flattened_srt.size());
-	for (size_t i = 0; i < resources.flattened_srt.size() && i < 512; i++)
+	for (size_t i = 0; i < resources.flattened_srt.size() && i < 1024; i++) // ryblack: 512 -> 1024 words
 		text += fmt::format(" {:08x}", resources.flattened_srt[i]);
 	std::printf("%s\n", text.c_str());
 	// The guest tables the leading SRT pointers name (dword pairs 0-1 and 2-3 that look like 40-bit
@@ -692,6 +696,13 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 		}
 	}
 	std::fflush(stdout);
+	// nps5 ryfog: KYTY_CS_DUMP_FULL_IMAGES=0 keeps the lines (descriptors, SRT, tables) and skips the
+	// whole-image files (ryblack's ";text"); KYTY_CS_DUMP_FULL_IMAGES=<n> dumps images only for the
+	// first n dumps of each program (default: every dump)
+	static const uint32_t image_dumps =
+	    NanScan::ParseCount(std::getenv("KYTY_CS_DUMP_FULL_IMAGES"), 64, 0, 64);
+	static std::unordered_map<uint64_t, uint32_t> imaged; // GPU thread only
+	if (imaged[program.shader_hash]++ >= image_dumps) return;
 	for (uint32_t i = 0; i < program.info.images.size() && i < resources.images.size(); i++) {
 		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
 		if (r.Base40() == 0) continue;

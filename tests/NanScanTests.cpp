@@ -169,6 +169,23 @@ void TestDrawDumpParse() {
 	// KYTY_CS_DUMP_FULL uses the same syntax; KYTY_CS_DUMP_FULL_COUNT the count parser
 	Check(ParseCount("8", 4, 1, 64) == 8 && ParseCount(nullptr, 4, 1, 64) == 4 && ParseCount("65", 4, 1, 64) == 4,
 	      "cs dump full: count parse");
+	// nps5 ryblack (port): KYTY_CS_DUMP_FULL_SKIP / _EVERY schedule
+	const CsDumpSchedule def {};
+	Check(CsDumpTake(1, def) && CsDumpTake(4, def) && !CsDumpTake(5, def) && !CsDumpTake(0, def),
+	      "cs dump full: default = the first 4 dispatches (old behaviour)");
+	const CsDumpSchedule s {10, 3, 2};
+	Check(!CsDumpTake(10, s) && CsDumpTake(11, s) && !CsDumpTake(12, s) && !CsDumpTake(13, s) && CsDumpTake(14, s) &&
+	          !CsDumpTake(17, s) && !CsDumpTake(20, s),
+	      "cs dump full: skip 10, every 3rd, 2 dumps");
+	Check(!CsDumpTake(5, CsDumpSchedule {0, 0, 4}) && !CsDumpTake(1, CsDumpSchedule {0, 1, 0}),
+	      "cs dump full: every 0 / count 0 = never");
+	const CsDumpSchedule big {100000000, 1000000, 64};
+	Check(CsDumpTake(100000001ull, big) && CsDumpTake(100000001ull + 63ull * 1000000ull, big) &&
+	          !CsDumpTake(100000001ull + 64ull * 1000000ull, big) && !CsDumpTake(100000000ull, big),
+	      "cs dump full: the largest skip / every / count, no overflow");
+	int taken = 0;
+	for (uint64_t o = 1; o <= 5000; o++) taken += CsDumpTake(o, CsDumpSchedule {1000, 600, 16}) ? 1 : 0;
+	Check(taken == 7, "cs dump full: skip 1000 every 600 over 5000 dispatches = 7 dumps");
 }
 
 } // namespace
