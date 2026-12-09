@@ -145,7 +145,9 @@ private:
 // down to a power of two, at least one 16 KiB page). Data a program reads through pointers it loads
 // from guest memory (no base in its user data or SRT) is first touched a few pages at a time; the
 // faults of one level load cluster in a few windows, so the pages next to them have buffers before
-// a later first use. The window of a fault: [start, start + size).
+// a later first use. With KYTY_BDA_FAULT_WINDOW_SPANS=1 the window is registered like a walked heap
+// (HeapSpans): a page mapped inside it later is cached before the next DMA operation. The window of a
+// fault: [start, start + size).
 struct Window {
 	uint64_t start = 0;
 	uint64_t size  = 0;
@@ -248,9 +250,41 @@ struct SharedHeaps {
 	return bytes;
 }
 
-// RenderContext::MapMemory: queue a new GPU mapping inside a walked heap.
+// KYTY_BDA_FAULT_NEIGHBOURS_KB in bytes (0 = off).
+[[nodiscard]] inline uint64_t NeighbourBytes() {
+	static const uint64_t bytes = DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
+	return bytes;
+}
+
+// KYTY_BDA_FAULT_WINDOW_SPANS=1 (default off; ryvx3 94fd06949, opt-in since rycheap): fault windows are registered like
+// walked heaps, so a page mapped inside one later is backed at map time before the next DMA operation. Modelled on a
+// real event log (an 8 MiB window covers a page mapped +5.4 MiB after the walk), never run in game; off it keeps the
+// proven rule (windows backed at the fault only) and keeps the map queue off windows in memory the title remaps all
+// run long (every remap there would make buffers).
+[[nodiscard]] inline bool WindowSpansEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_BDA_FAULT_WINDOW_SPANS");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+// Whether new GPU mappings are checked against the registered spans (NoteGpuMap): heap walks register spans; fault
+// windows only with KYTY_BDA_FAULT_WINDOW_SPANS.
+[[nodiscard]] constexpr bool MapQueueOn(uint64_t span_bytes, uint64_t neighbour_bytes, bool window_spans) noexcept {
+	return span_bytes != 0 || (neighbour_bytes != 0 && window_spans);
+}
+
+// A walked heap or fault window: later mappings inside it are queued (NoteGpuMap).
+inline void RegisterSpan(uint64_t base, uint64_t size) {
+	auto&            h = Heaps();
+	std::scoped_lock lock(h.mutex);
+	h.spans.Register(base, size);
+}
+
+// RenderContext::MapMemory: queue a new GPU mapping inside a walked heap (or registered fault window).
 inline void NoteGpuMap(uint64_t vaddr, uint64_t size) {
-	if (SpanBytes() == 0) return;
+	if (!MapQueueOn(SpanBytes(), NeighbourBytes(), WindowSpansEnabled())) return;
 	auto&            h = Heaps();
 	std::scoped_lock lock(h.mutex);
 	if (h.spans.NoteMap(vaddr, size)) h.pending.store(true, std::memory_order_release);
@@ -260,12 +294,6 @@ inline void NoteGpuMap(uint64_t vaddr, uint64_t size) {
 [[nodiscard]] inline std::atomic<uint64_t>& Frame() {
 	static std::atomic<uint64_t> frame {0};
 	return frame;
-}
-
-// KYTY_BDA_FAULT_NEIGHBOURS_KB in bytes (0 = off).
-[[nodiscard]] inline uint64_t NeighbourBytes() {
-	static const uint64_t bytes = DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
-	return bytes;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

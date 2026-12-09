@@ -355,6 +355,11 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 						origin = spec.pages.AddOrigin({window.start, 0, DmaPrefaultBases::Kind::Window, 0, 0, false});
 					}
 					made = m_buffer_cache.MakeResidentSpeculative(window.start, window.size, origin);
+					// KYTY_BDA_FAULT_WINDOW_SPANS (ryvx3 94fd06949, opt-in): later mappings inside the window are
+					// cached before the next DMA operation
+					if (DmaPrefaultBases::WindowSpansEnabled()) {
+						DmaPrefaultBases::RegisterSpan(window.start, window.size);
+					}
 				}
 				if (stats) {
 					(walk ? c.windows : c.window_skips).fetch_add(window.size != 0 ? 1u : 0u, std::memory_order_relaxed);

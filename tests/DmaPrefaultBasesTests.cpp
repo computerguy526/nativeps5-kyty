@@ -212,6 +212,47 @@ void TestMapSameFrame() {
 	Check(run(true) == 0, "same frame: the map queue backs it before the reader");
 }
 
+// Second-level data with no base in any user data / SRT (a dynamic heap): a level-load fault at the heap's start caches its
+// window and registers it; a page mapped inside the window later (after the walk) is queued at map time, so its first read
+// (many frames later) sees a buffer. The window must reach it: 8 MiB does, 4 MiB does not (the page is at +5.4 MiB).
+// (ryvx3 94fd06949; opt-in since rycheap: KYTY_BDA_FAULT_WINDOW_SPANS.)
+void TestFaultWindowRegistration() {
+	auto run = [&](uint64_t window_bytes) {
+		std::set<uint64_t> mapped = {0x4000050000ull};
+		std::set<uint64_t> cached;
+		HeapSpans          spans;
+		int                zero_reads = 0;
+		auto read = [&](uint64_t page) {
+			for (const auto& r: spans.TakePending())
+				for (uint64_t p = r.start; p < r.start + r.size; p += Page) cached.insert(p);
+			if (cached.contains(page)) return;
+			zero_reads++;
+			const auto w = NeighbourWindow(page, window_bytes, Page);
+			for (uint64_t p = w.start; p < w.start + w.size; p += Page)
+				if (mapped.contains(p & ~(Map - 1))) cached.insert(p);
+			cached.insert(page);
+			spans.Register(w.start, w.size);
+		};
+		read(0x4000054000ull);                    // level load: first touch of the heap (unavoidable here)
+		mapped.insert(0x4000560000ull);           // later: the title maps a new heap page ...
+		(void)spans.NoteMap(0x4000560000ull, Map);
+		read(0x4000568000ull);                    // ... and reads it frames later
+		return zero_reads;
+	};
+	Check(run(8ull << 20u) == 1, "fault window 8 MiB: only the level-load first touch reads zeros");
+	Check(run(4ull << 20u) == 2, "fault window 4 MiB: the page at +5.4 MiB is outside the window and reads zeros");
+}
+
+// The map-time queue gate (NoteGpuMap): heap walks always register spans; fault windows only with
+// KYTY_BDA_FAULT_WINDOW_SPANS (rycheap: the proven rule backs windows at the fault only).
+void TestMapQueueGate() {
+	Check(MapQueueOn(16ull << 20u, 0, false) && MapQueueOn(16ull << 20u, 4ull << 20u, false),
+	      "map queue: on with the heap rule");
+	Check(!MapQueueOn(0, 4ull << 20u, false), "map queue: windows alone do not queue maps by default");
+	Check(MapQueueOn(0, 4ull << 20u, true), "map queue: windows queue maps with KYTY_BDA_FAULT_WINDOW_SPANS");
+	Check(!MapQueueOn(0, 0, true) && !MapQueueOn(0, 0, false), "map queue: off without either rule");
+}
+
 // ---- KYTY_DMA_PREFAULT_LEAN / _RELEASE / _STATS (rycheap) ----
 
 void TestLeanSwitches() {
@@ -443,6 +484,8 @@ int main() {
 	TestFirstTouchModel();
 	TestHeapSpans();
 	TestMapSameFrame();
+	TestFaultWindowRegistration();
+	TestMapQueueGate();
 	TestLeanSwitches();
 	TestCandidatesInto();
 	TestOnceAndNotHeap();

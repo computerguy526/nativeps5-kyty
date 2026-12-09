@@ -6888,21 +6888,24 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	// KYTY_DMA_PREFAULT_BASES_KB (cache/dmaPrefaultBases.h): heap bases in user data or anywhere in the
 	// flattened SRT get the committed pages of [base, base + n KiB) resident.
 	const uint64_t heap_span = DmaPrefaultBases::SpanBytes();
-	if (heap_span != 0 && stage.program != nullptr && stage.resources != nullptr) {
-		// KYTY_DMA_PREFAULT_LEAN / _STATS / _RELEASE (cache/dmaPrefaultBases.h).
-		const bool lean     = DmaPrefaultBases::LeanEnabled();
-		const bool stats    = DmaPrefaultBases::StatsEnabled();
-		const bool tracking = DmaPrefaultBases::TrackingOn();
-		auto&      counters = DmaPrefaultBases::Spec().counters;
-		const auto t0       = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-		const auto add_origin = [&](const DmaPrefaultBases::Origin& o) {
-			if (!tracking) return DmaPrefaultBases::SpecPages::NoOrigin;
-			auto&            spec = DmaPrefaultBases::Spec();
-			std::scoped_lock lock(spec.mutex);
-			return spec.pages.AddOrigin(o);
-		};
-		// Mappings made inside walked heaps since the last DMA operation (RenderContext::MapMemory).
-		auto& heaps = DmaPrefaultBases::Heaps();
+	// KYTY_DMA_PREFAULT_LEAN / _STATS / _RELEASE (cache/dmaPrefaultBases.h).
+	const bool lean     = DmaPrefaultBases::LeanEnabled();
+	const bool stats    = DmaPrefaultBases::StatsEnabled();
+	const bool tracking = DmaPrefaultBases::TrackingOn();
+	auto&      counters = DmaPrefaultBases::Spec().counters;
+	const auto t0       = stats && heap_span != 0 ? std::chrono::steady_clock::now()
+	                                              : std::chrono::steady_clock::time_point {};
+	const auto add_origin = [&](const DmaPrefaultBases::Origin& o) {
+		if (!tracking) return DmaPrefaultBases::SpecPages::NoOrigin;
+		auto&            spec = DmaPrefaultBases::Spec();
+		std::scoped_lock lock(spec.mutex);
+		return spec.pages.AddOrigin(o);
+	};
+	auto& heaps = DmaPrefaultBases::Heaps();
+	// Mappings made inside walked heaps / registered fault windows since the last DMA operation
+	// (RenderContext::MapMemory; only queued while DmaPrefaultBases::MapQueueOn: KYTY_DMA_PREFAULT_BASES_KB, or
+	// KYTY_BDA_FAULT_NEIGHBOURS_KB with KYTY_BDA_FAULT_WINDOW_SPANS).
+	if (stage.program != nullptr) {
 		if (heaps.pending.load(std::memory_order_acquire)) [[unlikely]] {
 			std::vector<DmaPrefaultBases::HeapSpans::Range> ranges;
 			{
@@ -6924,12 +6927,15 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				const auto line = map_lines.fetch_add(1, std::memory_order_relaxed);
 				if (line < 256 || (line & (line - 1u)) == 0) {
 					std::fprintf(stderr,
-					             "BufferCache: %u page(s) of %zu new mapping(s) inside walked heaps cached before "
-					             "shader %016" PRIx64 " runs (KYTY_DMA_PREFAULT_BASES_KB, line %" PRIu64 ")\n",
+					             "BufferCache: %u page(s) of %zu new mapping(s) inside walked heaps / fault windows "
+					             "cached before shader %016" PRIx64 " runs (KYTY_DMA_PREFAULT_BASES_KB, line %" PRIu64
+					             ")\n",
 					             made, ranges.size(), stage.program->shader_hash, line);
 				}
 			}
 		}
+	}
+	if (heap_span != 0 && stage.program != nullptr && stage.resources != nullptr) {
 		const auto stage_kind = static_cast<uint32_t>(stage.program->stage);
 		if (stats) {
 			counters.stages.fetch_add(1, std::memory_order_relaxed);
@@ -6980,10 +6986,7 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 				continue;
 			}
 			const auto bytes = AddressBases::SpanAfter(base.address, heap_span);
-			{
-				std::scoped_lock lock(heaps.mutex);
-				heaps.spans.Register(base.address, bytes);
-			}
+			DmaPrefaultBases::RegisterSpan(base.address, bytes);
 			const auto origin = add_origin({base.address, stage.program->shader_hash, DmaPrefaultBases::Kind::Heap,
 			                                stage_kind, base.index, base.srt});
 			const auto made   = buffers.MakeResidentSpeculative(base.address, bytes, origin);
