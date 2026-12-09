@@ -24,8 +24,10 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/hostMemory.h"
+#include "graphics/host_gpu/renderer/cache/addressBases.h"
 #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
 #include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
+#include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/cpCommit.h"
@@ -6871,6 +6873,17 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 	// contiguous GPU-mapped extent (up to n KiB), not only the first KYTY_DMA_PREFAULT_KB.
 	static const uint64_t extent_cap =
 	    DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	// KYTY_FAULT_ATTRIB (cache/faultAttrib.h, diagnostic): the pointers this DMA reader was given.
+	if (FaultAttrib::Enabled() && stage.program != nullptr && stage.resources != nullptr) [[unlikely]] {
+		const auto& bases = stage.program->info.address_bases;
+		FaultAttrib::NoteRuntimeStage(
+		    stage.program->shader_hash, static_cast<uint32_t>(stage.program->stage),
+		    stage.program->user_data_base,
+		    std::span<const uint32_t>(stage.resources->user_data.data(), stage.resources->user_data.size()),
+		    std::span<const uint32_t>(stage.resources->flattened_srt.data(),
+		                              stage.resources->flattened_srt.size()),
+		    std::span<const std::array<uint32_t, 2>>(bases.data(), bases.size()));
+	}
 	if ((span == 0 && extent_cap == 0) || stage.program == nullptr || stage.resources == nullptr) {
 		return;
 	}
@@ -6935,6 +6948,41 @@ void PrefaultDmaPointers(BufferCache& buffers, const ShaderStageRuntime& stage) 
 
 static Live::Switch g_lazy_find_buffer("KYTY_LAZY_FIND_BUFFER", Live::ParseDefaultOff);
 
+// KYTY_BACK_ADDRESS_BASES_GFX=<KiB> (default off; nps5 ryvx3; cache/addressBases.h): the
+// KYTY_BACK_ADDRESS_BASES rule (compute only, renderCompute.cpp) for the graphics stages: before a
+// draw, [base, base + KiB) after every distinct flattened-SRT address base of a DMA-reading stage
+// gets cached buffers (BufferCache::MakeResident: committed pages only), so its device-address
+// loads do not read a fresh page as zero on its first draw. 1 = the compute rule's 48 KiB.
+// Lines "BackAddressBases: <stage> ..." name the programs and bases that had uncached pages.
+static void BackGraphicsAddressBases(BufferCache& buffers, const ShaderStageRuntime& stage) {
+	static const uint64_t bytes = AddressBases::ParseGfxBytes(
+	    std::getenv("KYTY_BACK_ADDRESS_BASES_GFX"), BufferCache::CACHING_PAGESIZE);
+	if (bytes == 0 || stage.program == nullptr || stage.resources == nullptr ||
+	    stage.program->info.address_bases.empty()) {
+		return;
+	}
+	const auto& flat  = stage.resources->flattened_srt;
+	const auto& slots = stage.program->info.address_bases;
+	for (const auto base: AddressBases::Bases(
+	         std::span<const uint32_t>(flat.data(), flat.size()),
+	         std::span<const std::array<uint32_t, 2>>(slots.data(), slots.size()))) {
+		const auto made = buffers.MakeResident(base, AddressBases::SpanAfter(base, bytes));
+		if (made == 0) {
+			continue;
+		}
+		static std::atomic<uint64_t> lines {0};
+		const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+		if (line < 256 || (line & (line - 1u)) == 0) {
+			std::fprintf(stderr,
+			             "BackAddressBases: %s 0x%016" PRIx64 " base 0x%010" PRIx64
+			             ": %u page(s) had no cached buffer: cached before the draw "
+			             "(KYTY_BACK_ADDRESS_BASES_GFX, line %" PRIu64 ")\n",
+			             FaultAttrib::StageName(static_cast<uint32_t>(stage.program->stage)),
+			             stage.program->shader_hash, base, made, line);
+		}
+	}
+}
+
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
                                              std::span<RenderColorInfo> colors, bool keep_images) {
 	ImgSide::Count(ImgSide::C::Draws);
@@ -6942,9 +6990,24 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	bool uses_bvh = false;
 	for (auto* stage: stages) {
 		if (stage->runtime->program->info.uses_dma) {
+			if (FaultAttrib::Enabled()) [[unlikely]] {
+				// the draw's other stage, for the attribution lines (GPU thread)
+				uint64_t partner = 0;
+				for (const auto* other: stages) {
+					if (other != stage && other->runtime != nullptr && other->runtime->program != nullptr) {
+						partner = other->runtime->program->shader_hash;
+						break;
+					}
+				}
+				FaultAttrib::Global().partner = partner;
+			}
 			PrefaultDmaPointers(m_context.GetBufferCache(), *stage->runtime);
+			BackGraphicsAddressBases(m_context.GetBufferCache(), *stage->runtime);
 			uses_dma = true;
 		}
+	}
+	if (FaultAttrib::Enabled()) [[unlikely]] {
+		FaultAttrib::Global().partner = 0; // dispatches have none
 	}
 	// KYTY_LAZY_FIND_BUFFER (live, default 0; based on TheCruZ/KytyPS5-GTA FindBuffers, which finds
 	// buffers up front only for operations with device-address reads): the read-only, unformatted

@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
@@ -51,6 +52,48 @@ constexpr uint32_t PagesPerBase = 3;
 		}
 	}
 	return out;
+}
+
+// KYTY_BACK_ADDRESS_BASES_GFX=<KiB> (descriptors.cpp, default off; nps5 ryvx3): the same rule for
+// the graphics stages. A vertex or pixel program that loads through a base pointer from its
+// flattened SRT reads a page no cached buffer covers as zero for the whole draw (data written
+// into a fresh page the first time it is used: one frame drawn with zeros, the page has a buffer
+// from the next frame on). The draw path backs [base, base + bytes) of every distinct base
+// before the draw.
+//
+// The distinct bases (same filters as Addresses: slots inside the SRT, not 0, inside 40 bits).
+[[nodiscard]] inline std::vector<uint64_t> Bases(std::span<const uint32_t>                flat,
+                                                 std::span<const std::array<uint32_t, 2>> bases) {
+	std::vector<uint64_t> out;
+	constexpr uint64_t    GuestLimit = uint64_t {1} << 40u;
+	for (const auto& [low, high]: bases) {
+		if (low >= flat.size() || high >= flat.size()) continue;
+		const uint64_t base = uint64_t {flat[low]} | (uint64_t {flat[high]} << 32u);
+		if (base == 0 || base >= GuestLimit) continue;
+		bool repeated = false;
+		for (const auto s: out) repeated |= s == base;
+		if (!repeated) out.push_back(base);
+	}
+	return out;
+}
+
+// Bytes to back after `base`: `bytes`, cut at the 40-bit guest limit; 0 when off.
+[[nodiscard]] constexpr uint64_t SpanAfter(uint64_t base, uint64_t bytes) noexcept {
+	constexpr uint64_t GuestLimit = uint64_t {1} << 40u;
+	if (bytes == 0 || base >= GuestLimit) return 0;
+	return bytes < GuestLimit - base ? bytes : GuestLimit - base;
+}
+
+// KYTY_BACK_ADDRESS_BASES_GFX value: KiB -> bytes; unset, empty, 0 or not a number: 0 (off);
+// "1" means the compute rule's span (PagesPerBase pages of page_size); capped at 64 MiB.
+[[nodiscard]] inline uint64_t ParseGfxBytes(const char* value, uint64_t page_size) {
+	if (value == nullptr || *value == '\0') return 0;
+	char*      end = nullptr;
+	const auto kb  = std::strtoull(value, &end, 10);
+	if (end == value || *end != '\0' || kb == 0) return 0;
+	if (kb == 1) return uint64_t {PagesPerBase} * page_size;
+	const uint64_t cap = uint64_t {64} << 20u;
+	return kb > (cap >> 10u) ? cap : kb << 10u;
 }
 
 } // namespace Libs::Graphics::AddressBases

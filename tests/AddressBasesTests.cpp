@@ -63,12 +63,41 @@ void TestLimits() {
 	Check(Addresses(one, std::vector<std::array<uint32_t, 2>> {{0, 1}}, Page)[0] == 0x4000008000ull, "high half used");
 }
 
+// KYTY_BACK_ADDRESS_BASES_GFX (graphics stages): distinct bases, the span after each, the switch value.
+void TestGraphicsBases() {
+	// a vertex stage's SRT: a per-object table pointer at [6:7], the same pointer again at [8:9], an unset base [2:3]
+	const std::vector<uint32_t> flat = {0x3f800000u, 0x0u, 0x0u, 0x0u, 0x7u, 0x0u, 0x00058a40u, 0x50u, 0x00058a40u, 0x50u,
+	                                    0x00104000u, 0x50u};
+	const auto b = Bases(flat, std::vector<std::array<uint32_t, 2>> {{6, 7}, {2, 3}, {8, 9}, {10, 11}, {12, 13}});
+	Check(b.size() == 2 && b[0] == 0x5000058a40ull && b[1] == 0x5000104000ull,
+	      "gfx bases: distinct, unset and out-of-range slots skipped, SRT order kept");
+	Check(Bases(flat, std::vector<std::array<uint32_t, 2>> {}).empty(), "gfx bases: none recorded");
+	const std::vector<uint32_t> high = {0x0u, 0x100u};
+	Check(Bases(high, std::vector<std::array<uint32_t, 2>> {{0, 1}}).empty(), "gfx bases: past 40 bits skipped");
+	// the span: cut at the guest limit
+	Check(SpanAfter(0x5000058a40ull, 65536) == 65536, "span: full below the limit");
+	Check(SpanAfter(0xffffff0000ull, 1 << 20) == 0x10000, "span: cut at the 40-bit limit");
+	Check(SpanAfter(0x5000058a40ull, 0) == 0, "span: off");
+	Check(SpanAfter(uint64_t {1} << 40u, 65536) == 0, "span: base at the limit");
+	// the pages a 64 KiB span backs from an unaligned base: the base's page and every page up to base + 64 KiB
+	const uint64_t base = 0x5000058a40ull, span = SpanAfter(base, 65536);
+	Check(((base + span - 1) >> 14) - (base >> 14) + 1 == 5, "span: an unaligned 64 KiB span touches 5 pages");
+	// the switch value
+	Check(ParseGfxBytes(nullptr, Page) == 0 && ParseGfxBytes("", Page) == 0 && ParseGfxBytes("0", Page) == 0,
+	      "parse: unset / empty / 0 = off");
+	Check(ParseGfxBytes("abc", Page) == 0 && ParseGfxBytes("64k", Page) == 0, "parse: not a number = off");
+	Check(ParseGfxBytes("1", Page) == 3 * Page, "parse: 1 = the compute rule's 3 pages");
+	Check(ParseGfxBytes("64", Page) == 65536, "parse: KiB");
+	Check(ParseGfxBytes("999999999", Page) == (uint64_t {64} << 20u), "parse: capped at 64 MiB");
+}
+
 } // namespace
 
 int main() {
 	TestRingTable();
 	TestSlots();
 	TestLimits();
+	TestGraphicsBases();
 	std::printf("address_bases_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

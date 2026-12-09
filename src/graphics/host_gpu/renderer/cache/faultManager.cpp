@@ -8,6 +8,7 @@
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawPrep/gpuWaitSites.h"
 #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
@@ -146,6 +147,9 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 		m_scheduler.PopPendingOperations();
 	}
 
+	// KYTY_FAULT_ATTRIB (faultAttrib.h, diagnostic): this scan reports the faults of the stages
+	// noted since the previous one.
+	const uint32_t attrib_scan = FaultAttrib::Enabled() ? FaultAttrib::BeginScan() : 0u;
 	const auto offset = m_current_area * PageFaultAreaSize;
 	auto*      mapped = m_download_buffer.Mapped().data() + offset;
 	std::memset(mapped, 0, PageFaultAreaSize);
@@ -290,7 +294,7 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 
 	const auto area = m_current_area;
 	BufferCache::s_tag_hops.scans.fetch_add(1, std::memory_order_relaxed);
-	m_scheduler.DeferOperation([this, mapped, offset, area] {
+	m_scheduler.DeferOperation([this, mapped, offset, area, attrib_scan] {
 		m_download_buffer.Invalidate(offset, PageFaultAreaSize);
 		BufferCache::s_tag_hops.scans_read.fetch_add(1, std::memory_order_relaxed);
 		if (m_tag_count_download != nullptr) {
@@ -319,6 +323,9 @@ void FaultManager::ProcessFaultBuffer(const std::vector<std::pair<uint64_t, uint
 			if (!m_buffer_cache
 			         .BdaAccessTagsBuilt()) { // tags: most reports are untagged backed pages
 				LOGF("Accessed non-GPU cached memory at 0x%016" PRIx64 "\n", faults[index]);
+			}
+			if (FaultAttrib::Enabled()) [[unlikely]] {
+				FaultAttrib::ReportFault(faults[index], BufferCache::CACHING_PAGESIZE, attrib_scan);
 			}
 		}
 		fault_ranges.ForEach([this](uint64_t start, uint64_t end) {

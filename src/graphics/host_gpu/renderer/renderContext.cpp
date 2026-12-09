@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/cleanVerdictCache.h"
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/memoryStats.h"
+#include "graphics/host_gpu/renderer/cache/faultAttrib.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/hostOverwriteDiscard.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
@@ -1466,6 +1467,9 @@ void RenderContext::RunGarbageCollector() {
 	const CpGaps::Scope gap(CpGaps::Cat::Gc);
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
+		if (FaultAttrib::Enabled()) [[unlikely]] {
+			FaultAttrib::NoteFrame(GetGpu().GetFrameNum()); // KYTY_FAULT_ATTRIB lines
+		}
 		// KYTY_FAULT_SCAN_MAPPED (faultManager.cpp): the scan is limited to the guest GPU mappings.
 		std::vector<std::pair<uint64_t, uint64_t>> mapped;
 		if (FaultManager::ScanMappedActive()) {

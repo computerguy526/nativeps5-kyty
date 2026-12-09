@@ -914,6 +914,9 @@ target_include_directories(nan_scan_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 rynan: KYTY_BACK_ADDRESS_BASES address choice (graphics/host_gpu/renderer/cache/addressBases.h, header only), no GPU.
 add_executable(address_bases_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AddressBasesTests.cpp")
 target_include_directories(address_bases_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 ryvx3: KYTY_FAULT_ATTRIB reader attribution of first-touch faults (graphics/host_gpu/renderer/cache/faultAttrib.h, header only), no GPU.
+add_executable(fault_attrib_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FaultAttribTests.cpp")
+target_include_directories(fault_attrib_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")
