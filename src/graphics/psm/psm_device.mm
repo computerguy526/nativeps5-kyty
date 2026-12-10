@@ -174,7 +174,7 @@ void PerfLine() {
 		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu "
 		             "no_program=%llu no_pipeline=%llu pipelines=%llu | shaders requested=%llu "
 		             "ready=%llu failed=%llu pending=%llu disk=%llu | programs translated=%llu "
-		             "refused=%llu materialize_failed=%llu\n",
+		             "refused=%llu materialize_failed=%llu | rt_budget_out=%u\n",
 		             (unsigned long long)compute.dispatches, (unsigned long long)compute.indirect,
 		             (unsigned long long)compute.skipped_zero, (unsigned long long)compute.refused,
 		             (unsigned long long)compute.no_program, (unsigned long long)compute.no_pipeline,
@@ -183,7 +183,12 @@ void PerfLine() {
 		             (unsigned long long)shaders.failed, (unsigned long long)shaders.pending,
 		             (unsigned long long)shaders.disk_hits, (unsigned long long)programs.translated,
 		             (unsigned long long)programs.refused,
-		             (unsigned long long)programs.materialize_failed);
+		             (unsigned long long)programs.materialize_failed,
+		             // Kyty's software ray tracing counts lanes that ran out of node budget
+		             // (their rays then miss) in GDS dword end-2.
+		             Sync::GdsData() != nullptr
+		                 ? reinterpret_cast<const uint32_t*>(Sync::GdsData())[16382]
+		                 : 0u);
 	}
 	char line[1024];
 	if (FormatPassStats(line, sizeof(line), frames) > 0) {
