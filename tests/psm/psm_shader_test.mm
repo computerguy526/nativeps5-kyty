@@ -1,0 +1,191 @@
+// psm shader tests on the local GPU (synthetic shaders): the argument buffer ABI (slots, sizes
+// table, push constants), loop budgets, the unchecked variant, missing pixel inputs, rect lists.
+// psm-src: src/graphics/psm/psm_spirv.cpp
+// psm-src: src/graphics/psm/psm_shader.mm
+// psm-flags: -I/opt/homebrew/opt/spirv-cross/include
+// psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+#include "graphics/psm/psm_shader.h"
+
+#include "psm_shader_spv.inc"
+
+#import <Metal/Metal.h>
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                                                \
+	do {                                                                                           \
+		if (!(cond)) {                                                                             \
+			std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond);                             \
+			g_failures++;                                                                          \
+		}                                                                                          \
+	} while (0)
+
+static void AbiTest(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t flags) {
+	auto* m = GetShaderModule(AbiComp, ShaderType::Compute, 1, flags, true);
+	CHECK(m->state == ShaderState::Ready);
+	if (m->state != ShaderState::Ready) return;
+	const auto& r = m->refl;
+	const auto* buffers = r.Find(Kind::Buffers);
+	const auto* image   = r.Find(static_cast<Kind>(3));
+	const auto* storage = r.Find(static_cast<Kind>(31));
+	const auto* sampler = r.Find(Kind::Samplers);
+	const auto* srt     = r.Find(Kind::FlattenedSrt);
+	CHECK(buffers && image && storage && sampler && srt);
+	if (!buffers || !image || !storage || !sampler || !srt) return;
+	CHECK(buffers->count == 3 && image->count == 2 && sampler->count == 2 && r.uses_push && r.writes_memory);
+	CHECK(r.workgroup[0] == 8 && r.workgroup[1] == 1);
+	const bool unchecked = (flags & ShaderFlagUnchecked) != 0;
+	CHECK((r.sizes_slot >= 0) == !unchecked);
+
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	CHECK(pso != nil);
+	if (pso == nil) return;
+	id<MTLBuffer> data = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	auto*         w    = static_cast<uint32_t*>(data.contents);
+	std::memset(w, 0xee, 4096);
+	w[256 + 2] = 1234;            // buffers[1] at +1024
+	w[768 + 1] = 5678;            // flattened_srt at +3072
+	MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	                                                                              width:1 height:1 mipmapped:NO];
+	td.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> t[3];
+	for (uint32_t i = 0; i < 3; i++) {
+		t[i] = [device newTextureWithDescriptor:td];
+		const uint8_t px[4] = {10, uint8_t(20 + i), 30, 255};
+		[t[i] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+	}
+	MTLSamplerDescriptor* sd   = [MTLSamplerDescriptor new];
+	sd.supportArgumentBuffers  = YES;
+	id<MTLSamplerState> s      = [device newSamplerStateWithDescriptor:sd];
+	id<MTLBuffer>       args   = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	ArgWriter           writer(r, args.contents, args.gpuAddress);
+	writer.Buffer(buffers->slot + 0, data.gpuAddress, 64);
+	writer.Buffer(buffers->slot + 1, data.gpuAddress + 1024, 256);
+	writer.Buffer(buffers->slot + 2, data.gpuAddress + 2048, 500);
+	writer.Buffer(srt->slot, data.gpuAddress + 3072, 64);
+	writer.Resource(image->slot + 0, t[0].gpuResourceID);
+	writer.Resource(image->slot + 1, t[1].gpuResourceID);
+	writer.Resource(storage->slot, t[2].gpuResourceID);
+	writer.Resource(sampler->slot + 0, s.gpuResourceID);
+	writer.Resource(sampler->slot + 1, s.gpuResourceID);
+	uint32_t push[32] = {};
+	push[0]  = 1; // k += 2 never reaches 1: the loop budget ends it
+	push[31] = 777;
+	id<MTLCommandBuffer>         cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+	[e setComputePipelineState:pso];
+	[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+	[e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+	[e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e useResource:args usage:MTLResourceUsageRead];
+	for (auto& x: t) [e useResource:x usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+	    threadsPerThreadgroup:MTLSizeMake(r.workgroup[0], r.workgroup[1], r.workgroup[2])];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	CHECK(cb.error == nil);
+	CHECK(w[0] == (unchecked ? 0x40000000u : 16u));
+	CHECK(w[1] == 1234);
+	CHECK(w[2] == (unchecked ? 0x40000000u : 125u));
+	CHECK(w[3] == 5678);
+	CHECK(w[4] == 777);
+	CHECK(w[5] == 21);
+	CHECK(w[7] >= 262143u && w[7] <= 262145u);
+	uint8_t px[4] = {};
+	[t[2] getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+	CHECK(px[0] == 0 && px[1] == 255);
+}
+
+static void RectTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	auto* vs = GetShaderModule(RectVert, ShaderType::Vertex, 2, ShaderFlagRectList, true);
+	auto* ps = GetShaderModule(SumFrag, ShaderType::Pixel, 3, 0, true);
+	CHECK(vs->state == ShaderState::Ready && ps->state == ShaderState::Ready);
+	CHECK(vs->refl.output_locations == 1u && ps->refl.input_locations == 9u && vs->refl.attributes == 0);
+	CHECK(ps->refl.color_type[0] == OutputType::Float && ps->refl.color_type[1] == OutputType::None);
+	const auto missing = ps->refl.input_locations & ~vs->refl.output_locations;
+	auto*      cut     = GetShaderModule(SumFrag, ShaderType::Pixel, 3, 0, true, missing);
+	CHECK(cut != ps && cut->state == ShaderState::Ready);
+	if (vs->state != ShaderState::Ready || cut->state != ShaderState::Ready) return;
+	MTLRenderPipelineDescriptor* d       = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction                     = vs->function;
+	d.fragmentFunction                   = cut->function;
+	d.colorAttachments[0].pixelFormat    = MTLPixelFormatRGBA8Unorm;
+	NSError*                   error     = nil;
+	id<MTLRenderPipelineState> pso       = [device newRenderPipelineStateWithDescriptor:d error:&error];
+	CHECK(pso != nil);
+	if (pso == nil) {
+		std::printf("  %s\n", error.localizedDescription.UTF8String);
+		return;
+	}
+	MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	                                                                              width:16 height:16 mipmapped:NO];
+	td.usage          = MTLTextureUsageRenderTarget;
+	td.storageMode    = MTLStorageModeShared;
+	id<MTLTexture> rt = [device newTextureWithDescriptor:td];
+	MTLRenderPassDescriptor* pass         = [MTLRenderPassDescriptor new];
+	pass.colorAttachments[0].texture      = rt;
+	pass.colorAttachments[0].loadAction   = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction  = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor   = MTLClearColorMake(0, 0, 1, 0);
+	id<MTLCommandBuffer>        cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e  = [cb renderCommandEncoderWithDescriptor:pass];
+	[e setRenderPipelineState:pso];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	CHECK(cb.error == nil);
+	std::vector<uint8_t> px(16 * 16 * 4);
+	[rt getBytes:px.data() bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+	uint32_t covered = 0;
+	for (uint32_t i = 0; i < 256; i++) covered += px[i * 4 + 2] == 0 ? 1 : 0;
+	CHECK(covered == 64); // the rectangle is one quadrant of the target
+	// The made-up corner continues the parameters: x = y = 1 at the top right.
+	const auto* corner = &px[15 * 4];
+	CHECK(corner[0] > 230 && corner[1] > 230);
+}
+
+static void TextTest() {
+	std::string msl = "struct main0_in\n{\n    float4 a [[user(locn0)]];\n"
+	                  "    interpolant<float4, interpolation::perspective> b [[user(locn2)]];\n};\n\n"
+	                  "fragment float4 main0(main0_in in [[stage_in]], uint x [[buffer(1)]])\n{\n"
+	                  "    return in.a + in.b.interpolate_at_center() + in.ab;\n}\n";
+	CHECK(MslDropInputs(msl, 4u));
+	CHECK(msl.find("user(locn2)") == std::string::npos && msl.find("user(locn0)") != std::string::npos);
+	CHECK(msl.find("psm_missing<float4>().interpolate_at_center() + in.ab") != std::string::npos);
+	CHECK(MslDropInputs(msl, 1u));
+	CHECK(msl.find("stage_in") == std::string::npos && msl.find("float4(0) + ") != std::string::npos);
+	std::string no_vertex = "kernel void main0()\n{\n}\n";
+	CHECK(!MslRectList(no_vertex));
+	const uint32_t junk[] = {1, 2, 3};
+	CHECK(!SpirvToMsl(junk, ShaderType::Pixel, 0).ok);
+}
+
+int main() {
+	@autoreleasepool {
+		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+		if (device == nil) {
+			std::printf("no Metal device: skipped\n");
+			return 0;
+		}
+		InitShaders(device, "");
+		id<MTLCommandQueue> queue = [device newCommandQueue];
+		AbiTest(device, queue, 0);
+		AbiTest(device, queue, ShaderFlagUnchecked);
+		RectTest(device, queue);
+		TextTest();
+		ShutdownShaders();
+	}
+	std::printf(g_failures == 0 ? "psm_shader_test: ok\n" : "psm_shader_test: %d failures\n", g_failures);
+	return g_failures == 0 ? 0 : 1;
+}
