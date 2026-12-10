@@ -54,6 +54,8 @@ struct ProgramCounters {
 	uint64_t translated = 0, permutations = 0, refused = 0, materialize_failed = 0, compile_ns = 0;
 };
 ProgramCounters GetProgramCounters();
+// Writes the persistent program cache ($NPS5_PSM_CACHE_DIR/psm.programs.bin) now.
+void FlushProgramCache();
 
 } // namespace Libs::Graphics::Psm
 

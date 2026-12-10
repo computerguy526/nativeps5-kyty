@@ -1,0 +1,416 @@
+// psmetal: guest shader -> SPIR-V program and a draw's resources (psm_program.h). The Vulkan-free
+// core of PipelineCache::ProgramCache: one source per (stage, hash, static key) with its sealed
+// resource plan, one program per (specialization, push-data start). CP thread; everything compiles
+// in place (the persistent program cache makes later boots quick).
+
+#include "graphics/psm/psm_program.h"
+
+#include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/shader/recompiler/CodegenFingerprint.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/ProgramCodec.h"
+#include "kernel/memory.h"
+
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <xxhash.h>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+namespace IR = ShaderRecompiler::IR;
+
+struct Source {
+	IR::ResourcePlan                                  plan;
+	bool                                              skip = false;
+	std::vector<std::unique_ptr<Program>>             programs;
+	std::optional<ShaderRecompiler::TranslateResult>  kept; // the first translation, unconsumed copy
+	std::vector<uint64_t>                             refused; // specializations that cannot compile
+	uint32_t                                          failures = 0; // failed materializations logged
+};
+
+struct Key {
+	ShaderType            stage = ShaderType::Unknown;
+	uint64_t              hash  = 0;
+	uint32_t              user_data_count = 0;
+	uint32_t              code_size       = 0;
+	std::vector<uint32_t> static_state;
+
+	bool operator==(const Key&) const = default;
+};
+struct KeyHash {
+	size_t operator()(const Key& key) const noexcept {
+		return XXH3_64bits_withSeed(key.static_state.data(),
+		                            key.static_state.size() * sizeof(uint32_t),
+		                            key.hash ^ (static_cast<uint64_t>(key.stage) << 56u) ^
+		                                (static_cast<uint64_t>(key.user_data_count) << 40u) ^
+		                                key.code_size);
+	}
+};
+
+struct State {
+	std::mutex                                                  mutex;
+	std::unordered_map<Key, std::unique_ptr<Source>, KeyHash>   sources;
+	std::unique_ptr<ProgramDiskCache>                           disk;
+	bool                                                        disk_tried = false;
+	ProgramCounters                                             counters;
+};
+
+State& TheState() {
+	static auto* state = new State; // never destroyed: programs are referenced until exit
+	return *state;
+}
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// Guest reads of the resource walk: 0 outside the GPU-mapped ranges, as the GPU reads an unmapped
+// page; bytes an unfinished GPU job writes are waited for.
+bool ReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values) {
+	const auto size = values.size_bytes();
+	if (size == 0) {
+		return true;
+	}
+	if (IR::NeverMappedAddress(address, size) || !LibKernel::Memory::IsGpuMapped(address, size)) {
+		std::memset(values.data(), 0, size);
+		return true;
+	}
+	(void)Sync::OnCpuRead(address, size);
+	std::memcpy(values.data(), LibKernel::Memory::GuestReadPtr(address, size), size);
+	return true;
+}
+
+template <typename InputInfo>
+ShaderType StageOf(const InputInfo& input) {
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		return input.logical_stage;
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		return ShaderType::Pixel;
+	} else {
+		return ShaderType::Compute;
+	}
+}
+
+const char* StageName(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Vertex: return "vs";
+		case ShaderType::Pixel: return "ps";
+		case ShaderType::Compute: return "cs";
+		case ShaderType::Mesh: return "ms";
+		case ShaderType::Local: return "ls";
+		case ShaderType::TessellationControl: return "hs";
+		case ShaderType::TessellationEvaluation: return "ds";
+		default: return "??";
+	}
+}
+
+void InitDisk(State& state) {
+	if (state.disk_tried) {
+		return;
+	}
+	state.disk_tried = true;
+	const char* dir  = std::getenv("NPS5_PSM_CACHE_DIR");
+	if (dir == nullptr || *dir == '\0') {
+		return;
+	}
+	ProgramDiskCache::Settings settings;
+	settings.path           = std::filesystem::path(dir) / "psm.programs.bin";
+	settings.identity       = ShaderRecompiler::CodegenFingerprint();
+	settings.periodic_saves = true;
+	std::error_code error;
+	std::filesystem::create_directories(dir, error);
+	state.disk = std::make_unique<ProgramDiskCache>(std::move(settings));
+	std::printf("[psm] program cache: %s\n", dir);
+}
+
+template <typename InputInfo>
+ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const InputInfo& input,
+                                             ShaderType stage) {
+	ShaderRecompiler::CompileOptions options;
+	options.stage       = stage;
+	options.shader_hash = params.hash;
+	options.user_data   = std::span(params.user_data).first(params.user_data_count);
+	options.back_code   = params.back_code;
+	options.dump_ir     = false;
+	options.early_dump  = false;
+	options.dump_label  = StageName(stage);
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		options.input_info.vertex = &input;
+		options.user_data_base    = 8;
+		options.wave_size         = input.wave_size;
+		if (stage == ShaderType::Mesh || stage == ShaderType::TessellationControl) {
+			options.user_data_base = 0;
+		}
+		if (stage == ShaderType::Mesh) {
+			options.wave_size = input.mesh.wave_size;
+		}
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		options.input_info.pixel = &input;
+		options.wave_size        = input.wave_size;
+	} else {
+		options.input_info.compute = &input;
+		options.wave_size          = input.wave_size;
+	}
+	return options;
+}
+
+bool CopyTranslation(const ShaderRecompiler::TranslateResult& from,
+                     ShaderRecompiler::TranslateResult&       to) {
+	if (!IR::CloneProgram(from.program, to.program)) {
+		return false;
+	}
+	to.skip_dispatch = from.skip_dispatch;
+	return true;
+}
+
+template <typename InputInfo>
+const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep,
+                   uint32_t& push_cursor) {
+	prep.program = nullptr;
+	if (params.code.empty()) {
+		return nullptr;
+	}
+	auto&            state = TheState();
+	std::scoped_lock lock(state.mutex);
+	InitDisk(state);
+
+	const auto              stage = StageOf(input);
+	static thread_local Key key;
+	key.stage           = stage;
+	key.hash            = params.hash;
+	key.user_data_count = params.user_data_count;
+	key.code_size       = static_cast<uint32_t>(params.code.size());
+	key.static_state.clear();
+	BuildStageStaticKey(input, key.static_state);
+
+	const auto options = MakeOptions(params, input, stage);
+
+	// The disk key is only needed when something has to be compiled.
+	std::optional<ProgramDiskCache::SourceKey> disk_key;
+	const auto get_disk_key = [&]() -> ProgramDiskCache::SourceKey& {
+		if (!disk_key.has_value()) {
+			disk_key.emplace();
+			ProgramDiskCache::BuildSourceKey({.stage           = static_cast<uint32_t>(stage),
+			                                  .hash            = key.hash,
+			                                  .user_data_count = key.user_data_count,
+			                                  .code_size       = key.code_size,
+			                                  .static_state    = key.static_state,
+			                                  .wave_size       = options.wave_size,
+			                                  .user_data_base  = options.user_data_base,
+			                                  .plain_mip_stats_variant = false,
+			                                  .variant         = 0,
+			                                  .code            = params.code,
+			                                  .back_code       = params.back_code},
+			                                 *disk_key);
+		}
+		return *disk_key;
+	};
+
+	std::optional<ShaderRecompiler::TranslateResult> translated;
+	const auto                                       translate = [&] {
+		const auto begin = NowNs();
+		translated       = ShaderRecompiler::TranslateProgram(params.code, options);
+		state.counters.translated++;
+		state.counters.compile_ns += NowNs() - begin;
+	};
+
+	auto& slot = state.sources[key];
+	if (slot == nullptr) {
+		slot = std::make_unique<Source>();
+		bool loaded = false;
+		if (state.disk != nullptr) {
+			if (const auto record = state.disk->FindSource(get_disk_key()); record.has_value()) {
+				if (record->skip_dispatch) {
+					slot->skip = true;
+					loaded     = true;
+				} else if (IR::DecodeResourcePlan(record->plan, slot->plan)) {
+					loaded = true;
+				}
+			}
+		}
+		if (!loaded) {
+			translate();
+			if (translated->skip_dispatch) {
+				slot->skip = true;
+				std::printf("[psm] unsupported: %s 0x%016" PRIx64 " refused by the recompiler: %s\n",
+				            StageName(stage), params.hash, translated->skip_reason.c_str());
+				if (state.disk != nullptr) {
+					state.disk->AddSource(get_disk_key(), true, {});
+				}
+			} else {
+				slot->plan = IR::ExtractResourcePlan(translated->program);
+				if (state.disk != nullptr) {
+					std::vector<uint8_t> encoded;
+					if (IR::EncodeResourcePlan(slot->plan, encoded)) {
+						state.disk->AddSource(get_disk_key(), false, encoded);
+					}
+				}
+			}
+		}
+	}
+	auto& source = *slot;
+	if (source.skip) {
+		state.counters.refused++;
+		return nullptr;
+	}
+
+	IR::SrtRuntime runtime {
+	    .user_data                  = options.user_data,
+	    .shader_base                = params.Base(),
+	    .read_memory                = ReadGuest,
+	    .userdata                   = nullptr,
+	    .read_specialization_memory = ReadGuest,
+	    .is_guest_mapped            = LibKernel::Memory::IsGpuMapped,
+	};
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		runtime.workgroup_counts = std::span<const uint32_t>(input.workgroup_counts);
+	}
+	if (!IR::MaterializeResources(source.plan, runtime, IR::ThreadEvaluationScratch(),
+	                              prep.resources, prep.specialization)) {
+		state.counters.materialize_failed++;
+		if (source.failures++ == 0) {
+			std::printf("[psm] unsupported: %s 0x%016" PRIx64 " resources cannot be read\n",
+			            StageName(stage), params.hash);
+		}
+		return nullptr;
+	}
+
+	const auto bind = [&](const Program& program) {
+		prep.program = &program;
+		input.stage  = {.program = &program.info, .resources = &prep.resources};
+		program.info.bindings.AdvancePushData(push_cursor);
+		return &program;
+	};
+	for (const auto& program: source.programs) {
+		const auto& layout = program->info.bindings;
+		if (layout.push_data_start_dword ==
+		        IR::PushData::StartFor(push_cursor, layout.ShaderDataDwords()) &&
+		    program->specialization == prep.specialization) {
+			return bind(*program);
+		}
+	}
+
+	// A new permutation.
+	std::vector<uint8_t> specialization_bytes;
+	IR::EncodeSpecialization(prep.specialization, specialization_bytes);
+	const uint64_t specialization_id = XXH3_64bits_withSeed(
+	    specialization_bytes.data(), specialization_bytes.size(), push_cursor);
+	for (const auto refused: source.refused) {
+		if (refused == specialization_id) {
+			state.counters.refused++;
+			return nullptr;
+		}
+	}
+	auto program            = std::make_unique<Program>();
+	program->stage          = stage;
+	program->specialization = prep.specialization;
+	bool loaded             = false;
+	if (state.disk != nullptr) {
+		const auto record = state.disk->FindPermutation(get_disk_key().digest, push_cursor,
+		                                                specialization_bytes);
+		if (record.has_value() && record->spirv.size() % 4u == 0 && !record->spirv.empty() &&
+		    IR::DecodeCompiledShaderInfo(record->info, program->info)) {
+			program->spirv.resize(record->spirv.size() / 4u);
+			std::memcpy(program->spirv.data(), record->spirv.data(), record->spirv.size());
+			loaded = true;
+		}
+	}
+	if (!loaded) {
+		const auto begin = NowNs();
+		if (!translated.has_value() && source.kept.has_value()) {
+			translated.emplace();
+			if (!CopyTranslation(*source.kept, *translated)) {
+				translated.reset();
+			}
+		}
+		if (!translated.has_value()) {
+			translate();
+		}
+		if (!source.kept.has_value() && !translated->skip_dispatch) {
+			source.kept.emplace();
+			if (!CopyTranslation(*translated, *source.kept)) {
+				source.kept.reset();
+			}
+		}
+		const char* why = translated->skip_dispatch
+		                      ? "translation refused"
+		                      : IR::UnsupportedResourceSpecialization(translated->program,
+		                                                              prep.specialization);
+		if (why != nullptr) {
+			source.refused.push_back(specialization_id);
+			state.counters.refused++;
+			std::printf("[psm] unsupported: %s 0x%016" PRIx64 ": %s\n", StageName(stage),
+			            params.hash, why);
+			return nullptr;
+		}
+		auto result = ShaderRecompiler::CompileProgram(std::move(*translated), options,
+		                                               prep.specialization, push_cursor);
+		program->spirv = std::move(result.spirv);
+		program->info  = std::move(result.program).TakeCompiledInfo();
+		state.counters.compile_ns += NowNs() - begin;
+		if (program->spirv.empty()) {
+			source.refused.push_back(specialization_id);
+			state.counters.refused++;
+			std::printf("[psm] unsupported: %s 0x%016" PRIx64 ": no SPIR-V\n", StageName(stage),
+			            params.hash);
+			return nullptr;
+		}
+		if (state.disk != nullptr) {
+			std::vector<uint8_t> info;
+			IR::EncodeCompiledShaderInfo(program->info, info);
+			state.disk->AddPermutation(get_disk_key().digest, push_cursor, specialization_bytes,
+			                           info, program->spirv, {});
+		}
+	}
+	program->id =
+	    XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
+	state.counters.permutations++;
+	source.programs.push_back(std::move(program));
+	return bind(*source.programs.back());
+}
+
+} // namespace
+
+const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
+                          uint32_t& push_cursor) {
+	return Get(params, input, prep, push_cursor);
+}
+const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
+                          uint32_t& push_cursor) {
+	return Get(params, input, prep, push_cursor);
+}
+const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input,
+                          StagePrep& prep, uint32_t& push_cursor) {
+	return Get(params, input, prep, push_cursor);
+}
+
+ProgramCounters GetProgramCounters() {
+	auto&            state = TheState();
+	std::scoped_lock lock(state.mutex);
+	return state.counters;
+}
+
+void FlushProgramCache() {
+	auto&            state = TheState();
+	std::scoped_lock lock(state.mutex);
+	if (state.disk != nullptr) {
+		state.disk->Flush();
+	}
+}
+
+} // namespace Libs::Graphics::Psm
