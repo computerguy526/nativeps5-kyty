@@ -353,9 +353,109 @@ static void DeferLabelWrite(uint64_t vaddr, uint64_t size, uint64_t value) {
 	}
 }
 
-static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
-	if (size > 8u || (size & 3u) != 0 || !SplitLabels()) {
+// NPS5_PSM_LABEL_LOG=<lines> (off), from present NPS5_PSM_LABEL_LOG_AT (900) on: every label-sized
+// write of the command processor, when recorded, with what the word holds then ("mem"); and every
+// change of such a word seen since: "ours" when a logged write had that value, else "CPU" (the game
+// wrote it). To compare the label modes. Addresses and values only.
+static bool LabelLogOn() {
+	static const int64_t lines = Psm::EnvInt("NPS5_PSM_LABEL_LOG", 0);
+	if (lines <= 0) {
 		return false;
+	}
+	static const int64_t at = Psm::EnvInt("NPS5_PSM_LABEL_LOG_AT", 900);
+	return static_cast<int64_t>(
+	           Psm::GetCounters().presents.load(std::memory_order_relaxed)) >= at;
+}
+
+static void LogLabel(const char* who, uint64_t vaddr, uint64_t size, uint64_t value) {
+	if (!LabelLogOn()) [[likely]] {
+		return;
+	}
+	struct Word {
+		uint32_t                seen = 0;
+		std::array<uint32_t, 8> ours {};
+		uint32_t                count = 0;
+	};
+	static std::mutex                             mutex;
+	static std::unordered_map<uint64_t, Word>     words;
+	static int64_t                                left = Psm::EnvInt("NPS5_PSM_LABEL_LOG", 0);
+	std::lock_guard                               lock(mutex);
+	if (left <= 0 || vaddr == 0 || (vaddr & 3u) != 0) {
+		return;
+	}
+	const auto present =
+	    static_cast<unsigned long long>(Psm::GetCounters().presents.load(std::memory_order_relaxed));
+	const auto tick = static_cast<unsigned long long>(Psm::Sync::CurrentTick());
+	const auto done = static_cast<unsigned long long>(Psm::Sync::KnownGpuTick());
+	const auto read = [](uint64_t address, uint32_t& out) {
+		if (!Psm::Memory::IsMapped(address, 4)) {
+			return false;
+		}
+		out = *Guest::Ptr<const volatile uint32_t>(address);
+		return true;
+	};
+	for (auto& [address, word]: words) {
+		uint32_t now = 0;
+		if (left > 0 && read(address, now) && now != word.seen) {
+			const bool ours = std::find(word.ours.begin(),
+			                            word.ours.begin() + std::min<size_t>(word.count, 8), now) !=
+			                  word.ours.begin() + std::min<size_t>(word.count, 8);
+			PSM_LOG("labellog f%llu t%llu/%llu change 0x%llx %x -> %x %s", present, tick, done,
+			        static_cast<unsigned long long>(address), word.seen, now, ours ? "ours" : "CPU");
+			word.seen = now;
+			left--;
+		}
+	}
+	for (uint64_t at = 0; at + 4 <= size && at < 8; at += 4) {
+		uint32_t now = 0;
+		if (!read(vaddr + at, now)) {
+			continue;
+		}
+		const auto [it, fresh] = words.try_emplace(vaddr + at);
+		if (fresh) {
+			it->second.seen = now;
+		}
+		const auto wanted = static_cast<uint32_t>(value >> (at * 8u));
+		it->second.ours[it->second.count++ % 8] = wanted;
+		PSM_LOG("labellog f%llu t%llu/%llu %s 0x%llx = %x (mem %x)", present, tick, done, who,
+		        static_cast<unsigned long long>(vaddr + at), wanted, now);
+		left--;
+	}
+}
+
+// NPS5_PSM_LABEL_RESET=1 (off): a label RESET (a write of 0) is made at record time, as Kyty does,
+// unless a recorded write of that word is still to come. A reset on the GPU timeline lands up to two
+// frames late, over what the game's CPU wrote meanwhile. Early is harmless for a reset: the game
+// sees "not done yet".
+static bool ResetNow(uint64_t vaddr, uint64_t size) {
+	static const bool on = Psm::EnvBool("NPS5_PSM_LABEL_RESET", false);
+	if (!on || Psm::Memory::IsGpuWritten(vaddr, size) || !Psm::Memory::IsMapped(vaddr, size)) {
+		return false;
+	}
+	if (g_guest_scheduler->Context().GetGpu().DeferredLabelTick(vaddr, size) != 0) {
+		return false;
+	}
+	static std::atomic<uint64_t> count {0};
+	const auto                   n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n <= 4 || (n & 0x3fffu) == 0) {
+		PSM_LOG("label reset 0x%llx at record time (%llu so far)",
+		        static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(n));
+	}
+	return true;
+}
+
+static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (size > 8u || (size & 3u) != 0) {
+		return false;
+	}
+	LogLabel("fill", vaddr, size, uint64_t {value} | (uint64_t {value} << 32u));
+	if (!SplitLabels()) {
+		return false;
+	}
+	if (value == 0 && ResetNow(vaddr, size)) {
+		(void)Psm::Memory::NoteCpuWrite(vaddr, size);
+		std::memset(Guest::Ptr<void>(vaddr), 0, size);
+		return true;
 	}
 	const auto wide = uint64_t {value} | (uint64_t {value} << 32u);
 	if (CpuLabelPending(vaddr, size)) {
@@ -415,8 +515,13 @@ void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
-	if (size <= 8u && SplitLabels() && CpuLabelPending(vaddr, size)) {
-		return false; // the caller defers it behind that label (CpVisibleLabelOverlaps)
+	if (size == 4u || size == 8u) {
+		uint64_t value = 0;
+		std::memcpy(&value, data, size);
+		LogLabel("write-data", vaddr, size, value);
+		if (SplitLabels() && (CpuLabelPending(vaddr, size) || (value == 0 && ResetNow(vaddr, size)))) {
+			return false; // the caller defers it behind that label (CpVisibleLabelOverlaps), or writes it
+		}
 	}
 	return WriteLabel(vaddr, data, size) || Psm::Sync::TryWriteDataGpu(vaddr, data, size);
 }
@@ -524,25 +629,43 @@ static void Eop() {
 	Psm::Sync::Barrier(Psm::Sync::BarrierKind::GfxEop);
 }
 
-void WriteAtEndOfPipe32(uint64_t, CommandBuffer&, uint32_t*, uint32_t) { Eop(); }
-void WriteAtEndOfPipe64(uint64_t, CommandBuffer&, uint64_t*, uint64_t) { Eop(); }
+static uint64_t At(const void* label) { return reinterpret_cast<uint64_t>(label); }
+
+void WriteAtEndOfPipe32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
+	LogLabel("eop", At(dst), 4, value);
+	Eop();
+}
+void WriteAtEndOfPipe64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
+	LogLabel("eop", At(dst), 8, value);
+	Eop();
+}
 void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer&, uint32_t*, uint32_t, uint32_t) { Eop(); }
-void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer&, uint32_t*, uint32_t) { Eop(); }
-void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer&, uint64_t*, uint64_t) { Eop(); }
-void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t,
+void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
+	LogLabel("eop", At(dst), 4, value);
+	Eop();
+}
+void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
+	LogLabel("eop", At(dst), 8, value);
+	Eop();
+}
+void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& buffer, uint32_t* dst, uint32_t value,
                                      int event_id, uint32_t context_id) {
+	LogLabel("eop-int", At(dst), 4, value);
 	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
 }
-void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& buffer, uint64_t*, uint64_t,
+void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& buffer, uint64_t* dst, uint64_t value,
                                      int event_id, uint32_t context_id) {
+	LogLabel("eop-int", At(dst), 8, value);
 	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t,
-                                              int event_id, uint32_t context_id) {
+void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& buffer, uint32_t* dst,
+                                              uint32_t value, int event_id, uint32_t context_id) {
+	LogLabel("eop-int", At(dst), 4, value);
 	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& buffer, uint64_t*, uint64_t,
-                                              int event_id, uint32_t context_id) {
+void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& buffer, uint64_t* dst,
+                                              uint64_t value, int event_id, uint32_t context_id) {
+	LogLabel("eop-int", At(dst), 8, value);
 	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
 }
 
