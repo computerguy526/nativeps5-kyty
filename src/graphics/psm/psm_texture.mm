@@ -29,8 +29,8 @@ static_assert(MTLPixelFormatRGBA8Unorm == 70 && MTLPixelFormatRG11B10Float == 92
 
 constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
 constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
-constexpr uint64_t StagingLimit    = 256ull << 20u; // more waits for earlier uploads (level loads)
-constexpr uint64_t FlushBytes      = 64ull << 20u; // staging bytes of one upload command buffer
+constexpr uint64_t StagingLimit    = 128ull << 20u; // more waits for earlier uploads (level loads)
+constexpr uint64_t FlushBytes      = 32ull << 20u; // staging bytes of one upload command buffer
 constexpr uint32_t TargetQuiet     = 3;            // frames without a GPU write before guest bytes count again
 
 // --- surfaces ------------------------------------------------------------------------------------
@@ -1806,7 +1806,7 @@ void TextureFrameEnd() {
 	uint64_t kept = 0;
 	std::erase_if(g.chunks, [&](const Chunk& c) {
 		kept += c.size;
-		return kept > (128ull << 20u) && !c.busy->load(std::memory_order_acquire);
+		return kept > (32ull << 20u) && !c.busy->load(std::memory_order_acquire);
 	});
 	if (g.stats.texture_bytes <= g.budget) {
 		return;
@@ -1848,11 +1848,17 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	static TextureStats prev;
 	const auto          now = G().stats;
 	const double        f   = frames != 0 ? frames : 1;
+	uint64_t            staging = 0;
+	for (const auto& c: G().chunks) {
+		staging += c.size;
+	}
 	const int           n   = std::snprintf(
         out, static_cast<size_t>(size),
-        "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
+        "device %.0f MB textures %llu (%.0f MB) staging %.0f MB (waits %llu, retries %llu) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
         "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu",
-        (unsigned long long)now.textures, double(now.texture_bytes) / 1048576.0,
+        double(G().device.currentAllocatedSize) / 1048576.0, (unsigned long long)now.textures,
+        double(now.texture_bytes) / 1048576.0, double(staging) / 1048576.0,
+        (unsigned long long)now.staging_waits, (unsigned long long)now.upload_retries,
         double(now.lookups - prev.lookups) / f,
         double((now.lookups - prev.lookups) - (now.hits - prev.hits)) / f,
         double(now.uploads - prev.uploads) / f,
