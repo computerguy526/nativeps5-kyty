@@ -1112,8 +1112,8 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 	ApplyFoliage(vertex_info, vertex_params.hash, pixel_params.hash); // (KYTY_FOLIAGE_FILE)
 	if (DrawSwitchedOff(g_skip_vertex, g_skip_pixel, vertex_params.hash, pixel_params.hash, ps_active,
 	                    indirect ? 0u : args.index_count)) [[unlikely]] {
-		d.counters.switched_off++;
-		return true;
+		d.prepared.switched_off++;
+		return Prepared::Done;
 	}
 
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
@@ -1314,7 +1314,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	profile.Mark(Lap::Modules);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
-		if (Upscale::BeforeDraw(pixel->info, d.pixel_prep.resources, pass)) { // may end the open pass
+		if (Upscale::BeforeDraw(pixel->info, job.pixel_prep.resources, pass)) { // may end the open pass
 			return true;
 		}
 	}
@@ -1903,6 +1903,7 @@ DrawCounters TakeDrawCounters() {
 	auto       out       = d.counters;
 	out.unsupported += d.prepared.unsupported;
 	out.no_target += d.prepared.no_target;
+	out.switched_off += d.prepared.switched_off;
 	out.encode_ns += d.prepared.encode_ns;
 	d.prepared = {};
 	if (auto* stage = Stage(); stage != nullptr) {

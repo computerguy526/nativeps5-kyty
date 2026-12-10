@@ -144,9 +144,10 @@ Live::Switch g_limit("KYTY_FPS_LIMIT", [](const char* value) -> int64_t {
 Live::Switch g_pacer("KYTY_PACER",
                      [](const char* v) -> int64_t { return ::Pacer::ParseSwitchValue(v); });
 
-// NPS5_PSM_PACING=0: each frame is shown as soon as it is done, whatever the words say.
+// NPS5_PSM_PACING=1 (off until a title ran with it): frames keep the interval of the words. Without it
+// each frame is shown as soon as it is done, whatever the words say.
 bool PacingOn() {
-	static const bool on = EnvBool("NPS5_PSM_PACING", true);
+	static const bool on = EnvBool("NPS5_PSM_PACING", false);
 	return on;
 }
 
