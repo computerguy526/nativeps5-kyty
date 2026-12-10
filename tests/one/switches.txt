@@ -49,3 +49,4 @@ KYTY_MED3_NAN_S0            # KytyPS5 3f8f9784: all-NaN V_MED3_F32 gives S0 (cha
 KYTY_SHADER_PREPARE_PROGRESSION # v14lvl: progression tiers of the tier-mode preparation (opt-in, default off)
 KYTY_SHADER_PREPARE_WEAK_PRESCENE # v14lvl: weak pre_scene placement in tier mode (opt-in, default off)
 KYTY_LOG_CONSOLE             # diagnostic: Kyty LOGF text to stdout in title runs (=1; default off = silent as before)
+KYTY_JOURNAL_GENERATED_STAGES # shiprewarm: rect-list tessellation stages named by recipe, journaled and listed (=1; default off = unkeyed as before)

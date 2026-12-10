@@ -46,6 +46,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
 #include "graphics/host_gpu/renderer/pipeline/exitProgramFlush.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
+#include "graphics/host_gpu/renderer/pipeline/generatedStage.h"
 #include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
@@ -781,6 +782,16 @@ private:
 	std::unordered_map<uint64_t, VkShaderModule> m_by_identity;
 };
 ShaderModuleRegistry g_shader_modules;
+
+// KYTY_JOURNAL_GENERATED_STAGES (generatedStage.h): the session's generated stage modules by their
+// recipe identity. They live until exit (a handful per title), registered with their content hash
+// and identity, so a pipeline using them has a journal key and a replayed record finds them, or
+// makes them from the recipe it names.
+struct GeneratedStageModules {
+	std::mutex                                               mutex;
+	std::map<std::pair<uint64_t, uint64_t>, vk::ShaderModule> modules;
+};
+GeneratedStageModules g_generated_stages;
 
 // Cross-process identity of a graphics pipeline: its create info serialized with module content
 // hashes (GraphicsPipelineSnapshot::Serialize), the layout signature appended, and the XXH3-64 of
@@ -2887,6 +2898,38 @@ std::vector<uint32_t> ApplySpirvVariantEdits(std::span<const uint32_t> code,
 }
 
 } // namespace
+
+bool GeneratedStagesEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_JOURNAL_GENERATED_STAGES"); // default off
+		return v != nullptr && v[0] == '1';
+	}();
+	return enabled;
+}
+
+vk::ShaderModule AcquireGeneratedStage(vk::Device device, uint64_t identity, uint64_t bindings) {
+	const auto recipe = GeneratedStage::FromIdentity(identity, bindings);
+	if (!recipe.has_value() || !device) return nullptr;
+	std::scoped_lock lock(g_generated_stages.mutex);
+	if (const auto found = g_generated_stages.modules.find({identity, bindings});
+	    found != g_generated_stages.modules.end()) {
+		return found->second;
+	}
+	const auto  shaders = BuildRectListShaders(recipe->parameters);
+	const auto& spirv   = recipe->kind == GeneratedStage::Kind::RectListControl ? shaders.control : shaders.evaluation;
+	const auto  module  = CompileSPV(spirv, device);
+	if (module == nullptr) return nullptr;
+	g_shader_modules.Add(module, spirv);
+	g_shader_modules.SetIdentity(module, identity, bindings);
+	g_generated_stages.modules.emplace(std::make_pair(identity, bindings), module);
+	return module;
+}
+
+bool IsGeneratedStageModule(vk::ShaderModule module) {
+	const auto [identity, bindings] = g_shader_modules.IdentityOf(module);
+	return GeneratedStage::IsIdentity(identity, bindings);
+}
+
 // KYTY_SPIRV_VARIANT: the registry of edited copies (defined with
 // PipelineCache::SpirvVariantProgram).
 static void RegisterSpirvVariant(uint64_t id, size_t group, ShaderProgram variant);
@@ -8949,6 +8992,11 @@ struct PipelineCache::JournalReplay {
 		const auto hashes = GraphicsPipelineSnapshot::SerializedModules(snapshot_words);
 		for (size_t i = 0; i < hashes.size(); i++) {
 			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
+			// A generated stage (generatedStage.h) is made from the recipe its identity names.
+			if (module == nullptr && i < payload.identities.size() &&
+			    GeneratedStage::IsIdentity(payload.identities[i].first, payload.identities[i].second)) {
+				(void)AcquireGeneratedStage(device, payload.identities[i].first, payload.identities[i].second);
+			}
 			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
 			    payload.identities[i].first != 0) {
 				module     = g_shader_modules.PinIdentity(payload.identities[i].first, payload.identities[i].second);
@@ -9433,6 +9481,15 @@ void PipelineCache::InitializePipelineJournal() {
 			std::vector<std::pair<uint64_t, uint64_t>> identities;
 			std::vector<uint32_t>                      waves;
 			for (const auto& stage: pipeline.stages) {
+				// A generated stage (generatedStage.h): its recipe, no program, no wave size.
+				if (GeneratedStage::IsListStage(stage.permutation)) {
+					const auto generated = GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings);
+					if (!generated.has_value()) break;
+					identities.push_back(*generated);
+					waves.push_back(0);
+					continue;
+				}
+				if (stage.permutation >= m_list->identities.size()) break;
 				const auto identity = m_list->identities[stage.permutation];
 				if (identity == 0) break;
 				identities.emplace_back(stage.plain ? identity ^ PlainModuleIdentitySalt : identity, stage.bindings);
@@ -9806,7 +9863,9 @@ std::unique_ptr<PipelineCache::ListState> PipelineCache::BuildListState(ListBuil
 	for (const auto& pipeline: file.pipelines) {
 		pipelines += std::all_of(pipeline.stages.begin(), pipeline.stages.end(),
 		                         [&](const PipelineList::Stage& stage) {
-			                         return state->identities[stage.permutation] != 0;
+			                         return PipelineList::IsGeneratedStage(stage) ||
+			                                (stage.permutation < state->identities.size() &&
+			                                 state->identities[stage.permutation] != 0);
 		                         })
 		                 ? 1
 		                 : 0;

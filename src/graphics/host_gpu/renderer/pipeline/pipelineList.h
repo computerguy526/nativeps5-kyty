@@ -107,6 +107,10 @@ enum class SectionId : uint32_t {
 	Permutations = 4,
 	Pipelines    = 5,
 	Files        = 6, // the game data files shaders are read from (optional; CodeFile 1..n)
+	// Pipelines with a generated stage (generatedStage.h: a rect-list pipeline's tessellation pair),
+	// up to PipelineJournalStagesMax stages (optional). A reader without the section skips it and
+	// keeps the rest of the list; Decode appends them to File::pipelines.
+	GeneratedPipelines = 7,
 };
 
 // The file a shader's code is read from.
@@ -212,6 +216,12 @@ struct Stage {
 	bool     plain       = false; // the permutation's mip-statistics plain module
 	uint64_t bindings    = 0;     // the producer's descriptor bindings hash (a different one: skipped)
 };
+// A stage of a generated module (generatedStage.h): no permutation; `permutation` (top bit set) and
+// `bindings` hold the recipe the loader makes the module from.
+inline constexpr uint32_t GeneratedStageFlag = 0x80000000u;
+[[nodiscard]] inline bool IsGeneratedStage(const Stage& stage) {
+	return (stage.permutation & GeneratedStageFlag) != 0;
+}
 
 struct Pipeline {
 	uint64_t              key = 0; // the producer's content key (informational; runtime keys differ)

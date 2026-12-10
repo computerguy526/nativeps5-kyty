@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/pipeline/aaMaskCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/generatedStage.h"
 #include "graphics/host_gpu/renderer/pipeline/kkTag.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineFeedback.h"
@@ -260,12 +261,28 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
+	// KYTY_JOURNAL_GENERATED_STAGES: session modules named by their recipe (generatedStage.h), not
+	// destroyed below; a recipe that does not fit takes the per-pipeline modules as before.
+	bool generated_tess_modules = false;
 
 	if (rect_list) {
-		const auto shaders =
-		    BuildRectListShaders(vs_input_info, ps_active ? ps_input_info : nullptr);
-		tess_control_shader_module = CompileSPV(shaders.control, graphics.device);
-		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
+		const auto parameters =
+		    RectListParameters(vs_input_info, ps_active ? ps_input_info : nullptr);
+		if (GeneratedStagesEnabled()) {
+			if (const auto ids = GeneratedStage::RectListIdentities(parameters); ids.has_value()) {
+				tess_control_shader_module =
+				    AcquireGeneratedStage(graphics.device, (*ids)[0].first, (*ids)[0].second);
+				tess_eval_shader_module =
+				    AcquireGeneratedStage(graphics.device, (*ids)[1].first, (*ids)[1].second);
+				generated_tess_modules =
+				    tess_control_shader_module != nullptr && tess_eval_shader_module != nullptr;
+			}
+		}
+		if (!generated_tess_modules) {
+			const auto shaders         = BuildRectListShaders(parameters);
+			tess_control_shader_module = CompileSPV(shaders.control, graphics.device);
+			tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
+		}
 	}
 
 	// nps5, KYTY_PS_PER_VERTEX=gs: the pixel shader reads raw vertices as flat inputs that a
@@ -757,6 +774,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		if (per_vertex_geometry_module != nullptr) {
 			graphics.device.destroyShaderModule(per_vertex_geometry_module, nullptr);
 		}
+		if (generated_tess_modules) return; // session modules (AcquireGeneratedStage)
 		if (tess_control_shader_module != nullptr) {
 			graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 		}

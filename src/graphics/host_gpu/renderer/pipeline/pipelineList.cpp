@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 
+#include "graphics/host_gpu/renderer/pipeline/generatedStage.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -264,23 +266,29 @@ bool DecodePermutations(std::span<const uint8_t> bytes, size_t shaders, std::vec
 	return !r.Failed() && r.AtEnd();
 }
 
+// `generated`: the GeneratedPipelines section (up to PipelineJournalStagesMax stages, generated
+// stages allowed); else the Pipelines section (1 or 2 program stages, as every reader expects).
 bool DecodePipelines(std::span<const uint8_t> bytes, size_t permutations, size_t levels,
-                     std::vector<PipelineList::Pipeline>& pipelines) {
+                     std::vector<PipelineList::Pipeline>& pipelines, bool generated = false) {
 	Reader     r(bytes);
 	const auto count = r.Count(24);
-	pipelines.reserve(count);
+	pipelines.reserve(pipelines.size() + count);
 	for (uint32_t i = 0; i < count && !r.Failed(); i++) {
 		PipelineList::Pipeline p;
 		p.key    = r.Get<uint64_t>();
 		p.levels = r.Array<uint16_t>();
 		const auto stages = r.Count(13);
-		if (stages == 0 || stages > 2) return false;
+		if (stages == 0 || stages > (generated ? PipelineJournalStagesMax : 2u)) return false;
 		for (uint32_t j = 0; j < stages; j++) {
 			PipelineList::Stage stage;
 			stage.permutation = r.Get<uint32_t>();
 			stage.plain       = r.Get<uint8_t>() != 0;
 			stage.bindings    = r.Get<uint64_t>();
-			if (stage.permutation >= permutations) return false;
+			if (generated && PipelineList::IsGeneratedStage(stage)) {
+				if (!GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings).has_value()) return false;
+			} else if (stage.permutation >= permutations) {
+				return false;
+			}
 			p.stages.push_back(stage);
 		}
 		p.snapshot_words = r.Get<uint32_t>();
@@ -535,15 +543,21 @@ namespace PipelineList {
 // Encoding ---------------------------------------------------------------------------------------
 
 std::vector<uint8_t> Encode(const File& file, int zstd_level) {
+	// Pipelines with a generated stage go to their own section, which older readers skip.
+	std::vector<Pipeline> plain, generated;
+	for (const auto& pipeline: file.pipelines) {
+		(std::any_of(pipeline.stages.begin(), pipeline.stages.end(), IsGeneratedStage) ? generated : plain).push_back(pipeline);
+	}
 	std::vector<std::pair<SectionId, std::vector<uint8_t>>> sections = {
 	    {SectionId::Info, EncodeInfo(file.info)},
 	    {SectionId::Levels, EncodeLevels(file.levels)},
 	    {SectionId::Shaders, EncodeShaders(file.shaders)},
 	    {SectionId::Permutations, EncodePermutations(file.permutations)},
-	    {SectionId::Pipelines, EncodePipelines(file.pipelines)},
+	    {SectionId::Pipelines, EncodePipelines(plain)},
 	};
 	// Only lists that read code from data files carry the files section.
 	if (!file.files.empty()) sections.emplace_back(SectionId::Files, EncodeFiles(file.files));
+	if (!generated.empty()) sections.emplace_back(SectionId::GeneratedPipelines, EncodePipelines(generated));
 	std::vector<uint8_t> out(FileMagic, FileMagic + sizeof(FileMagic));
 	Put<uint32_t>(out, FormatVersion);
 	Put<uint32_t>(out, static_cast<uint32_t>(std::size(sections)));
@@ -632,6 +646,11 @@ bool Decode(std::span<const uint8_t> bytes, File& file, std::string* error) {
 	}
 	if (!DecodePipelines(*pipelines, file.permutations.size(), file.levels.size(), file.pipelines)) {
 		return Fail(error, "malformed pipelines section");
+	}
+	if (const auto* generated = find(SectionId::GeneratedPipelines);
+	    generated != nullptr &&
+	    !DecodePipelines(*generated, file.permutations.size(), file.levels.size(), file.pipelines, true)) {
+		return Fail(error, "malformed generated pipelines section");
 	}
 	if (const auto* files = find(SectionId::Files);
 	    files != nullptr && !DecodeFiles(*files, file.files)) {
@@ -1002,20 +1021,34 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 	for (const auto& record: pipelines) {
 		stats.pipelines++;
 		PipelineJournalPayload payload;
-		if (!DecodePipelineJournalPayload(record.payload, payload) || payload.identities.empty()) {
+		// Records of more than two stages are kept only when the extra stages are generated ones
+		// (generatedStage.h: a rect-list pipeline's tessellation pair).
+		if (!DecodePipelineJournalPayload(record.payload, payload, PipelineJournalStagesMax) ||
+		    payload.identities.empty()) {
 			stats.pipelines_bad++;
 			continue;
 		}
 		Pipeline pipeline;
 		pipeline.key = record.key;
-		bool resolved = true;
+		bool     resolved  = true;
+		uint32_t programs  = 0;
 		for (const auto& [identity, bindings]: payload.identities) {
+			if (const auto generated = GeneratedStage::ListStage(identity, bindings); generated.has_value()) {
+				pipeline.stages.push_back({generated->first, false, generated->second});
+				continue;
+			}
+			programs++;
 			const auto found = by_identity.find(identity);
 			if (identity == 0 || found == by_identity.end()) {
 				resolved = false;
 				break;
 			}
 			pipeline.stages.push_back({found->second.first, found->second.second, bindings});
+		}
+		if (resolved && programs > 2) {
+			// More than two program stages (real tessellation): not a list record, as before.
+			stats.pipelines_bad++;
+			continue;
 		}
 		if (!resolved) {
 			stats.pipelines_unresolved++;
@@ -1068,7 +1101,8 @@ void Builder::AddList(const File& other, ExportStats& stats, bool normalize_pipe
 	for (const auto& source: other.pipelines) {
 		stats.pipelines++;
 		auto pipeline = source;
-		for (auto& stage: pipeline.stages) stage.permutation = permutation_of[stage.permutation];
+		for (auto& stage: pipeline.stages)
+			if (!IsGeneratedStage(stage)) stage.permutation = permutation_of[stage.permutation];
 		pipeline.levels.clear();
 		for (const auto level: source.levels) pipeline.levels.push_back(AddLevel(other.levels[level]));
 		AddPipeline(std::move(pipeline), stats, normalize_pipelines);
@@ -1228,7 +1262,7 @@ Resolved Resolve(const File& file, const std::array<uint32_t, 3>& input_info_siz
 	stats.pipelines += file.pipelines.size();
 	for (const auto& pipeline: file.pipelines) {
 		if (std::all_of(pipeline.stages.begin(), pipeline.stages.end(), [&](const Stage& stage) {
-			    return out.permutation_entry[stage.permutation] != UINT32_MAX;
+			    return IsGeneratedStage(stage) || out.permutation_entry[stage.permutation] != UINT32_MAX;
 		    })) {
 			stats.pipelines_kept++;
 		}
@@ -1308,13 +1342,13 @@ File Retarget(const File& file, const Resolved& resolved, RetargetStats& stats) 
 	for (const auto& source: file.pipelines) {
 		stats.pipelines++;
 		if (!std::all_of(source.stages.begin(), source.stages.end(), [&](const Stage& stage) {
-			    return permutation_map[stage.permutation] != UINT32_MAX;
+			    return IsGeneratedStage(stage) || permutation_map[stage.permutation] != UINT32_MAX;
 		    })) {
 			continue;
 		}
 		auto pipeline = source;
 		for (auto& stage: pipeline.stages)
-			stage.permutation = permutation_map[stage.permutation];
+			if (!IsGeneratedStage(stage)) stage.permutation = permutation_map[stage.permutation];
 		out.pipelines.push_back(std::move(pipeline));
 		stats.pipelines_kept++;
 	}
