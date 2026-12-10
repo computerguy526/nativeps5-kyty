@@ -759,6 +759,14 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 	if (best == nullptr) {
 		best = NewSurface(w.layout, w.address, w.samples, w.format);
 		if (best == nullptr) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				PSM_LOG("texture without a layout: %ux%ux%u l%u fmt %u tile %u samples %u at 0x%llx",
+				        w.layout.width, w.layout.height, w.layout.layers, w.layout.layout_levels,
+				        uint32_t(w.layout.format), uint32_t(w.layout.tile), w.samples,
+				        (unsigned long long)w.address);
+			}
+			Unsupported("texture layout");
 			return nullptr;
 		}
 	}
