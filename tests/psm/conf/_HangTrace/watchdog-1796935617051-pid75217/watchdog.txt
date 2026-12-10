@@ -1,0 +1,6 @@
+Kyty hang watchdog v1
+build=Source build fcef784
+pid=75217 t_ms=172 flips=0 cp_submissions=0 overflow=0
+trigger=terminal-error
+Scope operands: address/resource, expected, observed, mask, aux, start_ms. Values are last observations; no driver/guest reads are made here.
+fatal-before-shutdown tid=4015914992713365849 t_ms=171 file='vulkanWindow.cpp' line=2464 message='Could not create a Vulkan surface'
