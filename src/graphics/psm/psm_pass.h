@@ -42,9 +42,7 @@ struct ActivePass {
 	uint32_t      layers     = 1;
 	bool          has_depth   = false;
 	bool          has_stencil = false;
-	// The draw's depth/stencil clear (DB_RENDER_CONTROL) was not made by the pass's load action
-	// (the pass was already open): draw it as the hardware does - depth func Always with writes on,
-	// viewport znear = zfar = the clear value (stencil: Always/Replace with the clear value).
+	// Reserved, always false: a clear draw begins a new pass, whose load action clears.
 	bool depth_clear_in_draw   = false;
 	bool stencil_clear_in_draw = false;
 
@@ -71,7 +69,7 @@ void EndPass(EndReason reason);
 void NoteEndReason(EndReason reason);
 [[nodiscard]] bool PassOpen();
 [[nodiscard]] uint64_t PassSerial(); // 0: none open
-// Per-draw bookkeeping after the encode (marks the draw's targets as written).
+// Nothing to do today (BeginOrContinue already marked the draw's targets as written).
 void NoteDrawEncoded(const PassInfo& pass);
 
 struct PassCounters {
@@ -82,23 +80,13 @@ struct PassCounters {
 	uint64_t clear_draws = 0;                      // depth_clear_in_draw
 };
 [[nodiscard]] PassCounters GetPassCounters();
-// "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load 120 MB store 180 MB" of the
+// "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
 // difference to the previous call divided by `frames`. NUL-terminated; returns the length.
 int FormatPassStats(char* out, int size, uint32_t frames);
 
-#ifdef __OBJC__
-// The encoder owner (psm_device) sets these at start. Contract: before psm_device itself ends the
-// render encoder (another encoder kind, a commit) it calls EndPass(reason), which calls `end`.
-struct PassHost {
-	// Begins a render encoder on the open command buffer (ends any other encoder first).
-	id<MTLRenderCommandEncoder> (*begin)(MTLRenderPassDescriptor* descriptor) = nullptr;
-	// Ends the open render encoder.
-	void (*end)() = nullptr;
-	id<MTLDevice> (*device)()                = nullptr;
-	id<MTLBlitCommandEncoder> (*blit)()      = nullptr; // begins/continues a blit encoder
-};
-void SetPassHost(const PassHost& host);
-#endif
+// Encoders come from psm_device (BeginRenderPass/EndRenderPass). Contract: before psm_device itself
+// ends the render encoder (another encoder kind, a commit) it calls EndPass(reason) here, which
+// calls its EndRenderPass(). EndRenderPass must not call EndPass.
 
 } // namespace Libs::Graphics::Psm
 

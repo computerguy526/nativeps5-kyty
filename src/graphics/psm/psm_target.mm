@@ -1,0 +1,873 @@
+// psm: CB/DB registers -> render targets, fast clears and colour/depth block operations.
+// The register rules are those of host_gpu/renderer/{colorRenderTarget,depthRenderTarget}.cpp.
+
+#include "graphics/psm/psm_target.h"
+
+#include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/tile.h"
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_format.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_target_internal.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <map>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+TargetCounters g_counters;
+
+uint32_t SampleCount(uint32_t encoded) {
+	return encoded <= 3 ? 1u << encoded : 0;
+}
+
+bool TargetBound(const HW::RenderTarget& rt) {
+	return rt.base.addr != 0 && rt.info.format != Prospero::ChannelLayout::kInvalid;
+}
+
+bool DccAlphaOnMsb(const HW::ColorInfo& info) {
+	switch (info.format) {
+		case Prospero::ChannelLayout::k10_10_10_2:
+		case Prospero::ChannelLayout::k10_10_10_2Float:
+		case Prospero::ChannelLayout::k5_5_5_1: return true;
+		case Prospero::ChannelLayout::k2_10_10_10:
+		case Prospero::ChannelLayout::k1_5_5_5: return false;
+		default: break;
+	}
+	const auto components =
+	    Prospero::ResolveRenderTargetFormat(info.format, info.channel_type).components;
+	if (components == 1) {
+		return info.channel_order != Prospero::ChannelOrder::kStandard;
+	}
+	return components == 3 || info.channel_order == Prospero::ChannelOrder::kStandard ||
+	       info.channel_order == Prospero::ChannelOrder::kAlt;
+}
+
+// One colour slot. False: not a target (why != nullptr: unsupported).
+bool BuildColor(const HW::RenderTarget& rt, uint32_t mask, ColorAttachment& out, const char*& why) {
+	out = {};
+	if (!TargetBound(rt)) {
+		return false;
+	}
+	const auto format =
+	    TargetFormat(rt.info.format, rt.info.channel_type, rt.info.channel_order);
+	if (!format.IsValid()) {
+		why = "target: colour format";
+		return false;
+	}
+	const auto samples = SampleCount(rt.attrib.num_fragments);
+	const auto levels  = rt.attrib2.num_mip_levels + 1u;
+	const bool volume  = rt.attrib3.dimension == 2u;
+	if (samples == 0 || levels > 16 || rt.attrib3.dimension > 2u ||
+	    rt.view.base_array_slice_index > rt.view.last_array_slice_index) {
+		why = "target: colour layout";
+		return false;
+	}
+	auto&          s      = out.surface;
+	const uint32_t width  = rt.attrib2.width + 1u;
+	const uint32_t height = rt.attrib2.height + 1u;
+	const uint32_t depth  = volume ? rt.attrib3.depth + 1u : 1u;
+	uint32_t       mip    = rt.view.current_mip_level;
+	uint32_t       last   = rt.view.last_array_slice_index;
+	if (volume) {
+		last = std::min(last, std::max(depth >> mip, 1u) - 1u);
+	}
+	const uint32_t first = std::min(rt.view.base_array_slice_index, last);
+
+	s.address = rt.base.addr;
+	s.format  = format.guest_format;
+	s.tile    = rt.attrib3.tile_mode;
+	s.width   = width;
+	s.height  = height;
+	s.depth   = depth;
+	s.volume  = volume;
+	s.layers  = volume ? 1u : last + 1u;
+	s.levels  = levels;
+	s.samples = samples;
+	if (mip >= levels) {
+		// A surface with one stored level starts every MIP_LEVEL at its base: a surface of that
+		// mip's extent there.
+		s.width  = std::max(width >> mip, 1u);
+		s.height = std::max(height >> mip, 1u);
+		s.levels = 1;
+		mip      = 0;
+	}
+	out.bound             = true;
+	out.pixel_format      = format.pixel_format;
+	out.bytes_per_element = format.bytes;
+	out.mip               = mip;
+	out.base_layer        = first;
+	out.layer_count       = last - first + 1u;
+	out.export_mapping    = format.mapping;
+	out.write_mask        = static_cast<uint8_t>(format.mapping.ApplyMask(mask & 0xfu));
+
+	const uint32_t slices = volume ? depth : s.layers;
+	TileSizeAlign  size {};
+	if (rt.info.dcc_compression_enable && rt.dcc_addr.addr != 0) {
+		if (TileGetDccSize(width, height, slices, format.bytes, levels, s.tile, size,
+		                   rt.attrib.num_fragments)) {
+			out.meta = {MetaKind::Dcc, rt.dcc_addr.addr, size.size};
+		}
+	} else if (rt.info.cmask_fast_clear_enable && rt.cmask.addr != 0 && !volume && levels == 1 &&
+	           s.tile == Prospero::TileMode::kRenderTarget) {
+		if (TileGetCmaskSize(width, height, slices, size)) {
+			out.meta = {MetaKind::Cmask, rt.cmask.addr, size.size};
+		}
+	}
+	out.meta.clear_word0   = rt.clear_word0.word0;
+	out.meta.clear_word1   = rt.clear_word1.word1;
+	out.meta.dcc_alpha_msb = DccAlphaOnMsb(rt.info);
+	return true;
+}
+
+bool DepthActive(const HW::Context& hw) {
+	const auto& z           = hw.GetDepthRenderTarget();
+	const auto& rc          = hw.GetRenderControl();
+	const auto& dc          = hw.GetDepthControl();
+	const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
+	const bool  depth =
+	    dc.z_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.copy_depth_to_color;
+	const bool stencil =
+	    has_stencil && (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
+	return depth || stencil;
+}
+
+bool StencilFaceWrites(uint8_t func, uint8_t mask, uint8_t write_mask, uint8_t fail, uint8_t zpass,
+                       uint8_t zfail) {
+	constexpr auto keep = static_cast<uint8_t>(Prospero::StencilOp::kKeep);
+	(void)func;
+	(void)mask;
+	return write_mask != 0 && (fail != keep || zpass != keep || zfail != keep);
+}
+
+// The depth target the registers describe, at its read (or write) bases.
+bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, const char*& why) {
+	out           = {};
+	const auto& z = hw.GetDepthRenderTarget();
+	if (z.z_info.format == Prospero::DepthFormat::kInvalid) {
+		// Stencil-only targets: the depth plane is absent.
+		if (z.stencil_info.format != Prospero::StencilFormat::kInvalid) {
+			why = "target: stencil without depth";
+		}
+		return false;
+	}
+	const uint64_t address = write_bases ? z.z_write_base_addr : z.z_read_base_addr;
+	const uint64_t stencil_address =
+	    write_bases ? z.stencil_write_base_addr : z.stencil_read_base_addr;
+	const auto samples = SampleCount(z.z_info.num_samples);
+	const bool z16     = z.z_info.format == Prospero::DepthFormat::kZ16;
+	if (address == 0 || samples == 0 || !z.size.valid ||
+	    (!z16 && z.z_info.format != Prospero::DepthFormat::kZ32F) ||
+	    z.depth_view.slice_start > z.depth_view.slice_max) {
+		why = "target: depth state";
+		return false;
+	}
+	const auto mip  = z.depth_view.current_mip_level;
+	auto&      s    = out.surface;
+	s.address       = address;
+	s.format        = z16 ? Prospero::BufferFormat::k16UNorm : Prospero::BufferFormat::k32Float;
+	s.tile          = Prospero::TileMode::kDepth;
+	s.width         = std::max((uint32_t {z.size.x_max} + 1u) >> mip, 1u);
+	s.height        = std::max((uint32_t {z.size.y_max} + 1u) >> mip, 1u);
+	s.layers        = z.depth_view.slice_max + 1u;
+	s.samples       = samples;
+	s.is_depth      = true;
+	if (s.width > 16384 || s.height > 16384) {
+		why = "target: depth extent";
+		return false;
+	}
+	out.bound             = true;
+	out.pixel_format      = z16 ? PixelDepth16Unorm : PixelDepth32Float;
+	out.bytes_per_element = z16 ? 2 : 4;
+	out.base_layer        = z.depth_view.slice_start;
+	out.layer_count       = z.depth_view.slice_max - z.depth_view.slice_start + 1u;
+	out.has_stencil =
+	    z.stencil_info.format == Prospero::StencilFormat::k8UInt && stencil_address != 0;
+	if (out.has_stencil) {
+		out.stencil            = s;
+		out.stencil.address    = stencil_address;
+		out.stencil.format     = Prospero::BufferFormat::k8UInt;
+		out.stencil.is_depth   = false;
+		out.stencil.is_stencil = true;
+	}
+	if (z.z_info.htile_acceleration && z.htile_data_base_addr != 0) {
+		TileSizeAlign depth_size {};
+		TileSizeAlign stencil_size {};
+		TileSizeAlign htile_size {};
+		if (TileGetDepthSize(s.width, s.height, 0, z.z_info.format, z.stencil_info.format, true,
+		                     stencil_size, htile_size, depth_size, z.z_info.num_samples)) {
+			out.meta.kind    = MetaKind::Htile;
+			out.meta.address = z.htile_data_base_addr;
+			out.meta.size    = uint64_t {htile_size.size} * s.layers;
+			out.meta.stencil_compressed =
+			    out.has_stencil && !z.stencil_info.htile_stencil_disabled;
+		}
+	}
+	return true;
+}
+
+void SetExtent(PassInfo& pass, uint32_t width, uint32_t height, uint32_t layers) {
+	pass.width  = std::min(pass.width, width);
+	pass.height = std::min(pass.height, height);
+	pass.layers = std::min(pass.layers, layers);
+}
+
+} // namespace
+
+uint64_t TargetFormats::Hash() const {
+	uint64_t   h   = 0xcbf29ce484222325ull;
+	const auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+	for (uint32_t i = 0; i < MaxColorTargets; i++) {
+		mix(color[i] | (uint64_t {export_mapping[i].packed} << 32u));
+	}
+	mix(depth);
+	mix(stencil);
+	mix(samples | (uint32_t {layered} << 8u));
+	return h;
+}
+
+void BuildPass(const HW::Context& hw, PassInfo& pass) {
+	pass               = {};
+	const char* why    = nullptr;
+	pass.width         = UINT32_MAX;
+	pass.height        = UINT32_MAX;
+	pass.layers        = UINT32_MAX;
+	const auto mode    = hw.GetColorControl().mode;
+	// A slot is attached when the registers write it and the shader exports to it: neither the
+	// load nor the store of any other slot is needed.
+	const uint32_t written = hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask;
+	uint32_t       samples = 0;
+	if (mode != 0) {
+		for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+			const uint32_t mask = (written >> (slot * 4u)) & 0xfu;
+			if (mask == 0) {
+				continue;
+			}
+			auto& color = pass.color[slot];
+			// The mask is the register's; the export mask only decides whether it is attached.
+			if (!BuildColor(hw.GetRenderTarget(slot), (hw.GetRenderTargetMask() >> (slot * 4u)) & 0xfu,
+			                color, why)) {
+				continue;
+			}
+			if (samples != 0 && samples != color.surface.samples) {
+				why   = "target: mixed colour sample counts";
+				color = {};
+				continue;
+			}
+			samples = color.surface.samples;
+			pass.color_mask |= 1u << slot;
+			pass.formats.color[slot]          = color.pixel_format;
+			pass.formats.export_mapping[slot] = color.export_mapping;
+			SetExtent(pass, std::max(color.surface.width >> color.mip, 1u),
+			          std::max(color.surface.height >> color.mip, 1u), color.layer_count);
+		}
+	}
+	if (DepthActive(hw) && BuildDepth(hw, false, pass.depth, why)) {
+		auto& d = pass.depth;
+		if (samples != 0 && samples != d.surface.samples) {
+			why = "target: depth and colour sample counts differ";
+			d   = {};
+		} else {
+			const auto& z  = hw.GetDepthRenderTarget();
+			const auto& rc = hw.GetRenderControl();
+			const auto& dc = hw.GetDepthControl();
+			const auto& sc = hw.GetStencilControl();
+			const auto& sm = hw.GetStencilMask();
+			samples        = d.surface.samples;
+			d.depth_clear  = rc.depth_clear_enable;
+			d.depth_write  = d.depth_clear ||
+			                (dc.z_enable && dc.z_write_enable && !z.depth_view.depth_write_disable);
+			d.depth_clear_value   = hw.GetDepthClearValue();
+			d.stencil_clear_value = hw.GetStencilClearValue();
+			d.stencil_clear =
+			    d.has_stencil && rc.stencil_clear_enable && !z.depth_view.stencil_write_disable;
+			d.stencil_write =
+			    d.stencil_clear ||
+			    (d.has_stencil && dc.stencil_enable && !rc.stencil_clear_enable &&
+			     !z.depth_view.stencil_write_disable &&
+			     (StencilFaceWrites(dc.stencilfunc, sm.stencil_mask, sm.stencil_writemask,
+			                        sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail) ||
+			      (dc.backface_enable &&
+			       StencilFaceWrites(dc.stencilfunc_bf, sm.stencil_mask_bf, sm.stencil_writemask_bf,
+			                         sc.stencil_fail_bf, sc.stencil_zpass_bf,
+			                         sc.stencil_zfail_bf))));
+			pass.formats.depth = d.pixel_format;
+			if (d.has_stencil) {
+				pass.formats.stencil = PixelStencil8;
+			}
+			SetExtent(pass, d.surface.width, d.surface.height, d.layer_count);
+		}
+	}
+	if (pass.color_mask == 0 && !pass.depth.bound) {
+		// Nothing attached (a pixel shader with storage writes only): the area is the scissors'.
+		const auto& v = hw.GetScreenViewport();
+		pass.width    = static_cast<uint32_t>(std::clamp(
+            std::min({v.screen_scissor_right, v.generic_scissor_right, v.window_scissor_right}), 1,
+            16384));
+		pass.height   = static_cast<uint32_t>(std::clamp(
+            std::min({v.screen_scissor_bottom, v.generic_scissor_bottom, v.window_scissor_bottom}), 1,
+            16384));
+		pass.layers   = 1;
+		samples       = 1;
+	}
+	pass.formats.samples = static_cast<uint8_t>(std::max(samples, 1u));
+	pass.formats.layered = pass.layers > 1 ? 1 : 0;
+	if (why != nullptr) {
+		g_counters.unsupported++;
+		Unsupported(why);
+		// The rest of the pass still draws; only a pass with no target left is dropped.
+		if (pass.color_mask == 0 && !pass.depth.bound) {
+			pass.unsupported = why;
+		}
+	}
+}
+
+// --- metadata ------------------------------------------------------------------------------------
+
+namespace {
+
+struct MetaRange {
+	uint64_t size   = 0;
+	MetaKind kind   = MetaKind::None;
+	uint32_t slices = 1;
+	uint64_t armed  = 0; // one bit per slice (up to 64) with a pending fast clear
+	bool     word_known = false;
+	uint32_t word       = 0;
+};
+struct Fill {
+	uint64_t address = 0, size = 0;
+	bool     word_known = false;
+	uint32_t word       = 0;
+};
+
+// By metadata base address. A few dozen entries a title.
+std::map<uint64_t, MetaRange> g_meta;
+// Fills of memory that is no known metadata yet: the first clear of a target comes before its
+// first bind.
+std::array<Fill, 64> g_fills;
+uint32_t             g_fill_next = 0;
+uint32_t             g_armed     = 0; // ranges with a pending clear
+
+uint64_t SliceBits(uint32_t slices) {
+	return slices >= 64 ? ~uint64_t {0} : (uint64_t {1} << slices) - 1u;
+}
+
+bool UniformBytes(uint32_t word) {
+	return word == (word & 0xffu) * 0x01010101u;
+}
+
+// Whether a write of `word` over the metadata means "every tile cleared".
+bool WordClears(MetaKind kind, bool known, uint32_t word) {
+	switch (kind) {
+		// Without the word: a write of the whole HTILE is a clear (what Kyty assumes too).
+		case MetaKind::Htile: return !known || (word & 0xfu) == 0;
+		case MetaKind::Cmask: return known && word == 0;
+		case MetaKind::Dcc:
+			if (!known || !UniformBytes(word)) {
+				return false;
+			}
+			switch (word & 0xffu) {
+				case 0x00:
+				case 0x10:
+				case 0x20:
+				case 0x40:
+				case 0x80:
+				case 0xc0: return true;
+				default: return false;
+			}
+		default: return false;
+	}
+}
+
+// Applies a write to one range; true when it changed the range's state.
+void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
+	const uint32_t slices = std::clamp(range.slices, 1u, 64u);
+	const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
+	uint64_t       bits   = 0;
+	for (uint32_t i = 0; i < slices; i++) {
+		const uint64_t begin = base + i * slice;
+		const uint64_t end   = begin + slice;
+		const uint64_t lo    = std::max(begin, fill.address);
+		const uint64_t hi    = std::min(end, fill.address + fill.size);
+		// The computed metadata size is padded to blocks; the game clears what it uses of it.
+		if (hi > lo && (hi - lo) * 2u >= slice) {
+			bits |= uint64_t {1} << i;
+		}
+	}
+	if (bits == 0) {
+		return;
+	}
+	const bool was = range.armed != 0;
+	if (WordClears(range.kind, fill.word_known, fill.word)) {
+		range.armed |= bits;
+		range.word_known = fill.word_known;
+		range.word       = fill.word;
+	} else {
+		range.armed &= ~bits;
+	}
+	g_armed += (range.armed != 0 ? 1u : 0u) - (was ? 1u : 0u);
+}
+
+float HalfToFloat(uint32_t bits) {
+	const uint32_t exponent = (bits >> 10u) & 0x1fu;
+	const uint32_t mantissa = bits & 0x3ffu;
+	float          value    = 0.0f;
+	if (exponent == 0x1fu) {
+		value = mantissa != 0 ? 0.0f : 65504.0f;
+	} else {
+		value = std::ldexp(static_cast<float>(exponent != 0 ? mantissa | 0x400u : mantissa),
+		                   static_cast<int>(std::max(exponent, 1u)) - 25);
+	}
+	return (bits & 0x8000u) != 0 ? -value : value;
+}
+
+float SmallFloat(uint32_t bits, uint32_t mantissa_bits) {
+	const uint32_t mantissa = bits & ((1u << mantissa_bits) - 1u);
+	const uint32_t exponent = bits >> mantissa_bits;
+	if (exponent == 0x1fu) {
+		return 65024.0f;
+	}
+	const auto m = static_cast<float>(mantissa) / static_cast<float>(1u << mantissa_bits);
+	return exponent == 0 ? std::ldexp(m, -14)
+	                     : std::ldexp(1.0f + m, static_cast<int>(exponent) - 15);
+}
+
+double Unorm(uint64_t value, uint32_t bits) {
+	const uint64_t max = (uint64_t {1} << bits) - 1u;
+	return static_cast<double>(value & max) / static_cast<double>(max);
+}
+
+double Snorm(uint64_t value, uint32_t bits) {
+	const auto shifted = static_cast<int64_t>(value << (64u - bits)) >> (64u - bits);
+	return std::max(static_cast<double>(shifted) /
+	                    static_cast<double>((int64_t {1} << (bits - 1u)) - 1),
+	                -1.0);
+}
+
+double SrgbToLinearValue(double v) {
+	return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+double SignedInt(uint64_t value, uint32_t bits) {
+	return static_cast<double>(static_cast<int64_t>(value << (64u - bits)) >> (64u - bits));
+}
+
+} // namespace
+
+// CB_COLORn_CLEAR_WORD0/1 hold the texel's own bits.
+bool DecodeClearWords(Prospero::BufferFormat format, uint32_t word0, uint32_t word1,
+                      double out[4]) {
+	using F             = Prospero::BufferFormat;
+	const uint64_t bits = word0 | (uint64_t {word1} << 32u);
+	const auto     part = [&](uint32_t i, uint32_t width) { return bits >> (i * width); };
+	out[0] = out[1] = out[2] = 0.0;
+	out[3]                   = 1.0;
+	const auto fill = [&](uint32_t count, uint32_t width, auto&& convert) {
+		for (uint32_t i = 0; i < count; i++) {
+			out[i] = convert(part(i, width), width);
+		}
+		return true;
+	};
+	const auto uint_value = [](uint64_t v, uint32_t width) {
+		return static_cast<double>(width == 64 ? v : v & ((uint64_t {1} << width) - 1u));
+	};
+	const auto half = [](uint64_t v, uint32_t) {
+		return static_cast<double>(HalfToFloat(static_cast<uint32_t>(v & 0xffffu)));
+	};
+	const auto full = [](uint64_t v, uint32_t) {
+		return static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(v)));
+	};
+	switch (format) {
+		case F::k8UNorm: return fill(1, 8, Unorm);
+		case F::k8SNorm: return fill(1, 8, Snorm);
+		case F::k8UInt: return fill(1, 8, uint_value);
+		case F::k8SInt: return fill(1, 8, SignedInt);
+		case F::k8Srgb: return fill(1, 8, Unorm);
+		case F::k16UNorm: return fill(1, 16, Unorm);
+		case F::k16SNorm: return fill(1, 16, Snorm);
+		case F::k16UInt: return fill(1, 16, uint_value);
+		case F::k16SInt: return fill(1, 16, SignedInt);
+		case F::k16Float: return fill(1, 16, half);
+		case F::k8_8UNorm:
+		case F::k8_8Srgb: return fill(2, 8, Unorm);
+		case F::k8_8SNorm: return fill(2, 8, Snorm);
+		case F::k8_8UInt: return fill(2, 8, uint_value);
+		case F::k8_8SInt: return fill(2, 8, SignedInt);
+		case F::k32UInt: return fill(1, 32, uint_value);
+		case F::k32SInt: return fill(1, 32, SignedInt);
+		case F::k32Float: return fill(1, 32, full);
+		case F::k16_16UNorm: return fill(2, 16, Unorm);
+		case F::k16_16SNorm: return fill(2, 16, Snorm);
+		case F::k16_16UInt: return fill(2, 16, uint_value);
+		case F::k16_16SInt: return fill(2, 16, SignedInt);
+		case F::k16_16Float: return fill(2, 16, half);
+		case F::k8_8_8_8UNorm: return fill(4, 8, Unorm);
+		case F::k8_8_8_8SNorm: return fill(4, 8, Snorm);
+		case F::k8_8_8_8UInt: return fill(4, 8, uint_value);
+		case F::k8_8_8_8SInt: return fill(4, 8, SignedInt);
+		case F::k8_8_8_8Srgb:
+			fill(4, 8, Unorm);
+			for (uint32_t i = 0; i < 3; i++) {
+				out[i] = SrgbToLinearValue(out[i]);
+			}
+			return true;
+		case F::k16_16_16_16UNorm: return fill(4, 16, Unorm);
+		case F::k16_16_16_16SNorm: return fill(4, 16, Snorm);
+		case F::k16_16_16_16UInt: return fill(4, 16, uint_value);
+		case F::k16_16_16_16SInt: return fill(4, 16, SignedInt);
+		case F::k16_16_16_16Float: return fill(4, 16, half);
+		case F::k32_32UInt: return fill(2, 32, uint_value);
+		case F::k32_32SInt: return fill(2, 32, SignedInt);
+		case F::k32_32Float: return fill(2, 32, full);
+		case F::k11_11_10Float:
+			out[0] = SmallFloat(word0 & 0x7ffu, 6);
+			out[1] = SmallFloat((word0 >> 11u) & 0x7ffu, 6);
+			out[2] = SmallFloat(word0 >> 22u, 5);
+			return true;
+		case F::k10_10_10_2UNorm:
+			for (uint32_t i = 0; i < 3; i++) {
+				out[i] = Unorm(word0 >> (10u * i), 10);
+			}
+			out[3] = Unorm(word0 >> 30u, 2);
+			return true;
+		case F::k32_32_32_32Float:
+		case F::k32_32_32_32UInt:
+		case F::k32_32_32_32SInt:
+			// The two words cannot hold four channels; a black clear is the common one.
+			if (bits == 0) {
+				out[3] = 0.0;
+				return true;
+			}
+			return false;
+		default:
+			if (bits == 0) {
+				out[3] = 0.0;
+				return true;
+			}
+			return false;
+	}
+}
+
+bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8_t code,
+                   double out[4]) {
+	if (code == 0x20 || code == 0x10) {
+		return DecodeClearWords(format, meta.clear_word0, meta.clear_word1, out);
+	}
+	const double rgb   = (code & 0x80u) != 0 ? 1.0 : 0.0;
+	const double alpha = (code & 0x40u) != 0 ? 1.0 : 0.0;
+	out[0] = out[1] = out[2] = rgb;
+	out[3]                   = alpha;
+	if (!meta.dcc_alpha_msb) {
+		std::swap(out[0], out[3]);
+	}
+	return true;
+}
+
+void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word) {
+	if (size == 0 || address == 0) {
+		return;
+	}
+	const Fill fill {address, size, word_known, word};
+	bool       known = false;
+	// Ranges start at their key; a fill can start up to a few MiB below one (one fill over several
+	// targets' metadata), and inside one (a slice).
+	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+		if (it->first + it->second.size > address) {
+			known = true;
+			ApplyFill(it->first, it->second, fill);
+		}
+	}
+	if (known) {
+		g_counters.meta_writes++;
+		return;
+	}
+	// Metadata is small: anything larger is no metadata fill.
+	if (word_known && size <= (uint64_t {8} << 20u)) {
+		g_fills[g_fill_next++ % g_fills.size()] = fill;
+	}
+}
+
+bool IsMetadataRange(uint64_t address, uint64_t size) {
+	for (const auto& [base, range]: g_meta) {
+		if (base >= address + size) {
+			return false;
+		}
+		if (base + range.size > address) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
+	if (meta.kind == MetaKind::None || meta.address == 0 || meta.size == 0) {
+		return;
+	}
+	const auto [it, inserted] = g_meta.try_emplace(meta.address);
+	auto& range               = it->second;
+	if (!inserted && range.kind == meta.kind && range.size >= meta.size) {
+		return;
+	}
+	if (range.armed != 0 && range.kind != meta.kind) {
+		range.armed = 0;
+		g_armed--;
+	}
+	range.kind   = meta.kind;
+	range.size   = meta.size;
+	range.slices = std::max(slices, 1u);
+	// The oldest fill first.
+	for (uint32_t i = 0; i < g_fills.size(); i++) {
+		auto& fill = g_fills[(g_fill_next + i) % g_fills.size()];
+		if (fill.size != 0 && fill.address < meta.address + meta.size &&
+		    fill.address + fill.size > meta.address) {
+			ApplyFill(meta.address, range, fill);
+		}
+	}
+}
+
+bool MetaClearPending(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_count) {
+	if (g_armed == 0 || meta.kind == MetaKind::None) {
+		return false;
+	}
+	const auto it = g_meta.find(meta.address);
+	if (it == g_meta.end() || it->second.kind != meta.kind || base_layer >= 64) {
+		return false;
+	}
+	return (it->second.armed & (SliceBits(layer_count) << base_layer)) != 0;
+}
+
+bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_count,
+                   bool& word_known, uint32_t& word) {
+	if (!MetaClearPending(meta, base_layer, layer_count)) {
+		return false;
+	}
+	auto& range = g_meta.find(meta.address)->second;
+	word_known  = range.word_known;
+	word        = range.word;
+	range.armed &= ~(SliceBits(layer_count) << base_layer);
+	if (range.armed == 0) {
+		g_armed--;
+	}
+	g_counters.meta_clears++;
+	return true;
+}
+
+bool TakeColorClear(const ColorAttachment& color, double out[4]) {
+	bool     known = false;
+	uint32_t word  = 0;
+	if (!TakeMetaClear(color.meta, color.base_layer, color.layer_count, known, word)) {
+		return false;
+	}
+	const bool decoded =
+	    color.meta.kind == MetaKind::Dcc
+	        ? DecodeDccCode(color.meta, color.surface.format, static_cast<uint8_t>(word), out)
+	        : DecodeClearWords(color.surface.format, color.meta.clear_word0, color.meta.clear_word1,
+	                           out);
+	if (!decoded) {
+		Unsupported("target: fast clear colour of this format");
+	}
+	return decoded;
+}
+
+// --- colour/depth block operations ---------------------------------------------------------------
+
+namespace {
+
+void Eliminate(const HW::Context& hw) {
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if (slot != 0 && ((hw.GetRenderTargetMask() >> (slot * 4u)) & 0xfu) == 0) {
+			continue;
+		}
+		ColorAttachment color;
+		const char*     why = nullptr;
+		if (!BuildColor(hw.GetRenderTarget(slot), 0xf, color, why) ||
+		    color.meta.kind == MetaKind::None) {
+			continue;
+		}
+		RegisterMeta(color.meta, color.surface.layers);
+		if (!MetaClearPending(color.meta, color.base_layer, color.layer_count)) {
+			continue;
+		}
+		// The open pass takes the clear when the target's next draw begins one; this makes the
+		// clear visible to anything that samples the target before that.
+		PassInfo pass;
+		pass.color[slot]         = color;
+		pass.color_mask          = 1u << slot;
+		pass.width               = std::max(color.surface.width >> color.mip, 1u);
+		pass.height              = std::max(color.surface.height >> color.mip, 1u);
+		pass.layers              = color.layer_count;
+		pass.formats.color[slot] = color.pixel_format;
+		pass.formats.samples     = static_cast<uint8_t>(color.surface.samples);
+		pass.formats.layered     = pass.layers > 1 ? 1 : 0;
+		(void)BeginOrContinue(pass);
+		EndPass(EndReason::Clear);
+		g_counters.eliminates++;
+	}
+}
+
+void CopyLayers(id<MTLTexture> src, uint32_t src_slice, uint32_t src_level, id<MTLTexture> dst,
+                uint32_t dst_slice, uint32_t dst_level, uint32_t layers) {
+	id<MTLBlitCommandEncoder> blit = BlitEncoder();
+	const NSUInteger          w    = std::min(std::max<NSUInteger>(src.width >> src_level, 1),
+	                                          std::max<NSUInteger>(dst.width >> dst_level, 1));
+	const NSUInteger          h    = std::min(std::max<NSUInteger>(src.height >> src_level, 1),
+	                                          std::max<NSUInteger>(dst.height >> dst_level, 1));
+	for (uint32_t i = 0; i < layers; i++) {
+		[blit copyFromTexture:src
+		          sourceSlice:src_slice + i
+		          sourceLevel:src_level
+		         sourceOrigin:MTLOriginMake(0, 0, 0)
+		           sourceSize:MTLSizeMake(w, h, 1)
+		            toTexture:dst
+		     destinationSlice:dst_slice + i
+		     destinationLevel:dst_level
+		    destinationOrigin:MTLOriginMake(0, 0, 0)];
+	}
+}
+
+void Resolve(const HW::Context& hw) {
+	ColorAttachment src;
+	ColorAttachment dst;
+	const char*     why = nullptr;
+	if (!BuildColor(hw.GetRenderTarget(0), 0xf, src, why) ||
+	    !BuildColor(hw.GetRenderTarget(1), 0xf, dst, why)) {
+		Unsupported("target: resolve");
+		return;
+	}
+	if (src.surface.address == dst.surface.address && src.mip == dst.mip &&
+	    src.base_layer == dst.base_layer) {
+		return;
+	}
+	EndPass(EndReason::Resolve);
+	id<MTLTexture> source      = AcquireTarget(src.surface);
+	id<MTLTexture> destination = AcquireTarget(dst.surface);
+	if (source == nil || destination == nil) {
+		return;
+	}
+	g_counters.resolves++;
+	if (source.sampleCount <= 1) {
+		if (source.pixelFormat != destination.pixelFormat &&
+		    !ViewCompatible(static_cast<uint32_t>(source.pixelFormat),
+		                    static_cast<uint32_t>(destination.pixelFormat))) {
+			Unsupported("target: copy between formats");
+			return;
+		}
+		CopyLayers(source, src.base_layer, src.mip, destination, dst.base_layer, dst.mip, 1);
+	} else {
+		if (source.pixelFormat != destination.pixelFormat) {
+			Unsupported("target: resolve between formats");
+			return;
+		}
+		MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		auto*                    c  = rp.colorAttachments[0];
+		c.texture                   = source;
+		c.slice                     = src.base_layer;
+		c.resolveTexture            = destination;
+		c.resolveSlice              = dst.base_layer;
+		c.resolveLevel              = dst.mip;
+		c.loadAction                = MTLLoadActionLoad;
+		c.storeAction               = MTLStoreActionStoreAndMultisampleResolve;
+		(void)BeginRenderPass(rp);
+		EndRenderPass();
+	}
+	MarkTargetWritten(dst.surface.address);
+}
+
+bool DepthCopy(const HW::Context& hw) {
+	const auto& z        = hw.GetDepthRenderTarget();
+	const auto& override = hw.GetDepthRenderOverride();
+	if (hw.GetColorControl().mode != 0) {
+		return false;
+	}
+	const bool depth = override.force_z_dirty && override.force_z_valid &&
+	                   z.z_info.format != Prospero::DepthFormat::kInvalid &&
+	                   z.z_read_base_addr != 0 && z.z_write_base_addr != 0 &&
+	                   z.z_read_base_addr != z.z_write_base_addr;
+	const bool stencil = override.force_stencil_dirty && override.force_stencil_valid &&
+	                     z.stencil_info.format != Prospero::StencilFormat::kInvalid &&
+	                     z.stencil_read_base_addr != 0 && z.stencil_write_base_addr != 0 &&
+	                     z.stencil_read_base_addr != z.stencil_write_base_addr;
+	if (!depth && !stencil) {
+		return false;
+	}
+	DepthAttachment src;
+	DepthAttachment dst;
+	const char*     why = nullptr;
+	if (!BuildDepth(hw, false, src, why) || !BuildDepth(hw, true, dst, why)) {
+		Unsupported("target: depth copy");
+		return true;
+	}
+	EndPass(EndReason::Blit);
+	g_counters.depth_copies++;
+	const auto copy = [&](const SurfaceDesc& from, const SurfaceDesc& to) {
+		id<MTLTexture> a = AcquireTarget(from);
+		id<MTLTexture> b = AcquireTarget(to);
+		if (a != nil && b != nil && a != b && a.pixelFormat == b.pixelFormat) {
+			CopyLayers(a, src.base_layer, 0, b, dst.base_layer, 0, src.layer_count);
+			MarkTargetWritten(to.address);
+		}
+	};
+	if (depth) {
+		copy(src.surface, dst.surface);
+	}
+	if (stencil && src.has_stencil && dst.has_stencil) {
+		copy(src.stencil, dst.stencil);
+	}
+	return true;
+}
+
+} // namespace
+
+bool ConsumeTargetOp(const HW::Context& hw) {
+	// CB_COLOR_CONTROL.MODE
+	switch (hw.GetColorControl().mode) {
+		case 0: return DepthCopy(hw);
+		case 2: // eliminate fast clear
+		case 5: // FMASK decompress
+		case 6: // DCC decompress
+			Eliminate(hw);
+			return true;
+		case 3:
+			if (hw.GetRenderTarget(0).base.addr == 0 || hw.GetRenderTarget(1).base.addr == 0) {
+				return false;
+			}
+			Resolve(hw);
+			return true;
+		default: return false;
+	}
+}
+
+id<MTLTexture> FindFlipSource(uint64_t address, uint32_t width, uint32_t height) {
+	id<MTLTexture> texture = FindSurface(address);
+	if (texture == nil || texture.width < width || texture.height < height) {
+		g_counters.flip_misses++;
+		// A smaller texture still shows something (dynamic resolution).
+	}
+	return texture;
+}
+
+TargetCounters& MutableTargetCounters() {
+	return g_counters;
+}
+
+TargetCounters GetTargetCounters() {
+	return g_counters;
+}
+
+void ResetTargetStateForTests() {
+	g_meta.clear();
+	g_fills     = {};
+	g_fill_next = 0;
+	g_armed     = 0;
+	g_counters  = {};
+}
+
+} // namespace Libs::Graphics::Psm

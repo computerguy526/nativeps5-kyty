@@ -1,0 +1,409 @@
+// psm: Metal render passes: load/store actions, clears, pass merging.
+
+#include "graphics/psm/psm_pass.h"
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_target_internal.h"
+
+#include <algorithm>
+#include <cstdio>
+
+static_assert(static_cast<unsigned>(MTLPixelFormatDepth16Unorm) ==
+              Libs::Graphics::Psm::PixelDepth16Unorm);
+static_assert(static_cast<unsigned>(MTLPixelFormatDepth32Float) ==
+              Libs::Graphics::Psm::PixelDepth32Float);
+static_assert(static_cast<unsigned>(MTLPixelFormatStencil8) == Libs::Graphics::Psm::PixelStencil8);
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+struct Attached {
+	id<MTLTexture> texture = nil;
+	uint64_t       address = 0;
+	uint32_t       mip     = 0;
+	uint32_t       layer   = 0;
+	uint32_t       layers  = 0;
+	bool           written = false; // by a draw or the pass's clear
+	bool           sampled = false; // a draw of this pass samples it
+};
+
+struct OpenPass {
+	bool       open = false;
+	Attached   color[MaxColorTargets];
+	Attached   depth;
+	Attached   stencil;
+	ActivePass active;
+};
+
+OpenPass     g_pass;
+PassCounters g_counters;
+EndReason    g_pending_reason = EndReason::Other;
+uint64_t     g_serial         = 0;
+
+// NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
+bool MergeSubset() {
+	static const bool on = EnvBool("NPS5_PSM_MERGE", true);
+	return on;
+}
+
+uint64_t AttachmentBytes(const PassInfo& pass, uint32_t bytes_per_element) {
+	return uint64_t {pass.width} * pass.height * pass.layers * bytes_per_element *
+	       pass.formats.samples;
+}
+
+bool SameTarget(const Attached& open, const SurfaceDesc& surface, uint32_t mip, uint32_t layer,
+                uint32_t layers, uint32_t pixel_format) {
+	id<MTLTexture> t = open.texture;
+	return t != nil && open.address == surface.address && open.mip == mip && open.layer == layer &&
+	       open.layers == layers && static_cast<uint32_t>(t.pixelFormat) == pixel_format &&
+	       t.width >= surface.width && t.height >= surface.height &&
+	       t.sampleCount == surface.samples;
+}
+
+// Whether the open pass can take a draw with these targets; `why` otherwise.
+bool CanContinue(const PassInfo& pass, EndReason& why) {
+	const auto& open = g_pass;
+	why              = EndReason::Targets;
+	if (open.active.width != pass.width || open.active.height != pass.height ||
+	    open.active.layers != pass.layers || open.active.formats.samples != pass.formats.samples) {
+		return false;
+	}
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& c = pass.color[slot];
+		if (!c.bound) {
+			if (open.color[slot].texture != nil && !MergeSubset()) {
+				return false;
+			}
+			continue;
+		}
+		if (!SameTarget(open.color[slot], c.surface, c.mip, c.base_layer, c.layer_count,
+		                c.pixel_format)) {
+			return false;
+		}
+		if (MetaClearPending(c.meta, c.base_layer, c.layer_count)) {
+			why = EndReason::Clear;
+			return false;
+		}
+	}
+	const auto& d = pass.depth;
+	if (!d.bound) {
+		return open.depth.texture == nil || MergeSubset();
+	}
+	if (!SameTarget(open.depth, d.surface, 0, d.base_layer, d.layer_count, d.pixel_format)) {
+		return false;
+	}
+	if (d.has_stencil && !SameTarget(open.stencil, d.stencil, 0, d.base_layer, d.layer_count,
+	                                 PixelStencil8)) {
+		return false;
+	}
+	if (d.depth_clear || d.stencil_clear ||
+	    MetaClearPending(d.meta, d.base_layer, d.layer_count)) {
+		why = EndReason::Clear;
+		return false;
+	}
+	if ((d.depth_write && open.depth.sampled) || (d.stencil_write && open.stencil.sampled)) {
+		why = EndReason::Feedback;
+		return false;
+	}
+	return true;
+}
+
+void MarkWritten(Attached& a) {
+	if (a.texture != nil && !a.written) {
+		a.written = true;
+		MarkTargetWritten(a.address);
+	}
+}
+
+void CountLoad(MTLLoadAction action, uint64_t bytes) {
+	switch (action) {
+		case MTLLoadActionLoad:
+			g_counters.loads++;
+			g_counters.load_bytes += bytes;
+			break;
+		case MTLLoadActionClear: g_counters.clears++; break;
+		default: g_counters.dont_care++; break;
+	}
+	g_counters.store_bytes += bytes;
+}
+
+void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture, uint32_t mip,
+                   uint32_t layer, bool volume, MTLLoadAction load) {
+	a.texture = texture;
+	a.level   = mip;
+	if (volume) {
+		a.depthPlane = layer;
+	} else {
+		a.slice = layer;
+	}
+	a.loadAction  = load;
+	a.storeAction = MTLStoreActionStore;
+}
+
+bool Begin(const PassInfo& pass) {
+	auto& open = g_pass;
+	open       = {};
+
+	// Textures first: creating or replacing one may need another encoder.
+	id<MTLTexture> textures[MaxColorTargets] = {};
+	bool           fresh[MaxColorTargets]    = {};
+	id<MTLTexture> depth                     = nil;
+	id<MTLTexture> stencil                   = nil;
+	bool           fresh_depth               = false;
+	bool           fresh_stencil             = false;
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& c = pass.color[slot];
+		if (c.bound) {
+			textures[slot] = AcquireTarget(c.surface, &fresh[slot]);
+			if (textures[slot] == nil) {
+				Unsupported("pass: no colour texture");
+				return false;
+			}
+			RegisterMeta(c.meta, c.surface.volume ? c.surface.depth : c.surface.layers);
+		}
+	}
+	const auto& d = pass.depth;
+	if (d.bound) {
+		depth = AcquireTarget(d.surface, &fresh_depth);
+		if (d.has_stencil) {
+			stencil = AcquireTarget(d.stencil, &fresh_stencil);
+		}
+		if (depth == nil || (d.has_stencil && stencil == nil)) {
+			Unsupported("pass: no depth texture");
+			return false;
+		}
+		RegisterMeta(d.meta, d.surface.layers);
+	}
+
+	MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.renderTargetWidth        = pass.width;
+	rp.renderTargetHeight       = pass.height;
+	if (pass.layers > 1) {
+		rp.renderTargetArrayLength = pass.layers;
+	}
+	if (pass.color_mask == 0 && !d.bound) {
+		rp.defaultRasterSampleCount = pass.formats.samples;
+	}
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& c = pass.color[slot];
+		if (!c.bound) {
+			continue;
+		}
+		auto*         a        = rp.colorAttachments[slot];
+		double        clear[4] = {};
+		const bool    cleared  = TakeColorClear(c, clear);
+		MTLLoadAction load     = cleared || fresh[slot] ? MTLLoadActionClear : MTLLoadActionLoad;
+		SetAttachment(a, textures[slot], c.mip, c.base_layer, c.surface.volume, load);
+		if (load == MTLLoadActionClear) {
+			a.clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
+		}
+		CountLoad(load, AttachmentBytes(pass, c.bytes_per_element));
+		auto& o   = open.color[slot];
+		o.texture = textures[slot];
+		o.address = c.surface.address;
+		o.mip     = c.mip;
+		o.layer   = c.base_layer;
+		o.layers  = c.layer_count;
+		if (load == MTLLoadActionClear) {
+			MarkWritten(o);
+		}
+	}
+	if (d.bound) {
+		bool       known      = false;
+		uint32_t   word       = 0;
+		const bool meta_clear = TakeMetaClear(d.meta, d.base_layer, d.layer_count, known, word);
+		const bool clear      = d.depth_clear || meta_clear || fresh_depth;
+		const auto load       = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+		SetAttachment(rp.depthAttachment, depth, 0, d.base_layer, false, load);
+		rp.depthAttachment.clearDepth = std::clamp(static_cast<double>(d.depth_clear_value), 0.0, 1.0);
+		CountLoad(load, AttachmentBytes(pass, d.bytes_per_element));
+		open.depth.texture = depth;
+		open.depth.address = d.surface.address;
+		open.depth.layer   = d.base_layer;
+		open.depth.layers  = d.layer_count;
+		if (clear) {
+			MarkWritten(open.depth);
+		}
+		if (d.has_stencil) {
+			const bool stencil_clear =
+			    d.stencil_clear || (meta_clear && d.meta.stencil_compressed) || fresh_stencil;
+			const auto stencil_load = stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+			SetAttachment(rp.stencilAttachment, stencil, 0, d.base_layer, false, stencil_load);
+			rp.stencilAttachment.clearStencil = d.stencil_clear_value;
+			CountLoad(stencil_load, AttachmentBytes(pass, 1));
+			open.stencil.texture = stencil;
+			open.stencil.address = d.stencil.address;
+			open.stencil.layer   = d.base_layer;
+			open.stencil.layers  = d.layer_count;
+			if (stencil_clear) {
+				MarkWritten(open.stencil);
+			}
+		}
+	}
+
+	id<MTLRenderCommandEncoder> encoder = BeginRenderPass(rp);
+	if (encoder == nil) {
+		return false;
+	}
+	open.open              = true;
+	auto& active           = open.active;
+	active.encoder         = encoder;
+	active.serial          = ++g_serial;
+	active.new_pass        = true;
+	active.formats         = pass.formats;
+	active.color_mask      = pass.color_mask;
+	active.width           = pass.width;
+	active.height          = pass.height;
+	active.layers          = pass.layers;
+	active.has_depth       = d.bound;
+	active.has_stencil     = d.bound && d.has_stencil;
+	g_counters.passes++;
+	return true;
+}
+
+void MarkDraw(const PassInfo& pass) {
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if (pass.color[slot].bound && pass.color[slot].write_mask != 0) {
+			MarkWritten(g_pass.color[slot]);
+		}
+	}
+	if (pass.depth.bound) {
+		if (pass.depth.depth_write) {
+			MarkWritten(g_pass.depth);
+		}
+		if (pass.depth.stencil_write) {
+			MarkWritten(g_pass.stencil);
+		}
+	}
+}
+
+const char* const kEndNames[] = {"targets", "clear",  "feedback", "compute", "blit",
+                                 "barrier", "commit", "flip",     "resolve", "other"};
+static_assert(sizeof(kEndNames) / sizeof(kEndNames[0]) == static_cast<size_t>(EndReason::Count));
+
+} // namespace
+
+const ActivePass& BeginOrContinue(const PassInfo& pass) {
+	if (g_pass.open) {
+		EndReason why = EndReason::Targets;
+		if (CanContinue(pass, why)) {
+			g_counters.continued++;
+			if (pass.color_mask != g_pass.active.color_mask ||
+			    pass.depth.bound != g_pass.active.has_depth) {
+				g_counters.merged_subset++;
+			}
+			g_pass.active.new_pass = false;
+			MarkDraw(pass);
+			return g_pass.active;
+		}
+		EndPass(why);
+	}
+	if (!Begin(pass)) {
+		g_pass = {};
+		return g_pass.active;
+	}
+	MarkDraw(pass);
+	return g_pass.active;
+}
+
+void EndPass(EndReason reason) {
+	if (!g_pass.open) {
+		g_pending_reason = EndReason::Other;
+		return;
+	}
+	// Closed before the call: the encoder owner may call back.
+	g_pass.open = false;
+	if (g_pending_reason != EndReason::Other) {
+		reason           = g_pending_reason;
+		g_pending_reason = EndReason::Other;
+	}
+	g_counters.ends[static_cast<int>(reason)]++;
+	EndRenderPass();
+	g_pass = {};
+}
+
+void NoteEndReason(EndReason reason) {
+	if (g_pass.open) {
+		g_pending_reason = reason;
+	}
+}
+
+bool PassOpen() {
+	return g_pass.open;
+}
+
+uint64_t PassSerial() {
+	return g_pass.open ? g_pass.active.serial : 0;
+}
+
+void NoteDrawEncoded(const PassInfo& pass) {
+	// BeginOrContinue marks the targets: its caller encodes a draw.
+	(void)pass;
+}
+
+void NoteSampled(id<MTLTexture> base) {
+	if (!g_pass.open || base == nil) {
+		return;
+	}
+	for (const auto& color: g_pass.color) {
+		if (color.texture == base) {
+			MutableTargetCounters().feedback_breaks++;
+			EndPass(EndReason::Feedback);
+			return;
+		}
+	}
+	for (auto* plane: {&g_pass.depth, &g_pass.stencil}) {
+		if (plane->texture == base) {
+			if (plane->written) {
+				MutableTargetCounters().feedback_breaks++;
+				EndPass(EndReason::Feedback);
+				return;
+			}
+			// Read-only in this pass so far: memory holds the current contents.
+			plane->sampled = true;
+		}
+	}
+}
+
+PassCounters GetPassCounters() {
+	return g_counters;
+}
+
+int FormatPassStats(char* out, int size, uint32_t frames) {
+	static PassCounters last;
+	const auto          now = g_counters;
+	const double        f   = std::max(frames, 1u);
+	const auto          per = [&](uint64_t a, uint64_t b) { return static_cast<double>(a - b) / f; };
+	if (size <= 0) {
+		return 0;
+	}
+	int        used   = 0;
+	const auto append = [&](const char* format, auto... args) {
+		if (used < size - 1) {
+			const int n = std::snprintf(out + used, static_cast<size_t>(size - used), format, args...);
+			used        = std::min(used + std::max(n, 0), size - 1);
+		}
+	};
+	out[0] = '\0';
+	append("passes %.1f (", per(now.passes, last.passes));
+	bool first = true;
+	for (int i = 0; i < static_cast<int>(EndReason::Count); i++) {
+		if (now.ends[i] != last.ends[i]) {
+			append("%s%s %.1f", first ? "" : " ", kEndNames[i], per(now.ends[i], last.ends[i]));
+			first = false;
+		}
+	}
+	const uint64_t passes = now.passes - last.passes;
+	const uint64_t draws  = passes + now.continued - last.continued;
+	append(") draws/pass %.1f subset %.1f load_mib=%.1f store_mib=%.1f (l/c/d %.0f/%.0f/%.0f)",
+	       passes != 0 ? static_cast<double>(draws) / static_cast<double>(passes) : 0.0,
+	       per(now.merged_subset, last.merged_subset), per(now.load_bytes, last.load_bytes) / 1048576.0,
+	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
+	       per(now.clears, last.clears), per(now.dont_care, last.dont_care));
+	last = now;
+	return used;
+}
+
+} // namespace Libs::Graphics::Psm
