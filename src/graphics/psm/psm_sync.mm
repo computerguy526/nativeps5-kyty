@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::Psm::Sync {
 
@@ -141,6 +142,12 @@ struct State {
 	// GDS.
 	id<MTLBuffer>         gds = nil;
 	std::atomic<uint64_t> gds_tick {0};
+
+	// Addresses the command processor polls (labels): learned from its small reads that had to wait
+	// for a fill on the GPU timeline. A small fill of one is a label write: on the CPU, at once, so
+	// that the CP's own wait for it does not drain the GPU.
+	std::mutex                   labels_mutex;
+	std::unordered_set<uint64_t> labels;
 
 	ReadPages   reads;
 	AtomicStats stats;
@@ -813,6 +820,15 @@ bool GpuBusy() {
 	return !cpu && (CommandBufferOpen() || Backlog() != 0);
 }
 
+bool IsPolledLabel(uint64_t address, uint64_t bytes) {
+	auto& s = S();
+	if (bytes > 8u) {
+		return false;
+	}
+	std::lock_guard lock(s.labels_mutex);
+	return s.labels.contains(address);
+}
+
 // Host bytes of a whole guest range, writable (the write watch opened); null when unmapped.
 uint8_t* HostWritable(uint64_t address, uint64_t size) {
 	if (!Memory::IsMapped(address, size)) {
@@ -851,8 +867,9 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	if (bytes >= 65536u && ConsumeSurfaceFill(dst, bytes, value)) {
 		return; // a surface's next pass clears instead
 	}
-	const bool gpu = bytes > CpuCopyLimit || GpuBusy() || Memory::IsGpuWritten(dst, bytes) ||
-	                 ReadPending(dst, bytes);
+	const bool gpu = Memory::IsGpuWritten(dst, bytes) ||
+	                 (!IsPolledLabel(dst, bytes) &&
+	                  (bytes > CpuCopyLimit || GpuBusy() || ReadPending(dst, bytes)));
 	if (!gpu) {
 		if (auto* host = HostWritable(dst, bytes); host != nullptr) {
 			std::fill_n(reinterpret_cast<uint32_t*>(host), dwords, value);
@@ -979,6 +996,13 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 		        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 		        static_cast<unsigned long long>(tick),
 		        static_cast<unsigned long long>(CurrentTick()));
+	}
+	if (size <= 8u) {
+		auto&           s = S();
+		std::lock_guard lock(s.labels_mutex);
+		if (s.labels.size() < 65536) {
+			s.labels.insert(address);
+		}
 	}
 	Wait(tick, WaitReason::CpuRead);
 	return true;
