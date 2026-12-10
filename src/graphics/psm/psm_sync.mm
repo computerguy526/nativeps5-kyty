@@ -102,6 +102,7 @@ struct State {
 	std::atomic<uint64_t>        completed {0};
 	std::atomic<uint64_t>        priority_tick {0};
 	std::atomic<bool (*)()>      recording {nullptr};
+	std::atomic<void (*)()>      drain {nullptr};
 	std::atomic<uint64_t>*       mirror_current   = nullptr; // (mutex)
 	std::atomic<uint64_t>*       mirror_completed = nullptr; // (mutex)
 	std::atomic<bool>            lost {false};
@@ -419,6 +420,10 @@ void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept {
 	S().recording.store(is_recording_thread, std::memory_order_relaxed);
 }
 
+void SetDrawDrain(void (*drain)()) noexcept {
+	S().drain.store(drain, std::memory_order_relaxed);
+}
+
 static bool Recording() noexcept {
 	const auto check = S().recording.load(std::memory_order_relaxed);
 	return !t_runner && (check == nullptr || check());
@@ -499,8 +504,16 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	return tick;
 }
 
+// Before this thread commits or waits: what it queued for the draw stage is recorded.
+static void DrainQueuedDraws() noexcept {
+	if (const auto drain = S().drain.load(std::memory_order_relaxed); drain != nullptr) {
+		drain();
+	}
+}
+
 uint64_t Flush(FlushCause cause, bool force) {
 	auto& s = S();
+	DrainQueuedDraws();
 	if (!force && !CommandBufferOpen() && !CurrentTickHasPriorityWork()) {
 		return CurrentTick() - 1;
 	}
@@ -529,6 +542,7 @@ void Wait(uint64_t tick, WaitReason reason) {
 	if (KnownGpuTick() >= tick) {
 		return;
 	}
+	DrainQueuedDraws();
 	const bool recording = Recording();
 	if (tick >= CurrentTick() && (recording || reason == WaitReason::Shutdown)) {
 		(void)Flush(reason == WaitReason::CpuRead ? FlushCause::CpuRead : FlushCause::Wait, true);
