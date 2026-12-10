@@ -149,6 +149,7 @@ struct State {
 	std::mutex                   labels_mutex;
 	std::unordered_set<uint64_t> labels;
 
+	uint64_t    activity = 0;
 	ReadPages   reads;
 	AtomicStats stats;
 	Stats       printed;
@@ -467,6 +468,10 @@ void Wait(uint64_t tick, WaitReason reason) {
 	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
 }
 
+uint64_t Activity() noexcept {
+	return S().activity;
+}
+
 void WaitProgress(uint32_t us) {
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
@@ -494,6 +499,7 @@ void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind /*kind*/) 
 		std::lock_guard lock(s.mutex);
 		const auto      tick = s.current.load(std::memory_order_relaxed);
 		s.priority.push_back({std::move(op), tick});
+		s.activity++;
 		s.priority_tick.store(tick, std::memory_order_relaxed);
 	}
 	// The tick is still recording: its completion wakes the runner.
@@ -721,6 +727,7 @@ void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
 void Barrier(BarrierKind kind) {
 	auto& s = S();
 	s.stats.barriers[static_cast<int>(kind)].fetch_add(1, std::memory_order_relaxed);
+	s.activity++;
 	// Work of one encoder only: between encoders the fence chain orders everything.
 	if (s.pass_open && s.pass_writes) {
 		// Apple GPUs have no fragment-to-fragment memory barrier inside a pass: split it.
@@ -1046,6 +1053,7 @@ void ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count) {
 void NoteGpuRead(uint64_t address, uint64_t size) {
 	auto&      s    = S();
 	const auto tick = static_cast<uint32_t>(CurrentTick());
+	s.activity++;
 	s.reads.ForPages(address, size, [&](uint32_t& t) { t = tick; });
 	if (s.concurrent && size != 0) {
 		s.dispatch_ranges.push_back({address, address + size, false});

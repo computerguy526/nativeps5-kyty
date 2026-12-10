@@ -126,10 +126,7 @@ int64_t LazyLead() {
 	static const int64_t lead = Psm::EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
 	return lead;
 }
-// Between the end of a slice that held its flush and the begin of the next one only the GPU
-// thread's idle loop flushes (it may poll); every other flush comes from inside a slice and must
-// be taken: a wait may follow it.
-bool g_hold_window = false;
+uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 } // namespace
 
 // ---- CommandScheduler -------------------------------------------------------------------------------
@@ -160,22 +157,34 @@ CommandScheduler::~CommandScheduler() {
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {
-	g_hold_window = false; // a slice begins
 	m_command.Bind(registers, user_config, shaders);
 }
 CommandBuffer& CommandScheduler::Current() { return m_command; }
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
-	// An open pass is worth more: it is cut only when the GPU would run dry.
-	const auto lead = static_cast<uint64_t>(Psm::PassOpen() ? 1 : LazyLead());
-	if (m_flush_held && g_hold_window && Psm::Sync::Backlog() >= lead) {
-		// The idle loop: the GPU has work; new submissions may still join the recording.
-		Psm::Sync::WaitProgress(100);
-		return;
+	if (LazyLead() > 0) {
+		const bool pass     = Psm::PassOpen();
+		const auto activity = Psm::Sync::Activity();
+		// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
+		const bool idle = m_flush_held && activity == g_held_activity;
+		if (pass && !idle) {
+			// A commit inside an open pass costs a store and a load of all its targets. Nothing
+			// blocks in a slice on what is recorded but not committed (GPU waits commit by
+			// themselves, flips were committed outside a pass), and a queue that waits for it
+			// reaches the idle loop.
+			m_flush_held    = true;
+			g_held_activity = activity;
+			Psm::Sync::NoteFlushHeld();
+			return;
+		}
+		// A pass is cut only when the GPU would run dry.
+		if (idle && Psm::Sync::Backlog() >= static_cast<uint64_t>(pass ? 1 : LazyLead())) {
+			Psm::Sync::WaitProgress(100); // new submissions may still join the recording
+			return;
+		}
 	}
-	m_flush_held  = false;
-	g_hold_window = false;
+	m_flush_held = false;
 	(void)Psm::Sync::Flush(Psm::Sync::FlushCause::SliceEnd);
 }
 void CommandScheduler::FlushAndWait() {
@@ -202,8 +211,8 @@ uint64_t CommandScheduler::Backlog() {
 	return LazyLead() > 0 && Psm::PassOpen() ? std::max<uint64_t>(backlog, 64) : backlog;
 }
 void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
-	m_flush_held  = true;
-	g_hold_window = true;
+	m_flush_held    = true;
+	g_held_activity = Psm::Sync::Activity();
 	Psm::Sync::NoteFlushHeld();
 }
 void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {

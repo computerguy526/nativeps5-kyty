@@ -90,6 +90,8 @@ uint64_t Flush(FlushCause cause, bool force = false);
 // Blocks until `tick` completed; flushes first when it is the open one. Counted by reason.
 void Wait(uint64_t tick, WaitReason reason);
 void WaitIdle(WaitReason reason = WaitReason::Idle); // Flush + wait + priority ops + pending ops
+// Grows with everything recorded or deferred (recording thread): unchanged = nothing happened.
+[[nodiscard]] uint64_t Activity() noexcept;
 // Waits at most `us` for any tick to complete (a held flush polling the GPU's progress).
 void WaitProgress(uint32_t us);
 // KYTY-style split: submit the frame's work (SubmitDone) without waiting.
