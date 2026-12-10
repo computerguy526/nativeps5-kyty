@@ -132,3 +132,87 @@
 	v_mov_b32_e32 v3, s3
 	exp mrt0 v0, v1, v2, v3 done vm
 	s_endpgm
+
+//@ vs_table   s[8:9] vertex buffer table, s[10:11] attribute table (the engine's embedded fetch): pos v0.., attr v12..
+	s_load_dword s16, s[10:11], 0x0
+	s_load_dword s17, s[10:11], 0x4
+	s_mov_b64 vcc, -1
+	v_cndmask_b32_e32 v9, v8, v5, vcc
+	s_load_dwordx4 s[20:23], s[8:9], 0x0
+	s_load_dwordx4 s[24:27], s[8:9], 0x10
+	buffer_load_format_xyzw v[0:3], v9, s[20:23], 0 idxen
+	buffer_load_format_xyzw v[12:15], v9, s[24:27], 0 idxen
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v12, v13, v14, v15
+	s_endpgm
+
+//@ cs_append   s[0:3] V# (stride 4): dst[0] += 1 for every thread (atomic)
+	v_mov_b32_e32 v1, 1
+	v_mov_b32_e32 v2, 0
+	buffer_atomic_add v1, v2, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_srt   s[0:1] pointer to a table {V# dst}, s2 value, s3 group id: dst[i] = value + i (descriptor read from memory)
+	s_load_dwordx4 s[4:7], s[0:1], 0x10
+	s_lshl_b32 s8, s3, 6
+	v_add_nc_u32_e32 v1, s8, v0
+	v_add_nc_u32_e32 v2, s2, v1
+	buffer_store_dword v2, v1, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_lds   s[0:3] V# dst, s4 group id (64 threads): through LDS: dst[g*64+i] = lds[63-i] = (63-i)*3
+	s_mov_b32 m0, -1
+	v_mul_u32_u24_e32 v1, 3, v0
+	v_lshlrev_b32_e32 v2, 2, v0
+	ds_write_b32 v2, v1
+	s_barrier
+	v_sub_nc_u32_e32 v3, 63, v0
+	v_lshlrev_b32_e32 v3, 2, v3
+	ds_read_b32 v4, v3
+	s_lshl_b32 s5, s4, 6
+	v_add_nc_u32_e32 v5, s5, v0
+	buffer_store_dword v4, v5, s[0:3], 0 idxen
+	s_endpgm
+
+//@ ps_tex_lod   s[0:7] T#, s[8:11] S#, s12 lod, m0 from s13: colour = textureLod(attr0.xy, lod)
+	s_mov_b32 m0, s13
+	v_interp_p1_f32_e32 v3, v0, attr0.x
+	v_interp_p1_f32_e32 v4, v0, attr0.y
+	v_interp_p2_f32_e32 v3, v1, attr0.x
+	v_interp_p2_f32_e32 v4, v1, attr0.y
+	v_mov_b32_e32 v5, s12
+	image_sample_l v[6:9], v[3:5], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+	exp mrt0 v6, v7, v8, v9 done vm
+	s_endpgm
+
+//@ ps_depth   s0 depth, s[4:7] colour: exports depth
+	v_mov_b32_e32 v0, s4
+	v_mov_b32_e32 v1, s5
+	v_mov_b32_e32 v2, s6
+	v_mov_b32_e32 v3, s7
+	v_mov_b32_e32 v4, s0
+	exp mrt0 v0, v1, v2, v3
+	exp mrtz v4, off, off, off done vm
+	s_endpgm
+
+//@ cs_vec4   s[0:3] V# dst (stride 16), s4 group id (64 threads): dst[i] = (float i, 1, 2, 3)
+	s_lshl_b32 s5, s4, 6
+	v_add_nc_u32_e32 v0, s5, v0
+	v_cvt_f32_u32_e32 v2, v0
+	v_mov_b32_e32 v3, 1.0
+	v_mov_b32_e32 v4, 2.0
+	v_mov_b32_e32 v5, 0x40400000
+	buffer_store_dwordx4 v[2:5], v0, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_2d   s[0:3] V# dst (stride 4), s4 width, s5/s6 group id (8x8): dst[y*w+x] = x | y << 16
+	s_lshl_b32 s5, s5, 3
+	s_lshl_b32 s6, s6, 3
+	v_add_nc_u32_e32 v0, s5, v0
+	v_add_nc_u32_e32 v1, s6, v1
+	v_mul_lo_u32 v2, v1, s4
+	v_add_nc_u32_e32 v2, v2, v0
+	v_lshlrev_b32_e32 v3, 16, v1
+	v_or_b32_e32 v3, v3, v0
+	buffer_store_dword v3, v2, s[0:3], 0 idxen
+	s_endpgm

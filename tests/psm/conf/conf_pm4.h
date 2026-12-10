@@ -201,6 +201,24 @@ struct Cmd {
 		w.insert(w.end(), {0xc0002a00u, index_type});
 		Packet(Pm4::IT_DRAW_INDEX_2, {n, static_cast<uint32_t>(indices), static_cast<uint32_t>(indices >> 32u), n, 0u});
 	}
+	void IndexBase(uint64_t indices, uint32_t count, uint32_t index_type) {
+		w.insert(w.end(), {0xc0002a00u, index_type});
+		Packet(Pm4::IT_INDEX_BASE, {static_cast<uint32_t>(indices), static_cast<uint32_t>(indices >> 32u)});
+		Packet(Pm4::IT_INDEX_BUFFER_SIZE, {count});
+	}
+	void DrawIndexOffset(uint32_t offset, uint32_t n, uint32_t max) { Packet(Pm4::IT_DRAW_INDEX_OFFSET_2, {max, offset, n, 0u}); }
+	// The record at args; vertex/instance offsets go to the GS user SGPRs vtx and inst (-1: none).
+	void DrawIndirect(uint64_t args, bool indexed, int vtx = -1, int inst = -1) {
+		Packet(Pm4::IT_SET_BASE, {1u, static_cast<uint32_t>(args), static_cast<uint32_t>(args >> 32u)});
+		const uint32_t nop = Pm4::SH_NOP, base = Pm4::SPI_SHADER_USER_DATA_GS_0;
+		Packet(indexed ? Pm4::IT_DRAW_INDEX_INDIRECT : Pm4::IT_DRAW_INDIRECT,
+		       {0u, vtx < 0 ? nop : base + static_cast<uint32_t>(vtx), inst < 0 ? nop : base + static_cast<uint32_t>(inst),
+		        indexed ? 0u : 2u});
+	}
+	void DispatchIndirect(uint64_t args) {
+		Packet(Pm4::IT_SET_BASE, {1u, static_cast<uint32_t>(args), static_cast<uint32_t>(args >> 32u)}, 2u);
+		Packet(Pm4::IT_DISPATCH_INDIRECT, {0u, 1u});
+	}
 	// A guest sync point: CB/DB write back, all shader stages idle, caches invalidated.
 	void Barrier() {
 		Packet(Pm4::IT_EVENT_WRITE, {0x16u});
@@ -214,7 +232,7 @@ struct Cmd {
 	}
 	void WriteData(uint64_t address, std::initializer_list<uint32_t> v) {
 		w.push_back(0xc0000000u | ((2u + static_cast<uint32_t>(v.size())) << 16u) | (Pm4::IT_WRITE_DATA << 8u));
-		w.insert(w.end(), {5u << 8u | (1u << 20u), static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u)});
+		w.insert(w.end(), {(2u << 8u) | (1u << 20u), static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u)});
 		w.insert(w.end(), v);
 	}
 	void Dma(uint32_t control, uint64_t src, uint64_t dst, uint32_t bytes) {

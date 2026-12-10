@@ -39,6 +39,10 @@ uint64_t Upload(const void* data, uint64_t size, uint64_t align = 256);
 // A guest shader: header + code in guest memory, registered with sceAgcCreateShader. type: Prospero::ShaderBinaryType
 // (0 CS, 1 PS, 2 GS = vertex). Returns the code address. The same words give the same address.
 uint64_t Shader(uint8_t type, const uint32_t* words, size_t count);
+// A vertex shader with the engine's vertex tables: user SGPR `buffer_reg` (pair) = pointer to the V# table, `attrib_reg`
+// = pointer to the attribute table; vgprs[i] = the VGPR semantic i is fetched to (4 components).
+uint64_t VertexTableShader(const uint32_t* words, size_t count, uint16_t buffer_reg, uint16_t attrib_reg,
+                           const std::vector<uint8_t>& vgprs);
 
 // Submits the packets (graphics queue) and waits until a label written by a final RELEASE_MEM is visible.
 // False: not visible within timeout_ms.

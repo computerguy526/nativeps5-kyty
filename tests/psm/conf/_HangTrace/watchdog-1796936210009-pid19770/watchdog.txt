@@ -1,0 +1,43 @@
+Kyty hang watchdog v1
+build=Source build bcbab51-dirty
+pid=19770 t_ms=576 flips=0 cp_submissions=0 overflow=0
+trigger=terminal-error
+Scope operands: address/resource, expected, observed, mask, aux, start_ms. Values are last observations; no driver/guest reads are made here.
+fatal-before-shutdown tid=8669242226381757255 t_ms=576 file='graphicsRun.cpp' line=2120 message='unsupported writeData destination selector 0x0a
+'
+thread tid=8669242226381757255 name='Thread_Gpu' guest=0x0 queue=0 submission=12
+thread tid=14276738995065426620 name='VideoOut present' guest=0x0 queue=4294967295 submission=0
+thread tid=4015914992713365849 name='Thread_Window' guest=0x0 queue=4294967295 submission=0
+queue=0 guest_queue=0 state=executing submission=12 frame_fence=0
+  packet=298 type=pm4 submission=11 address=0x100001d03c opcode=0xc0017600 args=0x208,0x1,0xc0017600,0x209
+  packet=299 type=pm4 submission=11 address=0x100001d048 opcode=0xc0017600 args=0x209,0x1,0xc0017600,0x240
+  packet=300 type=pm4 submission=11 address=0x100001d054 opcode=0xc0017600 args=0x240,0x1cf00,0xc0017600,0x241
+  packet=301 type=pm4 submission=11 address=0x100001d060 opcode=0xc0017600 args=0x241,0x40010,0xc0017600,0x242
+  packet=302 type=pm4 submission=11 address=0x100001d06c opcode=0xc0017600 args=0x242,0x4,0xc0017600,0x243
+  packet=303 type=pm4 submission=11 address=0x100001d078 opcode=0xc0017600 args=0x243,0x1014fac,0xc0017600,0x244
+  packet=304 type=pm4 submission=11 address=0x100001d084 opcode=0xc0017600 args=0x244,0x1ce00,0xc0017600,0x245
+  packet=305 type=pm4 submission=11 address=0x100001d090 opcode=0xc0017600 args=0x245,0x40010,0xc0017600,0x246
+  packet=306 type=pm4 submission=11 address=0x100001d09c opcode=0xc0017600 args=0x246,0x4,0xc0017600,0x247
+  packet=307 type=pm4 submission=11 address=0x100001d0a8 opcode=0xc0017600 args=0x247,0x1014fac,0xc0017600,0x248
+  packet=308 type=pm4 submission=11 address=0x100001d0b4 opcode=0xc0017600 args=0x248,0x0,0xc0031500,0x1
+  packet=309 type=pm4 submission=11 address=0x100001d0c0 opcode=0xc0031500 args=0x1,0x1,0x1,0x1
+  packet=310 type=pm4 submission=11 address=0x100001d0d4 opcode=0xc0004600 args=0x16,0xc0004600,0x410,0x0
+  packet=311 type=pm4 submission=11 address=0x100001d0dc opcode=0xc0004600 args=0x410,0xc0004600,0x407,0x0
+  packet=312 type=pm4 submission=11 address=0x100001d0e4 opcode=0xc0004600 args=0x407,0xc0065800,0x0,0x0
+  packet=313 type=pm4 submission=11 address=0x100001d0ec opcode=0xc0065800 args=0x0,0xffffffff,0xff,0x0
+  packet=314 type=pm4 submission=11 address=0x100001d10c opcode=0xc0017600 args=0x20c,0x10000106,0xc0017600,0x20d
+  packet=315 type=pm4 submission=11 address=0x100001d118 opcode=0xc0017600 args=0x20d,0x0,0xc0017600,0x212
+  packet=316 type=pm4 submission=11 address=0x100001d124 opcode=0xc0017600 args=0x212,0x2c0003,0xc0017600,0x213
+  packet=317 type=pm4 submission=11 address=0x100001d130 opcode=0xc0017600 args=0x213,0x88a,0xc0017600,0x207
+  packet=318 type=pm4 submission=11 address=0x100001d13c opcode=0xc0017600 args=0x207,0x40,0xc0017600,0x208
+  packet=319 type=pm4 submission=11 address=0x100001d148 opcode=0xc0017600 args=0x208,0x1,0xc0017600,0x209
+  packet=320 type=pm4 submission=11 address=0x100001d154 opcode=0xc0017600 args=0x209,0x1,0xc0017600,0x240
+  packet=321 type=pm4 submission=11 address=0x100001d160 opcode=0xc0017600 args=0x240,0x1ca00,0xc0017600,0x241
+  packet=322 type=pm4 submission=11 address=0x100001d16c opcode=0xc0017600 args=0x241,0x40010,0xc0017600,0x242
+  packet=323 type=pm4 submission=11 address=0x100001d178 opcode=0xc0017600 args=0x242,0x100,0xc0017600,0x243
+  packet=324 type=pm4 submission=11 address=0x100001d184 opcode=0xc0017600 args=0x243,0x1014fac,0xc0017600,0x244
+  packet=325 type=pm4 submission=11 address=0x100001d190 opcode=0xc0017600 args=0x244,0x15,0xc0021102,0x1
+  packet=326 type=pm4 submission=11 address=0x100001d19c opcode=0xc0021102 args=0x1,0x1ce00,0x10,0xc0011600
+  packet=327 type=pm4 submission=11 address=0x100001d1ac opcode=0xc0011600 args=0x0,0x1,0xc0064900,0x3f0514
+  packet=328 type=pm4 submission=11 address=0x100001d1b8 opcode=0xc0064900 args=0x3f0514,0x20000000,0x1cf10,0x10
+  packet=329 type=pm4 submission=12 address=0x100001d300 opcode=0xc0053700 args=0x100500,0x1d200,0x10,0xb

@@ -117,7 +117,11 @@ inline void ExpectRect(const char* file, int line, const Image& img, uint32_t x0
 #define EXPECT_RECT(img, x0, y0, x1, y1, ...)                                                      \
 	::Conf::ExpectRect(__FILE__, __LINE__, img, x0, y0, x1, y1, ::Conf::V4f __VA_ARGS__)
 #define EXPECT_ALL(img, ...)                                                                       \
-	::Conf::ExpectRect(__FILE__, __LINE__, img, 0, 0, (img).w, (img).h, ::Conf::V4f __VA_ARGS__)
+	do {                                                                                           \
+		const ::Conf::Image& conf_img = (img);                                                     \
+		::Conf::ExpectRect(__FILE__, __LINE__, conf_img, 0, 0, conf_img.w, conf_img.h,             \
+		                   ::Conf::V4f __VA_ARGS__);                                               \
+	} while (0)
 
 // A full-target draw of one colour.
 inline void Fill(Cmd& c, V4f colour, float z = 0.0f) {

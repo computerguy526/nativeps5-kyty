@@ -97,6 +97,9 @@ uint64_t CbCallGuest(void*, uint64_t, const uint64_t*) { return ~0ull; }
 // replaced by one that adds SDL_WINDOW_HIDDEN, and the calls that would show or raise it do nothing.
 void* (*g_sdl_create)(const char*, int, int, uint64_t) = nullptr;
 void* HiddenCreateWindow(const char* title, int w, int h, uint64_t flags) {
+	// PSM_CONF_HEADLESS=1 (no display, e.g. over ssh): SDL's dummy driver, which has no Vulkan surface. Only a library
+	// that draws without one (psm) starts then.
+	if (std::getenv("PSM_CONF_HEADLESS") != nullptr) flags &= ~uint64_t {0x10000000u}; // SDL_WINDOW_VULKAN
 	return g_sdl_create(title, w, h, flags | 0x8u); // SDL_WINDOW_HIDDEN
 }
 bool DoNothing(void*) { return true; }
@@ -127,6 +130,7 @@ void HideWindow(const void* in_image) {
 	ReplaceGot(in_image, dlsym(g_lib, "SDL_ShowWindow"), reinterpret_cast<const void*>(&DoNothing));
 	ReplaceGot(in_image, dlsym(g_lib, "SDL_RaiseWindow"), reinterpret_cast<const void*>(&DoNothing));
 	setenv("SDL_MAC_BACKGROUND_APP", "1", 1);
+	if (std::getenv("PSM_CONF_HEADLESS") != nullptr) setenv("SDL_VIDEO_DRIVER", "dummy", 1);
 }
 
 bool DoStart() {
@@ -262,7 +266,8 @@ struct AgcShader {
 #pragma pack(pop)
 } // namespace
 
-uint64_t Shader(uint8_t type, const uint32_t* words, size_t count) {
+static uint64_t MakeShader(uint8_t type, const uint32_t* words, size_t count, const std::vector<uint16_t>& direct,
+                           const std::vector<uint32_t>& semantics) {
 	static std::map<const uint32_t*, uint64_t> cache;
 	if (const auto it = cache.find(words); it != cache.end()) return it->second;
 	const uint64_t code   = Upload(words, count * 4, 256);
@@ -283,7 +288,17 @@ uint64_t Shader(uint8_t type, const uint32_t* words, size_t count) {
 	const uint32_t lo   = type == 0 ? 0x20cu : type == 1 ? 0x8u : 0xc8u;
 	auto*          r    = HostAs<uint32_t>(regs);
 	r[0] = lo, r[1] = 0, r[2] = lo + 1, r[3] = 0;
-	*HostAs<AgcUserData>(user) = {};
+	auto* u = HostAs<AgcUserData>(user);
+	*u      = {};
+	if (!direct.empty()) {
+		u->direct_resource_offset = Upload(direct.data(), direct.size() * 2, 16) - user;
+		u->direct_resource_count  = static_cast<uint16_t>(direct.size());
+	}
+	if (!semantics.empty()) {
+		h->input_semantics     = Upload(semantics.data(), semantics.size() * 4, 16) - (header + offsetof(AgcShader, input_semantics));
+		h->num_input_semantics = static_cast<uint32_t>(semantics.size());
+	}
+	CpuWrote(user, sizeof(AgcUserData));
 	const uint64_t dst         = Alloc(8, 8);
 	CpuWrote(header, sizeof(AgcShader));
 	using CreateShader = int (*)(uint64_t, uint64_t, uint64_t);
@@ -299,6 +314,20 @@ uint64_t Shader(uint8_t type, const uint32_t* words, size_t count) {
 		std::exit(1);
 	}
 	return cache[words] = code;
+}
+
+uint64_t Shader(uint8_t type, const uint32_t* words, size_t count) { return MakeShader(type, words, count, {}, {}); }
+
+uint64_t VertexTableShader(const uint32_t* words, size_t count, uint16_t buffer_reg, uint16_t attrib_reg,
+                           const std::vector<uint8_t>& vgprs) {
+	std::vector<uint16_t> direct(11, 0xffff);
+	direct[8]  = buffer_reg; // PtrVertexBufferTable
+	direct[10] = attrib_reg; // PtrVertexAttribDescTable
+	std::vector<uint32_t> semantics;
+	for (size_t i = 0; i < vgprs.size(); i++) {
+		semantics.push_back(static_cast<uint32_t>(i) | (uint32_t {vgprs[i]} << 8u) | (4u << 16u));
+	}
+	return MakeShader(2, words, count, direct, semantics);
 }
 
 void Submit(const std::vector<uint32_t>& packets) {
@@ -350,7 +379,7 @@ void Record(const char* name, const void* data, size_t size) {
 
 int RunMain(int argc, char** argv, int (*body)(int, char**)) {
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
-	[NSApplication sharedApplication];
+	if (std::getenv("PSM_CONF_HEADLESS") == nullptr) [NSApplication sharedApplication];
 	[NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited]; // no Dock icon, no focus
 	std::thread([=] {
 		const int rc = body(argc, argv);

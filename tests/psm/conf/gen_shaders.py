@@ -17,7 +17,7 @@ for n, lines in shaders.items():
     with tempfile.TemporaryDirectory() as d:
         s, o, b = (os.path.join(d, x) for x in ("a.s", "a.o", "a.bin"))
         open(s, "w").write("".join(lines))
-        subprocess.run([mc, "-triple=amdgcn", "-mcpu=gfx1013", "-filetype=obj", "-o", o, s], check=True)
+        subprocess.run([mc, "-triple=amdgcn", "-mcpu=gfx1013", "-mattr=-wavefrontsize32,+wavefrontsize64", "-filetype=obj", "-o", o, s], check=True)
         subprocess.run([objcopy, "-O", "binary", "--only-section=.text", o, b], check=True)
         data = open(b, "rb").read()
     words = struct.unpack("<%dI" % (len(data) // 4), data)
