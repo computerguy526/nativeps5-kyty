@@ -107,7 +107,7 @@ struct AtomicStats {
 	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
 	    window_ns {0}, window_merges {0}, alias_ranges {0},
 	    windows_evicted {0}, windows_cut {0}, retired_peak {0},
-	    window_waits {0}, windows_unordered {0};
+	    window_waits {0}, windows_unordered {0}, any_marks {0}, blind_queries {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
@@ -455,8 +455,7 @@ std::atomic<uint64_t> g_any_write_tick {0}; // MarkGpuWrittenAnywhere
 
 // The newest uncompleted tick that may write part of [lo, hi), 0 when none.
 uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
-	const uint64_t any = g_any_write_tick.load(std::memory_order_acquire);
-	return std::max(any > DoneTick() ? any : 0, GpuWriteTick(lo, hi - lo));
+	return GpuWriteTickAny(lo, hi - lo);
 }
 
 // A live window keeps [lo, hi) only; its buffer stays as it is. Another window has the other pages.
@@ -960,11 +959,19 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 
 void MarkGpuWrittenAnywhere() {
 	g_any_write_tick.store(Tick(), std::memory_order_release);
+	Add(g_stats.any_marks);
+}
+
+uint64_t GpuWriteTickAny(uint64_t address, uint64_t size) noexcept {
+	const uint64_t any = g_any_write_tick.load(std::memory_order_acquire);
+	return std::max(any > DoneTick() ? any : 0, GpuWriteTick(address, size));
 }
 
 uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 	if (size == 0 || address >= AddressLimit) return 0;
 	const uint64_t done = DoneTick();
+	// Asked about while stores through guest pointers are under way: the answer does not know them.
+	if (g_any_write_tick.load(std::memory_order_relaxed) > done) Add(g_stats.blind_queries);
 	if (g_pending_newest.load(std::memory_order_acquire) <= done) return 0;
 	const uint64_t hi  = size < AddressLimit - address ? address + size : AddressLimit;
 	bool           hit = false;
@@ -1141,6 +1148,7 @@ BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_
 				ref.offset      = address - w->origin;
 				ref.gpu_address = w->gpu + (address - w->base);
 				ref.size        = size;
+				ref.alias       = w->alias;
 			} else if (tick == 0) {
 				Add(g_stats.resolve_failed);
 				return ref;
@@ -1524,6 +1532,13 @@ void ScanBdaFaults() {
 				uint64_t       size    = 1;
 				const uint64_t address = ((word << 5u) + b) << HostPageBits;
 				SetBit(g_bda_used, address >> SlotBits);
+				if (static uint32_t logged = 0; logged < 32) {
+					logged++;
+					std::fprintf(stderr,
+					             "[psm] memory: a shader pointer met missing guest page 0x%llx (read "
+					             "as 0, resident from now on)\n",
+					             address);
+				}
 				if (FindWindow(address, size) == nullptr) {
 					Add(g_stats.bda_faults_unmapped);
 				}
@@ -1564,6 +1579,8 @@ Stats GetStats() noexcept {
 	PSM_COPY(retired_peak);
 	PSM_COPY(window_waits);
 	PSM_COPY(windows_unordered);
+	PSM_COPY(any_marks);
+	PSM_COPY(blind_queries);
 	PSM_COPY(residency_commits);
 	PSM_COPY(residency_ns);
 	PSM_COPY(residency_count);
@@ -1610,7 +1627,7 @@ int FormatStats(char* out, int size, uint32_t frames) {
         out, size_t(size),
         "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu cut %llu waits %llu unordered %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
         "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
-        "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu",
+        "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu | ptr stores %.1f/f blind reads %.0f/f",
         static_cast<unsigned long long>(now.mapped_bytes >> 20u),
         static_cast<unsigned long long>(now.mapped_ranges),
         static_cast<unsigned long long>(now.windows),
@@ -1638,7 +1655,8 @@ int FormatStats(char* out, int size, uint32_t frames) {
         static_cast<unsigned long long>(now.used_bytes >> 20u),
         static_cast<unsigned long long>(now.retired_bytes >> 20u),
         static_cast<unsigned long long>(now.retired_peak >> 20u),
-        static_cast<unsigned long long>(now.windows_evicted - last.windows_evicted));
+        static_cast<unsigned long long>(now.windows_evicted - last.windows_evicted),
+        per(now.any_marks, last.any_marks), per(now.blind_queries, last.blind_queries));
 	last = now;
 	return std::min(len, size > 0 ? size - 1 : 0);
 }

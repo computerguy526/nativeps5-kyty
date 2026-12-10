@@ -67,12 +67,17 @@ void SetFaultAheadPages(uint32_t host_pages) noexcept;
 // timeline, an image written back to guest memory). Advances the range's version.
 void MarkGpuWritten(uint64_t address, uint64_t size);
 // The GPU stores through guest pointers (BDA) in the tick being recorded: anywhere. Only
-// ResolveOrdered takes it into account.
+// ResolveOrdered and GpuWriteTickAny take it into account.
 void MarkGpuWrittenAnywhere();
 // An uncompleted tick writes part of the range. Any thread.
 [[nodiscard]] bool IsGpuWritten(uint64_t address, uint64_t size) noexcept;
 // The newest uncompleted tick writing part of the range, 0 when none. Any thread.
+// Does not know stores through guest pointers (MarkGpuWrittenAnywhere).
 [[nodiscard]] uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept;
+// The same, taking every uncompleted store through a guest pointer as a write of the range: for
+// the few CPU reads that must not be early (indirect records, counts, predicates). Not for the
+// reads of every draw: with such stores in flight each one would wait for the GPU.
+[[nodiscard]] uint64_t GpuWriteTickAny(uint64_t address, uint64_t size) noexcept;
 // Before a CPU read of guest bytes: waits (Timeline::wait) for the newest uncompleted tick that
 // writes them. Nothing is copied: the bytes are in guest memory. Returns whether it waited.
 bool ReadbackRange(uint64_t address, uint64_t size);
@@ -100,6 +105,8 @@ struct Stats {
 	uint64_t retired_peak = 0;    // most bytes of replaced windows waiting for their tick
 	uint64_t window_waits = 0;      // ResolveOrdered waits for work that writes pages changing buffer
 	uint64_t windows_unordered = 0; // such pages changing buffer without a wait (Resolve)
+	uint64_t any_marks = 0;     // MarkGpuWrittenAnywhere calls
+	uint64_t blind_queries = 0; // GpuWriteTick calls while such stores were uncompleted
 	uint64_t windows_evicted = 0; // idle ones that left because the GPU's memory ran short
 	uint64_t used_bytes = 0, retired_bytes = 0; // windows resolved in the last 120 frames / on their way out
 	uint64_t resident_bytes = 0;                // both residency sets
@@ -129,6 +136,8 @@ struct BufferRef {
 	uint64_t offset                          = 0;
 	uint64_t gpu_address                     = 0; // buffer.gpuAddress + offset
 	uint64_t size                            = 0; // usable bytes from offset: size asked, clamped to the mapping
+	bool     alias                           = false; // a second buffer over the pages (Stats::alias_ranges):
+	                                                   // GPU writes made through the other one may be read old
 	explicit operator bool() const noexcept { return buffer != nil; }
 };
 

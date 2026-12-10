@@ -309,11 +309,15 @@ void TestOrdered(Gpu& gpu) {
 	CHECK(g_waits == waits);
 	CHECK(M::ResolveOrdered(at + 8 * MB, 12 * MB)); // these pages
 	CHECK(g_waits == waits + 1);
+	CHECK(M::GpuWriteTickAny(at, 16) == 0);
 	M::MarkGpuWrittenAnywhere();
+	CHECK(M::GpuWriteTick(at, 16) == 0); // the ranges asked for by every draw do not know it
+	CHECK(M::GpuWriteTickAny(at, 16) == g_tick && M::GetStats().blind_queries > 0);
 	waits = g_waits;
 	CHECK(M::ResolveOrdered(at + 15 * MB, 20 * MB));
 	CHECK(g_waits == waits + 1);
-	CHECK(M::ResolveOrdered(at + 40 * MB, 4096)); // nothing had these
+	CHECK(M::GpuWriteTickAny(at, 16) == 0); // completed by the wait
+	CHECK(M::ResolveOrdered(at + 40 * MB, 4096) && !M::Resolve(at + 40 * MB, 4096).alias); // nothing had these
 	CHECK(g_waits == waits + 1);
 	UnmapGuest(at, 64 * MB);
 	g_done = g_tick.fetch_add(1);
