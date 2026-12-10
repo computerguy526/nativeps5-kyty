@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include <chrono>
 #include <cstdarg>
@@ -104,6 +105,37 @@ void* HiddenCreateWindow(const char* title, int w, int h, uint64_t flags) {
 }
 bool DoNothing(void*) { return true; }
 
+// Headless Vulkan (the reference library without a display): the surface is a CAMetalLayer of no window.
+void* VulkanEntry(const char* name) {
+	static void* vulkan = [] {
+		const char* path = std::getenv("SDL_VULKAN_LIBRARY");
+		return dlopen(path != nullptr ? path : "/opt/homebrew/lib/libvulkan.1.dylib", RTLD_NOW);
+	}();
+	return vulkan != nullptr ? dlsym(vulkan, name) : nullptr;
+}
+const char* const* HeadlessExtensions(uint32_t* count) {
+	static const char* names[] = {"VK_KHR_surface", "VK_EXT_metal_surface"};
+	*count                     = 2;
+	return names;
+}
+void* HeadlessProcAddr() { return VulkanEntry("vkGetInstanceProcAddr"); }
+bool  HeadlessSurface(void*, void* instance, const void*, void** surface) {
+	struct {
+		uint32_t    type = 1000217000; // VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT
+		const void* next = nullptr;
+		uint32_t    flags = 0;
+		const void* layer = nullptr;
+	} info;
+	static CAMetalLayer* layer = [CAMetalLayer layer];
+	layer.drawableSize         = CGSizeMake(320, 180);
+	info.layer                 = (__bridge const void*)layer;
+	using Proc                 = void* (*)(void*, const char*);
+	using Create               = int (*)(void*, const void*, const void*, void**);
+	const auto proc            = reinterpret_cast<Proc>(HeadlessProcAddr());
+	const auto create          = proc != nullptr ? reinterpret_cast<Create>(proc(instance, "vkCreateMetalSurfaceEXT")) : nullptr;
+	return create != nullptr && create(instance, &info, nullptr, surface) == 0;
+}
+
 void ReplaceGot(const void* in_image, const void* from, const void* to) {
 	Dl_info info {};
 	if (from == nullptr || dladdr(in_image, &info) == 0) return;
@@ -129,6 +161,11 @@ void HideWindow(const void* in_image) {
 	ReplaceGot(in_image, create, reinterpret_cast<const void*>(&HiddenCreateWindow));
 	ReplaceGot(in_image, dlsym(g_lib, "SDL_ShowWindow"), reinterpret_cast<const void*>(&DoNothing));
 	ReplaceGot(in_image, dlsym(g_lib, "SDL_RaiseWindow"), reinterpret_cast<const void*>(&DoNothing));
+	if (std::getenv("PSM_CONF_HEADLESS") != nullptr) {
+		ReplaceGot(in_image, dlsym(g_lib, "SDL_Vulkan_GetInstanceExtensions"), reinterpret_cast<const void*>(&HeadlessExtensions));
+		ReplaceGot(in_image, dlsym(g_lib, "SDL_Vulkan_GetVkGetInstanceProcAddr"), reinterpret_cast<const void*>(&HeadlessProcAddr));
+		ReplaceGot(in_image, dlsym(g_lib, "SDL_Vulkan_CreateSurface"), reinterpret_cast<const void*>(&HeadlessSurface));
+	}
 	setenv("SDL_MAC_BACKGROUND_APP", "1", 1);
 	if (std::getenv("PSM_CONF_HEADLESS") != nullptr) setenv("SDL_VIDEO_DRIVER", "dummy", 1);
 }
@@ -336,6 +373,14 @@ void Submit(const std::vector<uint32_t>& packets) {
 	p.addr   = reinterpret_cast<uint32_t*>(a); // a guest address
 	p.dw_num = static_cast<uint32_t>(packets.size());
 	(void)g_api->submit_dcb(&p);
+}
+
+void SubmitCompute(uint32_t queue, const std::vector<uint32_t>& packets) {
+	const uint64_t a = Upload(packets.data(), packets.size() * 4, 256);
+	KytyGpuPacket  p {};
+	p.addr   = reinterpret_cast<uint32_t*>(a);
+	p.dw_num = static_cast<uint32_t>(packets.size());
+	(void)g_api->submit_acb(0x20u + queue, &p);
 }
 
 bool WaitValue(uint64_t guest, uint32_t value, int timeout_ms) {

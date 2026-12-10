@@ -48,6 +48,7 @@ uint64_t VertexTableShader(const uint32_t* words, size_t count, uint16_t buffer_
 // False: not visible within timeout_ms.
 bool SubmitAndWait(const std::vector<uint32_t>& packets, int timeout_ms = 5000);
 void Submit(const std::vector<uint32_t>& packets); // no label, no wait
+void SubmitCompute(uint32_t queue, const std::vector<uint32_t>& packets); // async compute queue 0..55
 bool WaitValue(uint64_t guest, uint32_t value, int timeout_ms = 5000);
 
 // PSM_CONF_OUT=<dir>: writes a case's result bytes to <dir>/<name>.bin (psm against kk comparison).

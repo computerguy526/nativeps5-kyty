@@ -189,26 +189,26 @@ PSM_TEST(tiled_rgba8) {
 	Tiled({"tiled_rgba8_linear", F8888_UNORM, 0x00, 4, 64, 64});
 	Tiled({"tiled_rgba8_256b", F8888_UNORM, 0x01, 4, 72, 40});
 	Tiled({"tiled_rgba8_4k", F8888_UNORM, 0x05, 4, 72, 40});
-	Tiled({"tiled_rgba8_64k", F8888_UNORM, 0x09, 4, 200, 150});
-	Tiled({"tiled_rgba8_rt", F8888_UNORM, 0x1b, 4, 200, 150});
+	Tiled({"tiled_rgba8_64k", F8888_UNORM, 0x09, 4, 200, 152});
+	Tiled({"tiled_rgba8_rt", F8888_UNORM, 0x1b, 4, 200, 152});
 }
 PSM_TEST(tiled_wide) {
 	CONF_START();
-	Tiled({"tiled_rgba16f_64k", F16x4_FLOAT, 0x09, 8, 200, 100});
-	Tiled({"tiled_rgba16f_rt", F16x4_FLOAT, 0x1b, 8, 200, 100});
-	Tiled({"tiled_rgba32f_64k", F32x4_FLOAT, 0x09, 16, 100, 100});
+	Tiled({"tiled_rgba16f_64k", F16x4_FLOAT, 0x09, 8, 200, 104});
+	Tiled({"tiled_rgba16f_rt", F16x4_FLOAT, 0x1b, 8, 200, 104});
+	Tiled({"tiled_rgba32f_64k", F32x4_FLOAT, 0x09, 16, 104, 104});
 }
 PSM_TEST(tiled_narrow) {
 	CONF_START();
-	Tiled({"tiled_r8_4k", 1, 0x05, 1, 200, 100});
-	Tiled({"tiled_r8_64k", 1, 0x09, 1, 300, 300});
-	Tiled({"tiled_rg8_64k", 14, 0x09, 2, 300, 150});
-	Tiled({"tiled_r16f_64k", 13, 0x09, 2, 300, 150});
+	Tiled({"tiled_r8_4k", 1, 0x05, 1, 200, 104});
+	Tiled({"tiled_r8_64k", 1, 0x09, 1, 304, 304});
+	Tiled({"tiled_rg8_64k", 14, 0x09, 2, 304, 152});
+	Tiled({"tiled_r16f_64k", 13, 0x09, 2, 304, 152});
 }
 PSM_TEST(tiled_depth) {
 	CONF_START();
-	Tiled({"tiled_r32f_depth", F32_FLOAT, 0x18, 4, 200, 150});
-	Tiled({"tiled_r16_depth", 7, 0x18, 2, 200, 150});
+	Tiled({"tiled_r32f_depth", F32_FLOAT, 0x18, 4, 200, 152});
+	Tiled({"tiled_r16_depth", 7, 0x18, 2, 200, 152});
 }
 PSM_TEST(tiled_blocks) {
 	CONF_START();

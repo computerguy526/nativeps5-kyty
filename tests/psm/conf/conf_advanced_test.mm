@@ -1,0 +1,459 @@
+// psm-src: tests/psm/conf/conf_host.mm
+// Resource reuse between stages, texture kinds, stencil, queues, GDS, predication.
+#include "conf/conf_case.h"
+
+#include <utility>
+using namespace Conf;
+
+static Cmd::Target AsTarget(uint64_t a, uint32_t w, uint32_t h, uint32_t format, uint32_t tile) {
+	Cmd::Target t;
+	t.address = a, t.w = w, t.h = h, t.format = format, t.tile = tile;
+	return t;
+}
+static void CopyCs(Cmd& c, uint64_t src, uint64_t dst, uint32_t n, uint32_t exor = 0) {
+	c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(src, 4, n, F32_UINT)), W(BufferSharp(dst, 4, n, F32_UINT)), {exor}}), 64, 1, 1, 1);
+	c.Dispatch((n + 63) / 64, 1, 1);
+}
+
+// --- buffers between stages -----------------------------------------------------------------------
+
+// Compute writes the vertices and the indices a draw of the same submit reads.
+PSM_TEST(reuse_compute_vertices_indices) {
+	CONF_START();
+	const auto   t   = NewTarget(32, 32);
+	const Vertex q[] = {{{-1, 1, 0, 1}, {1, 1, 0, 1}}, {{1, 1, 0, 1}, {1, 1, 0, 1}}, {{-1, -1, 0, 1}, {1, 1, 0, 1}}, {{1, -1, 0, 1}, {1, 1, 0, 1}}};
+	const uint32_t idx[] = {0, 1, 2, 2, 1, 3};
+	const uint64_t vb = Alloc(256), ib = Alloc(256);
+	Cmd            c = Begin(t);
+	Fill(c, {{0, 0, 1, 1}});
+	CopyCs(c, Upload(q, sizeof q), vb, sizeof q / 4);
+	CopyCs(c, Upload(idx, sizeof idx), ib, 6);
+	c.Barrier();
+	c.Vs(CONF_VS(vs_pull), VertexSharp(vb, 4));
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.DrawIndexed(ib, 6, 1);
+	EXPECT_ALL(Render(c, t, "reuse_compute_vertices_indices"), {{1, 1, 0, 1}});
+}
+
+// Compute writes the constants a pixel shader reads; twice, with a draw in between that must see the first value.
+PSM_TEST(reuse_compute_constants) {
+	CONF_START();
+	const auto     t   = NewTarget(32, 32);
+	const uint64_t cb  = Alloc(256);
+	const float    a[] = {0, 0, 0, 0, 1, 0, 0, 1}, b[] = {0, 0, 0, 0, 0, 1, 0, 1};
+	Cmd            c   = Begin(t);
+	c.Vs(CONF_VS(vs_full), W({0.0f}));
+	c.Ps(CONF_PS(ps_cbuf), W(BufferSharp(cb, 16, 2, F32x4_FLOAT)));
+	CopyCs(c, Upload(a, sizeof a), cb, 8);
+	c.Barrier();
+	c.Scissor(0, 0, 16, 32);
+	c.DrawAuto(3);
+	c.Barrier();
+	CopyCs(c, Upload(b, sizeof b), cb, 8);
+	c.Barrier();
+	c.Scissor(16, 0, 16, 32);
+	c.DrawAuto(3);
+	const auto img = Render(c, t, "reuse_compute_constants");
+	EXPECT_RECT(img, 0, 0, 16, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 16, 0, 32, 32, {{0, 1, 0, 1}});
+}
+
+// A linear texture whose bytes a compute shader writes through a buffer, sampled before and after.
+PSM_TEST(reuse_compute_texture_bytes) {
+	CONF_START();
+	std::vector<uint32_t> red(64 * 16, 0xff0000ffu), green(64 * 16, 0xff00ff00u);
+	const uint64_t        tex = Upload(red.data(), red.size() * 4, 65536), src = Upload(green.data(), green.size() * 4);
+	const auto            view = AsTarget(tex, 64, 16, F8888_UNORM, 0);
+	Cmd                   c;
+	EXPECT_ALL(Render(c, view, "reuse_texture_bytes_0"), {{1, 0, 0, 1}});
+	Cmd d;
+	CopyCs(d, src, tex, 64 * 16);
+	EXPECT_ALL(Render(d, view, "reuse_texture_bytes_1"), {{0, 1, 0, 1}});
+}
+
+// The same through DMA_DATA.
+PSM_TEST(reuse_dma_texture_bytes) {
+	CONF_START();
+	std::vector<uint32_t> red(64 * 16, 0xff0000ffu), blue(64 * 16, 0xffff0000u);
+	const uint64_t        tex = Upload(red.data(), red.size() * 4, 65536), src = Upload(blue.data(), blue.size() * 4);
+	const auto            view = AsTarget(tex, 64, 16, F8888_UNORM, 0);
+	Cmd                   c;
+	EXPECT_ALL(Render(c, view, "reuse_dma_texture_0"), {{1, 0, 0, 1}});
+	Cmd d;
+	d.DmaCopy(tex, src, 64 * 16 * 4);
+	EXPECT_ALL(Render(d, view, "reuse_dma_texture_1"), {{0, 0, 1, 1}});
+}
+
+// The same memory as two targets of other formats and sizes (a frame graph's transient memory), both read back.
+PSM_TEST(reuse_target_memory) {
+	CONF_START();
+	const auto a = NewTarget(128, 64, Rgba16F);
+	auto       b = a;
+	b.w = 64, b.h = 128, b.layout = Rgba8.layout, b.type = Rgba8.type, b.format = Rgba8.format, b.bpe = 4;
+	for (int round = 0; round < 3; round++) {
+		Cmd c = Begin(a);
+		Fill(c, {{2, 3, 4, 1}});
+		const uint64_t oa = CopyOut(c, a);
+		c.Barrier();
+		c.DrawDefaults();
+		c.Color(0, b);
+		c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+		c.Viewport(64, 128);
+		Fill(c, {{0.5f, 0.25f, 1, 1}});
+		const uint64_t ob = CopyOut(c, b);
+		PSM_CHECK(SubmitAndWait(c.w));
+		EXPECT_ALL(Fetch(oa, a.w, a.h, "reuse_target_a"), {{2, 3, 4, 1}});
+		EXPECT_ALL(Fetch(ob, b.w, b.h, "reuse_target_b"), {{0.5f, 0.25f, 1, 1}});
+	}
+}
+
+// A target cleared by a DMA fill of its memory, then blended onto.
+PSM_TEST(reuse_target_dma_clear) {
+	CONF_START();
+	const auto t = NewTarget(128, 128);
+	Cmd        c = Begin(t);
+	Fill(c, {{1, 1, 1, 1}});
+	c.Barrier();
+	c.DmaFill(t.address, 0xff800000u, 128 * 128 * 4); // blue 128, alpha 255
+	c.Barrier();
+	c.Cx(Pm4::CB_BLEND0_CONTROL, 1u | (1u << 8u) | (1u << 30u));
+	Fill(c, {{0.5f, 0, 0, 0}});
+	EXPECT_ALL(Render(c, t, "reuse_target_dma_clear"), {{0.5f, 0, 128 / 255.0f, 1}});
+}
+
+// --- buffer formats -------------------------------------------------------------------------------
+
+static void Formatted(const char* name, uint32_t format, uint32_t stride, const void* data, uint32_t bytes, uint32_t n, const std::vector<V4f>& e, uint32_t dst_sel = 0xfacu) {
+	const uint64_t dst = Alloc(uint64_t {64} * 16);
+	Cmd            c;
+	auto src = BufferSharp(Upload(data, bytes), stride, n, format);
+	src.w[3] = (src.w[3] & ~0xfffu) | dst_sel;
+	c.Cs(CONF_CS(cs_formatted), Words({W(src), W(BufferSharp(dst, 16, 64, F32x4_FLOAT))}), 64, 1, 1, 1);
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	const auto img = Fetch(dst, 64, 1, name);
+	for (uint32_t i = 0; i < e.size(); i++) Conf::ExpectAt(name, 0, img, i, 0, e[i], 0.002f);
+}
+PSM_TEST(buffer_formats) {
+	CONF_START();
+	const uint8_t  u8[]  = {255, 0, 51, 102, 0, 255, 0, 0};
+	const uint16_t h16[] = {0x3c00, 0xc000, 0x3800, 0x0000, 0x4200, 0, 0, 0x3c00};
+	const float    f2[]  = {1.5f, -2, 3, 4};
+	const float    f3[]  = {1, 2, 3, 4, 5, 6};
+	Formatted("buffer_rgba8", F8888_UNORM, 4, u8, sizeof u8, 2, {{{1, 0, 0.2f, 0.4f}}, {{0, 1, 0, 0}}, {{0, 0, 0, 0}}});
+	Formatted("buffer_rgba16f", F16x4_FLOAT, 8, h16, sizeof h16, 2, {{{1, -2, 0.5f, 0}}, {{3, 0, 0, 1}}});
+	Formatted("buffer_rg32f", 64, 8, f2, sizeof f2, 2, {{{1.5f, -2, 0, 1}}, {{3, 4, 0, 1}}}, 4u | (5u << 3u) | (1u << 9u));
+	Formatted("buffer_rgb32f", 74, 12, f3, sizeof f3, 2, {{{1, 2, 3, 1}}, {{4, 5, 6, 1}}}, 4u | (5u << 3u) | (6u << 6u) | (1u << 9u));
+	Formatted("buffer_r8", 1, 1, u8, sizeof u8, 8, {{{1, 0, 0, 1}}, {{0, 0, 0, 1}}, {{0.2f, 0, 0, 1}}}, 4u | (1u << 9u));
+}
+
+// --- texture kinds --------------------------------------------------------------------------------
+
+// Two slices of an array target, each drawn with its own colour; the array is then read slice by slice.
+PSM_TEST(target_array_slices) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t array = Alloc(128ull * 128 * 4 * 4, 65536); // 4 slices of one 64 KiB block each
+	auto           s = t;
+	s.address = array;
+	Cmd c = Begin(s);
+	for (uint32_t slice = 0; slice < 4; slice++) {
+		c.Cx(Pm4::CB_COLOR0_VIEW, slice | (slice << 13u));
+		Fill(c, {{slice / 4.0f, 1 - slice / 4.0f, 0, 1}});
+	}
+	c.Barrier();
+	auto sharp = TextureSharp(array, 64, 64, F8888_UNORM, 0x1b);
+	sharp.w[3] = (sharp.w[3] & 0x0fffffffu) | (13u << 28u); // 2D array
+	sharp.w[4] = 3u;                                        // last slice
+	std::vector<uint64_t> out;
+	for (uint32_t slice = 0; slice < 4; slice++) {
+		out.push_back(Alloc(64 * 64 * 16, 256));
+		c.Cs(CONF_CS(cs_array_to_buffer), Words({W(sharp), W(BufferSharp(out[slice], 16, 64 * 64, F32x4_FLOAT)), {64u, slice}}), 8, 8, 1, 2);
+		c.Dispatch(8, 8, 1);
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	for (uint32_t slice = 0; slice < 4; slice++) EXPECT_ALL(Fetch(out[slice], 64, 64, ("target_array_" + std::to_string(slice)).c_str()), {{slice / 4.0f, 1 - slice / 4.0f, 0, 1}});
+}
+
+// The mip levels of a target (a bloom chain): level k drawn with its own colour, read with image_load_mip.
+PSM_TEST(target_mips) {
+	CONF_START();
+	const uint64_t a = Alloc(1ull << 20u, 65536);
+	Cmd            c;
+	c.DrawDefaults();
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	Cmd::Target t;
+	t.address = a, t.w = 128, t.h = 128;
+	c.Color(0, t);
+	c.Cx(Pm4::CB_COLOR0_ATTRIB2, 127u | (127u << 14u) | (3u << 28u)); // 4 levels
+	for (uint32_t mip = 0; mip < 4; mip++) {
+		c.Cx(Pm4::CB_COLOR0_VIEW, mip << 26u);
+		c.Viewport(static_cast<float>(128u >> mip), static_cast<float>(128u >> mip));
+		Fill(c, {{mip == 0 ? 1.0f : 0.0f, mip == 1 ? 1.0f : 0.0f, mip == 2 ? 1.0f : 0.0f, 1}});
+	}
+	c.Barrier();
+	auto sharp = TextureSharp(a, 128, 128, F8888_UNORM, 0x1b);
+	sharp.w[3] |= 3u << 16u; // LAST_LEVEL
+	sharp.w[5] = 3u << 4u;   // MAX_MIP
+	std::vector<uint64_t> out;
+	for (uint32_t mip = 0; mip < 4; mip++) {
+		const uint32_t size = 128u >> mip;
+		out.push_back(Alloc(uint64_t {size} * size * 16, 256));
+		c.Cs(CONF_CS(cs_mip_to_buffer), Words({W(sharp), W(BufferSharp(out[mip], 16, size * size, F32x4_FLOAT)), {size, mip}}), 8, 8, 1, 2);
+		c.Dispatch((size + 7) / 8, (size + 7) / 8, 1);
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	for (uint32_t mip = 0; mip < 4; mip++) {
+		EXPECT_ALL(Fetch(out[mip], 128u >> mip, 128u >> mip, ("target_mip_" + std::to_string(mip)).c_str()),
+		           {{mip == 0 ? 1.0f : 0.0f, mip == 1 ? 1.0f : 0.0f, mip == 2 ? 1.0f : 0.0f, 1}});
+	}
+}
+
+// Random bytes as mip chains, arrays and volumes: only compared with the reference (conf.sh diff).
+static uint64_t Noise(uint64_t size) {
+	std::vector<uint8_t> px(size);
+	uint32_t             s = 0x9999u;
+	for (auto& b : px) s = s * 1664525u + 1013904223u, b = static_cast<uint8_t>(s >> 24u);
+	return Upload(px.data(), size, 65536);
+}
+static void Kind(const char* name, const T8& sharp, const uint32_t* shader, size_t words, uint32_t w, uint32_t h, uint32_t arg) {
+	const uint64_t out = Alloc(uint64_t {w} * h * 16, 256);
+	Cmd            c;
+	c.Cs(Shader(0, shader, words), Words({W(sharp), W(BufferSharp(out, 16, w * h, F32x4_FLOAT)), {w, arg}}), 8, 8, 1, 2);
+	c.Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	const auto img = Fetch(out, w, h, name);
+	bool       any = false;
+	for (const float f : img.px) any = any || (f != 0.0f && f != 1.0f);
+	PSM_CHECK(any);
+}
+PSM_TEST(kind_mip_chain) {
+	CONF_START();
+	for (const uint32_t tile : {0x09u, 0x05u}) {
+		auto sharp = TextureSharp(Noise(1 << 20), 256, 128, F8888_UNORM, tile);
+		sharp.w[3] |= 8u << 16u;
+		sharp.w[5] = 8u << 4u;
+		for (const uint32_t mip : {0u, 1u, 2u, 4u, 6u}) {
+			const std::string n = "kind_mip_" + std::to_string(tile) + "_" + std::to_string(mip);
+			Kind(n.c_str(), sharp, Sh::cs_mip_to_buffer, std::size(Sh::cs_mip_to_buffer), std::max(256u >> mip, 1u), std::max(128u >> mip, 1u), mip);
+		}
+	}
+}
+PSM_TEST(kind_array) {
+	CONF_START();
+	auto sharp = TextureSharp(Noise(2 << 20), 128, 128, F8888_UNORM, 0x09);
+	sharp.w[3] = (sharp.w[3] & 0x0fffffffu) | (13u << 28u);
+	sharp.w[4] = 7u;
+	for (const uint32_t slice : {0u, 3u, 7u}) Kind(("kind_array_" + std::to_string(slice)).c_str(), sharp, Sh::cs_array_to_buffer, std::size(Sh::cs_array_to_buffer), 128, 128, slice);
+}
+PSM_TEST(kind_volume) {
+	CONF_START();
+	auto sharp = TextureSharp(Noise(2 << 20), 32, 32, F8888_UNORM, 0x09);
+	sharp.w[3] = (sharp.w[3] & 0x0fffffffu) | (10u << 28u);
+	sharp.w[4] = 31u;
+	for (const uint32_t z : {0u, 1u, 17u, 31u}) Kind(("kind_volume_" + std::to_string(z)).c_str(), sharp, Sh::cs_volume_to_buffer, std::size(Sh::cs_volume_to_buffer), 32, 32, z);
+}
+
+// A cube map of 6 linear faces... drawn as targets: each face its own colour, sampled by face.
+PSM_TEST(target_cube_faces) {
+	CONF_START();
+	const uint64_t cube = Alloc(128ull * 128 * 4 * 6, 65536);
+	const auto     t    = NewTarget(96, 16);
+	Cmd::Target    face;
+	face.address = cube, face.w = 64, face.h = 64;
+	Cmd c = Begin(face);
+	for (uint32_t f = 0; f < 6; f++) {
+		c.Cx(Pm4::CB_COLOR0_VIEW, f | (f << 13u));
+		Fill(c, {{f / 5.0f, 0.5f, 1 - f / 5.0f, 1}});
+	}
+	c.Barrier();
+	auto sharp = TextureSharp(cube, 64, 64, F8888_UNORM, 0x1b);
+	sharp.w[3] = (sharp.w[3] & 0x0fffffffu) | (11u << 28u); // cube
+	sharp.w[4] = 5u;
+	c.Color(0, t);
+	c.Cx(Pm4::CB_COLOR0_VIEW, 0u);
+	c.Viewport(96, 16);
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Quad(-1, -1, 1, 1), 6));
+	for (uint32_t f = 0; f < 6; f++) {
+		c.Scissor(f * 16, 0, 16, 16);
+		c.Ps(CONF_PS(ps_cube), Words({W(sharp), W(SamplerSharp(false)), W({static_cast<float>(f)})}));
+		c.DrawAuto(6);
+	}
+	const auto img = Render(c, t, "target_cube_faces");
+	for (uint32_t f = 0; f < 6; f++) EXPECT_RECT(img, f * 16, 0, f * 16 + 16, 16, {{f / 5.0f, 0.5f, 1 - f / 5.0f, 1}});
+}
+
+// --- depth and stencil ----------------------------------------------------------------------------
+
+// A depth prepass and an EQUAL pass with another program of the same position: nothing may fail the test.
+PSM_TEST(depth_equal_prepass) {
+	CONF_START();
+	const auto     t = NewTarget(128, 128);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536);
+	Cmd            c = Begin(t);
+	c.Depth(d, 128, 128, 7, true, true, 1.0f);
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	const auto user = Words({W(BufferSharp(Quad(-1.3f, -1.3f, 1.3f, 1.3f, 0.4f), 32, 6, F32x4_FLOAT)), W({0.9553f, 0.2955f})});
+	c.Cx(Pm4::CB_TARGET_MASK, 0u);
+	c.Depth(d, 128, 128, 1, true);
+	c.Vs(CONF_VS(vs_rotate), user);
+	c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
+	c.DrawAuto(6);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	c.Depth(d, 128, 128, 2, false); // equal
+	c.Vs(CONF_VS(vs_rotate2), user);
+	c.Ps(CONF_PS(ps_color), W({0, 1, 0, 1}));
+	c.DrawAuto(6);
+	const auto img = Render(c, t, "depth_equal_prepass");
+	EXPECT_RECT(img, 24, 24, 104, 104, {{0, 1, 0, 1}});
+}
+
+// A comparison sampler on a depth target: the left half is nearer than the reference, the right half is not.
+PSM_TEST(depth_compare_sampler) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536);
+	Cmd            c = Begin(t);
+	c.Depth(d, 64, 64, 7, true, true, 1.0f);
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	c.Depth(d, 64, 64, 7, true);
+	c.Scissor(0, 0, 32, 64);
+	Fill(c, {{0, 0, 0, 1}}, 0.25f);
+	c.Scissor(0, 0, 64, 64);
+	c.Barrier();
+	c.Cx(Pm4::DB_Z_INFO, 0u);
+	c.Cx(Pm4::DB_DEPTH_CONTROL, 0u);
+	auto sampler = SamplerSharp(false);
+	sampler.w[0] |= 1u << 12u; // DEPTH_COMPARE_FUNC less: reference < texel
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Quad(-1, -1, 1, 1), 6));
+	c.Ps(CONF_PS(ps_shadow), Words({W(TextureSharp(d, 64, 64, F32_FLOAT, 0x18)), W(sampler), W({0.5f})}));
+	c.DrawAuto(6);
+	const auto img = Render(c, t, "depth_compare_sampler");
+	EXPECT_RECT(img, 0, 0, 31, 64, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 33, 0, 64, 64, {{1, 1, 1, 1}});
+}
+
+// Stencil: the left half marks 1; then only where it is 1 is drawn green, where it is not blue.
+PSM_TEST(stencil_mark_and_test) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536), s = Alloc(256 * 256, 65536);
+	Cmd            c = Begin(t);
+	c.Depth(d, 64, 64, 7, true, false, 1.0f);
+	c.Cx(Pm4::DB_STENCIL_INFO, 1u | (0x18u << 4u));
+	c.Cx(Pm4::DB_STENCIL_READ_BASE, static_cast<uint32_t>(s >> 8u));
+	c.Cx(Pm4::DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(s >> 8u));
+	c.Cx(Pm4::DB_STENCIL_CLEAR, 0u);
+	c.Cx(Pm4::DB_RENDER_CONTROL, 3u); // clear depth and stencil
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	c.Cx(Pm4::DB_RENDER_CONTROL, 0u);
+	const auto stencil = [&](uint32_t func, uint32_t pass_op, uint32_t ref) {
+		c.Cx(Pm4::DB_DEPTH_CONTROL, 1u | (func << 8u) | (func << 20u) | (1u << 7u));
+		c.Cx(Pm4::DB_STENCIL_CONTROL, (pass_op << 4u) | (pass_op << 16u));
+		c.Cx(Pm4::DB_STENCILREFMASK, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+		c.Cx(Pm4::DB_STENCILREFMASK_BF, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+	};
+	stencil(7, 3, 1); // always, replace with the reference
+	c.Scissor(0, 0, 32, 64);
+	Fill(c, {{1, 0, 0, 1}}, 0.5f);
+	c.Scissor(0, 0, 64, 64);
+	stencil(2, 0, 1); // equal 1, keep
+	Fill(c, {{0, 1, 0, 1}}, 0.5f);
+	stencil(5, 0, 1); // not equal 1
+	Fill(c, {{0, 0, 1, 1}}, 0.5f);
+	const auto img = Render(c, t, "stencil_mark_and_test");
+	EXPECT_RECT(img, 0, 0, 32, 64, {{0, 1, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 64, {{0, 0, 1, 1}});
+}
+
+// Read-only depth: tested against while the pixel shader samples it.
+PSM_TEST(depth_test_and_sample) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64, Rgba16F);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536);
+	Cmd            c = Begin(t);
+	c.Depth(d, 64, 64, 7, true, true, 1.0f);
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	c.Depth(d, 64, 64, 7, true);
+	c.Scissor(0, 0, 32, 64);
+	Fill(c, {{0, 0, 0, 1}}, 0.25f);
+	c.Scissor(0, 0, 64, 64);
+	c.Barrier();
+	c.Depth(d, 64, 64, 1, false); // less, no write
+	c.Cx(Pm4::DB_DEPTH_VIEW, (1u << 24u) | (1u << 25u));
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Quad(-1, -1, 1, 1, 0.5f), 6));
+	c.Ps(CONF_PS(ps_tex), Words({W(TextureSharp(d, 64, 64, F32_FLOAT, 0x18, 4u | (4u << 3u) | (4u << 6u) | (1u << 9u))), W(SamplerSharp(false))}));
+	c.DrawAuto(6);
+	const auto img = Render(c, t, "depth_test_and_sample");
+	EXPECT_RECT(img, 0, 0, 32, 64, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 64, {{1, 1, 1, 1}});
+}
+
+// --- queues, GDS, predication ---------------------------------------------------------------------
+
+// The graphics queue waits (WAIT_REG_MEM) for a label the compute queue writes after its dispatch.
+PSM_TEST(queue_async_compute) {
+	CONF_START();
+	const uint64_t a = Alloc(4096), b = Alloc(4096), label = Alloc(8, 8);
+	Cmd            g;
+	g.w.insert(g.w.end(), {0xc0053c00u, 0x13u, static_cast<uint32_t>(label), static_cast<uint32_t>(label >> 32u), 0x55u, 0xffffffffu, 10u});
+	CopyCs(g, a, b, 1024, 0);
+	Cmd k;
+	k.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(a, 4, 1024, F32_UINT)), {60u}}), 64, 1, 1, 1);
+	k.Dispatch(16, 1, 1);
+	k.Label(label, 0x55u);
+	const uint64_t done = Alloc(8, 8);
+	g.Label(done, 0x66u);
+	Submit(g.w);
+	SubmitCompute(0, k.w);
+	PSM_CHECK(WaitValue(done, 0x66u));
+	PSM_CHECK(SubmitAndWait({}));
+	CpuReads(b, 4096);
+	int bad = 0;
+	for (uint32_t i = 0; i < 1024; i++) bad += HostAs<uint32_t>(b)[i] != 60 + i;
+	PSM_EQ(bad, 0);
+}
+
+PSM_TEST(gds_counter) {
+	CONF_START();
+	const uint64_t dst = Alloc(64);
+	Cmd            c;
+	c.Dma((2u << 29u) | (1u << 20u) | (1u << 31u), 5, 0, 4); // GDS dword 0 = 5
+	c.Cs(CONF_CS(cs_gds), {}, 64, 1, 1, 1);
+	c.Dispatch(4, 1, 1);
+	c.Barrier();
+	c.Dma((1u << 29u) | (1u << 31u), 0, dst, 4); // GDS -> memory
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(dst, 4);
+	PSM_EQ(*HostAs<uint32_t>(dst), 5u + 256u);
+}
+
+// SET_PREDICATION on a 64-bit value: draws are skipped when it says so.
+PSM_TEST(predication_bool) {
+	CONF_START();
+	const auto     t = NewTarget(32, 32);
+	const uint64_t yes[] = {1}, no[] = {0};
+	const uint64_t ay = Upload(yes, 8, 16), an = Upload(no, 8, 16);
+	Cmd            c = Begin(t);
+	const auto     predicate = [&](uint64_t a, uint32_t op, uint32_t condition) {
+		c.Packet(Pm4::IT_SET_PREDICATION, {(condition << 8u) | (op << 16u), static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u)});
+	};
+	Fill(c, {{0, 0, 0, 1}});
+	const auto draw = [&](uint32_t x, V4f colour) {
+		c.Scissor(x, 0, 16, 32);
+		c.Vs(CONF_VS(vs_full), W({0.0f}));
+		c.Ps(CONF_PS(ps_color), W({colour.v[0], colour.v[1], colour.v[2], colour.v[3]}));
+		c.w.insert(c.w.end(), {0xc0012d01u, 3u, 2u}); // DRAW_INDEX_AUTO with the predicate bit
+	};
+	predicate(ay, 3, 1);
+	draw(0, {{1, 0, 0, 1}});
+	predicate(an, 3, 1);
+	draw(16, {{0, 1, 0, 1}});
+	predicate(0, 0, 0);
+	const auto img = Render(c, t, "predication_bool");
+	EXPECT_RECT(img, 0, 0, 16, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 16, 0, 32, 32, {{0, 0, 0, 1}});
+}
+
+static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
+int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

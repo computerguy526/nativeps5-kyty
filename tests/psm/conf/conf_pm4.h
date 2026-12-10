@@ -35,7 +35,7 @@ inline T8 TextureSharp(uint64_t a, uint32_t w, uint32_t h, uint32_t format, uint
 	T8 t {};
 	t.w[0] = static_cast<uint32_t>(a >> 8u);
 	t.w[1] = static_cast<uint32_t>((a >> 40u) & 0xffu) | (format << 20u) | (((w - 1u) & 3u) << 30u);
-	t.w[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u) | (1u << 31u);
+	t.w[2] = ((w - 1u) >> 2u) | ((h - 1u) << 14u);
 	t.w[3] = dst_sel | (tile << 20u) | (9u << 28u);
 	return t;
 }

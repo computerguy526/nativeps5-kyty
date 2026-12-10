@@ -216,3 +216,108 @@
 	v_or_b32_e32 v3, v3, v0
 	buffer_store_dword v3, v2, s[0:3], 0 idxen
 	s_endpgm
+
+//@ cs_array_to_buffer   s[0:7] T# (2D array), s[8:11] V# dst (stride 16), s12 width, s13 slice, s14/s15 group id (8x8)
+	s_lshl_b32 s14, s14, 3
+	s_lshl_b32 s15, s15, 3
+	v_add_nc_u32_e32 v0, s14, v0
+	v_add_nc_u32_e32 v1, s15, v1
+	v_mov_b32_e32 v2, s13
+	image_load v[4:7], v[0:2], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY unorm
+	v_mul_lo_u32 v8, v1, s12
+	v_add_nc_u32_e32 v8, v8, v0
+	buffer_store_dwordx4 v[4:7], v8, s[8:11], 0 idxen
+	s_endpgm
+
+//@ cs_mip_to_buffer   s[0:7] T#, s[8:11] V# dst (stride 16), s12 width, s13 mip, s14/s15 group id (8x8)
+	s_lshl_b32 s14, s14, 3
+	s_lshl_b32 s15, s15, 3
+	v_add_nc_u32_e32 v0, s14, v0
+	v_add_nc_u32_e32 v1, s15, v1
+	v_mov_b32_e32 v2, s13
+	image_load_mip v[4:7], v[0:2], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	v_mul_lo_u32 v8, v1, s12
+	v_add_nc_u32_e32 v8, v8, v0
+	buffer_store_dwordx4 v[4:7], v8, s[8:11], 0 idxen
+	s_endpgm
+
+//@ cs_volume_to_buffer   s[0:7] T# (3D), s[8:11] V# dst (stride 16), s12 width, s13 z, s14/s15 group id (8x8)
+	s_lshl_b32 s14, s14, 3
+	s_lshl_b32 s15, s15, 3
+	v_add_nc_u32_e32 v0, s14, v0
+	v_add_nc_u32_e32 v1, s15, v1
+	v_mov_b32_e32 v2, s13
+	image_load v[4:7], v[0:2], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+	v_mul_lo_u32 v8, v1, s12
+	v_add_nc_u32_e32 v8, v8, v0
+	buffer_store_dwordx4 v[4:7], v8, s[8:11], 0 idxen
+	s_endpgm
+
+//@ cs_formatted   s[0:3] V# src (formatted), s[4:7] V# dst (stride 16), s8 group id (64 threads): dst[i] = src[i]
+	s_lshl_b32 s9, s8, 6
+	v_add_nc_u32_e32 v0, s9, v0
+	buffer_load_format_xyzw v[2:5], v0, s[0:3], 0 idxen
+	buffer_store_dwordx4 v[2:5], v0, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_gds   s0 group id (64 threads): every thread adds 1 to GDS dword 0
+	s_mov_b32 m0, 0x10000
+	v_mov_b32_e32 v1, 0
+	v_mov_b32_e32 v2, 1
+	ds_add_u32 v1, v2 gds
+	s_endpgm
+
+//@ ps_cube   s[0:7] T# (cube), s[8:11] S#, s12 face, m0 from s13: colour = the face at attr0.xy
+	s_mov_b32 m0, s13
+	v_interp_p1_f32_e32 v2, v0, attr0.x
+	v_interp_p1_f32_e32 v3, v0, attr0.y
+	v_interp_p2_f32_e32 v2, v1, attr0.x
+	v_interp_p2_f32_e32 v3, v1, attr0.y
+	v_add_f32_e32 v2, 1.0, v2
+	v_add_f32_e32 v3, 1.0, v3
+	v_mov_b32_e32 v4, s12
+	image_sample_lz v[5:8], v[2:4], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+	exp mrt0 v5, v6, v7, v8 done vm
+	s_endpgm
+
+//@ ps_shadow   s[0:7] T# depth, s[8:11] S# (compare), s12 reference, m0 from s13: colour = compare(attr0.xy)
+	s_mov_b32 m0, s13
+	v_interp_p1_f32_e32 v3, v0, attr0.x
+	v_interp_p1_f32_e32 v4, v0, attr0.y
+	v_interp_p2_f32_e32 v3, v1, attr0.x
+	v_interp_p2_f32_e32 v4, v1, attr0.y
+	v_mov_b32_e32 v2, s12
+	image_sample_c_lz v5, v[2:4], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+	v_mov_b32_e32 v6, 1.0
+	exp mrt0 v5, v5, v5, v6 done vm
+	s_endpgm
+
+//@ vs_rotate   s[8:11] V# stride 32, s12 cos, s13 sin: rotates the position around z, z += x * 0.1 (exact position across programs)
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	v_mul_f32_e32 v10, s12, v0
+	v_mul_f32_e32 v11, s13, v0
+	v_mul_f32_e32 v12, s13, v1
+	v_mul_f32_e32 v13, s12, v1
+	v_sub_f32_e32 v10, v10, v12
+	v_add_f32_e32 v11, v11, v13
+	v_mov_b32_e32 v14, 0x3dcccccd
+	v_mac_f32_e32 v2, v14, v10
+	exp pos0 v10, v11, v2, v3 done
+	exp param0 v10, v11, v2, v3
+	s_endpgm
+
+//@ vs_rotate2   vs_rotate with one more exported parameter (another program, the same position)
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	v_mul_f32_e32 v10, s12, v0
+	v_mul_f32_e32 v11, s13, v0
+	v_mul_f32_e32 v12, s13, v1
+	v_mul_f32_e32 v13, s12, v1
+	v_sub_f32_e32 v10, v10, v12
+	v_add_f32_e32 v11, v11, v13
+	v_mov_b32_e32 v14, 0x3dcccccd
+	v_mac_f32_e32 v2, v14, v10
+	v_mul_f32_e32 v20, v10, v11
+	v_add_f32_e32 v21, v20, v2
+	exp pos0 v10, v11, v2, v3 done
+	exp param0 v20, v21, v2, v3
+	s_endpgm
