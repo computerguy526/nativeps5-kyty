@@ -78,6 +78,10 @@ struct Surface {
 	uint64_t check_frame  = 0;
 	uint64_t use_tick     = 0;
 	uint64_t use_frame    = 0;
+	// A live target of another extent over the same tiling rows (dynamic resolution, a sub-rectangle):
+	// this texture is a copy of the shared texels, remade when the target was written.
+	uint64_t mirror_uid    = 0;
+	uint64_t mirror_serial = 0;
 	std::shared_ptr<const DetilePlan> plan;
 };
 
@@ -520,10 +524,15 @@ void Rename(Surface& s) {
 	(void)MakeTexture(s, s.usage);
 }
 
+bool CopyFromMirror(Surface& s);
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
 	if (s.texture == nil) {
+		return;
+	}
+	if (s.mirror_uid != 0 && CopyFromMirror(s)) {
 		return;
 	}
 	if (s.gpu_written && !g.rt_reupload && g.frame - s.write_frame < TargetQuiet) {
@@ -620,13 +629,15 @@ void CopyTexture(id<MTLTexture> from, id<MTLTexture> to) {
 	G().stats.recreates++;
 }
 
-// Level 0 of `from` into `to`, bit for bit, through a buffer (the formats differ).
+// Level 0 of `from` into `to`, bit for bit, through a buffer (the formats differ): the part both hold.
 void CopyReinterpret(const Surface& from, Surface& to) {
 	if (from.texture == nil || to.texture == nil) {
 		return;
 	}
-	const uint64_t row    = uint64_t {from.layout.width} * from.bytes;
-	const uint64_t slice  = row * from.layout.height;
+	const uint32_t width  = std::min(from.layout.width, to.layout.width);
+	const uint32_t height = std::min(from.layout.height, to.layout.height);
+	const uint64_t row    = uint64_t {width} * from.bytes;
+	const uint64_t slice  = row * height;
 	const uint32_t layers = std::min(from.layout.layers, to.layout.layers);
 	const uint32_t depth  = from.layout.volume ? from.layout.depth : 1;
 	Chunk*         chunk  = TakeChunk(slice * layers * depth);
@@ -635,7 +646,7 @@ void CopyReinterpret(const Surface& from, Surface& to) {
 	}
 	EndPass(EndReason::Blit);
 	id<MTLBlitCommandEncoder> blit = BlitEncoder();
-	const auto                size = MTLSizeMake(from.layout.width, from.layout.height, depth);
+	const auto                size = MTLSizeMake(width, height, depth);
 	for (uint32_t layer = 0; layer < layers; layer++) {
 		[blit copyFromTexture:from.texture
 		                 sourceSlice:layer
@@ -700,6 +711,45 @@ std::vector<std::unique_ptr<Surface>>* SurfacesAt(uint64_t address) {
 	return it != g.surfaces.end() ? &it->second : nullptr;
 }
 
+// A live target whose rows of blocks a T# of another extent shares (the same pitch): its texels are
+// where the T# says. nullptr: none (other memory layout: the memory was only reused).
+Surface* FindMirror(const Wanted& w) {
+	const auto* list = SurfacesAt(w.address);
+	if (list == nullptr || w.samples != 1 || w.layout.volume || w.layout.layout_levels != 1 ||
+	    w.format.block != 1) {
+		return nullptr;
+	}
+	Surface* live = nullptr;
+	for (const auto& p: *list) {
+		if (p->gpu_written && p->samples == 1 && !p->layout.volume && p->layout.layout_levels == 1 &&
+		    p->bytes == w.format.bytes && p->layout.tile == w.layout.tile &&
+		    TileGetTexturePitch(p->layout.format, p->layout.width, p->layout.tile) ==
+		        TileGetTexturePitch(w.layout.format, w.layout.width, w.layout.tile) &&
+		    (live == nullptr || p->write_serial > live->write_serial)) {
+			live = p.get();
+		}
+	}
+	return live;
+}
+
+bool CopyFromMirror(Surface& s) {
+	const auto* list = SurfacesAt(s.address);
+	for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+		const auto& live = *(*list)[i];
+		if (live.uid != s.mirror_uid || !live.gpu_written || live.texture == nil) {
+			continue;
+		}
+		if (s.mirror_serial != live.write_serial) {
+			s.mirror_serial = live.write_serial;
+			s.has_content   = true;
+			CopyReinterpret(live, s);
+		}
+		return true;
+	}
+	s.mirror_uid = 0;
+	return false;
+}
+
 // The surface a T# reads (or, storage, writes).
 Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 	auto&    g    = G();
@@ -753,7 +803,9 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 					        p->layout.width, p->layout.height, p->layout.layers,
 					        p->layout.layout_levels, p->pixel_format, p->bytes);
 				}
-				Unsupported("texture over a live target of another shape");
+				if (FindMirror(w) == nullptr || use.storage) {
+					Unsupported("texture over a live target of another shape");
+				}
 				break;
 			}
 		}
@@ -772,7 +824,13 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 			return nullptr;
 		}
 	}
-	auto& s = *best;
+	auto& s      = *best;
+	s.mirror_uid = 0;
+	if (!s.target && !use.storage) {
+		if (const auto* live = FindMirror(w); live != nullptr) {
+			s.mirror_uid = live->uid;
+		}
+	}
 	MTLTextureUsage usage = s.texture != nil ? s.usage : MTLTextureUsageShaderRead;
 	if (use.storage) {
 		if (!s.target) {

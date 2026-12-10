@@ -444,6 +444,36 @@ PSM_TEST(aliased_targets) {
 	PSM_CHECK(Submit());
 }
 
+PSM_TEST(a_smaller_texture_over_a_target_mirrors_it) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x2400000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width   = 320;
+	d.height  = 180;
+	const auto target = AcquireTarget(d);
+	auto*      pass   = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = target;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 0.0, 1.0, 0.0);
+	[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
+	MarkTargetWritten(d.address);
+	// 300 x 100 of the same 384-texel rows of blocks.
+	const auto t   = Tsharp(d.address, d.format, 300, 100, TileMode::kRenderTarget);
+	const auto ref = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(ref.texture != nil && ref.base != target && ref.texture.width == 300);
+	const auto copies = GetTextureStats().alias_copies;
+	(void)GetTexture(t.w, Sampled2D);
+	PSM_EQ(GetTextureStats().alias_copies, copies); // once per target write
+	const auto texels = ReadTexture(ref.texture, 4);
+	PSM_CHECK(texels[0] == 255 && texels[1] == 0 && texels[2] == 255 && texels[3] == 0);
+	PSM_CHECK(texels[(99 * 300 + 299) * 4] == 255);
+}
+
 PSM_TEST(null_textures) {
 	if (PsmTest::Device() == nil) {
 		return;
