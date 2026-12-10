@@ -465,23 +465,27 @@ struct InputFillSpan {
 // input whose producer the title dropped and whose placeholder (a shared default texture) reads as
 // zero: PPSA34056 under -noraytracing binds its black 3D default texture where the lit particle
 // programs read the per-emitter lighting volume that only ray-traced passes write.
+// KYTY_PS_INPUT_STANDIN_ONLY=<address> limits the entries to bindings of that placeholder.
 [[nodiscard]] inline std::vector<InputFillEntry> ParsePsInputStandIn(const char* text) {
 	return ParseInputFillCapped(text, 32);
 }
 
 // The entries of `list` that act on this draw's pixel program, in list order, at most one per slot
 // (the first listed entry of a slot wins): program, slot in range of the program's and the bound
-// images, slot read-only, gate (if any) open.
-template <typename Written, typename GateOpen>
+// images, slot read-only, gate (if any) open, and with `only` != 0 (KYTY_PS_INPUT_STANDIN_ONLY) the
+// slot's T# base (`base_of(slot)`) is that placeholder address.
+template <typename Written, typename GateOpen, typename BaseOf>
 [[nodiscard]] inline std::vector<size_t>
 PlanPsStandIns(const std::vector<InputFillEntry>& list, uint64_t program_hash, size_t program_images,
-               size_t bound_images, Written written, GateOpen gate_open) {
+               size_t bound_images, Written written, GateOpen gate_open, uint64_t only,
+               BaseOf base_of) {
 	std::vector<size_t> out;
 	for (size_t i = 0; i < list.size(); i++) {
 		const auto& entry = list[i];
 		if (entry.hash != program_hash || entry.slot >= program_images ||
 		    entry.slot >= bound_images || written(entry.slot) ||
-		    !(entry.gate.empty() || gate_open(entry.gate))) {
+		    !(entry.gate.empty() || gate_open(entry.gate)) ||
+		    (only != 0 && base_of(entry.slot) != only)) {
 			continue;
 		}
 		bool taken = false;

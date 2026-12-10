@@ -2769,8 +2769,11 @@ bool RenderExecutor::TakeStoredTextureSet(const ShaderRecompiler::IR::CompiledSh
 // whose placeholder reads as zero (PPSA34056 under -noraytracing: the lit particle programs read
 // their per-emitter lighting volume from the black 3D default texture, so dust and smoke puffs come
 // out black). One "[rydust] ps-input-standin PS" line per entry at its first use, then every 65536th.
-// KYTY_PS_STANDIN_CENSUS=<hex guest address> (diagnostic, default off): one line per (pixel program,
-// slot) whose read-only image T# has that base address, listed or not.
+// KYTY_PS_INPUT_STANDIN_ONLY=<hex guest address> (optional): an entry acts only on a binding whose T#
+// base is that address (the placeholder), never on a real image the producer wrote (a run where the
+// title does write the input keeps it). KYTY_PS_STANDIN_CENSUS=<hex guest address> (diagnostic,
+// default off): one line per (pixel program, slot) whose read-only image T# has that base address,
+// listed or not.
 static std::vector<MetaReadState::InputFillEntry>& PsStandIns() {
 	static std::vector<MetaReadState::InputFillEntry> entries = [] {
 		const char* text = std::getenv("KYTY_PS_INPUT_STANDIN");
@@ -2783,6 +2786,14 @@ static std::vector<MetaReadState::InputFillEntry>& PsStandIns() {
 		return MetaReadState::ParsePsInputStandIn(text);
 	}();
 	return entries;
+}
+
+static uint64_t PsStandInOnlyAddress() {
+	static const uint64_t address = [] {
+		const char* value = std::getenv("KYTY_PS_INPUT_STANDIN_ONLY");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
+	}();
+	return address;
 }
 
 static uint64_t PsStandInCensusAddress() {
@@ -2857,7 +2868,10 @@ void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderI
 	const auto plan = MetaReadState::PlanPsStandIns(
 	    list, program.shader_hash, count, snapshot.images.size(),
 	    [&](uint32_t slot) { return program.info.images[slot].written; },
-	    [&](const std::string& gate) { return PsStandInGateOpen(gate, frame); });
+	    [&](const std::string& gate) { return PsStandInGateOpen(gate, frame); },
+	    PsStandInOnlyAddress(), [&](uint32_t slot) {
+		    return DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[slot]).Base40();
+	    });
 	if (plan.empty()) {
 		return;
 	}

@@ -5,7 +5,8 @@
 //  1. The list parser: the KYTY_CS_INPUT_FILL item syntax (words, layer range, gate), malformed
 //     items, the 32-entry cap (the compute lists keep their 16).
 //  2. The plan: which entries act on a draw's pixel program (program, slot in range of the
-//     program's and the bound images, read-only slot, gate), one entry per slot (first wins).
+//     program's and the bound images, read-only slot, gate, placeholder address with
+//     KYTY_PS_INPUT_STANDIN_ONLY), one entry per slot (first wins).
 //  3. A model of the substitution over a frame: listed bindings read the stand-in, every other
 //     binding (other slots, other programs, and the same guest image bound elsewhere) keeps the
 //     image its T# names; closing the gate restores the T#'s image.
@@ -83,10 +84,12 @@ void ParseChecks() {
 }
 
 std::vector<size_t> Plan(const std::vector<InputFillEntry>& list, uint64_t ps, size_t images,
-                         size_t bound, uint32_t written_mask, bool gate_open) {
+                         size_t bound, uint32_t written_mask, bool gate_open, uint64_t only = 0,
+                         const std::vector<uint64_t>* bases = nullptr) {
 	return MetaReadState::PlanPsStandIns(
 	    list, ps, images, bound, [&](uint32_t slot) { return ((written_mask >> slot) & 1u) != 0; },
-	    [&](const std::string&) { return gate_open; });
+	    [&](const std::string&) { return gate_open; }, only,
+	    [&](uint32_t slot) { return bases != nullptr ? (*bases)[slot] : uint64_t {0}; });
 }
 
 void PlanChecks() {
@@ -108,6 +111,16 @@ void PlanChecks() {
 	{
 		const auto p = Plan(list, kPsA, 9, 9, 1u << 8, false);
 		CHECK(p.size() == 1 && p[0] == 1);
+	}
+	// KYTY_PS_INPUT_STANDIN_ONLY: only slots whose T# base is the placeholder.
+	{
+		std::vector<uint64_t> bases(9, 0x4000cc0000ull);
+		bases[4] = 0x4000aa0000ull; // the placeholder at slot 4, a real image at slot 8
+		const auto p = Plan(list, kPsA, 9, 9, 0, false, 0x4000aa0000ull, &bases);
+		CHECK(p.size() == 1 && p[0] == 1);
+		bases[8] = 0x4000aa0000ull;
+		CHECK(Plan(list, kPsA, 9, 9, 0, false, 0x4000aa0000ull, &bases).size() == 2);
+		CHECK(Plan(list, kPsA, 9, 9, 0, false, 0x4000dd0000ull, &bases).empty());
 	}
 	// Other programs: only their own entries.
 	{
