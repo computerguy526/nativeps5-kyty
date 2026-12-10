@@ -121,9 +121,8 @@ struct BufferRef {
 // Before the first Resolve. queue: gets the residency sets (nil: the caller attaches them).
 void Init(id<MTLDevice> device, id<MTLCommandQueue> queue);
 void Shutdown();
-// Windows are hazard-tracked by Metal unless this is set before Init (or NPS5_PSM_UNTRACKED=1):
-// set it once psm_sync orders every guest buffer access itself. Tracking sees buffer bindings
-// only, never BDA or argument-buffer pointers.
+// Windows are hazard-tracked by Metal only without psm_sync's fences (NPS5_PSM_FENCES=0 or
+// NPS5_PSM_UNTRACKED=0): tracking sees buffer bindings only, never BDA or argument-buffer pointers.
 void SetUntracked(bool untracked);
 
 // --- guest range -> buffer ----------------------------------------------------------------------

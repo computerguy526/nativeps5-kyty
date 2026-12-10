@@ -295,7 +295,7 @@ uint64_t              g_bda_generation = 0;
 bool                  g_bda_scan       = true; // once a frame
 std::vector<uint64_t> g_bda_todo; // guest addresses of pieces without a window (untouched so far)
 size_t                g_bda_cursor = 0;
-constexpr uint32_t    BdaScanPerFrame = 4;
+constexpr uint32_t    BdaScanPerFrame = 32;
 
 void BdaUseChunk(uint64_t chunk) {
 	if (g_bda_flat || g_bda_chunk_used[chunk]) return;
@@ -460,7 +460,7 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 		// The mapping grew since the slot's window was made: both stay.
 		const uint64_t lo = std::max(slot, Down(run_base, HostPage));
 		const uint64_t hi = std::min(slot + SlotBytes, Up(run_end, HostPage));
-		return MakeWindow(lo, hi, false);
+		if (auto* w = MakeWindow(lo, hi, false); w != nullptr) return w;
 	}
 	Window* found = nullptr;
 	for (auto* w: g_cross) {
@@ -473,6 +473,8 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 		const uint64_t lo = std::max(Down(address, CrossAlign), Down(run_base, HostPage));
 		const uint64_t hi = std::min(Up(end, CrossAlign), Up(run_end, HostPage));
 		found             = MakeWindow(lo, hi, true);
+		// Something in there cannot be shared: just the pages asked for.
+		if (found == nullptr) found = MakeWindow(Down(address, HostPage), Up(end, HostPage), true);
 	}
 	if (found != nullptr) g_mru[g_mru_next++ & 3u] = found;
 	return found;
@@ -797,7 +799,9 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	if (g_device != nil) return;
 	g_device = device;
 	g_queue  = queue;
-	if (EnvOn("NPS5_PSM_UNTRACKED", false)) g_untracked = true;
+	// psm_sync's fences order every encoder, and shaders reach the windows through pointers Metal does
+	// not see: its own tracking would only add barriers.
+	g_untracked  = EnvOn("NPS5_PSM_UNTRACKED", g_untracked || EnvOn("NPS5_PSM_FENCES", true));
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", true);
 	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
 	g_max_window = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_WINDOW_MB", 1024), device.maxBufferLength);
@@ -985,19 +989,22 @@ void CreateBdaTable() {
 // Whether the guest touched any page of [lo, hi): an untouched one would be filled with zeroes and
 // wired for nothing.
 bool Touched(uint64_t lo, uint64_t hi) {
-	char           pages[SlotBytes / HostPage];
-	const uint64_t size = hi - lo;
-	if (size > SlotBytes || ::mincore(Guest::Ptr<void>(lo), size, pages) != 0) return true;
-	for (uint64_t i = 0; i < size / HostPage; i++) {
-		if ((pages[i] & (MINCORE_INCORE | MINCORE_REFERENCED | MINCORE_MODIFIED | MINCORE_PAGED_OUT)) != 0) {
-			return true;
+	constexpr uint64_t step = uint64_t {1} << 20u; // small steps: a touched page answers slowly
+	char               pages[step / HostPage];
+	for (uint64_t at = lo; at < hi; at += step) {
+		const uint64_t size = std::min(step, hi - at);
+		if (::mincore(Guest::Ptr<void>(at), size, pages) != 0) return true;
+		for (uint64_t i = 0; i < size / HostPage; i++) {
+			if ((pages[i] & (MINCORE_INCORE | MINCORE_REFERENCED | MINCORE_MODIFIED | MINCORE_PAGED_OUT)) != 0) {
+				return true;
+			}
 		}
 	}
 	return false;
 }
 
 // Makes the slot windows of guest memory the game has touched: everything at the first call, then a
-// few pieces a frame (asking costs tens of microseconds a piece). g_win_lock held.
+// few pieces a frame (asking costs up to 20 us a piece). g_win_lock held.
 void BdaMapTouched() {
 	const auto generation = g_map_generation.load(std::memory_order_acquire);
 	const bool first      = g_bda_generation == 0;

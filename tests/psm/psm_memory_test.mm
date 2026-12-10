@@ -6,6 +6,7 @@
 #include "psm_test.h"
 
 #include <signal.h>
+#include <thread>
 
 namespace Guest {
 uint64_t g_bias = 0;
@@ -23,11 +24,12 @@ constexpr uint64_t Base = 0x200000000ull;
 
 std::atomic<uint64_t> g_tick {1}, g_done {0};
 std::atomic<int>      g_traps {0}, g_waits {0};
+bool                  g_trap_fail = false;
 
 void Trap(int sig, siginfo_t* info, void*) {
 	const auto host = reinterpret_cast<uint64_t>(info->si_addr);
 	g_traps++;
-	if (g_traps < 100000 && host >= Guest::g_bias && M::HandleFault(host - Guest::g_bias, true)) return;
+	if (g_traps < 10000000 && host >= Guest::g_bias && M::HandleFault(host - Guest::g_bias, true)) return;
 	signal(sig, SIG_DFL);
 }
 
@@ -345,6 +347,55 @@ void TestUpload(Gpu& gpu) {
 	(void)gpu;
 }
 
+// Guest threads map, unmap and store while the recording thread resolves and asks for versions.
+void TestThreads() {
+	std::atomic<bool>     stop {false};
+	std::atomic<uint64_t> stores {0}, maps {0};
+	const uint64_t        a = Base + 1024 * MB, b = Base + 1280 * MB;
+	MapGuest(a, 32 * MB);
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 2; t++) {
+		threads.emplace_back([&, t] {
+			for (uint64_t i = 0; !stop; i++) {
+				Words(a + ((i * 7919 + uint64_t(t) * 4096) * 64) % (32 * MB))[0] = uint32_t(i);
+				stores++;
+			}
+		});
+	}
+	threads.emplace_back([&] {
+		for (uint64_t i = 0; !stop; i++) {
+			const uint64_t at = b + (i % 4) * 8 * MB, bytes = (1 + i % 3) * MB;
+			MapGuest(at, bytes);
+			Words(at)[0] = 1;
+			UnmapGuest(at, bytes);
+			maps++;
+		}
+	});
+	uint64_t       sum = 0, last = 0, frames = 0;
+	const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 700000000ull;
+	while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end) {
+		for (int i = 0; i < 64; i++) {
+			const auto v = M::Version(a, 32 * MB);
+			if (v < last) g_trap_fail = true;
+			last = v;
+			const auto r = M::Resolve(b + uint64_t(i) * MB / 2, 4096);
+			sum += r.gpu_address + M::Resolve(a + uint64_t(i) * 65536, MB, M::Access::Write).size;
+		}
+		(void)M::BdaPageTable();
+		M::CommitResidency();
+		g_done = g_tick.fetch_add(1);
+		M::FrameEnd();
+		frames++;
+	}
+	stop = true;
+	for (auto& t: threads) t.join();
+	CHECK(!g_trap_fail);
+	CHECK(stores > 1000 && maps > 10 && frames > 2);
+	std::printf("threads: %llu stores, %llu maps, %llu frames, %d traps (%llu)\n", stores.load(), maps.load(),
+	            frames, g_traps.load(), sum & 1u);
+	UnmapGuest(a, 32 * MB);
+}
+
 void Speed() {
 	const uint64_t n     = 1000000;
 	uint64_t       sum   = 0;
@@ -423,6 +474,7 @@ PSM_TEST(guest_memory) {
 	ResidencySpeed("static, with the BDA table", M::ResidencyClass::Static);
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
 	TestUpload(gpu);
+	TestThreads();
 	Speed();
 	char line[512];
 	M::FormatStats(line, sizeof(line), 1);
