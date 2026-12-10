@@ -635,6 +635,12 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	if (mesh && indirect) {
+		// The engine's per-flip draw with fewer indices than one primitive: it draws nothing,
+		// whatever its record holds (host_gpu/renderer/meshIndirect.h AlwaysEmpty).
+		if (indexed && args.index_buffer_size != 0 &&
+		    vertex_info.mesh.InputPrimitiveCount(args.index_buffer_size) == 0) {
+			return true;
+		}
 		return false; // the caller reads the record on the CPU
 	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
