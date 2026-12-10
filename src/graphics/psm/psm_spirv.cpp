@@ -1116,6 +1116,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			               " loops (" + std::to_string(scan.loops) + " in the SPIR-V)";
 			return result;
 		}
+		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
 		if (constant_pointers) {
@@ -1301,6 +1302,132 @@ uint32_t MslResetLoopBudget(std::string& msl, uint32_t total) {
 		msl.insert(heads[i], std::string(indent, ' ') + name + " = " + std::to_string(each) + "u;\n");
 	}
 	return static_cast<uint32_t>(heads.size());
+}
+
+uint32_t MslGroupPages(std::string& msl) {
+	constexpr uint32_t    PageBytes = 16384, MinReads = 3;
+	const std::string     call = " = get_bda_pointer(", table = ", (*spvDescriptorSet0.bda_pagetable), ";
+	std::vector<std::string> lines;
+	for (size_t pos = 0; pos < msl.size();) {
+		auto end = msl.find('\n', pos);
+		if (end == std::string::npos) end = msl.size();
+		lines.push_back(msl.substr(pos, end - pos));
+		pos = end + 1;
+	}
+	struct Read {
+		size_t      line = 0, indent = 0;
+		std::string name, base, tail; // tail: ", <table>, <fault buffer>);"
+		uint32_t    offset = 0;
+	};
+	// "ulong _1 = get_bda_pointer(<base> + 8ul, <table>, <fault buffer>);"
+	const auto parse = [&](size_t i, Read& r) {
+		const auto& line = lines[i];
+		r.indent         = line.find_first_not_of(' ');
+		if (r.indent == std::string::npos || line.compare(r.indent, 6, "ulong ") != 0) return false;
+		const auto at = line.find(call), end = line.find(table);
+		if (at == std::string::npos || end == std::string::npos || !line.ends_with(");")) return false;
+		r.line = i;
+		r.name = line.substr(r.indent + 6, at - r.indent - 6);
+		r.tail = line.substr(end);
+		r.base = line.substr(at + call.size(), end - at - call.size());
+		r.offset = 0;
+		const auto plus = r.base.rfind(" + ");
+		if (plus != std::string::npos && r.base.ends_with("ul")) {
+			const auto digits = r.base.substr(plus + 3, r.base.size() - plus - 5);
+			if (!digits.empty() && digits.size() < 6 && digits.find_first_not_of("0123456789") == std::string::npos) {
+				r.offset = static_cast<uint32_t>(std::strtoul(digits.c_str(), nullptr, 10));
+				r.base.resize(plus);
+				if (r.base.starts_with("(") && r.base.ends_with(")")) { // one pair around all of it
+					int    depth = 0;
+					size_t k     = 0;
+					for (; k < r.base.size(); k++) {
+						depth += r.base[k] == '(' ? 1 : r.base[k] == ')' ? -1 : 0;
+						if (depth == 0) break;
+					}
+					if (k + 1 == r.base.size()) r.base = r.base.substr(1, r.base.size() - 2);
+				}
+			}
+		}
+		return true;
+	};
+	// Whether a line keeps the reads before and after it in one straight run with the same base.
+	const auto passes = [&](const std::string& line, size_t indent, const std::string& base) {
+		const auto first = line.find_first_not_of(' ');
+		if (first == std::string::npos) return true;
+		if (first < indent) return false;
+		const auto body = std::string_view(line).substr(first);
+		for (const char* word: {"break;", "continue;", "return", "discard_fragment", "for (", "while (", "switch ("}) {
+			if (body.find(word) != std::string_view::npos) return false;
+		}
+		if (body == "do") return false;
+		const auto name = body.substr(0, body.find_first_not_of("_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+		const auto after = body.substr(name.size());
+		if (!name.empty() && !after.starts_with(" _")) { // not a declaration: something is assigned (or called)
+			for (size_t at = 0; (at = base.find(name, at)) != std::string::npos; at += name.size()) {
+				const bool start = at == 0 || !WordChar(base[at - 1]);
+				const bool stop  = at + name.size() >= base.size() || !WordChar(base[at + name.size()]);
+				if (start && stop) return false;
+			}
+		}
+		return true;
+	};
+	uint32_t                                             groups = 0;
+	std::unordered_map<size_t, std::vector<std::string>> before;
+	std::unordered_map<size_t, std::string>              changed;
+	for (size_t i = 0; i < lines.size(); i++) {
+		Read first;
+		if (changed.contains(i) || !parse(i, first)) continue;
+		std::vector<Read> reads {first};
+		for (size_t j = i + 1; j < lines.size(); j++) {
+			Read next;
+			if (parse(j, next)) {
+				if (next.indent == first.indent && next.base == first.base && next.tail == first.tail && !changed.contains(j)) reads.push_back(next);
+				if (next.indent < first.indent) break;
+				continue;
+			}
+			if (!passes(lines[j], first.indent, first.base)) break;
+		}
+		uint32_t low = first.offset, high = first.offset;
+		for (const auto& r: reads) {
+			low  = std::min(low, r.offset);
+			high = std::max(high, r.offset);
+		}
+		if (reads.size() < MinReads || high - low >= PageBytes) continue;
+		const auto n = std::to_string(groups++), pad = std::string(first.indent, ' '), span = std::to_string(high - low);
+		before[i] = {
+		    pad + "const ulong psm_lo" + n + " = (" + first.base + ") + " + std::to_string(low) + "ul;",
+		    pad + "const ulong psm_first" + n + call + "psm_lo" + n + first.tail,
+		    pad + "ulong psm_last" + n + " = psm_first" + n + ";",
+		    pad + "if ((uint(psm_lo" + n + ") & 16383u) + " + span + "u > 16383u)",
+		    pad + "{",
+		    pad + "    const ulong psm_end" + n + call + "psm_lo" + n + " + " + span + "ul" + first.tail,
+		    pad + "    psm_last" + n + " = psm_end" + n + " != 0ul ? psm_end" + n + " - " + span + "ul : 0ul;",
+		    pad + "}",
+		};
+		for (const auto& r: reads) {
+			changed[r.line] = pad + "ulong " + r.name + " = psm_in_page(psm_first" + n + ", psm_last" + n + ", uint(psm_lo" + n + ") & 16383u, " +
+			                  std::to_string(r.offset - low) + "u);";
+		}
+	}
+	const std::string use = "using namespace metal;\n";
+	if (groups == 0 || msl.find(use) == std::string::npos) return 0;
+	std::string out;
+	out.reserve(msl.size() + 4096);
+	for (size_t i = 0; i < lines.size(); i++) {
+		if (const auto b = before.find(i); b != before.end()) {
+			for (const auto& line: b->second) out += line + "\n";
+		}
+		const auto c = changed.find(i);
+		out += (c != changed.end() ? c->second : lines[i]) + "\n";
+	}
+	// `first`/`last`: the GPU address the guest pointer psm_lo has by its own page's entry / by that
+	// of the page the last read is on; 0: the page is missing. The reads span less than a page.
+	out.insert(out.find(use) + use.size(),
+	           "static inline __attribute__((always_inline)) ulong psm_in_page(ulong first, ulong last, uint offset, uint d)\n"
+	           "{\n    const ulong page = offset + d < 16384u ? first : last;\n"
+	           "    return page != 0ul ? page + ulong(d) : 0ul;\n}\n");
+	msl = std::move(out);
+	return groups;
 }
 
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs) {

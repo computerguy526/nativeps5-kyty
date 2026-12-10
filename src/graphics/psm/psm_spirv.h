@@ -186,6 +186,11 @@ void SetGraphicsLoopBudget(uint32_t iterations);
 // Returns the loops found.
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
 
+// A step of SpirvToMsl (tests): three or more reads in a row off one guest pointer look the page table
+// up once or twice (the first and the last read's page), as far as no read may be skipped in between.
+// The same pages are asked for, so the same ones are noted as missing. Returns the groups found.
+uint32_t MslGroupPages(std::string& msl);
+
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);
 bool MslRectList(std::string& msl);
