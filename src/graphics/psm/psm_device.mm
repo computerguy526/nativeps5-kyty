@@ -192,6 +192,9 @@ void PerfLine() {
 	if (Sync::FormatStats(line, sizeof(line)) > 0) {
 		std::fprintf(stderr, "[psm] sync: %s\n", line);
 	}
+	if (FormatTextureStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] tex: %s\n", line);
+	}
 	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] mem: %s\n", line);
 	}
