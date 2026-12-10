@@ -373,6 +373,7 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 	}
 	if (out.unknown_access) { // stores through guest pointers: any range
 		Memory::MarkGpuWrittenAnywhere();
+		Sync::NotePointerWrites();
 	}
 	return true;
 }

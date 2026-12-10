@@ -58,7 +58,8 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
-	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, gpu_ns {0}, cb_errors {0};
+	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, gpu_ns {0}, cb_errors {0},
+	    ptr_reads {0}, ptr_ticks {0};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -1093,8 +1094,31 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 
 // --- CPU readback -----------------------------------------------------------------------------
 
+static std::atomic<uint64_t> g_pointer_tick {0}; // the newest tick that stores through pointers
+
+void NotePointerWrites() {
+	g_pointer_tick.store(CurrentTick(), std::memory_order_relaxed);
+}
+
+// The tick a CPU read must wait for because of pointer stores, 0: none (or only counted).
+static uint64_t PointerWriteTick() noexcept {
+	const auto tick = g_pointer_tick.load(std::memory_order_relaxed);
+	if (tick == 0 || IsFree(tick)) {
+		return 0;
+	}
+	static std::atomic<uint64_t> counted {0};
+	auto&                        stats = S().stats;
+	stats.ptr_reads.fetch_add(1, std::memory_order_relaxed);
+	if (counted.exchange(tick, std::memory_order_relaxed) != tick) {
+		stats.ptr_ticks.fetch_add(1, std::memory_order_relaxed);
+	}
+	static const bool wait = EnvBool("NPS5_PSM_PTR_WAIT", false);
+	return wait ? tick : 0;
+}
+
 bool OnCpuRead(uint64_t address, uint64_t size) {
-	const auto tick = Memory::GpuWriteTick(address, size);
+	const auto known = Memory::GpuWriteTick(address, size);
+	const auto tick  = std::max(known, PointerWriteTick());
 	if (tick == 0 || IsFree(tick)) {
 		return false;
 	}
@@ -1105,7 +1129,7 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 		        static_cast<unsigned long long>(tick),
 		        static_cast<unsigned long long>(CurrentTick()));
 	}
-	if (size <= 8u) {
+	if (size <= 8u && known != 0) {
 		auto&           s = S();
 		std::lock_guard lock(s.labels_mutex);
 		if (s.labels.size() < 65536) {
@@ -1128,7 +1152,7 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 }
 
 bool GpuWritePending(uint64_t address, uint64_t size) noexcept {
-	const auto tick = Memory::GpuWriteTick(address, size);
+	const auto tick = std::max(Memory::GpuWriteTick(address, size), PointerWriteTick());
 	return tick != 0 && !IsFree(tick);
 }
 
@@ -1217,6 +1241,8 @@ Stats GetStats() noexcept {
 	r.label_fills     = a.label_fills.load();
 	r.gpu_ns          = a.gpu_ns.load();
 	r.cb_errors       = a.cb_errors.load();
+	r.ptr_reads       = a.ptr_reads.load();
+	r.ptr_ticks       = a.ptr_ticks.load();
 	return r;
 }
 
@@ -1282,6 +1308,8 @@ int FormatStats(char* out, int size) {
 	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
 	    static_cast<unsigned long long>(now.copies_gpu - old.copies_gpu),
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
+	add(" ptr %llu/%llu", static_cast<unsigned long long>(now.ptr_reads - old.ptr_reads),
+	    static_cast<unsigned long long>(now.ptr_ticks - old.ptr_ticks));
 	if (now.cb_errors != 0) {
 		add(" | CB ERRORS %llu", static_cast<unsigned long long>(now.cb_errors));
 	}

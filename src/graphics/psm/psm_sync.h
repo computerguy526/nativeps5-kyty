@@ -140,6 +140,11 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 bool OnCpuRead(uint64_t address, uint64_t size);
 // Whether uncompleted GPU work writes the range (no wait; any thread).
 [[nodiscard]] bool GpuWritePending(uint64_t address, uint64_t size) noexcept;
+// The binder: a recorded stage stores through guest pointers, to any range until its tick
+// completed. Both functions above then count the read ("ptr <reads>/<ticks>" in the sync line:
+// <ticks> is how many waits it would cost). They treat it as GPU-written only with
+// NPS5_PSM_PTR_WAIT=1 (default 0: such a read may see bytes the GPU has not written yet).
+void NotePointerWrites();
 
 // --- GDS --------------------------------------------------------------------------------------
 inline constexpr uint64_t GdsBytes = 64u * 1024u;
@@ -173,6 +178,7 @@ struct Stats {
 	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0, writes_cpu = 0, label_fills = 0;
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
+	uint64_t ptr_reads = 0, ptr_ticks = 0; // NotePointerWrites
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;

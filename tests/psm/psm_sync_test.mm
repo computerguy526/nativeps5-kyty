@@ -359,6 +359,24 @@ PSM_TEST(draw_reads_keep_their_bytes_from_a_later_fill) {
 	PSM_EQ(*Word((1u << 20u) + 1024), 1u);
 }
 
+PSM_TEST(reads_behind_pointer_stores_are_counted) {
+	if (!Start()) return;
+	Sync::WaitIdle();
+	const auto s0 = Sync::GetStats();
+	PSM_CHECK(!Sync::OnCpuRead(Base + 64, 4)); // nothing in flight
+	PSM_EQ(Sync::GetStats().ptr_reads, s0.ptr_reads);
+	(void)CommandBuffer();
+	Sync::NotePointerWrites();
+	PSM_CHECK(!Sync::OnCpuRead(Base + 64, 4)); // NPS5_PSM_PTR_WAIT is off: counted, not waited for
+	PSM_CHECK(!Sync::GpuWritePending(Base + 4096, 4));
+	const auto s1 = Sync::GetStats();
+	PSM_EQ(s1.ptr_reads - s0.ptr_reads, uint64_t {2});
+	PSM_EQ(s1.ptr_ticks - s0.ptr_ticks, uint64_t {1}); // one wait would have served both
+	Sync::WaitIdle();
+	PSM_CHECK(!Sync::OnCpuRead(Base + 64, 4));
+	PSM_EQ(Sync::GetStats().ptr_reads, s1.ptr_reads);
+}
+
 PSM_TEST(gds_fill_copy_read) {
 	if (!Start()) return;
 	Sync::FillBuffer(16, 64, 0x01020304u, true);
