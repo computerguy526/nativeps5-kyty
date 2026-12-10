@@ -5,6 +5,9 @@
 // psm-src: src/graphics/psm/psm_sync.mm
 // psm-src: src/graphics/psm/psm_bind.mm
 // psm-src: src/graphics/psm/psm_compute.mm
+// psm-src: src/graphics/psm/psm_cache.cpp
+// psm-src: src/graphics/psm/psm_cache_run.cpp
+// psm-flags: -DXXH_INLINE_ALL
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
