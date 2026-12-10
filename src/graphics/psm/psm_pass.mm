@@ -39,11 +39,34 @@ struct OpenPass {
 	Attached   stencil;
 	ActivePass active;
 	uint32_t   draws = 0;
+	// The targets of the draw that began it (pass prediction): their key, and whether a draw used
+	// an attachment beyond them.
+	uint64_t requested_key = 0;
+	PassInfo requested;
+	bool     predicted  = false;
+	bool     extra_used = false;
+};
+
+// Pass prediction (NPS5_PSM_PREDICT, default on): when the pass begun by targets P was followed
+// twice, directly, by one whose targets contain P (a depth-only pass then colour + depth, colour
+// only then colour + depth), the next pass that P begins attaches the bigger set at once: one pass
+// instead of two, no store + load of P between them. Attachments nothing writes are not stored, so
+// a wrong guess costs their loads once, and is forgotten.
+struct Follow {
+	PassInfo next;
+	uint64_t next_key = 0;
+	uint32_t hits     = 0;
+	uint32_t misses   = 0;
 };
 
 OpenPass     g_pass;
 PassCounters g_counters;
 EndReason    g_pending_reason = EndReason::Other;
+
+std::unordered_map<uint64_t, Follow> g_follow;
+// Textures the draw being prepared samples (NoteSampled since the last BeginOrContinue).
+__unsafe_unretained id<MTLTexture> g_sampled[32];
+uint32_t                           g_sampled_count = 0;
 uint64_t     g_serial         = 0;
 
 // NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
@@ -238,6 +261,131 @@ void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture,
 	a.storeAction = MTLStoreActionUnknown;
 }
 
+bool Predict() {
+	static const bool on = EnvBool("NPS5_PSM_PREDICT", true);
+	return on;
+}
+
+uint64_t TargetsKey(const PassInfo& pass) {
+	uint64_t   h   = 0xcbf29ce484222325ull;
+	const auto mix = [&h](uint64_t v) {
+		h = (h ^ v) * 0xff51afd7ed558ccdull;
+		h ^= h >> 32u;
+	};
+	mix(pass.width | (uint64_t {pass.height} << 32u));
+	mix(pass.layers | (uint64_t {pass.formats.samples} << 32u));
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& c = pass.color[slot];
+		if (c.bound) {
+			mix(c.surface.address);
+			mix(slot | (uint64_t {c.mip} << 8u) | (uint64_t {c.base_layer} << 16u) |
+			    (uint64_t {c.pixel_format} << 32u));
+		}
+	}
+	if (pass.depth.bound) {
+		mix(pass.depth.surface.address + 1u);
+		mix(pass.depth.base_layer | (pass.depth.has_stencil ? 1u << 31u : 0u));
+	}
+	return h;
+}
+
+// Every target of `small` is one of `big`, and big has more.
+bool Contains(const PassInfo& big, const PassInfo& small) {
+	if (big.width != small.width || big.height != small.height || big.layers != small.layers ||
+	    big.formats.samples != small.formats.samples) {
+		return false;
+	}
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& a = small.color[slot];
+		const auto& b = big.color[slot];
+		if (a.bound && (!b.bound || a.surface.address != b.surface.address || a.mip != b.mip ||
+		                a.base_layer != b.base_layer || a.layer_count != b.layer_count ||
+		                a.pixel_format != b.pixel_format)) {
+			return false;
+		}
+	}
+	const auto& a = small.depth;
+	const auto& b = big.depth;
+	if (a.bound && (!b.bound || a.surface.address != b.surface.address ||
+	                a.base_layer != b.base_layer || a.layer_count != b.layer_count ||
+	                a.pixel_format != b.pixel_format || (a.has_stencil && !b.has_stencil))) {
+		return false;
+	}
+	return big.color_mask != small.color_mask || a.bound != b.bound ||
+	       a.has_stencil != b.has_stencil;
+}
+
+// `pass` follows the open pass directly.
+void Learn(const PassInfo& pass) {
+	const auto& open = g_pass;
+	if (!Predict() || open.predicted || !Contains(pass, open.requested) ||
+	    (!open.requested.depth.bound && (pass.depth.depth_clear || pass.depth.stencil_clear))) {
+		return;
+	}
+	if (g_follow.size() > 512) {
+		g_follow.clear();
+	}
+	auto&      follow = g_follow[open.requested_key];
+	const auto key    = TargetsKey(pass);
+	follow.hits       = follow.next_key == key ? follow.hits + 1 : 1;
+	follow.next_key   = key;
+	follow.next       = pass;
+}
+
+// The set to begin for a draw with `pass`: true when it is bigger.
+bool PredictPass(const PassInfo& pass, uint64_t key, PassInfo& out) {
+	// A full list: what else the draw samples is not known.
+	if (!Predict() || pass.full_overwrite || g_sampled_count >= 32) {
+		return false;
+	}
+	const auto it = g_follow.find(key);
+	if (it == g_follow.end() || it->second.hits < 2 || it->second.misses >= 4 ||
+	    !Contains(it->second.next, pass)) {
+		return false;
+	}
+	out                  = it->second.next;
+	out.full_overwrite   = false;
+	const auto sampled   = [](uint64_t address) {
+		id<MTLTexture> texture = FindSurface(address);
+		for (uint32_t i = 0; i < g_sampled_count; i++) {
+			if (g_sampled[i] == texture) {
+				return true;
+			}
+		}
+		return false;
+	};
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if (pass.color[slot].bound) {
+			out.color[slot] = pass.color[slot];
+		} else if (out.color[slot].bound && sampled(out.color[slot].surface.address)) {
+			return false;
+		}
+	}
+	if (pass.depth.bound) {
+		const bool stencil = out.depth.has_stencil && !pass.depth.has_stencil;
+		const auto plane   = out.depth.stencil;
+		out.depth          = pass.depth;
+		if (stencil) {
+			out.depth.has_stencil = true;
+			out.depth.stencil     = plane;
+		}
+	} else if (out.depth.bound) {
+		if (sampled(out.depth.surface.address) ||
+		    (out.depth.has_stencil && sampled(out.depth.stencil.address))) {
+			return false;
+		}
+		out.depth.depth_write = out.depth.stencil_write = false;
+		out.depth.depth_clear = out.depth.stencil_clear = false;
+	}
+	return true;
+}
+
+bool UsesExtra(const PassInfo& pass, const PassInfo& requested) {
+	return (pass.color_mask & ~requested.color_mask) != 0 ||
+	       (pass.depth.bound && (!requested.depth.bound ||
+	                             (pass.depth.has_stencil && !requested.depth.has_stencil)));
+}
+
 bool Begin(const PassInfo& pass) {
 	auto& open = g_pass;
 	open       = {};
@@ -407,15 +555,30 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 				g_counters.merged_subset++;
 			}
 			g_pass.active.new_pass = false;
+			if (g_pass.predicted && !g_pass.extra_used && UsesExtra(pass, g_pass.requested)) {
+				g_pass.extra_used = true;
+				g_counters.predicted++;
+			}
 			MarkDraw(pass);
+			g_sampled_count = 0;
 			return g_pass.active;
+		}
+		if (why == EndReason::Targets) {
+			Learn(pass);
 		}
 		EndPass(why);
 	}
-	if (!Begin(pass)) {
+	const auto key       = TargetsKey(pass);
+	static PassInfo planned;
+	const bool predicted = PredictPass(pass, key, planned);
+	g_sampled_count      = 0;
+	if (!Begin(predicted ? planned : pass)) {
 		g_pass = {};
 		return g_pass.active;
 	}
+	g_pass.requested     = pass;
+	g_pass.requested_key = key;
+	g_pass.predicted     = predicted;
 	MarkDraw(pass);
 	return g_pass.active;
 }
@@ -437,6 +600,12 @@ void EndPass(EndReason reason) {
 	}
 	StoreActions();
 	EndRenderPass();
+	if (g_pass.predicted && !g_pass.extra_used) {
+		g_counters.mispredicted++;
+		auto& follow = g_follow[g_pass.requested_key];
+		follow.hits  = 0;
+		follow.misses++;
+	}
 	g_pass = {};
 }
 
@@ -482,6 +651,9 @@ void NoteSampled(id<MTLTexture> base) {
 		return;
 	}
 	MaterializePendingClear(base);
+	if (g_sampled_count < 32) {
+		g_sampled[g_sampled_count++] = base;
+	}
 	if (!g_pass.open) {
 		return;
 	}
@@ -539,9 +711,10 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	}
 	const uint64_t passes = now.passes - last.passes;
 	const uint64_t draws  = passes + now.continued - last.continued;
-	append(") draws/pass %.1f subset %.1f load_mib=%.1f store_mib=%.1f (l/c/d/ns %.0f/%.0f/%.0f/%.0f)",
+	append(") draws/pass %.1f subset %.1f pred %.1f/%.1f load_mib=%.1f store_mib=%.1f (l/c/d/ns %.0f/%.0f/%.0f/%.0f)",
 	       passes != 0 ? static_cast<double>(draws) / static_cast<double>(passes) : 0.0,
-	       per(now.merged_subset, last.merged_subset), per(now.load_bytes, last.load_bytes) / 1048576.0,
+	       per(now.merged_subset, last.merged_subset), per(now.predicted, last.predicted),
+	       per(now.mispredicted, last.mispredicted), per(now.load_bytes, last.load_bytes) / 1048576.0,
 	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
 	       per(now.clears, last.clears), per(now.dont_care, last.dont_care),
 	       per(now.unstored, last.unstored));

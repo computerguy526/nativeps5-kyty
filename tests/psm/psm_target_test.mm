@@ -424,6 +424,48 @@ PSM_TEST(pass_merging) {
 	}));
 }
 
+// Colour only, then colour + depth, every frame: one pass from the third time on.
+PSM_TEST(pass_prediction) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x1100000, 128, 128));
+		hw.SetDepthRenderTarget(Depth(0x1300000, 128, 128));
+		Masks(hw, 0xf);
+		const auto frame = [&](bool with_depth, bool sample_depth) {
+			const int begins = g_begins;
+			hw.SetDepthControl({});
+			if (sample_depth) {
+				NoteSampled(FindSurface(0x1300000));
+			}
+			(void)BeginOrContinue(BuildPass(hw));
+			if (with_depth) {
+				DepthOn(hw, true);
+				(void)BeginOrContinue(BuildPass(hw));
+			}
+			EndPass(EndReason::Compute);
+			return g_begins - begins;
+		};
+		PSM_EQ(frame(true, false), 2);
+		PSM_EQ(frame(true, false), 2);
+		PSM_EQ(frame(true, false), 1);
+		PSM_CHECK(g_last_pass.depthAttachment.texture != nil);
+		// The first draw samples the depth target: it must not be attached.
+		PSM_EQ(frame(true, true), 2);
+		PSM_EQ(frame(true, false), 1);
+		// The second draw does not come: forgotten.
+		const auto before = GetPassCounters().mispredicted;
+		PSM_EQ(frame(false, false), 1);
+		PSM_EQ(GetPassCounters().mispredicted, before + 1);
+		PSM_EQ(frame(true, false), 2);
+		g_cb = nil;
+	}));
+}
+
 PSM_TEST(fast_clear_pass_readback) {
 	if (PsmTest::Device() == nil) {
 		return;
