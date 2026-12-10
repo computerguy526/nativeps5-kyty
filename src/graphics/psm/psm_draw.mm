@@ -736,6 +736,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		} else {
 			d.counters.skipped_compiling++;
 		}
+		if (pass.depth.bound && (pass.depth.depth_clear || pass.depth.stencil_clear)) {
+			(void)BeginOrContinue(pass); // the clear is the pass's load action
+		}
 		return true;
 	};
 	// Rectangles: the vertex variant that makes the fourth corner (no vertex buffers).
@@ -858,6 +861,53 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		}
 	}
 
+	// The pipeline of the draw in a pass of `formats`.
+	key.vertex_key        = vertex_module->key;
+	key.fragment_key      = pixel_module != nullptr ? pixel_module->key : 0;
+	key.topology          = static_cast<uint8_t>(primitive.cls);
+	key.mesh              = mesh ? 1 : 0;
+	const auto pipeline_of = [&](const TargetFormats& formats, int64_t wait_ms, PipelineState& state) {
+		for (uint32_t slot = 0; slot < 8; slot++) {
+			key.color_format[slot] = formats.color[slot];
+			key.blend[slot]        = {};
+			// Only what the draw's own targets and the pixel shader's exports have is written: an
+			// open pass may hold more attachments.
+			if (key.color_format[slot] == 0 || !pass.color[slot].bound || pixel_module == nullptr ||
+			    pixel_module->refl.color_type[slot] == OutputType::None) {
+				continue;
+			}
+			auto& blend      = key.blend[slot];
+			blend.write_mask = static_cast<uint8_t>(MetalWriteMask(pass.color[slot].write_mask));
+			const auto& control = ctx.GetBlendControl(slot);
+			SetBlend(blend, control,
+			         control.enable && !ctx.GetRenderTarget(slot).info.blend_bypass &&
+			             !FormatIsInteger(key.color_format[slot]));
+		}
+		key.depth_format      = formats.depth;
+		key.stencil_format    = formats.stencil;
+		key.samples           = formats.samples;
+		key.alpha_to_coverage =
+		    ps_active && key.samples > 1 && ctx.GetShaderRegisters().AlphaToMask() ? 1 : 0;
+		return GetRenderPipeline(key, vertex_module, pixel_module, wait_ms, state);
+	};
+	PipelineState state = PipelineState::Pending;
+	// A fullscreen draw that covers every pixel of its targets: no load of them, if it really is
+	// encoded. Its vertices come from the vertex index alone.
+	if (primitive.cls == MTLPrimitiveTopologyClassTriangle && !mesh && !indirect &&
+	    args.index_count == 3 && instance_count == 1 && pixel_module != nullptr &&
+	    vertex_module->refl.attributes == 0 && vertex->info.info.buffers.empty() &&
+	    !vertex->info.info.uses_dma && (rect_variant || !primitive.rects) &&
+	    FullOverwriteState(ctx, pass)) {
+		static const bool enabled = EnvBool("NPS5_PSM_FULL_OVERWRITE", true);
+		pass.full_overwrite =
+		    enabled && pipeline_of(pass.formats, PipelineWaitMs(), state) != nil;
+		for (uint32_t slot = 0; slot < 8; slot++) {
+			if (pass.color[slot].bound && key.blend[slot].write_mask == 0) {
+				pass.full_overwrite = false;
+			}
+		}
+	}
+
 	// The pass.
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
@@ -870,36 +920,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		es        = EncoderState {};
 		es.serial = active.serial;
 	}
-
-	// The pipeline.
-	key.vertex_key   = vertex_module->key;
-	key.fragment_key = pixel_module != nullptr ? pixel_module->key : 0;
-	for (uint32_t slot = 0; slot < 8; slot++) {
-		key.color_format[slot] = active.formats.color[slot];
-		if (key.color_format[slot] == 0) {
-			continue;
-		}
-		auto& blend = key.blend[slot];
-		// Only what the pixel shader exports is written.
-		blend.write_mask = pixel_module != nullptr && pixel_module->refl.color_type[slot] != OutputType::None
-		                       ? static_cast<uint8_t>(MetalWriteMask(active.WriteMask(pass, slot)))
-		                       : 0;
-		if (blend.write_mask != 0) {
-			const auto& control = ctx.GetBlendControl(slot);
-			SetBlend(blend, control,
-			         control.enable && !ctx.GetRenderTarget(slot).info.blend_bypass &&
-			             !FormatIsInteger(key.color_format[slot]));
-		}
-	}
-	key.depth_format      = active.formats.depth;
-	key.stencil_format    = active.formats.stencil;
-	key.samples           = active.formats.samples;
-	key.topology          = static_cast<uint8_t>(primitive.cls);
-	key.alpha_to_coverage = ps_active && key.samples > 1 && ctx.GetShaderRegisters().AlphaToMask();
-	key.mesh              = mesh ? 1 : 0;
-	PipelineState              state = PipelineState::Pending;
-	id<MTLRenderPipelineState> pipeline =
-	    GetRenderPipeline(key, vertex_module, pixel_module, PipelineWaitMs(), state);
+	id<MTLRenderPipelineState> pipeline = pipeline_of(active.formats, PipelineWaitMs(), state);
 	if (pipeline == nil) {
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;
