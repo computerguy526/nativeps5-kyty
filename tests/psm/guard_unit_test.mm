@@ -128,6 +128,29 @@ int main(int argc, char** argv) {
 	G::ResetWork();
 	CHECK(!G::AddWork(1));
 
+	// 9. A side buffer (a texture upload) committed between a draw and its own buffer's commit: the
+	// draw's shader stays with the recorded buffer and is the one learned when that buffer stalls.
+	g_exit_code = 0;
+	G::ResetForTest(dir.c_str());
+	now += 10000 * Ms;
+	G::StepForTest(now);
+	G::NoteShader(0x7777ull);
+	const auto side = G::NoteSideCommitForTest(now);
+	G::StepForTest(now += 100 * Ms);
+	G::NoteCompleteForTest(side, now, 0);
+	(void)G::NoteCommitForTest(now);
+	for (int i = 0; i < 31; i++) G::StepForTest(now += 100 * Ms);
+	CHECK(g_exit_code == 88);
+	g_exit_code = 0;
+	G::ResetForTest(dir.c_str());
+	CHECK(G::Denied(0x7777ull));
+	// The work counted for the recorded buffer is not forgotten at a side commit either (Watch(cb, true)
+	// leaves it; here the counter alone).
+	G::ResetWork();
+	CHECK(!G::AddWork(3000000000ull));
+	(void)G::NoteSideCommitForTest(now);
+	CHECK(G::AddWork(1500000000ull));
+
 	std::printf(g_failed == 0 ? "guard_unit_test: PASS\n" : "guard_unit_test: %d FAILED\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

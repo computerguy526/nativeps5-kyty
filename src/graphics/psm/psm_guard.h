@@ -80,6 +80,8 @@ void SetExitForTest(ExitFn fn) noexcept;
 void StepForTest(uint64_t now_ns) noexcept;
 // Bookkeeping without Metal (tests): a buffer committed / completed at `now_ns`.
 uint64_t NoteCommitForTest(uint64_t now_ns) noexcept;
+// A buffer of its own beside the one being recorded (uploads, dumps): Watch(cb, true).
+uint64_t NoteSideCommitForTest(uint64_t now_ns) noexcept;
 void     NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexcept;
 void     ResetForTest(const char* dir) noexcept;
 
@@ -87,7 +89,9 @@ void     ResetForTest(const char* dir) noexcept;
 // Once, before the first command buffer. Loads the learned deny list, starts the watchdog.
 void Init(id<MTLDevice> device);
 // Right before [cb commit]. Returns false when the buffer must NOT be committed (guard stopped).
-[[nodiscard]] bool Watch(id<MTLCommandBuffer> cb);
+// side: a buffer beside the one being recorded (texture uploads, dumps, clears of its own): the
+// shaders noted so far and the work counted stay with the recorded buffer, whose draws they are.
+[[nodiscard]] bool Watch(id<MTLCommandBuffer> cb, bool side = false);
 #endif
 
 } // namespace Libs::Graphics::Psm::Guard
