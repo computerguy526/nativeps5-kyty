@@ -1,0 +1,580 @@
+// psm_scaler (MetalFX spatial, temporal, the sharpen: offscreen, on a real device) and
+// psm_upscale_logic.h (which dispatches of a title's FSR3 MetalFX replaces: no GPU).
+// Inputs are generated.
+// psm-src: src/graphics/psm/psm_scaler.mm
+// psm-flags: -framework MetalFX
+#include "graphics/host_gpu/renderer/sharpenLogic.h"
+#include "graphics/psm/psm_scaler.h"
+#include "graphics/psm/psm_upscale_logic.h"
+#include "psm_test.h"
+
+#include <bit>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+using Upscale::ImageClass;
+using Upscale::UeAction;
+using Upscale::UeImage;
+
+namespace {
+
+// --- the renderer's fences, as psm_sync's ---------------------------------------------------------
+id<MTLFence> g_all  = nil;
+bool         g_seen = false;
+void         Begin(id<MTLCommandEncoder> e) {
+    if (g_seen) {
+        if ([e conformsToProtocol:@protocol(MTLBlitCommandEncoder)]) {
+            [(id<MTLBlitCommandEncoder>)e waitForFence:g_all];
+        } else {
+            [(id<MTLComputeCommandEncoder>)e waitForFence:g_all];
+        }
+    }
+}
+void End(id<MTLCommandEncoder> e) {
+	g_seen = true;
+	if ([e conformsToProtocol:@protocol(MTLBlitCommandEncoder)]) {
+		[(id<MTLBlitCommandEncoder>)e updateFence:g_all];
+	} else {
+		[(id<MTLComputeCommandEncoder>)e updateFence:g_all];
+	}
+}
+void BlitBegin(id<MTLBlitCommandEncoder> e) { Begin(e); }
+void BlitEnd(id<MTLBlitCommandEncoder> e) { End(e); }
+void ComputeBegin(id<MTLComputeCommandEncoder> e) { Begin(e); }
+void ComputeEnd(id<MTLComputeCommandEncoder> e) { End(e); }
+
+bool Ready() {
+	if (PsmTest::Device() == nil) {
+		return false;
+	}
+	if (g_all == nil) {
+		g_all = [PsmTest::Device() newFence];
+		Scaler::Init(PsmTest::Device(), {BlitBegin, BlitEnd, ComputeBegin, ComputeEnd});
+	}
+	return true;
+}
+
+id<MTLTexture> Make(MTLPixelFormat format, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
+	auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+	d.storageMode = MTLStorageModePrivate;
+	d.usage       = usage;
+	return [PsmTest::Device() newTextureWithDescriptor:d];
+}
+constexpr MTLTextureUsage Sampled = MTLTextureUsageShaderRead;
+constexpr MTLTextureUsage Stored  = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+constexpr MTLTextureUsage Drawn   = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+
+// RGBA16F texels of a texture.
+std::vector<float> ReadBack(id<MTLTexture> t) {
+	const NSUInteger   w = t.width, h = t.height;
+	id<MTLBuffer>      buffer = PsmTest::Buffer(nullptr, w * h * 8);
+	(void)PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		Begin(blit);
+		[blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		           sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:0
+		    destinationBytesPerRow:w * 8 destinationBytesPerImage:w * h * 8];
+		[blit endEncoding];
+	});
+	std::vector<float> out(w * h * 4);
+	const auto*        half = static_cast<const __fp16*>(buffer.contents);
+	for (size_t i = 0; i < out.size(); i++) {
+		out[i] = static_cast<float>(half[i]);
+	}
+	return out;
+}
+void Upload(id<MTLCommandBuffer> cb, id<MTLTexture> t, const std::vector<float>& rgba) {
+	std::vector<__fp16> half(rgba.size());
+	for (size_t i = 0; i < rgba.size(); i++) {
+		half[i] = static_cast<__fp16>(rgba[i]);
+	}
+	id<MTLBuffer>             buffer = PsmTest::Buffer(half.data(), half.size() * 2);
+	id<MTLBlitCommandEncoder> blit   = [cb blitCommandEncoder];
+	[blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:t.width * 8 sourceBytesPerImage:t.width * t.height * 8
+	          sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:t destinationSlice:0 destinationLevel:0
+	   destinationOrigin:MTLOriginMake(0, 0, 0)];
+	End(blit);
+	[blit endEncoding];
+}
+
+// A smooth picture: red grows to the right, green downwards.
+std::vector<float> Gradient(uint32_t w, uint32_t h, uint32_t content_w, uint32_t content_h) {
+	std::vector<float> out(size_t {w} * h * 4);
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t x = 0; x < w; x++) {
+			float* p      = &out[(size_t {y} * w + x) * 4];
+			const bool in = x < content_w && y < content_h;
+			p[0] = in ? 0.1f + 0.8f * (x + 0.5f) / content_w : 0.0f;
+			p[1] = in ? 0.1f + 0.8f * (y + 0.5f) / content_h : 0.0f;
+			p[2] = in ? 0.25f : 50.0f; // outside the content: must never be seen
+			p[3] = 1.0f;
+		}
+	}
+	return out;
+}
+// The largest error against the gradient over the picture without its border.
+double Error(const std::vector<float>& got, uint32_t w, uint32_t h) {
+	double worst = 0.0;
+	for (uint32_t y = h / 8; y < h - h / 8; y += 3) {
+		for (uint32_t x = w / 8; x < w - w / 8; x += 3) {
+			const float* p = &got[(size_t {y} * w + x) * 4];
+			worst = std::max(worst, std::fabs(p[0] - (0.1 + 0.8 * (x + 0.5) / w)));
+			worst = std::max(worst, std::fabs(p[1] - (0.1 + 0.8 * (y + 0.5) / h)));
+			worst = std::max(worst, std::fabs(p[2] - 0.25));
+		}
+	}
+	return worst;
+}
+
+// Depth 0.5, no motion.
+void Still(id<MTLCommandBuffer> cb, id<MTLTexture> depth, id<MTLTexture> motion) {
+	auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = motion;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].clearColor  = MTLClearColorMake(0, 0, 0, 0);
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	if (depth.pixelFormat == MTLPixelFormatDepth32Float) {
+		pass.depthAttachment.texture     = depth;
+		pass.depthAttachment.loadAction  = MTLLoadActionClear;
+		pass.depthAttachment.clearDepth  = 0.5;
+		pass.depthAttachment.storeAction = MTLStoreActionStore;
+	} else {
+		pass.colorAttachments[1].texture     = depth;
+		pass.colorAttachments[1].loadAction  = MTLLoadActionClear;
+		pass.colorAttachments[1].clearColor  = MTLClearColorMake(0.5, 0, 0, 0);
+		pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+	}
+	[[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+}
+
+// --- an FSR 3.1 block and its images --------------------------------------------------------------
+MetalFx::Fsr3Frame Block(uint32_t index, float jx = 0.25f) {
+	uint32_t w[36] {};
+	float    f[36] {};
+	w[0] = w[2] = w[8] = 1280;
+	w[1] = w[3] = w[9] = 720;
+	w[4] = w[6] = w[10] = 2560;
+	w[5] = w[7] = w[11] = 1440;
+	std::memcpy(f, w, sizeof(w));
+	f[16] = jx;
+	f[17] = -0.125f;
+	f[18] = jx;
+	f[19] = -0.125f;
+	f[20] = f[21] = 1.0f;
+	f[22] = f[23] = 0.5f;
+	std::memcpy(w, f, sizeof(f));
+	w[31] = index;
+	MetalFx::Fsr3Frame out;
+	PSM_CHECK(MetalFx::ParseFsr3Constants(w, sizeof(w), out));
+	return out;
+}
+Upscale::UeSettings Words(std::map<std::string, std::string> words) {
+	return Upscale::ParseUeSettings([&](const char* name) -> const char* {
+		const auto it = words.find(name);
+		return it != words.end() ? it->second.c_str() : nullptr;
+	});
+}
+const std::vector<UeImage> First {{1, 1280, 720, ImageClass::Depth}, {2, 1280, 720, ImageClass::RG16F}};
+const std::vector<UeImage> Middle {{9, 1280, 720, ImageClass::Other}};
+const std::vector<UeImage> Last {{3, 1280, 720, ImageClass::HdrColor},
+                                 {4, 2560, 1440, ImageClass::HdrColor},
+                                 {5, 2560, 1440, ImageClass::HdrColor}};
+
+} // namespace
+
+namespace Libs::Graphics::Psm {
+void Unsupported(const char*) {}
+} // namespace Libs::Graphics::Psm
+
+// --- the scaler ---------------------------------------------------------------------------------------
+
+PSM_TEST(spatial_takes_a_picture_to_twice_its_size) {
+	if (!Ready() || !Scaler::SupportsSpatial()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored | Drawn);
+	__block bool ok = false;
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, in, Gradient(480, 270, 480, 270));
+		Scaler::SpatialJob job;
+		job.color = in;
+		job.output = out;
+		job.in_w = 480;
+		job.in_h = 270;
+		ok = Scaler::Spatial(cb, job);
+	});
+	PSM_CHECK(ok);
+	PSM_CHECK(Error(ReadBack(out), 960, 540) < 0.02);
+	PSM_CHECK(Scaler::GetStats().spatial == 1 && Scaler::GetStats().scalers == 1);
+}
+
+PSM_TEST(temporal_settles_on_the_picture) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	for (const bool r32: {false, true}) {
+		id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
+		id<MTLTexture> depth = Make(r32 ? MTLPixelFormatR32Float : MTLPixelFormatDepth32Float, 480, 270, Drawn);
+		id<MTLTexture> motion = Make(MTLPixelFormatRG16Float, 480, 270, Drawn);
+		const auto     before = Scaler::GetStats();
+		for (int frame = 0; frame < 8; frame++) {
+			__block bool ok = false;
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				Upload(cb, in, Gradient(480, 270, 480, 270));
+				Still(cb, depth, motion);
+				Scaler::TemporalJob job;
+				job.color = in;
+				job.depth = depth;
+				job.motion = motion;
+				job.output = out;
+				job.in_w = 480;
+				job.in_h = 270;
+				job.mv_scale[0] = -480;
+				job.mv_scale[1] = -270;
+				job.depth_reversed = true;
+				ok = Scaler::Temporal(cb, job);
+			});
+			PSM_CHECK(ok);
+		}
+		const auto after = Scaler::GetStats();
+		PSM_CHECK(Error(ReadBack(out), 960, 540) < 0.03);
+		PSM_CHECK(after.temporal - before.temporal == 8);
+		PSM_CHECK(after.resets - before.resets == 1); // the first frame of a scaler only
+		PSM_CHECK(after.bytes > before.bytes);        // it is counted
+	}
+}
+
+PSM_TEST(temporal_reads_only_the_content_of_a_larger_texture) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	for (const float sharpen: {0.0f, 0.4f}) {
+		id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 640, 360, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
+		id<MTLTexture> depth = Make(MTLPixelFormatR32Float, 640, 360, Drawn), motion = Make(MTLPixelFormatRG16Float, 640, 360, Drawn);
+		const auto     before = Scaler::GetStats();
+		for (int frame = 0; frame < 4; frame++) {
+			__block bool ok = false;
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				Upload(cb, in, Gradient(640, 360, 480, 270));
+				Still(cb, depth, motion);
+				Scaler::TemporalJob job;
+				job.color = in;
+				job.depth = depth;
+				job.motion = motion;
+				job.output = out;
+				job.in_w = 480;
+				job.in_h = 270;
+				job.sharpen = sharpen;
+				ok = Scaler::Temporal(cb, job);
+			});
+			PSM_CHECK(ok);
+		}
+		PSM_CHECK(Error(ReadBack(out), 960, 540) < 0.03);
+		PSM_CHECK(Scaler::GetStats().sharpened - before.sharpened == (sharpen > 0.0f ? 4u : 0u));
+	}
+}
+
+PSM_TEST(sharpen_is_the_shipped_kernel) {
+	if (!Ready()) {
+		return;
+	}
+	constexpr uint32_t W = 61, H = 37;
+	std::vector<float> rgba(W * H * 4);
+	uint32_t           seed = 12345;
+	for (auto& v: rgba) {
+		seed = seed * 1664525u + 1013904223u;
+		v    = static_cast<float>((seed >> 16u) & 0x3ffu) / 64.0f; // 0..16, exact in a half
+	}
+	rgba[4 * 100] = rgba[4 * 100 + 1] = rgba[4 * 100 + 2] = 0.0f;
+	rgba[4 * 500] = INFINITY; // copied, with its neighbours
+	id<MTLTexture> t = Make(MTLPixelFormatRGBA16Float, W, H, Stored);
+	__block bool   ok = false;
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, t, rgba);
+		ok = Scaler::Sharpen(cb, t, 0.4f);
+	});
+	PSM_CHECK(ok);
+	const auto got = ReadBack(t), want = Sharpen::CasReference(rgba.data(), W, H, 0.4f);
+	double     worst = 0.0, moved = 0.0;
+	for (size_t i = 0; i < got.size(); i++) {
+		if (std::isinf(want[i])) {
+			PSM_CHECK(std::isinf(got[i]));
+			continue;
+		}
+		worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+		moved = std::max(moved, std::fabs(static_cast<double>(rgba[i]) - want[i]));
+	}
+	PSM_CHECK(worst < 0.02); // a half near 16 steps by 1/128
+	PSM_CHECK(moved > 1.0);
+	// Not for a format or usage it cannot write.
+	PSM_CHECK(!Scaler::Sharpen(nil, t, 0.4f));
+	id<MTLTexture> plain = Make(MTLPixelFormatRGBA8Unorm, W, H, Stored), read_only = Make(MTLPixelFormatRGBA16Float, W, H, Sampled);
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		PSM_CHECK(!Scaler::Sharpen(cb, plain, 0.4f));
+		PSM_CHECK(!Scaler::Sharpen(cb, read_only, 0.4f));
+		PSM_CHECK(!Scaler::Sharpen(cb, t, 0.0f));
+	});
+}
+
+// A render target (no ShaderWrite) is sharpened by a draw: the same picture.
+PSM_TEST(sharpen_draws_over_a_target) {
+	if (!Ready()) {
+		return;
+	}
+	constexpr uint32_t W = 61, H = 37;
+	std::vector<float> rgba(W * H * 4);
+	uint32_t           seed = 777;
+	for (auto& v: rgba) {
+		seed = seed * 1664525u + 1013904223u;
+		v    = static_cast<float>((seed >> 16u) & 0x3ffu) / 64.0f;
+	}
+	id<MTLTexture> t = Make(MTLPixelFormatRGBA16Float, W, H, Drawn);
+	__block bool   ok = false;
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, t, rgba);
+		ok = Scaler::Sharpen(cb, t, 0.8f);
+	});
+	PSM_CHECK(ok);
+	const auto got = ReadBack(t), want = Sharpen::CasReference(rgba.data(), W, H, 0.8f);
+	double     worst = 0.0, moved = 0.0;
+	for (size_t i = 0; i < got.size(); i++) {
+		worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+		moved = std::max(moved, std::fabs(static_cast<double>(rgba[i]) - want[i]));
+	}
+	PSM_CHECK(worst < 0.02);
+	PSM_CHECK(moved > 1.0);
+}
+
+PSM_TEST(what_metalfx_does_not_take_is_refused) {
+	if (!Ready()) {
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatR32Uint, 480, 270, Sampled), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
+	id<MTLTexture> depth = Make(MTLPixelFormatR32Float, 480, 270, Sampled), motion = Make(MTLPixelFormatRG16Float, 480, 270, Sampled);
+	const auto before = Scaler::GetStats().refused;
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Scaler::TemporalJob job;
+		job.depth = depth;
+		job.motion = motion;
+		job.output = out;
+		job.in_w = 480;
+		job.in_h = 270;
+		PSM_CHECK(!Scaler::Temporal(cb, job)); // no colour
+		job.color = depth;
+		job.in_w = 481;
+		PSM_CHECK(!Scaler::Temporal(cb, job)); // content larger than the texture
+	});
+	(void)in;
+	PSM_CHECK(Scaler::GetStats().refused - before == 2);
+}
+
+PSM_TEST(what_is_not_used_is_freed) {
+	if (!Ready() || !Scaler::SupportsSpatial()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	(void)Scaler::Scratch(MTLPixelFormatRGBA16Float, 320, 200, Sampled, 7);
+	PSM_CHECK(Scaler::GetStats().textures >= 1);
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 96, 54, Drawn), out = Make(MTLPixelFormatRGBA16Float, 192, 108, Stored | Drawn);
+	for (int batch = 0; batch < 7; batch++) {
+		PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			for (int i = 0; i < 100; i++) {
+				Scaler::SpatialJob job;
+				job.color = in;
+				job.output = out;
+				job.in_w = 96;
+				job.in_h = 54;
+				PSM_CHECK(Scaler::Spatial(cb, job));
+			}
+		});
+	}
+	PSM_CHECK(Scaler::GetStats().scalers == 1);
+	PSM_CHECK(Scaler::GetStats().textures == 0);
+}
+
+// --- which dispatch is replaced -----------------------------------------------------------------------
+
+PSM_TEST(off_without_the_words) {
+	const auto none = Words({});
+	PSM_CHECK(!none.log && !none.adapter && none.mode == MetalFx::Mode::Off && none.max_in_w == 1920);
+	// The words of the titles' profiles.
+	const auto u = Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr3"}, {"KYTY_METALFX_JITTER_SIGN", "-1"},
+	                      {"KYTY_METALFX_DEPTH_REVERSED", "1"}});
+	PSM_CHECK(u.adapter && !u.fsr30 && u.jitter_sign == -1.0f && u.depth_reversed && u.depth_reversed_set);
+	const auto r = Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr30"},
+	                      {"KYTY_METALFX_UE_ROLES", "color=a1:6,depth=a1:1,motion=a1:3:uv,output=b2:13,keep=a1"}, {"KYTY_METALFX_MV_SIGN", "-1"}});
+	PSM_CHECK(r.adapter && r.fsr30 && r.mv_sign == -1.0f && r.roles.motion.uv);
+	PSM_CHECK(!Words({{"KYTY_METALFX_UE", "fsr30"}, {"KYTY_METALFX_UE_ROLES", "color=a1"}}).adapter);
+	uint64_t hash = 0;
+	int      index = 0;
+	PSM_CHECK(Upscale::ParseInputPass("67008a703cf06422:input", hash, index) && hash == 0x67008a703cf06422ull && index == -1);
+	PSM_CHECK(Upscale::ParseInputPass("a1:input:3", hash, index) && index == 3);
+	PSM_CHECK(!Upscale::ParseInputPass("a1:blit", hash, index) && !Upscale::ParseInputPass(nullptr, hash, index));
+}
+
+// --- a title's own upscale pass ------------------------------------------------------------------
+PSM_TEST(the_pass_is_the_known_one_or_the_named_one) {
+	using Upscale::TitleLayout;
+	const auto known = Upscale::ParseTitlePass(nullptr);
+	PSM_CHECK(known.Of(0x2936e5eca99d75e7ull) == TitleLayout::V1019 && known.Of(0x5a34b303576ee324ull) == TitleLayout::V1007);
+	PSM_CHECK(known.Of(0xabc) == TitleLayout::None && known.Of(0) == TitleLayout::None);
+	const auto named = Upscale::ParseTitlePass("abc:1019");
+	PSM_CHECK(named.Of(0xabc) == TitleLayout::V1019 && named.Of(0x2936e5eca99d75e7ull) == TitleLayout::None);
+	PSM_CHECK(Upscale::ParseTitlePass("abc").Of(0xabc) == TitleLayout::V1007);
+	PSM_CHECK(Upscale::ParseTitlePass("2936e5eca99d75e7").Of(0x2936e5eca99d75e7ull) == TitleLayout::V1019);
+	for (const char* other: {"abc:blit", "abc:input", "abc:playroom", "auto"}) {
+		const auto pass = Upscale::ParseTitlePass(other);
+		PSM_CHECK(pass.Of(0xabc) == TitleLayout::None && pass.Of(0x2936e5eca99d75e7ull) == TitleLayout::None);
+	}
+}
+
+PSM_TEST(what_a_draw_of_the_pass_becomes) {
+	using Upscale::TitleAction;
+	using Upscale::TitleLayout;
+	using MetalFx::Mode;
+	uint32_t words[Upscale::TitleConstantBytes / 4] {};
+	words[0] = std::bit_cast<uint32_t>(0.25f), words[3] = std::bit_cast<uint32_t>(-0.5f);
+	words[4] = 1920, words[5] = 1080, words[6] = 1280, words[7] = 720, words[11] = 77, words[13] = 1;
+	const auto f = Upscale::ParseTitleFrame(words);
+	PSM_CHECK(f.out_w == 1920 && f.out_h == 1080 && f.in_w == 1280 && f.in_h == 720 && f.frame == 77 && f.motion);
+	PSM_CHECK(f.jitter[0] == 0.25f && f.jitter[3] == -0.5f);
+	const char* why  = nullptr;
+	const auto  what = [&](TitleLayout l, Mode m, bool sharpen, const Upscale::TitleFrame& frame, bool constants = true, size_t images = 3) {
+		return Upscale::DecideTitle(l, m, sharpen, frame, constants, images, 1920, why);
+	};
+	PSM_CHECK(what(TitleLayout::None, Mode::Spatial, true, f) == TitleAction::Draw && why == nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Off, false, f) == TitleAction::Draw && why == nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Off, true, {}, false) == TitleAction::Sharpen); // needs no constants
+	PSM_CHECK(what(TitleLayout::V1007, Mode::Off, true, {}, false) == TitleAction::Sharpen);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, true, f) == TitleAction::Scale);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Temporal, false, f) == TitleAction::Scale);
+	PSM_CHECK(what(TitleLayout::V1007, Mode::Spatial, false, f) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, f, false) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, f, true, 1) == TitleAction::Draw && why != nullptr);
+	auto still = f;
+	still.motion = false;
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Temporal, false, still) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, still) == TitleAction::Scale);
+	auto same = f;
+	same.in_w = 1920, same.in_h = 1080; // a loading screen's 1:1 pass
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, same) == TitleAction::Draw && why != nullptr);
+}
+
+PSM_TEST(the_history_starts_again_at_a_gap_or_a_size) {
+	Upscale::TitleHistory h;
+	Upscale::TitleFrame   f;
+	f.in_w = 1280, f.in_h = 720, f.out_w = 1920, f.out_h = 1080, f.frame = 10;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 11;
+	PSM_CHECK(!h.Observe(f));
+	f.frame = 13;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 14, f.in_w = 960, f.in_h = 540;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 15;
+	PSM_CHECK(!h.Observe(f));
+	h.Reset();
+	f.frame = 16;
+	PSM_CHECK(h.Observe(f));
+}
+
+PSM_TEST(the_accumulate_pass_of_fsr3_is_replaced) {
+	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr3"}, {"KYTY_METALFX_JITTER_SIGN", "-1"},
+	                            {"KYTY_METALFX_DEPTH_REVERSED", "1"}}));
+	int skipped = 0, resets = 0;
+	for (uint32_t flip = 1; flip <= 20; flip++) {
+		const auto     block = Block(flip);
+		Upscale::UeJob job;
+		PSM_CHECK(a.OnDispatch(0x10, flip, &block, First, job) == UeAction::Run); // writes the motion vectors
+		skipped += a.OnDispatch(0x11, flip, &block, Middle, job) == UeAction::Skip ? 1 : 0;
+		PSM_CHECK(a.OnDispatch(0x12, flip, &block, Last, job) == UeAction::Scale);
+		PSM_CHECK(job.color == 3 && job.depth == 1 && job.motion == 2 && job.output == 5);
+		PSM_NEAR(job.jitter[0], -0.25, 1e-6);
+		PSM_NEAR(job.jitter[1], 0.125, 1e-6);
+		PSM_NEAR(job.mv_scale[0], -1280, 1e-3);
+		PSM_NEAR(job.mv_scale[1], -720, 1e-3);
+		PSM_CHECK(job.depth_reversed && !job.content);
+		resets += job.reset ? 1 : 0;
+		a.Done(flip, true);
+	}
+	PSM_CHECK(skipped == 12); // after 8 good frames
+	PSM_CHECK(resets == 1);
+	// A dispatch that is no part of it, and one without a block.
+	Upscale::UeJob job;
+	PSM_CHECK(a.OnDispatch(0x99, 21, nullptr, Last, job) == UeAction::Run);
+}
+
+PSM_TEST(a_refusal_gives_the_title_its_own_passes_back) {
+	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr3"}}));
+	uint32_t           flip = 1;
+	const auto         frame = [&](bool ok) {
+		const auto     block = Block(flip);
+		Upscale::UeJob job;
+		(void)a.OnDispatch(0x10, flip, &block, First, job);
+		const auto middle = a.OnDispatch(0x11, flip, &block, Middle, job);
+		if (a.OnDispatch(0x12, flip, &block, Last, job) == UeAction::Scale) {
+			a.Done(flip, ok);
+		}
+		flip++;
+		return middle;
+	};
+	for (int i = 0; i < 10; i++) {
+		(void)frame(true);
+	}
+	PSM_CHECK(frame(false) == UeAction::Skip);
+	for (int i = 0; i < 299; i++) {
+		PSM_CHECK(frame(true) == UeAction::Run); // 300 flips
+	}
+	(void)frame(true);
+	PSM_CHECK(frame(true) == UeAction::Skip);
+	PSM_CHECK(a.failed == 1);
+	// A frame without motion vectors, and no upscale at all.
+	const auto     block = Block(flip + 1);
+	Upscale::UeJob job;
+	PSM_CHECK(a.OnDispatch(0x12, flip + 1, &block, Last, job) == UeAction::Run);
+	Upscale::UeAdapter narrow(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr3"}, {"KYTY_METALFX_MAX_IN_W", "1000"}}));
+	(void)narrow.OnDispatch(0x10, 1, &block, First, job);
+	PSM_CHECK(narrow.OnDispatch(0x12, 1, &block, Last, job) == UeAction::Run);
+	// Spatial mode leaves these passes alone.
+	Upscale::UeAdapter spatial(Words({{"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_UE", "fsr3"}}));
+	(void)spatial.OnDispatch(0x10, 1, &block, First, job);
+	PSM_CHECK(spatial.OnDispatch(0x12, 1, &block, Last, job) == UeAction::Run);
+}
+
+PSM_TEST(roles_name_the_images_under_dynamic_resolution) {
+	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr30"}, {"KYTY_METALFX_MV_SIGN", "-1"},
+	                            {"KYTY_METALFX_UE_ROLES", "color=a1:2,depth=a1:0,motion=a1:1:uv,output=b2:1,keep=a1"}}));
+	MetalFx::Fsr3Frame f;
+	f.in_w = 1200, f.in_h = 675, f.max_w = f.out_w = 1440, f.max_h = f.out_h = 810;
+	f.mv_scale[0] = 0.5f, f.mv_scale[1] = -0.5f;
+	f.mv_cancel[0] = 0.001f; // for the raw vectors, not for these
+	f.depth_inverted = true;
+	f.has_prev_jitter = false;
+	const std::vector<UeImage> inputs {{1, 1440, 810, ImageClass::R32F}, {2, 1440, 810, ImageClass::RG16F}, {3, 1440, 810, ImageClass::HdrColor}};
+	const std::vector<UeImage> outputs {{0, 0, 0, ImageClass::Other}, {7, 1440, 810, ImageClass::HdrColor}};
+	for (uint64_t flip = 1; flip <= 12; flip++) {
+		Upscale::UeJob job;
+		f.word31 = static_cast<uint32_t>(flip);
+		PSM_CHECK(a.OnDispatch(0xa1, flip, &f, inputs, job) == UeAction::Run); // keep=
+		const auto other = a.OnDispatch(0xc3, flip, &f, {}, job);
+		PSM_CHECK(other == (flip <= 8 ? UeAction::Run : UeAction::Skip));
+		PSM_CHECK(a.Shares(0xb2, flip) && !a.Shares(0xd4, flip) && !a.Shares(0xb2, flip + 1));
+		PSM_CHECK(a.OnDispatch(0xb2, flip, nullptr, outputs, job) == UeAction::Scale); // by the frame's block
+		PSM_CHECK(job.color == 3 && job.depth == 1 && job.motion == 2 && job.output == 7 && job.content && job.depth_reversed);
+		PSM_NEAR(job.mv_scale[0], 1200, 1e-3); // UV vectors: the render size alone
+		PSM_NEAR(job.mv_scale[1], 675, 1e-3);
+		a.Done(flip, true);
+	}
+	// Last frame's images are not this frame's.
+	Upscale::UeJob job;
+	PSM_CHECK(a.OnDispatch(0xb2, 13, &f, outputs, job) == UeAction::Run);
+}
+
+PSM_TEST_MAIN()

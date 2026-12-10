@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
@@ -375,9 +376,12 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 	return true;
 }
 
+DispatchHook g_dispatch_hook = nullptr;
+
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
 	const auto& cs = shaders.GetCs();
-	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() || !Guard::MaySubmit()) {
+	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() ||
+	    (!Guard::MaySubmit() && !Guard::AwaitRecovery())) {
 		return;
 	}
 	const bool indirect = args.indirect != 0;
@@ -385,8 +389,8 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	bool       gpu_counts = false;
 	if (indirect) {
 		g_stats.indirect++;
-		if (Sync::GpuWritePending(args.indirect, sizeof(counts))) {
-			gpu_counts = true;
+		if (Sync::GpuWritePending(args.indirect, sizeof(counts)) || PointerStoresPending()) {
+			gpu_counts = true; // the GPU reads them, behind what may write them
 		} else if (!Memory::Read(args.indirect, counts, sizeof(counts))) {
 			Unsupported("indirect dispatch arguments unmapped");
 			return;
@@ -472,6 +476,11 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		return;
 	}
 
+	if (g_dispatch_hook != nullptr && !gpu_counts) [[unlikely]] {
+		if (g_dispatch_hook(program->info, *input.stage.resources)) {
+			return;
+		}
+	}
 	if (Fills::DispatchActive()) [[unlikely]] {
 		Fills::BeforeDispatch(program->info, *input.stage.resources, indirect);
 	}
@@ -549,6 +558,10 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 
 Stats GetStats() noexcept {
 	return g_stats;
+}
+
+void SetDispatchHook(DispatchHook hook) {
+	g_dispatch_hook = hook;
 }
 
 bool PrepareKernel(const ShaderModule& module) {

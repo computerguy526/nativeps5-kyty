@@ -84,6 +84,8 @@ void SetPassMirror(bool* open, uint64_t* serial) noexcept;
 // Which thread records (the seam: GuestGpu::IsGpuThread). Any other thread that waits for the open
 // tick cannot commit it: it waits (at most 100 ms) for the recording thread to.
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
+// What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
+void SetDrawDrain(void (*drain)()) noexcept;
 // Commits the open command buffer when it holds commands or an operation waits for its tick
 // (force: always). Returns the newest committed tick.
 uint64_t Flush(FlushCause cause, bool force = false);

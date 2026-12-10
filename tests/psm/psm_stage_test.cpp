@@ -1,0 +1,172 @@
+// psmetal: the ring and the two hand-overs of the draw stage (psm_stage.h). Meant to run under
+// ThreadSanitizer too (clang++ -fsanitize=thread). Everything the stage "owns" here is plain,
+// unsynchronized memory, as the renderer's is.
+#include "psm_test.h"
+
+#include "graphics/psm/psm_stage.h"
+
+#include <cstdint>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using Libs::Graphics::Psm::StageQueue;
+
+namespace {
+
+// A renderer in small: resources that are renamed and grow, a tick that commits, pending writes.
+// Only whoever owns it touches it: the stage between Publish and Drain, else the producer.
+struct Renderer {
+	uint64_t                                              hash = 1;
+	uint64_t                                              tick = 1;
+	uint64_t                                              draws = 0;
+	std::vector<uint32_t>                                 ring {16};   // the upload ring: grows, moves
+	std::unordered_map<uint32_t, std::vector<uint32_t>>   resources;   // renamed: freed and made again
+	bool                                                  on_stage = false;
+
+	void Mix(uint64_t v) { hash = (hash ^ v) * 0x9e3779b97f4a7c15ull + (hash >> 29u); }
+	void Draw(const std::vector<uint32_t>& data, uint32_t resource) {
+		auto& r = resources[resource % 97u];
+		if (r.size() < data.size()) r.assign(data.begin(), data.end()); // a new texture
+		else for (size_t i = 0; i < data.size(); i++) r[i] ^= data[i];
+		for (const auto v: r) Mix(v);
+		ring.insert(ring.end(), data.begin(), data.end());
+		if (ring.size() > 5000) { // an upload that commits in the middle of a draw
+			ring = std::vector<uint32_t>(16);
+			Commit();
+		}
+		draws++;
+	}
+	void Commit() { Mix(++tick); }
+	void Rename(uint32_t resource) { resources.erase(resource % 97u); Mix(resource); }
+	uint64_t Wait() { Mix(draws); return hash; }
+};
+
+struct Job {
+	std::vector<uint32_t> data; // keeps its memory from draw to draw
+	uint32_t              resource = 0;
+};
+
+constexpr uint32_t Slots = 16;
+
+struct Stage {
+	Renderer   r;
+	Job        jobs[Slots];
+	StageQueue queue {Slots, Run, this, "test stage"};
+	static void Run(void* self, uint32_t slot) {
+		auto& s = *static_cast<Stage*>(self);
+		s.r.Draw(s.jobs[slot].data, s.jobs[slot].resource);
+		if ((s.r.draws & 1023u) == 0) std::this_thread::sleep_for(std::chrono::microseconds(150)); // a long upload
+	}
+};
+
+// The same stream of commands with and without the stage. Returns what a guest would see: a hash at
+// every wait.
+std::vector<uint64_t> Play(uint32_t seed, uint32_t commands, bool threaded, uint64_t* drains = nullptr) {
+	std::vector<uint64_t> seen;
+	std::mt19937          rng(seed);
+	Stage                 s;
+	for (uint32_t i = 0; i < commands; i++) {
+		const auto what = rng() % 1000u;
+		if (what < 940) { // a draw
+			const uint32_t size = rng() % 64u, seed2 = rng(), resource = rng();
+			Job            local;
+			Job&           job = threaded ? s.jobs[s.queue.Reserve()] : local;
+			job.data.resize(size);
+			for (uint32_t k = 0; k < size; k++) job.data[k] = seed2 * (k + 1u);
+			job.resource = resource;
+			if (rng() % 50u == 0) continue; // prepared, then nothing to draw: not published
+			if (threaded) s.queue.Publish();
+			else s.r.Draw(job.data, job.resource);
+			continue;
+		}
+		const auto arg = rng();
+		if (threaded) s.queue.Drain();
+		if (what < 960) s.r.Commit();                  // a label
+		else if (what < 980) s.r.Rename(arg);          // memory unmapped or used for something else
+		else if (what < 998) seen.push_back(s.r.Wait()); // a CPU read that waits
+		else std::this_thread::sleep_for(std::chrono::microseconds(arg % 400u)); // the producer idles: the stage parks
+	}
+	if (threaded) s.queue.Drain();
+	seen.push_back(s.r.Wait());
+	seen.push_back(s.r.draws);
+	if (drains != nullptr) *drains = s.queue.drains;
+	return seen;
+}
+
+} // namespace
+
+PSM_TEST(stage_runs_everything_in_order) {
+	struct Ctx {
+		std::vector<uint32_t> in = std::vector<uint32_t>(8), out;
+	} c;
+	StageQueue q(8, [](void* p, uint32_t slot) { auto& x = *static_cast<Ctx*>(p); x.out.push_back(x.in[slot]); }, &c, "order");
+	for (uint32_t i = 0; i < 100000; i++) {
+		c.in[q.Reserve()] = i;
+		q.Publish();
+	}
+	q.Drain();
+	PSM_EQ(c.out.size(), size_t {100000});
+	bool ordered = true;
+	for (uint32_t i = 0; i < c.out.size(); i++) ordered &= c.out[i] == i;
+	PSM_CHECK(ordered);
+	PSM_CHECK(!q.Busy());
+}
+
+PSM_TEST(stage_a_reserved_slot_is_given_again) {
+	struct Ctx { int runs = 0; } c;
+	StageQueue q(4, [](void* p, uint32_t) { static_cast<Ctx*>(p)->runs++; }, &c, "reserve");
+	const auto a = q.Reserve(), b = q.Reserve();
+	PSM_EQ(a, b);
+	PSM_CHECK(!q.Busy());
+	q.Publish();
+	q.Drain();
+	PSM_EQ(c.runs, 1);
+}
+
+PSM_TEST(stage_is_known_by_its_thread) {
+	struct Ctx { bool on = false; } c;
+	StageQueue q(4, [](void* p, uint32_t) { static_cast<Ctx*>(p)->on = StageQueue::OnStage(); }, &c, "thread");
+	(void)q.Reserve();
+	q.Publish();
+	q.Drain();
+	PSM_CHECK(c.on);
+	PSM_CHECK(!StageQueue::OnStage());
+}
+
+PSM_TEST(stage_wakes_after_it_slept) {
+	struct Ctx { int runs = 0; } c;
+	StageQueue q(4, [](void* p, uint32_t) { static_cast<Ctx*>(p)->runs++; }, &c, "park");
+	for (int i = 0; i < 200; i++) {
+		std::this_thread::sleep_for(std::chrono::microseconds(i % 2 == 0 ? 300 : 60)); // around its spin time
+		(void)q.Reserve();
+		q.Publish();
+		q.Drain();
+	}
+	PSM_EQ(c.runs, 200);
+}
+
+PSM_TEST(stage_random_streams_give_what_one_thread_gives) {
+	for (uint32_t seed = 1; seed <= 12; seed++) {
+		uint64_t   drains = 0;
+		const auto one = Play(seed, 20000, false), two = Play(seed, 20000, true, &drains);
+		PSM_CHECK(one == two);
+		PSM_CHECK(drains > 100);
+	}
+}
+
+PSM_TEST(stage_stops_with_work_left) {
+	struct Ctx { int runs = 0; } c;
+	{
+		StageQueue q(8, [](void* p, uint32_t) { static_cast<Ctx*>(p)->runs++; }, &c, "stop");
+		for (int i = 0; i < 5; i++) {
+			(void)q.Reserve();
+			q.Publish();
+		}
+		q.Drain();
+	}
+	PSM_EQ(c.runs, 5);
+}
+
+PSM_TEST_MAIN()

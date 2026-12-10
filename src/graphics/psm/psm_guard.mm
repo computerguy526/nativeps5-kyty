@@ -56,6 +56,7 @@ struct State {
 	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms;
 	uint64_t work_limit = 4000000000ull;
 	bool     enabled = false, exiting = false; // inert until Init()/ResetForTest()
+	bool     stalled = false;                  // g_stopped is because of a stall: it can end
 	Stats    stats;
 };
 State& S() {
@@ -63,6 +64,7 @@ State& S() {
 	return *s;
 }
 std::atomic<bool>     g_stopped {false};
+std::atomic<bool>     g_on {false}; // State::enabled, without the lock
 std::atomic<uint64_t> g_work {0};
 std::atomic<uint64_t> g_clamps {0}, g_splits {0};
 std::atomic<ExitFn>   g_exit {nullptr};
@@ -152,6 +154,7 @@ void Step(uint64_t now) {
 	const auto stall = now > since ? now - since : 0;
 	s.stats.max_stall_ms = std::max(s.stats.max_stall_ms, stall / Ms);
 	if (stall >= s.stop_ns && !g_stopped.exchange(true)) {
+		s.stalled       = true;
 		s.stats.stopped = true;
 		char line[160];
 		std::snprintf(line, sizeof(line), "[psm] guard: no command buffer completed for %llu ms: submitting stopped\n",
@@ -204,6 +207,13 @@ void Complete(uint64_t id, uint64_t now, int error_code, bool oom) {
 	}
 	s.in_flight.erase(id);
 	s.last_progress_ns = now;
+	if (s.stalled && !s.exiting) { // slow, not hung: it goes on (AwaitRecovery)
+		s.stalled       = false;
+		s.stats.stopped = false;
+		s.stats.recovered++;
+		g_stopped.store(false);
+		WriteAll(2, "[psm] guard: the GPU goes on: submitting again\n");
+	}
 }
 
 uint64_t Commit(uint64_t now, bool side = false) {
@@ -223,6 +233,7 @@ uint64_t Commit(uint64_t now, bool side = false) {
 void Setup(const char* dir_override) {
 	auto& s   = S();
 	s.enabled = EnvI("NPS5_PSM_GUARD", 1) != 0;
+	g_on.store(s.enabled, std::memory_order_relaxed);
 	s.stop_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_STOP_MS", 1500), 200, 4000)) * Ms;
 	// Never later than 5 s: the system's own timeout must not come first.
 	s.exit_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_EXIT_MS", 3000), 400, 5000)) * Ms;
@@ -315,8 +326,24 @@ void ResetWork() noexcept { g_work.store(0, std::memory_order_relaxed); }
 
 bool MaySubmit() noexcept { return !g_stopped.load(std::memory_order_relaxed); }
 
+bool AwaitRecovery() noexcept {
+	auto&      s     = S();
+	const auto start = NowNs();
+	while (g_stopped.load(std::memory_order_acquire)) {
+		{
+			std::lock_guard lock(s.mutex);
+			if (!s.stalled || s.exiting) return !g_stopped.load();
+			// The watchdog ends the process before this; not when it has no thread (tests).
+			if (NowNs() - start > s.exit_ns + 1000 * Ms) return false;
+		}
+		usleep(2000);
+	}
+	return true;
+}
+
 void NoteShader(uint64_t guest_hash) noexcept {
-	if (guest_hash == 0) return;
+	// Twice a draw: no lock when there is no guard.
+	if (guest_hash == 0 || !g_on.load(std::memory_order_relaxed)) return;
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
 	if (std::ranges::find(s.open_shaders, guest_hash) == s.open_shaders.end()) s.open_shaders.push_back(guest_hash);
@@ -340,6 +367,7 @@ Stats GetStats() noexcept {
 	Stats           out = s.stats;
 	out.clamps          = g_clamps.load();
 	out.splits          = g_splits.load();
+	out.open_shaders    = s.open_shaders.size();
 	out.stopped         = g_stopped.load();
 	return out;
 }
@@ -361,6 +389,7 @@ void ResetForTest(const char* dir) noexcept {
 		s.last_progress_ns = s.last_step_ns = s.oom_window_ns = 0;
 		s.oom_in_window = 0;
 		s.exiting = false;
+		s.stalled = false;
 		s.stats   = {};
 		Setup(dir);
 	}

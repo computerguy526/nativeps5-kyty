@@ -8,7 +8,9 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
+#include "graphics/host_gpu/renderer/windSteps.h"
 #include "graphics/psm/psm_cache.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
@@ -50,6 +52,7 @@ struct Key {
 	uint64_t              hash  = 0;
 	uint32_t              user_data_count = 0;
 	uint32_t              code_size       = 0;
+	bool                  counting        = false; // a pixel program with its mip statistics
 	std::vector<uint32_t> static_state;
 
 	bool operator==(const Key&) const = default;
@@ -60,7 +63,7 @@ struct KeyHash {
 		                            key.static_state.size() * sizeof(uint32_t),
 		                            key.hash ^ (static_cast<uint64_t>(key.stage) << 56u) ^
 		                                (static_cast<uint64_t>(key.user_data_count) << 40u) ^
-		                                key.code_size);
+		                                key.code_size ^ (key.counting ? 1ull << 63u : 0));
 	}
 };
 
@@ -142,17 +145,9 @@ void InitDisk(State& state) {
 	std::printf("[psm] program cache: %s\n", dir);
 }
 
-bool PlainPixelPrograms() {
-	static const bool plain = [] {
-		const char* value = std::getenv("NPS5_PSM_LODSTATS");
-		return value == nullptr || std::strcmp(value, "1") != 0;
-	}();
-	return plain;
-}
-
 template <typename InputInfo>
 ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const InputInfo& input,
-                                             ShaderType stage) {
+                                             ShaderType stage, bool counting = false) {
 	ShaderRecompiler::CompileOptions options;
 	options.stage       = stage;
 	options.shader_hash = params.hash;
@@ -175,13 +170,24 @@ ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const I
 		options.input_info.pixel = &input;
 		options.wave_size        = input.wave_size;
 		// Without GET_LOD_STATS feedback (atomics in the pixel shader turn hidden-surface removal
-		// off); NPS5_PSM_LODSTATS=1 keeps it.
-		options.plain_mip_stats_variant = PlainPixelPrograms();
+		// off), but for the draws that have something to count (psm_lodstats.h).
+		options.plain_mip_stats_variant = !counting;
 	} else {
 		options.input_info.compute = &input;
 		options.wave_size          = input.wave_size;
 	}
 	return options;
+}
+
+// ShaderRecompiler::TranslateProgram. A vertex program with a wind detail (KYTY_WIND_STEPS, its
+// count in a pin of the input info): with the guest words of that variant.
+ShaderRecompiler::TranslateResult Translate(std::span<const uint32_t>               code,
+                                            const ShaderRecompiler::CompileOptions& options) {
+	std::vector<uint32_t> patched;
+	if (options.stage == ShaderType::Vertex) {
+		code = WindSteps::CodeFor(code, options.input_info.vertex, patched);
+	}
+	return ShaderRecompiler::TranslateProgram(code, options);
 }
 
 bool CopyTranslation(const ShaderRecompiler::TranslateResult& from,
@@ -195,7 +201,7 @@ bool CopyTranslation(const ShaderRecompiler::TranslateResult& from,
 
 template <typename InputInfo>
 const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep,
-                   uint32_t& push_cursor) {
+                   uint32_t& push_cursor, bool counting = false) {
 	prep.program = nullptr;
 	if (params.code.empty()) {
 		return nullptr;
@@ -210,10 +216,11 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	key.hash            = params.hash;
 	key.user_data_count = params.user_data_count;
 	key.code_size       = static_cast<uint32_t>(params.code.size());
+	key.counting        = counting;
 	key.static_state.clear();
 	BuildStageStaticKey(input, key.static_state);
 
-	const auto options = MakeOptions(params, input, stage);
+	const auto options = MakeOptions(params, input, stage, counting);
 
 	// The disk key is only needed when something has to be compiled.
 	std::optional<ProgramDiskCache::SourceKey> disk_key;
@@ -239,7 +246,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	std::optional<ShaderRecompiler::TranslateResult> translated;
 	const auto                                       translate = [&] {
 		const auto begin = NowNs();
-		translated       = ShaderRecompiler::TranslateProgram(params.code, options);
+		translated       = Translate(params.code, options);
 		state.counters.translated++;
 		state.counters.compile_ns += NowNs() - begin;
 	};
@@ -398,6 +405,9 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count, key.code_size,
 	                                        options.wave_size, options.user_data_base, push_cursor, key.static_state,
 	                                        specialization_bytes);
+	if (counting && program->guest_key != 0) {
+		program->guest_key ^= 0x6c6f647374617473ull; // not the plain program's
+	}
 	state.counters.permutations++;
 	source.programs.push_back(std::move(program));
 	return bind(*source.programs.back());
@@ -468,7 +478,7 @@ const Program* GetListed(const ShaderJournal::Source& stored, const ShaderJourna
 		}
 	}
 	const auto begin      = NowNs();
-	auto       translated = ShaderRecompiler::TranslateProgram(params.code, options);
+	auto       translated = Translate(params.code, options);
 	if (translated.skip_dispatch ||
 	    IR::UnsupportedResourceSpecialization(translated.program, specialization) != nullptr) {
 		return nullptr;
@@ -550,7 +560,26 @@ const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& inp
 }
 const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor) {
-	return Get(params, input, prep, push_cursor);
+	const auto  start = push_cursor;
+	const auto* plain = Get(params, input, prep, push_cursor);
+	if (plain == nullptr || !LodStats::Enabled() || plain->info.bindings.mip_stats_count == 0 ||
+	    !LodStats::AnyCounter(prep.resources.images)) {
+		return plain;
+	}
+	// The twin with the mip statistics: the same bindings and resources, another module.
+	if (const auto* twin = plain->counting.load(std::memory_order_acquire); twin != nullptr) {
+		prep.program = twin;
+		input.stage  = {.program = &twin->info, .resources = &prep.resources};
+		return twin;
+	}
+	auto        cursor = start;
+	const auto* twin   = Get(params, input, prep, cursor, true);
+	plain->counting.store(twin != nullptr ? twin : plain, std::memory_order_release);
+	if (twin == nullptr) {
+		cursor = start;
+		return Get(params, input, prep, cursor);
+	}
+	return twin;
 }
 const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input,
                           StagePrep& prep, uint32_t& push_cursor) {

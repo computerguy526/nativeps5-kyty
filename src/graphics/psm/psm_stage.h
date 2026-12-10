@@ -1,0 +1,170 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_STAGE_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_STAGE_H_
+
+// psmetal: a second stage behind one thread (the producer): a ring of slots that a thread of its own
+// runs in order. Plain C++, no Metal (tests/psm/psm_stage_test.cpp runs it under ThreadSanitizer).
+//
+// Ownership: what the stage's thread touches belongs to it from Publish() until Drain() returned;
+// after that it is the producer's again, until the next Publish(). Both hand-overs order memory.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
+
+namespace Libs::Graphics::Psm {
+
+class StageQueue {
+public:
+	using Run = void (*)(void* context, uint32_t slot);
+
+	// slots: a power of two. The thread starts here.
+	StageQueue(uint32_t slots, Run run, void* context, const char* name)
+	    : m_mask(slots - 1u), m_run(run), m_context(context), m_thread([this, name] { Loop(name); }) {}
+	~StageQueue() {
+		m_stop.store(true, std::memory_order_seq_cst);
+		Wake();
+		m_thread.join();
+	}
+	StageQueue(const StageQueue&)            = delete;
+	StageQueue& operator=(const StageQueue&) = delete;
+
+	// --- the producer ---
+	// The slot to fill, once the stage is done with it. Not published: the next call gives it again.
+	uint32_t Reserve() {
+		const auto head = m_head.load(std::memory_order_relaxed);
+		if (head - m_seen > m_mask) {
+			m_seen = m_tail.load(std::memory_order_acquire);
+			if (head - m_seen > m_mask) {
+				full++;
+				Spin([&] { return head - (m_seen = m_tail.load(std::memory_order_acquire)) <= m_mask; });
+			}
+		}
+		return static_cast<uint32_t>(head) & m_mask;
+	}
+	void Publish() {
+		m_head.store(m_head.load(std::memory_order_relaxed) + 1u, std::memory_order_seq_cst);
+		published++;
+		if (m_parked.load(std::memory_order_seq_cst)) {
+			Wake();
+		}
+	}
+	// Whether something published may still run.
+	[[nodiscard]] bool Busy() const noexcept {
+		return m_tail.load(std::memory_order_acquire) != m_head.load(std::memory_order_relaxed);
+	}
+	// Returns when everything published has run.
+	void Drain() {
+		if (!Busy()) {
+			return;
+		}
+		drains++;
+		const auto begin = std::chrono::steady_clock::now();
+		Spin([this] { return !Busy(); });
+		drain_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                      std::chrono::steady_clock::now() - begin)
+		                                      .count());
+	}
+
+	// --- any thread ---
+	// Whether the calling thread is a stage's own.
+	[[nodiscard]] static bool OnStage() noexcept { return t_on_stage; }
+
+	// The producer's; read them drained.
+	uint64_t published = 0, drains = 0, drain_ns = 0, full = 0;
+	// The stage's; read them drained.
+	uint64_t parks = 0;
+
+private:
+	static void Relax() {
+#if defined(__aarch64__)
+		__asm__ volatile("isb");
+#endif
+	}
+	// Short waits spin; a long one (the stage compiles, or waits for the GPU) sleeps.
+	template <typename Done>
+	static void Spin(Done&& done) {
+		for (uint32_t i = 0; !done(); i++) {
+			if (i < 20000u) {
+				Relax();
+			} else {
+				std::this_thread::sleep_for(std::chrono::microseconds(i < 21000u ? 20 : 200));
+			}
+		}
+	}
+	void Wake() {
+		{
+			const std::lock_guard lock(m_mutex); // the stage is in wait(), or has not looked yet
+		}
+		m_wake.notify_one();
+	}
+	void Loop(const char* name) {
+		t_on_stage = true;
+		pthread_setname_np(name);
+		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+		uint64_t   tail = 0;
+		const auto work = [&] { return m_head.load(std::memory_order_acquire) != tail; };
+		for (;;) {
+			// About 0.1 ms: most gaps between a frame's draws are shorter, and waking it costs the
+			// producer a system call.
+			for (uint32_t i = 0; i < 6000u && !work(); i++) {
+				Relax();
+			}
+			if (!work()) {
+				std::unique_lock lock(m_mutex);
+				m_parked.store(true, std::memory_order_seq_cst);
+				while (m_head.load(std::memory_order_seq_cst) == tail) {
+					if (m_stop.load(std::memory_order_seq_cst)) {
+						return;
+					}
+					parks++;
+					m_wake.wait(lock);
+				}
+				m_parked.store(false, std::memory_order_relaxed);
+			}
+			m_run(m_context, static_cast<uint32_t>(tail) & m_mask);
+			tail++;
+			m_tail.store(tail, std::memory_order_release);
+		}
+	}
+
+	inline static thread_local bool t_on_stage = false;
+
+	const uint64_t          m_mask;
+	const Run               m_run;
+	void* const             m_context;
+	alignas(128) std::atomic<uint64_t> m_head {0}; // published
+	uint64_t                m_seen = 0;            // the producer's last look at m_tail
+	alignas(128) std::atomic<uint64_t> m_tail {0}; // run
+	alignas(128) std::atomic<bool> m_parked {false};
+	std::atomic<bool>       m_stop {false};
+	std::mutex              m_mutex;
+	std::condition_variable m_wake;
+	std::thread             m_thread; // last: it uses the rest
+};
+
+// --- the draw stage (psm_draw.mm) ------------------------------------------------------------------
+// NPS5_PSM_THREADS=1 (default 0): the CP thread parses packets and finds a draw's programs and
+// resources (about half of a draw's time); a second thread binds and records it. The second thread
+// owns everything else of the renderer while draws are queued; every other piece of work of the CP
+// thread first waits until it is done (DrainDraws). See DrawPacket for who calls it.
+
+// The CP thread, before anything that is not a direct draw: returns once every queued draw is
+// recorded. Nothing on any other thread (the stage itself records as the CP thread would).
+void DrainDraws() noexcept;
+// The command processor, before each operation it executes on this thread (CommandProcessor::
+// ExecuteOp: all its front ends come through there; a direct one also calls it before each packet).
+// fence: DrawPacketKeeps for a direct draw or what touches nothing of the renderer; anything else
+// (its kind, for the log) drains. Draws are only queued on a thread that calls this.
+inline constexpr uint32_t DrawPacketKeeps = 0xffu;
+void DrawPacket(uint32_t fence) noexcept;
+// The CP thread: a guest barrier (Sync::BarrierKind) behind the queued draws: it goes with the next
+// one, or runs as soon as they are drained.
+void DrawBarrier(uint32_t kind) noexcept;
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_STAGE_H_

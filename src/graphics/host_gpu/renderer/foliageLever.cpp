@@ -17,6 +17,9 @@ struct Runtime {
 	std::string scene;
 	bool        published = false;
 	std::mutex  mu;
+	bool        steps_key = false; // KYTY_WIND_STEPS_KEY=1 and the table has steps rows
+	// The wind details the prewarm builds (read-only after load).
+	std::vector<uint32_t> prewarm_steps {0};
 };
 
 Runtime& R() {
@@ -41,10 +44,24 @@ Runtime& R() {
 				             s);
 		}
 		if (!HasFast(r->table)) r->state.fast = 0;
+		if (const char* s = std::getenv("KYTY_WIND_STEPS"); s != nullptr && s[0] != '\0') {
+			if (!ParseSteps(s, r->state.steps))
+				std::fprintf(stderr,
+				             "[foliage] KYTY_WIND_STEPS=%s not understood (0|1|2|off): 0, the game's\n",
+				             s);
+			else if (!HasSteps(r->table))
+				r->state.steps = 0; // no rows: nothing to act on
+		}
 		std::fprintf(stderr,
 		             "[foliage] table %s: %zu rows, %u bad lines; start sway %s, fast %u (%s)\n", f,
 		             r->table.rows.size(), r->table.bad_lines, r->state.still ? "STILL" : "on",
 		             r->state.fast, FastName(r->state.fast));
+		if (HasSteps(r->table)) {
+			std::fprintf(stderr, "[foliage] wind detail: %s\n", StepsName(r->state.steps).c_str());
+			const char* k    = std::getenv("KYTY_WIND_STEPS_KEY");
+			r->steps_key     = k != nullptr && k[0] == '1' && k[1] == '\0';
+			r->prewarm_steps = PrewarmSteps(r->table, r->state.steps, r->steps_key);
+		}
 		return r;
 	}();
 	return *rt;
@@ -80,8 +97,8 @@ bool PrewarmEnabled() noexcept {
 
 std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
 	if (!PrewarmEnabled()) return {};
-	return PrewarmEffects(R().table, vs_hash, ps_hash,
-	                      ps_known); // the table is read-only after load
+	return PrewarmEffects(R().table, vs_hash, ps_hash, ps_known,
+	                      R().prewarm_steps); // the table is read-only after load
 }
 
 void OnKey(std::string& headline, std::string& line2) {
@@ -117,6 +134,25 @@ void OnFastKey(std::string& headline, std::string& line2) {
 	             FastName(r.state.fast), rows, r.scene.empty() ? "-" : r.scene.c_str());
 }
 
+bool StepsEnabled() noexcept {
+	static const bool on = R().on && R().steps_key;
+	return on;
+}
+
+void OnStepsKey(std::string& headline, std::string& line2) {
+	if (!StepsEnabled()) return;
+	auto&                       r = R();
+	std::lock_guard<std::mutex> lock(r.mu);
+	r.state.steps   = NextSteps(r.state.steps);
+	const auto rows = Republish(r);
+	headline        = StepsHeadline(r.state);
+	line2           = r.state.steps != 0 ? std::to_string(SceneStepsRows(r.table, r.scene)) +
+	                                           " wind programs in this level"
+	                                     : std::string("wind programs as the game draws them");
+	std::fprintf(stderr, "[foliage] key: wind detail %s, %u rows active in %s\n",
+	             StepsName(r.state.steps).c_str(), rows, r.scene.empty() ? "-" : r.scene.c_str());
+}
+
 void OnScene(const std::string& scene) {
 	if (!Enabled()) return;
 	auto&                       r = R();
@@ -136,6 +172,8 @@ std::vector<std::string> Panel() {
 	std::lock_guard<std::mutex> lock(r.mu);
 	std::vector<std::string>    lines {PanelLine(r.state, SceneRows(r.table, r.scene))};
 	if (HasFast(r.table)) lines.push_back(FastPanelLine(r.state, SceneFastRows(r.table, r.scene)));
+	if (r.steps_key)
+		lines.push_back(StepsPanelLine(r.state, SceneStepsRows(r.table, r.scene)));
 	return lines;
 }
 

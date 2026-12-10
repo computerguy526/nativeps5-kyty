@@ -111,6 +111,8 @@ ViewUse ViewUseOf(const IR::ImageResource&) {
 	return {};
 }
 // A 1x1 texture whose red is the T#'s first word (0: null).
+uint64_t TextureStamp() noexcept { return 0; }
+void TouchTexture(void*) {}
 TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
 	static NSMutableDictionary* made = [NSMutableDictionary new];
 	id<MTLTexture>              texture = made[@(words[0])];
@@ -136,9 +138,11 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
 void NoteSampled(id<MTLTexture>) {}
+bool PointerStoresPending() noexcept { return false; }
 namespace Guard {
 void NoteShader(uint64_t) {}
-bool MaySubmit() { return true; }
+bool MaySubmit() noexcept { return true; }
+bool AwaitRecovery() noexcept { return true; }
 } // namespace Guard
 namespace Fills {
 bool DispatchActive() { return false; }
@@ -482,6 +486,29 @@ PSM_TEST(bindless_images) {
 	PSM_EQ(g_resources.flattened_srt[3], 0u); // the snapshot itself is not touched
 	g_program = old_program;
 	g_module  = old_module;
+}
+
+// psm_upscale's hook: what it takes is not recorded, what it leaves is.
+PSM_TEST(a_hooked_dispatch_is_left_out) {
+	if (!Start()) return;
+	static uint32_t asked = 0;
+	for (const bool take: {true, false}) {
+		Reset(1024, 4096, 64);
+		asked = 0;
+		Compute::SetDispatchHook(take ? Compute::DispatchHook([](const IR::CompiledShaderInfo&, const IR::ResourceSnapshot& r) {
+			asked += r.buffers.empty() ? 0 : 1;
+			return true;
+		})
+		                              : Compute::DispatchHook([](const IR::CompiledShaderInfo&, const IR::ResourceSnapshot&) {
+			                                asked++;
+			                                return false;
+		                                }));
+		Compute::Dispatch(g_context, g_shaders, Direct(1));
+		Sync::WaitIdle();
+		PSM_EQ(asked, 1u);
+		PSM_EQ(*Word(4096 + 60), take ? 0u : 1110u + 15u);
+	}
+	Compute::SetDispatchHook(nullptr);
 }
 
 PSM_TEST(thread_dimensions_round_up) {

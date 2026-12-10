@@ -172,6 +172,37 @@ PSM_TEST(a_result_in_use_is_not_written) {
 	}
 }
 
+PSM_TEST(old_addresses_make_room) {
+	RecentAddresses<int, 4, 100> table;
+	bool                         reused = true;
+	for (uint64_t a = 1; a <= 4; a++) {
+		auto* v = table.Get(a, 10 + a, &reused);
+		PSM_CHECK(v != nullptr && *v == 0 && !reused);
+		*v = static_cast<int>(a);
+	}
+	for (uint64_t frame = 20; frame < 200; frame++) { // 2..4 stay in use
+		for (uint64_t a = 2; a <= 4; a++) {
+			auto* v = table.Get(a, frame, &reused);
+			PSM_CHECK(v != nullptr && *v == static_cast<int>(a) && !reused);
+		}
+		(void)table.Get(1, 20, &reused);
+	}
+	// Too early for a fifth; later it takes the place of address 1, and only that.
+	PSM_CHECK(table.Get(5, 119, &reused) == nullptr && table.Refused() == 1);
+	auto* five = table.Get(5, 200, &reused);
+	PSM_CHECK(five != nullptr && reused && *five == 1 && table.Evicted() == 1);
+	*five = 5;
+	PSM_CHECK(*table.Get(5, 201, &reused) == 5 && !reused);
+	PSM_CHECK(*table.Get(4, 201, &reused) == 4 && !reused);
+	// Ever new addresses, each asked for once: a few are taken in, then no more.
+	uint32_t taken = 0;
+	for (uint64_t i = 0; i < 1000; i++) {
+		taken += table.Get(100 + i, 1000 + i * 200, &reused) != nullptr ? 1 : 0;
+	}
+	PSM_CHECK(taken >= 4 && taken <= 12);
+	PSM_CHECK(table.Refused() > 900);
+}
+
 PSM_TEST(a_converted_record_becomes_a_direct_draw) {
 	DrawArgs indirect, direct;
 	indirect.kind       = DrawArgs::Kind::IndexedIndirect;

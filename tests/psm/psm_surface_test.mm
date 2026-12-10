@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_texture.h"
 
 #include <string_view>
+#include <unistd.h>
 
 namespace Common {
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text) {
@@ -100,6 +101,15 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	ref.size   = std::min(size, GuestBase + GuestSize - address);
 	return ref;
 }
+int       g_ordered = 0;     // ResolveOrdered calls
+bool      g_waits   = false; // it waits: what the GPU writes is done then
+BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
+	g_ordered++;
+	if (g_waits) {
+		g_gpu_write = 0;
+	}
+	return Resolve(address, size, access);
+}
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept { return Resolve(address, size, Access::Read).size; }
 uint64_t Version(uint64_t, uint64_t, WatchReason) {
 	g_version_calls++;
@@ -175,6 +185,7 @@ void Init() {
 	}
 	done    = true;
 	g_guest = [PsmTest::Device() newBufferWithLength:GuestSize options:MTLResourceStorageModeShared];
+	setenv("NPS5_PSM_TEX_IDLE_S", "1", 0);
 	TextureInit(PsmTest::Device(), PsmTest::Queue());
 }
 
@@ -345,6 +356,51 @@ PSM_TEST(a_chain_holds_the_levels_its_descriptors_show) {
 	PSM_EQ(written.base.width, NSUInteger(512));
 	PSM_CHECK(level_is(written.texture, 0));
 	PSM_CHECK(Submit());
+}
+
+// A stand-in fill of a trimmed chain: every level, and the next pass keeps what it wrote.
+PSM_TEST(a_fill_gets_every_level) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x3800000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.tile    = TileMode::kStandard64KB;
+	d.width = d.height = 512;
+	d.levels           = 6;
+	auto t = Tsharp(d.address, d.format, d.width, d.height, d.tile, d.levels);
+	t.w[1] |= (1u * 256u) << 8u; // MIN_LOD 1
+	PSM_EQ(GetTexture(t.w, Sampled2D).base.width, NSUInteger(256));
+	const auto filled = AcquireForFill(t.w, Sampled2D);
+	PSM_EQ(filled.width, NSUInteger(512));
+	PSM_EQ(filled.mipmapLevelCount, NSUInteger(6));
+	PSM_CHECK(GetTexture(t.w, Sampled2D).base == filled);
+	bool fresh = true;
+	PSM_CHECK(AcquireTarget(d, &fresh) == filled && !fresh);
+	PSM_CHECK(Submit());
+}
+
+// Textures nothing used for a while leave; NPS5_PSM_TEX_TRIM=0 keeps them too.
+PSM_TEST(idle_textures_leave_only_when_trimming) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto t = Tsharp(GuestBase + 0x3b00000, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kLinear);
+	for (const bool trim : {false, true}) {
+		TextureTrimForTest(trim);
+		(void)GetTexture(t.w, Sampled2D);
+		PSM_CHECK(Submit());
+		const auto dropped = GetTextureStats().dropped_idle;
+		for (int frame = 0; frame < 64; frame++) {
+			TextureFrameEnd();
+			usleep(25000);
+		}
+		PSM_CHECK((GetTextureStats().dropped_idle > dropped) == trim);
+	}
+	TextureTrimForTest(true);
 }
 
 PSM_TEST(cpu_rewritten_textures_are_renamed) {
@@ -747,6 +803,84 @@ PSM_TEST(transient_memory_in_two_formats) {
 		PSM_CHECK(GetTexture(rg.w, Sampled2D).base == target);
 		TextureFrameEnd();
 	}
+	PSM_CHECK(Submit());
+}
+
+// A compute clear fills a target's memory before the target was ever used: it starts from those bytes.
+PSM_TEST(memory_fill_before_the_first_use) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x3000000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width = d.height = 128; // one 64 KiB block
+	std::memset(Guest(d.address), 0x40, 0x10000);
+	g_gpu_write = g_tick;
+	NoteMemoryWritten(d.address, 0x8000);    // part of it
+	NoteMemoryWritten(GuestBase, GuestSize); // a whole heap
+	SurfaceDesc other = d;
+	other.address     = GuestBase + 0x3010000;
+	bool fresh        = false;
+	(void)AcquireTarget(other, &fresh); // not filled
+	PSM_CHECK(fresh);
+	NoteMemoryWritten(d.address, 0x10000);
+	const auto target = AcquireTarget(d, &fresh);
+	PSM_CHECK(!fresh);
+	const auto texels = ReadTexture(target, 4);
+	PSM_EQ(texels[0], 0x40);
+	PSM_EQ(texels.back(), 0x40);
+	// Filled, then drawn to as another image: those bytes are not what the memory holds any more.
+	SurfaceDesc image = d;
+	image.address     = GuestBase + 0x3020000;
+	NoteMemoryWritten(image.address, 0x10000);
+	SurfaceDesc cover = image;
+	cover.format      = BufferFormat::k16_16_16_16Float;
+	(void)AcquireTarget(cover, &fresh);
+	MarkTargetWritten(cover.address);
+	(void)AcquireTarget(image, &fresh);
+	PSM_CHECK(fresh);
+	// Unmapped: forgotten.
+	SurfaceDesc gone = d;
+	gone.address     = GuestBase + 0x3040000;
+	NoteMemoryWritten(gone.address, 0x10000);
+	TextureUnmap(gone.address, 0x10000);
+	(void)AcquireTarget(gone, &fresh);
+	PSM_CHECK(fresh);
+	g_gpu_write = 0;
+	PSM_CHECK(Submit());
+}
+
+// Bytes recorded work writes: a binder's lookup orders them (it may commit), a pass being begun does not.
+PSM_TEST(uploads_of_gpu_written_bytes_are_ordered) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto a = Tsharp(GuestBase + 0x3100000, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kLinear);
+	const auto b = Tsharp(GuestBase + 0x3110000, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kLinear);
+	std::memset(Guest(GuestBase + 0x3100000), 0x22, 0x20000);
+	g_gpu_write     = g_tick;
+	const auto from = Memory::g_ordered;
+	(void)GetTexture(a.w, Sampled2D);
+	PSM_EQ(Memory::g_ordered, from + 1);
+	Memory::g_waits = true; // it waited: an ordinary upload
+	const auto t = GetTexture(b.w, Sampled2D);
+	PSM_EQ(Memory::g_ordered, from + 2);
+	PSM_EQ(ReadTexture(t.base, 4)[0], 0x22);
+	Memory::g_waits = false;
+	g_gpu_write     = g_tick;
+	SurfaceDesc d;
+	d.address = GuestBase + 0x3120000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width = d.height = 128;
+	NoteMemoryWritten(d.address, 0x10000);
+	bool fresh = true;
+	(void)AcquireTarget(d, &fresh);
+	PSM_CHECK(!fresh);
+	PSM_EQ(Memory::g_ordered, from + 2);
+	g_gpu_write = 0;
 	PSM_CHECK(Submit());
 }
 

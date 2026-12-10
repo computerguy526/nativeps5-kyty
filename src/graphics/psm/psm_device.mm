@@ -1,6 +1,10 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
 #include "graphics/psm/psm_device.h"
 
+#include "common/liveSwitch.h"
+#include "graphics/presentation/autoCap.h"
+#include "graphics/presentation/pacer.h"
+#include "graphics/psm/psm_pacing.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_compute.h"
@@ -9,12 +13,15 @@
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+#include "graphics/psm/psm_upscale.h"
 #include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
@@ -56,6 +63,9 @@ struct State {
 	id<MTLBlitCommandEncoder>    blit    = nil;
 	CAMetalLayer*                layer   = nil;
 	id<MTLRenderPipelineState>   present_pipeline = nil;
+	id<MTLRenderPipelineState>   present_pq_pipeline = nil; // an HDR10 display buffer
+	PqToSdr                      pq_to_sdr;
+	bool                         present_pq = false; // the frame being shown is one
 	id<MTLSamplerState>          present_sampler  = nil;
 	bool                         ready = false;
 	bool                         hooks_sync = true; // psmsync encoder fences
@@ -118,18 +128,80 @@ void StartWatchdog() {
 	}).detach();
 }
 
+// ---- pacing (psm_pacing.h) -------------------------------------------------------------------------
+// The front end's own words (videoOut.cpp has the same switches and throttles the game by them).
+Live::Switch g_limit_milli("KYTY_FPS_LIMIT_MILLI", [](const char* value) -> int64_t {
+	if (value != nullptr && std::strcmp(value, "auto") == 0) {
+		return -1;
+	}
+	const auto v = value != nullptr ? std::strtod(value, nullptr) : 0.0;
+	return v >= 10.0 && v <= 240.0 ? static_cast<int64_t>(v * 1000.0 + 0.5) : 0;
+});
+Live::Switch g_limit("KYTY_FPS_LIMIT", [](const char* value) -> int64_t {
+	const auto v = value != nullptr ? std::strtol(value, nullptr, 10) : 0;
+	return v >= 10 && v <= 240 ? v : 0;
+});
+Live::Switch g_pacer("KYTY_PACER",
+                     [](const char* v) -> int64_t { return ::Pacer::ParseSwitchValue(v); });
+
+// NPS5_PSM_PACING=1 (off until a title ran with it): frames keep the interval of the words. Without it
+// each frame is shown as soon as it is done, whatever the words say.
+bool PacingOn() {
+	static const bool on = EnvBool("NPS5_PSM_PACING", false);
+	return on;
+}
+
+// The interval in force, seconds; 0: none.
+double PaceInterval() {
+	if (!PacingOn()) {
+		return 0.0;
+	}
+	Pacing::Words words;
+	words.limit_milli = g_limit_milli.Get();
+	words.auto_milli =
+	    words.limit_milli < 0 ? AutoCap::State().cap_milli.load(std::memory_order_relaxed) : 0;
+	words.limit = g_limit.Get();
+	words.pacer = g_pacer.Get();
+	return Pacing::IntervalOf(words);
+}
+
+std::mutex         g_shown_mutex;
+Pacing::ShownStats g_shown;
+
+void NoteShown(double at, double interval) {
+	char line[160] = "";
+	{
+		std::lock_guard lock(g_shown_mutex);
+		g_shown.Add(at, interval);
+		if (g_shown.Due(600)) {
+			g_shown.Take(line, sizeof(line));
+		}
+	}
+	if (line[0] != 0) {
+		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s\n", interval * 1000.0, line);
+	}
+}
+
+// Presents on the refresh while an interval is in force (as NPS5_PSM_VSYNC says, when it is set).
+void PaceLayer(CAMetalLayer* layer, double interval) {
+	static double previous = -1.0;
+	if (interval == previous) {
+		return;
+	}
+	previous                 = interval;
+	const bool sync          = EnvBool("NPS5_PSM_VSYNC", interval > 0.0);
+	layer.displaySyncEnabled = sync;
+	const CGSize size        = layer.drawableSize;
+	PSM_LOG("pacing: interval %.2f ms%s, vsync %s, %lu drawables of %.0fx%.0f (%.1f MiB)",
+	        interval * 1000.0, interval > 0.0 ? "" : " (none: frames are shown when done)",
+	        sync ? "on" : "off", static_cast<unsigned long>(layer.maximumDrawableCount), size.width,
+	        size.height,
+	        static_cast<double>(layer.maximumDrawableCount) * size.width * size.height * 4.0 / 1048576.0);
+}
+
 void BuildPresentPipeline() {
-	static NSString* const source =
-	    @"#include <metal_stdlib>\n"
-	     "using namespace metal;\n"
-	     "struct V { float4 pos [[position]]; float2 uv; };\n"
-	     "vertex V psm_present_vs(uint vid [[vertex_id]]) {\n"
-	     "  V o; float2 p = float2(float((vid << 1) & 2), float(vid & 2));\n"
-	     "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
-	     "fragment float4 psm_present_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
-	     "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n";
 	NSError*       error = nil;
-	id<MTLLibrary> lib   = [g.device newLibraryWithSource:source options:nil error:&error];
+	id<MTLLibrary> lib   = [g.device newLibraryWithSource:@(PresentShaderSource) options:nil error:&error];
 	if (lib == nil) {
 		PSM_LOG("present shader failed: %s", error.localizedDescription.UTF8String);
 		return;
@@ -142,6 +214,12 @@ void BuildPresentPipeline() {
 	if (g.present_pipeline == nil) {
 		PSM_LOG("present pipeline failed: %s", error.localizedDescription.UTF8String);
 	}
+	desc.fragmentFunction = [lib newFunctionWithName:@"psm_present_pq_fs"];
+	g.present_pq_pipeline = [g.device newRenderPipelineStateWithDescriptor:desc error:&error];
+	if (g.present_pq_pipeline == nil) {
+		PSM_LOG("HDR present pipeline failed: %s", error.localizedDescription.UTF8String);
+	}
+	g.pq_to_sdr = PqToSdrFromEnv();
 	MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
 	sampler.minFilter             = MTLSamplerMinMagFilterLinear;
 	sampler.magFilter             = MTLSamplerMinMagFilterLinear;
@@ -178,7 +256,7 @@ void PerfLine() {
 	             "[psm] perf: fps=%.1f draws=%.1f dispatches=%.1f passes=%.1f commits=%.1f "
 	             "waits=%.2f cp_ms=%.2f encode_ms=%.2f gpu_ms=%.2f wall_ms=%.2f skipped=%.1f "
 	             "unsupported_draws=%.1f no_target=%.1f pipelines=%llu unsupported_total=%llu "
-	             "draw_ms=%.2f dispatch_ms=%.2f\n",
+	             "draw_ms=%.2f dispatch_ms=%.2f left_out=%.1f\n",
 	             1000.0 / wall_ms, draw.draws / f,
 	             static_cast<double>(compute.dispatches - prev_compute.dispatches) / f,
 	             static_cast<double>(pass.passes - prev_pass.passes) / f, commits / f, waits / f,
@@ -186,7 +264,8 @@ void PerfLine() {
 	             wall_ms, draw.skipped_compiling / f, draw.unsupported / f, draw.no_target / f,
 	             static_cast<unsigned long long>(draw.pipelines_created),
 	             static_cast<unsigned long long>(g_unsupported_total.load()),
-	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f);
+	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f,
+	             (draw.query_only + draw.switched_off) / f);
 	{
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();
@@ -226,6 +305,9 @@ void PerfLine() {
 	if (Memory::FormatWatchStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] watch: %s\n", line);
 	}
+	if (Upscale::FormatStats(line, sizeof(line)) > 0) {
+		std::fprintf(stderr, "[psm] metalfx: %s\n", line);
+	}
 	Cache::NoteSkipped(draw.skipped_compiling, draw.pipeline_wait_ns);
 	Cache::Report();
 	prev_compute         = compute;
@@ -236,6 +318,15 @@ void PerfLine() {
 }
 
 // 960x540 top-down BGRA BMP of `texture` (read back through a scaled copy).
+void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
+	if (g.present_pq && g.present_pq_pipeline != nil) {
+		[encoder setRenderPipelineState:g.present_pq_pipeline];
+		[encoder setFragmentBytes:&g.pq_to_sdr length:sizeof(g.pq_to_sdr) atIndex:0];
+	} else {
+		[encoder setRenderPipelineState:g.present_pipeline];
+	}
+}
+
 void DumpFrame(id<MTLTexture> source) {
 	if (g.dump_left <= 0 || source == nil) {
 		return;
@@ -261,7 +352,7 @@ void DumpFrame(id<MTLTexture> source) {
 	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
 	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-	[enc setRenderPipelineState:g.present_pipeline];
+	SetPresentPipeline(enc);
 	[enc setFragmentTexture:source atIndex:0];
 	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -461,7 +552,9 @@ void SetLayer(CAMetalLayer* layer) {
 		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
 		layer.framebufferOnly    = YES;
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
-		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", 2) >= 3 ? 3 : 2;
+		// Paced: one on the screen, one waiting for its place, one to draw into.
+		const bool paced = PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0);
+		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", paced ? 3 : 2) >= 3 ? 3 : 2;
 		layer.allowsNextDrawableTimeout = YES;
 	}
 }
@@ -501,6 +594,7 @@ void InitDevice() {
 	Memory::Init(g.device, g.queue);
 	Sync::Initialize();
 	TextureInit(g.device, g.queue);
+	Upscale::Init();
 	std::string cache_dir;
 	if (const char* dir = std::getenv("NPS5_PSM_CACHE_DIR"); dir != nullptr) {
 		cache_dir = dir;
@@ -661,7 +755,12 @@ uint64_t Commit(const char* cause) {
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
 	AttachCompletion(g.cb);
-	if (GuardOn() && !Guard::Watch(g.cb)) {
+	// Held back while the GPU stalls: a tick that is never committed never completes.
+	bool watched = !GuardOn() || Guard::Watch(g.cb);
+	while (!watched && Guard::AwaitRecovery()) {
+		watched = Guard::Watch(g.cb);
+	}
+	if (!watched) {
 		// The guard has stopped the renderer: nothing more goes to the GPU; the process ends.
 		g.cb = nil;
 		return tick;
@@ -697,7 +796,7 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderBegin(enc);
 				}
 				if (texture != nil) {
-					[enc setRenderPipelineState:g.present_pipeline];
+					SetPresentPipeline(enc);
 					[enc setFragmentTexture:texture atIndex:0];
 					[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 					[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -706,22 +805,41 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderEnd(enc);
 				}
 				[enc endEncoding];
-				[g.cb presentDrawable:drawable];
+				const double interval = PaceInterval();
+				PaceLayer(g.layer, interval);
+				if (interval > 0.0) {
+					[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+						NoteShown(shown.presentedTime, interval);
+					}];
+					[g.cb presentDrawable:drawable
+					    afterMinimumDuration:Pacing::MinimumDuration(interval, AutoCap::Snapshot().refresh_hz)];
+				} else {
+					[g.cb presentDrawable:drawable];
+				}
 			}
 		}
 	}
 	Commit("present");
 	DumpFrame(texture);
 	DrawFrameEnd();
+	Messages::FrameEnd();
 	TextureFrameEnd();
 	Memory::FrameEnd();
 	PerfLine();
 }
 
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t guest_format, bool swap_red_blue) {
+                        uint32_t guest_format, bool swap_red_blue, bool hdr) {
 	(void)pitch;
 	(void)guest_format;
+	static const bool convert = PqToSdrEnabled();
+	g.present_pq              = hdr && convert;
+	static bool said = false;
+	if (g.present_pq && !said) {
+		said = true;
+		PSM_LOG("present: HDR10 display buffer converted to SDR (white %.0f nits, peak %.0f)",
+		        g.pq_to_sdr.white_nits, g.pq_to_sdr.peak_nits);
+	}
 	id<MTLTexture> texture = EnvBool("NPS5_PSM_PRESENT_RAW", false)
 	                             ? FindFlipSource(address, width, height)
 	                             : DisplayView(address, swap_red_blue);

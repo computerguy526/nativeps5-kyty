@@ -50,6 +50,32 @@
 	exp param0 v12, v13, v14, v15
 	s_endpgm
 
+//@ vs_wind   vs_pull's V#, s[12:15] V# constants: x * the count at byte 92, + y * the factor at byte 100 (a plant's bend)
+	s_buffer_load_dword s16, s[12:15], 0x5c
+	s_buffer_load_dword s17, s[12:15], 0x64
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[12:15], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_i32_e32 v9, s16
+	v_mul_f32_e32 v10, s17, v1
+	v_mul_f32_e32 v0, v0, v9
+	v_add_f32_e32 v0, v0, v10
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v12, v13, v14, v15
+	s_endpgm
+
+//@ vs_wind_other   the same, another program
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	s_buffer_load_dword s16, s[12:15], 0x5c
+	s_buffer_load_dword s17, s[12:15], 0x64
+	buffer_load_format_xyzw v[12:15], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_i32_e32 v9, s16
+	v_mul_f32_e32 v10, s17, v1
+	v_mul_f32_e32 v0, v0, v9
+	v_add_f32_e32 v0, v0, v10
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v12, v13, v14, v15
+	s_endpgm
+
 //@ vs_full   full-screen triangle from the vertex index, s8 = depth: attr = uv
 	v_and_b32_e32 v0, 1, v5
 	v_and_b32_e32 v1, 2, v5
@@ -120,6 +146,20 @@
 	v_interp_p2_f32_e32 v3, v1, attr0.y
 	image_sample v[4:7], v[2:3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
 	exp mrt0 v4, v5, v6, v7 done vm
+	s_endpgm
+
+//@ ps_upscale   s[0:3] V# constants, s[4:11] T# motion, s[12:19] T# colour, s[20:23] S#: the bindings of an upscale pass; draws green
+	s_buffer_load_dword s24, s[0:3], 0x34
+	v_mov_b32_e32 v2, 0.5
+	v_mov_b32_e32 v3, 0.5
+	image_sample_lz v[4:7], v[2:3], s[4:11], s[20:23] dmask:0xf dim:SQ_RSRC_IMG_2D
+	image_sample_lz v[8:11], v[2:3], s[12:19], s[20:23] dmask:0xf dim:SQ_RSRC_IMG_2D
+	v_cvt_f32_u32_e32 v12, s24
+	v_add_f32_e32 v4, v4, v8
+	v_add_f32_e32 v4, v4, v12
+	v_mul_f32_e32 v0, 0, v4
+	v_mov_b32_e32 v1, 1.0
+	exp mrt0 v0, v1, v0, v1 done vm
 	s_endpgm
 
 //@ ps_kill   discards where the pixel's x is odd; s[0:3] colour (SPI_PS_INPUT POS_X -> v2)

@@ -95,8 +95,19 @@
 #elif defined(__aarch64__)
 #include "compat/arm64/nps5Arm64Intrin.h" // nps5: _mm_pause
 #endif
+#if defined(KYTY_PSM)
+#include "graphics/psm/psm_stage.h"
+#endif
 
 namespace Libs::Graphics {
+
+// psm (direct Metal): draws may be queued for its draw stage; anything else this thread does with
+// the renderer waits for them first (psm_stage.h).
+static inline void DrainQueuedDraws() {
+#if defined(KYTY_PSM)
+	Psm::DrainDraws();
+#endif
+}
 
 // The guest flip's frame-boundary hooks of the command processor: live switches, then nps5
 // perfmode's scene poll (sceneSkip.h; one static bool when KYTY_SCENE_KEYS / KYTY_SCENE_SKIP_FILE
@@ -199,7 +210,23 @@ static uint64_t IndexElementSize(uint32_t index_type_and_size) {
 
 static bool CondExecLogEnabled(); // sarosnormals (defined at ExecCondExec)
 
+#if defined(KYTY_PSM)
+namespace Psm { // psm_pointer_reads.h: stores through guest pointers that a CPU read may be ahead of
+void BeforeCpRead(uint64_t address, uint64_t size);
+bool PointerMayWrite(uint64_t address) noexcept;
+} // namespace Psm
+#endif
+
+static void ReadGuestNow(uint64_t vaddr, uint64_t size, void* dst);
+
 void ReadGuestForCp(uint64_t vaddr, uint64_t size, void* dst) {
+#if defined(KYTY_PSM)
+	Psm::BeforeCpRead(vaddr, size);
+#endif
+	ReadGuestNow(vaddr, size, dst);
+}
+
+static void ReadGuestNow(uint64_t vaddr, uint64_t size, void* dst) {
 	EXIT_IF(vaddr == 0 || dst == nullptr);
 	if (LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size)) {
 		return;
@@ -683,6 +710,14 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
+#if defined(KYTY_PSM)
+	// Mapping changes, readbacks: after the draws queued for psm's draw stage. Those of
+	// TrySendCommand (labels of completed ticks) only write guest memory: they need not wait.
+	command = [operation = std::move(command)]() mutable {
+		DrainQueuedDraws();
+		operation();
+	};
+#endif
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	m_commands.push_back(std::move(command));
@@ -2500,6 +2535,7 @@ void GuestGpu::ThreadRun(void* data) {
 		Common::UniqueFunction<void> command;
 		bool                         has_submission = false;
 		bool                         should_stop    = false;
+		DrainQueuedDraws();
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
@@ -3266,6 +3302,21 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
 			}
 		}
 	} else if (!reference) {
+#if defined(KYTY_PSM)
+		{
+			// Register loads from memory only read it (a read that needs the GPU waits by itself).
+			const auto header = packet_header & ~1u;
+			auto       fence  = Psm::DrawPacketKeeps;
+			if (DrawPrep::ClassifyPacket(header, packet + 1, remaining_dw) ==
+			    DrawPrep::PacketClass::Fence) {
+				const auto kind = DrawPrep::ClassifyFence(header);
+				if (kind != DrawPrep::FenceKind::RegIndirect) {
+					fence = static_cast<uint32_t>(kind);
+				}
+			}
+			Psm::DrawPacket(fence);
+		}
+#endif
 		// KYTY_SYNC_EPOCH (syncEpoch.h): every fence but a register load from memory is a point
 		// where guest CPU writes must become visible to the GPU work that follows it.
 		if (SyncEpoch::Enabled() &&
@@ -3892,6 +3943,11 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
 	}
 	auto&      cache     = m_renderer.GetBufferCache();
 	const auto gpu_owned = [&cache](uint64_t address, uint64_t size) {
+#if defined(KYTY_PSM)
+		if (Psm::PointerMayWrite(address)) {
+			return true; // the GPU reads it, behind the stores: no wait
+		}
+#endif
 		return cache.HasGpuDirtyBytes(address, size) ||
 		       cache.HasPendingBackingPublication(address, size);
 	};
@@ -6628,6 +6684,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 	using CpSeq::OpKind;
 	std::optional<CpOpTimer> op_timer;
 	const CpGaps::Scope      gap(OpGapCat(kind));
+#if defined(KYTY_PSM)
+	// Every mode of the front end comes through here, on the thread that records. What keeps the
+	// queued draws waiting: direct draws, waits (a read that needs the GPU drains by itself) and
+	// events (their barriers go with the next draw, an occlusion dump only writes guest memory).
+	Psm::DrawPacket(kind == OpKind::DrawIndex || kind == OpKind::DrawAuto ||
+	                        kind == OpKind::ReadCheck || kind == OpKind::WaitRegMem ||
+	                        (kind == OpKind::EventWrite && !OcclusionCounter::Enabled())
+	                    ? Psm::DrawPacketKeeps
+	                    : 32u + static_cast<uint32_t>(kind));
+#endif
 	if (CpOpStatsEnabled()) [[unlikely]] {
 		op_timer.emplace(kind == OpKind::EventWrite
 		                     ? EventWriteActivityName(
@@ -7416,7 +7482,12 @@ uint32_t CommandProcessor::ReadDecision(uint32_t site, uint64_t vaddr, uint64_t 
 	const auto mode  = CpDecide::g_mode.Get();
 	const bool stats = CpDecide::StatsEnabled();
 	if ((mode & CpDecide::ModeResolver) == 0 && !stats) {
-		ReadGuestForCp(vaddr, size, dst);
+		// WAIT_REG_MEM asks again until the value is there; everything else reads once.
+		if (site == CpDecide::SiteWait) {
+			ReadGuestNow(vaddr, size, dst);
+		} else {
+			ReadGuestForCp(vaddr, size, dst);
+		}
 		return CpDecide::ClassClean;
 	}
 	EXIT_IF(vaddr == 0 || dst == nullptr);

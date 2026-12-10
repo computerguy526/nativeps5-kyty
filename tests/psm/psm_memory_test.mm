@@ -322,6 +322,20 @@ void TestOrdered(Gpu& gpu) {
 	UnmapGuest(at, 64 * MB);
 	g_done = g_tick.fetch_add(1);
 	M::FrameEnd();
+	// A plain Resolve never waits; whoever used it can ask once whether pages moved under writes.
+	MapGuest(at, 64 * MB);
+	CHECK(M::Resolve(at, 16) && M::Resolve(at + 16 * MB, 16));
+	(void)M::TakeUnorderedTick();
+	CHECK(M::ResolveOrdered(at + 16 * MB - 65536, 65536) && M::TakeUnorderedTick() == 0);
+	M::MarkGpuWritten(at + 16 * MB - 65536, 131072);
+	waits = g_waits;
+	CHECK(M::Resolve(at + 16 * MB - 65536, 131072) && g_waits == waits);
+	CHECK(M::TakeUnorderedTick() == g_tick);
+	CHECK(M::TakeUnorderedTick() == 0);
+	CHECK(M::Resolve(at + 16 * MB - 65536, 131072) && M::TakeUnorderedTick() == 0); // it has its buffer now
+	UnmapGuest(at, 64 * MB);
+	g_done = g_tick.fetch_add(1);
+	M::FrameEnd();
 	if (gpu.copy == nil) return;
 	uint32_t plain = 0, ordered = 0;
 	for (int i = 0; i < 8; i++) {
