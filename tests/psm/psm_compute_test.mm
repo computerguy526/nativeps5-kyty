@@ -93,7 +93,8 @@ const Program* GetProgram(const ShaderParams&, ShaderComputeInputInfo& input, St
 	input.stage    = {&g_program->info, &prep.resources};
 	return g_program;
 }
-ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool, uint32_t) {
+ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool, uint32_t, uint64_t,
+                              uint64_t) {
 	return g_module;
 }
 ViewUse ViewUseOf(const IR::ImageResource&) {
@@ -135,6 +136,11 @@ id<MTLDevice> Device() noexcept {
 bool CommandBufferOpen() noexcept {
 	return g_cb != nil;
 }
+bool PassTimesWanted() noexcept {
+	return false;
+}
+void NoteDispatch(const char*) {}
+void EndDispatch() {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) g_cb = [PsmTest::Queue() commandBuffer];
 	return g_cb;
@@ -187,6 +193,10 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	const auto offset = address - Base;
 	return {g_memory, offset, g_memory.gpuAddress + offset, std::min(size, Bytes - offset)};
 }
+BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
+	return Resolve(address, size, access);
+}
+void MarkGpuWrittenAnywhere() {}
 BufferRef Null() {
 	return {g_null, 0, g_null.gpuAddress, 65536};
 }

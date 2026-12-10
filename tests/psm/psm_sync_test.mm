@@ -132,6 +132,9 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	const auto offset = address - Base;
 	return {g_memory, offset, g_memory.gpuAddress + offset, size};
 }
+BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
+	return Resolve(address, size, access);
+}
 UploadRef Alloc(uint64_t size, uint64_t) {
 	static NSMutableArray* keep = [NSMutableArray new];
 	id<MTLBuffer> b = [PsmTest::Device() newBufferWithLength:size options:MTLResourceStorageModeShared];
