@@ -60,7 +60,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	std::unordered_map<uint32_t, uint32_t> bound_of;  // u32 value -> its largest possible value
 	std::unordered_map<uint32_t, uint32_t> constants; // 32-bit constants
 	std::vector<uint32_t>                  lengths;   // OpArrayLength results
-	uint32_t float_type = 0, vec2_type = 0, glsl = 0, true_id = 0;
+	uint32_t float_type = 0, vec2_type = 0, glsl = 0, true_id = 0, bool_type = 0;
 	std::vector<uint32_t>                  bary;        // BaryCoord input variables
 	std::vector<uint32_t>                  array_types;
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
@@ -171,6 +171,10 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			}
 		}
 		switch (op) {
+			case spv::OpBitcast:
+				if (std::ranges::find(lengths, w[3]) != lengths.end()) lengths.push_back(w[2]);
+				break;
+			case spv::OpTypeBool: bool_type = w[1]; break;
 			case spv::OpConstantTrue: true_id = w[2]; break;
 			case spv::OpConstant:
 				if (count == 4) {
@@ -360,6 +364,10 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 					emit({head(4, spv::OpConstant), uint_type, big_id, 0x40000000u});
 					emit({head(4, spv::OpConstant), uint_type, u0, 0u});
 					emit({head(4, spv::OpConstant), uint_type, u1, 1u});
+					if (true_id == 0 && bool_type != 0 && options.near_unchecked) {
+						true_id = bound++;
+						emit({head(3, spv::OpConstantTrue), bool_type, true_id});
+					}
 					if (vec2_type == 0 && float_type != 0 && options.fast_half) {
 						vec2_type = bound++;
 						emit({head(4, spv::OpTypeVector), vec2_type, float_type, 2u});

@@ -106,6 +106,74 @@ static void AbiTest(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t fl
 	CHECK(px[0] == 0 && px[1] == 255);
 }
 
+// The cheaper code (fast half exports, near reads unchecked, constant reads) computes the same.
+static void OptTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto plain = SpirvToMsl(OptComp, ShaderType::Compute, 0);
+	const auto fast  = SpirvToMsl(OptComp, ShaderType::Compute,
+	                              ShaderFlagFastHalf | ShaderFlagNearUnchecked | ShaderFlagConstantReads);
+	CHECK(plain.ok && fast.ok);
+	const auto count = [](const std::string& text, const char* what) {
+		size_t n = 0;
+		for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; at++) n++;
+		return n;
+	};
+	CHECK(count(plain.msl, "31743u") == 2 && count(fast.msl, "31743u") == 0);
+	CHECK(count(plain.msl, "half2(") == 0 && count(fast.msl, "half2(") == 1);
+	CHECK(count(plain.msl, "BufferSize[") == 3 && count(fast.msl, "BufferSize[") == 1);
+	CHECK(count(plain.msl, "device ") > 0 && count(fast.msl, "device ") == 0);
+	uint32_t results[2][4] = {};
+	for (uint32_t pass = 0; pass < 2; pass++) {
+		auto* m = GetShaderModule(OptComp, ShaderType::Compute, 10 + pass,
+		                          pass == 0 ? 0u : uint32_t(ShaderFlagUnchecked), true);
+		CHECK(m->state == ShaderState::Ready);
+		if (m->state != ShaderState::Ready) return;
+		const auto& r       = m->refl;
+		const auto* buffers = r.Find(Kind::Buffers);
+		const auto* storage = r.Find(static_cast<Kind>(34));
+		const auto* data    = r.Find(Kind::ShaderData);
+		CHECK(buffers && storage && data);
+		if (!buffers || !storage || !data) return;
+		NSError* error = nil;
+		id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+		id<MTLBuffer> memory = [device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+		auto*         w      = static_cast<uint32_t*>(memory.contents);
+		w[2]         = 0x3f800000u;             // buffers[0]: 1.0 at byte 8
+		w[256 + 4]   = 0xc0200000u;             // buffers[1] at +1024: -2.5 at byte 12 + prefix 4
+		w[256 + 101] = 99;                      // ... and byte 400 + 4
+		w[1024]      = 4u << 8u;                // shader data at +4096: base adjustments 0 and 4
+		w[1024 + 1]  = pass == 0 ? 5000u : 3u;  // a far read: out of range in the checked module
+		w[1024 + 2]  = 0x3f800000u;
+		w[3]         = 4242;
+		MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+		                                                                              width:1 height:1 mipmapped:NO];
+		td.usage       = MTLTextureUsageShaderWrite;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> t    = [device newTextureWithDescriptor:td];
+		id<MTLBuffer>  args = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+		ArgWriter      writer(r, args.contents, args.gpuAddress);
+		writer.Buffer(buffers->slot, memory.gpuAddress, 64);
+		writer.Buffer(buffers->slot + 1, memory.gpuAddress + 1024, 1024);
+		writer.Buffer(data->slot, memory.gpuAddress + 4096, 64);
+		writer.Resource(storage->slot, t.gpuResourceID);
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+		[e useResource:memory usage:MTLResourceUsageRead];
+		[e useResource:t usage:MTLResourceUsageWrite];
+		[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		[t getBytes:results[pass] bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+		CHECK(results[pass][0] == 0xc1003c00u); // -2.5, 1.0
+		CHECK(results[pass][1] == 0x3f800000u);
+		CHECK(results[pass][3] == 99);
+	}
+	CHECK(results[0][2] == 7 && results[1][2] == 4242);
+}
+
 static void RectTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	auto* vs = GetShaderModule(RectVert, ShaderType::Vertex, 2, ShaderFlagRectList, true);
 	auto* ps = GetShaderModule(SumFrag, ShaderType::Pixel, 3, 0, true);
@@ -182,6 +250,7 @@ int main() {
 		id<MTLCommandQueue> queue = [device newCommandQueue];
 		AbiTest(device, queue, 0);
 		AbiTest(device, queue, ShaderFlagUnchecked);
+		OptTest(device, queue);
 		RectTest(device, queue);
 		TextTest();
 		ShutdownShaders();
