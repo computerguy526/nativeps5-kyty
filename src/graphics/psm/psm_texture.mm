@@ -12,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -27,6 +28,8 @@ static_assert(MTLPixelFormatRGBA8Unorm == 70 && MTLPixelFormatRG11B10Float == 92
               MTLPixelFormatBC6H_RGBUfloat == 151 && MTLPixelFormatABGR4Unorm == 42);
 
 constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
+constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
+constexpr uint64_t StagingLimit    = 256ull << 20u; // more waits for earlier uploads (level loads)
 constexpr uint64_t FlushBytes      = 64ull << 20u; // staging bytes of one upload command buffer
 constexpr uint32_t TargetQuiet     = 3;            // frames without a GPU write before guest bytes count again
 
@@ -82,6 +85,7 @@ struct Surface {
 	uint64_t use_frame    = 0;
 	// A live target of another extent over the same tiling rows (dynamic resolution, a sub-rectangle):
 	// this texture is a copy of the shared texels, remade when the target was written.
+	uint32_t upload_retries = 0;
 	uint64_t mirror_uid    = 0;
 	uint64_t mirror_serial = 0;
 	std::shared_ptr<const DetilePlan> plan;
@@ -131,6 +135,13 @@ struct Pending {
 	std::shared_ptr<const DetilePlan> plan;
 	UploadTransform                   transform = UploadTransform::None;
 	uint64_t                          staging   = 0;
+	uint64_t                          surface   = 0; // Surface::uid
+};
+
+struct Staging {
+	id<MTLBuffer>                      buffer = nil;
+	uint64_t                           offset = 0;
+	std::shared_ptr<std::atomic<bool>> busy; // cleared when the command buffer completed (null: ring)
 };
 
 struct Chunk {
@@ -157,11 +168,21 @@ struct State {
 	id<MTLSharedEvent>    ready      = nil; // main command buffers wait on it
 	uint64_t              ready_next = 0;
 	bool                  ready_open = false; // a main command buffer waits for ready_next
-	id<MTLEvent>          order      = nil;   // upload command buffers, one after the other
+	id<MTLSharedEvent>    order      = nil;   // upload command buffers, one after the other
 	uint64_t              order_next = 0;
 
 	// Upload command buffers the GPU has not completed.
 	std::shared_ptr<std::atomic<int>> in_flight = std::make_shared<std::atomic<int>>(0);
+	struct Sent {
+		id<MTLCommandBuffer>               cb = nil;
+		std::shared_ptr<std::atomic<bool>> busy;
+	};
+	std::deque<Sent> sent; // those that hold a staging chunk
+
+	// Surfaces whose upload failed on the GPU (out of memory): uploaded again at their next use.
+	std::mutex                                 failed_lock;
+	std::vector<std::pair<uint64_t, uint64_t>> failed; // address, uid
+	std::atomic<bool>                          failed_flag {false};
 
 	std::mutex                                 unmap_lock;
 	std::vector<std::pair<uint64_t, uint64_t>> unmaps;
@@ -288,8 +309,35 @@ void DropSurface(std::vector<std::unique_ptr<Surface>>& list, size_t index) {
 	g.entries.clear(); // they hold Surface pointers
 }
 
+void ApplyFailedUploads() {
+	auto&                                      g = G();
+	std::vector<std::pair<uint64_t, uint64_t>> failed;
+	{
+		std::lock_guard lock(g.failed_lock);
+		failed.swap(g.failed);
+		g.failed_flag.store(false, std::memory_order_relaxed);
+	}
+	for (const auto& [address, uid]: failed) {
+		const auto it = g.surfaces.find(address);
+		if (it == g.surfaces.end()) {
+			continue;
+		}
+		for (auto& s: it->second) {
+			if (s->uid == uid && !s->gpu_written && s->upload_retries < 3) {
+				s->upload_retries++;
+				s->has_content = false;
+				s->epoch       = 0;
+				g.stats.upload_retries++;
+			}
+		}
+	}
+}
+
 void ApplyUnmaps() {
 	auto& g = G();
+	if (g.failed_flag.load(std::memory_order_acquire)) {
+		ApplyFailedUploads();
+	}
 	if (!g.unmap_flag.load(std::memory_order_relaxed)) {
 		return;
 	}
@@ -343,28 +391,74 @@ DetilePlan TransformedPlan(const DetilePlan& plan) {
 	return out;
 }
 
+// A staging chunk of its own. At most StagingLimit bytes of them: past it the CPU waits for an
+// earlier upload command buffer (never for the open one).
 Chunk* TakeChunk(uint64_t bytes) {
-	auto&  g    = G();
-	Chunk* best = nullptr;
-	for (auto& c: g.chunks) {
-		if (c.size >= bytes && !c.busy->load(std::memory_order_acquire) &&
-		    (best == nullptr || c.size < best->size)) {
-			best = &c;
+	auto&          g    = G();
+	const uint64_t want = std::max(bytes, ChunkBytes);
+	for (;;) {
+		Chunk*   best  = nullptr;
+		uint64_t total = 0;
+		for (auto& c: g.chunks) {
+			total += c.size;
+			if (c.size >= bytes && !c.busy->load(std::memory_order_acquire) &&
+			    (best == nullptr || c.size < best->size)) {
+				best = &c;
+			}
 		}
-	}
-	if (best == nullptr) {
+		if (best != nullptr) {
+			best->busy->store(true, std::memory_order_release);
+			return best;
+		}
+		if (total + want > StagingLimit) {
+			// Idle ones are too small for this: freed. Otherwise the oldest upload is waited for.
+			if (std::erase_if(g.chunks, [](const Chunk& c) {
+				    return !c.busy->load(std::memory_order_acquire);
+			    }) != 0) {
+				continue;
+			}
+			if (!g.sent.empty()) {
+				const auto sent = g.sent.front();
+				g.sent.pop_front();
+				[sent.cb waitUntilCompleted];
+				sent.busy->store(false, std::memory_order_release);
+				g.stats.staging_waits++;
+				continue;
+			}
+		}
 		Chunk c;
-		c.size   = std::max(bytes, ChunkBytes);
-		c.buffer = [g.device newBufferWithLength:c.size options:MTLResourceStorageModePrivate];
+		c.size   = want;
+		c.buffer = [g.device newBufferWithLength:want options:MTLResourceStorageModePrivate];
 		if (c.buffer == nil) {
 			return nullptr;
 		}
 		c.buffer.label = @"psm texture staging";
+		c.busy->store(true, std::memory_order_release);
 		g.chunks.push_back(std::move(c));
-		best = &g.chunks.back();
+		return &g.chunks.back();
 	}
-	best->busy->store(true, std::memory_order_release);
-	return best;
+}
+
+// Staging bytes for uploads of the tick being recorded. False: no memory.
+bool TakeStaging(uint64_t bytes, Staging& out) {
+	out = {};
+	if (bytes == 0) {
+		return true;
+	}
+	if (bytes <= SmallStaging) {
+		if (const auto ring = Memory::Alloc(bytes, 256); ring.buffer != nil) {
+			out.buffer = ring.buffer;
+			out.offset = ring.offset;
+			return true;
+		}
+	}
+	Chunk* chunk = TakeChunk(bytes);
+	if (chunk == nullptr) {
+		return false;
+	}
+	out.buffer = chunk->buffer;
+	out.busy   = chunk->busy;
+	return true;
 }
 
 void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBuffer> staging,
@@ -388,64 +482,86 @@ void FlushPending(bool signal) {
 	if (g.order_next != 0) {
 		[cb encodeWaitForEvent:g.order value:g.order_next];
 	}
-	std::shared_ptr<std::atomic<bool>> busy;
+	Staging staging;
+	// Shared with the completion handler.
+	auto uploaded = std::make_shared<std::vector<std::pair<uint64_t, uint64_t>>>();
 	if (!g.pending.empty()) {
 		uint64_t total = 0;
 		for (const auto& p: g.pending) {
 			total += p.staging;
+			uploaded->emplace_back(p.address, p.surface);
 		}
-		Chunk* chunk = total != 0 ? TakeChunk(total) : nullptr;
+		const bool                     room = TakeStaging(total, staging);
 		std::vector<Memory::BufferRef> sources(g.pending.size());
 		id<MTLComputeCommandEncoder>   compute = nil;
-		uint64_t                       offset  = 0;
+		uint64_t                       offset  = staging.offset;
 		for (size_t i = 0; i < g.pending.size(); i++) {
 			const auto& p = g.pending[i];
 			sources[i]    = Memory::Resolve(p.address, p.size);
-			if (p.staging == 0 || chunk == nullptr || !sources[i]) {
+			if (p.staging == 0 || !room || !sources[i]) {
 				continue;
 			}
 			if (compute == nil) {
 				compute = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 			}
 			EncodeDetile(compute, *p.plan, sources[i].buffer, sources[i].offset, sources[i].size,
-			             chunk->buffer, offset, p.transform);
+			             staging.buffer, offset, p.transform);
 			offset += p.staging;
 		}
 		[compute endEncoding];
 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-		offset                         = 0;
+		offset                         = staging.offset;
 		for (size_t i = 0; i < g.pending.size(); i++) {
 			const auto& p = g.pending[i];
-			if (!sources[i] || (p.staging != 0 && chunk == nullptr)) {
+			if (!sources[i] || (p.staging != 0 && !room)) {
 				continue;
 			}
-			EncodeBlitsOf(blit, p, chunk != nullptr ? chunk->buffer : nil, offset, sources[i]);
+			EncodeBlitsOf(blit, p, staging.buffer, offset, sources[i]);
 			offset += p.staging;
 		}
 		[blit endEncoding];
-		if (chunk != nullptr) {
-			busy = chunk->busy;
-		}
 		g.pending.clear();
 		g.pending_staging = 0;
 	}
-	[cb encodeSignalEvent:g.order value:++g.order_next];
+	const uint64_t order = ++g.order_next;
+	const uint64_t ready = signal ? g.ready_next : 0;
+	[cb encodeSignalEvent:g.order value:order];
 	if (signal) {
-		[cb encodeSignalEvent:g.ready value:g.ready_next];
+		[cb encodeSignalEvent:g.ready value:ready];
 	}
-	auto in_flight = g.in_flight;
+	auto                               in_flight = g.in_flight;
+	std::shared_ptr<std::atomic<bool>> busy      = staging.busy;
 	in_flight->fetch_add(1, std::memory_order_relaxed);
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		if (busy != nullptr) {
 			busy->store(false, std::memory_order_release);
 		}
-		in_flight->fetch_sub(1, std::memory_order_release);
 		if (done.status == MTLCommandBufferStatusError) {
 			std::fprintf(stderr, "[psm] upload command buffer error: %s\n",
 			             done.error.localizedDescription.UTF8String);
+			auto& state = G();
+			{
+				std::lock_guard lock(state.failed_lock);
+				state.failed.insert(state.failed.end(), uploaded->begin(), uploaded->end());
+				state.failed_flag.store(true, std::memory_order_release);
+			}
+			// Nobody may wait for a signal that does not come.
+			if (state.order.signaledValue < order) {
+				state.order.signaledValue = order;
+			}
+			if (ready != 0 && state.ready.signaledValue < ready) {
+				state.ready.signaledValue = ready;
+			}
 		}
+		in_flight->fetch_sub(1, std::memory_order_release);
 	}];
 	[cb commit];
+	while (!g.sent.empty() && !g.sent.front().busy->load(std::memory_order_acquire)) {
+		g.sent.pop_front();
+	}
+	if (busy != nullptr) {
+		g.sent.push_back({cb, busy});
+	}
 }
 
 // Inside the main command buffer: guest bytes the GPU writes in this or an uncompleted tick.
@@ -454,17 +570,17 @@ void UploadInline(const Pending& p) {
 	if (!src) {
 		return;
 	}
-	Chunk* chunk = p.staging != 0 ? TakeChunk(p.staging) : nullptr;
-	if (p.staging != 0) {
-		if (chunk == nullptr) {
-			return;
-		}
-		EncodeDetile(ComputeEncoder(), *p.plan, src.buffer, src.offset, src.size, chunk->buffer, 0,
-		             p.transform);
+	Staging staging;
+	if (!TakeStaging(p.staging, staging)) {
+		return;
 	}
-	EncodeBlitsOf(BlitEncoder(), p, chunk != nullptr ? chunk->buffer : nil, 0, src);
-	if (chunk != nullptr) {
-		auto busy = chunk->busy;
+	if (p.staging != 0) {
+		EncodeDetile(ComputeEncoder(), *p.plan, src.buffer, src.offset, src.size, staging.buffer,
+		             staging.offset, p.transform);
+	}
+	EncodeBlitsOf(BlitEncoder(), p, staging.buffer, staging.offset, src);
+	if (staging.busy != nullptr) {
+		auto busy = staging.busy;
 		[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
 			busy->store(false, std::memory_order_release);
 		}];
@@ -501,6 +617,7 @@ void Upload(Surface& s) {
 	p.plan      = plan;
 	p.transform = s.transform;
 	p.staging   = StagingSize(*plan, s.transform);
+	p.surface   = s.uid;
 	g.stats.uploads++;
 	g.stats.upload_bytes += s.size;
 	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
@@ -1623,7 +1740,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.device      = device;
 	g.queue       = queue;
 	g.ready       = [device newSharedEvent];
-	g.order       = [device newEvent];
+	g.order       = [device newSharedEvent];
 	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
