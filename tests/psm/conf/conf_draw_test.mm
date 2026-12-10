@@ -611,6 +611,46 @@ PSM_TEST(ngg_instanced) {
 	EXPECT_RECT(img, 27, 0, 35, 32, {{0, 0, 0, 1}});
 }
 
+// The NGG program drawn by an indexed indirect record: known to the CPU, or written by the GPU just before.
+static void NggIndirect(const char* name, bool gpu_args) {
+	const auto t = NewTarget(64, 32);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	std::vector<Vertex> v;
+	for (uint32_t k = 0; k < 2; k++) {
+		const float x0 = k == 0 ? -0.4f : 0.2f, x1 = x0 + 0.4f;
+		for (const auto& [x, y] : {std::pair<float, float> {x0, 1}, {x1, 1}, {x0, -1}, {x1, -1}}) v.push_back({{x, y, 0, 1}, {1, static_cast<float>(k), 0, 1}});
+	}
+	const uint16_t idx[]  = {7, 7, 7, 0, 1, 2, 2, 1, 3};
+	const uint32_t args[] = {6, 1, 3, 4, 0}; // base vertex 4: the second quad
+	uint64_t       record = Upload(args, sizeof args, 256);
+	if (gpu_args) {
+		const uint64_t written = Alloc(64, 256);
+		c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(record, 4, 5, F32_UINT)), W(BufferSharp(written, 4, 5, F32_UINT)), {0u}}), 64, 1, 1, 1);
+		c.Dispatch(1, 1, 1);
+		c.Barrier();
+		record = written;
+	}
+	const auto user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 8, 0.0f);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.IndexBase(Upload(idx, sizeof idx), 9, 0);
+	c.DrawIndirect(record, true);
+	const auto img = Render(c, t, name);
+	EXPECT_RECT(img, 40, 0, 50, 32, {{1, 1, 0, 1}});
+	EXPECT_RECT(img, 0, 0, 38, 32, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 52, 0, 64, 32, {{0, 0, 0, 1}});
+}
+PSM_TEST(ngg_indirect) {
+	CONF_START();
+	NggIndirect("ngg_indirect", false);
+}
+PSM_TEST(ngg_indirect_gpu_args) {
+	CONF_START();
+	NggIndirect("ngg_indirect_gpu_args", true);
+}
+
 // DRAW_INDIRECT_MULTI with a count in memory below the maximum: the records past it draw nothing.
 static void Multi(const char* name, bool gpu_count) {
 	const auto t = NewTarget(64, 32);
