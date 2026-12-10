@@ -1468,6 +1468,135 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	return ref;
 }
 
+// --- stand-in fills ------------------------------------------------------------------------------
+
+id<MTLTexture> AcquireForFill(const uint32_t* words, const ViewUse& use) {
+	auto&      g   = G();
+	const auto ref = GetTexture(words, use);
+	Wanted     w;
+	if (ref.null || ref.base == nil || !Decode(words, use, w)) {
+		return nil;
+	}
+	auto* list = SurfacesAt(w.address);
+	for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+		auto& s = *(*list)[i];
+		if (s.texture != ref.base) {
+			continue;
+		}
+		if (s.is_depth || s.is_stencil || s.block != 1 || s.samples != 1) {
+			return nil;
+		}
+		if (!s.target || !s.gpu_written) {
+			s.target = true;
+			g.registry_epoch++; // T#s of the address resolve again
+		}
+		s.mirror_uid = 0;
+		NoteWritten(s);
+		return s.texture;
+	}
+	return nil;
+}
+
+bool ClearToWords(id<MTLTexture> texture, const uint32_t color[4]) {
+	double value[4];
+	for (uint32_t i = 0; i < 4; i++) {
+		switch (texture.pixelFormat) {
+			case MTLPixelFormatR8Uint:
+			case MTLPixelFormatRG8Uint:
+			case MTLPixelFormatRGBA8Uint:
+			case MTLPixelFormatR16Uint:
+			case MTLPixelFormatRG16Uint:
+			case MTLPixelFormatRGBA16Uint:
+			case MTLPixelFormatR32Uint:
+			case MTLPixelFormatRG32Uint:
+			case MTLPixelFormatRGBA32Uint:
+			case MTLPixelFormatRGB10A2Uint: value[i] = color[i]; break;
+			case MTLPixelFormatR8Sint:
+			case MTLPixelFormatRG8Sint:
+			case MTLPixelFormatRGBA8Sint:
+			case MTLPixelFormatR16Sint:
+			case MTLPixelFormatRG16Sint:
+			case MTLPixelFormatRGBA16Sint:
+			case MTLPixelFormatR32Sint:
+			case MTLPixelFormatRG32Sint:
+			case MTLPixelFormatRGBA32Sint: value[i] = static_cast<int32_t>(color[i]); break;
+			default: value[i] = std::bit_cast<float>(color[i]); break;
+		}
+	}
+	EndPass(EndReason::Clear);
+	auto* pass                           = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = texture;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor  = MTLClearColorMake(value[0], value[1], value[2], value[3]);
+	if (BeginRenderPass(pass) == nil) {
+		return false;
+	}
+	EndRenderPass();
+	return true;
+}
+
+TextureRef StandInTexture(const uint32_t* words, const ViewUse& use, const uint32_t color[4]) {
+	struct Made {
+		uint32_t       format = 0;
+		ViewUse::Dim   dim    = ViewUse::Dim::D2;
+		SwizzleInfo    swizzle;
+		uint32_t       color[4] {};
+		id<MTLTexture> base = nil, view = nil;
+	};
+	static std::vector<Made> made; // a few, kept
+	TextureRef               ref;
+	Wanted                   w;
+	if (use.storage || use.depth_compare || use.dim == ViewUse::Dim::D2Ms ||
+	    use.dim == ViewUse::Dim::D2MsArray || !Decode(words, use, w) || w.format.block != 1 ||
+	    w.format.depth || w.samples != 1) {
+		return ref;
+	}
+	const auto  swizzle = ViewSwizzle(w.dst_sel, w.format.host_to_storage);
+	const Made* found   = nullptr;
+	for (const auto& m: made) {
+		if (m.format == w.format.pixel_format && m.dim == use.dim && m.swizzle == swizzle &&
+		    std::equal(color, color + 4, m.color)) {
+			found = &m;
+		}
+	}
+	if (found == nullptr) {
+		Made m {w.format.pixel_format, use.dim, swizzle};
+		std::copy_n(color, 4, m.color);
+		auto* d       = [MTLTextureDescriptor new];
+		d.textureType = use.dim == ViewUse::Dim::D3        ? MTLTextureType3D
+		                : use.dim == ViewUse::Dim::D2Array ? MTLTextureType2DArray
+		                                                   : MTLTextureType2D;
+		d.pixelFormat = static_cast<MTLPixelFormat>(m.format);
+		d.width = d.height = 1;
+		d.storageMode      = MTLStorageModePrivate;
+		d.usage            = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		m.base             = [G().device newTextureWithDescriptor:d];
+		m.base.label       = @"psm stand-in";
+		if (m.base == nil || !ClearToWords(m.base, color)) {
+			return ref;
+		}
+		const auto sw = [&](uint32_t i) { return static_cast<MTLTextureSwizzle>(swizzle.c[i]); };
+		m.view        = swizzle.IsIdentity()
+		                    ? m.base
+		                    : [m.base newTextureViewWithPixelFormat:d.pixelFormat
+                                                textureType:d.textureType
+                                                     levels:NSMakeRange(0, 1)
+                                                     slices:NSMakeRange(0, 1)
+                                                    swizzle:MTLTextureSwizzleChannelsMake(
+                                                                sw(0), sw(1), sw(2), sw(3))];
+		if (m.view == nil) {
+			return ref;
+		}
+		Memory::AddResident(m.base);
+		found = &made.emplace_back(m);
+	}
+	ref.texture     = found->view;
+	ref.resource_id = found->view.gpuResourceID._impl;
+	ref.base        = found->base;
+	return ref;
+}
+
 // --- targets -------------------------------------------------------------------------------------
 
 namespace {

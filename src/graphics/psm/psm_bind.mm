@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -132,6 +133,11 @@ struct Resolver {
 			}
 		} else {
 			Sync::NoteGpuRead(base, ref.size);
+			if (dispatch != nullptr && Fills::PrefillActive()) [[unlikely]] {
+				if (const auto scratch = Fills::Prefill(info, index, bytes); scratch != 0) {
+					args.Buffer(slot, scratch, std::max<uint64_t>(bytes, 4u));
+				}
+			}
 		}
 	}
 
@@ -202,7 +208,11 @@ struct Resolver {
 				words[3]         = (words[3] & ~0xff000u) | (level << 12u) | (level << 16u);
 				use.mip_dynamic  = false;
 			}
-			const auto ref = GetTexture(words.data(), use);
+			TextureRef ref;
+			if (dispatch != nullptr || !Fills::StandInActive() ||
+			    !Fills::StandIn(info, index, words.data(), use, ref)) {
+				ref = GetTexture(words.data(), use);
+			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes

@@ -54,6 +54,8 @@ void Unsupported(const char* what) {
 	std::fprintf(stderr, "     unsupported: %s\n", what);
 }
 void EndPass(EndReason) { g_ends++; }
+id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor*) { return nil; }
+void EndRenderPass() {}
 bool SurfaceFillPending(uint64_t) { return false; }
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {

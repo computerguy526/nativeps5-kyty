@@ -7,6 +7,7 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_program.h"
@@ -471,6 +472,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		return;
 	}
 
+	if (Fills::DispatchActive()) [[unlikely]] {
+		Fills::BeforeDispatch(program->info, *input.stage.resources, indirect);
+	}
 	// Resources first (they may end a render pass), the compute encoder after them.
 	static StageBindings bindings;
 	DispatchBind         dispatch;

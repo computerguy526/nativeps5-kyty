@@ -110,6 +110,14 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
 void NoteSampled(id<MTLTexture>) {}
+namespace Fills {
+bool DispatchActive() { return false; }
+bool PrefillActive() { return false; }
+bool StandInActive() { return false; }
+void BeforeDispatch(const IR::CompiledShaderInfo&, const IR::ResourceSnapshot&, bool) {}
+uint64_t Prefill(const IR::CompiledShaderInfo&, uint32_t, uint64_t) { return 0; }
+bool StandIn(const IR::CompiledShaderInfo&, uint32_t, const uint32_t*, const ViewUse&, TextureRef&) { return false; }
+} // namespace Fills
 void NoteEndReason(EndReason) {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;

@@ -138,6 +138,19 @@ id<MTLTexture> FindSurface(uint64_t address);
 // the guest's byte order).
 id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue);
 
+// --- stand-in fills (psm_fills) ---------------------------------------------------------------
+// The texture of the surface a T# reads, which the caller is about to write in the main command
+// buffer (in a blit encoder): from here on it is newer than guest memory. nil: no such surface, or
+// a depth, multisample or block-compressed one.
+id<MTLTexture> AcquireForFill(const uint32_t* words, const ViewUse& use);
+// A 1x1 (x1) texture of the T#'s format, dimension and component selects that holds one value, for
+// a read-only binding. .texture nil: none for this T# (storage, depth compare, multisample,
+// block-compressed). The first use clears it in a pass of its own (ends the open pass).
+TextureRef StandInTexture(const uint32_t* words, const ViewUse& use, const uint32_t color[4]);
+// Clears level 0, slice 0 of a texture with RenderTarget usage to a clear colour given as raw words
+// (float bits, or integers for an integer format), in a pass of its own.
+bool ClearToWords(id<MTLTexture> texture, const uint32_t color[4]);
+
 // --- command buffers (psm_device) -------------------------------------------------------------
 // After Memory::Init.
 void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue);
