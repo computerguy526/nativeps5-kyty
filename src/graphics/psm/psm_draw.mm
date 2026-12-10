@@ -474,7 +474,7 @@ void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const 
                    const ActivePass& active, const PassInfo& pass) {
 	StencilRefs refs;
 	const bool  has_depth   = active.has_depth && pass.depth.bound;
-	const bool  has_stencil = active.has_stencil && pass.depth.bound;
+	const bool  has_stencil = active.has_stencil && pass.depth.bound && pass.depth.has_stencil;
 	auto        key         = MakeDepthStencil(ctx, has_depth, has_stencil, refs);
 	if (active.depth_clear_in_draw) {
 		key.depth_func  = MTLCompareFunctionAlways;
@@ -811,11 +811,17 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	PipelineState state = PipelineState::Pending;
 	// A fullscreen draw that covers every pixel of its targets: no load of them, if it really is
 	// encoded. Its vertices come from the vertex index alone.
-	if (primitive.cls == MTLPrimitiveTopologyClassTriangle && !mesh && !indirect &&
-	    args.index_count == 3 && instance_count == 1 && pixel_module != nullptr &&
-	    vertex_module->refl.attributes == 0 && vertex->info.info.buffers.empty() &&
-	    !vertex->info.info.uses_dma && (rect_variant || !primitive.rects) &&
-	    FullOverwriteState(ctx, pass)) {
+	// A rectangle list or triangle of 3 vertices, or a strip of 4, whose vertices come from the
+	// vertex index alone (no buffers, no user data).
+	const bool fullscreen_shape =
+	    primitive.cls == MTLPrimitiveTopologyClassTriangle && !mesh && !indirect &&
+	    instance_count == 1 && !primitive.fan && !primitive.quads &&
+	    (args.index_count == 3 ||
+	     (args.index_count == 4 && primitive.type == MTLPrimitiveTypeTriangleStrip)) &&
+	    (rect_variant || !primitive.rects) && pixel_module != nullptr;
+	if (fullscreen_shape && vertex_module->refl.attributes == 0 &&
+	    vertex->info.info.buffers.empty() && !vertex->info.info.uses_dma &&
+	    vertex->info.bindings.user_data_registers.empty() && FullOverwriteState(ctx, pass)) {
 		static const bool enabled = EnvBool("NPS5_PSM_FULL_OVERWRITE", true);
 		pass.full_overwrite =
 		    enabled && pipeline_of(pass.formats, PipelineWaitMs(), state) != nil;
@@ -823,6 +829,18 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			if (pass.color[slot].bound && key.blend[slot].write_mask == 0) {
 				pass.full_overwrite = false;
 			}
+		}
+	} else if (fullscreen_shape) {
+		static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0) != 0 ? 64 : 0;
+		if (left > 0) {
+			left--;
+			PSM_LOG("fullscreen-shaped draw loads its targets: vs %016llx attributes %x buffers %zu dma %d "
+			        "user data %zu state %d",
+			        static_cast<unsigned long long>(vertex->info.shader_hash),
+			        vertex_module->refl.attributes, vertex->info.info.buffers.size(),
+			        vertex->info.info.uses_dma ? 1 : 0,
+			        vertex->info.bindings.user_data_registers.size(),
+			        FullOverwriteState(ctx, pass) ? 1 : 0);
 		}
 	}
 
