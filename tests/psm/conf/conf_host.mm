@@ -35,6 +35,9 @@ constexpr uint64_t DriverMem      = 0xfe0000000ull; // Kyty's AGC driver memory 
 constexpr uint64_t DriverMemBytes = 2ull << 20u;
 uint8_t*           g_driver_alias = nullptr;
 
+std::mutex                   g_extra_mutex;
+std::map<uint64_t, uint64_t> g_extra; // MapExtra's ranges
+
 bool Verbose() {
 	static const bool v = std::getenv("PSM_CONF_VERBOSE") != nullptr;
 	return v;
@@ -62,6 +65,17 @@ void CbLog(void*, int level, const char* message) {
 int  CbAddEvent(void*, int64_t, uint32_t, int64_t, void*) { return 0; }
 int  CbDeleteEvent(void*, int64_t, uint32_t, int64_t) { return 0; }
 int  CbQuery(void*, uint64_t address, uint64_t* base, uint64_t* size, uint32_t* flags, const void** alias) {
+	{
+		std::lock_guard lock(g_extra_mutex);
+		for (const auto& [at, bytes] : g_extra) {
+			if (address < at || address >= at + bytes) continue;
+			if (base != nullptr) *base = at;
+			if (size != nullptr) *size = bytes;
+			if (flags != nullptr) *flags = 0x37;
+			if (alias != nullptr) *alias = nullptr;
+			return 0;
+		}
+	}
 	const bool arena  = address >= ArenaBase && address < ArenaBase + ArenaSize;
 	const bool driver = address >= DriverMem && address < DriverMem + DriverMemBytes;
 	if (!arena && !driver) return -1;
@@ -253,6 +267,23 @@ bool Start() {
 const char* LibName() { return g_name.c_str(); }
 bool        IsPsm() { return g_name == "psm"; }
 void*       Symbol(const char* name) { return g_lib != nullptr ? dlsym(g_lib, name) : nullptr; }
+
+bool MapExtra(uint64_t at, uint64_t size) {
+	if (!MapGuest(at, size)) return false;
+	{
+		std::lock_guard lock(g_extra_mutex);
+		g_extra[at] = size;
+	}
+	return g_api->register_memory(at, size, 0x37, nullptr) == KYTY_GPU_OK;
+}
+void UnmapExtra(uint64_t at, uint64_t size) {
+	(void)g_api->unregister_memory(at, size);
+	{
+		std::lock_guard lock(g_extra_mutex);
+		g_extra.erase(at);
+	}
+	munmap(reinterpret_cast<void*>(at + Bias), size);
+}
 
 void* Entry(const char* function) { return g_api->nid_entry(Nid(function).c_str()); }
 

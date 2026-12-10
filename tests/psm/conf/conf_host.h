@@ -36,6 +36,13 @@ void CpuWrote(uint64_t guest, uint64_t size);
 void     CpuReads(uint64_t guest, uint64_t size);
 uint64_t Upload(const void* data, uint64_t size, uint64_t align = 256);
 
+// Guest memory that comes and goes (streaming): maps `size` bytes (16 KiB multiples) at guest address `at` and reports
+// them; Unmap tells the library first, then gives the pages back. Extra(): the CPU's view of it.
+bool     MapExtra(uint64_t at, uint64_t size);
+void     UnmapExtra(uint64_t at, uint64_t size);
+inline void* Extra(uint64_t guest) { return reinterpret_cast<void*>(guest + Bias); }
+inline constexpr uint64_t ExtraBase = 0x1200000000ull; // a free range for it
+
 // A guest shader: header + code in guest memory, registered with sceAgcCreateShader. type: Prospero::ShaderBinaryType
 // (0 CS, 1 PS, 2 GS = vertex). Returns the code address. The same words give the same address.
 uint64_t Shader(uint8_t type, const uint32_t* words, size_t count);

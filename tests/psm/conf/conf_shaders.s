@@ -625,3 +625,62 @@
 	exp pos0 v10, v11, v12, v13 done
 	exp param0 v14, v15, v16, v17
 	s_endpgm
+
+//@ cs_light   the lighting pass of the test frame. s[0:1] table {T# albedo, T# normal, T# shadow (256x256), storage T# out (320x180)}, s2/s3 group id (8x8): out = albedo * shadow + normal.z * 0.1
+	s_load_dwordx8 s[8:15], s[0:1], 0x0
+	s_load_dwordx8 s[16:23], s[0:1], 0x20
+	s_load_dwordx8 s[24:31], s[0:1], 0x40
+	s_load_dwordx8 s[32:39], s[0:1], 0x60
+	s_lshl_b32 s2, s2, 3
+	s_lshl_b32 s3, s3, 3
+	v_add_nc_u32_e32 v0, s2, v0
+	v_add_nc_u32_e32 v1, s3, v1
+	image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	image_load v[8:11], v[0:1], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	v_cvt_f32_u32_e32 v12, v0
+	v_cvt_f32_u32_e32 v13, v1
+	v_mul_f32_e32 v12, 0x3f4ccccd, v12
+	v_mul_f32_e32 v13, 0x3fb60b61, v13
+	v_cvt_u32_f32_e32 v12, v12
+	v_cvt_u32_f32_e32 v13, v13
+	image_load v14, v[12:13], s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+	v_mul_f32_e32 v15, 0x3dcccccd, v10
+	v_mul_f32_e32 v4, v4, v14
+	v_mul_f32_e32 v5, v5, v14
+	v_mul_f32_e32 v6, v6, v14
+	v_add_f32_e32 v4, v4, v15
+	v_add_f32_e32 v5, v5, v15
+	v_add_f32_e32 v6, v6, v15
+	v_mov_b32_e32 v7, 1.0
+	image_store v[4:7], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	s_endpgm
+
+//@ ps_composite   the last pass of the test frame. s[0:1] table {T# scene, T# bloom, T# hud, S# point, S# linear}, m0 from s2: hud.a * (scene + bloom / 4) + hud
+	s_mov_b32 m0, s2
+	v_interp_p1_f32_e32 v2, v0, attr0.x
+	v_interp_p1_f32_e32 v3, v0, attr0.y
+	v_interp_p2_f32_e32 v2, v1, attr0.x
+	v_interp_p2_f32_e32 v3, v1, attr0.y
+	s_load_dwordx8 s[8:15], s[0:1], 0x0
+	s_load_dwordx8 s[16:23], s[0:1], 0x20
+	s_load_dwordx8 s[24:31], s[0:1], 0x40
+	s_load_dwordx4 s[32:35], s[0:1], 0x60
+	s_load_dwordx4 s[36:39], s[0:1], 0x70
+	image_sample_lz v[4:7], v[2:3], s[8:15], s[32:35] dmask:0xf dim:SQ_RSRC_IMG_2D
+	image_sample_lz v[8:11], v[2:3], s[16:23], s[36:39] dmask:0xf dim:SQ_RSRC_IMG_2D
+	image_sample_lz v[12:15], v[2:3], s[24:31], s[32:35] dmask:0xf dim:SQ_RSRC_IMG_2D
+	v_mul_f32_e32 v8, 0x3e800000, v8
+	v_mul_f32_e32 v9, 0x3e800000, v9
+	v_mul_f32_e32 v10, 0x3e800000, v10
+	v_add_f32_e32 v4, v4, v8
+	v_add_f32_e32 v5, v5, v9
+	v_add_f32_e32 v6, v6, v10
+	v_mul_f32_e32 v4, v4, v15
+	v_mul_f32_e32 v5, v5, v15
+	v_mul_f32_e32 v6, v6, v15
+	v_add_f32_e32 v4, v4, v12
+	v_add_f32_e32 v5, v5, v13
+	v_add_f32_e32 v6, v6, v14
+	v_mov_b32_e32 v7, 1.0
+	exp mrt0 v4, v5, v6, v7 done vm
+	s_endpgm
