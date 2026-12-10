@@ -137,6 +137,9 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
 id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
+MTLResourceID GetSamplerId(const uint32_t*, bool) {
+	return {};
+}
 void NoteSampled(id<MTLTexture>) {}
 bool PointerStoresPending() noexcept { return false; }
 bool PublishTarget(uint64_t, uint64_t) { return false; }

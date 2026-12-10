@@ -132,6 +132,8 @@ inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource
 // A sampler for an S# (4 dwords). Created with supportArgumentBuffers; point: force point filtering
 // (SamplerResource::force_point_filtering). Never nil, never freed.
 id<MTLSamplerState> GetSampler(const uint32_t* words, bool point = false);
+// Its resource id, for argument buffers (recording thread).
+MTLResourceID GetSamplerId(const uint32_t* words, bool point = false);
 [[nodiscard]] inline uint64_t SamplerResourceId(id<MTLSamplerState> sampler) {
 	return sampler.gpuResourceID._impl;
 }

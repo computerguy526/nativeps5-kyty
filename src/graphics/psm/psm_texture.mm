@@ -173,6 +173,7 @@ struct State {
 
 	std::unordered_map<uint64_t, std::vector<std::unique_ptr<Surface>>> surfaces; // by address
 	std::unordered_map<Key, Entry, KeyHash>                             entries;
+	uint64_t entries_cleared = 1; // times, for whoever keeps an Entry*
 	std::unordered_map<uint64_t, id<MTLTexture>>                        nulls;
 	uint64_t registry_epoch = 1;
 	uint64_t next_id = 1, next_serial = 1, next_write = 1, next_acquire = 1;
@@ -338,6 +339,7 @@ void DropSurface(std::vector<std::unique_ptr<Surface>>& list, size_t index) {
 	list.erase(list.begin() + static_cast<ptrdiff_t>(index));
 	g.registry_epoch++;
 	g.entries.clear(); // they hold Surface pointers
+	g.entries_cleared++;
 }
 
 void ApplyFailedUploads() {
@@ -1557,6 +1559,12 @@ ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& r) {
 	return use;
 }
 
+// NPS5_PSM_QUICK_BIND=1 (off): GetTexture and GetSamplerId look at the last answers first.
+static bool QuickBind() {
+	static const bool on = EnvBool("NPS5_PSM_QUICK_BIND", false);
+	return on;
+}
+
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	auto& g = G();
 	const MayCommit commits;
@@ -1570,8 +1578,32 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	             (use.mip_dynamic ? 1u << 13u : 0) | (use.depth_bits ? 1u << 14u : 0) | (static_cast<uint32_t>(use.mip) << 16u);
 	key.use[1] = static_cast<uint32_t>(use.numeric);
 
-	auto [it, inserted] = g.entries.try_emplace(key);
-	auto* entry         = &it->second;
+	Entry* entry    = nullptr;
+	bool   inserted = false;
+	const auto find = [&] {
+		const auto [it, fresh] = g.entries.try_emplace(key);
+		entry                  = &it->second;
+		inserted               = fresh;
+	};
+	if (QuickBind()) { // the last answer of each of 4,096 keys, before the hash table is asked
+		struct Last {
+			Key      key;
+			Entry*   entry   = nullptr;
+			uint64_t cleared = 0;
+		};
+		static auto* lasts = new std::array<Last, 4096>; // recording thread
+		const auto   hash  = (key.words[0] * 0x9e3779b1u) ^ (key.words[1] * 0xc2b2ae35u) ^
+		                  (key.words[3] * 0x85ebca6bu) ^ (key.use[0] * 0x27d4eb2fu);
+		auto& last = (*lasts)[hash >> 20u];
+		if (last.entry != nullptr && last.cleared == g.entries_cleared && last.key == key) {
+			entry = last.entry;
+		} else {
+			find();
+			last = {key, entry, g.entries_cleared};
+		}
+	} else {
+		find();
+	}
 	if (inserted || entry->epoch != g.registry_epoch || entry->shared ||
 	    (entry->surface != nullptr && entry->serial != entry->surface->serial)) {
 		Wanted   w;
@@ -2291,6 +2323,26 @@ id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
 	return sampler;
 }
 
+MTLResourceID GetSamplerId(const uint32_t* words, bool point) {
+	if (!QuickBind()) {
+		return GetSampler(words, point).gpuResourceID;
+	}
+	struct Last {
+		uint32_t      words[4] {};
+		bool          point = false, known = false;
+		MTLResourceID id {};
+	};
+	static std::array<Last, 256> lasts; // recording thread; samplers are never released
+	auto& last = lasts[((words[0] ^ (words[1] >> 8u) ^ words[2] ^ (words[3] << 3u)) * 0x9e3779b1u) >> 24u];
+	if (!last.known || last.point != point || std::memcmp(last.words, words, sizeof(last.words)) != 0) {
+		std::memcpy(last.words, words, sizeof(last.words));
+		last.point = point;
+		last.known = true;
+		last.id    = GetSampler(words, point).gpuResourceID;
+	}
+	return last.id;
+}
+
 // --- frames --------------------------------------------------------------------------------------
 
 void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -2414,6 +2466,7 @@ void TextureFrameEnd() {
 	}
 	if (g.entries.size() > 65536) {
 		g.entries.clear();
+		g.entries_cleared++;
 	}
 	for (auto& [address, list]: g.surfaces) {
 		for (auto& s: list) {

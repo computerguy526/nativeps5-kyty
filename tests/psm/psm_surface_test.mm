@@ -1066,6 +1066,12 @@ PSM_TEST(samplers) {
 		for (uint32_t border = 0; border < 4; border++) {
 			uint32_t c[4] = {clamp | (clamp << 3u) | (clamp << 6u), 0, 0, border << 30u};
 			PSM_CHECK(GetSampler(c) != nil);
+			// By id, with and without NPS5_PSM_QUICK_BIND (run.sh runs the test with neither).
+			for (int again = 0; again < 2; again++) {
+				PSM_EQ(GetSamplerId(c)._impl, GetSampler(c).gpuResourceID._impl);
+				PSM_EQ(GetSamplerId(c, true)._impl, GetSampler(c, true).gpuResourceID._impl);
+				PSM_EQ(GetSamplerId(s)._impl, b.gpuResourceID._impl);
+			}
 		}
 	}
 	uint32_t unnormalized[4] = {1u << 15u, 0, 0, 0};

@@ -19,6 +19,9 @@
 #include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/watchRange.h"
+#if defined(KYTY_PSM)
+#include "graphics/psm/psm_memory.h"
+#endif
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
@@ -616,6 +619,56 @@ static uint64_t HashShaderCode(std::span<const uint32_t> code) {
 	return XXH3_64bits(code.data(), code.size_bytes());
 }
 
+#if defined(KYTY_PSM)
+// psm: the hash of code whose pages are watched for writes (psm_memory.h Version) and have not been
+// written since it was taken; every draw hashed all of its headerless code. Code that shares pages
+// with data the game keeps writing is hashed as before. NPS5_PSM_CODE_HASH: 0 (default) off, 1 on,
+// 2 hashed all the same and compared.
+static uint64_t HashWatchedShaderCode(std::span<const uint32_t> code) {
+	static const int mode = [] {
+		const auto* value = std::getenv("NPS5_PSM_CODE_HASH");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	if (mode == 0 || DrawPrep::Speculative()) {
+		return HashShaderCode(code);
+	}
+	struct Entry {
+		uint64_t address = 0, size = 0, version = 0, hash = 0;
+		uint32_t changes = 0;
+	};
+	constexpr uint32_t                           MaxChanges = 8;
+	static thread_local std::array<Entry, 1024> entries {};
+	const auto address = Guest::Addr(code.data());
+	const auto size    = static_cast<uint64_t>(code.size_bytes());
+	auto&      entry   = entries[((address >> 8u) ^ (address >> 18u)) % entries.size()];
+	if (entry.address != address || entry.size != size) {
+		entry = {address, size, 0, 0, 0};
+	}
+	if (entry.changes >= MaxChanges) {
+		return HashShaderCode(code);
+	}
+	const auto version = Psm::Memory::Version(address, size);
+	if (entry.version == version) {
+		if (mode == 2) {
+			const auto hash = HashShaderCode(code);
+			if (hash != entry.hash) {
+				std::fprintf(stderr, "[psm] code hash: 0x%016" PRIx64 " changed unseen\n", address);
+			}
+			return hash;
+		}
+		return entry.hash;
+	}
+	entry.changes += entry.version != 0 ? 1u : 0u;
+	entry.version = version; // before the bytes are read
+	entry.hash    = HashShaderCode(code);
+	return entry.hash;
+}
+#else
+static uint64_t HashWatchedShaderCode(std::span<const uint32_t> code) {
+	return HashShaderCode(code);
+}
+#endif
+
 static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, uint64_t declared_hash,
 	                                std::span<const uint32_t> user_data,
 	                                const ShaderMapEntry& data, uint32_t user_data_base = 0) {
@@ -656,7 +709,7 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, uin
 	ShaderParams params {
 	    .code            = code,
 	    .user_data_count = static_cast<uint32_t>(user_data.size()) + user_data_base,
-	    .hash            = effective_hash != 0 ? effective_hash : HashShaderCode(code),
+	    .hash            = effective_hash != 0 ? effective_hash : HashWatchedShaderCode(code),
 	};
 	EXIT_IF(user_data.size() > HW::UserSgprInfo::SGPRS_MAX ||
 	        params.user_data_count > params.user_data.size());

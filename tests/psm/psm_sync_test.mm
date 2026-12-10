@@ -311,7 +311,7 @@ PSM_TEST(cpu_reads_ask_for_queued_writes_first) {
 	PSM_CHECK(!Sync::OnCpuRead(Base + 4096, 4)); // another range
 	PSM_CHECK(!Sync::GpuWritePending(Base + 4096, 4));
 	PSM_EQ(g_asked, uint64_t {2});
-	PSM_CHECK(Sync::OnCpuRead(Base + 64, 4));
+	PSM_CHECK(Sync::OnCpuRead(Base + 64, 16)); // (a small read would make the word a polled label)
 	PSM_EQ(g_asked, uint64_t {3});
 	PSM_EQ(*Word(0), 91u);
 }

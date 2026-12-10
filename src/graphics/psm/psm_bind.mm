@@ -292,8 +292,7 @@ struct Resolver {
 			if (!resource.depth_compare) {
 				words[0] &= ~(0x7u << 12u);
 			}
-			id<MTLSamplerState> sampler = GetSampler(words.data(), resource.force_point_filtering);
-			args.Resource(binding.slot + i, sampler.gpuResourceID);
+			args.Resource(binding.slot + i, GetSamplerId(words.data(), resource.force_point_filtering));
 		}
 	}
 
