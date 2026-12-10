@@ -242,9 +242,6 @@ PSM_TEST(build_exported_slots) {
 	PSM_EQ(p.formats.color[0], 0u);
 	LimitColorSlots(p, 0u);
 	PSM_CHECK(p.color_mask == 0 && p.depth.bound && !p.Empty() && p.width == 2048u);
-	// One surface in two slots: the later one.
-	Set(hw, 1, Color(0x100000, 1024, 1024));
-	PSM_EQ(BuildPass(hw).color_mask, 2u);
 }
 
 PSM_TEST(build_depth_only) {

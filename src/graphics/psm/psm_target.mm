@@ -331,18 +331,8 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 			          std::max(color.surface.height >> color.mip, 1u), color.layer_count);
 		}
 	}
-	// One surface in two slots is no Metal pass; the later slot's write is the one that stays.
-	for (uint32_t slot = 0; slot + 1 < MaxColorTargets; slot++) {
-		const auto& a = pass.color[slot];
-		for (uint32_t other = slot + 1; a.bound && other < MaxColorTargets; other++) {
-			const auto& b = pass.color[other];
-			if (b.bound && a.surface.address == b.surface.address && a.mip == b.mip &&
-			    a.base_layer == b.base_layer) {
-				DropColor(pass, slot);
-				break;
-			}
-		}
-	}
+	// One surface in two slots is left to the draw (psmdraw splits it: which slots the program
+	// exports to is not known here).
 	if (DepthActive(hw) && BuildDepth(hw, false, pass.depth, why)) {
 		auto& d = pass.depth;
 		if (samples != 0 && samples != d.surface.samples) {
