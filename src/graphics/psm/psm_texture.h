@@ -1,0 +1,128 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_TEXTURE_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_TEXTURE_H_
+
+// psmetal: guest textures, samplers and the registry of every guest surface's Metal texture.
+//
+// One guest surface (an address with its extent/format/layout) has ONE private MTLTexture, shared by
+// sampled T#s, storage T#s and CB/DB targets. Textures are MTLStorageModePrivate without
+// PixelFormatView, so they stay lossless-compressible; guest bytes reach them through a GPU detile
+// (compute, guest buffer -> linear scratch) and a blit.
+//
+// Uploads of a command buffer are batched into one "upload" command buffer that is committed right
+// before it, so a draw's textures never split a render pass:
+//   psm_device: CommitUploads() right before [cb commit] of the main command buffer, and
+//   BeginCommandBuffer(cb) right after a main command buffer is created (encodes the wait for the
+//   uploads of it: an MTLEvent, the two cannot overlap on the GPU).
+//
+// All functions: recording (GPU/CP) thread.
+
+#include "graphics/psm/psm_format.h"
+#include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/shaderBindings.h"
+
+#include <cstdint>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::Psm {
+
+// How a shader uses a T#. ViewUseOf() fills it from the recompiler's image resource.
+struct ViewUse {
+	enum class Dim : uint8_t { D2, D2Array, D3, D2Ms, D2MsArray }; // MSL texture2d, texture2d_array, ...
+	Dim  dim           = Dim::D2;
+	bool storage       = false; // written (or read_write) image
+	bool atomic        = false; // R32Uint view
+	bool depth_compare = false; // MSL depth2d: a depth-format texture
+	bool identity      = false; // no DST_SEL swizzle (storage, or the shader converts the format)
+	bool r128          = false; // 4-dword T#
+	bool mip_dynamic   = false; // IMAGE_STORE_MIP: the view keeps every level
+	Prospero::TextureNumericClass numeric = Prospero::TextureNumericClass::Float;
+	bool operator==(const ViewUse&) const = default;
+};
+[[nodiscard]] ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& resource);
+
+// A CB/DB target (psmrt) or any other GPU-written surface.
+struct SurfaceDesc {
+	uint64_t               address = 0; // guest address of the surface base (mip 0, slice 0)
+	Prospero::BufferFormat format  = Prospero::BufferFormat::kInvalid; // TargetFormatInfo::guest_format
+	Prospero::TileMode     tile    = Prospero::TileMode::kRenderTarget;
+	uint32_t               width = 1, height = 1;
+	uint32_t               depth   = 1; // > 1 with volume
+	uint32_t               layers  = 1, levels = 1, samples = 1;
+	bool                   volume  = false;
+	bool                   is_depth   = false; // Depth16Unorm / Depth32Float
+	bool                   is_stencil = false; // the stencil plane (Stencil8), at its own address
+};
+
+struct TextureStats {
+	uint64_t lookups = 0, hits = 0, textures = 0, texture_bytes = 0, views = 0, samplers = 0;
+	uint64_t uploads = 0, upload_bytes = 0, upload_ns = 0, gpu_detiles = 0, linear_uploads = 0;
+	uint64_t target_hits = 0, target_copies = 0, recreates = 0, null_binds = 0, unsupported = 0;
+};
+[[nodiscard]] TextureStats GetTextureStats() noexcept; // totals since start
+// At a flip: frees textures unused for a long time, drops unmapped ranges.
+void TextureFrameEnd();
+// Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
+void TextureUnmap(uint64_t address, uint64_t size);
+
+#ifdef __OBJC__
+
+struct TextureRef {
+	id<MTLTexture> texture     = nil; // the view to bind (nil never: null textures are real 1x1 ones)
+	uint64_t       resource_id = 0;   // texture.gpuResourceID._impl, for argument buffers
+	id<MTLTexture> base        = nil; // the allocation (useResource / residency set)
+	uint64_t       version     = 0;   // changes when the texture object for this T# is replaced
+	bool           null        = false;
+	bool           target      = false; // a render target / storage image of the GPU (hazards)
+};
+
+// The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
+// Storage use: marks the surface as GPU-written by the current command buffer.
+TextureRef GetTexture(const uint32_t* words, const ViewUse& use);
+// The same for a recompiler resource + its descriptor value (StagePrep::resources.images[i]).
+inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource,
+                             const uint32_t*                            words) {
+	return GetTexture(words, ViewUseOf(resource));
+}
+
+// A sampler for an S# (4 dwords). Created with supportArgumentBuffers; point: force point filtering
+// (SamplerResource::force_point_filtering). Never nil, never freed.
+id<MTLSamplerState> GetSampler(const uint32_t* words, bool point = false);
+[[nodiscard]] inline uint64_t SamplerResourceId(id<MTLSamplerState> sampler) {
+	return sampler.gpuResourceID._impl;
+}
+
+// --- render targets (psmrt) -------------------------------------------------------------------
+// The texture of a CB/DB surface, created on first use, shared with every T# of the same memory.
+// Call it each time a pass binds the target (a hash lookup): the object can change when the surface
+// gains a usage (an RT that becomes a storage image) or an extent. *fresh = no content yet (clear
+// or dontCare it, nothing to load). Attachment slices/levels: select with the attachment's
+// level/slice; no view needed.
+id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh = nullptr);
+// Alternative: a texture psmrt made itself becomes the surface's texture.
+void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
+// A pass (or a copy/resolve) wrote the surface: the texture is newer than guest memory.
+void MarkTargetWritten(uint64_t address);
+// The newest texture at an address (video-out present, resolves, readbacks); nil when none.
+id<MTLTexture> FindSurface(uint64_t address);
+
+// --- command buffers (psm_device) -------------------------------------------------------------
+void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue);
+// Right after a main command buffer is created.
+void BeginCommandBuffer(id<MTLCommandBuffer> cb);
+// Right before the main command buffer is committed: commits the upload command buffer, if any.
+void CommitUploads();
+// Residency: every texture allocation this module makes is added to / removed from this set, when
+// given (psmmem's or psm_device's MTLResidencySet; the caller commits it when *dirty). nil: the
+// binder calls useResource.
+void SetTextureResidency(id<MTLResidencySet> set);
+[[nodiscard]] bool TakeResidencyDirty();
+
+#endif // __OBJC__
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_TEXTURE_H_
