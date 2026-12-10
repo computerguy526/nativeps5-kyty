@@ -586,6 +586,8 @@ Surface* NewSurface(const TextureLayoutDesc& layout, uint64_t address, uint32_t 
 		const auto    pitch = TileGetRenderTargetPitch(layout.width, format.bytes, log2);
 		if (TileGetRenderTargetSize(layout.width, layout.height, pitch, format.bytes, size, log2)) {
 			s->size = uint64_t {size.size} * layout.layers;
+		} else { // only its range matters (nothing uploads multisample texels)
+			s->size = uint64_t {layout.width} * layout.height * format.bytes * samples * layout.layers;
 		}
 	} else if (!TextureGuestSize(layout, s->size, align)) {
 		return nullptr;
