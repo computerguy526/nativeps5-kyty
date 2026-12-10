@@ -31,9 +31,10 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 
 // Guest group counts above this in any axis are refused (a garbage indirect count can hang the
 // GPU); NPS5_PSM_MAX_GROUPS overrides.
-inline constexpr uint32_t DefaultMaxGroups = 65535;
-// Total threads of one dispatch above this are refused (2^29).
-inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 29u;
+// (Linear fills of a 4K surface are 130,560 groups of 64 in X.)
+inline constexpr uint32_t DefaultMaxGroups = 1u << 23u;
+// Total threads of one dispatch above this are refused (2^28: a 4K surface is 2^23).
+inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
