@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -166,6 +167,24 @@ void PerfLine() {
 	             static_cast<unsigned long long>(draw.pipelines_created),
 	             static_cast<unsigned long long>(g_unsupported_total.load()),
 	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f);
+	{
+		const auto shaders  = GetShaderCounters();
+		const auto programs = GetProgramCounters();
+		std::fprintf(stderr,
+		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu "
+		             "no_program=%llu no_pipeline=%llu pipelines=%llu | shaders requested=%llu "
+		             "ready=%llu failed=%llu pending=%llu disk=%llu | programs translated=%llu "
+		             "refused=%llu materialize_failed=%llu\n",
+		             (unsigned long long)compute.dispatches, (unsigned long long)compute.indirect,
+		             (unsigned long long)compute.skipped_zero, (unsigned long long)compute.refused,
+		             (unsigned long long)compute.no_program, (unsigned long long)compute.no_pipeline,
+		             (unsigned long long)compute.pipelines_built,
+		             (unsigned long long)shaders.requested, (unsigned long long)shaders.ready,
+		             (unsigned long long)shaders.failed, (unsigned long long)shaders.pending,
+		             (unsigned long long)shaders.disk_hits, (unsigned long long)programs.translated,
+		             (unsigned long long)programs.refused,
+		             (unsigned long long)programs.materialize_failed);
+	}
 	char line[1024];
 	if (FormatPassStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] pass: %s\n", line);
