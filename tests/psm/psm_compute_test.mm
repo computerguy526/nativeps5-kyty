@@ -136,6 +136,7 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
 void NoteSampled(id<MTLTexture>) {}
+bool PointerStoresPending() noexcept { return false; }
 namespace Guard {
 void NoteShader(uint64_t) {}
 bool MaySubmit() { return true; }

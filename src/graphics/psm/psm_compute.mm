@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
@@ -385,8 +386,8 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	bool       gpu_counts = false;
 	if (indirect) {
 		g_stats.indirect++;
-		if (Sync::GpuWritePending(args.indirect, sizeof(counts))) {
-			gpu_counts = true;
+		if (Sync::GpuWritePending(args.indirect, sizeof(counts)) || PointerStoresPending()) {
+			gpu_counts = true; // the GPU reads them, behind what may write them
 		} else if (!Memory::Read(args.indirect, counts, sizeof(counts))) {
 			Unsupported("indirect dispatch arguments unmapped");
 			return;

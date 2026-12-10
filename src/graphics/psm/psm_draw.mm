@@ -16,6 +16,7 @@
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
@@ -1188,6 +1189,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	// this draw is uploaded.
 	uint32_t instance_count = args.instance_count;
 	if (args.gpu_instance_address != 0) {
+		BeforeCpRead(args.gpu_instance_address, 4);
 		(void)Memory::ReadbackRange(args.gpu_instance_address, 4);
 		(void)Memory::Read(args.gpu_instance_address, &instance_count, 4);
 		if (instance_count == 0) {
@@ -1197,6 +1199,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	uint32_t record_count = args.max_count;
 	if (indirect && args.count_addr != 0) {
 		uint32_t count = 0;
+		BeforeCpRead(args.count_addr, 4);
 		(void)Memory::ReadbackRange(args.count_addr, 4);
 		(void)Memory::Read(args.count_addr, &count, 4);
 		record_count = std::min(count, args.max_count);
@@ -1295,6 +1298,18 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		if (!arguments) {
 			d.counters.unsupported++;
 			return true;
+		}
+	}
+	// One of these ranges made pages change buffer while recorded work writes them (a first use over
+	// a window border): that work is waited for, and the draw starts again. Nothing of it is encoded.
+	if (const auto tick = Memory::TakeUnorderedTick(); tick != 0 && !Sync::IsFree(tick)) [[unlikely]] {
+		static bool again = false;
+		if (!again) {
+			Sync::Wait(tick, Sync::WaitReason::CpuRead);
+			again           = true;
+			const bool done = DrawImpl(ctx, ucfg, shaders, args, target_filter, split);
+			again           = false;
+			return done;
 		}
 	}
 	profile.Mark(Lap::Input);

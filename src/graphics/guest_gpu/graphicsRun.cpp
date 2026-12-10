@@ -199,7 +199,23 @@ static uint64_t IndexElementSize(uint32_t index_type_and_size) {
 
 static bool CondExecLogEnabled(); // sarosnormals (defined at ExecCondExec)
 
+#if defined(KYTY_PSM)
+namespace Psm { // psm_pointer_reads.h: stores through guest pointers that a CPU read may be ahead of
+void BeforeCpRead(uint64_t address, uint64_t size);
+bool PointerMayWrite(uint64_t address) noexcept;
+} // namespace Psm
+#endif
+
+static void ReadGuestNow(uint64_t vaddr, uint64_t size, void* dst);
+
 void ReadGuestForCp(uint64_t vaddr, uint64_t size, void* dst) {
+#if defined(KYTY_PSM)
+	Psm::BeforeCpRead(vaddr, size);
+#endif
+	ReadGuestNow(vaddr, size, dst);
+}
+
+static void ReadGuestNow(uint64_t vaddr, uint64_t size, void* dst) {
 	EXIT_IF(vaddr == 0 || dst == nullptr);
 	if (LibKernel::Memory::TryReadGpuCleanBacking(vaddr, dst, size)) {
 		return;
@@ -3892,6 +3908,11 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
 	}
 	auto&      cache     = m_renderer.GetBufferCache();
 	const auto gpu_owned = [&cache](uint64_t address, uint64_t size) {
+#if defined(KYTY_PSM)
+		if (Psm::PointerMayWrite(address)) {
+			return true; // the GPU reads it, behind the stores: no wait
+		}
+#endif
 		return cache.HasGpuDirtyBytes(address, size) ||
 		       cache.HasPendingBackingPublication(address, size);
 	};
@@ -7416,7 +7437,12 @@ uint32_t CommandProcessor::ReadDecision(uint32_t site, uint64_t vaddr, uint64_t 
 	const auto mode  = CpDecide::g_mode.Get();
 	const bool stats = CpDecide::StatsEnabled();
 	if ((mode & CpDecide::ModeResolver) == 0 && !stats) {
-		ReadGuestForCp(vaddr, size, dst);
+		// WAIT_REG_MEM asks again until the value is there; everything else reads once.
+		if (site == CpDecide::SiteWait) {
+			ReadGuestNow(vaddr, size, dst);
+		} else {
+			ReadGuestForCp(vaddr, size, dst);
+		}
 		return CpDecide::ClassClean;
 	}
 	EXIT_IF(vaddr == 0 || dst == nullptr);
