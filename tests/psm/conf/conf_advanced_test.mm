@@ -223,9 +223,11 @@ static void Kind(const char* name, const T8& sharp, const uint32_t* shader, size
 	c.Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 	PSM_CHECK(SubmitAndWait(c.w));
 	const auto img = Fetch(out, w, h, name);
-	bool       any = false;
-	for (const float f : img.px) any = any || (f != 0.0f && f != 1.0f);
-	PSM_CHECK(any);
+	// Noise: a texel whose four bytes are all zero is one in 4 thousand million; a part that was not uploaded is zero.
+	uint32_t empty = 0;
+	for (uint32_t i = 0; i < w * h; i++) empty += img.px[i * 4] == 0 && img.px[i * 4 + 1] == 0 && img.px[i * 4 + 2] == 0 && img.px[i * 4 + 3] == 0 ? 1 : 0;
+	if (empty != 0) std::fprintf(stderr, "     %s: %u of %u texels are empty\n", name, empty, w * h);
+	PSM_EQ(empty, 0u);
 }
 PSM_TEST(kind_mip_chain) {
 	CONF_START();
@@ -252,6 +254,29 @@ PSM_TEST(kind_volume) {
 	sharp.w[3] = (sharp.w[3] & 0x0fffffffu) | (10u << 28u);
 	sharp.w[4] = 31u;
 	for (const uint32_t z : {0u, 1u, 17u, 31u}) Kind(("kind_volume_" + std::to_string(z)).c_str(), sharp, Sh::cs_volume_to_buffer, std::size(Sh::cs_volume_to_buffer), 32, 32, z);
+}
+
+// Many small tiled textures used for the first time in one submit (a level's first frame), in batches of 1 to 12: none may
+// come out with an empty part.
+PSM_TEST(kind_upload_burst) {
+	CONF_START();
+	for (const uint32_t batch : {1u, 2u, 4u, 8u, 12u}) {
+		std::vector<uint64_t> out;
+		Cmd                   c;
+		for (uint32_t k = 0; k < batch; k++) {
+			out.push_back(Alloc(128 * 128 * 16, 256));
+			c.Cs(CONF_CS(cs_image_to_buffer), Words({W(TextureSharp(Noise(65536), 128, 128, F8888_UNORM, 0x09)), W(BufferSharp(out[k], 16, 128 * 128, F32x4_FLOAT)), {128u}}), 8, 8, 1, 2);
+			c.Dispatch(16, 16, 1);
+		}
+		PSM_CHECK(SubmitAndWait(c.w));
+		for (uint32_t k = 0; k < batch; k++) {
+			const auto img   = Fetch(out[k], 128, 128);
+			uint32_t   empty = 0;
+			for (uint32_t i = 0; i < 128 * 128; i++) empty += img.px[i * 4] == 0 && img.px[i * 4 + 1] == 0 && img.px[i * 4 + 2] == 0 && img.px[i * 4 + 3] == 0 ? 1 : 0;
+			if (empty != 0) std::fprintf(stderr, "     batch of %u, texture %u: %u texels are empty\n", batch, k, empty);
+			PSM_EQ(empty, 0u);
+		}
+	}
 }
 
 // A cube map of 6 linear faces... drawn as targets: each face its own colour, sampled by face.
