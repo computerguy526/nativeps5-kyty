@@ -359,6 +359,13 @@ WindowContext::~WindowContext() {
 }
 
 void WindowContext::CreateVulkan() {
+	// Zero-copy guest memory: a label must not become visible before the GPU finished the work
+	// it closes (record-time/split labels let the game reuse memory the GPU still reads).
+	if (const char* mode = std::getenv("NPS5_PSM_LABEL_MODE"); mode != nullptr && *mode != 0) {
+		setenv("KYTY_LABEL_MODE", mode, 1);
+	} else {
+		setenv("KYTY_LABEL_MODE", "completion", 1);
+	}
 	Psm::InitDevice();
 	Psm::SetupCodegen();
 	// A Metal layer on the game window (the window itself comes from window.cpp / SDL).
