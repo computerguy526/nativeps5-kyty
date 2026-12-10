@@ -681,6 +681,17 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			    b.num_records, b.fetch_index, head[0], head[1], head[2]);
 		}
 	}
+	// The pixel stage's textures: address, guest format, size, mips.
+	if (ps && d.pixel_slot.prep.program != nullptr) {
+		const auto& images = d.pixel_slot.prep.resources.images;
+		for (size_t i = 0; i < images.size() && i < 10; i++) {
+			ShaderTextureResource t;
+			std::memcpy(t.fields, images[i].dwords.data(), sizeof(t.fields));
+			add(" | t%zu %llx f%u %ux%u l%u-%u", i, static_cast<ULL>(t.Base40()),
+			    static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, t.BaseLevel(),
+			    t.LastLevel());
+		}
+	}
 	PSM_LOG("%s", text);
 }
 
