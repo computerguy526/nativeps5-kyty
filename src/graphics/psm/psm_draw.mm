@@ -273,11 +273,18 @@ struct EncoderState {
 
 // --- statics --------------------------------------------------------------------------------------
 
+// The resources a stage was bound with last, and its argument block.
+struct StageSlot {
+	StagePrep     prep; // what `bind` was resolved from
+	StageBindings bind;
+	uint64_t      pass = 0; // PassSerial() of the draw that used it; 0: not to be used again
+};
+
 struct DrawState {
 	ShaderVertexInputInfo vertex_info;
 	ShaderPixelInputInfo  pixel_info;
 	StagePrep             vertex_prep, pixel_prep;
-	StageBindings         vertex_bind, pixel_bind;
+	StageSlot             vertex_slot, pixel_slot;
 	EncoderState          encoder;
 	PassInfo              pass;
 	DrawCounters          counters;
@@ -580,10 +587,10 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	    ULL {active.serial}, active.new_pass ? "*" : "", what, static_cast<unsigned>(args.kind),
 	    static_cast<unsigned>(ucfg.GetPrimType()), args.index_count, args.instance_count,
 	    args.base_vertex, args.first_instance,
-	    static_cast<ULL>(d.vertex_prep.program != nullptr ? d.vertex_prep.program->info.shader_hash
+	    static_cast<ULL>(d.vertex_slot.prep.program != nullptr ? d.vertex_slot.prep.program->info.shader_hash
 	                                                      : 0),
-	    static_cast<ULL>(ps && d.pixel_prep.program != nullptr
-	                         ? d.pixel_prep.program->info.shader_hash
+	    static_cast<ULL>(ps && d.pixel_slot.prep.program != nullptr
+	                         ? d.pixel_slot.prep.program->info.shader_hash
 	                         : 0));
 	add(" %ux%u", active.width, active.height);
 	for (uint32_t i = 0; i < 8; i++) {
@@ -619,8 +626,8 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			    head[1], head[2], head[3], next[0], next[1], next[2], next[3]);
 		}
 	};
-	if (d.vertex_prep.program != nullptr) {
-		stage_buffers("vb", d.vertex_prep);
+	if (d.vertex_slot.prep.program != nullptr) {
+		stage_buffers("vb", d.vertex_slot.prep);
 		for (int i = 0; i < d.vertex_info.buffers_num && i < 2; i++) {
 			const auto& b = d.vertex_info.buffers[i];
 			float       head[3] {};
@@ -692,6 +699,35 @@ bool CoversClipSpace(const ShaderVertexInputInfo& info, uint32_t first, uint32_t
 	return CornersCoverClipSpace(x, y, count);
 }
 
+bool SameResources(const IR::ResourceSnapshot& a, const IR::ResourceSnapshot& b) {
+	return a.user_data == b.user_data && a.flattened_srt == b.flattened_srt &&
+	       a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
+	       a.bindless_heaps.empty() && b.bindless_heaps.empty() &&
+	       a.bindless_sampler_heaps.empty() && b.bindless_sampler_heaps.empty();
+}
+
+// ResolveStage, unless the stage is bound exactly as by the previous draw of the open pass: the same
+// program and resources in the same tick. Stages that write, or that read images the GPU writes (a
+// target of the open pass may be among them), are always resolved.
+// NPS5_PSM_STAGE_MEMO=0 turns it off.
+bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runtime,
+                      const ShaderModule& module, uint64_t& reused) {
+	static const bool enabled = EnvBool("NPS5_PSM_STAGE_MEMO", true);
+	if (enabled && slot.pass != 0 && PassOpen() && PassSerial() == slot.pass &&
+	    slot.bind.module == &module && slot.bind.tick == Sync::CurrentTick() &&
+	    !slot.bind.writes_memory && !slot.bind.unknown_access && !slot.bind.reads_images &&
+	    slot.prep.program == prep.program &&
+	    SameResources(slot.prep.resources, prep.resources)) {
+		reused++;
+		return true;
+	}
+	slot.pass = 0;
+	// The snapshot moves into the slot; the other one's vectors keep their capacity for the next draw.
+	std::swap(slot.prep, prep);
+	runtime.resources = &slot.prep.resources;
+	return ResolveStage(runtime, module, slot.bind);
+}
+
 int64_t NativeMeshIndirect() {
 	static const int64_t mode = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0);
 	return mode;
@@ -761,7 +797,7 @@ void CheckMeshIndirect(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bo
 enum class Lap : uint8_t { Targets, PrepareVs, PreparePs, ProgramPs, ProgramVs, Modules, Resolve, Input, Pipeline, Pass, State, Encode, Count };
 struct DrawProfile {
 	bool     on = EnvBool("NPS5_PSM_DRAWPROF", false);
-	uint64_t last = 0, draws = 0, ns[static_cast<int>(Lap::Count)] {};
+	uint64_t last = 0, draws = 0, reused = 0, ns[static_cast<int>(Lap::Count)] {};
 	void     Begin() {
 		if (on) {
 			last = NowNs();
@@ -788,7 +824,9 @@ struct DrawProfile {
 			                    static_cast<double>(ns[i]) / static_cast<double>(draws));
 			ns[i] = 0;
 		}
-		PSM_LOG("draw profile, ns a draw (%llu draws):%s", static_cast<unsigned long long>(draws), text);
+		PSM_LOG("draw profile, ns a draw (%llu draws, %llu stages reused):%s",
+		        static_cast<unsigned long long>(draws), static_cast<unsigned long long>(reused), text);
+		reused = 0;
 		draws = 0;
 	}
 };
@@ -1073,15 +1111,33 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	profile.Mark(Lap::Modules);
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
-	if (!ResolveStage(vertex_info.stage, *vertex_module, d.vertex_bind)) {
+	if (!ResolveDrawStage(d.vertex_slot, d.vertex_prep, vertex_info.stage, *vertex_module,
+	                      d.counters.stage_reuse) ||
+	    (pixel_module != nullptr &&
+	     !ResolveDrawStage(d.pixel_slot, d.pixel_prep, pixel_info.stage, *pixel_module,
+	                       d.counters.stage_reuse))) {
+		d.vertex_slot.pass = d.pixel_slot.pass = 0;
 		d.counters.unsupported++;
 		return true;
 	}
-	if (pixel_module != nullptr &&
-	    !ResolveStage(pixel_info.stage, *pixel_module, d.pixel_bind)) {
-		d.counters.unsupported++;
-		return true;
+	// One stage's uploads can commit: the other stage's argument block then belongs to the old tick,
+	// whose memory is used again once the GPU is done with it.
+	for (uint32_t attempt = 0; attempt < 3; attempt++) {
+		const auto tick = Sync::CurrentTick();
+		if (d.vertex_slot.bind.tick != tick) {
+			d.vertex_slot.pass = 0;
+			(void)ResolveStage(vertex_info.stage, *vertex_module, d.vertex_slot.bind);
+		}
+		if (pixel_module != nullptr && d.pixel_slot.bind.tick != tick) {
+			d.pixel_slot.pass = 0;
+			(void)ResolveStage(pixel_info.stage, *pixel_module, d.pixel_slot.bind);
+		}
+		if (tick == Sync::CurrentTick()) {
+			break;
+		}
 	}
+	auto& vertex_bind = d.vertex_slot.bind;
+	auto& pixel_bind  = d.pixel_slot.bind;
 	profile.Mark(Lap::Resolve);
 	PipelineKey key {};
 	BufferView  vertex_views[PipelineKey::MaxVertexBuffers] {};
@@ -1228,9 +1284,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			}
 		}
 	}
-	PackPush(d.vertex_bind, push);
+	PackPush(vertex_bind, push);
 	if (pixel_module != nullptr) {
-		PackPush(d.pixel_bind, push);
+		PackPush(pixel_bind, push);
 	}
 	// An indirect mesh draw: its record becomes threadgroup counts and push dwords on the GPU.
 	Memory::UploadRef mesh_args;
@@ -1298,9 +1354,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	profile.Mark(Lap::State);
 	// Arguments.
-	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, d.vertex_bind);
+	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, vertex_bind);
 	if (pixel_module != nullptr) {
-		ApplyStage(encoder, EncoderStage::Fragment, d.pixel_bind);
+		ApplyStage(encoder, EncoderStage::Fragment, pixel_bind);
 	}
 	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
 		if (key.buffers[b].used == 0) {
@@ -1391,16 +1447,20 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 	d.counters.draws++;
 	NoteDrawEncoded(pass);
+	d.vertex_slot.pass = active.serial;
+	if (pixel_module != nullptr) {
+		d.pixel_slot.pass = active.serial;
+	}
 	const auto note = [](const StageBindings& bindings) {
 		if (bindings.writes_memory || bindings.unknown_access) {
 			Sync::NotePassWritesMemory();
 		}
 	};
-	note(d.vertex_bind);
+	note(vertex_bind);
 	if (pixel_module != nullptr) {
-		note(d.pixel_bind);
+		note(pixel_bind);
 	}
-	if (d.vertex_bind.reads_images) {
+	if (vertex_bind.reads_images) {
 		Sync::NoteVertexReadsImages();
 	}
 	LogDraw(ctx, ucfg, args, d, ps_active, active, "ok");
@@ -1429,6 +1489,7 @@ bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::S
 DrawCounters TakeDrawCounters() {
 	auto&      d         = D();
 	auto       out       = d.counters;
+	Profile().reused += out.stage_reuse;
 	const auto pipelines = GetPipelineCounters();
 	out.pipelines_created   = pipelines.ready - d.pipelines_seen;
 	out.pipeline_compile_ns = pipelines.compile_ns - d.pipeline_ns_seen;

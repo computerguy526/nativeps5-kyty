@@ -66,6 +66,7 @@ struct DrawCounters {
 	uint64_t pipeline_compile_ns = 0;
 	uint64_t pipeline_wait_ns    = 0; // draws waiting for shaders and pipelines
 	uint64_t query_only        = 0; // left out: can write nothing (KYTY_OCCLUSION_QUERY_DRAW_SKIP)
+	uint64_t stage_reuse       = 0; // stages bound as by the draw before (no resolve)
 	uint64_t mesh_draws        = 0;
 	uint64_t indirect_draws    = 0;
 	uint64_t encode_ns         = 0; // CPU time in Draw()
