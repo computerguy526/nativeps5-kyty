@@ -392,16 +392,6 @@ int64_t PipelineWaitMs() {
 	return ms;
 }
 
-// The rectangle-list vertex variant (psm_spirv: the fourth corner). Until then rectangles draw as
-// their first triangle.
-#ifdef PSM_HAVE_RECT_LIST
-constexpr bool     HaveRectList = true;
-constexpr uint32_t RectListFlag = ShaderFlagRectList;
-#else
-constexpr bool     HaveRectList = false;
-constexpr uint32_t RectListFlag = 0;
-#endif
-
 ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs) {
 	auto&          d   = D();
 	const uint64_t key = program.id ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull) ^
@@ -409,12 +399,8 @@ ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_in
 	                     (static_cast<uint64_t>(program.stage) << 60u);
 	auto& slot = d.modules[key];
 	if (slot == nullptr) {
-#ifdef PSM_HAVE_MISSING_INPUTS
 		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, PipelineWaitMs() < 0,
 		                       missing_inputs);
-#else
-		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, PipelineWaitMs() < 0);
-#endif
 	}
 	return slot;
 }
@@ -745,7 +731,14 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		}
 		return true;
 	};
-	bool rect_variant = false;
+	// Rectangles: the vertex variant that makes the fourth corner (no vertex buffers).
+	const bool rect_variant = primitive.rects && !mesh && vertex_info.buffers_num == 0 &&
+	                          args.kind == DrawArgs::Kind::Auto;
+	if (rect_variant) {
+		vertex_flags |= ShaderFlagRectList;
+	} else if (primitive.rects) {
+		Unsupported("rectangle list drawn as triangles");
+	}
 	auto* vertex_module = Module(*vertex, vertex_flags, 0);
 	if (skip_pending(vertex_module)) {
 		if (pixel != nullptr) {
@@ -753,34 +746,20 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		}
 		return true;
 	}
-	if (primitive.rects) {
-		if (HaveRectList && vertex_module->refl.attributes == 0 &&
-		    args.kind == DrawArgs::Kind::Auto) {
-			rect_variant  = true;
-			vertex_module = Module(*vertex, vertex_flags | RectListFlag, 0);
-			if (skip_pending(vertex_module)) {
-				return true;
-			}
-		} else {
-			Unsupported("rectangle list drawn as triangles");
-		}
-	}
 	const ShaderModule* pixel_module = nullptr;
 	if (pixel != nullptr) {
 		auto* module = Module(*pixel, ShaderFlagNone, 0);
 		if (skip_pending(module)) {
 			return true;
 		}
-#ifdef PSM_HAVE_MISSING_INPUTS
 		if (const auto missing =
 		        module->refl.input_locations & ~vertex_module->refl.output_locations;
-		    missing != 0 && !mesh) {
+		    missing != 0) {
 			module = Module(*pixel, ShaderFlagNone, missing);
 			if (skip_pending(module)) {
 				return true;
 			}
 		}
-#endif
 		pixel_module = module;
 	}
 
