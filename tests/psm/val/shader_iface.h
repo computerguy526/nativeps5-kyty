@@ -313,7 +313,18 @@ inline Iface Parse(const std::vector<uint32_t>& w) {
 // (invocation * sites + site) * 8 of the buffer at `binding`: 1, coordinate or dword index (3),
 // value (4). Sites: image writes, 32-bit stores to storage buffers and through BDA pointers (those
 // without the address). Returns the number of sites (0: none, or not the expected form).
-inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint32_t groups_x, uint32_t local) {
+// watch (triage): note the values of `count` intermediate results instead, spread over the candidates
+// [lo, hi) (every 32-bit or bool result, in program order): which is the first that differs?
+struct Watch {
+	uint32_t              lo = 0, hi = 0, count = 0, candidates = 0;
+	std::vector<uint32_t> ids, index; // filled in: the result ids and their candidate numbers
+};
+
+inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint32_t groups_x, uint32_t local, Watch* watch = nullptr) {
+	// Pixel shaders (watch only): the "invocation" is the pixel, groups_x the target's width, local 1.
+	uint32_t bool_t = 0, frag_var = 0, v4_t = 0;
+	struct Candidate { size_t at; uint32_t id; };
+	std::vector<Candidate> all, phis;
 	uint32_t bound = w[3], uint_t = 0, float_t = 0, void_t = 0, group_var = 0, index_var = 0, v3_t = 0;
 	size_t   first_fn = 0, deco_end = 0;
 	struct Vec { uint32_t comp, n; };
@@ -340,6 +351,7 @@ inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint3
 			var_cls[o[2]] = o[3];
 			if (o[3] == 1 && builtin.contains(o[2]) && builtin[o[2]] == 26) group_var = o[2], v3_t = ptr_pointee[o[1]];
 			if (o[3] == 1 && builtin.contains(o[2]) && builtin[o[2]] == 29) index_var = o[2];
+			if (o[3] == 1 && builtin.contains(o[2]) && builtin[o[2]] == 15) frag_var = o[2], v4_t = ptr_pointee[o[1]];
 		}
 		if ((op == 43 || op == 44 || op == 46 || op == 1 || op == 55 || op == 57 || (op >= 61 && op <= 245)) && n >= 3 &&
 		    op != 62 && op != 63 && op != 99 && op != 228) {
@@ -356,11 +368,38 @@ inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint3
 			const auto c = ptr_cls.find(o[1]);
 			if (c != ptr_cls.end() && c->second == 5349) bda.insert(o[2]);
 		}
+		if (op == 20) bool_t = o[1];
+		if (watch != nullptr && first_fn != 0) {
+			if (op != 245 && !phis.empty()) {
+				for (auto& x: phis) all.push_back({i, x.id}); // (after the block's last phi)
+				phis.clear();
+			}
+			if (((op >= 61 && op <= 245 && op != 62 && op != 63 && op != 99 && op != 228) || op == 12 || op == 57) && n >= 3 &&
+			    (scalars.contains(o[1]) || (bool_t != 0 && o[1] == bool_t))) {
+				if (op == 245) phis.push_back({i, o[2]});
+				else all.push_back({i + n, o[2]});
+			}
+		}
 		if (op == 99) sites.push_back({i, 99});
 		if (op == 62 && type_of.contains(o[2]) && scalars.contains(type_of[o[2]]) && (index_of.contains(o[1]) || bda.contains(o[1]))) sites.push_back({i, 62});
 		i += n;
 	}
-	if (sites.empty() || sites.size() > 96 || uint_t == 0 || group_var == 0 || index_var == 0 || first_fn == 0 || void_t == 0) return 0;
+	std::vector<uint32_t> watched; // per site
+	if (watch != nullptr) {
+		watch->candidates = uint32_t(all.size());
+		const uint32_t lo = std::min(watch->lo, watch->candidates), hi = watch->hi == 0 ? watch->candidates : std::min(watch->hi, watch->candidates);
+		const uint32_t step = std::max((hi - lo) / std::max(std::min(watch->count, 256u), 1u), 1u);
+		sites.clear();
+		for (uint32_t c = lo; c < hi && sites.size() < 256; c += step) {
+			sites.push_back({all[c].at, 1000});
+			watched.push_back(all[c].id);
+			watch->index.push_back(c);
+		}
+		watch->ids = watched;
+	}
+	if (sites.empty() || (watch == nullptr && sites.size() > 96) || uint_t == 0 || first_fn == 0 || void_t == 0) return 0;
+	const bool pixel = frag_var != 0 && watch != nullptr && float_t != 0;
+	if (!pixel && (group_var == 0 || index_var == 0)) return 0;
 	(void)float_t;
 	const auto put = [](std::vector<uint32_t>& to, uint32_t op, std::vector<uint32_t> a) {
 		to.push_back(uint32_t(a.size() + 1) << 16u | op);
@@ -393,10 +432,20 @@ inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint3
 	put(fn, 248, {bound++});
 	const uint32_t g = bound++, gx = bound++, gy = bound++, li = bound++, m1 = bound++, a1 = bound++, m2 = bound++, a2 = bound++,
 	               m3 = bound++, a3 = bound++, base = bound++;
-	put(fn, 61, {v3_t, g, group_var});
-	put(fn, 81, {uint_t, gx, g, 0});
-	put(fn, 81, {uint_t, gy, g, 1});
-	put(fn, 61, {uint_t, li, index_var});
+	if (pixel) {
+		const uint32_t fx = bound++, fy = bound++;
+		put(fn, 61, {v4_t, g, frag_var});
+		put(fn, 81, {float_t, fx, g, 0});
+		put(fn, 81, {float_t, fy, g, 1});
+		put(fn, 109, {uint_t, gx, fx});
+		put(fn, 109, {uint_t, gy, fy});
+		put(fn, 83, {uint_t, li, konst(0)});
+	} else {
+		put(fn, 61, {v3_t, g, group_var});
+		put(fn, 81, {uint_t, gx, g, 0});
+		put(fn, 81, {uint_t, gy, g, 1});
+		put(fn, 61, {uint_t, li, index_var});
+	}
 	put(fn, 132, {uint_t, m1, gy, konst(groups_x)});
 	put(fn, 128, {uint_t, a1, m1, gx});
 	put(fn, 132, {uint_t, m2, a1, konst(local)});
@@ -437,9 +486,19 @@ inline uint32_t CaptureCompute(std::vector<uint32_t>& w, uint32_t binding, uint3
 	};
 	for (size_t i = first_fn; i < w.size();) {
 		const uint32_t n = w[i] >> 16u;
-		if (next < sites.size() && sites[next].first == i) {
+		while (next < sites.size() && sites[next].first == i) {
 			std::vector<uint32_t> args = {void_t, bound++, note, konst(uint32_t(next))};
-			if (sites[next].second == 99) {
+			if (sites[next].second == 1000) {
+				uint32_t id = watched[next];
+				if (type_of[id] == bool_t) {
+					const uint32_t c = bound++;
+					put(body, 169, {uint_t, c, id, konst(1), konst(0)});
+					id         = c;
+					type_of[c] = uint_t;
+				}
+				comps(0, 3, args);
+				comps(id, 4, args);
+			} else if (sites[next].second == 99) {
 				comps(w[i + 2], 3, args);
 				comps(w[i + 3], 4, args);
 			} else {

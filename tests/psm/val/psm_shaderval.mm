@@ -41,6 +41,9 @@ constexpr uint32_t CbTimeoutMs = 3000, ProbeMs = 150;
 constexpr size_t   PadBytes    = 131072;
 constexpr uint32_t LoopBudget  = 256;
 
+uint32_t g_probe_size = 4; // --probe-size (with --probe-only: how the time grows, to find what hangs)
+bool     g_probe_times = false;
+
 [[noreturn]] void Stop(int code, const std::string& why) {
 	std::printf("{\"stop\":%d,\"why\":\"%s\"}\n", code, why.c_str());
 	std::fflush(nullptr);
@@ -427,7 +430,7 @@ struct RefProgram {
 			vkCmdBeginRendering(c, &ri);
 			VkDeviceSize zero = 0;
 			vkCmdBindVertexBuffers(c, 0, 1, &vertices.b, &zero);
-			VkRect2D sci {{0, 0}, {probe ? 4u : Size, probe ? 4u : Size}};
+			VkRect2D sci {{0, 0}, {probe ? g_probe_size : Size, probe ? g_probe_size : Size}};
 			vkCmdSetScissor(c, 0, 1, &sci);
 			vkCmdDraw(c, f.model == 4 ? 6 : probe ? 3 : VertexCount, 1, 0, 0);
 			vkCmdEndRendering(c);
@@ -460,6 +463,7 @@ struct RefProgram {
 		const auto t0 = NowMs();
 		if (const auto r = vkQueueSubmit(vk.queue, 1, &si, fence); r != VK_SUCCESS) Stop(4, "R submit " + std::to_string(int(r)));
 		if (const auto r = vkWaitForFences(vk.dev, 1, &fence, VK_TRUE, uint64_t(CbTimeoutMs) * 1000 * 1000); r != VK_SUCCESS) Stop(r == VK_TIMEOUT ? 5 : 4, "R wait " + std::to_string(int(r)));
+		if (g_probe_times) std::printf("   R %u x %u: %llu ms submit to fence\n", g_probe_size, g_probe_size, NowMs() - t0), std::fflush(stdout);
 		if (probe && NowMs() - t0 > ProbeMs) return error = "R probe slow: " + std::to_string(NowMs() - t0) + " ms", false;
 		const auto words = [](const void* p, size_t bytes) {
 			std::vector<uint32_t> v(bytes / 4);
@@ -467,7 +471,7 @@ struct RefProgram {
 			return v;
 		};
 		for (const auto& b: backs) out.push_back({b.name, true, false, words(static_cast<uint8_t*>(readback.p) + b.at, b.bytes)});
-		if (stride != 0) out.push_back({compute ? "site" : "vertex", !compute, false, words(capture.p, capture.size)});
+		if (stride != 0) out.push_back({f.model != 0 ? "site" : "vertex", f.model == 0, false, words(capture.p, capture.size)});
 		for (auto& [slot, b]: bufs) {
 			if (f.written.contains(slot.first)) {
 				const uint32_t kind = slot.first % 58u;
@@ -497,6 +501,7 @@ struct Mt {
 	id<MTLCommandQueue> queue;
 	id<MTLBuffer>       table = nil, page = nil;
 	NSUInteger          math  = 1;
+	bool                precise = false; // --precise: Metal's precise sin, log2 ... (what is only noise?)
 };
 
 struct NewProgram {
@@ -515,6 +520,7 @@ struct NewProgram {
 		o.languageVersion    = MTLLanguageVersion3_2;
 		o.mathMode           = static_cast<MTLMathMode>(mt.math);
 		o.preserveInvariance = YES;
+		if (mt.precise) o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
 		NSError*       e = nil;
 		id<MTLLibrary> l = [mt.dev newLibraryWithSource:@(text.c_str()) options:o error:&e];
 		if (l == nil) error = std::string("msl: ") + e.localizedDescription.UTF8String;
@@ -717,7 +723,7 @@ struct NewProgram {
 					[e setFragmentBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
 					[e setViewport:(MTLViewport) {0, double(Size), double(Size), -double(Size), 0, 1}];
 					[e setFrontFacingWinding:MTLWindingCounterClockwise];
-					if (probe) [e setScissorRect:(MTLScissorRect) {0, 0, 4, 4}];
+					if (probe) [e setScissorRect:(MTLScissorRect) {0, 0, g_probe_size, g_probe_size}];
 					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 				} else {
 					[e setVertexBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
@@ -746,6 +752,7 @@ struct NewProgram {
 			[cb commit];
 			if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, int64_t(CbTimeoutMs) * int64_t(NSEC_PER_MSEC))) != 0) Stop(5, "P command buffer timeout");
 			if (cb.status == MTLCommandBufferStatusError) Stop(4, std::string("P gpu error: ") + cb.error.localizedDescription.UTF8String);
+			if (g_probe_times) std::printf("   P %u x %u: %.2f ms GPU\n", g_probe_size, g_probe_size, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0), std::fflush(stdout);
 			if (const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; probe && ms > ProbeMs) return error = "P probe slow: " + std::to_string(int(ms)) + " ms", false;
 			const auto words = [](const void* p, size_t bytes) {
 				std::vector<uint32_t> v(bytes / 4);
@@ -753,7 +760,7 @@ struct NewProgram {
 				return v;
 			};
 			for (const auto& b: backs) out.push_back({b.name, true, false, words(b.b.contents, b.b.length)});
-			if (capture != nil) out.push_back({f.model == 5 ? "site" : "vertex", f.model != 5, false, words(capture.contents, capture.length)});
+			if (capture != nil) out.push_back({f.model != 0 ? "site" : "vertex", f.model == 0, false, words(capture.contents, capture.length)});
 			for (auto& [s, b]: bufs) {
 				if (f.written.contains(s.first)) {
 					const uint32_t kind = s.first % 58u;
@@ -797,6 +804,8 @@ int main(int argc, char** argv) {
 	std::vector<uint32_t>    flag_sets = {0x700, 0};
 	std::string              out_path, pass_path, inflight; // inflight: file naming the module on the GPU
 	std::string              inputs_dir;
+	bool                     probe_only = false;
+	Watch                    watch; // --watch: triage of one compute module
 	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget;
 	Mt                       mt;
 	for (int i = 1; i < argc; i++) {
@@ -815,12 +824,19 @@ int main(int argc, char** argv) {
 		else if (a == "--math") mt.math = std::stoul(next());
 		else if (a == "--capture-vs") pass_path = next();
 		else if (a == "--inflight") inflight = next();
+		else if (a == "--precise") mt.precise = true;
+		else if (a == "--watch") std::sscanf(next().c_str(), "%u,%u,%u", &watch.lo, &watch.hi, &watch.count); // lo,hi,count
+		else if (a == "--probe-size") g_probe_size = uint32_t(std::clamp(std::stoul(next()), 1ul, 32ul));
+		else if (a == "--probe-only") probe_only = g_probe_times = true; // only the 4x4 / one group runs, to find what hangs
 		else if (a == "--inputs") inputs_dir = next(); // captured inputs: <dir>/<module>.inp
 		else if (a == "--budget") budget = std::stoul(next());
 		else if (a == "--out") out_path = next();
-		else files.push_back(a);
+		else if (a.starts_with("--")) {
+			std::fprintf(stderr, "unknown option %s\n", a.c_str());
+			return 2;
+		} else files.push_back(a);
 	}
-	mt.dev   = MTLCreateSystemDefaultDevice();
+	mt.dev  = MTLCreateSystemDefaultDevice();
 	mt.queue = [mt.dev newCommandQueue];
 	Vk vk;
 	if (!vk.Init()) {
@@ -848,9 +864,14 @@ int main(int argc, char** argv) {
 			continue;
 		}
 		uint32_t                 stride = 0, capture = 0; // capture: dwords both sides note their stores in
+		if (f.model == 4 && watch.count != 0) {
+			watch.ids.clear(), watch.index.clear();
+			capture = CaptureCompute(w, CaptureBinding, 32, 1, &watch) * 8 * 32 * 32; // (the target's pixels)
+		}
 		if (f.model == 5) {
 			const uint32_t local = f.local[0] * f.local[1] * f.local[2];
-			capture = CaptureCompute(w, CaptureBinding, Groups[0], local) * 8 * local * Groups[0] * Groups[1];
+			watch.ids.clear(), watch.index.clear();
+			capture = CaptureCompute(w, CaptureBinding, Groups[0], local, watch.count != 0 ? &watch : nullptr) * 8 * local * Groups[0] * Groups[1];
 		}
 		std::vector<std::string> names;
 		if (f.model == 0) {
@@ -906,16 +927,28 @@ int main(int argc, char** argv) {
 					prof = "real";
 					seed = uint32_t(profile) * 10 + s;
 				}
-				Outputs ra, rb;
-				bool       safe = ref.Run(in, ra, true);
+				// What is on the GPU now, for the skip list's reason should this process end here.
+				const auto mark = [&](const std::string& what) {
+					if (!inflight.empty()) std::ofstream(inflight) << name << "\n" << prof << " seed " << seed << " " << what << "\n";
+				};
+				const auto flag_name = [&](size_t k) { return "P flags " + Hex(flag_sets[k], 3); };
+				Outputs    ra, rb;
+				mark("R probe");
+				bool safe = ref.Run(in, ra, true);
 				if (!safe) skip(ref.error);
 				for (size_t k = 0; safe && k < news.size(); k++) {
 					if (news[k]->cpso == nil && news[k]->rpso == nil) continue; // same text as another
+					mark(flag_name(k) + " probe");
 					safe = news[k]->Run(in, rb, true);
 					if (!safe) skip(news[k]->error);
 				}
 				rb.clear();
 				if (!safe) continue;
+				if (probe_only) {
+					std::printf("%s %s seed %u: probes done\n", name.c_str(), prof, seed);
+					continue;
+				}
+				mark("R");
 				if (!ref.Run(in, ra) || (f.model == 5 && !ref.Run(in, rb))) {
 					skip("R run: " + ref.error);
 					continue;
@@ -926,11 +959,32 @@ int main(int argc, char** argv) {
 				for (size_t k = 0; k < news.size(); k++) {
 					size_t same = k;
 					for (size_t q = 0; q < k; q++) if (news[q]->msl == news[k]->msl) same = q;
+					mark(flag_name(k));
 					if (same != k) {
 						outs[k] = outs[same];
 					} else if (!news[k]->Run(in, outs[k])) {
 						skip("P run: " + news[k]->error);
 						continue;
+					}
+					if (watch.count != 0 && f.model != 0) {
+						// Per watched result: invocations that got there on both sides / on one, and with other values.
+						const uint32_t ns = uint32_t(watch.ids.size());
+						std::printf("%s %s s%u f%x: %u candidates, %u watched\n", name.c_str(), prof, seed, flag_sets[k], watch.candidates, ns);
+						for (size_t o = 0; o < ra.size(); o++) {
+							if (ra[o].name != "site" || o >= outs[k].size()) continue;
+							for (uint32_t s = 0; s < ns; s++) {
+								uint32_t both = 0, one = 0, differ = 0, er = 0, ep = 0;
+								for (size_t q = s; q * 8 + 7 < ra[o].words.size(); q += ns) {
+									const bool x = ra[o].words[q * 8] == 1, y = outs[k][o].words[q * 8] == 1;
+									both += x && y, one += x != y;
+									const uint32_t rv = ra[o].words[q * 8 + 4], pv = outs[k][o].words[q * 8 + 4];
+									if (x && y && rv != pv) {
+										if (differ++ == 0) er = rv, ep = pv;
+									}
+								}
+								if (differ != 0 || one != 0) std::printf("   #%u %%%u: both %u one-sided %u differ %u  R %08x %g  P %08x %g\n", watch.index[s], watch.ids[s], both, one, differ, er, double(std::bit_cast<float>(er)), ep, double(std::bit_cast<float>(ep)));
+							}
+						}
 					}
 					Cmp      c, ign;
 					uint64_t unstable = 0, cleared = 0, changed = 0;

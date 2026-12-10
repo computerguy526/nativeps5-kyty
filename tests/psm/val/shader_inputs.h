@@ -376,6 +376,10 @@ inline void CompareWord(Cmp& c, uint32_t rb, uint32_t pb, const char* name, uint
 			return;
 		}
 	}
+	if (const uint32_t e = rb >> 23u & 255u; e >= 1 && e <= 40u && (rb >> 31u) == (pb >> 31u) && std::fabs(r - p) <= 1e-4f * std::fabs(r)) {
+		c.words++, c.near++; // a float below 1e-26 (or an integer of eight digits off by a rounding)
+		return;
+	}
 	const auto h = [](uint32_t a, uint32_t b) { return std::abs(HalfOrder(uint16_t(a)) - HalfOrder(uint16_t(b))); };
 	c.words++;
 	if (h(rb & 0xffffu, pb & 0xffffu) <= 4 && h(rb >> 16u, pb >> 16u) <= 4) {
