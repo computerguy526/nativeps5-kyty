@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
@@ -56,6 +57,9 @@ struct State {
 	id<MTLBlitCommandEncoder>    blit    = nil;
 	CAMetalLayer*                layer   = nil;
 	id<MTLRenderPipelineState>   present_pipeline = nil;
+	id<MTLRenderPipelineState>   present_pq_pipeline = nil; // an HDR10 display buffer
+	PqToSdr                      pq_to_sdr;
+	bool                         present_pq = false; // the frame being shown is one
 	id<MTLSamplerState>          present_sampler  = nil;
 	bool                         ready = false;
 	bool                         hooks_sync = true; // psmsync encoder fences
@@ -119,17 +123,8 @@ void StartWatchdog() {
 }
 
 void BuildPresentPipeline() {
-	static NSString* const source =
-	    @"#include <metal_stdlib>\n"
-	     "using namespace metal;\n"
-	     "struct V { float4 pos [[position]]; float2 uv; };\n"
-	     "vertex V psm_present_vs(uint vid [[vertex_id]]) {\n"
-	     "  V o; float2 p = float2(float((vid << 1) & 2), float(vid & 2));\n"
-	     "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
-	     "fragment float4 psm_present_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
-	     "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n";
 	NSError*       error = nil;
-	id<MTLLibrary> lib   = [g.device newLibraryWithSource:source options:nil error:&error];
+	id<MTLLibrary> lib   = [g.device newLibraryWithSource:@(PresentShaderSource) options:nil error:&error];
 	if (lib == nil) {
 		PSM_LOG("present shader failed: %s", error.localizedDescription.UTF8String);
 		return;
@@ -142,6 +137,12 @@ void BuildPresentPipeline() {
 	if (g.present_pipeline == nil) {
 		PSM_LOG("present pipeline failed: %s", error.localizedDescription.UTF8String);
 	}
+	desc.fragmentFunction = [lib newFunctionWithName:@"psm_present_pq_fs"];
+	g.present_pq_pipeline = [g.device newRenderPipelineStateWithDescriptor:desc error:&error];
+	if (g.present_pq_pipeline == nil) {
+		PSM_LOG("HDR present pipeline failed: %s", error.localizedDescription.UTF8String);
+	}
+	g.pq_to_sdr = PqToSdrFromEnv();
 	MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
 	sampler.minFilter             = MTLSamplerMinMagFilterLinear;
 	sampler.magFilter             = MTLSamplerMinMagFilterLinear;
@@ -233,6 +234,15 @@ void PerfLine() {
 }
 
 // 960x540 top-down BGRA BMP of `texture` (read back through a scaled copy).
+void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
+	if (g.present_pq && g.present_pq_pipeline != nil) {
+		[encoder setRenderPipelineState:g.present_pq_pipeline];
+		[encoder setFragmentBytes:&g.pq_to_sdr length:sizeof(g.pq_to_sdr) atIndex:0];
+	} else {
+		[encoder setRenderPipelineState:g.present_pipeline];
+	}
+}
+
 void DumpFrame(id<MTLTexture> source) {
 	if (g.dump_left <= 0 || source == nil) {
 		return;
@@ -258,7 +268,7 @@ void DumpFrame(id<MTLTexture> source) {
 	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
 	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-	[enc setRenderPipelineState:g.present_pipeline];
+	SetPresentPipeline(enc);
 	[enc setFragmentTexture:source atIndex:0];
 	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -694,7 +704,7 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderBegin(enc);
 				}
 				if (texture != nil) {
-					[enc setRenderPipelineState:g.present_pipeline];
+					SetPresentPipeline(enc);
 					[enc setFragmentTexture:texture atIndex:0];
 					[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 					[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -716,9 +726,17 @@ void PresentTexture(id<MTLTexture> texture) {
 }
 
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t guest_format, bool swap_red_blue) {
+                        uint32_t guest_format, bool swap_red_blue, bool hdr) {
 	(void)pitch;
 	(void)guest_format;
+	static const bool convert = PqToSdrEnabled();
+	g.present_pq              = hdr && convert;
+	static bool said = false;
+	if (g.present_pq && !said) {
+		said = true;
+		PSM_LOG("present: HDR10 display buffer converted to SDR (white %.0f nits, peak %.0f)",
+		        g.pq_to_sdr.white_nits, g.pq_to_sdr.peak_nits);
+	}
 	id<MTLTexture> texture = EnvBool("NPS5_PSM_PRESENT_RAW", false)
 	                             ? FindFlipSource(address, width, height)
 	                             : DisplayView(address, swap_red_blue);

@@ -317,7 +317,7 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>()) {
 Presenter::~Presenter() = default;
 
 // Recording (GPU) thread, at the flip packet: the frame is shown right here.
-Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool, bool) {
+Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool hdr, bool) {
 	auto& frame   = m_impl->Take();
 	frame.address = info.data.address;
 	frame.width   = info.extent.width;
@@ -328,7 +328,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	const bool swap = info.pixel_format == vk::Format::eB8G8R8A8Srgb ||
 	                  info.pixel_format == vk::Format::eA2R10G10B10UnormPack32 || info.bgra16;
 	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format,
-	                        swap);
+	                        swap, hdr);
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }

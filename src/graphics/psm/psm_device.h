@@ -41,8 +41,9 @@ void               NoteDispatch(const char* what);
 void               EndDispatch();
 
 // Flip: shows the guest display buffer (seam, from the EOP flip path). width/height of the buffer.
+// hdr: it holds HDR10 (PQ), converted for the SDR window unless KYTY_HDR_TO_SDR=0.
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t guest_format, bool swap_red_blue = false);
+                        uint32_t guest_format, bool swap_red_blue = false, bool hdr = false);
 
 #ifdef __OBJC__
 [[nodiscard]] id<MTLDevice>       Device() noexcept;       // any thread
