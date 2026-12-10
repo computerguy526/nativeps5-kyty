@@ -489,6 +489,45 @@ struct PendingWrite {
 UnfairLock                g_pending_lock;
 std::vector<PendingWrite> g_pending;
 uint32_t                  g_pending_slot[64] {};
+uint64_t                  g_pending_done = 0; // completed writes up to here are dropped
+// Lock-free answers for GpuWriteTick (thousands of CPU reads a frame): the newest pending tick, and
+// one bit per MiB (modulo 1 GiB) that a pending write touches. Both only ever err towards "ask".
+std::atomic<uint64_t> g_pending_newest {0};
+constexpr uint32_t    FilterWords = 16;
+std::atomic<uint64_t> g_pending_filter[FilterWords] {};
+
+// Calls fn(word, bits) for the filter words of [lo, hi); false: the range covers all of it.
+template <typename Fn>
+bool ForEachFilterWord(uint64_t lo, uint64_t hi, Fn&& fn) {
+	const uint64_t first = lo >> 20u, last = (hi - 1) >> 20u;
+	if (last - first >= FilterWords * 64u) return false;
+	for (uint64_t at = first; at <= last;) {
+		const uint64_t stop = std::min(last, at | 63u);
+		const uint64_t n    = stop - at + 1;
+		const uint64_t bits = (n == 64 ? ~uint64_t {0} : (uint64_t {1} << n) - 1) << (at & 63u);
+		fn(uint32_t(at >> 6u) % FilterWords, bits);
+		at = stop + 1;
+	}
+	return true;
+}
+
+// Drops the writes of completed ticks. g_pending_lock held.
+void PrunePending(uint64_t done) {
+	if (done <= g_pending_done) return;
+	g_pending_done = done;
+	if (std::erase_if(g_pending, [&](const PendingWrite& w) { return w.tick <= done; }) == 0) return;
+	uint64_t filter[FilterWords] {};
+	for (const auto& w: g_pending) {
+		if (!ForEachFilterWord(w.lo, w.hi, [&](uint32_t i, uint64_t bits) { filter[i] |= bits; })) {
+			std::fill(std::begin(filter), std::end(filter), ~uint64_t {0});
+			break;
+		}
+	}
+	// Whole words, each covering every live write: a reader never misses one.
+	for (uint32_t i = 0; i < FilterWords; i++) {
+		g_pending_filter[i].store(filter[i], std::memory_order_release);
+	}
+}
 
 // --- uploads (recording thread) -------------------------------------------------------------------
 struct Chunk {
@@ -752,26 +791,41 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 	if (bumped) g_epoch.fetch_add(1, std::memory_order_acq_rel);
 
 	const uint64_t tick = Tick();
-	const uint64_t hi   = address + size;
+	const uint64_t hi   = size < AddressLimit - address ? address + size : AddressLimit;
 	const Guard    lock(g_pending_lock);
-	auto&          slot = g_pending_slot[((address >> 8u) ^ size) & 63u];
+	PrunePending(DoneTick());
+	if (!ForEachFilterWord(address, hi, [](uint32_t i, uint64_t bits) {
+		    g_pending_filter[i].fetch_or(bits, std::memory_order_acq_rel);
+	    })) {
+		for (auto& word: g_pending_filter) word.store(~uint64_t {0}, std::memory_order_release);
+	}
+	auto& slot = g_pending_slot[((address >> 8u) ^ size) & 63u];
 	if (slot < g_pending.size() && g_pending[slot].lo == address && g_pending[slot].hi == hi) {
 		g_pending[slot].tick = tick;
-		return;
+	} else {
+		slot = uint32_t(g_pending.size());
+		g_pending.push_back({address, hi, tick});
 	}
-	if (g_pending.size() >= 512) {
-		const uint64_t done = DoneTick();
-		std::erase_if(g_pending, [&](const PendingWrite& w) { return w.tick <= done; });
+	if (tick > g_pending_newest.load(std::memory_order_relaxed)) {
+		g_pending_newest.store(tick, std::memory_order_release);
 	}
-	slot = uint32_t(g_pending.size());
-	g_pending.push_back({address, hi, tick});
 }
 
 uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
+	if (size == 0 || address >= AddressLimit) return 0;
 	const uint64_t done = DoneTick();
-	const uint64_t hi   = address + size;
-	uint64_t       tick = 0;
-	const Guard    lock(g_pending_lock);
+	if (g_pending_newest.load(std::memory_order_acquire) <= done) return 0;
+	const uint64_t hi  = size < AddressLimit - address ? address + size : AddressLimit;
+	bool           hit = false;
+	if (ForEachFilterWord(address, hi, [&](uint32_t i, uint64_t bits) {
+		    hit |= (g_pending_filter[i].load(std::memory_order_acquire) & bits) != 0;
+	    }) &&
+	    !hit) {
+		return 0;
+	}
+	uint64_t    tick = 0;
+	const Guard lock(g_pending_lock);
+	PrunePending(done);
 	for (const auto& w: g_pending) {
 		if (w.tick > done && w.tick > tick && w.lo < hi && address < w.hi) tick = w.tick;
 	}

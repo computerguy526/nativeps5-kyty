@@ -189,6 +189,57 @@ void TestGpuCopy(Gpu& gpu) {
 	CHECK(!M::ReadbackRange(Base + 50 * MB, 16));
 }
 
+// The lock-free answers of GpuWriteTick never hide a pending write.
+void TestPendingWrites() {
+	const uint64_t at = Base + (uint64_t {3} << 30u);
+	g_done            = g_tick.load() - 1;
+	CHECK(M::GpuWriteTick(at, 4096) == 0);
+	const uint64_t t1 = g_tick;
+	M::MarkGpuWritten(at + 1000, 24);                      // tick t1
+	M::MarkGpuWritten(at + 63 * MB + MB - 8, 2 * MB + 16); // over filter words
+	g_tick = t1 + 1;
+	M::MarkGpuWritten(at + 1000, 24); // the same range again, tick t1 + 1
+	M::MarkGpuWritten(at + 300 * MB, 4);
+	CHECK(M::GpuWriteTick(at + 1023, 1) == t1 + 1);
+	CHECK(M::GpuWriteTick(at + 1024, 1) == 0);
+	CHECK(M::GpuWriteTick(at + 999, 1) == 0 && M::GpuWriteTick(at, 4096) == t1 + 1);
+	CHECK(M::GpuWriteTick(at + 64 * MB - 8, 1) == t1 && M::GpuWriteTick(at + 66 * MB + 7, 1) == t1);
+	CHECK(M::GpuWriteTick(at + 66 * MB + 8, MB) == 0);
+	CHECK(M::GpuWriteTick(at + 65 * MB, 4) == t1);
+	CHECK(M::GpuWriteTick(at + 300 * MB + (uint64_t {1} << 30u), 4) == 0); // same filter bit, other memory
+	CHECK(M::GpuWriteTick(at, uint64_t {4} << 30u) == t1 + 1);              // wider than the filter
+	g_done = t1; // the first tick completed: only its writes go
+	CHECK(M::GpuWriteTick(at + 65 * MB, 4) == 0);
+	CHECK(M::GpuWriteTick(at + 1000, 4) == t1 + 1 && M::GpuWriteTick(at + 300 * MB, 4) == t1 + 1);
+	g_done = t1 + 1;
+	CHECK(M::GpuWriteTick(at, uint64_t {4} << 30u) == 0);
+	// a write wider than the filter
+	g_tick = t1 + 2;
+	M::MarkGpuWritten(at, uint64_t {2} << 30u);
+	CHECK(M::GpuWriteTick(at + 1777 * MB, 4) == t1 + 2 && M::GpuWriteTick(at - MB, 4) == 0);
+	g_done = t1 + 2;
+	g_tick = t1 + 3;
+	// many writes of one open tick, at random places: each is found, its neighbours are not
+	bool good = true;
+	for (uint64_t i = 0; i < 2000; i++) M::MarkGpuWritten(at + i * 1234568, 64);
+	for (uint64_t i = 0; i < 2000; i++) {
+		good &= M::GpuWriteTick(at + i * 1234568 + 60, 4) == t1 + 3;
+		good &= M::GpuWriteTick(at + i * 1234568 + 64, 4) == 0;
+	}
+	CHECK(good);
+	const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t       sum   = 0;
+	g_done               = t1 + 3;
+	g_tick               = t1 + 4;
+	for (uint64_t i = 0; i < 200; i++) M::MarkGpuWritten(at + i * 65536, 64); // 13 MiB of writes
+	for (uint64_t i = 0; i < 100000; i++) sum += M::GpuWriteTick(Base + (i % 512) * 4096, 64);
+	std::printf("pending writes: %.1f ns a query with 200 pending (%llu)\n",
+	            double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e5, sum);
+	CHECK(sum == 0);
+	g_done = t1 + 4;
+	g_tick = t1 + 5;
+}
+
 void TestVersions(Gpu& gpu) {
 	const uint64_t t = Base + 8 * MB;
 	Fill(t, MB, 3);
@@ -472,6 +523,7 @@ PSM_TEST(guest_memory) {
 	const auto start = Footprint();
 	TestResolve();
 	TestGpuCopy(gpu);
+	TestPendingWrites();
 	TestVersions(gpu);
 	TestUnmap(gpu);
 	const auto before_bda = Footprint();
