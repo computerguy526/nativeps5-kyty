@@ -2,6 +2,7 @@
 // psm-flags: -framework AppKit
 // The settings keys' messages (psm_messages.h): the layers of a view. No window, no GPU.
 
+#include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_messages.h"
 #include "psm_test.h"
@@ -9,6 +10,16 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include <cstddef>
+#include <span>
+#include <string_view>
+
+namespace Libs::Graphics {
+bool PerformanceOverlayEnabled() noexcept;
+void TogglePerformanceOverlay() noexcept;
+void TogglePerformanceOverlayDetails() noexcept;
+void NotifyTrophyUnlocked(std::string_view name, int32_t grade, std::span<const std::byte> icon);
+} // namespace Libs::Graphics
 namespace Libs::Graphics { // what the messages ask for (sceneSkip.cpp, psm_seam.mm)
 namespace SceneSkip {
 bool   KeysEnabled() noexcept { return false; }
@@ -21,6 +32,10 @@ size_t PanelView(PanelText*, size_t, float&) { return 0; }
 } // namespace SceneSkip
 namespace Psm {
 CAMetalLayer* Layer() noexcept { return nil; }
+Counters&     GetCounters() noexcept {
+	static Counters counters;
+	return counters;
+}
 } // namespace Psm
 } // namespace Libs::Graphics
 
@@ -83,6 +98,47 @@ PSM_TEST(the_panel_lists_its_lines) {
 	PSM_EQ(box.sublayers.count, NSUInteger {3});
 	PSM_CHECK([TextOf(box, 0) isEqualToString:@"Scenery keys"] && TextOf(box, 2).length == 0);
 	PSM_CHECK(box.frame.origin.x < 40 && CGRectGetMaxY(box.frame) < 720);
+}
+
+PSM_TEST(speed_and_trophy_at_the_top_right) {
+	auto*          root = Root();
+	Messages::View view;
+	std::strcpy(view.speed[0], "28.6 fps");
+	std::strcpy(view.trophy[0], "Trophy earned");
+	std::strcpy(view.trophy[1], "A name");
+	Messages::Show(root, view);
+	PSM_EQ(root.sublayers.count, NSUInteger {3});
+	const auto speed = root.sublayers[1].frame, trophy = root.sublayers[2].frame;
+	PSM_CHECK(CGRectGetMaxX(speed) < 1280 && CGRectGetMaxX(speed) > 1240 && CGRectGetMaxY(speed) < 720);
+	PSM_CHECK(CGRectGetMaxY(trophy) < CGRectGetMinY(speed)); // below it
+	PSM_CHECK([TextOf(root.sublayers[2], 1) isEqualToString:@"A name"]);
+	view.speed[0][0] = 0;
+	Messages::Show(root, view);
+	PSM_EQ(root.sublayers.count, NSUInteger {2});
+	PSM_CHECK(CGRectGetMaxY(root.sublayers[1].frame) > 690);
+}
+
+PSM_TEST(the_rate_is_of_the_last_half_second) {
+	Messages::Speed speed;
+	PSM_CHECK(!speed.Update(100, 10.0) && speed.fps == 0);
+	PSM_CHECK(!speed.Update(110, 10.4));
+	PSM_CHECK(speed.Update(115, 10.5));
+	PSM_NEAR(speed.fps, 30.0, 1e-9);
+	PSM_CHECK(speed.Update(145, 11.5));
+	PSM_NEAR(speed.fps, 30.0, 1e-9);
+	speed.Reset();
+	PSM_CHECK(!speed.Update(1000, 60.0));
+}
+
+PSM_TEST(f2_and_a_trophy_do_not_need_a_window) {
+	PSM_CHECK(!PerformanceOverlayEnabled());
+	TogglePerformanceOverlay();
+	PSM_CHECK(PerformanceOverlayEnabled());
+	TogglePerformanceOverlayDetails();
+	PSM_CHECK(PerformanceOverlayEnabled());
+	TogglePerformanceOverlay();
+	PSM_CHECK(!PerformanceOverlayEnabled());
+	NotifyTrophyUnlocked("A name", 1, {});
 }
 
 PSM_TEST_MAIN()

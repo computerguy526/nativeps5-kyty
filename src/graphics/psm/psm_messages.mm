@@ -2,6 +2,7 @@
 
 #include "graphics/psm/psm_messages.h"
 
+#include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 
 #import <AppKit/AppKit.h>
@@ -9,6 +10,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace Libs::Graphics::Psm::Messages {
@@ -16,6 +23,23 @@ namespace Libs::Graphics::Psm::Messages {
 namespace {
 
 NSString* const Name = @"psm message";
+
+constexpr double TrophySeconds = 6.0;
+
+struct State {
+	std::atomic<bool> speed {false}, details {false};
+	std::mutex        mutex; // the trophy
+	std::string       trophy;
+	double            trophy_until = 0;
+};
+State& S() {
+	static auto* state = new State;
+	return *state;
+}
+
+double Now() {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 NSColor* Colour(SceneSkip::PanelKind kind) {
 	using K         = SceneSkip::PanelKind;
@@ -82,7 +106,27 @@ void Tick() {
 	if (SceneSkip::PanelWanted()) {
 		view.panel_lines = SceneSkip::PanelView(view.panel, SceneSkip::kPanelMaxLines, view.panel_alpha);
 	}
-	const bool any = view.toast_alpha > 0 || view.panel_lines != 0;
+	auto&         state = S();
+	static Speed  speed;
+	if (state.speed.load(std::memory_order_relaxed)) {
+		(void)speed.Update(GetCounters().presents.load(std::memory_order_relaxed), Now());
+		std::snprintf(view.speed[0], sizeof(view.speed[0]), "%.1f fps", speed.fps);
+		if (state.details.load(std::memory_order_relaxed) && speed.fps > 0) {
+			std::snprintf(view.speed[1], sizeof(view.speed[1]), "%.1f ms a frame, direct Metal", 1000.0 / speed.fps);
+		}
+	} else {
+		speed.Reset();
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (!state.trophy.empty() && Now() < state.trophy_until) {
+			std::snprintf(view.trophy[0], sizeof(view.trophy[0]), "Trophy earned");
+			std::snprintf(view.trophy[1], sizeof(view.trophy[1]), "%s", state.trophy.c_str());
+		} else {
+			state.trophy.clear();
+		}
+	}
+	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0;
 	if (any || std::exchange(shown, any)) {
 		shown = any;
 		Show(over, view);
@@ -123,14 +167,25 @@ void Show(CALayer* root, const View& view) {
 		box.position = CGPointMake(16 * f, size.height - box.bounds.size.height - 16 * f);
 		[root addSublayer:box];
 	}
+	CGFloat top = size.height - 16 * f; // top right, one below the other
+	for (const auto& [lines_of, colour]: {std::pair {view.speed, NSColor.whiteColor}, std::pair {view.trophy, NSColor.whiteColor}}) {
+		if (lines_of[0][0] == 0) {
+			continue;
+		}
+		auto* lines = [NSMutableArray arrayWithObject:Line(lines_of[0], 18 * f, colour)];
+		if (lines_of[1][0] != 0) {
+			[lines addObject:Line(lines_of[1], 15 * f, Colour(SceneSkip::PanelKind::Heading))];
+		}
+		auto* box    = Box(lines, 10 * f, scale, 1.0f);
+		box.position = CGPointMake(size.width - box.bounds.size.width - 16 * f, top - box.bounds.size.height);
+		top          = box.position.y - 8 * f;
+		[root addSublayer:box];
+	}
 	[CATransaction commit];
 }
 
-void FrameEnd() {
+static void Start() {
 	static const bool started = [] {
-		if (!SceneSkip::KeysEnabled() && !SceneSkip::PhysKeyEnabled() && !SceneSkip::PatchKeyEnabled()) {
-			return false;
-		}
 		dispatch_async(dispatch_get_main_queue(), ^{
 			static dispatch_source_t timer = nil;
 			timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -146,4 +201,44 @@ void FrameEnd() {
 	(void)started;
 }
 
+void FrameEnd() {
+	static const bool keys =
+	    SceneSkip::KeysEnabled() || SceneSkip::PhysKeyEnabled() || SceneSkip::PatchKeyEnabled();
+	if (keys) {
+		Start();
+	}
+}
+
 } // namespace Libs::Graphics::Psm::Messages
+
+// The front end's calls (presentation/performanceOverlay.h, systemOverlay.h).
+namespace Libs::Graphics {
+
+bool PerformanceOverlayEnabled() noexcept {
+	return Psm::Messages::S().speed.load(std::memory_order_relaxed);
+}
+void TogglePerformanceOverlay() noexcept {
+	auto& s = Psm::Messages::S();
+	s.speed.store(!s.speed.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	Psm::Messages::Start();
+}
+void TogglePerformanceOverlayDetails() noexcept {
+	auto& s = Psm::Messages::S();
+	s.details.store(!s.speed.load(std::memory_order_relaxed) || !s.details.load(std::memory_order_relaxed),
+	                std::memory_order_relaxed);
+	s.speed.store(true, std::memory_order_relaxed);
+	Psm::Messages::Start();
+}
+void PerformanceOverlayRecordFlip(uint32_t, uint32_t) noexcept {}
+
+void NotifyTrophyUnlocked(std::string_view name, int32_t /*grade*/, std::span<const std::byte> /*icon*/) {
+	{
+		auto&            s = Psm::Messages::S();
+		std::scoped_lock lock(s.mutex);
+		s.trophy       = name;
+		s.trophy_until = Psm::Messages::Now() + Psm::Messages::TrophySeconds;
+	}
+	Psm::Messages::Start();
+}
+
+} // namespace Libs::Graphics
