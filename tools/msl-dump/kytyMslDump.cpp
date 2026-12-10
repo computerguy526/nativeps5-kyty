@@ -5,7 +5,8 @@
 //   [--out F.metal] [--manifest F.json (T2 binding manifest)]
 //   [--mode M (emitter mode of a Metal list row: fix6+vsperf, xf=7 ...;
 //   [--pin OFF[,OFF...]:HEXVAL] (vertex: the nps5 foliage still variant, offline check)
-//   [--wind-steps OFF:N] (vertex: the nps5 wind detail variant, N = 1..3, offline check)
+//   [--wind-steps OFF:N]... (vertex: the nps5 wind detail variant, offline check:
+//    N = 1..2 the step count at that offset, 3 = the wind factor there is 0)
 //   [--wind OPS] (vertex: the nps5 foliage fast wind variant, e.g. nostore,1w=0x; offline check)
 //   --dis (RDNA2 disassembly of the picked source instead of MSL; without --hash/--index: every source)
 //   --mode-list)] kyty_msl_dump
@@ -288,7 +289,7 @@ uint32_t g_loop_cap = 1u << 18u;
 uint32_t g_pin_count = 0; // --pin OFF[,OFF...]:VAL (nps5 foliage still)
 uint16_t g_pin_offsets[4] = {};
 uint32_t g_pin_value = 0;
-uint32_t g_steps_pin = 0; // --wind-steps OFF:N (nps5 wind detail, windSteps.h PinWord)
+std::vector<uint16_t> g_steps_pins; // --wind-steps OFF:N (nps5 wind detail, windSteps.h PinWord)
 // --wind OPS (nps5 foliage fast wind, offline check): the foliage table's op list, e.g.
 // nostore,1w=0x,2x=0y,2y=0z (renderer/foliageLever.h ParseOps).
 uint32_t g_wind_ops = 0;
@@ -317,9 +318,9 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
         vinfo.cb_pin_offsets[j] = g_pin_offsets[j];
       vinfo.cb_pin_value = g_pin_value;
     }
-    if (g_steps_pin != 0 && vinfo.cb_pin_count < 4u)
-      vinfo.cb_pin_offsets[vinfo.cb_pin_count++] =
-          static_cast<uint16_t>(g_steps_pin);
+    for (const auto pin : g_steps_pins)
+      if (vinfo.cb_pin_count < 4u)
+        vinfo.cb_pin_offsets[vinfo.cb_pin_count++] = pin;
     if (g_wind_ops != 0) {
       vinfo.wind_ops = g_wind_ops;
       vinfo.wind_alias_count = g_wind_alias.count;
@@ -443,8 +444,8 @@ int Translate(const Src &s, const char *out_path, bool comments, uint32_t lanes,
       code,
       s.stage == static_cast<uint32_t>(ShaderType::Vertex) ? &vinfo : nullptr,
       steps_code);
-  if (g_steps_pin != 0 && steps_code.empty())
-    std::fprintf(stderr, "--wind-steps: no step count load at that offset\n");
+  if (!g_steps_pins.empty() && steps_code.empty())
+    std::fprintf(stderr, "--wind-steps: no such load in this program\n");
   auto translated = SR::TranslateProgram(words, options);
   if (translated.skip_dispatch) {
     std::fprintf(stderr, "skip_dispatch (unsupported call)\n");
@@ -626,12 +627,12 @@ int main(int argc, char **argv) {
       char *end = nullptr;
       const auto o = std::strtoul(argv[++i], &end, 0);
       const auto n = *end == ':' ? std::strtoul(end + 1, nullptr, 10) : 0;
-      if (n < 1 || n > WindSteps::kMaxSteps || o % 4 != 0 || o >= 0x10000) {
-        std::fprintf(stderr, "--wind-steps OFF:N (N = 1..3)\n");
+      if (n < 1 || n > WindSteps::kFactorCode || o % 4 != 0 || o >= 0x10000) {
+        std::fprintf(stderr, "--wind-steps OFF:N (N = 1..2 steps, 3 = factor 0)\n");
         return 2;
       }
-      g_steps_pin = WindSteps::PinWord(static_cast<uint32_t>(o),
-                                       static_cast<uint32_t>(n));
+      g_steps_pins.push_back(static_cast<uint16_t>(WindSteps::PinWord(
+          static_cast<uint32_t>(o), static_cast<uint32_t>(n))));
     } else if (a == "--wind" && i + 1 < argc) {
       if (!Libs::Graphics::FoliageLever::ParseOps(argv[++i], g_wind_ops,
                                                   g_wind_alias)) {

@@ -432,25 +432,31 @@ static void TestRestoreFoliageWords() {
 static const char *kStepsTable =
     "still\t*\t00000000000000d1\t-\t196,200\t3f800000\n"
     "fast\t*\t00000000000000d1\t-\tnostore\n"
-    "steps\t*\t00000000000000d1\t-\t92\n"
+    "steps\t*\t00000000000000d1\t-\t92\t80\n"
     "steps\t*\t00000000000000d2\t-\t56\n"
-    "steps\tlevel_a\t00000000000000d3\t-\t92\n"
+    "steps\tlevel_a\t00000000000000d3\t-\t92\t100\n"
     "steps\t*\t00000000000000d4\t-\t92,96\n"     // two offsets: bad
     "steps\t*\t00000000000000d4\t-\t93\n"        // not dword aligned: bad
-    "steps\t*\t00000000000000d4\t-\t92\t00000001\n"; // a value: bad
+    "steps\t*\t00000000000000d4\t-\t92\t00000001\n" // not dword aligned: bad
+    "steps\t*\t00000000000000d4\t-\t92\t92\n"    // the same dword twice: bad
+    "steps\t*\t00000000000000d4\t-\t92\t80,84\n" // two factors: bad
+    "steps\t*\t00000000000000d4\t-\t92\t80\t1\n"; // a 7th column: bad
 
 static void TestSteps() {
   const auto t = ParseTable(kStepsTable);
-  CHECK(t.rows.size() == 5 && t.bad_lines == 3);
+  CHECK(t.rows.size() == 5 && t.bad_lines == 6);
   CHECK(HasSteps(t) && !HasSteps(ParseTable(kTable)) && HasFast(t));
-  CHECK(t.rows[2].kind == Kind::Steps && t.rows[2].pins.offset[0] == 92);
+  CHECK(t.rows[2].kind == Kind::Steps && t.rows[2].pins.offset[0] == 92 &&
+        t.rows[2].factor == 80 && t.rows[3].factor == 0);
+  CHECK(t.rows[0].pins.value == 0x3f800000u); // a still row's value still reads
   CHECK(SceneStepsRows(t, "level_a") == 3 && SceneStepsRows(t, "level_b") == 2);
   uint32_t n = 9;
-  CHECK(ParseSteps("0", n) && n == 0 && ParseSteps("3", n) && n == 3);
-  CHECK(!ParseSteps("4", n) && !ParseSteps("", n) && !ParseSteps("1x", n) &&
-        !ParseSteps("-1", n) && n == 3);
-  CHECK(NextSteps(0) == 2 && NextSteps(2) == 1 && NextSteps(1) == 0 &&
-        NextSteps(3) == 2);
+  CHECK(ParseSteps("0", n) && n == 0 && ParseSteps("2", n) && n == 2 &&
+        ParseSteps("off", n) && n == kNoSway);
+  CHECK(!ParseSteps("3", n) && !ParseSteps("", n) && !ParseSteps("1x", n) &&
+        !ParseSteps("-1", n) && !ParseSteps("OFF", n) && n == kNoSway);
+  CHECK(NextSteps(0) == 1 && NextSteps(1) == kNoSway &&
+        NextSteps(kNoSway) == 0 && NextSteps(2) == 1);
 
   // Off (0): every state selects what the table without steps rows selects.
   Table plain = t;
@@ -489,6 +495,32 @@ static void TestSteps() {
   std::reverse(rev.rows.begin(), rev.rows.end());
   CHECK(EffectOf(SelectActive(rev, "x", State{true, 1, 2}), 0xd1, 0, false) ==
         EffectOf(SelectActive(t, "x", State{true, 1, 2}), 0xd1, 0, false));
+  // No sway: 1 step and the factor's pin (d1: 80, before the count's; d3: 100, after it); a row
+  // without a factor (d2) just takes 1 step. With STILL all four pins fit.
+  {
+    auto e = EffectOf(SelectActive(t, "x", State{false, 1, kNoSway}), 0xd1, 0, false);
+    CHECK(e.pins.count == 2 && e.pins.offset[0] == (80u | kPinFactor) &&
+          e.pins.offset[1] == (92u | 1u) && e.ops == kOpNoStore);
+    e = EffectOf(SelectActive(t, "level_a", State{false, 0, kNoSway}), 0xd3, 0, false);
+    CHECK(e.pins.count == 2 && e.pins.offset[0] == (92u | 1u) &&
+          e.pins.offset[1] == (100u | kPinFactor));
+    e = EffectOf(SelectActive(t, "x", State{false, 0, kNoSway}), 0xd2, 0, false);
+    CHECK(e.pins.count == 1 && e.pins.offset[0] == (56u | 1u));
+    e = EffectOf(SelectActive(t, "x", State{true, 1, kNoSway}), 0xd1, 0, false);
+    CHECK(e.pins.count == 4 && e.pins.offset[0] == (80u | kPinFactor) &&
+          e.pins.offset[1] == (92u | 1u) && e.pins.offset[2] == 196 &&
+          e.pins.offset[3] == 200 && e.pins.value == 0x3f800000u);
+    ShaderVertexInputInfo v, r;
+    v.cb_pin_count = e.pins.count;
+    for (uint32_t i = 0; i < 4; i++)
+      v.cb_pin_offsets[i] = static_cast<uint16_t>(e.pins.offset[i]);
+    v.cb_pin_value = e.pins.value;
+    std::vector<uint32_t> key, again;
+    BuildStageStaticKey(v, key);
+    CHECK(ShaderRestoreFoliageWords(r, key));
+    BuildStageStaticKey(r, again);
+    CHECK(again == key);
+  }
   // Four still pins leave no room: STILL stays whole.
   const auto full = ParseTable("still\t*\ta1\t-\t4,8,12,16\nsteps\t*\ta1\t-\t92\n");
   CHECK(EffectOf(SelectActive(full, "x", State{true, 0, 1}), 0xa1, 0, false)
@@ -496,7 +528,7 @@ static void TestSteps() {
 
   // Static key: one key per count, the stock key when off, restored by a replay.
   std::set<std::vector<uint32_t>> keys;
-  for (uint32_t s = 0; s <= kStepsMax; s++) {
+  for (uint32_t s = 0; s <= kPinFactor; s++) {
     ShaderVertexInputInfo v;
     if (s != 0) {
       v.cb_pin_count = 1;
@@ -514,20 +546,23 @@ static void TestSteps() {
   // Prewarm: without the live key only the start state, so the default builds what it built before.
   CHECK(PrewarmSteps(t, 0, false) == std::vector<uint32_t>{0});
   CHECK(PrewarmSteps(t, 1, false) == std::vector<uint32_t>{1});
-  CHECK((PrewarmSteps(t, 0, true) == std::vector<uint32_t>{0, 2, 1}));
-  CHECK((PrewarmSteps(t, 3, true) == std::vector<uint32_t>{3, 0, 2, 1}));
+  CHECK((PrewarmSteps(t, 0, true) == std::vector<uint32_t>{0, 1, kNoSway}));
+  CHECK((PrewarmSteps(t, 2, true) == std::vector<uint32_t>{2, 0, 1, kNoSway}));
+  CHECK(PrewarmSteps(t, kNoSway, false) == std::vector<uint32_t>{kNoSway});
   CHECK(PrewarmSteps(plain, 2, true) == std::vector<uint32_t>{0});
   CHECK(PrewarmEffects(t, 0xd1, 0, false) == PrewarmEffects(plain, 0xd1, 0, false));
   CHECK(PrewarmEffects(t, 0xd2, 0, false).empty());
   const uint32_t one[] = {1};
   CHECK(PrewarmEffects(t, 0xd2, 0, false, one).size() == 1);
-  const uint32_t live[] = {0, 2, 1};
-  CHECK(PrewarmEffects(t, 0xd2, 0, false, live).size() == 2);
+  const uint32_t live[] = {0, 1, kNoSway};
+  // d2 has no factor: no sway is its 1 step variant, built once
+  CHECK(PrewarmEffects(t, 0xd2, 0, false, live).size() == 1);
   // d1: (STILL off/on) x (store kept / dropped) x 3 counts, less the stock one
   CHECK(PrewarmEffects(t, 0xd1, 0, false, live).size() == 11);
 
   CHECK(StepsHeadline(State{false, 0, 0}) == "Wind detail: the game's");
   CHECK(StepsHeadline(State{false, 0, 1}) == "Wind detail: 1 step");
+  CHECK(StepsHeadline(State{false, 0, kNoSway}) == "Wind detail: no sway");
   CHECK(StepsPanelLine(State{false, 0, 2}, 7) ==
         "S+4 wind detail 2 steps (7 programs)");
   CHECK(!StepsEnabled()); // KYTY_FOLIAGE_FILE unset in the test

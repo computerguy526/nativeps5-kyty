@@ -46,7 +46,9 @@ Runtime& R() {
 		if (!HasFast(r->table)) r->state.fast = 0;
 		if (const char* s = std::getenv("KYTY_WIND_STEPS"); s != nullptr && s[0] != '\0') {
 			if (!ParseSteps(s, r->state.steps))
-				std::fprintf(stderr, "[foliage] KYTY_WIND_STEPS=%s not understood (0..3): off\n", s);
+				std::fprintf(stderr,
+				             "[foliage] KYTY_WIND_STEPS=%s not understood (0|1|2|off): 0, the game's\n",
+				             s);
 			else if (!HasSteps(r->table))
 				r->state.steps = 0; // no rows: nothing to act on
 		}

@@ -20,18 +20,21 @@
 //                  with sway on, a zero sway in the motion vectors would smear in temporal AA /
 //                  motion blur.
 //   KYTY_FOLIAGE_START=still=1|still=0|fast=0|fast=1|fast=2 (comma list, e.g. still=1,fast=2).
-//   KYTY_WIND_STEPS=0|1|2|3  wind detail (only with `steps` rows; default 0 = the game's own): the
+//   KYTY_WIND_STEPS=0|1|2|off  wind detail (only with `steps` rows; default 0 = the game's own): the
 //              listed programs bend a branch in this many steps instead of the game's count (a
-//              constant they read; see windSteps.h). Fewer = cheaper, straighter bends.
+//              constant they read; see windSteps.h). Fewer = cheaper, straighter bends. off = no
+//              sway: the wind factor of the rows that name it is 0 (a plant still bends when
+//              something pushes it) and the bend takes 1 step.
 //   KYTY_WIND_STEPS_KEY=1    (default off) the live key, and the prewarm of every state it reaches:
-//     Shift+4  wind detail cycle: the game's -> 2 -> 1 -> the game's (plain 4 stays the panel).
+//     Shift+4  wind detail cycle: the game's -> 1 -> off -> the game's (plain 4 stays the panel).
 //              Without it the prewarm builds only KYTY_WIND_STEPS' state, so a table with steps rows
 //              prepares nothing more than before.
 //
 // Table (tab separated, # comments). Scene `*` = every scene; ps `-` = any pixel program:
 //   still  <scene|*> <vs hex> <ps hex|-> <byte offset>[,<byte offset>...] [<value hex u32>]
 //   fast   <scene|*> <vs hex> <ps hex|-> <op>[,<op>...]
-//   steps  <scene|*> <vs hex> <ps hex|-> <byte offset>   (the const-buffer dword with the count)
+//   steps  <scene|*> <vs hex> <ps hex|-> <byte offset> [<byte offset>]   (the const-buffer dword
+//          with the count, the one with the wind factor)
 // (value default 0). Ops: `nostore` (level 1), `<dst>=<src>` export word alias (level 2), words
 // written <param><component> (e.g. 1w=0x: parameter 1 component w exports parameter 0's x; the
 // source must be exported before the destination in the program; at most kMaxAlias).
@@ -58,15 +61,19 @@ inline constexpr uint32_t kMaxAlias = 4;  // export word aliases per program
 inline constexpr uint32_t kOpNoStore = 1u;
 inline constexpr uint32_t kOpAlias   = 2u;
 inline constexpr uint32_t kFastMax   = 2u; // the cycle: 0 (off), 1 (nostore), 2 (nostore + alias)
-// Wind detail: the largest step count, and the two low bits of a pin's offset word that hold it
-// (windSteps.h kMaxSteps / PinWord; offsets are dword aligned, so a plain pin has 0 there).
-inline constexpr uint32_t kStepsMax = 3u;
+// Wind detail (State::steps): 0 = the game's count, 1..kStepsMax = that count, kNoSway = no wind.
+// A pin's offset word holds the code in its two low bits (windSteps.h PinWord: 1..2 the count, 3
+// the zero factor); offsets are dword aligned, so a plain pin has 0 there.
+inline constexpr uint32_t kStepsMax    = 2u;
+inline constexpr uint32_t kNoSway      = 3u;
+inline constexpr uint32_t kPinFactor   = 3u;
+inline constexpr uint32_t kPinCodeMask = 3u;
 
 // The pinned dwords of one program (also the static-key words of its variant).
 struct Pins {
 	uint32_t                       count = 0;
-	// Byte offsets, dword aligned, ascending, unique; a wind detail pin carries its step count in
-	// the two low bits (windSteps.h).
+	// Byte offsets, dword aligned, ascending, unique; a wind detail pin carries its code in the two
+	// low bits (windSteps.h).
 	std::array<uint32_t, kMaxPins> offset {};
 	uint32_t                       value = 0; // the dword every pinned load reads
 	bool                           operator==(const Pins&) const = default;
@@ -88,9 +95,10 @@ struct Row {
 	uint64_t    ps     = 0;
 	bool        has_ps = false;
 	Kind        kind   = Kind::Still;
-	Pins        pins;    // still rows; steps rows: the one offset
-	uint32_t    ops = 0; // fast rows: kOp* bits
-	Alias       alias;   // fast rows with kOpAlias
+	Pins        pins;       // still rows; steps rows: the count's offset
+	uint32_t    factor = 0; // steps rows: the wind factor's offset (0 = none given)
+	uint32_t    ops    = 0; // fast rows: kOp* bits
+	Alias       alias;      // fast rows with kOpAlias
 };
 
 struct Table {
@@ -242,9 +250,16 @@ inline Table ParseTable(std::string_view text) {
 			ok     = f.size() == 5 && ParseOps(f[4], r.ops, r.alias);
 		} else if (f[0] == "steps") {
 			r.kind = Kind::Steps;
-			ok     = f.size() == 5 && ParseOffsets(f[4], r.pins) && r.pins.count == 1;
+			ok     = (f.size() == 5 || f.size() == 6) && ParseOffsets(f[4], r.pins) &&
+			     r.pins.count == 1;
+			Pins factor;
+			if (ok && f.size() == 6) {
+				ok = ParseOffsets(f[5], factor) && factor.count == 1 && factor.offset[0] != 0 &&
+				     factor.offset[0] != r.pins.offset[0];
+				r.factor = factor.offset[0];
+			}
 		}
-		if (ok && f.size() == 6) {
+		if (ok && r.kind == Kind::Still && f.size() == 6) {
 			uint64_t v   = 0;
 			ok           = Detail::ParseHex(f[5], v, 8);
 			r.pins.value = static_cast<uint32_t>(v);
@@ -270,7 +285,7 @@ inline Table ParseTable(std::string_view text) {
 struct State {
 	bool     still                          = false;
 	uint32_t fast                           = 0; // 0..kFastMax
-	uint32_t steps                          = 0; // wind detail: 0 (the game's) .. kStepsMax
+	uint32_t steps                          = 0; // wind detail: 0 (the game's) .. kStepsMax, kNoSway
 	bool     operator==(const State&) const = default;
 };
 
@@ -298,21 +313,25 @@ inline bool ParseStart(std::string_view spec, State& out) {
 	return true;
 }
 
-// KYTY_WIND_STEPS: "0".."3". false on anything else.
+// KYTY_WIND_STEPS: "0".."2" or "off". false on anything else.
 inline bool ParseSteps(std::string_view s, uint32_t& out) {
+	if (s == "off") {
+		out = kNoSway;
+		return true;
+	}
 	if (s.size() != 1 || s[0] < '0' || static_cast<uint32_t>(s[0] - '0') > kStepsMax) return false;
 	out = static_cast<uint32_t>(s[0] - '0');
 	return true;
 }
-// The Shift+4 cycle: the game's count -> 2 -> 1 -> the game's.
+// The Shift+4 cycle: the game's count -> 1 -> no sway -> the game's (2 goes to 1).
 inline uint32_t NextSteps(uint32_t steps) {
-	if (steps == 0 || steps > 2) return 2;
-	return steps - 1;
+	if (steps == kNoSway) return 0;
+	return steps == 1 ? kNoSway : 1u;
 }
 
-// A wind detail pin (its step count in the low bits of the offset word).
+// A wind detail pin (its code in the low bits of the offset word).
 inline bool IsStepsPin(uint32_t offset_word) {
-	return (offset_word & kStepsMax) != 0;
+	return (offset_word & kPinCodeMask) != 0;
 }
 // Adds `b` to `a` when exactly one of them is a wind detail pin set (a still row and a steps row
 // of one program). Anything else: the first one stays. The value is the still row's.
@@ -369,10 +388,15 @@ inline std::vector<Row> SelectActive(const Table& table, std::string_view scene,
 			c.ops   = 0;
 			c.alias = {};
 		} else if (r.kind == Kind::Steps) {
-			if (st.steps == 0 || st.steps > kStepsMax) continue;
-			c.pins.offset[0] |= st.steps;
+			if (st.steps == 0 || st.steps > kNoSway) continue;
 			c.ops   = 0;
 			c.alias = {};
+			c.pins.offset[0] |= st.steps == kNoSway ? 1u : st.steps;
+			if (st.steps == kNoSway && r.factor != 0) {
+				c.pins.offset[c.pins.count++] = r.factor | kPinFactor;
+				if (c.pins.offset[0] > c.pins.offset[1]) // the key is order-free
+					std::swap(c.pins.offset[0], c.pins.offset[1]);
+			}
 		} else {
 			c.ops = OpsAtLevel(r.ops, st.fast);
 			if (!st.still) c.ops &= ~kOpAlias; // aliases (level 2) only under STILL
@@ -572,7 +596,7 @@ inline std::vector<uint32_t> PrewarmSteps(const Table& table, uint32_t start, bo
 	if (!HasSteps(table)) return {0};
 	std::vector<uint32_t> out {start};
 	if (live_key)
-		for (const uint32_t s: {0u, 2u, 1u})
+		for (const uint32_t s: {0u, 1u, kNoSway})
 			if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
 	return out;
 }
@@ -605,6 +629,7 @@ inline std::string FastPanelLine(const State& s, uint32_t rows) {
 
 // Wind detail (toast, panel, log).
 inline std::string StepsName(uint32_t steps) {
+	if (steps == kNoSway) return "no sway";
 	return steps == 0 ? std::string("the game's")
 	                  : std::to_string(steps) + (steps == 1 ? " step" : " steps");
 }
@@ -635,7 +660,7 @@ void OnFastKey(std::string& headline, std::string& line2);
 // KYTY_WIND_STEPS_KEY=1 and the table has steps rows: Shift+4 is the wind detail key (else the
 // panel as before).
 [[nodiscard]] bool StepsEnabled() noexcept;
-// Window thread: Shift+4 (the game's -> 2 -> 1 -> ...). -> headline and line 2 for the toast.
+// Window thread: Shift+4 (the game's -> 1 -> off -> ...). -> headline and line 2 for the toast.
 void OnStepsKey(std::string& headline, std::string& line2);
 // Command-processor flip (sceneSkip.cpp OnCpFlip): the scene of the next draws.
 void OnScene(const std::string& scene);
