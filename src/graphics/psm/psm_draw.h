@@ -64,6 +64,7 @@ struct DrawCounters {
 	uint64_t no_target         = 0; // nothing to draw into / no shader
 	uint64_t pipelines_created = 0;
 	uint64_t pipeline_compile_ns = 0;
+	uint64_t query_only        = 0; // left out: can write nothing (KYTY_OCCLUSION_QUERY_DRAW_SKIP)
 	uint64_t mesh_draws        = 0;
 	uint64_t indirect_draws    = 0;
 	uint64_t encode_ns         = 0; // CPU time in Draw()

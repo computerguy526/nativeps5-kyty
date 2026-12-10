@@ -4,6 +4,7 @@
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/viewportTransform.h"
+#include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_device.h"
@@ -689,6 +690,26 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			}
 		}
 		pixel_module = module;
+	}
+
+	// A draw that can write nothing (an occlusion query's box; the queries are answered without the
+	// GPU): host_gpu/renderer/occlusionDrawSkip.h.
+	if (OcclusionDrawSkip::Enabled()) {
+		OcclusionDrawSkip::DrawFacts facts;
+		facts.mesh          = mesh;
+		facts.color_count   = pass.color_mask;
+		facts.depth_write   = pass.depth.bound && pass.depth.depth_write;
+		facts.depth_clear   = pass.depth.bound && pass.depth.depth_clear;
+		facts.stencil_write = pass.depth.bound && pass.depth.stencil_write;
+		facts.stencil_clear = pass.depth.bound && pass.depth.stencil_clear;
+		facts.shader_writes =
+		    vertex_module->refl.writes_memory || vertex->info.has_address_writes ||
+		    (pixel_module != nullptr &&
+		     (pixel_module->refl.writes_memory || pixel->info.has_address_writes));
+		if (OcclusionDrawSkip::Classify(facts) == OcclusionDrawSkip::Verdict::Skip) {
+			d.counters.query_only++;
+			return true;
+		}
 	}
 
 	// Draw offsets.
