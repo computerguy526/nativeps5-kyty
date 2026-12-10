@@ -207,6 +207,14 @@ struct State {
 	uint64_t              targets_epoch = 0;
 
 	TextureStats stats;
+	// What buffer writes covered last, by address (NoteMemoryWritten): the first use of a target over it
+	// starts from those bytes.
+	struct MemoryFill {
+		uint64_t size = 0, write = 0, frame = 0; // write: next_write then
+	};
+	std::unordered_map<uint64_t, MemoryFill> fills;
+	bool         fresh_memory = true;  // NPS5_PSM_FRESH_MEMORY
+	bool         may_commit   = false; // in a binder's lookup: an upload may commit the open tick
 	bool         alias_fresh = true;
 	bool         min_lod     = true;
 	bool         memory_over_targets = true;
@@ -366,6 +374,11 @@ void ApplyUnmaps() {
 		ranges.swap(g.unmaps);
 		g.unmap_flag.store(false, std::memory_order_relaxed);
 	}
+	std::erase_if(g.fills, [&](const auto& f) {
+		return std::any_of(ranges.begin(), ranges.end(), [&](const auto& r) {
+			return f.first < r.first + r.second && r.first < f.first + f.second.size;
+		});
+	});
 	for (auto it = g.surfaces.begin(); it != g.surfaces.end();) {
 		auto& list = it->second;
 		for (size_t i = list.size(); i-- > 0;) {
@@ -658,8 +671,15 @@ void Upload(Surface& s) {
 	const bool rewrite = s.uploaded;
 	s.uploaded         = true;
 	if (Memory::GpuWriteTick(s.address, s.live) != 0) {
-		UploadInline(p);
-		return;
+		// Bytes over a window border no buffer has crossed yet, written by recorded work: that work is
+		// committed and waited for (psm_memory.h). The binder resolves its stage again then.
+		if (g.may_commit) {
+			(void)Memory::ResolveOrdered(p.address, p.size);
+		}
+		if (Memory::GpuWriteTick(s.address, s.live) != 0) {
+			UploadInline(p);
+			return;
+		}
 	}
 	// A texture the CPU rewrites (a movie plane): its bytes now. The GPU would read them a frame or
 	// two later, when the CPU may be writing the next picture there.
@@ -1391,6 +1411,15 @@ TextureRef NullRef(const ViewUse& use) {
 	return ref;
 }
 
+// A lookup of the binder: what it has resolved so far is resolved again when the tick changes. Not so
+// in a pass that is being begun (AcquireTarget): nothing may commit there.
+struct MayCommit {
+	MayCommit() { G().may_commit = true; }
+	~MayCommit() { G().may_commit = false; }
+	MayCommit(const MayCommit&)            = delete;
+	MayCommit& operator=(const MayCommit&) = delete;
+};
+
 // The GPU writes the surface in the tick being recorded.
 void NoteWritten(Surface& s) {
 	auto& g        = G();
@@ -1435,6 +1464,7 @@ ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& r) {
 
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	auto& g = G();
+	const MayCommit commits;
 	ApplyUnmaps();
 	g.stats.lookups++;
 	Key key {};
@@ -1513,7 +1543,8 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 }
 
 void TouchTexture(void* surface) {
-	auto& s = *static_cast<Surface*>(surface);
+	auto&           s = *static_cast<Surface*>(surface);
+	const MayCommit commits;
 	EnsureCurrent(s);
 	s.use_tick  = Sync::CurrentTick();
 	s.use_frame = G().frame;
@@ -1759,6 +1790,34 @@ bool ResolveAlias(Surface& s) {
 	return false;
 }
 
+// The last writer of all of a new colour target's memory is a buffer write (a fill kernel, a DMA), as
+// far as that is known: no image over any of it was drawn since.
+bool FilledInMemory(const Surface& s) {
+	auto& g = G();
+	if (!g.fresh_memory || g.fills.empty() || s.samples != 1 || s.is_depth || s.is_stencil ||
+	    SurfaceFillPending(s.address)) {
+		return false;
+	}
+	uint64_t written = 0; // MemoryFill::write of the newest, 0: none
+	for (const auto& [address, f]: g.fills) {
+		// As for NoteMemoryWritten: the whole image, and no more than about it.
+		if (address <= s.address && address + f.size >= s.address + s.size - s.size / 16u &&
+		    f.size <= 2u * s.size + 65536u) {
+			written = std::max(written, f.write);
+		}
+	}
+	if (written == 0) {
+		return false;
+	}
+	for (const auto* t: Targets()) {
+		if (t != &s && t->gpu_written && t->write_serial >= written && t->address < s.address + s.size &&
+		    s.address < t->address + t->size) {
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
@@ -1803,6 +1862,12 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		if (ResolveAlias(*s) && fresh != nullptr) {
 			*fresh = true;
 		}
+	} else if (FilledInMemory(*s)) {
+		// Never drawn to, but its memory was just filled (a compute clear): it starts from that.
+		s->version = Memory::Version(s->address, s->size);
+		g.stats.memory_uploads++;
+		LogUpload(*s, "a buffer write filled it before its first use");
+		Upload(*s);
 	} else if (fresh != nullptr) {
 		*fresh = true;
 	}
@@ -1857,8 +1922,18 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 }
 
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
-	if (size < 4096 || !G().memory_over_targets) {
+	auto& g = G();
+	if (size < 4096 || !g.memory_over_targets) {
 		return;
+	}
+	if (g.fresh_memory) {
+		if (g.fills.size() >= 2048 && !g.fills.contains(address)) {
+			std::erase_if(g.fills, [&](const auto& f) { return g.frame - f.second.frame > 2; });
+			if (g.fills.size() >= 2048) {
+				g.fills.clear();
+			}
+		}
+		g.fills[address] = {size, g.next_write, g.frame};
 	}
 	for (auto* s: Targets()) {
 		// The whole image (its last blocks may be left out as padding), and no more than about it: the
@@ -2041,6 +2116,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
 	g.min_lod     = EnvBool("NPS5_PSM_MIN_LOD", true);
 	g.memory_over_targets = EnvBool("NPS5_PSM_MEMORY_OVER_TARGETS", true);
+	g.fresh_memory        = EnvBool("NPS5_PSM_FRESH_MEMORY", true);
 	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
 	g.trim        = EnvBool("NPS5_PSM_TEX_TRIM", true);
 	// The shipped renderer's switches, with its rule that the skip needs the trim.

@@ -452,6 +452,7 @@ std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
 }
 
 std::atomic<uint64_t> g_any_write_tick {0}; // MarkGpuWrittenAnywhere
+std::atomic<uint64_t> g_unordered_tick {0}; // TakeUnorderedTick
 
 // The newest uncompleted tick that may write part of [lo, hi), 0 when none.
 uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
@@ -490,6 +491,9 @@ Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi
 				return nullptr;
 			}
 			Add(g_stats.windows_unordered);
+			if (tick > g_unordered_tick.load(std::memory_order_relaxed)) {
+				g_unordered_tick.store(tick, std::memory_order_relaxed);
+			}
 		}
 	}
 	for (bool grew = true; grew;) {
@@ -1171,6 +1175,12 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
 
 BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
 	return ResolveRange(address, size, access, true);
+}
+
+uint64_t TakeUnorderedTick() noexcept {
+	return g_unordered_tick.load(std::memory_order_relaxed) == 0
+	           ? 0
+	           : g_unordered_tick.exchange(0, std::memory_order_relaxed);
 }
 
 uint64_t GpuAddress(uint64_t address) {

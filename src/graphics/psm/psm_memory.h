@@ -163,6 +163,10 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access access = Access::Read)
 // buffer: no encoder may be held across it, and what was resolved before it (the tick changed)
 // must be resolved again. Resolve itself never waits ("unordered" in the statistics).
 BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access = Access::Read);
+// Since the last call a Resolve gave pages another buffer while work up to this tick still wrote them
+// ("unordered"); 0: none did. Who resolves several ranges of one draw asks once behind them, waits for
+// the tick and resolves them again.
+[[nodiscard]] uint64_t TakeUnorderedTick() noexcept;
 // GPU address of one guest byte (0: not mapped).
 [[nodiscard]] uint64_t GpuAddress(uint64_t address);
 // A zeroed buffer for null descriptors (64 KiB; writes to it are harmless and readable).
