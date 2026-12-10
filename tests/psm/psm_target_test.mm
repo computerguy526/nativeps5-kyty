@@ -1,0 +1,511 @@
+// psm_target / psm_pass: registers -> PassInfo, fast clears, pass merging and load actions, with the
+// device and texture packages stubbed here (real Metal textures and encoders).
+// psm-src: src/graphics/psm/psm_target.mm
+// psm-src: src/graphics/psm/psm_pass.mm
+// psm-src: src/graphics/psm/psm_format.cpp
+// psm-src: src/graphics/guest_gpu/gpu_format.cpp
+#include "psm_test.h"
+
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/tile.h"
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_target_internal.h"
+
+#include <map>
+#include <string>
+
+// --- stubs ---------------------------------------------------------------------------------------
+
+namespace Libs::Graphics {
+// Fixed metadata sizes: 64 KiB a slice.
+bool TileGetDccSize(uint32_t, uint32_t, uint32_t slices, uint32_t, uint32_t, Prospero::TileMode,
+                    TileSizeAlign& size, uint32_t, TileSizeOffset*) {
+	size = {0x10000u * slices, 4096};
+	return true;
+}
+bool TileGetCmaskSize(uint32_t, uint32_t, uint32_t slices, TileSizeAlign& size) {
+	size = {0x10000u * slices, 4096};
+	return true;
+}
+bool TileGetDepthSize(uint32_t, uint32_t, uint32_t, Prospero::DepthFormat, Prospero::StencilFormat,
+                      bool, TileSizeAlign& stencil, TileSizeAlign& htile, TileSizeAlign& depth,
+                      uint32_t) {
+	stencil = {0x10000, 0x10000};
+	htile   = {0x8000, 0x8000};
+	depth   = {0x10000, 0x10000};
+	return true;
+}
+} // namespace Libs::Graphics
+
+namespace Libs::Graphics::Psm {
+namespace {
+id<MTLCommandBuffer>               g_cb;
+id<MTLRenderCommandEncoder>        g_encoder;
+id<MTLBlitCommandEncoder>          g_blit;
+MTLRenderPassDescriptor*           g_last_pass;
+std::map<uint64_t, id<MTLTexture>> g_textures;
+std::map<uint64_t, int>            g_written;
+int                                g_begins = 0, g_ends = 0;
+bool                               g_next_fresh = false;
+} // namespace
+
+void Unsupported(const char*) {}
+id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* rp) {
+	[g_blit endEncoding];
+	g_blit      = nil;
+	g_last_pass = rp;
+	g_begins++;
+	g_encoder = [g_cb renderCommandEncoderWithDescriptor:rp];
+	return g_encoder;
+}
+void EndRenderPass() {
+	[g_encoder endEncoding];
+	g_encoder = nil;
+	g_ends++;
+}
+id<MTLBlitCommandEncoder> BlitEncoder() {
+	if (g_blit == nil) {
+		g_blit = [g_cb blitCommandEncoder];
+	}
+	return g_blit;
+}
+id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh) {
+	if (fresh != nullptr) {
+		*fresh = g_next_fresh;
+	}
+	auto& t = g_textures[desc.address];
+	if (t == nil) {
+		auto format = MTLPixelFormatRGBA8Unorm;
+		if (desc.is_stencil) {
+			format = MTLPixelFormatStencil8;
+		} else if (desc.is_depth) {
+			format = desc.format == Prospero::BufferFormat::k16UNorm ? MTLPixelFormatDepth16Unorm
+			                                                         : MTLPixelFormatDepth32Float;
+		} else if (desc.format == Prospero::BufferFormat::k16_16_16_16Float) {
+			format = MTLPixelFormatRGBA16Float;
+		}
+		MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+		td.textureType      = desc.samples > 1 ? MTLTextureType2DMultisample
+		                      : desc.layers > 1 ? MTLTextureType2DArray
+		                                        : MTLTextureType2D;
+		td.pixelFormat      = format;
+		td.width            = desc.width;
+		td.height           = desc.height;
+		td.arrayLength      = desc.layers;
+		td.sampleCount      = desc.samples;
+		td.mipmapLevelCount = desc.levels;
+		td.usage            = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.storageMode      = MTLStorageModePrivate;
+		t                   = [PsmTest::Device() newTextureWithDescriptor:td];
+	}
+	return t;
+}
+void MarkTargetWritten(uint64_t address) {
+	g_written[address]++;
+}
+id<MTLTexture> FindSurface(uint64_t address) {
+	const auto it = g_textures.find(address);
+	return it != g_textures.end() ? it->second : nil;
+}
+} // namespace Libs::Graphics::Psm
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+
+namespace {
+
+HW::RenderTarget Color(uint64_t address, uint32_t width, uint32_t height,
+                       Prospero::ChannelLayout layout = Prospero::ChannelLayout::k8_8_8_8,
+                       Prospero::ChannelType type = Prospero::ChannelType::kUNorm) {
+	HW::RenderTarget rt;
+	rt.base.addr         = address;
+	rt.info.format       = layout;
+	rt.info.channel_type = type;
+	rt.attrib2.width     = width - 1;
+	rt.attrib2.height    = height - 1;
+	rt.attrib3.dimension = 1;
+	rt.attrib3.tile_mode = Prospero::TileMode::kRenderTarget;
+	return rt;
+}
+void Set(HW::Context& hw, uint32_t slot, const HW::RenderTarget& rt) {
+	hw.SetColorBase(slot, rt.base);
+	hw.SetColorView(slot, rt.view);
+	hw.SetColorInfo(slot, rt.info);
+	hw.SetColorAttrib(slot, rt.attrib);
+	hw.SetColorAttrib2(slot, rt.attrib2);
+	hw.SetColorAttrib3(slot, rt.attrib3);
+	hw.SetColorCmask(slot, rt.cmask);
+	hw.SetColorDccAddr(slot, rt.dcc_addr);
+	hw.SetColorClearWord0(slot, rt.clear_word0);
+	hw.SetColorClearWord1(slot, rt.clear_word1);
+}
+void Masks(HW::Context& hw, uint32_t mask) {
+	hw.SetRenderTargetMask(mask);
+	hw.SetShaderMask(mask);
+}
+HW::DepthRenderTarget Depth(uint64_t address, uint32_t width, uint32_t height,
+                            uint64_t stencil = 0, uint64_t htile = 0) {
+	HW::DepthRenderTarget z;
+	z.z_info.format           = Prospero::DepthFormat::kZ32F;
+	z.z_info.htile_acceleration = htile != 0;
+	z.htile_data_base_addr    = htile;
+	z.z_read_base_addr        = address;
+	z.z_write_base_addr       = address;
+	z.stencil_info.format     = stencil != 0 ? Prospero::StencilFormat::k8UInt
+	                                         : Prospero::StencilFormat::kInvalid;
+	z.stencil_info.htile_stencil_disabled = false;
+	z.stencil_read_base_addr  = stencil;
+	z.stencil_write_base_addr = stencil;
+	z.size                    = {static_cast<uint16_t>(width - 1), static_cast<uint16_t>(height - 1), true};
+	return z;
+}
+void DepthOn(HW::Context& hw, bool write) {
+	HW::DepthControl dc;
+	dc.z_enable       = true;
+	dc.z_write_enable = write;
+	dc.zfunc          = 3;
+	hw.SetDepthControl(dc);
+}
+void Reset() {
+	EndPass(EndReason::Other);
+	ResetTargetStateForTests();
+	g_textures.clear();
+	g_written.clear();
+	g_begins = g_ends = 0;
+	g_next_fresh = false;
+}
+
+} // namespace
+
+// --- registers -> PassInfo -----------------------------------------------------------------------
+
+PSM_TEST(build_mrt) {
+	HW::Context hw;
+	Set(hw, 0, Color(0x100000, 1920, 1080));
+	Set(hw, 1, Color(0x900000, 1920, 1080, Prospero::ChannelLayout::k16_16_16_16, Prospero::ChannelType::kFloat));
+	Set(hw, 2, Color(0xa00000, 1920, 1080)); // bound, not written
+	hw.SetRenderTargetMask(0xfff);
+	hw.SetShaderMask(0x0ff);
+	const auto p = BuildPass(hw);
+	PSM_EQ(p.color_mask, 3u);
+	PSM_EQ(p.width, 1920u);
+	PSM_EQ(p.height, 1080u);
+	PSM_EQ(p.layers, 1u);
+	PSM_CHECK(!p.depth.bound && !p.Empty());
+	PSM_EQ(p.formats.color[0], static_cast<uint32_t>(MTLPixelFormatRGBA8Unorm));
+	PSM_EQ(p.formats.color[1], static_cast<uint32_t>(MTLPixelFormatRGBA16Float));
+	PSM_EQ(p.formats.color[2], 0u);
+	PSM_EQ(p.formats.samples, 1);
+	PSM_EQ(p.color[1].bytes_per_element, 8u);
+	PSM_EQ(p.color[0].write_mask, 0xf);
+	PSM_EQ(MetalWriteMask(0x1), static_cast<uint32_t>(MTLColorWriteMaskRed));
+	PSM_EQ(MetalWriteMask(0x8), static_cast<uint32_t>(MTLColorWriteMaskAlpha));
+	PSM_EQ(MetalWriteMask(0x6), static_cast<uint32_t>(MTLColorWriteMaskGreen | MTLColorWriteMaskBlue));
+}
+
+PSM_TEST(build_depth_only) {
+	HW::Context hw;
+	hw.SetDepthRenderTarget(Depth(0x1000000, 2048, 2048));
+	DepthOn(hw, true);
+	auto p = BuildPass(hw);
+	PSM_EQ(p.color_mask, 0u);
+	PSM_CHECK(p.depth.bound && p.depth.depth_write && !p.depth.has_stencil && !p.Empty());
+	PSM_EQ(p.formats.depth, static_cast<uint32_t>(MTLPixelFormatDepth32Float));
+	PSM_EQ(p.formats.stencil, 0u);
+	PSM_EQ(p.width, 2048u);
+	// Neither test nor clear: no depth target at all.
+	hw.SetDepthControl({});
+	p = BuildPass(hw);
+	PSM_CHECK(!p.depth.bound && p.Empty());
+	// A tested, unwritten depth target.
+	DepthOn(hw, false);
+	p = BuildPass(hw);
+	PSM_CHECK(p.depth.bound && !p.depth.depth_write);
+}
+
+PSM_TEST(build_depth_stencil_clear) {
+	HW::Context hw;
+	hw.SetDepthRenderTarget(Depth(0x1000000, 64, 32, 0x2000000));
+	HW::RenderControl rc;
+	rc.depth_clear_enable   = true;
+	rc.stencil_clear_enable = true;
+	hw.SetRenderControl(rc);
+	hw.SetDepthClearValue(1.0f);
+	hw.SetStencilClearValue(7);
+	const auto p = BuildPass(hw);
+	PSM_CHECK(p.depth.bound && p.depth.has_stencil && p.depth.depth_clear && p.depth.stencil_clear);
+	PSM_CHECK(p.depth.stencil.is_stencil && !p.depth.stencil.is_depth);
+	PSM_EQ(p.depth.stencil.address, 0x2000000u);
+	PSM_EQ(p.formats.stencil, static_cast<uint32_t>(MTLPixelFormatStencil8));
+	PSM_EQ(p.depth.stencil_clear_value, 7);
+}
+
+PSM_TEST(build_msaa_and_layers) {
+	HW::Context hw;
+	auto rt                   = Color(0x100000, 1280, 720);
+	rt.attrib.num_samples     = 2;
+	rt.attrib.num_fragments   = 2;
+	Set(hw, 0, rt);
+	Masks(hw, 0xf);
+	auto p = BuildPass(hw);
+	PSM_EQ(p.formats.samples, 4);
+	PSM_EQ(p.color[0].surface.samples, 4u);
+	rt                            = Color(0x100000, 256, 256);
+	rt.view.base_array_slice_index = 2;
+	rt.view.last_array_slice_index = 5;
+	Set(hw, 0, rt);
+	p = BuildPass(hw);
+	PSM_EQ(p.layers, 4u);
+	PSM_EQ(p.color[0].base_layer, 2u);
+	PSM_EQ(p.color[0].surface.layers, 6u);
+	PSM_EQ(p.formats.layered, 1);
+	// A mip of a chain.
+	rt                          = Color(0x100000, 256, 128);
+	rt.attrib2.num_mip_levels   = 4;
+	rt.view.current_mip_level   = 2;
+	Set(hw, 0, rt);
+	p = BuildPass(hw);
+	PSM_EQ(p.width, 64u);
+	PSM_EQ(p.height, 32u);
+	PSM_EQ(p.color[0].mip, 2u);
+	PSM_EQ(p.color[0].surface.levels, 5u);
+	// CB_DISABLE: no colour.
+	hw.SetColorControl({0, 0xcc});
+	PSM_EQ(BuildPass(hw).color_mask, 0u);
+}
+
+PSM_TEST(clear_words) {
+	using F = Prospero::BufferFormat;
+	double c[4];
+	PSM_CHECK(DecodeClearWords(F::k16_16_16_16Float, 0xc0003c00u, 0x00003800u, c));
+	PSM_NEAR(c[0], 1.0, 0);
+	PSM_NEAR(c[1], -2.0, 0);
+	PSM_NEAR(c[2], 0.5, 0);
+	PSM_NEAR(c[3], 0.0, 0);
+	PSM_CHECK(DecodeClearWords(F::k8_8_8_8UNorm, 0xff0080ffu, 0, c));
+	PSM_NEAR(c[0], 1.0, 1e-6);
+	PSM_NEAR(c[1], 128.0 / 255.0, 1e-6);
+	PSM_NEAR(c[2], 0.0, 1e-6);
+	PSM_NEAR(c[3], 1.0, 1e-6);
+	PSM_CHECK(DecodeClearWords(F::k8_8_8_8Srgb, 0x00000080u, 0, c));
+	PSM_NEAR(c[0], 0.2159, 1e-3);
+	PSM_CHECK(DecodeClearWords(F::k32Float, 0x3f800000u, 0, c));
+	PSM_NEAR(c[0], 1.0, 0);
+	PSM_CHECK(DecodeClearWords(F::k16_16SNorm, 0x80017fffu, 0, c));
+	PSM_NEAR(c[0], 1.0, 0);
+	PSM_NEAR(c[1], -1.0, 0);
+	PSM_CHECK(DecodeClearWords(F::k11_11_10Float, 0x3c0u, 0, c)); // 11-bit 1.0
+	PSM_NEAR(c[0], 1.0, 0);
+	SurfaceMeta meta;
+	meta.dcc_alpha_msb = true;
+	PSM_CHECK(DecodeDccCode(meta, F::k8_8_8_8UNorm, 0x40, c));
+	PSM_NEAR(c[0], 0.0, 0);
+	PSM_NEAR(c[3], 1.0, 0);
+	PSM_CHECK(DecodeDccCode(meta, F::k8_8_8_8UNorm, 0x80, c));
+	PSM_NEAR(c[0], 1.0, 0);
+	PSM_NEAR(c[3], 0.0, 0);
+}
+
+// --- fast clears ---------------------------------------------------------------------------------
+
+PSM_TEST(metadata_arms_clears) {
+	Reset();
+	SurfaceMeta m {MetaKind::Dcc, 0x5000000, 0x20000};
+	bool        known = false;
+	uint32_t    word  = 0;
+	// A fill before the target is known arms it when it is registered.
+	NoteMetadataWrite(0x5000000, 0x20000, true, 0x40404040);
+	RegisterMeta(m, 2);
+	PSM_CHECK(IsMetadataRange(0x5010000, 4) && !IsMetadataRange(0x5020000, 4));
+	PSM_CHECK(MetaClearPending(m, 0, 1) && MetaClearPending(m, 1, 1));
+	PSM_CHECK(TakeMetaClear(m, 0, 1, known, word));
+	PSM_CHECK(known);
+	PSM_EQ(word, 0x40404040u);
+	PSM_CHECK(!MetaClearPending(m, 0, 1) && MetaClearPending(m, 1, 1));
+	// One slice's metadata only.
+	PSM_CHECK(TakeMetaClear(m, 1, 1, known, word));
+	NoteMetadataWrite(0x5000000, 0x10000, true, 0);
+	PSM_CHECK(MetaClearPending(m, 0, 1) && !MetaClearPending(m, 1, 1));
+	// "Uncompressed" and unknown words are no DCC clear.
+	NoteMetadataWrite(0x5000000, 0x20000, true, 0xffffffff);
+	PSM_CHECK(!MetaClearPending(m, 0, 2));
+	NoteMetadataWrite(0x5000000, 0x20000, false, 0);
+	PSM_CHECK(!MetaClearPending(m, 0, 2));
+	// HTILE: an unknown word counts, an expanded one does not.
+	SurfaceMeta h {MetaKind::Htile, 0x6000000, 0x8000};
+	RegisterMeta(h, 1);
+	NoteMetadataWrite(0x6000000, 0x8000, false, 0);
+	PSM_CHECK(MetaClearPending(h, 0, 1));
+	NoteMetadataWrite(0x6000000, 0x8000, true, 0xfffc000f);
+	PSM_CHECK(!MetaClearPending(h, 0, 1));
+}
+
+// --- passes --------------------------------------------------------------------------------------
+
+PSM_TEST(pass_merging) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x100000, 256, 256));
+		Set(hw, 1, Color(0x200000, 256, 256, Prospero::ChannelLayout::k16_16_16_16, Prospero::ChannelType::kFloat));
+		hw.SetDepthRenderTarget(Depth(0x300000, 256, 256));
+		DepthOn(hw, true);
+		Masks(hw, 0xff);
+		g_next_fresh        = true;
+		const auto full     = BuildPass(hw);
+		const auto a        = BeginOrContinue(full);
+		g_next_fresh        = false;
+		PSM_CHECK(a.encoder != nil && a.new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_EQ(static_cast<int>(g_last_pass.depthAttachment.loadAction), static_cast<int>(MTLLoadActionClear));
+		// The same targets: the same pass.
+		PSM_CHECK(!BeginOrContinue(full).new_pass);
+		// Fewer targets (one colour, no depth): still the same pass, with the pass's formats.
+		Masks(hw, 0x0f);
+		hw.SetDepthControl({});
+		const auto  subset = BuildPass(hw);
+		const auto& s      = BeginOrContinue(subset);
+		PSM_CHECK(!s.new_pass && s.serial == a.serial);
+		PSM_EQ(s.formats.color[1], static_cast<uint32_t>(MTLPixelFormatRGBA16Float));
+		PSM_CHECK(s.has_depth);
+		PSM_EQ(s.WriteMask(subset, 0), 0xf);
+		PSM_EQ(s.WriteMask(subset, 1), 0);
+		PSM_EQ(g_begins, 1);
+		// Another target: another pass, loaded.
+		Set(hw, 0, Color(0x400000, 256, 256));
+		const auto other = BuildPass(hw);
+		PSM_CHECK(BeginOrContinue(other).new_pass);
+		PSM_EQ(g_begins, 2);
+		PSM_EQ(g_ends, 1);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionLoad));
+		// Sampling the written target ends it; sampling another does not.
+		NoteSampled(FindSurface(0x100000));
+		PSM_CHECK(PassOpen());
+		NoteSampled(FindSurface(0x400000));
+		PSM_CHECK(!PassOpen());
+		// A depth clear over an open pass begins a new one with a clear.
+		hw.SetDepthControl({});
+		DepthOn(hw, true);
+		(void)BeginOrContinue(BuildPass(hw));
+		HW::RenderControl rc;
+		rc.depth_clear_enable = true;
+		hw.SetRenderControl(rc);
+		hw.SetDepthClearValue(0.25f);
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.depthAttachment.loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_NEAR(g_last_pass.depthAttachment.clearDepth, 0.25, 0);
+		hw.SetRenderControl({});
+		// Read-only depth may be sampled by the pass that tests it, until something writes it.
+		EndPass(EndReason::Other);
+		DepthOn(hw, false);
+		(void)BeginOrContinue(BuildPass(hw));
+		NoteSampled(FindSurface(0x300000));
+		PSM_CHECK(PassOpen() && !BeginOrContinue(BuildPass(hw)).new_pass);
+		DepthOn(hw, true);
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		EndPass(EndReason::Commit);
+		PSM_EQ(g_begins, g_ends);
+		const auto c = GetPassCounters();
+		PSM_CHECK(c.merged_subset == 1 && c.load_bytes > 0 && c.store_bytes > c.load_bytes);
+		char line[256];
+		PSM_CHECK(FormatPassStats(line, sizeof(line), 1) > 20);
+		PSM_CHECK(std::string(line).find("load_mib=") != std::string::npos);
+	}));
+}
+
+PSM_TEST(fast_clear_pass_readback) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	id<MTLBuffer> out = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		auto rt                        = Color(0x100000, 64, 64);
+		rt.info.cmask_fast_clear_enable = true;
+		rt.cmask.addr                  = 0x700000;
+		rt.clear_word0.word0           = 0xff336699u;
+		Set(hw, 0, rt);
+		Masks(hw, 0xf);
+		(void)BeginOrContinue(BuildPass(hw)); // known from here on
+		NoteMetadataWrite(0x700000, 0x10000, true, 0);
+		// The open pass cannot take the clear any more.
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_CHECK(!BeginOrContinue(BuildPass(hw)).new_pass);
+		// Fast-clear eliminate with nothing pending: consumed, no pass.
+		hw.SetColorControl({2, 0xcc});
+		PSM_CHECK(ConsumeTargetOp(hw));
+		EndPass(EndReason::Blit);
+		[BlitEncoder() copyFromTexture:FindFlipSource(0x100000, 64, 64)
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(64, 64, 1)
+		                      toBuffer:out
+		             destinationOffset:0
+		        destinationBytesPerRow:256
+		      destinationBytesPerImage:256 * 64];
+		[g_blit endEncoding];
+		g_blit = nil;
+		g_cb   = nil;
+	}));
+	const auto* px = static_cast<const uint32_t*>(out.contents);
+	PSM_EQ(px[0], 0xff336699u);
+	PSM_EQ(px[64 * 64 - 1], 0xff336699u);
+	PSM_EQ(GetTargetCounters().meta_clears, 1u);
+	PSM_CHECK(g_written[0x100000] >= 2);
+}
+
+PSM_TEST(eliminate_and_resolve) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	id<MTLBuffer> out = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		auto src                  = Color(0x100000, 64, 64);
+		src.attrib.num_samples    = 2;
+		src.attrib.num_fragments  = 2;
+		src.info.dcc_compression_enable = true;
+		src.dcc_addr.addr         = 0x800000;
+		src.clear_word0.word0     = 0x80402010u;
+		Set(hw, 0, src);
+		Set(hw, 1, Color(0x200000, 64, 64));
+		Masks(hw, 0xf);
+		NoteMetadataWrite(0x800000, 0x10000, true, 0x20202020);
+		hw.SetColorControl({2, 0xcc}); // eliminate: materializes the pending clear
+		PSM_CHECK(ConsumeTargetOp(hw));
+		PSM_EQ(g_begins, 1);
+		hw.SetColorControl({3, 0xcc}); // resolve 0 -> 1
+		PSM_CHECK(ConsumeTargetOp(hw));
+		PSM_EQ(g_begins, 2);
+		[BlitEncoder() copyFromTexture:FindSurface(0x200000)
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(64, 64, 1)
+		                      toBuffer:out
+		             destinationOffset:0
+		        destinationBytesPerRow:256
+		      destinationBytesPerImage:256 * 64];
+		[g_blit endEncoding];
+		g_blit = nil;
+		g_cb   = nil;
+	}));
+	PSM_EQ(static_cast<const uint32_t*>(out.contents)[100], 0x80402010u);
+	PSM_EQ(GetTargetCounters().eliminates, 1u);
+	PSM_EQ(GetTargetCounters().resolves, 1u);
+}
+
+PSM_TEST_MAIN()

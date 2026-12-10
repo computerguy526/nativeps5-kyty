@@ -113,7 +113,7 @@ struct PassInfo {
 	[[nodiscard]] bool Empty() const { return unsupported != nullptr || (color_mask == 0 && !depth.bound); }
 };
 
-// Registers only: no Metal, no cache, unit tested on the CPU (tests/psm/psm_target_tests.mm).
+// Registers only: no Metal, no cache, unit tested on the CPU (tests/psm/psm_target_test.mm).
 void BuildPass(const HW::Context& ctx, PassInfo& pass);
 [[nodiscard]] inline PassInfo BuildPass(const HW::Context& ctx) {
 	PassInfo pass;
