@@ -803,6 +803,16 @@ bool GdsPending() {
 	return S().gds_tick.load(std::memory_order_relaxed) > KnownGpuTick();
 }
 
+// GPU work was recorded or committed that has not completed. A CP packet then takes effect behind it,
+// as on the hardware: with CP-visible labels (KYTY_LABEL_MODE=split) the command processor passes
+// its own waits at record time, so its fills and copies may target memory that recorded draws still
+// read in ways nobody notes (indirect arguments, vertex and index buffers, device addresses).
+// NPS5_PSM_DMA_CPU=1: only for ranges known to be in use (faster, unsafe).
+bool GpuBusy() {
+	static const bool cpu = EnvBool("NPS5_PSM_DMA_CPU", false);
+	return !cpu && (CommandBufferOpen() || Backlog() != 0);
+}
+
 // Host bytes of a whole guest range, writable (the write watch opened); null when unmapped.
 uint8_t* HostWritable(uint64_t address, uint64_t size) {
 	if (!Memory::IsMapped(address, size)) {
@@ -827,7 +837,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 			Unsupported("gds fill out of range");
 			return;
 		}
-		if (GdsPending()) {
+		if (GdsPending() || GpuBusy()) {
 			(void)EncodeDwords("psm_fill", s.gds, dst, nil, 0, value, dwords);
 			NoteGdsUse();
 			s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
@@ -841,7 +851,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	if (bytes >= 65536u && ConsumeSurfaceFill(dst, bytes, value)) {
 		return; // a surface's next pass clears instead
 	}
-	const bool gpu = bytes > CpuCopyLimit || Memory::IsGpuWritten(dst, bytes) ||
+	const bool gpu = bytes > CpuCopyLimit || GpuBusy() || Memory::IsGpuWritten(dst, bytes) ||
 	                 ReadPending(dst, bytes);
 	if (!gpu) {
 		if (auto* host = HostWritable(dst, bytes); host != nullptr) {
@@ -873,7 +883,7 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 	if (!dst_gds) {
 		NoteMetadataWrite(dst, bytes, true, 0xffffffffu); // a copy into metadata is not a clear
 	}
-	const bool pending = ((dst_gds || src_gds) && GdsPending()) ||
+	const bool pending = GpuBusy() || ((dst_gds || src_gds) && GdsPending()) ||
 	                     (!src_gds && Memory::IsGpuWritten(src, bytes)) ||
 	                     (!dst_gds && (Memory::IsGpuWritten(dst, bytes) || ReadPending(dst, bytes)));
 	if (!pending && bytes <= CpuCopyLimit) {
@@ -932,10 +942,11 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	if (bytes == 0 || ((dst | bytes) & 3u) != 0 || bytes > CpuCopyLimit) {
 		return false;
 	}
-	// A label-sized write: only a pending GPU write of these very bytes orders it (a read of
-	// something else on the page must not split the pass). Larger ones also keep the bytes that
-	// recorded draws still read.
-	if (!Memory::IsGpuWritten(dst, bytes) && (bytes <= 8u || !ReadPending(dst, bytes))) {
+	// A label-sized write goes to the GPU timeline only over memory recorded work writes or reads
+	// (a label on the GPU timeline makes the command processor's own wait for it drain the GPU).
+	// A larger one is data: always behind the recorded work.
+	if (!Memory::IsGpuWritten(dst, bytes) && !ReadPending(dst, bytes) &&
+	    (bytes <= 8u || !GpuBusy())) {
 		return false;
 	}
 	const auto ref = Memory::Resolve(dst, bytes);
