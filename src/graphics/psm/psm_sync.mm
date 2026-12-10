@@ -949,7 +949,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 			return;
 		}
 	}
-	const auto ref = Memory::Resolve(dst, bytes);
+	const auto ref = Memory::ResolveOrdered(dst, bytes);
 	if (!ref) {
 		Unsupported("dma fill of unmapped memory");
 		return;
@@ -1015,6 +1015,13 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 	}
 	id<MTLBuffer> from = s.gds, to = s.gds;
 	uint64_t      from_offset = src, to_offset = dst, size = bytes;
+	// Both ranges ordered (psm_memory.h) before either is used: each may commit and wait.
+	if (!dst_gds) {
+		(void)Memory::ResolveOrdered(dst, bytes);
+	}
+	if (!src_gds) {
+		(void)Memory::ResolveOrdered(src, bytes);
+	}
 	if (!src_gds) {
 		const auto ref = Memory::Resolve(src, bytes);
 		if (!ref) {

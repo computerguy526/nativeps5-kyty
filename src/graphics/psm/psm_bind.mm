@@ -108,8 +108,9 @@ struct Resolver {
 		}
 		const auto base       = address & ~uint64_t {3};
 		const auto adjustment = static_cast<uint32_t>(address - base);
-		const auto ref        = address != 0 && size != 0 ? Memory::Resolve(base, size + adjustment)
-		                                                  : Memory::BufferRef {};
+		// Ordered: it may commit and wait; ResolveStage then resolves the stage again.
+		const auto ref = address != 0 && size != 0 ? Memory::ResolveOrdered(base, size + adjustment)
+		                                           : Memory::BufferRef {};
 		if (!ref || ref.size <= adjustment) {
 			Null(slot, index);
 			return;
@@ -369,6 +370,9 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 		if (out.tick == Sync::CurrentTick()) {
 			break;
 		}
+	}
+	if (out.unknown_access) { // stores through guest pointers: any range
+		Memory::MarkGpuWrittenAnywhere();
 	}
 	return true;
 }
