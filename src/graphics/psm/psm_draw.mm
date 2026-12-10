@@ -7,6 +7,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -40,87 +41,6 @@ uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now().time_since_epoch())
 	                                 .count());
-}
-
-// --- scissor (host_gpu/renderer/debug.cpp calc_final_scissor) ------------------------------------
-
-struct Rect {
-	int left = 0, top = 0, right = 0, bottom = 0;
-	[[nodiscard]] bool Valid() const { return right > left && bottom > top; }
-};
-
-Rect Intersect(const Rect& a, const Rect& b) {
-	return {std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right),
-	        std::min(a.bottom, b.bottom)};
-}
-
-bool ClipRuleMask(uint16_t rule, uint8_t& mask) {
-	for (uint32_t candidate = 0; candidate < 16; candidate++) {
-		uint16_t bits = 0;
-		for (uint32_t combination = 0; combination < 16; combination++) {
-			if ((combination & candidate) == candidate) {
-				bits |= static_cast<uint16_t>(1u << combination);
-			}
-		}
-		if (bits == rule) {
-			mask = static_cast<uint8_t>(candidate);
-			return true;
-		}
-	}
-	return false;
-}
-
-Rect FinalScissor(const HW::ScreenViewport& vp, const HW::ScanModeControl& smc, uint32_t index,
-                  uint32_t width, uint32_t height) {
-	Rect       final {vp.screen_scissor_left, vp.screen_scissor_top, vp.screen_scissor_right,
-	                  vp.screen_scissor_bottom};
-	const auto add = [&](Rect r, bool window_offset) {
-		if (window_offset) {
-			r.left += vp.window_offset_x;
-			r.right += vp.window_offset_x;
-			r.top += vp.window_offset_y;
-			r.bottom += vp.window_offset_y;
-		}
-		final = Intersect(final, r);
-	};
-	add({vp.window_scissor_left, vp.window_scissor_top, vp.window_scissor_right,
-	     vp.window_scissor_bottom},
-	    vp.window_scissor_window_offset_enable);
-	add({vp.generic_scissor_left, vp.generic_scissor_top, vp.generic_scissor_right,
-	     vp.generic_scissor_bottom},
-	    vp.generic_scissor_window_offset_enable);
-	const auto& v = vp.viewports[index];
-	if (smc.vport_scissor_enable) {
-		add({v.viewport_scissor_left, v.viewport_scissor_top, v.viewport_scissor_right,
-		     v.viewport_scissor_bottom},
-		    v.viewport_scissor_window_offset_enable);
-	}
-	if (vp.clip_rect_rule == 0) {
-		final = {};
-	} else if (vp.clip_rect_rule != 0xffffu) {
-		uint8_t mask = 0;
-		if (ClipRuleMask(vp.clip_rect_rule, mask)) {
-			for (uint32_t i = 0; i < 4; i++) {
-				if ((mask & (1u << i)) != 0) {
-					add({vp.clip_rect_left[i], vp.clip_rect_top[i], vp.clip_rect_right[i],
-					     vp.clip_rect_bottom[i]},
-					    vp.clip_rect_window_offset_enable[i]);
-				}
-			}
-		} else {
-			Unsupported("clip-rect rule");
-		}
-	}
-	const int w  = static_cast<int>(width);
-	const int h  = static_cast<int>(height);
-	final.left   = std::clamp(final.left, 0, w);
-	final.right  = std::clamp(final.right, 0, w);
-	final.top    = std::clamp(final.top, 0, h);
-	final.bottom = std::clamp(final.bottom, 0, h);
-	if (!final.Valid()) {
-		final = {};
-	}
-	return final;
 }
 
 // Vulkan's clip space has y down and Metal's y up: a viewport of negative height turns it (the
@@ -272,21 +192,6 @@ bool GuestPrimitive(Prospero::PrimitiveType type, Primitive& out) {
 		case Prospero::PrimitiveType::kNone: return false;
 		case Prospero::PrimitiveType::kPatch: Unsupported("tessellated draw"); return false;
 		default: Unsupported("primitive type"); return false;
-	}
-}
-
-// A fan or quad list of `count` vertices as a triangle list (the first vertex of each triangle is
-// the one Vulkan calls provoking). guest: the draw's own indices, or empty.
-void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_fan,
-                const std::vector<uint32_t>& guest) {
-	out.clear();
-	const auto index = [&](uint32_t i) { return guest.empty() ? i : guest[i]; };
-	for (uint32_t base = 0; base + per_fan <= count; base += per_fan) {
-		for (uint32_t i = 0; i + 2 < per_fan; i++) {
-			out.push_back(index(base + i + 1));
-			out.push_back(index(base + i + 2));
-			out.push_back(index(base));
-		}
 	}
 }
 
