@@ -10,6 +10,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_format.h"
+#include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_target_internal.h"
 
@@ -625,11 +626,64 @@ bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8
 	return true;
 }
 
+namespace {
+
+// The word of a fill whose shader does not tell it: what the range holds now. Guest memory is the
+// GPU's own copy and nothing but the game's fills writes metadata here (the colour block's own
+// updates do not exist), so these are the bytes of the last fill - the same clear a frame ago.
+bool LastFillWord(uint64_t address, uint64_t size, uint32_t& word) {
+	const uint64_t begin = (address + 3u) & ~uint64_t {3};
+	const uint64_t end   = (address + size) & ~uint64_t {3};
+	if (end < begin + 4u) {
+		return false;
+	}
+	bool first = true;
+	for (uint32_t i = 0; i < 8; i++) {
+		const uint64_t at = begin + ((((end - begin) - 4u) * i / 7u) & ~uint64_t {3});
+		uint32_t       v  = 0;
+		if (!Memory::Read(at, &v, sizeof(v)) || (!first && v != word)) {
+			return false;
+		}
+		word  = v;
+		first = false;
+	}
+	return true;
+}
+
+// NPS5_PSM_META_PEEK=0: an unknown word arms no DCC/CMASK clear.
+bool MetaPeek() {
+	static const bool on = EnvBool("NPS5_PSM_META_PEEK", true);
+	return on;
+}
+
+} // namespace
+
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word) {
 	if (size == 0 || address == 0) {
 		return;
 	}
-	const Fill fill {address, size, word_known, word};
+	Fill fill {address, size, word_known, word};
+	if (!word_known && MetaPeek() && IsMetadataRange(address, size)) {
+		uint32_t   last = 0;
+		const bool same = LastFillWord(address, size, last);
+		static int logged = 0;
+		if (logged < 24) {
+			logged++;
+			PSM_LOG("metadata write 0x%llx+0x%llx: word not known, holds %08x%s",
+			        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+			        last, same ? "" : " (mixed)");
+		}
+		if (same) {
+			fill.word_known = true;
+			fill.word       = last;
+			// HTILE: an unknown word is a clear, whatever it held.
+			for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+				if (it->second.kind == MetaKind::Htile && it->first + it->second.size > address) {
+					fill.word_known = false;
+				}
+			}
+		}
+	}
 	bool       known = false;
 	// Ranges start at their key; a fill can start up to a few MiB below one (one fill over several
 	// targets' metadata), and inside one (a slice).

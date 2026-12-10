@@ -53,6 +53,13 @@ bool                               g_next_fresh = false;
 } // namespace
 
 void Unsupported(const char*) {}
+namespace Memory {
+uint32_t g_guest_word = 0xffffffffu; // what every guest dword reads as
+bool     Read(uint64_t, void* out, uint64_t size) {
+	std::memcpy(out, &g_guest_word, size);
+	return true;
+}
+} // namespace Memory
 Counters& GetCounters() noexcept {
 	static Counters counters;
 	return counters;
@@ -338,6 +345,13 @@ PSM_TEST(metadata_arms_clears) {
 	PSM_CHECK(!MetaClearPending(m, 0, 2));
 	NoteMetadataWrite(0x5000000, 0x20000, false, 0);
 	PSM_CHECK(!MetaClearPending(m, 0, 2));
+	// ... unless the memory still holds the same clear from a frame before.
+	Memory::g_guest_word = 0x40404040u;
+	NoteMetadataWrite(0x5000000, 0x20000, false, 0);
+	PSM_CHECK(MetaClearPending(m, 0, 2));
+	PSM_CHECK(TakeMetaClear(m, 0, 2, known, word));
+	PSM_EQ(word, 0x40404040u);
+	Memory::g_guest_word = 0xffffffffu;
 	// HTILE: an unknown word counts, an expanded one does not.
 	SurfaceMeta h {MetaKind::Htile, 0x6000000, 0x8000};
 	RegisterMeta(h, 1);
