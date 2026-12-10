@@ -8,9 +8,12 @@ OUT=${PSM_TEST_OUT:-${TMPDIR:-/tmp}/psm-tests}; mkdir -p "$OUT"
 INC=(-I"$ROOT/src/graphics/psm/shadow" -I"$ROOT/src/compat/arm64" -I"$ROOT/src" -I"$HERE")
 for d in ${PSM_TEST_INC:-}; do INC+=(-I"$d"); done
 FW=(-framework Foundation -framework Metal -framework QuartzCore -framework Cocoa)
+# GPU tests wait while a timed run owns the machine (exit 4 + reason; FORCE=1 overrides)
+[ ! -x "$HERE/conf/gpu_gate.sh" ] || "$HERE/conf/gpu_gate.sh" || exit 4
 pass=0; fail=0; bad=()
 for t in "$HERE"/*_test.cpp "$HERE"/*_test.mm "$HERE"/*/*_test.cpp "$HERE"/*/*_test.mm; do
   [ -f "$t" ] || continue
+  case "$t" in "$HERE"/conf/*) [ -n "${PSM_CONF_LIB:-}" ] || continue;; esac   # the conformance suite has its own driver
   n=$(basename "$t"); n=${n%.*}
   [ -n "${1:-}" ] && case "$n" in *"$1"*) ;; *) continue;; esac
   SRC=(); while read -r s; do [ -n "$s" ] && SRC+=("$ROOT/$s"); done < <(sed -n 's#^// psm-src: *##p' "$t")
