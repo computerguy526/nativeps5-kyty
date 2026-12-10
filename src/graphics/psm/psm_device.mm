@@ -1,9 +1,13 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
 #include "graphics/psm/psm_device.h"
 
+#include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_program.h"
@@ -33,6 +37,13 @@ uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now().time_since_epoch())
 	                                 .count());
+}
+
+// psmsafe's guard (psm_guard.h): stall watchdog at 3 s, error stop, learned deny list. Opt-in
+// tonight (NPS5_PSM_GUARD_ON=1) until a library with it has passed the hub gate.
+bool GuardOn() {
+	static const bool on = EnvBool("NPS5_PSM_GUARD_ON", false);
+	return on;
 }
 
 struct State {
@@ -206,6 +217,8 @@ void PerfLine() {
 	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] mem: %s\n", line);
 	}
+	Cache::NoteSkipped(draw.skipped_compiling, draw.pipeline_wait_ns);
+	Cache::Report();
 	prev_compute         = compute;
 	prev_pass            = pass;
 	g.encode_ns          = 0;
@@ -459,6 +472,10 @@ void InitDevice() {
 	} else {
 		g.dump_dir = ".";
 	}
+	if (GuardOn()) {
+		Guard::Init(g.device);
+		PSM_LOG("guard: on");
+	}
 	BuildPresentPipeline();
 
 	Memory::Timeline timeline {};
@@ -475,7 +492,13 @@ void InitDevice() {
 	} else if (const char* home = std::getenv("HOME"); home != nullptr) {
 		cache_dir = std::string(home) + "/Library/Caches/nps5-psm";
 	}
+	Cache::Open(cache_dir);
 	InitShaders(g.device, cache_dir);
+	if (Cache::IsOpen()) {
+		InitPipelines(cache_dir.c_str());
+		Cache::StartPrepare(Compute::PrepareKernel);
+		Cache::StartCard();
+	}
 	StartWatchdog();
 	g.ready = true;
 }
@@ -485,7 +508,9 @@ void ShutdownDevice() {
 		return;
 	}
 	Commit("shutdown");
+	Cache::StopPrepare();
 	DrawShutdown();
+	Cache::Close();
 	Compute::Shutdown();
 	Sync::Shutdown();
 	ShutdownShaders();
@@ -619,6 +644,11 @@ uint64_t Commit(const char* cause) {
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
 	AttachCompletion(g.cb);
+	if (GuardOn() && !Guard::Watch(g.cb)) {
+		// The guard has stopped the renderer: nothing more goes to the GPU; the process ends.
+		g.cb = nil;
+		return tick;
+	}
 	[g.cb commit];
 	g.cb = nil;
 	g_counters.commits.fetch_add(1, std::memory_order_relaxed);
