@@ -102,6 +102,55 @@ bool ReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values)
 	return true;
 }
 
+// The same bytes, for several words at once, or false where ReadGuest would not simply read them.
+// With it the walk reads a run of neighbouring words (a descriptor, a constant block: up to 16) in
+// one go; without it each word is a read of its own, with every check of one.
+bool TryReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values) {
+	const auto size = values.size_bytes();
+	if (size == 0 || IR::NeverMappedAddress(address, size) || !Memory::IsMapped(address, size) ||
+	    Sync::GpuWritePending(address, size)) {
+		return false;
+	}
+	std::memcpy(values.data(), LibKernel::Memory::GuestReadPtr(address, size), size);
+	return true;
+}
+
+// NPS5_PSM_SRT_BATCH: 0 (default) word by word, 1 TryReadGuest, 2 and every 16th walk is made again
+// word by word and compared.
+int64_t SrtBatch() {
+	static const int64_t mode = [] {
+		const char* value = std::getenv("NPS5_PSM_SRT_BATCH");
+		return value != nullptr ? std::strtoll(value, nullptr, 0) : 0;
+	}();
+	return mode;
+}
+
+void VerifySrtBatch(const IR::ResourcePlan& plan, IR::SrtRuntime runtime, const StagePrep& prep,
+                    uint64_t hash) {
+	static uint64_t                                 walks = 0, checked = 0, wrong = 0;
+	static thread_local IR::ResourceSnapshot        resources;
+	static thread_local IR::ResourceSpecialization  specialization;
+	if (walks++ % 16u != 0) {
+		return;
+	}
+	runtime.try_read_clean_backing = nullptr;
+	const bool ok = IR::MaterializeResources(plan, runtime, IR::ThreadEvaluationScratch(), resources,
+	                                         specialization);
+	checked++;
+	const auto& a = prep.resources;
+	if (!ok || a.flattened_srt != resources.flattened_srt || a.buffers != resources.buffers ||
+	    a.images != resources.images || a.samplers != resources.samplers ||
+	    a.user_data != resources.user_data || !(prep.specialization == specialization)) {
+		if (wrong++ < 16) {
+			std::fprintf(stderr, "[psm] srt batch: 0x%016" PRIx64 " differs\n", hash);
+		}
+	}
+	if (checked % 20000u == 0) {
+		std::fprintf(stderr, "[psm] srt batch: %" PRIu64 " walks compared, %" PRIu64 " wrong\n",
+		             checked, wrong);
+	}
+}
+
 template <typename InputInfo>
 ShaderType StageOf(const InputInfo& input) {
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -297,6 +346,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	    .read_memory                = ReadGuest,
 	    .userdata                   = nullptr,
 	    .read_specialization_memory = ReadGuest,
+	    .try_read_clean_backing     = SrtBatch() != 0 ? TryReadGuest : nullptr,
 	    .is_guest_mapped            = Memory::IsMapped,
 	};
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
@@ -310,6 +360,9 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 			            StageName(stage), params.hash);
 		}
 		return nullptr;
+	}
+	if (SrtBatch() == 2) [[unlikely]] {
+		VerifySrtBatch(source.plan, runtime, prep, params.hash);
 	}
 
 	const auto bind = [&](const Program& program) {
