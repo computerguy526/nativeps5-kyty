@@ -9006,16 +9006,26 @@ struct PipelineCache::JournalReplay {
 		const auto hashes = GraphicsPipelineSnapshot::SerializedModules(snapshot_words);
 		for (size_t i = 0; i < hashes.size(); i++) {
 			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
-			// A generated stage (generatedStage.h) is made from the recipe its identity names; a
-			// journal record names it by content hash too (found again under KYTY_PIPELINE_JOURNAL_RETARGET=0).
-			if (module == nullptr && i < payload.identities.size() &&
-			    GeneratedStage::IsIdentity(payload.identities[i].first, payload.identities[i].second) &&
-			    AcquireGeneratedStage(device, payload.identities[i].first, payload.identities[i].second) != nullptr &&
-			    hashes[i] != 0) {
-				module = g_shader_modules.Pin(hashes[i]);
+			const bool generated = i < payload.identities.size() &&
+			                       GeneratedStage::IsIdentity(payload.identities[i].first,
+			                                                  payload.identities[i].second);
+			// A generated stage (generatedStage.h) is made from the recipe its identity names, and
+			// that module is the one taken (GeneratedStage::ReplayModuleUse: never the identity
+			// index, which two recipes can share).
+			if (module == nullptr && generated) {
+				const auto made = AcquireGeneratedStage(device, payload.identities[i].first,
+				                                        payload.identities[i].second);
+				const auto use  = made != nullptr
+				                      ? GeneratedStage::ReplayModuleUse(
+				                            hashes[i], g_shader_modules.HashOf(made), retarget)
+				                      : GeneratedStage::ReplayUse::None;
+				if (use != GeneratedStage::ReplayUse::None && g_shader_modules.PinModule(made)) {
+					module     = made;
+					retargeted = retargeted || use == GeneratedStage::ReplayUse::Retargeted;
+				}
 			}
-			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
-			    payload.identities[i].first != 0) {
+			if (module == nullptr && !generated && (retarget || hashes[i] == 0) &&
+			    i < payload.identities.size() && payload.identities[i].first != 0) {
 				module     = g_shader_modules.PinIdentity(payload.identities[i].first, payload.identities[i].second);
 				retargeted = retargeted || module != nullptr;
 			}
@@ -9514,24 +9524,16 @@ void PipelineCache::InitializePipelineJournal() {
 		// The list's pipelines whose stages all resolved, with this run's permutation identities.
 		uint64_t usable = 0;
 		for (auto& pipeline: m_list->pipelines) {
+			// Per stage this run's identity (a generated stage: its recipe, no wave size). A row of
+			// more stages than the replay decodes (a rect-list row under
+			// KYTY_PIPELINE_JOURNAL_STAGES=2) is set aside, not failed.
 			std::vector<std::pair<uint64_t, uint64_t>> identities;
 			std::vector<uint32_t>                      waves;
-			for (const auto& stage: pipeline.stages) {
-				// A generated stage (generatedStage.h): its recipe, no program, no wave size.
-				if (GeneratedStage::IsListStage(stage.permutation)) {
-					const auto generated = GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings);
-					if (!generated.has_value()) break;
-					identities.push_back(*generated);
-					waves.push_back(0);
-					continue;
-				}
-				if (stage.permutation >= m_list->identities.size()) break;
-				const auto identity = m_list->identities[stage.permutation];
-				if (identity == 0) break;
-				identities.emplace_back(stage.plain ? identity ^ PlainModuleIdentitySalt : identity, stage.bindings);
-				waves.push_back(m_list->wave_sizes[stage.permutation]);
-			}
-			if (identities.size() != pipeline.stages.size()) continue;
+			const auto                                 row =
+			    PipelineList::ReplayRowIdentities(pipeline, m_list->identities, m_list->wave_sizes,
+				                                  PipelineJournalStageLimit(), identities, waves);
+			if (row == PipelineList::ReplayRow::OverStageLimit) replay.over_stage_limit++;
+			if (row != PipelineList::ReplayRow::Usable) continue;
 			JournalReplay::Item item;
 			item.record.key     = pipeline.key;
 			item.record.payload = EncodePipelineJournalPayload({}, pipeline.words, pipeline.snapshot_words, identities);

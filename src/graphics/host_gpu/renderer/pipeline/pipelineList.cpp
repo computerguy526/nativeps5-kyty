@@ -447,6 +447,32 @@ std::vector<ReplayTwin> MissingMipStatsTwins(std::span<const ReplayRecordView> r
 	return twins;
 }
 
+ReplayRow ReplayRowIdentities(const Pipeline& pipeline, std::span<const uint64_t> identities,
+                              std::span<const uint32_t> wave_sizes, uint32_t stage_limit,
+                              std::vector<std::pair<uint64_t, uint64_t>>& out,
+                              std::vector<uint32_t>&                      waves) {
+	out.clear();
+	waves.clear();
+	for (const auto& stage: pipeline.stages) {
+		if (IsGeneratedStage(stage)) {
+			const auto generated =
+			    GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings);
+			if (!generated.has_value()) return ReplayRow::Unresolved;
+			out.push_back(*generated);
+			waves.push_back(0);
+			continue;
+		}
+		if (stage.permutation >= identities.size()) return ReplayRow::Unresolved;
+		const auto identity = identities[stage.permutation];
+		if (identity == 0) return ReplayRow::Unresolved;
+		out.emplace_back(stage.plain ? identity ^ PlainModuleIdentitySalt : identity,
+		                 stage.bindings);
+		waves.push_back(stage.permutation < wave_sizes.size() ? wave_sizes[stage.permutation] : 0u);
+	}
+	if (out.empty()) return ReplayRow::Unresolved;
+	return out.size() > stage_limit ? ReplayRow::OverStageLimit : ReplayRow::Usable;
+}
+
 } // namespace PipelineList
 
 uint32_t PipelineJournalStageLimit(const char* text) {
@@ -1028,27 +1054,30 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 			stats.pipelines_bad++;
 			continue;
 		}
+		// More than two program stages (real tessellation): not a list record, counted bad as
+		// before (whether or not its identities resolve).
+		const auto programs =
+		    std::count_if(payload.identities.begin(), payload.identities.end(), [](const auto& id) {
+			    return !GeneratedStage::IsIdentity(id.first, id.second);
+		    });
+		if (programs > 2) {
+			stats.pipelines_bad++;
+			continue;
+		}
 		Pipeline pipeline;
-		pipeline.key = record.key;
-		bool     resolved  = true;
-		uint32_t programs  = 0;
+		pipeline.key  = record.key;
+		bool resolved = true;
 		for (const auto& [identity, bindings]: payload.identities) {
 			if (const auto generated = GeneratedStage::ListStage(identity, bindings); generated.has_value()) {
 				pipeline.stages.push_back({generated->first, false, generated->second});
 				continue;
 			}
-			programs++;
 			const auto found = by_identity.find(identity);
 			if (identity == 0 || found == by_identity.end()) {
 				resolved = false;
 				break;
 			}
 			pipeline.stages.push_back({found->second.first, found->second.second, bindings});
-		}
-		if (resolved && programs > 2) {
-			// More than two program stages (real tessellation): not a list record, as before.
-			stats.pipelines_bad++;
-			continue;
 		}
 		if (!resolved) {
 			stats.pipelines_unresolved++;
