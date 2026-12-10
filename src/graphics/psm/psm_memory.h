@@ -59,7 +59,7 @@ void ResyncProtection(uint64_t address, uint64_t size) noexcept;
 // Advances whenever any version anywhere did: unchanged since a lookup = every cached version still
 // holds. One relaxed load.
 [[nodiscard]] uint64_t Epoch() noexcept;
-// A watched page faults with its aligned 2^n neighbours (default 4 = 64 KiB); tests.
+// A store that walks through watched memory opens up to 2^n 16 KiB pages at once (default 16); tests.
 void SetFaultAheadPages(uint32_t host_pages) noexcept;
 
 // --- GPU writes -------------------------------------------------------------------------------

@@ -212,11 +212,15 @@ void TestVersions(Gpu& gpu) {
 	// Reads do not trap.
 	CHECK(Words(t + 16384)[0] == 3 + 4096);
 	CHECK(g_traps == traps + 2);
-	// 64 KiB open with one fault.
+	// A lone store leaves the neighbour pages alone; a walk over 1 MiB faults a few times only.
+	(void)M::Version(t, MB);
+	const auto next = M::PeekVersion(t + 8 * 16384, 16384);
+	Words(t + 7 * 16384)[5] = 9;
+	CHECK(M::PeekVersion(t + 8 * 16384, 16384) == next);
 	(void)M::Version(t, MB);
 	const int before = g_traps;
-	for (uint64_t o = 0; o < 65536; o += 4096) Words(t + o)[1] = 9;
-	CHECK(g_traps == before + 1);
+	for (uint64_t o = 0; o < MB; o += 4096) Words(t + o)[1] = 9;
+	CHECK(g_traps - before >= 2 && g_traps - before <= 12);
 	// GPU writes: into a watched (read-only) guest page, no trap, version advances.
 	const auto v3 = M::Version(t, MB);
 	Fill(Base + MB, MB, 900);
@@ -406,10 +410,13 @@ void Speed() {
 	for (uint64_t i = 0; i < 1000; i++) sum += M::Version(Base, 8 * MB);
 	const double version = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000.0;
 	start                = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (uint64_t i = 0; i < n; i++) sum += M::IsMapped(Base + (i * 4096) % (8 * MB), 16) ? 1 : 0;
+	const double mapped = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / double(n);
+	start               = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	for (uint64_t i = 0; i < n; i++) sum += M::Alloc(64).gpu_address;
 	const double alloc = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / double(n);
-	std::printf("speed: resolve %.1f ns, upload alloc %.1f ns, version of 8 MiB %.0f ns (%llu)\n", resolve,
-	            alloc, version, sum & 1u);
+	std::printf("speed: resolve %.1f ns, upload alloc %.1f ns, is mapped %.1f ns, version of 8 MiB %.0f ns (%llu)\n",
+	            resolve, alloc, mapped, version, sum & 1u);
 }
 
 // What a residency-set commit costs when one small buffer joined.

@@ -146,10 +146,12 @@ struct Region {
 	UnfairLock            lock;
 	std::atomic<uint64_t> watched[RegionPages / 64] {};
 	std::atomic<uint32_t> version[RegionPages] {};
+	// Stores that walk through the region open pages ahead of themselves (HandleFault).
+	std::atomic<uint32_t> walk_next {UINT32_MAX}, walk_pages {1};
 };
 std::atomic<Region*>  g_regions[RegionCount];
 std::atomic<uint64_t> g_epoch {1};
-std::atomic<uint32_t> g_fault_ahead {4};
+std::atomic<uint32_t> g_fault_ahead {16};
 
 Region* FindRegion(uint64_t address) noexcept {
 	return address < AddressLimit ? g_regions[address >> RegionBits].load(std::memory_order_acquire)
@@ -614,15 +616,38 @@ void OnUnmap(uint64_t address, uint64_t size) {
 	}
 }
 
+namespace {
+
+// FindRun through the thread's last answer (the resource walk of every draw asks this a lot). Not
+// in a signal handler.
+bool FindRunCached(uint64_t address, uint64_t& base, uint64_t& end) noexcept {
+	struct Cache {
+		uint64_t generation = 0, base = 0, end = 0;
+	};
+	static thread_local Cache cache;
+	const uint64_t            generation = g_map_generation.load(std::memory_order_acquire);
+	if (cache.generation != generation || address < cache.base || address >= cache.end) {
+		Cache found;
+		if (!FindRun(address, found.base, found.end)) return false;
+		found.generation = generation;
+		cache            = found;
+	}
+	base = cache.base;
+	end  = cache.end;
+	return true;
+}
+
+} // namespace
+
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	uint64_t base = 0, end = 0;
-	return size != 0 && address != 0 && address < AddressLimit && FindRun(address, base, end) &&
+	return size != 0 && address != 0 && address < AddressLimit && FindRunCached(address, base, end) &&
 	       size <= end - address;
 }
 
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
 	uint64_t base = 0, end = 0;
-	if (address == 0 || address >= AddressLimit || !FindRun(address, base, end)) return 0;
+	if (address == 0 || address >= AddressLimit || !FindRunCached(address, base, end)) return 0;
 	return std::min(size, end - address);
 }
 
@@ -634,15 +659,24 @@ bool HandleFault(uint64_t address, bool is_write) noexcept {
 		const auto     page  = uint32_t((address - base) >> HostPageBits);
 		const uint32_t ahead = g_fault_ahead.load(std::memory_order_relaxed);
 		if (Watched(*r, page)) {
-			const uint32_t first  = page / ahead * ahead;
-			const uint32_t opened = ReleaseWatch(*r, base, first, std::min(first + ahead, RegionPages));
+			// A lone store opens its own host page (a neighbour's version must not move); one that
+			// goes on where the last one ended opens twice as much each time.
+			uint32_t pages = 1;
+			if (r->walk_next.load(std::memory_order_relaxed) == page) {
+				pages = std::min(r->walk_pages.load(std::memory_order_relaxed) * 2u, ahead);
+			}
+			const uint32_t end = std::min(page + pages, RegionPages);
+			r->walk_pages.store(pages, std::memory_order_relaxed);
+			r->walk_next.store(end, std::memory_order_relaxed);
+			const uint32_t opened = ReleaseWatch(*r, base, page, end);
 			Add(g_stats.faults);
 			Add(g_stats.fault_pages, opened);
 			return true;
 		}
 	}
 	// Another thread opened the page meanwhile (the access retries), or a fault that is not ours.
-	return IsMapped(address, 1);
+	uint64_t base = 0, end = 0;
+	return address != 0 && address < AddressLimit && FindRun(address, base, end);
 }
 
 bool NoteCpuWrite(uint64_t address, uint64_t size) noexcept {
