@@ -447,6 +447,21 @@ PSM_TEST(preparing_while_the_game_draws) {
 	}
 }
 
+// Two titles in one cache dir: a journal each, one store.
+PSM_TEST(a_journal_per_title) {
+	const auto dir = Dir("titles");
+	CHECK_COLD(RunSession(dir, "", {"ASTROHYBRID_CACHE_TITLE_ID=PPSA00001"}));
+	PSM_CHECK(fs::exists(dir / "PPSA00001.journal"));
+	PSM_CHECK(!fs::exists(dir / "psm.journal"));
+	CHECK_WARM(RunSession(dir, "", {"ASTROHYBRID_CACHE_TITLE_ID=PPSA00001"}));
+	const auto other = RunSession(dir, "", {"ASTROHYBRID_CACHE_TITLE_ID=PPSA00002"});
+	PSM_CHECK(other.ok);
+	PSM_EQ(other.c.known, uint64_t {0}); // not the first title's pipelines
+	PSM_CHECK(fs::exists(dir / "PPSA00002.journal"));
+	CHECK_COLD(RunSession(dir, "", {"ASTROHYBRID_CACHE_TITLE_ID=../x"})); // a name, not a path
+	PSM_CHECK(fs::exists(dir / "x.journal"));
+}
+
 PSM_TEST(records_carry_the_scene) {
 	const auto dir = Dir("scene");
 	CHECK_COLD(RunSession(dir, "", {"CR_SCENE=hub_level"}));

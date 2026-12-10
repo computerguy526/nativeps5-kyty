@@ -62,7 +62,8 @@ ListInput Load(const std::string& path) {
 	if (!PipelineList::StateFormatReplayable(list.info.state_format)) {
 		list.pipelines.clear(); // another renderer's state
 	}
-	GameFiles                   files(list, PipelineListExecutable());
+	const char*                 hosted = std::getenv("KYTY_PIPELINE_LIST_EXE"); // (the host process has the loader)
+	GameFiles                   files(list, hosted != nullptr && *hosted != 0 ? std::filesystem::path(hosted) : PipelineListExecutable());
 	PipelineList::ResolveStats  resolve;
 	auto                        listed = std::make_shared<Listed>();
 	const std::array<uint32_t, 3> sizes {static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderVertexInputInfo>()),
