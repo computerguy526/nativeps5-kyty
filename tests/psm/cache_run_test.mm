@@ -397,20 +397,32 @@ PSM_TEST(a_denied_shader_stays_denied) {
 
 // The pipeline archive is in memory while it is needed only: to build ahead, and to add to it.
 PSM_TEST(the_archive_is_released_after_preparing) {
-	const auto dir = Dir("archive");
-	CHECK_COLD(RunSession(dir, ""));
-	usleep(1000);
-	auto r = RunSession(dir, "more-states"); // two new ones, built after the release
+	const auto                     dir = Dir("archive");
+	const std::vector<std::string> on {"NPS5_PSM_ARCHIVE=1"};
+	CHECK_COLD(RunSession(dir, "", on));
+	auto r = RunSession(dir, "more-states", on); // two new ones, built after the release
 	PSM_EQ(r.archive_hits, 6u);
 	for (int i = 0; i < 3 && r.archive_open != 0; i++) { // (released behind WaitPrepared)
-		r = RunSession(dir, "more-states");
+		r = RunSession(dir, "more-states", on);
 	}
 	PSM_EQ(r.archive_open, 0u);
-	r = RunSession(dir, "more-states");
+	r = RunSession(dir, "more-states", on);
 	PSM_EQ(r.archive_hits, 8u); // they went into the file
 	PSM_EQ(r.c.pipelines.live, uint64_t {0});
 	for (const auto& f: fs::directory_iterator(dir)) { // a whole file, and nothing left behind
 		PSM_CHECK(f.path().string().find(".tmp") == std::string::npos);
+	}
+}
+
+// By default there is none: it would cost three times its size in memory.
+PSM_TEST(no_archive_by_default) {
+	const auto dir = Dir("no-archive");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "");
+	CHECK_WARM(r);
+	PSM_EQ(r.archive_hits + r.archive_open, 0u);
+	for (const auto& f: fs::directory_iterator(dir)) {
+		PSM_CHECK(f.path().extension() != ".metalar");
 	}
 }
 

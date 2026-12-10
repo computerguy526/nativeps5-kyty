@@ -104,7 +104,7 @@ struct PipelineCounters {
 };
 PipelineCounters GetPipelineCounters();
 
-// Binary archive in cache_dir ("" / null: none), one for each GPU and OS build: those of others are
+// NPS5_PSM_ARCHIVE=1: binary archive in cache_dir ("" / null: none), one for each GPU and OS build: those of others are
 // left alone. Render pipelines only (a compute pipeline in an archive crashes M5 + macOS 27.2).
 void InitPipelines(const char* cache_dir); // once; again: ignored
 void SavePipelines();                      // writes the archive when it grew (whole, then renamed)

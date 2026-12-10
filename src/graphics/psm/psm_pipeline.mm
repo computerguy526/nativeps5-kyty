@@ -564,7 +564,10 @@ PipelineCounters GetPipelineCounters() {
 
 void InitPipelines(const char* cache_dir) {
 	auto& s = S();
-	if (cache_dir == nullptr || *cache_dir == '\0' || s.archive_url != nil) {
+	// Off by default: an open archive costs about three times its file's size in process memory, which
+	// macOS does not give back, and Metal's own on-disk cache makes a known pipeline as quickly
+	// (300 synthetic ones on an M6: 0.09 s and 76 MB without, 0.07 s and 421 MB with).
+	if (cache_dir == nullptr || *cache_dir == '\0' || s.archive_url != nil || !EnvBool("NPS5_PSM_ARCHIVE", false)) {
 		return;
 	}
 	@autoreleasepool {
