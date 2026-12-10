@@ -97,7 +97,11 @@ uint64_t GpuWriteTick(uint64_t, uint64_t) noexcept { return g_gpu_write; }
 void     AddResident(id<MTLAllocation>, ResidencyClass) { g_resident++; }
 void     RemoveResident(id<MTLAllocation>) { g_resident--; }
 UploadRef Alloc(uint64_t size, uint64_t align) {
-	static id<MTLBuffer> ring = [PsmTest::Device() newBufferWithLength:16u << 20u options:MTLResourceStorageModeShared];
+	// Untracked, as psmmem's ring: Metal orders nothing for it.
+	static id<MTLBuffer> ring =
+	    [PsmTest::Device() newBufferWithLength:16u << 20u
+	                                   options:MTLResourceStorageModeShared |
+	                                           MTLResourceHazardTrackingModeUntracked];
 	static uint64_t      used = 0;
 	used = (used + align - 1) / align * align;
 	if (used + size > ring.length) {
@@ -287,6 +291,35 @@ PSM_TEST(min_lod_hides_levels) {
 	PSM_EQ(uint32_t(ref.texture.width), 16u);
 	PSM_EQ(uint32_t(ref.texture.mipmapLevelCount), 3u);
 	PSM_CHECK(Submit());
+}
+
+// Small uploads are staged in an untracked ring: the copies must wait for the detile all the same.
+PSM_TEST(small_uploads_wait_for_their_detile) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x3c00000;
+	for (int round = 0; round < 8; round++) {
+		std::memset(Guest(address), 0x51 + round, 0x200000);
+		g_version++;
+		g_epoch++;
+		std::vector<TextureRef> refs;
+		for (uint32_t i = 0; i < 24; i++) { // 24 x 16 KiB
+			refs.push_back(GetTexture(Tsharp(address + i * 0x10000, BufferFormat::k8_8_8_8UNorm, 64, 64,
+			                                 TileMode::kStandard64KB)
+			                              .w,
+			                          Sampled2D));
+		}
+		PSM_CHECK(Submit());
+		bool ok = true;
+		for (const auto& ref: refs) {
+			for (const auto b: ReadTexture(ref.texture, 4)) {
+				ok &= b == 0x51 + round;
+			}
+		}
+		PSM_CHECK(ok);
+	}
 }
 
 // A level load: more staging than the limit in one tick. Every texture still gets its own bytes.

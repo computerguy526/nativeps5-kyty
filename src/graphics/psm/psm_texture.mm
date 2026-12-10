@@ -170,6 +170,7 @@ struct State {
 	bool                  ready_open = false; // a main command buffer waits for ready_next
 	id<MTLSharedEvent>    order      = nil;   // upload command buffers, one after the other
 	uint64_t              order_next = 0;
+	id<MTLFence>          fence      = nil; // detile -> copy inside an upload command buffer
 
 	// Upload command buffers the GPU has not completed.
 	std::shared_ptr<std::atomic<int>> in_flight = std::make_shared<std::atomic<int>>(0);
@@ -508,9 +509,14 @@ void FlushPending(bool signal) {
 			             staging.buffer, offset, p.transform);
 			offset += p.staging;
 		}
+		// psmmem's ring is untracked: the copies wait for the detile themselves.
+		[compute updateFence:g.fence];
 		[compute endEncoding];
 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-		offset                         = staging.offset;
+		if (compute != nil) {
+			[blit waitForFence:g.fence];
+		}
+		offset = staging.offset;
 		for (size_t i = 0; i < g.pending.size(); i++) {
 			const auto& p = g.pending[i];
 			if (!sources[i] || (p.staging != 0 && !room)) {
@@ -1741,6 +1747,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.queue       = queue;
 	g.ready       = [device newSharedEvent];
 	g.order       = [device newSharedEvent];
+	g.fence       = [device newFence];
 	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
