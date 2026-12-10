@@ -1387,6 +1387,16 @@ add_executable(generated_stage_tests EXCLUDE_FROM_ALL
 target_link_libraries(generated_stage_tests Vulkan::Headers xxhash libzstd_static)
 target_include_directories(generated_stage_tests PRIVATE ${inc_headers})
 
+# kyty_pipeline_list predict (tools/pipeline-list/predictClone.h) and the predicted list level ("~pred"). Synthetic data only.
+add_executable(pipeline_predict_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PipelinePredictTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineList.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp"
+)
+target_link_libraries(pipeline_predict_tests Vulkan::Headers xxhash libzstd_static)
+target_include_directories(pipeline_predict_tests PRIVATE ${inc_headers} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pipeline-list")
+
 # kyty_pipeline_list: exports recorded journals to a KYPLST1 list, merges, checks and verifies lists
 # (tools/pipeline-list/kytyPipelineList.cpp). Built on request only.
 add_executable(kyty_pipeline_list EXCLUDE_FROM_ALL
@@ -2515,6 +2525,7 @@ if(BUILD_TESTING)
 	set_tests_properties(pipeline_fast_first PROPERTIES TIMEOUT 60)
 	add_test(NAME pipeline_list COMMAND $<TARGET_FILE:pipeline_list_tests>)
 	add_test(NAME generated_stage COMMAND $<TARGET_FILE:generated_stage_tests>)
+	add_test(NAME pipeline_predict COMMAND $<TARGET_FILE:pipeline_predict_tests>)
 	add_test(NAME pipeline_list_programs COMMAND $<TARGET_FILE:pipeline_list_programs_tests>)
 	add_test(NAME pipeline_ue5warm COMMAND $<TARGET_FILE:pipeline_ue5warm_tests>)
 	add_test(NAME list_probe COMMAND $<TARGET_FILE:list_probe_tests>)
@@ -3808,6 +3819,7 @@ if(BUILD_TESTING)
 		pipeline_snapshot_tests
 		pipeline_list_tests
 		generated_stage_tests
+		pipeline_predict_tests
 		pipeline_list_programs_tests
 		pipeline_ue5warm_tests
 		list_probe_tests

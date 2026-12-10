@@ -8296,6 +8296,9 @@ struct PipelineCache::JournalReplay {
 		// MissingMipStatsTwins). A twin whose pixel program has no such variant is set aside
 		// (twins_absent), not counted as "modules not published".
 		bool twin = false;
+		// A predicted list record (level "~pred" only, PipelineList::IsPredictedLevels): built after
+		// every other record and counted apart (predicted_*), never in missing / failed.
+		bool predicted = false;
 	};
 
 	// The boot level, read once the game's file system is mounted (after the cache is created).
@@ -8548,6 +8551,11 @@ struct PipelineCache::JournalReplay {
 			const auto&    item = items[i];
 			JournalPayload payload;
 			if (!DecodeJournalPayload(item.record.payload, payload)) continue;
+			if (item.predicted) {
+				// Never in a hold set: built after every recorded record (below).
+				rest.push_back(i);
+				continue;
+			}
 			bool current = !boot.empty() && payload.level == boot;
 			for (const auto level: item.list_levels) {
 				current = current || (!boot.empty() && level < list_level_names.size() && list_level_names[level] == boot);
@@ -8589,7 +8597,11 @@ struct PipelineCache::JournalReplay {
 			                 items.size() - first_level);
 			if (first_level == 0) LaunchHoldRelease();
 		}
-		std::stable_sort(rest.begin(), rest.end(), [&](uint32_t a, uint32_t b) { return items[a].rank > items[b].rank; });
+		// Recorded records by rank, then the predicted ones (a full driver cache drops those first).
+		std::stable_sort(rest.begin(), rest.end(), [&](uint32_t a, uint32_t b) {
+			if (items[a].predicted != items[b].predicted) return !items[a].predicted;
+			return items[a].rank > items[b].rank;
+		});
 		order.insert(order.end(), rest.begin(), rest.end());
 		total.store(order.size(), std::memory_order_release);
 		CompileProgress::Get().pipeline_total.store(order.size(), std::memory_order_relaxed);
@@ -8611,6 +8623,7 @@ struct PipelineCache::JournalReplay {
 			                 "without a variant module "
 			                 "(KYTY_PIPELINE_LIST_TWINS)",
 			                 twins_queued, twins_built.load(), twins_absent.load());
+		if (predicted_queued != 0) PipelineCacheLog("{}", PredictedLine());
 		PipelineCacheLog("Pipeline journal: {} recorded this run; replay built {} ({} from the pipeline list; {:.1f} ms), "
 		                 "skipped {} known to the driver cache, {} with modules not published, {} failed, {} beyond "
 		                 "the driver cache limit, {} not started; {} of {} pipelines created were not in the journal "
@@ -8764,6 +8777,7 @@ struct PipelineCache::JournalReplay {
 				                 "without a variant "
 				                 "module (KYTY_PIPELINE_LIST_TWINS)",
 				                 twins_queued, twins_built.load(), twins_absent.load());
+			if (predicted_queued != 0) PipelineCacheLog("{}", PredictedLine());
 			PipelineCacheLog("Pipeline journal: replay {} after {:.1f} s: {} built ({:.1f} ms; {} with another "
 			                 "translator's modules, {} from the pipeline list), {} skipped as known, {} with modules "
 			                 "not published, {} failed, {} beyond the driver cache limit ({} of the boot level '{}' "
@@ -8934,7 +8948,7 @@ struct PipelineCache::JournalReplay {
 		const auto&    record = item.record;
 		JournalPayload payload;
 		if (!DecodeJournalPayload(record.payload, payload)) {
-			failed.fetch_add(1, std::memory_order_relaxed);
+			CountFailed(item);
 			return true;
 		}
 		// Known to the driver cache: nothing to build, but only while the record's own modules are
@@ -9004,7 +9018,7 @@ struct PipelineCache::JournalReplay {
 			}
 			if (module == nullptr) {
 				found = false;
-				if (!can_defer && !item.twin)
+				if (!can_defer && !item.twin && !item.predicted)
 					NoteNotPublished(item, record.key, i, hashes[i], payload.identities);
 				break;
 			}
@@ -9033,7 +9047,7 @@ struct PipelineCache::JournalReplay {
 		if (!found || modules.empty() || signature.size() < 4 ||
 		    (!bindless && (signature.size() - 4) % 4 != 0)) {
 			unpin();
-			missing.fetch_add(1, std::memory_order_relaxed);
+			CountMissing(item);
 			return true;
 		}
 		vk::DescriptorSetLayout bindless_set = nullptr;
@@ -9041,7 +9055,7 @@ struct PipelineCache::JournalReplay {
 			bindless_set = BindlessSetLayout(cache.m_graphics);
 			if (bindless_set == nullptr) {
 				unpin();
-				missing.fetch_add(1, std::memory_order_relaxed);
+				CountMissing(item);
 				return true;
 			}
 		}
@@ -9088,6 +9102,7 @@ struct PipelineCache::JournalReplay {
 				ok = true;
 			} else if (CacheFull()) {
 				skipped_full.fetch_add(1, std::memory_order_relaxed);
+				if (item.predicted) predicted_full.fetch_add(1, std::memory_order_relaxed);
 				ok = true;
 			} else if (once && check.key != 0 && !OnceFirst(check.key)) {
 				skipped_known.fetch_add(1, std::memory_order_relaxed);
@@ -9115,6 +9130,7 @@ struct PipelineCache::JournalReplay {
 					built.fetch_add(1, std::memory_order_relaxed);
 					if (item.from_list) built_list.fetch_add(1, std::memory_order_relaxed);
 					if (item.twin) twins_built.fetch_add(1, std::memory_order_relaxed);
+					if (item.predicted) predicted_built.fetch_add(1, std::memory_order_relaxed);
 					if (!delta_out_path.empty() && !was_known) {
 						std::scoped_lock lock(delta_mutex);
 						delta_keys.push_back(record.key);
@@ -9131,7 +9147,7 @@ struct PipelineCache::JournalReplay {
 		if (pipeline != nullptr) device.destroyPipeline(pipeline, nullptr);
 		ReleasePipelineLayout(cache.m_graphics, layouts.pipeline_layout, layouts.set_layout);
 		unpin();
-		if (!ok) failed.fetch_add(1, std::memory_order_relaxed);
+		if (!ok) CountFailed(item);
 		return true;
 	}
 
@@ -9290,6 +9306,23 @@ struct PipelineCache::JournalReplay {
 	std::atomic<uint64_t> twins_built {0}, twins_absent {0}; // KYTY_PIPELINE_LIST_TWINS
 	uint64_t              twins_queued = 0;
 	uint64_t over_stage_limit = 0; // records with more stages than KYTY_PIPELINE_JOURNAL_STAGES: never replayed
+	// Predicted list records (Item::predicted): counted here instead of missing / failed.
+	uint64_t              predicted_queued = 0;
+	std::atomic<uint64_t> predicted_built {0}, predicted_missing {0}, predicted_failed {0}, predicted_full {0};
+	void                  CountMissing(const Item& item) {
+		(item.predicted ? predicted_missing : missing).fetch_add(1, std::memory_order_relaxed);
+	}
+	void CountFailed(const Item& item) {
+		(item.predicted ? predicted_failed : failed).fetch_add(1, std::memory_order_relaxed);
+	}
+	// The predicted records' line (gates read it; their counts are not in the "replay done" line's
+	// not published / failed numbers).
+	[[nodiscard]] std::string PredictedLine() const {
+		return fmt::format("Pipeline replay: predicted rows (list level {}): {} queued, {} built, {} with modules not "
+		                   "published, {} failed, {} beyond the driver cache limit",
+		                   PipelineList::PredictedLevelName, predicted_queued, predicted_built.load(),
+		                   predicted_missing.load(), predicted_failed.load(), predicted_full.load());
+	}
 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
 	const bool            early        = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) != 0;
 	const bool            early_rounds = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) >= 2;
@@ -9500,9 +9533,11 @@ void PipelineCache::InitializePipelineJournal() {
 			item.record.key     = pipeline.key;
 			item.record.payload = EncodePipelineJournalPayload({}, pipeline.words, pipeline.snapshot_words, identities);
 			item.rank           = static_cast<uint32_t>(pipeline.levels.size());
+			item.predicted      = PipelineList::IsPredictedLevels(pipeline.levels, m_list->levels);
 			item.list_levels    = std::move(pipeline.levels);
 			item.from_list      = true;
 			item.stage_waves    = std::move(waves);
+			replay.predicted_queued += item.predicted ? 1 : 0;
 			replay.items.push_back(std::move(item));
 			usable++;
 		}
@@ -9533,6 +9568,8 @@ void PipelineCache::InitializePipelineJournal() {
 				item.from_list   = true;
 				item.stage_waves = source.stage_waves;
 				item.twin        = true;
+				item.predicted   = source.predicted;
+				replay.predicted_queued += item.predicted ? 1 : 0;
 				replay.items.push_back(std::move(item));
 				replay.twins_queued++;
 			}

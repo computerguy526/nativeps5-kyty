@@ -164,6 +164,19 @@ inline constexpr uint32_t StateFormat = 1;
 // pixel stage is the last one; a record without a pixel stage, or a pixel program without a plain
 // variant, has a twin identity no module carries, which the replay sets aside without counting it
 // as missing).
+// Predicted rows (kyty_pipeline_list predict, tools/pipeline-list/predictClone.h): pipelines no session recorded, cloned
+// from recorded siblings, carry the level "~pred" alone. The replay builds such a record after every other one (so a full
+// driver cache drops them first) and counts it apart: a predicted record that is not published or fails is a wrong guess,
+// not a defect of the list. A record merged with a recorded one keeps the recorded levels too and is not predicted.
+inline constexpr const char* PredictedLevelName = "~pred";
+[[nodiscard]] inline bool IsPredictedLevels(std::span<const uint16_t> levels, std::span<const std::string> names) {
+	if (levels.empty()) return false;
+	for (const auto level: levels) {
+		if (level >= names.size() || names[level] != PredictedLevelName) return false;
+	}
+	return true;
+}
+
 struct ReplayRecordView {
 	std::span<const std::pair<uint64_t, uint64_t>>
 	                          identities; // per stage: permutation identity, bindings hash
