@@ -359,6 +359,49 @@ PSM_TEST(depth_and_stencil_planes) {
 	PSM_CHECK(Submit());
 }
 
+PSM_TEST(aliased_targets) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc a;
+	a.address = GuestBase + 0x1800000;
+	a.format  = BufferFormat::k16_16_16_16Float;
+	a.width = a.height = 128;
+	SurfaceDesc big = a;
+	big.width = big.height = 256;
+	bool fresh = false;
+	(void)AcquireTarget(a, &fresh);
+	PSM_CHECK(fresh);
+	MarkTargetWritten(a.address);
+	(void)AcquireTarget(a, &fresh);
+	PSM_CHECK(!fresh);
+	// A bigger target over the same memory is drawn: the small one's contents are gone.
+	(void)AcquireTarget(big, &fresh);
+	MarkTargetWritten(a.address);
+	(void)AcquireTarget(a, &fresh);
+	PSM_CHECK(fresh);
+	(void)AcquireTarget(a, &fresh);
+	PSM_CHECK(!fresh);
+	MarkTargetWritten(a.address);
+	(void)AcquireTarget(big, &fresh); // only part of it was overwritten
+	PSM_CHECK(!fresh);
+	// The same image in another format of the element size: copied.
+	SurfaceDesc c = a;
+	c.address     = GuestBase + 0x1c00000;
+	c.format      = BufferFormat::k8_8_8_8UNorm;
+	SurfaceDesc e = c;
+	e.format      = BufferFormat::k16_16Float;
+	(void)AcquireTarget(c, &fresh);
+	MarkTargetWritten(c.address);
+	(void)AcquireTarget(e, &fresh);
+	MarkTargetWritten(c.address);
+	const auto copies = GetTextureStats().alias_copies;
+	(void)AcquireTarget(c, &fresh);
+	PSM_CHECK(!fresh && GetTextureStats().alias_copies == copies + 1);
+	PSM_CHECK(Submit());
+}
+
 PSM_TEST(null_textures) {
 	if (PsmTest::Device() == nil) {
 		return;

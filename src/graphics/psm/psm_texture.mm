@@ -150,7 +150,12 @@ struct State {
 	std::vector<std::pair<uint64_t, uint64_t>> unmaps;
 	std::atomic<bool>                          unmap_flag {false};
 
+	// Every surface with .target (rebuilt when registry_epoch moves): overlap tests.
+	std::vector<Surface*> targets;
+	uint64_t              targets_epoch = 0;
+
 	TextureStats stats;
+	bool         alias_fresh = true;
 	bool         strict      = false;
 	bool         rt_reupload = false;
 	uint64_t     budget      = 0;
@@ -564,6 +569,49 @@ void CopyTexture(id<MTLTexture> from, id<MTLTexture> to) {
 	G().stats.recreates++;
 }
 
+// Level 0 of `from` into `to`, bit for bit, through a buffer (the formats differ).
+void CopyReinterpret(const Surface& from, Surface& to) {
+	if (from.texture == nil || to.texture == nil) {
+		return;
+	}
+	const uint64_t row    = uint64_t {from.layout.width} * from.bytes;
+	const uint64_t slice  = row * from.layout.height;
+	const uint32_t layers = std::min(from.layout.layers, to.layout.layers);
+	const uint32_t depth  = from.layout.volume ? from.layout.depth : 1;
+	Chunk*         chunk  = TakeChunk(slice * layers * depth);
+	if (chunk == nullptr) {
+		return;
+	}
+	EndPass(EndReason::Blit);
+	id<MTLBlitCommandEncoder> blit = BlitEncoder();
+	const auto                size = MTLSizeMake(from.layout.width, from.layout.height, depth);
+	for (uint32_t layer = 0; layer < layers; layer++) {
+		[blit copyFromTexture:from.texture
+		                 sourceSlice:layer
+		                 sourceLevel:0
+		                sourceOrigin:MTLOriginMake(0, 0, 0)
+		                  sourceSize:size
+		                    toBuffer:chunk->buffer
+		           destinationOffset:slice * layer
+		      destinationBytesPerRow:row
+		    destinationBytesPerImage:slice];
+		[blit copyFromBuffer:chunk->buffer
+		           sourceOffset:slice * layer
+		      sourceBytesPerRow:row
+		    sourceBytesPerImage:slice
+		             sourceSize:size
+		              toTexture:to.texture
+		       destinationSlice:layer
+		       destinationLevel:0
+		      destinationOrigin:MTLOriginMake(0, 0, 0)];
+	}
+	auto busy = chunk->busy;
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		busy->store(false, std::memory_order_release);
+	}];
+	G().stats.alias_copies++;
+}
+
 // The surface's texture with more usage / layers / levels, contents kept.
 bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t levels) {
 	auto&          g       = G();
@@ -640,6 +688,24 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 	}
 	if (best != nullptr && best->target) {
 		g.stats.target_hits++;
+	} else if (auto* list = SurfacesAt(w.address); list != nullptr) {
+		for (const auto& p: *list) {
+			if (p->gpu_written && g.frame - p->write_frame < 2) {
+				// Read from guest memory, which does not have what the GPU drew.
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+					PSM_LOG("texture over a live target: T# %ux%ux%u l%u fmt %u tile %u bpe %u %s at "
+					        "0x%llx, target %ux%ux%u l%u pf %u bpe %u",
+					        w.layout.width, w.layout.height, w.layout.layers, w.layout.layout_levels,
+					        uint32_t(w.layout.format), uint32_t(w.layout.tile), w.format.bytes,
+					        use.storage ? "storage" : "sampled", (unsigned long long)w.address,
+					        p->layout.width, p->layout.height, p->layout.layers,
+					        p->layout.layout_levels, p->pixel_format, p->bytes);
+				}
+				Unsupported("texture over a live target of another shape");
+				break;
+			}
+		}
 	}
 	if (best == nullptr) {
 		best = NewSurface(w.layout, w.address, w.samples, w.format);
@@ -650,7 +716,10 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 	auto& s = *best;
 	MTLTextureUsage usage = s.texture != nil ? s.usage : MTLTextureUsageShaderRead;
 	if (use.storage) {
-		s.target = true;
+		if (!s.target) {
+			s.target = true;
+			g.registry_epoch++;
+		}
 		usage |= TargetUsage(s);
 		if (s.pixel_format == MTLPixelFormatRGB9E5Float) {
 			usage &= ~static_cast<MTLTextureUsage>(MTLTextureUsageRenderTarget);
@@ -888,7 +957,6 @@ void NoteWritten(Surface& s) {
 	auto& g        = G();
 	s.has_content  = true;
 	s.gpu_written  = true;
-	s.target       = true;
 	s.write_serial = g.next_write++;
 	const auto tick = Sync::CurrentTick();
 	if (s.write_frame != g.frame || s.version == 0) {
@@ -1034,6 +1102,53 @@ Surface* FindTarget(const SurfaceDesc& d, const PixelFormatInfo& info, const Tex
 
 } // namespace
 
+namespace {
+
+// Another target that covers the surface's whole guest range was written after it (transient heaps):
+// its texels are stale. True: they may be dropped. A reinterpretation of the same image (address,
+// extent, element size) is copied over instead.
+bool ResolveAlias(Surface& s) {
+	auto& g = G();
+	if (!g.alias_fresh || !s.gpu_written) {
+		return false;
+	}
+	if (g.targets_epoch != g.registry_epoch) {
+		g.targets.clear();
+		for (const auto& [address, list]: g.surfaces) {
+			for (const auto& p: list) {
+				if (p->target) {
+					g.targets.push_back(p.get());
+				}
+			}
+		}
+		g.targets_epoch = g.registry_epoch;
+	}
+	Surface* newest = nullptr;
+	for (auto* t: g.targets) {
+		if (t != &s && t->gpu_written && t->write_serial > s.write_serial &&
+		    t->address <= s.address && t->address + t->size >= s.address + s.size &&
+		    (newest == nullptr || t->write_serial > newest->write_serial)) {
+			newest = t;
+		}
+	}
+	if (newest == nullptr) {
+		return false;
+	}
+	const bool same = newest->address == s.address && newest->bytes == s.bytes &&
+	                  newest->samples == s.samples && SameExtent(*newest, s.layout, s.samples);
+	if (!same || s.samples > 1 || s.is_depth || s.is_stencil || newest->is_depth ||
+	    newest->is_stencil) {
+		g.stats.alias_fresh++;
+		s.write_serial = newest->write_serial; // decided once
+		return true;
+	}
+	s.write_serial = newest->write_serial;
+	CopyReinterpret(*newest, s);
+	return false;
+}
+
+} // namespace
+
 id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 	auto& g = G();
 	ApplyUnmaps();
@@ -1055,7 +1170,10 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		}
 		s->is_stencil = d.is_stencil;
 	}
-	s->target   = true;
+	if (!s->target) {
+		s->target = true;
+		g.registry_epoch++;
+	}
 	s->acquired = g.next_acquire++;
 	const auto usage = TargetUsage(*s) | (s->texture != nil ? s->usage : MTLTextureUsageUnknown);
 	if (s->texture == nil) {
@@ -1069,6 +1187,9 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 	}
 	if (s->has_content) {
 		EnsureCurrent(*s);
+		if (ResolveAlias(*s) && fresh != nullptr) {
+			*fresh = true;
+		}
 	} else if (fresh != nullptr) {
 		*fresh = true;
 	}
@@ -1258,6 +1379,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.order       = [device newEvent];
 	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
+	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
 	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
 	DetileInit(device);
 }
@@ -1344,6 +1466,27 @@ void TextureFrameEnd() {
 
 TextureStats GetTextureStats() noexcept {
 	return G().stats;
+}
+
+int FormatTextureStats(char* out, int size, uint32_t frames) {
+	static TextureStats prev;
+	const auto          now = G().stats;
+	const double        f   = frames != 0 ? frames : 1;
+	const int           n   = std::snprintf(
+        out, static_cast<size_t>(size),
+        "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames+copies %.2f "
+        "alias fresh %.2f copy %.2f target hits %.1f null %.1f views %llu samplers %llu",
+        (unsigned long long)now.textures, double(now.texture_bytes) / 1048576.0,
+        double(now.lookups - prev.lookups) / f,
+        double((now.lookups - prev.lookups) - (now.hits - prev.hits)) / f,
+        double(now.uploads - prev.uploads) / f,
+        double(now.upload_bytes - prev.upload_bytes) / 1048576.0 / f,
+        double(now.recreates - prev.recreates) / f, double(now.alias_fresh - prev.alias_fresh) / f,
+        double(now.alias_copies - prev.alias_copies) / f,
+        double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
+        (unsigned long long)now.views, (unsigned long long)now.samplers);
+	prev = now;
+	return n;
 }
 
 } // namespace Libs::Graphics::Psm
