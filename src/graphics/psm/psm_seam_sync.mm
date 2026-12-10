@@ -130,6 +130,8 @@ int64_t LazyLead() {
 uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 } // namespace
 static CommandScheduler* g_guest_scheduler = nullptr;
+static bool              HasPendingLabels();
+static void              RegisterPendingLabels();
 
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
@@ -162,7 +164,12 @@ void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config
                              HW::Shader& shaders) {
 	m_command.Bind(registers, user_config, shaders);
 }
-CommandBuffer& CommandScheduler::Current() { return m_command; }
+CommandBuffer& CommandScheduler::Current() {
+	if (HasPendingLabels()) {
+		RegisterPendingLabels();
+	}
+	return m_command;
+}
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
@@ -252,25 +259,68 @@ void MasterSemaphore::Wait(uint64_t tick) {
 // ---- BufferCache: CP memory packets ---------------------------------------------------------------------
 // A DMA_DATA fill of a label with CP-visible labels: the command processor sees the value at once
 // (a deferred label entry), guest threads when the GPU reaches it (Sync::LabelFill).
-static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
+static bool SplitLabels() {
 	static const bool split = [] {
 		const char* mode = std::getenv("KYTY_LABEL_MODE");
 		return mode != nullptr && std::strcmp(mode, "split") == 0;
 	}();
-	if (!split || size > 8u || g_guest_scheduler == nullptr ||
-	    !Psm::Sync::LabelFill(vaddr, size, value)) {
-		return false;
-	}
+	return split && g_guest_scheduler != nullptr;
+}
+
+// The command processor sees `value` at once; the entry goes when the tick that carries the write
+// completed (guest threads sleeping on the word wake up then).
+static void RegisterLabel(uint64_t vaddr, uint64_t size, uint64_t value) {
 	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
 	const auto tick = Psm::Sync::CurrentTick();
-	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick,
-	                     uint64_t {value} | (uint64_t {value} << 32u), true);
+	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick, value, true);
 	g_guest_scheduler->DeferPriorityOperation([&gpu, vaddr, size, tick] {
 		LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
 		    reinterpret_cast<volatile void*>(vaddr), size);
 		gpu.RemoveDeferredLabel(vaddr, tick);
 	});
+}
+
+static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (size > 8u || !SplitLabels() || !Psm::Sync::LabelFill(vaddr, size, value)) {
+		return false;
+	}
+	RegisterLabel(vaddr, size, uint64_t {value} | (uint64_t {value} << 32u));
 	return true;
+}
+
+// WRITE_DATA of a label: the same. With CP-visible labels the CP has passed the wait before it at
+// record time, so a write to guest memory now would tell the game's CPU that the GPU is done (it
+// then reuses the constants of draws that did not run yet). The caller drops the CP's view of the
+// label after TryWriteDataGpu; the new one is registered at the next CommandScheduler::Current().
+struct PendingLabel {
+	uint64_t address = 0, size = 0, value = 0;
+};
+static std::vector<PendingLabel> g_pending_labels; // the GPU thread's
+
+static bool WriteLabel(uint64_t vaddr, const uint32_t* data, uint64_t size) {
+	if ((size != 4u && size != 8u) || !SplitLabels() || !Psm::Sync::LabelFill(vaddr, 4u, data[0]) ||
+	    (size == 8u && !Psm::Sync::LabelFill(vaddr + 4u, 4u, data[1]))) {
+		return false;
+	}
+	uint64_t value = 0;
+	std::memcpy(&value, data, size);
+	g_pending_labels.push_back({vaddr, size, value});
+	static uint32_t logged = 0;
+	if (logged++ < 24) {
+		PSM_LOG("write-data label 0x%llx = 0x%llx (%llu bytes)", static_cast<unsigned long long>(vaddr),
+		        static_cast<unsigned long long>(value), static_cast<unsigned long long>(size));
+	}
+	return true;
+}
+
+static bool HasPendingLabels() { return !g_pending_labels.empty(); }
+
+static void RegisterPendingLabels() {
+	auto labels = std::move(g_pending_labels);
+	g_pending_labels.clear();
+	for (const auto& label: labels) {
+		RegisterLabel(label.address, label.size, label.value);
+	}
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, bool) {
@@ -284,7 +334,7 @@ void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
-	return Psm::Sync::TryWriteDataGpu(vaddr, data, size);
+	return WriteLabel(vaddr, data, size) || Psm::Sync::TryWriteDataGpu(vaddr, data, size);
 }
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool, bool) {
 	(void)Psm::Sync::OnCpuRead(vaddr, size);
