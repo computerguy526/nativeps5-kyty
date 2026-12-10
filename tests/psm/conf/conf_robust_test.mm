@@ -101,7 +101,8 @@ PSM_TEST(robust_wild_indices) {
 // A huge dispatch count out of garbage memory must not hang the GPU (an indirect record is guest data).
 PSM_TEST(robust_garbage_indirect) {
 	CONF_START();
-	if (!IsPsm()) { PsmTest::Skipped() = true; return; } // not asked of the reference
+	// Not asked of the reference; and only on a machine without a display, or asked for (it could hang the desktop's GPU).
+	if (!IsPsm() || (std::getenv("PSM_CONF_HEADLESS") == nullptr && std::getenv("PSM_CONF_GARBAGE") == nullptr)) { PsmTest::Skipped() = true; return; }
 	const uint32_t garbage[] = {0xfffffff0u, 0xdeadbeefu, 0x7fffffffu, 0, 0};
 	Cmd            c;
 	c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(Alloc(256), 4, 64, F32_UINT)), {1u}}), 64, 1, 1, 1);

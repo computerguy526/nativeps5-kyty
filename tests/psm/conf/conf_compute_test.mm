@@ -216,6 +216,106 @@ PSM_TEST(cp_dma_order) {
 	PSM_EQ(WrongWords(d, 256, 40), 0);
 }
 
+// --- what the command processor reads of the GPU's writes -----------------------------------------
+// Each value is written by a dispatch of the same submit, in memory the CP has already read once (so that nothing it
+// remembers about it may be old).
+
+// A buffer whose first dwords a dispatch will overwrite; `probe`: the CP reads it first, through a harmless WAIT_REG_MEM.
+static uint64_t CpBuffer(Cmd& c, uint32_t value) {
+	const uint32_t init[64] = {value};
+	const uint64_t a        = Upload(init, sizeof init, 4096);
+	c.w.insert(c.w.end(), {0xc0053c00u, 0x13u, static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u), value, 0xffffffffu, 10u});
+	return a;
+}
+
+// WAIT_REG_MEM for a value a compute shader stores (the work before it has to be on its way to the GPU: no deadlock).
+PSM_TEST(cp_waits_for_gpu_value) {
+	CONF_START();
+	const uint64_t dst = Alloc(256);
+	Cmd            c;
+	const uint64_t flag = CpBuffer(c, 1);
+	FillCs(c, flag, 64, 777); // flag[0] = 777
+	c.Barrier();
+	c.w.insert(c.w.end(), {0xc0053c00u, 0x13u, static_cast<uint32_t>(flag), static_cast<uint32_t>(flag >> 32u), 777u, 0xffffffffu, 10u});
+	FillCs(c, dst, 64, 50);
+	PSM_CHECK(SubmitAndWait(c.w));
+	PSM_EQ(WrongWords(dst, 64, 50), 0);
+}
+
+// SET_SH_REG_INDIRECT: register values a compute shader wrote.
+PSM_TEST(cp_reads_gpu_registers) {
+	CONF_START();
+	const uint64_t dst = Alloc(1024), other = Alloc(1024);
+	const auto     v   = W(BufferSharp(dst, 4, 64, F32_UINT));
+	// Pairs: COMPUTE_USER_DATA_0..3 = the V# of dst, _4 = 4000.
+	std::vector<uint32_t> pairs;
+	for (uint32_t i = 0; i < 4; i++) pairs.insert(pairs.end(), {Pm4::COMPUTE_USER_DATA_0 + i, v[i]});
+	pairs.insert(pairs.end(), {Pm4::COMPUTE_USER_DATA_0 + 4, 4000u});
+	const uint64_t src = Upload(pairs.data(), pairs.size() * 4);
+	Cmd            c;
+	const uint64_t table = CpBuffer(c, 5);
+	CopyCs(c, src, table, static_cast<uint32_t>(pairs.size()));
+	c.Barrier();
+	c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(other, 4, 64, F32_UINT)), {9u}}), 64, 1, 1, 1);
+	c.Packet(Pm4::IT_SET_SH_REG_INDIRECT, {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u), 0u, static_cast<uint32_t>(pairs.size() / 2)}, 2u);
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	PSM_EQ(WrongWords(dst, 64, 4000), 0);
+}
+
+// A shader's user data table (V#s the recompiler's resource walk reads on the CPU) written by a compute shader.
+PSM_TEST(cp_reads_gpu_descriptors) {
+	CONF_START();
+	const uint64_t dst = Alloc(1024);
+	uint32_t       table[8] {};
+	const auto     v = BufferSharp(dst, 4, 64, F32_UINT);
+	std::memcpy(table + 4, v.w, 16);
+	Cmd            c;
+	const uint64_t t = CpBuffer(c, 3);
+	CopyCs(c, Upload(table, sizeof table), t, 8);
+	c.Barrier();
+	c.Cs(CONF_CS(cs_srt), {static_cast<uint32_t>(t), static_cast<uint32_t>(t >> 32u), 800u}, 64, 1, 1, 1);
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	PSM_EQ(WrongWords(dst, 64, 800), 0);
+}
+
+// INDIRECT_BUFFER: a second command buffer called from the first, twice.
+PSM_TEST(cp_indirect_buffer) {
+	CONF_START();
+	const uint64_t dst = Alloc(64);
+	Cmd            inner;
+	inner.Cs(CONF_CS(cs_append), W(BufferSharp(dst, 4, 16, F32_UINT)), 64, 1, 1, 1);
+	inner.Dispatch(1, 1, 1);
+	inner.Barrier();
+	const uint64_t ib = Upload(inner.w.data(), inner.w.size() * 4, 256);
+	Cmd            c;
+	for (int i = 0; i < 2; i++) c.Packet(Pm4::IT_INDIRECT_BUFFER, {static_cast<uint32_t>(ib), static_cast<uint32_t>(ib >> 32u), static_cast<uint32_t>(inner.w.size())});
+	PSM_CHECK(SubmitAndWait(c.w));
+	PSM_EQ(WrongWords(dst, 1, 128), 0);
+}
+
+// COND_EXEC on a dword a dispatch wrote: 0 skips the guarded packets, 1 does not.
+PSM_TEST(cp_cond_exec) {
+	CONF_START();
+	const uint64_t dst = Alloc(1024);
+	Cmd            guarded;
+	FillCs(guarded, dst, 64, 70);
+	Cmd            c;
+	const uint32_t one[] = {1, 0, 0, 0};
+	const uint64_t no = Alloc(64, 256), yes = Upload(one, sizeof one, 256);
+	const auto     when = [&](uint64_t a, const Cmd& g) {
+		c.Packet(Pm4::IT_COND_EXEC, {static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u), 0u, static_cast<uint32_t>(g.w.size())});
+		c.w.insert(c.w.end(), g.w.begin(), g.w.end());
+	};
+	when(yes, guarded);
+	Cmd other;
+	FillCs(other, dst, 64, 90000);
+	when(no, other);
+	PSM_CHECK(SubmitAndWait(c.w));
+	PSM_EQ(WrongWords(dst, 64, 70), 0);
+}
+
 // --- labels ---------------------------------------------------------------------------------------
 
 // A label in the middle of a submit comes after the work before it. The library under test writes labels when the GPU

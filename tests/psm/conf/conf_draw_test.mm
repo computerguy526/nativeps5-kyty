@@ -651,6 +651,43 @@ PSM_TEST(ngg_indirect_gpu_args) {
 	NggIndirect("ngg_indirect_gpu_args", true);
 }
 
+// Garbage in an indirect record of an NGG draw: nothing sensible to draw, but no hang and no fault; the next draw is right.
+PSM_TEST(ngg_indirect_garbage) {
+	CONF_START();
+	// Not asked of the reference; and only on a machine without a display (a box), or asked for: a library that lets such a
+	// draw through hangs the GPU, and with it the desktop.
+	if (!IsPsm() || (std::getenv("PSM_CONF_HEADLESS") == nullptr && std::getenv("PSM_CONF_GARBAGE") == nullptr)) { PsmTest::Skipped() = true; return; }
+	const auto     t = NewTarget(64, 32);
+	const uint32_t records[][5] = {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu}, {0x7fffffffu, 1, 0, 0, 0}, {6, 0x7fffffffu, 0, 0, 0},
+	                               {6, 1, 0xdeadbeefu, 0x12345678u, 0}, {0x00010000u, 0x00010000u, 0, 0, 0}};
+	const uint16_t idx[] = {0, 1, 2, 2, 1, 3};
+	const uint64_t v = Quad(-1, -1, 1, 1);
+	for (const auto& record : records) {
+		for (const bool gpu : {false, true}) {
+			Cmd c = Begin(t);
+			Fill(c, {{0, 0, 1, 1}});
+			uint64_t a = Upload(record, sizeof record, 256);
+			if (gpu) {
+				const uint64_t written = Alloc(64, 256);
+				c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(a, 4, 5, F32_UINT)), W(BufferSharp(written, 4, 5, F32_UINT)), {0u}}), 64, 1, 1, 1);
+				c.Dispatch(1, 1, 1);
+				c.Barrier();
+				a = written;
+			}
+			const auto user = VertexSharp(v, 6, 0.0f);
+			c.Vs(CONF_VS(vs_ngg), user);
+			c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+			c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
+			c.IndexBase(Upload(idx, sizeof idx), 6, 0);
+			c.DrawIndirect(a, true);
+			Cmd d = Begin(t);
+			Fill(d, {{0, 1, 0, 1}});
+			c.w.insert(c.w.end(), d.w.begin(), d.w.end());
+			EXPECT_ALL(Render(c, t, "ngg_indirect_garbage"), {{0, 1, 0, 1}});
+		}
+	}
+}
+
 // DRAW_INDIRECT_MULTI with a count in memory below the maximum: the records past it draw nothing.
 static void Multi(const char* name, bool gpu_count) {
 	const auto t = NewTarget(64, 32);
