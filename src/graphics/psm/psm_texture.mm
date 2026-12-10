@@ -196,9 +196,10 @@ MTLTextureType BaseType(const Surface& s) {
 	return s.layout.layers > 1 ? MTLTextureType2DArray : MTLTextureType2D;
 }
 
-// A target has no ShaderWrite: measured on an M4 Pro (4K, generated contents), ShaderWrite and
+// A target has no ShaderWrite: measured (4K, generated contents), on an M4 Pro ShaderWrite and
 // PixelFormatView alike turn lossless compression off: sampling 2.6..5x slower, RGBA16F load+store
-// 2.8x slower. A target that becomes a storage image gains it then (ResolveSurface).
+// 2.8x slower. On an M6 only PixelFormatView does. A target that becomes a storage image gains
+// ShaderWrite then (ResolveSurface).
 MTLTextureUsage TargetUsage(const Surface& s, bool storage) {
 	if (s.is_depth || s.is_stencil) {
 		return MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
