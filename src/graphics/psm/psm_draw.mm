@@ -441,10 +441,8 @@ bool BindVertexInput(const ShaderVertexInputInfo& info, const ShaderModule& modu
 				Unsupported("vertex attribute format");
 				return false;
 			}
-			if (format.scaled && module.refl.attribute_type[index] == OutputType::Float) {
-				Unsupported("scaled vertex attribute");
-				return false;
-			}
+			// A scaled format is its integer twin: Metal converts an integer vertex format for a
+			// float attribute.
 			auto& attribute   = key.attributes[index];
 			attribute.format  = static_cast<uint8_t>(format.format);
 			attribute.offset  = static_cast<uint16_t>(buffer.attr_offsets[a]);
@@ -461,10 +459,6 @@ bool BindVertexInput(const ShaderVertexInputInfo& info, const ShaderModule& modu
 			layout.stride = static_cast<uint16_t>((end + 3u) & ~3u);
 			layout.step   = MTLVertexStepFunctionConstant;
 		} else {
-			if (end > buffer.stride) {
-				Unsupported("vertex attribute past its stride");
-				return false;
-			}
 			layout.stride = static_cast<uint16_t>(buffer.stride);
 			layout.step   = buffer.fetch_index != 0 ? MTLVertexStepFunctionPerInstance
 			                                        : MTLVertexStepFunctionPerVertex;

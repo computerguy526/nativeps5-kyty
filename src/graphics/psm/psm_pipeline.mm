@@ -155,6 +155,17 @@ DepthStencilKey::Face StencilFace(uint8_t func, uint8_t fail, uint8_t zpass, uin
 	return face;
 }
 
+// Metal refuses a mesh pipeline without a fragment function: one that writes nothing.
+id<MTLFunction> EmptyFragment() {
+	static id<MTLFunction> const function = [] {
+		NSError*       error   = nil;
+		id<MTLLibrary> library =
+		    [Device() newLibraryWithSource:@"fragment void psm_empty() {}" options:nil error:&error];
+		return [library newFunctionWithName:@"psm_empty"];
+	}();
+	return function;
+}
+
 void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment) {
 	auto&                      s     = S();
 	const auto                 begin = NowNs();
@@ -163,7 +174,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 	if (key.mesh != 0) {
 		auto* d                     = [MTLMeshRenderPipelineDescriptor new];
 		d.meshFunction              = vertex;
-		d.fragmentFunction          = fragment;
+		d.fragmentFunction          = fragment != nil ? fragment : EmptyFragment();
 		d.rasterSampleCount         = key.samples;
 		d.alphaToCoverageEnabled    = key.alpha_to_coverage != 0;
 		for (uint32_t i = 0; i < 8; i++) {
