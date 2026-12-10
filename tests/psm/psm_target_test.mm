@@ -554,7 +554,9 @@ PSM_TEST(surface_fill_clears) {
 	Reset();
 	id<MTLBuffer> out = PsmTest::Buffer(nullptr, 256 * 256 * 4);
 	const auto    copy = ^{
-		[BlitEncoder() copyFromTexture:FindFlipSource(0x100000, 256, 250)
+		id<MTLTexture> shown = FindFlipSource(0x100000, 256, 250); // may begin a pass
+		EndPass(EndReason::Blit);
+		[BlitEncoder() copyFromTexture:shown
 		                   sourceSlice:0
 		                   sourceLevel:0
 		                  sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -588,7 +590,7 @@ PSM_TEST(surface_fill_clears) {
 		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x8000, 0));
 		PSM_CHECK(!ConsumeSurfaceFill(0x200000, 0x40000, 0x40000000u));
 		PSM_CHECK(!BeginOrContinue(BuildPass(hw)).new_pass);
-		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x140000, 0x3f000000u));
+		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x240000, 0x3f000000u));
 		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
 		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[1].loadAction), static_cast<int>(MTLLoadActionClear));
 		PSM_EQ(static_cast<int>(g_last_pass.depthAttachment.loadAction), static_cast<int>(MTLLoadActionClear));
