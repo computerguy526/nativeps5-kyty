@@ -129,6 +129,8 @@ struct State {
 	uint64_t*    mirror_pass_serial = nullptr;
 	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
 	bool         fences     = true;
+	bool         sync_all   = false; // diagnosis: every stage of an encoder waits for all earlier ones
+	bool         serial     = false; // diagnosis: every flush waits for the GPU
 	bool         track      = false; // image hazards are Metal's (TrackImages)
 	uint64_t     encoder_serial = 0;
 	bool         concurrent = false;
@@ -278,6 +280,8 @@ void Initialize() {
 	s.fences         = EnvBool("NPS5_PSM_FENCES", true);
 	s.concurrent     = EnvBool("NPS5_PSM_CONCURRENT", false);
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
+	s.sync_all       = EnvBool("NPS5_PSM_SYNC_ALL", false);
+	s.serial         = EnvBool("NPS5_PSM_SERIAL", false);
 	id<MTLDevice> device = Device();
 	s.fence_all       = [device newFence];
 	s.fence_all.label = @"psm all";
@@ -418,6 +422,9 @@ uint64_t Flush(FlushCause cause, bool force) {
 	}
 	// Retirements of completed ticks; and the recording may not run far ahead of the GPU (the
 	// upload ring keeps every uncompleted tick's data).
+	if (s.serial && !t_runner) {
+		Wait(CurrentTick() - 1, WaitReason::Tick);
+	}
 	PopReadyOperations();
 	constexpr uint64_t MaxLead = 128;
 	if (CurrentTick() > MaxLead && !t_runner) {
@@ -589,7 +596,7 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 		return;
 	}
 	if (s.all_valid) {
-		const bool all = s.vertex_images_until > CurrentTick();
+		const bool all = s.sync_all || s.vertex_images_until > CurrentTick();
 		[encoder waitForFence:s.fence_all
 		         beforeStages:all ? (geometry | MTLRenderStageFragment) : MTLRenderStageFragment];
 	}

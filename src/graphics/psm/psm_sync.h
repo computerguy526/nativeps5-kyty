@@ -14,6 +14,8 @@
 //    records runs on the completion runner thread once T completed, in FIFO order. Never early.
 //  - a normal operation (resource retirement) runs on the recording thread, popped by
 //    PopReadyOperations()/PopPendingOperations().
+// Diagnosis switches: NPS5_PSM_SERIAL=1 (every flush waits for the GPU: the CPU never overwrites
+// memory the GPU still reads), NPS5_PSM_SYNC_ALL=1 (no overlap of encoders), NPS5_PSM_FENCES=0.
 // All functions: recording (GPU) thread unless noted "any thread".
 
 #include "common/uniqueFunction.h"
