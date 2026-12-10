@@ -52,13 +52,26 @@ bool NoteCpuWrite(uint64_t address, uint64_t size) noexcept;
 // RenderContext::ResyncHostProtection (a guest mprotect replaced the host protection).
 void ResyncProtection(uint64_t address, uint64_t size) noexcept;
 
-// Arms the write watch over the range and returns its version. Never 0.
-[[nodiscard]] uint64_t Version(uint64_t address, uint64_t size);
+// Arms the write watch over the range and returns its version. Never 0. The bytes read after it
+// are at least as new as the version: a store it did not see gives the next call another version.
+enum class WatchReason : uint8_t { Texture, Target, Count }; // what the statistics call it
+[[nodiscard]] uint64_t Version(uint64_t address, uint64_t size,
+                               WatchReason why = WatchReason::Texture);
 // The same without arming: only meaningful next to an earlier Version() of the range.
 [[nodiscard]] uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept;
 // Advances whenever any version anywhere did: unchanged since a lookup = every cached version still
 // holds. One relaxed load.
 [[nodiscard]] uint64_t Epoch() noexcept;
+// The same for a range, one counter per 4 MiB instead of one per page: a stamp taken before a Version()
+// of the range and unchanged since = nothing there changed and all of it is still watched. 0: not
+// kept (NPS5_PSM_WATCH), ask Version().
+[[nodiscard]] uint64_t Stamp(uint64_t address, uint64_t size) noexcept;
+// NPS5_PSM_WATCH, a sum of (default 0):
+//   1  stamps: an unchanged texture is checked by its stamp, not by a counter per page
+//   2  whole ranges: a store into a watched texture opens all the pages watched with it (the texture is
+//      read again as a whole in any case), not its own page and, walking on, up to 16 at once
+enum : uint32_t { WatchStamps = 1, WatchRanges = 2 };
+void SetWatchMode(uint32_t mode) noexcept; // tests
 // A store that walks through watched memory opens up to 2^n 16 KiB pages at once (default 16); tests.
 void SetFaultAheadPages(uint32_t host_pages) noexcept;
 
@@ -115,6 +128,13 @@ struct Stats {
 	uint64_t residency_commits = 0, residency_ns = 0, residency_count = 0;
 	uint64_t uploads = 0, upload_bytes = 0, upload_chunks = 0;
 	uint64_t faults = 0, fault_pages = 0, watch_calls = 0, watch_pages = 0, cpu_notes = 0;
+	// The watch by reason (WatchReason): faults, arms (runs of pages protected).
+	uint64_t fault_why[2] {}, arm_why[2] {};
+	uint64_t fault_again = 0;  // in a page that also faulted one or two flips ago (rewritten every frame)
+	uint64_t fault_ranges = 0; // faults that opened a whole watched range (WatchRanges)
+	uint64_t fault_ns = 0, arm_ns = 0; // in HandleFault / in arming, the protection calls included
+	uint64_t arm_failed = 0;           // pages the host would not protect: taken as written at every check
+	uint64_t checks = 0, check_pages = 0, stamp_checks = 0; // Version calls, counters read; Stamp calls
 	uint64_t gpu_marks = 0, readback_waits = 0;
 	uint64_t pending_scans = 0, pending_scanned = 0; // GpuWriteTick: the list looked at, its entries
 	uint64_t bda_pages = 0, bda_faults = 0, bda_faults_unmapped = 0, bda_table_rebuilds = 0;
@@ -123,6 +143,7 @@ struct Stats {
 [[nodiscard]] Stats GetStats() noexcept; // totals since start (gauges: windows*, mapped*)
 // "mem win 40/640MB up 12.3MB ..." of the difference to the previous call divided by `frames`.
 int FormatStats(char* out, int size, uint32_t frames);
+int FormatWatchStats(char* out, int size, uint32_t frames); // the write watch by reason
 
 // At a flip: releases what completed ticks used last, scans the BDA fault bitmap and lets go of
 // windows nothing resolved for NPS5_PSM_RESIDENT_FRAMES flips (default 120, 0: never; with
