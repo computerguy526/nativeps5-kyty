@@ -1,0 +1,77 @@
+#ifndef KYTY_GRAPHICS_PSM_BIND_H_
+#define KYTY_GRAPHICS_PSM_BIND_H_
+
+// psm: binds one shader stage's resources (V#, T#, S#, flattened SRT, shader data, GDS, BDA
+// tables) for draws and dispatches. Two steps, so that everything that may end a render pass or
+// record an upload happens before the draw's encoder is opened:
+//
+//   StageBindings vs, ps;                              // reuse the objects
+//   if (!ResolveStage(vs_input.stage, *vs_module, vs)) skip the draw;
+//   if (!ResolveStage(ps_input.stage, *ps_module, ps)) skip the draw;
+//   ... open / continue the pass ...
+//   ApplyStage(encoder, EncoderStage::Vertex, vs);     // [[buffer(0)]]
+//   ApplyStage(encoder, EncoderStage::Fragment, ps);
+//   uint32_t push[32] = {};                            // one block for the whole draw
+//   PackPush(vs, push); PackPush(ps, push);            // each stage writes its own dwords
+//   [encoder setVertexBytes:push length:128 atIndex:PushBufferIndex]; ...
+//
+// Recording thread. A StageBindings is valid for the tick it was resolved in (no commit between
+// ResolveStage and ApplyStage).
+
+#include "graphics/psm/psm_shader.h"
+#include "graphics/shader/shader.h"
+
+#include <cstdint>
+#include <vector>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::Psm {
+
+enum class EncoderStage : uint8_t { Compute, Vertex, Fragment, Object, Mesh };
+
+struct StageBindings {
+	const ShaderModule* module = nullptr;
+	// The stage's shader data dwords at push_start (PushData::NoStart: in the argument buffer).
+	uint32_t              push_start = UINT32_MAX;
+	std::vector<uint32_t> shader_data;
+	// What the stage touches (psm_sync hazards).
+	bool writes_memory = false; // buffer or image stores/atomics
+	bool reads_images  = false;
+	bool unknown_access = false; // device-address (BDA) loads/stores: any range
+	uint32_t null_buffers = 0, unsupported = 0;
+#ifdef __OBJC__
+	__unsafe_unretained id<MTLBuffer> args = nil; // psmmem upload ring
+	uint64_t                          args_offset = 0;
+#endif
+};
+
+// Dispatch-only inputs of ResolveStage.
+struct DispatchBind {
+	uint32_t threads[3] = {}; // the thread extents (dispatch_thread_dword)
+	uint32_t groups[3]  = {};
+};
+
+// Resolves every binding of the stage and fills its argument block. False: the stage cannot run
+// (counted with Unsupported()).
+bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
+                  const DispatchBind* dispatch = nullptr);
+// Writes the stage's shader data into the draw's shared push-constant block.
+void PackPush(const StageBindings& bindings, uint32_t push[32]);
+
+struct BindStats {
+	uint64_t stages = 0, buffers = 0, images = 0, samplers = 0, null_buffers = 0, arg_bytes = 0,
+	         resolve_ns = 0;
+};
+[[nodiscard]] BindStats GetBindStats() noexcept;
+
+#ifdef __OBJC__
+// Sets the argument buffer at [[buffer(0)]] of `stage` on a compute/render encoder.
+void ApplyStage(id<MTLCommandEncoder> encoder, EncoderStage stage, const StageBindings& bindings);
+#endif
+
+} // namespace Libs::Graphics::Psm
+
+#endif // KYTY_GRAPHICS_PSM_BIND_H_
