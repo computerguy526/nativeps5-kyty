@@ -98,6 +98,7 @@ struct State {
 	std::atomic<uint64_t>        current {1};
 	std::atomic<uint64_t>        completed {0};
 	std::atomic<uint64_t>        priority_tick {0};
+	std::atomic<bool (*)()>      recording {nullptr};
 	std::atomic<uint64_t>*       mirror_current   = nullptr; // (mutex)
 	std::atomic<uint64_t>*       mirror_completed = nullptr; // (mutex)
 	std::atomic<bool>            lost {false};
@@ -300,6 +301,9 @@ void Shutdown() {
 	(void)Flush(FlushCause::Finish, CurrentTickHasPriorityWork());
 	Wait(CurrentTick() - 1, WaitReason::Shutdown);
 	PopPendingOperations();
+	if (CurrentTickHasPriorityWork()) {
+		(void)Flush(FlushCause::Finish, true); // an operation deferred another one
+	}
 	DrainPriorityOperations();
 	{
 		std::lock_guard lock(s.mutex);
@@ -322,6 +326,15 @@ uint64_t CurrentTick() noexcept {
 
 uint64_t KnownGpuTick() noexcept {
 	return S().completed.load(std::memory_order_acquire);
+}
+
+void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept {
+	S().recording.store(is_recording_thread, std::memory_order_relaxed);
+}
+
+static bool Recording() noexcept {
+	const auto check = S().recording.load(std::memory_order_relaxed);
+	return !t_runner && (check == nullptr || check());
 }
 
 void SetTickMirror(std::atomic<uint64_t>* current, std::atomic<uint64_t>* completed) noexcept {
@@ -407,7 +420,8 @@ void Wait(uint64_t tick, WaitReason reason) {
 	if (KnownGpuTick() >= tick) {
 		return;
 	}
-	if (tick >= CurrentTick()) {
+	const bool recording = Recording();
+	if (tick >= CurrentTick() && (recording || reason == WaitReason::Shutdown)) {
 		(void)Flush(reason == WaitReason::CpuRead ? FlushCause::CpuRead : FlushCause::Wait, true);
 		tick = std::min(tick, CurrentTick() - 1);
 	}
@@ -415,7 +429,11 @@ void Wait(uint64_t tick, WaitReason reason) {
 	{
 		std::unique_lock lock(s.mutex);
 		while (s.completed.load(std::memory_order_relaxed) < tick && !s.lost.load()) {
-			s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
+			s.done_cv.wait_for(lock, std::chrono::milliseconds(20));
+			if (!recording && tick >= s.current.load(std::memory_order_relaxed) &&
+			    NowNs() - start > 100'000'000u) {
+				break; // the recording thread did not commit it: it may wait for this thread
+			}
 		}
 	}
 	const auto r = static_cast<int>(reason);
@@ -495,7 +513,7 @@ void WaitPriorityOperations(uint64_t tick) {
 		return;
 	}
 	auto& s = S();
-	if (tick >= CurrentTick() && CurrentTickHasPriorityWork()) {
+	if (tick >= CurrentTick() && CurrentTickHasPriorityWork() && Recording()) {
 		(void)Flush(FlushCause::Wait);
 	}
 	std::unique_lock lock(s.mutex);

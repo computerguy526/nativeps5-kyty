@@ -76,6 +76,9 @@ void Shutdown();   // commits, waits for every tick, runs every operation, joins
 [[nodiscard]] uint64_t Backlog() noexcept;
 // The front end reads the ticks inline (MasterSemaphore): these two follow them exactly. Null: none.
 void SetTickMirror(std::atomic<uint64_t>* current, std::atomic<uint64_t>* completed) noexcept;
+// Which thread records (the seam: GuestGpu::IsGpuThread). Any other thread that waits for the open
+// tick cannot commit it: it waits (at most 100 ms) for the recording thread to.
+void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // Commits the open command buffer when it holds commands or an operation waits for its tick
 // (force: always). Returns the newest committed tick.
 uint64_t Flush(FlushCause cause, bool force = false);
