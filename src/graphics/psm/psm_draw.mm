@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw_util.h"
+#include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
@@ -1042,6 +1043,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		ApplyPixelState(ctx, ucfg, mesh, pass, pixel_info);
 	}
 	ApplyClipSpace(ctx, vertex_info);
+	ApplyFoliage(vertex_info, vertex_params.hash, pixel_params.hash); // (KYTY_FOLIAGE_FILE)
 
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,

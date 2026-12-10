@@ -159,7 +159,9 @@ struct Resolver {
 		const auto bytes = resource.written ? ref.size & ~uint64_t {3} : (ref.size + 3u) & ~uint64_t {3};
 		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
 		PackOffset(index, adjustment);
-		if (resource.written) {
+		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
+		// says written, the function writes nothing.)
+		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
 			NoteWrites(index, descriptor, address, ref.size - adjustment);
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
