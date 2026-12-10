@@ -311,6 +311,18 @@ template <> inline uint xform<uint>(uint v, uint t) {
 	if (t == 2u) return (v >> 2u) | (v << 30u);
 	return v;
 }
+// Where element g is in the region's tiled bytes.
+static inline uint tiled_offset(constant P& p, device const uint* tab, uint3 g) {
+	uint3 s = g;
+	uint block = 0u;
+	if (p.tail != 0u) {
+		s.xy += uint2(p.tail_x, p.tail_y);
+	} else {
+		block = (g.y >> p.bh) * p.bpr + (g.x >> p.bw);
+	}
+	const uint off = tab[s.x] ^ tab[16384u + s.y] ^ tab[32768u + ((s.z + p.surface_z) & 8191u)];
+	return (block << p.block_log2) + off;
+}
 // src points at the region's tiled bytes.
 template <typename T>
 static inline void run(device const T* src, device T* dst, constant P& p, device const uint* tab,
@@ -320,16 +332,7 @@ static inline void run(device const T* src, device T* dst, constant P& p, device
 		dst[lin / sizeof(T)] = xform<T>(src[(g.y * p.bpr) / sizeof(T) + g.x], p.transform);
 		return;
 	}
-	uint3 s = g;
-	uint block = 0u;
-	if (p.tail != 0u) {
-		s.xy += uint2(p.tail_x, p.tail_y);
-	} else {
-		block = (g.y >> p.bh) * p.bpr + (g.x >> p.bw);
-	}
-	const uint off = tab[s.x] ^ tab[16384u + s.y] ^ tab[32768u + ((s.z + p.surface_z) & 8191u)];
-	const uint tiled = (block << p.block_log2) + off;
-	dst[lin / sizeof(T)] = xform<T>(src[tiled / sizeof(T)], p.transform);
+	dst[lin / sizeof(T)] = xform<T>(src[tiled_offset(p, tab, g) / sizeof(T)], p.transform);
 }
 #define K(NAME, T) kernel void NAME(device const T* src [[buffer(0)]], device T* dst [[buffer(1)]], \
 	constant P& p [[buffer(2)]], device const uint* tab [[buffer(3)]], \
@@ -339,6 +342,17 @@ K(detile2, ushort)
 K(detile4, uint)
 K(detile8, uint2)
 K(detile16, uint4)
+// The inverse, same arguments: buffer 0 stays the tiled side.
+#define T(NAME, T) kernel void NAME(device T* tiled [[buffer(0)]], device const T* src [[buffer(1)]], \
+	constant P& p [[buffer(2)]], device const uint* tab [[buffer(3)]], \
+	uint3 g [[thread_position_in_grid]]) { \
+	tiled[tiled_offset(p, tab, g) / sizeof(T)] = \
+	    src[(p.dst + g.z * p.slice + g.y * p.pitch + g.x * uint(sizeof(T))) / sizeof(T)]; }
+T(tile1, uchar)
+T(tile2, ushort)
+T(tile4, uint)
+T(tile8, uint2)
+T(tile16, uint4)
 )";
 
 struct Params {
@@ -350,6 +364,7 @@ struct Params {
 
 id<MTLDevice>               g_device = nil;
 id<MTLComputePipelineState> g_pipelines[5];
+id<MTLComputePipelineState> g_tile_pipelines[5];
 id<MTLBuffer>               g_table_buffers[FamilyCount][5];
 
 } // namespace
@@ -373,21 +388,25 @@ void DetileInit(id<MTLDevice> device) {
 			std::fprintf(stderr, "[psm] detile pipeline %u: %s\n", 1u << i,
 			             error.localizedDescription.UTF8String);
 		}
+		function = [library newFunctionWithName:[NSString stringWithFormat:@"tile%u", 1u << i]];
+		g_tile_pipelines[i] = [device newComputePipelineStateWithFunction:function error:&error];
 	}
 }
 
-bool EncodeDetile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, id<MTLBuffer> src,
-                  uint64_t src_offset, uint64_t src_size, id<MTLBuffer> dst, uint64_t dst_offset,
-                  UploadTransform transform) {
+// src: the tiled (guest) side, dst: the linear one; `pipelines` say which way the bytes go.
+static bool EncodeRegions(const id<MTLComputePipelineState> __strong* pipelines,
+                          id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan,
+                          id<MTLBuffer> src, uint64_t src_offset, uint64_t src_size,
+                          id<MTLBuffer> dst, uint64_t dst_offset, UploadTransform transform) {
 	if (!std::has_single_bit(plan.bytes) || plan.bytes > 16) {
 		return false;
 	}
 	const auto log2 = static_cast<uint32_t>(std::countr_zero(plan.bytes));
-	if (g_pipelines[log2] == nil || src == nil || dst == nil) {
+	if (pipelines[log2] == nil || src == nil || dst == nil) {
 		return false;
 	}
 	const auto family = static_cast<uint32_t>(plan.block.family);
-	[encoder setComputePipelineState:g_pipelines[log2]];
+	[encoder setComputePipelineState:pipelines[log2]];
 	if (!plan.linear) {
 		auto& buffer = g_table_buffers[family][log2];
 		if (buffer == nil) {
@@ -440,6 +459,45 @@ bool EncodeDetile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, 
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 		[encoder dispatchThreads:MTLSizeMake(r.width, r.height, r.depth)
 		    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+	}
+	return all;
+}
+
+bool EncodeDetile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, id<MTLBuffer> src,
+                  uint64_t src_offset, uint64_t src_size, id<MTLBuffer> dst, uint64_t dst_offset,
+                  UploadTransform transform) {
+	return EncodeRegions(g_pipelines, encoder, plan, src, src_offset, src_size, dst, dst_offset,
+	                     transform);
+}
+
+bool EncodeTile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, id<MTLBuffer> src,
+                uint64_t src_offset, id<MTLBuffer> tiled, uint64_t tiled_offset,
+                uint64_t tiled_size) {
+	return !plan.linear && EncodeRegions(g_tile_pipelines, encoder, plan, tiled, tiled_offset,
+	                                     tiled_size, src, src_offset, UploadTransform::None);
+}
+
+bool EncodeTextureReads(id<MTLBlitCommandEncoder> encoder, const DetilePlan& plan,
+                        id<MTLBuffer> buffer, uint64_t offset, uint64_t size,
+                        id<MTLTexture> texture) {
+	bool all = true;
+	for (const auto& r: plan.regions) {
+		const uint64_t end = r.linear_offset + uint64_t {r.slice_bytes} * (r.depth - 1) +
+		                     uint64_t {r.pitch_bytes} * (r.height - 1) + r.width * plan.bytes;
+		if (end > size || r.level >= texture.mipmapLevelCount ||
+		    r.slice >= texture.arrayLength) {
+			all = false;
+			continue;
+		}
+		[encoder copyFromTexture:texture
+		             sourceSlice:r.slice
+		             sourceLevel:r.level
+		            sourceOrigin:MTLOriginMake(0, 0, r.z)
+		              sourceSize:MTLSizeMake(r.texel_width, r.texel_height, r.depth)
+		                toBuffer:buffer
+		       destinationOffset:offset + r.linear_offset
+		  destinationBytesPerRow:r.pitch_bytes
+		destinationBytesPerImage:r.slice_bytes];
 	}
 	return all;
 }

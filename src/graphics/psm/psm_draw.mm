@@ -20,6 +20,7 @@
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
@@ -341,10 +342,13 @@ DrawState& D() {
 
 // How long a draw waits for a pipeline or shader that is not there yet: until it is built, or for
 // targets drawn every frame within NPS5_PSM_PIPE_BUDGET_MS a frame (default 6), see PipelineBudget.
-// NPS5_PSM_PIPE_WAIT_MS fixes it for every draw (-1: until built; 0: never wait).
-constexpr int64_t NoFixedWait = INT64_MIN;
+// NPS5_PSM_PIPE_WAIT_MS fixes it for every draw (-1: until built; 0: never wait), or the profile's
+// KYTY_PIPELINE_SKIP=0 (Settings::DrawWaitMs).
+constexpr int64_t NoFixedWait = Settings::NoFixedWait;
 int64_t           FixedWaitMs() {
-	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", NoFixedWait);
+	static const int64_t ms =
+	    Settings::DrawWaitMs(std::getenv("NPS5_PSM_PIPE_WAIT_MS"), std::getenv("KYTY_PIPELINE_SKIP"),
+	                         std::getenv("KYTY_PIPELINE_TAKE_TIMEOUT_MS"));
 	return ms;
 }
 

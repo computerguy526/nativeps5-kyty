@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -316,7 +317,8 @@ struct Resolver {
 } // namespace
 
 bool BindlessEnabled() noexcept {
-	static const bool enabled = EnvBool("NPS5_PSM_BINDLESS", false) && EnvBool("KYTY_BINDLESS", true);
+	static const bool enabled =
+	    Settings::Bindless(std::getenv("NPS5_PSM_BINDLESS"), std::getenv("KYTY_BINDLESS"));
 	return enabled;
 }
 
@@ -338,7 +340,7 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 		options.budget = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_BINDLESS_BUDGET", 256), 1, 65536));
 		options.volumes_as_arrays = ShaderRecompiler::GetCodegenOptions().bindless_3d_as_array;
 		options.runtime_int       = ShaderRecompiler::GetCodegenOptions().runtime_int_images;
-		PSM_LOG("bindless images: table made (NPS5_PSM_BINDLESS=1)");
+		PSM_LOG("bindless images: table made");
 		return new BindlessTable(Device(), host, options); // never destroyed
 	}();
 	static std::vector<uint32_t>       srt;
