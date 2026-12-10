@@ -88,6 +88,8 @@ uint64_t Flush(FlushCause cause, bool force = false);
 // Blocks until `tick` completed; flushes first when it is the open one. Counted by reason.
 void Wait(uint64_t tick, WaitReason reason);
 void WaitIdle(WaitReason reason = WaitReason::Idle); // Flush + wait + priority ops + pending ops
+// Waits at most `us` for any tick to complete (a held flush polling the GPU's progress).
+void WaitProgress(uint32_t us);
 // KYTY-style split: submit the frame's work (SubmitDone) without waiting.
 inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
 // A fatal command-buffer error was seen (timeout, page fault...): nothing more is committed.
@@ -155,6 +157,7 @@ struct Stats {
 	uint64_t waits[static_cast<int>(WaitReason::Count)] {};
 	uint64_t wait_ns[static_cast<int>(WaitReason::Count)] {};
 	uint64_t barriers[static_cast<int>(BarrierKind::Count)] {};
+	uint64_t flushes_held    = 0; // slice ends that stayed open while the GPU was busy
 	uint64_t encoder_splits  = 0; // encoder ends a barrier caused
 	uint64_t memory_barriers = 0; // in-encoder memory barriers
 	uint64_t commits         = 0;
@@ -164,6 +167,7 @@ struct Stats {
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
+void                NoteFlushHeld() noexcept;
 // "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
 // Returns the number of characters written (NUL-terminated).
 int FormatStats(char* out, int size);

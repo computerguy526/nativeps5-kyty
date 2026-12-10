@@ -33,6 +33,7 @@
 
 #define private public
 #define protected public
+#include "common/liveSwitch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -112,12 +113,38 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
     : m_graphics(graphics), m_master(master) {}
 CommandScheduler::CommandPool::~CommandPool() {}
 
+// ---- lazy submits ------------------------------------------------------------------------------------
+// A submission of the guest (a "slice") ends in a flush, and each flush is a command buffer that
+// cuts the open render pass (a full load and store of its targets). While the GPU still has at
+// least `lead` command buffers to run, a flush now starts nothing sooner: the recording stays open
+// (KYTY_FLUSH_DEFER, the front end's own hold) and goes when the GPU is down to its last buffer, or
+// with any other flush. Labels of the held tick wait for the same GPU work either way, so they do
+// not decline the hold (upstream's rule): m_priority_tick stays 0.
+// NPS5_PSM_LAZY_SUBMIT=<lead> (default 2, 0: every slice submits).
+namespace {
+int64_t LazyLead() {
+	static const int64_t lead = Psm::EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
+	return lead;
+}
+// Between the end of a slice that held its flush and the begin of the next one only the GPU
+// thread's idle loop flushes (it may poll); every other flush comes from inside a slice and must
+// be taken: a wait may follow it.
+bool g_hold_window = false;
+} // namespace
+
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this) {
 	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
 	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
+	if (LazyLead() > 0) {
+		setenv("KYTY_FLUSH_DEFER", std::to_string(LazyLead()).c_str(), 0);
+		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");
+	}
+	// Never an idle flush inside a render pass.
+	setenv("KYTY_IDLE_FLUSH_PASS", "1", 0);
+	(void)Live::ReloadFromEnvironment("KYTY_IDLE_FLUSH_PASS");
 	Psm::Sync::SetPassMirror(&m_command.m_rendering, &m_command.m_rendering_serial);
 	Psm::Sync::SetRecordingThreadCheck([] { return GuestGpu::IsGpuThread(); });
 }
@@ -128,13 +155,21 @@ CommandScheduler::~CommandScheduler() {
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {
+	g_hold_window = false; // a slice begins
 	m_command.Bind(registers, user_config, shaders);
 }
 CommandBuffer& CommandScheduler::Current() { return m_command; }
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
-	m_flush_held = false;
+	if (m_flush_held && g_hold_window &&
+	    Psm::Sync::Backlog() >= static_cast<uint64_t>(LazyLead())) {
+		// The idle loop: the GPU has work; new submissions may still join the recording.
+		Psm::Sync::WaitProgress(100);
+		return;
+	}
+	m_flush_held  = false;
+	g_hold_window = false;
 	(void)Psm::Sync::Flush(Psm::Sync::FlushCause::SliceEnd);
 }
 void CommandScheduler::FlushAndWait() {
@@ -156,7 +191,11 @@ void     CommandScheduler::WaitRecorded(uint64_t, bool) {}
 uint64_t CommandScheduler::Backlog() {
 	return Psm::Sync::Backlog();
 }
-void CommandScheduler::HoldFlush() { m_flush_held = true; } // KYTY_FLUSH_DEFER
+void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
+	m_flush_held  = true;
+	g_hold_window = true;
+	Psm::Sync::NoteFlushHeld();
+}
 void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
 	Psm::Sync::SetProgressHook(hook, context);
 }
@@ -166,7 +205,9 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	                                  kind == PriorityOperationKind::EopInterrupt
 	                                      ? Psm::Sync::OpKind::EopInterrupt
 	                                      : Psm::Sync::OpKind::Generic);
-	m_priority_tick.store(Psm::Sync::CurrentTick(), std::memory_order_relaxed);
+	if (LazyLead() <= 0) {
+		m_priority_tick.store(Psm::Sync::CurrentTick(), std::memory_order_relaxed);
+	}
 }
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
 	Psm::Sync::DeferOperation(std::move(operation));

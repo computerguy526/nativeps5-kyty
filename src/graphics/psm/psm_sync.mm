@@ -55,7 +55,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  waits {};
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
-	std::atomic<uint64_t> encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
+	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
 	    fills_gpu {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, gpu_ns {0}, cb_errors {0};
 };
 
@@ -451,6 +451,19 @@ void Wait(uint64_t tick, WaitReason reason) {
 	s.stats.waits[r].fetch_add(1, std::memory_order_relaxed);
 	s.stats.wait_ns[r].fetch_add(NowNs() - start, std::memory_order_relaxed);
 	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WaitProgress(uint32_t us) {
+	auto&            s = S();
+	std::unique_lock lock(s.mutex);
+	const auto       done = s.completed.load(std::memory_order_relaxed);
+	s.done_cv.wait_for(lock, std::chrono::microseconds(us), [&] {
+		return s.completed.load(std::memory_order_relaxed) != done || s.lost.load();
+	});
+}
+
+void NoteFlushHeld() noexcept {
+	S().stats.flushes_held.fetch_add(1, std::memory_order_relaxed);
 }
 
 void WaitIdle(WaitReason reason) {
@@ -1018,6 +1031,7 @@ Stats GetStats() noexcept {
 		r.wait_ns[i] = a.wait_ns[i].load();
 	}
 	for (int i = 0; i < N<BarrierKind>(); i++) r.barriers[i] = a.barriers[i].load();
+	r.flushes_held    = a.flushes_held.load();
 	r.encoder_splits  = a.encoder_splits.load();
 	r.memory_barriers = a.memory_barriers.load();
 	r.commits         = a.commits.load();
@@ -1062,6 +1076,7 @@ int FormatStats(char* out, int size) {
 			add(" %s=%llu", CauseName(static_cast<FlushCause>(i)), static_cast<unsigned long long>(n));
 		}
 	}
+	add(" held=%llu", static_cast<unsigned long long>(now.flushes_held - old.flushes_held));
 	text += " | barriers";
 	for (int i = 0; i < N<BarrierKind>(); i++) {
 		if (const auto n = now.barriers[i] - old.barriers[i]; n != 0) {
