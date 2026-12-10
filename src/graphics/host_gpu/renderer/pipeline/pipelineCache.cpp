@@ -54,6 +54,7 @@
 #include "graphics/host_gpu/renderer/pipeline/levelDb.h"
 #include "graphics/host_gpu/renderer/pipeline/levelSchedule.h"
 #include "graphics/host_gpu/renderer/pipeline/levelTier.h"
+#include "graphics/host_gpu/renderer/pipeline/liveKeyDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCacheMappedFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h"
@@ -9269,6 +9270,14 @@ struct PipelineCache::JournalReplay {
 		replay_keys.insert(key);
 	}
 
+	// KYTY_DIAG_LIVE_KEYS: a loaded journal record or a pipeline this replay built (the list's keys
+	// are tracked only with a list or _VERIFY).
+	[[nodiscard]] bool Predicted(uint64_t key) {
+		if (loaded_keys.contains(key)) return true;
+		std::scoped_lock lock(keys_mutex);
+		return replay_keys.contains(key);
+	}
+
 	// The command processor created a graphics pipeline with this content key.
 	[[nodiscard]] bool CreatedByGame(uint64_t key) {
 		std::scoped_lock lock(game_keys_mutex);
@@ -9394,6 +9403,60 @@ struct PipelineCache::JournalReplay {
 	std::vector<std::thread>     threads;
 };
 
+namespace {
+
+// KYTY_DIAG_LIVE_KEYS (diagnostic, default off; liveKeyDiag.h): every graphics pipeline the game
+// creates that the launch replay did not build gets one "Live key" line naming the nearest journal
+// or list row and the fields that differ. 1 = up to 256 lines, n > 1 = up to n.
+static_assert(LiveKeyDiag::TwinSalt == PlainModuleIdentitySalt);
+
+uint64_t LiveKeyDiagLimit() {
+	static const uint64_t limit = [] {
+		const auto n = EnvU64("KYTY_DIAG_LIVE_KEYS", 0);
+		return n == 1 ? uint64_t {256} : n;
+	}();
+	return limit;
+}
+
+struct LiveKeyDiagState {
+	LiveKeyDiag::Index           index; // filled before the replay starts; read-only afterwards
+	std::mutex                   mutex;
+	std::unordered_set<uint64_t> seen;
+	std::atomic<uint64_t>        live {0}, lines {0}, unkeyed {0};
+};
+
+LiveKeyDiagState& LiveKeys() {
+	static LiveKeyDiagState state;
+	return state;
+}
+
+void NoteLiveKey(uint64_t key, std::span<const uint32_t> words, uint32_t snapshot_words,
+                 std::span<const std::pair<uint64_t, uint64_t>> identities,
+                 const std::array<uint64_t, 4>&                 guest) {
+	auto& diag = LiveKeys();
+	{
+		std::scoped_lock lock(diag.mutex);
+		if (!diag.seen.insert(key).second) return;
+	}
+	const auto n = diag.live.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (diag.lines.fetch_add(1, std::memory_order_relaxed) >= LiveKeyDiagLimit()) return;
+	const LiveKeyDiag::Identities ids(identities.begin(), identities.end());
+	const auto                    report = diag.index.Find(ids, words, snapshot_words);
+	PipelineCacheLog("Live key #{}: VS 0x{:016x} PS 0x{:016x} {}", n, guest[0], guest[3],
+	                 LiveKeyDiag::Format(key, ids, report));
+}
+
+void NoteLiveUnkeyed(const std::array<uint64_t, 4>& guest) {
+	auto&      diag = LiveKeys();
+	const auto n    = diag.unkeyed.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (diag.lines.fetch_add(1, std::memory_order_relaxed) >= LiveKeyDiagLimit()) return;
+	PipelineCacheLog("Live key (no key) #{}: VS 0x{:016x} PS 0x{:016x}: a pipeline without a "
+	                 "journal key; no list or journal row can hold it",
+	                 n, guest[0], guest[3]);
+}
+
+} // namespace
+
 bool PipelineCache::IsKnownPipeline(uint64_t key) const {
 	return key != 0 && m_known != nullptr && m_known->Contains(key);
 }
@@ -9405,6 +9468,8 @@ void PipelineCache::NoteKnownPipeline(uint64_t key) {
 void PipelineCache::NoteJournalPipeline(uint64_t key, std::span<const uint32_t> words, uint32_t snapshot_words,
                                         std::span<const std::pair<uint64_t, uint64_t>> identities,
                                         const std::array<uint64_t, 4>& guest) {
+	if (LiveKeyDiagLimit() != 0 && m_journal_replay != nullptr && !m_journal_replay->Predicted(key))
+		NoteLiveKey(key, words, snapshot_words, identities, guest);
 	if (m_journal_replay != nullptr) m_journal_replay->NoteCreated(key, guest);
 	if (m_journal == nullptr) return;
 	if (!m_journal->Contains(key)) {
@@ -9627,6 +9692,30 @@ void PipelineCache::InitializePipelineJournal() {
 		replay.cache_limit_bytes = static_cast<size_t>(limit_mb) * 1024 * 1024;
 		PipelineCacheLog("Pipeline list: {} pipelines queued for the replay (driver cache limit {} MB)", usable,
 		                 limit_mb);
+	}
+	// KYTY_DIAG_LIVE_KEYS: every row the replay knows, for the nearest-row search of live
+	// pipelines.
+	if (LiveKeyDiagLimit() != 0) {
+		auto& diag = LiveKeys();
+		for (const auto& item: replay.items) {
+			PipelineJournalPayload payload;
+			if (!DecodePipelineJournalPayload(item.record.payload, payload,
+			                                  PipelineJournalStagesMax))
+				continue;
+			diag.index.Add({.key            = item.record.key,
+			                .identities     = std::move(payload.identities),
+			                .words          = std::move(payload.words),
+			                .snapshot_words = payload.snapshot_words,
+			                .source         = !item.from_list  ? "journal"
+			                                  : item.twin      ? "twin"
+			                                  : item.predicted ? "predicted"
+			                                                   : "list"});
+		}
+		PipelineCacheLog(
+		    "Live key diag: {} journal and list rows indexed; pipelines the game "
+		    "creates that the replay did not build are logged (KYTY_DIAG_LIVE_KEYS, up "
+		    "to {} lines)",
+		    diag.index.Size(), LiveKeyDiagLimit());
 	}
 	// Without a driver cache a rebuilt pipeline helps nobody; KYTY_PIPELINE_JOURNAL_FORCE=1
 	// rebuilds anyway (tests). KYTY_PIPELINE_REPLAY_ALL=1 (nps5, default off): the launch phase
@@ -14128,6 +14217,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
 			                 vs_hash);
 		}
 	}
+	if (content.key == 0 && LiveKeyDiagLimit() != 0 && m_journal_replay != nullptr)
+		NoteLiveUnkeyed(guest);
 	return remember(*iter->second);
 }
 
