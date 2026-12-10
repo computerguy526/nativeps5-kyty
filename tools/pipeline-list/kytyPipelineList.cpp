@@ -1093,7 +1093,7 @@ int Retarget(const Arguments& args) {
 	std::vector<size_t> level_total(file.levels.size()), level_kept(file.levels.size());
 	for (const auto& pipeline: file.pipelines) {
 		const bool keep = std::all_of(pipeline.stages.begin(), pipeline.stages.end(), [&](const PipelineList::Stage& stage) {
-			return resolved.permutation_entry[stage.permutation] != UINT32_MAX ||
+			return PipelineList::IsGeneratedStage(stage) || resolved.permutation_entry[stage.permutation] != UINT32_MAX ||
 			       resolved.pending[file.permutations[stage.permutation].shader];
 		});
 		for (const auto level: pipeline.levels) {

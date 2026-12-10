@@ -18,11 +18,7 @@ using ShaderRecompiler::Spirv::Builder;
 
 constexpr uint32_t SpirvVersion15 = 0x00010500u;
 
-struct Parameter {
-	uint32_t input_location  = 0;
-	uint32_t output_location = 0;
-	bool     flat            = false;
-};
+using Parameter = RectListParameter;
 
 std::vector<Parameter> GetParameters(const ShaderVertexInputInfo& vertex_info,
                                      const ShaderPixelInputInfo*  pixel_info) {
@@ -346,9 +342,17 @@ private:
 
 } // namespace
 
+std::vector<RectListParameter> RectListParameters(const ShaderVertexInputInfo& vertex_info,
+                                                  const ShaderPixelInputInfo*  pixel_info) {
+	return GetParameters(vertex_info, pixel_info);
+}
+
 RectListShaders BuildRectListShaders(const ShaderVertexInputInfo& vertex_info,
                                      const ShaderPixelInputInfo*  pixel_info) {
-	const auto      parameters = GetParameters(vertex_info, pixel_info);
+	return BuildRectListShaders(GetParameters(vertex_info, pixel_info));
+}
+
+RectListShaders BuildRectListShaders(const std::vector<RectListParameter>& parameters) {
 	RectListEmitter control(parameters, spv::ExecutionModelTessellationControl);
 	RectListEmitter evaluation(parameters, spv::ExecutionModelTessellationEvaluation);
 	return {control.EmitControl(), evaluation.EmitEvaluation()};

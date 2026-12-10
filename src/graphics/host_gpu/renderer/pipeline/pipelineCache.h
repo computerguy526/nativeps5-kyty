@@ -133,6 +133,14 @@ struct ShaderProgram {
 	explicit operator bool() const { return id != 0 && module != nullptr; }
 };
 
+// KYTY_JOURNAL_GENERATED_STAGES=1 (default off; generatedStage.h): a RECTLIST draw's generated
+// tessellation pair comes from AcquireGeneratedStage, one module per recipe for the session
+// (never destroyed by the caller), registered with its content hash and recipe identity, so the
+// pipeline gets a journal key and a list row. Null when the identity names no recipe.
+[[nodiscard]] bool             GeneratedStagesEnabled();
+[[nodiscard]] vk::ShaderModule AcquireGeneratedStage(vk::Device device, uint64_t identity, uint64_t bindings);
+[[nodiscard]] bool             IsGeneratedStageModule(vk::ShaderModule module);
+
 class PipelineCache {
 public:
 	explicit PipelineCache(GraphicContext& graphics);
