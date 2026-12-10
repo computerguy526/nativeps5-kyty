@@ -116,6 +116,7 @@ struct Stats {
 	uint64_t uploads = 0, upload_bytes = 0, upload_chunks = 0;
 	uint64_t faults = 0, fault_pages = 0, watch_calls = 0, watch_pages = 0, cpu_notes = 0;
 	uint64_t gpu_marks = 0, readback_waits = 0;
+	uint64_t pending_scans = 0, pending_scanned = 0; // GpuWriteTick: the list looked at, its entries
 	uint64_t bda_pages = 0, bda_faults = 0, bda_faults_unmapped = 0, bda_table_rebuilds = 0;
 	uint64_t mapped_bytes = 0, mapped_ranges = 0;
 };

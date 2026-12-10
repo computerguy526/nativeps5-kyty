@@ -112,7 +112,7 @@ struct AtomicStats {
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
 	    cpu_notes {0};
-	std::atomic<uint64_t> gpu_marks {0}, readback_waits {0};
+	std::atomic<uint64_t> gpu_marks {0}, readback_waits {0}, pending_scans {0}, pending_scanned {0};
 	std::atomic<uint64_t> bda_pages {0}, bda_faults {0}, bda_faults_unmapped {0},
 	    bda_table_rebuilds {0};
 };
@@ -641,43 +641,48 @@ UnfairLock                g_pending_lock;
 std::vector<PendingWrite> g_pending;
 uint32_t                  g_pending_slot[64] {};
 uint64_t                  g_pending_done = 0; // completed writes up to here are dropped
-// Lock-free answers for GpuWriteTick (thousands of CPU reads a frame): the newest pending tick, and
-// one bit per MiB (modulo 1 GiB) that a pending write touches. Both only ever err towards "ask".
+// Lock-free answers for GpuWriteTick (tens of thousands of CPU reads a frame): the newest pending
+// tick, and for every 4 KiB page (modulo 1 GiB) the newest tick that writes into it. Nothing has to
+// be taken back when ticks complete. They only ever err towards "ask".
 std::atomic<uint64_t> g_pending_newest {0};
-constexpr uint32_t    FilterWords = 16;
-std::atomic<uint64_t> g_pending_filter[FilterWords] {};
+constexpr uint32_t    MarkBits  = 12;
+constexpr uint64_t    MarkSlots = uint64_t {1} << 18u;
+constexpr uint64_t    MarkMost  = uint64_t {64} << 20u; // a larger write counts as one of everything
+std::atomic<uint32_t> g_page_tick[MarkSlots] {};
+std::atomic<uint32_t> g_wide_tick {0};
+size_t                g_prune_at = 256;
 
-// Calls fn(word, bits) for the filter words of [lo, hi); false: the range covers all of it.
-template <typename Fn>
-bool ForEachFilterWord(uint64_t lo, uint64_t hi, Fn&& fn) {
-	const uint64_t first = lo >> 20u, last = (hi - 1) >> 20u;
-	if (last - first >= FilterWords * 64u) return false;
-	for (uint64_t at = first; at <= last;) {
-		const uint64_t stop = std::min(last, at | 63u);
-		const uint64_t n    = stop - at + 1;
-		const uint64_t bits = (n == 64 ? ~uint64_t {0} : (uint64_t {1} << n) - 1) << (at & 63u);
-		fn(uint32_t(at >> 6u) % FilterWords, bits);
-		at = stop + 1;
+// g_pending_lock held.
+void MarkPages(uint64_t lo, uint64_t hi, uint64_t tick) {
+	if (hi - lo > MarkMost) {
+		g_wide_tick.store(static_cast<uint32_t>(tick), std::memory_order_release);
+		return;
 	}
-	return true;
+	for (uint64_t page = lo >> MarkBits; page <= (hi - 1) >> MarkBits; page++) {
+		g_page_tick[page % MarkSlots].store(static_cast<uint32_t>(tick), std::memory_order_release);
+	}
 }
 
-// Drops the writes of completed ticks. g_pending_lock held.
-void PrunePending(uint64_t done) {
-	if (done <= g_pending_done) return;
-	g_pending_done = done;
-	if (std::erase_if(g_pending, [&](const PendingWrite& w) { return w.tick <= done; }) == 0) return;
-	uint64_t filter[FilterWords] {};
-	for (const auto& w: g_pending) {
-		if (!ForEachFilterWord(w.lo, w.hi, [&](uint32_t i, uint64_t bits) { filter[i] |= bits; })) {
-			std::fill(std::begin(filter), std::end(filter), ~uint64_t {0});
-			break;
+// False: no uncompleted tick writes any page of [lo, hi).
+bool MayBePending(uint64_t lo, uint64_t hi, uint64_t done) noexcept {
+	if (hi - lo > MarkMost || g_wide_tick.load(std::memory_order_acquire) > done) {
+		return true;
+	}
+	for (uint64_t page = lo >> MarkBits; page <= (hi - 1) >> MarkBits; page++) {
+		if (g_page_tick[page % MarkSlots].load(std::memory_order_acquire) > done) {
+			return true;
 		}
 	}
-	// Whole words, each covering every live write: a reader never misses one.
-	for (uint32_t i = 0; i < FilterWords; i++) {
-		g_pending_filter[i].store(filter[i], std::memory_order_release);
-	}
+	return false;
+}
+
+// Drops the writes of completed ticks, once there are twice as many as were left the last time.
+// g_pending_lock held.
+void PrunePending(uint64_t done) {
+	if (done <= g_pending_done || g_pending.size() < g_prune_at) return;
+	g_pending_done = done;
+	std::erase_if(g_pending, [&](const PendingWrite& w) { return w.tick <= done; });
+	g_prune_at = std::max<size_t>(256, g_pending.size() * 2);
 }
 
 // --- uploads (recording thread) -------------------------------------------------------------------
@@ -940,11 +945,7 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 	const uint64_t hi   = size < AddressLimit - address ? address + size : AddressLimit;
 	const Guard    lock(g_pending_lock);
 	PrunePending(DoneTick());
-	if (!ForEachFilterWord(address, hi, [](uint32_t i, uint64_t bits) {
-		    g_pending_filter[i].fetch_or(bits, std::memory_order_acq_rel);
-	    })) {
-		for (auto& word: g_pending_filter) word.store(~uint64_t {0}, std::memory_order_release);
-	}
+	MarkPages(address, hi, tick);
 	auto& slot = g_pending_slot[((address >> 8u) ^ size) & 63u];
 	if (slot < g_pending.size() && g_pending[slot].lo == address && g_pending[slot].hi == hi) {
 		g_pending[slot].tick = tick;
@@ -973,17 +974,13 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 	// Asked about while stores through guest pointers are under way: the answer does not know them.
 	if (g_any_write_tick.load(std::memory_order_relaxed) > done) Add(g_stats.blind_queries);
 	if (g_pending_newest.load(std::memory_order_acquire) <= done) return 0;
-	const uint64_t hi  = size < AddressLimit - address ? address + size : AddressLimit;
-	bool           hit = false;
-	if (ForEachFilterWord(address, hi, [&](uint32_t i, uint64_t bits) {
-		    hit |= (g_pending_filter[i].load(std::memory_order_acquire) & bits) != 0;
-	    }) &&
-	    !hit) {
-		return 0;
-	}
+	const uint64_t hi = size < AddressLimit - address ? address + size : AddressLimit;
+	if (!MayBePending(address, hi, done)) return 0;
 	uint64_t    tick = 0;
 	const Guard lock(g_pending_lock);
 	PrunePending(done);
+	Add(g_stats.pending_scans);
+	Add(g_stats.pending_scanned, g_pending.size());
 	for (const auto& w: g_pending) {
 		if (w.tick > done && w.tick > tick && w.lo < hi && address < w.hi) tick = w.tick;
 	}
@@ -1593,6 +1590,8 @@ Stats GetStats() noexcept {
 	PSM_COPY(watch_pages);
 	PSM_COPY(cpu_notes);
 	PSM_COPY(gpu_marks);
+	PSM_COPY(pending_scans);
+	PSM_COPY(pending_scanned);
 	PSM_COPY(readback_waits);
 	PSM_COPY(bda_pages);
 	PSM_COPY(bda_faults);
@@ -1627,7 +1626,7 @@ int FormatStats(char* out, int size, uint32_t frames) {
         out, size_t(size),
         "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu cut %llu waits %llu unordered %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
         "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
-        "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu | ptr stores %.1f/f blind reads %.0f/f",
+        "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu | ptr stores %.1f/f blind reads %.0f/f | write scans %.0f/f of %.0f",
         static_cast<unsigned long long>(now.mapped_bytes >> 20u),
         static_cast<unsigned long long>(now.mapped_ranges),
         static_cast<unsigned long long>(now.windows),
@@ -1656,7 +1655,10 @@ int FormatStats(char* out, int size, uint32_t frames) {
         static_cast<unsigned long long>(now.retired_bytes >> 20u),
         static_cast<unsigned long long>(now.retired_peak >> 20u),
         static_cast<unsigned long long>(now.windows_evicted - last.windows_evicted),
-        per(now.any_marks, last.any_marks), per(now.blind_queries, last.blind_queries));
+        per(now.any_marks, last.any_marks), per(now.blind_queries, last.blind_queries),
+        per(now.pending_scans, last.pending_scans),
+        double(now.pending_scanned - last.pending_scanned) /
+            double(std::max<uint64_t>(now.pending_scans - last.pending_scans, 1)));
 	last = now;
 	return std::min(len, size > 0 ? size - 1 : 0);
 }
