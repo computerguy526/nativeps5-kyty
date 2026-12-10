@@ -187,7 +187,8 @@ PixelFormatInfo Format(BufferFormat format, bool depth) {
 	info.pixel_format    = entry->host;
 	info.bytes           = entry->bytes;
 	info.block           = entry->block;
-	info.storage_format  = SrgbToLinear(entry->host);
+	// As Kyty: a 32-bit SINT storage image is bound through its UINT view.
+	info.storage_format = entry->host == R32Sint ? uint32_t {R32Uint} : SrgbToLinear(entry->host);
 	info.numeric         = Prospero::SampledTextureNumericClass(format);
 	info.host_to_storage = entry->mapping;
 	info.transform       = entry->transform;

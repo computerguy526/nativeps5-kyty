@@ -53,7 +53,9 @@ PSM_TEST(formats) {
 			PSM_EQ(info.bytes, block);
 			PSM_EQ(info.block, 4u);
 		}
-		PSM_CHECK(ViewCompatible(info.pixel_format, info.storage_format));
+		// A storage view is the texture's own format or its linear twin (R32Sint: the R32Uint view).
+		PSM_CHECK(ViewCompatible(info.pixel_format, info.storage_format) ||
+		          format == BufferFormat::k32SInt);
 	}
 	PSM_CHECK(known >= 70);
 	PSM_EQ(Format(BufferFormat::k8_8_8_8UNorm).pixel_format, uint32_t(MTLPixelFormatRGBA8Unorm));

@@ -231,6 +231,42 @@ PSM_TEST(sampled_upload_and_reupload) {
 	g_gpu_write = 0;
 }
 
+PSM_TEST(cpu_rewritten_textures_are_renamed) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x2000000;
+	const auto     t       = Tsharp(address, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
+	uint64_t       textures = 0;
+	for (uint32_t frame = 0; frame < 6; frame++) {
+		std::memset(Guest(address), static_cast<int>(frame + 1), 4 * 256);
+		g_version++;
+		g_epoch++;
+		const auto ref    = GetTexture(t.w, Sampled2D);
+		const auto texels = ReadTexture(ref.texture, 1); // ends the tick
+		PSM_EQ(texels[70], uint8_t(frame + 1));
+		if (frame == 2) {
+			textures = GetTextureStats().textures;
+		}
+	}
+	PSM_EQ(GetTextureStats().textures, textures); // spares are reused
+}
+
+PSM_TEST(min_lod_hides_levels) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	auto t = Tsharp(GuestBase + 0x2100000, BufferFormat::k8_8_8_8UNorm, 64, 64,
+	                TileMode::kStandard64KB, 5);
+	t.w[1] |= 0x200u << 8u; // MIN_LOD 2.0
+	const auto ref = GetTexture(t.w, Sampled2D);
+	PSM_EQ(uint32_t(ref.texture.width), 16u);
+	PSM_EQ(uint32_t(ref.texture.mipmapLevelCount), 3u);
+	PSM_CHECK(Submit());
+}
+
 PSM_TEST(linear_texture) {
 	if (PsmTest::Device() == nil) {
 		return;
@@ -336,6 +372,12 @@ PSM_TEST(depth_and_stencil_planes) {
 	MarkTargetWritten(d.address);
 	const auto t = Tsharp(d.address, BufferFormat::k32Float, 128, 128, TileMode::kDepth);
 	PSM_CHECK(GetTexture(t.w, Sampled2D).base == depth);
+	const auto r001 = GetTexture(
+	    Tsharp(d.address, BufferFormat::k32Float, 128, 128, TileMode::kDepth, 1,
+	           Prospero::ImageType::kColor2D, 1, 4u | (1u << 9u))
+	        .w,
+	    Sampled2D);
+	PSM_CHECK(r001.base == depth && r001.texture != depth && r001.texture.swizzle.green == MTLTextureSwizzleZero);
 	ViewUse compare;
 	compare.depth_compare = true;
 	PSM_CHECK(GetTexture(t.w, compare).base == depth);

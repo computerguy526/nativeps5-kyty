@@ -39,6 +39,7 @@ struct ViewUse {
 	bool storage       = false; // written (or read_write) image
 	bool atomic        = false; // R32Uint view
 	bool depth_compare = false; // MSL depth2d: a depth-format texture
+	bool depth_bits    = false; // a k16UInt T# of a D16 surface, read as UNorm (the shader converts)
 	bool identity      = false; // no DST_SEL swizzle (storage, or the shader converts the format)
 	bool r128          = false; // 4-dword T#
 	bool mip_dynamic   = false; // IMAGE_STORE_MIP: the view keeps every level
@@ -65,6 +66,7 @@ struct TextureStats {
 	uint64_t lookups = 0, hits = 0, textures = 0, texture_bytes = 0, views = 0, samplers = 0;
 	uint64_t uploads = 0, upload_bytes = 0, upload_ns = 0, gpu_detiles = 0, linear_uploads = 0;
 	uint64_t target_hits = 0, target_copies = 0, recreates = 0, null_binds = 0, unsupported = 0;
+	uint64_t renames = 0;
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 };
 [[nodiscard]] TextureStats GetTextureStats() noexcept; // totals since start

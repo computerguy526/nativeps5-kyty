@@ -39,6 +39,14 @@ struct View {
 	id<MTLTexture> texture = nil;
 };
 
+// A texture a surface was renamed away from, kept for the next rename (no allocation, no residency
+// change when the CPU rewrites a texture every frame).
+struct Spare {
+	id<MTLTexture>    texture = nil;
+	std::vector<View> views;
+	uint64_t          serial = 0, tick = 0;
+};
+
 struct Surface {
 	uint64_t          uid = 0;
 	TextureLayoutDesc layout;
@@ -57,6 +65,7 @@ struct Surface {
 	uint64_t          texture_bytes = 0;
 	uint64_t          serial        = 0; // of `texture`
 	std::vector<View> views;
+	std::vector<Spare> spares;
 
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
@@ -156,6 +165,7 @@ struct State {
 
 	TextureStats stats;
 	bool         alias_fresh = true;
+	bool         min_lod     = true;
 	bool         strict      = false;
 	bool         rt_reupload = false;
 	uint64_t     budget      = 0;
@@ -220,8 +230,23 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	return true;
 }
 
+void DropSpares(Surface& s) {
+	auto& g = G();
+	for (auto& spare: s.spares) {
+		Memory::RemoveResident(spare.texture);
+		g.stats.textures--;
+		g.stats.texture_bytes -= s.texture_bytes;
+		Sync::DeferOperation([spare = std::move(spare)]() mutable {
+			spare.views.clear();
+			spare.texture = nil;
+		});
+	}
+	s.spares.clear();
+}
+
 void DropTexture(Surface& s) {
 	auto& g = G();
+	DropSpares(s);
 	if (s.texture == nil) {
 		return;
 	}
@@ -475,9 +500,31 @@ void Upload(Surface& s) {
 	g.pending.push_back(std::move(p));
 }
 
+void Rename(Surface& s) {
+	auto& g = G();
+	Spare old {s.texture, std::move(s.views), s.serial, s.use_tick};
+	s.views.clear();
+	s.texture = nil;
+	g.stats.renames++;
+	for (auto& spare: s.spares) {
+		if (Sync::IsFree(spare.tick)) {
+			s.texture = spare.texture;
+			s.views   = std::move(spare.views);
+			s.serial  = spare.serial;
+			spare     = std::move(old);
+			return;
+		}
+	}
+	s.spares.push_back(std::move(old));
+	(void)MakeTexture(s, s.usage);
+}
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
+	if (s.texture == nil) {
+		return;
+	}
 	if (s.gpu_written && !g.rt_reupload && g.frame - s.write_frame < TargetQuiet) {
 		return;
 	}
@@ -498,13 +545,11 @@ void EnsureCurrent(Surface& s) {
 	}
 	s.version = version;
 	if (s.has_content && !s.target && !Sync::IsFree(s.use_tick)) {
-		// The GPU may still read the old texels: a new texture (renaming), no synchronisation.
-		const auto usage = s.usage;
-		DropTexture(s);
-		if (!MakeTexture(s, usage)) {
+		// The GPU may still read the old texels: another texture (renaming), no synchronisation.
+		Rename(s);
+		if (s.texture == nil) {
 			return;
 		}
-		g.stats.recreates++;
 	}
 	s.gpu_written = false;
 	Upload(s);
@@ -765,7 +810,8 @@ bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 	if (static_cast<uint32_t>(type) < 8) {
 		return false; // not an image descriptor
 	}
-	w.format = Format(t.Format(), use.depth_compare);
+	const auto format = use.depth_bits ? Prospero::BufferFormat::k16UNorm : t.Format();
+	w.format          = Format(format, use.depth_compare);
 	if (!w.format.IsValid()) {
 		G().stats.unsupported++;
 		Unsupported("texture format");
@@ -773,7 +819,7 @@ bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 	}
 	auto& l   = w.layout;
 	w.address = t.Base40();
-	l.format  = t.Format();
+	l.format  = format;
 	l.tile    = t.TileMode();
 	l.width   = t.Width5() + 1u;
 	l.height  = one_d ? 1u : t.Height5() + 1u;
@@ -797,6 +843,13 @@ bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 		}
 		w.base_level  = std::min(base, l.levels - 1);
 		w.level_count = std::min(last, l.levels - 1) - w.base_level + 1;
+		// T# MIN_LOD hides the levels above it (streaming): Metal has no such view field, so the
+		// view starts at that level.
+		if (const uint32_t first = t.MinLod() / 256u; !use.storage && G().min_lod && first > w.base_level) {
+			const auto end = w.base_level + w.level_count;
+			w.base_level   = std::min(first, end - 1);
+			w.level_count  = end - w.base_level;
+		}
 		if (use.storage && !use.mip_dynamic) {
 			w.base_level  = std::min(w.base_level + use.mip, l.levels - 1);
 			w.level_count = 1;
@@ -985,6 +1038,7 @@ ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& r) {
 	use.atomic        = r.written && r.atomic && !r.atomic64;
 	use.depth_compare = r.depth_compare && !r.written;
 	use.identity      = r.written || r.conversion_format != Prospero::BufferFormat::kInvalid;
+	use.depth_bits    = ShaderRecompiler::IR::ReadsDepthBits(r);
 	use.r128          = r.r128;
 	use.mip_dynamic   = false; // per-mip views (ViewUse::mip)
 	use.numeric       = r.numeric_class;
@@ -1000,7 +1054,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	key.use[0] = static_cast<uint32_t>(use.dim) | (use.storage ? 1u << 8u : 0) |
 	             (use.atomic ? 1u << 9u : 0) | (use.depth_compare ? 1u << 10u : 0) |
 	             (use.identity ? 1u << 11u : 0) | (use.r128 ? 1u << 12u : 0) |
-	             (use.mip_dynamic ? 1u << 13u : 0) | (static_cast<uint32_t>(use.mip) << 16u);
+	             (use.mip_dynamic ? 1u << 13u : 0) | (use.depth_bits ? 1u << 14u : 0) | (static_cast<uint32_t>(use.mip) << 16u);
 	key.use[1] = static_cast<uint32_t>(use.numeric);
 
 	auto [it, inserted] = g.entries.try_emplace(key);
@@ -1351,8 +1405,14 @@ id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
 		}
 	}
 	if (r.ForceUnormCoords()) {
-		Unsupported("unnormalized sampler coordinates");
+		d.normalizedCoordinates = NO;
 		d.sAddressMode = d.tAddressMode = d.rAddressMode = MTLSamplerAddressModeClampToEdge;
+		d.minFilter       = d.magFilter;
+		d.mipFilter       = MTLSamplerMipFilterNotMipmapped;
+		d.maxAnisotropy   = 1;
+		d.lodMinClamp     = 0.0f;
+		d.lodMaxClamp     = 0.0f;
+		d.compareFunction = MTLCompareFunctionNever;
 	}
 	id<MTLSamplerState> sampler = [g.device newSamplerStateWithDescriptor:d];
 	if (sampler == nil) {
@@ -1380,6 +1440,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
+	g.min_lod     = EnvBool("NPS5_PSM_MIN_LOD", true);
 	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
 	DetileInit(device);
 }
@@ -1426,6 +1487,16 @@ void TextureFrameEnd() {
 		return;
 	}
 	ApplyUnmaps();
+	if (g.entries.size() > 65536) {
+		g.entries.clear();
+	}
+	for (auto& [address, list]: g.surfaces) {
+		for (auto& s: list) {
+			if (!s->spares.empty() && g.frame - s->use_frame > 120) {
+				DropSpares(*s);
+			}
+		}
+	}
 	// Staging chunks beyond a few are only needed while a level loads.
 	uint64_t kept = 0;
 	std::erase_if(g.chunks, [&](const Chunk& c) {
@@ -1474,14 +1545,15 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const double        f   = frames != 0 ? frames : 1;
 	const int           n   = std::snprintf(
         out, static_cast<size_t>(size),
-        "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames+copies %.2f "
+        "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
         "alias fresh %.2f copy %.2f target hits %.1f null %.1f views %llu samplers %llu",
         (unsigned long long)now.textures, double(now.texture_bytes) / 1048576.0,
         double(now.lookups - prev.lookups) / f,
         double((now.lookups - prev.lookups) - (now.hits - prev.hits)) / f,
         double(now.uploads - prev.uploads) / f,
         double(now.upload_bytes - prev.upload_bytes) / 1048576.0 / f,
-        double(now.recreates - prev.recreates) / f, double(now.alias_fresh - prev.alias_fresh) / f,
+        double(now.renames - prev.renames) / f, double(now.recreates - prev.recreates) / f,
+        double(now.alias_fresh - prev.alias_fresh) / f,
         double(now.alias_copies - prev.alias_copies) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
         (unsigned long long)now.views, (unsigned long long)now.samplers);
