@@ -28,6 +28,7 @@ namespace {
 id<MTLCommandBuffer>         g_cb      = nil;
 id<MTLComputeCommandEncoder> g_compute = nil;
 id<MTLBlitCommandEncoder>    g_blit    = nil;
+id<MTLRenderCommandEncoder>  g_render  = nil;
 id<MTLBuffer>                g_memory  = nil;
 constexpr uint64_t           Base      = uint64_t {1} << 32u;
 constexpr uint64_t           Bytes     = uint64_t {8} << 20u;
@@ -62,6 +63,11 @@ id<MTLCommandBuffer> CommandBuffer() {
 	return g_cb;
 }
 void EndEncoders() {
+	if (g_render != nil) {
+		Sync::OnRenderEncoderEnd(g_render);
+		[g_render endEncoding];
+		g_render = nil;
+	}
 	if (g_compute != nil) {
 		Sync::OnComputeEncoderEnd(g_compute);
 		[g_compute endEncoding];
@@ -403,6 +409,58 @@ PSM_TEST(barrier_splits_only_storing_passes) {
 	char text[512];
 	PSM_CHECK(Sync::FormatStats(text, sizeof(text)) > 0);
 	std::printf("     %s\n", text);
+}
+
+static void BeginPass() {
+	EndEncoders();
+	static id<MTLTexture> target = nil;
+	if (target == nil) {
+		auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                            width:16
+		                                                           height:16
+		                                                        mipmapped:NO];
+		d.usage = MTLTextureUsageRenderTarget;
+		target  = [PsmTest::Device() newTextureWithDescriptor:d];
+	}
+	auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = target;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	g_render = [CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+	Sync::OnRenderEncoderBegin(g_render);
+}
+
+PSM_TEST(label_fills_do_not_cut_a_pass) {
+	if (!Start()) return;
+	Sync::WaitIdle();
+	*Word(64) = 1;
+	// Held while the pass is open, written at the commit.
+	BeginPass();
+	Sync::FillBuffer(Base + 64, 4, 2, false);
+	PSM_CHECK(g_render != nil);
+	PSM_EQ(*Word(64), 1u);
+	PSM_CHECK(Sync::GpuWritePending(Base + 64, 4));
+	// The command processor reads it: committed and waited for.
+	PSM_CHECK(Sync::OnCpuRead(Base + 64, 4));
+	PSM_EQ(*Word(64), 2u);
+	// From now on it is a known label: on the CPU at once, the pass stays open.
+	BeginPass();
+	Sync::FillBuffer(Base + 64, 4, 3, false);
+	PSM_EQ(*Word(64), 3u);
+	PSM_CHECK(g_render != nil);
+	// A later draw that reads a held fill's bytes gets it first.
+	Sync::FillBuffer(Base + 512, 4, 7, false);
+	PSM_CHECK(g_render != nil);
+	Sync::NoteGpuRead(Base + 512, 256);
+	PSM_CHECK(g_render == nil);
+	Sync::WaitIdle();
+	PSM_EQ(*Word(512), 7u);
+	// Larger fills are data: at once, in order.
+	BeginPass();
+	Sync::FillBuffer(Base + 1024, 64, 9, false);
+	PSM_CHECK(g_render == nil);
+	Sync::WaitIdle();
+	PSM_EQ(*Word(1024 + 60), 9u);
 }
 
 PSM_TEST(shutdown_runs_everything) {

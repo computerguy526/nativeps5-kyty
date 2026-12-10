@@ -57,7 +57,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
-	    fills_gpu {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, gpu_ns {0}, cb_errors {0};
+	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, gpu_ns {0}, cb_errors {0};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -148,6 +148,16 @@ struct State {
 	// that the CP's own wait for it does not drain the GPU.
 	std::mutex                   labels_mutex;
 	std::unordered_set<uint64_t> labels;
+
+	// Label-sized fills on the GPU timeline while a render pass is open: written by the next compute
+	// encoder or at the commit, so that they do not cut the pass.
+	struct SmallFill {
+		uint64_t      address = 0;
+		id<MTLBuffer> buffer  = nil;
+		uint64_t      offset  = 0;
+		uint32_t      dwords = 0, value = 0;
+	};
+	std::vector<SmallFill> small_fills;
 
 	uint64_t    activity = 0;
 	ReadPages   reads;
@@ -385,6 +395,13 @@ bool DeviceLost() noexcept {
 
 uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	auto&      s    = S();
+	if (!s.small_fills.empty()) {
+		// The encoders ended: one of our own for them.
+		id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+		OnComputeEncoderBegin(encoder);
+		OnComputeEncoderEnd(encoder);
+		[encoder endEncoding];
+	}
 	const auto tick = s.current.load(std::memory_order_relaxed);
 	{
 		std::lock_guard lock(s.mutex);
@@ -635,6 +652,8 @@ void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder) {
 	}
 }
 
+static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder);
+
 void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
 	auto& s = S();
 	s.encoder_ranges.clear();
@@ -644,6 +663,9 @@ void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
 	s.encoder_serial++;
 	if (s.fences && s.all_valid) {
 		[encoder waitForFence:s.fence_all];
+	}
+	if (!s.small_fills.empty()) {
+		EncodeSmallFills(encoder);
 	}
 }
 
@@ -836,6 +858,14 @@ bool IsPolledLabel(uint64_t address, uint64_t bytes) {
 	return s.labels.contains(address);
 }
 
+// A label-sized fill that overlaps the range is still held back.
+bool SmallFillPending(uint64_t address, uint64_t size) {
+	const auto& fills = S().small_fills;
+	return std::any_of(fills.begin(), fills.end(), [&](const auto& fill) {
+		return fill.address < address + size && address < fill.address + fill.dwords * 4u;
+	});
+}
+
 // Host bytes of a whole guest range, writable (the write watch opened); null when unmapped.
 uint8_t* HostWritable(uint64_t address, uint64_t size) {
 	if (!Memory::IsMapped(address, size)) {
@@ -846,6 +876,22 @@ uint8_t* HostWritable(uint64_t address, uint64_t size) {
 }
 
 } // namespace
+
+static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder) {
+	auto& s        = S();
+	auto  pipeline = Compute::BuiltinPipeline("psm_fill", g_kernels, @"psm_fill");
+	if (pipeline != nil) {
+		BeforeDispatch(encoder, true);
+		[encoder setComputePipelineState:pipeline];
+		for (const auto& fill: s.small_fills) {
+			[encoder setBuffer:fill.buffer offset:fill.offset atIndex:0];
+			[encoder setBytes:&fill.value length:sizeof(fill.value) atIndex:1];
+			[encoder dispatchThreads:MTLSizeMake(fill.dwords, 1, 1)
+			    threadsPerThreadgroup:MTLSizeMake(fill.dwords, 1, 1)];
+		}
+	}
+	s.small_fills.clear();
+}
 
 // --- CP memory packets ------------------------------------------------------------------------
 
@@ -890,6 +936,11 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 		return;
 	}
 	NoteGpuWrite(dst, ref.size);
+	if (bytes <= 8u && s.pass_open && s.small_fills.size() < 1024) {
+		s.small_fills.push_back({dst, ref.buffer, ref.offset, static_cast<uint32_t>(ref.size / 4u), value});
+		s.stats.fills_held.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, ref.size / 4u);
 	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
 }
@@ -953,6 +1004,9 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 	if (((from_offset | to_offset | size) & 3u) == 0) {
 		(void)EncodeDwords("psm_copy", to, to_offset, from, from_offset, 0, size / 4u);
 	} else {
+		if (!s.small_fills.empty()) {
+			(void)ComputeEncoder(); // they come first
+		}
 		[BlitEncoder() copyFromBuffer:from
 		                 sourceOffset:from_offset
 		                     toBuffer:to
@@ -1051,7 +1105,10 @@ void ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count) {
 // --- hazard tracking --------------------------------------------------------------------------
 
 void NoteGpuRead(uint64_t address, uint64_t size) {
-	auto&      s    = S();
+	auto& s = S();
+	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
+		(void)ComputeEncoder(); // ends the open pass; the fills go first
+	}
 	const auto tick = static_cast<uint32_t>(CurrentTick());
 	s.activity++;
 	s.reads.ForPages(address, size, [&](uint32_t& t) { t = tick; });
@@ -1062,6 +1119,9 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 
 void NoteGpuWrite(uint64_t address, uint64_t size) {
 	auto& s = S();
+	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
+		(void)ComputeEncoder();
+	}
 	Memory::MarkGpuWritten(address, size);
 	if (s.concurrent && size != 0) {
 		s.dispatch_ranges.push_back({address, address + size, true});
@@ -1090,6 +1150,7 @@ Stats GetStats() noexcept {
 	r.commits         = a.commits.load();
 	r.fills_cpu       = a.fills_cpu.load();
 	r.fills_gpu       = a.fills_gpu.load();
+	r.fills_held      = a.fills_held.load();
 	r.copies_cpu      = a.copies_cpu.load();
 	r.copies_gpu      = a.copies_gpu.load();
 	r.writes_gpu      = a.writes_gpu.load();
@@ -1138,8 +1199,9 @@ int FormatStats(char* out, int size) {
 	}
 	add(" splits=%llu mem=%llu", static_cast<unsigned long long>(now.encoder_splits - old.encoder_splits),
 	    static_cast<unsigned long long>(now.memory_barriers - old.memory_barriers));
-	add(" | fill %llu/%llu", static_cast<unsigned long long>(now.fills_cpu - old.fills_cpu),
-	    static_cast<unsigned long long>(now.fills_gpu - old.fills_gpu));
+	add(" | fill %llu/%llu/%llu", static_cast<unsigned long long>(now.fills_cpu - old.fills_cpu),
+	    static_cast<unsigned long long>(now.fills_gpu - old.fills_gpu),
+	    static_cast<unsigned long long>(now.fills_held - old.fills_held));
 	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
 	    static_cast<unsigned long long>(now.copies_gpu - old.copies_gpu),
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));

@@ -165,7 +165,7 @@ struct Stats {
 	uint64_t encoder_splits  = 0; // encoder ends a barrier caused
 	uint64_t memory_barriers = 0; // in-encoder memory barriers
 	uint64_t commits         = 0;
-	uint64_t fills_cpu = 0, fills_gpu = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0;
+	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0;
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 };
