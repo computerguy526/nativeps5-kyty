@@ -167,8 +167,9 @@ CommandBuffer& CommandScheduler::Current() { return m_command; }
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
-	if (m_flush_held && g_hold_window &&
-	    Psm::Sync::Backlog() >= static_cast<uint64_t>(LazyLead())) {
+	// An open pass is worth more: it is cut only when the GPU would run dry.
+	const auto lead = static_cast<uint64_t>(Psm::PassOpen() ? 1 : LazyLead());
+	if (m_flush_held && g_hold_window && Psm::Sync::Backlog() >= lead) {
 		// The idle loop: the GPU has work; new submissions may still join the recording.
 		Psm::Sync::WaitProgress(100);
 		return;
@@ -194,7 +195,11 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 void     CommandScheduler::WaitRecorded(uint64_t, bool) {}
 uint64_t CommandScheduler::Backlog() {
-	return Psm::Sync::Backlog();
+	// The slice-end rule (hold while the GPU has work) and the release of a held flush ask this:
+	// a commit inside an open pass costs a store and a load of all its targets, so a slice that
+	// ends inside one always holds. Waits, flips and presents still commit.
+	const auto backlog = Psm::Sync::Backlog();
+	return LazyLead() > 0 && Psm::PassOpen() ? std::max<uint64_t>(backlog, 64) : backlog;
 }
 void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
 	m_flush_held  = true;
