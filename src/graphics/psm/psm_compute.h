@@ -38,7 +38,7 @@ inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
-	         no_pipeline = 0, pipelines_built = 0;
+	         no_pipeline = 0, pipelines_built = 0, surface_fills = 0;
 };
 [[nodiscard]] Stats GetStats() noexcept;
 

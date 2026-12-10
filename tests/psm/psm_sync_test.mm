@@ -106,6 +106,9 @@ void NoteEndReason(EndReason) {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
+bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
+	return false;
+}
 
 namespace Memory {
 void AddResident(id<MTLAllocation>, ResidencyClass) {}

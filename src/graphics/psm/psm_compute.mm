@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderBindings.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -291,6 +292,10 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	const bool fill      = !indirect && ResolveBufferFill(input, counts, args.mode, thread_dimensions,
 	                                                      fill_address, fill_size, fill_word);
 	LogLarge(*program, input, counts, fill, fill_address, fill_size, fill_word);
+	if (fill && ConsumeSurfaceFill(fill_address, fill_size, fill_word)) {
+		g_stats.surface_fills++; // a surface's next pass clears instead
+		return;
+	}
 
 	// Resources first (they may end a render pass), the compute encoder after them.
 	static StageBindings bindings;

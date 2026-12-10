@@ -831,6 +831,9 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 		return;
 	}
 	NoteMetadataWrite(dst, bytes, true, value);
+	if (bytes >= 65536u && ConsumeSurfaceFill(dst, bytes, value)) {
+		return; // a surface's next pass clears instead
+	}
 	const bool gpu = bytes > CpuCopyLimit || Memory::IsGpuWritten(dst, bytes) ||
 	                 ReadPending(dst, bytes);
 	if (!gpu) {
