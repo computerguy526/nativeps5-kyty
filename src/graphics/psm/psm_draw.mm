@@ -292,9 +292,10 @@ DrawState& D() {
 }
 
 // How long a draw waits for a pipeline or shader that is not there yet: NPS5_PSM_PIPE_WAIT_MS
-// (default 0: skip the draw; -1: until it is built).
+// (default -1: until it is built; 0: skip the draw meanwhile). Skipping loses what a game renders
+// only once, such as a cached shadow map.
 int64_t PipelineWaitMs() {
-	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", 0);
+	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", -1);
 	return ms;
 }
 
