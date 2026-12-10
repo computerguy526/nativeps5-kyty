@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_memory.h"
@@ -337,7 +338,7 @@ bool WaitModule(const ShaderModule* module, int64_t wait_ns) {
 
 ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs) {
 	auto&          d   = D();
-	const uint64_t key = program.id ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull) ^
+	const uint64_t key = program.id ^ (program.guest_key * 0x94d049bb133111ebull) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull) ^
 	                     (uint64_t {missing_inputs} * 0xc2b2ae3d27d4eb4full) ^
 	                     (static_cast<uint64_t>(program.stage) << 60u);
 	auto& slot = d.modules[key];
@@ -348,10 +349,10 @@ ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_in
 		const auto get = [&](auto guest_hash) {
 			if constexpr (requires {
 				              GetShaderModule(program.spirv, program.stage, program.id, flags, false,
-				                              missing_inputs, guest_hash);
+				                              missing_inputs, guest_hash, program.guest_key);
 			              }) {
 				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
-				                       missing_inputs, guest_hash);
+				                       missing_inputs, guest_hash, program.guest_key);
 			} else {
 				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
 				                       missing_inputs);
@@ -856,6 +857,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (!d.initialized) {
 		d.initialized = true;
 		InitPipelines(std::getenv("NPS5_PSM_CACHE_DIR"));
+		Cache::WaitPrepared();
 	}
 	const bool indirect =
 	    args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect;

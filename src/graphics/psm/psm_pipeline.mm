@@ -4,6 +4,8 @@
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_device.h"
 
 #include <array>
@@ -13,6 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #include <xxhash.h>
@@ -30,6 +34,10 @@ uint64_t NowNs() {
 struct Entry {
 	std::atomic<PipelineState> state {PipelineState::Pending};
 	id<MTLRenderPipelineState> pipeline = nil;
+	// Recording thread:
+	bool     used       = false; // a draw asked for it
+	uint64_t record_key = 0;     // of its journal record
+	uint64_t uses       = 0;
 };
 
 template <typename Key>
@@ -38,7 +46,10 @@ struct BytesHash {
 };
 
 struct State {
-	std::unordered_map<PipelineKey, std::unique_ptr<Entry>, BytesHash<PipelineKey>> pipelines;
+	// By the draw's key (recording thread) and by its normal form (normal_mutex: draws and the
+	// threads that build ahead).
+	std::unordered_map<PipelineKey, std::shared_ptr<Entry>, BytesHash<PipelineKey>> pipelines, normal;
+	std::mutex              normal_mutex;
 	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
 	                        depth_stencil;
 	std::mutex              mutex; // done_cv, archive
@@ -227,6 +238,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        error != nil ? error.localizedDescription.UTF8String : "?");
 		}
 		s.failed.fetch_add(1, std::memory_order_relaxed);
+		Cache::NoteFailed(Cache::Failed::Pipeline);
 	} else {
 		s.ready.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -239,7 +251,48 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 	s.done_cv.notify_all();
 }
 
+// A draw's first use of a pipeline: its journal record (when both shaders' guest identity is known).
+void NoteUse(Entry& entry, const PipelineKey& normal, const ShaderModule& vertex, const ShaderModule* fragment) {
+	if (vertex.record.guest == 0 || (fragment != nullptr && fragment->record.guest == 0)) {
+		return;
+	}
+	const Cache::PipelineRecord record {vertex.record.Key(), fragment != nullptr ? fragment->record.Key() : 0,
+	                                    Cache::EncodeState(normal)};
+	entry.record_key = record.Key();
+	Cache::NotePipeline(record, entry.state.load(std::memory_order_acquire) == PipelineState::Ready);
+}
+
+// "<gpu>-<OS build>": what an archive's contents are good for.
+std::string ArchiveTag() {
+	char   build[64] = "os";
+	size_t size      = sizeof(build);
+	(void)sysctlbyname("kern.osversion", build, &size, nullptr, 0);
+	std::string tag = std::string(Device().name.UTF8String != nullptr ? Device().name.UTF8String : "gpu") + "-" + build;
+	for (auto& c: tag) {
+		c = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' ? c : '_';
+	}
+	return tag;
+}
+
 } // namespace
+
+bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment) {
+	auto&                  s      = S();
+	const PipelineKey      normal = Cache::NormalizeKey(key);
+	std::shared_ptr<Entry> entry;
+	{
+		std::lock_guard lock(s.normal_mutex);
+		auto&           known = s.normal[normal];
+		if (known != nullptr) {
+			return true; // a draw was quicker
+		}
+		known = std::make_shared<Entry>();
+		entry = known;
+	}
+	s.requested.fetch_add(1, std::memory_order_relaxed);
+	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil);
+	return entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
+}
 
 bool FormatIsInteger(uint32_t f) {
 	switch (f) {
@@ -376,22 +429,38 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 	auto& s    = S();
 	auto& slot = s.pipelines[key];
 	if (slot == nullptr) {
-		slot                        = std::make_unique<Entry>();
-		auto*             entry     = slot.get();
-		id<MTLFunction>   vs        = vertex->function;
-		id<MTLFunction>   fs        = fragment != nullptr ? fragment->function : nil;
-		const PipelineKey key_copy  = key;
-		s.requested.fetch_add(1, std::memory_order_relaxed);
-		if (wait_ms < 0) {
-			Compile(entry, key_copy, vs, fs);
-		} else {
-			dispatch_async(CompileQueue(), ^{
-				@autoreleasepool {
-					Compile(entry, key_copy, vs, fs);
-				}
-			});
+		const PipelineKey normal = Cache::NormalizeKey(key);
+		bool              mine   = false; // nobody builds it yet
+		{
+			std::lock_guard lock(s.normal_mutex);
+			auto&           known = s.normal[normal];
+			if (known == nullptr) {
+				known = std::make_shared<Entry>();
+				mine  = true;
+			}
+			slot = known;
+		}
+		if (!slot->used) {
+			slot->used = true;
+			NoteUse(*slot, normal, *vertex, fragment);
+		}
+		if (mine) {
+			std::shared_ptr<Entry> entry = slot;
+			id<MTLFunction>        vs    = vertex->function;
+			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
+			s.requested.fetch_add(1, std::memory_order_relaxed);
+			if (wait_ms < 0) {
+				Compile(entry.get(), normal, vs, fs);
+			} else {
+				dispatch_async(CompileQueue(), ^{
+					@autoreleasepool {
+						Compile(entry.get(), normal, vs, fs);
+					}
+				});
+			}
 		}
 	}
+	slot->uses++;
 	state = slot->state.load(std::memory_order_acquire);
 	if (state == PipelineState::Pending && wait_ms != 0) {
 		std::unique_lock lock(s.mutex);
@@ -446,11 +515,11 @@ PipelineCounters GetPipelineCounters() {
 
 void InitPipelines(const char* cache_dir) {
 	auto& s = S();
-	if (cache_dir == nullptr || *cache_dir == '\0') {
+	if (cache_dir == nullptr || *cache_dir == '\0' || s.archive_url != nil) {
 		return;
 	}
 	@autoreleasepool {
-		NSString* path = [NSString stringWithFormat:@"%s/psm.metalar", cache_dir];
+		NSString* path = [NSString stringWithFormat:@"%s/psm-%s.metalar", cache_dir, ArchiveTag().c_str()];
 		s.archive_url  = [NSURL fileURLWithPath:path];
 		auto* d        = [MTLBinaryArchiveDescriptor new];
 		if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
@@ -478,9 +547,17 @@ void SavePipelines() {
 			s.archive_adds = 0;
 			archive        = s.archive;
 		}
-		NSError* error = nil;
-		if (![archive serializeToURL:s.archive_url error:&error]) {
+		// A process that ends meanwhile leaves the old archive, not half of one.
+		static std::mutex saving;
+		std::lock_guard   one(saving);
+		NSError*          error     = nil;
+		NSURL*            temporary = [s.archive_url URLByAppendingPathExtension:[NSString stringWithFormat:@"tmp%d", getpid()]];
+		if (![archive serializeToURL:temporary error:&error]) {
 			PSM_LOG("pipeline archive not written: %s", error.localizedDescription.UTF8String);
+			std::lock_guard lock(s.mutex);
+			s.archive_adds++; // again at the next save
+		} else if (::rename(temporary.path.fileSystemRepresentation, s.archive_url.path.fileSystemRepresentation) != 0) {
+			PSM_LOG("pipeline archive not replaced");
 		}
 	}
 }
@@ -490,6 +567,12 @@ void ShutdownPipelines() {
 	if (s.queue != nullptr) {
 		dispatch_barrier_sync(s.queue, ^{
 		});
+	}
+	for (const auto& [key, entry]: s.pipelines) {
+		if (entry->record_key != 0 && entry->uses != 0) {
+			Cache::UseRecord(entry->record_key, entry->uses);
+			entry->uses = 0;
+		}
 	}
 	SavePipelines();
 }

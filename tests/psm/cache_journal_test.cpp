@@ -1,0 +1,576 @@
+// psm-src: src/graphics/psm/psm_cache.cpp
+// psm-flags: -DXXH_INLINE_ALL
+// The journal of shaders and pipelines (psm_cache.h): nothing recorded is lost, whatever ends the
+// process; what is damaged is skipped. Merging and the order to build in. Synthetic records.
+
+#include "graphics/psm/psm_cache.h"
+#include "psm_test.h"
+
+#include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <fstream>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace Libs::Graphics::Psm::Cache;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path Dir(const char* name) {
+	static const auto root = fs::temp_directory_path() / ("psm-cache-test-" + std::to_string(getpid()));
+	auto              dir  = root / name;
+	fs::create_directories(dir);
+	return dir;
+}
+ShaderRecord Sh(uint64_t n, uint32_t stage = 1) {
+	return {n, n * 10, stage, 0, 0};
+}
+PipelineRecord Pi(uint64_t vs, uint64_t ps, uint32_t state) {
+	return {Sh(vs).Key(), ps != 0 ? Sh(ps, 2).Key() : 0, {1, state, 3}};
+}
+std::vector<uint8_t> Bytes(const fs::path& path) {
+	std::ifstream in(path, std::ios::binary);
+	return {std::istreambuf_iterator<char>(in), {}};
+}
+void Write(const fs::path& path, const std::vector<uint8_t>& bytes) {
+	std::ofstream out(path, std::ios::binary);
+	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+Records Read(const fs::path& path) {
+	Records r;
+	(void)ReadRecords(path, r);
+	return r;
+}
+std::vector<uint64_t> Guests(const Records& r) { // shaders, in their order
+	std::vector<uint64_t> out;
+	for (const auto& s: r.shaders) out.push_back(s.guest);
+	return out;
+}
+// A process that records and then ends in a way that runs nothing.
+int InChild(const std::function<void()>& work) {
+	const auto pid = fork();
+	if (pid == 0) {
+		work();
+		_exit(0);
+	}
+	int status = 0;
+	waitpid(pid, &status, 0);
+	return status;
+}
+
+} // namespace
+
+PSM_TEST(records_come_back_in_first_use_order) {
+	const auto path = Dir("order") / "psm.journal";
+	{
+		Journal j;
+		PSM_CHECK(j.Open(path));
+		PSM_CHECK(j.Note(Sh(3)));
+		PSM_CHECK(j.Note(Sh(4, 2)));
+		PSM_CHECK(j.Note(Pi(3, 4, 7)));
+		PSM_CHECK(j.Note(Sh(1)));
+		PSM_CHECK(!j.Note(Sh(3))); // seen
+		PSM_CHECK(!j.Note(Pi(3, 4, 7)));
+		PSM_EQ(j.Written(), uint64_t {4});
+	}
+	const auto r = Read(path);
+	PSM_EQ(r.order.size(), size_t {4});
+	PSM_CHECK(Guests(r) == (std::vector<uint64_t> {3, 4, 1}));
+	PSM_CHECK(r.order[2].pipeline);
+	PSM_CHECK(r.pipelines[0] == Pi(3, 4, 7));
+	PSM_CHECK(r.shaders[1] == Sh(4, 2));
+	PSM_EQ(r.duplicates, uint64_t {0});
+	PSM_EQ(r.damaged_bytes, uint64_t {0});
+}
+
+PSM_TEST(the_next_session_adds_only_what_is_new) {
+	const auto path = Dir("sessions") / "psm.journal";
+	for (int session = 0; session < 3; session++) {
+		Journal j;
+		Records known;
+		PSM_CHECK(j.Open(path, &known));
+		PSM_EQ(known.shaders.size(), static_cast<size_t>(session == 0 ? 0 : session + 1));
+		(void)j.Note(Sh(100));
+		(void)j.Note(Sh(101 + static_cast<uint64_t>(session)));
+	}
+	const auto r = Read(path);
+	PSM_CHECK(Guests(r) == (std::vector<uint64_t> {100, 101, 102, 103}));
+	PSM_EQ(r.duplicates, uint64_t {0});
+}
+
+PSM_TEST(kill_9_loses_nothing) {
+	const auto path   = Dir("kill") / "psm.journal";
+	const int  status = InChild([&] {
+        Journal j;
+        (void)j.Open(path);
+        for (uint64_t i = 1; i <= 500; i++) {
+            (void)j.Note(Sh(i));
+        }
+        kill(getpid(), SIGKILL);
+    });
+	PSM_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+	const auto r = Read(path);
+	PSM_EQ(r.shaders.size(), size_t {500});
+	PSM_EQ(r.damaged_bytes, uint64_t {0});
+}
+
+// The GPU watchdog ends the app with _exit: no destructor, no atexit.
+PSM_TEST(the_watchdogs_exit_loses_nothing) {
+	const auto path   = Dir("exit") / "psm.journal";
+	const int  status = InChild([&] {
+        auto* j = new Journal;
+        (void)j->Open(path);
+        for (uint64_t i = 1; i <= 50; i++) {
+            (void)j->Note(Pi(i, i, 5));
+        }
+        _exit(87);
+    });
+	PSM_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 87);
+	PSM_EQ(Read(path).pipelines.size(), size_t {50});
+}
+
+// A record cut short at any byte costs that record alone, and the next session appends behind it.
+PSM_TEST(a_torn_write_costs_one_record) {
+	const auto dir = Dir("torn");
+	const auto whole = [&] {
+		Journal j;
+		(void)j.Open(dir / "whole");
+		(void)j.Note(Sh(1));
+		(void)j.Note(Sh(2));
+		(void)j.Note(Pi(1, 2, 9));
+		j.Close();
+		return Bytes(dir / "whole");
+	}();
+	const auto last = EncodeRecord(Pi(1, 2, 9)).size();
+	for (size_t cut = 1; cut < last; cut++) {
+		const auto path = dir / ("cut" + std::to_string(cut));
+		Write(path, {whole.begin(), whole.end() - static_cast<std::ptrdiff_t>(cut)});
+		auto r = Read(path);
+		PSM_EQ(r.shaders.size(), size_t {2});
+		PSM_EQ(r.pipelines.size(), size_t {0});
+		PSM_CHECK(r.torn_tail);
+		{
+			Journal j;
+			PSM_CHECK(j.Open(path));
+			PSM_CHECK(j.Note(Pi(1, 2, 9))); // again: it was not kept
+			PSM_CHECK(j.Note(Sh(3)));
+		}
+		r = Read(path);
+		PSM_EQ(r.shaders.size(), size_t {3});
+		PSM_EQ(r.pipelines.size(), size_t {1});
+		PSM_CHECK(!r.torn_tail);
+	}
+}
+
+PSM_TEST(a_damaged_byte_costs_one_record) {
+	const auto dir  = Dir("flip");
+	const auto path = dir / "psm.journal";
+	{
+		Journal j;
+		(void)j.Open(path);
+		for (uint64_t i = 1; i <= 4; i++) (void)j.Note(Sh(i));
+	}
+	const auto good = Bytes(path);
+	for (size_t at = 0; at < good.size(); at++) {
+		auto bad = good;
+		bad[at] ^= 0x41u;
+		Records r;
+		DecodeRecords(bad, r);
+		PSM_EQ(r.shaders.size(), size_t {3});
+		PSM_CHECK(r.damaged_bytes != 0);
+		for (const auto& s: r.shaders) { // no made-up record
+			PSM_CHECK(s.guest >= 1 && s.guest <= 4 && s.program == s.guest * 10);
+		}
+	}
+}
+
+PSM_TEST(garbage_is_no_journal) {
+	std::vector<uint8_t> noise(100000);
+	uint32_t             x = 12345;
+	for (auto& b: noise) {
+		x = x * 1664525u + 1013904223u;
+		b = static_cast<uint8_t>(x >> 24u);
+	}
+	Records r;
+	DecodeRecords(noise, r);
+	PSM_EQ(r.order.size(), size_t {0});
+	PSM_EQ(r.damaged_bytes, uint64_t {100000});
+	// A huge size field reads nothing out of bounds.
+	auto bytes = EncodeRecord(Sh(1));
+	bytes[8] = bytes[9] = bytes[10] = bytes[11] = 0xff;
+	Records s;
+	DecodeRecords(bytes, s);
+	PSM_EQ(s.order.size(), size_t {0});
+	Records e;
+	DecodeRecords({}, e);
+	PSM_EQ(e.order.size(), size_t {0});
+	PSM_CHECK(!ReadRecords(Dir("none") / "absent", e));
+}
+
+// A record type of a later version is stepped over.
+PSM_TEST(unknown_records_are_skipped) {
+	auto bytes = EncodeRecord(Sh(1));
+	auto other = EncodeLevel("x"); // its type made unknown, its checksum with it
+	{
+		Records probe;
+		DecodeRecords(other, probe);
+		PSM_EQ(probe.records, uint64_t {1});
+	}
+	other[4] = 200;
+	const auto more = EncodeRecord(Sh(2));
+	bytes.insert(bytes.end(), other.begin(), other.end());
+	bytes.insert(bytes.end(), more.begin(), more.end());
+	Records r;
+	DecodeRecords(bytes, r);
+	PSM_CHECK(Guests(r) == (std::vector<uint64_t> {1, 2}));
+}
+
+PSM_TEST(duplicates_in_a_file_count_once) {
+	std::vector<uint8_t> bytes;
+	for (int i = 0; i < 3; i++) {
+		for (const auto& b: {EncodeRecord(Sh(1)), EncodeRecord(Pi(1, 0, 2))}) bytes.insert(bytes.end(), b.begin(), b.end());
+	}
+	Records r;
+	DecodeRecords(bytes, r);
+	PSM_EQ(r.order.size(), size_t {2});
+	PSM_EQ(r.duplicates, uint64_t {4});
+}
+
+// Two processes on one journal (a prepare while the game runs): every record whole.
+PSM_TEST(two_writers_do_not_mix_records) {
+	const auto path = Dir("two") / "psm.journal";
+	pid_t      pids[4];
+	for (int p = 0; p < 4; p++) {
+		pids[p] = fork();
+		if (pids[p] == 0) {
+			Journal j;
+			(void)j.Open(path);
+			for (uint64_t i = 0; i < 200; i++) (void)j.Note(Pi(static_cast<uint64_t>(p) * 1000 + i + 1, 1, 4));
+			_exit(0);
+		}
+	}
+	for (const auto pid: pids) waitpid(pid, nullptr, 0);
+	const auto r = Read(path);
+	PSM_EQ(r.pipelines.size(), size_t {800});
+	PSM_EQ(r.damaged_bytes, uint64_t {0});
+}
+
+PSM_TEST(threads_note_each_record_once) {
+	const auto            path = Dir("threads") / "psm.journal";
+	std::atomic<uint32_t> added {0};
+	{
+		Journal j;
+		(void)j.Open(path);
+		std::vector<std::thread> threads;
+		for (int t = 0; t < 8; t++) {
+			threads.emplace_back([&] {
+				for (uint64_t i = 1; i <= 100; i++) added += j.Note(Sh(i)) ? 1 : 0;
+			});
+		}
+		for (auto& t: threads) t.join();
+	}
+	PSM_EQ(added.load(), 100u);
+	PSM_EQ(Read(path).shaders.size(), size_t {100});
+}
+
+PSM_TEST(levels_and_use_counts) {
+	const auto path = Dir("levels") / "psm.journal";
+	for (int session = 0; session < 2; session++) {
+		Journal j;
+		(void)j.Open(path);
+		(void)j.Note(Sh(1)); // before any level
+		j.SetLevel("hub");
+		(void)j.Note(Sh(2));
+		j.SetLevel("sky");
+		(void)j.Note(Pi(1, 2, 3));
+		j.Use(Pi(1, 2, 3).Key(), 10);
+		j.Use(Pi(1, 2, 3).Key());
+	}
+	const auto r = Read(path);
+	PSM_CHECK(r.usage.at(Sh(2).Key()).levels == std::vector<std::string> {"hub"});
+	PSM_CHECK(r.usage.at(Pi(1, 2, 3).Key()).levels == std::vector<std::string> {"sky"});
+	PSM_EQ(r.usage.at(Pi(1, 2, 3).Key()).uses, uint64_t {22});
+	PSM_CHECK(!r.usage.contains(Sh(1).Key()));
+}
+
+PSM_TEST(a_journal_that_cannot_be_written_is_off) {
+	Journal j;
+	PSM_CHECK(!j.Open("/dev/null/no/psm.journal"));
+	PSM_CHECK(j.Note(Sh(1)));
+	PSM_CHECK(!j.Note(Sh(1)));
+	PSM_EQ(j.Written(), uint64_t {0});
+	j.Sync();
+	j.Close();
+}
+
+// --- merging ---
+
+PSM_TEST(merging_keeps_everything_once) {
+	Records a, b;
+	for (const uint64_t n: {1, 2, 3}) a.Add(Sh(n));
+	for (const uint64_t n: {3, 4, 1}) b.Add(Sh(n));
+	a.Add(Pi(1, 0, 1));
+	b.Add(Pi(1, 0, 1));
+	b.Add(Pi(3, 0, 2));
+	const Records in[] {a, b};
+	const auto    m = MergeRecords(in);
+	PSM_EQ(m.shaders.size(), size_t {4});
+	PSM_EQ(m.pipelines.size(), size_t {2});
+	PSM_EQ(m.order.size(), size_t {6});
+}
+
+PSM_TEST(merging_orders_by_the_earliest_use) {
+	Records a, b;
+	for (const uint64_t n: {1, 2, 3, 4}) a.Add(Sh(n));
+	for (const uint64_t n: {4, 5}) b.Add(Sh(n)); // 4 is needed first on the other machine
+	const Records in[] {a, b};
+	PSM_CHECK(Guests(MergeRecords(in)) == (std::vector<uint64_t> {1, 4, 2, 5, 3}));
+}
+
+PSM_TEST(merging_the_same_journal_again_changes_nothing) {
+	Records a, b;
+	for (uint64_t n = 1; n < 20; n++) a.Add(Sh(n * 7 % 31 + 1));
+	for (uint64_t n = 1; n < 20; n++) b.Add(Sh(n * 5 % 31 + 1));
+	const Records once[] {a, b};
+	const Records twice[] {a, b, a, b};
+	PSM_CHECK(Guests(MergeRecords(once)) == Guests(MergeRecords(twice)));
+	const Records single[] {a};
+	PSM_CHECK(Guests(MergeRecords(single)) == Guests(a));
+}
+
+PSM_TEST(merging_puts_shaders_before_their_pipelines) {
+	Records a, b;
+	a.Add(Sh(1));
+	a.Add(Sh(2, 2));
+	a.Add(Pi(1, 2, 1));
+	for (uint64_t n = 50; n < 60; n++) b.Add(Sh(n));
+	b.Add(Sh(2, 2));
+	b.Add(Sh(1));
+	b.Add(Pi(1, 2, 1));
+	for (const auto& inputs: {std::vector<Records> {a, b}, std::vector<Records> {b, a}}) {
+		const auto m = MergeRecords(inputs);
+		size_t     at_pipeline = 0, at_shader = 0;
+		for (size_t i = 0; i < m.order.size(); i++) {
+			if (m.order[i].pipeline) at_pipeline = i;
+			else if (m.shaders[m.order[i].index].guest <= 2) at_shader = std::max(at_shader, i);
+		}
+		PSM_CHECK(at_shader < at_pipeline);
+	}
+}
+
+PSM_TEST(merged_use_counts_add_up) {
+	Records a, b;
+	a.Add(Sh(1));
+	b.Add(Sh(1));
+	a.usage[Sh(1).Key()] = {3, {"hub"}};
+	b.usage[Sh(1).Key()] = {4, {"hub", "sky"}};
+	const Records in[] {a, b};
+	const auto    m = MergeRecords(in);
+	PSM_EQ(m.usage.at(Sh(1).Key()).uses, uint64_t {7});
+	PSM_CHECK(m.usage.at(Sh(1).Key()).levels == (std::vector<std::string> {"hub", "sky"}));
+}
+
+PSM_TEST(a_written_list_reads_back_the_same) {
+	Records a;
+	a.Add(Sh(1));
+	a.Add(Sh(2, 2));
+	a.Add(Pi(1, 2, 1));
+	a.usage[Sh(2, 2).Key()] = {5, {"hub"}};
+	const auto path = Dir("list") / "psm.list";
+	PSM_CHECK(WriteRecords(path, a));
+	const auto r = Read(path);
+	PSM_CHECK(r.shaders == a.shaders);
+	PSM_CHECK(r.pipelines == a.pipelines);
+	PSM_EQ(r.usage.at(Sh(2, 2).Key()).uses, uint64_t {5});
+	PSM_CHECK(r.usage.at(Sh(2, 2).Key()).levels == std::vector<std::string> {"hub"});
+	const auto first = Bytes(path);
+	PSM_CHECK(WriteRecords(path, r));
+	PSM_CHECK(Bytes(path) == first); // equal records, equal file
+}
+
+// --- the order to build in ---
+
+PSM_TEST(build_order_big_shaders_first_then_pipelines) {
+	Records r;
+	for (uint64_t n = 1; n <= 4; n++) r.Add(Sh(n));
+	r.Add(Pi(1, 0, 1));
+	r.Add(Pi(2, 0, 1));
+	const auto order = PrepareOrder(r, [](const ShaderRecord& s) { return s.guest == 3 ? 1000 : s.guest; });
+	PSM_EQ(order.size(), size_t {6});
+	PSM_CHECK(!order[0].pipeline && r.shaders[order[0].index].guest == 3);
+	PSM_CHECK(!order[1].pipeline && r.shaders[order[1].index].guest == 4);
+	PSM_CHECK(order[4].pipeline && order[4].index == 0);
+	PSM_CHECK(order[5].pipeline && order[5].index == 1);
+}
+
+PSM_TEST(build_order_keeps_to_first_use_windows) {
+	Records r;
+	for (uint64_t n = 1; n <= 8; n++) r.Add(Sh(n));
+	const auto order = PrepareOrder(r, [](const ShaderRecord& s) { return s.guest; }, 4);
+	std::vector<uint64_t> guests;
+	for (const auto& i: order) guests.push_back(r.shaders[i.index].guest);
+	PSM_CHECK(guests == (std::vector<uint64_t> {4, 3, 2, 1, 8, 7, 6, 5})); // the second window's big ones do not overtake
+}
+
+PSM_TEST(build_order_leaves_out_pipelines_without_shaders) {
+	Records r;
+	r.Add(Sh(1));
+	r.Add(Pi(1, 9, 1)); // pixel shader 9 is unknown
+	r.Add(Pi(8, 0, 1));
+	r.Add(Pi(1, 0, 1));
+	const auto order = PrepareOrder(r, {});
+	PSM_EQ(order.size(), size_t {2});
+	PSM_CHECK(order[1].pipeline && order[1].index == 2);
+	PSM_CHECK(PrepareOrder(Records {}, {}).empty());
+	PSM_EQ(PrepareOrder(r, {}, 0).size(), size_t {2}); // (a window of 0 is 1)
+}
+
+// --- the gate's line ---
+
+PSM_TEST(the_counters_line_round_trips) {
+	Counters c;
+	c.shaders     = {10, 2, 1};
+	c.pipelines   = {300, 4, 0};
+	c.kernels     = {5, 6, 7};
+	c.known       = 1234;
+	c.prepared    = 1200;
+	c.to_prepare  = 1230;
+	c.prepare_ns  = 2500000000ull;
+	c.reconverted = 3;
+	c.verified    = 9;
+	c.skipped_draws = 17;
+	c.wait_ns     = 4500000;
+	c.preparing   = true;
+	Counters back;
+	PSM_CHECK(ParseCounters("12:00 [psm] " + FormatCounters(c), back));
+	PSM_EQ(back.shaders.store, uint64_t {10});
+	PSM_EQ(back.shaders.live, uint64_t {2});
+	PSM_EQ(back.pipelines.live, uint64_t {4});
+	PSM_EQ(back.kernels.failed, uint64_t {7});
+	PSM_EQ(back.prepared, uint64_t {1200});
+	PSM_EQ(back.to_prepare, uint64_t {1230});
+	PSM_EQ(back.prepare_ns, c.prepare_ns);
+	PSM_EQ(back.verified, uint64_t {9});
+	PSM_EQ(back.skipped_draws, uint64_t {17});
+	PSM_EQ(back.wait_ns, c.wait_ns);
+	PSM_CHECK(back.preparing);
+	PSM_CHECK(!ParseCounters("[psm] perf: fps=60", back));
+	PSM_CHECK(!ParseCounters("cache: shaders store=1 live=", back));
+}
+
+// --- the store ---
+
+PSM_TEST(store_keeps_texts_by_content) {
+	Store s;
+	PSM_CHECK(!s.Text(HashText("x")).has_value()); // not open
+	PSM_CHECK(s.Open(Dir("store1")));
+	const std::string text = "kernel void main0() {}";
+	const auto        hash = HashText(text);
+	PSM_CHECK(!s.Text(hash).has_value());
+	PSM_CHECK(s.PutText(hash, text));
+	PSM_CHECK(s.PutText(hash, text));
+	PSM_CHECK(s.Text(hash).value_or("") == text);
+	PSM_EQ(s.TextBytes(hash), uint64_t {text.size()});
+	PSM_CHECK(!(HashText(text + " ") == hash));
+	PSM_CHECK(!s.PutText(HashText(""), ""));
+	PSM_CHECK(!s.Text({}).has_value());
+}
+
+PSM_TEST(store_entries_are_per_converter_version) {
+	Store s;
+	PSM_CHECK(s.Open(Dir("store2")));
+	const StoredShader v1 {100, HashText("one"), {1, 2, 3}}, v2 {100, HashText("two"), {4}};
+	PSM_CHECK(s.Put(7, 1, v1));
+	PSM_CHECK(!s.Find(7, 2).has_value()); // a new converter version: converted again...
+	PSM_CHECK(s.Put(7, 2, v2));
+	PSM_CHECK(s.Find(7, 2)->text == v2.text);
+	PSM_CHECK(s.Find(7, 1)->text == v1.text); // ...and the old one's entry stays
+	PSM_CHECK(s.Find(7, 1)->reflection == v1.reflection);
+	PSM_CHECK(!s.Find(8, 1).has_value());
+	// ...but a text that came out the same is the same file: no new library.
+	PSM_CHECK(s.PutText(HashText("same"), "same"));
+	PSM_CHECK(s.Put(9, 1, {1, HashText("same"), {}}));
+	PSM_CHECK(s.Put(9, 2, {2, HashText("same"), {}}));
+	size_t files = 0;
+	for (const auto& f: fs::directory_iterator(Dir("store2") / "text")) files += f.is_regular_file() ? 1 : 0;
+	PSM_EQ(files, size_t {1});
+}
+
+PSM_TEST(damaged_store_entries_read_as_absent) {
+	const auto dir = Dir("store3");
+	Store      s;
+	PSM_CHECK(s.Open(dir));
+	const std::string text = "fragment void main0() {}";
+	const StoredShader e {5, HashText(text), {1, 2, 3, 4}};
+	PSM_CHECK(s.Put(1, 1, e));
+	PSM_CHECK(s.PutText(e.text, text));
+	fs::path entry, msl;
+	for (const auto& f: fs::directory_iterator(dir / "shaders")) entry = f.path();
+	for (const auto& f: fs::directory_iterator(dir / "text")) msl = f.path();
+	const auto good = Bytes(entry);
+	for (size_t at = 0; at < good.size(); at++) {
+		auto bad = good;
+		bad[at] ^= 1u;
+		Write(entry, bad);
+		PSM_CHECK(!s.Find(1, 1).has_value());
+	}
+	for (size_t n = 0; n < good.size(); n++) {
+		Write(entry, {good.begin(), good.begin() + static_cast<std::ptrdiff_t>(n)});
+		PSM_CHECK(!s.Find(1, 1).has_value());
+	}
+	Write(entry, good);
+	PSM_CHECK(s.Find(1, 1).has_value());
+	auto bad_text = Bytes(msl);
+	bad_text[3] ^= 1u;
+	Write(msl, bad_text);
+	PSM_CHECK(!s.Text(e.text).has_value());
+	PSM_CHECK(s.PutText(e.text, text)); // written again
+	PSM_CHECK(s.Text(e.text).value_or("") == text);
+	// An entry under another key's name is not that key's.
+	fs::copy_file(entry, dir / "shaders" / (std::string("0000000000000002") + "-0000000000000001.psr"));
+	PSM_CHECK(!s.Find(2, 1).has_value());
+}
+
+PSM_TEST(store_leaves_no_temporary_files) {
+	const auto dir = Dir("store4");
+	Store      s;
+	PSM_CHECK(s.Open(dir));
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 4; t++) {
+		threads.emplace_back([&] {
+			for (uint64_t i = 0; i < 25; i++) {
+				const auto text = "text " + std::to_string(i);
+				(void)s.PutText(HashText(text), text);
+				(void)s.Put(i, 1, {i, HashText(text), {}});
+			}
+		});
+	}
+	for (auto& t: threads) t.join();
+	size_t files = 0;
+	for (const auto& f: fs::recursive_directory_iterator(dir)) {
+		if (f.is_regular_file()) {
+			files++;
+			PSM_CHECK(f.path().filename().string().find(".tmp") == std::string::npos);
+		}
+	}
+	PSM_EQ(files, size_t {50});
+	for (uint64_t i = 0; i < 25; i++) PSM_CHECK(s.Find(i, 1).has_value());
+}
+
+PSM_TEST(a_prebuilt_library_is_found_for_its_compiler_only) {
+	const auto dir = Dir("store5");
+	Store      s;
+	PSM_CHECK(s.Open(dir));
+	const auto hash = HashText("lib");
+	PSM_CHECK(s.Metallib(hash, "m1-os27.2").empty());
+	Write(dir / "metallib" / (hash.Hex() + "-m1-os27.2.metallib"), {1});
+	PSM_CHECK(!s.Metallib(hash, "m1-os27.2").empty());
+	PSM_CHECK(s.Metallib(hash, "m1-os27.3").empty());
+	PSM_CHECK(s.Metallib(hash, "m2-os27.2").empty());
+}
+
+PSM_TEST_MAIN()

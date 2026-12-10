@@ -28,6 +28,7 @@ namespace Libs::Graphics::Psm {
 // One compiled permutation. Never moved or freed.
 struct Program {
 	uint64_t                                     id = 0; // content hash of the SPIR-V
+	uint64_t                                     guest_key = 0; // the guest's own identity (psm_cache.h)
 	ShaderType                                   stage = ShaderType::Unknown;
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;

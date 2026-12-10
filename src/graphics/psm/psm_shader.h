@@ -11,6 +11,7 @@
 // A build that fails without a compile error in the MSL (Metal's compiler service went away) is
 // tried again up to 3 times, a second apart; the module stays Pending until then.
 
+#include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_spirv.h"
 
 #include <atomic>
@@ -27,7 +28,12 @@ enum class ShaderState : uint32_t { Pending, Ready, Failed };
 
 struct ShaderModule {
 	std::atomic<ShaderState> state {ShaderState::Pending};
-	uint64_t                 key = 0; // content hash + flags + converter version
+	uint64_t                 key = 0; // of pipelines: the record's key, or content hash + flags + converter version
+	Cache::ShaderRecord      record;  // the guest shader it is (psm_cache.h); guest 0: unknown
+	uint64_t                 spirv = 0;    // digest of the SPIR-V the text was made from
+	Cache::TextHash          text;         // of the MSL (with a record)
+	bool                     live = false; // asked for by the game (not only built ahead)
+	bool                     ahead = false; // made by PrepareShaderModule
 	ShaderType               stage = ShaderType::Unknown;
 	uint32_t                 flags = 0;
 	ShaderReflection         refl;    // valid once Ready
@@ -53,7 +59,17 @@ void ShutdownShaders(); // joins the compile threads
 // (wait = true: compiles it, or waits for it, before returning). Any thread. spirv is copied.
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
                               uint32_t flags = ShaderFlagNone, bool wait = false,
-                              uint32_t missing_inputs = 0, uint64_t guest_hash = 0);
+                              uint32_t missing_inputs = 0, uint64_t guest_hash = 0, uint64_t guest_key = 0);
+// guest_key: the guest shader's identity (Cache::GuestShader): with it the module's key and its
+// journal record name the guest's own data only, and the text goes to the store under it. A module
+// built ahead from the store is used when it was made from the same SPIR-V (id); else the SPIR-V is
+// converted, and only a text that differs is compiled.
+
+// Builds the module of a record from the store, on this thread. Null: the store has no text for it
+// from this converter version, or it is denied. The module may still be Pending (a retry).
+ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record);
+// The size of a record's stored text (0: none).
+[[nodiscard]] uint64_t StoredTextBytes(const Cache::ShaderRecord& record);
 
 // Guest shaders that are never run (Failed at once): those known to hang the GPU, and
 // NPS5_PSM_SHADER_DENY=<hash>[,<hash>...] (hexadecimal; "none" first: without the built-in ones).

@@ -1,5 +1,8 @@
 #include "graphics/psm/psm_shader.h"
 
+#include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_cache_state.h"
+
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
@@ -33,6 +36,7 @@ struct Job {
 	ShaderModule*         module = nullptr;
 	std::vector<uint32_t> spirv;
 	uint32_t              missing = 0;
+	ShaderModule*         base    = nullptr; // built ahead from other SPIR-V of the same record
 	uint32_t              attempt = 0; // failed builds so far
 	std::chrono::steady_clock::time_point due {}; // of the next attempt
 };
@@ -56,6 +60,9 @@ struct State {
 	std::vector<std::shared_ptr<Job>>                           delayed; // retries, by Job::due
 	std::chrono::milliseconds                                   retry_delay {1000};
 	std::atomic<uint32_t>                                       faults {0}; // tests: builds to fail
+	std::mutex                                                  library_mutex;
+	std::unordered_map<std::string, id<MTLLibrary>>             libraries; // by text hash
+	std::string                                                 compiler;  // of prebuilt libraries
 	std::vector<std::thread> threads;
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
@@ -147,6 +154,63 @@ void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflect
 	WriteFile(S().cache / (KeyName(m) + ".msl"), bytes.data(), bytes.size());
 }
 
+// What a text depends on besides the guest shader and its SPIR-V: the converter and our options.
+uint64_t TextAbi(uint32_t flags) {
+	auto& s = S();
+	return Mix(Mix(SpirvConverterVersion, flags), s.budget);
+}
+
+// The module key of a record: the guest's identity alone, unless a caller asks for a variant the
+// record does not name.
+uint64_t RecordModuleKey(const Cache::ShaderRecord& record, uint32_t asked) {
+	const auto other = asked & ~Cache::FlagsOf(Cache::VariantOf(asked));
+	return other != 0 ? Mix(record.Key(), other) : record.Key();
+}
+
+// A library of this text: one this process has, one built ahead of time, or from source.
+id<MTLLibrary> MakeLibrary(const std::string& msl, const Cache::TextHash& hash, NSError** error) {
+	auto&      s    = S();
+	const auto name = hash.Empty() ? std::string() : hash.Hex();
+	if (!name.empty()) {
+		{
+			std::scoped_lock lock(s.library_mutex);
+			if (const auto it = s.libraries.find(name); it != s.libraries.end()) return it->second;
+		}
+		if (const auto path = Cache::GetStore().Metallib(hash, s.compiler); !path.empty()) {
+			NSError*       ignored = nil;
+			id<MTLLibrary> library = [s.device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&ignored];
+			if (library != nil) {
+				std::scoped_lock lock(s.library_mutex);
+				s.libraries[name] = library;
+				return library;
+			}
+		}
+	}
+	MTLCompileOptions* options = [MTLCompileOptions new];
+	options.languageVersion    = MTLLanguageVersion3_2;
+	options.mathMode           = static_cast<MTLMathMode>(s.math);
+	options.preserveInvariance = YES;
+	NSString*      source      = [[NSString alloc] initWithBytes:msl.data() length:msl.size() encoding:NSUTF8StringEncoding];
+	id<MTLLibrary> library     = [s.device newLibraryWithSource:source options:options error:error];
+	if (library != nil && !name.empty()) {
+		std::scoped_lock lock(s.library_mutex);
+		s.libraries[name] = library;
+	}
+	return library;
+}
+
+// The stored text of a record's module, made from that SPIR-V (0: any, which is then set).
+bool LoadStored(ShaderModule& m, uint64_t& spirv, std::string& msl) {
+	const auto stored = Cache::GetStore().Find(m.record.Key(), TextAbi(m.flags));
+	if (!stored.has_value() || (spirv != 0 && stored->spirv != spirv)) return false;
+	auto text = Cache::GetStore().Text(stored->text);
+	if (!text.has_value() || !DecodeReflection(stored->reflection, m.refl)) return false;
+	msl    = std::move(*text);
+	m.text = stored->text;
+	spirv  = stored->spirv;
+	return true;
+}
+
 // True: the module is Ready or Failed. False: it stays Pending, and job is queued again.
 bool Build(const std::shared_ptr<Job>& queued) {
 	auto& s     = S();
@@ -157,14 +221,23 @@ bool Build(const std::shared_ptr<Job>& queued) {
 		std::string msl, error;
 		bool        transient = false; // an error that says nothing about the MSL
 		const auto  t0        = NowNs();
-		if (LoadText(m, msl, m.refl)) {
+		const bool recorded = m.record.guest != 0 && Cache::IsOpen();
+		bool       made     = false; // converted now
+		if (recorded ? LoadStored(m, m.spirv, msl) : LoadText(m, msl, m.refl)) {
 			s.disk_hits++;
+		} else if (job.spirv.empty()) {
+			error = "its stored text is damaged";
 		} else {
 			auto r = SpirvToMsl(job.spirv, m.stage, m.flags, job.missing);
 			if (r.ok) {
 				msl    = std::move(r.msl);
 				m.refl = std::move(r.refl);
-				SaveText(m, msl, m.refl);
+				made   = true;
+				if (recorded) {
+					m.text = Cache::HashText(msl);
+				} else {
+					SaveText(m, msl, m.refl);
+				}
 			} else {
 				error = "convert: " + r.error;
 			}
@@ -175,18 +248,11 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			WriteFile(std::filesystem::path(s.dump) / (KeyName(m) + ".metal"), msl.data(), msl.size());
 		}
 		if (error.empty()) {
-			MTLCompileOptions* options = [MTLCompileOptions new];
-			options.languageVersion    = MTLLanguageVersion3_2;
-			options.mathMode           = static_cast<MTLMathMode>(s.math);
-			options.preserveInvariance = YES;
-			NSError*       ns_error    = nil;
-			id<MTLLibrary> library     = nil;
-			NSString*      source      = [[NSString alloc] initWithBytes:msl.data()
-			                                            length:msl.size()
-			                                          encoding:NSUTF8StringEncoding];
+			NSError*       ns_error = nil;
+			id<MTLLibrary> library  = nil;
 			bool fault = false; // (tests)
 			for (uint32_t n = s.faults.load(); n != 0 && !fault;) fault = s.faults.compare_exchange_weak(n, n - 1);
-			if (!fault) library = [s.device newLibraryWithSource:source options:options error:&ns_error];
+			if (!fault) library = MakeLibrary(msl, m.text, &ns_error);
 			if (library == nil) {
 				error = std::string("msl: ") + (ns_error != nil ? ns_error.localizedDescription.UTF8String : "?");
 				// The compiler's own messages name the source: those errors are the shader's.
@@ -219,6 +285,20 @@ bool Build(const std::shared_ptr<Job>& queued) {
 				m.error = error;
 				std::fprintf(stderr, "[psm] shader %s failed: %.600s\n", KeyName(m).c_str(), error.c_str());
 			}
+			if (error.empty() && recorded && made) {
+				auto& store = Cache::GetStore();
+				if (store.PutText(m.text, msl)) {
+					(void)store.Put(m.record.Key(), TextAbi(m.flags), {m.spirv, m.text, EncodeReflection(m.refl)});
+				}
+			}
+			if (job.base != nullptr) {
+				// The same text as the module built ahead: its pipelines are this one's.
+				const bool same = error.empty() && !m.text.Empty() && job.base->text == m.text;
+				if (same) m.key = job.base->key;
+				Cache::NoteVerified(same);
+				Cache::NoteShader(m.record, same);
+			}
+			if (!error.empty() && recorded) Cache::NoteFailed(Cache::Failed::Shader);
 			{
 				std::scoped_lock lock(s.mutex);
 				m.state.store(error.empty() ? ShaderState::Ready : ShaderState::Failed, std::memory_order_release);
@@ -281,6 +361,11 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 		std::filesystem::create_directories(s.cache, error);
 		if (error) s.cache.clear();
 	}
+	@autoreleasepool {
+		// Libraries built ahead of time are for one OS version's Metal and one set of options.
+		const auto os = NSProcessInfo.processInfo.operatingSystemVersion;
+		s.compiler = "m" + std::to_string(s.math) + "-os" + std::to_string(os.majorVersion) + "." + std::to_string(os.minorVersion);
+	}
 	const auto threads = std::clamp<int64_t>(Env("NPS5_PSM_SHADER_THREADS", 4), 1, 16);
 	device.shouldMaximizeConcurrentCompilation = YES;
 	for (int64_t i = 0; i < threads; i++) s.threads.emplace_back(Worker);
@@ -299,23 +384,47 @@ void ShutdownShaders() {
 }
 
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id, uint32_t flags,
-                              bool wait, uint32_t missing_inputs, uint64_t guest_hash) {
-	auto& s = S();
+                              bool wait, uint32_t missing_inputs, uint64_t guest_hash, uint64_t guest_key) {
+	auto&      s     = S();
+	const auto asked = flags;
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
 	flags |= s.opt;
 	uint64_t key = Mix(SpirvConverterVersion, id);
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));
 	if (s.budget != 0) key = Mix(key, s.budget);
+	Cache::ShaderRecord record;
+	if (guest_key != 0) {
+		record = {guest_key, guest_hash, static_cast<uint32_t>(stage), Cache::VariantOf(asked), missing_inputs};
+		key    = RecordModuleKey(record, asked);
+	}
 
 	ShaderModule*        module = nullptr;
 	std::shared_ptr<Job> own;
+	bool                 first = false, ready = false; // the game's first use; built by then
 	{
 		std::unique_lock lock(s.mutex);
-		auto&            entry = s.modules[key];
+		ShaderModule*    base = nullptr;
+		if (guest_key != 0) {
+			// Built ahead from SPIR-V that this build's recompiler no longer makes?
+			if (const auto it = s.modules.find(key); it != s.modules.end() && it->second->spirv != id) {
+				base = it->second.get();
+				key  = Mix(key, id);
+			}
+		}
+		auto& entry = s.modules[key];
+		if (entry != nullptr && entry->ahead && !entry->live) {
+			entry->live = true;
+			first       = true;
+			ready       = entry->state.load(std::memory_order_acquire) == ShaderState::Ready;
+		}
 		if (entry == nullptr) {
-			entry        = std::make_unique<ShaderModule>();
-			entry->key   = key;
+			entry         = std::make_unique<ShaderModule>();
+			entry->key    = key;
+			entry->record = record;
+			entry->spirv  = id;
+			entry->live   = true;
+			first         = base == nullptr; // (else: once it is known whether the text is the same)
 			entry->stage = stage;
 			entry->flags = flags;
 			s.requested++;
@@ -330,6 +439,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			auto job     = std::make_shared<Job>();
 			job->module  = entry.get();
 			job->missing = missing_inputs;
+			job->base    = base;
 			job->spirv.assign(spirv.begin(), spirv.end());
 			if (wait) own = std::move(job);
 			else s.queue.push_back(std::move(job));
@@ -345,6 +455,9 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		}
 		module = entry.get();
 	}
+	if (first && guest_key != 0) {
+		Cache::NoteShader(record, ready);
+	}
 	if (own != nullptr) {
 		Build(own);
 	}
@@ -355,6 +468,46 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		s.done.wait(lock, [&] { return s.stop || module->state.load(std::memory_order_acquire) != ShaderState::Pending; });
 	}
 	return module;
+}
+
+ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record) {
+	if (record.guest == 0 || ShaderDenied(record.program)) return nullptr;
+	auto&          s     = S();
+	const uint32_t asked = Cache::FlagsOf(record.variant);
+	const auto     key   = RecordModuleKey(record, asked);
+	{
+		std::scoped_lock lock(s.mutex);
+		if (const auto it = s.modules.find(key); it != s.modules.end()) return it->second.get();
+	}
+	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
+	const auto     stored = Cache::GetStore().Find(record.Key(), TextAbi(flags));
+	if (!stored.has_value() || Cache::GetStore().TextBytes(stored->text) == 0) return nullptr;
+	auto module    = std::make_unique<ShaderModule>();
+	module->key    = key;
+	module->stage  = static_cast<ShaderType>(record.stage);
+	module->flags  = flags;
+	module->record = record;
+	module->spirv  = stored->spirv;
+	module->text   = stored->text;
+	module->ahead  = true;
+	auto job       = std::make_shared<Job>();
+	job->module    = module.get();
+	job->missing   = record.missing;
+	{
+		std::scoped_lock lock(s.mutex);
+		const auto [it, added] = s.modules.try_emplace(key, std::move(module));
+		if (!added) return it->second.get();
+	}
+	s.requested++;
+	Build(job);
+	return job->module;
+}
+
+uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {
+	auto&          s     = S();
+	const uint32_t flags = Cache::FlagsOf(record.variant) | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
+	const auto     found = Cache::GetStore().Find(record.Key(), TextAbi(flags));
+	return found.has_value() ? Cache::GetStore().TextBytes(found->text) : 0;
 }
 
 bool ShaderDenied(uint64_t guest_hash) {

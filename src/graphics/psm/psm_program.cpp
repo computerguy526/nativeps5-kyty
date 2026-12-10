@@ -7,6 +7,7 @@
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
+#include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
@@ -392,6 +393,9 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	}
 	program->id =
 	    XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
+	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count, key.code_size,
+	                                        options.wave_size, options.user_data_base, push_cursor, key.static_state,
+	                                        specialization_bytes);
 	state.counters.permutations++;
 	source.programs.push_back(std::move(program));
 	return bind(*source.programs.back());

@@ -1,0 +1,217 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_CACHE_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_CACHE_H_
+
+// psmetal: which shaders and pipelines a game uses (the journal), and the compiled results of each
+// (the store). No Metal and no Kyty types here: tests/psm/cache_*_test.cpp run it alone.
+//
+// Identity. A record names the GUEST's own data and nothing else: the guest program's digest with
+// the guest state that selects the variant (GuestShader), and for a pipeline the two shaders with
+// the normalised fixed-function state. No build id, converter version, SPIR-V bytes, MSL text, log
+// or diagnostic switch is part of it, so a record made by one build, machine or session is the same
+// record everywhere, and no change of ours ever invalidates a journal or a list.
+// Results hang below the record: record key -> (Abi: our code generator's version and options) ->
+// text hash -> Metal library. A new Abi converts again; a text that comes out the same keeps its
+// library.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace Libs::Graphics::Psm::Cache {
+
+// --- records -------------------------------------------------------------------------------------
+
+// Variants the guest's state asks for (ShaderFlags of psm_spirv.h that are not our own options).
+enum Variant : uint32_t { VariantNone = 0, VariantFixupClip = 1, VariantFlipY = 2, VariantRectList = 4 };
+
+struct ShaderRecord {
+	uint64_t guest   = 0; // GuestShader(): the guest program and its guest state
+	uint64_t program = 0; // the guest program's digest alone (diagnostics; not part of the key)
+	uint32_t stage   = 0; // ShaderType
+	uint32_t variant = 0; // Variant bits
+	uint32_t missing = 0; // pixel: input locations the vertex stage does not write
+
+	[[nodiscard]] uint64_t Key() const;
+	bool                   operator==(const ShaderRecord&) const = default;
+};
+
+// The guest identity of a translated program: Kyty's PermutationIdentity (pipelineList.h) of the
+// feedback-free form, so that records agree with Kyty's journals and lists. Same words here, to
+// need no Kyty header.
+[[nodiscard]] uint64_t GuestShader(uint32_t stage, uint64_t hash, uint32_t user_data_count,
+                                   uint32_t code_size, uint32_t wave_size, uint32_t user_data_base,
+                                   uint32_t push_cursor, std::span<const uint32_t> static_state,
+                                   std::span<const uint8_t> specialization);
+
+// The fixed-function state of a pipeline as words, written field by field (no padding, unused fields
+// left out): psm_cache_state.h.
+using StateWords = std::vector<uint32_t>;
+
+struct PipelineRecord {
+	uint64_t   vertex   = 0; // ShaderRecord::Key() of the vertex or mesh stage
+	uint64_t   fragment = 0; // 0: none
+	StateWords state;
+
+	[[nodiscard]] uint64_t Key() const;
+	bool                   operator==(const PipelineRecord&) const = default;
+};
+
+struct Usage {
+	uint64_t                 uses = 0; // sessions' use counts added up
+	std::vector<std::string> levels;   // where it was first used, per session
+};
+
+// --- journal -------------------------------------------------------------------------------------
+
+// Everything a journal (or several, merged) holds, in first-use order.
+struct Records {
+	struct Item {
+		bool     pipeline = false;
+		uint32_t index    = 0; // into shaders or pipelines
+	};
+	std::vector<ShaderRecord>           shaders;
+	std::vector<PipelineRecord>         pipelines;
+	std::vector<Item>                   order;
+	std::unordered_map<uint64_t, Usage> usage; // by record key
+	std::unordered_map<uint64_t, uint32_t> shader_index, pipeline_index; // key -> index
+
+	// What reading found.
+	uint64_t records = 0, duplicates = 0, damaged_bytes = 0;
+	bool     torn_tail = false;
+
+	// False: already there.
+	bool Add(const ShaderRecord& record);
+	bool Add(const PipelineRecord& record);
+	// Union; what is here keeps its place, new records follow in their own order.
+	void Merge(const Records& other);
+};
+
+// Journals of several sessions and machines: every record once, ordered by the earliest place it
+// has in any of them (ties: the first journal's order). The result does not depend on how often a
+// journal is given.
+[[nodiscard]] Records MergeRecords(std::span<const Records> inputs);
+
+// The file. Appending, one write(2) a record, so that a record is kept whatever happens to the
+// process next; every record carries its size and checksum, and reading skips what is damaged.
+[[nodiscard]] std::vector<uint8_t> EncodeRecord(const ShaderRecord& record);
+[[nodiscard]] std::vector<uint8_t> EncodeRecord(const PipelineRecord& record);
+[[nodiscard]] std::vector<uint8_t> EncodeLevel(const std::string& level);
+[[nodiscard]] std::vector<uint8_t> EncodeUses(uint64_t key, uint64_t uses);
+void                               DecodeRecords(std::span<const uint8_t> bytes, Records& out);
+[[nodiscard]] bool                 ReadRecords(const std::filesystem::path& path, Records& out);
+// A journal or list file with these records (temporary file + rename).
+bool WriteRecords(const std::filesystem::path& path, const Records& records);
+
+class Journal {
+public:
+	~Journal() { Close(); }
+	// Reads what is there (into `known`) and opens it for appending. False: not writable (the
+	// journal is then off, not an error).
+	bool Open(const std::filesystem::path& path, Records* known = nullptr);
+	void Close(); // writes the use counts, syncs
+	// Any thread. Writes the record the first time it is seen. True: it was new to the file.
+	bool Note(const ShaderRecord& record);
+	bool Note(const PipelineRecord& record);
+	void Use(uint64_t key, uint64_t count = 1);
+	void SetLevel(const std::string& level); // of the records that follow
+	void Sync();                             // fsync when something was written since the last one
+	[[nodiscard]] uint64_t Written() const { return m_written; }
+
+private:
+	bool NoteBytes(uint64_t key, const std::vector<uint8_t>& bytes);
+
+	std::mutex                             m_mutex;
+	int                                    m_fd    = -1;
+	bool                                   m_dirty = false;
+	uint64_t                               m_written = 0;
+	std::string                            m_level, m_level_written;
+	std::unordered_set<uint64_t>           m_seen;
+	std::unordered_map<uint64_t, uint64_t> m_uses;
+};
+
+// --- prepare order -------------------------------------------------------------------------------
+
+// The order to build records in: first-use order in windows of `window` records; in a window the
+// shaders first, the biggest ones (size_of) first, then its pipelines. A pipeline whose shaders are
+// not in the records is left out.
+[[nodiscard]] std::vector<Records::Item> PrepareOrder(const Records&                                  records,
+                                                      const std::function<uint64_t(const ShaderRecord&)>& size_of,
+                                                      uint32_t window = 64);
+
+// --- diagnostics ---------------------------------------------------------------------------------
+
+struct Field {
+	std::string name;
+	uint32_t    value = 0;
+};
+using DescribeFn = std::function<std::vector<Field>(const StateWords&)>;
+// Why `live` was not among `known`: the nearest record and what differs.
+[[nodiscard]] std::string ExplainMiss(const ShaderRecord& live, const Records& known);
+[[nodiscard]] std::string ExplainMiss(const PipelineRecord& live, const Records& known,
+                                      const DescribeFn& describe);
+
+// --- store ---------------------------------------------------------------------------------------
+
+struct TextHash {
+	uint64_t           low = 0, high = 0;
+	bool               operator==(const TextHash&) const = default;
+	[[nodiscard]] bool Empty() const { return low == 0 && high == 0; }
+	[[nodiscard]] std::string Hex() const;
+};
+[[nodiscard]] TextHash HashText(std::string_view text);
+
+struct StoredShader {
+	uint64_t             spirv = 0; // digest of the SPIR-V the text was made from
+	TextHash             text;
+	std::vector<uint8_t> reflection; // EncodeReflection
+};
+
+// <dir>/shaders/<record key>-<abi>.psr and <dir>/text/<text hash>.msl (and metallib/, made
+// offline). Files are written whole (temporary name + rename) and carry a checksum (a text: its
+// name); a damaged one reads as absent. Nothing is ever deleted: other versions' entries stay.
+class Store {
+public:
+	bool                                      Open(const std::filesystem::path& dir);
+	[[nodiscard]] bool                        IsOpen() const { return !m_dir.empty(); }
+	[[nodiscard]] std::optional<StoredShader> Find(uint64_t key, uint64_t abi) const;
+	bool                                      Put(uint64_t key, uint64_t abi, const StoredShader& shader);
+	[[nodiscard]] std::optional<std::string>  Text(const TextHash& hash) const;
+	[[nodiscard]] uint64_t                    TextBytes(const TextHash& hash) const; // 0: absent
+	// False: could not be written. True and nothing written when it is there already.
+	bool PutText(const TextHash& hash, std::string_view text);
+	// A library built ahead of time from a text; empty when there is none.
+	[[nodiscard]] std::filesystem::path Metallib(const TextHash& hash, const std::string& compiler) const;
+
+private:
+	[[nodiscard]] std::filesystem::path ShaderPath(uint64_t key, uint64_t abi) const;
+	[[nodiscard]] std::filesystem::path TextPath(const TextHash& hash) const;
+	std::filesystem::path               m_dir;
+};
+
+// --- counters ------------------------------------------------------------------------------------
+
+struct Kind {
+	uint64_t store = 0, live = 0, failed = 0; // first uses this session: ready before it, built for it
+};
+struct Counters {
+	Kind     shaders, pipelines, kernels;
+	uint64_t known = 0, prepared = 0, to_prepare = 0, verified = 0, reconverted = 0, skipped_draws = 0;
+	uint64_t wait_ns = 0, prepare_ns = 0;
+	bool     preparing = false;
+};
+// "[psm] cache: ..." without the prefix; the shader gate reads it. live=0 in all three = warm.
+[[nodiscard]] std::string FormatCounters(const Counters& c);
+[[nodiscard]] bool        ParseCounters(const std::string& line, Counters& c);
+
+} // namespace Libs::Graphics::Psm::Cache
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_CACHE_H_

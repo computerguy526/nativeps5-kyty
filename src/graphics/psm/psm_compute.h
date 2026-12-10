@@ -15,6 +15,10 @@ class Context;
 class Shader;
 } // namespace Libs::Graphics::HW
 
+namespace Libs::Graphics::Psm {
+struct ShaderModule;
+}
+
 namespace Libs::Graphics::Psm::Compute {
 
 struct DispatchArgs {
@@ -43,6 +47,9 @@ struct Stats {
 [[nodiscard]] Stats GetStats() noexcept;
 
 void Shutdown();
+
+// Builds and keeps the pipeline of a kernel a dispatch will ask for (psm_cache_prepare.h). Any thread.
+bool PrepareKernel(const ShaderModule& module);
 
 #ifdef __OBJC__
 // Encodes a driver kernel (fills, copies, detiling helpers share it): the cached pipeline of a

@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_program.h"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,7 +52,6 @@ Pipeline BuildPipeline(const ShaderModule& module, uint64_t hash) {
                                                           options:MTLPipelineOptionNone
                                                        reflection:nil
                                                             error:&error];
-	g_stats.pipelines_built++;
 	if (result.state == nil) {
 		PSM_LOG("compute pipeline %016" PRIx64 " failed: %s", hash,
 		        error != nil ? error.localizedDescription.UTF8String : "?");
@@ -68,6 +69,16 @@ Pipeline BuildPipeline(const ShaderModule& module, uint64_t hash) {
 	return result;
 }
 
+// Kernels built before a dispatch asked for them, by module key (PrepareKernel).
+struct Prepared {
+	std::mutex                             mutex;
+	std::unordered_map<uint64_t, Pipeline> pipelines;
+};
+Prepared& ThePrepared() {
+	static auto* prepared = new Prepared; // never destroyed: the preparing threads may outlive main()
+	return *prepared;
+}
+
 const Pipeline* GetPipeline(const Program& program) {
 	static std::unordered_map<const Program*, Pipeline> pipelines;
 	const auto it = pipelines.find(&program);
@@ -76,15 +87,33 @@ const Pipeline* GetPipeline(const Program& program) {
 	}
 	// Compute is never skipped for a pending compile: what it writes is kept for many frames.
 	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
-	                               /*wait=*/true);
+	                               /*wait=*/true, 0, program.info.shader_hash, program.guest_key);
 	Pipeline pipeline;
+	{
+		auto&           prepared = ThePrepared();
+		std::lock_guard lock(prepared.mutex);
+		if (const auto found = prepared.pipelines.find(module->key);
+		    program.guest_key != 0 && found != prepared.pipelines.end()) {
+			pipeline = found->second;
+		}
+	}
+	const bool ready = pipeline.state != nil;
 	if (module->state.load(std::memory_order_acquire) == ShaderState::Ready &&
 	    module->function != nil) {
 		program.host.store(module, std::memory_order_release);
-		pipeline = BuildPipeline(*module, program.info.shader_hash);
+		if (!ready) {
+			pipeline = BuildPipeline(*module, program.info.shader_hash);
+			g_stats.pipelines_built++;
+		}
 	} else {
 		PSM_LOG("compute shader %016" PRIx64 " failed: %s", program.info.shader_hash,
 		        module->error.c_str());
+	}
+	if (program.guest_key != 0) {
+		Cache::NoteKernel(module->record, ready);
+		if (pipeline.state == nil) {
+			Cache::NoteFailed(Cache::Failed::Kernel);
+		}
 	}
 	const auto& stored = pipelines.emplace(&program, pipeline).first->second;
 	return stored.state != nil ? &stored : nullptr;
@@ -513,6 +542,23 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 
 Stats GetStats() noexcept {
 	return g_stats;
+}
+
+bool PrepareKernel(const ShaderModule& module) {
+	auto& prepared = ThePrepared();
+	{
+		std::lock_guard lock(prepared.mutex);
+		if (prepared.pipelines.contains(module.key)) {
+			return true;
+		}
+	}
+	const auto pipeline = BuildPipeline(module, module.record.program);
+	if (pipeline.state == nil) {
+		return false; // the dispatch builds and reports it
+	}
+	std::lock_guard lock(prepared.mutex);
+	prepared.pipelines.emplace(module.key, pipeline);
+	return true;
 }
 
 void Shutdown() {}
