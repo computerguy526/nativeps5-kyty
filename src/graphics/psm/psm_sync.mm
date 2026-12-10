@@ -278,6 +278,20 @@ void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
 			        info.label != nil ? info.label.UTF8String : "", static_cast<long>(info.errorState));
 		}
 	}
+	// Out of memory is momentary (the machine is short of wired memory): the work of that buffer is
+	// lost, a frame glitches. KosmicKrisp's guard tolerates the same, 32 of them a minute.
+	if (error != nil && error.code == MTLCommandBufferErrorOutOfMemory) {
+		static uint64_t window_start = 0;
+		static uint32_t in_window    = 0;
+		const auto      now          = NowNs();
+		if (now - window_start > 60'000'000'000ull) {
+			window_start = now;
+			in_window    = 0;
+		}
+		if (++in_window <= 32) {
+			return;
+		}
+	}
 	if (!s.error_continue) {
 		s.lost.store(true);
 		FatalGpu("GPU command buffer error");
