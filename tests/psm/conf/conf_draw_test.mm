@@ -611,6 +611,32 @@ PSM_TEST(ngg_instanced) {
 	EXPECT_RECT(img, 27, 0, 35, 32, {{0, 0, 0, 1}});
 }
 
+// A program that puts out more than a Metal mesh threadgroup can (32 KiB): drawn all the same, the first time it may be missing.
+PSM_TEST(ngg_too_large_for_one_group) {
+	CONF_START();
+	std::vector<Vertex> v;
+	constexpr uint32_t  Quads = 60;
+	for (uint32_t q = 0; q < Quads; q++) {
+		const float x0 = -0.25f + 1.25f * q / Quads, x1 = -0.25f + 1.25f * (q + 1) / Quads;
+		const Vertex a {{x0, 1, 0, 1}, {1, 0, 0, 1}}, b {{x1, 1, 0, 1}, {1, 0, 0, 1}}, d {{x0, -1, 0, 1}, {1, 0, 0, 1}}, e {{x1, -1, 0, 1}, {1, 0, 0, 1}};
+		for (const auto& p : {a, b, d, d, b, e}) v.push_back(p);
+	}
+	const auto user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex), 256), static_cast<uint32_t>(v.size()), 0.0f);
+	Image      img;
+	for (int k = 0; k < 3; k++) {
+		const auto t = NewTarget(64, 32);
+		Cmd        c = Begin(t);
+		Fill(c, {{0, 0, 1, 1}});
+		c.Vs(CONF_VS(vs_ngg_wide), user);
+		c.Ngg(static_cast<uint32_t>(user.size()), 1024, 60, 180);
+		c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
+		c.DrawAuto(static_cast<uint32_t>(v.size()));
+		img = Render(c, t, "ngg_too_large_for_one_group");
+	}
+	EXPECT_RECT(img, 25, 0, 64, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 0, 0, 23, 32, {{0, 0, 1, 1}});
+}
+
 // The NGG program drawn by an indexed indirect record: known to the CPU, or written by the GPU just before.
 static void NggIndirect(const char* name, bool gpu_args) {
 	const auto t = NewTarget(64, 32);
