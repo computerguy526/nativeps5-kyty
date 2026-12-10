@@ -43,6 +43,7 @@ struct StageBindings {
 	bool reads_images  = false;
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
 	uint32_t null_buffers = 0, unsupported = 0;
+	uint64_t tick = 0; // the tick the bindings are valid for (Sync::CurrentTick() when resolved)
 #ifdef __OBJC__
 	__unsafe_unretained id<MTLBuffer> args = nil; // psmmem upload ring
 	uint64_t                          args_offset = 0;

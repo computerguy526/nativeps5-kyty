@@ -250,8 +250,8 @@ struct Resolver {
 
 } // namespace
 
-bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
-                  const DispatchBind* dispatch) {
+static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& module,
+                        StageBindings& out, const DispatchBind* dispatch) {
 	const auto start = NowNs();
 	g_stats.stages++;
 	out.module         = &module;
@@ -353,6 +353,22 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 		}
 	}
 	g_stats.resolve_ns += NowNs() - start;
+	return true;
+}
+
+bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
+                  const DispatchBind* dispatch) {
+	// A texture upload or a readback may commit in the middle: the argument block then belongs to
+	// the committed tick, so the stage is resolved again.
+	for (uint32_t attempt = 0; attempt < 3; attempt++) {
+		out.tick = Sync::CurrentTick();
+		if (!ResolveOnce(stage, module, out, dispatch)) {
+			return false;
+		}
+		if (out.tick == Sync::CurrentTick()) {
+			break;
+		}
+	}
 	return true;
 }
 

@@ -921,6 +921,13 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 	if (tick == 0 || IsFree(tick)) {
 		return false;
 	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+		PSM_LOG("cpu read waits for the GPU: 0x%llx+0x%llx tick %llu (open %llu)",
+		        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+		        static_cast<unsigned long long>(tick),
+		        static_cast<unsigned long long>(CurrentTick()));
+	}
 	Wait(tick, WaitReason::CpuRead);
 	return true;
 }
