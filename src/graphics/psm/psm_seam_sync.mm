@@ -67,6 +67,7 @@
 #include "graphics/psm/psm_labels.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -79,6 +80,7 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
 bool              CommandBuffer::IsInvalid() const { return false; }
 vk::CommandBuffer CommandBuffer::Handle() const { return nullptr; }
 void              CommandBuffer::EndRendering() const {
+	Psm::DrainDraws();
 	if (Psm::PassOpen()) {
 		Psm::EndPass(Psm::EndReason::Other);
 	}
@@ -156,7 +158,9 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	setenv("KYTY_IDLE_FLUSH_PASS", "1", 0);
 	(void)Live::ReloadFromEnvironment("KYTY_IDLE_FLUSH_PASS");
 	Psm::Sync::SetPassMirror(&m_command.m_rendering, &m_command.m_rendering_serial);
-	Psm::Sync::SetRecordingThreadCheck([] { return GuestGpu::IsGpuThread(); });
+	Psm::Sync::SetRecordingThreadCheck(
+	    [] { return GuestGpu::IsGpuThread() || Psm::StageQueue::OnStage(); });
+	Psm::Sync::SetDrawDrain([] { Psm::DrainDraws(); });
 }
 CommandScheduler::~CommandScheduler() {
 	Psm::Sync::SetTickMirror(nullptr, nullptr);
@@ -176,6 +180,7 @@ CommandBuffer& CommandScheduler::Current() {
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
+	Psm::DrainDraws();
 	if (LazyLead() > 0) {
 		const bool pass     = Psm::PassOpen();
 		const auto activity = Psm::Sync::Activity();
@@ -224,6 +229,7 @@ uint64_t CommandScheduler::Backlog() {
 	return LazyLead() > 0 && Psm::PassOpen() ? std::max<uint64_t>(backlog, 64) : backlog;
 }
 void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
+	Psm::DrainDraws();
 	m_flush_held    = true;
 	g_held_activity = Psm::Sync::Activity();
 	Psm::Sync::NoteFlushHeld();
@@ -233,6 +239,7 @@ void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
 }
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               PriorityOperationKind                kind) {
+	Psm::DrainDraws(); // it belongs to the tick of what the packets before it recorded
 	NoteEndOfPipeLabel();
 	Psm::Sync::DeferPriorityOperation(std::move(operation),
 	                                  kind == PriorityOperationKind::EopInterrupt
@@ -243,10 +250,17 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	}
 }
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
+	Psm::DrainDraws();
 	Psm::Sync::DeferOperation(std::move(operation));
 }
-void CommandScheduler::PopPendingOperations() { Psm::Sync::PopPendingOperations(); }
-void CommandScheduler::PopReadyOperations() { Psm::Sync::PopReadyOperations(); }
+void CommandScheduler::PopPendingOperations() {
+	Psm::DrainDraws();
+	Psm::Sync::PopPendingOperations();
+}
+void CommandScheduler::PopReadyOperations() {
+	Psm::DrainDraws();
+	Psm::Sync::PopReadyOperations();
+}
 void CommandScheduler::DrainPriorityOperations() { Psm::Sync::DrainPriorityOperations(); }
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	Psm::Sync::WaitPriorityOperations(tick);

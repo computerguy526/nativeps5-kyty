@@ -18,6 +18,7 @@
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_vbuf.h"
@@ -29,11 +30,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
@@ -284,17 +288,34 @@ struct StageSlot {
 	uint64_t      pass = 0; // PassSerial() of the draw that used it; 0: not to be used again
 };
 
-struct DrawState {
+// A draw between its two halves (PrepareDraw, EncodeDraw). The programs' infos point into it.
+struct DrawJob {
 	ShaderVertexInputInfo vertex_info;
 	ShaderPixelInputInfo  pixel_info;
 	StagePrep             vertex_prep, pixel_prep;
+	PassInfo              pass;
+	Primitive             primitive;
+	const Program*        vertex      = nullptr;
+	const Program*        pixel       = nullptr;
+	uint64_t              vertex_hash = 0;
+	bool                  ps_active   = false;
+	// A queued draw's own copies (psm_stage.h).
+	DrawArgs       args;
+	HW::Context    ctx;
+	HW::UserConfig ucfg;
+};
+
+struct DrawState {
+	DrawJob               job; // of a draw that is encoded at once
 	StageSlot             vertex_slot, pixel_slot;
 	EncoderState          encoder;
-	PassInfo              pass;
-	DrawCounters          counters;
+	DrawCounters          counters; // EncodeDraw's
+	DrawCounters          prepared; // PrepareDraw's: unsupported, no_target, encode_ns
 	std::vector<uint32_t> guest_indices, fan_indices;
 	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
+	std::mutex                             large_mutex;
 	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
+	std::atomic<bool>                      large_any {false}; // large_meshes holds one
 	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
 	uint64_t              frame = 0;
 	bool                  initialized = false;
@@ -575,10 +596,13 @@ bool DrawLogTake(const DrawState& d) {
 }
 
 void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs& args,
-             const DrawState& d, bool ps, const ActivePass& active, const char* what) {
+             const DrawState& d, const DrawJob& job, const ActivePass& active, const char* what) {
 	if (!DrawLogTake(d)) {
 		return;
 	}
+	const bool  ps          = job.ps_active;
+	const auto& pass        = job.pass;
+	const auto& vertex_info = job.vertex_info;
 	char   text[2048];
 	size_t at  = 0;
 	const auto add = [&](const char* format, auto... values) {
@@ -599,21 +623,21 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	                         : 0));
 	add(" %ux%u", active.width, active.height);
 	for (uint32_t i = 0; i < 8; i++) {
-		if (!d.pass.color[i].bound) {
+		if (!pass.color[i].bound) {
 			continue;
 		}
 		const auto& b = ctx.GetBlendControl(i);
-		add(" c%u:%llx.%u/%u m%x", i, static_cast<ULL>(d.pass.color[i].surface.address),
-		    d.pass.color[i].mip, d.pass.formats.color[i], d.pass.color[i].write_mask);
+		add(" c%u:%llx.%u/%u m%x", i, static_cast<ULL>(pass.color[i].surface.address),
+		    pass.color[i].mip, pass.formats.color[i], pass.color[i].write_mask);
 		if (b.enable) {
 			add(" b%u-%u-%u", b.color_srcblend, b.color_comb_fcn, b.color_destblend);
 		}
 	}
-	if (d.pass.depth.bound) {
+	if (pass.depth.bound) {
 		const auto& dc = ctx.GetDepthControl();
-		add(" z:%llx t%d w%d f%u%s%s s%d", static_cast<ULL>(d.pass.depth.surface.address),
-		    dc.z_enable ? 1 : 0, d.pass.depth.depth_write ? 1 : 0, dc.zfunc,
-		    d.pass.depth.depth_clear ? " CLR" : "",
+		add(" z:%llx t%d w%d f%u%s%s s%d", static_cast<ULL>(pass.depth.surface.address),
+		    dc.z_enable ? 1 : 0, pass.depth.depth_write ? 1 : 0, dc.zfunc,
+		    pass.depth.depth_clear ? " CLR" : "",
 		    active.depth_clear_in_draw ? " clr-in-draw" : "", dc.stencil_enable ? 1 : 0);
 	}
 	const auto& v = ctx.GetScreenViewport().viewports[0];
@@ -633,8 +657,8 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	};
 	if (d.vertex_slot.prep.program != nullptr) {
 		stage_buffers("vb", d.vertex_slot.prep);
-		for (int i = 0; i < d.vertex_info.buffers_num && i < 2; i++) {
-			const auto& b = d.vertex_info.buffers[i];
+		for (int i = 0; i < vertex_info.buffers_num && i < 2; i++) {
+			const auto& b = vertex_info.buffers[i];
 			float       head[3] {};
 			(void)Memory::Read(b.addr, head, sizeof(head));
 			add(" | in%d %llx %ux%u/%u [%g %g %g]", i, static_cast<ULL>(b.addr), b.stride,
@@ -886,7 +910,7 @@ struct DrawProfile {
 			last = now;
 		}
 	}
-	void Report() {
+	void Report(DrawProfile& encode) {
 		if (!on || draws == 0) {
 			return;
 		}
@@ -896,8 +920,8 @@ struct DrawProfile {
 		int  at = 0;
 		for (int i = 0; i < static_cast<int>(Lap::Count); i++) {
 			at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at), " %s %.0f", names[i],
-			                    static_cast<double>(ns[i]) / static_cast<double>(draws));
-			ns[i] = 0;
+			                    static_cast<double>(ns[i] + encode.ns[i]) / static_cast<double>(draws));
+			ns[i] = encode.ns[i] = 0;
 		}
 		PSM_LOG("draw profile, ns a draw (%llu draws, %llu stages reused):%s",
 		        static_cast<unsigned long long>(draws), static_cast<unsigned long long>(reused), text);
@@ -909,11 +933,23 @@ DrawProfile& Profile() {
 	static auto* profile = new DrawProfile;
 	return *profile;
 }
+DrawProfile& EncodeProfile() { // EncodeDraw's, which may run on the draw stage's thread
+	static auto* profile = new DrawProfile;
+	return *profile;
+}
 
+bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
+              const DrawArgs& args, uint32_t target_filter, uint32_t& split);
+
+// The first half of a draw: its targets, programs and resources, from the registers and guest memory,
+// into `job`. With the draw stage (NPS5_PSM_THREADS=1) the stage records earlier draws meanwhile, so
+// for a Queueable() draw this touches nothing of the renderer but the programs and what any thread
+// may ask (memory maps, pending GPU writes).
 // target_filter: the colour slots this pass of the draw may write; split: receives the slots left
 // for a second pass.
-bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
-              const DrawArgs& args, uint32_t target_filter, uint32_t& split) {
+enum class Prepared : uint8_t { Done, Refused, Encode }; // nothing to draw | Draw() returns false | EncodeDraw
+Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
+                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job) {
 	auto& d       = D();
 	auto& profile = Profile();
 	profile.Begin();
@@ -927,40 +963,40 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	const bool indexed =
 	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
 	if (!indirect && (args.index_count == 0 || args.instance_count == 0)) {
-		return true;
+		return Prepared::Done;
 	}
 	if (!Guard::MaySubmit()) {
-		return true; // the guard stopped the renderer: nothing more is encoded
+		return Prepared::Done; // the guard stopped the renderer: nothing more is encoded
 	}
 	// A garbage count can hang the GPU.
 	if (!indirect && (args.index_count > (1u << 24u) || args.instance_count > (1u << 20u) ||
 	                  uint64_t {args.index_count} * args.instance_count > (uint64_t {1} << 26u))) {
 		Unsupported("draw with an absurd count");
-		d.counters.unsupported++;
-		return true;
+		d.prepared.unsupported++;
+		return Prepared::Done;
 	}
 	if (ConsumeTargetOp(ctx)) {
-		return true;
+		return Prepared::Done;
 	}
 	if (shaders.GetVs().es_regs.data_addr == 0) {
-		d.counters.no_target++;
-		return true;
+		d.prepared.no_target++;
+		return Prepared::Done;
 	}
 	Primitive primitive;
 	if (!GuestPrimitive(ucfg.GetPrimType(), primitive)) {
-		d.counters.unsupported++;
-		return true;
+		d.prepared.unsupported++;
+		return Prepared::Done;
 	}
 	if (indirect && (primitive.fan || primitive.quads || primitive.rects)) {
-		return false; // the caller reads the record on the CPU
+		return Prepared::Refused; // the caller reads the record on the CPU
 	}
 
-	auto& pass = d.pass;
+	auto& pass = job.pass;
 	pass       = PassInfo {};
 	BuildPass(ctx, pass);
 	// Without a target a draw can still write memory from its pixel shader (decided below).
 	if (pass.Empty() && (pass.unsupported != nullptr || !PixelShaderActive(ctx, shaders))) {
-		d.counters.no_target++;
+		d.prepared.no_target++;
 		if (DrawLogTake(d)) {
 			PSM_LOG("draw f%llu no target (%s) prim %u n %u mode %u target mask %x shader mask %x c0 %llx "
 			        "ps %llx z %d zinfo %u stencil %d",
@@ -975,18 +1011,18 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			        static_cast<unsigned>(ctx.GetDepthRenderTarget().z_info.format),
 			        ctx.GetDepthControl().stencil_enable ? 1 : 0);
 		}
-		return true;
+		return Prepared::Done;
 	}
 
 	profile.Mark(Lap::Targets);
 	// Shader stages.
 	const bool ps_active = PixelShaderActive(ctx, shaders);
 	(void)ShaderTakePrepareFailed();
-	auto&      vertex_info   = d.vertex_info;
+	auto&      vertex_info   = job.vertex_info;
 	auto       vertex_params = PrepareProgram(shaders.GetVs(), ctx, ucfg, vertex_info);
 	if (ShaderTakePrepareFailed()) {
-		d.counters.unsupported++;
-		return true;
+		d.prepared.unsupported++;
+		return Prepared::Done;
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
@@ -995,7 +1031,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		// whatever its record holds (host_gpu/renderer/meshIndirect.h AlwaysEmpty).
 		if (indexed && args.index_buffer_size != 0 &&
 		    vertex_info.mesh.InputPrimitiveCount(args.index_buffer_size) == 0) {
-			return true;
+			return Prepared::Done;
 		}
 		// NPS5_PSM_NATIVE_MESH_INDIRECT: 1 converts the record on the GPU, 2 only checks what that
 		// gives (logged; the draw itself takes the CPU path), 3 draws with the record of one or two
@@ -1006,31 +1042,34 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			DrawArgs direct;
 			switch (DelayedMeshDraw(vertex_info.mesh, args, indexed, d.frame, target_filter == ~0u,
 			                        direct)) {
-				case DelayedRecord::Cpu: return false;
-				case DelayedRecord::Nothing: return true;
+				case DelayedRecord::Cpu: return Prepared::Refused;
+				case DelayedRecord::Nothing: return Prepared::Done;
 				case DelayedRecord::Draw:
-					return DrawImpl(ctx, ucfg, shaders, direct, target_filter, split);
+					return DrawImpl(ctx, ucfg, shaders, direct, target_filter, split)
+					           ? Prepared::Done
+					           : Prepared::Refused;
 			}
 		}
 		if (NativeMeshIndirect() != 1 || args.max_count != 1 || args.count_addr != 0) {
 			if (NativeMeshIndirect() == 2 && args.max_count == 1 && FinishMeshStage(vertex_info)) {
 				CheckMeshIndirect(vertex_info.mesh, args, indexed, d.frame);
 			}
-			return false; // the caller reads the records on the CPU
+			return Prepared::Refused; // the caller reads the records on the CPU
 		}
 	}
-	if (mesh && !d.large_meshes.empty()) {
+	if (mesh && d.large_any.load(std::memory_order_acquire)) {
+		const std::lock_guard lock(d.large_mutex);
 		if (const auto it = d.large_meshes.find(vertex_params.hash); it != d.large_meshes.end()) {
 			for (uint32_t i = 0; i < it->second && ShrinkMesh(vertex_info.mesh); i++) {
 			}
 		}
 	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
-		d.counters.unsupported++;
-		return true;
+		d.prepared.unsupported++;
+		return Prepared::Done;
 	}
 	ShaderParams pixel_params;
-	auto&        pixel_info = d.pixel_info;
+	auto&        pixel_info = job.pixel_info;
 	pixel_info              = {};
 	if (ps_active) {
 		std::array<Prospero::ColorComponentMapping, 8> mapping {};
@@ -1051,10 +1090,10 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	profile.Mark(Lap::PreparePs);
 	const Program* pixel = nullptr;
 	if (ps_active) {
-		pixel = GetProgram(pixel_params, pixel_info, d.pixel_prep, push_cursor);
+		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor);
 		if (pixel == nullptr) {
-			d.counters.unsupported++;
-			return true;
+			d.prepared.unsupported++;
+			return Prepared::Done;
 		}
 	}
 	profile.Mark(Lap::ProgramPs);
@@ -1077,8 +1116,8 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		// half of a split draw: its targets were taken away from it.)
 		if (target_filter != ~0u || pixel == nullptr || !WritesMemory(pixel->info) ||
 		    !UseNoTargets(ctx, pass)) {
-			d.counters.no_target++;
-			return true;
+			d.prepared.no_target++;
+			return Prepared::Done;
 		}
 	}
 	if (ps_active && !mesh && !primitive.rects) {
@@ -1086,13 +1125,39 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	} else {
 		vertex_info.param_alias_mask = 0;
 	}
-	const Program* vertex = GetProgram(vertex_params, vertex_info, d.vertex_prep, push_cursor);
+	const Program* vertex = GetProgram(vertex_params, vertex_info, job.vertex_prep, push_cursor);
 	if (vertex == nullptr) {
-		d.counters.unsupported++;
-		return true;
+		d.prepared.unsupported++;
+		return Prepared::Done;
 	}
-
+	job.primitive   = primitive;
+	job.vertex      = vertex;
+	job.pixel       = pixel;
+	job.vertex_hash = vertex_params.hash;
+	job.ps_active   = ps_active;
 	profile.Mark(Lap::ProgramVs);
+	return Prepared::Encode;
+}
+
+// The second half: binds the resources of a prepared draw and records it. `args` are the prepared
+// draw's, ctx and ucfg the registers it was prepared with.
+bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs& args,
+                DrawJob& job) {
+	auto&          d           = D();
+	auto&          profile     = EncodeProfile();
+	auto&          pass        = job.pass;
+	auto&          vertex_info = job.vertex_info;
+	auto&          pixel_info  = job.pixel_info;
+	const auto&    primitive   = job.primitive;
+	const Program* vertex      = job.vertex;
+	const Program* pixel       = job.pixel;
+	const bool     ps_active   = job.ps_active;
+	const bool     mesh        = vertex_info.logical_stage == ShaderType::Mesh;
+	const bool     indirect =
+	    args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect;
+	const bool indexed =
+	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
+	profile.Begin();
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;
@@ -1215,10 +1280,10 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	profile.Mark(Lap::Modules);
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
-	if (!ResolveDrawStage(d.vertex_slot, d.vertex_prep, vertex_info.stage, *vertex_module,
+	if (!ResolveDrawStage(d.vertex_slot, job.vertex_prep, vertex_info.stage, *vertex_module,
 	                      d.counters.stage_reuse) ||
 	    (pixel_module != nullptr &&
-	     !ResolveDrawStage(d.pixel_slot, d.pixel_prep, pixel_info.stage, *pixel_module,
+	     !ResolveDrawStage(d.pixel_slot, job.pixel_prep, pixel_info.stage, *pixel_module,
 	                       d.counters.stage_reuse))) {
 		d.vertex_slot.pass = d.pixel_slot.pass = 0;
 		d.counters.unsupported++;
@@ -1443,17 +1508,19 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;
 			if (mesh && MeshTooLarge(key.vertex_key)) { // drawn in smaller groups from the next one on
-				if (auto& halved = d.large_meshes[vertex_params.hash]; halved < 4) {
+				const std::lock_guard lock(d.large_mutex);
+				if (auto& halved = d.large_meshes[job.vertex_hash]; halved < 4) {
 					halved++;
+					d.large_any.store(true, std::memory_order_release);
 					PSM_LOG("mesh shader %016llx is over Metal's output size: %u primitives a group",
-					        static_cast<unsigned long long>(vertex_params.hash),
+					        static_cast<unsigned long long>(job.vertex_hash),
 					        vertex_info.mesh.primitives_per_group / 2u);
 				}
 			}
 		} else {
 			d.counters.skipped_compiling++;
 		}
-		LogDraw(ctx, ucfg, args, d, ps_active, active, "no pipeline");
+		LogDraw(ctx, ucfg, args, d, job, active, "no pipeline");
 		return true;
 	}
 
@@ -1467,7 +1534,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	bool empty = false;
 	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, empty);
 	if (empty) {
-		LogDraw(ctx, ucfg, args, d, ps_active, active, "empty scissor");
+		LogDraw(ctx, ucfg, args, d, job, active, "empty scissor");
 		return true;
 	}
 	SetDepthState(encoder, es, ctx, active, pass);
@@ -1596,32 +1663,178 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (vertex_bind.reads_images) {
 		Sync::NoteVertexReadsImages();
 	}
-	LogDraw(ctx, ucfg, args, d, ps_active, active, "ok");
+	LogDraw(ctx, ucfg, args, d, job, active, "ok");
 	profile.Mark(Lap::Encode);
 	return true;
 }
 
+bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
+              const DrawArgs& args, uint32_t target_filter, uint32_t& split) {
+	auto& job = D().job;
+	switch (PrepareDraw(ctx, ucfg, shaders, args, target_filter, split, job)) {
+		case Prepared::Done: return true;
+		case Prepared::Refused: return false;
+		case Prepared::Encode: break;
+	}
+	return EncodeDraw(ctx, ucfg, args, job);
+}
+
+// --- the draw stage (psm_stage.h) ----------------------------------------------------------------
+
+struct DrawStage {
+	static constexpr uint32_t Slots = 64;
+
+	const std::unique_ptr<DrawJob[]> jobs {new DrawJob[Slots]};
+	uint64_t                         encode_ns = 0; // the stage's
+	uint64_t                         last_drains = 0, last_drain_ns = 0, last_published = 0, last_parks = 0, last_full = 0;
+	std::array<uint64_t, 32>         fences {}; // drains of queued draws by DrawPacket's kind
+	StageQueue                       queue {Slots, Run, this, "psm draws"}; // last: its thread uses the rest
+
+	static void Run(void* self, uint32_t slot) {
+		auto&      stage = *static_cast<DrawStage*>(self);
+		auto&      job   = stage.jobs[slot];
+		const auto begin = NowNs();
+		@autoreleasepool {
+			(void)EncodeDraw(job.ctx, job.ucfg, job.args, job);
+		}
+		stage.encode_ns += NowNs() - begin;
+	}
+};
+
+DrawStage* Stage() {
+	static auto* stage = EnvBool("NPS5_PSM_THREADS", false) ? new DrawStage : nullptr;
+	return stage;
+}
+
+// This thread runs the command processor's packets (DrawPacket): its draws may be queued.
+thread_local bool t_packets = false;
+
+// Whether a draw is one the stage can record later: nothing but registers and guest memory decides
+// what it is, and preparing it neither waits for the GPU nor records anything.
+bool Queueable(const HW::Context& ctx, const DrawArgs& args) {
+	if ((args.kind != DrawArgs::Kind::Auto && args.kind != DrawArgs::Kind::Indexed) ||
+	    args.gpu_instance_address != 0 || !D().initialized) {
+		return false;
+	}
+	// ConsumeTargetOp: resolves, fast-clear eliminates, depth copies.
+	const auto mode = ctx.GetColorControl().mode;
+	if (mode == 0) {
+		const auto& override = ctx.GetDepthRenderOverride();
+		return !override.force_z_dirty && !override.force_stencil_dirty;
+	}
+	return mode == 1;
+}
+
+bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& ucfg,
+               const HW::Shader& shaders, const DrawArgs& args) {
+	auto&    job   = stage.jobs[stage.queue.Reserve()];
+	uint32_t split = 0;
+	switch (PrepareDraw(ctx, ucfg, shaders, args, ~0u, split, job)) {
+		case Prepared::Done: return true;
+		case Prepared::Refused: return false;
+		case Prepared::Encode: break;
+	}
+	if (split != 0) { // two passes: the second is prepared once the first is recorded
+		DrainDraws();
+		const bool ok   = EncodeDraw(ctx, ucfg, args, job);
+		uint32_t   none = 0;
+		(void)DrawImpl(ctx, ucfg, shaders, args, split, none);
+		return ok;
+	}
+	const auto stores = [](const Program* program) {
+		return program != nullptr && (WritesMemory(program->info) || program->info.info.bda_writes);
+	};
+	// The next draws' resources are read with the CPU: what this one writes must be known by then.
+	const bool writes = stores(job.vertex) || stores(job.pixel);
+	job.args = args;
+	job.ctx  = ctx;
+	job.ucfg = ucfg;
+	stage.queue.Publish();
+	if (writes) {
+		DrainDraws();
+	}
+	return true;
+}
+
 } // namespace
+
+void DrainDraws() noexcept {
+	if (!t_packets) {
+		return;
+	}
+	if (auto* stage = Stage(); stage != nullptr) {
+		stage->queue.Drain();
+	}
+}
+
+void DrawPacket(uint32_t fence) noexcept {
+	t_packets = true;
+	if (fence == DrawPacketKeeps) {
+		return;
+	}
+	if (auto* stage = Stage(); stage != nullptr && stage->queue.Busy()) {
+		stage->fences[fence % stage->fences.size()]++;
+		stage->queue.Drain();
+	}
+}
 
 bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::Shader& shaders,
           const DrawArgs& args) {
 	const auto begin = NowNs();
 	bool       ok    = false;
 	@autoreleasepool {
-		uint32_t split = 0;
-		ok             = DrawImpl(ctx, user_config, shaders, args, ~0u, split);
-		if (split != 0) {
-			uint32_t none = 0;
-			(void)DrawImpl(ctx, user_config, shaders, args, split, none);
+		if (auto* stage = Stage(); stage != nullptr && t_packets && Queueable(ctx, args)) {
+			ok = QueueDraw(*stage, ctx, user_config, shaders, args);
+		} else {
+			DrainDraws();
+			uint32_t split = 0;
+			ok             = DrawImpl(ctx, user_config, shaders, args, ~0u, split);
+			if (split != 0) {
+				uint32_t none = 0;
+				(void)DrawImpl(ctx, user_config, shaders, args, split, none);
+			}
 		}
 	}
-	D().counters.encode_ns += NowNs() - begin;
+	D().prepared.encode_ns += NowNs() - begin;
 	return ok;
 }
 
 DrawCounters TakeDrawCounters() {
+	DrainDraws();
 	auto&      d         = D();
 	auto       out       = d.counters;
+	out.unsupported += d.prepared.unsupported;
+	out.no_target += d.prepared.no_target;
+	out.encode_ns += d.prepared.encode_ns;
+	d.prepared = {};
+	if (auto* stage = Stage(); stage != nullptr) {
+		auto&  q = stage->queue;
+		char   text[512];
+		size_t at = 0;
+		for (size_t i = 0; i < stage->fences.size() && at < sizeof(text); i++) {
+			if (stage->fences[i] != 0) {
+				const int n = std::snprintf(text + at, sizeof(text) - at, " %zu:%llu", i,
+				                            static_cast<unsigned long long>(stage->fences[i]));
+				at += n > 0 ? static_cast<size_t>(n) : 0u;
+				stage->fences[i] = 0;
+			}
+		}
+		text[std::min(at, sizeof(text) - 1)] = '\0';
+		PSM_LOG("threads: draws queued %llu, stage busy %.2f ms, CP preparing %.2f ms, drains %llu waited "
+		        "%.2f ms, ring full %llu, stage slept %llu | drained by packet kind:%s",
+		        static_cast<unsigned long long>(q.published - stage->last_published),
+		        static_cast<double>(stage->encode_ns) / 1e6, static_cast<double>(out.encode_ns) / 1e6,
+		        static_cast<unsigned long long>(q.drains - stage->last_drains),
+		        static_cast<double>(q.drain_ns - stage->last_drain_ns) / 1e6,
+		        static_cast<unsigned long long>(q.full - stage->last_full),
+		        static_cast<unsigned long long>(q.parks - stage->last_parks), text);
+		stage->last_published = q.published;
+		stage->last_drains    = q.drains;
+		stage->last_drain_ns  = q.drain_ns;
+		stage->last_full      = q.full;
+		stage->last_parks     = q.parks;
+		stage->encode_ns      = 0;
+	}
 	Profile().reused += out.stage_reuse;
 	const auto pipelines = GetPipelineCounters();
 	out.pipelines_created   = pipelines.ready - d.pipelines_seen;
@@ -1636,7 +1849,7 @@ void DrawFrameEnd() {
 	auto& d = D();
 	d.frame++;
 	if (d.frame % 300u == 0) {
-		Profile().Report();
+		Profile().Report(EncodeProfile());
 	}
 	if (d.frame % 1800u == 0) {
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
