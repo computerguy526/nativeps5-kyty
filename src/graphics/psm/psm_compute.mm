@@ -6,7 +6,6 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_device.h"
-#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
@@ -492,7 +491,6 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
-	ProfDispatch(program->info.shader_hash, counts);
 }
 
 } // namespace
