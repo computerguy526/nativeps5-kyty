@@ -35,6 +35,7 @@ struct ModuleScan {
 	bool                  has_array_length = false;
 	bool                  exact = false; // NoContraction was there (stripped: the text says so)
 	uint32_t              loops = 0;      // OpLoopMerge count
+	bool                  swaps = false;  // compare-and-swaps: SPIRV-Cross writes a retry loop
 	uint32_t              budget_var = 0; // Private uint: the invocation's loop budget (loops != 0)
 	bool                  array_values = false; // whole arrays are copied: no native C arrays
 	std::string           error;
@@ -63,7 +64,11 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 		uint32_t op = 0, a = 0, b = 0, c = 0;
 	};
 	std::unordered_map<uint32_t, Def>      defs;      // fast_half: the integer instructions
-	std::unordered_map<uint32_t, uint32_t> half_of;   // f16 bits value -> the f32 bits it came from
+	struct Half {
+		uint32_t bits = 0, special = 0; // the f32's bits; the bool that it is an infinity or a NaN
+	};
+	std::unordered_map<uint32_t, Half>     half_of;   // f16 bits value -> where it came from
+	uint32_t half_max = 0, half_min = 0;              // float constants 65504, -65504
 	std::unordered_map<uint32_t, uint32_t> bound_of;  // u32 value -> its largest possible value
 	std::unordered_map<uint32_t, uint32_t> constants; // 32-bit constants
 	std::vector<uint32_t>                  lengths;   // OpArrayLength results
@@ -79,6 +84,10 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	for (size_t i = 5; i < in.size() && (in[i] >> 16u) != 0; i += in[i] >> 16u) {
 		const auto op = static_cast<spv::Op>(in[i] & 0xffffu);
 		if (op == spv::OpFunction) function_loops.push_back(false);
+		if ((op == spv::OpAtomicCompareExchange || op == spv::OpAtomicCompareExchangeWeak) &&
+		    !function_loops.empty()) {
+			function_loops.back() = s.swaps = true;
+		}
 		if (op == spv::OpLoopMerge && !function_loops.empty()) {
 			function_loops.back() = true;
 			s.loops++;
@@ -246,16 +255,25 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 						    def_is(l, spv::OpSelect, sel) && def_is(sel.a, spv::OpUGreaterThanEqual, test) &&
 						    constant(test.b, 0x7f800000u) && def_is(test.a, spv::OpBitwiseAnd, mag) &&
 						    constant(mag.b, 0x7fffffffu) && mag.a == shift.a) {
-							half_of[w[2]] = shift.a;
+							half_of[w[2]] = {shift.a, sel.a};
 							break;
 						}
 						// Two of them: half | (half << 16).
 						if (half_of.contains(l) && def_is(r, spv::OpShiftLeftLogical, shift) &&
 						    constant(shift.b, 16u) && half_of.contains(shift.a) && glsl != 0 &&
 						    float_type != 0 && vec2_type != 0) {
-							const uint32_t x = bound++, y = bound++, v = bound++;
-							emit({head(4, spv::OpBitcast), float_type, x, half_of[l]});
-							emit({head(4, spv::OpBitcast), float_type, y, half_of[shift.a]});
+							// Toward zero never overflows: a finite value past the range is 65504
+							// (nearest would make it an infinity); infinities and NaNs stay.
+							const auto saturated = [&](const Half& h) {
+								const uint32_t f = bound++, c = bound++, r = bound++;
+								emit({head(4, spv::OpBitcast), float_type, f, h.bits});
+								emit({head(8, spv::OpExtInst), float_type, c, glsl, 43u /* FClamp */, f,
+								      half_min, half_max});
+								emit({head(6, spv::OpSelect), float_type, r, h.special, f, c});
+								return r;
+							};
+							const uint32_t x = saturated(half_of[l]);
+							const uint32_t y = saturated(half_of[shift.a]), v = bound++;
 							emit({head(5, spv::OpCompositeConstruct), vec2_type, v, x, y});
 							emit({head(6, spv::OpExtInst), w[1], w[2], glsl, 58u /* PackHalf2x16 */, v});
 							s.halves++;
@@ -392,7 +410,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			case spv::OpFunction:
 				function++;
 				in_entry = true;
-				if ((s.loops != 0 || options.mesh) && s.budget_var == 0) {
+				if ((s.loops != 0 || s.swaps || options.mesh) && s.budget_var == 0) {
 					if (uint_type == 0) {
 						uint_type = bound++;
 						emit({head(4, spv::OpTypeInt), uint_type, 32u, 0u});
@@ -414,6 +432,12 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 					if (true_id == 0 && bool_type != 0 && options.near_unchecked) {
 						true_id = bound++;
 						emit({head(3, spv::OpConstantTrue), bool_type, true_id});
+					}
+					if (float_type != 0 && options.fast_half) {
+						half_max = bound++;
+						half_min = bound++;
+						emit({head(4, spv::OpConstant), float_type, half_max, 0x477fe000u});
+						emit({head(4, spv::OpConstant), float_type, half_min, 0xc77fe000u});
 					}
 					if (vec2_type == 0 && float_type != 0 && options.fast_half) {
 						vec2_type = bound++;

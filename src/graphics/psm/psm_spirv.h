@@ -44,7 +44,8 @@ enum ShaderFlags : uint32_t {
 	// vertex_id v -> guest vertices 3*(v/6) + 0..2, the 4th corner is made from them.
 	ShaderFlagRectList = 1u << 3u,
 	// GPU time (on by default: GetShaderModule adds them, NPS5_PSM_SHADER_OPT=<mask of 1, 2, 4>):
-	// V_CVT_PKRTZ_F16_F32's integer emulation -> the hardware's half conversion (nearest).
+	// V_CVT_PKRTZ_F16_F32's integer emulation -> the hardware's half conversion (to nearest, so up
+	// to 1 ulp off; saturated at 65504 as the guest's).
 	ShaderFlagFastHalf = 1u << 8u,
 	// Reads of a shader that writes no buffer, at a dword index provably below 2^14: no bounds check.
 	ShaderFlagNearUnchecked = 1u << 9u,
@@ -128,7 +129,7 @@ struct ArgWriter {
 };
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
-inline constexpr uint32_t SpirvConverterVersion = 5;
+inline constexpr uint32_t SpirvConverterVersion = 6;
 
 struct MslResult {
 	bool             ok = false;

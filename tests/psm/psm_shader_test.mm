@@ -168,7 +168,39 @@ static void OptTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		[cb commit];
 		[cb waitUntilCompleted];
 		CHECK(cb.error == nil);
+		// The half conversion over the whole range, against the guest's (toward zero).
+		const auto exact = [](uint32_t bits) {
+			const uint32_t a = bits & 0x7fffffffu, sign = (bits >> 16u) & 0x8000u;
+			if (a >= 0x7f800000u) return (((a >> 13u) & 0x7fffu) | (a > 0x7f800000u ? 0x200u : 0u)) | sign;
+			if (a < 0x38800000u) return (((a & 0x7fffffu) | 0x800000u) >> std::min(126u - (a >> 23u), 31u)) | sign;
+			return std::min((a >> 13u) - 114688u, 0x7bffu) | sign;
+		};
 		[t getBytes:results[pass] bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+		const auto first = w[256 + 4];
+		for (const uint32_t bits: {0x00000000u, 0x80000000u, 0x3eaaaaabu, 0x38800000u, 0x387fffffu, 0x33800000u, 0x42f6e979u,
+		                           0x477fe000u, 0x477fefffu, 0x477ff000u, 0x47800000u, 0xc7c35000u, 0x7f7fffffu, 0xff7fffffu,
+		                           0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+			w[256 + 4] = bits;
+			id<MTLCommandBuffer>         c2 = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
+			[e2 setComputePipelineState:pso];
+			[e2 setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+			[e2 useResource:memory usage:MTLResourceUsageRead];
+			[e2 useResource:t usage:MTLResourceUsageWrite];
+			[e2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+			[e2 endEncoding];
+			[c2 commit];
+			[c2 waitUntilCompleted];
+			uint32_t px[4] = {};
+			[t getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+			const uint32_t half = px[0] >> 16u, want = exact(bits), a = bits & 0x7fffffffu;
+			const bool     ok   = a > 0x7f800000u   ? (half & 0x7c00u) == 0x7c00u && (half & 0x3ffu) != 0
+			                      : a >= 0x477fe000u ? half == want
+			                                         : half - want <= 1u; // (nearest is at most 1 above)
+			if (!ok) std::printf("  half of %08x: %04x, exact %04x\n", bits, half, want);
+			CHECK(ok);
+		}
+		w[256 + 4] = first;
 		CHECK(results[pass][0] == 0xc1003c00u); // -2.5, 1.0
 		CHECK(results[pass][1] == 0x3f800000u);
 		CHECK(results[pass][3] == 99);
@@ -312,6 +344,10 @@ static void TextTest() {
 	CHECK(!MslRectList(no_vertex));
 	const uint32_t junk[] = {1, 2, 3};
 	CHECK(!SpirvToMsl(junk, ShaderType::Pixel, 0).ok);
+	// SPIRV-Cross writes a retry loop for a compare-and-swap: it gets the budget too.
+	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, 0);
+	CHECK(swap.ok && swap.msl.find("psm_budget--") != std::string::npos);
+	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
 int main() {
