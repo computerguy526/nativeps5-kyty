@@ -108,8 +108,9 @@ private:
 		uint64_t   tail = 0;
 		const auto work = [&] { return m_head.load(std::memory_order_acquire) != tail; };
 		for (;;) {
-			// About 50 us: the gaps between a frame's draws are shorter.
-			for (uint32_t i = 0; i < 2000u && !work(); i++) {
+			// About 0.1 ms: most gaps between a frame's draws are shorter, and waking it costs the
+			// producer a system call.
+			for (uint32_t i = 0; i < 6000u && !work(); i++) {
 				Relax();
 			}
 			if (!work()) {
