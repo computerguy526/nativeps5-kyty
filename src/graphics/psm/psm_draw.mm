@@ -717,10 +717,11 @@ bool SameResources(const IR::ResourceSnapshot& a, const IR::ResourceSnapshot& b)
 // ResolveStage, unless the stage is bound exactly as by the previous draw of the open pass: the same
 // program and resources in the same tick. Stages that write, or that read images the GPU writes (a
 // target of the open pass may be among them), are always resolved.
-// NPS5_PSM_STAGE_MEMO=0 turns it off.
+// NPS5_PSM_STAGE_MEMO=1 turns it on. Off by default: in the hub it reused 5,046 of about 2 million
+// stages (every draw has data of its own), so it saves nothing there.
 bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runtime,
                       const ShaderModule& module, uint64_t& reused) {
-	static const bool enabled = EnvBool("NPS5_PSM_STAGE_MEMO", true);
+	static const bool enabled = EnvBool("NPS5_PSM_STAGE_MEMO", false);
 	if (enabled && slot.pass != 0 && PassOpen() && PassSerial() == slot.pass &&
 	    slot.bind.module == &module && slot.bind.tick == Sync::CurrentTick() &&
 	    !slot.bind.writes_memory && !slot.bind.unknown_access && !slot.bind.reads_images &&
