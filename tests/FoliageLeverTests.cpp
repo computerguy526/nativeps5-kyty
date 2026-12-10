@@ -16,6 +16,7 @@
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shaderVertexAliases.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -426,6 +427,112 @@ static void TestRestoreFoliageWords() {
   CHECK(ShaderRestoreFoliageWords(r, key) && r.cb_pin_count == 0 && r.wind_ops == 0);
 }
 
+// Wind detail (steps rows, KYTY_WIND_STEPS, Shift+4): the step count goes into the two low bits
+// of the pin's offset word (windSteps.h), so the stock and STILL keys stay as they were.
+static const char *kStepsTable =
+    "still\t*\t00000000000000d1\t-\t196,200\t3f800000\n"
+    "fast\t*\t00000000000000d1\t-\tnostore\n"
+    "steps\t*\t00000000000000d1\t-\t92\n"
+    "steps\t*\t00000000000000d2\t-\t56\n"
+    "steps\tlevel_a\t00000000000000d3\t-\t92\n"
+    "steps\t*\t00000000000000d4\t-\t92,96\n"     // two offsets: bad
+    "steps\t*\t00000000000000d4\t-\t93\n"        // not dword aligned: bad
+    "steps\t*\t00000000000000d4\t-\t92\t00000001\n"; // a value: bad
+
+static void TestSteps() {
+  const auto t = ParseTable(kStepsTable);
+  CHECK(t.rows.size() == 5 && t.bad_lines == 3);
+  CHECK(HasSteps(t) && !HasSteps(ParseTable(kTable)) && HasFast(t));
+  CHECK(t.rows[2].kind == Kind::Steps && t.rows[2].pins.offset[0] == 92);
+  CHECK(SceneStepsRows(t, "level_a") == 3 && SceneStepsRows(t, "level_b") == 2);
+  uint32_t n = 9;
+  CHECK(ParseSteps("0", n) && n == 0 && ParseSteps("3", n) && n == 3);
+  CHECK(!ParseSteps("4", n) && !ParseSteps("", n) && !ParseSteps("1x", n) &&
+        !ParseSteps("-1", n) && n == 3);
+  CHECK(NextSteps(0) == 2 && NextSteps(2) == 1 && NextSteps(1) == 0 &&
+        NextSteps(3) == 2);
+
+  // Off (0): every state selects what the table without steps rows selects.
+  Table plain = t;
+  std::erase_if(plain.rows, [](const Row &r) { return r.kind == Kind::Steps; });
+  for (uint32_t still = 0; still < 2; still++)
+    for (uint32_t fast = 0; fast <= kFastMax; fast++) {
+      const State st{still != 0, fast, 0};
+      const auto a = SelectActive(t, "level_a", st);
+      const auto b = SelectActive(plain, "level_a", st);
+      CHECK(a.size() == b.size());
+      for (const uint64_t vs : {0xd1u, 0xd2u, 0xd3u})
+        CHECK(EffectOf(a, vs, 0, false) == EffectOf(b, vs, 0, false));
+    }
+
+  // On: alone, with the fast row, with STILL (its value stays), at each count.
+  for (uint32_t s = 1; s <= kStepsMax; s++) {
+    auto e = EffectOf(SelectActive(t, "x", State{false, 0, s}), 0xd2, 0, false);
+    CHECK(e.pins.count == 1 && e.pins.offset[0] == (56u | s) && e.ops == 0);
+    e = EffectOf(SelectActive(t, "x", State{false, 1, s}), 0xd1, 0, false);
+    CHECK(e.pins.count == 1 && e.pins.offset[0] == (92u | s) &&
+          e.ops == kOpNoStore && e.pins.value == 0);
+    e = EffectOf(SelectActive(t, "x", State{true, 1, s}), 0xd1, 0, false);
+    CHECK(e.pins.count == 3 && e.pins.offset[0] == (92u | s) &&
+          e.pins.offset[1] == 196 && e.pins.offset[2] == 200 &&
+          e.pins.value == 0x3f800000u && e.ops == kOpNoStore);
+    CHECK(!EffectOf(SelectActive(t, "level_b", State{false, 0, s}), 0xd3, 0,
+                    false)
+               .Any()); // a level_a row
+    // The published set says the same.
+    ActiveSet set;
+    set.Publish(SelectActive(t, "x", State{true, 1, s}));
+    CHECK(set.Lookup(0xd1, 0, false) == e);
+  }
+  // The order of the rows does not matter.
+  Table rev = t;
+  std::reverse(rev.rows.begin(), rev.rows.end());
+  CHECK(EffectOf(SelectActive(rev, "x", State{true, 1, 2}), 0xd1, 0, false) ==
+        EffectOf(SelectActive(t, "x", State{true, 1, 2}), 0xd1, 0, false));
+  // Four still pins leave no room: STILL stays whole.
+  const auto full = ParseTable("still\t*\ta1\t-\t4,8,12,16\nsteps\t*\ta1\t-\t92\n");
+  CHECK(EffectOf(SelectActive(full, "x", State{true, 0, 1}), 0xa1, 0, false)
+            .pins.offset[3] == 16);
+
+  // Static key: one key per count, the stock key when off, restored by a replay.
+  std::set<std::vector<uint32_t>> keys;
+  for (uint32_t s = 0; s <= kStepsMax; s++) {
+    ShaderVertexInputInfo v;
+    if (s != 0) {
+      v.cb_pin_count = 1;
+      v.cb_pin_offsets[0] = static_cast<uint16_t>(92u | s);
+    }
+    std::vector<uint32_t> key, again;
+    BuildStageStaticKey(v, key);
+    CHECK(keys.insert(key).second);
+    ShaderVertexInputInfo r;
+    CHECK(ShaderRestoreFoliageWords(r, key));
+    BuildStageStaticKey(r, again);
+    CHECK(again == key);
+  }
+
+  // Prewarm: without the live key only the start state, so the default builds what it built before.
+  CHECK(PrewarmSteps(t, 0, false) == std::vector<uint32_t>{0});
+  CHECK(PrewarmSteps(t, 1, false) == std::vector<uint32_t>{1});
+  CHECK((PrewarmSteps(t, 0, true) == std::vector<uint32_t>{0, 2, 1}));
+  CHECK((PrewarmSteps(t, 3, true) == std::vector<uint32_t>{3, 0, 2, 1}));
+  CHECK(PrewarmSteps(plain, 2, true) == std::vector<uint32_t>{0});
+  CHECK(PrewarmEffects(t, 0xd1, 0, false) == PrewarmEffects(plain, 0xd1, 0, false));
+  CHECK(PrewarmEffects(t, 0xd2, 0, false).empty());
+  const uint32_t one[] = {1};
+  CHECK(PrewarmEffects(t, 0xd2, 0, false, one).size() == 1);
+  const uint32_t live[] = {0, 2, 1};
+  CHECK(PrewarmEffects(t, 0xd2, 0, false, live).size() == 2);
+  // d1: (STILL off/on) x (store kept / dropped) x 3 counts, less the stock one
+  CHECK(PrewarmEffects(t, 0xd1, 0, false, live).size() == 11);
+
+  CHECK(StepsHeadline(State{false, 0, 0}) == "Wind detail: the game's");
+  CHECK(StepsHeadline(State{false, 0, 1}) == "Wind detail: 1 step");
+  CHECK(StepsPanelLine(State{false, 0, 2}, 7) ==
+        "S+4 wind detail 2 steps (7 programs)");
+  CHECK(!StepsEnabled()); // KYTY_FOLIAGE_FILE unset in the test
+}
+
 static const char *kPrewarmTable =
     "still\t*\t00000000000000c1\t-\t196,200\n"
     "fast\t*\t00000000000000c1\t-\tnostore,1w=0x\n"
@@ -606,6 +713,7 @@ int main() {
   TestFastText();
   TestRestoreFoliageWords();
   TestPrewarmEffects();
+  TestSteps();
   TestListExpand();
   std::printf("foliage_lever_tests: %d checks, %d failed\n", g_checks,
               g_failed);

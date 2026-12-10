@@ -796,6 +796,19 @@ add_executable(foliage_lever_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FoliageLe
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderStaticKey.cpp")
 target_include_directories(foliage_lever_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 wind detail (renderer/windSteps.h: the step-count load of a synthetic program), decoder only, no GPU.
+add_executable(wind_steps_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/WindStepsTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+)
+target_link_libraries(wind_steps_tests common fmt::fmt)
+target_include_directories(wind_steps_tests PRIVATE ${inc_headers})
+
 # Cheat keys (opt-in) (renderer/cheatKeys.h, header only core), no GPU.
 add_executable(cheat_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CheatKeysTests.cpp")
 target_include_directories(cheat_keys_tests PRIVATE "${KYTY_SOURCE_DIR}")

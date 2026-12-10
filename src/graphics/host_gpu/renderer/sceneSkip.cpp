@@ -235,10 +235,15 @@ bool HandleKey(Key key, bool shift, bool pressed) {
 	// Without fast rows Shift+7 stays grass as before.
 	const bool still_key = shift && key == Key::Moss && FoliageLever::Enabled();
 	const bool fast_key  = shift && key == Key::Grass && FoliageLever::FastEnabled();
-	if (still_key || fast_key) {
+	// nps5 wind detail (KYTY_WIND_STEPS_KEY=1 and steps rows in KYTY_FOLIAGE_FILE): Shift+4 cycles
+	// it. Otherwise Shift+4 stays the panel as before.
+	const bool steps_key = shift && key == Key::Help && FoliageLever::StepsEnabled();
+	if (still_key || fast_key || steps_key) {
 		if (!pressed) return true;
 		std::string h, l2;
-		if (fast_key)
+		if (steps_key)
+			FoliageLever::OnStepsKey(h, l2);
+		else if (fast_key)
 			FoliageLever::OnFastKey(h, l2);
 		else
 			FoliageLever::OnKey(h, l2);

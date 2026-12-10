@@ -79,6 +79,7 @@
 #include "graphics/host_gpu/renderer/pipeline/upgradeCompletion.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/windSteps.h"
 #include "graphics/host_gpu/watchRange.h"
 #include "graphics/shader/recompiler/CallSplitPlan.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
@@ -182,6 +183,16 @@ void ApplyFoliageEffect(ShaderVertexInputInfo& info, const FoliageLever::Effect&
 void ApplyFoliagePins(ShaderVertexInputInfo& info, uint64_t vs_hash, uint64_t ps_hash,
                       bool ps_known) {
 	ApplyFoliageEffect(info, FoliageLever::ForDraw(vs_hash, ps_hash, ps_known));
+}
+
+// ShaderRecompiler::TranslateProgram, with the guest words of a wind detail variant (windSteps.h: a
+// vertex program whose input info has such a pin) patched first. Any other program: as it is.
+ShaderRecompiler::TranslateResult TranslateStage(std::span<const uint32_t>               code,
+                                                 const ShaderRecompiler::CompileOptions& options) {
+	std::vector<uint32_t> patched;
+	if (options.stage == ShaderType::Vertex)
+		code = WindSteps::CodeFor(code, options.input_info.vertex, patched);
+	return ShaderRecompiler::TranslateProgram(code, options);
 }
 
 Live::Switch g_pipeline_prefetch("KYTY_PIPELINE_PREFETCH", Live::ParseDefaultOff);
@@ -2367,7 +2378,7 @@ private:
 					m_jobs.pop_front();
 				}
 			}
-			auto             result = ShaderRecompiler::TranslateProgram(job->code, job->options);
+			auto             result = TranslateStage(job->code, job->options);
 			std::scoped_lock lock(m_mutex);
 			if (const auto entry = m_entries.find(job->id); entry != m_entries.end()) {
 				if (entry->second.discard) {
@@ -4712,7 +4723,7 @@ struct PipelineCache::ProgramCache {
 		} else {
 			options.input_info.compute = job.compute.get();
 		}
-		auto translated = ShaderRecompiler::TranslateProgram(job.code, options);
+		auto translated = TranslateStage(job.code, options);
 		if (job.source_record != UINT32_MAX) {
 			bool same = !translated.skip_dispatch;
 			if (same) {
@@ -4836,7 +4847,7 @@ struct PipelineCache::ProgramCache {
 		if (!CopyTranslation(kept.translated, copy)) return false;
 		auto reused = ShaderRecompiler::CompileProgram(std::move(copy), options, specialization,
 		                                               push_data_cursor);
-		auto fresh_translation = ShaderRecompiler::TranslateProgram(params.code, options);
+		auto fresh_translation = TranslateStage(params.code, options);
 		auto fresh = ShaderRecompiler::CompileProgram(std::move(fresh_translation), options,
 		                                              specialization, push_data_cursor);
 		const auto a    = std::move(reused.program).TakeCompiledInfo();
@@ -5110,7 +5121,7 @@ struct PipelineCache::ProgramCache {
 				                 : std::move(async_ready);
 				async_ready.reset();
 				translated = ready ? std::move(*ready)
-				                   : ShaderRecompiler::TranslateProgram(translation_code, options);
+				                   : TranslateStage(translation_code, options);
 			}
 			times.translate_ns += CompileClockNs() - translate_begin;
 			translated_now = true;
