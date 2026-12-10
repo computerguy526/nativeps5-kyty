@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
+#include "graphics/shader/shaderBindings.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
@@ -83,6 +84,74 @@ const Pipeline* GetPipeline(const Program& program) {
 	}
 	const auto& stored = pipelines.emplace(&program, pipeline).first->second;
 	return stored.state != nil ? &stored : nullptr;
+}
+
+// A dispatch the recompiler proved to be a plain fill of a whole buffer with one dword
+// (RenderExecutor's ResolveComputeBufferFill).
+bool ResolveBufferFill(const ShaderComputeInputInfo& input, const uint32_t groups[3], uint32_t mode,
+                       bool thread_dimensions, uint64_t& address, uint64_t& size, uint32_t& word) {
+	const auto& resources = *input.stage.resources;
+	const auto& fill      = resources.uniform_fill;
+	if (fill.kind != ShaderRecompiler::IR::UniformFillKind::Buffer || fill.words == 0 ||
+	    fill.words > 4 || fill.resource >= resources.buffers.size()) {
+		return false;
+	}
+	ShaderBufferResource descriptor;
+	std::copy_n(resources.buffers[fill.resource].dwords.begin(), 4, descriptor.fields);
+	constexpr Prospero::BufferFormat formats[] {
+	    Prospero::BufferFormat::k32UInt, Prospero::BufferFormat::k32_32UInt,
+	    Prospero::BufferFormat::k32_32_32UInt, Prospero::BufferFormat::k32_32_32_32UInt};
+	if (descriptor.Stride() != fill.words * 4u || descriptor.Format() != formats[fill.words - 1] ||
+	    descriptor.SwizzleEnabled() || descriptor.IndexStride() != 0 || descriptor.AddTid() ||
+	    descriptor.Base48() == 0) {
+		return false;
+	}
+	if (input.threads_num[0] == 0 || input.threads_num[0] != fill.group_stride[0] ||
+	    input.threads_num[1] != 1 || input.threads_num[2] != 1 || groups[0] == 0 ||
+	    groups[1] != 1 || groups[2] != 1 || mode != (thread_dimensions ? 0x61u : 0x41u)) {
+		return false;
+	}
+	const uint64_t invocations = thread_dimensions ? input.dispatch_threads_num[0]
+	                                               : uint64_t {groups[0]} * input.threads_num[0];
+	size = descriptor.GetSize();
+	if (invocations != descriptor.NumRecords() || size == 0 || size > UINT32_MAX) {
+		return false;
+	}
+	address = descriptor.Base48();
+	word    = fill.value;
+	return true;
+}
+
+// The first large dispatches and fills, for the log.
+void LogLarge(const Program& program, const ShaderComputeInputInfo& input, const uint32_t groups[3],
+              bool fill, uint64_t address, uint64_t size, uint32_t word) {
+	static uint32_t                     logged = 0;
+	static std::unordered_set<uint64_t> seen;
+	if (logged >= 24 || (!fill && groups[0] <= 65535u)) {
+		return;
+	}
+	if (!seen.insert(program.info.shader_hash ^ (address * 31u)).second) {
+		return;
+	}
+	logged++;
+	char  text[512];
+	int   at = std::snprintf(text, sizeof(text), "cs %016" PRIx64 " groups %ux%ux%u of %ux%ux%u",
+                          program.info.shader_hash, groups[0], groups[1], groups[2],
+                          input.threads_num[0], input.threads_num[1], input.threads_num[2]);
+	if (fill) {
+		at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at),
+		                    " FILL 0x%" PRIx64 "+0x%" PRIx64 " with %08x", address, size, word);
+	}
+	const auto& resources = *input.stage.resources;
+	for (size_t i = 0; i < resources.buffers.size() && i < 4 && at < 440; i++) {
+		ShaderBufferResource v;
+		std::copy_n(resources.buffers[i].dwords.begin(), 4, v.fields);
+		at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at),
+		                    " b%zu%s=0x%" PRIx64 "+0x%" PRIx64, i,
+		                    program.info.info.buffers[i].written ? "w" : "", v.Base48(),
+		                    v.GetSize());
+	}
+	PSM_LOG("%s", text);
 }
 
 NSString* const g_guard_source =
@@ -216,6 +285,12 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		LogRefused(program->info.shader_hash, counts, indirect ? "indirect" : "direct");
 		return;
 	}
+
+	uint64_t   fill_address = 0, fill_size = 0;
+	uint32_t   fill_word = 0;
+	const bool fill      = !indirect && ResolveBufferFill(input, counts, args.mode, thread_dimensions,
+	                                                      fill_address, fill_size, fill_word);
+	LogLarge(*program, input, counts, fill, fill_address, fill_size, fill_word);
 
 	// Resources first (they may end a render pass), the compute encoder after them.
 	static StageBindings bindings;
