@@ -9006,10 +9006,13 @@ struct PipelineCache::JournalReplay {
 		const auto hashes = GraphicsPipelineSnapshot::SerializedModules(snapshot_words);
 		for (size_t i = 0; i < hashes.size(); i++) {
 			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
-			// A generated stage (generatedStage.h) is made from the recipe its identity names.
+			// A generated stage (generatedStage.h) is made from the recipe its identity names; a
+			// journal record names it by content hash too (found again under KYTY_PIPELINE_JOURNAL_RETARGET=0).
 			if (module == nullptr && i < payload.identities.size() &&
-			    GeneratedStage::IsIdentity(payload.identities[i].first, payload.identities[i].second)) {
-				(void)AcquireGeneratedStage(device, payload.identities[i].first, payload.identities[i].second);
+			    GeneratedStage::IsIdentity(payload.identities[i].first, payload.identities[i].second) &&
+			    AcquireGeneratedStage(device, payload.identities[i].first, payload.identities[i].second) != nullptr &&
+			    hashes[i] != 0) {
+				module = g_shader_modules.Pin(hashes[i]);
 			}
 			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
 			    payload.identities[i].first != 0) {
