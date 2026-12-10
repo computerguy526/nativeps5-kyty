@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw_util.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -925,6 +926,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (!indirect && (args.index_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
+	if (!Guard::MaySubmit()) {
+		return true; // the guard stopped the renderer: nothing more is encoded
+	}
 	// A garbage count can hang the GPU.
 	if (!indirect && (args.index_count > (1u << 24u) || args.instance_count > (1u << 20u) ||
 	                  uint64_t {args.index_count} * args.instance_count > (uint64_t {1} << 26u))) {
@@ -1477,6 +1481,10 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 
 	// The draw.
+	Guard::NoteShader(vertex->info.shader_hash);
+	if (pixel != nullptr && pixel_module != nullptr) {
+		Guard::NoteShader(pixel->info.shader_hash);
+	}
 	if (mesh) {
 		if (mesh_args.buffer != nil) {
 			const auto* threads = vertex_module->refl.workgroup;

@@ -55,7 +55,7 @@ struct State {
 	uint64_t                   mem_limit = 0;
 	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms;
 	uint64_t work_limit = 4000000000ull;
-	bool     enabled = true, exiting = false;
+	bool     enabled = false, exiting = false; // inert until Init()/ResetForTest()
 	Stats    stats;
 };
 State& S() {

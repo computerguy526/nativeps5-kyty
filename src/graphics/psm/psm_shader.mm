@@ -2,6 +2,7 @@
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
+#include "graphics/psm/psm_guard.h"
 
 #import <Foundation/Foundation.h>
 
@@ -556,7 +557,9 @@ bool ShaderDenied(uint64_t guest_hash) {
 		}
 		return hashes;
 	}();
-	return guest_hash != 0 && std::ranges::find(list, guest_hash) != list.end();
+	// Guard::Denied: the shaders that were in flight at a GPU stall or error of an earlier run.
+	return guest_hash != 0 &&
+	       (std::ranges::find(list, guest_hash) != list.end() || Guard::Denied(guest_hash));
 }
 
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms) {

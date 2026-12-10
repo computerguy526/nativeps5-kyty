@@ -3,6 +3,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_detile.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
@@ -571,6 +572,7 @@ void FlushPending(bool signal) {
 		}
 		in_flight->fetch_sub(1, std::memory_order_release);
 	}];
+	(void)Guard::Watch(cb); // watched; committed even when stopped (its handler releases waiters)
 	[cb commit];
 	while (!g.sent.empty() && !g.sent.front().busy->load(std::memory_order_acquire)) {
 		g.sent.pop_front();
@@ -1263,6 +1265,7 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 		}
 		id<MTLCommandBuffer> cb = [g.queue commandBuffer];
 		[[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+		(void)Guard::Watch(cb);
 		[cb commit];
 	}
 	Memory::AddResident(texture);

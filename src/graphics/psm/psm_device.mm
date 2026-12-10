@@ -84,7 +84,8 @@ std::unordered_map<const char*, uint64_t> g_unsupported;
 std::atomic<uint64_t>                     g_unsupported_total {0};
 
 void StartWatchdog() {
-	const int64_t limit_ms = EnvInt("NPS5_PSM_WATCHDOG_MS", 15000);
+	// A backstop behind the guard (psm_guard.h: stop 1.5 s, exit 3 s).
+	const int64_t limit_ms = EnvInt("NPS5_PSM_WATCHDOG_MS", GuardOn() ? 4000 : 15000);
 	if (limit_ms <= 0) {
 		return;
 	}
@@ -296,6 +297,7 @@ void DumpFrame(id<MTLTexture> source) {
 		             static_cast<unsigned long long>(present), w, h,
 		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 	}];
+	(void)Guard::Watch(cb);
 	[cb commit];
 }
 
@@ -384,6 +386,7 @@ void SplitCommandBuffer(std::string label) {
 		        alone * 1e3, label.c_str());
 	}];
 	AttachCompletion(g.cb);
+	(void)Guard::Watch(g.cb);
 	[g.cb commit];
 	g.cb = nil;
 	(void)CommandBuffer(); // the tick is still open: waits look for an open command buffer

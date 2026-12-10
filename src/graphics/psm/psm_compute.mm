@@ -7,6 +7,7 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_shader.h"
@@ -375,7 +376,7 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
 	const auto& cs = shaders.GetCs();
-	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost()) {
+	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() || !Guard::MaySubmit()) {
 		return;
 	}
 	const bool indirect = args.indirect != 0;
@@ -501,6 +502,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		              gpu_counts ? "gpu-indirect " : "", counts[0], counts[1], counts[2]);
 		NoteDispatch(what);
 	}
+	Guard::NoteShader(program->info.shader_hash);
 	auto              encoder = ComputeEncoder();
 	Memory::UploadRef guarded;
 	if (gpu_counts) {
