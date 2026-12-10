@@ -461,3 +461,36 @@ void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size)
 } // namespace Sync
 
 } // namespace Libs::Graphics
+
+// ---- functions of left-out features the front end calls for every packet, read or flip -------------------
+// "off" (0), without the generated stubs' accounting (a lock and a hash lookup per call): by their
+// link names, so that their headers are not needed.
+#define PSM_OFF(id, name)                                                                          \
+	extern "C" uint64_t psm_off_##id() __asm__(name);                                             \
+	extern "C" uint64_t psm_off_##id() { return 0; }
+PSM_OFF(0, "__ZN4Libs8Graphics11RepeatTrace7EnabledEv")
+PSM_OFF(1, "__ZN4Libs8Graphics8DrawPrep16PacketHookActiveEv")
+PSM_OFF(2, "__ZN4Libs8Graphics10LowLatency14AfterDcbSubmitEv")
+PSM_OFF(3, "__ZN4Libs8Graphics14RenderExecutor17SyncBindlessHeapsEv")
+PSM_OFF(4, "__ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv")
+PSM_OFF(5, "__ZN4Libs8Graphics13NoteCubeFrameEv")
+PSM_OFF(6, "__ZN4Libs8Graphics9MovieLean6ActiveEv")
+PSM_OFF(7, "__ZN4Libs8Graphics8DrawPrep13UntouchedModeEv")
+PSM_OFF(8, "__ZN4Libs8Graphics13EopTimestamps7GetModeEv")
+PSM_OFF(9, "__ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy")
+PSM_OFF(10, "__ZN4Libs8Graphics9MovieLean10NoteShaderEyy")
+PSM_OFF(11, "__ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb")
+PSM_OFF(12, "__ZN4Libs8Graphics8DrawPrep7GetModeEv")
+PSM_OFF(13, "__ZN4Libs8Graphics9MovieLean11OnFrontFlipEv")
+PSM_OFF(14, "__ZN4Libs8Graphics9MovieLean10ConfiguredEv")
+PSM_OFF(15, "__ZN4Libs8Graphics10LowLatency17OnGpuFlipReservedEv")
+PSM_OFF(16, "__ZN4Libs8Graphics13PipelineCache19WaitRtKernelsAtFlipEv")
+PSM_OFF(17, "__ZN4Libs8Graphics28PerformanceOverlayRecordFlipEjj")
+PSM_OFF(18, "__ZN4Libs8Graphics10LowLatency19SetNextPresentFrameEy")
+PSM_OFF(19, "__ZN4Libs8Graphics20RenderDocOnGuestFlipERNS0_13RenderContextE")
+PSM_OFF(20, "__ZN4Libs8Graphics13GpuOpProfiler11OnGuestFlipEv")
+PSM_OFF(21, "__ZN4Libs8Graphics9GpuTiming11OnGuestFlipEv")
+PSM_OFF(22, "__ZN4Libs8Graphics13EopTimestamps11OnGuestFlipEv")
+PSM_OFF(23, "__ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv")
+PSM_OFF(24, "__ZN4Libs8Graphics8ImageOps8ValidateERKNS0_9ImageInfoE")
+#undef PSM_OFF
