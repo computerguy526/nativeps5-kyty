@@ -744,7 +744,7 @@ void EnsureCurrent(Surface& s) {
 	const auto tick = Sync::CurrentTick();
 	// The check reads a counter per 16 KiB page: big textures once a frame, others once a tick.
 	if (s.has_content && !g.strict &&
-	    (s.check_tick == tick || (s.check_frame == g.frame && s.live > 512u * 1024u))) {
+	    (s.check_tick == tick || (s.check_frame == g.frame && s.size > 512u * 1024u))) {
 		return;
 	}
 	s.epoch       = epoch;
