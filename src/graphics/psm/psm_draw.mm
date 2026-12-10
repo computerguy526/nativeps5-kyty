@@ -23,6 +23,7 @@
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_upscale.h"
 #include "graphics/psm/psm_vbuf.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -1245,6 +1246,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 
 	profile.Mark(Lap::Modules);
+	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
+		Upscale::BeforeDraw(pixel->info, d.pixel_prep.resources, pass); // ends the open pass
+	}
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
 	if (!ResolveDrawStage(d.vertex_slot, d.vertex_prep, vertex_info.stage, *vertex_module,
 	                      d.counters.stage_reuse) ||

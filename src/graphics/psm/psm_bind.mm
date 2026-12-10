@@ -32,6 +32,7 @@ namespace IR = ShaderRecompiler::IR;
 using Kind   = IR::DescriptorBindingKind;
 
 BindStats g_stats; // recording thread
+ImageHook g_image_hook = nullptr;
 
 // A read through an unbounded V# (NUM_RECORDS = ~0) binds at most this much.
 constexpr uint64_t UnboundedLimit = uint64_t {256} << 20u;
@@ -251,7 +252,9 @@ struct Resolver {
 				use.mip_dynamic  = false;
 			}
 			TextureRef ref;
-			if (dispatch != nullptr || !Fills::StandInActive() ||
+			if (g_image_hook != nullptr && dispatch == nullptr && g_image_hook(info, index, ref)) [[unlikely]] {
+				// (the hook's texture)
+			} else if (dispatch != nullptr || !Fills::StandInActive() ||
 			    !Fills::StandIn(info, index, words.data(), use, ref)) {
 				ref = GetTexture(words.data(), use);
 			}
@@ -582,6 +585,10 @@ void PackPush(const StageBindings& bindings, uint32_t push[32]) {
 	const auto count = std::min<size_t>(bindings.shader_data.size(),
 	                                    IR::PushData::DwordCount - bindings.push_start);
 	std::copy_n(bindings.shader_data.begin(), count, push + bindings.push_start);
+}
+
+void SetImageHook(ImageHook hook) {
+	g_image_hook = hook;
 }
 
 BindStats GetBindStats() noexcept {

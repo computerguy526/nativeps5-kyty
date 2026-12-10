@@ -1,0 +1,263 @@
+#ifndef KYTY_GRAPHICS_PSM_UPSCALE_LOGIC_H_
+#define KYTY_GRAPHICS_PSM_UPSCALE_LOGIC_H_
+
+// psm: what a title's own FSR3 passes say about a frame, and when MetalFX takes its place: the rules
+// of host_gpu/renderer/metalfx.cpp UeDispatch (KYTY_METALFX_UE=fsr3|fsr30) without a GPU, so that
+// tests/psm/psm_upscale_test.mm can run them. The words' syntax is in metalfx.h / metalfxUe.h.
+
+#include "graphics/host_gpu/renderer/metalfxLogic.h"
+#include "graphics/host_gpu/renderer/metalfxUe.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <span>
+#include <unordered_set>
+
+namespace Libs::Graphics::Psm::Upscale {
+
+struct UeSettings {
+	bool              log = false, adapter = false, fsr30 = false, skip = true;
+	MetalFx::UeRoles  roles;
+	MetalFx::Mode     mode     = MetalFx::Mode::Off;
+	uint32_t          max_in_w = 1920;
+	float             mv_sign = 1.0f, jitter_sign = 1.0f, jitter_sign_y = 1.0f;
+	bool              depth_reversed = false, depth_reversed_set = false;
+	bool              auto_exposure = false;
+};
+
+// From the KYTY_METALFX* words; `get` = std::getenv. (Defaults as metalfx.cpp.)
+template <typename Get>
+[[nodiscard]] inline UeSettings ParseUeSettings(Get&& get) {
+	UeSettings s;
+	const auto sign = [&](const char* name) {
+		const char* v = get(name);
+		return v != nullptr && std::strtof(v, nullptr) < 0 ? -1.0f : 1.0f;
+	};
+	s.mode          = MetalFx::ParseUpscaleMode(get("KYTY_METALFX"));
+	s.mv_sign       = sign("KYTY_METALFX_MV_SIGN");
+	s.jitter_sign   = sign("KYTY_METALFX_JITTER_SIGN");
+	s.jitter_sign_y = sign("KYTY_METALFX_JITTER_SIGN_Y");
+	if (const char* v = get("KYTY_METALFX_MAX_IN_W"); v != nullptr) {
+		s.max_in_w = static_cast<uint32_t>(std::atoi(v));
+	}
+	if (const char* v = get("KYTY_METALFX_DEPTH_REVERSED"); v != nullptr) {
+		s.depth_reversed     = std::strcmp(v, "0") != 0;
+		s.depth_reversed_set = true;
+	}
+	if (const char* v = get("KYTY_METALFX_AUTO_EXPOSURE"); v != nullptr) {
+		s.auto_exposure = std::strcmp(v, "0") != 0;
+	}
+	if (const char* v = get("KYTY_METALFX_UE"); v != nullptr) {
+		s.adapter = std::strcmp(v, "fsr3") == 0;
+		s.log     = s.adapter || std::strcmp(v, "log") == 0;
+		if (std::strcmp(v, "log30") == 0 || std::strcmp(v, "fsr30") == 0) {
+			s.log = s.fsr30 = true;
+		}
+		if (std::strcmp(v, "fsr30") == 0) {
+			s.adapter = MetalFx::ParseUeRoles(get("KYTY_METALFX_UE_ROLES"), s.roles);
+		}
+	}
+	if (const char* v = get("KYTY_METALFX_UE_SKIP"); v != nullptr) {
+		s.skip = std::strcmp(v, "0") != 0;
+	}
+	return s;
+}
+
+// What a dispatch's image is, as far as the adapter asks.
+enum class ImageClass : uint8_t { Other, HdrColor, Color, Depth, R32F, RG16F };
+struct UeImage {
+	uint64_t   id = 0; // any name the caller gives it; 0: not bound
+	uint32_t   w = 0, h = 0;
+	ImageClass cls = ImageClass::Other;
+};
+
+// What the caller does with the dispatch.
+enum class UeAction : uint8_t { Run, Skip, Scale };
+
+struct UeJob {
+	uint64_t           color = 0, depth = 0, motion = 0, output = 0; // UeImage ids
+	MetalFx::Fsr3Frame frame;
+	bool               content        = false; // the inputs may be larger than the content
+	bool               reset          = false;
+	bool               depth_reversed = false;
+	float              jitter[2] {}, mv_scale[2] {}; // for the scaler
+};
+
+class UeAdapter {
+public:
+	explicit UeAdapter(const UeSettings& settings): m(settings) {}
+
+	[[nodiscard]] const UeSettings& Settings() const { return m; }
+
+	// fsr30: whether a dispatch of this program may belong to the upscaler without a block of its
+	// own (the passes share one block a frame).
+	[[nodiscard]] bool Shares(uint64_t hash, uint64_t flip) const {
+		return m.fsr30 && m_block_flip == flip &&
+		       (hash == m.roles.output.hash || hash == m.roles.color.hash ||
+		        hash == m.roles.depth.hash || hash == m.roles.motion.hash || m.roles.Keeps(hash) ||
+		        m_seen.count(hash) != 0);
+	}
+
+	// A dispatch with an FSR block (`block`; null: Shares()). `images`: its image bindings in order.
+	// Scale: encode `job`, then call Done(); when that failed, record the dispatch after all.
+	UeAction OnDispatch(uint64_t hash, uint64_t flip, const MetalFx::Fsr3Frame* block,
+	                    std::span<const UeImage> images, UeJob& job) {
+		if (m.fsr30) {
+			if (block != nullptr) {
+				m_block      = *block;
+				m_block_flip = flip;
+				m_seen.insert(hash);
+			} else if (!Shares(hash, flip)) {
+				return UeAction::Run;
+			}
+		} else if (block == nullptr) {
+			return UeAction::Run;
+		}
+		const MetalFx::Fsr3Frame f = block != nullptr ? *block : m_block;
+		if (m_flip != flip) {
+			m_flip  = flip;
+			m_index = 0;
+			m_depth = m_depth_r32 = m_motion = m_color = 0;
+		}
+		const uint32_t index  = m_index++;
+		uint64_t       color = 0, output = 0;
+		bool           last = false;
+		if (m.fsr30) {
+			const auto pick = [&](const MetalFx::UeRole& role, uint64_t& to) {
+				if (role.Set() && role.hash == hash && static_cast<size_t>(role.binding) < images.size() &&
+				    images[static_cast<size_t>(role.binding)].id != 0) {
+					to = images[static_cast<size_t>(role.binding)].id;
+					if (&to == &m_color) {
+						m_color_class = images[static_cast<size_t>(role.binding)].cls;
+					}
+				}
+			};
+			pick(m.roles.color, m_color);
+			pick(m.roles.depth, m_depth);
+			pick(m.roles.motion, m_motion);
+			if (m.roles.output.Set() && m.roles.output.hash == hash) {
+				pick(m.roles.output, output);
+				last = true;
+			}
+			color = m_color;
+		} else {
+			uint32_t out_colors = 0;
+			for (const auto& image: images) {
+				if (image.id == 0) {
+					continue;
+				}
+				const bool render   = image.w == f.in_w && image.h == f.in_h;
+				const bool upscaled = image.w == f.out_w && image.h == f.out_h;
+				if (render && image.cls == ImageClass::Depth && m_depth == 0) {
+					m_depth = image.id;
+				} else if (render && image.cls == ImageClass::R32F && m_depth_r32 == 0) {
+					m_depth_r32 = image.id;
+				} else if (render && image.cls == ImageClass::RG16F) {
+					m_motion = image.id;
+				} else if (render && image.cls == ImageClass::HdrColor && !upscaled) {
+					color = image.id;
+				} else if (upscaled && image.cls == ImageClass::HdrColor) {
+					output = image.id;
+					out_colors++;
+				}
+			}
+			last = color != 0 && out_colors >= 2;
+		}
+		if (!m.adapter || m.mode != MetalFx::Mode::Temporal) {
+			return UeAction::Run;
+		}
+		if (!last) {
+			// fsr3: the first dispatch of a frame writes the motion vectors MetalFX reads.
+			const bool skippable = m.fsr30 ? !m.roles.Keeps(hash) : index != 0;
+			if (skippable && m.skip && m_healthy >= 8 && flip >= m_cool_until) {
+				skipped++;
+				return UeAction::Skip;
+			}
+			kept++;
+			return UeAction::Run;
+		}
+		const bool block_reset = m_tracker.Observe(f, m_last_seen + 1 == flip);
+		m_last_seen            = flip;
+		const auto depth       = m_depth != 0 ? m_depth : m_depth_r32;
+		if (color == 0 || output == 0 || m_motion == 0 || depth == 0 ||
+		    (m.fsr30 && m_color_class != ImageClass::HdrColor && m_color_class != ImageClass::Color)) {
+			return Fail(flip, "an input is missing");
+		}
+		if (f.in_w >= f.out_w || f.in_h >= f.out_h || f.in_w > m.max_in_w || f.out_w > 3 * f.in_w ||
+		    f.out_h > 3 * f.in_h) {
+			return Fail(flip, "no upscale");
+		}
+		const bool uv = m.fsr30 && m.roles.motion.uv;
+		if (m.fsr30 && !uv && (f.mv_cancel[0] != 0.0f || f.mv_cancel[1] != 0.0f)) {
+			return Fail(flip, "the motion vectors need a bias"); // none of the profiles has it
+		}
+		job         = {};
+		job.color   = color;
+		job.depth   = depth;
+		job.motion  = m_motion;
+		job.output  = output;
+		job.frame   = f;
+		job.content = m.fsr30;
+		job.reset   = block_reset || m_last_eval + 1 != flip;
+		job.depth_reversed = m.fsr30 && !m.depth_reversed_set ? f.depth_inverted : m.depth_reversed;
+		// Jitter in input pixels; motion (texture value x the block's scale = UV, current to
+		// previous: previous = uv - mv): MetalFX wants pixels towards the previous position.
+		job.jitter[0]   = m.jitter_sign * f.jitter[0];
+		job.jitter[1]   = m.jitter_sign * m.jitter_sign_y * f.jitter[1];
+		job.mv_scale[0] = -m.mv_sign * static_cast<float>(f.in_w) * (uv ? 1.0f : f.mv_scale[0]);
+		job.mv_scale[1] = -m.mv_sign * static_cast<float>(f.in_h) * (uv ? 1.0f : f.mv_scale[1]);
+		return UeAction::Scale;
+	}
+
+	// The Scale of this flip was encoded (or could not be: the game's own passes run for 300 flips).
+	void Done(uint64_t flip, bool ok) {
+		if (!ok) {
+			(void)Fail(flip, "MetalFX refused");
+			return;
+		}
+		m_healthy++;
+		m_last_eval = flip;
+		skipped++;
+		scaled++;
+	}
+
+	uint64_t    skipped = 0, kept = 0, scaled = 0, failed = 0;
+	const char* last_failure = "";
+
+private:
+	UeAction Fail(uint64_t flip, const char* why) {
+		m_healthy    = 0;
+		m_cool_until = flip + 300;
+		kept++;
+		failed++;
+		last_failure = why;
+		return UeAction::Run;
+	}
+
+	UeSettings                   m;
+	MetalFx::Fsr3Frame           m_block;
+	uint64_t                     m_block_flip = ~0ull, m_flip = ~0ull;
+	uint32_t                     m_index = 0;
+	uint64_t                     m_depth = 0, m_depth_r32 = 0, m_motion = 0, m_color = 0;
+	ImageClass                   m_color_class = ImageClass::Other;
+	std::unordered_set<uint64_t> m_seen;
+	uint32_t                     m_healthy    = 0;
+	uint64_t                     m_cool_until = 0, m_last_eval = ~0ull, m_last_seen = ~0ull;
+	MetalFx::Fsr3ResetTracker    m_tracker;
+};
+
+// KYTY_METALFX_PASS=<hash>:input[:<image>] (metalfx.h): the draw whose scene image is scaled to its
+// target first. False: unset or another form (those are not in this renderer).
+[[nodiscard]] inline bool ParseInputPass(const char* value, uint64_t& hash, int& index) {
+	if (value == nullptr || *value == '\0') {
+		return false;
+	}
+	char* end = nullptr;
+	hash      = std::strtoull(value, &end, 16);
+	return hash != 0 && end != value && MetalFx::ParseInputSuffix(end, index);
+}
+
+} // namespace Libs::Graphics::Psm::Upscale
+
+#endif // KYTY_GRAPHICS_PSM_UPSCALE_LOGIC_H_

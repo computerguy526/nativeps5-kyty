@@ -1,6 +1,10 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
 #include "graphics/psm/psm_device.h"
 
+#include "common/liveSwitch.h"
+#include "graphics/presentation/autoCap.h"
+#include "graphics/presentation/pacer.h"
+#include "graphics/psm/psm_pacing.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_compute.h"
@@ -17,6 +21,7 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+#include "graphics/psm/psm_upscale.h"
 #include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
@@ -121,6 +126,76 @@ void StartWatchdog() {
 			}
 		}
 	}).detach();
+}
+
+// ---- pacing (psm_pacing.h) -------------------------------------------------------------------------
+// The front end's own words (videoOut.cpp has the same switches and throttles the game by them).
+Live::Switch g_limit_milli("KYTY_FPS_LIMIT_MILLI", [](const char* value) -> int64_t {
+	if (value != nullptr && std::strcmp(value, "auto") == 0) {
+		return -1;
+	}
+	const auto v = value != nullptr ? std::strtod(value, nullptr) : 0.0;
+	return v >= 10.0 && v <= 240.0 ? static_cast<int64_t>(v * 1000.0 + 0.5) : 0;
+});
+Live::Switch g_limit("KYTY_FPS_LIMIT", [](const char* value) -> int64_t {
+	const auto v = value != nullptr ? std::strtol(value, nullptr, 10) : 0;
+	return v >= 10 && v <= 240 ? v : 0;
+});
+Live::Switch g_pacer("KYTY_PACER",
+                     [](const char* v) -> int64_t { return ::Pacer::ParseSwitchValue(v); });
+
+// NPS5_PSM_PACING=0: each frame is shown as soon as it is done, whatever the words say.
+bool PacingOn() {
+	static const bool on = EnvBool("NPS5_PSM_PACING", true);
+	return on;
+}
+
+// The interval in force, seconds; 0: none.
+double PaceInterval() {
+	if (!PacingOn()) {
+		return 0.0;
+	}
+	Pacing::Words words;
+	words.limit_milli = g_limit_milli.Get();
+	words.auto_milli =
+	    words.limit_milli < 0 ? AutoCap::State().cap_milli.load(std::memory_order_relaxed) : 0;
+	words.limit = g_limit.Get();
+	words.pacer = g_pacer.Get();
+	return Pacing::IntervalOf(words);
+}
+
+std::mutex         g_shown_mutex;
+Pacing::ShownStats g_shown;
+
+void NoteShown(double at, double interval) {
+	char line[160] = "";
+	{
+		std::lock_guard lock(g_shown_mutex);
+		g_shown.Add(at, interval);
+		if (g_shown.Due(600)) {
+			g_shown.Take(line, sizeof(line));
+		}
+	}
+	if (line[0] != 0) {
+		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s\n", interval * 1000.0, line);
+	}
+}
+
+// Presents on the refresh while an interval is in force (as NPS5_PSM_VSYNC says, when it is set).
+void PaceLayer(CAMetalLayer* layer, double interval) {
+	static double previous = -1.0;
+	if (interval == previous) {
+		return;
+	}
+	previous                 = interval;
+	const bool sync          = EnvBool("NPS5_PSM_VSYNC", interval > 0.0);
+	layer.displaySyncEnabled = sync;
+	const CGSize size        = layer.drawableSize;
+	PSM_LOG("pacing: interval %.2f ms%s, vsync %s, %lu drawables of %.0fx%.0f (%.1f MiB)",
+	        interval * 1000.0, interval > 0.0 ? "" : " (none: frames are shown when done)",
+	        sync ? "on" : "off", static_cast<unsigned long>(layer.maximumDrawableCount), size.width,
+	        size.height,
+	        static_cast<double>(layer.maximumDrawableCount) * size.width * size.height * 4.0 / 1048576.0);
 }
 
 void BuildPresentPipeline() {
@@ -228,6 +303,9 @@ void PerfLine() {
 	}
 	if (Memory::FormatWatchStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] watch: %s\n", line);
+	}
+	if (Upscale::FormatStats(line, sizeof(line)) > 0) {
+		std::fprintf(stderr, "[psm] metalfx: %s\n", line);
 	}
 	Cache::NoteSkipped(draw.skipped_compiling, draw.pipeline_wait_ns);
 	Cache::Report();
@@ -473,7 +551,9 @@ void SetLayer(CAMetalLayer* layer) {
 		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
 		layer.framebufferOnly    = YES;
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
-		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", 2) >= 3 ? 3 : 2;
+		// Paced: one on the screen, one waiting for its place, one to draw into.
+		const bool paced = PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0);
+		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", paced ? 3 : 2) >= 3 ? 3 : 2;
 		layer.allowsNextDrawableTimeout = YES;
 	}
 }
@@ -513,6 +593,7 @@ void InitDevice() {
 	Memory::Init(g.device, g.queue);
 	Sync::Initialize();
 	TextureInit(g.device, g.queue);
+	Upscale::Init();
 	std::string cache_dir;
 	if (const char* dir = std::getenv("NPS5_PSM_CACHE_DIR"); dir != nullptr) {
 		cache_dir = dir;
@@ -723,7 +804,17 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderEnd(enc);
 				}
 				[enc endEncoding];
-				[g.cb presentDrawable:drawable];
+				const double interval = PaceInterval();
+				PaceLayer(g.layer, interval);
+				if (interval > 0.0) {
+					[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+						NoteShown(shown.presentedTime, interval);
+					}];
+					[g.cb presentDrawable:drawable
+					    afterMinimumDuration:Pacing::MinimumDuration(interval, AutoCap::Snapshot().refresh_hz)];
+				} else {
+					[g.cb presentDrawable:drawable];
+				}
 			}
 		}
 	}
