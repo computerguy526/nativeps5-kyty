@@ -167,11 +167,14 @@ bool ResolvePatternFill(const Program& program, const ShaderComputeInputInfo& in
 		std::copy_n(resources.buffers[pattern].dwords.begin(), 4, v.fields);
 		return !Sync::GpuWritePending(v.Base48(), 4) && Memory::Read(v.Base48(), &word, 4);
 	}
-	// s[0:3] the V#, s[4:7] the dwords (thread i stores s[4 + (i & 3)]), s8 their number.
-	const auto& user = resources.user_data;
-	if (info.buffers.size() != 1 || user.size() < 9 || user[4] != user[5] || user[4] != user[6] ||
-	    user[4] != user[7] || user[8] == 0 || invocations < user[8] ||
-	    invocations - user[8] >= input.threads_num[0]) {
+	// s[0:3] the V#, s8 the number of dwords. The engine's metadata fill stores s4 (s[5:7] hold
+	// leftovers); the SDK's pattern fill s[4 + (i & 3)].
+	constexpr uint64_t MetadataFill = 0x400fe8bf533bc575u;
+	const auto&        user         = resources.user_data;
+	if (info.buffers.size() != 1 || user.size() < 9 || user[8] == 0 || invocations < user[8] ||
+	    invocations - user[8] >= input.threads_num[0] ||
+	    (program.info.shader_hash != MetadataFill &&
+	     (user[4] != user[5] || user[4] != user[6] || user[4] != user[7]))) {
 		return false;
 	}
 	ShaderBufferResource v;
