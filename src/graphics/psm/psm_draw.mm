@@ -20,6 +20,7 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_vbuf.h"
+#include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -1239,6 +1240,18 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		d.counters.unsupported++;
 		return true;
 	}
+	// The bindless tables of a vertex stage take the argument slots of the last vertex buffers.
+	const bool bindless_vertex = !mesh && vertex_module->refl.uses_bindless;
+	const auto bindless_slot   = [](uint32_t b) {
+		return VertexBufferTop - b <= BindlessBufferIndex + IR::BindlessRuntimeRequests;
+	};
+	for (uint32_t b = 0; bindless_vertex && b < PipelineKey::MaxVertexBuffers; b++) {
+		if (key.buffers[b].used != 0 && bindless_slot(b)) {
+			Unsupported("bindless vertex shader with too many vertex buffers");
+			d.counters.unsupported++;
+			return true;
+		}
+	}
 
 	// Indices.
 	IndexView index;
@@ -1451,6 +1464,11 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, vertex_bind);
 	if (pixel_module != nullptr) {
 		ApplyStage(encoder, EncoderStage::Fragment, pixel_bind);
+	}
+	for (uint32_t b = 0; bindless_vertex && b < PipelineKey::MaxVertexBuffers; b++) {
+		if (bindless_slot(b)) {
+			es.vertex[b] = {}; // the tables are bound there now
+		}
 	}
 	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
 		if (key.buffers[b].used == 0) {
