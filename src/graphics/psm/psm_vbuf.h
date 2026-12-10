@@ -33,8 +33,8 @@ struct VSharp {
 [[nodiscard]] VSharp DecodeVSharp(const uint32_t* words);
 
 // A vertex attribute of a guest format read with `components` (1..4) used ones: MTLVertexFormat
-// (0: Metal has none: read it in the shader), and its size in bytes. `bgra`: 8_8_8_8 UNorm stored
-// blue first. Scaled formats map to the integer twin (*scaled = true: the shader sees integers).
+// (0: Metal has none: read it in the shader), and its size in bytes. Scaled formats map to the
+// integer twin (scaled = true: the shader sees integers).
 struct VertexFormatInfo {
 	uint32_t format = 0; // MTLVertexFormat
 	uint32_t bytes  = 0;
@@ -82,8 +82,9 @@ struct IndexView {
 	uint32_t     count    = 0;
 	uint64_t     address  = 0; // guest, 0 when widened/copied
 };
-// index_type: Prospero::IndexType (0 = 16 bit, 1 = 32 bit, 2 = 8 bit).
-IndexView BindIndexBuffer(uint64_t address, uint32_t count, uint32_t index_type);
+// index_type: Prospero::IndexType (0 = 16 bit, 1 = 32 bit, 2 = 8 bit). restart: primitive restart is
+// on (an 8-bit 0xff becomes Metal's 16-bit 0xffff).
+IndexView BindIndexBuffer(uint64_t address, uint32_t count, uint32_t index_type, bool restart = false);
 // The largest index + 1 in an index buffer (primitive-restart values skipped), for
 // BindVertexBuffer; scans on the CPU: only small draws (count <= 64 Ki), else 0. 0 also while the
 // GPU still writes the indices.
