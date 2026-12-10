@@ -42,6 +42,8 @@ struct ModuleScan {
 	bool                  has_discard = false;
 	bool                  has_array_length = false;
 	bool                  exact = false; // NoContraction was there (stripped: the text says so)
+	bool                  entry_exact = false;    // ... on an operation of the entry point itself
+	bool                  pointer_params = false; // a function takes a pointer to a buffer
 	uint32_t              loops = 0;      // OpLoopMerge count
 	bool                  swaps = false;  // compare-and-swaps: SPIRV-Cross writes a retry loop
 	uint32_t              budget_var = 0; // Private uint: the invocation's loop budget (loops != 0)
@@ -57,6 +59,9 @@ struct ScanOptions {
 	bool fast_half = false, near_unchecked = false, constant_reads = false;
 	uint32_t loop_budget = LoopBudgetGraphics;
 	bool     mesh        = false; // SPIRV-Cross adds loops of its own (the output copies)
+	bool     short_flush = false;
+	// The storage buffers that stay writable while every other one is read as constant (null: off).
+	const std::vector<uint32_t>* device_vars = nullptr;
 };
 
 ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) {
@@ -83,6 +88,11 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	std::vector<uint32_t>                  lengths;   // OpArrayLength results
 	uint32_t float_type = 0, vec2_type = 0, glsl = 0, true_id = 0, bool_type = 0;
 	std::vector<uint32_t>                  bary;        // BaryCoord input variables
+	std::unordered_set<uint32_t>           uncontracted; // results decorated NoContraction
+	std::unordered_map<uint32_t, uint32_t> twin_of; // StorageBuffer pointer type -> its constant twin
+	std::unordered_map<uint32_t, uint32_t> tiny_of; // bool: the f32 with these bits is tiny -> the bits
+	std::unordered_map<uint32_t, uint32_t> flushed; // a flushed f32 (bits or float) -> the bits before
+	uint32_t entry = 0, function_id = 0, tiny = 0;  // tiny: the constant FLT_MIN
 	std::vector<uint32_t>                  array_types, long_types;
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
 	uint32_t                               bound     = in[3];
@@ -209,7 +219,12 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				default: break;
 			}
 		}
-		if (options.fast_half && has_result && has_type && count >= 5 && count <= 6) {
+		if (has_result && has_type && function_id != 0 && function_id == entry &&
+		    uncontracted.contains(w[2])) {
+			s.entry_exact = true;
+		}
+		if ((options.fast_half || options.short_flush) && has_result && has_type && count >= 5 &&
+		    count <= 6) {
 			switch (op) {
 				case spv::OpBitwiseAnd:
 				case spv::OpShiftRightLogical:
@@ -224,6 +239,20 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 		switch (op) {
 			case spv::OpBitcast:
 				if (std::ranges::find(lengths, w[3]) != lengths.end()) lengths.push_back(w[2]);
+				if (const auto f = flushed.find(w[3]); f != flushed.end()) flushed[w[2]] = f->second;
+				break;
+			case spv::OpEntryPoint:
+				if (entry == 0) entry = w[2];
+				break;
+			case spv::OpFunctionParameter: {
+				const auto c = ptr_class.find(w[1]);
+				s.pointer_params |= c != ptr_class.end() && c->second == spv::StorageClassStorageBuffer;
+				break;
+			}
+			case spv::OpSelect:
+				if (const auto t = tiny_of.find(w[3]); t != tiny_of.end() && t->second == w[5]) {
+					flushed[w[2]] = w[5];
+				}
 				break;
 			case spv::OpTypeBool: bool_type = w[1]; break;
 			case spv::OpConstantTrue: true_id = w[2]; break;
@@ -251,6 +280,17 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 						emit({head(4, spv::OpCopyObject), w[1], w[2], true_id});
 						keep = false;
 					}
+				}
+				// (bits & 0x7fffffff) < 0x00800000: the f32 is a denormal or zero.
+				if (Def mag; keep && options.short_flush && tiny != 0 && glsl != 0 &&
+				             constant(w[4], 0x00800000u) && def_is(w[3], spv::OpBitwiseAnd, mag) &&
+				             constant(mag.b, 0x7fffffffu)) {
+					const uint32_t f = bound++, a = bound++;
+					emit({head(4, spv::OpBitcast), float_type, f, mag.a});
+					emit({head(6, spv::OpExtInst), float_type, a, glsl, 4u /* FAbs */, f});
+					emit({head(5, spv::OpFOrdLessThan), w[1], w[2], a, tiny});
+					tiny_of[w[2]] = mag.a;
+					keep          = false;
 				}
 				break;
 			case spv::OpBitwiseOr:
@@ -298,6 +338,11 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				break;
 			case spv::OpTypePointer:
 				ptr_class[w[1]] = w[2];
+				if (options.device_vars != nullptr && w[2] == spv::StorageClassStorageBuffer) {
+					const uint32_t twin = bound++;
+					twin_of[w[1]]       = twin;
+					emit({w[0], twin, spv::StorageClassUniform, w[3]});
+				}
 				if (options.constant_reads && w[2] == spv::StorageClassStorageBuffer) {
 					emit({w[0], w[1], spv::StorageClassUniform, w[3]});
 					keep = false;
@@ -310,6 +355,14 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				    std::ranges::find(bary, w[5]) != bary.end()) {
 					emit({head(4, spv::OpLoad), w[1], w[2], w[5]});
 					keep = false;
+				}
+				if (count == 6 && w[3] == glsl && w[4] == 29u /* Exp2 */) {
+					if (const auto f = flushed.find(w[5]); f != flushed.end()) {
+						const uint32_t x = bound++;
+						emit({head(4, spv::OpBitcast), float_type, x, f->second});
+						emit({w[0], w[1], w[2], w[3], w[4], x});
+						keep = false;
+					}
 				}
 				break;
 			// Metal has no subgroups in vertex functions: each vertex is its own.
@@ -367,12 +420,18 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				if (count == 3 && w[2] == spv::DecorationNoContraction) {
 					keep    = false;
 					s.exact = true;
+					uncontracted.insert(w[1]);
 				}
 				break;
 			case spv::OpVariable:
 				base[w[2]] = w[2];
 				if (w[3] == spv::StorageClassStorageBuffer) {
 					s.storage_vars.push_back(w[2]);
+					if (options.device_vars != nullptr && twin_of.contains(w[1]) &&
+					    std::ranges::find(*options.device_vars, w[2]) == options.device_vars->end()) {
+						emit({w[0], twin_of[w[1]], w[2], spv::StorageClassUniform});
+						keep = false;
+					}
 					if (options.constant_reads) {
 						emit({w[0], w[1], w[2], spv::StorageClassUniform});
 						keep = false;
@@ -387,7 +446,17 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 					emit({head(4, spv::OpCopyObject), w[1], w[2], u0});
 					keep = false;
 				}
-				if (const auto r = root(w[3]); r != 0) base[w[2]] = r;
+				if (const auto r = root(w[3]); r != 0) {
+					base[w[2]] = r;
+					if (const auto t = twin_of.find(w[1]);
+					    t != twin_of.end() &&
+					    std::ranges::find(s.storage_vars, r) != s.storage_vars.end() &&
+					    std::ranges::find(*options.device_vars, r) == options.device_vars->end()) {
+						emit({w[0], t->second});
+						s.words.insert(s.words.end(), w + 2, w + count);
+						keep = false;
+					}
+				}
 				break;
 			case spv::OpImageTexelPointer:
 				if (const auto r = root(w[3]); r != 0) {
@@ -423,7 +492,12 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			case spv::OpDemoteToHelperInvocation: s.has_discard = true; break;
 			case spv::OpFunction:
 				function++;
-				in_entry = true;
+				function_id = w[2];
+				in_entry    = true;
+				if (tiny == 0 && float_type != 0 && options.short_flush) {
+					tiny = bound++;
+					emit({head(4, spv::OpConstant), float_type, tiny, 0x00800000u});
+				}
 				if ((s.loops != 0 || s.swaps || options.mesh) && s.budget_var == 0) {
 					if (uint_type == 0) {
 						uint_type = bound++;
@@ -520,6 +594,97 @@ std::string CapLoops(const std::string& in, uint32_t& found, uint32_t& capped) {
 		found += pending ? 1 : 0;
 	}
 	return out;
+}
+
+// Moves the budget check CapLoops wrote at the top of a loop into the loop's own exit: the condition
+// of a for/while, or the first "if (...) { break; }" of its body when every iteration reaches it. One
+// exit instead of two. A loop without such an exit keeps the check at its top. Returns the loops moved.
+uint32_t MergeLoopExits(std::string& msl) {
+	std::vector<std::string_view> lines;
+	for (size_t pos = 0; pos < msl.size();) {
+		auto end = msl.find('\n', pos);
+		if (end == std::string::npos) end = msl.size();
+		lines.emplace_back(msl.data() + pos, end - pos);
+		pos = end + 1;
+	}
+	const auto indent = [&](size_t i) { return lines[i].find_first_not_of(' '); };
+	const auto body   = [&](size_t i) {
+		const auto n = indent(i);
+		return n == std::string_view::npos ? std::string_view() : lines[i].substr(n);
+	};
+	const std::string                       name(LoopBudgetName);
+	const std::string                       check = "if (" + name + " == 0u) break;";
+	std::unordered_map<size_t, std::string> changed;
+	uint32_t                                moved = 0;
+	for (size_t i = 2; i + 1 < lines.size(); i++) {
+		if (body(i) != check || body(i + 1) != name + "--;" || body(i - 1) != "{") continue;
+		const auto head = body(i - 2);
+		const auto n    = indent(i);
+		if (n < 4) continue;
+		if (head.starts_with("while (") && head.ends_with(")")) {
+			changed[i - 2] = std::string(n - 4, ' ') + "while (psm_more(" +
+			                 std::string(head.substr(7, head.size() - 8)) + ", " + name + "))";
+		} else if (head == "for (;;)") {
+			size_t exit = 0;
+			for (size_t j = i + 2; j + 3 < lines.size(); j++) {
+				const auto b = body(j);
+				if (b.empty()) continue;
+				if (indent(j) < n || b == "continue;" || b == "do" || b.starts_with("for (") ||
+				    b.starts_with("while (") || b.starts_with("switch (")) {
+					break;
+				}
+				if (indent(j) == n && b.starts_with("if (") && b.ends_with(")") && body(j + 1) == "{" &&
+				    body(j + 2) == "break;" && indent(j + 2) == n + 4 && body(j + 3) == "}") {
+					exit = j;
+					break;
+				}
+			}
+			if (exit == 0) continue;
+			const auto b  = body(exit);
+			changed[exit] = std::string(n, ' ') + "if (psm_last(" + std::string(b.substr(4, b.size() - 5)) +
+			                ", " + name + "))";
+		} else if (head.starts_with("for (") && head.ends_with(")")) {
+			size_t at[2] = {}, found = 0;
+			int    depth = 0;
+			for (size_t k = 5; k + 1 < head.size(); k++) {
+				if (head[k] == '(' || head[k] == '{' || head[k] == '[') depth++;
+				if (head[k] == ')' || head[k] == '}' || head[k] == ']') depth--;
+				if (head[k] == ';' && depth == 0) {
+					if (found < 2) at[found] = k;
+					found++;
+				}
+			}
+			if (found != 2) continue;
+			auto condition = head.substr(at[0] + 1, at[1] - at[0] - 1);
+			while (condition.starts_with(" ")) condition.remove_prefix(1);
+			if (condition.empty()) continue;
+			changed[i - 2] = std::string(n - 4, ' ') + std::string(head.substr(0, at[0] + 1)) +
+			                 " psm_more(" + std::string(condition) + ", " + name + ")" +
+			                 std::string(head.substr(at[1]));
+		} else {
+			continue;
+		}
+		changed[i]     = std::string();
+		changed[i + 1] = std::string();
+		moved++;
+	}
+	const std::string use = "using namespace metal;\n";
+	if (moved == 0 || msl.find(use) == std::string::npos) return 0;
+	std::string out;
+	out.reserve(msl.size() + 1024);
+	for (size_t i = 0; i < lines.size(); i++) {
+		const auto c = changed.find(i);
+		if (c != changed.end() && c->second.empty()) continue;
+		out += c != changed.end() ? std::string_view(c->second) : lines[i];
+		out += "\n";
+	}
+	out.insert(out.find(use) + use.size(),
+	           "static inline __attribute__((always_inline)) bool psm_last(bool leave, thread uint& budget)\n"
+	           "{\n    if (leave || budget == 0u) return true;\n    budget--;\n    return false;\n}\n"
+	           "static inline __attribute__((always_inline)) bool psm_more(bool go, thread uint& budget)\n"
+	           "{\n    if (!go || budget == 0u) return false;\n    budget--;\n    return true;\n}\n");
+	msl = std::move(out);
+	return moved;
 }
 
 // Whether a result of `ids` is read by anything but a phi nobody reads.
@@ -709,10 +874,14 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	scan_options.loop_budget = stage == ShaderType::Compute || stage == ShaderType::Mesh
 	                               ? LoopBudgetCompute
 	                               : g_graphics_budget.load(std::memory_order_relaxed);
-	scan_options.fast_half = (flags & ShaderFlagFastHalf) != 0;
-	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads)) != 0) {
+	scan_options.fast_half   = (flags & ShaderFlagFastHalf) != 0;
+	scan_options.short_flush = (flags & ShaderFlagShortFlush) != 0;
+	std::vector<uint32_t> device_vars;
+	bool                  constant_pointers = false; // guest memory is not written: pointers read it as constant
+	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads | ShaderFlagConstantSplit)) != 0) {
 		const auto first  = ScanModule(spirv, scan_options);
-		bool       writes = false, guest_writes = false;
+		// memory_writes: to anything that can be guest memory (the GDS is a buffer of its own).
+		bool       writes = false, guest_writes = false, memory_writes = false;
 		for (const auto var: first.written_vars) {
 			const bool storage =
 			    std::ranges::find(first.storage_vars, var) != first.storage_vars.end();
@@ -721,12 +890,23 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			                         ? Kind::Buffers
 			                         : static_cast<Kind>(binding->second % KindCount);
 			writes |= var == BdaVar || storage;
-			guest_writes |= var == BdaVar ||
-			                (storage && kind != Kind::MipStats && kind != Kind::FaultBuffer &&
-			                 std::ranges::find(first.bindless_vars, var) == first.bindless_vars.end());
+			const bool guest = var == BdaVar ||
+			                   (storage && kind != Kind::MipStats && kind != Kind::FaultBuffer &&
+			                    std::ranges::find(first.bindless_vars, var) == first.bindless_vars.end());
+			guest_writes |= guest;
+			memory_writes |= guest && (var == BdaVar || kind != Kind::Gds);
 		}
-		scan_options.near_unchecked = !guest_writes && (flags & ShaderFlagNearUnchecked) != 0;
+		scan_options.near_unchecked =
+		    ((flags & ShaderFlagConstantSplit) != 0 ? !memory_writes : !guest_writes) &&
+		    (flags & ShaderFlagNearUnchecked) != 0;
 		scan_options.constant_reads = !writes && (flags & ShaderFlagConstantReads) != 0;
+		if ((flags & ShaderFlagConstantSplit) != 0 && !memory_writes && stage != ShaderType::Mesh) {
+			constant_pointers = true;
+			if (!scan_options.constant_reads && !first.pointer_params && first.bindless_vars.empty()) {
+				device_vars              = first.written_vars;
+				scan_options.device_vars = &device_vars;
+			}
+		}
 	}
 	auto scan = ScanModule(spirv, scan_options);
 	if (!scan.error.empty()) {
@@ -936,7 +1116,28 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			               " loops (" + std::to_string(scan.loops) + " in the SPIR-V)";
 			return result;
 		}
-		if (scan_options.constant_reads && scan.has_array_length) {
+		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
+		if (constant_pointers) {
+			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
+			for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
+				msl.replace(at, from.size(), to);
+			}
+		}
+		if ((flags & ShaderFlagLocalExact) != 0) {
+			const std::string slow = "[[clang::optnone]] T spvMulExtended(";
+			if (const auto at = msl.find(slow); at != std::string::npos) {
+				msl.replace(at, slow.size(), "inline T spvMulExtended(");
+			}
+		}
+		if ((flags & ShaderFlagFastRoots) != 0) {
+			for (const char* what: {"rsqrt(", "sqrt(", "exp2(", "log2(", "sin(", "cos("}) {
+				const auto from = std::string("precise::") + what, to = std::string("fast::") + what;
+				for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
+					msl.replace(at, from.size(), to);
+				}
+			}
+		}
+		if ((scan_options.constant_reads || scan_options.device_vars != nullptr) && scan.has_array_length) {
 			// SPIRV-Cross declares the size tables of storage buffers only.
 			const auto main_at = msl.find(" main0(");
 			const auto body    = main_at == std::string::npos ? main_at : msl.find("\n{\n", main_at);
@@ -989,6 +1190,14 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			// NoContraction: the exact programs (vertex positions) are compiled uncontracted as a
 			// whole instead of through SPIRV-Cross's optnone helper functions.
 			msl.insert(0, "#pragma METAL fp contract(off)\n");
+			if ((flags & ShaderFlagLocalExact) != 0 && !scan.entry_exact &&
+			    (stage == ShaderType::Compute || stage == ShaderType::Pixel)) {
+				// The exact operations are all in functions: those stay uncontracted, the rest is not.
+				const char* keyword = stage == ShaderType::Compute ? "\nkernel " : "\nfragment ";
+				if (const auto at = msl.find(keyword); at != std::string::npos) {
+					msl.insert(at + 1, "#pragma METAL fp contract(fast)\n");
+				}
+			}
 		}
 		result.msl = std::move(msl);
 		result.ok  = true;

@@ -51,6 +51,22 @@ enum ShaderFlags : uint32_t {
 	ShaderFlagNearUnchecked = 1u << 9u,
 	// A shader that writes no buffer reads its buffers in the constant address space.
 	ShaderFlagConstantReads = 1u << 10u,
+	// The same for a shader whose only buffer writes are our own feedback (a missing page of the guest
+	// pointer table, mip statistics): everything else, guest pointers included, is constant.
+	ShaderFlagConstantSplit = 1u << 11u,
+	// The loop budget is spent in a loop's own exit test where it has one (else at its top).
+	ShaderFlagLoopExit = 1u << 12u,
+	// Uncontracted maths only in the functions that ask for it (the entry point is free when none of
+	// its operations is NoContraction); a wide multiply is inlined.
+	ShaderFlagLocalExact = 1u << 13u,
+	// The flush of a denormal operand: one float comparison instead of two integer operations, and
+	// none before exp2 (2^x is 1 for all of them). The GPU does not flush by itself.
+	ShaderFlagShortFlush = 1u << 14u,
+	// Reads off one guest pointer in a row: one look-up of the page table for the first and the last
+	// byte instead of one per dword.
+	ShaderFlagPageGroups = 1u << 15u,
+	// Measuring only: precise square roots, exponentials and sines -> the fast forms (last bits differ).
+	ShaderFlagFastRoots = 1u << 16u,
 };
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
