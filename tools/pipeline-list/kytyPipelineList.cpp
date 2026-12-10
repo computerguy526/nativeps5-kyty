@@ -59,6 +59,16 @@
 //       runtime|executable, reason). Prints the counts. The harvest compile
 //       probe: a program the recompiler refuses ends the launch-phase compile
 //       of the whole list.
+//   predict --list <list> --code-store <KYCODE1 file> --codes <codes.tsv>
+//   --pairs <pairs.tsv> --hdr <hdr.tsv> --out <list> [--class <hdr column,
+//   default classB>] [--ps-kind <chunk kind, default 3>] [--max-pipelines N]
+//       Clone mode (predictClone.h): keys-only rows for the pixel programs of
+//       the side-car's groups (Unity: one pass) that --list does not hold,
+//       cloned from a drawn program of the same group and header class: its
+//       source row and permutations with the new code's hashes, and one
+//       pipeline per pipeline of every drawn program of the group. Every
+//       predicted pipeline has the level "~pred" only; merge the output with
+//       the list (merge) for a prepare. Prints the counts.
 //   hashes <list>                       One line per shader: 0x<hash>, kind
 //   (vertex|pixel|compute); the compile probe's input (kyty_spv_dump --probe).
 //   scenedb build|merge|info|query|tiers|check ...   the shader level database
@@ -96,6 +106,7 @@
 #include "exportBase.h"
 #include "gameFiles.h"
 #include "programsSource.h"
+#include "predictClone.h"
 #include "runtimeCode.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
@@ -144,6 +155,10 @@ struct Arguments {
 	bool                                             allow_partial = false; // merge/upgrade: keep going when a specialization reads as no known layout
 	std::string                                      base;
 	std::string                                      hashes, dropped; // drop: the hash file and the dropped.tsv
+	std::string                                      codes, pairs, hdr; // predict: the side-car tables
+	std::string                                      class_column = "classB";
+	uint32_t                                         ps_kind      = 3;
+	uint64_t                                         max_pipelines = 0;
 };
 
 // --scan: the footer every PS5 shader binary ends with (48 bytes, starting with "barefoot").
@@ -1059,6 +1074,66 @@ int Drop(const Arguments& args) {
 	return 0;
 }
 
+// predict (clone mode, predictClone.h): keys-only rows for the pixel programs of the side-car's groups that the list
+// does not hold, cloned from drawn members of their group with the same header class.
+int Predict(const Arguments& args) {
+	if (args.list.empty() || args.code_store.empty() || args.codes.empty() || args.pairs.empty() || args.hdr.empty() ||
+	    args.out.empty()) {
+		std::fprintf(stderr, "predict needs --list, --code-store, --codes, --pairs, --hdr and --out\n");
+		return 2;
+	}
+	PipelineList::File list;
+	if (!Load(args.list, list)) return 2;
+	const auto text = [](const std::string& path, std::string& out) {
+		std::vector<uint8_t> bytes;
+		if (!ReadFile(U8(path), bytes)) {
+			std::fprintf(stderr, "cannot read %s\n", path.c_str());
+			return false;
+		}
+		out.assign(bytes.begin(), bytes.end());
+		return true;
+	};
+	std::string codes, pairs, hdr, error;
+	if (!text(args.codes, codes) || !text(args.pairs, pairs) || !text(args.hdr, hdr)) return 2;
+	PipelineListTool::PredictSideCar side;
+	if (!PipelineListTool::ParsePredictSideCar(codes, pairs, hdr, args.class_column, args.ps_kind, side, error)) {
+		std::fprintf(stderr, "predict: %s\n", error.c_str());
+		return 2;
+	}
+	PipelineCodeStore store;
+	if (!store.OpenReadOnly(U8(args.code_store))) {
+		std::fprintf(stderr, "cannot read the code store %s\n", args.code_store.c_str());
+		return 2;
+	}
+	PipelineListTool::PredictInput in;
+	in.groups        = std::move(side.groups);
+	in.source_class  = [&](const PipelineList::Hash128& h) -> uint64_t {
+        const auto found = side.classes.find(h);
+        return found == side.classes.end() ? 0 : found->second;
+	};
+	in.code_bytes    = [&](const PipelineList::Hash128& h) { return store.Size(h); };
+	in.read_code     = store.ReadFn();
+	in.max_pipelines = args.max_pipelines;
+	PipelineListTool::PredictStats stats;
+	auto                           out = PipelineListTool::PredictClones(list, in, stats);
+	out.info.producer                  = args.producer == "kyty_pipeline_list" ? "kyty_pipeline_list predict" : args.producer;
+	out.info.created_unix              = NowUnix();
+	std::printf("predict: side-car %llu rows, %llu members (%llu without a stored code), %llu bad rows; groups %llu, %llu with a "
+	            "drawn member\n",
+	            static_cast<unsigned long long>(side.rows), static_cast<unsigned long long>(side.members),
+	            static_cast<unsigned long long>(side.members_without_code), static_cast<unsigned long long>(side.bad_rows),
+	            static_cast<unsigned long long>(stats.groups), static_cast<unsigned long long>(stats.groups_with_donor));
+	std::printf("predict: %llu unseen programs in those groups: %llu without code, %llu without a donor of their class; %llu "
+	            "sources cloned (%llu permutations), %llu pipelines (vertex stage: %llu pair partner, %llu donor's), %llu "
+	            "duplicates, %llu capped\n",
+	            static_cast<unsigned long long>(stats.unseen), static_cast<unsigned long long>(stats.no_code),
+	            static_cast<unsigned long long>(stats.no_class_donor), static_cast<unsigned long long>(stats.sources),
+	            static_cast<unsigned long long>(stats.permutations), static_cast<unsigned long long>(stats.pipelines),
+	            static_cast<unsigned long long>(stats.vs_partner), static_cast<unsigned long long>(stats.vs_donor),
+	            static_cast<unsigned long long>(stats.duplicates), static_cast<unsigned long long>(stats.capped));
+	return Write(out, args.out);
+}
+
 int Retarget(const Arguments& args) {
 	if (args.list.empty() || args.exe.empty() || args.title.empty() || args.app_ver.empty() || args.out.empty()) {
 		std::fprintf(stderr, "retarget needs --list, --exe, --title, --app-ver and --out\n");
@@ -1267,6 +1342,18 @@ int main(int argc, char** argv) {
 			args.dropped = value();
 		} else if (arg == "--code-store") {
 			args.code_store = value();
+		} else if (arg == "--codes") {
+			args.codes = value();
+		} else if (arg == "--pairs") {
+			args.pairs = value();
+		} else if (arg == "--hdr") {
+			args.hdr = value();
+		} else if (arg == "--class") {
+			args.class_column = value();
+		} else if (arg == "--ps-kind") {
+			args.ps_kind = static_cast<uint32_t>(std::strtoul(value().c_str(), nullptr, 10));
+		} else if (arg == "--max-pipelines") {
+			args.max_pipelines = std::strtoull(value().c_str(), nullptr, 10);
 		} else if (arg == "--require-runtime") {
 			const auto text = value();
 			if (!PipelineListTool::ParseRequirePercent(text, args.require_runtime)) {
@@ -1283,6 +1370,7 @@ int main(int argc, char** argv) {
 	if (args.command == "check") return Check(args);
 	if (args.command == "retarget") return Retarget(args);
 	if (args.command == "drop") return Drop(args);
+	if (args.command == "predict") return Predict(args);
         if (args.command == "hashes")
           return Hashes(args);
         if (args.command == "verify") return Verify(args);
