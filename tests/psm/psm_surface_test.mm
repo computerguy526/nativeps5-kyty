@@ -48,6 +48,7 @@ id<MTLCommandBuffer>      g_cb;
 id<MTLBlitCommandEncoder> g_blit;
 id<MTLComputeCommandEncoder> g_compute;
 uint64_t                  g_tick = 1, g_version = 1, g_epoch = 1, g_gpu_write = 0;
+uint64_t                  g_lag = 1; // ticks the GPU is behind
 int                       g_ends = 0, g_unsupported = 0, g_resident = 0;
 } // namespace
 
@@ -129,7 +130,7 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 } // namespace Memory
 namespace Sync {
 uint64_t CurrentTick() noexcept { return g_tick; }
-uint64_t KnownGpuTick() noexcept { return g_tick - 1; }
+uint64_t KnownGpuTick() noexcept { return g_tick - std::min(g_lag, g_tick); }
 void     DeferOperation(Common::UniqueFunction<void>&& op) { op(); }
 } // namespace Sync
 } // namespace Libs::Graphics::Psm
@@ -352,8 +353,32 @@ PSM_TEST(cpu_rewritten_textures_are_renamed) {
 		std::memset(Guest(address), static_cast<int>(frame + 1), 4 * 256);
 		g_version++;
 		g_epoch++;
-		const auto ref    = GetTexture(t.w, Sampled2D);
-		const auto texels = ReadTexture(ref.texture, 1); // ends the tick
+		static id<MTLTexture> before = nil;
+		const auto stamp = TextureStamp();
+		const auto ref   = GetTexture(t.w, Sampled2D);
+		PSM_CHECK(ref.stable && (ref.texture == before || TextureStamp() != stamp));
+		before = ref.texture;
+		// Looked up no more, only touched: the same answer as long as the stamp stays.
+		if (frame == 3) {
+			const auto again = TextureStamp();
+			TouchTexture(ref.surface);
+			PSM_EQ(TextureStamp(), again);
+			std::memset(Guest(address), 99, 4 * 256);
+			g_version++;
+			g_epoch++;
+			g_tick++;
+			g_lag = 3; // the GPU still reads the texels: another texture
+			TouchTexture(ref.surface);
+			PSM_CHECK(TextureStamp() != again && GetTexture(t.w, Sampled2D).texture != ref.texture);
+			std::memset(Guest(address), static_cast<int>(frame + 1), 4 * 256);
+			g_version++;
+			g_epoch++;
+			g_tick += 4;
+			g_lag  = 1;
+			before = GetTexture(t.w, Sampled2D).texture;
+			textures = GetTextureStats().textures; // with the spare it has now
+		}
+		const auto texels = ReadTexture(GetTexture(t.w, Sampled2D).texture, 1); // ends the tick
 		PSM_EQ(texels[70], uint8_t(frame + 1));
 		if (frame == 2) {
 			textures = GetTextureStats().textures;

@@ -98,9 +98,14 @@ struct TextureRef {
 	uint64_t       version     = 0;   // changes when the texture object for this T# is replaced
 	bool           null        = false;
 	bool           target      = false; // a render target / storage image of the GPU (hazards)
-	// The same T# and use give the same answer for the rest of the tick, while TextureStamp() stays.
+	// The same T# and use give the same answer while TextureStamp() stays, if every use of it in
+	// between calls TouchTexture(surface) first (surface null: a null texture, nothing to call).
 	bool           stable      = false;
+	void*          surface     = nullptr;
 };
+// What GetTexture does for a surface it has found: contents brought up to date, its use noted.
+// TextureStamp() moves when that replaced the texture.
+void TouchTexture(void* surface);
 // Changes whenever a stable answer may; 0: none may be kept now.
 [[nodiscard]] uint64_t TextureStamp() noexcept;
 

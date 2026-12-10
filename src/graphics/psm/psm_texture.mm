@@ -685,6 +685,7 @@ void Rename(Surface& s) {
 	s.views.clear();
 	s.texture = nil;
 	g.stats.renames++;
+	g.next_serial++; // TextureStamp: a spare comes back under its old serial
 	for (auto& spare: s.spares) {
 		if (Sync::IsFree(spare.tick)) {
 			s.texture = spare.texture;
@@ -1507,7 +1508,15 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.version     = entry->serial;
 	ref.target      = s.target;
 	ref.stable      = !s.target && s.mirror_uid == 0 && !entry->shared;
+	ref.surface     = &s;
 	return ref;
+}
+
+void TouchTexture(void* surface) {
+	auto& s = *static_cast<Surface*>(surface);
+	EnsureCurrent(s);
+	s.use_tick  = Sync::CurrentTick();
+	s.use_frame = G().frame;
 }
 
 uint64_t TextureStamp() noexcept {

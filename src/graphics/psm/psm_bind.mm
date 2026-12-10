@@ -91,14 +91,15 @@ uint32_t SpecializedPackedStride(const ShaderBufferResource& descriptor) {
 	return packed;
 }
 
-// The argument slots of a stage's images and samplers, kept for the next draw of the tick that binds
-// the same ones (draws of one material differ in their buffers). Only stages of which no image is
-// written by the GPU. NPS5_PSM_BIND_MEMO: 0 off, 1 on, 2 everything is resolved all the same and
-// compared.
+// The argument slots of a stage's images and samplers, kept for the next draw that binds the same
+// ones (draws of one material differ in their buffers). Only stages of which no image is written by
+// the GPU, and only while no texture object changes. NPS5_PSM_BIND_MEMO: 0 off, 1 on, 2 everything
+// is resolved all the same and compared.
 struct ImageMemo {
 	const ShaderModule*                         module = nullptr;
-	uint64_t                                    tick = 0, stamp = 0;
+	uint64_t                                    stamp = 0;
 	std::vector<IR::DescriptorValue>            images, samplers;
+	std::vector<void*>                          surfaces; // TouchTexture
 	std::vector<std::pair<uint32_t, uint64_t>>  slots;
 };
 constexpr size_t ImageMemos = 4096;
@@ -106,6 +107,12 @@ constexpr size_t ImageMemos = 4096;
 int64_t ImageMemoMode() {
 	static const int64_t mode = EnvInt("NPS5_PSM_BIND_MEMO", 0);
 	return mode;
+}
+
+// The surfaces of the images of the stage being resolved.
+std::vector<void*>& BoundSurfaces() {
+	static auto* list = new std::vector<void*>;
+	return *list;
 }
 
 ImageMemo& ImageMemoOf(const ShaderModule& module, const IR::ResourceSnapshot& snapshot) {
@@ -246,6 +253,9 @@ struct Resolver {
 			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
 			stable &= ref.stable;
+			if (ref.surface != nullptr && ImageMemoMode() != 0) {
+				BoundSurfaces().push_back(ref.surface);
+			}
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
@@ -420,9 +430,16 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		    !snapshot.images.empty()) {
 			memo  = &ImageMemoOf(module, snapshot);
 			stamp = TextureStamp();
-			known = stamp != 0 && memo->module == &module && memo->tick == out.tick &&
-			        memo->stamp == stamp && memo->images == snapshot.images &&
-			        memo->samplers == snapshot.samplers;
+			known = stamp != 0 && memo->module == &module && memo->stamp == stamp &&
+			        memo->images == snapshot.images && memo->samplers == snapshot.samplers;
+			if (known) {
+				for (auto* surface: memo->surfaces) {
+					TouchTexture(surface);
+				}
+				known = TextureStamp() == stamp; // else one of them has another texture now
+				stamp = TextureStamp();
+			}
+			BoundSurfaces().clear();
 			g_stats.memo_asked++;
 			if (known) {
 				g_stats.memo_hits++;
@@ -492,12 +509,11 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		}
 		if (memo != nullptr && !reuse) {
 			memo->module = nullptr;
-			// Nothing moved while they were resolved: they hold for the rest of the tick.
-			if (resolver.stable && stamp != 0 && stamp == TextureStamp() &&
-			    out.tick == Sync::CurrentTick()) {
+			// Nothing moved while they were resolved: they hold until something does.
+			if (resolver.stable && stamp != 0 && stamp == TextureStamp()) {
 				memo->module   = &module;
-				memo->tick     = out.tick;
 				memo->stamp    = stamp;
+				memo->surfaces = BoundSurfaces();
 				memo->images   = snapshot.images;
 				memo->samplers = snapshot.samplers;
 				memo->slots.clear();
