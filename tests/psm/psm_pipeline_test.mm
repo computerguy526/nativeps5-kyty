@@ -1,4 +1,6 @@
 // psm-src: src/graphics/psm/psm_pipeline.mm
+// psm-src: src/graphics/psm/psm_cache.cpp
+// psm-src: src/graphics/psm/psm_cache_run.cpp
 // psm-flags: -DXXH_INLINE_ALL -Wno-invalid-offsetof
 // Render pipeline cache and the clip-space conventions of psm_draw (y-down clip space through a
 // viewport of negative height, winding), on a hand-made shader pair and an offscreen target.

@@ -371,6 +371,20 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	for (int64_t i = 0; i < threads; i++) s.threads.emplace_back(Worker);
 }
 
+namespace {
+void KeepText(const Job& job) {
+	const auto& m = *job.module;
+	if (m.record.guest == 0 || !Cache::IsOpen() || job.spirv.empty()) return;
+	auto&      store = Cache::GetStore();
+	const auto found = store.Find(m.record.Key(), TextAbi(m.flags));
+	if (found.has_value() && found->spirv == m.spirv && store.TextBytes(found->text) != 0) return;
+	auto r = SpirvToMsl(job.spirv, m.stage, m.flags, job.missing);
+	if (!r.ok) return;
+	const auto hash = Cache::HashText(r.msl);
+	if (store.PutText(hash, r.msl)) (void)store.Put(m.record.Key(), TextAbi(m.flags), {m.spirv, hash, EncodeReflection(r.refl)});
+}
+} // namespace
+
 void ShutdownShaders() {
 	auto&                    s = S();
 	std::vector<std::thread> threads;
@@ -381,6 +395,17 @@ void ShutdownShaders() {
 	}
 	s.work.notify_all();
 	for (auto& t: threads) t.join();
+	// What was still queued: its text goes to the store (about a millisecond each), so that the next
+	// start builds it ahead.
+	const auto begin = NowNs();
+	std::scoped_lock lock(s.mutex);
+	const auto keep = [&](const auto& jobs) {
+		for (const auto& job: jobs) {
+			if (NowNs() - begin < 3000000000ull) KeepText(*job);
+		}
+	};
+	keep(s.queue);
+	keep(s.delayed);
 }
 
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id, uint32_t flags,

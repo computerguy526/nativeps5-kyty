@@ -1,0 +1,426 @@
+// psm-src: src/graphics/psm/psm_cache.cpp
+// psm-src: src/graphics/psm/psm_cache_run.cpp
+// psm-src: src/graphics/psm/psm_cache_prepare.mm
+// psm-src: src/graphics/psm/psm_shader.mm
+// psm-src: src/graphics/psm/psm_spirv.cpp
+// psm-src: src/graphics/psm/psm_pipeline.mm
+// psm-flags: -DXXH_INLINE_ALL -Wno-invalid-offsetof
+// psm-flags: -I/opt/homebrew/opt/spirv-cross/include
+// psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+// Whole sessions of the shader/pipeline cache on the local GPU, each a process of its own: what one
+// session used is built before the next one asks for it, whatever happened in between. The shaders
+// are the synthetic ones of psm_shader_test.
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_cache_state.h"
+#include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_shader.h"
+#include "psm_shader_spv.inc"
+#include "psm_test.h"
+
+#include <atomic>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <unordered_set>
+#include <xxhash.h>
+
+namespace Libs::Graphics::Psm {
+static id<MTLDevice> g_device;
+id<MTLDevice>        Device() noexcept {
+	return g_device;
+}
+void Unsupported(const char*) {}
+} // namespace Libs::Graphics::Psm
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+namespace fs = std::filesystem;
+extern char** environ;
+
+// --- one session (its own process) ---------------------------------------------------------------
+
+static std::mutex                                                g_kernel_mutex;
+static std::map<uint64_t, id<MTLComputePipelineState>>           g_kernels; // built ahead, by module key
+
+static id<MTLComputePipelineState> MakeKernel(const ShaderModule& m) {
+	auto* d           = [MTLComputePipelineDescriptor new];
+	d.computeFunction = m.function;
+	NSError* error    = nil;
+	return [g_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+}
+static bool PrepareKernel(const ShaderModule& m) {
+	auto state = MakeKernel(m);
+	if (state == nil) return false;
+	std::scoped_lock lock(g_kernel_mutex);
+	g_kernels[m.key] = state;
+	return true;
+}
+
+static bool Has(const char* option) {
+	const char* v = std::getenv("CR_OPTIONS");
+	return v != nullptr && (std::string(" ") + v + " ").find(std::string(" ") + option + " ") != std::string::npos;
+}
+
+static ShaderModule* Ask(std::span<const uint32_t> words, ShaderType stage, uint64_t guest, uint32_t flags, uint32_t missing,
+                         bool wait) {
+	uint64_t id = XXH3_64bits(words.data(), words.size_bytes());
+	if (Has("other-spirv")) id ^= 0x5555; // another build's recompiler: other bytes, same meaning
+	return GetShaderModule(words, stage, id, flags, wait, missing, guest * 16, guest);
+}
+
+// The scene: 2 vertex/pixel pairs in 3 states each, 4 kernels.
+static int Session() {
+	g_device = MTLCreateSystemDefaultDevice();
+	if (g_device == nil) return 3;
+	const std::string dir = std::getenv("CR_DIR");
+	Cache::Open(dir);
+	InitShaders(g_device, dir);
+	InitPipelines(dir.c_str());
+	if (!Has("no-prepare")) {
+		Cache::StartPrepare(PrepareKernel);
+		if (!Has("no-wait")) (void)Cache::WaitPrepared(60000);
+	}
+	const bool wait = !Has("quit-while-compiling");
+	std::span<const uint32_t> kernels[] {AbiComp, OptComp, LoopComp, AtomComp};
+	if (Has("other-text")) kernels[0] = ByteComp; // the same guest shader, but our code for it changed
+	uint32_t                     made = 0, modules = 0;
+	uint64_t                     guest = 0x100;
+	for (const auto& words: kernels) {
+		auto* m = Ask(words, ShaderType::Compute, guest++, 0, 0, wait);
+		if (!wait || m->state != ShaderState::Ready) continue;
+		modules++;
+		id<MTLComputePipelineState> ready = nil;
+		{
+			std::scoped_lock lock(g_kernel_mutex);
+			if (const auto it = g_kernels.find(m->key); it != g_kernels.end()) ready = it->second;
+		}
+		Cache::NoteKernel(m->record, ready != nil);
+		if (ready != nil || MakeKernel(*m) != nil) made++;
+	}
+	for (uint64_t pair = 0; pair < 2; pair++) {
+		auto* vs = Ask(RectVert, ShaderType::Vertex, 0x200 + pair, ShaderFlagRectList, 0, wait);
+		auto* ps = Ask(SumFrag, ShaderType::Pixel, 0x300 + pair, 0, 0, wait);
+		auto* cut = Ask(SumFrag, ShaderType::Pixel, 0x300 + pair, 0, 8, wait); // location 3 is not written by the vertex stage
+		(void)ps;
+		if (!wait) continue;
+		if (vs->state == ShaderState::Ready) modules++;
+		if (cut->state == ShaderState::Ready) modules++;
+		if (vs->state != ShaderState::Ready || cut->state != ShaderState::Ready) continue;
+		for (uint32_t variant = 0; variant < (Has("more-states") ? 4u : 3u); variant++) {
+			PipelineKey key {};
+			key.vertex_key          = vs->key;
+			key.fragment_key        = cut->key;
+			key.color_format[0]     = MTLPixelFormatRGBA8Unorm;
+			key.blend[0].write_mask = 15;
+			key.blend[6].src        = static_cast<uint8_t>(variant); // what Metal does not read
+			if (variant == 1) key.blend[0] = {15, 1, MTLBlendFactorSourceAlpha, MTLBlendFactorOne, 0, 1, 1, 0};
+			if (variant == 2) key.color_format[0] = MTLPixelFormatRGBA16Float;
+			if (variant == 3) key.depth_format = MTLPixelFormatDepth32Float;
+			for (int use = 0; use < 5; use++) {
+				PipelineState state {};
+				if (GetRenderPipeline(key, vs, cut, -1, state) != nil && use == 0) made++;
+			}
+			auto twin = key; // the same pipeline by another draw's key
+			twin.blend[7].dst = 9;
+			PipelineState state {};
+			(void)GetRenderPipeline(twin, vs, cut, -1, state);
+		}
+	}
+	std::printf("RESULT modules=%u made=%u %s\n", modules, made, Cache::FormatCounters(Cache::GetCounters()).c_str());
+	std::fflush(stdout);
+	if (Has("kill")) kill(getpid(), SIGKILL);
+	if (Has("watchdog")) _exit(87);
+	Cache::StopPrepare();
+	ShutdownPipelines();
+	Cache::Close();
+	ShutdownShaders();
+	_exit(0);
+}
+
+// --- running sessions ----------------------------------------------------------------------------
+
+struct Result {
+	bool            ok = false;
+	uint32_t        modules = 0, made = 0;
+	int             status = 0;
+	std::string     text;
+	Cache::Counters c;
+};
+
+static fs::path Dir(const char* name, bool fresh = true) {
+	static const auto root = fs::temp_directory_path() / ("psm-cache-run-" + std::to_string(getpid()));
+	auto              dir  = root / name;
+	if (fresh) fs::create_directories(dir);
+	return dir;
+}
+
+static Result RunSession(const fs::path& dir, const std::string& options, std::vector<std::string> env = {}) {
+	char     path[4096];
+	uint32_t size = sizeof(path);
+	_NSGetExecutablePath(path, &size);
+	int out[2];
+	(void)pipe(out);
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+	posix_spawn_file_actions_adddup2(&actions, out[1], 2);
+	posix_spawn_file_actions_addclose(&actions, out[0]);
+	env.push_back("CR_DIR=" + dir.string());
+	env.push_back("CR_OPTIONS=" + options);
+	std::vector<char*> envp;
+	for (auto& e: env) envp.push_back(e.data());
+	for (char** e = environ; *e != nullptr; e++) envp.push_back(*e);
+	envp.push_back(nullptr);
+	char  arg[]  = "--session";
+	char* argv[] = {path, arg, nullptr};
+	pid_t pid    = 0;
+	Result r;
+	if (posix_spawn(&pid, path, &actions, nullptr, argv, envp.data()) != 0) return r;
+	close(out[1]);
+	char buffer[4096];
+	for (ssize_t n; (n = read(out[0], buffer, sizeof(buffer))) > 0;) r.text.append(buffer, static_cast<size_t>(n));
+	close(out[0]);
+	waitpid(pid, &r.status, 0);
+	posix_spawn_file_actions_destroy(&actions);
+	const auto at = r.text.find("RESULT ");
+	if (at == std::string::npos) {
+		std::fprintf(stderr, "session without a result:\n%s\n", r.text.c_str());
+		return r;
+	}
+	r.ok = std::sscanf(r.text.c_str() + at, "RESULT modules=%u made=%u", &r.modules, &r.made) == 2 &&
+	       Cache::ParseCounters(r.text.substr(at), r.c);
+	return r;
+}
+
+// Shaders: 4 kernels, 2 x (vertex, pixel, pixel with the missing input); 6 pipelines; 4 kernels' states.
+static void Expect(int line, const char* what, uint64_t value, uint64_t wanted, const Result& r) {
+	PsmTest::Checks()++;
+	if (value != wanted) {
+		PsmTest::Fail(__FILE__, line, what);
+		std::fprintf(stderr, "     %llu, not %llu\n%s\n", value, wanted, r.text.c_str());
+	}
+}
+static void Check(int line, const Result& r, bool warm) {
+	Expect(line, "the session ended well", r.ok ? 1 : 0, 1, r);
+	Expect(line, "modules ready", r.modules, 8, r);
+	Expect(line, "pipelines and kernels made", r.made, 10, r);
+	Expect(line, "shaders live", r.c.shaders.live, warm ? 0 : 10, r);
+	Expect(line, "shaders from the store", r.c.shaders.store, warm ? 10 : 0, r);
+	Expect(line, "pipelines live", r.c.pipelines.live, warm ? 0 : 6, r);
+	Expect(line, "pipelines from the store", r.c.pipelines.store, warm ? 6 : 0, r);
+	Expect(line, "kernels live", r.c.kernels.live, warm ? 0 : 4, r);
+	Expect(line, "kernels from the store", r.c.kernels.store, warm ? 4 : 0, r);
+	Expect(line, "failed", r.c.shaders.failed + r.c.pipelines.failed + r.c.kernels.failed, 0, r);
+}
+#define CHECK_COLD(r) Check(__LINE__, (r), false)
+#define CHECK_WARM(r) Check(__LINE__, (r), true)
+
+PSM_TEST(the_next_session_builds_nothing_live) {
+	const auto dir = Dir("plain");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "");
+	CHECK_WARM(r);
+	PSM_EQ(r.c.known, uint64_t {16});
+	PSM_EQ(r.c.prepared, uint64_t {16});
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+PSM_TEST(a_killed_session_is_remembered) {
+	const auto dir = Dir("killed");
+	auto       r   = RunSession(dir, "kill");
+	PSM_CHECK(WIFSIGNALED(r.status));
+	CHECK_COLD(r);
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+PSM_TEST(the_watchdogs_exit_is_remembered) {
+	const auto dir = Dir("watchdog");
+	CHECK_COLD(RunSession(dir, "watchdog"));
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+// A player who quits while the first screen still compiles: every shader asked for is recorded,
+// and built ahead the next time.
+PSM_TEST(quitting_while_compiling_keeps_everything) {
+	const auto dir = Dir("quit");
+	const auto q   = RunSession(dir, "quit-while-compiling", {"NPS5_PSM_SHADER_THREADS=1"});
+	PSM_CHECK(q.ok && WIFEXITED(q.status) && WEXITSTATUS(q.status) == 0);
+	const auto r = RunSession(dir, "");
+	PSM_EQ(r.c.shaders.store, uint64_t {10});
+	PSM_EQ(r.c.shaders.live, uint64_t {0});
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+// Settings and diagnostics that change no shader change no key.
+PSM_TEST(switches_that_change_no_shader_cost_nothing) {
+	const auto dir = Dir("switches");
+	CHECK_COLD(RunSession(dir, ""));
+	const std::string dump = "NPS5_PSM_MSL_DUMP=" + (dir / "dump").string();
+	for (const std::string& word: {std::string("NPS5_PSM_DIAG_LIVE_KEYS=1"), std::string("NPS5_PSM_SHADER_THREADS=1"),
+	                               std::string("NPS5_PSM_PREPARE_THREADS=1"), std::string("NPS5_PSM_PREPARE_THREADS=16"),
+	                               std::string("KYTY_PACER=60"), std::string("KYTY_METALFX=1"), std::string("NPS5_HAPTICS=0"),
+	                               std::string("NPS5_WINDOW_SCREEN=builtin"), dump}) {
+		CHECK_WARM(RunSession(dir, "", {word}));
+	}
+}
+
+// Another build whose recompiler writes other SPIR-V for the same guest shaders, with the same MSL:
+// nothing is compiled and the pipelines built ahead are used.
+PSM_TEST(other_spirv_same_text_compiles_nothing) {
+	const auto dir = Dir("spirv");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "other-spirv");
+	CHECK_WARM(r);
+	PSM_EQ(r.c.verified, uint64_t {10});
+	PSM_EQ(r.c.reconverted, uint64_t {0});
+	// And that build's next start has nothing to verify.
+	const auto again = RunSession(dir, "other-spirv");
+	CHECK_WARM(again);
+	PSM_EQ(again.c.verified, uint64_t {0});
+}
+
+// One shader's text really changed: that one is built again, nothing else.
+PSM_TEST(a_changed_text_costs_that_shader_only) {
+	const auto dir = Dir("text");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "other-text");
+	PSM_CHECK(r.ok);
+	PSM_EQ(r.c.shaders.live, uint64_t {1});
+	PSM_EQ(r.c.kernels.live, uint64_t {1});
+	PSM_EQ(r.c.pipelines.live, uint64_t {0});
+	PSM_EQ(r.c.reconverted, uint64_t {1});
+	CHECK_WARM(RunSession(dir, "other-text"));
+	// The journal did not change: no record is ours.
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(dir / "psm.journal", records));
+	PSM_EQ(records.order.size(), size_t {16});
+	PSM_EQ(records.duplicates, uint64_t {0});
+}
+
+// A new converter version (or option): its texts are made again, the old ones stay for the way back.
+PSM_TEST(a_new_text_version_and_back) {
+	const auto dir = Dir("abi");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto count = [&](const char* sub) {
+		size_t n = 0;
+		for (const auto& f: fs::directory_iterator(dir / "store" / sub)) n += f.is_regular_file() ? 1 : 0;
+		return n;
+	};
+	const auto texts = count("text"), shaders = count("shaders");
+	const auto bumped = RunSession(dir, "", {"NPS5_PSM_LOOP_BUDGET=4096"}); // (in the version; the same default text)
+	PSM_CHECK(bumped.ok);
+	PSM_EQ(bumped.c.prepared, uint64_t {0}); // nothing of the old version is used
+	PSM_EQ(bumped.c.shaders.live, uint64_t {10});
+	PSM_EQ(count("shaders"), shaders * 2);
+	PSM_EQ(count("text"), texts); // every text came out the same: one file, one library
+	CHECK_WARM(RunSession(dir, "", {"NPS5_PSM_LOOP_BUDGET=4096"}));
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+PSM_TEST(damaged_files_cost_a_rebuild_not_a_crash) {
+	const auto dir = Dir("damaged");
+	CHECK_COLD(RunSession(dir, ""));
+	for (const auto& f: fs::recursive_directory_iterator(dir)) {
+		if (!f.is_regular_file() || f.path().filename() == "psm.journal") continue;
+		std::fstream file(f.path(), std::ios::binary | std::ios::in | std::ios::out);
+		file.seekp(static_cast<std::streamoff>(f.file_size() / 2));
+		file.write("\xa5\x5a\xa5", 3);
+	}
+	const auto r = RunSession(dir, "");
+	PSM_CHECK(r.ok && r.modules == 8 && r.made == 10);
+	PSM_EQ(r.c.shaders.failed + r.c.pipelines.failed, uint64_t {0});
+	CHECK_WARM(RunSession(dir, ""));
+	// No journal at all: cold, not broken.
+	fs::resize_file(dir / "psm.journal", 0);
+	const auto cold = RunSession(dir, "");
+	PSM_CHECK(cold.ok && cold.modules == 8 && cold.made == 10);
+	PSM_EQ(cold.c.known, uint64_t {0});
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+// A list from another machine, with the results, and no session here yet.
+PSM_TEST(a_list_is_built_ahead_as_a_journal_is) {
+	const auto a = Dir("machine-a"), b = Dir("machine-b");
+	CHECK_COLD(RunSession(a, ""));
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(a / "psm.journal", records));
+	PSM_CHECK(Cache::WriteRecords(b / "psm.list", records));
+	fs::copy(a / "store", b / "store", fs::copy_options::recursive);
+	CHECK_WARM(RunSession(b, ""));
+}
+
+PSM_TEST(a_draw_with_a_new_state_is_the_only_live_build) {
+	const auto dir = Dir("state");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "more-states", {"NPS5_PSM_DIAG_LIVE_KEYS=1"});
+	PSM_EQ(r.c.shaders.live, uint64_t {0});
+	PSM_EQ(r.c.pipelines.live, uint64_t {2});
+	PSM_CHECK(r.text.find("live key (pipeline)") != std::string::npos);
+	PSM_CHECK(r.text.find("depthFormat=252 (known: 0)") != std::string::npos);
+	const auto again = RunSession(dir, "more-states");
+	PSM_EQ(again.c.pipelines.live, uint64_t {0});
+	PSM_EQ(again.c.pipelines.store, uint64_t {8});
+}
+
+// A shader on the deny list is not brought back from the store.
+PSM_TEST(a_denied_shader_stays_denied) {
+	const auto dir = Dir("denied");
+	CHECK_COLD(RunSession(dir, ""));
+	const auto r = RunSession(dir, "", {"NPS5_PSM_SHADER_DENY=1020"}); // guest 0x102 * 16
+	PSM_CHECK(r.ok);
+	PSM_EQ(r.modules, 7u);
+	PSM_CHECK(r.text.find("is on the deny list") != std::string::npos);
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+PSM_TEST(preparing_off_still_records) {
+	const auto dir = Dir("off");
+	CHECK_COLD(RunSession(dir, "", {"NPS5_PSM_PREPARE=0"}));
+	const auto r = RunSession(dir, "no-prepare");
+	PSM_CHECK(r.ok && r.made == 10);
+	PSM_EQ(r.c.prepared, uint64_t {0});
+	CHECK_WARM(RunSession(dir, ""));
+}
+
+// A game that does not wait for it meets the preparing threads at the same shaders.
+PSM_TEST(preparing_while_the_game_draws) {
+	const auto dir = Dir("race");
+	CHECK_COLD(RunSession(dir, ""));
+	for (int i = 0; i < 4; i++) {
+		const auto r = RunSession(dir, "no-wait");
+		PSM_CHECK(r.ok && r.modules == 8 && r.made == 10);
+		PSM_EQ(r.c.shaders.store + r.c.shaders.live, uint64_t {10});
+		PSM_EQ(r.c.pipelines.store + r.c.pipelines.live, uint64_t {6});
+	}
+}
+
+PSM_TEST(use_counts_and_order_are_kept) {
+	const auto dir = Dir("uses");
+	CHECK_COLD(RunSession(dir, ""));
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(dir / "psm.journal", records));
+	PSM_EQ(records.shaders.size(), size_t {10});
+	PSM_EQ(records.pipelines.size(), size_t {6});
+	PSM_EQ(records.shaders[0].guest, uint64_t {0x100});
+	PSM_EQ(records.shaders[4].guest, uint64_t {0x200});
+	for (const auto& p: records.pipelines) {
+		PSM_CHECK(records.usage[p.Key()].uses >= 6); // 5 draws and the twin's
+	}
+}
+
+int main(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "--session") == 0) {
+		@autoreleasepool {
+			return Session();
+		}
+	}
+	return PsmTest::Main(argc, argv);
+}
