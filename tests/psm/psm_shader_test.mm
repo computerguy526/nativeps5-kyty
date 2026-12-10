@@ -7,6 +7,7 @@
 // psm-flags: -DXXH_INLINE_ALL
 // psm-flags: -I/opt/homebrew/opt/spirv-cross/include -DXXH_INLINE_ALL
 // psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_shader.h"
 
 #include "psm_shader_spv.inc"
@@ -18,6 +19,12 @@
 #include <initializer_list>
 #include <cstring>
 #include <vector>
+
+namespace Libs::Graphics::Psm::Guard {
+bool Denied(uint64_t) noexcept { // the learned deny list (psm_guard)
+	return false;
+}
+} // namespace Libs::Graphics::Psm::Guard
 
 using namespace Libs::Graphics;
 using namespace Libs::Graphics::Psm;

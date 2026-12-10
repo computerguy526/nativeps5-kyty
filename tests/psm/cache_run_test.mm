@@ -39,8 +39,8 @@ id<MTLDevice>        Device() noexcept {
 }
 void Unsupported(const char*) {}
 namespace Guard {
-bool Denied(uint64_t);
-bool Denied(uint64_t) { // the learned deny list (psm_guard)
+bool Denied(uint64_t) noexcept;
+bool Denied(uint64_t) noexcept { // the learned deny list (psm_guard)
 	return false;
 }
 } // namespace Guard
