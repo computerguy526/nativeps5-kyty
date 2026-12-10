@@ -1247,7 +1247,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	profile.Mark(Lap::Modules);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
-		Upscale::BeforeDraw(pixel->info, d.pixel_prep.resources, pass); // ends the open pass
+		if (Upscale::BeforeDraw(pixel->info, d.pixel_prep.resources, pass)) { // may end the open pass
+			return true;
+		}
 	}
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
 	if (!ResolveDrawStage(d.vertex_slot, d.vertex_prep, vertex_info.stage, *vertex_module,
@@ -1645,6 +1647,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 	LogDraw(ctx, ucfg, args, d, ps_active, active, "ok");
 	profile.Mark(Lap::Encode);
+	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
+		Upscale::AfterDraw();
+	}
 	return true;
 }
 

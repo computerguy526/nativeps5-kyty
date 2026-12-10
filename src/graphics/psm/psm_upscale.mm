@@ -18,6 +18,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +50,22 @@ struct State {
 	id<MTLTexture> view       = nil; // input_ref.texture: a view of the scaled image
 	id<MTLTexture> view_of    = nil;
 	MTLTextureSwizzleChannels view_swizzle {};
+	// A title's own upscale pass.
+	TitlePass    title;
+	bool         titles = false; // a word asks for something at it
+	TitleHistory history;
+	bool         pending = false;   // the draw being made is to be sharpened ...
+	SurfaceDesc  pending_target;    // ... here
+	__weak id<MTLTexture> sharpened = nil;
+	bool         feedback = false;  // the pass reads what it drew last: never sharpened
+	uint64_t     title_sharpened = 0, title_scaled = 0, title_failed = 0, last_title = 0;
+	const char*  title_failure = "";
+	struct DepthOf { // the depth plane a colour target was drawn with
+		uint64_t color = 0, depth = 0;
+	};
+	std::array<DepthOf, 16> depths {};
+	uint32_t                next_depth = 0;
+	uint64_t                seen_color = 0, seen_depth = 0;
 	// statistics
 	uint64_t last_ns = 0, last_scaled = 0, last_skipped = 0, last_kept = 0, last_failed = 0, last_input = 0;
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
@@ -147,13 +164,16 @@ void Report(State& s) {
 	const auto& a     = s.adapter;
 	const auto  stats = Scaler::GetStats();
 	PSM_LOG("metalfx 10 s: scaled %llu (%ux%u -> %ux%u), title passes left out %llu, run %llu, failed %llu%s%s | "
-	        "input draws %llu | sharpened %llu resets %llu | %u scalers %u textures %.1f MiB",
+	        "input draws %llu | own pass scaled %llu failed %llu%s%s | sharpened %llu resets %llu | %u scalers %u "
+	        "textures %.1f MiB",
 	        static_cast<unsigned long long>(a.scaled - s.last_scaled), s.in_w, s.in_h, s.out_w, s.out_h,
 	        static_cast<unsigned long long>(a.skipped - s.last_skipped),
 	        static_cast<unsigned long long>(a.kept - s.last_kept),
 	        static_cast<unsigned long long>(a.failed - s.last_failed),
 	        a.failed != s.last_failed ? ": " : "", a.failed != s.last_failed ? a.last_failure : "",
 	        static_cast<unsigned long long>(s.input_draws - s.last_input),
+	        static_cast<unsigned long long>(s.title_scaled - s.last_title),
+	        static_cast<unsigned long long>(s.title_failed), s.title_failed != 0 ? ": " : "", s.title_failure,
 	        static_cast<unsigned long long>(stats.sharpened),
 	        static_cast<unsigned long long>(stats.resets), stats.scalers, stats.textures,
 	        static_cast<double>(stats.bytes) / 1048576.0);
@@ -163,6 +183,7 @@ void Report(State& s) {
 	s.last_kept    = a.kept;
 	s.last_failed  = a.failed;
 	s.last_input   = s.input_draws;
+	s.last_title   = s.title_scaled;
 }
 
 // The dispatch hook (psm_compute): true = the dispatch is not recorded.
@@ -293,13 +314,206 @@ bool DrawActive() noexcept {
 	return g_draws;
 }
 
-void BeforeDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
+static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
+                      const PassInfo& pass);
+
+// The 2D texture behind image `i` of a draw; nil: none, or not one.
+static id<MTLTexture> ImageOf(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
+                              size_t i) {
+	if (i >= pixel.info.images.size() || i >= resources.images.size()) {
+		return nil;
+	}
+	const auto ref = GetTexture(pixel.info.images[i], resources.images[i].dwords.data());
+	return ref.null || ref.base == nil || ref.base.textureType != MTLTextureType2D || ref.base.sampleCount != 1
+	           ? nil
+	           : ref.base;
+}
+
+// A draw of the title's own upscale pass. True: MetalFX has made it.
+static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
+                      const IR::ResourceSnapshot& resources, const PassInfo& pass) {
+	auto&       s    = *g_state;
+	const auto& mode = s.adapter.Settings().mode;
+	if (!pass.color[0].bound) {
+		return false;
+	}
+	const auto& target = pass.color[0].surface;
+	TitleFrame  frame;
+	bool        constants = false;
+	if (layout == TitleLayout::V1019 && mode != MetalFx::Mode::Off && !resources.buffers.empty()) {
+		ShaderBufferResource v {};
+		std::copy_n(resources.buffers[0].dwords.begin(), 4, v.fields);
+		uint32_t words[TitleConstantBytes / 4] {};
+		constants = v.Base48() != 0 && v.GetSize() >= sizeof(words) &&
+		            Memory::Read(v.Base48(), words, sizeof(words));
+		frame     = ParseTitleFrame(words);
+	}
+	const char* why    = nullptr;
+	const auto  action = DecideTitle(layout, mode, s.sharpen > 0.0f, frame, constants,
+	                                 std::min(pixel.info.images.size(), resources.images.size()),
+	                                 s.adapter.Settings().max_in_w, why);
+	const auto  fail   = [&](const char* reason) {
+		s.title_failed++;
+		s.title_failure = reason;
+		s.history.Reset();
+		Report(s);
+		return false;
+	};
+	if (why != nullptr) {
+		return fail(why);
+	}
+	if (action == TitleAction::Sharpen) {
+		for (size_t i = 0; s.sharpened != nil && i < pixel.info.images.size(); i++) {
+			if (ImageOf(pixel, resources, i) == s.sharpened && !s.feedback) {
+				s.feedback = true;
+				PSM_LOG("sharpen: shader %016llx reads what it drew last: not sharpened",
+				        static_cast<unsigned long long>(pixel.shader_hash));
+			}
+		}
+		s.pending        = !s.feedback;
+		s.pending_target = target;
+		return false;
+	}
+	if (action != TitleAction::Scale) {
+		return false;
+	}
+	id<MTLTexture> motion = ImageOf(pixel, resources, 0), color = ImageOf(pixel, resources, 1), depth = nil;
+	id<MTLTexture> output = AcquireTarget(target);
+	if (color == nil || output == nil || color.width != frame.in_w || color.height != frame.in_h ||
+	    output.width != frame.out_w || output.height != frame.out_h) {
+		return fail("the sizes do not fit");
+	}
+	const bool temporal = mode == MetalFx::Mode::Temporal;
+	if (temporal) {
+		ShaderTextureResource t {};
+		std::copy_n(resources.images[0].dwords.begin(), 8, t.fields);
+		for (const auto& pair: s.depths) {
+			if (pair.color != 0 && pair.color == t.Base40()) {
+				depth = FindSurface(pair.depth);
+			}
+		}
+		if (depth == nil || motion == nil || depth.width != frame.in_w || depth.height != frame.in_h ||
+		    motion.width != frame.in_w || motion.height != frame.in_h) {
+			return fail("no depth or motion of the scene's size");
+		}
+	}
+	for (id<MTLTexture> t: {color, motion, depth, output}) {
+		NoteSampled(t); // a pending fast clear of it first (nil: nothing)
+	}
+	EndEncoders();
+	bool ok = false;
+	if (temporal) {
+		Scaler::TemporalJob job;
+		job.color  = color;
+		job.depth  = depth;
+		job.motion = motion;
+		job.output = output;
+		job.in_w   = frame.in_w;
+		job.in_h   = frame.in_h;
+		const auto& settings = s.adapter.Settings();
+		const auto  w = static_cast<float>(frame.in_w), h = static_cast<float>(frame.in_h);
+		// Jitter in input pixels; motion in UV, previous = uv - motion, with both frames' jitter in it.
+		job.jitter[0]   = settings.jitter_sign * frame.jitter[0] * w;
+		job.jitter[1]   = settings.jitter_sign * frame.jitter[1] * h;
+		job.mv_scale[0] = -settings.mv_sign * w;
+		job.mv_scale[1] = -settings.mv_sign * h;
+		job.mv_bias[0]  = frame.jitter[0] - frame.jitter[2];
+		job.mv_bias[1]  = frame.jitter[1] - frame.jitter[3];
+		job.depth_reversed = settings.depth_reversed;
+		job.auto_exposure  = settings.auto_exposure;
+		job.reset          = s.history.Observe(frame);
+		ok                 = Scaler::Temporal(CommandBuffer(), job);
+	} else {
+		Scaler::SpatialJob job;
+		job.color  = color;
+		job.output = output;
+		job.in_w   = frame.in_w;
+		job.in_h   = frame.in_h;
+		ok         = Scaler::Spatial(CommandBuffer(), job);
+	}
+	if (!ok) {
+		return fail("MetalFX refused");
+	}
+	MarkTargetWritten(target.address);
+	if (s.title_scaled++ == 0) {
+		PSM_LOG("metalfx: shader %016llx drawn by MetalFX (%s), %ux%u -> %ux%u",
+		        static_cast<unsigned long long>(pixel.shader_hash), temporal ? "temporal" : "spatial",
+		        frame.in_w, frame.in_h, frame.out_w, frame.out_h);
+	}
+	s.in_w = frame.in_w, s.in_h = frame.in_h, s.out_w = frame.out_w, s.out_h = frame.out_h;
+	Report(s);
+	return true;
+}
+
+// The depth plane of a draw's colour targets, for the motion vectors' one (KYTY_METALFX=temporal).
+static void NoteTargets(State& s, const PassInfo& pass) {
+	if (!pass.depth.bound || pass.color_mask == 0) {
+		return;
+	}
+	const auto first = pass.color[static_cast<size_t>(__builtin_ctz(pass.color_mask))].surface.address;
+	const auto depth = pass.depth.surface.address;
+	if (s.seen_depth == depth && s.seen_color == (first ^ pass.color_mask)) {
+		return;
+	}
+	s.seen_depth = depth;
+	s.seen_color = first ^ pass.color_mask;
+	for (const auto& color: pass.color) {
+		if (!color.bound) {
+			continue;
+		}
+		auto* slot = std::find_if(s.depths.begin(), s.depths.end(),
+		                          [&](const auto& d) { return d.color == color.surface.address; });
+		if (slot == s.depths.end()) {
+			slot = &s.depths[s.next_depth++ % s.depths.size()];
+		}
+		*slot = {color.surface.address, depth};
+	}
+}
+
+bool BeforeDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
                 const PassInfo& pass) {
 	auto& s     = *g_state;
 	s.input_ref = {};
-	if (pixel.shader_hash != s.input_hash) {
+	s.pending   = false;
+	if (s.input && pixel.shader_hash == s.input_hash) {
+		InputDraw(pixel, resources, pass);
+		return false;
+	}
+	if (!s.titles) {
+		return false;
+	}
+	if (const auto layout = s.title.Of(pixel.shader_hash); layout != TitleLayout::None) {
+		return TitleDraw(layout, pixel, resources, pass);
+	}
+	if (s.adapter.Settings().mode == MetalFx::Mode::Temporal) {
+		NoteTargets(s, pass);
+	}
+	return false;
+}
+
+void AfterDraw() {
+	if (g_state == nullptr || !g_state->pending) {
 		return;
 	}
+	auto& s   = *g_state;
+	s.pending = false;
+	EndEncoders();
+	id<MTLTexture> output = AcquireTarget(s.pending_target);
+	if (output != nil && Scaler::Sharpen(CommandBuffer(), output, s.sharpen)) {
+		MarkTargetWritten(s.pending_target.address);
+		s.sharpened = output;
+		if (s.title_sharpened++ == 0) {
+			PSM_LOG("sharpen: the title's upscaled picture, %lux%lu, strength %.2f",
+			        static_cast<unsigned long>(output.width), static_cast<unsigned long>(output.height),
+			        static_cast<double>(s.sharpen));
+		}
+	}
+	Report(s);
+}
+
+static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
+                      const PassInfo& pass) {
+	auto& s = *g_state;
 	// One colour target, larger than one of the images.
 	if (pass.color_mask == 0 || (pass.color_mask & (pass.color_mask - 1)) != 0) {
 		s.input_skips++;
@@ -389,21 +603,26 @@ void Init() {
 	uint64_t   hash     = 0;
 	int        index    = -1;
 	const bool pass     = settings.mode != MetalFx::Mode::Off && ParseInputPass(std::getenv("KYTY_METALFX_PASS"), hash, index);
-	if (!settings.log && !pass) {
-		if (settings.mode != MetalFx::Mode::Off) {
-			PSM_LOG("metalfx: KYTY_METALFX is set without a pass this renderer knows (KYTY_METALFX_UE, "
-			        "KYTY_METALFX_PASS=<hash>:input): off");
-		}
+	const auto sharp  = Sharpen::ParseConfig(std::getenv("KYTY_SHARPEN"));
+	// A title's own upscale pass, unless another one is named.
+	const bool titles = !pass && !settings.log && (settings.mode != MetalFx::Mode::Off || sharp.on);
+	if (!settings.log && !pass && !titles) {
 		return;
 	}
 	const Scaler::Order order {.blit_begin    = Sync::OnBlitEncoderBegin,
 	                           .blit_end      = Sync::OnBlitEncoderEnd,
 	                           .compute_begin = Sync::OnComputeEncoderBegin,
-	                           .compute_end   = Sync::OnComputeEncoderEnd};
+	                           .compute_end   = Sync::OnComputeEncoderEnd,
+	                           .render_begin  = Sync::OnRenderEncoderBegin,
+	                           .render_end    = Sync::OnRenderEncoderEnd};
 	Scaler::Init(Device(), order);
 	g_state          = new State(settings);
-	const auto sharp = Sharpen::ParseConfig(std::getenv("KYTY_SHARPEN"));
 	g_state->sharpen = sharp.on ? sharp.strength : 0.0f;
+	if (titles) {
+		g_state->title  = ParseTitlePass(std::getenv("KYTY_METALFX_PASS"));
+		g_state->titles = true;
+		g_draws         = true;
+	}
 	if (settings.log) {
 		Compute::SetDispatchHook(OnDispatch);
 	}

@@ -1,0 +1,54 @@
+// psmetal conformance: KYTY_METALFX=spatial in place of a title's own upscale pass (psm_upscale.h): here the test
+// program ps_upscale, which binds what such a pass binds and draws green. Own process: the words are read once.
+// psm-src: tests/psm/conf/conf_host.mm
+#include "conf/conf_case.h"
+
+#include <cstdlib>
+using namespace Conf;
+
+static const bool g_env = [] {
+	setenv("KYTY_METALFX", "spatial", 1);
+	setenv("KYTY_METALFX_PASS", "78763e11c67e87f0:1019", 1);
+	return true;
+}();
+
+static Image Pass(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, const char* name) {
+	// The scene: grey on the left, white on the right.
+	std::vector<uint32_t> px(size_t {in_w} * in_h);
+	for (size_t i = 0; i < px.size(); i++) px[i] = i % in_w < in_w / 2 ? 0xff404040u : 0xffffffffu;
+	const uint64_t scene = Upload(px.data(), px.size() * 4, 65536), motion = Alloc(size_t {in_w} * in_h * 4, 65536);
+	uint32_t       constants[16] {};
+	constants[4] = out_w, constants[5] = out_h, constants[6] = in_w, constants[7] = in_h, constants[11] = 1, constants[13] = 1;
+	const uint64_t cb = Upload(constants, sizeof(constants), 256);
+	const auto     t  = NewTarget(out_w, out_h, Rgba16F);
+	Cmd            c  = Begin(t);
+	c.Vs(CONF_VS(vs_full), W({0.0f}));
+	c.Ps(CONF_PS(ps_upscale), Words({W(BufferSharp(cb, 16, 4, F32x4_FLOAT)), W(TextureSharp(motion, in_w, in_h, F8888_UNORM, 0)),
+	                                 W(TextureSharp(scene, in_w, in_h, F8888_UNORM, 0)), W(SamplerSharp(false))}));
+	c.DrawAuto(3);
+	return Render(c, t, name);
+}
+
+// The scene, scaled: not the pass's own green.
+PSM_TEST(upscale_spatial_replaces_the_pass) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	PSM_CHECK(g_env);
+	const auto img = Pass(128, 72, 256, 144, "upscale_spatial");
+	if (NearPixel(img.At(40, 70), {{0, 1, 0, 1}}, 0.01f)) { // this GPU has no MetalFX: the pass itself
+		PsmTest::Skipped() = true;
+		return;
+	}
+	EXPECT_RECT(img, 8, 8, 110, 136, {{0.251f, 0.251f, 0.251f, 1}}, 0.02f);
+	EXPECT_RECT(img, 146, 8, 248, 136, {{1, 1, 1, 1}}, 0.02f);
+}
+
+// No real upscale (a loading screen's 1:1 pass): the pass draws.
+PSM_TEST(upscale_leaves_other_sizes_alone) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	EXPECT_ALL(Pass(128, 72, 128, 72, "upscale_same_size"), {{0, 1, 0, 1}});
+}
+
+static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
+int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

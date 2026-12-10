@@ -148,6 +148,20 @@
 	exp mrt0 v4, v5, v6, v7 done vm
 	s_endpgm
 
+//@ ps_upscale   s[0:3] V# constants, s[4:11] T# motion, s[12:19] T# colour, s[20:23] S#: the bindings of an upscale pass; draws green
+	s_buffer_load_dword s24, s[0:3], 0x34
+	v_mov_b32_e32 v2, 0.5
+	v_mov_b32_e32 v3, 0.5
+	image_sample_lz v[4:7], v[2:3], s[4:11], s[20:23] dmask:0xf dim:SQ_RSRC_IMG_2D
+	image_sample_lz v[8:11], v[2:3], s[12:19], s[20:23] dmask:0xf dim:SQ_RSRC_IMG_2D
+	v_cvt_f32_u32_e32 v12, s24
+	v_add_f32_e32 v4, v4, v8
+	v_add_f32_e32 v4, v4, v12
+	v_mul_f32_e32 v0, 0, v4
+	v_mov_b32_e32 v1, 1.0
+	exp mrt0 v0, v1, v0, v1 done vm
+	s_endpgm
+
 //@ ps_kill   discards where the pixel's x is odd; s[0:3] colour (SPI_PS_INPUT POS_X -> v2)
 	v_cvt_u32_f32_e32 v4, v2
 	v_and_b32_e32 v4, 1, v4

@@ -32,6 +32,8 @@ struct Order {
 	void (*blit_end)(id<MTLBlitCommandEncoder>)         = nullptr;
 	void (*compute_begin)(id<MTLComputeCommandEncoder>) = nullptr;
 	void (*compute_end)(id<MTLComputeCommandEncoder>)   = nullptr;
+	void (*render_begin)(id<MTLRenderCommandEncoder>)   = nullptr;
+	void (*render_end)(id<MTLRenderCommandEncoder>)     = nullptr;
 };
 void Init(id<MTLDevice> device, const Order& order);
 
@@ -41,6 +43,7 @@ struct TemporalJob {
 	uint32_t in_w = 0, in_h = 0;
 	float    jitter[2] {};   // in input pixels
 	float    mv_scale[2] {}; // the motion texture's values -> input pixels to the previous position
+	float    mv_bias[2] {};  // taken off the motion texture's values first (the jitter in them)
 	bool     depth_reversed = false;
 	bool     reset          = false;
 	bool     auto_exposure  = false;
@@ -59,7 +62,7 @@ struct SpatialJob {
 // not take: logged once); the caller keeps the game's own pass.
 bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job);
 bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job);
-// Sharpens `texture` in place (a copy of it is read). Needs ShaderWrite, RGBA16F or RG11B10F.
+// Sharpens `texture` in place (a copy of it is read). RGBA16F or RG11B10F, RenderTarget or ShaderWrite.
 bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength);
 
 // A private texture of the scaler, one for each format, size and usage (and slot); kept until it

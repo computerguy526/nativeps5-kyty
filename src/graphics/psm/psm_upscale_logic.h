@@ -258,6 +258,118 @@ private:
 	return hash != 0 && end != value && MetalFx::ParseInputSuffix(end, index);
 }
 
+// --- a title's own temporal upscale pass (metalfx.cpp KNOWN_PASSES) --------------------------------
+// A draw from the scene size to the output size, before the post-processing and the HUD. KYTY_SHARPEN
+// sharpens what it drew; KYTY_METALFX=spatial|temporal draws it with MetalFX instead (layout 1019).
+
+enum class TitleLayout : uint8_t { None, V1019, V1007 };
+
+struct TitlePass {
+	uint64_t    hash   = 0; // 0: the passes known by name
+	TitleLayout layout = TitleLayout::None;
+
+	// What a draw with this pixel program is.
+	[[nodiscard]] TitleLayout Of(uint64_t program) const {
+		if (hash != 0) {
+			return program == hash ? layout : TitleLayout::None;
+		}
+		return Known(program);
+	}
+	[[nodiscard]] static TitleLayout Known(uint64_t program) {
+		return program == 0x2936e5eca99d75e7ull   ? TitleLayout::V1019
+		       : program == 0x5a34b303576ee324ull ? TitleLayout::V1007
+		                                          : TitleLayout::None;
+	}
+};
+
+// KYTY_METALFX_PASS=<hash>[:1019|:1007]; another form names no pass of this kind.
+[[nodiscard]] inline TitlePass ParseTitlePass(const char* value) {
+	TitlePass pass;
+	if (value == nullptr || *value == '\0') {
+		return pass;
+	}
+	char* end   = nullptr;
+	pass.hash   = std::strtoull(value, &end, 16);
+	if (pass.hash == 0 || end == value) {
+		pass.hash = ~0ull; // ("auto": no draw)
+		return pass;
+	}
+	if (*end == '\0') {
+		pass.layout = TitlePass::Known(pass.hash);
+		pass.layout = pass.layout != TitleLayout::None ? pass.layout : TitleLayout::V1007;
+	} else if (std::strcmp(end, ":1019") == 0) {
+		pass.layout = TitleLayout::V1019;
+	} else if (std::strcmp(end, ":1007") == 0) {
+		pass.layout = TitleLayout::V1007;
+	}
+	return pass;
+}
+
+// The pass's constants, layout 1019.
+struct TitleFrame {
+	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0, frame = 0;
+	float    jitter[4] {}; // UV: this frame's, the last one's
+	bool     motion = false;
+};
+inline constexpr size_t TitleConstantBytes = 56;
+
+[[nodiscard]] inline TitleFrame ParseTitleFrame(const uint32_t (&words)[TitleConstantBytes / 4]) {
+	TitleFrame f;
+	std::memcpy(f.jitter, words, sizeof(f.jitter));
+	f.out_w  = words[4];
+	f.out_h  = words[5];
+	f.in_w   = words[6];
+	f.in_h   = words[7];
+	f.frame  = words[11];
+	f.motion = words[13] != 0;
+	return f;
+}
+
+// Whether MetalFX starts again from this frame: its frames are not one after the other, or a size changed.
+class TitleHistory {
+public:
+	[[nodiscard]] bool Observe(const TitleFrame& f) {
+		const bool reset = !m_any || f.frame != m_last.frame + 1u || f.in_w != m_last.in_w ||
+		                   f.in_h != m_last.in_h || f.out_w != m_last.out_w || f.out_h != m_last.out_h;
+		m_last = f;
+		m_any  = true;
+		return reset;
+	}
+	void Reset() { m_any = false; }
+
+private:
+	TitleFrame m_last;
+	bool       m_any = false;
+};
+
+enum class TitleAction : uint8_t { Draw, Sharpen, Scale };
+
+// images: how many the draw binds. constants: they could be read. `why` is set for a Draw that
+// KYTY_METALFX wanted otherwise.
+[[nodiscard]] inline TitleAction DecideTitle(TitleLayout layout, MetalFx::Mode mode, bool sharpen,
+                                             const TitleFrame& f, bool constants, size_t images,
+                                             uint32_t max_in_w, const char*& why) {
+	why = nullptr;
+	if (layout == TitleLayout::None) {
+		return TitleAction::Draw;
+	}
+	if (mode == MetalFx::Mode::Off) {
+		return sharpen ? TitleAction::Sharpen : TitleAction::Draw;
+	}
+	if (layout != TitleLayout::V1019) {
+		why = "this pass's layout is not in this renderer";
+	} else if (!constants || images < 2) {
+		why = "a binding is missing";
+	} else if (!MetalFx::UpscaleSizesOk(f.in_w, f.in_h, f.out_w, f.out_h, max_in_w, false)) {
+		why = "no upscale";
+	} else if (mode == MetalFx::Mode::Temporal && !f.motion) {
+		why = "no motion vectors this frame";
+	} else {
+		return TitleAction::Scale;
+	}
+	return TitleAction::Draw;
+}
+
 } // namespace Libs::Graphics::Psm::Upscale
 
 #endif // KYTY_GRAPHICS_PSM_UPSCALE_LOGIC_H_

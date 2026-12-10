@@ -37,6 +37,8 @@ struct State {
 	id<MTLFence>                fence = nil;
 	id<MTLBuffer>               word  = nil; // what the ordering encoders write
 	id<MTLComputePipelineState> cas   = nil;
+	id<MTLComputePipelineState> bias  = nil;
+	id<MTLRenderPipelineState>  cas_target[2] = {}; // RGBA16F, RG11B10F
 	bool                        cas_failed = false;
 	std::vector<Entry>          entries;
 	std::vector<ScratchTexture> scratch;
@@ -55,10 +57,7 @@ NSString* const g_cas_source =
      "static float3 ToT(float3 x, float peak) { return 2.0f * x / (x + peak); }\n"
      "static float Max3(float3 v) { return max(v.r, max(v.g, v.b)); }\n"
      "static float Min3(float3 v) { return min(v.r, min(v.g, v.b)); }\n"
-     "kernel void psm_cas(texture2d<float, access::read> src [[texture(0)]],\n"
-     "                    texture2d<float, access::write> dst [[texture(1)]],\n"
-     "                    constant float& strength [[buffer(0)]],\n"
-     "                    uint2 p [[thread_position_in_grid]]) {\n"
+     "static float4 Cas(texture2d<float, access::read> src, float strength, uint2 p) {\n"
      "  const uint2 lim = uint2(src.get_width() - 1u, src.get_height() - 1u);\n"
      "  const float4 c4 = src.read(p);\n"
      "  const float3 c = c4.rgb;\n"
@@ -72,7 +71,7 @@ NSString* const g_cas_source =
      "  const float3 sum = c + n + s + e + w;\n"
      "  const uint3 bits = as_type<uint3>(sum) & 0x7f800000u;\n" // the finite test, fast math or not
      "  if (!(peak > 0.0f && peak <= 65504.0f && low >= 0.0f) || any(bits == 0x7f800000u)) {\n"
-     "    dst.write(c4, p); return; }\n"
+     "    return c4; }\n"
      "  const float3 tc = ToT(c, peak), tn = ToT(n, peak), ts = ToT(s, peak), te = ToT(e, peak), tw = ToT(w, peak);\n"
      "  const float3 mn = min(tc, min(min(tn, ts), min(te, tw)));\n"
      "  const float3 mx = max(tc, max(max(tn, ts), max(te, tw)));\n"
@@ -81,7 +80,27 @@ NSString* const g_cas_source =
      "  const float3 tv = clamp(tc + gain * (tc - mean), mn, mx);\n"
      "  float3 v = clamp(peak * tv / (2.0f - tv), lo, hi);\n"
      "  v = select(v, c, tv == tc);\n"
-     "  dst.write(float4(v, c4.a), p);\n"
+     "  return float4(v, c4.a);\n"
+     "}\n"
+     "kernel void psm_cas(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                    texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                    constant float& strength [[buffer(0)]],\n"
+     "                    uint2 p [[thread_position_in_grid]]) {\n"
+     "  dst.write(Cas(src, strength, p), p);\n"
+     "}\n"
+     "kernel void psm_mv(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                   texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                   constant float2& bias [[buffer(0)]],\n"
+     "                   uint2 p [[thread_position_in_grid]]) {\n"
+     "  dst.write(float4(src.read(p).xy - bias, 0.0f, 0.0f), p);\n"
+     "}\n"
+     "vertex float4 psm_cas_vertex(uint i [[vertex_id]]) {\n"
+     "  return float4(i == 1u ? 3.0f : -1.0f, i == 2u ? 3.0f : -1.0f, 0.0f, 1.0f);\n"
+     "}\n"
+     "fragment float4 psm_cas_fragment(float4 at [[position]],\n"
+     "                                 texture2d<float, access::read> src [[texture(0)]],\n"
+     "                                 constant float& strength [[buffer(0)]]) {\n"
+     "  return Cas(src, strength, uint2(at.xy));\n"
      "}\n";
 
 bool CasReady() {
@@ -94,6 +113,22 @@ bool CasReady() {
 		id<MTLFunction> function = [library newFunctionWithName:@"psm_cas"];
 		if (function != nil) {
 			s.cas = [s.device newComputePipelineStateWithFunction:function error:&error];
+		}
+		function = [library newFunctionWithName:@"psm_mv"];
+		s.bias   = function != nil ? [s.device newComputePipelineStateWithFunction:function error:&error] : nil;
+		if (s.bias == nil) {
+			s.cas = nil;
+		}
+		for (int i = 0; i < 2 && s.cas != nil; i++) {
+			auto* d                            = [MTLRenderPipelineDescriptor new];
+			d.label                            = @"sharpen";
+			d.vertexFunction                   = [library newFunctionWithName:@"psm_cas_vertex"];
+			d.fragmentFunction                 = [library newFunctionWithName:@"psm_cas_fragment"];
+			d.colorAttachments[0].pixelFormat  = i == 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float;
+			s.cas_target[i] = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
+			if (s.cas_target[i] == nil) {
+				s.cas = nil;
+			}
 		}
 		if (s.cas == nil) {
 			s.cas_failed = true;
@@ -206,9 +241,33 @@ void EncodeCas(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to, 
 	s.stats.sharpened++;
 }
 
-bool SharpenFits(id<MTLTexture> t) {
-	return Flat(t) && t.width >= 2 && t.height >= 2 && (t.usage & MTLTextureUsageShaderWrite) != 0 &&
+bool SharpenFits(id<MTLTexture> t, MTLTextureUsage usage = MTLTextureUsageShaderWrite) {
+	return Flat(t) && t.width >= 2 && t.height >= 2 && (t.usage & usage) != 0 &&
 	       (t.pixelFormat == MTLPixelFormatRGBA16Float || t.pixelFormat == MTLPixelFormatRG11B10Float);
+}
+
+// The same over a render target (a texture without ShaderWrite, which keeps its compression).
+void DrawCas(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to, float strength) {
+	auto& s                        = S();
+	auto* rp                       = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture     = to;
+	rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+	encoder.label                       = @"sharpen";
+	if (s.order.render_begin != nullptr) {
+		s.order.render_begin(encoder);
+	}
+	[encoder waitForFence:s.fence beforeStages:MTLRenderStageFragment];
+	[encoder setRenderPipelineState:s.cas_target[to.pixelFormat == MTLPixelFormatRGBA16Float ? 0 : 1]];
+	[encoder setFragmentTexture:from atIndex:0];
+	[encoder setFragmentBytes:&strength length:sizeof(strength) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	if (s.order.render_end != nullptr) {
+		s.order.render_end(encoder);
+	}
+	[encoder endEncoding];
+	s.stats.sharpened++;
 }
 
 // Where the scaler writes: `output` itself, or (no usage for it, or sharpened afterwards) a texture
@@ -350,15 +409,40 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 		}
 		return Refuse();
 	}
+	const bool     biased = job.mv_bias[0] != 0.0f || job.mv_bias[1] != 0.0f;
+	id<MTLTexture> motion = job.motion;
+	if (biased) {
+		motion = CasReady() ? Scratch(job.motion.pixelFormat, job.motion.width, job.motion.height,
+		                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		                                  scaler.motionTextureUsage,
+		                              3)
+		                    : nil;
+		if (motion == nil) {
+			return Refuse();
+		}
+	}
 	const bool sharpen = job.sharpen > 0.0f && SharpenFits(job.output) && CasReady();
 	id<MTLTexture> target = TargetOf(job.output, scaler.outputTextureUsage, sharpen);
 	if (target == nil) {
 		return Refuse();
 	}
 	Before(cb);
+	if (biased) {
+		id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+		compute.label                        = @"scaler: motion";
+		[compute waitForFence:s.fence];
+		[compute setComputePipelineState:s.bias];
+		[compute setTexture:job.motion atIndex:0];
+		[compute setTexture:motion atIndex:1];
+		[compute setBytes:job.mv_bias length:sizeof(job.mv_bias) atIndex:0];
+		[compute dispatchThreads:MTLSizeMake(motion.width, motion.height, 1)
+		   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[compute updateFence:s.fence];
+		[compute endEncoding];
+	}
 	scaler.colorTexture       = job.color;
 	scaler.depthTexture       = job.depth;
-	scaler.motionTexture      = job.motion;
+	scaler.motionTexture      = motion;
 	scaler.outputTexture      = target;
 	scaler.inputContentWidth  = job.in_w;
 	scaler.inputContentHeight = job.in_h;
@@ -444,10 +528,13 @@ bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job) {
 
 bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength) {
 	auto& s = S();
-	if (cb == nil || s.fence == nil || !(strength > 0.0f) || !SharpenFits(texture) || !CasReady()) {
-		return false;
+	const bool drawn = SharpenFits(texture, MTLTextureUsageRenderTarget);
+	if (cb == nil || s.fence == nil || !(strength > 0.0f) || (!drawn && !SharpenFits(texture)) ||
+	    !CasReady()) {
+		return Refuse();
 	}
 	s.calls++;
+	Sweep();
 	id<MTLTexture> copy = Scratch(texture.pixelFormat, texture.width, texture.height,
 	                              MTLTextureUsageShaderRead, 1);
 	if (copy == nil) {
@@ -472,7 +559,11 @@ bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength) {
 		s.order.blit_end(blit);
 	}
 	[blit endEncoding];
-	EncodeCas(cb, copy, texture, strength);
+	if (drawn) {
+		DrawCas(cb, copy, texture, strength);
+	} else {
+		EncodeCas(cb, copy, texture, strength);
+	}
 	return true;
 }
 

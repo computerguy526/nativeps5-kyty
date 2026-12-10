@@ -10,9 +10,13 @@
 //   KYTY_SHARPEN=cas[:<strength>]: sharpens what that wrote.
 //   KYTY_METALFX=spatial|temporal + KYTY_METALFX_PASS=<hash>:input[:<image>]: the spatial scaler
 //       takes a draw's scene image to the size of its target.
+//   KYTY_SHARPEN=cas[:<strength>] without KYTY_METALFX: sharpens what a title's own temporal upscale
+//       pass drew (before its post-processing and HUD). The pass: the ones metalfx.cpp knows, or
+//       KYTY_METALFX_PASS=<hash>[:1019|:1007].
+//   KYTY_METALFX=spatial|temporal: MetalFX in place of that pass's draw (layout 1019).
 //
 // Not here: KYTY_METALFX_PASS of the other forms, _COMPUTE_PASS, _REACTIVE*, _FG*, _JITTER, _CYCLE, _FIND, and
-// KYTY_SHARPEN on a title's own upscale pass.
+// KYTY_METALFX on a pass of layout 1007.
 //
 // Recording thread.
 
@@ -37,8 +41,11 @@ void Init();
 
 // psm_draw, before it resolves the pixel stage's resources (they read what this made).
 [[nodiscard]] bool DrawActive() noexcept;
-void               BeforeDraw(const ShaderRecompiler::IR::CompiledShaderInfo& pixel,
+// True: the draw has been made another way, it is not encoded.
+[[nodiscard]] bool BeforeDraw(const ShaderRecompiler::IR::CompiledShaderInfo& pixel,
                               const ShaderRecompiler::IR::ResourceSnapshot& resources, const PassInfo& pass);
+// After a draw BeforeDraw let through was encoded (ends the pass when it has something to add).
+void AfterDraw();
 
 // "metalfx <n> evals ..." per interval; 0: nothing to say.
 int FormatStats(char* out, int size);

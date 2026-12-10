@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_upscale_logic.h"
 #include "psm_test.h"
 
+#include <bit>
 #include <cstring>
 #include <map>
 #include <string>
@@ -322,6 +323,35 @@ PSM_TEST(sharpen_is_the_shipped_kernel) {
 	});
 }
 
+// A render target (no ShaderWrite) is sharpened by a draw: the same picture.
+PSM_TEST(sharpen_draws_over_a_target) {
+	if (!Ready()) {
+		return;
+	}
+	constexpr uint32_t W = 61, H = 37;
+	std::vector<float> rgba(W * H * 4);
+	uint32_t           seed = 777;
+	for (auto& v: rgba) {
+		seed = seed * 1664525u + 1013904223u;
+		v    = static_cast<float>((seed >> 16u) & 0x3ffu) / 64.0f;
+	}
+	id<MTLTexture> t = Make(MTLPixelFormatRGBA16Float, W, H, Drawn);
+	__block bool   ok = false;
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, t, rgba);
+		ok = Scaler::Sharpen(cb, t, 0.8f);
+	});
+	PSM_CHECK(ok);
+	const auto got = ReadBack(t), want = Sharpen::CasReference(rgba.data(), W, H, 0.8f);
+	double     worst = 0.0, moved = 0.0;
+	for (size_t i = 0; i < got.size(); i++) {
+		worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+		moved = std::max(moved, std::fabs(static_cast<double>(rgba[i]) - want[i]));
+	}
+	PSM_CHECK(worst < 0.02);
+	PSM_CHECK(moved > 1.0);
+}
+
 PSM_TEST(what_metalfx_does_not_take_is_refused) {
 	if (!Ready()) {
 		return;
@@ -387,6 +417,72 @@ PSM_TEST(off_without_the_words) {
 	PSM_CHECK(Upscale::ParseInputPass("67008a703cf06422:input", hash, index) && hash == 0x67008a703cf06422ull && index == -1);
 	PSM_CHECK(Upscale::ParseInputPass("a1:input:3", hash, index) && index == 3);
 	PSM_CHECK(!Upscale::ParseInputPass("a1:blit", hash, index) && !Upscale::ParseInputPass(nullptr, hash, index));
+}
+
+// --- a title's own upscale pass ------------------------------------------------------------------
+PSM_TEST(the_pass_is_the_known_one_or_the_named_one) {
+	using Upscale::TitleLayout;
+	const auto known = Upscale::ParseTitlePass(nullptr);
+	PSM_CHECK(known.Of(0x2936e5eca99d75e7ull) == TitleLayout::V1019 && known.Of(0x5a34b303576ee324ull) == TitleLayout::V1007);
+	PSM_CHECK(known.Of(0xabc) == TitleLayout::None && known.Of(0) == TitleLayout::None);
+	const auto named = Upscale::ParseTitlePass("abc:1019");
+	PSM_CHECK(named.Of(0xabc) == TitleLayout::V1019 && named.Of(0x2936e5eca99d75e7ull) == TitleLayout::None);
+	PSM_CHECK(Upscale::ParseTitlePass("abc").Of(0xabc) == TitleLayout::V1007);
+	PSM_CHECK(Upscale::ParseTitlePass("2936e5eca99d75e7").Of(0x2936e5eca99d75e7ull) == TitleLayout::V1019);
+	for (const char* other: {"abc:blit", "abc:input", "abc:playroom", "auto"}) {
+		const auto pass = Upscale::ParseTitlePass(other);
+		PSM_CHECK(pass.Of(0xabc) == TitleLayout::None && pass.Of(0x2936e5eca99d75e7ull) == TitleLayout::None);
+	}
+}
+
+PSM_TEST(what_a_draw_of_the_pass_becomes) {
+	using Upscale::TitleAction;
+	using Upscale::TitleLayout;
+	using MetalFx::Mode;
+	uint32_t words[Upscale::TitleConstantBytes / 4] {};
+	words[0] = std::bit_cast<uint32_t>(0.25f), words[3] = std::bit_cast<uint32_t>(-0.5f);
+	words[4] = 1920, words[5] = 1080, words[6] = 1280, words[7] = 720, words[11] = 77, words[13] = 1;
+	const auto f = Upscale::ParseTitleFrame(words);
+	PSM_CHECK(f.out_w == 1920 && f.out_h == 1080 && f.in_w == 1280 && f.in_h == 720 && f.frame == 77 && f.motion);
+	PSM_CHECK(f.jitter[0] == 0.25f && f.jitter[3] == -0.5f);
+	const char* why  = nullptr;
+	const auto  what = [&](TitleLayout l, Mode m, bool sharpen, const Upscale::TitleFrame& frame, bool constants = true, size_t images = 3) {
+		return Upscale::DecideTitle(l, m, sharpen, frame, constants, images, 1920, why);
+	};
+	PSM_CHECK(what(TitleLayout::None, Mode::Spatial, true, f) == TitleAction::Draw && why == nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Off, false, f) == TitleAction::Draw && why == nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Off, true, {}, false) == TitleAction::Sharpen); // needs no constants
+	PSM_CHECK(what(TitleLayout::V1007, Mode::Off, true, {}, false) == TitleAction::Sharpen);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, true, f) == TitleAction::Scale);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Temporal, false, f) == TitleAction::Scale);
+	PSM_CHECK(what(TitleLayout::V1007, Mode::Spatial, false, f) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, f, false) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, f, true, 1) == TitleAction::Draw && why != nullptr);
+	auto still = f;
+	still.motion = false;
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Temporal, false, still) == TitleAction::Draw && why != nullptr);
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, still) == TitleAction::Scale);
+	auto same = f;
+	same.in_w = 1920, same.in_h = 1080; // a loading screen's 1:1 pass
+	PSM_CHECK(what(TitleLayout::V1019, Mode::Spatial, false, same) == TitleAction::Draw && why != nullptr);
+}
+
+PSM_TEST(the_history_starts_again_at_a_gap_or_a_size) {
+	Upscale::TitleHistory h;
+	Upscale::TitleFrame   f;
+	f.in_w = 1280, f.in_h = 720, f.out_w = 1920, f.out_h = 1080, f.frame = 10;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 11;
+	PSM_CHECK(!h.Observe(f));
+	f.frame = 13;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 14, f.in_w = 960, f.in_h = 540;
+	PSM_CHECK(h.Observe(f));
+	f.frame = 15;
+	PSM_CHECK(!h.Observe(f));
+	h.Reset();
+	f.frame = 16;
+	PSM_CHECK(h.Observe(f));
 }
 
 PSM_TEST(the_accumulate_pass_of_fsr3_is_replaced) {
