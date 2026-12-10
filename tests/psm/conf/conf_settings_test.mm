@@ -4,6 +4,7 @@
 // psm-src: tests/psm/conf/conf_host.mm
 #include "conf/conf_case.h"
 
+#include <bit>
 #include <cstdlib>
 #include <fstream>
 #include <unistd.h>
@@ -18,10 +19,10 @@ static const bool g_env = [] {
 	std::ofstream(dir + "/conf_scenery.tsv") << "start\tflowers=0\n"
 	                                            "skip\tmeadow\tflowers\t6c543f3821342b4e\t9d58c4cd669c03d9\tn=6\n" // vs_pull, ps_tex
 	                                            "skip\tcave\tflowers\t6c543f3821342b4e\t-\n";
-	std::ofstream(dir + "/conf_foliage.tsv") << "steps\t*\te7fa93a021eabf38\t-\t92\n"; // vs_wind
+	std::ofstream(dir + "/conf_foliage.tsv") << "steps\t*\t6ac738faee4a483d\t-\t92\t100\n"; // vs_wind
 	setenv("KYTY_SCENE_SKIP_FILE", (dir + "/conf_scenery.tsv").c_str(), 1);
 	setenv("KYTY_FOLIAGE_FILE", (dir + "/conf_foliage.tsv").c_str(), 1);
-	setenv("KYTY_WIND_STEPS", "2", 1);
+	setenv("KYTY_WIND_STEPS", "off", 1);
 	unsetenv("NPS5_PSM_LODSTATS");
 	return true;
 }();
@@ -83,16 +84,19 @@ PSM_TEST(settings_flowers_off) {
 	EXPECT_PX(img, 1, 17, {{0.2f, 0.2f, 0.2f, 1}});
 }
 
-// KYTY_WIND_STEPS: the listed program reads 2 where the game says 4; the game's buffer and every other program stay.
-PSM_TEST(settings_wind_steps) {
+// KYTY_WIND_STEPS=off, no sway: the listed program reads 1 for the count and 0 for the factor; the game's buffer and
+// every other program stay as they are.
+PSM_TEST(settings_no_sway) {
 	CONF_START();
 	PSM_CHECK(Flip());
-	std::vector<uint32_t> constants(64, 4u);
-	const uint64_t        cb = Upload(constants.data(), 256, 256);
-	const uint64_t        quad = Quad(-0.25f, -1, 0.25f, 1);
-	const auto            user = Words({W(BufferSharp(quad, 32, 6, F32x4_FLOAT)), W(BufferSharp(cb, 16, 16, F32x4_FLOAT))});
-	const auto            a = NewTarget(64, 16), b = NewTarget(64, 16);
-	const auto            draw = [&](const Cmd::Target& t, uint64_t vs, const char* name) {
+	std::vector<uint32_t> constants(64, 0u);
+	constants[92 / 4]   = 4;
+	constants[100 / 4]  = std::bit_cast<uint32_t>(0.5f);
+	const uint64_t cb   = Upload(constants.data(), 256, 256);
+	const uint64_t quad = Quad(-0.25f, -1, 0.25f, 1);
+	const auto     user = Words({W(BufferSharp(quad, 32, 6, F32x4_FLOAT)), W(BufferSharp(cb, 16, 16, F32x4_FLOAT))});
+	const auto     a = NewTarget(64, 16), b = NewTarget(64, 16);
+	const auto     draw = [&](const Cmd::Target& t, uint64_t vs, const char* name) {
 		Cmd c = Begin(t);
 		Fill(c, {{1, 0, 0, 1}});
 		c.Vs(vs, user);
@@ -100,11 +104,16 @@ PSM_TEST(settings_wind_steps) {
 		c.DrawAuto(6);
 		return Render(c, t, name);
 	};
-	const auto wind = draw(a, CONF_VS(vs_wind), "settings_wind_steps");
-	EXPECT_RECT(wind, 16, 0, 48, 16, {{0, 1, 0, 1}}); // +-0.25 x 2
-	EXPECT_RECT(wind, 0, 0, 16, 16, {{1, 0, 0, 1}});
-	EXPECT_RECT(wind, 48, 0, 64, 16, {{1, 0, 0, 1}});
-	EXPECT_ALL(draw(b, CONF_VS(vs_wind_other), "settings_wind_other"), {{0, 1, 0, 1}});
+	const auto still = draw(a, CONF_VS(vs_wind), "settings_no_sway");
+	EXPECT_RECT(still, 24, 0, 40, 16, {{0, 1, 0, 1}}); // +-0.25, upright
+	EXPECT_RECT(still, 0, 0, 24, 16, {{1, 0, 0, 1}});
+	EXPECT_RECT(still, 40, 0, 64, 16, {{1, 0, 0, 1}});
+	const auto other = draw(b, CONF_VS(vs_wind_other), "settings_sway"); // +-1, leaning
+	EXPECT_PX(other, 4, 0, {{1, 0, 0, 1}});
+	EXPECT_PX(other, 32, 0, {{0, 1, 0, 1}});
+	EXPECT_PX(other, 4, 15, {{0, 1, 0, 1}});
+	EXPECT_PX(other, 60, 15, {{1, 0, 0, 1}});
+	PSM_EQ(HostAs<uint32_t>(cb)[92 / 4], 4u);
 }
 
 // Without NPS5_PSM_LODSTATS a GET_LOD_STATS leaves its buffer alone: "no data yet".
