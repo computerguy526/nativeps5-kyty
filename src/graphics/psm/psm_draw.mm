@@ -507,25 +507,62 @@ void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const 
 	}
 }
 
-// NPS5_PSM_DRAWLOG=n: the first n draws, one line each.
-void LogDraw(const HW::UserConfig& ucfg, const DrawArgs& args, const DrawState& d, bool ps,
-             const ActivePass& active, const char* what) {
-	static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0);
-	if (left <= 0) {
-		return;
+// NPS5_PSM_DRAWLOG=n: n draws, one line each, from frame NPS5_PSM_DRAWLOG_FRAME (default 0) on.
+bool DrawLogTake(const DrawState& d) {
+	static int64_t       left  = EnvInt("NPS5_PSM_DRAWLOG", 0);
+	static const int64_t first = EnvInt("NPS5_PSM_DRAWLOG_FRAME", 0);
+	if (left <= 0 || static_cast<int64_t>(d.frame) < first) {
+		return false;
 	}
 	left--;
-	PSM_LOG("draw f%llu %s kind %u prim %u n %u inst %u vs %016llx ps %016llx c0 %llx fmt %u %ux%u "
-	        "depth %llx mask %x",
-	        static_cast<unsigned long long>(d.frame), what, static_cast<unsigned>(args.kind),
-	        static_cast<unsigned>(ucfg.GetPrimType()), args.index_count, args.instance_count,
-	        static_cast<unsigned long long>(
-	            d.vertex_prep.program != nullptr ? d.vertex_prep.program->info.shader_hash : 0),
-	        static_cast<unsigned long long>(
-	            ps && d.pixel_prep.program != nullptr ? d.pixel_prep.program->info.shader_hash : 0),
-	        static_cast<unsigned long long>(d.pass.color[0].surface.address), d.pass.formats.color[0],
-	        active.width, active.height,
-	        static_cast<unsigned long long>(d.pass.depth.surface.address), d.pass.color_mask);
+	return true;
+}
+
+void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs& args,
+             const DrawState& d, bool ps, const ActivePass& active, const char* what) {
+	if (!DrawLogTake(d)) {
+		return;
+	}
+	char   text[1024];
+	size_t at  = 0;
+	const auto add = [&](const char* format, auto... values) {
+		if (at < sizeof(text)) {
+			const int n = std::snprintf(text + at, sizeof(text) - at, format, values...);
+			at += n > 0 ? static_cast<size_t>(n) : 0u;
+		}
+	};
+	using ULL = unsigned long long;
+	add("draw f%llu p%llu%s %s k%u prim %u n %u x%u bv %d fi %u vs %016llx ps %016llx", ULL {d.frame},
+	    ULL {active.serial}, active.new_pass ? "*" : "", what, static_cast<unsigned>(args.kind),
+	    static_cast<unsigned>(ucfg.GetPrimType()), args.index_count, args.instance_count,
+	    args.base_vertex, args.first_instance,
+	    static_cast<ULL>(d.vertex_prep.program != nullptr ? d.vertex_prep.program->info.shader_hash
+	                                                      : 0),
+	    static_cast<ULL>(ps && d.pixel_prep.program != nullptr
+	                         ? d.pixel_prep.program->info.shader_hash
+	                         : 0));
+	add(" %ux%u", active.width, active.height);
+	for (uint32_t i = 0; i < 8; i++) {
+		if (!d.pass.color[i].bound) {
+			continue;
+		}
+		const auto& b = ctx.GetBlendControl(i);
+		add(" c%u:%llx.%u/%u m%x", i, static_cast<ULL>(d.pass.color[i].surface.address),
+		    d.pass.color[i].mip, d.pass.formats.color[i], d.pass.color[i].write_mask);
+		if (b.enable) {
+			add(" b%u-%u-%u", b.color_srcblend, b.color_comb_fcn, b.color_destblend);
+		}
+	}
+	if (d.pass.depth.bound) {
+		const auto& dc = ctx.GetDepthControl();
+		add(" z:%llx t%d w%d f%u%s%s s%d", static_cast<ULL>(d.pass.depth.surface.address),
+		    dc.z_enable ? 1 : 0, d.pass.depth.depth_write ? 1 : 0, dc.zfunc,
+		    d.pass.depth.depth_clear ? " CLR" : "",
+		    active.depth_clear_in_draw ? " clr-in-draw" : "", dc.stencil_enable ? 1 : 0);
+	}
+	const auto& v = ctx.GetScreenViewport().viewports[0];
+	add(" vp %g,%g %gx%g z %g+%g", v.xoffset, v.yoffset, v.xscale, v.yscale, v.zoffset, v.zscale);
+	PSM_LOG("%s", text);
 }
 
 bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
@@ -570,9 +607,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	BuildPass(ctx, pass);
 	if (pass.Empty()) {
 		d.counters.no_target++;
-		static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0);
-		if (left > 0) {
-			left--;
+		if (DrawLogTake(d)) {
 			PSM_LOG("draw f%llu no target (%s) prim %u n %u mode %u target mask %x shader mask %x c0 %llx "
 			        "ps %llx z %d zinfo %u stencil %d",
 			        static_cast<unsigned long long>(d.frame),
@@ -852,9 +887,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			}
 		}
 	} else if (fullscreen_shape) {
-		static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0) != 0 ? 64 : 0;
-		if (left > 0) {
-			left--;
+		if (DrawLogTake(d)) {
 			PSM_LOG("fullscreen-shaped draw loads its targets: vs %016llx attributes %x buffers %zu dma %d "
 			        "user data %zu state %d",
 			        static_cast<unsigned long long>(vertex->info.shader_hash),
@@ -884,7 +917,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		} else {
 			d.counters.skipped_compiling++;
 		}
-		LogDraw(ucfg, args, d, ps_active, active, "no pipeline");
+		LogDraw(ctx, ucfg, args, d, ps_active, active, "no pipeline");
 		return true;
 	}
 
@@ -897,7 +930,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	bool empty = false;
 	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, empty);
 	if (empty) {
-		LogDraw(ucfg, args, d, ps_active, active, "empty scissor");
+		LogDraw(ctx, ucfg, args, d, ps_active, active, "empty scissor");
 		return true;
 	}
 	SetDepthState(encoder, es, ctx, active, pass);
@@ -1025,7 +1058,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (d.vertex_bind.reads_images) {
 		Sync::NoteVertexReadsImages();
 	}
-	LogDraw(ucfg, args, d, ps_active, active, "ok");
+	LogDraw(ctx, ucfg, args, d, ps_active, active, "ok");
 	return true;
 }
 
