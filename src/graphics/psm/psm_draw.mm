@@ -569,6 +569,22 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	BuildPass(ctx, pass);
 	if (pass.Empty()) {
 		d.counters.no_target++;
+		static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0);
+		if (left > 0) {
+			left--;
+			PSM_LOG("draw f%llu no target (%s) prim %u n %u mode %u target mask %x shader mask %x c0 %llx "
+			        "ps %llx z %d zinfo %u stencil %d",
+			        static_cast<unsigned long long>(d.frame),
+			        pass.unsupported != nullptr ? pass.unsupported : "none",
+			        static_cast<unsigned>(ucfg.GetPrimType()), args.index_count,
+			        ctx.GetColorControl().mode, ctx.GetRenderTargetMask(),
+			        ctx.GetShaderRegisters().m_cbShaderMask,
+			        static_cast<unsigned long long>(ctx.GetRenderTarget(0).base.addr),
+			        static_cast<unsigned long long>(shaders.GetPs().ps_regs.data_addr),
+			        ctx.GetDepthControl().z_enable ? 1 : 0,
+			        static_cast<unsigned>(ctx.GetDepthRenderTarget().z_info.format),
+			        ctx.GetDepthControl().stencil_enable ? 1 : 0);
+		}
 		return true;
 	}
 
