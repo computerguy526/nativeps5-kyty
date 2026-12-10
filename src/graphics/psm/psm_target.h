@@ -140,6 +140,12 @@ bool ConsumeTargetOp(const HW::Context& ctx);
 // word_known: every dword written is `word` (DMA_DATA fill, a fill shader's constant). A range that
 // holds a target's CMASK/DCC/HTILE arms that target's fast clear: its next pass loads with Clear.
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word);
+// psmsync: a dispatch or DMA proven to write `word` to every dword of [address, +size) is about to
+// run. A live surface whose memory it covers is cleared instead (its next pass loads with Clear;
+// anything that samples it before gets the clear first, through NoteSampled). True: the range is
+// exactly that surface, do not run the fill. False: run it (surfaces it covers are armed all the
+// same). NPS5_PSM_FILL_CLEAR=0: always false, nothing armed; =2: arms, but always false.
+bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word);
 // Whether the range touches the metadata of a known target (a cheap test; any dispatch may ask).
 [[nodiscard]] bool IsMetadataRange(uint64_t address, uint64_t size);
 
@@ -159,7 +165,8 @@ id<MTLTexture> FindFlipSource(uint64_t address, uint32_t width, uint32_t height)
 
 struct TargetCounters {
 	uint64_t meta_clears = 0, meta_writes = 0, eliminates = 0, resolves = 0, depth_copies = 0,
-	         unsupported = 0, feedback_breaks = 0, flip_misses = 0, sampled_clears = 0;
+	         unsupported = 0, feedback_breaks = 0, flip_misses = 0, sampled_clears = 0,
+	         fills_consumed = 0, fills_armed = 0, fill_clears = 0;
 };
 [[nodiscard]] TargetCounters GetTargetCounters();
 

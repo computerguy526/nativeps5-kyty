@@ -525,6 +525,91 @@ PSM_TEST(fast_clear_pass_readback) {
 	PSM_CHECK(g_written[0x100000] >= 2);
 }
 
+PSM_TEST(fill_words) {
+	double v[4];
+	PSM_CHECK(DecodeFillWord(MTLPixelFormatRGBA8Unorm, 0x000000ffu, v));
+	PSM_NEAR(v[0], 1.0, 0);
+	PSM_NEAR(v[3], 0.0, 0);
+	PSM_CHECK(DecodeFillWord(MTLPixelFormatRGBA16Float, 0x3c003800u, v));
+	PSM_NEAR(v[0], 0.5, 0);
+	PSM_NEAR(v[1], 1.0, 0);
+	PSM_NEAR(v[2], 0.5, 0);
+	PSM_NEAR(v[3], 1.0, 0);
+	PSM_CHECK(!DecodeFillWord(MTLPixelFormatRGBA16Float, 0x7c007c00u, v));
+	PSM_CHECK(!DecodeFillWord(MTLPixelFormatR8Unorm, 0x00ff00ffu, v));
+	PSM_CHECK(DecodeFillWord(MTLPixelFormatR8Unorm, 0xffffffffu, v));
+	PSM_CHECK(DecodeFillWord(MTLPixelFormatDepth32Float, 0x3f800000u, v));
+	PSM_NEAR(v[0], 1.0, 0);
+	PSM_CHECK(!DecodeFillWord(MTLPixelFormatDepth32Float, 0x40000000u, v));
+	PSM_CHECK(DecodeFillWord(MTLPixelFormatRGBA32Float, 0x3f800000u, v));
+	PSM_NEAR(v[3], 1.0, 0);
+	PSM_CHECK(!DecodeFillWord(MTLPixelFormatBC1_RGBA, 0, v));
+}
+
+// A compute/DMA fill of a surface's memory becomes a clear.
+PSM_TEST(surface_fill_clears) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	id<MTLBuffer> out = PsmTest::Buffer(nullptr, 256 * 256 * 4);
+	const auto    copy = ^{
+		[BlitEncoder() copyFromTexture:FindFlipSource(0x100000, 256, 250)
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(256, 250, 1)
+		                      toBuffer:out
+		             destinationOffset:0
+		        destinationBytesPerRow:1024
+		      destinationBytesPerImage:1024 * 250];
+		[g_blit endEncoding];
+		g_blit = nil;
+	};
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x100000, 256, 250));
+		Set(hw, 1, Color(0x300000, 256, 250));
+		hw.SetDepthRenderTarget(Depth(0x200000, 256, 250));
+		DepthOn(hw, true);
+		Masks(hw, 0xff);
+		// No surface yet: the fill runs.
+		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x40000, 0xff112233u));
+		(void)BeginOrContinue(BuildPass(hw));
+		// Exactly the surface (128-row blocks): consumed, and the next pass clears it.
+		PSM_CHECK(ConsumeSurfaceFill(0x100000, 0x40000, 0xff112233u));
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[1].loadAction), static_cast<int>(MTLLoadActionLoad));
+		PSM_CHECK(!BeginOrContinue(BuildPass(hw)).new_pass);
+		// Too small, a word that is no depth, a range over two surfaces: the fill runs; what it
+		// covers is cleared all the same.
+		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x8000, 0));
+		PSM_CHECK(!ConsumeSurfaceFill(0x200000, 0x40000, 0x40000000u));
+		PSM_CHECK(!BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_CHECK(!ConsumeSurfaceFill(0x100000, 0x140000, 0x3f000000u));
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[1].loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_EQ(static_cast<int>(g_last_pass.depthAttachment.loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_NEAR(g_last_pass.depthAttachment.clearDepth, 0.5, 0);
+		// Sampled before it is bound again.
+		PSM_CHECK(ConsumeSurfaceFill(0x100000, 0x40000, 0xff445566u));
+		const int begins = g_begins;
+		NoteSampled(FindSurface(0x100000));
+		PSM_EQ(g_begins, begins + 1);
+		// ... and shown.
+		PSM_CHECK(ConsumeSurfaceFill(0x100000, 0x40000, 0xff778899u));
+		copy();
+		EndPass(EndReason::Other);
+		g_cb = nil;
+	}));
+	const auto* px = static_cast<const uint32_t*>(out.contents);
+	PSM_EQ(px[0], 0xff778899u);
+	PSM_EQ(px[256 * 250 - 1], 0xff778899u);
+	PSM_EQ(GetTargetCounters().fills_consumed, 3u);
+}
+
 PSM_TEST(eliminate_and_resolve) {
 	if (PsmTest::Device() == nil) {
 		return;

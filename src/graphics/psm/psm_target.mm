@@ -661,6 +661,272 @@ bool IsMetadataRange(uint64_t address, uint64_t size) {
 	return false;
 }
 
+// --- surface fills -------------------------------------------------------------------------------
+
+namespace {
+
+struct SurfaceFill {
+	uint64_t size  = 0; // bytes from the surface's base on
+	uint32_t word  = 0;
+	uint64_t frame = 0;
+};
+std::map<uint64_t, SurfaceFill> g_surface_fills; // by surface base
+std::map<uint64_t, uint64_t>    g_target_bytes;  // bases of targets -> the least bytes they use
+
+uint64_t FrameNumber() {
+	return GetCounters().presents.load(std::memory_order_relaxed);
+}
+
+struct FillFormat {
+	uint32_t               pixel_format;
+	Prospero::BufferFormat format;
+	bool                   is_float = false;
+};
+constexpr FillFormat kFillFormats[] = {
+    {MTLPixelFormatR8Unorm, Prospero::BufferFormat::k8UNorm},
+    {MTLPixelFormatR8Snorm, Prospero::BufferFormat::k8SNorm},
+    {MTLPixelFormatR8Uint, Prospero::BufferFormat::k8UInt},
+    {MTLPixelFormatR8Sint, Prospero::BufferFormat::k8SInt},
+    {MTLPixelFormatR16Unorm, Prospero::BufferFormat::k16UNorm},
+    {MTLPixelFormatR16Snorm, Prospero::BufferFormat::k16SNorm},
+    {MTLPixelFormatR16Uint, Prospero::BufferFormat::k16UInt},
+    {MTLPixelFormatR16Sint, Prospero::BufferFormat::k16SInt},
+    {MTLPixelFormatR16Float, Prospero::BufferFormat::k16Float, true},
+    {MTLPixelFormatRG8Unorm, Prospero::BufferFormat::k8_8UNorm},
+    {MTLPixelFormatRG8Snorm, Prospero::BufferFormat::k8_8SNorm},
+    {MTLPixelFormatRG8Uint, Prospero::BufferFormat::k8_8UInt},
+    {MTLPixelFormatRG8Sint, Prospero::BufferFormat::k8_8SInt},
+    {MTLPixelFormatR32Uint, Prospero::BufferFormat::k32UInt},
+    {MTLPixelFormatR32Sint, Prospero::BufferFormat::k32SInt},
+    {MTLPixelFormatR32Float, Prospero::BufferFormat::k32Float, true},
+    {MTLPixelFormatRG16Unorm, Prospero::BufferFormat::k16_16UNorm},
+    {MTLPixelFormatRG16Snorm, Prospero::BufferFormat::k16_16SNorm},
+    {MTLPixelFormatRG16Uint, Prospero::BufferFormat::k16_16UInt},
+    {MTLPixelFormatRG16Sint, Prospero::BufferFormat::k16_16SInt},
+    {MTLPixelFormatRG16Float, Prospero::BufferFormat::k16_16Float, true},
+    {MTLPixelFormatRGBA8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm},
+    {MTLPixelFormatRGBA8Unorm_sRGB, Prospero::BufferFormat::k8_8_8_8Srgb},
+    {MTLPixelFormatRGBA8Snorm, Prospero::BufferFormat::k8_8_8_8SNorm},
+    {MTLPixelFormatRGBA8Uint, Prospero::BufferFormat::k8_8_8_8UInt},
+    {MTLPixelFormatRGBA8Sint, Prospero::BufferFormat::k8_8_8_8SInt},
+    {MTLPixelFormatRGB10A2Unorm, Prospero::BufferFormat::k10_10_10_2UNorm},
+    {MTLPixelFormatRG11B10Float, Prospero::BufferFormat::k11_11_10Float, true},
+    {MTLPixelFormatRG32Uint, Prospero::BufferFormat::k32_32UInt},
+    {MTLPixelFormatRG32Sint, Prospero::BufferFormat::k32_32SInt},
+    {MTLPixelFormatRG32Float, Prospero::BufferFormat::k32_32Float, true},
+    {MTLPixelFormatRGBA16Unorm, Prospero::BufferFormat::k16_16_16_16UNorm},
+    {MTLPixelFormatRGBA16Snorm, Prospero::BufferFormat::k16_16_16_16SNorm},
+    {MTLPixelFormatRGBA16Uint, Prospero::BufferFormat::k16_16_16_16UInt},
+    {MTLPixelFormatRGBA16Sint, Prospero::BufferFormat::k16_16_16_16SInt},
+    {MTLPixelFormatRGBA16Float, Prospero::BufferFormat::k16_16_16_16Float, true},
+    {MTLPixelFormatRGBA32Uint, Prospero::BufferFormat::k32_32_32_32UInt},
+    {MTLPixelFormatRGBA32Sint, Prospero::BufferFormat::k32_32_32_32SInt},
+    {MTLPixelFormatRGBA32Float, Prospero::BufferFormat::k32_32_32_32Float, true},
+};
+
+uint32_t FillBytes(uint32_t pixel_format) {
+	switch (pixel_format) {
+		case PixelDepth32Float: return 4;
+		case PixelDepth16Unorm: return 2;
+		case PixelStencil8: return 1;
+		default: break;
+	}
+	for (const auto& f: kFillFormats) {
+		if (f.pixel_format == pixel_format) {
+			return Prospero::NumBytesPerElement(f.format);
+		}
+	}
+	return 0;
+}
+
+int64_t FillClearMode() {
+	static const int64_t mode = EnvInt("NPS5_PSM_FILL_CLEAR", 1);
+	return mode;
+}
+
+// [least, most] bytes of a one-level one-slice surface of these elements: untiled rows, and whole
+// 64 KiB blocks.
+void SurfaceBytes(uint64_t width, uint64_t height, uint64_t depth, uint32_t bytes, uint32_t samples,
+                  uint64_t& least, uint64_t& most) {
+	const uint32_t element = bytes * samples;
+	least                  = width * height * depth * element;
+	const uint32_t bits    = 16u - static_cast<uint32_t>(std::bit_width(std::max(element, 1u)) - 1);
+	const uint64_t block_w = uint64_t {1} << ((bits + 1u) / 2u);
+	const uint64_t block_h = uint64_t {1} << (bits / 2u);
+	most = ((width + block_w - 1u) & ~(block_w - 1u)) * ((height + block_h - 1u) & ~(block_h - 1u)) *
+	       std::max<uint64_t>(depth, 1u) * element;
+}
+
+void ArmSurfaceFill(uint64_t base, uint64_t size, uint32_t word) {
+	g_surface_fills[base] = {size, word, FrameNumber()};
+	g_counters.fills_armed++;
+}
+
+} // namespace
+
+bool DecodeFillWord(uint32_t pixel_format, uint32_t word, double out[4]) {
+	const bool halves = (word & 0xffffu) == (word >> 16u);
+	out[0] = out[1] = out[2] = out[3] = 0.0;
+	switch (pixel_format) {
+		case PixelDepth32Float: {
+			const auto depth = std::bit_cast<float>(word);
+			out[0]           = static_cast<double>(depth);
+			return depth >= 0.0f && depth <= 1.0f;
+		}
+		case PixelDepth16Unorm: out[0] = Unorm(word, 16); return halves;
+		case PixelStencil8: out[0] = word & 0xffu; return UniformBytes(word);
+		default: break;
+	}
+	for (const auto& f: kFillFormats) {
+		if (f.pixel_format != pixel_format) {
+			continue;
+		}
+		const auto bytes = Prospero::NumBytesPerElement(f.format);
+		if ((bytes == 1 && !UniformBytes(word)) || (bytes == 2 && !halves)) {
+			return false;
+		}
+		if (f.is_float) {
+			// An infinity or NaN is not kept by a clear.
+			const bool wide = f.format == Prospero::BufferFormat::k32Float ||
+			                  f.format == Prospero::BufferFormat::k32_32Float || bytes == 16;
+			if (f.format == Prospero::BufferFormat::k11_11_10Float) {
+				if ((word & 0x7c0u) == 0x7c0u || (word & 0x3e0000u) == 0x3e0000u ||
+				    (word & 0xf8000000u) == 0xf8000000u) {
+					return false;
+				}
+			} else if (wide ? (word & 0x7f800000u) == 0x7f800000u
+			                : ((word & 0x7c00u) == 0x7c00u || (word & 0x7c000000u) == 0x7c000000u)) {
+				return false;
+			}
+		}
+		if (bytes == 16) {
+			const double v = f.is_float ? static_cast<double>(std::bit_cast<float>(word))
+			                 : f.format == Prospero::BufferFormat::k32_32_32_32SInt
+			                     ? static_cast<double>(static_cast<int32_t>(word))
+			                     : static_cast<double>(word);
+			out[0] = out[1] = out[2] = out[3] = v;
+			return true;
+		}
+		return DecodeClearWords(f.format, word, word, out);
+	}
+	return false;
+}
+
+void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
+	uint64_t least = 0;
+	uint64_t most  = 0;
+	SurfaceBytes(surface.width, surface.height, surface.depth, bytes_per_element, surface.samples,
+	             least, most);
+	g_target_bytes[surface.address] = least;
+}
+
+bool SurfaceFillPending(uint64_t address) {
+	return !g_surface_fills.empty() && g_surface_fills.contains(address);
+}
+
+bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t mip,
+                     uint32_t base_layer, uint32_t layer_count, double out[4]) {
+	if (g_surface_fills.empty()) {
+		return false;
+	}
+	const auto it = g_surface_fills.find(surface.address);
+	if (it == g_surface_fills.end()) {
+		return false;
+	}
+	const auto fill = it->second;
+	g_surface_fills.erase(it);
+	uint64_t least = 0;
+	uint64_t most  = 0;
+	SurfaceBytes(surface.width, surface.height, surface.depth, FillBytes(pixel_format),
+	             surface.samples, least, most);
+	if (mip != 0 || base_layer != 0 || layer_count != 1 || surface.levels != 1 || surface.volume ||
+	    least == 0 || fill.size < least || FrameNumber() - fill.frame > 2 ||
+	    !DecodeFillWord(pixel_format, fill.word, out)) {
+		return false;
+	}
+	g_counters.fill_clears++;
+	return true;
+}
+
+bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
+	if (FillClearMode() == 0 || address == 0 || size < 4096) {
+		return false;
+	}
+	const auto frame = FrameNumber();
+	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > 2; });
+	const uint64_t end    = address + size;
+	uint32_t       others = 0;
+	for (auto it = g_target_bytes.upper_bound(address);
+	     it != g_target_bytes.end() && it->first < end; ++it) {
+		if (it->second <= end - it->first) {
+			ArmSurfaceFill(it->first, end - it->first, word);
+			others++;
+		}
+	}
+	id<MTLTexture> texture = FindSurface(address);
+	if (texture == nil) {
+		return false;
+	}
+	const auto format = static_cast<uint32_t>(texture.pixelFormat);
+	uint64_t   least  = 0;
+	uint64_t   most   = 0;
+	SurfaceBytes(texture.width, texture.height, texture.depth, FillBytes(format),
+	             static_cast<uint32_t>(texture.sampleCount), least, most);
+	double value[4];
+	if (least == 0 || size < least || texture.mipmapLevelCount != 1 || texture.arrayLength != 1 ||
+	    texture.textureType == MTLTextureType3D || (texture.usage & MTLTextureUsageRenderTarget) == 0 ||
+	    !DecodeFillWord(format, word, value)) {
+		return false;
+	}
+	ArmSurfaceFill(address, size, word);
+	if (others != 0 || size > most || FillClearMode() == 2) {
+		return false;
+	}
+	g_counters.fills_consumed++;
+	return true;
+}
+
+void MaterializeSurfaceFill(id<MTLTexture> base) {
+	if (g_surface_fills.empty() || base == nil) {
+		return;
+	}
+	for (auto it = g_surface_fills.begin(); it != g_surface_fills.end(); ++it) {
+		if (FindSurface(it->first) != base) {
+			continue;
+		}
+		const auto address = it->first;
+		const auto fill    = it->second;
+		g_surface_fills.erase(it);
+		double     value[4];
+		const auto format = static_cast<uint32_t>(base.pixelFormat);
+		if (FrameNumber() - fill.frame > 2 || !DecodeFillWord(format, fill.word, value)) {
+			return;
+		}
+		EndPass(EndReason::Clear);
+		MTLRenderPassDescriptor*           rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		MTLRenderPassAttachmentDescriptor* a  = nil;
+		if (format == PixelDepth32Float || format == PixelDepth16Unorm) {
+			rp.depthAttachment.clearDepth = value[0];
+			a                             = rp.depthAttachment;
+		} else if (format == PixelStencil8) {
+			rp.stencilAttachment.clearStencil = static_cast<uint32_t>(value[0]);
+			a                                 = rp.stencilAttachment;
+		} else {
+			rp.colorAttachments[0].clearColor =
+			    MTLClearColorMake(value[0], value[1], value[2], value[3]);
+			a = rp.colorAttachments[0];
+		}
+		a.texture     = base;
+		a.loadAction  = MTLLoadActionClear;
+		a.storeAction = MTLStoreActionStore;
+		(void)BeginRenderPass(rp);
+		EndRenderPass();
+		MarkTargetWritten(address);
+		g_counters.fill_clears++;
+		return;
+	}
+}
+
 void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
 	if (meta.kind == MetaKind::None || meta.address == 0 || meta.size == 0) {
 		return;
@@ -814,6 +1080,8 @@ void Resolve(const HW::Context& hw) {
 	if (source == nil || destination == nil) {
 		return;
 	}
+	MaterializeSurfaceFill(source);
+	MaterializeSurfaceFill(destination);
 	g_counters.resolves++;
 	if (source.sampleCount <= 1) {
 		if (source.pixelFormat != destination.pixelFormat &&
@@ -873,6 +1141,8 @@ bool DepthCopy(const HW::Context& hw) {
 		id<MTLTexture> a = AcquireTarget(from);
 		id<MTLTexture> b = AcquireTarget(to);
 		if (a != nil && b != nil && a != b && a.pixelFormat == b.pixelFormat) {
+			MaterializeSurfaceFill(a);
+			MaterializeSurfaceFill(b);
 			CopyLayers(a, src.base_layer, 0, b, dst.base_layer, 0, src.layer_count);
 			MarkTargetWritten(to.address);
 		}
@@ -913,6 +1183,7 @@ id<MTLTexture> FindFlipSource(uint64_t address, uint32_t width, uint32_t height)
 		g_counters.flip_misses++;
 		// A smaller texture still shows something (dynamic resolution).
 	}
+	MaterializeSurfaceFill(texture);
 	return texture;
 }
 
@@ -930,6 +1201,8 @@ void ResetTargetStateForTests() {
 	g_fill_next = 0;
 	g_armed     = 0;
 	g_counters  = {};
+	g_surface_fills.clear();
+	g_target_bytes.clear();
 }
 
 } // namespace Libs::Graphics::Psm

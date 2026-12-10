@@ -26,6 +26,20 @@ bool TakeColorClear(const ColorAttachment& color, double out[4]);
 // A pass that only takes the target's pending clear.
 void ClearTarget(const ColorAttachment& color);
 
+// A colour/depth/stencil surface is a target (surface fills look for targets inside their range).
+void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element);
+// ConsumeSurfaceFill armed a clear of this surface.
+[[nodiscard]] bool SurfaceFillPending(uint64_t address);
+// Takes it: false when it does not cover this whole level-0 slice-0 attachment, or the word is no
+// value of the format. Depth and stencil: out[0].
+bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t mip,
+                     uint32_t base_layer, uint32_t layer_count, double out[4]);
+bool DecodeFillWord(uint32_t pixel_format, uint32_t word, double out[4]);
+#ifdef __OBJC__
+// Makes a pending surface fill of this texture now (a pass that only clears).
+void MaterializeSurfaceFill(id<MTLTexture> base);
+#endif
+
 bool DecodeClearWords(Prospero::BufferFormat format, uint32_t word0, uint32_t word1, double out[4]);
 bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8_t code,
                    double out[4]);

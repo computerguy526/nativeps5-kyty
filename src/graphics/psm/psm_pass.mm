@@ -117,7 +117,8 @@ bool CanContinue(const PassInfo& pass, EndReason& why) {
 		                c.pixel_format)) {
 			return false;
 		}
-		if (MetaClearPending(c.meta, c.base_layer, c.layer_count)) {
+		if (MetaClearPending(c.meta, c.base_layer, c.layer_count) ||
+		    SurfaceFillPending(c.surface.address)) {
 			why = EndReason::Clear;
 			return false;
 		}
@@ -134,7 +135,9 @@ bool CanContinue(const PassInfo& pass, EndReason& why) {
 		return false;
 	}
 	if (d.depth_clear || d.stencil_clear ||
-	    MetaClearPending(d.meta, d.base_layer, d.layer_count)) {
+	    MetaClearPending(d.meta, d.base_layer, d.layer_count) ||
+	    SurfaceFillPending(d.surface.address) ||
+	    (d.has_stencil && SurfaceFillPending(d.stencil.address))) {
 		why = EndReason::Clear;
 		return false;
 	}
@@ -406,6 +409,7 @@ bool Begin(const PassInfo& pass) {
 				return false;
 			}
 			RegisterMeta(c.meta, c.surface.volume ? c.surface.depth : c.surface.layers);
+			NoteTargetSurface(c.surface, c.bytes_per_element);
 			if (c.meta.kind != MetaKind::None) {
 				if (g_clearable.size() > 512) {
 					g_clearable.clear();
@@ -425,6 +429,10 @@ bool Begin(const PassInfo& pass) {
 			return false;
 		}
 		RegisterMeta(d.meta, d.surface.layers);
+		NoteTargetSurface(d.surface, d.bytes_per_element);
+		if (d.has_stencil) {
+			NoteTargetSurface(d.stencil, 1);
+		}
 	}
 
 	MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -443,7 +451,9 @@ bool Begin(const PassInfo& pass) {
 		}
 		auto*         a        = rp.colorAttachments[slot];
 		double        clear[4] = {};
-		const bool    cleared  = TakeColorClear(c, clear);
+		bool          cleared  = TakeColorClear(c, clear);
+		cleared |= TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count,
+		                           clear);
 		MTLLoadAction load     = cleared || fresh[slot] ? MTLLoadActionClear : MTLLoadActionLoad;
 		if (load == MTLLoadActionLoad && pass.full_overwrite && DontCareLoads()) {
 			load = MTLLoadActionDontCare;
@@ -469,10 +479,16 @@ bool Begin(const PassInfo& pass) {
 		bool       known      = false;
 		uint32_t   word       = 0;
 		const bool meta_clear = TakeMetaClear(d.meta, d.base_layer, d.layer_count, known, word);
-		const bool clear      = d.depth_clear || meta_clear || fresh_depth;
+		double     filled[4]  = {};
+		const bool fill       = TakeSurfaceFill(d.surface, d.pixel_format, 0, d.base_layer,
+		                                        d.layer_count, filled);
+		const bool clear      = d.depth_clear || meta_clear || fresh_depth || fill;
+		// The draw's own clear comes after the fill.
+		const double depth_value =
+		    fill && !d.depth_clear && !meta_clear ? filled[0] : static_cast<double>(d.depth_clear_value);
 		const auto load       = clear ? MTLLoadActionClear : MTLLoadActionLoad;
 		SetAttachment(rp.depthAttachment, depth, 0, d.base_layer, false, load);
-		rp.depthAttachment.clearDepth = std::clamp(static_cast<double>(d.depth_clear_value), 0.0, 1.0);
+		rp.depthAttachment.clearDepth = std::clamp(depth_value, 0.0, 1.0);
 		open.depth.bytes = AttachmentBytes(pass, d.bytes_per_element);
 		open.depth.load  = LoadName(load);
 		CountLoad(load, open.depth.bytes);
@@ -484,11 +500,14 @@ bool Begin(const PassInfo& pass) {
 			MarkWritten(open.depth);
 		}
 		if (d.has_stencil) {
-			const bool stencil_clear =
-			    d.stencil_clear || (meta_clear && d.meta.stencil_compressed) || fresh_stencil;
+			const bool stencil_fill =
+			    TakeSurfaceFill(d.stencil, PixelStencil8, 0, d.base_layer, d.layer_count, filled);
+			const bool stencil_own = d.stencil_clear || (meta_clear && d.meta.stencil_compressed);
+			const bool stencil_clear = stencil_own || fresh_stencil || stencil_fill;
 			const auto stencil_load = stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
 			SetAttachment(rp.stencilAttachment, stencil, 0, d.base_layer, false, stencil_load);
-			rp.stencilAttachment.clearStencil = d.stencil_clear_value;
+			rp.stencilAttachment.clearStencil =
+			    stencil_fill && !stencil_own ? static_cast<uint32_t>(filled[0]) : d.stencil_clear_value;
 			open.stencil.bytes = AttachmentBytes(pass, 1);
 			open.stencil.load  = LoadName(stencil_load);
 			CountLoad(stencil_load, open.stencil.bytes);
@@ -651,6 +670,7 @@ void NoteSampled(id<MTLTexture> base) {
 		return;
 	}
 	MaterializePendingClear(base);
+	MaterializeSurfaceFill(base);
 	if (g_sampled_count < 32) {
 		g_sampled[g_sampled_count++] = base;
 	}
