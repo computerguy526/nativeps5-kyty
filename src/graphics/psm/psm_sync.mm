@@ -41,7 +41,8 @@ uint64_t NowNs() {
 
 struct Op {
 	Common::UniqueFunction<void> fn;
-	uint64_t                     tick = 0;
+	uint64_t                     tick  = 0;
+	uint64_t                     after = 0; // the draws queued before it (SetDrawOrder)
 };
 
 // A CPU fill/copy larger than this goes to the GPU even without pending GPU work on its range.
@@ -103,6 +104,7 @@ struct State {
 	std::atomic<uint64_t>        priority_tick {0};
 	std::atomic<bool (*)()>      recording {nullptr};
 	std::atomic<void (*)()>      drain {nullptr};
+	std::atomic<uint64_t (*)()>  draw_queued {nullptr}, draw_recording {nullptr}; // SetDrawOrder
 	std::atomic<uint64_t>*       mirror_current   = nullptr; // (mutex)
 	std::atomic<uint64_t>*       mirror_completed = nullptr; // (mutex)
 	std::atomic<bool>            lost {false};
@@ -168,7 +170,7 @@ struct State {
 	};
 	std::vector<SmallFill> small_fills;
 
-	uint64_t    activity = 0;
+	std::atomic<uint64_t> activity {0}; // the command processor's and the draw stage's
 	ReadPages   reads;
 	AtomicStats stats;
 	Stats       printed;
@@ -424,6 +426,11 @@ void SetDrawDrain(void (*drain)()) noexcept {
 	S().drain.store(drain, std::memory_order_relaxed);
 }
 
+void SetDrawOrder(uint64_t (*queued)(), uint64_t (*recording)()) noexcept {
+	S().draw_queued.store(queued, std::memory_order_relaxed);
+	S().draw_recording.store(recording, std::memory_order_relaxed);
+}
+
 static bool Recording() noexcept {
 	const auto check = S().recording.load(std::memory_order_relaxed);
 	return !t_runner && (check == nullptr || check());
@@ -494,6 +501,19 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	s.stats.commits.fetch_add(1, std::memory_order_relaxed);
 	{
 		std::lock_guard lock(s.mutex);
+		// The draw stage commits in the middle of a queued draw (an upload, a wait): what the
+		// command processor deferred behind that draw waits for the rest of it, the next tick.
+		if (const auto recording = s.draw_recording.load(std::memory_order_relaxed);
+		    recording != nullptr) {
+			if (const auto draw = recording(); draw != UINT64_MAX) {
+				for (auto& op: s.priority) {
+					if (op.tick == tick && op.after >= draw) {
+						op.tick = tick + 1;
+						s.priority_tick.store(tick + 1, std::memory_order_relaxed);
+					}
+				}
+			}
+		}
 		s.current.store(tick + 1, std::memory_order_release);
 		if (s.mirror_current != nullptr) {
 			s.mirror_current->store(tick + 1, std::memory_order_release);
@@ -566,7 +586,7 @@ void Wait(uint64_t tick, WaitReason reason) {
 }
 
 uint64_t Activity() noexcept {
-	return S().activity;
+	return S().activity.load(std::memory_order_relaxed);
 }
 
 void WaitProgress(uint32_t us) {
@@ -591,12 +611,14 @@ void WaitIdle(WaitReason reason) {
 // --- completion operations --------------------------------------------------------------------
 
 void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind /*kind*/) {
-	auto& s = S();
+	auto&      s      = S();
+	const auto queued = s.draw_queued.load(std::memory_order_relaxed);
+	const auto after  = queued != nullptr ? queued() : 0u;
 	{
 		std::lock_guard lock(s.mutex);
 		const auto      tick = s.current.load(std::memory_order_relaxed);
-		s.priority.push_back({std::move(op), tick});
-		s.activity++;
+		s.priority.push_back({std::move(op), tick, after});
+		s.activity.fetch_add(1, std::memory_order_relaxed);
 		s.priority_tick.store(tick, std::memory_order_relaxed);
 	}
 	// The tick is still recording: its completion wakes the runner.
@@ -829,7 +851,7 @@ void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
 void Barrier(BarrierKind kind) {
 	auto& s = S();
 	s.stats.barriers[static_cast<int>(kind)].fetch_add(1, std::memory_order_relaxed);
-	s.activity++;
+	s.activity.fetch_add(1, std::memory_order_relaxed);
 	// Work of one encoder only: between encoders the fence chain orders everything.
 	if (s.pass_open && s.pass_writes) {
 		// Apple GPUs have no fragment-to-fragment memory barrier inside a pass: split it.
@@ -1176,7 +1198,23 @@ static uint64_t PointerWriteTick() noexcept {
 	return wait ? tick : 0;
 }
 
+// Draws queued for the draw stage write guest memory: settle() records them when the calling thread
+// queued them and they may write the range. Null while there are none.
+static std::atomic<void (*)(uint64_t, uint64_t)> g_queued_writes {nullptr};
+
+void SetQueuedWrites(void (*settle)(uint64_t address, uint64_t size)) noexcept {
+	g_queued_writes.store(settle, std::memory_order_relaxed);
+}
+
+static void SettleQueuedWrites(uint64_t address, uint64_t size) noexcept {
+	if (const auto settle = g_queued_writes.load(std::memory_order_relaxed); settle != nullptr)
+	    [[unlikely]] {
+		settle(address, size);
+	}
+}
+
 bool OnCpuRead(uint64_t address, uint64_t size) {
+	SettleQueuedWrites(address, size);
 	const auto known = Memory::GpuWriteTick(address, size);
 	const auto tick  = std::max(known, PointerWriteTick());
 	if (tick == 0 || IsFree(tick)) {
@@ -1212,6 +1250,7 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 }
 
 bool GpuWritePending(uint64_t address, uint64_t size) noexcept {
+	SettleQueuedWrites(address, size);
 	const auto tick = std::max(Memory::GpuWriteTick(address, size), PointerWriteTick());
 	return tick != 0 && !IsFree(tick);
 }
@@ -1252,7 +1291,7 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 		(void)ComputeEncoder(); // ends the open pass; the fills go first
 	}
 	const auto tick = static_cast<uint32_t>(CurrentTick());
-	s.activity++;
+	s.activity.fetch_add(1, std::memory_order_relaxed);
 	// A frame's draws bind the same few large buffers again and again: their pages say so already.
 	struct Noted {
 		uint64_t address = 0, size = 0;

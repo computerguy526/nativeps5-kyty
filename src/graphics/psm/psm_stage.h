@@ -160,7 +160,10 @@ void DrainDraws() noexcept;
 // fence: DrawPacketKeeps for a direct draw or what touches nothing of the renderer; anything else
 // (its kind, for the log) drains. Draws are only queued on a thread that calls this.
 inline constexpr uint32_t DrawPacketKeeps = 0xffu;
+inline constexpr uint32_t DrawPacketLabel = 93u; // an end-of-pipe label
 void DrawPacket(uint32_t fence) noexcept;
+// DrainDraws, unless labels do not need it (NPS5_PSM_THREADS=2).
+void DrainDrawsForLabel() noexcept;
 // The CP thread: a guest barrier (Sync::BarrierKind) behind the queued draws: it goes with the next
 // one, or runs as soon as they are drained.
 void DrawBarrier(uint32_t kind) noexcept;

@@ -41,9 +41,7 @@ constexpr uint64_t UnboundedLimit = uint64_t {256} << 20u;
 constexpr uint32_t NoMipCounter = LodStatsReport::NoCounterFlag;
 
 uint64_t NowNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 std::chrono::steady_clock::now().time_since_epoch())
-	                                 .count());
+	return ClockNs();
 }
 
 template <typename T>

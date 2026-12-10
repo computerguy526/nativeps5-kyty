@@ -242,7 +242,7 @@ void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
 }
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               PriorityOperationKind                kind) {
-	Psm::DrainDraws(); // it belongs to the tick of what the packets before it recorded
+	Psm::DrainDrawsForLabel(); // it belongs to the tick of what the packets before it recorded
 	NoteEndOfPipeLabel();
 	Psm::Sync::DeferPriorityOperation(std::move(operation),
 	                                  kind == PriorityOperationKind::EopInterrupt

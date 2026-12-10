@@ -3,7 +3,10 @@
 // unsynchronized memory, as the renderer's is.
 #include "psm_test.h"
 
+#include "graphics/psm/psm.h"
 #include "graphics/psm/psm_stage.h"
+
+#include <chrono>
 
 #include <cstdint>
 #include <random>
@@ -154,6 +157,15 @@ PSM_TEST(stage_random_streams_give_what_one_thread_gives) {
 		PSM_CHECK(one == two);
 		PSM_CHECK(drains > 100);
 	}
+}
+
+PSM_TEST(stage_the_quick_clock_runs_like_the_slow_one) {
+	const auto quick = Libs::Graphics::Psm::ClockNs();
+	const auto slow  = std::chrono::steady_clock::now();
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	const auto a = static_cast<double>(Libs::Graphics::Psm::ClockNs() - quick);
+	const auto b = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - slow).count();
+	PSM_NEAR(a / b, 1.0, 0.02);
 }
 
 PSM_TEST(stage_stops_with_work_left) {

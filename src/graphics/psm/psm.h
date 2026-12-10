@@ -38,6 +38,25 @@ void Unsupported(const char* what);
 	return EnvInt(name, fallback ? 1 : 0) != 0;
 }
 
+// A clock for durations (any thread), in ns: the CPU's counter read directly, about 1 ns a call.
+// std::chrono::steady_clock takes about 40, and a draw asks for the time ten times (a tenth of the
+// draw's CPU time in a stack sample).
+#if defined(__aarch64__)
+namespace Detail {
+[[nodiscard]] inline double NsPerTick() noexcept {
+	uint64_t frequency = 0;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+	return frequency != 0 ? 1e9 / static_cast<double>(frequency) : 0.0;
+}
+inline const double g_ns_per_tick = NsPerTick();
+} // namespace Detail
+[[nodiscard]] inline uint64_t ClockNs() noexcept {
+	uint64_t ticks = 0;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+	return static_cast<uint64_t>(static_cast<double>(ticks) * Detail::g_ns_per_tick);
+}
+#endif
+
 // Fatal GPU error (command buffer error, watchdog): logs and stops the app (_exit(70)).
 [[noreturn]] void FatalGpu(const char* why);
 

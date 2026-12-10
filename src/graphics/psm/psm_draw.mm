@@ -28,6 +28,7 @@
 #include "graphics/psm/psm_upscale.h"
 #include "graphics/psm/psm_vbuf.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
+#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -62,9 +63,7 @@ Live::Switch g_skip_pixel_switch("KYTY_DRAW_SKIP_PS",
                                  [](const char* value) { return g_skip_pixel.Parse(value); });
 
 uint64_t NowNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 std::chrono::steady_clock::now().time_since_epoch())
-	                                 .count());
+	return ClockNs();
 }
 
 // Vulkan's clip space has y down and Metal's y up: a viewport of negative height turns it (the
@@ -1760,8 +1759,12 @@ struct DrawStage {
 	static constexpr uint32_t        FenceWrites = 94, FenceOther = 95;
 	std::array<uint64_t, 96>         fences {}, fence_ns {};
 	uint32_t                         barriers = 0; // BarrierKinds (bits) behind the queued draws
+	uint64_t                         recording = 0; // the stage's: the draw it records, from 1
+	const bool                       labels; // an end-of-pipe label lets queued draws wait
+	std::vector<std::pair<uint64_t, uint64_t>> writes; // NoteWrites: [lo, hi)
 	StageQueue                       queue {Slots, Run, this, "psm draws"}; // last: its thread uses the rest
 
+	explicit DrawStage(bool keep_labels): labels(keep_labels) {}
 	static void RunBarriers(uint32_t kinds) {
 		for (; kinds != 0; kinds &= kinds - 1u) {
 			Sync::Barrier(static_cast<Sync::BarrierKind>(std::countr_zero(kinds)));
@@ -1771,11 +1774,50 @@ struct DrawStage {
 		auto&      stage = *static_cast<DrawStage*>(self);
 		auto&      job   = stage.jobs[slot];
 		const auto begin = NowNs();
+		stage.recording++;
 		@autoreleasepool {
 			RunBarriers(job.barriers);
 			(void)EncodeDraw(job.ctx, job.ucfg, job.args, job);
 		}
 		stage.encode_ns += NowNs() - begin;
+	}
+	// The guest ranges a stage of a draw about to be queued may write, by its descriptors: a CPU read
+	// of one has the queued draws recorded first (SettleWrites). False: they do not tell.
+	static void SettleWrites(uint64_t address, uint64_t size);
+	bool        NoteWrites(const Program* program, const StagePrep& prep) {
+        if (program == nullptr) {
+            return true;
+        }
+        // Stores through pointers: CPU reads do not wait for them by default (Sync::OnCpuRead).
+        static const bool pointers =
+            EnvBool("NPS5_PSM_PTR_WAIT", false) || EnvBool("NPS5_PSM_PTR_LEARN", false);
+        const auto& info = program->info.info;
+        if (std::any_of(info.images.begin(), info.images.end(),
+                        [](const auto& image) { return image.written || image.atomic; }) ||
+            IR::FindBinding(program->info.bindings, IR::DescriptorBindingKind::Gds) != nullptr ||
+            (pointers && (info.bda_writes || program->info.has_address_writes))) {
+            return false;
+        }
+        for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size(); i++) {
+            if (!info.buffers[i].written) {
+                continue;
+            }
+            ShaderBufferResource resource;
+            std::memcpy(resource.fields, prep.resources.buffers[i].dwords.data(), 16);
+            const auto lo = resource.Base48();
+            const auto hi = lo + std::min<uint64_t>(resource.GetSize(), uint64_t {1} << 32u);
+            if (lo == 0 || hi == lo ||
+                std::any_of(writes.begin(), writes.end(),
+                            [&](const auto& w) { return w.first <= lo && hi <= w.second; })) {
+                continue;
+            }
+            if (writes.size() >= 16) {
+                return false;
+            }
+            writes.emplace_back(lo, hi);
+            Sync::SetQueuedWrites(SettleWrites);
+        }
+        return true;
 	}
 	// The producer: everything queued is recorded.
 	void Settle(uint32_t fence) {
@@ -1785,6 +1827,10 @@ struct DrawStage {
 			fences[fence % fences.size()]++;
 			fence_ns[fence % fences.size()] += queue.drain_ns - before;
 		}
+		if (!writes.empty()) {
+			writes.clear();
+			Sync::SetQueuedWrites(nullptr);
+		}
 		if (barriers != 0) {
 			RunBarriers(std::exchange(barriers, 0u));
 		}
@@ -1792,13 +1838,44 @@ struct DrawStage {
 };
 static_assert(static_cast<uint32_t>(Sync::BarrierKind::Count) <= 32u);
 
+// This thread runs the command processor's packets (DrawPacket): its draws may be queued.
+thread_local bool t_packets = false;
+
+// NPS5_PSM_THREADS: 0 (default) no stage; 1 the stage; 2 and neither an end-of-pipe label (it belongs
+// to the tick that holds the draws before it: Sync::SetDrawOrder) nor a draw that writes memory
+// (DrawStage::NoteWrites) drains it.
 DrawStage* Stage() {
-	static auto* stage = EnvBool("NPS5_PSM_THREADS", false) ? new DrawStage : nullptr;
+	static auto* stage = []() -> DrawStage* {
+		const auto mode = EnvInt("NPS5_PSM_THREADS", 0);
+		return mode > 0 ? new DrawStage(mode >= 2) : nullptr;
+	}();
+	static const bool ordered = [] {
+		if (stage != nullptr) {
+			Sync::SetDrawOrder([]() -> uint64_t { return t_packets ? Stage()->queue.published : 0u; },
+			                   []() -> uint64_t {
+				                   return StageQueue::OnStage() ? Stage()->recording : UINT64_MAX;
+			                   });
+			PSM_LOG("threads: draws are recorded on a second thread%s",
+			        stage->labels ? ", labels do not wait for them" : "");
+		}
+		return stage != nullptr;
+	}();
+	(void)ordered;
 	return stage;
 }
 
-// This thread runs the command processor's packets (DrawPacket): its draws may be queued.
-thread_local bool t_packets = false;
+void DrawStage::SettleWrites(uint64_t address, uint64_t size) {
+	if (!t_packets) {
+		return;
+	}
+	auto* stage = Stage();
+	for (const auto& [lo, hi]: stage->writes) {
+		if (address < hi && lo < address + size) {
+			stage->Settle(FenceWrites);
+			return;
+		}
+	}
+}
 
 // Whether a draw is one the stage can record later: nothing but registers and guest memory decides
 // what it is, and preparing it neither waits for the GPU nor records anything.
@@ -1833,10 +1910,16 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 		return ok;
 	}
 	const auto stores = [](const Program* program) {
-		return program != nullptr && (WritesMemory(program->info) || program->info.info.bda_writes);
+		return program != nullptr &&
+		       (WritesMemory(program->info) || program->info.info.bda_writes ||
+		        IR::FindBinding(program->info.bindings, IR::DescriptorBindingKind::Gds) != nullptr);
 	};
 	// The next draws' resources are read with the CPU: what this one writes must be known by then.
-	const bool writes = stores(job.vertex) || stores(job.pixel);
+	bool writes = stores(job.vertex) || stores(job.pixel);
+	if (writes && stage.labels) {
+		writes = !(stage.NoteWrites(job.vertex, job.vertex_prep) &&
+		           stage.NoteWrites(job.pixel, job.pixel_prep));
+	}
 	job.args = args;
 	job.ctx  = ctx;
 	job.ucfg = ucfg;
@@ -1864,8 +1947,14 @@ void DrawPacket(uint32_t fence) noexcept {
 	if (fence == DrawPacketKeeps) {
 		return;
 	}
-	if (auto* stage = Stage(); stage != nullptr) {
+	if (auto* stage = Stage(); stage != nullptr && !(fence == DrawPacketLabel && stage->labels)) {
 		stage->Settle(fence);
+	}
+}
+
+void DrainDrawsForLabel() noexcept {
+	if (auto* stage = Stage(); stage != nullptr && !stage->labels) {
+		DrainDraws();
 	}
 }
 

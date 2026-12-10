@@ -6692,6 +6692,8 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 	                        kind == OpKind::ReadCheck || kind == OpKind::WaitRegMem ||
 	                        (kind == OpKind::EventWrite && !OcclusionCounter::Enabled())
 	                    ? Psm::DrawPacketKeeps
+	                : kind == OpKind::EndOfPipe || kind == OpKind::ReleaseMem
+	                    ? Psm::DrawPacketLabel
 	                    : 32u + static_cast<uint32_t>(kind));
 #endif
 	if (CpOpStatsEnabled()) [[unlikely]] {

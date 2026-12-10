@@ -86,6 +86,15 @@ void SetPassMirror(bool* open, uint64_t* serial) noexcept;
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
 void SetDrawDrain(void (*drain)()) noexcept;
+// Operations deferred behind queued draws: queued() counts the draws the calling thread has queued
+// (0: not the thread that queues); recording() is the number, from 1, of the draw the calling thread
+// records for it (UINT64_MAX: none). A commit in the middle of draw n moves the operations deferred
+// behind it to the next tick, which holds the rest of the draw.
+void SetDrawOrder(uint64_t (*queued)(), uint64_t (*recording)()) noexcept;
+// Queued draws that write guest memory (null: none): OnCpuRead and GpuWritePending call settle
+// first, which has them recorded when it is the calling thread that queued them and one of them
+// may write the range.
+void SetQueuedWrites(void (*settle)(uint64_t address, uint64_t size)) noexcept;
 // Commits the open command buffer when it holds commands or an operation waits for its tick
 // (force: always). Returns the newest committed tick.
 uint64_t Flush(FlushCause cause, bool force = false);
