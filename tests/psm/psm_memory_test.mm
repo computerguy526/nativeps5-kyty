@@ -243,6 +243,80 @@ void TestOneBuffer(Gpu& gpu) {
 	UnmapGuest(at + 260 * MB, bytes - 260 * MB);
 }
 
+// A large window gives up the pages of a range over its border, once; then they join.
+void TestCut() {
+	const uint64_t at = Base + (uint64_t {14} << 30u);
+	MapGuest(at, 400 * MB);
+	const auto big = M::Resolve(at, 160 * MB);
+	CHECK(big && big.size == 160 * MB);
+	const auto cuts = M::GetStats().windows_cut;
+	const auto over = M::Resolve(at + 159 * MB, 4 * MB);
+	CHECK(over && over.size == 4 * MB && M::GetStats().windows_cut == cuts + 1);
+	CHECK(M::GpuAddress(at + 100 * MB) == big.gpu_address + 100 * MB); // the rest is as it was
+	CHECK(M::GpuAddress(at + 159 * MB) == over.gpu_address);
+	const auto made = M::GetStats().windows_made;
+	CHECK(M::Resolve(at + 10 * MB, 100 * MB).gpu_address == big.gpu_address + 10 * MB);
+	CHECK(M::Resolve(at + 160 * MB, MB).gpu_address == over.gpu_address + MB);
+	CHECK(M::GetStats().windows_made == made);
+	const auto mid = M::Resolve(at + 320 * MB - MB, 2 * MB);
+	(void)mid;
+	// both ranges again and again: they end up in one window
+	for (int i = 0; i < 4; i++) {
+		CHECK(M::Resolve(at, 160 * MB).size == 160 * MB);
+		CHECK(M::Resolve(at + 159 * MB, 4 * MB).size == 4 * MB);
+	}
+	const auto settled = M::GetStats().windows_made;
+	const auto whole   = M::Resolve(at, 160 * MB);
+	CHECK(M::Resolve(at + 159 * MB, 4 * MB).gpu_address == whole.gpu_address + 159 * MB);
+	CHECK(M::GetStats().windows_made == settled);
+	// cut in the middle: both ends keep their buffer
+	const auto wide = M::Resolve(at + 200 * MB, 180 * MB);
+	CHECK(wide.size == 180 * MB);
+	UnmapGuest(at, 400 * MB);
+	CHECK(M::GpuAddress(at + 5 * MB) == 0);
+	g_done = g_tick.fetch_add(1);
+	const auto before = M::GetStats().residency_count;
+	M::FrameEnd();
+	CHECK(M::GetStats().residency_count < before && M::GetStats().retired_bytes == 0);
+	CHECK(M::GetStats().alias_ranges == 0);
+}
+
+// Windows nothing resolves leave, a shader pointer brings its one back, and that one stays.
+void TestEviction(Gpu& gpu) {
+	const uint64_t at = Base + (uint64_t {15} << 30u), out = Base + 5 * MB;
+	MapGuest(at, 64 * MB);
+	Words(at)[0] = 555, Words(at + 32 * MB)[0] = 777;
+	CHECK(M::Resolve(at, 16) && M::Resolve(at + 32 * MB, 16));
+	const auto frames = [&](int n, uint64_t keep) {
+		for (int i = 0; i < n; i++) {
+			if (keep != 0) (void)M::Resolve(keep, 16);
+			g_done = g_tick.fetch_add(1);
+			M::CommitResidency();
+			M::FrameEnd();
+		}
+	};
+	uint32_t v[2] {};
+	(void)M::BdaPageTable();
+	const auto evicted = M::GetStats().windows_evicted, bytes = M::GetStats().window_bytes;
+	frames(130, at + 32 * MB);
+	CHECK(M::GetStats().windows_evicted > evicted && M::GetStats().window_bytes < bytes);
+	CHECK(M::g_bda_table[at >> 14u] == 0 && M::g_bda_table[(at + 32 * MB) >> 14u] != 0);
+	if (gpu.copy != nil) {
+		gpu.Bda(at + 32 * MB, 1, v, out); // in use: never left
+		CHECK(v[0] == 777);
+		gpu.Bda(at, 1, v, out);
+		CHECK(v[0] == 0xdead); // missing this once
+		M::FrameEnd();
+		gpu.Bda(at, 1, v, out);
+		CHECK(v[0] == 555);
+		frames(260, 0);
+		gpu.Bda(at, 1, v, out);
+		CHECK(v[0] == 555); // it stayed
+	}
+	CHECK(M::Resolve(at + 32 * MB, 16)); // comes back when it is asked for
+	UnmapGuest(at, 64 * MB);
+}
+
 void TestGpuCopy(Gpu& gpu) {
 	Fill(Base + MB, MB, 1000);
 	gpu.Copy(Base + MB, Base + 3 * MB, MB);
@@ -610,10 +684,12 @@ PSM_TEST(guest_memory) {
 	ResidencySpeed("static, with the BDA table", M::ResidencyClass::Static);
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
 	TestOneBuffer(gpu);
+	TestCut();
+	TestEviction(gpu);
 	TestUpload(gpu);
 	TestThreads();
 	Speed();
-	char line[512];
+	char line[1024];
 	M::FormatStats(line, sizeof(line), 1);
 	std::printf("%s\nfootprint: start %llu MB, before bda %llu MB, after %llu MB; device %llu MB\n", line,
 	            start >> 20u, before_bda >> 20u, after_bda >> 20u,

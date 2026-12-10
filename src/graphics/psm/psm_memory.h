@@ -93,6 +93,12 @@ struct Stats {
 	uint64_t resolves = 0, resolve_fast = 0, resolve_failed = 0, clamped = 0;
 	uint64_t windows = 0, window_bytes = 0, windows_made = 0, windows_retired = 0, window_ns = 0;
 	uint64_t window_merges = 0; // windows replaced by a larger one over a border
+	uint64_t windows_cut = 0;     // large windows that gave pages to a window over their border
+	uint64_t retired_peak = 0;    // most bytes of replaced windows waiting for their tick
+	uint64_t windows_evicted = 0; // idle ones that left because the GPU's memory ran short
+	uint64_t used_bytes = 0, retired_bytes = 0; // windows resolved in the last 120 frames / on their way out
+	uint64_t resident_bytes = 0;                // both residency sets
+	uint64_t device_bytes = 0, device_limit = 0; // currentAllocatedSize / recommendedMaxWorkingSetSize
 	uint64_t alias_ranges  = 0; // second buffers over the same pages (must stay 0)
 	uint64_t residency_commits = 0, residency_ns = 0, residency_count = 0;
 	uint64_t uploads = 0, upload_bytes = 0, upload_chunks = 0;
@@ -105,7 +111,9 @@ struct Stats {
 // "mem win 40/640MB up 12.3MB ..." of the difference to the previous call divided by `frames`.
 int FormatStats(char* out, int size, uint32_t frames);
 
-// At a flip: retires windows and upload chunks, scans the BDA fault bitmap.
+// At a flip: releases what completed ticks used last, scans the BDA fault bitmap and lets go of
+// windows nothing resolved for NPS5_PSM_RESIDENT_FRAMES flips (default 120, 0: never; with
+// NPS5_PSM_RESIDENT_MB only while more than that is allocated on the device).
 void FrameEnd();
 
 #ifdef __OBJC__
@@ -132,7 +140,7 @@ void SetUntracked(bool untracked);
 // (ref.size < size); an unmapped address gives a nil buffer. Write access also does
 // MarkGpuWritten. A guest page has one MTLBuffer at a time (Metal 3 does not make GPU writes through
 // one buffer visible through another): refs of one page taken after each other name the same buffer,
-// except that a range over a window border replaces the windows it touches.
+// except that a range over a window border gets a new window that takes its pages over.
 BufferRef Resolve(uint64_t address, uint64_t size, Access access = Access::Read);
 // GPU address of one guest byte (0: not mapped).
 [[nodiscard]] uint64_t GpuAddress(uint64_t address);
@@ -155,8 +163,11 @@ UploadRef Upload(const void* data, uint64_t size, uint64_t align = 16);
 // them: `ulong table[2^26]`, index = guest >> 14, entry = GPU address of that 16 KiB guest page (0:
 // missing), and an atomic uint bitmap of one bit per missing page read. Both resident. The table
 // object can change when guest memory is mapped: ask again for every draw/dispatch that binds it.
-// The first call makes the mapped guest memory visible to the GPU (NPS5_PSM_BDA_EAGER=0: only
-// pages the bitmap reported, one frame late).
+// Lazy: the table names the windows that exist (what bindings resolved, what pointers read before).
+// A pointer to any other page reads 0 (a store is dropped) and sets its bit in the bitmap; when that
+// tick has completed the window is made, resident and stays, so later work sees the page: wrong for
+// the frames in flight only, but for good in a dispatch that runs once. NPS5_PSM_BDA_EAGER=1: all
+// guest memory the game touched is in the table from the start.
 id<MTLBuffer> BdaPageTable();
 id<MTLBuffer> BdaFaultBuffer();
 
@@ -167,7 +178,7 @@ enum class ResidencyClass : uint8_t { Static, Dynamic, Count };
 // Any thread. The allocation is held until RemoveResident's tick completed.
 void AddResident(id<MTLAllocation> allocation, ResidencyClass cls = ResidencyClass::Dynamic);
 void RemoveResident(id<MTLAllocation> allocation);
-// psm_device: before every [cb commit]. Free when nothing changed.
+// psm_device: before every [cb commit]. Also releases what completed ticks used last.
 void CommitResidency();
 
 #endif // __OBJC__

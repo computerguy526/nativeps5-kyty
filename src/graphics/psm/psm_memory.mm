@@ -5,8 +5,9 @@
 // is ever zero-filled or copied. Windows never overlap: Metal 3 gives no way to make pages the GPU
 // wrote through one MTLBuffer visible through another over the same pages (measured: no barrier,
 // fence or event does), so every guest page has exactly one buffer, the same for bindings, BDA
-// pointers and copies. A range that crosses a window border replaces the windows it touches by one
-// larger window; the old ones live until the open tick completed. Each window is made over a private read-write
+// pointers and copies. A range that crosses a window border gets a new window that takes its pages
+// over: small windows it touches join it whole and go (they live until the open tick completed),
+// large ones keep their buffer and only lose those pages. Each window is made over a private read-write
 // mach_vm_remap of the guest view: one call whatever number of mappings the range spans, and the
 // page watch of the guest view (a store trap) never gets in the way of making a buffer.
 //
@@ -50,7 +51,7 @@ constexpr uint64_t AddressLimit  = uint64_t {1} << 40u;
 constexpr uint32_t SlotBits      = 24; // 16 MiB windows
 constexpr uint64_t SlotBytes     = uint64_t {1} << SlotBits;
 constexpr uint64_t SlotCount     = AddressLimit >> SlotBits;
-constexpr uint64_t AbsorbBytes   = uint64_t {1} << 30u; // a merge takes neighbours in up to this size
+constexpr uint64_t MergeBytes    = uint64_t {64} << 20u; // a larger window is cut, not made again
 constexpr uint32_t RegionBits    = 22; // 4 MiB of versions and watches
 constexpr uint64_t RegionBytes   = uint64_t {1} << RegionBits;
 constexpr uint64_t RegionCount   = AddressLimit >> RegionBits;
@@ -104,7 +105,8 @@ bool ProtectGuest(uint64_t address, uint64_t size, bool writable) noexcept {
 struct AtomicStats {
 	std::atomic<uint64_t> resolves {0}, resolve_fast {0}, resolve_failed {0}, clamped {0};
 	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
-	    window_ns {0}, window_merges {0}, alias_ranges {0};
+	    window_ns {0}, window_merges {0}, alias_ranges {0},
+	    windows_evicted {0}, windows_cut {0}, retired_peak {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
@@ -252,10 +254,14 @@ void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) {
 
 // --- windows -------------------------------------------------------------------------------------
 struct Window {
-	uint64_t      base = 0, end = 0; // guest
-	uint64_t      gpu  = 0;
+	uint64_t      base = 0, end = 0; // the guest pages it is the buffer of
+	uint64_t      origin = 0;        // guest address of the buffer's first byte (<= base)
+	uint64_t      gpu  = 0;          // of base
 	uint64_t      tick = 0; // retired: the last tick that may use it
+	uint64_t      used = 0; // frame of the last resolve
 	id<MTLBuffer> buffer;
+	std::shared_ptr<char> share; // held by every window of the buffer (one cut in two)
+	bool          settled = false; // was cut, or took part of a cut window: joined whole next time
 	bool          alias = false; // over pages that also have another buffer (counted: alias_ranges)
 };
 
@@ -265,7 +271,16 @@ Window*                     g_slots[SlotCount];  // the window last found for ea
 std::vector<Window*>        g_alias;             // the exceptions (a union past g_max_union)
 std::vector<Window*>        g_retired;
 std::vector<std::pair<uint64_t, uint64_t>> g_remap; // what an unmap left of windows: make again for BDA
-uint64_t                    g_max_union = uint64_t {8} << 30u;
+uint64_t                    g_max_union = uint64_t {4} << 30u;
+// Windows no one resolved for a while give their memory back to the system (EvictIdle).
+uint64_t g_frame            = 1;   // flips
+uint64_t g_resident_frames  = 120; // idle this long: may leave (0: never)
+uint64_t g_resident_budget  = 0;   // only while more than this is allocated on the device (0: always)
+uint64_t g_gpu_limit        = 0;   // recommendedMaxWorkingSetSize
+uint64_t g_bda_used[SlotCount / 64] {}; // 16 MiB pieces a shader pointer was seen to read: they stay
+uint64_t g_evicted_slots[SlotCount / 64] {}; // not mapped again for shader pointers on suspicion
+bool     TestBit(const uint64_t* bits, uint64_t i) { return (bits[i / 64] >> (i % 64u) & 1u) != 0; }
+void     SetBit(uint64_t* bits, uint64_t i) { bits[i / 64] |= uint64_t {1} << (i % 64u); }
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_refused; // ranges no buffer could be made of -> map generation
 
 id<MTLDevice>       g_device;
@@ -293,7 +308,7 @@ bool                  g_bda_chunk_used[BdaChunks] {};
 bool                  g_bda_dirty = false; // a chunk was replaced: make the buffer again
 id<MTLBuffer>         g_bda_buffer;
 id<MTLBuffer>         g_bda_fault;
-bool                  g_bda_eager      = true;
+bool                  g_bda_eager      = false;
 uint64_t              g_bda_max        = 0;
 uint64_t              g_bda_generation = 0;
 bool                  g_bda_scan       = true; // once a frame
@@ -339,6 +354,9 @@ void BdaWindow(const Window& w, bool gone) {
 	}
 }
 
+void CommitSets();
+void ScanBdaFaults();
+
 // A no-copy buffer over guest [lo, hi) (host-page aligned, mapped), in no list yet. g_win_lock held.
 Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	const auto key = std::make_pair(lo, hi);
@@ -383,13 +401,16 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	auto* w   = new Window();
 	w->base   = lo;
 	w->end    = hi;
+	w->origin = lo;
+	w->share  = std::make_shared<char>();
 	w->gpu    = buffer.gpuAddress;
 	w->buffer = buffer;
 	w->alias  = alias;
+	w->used   = g_frame;
 	AddResident(buffer, ResidencyClass::Static);
 	if (!alias) {
 		// Committed work may read the page table as it changes: the memory is resident first.
-		if (g_bda_live) CommitResidency();
+		if (g_bda_live) CommitSets();
 		BdaWindow(*w, false);
 	}
 	Add(g_stats.windows);
@@ -408,6 +429,11 @@ void RetireWindow(Window* w) {
 	}
 	w->tick = Tick();
 	g_retired.push_back(w);
+	uint64_t leaving = 0;
+	for (const auto* r: g_retired) leaving += r->end - r->base;
+	if (leaving > g_stats.retired_peak.load(std::memory_order_relaxed)) {
+		g_stats.retired_peak.store(leaving, std::memory_order_relaxed);
+	}
 	g_stats.windows.fetch_sub(1, std::memory_order_relaxed);
 	g_stats.window_bytes.fetch_sub(w->end - w->base, std::memory_order_relaxed);
 	Add(g_stats.windows_retired);
@@ -424,49 +450,89 @@ std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
 	return it;
 }
 
-// The window over all of [lo, hi) (host-page aligned, mapped) and of every window that overlaps it,
-// which it replaces. Null: no buffer can be made of that much. g_win_lock held.
-Window* CoverWindow(uint64_t lo, uint64_t hi) {
-	auto     first = FirstBehind(lo), last = first;
-	uint64_t merged = 0;
-	for (; last != g_windows.end() && last->first < hi; ++last) {
-		lo = std::min(lo, last->second->base);
-		hi = std::max(hi, last->second->end);
-		merged++;
+// A live window keeps [lo, hi) only; its buffer stays as it is. Another window has the other pages.
+void TrimWindow(Window* w, uint64_t lo, uint64_t hi) {
+	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
+		if (g_slots[slot] == w) g_slots[slot] = nullptr;
 	}
-	if (merged != 0) {
-		// Neighbours come along up to twice the size, so that ranges walking over many borders make
-		// a few growing windows and not one for each border.
-		const uint64_t limit = std::min(AbsorbBytes, (hi - lo) * 2);
-		for (bool grew = true; grew;) {
-			grew = false;
-			if (first != g_windows.begin()) {
-				const auto* w = std::prev(first)->second;
-				if (w->end == lo && hi - w->base <= limit) {
-					lo   = w->base;
-					grew = true;
-					--first;
-					merged++;
-				}
-			}
-			if (last != g_windows.end() && last->first == hi && last->second->end - lo <= limit) {
-				hi   = last->second->end;
+	const uint64_t lost = (w->end - w->base) - (hi - lo);
+	g_stats.window_bytes.fetch_sub(lost, std::memory_order_relaxed);
+	if (g_bda_table != nullptr) {
+		g_stats.bda_pages.fetch_sub(lost / HostPage, std::memory_order_relaxed);
+	}
+	w->gpu += lo - w->base;
+	w->base    = lo;
+	w->end     = hi;
+	w->settled = true;
+}
+
+// The window over all of [lo, hi) (host-page aligned, mapped), made new: the pages leave the
+// windows that had them. [wish_lo, wish_hi): what it may take besides, as far as no window has it.
+// Null: no buffer can be made of it. g_win_lock held.
+Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi) {
+	for (bool grew = true; grew;) {
+		grew = false;
+		for (auto it = FirstBehind(lo); it != g_windows.end() && it->first < hi; ++it) {
+			const auto* w = it->second;
+			if (w->base >= lo && w->end <= hi) continue;
+			if (w->settled || w->end - w->base <= MergeBytes) {
+				lo   = std::min(lo, w->base);
+				hi   = std::max(hi, w->end);
 				grew = true;
-				++last;
-				merged++;
+				break;
 			}
 		}
 	}
 	if (hi - lo > g_max_union) return nullptr;
-	auto* w = MakeWindow(lo, hi, false);
-	if (w == nullptr) return nullptr;
-	for (auto it = first; it != last;) {
-		RetireWindow(it->second);
-		it = g_windows.erase(it);
+	auto first = FirstBehind(lo);
+	if (first == g_windows.end() || first->first >= lo) {
+		const uint64_t floor = first != g_windows.begin() ? std::prev(first)->second->end : 0;
+		lo                   = std::min(lo, std::max(wish_lo, floor));
 	}
-	g_windows[lo] = w;
-	Add(g_stats.window_merges, merged);
-	return w;
+	{
+		// The window the range ends in (cut or whole inside), else the free pages behind it.
+		auto it = g_windows.lower_bound(hi);
+		const bool inside = it != g_windows.begin() && std::prev(it)->second->end > hi;
+		if (!inside) hi = std::max(hi, std::min(wish_hi, it != g_windows.end() ? it->first : wish_hi));
+	}
+	auto* made = MakeWindow(lo, hi, false);
+	if (made == nullptr) return nullptr;
+	uint64_t taken = 0;
+	for (auto it = FirstBehind(lo); it != g_windows.end() && it->first < hi;) {
+		auto*          w    = it->second;
+		const uint64_t base = w->base, end = w->end;
+		taken++;
+		made->settled |= w->settled;
+		if (base >= lo && end <= hi) {
+			it = g_windows.erase(it);
+			RetireWindow(w);
+			continue;
+		}
+		made->settled = true;
+		Add(g_stats.windows_cut);
+		if (base < lo && end > hi) { // both ends stay: two windows of one buffer
+			auto* behind = new Window(*w);
+			TrimWindow(behind, hi, end);
+			Add(g_stats.windows);
+			Add(g_stats.window_bytes, end - base);
+			if (g_bda_table != nullptr) Add(g_stats.bda_pages, (end - base) / HostPage);
+			TrimWindow(w, base, lo);
+			g_windows[hi] = behind;
+			break;
+		}
+		if (base < lo) {
+			TrimWindow(w, base, lo);
+			++it;
+		} else {
+			it = g_windows.erase(it);
+			TrimWindow(w, hi, end);
+			g_windows[hi] = w;
+			break;
+		}
+	}
+	g_windows[lo] = made;
+	Add(g_stats.window_merges, taken);
+	return made;
 }
 
 // The window holding [address, +size); size is cut to the mapping. g_win_lock held.
@@ -476,6 +542,7 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 	auto*&   cached = g_slots[address >> SlotBits];
 	if (Holds(cached, address, end)) {
 		Add(g_stats.resolve_fast);
+		cached->used = g_frame;
 		return cached;
 	}
 	uint64_t run_base = 0, run_end = 0;
@@ -488,15 +555,17 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 	}
 	if (const auto it = FirstBehind(address);
 	    it != g_windows.end() && Holds(it->second, address, end)) {
+		it->second->used = g_frame;
 		return cached = it->second;
 	}
 	for (auto* w: g_alias) {
 		if (Holds(w, address, end)) return w;
 	}
-	auto* w = CoverWindow(std::max(Down(address, SlotBytes), Down(run_base, HostPage)),
-	                      std::min(Up(end, SlotBytes), Up(run_end, HostPage)));
-	// Something in there cannot be shared: just the pages asked for (and their windows).
-	if (w == nullptr) w = CoverWindow(Down(address, HostPage), Up(end, HostPage));
+	const uint64_t lo = Down(address, HostPage), hi = Up(end, HostPage);
+	auto*          w  = CoverWindow(lo, hi, std::max(Down(address, SlotBytes), Down(run_base, HostPage)),
+	                                std::min(Up(end, SlotBytes), Up(run_end, HostPage)));
+	// Something in there cannot be shared: just the pages asked for.
+	if (w == nullptr) w = CoverWindow(lo, hi, lo, hi);
 	if (w != nullptr) return cached = w;
 	// Last resort: a second buffer over pages that have one. GPU writes may be read stale.
 	w = MakeWindow(Down(address, HostPage), Up(end, HostPage), true);
@@ -505,6 +574,39 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 		Add(g_stats.alias_ranges);
 	}
 	return w;
+}
+
+// Windows idle for g_resident_frames leave, the longest idle first: the source of a texture uploaded
+// once, a level left behind. A shader pointer can still reach one, so it leaves the page table with
+// it: such a read finds the page missing (zero; a store is dropped), the fault bitmap reports it,
+// and the window comes back and stays from then on (g_bda_used). g_win_lock held.
+void EvictIdle() {
+	if (g_resident_frames == 0 || g_device == nil) return;
+	uint64_t allocated = g_resident_budget != 0 ? uint64_t(g_device.currentAllocatedSize) : UINT64_MAX;
+	if (g_resident_budget != 0) {
+		for (const auto* w: g_retired) allocated -= std::min(allocated, w->end - w->base); // on their way out
+		if (allocated <= g_resident_budget) return;
+	}
+	std::vector<Window*> idle;
+	for (const auto& [base, w]: g_windows) {
+		if (g_frame - w->used < g_resident_frames) continue;
+		bool stays = false;
+		for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits && !stays; slot++) {
+			stays = TestBit(g_bda_used, slot);
+		}
+		if (!stays) idle.push_back(w);
+	}
+	std::sort(idle.begin(), idle.end(), [](const Window* a, const Window* b) { return a->used < b->used; });
+	for (auto* w: idle) {
+		if (allocated <= g_resident_budget) break;
+		allocated -= std::min(allocated, w->end - w->base);
+		for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
+			SetBit(g_evicted_slots, slot);
+		}
+		g_windows.erase(w->base);
+		RetireWindow(w);
+		Add(g_stats.windows_evicted);
+	}
 }
 
 // --- GPU write ticks -------------------------------------------------------------------------------
@@ -910,10 +1012,16 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	// psm_sync's fences order every encoder, and shaders reach the windows through pointers Metal does
 	// not see: its own tracking would only add barriers.
 	g_untracked  = EnvOn("NPS5_PSM_UNTRACKED", g_untracked || EnvOn("NPS5_PSM_FENCES", true));
-	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", true);
+	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
+	if (g_bda_eager) g_resident_frames = 0; // it maps memory on suspicion: idle says nothing
 	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
 	g_max_window = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_WINDOW_MB", 1024), device.maxBufferLength);
-	g_max_union  = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_UNION_MB", 8192), device.maxBufferLength);
+	g_max_union  = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_UNION_MB", 4096), device.maxBufferLength);
+	g_gpu_limit  = device.recommendedMaxWorkingSetSize;
+	g_resident_budget = EnvMb("NPS5_PSM_RESIDENT_MB", 0);
+	if (const char* v = std::getenv("NPS5_PSM_RESIDENT_FRAMES"); v != nullptr && *v != 0) {
+		g_resident_frames = std::strtoull(v, nullptr, 0);
+	}
 	static const char* const names[] = {"psm static", "psm dynamic"};
 	for (int i = 0; i < int(ResidencyClass::Count); i++) {
 		MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
@@ -998,8 +1106,8 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
 			return ref;
 		}
 		ref.buffer      = w->buffer;
-		ref.offset      = address - w->base;
-		ref.gpu_address = w->gpu + ref.offset;
+		ref.offset      = address - w->origin;
+		ref.gpu_address = w->gpu + (address - w->base);
 		ref.size        = size;
 	}
 	if (access != Access::Read) MarkGpuWritten(address, size);
@@ -1059,6 +1167,17 @@ id<MTLBuffer> MakeBdaBuffer() {
 	                              deallocator:nil];
 }
 
+// The table's pieces for all mapped guest memory.
+void BdaUseMapped() {
+	const Guard lock(g_runs_lock);
+	for (const auto& [lo, hi]: g_runs) {
+		for (uint64_t chunk = (lo >> HostPageBits) * 8 / BdaChunkBytes;
+		     chunk <= ((hi - 1) >> HostPageBits) * 8 / BdaChunkBytes; chunk++) {
+			BdaUseChunk(chunk);
+		}
+	}
+}
+
 // The 512 MiB table as one range of address space whose unused 2 MiB pieces are all the same zero
 // pages: about 2 MiB of memory per 4 GiB of guest addresses in use. g_win_lock held.
 void CreateBdaTable() {
@@ -1075,7 +1194,9 @@ void CreateBdaTable() {
 		                   &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
 	}
 	if (ok) {
-		g_bda_table  = reinterpret_cast<uint64_t*>(at);
+		g_bda_table = reinterpret_cast<uint64_t*>(at);
+		BdaUseMapped(); // now, not one by one: every change makes the whole buffer again
+		g_bda_dirty  = false;
 		g_bda_buffer = MakeBdaBuffer();
 	}
 	if (g_bda_buffer == nil) {
@@ -1107,6 +1228,30 @@ bool Touched(uint64_t lo, uint64_t hi) {
 	return false;
 }
 
+// Windows for what no window has of mapped [lo, hi). g_win_lock held.
+void MapGaps(uint64_t lo, uint64_t hi) {
+	for (uint64_t at = lo; at < hi;) {
+		const auto it = FirstBehind(at);
+		if (it != g_windows.end() && it->first <= at) {
+			at = it->second->end;
+			continue;
+		}
+		const uint64_t stop = std::min({hi, it != g_windows.end() ? it->first : hi,
+		                                Down(at, SlotBytes) + SlotBytes});
+		uint64_t       size = stop - at;
+		(void)FindWindow(at, size);
+		at = stop;
+	}
+}
+bool HasGaps(uint64_t lo, uint64_t hi) {
+	for (uint64_t at = lo; at < hi;) {
+		const auto it = FirstBehind(at);
+		if (it == g_windows.end() || it->first > at) return true;
+		at = it->second->end;
+	}
+	return false;
+}
+
 // Makes the slot windows of guest memory the game has touched: everything at the first call, then a
 // few pieces a frame (asking costs up to 20 us a piece). g_win_lock held.
 void BdaMapTouched() {
@@ -1116,10 +1261,11 @@ void BdaMapTouched() {
 		g_bda_generation = generation;
 		g_bda_todo.clear();
 		g_bda_cursor = 0;
+		BdaUseMapped();
 		const Guard lock(g_runs_lock);
 		for (const auto& [lo, hi]: g_runs) {
 			for (uint64_t slot = Down(lo, SlotBytes); slot < hi; slot += SlotBytes) {
-				g_bda_todo.push_back(std::max(slot, lo));
+				if (!TestBit(g_evicted_slots, slot >> SlotBits)) g_bda_todo.push_back(std::max(slot, lo));
 			}
 		}
 	}
@@ -1133,16 +1279,17 @@ void BdaMapTouched() {
 			continue;
 		}
 		const uint64_t b    = std::min(Down(a, SlotBytes) + SlotBytes, end);
-		const auto     it   = FirstBehind(a);
-		if (it == g_windows.end() || !Holds(it->second, a, b)) {
+		if (HasGaps(a, b)) {
 			asked++;
 			if (!Touched(a, Up(b, HostPage))) {
 				g_bda_cursor++;
 				continue;
 			}
-			if (g_stats.window_bytes.load(std::memory_order_relaxed) + (b - a) > g_bda_max) return;
-			uint64_t size = b - a;
-			(void)FindWindow(a, size);
+			if (g_stats.window_bytes.load(std::memory_order_relaxed) + (b - a) > g_bda_max ||
+			    (g_resident_budget != 0 && g_device.currentAllocatedSize > g_resident_budget)) {
+				return;
+			}
+			MapGaps(a, b);
 		}
 		g_bda_todo[g_bda_cursor] = g_bda_todo.back();
 		g_bda_todo.pop_back();
@@ -1161,10 +1308,7 @@ id<MTLBuffer> BdaPageTable() {
 	while (!g_remap.empty()) {
 		const auto [lo, hi] = g_remap.back();
 		g_remap.pop_back();
-		for (uint64_t at = lo; at < hi; at = Down(at, SlotBytes) + SlotBytes) {
-			uint64_t size = std::min(hi, Down(at, SlotBytes) + SlotBytes) - at;
-			(void)FindWindow(at, size);
-		}
+		MapGaps(lo, hi);
 	}
 	if (g_bda_dirty) {
 		g_bda_dirty = false;
@@ -1221,7 +1365,9 @@ void RemoveResident(id<MTLAllocation> allocation) {
 	g_leaving.emplace_back(allocation, Tick());
 }
 
-void CommitResidency() {
+namespace {
+
+void CommitSets() {
 	for (int i = 0; i < int(ResidencyClass::Count); i++) {
 		if (!g_set_dirty[i].load(std::memory_order_acquire)) continue;
 		const uint64_t start = NowNs();
@@ -1231,6 +1377,72 @@ void CommitResidency() {
 		Add(g_stats.residency_commits);
 		Add(g_stats.residency_ns, NowNs() - start);
 	}
+}
+
+// What completed ticks were the last to use leaves its set, then is freed, outside every lock.
+void ReleaseCompleted() {
+	const uint64_t       done = g_timeline.completed != nullptr ? DoneTick() : 0;
+	std::vector<Window*> gone;
+	{
+		const Guard lock(g_win_lock);
+		for (size_t i = 0; i < g_retired.size();) {
+			if (g_retired[i]->tick <= done) {
+				gone.push_back(g_retired[i]);
+				g_retired[i] = g_retired.back();
+				g_retired.pop_back();
+			} else {
+				i++;
+			}
+		}
+	}
+	std::vector<id<MTLAllocation>> left;
+	{
+		const Guard lock(g_res_lock);
+		const auto  leave = [](id<MTLAllocation> a) {
+            const auto it = g_resident.find((__bridge const void*)a);
+            if (it == g_resident.end()) return;
+            [g_sets[int(it->second.cls)] removeAllocation:a];
+            g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
+            g_resident.erase(it);
+            g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);
+		};
+		for (auto* w: gone) {
+			const auto share = std::move(w->share);
+			if (share.use_count() == 1) leave(w->buffer); // no other window of the buffer
+		}
+		for (size_t i = 0; i < g_leaving.size();) {
+			if (g_leaving[i].second > done) {
+				i++;
+				continue;
+			}
+			left.push_back(g_leaving[i].first);
+			leave(left.back());
+			g_leaving[i] = g_leaving.back();
+			g_leaving.pop_back();
+		}
+	}
+	// The sets let go of the memory at their commit.
+	if (!gone.empty() || !left.empty()) CommitSets();
+	for (auto* w: gone) delete w;
+}
+
+} // namespace
+
+void CommitResidency() {
+	// Every commit, not every flip: a loading screen can go seconds without one, with everything that
+	// was replaced meanwhile still counted against the GPU's memory.
+	ReleaseCompleted();
+	// Missing pages shaders read come back as soon as the GPU has reported them.
+	static uint64_t scanned_tick = 0, scanned_ns = 0;
+	if (g_bda_fault != nil && g_timeline.completed != nullptr) {
+		const uint64_t done = DoneTick(), now = NowNs();
+		if (done != scanned_tick && now - scanned_ns > 2000000) {
+			scanned_tick = done;
+			scanned_ns   = now;
+			ScanBdaFaults();
+		}
+	}
+	CommitSets();
 }
 
 // === frames and statistics ========================================================================
@@ -1255,8 +1467,10 @@ void ScanBdaFaults() {
 				if ((bits >> b & 1u) == 0) continue;
 				Add(g_stats.bda_faults);
 				const Guard lock(g_win_lock);
-				uint64_t size = 1;
-				if (FindWindow(((word << 5u) + b) << HostPageBits, size) == nullptr) {
+				uint64_t       size    = 1;
+				const uint64_t address = ((word << 5u) + b) << HostPageBits;
+				SetBit(g_bda_used, address >> SlotBits);
+				if (FindWindow(address, size) == nullptr) {
 					Add(g_stats.bda_faults_unmapped);
 				}
 			}
@@ -1267,53 +1481,13 @@ void ScanBdaFaults() {
 } // namespace
 
 void FrameEnd() {
-	const uint64_t done = g_timeline.completed != nullptr ? DoneTick() : 0;
-	std::vector<Window*> gone;
 	{
 		const Guard lock(g_win_lock);
+		g_frame++;
 		g_bda_scan = true;
-		for (size_t i = 0; i < g_retired.size();) {
-			if (g_retired[i]->tick <= done) {
-				gone.push_back(g_retired[i]);
-				g_retired[i] = g_retired.back();
-				g_retired.pop_back();
-			} else {
-				i++;
-			}
-		}
+		EvictIdle();
 	}
-	std::vector<id<MTLAllocation>> left;
-	{
-		const Guard lock(g_res_lock);
-		for (auto* w: gone) {
-			const auto it = g_resident.find((__bridge const void*)w->buffer);
-			if (it == g_resident.end()) continue;
-			[g_sets[int(it->second.cls)] removeAllocation:w->buffer];
-			g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
-			g_resident.erase(it);
-			g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);
-		}
-		for (size_t i = 0; i < g_leaving.size();) {
-			if (g_leaving[i].second > done) {
-				i++;
-				continue;
-			}
-			const auto it = g_resident.find((__bridge const void*)g_leaving[i].first);
-			if (it != g_resident.end()) {
-				[g_sets[int(it->second.cls)] removeAllocation:g_leaving[i].first];
-				g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
-				g_resident.erase(it);
-				g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);
-			}
-			left.push_back(g_leaving[i].first);
-			g_leaving[i] = g_leaving.back();
-			g_leaving.pop_back();
-		}
-	}
-	// The set lets go of the memory at its next commit; the buffers are freed after it, here, outside
-	// every lock.
-	if (!gone.empty() || !left.empty()) CommitResidency();
-	for (auto* w: gone) delete w;
+	ReleaseCompleted();
 	ScanBdaFaults();
 }
 
@@ -1331,6 +1505,9 @@ Stats GetStats() noexcept {
 	PSM_COPY(window_ns);
 	PSM_COPY(window_merges);
 	PSM_COPY(alias_ranges);
+	PSM_COPY(windows_evicted);
+	PSM_COPY(windows_cut);
+	PSM_COPY(retired_peak);
 	PSM_COPY(residency_commits);
 	PSM_COPY(residency_ns);
 	PSM_COPY(residency_count);
@@ -1350,8 +1527,21 @@ Stats GetStats() noexcept {
 	PSM_COPY(bda_table_rebuilds);
 #undef PSM_COPY
 	s.mapped_bytes = g_mapped_bytes.load(std::memory_order_relaxed);
-	const Guard lock(g_runs_lock);
-	s.mapped_ranges = g_runs.size();
+	{
+		const Guard lock(g_runs_lock);
+		s.mapped_ranges = g_runs.size();
+	}
+	{
+		const Guard lock(g_win_lock);
+		for (const auto& [base, w]: g_windows) {
+			if (g_frame - w->used < 120) s.used_bytes += w->end - w->base;
+		}
+		for (const auto* w: g_retired) s.retired_bytes += w->end - w->base;
+	}
+	const Guard lock(g_res_lock);
+	for (auto set: g_sets) s.resident_bytes += set.allocatedSize;
+	s.device_bytes = g_device.currentAllocatedSize;
+	s.device_limit = g_gpu_limit;
 	return s;
 }
 
@@ -1362,9 +1552,9 @@ int FormatStats(char* out, int size, uint32_t frames) {
 	const auto   per = [&](uint64_t a, uint64_t b) { return double(a - b) / n; };
 	const int    len = std::snprintf(
         out, size_t(size),
-        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
+        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu cut %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
         "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
-        "gpuw %.0f/f bda %lluMB f%llu",
+        "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu",
         static_cast<unsigned long long>(now.mapped_bytes >> 20u),
         static_cast<unsigned long long>(now.mapped_ranges),
         static_cast<unsigned long long>(now.windows),
@@ -1373,6 +1563,7 @@ int FormatStats(char* out, int size, uint32_t frames) {
         static_cast<unsigned long long>(now.windows_retired - last.windows_retired),
         double(now.window_ns - last.window_ns) * 1e-6,
         static_cast<unsigned long long>(now.window_merges - last.window_merges),
+        static_cast<unsigned long long>(now.windows_cut - last.windows_cut),
         static_cast<unsigned long long>(now.alias_ranges), per(now.resolves, last.resolves),
         per(now.resolve_fast, last.resolve_fast), per(now.resolve_failed, last.resolve_failed),
         per(now.clamped, last.clamped), per(now.uploads, last.uploads),
@@ -1382,7 +1573,14 @@ int FormatStats(char* out, int size, uint32_t frames) {
         per(now.residency_ns, last.residency_ns) * 1e-6, per(now.faults, last.faults),
         per(now.watch_calls, last.watch_calls), per(now.gpu_marks, last.gpu_marks),
         static_cast<unsigned long long>(now.bda_pages >> 6u),
-        static_cast<unsigned long long>(now.bda_faults - last.bda_faults));
+        static_cast<unsigned long long>(now.bda_faults - last.bda_faults),
+        static_cast<unsigned long long>(now.device_bytes >> 20u),
+        static_cast<unsigned long long>(now.device_limit >> 20u),
+        static_cast<unsigned long long>(now.resident_bytes >> 20u),
+        static_cast<unsigned long long>(now.used_bytes >> 20u),
+        static_cast<unsigned long long>(now.retired_bytes >> 20u),
+        static_cast<unsigned long long>(now.retired_peak >> 20u),
+        static_cast<unsigned long long>(now.windows_evicted - last.windows_evicted));
 	last = now;
 	return std::min(len, size > 0 ? size - 1 : 0);
 }
