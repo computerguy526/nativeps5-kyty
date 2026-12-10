@@ -118,9 +118,13 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_command_pool(graphics, m_master), m_command(*this) {
 	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
 	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
+	Psm::Sync::SetPassMirror(&m_command.m_rendering, &m_command.m_rendering_serial);
 	Psm::Sync::SetRecordingThreadCheck([] { return GuestGpu::IsGpuThread(); });
 }
-CommandScheduler::~CommandScheduler() { Psm::Sync::SetTickMirror(nullptr, nullptr); }
+CommandScheduler::~CommandScheduler() {
+	Psm::Sync::SetTickMirror(nullptr, nullptr);
+	Psm::Sync::SetPassMirror(nullptr, nullptr);
+}
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {

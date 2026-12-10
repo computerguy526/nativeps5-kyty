@@ -125,6 +125,8 @@ struct State {
 	id<MTLFence> fence_mem = nil; // after encoders that stored to memory
 	bool         all_valid = false, mem_valid = false;
 	bool         pass_open = false, pass_writes = false;
+	bool*        mirror_pass        = nullptr;
+	uint64_t*    mirror_pass_serial = nullptr;
 	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
 	bool         fences     = true;
 	bool         track      = false; // image hazards are Metal's (TrackImages)
@@ -335,6 +337,15 @@ void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept {
 static bool Recording() noexcept {
 	const auto check = S().recording.load(std::memory_order_relaxed);
 	return !t_runner && (check == nullptr || check());
+}
+
+void SetPassMirror(bool* open, uint64_t* serial) noexcept {
+	auto& s              = S();
+	s.mirror_pass        = open;
+	s.mirror_pass_serial = serial;
+	if (open != nullptr) {
+		*open = s.pass_open;
+	}
 }
 
 void SetTickMirror(std::atomic<uint64_t>* current, std::atomic<uint64_t>* completed) noexcept {
@@ -548,6 +559,10 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 	s.pass_open   = true;
 	s.pass_writes = false;
 	s.encoder_serial++;
+	if (s.mirror_pass != nullptr) {
+		*s.mirror_pass        = true;
+		*s.mirror_pass_serial = s.encoder_serial;
+	}
 	if (!s.fences || s.fence_all == nil) {
 		return;
 	}
@@ -573,6 +588,9 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder) {
 	auto& s     = S();
 	s.pass_open = false;
+	if (s.mirror_pass != nullptr) {
+		*s.mirror_pass = false;
+	}
 	if (!s.fences || s.fence_all == nil) {
 		return;
 	}
