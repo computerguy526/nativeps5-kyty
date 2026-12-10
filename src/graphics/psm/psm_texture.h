@@ -42,6 +42,7 @@ struct ViewUse {
 	bool identity      = false; // no DST_SEL swizzle (storage, or the shader converts the format)
 	bool r128          = false; // 4-dword T#
 	bool mip_dynamic   = false; // IMAGE_STORE_MIP: the view keeps every level
+	uint8_t mip        = 0;     // storage with mip_count > 1: the single level BASE_LEVEL + mip
 	Prospero::TextureNumericClass numeric = Prospero::TextureNumericClass::Float;
 	bool operator==(const ViewUse&) const = default;
 };
@@ -86,9 +87,12 @@ struct TextureRef {
 // Storage use: marks the surface as GPU-written by the current command buffer.
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use);
 // The same for a recompiler resource + its descriptor value (StagePrep::resources.images[i]).
+// mip: element k of a storage binding with mip_count > 1 (one array element per mip).
 inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource,
-                             const uint32_t*                            words) {
-	return GetTexture(words, ViewUseOf(resource));
+                             const uint32_t* words, uint32_t mip = 0) {
+	ViewUse use = ViewUseOf(resource);
+	use.mip     = static_cast<uint8_t>(mip);
+	return GetTexture(words, use);
 }
 
 // A sampler for an S# (4 dwords). Created with supportArgumentBuffers; point: force point filtering

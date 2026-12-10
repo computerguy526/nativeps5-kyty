@@ -1,0 +1,1349 @@
+#include "graphics/psm/psm_texture.h"
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_detile.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+// psmetal: see psm_texture.h.
+
+namespace Libs::Graphics::Psm {
+namespace {
+
+static_assert(MTLPixelFormatRGBA8Unorm == 70 && MTLPixelFormatRG11B10Float == 92 &&
+              MTLPixelFormatBC7_RGBAUnorm_sRGB == 153 && MTLPixelFormatDepth32Float == 252 &&
+              MTLPixelFormatBC6H_RGBUfloat == 151 && MTLPixelFormatABGR4Unorm == 42);
+
+constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
+constexpr uint64_t FlushBytes      = 64ull << 20u; // staging bytes of one upload command buffer
+constexpr uint32_t TargetQuiet     = 3;            // frames without a GPU write before guest bytes count again
+
+// --- surfaces ------------------------------------------------------------------------------------
+
+struct View {
+	uint32_t       format = 0;
+	uint32_t       type   = 0;
+	uint16_t       level = 0, levels = 1, slice = 0, slices = 1;
+	SwizzleInfo    swizzle;
+	id<MTLTexture> texture = nil;
+};
+
+struct Surface {
+	uint64_t          uid = 0;
+	TextureLayoutDesc layout;
+	uint64_t          address = 0;
+	uint64_t          size    = 0; // guest bytes
+	uint32_t          samples = 1;
+	uint32_t          bytes   = 0; // per element
+	uint32_t          block   = 1;
+	bool              is_depth = false, is_stencil = false;
+	bool              target   = false; // may be written by the GPU
+	uint32_t          pixel_format = 0;
+	UploadTransform   transform    = UploadTransform::None;
+
+	id<MTLTexture>    texture = nil;
+	MTLTextureUsage   usage   = MTLTextureUsageUnknown;
+	uint64_t          texture_bytes = 0;
+	uint64_t          serial        = 0; // of `texture`
+	std::vector<View> views;
+
+	bool     has_content = false; // uploaded or written
+	bool     gpu_written = false; // the texture is newer than guest memory
+	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
+	uint64_t write_frame  = 0;
+	uint64_t acquired     = 0;    // order of AcquireTarget
+	uint64_t version      = 0;    // Memory::Version of the bytes in `texture`
+	uint64_t epoch        = 0;    // Memory::Epoch when version was checked
+	uint64_t check_tick   = 0;
+	uint64_t use_tick     = 0;
+	uint64_t use_frame    = 0;
+	std::shared_ptr<const DetilePlan> plan;
+};
+
+// What a T# asks for.
+struct Wanted {
+	TextureLayoutDesc layout;
+	uint64_t          address = 0;
+	uint32_t          samples = 1;
+	PixelFormatInfo   format;
+	// view
+	uint32_t base_level = 0, level_count = 1, base_layer = 0, layer_count = 1;
+	uint32_t dst_sel = 0xfac;
+};
+
+struct Key {
+	uint32_t words[8];
+	uint32_t use[2];
+	bool     operator==(const Key& o) const { return std::memcmp(this, &o, sizeof(Key)) == 0; }
+};
+struct KeyHash {
+	size_t operator()(const Key& key) const {
+		uint64_t h = 0x9e3779b97f4a7c15ull;
+		uint64_t w[5];
+		std::memcpy(w, &key, sizeof(w));
+		for (const auto v: w) {
+			h = (h ^ v) * 0xff51afd7ed558ccdull;
+			h ^= h >> 32u;
+		}
+		return static_cast<size_t>(h);
+	}
+};
+struct Entry {
+	Surface*                           surface = nullptr; // null: a null texture
+	uint64_t                           serial  = 0;       // surface->serial of the view
+	uint64_t                           epoch   = 0;       // g.registry_epoch
+	bool                               storage = false;
+	__unsafe_unretained id<MTLTexture> view    = nil; // owned by surface->views / the surface / null set
+	uint64_t                           resource_id = 0;
+};
+
+struct Pending {
+	uint64_t                          address = 0, size = 0;
+	id<MTLTexture>                    texture = nil;
+	std::shared_ptr<const DetilePlan> plan;
+	UploadTransform                   transform = UploadTransform::None;
+	uint64_t                          staging   = 0;
+};
+
+struct Chunk {
+	id<MTLBuffer>                      buffer = nil;
+	uint64_t                           size   = 0;
+	std::shared_ptr<std::atomic<bool>> busy   = std::make_shared<std::atomic<bool>>(false);
+};
+
+struct State {
+	id<MTLDevice>       device = nil;
+	id<MTLCommandQueue> queue  = nil;
+
+	std::unordered_map<uint64_t, std::vector<std::unique_ptr<Surface>>> surfaces; // by address
+	std::unordered_map<Key, Entry, KeyHash>                             entries;
+	std::unordered_map<uint64_t, id<MTLTexture>>                        nulls;
+	uint64_t registry_epoch = 1;
+	uint64_t next_id = 1, next_serial = 1, next_write = 1, next_acquire = 1;
+	uint64_t frame = 1;
+
+	// uploads
+	std::vector<Pending>  pending;
+	uint64_t              pending_staging = 0;
+	std::vector<Chunk>    chunks;
+	id<MTLSharedEvent>    ready      = nil; // main command buffers wait on it
+	uint64_t              ready_next = 0;
+	bool                  ready_open = false; // a main command buffer waits for ready_next
+	id<MTLEvent>          order      = nil;   // upload command buffers, one after the other
+	uint64_t              order_next = 0;
+
+	// Upload command buffers the GPU has not completed.
+	std::shared_ptr<std::atomic<int>> in_flight = std::make_shared<std::atomic<int>>(0);
+
+	std::mutex                                 unmap_lock;
+	std::vector<std::pair<uint64_t, uint64_t>> unmaps;
+	std::atomic<bool>                          unmap_flag {false};
+
+	TextureStats stats;
+	bool         strict      = false;
+	bool         rt_reupload = false;
+	uint64_t     budget      = 0;
+};
+State& G() {
+	static auto* state = new State;
+	return *state;
+}
+
+// --- textures ------------------------------------------------------------------------------------
+
+MTLTextureType BaseType(const Surface& s) {
+	if (s.layout.volume) {
+		return MTLTextureType3D;
+	}
+	if (s.samples > 1) {
+		return s.layout.layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+	}
+	return s.layout.layers > 1 ? MTLTextureType2DArray : MTLTextureType2D;
+}
+
+MTLTextureUsage TargetUsage(const Surface& s) {
+	if (s.is_depth || s.is_stencil) {
+		return MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	}
+	MTLTextureUsage usage = MTLTextureUsageShaderRead;
+	if (s.block == 1) {
+		usage |= MTLTextureUsageRenderTarget;
+		if (s.samples == 1) {
+			usage |= MTLTextureUsageShaderWrite;
+		}
+	}
+	return usage;
+}
+
+bool MakeTexture(Surface& s, MTLTextureUsage usage) {
+	auto& g               = G();
+	auto* d               = [MTLTextureDescriptor new];
+	d.textureType         = BaseType(s);
+	d.pixelFormat         = static_cast<MTLPixelFormat>(s.pixel_format);
+	d.width               = s.layout.width;
+	d.height              = s.layout.height;
+	d.depth               = s.layout.volume ? s.layout.depth : 1;
+	d.mipmapLevelCount    = s.layout.levels;
+	d.arrayLength         = s.layout.volume ? 1 : s.layout.layers;
+	d.sampleCount         = s.samples;
+	d.storageMode         = MTLStorageModePrivate;
+	d.usage               = usage;
+	id<MTLTexture> texture = [g.device newTextureWithDescriptor:d];
+	if (texture == nil) {
+		Unsupported("texture allocation failed");
+		return false;
+	}
+	Memory::AddResident(texture);
+	s.texture       = texture;
+	s.usage         = usage;
+	s.texture_bytes = texture.allocatedSize;
+	s.serial        = g.next_serial++;
+	s.views.clear();
+	g.stats.textures++;
+	g.stats.texture_bytes += s.texture_bytes;
+	return true;
+}
+
+void DropTexture(Surface& s) {
+	auto& g = G();
+	if (s.texture == nil) {
+		return;
+	}
+	// psmmem keeps the allocation until the recorded tick completed. Views hold their parent.
+	Memory::RemoveResident(s.texture);
+	std::vector<View> views;
+	views.swap(s.views);
+	id<MTLTexture> texture = s.texture;
+	Sync::DeferOperation([views = std::move(views), texture]() mutable {
+		views.clear();
+		texture = nil;
+	});
+	g.stats.textures--;
+	g.stats.texture_bytes -= s.texture_bytes;
+	s.texture = nil;
+	s.serial  = g.next_serial++;
+}
+
+void DropSurface(std::vector<std::unique_ptr<Surface>>& list, size_t index) {
+	auto& g = G();
+	DropTexture(*list[index]);
+	list.erase(list.begin() + static_cast<ptrdiff_t>(index));
+	g.registry_epoch++;
+	g.entries.clear(); // they hold Surface pointers
+}
+
+void ApplyUnmaps() {
+	auto& g = G();
+	if (!g.unmap_flag.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	{
+		std::lock_guard lock(g.unmap_lock);
+		ranges.swap(g.unmaps);
+		g.unmap_flag.store(false, std::memory_order_relaxed);
+	}
+	for (auto it = g.surfaces.begin(); it != g.surfaces.end();) {
+		auto& list = it->second;
+		for (size_t i = list.size(); i-- > 0;) {
+			const auto& s = *list[i];
+			for (const auto& [address, size]: ranges) {
+				if (s.address < address + size && address < s.address + s.size) {
+					DropSurface(list, i);
+					break;
+				}
+			}
+		}
+		it = list.empty() ? g.surfaces.erase(it) : std::next(it);
+	}
+}
+
+// --- uploads -------------------------------------------------------------------------------------
+
+uint64_t StagingSize(const DetilePlan& plan, UploadTransform transform) {
+	if (!plan.linear) {
+		return plan.staging_bytes;
+	}
+	if (transform == UploadTransform::None) {
+		return 0;
+	}
+	uint64_t bytes = 0;
+	for (const auto& r: plan.regions) {
+		bytes += (uint64_t {r.width} * plan.bytes * r.height + 255u) / 256u * 256u;
+	}
+	return bytes;
+}
+
+// A linear plan's staging layout after the transform kernel (EncodeDetile's order).
+DetilePlan TransformedPlan(const DetilePlan& plan) {
+	DetilePlan out  = plan;
+	uint64_t   next = 0;
+	for (auto& r: out.regions) {
+		r.linear_offset = next;
+		r.pitch_bytes   = r.width * plan.bytes;
+		r.slice_bytes   = r.pitch_bytes * r.height;
+		next += (uint64_t {r.slice_bytes} + 255u) / 256u * 256u;
+	}
+	return out;
+}
+
+Chunk* TakeChunk(uint64_t bytes) {
+	auto&  g    = G();
+	Chunk* best = nullptr;
+	for (auto& c: g.chunks) {
+		if (c.size >= bytes && !c.busy->load(std::memory_order_acquire) &&
+		    (best == nullptr || c.size < best->size)) {
+			best = &c;
+		}
+	}
+	if (best == nullptr) {
+		Chunk c;
+		c.size   = std::max(bytes, ChunkBytes);
+		c.buffer = [g.device newBufferWithLength:c.size options:MTLResourceStorageModePrivate];
+		if (c.buffer == nil) {
+			return nullptr;
+		}
+		c.buffer.label = @"psm texture staging";
+		g.chunks.push_back(std::move(c));
+		best = &g.chunks.back();
+	}
+	best->busy->store(true, std::memory_order_release);
+	return best;
+}
+
+void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBuffer> staging,
+                   uint64_t staging_offset, const Memory::BufferRef& src) {
+	if (p.plan->linear && p.transform == UploadTransform::None) {
+		EncodeTextureCopies(encoder, *p.plan, src.buffer, src.offset, src.size, p.texture);
+	} else if (p.plan->linear) {
+		EncodeTextureCopies(encoder, TransformedPlan(*p.plan), staging, staging_offset, p.staging,
+		                    p.texture);
+	} else {
+		EncodeTextureCopies(encoder, *p.plan, staging, staging_offset, p.staging, p.texture);
+	}
+}
+
+// Records g.pending into one upload command buffer and commits it. signal: the main command
+// buffer's event value.
+void FlushPending(bool signal) {
+	auto& g = G();
+	id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+	cb.label                = @"psm uploads";
+	if (g.order_next != 0) {
+		[cb encodeWaitForEvent:g.order value:g.order_next];
+	}
+	std::shared_ptr<std::atomic<bool>> busy;
+	if (!g.pending.empty()) {
+		uint64_t total = 0;
+		for (const auto& p: g.pending) {
+			total += p.staging;
+		}
+		Chunk* chunk = total != 0 ? TakeChunk(total) : nullptr;
+		std::vector<Memory::BufferRef> sources(g.pending.size());
+		id<MTLComputeCommandEncoder>   compute = nil;
+		uint64_t                       offset  = 0;
+		for (size_t i = 0; i < g.pending.size(); i++) {
+			const auto& p = g.pending[i];
+			sources[i]    = Memory::Resolve(p.address, p.size);
+			if (p.staging == 0 || chunk == nullptr || !sources[i]) {
+				continue;
+			}
+			if (compute == nil) {
+				compute = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+			}
+			EncodeDetile(compute, *p.plan, sources[i].buffer, sources[i].offset, sources[i].size,
+			             chunk->buffer, offset, p.transform);
+			offset += p.staging;
+		}
+		[compute endEncoding];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		offset                         = 0;
+		for (size_t i = 0; i < g.pending.size(); i++) {
+			const auto& p = g.pending[i];
+			if (!sources[i] || (p.staging != 0 && chunk == nullptr)) {
+				continue;
+			}
+			EncodeBlitsOf(blit, p, chunk != nullptr ? chunk->buffer : nil, offset, sources[i]);
+			offset += p.staging;
+		}
+		[blit endEncoding];
+		if (chunk != nullptr) {
+			busy = chunk->busy;
+		}
+		g.pending.clear();
+		g.pending_staging = 0;
+	}
+	[cb encodeSignalEvent:g.order value:++g.order_next];
+	if (signal) {
+		[cb encodeSignalEvent:g.ready value:g.ready_next];
+	}
+	auto in_flight = g.in_flight;
+	in_flight->fetch_add(1, std::memory_order_relaxed);
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		if (busy != nullptr) {
+			busy->store(false, std::memory_order_release);
+		}
+		in_flight->fetch_sub(1, std::memory_order_release);
+		if (done.status == MTLCommandBufferStatusError) {
+			std::fprintf(stderr, "[psm] upload command buffer error: %s\n",
+			             done.error.localizedDescription.UTF8String);
+		}
+	}];
+	[cb commit];
+}
+
+// Inside the main command buffer: guest bytes the GPU writes in this or an uncompleted tick.
+void UploadInline(const Pending& p) {
+	const auto src = Memory::Resolve(p.address, p.size);
+	if (!src) {
+		return;
+	}
+	Chunk* chunk = p.staging != 0 ? TakeChunk(p.staging) : nullptr;
+	if (p.staging != 0) {
+		if (chunk == nullptr) {
+			return;
+		}
+		EncodeDetile(ComputeEncoder(), *p.plan, src.buffer, src.offset, src.size, chunk->buffer, 0,
+		             p.transform);
+	}
+	EncodeBlitsOf(BlitEncoder(), p, chunk != nullptr ? chunk->buffer : nil, 0, src);
+	if (chunk != nullptr) {
+		auto busy = chunk->busy;
+		[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+			busy->store(false, std::memory_order_release);
+		}];
+	}
+}
+
+const std::shared_ptr<const DetilePlan>& PlanOf(Surface& s) {
+	if (s.plan == nullptr) {
+		auto plan = std::make_shared<DetilePlan>();
+		if (!BuildDetilePlan(s.layout, *plan)) {
+			plan->regions.clear();
+		}
+		s.plan = std::move(plan);
+	}
+	return s.plan;
+}
+
+void Upload(Surface& s) {
+	auto& g = G();
+	s.has_content = true;
+	if (s.samples > 1) {
+		return;
+	}
+	const auto& plan = PlanOf(s);
+	if (plan->regions.empty()) {
+		Unsupported("texture layout without a detile plan");
+		g.stats.unsupported++;
+		return;
+	}
+	Pending p;
+	p.address   = s.address;
+	p.size      = s.size;
+	p.texture   = s.texture;
+	p.plan      = plan;
+	p.transform = s.transform;
+	p.staging   = StagingSize(*plan, s.transform);
+	g.stats.uploads++;
+	g.stats.upload_bytes += s.size;
+	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
+	if (Memory::GpuWriteTick(s.address, s.size) != 0) {
+		UploadInline(p);
+		return;
+	}
+	if (g.pending_staging != 0 && g.pending_staging + p.staging > FlushBytes) {
+		FlushPending(false);
+	}
+	g.pending_staging += p.staging;
+	g.pending.push_back(std::move(p));
+}
+
+// Brings the texture up to date with guest memory.
+void EnsureCurrent(Surface& s) {
+	auto& g = G();
+	if (s.gpu_written && !g.rt_reupload && g.frame - s.write_frame < TargetQuiet) {
+		return;
+	}
+	const auto epoch = Memory::Epoch();
+	if (s.has_content && s.epoch == epoch) {
+		return;
+	}
+	const auto tick = Sync::CurrentTick();
+	if (s.has_content && s.check_tick == tick && !g.strict) {
+		return;
+	}
+	s.epoch      = epoch;
+	s.check_tick = tick;
+	const auto version = Memory::Version(s.address, s.size);
+	if (s.has_content && (version == s.version || (s.gpu_written && s.version == 0))) {
+		s.version = version;
+		return;
+	}
+	s.version = version;
+	if (s.has_content && !s.target && !Sync::IsFree(s.use_tick)) {
+		// The GPU may still read the old texels: a new texture (renaming), no synchronisation.
+		const auto usage = s.usage;
+		DropTexture(s);
+		if (!MakeTexture(s, usage)) {
+			return;
+		}
+		g.stats.recreates++;
+	}
+	s.gpu_written = false;
+	Upload(s);
+}
+
+// --- registry ------------------------------------------------------------------------------------
+
+bool SameExtent(const Surface& s, const TextureLayoutDesc& l, uint32_t samples) {
+	return s.layout.width == l.width && s.layout.height == l.height && s.layout.volume == l.volume &&
+	       (!l.volume || s.layout.depth == l.depth) && s.samples == samples;
+}
+
+Surface* NewSurface(const TextureLayoutDesc& layout, uint64_t address, uint32_t samples,
+                    const PixelFormatInfo& format) {
+	auto& g = G();
+	auto  s = std::make_unique<Surface>();
+	s->uid          = g.next_id++;
+	s->layout       = layout;
+	s->address      = address;
+	s->samples      = samples;
+	s->bytes        = format.bytes;
+	s->block        = format.block;
+	s->is_depth     = format.depth;
+	s->pixel_format = format.pixel_format;
+	s->transform    = format.transform;
+	uint32_t align  = 0;
+	if (samples > 1) {
+		TileSizeAlign size {};
+		const auto    log2  = static_cast<uint32_t>(std::countr_zero(samples));
+		const auto    pitch = TileGetRenderTargetPitch(layout.width, format.bytes, log2);
+		if (TileGetRenderTargetSize(layout.width, layout.height, pitch, format.bytes, size, log2)) {
+			s->size = uint64_t {size.size} * layout.layers;
+		}
+	} else if (!TextureGuestSize(layout, s->size, align)) {
+		return nullptr;
+	}
+	if (s->size == 0) {
+		return nullptr;
+	}
+	auto* raw = s.get();
+	g.surfaces[address].push_back(std::move(s));
+	g.registry_epoch++;
+	return raw;
+}
+
+// A copy of every level and slice both hold, in the main command buffer.
+void CopyTexture(id<MTLTexture> from, id<MTLTexture> to) {
+	EndPass(EndReason::Blit);
+	id<MTLBlitCommandEncoder> blit   = BlitEncoder();
+	const auto                levels = std::min(from.mipmapLevelCount, to.mipmapLevelCount);
+	const auto                slices = std::min(from.arrayLength, to.arrayLength);
+	for (NSUInteger level = 0; level < levels; level++) {
+		[blit copyFromTexture:from
+		          sourceSlice:0
+		          sourceLevel:level
+		            toTexture:to
+		     destinationSlice:0
+		     destinationLevel:level
+		           sliceCount:slices
+		           levelCount:1];
+	}
+	G().stats.recreates++;
+}
+
+// The surface's texture with more usage / layers / levels, contents kept.
+bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t levels) {
+	auto&          g       = G();
+	id<MTLTexture> old     = s.texture;
+	const bool     content = s.has_content;
+	s.layout.layers        = std::max(s.layout.layers, layers);
+	s.layout.levels        = std::max(s.layout.levels, levels);
+	s.layout.layout_levels = std::max(s.layout.layout_levels, s.layout.levels);
+	s.plan                 = nullptr;
+	uint64_t size = 0;
+	uint32_t align = 0;
+	if (s.samples == 1 && TextureGuestSize(s.layout, size, align)) {
+		s.size = size;
+	}
+	if (old == nil) {
+		return MakeTexture(s, usage);
+	}
+	if (content) {
+		EndPass(EndReason::Blit);
+	}
+	DropTexture(s);
+	if (!MakeTexture(s, usage)) {
+		return false;
+	}
+	if (content) {
+		CopyTexture(old, s.texture);
+	}
+	g.registry_epoch++;
+	return true;
+}
+
+std::vector<std::unique_ptr<Surface>>* SurfacesAt(uint64_t address) {
+	auto& g  = G();
+	auto  it = g.surfaces.find(address);
+	return it != g.surfaces.end() ? &it->second : nullptr;
+}
+
+// The surface a T# reads (or, storage, writes).
+Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
+	auto&    g    = G();
+	Surface* best = nullptr;
+	uint64_t best_score = 0;
+	if (auto* list = SurfacesAt(w.address); list != nullptr) {
+		for (auto& p: *list) {
+			auto& s = *p;
+			if (!SameExtent(s, w.layout, w.samples) || s.bytes != w.format.bytes ||
+			    s.block != w.format.block) {
+				continue;
+			}
+			const bool exact = ViewCompatible(s.pixel_format, w.format.pixel_format);
+			// Depth and stencil textures have no view of another format, but hold the same numbers.
+			if (!exact && s.target && !s.is_depth && !s.is_stencil && !s.gpu_written) {
+				continue;
+			}
+			if (!s.target && (s.layout.layout_levels != w.layout.layout_levels || !exact ||
+			                  s.layout.layers < w.layout.layers)) {
+				continue;
+			}
+			if (use.storage && (s.is_depth || s.is_stencil)) {
+				continue;
+			}
+			if (use.depth_compare && !s.is_depth) {
+				continue;
+			}
+			// The newest GPU-written one first, then the exact one.
+			const uint64_t score = 1 + (exact ? 1 : 0) +
+			                       (s.layout.layout_levels == w.layout.layout_levels ? 2 : 0) +
+			                       (s.gpu_written ? 16 + s.write_serial * 4 : 0);
+			if (score > best_score) {
+				best_score = score;
+				best       = &s;
+			}
+		}
+	}
+	if (best != nullptr && best->target) {
+		g.stats.target_hits++;
+	}
+	if (best == nullptr) {
+		best = NewSurface(w.layout, w.address, w.samples, w.format);
+		if (best == nullptr) {
+			return nullptr;
+		}
+	}
+	auto& s = *best;
+	MTLTextureUsage usage = s.texture != nil ? s.usage : MTLTextureUsageShaderRead;
+	if (use.storage) {
+		s.target = true;
+		usage |= TargetUsage(s);
+		if (s.pixel_format == MTLPixelFormatRGB9E5Float) {
+			usage &= ~static_cast<MTLTextureUsage>(MTLTextureUsageRenderTarget);
+		}
+	}
+	const uint32_t view_format = s.is_depth || s.is_stencil ? s.pixel_format
+	                             : use.atomic               ? uint32_t {MTLPixelFormatR32Uint}
+	                             : use.storage              ? w.format.storage_format
+	                                                        : w.format.pixel_format;
+	if (!ViewCompatible(s.pixel_format, view_format)) {
+		usage |= MTLTextureUsagePixelFormatView;
+	}
+	const uint32_t layers = s.target && !w.layout.volume ? w.layout.layers : s.layout.layers;
+	const uint32_t levels = s.target ? w.layout.levels : s.layout.levels;
+	if (s.texture == nil) {
+		if (!MakeTexture(s, usage)) {
+			return nullptr;
+		}
+	} else if ((usage & ~s.usage) != 0 || layers > s.layout.layers || levels > s.layout.levels) {
+		if (!Recreate(s, usage | s.usage, layers, levels)) {
+			return nullptr;
+		}
+	}
+	return best;
+}
+
+// --- T# ------------------------------------------------------------------------------------------
+
+bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, use.r128 ? 16 : 32);
+	if (t.IsNull()) {
+		return false;
+	}
+	const auto type  = t.Type();
+	const bool msaa  = type == Prospero::ImageType::kColor2DMsaa ||
+	                  type == Prospero::ImageType::kColor2DMsaaArray;
+	const bool array = type == Prospero::ImageType::kColor1DArray ||
+	                   type == Prospero::ImageType::kColor2DArray ||
+	                   type == Prospero::ImageType::kColor2DMsaaArray ||
+	                   type == Prospero::ImageType::kCube;
+	const bool one_d = type == Prospero::ImageType::kColor1D || type == Prospero::ImageType::kColor1DArray;
+	if (static_cast<uint32_t>(type) < 8) {
+		return false; // not an image descriptor
+	}
+	w.format = Format(t.Format(), use.depth_compare);
+	if (!w.format.IsValid()) {
+		G().stats.unsupported++;
+		Unsupported("texture format");
+		return false;
+	}
+	auto& l   = w.layout;
+	w.address = t.Base40();
+	l.format  = t.Format();
+	l.tile    = t.TileMode();
+	l.width   = t.Width5() + 1u;
+	l.height  = one_d ? 1u : t.Height5() + 1u;
+	l.volume  = type == Prospero::ImageType::kColor3D;
+	const uint32_t depth = t.Depth() + 1u;
+	l.depth  = l.volume ? depth : 1u;
+	l.layers = array ? depth : 1u;
+	if (type == Prospero::ImageType::kCube) {
+		l.layers = std::max(l.layers, 6u);
+	}
+	const uint32_t last = t.LastLevel(), base = t.BaseLevel();
+	if (msaa) {
+		w.samples       = 1u << std::min(last, 3u);
+		l.layout_levels = l.levels = 1;
+	} else {
+		l.layout_levels = std::max((use.r128 ? last : t.MaxMip()) + 1u, 1u);
+		const uint32_t largest = std::max({l.width, l.height, l.volume ? l.depth : 1u});
+		l.levels = std::min(l.layout_levels, static_cast<uint32_t>(std::bit_width(largest)));
+		if (base > last) {
+			return false;
+		}
+		w.base_level  = std::min(base, l.levels - 1);
+		w.level_count = std::min(last, l.levels - 1) - w.base_level + 1;
+		if (use.storage && !use.mip_dynamic) {
+			w.base_level  = std::min(w.base_level + use.mip, l.levels - 1);
+			w.level_count = 1;
+		}
+	}
+	if (array || type == Prospero::ImageType::kColor2D || type == Prospero::ImageType::kColor1D ||
+	    msaa) {
+		w.base_layer = std::min<uint32_t>(t.BaseArray5(), l.layers - 1);
+	}
+	w.layer_count = use.dim == ViewUse::Dim::D2Array || use.dim == ViewUse::Dim::D2MsArray
+	                    ? l.layers - w.base_layer
+	                    : 1u;
+	w.dst_sel = use.identity || use.storage ? 0xfacu : t.DstSelXYZW();
+	if (l.width > 16384 || l.height > 16384 || l.depth > 2048 || l.layers > 2048) {
+		return false;
+	}
+	return true;
+}
+
+id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
+	MTLTextureType type = MTLTextureType2D;
+	switch (use.dim) {
+		case ViewUse::Dim::D2: type = MTLTextureType2D; break;
+		case ViewUse::Dim::D2Array: type = MTLTextureType2DArray; break;
+		case ViewUse::Dim::D3: type = MTLTextureType3D; break;
+		case ViewUse::Dim::D2Ms: type = MTLTextureType2DMultisample; break;
+		case ViewUse::Dim::D2MsArray: type = MTLTextureType2DMultisampleArray; break;
+	}
+	if ((type == MTLTextureType3D) != s.layout.volume ||
+	    (s.samples > 1) != (type == MTLTextureType2DMultisample ||
+	                        type == MTLTextureType2DMultisampleArray)) {
+		Unsupported("texture view of another dimension");
+		return nil;
+	}
+	View v;
+	v.type   = static_cast<uint32_t>(type);
+	v.format = s.is_depth || s.is_stencil ? s.pixel_format
+	           : use.atomic               ? uint32_t {MTLPixelFormatR32Uint}
+	           : use.storage              ? w.format.storage_format
+	                                      : w.format.pixel_format;
+	const auto level_max = static_cast<uint32_t>(s.texture.mipmapLevelCount);
+	v.level  = static_cast<uint16_t>(std::min(w.base_level, level_max - 1));
+	v.levels = static_cast<uint16_t>(std::min(w.level_count, level_max - v.level));
+	const auto slice_max = s.layout.volume ? 1u : s.layout.layers;
+	v.slice  = static_cast<uint16_t>(std::min(w.base_layer, slice_max - 1));
+	v.slices = static_cast<uint16_t>(s.layout.volume ? 1u : std::min(w.layer_count, slice_max - v.slice));
+	v.swizzle = ViewSwizzle(w.dst_sel, s.is_depth || use.storage ? Prospero::ColorComponentMapping {}
+	                                                             : w.format.host_to_storage);
+	if (v.type == static_cast<uint32_t>(BaseType(s)) && v.format == s.pixel_format && v.level == 0 &&
+	    v.levels == level_max && v.slice == 0 && v.slices == slice_max && v.swizzle.IsIdentity()) {
+		return s.texture;
+	}
+	for (const auto& o: s.views) {
+		if (o.type == v.type && o.format == v.format && o.level == v.level && o.levels == v.levels &&
+		    o.slice == v.slice && o.slices == v.slices && o.swizzle == v.swizzle) {
+			return o.texture;
+		}
+	}
+	const auto sw = [&](uint32_t i) { return static_cast<MTLTextureSwizzle>(v.swizzle.c[i]); };
+	v.texture = [s.texture
+	    newTextureViewWithPixelFormat:static_cast<MTLPixelFormat>(v.format)
+	                      textureType:type
+	                           levels:NSMakeRange(v.level, v.levels)
+	                           slices:NSMakeRange(v.slice, v.slices)
+	                          swizzle:MTLTextureSwizzleChannelsMake(sw(0), sw(1), sw(2), sw(3))];
+	if (v.texture == nil) {
+		Unsupported("texture view creation failed");
+		return nil;
+	}
+	G().stats.views++;
+	s.views.push_back(v);
+	return v.texture;
+}
+
+id<MTLTexture> NullTexture(const ViewUse& use) {
+	auto& g = G();
+	const uint64_t key = static_cast<uint64_t>(use.dim) | (static_cast<uint64_t>(use.numeric) << 8u) |
+	                     (use.storage ? 1ull << 16u : 0) | (use.depth_compare ? 1ull << 17u : 0) |
+	                     (use.atomic ? 1ull << 18u : 0);
+	auto& texture = g.nulls[key];
+	if (texture != nil) {
+		return texture;
+	}
+	const bool ms = use.dim == ViewUse::Dim::D2Ms || use.dim == ViewUse::Dim::D2MsArray;
+	auto*      d  = [MTLTextureDescriptor new];
+	switch (use.dim) {
+		case ViewUse::Dim::D2: d.textureType = MTLTextureType2D; break;
+		case ViewUse::Dim::D2Array: d.textureType = MTLTextureType2DArray; break;
+		case ViewUse::Dim::D3: d.textureType = MTLTextureType3D; break;
+		case ViewUse::Dim::D2Ms: d.textureType = MTLTextureType2DMultisample; break;
+		case ViewUse::Dim::D2MsArray: d.textureType = MTLTextureType2DMultisampleArray; break;
+	}
+	if (use.depth_compare) {
+		d.pixelFormat = MTLPixelFormatDepth32Float;
+	} else if (use.atomic) {
+		d.pixelFormat = MTLPixelFormatR32Uint;
+	} else {
+		switch (use.numeric) {
+			case Prospero::TextureNumericClass::Uint: d.pixelFormat = MTLPixelFormatRGBA32Uint; break;
+			case Prospero::TextureNumericClass::Sint: d.pixelFormat = MTLPixelFormatRGBA32Sint; break;
+			default: d.pixelFormat = MTLPixelFormatRGBA8Unorm; break;
+		}
+	}
+	d.width = d.height = 1;
+	d.sampleCount      = ms ? 4 : 1;
+	d.usage            = MTLTextureUsageShaderRead;
+	if (use.storage) {
+		d.usage |= MTLTextureUsageShaderWrite;
+	}
+	// Uninitialised private texels can hold anything: shared ones are written here.
+	const bool shared = !ms && !use.depth_compare;
+	d.storageMode     = shared ? MTLStorageModeShared : MTLStorageModePrivate;
+	if (!shared) {
+		d.usage |= MTLTextureUsageRenderTarget;
+	}
+	texture       = [g.device newTextureWithDescriptor:d];
+	texture.label = @"psm null texture";
+	if (shared) {
+		const uint8_t zero[16] = {};
+		[texture replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+		           mipmapLevel:0
+		                 slice:0
+		             withBytes:zero
+		           bytesPerRow:16
+		         bytesPerImage:16];
+	} else {
+		// A clear pass of its own.
+		auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		if (use.depth_compare) {
+			pass.depthAttachment.texture     = texture;
+			pass.depthAttachment.loadAction  = MTLLoadActionClear;
+			pass.depthAttachment.storeAction = MTLStoreActionStore;
+			pass.depthAttachment.clearDepth  = 0.0;
+		} else {
+			pass.colorAttachments[0].texture     = texture;
+			pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		}
+		id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+		[[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+		[cb commit];
+	}
+	Memory::AddResident(texture);
+	return texture;
+}
+
+TextureRef NullRef(const ViewUse& use) {
+	TextureRef ref;
+	ref.texture     = NullTexture(use);
+	ref.base        = ref.texture;
+	ref.resource_id = ref.texture.gpuResourceID._impl;
+	ref.null        = true;
+	return ref;
+}
+
+// The GPU writes the surface in the tick being recorded.
+void NoteWritten(Surface& s) {
+	auto& g        = G();
+	s.has_content  = true;
+	s.gpu_written  = true;
+	s.target       = true;
+	s.write_serial = g.next_write++;
+	const auto tick = Sync::CurrentTick();
+	if (s.write_frame != g.frame || s.version == 0) {
+		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
+		s.version = Memory::Version(s.address, s.size);
+	}
+	s.write_frame = g.frame;
+	s.use_tick  = tick;
+	s.use_frame = g.frame;
+}
+
+} // namespace
+
+ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& r) {
+	using Dim = ShaderRecompiler::Decoder::ImageDimension;
+	ViewUse use;
+	switch (r.dimension) {
+		case Dim::Dim1DArray:
+		case Dim::Dim2DArray: use.dim = ViewUse::Dim::D2Array; break;
+		case Dim::Dim3D: use.dim = ViewUse::Dim::D3; break;
+		case Dim::Dim2DMsaa: use.dim = ViewUse::Dim::D2Ms; break;
+		case Dim::Dim2DMsaaArray: use.dim = ViewUse::Dim::D2MsArray; break;
+		default: use.dim = ViewUse::Dim::D2; break;
+	}
+	use.storage       = r.written;
+	use.atomic        = r.written && r.atomic && !r.atomic64;
+	use.depth_compare = r.depth_compare && !r.written;
+	use.identity      = r.written || r.conversion_format != Prospero::BufferFormat::kInvalid;
+	use.r128          = r.r128;
+	use.mip_dynamic   = false; // per-mip views (ViewUse::mip)
+	use.numeric       = r.numeric_class;
+	return use;
+}
+
+TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
+	auto& g = G();
+	ApplyUnmaps();
+	g.stats.lookups++;
+	Key key {};
+	std::memcpy(key.words, words, use.r128 ? 16 : 32);
+	key.use[0] = static_cast<uint32_t>(use.dim) | (use.storage ? 1u << 8u : 0) |
+	             (use.atomic ? 1u << 9u : 0) | (use.depth_compare ? 1u << 10u : 0) |
+	             (use.identity ? 1u << 11u : 0) | (use.r128 ? 1u << 12u : 0) |
+	             (use.mip_dynamic ? 1u << 13u : 0) | (static_cast<uint32_t>(use.mip) << 16u);
+	key.use[1] = static_cast<uint32_t>(use.numeric);
+
+	auto [it, inserted] = g.entries.try_emplace(key);
+	auto* entry         = &it->second;
+	if (inserted || entry->epoch != g.registry_epoch ||
+	    (entry->surface != nullptr && entry->serial != entry->surface->serial)) {
+		Wanted   w;
+		Surface* surface = Decode(words, use, w) && Memory::MappedSpan(w.address, 1) != 0
+		                       ? ResolveSurface(w, use)
+		                       : nullptr;
+		// ResolveSurface can drop entries only through DropSurface, which it does not call.
+		id<MTLTexture> view = nil;
+		if (surface != nullptr) {
+			EnsureCurrent(*surface);
+			view = surface->texture != nil ? ViewOf(*surface, w, use) : nil;
+		}
+		entry->surface     = view != nil ? surface : nullptr;
+		entry->view        = view;
+		entry->serial      = view != nil ? surface->serial : 0;
+		entry->resource_id = view != nil ? view.gpuResourceID._impl : 0;
+		entry->storage     = use.storage;
+		entry->epoch       = g.registry_epoch;
+	} else {
+		g.stats.hits++;
+	}
+	if (entry->surface == nullptr) {
+		g.stats.null_binds++;
+		return NullRef(use);
+	}
+	auto& s = *entry->surface;
+	EnsureCurrent(s);
+	if (entry->serial != s.serial) {
+		// Renamed by EnsureCurrent: the view of the new texture.
+		Wanted w;
+		id<MTLTexture> view = s.texture != nil && Decode(words, use, w) ? ViewOf(s, w, use) : nil;
+		if (view == nil) {
+			return NullRef(use);
+		}
+		entry->view        = view;
+		entry->serial      = s.serial;
+		entry->resource_id = view.gpuResourceID._impl;
+	}
+	s.use_tick  = Sync::CurrentTick();
+	s.use_frame = g.frame;
+	if (use.storage) {
+		NoteWritten(s);
+	}
+	TextureRef ref;
+	ref.texture     = entry->view;
+	ref.resource_id = entry->resource_id;
+	ref.base        = s.texture;
+	ref.version     = entry->serial;
+	ref.target      = s.target;
+	return ref;
+}
+
+// --- targets -------------------------------------------------------------------------------------
+
+namespace {
+
+PixelFormatInfo TargetInfo(const SurfaceDesc& d) {
+	auto info = Format(d.format, d.is_depth);
+	if (d.is_stencil) {
+		info              = {};
+		info.pixel_format = info.storage_format = MTLPixelFormatStencil8;
+		info.bytes                              = 1;
+	}
+	return info;
+}
+
+TextureLayoutDesc TargetLayout(const SurfaceDesc& d) {
+	TextureLayoutDesc l;
+	l.format        = d.is_stencil ? Prospero::BufferFormat::k8UInt : d.format;
+	l.tile          = d.tile;
+	l.width         = d.width;
+	l.height        = d.height;
+	l.depth         = d.volume ? d.depth : 1;
+	l.layers        = d.volume ? 1 : d.layers;
+	l.levels        = d.levels;
+	l.layout_levels = d.levels;
+	l.volume        = d.volume;
+	return l;
+}
+
+Surface* FindTarget(const SurfaceDesc& d, const PixelFormatInfo& info, const TextureLayoutDesc& l) {
+	Surface* best = nullptr;
+	if (auto* list = SurfacesAt(d.address); list != nullptr) {
+		for (auto& p: *list) {
+			auto& s = *p;
+			if (SameExtent(s, l, d.samples) && s.is_depth == d.is_depth &&
+			    s.is_stencil == d.is_stencil && ViewCompatible(s.pixel_format, info.pixel_format) &&
+			    (best == nullptr || s.acquired > best->acquired)) {
+				best = &s;
+			}
+		}
+	}
+	return best;
+}
+
+} // namespace
+
+id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
+	auto& g = G();
+	ApplyUnmaps();
+	if (fresh != nullptr) {
+		*fresh = false;
+	}
+	const auto info = TargetInfo(d);
+	if (!info.IsValid() || info.block != 1 || d.address == 0) {
+		Unsupported("render target format");
+		return nil;
+	}
+	const auto l = TargetLayout(d);
+	Surface*   s = FindTarget(d, info, l);
+	if (s == nullptr) {
+		s = NewSurface(l, d.address, d.samples, info);
+		if (s == nullptr) {
+			Unsupported("render target layout");
+			return nil;
+		}
+		s->is_stencil = d.is_stencil;
+	}
+	s->target   = true;
+	s->acquired = g.next_acquire++;
+	const auto usage = TargetUsage(*s) | (s->texture != nil ? s->usage : MTLTextureUsageUnknown);
+	if (s->texture == nil) {
+		if (!MakeTexture(*s, usage)) {
+			return nil;
+		}
+	} else if ((usage & ~s->usage) != 0 || l.layers > s->layout.layers || l.levels > s->layout.levels) {
+		if (!Recreate(*s, usage, l.layers, l.levels)) {
+			return nil;
+		}
+	}
+	if (s->has_content) {
+		EnsureCurrent(*s);
+	} else if (fresh != nullptr) {
+		*fresh = true;
+	}
+	s->use_tick  = Sync::CurrentTick();
+	s->use_frame = g.frame;
+	if (s->pixel_format != info.pixel_format) {
+		// The sRGB twin of the texture.
+		Wanted w;
+		w.format             = info;
+		w.level_count        = s->layout.levels;
+		w.layer_count        = s->layout.layers;
+		ViewUse use;
+		use.identity = true;
+		use.dim      = s->layout.volume      ? ViewUse::Dim::D3
+		               : s->samples > 1      ? ViewUse::Dim::D2Ms
+		               : s->layout.layers > 1 ? ViewUse::Dim::D2Array
+		                                      : ViewUse::Dim::D2;
+		return ViewOf(*s, w, use);
+	}
+	return s->texture;
+}
+
+void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
+	auto&      g    = G();
+	const auto info = TargetInfo(d);
+	const auto l    = TargetLayout(d);
+	Surface*   s    = FindTarget(d, info, l);
+	if (s == nullptr) {
+		s = NewSurface(l, d.address, d.samples, info);
+		if (s == nullptr) {
+			return;
+		}
+		s->is_stencil = d.is_stencil;
+	}
+	if (s->texture != texture) {
+		DropTexture(*s);
+		Memory::AddResident(texture);
+		s->texture       = texture;
+		s->usage         = texture.usage;
+		s->texture_bytes = texture.allocatedSize;
+		s->serial        = g.next_serial++;
+		s->pixel_format  = static_cast<uint32_t>(texture.pixelFormat);
+		g.stats.textures++;
+		g.stats.texture_bytes += s->texture_bytes;
+		g.registry_epoch++;
+	}
+	s->target   = true;
+	s->acquired = g.next_acquire++;
+}
+
+void MarkTargetWritten(uint64_t address) {
+	Surface* best = nullptr;
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->target && (best == nullptr || p->acquired > best->acquired)) {
+				best = p.get();
+			}
+		}
+	}
+	if (best != nullptr) {
+		if (!best->gpu_written) {
+			G().registry_epoch++; // T#s of the address resolve again
+		}
+		NoteWritten(*best);
+	}
+}
+
+id<MTLTexture> FindSurface(uint64_t address) {
+	Surface* best = nullptr;
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->texture != nil && p->has_content &&
+			    (best == nullptr || p->write_serial > best->write_serial)) {
+				best = p.get();
+			}
+		}
+	}
+	return best != nullptr ? best->texture : nil;
+}
+
+// --- samplers ------------------------------------------------------------------------------------
+
+id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
+	auto&                 g = G();
+	ShaderSamplerResource r {};
+	std::memcpy(r.fields, words, sizeof(r.fields));
+	if (point) {
+		r.SetPointFiltering();
+	}
+	struct SamplerKeyHash {
+		size_t operator()(const std::array<uint32_t, 4>& k) const {
+			uint64_t h = 0x9e3779b97f4a7c15ull;
+			for (const auto v: k) {
+				h = (h ^ v) * 0xff51afd7ed558ccdull;
+				h ^= h >> 32u;
+			}
+			return static_cast<size_t>(h);
+		}
+	};
+	static auto* cache = new std::unordered_map<std::array<uint32_t, 4>, id<MTLSamplerState>, SamplerKeyHash>;
+	const std::array<uint32_t, 4> key {r.fields[0], r.fields[1], r.fields[2], r.fields[3]};
+	if (const auto it = cache->find(key); it != cache->end()) {
+		return it->second;
+	}
+	const auto linear = [](uint8_t f) {
+		return f == static_cast<uint8_t>(Prospero::SamplerFilter::kBilinear) ||
+		       f == static_cast<uint8_t>(Prospero::SamplerFilter::kAnisoLinear);
+	};
+	const auto address = [](uint8_t clamp) {
+		switch (static_cast<Prospero::SamplerClampMode>(clamp)) {
+			case Prospero::SamplerClampMode::kWrap: return MTLSamplerAddressModeRepeat;
+			case Prospero::SamplerClampMode::kMirror: return MTLSamplerAddressModeMirrorRepeat;
+			case Prospero::SamplerClampMode::kClampLastTexel: return MTLSamplerAddressModeClampToEdge;
+			case Prospero::SamplerClampMode::kClampHalfBorder:
+			case Prospero::SamplerClampMode::kClampBorder:
+				return MTLSamplerAddressModeClampToBorderColor;
+			default: return MTLSamplerAddressModeMirrorClampToEdge;
+		}
+	};
+	const bool aniso = r.XyMagFilter() >= 2 || r.XyMinFilter() >= 2;
+	const auto mip   = static_cast<Prospero::SamplerMipFilter>(r.MipFilter());
+
+	auto* d                  = [MTLSamplerDescriptor new];
+	d.supportArgumentBuffers = YES;
+	d.magFilter    = linear(r.XyMagFilter()) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+	d.minFilter    = linear(r.XyMinFilter()) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+	d.sAddressMode = address(r.ClampX());
+	d.tAddressMode = address(r.ClampY());
+	d.rAddressMode = address(r.ClampZ());
+	if (aniso) {
+		d.maxAnisotropy = 1u << std::min<uint32_t>(r.MaxAnisoRatio(), 4u);
+	}
+	d.lodMinClamp = 0.0f;
+	d.lodMaxClamp = 0.0f;
+	if (mip != Prospero::SamplerMipFilter::kNone) {
+		d.mipFilter   = mip == Prospero::SamplerMipFilter::kLinear ? MTLSamplerMipFilterLinear
+		                                                           : MTLSamplerMipFilterNearest;
+		d.lodMinClamp = static_cast<float>(r.MinLod()) / 256.0f;
+		d.lodMaxClamp = std::max(static_cast<float>(r.MaxLod()) / 256.0f, d.lodMinClamp);
+	} else {
+		// The base level only, but with a mip filter so the lod clamp selects it.
+		d.mipFilter = MTLSamplerMipFilterNearest;
+	}
+	switch (static_cast<Prospero::SamplerBorderColor>(r.BorderColorType())) {
+		case Prospero::SamplerBorderColor::kOpaqueBlack: d.borderColor = MTLSamplerBorderColorOpaqueBlack; break;
+		case Prospero::SamplerBorderColor::kOpaqueWhite: d.borderColor = MTLSamplerBorderColorOpaqueWhite; break;
+		default: d.borderColor = MTLSamplerBorderColorTransparentBlack; break;
+	}
+	if (r.DepthCompareFunc() != 0) {
+		d.compareFunction = static_cast<MTLCompareFunction>(r.DepthCompareFunc());
+	}
+	if (@available(macOS 26.0, *)) {
+		const float bias =
+		    static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f;
+		d.lodBias = std::clamp(bias, -16.0f, 15.999f);
+		if (r.DepthCompareFunc() == 0 && (r.FilterMode() == 1 || r.FilterMode() == 2)) {
+			d.reductionMode = r.FilterMode() == 1 ? MTLSamplerReductionModeMinimum
+			                                      : MTLSamplerReductionModeMaximum;
+		}
+	}
+	if (r.ForceUnormCoords()) {
+		Unsupported("unnormalized sampler coordinates");
+		d.sAddressMode = d.tAddressMode = d.rAddressMode = MTLSamplerAddressModeClampToEdge;
+	}
+	id<MTLSamplerState> sampler = [g.device newSamplerStateWithDescriptor:d];
+	if (sampler == nil) {
+		Unsupported("sampler creation failed");
+		auto* plain                  = [MTLSamplerDescriptor new];
+		plain.supportArgumentBuffers = YES;
+		sampler                      = [g.device newSamplerStateWithDescriptor:plain];
+	}
+	g.stats.samplers++;
+	cache->emplace(key, sampler);
+	return sampler;
+}
+
+// --- frames --------------------------------------------------------------------------------------
+
+void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	auto& g = G();
+	if (g.device != nil) {
+		return;
+	}
+	g.device      = device;
+	g.queue       = queue;
+	g.ready       = [device newSharedEvent];
+	g.order       = [device newEvent];
+	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
+	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
+	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
+	DetileInit(device);
+}
+
+void BeginCommandBuffer(id<MTLCommandBuffer> cb) {
+	auto& g = G();
+	if (g.ready == nil || g.ready_open) {
+		return;
+	}
+	g.ready_open = true;
+	[cb encodeWaitForEvent:g.ready value:++g.ready_next];
+}
+
+void CommitUploads() {
+	auto& g = G();
+	if (g.ready == nil) {
+		return;
+	}
+	if (!g.ready_open) {
+		if (!g.pending.empty()) {
+			FlushPending(false);
+		}
+		return;
+	}
+	g.ready_open = false;
+	if (g.pending.empty() && g.in_flight->load(std::memory_order_acquire) == 0) {
+		g.ready.signaledValue = g.ready_next; // nothing to wait for
+		return;
+	}
+	FlushPending(true);
+}
+
+void TextureUnmap(uint64_t address, uint64_t size) {
+	auto& g = G();
+	std::lock_guard lock(g.unmap_lock);
+	g.unmaps.emplace_back(address, size);
+	g.unmap_flag.store(true, std::memory_order_relaxed);
+}
+
+void TextureFrameEnd() {
+	auto& g = G();
+	g.frame++;
+	if ((g.frame & 63u) != 0) {
+		return;
+	}
+	ApplyUnmaps();
+	// Staging chunks beyond a few are only needed while a level loads.
+	uint64_t kept = 0;
+	std::erase_if(g.chunks, [&](const Chunk& c) {
+		kept += c.size;
+		return kept > (128ull << 20u) && !c.busy->load(std::memory_order_acquire);
+	});
+	if (g.stats.texture_bytes <= g.budget) {
+		return;
+	}
+	struct Old {
+		uint64_t frame, address, uid;
+	};
+	std::vector<Old> old;
+	for (const auto& [address, list]: g.surfaces) {
+		for (const auto& s: list) {
+			if (s->texture != nil && !s->gpu_written && g.frame - s->use_frame > 300) {
+				old.push_back({s->use_frame, address, s->uid});
+			}
+		}
+	}
+	std::sort(old.begin(), old.end(), [](const Old& a, const Old& b) { return a.frame < b.frame; });
+	for (const auto& o: old) {
+		if (g.stats.texture_bytes <= g.budget * 9 / 10) {
+			break;
+		}
+		auto& list = g.surfaces[o.address];
+		for (size_t i = 0; i < list.size(); i++) {
+			if (list[i]->uid == o.uid) {
+				DropSurface(list, i);
+				break;
+			}
+		}
+		if (list.empty()) {
+			g.surfaces.erase(o.address);
+		}
+	}
+}
+
+TextureStats GetTextureStats() noexcept {
+	return G().stats;
+}
+
+} // namespace Libs::Graphics::Psm
