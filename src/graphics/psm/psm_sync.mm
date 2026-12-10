@@ -1091,6 +1091,13 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 	if (tick == 0 || IsFree(tick)) {
 		return false;
 	}
+	// NPS5_PSM_STALE_INDIRECT=1 (measurement only, default off): an indexed indirect record (20 bytes)
+	// the GPU still writes is read as it stands, i.e. the counts of the frame before, instead of
+	// waiting for the whole frame. The hub's one such draw is a particle system.
+	static const bool stale = EnvBool("NPS5_PSM_STALE_INDIRECT", false);
+	if (stale && size == 20u) {
+		return false;
+	}
 	static std::atomic<uint32_t> logged {0};
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
 		PSM_LOG("cpu read waits for the GPU: 0x%llx+0x%llx tick %llu (open %llu)",
