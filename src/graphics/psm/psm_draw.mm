@@ -523,7 +523,7 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	if (!DrawLogTake(d)) {
 		return;
 	}
-	char   text[1024];
+	char   text[2048];
 	size_t at  = 0;
 	const auto add = [&](const char* format, auto... values) {
 		if (at < sizeof(text)) {
@@ -562,6 +562,29 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	}
 	const auto& v = ctx.GetScreenViewport().viewports[0];
 	add(" vp %g,%g %gx%g z %g+%g", v.xoffset, v.yoffset, v.xscale, v.yscale, v.zoffset, v.zscale);
+	// The vertex stage's buffers: address, stride x records, and the floats at bytes 0 and 64.
+	const auto stage_buffers = [&](const char* name, const StagePrep& prep) {
+		for (size_t i = 0; i < prep.resources.buffers.size() && i < 4; i++) {
+			ShaderBufferResource resource;
+			std::memcpy(resource.fields, prep.resources.buffers[i].dwords.data(), 16);
+			float head[4] {}, next[4] {};
+			(void)Memory::Read(resource.Base48(), head, sizeof(head));
+			(void)Memory::Read(resource.Base48() + 64, next, sizeof(next));
+			add(" | %s%zu %llx %ux%u [%g %g %g %g][%g %g %g %g]", name, i,
+			    static_cast<ULL>(resource.Base48()), resource.Stride(), resource.NumRecords(), head[0],
+			    head[1], head[2], head[3], next[0], next[1], next[2], next[3]);
+		}
+	};
+	if (d.vertex_prep.program != nullptr) {
+		stage_buffers("vb", d.vertex_prep);
+		for (int i = 0; i < d.vertex_info.buffers_num && i < 2; i++) {
+			const auto& b = d.vertex_info.buffers[i];
+			float       head[3] {};
+			(void)Memory::Read(b.addr, head, sizeof(head));
+			add(" | in%d %llx %ux%u/%u [%g %g %g]", i, static_cast<ULL>(b.addr), b.stride,
+			    b.num_records, b.fetch_index, head[0], head[1], head[2]);
+		}
+	}
 	PSM_LOG("%s", text);
 }
 
