@@ -11,8 +11,29 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("KYTY_COMPUTE_IMAGE_COPY", "1", 1);
 	setenv("NPS5_PSM_BLOCK_VIEWS", "1", 1);
+	setenv("KYTY_BACK_ADDRESS_BASES", "1", 1);
+	setenv("KYTY_DMA_PREFAULT_EXTENT_KB", "4096", 1);
+	setenv("KYTY_GDS_EOP_MODE", "defer", 1);
 	return true;
 }();
+
+// KYTY_BACK_ADDRESS_BASES: a program that runs once reads a table through a pointer it loads (a colour table's
+// parameters): all of it, the first time.
+PSM_TEST(words_pointer_from_a_table) {
+	CONF_START();
+	PSM_EQ(ReadThroughPointer(ExtraBase + (1ull << 30u), true), 64u);
+}
+// KYTY_DMA_PREFAULT_EXTENT_KB: the same through a pointer in its user data.
+PSM_TEST(words_pointer_in_user_data) {
+	CONF_START();
+	PSM_EQ(ReadThroughPointer(ExtraBase + (2ull << 30u), false), 64u);
+}
+
+// KYTY_GDS_EOP_MODE=defer: a counter of the GPU's own store arrives, without a wait for the GPU.
+PSM_TEST(words_gds_at_end_of_pipe) {
+	CONF_START();
+	for (int i = 0; i < 100; i++) PSM_EQ(GdsAtEndOfPipe(), 5u + 256u); // more than there are slots for
+}
 
 // KYTY_COMPUTE_IMAGE_COPY: a drawn image copied as plain words by a compute program.
 PSM_TEST(words_copy_drawn_image) {

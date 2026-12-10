@@ -268,6 +268,9 @@ id<MTLBuffer> BdaPageTable() {
 id<MTLBuffer> BdaFaultBuffer() {
 	return g_null;
 }
+uint32_t BackPointer(uint64_t, uint64_t) {
+	return 0;
+}
 UploadRef Alloc(uint64_t size, uint64_t) {
 	id<MTLBuffer> b = [PsmTest::Device() newBufferWithLength:size options:MTLResourceStorageModeShared];
 	[g_keep addObject:b];

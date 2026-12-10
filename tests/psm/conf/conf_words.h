@@ -54,6 +54,56 @@ inline void WriteBlocks(Cmd& c, uint64_t a, uint32_t size, uint32_t uint_format,
 	c.Dispatch(size / 32, size / 32, 1);
 	c.Barrier();
 }
+// cs_table_copy   s[0:1] address of a pointer, s[4:7] V# dst (stride 4), s8 group id (64 threads): dst[i] = pointer[i]
+//   s_load_dwordx2 s[10:11], s[0:1], 0 ; s_lshl_b32 s12, s8, 6 ; v_add_nc_u32 v0, s12, v0 ; v_lshlrev_b32 v1, 2, v0
+//   global_load_dword v4, v1, s[10:11] ; buffer_store_dword v4, v0, s[4:7], 0 idxen ; s_endpgm
+inline constexpr uint32_t cs_table_copy[] = {0xf4040280u, 0xfa000000u, 0x8f0c8608u, 0x4a00000cu, 0x34020082u, 0xdc308000u,
+                                             0x040a0001u, 0xe0702000u, 0x80010400u, 0xbf810000u, 0xbf9f0000u, 0xbf9f0000u,
+                                             0xbf9f0000u, 0xbf9f0000u};
+
+// The sum of 64 words (1 each) at `at`, in memory mapped just now that no draw or dispatch was given yet, read by ONE
+// dispatch through a pointer: one it loads from a table, or one in its user data. 0: the program did not see them.
+inline uint32_t ReadThroughPointer(uint64_t at, bool from_table) {
+	PSM_CHECK(MapExtra(at, 65536));
+	for (uint32_t i = 0; i < 64; i++) static_cast<uint32_t*>(Extra(at))[i] = 1;
+	CpuWrote(at, 256);
+	const uint32_t              pointer[4] = {static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32u), 0, 0};
+	const uint64_t              out = Alloc(256, 256), table = Upload(pointer, sizeof pointer, 256);
+	const auto                  dst = W(BufferSharp(out, 4, 64, F32_UINT));
+	const std::vector<uint32_t> none {0u, 0u};
+	Cmd                         c;
+	if (from_table) {
+		const std::vector<uint32_t> address {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u)};
+		c.Cs(Shader(0, cs_table_copy, std::size(cs_table_copy)), Words({address, none, dst}), 64, 1, 1, 1);
+	} else {
+		c.Cs(CONF_CS(cs_global_copy), Words({{pointer[0], pointer[1]}, none, dst, {0u}}), 64, 1, 1, 1);
+	}
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(out, 256);
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < 64; i++) sum += HostAs<uint32_t>(out)[i];
+	return sum;
+}
+
+// EVENT_WRITE_EOS, "store GDS": the counter a program left there goes to memory behind it; what is put there afterwards
+// does not. Gives the value that arrived (0xdead: none).
+inline uint32_t GdsAtEndOfPipe() {
+	const uint64_t dst = Alloc(64, 256, 0);
+	*HostAs<uint32_t>(dst) = 0xdeadu;
+	CpuWrote(dst, 4);
+	Cmd c;
+	c.Dma((2u << 29u) | (1u << 20u) | (1u << 31u), 5, 0, 4); // GDS dword 0 = 5
+	c.Cs(CONF_CS(cs_gds), {}, 64, 1, 1, 1);
+	c.Dispatch(4, 1, 1); // + 256
+	c.Barrier();
+	c.w.insert(c.w.end(), {0xc0034802u, 0x2fu | (6u << 8u), static_cast<uint32_t>(dst), static_cast<uint32_t>(dst >> 32u) | (1u << 29u), 1u << 16u});
+	c.Dma((2u << 29u) | (1u << 20u) | (1u << 31u), 9, 0, 4);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(dst, 4);
+	return *HostAs<uint32_t>(dst);
+}
+
 // Sampled before (empty memory) and after the write; gives the second image back.
 inline Image Blocks(uint32_t size, uint32_t format, uint32_t uint_format, const std::vector<uint32_t>& block, const char* record) {
 	const uint64_t a = Alloc(8u << 20u, 65536);

@@ -54,4 +54,38 @@ PSM_TEST(drawn_images_are_published) {
 	PSM_CHECK(Publish("1", "0"));
 }
 
+// Off without the words, and each word turns on its own rule only.
+PSM_TEST(pointer_words) {
+	PSM_CHECK(!Pointers(nullptr, nullptr, nullptr).Any());
+	PSM_CHECK(!Pointers("0", "0", "0").Any());
+	PSM_CHECK(!Pointers("", "", "").Any());
+	const auto bases = Pointers("1", nullptr, nullptr);
+	PSM_EQ(bases.bases, uint64_t {48u << 10u});
+	PSM_CHECK(bases.draws == 0 && bases.tables == 0);
+	const auto draws = Pointers(nullptr, "64", nullptr);
+	PSM_EQ(draws.draws, uint64_t {64u << 10u});
+	PSM_CHECK(draws.bases == 0 && draws.tables == 0);
+	const auto tables = Pointers(nullptr, nullptr, "4096");
+	PSM_EQ(tables.tables, uint64_t {4u << 20u});
+	PSM_CHECK(tables.bases == 0 && tables.draws == 0);
+}
+
+PSM_TEST(pointer_table_bases) {
+	const auto found = [](std::vector<uint32_t> user, uint32_t first) {
+		std::vector<uint64_t> out;
+		ForEachTableBase(user, first, [&](uint64_t a) { out.push_back(a); });
+		return out;
+	};
+	// A pair from an even register on, 64 KiB aligned, above 4 GiB, inside 40 bits.
+	PSM_CHECK(found({0x00070000u, 0x30u}, 0) == std::vector<uint64_t> {0x3000070000ull});
+	PSM_CHECK(found({0x00070000u, 0x30u}, 1).empty()); // s1:s2 is no pair
+	PSM_CHECK(found({5u, 0x00070000u, 0x30u}, 1) == std::vector<uint64_t> {0x3000070000ull});
+	PSM_CHECK(found({0x00070100u, 0x30u}, 0).empty());
+	PSM_CHECK(found({0x00070000u, 0u}, 0).empty());
+	PSM_CHECK(found({0x00070000u, 0x100u}, 0).empty());
+	PSM_CHECK(found({0x00070000u}, 0).empty() && found({}, 0).empty());
+	PSM_CHECK(found({0x00010000u, 1u, 0x00020000u, 2u}, 8) ==
+	          (std::vector<uint64_t> {0x100010000ull, 0x200020000ull}));
+}
+
 PSM_TEST_MAIN()

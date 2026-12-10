@@ -9,8 +9,30 @@ static const bool g_env = [] {
 	unsetenv("KYTY_COMPUTE_IMAGE_COPY");
 	unsetenv("NPS5_PSM_PUBLISH");
 	unsetenv("NPS5_PSM_BLOCK_VIEWS");
+	unsetenv("KYTY_BACK_ADDRESS_BASES");
+	unsetenv("KYTY_BACK_ADDRESS_BASES_GFX");
+	unsetenv("KYTY_DMA_PREFAULT_EXTENT_KB");
+	unsetenv("KYTY_GDS_EOP_MODE");
+	unsetenv("NPS5_PSM_BDA_EAGER");
 	return true;
 }();
+
+// Without KYTY_BACK_ADDRESS_BASES / KYTY_DMA_PREFAULT_EXTENT_KB: the first read through a pointer to memory nothing used
+// yet gives zeros.
+PSM_TEST(words_off_pointer_from_a_table) {
+	CONF_START();
+	PSM_EQ(ReadThroughPointer(ExtraBase + (1ull << 30u), true), 0u);
+}
+PSM_TEST(words_off_pointer_in_user_data) {
+	CONF_START();
+	PSM_EQ(ReadThroughPointer(ExtraBase + (2ull << 30u), false), 0u);
+}
+
+// Without KYTY_GDS_EOP_MODE: the same value (the command processor waits for the GPU).
+PSM_TEST(words_off_gds_at_end_of_pipe) {
+	CONF_START();
+	for (int i = 0; i < 4; i++) PSM_EQ(GdsAtEndOfPipe(), 5u + 256u);
+}
 
 // Without KYTY_COMPUTE_IMAGE_COPY: the copy reads guest memory, where a drawn image never arrives.
 PSM_TEST(words_off_copy_drawn_image) {
