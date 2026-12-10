@@ -40,6 +40,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1374,6 +1375,37 @@ static bool VertexTablesCommitted(const ShaderVertexMetadata& metadata, const ui
 	                                          (uint64_t {max_index} + 1u) * 16u);
 }
 
+// `info = {}` for an object that only ever held what this file wrote into it. The structure is
+// 10 KiB, 9 of them the vertex buffers, of which a draw uses a few (ShaderDetectBuffers fills them
+// from the front): only those of the last draw are cleared. NPS5_PSM_VS_RESET: 0 (default) the whole
+// structure, 1 so, 2 so and compared.
+static void ClearVertexInput(ShaderVertexInputInfo& info) {
+	static const int mode = [] {
+		const auto* value = std::getenv("NPS5_PSM_VS_RESET");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	if (mode == 0) {
+		info = {};
+		return;
+	}
+	static_assert(std::is_trivially_copyable_v<ShaderVertexInputInfo>);
+	static const ShaderVertexInputInfo empty {};
+	constexpr size_t                   head = offsetof(ShaderVertexInputInfo, buffers);
+	constexpr size_t                   tail = head + sizeof(info.buffers);
+	const auto used  = static_cast<size_t>(std::clamp(info.buffers_num, 0, ShaderVertexInputInfo::RES_MAX));
+	auto*      bytes = reinterpret_cast<uint8_t*>(&info);
+	const auto* none = reinterpret_cast<const uint8_t*>(&empty);
+	std::memcpy(bytes, none, head + used * sizeof(ShaderVertexInputBuffer));
+	std::memcpy(bytes + tail, none + tail, sizeof(info) - tail);
+	if (mode == 2 && std::memcmp(info.buffers, empty.buffers, sizeof(info.buffers)) != 0) {
+		static std::atomic<uint32_t> count {0};
+		if (count.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::fprintf(stderr, "[psm] vertex input: %zu buffers cleared, others were not empty\n", used);
+		}
+		info = {};
+	}
+}
+
 static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserSgprInfo& user_sgpr,
                                            uint32_t user_sgpr_num, const HW::ShaderRegisters& sh,
                                            const ShaderMappedData& data,
@@ -1382,7 +1414,7 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 	    "vs.tables", shader_addr); // KYTY_CP_FAULT_WRITERS
 	KYTY_PROFILER_FUNCTION();
 
-	info = {};
+	ClearVertexInput(info);
 
 	info.pa_cl_vs_out_cntl = sh.m_paClVsOutCntl;
 
@@ -1635,7 +1667,7 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	}
 	// NGG user SGPRs start at s8; a separately compiled GS back half also receives
 	// its user-data pointer in s0:s1.
-	info                     = {};
+	ClearVertexInput(info);
 	info.logical_stage       = ShaderType::Mesh;
 	info.start_instance_sgpr = start_instance_sgpr;
 	info.pa_cl_vs_out_cntl   = sh.m_paClVsOutCntl;

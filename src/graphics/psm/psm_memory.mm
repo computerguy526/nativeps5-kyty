@@ -476,9 +476,15 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	return w;
 }
 
+// Changes when a window loses pages or goes (under g_win_lock): what ResolveRange remembers of windows
+// holds as long as it does not.
+std::atomic<uint64_t> g_window_changes {1};
+std::atomic<bool>     g_quick_resolve {false}; // NPS5_PSM_QUICK_RESOLVE (ResolveRange)
+
 // Takes a window out of use; its buffer lives until `tick` completed. g_win_lock held; the caller
 // has unlinked it.
 void RetireWindow(Window* w) {
+	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
 	BdaWindow(*w, true); // only entries no newer window has replaced
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
 		if (g_slots[slot] == w) g_slots[slot] = nullptr;
@@ -516,6 +522,7 @@ uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
 
 // A live window keeps [lo, hi) only; its buffer stays as it is. Another window has the other pages.
 void TrimWindow(Window* w, uint64_t lo, uint64_t hi) {
+	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
 		if (g_slots[slot] == w) g_slots[slot] = nullptr;
 	}
@@ -1148,6 +1155,7 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	// psm_sync's fences order every encoder, and shaders reach the windows through pointers Metal does
 	// not see: its own tracking would only add barriers.
 	g_untracked  = EnvOn("NPS5_PSM_UNTRACKED", g_untracked || EnvOn("NPS5_PSM_FENCES", true));
+	g_quick_resolve.store(EnvOn("NPS5_PSM_QUICK_RESOLVE", false), std::memory_order_relaxed);
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
 	if (g_bda_eager) g_resident_frames = 0; // it maps memory on suspicion: idle says nothing
 	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
@@ -1184,6 +1192,7 @@ void Shutdown() {
 	if (g_device == nil) return;
 	{
 		const Guard lock(g_win_lock);
+		g_window_changes.fetch_add(1, std::memory_order_acq_rel);
 		for (auto& [base, w]: g_windows) delete w;
 		for (auto* w: g_alias) delete w;
 		for (auto* w: g_retired) delete w;
@@ -1236,9 +1245,32 @@ void Shutdown() {
 
 namespace {
 
+// What this thread found of a window, for this frame (a window must be seen in use once a frame:
+// EvictIdle) and while g_window_changes stays. NPS5_PSM_QUICK_RESOLVE=1 (off): a draw resolves about
+// twelve ranges, nearly all in windows its thread has just used; each took the lock.
+struct QuickWindow {
+	uint64_t changes = 0, flip = 0;
+	uint64_t base = 1, end = 0, origin = 0, gpu = 0;
+	__unsafe_unretained id<MTLBuffer> buffer = nil;
+};
+
 BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_wait) {
 	BufferRef ref;
 	Add(g_stats.resolves);
+	const bool                      quick = g_quick_resolve.load(std::memory_order_relaxed);
+	static thread_local QuickWindow remembered[64];
+	auto&                           q = remembered[(address >> SlotBits) % 64u];
+	if (quick && q.changes == g_window_changes.load(std::memory_order_acquire) &&
+	    q.flip == g_flip.load(std::memory_order_relaxed) && size != 0 && address >= q.base &&
+	    address < q.end && size <= q.end - address) {
+		Add(g_stats.resolve_fast);
+		ref.buffer      = q.buffer;
+		ref.offset      = address - q.origin;
+		ref.gpu_address = q.gpu + (address - q.base);
+		ref.size        = size;
+		if (access != Access::Read) MarkGpuWritten(address, size);
+		return ref;
+	}
 	may_wait = may_wait && g_timeline.wait != nullptr;
 	for (bool again = true; again;) {
 		again         = false;
@@ -1252,6 +1284,15 @@ BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_
 				ref.gpu_address = w->gpu + (address - w->base);
 				ref.size        = size;
 				ref.alias       = w->alias;
+				if (quick && !w->alias) {
+					q = {g_window_changes.load(std::memory_order_relaxed),
+					     g_flip.load(std::memory_order_relaxed),
+					     w->base,
+					     w->end,
+					     w->origin,
+					     w->gpu,
+					     w->buffer};
+				}
 			} else if (tick == 0) {
 				Add(g_stats.resolve_failed);
 				return ref;

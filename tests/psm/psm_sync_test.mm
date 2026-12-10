@@ -260,6 +260,62 @@ PSM_TEST(operations_run_in_order_across_ticks) {
 	PSM_EQ(hooks, 12);
 }
 
+// The draw stage commits in the middle of draw 3: what was deferred behind draw 3 (a label) waits for
+// the tick that holds the rest of the draw, what was deferred before it does not.
+static uint64_t g_queued = 0, g_recording = UINT64_MAX;
+PSM_TEST(operations_behind_a_queued_draw_wait_for_all_of_it) {
+	if (!Start()) return;
+	Sync::WaitIdle();
+	Sync::SetDrawOrder([] { return g_queued; }, [] { return g_recording; });
+	std::atomic<bool> before {false}, behind {false}, plain {false};
+	g_queued = 2;
+	Sync::DeferPriorityOperation([&] { before = true; });
+	g_queued = 3;
+	Sync::DeferPriorityOperation([&] { behind = true; });
+	g_recording     = 3;
+	const auto tick = Sync::CurrentTick();
+	PSM_EQ(Sync::Flush(Sync::FlushCause::Wait, true), tick);
+	PSM_CHECK(Sync::CurrentTickHasPriorityWork()); // the moved one
+	Sync::Wait(tick, Sync::WaitReason::Tick);
+	for (int i = 0; i < 200 && !before; i++) usleep(1000);
+	PSM_CHECK(before);
+	usleep(20000);
+	PSM_CHECK(!behind);
+	// The rest of the draw; nothing is under way at this commit, so nothing moves.
+	g_recording = UINT64_MAX;
+	SlowStore(0, 5);
+	Sync::DeferPriorityOperation([&] { plain = true; });
+	PSM_EQ(Sync::Flush(Sync::FlushCause::Eop), tick + 1);
+	PSM_CHECK(!Sync::CurrentTickHasPriorityWork());
+	Sync::DrainPriorityOperations();
+	PSM_CHECK(behind);
+	PSM_CHECK(plain);
+	Sync::SetDrawOrder(nullptr, nullptr);
+}
+
+static uint64_t g_asked = 0;
+PSM_TEST(cpu_reads_ask_for_queued_writes_first) {
+	if (!Start()) return;
+	Sync::WaitIdle();
+	PSM_CHECK(!Sync::OnCpuRead(Base + 64, 4));
+	PSM_EQ(g_asked, uint64_t {0});
+	// Recording the queued draws notes what they write: the read then waits for it.
+	Sync::SetQueuedWrites([](uint64_t address, uint64_t size) {
+		g_asked++;
+		if (address < Base + 128 && Base < address + size) {
+			Sync::SetQueuedWrites(nullptr);
+			SlowStore(0, 91);
+			Sync::NoteGpuWrite(Base, 128);
+		}
+	});
+	PSM_CHECK(!Sync::OnCpuRead(Base + 4096, 4)); // another range
+	PSM_CHECK(!Sync::GpuWritePending(Base + 4096, 4));
+	PSM_EQ(g_asked, uint64_t {2});
+	PSM_CHECK(Sync::OnCpuRead(Base + 64, 4));
+	PSM_EQ(g_asked, uint64_t {3});
+	PSM_EQ(*Word(0), 91u);
+}
+
 PSM_TEST(empty_tick_still_completes_its_operation) {
 	if (!Start()) return;
 	std::atomic<bool> ran {false};

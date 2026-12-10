@@ -97,10 +97,11 @@ void TextureTrimForTest(bool trim) noexcept;
 
 #ifdef __OBJC__
 
+// The textures are the cache's (or the null set's): not retained, a draw asks for about ten.
 struct TextureRef {
-	id<MTLTexture> texture     = nil; // the view to bind (nil never: null textures are real 1x1 ones)
+	__unsafe_unretained id<MTLTexture> texture = nil; // the view to bind (nil never: null textures are real 1x1 ones)
 	uint64_t       resource_id = 0;   // texture.gpuResourceID._impl, for argument buffers
-	id<MTLTexture> base        = nil; // the allocation (NoteSampled(ref.base) for feedback loops)
+	__unsafe_unretained id<MTLTexture> base = nil; // the allocation (NoteSampled(ref.base) for feedback loops)
 	uint64_t       version     = 0;   // changes when the texture object for this T# is replaced
 	bool           null        = false;
 	bool           target      = false; // a render target / storage image of the GPU (hazards)
