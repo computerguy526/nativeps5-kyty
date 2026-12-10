@@ -37,10 +37,10 @@ inline constexpr uint32_t PipelineJournalPayloadMagic = 0x314a4c50u; // "PLJ1"
 
 // The stage limit of a decodable record. The decoder took at most 2 stages (vertex or mesh, pixel),
 // so a record with more (a rect-list pipeline with its generated hull and domain stages,
-// KYTY_JOURNAL_GENERATED_STAGES: 4) was recorded but never replayed: 392 of GTA VI's 1799 records
-// (gta-heal-stuck 2026-11-30), each rebuilt in game at every launch.
-// KYTY_PIPELINE_JOURNAL_STAGES=<n> (default 2 = unchanged, at most 5 = the snapshot's own limit)
-// raises it; anything else is the default. Not a codegen input.
+// KYTY_JOURNAL_GENERATED_STAGES: 4) was recorded but never replayed: 392 of PPSA38500's 1799
+// records (2026-11-30), each rebuilt in game at every launch. KYTY_PIPELINE_JOURNAL_STAGES=<n>
+// (default 2 = unchanged, at most 5 = the snapshot's own limit) raises it; anything else is the
+// default. Not a codegen input.
 inline constexpr uint32_t PipelineJournalStagesDefault = 2;
 inline constexpr uint32_t PipelineJournalStagesMax     = 5;
 [[nodiscard]] uint32_t    PipelineJournalStageLimit(const char* text);

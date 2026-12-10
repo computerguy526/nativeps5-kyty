@@ -919,7 +919,7 @@ void TestKillExitsIdentity() {
 
 } // namespace
 
-// gta-heal-stuck: journal records with more than two stages (a rect-list pipeline with its generated
+// Journal records with more than two stages (a rect-list pipeline with its generated
 // hull and domain stages) decode only under a raised limit; the default decoder is unchanged.
 void TestJournalStageLimit() {
 	const std::vector<uint32_t> words = {0x11u, 0x22u, 0x33u, 2u, 0xaau, 0xbbu}; // 3 snapshot words, a 2 word signature

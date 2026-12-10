@@ -11,7 +11,7 @@
 
 namespace Libs::Graphics::GeneratedStage {
 
-// KYTY_JOURNAL_GENERATED_STAGES (default off; after the GTA lane's gta-b8 switch of that name): the
+// KYTY_JOURNAL_GENERATED_STAGES (default off; after the PPSA38500 lane's switch of that name): the
 // tessellation pair a RECTLIST draw gets (rectListShader.h) is no guest program, so its modules had
 // no content hash and no permutation identity, and a rect-list pipeline had no journal key: never
 // journaled, never in a list, compiled in play after every prepare (PPSA19461 ingame6: 2 Metal
