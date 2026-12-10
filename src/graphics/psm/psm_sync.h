@@ -1,0 +1,164 @@
+#ifndef KYTY_GRAPHICS_PSM_SYNC_H_
+#define KYTY_GRAPHICS_PSM_SYNC_H_
+
+// psm: the GPU timeline (ticks), completion operations (labels, interrupts, flips), barriers,
+// DMA/WRITE_DATA/GDS work and CPU readback waits of the direct Metal renderer.
+//
+// Timeline model (the semantics of host_gpu's CommandScheduler + MasterSemaphore, so guest_gpu's
+// label/interrupt/flip code works unchanged on it):
+//  - a tick is one MTLCommandBuffer. CurrentTick() is the tick of the buffer being recorded
+//    (starts at 1), KnownGpuTick() the newest tick whose buffer and all older ones completed.
+//  - the encoder owner (psm_device) calls OnCommit(cb) right before [cb commit]: it advances the
+//    tick and adds the completed handler (error check, completion).
+//  - a priority operation (label write, EOP interrupt, flip completion) deferred while tick T
+//    records runs on the completion runner thread once T completed, in FIFO order. Never early.
+//  - a normal operation (resource retirement) runs on the recording thread, popped by
+//    PopReadyOperations()/PopPendingOperations().
+// All functions: recording (GPU) thread unless noted "any thread".
+
+#include "common/uniqueFunction.h"
+
+#include <cstdint>
+#include <span>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::Psm::Sync {
+
+enum class WaitReason : uint8_t {
+	CpuRead,   // a CPU read of bytes the GPU writes in an uncompleted tick
+	CpuWrite,  // a CPU write that must wait for GPU readers
+	Tick,      // an explicit Wait(tick) (fences, guest waits)
+	Idle,      // WaitIdle: SubmitDone, Finish
+	LeadBound, // CP lead / ring back-pressure
+	Upload,    // upload ring full
+	Gds,       // GDS read by the CP
+	Unmap,     // guest memory unmapped/remapped under pending GPU work
+	Shutdown,
+	Count
+};
+enum class FlushCause : uint8_t {
+	SliceEnd,
+	Eop,
+	Flip,
+	CpuRead,
+	ProxyLabel,
+	Finish,
+	Wait,
+	Other,
+	Count
+};
+enum class BarrierKind : uint8_t {
+	GfxEop,         // EVENT_WRITE_EOP/RELEASE_MEM of the graphics queue
+	ComputeRelease, // RELEASE_MEM of a compute queue
+	AcquireMem,     // ACQUIRE_MEM / SURFACE_SYNC
+	CsPartialFlush,
+	PsPartialFlush,
+	DmaSync, // DMA_DATA CP_SYNC
+	All,
+	Count
+};
+// Attribution only; same completion boundary.
+enum class OpKind : uint8_t { Generic, EopInterrupt };
+
+// --- life cycle -------------------------------------------------------------------------------
+void Initialize(); // after psm_device has its MTLDevice/MTLCommandQueue
+void Shutdown();   // commits, waits for every tick, runs every operation, joins the runner
+
+// --- ticks (any thread for the getters) -------------------------------------------------------
+[[nodiscard]] uint64_t CurrentTick() noexcept;
+[[nodiscard]] uint64_t KnownGpuTick() noexcept;
+[[nodiscard]] inline bool IsFree(uint64_t tick) noexcept { return KnownGpuTick() >= tick; }
+// Committed ticks the GPU has not completed.
+[[nodiscard]] uint64_t Backlog() noexcept;
+// Commits the open command buffer when it holds commands or an operation waits for its tick
+// (force: always). Returns the newest committed tick.
+uint64_t Flush(FlushCause cause, bool force = false);
+// Blocks until `tick` completed; flushes first when it is the open one. Counted by reason.
+void Wait(uint64_t tick, WaitReason reason);
+void WaitIdle(WaitReason reason = WaitReason::Idle); // Flush + wait + priority ops + pending ops
+// KYTY-style split: submit the frame's work (SubmitDone) without waiting.
+inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
+// A fatal command-buffer error was seen (timeout, page fault...): nothing more is committed.
+[[nodiscard]] bool DeviceLost() noexcept;
+
+// --- completion operations --------------------------------------------------------------------
+void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind kind = OpKind::Generic);
+void DeferOperation(Common::UniqueFunction<void>&& op);
+void PopReadyOperations();    // never waits
+void PopPendingOperations();  // each first waits for the priority operations of its tick
+void DrainPriorityOperations();
+void WaitPriorityOperations(uint64_t tick);
+[[nodiscard]] bool CurrentTickHasPriorityWork() noexcept;
+[[nodiscard]] bool InDeferredOperation() noexcept; // any thread: on the completion runner
+// Called on the runner after every priority operation (NotifyGpuProgress).
+using ProgressHook = void (*)(void* context);
+void SetProgressHook(ProgressHook hook, void* context);
+
+// --- barriers ---------------------------------------------------------------------------------
+// A guest sync point: GPU work recorded before it is ordered before GPU work recorded after it.
+// Metal's own hazard tracking does not see untracked/no-copy buffers reached through pointers, so
+// this ends the current compute encoder's concurrency group (memory barrier) or, across encoder
+// types, makes the next encoder wait on the previous ones' fence.
+void Barrier(BarrierKind kind);
+
+// --- CP memory packets -------------------------------------------------------------------------
+// DMA_DATA. Addresses are guest addresses, or GDS byte offsets with the *_gds flag. Executed on
+// the CPU at once when no recorded, uncompleted GPU work touches either range; else on the GPU
+// timeline.
+void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
+void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds);
+// WRITE_DATA: true when the bytes were recorded on the GPU timeline (the destination is written by
+// uncompleted GPU work); false: the caller writes them with the CPU now.
+[[nodiscard]] bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes);
+
+// --- CPU readback -----------------------------------------------------------------------------
+// Before the CP or a fault handler reads [address, +size) with the CPU: waits for the tick that
+// last wrote it on the GPU, if that tick has not completed. Returns whether it waited.
+bool OnCpuRead(uint64_t address, uint64_t size);
+// Whether uncompleted GPU work writes the range (no wait; any thread).
+[[nodiscard]] bool GpuWritePending(uint64_t address, uint64_t size) noexcept;
+
+// --- GDS --------------------------------------------------------------------------------------
+inline constexpr uint64_t GdsBytes = 64u * 1024u;
+[[nodiscard]] uint8_t*    GdsData() noexcept; // CPU view of the shared GDS buffer
+void                      ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count); // waits
+
+// --- hazard tracking (binder side) ------------------------------------------------------------
+// Called by the binder for every guest range a draw/dispatch reads or writes. Serial encoders need
+// no barrier from it; it feeds the write-tick map (OnCpuRead) and, with NPS5_PSM_CONCURRENT=1, the
+// memory barriers of concurrent compute encoders.
+void NoteGpuRead(uint64_t address, uint64_t size);
+void NoteGpuWrite(uint64_t address, uint64_t size);
+
+// --- statistics -------------------------------------------------------------------------------
+struct Stats {
+	uint64_t flushes[static_cast<int>(FlushCause::Count)] {};
+	uint64_t waits[static_cast<int>(WaitReason::Count)] {};
+	uint64_t wait_ns[static_cast<int>(WaitReason::Count)] {};
+	uint64_t barriers[static_cast<int>(BarrierKind::Count)] {};
+	uint64_t encoder_splits  = 0; // encoder ends a barrier caused
+	uint64_t memory_barriers = 0; // in-encoder memory barriers
+	uint64_t commits         = 0;
+	uint64_t fills_cpu = 0, fills_gpu = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0;
+	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
+	uint64_t cb_errors  = 0;
+};
+// Totals since start; the logger takes differences.
+[[nodiscard]] Stats GetStats() noexcept;
+// "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
+// Returns the number of characters written (NUL-terminated).
+int FormatStats(char* out, int size);
+
+#ifdef __OBJC__
+// psm_device: right before [cb commit] (recording thread). Adds the completion handler and
+// advances the tick; returns the tick the buffer carries.
+uint64_t      OnCommit(id<MTLCommandBuffer> cb);
+id<MTLBuffer> GdsBuffer();
+#endif
+
+} // namespace Libs::Graphics::Psm::Sync
+
+#endif // KYTY_GRAPHICS_PSM_SYNC_H_
