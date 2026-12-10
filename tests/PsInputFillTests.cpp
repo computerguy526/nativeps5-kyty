@@ -197,6 +197,47 @@ void ShModelChecks() {
 	CHECK(std::fabs(Unorm8(0x3e800000u) - 64.0f / 255.0f) < 1e-6f);
 }
 
+// revB: KYTY_PS_INPUT_STANDIN_ONLY fails closed. Unset / empty: no filter (0); a hex address with or
+// without 0x: that address; junk, trailing characters, a sign or 0: an address no T# base has, so
+// the plan takes no entry (before, strtoull gave 0 = no filter = every listed binding replaced).
+void OnlyParseChecks() {
+	CHECK(MetaReadState::ParsePsStandInOnly(nullptr) == 0);
+	CHECK(MetaReadState::ParsePsStandInOnly("") == 0);
+	CHECK(MetaReadState::ParsePsStandInOnly("0x4000aa0000") == 0x4000aa0000ull);
+	CHECK(MetaReadState::ParsePsStandInOnly("4000AA0000") == 0x4000aa0000ull);
+	for (const char* bad: {"zz", "x4000aa0000", "0x4000aa0000 ", "4000aa0000,", "0", "0x0", "-1", "g1"}) {
+		CHECK(MetaReadState::ParsePsStandInOnly(bad) == MetaReadState::PsStandInOnlyNone);
+	}
+	const auto            list = MetaReadState::ParsePsInputStandIn("1111222233334444:4:2,1111222233334444:8:9");
+	std::vector<uint64_t> bases(9, 0x4000aa0000ull);
+	CHECK(Plan(list, kPsA, 9, 9, 0, false, MetaReadState::ParsePsStandInOnly("junk"), &bases).empty());
+	CHECK(Plan(list, kPsA, 9, 9, 0, false, MetaReadState::ParsePsStandInOnly("0x4000aa0000"), &bases).size() == 2);
+	CHECK(Plan(list, kPsA, 9, 9, 0, false, MetaReadState::ParsePsStandInOnly(nullptr), &bases).size() == 2);
+}
+
+// revB: the stand-in's shape. A 1-level, 1-layer, 1-sample image stands for a binding only when the
+// view fits it: never a cube view, a multisampled binding or Dynamic mips of more than one level;
+// the binding's view is cut to the stand-in's only level and layer, with no minimum LOD (the T#'s
+// levels / layers / min LOD would make Image::FindView exit on a 1x1 image).
+struct FakeView {
+	uint32_t base_level = 3, level_count = 9, base_layer = 2, layer_count = 6, min_lod = 0x180;
+	uint32_t type = 7, format = 37; // untouched
+};
+void ShapeChecks() {
+	using MetaReadState::PsStandInShape;
+	CHECK(MetaReadState::PsStandInShapeFits(PsStandInShape {}));
+	CHECK(MetaReadState::PsStandInShapeFits(PsStandInShape {false, 1, 1}));
+	CHECK(MetaReadState::PsStandInShapeFits(PsStandInShape {false, 0, 0}));
+	CHECK(!MetaReadState::PsStandInShapeFits(PsStandInShape {true, 1, 0}));
+	CHECK(!MetaReadState::PsStandInShapeFits(PsStandInShape {false, 4, 0}));
+	CHECK(!MetaReadState::PsStandInShapeFits(PsStandInShape {false, 1, 2}));
+	FakeView view;
+	MetaReadState::PsStandInView(view);
+	CHECK(view.base_level == 0 && view.level_count == 1 && view.base_layer == 0 && view.layer_count == 1 &&
+	      view.min_lod == 0);
+	CHECK(view.type == 7 && view.format == 37);
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +245,8 @@ int main() {
 	PlanChecks();
 	ModelChecks();
 	ShModelChecks();
+	OnlyParseChecks();
+	ShapeChecks();
 	std::printf("ps_input_fill_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

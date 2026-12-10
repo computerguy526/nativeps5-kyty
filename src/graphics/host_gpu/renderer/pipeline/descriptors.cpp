@@ -2790,8 +2790,18 @@ static std::vector<MetaReadState::InputFillEntry>& PsStandIns() {
 
 static uint64_t PsStandInOnlyAddress() {
 	static const uint64_t address = [] {
-		const char* value = std::getenv("KYTY_PS_INPUT_STANDIN_ONLY");
-		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
+		const char* value  = std::getenv("KYTY_PS_INPUT_STANDIN_ONLY");
+		const auto  parsed = MetaReadState::ParsePsStandInOnly(value);
+		if (parsed == MetaReadState::PsStandInOnlyNone) {
+			// Fails closed: a filter that does not parse replaces nothing (never every listed
+			// binding).
+			std::printf(
+			    "[rydust] KYTY_PS_INPUT_STANDIN_ONLY=%s is not a hex address: no binding is "
+			    "replaced\n",
+			    value);
+			std::fflush(stdout);
+		}
+		return parsed;
 	}();
 	return address;
 }
@@ -2877,10 +2887,20 @@ void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderI
 	}
 	auto& cache = m_context.GetTextureCache();
 	for (const size_t index: plan) {
-		auto&   entry   = list[index];
-		auto&   binding = prepared.images[entry.slot];
-		ImageId standin {};
-		{
+		auto&       entry    = list[index];
+		auto&       binding  = prepared.images[entry.slot];
+		const auto& resource = program.info.images[entry.slot];
+		// revB: a stand-in has one level, one layer and one sample. A binding it cannot stand for
+		// (cube view, multisampled, Dynamic mips) keeps the T#'s image, as a refused format does.
+		const MetaReadState::PsStandInShape shape {
+		    binding.desc.view_info.type == vk::ImageViewType::eCube ||
+		        binding.desc.view_info.type == vk::ImageViewType::eCubeArray,
+		    binding.desc.info.samples,
+		    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic ? resource.mip_count
+			                                                                 : 0u};
+		const bool fits = MetaReadState::PsStandInShapeFits(shape);
+		ImageId    standin {};
+		if (fits) {
 			std::scoped_lock lock {cache.m_lock};
 			standin = cache.GetStandInImage(binding.desc, entry.words);
 		}
@@ -2891,15 +2911,19 @@ void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderI
 			binding.mip_views.clear();
 			binding.memo_tag  = 0; // not the memo's answer: the stage's repeat path re-resolves
 			binding.memo_slot = 0;
+			// The view of the stand-in's only level and layer (the T#'s levels / layers would
+			// make Image::FindView exit).
+			MetaReadState::PsStandInView(binding.desc.view_info);
 		}
 		if (entry.count++ % 65536u == 0) {
-			std::printf("[rydust] ps-input-standin PS %016" PRIx64
-			            " t%u 0x%" PRIx64 " %s words %08x %08x %08x %08x%s%s frame %" PRIu64
-			            " #%" PRIu64 "\n",
+			std::printf("[rydust] ps-input-standin PS %016" PRIx64 " t%u 0x%" PRIx64
+			            " %s words %08x %08x %08x %08x%s%s frame %" PRIu64 " #%" PRIu64 "\n",
 			            entry.hash, entry.slot, binding.desc.info.data.address,
 			            vk::to_string(binding.desc.info.pixel_format).c_str(), entry.words[0],
 			            entry.words[1], entry.words[2], entry.words[3],
-			            standin ? "" : " refused (format)",
+			            standin ? ""
+			            : fits  ? " refused (format)"
+			                    : " refused (shape)",
 			            entry.gate.empty() ? "" : (" gate " + entry.gate).c_str(), frame,
 			            static_cast<uint64_t>(entry.count));
 			std::fflush(stdout);

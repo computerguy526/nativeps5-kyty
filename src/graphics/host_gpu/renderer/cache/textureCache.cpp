@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/cleanVerdictCache.h"
+#include "graphics/host_gpu/deviceCompat.h"
 #include "graphics/host_gpu/faultCost.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryStats.h"
@@ -4990,9 +4991,12 @@ ImageId TextureCache::GetStandInImage(const ImageDesc& desc, const uint32_t (&wo
 	                        ? desc.info.type
 	                        : Prospero::ImageType::kColor2D;
 	const auto format = desc.info.pixel_format;
+	// revB: vkCmdClearColorImage takes no block-compressed image either (a BC texture's stand-in
+	// would be an invalid clear): refused, the binding keeps the T#'s image.
 	if (format == vk::Format::eUndefined || desc.info.IsDepth() ||
 	    format == vk::Format::eD16Unorm || format == vk::Format::eD32Sfloat ||
-	    format == vk::Format::eD32SfloatS8Uint) {
+	    format == vk::Format::eD32SfloatS8Uint ||
+	    DeviceCompat::IsBlockCompressedFormat(static_cast<VkFormat>(format))) {
 		return {};
 	}
 	const std::array<uint32_t, 6> key {static_cast<uint32_t>(type), static_cast<uint32_t>(format),

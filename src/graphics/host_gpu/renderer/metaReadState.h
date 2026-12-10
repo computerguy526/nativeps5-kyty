@@ -499,6 +499,46 @@ PlanPsStandIns(const std::vector<InputFillEntry>& list, uint64_t program_hash, s
 	return out;
 }
 
+// nps5 revB: KYTY_PS_INPUT_STANDIN_ONLY. Unset or empty: 0 (no filter). A hex address (0x
+// optional): that address. Anything else (junk, trailing characters, 0): PsStandInOnlyNone, an
+// address no T# base has, so a mistyped filter replaces nothing instead of every listed binding.
+inline constexpr uint64_t     PsStandInOnlyNone = UINT64_MAX;
+[[nodiscard]] inline uint64_t ParsePsStandInOnly(const char* text) {
+	if (text == nullptr || text[0] == '\0') {
+		return 0;
+	}
+	char*      end   = nullptr;
+	const auto value = std::strtoull(text, &end, 16);
+	if (end == text || *end != '\0' || value == 0 || text[0] == '-') {
+		return PsStandInOnlyNone;
+	}
+	return value;
+}
+
+// nps5 revB: whether a stand-in (TextureCache::GetStandInImage: 1x1 or 1x1x1, one level, one layer,
+// one sample) can stand for a binding of this shape. Not a cube view (six faces), not multisampled,
+// and not a binding whose shader selects among several levels (Dynamic mips: one view per level).
+struct PsStandInShape {
+	bool     cube_view    = false;
+	uint32_t samples      = 1;
+	uint32_t dynamic_mips = 0; // Dynamic mip mode: the shader's level count; 0 otherwise
+};
+[[nodiscard]] inline bool PsStandInShapeFits(const PsStandInShape& shape) {
+	return !shape.cube_view && shape.samples <= 1 && shape.dynamic_mips <= 1;
+}
+
+// nps5 revB: the stand-in binding's view: the binding's view type, format and swizzle over the
+// stand-in's only level and layer (a view of the T#'s levels or layers does not fit a 1-level,
+// 1-layer image: Image::FindView exits on it), no minimum LOD.
+template <typename ViewInfo>
+void PsStandInView(ViewInfo& view) {
+	view.base_level  = 0;
+	view.level_count = 1;
+	view.base_layer  = 0;
+	view.layer_count = 1;
+	view.min_lod     = 0;
+}
+
 // Whether a fill entry acts on this dispatch: as InputZeroApplies, and its gate (if any) is open.
 [[nodiscard]] inline bool InputFillApplies(const InputFillEntry& entry, uint64_t program_hash,
                                            size_t program_images, size_t bound_images,

@@ -726,7 +726,7 @@ private:
 	// nps5 rydust KYTY_PS_INPUT_STANDIN (descriptors.cpp ApplyPsStandIns): a host-only 1x1 (3D:
 	// 1x1x1) image of `desc`'s format and dimensionality, cleared once to the raw words; one per
 	// (dimensionality, format, words). Caller holds m_lock. A null id: the format cannot be cleared
-	// as colour (depth / undefined).
+	// as colour (depth / undefined / block-compressed).
 	[[nodiscard]] ImageId     GetStandInImage(const ImageDesc& desc, const uint32_t (&words)[4]);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
