@@ -2227,6 +2227,8 @@ static void DropIdle() {
 	}
 }
 
+void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
+
 void TextureFrameEnd() {
 	auto& g = G();
 	g.frame++;

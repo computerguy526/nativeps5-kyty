@@ -235,6 +235,57 @@ private:
 	uint64_t m_serial = 0;
 };
 
+// One T for each of at most Max addresses. A new address takes over the T of the one not asked for the
+// longest time, when that is IdleFrames ago (a level that is gone). Addresses that only ever come once
+// (a ring of records) would never have a result: after Max of those taken over, no more are.
+template <class T, uint32_t Max = 16, uint64_t IdleFrames = 120>
+class RecentAddresses {
+public:
+	// Null: no room (the caller does without). *reused: it held another address's contents.
+	T* Get(uint64_t address, uint64_t frame, bool* reused) {
+		*reused = false;
+		if (const auto it = m_entries.find(address); it != m_entries.end()) {
+			it->second.used = frame;
+			it->second.uses++;
+			return &it->second.value;
+		}
+		if (m_entries.size() < Max) {
+			auto& entry = m_entries[address];
+			entry.used  = frame;
+			return &entry.value;
+		}
+		auto oldest = m_entries.begin();
+		for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
+			if (it->second.used < oldest->second.used) {
+				oldest = it;
+			}
+		}
+		if (frame - oldest->second.used < IdleFrames || m_once >= Max) {
+			m_refused++;
+			return nullptr;
+		}
+		m_once += oldest->second.uses == 0 ? 1 : 0;
+		m_evicted++;
+		auto node          = m_entries.extract(oldest);
+		node.key()         = address;
+		node.mapped().used = frame;
+		node.mapped().uses = 0;
+		*reused            = true;
+		return &m_entries.insert(std::move(node)).position->second.value;
+	}
+	[[nodiscard]] uint64_t Refused() const { return m_refused; }
+	[[nodiscard]] uint64_t Evicted() const { return m_evicted; }
+
+private:
+	struct Entry {
+		T        value {};
+		uint64_t used = 0, uses = 0; // frame; times asked for again
+	};
+	std::unordered_map<uint64_t, Entry> m_entries;
+	uint64_t                            m_refused = 0, m_evicted = 0;
+	uint32_t                            m_once = 0;
+};
+
 // The direct draw of a converted record (psm_ngg.h ConvertMeshRecord); false: it draws nothing.
 inline bool DirectMeshDraw(const uint32_t out[10], const DrawArgs& indirect, DrawArgs& direct) {
 	if (out[0] == 0 || out[1] == 0 || out[4] == 0) {

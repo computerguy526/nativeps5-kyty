@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_texture.h"
 
 #include <string_view>
+#include <unistd.h>
 
 namespace Common {
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text) {
@@ -184,6 +185,7 @@ void Init() {
 	}
 	done    = true;
 	g_guest = [PsmTest::Device() newBufferWithLength:GuestSize options:MTLResourceStorageModeShared];
+	setenv("NPS5_PSM_TEX_IDLE_S", "1", 0);
 	TextureInit(PsmTest::Device(), PsmTest::Queue());
 }
 
@@ -354,6 +356,51 @@ PSM_TEST(a_chain_holds_the_levels_its_descriptors_show) {
 	PSM_EQ(written.base.width, NSUInteger(512));
 	PSM_CHECK(level_is(written.texture, 0));
 	PSM_CHECK(Submit());
+}
+
+// A stand-in fill of a trimmed chain: every level, and the next pass keeps what it wrote.
+PSM_TEST(a_fill_gets_every_level) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x3800000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.tile    = TileMode::kStandard64KB;
+	d.width = d.height = 512;
+	d.levels           = 6;
+	auto t = Tsharp(d.address, d.format, d.width, d.height, d.tile, d.levels);
+	t.w[1] |= (1u * 256u) << 8u; // MIN_LOD 1
+	PSM_EQ(GetTexture(t.w, Sampled2D).base.width, NSUInteger(256));
+	const auto filled = AcquireForFill(t.w, Sampled2D);
+	PSM_EQ(filled.width, NSUInteger(512));
+	PSM_EQ(filled.mipmapLevelCount, NSUInteger(6));
+	PSM_CHECK(GetTexture(t.w, Sampled2D).base == filled);
+	bool fresh = true;
+	PSM_CHECK(AcquireTarget(d, &fresh) == filled && !fresh);
+	PSM_CHECK(Submit());
+}
+
+// Textures nothing used for a while leave; NPS5_PSM_TEX_TRIM=0 keeps them too.
+PSM_TEST(idle_textures_leave_only_when_trimming) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto t = Tsharp(GuestBase + 0x3b00000, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kLinear);
+	for (const bool trim : {false, true}) {
+		TextureTrimForTest(trim);
+		(void)GetTexture(t.w, Sampled2D);
+		PSM_CHECK(Submit());
+		const auto dropped = GetTextureStats().dropped_idle;
+		for (int frame = 0; frame < 64; frame++) {
+			TextureFrameEnd();
+			usleep(25000);
+		}
+		PSM_CHECK((GetTextureStats().dropped_idle > dropped) == trim);
+	}
+	TextureTrimForTest(true);
 }
 
 PSM_TEST(cpu_rewritten_textures_are_renamed) {

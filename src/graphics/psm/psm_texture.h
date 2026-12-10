@@ -88,6 +88,8 @@ void TextureFrameEnd();
 void NoteMemoryWritten(uint64_t address, uint64_t size);
 // Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
 void TextureUnmap(uint64_t address, uint64_t size);
+// Tests: NPS5_PSM_TEX_TRIM after TextureInit.
+void TextureTrimForTest(bool trim) noexcept;
 
 #ifdef __OBJC__
 

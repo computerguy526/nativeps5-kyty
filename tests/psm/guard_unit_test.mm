@@ -172,9 +172,9 @@ int main(int argc, char** argv) {
 	CHECK(!G::MaySubmit());
 	g_exit_code = 0;
 	G::ResetForTest(dir.c_str());
-	G::NoteCompleteForTest(G::NoteCommitForTest(now), now += Ms, 2);
+	G::NoteCompleteForTest(G::NoteCommitForTest(now), now + Ms, 2);
 	CHECK(!G::MaySubmit() && !G::AwaitRecovery() && g_exit_code == 86);
-	G::NoteCompleteForTest(G::NoteCommitForTest(now), now += Ms, 0);
+	G::NoteCompleteForTest(G::NoteCommitForTest(now + Ms), now + 2 * Ms, 0);
 	CHECK(!G::MaySubmit());
 	g_exit_code = 0;
 

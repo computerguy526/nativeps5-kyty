@@ -822,14 +822,27 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 		DelayedRing   ring;
 		id<MTLBuffer> buffer = nil; // DelayedRing::Size results
 	};
-	static std::unordered_map<uint64_t, Record> records;
-	static uint64_t                             drawn = 0, nothing = 0;
+	static auto*    records = new RecentAddresses<Record>;
+	static uint64_t drawn = 0, nothing = 0;
 	static constexpr uint32_t Stride = 256;
-	// Records of ever new addresses would never have a result.
-	if (!records.contains(args.args_addr) && records.size() >= 16) {
+	bool        reused = false;
+	auto* const found  = records->Get(args.args_addr, frame, &reused);
+	if (found == nullptr) {
+		if (const auto refused = records->Refused(); refused == 1 || refused % 2000u == 0) {
+			PSM_LOG("delayed mesh record 0x%llx: no room for its address, read on the CPU (%llu times)",
+			        static_cast<unsigned long long>(args.args_addr),
+			        static_cast<unsigned long long>(refused));
+		}
 		return DelayedRecord::Cpu;
 	}
-	auto& record = records[args.args_addr];
+	auto& record = *found;
+	if (reused) {
+		// Its buffer stays: what the GPU still writes into it comes before what is recorded from now on.
+		record.ring = {};
+		PSM_LOG("delayed mesh record 0x%llx: takes the place of an old address (%llu so far)",
+		        static_cast<unsigned long long>(args.args_addr),
+		        static_cast<unsigned long long>(records->Evicted()));
+	}
 	if (record.buffer == nil) {
 		record.buffer = [Device() newBufferWithLength:Stride * DelayedRing::Size
 		                                      options:MTLResourceStorageModeShared |
