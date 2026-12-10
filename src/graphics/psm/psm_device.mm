@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
@@ -729,6 +730,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	Commit("present");
 	DumpFrame(texture);
 	DrawFrameEnd();
+	Messages::FrameEnd();
 	TextureFrameEnd();
 	Memory::FrameEnd();
 	PerfLine();
