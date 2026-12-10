@@ -44,6 +44,9 @@ uint64_t Shader(uint8_t type, const uint32_t* words, size_t count);
 uint64_t VertexTableShader(const uint32_t* words, size_t count, uint16_t buffer_reg, uint16_t attrib_reg,
                            const std::vector<uint8_t>& vgprs);
 
+// The native entry of an export by its function name in the NID table ("VideoOutOpen", "AgcCreateShader"); null: none.
+void* Entry(const char* function);
+
 // Submits the packets (graphics queue) and waits until a label written by a final RELEASE_MEM is visible.
 // False: not visible within timeout_ms.
 bool SubmitAndWait(const std::vector<uint32_t>& packets, int timeout_ms = 5000);

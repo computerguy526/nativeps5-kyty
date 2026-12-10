@@ -254,6 +254,8 @@ const char* LibName() { return g_name.c_str(); }
 bool        IsPsm() { return g_name == "psm"; }
 void*       Symbol(const char* name) { return g_lib != nullptr ? dlsym(g_lib, name) : nullptr; }
 
+void* Entry(const char* function) { return g_api->nid_entry(Nid(function).c_str()); }
+
 void* Host(uint64_t guest) { return g_alias + (guest - ArenaBase); }
 
 uint64_t Alloc(uint64_t size, uint64_t align, uint8_t fill) {
