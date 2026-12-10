@@ -28,8 +28,8 @@ std::atomic<int> g_traps {0};
 void Trap(int sig, siginfo_t* info, void*) {
 	const auto host = reinterpret_cast<uint64_t>(info->si_addr);
 	g_traps++;
-	if (host >= Guest::g_bias && host < Guest::g_bias + Base + Arena &&
-	    M::HandleFault(host - Guest::g_bias, true)) {
+	// The bias wraps when the arena lies below Base (it depends on where mmap puts it).
+	if (host - (Guest::g_bias + Base) < Arena && M::HandleFault(host - Guest::g_bias, true)) {
 		return;
 	}
 	signal(sig, SIG_DFL);
