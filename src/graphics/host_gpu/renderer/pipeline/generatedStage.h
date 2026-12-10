@@ -145,6 +145,22 @@ RectListIdentities(const std::vector<RectListParameter>& parameters) {
 	return std::array<std::pair<uint64_t, uint64_t>, 2> {*control, *evaluation};
 }
 
+// The journal replay's use of a generated stage's module, made from the recipe in this run
+// (pipelineCache.cpp JournalReplay::Replay), for a record stage that names `recorded` (its content
+// hash; 0: a list record, which keeps no module hash) when the module made has content hash `made`.
+// The replay takes the module made itself, never a lookup by identity: the first word of an
+// identity holds only payload bits 0..31, so two recipes of three or more parameters can share it
+// (they differ in the second word), and the module registry's identity index keeps one module per
+// first word. Exact: the recorded code. Retargeted: a list record, or other code under
+// KYTY_PIPELINE_JOURNAL_RETARGET (as for a program module found by identity). None: other code
+// without retargeting (the record's modules are not published).
+enum class ReplayUse { None, Exact, Retargeted };
+[[nodiscard]] inline ReplayUse ReplayModuleUse(uint64_t recorded, uint64_t made, bool retarget) {
+	if (made == 0) return ReplayUse::None;
+	if (recorded == made) return ReplayUse::Exact;
+	return recorded == 0 || retarget ? ReplayUse::Retargeted : ReplayUse::None;
+}
+
 } // namespace Libs::Graphics::GeneratedStage
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_GENERATEDSTAGE_H_

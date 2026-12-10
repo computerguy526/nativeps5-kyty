@@ -244,6 +244,21 @@ struct Pipeline {
 	uint32_t              snapshot_words = 0;
 };
 
+// The journal replay's record of a list pipeline (pipelineCache.cpp InitializePipelineJournal): per
+// stage the identity and bindings (a plain stage: its permutation's identity ^
+// PlainModuleIdentitySalt; a generated stage: its recipe's identity pair, wave size 0) and the
+// guest wave size, from this run's identity and wave size of each list permutation. Unresolved: a
+// stage whose permutation has no identity in this run (or a generated stage that names no recipe).
+// OverStageLimit: resolved, but more stages than the replay decodes (`stage_limit`,
+// KYTY_PIPELINE_JOURNAL_STAGES): the replay sets such a row aside (counted as not replayed) instead
+// of failing it, as a rect-list row of the GeneratedPipelines section is under the default limit
+// of 2.
+enum class ReplayRow { Usable, Unresolved, OverStageLimit };
+[[nodiscard]] ReplayRow
+ReplayRowIdentities(const Pipeline& pipeline, std::span<const uint64_t> identities,
+                    std::span<const uint32_t> wave_sizes, uint32_t stage_limit,
+                    std::vector<std::pair<uint64_t, uint64_t>>& out, std::vector<uint32_t>& waves);
+
 struct File {
 	Info                     info;
 	std::vector<std::string> levels;
