@@ -355,7 +355,7 @@ void SetLayer(CAMetalLayer* layer) {
 		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
 		layer.framebufferOnly    = YES;
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
-		layer.maximumDrawableCount = 3;
+		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", 2) >= 3 ? 3 : 2;
 		layer.allowsNextDrawableTimeout = YES;
 	}
 }
