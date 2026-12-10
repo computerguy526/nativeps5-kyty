@@ -903,6 +903,11 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 	}
 }
 
+void NoteImageAccess(uint64_t address, bool write) {
+	// One range per image base: two dispatches that name the same image conflict.
+	S().dispatch_ranges.push_back({address, address + 256u, write});
+}
+
 // --- statistics -------------------------------------------------------------------------------
 
 Stats GetStats() noexcept {

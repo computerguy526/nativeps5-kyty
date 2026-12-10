@@ -1,0 +1,312 @@
+// psm: stage resource binder (psm_bind.h).
+
+#include "graphics/psm/psm_bind.h"
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
+#include "graphics/shader/recompiler/CodegenOptions.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/shaderBindings.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <span>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+namespace IR = ShaderRecompiler::IR;
+using Kind   = IR::DescriptorBindingKind;
+
+BindStats g_stats; // recording thread
+
+// A read through an unbounded V# (NUM_RECORDS = ~0) binds at most this much.
+constexpr uint64_t UnboundedLimit = uint64_t {256} << 20u;
+// LodStatsReport::NoCounterFlag: the instrumented shader counts nothing for the image.
+constexpr uint32_t NoMipCounter = 0x8000u;
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+template <typename T>
+T Decode(const IR::DescriptorValue& value) {
+	T result {};
+	std::memcpy(&result, value.dwords.data(),
+	            std::min<size_t>(sizeof(result), value.dword_count * sizeof(uint32_t)));
+	return result;
+}
+
+struct Resolver {
+	const IR::CompiledShaderInfo& info;
+	const IR::ResourceSnapshot&   snapshot;
+	StageBindings&                out;
+	ArgWriter&                    args;
+	bool                          dispatch;
+
+	// Guest buffer `index` at argument slot `slot`.
+	void Buffer(uint32_t slot, uint32_t index) {
+		g_stats.buffers++;
+		const auto& resource   = info.info.buffers[index];
+		const auto  descriptor = Decode<ShaderBufferResource>(snapshot.buffers[index]);
+		const auto  address    = descriptor.Base48();
+		auto        size       = descriptor.GetSize();
+		if (descriptor.NumRecords() == UINT32_MAX || size > (uint64_t {1} << 32u)) {
+			size = std::min(size, UnboundedLimit);
+		}
+		const auto base       = address & ~uint64_t {3};
+		const auto adjustment = static_cast<uint32_t>(address - base);
+		const auto ref        = address != 0 && size != 0 ? Memory::Resolve(base, size + adjustment)
+		                                                  : Memory::BufferRef {};
+		if (!ref || ref.size <= adjustment) {
+			Null(slot, index);
+			return;
+		}
+		// Whole dwords: the shader bounds-checks in dwords. A read-only binding keeps its last
+		// partial dword.
+		const auto bytes = resource.written ? ref.size & ~uint64_t {3} : (ref.size + 3u) & ~uint64_t {3};
+		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
+		PackOffset(index, adjustment);
+		if (resource.written) {
+			Sync::NoteGpuWrite(base, ref.size);
+			if (dispatch && IsMetadataRange(base, ref.size)) {
+				const bool fill = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
+				                  snapshot.uniform_fill.resource == index;
+				NoteMetadataWrite(base, ref.size, fill, snapshot.uniform_fill.value);
+			}
+		} else {
+			Sync::NoteGpuRead(base, ref.size);
+		}
+	}
+
+	void Null(uint32_t slot, uint32_t index) {
+		const auto null = Memory::Null();
+		out.null_buffers++;
+		g_stats.null_buffers++;
+		args.Buffer(slot, null.gpu_address, 16);
+		if (ShaderRecompiler::GetCodegenOptions().null_buffer_share) {
+			PackOffset(index, ShaderRecompiler::NullBufferMarkerOffset);
+		}
+	}
+
+	void PackOffset(uint32_t index, uint32_t offset) {
+		const auto dword = info.bindings.memory_offset_dword + index / 4u;
+		if (dword < out.shader_data.size()) {
+			out.shader_data[dword] |= offset << ((index % 4u) * 8u);
+		}
+	}
+
+	void Images(const SlotBinding& binding, std::span<const uint32_t> resources) {
+		uint32_t previous = UINT32_MAX, mip = 0;
+		for (uint32_t i = 0; i < binding.count && i < resources.size(); i++) {
+			const auto index = resources[i];
+			mip              = index == previous ? mip + 1 : 0;
+			previous         = index;
+			g_stats.images++;
+			out.reads_images     = true;
+			const auto& resource = info.info.images[index];
+			auto        words    = snapshot.images[index].dwords;
+			auto        use      = ViewUseOf(resource);
+			if (resource.mip_mode == IR::ImageMipMode::Dynamic) {
+				// One view per level: BASE_LEVEL = LAST_LEVEL = base + mip.
+				const auto base  = (words[3] >> 12u) & 0xfu;
+				const auto last  = (words[3] >> 16u) & 0xfu;
+				const auto level = std::min(base + mip, std::max(base, last));
+				words[3]         = (words[3] & ~0xff000u) | (level << 12u) | (level << 16u);
+				use.mip_dynamic  = false;
+			}
+			const auto ref = GetTexture(words.data(), use);
+			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
+			if (Sync::ConcurrentCompute() && dispatch && !ref.null) {
+				const auto address = Decode<ShaderTextureResource>(snapshot.images[index]).Base40();
+				Sync::NoteImageAccess(address, resource.written);
+			}
+		}
+	}
+
+	void Samplers(const SlotBinding& binding, std::span<const uint32_t> resources) {
+		for (uint32_t i = 0; i < binding.count && i < resources.size(); i++) {
+			g_stats.samplers++;
+			const auto& resource = info.info.samplers[resources[i]];
+			auto        words    = resource.snapshot_index < snapshot.samplers.size()
+			                           ? snapshot.samplers[resource.snapshot_index].dwords
+			                           : std::array<uint32_t, 8> {};
+			if (!resource.depth_compare) {
+				words[0] &= ~(0x7u << 12u);
+			}
+			id<MTLSamplerState> sampler = GetSampler(words.data(), resource.force_point_filtering);
+			args.Resource(binding.slot + i, sampler.gpuResourceID);
+		}
+	}
+
+	void Upload(uint32_t slot, std::span<const uint32_t> words) {
+		if (words.empty()) {
+			const auto null = Memory::Null();
+			args.Buffer(slot, null.gpu_address, 16);
+			return;
+		}
+		const auto ref = Memory::Upload(words.data(), words.size_bytes(), 16);
+		args.Buffer(slot, ref.gpu_address, words.size_bytes());
+	}
+
+	void Plain(uint32_t slot, id<MTLBuffer> buffer) {
+		args.Buffer(slot, buffer.gpuAddress, buffer.length);
+	}
+};
+
+} // namespace
+
+bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
+                  const DispatchBind* dispatch) {
+	const auto start = NowNs();
+	g_stats.stages++;
+	out.module         = &module;
+	out.push_start     = UINT32_MAX;
+	out.args           = nil;
+	out.args_offset    = 0;
+	out.reads_images   = false;
+	out.null_buffers   = 0;
+	out.unsupported    = 0;
+	out.unknown_access = false;
+	out.writes_memory  = module.refl.writes_memory;
+	out.shader_data.clear();
+	if (!stage) {
+		return false;
+	}
+	const auto& info     = *stage.program;
+	const auto& snapshot = *stage.resources;
+	const auto& layout   = info.bindings;
+	out.unknown_access   = info.info.bda_writes || info.has_address_writes;
+	if (module.refl.uses_bindless) {
+		Unsupported("bindless images");
+		return false;
+	}
+
+	// Shader data: user SGPRs, dispatch extents, buffer base adjustments, mip statistics fields.
+	out.shader_data.reserve(layout.ShaderDataDwords());
+	for (const auto reg: layout.user_data_registers) {
+		const auto index = reg - info.user_data_base;
+		out.shader_data.push_back(index < snapshot.user_data.size() ? snapshot.user_data[index] : 0u);
+	}
+	out.shader_data.resize(layout.ShaderDataDwords());
+	if (dispatch != nullptr && layout.dispatch_thread_dword != IR::PushData::NoStart &&
+	    layout.dispatch_thread_dword + 3u <= out.shader_data.size()) {
+		std::copy_n(dispatch->threads, 3, out.shader_data.begin() + layout.dispatch_thread_dword);
+	}
+	for (uint32_t i = 0; i < layout.mip_stats_count; i++) {
+		out.shader_data[layout.MipStatsOffsetDword() + i] = NoMipCounter;
+	}
+	if (layout.UsesPushData()) {
+		out.push_start = layout.push_data_start_dword;
+	}
+
+	const auto& refl = module.refl;
+	if (refl.slot_count != 0) {
+		const auto bytes = std::max<uint64_t>(refl.ArgBytes(), 16);
+		const auto block = Memory::Alloc(bytes, 16);
+		if (block.buffer == nil) {
+			Unsupported("argument buffer allocation");
+			return false;
+		}
+		g_stats.arg_bytes += bytes;
+		out.args        = block.buffer;
+		out.args_offset = block.offset;
+		ArgWriter args(refl, block.cpu, block.gpu_address);
+		Resolver  resolver {info, snapshot, out, args, dispatch != nullptr};
+		// Shader data last: the buffers pack their base adjustments into it.
+		const SlotBinding* shader_data = nullptr;
+		for (const auto& binding: refl.bindings) {
+			const auto* source    = IR::FindBinding(layout, binding.kind);
+			const auto  resources = source != nullptr ? std::span<const uint32_t>(source->resources)
+			                                          : std::span<const uint32_t> {};
+			switch (binding.kind) {
+				case Kind::Buffers:
+				case Kind::UniformBuffers:
+					for (uint32_t i = 0; i < binding.count && i < resources.size(); i++) {
+						resolver.Buffer(binding.slot + i, resources[i]);
+					}
+					break;
+				case Kind::Samplers: resolver.Samplers(binding, resources); break;
+				case Kind::Gds:
+					resolver.Plain(binding.slot, Sync::GdsBuffer());
+					Sync::NoteGdsUse();
+					break;
+				case Kind::BdaPagetable: resolver.Plain(binding.slot, Memory::BdaPageTable()); break;
+				case Kind::FaultBuffer: resolver.Plain(binding.slot, Memory::BdaFaultBuffer()); break;
+				case Kind::FlattenedSrt: resolver.Upload(binding.slot, snapshot.flattened_srt); break;
+				case Kind::ShaderData: shader_data = &binding; break;
+				case Kind::MipStats: {
+					const auto null = Memory::Null();
+					args.Buffer(binding.slot, null.gpu_address, null.size);
+					break;
+				}
+				case Kind::SharedMemory: {
+					// LDS in a device buffer: one zeroed block per workgroup.
+					Unsupported("LDS in a device buffer");
+					out.unsupported++;
+					const auto null = Memory::Null();
+					args.Buffer(binding.slot, null.gpu_address, null.size);
+					break;
+				}
+				default: resolver.Images(binding, resources); break;
+			}
+		}
+		if (shader_data != nullptr) {
+			resolver.Upload(shader_data->slot, out.shader_data);
+		}
+	}
+	g_stats.resolve_ns += NowNs() - start;
+	return true;
+}
+
+void PackPush(const StageBindings& bindings, uint32_t push[32]) {
+	if (bindings.push_start >= IR::PushData::DwordCount) {
+		return;
+	}
+	const auto count = std::min<size_t>(bindings.shader_data.size(),
+	                                    IR::PushData::DwordCount - bindings.push_start);
+	std::copy_n(bindings.shader_data.begin(), count, push + bindings.push_start);
+}
+
+BindStats GetBindStats() noexcept {
+	return g_stats;
+}
+
+void ApplyStage(id<MTLCommandEncoder> encoder, EncoderStage stage, const StageBindings& bindings) {
+	if (bindings.args == nil) {
+		return;
+	}
+	id<MTLBuffer> const buffer = bindings.args;
+	const NSUInteger    offset = bindings.args_offset;
+	const auto          render = static_cast<id<MTLRenderCommandEncoder>>(encoder);
+	switch (stage) {
+		case EncoderStage::Compute:
+			[static_cast<id<MTLComputeCommandEncoder>>(encoder) setBuffer:buffer
+			                                                       offset:offset
+			                                                      atIndex:ArgsBufferIndex];
+			break;
+		case EncoderStage::Vertex:
+			[render setVertexBuffer:buffer offset:offset atIndex:ArgsBufferIndex];
+			break;
+		case EncoderStage::Fragment:
+			[render setFragmentBuffer:buffer offset:offset atIndex:ArgsBufferIndex];
+			break;
+		case EncoderStage::Object:
+			[render setObjectBuffer:buffer offset:offset atIndex:ArgsBufferIndex];
+			break;
+		case EncoderStage::Mesh:
+			[render setMeshBuffer:buffer offset:offset atIndex:ArgsBufferIndex];
+			break;
+	}
+}
+
+} // namespace Libs::Graphics::Psm

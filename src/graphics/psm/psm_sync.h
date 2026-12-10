@@ -133,6 +133,7 @@ void                      NoteGdsUse(); // the binder: a recorded shader uses GD
 // memory barriers of concurrent compute encoders.
 void NoteGpuRead(uint64_t address, uint64_t size);
 void NoteGpuWrite(uint64_t address, uint64_t size);
+void NoteImageAccess(uint64_t address, bool write); // concurrent compute encoders only
 // The open render pass stores to buffers or images from a shader (the next encoders' vertex and
 // compute stages then wait for its fragment stage; a guest barrier splits the pass).
 void NotePassWritesMemory();
