@@ -52,6 +52,41 @@ static MeshIndirectInputs Inputs(bool indexed) {
 	return in;
 }
 
+// Smaller groups of one shader: every primitive in exactly one, room for all a group's vertices.
+PSM_TEST(a_large_mesh_is_drawn_in_smaller_groups) {
+	for (const auto type: {Prospero::PrimitiveType::kTriList, Prospero::PrimitiveType::kTriStrip,
+	                       Prospero::PrimitiveType::kPointList}) {
+		for (const uint32_t out: {3u, 4u, 12u}) { // vertices a primitive puts out
+			ShaderMeshInputInfo mesh;
+			mesh.input_primitive      = static_cast<uint32_t>(type);
+			mesh.primitives_per_group = 64;
+			mesh.vertices_per_group   = mesh.InputVertexCount(64);
+			mesh.max_vertices         = 64u * out;
+			mesh.max_primitives       = 64u * (out - 2u);
+			uint32_t last             = mesh.max_vertices;
+			while (ShrinkMesh(mesh)) {
+				PSM_CHECK(mesh.max_vertices < last || last <= mesh.vertices_per_group * 2);
+				last = mesh.max_vertices;
+				PSM_CHECK(mesh.max_vertices >= mesh.primitives_per_group * out);
+				PSM_CHECK(mesh.max_primitives >= mesh.primitives_per_group * (out - 2u));
+				PSM_CHECK(mesh.max_vertices >= mesh.InputVertexCount(mesh.primitives_per_group));
+				PSM_EQ(mesh.vertices_per_group, mesh.InputVertexCount(mesh.primitives_per_group));
+				for (const uint32_t count: {3u, 65u, 300u, 999u}) {
+					const auto primitives = mesh.InputPrimitiveCount(count);
+					const auto groups     = MeshGroups(mesh, count);
+					PSM_CHECK(groups * mesh.primitives_per_group >= primitives &&
+					          (groups - 1u) * mesh.primitives_per_group < primitives);
+				}
+			}
+			PSM_EQ(mesh.primitives_per_group, 1u);
+		}
+	}
+	ShaderMeshInputInfo meshlet;
+	meshlet.primitives_per_group = 64;
+	meshlet.fast_launch          = true;
+	PSM_CHECK(!ShrinkMesh(meshlet));
+}
+
 PSM_TEST(mesh_record_twin_matches_the_cpu_path) {
 	ShaderMeshInputInfo mesh;
 	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);

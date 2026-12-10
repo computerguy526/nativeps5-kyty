@@ -18,6 +18,10 @@ namespace Libs::Graphics::Psm {
 // Completes vertex_info.mesh with the host's mesh limits (before GetProgram: part of the program
 // key). False: the shader does not fit; its draws are skipped.
 bool FinishMeshStage(ShaderVertexInputInfo& info);
+// Half the primitives in a mesh threadgroup, and half of what it may put out, for a shader whose
+// outputs exceed Metal's 32 KiB ("Total mesh size"). Before FinishMeshStage's caller asks for the
+// program. False: it cannot be halved.
+bool ShrinkMesh(ShaderMeshInputInfo& mesh);
 
 struct MeshDraw {
 	uint32_t count          = 0; // vertices or indices

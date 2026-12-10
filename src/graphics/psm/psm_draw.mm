@@ -293,6 +293,7 @@ struct DrawState {
 	DrawCounters          counters;
 	std::vector<uint32_t> guest_indices, fan_indices;
 	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
+	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
 	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
 	uint64_t              frame = 0;
 	bool                  initialized = false;
@@ -1017,6 +1018,12 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			return false; // the caller reads the records on the CPU
 		}
 	}
+	if (mesh && !d.large_meshes.empty()) {
+		if (const auto it = d.large_meshes.find(vertex_params.hash); it != d.large_meshes.end()) {
+			for (uint32_t i = 0; i < it->second && ShrinkMesh(vertex_info.mesh); i++) {
+			}
+		}
+	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
 		d.counters.unsupported++;
 		return true;
@@ -1433,6 +1440,14 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (pipeline == nil) {
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;
+			if (mesh && MeshTooLarge(key.vertex_key)) { // drawn in smaller groups from the next one on
+				if (auto& halved = d.large_meshes[vertex_params.hash]; halved < 4) {
+					halved++;
+					PSM_LOG("mesh shader %016llx is over Metal's output size: %u primitives a group",
+					        static_cast<unsigned long long>(vertex_params.hash),
+					        vertex_info.mesh.primitives_per_group / 2u);
+				}
+			}
 		} else {
 			d.counters.skipped_compiling++;
 		}

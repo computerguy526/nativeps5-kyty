@@ -18,6 +18,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <xxhash.h>
 
@@ -53,6 +54,7 @@ struct State {
 	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
 	                        depth_stencil;
 	std::mutex              mutex; // done_cv, archive
+	std::unordered_set<uint64_t> large_meshes; // vertex modules over Metal's mesh output size
 	std::condition_variable done_cv;
 	dispatch_queue_t        queue = nullptr;
 	id<MTLBinaryArchive>    archive      = nil;
@@ -244,6 +246,11 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        key.depth_format, key.samples,
 			        error != nil ? error.localizedDescription.UTF8String : "?");
 		}
+		if (key.mesh != 0 && error != nil &&
+		    [error.localizedDescription containsString:@"mesh size"]) {
+			std::lock_guard lock(s.mutex);
+			s.large_meshes.insert(key.vertex_key);
+		}
 		s.failed.fetch_add(1, std::memory_order_relaxed);
 		Cache::NoteFailed(Cache::Failed::Pipeline);
 	} else {
@@ -323,6 +330,12 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 	s.requested.fetch_add(1, std::memory_order_relaxed);
 	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil);
 	return entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
+}
+
+bool MeshTooLarge(uint64_t vertex_key) {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	return s.large_meshes.contains(vertex_key);
 }
 
 bool FormatIsInteger(uint32_t f) {

@@ -39,6 +39,24 @@ bool FinishMeshStage(ShaderVertexInputInfo& info) {
 	return true;
 }
 
+bool ShrinkMesh(ShaderMeshInputInfo& mesh) {
+	if (mesh.fast_launch || mesh.primitives_per_group < 2) {
+		return false; // a meshlet is one threadgroup
+	}
+	const auto half = [&](uint32_t value) {
+		const auto primitives = mesh.primitives_per_group;
+		return (value * (primitives / 2u) + primitives - 1u) / primitives;
+	};
+	// The guest's limits hold for whole groups: what a primitive may put out stays the same.
+	const auto vertices       = half(mesh.max_vertices);
+	const auto primitives     = half(mesh.max_primitives);
+	mesh.primitives_per_group /= 2u;
+	mesh.vertices_per_group   = mesh.InputVertexCount(mesh.primitives_per_group);
+	mesh.max_vertices         = std::max(vertices, mesh.vertices_per_group);
+	mesh.max_primitives       = std::max(primitives, mesh.primitives_per_group);
+	return true;
+}
+
 uint32_t MeshGroups(const ShaderMeshInputInfo& mesh, uint32_t count) {
 	const auto primitives = mesh.InputPrimitiveCount(count);
 	return primitives == 0 ? 0u : (primitives - 1u) / mesh.primitives_per_group + 1u;
