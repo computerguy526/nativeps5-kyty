@@ -424,6 +424,42 @@ PSM_TEST(address_overlapping_buffers) {
 	PSM_EQ(bad, 0);
 }
 
+// The same for indices and for a texture: their bytes lie across a 16 MiB border of guest memory no buffer has crossed
+// yet, and are written by dispatches of the same submit through one buffer on each side.
+PSM_TEST(address_overlapping_draw_inputs) {
+	CONF_START();
+	for (const bool texture : {false, true}) {
+		const uint64_t border = Alloc(32ull << 20u, 16ull << 20u) + (16ull << 20u);
+		const auto     t      = NewTarget(64, 64);
+		Cmd            c      = Begin(t);
+		Fill(c, {{0, 0, 0, 1}});
+		const uint32_t      n = texture ? 4096 : 96; // words, half on each side
+		std::vector<uint32_t> words(n);
+		if (texture) {
+			for (auto& w : words) w = 0xff00ff00u; // green, 64 x 64 linear
+		} else {
+			for (uint32_t i = 0; i < n; i++) words[i] = (const uint32_t[]) {0, 1, 2, 2, 1, 3}[i % 6];
+		}
+		const uint64_t src = Upload(words.data(), n * 4), at = border - n * 2ull;
+		for (uint32_t half = 0; half < 2; half++) {
+			c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(src + half * n * 2ull, 4, n / 2, F32_UINT)), W(BufferSharp(at + half * n * 2ull, 4, n / 2, F32_UINT)), {0u}}), 64, 1, 1, 1);
+			c.Dispatch((n / 2 + 63) / 64, 1, 1);
+		}
+		c.Barrier();
+		if (texture) {
+			c.Vs(CONF_VS(vs_full), W({0.0f}));
+			c.Ps(CONF_PS(ps_tex), Words({W(Sharp2D(at, 64, 64, F8888_UNORM, 0)), W(SamplerSharp(false))}));
+			c.DrawAuto(3);
+		} else {
+			const Vertex v[] = {{{-1, 1, 0, 1}, {0, 1, 0, 1}}, {{1, 1, 0, 1}, {0, 1, 0, 1}}, {{-1, -1, 0, 1}, {0, 1, 0, 1}}, {{1, -1, 0, 1}, {0, 1, 0, 1}}};
+			c.Vs(CONF_VS(vs_pull), VertexSharp(Upload(v, sizeof v), 4));
+			c.Ps(CONF_PS(ps_attr), {0u});
+			c.DrawIndexed(at, n, 1);
+		}
+		EXPECT_ALL(Render(c, t, texture ? "overlapping_texture" : "overlapping_indices"), {{0, 1, 0, 1}});
+	}
+}
+
 // --- waves and control flow -----------------------------------------------------------------------
 
 PSM_TEST(wave_operations) {
