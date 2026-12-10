@@ -285,7 +285,9 @@ bool DecodePipelines(std::span<const uint8_t> bytes, size_t permutations, size_t
 			stage.plain       = r.Get<uint8_t>() != 0;
 			stage.bindings    = r.Get<uint64_t>();
 			if (generated && PipelineList::IsGeneratedStage(stage)) {
-				if (!GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings).has_value()) return false;
+				if (!GeneratedStage::IdentityOfListStage(stage.permutation, stage.bindings)
+				         .has_value())
+					return false;
 			} else if (stage.permutation >= permutations) {
 				return false;
 			}
@@ -480,12 +482,14 @@ uint32_t PipelineJournalStageLimit(const char* text) {
 	char*      end   = nullptr;
 	const auto value = std::strtoull(text, &end, 10);
 	if (end == text || *end != '\0') return PipelineJournalStagesDefault;
-	if (value < PipelineJournalStagesDefault || value > PipelineJournalStagesMax) return PipelineJournalStagesDefault;
+	if (value < PipelineJournalStagesDefault || value > PipelineJournalStagesMax)
+		return PipelineJournalStagesDefault;
 	return static_cast<uint32_t>(value);
 }
 
 uint32_t PipelineJournalStageLimit() {
-	static const uint32_t limit = PipelineJournalStageLimit(std::getenv("KYTY_PIPELINE_JOURNAL_STAGES"));
+	static const uint32_t limit =
+	    PipelineJournalStageLimit(std::getenv("KYTY_PIPELINE_JOURNAL_STAGES"));
 	return limit;
 }
 
@@ -505,7 +509,8 @@ bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJourna
 	return DecodePipelineJournalPayload(bytes, out, PipelineJournalStagesDefault);
 }
 
-bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out, uint32_t max_stages) {
+bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out,
+                                  uint32_t max_stages) {
 	if (max_stages < PipelineJournalStagesDefault || max_stages > PipelineJournalStagesMax) {
 		max_stages = PipelineJournalStagesDefault;
 	}
@@ -572,7 +577,9 @@ std::vector<uint8_t> Encode(const File& file, int zstd_level) {
 	// Pipelines with a generated stage go to their own section, which older readers skip.
 	std::vector<Pipeline> plain, generated;
 	for (const auto& pipeline: file.pipelines) {
-		(std::any_of(pipeline.stages.begin(), pipeline.stages.end(), IsGeneratedStage) ? generated : plain).push_back(pipeline);
+		(std::any_of(pipeline.stages.begin(), pipeline.stages.end(), IsGeneratedStage) ? generated
+		                                                                               : plain)
+		    .push_back(pipeline);
 	}
 	std::vector<std::pair<SectionId, std::vector<uint8_t>>> sections = {
 	    {SectionId::Info, EncodeInfo(file.info)},
@@ -583,7 +590,8 @@ std::vector<uint8_t> Encode(const File& file, int zstd_level) {
 	};
 	// Only lists that read code from data files carry the files section.
 	if (!file.files.empty()) sections.emplace_back(SectionId::Files, EncodeFiles(file.files));
-	if (!generated.empty()) sections.emplace_back(SectionId::GeneratedPipelines, EncodePipelines(generated));
+	if (!generated.empty())
+		sections.emplace_back(SectionId::GeneratedPipelines, EncodePipelines(generated));
 	std::vector<uint8_t> out(FileMagic, FileMagic + sizeof(FileMagic));
 	Put<uint32_t>(out, FormatVersion);
 	Put<uint32_t>(out, static_cast<uint32_t>(std::size(sections)));
@@ -674,8 +682,8 @@ bool Decode(std::span<const uint8_t> bytes, File& file, std::string* error) {
 		return Fail(error, "malformed pipelines section");
 	}
 	if (const auto* generated = find(SectionId::GeneratedPipelines);
-	    generated != nullptr &&
-	    !DecodePipelines(*generated, file.permutations.size(), file.levels.size(), file.pipelines, true)) {
+	    generated != nullptr && !DecodePipelines(*generated, file.permutations.size(),
+	                                             file.levels.size(), file.pipelines, true)) {
 		return Fail(error, "malformed generated pipelines section");
 	}
 	if (const auto* files = find(SectionId::Files);
@@ -1068,7 +1076,8 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
 		pipeline.key  = record.key;
 		bool resolved = true;
 		for (const auto& [identity, bindings]: payload.identities) {
-			if (const auto generated = GeneratedStage::ListStage(identity, bindings); generated.has_value()) {
+			if (const auto generated = GeneratedStage::ListStage(identity, bindings);
+			    generated.has_value()) {
 				pipeline.stages.push_back({generated->first, false, generated->second});
 				continue;
 			}
@@ -1291,7 +1300,8 @@ Resolved Resolve(const File& file, const std::array<uint32_t, 3>& input_info_siz
 	stats.pipelines += file.pipelines.size();
 	for (const auto& pipeline: file.pipelines) {
 		if (std::all_of(pipeline.stages.begin(), pipeline.stages.end(), [&](const Stage& stage) {
-			    return IsGeneratedStage(stage) || out.permutation_entry[stage.permutation] != UINT32_MAX;
+			    return IsGeneratedStage(stage) ||
+			           out.permutation_entry[stage.permutation] != UINT32_MAX;
 		    })) {
 			stats.pipelines_kept++;
 		}

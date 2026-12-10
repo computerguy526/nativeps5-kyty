@@ -2763,24 +2763,26 @@ bool RenderExecutor::TakeStoredTextureSet(const ShaderRecompiler::IR::CompiledSh
 // dimensionality, cleared once to the raw words) instead of the image its T# names. Only that
 // binding changes: the guest image and its other readers are untouched, nothing is cleared per
 // draw, the binding keeps its description (view format, levels), and a binding the texture cache
-// must rediscover later (RebindImages) falls back to the T#'s image. KYTY_PS_INPUT_STANDIN_GATE=<dir>:
-// an entry with @<gate> acts only while <dir>/<gate> exists (checked once per guest frame), so one
-// run shows the picture with and without it. For an input whose producer the title dropped and
-// whose placeholder reads as zero (PPSA34056 under -noraytracing: the lit particle programs read
-// their per-emitter lighting volume from the black 3D default texture, so dust and smoke puffs come
-// out black). One "[rydust] ps-input-standin PS" line per entry at its first use, then every 65536th.
-// KYTY_PS_INPUT_STANDIN_ONLY=<hex guest address> (optional): an entry acts only on a binding whose T#
-// base is that address (the placeholder), never on a real image the producer wrote (a run where the
-// title does write the input keeps it). KYTY_PS_STANDIN_CENSUS=<hex guest address> (diagnostic,
-// default off): one line per (pixel program, slot) whose read-only image T# has that base address,
-// listed or not.
+// must rediscover later (RebindImages) falls back to the T#'s image.
+// KYTY_PS_INPUT_STANDIN_GATE=<dir>: an entry with @<gate> acts only while <dir>/<gate> exists
+// (checked once per guest frame), so one run shows the picture with and without it. For an input
+// whose producer the title dropped and whose placeholder reads as zero (PPSA34056 under
+// -noraytracing: the lit particle programs read their per-emitter lighting volume from the black 3D
+// default texture, so dust and smoke puffs come out black). One "[rydust] ps-input-standin PS" line
+// per entry at its first use, then every 65536th. KYTY_PS_INPUT_STANDIN_ONLY=<hex guest address>
+// (optional): an entry acts only on a binding whose T# base is that address (the placeholder),
+// never on a real image the producer wrote (a run where the title does write the input keeps it).
+// KYTY_PS_STANDIN_CENSUS=<hex guest address> (diagnostic, default off): one line per (pixel
+// program, slot) whose read-only image T# has that base address, listed or not.
 static std::vector<MetaReadState::InputFillEntry>& PsStandIns() {
 	static std::vector<MetaReadState::InputFillEntry> entries = [] {
 		const char* text = std::getenv("KYTY_PS_INPUT_STANDIN");
 		if (text != nullptr && text[0] != '\0') {
-			const auto report = MetaReadState::ReportList(text, 32, MetaReadState::ParsePsInputStandIn);
-			std::printf("%s\n",
-			            MetaReadState::FormatListReport("KYTY_PS_INPUT_STANDIN", report, 32).c_str());
+			const auto report =
+			    MetaReadState::ReportList(text, 32, MetaReadState::ParsePsInputStandIn);
+			std::printf(
+			    "%s\n",
+			    MetaReadState::FormatListReport("KYTY_PS_INPUT_STANDIN", report, 32).c_str());
 			std::fflush(stdout);
 		}
 		return MetaReadState::ParsePsInputStandIn(text);
@@ -2849,12 +2851,13 @@ bool RenderExecutor::PsStandInActive() {
 void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                      const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
                                      PreparedBindings&                               prepared) {
-	const auto  count = std::min(program.info.images.size(), prepared.images.size());
-	const auto  frame = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
+	const auto count = std::min(program.info.images.size(), prepared.images.size());
+	const auto frame = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
 	if (const auto census = PsStandInCensusAddress(); census != 0) [[unlikely]] {
 		static std::set<std::pair<uint64_t, uint32_t>> seen; // GPU thread only
 		for (uint32_t i = 0; i < count && i < snapshot.images.size(); i++) {
-			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
 			if (program.info.images[i].written || descriptor.Base40() != census ||
 			    !seen.emplace(program.shader_hash, i).second) {
 				continue;
@@ -2879,7 +2882,8 @@ void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderI
 	    list, program.shader_hash, count, snapshot.images.size(),
 	    [&](uint32_t slot) { return program.info.images[slot].written; },
 	    [&](const std::string& gate) { return PsStandInGateOpen(gate, frame); },
-	    PsStandInOnlyAddress(), [&](uint32_t slot) {
+	    PsStandInOnlyAddress(),
+	    [&](uint32_t slot) {
 		    return DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[slot]).Base40();
 	    });
 	if (plan.empty()) {
@@ -2897,7 +2901,7 @@ void RenderExecutor::ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderI
 		        binding.desc.view_info.type == vk::ImageViewType::eCubeArray,
 		    binding.desc.info.samples,
 		    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic ? resource.mip_count
-			                                                                 : 0u};
+		                                                                     : 0u};
 		const bool fits = MetaReadState::PsStandInShapeFits(shape);
 		ImageId    standin {};
 		if (fits) {

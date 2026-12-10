@@ -476,9 +476,9 @@ struct InputFillSpan {
 // slot's T# base (`base_of(slot)`) is that placeholder address.
 template <typename Written, typename GateOpen, typename BaseOf>
 [[nodiscard]] inline std::vector<size_t>
-PlanPsStandIns(const std::vector<InputFillEntry>& list, uint64_t program_hash, size_t program_images,
-               size_t bound_images, Written written, GateOpen gate_open, uint64_t only,
-               BaseOf base_of) {
+PlanPsStandIns(const std::vector<InputFillEntry>& list, uint64_t program_hash,
+               size_t program_images, size_t bound_images, Written written, GateOpen gate_open,
+               uint64_t only, BaseOf base_of) {
 	std::vector<size_t> out;
 	for (size_t i = 0; i < list.size(); i++) {
 		const auto& entry = list[i];

@@ -138,7 +138,8 @@ struct ShaderProgram {
 // (never destroyed by the caller), registered with its content hash and recipe identity, so the
 // pipeline gets a journal key and a list row. Null when the identity names no recipe.
 [[nodiscard]] bool             GeneratedStagesEnabled();
-[[nodiscard]] vk::ShaderModule AcquireGeneratedStage(vk::Device device, uint64_t identity, uint64_t bindings);
+[[nodiscard]] vk::ShaderModule AcquireGeneratedStage(vk::Device device, uint64_t identity,
+                                                     uint64_t bindings);
 [[nodiscard]] bool             IsGeneratedStageModule(vk::ShaderModule module);
 
 class PipelineCache {

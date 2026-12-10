@@ -4987,7 +4987,7 @@ ImageId TextureCache::GetNullImage(const ImageDesc& desc) {
 ImageId TextureCache::GetStandInImage(const ImageDesc& desc, const uint32_t (&words)[4]) {
 	// As GetNullImage: one image per dimensionality (a 1D or 3D view cannot use a 2D image).
 	const auto type   = desc.info.type == Prospero::ImageType::kColor1D ||
-	                          desc.info.type == Prospero::ImageType::kColor3D
+	                            desc.info.type == Prospero::ImageType::kColor3D
 	                        ? desc.info.type
 	                        : Prospero::ImageType::kColor2D;
 	const auto format = desc.info.pixel_format;
@@ -4999,8 +4999,12 @@ ImageId TextureCache::GetStandInImage(const ImageDesc& desc, const uint32_t (&wo
 	    DeviceCompat::IsBlockCompressedFormat(static_cast<VkFormat>(format))) {
 		return {};
 	}
-	const std::array<uint32_t, 6> key {static_cast<uint32_t>(type), static_cast<uint32_t>(format),
-	                                   words[0], words[1], words[2], words[3]};
+	const std::array<uint32_t, 6> key {static_cast<uint32_t>(type),
+	                                   static_cast<uint32_t>(format),
+	                                   words[0],
+	                                   words[1],
+	                                   words[2],
+	                                   words[3]};
 	if (const auto found = m_standin_images.find(key); found != m_standin_images.end()) {
 		return found->second;
 	}

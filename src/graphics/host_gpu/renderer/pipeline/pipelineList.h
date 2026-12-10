@@ -38,16 +38,16 @@ inline constexpr uint32_t PipelineJournalPayloadMagic = 0x314a4c50u; // "PLJ1"
 // The stage limit of a decodable record. The decoder took at most 2 stages (vertex or mesh, pixel),
 // so a record with more (a rect-list pipeline with its generated hull and domain stages,
 // KYTY_JOURNAL_GENERATED_STAGES: 4) was recorded but never replayed: 392 of GTA VI's 1799 records
-// (gta-heal-stuck 2026-11-30), each rebuilt in game at every launch. KYTY_PIPELINE_JOURNAL_STAGES=<n>
-// (default 2 = unchanged, at most 5 = the snapshot's own limit) raises it; anything else is the
-// default. Not a codegen input.
+// (gta-heal-stuck 2026-11-30), each rebuilt in game at every launch.
+// KYTY_PIPELINE_JOURNAL_STAGES=<n> (default 2 = unchanged, at most 5 = the snapshot's own limit)
+// raises it; anything else is the default. Not a codegen input.
 inline constexpr uint32_t PipelineJournalStagesDefault = 2;
 inline constexpr uint32_t PipelineJournalStagesMax     = 5;
-[[nodiscard]] uint32_t PipelineJournalStageLimit(const char* text);
+[[nodiscard]] uint32_t    PipelineJournalStageLimit(const char* text);
 // This process's limit (the environment, read once).
 [[nodiscard]] uint32_t PipelineJournalStageLimit();
-[[nodiscard]] bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes, PipelineJournalPayload& out,
-                                                uint32_t max_stages);
+[[nodiscard]] bool DecodePipelineJournalPayload(std::span<const uint8_t> bytes,
+                                                PipelineJournalPayload& out, uint32_t max_stages);
 // The stage count a payload names, whatever the limit: -1 when it is not a journal payload at all.
 [[nodiscard]] int PipelineJournalPayloadStages(std::span<const uint8_t> bytes);
 
@@ -107,9 +107,9 @@ enum class SectionId : uint32_t {
 	Permutations = 4,
 	Pipelines    = 5,
 	Files        = 6, // the game data files shaders are read from (optional; CodeFile 1..n)
-	// Pipelines with a generated stage (generatedStage.h: a rect-list pipeline's tessellation pair),
-	// up to PipelineJournalStagesMax stages (optional). A reader without the section skips it and
-	// keeps the rest of the list; Decode appends them to File::pipelines.
+	// Pipelines with a generated stage (generatedStage.h: a rect-list pipeline's tessellation
+	// pair), up to PipelineJournalStagesMax stages (optional). A reader without the section skips
+	// it and keeps the rest of the list; Decode appends them to File::pipelines.
 	GeneratedPipelines = 7,
 };
 
@@ -164,12 +164,14 @@ inline constexpr uint32_t StateFormat = 1;
 // pixel stage is the last one; a record without a pixel stage, or a pixel program without a plain
 // variant, has a twin identity no module carries, which the replay sets aside without counting it
 // as missing).
-// Predicted rows (kyty_pipeline_list predict, tools/pipeline-list/predictClone.h): pipelines no session recorded, cloned
-// from recorded siblings, carry the level "~pred" alone. The replay builds such a record after every other one (so a full
-// driver cache drops them first) and counts it apart: a predicted record that is not published or fails is a wrong guess,
-// not a defect of the list. A record merged with a recorded one keeps the recorded levels too and is not predicted.
+// Predicted rows (kyty_pipeline_list predict, tools/pipeline-list/predictClone.h): pipelines no
+// session recorded, cloned from recorded siblings, carry the level "~pred" alone. The replay builds
+// such a record after every other one (so a full driver cache drops them first) and counts it
+// apart: a predicted record that is not published or fails is a wrong guess, not a defect of the
+// list. A record merged with a recorded one keeps the recorded levels too and is not predicted.
 inline constexpr const char* PredictedLevelName = "~pred";
-[[nodiscard]] inline bool IsPredictedLevels(std::span<const uint16_t> levels, std::span<const std::string> names) {
+[[nodiscard]] inline bool    IsPredictedLevels(std::span<const uint16_t>    levels,
+                                               std::span<const std::string> names) {
 	if (levels.empty()) return false;
 	for (const auto level: levels) {
 		if (level >= names.size() || names[level] != PredictedLevelName) return false;

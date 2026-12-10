@@ -790,7 +790,7 @@ ShaderModuleRegistry g_shader_modules;
 // and identity, so a pipeline using them has a journal key and a replayed record finds them, or
 // makes them from the recipe it names.
 struct GeneratedStageModules {
-	std::mutex                                               mutex;
+	std::mutex                                                mutex;
 	std::map<std::pair<uint64_t, uint64_t>, vk::ShaderModule> modules;
 };
 GeneratedStageModules g_generated_stages;
@@ -2954,8 +2954,9 @@ vk::ShaderModule AcquireGeneratedStage(vk::Device device, uint64_t identity, uin
 		return found->second;
 	}
 	const auto  shaders = BuildRectListShaders(recipe->parameters);
-	const auto& spirv   = recipe->kind == GeneratedStage::Kind::RectListControl ? shaders.control : shaders.evaluation;
-	const auto  module  = CompileSPV(spirv, device);
+	const auto& spirv  = recipe->kind == GeneratedStage::Kind::RectListControl ? shaders.control
+	                                                                           : shaders.evaluation;
+	const auto  module = CompileSPV(spirv, device);
 	if (module == nullptr) return nullptr;
 	g_shader_modules.Add(module, spirv);
 	g_shader_modules.SetIdentity(module, identity, bindings);
@@ -7935,7 +7936,8 @@ std::string BootLevelMarker() {
 // The pipeline journal's record payload: EncodePipelineJournalPayload (pipelineList.h).
 using JournalPayload = PipelineJournalPayload;
 
-// The replay's decoder: records of up to KYTY_PIPELINE_JOURNAL_STAGES stages (pipelineList.h; default 2).
+// The replay's decoder: records of up to KYTY_PIPELINE_JOURNAL_STAGES stages (pipelineList.h;
+// default 2).
 bool DecodeJournalPayload(std::span<const uint8_t> bytes, JournalPayload& out) {
 	return DecodePipelineJournalPayload(bytes, out, PipelineJournalStageLimit());
 }
@@ -8334,8 +8336,8 @@ struct PipelineCache::JournalReplay {
 		// MissingMipStatsTwins). A twin whose pixel program has no such variant is set aside
 		// (twins_absent), not counted as "modules not published".
 		bool twin = false;
-		// A predicted list record (level "~pred" only, PipelineList::IsPredictedLevels): built after
-		// every other record and counted apart (predicted_*), never in missing / failed.
+		// A predicted list record (level "~pred" only, PipelineList::IsPredictedLevels): built
+		// after every other record and counted apart (predicted_*), never in missing / failed.
 		bool predicted = false;
 	};
 
@@ -8635,7 +8637,8 @@ struct PipelineCache::JournalReplay {
 			                 items.size() - first_level);
 			if (first_level == 0) LaunchHoldRelease();
 		}
-		// Recorded records by rank, then the predicted ones (a full driver cache drops those first).
+		// Recorded records by rank, then the predicted ones (a full driver cache drops those
+		// first).
 		std::stable_sort(rest.begin(), rest.end(), [&](uint32_t a, uint32_t b) {
 			if (items[a].predicted != items[b].predicted) return !items[a].predicted;
 			return items[a].rank > items[b].rank;
@@ -8828,9 +8831,10 @@ struct PipelineCache::JournalReplay {
 			if (const auto reasons = NotPublishedSummary(); !reasons.empty())
 				PipelineCacheLog("{}", reasons);
 			if (over_stage_limit != 0) {
-				PipelineCacheLog("Pipeline journal: not replayed: {} records with more than {} stages "
-				                 "(KYTY_PIPELINE_JOURNAL_STAGES)",
-				                 over_stage_limit, PipelineJournalStageLimit());
+				PipelineCacheLog(
+				    "Pipeline journal: not replayed: {} records with more than {} stages "
+				    "(KYTY_PIPELINE_JOURNAL_STAGES)",
+				    over_stage_limit, PipelineJournalStageLimit());
 			}
 			// v14prep: every record was attempted (the replay was not stopped): the preparation is
 			// complete. Failures and records cut by the cache limit are counted and noted in the
@@ -9364,11 +9368,13 @@ struct PipelineCache::JournalReplay {
 	    retargets {0}, skipped_full {0};
 	std::atomic<uint64_t> twins_built {0}, twins_absent {0}; // KYTY_PIPELINE_LIST_TWINS
 	uint64_t              twins_queued = 0;
-	uint64_t over_stage_limit = 0; // records with more stages than KYTY_PIPELINE_JOURNAL_STAGES: never replayed
+	uint64_t              over_stage_limit =
+	    0; // records with more stages than KYTY_PIPELINE_JOURNAL_STAGES: never replayed
 	// Predicted list records (Item::predicted): counted here instead of missing / failed.
 	uint64_t              predicted_queued = 0;
-	std::atomic<uint64_t> predicted_built {0}, predicted_missing {0}, predicted_failed {0}, predicted_full {0};
-	void                  CountMissing(const Item& item) {
+	std::atomic<uint64_t> predicted_built {0}, predicted_missing {0}, predicted_failed {0},
+	    predicted_full {0};
+	void CountMissing(const Item& item) {
 		(item.predicted ? predicted_missing : missing).fetch_add(1, std::memory_order_relaxed);
 	}
 	void CountFailed(const Item& item) {
@@ -9377,10 +9383,12 @@ struct PipelineCache::JournalReplay {
 	// The predicted records' line (gates read it; their counts are not in the "replay done" line's
 	// not published / failed numbers).
 	[[nodiscard]] std::string PredictedLine() const {
-		return fmt::format("Pipeline replay: predicted rows (list level {}): {} queued, {} built, {} with modules not "
+		return fmt::format("Pipeline replay: predicted rows (list level {}): {} queued, {} built, "
+		                   "{} with modules not "
 		                   "published, {} failed, {} beyond the driver cache limit",
-		                   PipelineList::PredictedLevelName, predicted_queued, predicted_built.load(),
-		                   predicted_missing.load(), predicted_failed.load(), predicted_full.load());
+		                   PipelineList::PredictedLevelName, predicted_queued,
+		                   predicted_built.load(), predicted_missing.load(),
+		                   predicted_failed.load(), predicted_full.load());
 	}
 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
 	const bool            early        = EnvU64("KYTY_PIPELINE_JOURNAL_EARLY", 0) != 0;
@@ -9610,8 +9618,10 @@ void PipelineCache::InitializePipelineJournal() {
 					replay.over_stage_limit++;
 				}
 			}
-			if (replay.over_stage_limit != 0 || PipelineJournalStageLimit() != PipelineJournalStagesDefault) {
-				PipelineCacheLog("Pipeline journal: records of up to {} stages are replayed (KYTY_PIPELINE_JOURNAL_STAGES); "
+			if (replay.over_stage_limit != 0 ||
+			    PipelineJournalStageLimit() != PipelineJournalStagesDefault) {
+				PipelineCacheLog("Pipeline journal: records of up to {} stages are replayed "
+				                 "(KYTY_PIPELINE_JOURNAL_STAGES); "
 				                 "{} loaded records have more and are not",
 				                 PipelineJournalStageLimit(), replay.over_stage_limit);
 			}
@@ -9633,7 +9643,7 @@ void PipelineCache::InitializePipelineJournal() {
 			std::vector<uint32_t>                      waves;
 			const auto                                 row =
 			    PipelineList::ReplayRowIdentities(pipeline, m_list->identities, m_list->wave_sizes,
-				                                  PipelineJournalStageLimit(), identities, waves);
+			                                      PipelineJournalStageLimit(), identities, waves);
 			if (row == PipelineList::ReplayRow::OverStageLimit) replay.over_stage_limit++;
 			if (row != PipelineList::ReplayRow::Usable) continue;
 			JournalReplay::Item item;

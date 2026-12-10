@@ -30,8 +30,8 @@ namespace Libs::Graphics::GeneratedStage {
 // (pipelineCache.cpp AcquireGeneratedStage); nothing translator- or GPU-specific is stored.
 enum class Kind : uint32_t { RectListControl = 1, RectListEvaluation = 2 };
 inline constexpr uint32_t MaxParameters = 6;
-inline constexpr uint32_t CheckAt       = 78; // after 6 + 6 * 11 = 72 parameter bits
-inline constexpr uint64_t Marker        = 0x5245435400000000ull; // "RECT" in the identity's top half
+inline constexpr uint32_t CheckAt       = 78;             // after 6 + 6 * 11 = 72 parameter bits
+inline constexpr uint64_t Marker = 0x5245435400000000ull; // "RECT" in the identity's top half
 inline constexpr uint32_t ListStageFlag = 0x80000000u;
 
 struct Recipe {
@@ -49,7 +49,8 @@ inline void Put(Bits& bits, uint32_t at, uint32_t count, uint64_t value) {
 }
 inline uint64_t Get(const Bits& bits, uint32_t at, uint32_t count) {
 	uint64_t value = 0;
-	for (uint32_t i = 0; i < count; i++) value |= ((bits[(at + i) / 64] >> ((at + i) % 64)) & 1u) << i;
+	for (uint32_t i = 0; i < count; i++)
+		value |= ((bits[(at + i) / 64] >> ((at + i) % 64)) & 1u) << i;
 	return value;
 }
 inline constexpr uint32_t PayloadBits = CheckAt + 16; // 94: fits the list stage form (95)
@@ -61,7 +62,8 @@ inline uint64_t Check(const Bits& bits) {
 	return (x ^ (x >> 31u)) >> 48u;
 }
 inline std::optional<Bits> Pack(const Recipe& recipe) {
-	if (recipe.kind != Kind::RectListControl && recipe.kind != Kind::RectListEvaluation) return std::nullopt;
+	if (recipe.kind != Kind::RectListControl && recipe.kind != Kind::RectListEvaluation)
+		return std::nullopt;
 	if (recipe.parameters.size() > MaxParameters) return std::nullopt;
 	Bits bits {};
 	Put(bits, 0, 2, static_cast<uint32_t>(recipe.kind));
@@ -82,10 +84,11 @@ inline std::optional<Recipe> Unpack(const Bits& bits) {
 	const auto kind  = Get(bits, 0, 2);
 	const auto count = Get(bits, 2, 4);
 	if ((kind != 1 && kind != 2) || count > MaxParameters) return std::nullopt;
-	recipe.kind  = static_cast<Kind>(kind);
-	uint32_t at  = 6;
+	recipe.kind = static_cast<Kind>(kind);
+	uint32_t at = 6;
 	for (uint64_t i = 0; i < count; i++) {
-		recipe.parameters.push_back({static_cast<uint32_t>(Get(bits, at, 5)), static_cast<uint32_t>(Get(bits, at + 5, 5)),
+		recipe.parameters.push_back({static_cast<uint32_t>(Get(bits, at, 5)),
+		                             static_cast<uint32_t>(Get(bits, at + 5, 5)),
 		                             Get(bits, at + 10, 1) != 0});
 		at += 11;
 	}
@@ -94,7 +97,8 @@ inline std::optional<Recipe> Unpack(const Bits& bits) {
 	for (uint32_t b = at; b < 128; b++)
 		if ((b < CheckAt || b >= CheckAt + 16) && Get(bits, b, 1) != 0) return std::nullopt;
 	Bits clear = bits;
-	for (uint32_t b = CheckAt; b < CheckAt + 16; b++) clear[b / 64] &= ~(uint64_t {1} << (b % 64));
+	for (uint32_t b = CheckAt; b < CheckAt + 16; b++)
+		clear[b / 64] &= ~(uint64_t {1} << (b % 64));
 	if (Get(bits, CheckAt, 16) != Check(clear)) return std::nullopt;
 	return recipe;
 }
@@ -104,7 +108,8 @@ inline std::optional<Recipe> Unpack(const Bits& bits) {
 [[nodiscard]] inline std::optional<std::pair<uint64_t, uint64_t>> Identity(const Recipe& recipe) {
 	const auto bits = Detail::Pack(recipe);
 	if (!bits.has_value()) return std::nullopt;
-	return std::make_pair(Marker | ((*bits)[0] & 0xffffffffull), ((*bits)[0] >> 32u) | ((*bits)[1] << 32u));
+	return std::make_pair(Marker | ((*bits)[0] & 0xffffffffull),
+	                      ((*bits)[0] >> 32u) | ((*bits)[1] << 32u));
 }
 
 // The recipe an identity pair names; nullopt for any other identity.
@@ -122,13 +127,16 @@ inline std::optional<Recipe> Unpack(const Bits& bits) {
 [[nodiscard]] inline bool IsListStage(uint32_t permutation) {
 	return (permutation & ListStageFlag) != 0;
 }
-[[nodiscard]] inline std::optional<std::pair<uint32_t, uint64_t>> ListStage(uint64_t identity, uint64_t bindings) {
+[[nodiscard]] inline std::optional<std::pair<uint32_t, uint64_t>> ListStage(uint64_t identity,
+                                                                            uint64_t bindings) {
 	const auto recipe = FromIdentity(identity, bindings);
 	if (!recipe.has_value()) return std::nullopt;
 	const auto bits = *Detail::Pack(*recipe);
-	return std::make_pair(ListStageFlag | static_cast<uint32_t>(bits[0] & 0x7fffffffu), (bits[0] >> 31u) | (bits[1] << 33u));
+	return std::make_pair(ListStageFlag | static_cast<uint32_t>(bits[0] & 0x7fffffffu),
+	                      (bits[0] >> 31u) | (bits[1] << 33u));
 }
-[[nodiscard]] inline std::optional<std::pair<uint64_t, uint64_t>> IdentityOfListStage(uint32_t permutation, uint64_t bindings) {
+[[nodiscard]] inline std::optional<std::pair<uint64_t, uint64_t>>
+IdentityOfListStage(uint32_t permutation, uint64_t bindings) {
 	if (!IsListStage(permutation)) return std::nullopt;
 	Detail::Bits bits {(permutation & 0x7fffffffull) | (bindings << 31u), bindings >> 33u};
 	const auto   recipe = Detail::Unpack(bits);
@@ -136,7 +144,8 @@ inline std::optional<Recipe> Unpack(const Bits& bits) {
 	return Identity(*recipe);
 }
 
-// Both generated stages of a rect-list pipeline with these parameters; nullopt when they do not fit.
+// Both generated stages of a rect-list pipeline with these parameters; nullopt when they do not
+// fit.
 [[nodiscard]] inline std::optional<std::array<std::pair<uint64_t, uint64_t>, 2>>
 RectListIdentities(const std::vector<RectListParameter>& parameters) {
 	const auto control    = Identity({Kind::RectListControl, parameters});

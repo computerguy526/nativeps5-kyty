@@ -1133,7 +1133,7 @@ private:
 	ImagePageTable                                    m_image_page_table;
 	std::unordered_map<uint64_t, ImageId>               m_null_images;
 	// nps5 rydust KYTY_PS_INPUT_STANDIN: stand-in images by (type, format, words 0..3).
-	std::map<std::array<uint32_t, 6>, ImageId>          m_standin_images;
+	std::map<std::array<uint32_t, 6>, ImageId> m_standin_images;
 	// SingleSampleDepth's and SingleSampleStencil's copies, by the multisample depth image they
 	// copy: the copy and the source content serial it holds.
 	struct SingleSampleCopy {
