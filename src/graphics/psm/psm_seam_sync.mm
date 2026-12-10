@@ -104,6 +104,14 @@ GuestBarrierMode GuestBarrierScope(GuestBarrierKind) { return GuestBarrierMode::
 bool BarrierBatchEnabled() { return true; }
 bool GuestSyncBarriersEnabled() { return false; }
 
+// Members of the scheduler: real constructors, not stubs (Apple's arm64 ABI returns `this` from a
+// constructor, so a stub that returns 0 makes the caller initialize the rest at address 0).
+MasterSemaphore::MasterSemaphore(GraphicContext& graphics, bool): m_graphics(graphics) {}
+MasterSemaphore::~MasterSemaphore() {}
+CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
+    : m_graphics(graphics), m_master(master) {}
+CommandScheduler::CommandPool::~CommandPool() {}
+
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
