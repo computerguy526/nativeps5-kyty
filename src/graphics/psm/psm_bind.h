@@ -40,7 +40,7 @@ struct StageBindings {
 	std::vector<uint32_t> shader_data;
 	// What the stage touches (psm_sync hazards).
 	bool writes_memory = false; // buffer or image stores/atomics
-	bool reads_images  = false;
+	bool reads_images  = false; // images the GPU writes (targets, storage images)
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
 	uint32_t null_buffers = 0, unsupported = 0;
 	uint64_t tick = 0; // the tick the bindings are valid for (Sync::CurrentTick() when resolved)

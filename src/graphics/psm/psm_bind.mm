@@ -190,7 +190,6 @@ struct Resolver {
 			mip              = index == previous ? mip + 1 : 0;
 			previous         = index;
 			g_stats.images++;
-			out.reads_images     = true;
 			const auto& resource = info.info.images[index];
 			auto        words    = snapshot.images[index].dwords;
 			auto        use      = ViewUseOf(resource);
@@ -205,6 +204,7 @@ struct Resolver {
 			const auto ref = GetTexture(words.data(), use);
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
 			if (ref.target) {
+				out.reads_images = true; // only images the GPU writes order passes
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
 			}
 			if (Sync::TrackImages() && ref.target && ref.base != nil) {
