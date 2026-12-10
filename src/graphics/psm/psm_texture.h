@@ -68,6 +68,7 @@ struct TextureStats {
 	uint64_t uploads = 0, upload_bytes = 0, upload_ns = 0, gpu_detiles = 0, linear_uploads = 0;
 	uint64_t target_hits = 0, target_copies = 0, recreates = 0, null_binds = 0, unsupported = 0;
 	uint64_t renames = 0;
+	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 };
@@ -76,6 +77,10 @@ struct TextureStats {
 int FormatTextureStats(char* out, int size, uint32_t frames);
 // At a flip: frees textures unused for a long time, drops unmapped ranges.
 void TextureFrameEnd();
+// psm_sync, for every guest range a dispatch or DMA on the GPU timeline writes through buffers: a
+// range that covers a live target replaces its contents at the next use (a clear in memory that
+// psm_target did not turn into a pass clear).
+void NoteMemoryWritten(uint64_t address, uint64_t size);
 // Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
 void TextureUnmap(uint64_t address, uint64_t size);
 

@@ -44,6 +44,7 @@ constexpr uint64_t        GuestSize = 64ull << 20u;
 id<MTLBuffer>             g_guest;
 id<MTLCommandBuffer>      g_cb;
 id<MTLBlitCommandEncoder> g_blit;
+id<MTLComputeCommandEncoder> g_compute;
 uint64_t                  g_tick = 1, g_version = 1, g_epoch = 1, g_gpu_write = 0;
 int                       g_ends = 0, g_unsupported = 0, g_resident = 0;
 } // namespace
@@ -53,6 +54,7 @@ void Unsupported(const char* what) {
 	std::fprintf(stderr, "     unsupported: %s\n", what);
 }
 void EndPass(EndReason) { g_ends++; }
+bool SurfaceFillPending(uint64_t) { return false; }
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
 		g_cb = [PsmTest::Queue() commandBuffer];
@@ -61,6 +63,8 @@ id<MTLCommandBuffer> CommandBuffer() {
 	return g_cb;
 }
 id<MTLBlitCommandEncoder> BlitEncoder() {
+	[g_compute endEncoding];
+	g_compute = nil;
 	if (g_blit == nil) {
 		g_blit = [CommandBuffer() blitCommandEncoder];
 	}
@@ -69,7 +73,10 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 id<MTLComputeCommandEncoder> ComputeEncoder() {
 	[g_blit endEncoding];
 	g_blit = nil;
-	return [CommandBuffer() computeCommandEncoder];
+	if (g_compute == nil) {
+		g_compute = [CommandBuffer() computeCommandEncoder];
+	}
+	return g_compute;
 }
 namespace Memory {
 BufferRef Resolve(uint64_t address, uint64_t size, Access) {
@@ -141,6 +148,8 @@ uint8_t* Guest(uint64_t address) {
 // Commits the open command buffer the way psm_device does.
 bool Submit() {
 	(void)CommandBuffer();
+	[g_compute endEncoding];
+	g_compute = nil;
 	[g_blit endEncoding];
 	g_blit = nil;
 	CommitUploads();
@@ -482,6 +491,40 @@ PSM_TEST(transient_memory_in_two_formats) {
 	PSM_CHECK(Submit());
 }
 
+PSM_TEST(memory_clear_over_a_target) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x2c00000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width = d.height = 128; // one 64 KiB block
+	const auto target = AcquireTarget(d);
+	auto*      pass   = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = target;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+	[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
+	MarkTargetWritten(d.address);
+	std::memset(Guest(d.address), 0x40, 0x10000);
+	g_gpu_write = g_tick; // "a dispatch wrote it in this tick"
+	// Part of it, or a whole heap: the target stays.
+	NoteMemoryWritten(d.address, 0x8000);
+	NoteMemoryWritten(GuestBase, GuestSize);
+	const auto uploads = GetTextureStats().uploads;
+	PSM_CHECK(AcquireTarget(d) == target && GetTextureStats().uploads == uploads);
+	NoteMemoryWritten(d.address, 0x10000);
+	bool fresh = true;
+	PSM_CHECK(AcquireTarget(d, &fresh) == target && !fresh);
+	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	const auto texels = ReadTexture(target, 4);
+	g_gpu_write       = 0;
+	PSM_EQ(texels[0], 0x40);
+	PSM_EQ(texels.back(), 0x40);
+}
+
 PSM_TEST(a_smaller_texture_over_a_target_mirrors_it) {
 	if (PsmTest::Device() == nil) {
 		return;
@@ -558,6 +601,43 @@ PSM_TEST(storage_image_mips) {
 	const auto sampled = GetTexture(t.w, Sampled2D);
 	PSM_CHECK(sampled.target && sampled.texture.mipmapLevelCount == 4);
 	PSM_CHECK(Submit());
+}
+
+PSM_TEST(image_atomics) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto library = PsmTest::Library(
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "kernel void k(texture2d<uint, access::read_write> t [[texture(0)]], uint2 p "
+	     "[[thread_position_in_grid]]) { t.atomic_fetch_add(uint2(0), uint4(1u)); }");
+	const auto pipeline =
+	    [PsmTest::Device() newComputePipelineStateWithFunction:[library newFunctionWithName:@"k"] error:nil];
+	PSM_CHECK(pipeline != nil);
+	ViewUse use;
+	use.storage = use.atomic = use.identity = true;
+	use.numeric    = Prospero::TextureNumericClass::Uint;
+	uint64_t base  = GuestBase + 0x3000000;
+	for (const auto format: {BufferFormat::k32UInt, BufferFormat::k32SInt}) {
+		std::memset(Guest(base), 0, 0x10000);
+		g_version++;
+		g_epoch++;
+		const auto ref = GetTexture(Tsharp(base, format, 16, 16, TileMode::kRenderTarget).w, use);
+		PSM_CHECK(!ref.null); // (the device's texture.usage does not report ShaderAtomic)
+		[g_blit endEncoding];
+		g_blit       = nil;
+		const auto e = [CommandBuffer() computeCommandEncoder];
+		[e setComputePipelineState:pipeline];
+		[e setTexture:ref.texture atIndex:0];
+		[e dispatchThreads:MTLSizeMake(10, 10, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[e endEncoding];
+		const auto texels = ReadTexture(ref.base, 4);
+		PSM_EQ(texels[0], uint8_t(100));
+		base += 0x10000;
+	}
+	const Words zero;
+	PSM_CHECK(GetTexture(zero.w, use).texture != nil);
 }
 
 PSM_TEST(unmap_forgets) {

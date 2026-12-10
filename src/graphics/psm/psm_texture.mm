@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -69,6 +70,7 @@ struct Surface {
 
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
+	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
 	uint64_t write_frame  = 0;
 	uint64_t acquired     = 0;    // order of AcquireTarget
@@ -172,6 +174,7 @@ struct State {
 	TextureStats stats;
 	bool         alias_fresh = true;
 	bool         min_lod     = true;
+	bool         memory_over_targets = true;
 	bool         strict      = false;
 	bool         rt_reupload = false;
 	uint64_t     budget      = 0;
@@ -532,6 +535,22 @@ void Rename(Surface& s) {
 
 bool CopyFromMirror(Surface& s);
 
+// NPS5_PSM_TEX_LOG=<lines>: guest bytes uploaded again, from present NPS5_PSM_TEX_LOG_AT (600) on.
+void LogUpload(const Surface& s, const char* why) {
+	static int64_t       left = EnvInt("NPS5_PSM_TEX_LOG", 0);
+	static const int64_t at   = EnvInt("NPS5_PSM_TEX_LOG_AT", 600);
+	if (left <= 0 || static_cast<int64_t>(G().frame) < at) {
+		return;
+	}
+	left--;
+	PSM_LOG("texture upload f%llu: 0x%llx %ux%ux%u l%u fmt %u pf %u tile %u %s%s: %s",
+	        (unsigned long long)G().frame, (unsigned long long)s.address, s.layout.width,
+	        s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers,
+	        s.layout.layout_levels, uint32_t(s.layout.format), s.pixel_format,
+	        uint32_t(s.layout.tile), s.target ? "target" : "read-only",
+	        s.gpu_written ? " (GPU-written)" : "", why);
+}
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
@@ -540,6 +559,17 @@ void EnsureCurrent(Surface& s) {
 	}
 	if (s.mirror_uid != 0 && CopyFromMirror(s)) {
 		return;
+	}
+	if (s.memory_newer) {
+		s.memory_newer = false;
+		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
+			s.version     = Memory::Version(s.address, s.size);
+			s.gpu_written = false;
+			g.stats.memory_uploads++;
+			LogUpload(s, "a buffer write covered it");
+			Upload(s);
+			return;
+		}
 	}
 	if (s.gpu_written && !g.rt_reupload && g.frame - s.write_frame < TargetQuiet) {
 		return;
@@ -570,6 +600,7 @@ void EnsureCurrent(Surface& s) {
 			return;
 		}
 	}
+	LogUpload(s, s.has_content ? "its guest bytes changed" : "new");
 	s.gpu_written = false;
 	Upload(s);
 }
@@ -851,6 +882,10 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 			g.registry_epoch++;
 		}
 		usage |= TargetUsage(s, true);
+		if (use.atomic && (s.pixel_format == MTLPixelFormatR32Uint ||
+		                   s.pixel_format == MTLPixelFormatR32Sint)) {
+			usage |= MTLTextureUsageShaderAtomic;
+		}
 	}
 	const uint32_t view_format = s.is_depth || s.is_stencil ? s.pixel_format
 	                             : use.atomic               ? uint32_t {MTLPixelFormatR32Uint}
@@ -1047,6 +1082,9 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 	if (use.storage) {
 		d.usage |= MTLTextureUsageShaderWrite;
 	}
+	if (use.atomic) {
+		d.usage |= MTLTextureUsageShaderAtomic;
+	}
 	// Uninitialised private texels can hold anything: shared ones are written here.
 	const bool shared = !ms && !use.depth_compare;
 	d.storageMode     = shared ? MTLStorageModeShared : MTLStorageModePrivate;
@@ -1098,6 +1136,7 @@ void NoteWritten(Surface& s) {
 	auto& g        = G();
 	s.has_content  = true;
 	s.gpu_written  = true;
+	s.memory_newer = false;
 	s.write_serial = g.next_write++;
 	const auto tick = Sync::CurrentTick();
 	if (s.write_frame != g.frame || s.version == 0) {
@@ -1172,6 +1211,15 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	}
 	if (entry->surface == nullptr) {
 		g.stats.null_binds++;
+		if (inserted && (words[0] != 0 || (words[1] & 0xffu) != 0)) {
+			static uint32_t logged = 0;
+			if (logged++ < 24) {
+				PSM_LOG("texture bound as null: %08x %08x %08x %08x %08x %08x %08x %08x dim %u%s%s",
+				        words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+				        uint32_t(use.dim), use.storage ? " storage" : "",
+				        use.depth_compare ? " compare" : "");
+			}
+		}
 		return NullRef(use);
 	}
 	auto& s = *entry->surface;
@@ -1248,14 +1296,8 @@ Surface* FindTarget(const SurfaceDesc& d, const PixelFormatInfo& info, const Tex
 
 namespace {
 
-// Another target that covers the surface's whole guest range was written after it (transient heaps):
-// its texels are stale. True: they may be dropped. A reinterpretation of the same image (address,
-// extent, element size) is copied over instead.
-bool ResolveAlias(Surface& s) {
+const std::vector<Surface*>& Targets() {
 	auto& g = G();
-	if (!g.alias_fresh || !s.gpu_written) {
-		return false;
-	}
 	if (g.targets_epoch != g.registry_epoch) {
 		g.targets.clear();
 		for (const auto& [address, list]: g.surfaces) {
@@ -1267,8 +1309,19 @@ bool ResolveAlias(Surface& s) {
 		}
 		g.targets_epoch = g.registry_epoch;
 	}
+	return g.targets;
+}
+
+// Another target that covers the surface's whole guest range was written after it (transient heaps):
+// its texels are stale. True: they may be dropped. A reinterpretation of the same image (address,
+// extent, element size) is copied over instead.
+bool ResolveAlias(Surface& s) {
+	auto& g = G();
+	if (!g.alias_fresh || !s.gpu_written) {
+		return false;
+	}
 	Surface* newest = nullptr;
-	for (auto* t: g.targets) {
+	for (auto* t: Targets()) {
 		if (t != &s && t->gpu_written && t->write_serial > s.write_serial &&
 		    t->address <= s.address && t->address + t->size >= s.address + s.size &&
 		    (newest == nullptr || t->write_serial > newest->write_serial)) {
@@ -1389,6 +1442,20 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 	}
 	s->target   = true;
 	s->acquired = g.next_acquire++;
+}
+
+void NoteMemoryWritten(uint64_t address, uint64_t size) {
+	if (size < 4096 || !G().memory_over_targets) {
+		return;
+	}
+	for (auto* s: Targets()) {
+		// The whole image (its last blocks may be left out as padding), and no more than about it: the
+		// binding of a whole heap says nothing about what the shader wrote.
+		if (s->gpu_written && s->samples == 1 && address <= s->address &&
+		    address + size >= s->address + s->size - s->size / 16u && size <= 2u * s->size + 65536u) {
+			s->memory_newer = true;
+		}
+	}
 }
 
 void MarkTargetWritten(uint64_t address) {
@@ -1560,6 +1627,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
 	g.min_lod     = EnvBool("NPS5_PSM_MIN_LOD", true);
+	g.memory_over_targets = EnvBool("NPS5_PSM_MEMORY_OVER_TARGETS", true);
 	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
 	DetileInit(device);
 }
@@ -1665,7 +1733,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int           n   = std::snprintf(
         out, static_cast<size_t>(size),
         "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
-        "alias fresh %.2f copy %.2f shape misses %.2f target hits %.1f null %.1f views %llu samplers %llu",
+        "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu",
         (unsigned long long)now.textures, double(now.texture_bytes) / 1048576.0,
         double(now.lookups - prev.lookups) / f,
         double((now.lookups - prev.lookups) - (now.hits - prev.hits)) / f,
@@ -1675,6 +1743,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(now.alias_fresh - prev.alias_fresh) / f,
         double(now.alias_copies - prev.alias_copies) / f,
         double(now.shape_misses - prev.shape_misses) / f,
+        double(now.memory_uploads - prev.memory_uploads) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
         (unsigned long long)now.views, (unsigned long long)now.samplers);
 	prev = now;
