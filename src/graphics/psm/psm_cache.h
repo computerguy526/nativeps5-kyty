@@ -45,8 +45,8 @@ struct ShaderRecord {
 };
 
 // The guest identity of a translated program: Kyty's PermutationIdentity (pipelineList.h) of the
-// feedback-free form, so that records agree with Kyty's journals and lists. Same words here, to
-// need no Kyty header.
+// feedback-free form and without the host's SIMD width, so that records agree with Kyty's journals
+// and lists. Same words here, to need no Kyty header.
 [[nodiscard]] uint64_t GuestShader(uint32_t stage, uint64_t hash, uint32_t user_data_count,
                                    uint32_t code_size, uint32_t wave_size, uint32_t user_data_base,
                                    uint32_t push_cursor, std::span<const uint32_t> static_state,

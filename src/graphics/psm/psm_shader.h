@@ -67,7 +67,9 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 
 // Builds the module of a record from the store, on this thread. Null: the store has no text for it
 // from this converter version, or it is denied. The module may still be Pending (a retry).
-ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record);
+// With spirv (and its id): converted from that when the store has no text.
+ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<const uint32_t> spirv = {},
+                                  uint64_t id = 0);
 // The size of a record's stored text (0: none).
 [[nodiscard]] uint64_t StoredTextBytes(const Cache::ShaderRecord& record);
 

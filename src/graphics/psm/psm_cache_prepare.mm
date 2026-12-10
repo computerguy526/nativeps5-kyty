@@ -35,6 +35,8 @@ struct State {
 	std::atomic<bool>          stop {false}, running {false};
 	uint32_t                   active  = 0;
 	KernelBuilder              kernel  = nullptr;
+	Records                    records; // the journal's and the list's; fixed once workers run
+	ListInput                  list;
 	std::chrono::steady_clock::time_point begin;
 };
 
@@ -59,7 +61,14 @@ uint32_t Threads() {
 
 // Built, or null (no result in the store for it, denied, or it failed).
 const ShaderModule* Shader(const ShaderRecord& record) {
-	const auto* module = PrepareShaderModule(record);
+	const ShaderModule* module = PrepareShaderModule(record);
+	if (module == nullptr && S().list.program) {
+		if (const auto program = S().list.program(record); program.has_value()) {
+			auto own  = record;
+			own.guest = program->guest_key;
+			module    = PrepareShaderModule(own, program->spirv, program->id);
+		}
+	}
 	for (int i = 0; module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Pending; i++) {
 		if (i > 300000 || S().stop.load(std::memory_order_relaxed)) { // 30 s
 			return nullptr;
@@ -75,7 +84,7 @@ const ShaderRecord* ShaderOf(const Records& known, uint64_t key) {
 }
 
 bool BuildItem(const Records::Item& item) {
-	const auto& known = Known();
+	const auto& known = S().records;
 	if (!item.pipeline) {
 		const auto& record = known.shaders[item.index];
 		const auto* module = Shader(record);
@@ -98,6 +107,17 @@ bool BuildItem(const Records::Item& item) {
 	const auto* fragment_module = fragment != nullptr ? Shader(*fragment) : nullptr;
 	if (vertex_module == nullptr || (fragment != nullptr && fragment_module == nullptr)) {
 		return false;
+	}
+	if (fragment_module != nullptr && fragment->missing == 0) {
+		// A list does not say which pixel inputs the vertex stage leaves out (as psm_draw asks).
+		if (const auto missing = fragment_module->refl.input_locations & ~vertex_module->refl.output_locations; missing != 0) {
+			auto variant    = *fragment;
+			variant.missing = missing;
+			fragment_module = Shader(variant);
+			if (fragment_module == nullptr) {
+				return false;
+			}
+		}
 	}
 	key.vertex_key   = vertex_module->key;
 	key.fragment_key = fragment_module != nullptr ? fragment_module->key : 0;
@@ -145,33 +165,54 @@ void Worker() {
 
 } // namespace
 
-void StartPrepare(KernelBuilder kernel) {
+namespace {
+void Launch() { // (with the mutex held)
+	auto& s = S();
+	s.items = PrepareOrder(s.records, StoredTextBytes);
+	if (s.items.empty() || s.stop.load()) {
+		s.running = false;
+		s.done_cv.notify_all();
+		return;
+	}
+	NotePrepare(0, s.items.size(), 0, true);
+	s.active = Threads();
+	for (uint32_t i = 0; i < s.active; i++) {
+		s.threads.emplace_back(Worker);
+	}
+}
+} // namespace
+
+void StartPrepare(KernelBuilder kernel, ListLoader list) {
 	auto& s = S();
 	SetDescribe(DescribeState);
 	if (!IsOpen() || Env("NPS5_PSM_PREPARE", 1) == 0) {
 		return;
 	}
-	const auto& known = Known();
 	std::scoped_lock lock(s.mutex);
-	if (s.active != 0) {
+	if (s.active != 0 || s.running.load()) {
 		return;
 	}
-	s.kernel = kernel;
-	s.items  = PrepareOrder(known, StoredTextBytes);
-	if (s.items.empty()) {
-		return;
-	}
+	s.kernel  = kernel;
+	s.records = Known();
 	s.next    = 0;
 	s.done    = 0;
 	s.built   = 0;
 	s.stop    = false;
 	s.running = true;
 	s.begin   = std::chrono::steady_clock::now();
-	NotePrepare(0, s.items.size(), 0, true);
-	s.active = Threads();
-	for (uint32_t i = 0; i < s.active; i++) {
-		s.threads.emplace_back(Worker);
+	if (!list) {
+		Launch();
+		return;
 	}
+	s.threads.emplace_back([load = std::move(list)] {
+		pthread_setname_np("psm-prepare");
+		auto  input = load();
+		auto& state = S();
+		std::scoped_lock own(state.mutex);
+		state.records.Merge(input.records);
+		state.list = std::move(input);
+		Launch();
+	});
 }
 
 bool WaitPrepared(int64_t wait_ms) {
@@ -196,6 +237,16 @@ void StopPrepare() {
 	}
 	for (auto& t: threads) {
 		t.join();
+	}
+	// The thread that read the list may have started the others meanwhile.
+	{
+		std::scoped_lock lock(s.mutex);
+		threads.swap(s.threads);
+	}
+	for (auto& t: threads) {
+		if (t.joinable()) {
+			t.join();
+		}
 	}
 }
 

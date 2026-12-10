@@ -14,6 +14,7 @@
 //   program->spirv     -> psmshader's SPIR-V -> MSL -> MTLFunction, cached in program->host
 //   prep.resources     (V#/T#/S# dwords, flattened SRT, user data of this draw)
 
+#include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -50,6 +51,10 @@ const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& inpu
                           uint32_t& push_cursor);
 const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);
+
+// A program of a pipeline list (pipelineList.h: its stage inputs and code are in `source`),
+// translated ahead of the draw that will ask for it. Any thread. Null: this build cannot use it.
+const Program* PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry);
 
 struct ProgramCounters {
 	uint64_t translated = 0, permutations = 0, refused = 0, materialize_failed = 0, compile_ns = 0;

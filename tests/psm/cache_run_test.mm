@@ -38,6 +38,12 @@ id<MTLDevice>        Device() noexcept {
 	return g_device;
 }
 void Unsupported(const char*) {}
+namespace Guard {
+bool Denied(uint64_t);
+bool Denied(uint64_t) { // the learned deny list (psm_guard)
+	return false;
+}
+} // namespace Guard
 } // namespace Libs::Graphics::Psm
 
 using namespace Libs::Graphics;

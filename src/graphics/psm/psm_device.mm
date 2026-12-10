@@ -502,7 +502,7 @@ void InitDevice() {
 	InitShaders(g.device, cache_dir);
 	if (Cache::IsOpen()) {
 		InitPipelines(cache_dir.c_str());
-		Cache::StartPrepare(Compute::PrepareKernel);
+		Cache::StartPrepare(Compute::PrepareKernel, Cache::PipelineListLoader());
 		Cache::StartCard();
 	}
 	StartWatchdog();

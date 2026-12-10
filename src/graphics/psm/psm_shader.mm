@@ -496,7 +496,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	return module;
 }
 
-ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record) {
+ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<const uint32_t> spirv, uint64_t id) {
 	if (record.guest == 0 || ShaderDenied(record.program)) return nullptr;
 	auto&          s     = S();
 	const uint32_t asked = Cache::FlagsOf(record.variant);
@@ -507,18 +507,20 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record) {
 	}
 	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
 	const auto     stored = Cache::GetStore().Find(record.Key(), TextAbi(flags));
-	if (!stored.has_value() || Cache::GetStore().TextBytes(stored->text) == 0) return nullptr;
+	const bool have   = stored.has_value() && (id == 0 || stored->spirv == id) && Cache::GetStore().TextBytes(stored->text) != 0;
+	if (!have && spirv.empty()) return nullptr;
 	auto module    = std::make_unique<ShaderModule>();
 	module->key    = key;
 	module->stage  = static_cast<ShaderType>(record.stage);
 	module->flags  = flags;
 	module->record = record;
-	module->spirv  = stored->spirv;
-	module->text   = stored->text;
+	module->spirv  = have ? stored->spirv : id;
+	module->text   = have ? stored->text : Cache::TextHash {};
 	module->ahead  = true;
 	auto job       = std::make_shared<Job>();
 	job->module    = module.get();
 	job->missing   = record.missing;
+	job->spirv.assign(spirv.begin(), spirv.end());
 	{
 		std::scoped_lock lock(s.mutex);
 		const auto [it, added] = s.modules.try_emplace(key, std::move(module));

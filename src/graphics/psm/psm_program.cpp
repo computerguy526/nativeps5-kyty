@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_program.h"
 
 #include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_memory.h"
@@ -13,6 +14,7 @@
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
+#include "graphics/shader/shaderVertexAliases.h"
 #include "kernel/memory.h"
 
 #include <chrono>
@@ -401,7 +403,146 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	return bind(*source.programs.back());
 }
 
+// Get() for a list's program: from the stored stage inputs and specialization instead of a draw's
+// registers and memory, the translation outside the lock.
+template <typename InputInfo>
+const Program* GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
+                         const IR::ResourceSpecialization& specialization) {
+	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
+	if (stored.input_info.size() != stored_bytes) {
+		return nullptr;
+	}
+	auto input = std::make_unique<InputInfo>();
+	std::memcpy(static_cast<void*>(input.get()), stored.input_info.data(), stored_bytes);
+	input->stage = {};
+	ShaderSanitizeStoredInputInfo(*input);
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		if (!ShaderRestoreVertexAliases(*input, stored.static_state)) {
+			input->param_alias_mask = 0;
+		}
+		(void)ShaderRestoreFoliageWords(*input, stored.static_state);
+	} else if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		input->host_subgroup_size = 32; // (psm_compute.mm)
+	}
+	ShaderParams params;
+	if (stored.user_data_count > params.user_data.size()) {
+		return nullptr;
+	}
+	params.code            = stored.code;
+	params.back_code       = stored.back_code;
+	params.user_data_count = stored.user_data_count;
+	params.hash            = stored.hash;
+	const auto stage       = StageOf(*input);
+	if (stage != static_cast<ShaderType>(stored.stage) || stage == ShaderType::Mesh) {
+		return nullptr; // (a mesh stage's host words are set per draw, psm_ngg.mm)
+	}
+	Key key;
+	key.stage           = stage;
+	key.hash            = params.hash;
+	key.user_data_count = params.user_data_count;
+	key.code_size       = static_cast<uint32_t>(params.code.size());
+	BuildStageStaticKey(*input, key.static_state);
+	const auto options     = MakeOptions(params, *input, stage);
+	const auto push_cursor = entry.push_data_cursor;
+	auto&      state       = TheState();
+	const auto find        = [&](const Source& source) -> const Program* {
+		for (const auto& program: source.programs) {
+			const auto& layout = program->info.bindings;
+			if (layout.push_data_start_dword == IR::PushData::StartFor(push_cursor, layout.ShaderDataDwords()) &&
+			    program->specialization == specialization) {
+				return program.get();
+			}
+		}
+		return nullptr;
+	};
+	{
+		std::scoped_lock lock(state.mutex);
+		InitDisk(state);
+		if (const auto it = state.sources.find(key); it != state.sources.end()) {
+			if (it->second->skip) {
+				return nullptr;
+			}
+			if (const auto* program = find(*it->second); program != nullptr) {
+				return program;
+			}
+		}
+	}
+	const auto begin      = NowNs();
+	auto       translated = ShaderRecompiler::TranslateProgram(params.code, options);
+	if (translated.skip_dispatch ||
+	    IR::UnsupportedResourceSpecialization(translated.program, specialization) != nullptr) {
+		return nullptr;
+	}
+	auto plan   = IR::ExtractResourcePlan(translated.program);
+	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, push_cursor);
+	auto program            = std::make_unique<Program>();
+	program->stage          = stage;
+	program->specialization = specialization;
+	program->spirv          = result.spirv_plain.empty() ? std::move(result.spirv) : std::move(result.spirv_plain);
+	program->info           = std::move(result.program).TakeCompiledInfo();
+	if (program->spirv.empty()) {
+		return nullptr;
+	}
+	std::vector<uint8_t> specialization_bytes, info, encoded;
+	IR::EncodeSpecialization(specialization, specialization_bytes);
+	IR::EncodeCompiledShaderInfo(program->info, info);
+	program->id        = XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
+	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count, key.code_size,
+	                                        options.wave_size, options.user_data_base, push_cursor, key.static_state,
+	                                        specialization_bytes);
+	std::scoped_lock lock(state.mutex);
+	state.counters.compile_ns += NowNs() - begin;
+	state.counters.translated++;
+	ProgramDiskCache::SourceKey disk_key;
+	if (state.disk != nullptr) {
+		ProgramDiskCache::BuildSourceKey({.stage           = static_cast<uint32_t>(stage),
+		                                  .hash            = key.hash,
+		                                  .user_data_count = key.user_data_count,
+		                                  .code_size       = key.code_size,
+		                                  .static_state    = key.static_state,
+		                                  .wave_size       = options.wave_size,
+		                                  .user_data_base  = options.user_data_base,
+		                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
+		                                  .variant         = 0,
+		                                  .code            = params.code,
+		                                  .back_code       = params.back_code},
+		                                 disk_key);
+	}
+	auto& slot = state.sources[key];
+	if (slot == nullptr) {
+		slot       = std::make_unique<Source>();
+		slot->plan = std::move(plan);
+		if (state.disk != nullptr && IR::EncodeResourcePlan(slot->plan, encoded)) {
+			state.disk->AddSource(disk_key, false, encoded);
+		}
+	}
+	if (const auto* present = find(*slot); present != nullptr) {
+		return present; // a draw was quicker
+	}
+	if (state.disk != nullptr) {
+		state.disk->AddPermutation(disk_key.digest, push_cursor, specialization_bytes, info, program->spirv, {});
+	}
+	state.counters.permutations++;
+	slot->programs.push_back(std::move(program));
+	return slot->programs.back().get();
+}
+
 } // namespace
+
+const Program* PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
+	IR::ResourceSpecialization specialization;
+	if (source.code.empty() || source.code.size() != source.code_size ||
+	    MergedSourceHash(source.code, source.back_code) != source.hash ||
+	    !IR::DecodeSpecializationCompat(entry.specialization, specialization)) {
+		return nullptr;
+	}
+	switch (source.kind) {
+		case ShaderJournal::Kind::Vertex: return GetListed<ShaderVertexInputInfo>(source, entry, specialization);
+		case ShaderJournal::Kind::Pixel: return GetListed<ShaderPixelInputInfo>(source, entry, specialization);
+		case ShaderJournal::Kind::Compute: return GetListed<ShaderComputeInputInfo>(source, entry, specialization);
+	}
+	return nullptr;
+}
 
 const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor) {

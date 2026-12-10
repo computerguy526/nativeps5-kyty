@@ -53,6 +53,9 @@ std::vector<uint8_t> Frame(uint32_t type, const std::vector<uint8_t>& payload) {
 	return out;
 }
 
+// ShaderType::Compute, and BuildStageStaticKey's host_subgroup_size (shaderStaticKey.cpp).
+constexpr uint32_t ComputeStage = 4, ComputeHostWord = 2;
+
 class Reader {
 public:
 	explicit Reader(std::span<const uint8_t> bytes): m_bytes(bytes) {}
@@ -177,6 +180,10 @@ uint64_t GuestShader(uint32_t stage, uint64_t hash, uint32_t user_data_count, ui
 	                             push_cursor,
 	                             static_cast<uint32_t>(static_state.size())};
 	words.insert(words.end(), static_state.begin(), static_state.end());
+	// The one word of a compute shader's state that is the host's (its SIMD group width).
+	if (stage == ComputeStage && static_state.size() > ComputeHostWord) {
+		words[words.size() - static_state.size() + ComputeHostWord] = 0;
+	}
 	return XXH3_64bits_withSeed(specialization.data(), specialization.size(),
 	                            XXH3_64bits(words.data(), words.size() * sizeof(uint32_t)));
 }
