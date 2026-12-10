@@ -455,5 +455,201 @@ PSM_TEST(predication_bool) {
 	EXPECT_RECT(img, 16, 0, 32, 32, {{0, 0, 0, 1}});
 }
 
+// --- metadata (fast clears) -----------------------------------------------------------------------
+
+// The target's DCC memory is filled with a clear code; the next draw blends onto the cleared colour.
+static void DccClear(const char* name, uint32_t word, V4f expected, bool compute, uint32_t clear0 = 0, uint32_t clear1 = 0) {
+	const uint32_t n = 512;
+	Cmd::Target    t;
+	t.w = t.h = n;
+	t.address          = Alloc(uint64_t {n} * n * 4, 65536);
+	const uint64_t dcc = Alloc(4096, 65536);
+	std::memset(Host(dcc), 0xff, 4096); // uncompressed
+	CpuWrote(dcc, 4096);
+	const auto bind = [&](Cmd& c) {
+		c.Color(0, t, (1u << 28u)); // DCC_ENABLE
+		c.Cx(Pm4::CB_COLOR0_DCC_CONTROL, 0x208u);
+		c.Cx(Pm4::CB_COLOR0_DCC_BASE, static_cast<uint32_t>(dcc >> 8u));
+		c.Cx(Pm4::CB_COLOR0_DCC_BASE_EXT, static_cast<uint32_t>(dcc >> 40u));
+		c.Cx(Pm4::CB_COLOR0_CLEAR_WORD0, clear0);
+		c.Cx(Pm4::CB_COLOR0_CLEAR_WORD1, clear1);
+	};
+	Cmd c = Begin(t);
+	bind(c);
+	Fill(c, {{0.6f, 0.6f, 0.6f, 0.6f}});
+	for (int frame = 0; frame < 2; frame++) { // twice: the second frame clears what the first one drew
+		c.Barrier();
+		if (compute) {
+			c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(dcc, 4, 1024, F32_UINT)), {word, word, word, word, 1024u}}), 64, 1, 1, 1);
+			c.Dispatch(16, 1, 1);
+		} else {
+			c.DmaFill(dcc, word, 4096);
+		}
+		c.Barrier();
+		c.Cx(Pm4::CB_BLEND0_CONTROL, 1u | (1u << 8u) | (1u << 30u));
+		c.Scissor(0, 0, n / 2, n);
+		Fill(c, {{0, 0, 0.25f, 0}});
+		c.Scissor(0, 0, n, n);
+	}
+	const auto img = Render(c, t, name);
+	Conf::ExpectRect(name, 1, img, n / 2, 0, n, n, expected, 0.006f);
+	expected.v[2] = std::fmin(1, expected.v[2] + 0.25f);
+	Conf::ExpectRect(name, 2, img, 0, 0, n / 2, n, expected, 0.006f);
+}
+PSM_TEST(meta_dcc_clear) {
+	CONF_START();
+	DccClear("meta_dcc_0000", 0x00000000u, {{0, 0, 0, 0}}, false);
+	DccClear("meta_dcc_0001", 0x40404040u, {{0, 0, 0, 1}}, false);
+	DccClear("meta_dcc_1110", 0x80808080u, {{1, 1, 1, 0}}, false);
+	DccClear("meta_dcc_1111", 0xc0c0c0c0u, {{1, 1, 1, 1}}, false);
+	DccClear("meta_dcc_reg", 0x20202020u, {{0, 1, 0, 1}}, false, 0xff00ff00u);
+}
+PSM_TEST(meta_dcc_clear_compute) {
+	CONF_START();
+	DccClear("meta_dcc_cs_0000", 0x00000000u, {{0, 0, 0, 0}}, true);
+	DccClear("meta_dcc_cs_0001", 0x40404040u, {{0, 0, 0, 1}}, true);
+	DccClear("meta_dcc_cs_reg", 0x20202020u, {{0, 1, 0, 1}}, true, 0xff00ff00u);
+}
+// HTILE filled with a clear word: the depth is DB_DEPTH_CLEAR again.
+static void HtileClear(const char* name, bool compute) {
+	const uint32_t n = 512;
+	const auto     t = NewTarget(n, n);
+	const uint64_t d = Alloc(uint64_t {n} * n * 4, 65536), htile = Alloc(65536, 65536);
+	const auto     depth = [&](Cmd& c, uint32_t func, bool write) {
+        c.Depth(d, n, n, func, write, false, 0.0f);
+        c.Cx(Pm4::DB_Z_INFO, 3u | (0x18u << 4u) | (1u << 29u)); // TILE_SURFACE_ENABLE
+        c.Cx(Pm4::DB_HTILE_DATA_BASE, static_cast<uint32_t>(htile >> 8u));
+        c.Cx(Pm4::DB_HTILE_DATA_BASE_HI, static_cast<uint32_t>(htile >> 40u));
+	};
+	Cmd c = Begin(t);
+	for (int frame = 0; frame < 2; frame++) {
+		c.Barrier();
+		if (compute) {
+			c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(htile, 4, 8192, F32_UINT)), {0xfffffff0u, 0xfffffff0u, 0xfffffff0u, 0xfffffff0u, 8192u}}), 64, 1, 1, 1);
+			c.Dispatch(128, 1, 1);
+		} else {
+			c.DmaFill(htile, 0xfffffff0u, 32768);
+		}
+		c.Barrier();
+		depth(c, 7, false);
+		Fill(c, {{0, 0, 0, 1}});
+		depth(c, 4, true); // greater (reverse Z): everything is in front of the clear
+		c.Scissor(0, 0, n / 2, n);
+		Fill(c, {{1, 0, 0, 1}}, 0.8f);
+		c.Scissor(0, 0, n, n);
+		Fill(c, {{0, 1, 0, 1}}, 0.3f); // behind the red half, in front of the clear
+	}
+	const auto img = Render(c, t, name);
+	Conf::ExpectRect(name, 1, img, 0, 0, n / 2, n, {{1, 0, 0, 1}});
+	Conf::ExpectRect(name, 2, img, n / 2, 0, n, n, {{0, 1, 0, 1}});
+}
+PSM_TEST(meta_htile_clear) {
+	CONF_START();
+	HtileClear("meta_htile_dma", false);
+	HtileClear("meta_htile_cs", true);
+}
+
+// --- rasteriser kinds -----------------------------------------------------------------------------
+
+PSM_TEST(raster_lines_points) {
+	CONF_START();
+	const auto t = NewTarget(64, 64);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	// A horizontal line through the centres of row 16, from x = 8 to 40.
+	const float y = 1 - 2 * 16.5f / 64;
+	c.Uc(Pm4::VGT_PRIMITIVE_TYPE, 2u);
+	c.Cx(Pm4::PA_SU_LINE_CNTL, 8u);
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Vertices({{{2 * 8.0f / 64 - 1, y, 0, 1}, {1, 0, 0, 1}}, {{2 * 40.0f / 64 - 1, y, 0, 1}, {1, 0, 0, 1}}}), 2));
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.DrawAuto(2);
+	const auto img = Render(c, t, "raster_lines_points");
+	EXPECT_RECT(img, 10, 16, 38, 17, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 0, 20, 64, 64, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 44, 0, 64, 64, {{0, 0, 0, 1}});
+}
+
+// Slope-scaled and constant depth bias: the same quad drawn again nearer by the bias.
+PSM_TEST(raster_depth_bias) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536);
+	Cmd            c = Begin(t);
+	c.Depth(d, 64, 64, 7, true, true, 1.0f);
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	c.Depth(d, 64, 64, 7, true);
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Quad(-1, -1, 1, 1, 0.5f), 6));
+	c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
+	c.DrawAuto(6);
+	c.Depth(d, 64, 64, 1, false); // less
+	c.Cx(Pm4::PA_SU_SC_MODE_CNTL, (1u << 11u) | (1u << 12u));
+	c.Cx(Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL, 0u);
+	c.Cx(Pm4::PA_SU_POLY_OFFSET_CLAMP, 0u);
+	const auto bias = [&](float offset) {
+		c.Cx(Pm4::PA_SU_POLY_OFFSET_FRONT_SCALE, 0.0f);
+		c.Cx(Pm4::PA_SU_POLY_OFFSET_BACK_SCALE, 0.0f);
+		c.Cx(Pm4::PA_SU_POLY_OFFSET_FRONT_OFFSET, offset);
+		c.Cx(Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET, offset);
+	};
+	bias(-64.0f);
+	c.Scissor(0, 0, 32, 64);
+	c.Ps(CONF_PS(ps_color), W({0, 1, 0, 1}));
+	c.DrawAuto(6); // nearer: passes
+	bias(64.0f);
+	c.Scissor(32, 0, 32, 64);
+	c.DrawAuto(6); // farther: fails
+	const auto img = Render(c, t, "raster_depth_bias");
+	EXPECT_RECT(img, 0, 0, 32, 64, {{0, 1, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 64, {{1, 0, 0, 1}});
+}
+
+// Vertices outside of 0..w in z are clipped (DX clip space), and kept with the clip disabled.
+PSM_TEST(raster_z_clip) {
+	CONF_START();
+	const auto t = NewTarget(64, 32);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	c.Scissor(0, 0, 32, 32);
+	Fill(c, {{1, 0, 0, 1}}, 1.5f); // behind the far plane
+	c.Scissor(32, 0, 32, 32);
+	c.Cx(Pm4::PA_CL_CLIP_CNTL, (1u << 19u) | (1u << 26u) | (1u << 27u)); // no near/far clip
+	Fill(c, {{0, 1, 0, 1}}, 1.5f);
+	const auto img = Render(c, t, "raster_z_clip");
+	EXPECT_RECT(img, 0, 0, 32, 32, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 32, {{0, 1, 0, 1}});
+}
+
+// Perspective: attributes divided by w.
+PSM_TEST(raster_perspective) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64, Rgba16F);
+	Cmd            c = Begin(t);
+	// The left edge at w = 1, the right one at w = 4.
+	const uint64_t v = Vertices({{{-1, 1, 0, 1}, {0, 0, 0, 1}}, {{4, 4, 0, 4}, {1, 0, 0, 1}}, {{-1, -1, 0, 1}, {0, 1, 0, 1}},
+	                             {{-1, -1, 0, 1}, {0, 1, 0, 1}}, {{4, 4, 0, 4}, {1, 0, 0, 1}}, {{4, -4, 0, 4}, {1, 1, 0, 1}}});
+	c.Vs(CONF_VS(vs_pull), VertexSharp(v, 6));
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.DrawAuto(6);
+	const auto img = Render(c, t, "raster_perspective");
+	for (const uint32_t x : {4u, 20u, 32u, 50u, 60u}) {
+		const float s = (x + 0.5f) / 64, u = s / 4 / ((1 - s) + s / 4);
+		const float* p = img.At(x, 40);
+		PSM_NEAR(p[0], u, 0.01);
+	}
+}
+
+// SPI_PS_INPUT_CNTL.FLAT_SHADE: the provoking (first) vertex's value over the whole triangle.
+PSM_TEST(raster_flat_shade) {
+	CONF_START();
+	const auto t = NewTarget(64, 64, Rgba16F);
+	Cmd        c = Begin(t);
+	const uint64_t v = Vertices({{{-1, 1, 0, 1}, {1, 0, 0, 1}}, {{3, 1, 0, 1}, {0, 1, 0, 1}}, {{-1, -3, 0, 1}, {0, 0, 1, 1}}});
+	c.Cx(Pm4::SPI_PS_INPUT_CNTL_0, 1u << 10u);
+	c.Vs(CONF_VS(vs_pull), VertexSharp(v, 3));
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.DrawAuto(3);
+	(void)Render(c, t, "raster_flat_shade"); // compared with the reference only
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

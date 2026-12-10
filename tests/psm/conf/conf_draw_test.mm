@@ -550,6 +550,107 @@ PSM_TEST(indirect_draw_gpu_args) {
 	EXPECT_ALL(Render(c, t, "indirect_draw_gpu_args"), {{0, 1, 1, 1}});
 }
 
+// --- NGG (mesh) ----------------------------------------------------------------------------------
+
+// 20 quads in columns through a native NGG program with culling: the ones left of x = -0.5 are exported as null primitives.
+static void Ngg(const char* name, int kind) {
+	const auto          t = NewTarget(160, 32);
+	Cmd                 c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	std::vector<Vertex> v;
+	std::vector<uint16_t> idx;
+	for (uint32_t q = 0; q < 20; q++) {
+		const float x0 = -1 + q * 0.1f, x1 = x0 + 0.1f, r = q / 19.0f;
+		const std::pair<float, float> list[] = {{x0, 1}, {x1, 1}, {x0, -1}, {x0, -1}, {x1, 1}, {x1, -1}};
+		const std::pair<float, float> corners[] = {{x0, 1}, {x1, 1}, {x0, -1}, {x1, -1}};
+		if (kind == 1) {
+			const auto base = static_cast<uint16_t>(v.size());
+			for (const auto& [x, y] : corners) v.push_back({{x, y, 0, 1}, {r, 1 - r, 0.5f, 1}});
+			for (const int i : {0, 1, 2, 2, 1, 3}) idx.push_back(static_cast<uint16_t>(base + i));
+		} else {
+			for (const auto& [x, y] : list) v.push_back({{x, y, 0, 1}, {r, 1 - r, 0.5f, 1}});
+		}
+	}
+	const auto user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), static_cast<uint32_t>(v.size()), 0.0f);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_attr), {0u});
+	if (kind == 1) c.DrawIndexed(Upload(idx.data(), idx.size() * 2), static_cast<uint32_t>(idx.size()), 0);
+	else c.DrawAuto(static_cast<uint32_t>(v.size()));
+	const auto img = Render(c, t, name);
+	for (uint32_t q = 0; q < 20; q++) {
+		const float r = q / 19.0f;
+		const bool  culled = -1 + q * 0.1f < -0.5001f;
+		EXPECT_RECT(img, q * 8 + 1, 0, q * 8 + 7, 32, {{culled ? 0 : r, culled ? 0 : 1 - r, culled ? 0 : 0.5f, 1}});
+		if (PsmTest::Failures() > 4) break;
+	}
+}
+PSM_TEST(ngg_draw_auto) {
+	CONF_START();
+	Ngg("ngg_draw_auto", 0);
+}
+PSM_TEST(ngg_draw_indexed) {
+	CONF_START();
+	Ngg("ngg_draw_indexed", 1);
+}
+PSM_TEST(ngg_instanced) {
+	CONF_START();
+	const auto t = NewTarget(64, 32);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	const auto user = VertexSharp(Quad(-0.4f, -1, -0.2f, 1), 6, 0.5f);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
+	c.Instances(2);
+	c.DrawAuto(6);
+	c.Instances(1);
+	const auto img = Render(c, t, "ngg_instanced");
+	EXPECT_RECT(img, 20, 0, 25, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 36, 0, 41, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 27, 0, 35, 32, {{0, 0, 0, 1}});
+}
+
+// DRAW_INDIRECT_MULTI with a count in memory below the maximum: the records past it draw nothing.
+static void Multi(const char* name, bool gpu_count) {
+	const auto t = NewTarget(64, 32);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	std::vector<Vertex> v;
+	for (uint32_t k = 0; k < 4; k++) {
+		const float x0 = -1 + k * 0.5f, x1 = x0 + 0.5f;
+		const std::pair<float, float> q[] = {{x0, 1}, {x1, 1}, {x0, -1}, {x0, -1}, {x1, 1}, {x1, -1}};
+		for (const auto& [x, y] : q) v.push_back({{x, y, 0, 1}, {1, k / 4.0f, 0, 1}});
+	}
+	uint32_t args[4][4];
+	for (uint32_t k = 0; k < 4; k++) args[k][0] = 6, args[k][1] = 1, args[k][2] = k * 6, args[k][3] = 0;
+	uint64_t count = 0;
+	const uint32_t three[] = {3, 0, 0, 0};
+	if (gpu_count) {
+		count = Alloc(64, 256);
+		c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(Upload(three, 16), 4, 4, F32_UINT)), W(BufferSharp(count, 4, 4, F32_UINT)), {0u}}), 64, 1, 1, 1);
+		c.Dispatch(1, 1, 1);
+		c.Barrier();
+	} else {
+		count = Upload(three, 16);
+	}
+	c.Vs(CONF_VS(vs_pull), VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 24));
+	c.Ps(CONF_PS(ps_attr), {0u});
+	const uint64_t a = Upload(args, sizeof args, 256);
+	c.Packet(Pm4::IT_SET_BASE, {1u, static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u)});
+	c.Packet(Pm4::IT_DRAW_INDIRECT_MULTI, {0u, Pm4::SH_NOP, Pm4::SH_NOP, Pm4::SH_NOP | (1u << 30u), 4u, static_cast<uint32_t>(count), static_cast<uint32_t>(count >> 32u), 16u, 2u});
+	const auto img = Render(c, t, name);
+	for (uint32_t k = 0; k < 4; k++) EXPECT_RECT(img, k * 16, 0, k * 16 + 16, 32, {{k < 3 ? 1.0f : 0.0f, k < 3 ? k / 4.0f : 0.0f, 0, 1}});
+}
+PSM_TEST(indirect_multi_count) {
+	CONF_START();
+	Multi("indirect_multi_count", false);
+}
+PSM_TEST(indirect_multi_gpu_count) {
+	CONF_START();
+	Multi("indirect_multi_gpu_count", true);
+}
+
 // --- whole frames ---------------------------------------------------------------------------------
 
 // The same frame three times gives the same bytes; the state of one frame does not leak into the next.

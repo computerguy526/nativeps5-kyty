@@ -175,6 +175,13 @@ struct Cmd {
 		Sh(Pm4::SPI_SHADER_PGM_RSRC2_GS, static_cast<uint32_t>(user.size()) << 1u);
 		UserData(Pm4::SPI_SHADER_USER_DATA_GS_0, user);
 	}
+	// The last vertex shader as a native NGG program: lds dwords (multiple of 128), a subgroup's primitives and vertices.
+	void Ngg(uint32_t user_count, uint32_t lds_dwords, uint32_t primitives, uint32_t vertices) {
+		Sh(Pm4::SPI_SHADER_PGM_RSRC2_GS, (user_count << 1u) | ((lds_dwords / 128u) << 19u));
+		Cx(Pm4::GE_MAX_OUTPUT_PER_SUBGROUP, vertices);
+		Cx(Pm4::VGT_GS_MAX_VERT_OUT, 3u);
+		Uc(Pm4::GE_CNTL, primitives | (vertices << 9u));
+	}
 	void Ps(uint64_t code, const std::vector<uint32_t>& user) {
 		Sh(Pm4::SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(code >> 8u));
 		Sh(Pm4::SPI_SHADER_PGM_HI_PS, static_cast<uint32_t>((code >> 40u) & 0xffu));

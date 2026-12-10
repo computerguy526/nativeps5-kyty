@@ -577,3 +577,51 @@
 	v_cndmask_b32_e32 v3, v3, v5, vcc
 	buffer_store_dword v3, v1, s[0:3], 0 idxen
 	s_endpgm
+
+//@ vs_ngg   native NGG with culling: s[8:11] V# stride 32, s12 x step per instance. Vertices through LDS; a primitive whose first vertex has x < -0.5 is exported as null
+	s_and_b32 s20, s3, 0xff
+	s_bfe_u32 s21, s3, 0x80008
+	s_bfe_u32 s22, s2, 0x9000c
+	s_bfe_u32 s23, s2, 0x90016
+	s_lshl_b32 s23, s23, 12
+	s_or_b32 m0, s23, s22
+	s_sendmsg 9
+	v_mbcnt_lo_u32_b32 v20, -1, 0
+	v_mbcnt_hi_u32_b32 v20, -1, v20
+	v_mov_b32_e32 v31, v0
+	v_mov_b32_e32 v32, v1
+	v_cmp_gt_u32_e32 vcc, s20, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	buffer_load_format_xyzw v[10:13], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[14:17], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_u32_e32 v9, v8
+	v_mul_f32_e32 v9, s12, v9
+	v_add_f32_e32 v10, v10, v9
+	v_lshlrev_b32_e32 v21, 4, v20
+	ds_write_b64 v21, v[10:11]
+	ds_write_b64 v21, v[12:13] offset:8
+	s_mov_b64 exec, s[26:27]
+	s_barrier
+	v_cmp_gt_u32_e32 vcc, s21, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	v_bfe_u32 v22, v31, 2, 14
+	v_lshrrev_b32_e32 v23, 18, v31
+	v_bfe_u32 v24, v32, 2, 14
+	v_lshlrev_b32_e32 v25, 4, v22
+	ds_read_b32 v26, v25
+	v_mov_b32_e32 v27, 0
+	v_mov_b32_e32 v28, 0x80000000
+	v_cmp_gt_f32_e32 vcc, -0.5, v26
+	v_cndmask_b32_e32 v27, v27, v28, vcc
+	v_lshlrev_b32_e32 v23, 10, v23
+	v_lshlrev_b32_e32 v24, 20, v24
+	v_or_b32_e32 v22, v22, v23
+	v_or_b32_e32 v22, v22, v24
+	v_or_b32_e32 v22, v22, v27
+	exp prim v22, off, off, off done
+	s_mov_b64 exec, s[26:27]
+	v_cmp_gt_u32_e32 vcc, s20, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	exp pos0 v10, v11, v12, v13 done
+	exp param0 v14, v15, v16, v17
+	s_endpgm
