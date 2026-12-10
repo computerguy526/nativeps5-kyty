@@ -1948,6 +1948,24 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	const auto          cls =
 	    ReadDecision(CpDecide::SiteWait, reinterpret_cast<uint64_t>(addr), sizeof(T), &value);
 	bool        passed = TestWaitRegMemValue(value, ref, mask, func);
+#if defined(KYTY_PSM)
+	// psm (direct Metal, zero-copy guest memory), split labels: a pending label value is newer
+	// than guest memory. A reset that is still on the GPU timeline leaves the old "done" value of
+	// the frame before in memory; the wait must be tested against the pending value, or it passes
+	// before the other queue's work is recorded. The Vulkan build writes resets at record time.
+	if (passed && g_gpu_state != nullptr && LabelSplitMode()) {
+		T pending = value;
+		if (g_gpu_state->CpVisibleLabelValue(reinterpret_cast<uint64_t>(addr), sizeof(T),
+		                                     &pending)) {
+			passed = TestWaitRegMemValue(pending, ref, mask, func);
+			if (passed) {
+				g_gpu_state->NoteCpVisibleLabelsWaited(reinterpret_cast<uint64_t>(addr),
+				                                       sizeof(T));
+			}
+			value = pending;
+		}
+	}
+#endif
 	// KYTY_LABEL_MODE=split: the guest sees end-of-pipe labels at completion, the command
 	// processor's own waits at record time, as in record mode (Kyty orders the GPU work itself).
 	if (!passed && g_gpu_state != nullptr &&
