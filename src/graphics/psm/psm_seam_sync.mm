@@ -33,6 +33,7 @@
 
 #define private public
 #define protected public
+#include "common/guestAddress.h"
 #include "common/liveSwitch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
