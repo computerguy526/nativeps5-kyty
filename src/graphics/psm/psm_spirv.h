@@ -129,7 +129,7 @@ struct ArgWriter {
 };
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
-inline constexpr uint32_t SpirvConverterVersion = 7;
+inline constexpr uint32_t SpirvConverterVersion = 8;
 
 struct MslResult {
 	bool             ok = false;

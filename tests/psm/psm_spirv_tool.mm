@@ -79,10 +79,23 @@ int main(int argc, char** argv) {
 	std::ranges::sort(files);
 	if (!out.empty()) fs::create_directories(out);
 	id<MTLDevice>      device = compile ? MTLCreateSystemDefaultDevice() : nil; // (--no-compile: no Metal at all)
-	NSMutableString* text = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct O { float4 p [[position]];\n"];
-	for (int i = 0; i < 31; i++) [text appendFormat:@"float4 a%d [[user(locn%d)]];\n", i, i];
-	[text appendString:@"};\nvertex O vs() { return {}; }\n"];
-	id<MTLFunction> pass_vertex = [[device newLibraryWithSource:text options:nil error:nil] newFunctionWithName:@"vs"];
+	// A vertex function that writes the locations a pixel shader reads.
+	std::mutex                          pass_mutex;
+	std::map<uint32_t, id<MTLFunction>> pass_functions;
+	const auto pass_vertex_for = [&](uint32_t locations) {
+		std::scoped_lock lock(pass_mutex);
+		id<MTLFunction>  function = pass_functions[locations];
+		if (function == nil) {
+			NSMutableString* text = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct O { float4 p [[position]];\n"];
+			for (int k = 0; k < 32; k++) {
+				if ((locations >> k & 1u) != 0) [text appendFormat:@"float4 a%d [[user(locn%d)]];\n", k, k];
+			}
+			[text appendString:@"};\nvertex O vs() { return {}; }\n"];
+			function = [[device newLibraryWithSource:text options:nil error:nil] newFunctionWithName:@"vs"];
+			pass_functions[locations] = function;
+		}
+		return function;
+	};
 	std::atomic<size_t> next {0}, passed {0}, skipped {0};
 	std::atomic<uint64_t> convert_ns {0}, compile_ns {0};
 	std::mutex         mutex;
@@ -177,7 +190,7 @@ int main(int argc, char** argv) {
 						d.vertexFunction       = function;
 						d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
 					} else {
-						d.vertexFunction   = pass_vertex;
+						d.vertexFunction   = pass_vertex_for(r.refl.input_locations);
 						d.fragmentFunction = function;
 						for (uint32_t c = 0; c < 8; c++) {
 							const auto t = r.refl.color_type[c];

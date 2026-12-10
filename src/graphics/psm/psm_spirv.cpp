@@ -8,6 +8,7 @@
 #include <map>
 #include <spirv_cross/spirv_msl.hpp>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::Psm {
 
@@ -42,6 +43,7 @@ struct ModuleScan {
 	bool                  swaps = false;  // compare-and-swaps: SPIRV-Cross writes a retry loop
 	uint32_t              budget_var = 0; // Private uint: the invocation's loop budget (loops != 0)
 	bool                  array_values = false; // whole arrays are copied: no native C arrays
+	std::vector<uint32_t> atomics64;      // results of 64-bit read-modify-writes
 	std::string           error;
 };
 
@@ -78,7 +80,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	std::vector<uint32_t>                  lengths;   // OpArrayLength results
 	uint32_t float_type = 0, vec2_type = 0, glsl = 0, true_id = 0, bool_type = 0;
 	std::vector<uint32_t>                  bary;        // BaryCoord input variables
-	std::vector<uint32_t>                  array_types;
+	std::vector<uint32_t>                  array_types, long_types;
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
 	uint32_t                               bound     = in[3];
 	uint32_t                               big_id    = 0;
@@ -289,6 +291,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				break;
 			case spv::OpTypeInt:
 				if (w[2] == 32 && w[3] == 0) uint_type = w[1];
+				if (w[2] == 64) long_types.push_back(w[1]);
 				break;
 			case spv::OpTypePointer:
 				ptr_class[w[1]] = w[2];
@@ -407,6 +410,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			case spv::OpAtomicOr:
 			case spv::OpAtomicXor:
 				note(s.written_vars, is_bda(w[3]) ? BdaVar : root(w[3]));
+				if (std::ranges::find(long_types, w[1]) != long_types.end()) s.atomics64.push_back(w[2]);
 				break;
 			case spv::OpKill:
 			case spv::OpTerminateInvocation:
@@ -512,6 +516,158 @@ std::string CapLoops(const std::string& in, uint32_t& found, uint32_t& capped) {
 	return out;
 }
 
+// Whether a result of `ids` is read by anything but a phi nobody reads.
+bool AnyRead(std::span<const uint32_t> words, const std::vector<uint32_t>& ids) {
+	std::unordered_set<uint32_t>                            watched(ids.begin(), ids.end());
+	std::vector<std::pair<uint32_t, std::vector<uint32_t>>> phis; // result, operands
+	std::unordered_set<uint32_t>                            read;
+	for (size_t i = 5; i < words.size() && (words[i] >> 16u) != 0; i += words[i] >> 16u) {
+		const uint32_t count = words[i] >> 16u;
+		if (i + count > words.size()) break;
+		const auto op = static_cast<spv::Op>(words[i] & 0xffffu);
+		if (op == spv::OpPhi) {
+			auto& phi = phis.emplace_back(words[i + 2], std::vector<uint32_t> {});
+			for (uint32_t k = 3; k + 1 < count; k += 2) phi.second.push_back(words[i + k]);
+			continue;
+		}
+		bool has_result = false, has_type = false;
+		spv::HasResultAndType(op, &has_result, &has_type);
+		switch (op) { // no operands that are values
+			case spv::OpName:
+			case spv::OpMemberName:
+			case spv::OpString:
+			case spv::OpLine:
+			case spv::OpSource:
+			case spv::OpExtension:
+			case spv::OpExtInstImport:
+			case spv::OpCapability:
+			case spv::OpConstant:
+			case spv::OpDecorate:
+			case spv::OpMemberDecorate:
+			case spv::OpExecutionMode:
+			case spv::OpEntryPoint: continue;
+			default: break;
+		}
+		for (uint32_t k = 1 + (has_result ? 1u : 0u) + (has_type ? 1u : 0u); k < count; k++) {
+			read.insert(words[i + k]);
+		}
+	}
+	for (bool more = true; more;) { // a phi that is read reads its operands
+		more = false;
+		for (auto& [result, operands]: phis) {
+			if (operands.empty() || !read.contains(result)) continue;
+			read.insert(operands.begin(), operands.end());
+			operands.clear();
+			more = true;
+		}
+	}
+	return std::ranges::any_of(watched, [&](uint32_t id) { return read.contains(id); });
+}
+
+// SPIRV-Cross's MSL plus the 64-bit atomics, which it refuses and Metal has in one form (Apple9):
+// an unsigned minimum or maximum that returns nothing, on a buffer or on a texture2d<ulong> (an
+// RG32Uint texture with MTLTextureUsageShaderAtomic). A constant or/xor/and that leaves one half of
+// the value alone is exact as one 32-bit atomic. Any other form is refused (SpirvToMsl has already
+// refused the modules that read a result).
+class MslCompiler final : public spirv_cross::CompilerMSL {
+public:
+	explicit MslCompiler(std::vector<uint32_t> words): CompilerMSL(std::move(words)) {}
+
+	std::string refused;
+
+protected:
+	void emit_instruction(const spirv_cross::Instruction& instruction) override {
+		const auto* ops  = stream(instruction);
+		const auto  op   = static_cast<spv::Op>(instruction.op);
+		const char* name = nullptr;
+		switch (op) {
+			case spv::OpAtomicUMax: name = "atomic_max"; break;
+			case spv::OpAtomicUMin: name = "atomic_min"; break;
+			case spv::OpAtomicOr: name = "atomic_fetch_or"; break;
+			case spv::OpAtomicXor: name = "atomic_fetch_xor"; break;
+			case spv::OpAtomicAnd: name = "atomic_fetch_and"; break;
+			case spv::OpAtomicExchange:
+			case spv::OpAtomicCompareExchange:
+			case spv::OpAtomicIIncrement:
+			case spv::OpAtomicIDecrement:
+			case spv::OpAtomicIAdd:
+			case spv::OpAtomicISub:
+			case spv::OpAtomicSMin:
+			case spv::OpAtomicSMax: name = ""; break;
+			case spv::OpUConvert:
+				if (expression_type(ops[2]).width == 32) m_widened[ops[1]] = ops[2];
+				break;
+			default: break;
+		}
+		if (name == nullptr || get<spirv_cross::SPIRType>(ops[0]).width != 64) {
+			CompilerMSL::emit_instruction(instruction);
+			return;
+		}
+		Atomic64(op, name, ops);
+	}
+
+private:
+	void Atomic64(spv::Op op, const char* name, const uint32_t* ops) {
+		const uint32_t type = ops[0], result = ops[1], pointer = ops[2];
+		const auto     refuse = [&](const char* what) {
+			refused = std::string("64-bit atomic ") + what + " (op " +
+			          std::to_string(static_cast<uint32_t>(op)) + ")";
+			emit_op(type, result, "0ul", true);
+		};
+		const bool min_max = op == spv::OpAtomicUMax || op == spv::OpAtomicUMin;
+		const auto& space  = expression_type(pointer);
+		if (*name == '\0') return refuse("Metal has not");
+		if (space.storage == spv::StorageClassWorkgroup) return refuse("on threadgroup memory");
+		flush_all_atomic_capable_variables();
+		if (space.storage == spv::StorageClassImage) {
+			if (!min_max) return refuse("on an image");
+			check_atomic_image(pointer); // (the image is read and written)
+			// SPIRV-Cross's pointer to a texel: "image@coordinates".
+			const auto text = to_expression(pointer);
+			const auto at   = text.find('@');
+			const auto* var = maybe_get_backing_variable(pointer);
+			if (is_forcing_recompilation()) { // (a pass whose text is thrown away: no expressions)
+				emit_op(type, result, "0ul", true);
+				return;
+			}
+			if (at == std::string::npos || var == nullptr) return refuse("on an unknown image");
+			const auto& image = get<spirv_cross::SPIRType>(var->basetype).image;
+			auto        coord = text.substr(at + 1);
+			if (image.dim != spv::Dim2D) return refuse("on an image that is not 2D");
+			if (image.arrayed) coord = "(" + coord + ").xy, (" + coord + ").z";
+			statement(text.substr(0, at), ".", name, "(", coord, ", ulong4(", to_expression(ops[5]),
+			          "));");
+		} else if (min_max) {
+			statement(name, "_explicit((device atomic_ulong*)", to_enclosed_pointer_expression(pointer),
+			          ", ", to_expression(ops[5]), ", memory_order_relaxed);");
+		} else {
+			const auto  widened  = m_widened.find(ops[5]);
+			const auto* constant = maybe_get<spirv_cross::SPIRConstant>(ops[5]);
+			if (widened != m_widened.end() && op != spv::OpAtomicAnd) { // the upper half is 0
+				statement(name, "_explicit((device atomic_uint*)", to_enclosed_pointer_expression(pointer),
+				          ", uint(", to_expression(widened->second), "), memory_order_relaxed);");
+				emit_op(type, result, "0ul", true);
+				register_write(pointer);
+				return;
+			}
+			if (constant == nullptr) return refuse("bitwise, of a variable");
+			const uint64_t value   = constant->scalar_u64();
+			const auto     low     = static_cast<uint32_t>(value);
+			const auto     high    = static_cast<uint32_t>(value >> 32u);
+			const uint32_t neutral = op == spv::OpAtomicAnd ? 0xffffffffu : 0u;
+			if (low != neutral && high != neutral) return refuse("bitwise, of both halves");
+			const bool upper = low == neutral;
+			statement(name, "_explicit((device atomic_uint*)", to_enclosed_pointer_expression(pointer),
+			          upper ? " + 1, " : ", ", std::to_string(upper ? high : low),
+			          "u, memory_order_relaxed);");
+		}
+		emit_op(type, result, "0ul", true);
+		register_write(pointer);
+	}
+
+	std::unordered_map<uint32_t, uint32_t> m_widened; // 64-bit value -> the 32-bit one it extends
+};
+
 bool WordChar(char c) {
 	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
 }
@@ -570,8 +726,12 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		result.error = scan.error;
 		return result;
 	}
+	if (!scan.atomics64.empty() && AnyRead(spirv, scan.atomics64)) {
+		result.error = "64-bit atomic whose result is read";
+		return result;
+	}
 	try {
-		spirv_cross::CompilerMSL compiler(std::move(scan.words));
+		MslCompiler compiler(std::move(scan.words));
 
 		auto common                   = compiler.get_common_options();
 		common.vertex.fixup_clipspace = (flags & ShaderFlagFixupClipSpace) != 0;
@@ -743,6 +903,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		if (scan.budget_var != 0) compiler.set_name(scan.budget_var, LoopBudgetName);
 		uint32_t    found = 0, capped = 0;
 		std::string msl = CapLoops(compiler.compile(), found, capped);
+		if (!compiler.refused.empty()) {
+			result.error = compiler.refused;
+			return result;
+		}
 		if (found != capped || found < scan.loops || (found != 0 && scan.budget_var == 0)) {
 			// Never run a loop the budget does not reach.
 			result.error = "loop budget: " + std::to_string(capped) + " of " + std::to_string(found) +

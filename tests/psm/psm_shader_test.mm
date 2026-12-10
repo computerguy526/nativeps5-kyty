@@ -2,7 +2,10 @@
 // table, push constants), loop budgets, the unchecked variant, missing pixel inputs, rect lists.
 // psm-src: src/graphics/psm/psm_spirv.cpp
 // psm-src: src/graphics/psm/psm_shader.mm
-// psm-flags: -I/opt/homebrew/opt/spirv-cross/include
+// psm-src: src/graphics/psm/psm_cache.cpp
+// psm-src: src/graphics/psm/psm_cache_run.cpp
+// psm-flags: -DXXH_INLINE_ALL
+// psm-flags: -I/opt/homebrew/opt/spirv-cross/include -DXXH_INLINE_ALL
 // psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
 #include "graphics/psm/psm_shader.h"
 
@@ -359,6 +362,67 @@ static void TextTest() {
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
+// 64-bit atomics: result-less minimum and maximum on buffers and RG32Uint textures (Apple9), bitwise
+// ones that touch one half; a module that reads a result is refused.
+static void LongTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	CHECK(SpirvToMsl(LongReadComp, ShaderType::Compute, 0).error == "64-bit atomic whose result is read");
+	const auto text = SpirvToMsl(LongComp, ShaderType::Compute, 0);
+	CHECK(text.ok && text.refl.writes_memory);
+	CHECK(text.msl.find("texture2d<ulong, access::read_write>") != std::string::npos);
+	CHECK(text.msl.find("].atomic_max(uint2(") != std::string::npos);
+	if (![device supportsFamily:MTLGPUFamilyApple9]) {
+		std::printf("no 64-bit atomics on this GPU: not run\n");
+		return;
+	}
+	auto* m = GetShaderModule(LongComp, ShaderType::Compute, 50, 0, true);
+	CHECK(m->state == ShaderState::Ready);
+	if (m->state != ShaderState::Ready) return;
+	const auto& r       = m->refl;
+	const auto* buffers = r.Find(Kind::Buffers);
+	const auto* image   = r.Find(static_cast<Kind>(46));
+	CHECK(buffers && image);
+	if (!buffers || !image) return;
+	NSError*                    error = nil;
+	id<MTLComputePipelineState> pso   = [device newComputePipelineStateWithFunction:m->function error:&error];
+	CHECK(pso != nil);
+	if (pso == nil) return;
+	id<MTLBuffer> data = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> args = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	auto*         w    = static_cast<uint64_t*>(data.contents);
+	w[1]               = ~0ull;
+	w[4]               = 0x1122334455667788ull;
+	MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Uint
+	                                                                              width:2 height:1 mipmapped:NO];
+	td.usage         = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic;
+	td.storageMode   = MTLStorageModeShared;
+	id<MTLTexture> t = [device newTextureWithDescriptor:td];
+	const uint32_t zero[4] = {};
+	[t replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:zero bytesPerRow:16];
+	ArgWriter writer(r, args.contents, args.gpuAddress);
+	writer.Buffer(buffers->slot, data.gpuAddress, 64);
+	writer.Resource(image->slot, t.gpuResourceID);
+	id<MTLCommandBuffer>         cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+	[e setComputePipelineState:pso];
+	[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+	[e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	CHECK(cb.error == nil);
+	// Eight threads: (i + 1) in the upper half, 100 - i in the lower.
+	CHECK(w[0] == (8ull << 32u | 93u));
+	CHECK(w[1] == (1ull << 32u | 100u));
+	CHECK(w[2] == 1ull << 40u);
+	CHECK(w[3] == 0xffu);
+	CHECK(w[4] == 0x1122334400000000ull);
+	uint32_t px[4] = {};
+	[t getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+	CHECK(px[0] == 0 && px[1] == 0 && px[2] == 93u && px[3] == 8u);
+}
+
 int main() {
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -375,6 +439,7 @@ int main() {
 		LoopTest(device, queue);
 		RetryTest();
 		TextTest();
+		LongTest(device, queue);
 		ShutdownShaders();
 	}
 	std::printf(g_failures == 0 ? "psm_shader_test: ok\n" : "psm_shader_test: %d failures\n", g_failures);
