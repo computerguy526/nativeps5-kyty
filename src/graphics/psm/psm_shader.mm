@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -29,7 +30,13 @@ struct Job {
 	ShaderModule*         module = nullptr;
 	std::vector<uint32_t> spirv;
 	uint32_t              missing = 0;
+	uint32_t              attempt = 0; // failed builds so far
+	std::chrono::steady_clock::time_point due {}; // of the next attempt
 };
+
+// A build that fails although the MSL itself is fine (the connection to Metal's compiler service
+// dropped) is tried again: this often, this far apart (about 60 frames).
+constexpr uint32_t MaxRetries = 3;
 
 struct State {
 	id<MTLDevice>            device = nil;
@@ -42,6 +49,9 @@ struct State {
 	std::condition_variable  work, done;
 	std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules;
 	std::deque<std::shared_ptr<Job>>                            queue;
+	std::vector<std::shared_ptr<Job>>                           delayed; // retries, by Job::due
+	std::chrono::milliseconds                                   retry_delay {1000};
+	std::atomic<uint32_t>                                       faults {0}; // tests: builds to fail
 	std::vector<std::thread> threads;
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
@@ -133,12 +143,16 @@ void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflect
 	WriteFile(S().cache / (KeyName(m) + ".msl"), bytes.data(), bytes.size());
 }
 
-void Build(Job& job) {
-	auto&      s = S();
-	auto&      m = *job.module;
+// True: the module is Ready or Failed. False: it stays Pending, and job is queued again.
+bool Build(const std::shared_ptr<Job>& queued) {
+	auto& s     = S();
+	auto& job   = *queued;
+	auto& m     = *job.module;
+	bool  final = true;
 	@autoreleasepool {
 		std::string msl, error;
-		const auto  t0 = NowNs();
+		bool        transient = false; // an error that says nothing about the MSL
+		const auto  t0        = NowNs();
 		if (LoadText(m, msl, m.refl)) {
 			s.disk_hits++;
 		} else {
@@ -166,27 +180,50 @@ void Build(Job& job) {
 			NSString*      source      = [[NSString alloc] initWithBytes:msl.data()
 			                                            length:msl.size()
 			                                          encoding:NSUTF8StringEncoding];
-			library = [s.device newLibraryWithSource:source options:options error:&ns_error];
+			bool fault = false; // (tests)
+			for (uint32_t n = s.faults.load(); n != 0 && !fault;) fault = s.faults.compare_exchange_weak(n, n - 1);
+			if (!fault) library = [s.device newLibraryWithSource:source options:options error:&ns_error];
 			if (library == nil) {
 				error = std::string("msl: ") + (ns_error != nil ? ns_error.localizedDescription.UTF8String : "?");
+				// The compiler's own messages name the source: those errors are the shader's.
+				transient = error.find("program_source") == std::string::npos;
 			} else {
 				m.library  = library;
 				m.function = [library newFunctionWithName:@"main0"];
-				if (m.function == nil) error = "no main0";
+				if (m.function == nil) {
+					error     = "no main0";
+					transient = true;
+				}
 			}
 			s.library_ns += NowNs() - t1;
 		}
-		if (!error.empty()) {
-			m.error = error;
-			std::fprintf(stderr, "[psm] shader %s failed: %.600s\n", KeyName(m).c_str(), error.c_str());
+		if (!error.empty() && transient && job.attempt < MaxRetries) {
+			job.attempt++;
+			std::fprintf(stderr, "[psm] shader %s retry %u (%.200s)\n", KeyName(m).c_str(), job.attempt,
+			             error.c_str());
+			m.library  = nil;
+			m.function = nil;
+			job.due    = std::chrono::steady_clock::now() + s.retry_delay;
+			{
+				std::scoped_lock lock(s.mutex);
+				s.delayed.push_back(queued);
+			}
+			s.work.notify_one();
+			final = false;
+		} else {
+			if (!error.empty()) {
+				m.error = error;
+				std::fprintf(stderr, "[psm] shader %s failed: %.600s\n", KeyName(m).c_str(), error.c_str());
+			}
+			{
+				std::scoped_lock lock(s.mutex);
+				m.state.store(error.empty() ? ShaderState::Ready : ShaderState::Failed, std::memory_order_release);
+			}
+			(error.empty() ? s.ready : s.failed)++;
+			s.done.notify_all();
 		}
-		{
-			std::scoped_lock lock(s.mutex);
-			m.state.store(error.empty() ? ShaderState::Ready : ShaderState::Failed, std::memory_order_release);
-		}
-		(error.empty() ? s.ready : s.failed)++;
-		s.done.notify_all();
 	}
+	return final;
 }
 
 void Worker() {
@@ -197,12 +234,24 @@ void Worker() {
 		std::shared_ptr<Job> job;
 		{
 			std::unique_lock lock(s.mutex);
-			s.work.wait(lock, [&] { return s.stop || !s.queue.empty(); });
-			if (s.stop) return;
-			job = std::move(s.queue.front());
-			s.queue.pop_front();
+			while (job == nullptr) {
+				if (s.stop) return;
+				const auto next = std::ranges::min_element(s.delayed, {}, &Job::due);
+				if (next != s.delayed.end() && (*next)->due <= std::chrono::steady_clock::now()) {
+					job = std::move(*next);
+					s.delayed.erase(next);
+				} else if (!s.queue.empty()) {
+					job = std::move(s.queue.front());
+					s.queue.pop_front();
+				} else if (next != s.delayed.end()) {
+					const auto due = (*next)->due; // (the vector may change while waiting)
+					s.work.wait_until(lock, due);
+				} else {
+					s.work.wait(lock);
+				}
+			}
 		}
-		Build(*job);
+		Build(job);
 	}
 }
 
@@ -282,14 +331,22 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		module = entry.get();
 	}
 	if (own != nullptr) {
-		Build(*own);
-	} else if (!wait) {
+		Build(own);
+	}
+	if (!wait) {
 		if (module->state.load(std::memory_order_relaxed) == ShaderState::Pending) s.work.notify_one();
 	} else if (module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
 		std::unique_lock lock(s.mutex);
 		s.done.wait(lock, [&] { return s.stop || module->state.load(std::memory_order_acquire) != ShaderState::Pending; });
 	}
 	return module;
+}
+
+void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms) {
+	auto&            s = S();
+	std::scoped_lock lock(s.mutex);
+	s.faults      = builds;
+	s.retry_delay = std::chrono::milliseconds(retry_ms);
 }
 
 ShaderCounters GetShaderCounters() {

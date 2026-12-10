@@ -223,6 +223,26 @@ static void RectTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(corner[0] > 230 && corner[1] > 230);
 }
 
+// A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
+static void RetryTest() {
+	const auto before = GetShaderCounters();
+	SetShaderFaultsForTest(2, 20);
+	auto* waited = GetShaderModule(SumFrag, ShaderType::Pixel, 20, 0, true);
+	CHECK(waited->state == ShaderState::Ready && waited->function != nil);
+	SetShaderFaultsForTest(1, 20);
+	auto* queued = GetShaderModule(SumFrag, ShaderType::Pixel, 21);
+	CHECK(GetShaderModule(SumFrag, ShaderType::Pixel, 21, 0, true) == queued);
+	CHECK(queued->state == ShaderState::Ready);
+	SetShaderFaultsForTest(100, 20);
+	auto* lost = GetShaderModule(SumFrag, ShaderType::Pixel, 22, 0, true);
+	CHECK(lost->state == ShaderState::Failed && lost->function == nil);
+	SetShaderFaultsForTest(0, 20);
+	const uint32_t junk[] = {1, 2, 3};
+	CHECK(GetShaderModule(junk, ShaderType::Pixel, 23, 0, true)->state == ShaderState::Failed);
+	const auto after = GetShaderCounters();
+	CHECK(after.ready - before.ready == 2 && after.failed - before.failed == 2 && after.pending == 0);
+}
+
 static void TextTest() {
 	std::string msl = "struct main0_in\n{\n    float4 a [[user(locn0)]];\n"
 	                  "    interpolant<float4, interpolation::perspective> b [[user(locn2)]];\n};\n\n"
@@ -252,6 +272,7 @@ int main() {
 		AbiTest(device, queue, ShaderFlagUnchecked);
 		OptTest(device, queue);
 		RectTest(device, queue);
+		RetryTest();
 		TextTest();
 		ShutdownShaders();
 	}

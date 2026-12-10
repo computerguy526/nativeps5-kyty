@@ -8,6 +8,8 @@
 //   module->function, module->refl (psm_spirv.h: argument buffer ABI, ArgWriter)
 //
 // Dispatches pass wait = true (compute may not skip). Compiled with -fobjc-arc.
+// A build that fails without a compile error in the MSL (Metal's compiler service went away) is
+// tried again up to 3 times, a second apart; the module stays Pending until then.
 
 #include "graphics/psm/psm_spirv.h"
 
@@ -51,6 +53,9 @@ void ShutdownShaders(); // joins the compile threads
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
                               uint32_t flags = ShaderFlagNone, bool wait = false,
                               uint32_t missing_inputs = 0);
+
+// Tests: the next `builds` library builds fail as a lost compiler connection does.
+void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms);
 
 struct ShaderCounters {
 	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, disk_hits = 0;
