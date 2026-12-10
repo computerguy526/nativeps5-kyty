@@ -97,6 +97,8 @@ DepthStencilKey MakeDepthStencil(const HW::Context& ctx, bool has_depth, bool ha
 
 struct PipelineCounters {
 	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, compile_ns = 0;
+	uint64_t archive_hits = 0;
+	bool     archive_open = false;
 };
 PipelineCounters GetPipelineCounters();
 
@@ -104,6 +106,9 @@ PipelineCounters GetPipelineCounters();
 // left alone. Render pipelines only (a compute pipeline in an archive crashes M5 + macOS 27.2).
 void InitPipelines(const char* cache_dir); // once; again: ignored
 void SavePipelines();                      // writes the archive when it grew (whole, then renamed)
+// Nothing more is looked up in the archive (what it holds was built ahead): it leaves memory, and
+// SavePipelines opens it again only to add what was built since.
+void ReleasePipelineArchive();
 void ShutdownPipelines();
 
 #ifdef __OBJC__

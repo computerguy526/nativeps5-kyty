@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
 #include <thread>
@@ -38,6 +39,7 @@ struct State {
 	Records                    records; // the journal's and the list's; fixed once workers run
 	ListInput                  list;
 	std::chrono::steady_clock::time_point begin;
+	uint64_t                              begin_footprint = 0;
 };
 
 State& S() {
@@ -124,6 +126,15 @@ bool BuildItem(const Records::Item& item) {
 	return PreparePipeline(key, vertex_module, fragment_module);
 }
 
+// The process's memory footprint (what the memory guard counts).
+uint64_t Footprint() {
+	task_vm_info_data_t    info {};
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS
+	           ? info.phys_footprint
+	           : 0;
+}
+
 uint64_t ElapsedNs() {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - S().begin).count());
@@ -157,9 +168,16 @@ void Worker() {
 	}
 	if (last) {
 		s.done_cv.notify_all();
-		std::fprintf(stderr, "[psm] cache: prepared %zu of %zu known shaders and pipelines in %.2f s\n", s.built.load(),
-		             s.items.size(), static_cast<double>(ElapsedNs()) / 1e9);
+		// What only the preparing needed leaves memory: the list's shader code, the pipeline archive.
+		s.list = {};
 		SavePipelines();
+		ReleasePipelineArchive();
+		std::fprintf(stderr,
+		             "[psm] cache: prepared %zu of %zu known shaders and pipelines in %.2f s, %llu pipelines from the archive; "
+		             "process memory %+lld MB meanwhile\n",
+		             s.built.load(), s.items.size(), static_cast<double>(ElapsedNs()) / 1e9,
+		             static_cast<unsigned long long>(GetPipelineCounters().archive_hits),
+		             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
 	}
 }
 
@@ -170,7 +188,9 @@ void Launch() { // (with the mutex held)
 	auto& s = S();
 	s.items = PrepareOrder(s.records, StoredTextBytes);
 	if (s.items.empty() || s.stop.load()) {
+		s.list    = {};
 		s.running = false;
+		ReleasePipelineArchive();
 		s.done_cv.notify_all();
 		return;
 	}
@@ -200,6 +220,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list) {
 	s.stop    = false;
 	s.running = true;
 	s.begin   = std::chrono::steady_clock::now();
+	s.begin_footprint = Footprint();
 	if (!list) {
 		Launch();
 		return;

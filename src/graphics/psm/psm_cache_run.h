@@ -40,7 +40,6 @@ void NoteSkipped(uint64_t draws, uint64_t wait_ns);
 
 [[nodiscard]] Counters GetCounters();
 void                   Report(); // the counters line when it changed, and the journal's sync
-void                   SetLevel(const std::string& level);
 
 // What the journal and the list held when the game started (psm_cache_prepare.mm).
 [[nodiscard]] const Records& Known();

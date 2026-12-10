@@ -57,8 +57,8 @@ struct State {
 	dispatch_queue_t        queue = nullptr;
 	id<MTLBinaryArchive>    archive      = nil;
 	NSURL*                  archive_url  = nil;
-	uint64_t                archive_adds = 0;
-	std::atomic<uint64_t>   requested {0}, ready {0}, failed {0}, compile_ns {0};
+	NSMutableArray<MTLRenderPipelineDescriptor*>* archive_adds = [NSMutableArray new]; // built, not in the file
+	std::atomic<uint64_t>   requested {0}, ready {0}, failed {0}, compile_ns {0}, archive_hits {0};
 };
 
 State& S() {
@@ -217,13 +217,20 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 		if (archive != nil) {
 			d.binaryArchives = @[ archive ];
+			pipeline         = [Device() newRenderPipelineStateWithDescriptor:d
+			                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+			                                               reflection:nil
+			                                                    error:&error];
+			d.binaryArchives = nil;
 		}
-		pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
-		if (pipeline != nil && archive != nil) {
-			NSError* add_error = nil;
-			if ([archive addRenderPipelineFunctionsWithDescriptor:d error:&add_error]) {
+		if (pipeline != nil) {
+			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			error    = nil;
+			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+			if (pipeline != nil && s.archive_url != nil) {
 				std::lock_guard lock(s.mutex);
-				s.archive_adds++;
+				[s.archive_adds addObject:d];
 			}
 		}
 	}
@@ -275,6 +282,30 @@ std::string ArchiveTag() {
 }
 
 } // namespace
+
+namespace {
+// What the file holds, or an empty archive (no file yet, or an unreadable one: start over).
+id<MTLBinaryArchive> OpenArchive() {
+	auto& s = S();
+	auto* d = [MTLBinaryArchiveDescriptor new];
+	if ([[NSFileManager defaultManager] fileExistsAtPath:s.archive_url.path]) {
+		d.url = s.archive_url;
+	}
+	NSError*             error   = nil;
+	id<MTLBinaryArchive> archive = [Device() newBinaryArchiveWithDescriptor:d error:&error];
+	if (archive == nil && d.url != nil) {
+		d.url   = nil;
+		archive = [Device() newBinaryArchiveWithDescriptor:d error:&error];
+	}
+	return archive;
+}
+} // namespace
+
+void ReleasePipelineArchive() {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	s.archive = nil;
+}
 
 bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment) {
 	auto&                  s      = S();
@@ -509,7 +540,12 @@ PipelineCounters GetPipelineCounters() {
 	c.ready      = s.ready.load(std::memory_order_relaxed);
 	c.failed     = s.failed.load(std::memory_order_relaxed);
 	c.pending    = c.requested - std::min(c.requested, c.ready + c.failed);
-	c.compile_ns = s.compile_ns.load(std::memory_order_relaxed);
+	c.compile_ns   = s.compile_ns.load(std::memory_order_relaxed);
+	c.archive_hits = s.archive_hits.load(std::memory_order_relaxed);
+	{
+		std::lock_guard lock(s.mutex);
+		c.archive_open = s.archive != nil;
+	}
 	return c;
 }
 
@@ -521,16 +557,7 @@ void InitPipelines(const char* cache_dir) {
 	@autoreleasepool {
 		NSString* path = [NSString stringWithFormat:@"%s/psm-%s.metalar", cache_dir, ArchiveTag().c_str()];
 		s.archive_url  = [NSURL fileURLWithPath:path];
-		auto* d        = [MTLBinaryArchiveDescriptor new];
-		if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-			d.url = s.archive_url;
-		}
-		NSError* error = nil;
-		s.archive      = [Device() newBinaryArchiveWithDescriptor:d error:&error];
-		if (s.archive == nil && d.url != nil) {
-			d.url     = nil; // unreadable (another OS build): start over
-			s.archive = [Device() newBinaryArchiveWithDescriptor:d error:&error];
-		}
+		s.archive      = OpenArchive();
 		PSM_LOG("pipeline archive %s: %s", path.UTF8String, s.archive != nil ? "open" : "off");
 	}
 }
@@ -538,24 +565,36 @@ void InitPipelines(const char* cache_dir) {
 void SavePipelines() {
 	auto& s = S();
 	@autoreleasepool {
+		// A process that ends meanwhile leaves the old archive, not half of one.
+		static std::mutex    saving;
+		std::lock_guard      one(saving);
 		id<MTLBinaryArchive> archive = nil;
+		NSMutableArray<MTLRenderPipelineDescriptor*>* adds = nil;
 		{
 			std::lock_guard lock(s.mutex);
-			if (s.archive == nil || s.archive_adds == 0) {
+			if (s.archive_url == nil || s.archive_adds.count == 0) {
 				return;
 			}
-			s.archive_adds = 0;
+			adds           = s.archive_adds;
+			s.archive_adds = [NSMutableArray new];
 			archive        = s.archive;
 		}
-		// A process that ends meanwhile leaves the old archive, not half of one.
-		static std::mutex saving;
-		std::lock_guard   one(saving);
+		if (archive == nil) {
+			archive = OpenArchive(); // for this only
+		}
+		const auto begin = NowNs();
+		for (MTLRenderPipelineDescriptor* d in adds) {
+			if (NowNs() - begin > 5000000000ull) {
+				break; // (the rest is in the journal)
+			}
+			[archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+		}
 		NSError*          error     = nil;
 		NSURL*            temporary = [s.archive_url URLByAppendingPathExtension:[NSString stringWithFormat:@"tmp%d", getpid()]];
 		if (![archive serializeToURL:temporary error:&error]) {
 			PSM_LOG("pipeline archive not written: %s", error.localizedDescription.UTF8String);
 			std::lock_guard lock(s.mutex);
-			s.archive_adds++; // again at the next save
+			[s.archive_adds addObjectsFromArray:adds]; // again at the next save
 		} else if (::rename(temporary.path.fileSystemRepresentation, s.archive_url.path.fileSystemRepresentation) != 0) {
 			PSM_LOG("pipeline archive not replaced");
 		}

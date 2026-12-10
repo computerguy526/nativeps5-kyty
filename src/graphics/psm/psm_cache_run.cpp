@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 
 namespace Libs::Graphics::Psm::Cache {
 
@@ -32,6 +33,22 @@ State& S() {
 bool EnvOn(const char* name) {
 	const char* v = std::getenv(name);
 	return v != nullptr && *v != 0 && std::strcmp(v, "0") != 0;
+}
+
+// The scene the game is in, as the runtime's file system names it (the last folder it opened scene
+// files in): the tag of new records. Empty without it.
+std::string Scene() {
+	using Fn             = const char* (*)();
+	static const auto fn = reinterpret_cast<Fn>(::dlsym(RTLD_DEFAULT, "nps5_vfs_current_scene"));
+	std::string       out;
+	if (fn != nullptr) {
+		if (const char* name = fn(); name != nullptr) {
+			for (; *name > ' ' && *name < 127 && out.size() < 64; name++) {
+				out += *name;
+			}
+		}
+	}
+	return out;
 }
 
 // One line for each live build, up to 256.
@@ -123,6 +140,7 @@ void Count(Kind Counters::*kind, bool ready) {
 
 void NoteShader(const ShaderRecord& record, bool ready) {
 	if (!S().open) return;
+	S().journal.SetLevel(Scene());
 	S().journal.Note(record);
 	Count(&Counters::shaders, ready);
 	if (!ready) Diagnose(record, "shader");
@@ -136,6 +154,7 @@ void NoteKernel(const ShaderRecord& record, bool ready) {
 
 void NotePipeline(const PipelineRecord& record, bool ready) {
 	if (!S().open) return;
+	S().journal.SetLevel(Scene());
 	S().journal.Note(record);
 	Count(&Counters::pipelines, ready);
 	if (!ready) Diagnose(record, "pipeline");
@@ -194,10 +213,6 @@ void Report() {
 	}
 	std::fprintf(stderr, "[psm] %s\n", text.c_str());
 	s.journal.Sync();
-}
-
-void SetLevel(const std::string& level) {
-	S().journal.SetLevel(level);
 }
 
 } // namespace Libs::Graphics::Psm::Cache

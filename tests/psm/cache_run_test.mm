@@ -82,6 +82,11 @@ static ShaderModule* Ask(std::span<const uint32_t> words, ShaderType stage, uint
 	return GetShaderModule(words, stage, id, flags, wait, missing, guest * 16, guest);
 }
 
+// The runtime's word for the scene the game is in.
+extern "C" __attribute__((visibility("default"))) const char* nps5_vfs_current_scene() {
+	return std::getenv("CR_SCENE");
+}
+
 // The scene: 2 vertex/pixel pairs in 3 states each, 4 kernels.
 static int Session() {
 	g_device = MTLCreateSystemDefaultDevice();
@@ -140,7 +145,9 @@ static int Session() {
 			(void)GetRenderPipeline(twin, vs, cut, -1, state);
 		}
 	}
-	std::printf("RESULT modules=%u made=%u %s\n", modules, made, Cache::FormatCounters(Cache::GetCounters()).c_str());
+	const auto pipelines = GetPipelineCounters();
+	std::printf("RESULT modules=%u made=%u archive-hits=%llu archive-open=%d %s\n", modules, made, pipelines.archive_hits,
+	            pipelines.archive_open ? 1 : 0, Cache::FormatCounters(Cache::GetCounters()).c_str());
 	std::fflush(stdout);
 	if (Has("kill")) kill(getpid(), SIGKILL);
 	if (Has("watchdog")) _exit(87);
@@ -155,7 +162,7 @@ static int Session() {
 
 struct Result {
 	bool            ok = false;
-	uint32_t        modules = 0, made = 0;
+	uint32_t        modules = 0, made = 0, archive_hits = 0, archive_open = 0;
 	int             status = 0;
 	std::string     text;
 	Cache::Counters c;
@@ -201,7 +208,8 @@ static Result RunSession(const fs::path& dir, const std::string& options, std::v
 		std::fprintf(stderr, "session without a result:\n%s\n", r.text.c_str());
 		return r;
 	}
-	r.ok = std::sscanf(r.text.c_str() + at, "RESULT modules=%u made=%u", &r.modules, &r.made) == 2 &&
+	r.ok = std::sscanf(r.text.c_str() + at, "RESULT modules=%u made=%u archive-hits=%u archive-open=%u", &r.modules, &r.made,
+	                   &r.archive_hits, &r.archive_open) == 4 &&
 	       Cache::ParseCounters(r.text.substr(at), r.c);
 	return r;
 }
@@ -387,6 +395,25 @@ PSM_TEST(a_denied_shader_stays_denied) {
 	CHECK_WARM(RunSession(dir, ""));
 }
 
+// The pipeline archive is in memory while it is needed only: to build ahead, and to add to it.
+PSM_TEST(the_archive_is_released_after_preparing) {
+	const auto dir = Dir("archive");
+	CHECK_COLD(RunSession(dir, ""));
+	usleep(1000);
+	auto r = RunSession(dir, "more-states"); // two new ones, built after the release
+	PSM_EQ(r.archive_hits, 6u);
+	for (int i = 0; i < 3 && r.archive_open != 0; i++) { // (released behind WaitPrepared)
+		r = RunSession(dir, "more-states");
+	}
+	PSM_EQ(r.archive_open, 0u);
+	r = RunSession(dir, "more-states");
+	PSM_EQ(r.archive_hits, 8u); // they went into the file
+	PSM_EQ(r.c.pipelines.live, uint64_t {0});
+	for (const auto& f: fs::directory_iterator(dir)) { // a whole file, and nothing left behind
+		PSM_CHECK(f.path().string().find(".tmp") == std::string::npos);
+	}
+}
+
 PSM_TEST(preparing_off_still_records) {
 	const auto dir = Dir("off");
 	CHECK_COLD(RunSession(dir, "", {"NPS5_PSM_PREPARE=0"}));
@@ -406,6 +433,18 @@ PSM_TEST(preparing_while_the_game_draws) {
 		PSM_EQ(r.c.shaders.store + r.c.shaders.live, uint64_t {10});
 		PSM_EQ(r.c.pipelines.store + r.c.pipelines.live, uint64_t {6});
 	}
+}
+
+PSM_TEST(records_carry_the_scene) {
+	const auto dir = Dir("scene");
+	CHECK_COLD(RunSession(dir, "", {"CR_SCENE=hub_level"}));
+	(void)RunSession(dir, "more-states", {"CR_SCENE=sky level"}); // (a name ends at a blank)
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(dir / "psm.journal", records));
+	PSM_EQ(records.pipelines.size(), size_t {8});
+	PSM_CHECK(records.usage[records.shaders[0].Key()].levels == std::vector<std::string> {"hub_level"});
+	PSM_CHECK(records.usage[records.pipelines[5].Key()].levels == std::vector<std::string> {"hub_level"});
+	PSM_CHECK(records.usage[records.pipelines[7].Key()].levels == std::vector<std::string> {"sky"});
 }
 
 PSM_TEST(use_counts_and_order_are_kept) {
