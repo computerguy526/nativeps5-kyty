@@ -267,24 +267,104 @@ static bool SplitLabels() {
 	return split && g_guest_scheduler != nullptr;
 }
 
+// The labels RegisterLabel added (address, tick): writes the GPU itself makes.
+static std::mutex                                 g_gpu_labels_mutex;
+static std::vector<std::pair<uint64_t, uint64_t>> g_gpu_labels;
+
 // The command processor sees `value` at once; the entry goes when the tick that carries the write
 // completed (guest threads sleeping on the word wake up then).
 static void RegisterLabel(uint64_t vaddr, uint64_t size, uint64_t value) {
 	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
 	const auto tick = Psm::Sync::CurrentTick();
+	{
+		std::lock_guard lock(g_gpu_labels_mutex);
+		g_gpu_labels.emplace_back(vaddr, tick);
+	}
 	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick, value, true);
 	g_guest_scheduler->DeferPriorityOperation([&gpu, vaddr, size, tick] {
 		LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
 		    reinterpret_cast<volatile void*>(vaddr), size);
 		gpu.RemoveDeferredLabel(vaddr, tick);
+		std::lock_guard lock(g_gpu_labels_mutex);
+		const auto      it = std::find(g_gpu_labels.begin(), g_gpu_labels.end(),
+		                               std::pair<uint64_t, uint64_t> {vaddr, tick});
+		if (it != g_gpu_labels.end()) {
+			g_gpu_labels.erase(it);
+		}
 	});
 }
 
-static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
-	if (size > 8u || !SplitLabels() || !Psm::Sync::LabelFill(vaddr, size, value)) {
+// An end-of-pipe label over the range is still to be written by the CPU (after its tick). A write
+// on the GPU timeline now would land BEFORE it, although the packets say after: the label would keep
+// its old "done" value and the next wait on it would pass a frame too early.
+static bool CpuLabelPending(uint64_t vaddr, uint64_t size) {
+	auto& gpu = g_guest_scheduler->Context().GetGpu();
+	if (!gpu.HasDeferredLabels()) {
 		return false;
 	}
-	RegisterLabel(vaddr, size, uint64_t {value} | (uint64_t {value} << 32u));
+	std::vector<std::pair<uint64_t, uint64_t>> pending;
+	{
+		Common::LockGuard lock(gpu.m_queue_mutex);
+		for (const auto& label: gpu.m_deferred_labels) {
+			if (label.address < vaddr + size && vaddr < label.address + label.size) {
+				pending.emplace_back(label.address, label.tick);
+			}
+		}
+	}
+	if (pending.empty()) {
+		return false;
+	}
+	std::lock_guard lock(g_gpu_labels_mutex);
+	for (const auto& label: pending) {
+		if (std::count(pending.begin(), pending.end(), label) >
+		    std::count(g_gpu_labels.begin(), g_gpu_labels.end(), label)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Behind the end-of-pipe labels written so far, the same way (CommandProcessor::TryDeferLabel).
+static void DeferLabelWrite(uint64_t vaddr, uint64_t size, uint64_t value) {
+	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
+	const auto tick = Psm::Sync::CurrentTick();
+	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick, value, true);
+	g_guest_scheduler->DeferPriorityOperation([&gpu, vaddr, size, value, tick] {
+		const bool sent = gpu.TrySendCommand([&gpu, vaddr, size, value, tick] {
+			if (!gpu.DeferredLabelSuperseded(vaddr, tick)) {
+				std::memcpy(Guest::Ptr<void>(vaddr), &value, size);
+				LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
+				    reinterpret_cast<volatile void*>(vaddr), size);
+			}
+			gpu.RemoveDeferredLabel(vaddr, tick);
+		});
+		if (!sent) { // shutdown
+			(void)LibKernel::Memory::TryWriteBacking(vaddr, &value, size);
+			gpu.RemoveDeferredLabel(vaddr, tick);
+		}
+	});
+	static std::atomic<uint64_t> count {0};
+	const auto                   n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n <= 16 || (n & 0xfffu) == 0) {
+		PSM_LOG("label 0x%llx = 0x%llx written behind its end-of-pipe label (%llu so far)",
+		        static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(value),
+		        static_cast<unsigned long long>(n));
+	}
+}
+
+static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (size > 8u || (size & 3u) != 0 || !SplitLabels()) {
+		return false;
+	}
+	const auto wide = uint64_t {value} | (uint64_t {value} << 32u);
+	if (CpuLabelPending(vaddr, size)) {
+		DeferLabelWrite(vaddr, size, wide);
+		return true;
+	}
+	if (!Psm::Sync::LabelFill(vaddr, size, value)) {
+		return false;
+	}
+	RegisterLabel(vaddr, size, wide);
 	return true;
 }
 
@@ -334,6 +414,9 @@ void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
+	if (size <= 8u && SplitLabels() && CpuLabelPending(vaddr, size)) {
+		return false; // the caller defers it behind that label (CpVisibleLabelOverlaps)
+	}
 	return WriteLabel(vaddr, data, size) || Psm::Sync::TryWriteDataGpu(vaddr, data, size);
 }
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool, bool) {
