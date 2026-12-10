@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -20,6 +21,8 @@
 //   NPS5_PSM_MATH=0|1|2          MTLMathMode safe / relaxed (default) / fast
 //   NPS5_PSM_UNCHECKED=1         every module without bounds checks (ShaderFlagUnchecked)
 //   NPS5_PSM_SHADER_OPT=<mask>   1 fast half exports, 2 near reads unchecked, 4 constant reads (default 7)
+//   NPS5_PSM_LOOP_BUDGET=<n>     loop iterations of a vertex/pixel invocation (default 4096)
+//   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
 
 namespace Libs::Graphics::Psm {
@@ -45,6 +48,7 @@ struct State {
 	int64_t                  math      = 1;
 	bool                     unchecked = false;
 	uint32_t                 opt       = 0; // ShaderFlags added to every module
+	uint32_t                 budget    = 0; // NPS5_PSM_LOOP_BUDGET (0: the default)
 	std::mutex               mutex;
 	std::condition_variable  work, done;
 	std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules;
@@ -264,6 +268,8 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.device    = device;
 	s.math      = std::clamp<int64_t>(Env("NPS5_PSM_MATH", 1), 0, 2);
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
+	s.budget    = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
+	SetGraphicsLoopBudget(s.budget);
 	const auto opt = Env("NPS5_PSM_SHADER_OPT", 7);
 	s.opt = ((opt & 1) != 0 ? ShaderFlagFastHalf : 0u) | ((opt & 2) != 0 ? ShaderFlagNearUnchecked : 0u) |
 	        ((opt & 4) != 0 ? ShaderFlagConstantReads : 0u);
@@ -293,13 +299,14 @@ void ShutdownShaders() {
 }
 
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id, uint32_t flags,
-                              bool wait, uint32_t missing_inputs) {
+                              bool wait, uint32_t missing_inputs, uint64_t guest_hash) {
 	auto& s = S();
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
 	flags |= s.opt;
 	uint64_t key = Mix(SpirvConverterVersion, id);
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));
+	if (s.budget != 0) key = Mix(key, s.budget);
 
 	ShaderModule*        module = nullptr;
 	std::shared_ptr<Job> own;
@@ -312,6 +319,14 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			entry->stage = stage;
 			entry->flags = flags;
 			s.requested++;
+			if (ShaderDenied(guest_hash)) {
+				entry->error = "on the deny list";
+				entry->state.store(ShaderState::Failed, std::memory_order_release);
+				s.failed++;
+				std::fprintf(stderr, "[psm] shader %s failed: guest %016llx is on the deny list\n",
+				             KeyName(*entry).c_str(), static_cast<unsigned long long>(guest_hash));
+				return entry.get();
+			}
 			auto job     = std::make_shared<Job>();
 			job->module  = entry.get();
 			job->missing = missing_inputs;
@@ -340,6 +355,30 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		s.done.wait(lock, [&] { return s.stop || module->state.load(std::memory_order_acquire) != ShaderState::Pending; });
 	}
 	return module;
+}
+
+bool ShaderDenied(uint64_t guest_hash) {
+	static const std::vector<uint64_t> list = [] {
+		// 4a8a48db9945ef24 (pixel): hung the GPU in the differential validation, cause unknown.
+		std::vector<uint64_t> hashes {0x4a8a48db9945ef24ull};
+		const char*           at = std::getenv("NPS5_PSM_SHADER_DENY");
+		if (at != nullptr && std::strncmp(at, "none", 4) == 0) {
+			hashes.clear();
+			at += 4;
+		}
+		while (at != nullptr && *at != 0) {
+			char*      end  = nullptr;
+			const auto hash = std::strtoull(at, &end, 16);
+			if (end == at) {
+				at++; // (a separator)
+				continue;
+			}
+			hashes.push_back(hash);
+			at = end;
+		}
+		return hashes;
+	}();
+	return guest_hash != 0 && std::ranges::find(list, guest_hash) != list.end();
 }
 
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms) {

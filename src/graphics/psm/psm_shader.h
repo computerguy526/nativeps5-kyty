@@ -47,12 +47,17 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir);
 #endif
 void ShutdownShaders(); // joins the compile threads
 
-// missing_inputs: psm_spirv.h (part of the key).
+// missing_inputs: psm_spirv.h (part of the key). guest_hash: the guest shader's hash, for the deny
+// list and the log (0: unknown).
 // Never null; the module is never moved or freed. The first call for (id, flags) queues the compile
 // (wait = true: compiles it, or waits for it, before returning). Any thread. spirv is copied.
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
                               uint32_t flags = ShaderFlagNone, bool wait = false,
-                              uint32_t missing_inputs = 0);
+                              uint32_t missing_inputs = 0, uint64_t guest_hash = 0);
+
+// Guest shaders that are never run (Failed at once): those known to hang the GPU, and
+// NPS5_PSM_SHADER_DENY=<hash>[,<hash>...] (hexadecimal; "none" first: without the built-in ones).
+[[nodiscard]] bool ShaderDenied(uint64_t guest_hash);
 
 // Tests: the next `builds` library builds fail as a lost compiler connection does.
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms);

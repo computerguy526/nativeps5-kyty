@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
 	if (!out.empty()) fs::create_directories(out);
 	id<MTLDevice>      device = compile ? MTLCreateSystemDefaultDevice() : nil; // (--no-compile: no Metal at all)
 	NSMutableString* text = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct O { float4 p [[position]];\n"];
-	for (int i = 0; i < 16; i++) [text appendFormat:@"float4 a%d [[user(locn%d)]];\n", i, i];
+	for (int i = 0; i < 31; i++) [text appendFormat:@"float4 a%d [[user(locn%d)]];\n", i, i];
 	[text appendString:@"};\nvertex O vs() { return {}; }\n"];
 	id<MTLFunction> pass_vertex = [[device newLibraryWithSource:text options:nil error:nil] newFunctionWithName:@"vs"];
 	std::atomic<size_t> next {0}, passed {0}, skipped {0};
@@ -173,6 +173,7 @@ int main(int argc, char** argv) {
 							v.layouts[Psm::VertexBufferTop].stride = 16;
 						}
 						d.vertexDescriptor     = v;
+						d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
 						d.vertexFunction       = function;
 						d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
 					} else {

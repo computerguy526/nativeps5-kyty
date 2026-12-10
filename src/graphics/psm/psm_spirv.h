@@ -129,7 +129,7 @@ struct ArgWriter {
 };
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
-inline constexpr uint32_t SpirvConverterVersion = 6;
+inline constexpr uint32_t SpirvConverterVersion = 7;
 
 struct MslResult {
 	bool             ok = false;
@@ -142,6 +142,9 @@ struct MslResult {
 // function does not write (Metal refuses such a pipeline): they read as zero.
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs = 0);
+
+// Loop iterations a vertex or pixel shader invocation may run (0: the default, 4096).
+void SetGraphicsLoopBudget(uint32_t iterations);
 
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);

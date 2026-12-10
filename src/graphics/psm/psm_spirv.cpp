@@ -1,6 +1,7 @@
 #include "graphics/psm/psm_spirv.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <exception>
@@ -19,8 +20,11 @@ constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
 // The loop iterations one invocation may run, all its loops together (nested ones, those of the
 // functions it calls): once they are used up every loop is left. An endless loop on the GPU can
 // take the window server down with it. Compute has kernels that walk long lists in one thread.
+// A pixel or vertex shader's loops run hundreds of iterations, and one endless loop runs on millions
+// of pixels at once: the smaller budget.
 constexpr uint32_t    LoopBudgetCompute  = 262144;
-constexpr uint32_t    LoopBudgetGraphics = 65536;
+constexpr uint32_t    LoopBudgetGraphics = 4096;
+std::atomic<uint32_t> g_graphics_budget {LoopBudgetGraphics};
 constexpr const char* LoopBudgetName     = "psm_budget";
 
 // What the pass over the module's words finds and rewrites.
@@ -508,6 +512,10 @@ std::string CapLoops(const std::string& in, uint32_t& found, uint32_t& capped) {
 	return out;
 }
 
+bool WordChar(char c) {
+	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
 uint32_t ArrayCount(const spirv_cross::SPIRType& type) {
 	if (type.array.empty()) return 1;
 	return type.array_size_literal.back() ? std::max<uint32_t>(type.array.back(), 1u) : 1u;
@@ -523,6 +531,11 @@ OutputType Component(const spirv_cross::SPIRType& type) {
 
 } // namespace
 
+void SetGraphicsLoopBudget(uint32_t iterations) {
+	g_graphics_budget.store(iterations != 0 ? iterations : LoopBudgetGraphics,
+	                        std::memory_order_relaxed);
+}
+
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs) {
 	MslResult  result;
@@ -533,7 +546,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	scan_options.mesh        = stage == ShaderType::Mesh;
 	scan_options.loop_budget = stage == ShaderType::Compute || stage == ShaderType::Mesh
 	                               ? LoopBudgetCompute
-	                               : LoopBudgetGraphics;
+	                               : g_graphics_budget.load(std::memory_order_relaxed);
 	scan_options.fast_half = (flags & ShaderFlagFastHalf) != 0;
 	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads)) != 0) {
 		const auto first  = ScanModule(spirv, scan_options);
@@ -744,13 +757,19 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				std::string lines;
 				for (const auto& item: items) {
 					if (item.cls != SlotClass::Buffer) continue;
-					const auto token =
-					    "spvDescriptorSet0_" + compiler.get_name(item.id) + "BufferSize";
-					if (msl.find(token + "[") != std::string::npos &&
-					    msl.find("constant uint* " + token) == std::string::npos) {
-						lines += "    constant uint* " + token +
-						         " = &spvDescriptorSet0.spvBufferSizeConstants[" +
-						         std::to_string(slot_of[item.binding]) + "];\n";
+					// An 8/16/64-bit view of `buffers` has a name of its own, without the prefix.
+					const auto plain = compiler.get_name(item.id) + "BufferSize";
+					for (const auto& token: {"spvDescriptorSet0_" + plain, plain}) {
+						size_t use = msl.find(token + "[");
+						while (use != std::string::npos && use != 0 && WordChar(msl[use - 1])) {
+							use = msl.find(token + "[", use + 1);
+						}
+						if (use != std::string::npos &&
+						    msl.find("constant uint* " + token) == std::string::npos) {
+							lines += "    constant uint* " + token +
+							         " = &spvDescriptorSet0.spvBufferSizeConstants[" +
+							         std::to_string(slot_of[item.binding]) + "];\n";
+						}
 					}
 				}
 				msl.insert(body + 3, lines);
@@ -796,10 +815,6 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 // Text steps
 
 namespace {
-
-bool WordChar(char c) {
-	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
-}
 
 void ReplaceAll(std::string& text, size_t from, const std::string& what, const std::string& with) {
 	for (size_t at = from; (at = text.find(what, at)) != std::string::npos;) {

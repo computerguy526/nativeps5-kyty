@@ -307,7 +307,7 @@ static void LoopTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(out[2] > budget - 16 && out[2] < budget);
 	// The smaller budget of the graphics stages is in their text.
 	const auto vertex = SpirvToMsl(LoopComp, ShaderType::Vertex, 0);
-	CHECK(vertex.msl.find("psm_budget = 65536u") != std::string::npos);
+	CHECK(vertex.msl.find("psm_budget = 4096u") != std::string::npos);
 }
 
 // A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
@@ -327,6 +327,11 @@ static void RetryTest() {
 	const uint32_t junk[] = {1, 2, 3};
 	CHECK(GetShaderModule(junk, ShaderType::Pixel, 23, 0, true)->state == ShaderState::Failed);
 	const auto after = GetShaderCounters();
+	// The deny list: refused at once, by guest hash.
+	CHECK(ShaderDenied(0x4a8a48db9945ef24ull) && !ShaderDenied(0x4a8a48db9945ef25ull) && !ShaderDenied(0));
+	CHECK(GetShaderModule(SumFrag, ShaderType::Pixel, 24, 0, true, 0, 0x4a8a48db9945ef24ull)->state ==
+	      ShaderState::Failed);
+	CHECK(GetShaderModule(SumFrag, ShaderType::Pixel, 25, 0, true, 0, 0x1234)->state == ShaderState::Ready);
 	CHECK(after.ready - before.ready == 2 && after.failed - before.failed == 2 && after.pending == 0);
 }
 
@@ -344,6 +349,10 @@ static void TextTest() {
 	CHECK(!MslRectList(no_vertex));
 	const uint32_t junk[] = {1, 2, 3};
 	CHECK(!SpirvToMsl(junk, ShaderType::Pixel, 0).ok);
+	// An 8-bit view of the buffers, read in the constant address space: its size table is declared.
+	const auto bytes = SpirvToMsl(ByteComp, ShaderType::Compute, ShaderFlagConstantReads);
+	CHECK(bytes.ok && bytes.msl.find("buffers_u8BufferSize[") != std::string::npos);
+	CHECK(GetShaderModule(ByteComp, ShaderType::Compute, 40, 0, true)->state == ShaderState::Ready);
 	// SPIRV-Cross writes a retry loop for a compare-and-swap: it gets the budget too.
 	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, 0);
 	CHECK(swap.ok && swap.msl.find("psm_budget--") != std::string::npos);
