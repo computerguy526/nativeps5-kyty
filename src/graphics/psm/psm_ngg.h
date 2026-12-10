@@ -29,6 +29,9 @@ struct MeshDraw {
 };
 // The draw's mesh threadgroups, and the 6 (7) push-constant dwords it starts with.
 [[nodiscard]] uint32_t MeshGroups(const ShaderMeshInputInfo& mesh, uint32_t count);
+// Whether a mesh draw is small enough to hand to the GPU: a garbage record must not become a draw
+// that runs for seconds. (It bounds the work of the mesh stage; overdraw it cannot bound.)
+[[nodiscard]] bool     MeshDrawFits(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances);
 void                   MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups);
 
 // An indirect mesh draw (one record): a one-thread kernel turns the record the GPU wrote into the

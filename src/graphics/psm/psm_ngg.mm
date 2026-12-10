@@ -22,6 +22,7 @@ constexpr uint32_t MaxMeshMemory     = 32u * 1024u;
 // A garbage count cannot hang the GPU.
 constexpr uint32_t MaxGroups      = 65535;
 constexpr uint32_t MaxTotalGroups = 1u << 16u; // groups x instances
+constexpr uint64_t MaxPrimitives  = uint64_t {1} << 20u; // of all instances
 } // namespace
 
 bool FinishMeshStage(ShaderVertexInputInfo& info) {
@@ -41,6 +42,12 @@ bool FinishMeshStage(ShaderVertexInputInfo& info) {
 uint32_t MeshGroups(const ShaderMeshInputInfo& mesh, uint32_t count) {
 	const auto primitives = mesh.InputPrimitiveCount(count);
 	return primitives == 0 ? 0u : (primitives - 1u) / mesh.primitives_per_group + 1u;
+}
+
+bool MeshDrawFits(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances) {
+	const uint64_t groups = MeshGroups(mesh, count);
+	return groups <= MaxGroups && groups * instances <= MaxTotalGroups &&
+	       uint64_t {mesh.InputPrimitiveCount(count)} * instances <= MaxPrimitives;
 }
 
 void MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups) {
@@ -65,7 +72,7 @@ void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], u
 	uint32_t instances = record[1];
 	// As EncodeMesh: a garbage record draws nothing.
 	if (groups > MaxGroups || instances > MaxGroups || groups == 0 || instances == 0 ||
-	    groups * instances > MaxTotalGroups) {
+	    groups * instances > MaxTotalGroups || primitives > MaxPrimitives / instances) {
 		groups = instances = 0;
 	}
 	const uint64_t base    = uint64_t {in.index_base_lo} | (uint64_t {in.index_base_hi} << 32u);
@@ -94,7 +101,7 @@ kernel void psm_mesh_indirect(device const uint* r [[buffer(0)]], device uint* o
   uint groups = prims == 0u ? 0u : (prims - 1u) / in.per_group + 1u;
   uint instances = r[1];
   if (groups > 65535u || instances > 65535u || groups == 0u || instances == 0u ||
-      groups * instances > 65536u) { groups = 0u; instances = 0u; }
+      groups * instances > 65536u || prims > 1048576u / instances) { groups = 0u; instances = 0u; }
   const ulong base = ulong(in.base_lo) | (ulong(in.base_hi) << 32);
   const ulong address = indexed ? base + ulong(r[2]) * ulong(in.index_size) : 0ul;
   o[0] = groups; o[1] = instances; o[2] = 1u; o[3] = 0u;
@@ -131,8 +138,8 @@ void EncodeMesh(id<MTLRenderCommandEncoder> encoder, const ShaderMeshInputInfo& 
 	if (groups == 0 || instances == 0) {
 		return;
 	}
-	if (groups > MaxGroups || uint64_t {groups} * instances > MaxTotalGroups) {
-		Unsupported("mesh draw with too many groups");
+	if (!MeshDrawFits(mesh, draw.count, instances)) {
+		Unsupported("mesh draw too large");
 		return;
 	}
 	[encoder drawMeshThreadgroups:MTLSizeMake(groups, instances, 1)

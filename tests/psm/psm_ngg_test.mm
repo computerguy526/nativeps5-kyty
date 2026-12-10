@@ -84,6 +84,19 @@ PSM_TEST(mesh_record_refuses_garbage) {
 	}
 }
 
+PSM_TEST(mesh_draws_have_a_size_limit) {
+	ShaderMeshInputInfo mesh;
+	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);
+	mesh.primitives_per_group = 128;
+	PSM_CHECK(MeshDrawFits(mesh, 0, 1));
+	PSM_CHECK(MeshDrawFits(mesh, 2621440, 1));      // a 10 MiB index buffer, all of it
+	PSM_CHECK(!MeshDrawFits(mesh, 2621440, 2));     // over a million primitives
+	PSM_CHECK(!MeshDrawFits(mesh, 300, 0xffffffffu));
+	PSM_CHECK(!MeshDrawFits(mesh, 0xffffffffu, 1));
+	mesh.primitives_per_group = 1;
+	PSM_CHECK(!MeshDrawFits(mesh, 3u * 65537u, 1)); // too many groups
+}
+
 PSM_TEST(mesh_record_kernel_matches_the_twin) {
 	id<MTLDevice> device = PsmTest::Device();
 	if (device == nil) {

@@ -729,7 +729,9 @@ bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runt
 }
 
 int64_t NativeMeshIndirect() {
-	static const int64_t mode = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0);
+	// 1 is not available: two runs had a GPU fault at the first indirect mesh draw whose record the
+	// CPU had not waited for (one of them without this path), and the reason is not known yet.
+	static const int64_t mode = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 2 ? 2 : 0;
 	return mode;
 }
 
@@ -855,7 +857,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 	// A garbage count can hang the GPU.
 	if (!indirect && (args.index_count > (1u << 24u) || args.instance_count > (1u << 20u) ||
-	                  uint64_t {args.index_count} * args.instance_count > (uint64_t {1} << 30u))) {
+	                  uint64_t {args.index_count} * args.instance_count > (uint64_t {1} << 26u))) {
 		Unsupported("draw with an absurd count");
 		d.counters.unsupported++;
 		return true;
