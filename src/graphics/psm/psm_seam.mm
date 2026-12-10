@@ -361,7 +361,13 @@ WindowContext::~WindowContext() {
 void WindowContext::CreateVulkan() {
 	// Zero-copy guest memory: a label must not become visible before the GPU finished the work
 	// it closes (record-time/split labels let the game reuse memory the GPU still reads).
-	if (const char* mode = std::getenv("NPS5_PSM_LABEL_MODE"); mode != nullptr && *mode != 0) {
+	// NPS5_PSM_LABELS=auto|split|completion (psm_labels.h): auto runs on the split machinery with
+	// record-time resets and the writer classes; it goes before NPS5_PSM_LABEL_MODE.
+	if (const char* labels = std::getenv("NPS5_PSM_LABELS"); labels != nullptr && *labels != 0) {
+		setenv("KYTY_LABEL_MODE", std::strcmp(labels, "completion") == 0 ? "completion" : "split", 1);
+		std::printf("[psm] labels: NPS5_PSM_LABELS=%s -> KYTY_LABEL_MODE=%s\n", labels,
+		            std::getenv("KYTY_LABEL_MODE"));
+	} else if (const char* mode = std::getenv("NPS5_PSM_LABEL_MODE"); mode != nullptr && *mode != 0) {
 		setenv("KYTY_LABEL_MODE", mode, 1);
 	} else {
 		setenv("KYTY_LABEL_MODE", "completion", 1);
