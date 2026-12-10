@@ -1324,6 +1324,28 @@ id<MTLTexture> FindSurface(uint64_t address) {
 	return best != nullptr ? best->texture : nil;
 }
 
+id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
+	Surface* best = nullptr;
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->texture != nil && p->has_content && p->samples == 1 && !p->layout.volume &&
+			    !p->is_depth && !p->is_stencil &&
+			    (best == nullptr || p->write_serial > best->write_serial)) {
+				best = p.get();
+			}
+		}
+	}
+	if (best == nullptr) {
+		return nil;
+	}
+	Wanted w;
+	w.format.pixel_format    = SrgbToLinear(best->pixel_format); // the encoded values
+	w.format.host_to_storage = {};
+	w.dst_sel = swap_red_blue ? (6u | (5u << 3u) | (4u << 6u) | (1u << 9u))
+	                          : (4u | (5u << 3u) | (6u << 6u) | (1u << 9u));
+	return ViewOf(*best, w, ViewUse {});
+}
+
 // --- samplers ------------------------------------------------------------------------------------
 
 id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {

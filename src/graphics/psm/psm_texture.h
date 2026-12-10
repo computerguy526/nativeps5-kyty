@@ -122,6 +122,10 @@ void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
 void MarkTargetWritten(uint64_t address);
 // The newest texture at an address (video-out present, resolves, readbacks); nil when none.
 id<MTLTexture> FindSurface(uint64_t address);
+// The same, to show on screen: a view of the stored (sRGB-encoded) values with alpha 1.
+// swap_red_blue: the display buffer's format is B8G8R8A8 / B10G10R10A2 / B16G16R16A16 (textures keep
+// the guest's byte order).
+id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue);
 
 // --- command buffers (psm_device) -------------------------------------------------------------
 // After Memory::Init.
