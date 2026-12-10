@@ -677,6 +677,71 @@ bool CoversClipSpace(const ShaderVertexInputInfo& info, uint32_t first, uint32_t
 	return CornersCoverClipSpace(x, y, count);
 }
 
+int64_t NativeMeshIndirect() {
+	static const int64_t mode = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0);
+	return mode;
+}
+
+MeshIndirectInputs MeshInputs(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed) {
+	MeshIndirectInputs in;
+	in.indexed       = indexed ? 1 : 0;
+	in.index_size    = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
+	in.index_base_lo = static_cast<uint32_t>(args.index_base_addr);
+	in.index_base_hi = static_cast<uint32_t>(args.index_base_addr >> 32u);
+	in.index_buffer_size    = args.index_buffer_size;
+	in.primitive_size       = mesh.InputPrimitiveSize();
+	in.primitive_step       = mesh.InputPrimitiveStep();
+	in.primitives_per_group = mesh.primitives_per_group;
+	return in;
+}
+
+// What the conversion kernel makes of the record of this draw (nothing is drawn from it): the
+// results of 32 draws, read once the GPU is done with them, and the largest counts after that.
+void CheckMeshIndirect(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
+                       uint64_t frame) {
+	struct Slot {
+		id<MTLBuffer> buffer = nil;
+		uint64_t      tick   = 0;
+		uint64_t      frame  = 0;
+	};
+	static Slot     slots[16];
+	static uint32_t next = 0, logged = 0;
+	static uint64_t checked = 0, largest = 0;
+	auto&           slot    = slots[next++ % 16u];
+	if (slot.buffer == nil) {
+		slot.buffer = [Device() newBufferWithLength:MeshIndirectBytes
+		                                    options:MTLResourceStorageModeShared |
+		                                            MTLResourceHazardTrackingModeUntracked];
+		Memory::AddResident(slot.buffer);
+	} else if (slot.tick != 0) {
+		if (!Sync::IsFree(slot.tick)) {
+			return; // still with the GPU: this draw is not checked
+		}
+		const auto* out   = static_cast<const uint32_t*>(slot.buffer.contents);
+		const auto  total = uint64_t {out[0]} * out[1];
+		checked++;
+		if (logged < 32 || total > largest) {
+			logged++;
+			PSM_LOG("mesh record f%llu: groups %u x%u, count %u voff %u finst %u isize %u addr %x%08x",
+			        static_cast<unsigned long long>(slot.frame), out[0], out[1], out[4], out[5], out[6],
+			        out[7], out[9], out[8]);
+		}
+		largest   = std::max(largest, total);
+		slot.tick = 0;
+		if (checked % 1000u == 0) {
+			PSM_LOG("mesh records checked: %llu, at most %llu groups",
+			        static_cast<unsigned long long>(checked), static_cast<unsigned long long>(largest));
+		}
+	}
+	const auto record = Memory::Resolve(args.args_addr, indexed ? 20 : 16);
+	if (record && EncodeMeshIndirect(record.buffer, record.offset, MeshInputs(mesh, args, indexed),
+	                                 slot.buffer, 0)) {
+		Sync::NoteGpuRead(args.args_addr, indexed ? 20 : 16);
+		slot.tick  = Sync::CurrentTick();
+		slot.frame = frame;
+	}
+}
+
 // NPS5_PSM_DRAWPROF=1: where a draw's CPU time goes, one line every 300 frames.
 enum class Lap : uint8_t { Targets, PrepareVs, PreparePs, ProgramPs, ProgramVs, Modules, Resolve, Input, Pipeline, Pass, State, Encode, Count };
 struct DrawProfile {
@@ -799,9 +864,13 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		    vertex_info.mesh.InputPrimitiveCount(args.index_buffer_size) == 0) {
 			return true;
 		}
-		// Off until a run survives with it: a GPU hang was seen in a build that has it.
-		static const bool native = EnvBool("NPS5_PSM_NATIVE_MESH_INDIRECT", false);
-		if (!native || args.max_count != 1 || args.count_addr != 0) {
+		// NPS5_PSM_NATIVE_MESH_INDIRECT: 1 converts the record on the GPU, 2 only checks what that
+		// gives (logged; the draw itself takes the CPU path), 0 (default: a GPU hang was seen in a
+		// build that had it on) leaves it all to the CPU.
+		if (NativeMeshIndirect() != 1 || args.max_count != 1 || args.count_addr != 0) {
+			if (NativeMeshIndirect() == 2 && args.max_count == 1 && FinishMeshStage(vertex_info)) {
+				CheckMeshIndirect(vertex_info.mesh, args, indexed, d.frame);
+			}
 			return false; // the caller reads the records on the CPU
 		}
 	}
@@ -1159,16 +1228,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		// No threadgroups until the kernel has written them: upload memory holds older bytes.
 		std::memset(mesh_args.cpu, 0, MeshIndirectPushOffset);
 		std::memcpy(static_cast<uint8_t*>(mesh_args.cpu) + MeshIndirectPushOffset, push, sizeof(push));
-		const auto&        info = vertex_info.mesh;
-		MeshIndirectInputs in;
-		in.indexed              = indexed ? 1 : 0;
-		in.index_size           = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
-		in.index_base_lo        = static_cast<uint32_t>(args.index_base_addr);
-		in.index_base_hi        = static_cast<uint32_t>(args.index_base_addr >> 32u);
-		in.index_buffer_size    = args.index_buffer_size;
-		in.primitive_size       = info.InputPrimitiveSize();
-		in.primitive_step       = info.InputPrimitiveStep();
-		in.primitives_per_group = info.primitives_per_group;
+		const auto in = MeshInputs(vertex_info.mesh, args, indexed);
 		Sync::NoteGpuRead(args.args_addr, indexed ? 20 : 16);
 		if (!EncodeMeshIndirect(arguments.buffer, arguments.offset, in, mesh_args.buffer,
 		                        mesh_args.offset)) {
