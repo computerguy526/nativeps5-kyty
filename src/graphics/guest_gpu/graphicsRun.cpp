@@ -1935,6 +1935,10 @@ CpSeq::Result CommandProcessor::ExecWaitRegMem(const CpSeq::WaitRegMemOp& op) {
 	                                   : ExecWaitRegMemSized<uint32_t>(op);
 }
 
+#if defined(KYTY_PSM)
+static bool LabelSplitMode();
+#endif
+
 template <typename T>
 CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& op) {
 	const auto queue =
