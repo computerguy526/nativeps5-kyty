@@ -80,8 +80,11 @@ void Open(const std::string& dir, const std::string& title) {
 		return;
 	}
 	s.dir = dir;
+	// The host process owns the loader, so the library often has no title of its own: the launcher's
+	// word for it then, as for the Vulkan renderer's caches.
+	const char* hosted = title.empty() ? std::getenv("ASTROHYBRID_CACHE_TITLE_ID") : nullptr;
 	std::string name; // of the title's own files
-	for (const char c: title) {
+	for (const char c: hosted != nullptr ? std::string(hosted) : title) {
 		if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
 			name += c;
 		}

@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
 #include "graphics/psm/psm_cache_list.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_program.h"
 
 #include <cstdio>
@@ -61,7 +62,8 @@ ListInput Load(const std::string& path) {
 	if (!PipelineList::StateFormatReplayable(list.info.state_format)) {
 		list.pipelines.clear(); // another renderer's state
 	}
-	GameFiles                   files(list, PipelineListExecutable());
+	const char*                 hosted = std::getenv("KYTY_PIPELINE_LIST_EXE"); // (the host process has the loader)
+	GameFiles                   files(list, hosted != nullptr && *hosted != 0 ? std::filesystem::path(hosted) : PipelineListExecutable());
 	PipelineList::ResolveStats  resolve;
 	auto                        listed = std::make_shared<Listed>();
 	const std::array<uint32_t, 3> sizes {static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderVertexInputInfo>()),
@@ -70,6 +72,13 @@ ListInput Load(const std::string& path) {
 	listed->resolved = PipelineList::Resolve(
 	    list, sizes, [&](PipelineList::CodeFile which, uint64_t offset, std::span<uint8_t> code) { return files.Read(which, offset, code); },
 	    [](PipelineList::CodeFile) { return std::vector<uint8_t> {}; }, resolve);
+	const auto foliage = ExpandFoliageList<ShaderJournal::Source>(
+	    list, listed->resolved, [](const ShaderJournal::Source& s) { return s.kind == ShaderJournal::Kind::Vertex; },
+	    [](const ShaderJournal::Source& s) { return s.kind == ShaderJournal::Kind::Pixel; });
+	if (foliage.pipelines_seen != 0) {
+		std::fprintf(stderr, "[psm] cache: foliage: %u wind pipelines -> %u more (%u programs)\n", foliage.pipelines_seen,
+		             foliage.pipelines_added, foliage.sources_added);
+	}
 	ListStats stats;
 	if (PipelineList::MostlyMatches(resolve)) {
 		FromPipelineList(list, out.records, stats);

@@ -223,6 +223,9 @@ void PerfLine() {
 	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] mem: %s\n", line);
 	}
+	if (Memory::FormatWatchStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] watch: %s\n", line);
+	}
 	Cache::NoteSkipped(draw.skipped_compiling, draw.pipeline_wait_ns);
 	Cache::Report();
 	prev_compute         = compute;
@@ -301,7 +304,7 @@ void DumpFrame(id<MTLTexture> source) {
 		             static_cast<unsigned long long>(present), w, h,
 		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 	}];
-	(void)Guard::Watch(cb);
+	(void)Guard::Watch(cb, true);
 	[cb commit];
 }
 

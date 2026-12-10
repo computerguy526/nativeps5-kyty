@@ -90,6 +90,7 @@ struct Surface {
 	uint64_t acquired     = 0;    // order of AcquireTarget
 	uint64_t version      = 0;    // Memory::Version of the bytes in `texture`
 	uint64_t epoch        = 0;    // Memory::Epoch when version was checked
+	uint64_t stamp        = 0;    // Memory::Stamp of all its bytes, taken before version (0: none)
 	uint64_t check_tick   = 0;
 	uint64_t check_frame  = 0;
 	uint64_t use_tick     = 0;
@@ -586,7 +587,7 @@ void FlushPending(bool signal) {
 		}
 		in_flight->fetch_sub(1, std::memory_order_release);
 	}];
-	(void)Guard::Watch(cb); // watched; committed even when stopped (its handler releases waiters)
+	(void)Guard::Watch(cb, true); // watched; committed even when stopped (its handler releases waiters)
 	[cb commit];
 	while (!g.sent.empty() && !g.sent.front().busy->load(std::memory_order_acquire)) {
 		g.sent.pop_front();
@@ -729,6 +730,7 @@ void EnsureCurrent(Surface& s) {
 	if (s.memory_newer) {
 		s.memory_newer = false;
 		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
+			s.stamp       = Memory::Stamp(s.address, s.size);
 			s.version     = Memory::Version(s.address, s.size);
 			s.gpu_written = false;
 			g.stats.memory_uploads++;
@@ -744,6 +746,12 @@ void EnsureCurrent(Surface& s) {
 	if (s.has_content && s.epoch == epoch) {
 		return;
 	}
+	// Before anything else is read: what changes behind it shows in the next stamp.
+	const auto stamp = Memory::Stamp(s.address, s.size);
+	if (s.has_content && stamp != 0 && s.stamp == stamp) {
+		s.epoch = epoch; // a store somewhere else
+		return;
+	}
 	const auto tick = Sync::CurrentTick();
 	// The check reads a counter per 16 KiB page: big textures once a frame, others once a tick.
 	if (s.has_content && !g.strict &&
@@ -753,6 +761,7 @@ void EnsureCurrent(Surface& s) {
 	s.epoch       = epoch;
 	s.check_tick  = tick;
 	s.check_frame = g.frame;
+	s.stamp       = stamp;
 	const auto version = Memory::Version(s.address, s.live);
 	if (s.has_content && (version == s.version || (s.gpu_written && s.version == 0))) {
 		s.version = version;
@@ -893,7 +902,8 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 		s.size = size;
 	}
 	if (s.first == 0) {
-		s.live = s.size;
+		s.live  = s.size;
+		s.stamp = 0; // the new part is not watched yet
 	}
 	if (old == nil) {
 		return MakeTexture(s, usage);
@@ -964,6 +974,7 @@ void DropContents(Surface& s) {
 	s.uploaded    = false;
 	s.epoch       = 0;
 	s.version     = 0;
+	s.stamp       = 0;
 }
 
 // Read-only surfaces: the texture holds the guest levels from `first` on.
@@ -1374,7 +1385,7 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 		}
 		id<MTLCommandBuffer> cb = [g.queue commandBuffer];
 		[[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
-		(void)Guard::Watch(cb);
+		(void)Guard::Watch(cb, true);
 		[cb commit];
 	}
 	Memory::AddResident(texture);
@@ -1401,7 +1412,8 @@ void NoteWritten(Surface& s) {
 	const auto tick = Sync::CurrentTick();
 	if (s.write_frame != g.frame || s.version == 0) {
 		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
-		s.version = Memory::Version(s.address, s.size);
+		s.stamp   = Memory::Stamp(s.address, s.size);
+		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
 	}
 	s.write_frame = g.frame;
 	s.use_tick  = tick;
@@ -1842,6 +1854,7 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 		Memory::AddResident(texture);
 		s->first         = 0;
 		s->live          = s->size;
+		s->stamp         = 0;
 		s->plan          = nullptr;
 		s->texture       = texture;
 		s->usage         = texture.usage;

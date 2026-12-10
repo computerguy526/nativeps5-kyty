@@ -91,9 +91,14 @@ uint64_t EnvMb(const char* name, uint64_t fallback_mb) {
 	return (v == nullptr || *v == 0 ? fallback_mb : std::strtoull(v, nullptr, 0)) << 20u;
 }
 
+#ifdef PSM_MEMORY_TESTS
+std::atomic<bool> g_test_refuse {false}; // no page can be protected
+#endif
+
 // The host protection of the guest's own view: writable = no trap, else the first store traps.
 bool ProtectGuest(uint64_t address, uint64_t size, bool writable) noexcept {
 #ifdef PSM_MEMORY_TESTS
+	if (g_test_refuse && !writable) return false;
 	return ::mprotect(Guest::Ptr<void>(address), size, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
 #else
 	return LibKernel::Memory::ProtectGuestHostMemory(
@@ -112,6 +117,8 @@ struct AtomicStats {
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
 	    cpu_notes {0};
+	std::atomic<uint64_t> fault_why[2] {}, arm_why[2] {}, fault_again {0}, fault_ranges {0}, fault_ns {0},
+	    arm_ns {0}, arm_failed {0}, checks {0}, check_pages {0}, stamp_checks {0};
 	std::atomic<uint64_t> gpu_marks {0}, readback_waits {0}, pending_scans {0}, pending_scanned {0};
 	std::atomic<uint64_t> bda_pages {0}, bda_faults {0}, bda_faults_unmapped {0},
 	    bda_table_rebuilds {0};
@@ -154,7 +161,19 @@ struct Region {
 	std::atomic<uint32_t> version[RegionPages] {};
 	// Stores that walk through the region open pages ahead of themselves (HandleFault).
 	std::atomic<uint32_t> walk_next {UINT32_MAX}, walk_pages {1};
+	// Advances with any version of the region (Stamp).
+	std::atomic<uint32_t> stamp {0};
+	// Pages whose bit in `watched` is set and that are not protected yet (under `lock`).
+	std::atomic<uint32_t> arming {0};
+	// The range a page was watched with (WatchRanges): its first and last page here, 0: none, or the
+	// page is part of two. Written under `lock`, read in the fault handler.
+	std::atomic<uint32_t> range[RegionPages] {};
+	std::atomic<uint32_t> fault_flip[RegionPages] {}; // statistics
+	std::atomic<uint8_t>  why[RegionPages] {};
 };
+static_assert(sizeof(AtomicStats::fault_why) / sizeof(std::atomic<uint64_t>) == size_t(WatchReason::Count));
+std::atomic<uint32_t> g_watch_mode {0};
+std::atomic<uint32_t> g_flip {16};
 std::atomic<Region*>  g_regions[RegionCount];
 std::atomic<uint64_t> g_epoch {1};
 std::atomic<uint32_t> g_fault_ahead {16};
@@ -208,7 +227,10 @@ bool Watched(const Region& r, uint32_t page) noexcept {
 }
 
 // Opens the watched pages of [first, last) and advances their versions. Returns the pages opened.
-// Async-signal context allowed.
+// Async-signal context allowed. In this order: the watch bit, the version, the stamp, the protection.
+// Version() reads the counters first and the bits behind them, so whoever has the new counter finds
+// the bit gone and waits (the lock) until it can watch the page again; and no store gets through
+// before both are out.
 uint32_t ReleaseWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) noexcept {
 	const Guard lock(r.lock);
 	uint32_t    opened = 0;
@@ -216,9 +238,10 @@ uint32_t ReleaseWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) n
 	    first, last, [&](uint32_t p) { return Watched(r, p); },
 	    [&](uint32_t from, uint32_t to) {
 		    for (uint32_t p = from; p < to; p++) {
-			    r.version[p].fetch_add(1, std::memory_order_acq_rel);
 			    r.watched[p / 64].fetch_and(~(uint64_t {1} << (p % 64u)), std::memory_order_acq_rel);
+			    r.version[p].fetch_add(1, std::memory_order_acq_rel);
 		    }
+		    r.stamp.fetch_add(1, std::memory_order_acq_rel);
 		    opened += to - from;
 		    (void)ProtectGuest(base + uint64_t {from} * HostPage, uint64_t {to - from} * HostPage,
 		                       true);
@@ -227,13 +250,38 @@ uint32_t ReleaseWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) n
 	return opened;
 }
 
-void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) {
-	const Guard lock(r.lock);
+// A page that could not be protected: its stores are not seen, so each check takes it as written.
+void ArmFailed(Region& r, uint32_t first, uint32_t last) noexcept {
+	for (uint32_t p = first; p < last; p++) {
+		r.watched[p / 64].fetch_and(~(uint64_t {1} << (p % 64u)), std::memory_order_acq_rel);
+		r.version[p].fetch_add(1, std::memory_order_acq_rel);
+	}
+	r.stamp.fetch_add(1, std::memory_order_acq_rel);
+	g_epoch.fetch_add(1, std::memory_order_acq_rel);
+	Add(g_stats.arm_failed, last - first);
+}
+
+void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last, WatchReason why) {
+	const Guard    lock(r.lock);
+	const uint64_t start = NowNs();
+	// The pages watched together here. A page that another range watches too belongs to neither: a store
+	// into the rest of one must not open it.
+	const uint32_t range = (first + 1) << 16u | last;
+	for (uint32_t p = first; p < last; p++) {
+		auto& at = r.range[p];
+		if (!Watched(r, p)) {
+			at.store(range, std::memory_order_relaxed);
+		} else if (at.load(std::memory_order_relaxed) != range) {
+			at.store(0, std::memory_order_relaxed);
+		}
+	}
+	r.arming.fetch_add(1, std::memory_order_acq_rel);
 	ForEachPageRun(
 	    first, last, [&](uint32_t p) { return !Watched(r, p); },
 	    [&](uint32_t from, uint32_t to) {
 		    // Only mapped memory can be protected; holes count as never written.
 		    for (uint32_t p = from; p < to; p++) {
+			    r.why[p].store(uint8_t(why), std::memory_order_relaxed);
 			    r.watched[p / 64].fetch_or(uint64_t {1} << (p % 64u), std::memory_order_acq_rel);
 		    }
 		    uint64_t       at  = base + uint64_t {from} * HostPage;
@@ -245,12 +293,19 @@ void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) {
 				    continue;
 			    }
 			    const uint64_t stop = std::min(end, Up(run_end, HostPage));
-			    (void)ProtectGuest(at, stop - at, false);
+			    if (!ProtectGuest(at, stop - at, false)) {
+				    (void)ProtectGuest(at, stop - at, true); // none of them half way
+				    ArmFailed(r, uint32_t((at - base) >> HostPageBits),
+				              uint32_t((stop - base) >> HostPageBits));
+			    }
 			    at = stop;
 		    }
 		    Add(g_stats.watch_calls);
 		    Add(g_stats.watch_pages, to - from);
+		    Add(g_stats.arm_why[size_t(why)]);
 	    });
+	r.arming.fetch_sub(1, std::memory_order_acq_rel);
+	Add(g_stats.arm_ns, NowNs() - start);
 }
 
 // --- windows -------------------------------------------------------------------------------------
@@ -849,6 +904,27 @@ bool HandleFault(uint64_t address, bool is_write) noexcept {
 		const auto     page  = uint32_t((address - base) >> HostPageBits);
 		const uint32_t ahead = g_fault_ahead.load(std::memory_order_relaxed);
 		if (Watched(*r, page)) {
+			const uint64_t start = NowNs();
+			const auto     flip  = g_flip.load(std::memory_order_relaxed);
+			Add(g_stats.faults);
+			Add(g_stats.fault_why[r->why[page].load(std::memory_order_relaxed) % 2u]);
+			if (flip - r->fault_flip[page].exchange(flip, std::memory_order_relaxed) - 1u < 2u) {
+				Add(g_stats.fault_again);
+			}
+			// Whole ranges: the neighbours watched together with this page. Only more is opened than
+			// was stored to, never less, and all of it is of a texture that is read again anyway.
+			const auto range = (g_watch_mode.load(std::memory_order_relaxed) & WatchRanges) != 0
+			                       ? r->range[page].load(std::memory_order_relaxed)
+			                       : 0u;
+			if (range != 0) {
+				uint32_t lo = page, hi = page + 1;
+				while (lo > 0 && r->range[lo - 1].load(std::memory_order_relaxed) == range) lo--;
+				while (hi < RegionPages && r->range[hi].load(std::memory_order_relaxed) == range) hi++;
+				Add(g_stats.fault_pages, ReleaseWatch(*r, base, lo, hi));
+				Add(g_stats.fault_ranges);
+				Add(g_stats.fault_ns, NowNs() - start);
+				return true;
+			}
 			// A lone store opens its own host page (a neighbour's version must not move); one that
 			// goes on where the last one ended opens twice as much each time.
 			uint32_t pages = 1;
@@ -858,9 +934,8 @@ bool HandleFault(uint64_t address, bool is_write) noexcept {
 			const uint32_t end = std::min(page + pages, RegionPages);
 			r->walk_pages.store(pages, std::memory_order_relaxed);
 			r->walk_next.store(end, std::memory_order_relaxed);
-			const uint32_t opened = ReleaseWatch(*r, base, page, end);
-			Add(g_stats.faults);
-			Add(g_stats.fault_pages, opened);
+			Add(g_stats.fault_pages, ReleaseWatch(*r, base, page, end));
+			Add(g_stats.fault_ns, NowNs() - start);
 			return true;
 		}
 	}
@@ -899,22 +974,42 @@ uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept {
 	return sum;
 }
 
-uint64_t Version(uint64_t address, uint64_t size) {
+uint64_t Version(uint64_t address, uint64_t size, WatchReason why) {
 	uint64_t sum = 1;
+	Add(g_stats.checks);
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
 		auto* r   = GetRegion(base);
 		bool  all = true;
+		// The counters before the watch. The other way round, a page opened between the two gives its
+		// new counter away while nothing watches it: the store that opened it, or a later one, lands
+		// behind the caller's read and the next call finds the same counter (a write missed for good).
+		for (uint32_t p = first; p < last; p++) sum += r->version[p].load(std::memory_order_acquire);
+		Add(g_stats.check_pages, last - first);
 		for (uint32_t word = first / 64; word <= (last - 1) / 64 && all; word++) {
 			uint64_t mask = ~uint64_t {0};
 			if (word == first / 64) mask &= ~uint64_t {0} << (first % 64u);
 			if (word == (last - 1) / 64) mask &= ~uint64_t {0} >> (63u - (last - 1) % 64u);
 			all = (r->watched[word].load(std::memory_order_acquire) & mask) == mask;
 		}
-		// Armed before the caller reads the bytes: a later store is seen by the next call.
-		if (!all) ArmWatch(*r, base, first, last);
-		for (uint32_t p = first; p < last; p++) sum += r->version[p].load(std::memory_order_acquire);
+		// Armed before the caller reads the bytes: a later store is seen by the next call. `arming`:
+		// another thread has set the bits and not protected the pages yet (ArmWatch waits for it).
+		if (!all || r->arming.load(std::memory_order_acquire) != 0) ArmWatch(*r, base, first, last, why);
 	});
 	return sum;
+}
+
+uint64_t Stamp(uint64_t address, uint64_t size) noexcept {
+	if ((g_watch_mode.load(std::memory_order_relaxed) & WatchStamps) == 0) return 0;
+	uint64_t sum = 1;
+	Add(g_stats.stamp_checks);
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t, uint32_t) {
+		if (const auto* r = FindRegion(base); r != nullptr) sum += r->stamp.load(std::memory_order_acquire);
+	});
+	return sum;
+}
+
+void SetWatchMode(uint32_t mode) noexcept {
+	g_watch_mode.store(mode, std::memory_order_relaxed);
 }
 
 uint64_t Epoch() noexcept {
@@ -937,6 +1032,7 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 		auto* r = FindRegion(base);
 		if (r == nullptr) return; // nothing was ever cached there
 		for (uint32_t p = first; p < last; p++) r->version[p].fetch_add(1, std::memory_order_acq_rel);
+		r->stamp.fetch_add(1, std::memory_order_acq_rel);
 		bumped = true;
 	});
 	if (bumped) g_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1026,10 +1122,13 @@ bool Write(uint64_t address, const void* data, uint64_t size) {
 	(void)NoteCpuWrite(address, size);
 #ifdef PSM_MEMORY_TESTS
 	std::memcpy(Guest::Ptr<void>(address), data, size);
-	return true;
+	const bool written = true;
 #else
-	return LibKernel::Memory::TryWriteBacking(address, data, size);
+	const bool written = LibKernel::Memory::TryWriteBacking(address, data, size);
 #endif
+	// Again: a reader on another thread that watched the range in between may have the old bytes.
+	(void)NoteCpuWrite(address, size);
+	return written;
 }
 
 // === set-up ======================================================================================
@@ -1052,6 +1151,9 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g_max_union  = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_UNION_MB", 4096), device.maxBufferLength);
 	g_gpu_limit  = device.recommendedMaxWorkingSetSize;
 	g_resident_budget = EnvMb("NPS5_PSM_RESIDENT_MB", 0);
+	if (const char* v = std::getenv("NPS5_PSM_WATCH"); v != nullptr && *v != 0) {
+		SetWatchMode(uint32_t(std::strtoul(v, nullptr, 0)));
+	}
 	if (const char* v = std::getenv("NPS5_PSM_RESIDENT_FRAMES"); v != nullptr && *v != 0) {
 		g_resident_frames = std::strtoull(v, nullptr, 0);
 	}
@@ -1547,6 +1649,7 @@ void ScanBdaFaults() {
 } // namespace
 
 void FrameEnd() {
+	g_flip.fetch_add(1, std::memory_order_relaxed);
 	{
 		const Guard lock(g_win_lock);
 		g_frame++;
@@ -1589,6 +1692,18 @@ Stats GetStats() noexcept {
 	PSM_COPY(watch_calls);
 	PSM_COPY(watch_pages);
 	PSM_COPY(cpu_notes);
+	for (int i = 0; i < 2; i++) {
+		PSM_COPY(fault_why[i]);
+		PSM_COPY(arm_why[i]);
+	}
+	PSM_COPY(fault_again);
+	PSM_COPY(fault_ranges);
+	PSM_COPY(fault_ns);
+	PSM_COPY(arm_ns);
+	PSM_COPY(arm_failed);
+	PSM_COPY(checks);
+	PSM_COPY(check_pages);
+	PSM_COPY(stamp_checks);
 	PSM_COPY(gpu_marks);
 	PSM_COPY(pending_scans);
 	PSM_COPY(pending_scanned);
@@ -1659,6 +1774,29 @@ int FormatStats(char* out, int size, uint32_t frames) {
         per(now.pending_scans, last.pending_scans),
         double(now.pending_scanned - last.pending_scanned) /
             double(std::max<uint64_t>(now.pending_scans - last.pending_scans, 1)));
+	last = now;
+	return std::min(len, size > 0 ? size - 1 : 0);
+}
+
+int FormatWatchStats(char* out, int size, uint32_t frames) {
+	static Stats last;
+	const Stats  now = GetStats();
+	const double n   = frames != 0 ? frames : 1;
+	const auto   per = [&](uint64_t a, uint64_t b) { return double(a - b) / n; };
+	const int    len = std::snprintf(
+        out, size_t(size),
+        "mode %u | faults texture %.1f/f target %.1f/f (again %.1f/f, whole ranges %.1f/f) pages %.1f/f "
+	    "%.1f us/f | arms texture %.1f/f target %.1f/f pages %.1f/f %.1f us/f failed %llu | host writes %.1f/f | "
+        "checks %.0f/f counters %.0f/f stamps %.0f/f",
+        g_watch_mode.load(std::memory_order_relaxed), per(now.fault_why[0], last.fault_why[0]),
+        per(now.fault_why[1], last.fault_why[1]), per(now.fault_again, last.fault_again),
+        per(now.fault_ranges, last.fault_ranges), per(now.fault_pages, last.fault_pages),
+        per(now.fault_ns, last.fault_ns) * 1e-3, per(now.arm_why[0], last.arm_why[0]),
+        per(now.arm_why[1], last.arm_why[1]), per(now.watch_pages, last.watch_pages),
+        per(now.arm_ns, last.arm_ns) * 1e-3,
+        static_cast<unsigned long long>(now.arm_failed - last.arm_failed),
+        per(now.cpu_notes, last.cpu_notes), per(now.checks, last.checks),
+        per(now.check_pages, last.check_pages), per(now.stamp_checks, last.stamp_checks));
 	last = now;
 	return std::min(len, size > 0 ? size - 1 : 0);
 }

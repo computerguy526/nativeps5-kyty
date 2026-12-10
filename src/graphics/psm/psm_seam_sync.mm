@@ -64,6 +64,7 @@
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_labels.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
@@ -133,6 +134,7 @@ uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 static CommandScheduler* g_guest_scheduler = nullptr;
 static bool              HasPendingLabels();
 static void              RegisterPendingLabels();
+static void              NoteEndOfPipeLabel();
 
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
@@ -231,6 +233,7 @@ void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
 }
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               PriorityOperationKind                kind) {
+	NoteEndOfPipeLabel();
 	Psm::Sync::DeferPriorityOperation(std::move(operation),
 	                                  kind == PriorityOperationKind::EopInterrupt
 	                                      ? Psm::Sync::OpKind::EopInterrupt
@@ -427,40 +430,125 @@ static void LogLabel(const char* who, uint64_t vaddr, uint64_t size, uint64_t va
 // unless a recorded write of that word is still to come. A reset on the GPU timeline lands up to two
 // frames late, over what the game's CPU wrote meanwhile. Early is harmless for a reset: the game
 // sees "not done yet".
-static bool ResetNow(uint64_t vaddr, uint64_t size) {
-	static const bool on = Psm::EnvBool("NPS5_PSM_LABEL_RESET", false);
-	if (!on || Psm::Memory::IsGpuWritten(vaddr, size) || !Psm::Memory::IsMapped(vaddr, size)) {
-		return false;
+//
+// NPS5_PSM_LABELS=auto (psm_labels.h): the same for every reset, and for every stream write of a
+// word that the game's CPU writes too (found out from memory holding a value the stream never
+// wrote). Everything else as in split. Log: "[psm] labels: ..." (LabelStatsLine).
+static Psm::Labels::Policy& LabelPolicy() {
+	static Psm::Labels::Policy policy(Psm::Labels::ParseMode(std::getenv("NPS5_PSM_LABELS")) ==
+	                                          Psm::Labels::Mode::Auto
+	                                      ? Psm::Labels::Mode::Auto
+	                                      : Psm::Labels::Mode::Split,
+	                                  Psm::EnvBool("NPS5_PSM_LABEL_RESET", false));
+	return policy;
+}
+
+static void LabelStatsLine(bool force) {
+	static std::atomic<uint64_t> calls {0};
+	const auto                   n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (!force && (n & 0x3fffu) != 0) {
+		return;
 	}
-	if (g_guest_scheduler->Context().GetGpu().DeferredLabelTick(vaddr, size) != 0) {
-		return false;
+	const auto stats = LabelPolicy().GetStats();
+	PSM_LOG("labels: %s | record-time resets %llu, record-time class writes %llu, timeline %llu, "
+	        "behind end-of-pipe %llu | words the game's CPU writes %llu, timeline writes over such "
+	        "a word %llu",
+	        LabelPolicy().GetMode() == Psm::Labels::Mode::Auto ? "auto" : "split",
+	        static_cast<unsigned long long>(stats.cpu_now_reset),
+	        static_cast<unsigned long long>(stats.cpu_now_class),
+	        static_cast<unsigned long long>(stats.timeline),
+	        static_cast<unsigned long long>(stats.behind),
+	        static_cast<unsigned long long>(stats.cpu_words),
+	        static_cast<unsigned long long>(stats.late_risk));
+}
+
+// Where a stream write (WRITE_DATA, DMA fill) of the label word goes.
+static Psm::Labels::Action DecideLabel(uint64_t vaddr, uint64_t size, uint64_t value) {
+	const bool eop         = CpuLabelPending(vaddr, size);
+	const bool gpu_written = !Psm::Memory::IsMapped(vaddr, size) ||
+	                         Psm::Memory::IsGpuWritten(vaddr, size);
+	const bool timeline =
+	    !eop && g_guest_scheduler->Context().GetGpu().DeferredLabelTick(vaddr, size) != 0;
+	uint64_t memory = 0;
+	if (!eop && !gpu_written && !timeline) {
+		std::memcpy(&memory, Guest::Ptr<const void>(vaddr), size);
 	}
-	static std::atomic<uint64_t> count {0};
-	const auto                   n = count.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (n <= 4 || (n & 0x3fffu) == 0) {
-		PSM_LOG("label reset 0x%llx at record time (%llu so far)",
-		        static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(n));
+	bool       new_cpu_word = false;
+	const auto action = LabelPolicy().OnStreamWrite(vaddr, static_cast<uint32_t>(size), value,
+	                                                memory, eop, gpu_written, timeline,
+	                                                &new_cpu_word);
+	if (new_cpu_word) {
+		static std::atomic<uint32_t> lines {0};
+		if (lines.fetch_add(1, std::memory_order_relaxed) < 64) {
+			PSM_LOG("labels: 0x%llx is written by the game's CPU too (memory 0x%llx, stream "
+			        "writes 0x%llx)",
+			        static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(memory),
+			        static_cast<unsigned long long>(value));
+			LabelStatsLine(true);
+		}
 	}
-	return true;
+	LabelStatsLine(false);
+	return action;
+}
+
+// The front end deferred an end-of-pipe label (AddDeferredLabel, then DeferPriorityOperation): the
+// policy learns the word. Entries of RegisterLabel are ours, not end-of-pipe labels.
+static void NoteEndOfPipeLabel() {
+	if (g_guest_scheduler == nullptr || LabelPolicy().GetMode() != Psm::Labels::Mode::Auto) {
+		return;
+	}
+	auto& gpu = g_guest_scheduler->Context().GetGpu();
+	if (!gpu.HasDeferredLabels()) {
+		return;
+	}
+	uint64_t address = 0;
+	uint64_t tick    = 0;
+	uint64_t value   = 0;
+	uint32_t size    = 0;
+	{
+		Common::LockGuard lock(gpu.m_queue_mutex);
+		if (gpu.m_deferred_labels.empty()) {
+			return;
+		}
+		const auto& label = gpu.m_deferred_labels.back();
+		address           = label.address;
+		tick              = label.tick;
+		value             = label.value;
+		size              = static_cast<uint32_t>(label.size);
+	}
+	if (size != 4u && size != 8u) {
+		return;
+	}
+	{
+		std::lock_guard lock(g_gpu_labels_mutex);
+		if (std::find(g_gpu_labels.begin(), g_gpu_labels.end(),
+		              std::pair<uint64_t, uint64_t> {address, tick}) != g_gpu_labels.end()) {
+			return;
+		}
+	}
+	LabelPolicy().OnEndOfPipe(address, size, value);
 }
 
 static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
-	if (size > 8u || (size & 3u) != 0) {
+	if (size > 8u || (size & 3u) != 0 || size == 0) {
 		return false;
 	}
-	LogLabel("fill", vaddr, size, uint64_t {value} | (uint64_t {value} << 32u));
+	const auto wide = uint64_t {value} | (uint64_t {value} << 32u);
+	LogLabel("fill", vaddr, size, wide);
 	if (!SplitLabels()) {
 		return false;
 	}
-	if (value == 0 && ResetNow(vaddr, size)) {
-		(void)Psm::Memory::NoteCpuWrite(vaddr, size);
-		std::memset(Guest::Ptr<void>(vaddr), 0, size);
-		return true;
-	}
-	const auto wide = uint64_t {value} | (uint64_t {value} << 32u);
-	if (CpuLabelPending(vaddr, size)) {
-		DeferLabelWrite(vaddr, size, wide);
-		return true;
+	switch (DecideLabel(vaddr, size, wide)) {
+		case Psm::Labels::Action::CpuNow:
+			(void)Psm::Memory::NoteCpuWrite(vaddr, size);
+			std::memcpy(Guest::Ptr<void>(vaddr), &wide, size);
+			if (value != 0) {
+				LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
+				    reinterpret_cast<volatile void*>(vaddr), size);
+			}
+			return true;
+		case Psm::Labels::Action::BehindLabel: DeferLabelWrite(vaddr, size, wide); return true;
+		case Psm::Labels::Action::Timeline: break;
 	}
 	if (!Psm::Sync::LabelFill(vaddr, size, value)) {
 		return false;
@@ -519,7 +607,8 @@ bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t
 		uint64_t value = 0;
 		std::memcpy(&value, data, size);
 		LogLabel("write-data", vaddr, size, value);
-		if (SplitLabels() && (CpuLabelPending(vaddr, size) || (value == 0 && ResetNow(vaddr, size)))) {
+		if (SplitLabels() &&
+		    DecideLabel(vaddr, size, value) != Psm::Labels::Action::Timeline) {
 			return false; // the caller defers it behind that label (CpVisibleLabelOverlaps), or writes it
 		}
 	}
