@@ -142,6 +142,11 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 		setenv("KYTY_FLUSH_DEFER", std::to_string(LazyLead()).c_str(), 0);
 		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");
 	}
+	// Vulkan calls on the null device: the CP lead bound (vkWaitSemaphores; Sync::Flush bounds the
+	// lead instead), deferred GDS reads (recorded copies).
+	setenv("KYTY_CP_LEAD_MAX_MS", "0", 1);
+	(void)Live::ReloadFromEnvironment("KYTY_CP_LEAD_MAX_MS");
+	setenv("KYTY_GDS_EOP_MODE", "sync", 1);
 	// Never an idle flush inside a render pass.
 	setenv("KYTY_IDLE_FLUSH_PASS", "1", 0);
 	(void)Live::ReloadFromEnvironment("KYTY_IDLE_FLUSH_PASS");
