@@ -684,3 +684,17 @@
 	v_mov_b32_e32 v7, 1.0
 	exp mrt0 v4, v5, v6, v7 done vm
 	s_endpgm
+
+//@ cs_all_ones   s[0:3] V# dst (stride 16), s[4:7] V# src, s8 group id (64 threads): all-ones words through moves, selects, minimum and a float compare: dst[i] = (-1, i odd ? -1 : i, min_u32(src[i], -1), src[i] == -1)
+	s_lshl_b32 s9, s8, 6
+	v_add_nc_u32_e32 v1, s9, v0
+	v_mov_b32_e32 v2, -1
+	v_and_b32_e32 v6, 1, v1
+	v_cmp_eq_u32_e32 vcc, 1, v6
+	v_cndmask_b32_e32 v3, v1, v2, vcc
+	buffer_load_dword v7, v1, s[4:7], 0 idxen
+	v_min_u32_e32 v4, v7, v2
+	v_cmp_eq_u32_e32 vcc, -1, v7
+	v_cndmask_b32_e64 v5, 0, 1, vcc
+	buffer_store_dwordx4 v[2:5], v1, s[0:3], 0 idxen
+	s_endpgm

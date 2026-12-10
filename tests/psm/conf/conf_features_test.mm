@@ -3,6 +3,7 @@
 // operations, divergent control flow; and clears of targets through their memory.
 #include "conf/conf_case.h"
 
+#include <algorithm>
 #include <utility>
 using namespace Conf;
 
@@ -361,6 +362,66 @@ PSM_TEST(address_linked_list) {
 	CpuReads(out, 256);
 	PSM_EQ(HostAs<uint32_t>(out)[0], 10u + 11 + 12 + 13);
 	PSM_EQ(HostAs<uint32_t>(out)[63], 10u + 11 + 12 + 13);
+}
+
+// All-ones words (a float NaN to a careless printer of constants) must stay what they are: "no hit", "no index".
+PSM_TEST(wave_all_ones) {
+	CONF_START();
+	const uint32_t src[4] = {5, 0xffffffffu, 0x7fc00000u, 0xffffffffu};
+	std::vector<uint32_t> words;
+	for (uint32_t i = 0; i < 64; i++) words.push_back(src[i & 3]);
+	const uint64_t out = Alloc(64 * 16, 256);
+	Cmd            c;
+	c.Cs(CONF_CS(cs_all_ones), Words({W(BufferSharp(out, 16, 64, F32x4_FLOAT)), W(BufferSharp(Upload(words.data(), 256), 4, 64, F32_UINT))}), 64, 1, 1, 1);
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(out, 64 * 16);
+	int bad = 0;
+	for (uint32_t i = 0; i < 64; i++) {
+		const auto* p = HostAs<uint32_t>(out) + i * 4;
+		bad += p[0] != 0xffffffffu || p[1] != ((i & 1) != 0 ? 0xffffffffu : i) || p[2] != src[i & 3] || p[3] != (src[i & 3] == 0xffffffffu ? 1u : 0u);
+	}
+	PSM_EQ(bad, 0);
+}
+
+// Buffers that overlap each other in all ways, across a 16 MiB border of guest memory: what is written through one is
+// read through another, in the same submit and in later ones (one page reached through two Metal buffers reads stale).
+PSM_TEST(address_overlapping_buffers) {
+	CONF_START();
+	const uint64_t area   = Alloc(48ull << 20u, 16ull << 20u);
+	const uint64_t border = area + (16ull << 20u);
+	const struct {
+		int64_t  at; // from the border
+		uint32_t words;
+	} views[] = {{-65536, 16384}, {-131072, 65536}, {0, 16384}, {-4096, 2048}, {-16384, 8192}, {-(8 << 20), 4u << 20u}, {4096, 1024}, {-65536, 32768}};
+	const uint64_t out = Alloc(65536, 256);
+	int            bad = 0;
+	uint32_t       value = 1;
+	for (const auto& w : views) {
+		for (const auto& r : views) {
+			// The words both hold.
+			const int64_t lo = std::max(w.at, r.at), hi = std::min(w.at + int64_t {w.words} * 4, r.at + int64_t {r.words} * 4);
+			if (hi <= lo) continue;
+			const uint32_t n = static_cast<uint32_t>(std::min<int64_t>((hi - lo) / 4, 4096)) / 64 * 64;
+			const uint32_t in_w = static_cast<uint32_t>((lo - w.at) / 4), in_r = static_cast<uint32_t>((lo - r.at) / 4);
+			value += 100000;
+			Cmd c;
+			c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(border + w.at, 4, w.words, F32_UINT)), {value}}), 64, 1, 1, 1);
+			c.Dispatch(w.words / 64, 1, 1);
+			c.Barrier();
+			// Through the other view (its start, so the V# base differs): copy the common words out.
+			c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(border + r.at + in_r * 4ull, 4, r.words - in_r, F32_UINT)), W(BufferSharp(out, 4, 16384, F32_UINT)), {0u}}), 64, 1, 1, 1);
+			c.Dispatch(n / 64, 1, 1);
+			PSM_CHECK(SubmitAndWait(c.w));
+			CpuReads(out, n * 4);
+			for (uint32_t i = 0; i < n; i++) {
+				if (HostAs<uint32_t>(out)[i] != value + in_w + i && bad++ == 0) {
+					std::fprintf(stderr, "     written at %lld + %u words, read at %lld: word %u is %u, expected %u\n", (long long)w.at, w.words, (long long)r.at, i, HostAs<uint32_t>(out)[i], value + in_w + i);
+				}
+			}
+		}
+	}
+	PSM_EQ(bad, 0);
 }
 
 // --- waves and control flow -----------------------------------------------------------------------

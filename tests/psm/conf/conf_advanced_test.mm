@@ -235,7 +235,7 @@ PSM_TEST(kind_mip_chain) {
 		auto sharp = TextureSharp(Noise(1 << 20), 256, 128, F8888_UNORM, tile);
 		sharp.w[3] |= 8u << 16u;
 		sharp.w[5] = 8u << 4u;
-		for (const uint32_t mip : {0u, 1u, 2u, 4u, 6u}) {
+		for (const uint32_t mip : {0u, 1u, 2u, 3u, 4u}) {
 			const std::string n = "kind_mip_" + std::to_string(tile) + "_" + std::to_string(mip);
 			Kind(n.c_str(), sharp, Sh::cs_mip_to_buffer, std::size(Sh::cs_mip_to_buffer), std::max(256u >> mip, 1u), std::max(128u >> mip, 1u), mip);
 		}
