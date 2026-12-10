@@ -7,7 +7,7 @@
 //   if (module->state.load(std::memory_order_acquire) != ShaderState::Ready) skip the draw;
 //   module->function, module->refl (psm_spirv.h: argument buffer ABI, ArgWriter)
 //
-// Dispatches pass wait = true (compute may not skip). Compiled with -fobjc-arc.
+// The builds run on the pool (psm_jobs.h). Compiled with -fobjc-arc.
 // A build that fails without a compile error in the MSL (Metal's compiler service went away) is
 // tried again up to 3 times, a second apart; the module stays Pending until then.
 
@@ -34,7 +34,10 @@ struct ShaderModule {
 	Cache::TextHash          text;         // of the MSL (with a record)
 	bool                     live = false; // asked for by the game (not only built ahead)
 	bool                     ahead = false; // made by PrepareShaderModule
-	ShaderType               stage = ShaderType::Unknown;
+	bool                     kept  = false; // (then:) it stays in memory
+	bool                     parked = false; // not in memory (ParkShaderModules) until it is asked for
+	mutable std::atomic<bool> warm {false};  // its kernel is in Metal's cache on disk
+	ShaderType              stage = ShaderType::Unknown;
 	uint32_t                 flags = 0;
 	ShaderReflection         refl;    // valid once Ready
 	std::string              error;   // once Failed
@@ -67,9 +70,17 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 
 // Builds the module of a record from the store, on this thread. Null: the store has no text for it
 // from this converter version, or it is denied. The module may still be Pending (a retry).
-// With spirv (and its id): converted from that when the store has no text.
+// With spirv (and its id): converted from that when the store has no text. keep: it stays in memory
+// until it is asked for; the others leave it with ParkShaderModules (all of them, or `only`; the
+// number that did), and are made again from the stored text and Metal's cache when they are asked for.
 ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<const uint32_t> spirv = {},
-                                  uint64_t id = 0);
+                                  uint64_t id = 0, bool keep = true);
+uint32_t ParkShaderModules(const ShaderModule* only = nullptr);
+// Builds a module that was asked for and not started, on this thread. False: there is none to build
+// (it is being built, or done).
+bool HelpShaderModule(ShaderModule* module);
+// Somebody waits for it.
+void RaiseShaderModule(const ShaderModule* module);
 // The size of a record's stored text (0: none).
 [[nodiscard]] uint64_t StoredTextBytes(const Cache::ShaderRecord& record);
 

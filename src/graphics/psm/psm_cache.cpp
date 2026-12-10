@@ -575,6 +575,27 @@ std::vector<Records::Item> PrepareOrder(const Records&                          
 	return out;
 }
 
+namespace {
+const Usage* UsageOf(const Records& records, const Records::Item& item) {
+	const auto it = records.usage.find(item.pipeline ? records.pipelines[item.index].Key() : records.shaders[item.index].Key());
+	return it != records.usage.end() ? &it->second : nullptr;
+}
+} // namespace
+
+std::string FirstScene(const Records& records) {
+	for (const auto& item: records.order) {
+		if (const auto* usage = UsageOf(records, item); usage != nullptr && !usage->levels.empty()) {
+			return usage->levels.front();
+		}
+	}
+	return {};
+}
+
+bool UsedIn(const Records& records, const Records::Item& item, const std::string& scene) {
+	const auto* usage = UsageOf(records, item);
+	return usage == nullptr || usage->levels.empty() || std::ranges::find(usage->levels, scene) != usage->levels.end();
+}
+
 // --- diagnostics ---------------------------------------------------------------------------------
 
 std::string ExplainMiss(const ShaderRecord& live, const Records& known) {

@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
 		InitShaders(g_device, argv[1]);
 		InitPipelines(argv[1]);
 		Cache::StartPrepare(Kernel);
-		(void)Cache::WaitPrepared(24ll * 3600 * 1000);
+		(void)Cache::WaitListed(24ll * 3600 * 1000); // everything
 		Cache::StopPrepare();
 		SavePipelines();
 		Cache::Close();

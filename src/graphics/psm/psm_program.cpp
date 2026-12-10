@@ -467,10 +467,12 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 }
 
 // Get() for a list's program: from the stored stage inputs and specialization instead of a draw's
-// registers and memory, the translation outside the lock.
+// registers and memory, the translation outside the lock. With the persistent cache it is kept there
+// only (a draw that asks finds it); the caller's copy is the one in memory.
 template <typename InputInfo>
-const Program* GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
-                         const IR::ResourceSpecialization& specialization) {
+std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
+                                         const IR::ResourceSpecialization& specialization) {
+	const auto kept = [](const Program* program) { return std::shared_ptr<const Program>(std::shared_ptr<void> {}, program); };
 	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
 	if (stored.input_info.size() != stored_bytes) {
 		return nullptr;
@@ -526,7 +528,7 @@ const Program* GetListed(const ShaderJournal::Source& stored, const ShaderJourna
 				return nullptr;
 			}
 			if (const auto* program = find(*it->second); program != nullptr) {
-				return program;
+				return kept(program);
 			}
 		}
 	}
@@ -571,28 +573,31 @@ const Program* GetListed(const ShaderJournal::Source& stored, const ShaderJourna
 		                                  .back_code       = params.back_code},
 		                                 disk_key);
 	}
+	if (const auto it = state.sources.find(key); it != state.sources.end()) {
+		if (const auto* present = find(*it->second); present != nullptr) {
+			return kept(present); // a draw was quicker
+		}
+	}
+	state.counters.permutations++;
+	if (state.disk != nullptr) {
+		if (IR::EncodeResourcePlan(plan, encoded)) {
+			state.disk->AddSource(disk_key, false, encoded);
+		}
+		state.disk->AddPermutation(disk_key.digest, push_cursor, specialization_bytes, info, program->spirv, {});
+		return program;
+	}
 	auto& slot = state.sources[key];
 	if (slot == nullptr) {
 		slot       = std::make_unique<Source>();
 		slot->plan = std::move(plan);
-		if (state.disk != nullptr && IR::EncodeResourcePlan(slot->plan, encoded)) {
-			state.disk->AddSource(disk_key, false, encoded);
-		}
 	}
-	if (const auto* present = find(*slot); present != nullptr) {
-		return present; // a draw was quicker
-	}
-	if (state.disk != nullptr) {
-		state.disk->AddPermutation(disk_key.digest, push_cursor, specialization_bytes, info, program->spirv, {});
-	}
-	state.counters.permutations++;
 	slot->programs.push_back(std::move(program));
-	return slot->programs.back().get();
+	return kept(slot->programs.back().get());
 }
 
 } // namespace
 
-const Program* PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
+std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
 	IR::ResourceSpecialization specialization;
 	if (source.code.empty() || source.code.size() != source.code_size ||
 	    MergedSourceHash(source.code, source.back_code) != source.hash ||

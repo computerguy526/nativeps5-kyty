@@ -416,6 +416,21 @@ PSM_TEST(build_order_keeps_to_first_use_windows) {
 	PSM_CHECK(guests == (std::vector<uint64_t> {4, 3, 2, 1, 8, 7, 6, 5})); // the second window's big ones do not overtake
 }
 
+PSM_TEST(the_first_scene_and_what_it_uses) {
+	Records r;
+	for (uint64_t n = 1; n <= 3; n++) r.Add(Sh(n));
+	r.Add(Pi(1, 0, 1));
+	PSM_CHECK(FirstScene(r).empty() && UsedIn(r, r.order[0], "")); // nobody named one
+	r.usage[Sh(2).Key()].levels        = {"menu", "island"};
+	r.usage[Sh(3).Key()].levels        = {"island"};
+	r.usage[Pi(1, 0, 1).Key()].levels  = {"menu"};
+	r.usage[Sh(1).Key()].uses          = 5; // (counted, but not where)
+	PSM_CHECK(FirstScene(r) == "menu");
+	PSM_CHECK(UsedIn(r, r.order[0], "menu") && UsedIn(r, r.order[1], "menu") && UsedIn(r, r.order[3], "menu"));
+	PSM_CHECK(!UsedIn(r, r.order[2], "menu") && UsedIn(r, r.order[2], "island") && UsedIn(r, r.order[1], "island"));
+	PSM_CHECK(FirstScene(Records {}).empty());
+}
+
 PSM_TEST(build_order_leaves_out_pipelines_without_shaders) {
 	Records r;
 	r.Add(Sh(1));

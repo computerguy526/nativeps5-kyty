@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_jobs.h"
 
 #import <Foundation/Foundation.h>
 
@@ -12,7 +13,6 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -21,7 +21,6 @@
 #include <unordered_map>
 
 // Switches (read once):
-//   NPS5_PSM_SHADER_THREADS=<n>  compile threads (default 4)
 //   NPS5_PSM_MATH=0|1|2          MTLMathMode safe / relaxed (default) / fast
 //   NPS5_PSM_UNCHECKED=1         every module without bounds checks (ShaderFlagUnchecked)
 //   NPS5_PSM_SHADER_OPT=<mask>   1 fast half exports, 2 near reads unchecked, 4 constant reads (default 7); off:
@@ -42,7 +41,7 @@ struct Job {
 	uint32_t              missing = 0;
 	ShaderModule*         base    = nullptr; // built ahead from other SPIR-V of the same record
 	uint32_t              attempt = 0; // failed builds so far
-	std::chrono::steady_clock::time_point due {}; // of the next attempt
+	Jobs::Handle          queued;      // (the state's mutex) null: between two attempts
 };
 
 // A build that fails although the MSL itself is fine (the connection to Metal's compiler service
@@ -58,16 +57,14 @@ struct State {
 	uint32_t                 opt       = 0; // ShaderFlags added to every module
 	uint32_t                 budget    = 0; // NPS5_PSM_LOOP_BUDGET (0: the default)
 	std::mutex               mutex;
-	std::condition_variable  work, done;
+	std::condition_variable  done;
 	std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules;
-	std::deque<std::shared_ptr<Job>>                            queue;
-	std::vector<std::shared_ptr<Job>>                           delayed; // retries, by Job::due
+	std::unordered_map<const ShaderModule*, std::shared_ptr<Job>> open; // asked for and not built
 	std::chrono::milliseconds                                   retry_delay {1000};
 	std::atomic<uint32_t>                                       faults {0}; // tests: builds to fail
 	std::mutex                                                  library_mutex;
 	std::unordered_map<std::string, id<MTLLibrary>>             libraries; // by text hash
 	std::string                                                 compiler;  // of prebuilt libraries
-	std::vector<std::thread> threads;
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
 };
@@ -215,6 +212,8 @@ bool LoadStored(ShaderModule& m, uint64_t& spirv, std::string& msl) {
 	return true;
 }
 
+void Queue(const std::shared_ptr<Job>& job);
+
 // True: the module is Ready or Failed. False: it stays Pending, and job is queued again.
 bool Build(const std::shared_ptr<Job>& queued) {
 	auto& s     = S();
@@ -277,13 +276,20 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			             error.c_str());
 			m.library  = nil;
 			m.function = nil;
-			job.due    = std::chrono::steady_clock::now() + s.retry_delay;
+			final      = false;
+			std::chrono::milliseconds delay {};
 			{
 				std::scoped_lock lock(s.mutex);
-				s.delayed.push_back(queued);
+				job.queued     = nullptr;
+				s.open[&m]     = queued;
+				delay          = s.retry_delay;
 			}
-			s.work.notify_one();
-			final = false;
+			const std::shared_ptr<Job> again = queued; // (a block keeps a reference as one)
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay.count() * NSEC_PER_MSEC),
+			               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				               std::scoped_lock lock(S().mutex);
+				               Queue(again);
+			               });
 		} else {
 			if (!error.empty()) {
 				m.error = error;
@@ -305,6 +311,7 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			if (!error.empty() && recorded) Cache::NoteFailed(Cache::Failed::Shader);
 			{
 				std::scoped_lock lock(s.mutex);
+				s.open.erase(&m);
 				m.state.store(error.empty() ? ShaderState::Ready : ShaderState::Failed, std::memory_order_release);
 			}
 			(error.empty() ? s.ready : s.failed)++;
@@ -314,33 +321,20 @@ bool Build(const std::shared_ptr<Job>& queued) {
 	return final;
 }
 
-void Worker() {
-	pthread_setname_np("psm-shader");
-	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -4);
+// (With the mutex held.)
+void Queue(const std::shared_ptr<Job>& job) {
 	auto& s = S();
-	for (;;) {
-		std::shared_ptr<Job> job;
-		{
-			std::unique_lock lock(s.mutex);
-			while (job == nullptr) {
-				if (s.stop) return;
-				const auto next = std::ranges::min_element(s.delayed, {}, &Job::due);
-				if (next != s.delayed.end() && (*next)->due <= std::chrono::steady_clock::now()) {
-					job = std::move(*next);
-					s.delayed.erase(next);
-				} else if (!s.queue.empty()) {
-					job = std::move(s.queue.front());
-					s.queue.pop_front();
-				} else if (next != s.delayed.end()) {
-					const auto due = (*next)->due; // (the vector may change while waiting)
-					s.work.wait_until(lock, due);
-				} else {
-					s.work.wait(lock);
-				}
-			}
-		}
-		Build(job);
-	}
+	if (s.stop) return; // (s.open keeps it)
+	s.open[job->module] = job;
+	job->queued         = Jobs::ThePool().Submit(Jobs::Need::Soon, [job] { Build(job); });
+}
+
+// The job of a module that nobody builds yet: it is the caller's now. (With the mutex held.)
+std::shared_ptr<Job> TakeOpen(const ShaderModule* module) {
+	auto&      s  = S();
+	const auto it = s.open.find(module);
+	if (it == s.open.end() || !Jobs::ThePool().Take(it->second->queued)) return nullptr;
+	return it->second;
 }
 
 } // namespace
@@ -368,9 +362,7 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 		const auto os = NSProcessInfo.processInfo.operatingSystemVersion;
 		s.compiler = "m" + std::to_string(s.math) + "-os" + std::to_string(os.majorVersion) + "." + std::to_string(os.minorVersion);
 	}
-	const auto threads = std::clamp<int64_t>(Env("NPS5_PSM_SHADER_THREADS", 4), 1, 16);
 	device.shouldMaximizeConcurrentCompilation = YES;
-	for (int64_t i = 0; i < threads; i++) s.threads.emplace_back(Worker);
 }
 
 namespace {
@@ -388,26 +380,20 @@ void KeepText(const Job& job) {
 } // namespace
 
 void ShutdownShaders() {
-	auto&                    s = S();
-	std::vector<std::thread> threads;
+	auto& s = S();
 	{
 		std::scoped_lock lock(s.mutex);
 		s.stop = true;
-		threads.swap(s.threads);
 	}
-	s.work.notify_all();
-	for (auto& t: threads) t.join();
+	Jobs::ThePool().Stop();
+	s.done.notify_all();
 	// What was still queued: its text goes to the store (about a millisecond each), so that the next
 	// start builds it ahead.
 	const auto begin = NowNs();
 	std::scoped_lock lock(s.mutex);
-	const auto keep = [&](const auto& jobs) {
-		for (const auto& job: jobs) {
-			if (NowNs() - begin < 3000000000ull) KeepText(*job);
-		}
-	};
-	keep(s.queue);
-	keep(s.delayed);
+	for (const auto& [module, job]: s.open) {
+		if (NowNs() - begin < 3000000000ull) KeepText(*job);
+	}
 }
 
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id, uint32_t flags,
@@ -443,9 +429,17 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		if (entry != nullptr && entry->ahead && !entry->live) {
 			entry->live = true;
 			first       = true;
-			ready       = entry->state.load(std::memory_order_acquire) == ShaderState::Ready;
+			ready       = entry->parked || entry->state.load(std::memory_order_acquire) == ShaderState::Ready;
 		}
-		if (entry == nullptr) {
+		if (entry != nullptr && entry->parked) {
+			entry->parked = false; // (its text is in the store, its library in Metal's cache)
+			auto job      = std::make_shared<Job>();
+			job->module   = entry.get();
+			job->missing  = missing_inputs;
+			job->spirv.assign(spirv.begin(), spirv.end());
+			if (wait) own = std::move(job);
+			else Queue(job);
+		} else if (entry == nullptr) {
 			entry         = std::make_unique<ShaderModule>();
 			entry->key    = key;
 			entry->record = record;
@@ -469,16 +463,9 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			job->base    = base;
 			job->spirv.assign(spirv.begin(), spirv.end());
 			if (wait) own = std::move(job);
-			else s.queue.push_back(std::move(job));
+			else Queue(job);
 		} else if (wait && entry->state.load(std::memory_order_acquire) == ShaderState::Pending) {
-			// Queued but not started: this thread builds it.
-			for (auto it = s.queue.begin(); it != s.queue.end(); ++it) {
-				if ((*it)->module == entry.get()) {
-					own = std::move(*it);
-					s.queue.erase(it);
-					break;
-				}
-			}
+			own = TakeOpen(entry.get()); // queued but not started: this thread builds it
 		}
 		module = entry.get();
 	}
@@ -488,23 +475,60 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	if (own != nullptr) {
 		Build(own);
 	}
-	if (!wait) {
-		if (module->state.load(std::memory_order_relaxed) == ShaderState::Pending) s.work.notify_one();
-	} else if (module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
+	if (wait && module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
 		std::unique_lock lock(s.mutex);
 		s.done.wait(lock, [&] { return s.stop || module->state.load(std::memory_order_acquire) != ShaderState::Pending; });
 	}
 	return module;
 }
 
-ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<const uint32_t> spirv, uint64_t id) {
+bool HelpShaderModule(ShaderModule* module) {
+	std::shared_ptr<Job> own;
+	{
+		std::scoped_lock lock(S().mutex);
+		own = TakeOpen(module);
+	}
+	if (own == nullptr) return false;
+	Build(own);
+	return true;
+}
+
+void RaiseShaderModule(const ShaderModule* module) {
+	auto&            s = S();
+	std::scoped_lock lock(s.mutex);
+	if (const auto it = s.open.find(module); it != s.open.end()) Jobs::ThePool().Raise(it->second->queued, Jobs::Need::Now);
+}
+
+uint32_t ParkShaderModules(const ShaderModule* only) {
+	auto&            s      = S();
+	uint32_t         parked = 0;
+	std::scoped_lock lock(s.mutex, s.library_mutex);
+	for (auto& [key, m]: s.modules) {
+		if ((only != nullptr && m.get() != only) || !m->ahead || m->kept || m->live || m->state.load(std::memory_order_acquire) != ShaderState::Ready ||
+		    m->text.Empty() || Cache::GetStore().TextBytes(m->text) == 0) {
+			continue;
+		}
+		m->parked   = true;
+		m->library  = nil;
+		m->function = nil;
+		m->state.store(ShaderState::Pending, std::memory_order_release);
+		s.libraries.erase(m->text.Hex());
+		parked++;
+	}
+	return parked;
+}
+
+ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<const uint32_t> spirv, uint64_t id, bool keep) {
 	if (record.guest == 0 || ShaderDenied(record.program)) return nullptr;
 	auto&          s     = S();
 	const uint32_t asked = Cache::FlagsOf(record.variant);
 	const auto     key   = RecordModuleKey(record, asked);
 	{
 		std::scoped_lock lock(s.mutex);
-		if (const auto it = s.modules.find(key); it != s.modules.end()) return it->second.get();
+		if (const auto it = s.modules.find(key); it != s.modules.end()) {
+			it->second->kept = it->second->kept || keep;
+			return it->second.get();
+		}
 	}
 	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
 	const auto     stored = Cache::GetStore().Find(record.Key(), TextAbi(flags));
@@ -518,7 +542,8 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	module->spirv  = have ? stored->spirv : id;
 	module->text   = have ? stored->text : Cache::TextHash {};
 	module->ahead  = true;
-	auto job       = std::make_shared<Job>();
+	module->kept   = keep;
+	auto job      = std::make_shared<Job>();
 	job->module    = module.get();
 	job->missing   = record.missing;
 	job->spirv.assign(spirv.begin(), spirv.end());

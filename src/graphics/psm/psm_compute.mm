@@ -7,9 +7,12 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_settings.h"
@@ -18,16 +21,22 @@
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
+#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/shaderBindings.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace Libs::Graphics::Psm::Compute {
 
@@ -73,54 +82,221 @@ Pipeline BuildPipeline(const ShaderModule& module, uint64_t hash) {
 	return result;
 }
 
-// Kernels built before a dispatch asked for them, by module key (PrepareKernel).
-struct Prepared {
+// Kernels built by any thread, by module key.
+struct Built {
 	std::mutex                             mutex;
+	std::condition_variable                changed; // also: a Kernel's state
 	std::unordered_map<uint64_t, Pipeline> pipelines;
+	std::unordered_set<uint64_t>           building;
+	std::atomic<uint64_t>                  live {0}; // built because a dispatch asked
 };
-Prepared& ThePrepared() {
-	static auto* prepared = new Prepared; // never destroyed: the preparing threads may outlive main()
-	return *prepared;
+Built& TheBuilt() {
+	static auto* built = new Built; // never destroyed: the building threads may outlive main()
+	return *built;
 }
 
-const Pipeline* GetPipeline(const Program& program) {
-	static std::unordered_map<const Program*, Pipeline> pipelines;
-	const auto it = pipelines.find(&program);
-	if (it != pipelines.end()) {
-		return it->second.state != nil ? &it->second : nullptr;
-	}
-	// Compute is never skipped for a pending compile: what it writes is kept for many frames.
-	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
-	                               /*wait=*/true, 0, program.info.shader_hash, program.guest_key);
-	Pipeline pipeline;
-	{
-		auto&           prepared = ThePrepared();
-		std::lock_guard lock(prepared.mutex);
-		if (const auto found = prepared.pipelines.find(module->key);
-		    program.guest_key != 0 && found != prepared.pipelines.end()) {
-			pipeline = found->second;
+// The pipeline of a module that is Ready; one thread builds it. keep: it stays for the dispatch that
+// asks for it (else only Metal's own cache on disk has it then).
+Pipeline BuildOnce(const ShaderModule& module, uint64_t hash, bool keep) {
+	auto&            b = TheBuilt();
+	std::unique_lock lock(b.mutex);
+	for (;;) {
+		if (const auto found = b.pipelines.find(module.key); found != b.pipelines.end()) {
+			return found->second;
 		}
-	}
-	const bool ready = pipeline.state != nil;
-	if (module->state.load(std::memory_order_acquire) == ShaderState::Ready &&
-	    module->function != nil) {
-		program.host.store(module, std::memory_order_release);
-		if (!ready) {
-			pipeline = BuildPipeline(*module, program.info.shader_hash);
-			g_stats.pipelines_built++;
+		if (b.building.insert(module.key).second) {
+			break;
 		}
-	} else {
-		PSM_LOG("compute shader %016" PRIx64 " failed: %s", program.info.shader_hash,
-		        module->error.c_str());
+		b.changed.wait(lock);
 	}
-	if (program.guest_key != 0) {
-		Cache::NoteKernel(module->record, ready);
-		if (pipeline.state == nil) {
+	lock.unlock();
+	const auto pipeline = BuildPipeline(module, hash);
+	lock.lock();
+	b.building.erase(module.key);
+	if (keep && pipeline.state != nil) {
+		b.pipelines.emplace(module.key, pipeline);
+	}
+	b.changed.notify_all();
+	return pipeline;
+}
+
+// A kernel that a dispatch asked for. Never moved or freed.
+struct Kernel {
+	std::atomic<PipelineState> state {PipelineState::Pending};
+	Pipeline                   pipeline; // and module: once not Pending
+	const ShaderModule*        module = nullptr;
+	Jobs::Handle               job;
+};
+
+// On a building thread.
+void BuildKernel(Kernel& kernel, const Program& program) {
+	@autoreleasepool {
+		auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+		                               /*wait=*/true, 0, program.info.shader_hash, program.guest_key);
+		Pipeline pipeline;
+		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready && module->function != nil) {
+			pipeline = program.guest_key != 0 ? BuildOnce(*module, program.info.shader_hash, true)
+			                                  : BuildPipeline(*module, program.info.shader_hash);
+			TheBuilt().live.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			PSM_LOG("compute shader %016" PRIx64 " failed: %s", program.info.shader_hash, module->error.c_str());
+		}
+		if (program.guest_key != 0 && pipeline.state == nil) {
 			Cache::NoteFailed(Cache::Failed::Kernel);
 		}
+		kernel.pipeline = pipeline;
+		kernel.module   = module;
+		auto& b         = TheBuilt();
+		{
+			std::scoped_lock lock(b.mutex);
+			kernel.state.store(pipeline.state != nil ? PipelineState::Ready : PipelineState::Failed,
+			                   std::memory_order_release);
+		}
+		b.changed.notify_all();
 	}
-	const auto& stored = pipelines.emplace(&program, pipeline).first->second;
-	return stored.state != nil ? &stored : nullptr;
+}
+
+// The kernel of a program; the first time it is asked for, its build starts.
+Kernel& AskKernel(const Program& program) {
+	static std::unordered_map<const Program*, std::unique_ptr<Kernel>> kernels;
+	auto& slot = kernels[&program];
+	if (slot != nullptr) {
+		return *slot;
+	}
+	slot         = std::make_unique<Kernel>();
+	auto& kernel = *slot;
+	// (Its record goes to the journal now, whatever happens to the build.)
+	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+	                               /*wait=*/false, 0, program.info.shader_hash, program.guest_key);
+	bool  ready  = false;
+	if (program.guest_key != 0 && module->state.load(std::memory_order_acquire) == ShaderState::Ready) {
+		auto&            b = TheBuilt();
+		std::scoped_lock lock(b.mutex);
+		if (const auto found = b.pipelines.find(module->key); found != b.pipelines.end()) {
+			kernel.pipeline = found->second;
+			kernel.module   = module;
+			ready           = true;
+		}
+	}
+	if (program.guest_key != 0) {
+		Cache::NoteKernel(module->record, ready || module->warm.load(std::memory_order_relaxed));
+	}
+	if (ready) {
+		kernel.state.store(PipelineState::Ready, std::memory_order_release);
+	} else {
+		kernel.job = Jobs::ThePool().Submit(Jobs::Need::Now, [&kernel, &program] { BuildKernel(kernel, program); });
+	}
+	return kernel;
+}
+
+// --- a dispatch whose kernel is not built yet ---------------------------------------------------
+
+// NPS5_PSM_COMPUTE_BUDGET_MS (default 6): what a frame waits for dispatches it can do without.
+KernelBudget& Budget() {
+	static auto* budget = new KernelBudget(
+	    static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_COMPUTE_BUDGET_MS", 6), 0)) * 1000000u);
+	return *budget;
+}
+
+uint64_t Frame() {
+	return GetCounters().presents.load(std::memory_order_relaxed);
+}
+
+struct Picture {
+	uint64_t address = 0, shape = 0, pixels = 0;
+};
+
+// NPS5_PSM_COMPUTE_SKIP=1 (default 0: every dispatch waits for its kernel).
+bool MaySkip() {
+	static const bool on = EnvBool("NPS5_PSM_COMPUTE_SKIP", false);
+	return on;
+}
+
+// The images a dispatch writes. True: it writes nothing else, and reads none of them.
+bool PicturesOnly(const Program& program, const StagePrep& prep, std::vector<Picture>& out) {
+	namespace IR     = ShaderRecompiler::IR;
+	const auto& info = program.info.info;
+	out.clear();
+	const auto images = std::min(info.images.size(), prep.resources.images.size());
+	bool       only   = images == info.images.size() && !info.uses_dma && !info.bda_writes &&
+	            !program.info.has_address_writes &&
+	            IR::FindBinding(program.info.bindings, IR::DescriptorBindingKind::Gds) == nullptr;
+	for (const auto& buffer: info.buffers) {
+		only = only && !buffer.written && !buffer.atomic;
+	}
+	const auto descriptor = [&](size_t i) {
+		ShaderTextureResource t;
+		std::copy_n(prep.resources.images[i].dwords.begin(), 8, t.fields);
+		return t;
+	};
+	for (size_t i = 0; i < images; i++) {
+		const auto& image = info.images[i];
+		if (!image.written && !image.atomic) {
+			only = only && !image.bindless;
+			continue;
+		}
+		const auto t = descriptor(i);
+		only         = only && !image.atomic && !image.read && !image.bindless;
+		out.push_back({t.Base40(), (uint64_t {t.fields[1]} << 32u | t.fields[2]) ^ (uint64_t {t.fields[3]} * 0x9e3779b97f4a7c15ull),
+		               uint64_t {t.Width5() + 1u} * (t.Height5() + 1u)});
+	}
+	for (size_t i = 0; i < images && only; i++) {
+		if (!info.images[i].written) {
+			const auto address = descriptor(i).Base40();
+			only = std::none_of(out.begin(), out.end(), [&](const Picture& p) { return p.address == address; });
+		}
+	}
+	return only && !out.empty();
+}
+
+// Whether this frame can do without the dispatch (KernelBudget).
+bool MayLeaveOut(const std::vector<Picture>& pictures, uint64_t frame) {
+	return std::all_of(pictures.begin(), pictures.end(), [&](const Picture& p) {
+		       return p.pixels >= KernelBudget::SmallPixels && Budget().EveryFrame(p.address, p.shape, frame);
+	       });
+}
+
+// Waits for a kernel: while the frame's budget lasts if the frame can do without it, else until it
+// is built (what it writes may be kept for many frames, be read by the CPU or hold arguments). The
+// card shows meanwhile (psm_cache_card.mm).
+PipelineState WaitKernel(Kernel& kernel, const Program& program, bool may_leave_out) {
+	auto state = kernel.state.load(std::memory_order_acquire);
+	if (state != PipelineState::Pending) {
+		return state;
+	}
+	constexpr uint64_t Longest = 30'000'000'000ull; // Metal's compiler is gone
+	const auto         frame   = Frame();
+	const auto         limit   = may_leave_out ? Budget().RemainingNs(frame) : Longest;
+	const auto         begin   = Jobs::Waits::Now();
+	uint64_t           waited  = 0;
+	{
+		Jobs::WaitScope  waiting;
+		auto&            b = TheBuilt();
+		std::unique_lock lock(b.mutex);
+		while ((state = kernel.state.load(std::memory_order_acquire)) == PipelineState::Pending && waited < limit) {
+			b.changed.wait_for(lock, std::chrono::nanoseconds(std::min<uint64_t>(limit - waited, 20'000'000u)));
+			if (Jobs::ThePool().Dropped(kernel.job)) { // shutting down
+				break;
+			}
+			waited = Jobs::Waits::Now() - begin;
+		}
+	}
+	waited = Jobs::Waits::Now() - begin;
+	Budget().Spend(frame, waited);
+	g_stats.wait_ns += waited;
+	static uint32_t logged = 0;
+	if (waited > 500'000'000u && logged++ < 64) {
+		PSM_LOG("compute: waited %llu ms for cs %016" PRIx64, static_cast<unsigned long long>(waited / 1000000u),
+		        program.info.shader_hash);
+	}
+	return state;
+}
+
+void NotePictures(const std::vector<Picture>& pictures) {
+	const auto frame = Frame();
+	for (const auto& p: pictures) {
+		Budget().NoteWrite(p.address, p.shape, frame);
+	}
 }
 
 // A dispatch the recompiler proved to be a plain fill of a whole buffer with one dword
@@ -467,16 +643,30 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		std::copy_n(counts, 3, input.dispatch_threads_num);
 		std::copy_n(input.workgroup_counts, 3, counts);
 	}
-	const auto* pipeline = GetPipeline(*program);
-	if (pipeline == nullptr) {
-		g_stats.no_pipeline++;
-		if (LogFrame()) {
-			LogDispatch(*program, prep, "NO PIPELINE", counts, nullptr);
+	static std::vector<Picture> pictures;
+	const bool                  pictures_only = MaySkip() && PicturesOnly(*program, prep, pictures);
+	auto&                       kernel        = AskKernel(*program);
+	if (kernel.state.load(std::memory_order_acquire) != PipelineState::Ready) [[unlikely]] {
+		const auto state = WaitKernel(kernel, *program, pictures_only && MayLeaveOut(pictures, Frame()));
+		if (state != PipelineState::Ready) {
+			if (state == PipelineState::Pending) {
+				g_stats.left_out++;
+				NotePictures(pictures); // (asked for: the next frame may go without it too)
+			} else {
+				g_stats.no_pipeline++;
+			}
+			if (LogFrame()) {
+				LogDispatch(*program, prep, state == PipelineState::Pending ? "NOT BUILT YET" : "NO PIPELINE", counts,
+				            nullptr);
+			}
+			return;
 		}
-		return;
 	}
-	const auto& module = *static_cast<const ShaderModule*>(
-	    program->host.load(std::memory_order_acquire));
+	const auto* pipeline = &kernel.pipeline;
+	const auto& module   = *kernel.module;
+	if (program->host.load(std::memory_order_relaxed) == nullptr) {
+		program->host.store(const_cast<ShaderModule*>(kernel.module), std::memory_order_release);
+	}
 	const uint64_t threads = pipeline->group.width * pipeline->group.height * pipeline->group.depth;
 	if (!gpu_counts && !Plausible(counts, threads)) {
 		LogRefused(program->info.shader_hash, counts, indirect ? "indirect" : "direct");
@@ -570,6 +760,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	if (!pictures.empty()) {
+		NotePictures(pictures);
+	}
 	if (timed) [[unlikely]] {
 		EndDispatch();
 	}
@@ -584,28 +777,32 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 }
 
 Stats GetStats() noexcept {
-	return g_stats;
+	auto stats            = g_stats;
+	stats.pipelines_built = TheBuilt().live.load(std::memory_order_relaxed);
+	return stats;
 }
 
 void SetDispatchHook(DispatchHook hook) {
 	g_dispatch_hook = hook;
 }
 
+// (One that fails: the dispatch builds and reports it.)
 bool PrepareKernel(const ShaderModule& module) {
-	auto& prepared = ThePrepared();
-	{
-		std::lock_guard lock(prepared.mutex);
-		if (prepared.pipelines.contains(module.key)) {
-			return true;
-		}
-	}
-	const auto pipeline = BuildPipeline(module, module.record.program);
-	if (pipeline.state == nil) {
-		return false; // the dispatch builds and reports it
-	}
-	std::lock_guard lock(prepared.mutex);
-	prepared.pipelines.emplace(module.key, pipeline);
-	return true;
+	return BuildOnce(module, module.record.program, true).state != nil;
+}
+
+bool WarmKernel(const ShaderModule& module) {
+	const bool built = BuildOnce(module, module.record.program, false).state != nil;
+	module.warm.store(built, std::memory_order_relaxed);
+	return built;
+}
+
+bool SkipsDispatches() noexcept {
+	return MaySkip();
+}
+
+void NoteDrawTarget(uint64_t address) {
+	Budget().NoteWrite(address, KernelBudget::AnyDraw, Frame());
 }
 
 void Shutdown() {}

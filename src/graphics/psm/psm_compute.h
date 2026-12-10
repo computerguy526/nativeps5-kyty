@@ -34,8 +34,10 @@ struct DispatchArgs {
 	uint64_t submit_id = 0;
 };
 
-// GPU thread. Ends any render/blit encoder. Waits for the pipeline's first compile (compute is
-// never skipped for a pending compile). RenderExecutor::DispatchDirect/DispatchIndirect call it.
+// GPU thread. Ends any render/blit encoder. The kernel is built on the pool (psm_jobs.h); until it is
+// built the dispatch waits. NPS5_PSM_COMPUTE_SKIP=1: it is left out of a frame when all it writes are
+// large pictures that are made anew every frame (KernelBudget), after NPS5_PSM_COMPUTE_BUDGET_MS of
+// waiting in that frame. RenderExecutor::DispatchDirect/DispatchIndirect call it.
 void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args);
 
 // Guest group counts above this in any axis are refused (a garbage indirect count can hang the
@@ -48,6 +50,7 @@ inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
 	         no_pipeline = 0, pipelines_built = 0, surface_fills = 0;
+	uint64_t left_out = 0, wait_ns = 0; // dispatches whose kernel was not built yet; waited for those
 };
 [[nodiscard]] Stats GetStats() noexcept;
 
@@ -60,6 +63,13 @@ void SetDispatchHook(DispatchHook hook);
 
 // Builds and keeps the pipeline of a kernel a dispatch will ask for (psm_cache_prepare.h). Any thread.
 bool PrepareKernel(const ShaderModule& module);
+// Builds one that a dispatch may ask for, for Metal's cache on disk only: it costs no memory.
+bool WarmKernel(const ShaderModule& module);
+
+// With NPS5_PSM_COMPUTE_SKIP=1: a draw renders into the memory at `address` (KernelBudget). The thread
+// that records draws.
+[[nodiscard]] bool SkipsDispatches() noexcept;
+void               NoteDrawTarget(uint64_t address);
 
 #ifdef __OBJC__
 // Encodes a driver kernel (fills, copies, detiling helpers share it): the cached pipeline of a

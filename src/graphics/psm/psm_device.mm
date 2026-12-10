@@ -308,7 +308,8 @@ void PerfLine() {
 	if (Upscale::FormatStats(line, sizeof(line)) > 0) {
 		std::fprintf(stderr, "[psm] metalfx: %s\n", line);
 	}
-	Cache::NoteSkipped(draw.skipped_compiling, draw.pipeline_wait_ns);
+	Cache::NoteSkipped(draw.skipped_compiling + (compute.left_out - prev_compute.left_out),
+	                   draw.pipeline_wait_ns + (compute.wait_ns - prev_compute.wait_ns));
 	Cache::Report();
 	prev_compute         = compute;
 	prev_pass            = pass;
@@ -607,9 +608,9 @@ void InitDevice() {
 	InitShaders(g.device, cache_dir);
 	if (Cache::IsOpen()) {
 		InitPipelines(cache_dir.c_str());
-		Cache::StartPrepare(Compute::PrepareKernel, Cache::PipelineListLoader());
-		Cache::StartCard();
+		Cache::StartPrepare(Compute::PrepareKernel, Cache::PipelineListLoader(), Compute::WarmKernel);
 	}
+	Cache::StartCard();
 	StartWatchdog();
 	g.ready = true;
 }

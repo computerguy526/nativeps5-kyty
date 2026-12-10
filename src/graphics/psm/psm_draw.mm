@@ -9,11 +9,13 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -366,6 +368,8 @@ bool WaitModule(const ShaderModule* module, int64_t wait_ns) {
 		auto&          d     = D();
 		const uint64_t begin = NowNs();
 		// Built until then, or Metal's compiler is gone: nothing more to wait for.
+		Jobs::WaitScope waiting;
+		RaiseShaderModule(module);
 		const uint64_t limit = wait_ns < 0 ? uint64_t {30} * 1000000000u : static_cast<uint64_t>(wait_ns);
 		while (pending() && NowNs() - begin < limit) {
 			usleep(100);
@@ -1197,10 +1201,18 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;
 	// How long this draw may wait, in ns (< 0: until it is built).
-	Budget().NoteTarget(pass.color_mask != 0
-	                        ? pass.color[std::countr_zero(pass.color_mask)].surface.address
-	                        : pass.depth.surface.address,
-	                    d.frame);
+	const bool other_target = Budget().NoteTarget(
+	    pass.color_mask != 0 ? pass.color[std::countr_zero(pass.color_mask)].surface.address
+	                         : pass.depth.surface.address,
+	    d.frame);
+	if (other_target && Compute::SkipsDispatches()) [[unlikely]] {
+		for (uint32_t mask = pass.color_mask; mask != 0; mask &= mask - 1u) {
+			Compute::NoteDrawTarget(pass.color[std::countr_zero(mask)].surface.address);
+		}
+		if (pass.depth.bound) {
+			Compute::NoteDrawTarget(pass.depth.surface.address);
+		}
+	}
 	const bool must_wait = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0);
 	const auto wait_ns   = [&]() -> int64_t {
 		if (FixedWaitMs() != NoFixedWait) {

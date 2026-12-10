@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 
@@ -23,8 +24,9 @@ using KernelBuilder = bool (*)(const ShaderModule& module);
 // A pipeline list: records no session of this player made, and the programs of its shaders (any
 // thread; nullopt: the game's files have not that shader).
 struct ListedProgram {
-	std::span<const uint32_t> spirv; // never freed
-	uint64_t                  id = 0, guest_key = 0;
+	std::span<const uint32_t>   spirv;
+	uint64_t                    id = 0, guest_key = 0;
+	std::shared_ptr<const void> owner; // of spirv (null: it is never freed)
 };
 struct ListInput {
 	Records                                                          records;
@@ -32,20 +34,24 @@ struct ListInput {
 };
 using ListLoader = std::function<ListInput()>;
 
-// After Cache::Open, InitShaders and InitPipelines: starts the threads. list (runs on one of them):
-// what to build besides the journal.
-void StartPrepare(KernelBuilder kernel, ListLoader list = {});
-// The KYPLST1 list NPS5_PSM_LIST names, its shaders from the game's files; empty without it
-// (psm_cache_translate.cpp).
+// After Cache::Open, InitShaders and InitPipelines: the journal's records are built on the pool
+// (psm_jobs.h) and stay in memory. list (on a thread of its own): what is built behind them, beside
+// the game, its kernels first and by `warm`; none of that stays in memory.
+void StartPrepare(KernelBuilder kernel, ListLoader list = {}, KernelBuilder warm = nullptr);
+// The KYPLST1 list NPS5_PSM_LIST names (1: the launcher's, KYTY_PIPELINE_LIST), its shaders from the
+// game's files; empty without it (psm_cache_translate.cpp).
 [[nodiscard]] ListLoader PipelineListLoader();
-// Until everything is built, or NPS5_PSM_PREPARE_WAIT_S (wait_ms < 0) / wait_ms. For the CP
-// thread's first draw; never the main thread. True: done.
+// Until the journal's records of the scene the game starts in are built (NPS5_PSM_PREPARE_ALL=1: all
+// of the journal's), or NPS5_PSM_PREPARE_WAIT_S (wait_ms < 0) / wait_ms. For the CP thread's first
+// draw; never the main thread. True: done.
 bool WaitPrepared(int64_t wait_ms = -1);
+bool WaitListed(int64_t wait_ms); // everything, the list's too (tools, tests)
 void StopPrepare(); // what is being built is finished, the rest is left
-// done of total; running. For the card.
+// done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
 
-// The "PREPARING SHADERS" card over the game's window while that runs (psm_cache_card.mm).
+// The card over the game's window (psm_cache_card.mm): "PREPARING SHADERS" while that runs,
+// "COMPILING SHADERS" while the game waits for builds.
 void StartCard();
 
 } // namespace Libs::Graphics::Psm::Cache
