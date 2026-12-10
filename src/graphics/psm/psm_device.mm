@@ -3,6 +3,7 @@
 
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_shader.h"
@@ -406,6 +407,7 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 	}
 	g.render = [CommandBuffer() renderCommandEncoderWithDescriptor:descriptor];
 	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
+	DumpPassBegin(descriptor);
 	if (g.hooks_sync) {
 		Sync::OnRenderEncoderBegin(g.render);
 	}
@@ -419,6 +421,7 @@ void EndRenderPass() {
 		}
 		[g.render endEncoding];
 		g.render = nil;
+		DumpPassEnd(g.cb);
 	}
 }
 
