@@ -151,7 +151,11 @@ void TestResolve() {
 	(void)M::Resolve(Base + 4096, 8 * MB);
 	CHECK(M::GetStats().windows_made == made); // cached
 	const auto c = M::Resolve(Base + 15 * MB, 4 * MB); // over a window border
-	CHECK(c && c.size == 4 * MB && c.buffer != a.buffer);
+	CHECK(c && c.size == 4 * MB && c.offset + c.size <= c.buffer.length);
+	// one buffer for each page: the window over the border replaced the one before it
+	CHECK(M::Resolve(Base + 64, 1024).gpu_address + 15 * MB - 64 == c.gpu_address);
+	CHECK(M::Resolve(Base + 18 * MB, 16).buffer == c.buffer);
+	CHECK(a.buffer.length != 0 && a.buffer != c.buffer); // still there for the open tick
 	const auto c2 = M::Resolve(Base + 15 * MB + 4096, 3 * MB);
 	CHECK(c2.buffer == c.buffer);
 	const auto d = M::Resolve(Base + 38 * MB, 6 * MB); // over two separate mappings
@@ -164,6 +168,79 @@ void TestResolve() {
 	CHECK(f && f.size == 16);
 	CHECK(M::GpuAddress(Base + 49 * MB) == 0);
 	CHECK(M::Null() && M::Null().gpu_address != 0);
+}
+
+// Every page has one buffer, whatever ranges were asked for and in what order.
+void TestOneBuffer(Gpu& gpu) {
+	const uint64_t at = Base + (uint64_t {12} << 30u), bytes = 512 * MB;
+	MapGuest(at, 200 * MB);
+	MapGuest(at + 200 * MB, 56 * MB); // same run, another mapping
+	MapGuest(at + 260 * MB, bytes - 260 * MB);
+	uint64_t seed = 12345;
+	const auto next = [&] { return seed = seed * 6364136223846793005ull + 1442695040888963407ull, seed >> 33u; };
+	struct Range {
+		uint64_t address, size;
+	};
+	std::vector<Range> ranges;
+	for (int i = 0; i < 400; i++) {
+		const uint64_t size = i % 10 == 0 ? 1 + next() % (20 * MB) : 1 + next() % 65536;
+		ranges.push_back({at + next() % (bytes - 1), size});
+		(void)M::Resolve(ranges.back().address, size);
+		if (i % 50 == 0) {
+			(void)M::BdaPageTable();
+			g_done = g_tick.fetch_add(1);
+			M::FrameEnd();
+		}
+		if (i == 200) { // a hole comes and goes
+			UnmapGuest(at + 100 * MB, 3 * MB);
+			MapGuest(at + 100 * MB, 3 * MB);
+		}
+	}
+	(void)M::BdaPageTable();
+	bool same = true, inside = true, table = true;
+	for (const auto& r: ranges) (void)M::Resolve(r.address, r.size);
+	const auto made = M::GetStats().windows_made;
+	for (const auto& r: ranges) {
+		const auto ref = M::Resolve(r.address, r.size);
+		if (!ref) continue; // in the hole
+		inside &= ref.offset + ref.size <= ref.buffer.length;
+		same &= M::GpuAddress(r.address) == ref.gpu_address &&
+		        M::GpuAddress(r.address + ref.size - 1) == ref.gpu_address + ref.size - 1;
+		const uint64_t page = r.address >> 14u;
+		table &= M::g_bda_table[page] == M::GpuAddress(page << 14u);
+	}
+	CHECK(same && inside && table);
+	CHECK(M::GetStats().windows_made == made); // settled
+	CHECK(M::GetStats().alias_ranges == 0 && M::GetStats().window_merges > 0);
+	uint64_t end = 0;
+	bool     apart = true;
+	for (const auto& [base, w]: M::g_windows) {
+		apart &= base == w->base && base >= end && w->end > base;
+		end = w->end;
+	}
+	CHECK(apart);
+	for (uint64_t p = at >> 14u; p < (at + bytes) >> 14u; p++) {
+		const uint64_t entry = M::g_bda_table[p];
+		table &= entry == 0 || entry == M::GpuAddress(p << 14u);
+	}
+	CHECK(table);
+	// Written as part of a range over a border, read through a range inside one window and through
+	// a pointer: the newest bytes, every time (two buffers over the pages would read old ones).
+	if (gpu.copy == nil) return;
+	const uint64_t src = Base + 22 * MB, out = Base + 24 * MB, over = at + 16 * MB - 65536;
+	bool           fresh = true;
+	for (uint32_t i = 0; i < 40; i++) {
+		Fill(src, 131072, i * 100000);
+		gpu.Copy(src, over, 131072);
+		gpu.Copy(over + 65536, out, 4096);
+		fresh &= Is(out, 4096, i * 100000 + 16384);
+		uint32_t v[2] {};
+		gpu.Bda(over + 65536, 1, v, out + 65536);
+		fresh &= v[0] == i * 100000 + 16384;
+	}
+	CHECK(fresh);
+	UnmapGuest(at, 256 * MB);
+	UnmapGuest(at + 260 * MB, bytes - 260 * MB);
 }
 
 void TestGpuCopy(Gpu& gpu) {
@@ -493,7 +570,7 @@ void ResidencySpeed(const char* what, M::ResidencyClass cls) {
 } // namespace
 
 PSM_TEST(guest_memory) {
-	constexpr uint64_t arena = uint64_t {16} << 30u;
+	constexpr uint64_t arena = uint64_t {32} << 30u;
 	void* p = mmap(nullptr, arena, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
 	PSM_CHECK(p != MAP_FAILED);
 	Guest::g_bias = reinterpret_cast<uint64_t>(p) - Base;
@@ -532,6 +609,7 @@ PSM_TEST(guest_memory) {
 	const auto after_bda = Footprint();
 	ResidencySpeed("static, with the BDA table", M::ResidencyClass::Static);
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
+	TestOneBuffer(gpu);
 	TestUpload(gpu);
 	TestThreads();
 	Speed();

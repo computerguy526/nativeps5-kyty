@@ -1,9 +1,12 @@
 // psm: guest memory on the GPU without copies (psm_memory.h).
 //
-// Windows. Guest memory is reached through no-copy MTLBuffers over 16 MiB aligned pieces
-// ("slot windows"), cut to the contiguous run of mapped guest memory they lie in, so a hole never
-// gets into a buffer and nothing is ever zero-filled or copied. A range that crosses a slot border
-// gets a window of its own (2 MiB aligned). Each window is made over a private read-write
+// Windows. Guest memory is reached through no-copy MTLBuffers over 16 MiB aligned pieces, cut to the
+// contiguous run of mapped guest memory they lie in, so a hole never gets into a buffer and nothing
+// is ever zero-filled or copied. Windows never overlap: Metal 3 gives no way to make pages the GPU
+// wrote through one MTLBuffer visible through another over the same pages (measured: no barrier,
+// fence or event does), so every guest page has exactly one buffer, the same for bindings, BDA
+// pointers and copies. A range that crosses a window border replaces the windows it touches by one
+// larger window; the old ones live until the open tick completed. Each window is made over a private read-write
 // mach_vm_remap of the guest view: one call whatever number of mappings the range spans, and the
 // page watch of the guest view (a store trap) never gets in the way of making a buffer.
 //
@@ -47,7 +50,7 @@ constexpr uint64_t AddressLimit  = uint64_t {1} << 40u;
 constexpr uint32_t SlotBits      = 24; // 16 MiB windows
 constexpr uint64_t SlotBytes     = uint64_t {1} << SlotBits;
 constexpr uint64_t SlotCount     = AddressLimit >> SlotBits;
-constexpr uint64_t CrossAlign    = uint64_t {2} << 20u;
+constexpr uint64_t AbsorbBytes   = uint64_t {1} << 30u; // a merge takes neighbours in up to this size
 constexpr uint32_t RegionBits    = 22; // 4 MiB of versions and watches
 constexpr uint64_t RegionBytes   = uint64_t {1} << RegionBits;
 constexpr uint64_t RegionCount   = AddressLimit >> RegionBits;
@@ -101,7 +104,7 @@ bool ProtectGuest(uint64_t address, uint64_t size, bool writable) noexcept {
 struct AtomicStats {
 	std::atomic<uint64_t> resolves {0}, resolve_fast {0}, resolve_failed {0}, clamped {0};
 	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
-	    window_ns {0};
+	    window_ns {0}, window_merges {0}, alias_ranges {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
@@ -251,19 +254,18 @@ void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) {
 struct Window {
 	uint64_t      base = 0, end = 0; // guest
 	uint64_t      gpu  = 0;
-	uint64_t      tick = 0;          // retired: the last tick that may use it
+	uint64_t      tick = 0; // retired: the last tick that may use it
 	id<MTLBuffer> buffer;
-	Window*       next  = nullptr;   // slot windows: the next one starting in the slot
-	bool          cross = false;
+	bool          alias = false; // over pages that also have another buffer (counted: alias_ranges)
 };
 
-UnfairLock           g_win_lock;
-Window*              g_slots[SlotCount]; // under g_win_lock
-std::vector<Window*> g_cross;            // windows over slot borders
-Window*              g_mru[4] {};
-uint32_t             g_mru_next = 0;
-std::vector<Window*> g_retired; // in tick order
-std::vector<uint64_t> g_remap_slots; // slots whose window an unmap cut, to be made again for BDA
+UnfairLock                  g_win_lock;
+std::map<uint64_t, Window*> g_windows;           // by base, never overlapping; under g_win_lock
+Window*                     g_slots[SlotCount];  // the window last found for each 16 MiB of addresses
+std::vector<Window*>        g_alias;             // the exceptions (a union past g_max_union)
+std::vector<Window*>        g_retired;
+std::vector<std::pair<uint64_t, uint64_t>> g_remap; // what an unmap left of windows: make again for BDA
+uint64_t                    g_max_union = uint64_t {8} << 30u;
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_refused; // ranges no buffer could be made of -> map generation
 
 id<MTLDevice>       g_device;
@@ -295,6 +297,7 @@ bool                  g_bda_eager      = true;
 uint64_t              g_bda_max        = 0;
 uint64_t              g_bda_generation = 0;
 bool                  g_bda_scan       = true; // once a frame
+bool                  g_bda_live       = false; // GPU work may be reading the table
 std::vector<uint64_t> g_bda_todo; // guest addresses of pieces without a window (untouched so far)
 size_t                g_bda_cursor = 0;
 constexpr uint32_t    BdaScanPerFrame = 32;
@@ -311,9 +314,9 @@ void BdaUseChunk(uint64_t chunk) {
 	g_bda_dirty             = true;
 }
 
-// Publishes (or with `gone` takes back) a slot window's pages. g_win_lock held.
+// Publishes (or with `gone` takes back) a window's pages. g_win_lock held.
 void BdaWindow(const Window& w, bool gone) {
-	if (g_bda_table == nullptr || w.cross) return;
+	if (g_bda_table == nullptr || w.alias) return;
 	const uint64_t first = w.base >> HostPageBits, last = w.end >> HostPageBits;
 	for (uint64_t page = first; page < last; page++) {
 		const uint64_t chunk = page * sizeof(uint64_t) / BdaChunkBytes;
@@ -336,8 +339,8 @@ void BdaWindow(const Window& w, bool gone) {
 	}
 }
 
-// A no-copy buffer over guest [lo, hi) (host-page aligned, mapped). g_win_lock held.
-Window* MakeWindow(uint64_t lo, uint64_t hi, bool cross) {
+// A no-copy buffer over guest [lo, hi) (host-page aligned, mapped), in no list yet. g_win_lock held.
+Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	const auto key = std::make_pair(lo, hi);
 	if (!g_refused.empty()) {
 		const auto it = g_refused.find(key);
@@ -382,16 +385,13 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool cross) {
 	w->end    = hi;
 	w->gpu    = buffer.gpuAddress;
 	w->buffer = buffer;
-	w->cross  = cross;
-	if (cross) {
-		g_cross.push_back(w);
-	} else {
-		auto*& slot = g_slots[lo >> SlotBits];
-		w->next     = slot;
-		slot        = w;
+	w->alias  = alias;
+	AddResident(buffer, ResidencyClass::Static);
+	if (!alias) {
+		// Committed work may read the page table as it changes: the memory is resident first.
+		if (g_bda_live) CommitResidency();
 		BdaWindow(*w, false);
 	}
-	AddResident(buffer, ResidencyClass::Static);
 	Add(g_stats.windows);
 	Add(g_stats.windows_made);
 	Add(g_stats.window_bytes, size);
@@ -402,9 +402,9 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool cross) {
 // Takes a window out of use; its buffer lives until `tick` completed. g_win_lock held; the caller
 // has unlinked it.
 void RetireWindow(Window* w) {
-	BdaWindow(*w, true);
-	for (auto& m: g_mru) {
-		if (m == w) m = nullptr;
+	BdaWindow(*w, true); // only entries no newer window has replaced
+	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
+		if (g_slots[slot] == w) g_slots[slot] = nullptr;
 	}
 	w->tick = Tick();
 	g_retired.push_back(w);
@@ -417,69 +417,94 @@ bool Holds(const Window* w, uint64_t address, uint64_t end) noexcept {
 	return w != nullptr && address >= w->base && end <= w->end;
 }
 
-// The slot window holding guest `address`, made when missing. g_win_lock held.
-Window* SlotWindow(uint64_t address) {
-	for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
-		if (Holds(w, address, address + 1)) return w;
+// The first window that ends behind `address`.
+std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
+	auto it = g_windows.upper_bound(address);
+	if (it != g_windows.begin() && std::prev(it)->second->end > address) --it;
+	return it;
+}
+
+// The window over all of [lo, hi) (host-page aligned, mapped) and of every window that overlaps it,
+// which it replaces. Null: no buffer can be made of that much. g_win_lock held.
+Window* CoverWindow(uint64_t lo, uint64_t hi) {
+	auto     first = FirstBehind(lo), last = first;
+	uint64_t merged = 0;
+	for (; last != g_windows.end() && last->first < hi; ++last) {
+		lo = std::min(lo, last->second->base);
+		hi = std::max(hi, last->second->end);
+		merged++;
 	}
-	uint64_t run_base = 0, run_end = 0;
-	if (!FindRun(address, run_base, run_end)) return nullptr;
-	const uint64_t slot = Down(address, SlotBytes);
-	const uint64_t lo   = std::max(slot, Down(run_base, HostPage));
-	const uint64_t hi   = std::min(slot + SlotBytes, Up(run_end, HostPage));
-	return MakeWindow(lo, hi, false);
+	if (merged != 0) {
+		// Neighbours come along up to twice the size, so that ranges walking over many borders make
+		// a few growing windows and not one for each border.
+		const uint64_t limit = std::min(AbsorbBytes, (hi - lo) * 2);
+		for (bool grew = true; grew;) {
+			grew = false;
+			if (first != g_windows.begin()) {
+				const auto* w = std::prev(first)->second;
+				if (w->end == lo && hi - w->base <= limit) {
+					lo   = w->base;
+					grew = true;
+					--first;
+					merged++;
+				}
+			}
+			if (last != g_windows.end() && last->first == hi && last->second->end - lo <= limit) {
+				hi   = last->second->end;
+				grew = true;
+				++last;
+				merged++;
+			}
+		}
+	}
+	if (hi - lo > g_max_union) return nullptr;
+	auto* w = MakeWindow(lo, hi, false);
+	if (w == nullptr) return nullptr;
+	for (auto it = first; it != last;) {
+		RetireWindow(it->second);
+		it = g_windows.erase(it);
+	}
+	g_windows[lo] = w;
+	Add(g_stats.window_merges, merged);
+	return w;
 }
 
 // The window holding [address, +size); size is cut to the mapping. g_win_lock held.
 Window* FindWindow(uint64_t address, uint64_t& size) {
 	if (address == 0 || address >= AddressLimit || size == 0) return nullptr;
-	uint64_t end = size < AddressLimit - address ? address + size : AddressLimit;
-	for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
-		if (Holds(w, address, end)) {
-			Add(g_stats.resolve_fast);
-			return w;
-		}
-	}
-	for (auto* m: g_mru) {
-		if (Holds(m, address, end)) {
-			Add(g_stats.resolve_fast);
-			return m;
-		}
+	uint64_t end    = size < AddressLimit - address ? address + size : AddressLimit;
+	auto*&   cached = g_slots[address >> SlotBits];
+	if (Holds(cached, address, end)) {
+		Add(g_stats.resolve_fast);
+		return cached;
 	}
 	uint64_t run_base = 0, run_end = 0;
 	if (!FindRun(address, run_base, run_end)) return nullptr;
-	uint64_t limit = std::min(run_end, address + g_max_window);
+	const uint64_t limit = std::min(run_end, address + g_max_window);
 	if (end > limit) {
 		end  = limit;
 		size = end - address;
 		Add(g_stats.clamped);
 	}
-	const uint64_t slot = Down(address, SlotBytes);
-	if (end <= slot + SlotBytes) {
-		for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
-			if (Holds(w, address, end)) return w;
-		}
-		// The mapping grew since the slot's window was made: both stay.
-		const uint64_t lo = std::max(slot, Down(run_base, HostPage));
-		const uint64_t hi = std::min(slot + SlotBytes, Up(run_end, HostPage));
-		if (auto* w = MakeWindow(lo, hi, false); w != nullptr) return w;
+	if (const auto it = FirstBehind(address);
+	    it != g_windows.end() && Holds(it->second, address, end)) {
+		return cached = it->second;
 	}
-	Window* found = nullptr;
-	for (auto* w: g_cross) {
-		if (Holds(w, address, end)) {
-			found = w;
-			break;
-		}
+	for (auto* w: g_alias) {
+		if (Holds(w, address, end)) return w;
 	}
-	if (found == nullptr) {
-		const uint64_t lo = std::max(Down(address, CrossAlign), Down(run_base, HostPage));
-		const uint64_t hi = std::min(Up(end, CrossAlign), Up(run_end, HostPage));
-		found             = MakeWindow(lo, hi, true);
-		// Something in there cannot be shared: just the pages asked for.
-		if (found == nullptr) found = MakeWindow(Down(address, HostPage), Up(end, HostPage), true);
+	auto* w = CoverWindow(std::max(Down(address, SlotBytes), Down(run_base, HostPage)),
+	                      std::min(Up(end, SlotBytes), Up(run_end, HostPage)));
+	// Something in there cannot be shared: just the pages asked for (and their windows).
+	if (w == nullptr) w = CoverWindow(Down(address, HostPage), Up(end, HostPage));
+	if (w != nullptr) return cached = w;
+	// Last resort: a second buffer over pages that have one. GPU writes may be read stale.
+	w = MakeWindow(Down(address, HostPage), Up(end, HostPage), true);
+	if (w != nullptr) {
+		g_alias.push_back(w);
+		Add(g_stats.alias_ranges);
 	}
-	if (found != nullptr) g_mru[g_mru_next++ & 3u] = found;
-	return found;
+	return w;
 }
 
 // --- GPU write ticks -------------------------------------------------------------------------------
@@ -629,25 +654,20 @@ void OnUnmap(uint64_t address, uint64_t size) {
 		if (auto* r = FindRegion(base); r != nullptr) (void)ReleaseWatch(*r, base, first, last);
 	});
 	const Guard lock(g_win_lock);
-	for (uint64_t slot = lo >> SlotBits; slot <= (hi - 1) >> SlotBits; slot++) {
-		bool cut = false;
-		for (auto** link = &g_slots[slot]; *link != nullptr;) {
-			auto* w = *link;
-			if (w->base < hi && lo < w->end) {
-				*link = w->next;
-				cut |= w->base < lo || w->end > hi;
-				RetireWindow(w);
-			} else {
-				link = &w->next;
-			}
+	for (auto it = FirstBehind(lo); it != g_windows.end() && it->first < hi;) {
+		auto* w = it->second;
+		if (g_bda_table != nullptr) {
+			if (w->base < lo) g_remap.emplace_back(w->base, lo);
+			if (w->end > hi) g_remap.emplace_back(hi, w->end);
 		}
-		if (cut && g_bda_table != nullptr) g_remap_slots.push_back(slot);
+		it = g_windows.erase(it);
+		RetireWindow(w);
 	}
-	for (size_t i = 0; i < g_cross.size();) {
-		auto* w = g_cross[i];
+	for (size_t i = 0; i < g_alias.size();) {
+		auto* w = g_alias[i];
 		if (w->base < hi && lo < w->end) {
-			g_cross[i] = g_cross.back();
-			g_cross.pop_back();
+			g_alias[i] = g_alias.back();
+			g_alias.pop_back();
 			RetireWindow(w);
 		} else {
 			i++;
@@ -893,6 +913,7 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", true);
 	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
 	g_max_window = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_WINDOW_MB", 1024), device.maxBufferLength);
+	g_max_union  = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_UNION_MB", 8192), device.maxBufferLength);
 	static const char* const names[] = {"psm static", "psm dynamic"};
 	for (int i = 0; i < int(ResidencyClass::Count); i++) {
 		MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
@@ -916,20 +937,15 @@ void Shutdown() {
 	if (g_device == nil) return;
 	{
 		const Guard lock(g_win_lock);
-		for (auto& slot: g_slots) {
-			while (slot != nullptr) {
-				auto* w = slot;
-				slot    = w->next;
-				delete w;
-			}
-		}
-		for (auto* w: g_cross) delete w;
+		for (auto& [base, w]: g_windows) delete w;
+		for (auto* w: g_alias) delete w;
 		for (auto* w: g_retired) delete w;
-		g_cross.clear();
+		g_windows.clear();
+		g_alias.clear();
 		g_retired.clear();
 		g_refused.clear();
-		g_remap_slots.clear();
-		std::fill(std::begin(g_mru), std::end(g_mru), nullptr);
+		g_remap.clear();
+		std::fill(std::begin(g_slots), std::end(g_slots), nullptr);
 		g_stats.windows      = 0;
 		g_stats.window_bytes = 0;
 	}
@@ -954,6 +970,7 @@ void Shutdown() {
 	g_bda_flat       = false;
 	g_bda_dirty      = false;
 	g_bda_generation = 0;
+	g_bda_live       = false;
 	std::fill(std::begin(g_bda_chunk_used), std::end(g_bda_chunk_used), false);
 	{
 		const Guard lock(g_res_lock);
@@ -992,7 +1009,8 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
 uint64_t GpuAddress(uint64_t address) {
 	if (address == 0 || address >= AddressLimit) return 0;
 	const Guard lock(g_win_lock);
-	const auto* w = SlotWindow(address);
+	uint64_t    size = 1;
+	const auto* w    = FindWindow(address, size);
 	return w != nullptr ? w->gpu + (address - w->base) : 0;
 }
 
@@ -1069,9 +1087,7 @@ void CreateBdaTable() {
 		g_bda_table  = static_cast<uint64_t*>(g_bda_buffer.contents);
 	}
 	AddResident(g_bda_buffer, ResidencyClass::Static);
-	for (auto* slot: g_slots) {
-		for (auto* w = slot; w != nullptr; w = w->next) BdaWindow(*w, false);
-	}
+	for (const auto& [base, w]: g_windows) BdaWindow(*w, false);
 }
 
 // Whether the guest touched any page of [lo, hi): an untouched one would be filled with zeroes and
@@ -1117,11 +1133,8 @@ void BdaMapTouched() {
 			continue;
 		}
 		const uint64_t b    = std::min(Down(a, SlotBytes) + SlotBytes, end);
-		bool           have = false;
-		for (auto* w = g_slots[a >> SlotBits]; w != nullptr && !have; w = w->next) {
-			have = Holds(w, a, b);
-		}
-		if (!have) {
+		const auto     it   = FirstBehind(a);
+		if (it == g_windows.end() || !Holds(it->second, a, b)) {
 			asked++;
 			if (!Touched(a, Up(b, HostPage))) {
 				g_bda_cursor++;
@@ -1145,17 +1158,12 @@ id<MTLBuffer> BdaPageTable() {
 		g_bda_scan = false;
 		BdaMapTouched();
 	}
-	while (!g_remap_slots.empty()) {
-		const uint64_t slot = g_remap_slots.back() << SlotBits;
-		g_remap_slots.pop_back();
-		for (uint64_t at = slot; at < slot + SlotBytes;) {
-			uint64_t base = 0, end = 0;
-			if (FindRun(at, base, end)) {
-				(void)SlotWindow(at);
-				at = Up(end, HostPage);
-			} else {
-				at += HostPage;
-			}
+	while (!g_remap.empty()) {
+		const auto [lo, hi] = g_remap.back();
+		g_remap.pop_back();
+		for (uint64_t at = lo; at < hi; at = Down(at, SlotBytes) + SlotBytes) {
+			uint64_t size = std::min(hi, Down(at, SlotBytes) + SlotBytes) - at;
+			(void)FindWindow(at, size);
 		}
 	}
 	if (g_bda_dirty) {
@@ -1167,6 +1175,7 @@ id<MTLBuffer> BdaPageTable() {
 			Add(g_stats.bda_table_rebuilds);
 		}
 	}
+	g_bda_live = true;
 	return g_bda_buffer;
 }
 
@@ -1246,7 +1255,8 @@ void ScanBdaFaults() {
 				if ((bits >> b & 1u) == 0) continue;
 				Add(g_stats.bda_faults);
 				const Guard lock(g_win_lock);
-				if (SlotWindow(((word << 5u) + b) << HostPageBits) == nullptr) {
+				uint64_t size = 1;
+				if (FindWindow(((word << 5u) + b) << HostPageBits, size) == nullptr) {
 					Add(g_stats.bda_faults_unmapped);
 				}
 			}
@@ -1319,6 +1329,8 @@ Stats GetStats() noexcept {
 	PSM_COPY(windows_made);
 	PSM_COPY(windows_retired);
 	PSM_COPY(window_ns);
+	PSM_COPY(window_merges);
+	PSM_COPY(alias_ranges);
 	PSM_COPY(residency_commits);
 	PSM_COPY(residency_ns);
 	PSM_COPY(residency_count);
@@ -1350,7 +1362,7 @@ int FormatStats(char* out, int size, uint32_t frames) {
 	const auto   per = [&](uint64_t a, uint64_t b) { return double(a - b) / n; };
 	const int    len = std::snprintf(
         out, size_t(size),
-        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms) resolve %.0f/f (fast %.0f fail %.1f "
+        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
         "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
         "gpuw %.0f/f bda %lluMB f%llu",
         static_cast<unsigned long long>(now.mapped_bytes >> 20u),
@@ -1359,7 +1371,9 @@ int FormatStats(char* out, int size, uint32_t frames) {
         static_cast<unsigned long long>(now.window_bytes >> 20u),
         static_cast<unsigned long long>(now.windows_made - last.windows_made),
         static_cast<unsigned long long>(now.windows_retired - last.windows_retired),
-        double(now.window_ns - last.window_ns) * 1e-6, per(now.resolves, last.resolves),
+        double(now.window_ns - last.window_ns) * 1e-6,
+        static_cast<unsigned long long>(now.window_merges - last.window_merges),
+        static_cast<unsigned long long>(now.alias_ranges), per(now.resolves, last.resolves),
         per(now.resolve_fast, last.resolve_fast), per(now.resolve_failed, last.resolve_failed),
         per(now.clamped, last.clamped), per(now.uploads, last.uploads),
         per(now.upload_bytes, last.upload_bytes) / 1048576.0,

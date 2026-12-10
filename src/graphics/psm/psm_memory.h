@@ -92,6 +92,8 @@ bool Write(uint64_t address, const void* data, uint64_t size);
 struct Stats {
 	uint64_t resolves = 0, resolve_fast = 0, resolve_failed = 0, clamped = 0;
 	uint64_t windows = 0, window_bytes = 0, windows_made = 0, windows_retired = 0, window_ns = 0;
+	uint64_t window_merges = 0; // windows replaced by a larger one over a border
+	uint64_t alias_ranges  = 0; // second buffers over the same pages (must stay 0)
 	uint64_t residency_commits = 0, residency_ns = 0, residency_count = 0;
 	uint64_t uploads = 0, upload_bytes = 0, upload_chunks = 0;
 	uint64_t faults = 0, fault_pages = 0, watch_calls = 0, watch_pages = 0, cpu_notes = 0;
@@ -128,7 +130,9 @@ void SetUntracked(bool untracked);
 // --- guest range -> buffer ----------------------------------------------------------------------
 // One contiguous buffer holding [address, +size). A range running past its mapping is clamped
 // (ref.size < size); an unmapped address gives a nil buffer. Write access also does
-// MarkGpuWritten. Two refs of overlapping ranges may use different MTLBuffers of the same bytes.
+// MarkGpuWritten. A guest page has one MTLBuffer at a time (Metal 3 does not make GPU writes through
+// one buffer visible through another): refs of one page taken after each other name the same buffer,
+// except that a range over a window border replaces the windows it touches.
 BufferRef Resolve(uint64_t address, uint64_t size, Access access = Access::Read);
 // GPU address of one guest byte (0: not mapped).
 [[nodiscard]] uint64_t GpuAddress(uint64_t address);
