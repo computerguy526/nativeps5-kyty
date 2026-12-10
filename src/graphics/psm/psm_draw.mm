@@ -588,41 +588,6 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	PSM_LOG("%s", text);
 }
 
-// Keeps only the colour targets of `slots` (what the pixel shader exports: a slot the registers
-// still name from an earlier draw is no target, and its size must not limit the draw).
-void KeepTargets(PassInfo& pass, uint32_t slots) {
-	if ((pass.color_mask & ~slots) == 0) {
-		return;
-	}
-	uint32_t width = UINT32_MAX, height = UINT32_MAX, layers = UINT32_MAX;
-	const auto extent = [&](uint32_t w, uint32_t h, uint32_t l) {
-		width  = std::min(width, std::max(w, 1u));
-		height = std::min(height, std::max(h, 1u));
-		layers = std::min(layers, std::max(l, 1u));
-	};
-	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
-		auto& color = pass.color[slot];
-		if (color.bound && (slots & (1u << slot)) == 0) {
-			color                             = {};
-			pass.formats.color[slot]          = 0;
-			pass.formats.export_mapping[slot] = {};
-			pass.color_mask &= ~(1u << slot);
-		} else if (color.bound) {
-			extent(color.surface.width >> color.mip, color.surface.height >> color.mip,
-			       color.layer_count);
-		}
-	}
-	if (pass.depth.bound) {
-		extent(pass.depth.surface.width, pass.depth.surface.height, pass.depth.layer_count);
-	}
-	if (width != UINT32_MAX) {
-		pass.width           = width;
-		pass.height          = height;
-		pass.layers          = layers;
-		pass.formats.layered = layers > 1 ? 1 : 0;
-	}
-}
-
 // KYTY_MRT_SPLIT: the slots that write the same surface as a lower slot (one image cannot be two
 // attachments): they are drawn in a second pass.
 uint32_t AliasedSlots(const PassInfo& pass) {
@@ -639,6 +604,48 @@ uint32_t AliasedSlots(const PassInfo& pass) {
 		}
 	}
 	return out;
+}
+
+// The draw's vertices, taken straight from attribute 0 (a vertex shader without buffers can only pass
+// them on), are the corners of the whole clip space: a strip of four, or three of a rectangle or of
+// the triangle around it.
+bool CoversClipSpace(const ShaderVertexInputInfo& info, uint32_t first, uint32_t count) {
+	if (count > 4) {
+		return false;
+	}
+	const ShaderVertexInputBuffer* buffer = nullptr;
+	uint32_t                       offset = 0;
+	for (int b = 0; b < info.buffers_num && buffer == nullptr; b++) {
+		for (int a = 0; a < info.buffers[b].attr_num; a++) {
+			if (info.buffers[b].attr_indices[a] == 0) {
+				buffer = &info.buffers[b];
+				offset = info.buffers[b].attr_offsets[a];
+				break;
+			}
+		}
+	}
+	if (buffer == nullptr || buffer->stride == 0 || buffer->fetch_index != 0) {
+		return false;
+	}
+	uint32_t components = 0;
+	switch (info.resources[0].Format()) {
+		case Prospero::BufferFormat::k32_32Float: components = 2; break;
+		case Prospero::BufferFormat::k32_32_32Float: components = 3; break;
+		case Prospero::BufferFormat::k32_32_32_32Float: components = 4; break;
+		default: return false;
+	}
+	float x[4] {}, y[4] {};
+	for (uint32_t i = 0; i < count; i++) {
+		float v[4] = {0, 0, 0, 1};
+		if (!Memory::Read(buffer->addr + offset + uint64_t {buffer->stride} * (first + i), v,
+		                  components * 4u) ||
+		    v[3] != 1.0f) {
+			return false;
+		}
+		x[i] = v[0];
+		y[i] = v[1];
+	}
+	return CornersCoverClipSpace(x, y, count);
 }
 
 // target_filter: the colour slots this pass of the draw may write; split: receives the slots left
@@ -760,10 +767,10 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			}
 		}
 	}
-	KeepTargets(pass, exported & target_filter);
+	LimitColorSlots(pass, exported & target_filter);
 	if (target_filter == ~0u) {
 		split = AliasedSlots(pass);
-		KeepTargets(pass, exported & ~split);
+		LimitColorSlots(pass, exported & ~split);
 	}
 	if (pass.Empty()) {
 		d.counters.no_target++;
@@ -969,17 +976,25 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	PipelineState state = PipelineState::Pending;
 	// A fullscreen draw that covers every pixel of its targets: no load of them, if it really is
 	// encoded. Its vertices come from the vertex index alone.
-	// A rectangle list or triangle of 3 vertices, or a strip of 4, whose vertices come from the
-	// vertex index alone (no buffers, no user data).
+	// A rectangle list or triangle of 3 vertices, or a strip of 4: made from the vertex index alone
+	// (nothing opaque, unblended and undepthed is drawn that way but a fullscreen pass), or from
+	// vertices at the corners.
 	const bool fullscreen_shape =
 	    primitive.cls == MTLPrimitiveTopologyClassTriangle && !mesh && !indirect &&
 	    instance_count == 1 && !primitive.fan && !primitive.quads &&
 	    (args.index_count == 3 ||
 	     (args.index_count == 4 && primitive.type == MTLPrimitiveTypeTriangleStrip)) &&
 	    (rect_variant || !primitive.rects) && pixel_module != nullptr;
-	if (fullscreen_shape && vertex_module->refl.attributes == 0 &&
-	    vertex->info.info.buffers.empty() && !vertex->info.info.uses_dma &&
-	    vertex->info.bindings.user_data_registers.empty() && FullOverwriteState(ctx, pass)) {
+	const bool fullscreen =
+	    fullscreen_shape && !indexed &&
+	    (vertex_module->refl.attributes == 0
+	         ? args.index_count == 3
+	         : vertex->info.info.buffers.empty() && !vertex->info.info.uses_dma &&
+	               CoversClipSpace(vertex_info,
+	                               static_cast<uint32_t>(vertex_offset +
+	                                                     static_cast<int32_t>(args.first_vertex)),
+	                               args.index_count));
+	if (fullscreen && FullOverwriteState(ctx, pass)) {
 		static const bool enabled = EnvBool("NPS5_PSM_FULL_OVERWRITE", true);
 		pass.full_overwrite =
 		    enabled && pipeline_of(pass.formats, PipelineWaitMs(), state) != nil;

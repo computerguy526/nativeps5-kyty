@@ -73,4 +73,21 @@ PSM_TEST(fan_expansion) {
 	PSM_CHECK(out.size() == 6);
 }
 
+PSM_TEST(fullscreen_shapes) {
+	const float sx[] = {-1, 1, -1, 1}, sy[] = {-1, -1, 1, 1};
+	PSM_CHECK(CornersCoverClipSpace(sx, sy, 4));
+	const float fx[] = {-1, 1, 1, -1}, fy[] = {-1, -1, 1, 1}; // a bow tie as a strip
+	PSM_CHECK(!CornersCoverClipSpace(fx, fy, 4));
+	const float hx[] = {-1, 0, -1, 0}, hy[] = {-1, -1, 1, 1}; // half the screen
+	PSM_CHECK(!CornersCoverClipSpace(hx, hy, 4));
+	const float tx[] = {-1, 3, -1}, ty[] = {-1, -1, 3};
+	PSM_CHECK(CornersCoverClipSpace(tx, ty, 3));
+	const float ux[] = {3, -1, -1}, uy[] = {1, -3, 1};
+	PSM_CHECK(CornersCoverClipSpace(ux, uy, 3));
+	const float vx[] = {-1, 1, -1}, vy[] = {-1, -1, 1}; // only the lower left half
+	PSM_CHECK(!CornersCoverClipSpace(vx, vy, 3));
+	const float uv[] = {0, 1, 0, 1}, uw[] = {0, 0, 1, 1};
+	PSM_CHECK(!CornersCoverClipSpace(uv, uw, 4));
+}
+
 PSM_TEST_MAIN()

@@ -7,6 +7,7 @@
 #include "graphics/psm/psm.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -106,6 +107,36 @@ inline void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_
 			out.push_back(index(base));
 		}
 	}
+}
+
+// Whether a triangle strip of 4 vertices, or a triangle of 3, covers the whole clip space [-1, 1]^2.
+inline bool CornersCoverClipSpace(const float* x, const float* y, uint32_t count) {
+	const auto corner = [&](uint32_t i) { return std::fabs(x[i]) == 1.0f && std::fabs(y[i]) == 1.0f; };
+	if (count == 4) {
+		uint32_t corners = 0;
+		for (uint32_t i = 0; i < 4; i++) {
+			if (corner(i)) {
+				corners |= 1u << ((x[i] > 0 ? 1u : 0u) | (y[i] > 0 ? 2u : 0u));
+			}
+		}
+		// The strip's middle two vertices are opposite corners.
+		return corners == 0xfu && x[1] == -x[2] && y[1] == -y[2];
+	}
+	if (count != 3) {
+		return false;
+	}
+	// A right angle in one corner, with legs of at least twice the clip space.
+	for (uint32_t i = 0; i < 3; i++) {
+		const uint32_t j = (i + 1u) % 3u, k = (i + 2u) % 3u;
+		const auto     legs = [&](uint32_t h, uint32_t v) {
+			return y[h] == y[i] && x[v] == x[i] && (x[h] - x[i]) * -x[i] >= 4.0f &&
+			       (y[v] - y[i]) * -y[i] >= 4.0f;
+		};
+		if (corner(i) && (legs(j, k) || legs(k, j))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 } // namespace Libs::Graphics::Psm
