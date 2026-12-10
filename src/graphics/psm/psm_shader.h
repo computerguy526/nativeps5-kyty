@@ -45,10 +45,12 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir);
 #endif
 void ShutdownShaders(); // joins the compile threads
 
+// missing_inputs: psm_spirv.h (part of the key).
 // Never null; the module is never moved or freed. The first call for (id, flags) queues the compile
 // (wait = true: compiles it, or waits for it, before returning). Any thread. spirv is copied.
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
-                              uint32_t flags = ShaderFlagNone, bool wait = false);
+                              uint32_t flags = ShaderFlagNone, bool wait = false,
+                              uint32_t missing_inputs = 0);
 
 struct ShaderCounters {
 	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, disk_hits = 0;

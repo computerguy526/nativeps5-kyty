@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <map>
 #include <spirv_cross/spirv_msl.hpp>
@@ -286,7 +287,8 @@ OutputType Component(const spirv_cross::SPIRType& type) {
 
 } // namespace
 
-MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags) {
+MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
+                     uint32_t missing_inputs) {
 	MslResult  result;
 	const auto model = Model(stage);
 	auto       scan  = ScanModule(spirv, (flags & ShaderFlagUnchecked) != 0,
@@ -432,6 +434,12 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			refl.mesh_primitives =
 			    compiler.get_execution_mode_argument(spv::ExecutionModeOutputPrimitivesEXT);
 		}
+		if (model == spv::ExecutionModelVertex || model == spv::ExecutionModelMeshEXT) {
+			for (const auto& out: resources.stage_outputs) {
+				const auto location = compiler.get_decoration(out.id, spv::DecorationLocation);
+				if (location < 32) refl.output_locations |= 1u << location;
+			}
+		}
 		if (model == spv::ExecutionModelVertex) {
 			for (const auto& in: resources.stage_inputs) {
 				const auto location = compiler.get_decoration(in.id, spv::DecorationLocation);
@@ -442,6 +450,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			}
 		}
 		if (stage == ShaderType::Pixel) {
+			for (const auto& in: resources.stage_inputs) {
+				const auto location = compiler.get_decoration(in.id, spv::DecorationLocation);
+				if (location < 32) refl.input_locations |= 1u << location;
+			}
 			for (const auto& out: resources.stage_outputs) {
 				const auto location = compiler.get_decoration(out.id, spv::DecorationLocation);
 				if (location < 8) {
@@ -456,6 +468,14 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 
 		compiler.rename_entry_point(entry.name, "main0", entry.execution_model);
 		std::string msl = CapLoops(compiler.compile());
+		if (missing_inputs != 0 && !MslDropInputs(msl, missing_inputs)) {
+			result.error = "missing inputs: unexpected MSL";
+			return result;
+		}
+		if ((flags & ShaderFlagRectList) != 0 && !MslRectList(msl)) {
+			result.error = "rect list: unexpected MSL";
+			return result;
+		}
 		if (scan.exact) {
 			// NoContraction: the exact programs (vertex positions) are compiled uncontracted as a
 			// whole instead of through SPIRV-Cross's optnone helper functions.
@@ -467,6 +487,186 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		result.error = e.what();
 	}
 	return result;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Text steps
+
+namespace {
+
+bool WordChar(char c) {
+	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+void ReplaceAll(std::string& text, size_t from, const std::string& what, const std::string& with) {
+	for (size_t at = from; (at = text.find(what, at)) != std::string::npos;) {
+		const bool start = at == 0 || (!WordChar(text[at - 1]) && text[at - 1] != '.');
+		const bool end   = at + what.size() >= text.size() || !WordChar(text[at + what.size()]);
+		if (start && end) {
+			text.replace(at, what.size(), with);
+			at += with.size();
+		} else {
+			at += what.size();
+		}
+	}
+}
+
+struct Member {
+	std::string type, name;
+	size_t      line = 0, length = 0; // of its line in the text ('\n' included)
+};
+
+// The members of `struct <name>` ("    type name [[...]] ...;" lines).
+bool StructMembers(const std::string& msl, const std::string& name, std::vector<Member>& out,
+                   size_t& begin, size_t& end) {
+	begin = msl.find("struct " + name + "\n{\n");
+	if (begin == std::string::npos) return false;
+	size_t pos = begin + name.size() + 10;
+	while (pos < msl.size()) {
+		const auto eol = msl.find('\n', pos);
+		if (eol == std::string::npos) return false;
+		const std::string line = msl.substr(pos, eol - pos);
+		if (line == "};") {
+			end = eol + 1;
+			return true;
+		}
+		auto stop = line.find(" [[");
+		if (stop == std::string::npos) stop = line.find_first_of("[;");
+		if (stop == std::string::npos) return false;
+		const auto first = line.find_first_not_of(' ');
+		const auto space = line.find_last_of(' ', stop - 1);
+		if (first == std::string::npos || space == std::string::npos || space <= first) return false;
+		out.push_back({line.substr(first, space - first), line.substr(space + 1, stop - space - 1),
+		               pos, eol + 1 - pos});
+		pos = eol + 1;
+	}
+	return false;
+}
+
+} // namespace
+
+bool MslDropInputs(std::string& msl, uint32_t missing_inputs) {
+	std::vector<Member> members;
+	size_t              begin = 0, end = 0;
+	if (!StructMembers(msl, "main0_in", members, begin, end)) return true; // no inputs at all
+	size_t left   = members.size();
+	bool   helper = false;
+	for (size_t i = members.size(); i-- > 0;) {
+		const auto& m    = members[i];
+		const auto  line = msl.substr(m.line, m.length);
+		const auto  at   = line.find("user(locn");
+		if (at == std::string::npos) continue;
+		const auto location = static_cast<uint32_t>(std::strtoul(line.c_str() + at + 9, nullptr, 10));
+		if (location >= 32 || (missing_inputs >> location & 1u) == 0) continue;
+		std::string zero = m.type + "(0)";
+		if (m.type.starts_with("interpolant<")) {
+			const auto comma = m.type.find(',');
+			zero             = "psm_missing<" + m.type.substr(12, comma - 12) + ">()";
+			helper           = true;
+		}
+		ReplaceAll(msl, end, "in." + m.name, zero);
+		msl.erase(m.line, m.length);
+		end -= m.length;
+		left--;
+	}
+	if (left == 0) {
+		// An empty [[stage_in]] struct is refused: drop the parameter too.
+		for (const char* text: {"main0_in in [[stage_in]], ", "main0_in in [[stage_in]]"}) {
+			const auto at = msl.find(text);
+			if (at != std::string::npos) {
+				msl.erase(at, std::strlen(text));
+				break;
+			}
+		}
+	}
+	if (helper) {
+		msl.insert(begin,
+		           "template<typename T> struct psm_missing\n{\n"
+		           "    T interpolate_at_center() const thread { return T(0); }\n"
+		           "    T interpolate_at_centroid() const thread { return T(0); }\n"
+		           "    T interpolate_at_sample(uint) const thread { return T(0); }\n"
+		           "    T interpolate_at_offset(float2) const thread { return T(0); }\n};\n\n");
+	}
+	return true;
+}
+
+bool MslRectList(std::string& msl) {
+	std::vector<Member> members;
+	size_t              begin = 0, end = 0;
+	if (!StructMembers(msl, "main0_out", members, begin, end)) return false;
+	const std::string start = "vertex main0_out main0(";
+	const auto        at    = msl.find(start);
+	if (at == std::string::npos) return false;
+	const auto eol = msl.find('\n', at);
+	const auto close = msl.rfind(')', eol);
+	if (eol == std::string::npos || close == std::string::npos || close < at) return false;
+	const auto params = msl.substr(at + start.size(), close - at - start.size());
+	if (params.find("[[stage_in]]") != std::string::npos) return false;
+	// Parameters, split at the commas outside brackets.
+	std::vector<std::string> list;
+	int                      depth = 0;
+	std::string              item;
+	for (const char c: params) {
+		if (c == '(' || c == '[' || c == '<') depth++;
+		if (c == ')' || c == ']' || c == '>') depth--;
+		if (c == ',' && depth == 0) {
+			list.push_back(item);
+			item.clear();
+			continue;
+		}
+		if (item.empty() && c == ' ') continue;
+		item += c;
+	}
+	if (!item.empty()) list.push_back(item);
+	std::string inner, outer, args[2]; // args: around the vertex id
+	bool        has_id = false;
+	for (const auto& p: list) {
+		const auto attr = p.find(" [[");
+		if (attr == std::string::npos) return false;
+		const auto plain = p.substr(0, attr);
+		const auto name  = plain.substr(plain.find_last_of(' ') + 1);
+		if (!inner.empty()) inner += ", ";
+		inner += plain;
+		const auto which = has_id ? 1 : 0;
+		if (p.find("[[vertex_id]]") != std::string::npos) {
+			has_id = true;
+			continue;
+		}
+		args[which] += which == 0 ? name + ", " : ", " + name;
+		outer += p + ", ";
+	}
+	if (!has_id && !args[0].empty()) args[0].resize(args[0].size() - 2);
+	outer += "uint psm_vid [[vertex_id]]";
+	msl.replace(at, close - at, "static inline __attribute__((always_inline)) main0_out psm_guest_vertex(" + inner);
+	const auto call = [&](const std::string& id) {
+		return "psm_guest_vertex(" + args[0] + (has_id ? id : std::string()) + args[1] + ")";
+	};
+	std::string text = "\nvertex main0_out main0(" + outer + ")\n{\n"
+	    "    const uint psm_base = 3u * (psm_vid / 6u);\n"
+	    "    const uint psm_c = psm_vid % 6u;\n"
+	    "    main0_out psm_p[3];\n";
+	for (uint32_t n = 0; n < 3; n++) {
+		text += "    psm_p[" + std::to_string(n) + "] = " + call("psm_base + " + std::to_string(n) + "u") + ";\n";
+	}
+	text += "    if (psm_c < 3u) return psm_p[psm_c];\n"
+	        "    uint psm_i = 0u;\n"
+	        "    for (uint n = 0u; n < 3u; n++)\n    {\n"
+	        "        const float2 a = psm_p[n].gl_Position.xy, b = psm_p[(n + 1u) % 3u].gl_Position.xy, "
+	        "c = psm_p[(n + 2u) % 3u].gl_Position.xy;\n"
+	        "        if ((a.x == b.x && a.y == c.y) || (a.y == b.y && a.x == c.x)) { psm_i = n; break; }\n"
+	        "    }\n"
+	        "    const uint psm_j = (psm_i + 1u) % 3u, psm_k = (psm_i + 2u) % 3u;\n"
+	        "    if (psm_c == 3u) return psm_p[psm_k];\n"
+	        "    main0_out psm_o = psm_p[psm_j];\n"
+	        "    if (psm_c == 4u) return psm_o;\n";
+	for (const auto& m: members) {
+		if (!m.type.starts_with("float") || m.name == "gl_ClipDistance") continue;
+		text += "    psm_o." + m.name + " = psm_o." + m.name + " + psm_p[psm_k]." + m.name +
+		        " - psm_p[psm_i]." + m.name + ";\n";
+	}
+	text += "    return psm_o;\n}\n";
+	msl += text;
+	return true;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -512,6 +712,8 @@ void VisitPlain(Refl& r, Visit&& visit) {
 	visit(r.attributes);
 	for (auto& v: r.attribute_type) visit(v);
 	for (auto& v: r.color_type) visit(v);
+	visit(r.input_locations);
+	visit(r.output_locations);
 	visit(r.dual_source);
 	visit(r.mesh_vertices);
 	visit(r.mesh_primitives);

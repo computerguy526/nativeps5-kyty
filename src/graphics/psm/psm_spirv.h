@@ -40,6 +40,9 @@ enum ShaderFlags : uint32_t {
 	ShaderFlagFlipY = 1u << 1u,
 	// No per-dword bounds checks: OpArrayLength reads as "everything fits" (no sizes table either).
 	ShaderFlagUnchecked = 1u << 2u,
+	// Vertex, no attributes: PS5 RECTLIST drawn as a triangle list of 6 vertices per rectangle:
+	// vertex_id v -> guest vertices 3*(v/6) + 0..2, the 4th corner is made from them.
+	ShaderFlagRectList = 1u << 3u,
 };
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
@@ -73,6 +76,8 @@ struct ShaderReflection {
 	uint32_t   attributes     = 0;         // vertex: mask of stage_in attribute locations
 	OutputType attribute_type[32] {};      // vertex: component type of each attribute
 	OutputType color_type[8] {};           // pixel: [[color(n)]] type
+	uint32_t   input_locations  = 0;       // pixel: mask of [[user(locnN)]] read
+	uint32_t   output_locations = 0;       // vertex, mesh: mask of [[user(locnN)]] written
 	bool       dual_source   = false;
 	uint32_t   mesh_vertices = 0, mesh_primitives = 0;
 
@@ -116,7 +121,7 @@ struct ArgWriter {
 };
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
-inline constexpr uint32_t SpirvConverterVersion = 1;
+inline constexpr uint32_t SpirvConverterVersion = 2;
 
 struct MslResult {
 	bool             ok = false;
@@ -125,8 +130,14 @@ struct MslResult {
 	ShaderReflection refl;
 };
 
-// Thread-safe. flags: ShaderFlags.
-MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags);
+// Thread-safe. flags: ShaderFlags. missing_inputs (pixel): mask of input locations the vertex
+// function does not write (Metal refuses such a pipeline): they read as zero.
+MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
+                     uint32_t missing_inputs = 0);
+
+// The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
+bool MslDropInputs(std::string& msl, uint32_t missing_inputs);
+bool MslRectList(std::string& msl);
 
 // Reflection as bytes for the disk cache.
 std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);

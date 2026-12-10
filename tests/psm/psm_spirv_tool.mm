@@ -57,13 +57,14 @@ std::string FirstError(const std::string& text) {
 int main(int argc, char** argv) {
 	std::vector<fs::path> files;
 	std::string           out;
-	uint32_t              flags = 0, jobs = 2, math = 1;
+	uint32_t              flags = 0, jobs = 2, math = 1, missing = 0;
 	uint64_t              max_words = 0;
 	bool                  compile = true, pipelines = false;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		if (a == "--out" && i + 1 < argc) out = argv[++i];
 		else if (a == "--flags" && i + 1 < argc) flags = std::strtoul(argv[++i], nullptr, 0);
+		else if (a == "--missing" && i + 1 < argc) missing = std::strtoul(argv[++i], nullptr, 0);
 		else if (a == "--jobs" && i + 1 < argc) jobs = std::strtoul(argv[++i], nullptr, 0);
 		else if (a == "--math" && i + 1 < argc) math = std::strtoul(argv[++i], nullptr, 0);
 		else if (a == "--max-words" && i + 1 < argc) max_words = std::strtoull(argv[++i], nullptr, 0);
@@ -99,7 +100,12 @@ int main(int argc, char** argv) {
 				failures[why].push_back(name);
 			};
 			const auto t0 = std::chrono::steady_clock::now();
-			auto       r  = Psm::SpirvToMsl(words, stage, flags);
+			auto       r  = Psm::SpirvToMsl(words, stage, stage == ShaderType::Vertex ? flags : flags & ~uint32_t(Psm::ShaderFlagRectList),
+			                          stage == ShaderType::Pixel ? missing : 0u);
+			if (!r.ok && r.error.starts_with("rect list") && (flags & Psm::ShaderFlagRectList) != 0) {
+				skipped++; // (a vertex shader with attributes)
+				continue;
+			}
 			const auto t1 = std::chrono::steady_clock::now();
 			convert_ns += (t1 - t0).count();
 			if (!r.ok) {
