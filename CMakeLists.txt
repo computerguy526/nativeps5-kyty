@@ -924,6 +924,10 @@ target_include_directories(dma_prefault_bases_tests PRIVATE "${KYTY_SOURCE_DIR}"
 add_executable(stencil_same_plane_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StencilSamePlaneTests.cpp")
 target_include_directories(stencil_same_plane_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# nps5 rydust: KYTY_PS_INPUT_STANDIN list parser, plan and substitution model (header only), no GPU.
+add_executable(ps_input_fill_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PsInputFillTests.cpp")
+target_include_directories(ps_input_fill_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 kprogress2: on-screen compile progress state/animation timing (header only), no GPU.
 add_executable(progress_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressOverlayTests.cpp")
 target_include_directories(progress_overlay_tests PRIVATE "${KYTY_SOURCE_DIR}")

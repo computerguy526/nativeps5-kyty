@@ -723,6 +723,11 @@ private:
 	void                      PoisonNonResidentLevels(Image& image);
 	void                      RetireIdlePartialImages();
 	[[nodiscard]] ImageId     GetNullImage(const ImageDesc& desc);
+	// nps5 rydust KYTY_PS_INPUT_STANDIN (descriptors.cpp ApplyPsStandIns): a host-only 1x1 (3D:
+	// 1x1x1) image of `desc`'s format and dimensionality, cleared once to the raw words; one per
+	// (dimensionality, format, words). Caller holds m_lock. A null id: the format cannot be cleared
+	// as colour (depth / undefined).
+	[[nodiscard]] ImageId     GetStandInImage(const ImageDesc& desc, const uint32_t (&words)[4]);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
@@ -1127,6 +1132,8 @@ private:
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
 	std::unordered_map<uint64_t, ImageId>               m_null_images;
+	// nps5 rydust KYTY_PS_INPUT_STANDIN: stand-in images by (type, format, words 0..3).
+	std::map<std::array<uint32_t, 6>, ImageId>          m_standin_images;
 	// SingleSampleDepth's and SingleSampleStencil's copies, by the multisample depth image they
 	// copy: the copy and the source content serial it holds.
 	struct SingleSampleCopy {

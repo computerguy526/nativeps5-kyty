@@ -388,10 +388,12 @@ struct InputFillSpan {
 	return true;
 }
 
-[[nodiscard]] inline std::vector<InputFillEntry> ParseInputFill(const char* text) {
+// The KYTY_CS_INPUT_FILL syntax with another entry cap (nps5 rydust: KYTY_PS_INPUT_FILL keeps 32).
+[[nodiscard]] inline std::vector<InputFillEntry> ParseInputFillCapped(const char* text,
+                                                                      size_t      cap) {
 	std::vector<InputFillEntry> list;
 	std::string_view            rest(text != nullptr ? text : "");
-	while (!rest.empty() && list.size() < 16) {
+	while (!rest.empty() && list.size() < cap) {
 		const auto       comma = rest.find(',');
 		std::string_view item  = Trim(rest.substr(0, comma));
 		InputFillEntry   entry;
@@ -446,6 +448,51 @@ struct InputFillSpan {
 		rest.remove_prefix(comma + 1u);
 	}
 	return list;
+}
+
+[[nodiscard]] inline std::vector<InputFillEntry> ParseInputFill(const char* text) {
+	return ParseInputFillCapped(text, 16);
+}
+
+// nps5 rydust KYTY_PS_INPUT_STANDIN=<ps hash>:<image slot>:<w0>[:<w1>[:<w2>[:<w3>]]][@<gate>][,...]
+// (descriptors.cpp RenderExecutor::ApplyPsStandIns; default off, at most 32 entries; the
+// KYTY_CS_INPUT_FILL item syntax, a /<layers> range is accepted and ignored): a listed pixel
+// program's read-only image binding at the slot is bound to a stand-in image instead of the image
+// its T# names: a host-only 1x1 (1x1x1 for a 3D binding) image of the binding's format and
+// dimensionality, cleared once to the raw words (the Vulkan clear-colour union: float bits for
+// float / unorm / snorm formats, integers for integer formats). Only the listed draws read it; the
+// guest image and every other reader of it are untouched, and nothing is cleared per draw. For an
+// input whose producer the title dropped and whose placeholder (a shared default texture) reads as
+// zero: PPSA34056 under -noraytracing binds its black 3D default texture where the lit particle
+// programs read the per-emitter lighting volume that only ray-traced passes write.
+[[nodiscard]] inline std::vector<InputFillEntry> ParsePsInputStandIn(const char* text) {
+	return ParseInputFillCapped(text, 32);
+}
+
+// The entries of `list` that act on this draw's pixel program, in list order, at most one per slot
+// (the first listed entry of a slot wins): program, slot in range of the program's and the bound
+// images, slot read-only, gate (if any) open.
+template <typename Written, typename GateOpen>
+[[nodiscard]] inline std::vector<size_t>
+PlanPsStandIns(const std::vector<InputFillEntry>& list, uint64_t program_hash, size_t program_images,
+               size_t bound_images, Written written, GateOpen gate_open) {
+	std::vector<size_t> out;
+	for (size_t i = 0; i < list.size(); i++) {
+		const auto& entry = list[i];
+		if (entry.hash != program_hash || entry.slot >= program_images ||
+		    entry.slot >= bound_images || written(entry.slot) ||
+		    !(entry.gate.empty() || gate_open(entry.gate))) {
+			continue;
+		}
+		bool taken = false;
+		for (const size_t k: out) {
+			taken = taken || list[k].slot == entry.slot;
+		}
+		if (!taken) {
+			out.push_back(i);
+		}
+	}
+	return out;
 }
 
 // Whether a fill entry acts on this dispatch: as InputZeroApplies, and its gate (if any) is open.

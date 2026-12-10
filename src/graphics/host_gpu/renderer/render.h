@@ -1498,6 +1498,13 @@ private:
 	[[nodiscard]] bool RepeatStageTextures(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                       const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
 	                                       PreparedBindings&                               prepared);
+	// nps5 rydust KYTY_PS_INPUT_STANDIN / KYTY_PS_STANDIN_CENSUS (descriptors.cpp): after a pixel
+	// stage's textures were (re)prepared, listed read-only bindings are bound to stand-in images;
+	// the census logs the stage's bindings of one guest image. PsStandInActive: either is set.
+	void                      ApplyPsStandIns(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+	                                          const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
+	                                          PreparedBindings&                               prepared);
+	[[nodiscard]] static bool PsStandInActive();
 	// KYTY_XFRAME_REUSE (drawPrep/xframeReuse.h), RepeatStageTextures for new words: moves the set
 	// in `prepared` (the one that fell out of the stage's history; none: null program) into the
 	// cross-frame store and, when the store holds a set of `program` with these T# words, makes it

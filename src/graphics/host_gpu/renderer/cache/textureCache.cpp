@@ -4983,6 +4983,57 @@ ImageId TextureCache::GetNullImage(const ImageDesc& desc) {
 	return id;
 }
 
+ImageId TextureCache::GetStandInImage(const ImageDesc& desc, const uint32_t (&words)[4]) {
+	// As GetNullImage: one image per dimensionality (a 1D or 3D view cannot use a 2D image).
+	const auto type   = desc.info.type == Prospero::ImageType::kColor1D ||
+	                          desc.info.type == Prospero::ImageType::kColor3D
+	                        ? desc.info.type
+	                        : Prospero::ImageType::kColor2D;
+	const auto format = desc.info.pixel_format;
+	if (format == vk::Format::eUndefined || desc.info.IsDepth() ||
+	    format == vk::Format::eD16Unorm || format == vk::Format::eD32Sfloat ||
+	    format == vk::Format::eD32SfloatS8Uint) {
+		return {};
+	}
+	const std::array<uint32_t, 6> key {static_cast<uint32_t>(type), static_cast<uint32_t>(format),
+	                                   words[0], words[1], words[2], words[3]};
+	if (const auto found = m_standin_images.find(key); found != m_standin_images.end()) {
+		return found->second;
+	}
+	ImageInfo info {};
+	info.pixel_format    = format;
+	info.guest_format    = desc.info.guest_format;
+	info.type            = type;
+	info.extent          = {1, 1, 1};
+	info.resources       = {1, 1};
+	info.pitch           = 1;
+	info.bytes_per_block = std::max(desc.info.bytes_per_block, 1u);
+	info.samples         = 1;
+	info.tile_mode       = Prospero::TileMode::kLinear;
+	info.mip_layout[0]   = {0, info.bytes_per_block, 1, 1};
+	const auto id        = InsertImage(info);
+	m_standin_images.emplace(key, id);
+	auto& image   = m_slot_images[id];
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto sink = command.HelperSink();
+	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+	              sink.Identity());
+	vk::ClearColorValue value {};
+	for (uint32_t k = 0; k < 4; k++) {
+		value.uint32[k] = words[k]; // raw words: float bits or integers
+	}
+	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	sink.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &value, 1,
+	                     &range);
+	image.NoteContentWrite();
+	std::printf("[rydust] ps-input-standin image %u: type %u %s words %08x %08x %08x %08x\n",
+	            id.index, static_cast<uint32_t>(type), vk::to_string(format).c_str(), words[0],
+	            words[1], words[2], words[3]);
+	std::fflush(stdout);
+	return id;
+}
+
 void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 	ImageOps::Validate(desc.info);
 	if (desc.view_info.format == vk::Format::eUndefined || desc.view_info.level_count == 0 ||
