@@ -1,0 +1,1113 @@
+// psmetal: guest draw packets -> Metal draws (psm_draw.h).
+
+#include "graphics/psm/psm_draw.h"
+
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/viewportTransform.h"
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_ngg.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_shader.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_vbuf.h"
+#include "graphics/shader/recompiler/CodegenOptions.h"
+#include "graphics/shader/shaderCompiler.h"
+
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+namespace IR = ShaderRecompiler::IR;
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// --- scissor (host_gpu/renderer/debug.cpp calc_final_scissor) ------------------------------------
+
+struct Rect {
+	int left = 0, top = 0, right = 0, bottom = 0;
+	[[nodiscard]] bool Valid() const { return right > left && bottom > top; }
+};
+
+Rect Intersect(const Rect& a, const Rect& b) {
+	return {std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right),
+	        std::min(a.bottom, b.bottom)};
+}
+
+bool ClipRuleMask(uint16_t rule, uint8_t& mask) {
+	for (uint32_t candidate = 0; candidate < 16; candidate++) {
+		uint16_t bits = 0;
+		for (uint32_t combination = 0; combination < 16; combination++) {
+			if ((combination & candidate) == candidate) {
+				bits |= static_cast<uint16_t>(1u << combination);
+			}
+		}
+		if (bits == rule) {
+			mask = static_cast<uint8_t>(candidate);
+			return true;
+		}
+	}
+	return false;
+}
+
+Rect FinalScissor(const HW::ScreenViewport& vp, const HW::ScanModeControl& smc, uint32_t index,
+                  uint32_t width, uint32_t height) {
+	Rect       final {vp.screen_scissor_left, vp.screen_scissor_top, vp.screen_scissor_right,
+	                  vp.screen_scissor_bottom};
+	const auto add = [&](Rect r, bool window_offset) {
+		if (window_offset) {
+			r.left += vp.window_offset_x;
+			r.right += vp.window_offset_x;
+			r.top += vp.window_offset_y;
+			r.bottom += vp.window_offset_y;
+		}
+		final = Intersect(final, r);
+	};
+	add({vp.window_scissor_left, vp.window_scissor_top, vp.window_scissor_right,
+	     vp.window_scissor_bottom},
+	    vp.window_scissor_window_offset_enable);
+	add({vp.generic_scissor_left, vp.generic_scissor_top, vp.generic_scissor_right,
+	     vp.generic_scissor_bottom},
+	    vp.generic_scissor_window_offset_enable);
+	const auto& v = vp.viewports[index];
+	if (smc.vport_scissor_enable) {
+		add({v.viewport_scissor_left, v.viewport_scissor_top, v.viewport_scissor_right,
+		     v.viewport_scissor_bottom},
+		    v.viewport_scissor_window_offset_enable);
+	}
+	if (vp.clip_rect_rule == 0) {
+		final = {};
+	} else if (vp.clip_rect_rule != 0xffffu) {
+		uint8_t mask = 0;
+		if (ClipRuleMask(vp.clip_rect_rule, mask)) {
+			for (uint32_t i = 0; i < 4; i++) {
+				if ((mask & (1u << i)) != 0) {
+					add({vp.clip_rect_left[i], vp.clip_rect_top[i], vp.clip_rect_right[i],
+					     vp.clip_rect_bottom[i]},
+					    vp.clip_rect_window_offset_enable[i]);
+				}
+			}
+		} else {
+			Unsupported("clip-rect rule");
+		}
+	}
+	const int w  = static_cast<int>(width);
+	const int h  = static_cast<int>(height);
+	final.left   = std::clamp(final.left, 0, w);
+	final.right  = std::clamp(final.right, 0, w);
+	final.top    = std::clamp(final.top, 0, h);
+	final.bottom = std::clamp(final.bottom, 0, h);
+	if (!final.Valid()) {
+		final = {};
+	}
+	return final;
+}
+
+// Vulkan's clip space has y down and Metal's y up: a viewport of negative height turns it (the
+// recompiler's SPIR-V is Vulkan's).
+MTLViewport GuestViewport(const HW::Context& ctx, uint32_t index) {
+	const auto&    guest   = ctx.GetScreenViewport().viewports[index];
+	const uint32_t control = ShaderRecompiler::GetCodegenOptions().vte_cntl
+	                             ? ctx.GetScreenViewport().transform_control
+	                             : ViewportTransform::DefaultControl;
+	const float xscale  = ViewportTransform::Scale<0>(control, guest.xscale);
+	const float yscale  = ViewportTransform::Scale<1>(control, guest.yscale);
+	const float zscale  = ViewportTransform::Scale<2>(control, guest.zscale);
+	const float xoffset = ViewportTransform::Offset<0>(control, guest.xoffset);
+	const float yoffset = ViewportTransform::Offset<1>(control, guest.yoffset);
+	const float zoffset = ViewportTransform::Offset<2>(control, guest.zoffset);
+	float       x = 0, y = 0, width = 16384, height = 16384;
+	if (!ctx.GetClipControl().clip_disable) {
+		x      = xoffset - xscale;
+		y      = yoffset - yscale;
+		width  = xscale * 2.0f;
+		height = yscale * 2.0f;
+	}
+	MTLViewport out;
+	out.originX = x;
+	out.originY = y + height;
+	out.width   = width;
+	out.height  = -height;
+	const float near = zoffset - (ctx.GetClipControl().dx_clip_space ? 0.0f : zscale);
+	out.znear        = std::clamp(near, 0.0f, 1.0f);
+	out.zfar         = std::clamp(zscale + zoffset, 0.0f, 1.0f);
+	return out;
+}
+
+// --- shader stages (PipelineCache::GetGraphicsPrograms' static part) ------------------------------
+
+bool DualSource(uint8_t factor) {
+	switch (static_cast<Prospero::BlendFactor>(factor)) {
+		case Prospero::BlendFactor::kSrc1Color:
+		case Prospero::BlendFactor::kOneMinusSrc1Color:
+		case Prospero::BlendFactor::kSrc1Alpha:
+		case Prospero::BlendFactor::kOneMinusSrc1Alpha: return true;
+		default: return false;
+	}
+}
+
+bool PixelShaderActive(const HW::Context& ctx, const HW::Shader& shaders) {
+	const auto& sh = ctx.GetShaderRegisters();
+	const auto& db = sh.db_shader_control;
+	return shaders.GetPs().ps_regs.data_addr != 0 &&
+	       ((ctx.GetRenderTargetMask() & sh.m_cbShaderMask) != 0 || db.shader_kill_enable ||
+	        db.shader_z_export_enable || db.shader_mask_export_enable ||
+	        db.shader_dual_export_enable || db.shader_execute_on_noop || sh.AlphaToMask());
+}
+
+void ApplyPixelState(const HW::Context& ctx, const HW::UserConfig& ucfg, bool mesh,
+                     const PassInfo& pass, ShaderPixelInputInfo& info) {
+	if (!mesh && Prospero::IsRectList(ucfg.GetPrimType())) {
+		info.parameter_mode = ShaderPixelParameterMode::Rectangle;
+	} else if (ctx.GetModeControl().provoking_vtx_last) {
+		info.parameter_mode = ShaderPixelParameterMode::LastVertex;
+	} else {
+		info.parameter_mode = ShaderPixelParameterMode::FirstVertex;
+	}
+	const auto& blend    = ctx.GetBlendControl(0);
+	const bool  blending = blend.enable && !ctx.GetRenderTarget(0).info.blend_bypass;
+	info.alpha_blend_source   = ShaderAlphaBlendSource::None;
+	info.dual_source_blending =
+	    blending && (DualSource(blend.color_srcblend) || DualSource(blend.color_destblend) ||
+	                 (blend.separate_alpha_blend &&
+	                  (DualSource(blend.alpha_srcblend) || DualSource(blend.alpha_destblend))));
+	if (info.dual_source_blending) {
+		info.target_output_mode[1]    = info.target_output_mode[0];
+		info.target_export_mapping[1] = info.target_export_mapping[0];
+	}
+	// Integer targets take integer outputs (Metal refuses the pipeline otherwise): the internal
+	// export modes 7 (uint4) and 10 (int4) carry the raw bits (ApplyUint32Targets).
+	for (uint32_t i = 0; i < 8; i++) {
+		const auto mode = info.target_output_mode[i];
+		const auto slot = ShaderPixelExportTarget(info.target_shader_mask, i);
+		if (mode == 0 || slot >= 8 || !pass.color[slot].bound ||
+		    !FormatIsInteger(pass.formats.color[slot])) {
+			continue;
+		}
+		const bool sint =
+		    ctx.GetRenderTarget(slot).info.channel_type == Prospero::ChannelType::kSInt;
+		if (mode == 1 || mode == 2 || mode == 3 || mode == 9) {
+			info.target_output_mode[i] = sint ? 10 : 7;
+		}
+	}
+}
+
+void ApplyClipSpace(const HW::Context& ctx, ShaderVertexInputInfo& info) {
+	const auto&    clip    = ctx.GetClipControl();
+	const bool     vte     = ShaderRecompiler::GetCodegenOptions().vte_cntl;
+	const uint32_t control = vte ? ctx.GetScreenViewport().transform_control
+	                             : ViewportTransform::DefaultControl;
+	info.clip_space.vte_format = ViewportTransform::PackPositionFormat(control);
+	if (!clip.clip_disable) {
+		if (clip.user_clip_planes != 0) {
+			if ((info.pa_cl_vs_out_cntl & 0xffffu) != 0) {
+				Unsupported("user clip planes next to shader clip distances");
+			} else {
+				info.user_clip_planes = clip.user_clip_planes;
+			}
+		}
+		return;
+	}
+	const auto& viewport           = ctx.GetScreenViewport().viewports[0];
+	info.clip_space.scale[0]       = ViewportTransform::Scale<0>(control, viewport.xscale);
+	info.clip_space.scale[1]       = ViewportTransform::Scale<1>(control, viewport.yscale);
+	info.clip_space.offset[0]      = ViewportTransform::Offset<0>(control, viewport.xoffset);
+	info.clip_space.offset[1]      = ViewportTransform::Offset<1>(control, viewport.yoffset);
+	info.clip_space.half_extent[0] = 8192.0f;
+	info.clip_space.half_extent[1] = 8192.0f;
+	info.clip_space.enabled        = true;
+}
+
+// --- primitives ----------------------------------------------------------------------------------
+
+struct Primitive {
+	MTLPrimitiveType          type  = MTLPrimitiveTypeTriangle;
+	MTLPrimitiveTopologyClass cls   = MTLPrimitiveTopologyClassTriangle;
+	bool                      fan   = false; // triangle fan (one)
+	bool                      quads = false; // a fan of 4 vertices per quad
+	bool                      rects = false;
+};
+
+bool GuestPrimitive(Prospero::PrimitiveType type, Primitive& out) {
+	switch (type) {
+		case Prospero::PrimitiveType::kPointList:
+			out.type = MTLPrimitiveTypePoint;
+			out.cls  = MTLPrimitiveTopologyClassPoint;
+			return true;
+		case Prospero::PrimitiveType::kLineList:
+			out.type = MTLPrimitiveTypeLine;
+			out.cls  = MTLPrimitiveTopologyClassLine;
+			return true;
+		case Prospero::PrimitiveType::kLineStrip:
+			out.type = MTLPrimitiveTypeLineStrip;
+			out.cls  = MTLPrimitiveTopologyClassLine;
+			return true;
+		case Prospero::PrimitiveType::kTriList: return true;
+		case Prospero::PrimitiveType::kTriFan:
+		case Prospero::PrimitiveType::kPolygon: out.fan = true; return true;
+		case Prospero::PrimitiveType::kTriStrip: out.type = MTLPrimitiveTypeTriangleStrip; return true;
+		case Prospero::PrimitiveType::kRectList:
+		case Prospero::PrimitiveType::kRectListLegacy: out.rects = true; return true;
+		case Prospero::PrimitiveType::kQuadListLegacy: out.quads = true; return true;
+		case Prospero::PrimitiveType::kNone: return false;
+		case Prospero::PrimitiveType::kPatch: Unsupported("tessellated draw"); return false;
+		default: Unsupported("primitive type"); return false;
+	}
+}
+
+// A fan or quad list of `count` vertices as a triangle list (the first vertex of each triangle is
+// the one Vulkan calls provoking). guest: the draw's own indices, or empty.
+void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_fan,
+                const std::vector<uint32_t>& guest) {
+	out.clear();
+	const auto index = [&](uint32_t i) { return guest.empty() ? i : guest[i]; };
+	for (uint32_t base = 0; base + per_fan <= count; base += per_fan) {
+		for (uint32_t i = 0; i + 2 < per_fan; i++) {
+			out.push_back(index(base + i + 1));
+			out.push_back(index(base + i + 2));
+			out.push_back(index(base));
+		}
+	}
+}
+
+bool ReadGuestIndices(uint64_t address, uint32_t count, uint32_t type, std::vector<uint32_t>& out) {
+	const uint32_t size = type == 1 ? 4 : (type == 2 ? 1 : 2);
+	if (count > (1u << 22u)) {
+		return false;
+	}
+	(void)Memory::ReadbackRange(address, uint64_t {count} * size);
+	std::vector<uint8_t> bytes(uint64_t {count} * size);
+	if (!Memory::Read(address, bytes.data(), bytes.size())) {
+		return false;
+	}
+	out.resize(count);
+	for (uint32_t i = 0; i < count; i++) {
+		if (size == 4) {
+			std::memcpy(&out[i], bytes.data() + i * 4u, 4);
+		} else if (size == 2) {
+			uint16_t v = 0;
+			std::memcpy(&v, bytes.data() + i * 2u, 2);
+			out[i] = v;
+		} else {
+			out[i] = bytes[i];
+		}
+	}
+	return true;
+}
+
+// ResolveDrawOffsets (renderDraw.cpp).
+void DrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& info, int32_t& vertex,
+                 uint32_t& instance) {
+	vertex   = static_cast<int32_t>(index_offset);
+	instance = 0;
+	if (!info.fetch_embedded || !info.stage) {
+		return;
+	}
+	const auto& program = *info.stage.program;
+	const auto& data    = info.stage.resources->user_data;
+	const auto  read    = [&](int32_t sgpr, uint32_t& value) {
+		if (sgpr >= static_cast<int32_t>(program.user_data_base)) {
+			const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
+			if (index < data.size()) {
+				value = data[index];
+			}
+		}
+	};
+	if (index_offset == 0) {
+		uint32_t value = 0;
+		read(program.info.vertex_offset_sgpr, value);
+		vertex = static_cast<int32_t>(value);
+	}
+	read(program.info.instance_offset_sgpr, instance);
+}
+
+// --- the recording state of the open encoder -----------------------------------------------------
+
+struct EncoderState {
+	uint64_t serial = 0;
+	__unsafe_unretained id<MTLRenderPipelineState> pipeline = nil;
+	__unsafe_unretained id<MTLDepthStencilState>   depth_stencil = nil;
+	MTLViewport    viewports[16] {};
+	MTLScissorRect scissors[16] {};
+	uint32_t       viewport_count = 0;
+	int            cull = -1, winding = -1, clip = -1;
+	float          bias[3] {};
+	bool           bias_set = false;
+	float          blend[4] {};
+	bool           blend_set = false;
+	uint32_t       stencil_front = 0, stencil_back = 0;
+	bool           stencil_set = false;
+	struct {
+		__unsafe_unretained id<MTLBuffer> buffer = nil;
+		uint64_t                          offset = 0;
+	} vertex[PipelineKey::MaxVertexBuffers];
+};
+
+// --- statics --------------------------------------------------------------------------------------
+
+struct DrawState {
+	ShaderVertexInputInfo vertex_info;
+	ShaderPixelInputInfo  pixel_info;
+	StagePrep             vertex_prep, pixel_prep;
+	StageBindings         vertex_bind, pixel_bind;
+	EncoderState          encoder;
+	PassInfo              pass;
+	DrawCounters          counters;
+	std::vector<uint32_t> guest_indices, fan_indices;
+	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
+	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
+	uint64_t              frame = 0;
+	bool                  initialized = false;
+};
+
+DrawState& D() {
+	static auto* state = new DrawState;
+	return *state;
+}
+
+// How long a draw waits for a pipeline or shader that is not there yet: NPS5_PSM_PIPE_WAIT_MS
+// (default 0: skip the draw; -1: until it is built).
+int64_t PipelineWaitMs() {
+	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", 0);
+	return ms;
+}
+
+// The rectangle-list vertex variant (psm_spirv: the fourth corner). Until then rectangles draw as
+// their first triangle.
+#ifdef PSM_HAVE_RECT_LIST
+constexpr bool     HaveRectList = true;
+constexpr uint32_t RectListFlag = ShaderFlagRectList;
+#else
+constexpr bool     HaveRectList = false;
+constexpr uint32_t RectListFlag = 0;
+#endif
+
+ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs) {
+	auto&          d   = D();
+	const uint64_t key = program.id ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull) ^
+	                     (uint64_t {missing_inputs} * 0xc2b2ae3d27d4eb4full) ^
+	                     (static_cast<uint64_t>(program.stage) << 60u);
+	auto& slot = d.modules[key];
+	if (slot == nullptr) {
+#ifdef PSM_HAVE_MISSING_INPUTS
+		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, PipelineWaitMs() < 0,
+		                       missing_inputs);
+#else
+		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, PipelineWaitMs() < 0);
+#endif
+	}
+	return slot;
+}
+
+// A draw's vertex buffers and the key's vertex layout.
+bool BindVertexInput(const ShaderVertexInputInfo& info, const ShaderModule& module, PipelineKey& key,
+                     BufferView (&views)[PipelineKey::MaxVertexBuffers]) {
+	if (module.refl.attributes == 0 || info.buffers_num == 0) {
+		return true;
+	}
+	if (info.buffers_num > static_cast<int>(PipelineKey::MaxVertexBuffers)) {
+		Unsupported("more than 24 vertex buffers");
+		return false;
+	}
+	for (int b = 0; b < info.buffers_num; b++) {
+		const auto& buffer = info.buffers[b];
+		uint32_t    end    = 0;
+		bool        used   = false;
+		for (int a = 0; a < buffer.attr_num; a++) {
+			const auto index = buffer.attr_indices[a];
+			if (index < 0 || index >= static_cast<int>(PipelineKey::MaxAttributes) ||
+			    (module.refl.attributes & (1u << index)) == 0) {
+				continue;
+			}
+			const auto& resource   = info.resources[index];
+			const auto  compiled   = info.stage.program->info.vertex_fetch_components[index];
+			const auto  components = compiled != 0 ? static_cast<uint32_t>(compiled)
+			                                       : static_cast<uint32_t>(std::clamp(
+			                                             info.resources_dst[index].registers_num, 1, 4));
+			auto guest = resource.Format();
+			if (resource.RawFormat() == 113) {
+				guest = Prospero::BufferFormat::k32_32_32_32Float;
+			} else if (resource.RawFormat() == 121) {
+				guest = Prospero::BufferFormat::k16_16Float;
+			}
+			const auto format = VertexFormat(guest, components);
+			if (format.format == 0) {
+				Unsupported("vertex attribute format");
+				return false;
+			}
+			if (format.scaled && module.refl.attribute_type[index] == OutputType::Float) {
+				Unsupported("scaled vertex attribute");
+				return false;
+			}
+			auto& attribute   = key.attributes[index];
+			attribute.format  = static_cast<uint8_t>(format.format);
+			attribute.offset  = static_cast<uint16_t>(buffer.attr_offsets[a]);
+			attribute.binding = static_cast<uint8_t>(b);
+			end               = std::max(end, buffer.attr_offsets[a] + format.bytes);
+			used              = true;
+		}
+		if (!used) {
+			continue;
+		}
+		auto& layout = key.buffers[b];
+		layout.used  = 1;
+		if (buffer.stride == 0) {
+			layout.stride = static_cast<uint16_t>((end + 3u) & ~3u);
+			layout.step   = MTLVertexStepFunctionConstant;
+		} else {
+			if (end > buffer.stride) {
+				Unsupported("vertex attribute past its stride");
+				return false;
+			}
+			layout.stride = static_cast<uint16_t>(buffer.stride);
+			layout.step   = buffer.fetch_index != 0 ? MTLVertexStepFunctionPerInstance
+			                                        : MTLVertexStepFunctionPerVertex;
+		}
+		views[b] = BindVertexBuffer(buffer);
+	}
+	// Attributes the shader reads but no buffer holds: Metal needs every one described.
+	for (uint32_t i = 0; i < PipelineKey::MaxAttributes; i++) {
+		if ((module.refl.attributes & (1u << i)) != 0 && key.attributes[i].format == 0) {
+			Unsupported("vertex attribute without a buffer");
+			return false;
+		}
+	}
+	return true;
+}
+
+void SetRasterState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const HW::Context& ctx,
+                    const HW::UserConfig& ucfg, const ActivePass& active, const PassInfo& pass,
+                    bool indexed_viewports, bool& empty) {
+	const auto& vp    = ctx.GetScreenViewport();
+	const auto  count = indexed_viewports ? 16u : 1u;
+
+	MTLViewport    viewports[16];
+	MTLScissorRect scissors[16];
+	empty = true;
+	for (uint32_t i = 0; i < count; i++) {
+		viewports[i] = GuestViewport(ctx, i);
+		const auto rect =
+		    FinalScissor(vp, ctx.GetScanModeControl(), i, active.width, active.height);
+		scissors[i] = {static_cast<NSUInteger>(rect.left), static_cast<NSUInteger>(rect.top),
+		               static_cast<NSUInteger>(rect.right - rect.left),
+		               static_cast<NSUInteger>(rect.bottom - rect.top)};
+		if (viewports[i].width == 0.0) {
+			viewports[i].width = 1.0;
+			scissors[i]        = {0, 0, 0, 0};
+		}
+		if (active.depth_clear_in_draw) {
+			viewports[i].znear = viewports[i].zfar =
+			    std::clamp(pass.depth.depth_clear_value, 0.0f, 1.0f);
+		}
+		empty = empty && scissors[i].width == 0;
+	}
+	if (empty) {
+		return;
+	}
+	if (es.viewport_count != count ||
+	    std::memcmp(es.viewports, viewports, sizeof(MTLViewport) * count) != 0) {
+		[encoder setViewports:viewports count:count];
+		std::memcpy(es.viewports, viewports, sizeof(MTLViewport) * count);
+	}
+	if (es.viewport_count != count ||
+	    std::memcmp(es.scissors, scissors, sizeof(MTLScissorRect) * count) != 0) {
+		[encoder setScissorRects:scissors count:count];
+		std::memcpy(es.scissors, scissors, sizeof(MTLScissorRect) * count);
+	}
+	es.viewport_count = count;
+
+	const auto& mode = ctx.GetModeControl();
+	const bool  rect = Prospero::IsRectList(ucfg.GetPrimType());
+	const int   cull = rect || (mode.cull_front && mode.cull_back) ? MTLCullModeNone
+	                   : mode.cull_back                            ? MTLCullModeBack
+	                   : mode.cull_front                           ? MTLCullModeFront
+	                                                               : MTLCullModeNone;
+	if (es.cull != cull) {
+		[encoder setCullMode:static_cast<MTLCullMode>(cull)];
+		es.cull = cull;
+	}
+	const int winding = mode.face ? MTLWindingClockwise : MTLWindingCounterClockwise;
+	if (es.winding != winding) {
+		[encoder setFrontFacingWinding:static_cast<MTLWinding>(winding)];
+		es.winding = winding;
+	}
+	const int clip =
+	    ctx.GetClipControl().IsZClipEnabled() ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+	if (es.clip != clip) {
+		[encoder setDepthClipMode:static_cast<MTLDepthClipMode>(clip)];
+		es.clip = clip;
+	}
+
+	const auto& offset    = ctx.GetPolyOffset();
+	const bool  use_front = mode.poly_offset_front_enable && !mode.cull_front;
+	const bool  use_back  = mode.poly_offset_back_enable && !mode.cull_back;
+	float       bias[3] {}; // constant, slope, clamp
+	if (use_front || use_back) {
+		bias[0] = use_front ? offset.front_offset : offset.back_offset;
+		bias[1] = (use_front ? offset.front_scale : offset.back_scale) / 16.0f;
+		bias[2] = offset.clamp;
+		if (!offset.db_is_float_fmt && pass.formats.depth == MTLPixelFormatDepth16Unorm) {
+			bias[0] = std::ldexp(bias[0], 16 + offset.neg_num_db_bits);
+		}
+	}
+	if (!es.bias_set || std::memcmp(es.bias, bias, sizeof(bias)) != 0) {
+		[encoder setDepthBias:bias[0] slopeScale:bias[1] clamp:bias[2]];
+		std::memcpy(es.bias, bias, sizeof(bias));
+		es.bias_set = true;
+	}
+
+	const auto& color    = ctx.GetBlendColor();
+	const float blend[4] = {color.red, color.green, color.blue, color.alpha};
+	if (!es.blend_set || std::memcmp(es.blend, blend, sizeof(blend)) != 0) {
+		[encoder setBlendColorRed:blend[0] green:blend[1] blue:blend[2] alpha:blend[3]];
+		std::memcpy(es.blend, blend, sizeof(blend));
+		es.blend_set = true;
+	}
+}
+
+void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const HW::Context& ctx,
+                   const ActivePass& active, const PassInfo& pass) {
+	StencilRefs refs;
+	const bool  has_depth   = active.has_depth && pass.depth.bound;
+	const bool  has_stencil = active.has_stencil && pass.depth.bound;
+	auto        key         = MakeDepthStencil(ctx, has_depth, has_stencil, refs);
+	if (active.depth_clear_in_draw) {
+		key.depth_func  = MTLCompareFunctionAlways;
+		key.depth_write = 1;
+	}
+	if (active.stencil_clear_in_draw) {
+		key.stencil          = 1;
+		key.front            = {};
+		key.front.func       = MTLCompareFunctionAlways;
+		key.front.pass       = MTLStencilOperationReplace;
+		key.front.fail       = MTLStencilOperationReplace;
+		key.front.depth_fail = MTLStencilOperationReplace;
+		key.front.read_mask  = 0xff;
+		key.front.write_mask = 0xff;
+		key.back             = key.front;
+		refs.front = refs.back = pass.depth.stencil_clear_value;
+	}
+	id<MTLDepthStencilState> state = GetDepthStencilState(key);
+	if (es.depth_stencil != state) {
+		[encoder setDepthStencilState:state];
+		es.depth_stencil = state;
+	}
+	if (key.stencil != 0 &&
+	    (!es.stencil_set || es.stencil_front != refs.front || es.stencil_back != refs.back)) {
+		[encoder setStencilFrontReferenceValue:refs.front backReferenceValue:refs.back];
+		es.stencil_front = refs.front;
+		es.stencil_back  = refs.back;
+		es.stencil_set   = true;
+	}
+}
+
+// NPS5_PSM_DRAWLOG=n: the first n draws, one line each.
+void LogDraw(const HW::UserConfig& ucfg, const DrawArgs& args, const DrawState& d, bool ps,
+             const ActivePass& active, const char* what) {
+	static int64_t left = EnvInt("NPS5_PSM_DRAWLOG", 0);
+	if (left <= 0) {
+		return;
+	}
+	left--;
+	PSM_LOG("draw f%llu %s kind %u prim %u n %u inst %u vs %016llx ps %016llx c0 %llx fmt %u %ux%u "
+	        "depth %llx mask %x",
+	        static_cast<unsigned long long>(d.frame), what, static_cast<unsigned>(args.kind),
+	        static_cast<unsigned>(ucfg.GetPrimType()), args.index_count, args.instance_count,
+	        static_cast<unsigned long long>(
+	            d.vertex_prep.program != nullptr ? d.vertex_prep.program->info.shader_hash : 0),
+	        static_cast<unsigned long long>(
+	            ps && d.pixel_prep.program != nullptr ? d.pixel_prep.program->info.shader_hash : 0),
+	        static_cast<unsigned long long>(d.pass.color[0].surface.address), d.pass.formats.color[0],
+	        active.width, active.height,
+	        static_cast<unsigned long long>(d.pass.depth.surface.address), d.pass.color_mask);
+}
+
+bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
+              const DrawArgs& args) {
+	auto& d = D();
+	if (!d.initialized) {
+		d.initialized = true;
+		InitPipelines(std::getenv("NPS5_PSM_CACHE_DIR"));
+	}
+	const bool indirect =
+	    args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect;
+	const bool indexed =
+	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
+	if (!indirect && (args.index_count == 0 || args.instance_count == 0)) {
+		return true;
+	}
+	if (ConsumeTargetOp(ctx)) {
+		return true;
+	}
+	if (shaders.GetVs().es_regs.data_addr == 0) {
+		d.counters.no_target++;
+		return true;
+	}
+	Primitive primitive;
+	if (!GuestPrimitive(ucfg.GetPrimType(), primitive)) {
+		d.counters.unsupported++;
+		return true;
+	}
+	if (indirect && (primitive.fan || primitive.quads || primitive.rects)) {
+		return false; // the caller reads the record on the CPU
+	}
+
+	auto& pass = d.pass;
+	pass       = PassInfo {};
+	BuildPass(ctx, pass);
+	if (pass.Empty()) {
+		d.counters.no_target++;
+		return true;
+	}
+
+	// Shader stages.
+	const bool ps_active = PixelShaderActive(ctx, shaders);
+	(void)ShaderTakePrepareFailed();
+	auto&      vertex_info   = d.vertex_info;
+	auto       vertex_params = PrepareProgram(shaders.GetVs(), ctx, ucfg, vertex_info);
+	if (ShaderTakePrepareFailed()) {
+		d.counters.unsupported++;
+		return true;
+	}
+	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
+	if (mesh && !FinishMeshStage(vertex_info)) {
+		d.counters.unsupported++;
+		return true;
+	}
+	ShaderParams pixel_params;
+	auto&        pixel_info = d.pixel_info;
+	pixel_info              = {};
+	if (ps_active) {
+		std::array<Prospero::ColorComponentMapping, 8> mapping {};
+		for (uint32_t slot = 0; slot < 8; slot++) {
+			if (pass.color[slot].bound) {
+				mapping[slot] = pass.color[slot].export_mapping;
+			}
+		}
+		pixel_params = PrepareProgram(shaders.GetPs(), ctx.GetShaderRegisters(), mapping, pixel_info);
+		ApplyPixelState(ctx, ucfg, mesh, pass, pixel_info);
+	}
+	ApplyClipSpace(ctx, vertex_info);
+
+	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
+	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
+	    vertex_info.user_clip_planes);
+	const Program* pixel = nullptr;
+	if (ps_active) {
+		pixel = GetProgram(pixel_params, pixel_info, d.pixel_prep, push_cursor);
+		if (pixel == nullptr) {
+			d.counters.unsupported++;
+			return true;
+		}
+	}
+	if (ps_active && !mesh && !primitive.rects) {
+		ShaderLinkVertexPixelParameters(vertex_info, pixel_info);
+	} else {
+		vertex_info.param_alias_mask = 0;
+	}
+	const Program* vertex = GetProgram(vertex_params, vertex_info, d.vertex_prep, push_cursor);
+	if (vertex == nullptr) {
+		d.counters.unsupported++;
+		return true;
+	}
+
+	// MTLFunctions.
+	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
+	                                                           : ShaderFlagFixupClipSpace;
+	const auto skip_pending = [&](const ShaderModule* module) {
+		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready) {
+			return false;
+		}
+		if (module->state.load(std::memory_order_acquire) == ShaderState::Failed) {
+			d.counters.unsupported++;
+		} else {
+			d.counters.skipped_compiling++;
+		}
+		return true;
+	};
+	bool rect_variant = false;
+	auto* vertex_module = Module(*vertex, vertex_flags, 0);
+	if (skip_pending(vertex_module)) {
+		if (pixel != nullptr) {
+			(void)Module(*pixel, ShaderFlagNone, 0); // compile both at once
+		}
+		return true;
+	}
+	if (primitive.rects) {
+		if (HaveRectList && vertex_module->refl.attributes == 0 &&
+		    args.kind == DrawArgs::Kind::Auto) {
+			rect_variant  = true;
+			vertex_module = Module(*vertex, vertex_flags | RectListFlag, 0);
+			if (skip_pending(vertex_module)) {
+				return true;
+			}
+		} else {
+			Unsupported("rectangle list drawn as triangles");
+		}
+	}
+	const ShaderModule* pixel_module = nullptr;
+	if (pixel != nullptr) {
+		auto* module = Module(*pixel, ShaderFlagNone, 0);
+		if (skip_pending(module)) {
+			return true;
+		}
+#ifdef PSM_HAVE_MISSING_INPUTS
+		if (const auto missing =
+		        module->refl.input_locations & ~vertex_module->refl.output_locations;
+		    missing != 0 && !mesh) {
+			module = Module(*pixel, ShaderFlagNone, missing);
+			if (skip_pending(module)) {
+				return true;
+			}
+		}
+#endif
+		pixel_module = module;
+	}
+
+	// Draw offsets.
+	int32_t  vertex_offset  = 0;
+	uint32_t first_instance = args.first_instance;
+	if (!indirect && !args.offsets_from_args) {
+		DrawOffsets(ucfg.GetIndexOffset(), vertex_info, vertex_offset, first_instance);
+	}
+
+	// Resources: may upload, detile or end the open pass; nothing may be open after this.
+	if (!ResolveStage(vertex_info.stage, *vertex_module, d.vertex_bind)) {
+		d.counters.unsupported++;
+		return true;
+	}
+	if (pixel_module != nullptr &&
+	    !ResolveStage(pixel_info.stage, *pixel_module, d.pixel_bind)) {
+		d.counters.unsupported++;
+		return true;
+	}
+	PipelineKey key {};
+	BufferView  vertex_views[PipelineKey::MaxVertexBuffers] {};
+	if (!mesh && !BindVertexInput(vertex_info, *vertex_module, key, vertex_views)) {
+		d.counters.unsupported++;
+		return true;
+	}
+
+	// Indices.
+	IndexView index;
+	uint32_t  draw_count = args.index_count;
+	if (!mesh && (primitive.fan || primitive.quads)) {
+		d.guest_indices.clear();
+		if (indexed && !ReadGuestIndices(args.index_addr, args.index_count, args.index_type,
+		                                 d.guest_indices)) {
+			d.counters.unsupported++;
+			return true;
+		}
+		if (args.index_count > (1u << 22u)) {
+			d.counters.unsupported++;
+			return true;
+		}
+		ExpandFans(d.fan_indices, args.index_count, primitive.quads ? 4 : args.index_count,
+		           d.guest_indices);
+		if (d.fan_indices.empty()) {
+			return true;
+		}
+		const auto upload = Memory::Upload(d.fan_indices.data(), d.fan_indices.size() * 4u, 16);
+		index.buffer      = upload.buffer;
+		index.offset      = upload.offset;
+		index.type        = MTLIndexTypeUInt32;
+		index.count       = static_cast<uint32_t>(d.fan_indices.size());
+		draw_count        = index.count;
+	} else if (!mesh && indexed) {
+		const bool from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
+		index = BindIndexBuffer(from_base ? args.index_base_addr : args.index_addr,
+		                        from_base ? args.index_buffer_size : args.index_count,
+		                        args.index_type);
+		if (index.buffer == nil) {
+			d.counters.unsupported++;
+			return true;
+		}
+		draw_count = index.count;
+	}
+	Memory::BufferRef arguments;
+	if (indirect) {
+		arguments = Memory::Resolve(args.args_addr, uint64_t {args.max_count - 1u} * args.stride +
+		                                                (indexed ? 20u : 16u));
+		if (!arguments) {
+			d.counters.unsupported++;
+			return true;
+		}
+	}
+	uint32_t instance_count = args.instance_count;
+	if (args.gpu_instance_address != 0) {
+		(void)Memory::ReadbackRange(args.gpu_instance_address, 4);
+		(void)Memory::Read(args.gpu_instance_address, &instance_count, 4);
+		if (instance_count == 0) {
+			return true;
+		}
+	}
+	uint32_t record_count = args.max_count;
+	if (indirect && args.count_addr != 0) {
+		uint32_t count = 0;
+		(void)Memory::ReadbackRange(args.count_addr, 4);
+		(void)Memory::Read(args.count_addr, &count, 4);
+		record_count = std::min(count, args.max_count);
+		if (record_count == 0) {
+			return true;
+		}
+	}
+
+	// The pass.
+	const auto&                 active  = BeginOrContinue(pass);
+	id<MTLRenderCommandEncoder> encoder = active.encoder;
+	if (encoder == nil) {
+		d.counters.no_target++;
+		return true;
+	}
+	auto& es = d.encoder;
+	if (es.serial != active.serial) {
+		es        = EncoderState {};
+		es.serial = active.serial;
+	}
+
+	// The pipeline.
+	key.vertex_key   = vertex_module->key;
+	key.fragment_key = pixel_module != nullptr ? pixel_module->key : 0;
+	for (uint32_t slot = 0; slot < 8; slot++) {
+		key.color_format[slot] = active.formats.color[slot];
+		if (key.color_format[slot] == 0) {
+			continue;
+		}
+		auto& blend = key.blend[slot];
+		// Only what the pixel shader exports is written.
+		blend.write_mask = pixel_module != nullptr && pixel_module->refl.color_type[slot] != OutputType::None
+		                       ? static_cast<uint8_t>(MetalWriteMask(active.WriteMask(pass, slot)))
+		                       : 0;
+		if (blend.write_mask != 0) {
+			const auto& control = ctx.GetBlendControl(slot);
+			SetBlend(blend, control,
+			         control.enable && !ctx.GetRenderTarget(slot).info.blend_bypass &&
+			             !FormatIsInteger(key.color_format[slot]));
+		}
+	}
+	key.depth_format      = active.formats.depth;
+	key.stencil_format    = active.formats.stencil;
+	key.samples           = active.formats.samples;
+	key.topology          = static_cast<uint8_t>(primitive.cls);
+	key.alpha_to_coverage = ps_active && key.samples > 1 && ctx.GetShaderRegisters().AlphaToMask();
+	key.mesh              = mesh ? 1 : 0;
+	PipelineState              state = PipelineState::Pending;
+	id<MTLRenderPipelineState> pipeline =
+	    GetRenderPipeline(key, vertex_module, pixel_module, PipelineWaitMs(), state);
+	if (pipeline == nil) {
+		if (state == PipelineState::Failed) {
+			d.counters.unsupported++;
+		} else {
+			d.counters.skipped_compiling++;
+		}
+		LogDraw(ucfg, args, d, ps_active, active, "no pipeline");
+		return true;
+	}
+
+	// State.
+	const auto& outputs = vertex_info.stage.program->info.outputs;
+	const bool  indexed_viewports =
+	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
+		    return output.kind == IR::StageOutputKind::ViewportIndex;
+	    });
+	bool empty = false;
+	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, empty);
+	if (empty) {
+		LogDraw(ucfg, args, d, ps_active, active, "empty scissor");
+		return true;
+	}
+	SetDepthState(encoder, es, ctx, active, pass);
+	if (es.pipeline != pipeline) {
+		[encoder setRenderPipelineState:pipeline];
+		es.pipeline = pipeline;
+	}
+
+	// Arguments.
+	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, d.vertex_bind);
+	if (pixel_module != nullptr) {
+		ApplyStage(encoder, EncoderStage::Fragment, d.pixel_bind);
+	}
+	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
+		if (key.buffers[b].used == 0) {
+			continue;
+		}
+		const auto& ref = vertex_views[b].ref;
+		if (es.vertex[b].buffer != ref.buffer) {
+			[encoder setVertexBuffer:ref.buffer offset:ref.offset atIndex:VertexBufferTop - b];
+		} else if (es.vertex[b].offset != ref.offset) {
+			[encoder setVertexBufferOffset:ref.offset atIndex:VertexBufferTop - b];
+		}
+		es.vertex[b].buffer = ref.buffer;
+		es.vertex[b].offset = ref.offset;
+	}
+	uint32_t push[32] {};
+	MeshDraw mesh_draw;
+	if (mesh) {
+		mesh_draw.count          = args.index_count;
+		mesh_draw.instance_count = instance_count;
+		mesh_draw.first_vertex =
+		    static_cast<uint32_t>(vertex_offset + (indexed ? args.base_vertex
+		                                                   : static_cast<int32_t>(args.first_vertex)));
+		mesh_draw.first_instance = first_instance;
+		mesh_draw.index_size  = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
+		mesh_draw.index_address = indexed ? args.index_addr : 0;
+		MeshPush(mesh_draw, push, vertex_info.mesh.split_groups != 0);
+	}
+	if (vertex_info.user_clip_planes != 0) {
+		const auto& planes = ctx.GetUserClipPlanes();
+		uint32_t    dword  = IR::PushData::UserClipPlaneDword;
+		uint32_t    source = 0;
+		for (uint32_t mask = vertex_info.user_clip_planes; mask != 0 && dword + 4 <= 32; mask >>= 1u) {
+			for (uint32_t i = 0; i < 4; i++) {
+				push[dword++] = planes[source++];
+			}
+		}
+	}
+	PackPush(d.vertex_bind, push);
+	if (pixel_module != nullptr) {
+		PackPush(d.pixel_bind, push);
+	}
+	if (vertex_module->refl.uses_push || mesh) {
+		if (mesh) {
+			[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+		} else {
+			[encoder setVertexBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+		}
+	}
+	if (pixel_module != nullptr && pixel_module->refl.uses_push) {
+		[encoder setFragmentBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+	}
+
+	// The draw.
+	if (mesh) {
+		if (indirect) {
+			Unsupported("indirect mesh draw");
+			return false;
+		}
+		EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
+		d.counters.mesh_draws++;
+	} else if (indirect) {
+		for (uint32_t i = 0; i < std::min(record_count, 4096u); i++) {
+			const auto offset = arguments.offset + uint64_t {i} * args.stride;
+			if (indexed) {
+				[encoder drawIndexedPrimitives:primitive.type
+				                     indexType:index.type
+				                   indexBuffer:index.buffer
+				             indexBufferOffset:index.offset
+				                indirectBuffer:arguments.buffer
+				          indirectBufferOffset:offset];
+			} else {
+				[encoder drawPrimitives:primitive.type
+				          indirectBuffer:arguments.buffer
+				    indirectBufferOffset:offset];
+			}
+		}
+		d.counters.indirect_draws++;
+	} else if (index.buffer != nil) {
+		const int64_t base = indexed ? int64_t {vertex_offset} + args.base_vertex
+		                             : int64_t {vertex_offset} + args.first_vertex;
+		[encoder drawIndexedPrimitives:primitive.type
+		                    indexCount:draw_count
+		                     indexType:index.type
+		                   indexBuffer:index.buffer
+		             indexBufferOffset:index.offset
+		                 instanceCount:instance_count
+		                    baseVertex:base
+		                  baseInstance:first_instance];
+	} else {
+		const auto first = static_cast<uint32_t>(vertex_offset + static_cast<int32_t>(args.first_vertex));
+		if (rect_variant) {
+			// Six vertices for every three of the guest (the variant divides vertex_id again).
+			[encoder drawPrimitives:MTLPrimitiveTypeTriangle
+			            vertexStart:first * 2u
+			            vertexCount:args.index_count / 3u * 6u
+			          instanceCount:instance_count
+			           baseInstance:first_instance];
+		} else {
+			[encoder drawPrimitives:primitive.type
+			            vertexStart:first
+			            vertexCount:args.index_count
+			          instanceCount:instance_count
+			           baseInstance:first_instance];
+		}
+	}
+	d.counters.draws++;
+	NoteDrawEncoded(pass);
+	const auto note = [](const StageBindings& bindings) {
+		if (bindings.writes_memory || bindings.unknown_access) {
+			Sync::NotePassWritesMemory();
+		}
+	};
+	note(d.vertex_bind);
+	if (pixel_module != nullptr) {
+		note(d.pixel_bind);
+	}
+	if (d.vertex_bind.reads_images) {
+		Sync::NoteVertexReadsImages();
+	}
+	LogDraw(ucfg, args, d, ps_active, active, "ok");
+	return true;
+}
+
+} // namespace
+
+bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::Shader& shaders,
+          const DrawArgs& args) {
+	const auto begin = NowNs();
+	bool       ok    = false;
+	@autoreleasepool {
+		ok = DrawImpl(ctx, user_config, shaders, args);
+	}
+	D().counters.encode_ns += NowNs() - begin;
+	return ok;
+}
+
+DrawCounters TakeDrawCounters() {
+	auto&      d         = D();
+	auto       out       = d.counters;
+	const auto pipelines = GetPipelineCounters();
+	out.pipelines_created   = pipelines.ready - d.pipelines_seen;
+	out.pipeline_compile_ns = pipelines.compile_ns - d.pipeline_ns_seen;
+	d.pipelines_seen        = pipelines.ready;
+	d.pipeline_ns_seen      = pipelines.compile_ns;
+	d.counters              = {};
+	return out;
+}
+
+void DrawFrameEnd() {
+	auto& d = D();
+	d.frame++;
+	if (d.frame % 1800u == 0) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			SavePipelines();
+			FlushProgramCache();
+		});
+	}
+}
+
+void DrawShutdown() {
+	ShutdownPipelines();
+	FlushProgramCache();
+}
+
+} // namespace Libs::Graphics::Psm
