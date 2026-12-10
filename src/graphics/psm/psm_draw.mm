@@ -677,11 +677,53 @@ bool CoversClipSpace(const ShaderVertexInputInfo& info, uint32_t first, uint32_t
 	return CornersCoverClipSpace(x, y, count);
 }
 
+// NPS5_PSM_DRAWPROF=1: where a draw's CPU time goes, one line every 300 frames.
+enum class Lap : uint8_t { Targets, PrepareVs, PreparePs, ProgramPs, ProgramVs, Modules, Resolve, Input, Pipeline, Pass, State, Encode, Count };
+struct DrawProfile {
+	bool     on = EnvBool("NPS5_PSM_DRAWPROF", false);
+	uint64_t last = 0, draws = 0, ns[static_cast<int>(Lap::Count)] {};
+	void     Begin() {
+		if (on) {
+			last = NowNs();
+			draws++;
+		}
+	}
+	void Mark(Lap lap) {
+		if (on) {
+			const auto now = NowNs();
+			ns[static_cast<int>(lap)] += now - last;
+			last = now;
+		}
+	}
+	void Report() {
+		if (!on || draws == 0) {
+			return;
+		}
+		static const char* const names[] = {"targets", "prep-vs", "prep-ps", "prog-ps", "prog-vs", "modules",
+		                                    "resolve", "input", "pipeline", "pass", "state", "encode"};
+		char text[512];
+		int  at = 0;
+		for (int i = 0; i < static_cast<int>(Lap::Count); i++) {
+			at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at), " %s %.0f", names[i],
+			                    static_cast<double>(ns[i]) / static_cast<double>(draws));
+			ns[i] = 0;
+		}
+		PSM_LOG("draw profile, ns a draw (%llu draws):%s", static_cast<unsigned long long>(draws), text);
+		draws = 0;
+	}
+};
+DrawProfile& Profile() {
+	static auto* profile = new DrawProfile;
+	return *profile;
+}
+
 // target_filter: the colour slots this pass of the draw may write; split: receives the slots left
 // for a second pass.
 bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
               const DrawArgs& args, uint32_t target_filter, uint32_t& split) {
-	auto& d = D();
+	auto& d       = D();
+	auto& profile = Profile();
+	profile.Begin();
 	if (!d.initialized) {
 		d.initialized = true;
 		InitPipelines(std::getenv("NPS5_PSM_CACHE_DIR"));
@@ -738,6 +780,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 
+	profile.Mark(Lap::Targets);
 	// Shader stages.
 	const bool ps_active = PixelShaderActive(ctx, shaders);
 	(void)ShaderTakePrepareFailed();
@@ -748,6 +791,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
+	profile.Mark(Lap::PrepareVs);
 	if (mesh && indirect) {
 		// The engine's per-flip draw with fewer indices than one primitive: it draws nothing,
 		// whatever its record holds (host_gpu/renderer/meshIndirect.h AlwaysEmpty).
@@ -781,6 +825,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
 	    vertex_info.user_clip_planes);
+	profile.Mark(Lap::PreparePs);
 	const Program* pixel = nullptr;
 	if (ps_active) {
 		pixel = GetProgram(pixel_params, pixel_info, d.pixel_prep, push_cursor);
@@ -789,6 +834,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			return true;
 		}
 	}
+	profile.Mark(Lap::ProgramPs);
 	// The targets are those the pixel program exports to.
 	uint32_t exported = 0;
 	if (pixel != nullptr) {
@@ -818,6 +864,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 
+	profile.Mark(Lap::ProgramVs);
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;
@@ -938,6 +985,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 
+	profile.Mark(Lap::Modules);
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
 	if (!ResolveStage(vertex_info.stage, *vertex_module, d.vertex_bind)) {
 		d.counters.unsupported++;
@@ -948,6 +996,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		d.counters.unsupported++;
 		return true;
 	}
+	profile.Mark(Lap::Resolve);
 	PipelineKey key {};
 	BufferView  vertex_views[PipelineKey::MaxVertexBuffers] {};
 	if (!mesh && !BindVertexInput(vertex_info, *vertex_module, key, vertex_views)) {
@@ -990,6 +1039,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			return true;
 		}
 	}
+	profile.Mark(Lap::Input);
 	// The pipeline of the draw in a pass of `formats`.
 	key.vertex_key        = vertex_module->key;
 	key.fragment_key      = pixel_module != nullptr ? pixel_module->key : 0;
@@ -1124,8 +1174,10 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	}
 
 	// The pass.
+	profile.Mark(Lap::Pipeline);
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
+	profile.Mark(Lap::Pass);
 	if (encoder == nil) {
 		d.counters.no_target++;
 		return true;
@@ -1146,6 +1198,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 
+	profile.Mark(Lap::Pipeline);
 	// State.
 	const auto& outputs = vertex_info.stage.program->info.outputs;
 	const bool  indexed_viewports =
@@ -1164,6 +1217,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		es.pipeline = pipeline;
 	}
 
+	profile.Mark(Lap::State);
 	// Arguments.
 	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, d.vertex_bind);
 	if (pixel_module != nullptr) {
@@ -1271,6 +1325,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		Sync::NoteVertexReadsImages();
 	}
 	LogDraw(ctx, ucfg, args, d, ps_active, active, "ok");
+	profile.Mark(Lap::Encode);
 	return true;
 }
 
@@ -1307,6 +1362,9 @@ DrawCounters TakeDrawCounters() {
 void DrawFrameEnd() {
 	auto& d = D();
 	d.frame++;
+	if (d.frame % 300u == 0) {
+		Profile().Report();
+	}
 	if (d.frame % 1800u == 0) {
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 			SavePipelines(); // the program cache has a saver thread of its own
