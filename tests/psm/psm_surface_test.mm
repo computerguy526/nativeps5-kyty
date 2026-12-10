@@ -9,8 +9,10 @@
 #include "psm_test.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_detile.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
@@ -57,8 +59,9 @@ void EndPass(EndReason) { g_ends++; }
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor*) { return nil; }
 void EndRenderPass() {}
 namespace Guard {
-void Watch(id<MTLCommandBuffer>) {}
+bool Watch(id<MTLCommandBuffer>) { return true; }
 } // namespace Guard
+BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
@@ -265,6 +268,76 @@ PSM_TEST(sampled_upload_and_reupload) {
 	TileCpu(plan, linear.data(), Guest(address));
 	PSM_EQ(GetTextureStats().uploads, uploads + 1);
 	g_gpu_write = 0;
+}
+
+// A chain whose finest levels a T# hides (MIN_LOD): the texture does not hold them, its view starts at
+// the same texels, a T# that shows more makes it larger, a storage image of it has every level.
+PSM_TEST(a_chain_holds_the_levels_its_descriptors_show) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	TextureLayoutDesc d;
+	d.format        = BufferFormat::k8_8_8_8UNorm;
+	d.tile          = TileMode::kStandard64KB;
+	d.width         = 512;
+	d.height        = 512;
+	d.levels        = 6;
+	d.layout_levels = 6;
+	DetilePlan plan;
+	PSM_CHECK(BuildDetilePlan(d, plan));
+	std::vector<uint8_t> linear(plan.staging_bytes);
+	for (size_t i = 0; i < linear.size(); i++) {
+		linear[i] = static_cast<uint8_t>(i * 13 + (i >> 9u));
+	}
+	const uint64_t address = GuestBase + 0x3000000;
+	TileCpu(plan, linear.data(), Guest(address));
+	const auto level_is = [&](id<MTLTexture> view, uint32_t level) {
+		const auto& r = plan.regions[level];
+		PSM_EQ(view.width, NSUInteger(r.width));
+		const auto texels = ReadTexture(view, 4);
+		return texels.size() == r.slice_bytes &&
+		       std::memcmp(texels.data(), linear.data() + r.linear_offset, texels.size()) == 0;
+	};
+	auto whole = Tsharp(address, d.format, d.width, d.height, d.tile, d.levels);
+	auto two   = whole;
+	two.w[1] |= (2u * 256u) << 8u; // MIN_LOD 2
+	const auto uploaded = GetTextureStats().upload_bytes;
+	const auto small    = GetTexture(two.w, Sampled2D);
+	PSM_EQ(small.base.width, NSUInteger(128));
+	PSM_EQ(small.base.mipmapLevelCount, NSUInteger(4));
+	PSM_EQ(small.texture.mipmapLevelCount, NSUInteger(4));
+	PSM_CHECK(level_is(small.texture, 2));
+	PSM_CHECK(GetTextureStats().upload_bytes - uploaded < plan.guest_bytes / 4);
+	// Asked for again, and by a T# that hides more: the same texture.
+	auto three = whole;
+	three.w[1] |= (3u * 256u) << 8u;
+	PSM_CHECK(GetTexture(two.w, Sampled2D).texture == small.texture);
+	const auto third = GetTexture(three.w, Sampled2D);
+	PSM_CHECK(third.base == small.base);
+	PSM_EQ(third.texture.mipmapLevelCount, NSUInteger(3));
+	// The game streamed the rest in.
+	const auto grown = GetTextureStats().trim_grown;
+	const auto full  = GetTexture(whole.w, Sampled2D);
+	PSM_EQ(GetTextureStats().trim_grown, grown + 1);
+	PSM_EQ(full.base.mipmapLevelCount, NSUInteger(6));
+	PSM_CHECK(level_is(full.texture, 0));
+	const auto after = GetTexture(two.w, Sampled2D);
+	PSM_CHECK(after.base == full.base);
+	PSM_EQ(after.texture.width, NSUInteger(128));
+	// A chain that is trimmed when a shader starts to write it.
+	const uint64_t other = GuestBase + 0x3400000;
+	TileCpu(plan, linear.data(), Guest(other));
+	auto hidden = Tsharp(other, d.format, d.width, d.height, d.tile, d.levels);
+	auto shown  = hidden;
+	hidden.w[1] |= (1u * 256u) << 8u;
+	PSM_EQ(GetTexture(hidden.w, Sampled2D).base.width, NSUInteger(256));
+	ViewUse storage;
+	storage.storage = storage.identity = true;
+	const auto written = GetTexture(shown.w, storage);
+	PSM_EQ(written.base.width, NSUInteger(512));
+	PSM_CHECK(level_is(written.texture, 0));
+	PSM_CHECK(Submit());
 }
 
 PSM_TEST(cpu_rewritten_textures_are_renamed) {
