@@ -124,6 +124,11 @@ void Barrier(BarrierKind kind);
 // the CPU at once when no recorded, uncompleted GPU work touches either range; else on the GPU
 // timeline.
 void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
+// A label-sized fill behind uncompleted GPU work, with CP-visible labels (KYTY_LABEL_MODE=split):
+// recorded on the GPU timeline WITHOUT marking the bytes as GPU-written, so that the command
+// processor's own wait on the label does not drain the GPU (it takes the value from the deferred
+// label the caller registers) while guest threads see it in order. False: nothing was recorded.
+[[nodiscard]] bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value);
 void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds);
 // WRITE_DATA: true when the bytes were recorded on the GPU timeline (the destination is written by
 // uncompleted GPU work); false: the caller writes them with the CPU now.
@@ -165,7 +170,7 @@ struct Stats {
 	uint64_t encoder_splits  = 0; // encoder ends a barrier caused
 	uint64_t memory_barriers = 0; // in-encoder memory barriers
 	uint64_t commits         = 0;
-	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0;
+	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0, writes_cpu = 0, label_fills = 0;
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 };

@@ -55,6 +55,7 @@
 #include "kernel/eventQueueFilters.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/syncOnAddress.h"
 #include "libs/errno.h"
 #undef private
 #undef protected
@@ -128,11 +129,13 @@ int64_t LazyLead() {
 }
 uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 } // namespace
+static CommandScheduler* g_guest_scheduler = nullptr;
 
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this) {
+	g_guest_scheduler = this;
 	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
 	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
 	if (LazyLead() > 0) {
@@ -247,7 +250,33 @@ void MasterSemaphore::Wait(uint64_t tick) {
 }
 
 // ---- BufferCache: CP memory packets ---------------------------------------------------------------------
+// A DMA_DATA fill of a label with CP-visible labels: the command processor sees the value at once
+// (a deferred label entry), guest threads when the GPU reaches it (Sync::LabelFill).
+static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
+	static const bool split = [] {
+		const char* mode = std::getenv("KYTY_LABEL_MODE");
+		return mode != nullptr && std::strcmp(mode, "split") == 0;
+	}();
+	if (!split || size > 8u || g_guest_scheduler == nullptr ||
+	    !Psm::Sync::LabelFill(vaddr, size, value)) {
+		return false;
+	}
+	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
+	const auto tick = Psm::Sync::CurrentTick();
+	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick,
+	                     uint64_t {value} | (uint64_t {value} << 32u), true);
+	g_guest_scheduler->DeferPriorityOperation([&gpu, vaddr, size, tick] {
+		LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
+		    reinterpret_cast<volatile void*>(vaddr), size);
+		gpu.RemoveDeferredLabel(vaddr, tick);
+	});
+	return true;
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, bool) {
+	if (!is_gds && FillLabel(vaddr, size, value)) {
+		return;
+	}
 	Psm::Sync::FillBuffer(vaddr, size, value, is_gds);
 }
 void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst_gds,

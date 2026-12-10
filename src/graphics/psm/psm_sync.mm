@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
 
 #include <algorithm>
 #include <array>
@@ -57,7 +58,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
-	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, gpu_ns {0}, cb_errors {0};
+	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, gpu_ns {0}, cb_errors {0};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -949,6 +950,26 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
+	auto& s = S();
+	if (bytes == 0 || bytes > 8u || ((dst | bytes) & 3u) != 0 || !GpuBusy() ||
+	    Memory::IsGpuWritten(dst, bytes)) {
+		return false;
+	}
+	const auto ref = Memory::Resolve(dst, bytes);
+	if (!ref || ref.size < bytes) {
+		return false;
+	}
+	const auto dwords = static_cast<uint32_t>(bytes / 4u);
+	if (s.pass_open) {
+		s.small_fills.push_back({dst, ref.buffer, ref.offset, dwords, value});
+	} else {
+		(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, dwords);
+	}
+	s.stats.label_fills.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds) {
 	auto& s = S();
 	if (bytes == 0 || (dst_gds && src_gds)) {
@@ -1029,6 +1050,7 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	// A larger one is data: always behind the recorded work.
 	if (!Memory::IsGpuWritten(dst, bytes) && !ReadPending(dst, bytes) &&
 	    (bytes <= 8u || !GpuBusy())) {
+		S().stats.writes_cpu.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 	const auto ref = Memory::Resolve(dst, bytes);
@@ -1138,6 +1160,7 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 		(void)ComputeEncoder();
 	}
 	Memory::MarkGpuWritten(address, size);
+	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
 	if (s.concurrent && size != 0) {
 		s.dispatch_ranges.push_back({address, address + size, true});
 	}
@@ -1169,6 +1192,8 @@ Stats GetStats() noexcept {
 	r.copies_cpu      = a.copies_cpu.load();
 	r.copies_gpu      = a.copies_gpu.load();
 	r.writes_gpu      = a.writes_gpu.load();
+	r.writes_cpu      = a.writes_cpu.load();
+	r.label_fills     = a.label_fills.load();
 	r.gpu_ns          = a.gpu_ns.load();
 	r.cb_errors       = a.cb_errors.load();
 	return r;
@@ -1231,6 +1256,8 @@ int FormatStats(char* out, int size) {
 	add(" | fill %llu/%llu/%llu", static_cast<unsigned long long>(now.fills_cpu - old.fills_cpu),
 	    static_cast<unsigned long long>(now.fills_gpu - old.fills_gpu),
 	    static_cast<unsigned long long>(now.fills_held - old.fills_held));
+	add(" label %llu wd-cpu %llu", static_cast<unsigned long long>(now.label_fills - old.label_fills),
+	    static_cast<unsigned long long>(now.writes_cpu - old.writes_cpu));
 	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
 	    static_cast<unsigned long long>(now.copies_gpu - old.copies_gpu),
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
