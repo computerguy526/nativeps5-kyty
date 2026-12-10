@@ -14,6 +14,7 @@
 #include "libs/libs.h"
 #include "libs/netPadWire.h"
 #include "libs/padData.h"
+#include "libs/tiltMath.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -1581,12 +1582,9 @@ static Quat QuatMultiply(const Quat& a, const Quat& b) {
 }
 
 void GameController::UpdateEmulatedTilt() {
-	constexpr float max_angle = 0.7853982f; // 45 degrees at full stick deflection
-	const auto      angle     = [](int value) {
-        return std::clamp((value - 128) / 127.0f, -1.0f, 1.0f) * max_angle;
-	};
-	const float roll  = angle(m_emulated_stick[0]);
-	const float pitch = angle(m_emulated_stick[1]);
+	// Rest deadzone: a resting stick (or its jitter) must give zero tilt and zero angular rate.
+	const float roll  = TiltMath::StickToAngle(m_emulated_stick[0]);
+	const float pitch = TiltMath::StickToAngle(m_emulated_stick[1]);
 
 	const Quat q_pitch {std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
 	const Quat q_roll {0.0f, 0.0f, std::sin(-roll * 0.5f), std::cos(-roll * 0.5f)};

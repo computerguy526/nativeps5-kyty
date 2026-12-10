@@ -1926,6 +1926,10 @@ add_executable(pad_motion_e2e_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMotio
 target_link_libraries(pad_motion_e2e_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(pad_motion_e2e_tests PRIVATE ${inc_headers})
 
+# Emulated tilt rest deadzone (pad without a gyro): pure stick -> angle mapping (header only).
+add_executable(tilt_math_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/TiltMathTests.cpp")
+target_include_directories(tilt_math_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # Mouse as the touch pad (NPS5_MOUSE_TOUCHPAD): settings, window -> pad mapping, finger life (headers only).
 add_executable(mouse_touch_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MouseTouchTests.cpp")
 target_include_directories(mouse_touch_tests PRIVATE "${KYTY_SOURCE_DIR}")

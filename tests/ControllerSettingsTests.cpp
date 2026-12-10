@@ -1139,6 +1139,31 @@ void TestNoNeutralPublishWhileSensorsClaimed() {
 		ToggleGyroEmulation(1);
 		Check(PadGetMotionStatus(1, &status) && status.live, "emulated tilt not live");
 	}
+	// Emulated tilt rest deadzone: a resting stick offset or jitter gives identity orientation, level
+	// accel and zero angular velocity; a real deflection tilts; full deflection is unchanged.
+	{
+		Controller controller;
+		PadData    data {};
+		ToggleGyroEmulation(1);
+		const int rest[][2] = {{129, 127}, {127, 129}, {128, 128}, {130, 126}, {128, 129}};
+		for (const auto& r: rest) {
+			SetRightStick(1, r[0], r[1]);
+			Check(PadReadState(1, &data) == 0, "emulated tilt read failed");
+			Check(data.orientation_x == 0.0f && data.orientation_y == 0.0f && data.orientation_z == 0.0f &&
+			          data.orientation_w == 1.0f,
+			      "resting stick offset tilts");
+			Check(data.acceleration_x == 0.0f && data.acceleration_y == 1.0f && data.acceleration_z == 0.0f,
+			      "resting stick offset biases accel");
+			Check(data.angular_velocity_x == 0.0f && data.angular_velocity_y == 0.0f &&
+			          data.angular_velocity_z == 0.0f,
+			      "resting stick jitter gives angular velocity");
+		}
+		SetRightStick(1, 255, 128);
+		Check(PadReadState(1, &data) == 0 && data.orientation_z != 0.0f, "full deflection does not tilt");
+		SetRightStick(1, 128, 128);
+		Check(PadReadState(1, &data) == 0 && data.orientation_z == 0.0f && data.orientation_w == 1.0f,
+		      "returning to rest keeps a tilt");
+	}
 	const std::string line = PM::FormatStatusLine(true, false, 0, 0, 5, 2, 0, true);
 	Check(line.find("live=NO") != std::string::npos && line.find("NEUTRAL-DEFAULT") != std::string::npos,
 	      "the status line does not flag the dead sensors");
