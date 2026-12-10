@@ -3,7 +3,12 @@
 #include "graphics/psm/psm_ngg.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+
+#include <algorithm>
 
 namespace Libs::Graphics::Psm {
 
@@ -15,7 +20,8 @@ constexpr uint32_t MaxMeshVertices   = 256;
 constexpr uint32_t MaxMeshPrimitives = 512;
 constexpr uint32_t MaxMeshMemory     = 32u * 1024u;
 // A garbage count cannot hang the GPU.
-constexpr uint32_t MaxGroups = 65535;
+constexpr uint32_t MaxGroups      = 65535;
+constexpr uint32_t MaxTotalGroups = 1u << 22u; // groups x instances (both fit 16 bits)
 } // namespace
 
 bool FinishMeshStage(ShaderVertexInputInfo& info) {
@@ -49,6 +55,75 @@ void MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups) {
 	}
 }
 
+void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], uint32_t out[10]) {
+	const bool     indexed = in.indexed != 0;
+	const uint32_t count =
+	    indexed && in.index_buffer_size != 0 ? std::min(record[0], in.index_buffer_size) : record[0];
+	const uint32_t primitives =
+	    count < in.primitive_size ? 0u : (count - in.primitive_size) / in.primitive_step + 1u;
+	uint32_t groups    = primitives == 0 ? 0u : (primitives - 1u) / in.primitives_per_group + 1u;
+	uint32_t instances = record[1];
+	// As EncodeMesh: a garbage record draws nothing.
+	if (groups > MaxGroups || instances > MaxGroups || groups == 0 || instances == 0 ||
+	    groups * instances > MaxTotalGroups) {
+		groups = instances = 0;
+	}
+	const uint64_t base    = uint64_t {in.index_base_lo} | (uint64_t {in.index_base_hi} << 32u);
+	const uint64_t address = indexed ? base + uint64_t {record[2]} * in.index_size : 0u;
+	out[0] = groups;
+	out[1] = instances;
+	out[2] = 1;
+	out[3] = 0;
+	out[4] = count;
+	out[5] = indexed ? record[3] : record[2];
+	out[6] = indexed ? record[4] : record[3];
+	out[7] = indexed ? in.index_size : 0u;
+	out[8] = static_cast<uint32_t>(address);
+	out[9] = static_cast<uint32_t>(address >> 32u);
+}
+
+NSString* const MeshIndirectKernel = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct In { uint indexed, index_size, base_lo, base_hi, index_buffer_size, prim_size, prim_step, per_group; };
+kernel void psm_mesh_indirect(device const uint* r [[buffer(0)]], device uint* o [[buffer(1)]],
+                              constant In& in [[buffer(2)]]) {
+  const bool indexed = in.indexed != 0u;
+  const uint count = indexed && in.index_buffer_size != 0u ? min(r[0], in.index_buffer_size) : r[0];
+  const uint prims = count < in.prim_size ? 0u : (count - in.prim_size) / in.prim_step + 1u;
+  uint groups = prims == 0u ? 0u : (prims - 1u) / in.per_group + 1u;
+  uint instances = r[1];
+  if (groups > 65535u || instances > 65535u || groups == 0u || instances == 0u ||
+      groups * instances > 4194304u) { groups = 0u; instances = 0u; }
+  const ulong base = ulong(in.base_lo) | (ulong(in.base_hi) << 32);
+  const ulong address = indexed ? base + ulong(r[2]) * ulong(in.index_size) : 0ul;
+  o[0] = groups; o[1] = instances; o[2] = 1u; o[3] = 0u;
+  o[4] = count;
+  o[5] = indexed ? r[3] : r[2];
+  o[6] = indexed ? r[4] : r[3];
+  o[7] = indexed ? in.index_size : 0u;
+  o[8] = uint(address);
+  o[9] = uint(address >> 32);
+}
+)";
+
+bool EncodeMeshIndirect(id<MTLBuffer> record, uint64_t record_offset, const MeshIndirectInputs& in,
+                        id<MTLBuffer> out, uint64_t out_offset) {
+	id<MTLComputePipelineState> pipeline =
+	    Compute::BuiltinPipeline("psm_mesh_indirect", MeshIndirectKernel, @"psm_mesh_indirect");
+	if (pipeline == nil || record == nil || out == nil) {
+		return false;
+	}
+	id<MTLComputeCommandEncoder> encoder = ComputeEncoder();
+	Sync::BeforeDispatch(encoder, true);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:record offset:record_offset atIndex:0];
+	[encoder setBuffer:out offset:out_offset atIndex:1];
+	[encoder setBytes:&in length:sizeof(in) atIndex:2];
+	[encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	return true;
+}
+
 void EncodeMesh(id<MTLRenderCommandEncoder> encoder, const ShaderMeshInputInfo& mesh,
                 const MeshDraw& draw, const uint32_t workgroup[3]) {
 	const auto groups    = MeshGroups(mesh, draw.count);
@@ -56,7 +131,7 @@ void EncodeMesh(id<MTLRenderCommandEncoder> encoder, const ShaderMeshInputInfo& 
 	if (groups == 0 || instances == 0) {
 		return;
 	}
-	if (groups > MaxGroups || uint64_t {groups} * instances > (uint64_t {1} << 22u)) {
+	if (groups > MaxGroups || uint64_t {groups} * instances > MaxTotalGroups) {
 		Unsupported("mesh draw with too many groups");
 		return;
 	}

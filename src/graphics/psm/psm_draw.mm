@@ -726,7 +726,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		    vertex_info.mesh.InputPrimitiveCount(args.index_buffer_size) == 0) {
 			return true;
 		}
-		return false; // the caller reads the record on the CPU
+		if (args.max_count != 1 || args.count_addr != 0) {
+			return false; // the caller reads the records on the CPU
+		}
 	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
 		d.counters.unsupported++;
@@ -1015,6 +1017,61 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		}
 	}
 
+	// The draw's push-constant block.
+	uint32_t push[32] {};
+	MeshDraw mesh_draw;
+	if (mesh) {
+		mesh_draw.count          = args.index_count;
+		mesh_draw.instance_count = instance_count;
+		mesh_draw.first_vertex =
+		    static_cast<uint32_t>(vertex_offset + (indexed ? args.base_vertex
+		                                                   : static_cast<int32_t>(args.first_vertex)));
+		mesh_draw.first_instance = first_instance;
+		mesh_draw.index_size  = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
+		mesh_draw.index_address = indexed ? args.index_addr : 0;
+		MeshPush(mesh_draw, push, vertex_info.mesh.split_groups != 0);
+	}
+	if (vertex_info.user_clip_planes != 0) {
+		const auto& planes = ctx.GetUserClipPlanes();
+		uint32_t    dword  = IR::PushData::UserClipPlaneDword;
+		uint32_t    source = 0;
+		for (uint32_t mask = vertex_info.user_clip_planes; mask != 0 && dword + 4 <= 32; mask >>= 1u) {
+			for (uint32_t i = 0; i < 4; i++) {
+				push[dword++] = planes[source++];
+			}
+		}
+	}
+	PackPush(d.vertex_bind, push);
+	if (pixel_module != nullptr) {
+		PackPush(d.pixel_bind, push);
+	}
+	// An indirect mesh draw: its record becomes threadgroup counts and push dwords on the GPU.
+	Memory::UploadRef mesh_args;
+	if (mesh && indirect) {
+		mesh_args = Memory::Alloc(MeshIndirectBytes, 16);
+		if (mesh_args.buffer == nil) {
+			d.counters.unsupported++;
+			return true;
+		}
+		std::memcpy(static_cast<uint8_t*>(mesh_args.cpu) + MeshIndirectPushOffset, push, sizeof(push));
+		const auto&        info = vertex_info.mesh;
+		MeshIndirectInputs in;
+		in.indexed              = indexed ? 1 : 0;
+		in.index_size           = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
+		in.index_base_lo        = static_cast<uint32_t>(args.index_base_addr);
+		in.index_base_hi        = static_cast<uint32_t>(args.index_base_addr >> 32u);
+		in.index_buffer_size    = args.index_buffer_size;
+		in.primitive_size       = info.InputPrimitiveSize();
+		in.primitive_step       = info.InputPrimitiveStep();
+		in.primitives_per_group = info.primitives_per_group;
+		Sync::NoteGpuRead(args.args_addr, indexed ? 20 : 16);
+		if (!EncodeMeshIndirect(arguments.buffer, arguments.offset, in, mesh_args.buffer,
+		                        mesh_args.offset)) {
+			d.counters.unsupported++;
+			return true;
+		}
+	}
+
 	// The pass.
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
@@ -1074,35 +1131,12 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		es.vertex[b].buffer = ref.buffer;
 		es.vertex[b].offset = ref.offset;
 	}
-	uint32_t push[32] {};
-	MeshDraw mesh_draw;
-	if (mesh) {
-		mesh_draw.count          = args.index_count;
-		mesh_draw.instance_count = instance_count;
-		mesh_draw.first_vertex =
-		    static_cast<uint32_t>(vertex_offset + (indexed ? args.base_vertex
-		                                                   : static_cast<int32_t>(args.first_vertex)));
-		mesh_draw.first_instance = first_instance;
-		mesh_draw.index_size  = indexed ? (args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2)) : 0;
-		mesh_draw.index_address = indexed ? args.index_addr : 0;
-		MeshPush(mesh_draw, push, vertex_info.mesh.split_groups != 0);
-	}
-	if (vertex_info.user_clip_planes != 0) {
-		const auto& planes = ctx.GetUserClipPlanes();
-		uint32_t    dword  = IR::PushData::UserClipPlaneDword;
-		uint32_t    source = 0;
-		for (uint32_t mask = vertex_info.user_clip_planes; mask != 0 && dword + 4 <= 32; mask >>= 1u) {
-			for (uint32_t i = 0; i < 4; i++) {
-				push[dword++] = planes[source++];
-			}
-		}
-	}
-	PackPush(d.vertex_bind, push);
-	if (pixel_module != nullptr) {
-		PackPush(d.pixel_bind, push);
-	}
 	if (vertex_module->refl.uses_push || mesh) {
-		if (mesh) {
+		if (mesh_args.buffer != nil) {
+			[encoder setMeshBuffer:mesh_args.buffer
+			                offset:mesh_args.offset + MeshIndirectPushOffset
+			               atIndex:PushBufferIndex];
+		} else if (mesh) {
 			[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
 		} else {
 			[encoder setVertexBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
@@ -1114,7 +1148,17 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	// The draw.
 	if (mesh) {
-		EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
+		if (mesh_args.buffer != nil) {
+			const auto* threads = vertex_module->refl.workgroup;
+			[encoder drawMeshThreadgroupsWithIndirectBuffer:mesh_args.buffer
+			                           indirectBufferOffset:mesh_args.offset
+			                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+			                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
+			                                                            threads[2])];
+			d.counters.indirect_draws++;
+		} else {
+			EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
+		}
 		d.counters.mesh_draws++;
 	} else if (indirect) {
 		for (uint32_t i = 0; i < std::min(record_count, 4096u); i++) {

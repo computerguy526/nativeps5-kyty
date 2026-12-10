@@ -1,0 +1,109 @@
+// psm-src: src/graphics/psm/psm_ngg.mm
+// psm-flags: -DXXH_INLINE_ALL -Wno-invalid-offsetof
+// Indirect mesh draws: the record conversion kernel against its CPU twin, and the twin against the
+// CPU-read path (MeshGroups / MeshPush).
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_ngg.h"
+#include "graphics/psm/psm_sync.h"
+#include "psm_test.h"
+
+#import <Metal/Metal.h>
+
+namespace Libs::Graphics::Psm {
+void Unsupported(const char*) {}
+static id<MTLComputeCommandEncoder> g_encoder;
+id<MTLComputeCommandEncoder>        ComputeEncoder() {
+	return g_encoder;
+}
+namespace Sync {
+void BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
+} // namespace Sync
+namespace Compute {
+id<MTLComputePipelineState> BuiltinPipeline(const char*, NSString* source, NSString* function) {
+	id<MTLDevice>  device  = PsmTest::Device();
+	NSError*       error   = nil;
+	id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+	return [device newComputePipelineStateWithFunction:[library newFunctionWithName:function]
+	                                             error:&error];
+}
+} // namespace Compute
+} // namespace Libs::Graphics::Psm
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+
+static const uint32_t kRecords[][5] = {
+    {6, 1, 0, 0, 0},          {300, 4, 12, 7, 3},      {2, 1, 0, 0, 0},   {0, 1, 0, 0, 0},
+    {97, 0, 0, 0, 0},         {1000, 2, 5, 0, 9},      {3, 65535, 0, 0, 0}, {3, 65536, 0, 0, 0},
+    {0xffffffffu, 1, 0, 0, 0}, {9000, 60000, 0, 0, 0},
+};
+
+static MeshIndirectInputs Inputs(bool indexed) {
+	MeshIndirectInputs in;
+	in.indexed              = indexed ? 1 : 0;
+	in.index_size           = indexed ? 2 : 0;
+	in.index_base_lo        = 0xfffffff0u; // the sum carries into the high word
+	in.index_base_hi        = 5;
+	in.index_buffer_size    = indexed ? 900 : 0;
+	in.primitives_per_group = 32;
+	return in;
+}
+
+PSM_TEST(mesh_record_twin_matches_the_cpu_path) {
+	ShaderMeshInputInfo mesh;
+	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);
+	mesh.primitives_per_group = 32;
+	const uint32_t record[5]  = {300, 4, 12, 7, 3};
+	uint32_t       out[10] {};
+	ConvertMeshRecord(Inputs(true), record, out);
+	PSM_CHECK(out[0] == MeshGroups(mesh, 300) && out[1] == 4 && out[2] == 1);
+	MeshDraw draw;
+	draw.count         = 300;
+	draw.first_vertex  = 7;
+	draw.first_instance = 3;
+	draw.index_size    = 2;
+	draw.index_address = 0x5fffffff0ull + 24;
+	uint32_t push[7] {};
+	MeshPush(draw, push, false);
+	PSM_CHECK(std::memcmp(push, out + 4, 24) == 0);
+	// Not indexed: {count, instances, first vertex, first instance}.
+	ConvertMeshRecord(Inputs(false), record, out);
+	PSM_CHECK(out[5] == 12 && out[6] == 7 && out[7] == 0 && out[8] == 0 && out[9] == 0);
+}
+
+PSM_TEST(mesh_record_refuses_garbage) {
+	uint32_t out[10] {};
+	for (const auto& record: kRecords) {
+		ConvertMeshRecord(Inputs(false), record, out);
+		PSM_CHECK(out[0] <= 65535u && out[1] <= 65535u);
+		PSM_CHECK(uint64_t {out[0]} * out[1] <= (1u << 22u));
+		PSM_CHECK((out[0] == 0) == (out[1] == 0));
+	}
+}
+
+PSM_TEST(mesh_record_kernel_matches_the_twin) {
+	id<MTLDevice> device = PsmTest::Device();
+	if (device == nil) {
+		return;
+	}
+	for (int indexed = 0; indexed < 2; indexed++) {
+		for (const auto& record: kRecords) {
+			id<MTLBuffer> in  = [device newBufferWithBytes:record length:20 options:MTLResourceStorageModeShared];
+			id<MTLBuffer> out = [device newBufferWithLength:MeshIndirectBytes options:MTLResourceStorageModeShared];
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				g_encoder = [cb computeCommandEncoder];
+				PSM_CHECK(EncodeMeshIndirect(in, 0, Inputs(indexed != 0), out, 0));
+				[g_encoder endEncoding];
+				g_encoder = nil;
+			});
+			uint32_t expected[10] {};
+			ConvertMeshRecord(Inputs(indexed != 0), record, expected);
+			PSM_CHECK(std::memcmp(out.contents, expected, sizeof(expected)) == 0);
+		}
+	}
+}
+
+PSM_TEST_MAIN()
