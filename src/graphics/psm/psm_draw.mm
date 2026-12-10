@@ -588,8 +588,63 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	PSM_LOG("%s", text);
 }
 
+// Keeps only the colour targets of `slots` (what the pixel shader exports: a slot the registers
+// still name from an earlier draw is no target, and its size must not limit the draw).
+void KeepTargets(PassInfo& pass, uint32_t slots) {
+	if ((pass.color_mask & ~slots) == 0) {
+		return;
+	}
+	uint32_t width = UINT32_MAX, height = UINT32_MAX, layers = UINT32_MAX;
+	const auto extent = [&](uint32_t w, uint32_t h, uint32_t l) {
+		width  = std::min(width, std::max(w, 1u));
+		height = std::min(height, std::max(h, 1u));
+		layers = std::min(layers, std::max(l, 1u));
+	};
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		auto& color = pass.color[slot];
+		if (color.bound && (slots & (1u << slot)) == 0) {
+			color                             = {};
+			pass.formats.color[slot]          = 0;
+			pass.formats.export_mapping[slot] = {};
+			pass.color_mask &= ~(1u << slot);
+		} else if (color.bound) {
+			extent(color.surface.width >> color.mip, color.surface.height >> color.mip,
+			       color.layer_count);
+		}
+	}
+	if (pass.depth.bound) {
+		extent(pass.depth.surface.width, pass.depth.surface.height, pass.depth.layer_count);
+	}
+	if (width != UINT32_MAX) {
+		pass.width           = width;
+		pass.height          = height;
+		pass.layers          = layers;
+		pass.formats.layered = layers > 1 ? 1 : 0;
+	}
+}
+
+// KYTY_MRT_SPLIT: the slots that write the same surface as a lower slot (one image cannot be two
+// attachments): they are drawn in a second pass.
+uint32_t AliasedSlots(const PassInfo& pass) {
+	uint32_t out = 0;
+	for (uint32_t slot = 1; slot < MaxColorTargets; slot++) {
+		const auto& a = pass.color[slot];
+		for (uint32_t lower = 0; a.bound && lower < slot; lower++) {
+			const auto& b = pass.color[lower];
+			if (b.bound && (out & (1u << lower)) == 0 && a.surface.address == b.surface.address &&
+			    a.mip == b.mip && a.base_layer == b.base_layer) {
+				out |= 1u << slot;
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+// target_filter: the colour slots this pass of the draw may write; split: receives the slots left
+// for a second pass.
 bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
-              const DrawArgs& args) {
+              const DrawArgs& args, uint32_t target_filter, uint32_t& split) {
 	auto& d = D();
 	if (!d.initialized) {
 		d.initialized = true;
@@ -695,6 +750,24 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			d.counters.unsupported++;
 			return true;
 		}
+	}
+	// The targets are those the pixel program exports to.
+	uint32_t exported = 0;
+	if (pixel != nullptr) {
+		for (const auto& output: pixel->info.info.outputs) {
+			if (output.kind == IR::StageOutputKind::Mrt) {
+				exported |= 1u << (output.location & 7u);
+			}
+		}
+	}
+	KeepTargets(pass, exported & target_filter);
+	if (target_filter == ~0u) {
+		split = AliasedSlots(pass);
+		KeepTargets(pass, exported & ~split);
+	}
+	if (pass.Empty()) {
+		d.counters.no_target++;
+		return true;
 	}
 	if (ps_active && !mesh && !primitive.rects) {
 		ShaderLinkVertexPixelParameters(vertex_info, pixel_info);
@@ -1098,7 +1171,12 @@ bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::S
 	const auto begin = NowNs();
 	bool       ok    = false;
 	@autoreleasepool {
-		ok = DrawImpl(ctx, user_config, shaders, args);
+		uint32_t split = 0;
+		ok             = DrawImpl(ctx, user_config, shaders, args, ~0u, split);
+		if (split != 0) {
+			uint32_t none = 0;
+			(void)DrawImpl(ctx, user_config, shaders, args, split, none);
+		}
 	}
 	D().counters.encode_ns += NowNs() - begin;
 	return ok;
