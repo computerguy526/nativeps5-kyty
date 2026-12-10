@@ -51,7 +51,8 @@ struct StageBindings {
 // Dispatch-only inputs of ResolveStage.
 struct DispatchBind {
 	uint32_t threads[3] = {}; // the thread extents (dispatch_thread_dword)
-	uint32_t groups[3]  = {};
+	uint32_t groups[3]  = {}; // 0: an indirect dispatch
+	uint32_t lds_dwords = 0;  // ShaderComputeInputInfo::lds_size_dwords (LDS in a device buffer)
 };
 
 // Resolves every binding of the stage and fills its argument block. False: the stage cannot run

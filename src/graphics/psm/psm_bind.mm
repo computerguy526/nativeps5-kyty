@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_bind.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -46,6 +47,33 @@ T Decode(const IR::DescriptorValue& value) {
 	return result;
 }
 
+// LDS above Metal's 32 KiB of threadgroup memory lives in a device buffer, one region per workgroup
+// of the dispatch (dispatches run one after the other, so they share it). 0 bytes: too large.
+id<MTLBuffer> LdsBuffer(const DispatchBind& dispatch, uint64_t& bytes) {
+	static id<MTLBuffer> buffer = nil;
+	constexpr uint64_t   limit  = uint64_t {512} << 20u;
+	const uint64_t region = uint64_t {ShaderRecompiler::LdsStorageRegionDwords(dispatch.lds_dwords)} * 4u;
+	const uint64_t groups = uint64_t {dispatch.groups[0]} * dispatch.groups[1] * dispatch.groups[2];
+	bytes                 = groups != 0 ? region * groups : uint64_t {64} << 20u;
+	if (region == 0 || bytes > limit) {
+		bytes = 0;
+		return nil;
+	}
+	if (buffer == nil || buffer.length < bytes) {
+		if (buffer != nil) {
+			Memory::RemoveResident(buffer); // held until the tick that uses it completed
+		}
+		const auto size = std::min(std::max(bytes, buffer != nil ? buffer.length * 3 / 2 : bytes), limit);
+		buffer = [Device() newBufferWithLength:size
+		                               options:MTLResourceStorageModePrivate |
+		                                       MTLResourceHazardTrackingModeUntracked];
+		buffer.label = @"psm lds";
+		Memory::AddResident(buffer);
+		PSM_LOG("LDS device buffer: %.1f MiB", static_cast<double>(size) / 1048576.0);
+	}
+	return buffer;
+}
+
 struct Resolver {
 	const IR::CompiledShaderInfo& info;
 	const IR::ResourceSnapshot&   snapshot;
@@ -78,7 +106,9 @@ struct Resolver {
 		PackOffset(index, adjustment);
 		if (resource.written) {
 			Sync::NoteGpuWrite(base, ref.size);
-			if (dispatch && IsMetadataRange(base, ref.size)) {
+			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
+			if (dispatch && !resource.read && !info.info.has_bitwise_xor &&
+			    IsMetadataRange(base, ref.size)) {
 				const bool fill = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
 				                  snapshot.uniform_fill.resource == index;
 				NoteMetadataWrite(base, ref.size, fill, snapshot.uniform_fill.value);
@@ -126,6 +156,9 @@ struct Resolver {
 			}
 			const auto ref = GetTexture(words.data(), use);
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
+			if (ref.target && !dispatch) {
+				NoteSampled(ref.base); // a feedback loop ends the open pass
+			}
 			if (Sync::ConcurrentCompute() && dispatch && !ref.null) {
 				const auto address = Decode<ShaderTextureResource>(snapshot.images[index]).Base40();
 				Sync::NoteImageAccess(address, resource.written);
@@ -250,11 +283,13 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 					break;
 				}
 				case Kind::SharedMemory: {
-					// LDS in a device buffer: one zeroed block per workgroup.
-					Unsupported("LDS in a device buffer");
-					out.unsupported++;
-					const auto null = Memory::Null();
-					args.Buffer(binding.slot, null.gpu_address, null.size);
+					uint64_t   lds_bytes = 0;
+					const auto lds       = dispatch != nullptr ? LdsBuffer(*dispatch, lds_bytes) : nil;
+					if (lds == nil) {
+						Unsupported("LDS device buffer too large");
+						return false;
+					}
+					args.Buffer(binding.slot, lds.gpuAddress, lds_bytes);
 					break;
 				}
 				default: resolver.Images(binding, resources); break;
