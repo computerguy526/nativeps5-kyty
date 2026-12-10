@@ -146,6 +146,42 @@
 	exp param0 v12, v13, v14, v15
 	s_endpgm
 
+//@ vs_counted   vs_full's triangle at depth 0, s[8:11] V# (stride 4): dst[0] += 1 for every vertex (a feedback store)
+	v_mov_b32_e32 v10, 1
+	v_mov_b32_e32 v11, 0
+	buffer_atomic_add v10, v11, s[8:11], 0 idxen
+	v_and_b32_e32 v0, 1, v5
+	v_and_b32_e32 v1, 2, v5
+	v_cvt_f32_u32_e32 v0, v0
+	v_cvt_f32_u32_e32 v1, v1
+	v_mul_f32_e32 v0, 4.0, v0
+	v_mul_f32_e32 v1, 2.0, v1
+	v_subrev_f32_e32 v0, 1.0, v0
+	v_subrev_f32_e32 v1, 1.0, v1
+	v_mov_b32_e32 v2, 0
+	v_mov_b32_e32 v3, 1.0
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v0, v1, v2, v3
+	s_endpgm
+
+//@ vs_counted_too   the same for another program
+	v_mov_b32_e32 v11, 0
+	v_mov_b32_e32 v10, 1
+	buffer_atomic_add v10, v11, s[8:11], 0 idxen
+	v_and_b32_e32 v0, 1, v5
+	v_and_b32_e32 v1, 2, v5
+	v_cvt_f32_u32_e32 v0, v0
+	v_cvt_f32_u32_e32 v1, v1
+	v_mul_f32_e32 v0, 4.0, v0
+	v_mul_f32_e32 v1, 2.0, v1
+	v_subrev_f32_e32 v0, 1.0, v0
+	v_subrev_f32_e32 v1, 1.0, v1
+	v_mov_b32_e32 v2, 0
+	v_mov_b32_e32 v3, 1.0
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v0, v1, v2, v3
+	s_endpgm
+
 //@ cs_append   s[0:3] V# (stride 4): dst[0] += 1 for every thread (atomic)
 	v_mov_b32_e32 v1, 1
 	v_mov_b32_e32 v2, 0
