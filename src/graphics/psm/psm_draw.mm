@@ -799,7 +799,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		    vertex_info.mesh.InputPrimitiveCount(args.index_buffer_size) == 0) {
 			return true;
 		}
-		if (args.max_count != 1 || args.count_addr != 0) {
+		// Off until a run survives with it: a GPU hang was seen in a build that has it.
+		static const bool native = EnvBool("NPS5_PSM_NATIVE_MESH_INDIRECT", false);
+		if (!native || args.max_count != 1 || args.count_addr != 0) {
 			return false; // the caller reads the records on the CPU
 		}
 	}
@@ -1154,6 +1156,8 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			d.counters.unsupported++;
 			return true;
 		}
+		// No threadgroups until the kernel has written them: upload memory holds older bytes.
+		std::memset(mesh_args.cpu, 0, MeshIndirectPushOffset);
 		std::memcpy(static_cast<uint8_t*>(mesh_args.cpu) + MeshIndirectPushOffset, push, sizeof(push));
 		const auto&        info = vertex_info.mesh;
 		MeshIndirectInputs in;

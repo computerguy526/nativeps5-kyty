@@ -21,7 +21,7 @@ constexpr uint32_t MaxMeshPrimitives = 512;
 constexpr uint32_t MaxMeshMemory     = 32u * 1024u;
 // A garbage count cannot hang the GPU.
 constexpr uint32_t MaxGroups      = 65535;
-constexpr uint32_t MaxTotalGroups = 1u << 22u; // groups x instances (both fit 16 bits)
+constexpr uint32_t MaxTotalGroups = 1u << 16u; // groups x instances
 } // namespace
 
 bool FinishMeshStage(ShaderVertexInputInfo& info) {
@@ -94,7 +94,7 @@ kernel void psm_mesh_indirect(device const uint* r [[buffer(0)]], device uint* o
   uint groups = prims == 0u ? 0u : (prims - 1u) / in.per_group + 1u;
   uint instances = r[1];
   if (groups > 65535u || instances > 65535u || groups == 0u || instances == 0u ||
-      groups * instances > 4194304u) { groups = 0u; instances = 0u; }
+      groups * instances > 65536u) { groups = 0u; instances = 0u; }
   const ulong base = ulong(in.base_lo) | (ulong(in.base_hi) << 32);
   const ulong address = indexed ? base + ulong(r[2]) * ulong(in.index_size) : 0ul;
   o[0] = groups; o[1] = instances; o[2] = 1u; o[3] = 0u;

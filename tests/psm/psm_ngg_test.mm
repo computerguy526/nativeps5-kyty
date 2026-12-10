@@ -79,7 +79,7 @@ PSM_TEST(mesh_record_refuses_garbage) {
 	for (const auto& record: kRecords) {
 		ConvertMeshRecord(Inputs(false), record, out);
 		PSM_CHECK(out[0] <= 65535u && out[1] <= 65535u);
-		PSM_CHECK(uint64_t {out[0]} * out[1] <= (1u << 22u));
+		PSM_CHECK(uint64_t {out[0]} * out[1] <= (1u << 16u));
 		PSM_CHECK((out[0] == 0) == (out[1] == 0));
 	}
 }
