@@ -2,6 +2,7 @@
 //   convert <out.psm.list> <in.kyplst>...    the Vulkan renderer's lists -> records of this renderer
 //   merge <out> <in>...                      union of journals/lists, ordered by earliest use
 //   show <in> [all]                          what it holds
+//   programs <in>                            the guest programs and program pairs, by digest
 //   coverage <live journal> <list>           how much of what a session used the list names
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_cache_list.h"
@@ -152,6 +153,26 @@ int main(int argc, char** argv) {
 			std::printf("%5zu %s %016" PRIx64 " uses %" PRIu64 "\n", i, item.pipeline ? "pipeline" : "shader  ", key,
 			            u != r.usage.end() ? u->second.uses : 0);
 		}
+		return 0;
+	}
+	if (command == "programs" && argc > 2) {
+		Records r;
+		if (!Load(argv[2], r)) return 1;
+		const auto program = [&](uint64_t key) {
+			const auto it = r.shader_index.find(key);
+			return it != r.shader_index.end() ? r.shaders[it->second].program : 0;
+		};
+		std::set<std::string> lines;
+		char                  text[80];
+		for (const auto& s: r.shaders) {
+			std::snprintf(text, sizeof(text), "stage %u %016" PRIx64, s.stage, s.program);
+			lines.insert(text);
+		}
+		for (const auto& p: r.pipelines) {
+			std::snprintf(text, sizeof(text), "pair %016" PRIx64 " %016" PRIx64, program(p.vertex), program(p.fragment));
+			lines.insert(text);
+		}
+		for (const auto& l: lines) std::printf("%s\n", l.c_str());
 		return 0;
 	}
 	if (command == "coverage" && argc > 3) {
