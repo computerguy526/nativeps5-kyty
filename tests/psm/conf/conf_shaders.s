@@ -702,6 +702,161 @@
 	exp param0 v14, v15, v16, v17
 	s_endpgm
 
+//@ vs_ngg_wide   vs_ngg in several waves and with 12 parameters: 180 vertices of it are too much for one Metal mesh threadgroup
+	s_and_b32 s20, s3, 0xff
+	s_bfe_u32 s21, s3, 0x80008
+	s_bfe_u32 s22, s2, 0x9000c
+	s_bfe_u32 s23, s2, 0x90016
+	s_lshl_b32 s23, s23, 12
+	s_or_b32 m0, s23, s22
+	s_sendmsg 9
+	v_mbcnt_lo_u32_b32 v20, -1, 0
+	v_mbcnt_hi_u32_b32 v20, -1, v20
+	v_mov_b32_e32 v31, v0
+	v_mov_b32_e32 v32, v1
+	v_cmp_gt_u32_e32 vcc, s20, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	buffer_load_format_xyzw v[10:13], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[14:17], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_u32_e32 v9, v8
+	v_mul_f32_e32 v9, s12, v9
+	v_add_f32_e32 v10, v10, v9
+	s_bfe_u32 s24, s3, 0x40018
+	s_lshl_b32 s24, s24, 10
+	v_lshlrev_b32_e32 v21, 4, v20
+	v_add_nc_u32_e32 v21, s24, v21
+	ds_write_b64 v21, v[10:11]
+	ds_write_b64 v21, v[12:13] offset:8
+	s_mov_b64 exec, s[26:27]
+	s_barrier
+	v_cmp_gt_u32_e32 vcc, s21, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	v_bfe_u32 v22, v31, 2, 14
+	v_lshrrev_b32_e32 v23, 18, v31
+	v_bfe_u32 v24, v32, 2, 14
+	v_lshlrev_b32_e32 v25, 4, v22
+	ds_read_b32 v26, v25
+	v_mov_b32_e32 v27, 0
+	v_mov_b32_e32 v28, 0x80000000
+	v_cmp_gt_f32_e32 vcc, -0.5, v26
+	v_cndmask_b32_e32 v27, v27, v28, vcc
+	v_lshlrev_b32_e32 v23, 10, v23
+	v_lshlrev_b32_e32 v24, 20, v24
+	v_or_b32_e32 v22, v22, v23
+	v_or_b32_e32 v22, v22, v24
+	v_or_b32_e32 v22, v22, v27
+	exp prim v22, off, off, off done
+	s_mov_b64 exec, s[26:27]
+	v_cmp_gt_u32_e32 vcc, s20, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	exp pos0 v10, v11, v12, v13 done
+	exp param0 v14, v15, v16, v17
+	exp param1 v14, v15, v16, v17
+	exp param2 v14, v15, v16, v17
+	exp param3 v14, v15, v16, v17
+	exp param4 v14, v15, v16, v17
+	exp param5 v14, v15, v16, v17
+	exp param6 v14, v15, v16, v17
+	exp param7 v14, v15, v16, v17
+	exp param8 v14, v15, v16, v17
+	exp param9 v14, v15, v16, v17
+	exp param10 v14, v15, v16, v17
+	exp param11 v14, v15, v16, v17
+	s_endpgm
+
+//@ gs_quads   a merged ES+GS through LDS, as the SDK's compiler makes it: one point -> a quad. s[8:11] V# points stride 32 {pos, attr}, s12/s13 the quad's size
+	s_and_b32 s20, s3, 0xff
+	s_bfe_u32 s21, s3, 0x80008
+	s_bfe_u32 s23, s2, 0x90016
+	s_bfe_u32 s24, s3, 0x40018
+	s_lshl_b32 s24, s24, 6
+	v_mbcnt_lo_u32_b32 v19, -1, 0
+	v_mbcnt_hi_u32_b32 v19, -1, v19
+	v_add_nc_u32_e32 v20, s24, v19
+	v_mov_b32_e32 v31, v0
+	v_cmp_gt_u32_e32 vcc, s20, v19
+	s_and_saveexec_b64 s[26:27], vcc
+	buffer_load_format_xyzw v[10:13], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[14:17], v5, s[8:11], 0 idxen offset:16
+	v_lshlrev_b32_e32 v21, 5, v20
+	ds_write_b64 v21, v[10:11]
+	ds_write_b64 v21, v[12:13] offset:8
+	ds_write_b64 v21, v[14:15] offset:16
+	ds_write_b64 v21, v[16:17] offset:24
+	s_mov_b64 exec, s[26:27]
+	s_barrier
+	v_cmp_gt_u32_e32 vcc, s21, v19
+	s_and_saveexec_b64 s[26:27], vcc
+	v_bfe_u32 v22, v31, 2, 14
+	v_lshlrev_b32_e32 v25, 5, v22
+	ds_read_b64 v[10:11], v25
+	ds_read_b64 v[12:13], v25 offset:8
+	ds_read_b64 v[14:15], v25 offset:16
+	ds_read_b64 v[16:17], v25 offset:24
+	v_lshlrev_b32_e32 v26, 7, v20
+	v_add_nc_u32_e32 v26, 0x800, v26
+	v_add_f32_e32 v28, s12, v10
+	v_add_f32_e32 v29, s13, v11
+	v_mov_b32_e32 v27, v10
+	v_mov_b32_e32 v30, v11
+	ds_write_b32 v26, v27
+	ds_write_b32 v26, v30 offset:4
+	ds_write_b64 v26, v[12:13] offset:8
+	ds_write_b64 v26, v[14:15] offset:16
+	ds_write_b64 v26, v[16:17] offset:24
+	ds_write_b32 v26, v28 offset:32
+	ds_write_b32 v26, v30 offset:36
+	ds_write_b64 v26, v[12:13] offset:40
+	ds_write_b64 v26, v[14:15] offset:48
+	ds_write_b64 v26, v[16:17] offset:56
+	ds_write_b32 v26, v27 offset:64
+	ds_write_b32 v26, v29 offset:68
+	ds_write_b64 v26, v[12:13] offset:72
+	ds_write_b64 v26, v[14:15] offset:80
+	ds_write_b64 v26, v[16:17] offset:88
+	ds_write_b32 v26, v28 offset:96
+	ds_write_b32 v26, v29 offset:100
+	ds_write_b64 v26, v[12:13] offset:104
+	ds_write_b64 v26, v[14:15] offset:112
+	ds_write_b64 v26, v[16:17] offset:120
+	s_mov_b64 exec, s[26:27]
+	s_barrier
+	s_lshl_b32 s28, s23, 2
+	s_lshl_b32 s29, s23, 1
+	s_cmp_lg_u32 s24, 0
+	s_cbranch_scc1 1f
+	s_lshl_b32 s25, s29, 12
+	s_or_b32 m0, s25, s28
+	s_sendmsg 9
+1:
+	v_cmp_gt_u32_e32 vcc, s29, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	v_lshrrev_b32_e32 v22, 1, v20
+	v_lshlrev_b32_e32 v22, 2, v22
+	v_and_b32_e32 v23, 1, v20
+	v_lshlrev_b32_e32 v24, 1, v23
+	v_add_nc_u32_e32 v24, v22, v24
+	v_add_nc_u32_e32 v25, 1, v22
+	v_add_nc_u32_e32 v26, 2, v22
+	v_add_nc_u32_e32 v26, v26, v23
+	v_lshlrev_b32_e32 v25, 10, v25
+	v_lshlrev_b32_e32 v26, 20, v26
+	v_or_b32_e32 v24, v24, v25
+	v_or_b32_e32 v24, v24, v26
+	exp prim v24, off, off, off done
+	s_mov_b64 exec, s[26:27]
+	v_cmp_gt_u32_e32 vcc, s28, v20
+	s_and_saveexec_b64 s[26:27], vcc
+	v_lshlrev_b32_e32 v21, 5, v20
+	v_add_nc_u32_e32 v21, 0x800, v21
+	ds_read_b64 v[10:11], v21
+	ds_read_b64 v[12:13], v21 offset:8
+	ds_read_b64 v[14:15], v21 offset:16
+	ds_read_b64 v[16:17], v21 offset:24
+	exp pos0 v10, v11, v12, v13 done
+	exp param0 v14, v15, v16, v17
+	s_endpgm
+
 //@ cs_light   the lighting pass of the test frame. s[0:1] table {T# albedo, T# normal, T# shadow (256x256), storage T# out (320x180)}, s2/s3 group id (8x8): out = albedo * shadow + normal.z * 0.1
 	s_load_dwordx8 s[8:15], s[0:1], 0x0
 	s_load_dwordx8 s[16:23], s[0:1], 0x20
