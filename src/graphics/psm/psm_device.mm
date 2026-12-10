@@ -1,0 +1,536 @@
+// psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
+#include "graphics/psm/psm_device.h"
+
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_shader.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+struct State {
+	id<MTLDevice>                device = nil;
+	id<MTLCommandQueue>          queue  = nil;
+	id<MTLCommandBuffer>         cb     = nil;
+	id<MTLRenderCommandEncoder>  render = nil;
+	id<MTLComputeCommandEncoder> compute = nil;
+	id<MTLBlitCommandEncoder>    blit    = nil;
+	CAMetalLayer*                layer   = nil;
+	id<MTLRenderPipelineState>   present_pipeline = nil;
+	id<MTLSamplerState>          present_sampler  = nil;
+	bool                         ready = false;
+	bool                         hooks_sync = true; // psmsync encoder fences
+	// perf
+	uint64_t presents = 0, last_perf_ns = 0, last_perf_presents = 0;
+	uint64_t encode_ns = 0;
+	// frame dumps
+	int         dump_left = 0, dump_every = 1, dump_index = 0;
+	std::string dump_dir;
+};
+State    g;
+Counters g_counters;
+
+// GPU busy time: union of [GPUStartTime, GPUEndTime] of completed command buffers.
+std::mutex            g_gpu_mutex;
+double                g_gpu_last_end = 0;
+std::atomic<uint64_t> g_gpu_busy_ns {0};
+std::atomic<uint64_t> g_committed {0}, g_completed {0};
+std::atomic<uint64_t> g_oldest_commit_ns {0};
+
+std::mutex                                g_unsupported_mutex;
+std::unordered_map<const char*, uint64_t> g_unsupported;
+std::atomic<uint64_t>                     g_unsupported_total {0};
+
+void StartWatchdog() {
+	const int64_t limit_ms = EnvInt("NPS5_PSM_WATCHDOG_MS", 15000);
+	if (limit_ms <= 0) {
+		return;
+	}
+	std::thread([limit_ms] {
+		uint64_t stuck_completed = UINT64_MAX;
+		uint64_t stuck_since     = 0;
+		for (;;) {
+			usleep(500 * 1000);
+			const auto committed = g_committed.load();
+			const auto completed = g_completed.load();
+			if (committed == completed) {
+				stuck_completed = UINT64_MAX;
+				continue;
+			}
+			if (completed != stuck_completed) {
+				stuck_completed = completed;
+				stuck_since     = NowNs();
+				continue;
+			}
+			if (NowNs() - stuck_since > static_cast<uint64_t>(limit_ms) * 1000000ull) {
+				std::fprintf(stderr,
+				             "[psm] watchdog: GPU made no progress for %lld ms (committed %llu, "
+				             "completed %llu); stopping\n",
+				             static_cast<long long>(limit_ms),
+				             static_cast<unsigned long long>(committed),
+				             static_cast<unsigned long long>(completed));
+				_exit(87);
+			}
+		}
+	}).detach();
+}
+
+void BuildPresentPipeline() {
+	static NSString* const source =
+	    @"#include <metal_stdlib>\n"
+	     "using namespace metal;\n"
+	     "struct V { float4 pos [[position]]; float2 uv; };\n"
+	     "vertex V psm_present_vs(uint vid [[vertex_id]]) {\n"
+	     "  V o; float2 p = float2(float((vid << 1) & 2), float(vid & 2));\n"
+	     "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
+	     "fragment float4 psm_present_fs(V in, texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+	     "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n";
+	NSError*       error = nil;
+	id<MTLLibrary> lib   = [g.device newLibraryWithSource:source options:nil error:&error];
+	if (lib == nil) {
+		PSM_LOG("present shader failed: %s", error.localizedDescription.UTF8String);
+		return;
+	}
+	MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+	desc.vertexFunction               = [lib newFunctionWithName:@"psm_present_vs"];
+	desc.fragmentFunction             = [lib newFunctionWithName:@"psm_present_fs"];
+	desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	g.present_pipeline = [g.device newRenderPipelineStateWithDescriptor:desc error:&error];
+	if (g.present_pipeline == nil) {
+		PSM_LOG("present pipeline failed: %s", error.localizedDescription.UTF8String);
+	}
+	MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
+	sampler.minFilter             = MTLSamplerMinMagFilterLinear;
+	sampler.magFilter             = MTLSamplerMinMagFilterLinear;
+	g.present_sampler             = [g.device newSamplerStateWithDescriptor:sampler];
+}
+
+void PerfLine() {
+	const auto now = NowNs();
+	if (g.last_perf_ns == 0) {
+		g.last_perf_ns       = now;
+		g.last_perf_presents = g.presents;
+		return;
+	}
+	const uint32_t frames = static_cast<uint32_t>(g.presents - g.last_perf_presents);
+	if (frames < static_cast<uint32_t>(EnvInt("NPS5_PSM_PERF_EVERY", 300))) {
+		return;
+	}
+	const double wall_ms = static_cast<double>(now - g.last_perf_ns) / 1e6 / frames;
+	const auto   draw    = TakeDrawCounters();
+	static Compute::Stats prev_compute {};
+	const auto            compute = Compute::GetStats();
+	static PassCounters   prev_pass {};
+	const auto            pass = GetPassCounters();
+	const double          f    = static_cast<double>(frames);
+	const auto commits = g_counters.commits.exchange(0);
+	const auto waits   = g_counters.waits.exchange(0);
+	const auto cp_ns   = g_counters.cp_ns.exchange(0);
+	const auto gpu_ns  = g_gpu_busy_ns.exchange(0);
+	std::fprintf(stderr,
+	             "[psm] perf: fps=%.1f draws=%.1f dispatches=%.1f passes=%.1f commits=%.1f "
+	             "waits=%.2f cp_ms=%.2f encode_ms=%.2f gpu_ms=%.2f wall_ms=%.2f skipped=%.1f "
+	             "unsupported_draws=%.1f no_target=%.1f pipelines=%llu unsupported_total=%llu\n",
+	             1000.0 / wall_ms, draw.draws / f,
+	             static_cast<double>(compute.dispatches - prev_compute.dispatches) / f,
+	             static_cast<double>(pass.passes - prev_pass.passes) / f, commits / f, waits / f,
+	             cp_ns / 1e6 / f, (draw.encode_ns + g.encode_ns) / 1e6 / f, gpu_ns / 1e6 / f,
+	             wall_ms, draw.skipped_compiling / f, draw.unsupported / f, draw.no_target / f,
+	             static_cast<unsigned long long>(draw.pipelines_created),
+	             static_cast<unsigned long long>(g_unsupported_total.load()));
+	char line[1024];
+	if (FormatPassStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] pass: %s\n", line);
+	}
+	if (Sync::FormatStats(line, sizeof(line)) > 0) {
+		std::fprintf(stderr, "[psm] sync: %s\n", line);
+	}
+	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] mem: %s\n", line);
+	}
+	prev_compute         = compute;
+	prev_pass            = pass;
+	g.encode_ns          = 0;
+	g.last_perf_ns       = now;
+	g.last_perf_presents = g.presents;
+}
+
+// 960x540 top-down BGRA BMP of `texture` (read back through a scaled copy).
+void DumpFrame(id<MTLTexture> source) {
+	if (g.dump_left <= 0 || source == nil) {
+		return;
+	}
+	if ((g.presents % static_cast<uint64_t>(g.dump_every)) != 0) {
+		return;
+	}
+	const uint32_t w = 960, h = 540;
+	MTLTextureDescriptor* desc =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:w
+	                                                      height:h
+	                                                   mipmapped:NO];
+	desc.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	desc.storageMode = MTLStorageModeShared;
+	id<MTLTexture> small = [g.device newTextureWithDescriptor:desc];
+	if (small == nil || g.present_pipeline == nil) {
+		return;
+	}
+	id<MTLCommandBuffer>     cb   = [g.queue commandBuffer];
+	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = small;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+	[enc setRenderPipelineState:g.present_pipeline];
+	[enc setFragmentTexture:source atIndex:0];
+	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
+	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[enc endEncoding];
+	const int      index   = g.dump_index++;
+	const uint64_t present = g.presents;
+	std::string    path    = g.dump_dir;
+	g.dump_left--;
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+		[small getBytes:pixels.data()
+		    bytesPerRow:w * 4
+		     fromRegion:MTLRegionMake2D(0, 0, w, h)
+		    mipmapLevel:0];
+		uint64_t sum = 0;
+		for (size_t i = 0; i < pixels.size(); i += 4) {
+			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
+		}
+		char name[64];
+		std::snprintf(name, sizeof(name), "frame_%03d.bmp", index);
+		uint8_t header[54] {};
+		const uint32_t size = 54 + w * h * 4;
+		header[0] = 'B';
+		header[1] = 'M';
+		std::memcpy(header + 2, &size, 4);
+		const uint32_t offset = 54, dib = 40, bpp_planes = 1u | (32u << 16u);
+		const int32_t  width = static_cast<int32_t>(w), height = -static_cast<int32_t>(h);
+		std::memcpy(header + 10, &offset, 4);
+		std::memcpy(header + 14, &dib, 4);
+		std::memcpy(header + 18, &width, 4);
+		std::memcpy(header + 22, &height, 4);
+		std::memcpy(header + 26, &bpp_planes, 4);
+		const std::string file = path + "/" + name;
+		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
+			std::fwrite(header, 1, sizeof(header), out);
+			std::fwrite(pixels.data(), 1, pixels.size(), out);
+			std::fclose(out);
+		}
+		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name,
+		             static_cast<unsigned long long>(present), w, h,
+		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
+	}];
+	[cb commit];
+}
+
+void AttachCompletion(id<MTLCommandBuffer> cb) {
+	g_committed.fetch_add(1);
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		if (done.status == MTLCommandBufferStatusError || done.error != nil) {
+			std::fprintf(stderr, "[psm] cberror: %s\n",
+			             done.error != nil ? done.error.description.UTF8String : "status error");
+			if (EnvBool("NPS5_PSM_CBERROR_EXIT", true)) {
+				_exit(86);
+			}
+		}
+		const double start = done.GPUStartTime, end = done.GPUEndTime;
+		if (end > start) {
+			std::lock_guard lock(g_gpu_mutex);
+			const double from = start > g_gpu_last_end ? start : g_gpu_last_end;
+			if (end > from) {
+				g_gpu_busy_ns.fetch_add(static_cast<uint64_t>((end - from) * 1e9));
+				g_gpu_last_end = end;
+			}
+		}
+		g_completed.fetch_add(1);
+	}];
+}
+
+void EndComputeBlit() {
+	if (g.compute != nil) {
+		if (g.hooks_sync) {
+			Sync::OnComputeEncoderEnd(g.compute);
+		}
+		[g.compute endEncoding];
+		g.compute = nil;
+	}
+	if (g.blit != nil) {
+		if (g.hooks_sync) {
+			Sync::OnBlitEncoderEnd(g.blit);
+		}
+		[g.blit endEncoding];
+		g.blit = nil;
+	}
+}
+
+} // namespace
+
+void Unsupported(const char* what) {
+	g_unsupported_total.fetch_add(1, std::memory_order_relaxed);
+	std::lock_guard lock(g_unsupported_mutex);
+	const auto      count = ++g_unsupported[what];
+	if (count <= 4) {
+		std::fprintf(stderr, "[psm] unsupported: %s\n", what);
+	}
+}
+uint64_t UnsupportedTotal() noexcept { return g_unsupported_total.load(std::memory_order_relaxed); }
+
+void FatalGpu(const char* why) {
+	std::fprintf(stderr, "[psm] fatal: %s\n", why);
+	_exit(70);
+}
+
+Counters& GetCounters() noexcept { return g_counters; }
+
+id<MTLDevice>       Device() noexcept { return g.device; }
+id<MTLCommandQueue> Queue() noexcept { return g.queue; }
+CAMetalLayer*       Layer() noexcept { return g.layer; }
+bool                DeviceReady() noexcept { return g.ready; }
+bool                CommandBufferOpen() noexcept { return g.cb != nil; }
+
+// psm_seam_window.mm: sets the layer once the window exists.
+void SetLayer(CAMetalLayer* layer) {
+	g.layer = layer;
+	if (layer != nil) {
+		layer.device             = g.device;
+		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
+		layer.framebufferOnly    = YES;
+		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
+		layer.maximumDrawableCount = 3;
+		layer.allowsNextDrawableTimeout = YES;
+	}
+}
+
+void InitDevice() {
+	if (g.ready) {
+		return;
+	}
+	g.device = MTLCreateSystemDefaultDevice();
+	if (g.device == nil) {
+		FatalGpu("no Metal device");
+	}
+	g.queue = [g.device newCommandQueueWithMaxCommandBufferCount:512];
+	PSM_LOG("device: %s (psmetal direct Metal renderer)", g.device.name.UTF8String);
+	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
+	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
+	g.dump_every = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1));
+	if (g.dump_every < 1) {
+		g.dump_every = 1;
+	}
+	if (const char* dir = std::getenv("KYTY_DUMP_DIR"); dir != nullptr) {
+		g.dump_dir = dir;
+	} else {
+		g.dump_dir = ".";
+	}
+	BuildPresentPipeline();
+
+	Memory::Timeline timeline {};
+	timeline.current = [] { return Sync::CurrentTick(); };
+	timeline.completed = [] { return Sync::KnownGpuTick(); };
+	timeline.wait         = [](uint64_t tick) { Sync::Wait(tick, Sync::WaitReason::CpuRead); };
+	Memory::SetTimeline(timeline);
+	Memory::Init(g.device, g.queue);
+	Sync::Initialize();
+	TextureInit(g.device, g.queue);
+	std::string cache_dir;
+	if (const char* dir = std::getenv("NPS5_PSM_CACHE_DIR"); dir != nullptr) {
+		cache_dir = dir;
+	} else if (const char* home = std::getenv("HOME"); home != nullptr) {
+		cache_dir = std::string(home) + "/Library/Caches/nps5-psm";
+	}
+	InitShaders(g.device, cache_dir);
+	StartWatchdog();
+	g.ready = true;
+}
+
+void ShutdownDevice() {
+	if (!g.ready) {
+		return;
+	}
+	Commit("shutdown");
+	DrawShutdown();
+	Compute::Shutdown();
+	Sync::Shutdown();
+	ShutdownShaders();
+	g.ready = false;
+}
+
+id<MTLCommandBuffer> CommandBuffer() {
+	if (g.cb == nil) {
+		MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
+		desc.retainedReferences          = EnvBool("NPS5_PSM_RETAIN", true);
+		desc.errorOptions = EnvBool("NPS5_PSM_CB_DIAG", false)
+		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
+		                        : MTLCommandBufferErrorOptionNone;
+		g.cb = [g.queue commandBufferWithDescriptor:desc];
+		BeginCommandBuffer(g.cb);
+	}
+	return g.cb;
+}
+
+id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor) {
+	EndComputeBlit();
+	if (g.render != nil) {
+		EndRenderPass();
+	}
+	g.render = [CommandBuffer() renderCommandEncoderWithDescriptor:descriptor];
+	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
+	if (g.hooks_sync) {
+		Sync::OnRenderEncoderBegin(g.render);
+	}
+	return g.render;
+}
+
+void EndRenderPass() {
+	if (g.render != nil) {
+		if (g.hooks_sync) {
+			Sync::OnRenderEncoderEnd(g.render);
+		}
+		[g.render endEncoding];
+		g.render = nil;
+	}
+}
+
+id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
+
+id<MTLComputeCommandEncoder> ComputeEncoder() {
+	if (g.compute != nil) {
+		return g.compute;
+	}
+	if (PassOpen()) {
+		EndPass(EndReason::Compute);
+	}
+	EndRenderPass();
+	EndComputeBlit();
+	g.compute = [CommandBuffer() computeCommandEncoder];
+	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (g.hooks_sync) {
+		Sync::OnComputeEncoderBegin(g.compute);
+	}
+	return g.compute;
+}
+
+id<MTLBlitCommandEncoder> BlitEncoder() {
+	if (g.blit != nil) {
+		return g.blit;
+	}
+	if (PassOpen()) {
+		EndPass(EndReason::Blit);
+	}
+	EndRenderPass();
+	EndComputeBlit();
+	g.blit = [CommandBuffer() blitCommandEncoder];
+	g_counters.blit_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (g.hooks_sync) {
+		Sync::OnBlitEncoderBegin(g.blit);
+	}
+	return g.blit;
+}
+
+void EndEncoders() {
+	if (PassOpen()) {
+		EndPass(EndReason::Commit);
+	}
+	EndRenderPass();
+	EndComputeBlit();
+}
+
+uint64_t Commit(const char* cause) {
+	(void)cause;
+	if (g.cb == nil) {
+		return 0;
+	}
+	EndEncoders();
+	CommitUploads();
+	Memory::CommitResidency();
+	const uint64_t tick = Sync::OnCommit(g.cb);
+	AttachCompletion(g.cb);
+	[g.cb commit];
+	g.cb = nil;
+	g_counters.commits.fetch_add(1, std::memory_order_relaxed);
+	return tick;
+}
+
+void PresentTexture(id<MTLTexture> texture) {
+	g.presents++;
+	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
+	if (g.layer != nil && g.present_pipeline != nil) {
+		@autoreleasepool {
+			EndEncoders();
+			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
+			if (drawable != nil) {
+				MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+				pass.colorAttachments[0].texture     = drawable.texture;
+				pass.colorAttachments[0].loadAction  =
+				    texture != nil ? MTLLoadActionDontCare : MTLLoadActionClear;
+				pass.colorAttachments[0].clearColor  = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+				pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+				id<MTLRenderCommandEncoder> enc =
+				    [CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+				if (texture != nil) {
+					[enc setRenderPipelineState:g.present_pipeline];
+					[enc setFragmentTexture:texture atIndex:0];
+					[enc setFragmentSamplerState:g.present_sampler atIndex:0];
+					[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+				[enc endEncoding];
+				[g.cb presentDrawable:drawable];
+			}
+		}
+	}
+	Commit("present");
+	DumpFrame(texture);
+	DrawFrameEnd();
+	TextureFrameEnd();
+	Memory::FrameEnd();
+	PerfLine();
+}
+
+void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
+                        uint32_t guest_format) {
+	(void)pitch;
+	(void)guest_format;
+	id<MTLTexture> texture = FindFlipSource(address, width, height);
+	if (texture == nil) {
+		static bool once = false;
+		if (!once) {
+			once = true;
+			PSM_LOG("present: no rendered surface for display buffer 0x%llx (%ux%u)",
+			        static_cast<unsigned long long>(address), width, height);
+		}
+	}
+	PresentTexture(texture);
+}
+
+void AddEncodeNs(uint64_t ns) { g.encode_ns += ns; }
+
+} // namespace Libs::Graphics::Psm

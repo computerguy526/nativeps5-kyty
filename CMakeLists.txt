@@ -4133,6 +4133,102 @@ if(APPLE)
 		target_compile_options(kyty_gpu PRIVATE -flto=thin)
 		target_link_options(kyty_gpu PRIVATE -flto=thin)
 	endif()
+
+	# psmetal prototype (branch psm-proto): kyty_gpu_psm.dylib = the same front end (guest_gpu, shader,
+	# libs, kernel, loader, videoOut, window/input) + src/graphics/psm (direct Metal) in place of the
+	# Vulkan renderer. host_gpu sources that need no Vulkan device stay (KYTY_PSM_HOST_KEEP); what the
+	# front end still references from the rest is defined in psm_seam*.mm or stubbed in
+	# psm_seam_stubs.S (generated: work/psmetal/gen_stubs.py; each stub counts "[psm] unsupported: stub").
+	#   cmake --build <dir> --target kyty_gpu_psm
+	enable_language(ASM)
+	set(kyty_gpu_psm_src ${kyty_gpu_src})
+	list(FILTER kyty_gpu_psm_src EXCLUDE REGEX "/graphics/host_gpu/.*\\.cpp$")
+	list(FILTER kyty_gpu_psm_src EXCLUDE REGEX "/graphics/presentation/(window/(vulkanWindow|swapchain|f32FlushSelfTest|lowLatency)|openxrHeadset|systemOverlay|performanceOverlay|ddsImage|renderDoc)\\.cpp$")
+	foreach(keep IN ITEMS
+			aftermath
+			faultCost
+			hostMemory
+			memoryTracker
+			pageManager
+			spirvLocalArrays
+			vramBudget
+			vramStats
+			watchRange
+			renderer/cache/bdaLiveWindows
+			renderer/cache/bufferLookupStats
+			renderer/cache/inplaceCandidates
+			renderer/cache/inplaceStats
+			renderer/cache/streamCopyAudit
+			renderer/cheatKeys
+			renderer/commandStream
+			renderer/cpCommit
+			renderer/csCapture
+			renderer/csCaptureGmem
+			renderer/debug
+			renderer/drawPrep/commitStats
+			renderer/drawPrep/cpGaps
+			renderer/drawPrep/drawRun
+			renderer/drawPrep/imgSide
+			renderer/drawPrep/xframeReuse
+			renderer/encodeOffload
+			renderer/foliageLever
+			renderer/frameGen
+			renderer/image/tilerTrace
+			renderer/koCtl
+			renderer/patchLiveKey
+			renderer/pipeline/blendMapping
+			renderer/pipeline/descriptorSetReuse
+			renderer/pipeline/kkPipeTag
+			renderer/pipeline/pipelineCacheMappedFile
+			renderer/pipeline/pipelineCodeStore
+			renderer/pipeline/pipelineList
+			renderer/pipeline/pipelineSnapshot
+			renderer/pipeline/programDiskCache
+			renderer/pipeline/shaderPrecompile
+			renderer/pipeline/stagePrepWorker
+			renderer/pixHist
+			renderer/rtBvhDump
+			renderer/sceneSkip
+			renderer/threadSampler
+			rt/bvhDump
+			rt/psrBvh
+			rt/sdBvh)
+		if(EXISTS "${KYTY_SOURCE_DIR}/graphics/host_gpu/${keep}.cpp")
+			list(APPEND kyty_gpu_psm_src "${KYTY_SOURCE_DIR}/graphics/host_gpu/${keep}.cpp")
+		endif()
+	endforeach()
+	file(GLOB kyty_psm_own CONFIGURE_DEPENDS
+		"${KYTY_SOURCE_DIR}/graphics/psm/*.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/psm/*.mm"
+		"${KYTY_SOURCE_DIR}/graphics/psm/*.S"
+		"${KYTY_SOURCE_DIR}/graphics/psm/*.h")
+	# Files not ready to link yet (one path fragment per line in psm_seam_exclude.txt).
+	if(EXISTS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt")
+		file(STRINGS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt" kyty_psm_exclude)
+		foreach(ex IN LISTS kyty_psm_exclude)
+			if(ex)
+				list(FILTER kyty_psm_own EXCLUDE REGEX "/${ex}$")
+			endif()
+		endforeach()
+		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt")
+	endif()
+	add_library(kyty_gpu_psm SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_psm_own})
+	target_compile_definitions(kyty_gpu_psm PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1)
+	target_include_directories(kyty_gpu_psm BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
+	target_include_directories(kyty_gpu_psm PRIVATE ${inc_headers} /opt/homebrew/opt/spirv-cross/include)
+	set(kyty_psm_cxx ${kyty_psm_own})
+	list(FILTER kyty_psm_cxx INCLUDE REGEX "\\.(cpp|mm)$")
+	set_source_files_properties(${kyty_psm_cxx} PROPERTIES COMPILE_OPTIONS "-Wno-error;-fexceptions;-Wno-unused-function;-Wno-unused-variable")
+	set(kyty_psm_objcxx ${kyty_psm_own})
+	list(FILTER kyty_psm_objcxx INCLUDE REGEX "\\.mm$")
+	set_source_files_properties(${kyty_psm_objcxx} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;objective-c++;-Wno-error;-fexceptions;-fobjc-arc;-Wno-unused-function;-Wno-unused-variable")
+	target_link_libraries(kyty_gpu_psm PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+	set_target_properties(kyty_gpu_psm PROPERTIES PREFIX "" OUTPUT_NAME "kyty_gpu_psm" SUFFIX ".dylib")
+	set(KYTY_PSM_UNDEFINED "error" CACHE STRING "kyty_gpu_psm: error | dynamic_lookup (to list what is still undefined)")
+	target_link_options(kyty_gpu_psm PRIVATE -Wl,-undefined,${KYTY_PSM_UNDEFINED})
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)

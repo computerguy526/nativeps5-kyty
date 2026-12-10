@@ -1,0 +1,430 @@
+// psmetal seam: the host_gpu classes the kept front end (guest_gpu, videoOut, window, kernel) talks
+// to, defined on top of the psm packages. The real host_gpu headers are used (same layouts as the
+// front end's objects); their Vulkan-backed members are never constructed: the stubs in
+// psm_seam_stubs.S stand in for every constructor/method not defined here and count their calls.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <SDL3/SDL.h>
+
+#define private public
+#define protected public
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/eopTimestamps.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "graphics/host_gpu/renderer/nativeRayTracing.h"
+#include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/presentation/presenter.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/windowInternal.h"
+#include "kernel/memory.h"
+#undef private
+#undef protected
+
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
+
+// ---- stub accounting (psm_seam_stubs.S) -----------------------------------------------------------
+extern "C" void psm_stub_hit(const char* name) {
+	static std::mutex                                 mutex;
+	static std::unordered_map<const char*, uint64_t>* hits = nullptr;
+	static const bool trace = Libs::Graphics::Psm::EnvBool("NPS5_PSM_STUB_TRACE", false);
+	std::lock_guard                                   lock(mutex);
+	if (hits == nullptr) {
+		hits = new std::unordered_map<const char*, uint64_t>();
+	}
+	const auto count = ++(*hits)[name];
+	if (count == 1 || trace) {
+		std::fprintf(stderr, "[psm] unsupported: stub %s\n", name);
+	}
+}
+
+namespace Libs::Graphics {
+
+namespace Psm {
+void SetLayer(CAMetalLayer* layer); // psm_device.mm
+void SetupCodegen();               // psm_seam_codegen.cpp (psmdraw)
+void AddEncodeNs(uint64_t ns);
+namespace {
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+} // namespace
+} // namespace Psm
+
+// ---- GpuOpProfiler data the inline scopes read ------------------------------------------------------
+namespace GpuOpProfiler::Detail {
+bool                         g_active = false;
+constinit thread_local Site* t_site  = nullptr;
+constinit thread_local Site* t_scope = nullptr;
+} // namespace GpuOpProfiler::Detail
+
+// ---- RenderExecutor: draws and dispatches -------------------------------------------------------------
+namespace {
+struct EncodeTimer {
+	uint64_t start = Psm::NowNs();
+	~EncodeTimer() { Psm::AddEncodeNs(Psm::NowNs() - start); }
+};
+} // namespace
+
+void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexArgs& args) {
+	Psm::DrawArgs draw {};
+	draw.kind              = Psm::DrawArgs::Kind::Indexed;
+	draw.index_count       = args.index_count;
+	draw.instance_count    = args.instance_count;
+	draw.index_addr        = reinterpret_cast<uint64_t>(args.index_addr);
+	draw.base_vertex       = args.base_vertex;
+	draw.first_instance    = args.first_instance;
+	draw.offsets_from_args = args.offset_source == DrawOffsetSource::IndirectArgs;
+	draw.render_target_slice_offset = args.render_target_slice_offset;
+	draw.gpu_instance_address       = args.gpu_instance_address;
+	draw.index_type                 = args.index_type_and_size & 3u;
+	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
+}
+
+void RenderExecutor::DrawAuto(uint64_t, CommandBuffer& buffer, const DrawAutoArgs& args) {
+	Psm::DrawArgs draw {};
+	draw.kind              = Psm::DrawArgs::Kind::Auto;
+	draw.index_count       = args.vertex_count;
+	draw.instance_count    = args.instance_count;
+	draw.first_vertex      = args.first_vertex;
+	draw.first_instance    = args.first_instance;
+	draw.offsets_from_args = args.offset_source == DrawOffsetSource::IndirectArgs;
+	draw.render_target_slice_offset = args.render_target_slice_offset;
+	draw.gpu_instance_address       = args.gpu_instance_address;
+	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
+}
+
+bool RenderExecutor::DrawIndirectNative(uint64_t, CommandBuffer& buffer,
+                                        const DrawIndirectSource& source) {
+	static const bool native = Psm::EnvBool("NPS5_PSM_NATIVE_INDIRECT", true);
+	if (!native) {
+		return false;
+	}
+	Psm::DrawArgs draw {};
+	draw.kind = source.indexed ? Psm::DrawArgs::Kind::IndexedIndirect
+	                           : Psm::DrawArgs::Kind::AutoIndirect;
+	draw.args_addr         = source.args_addr;
+	draw.stride            = source.stride;
+	draw.max_count         = source.max_count;
+	draw.count_addr        = source.count_addr;
+	draw.index_base_addr   = source.index_base_addr;
+	draw.index_buffer_size = source.index_buffer_size;
+	draw.index_type        = source.index_type_and_size & 3u;
+	return Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
+}
+
+void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t x,
+                                    uint32_t y, uint32_t z, uint32_t mode, bool async_compute) {
+	EncodeTimer                 timer;
+	Psm::Compute::DispatchArgs args {};
+	args.groups[0] = x;
+	args.groups[1] = y;
+	args.groups[2] = z;
+	args.mode      = mode;
+	args.async     = async_compute;
+	args.submit_id = submit_id;
+	Psm::Compute::Dispatch(*buffer.m_registers, *buffer.m_shaders, args);
+}
+
+void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+                                      uint64_t args_addr, uint32_t mode, bool async_compute) {
+	EncodeTimer                 timer;
+	Psm::Compute::DispatchArgs args {};
+	args.mode      = mode;
+	args.indirect  = args_addr;
+	args.async     = async_compute;
+	args.submit_id = submit_id;
+	Psm::Compute::Dispatch(*buffer.m_registers, *buffer.m_shaders, args);
+}
+
+// ---- RenderMutex (renderContext.cpp, the portable path) -----------------------------------------------
+void RenderMutex::BecomeOwner() {
+	m_mutex.Lock();
+	m_owner_exists = true;
+	m_asymmetric   = false;
+	m_owner_depth  = 0;
+	m_owner_locked = false;
+	t_owner        = true;
+	m_mutex.Unlock();
+}
+void RenderMutex::ResignOwner() {
+	m_mutex.Lock();
+	t_owner        = false;
+	m_owner_exists = false;
+	m_mutex.Unlock();
+}
+void RenderMutex::OwnerLockSlow() {
+	m_busy.store(0, std::memory_order_release);
+	m_mutex.Lock();
+	m_owner_locked = true;
+}
+void RenderMutex::OwnerUnlockSlow() {
+	m_owner_locked = false;
+	m_mutex.Unlock();
+}
+void RenderMutex::RequesterLock() {
+	if (t_requester_depth++ != 0) {
+		return;
+	}
+	m_mutex.Lock();
+}
+void RenderMutex::RequesterUnlock() {
+	if (--t_requester_depth != 0) {
+		return;
+	}
+	m_requested.store(0, std::memory_order_release);
+	m_mutex.Unlock();
+}
+
+// ---- RenderContext ---------------------------------------------------------------------------------------
+RenderContext::RenderContext(GraphicContext& graphics)
+    : m_graphics(graphics), m_render_executor(*this),
+      m_command_scheduler(*this, graphics, CommandScheduler::Role::Guest),
+      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
+      m_pipeline_cache(graphics), m_sampler_cache(graphics),
+      m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
+      m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
+      m_occlusion_counter(*this), m_lod_stats(*this),
+      m_bindless_table(graphics, m_command_scheduler, m_page_manager) {
+	// The GDS buffer object the front end reads through GetGdsBuffer()->Mapped().
+	m_buffer_cache.m_gds_buffer.m_mapped =
+	    std::span<uint8_t>(Psm::Sync::GdsData(), Psm::Sync::GdsBytes);
+}
+RenderContext::~RenderContext() {}
+
+void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
+	m_video_out = video_out;
+	m_gpu       = std::make_unique<GuestGpu>(*this);
+	std::unique_lock lock(m_gpu_notify_mutex);
+	m_gpu_notify = m_gpu.get();
+}
+void RenderContext::NotifyGpuProgress() {
+	std::shared_lock lock(m_gpu_notify_mutex);
+	if (m_gpu_notify != nullptr) {
+		m_gpu_notify->NotifyProgress();
+	}
+}
+void RenderContext::ShutdownGpu() {
+	{
+		std::unique_lock lock(m_gpu_notify_mutex);
+		m_gpu_notify = nullptr;
+	}
+	if (m_gpu != nullptr) {
+		m_gpu->Shutdown();
+		m_gpu.reset();
+	}
+	Psm::ShutdownDevice();
+}
+GuestGpu&                 RenderContext::GetGpu() const { return *m_gpu; }
+VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const { return *m_video_out; }
+
+bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	return Psm::Memory::HandleFault(fault_vaddr, access == PageFaultAccess::Write);
+}
+bool RenderContext::IsStoreInPlaceCandidate(uint64_t) noexcept { return false; }
+bool RenderContext::TryStoreInPlace(uint64_t, uint64_t, uint64_t, const void*, uint64_t) noexcept {
+	return false;
+}
+bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	Psm::Memory::NoteCpuWrite(vaddr, size);
+	return true;
+}
+bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+	Psm::Memory::NoteCpuWrite(vaddr, size);
+	return true;
+}
+bool RenderContext::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
+	Psm::Memory::NoteCpuWrite(vaddr, size);
+	return true;
+}
+bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+	return Psm::Memory::IsMapped(vaddr, size);
+}
+bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
+	(void)Psm::Sync::OnCpuRead(vaddr, size);
+	return true;
+}
+std::string RenderContext::DescribeGpuBackingForRead(uint64_t, uint64_t) { return "psm"; }
+void        RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	Psm::Memory::OnMap(vaddr, size);
+}
+void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	Psm::TextureUnmap(vaddr, size);
+	Psm::Memory::OnUnmap(vaddr, size);
+}
+void RenderContext::RunGarbageCollector() {}
+void RenderContext::NoteGuestProtection(uint64_t, uint64_t, bool, bool) noexcept {}
+
+void RenderContext::AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {
+	Common::LockGuard lock(m_interrupt_mutex);
+	for (const auto& entry: m_interrupt_eqs) {
+		if (entry.eq == eq && entry.event_id == event_id) {
+			return;
+		}
+	}
+	m_interrupt_eqs.push_back({eq, event_id});
+}
+void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {
+	Common::LockGuard lock(m_interrupt_mutex);
+	auto it = std::find_if(m_interrupt_eqs.begin(), m_interrupt_eqs.end(),
+	                       [eq, event_id](const auto& entry) {
+		                       return entry.eq == eq && entry.event_id == event_id;
+	                       });
+	if (it != m_interrupt_eqs.end()) {
+		m_interrupt_eqs.erase(it);
+	}
+}
+void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
+	std::vector<InterruptEqRegistration> registrations;
+	{
+		Common::LockGuard lock(m_interrupt_mutex);
+		for (const auto& registration: m_interrupt_eqs) {
+			if (registration.event_id == event_id) {
+				registrations.push_back(registration);
+			}
+		}
+	}
+	for (const auto& registration: registrations) {
+		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
+		    registration.eq, static_cast<uintptr_t>(registration.event_id),
+		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,
+		    reinterpret_cast<void*>(static_cast<uintptr_t>(context_id)));
+		if (result != 0) {
+			DeleteInterruptEq(registration.eq, registration.event_id);
+		}
+	}
+}
+
+// ---- window + presenter ------------------------------------------------------------------------------------
+struct Presenter::Frame {
+	uint64_t address = 0;
+	uint32_t width = 0, height = 0, pitch = 0, format = 0;
+	bool     blank = false;
+};
+struct Presenter::Impl {
+	WindowContext*                  window = nullptr;
+	std::array<Presenter::Frame, 16> frames {};
+	uint32_t                        next = 0;
+	Presenter::Frame&               Take() { return frames[next++ % frames.size()]; }
+};
+
+Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>()) {
+	m_impl->window = &window;
+}
+Presenter::~Presenter() = default;
+
+// Recording (GPU) thread, at the flip packet: the frame is shown right here.
+Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool, bool) {
+	auto& frame   = m_impl->Take();
+	frame.address = info.data.address;
+	frame.width   = info.extent.width;
+	frame.height  = info.extent.height;
+	frame.pitch   = info.pitch;
+	frame.format  = static_cast<uint32_t>(info.guest_format);
+	frame.blank   = false;
+	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format);
+	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+	return frame;
+}
+Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool,
+                                               CommandBuffer*) {
+	auto& frame  = m_impl->Take();
+	frame        = {};
+	frame.width  = width;
+	frame.height = height;
+	frame.blank  = true;
+	return frame;
+}
+bool           Presenter::PresentLastFrame() { return true; }
+bool           Presenter::IsHdrSupported() const noexcept { return false; }
+bool           Presenter::NeedsSystemOverlayRefresh() const noexcept { return false; }
+RenderContext& Presenter::Renderer() const noexcept { return *m_impl->window->render_context; }
+void           Presenter::Present(Frame&) {}
+void           Presenter::Present(std::span<const Layer>) {}
+void           Presenter::ClearLayer(int) {}
+void           Presenter::Discard(Frame&) {}
+
+WindowContext::WindowContext() {}
+WindowContext::~WindowContext() {
+	presenter.reset();
+	LibKernel::Memory::InstallGpuResources(nullptr);
+	// The render context is left alive: process exit follows.
+	(void)render_context.release();
+}
+
+void WindowContext::CreateVulkan() {
+	Psm::InitDevice();
+	Psm::SetupCodegen();
+	// A Metal layer on the game window (the window itself comes from window.cpp / SDL).
+	NSWindow* ns_window = (__bridge NSWindow*)SDL_GetPointerProperty(
+	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+	if (ns_window != nil) {
+		NSView* content = ns_window.contentView;
+		NSView* view    = [[NSView alloc] initWithFrame:content.bounds];
+		view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+		CAMetalLayer* layer   = [CAMetalLayer layer];
+		view.wantsLayer       = YES;
+		view.layer            = layer;
+		layer.contentsScale   = ns_window.backingScaleFactor;
+		const NSSize size     = content.bounds.size;
+		layer.drawableSize    = CGSizeMake(size.width * ns_window.backingScaleFactor,
+		                                   size.height * ns_window.backingScaleFactor);
+		[content addSubview:view];
+		Psm::SetLayer(layer);
+		PSM_LOG("window: Metal layer %.0fx%.0f", layer.drawableSize.width,
+		        layer.drawableSize.height);
+	} else {
+		PSM_LOG("window: no NSWindow, running without presentation");
+	}
+	void* memory = std::calloc(1, sizeof(RenderContext));
+	render_context.reset(new (memory) RenderContext(graphic_ctx));
+	LibKernel::Memory::InstallGpuResources(render_context.get());
+	presenter = std::make_unique<Presenter>(*this);
+	PSM_LOG("seam: render context ready");
+}
+void WindowContext::RecreateSurface() {}
+void WindowContext::RefreshSurfaceCapabilities() {}
+
+} // namespace Libs::Graphics
