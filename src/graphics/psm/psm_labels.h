@@ -25,6 +25,12 @@
 //   5. the value is 0 (a reset)                    -> CpuNow (early is "not done yet": harmless)
 //   6. otherwise                                   -> Timeline
 // Mode::Split is the rule before this file: 1, 2, 3, then (reset_now only) 5, then 6.
+//
+// The table of words is bounded (SetLimit, default 262,144 words): a title that takes a fresh
+// label word for every sync point (160 resets and about 1,000 end-of-pipe packets a frame, from
+// command-buffer memory) would otherwise add words for the whole session. Over the limit, the
+// words not seen for limit/2 packets are forgotten; a word of the Cpu class never is (forgetting
+// it would put one more of its writes on the timeline).
 #ifndef KYTY_GRAPHICS_PSM_PSM_LABELS_H_
 #define KYTY_GRAPHICS_PSM_PSM_LABELS_H_
 
@@ -64,6 +70,7 @@ struct Stats {
 	uint64_t behind        = 0;
 	uint64_t cpu_words     = 0; // words found to be written by the game's CPU too
 	uint64_t late_risk     = 0; // split only: a timeline write over a word the CPU also writes
+	uint64_t forgotten     = 0; // words dropped by the bound
 };
 
 class Policy {
@@ -77,12 +84,17 @@ public:
 		m_reset_now = reset_now;
 	}
 	[[nodiscard]] Mode GetMode() const { return m_mode; }
+	// At most this many words are remembered (at least 2).
+	void SetLimit(size_t words) {
+		std::lock_guard lock(m_mutex);
+		m_limit = words < 2 ? 2 : words;
+	}
 
 	// An end-of-pipe packet targets the word (its value is written at the tick's completion).
 	// Such a word is never taken for a CPU-written one: its values may be clocks.
 	void OnEndOfPipe(uint64_t address, uint32_t size, uint64_t value) {
 		std::lock_guard lock(m_mutex);
-		auto&           word = m_words[address];
+		auto&           word = Touch(address);
 		word.end_of_pipe     = true;
 		Remember(word, Masked(value, size));
 		if (word.writer == Writer::Unknown) {
@@ -98,7 +110,7 @@ public:
 	                     bool eop_pending, bool gpu_written, bool timeline_pending,
 	                     bool* new_cpu_word = nullptr) {
 		std::lock_guard lock(m_mutex);
-		auto&           word = m_words[address];
+		auto&           word = Touch(address);
 		value                = Masked(value, size);
 		memory               = Masked(memory, size);
 		if (new_cpu_word != nullptr) {
@@ -163,7 +175,26 @@ private:
 		bool                    varying     = false; // more than 4 values: not told apart any more
 		bool                    end_of_pipe = false;
 		Writer                  writer      = Writer::Unknown;
+		uint64_t                seen        = 0; // m_clock of the last packet on it
 	};
+	// The word of a packet (m_mutex held). Makes room first, so the reference stays valid.
+	Word& Touch(uint64_t address) {
+		m_clock++;
+		if (m_words.size() >= m_limit && m_words.find(address) == m_words.end()) {
+			const auto keep = m_limit / 2u;
+			for (auto it = m_words.begin(); it != m_words.end();) {
+				if (it->second.writer != Writer::Cpu && m_clock - it->second.seen > keep) {
+					it = m_words.erase(it);
+					m_stats.forgotten++;
+				} else {
+					++it;
+				}
+			}
+		}
+		auto& word = m_words[address];
+		word.seen  = m_clock;
+		return word;
+	}
 	static uint64_t Masked(uint64_t value, uint32_t size) {
 		return size >= 8u ? value : (value & ((uint64_t {1} << (size * 8u)) - 1u));
 	}
@@ -191,6 +222,8 @@ private:
 	bool                               m_reset_now;
 	std::unordered_map<uint64_t, Word> m_words;
 	Stats                              m_stats;
+	size_t                             m_limit = size_t {1} << 18u;
+	uint64_t                           m_clock = 0;
 };
 
 } // namespace Libs::Graphics::Psm::Labels
