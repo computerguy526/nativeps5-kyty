@@ -118,6 +118,7 @@ struct Entry {
 	uint64_t                           serial  = 0;       // surface->serial of the view
 	uint64_t                           epoch   = 0;       // g.registry_epoch
 	bool                               storage = false;
+	bool                               shared  = false; // several live targets share the address
 	__unsafe_unretained id<MTLTexture> view    = nil; // owned by surface->views / the surface / null set
 	uint64_t                           resource_id = 0;
 };
@@ -756,8 +757,11 @@ bool CopyFromMirror(Surface& s) {
 }
 
 // The surface a T# reads (or, storage, writes).
-Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
+// *shared: several GPU-written surfaces could serve it (transient memory used in two formats): the
+// answer is the newest write, so it changes within a frame.
+Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	auto&    g    = G();
+	uint32_t live_targets = 0;
 	Surface* best = nullptr;
 	uint64_t best_score = 0;
 	if (auto* list = SurfacesAt(w.address); list != nullptr) {
@@ -779,6 +783,11 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 			if (use.storage && (s.is_depth || s.is_stencil)) {
 				continue;
 			}
+			live_targets += s.gpu_written ? 1 : 0;
+			// A writer gets the surface of its own format: what another format left there is overwritten.
+			if (use.storage && !exact) {
+				continue;
+			}
 			if (use.depth_compare && !s.is_depth) {
 				continue;
 			}
@@ -792,6 +801,7 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 			}
 		}
 	}
+	*shared = live_targets > 1;
 	if (best != nullptr && best->target) {
 		g.stats.target_hits++;
 	} else if (auto* list = SurfacesAt(w.address); list != nullptr) {
@@ -808,9 +818,7 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 					        p->layout.width, p->layout.height, p->layout.layers,
 					        p->layout.layout_levels, p->pixel_format, p->bytes);
 				}
-				if (FindMirror(w) == nullptr || use.storage) {
-					Unsupported("texture over a live target of another shape");
-				}
+				g.stats.shape_misses++;
 				break;
 			}
 		}
@@ -972,6 +980,12 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 	v.slices = static_cast<uint16_t>(s.layout.volume ? 1u : std::min(w.layer_count, slice_max - v.slice));
 	v.swizzle = ViewSwizzle(w.dst_sel, s.is_depth || use.storage ? Prospero::ColorComponentMapping {}
 	                                                             : w.format.host_to_storage);
+	if ((s.is_depth || s.is_stencil) && !use.depth_compare) {
+		// One guest component: green and blue read 0, alpha 1 (Metal repeats the depth in all three).
+		for (auto& c: v.swizzle.c) {
+			c = c == 3 || c == 4 ? uint8_t {0} : c == 5 ? uint8_t {1} : c;
+		}
+	}
 	if (v.type == static_cast<uint32_t>(BaseType(s)) && v.format == s.pixel_format && v.level == 0 &&
 	    v.levels == level_max && v.slice == 0 && v.slices == slice_max && v.swizzle.IsIdentity()) {
 		return s.texture;
@@ -1133,11 +1147,12 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 
 	auto [it, inserted] = g.entries.try_emplace(key);
 	auto* entry         = &it->second;
-	if (inserted || entry->epoch != g.registry_epoch ||
+	if (inserted || entry->epoch != g.registry_epoch || entry->shared ||
 	    (entry->surface != nullptr && entry->serial != entry->surface->serial)) {
 		Wanted   w;
+		bool     shared  = false;
 		Surface* surface = Decode(words, use, w) && Memory::MappedSpan(w.address, 1) != 0
-		                       ? ResolveSurface(w, use)
+		                       ? ResolveSurface(w, use, &shared)
 		                       : nullptr;
 		// ResolveSurface can drop entries only through DropSurface, which it does not call.
 		id<MTLTexture> view = nil;
@@ -1150,6 +1165,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		entry->serial      = view != nil ? surface->serial : 0;
 		entry->resource_id = view != nil ? view.gpuResourceID._impl : 0;
 		entry->storage     = use.storage;
+		entry->shared      = shared;
 		entry->epoch       = g.registry_epoch;
 	} else {
 		g.stats.hits++;
@@ -1264,7 +1280,14 @@ bool ResolveAlias(Surface& s) {
 	}
 	const bool same = newest->address == s.address && newest->bytes == s.bytes &&
 	                  newest->samples == s.samples && SameExtent(*newest, s.layout, s.samples);
-	if (!same || s.samples > 1 || s.is_depth || s.is_stencil || newest->is_depth ||
+	// Two float formats of one size are two images in turn, not one image read as another.
+	const auto floats = [](const Surface& t) {
+		return Format(t.layout.format).numeric == Prospero::TextureNumericClass::Float &&
+		       (t.pixel_format == MTLPixelFormatR32Float || t.pixel_format == MTLPixelFormatRG11B10Float ||
+		        t.pixel_format == MTLPixelFormatRG16Float || t.pixel_format == MTLPixelFormatRG32Float ||
+		        t.pixel_format == MTLPixelFormatRGBA16Float);
+	};
+	if (!same || (floats(*newest) && floats(s)) || s.samples > 1 || s.is_depth || s.is_stencil || newest->is_depth ||
 	    newest->is_stencil) {
 		g.stats.alias_fresh++;
 		s.write_serial = newest->write_serial; // decided once
@@ -1642,7 +1665,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int           n   = std::snprintf(
         out, static_cast<size_t>(size),
         "textures %llu (%.0f MB) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
-        "alias fresh %.2f copy %.2f target hits %.1f null %.1f views %llu samplers %llu",
+        "alias fresh %.2f copy %.2f shape misses %.2f target hits %.1f null %.1f views %llu samplers %llu",
         (unsigned long long)now.textures, double(now.texture_bytes) / 1048576.0,
         double(now.lookups - prev.lookups) / f,
         double((now.lookups - prev.lookups) - (now.hits - prev.hits)) / f,
@@ -1651,6 +1674,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(now.renames - prev.renames) / f, double(now.recreates - prev.recreates) / f,
         double(now.alias_fresh - prev.alias_fresh) / f,
         double(now.alias_copies - prev.alias_copies) / f,
+        double(now.shape_misses - prev.shape_misses) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
         (unsigned long long)now.views, (unsigned long long)now.samplers);
 	prev = now;

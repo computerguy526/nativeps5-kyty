@@ -374,7 +374,12 @@ PSM_TEST(depth_and_stencil_planes) {
 	PSM_EQ(uint32_t(depth.pixelFormat), uint32_t(MTLPixelFormatDepth32Float));
 	MarkTargetWritten(d.address);
 	const auto t = Tsharp(d.address, BufferFormat::k32Float, 128, 128, TileMode::kDepth);
-	PSM_CHECK(GetTexture(t.w, Sampled2D).base == depth);
+	// XYZW of a depth plane reads (d, 0, 0, 1).
+	const auto xyzw = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(xyzw.base == depth);
+	const auto sw = xyzw.texture.swizzle;
+	PSM_CHECK(sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleZero &&
+	          sw.blue == MTLTextureSwizzleZero && sw.alpha == MTLTextureSwizzleOne);
 	const auto r001 = GetTexture(
 	    Tsharp(d.address, BufferFormat::k32Float, 128, 128, TileMode::kDepth, 1,
 	           Prospero::ImageType::kColor2D, 1, 4u | (1u << 9u))
@@ -444,6 +449,36 @@ PSM_TEST(aliased_targets) {
 	const auto copies = GetTextureStats().alias_copies;
 	(void)AcquireTarget(c, &fresh);
 	PSM_CHECK(!fresh && GetTextureStats().alias_copies == copies + 1);
+	PSM_CHECK(Submit());
+}
+
+// Transient memory: each frame a compute pass writes it as R32F, reads it, then it is an RG11B10F
+// target that is sampled. Each reader gets the newest writer's texture, frame after frame.
+PSM_TEST(transient_memory_in_two_formats) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x2800000;
+	d.format  = BufferFormat::k11_11_10Float;
+	d.width   = 192;
+	d.height  = 108;
+	const auto r32 = Tsharp(d.address, BufferFormat::k32Float, d.width, d.height, TileMode::kRenderTarget);
+	const auto rg  = Tsharp(d.address, d.format, d.width, d.height, TileMode::kRenderTarget);
+	ViewUse storage;
+	storage.storage = storage.identity = true;
+	for (int frame = 0; frame < 4; frame++) {
+		const auto written = GetTexture(r32.w, storage);
+		PSM_EQ(uint32_t(written.base.pixelFormat), uint32_t(MTLPixelFormatR32Float));
+		PSM_CHECK(GetTexture(r32.w, Sampled2D).base == written.base);
+		const auto target = AcquireTarget(d);
+		MarkTargetWritten(d.address);
+		PSM_EQ(uint32_t(target.pixelFormat), uint32_t(MTLPixelFormatRG11B10Float));
+		PSM_CHECK((target.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) == 0);
+		PSM_CHECK(GetTexture(rg.w, Sampled2D).base == target);
+		TextureFrameEnd();
+	}
 	PSM_CHECK(Submit());
 }
 
