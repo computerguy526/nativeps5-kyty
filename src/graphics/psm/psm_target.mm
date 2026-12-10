@@ -235,6 +235,65 @@ uint64_t TargetFormats::Hash() const {
 	return h;
 }
 
+namespace {
+
+// The colour slots the pixel shader's exports reach: SPI_SHADER_COL_FORMAT of export i is not 0
+// (an export of format 0 does not exist). KYTY_CB_SHADER_MASK_EXPORTS=1 (as the recompiler):
+// export i goes to the i-th slot CB_SHADER_MASK names, otherwise to slot i.
+uint32_t ExportedSlots(const HW::ShaderRegisters& sh) {
+	static const bool packed = EnvBool("KYTY_CB_SHADER_MASK_EXPORTS", false);
+	uint32_t          slots  = 0;
+	uint32_t          index  = 0;
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if (packed && ((sh.m_cbShaderMask >> (slot * 4u)) & 0xfu) == 0) {
+			continue;
+		}
+		if (sh.target_output_mode[packed ? index : slot] != 0) {
+			slots |= 1u << slot;
+		}
+		index++;
+	}
+	return slots;
+}
+
+void ColorExtents(PassInfo& pass) {
+	pass.width = pass.height = pass.layers = UINT32_MAX;
+	for (const auto& color: pass.color) {
+		if (color.bound) {
+			SetExtent(pass, std::max(color.surface.width >> color.mip, 1u),
+			          std::max(color.surface.height >> color.mip, 1u), color.layer_count);
+		}
+	}
+	if (pass.depth.bound) {
+		SetExtent(pass, pass.depth.surface.width, pass.depth.surface.height,
+		          pass.depth.layer_count);
+	}
+}
+
+void DropColor(PassInfo& pass, uint32_t slot) {
+	pass.color[slot] = {};
+	pass.color_mask &= ~(1u << slot);
+	pass.formats.color[slot]          = 0;
+	pass.formats.export_mapping[slot] = {};
+}
+
+} // namespace
+
+void LimitColorSlots(PassInfo& pass, uint32_t slots) {
+	if ((pass.color_mask & ~slots) == 0) {
+		return;
+	}
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if ((slots & (1u << slot)) == 0 && pass.color[slot].bound) {
+			DropColor(pass, slot);
+		}
+	}
+	if (!pass.Empty()) {
+		ColorExtents(pass);
+		pass.formats.layered = pass.layers > 1 ? 1 : 0;
+	}
+}
+
 void BuildPass(const HW::Context& hw, PassInfo& pass) {
 	pass               = {};
 	const char* why    = nullptr;
@@ -244,12 +303,13 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 	const auto mode    = hw.GetColorControl().mode;
 	// A slot is attached when the registers write it and the shader exports to it: neither the
 	// load nor the store of any other slot is needed.
-	const uint32_t written = hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask;
-	uint32_t       samples = 0;
+	const uint32_t written  = hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask;
+	const uint32_t exported = ExportedSlots(hw.GetShaderRegisters());
+	uint32_t       samples  = 0;
 	if (mode != 0) {
 		for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
 			const uint32_t mask = (written >> (slot * 4u)) & 0xfu;
-			if (mask == 0) {
+			if (mask == 0 || (exported & (1u << slot)) == 0) {
 				continue;
 			}
 			auto& color = pass.color[slot];
@@ -269,6 +329,18 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 			pass.formats.export_mapping[slot] = color.export_mapping;
 			SetExtent(pass, std::max(color.surface.width >> color.mip, 1u),
 			          std::max(color.surface.height >> color.mip, 1u), color.layer_count);
+		}
+	}
+	// One surface in two slots is no Metal pass; the later slot's write is the one that stays.
+	for (uint32_t slot = 0; slot + 1 < MaxColorTargets; slot++) {
+		const auto& a = pass.color[slot];
+		for (uint32_t other = slot + 1; a.bound && other < MaxColorTargets; other++) {
+			const auto& b = pass.color[other];
+			if (b.bound && a.surface.address == b.surface.address && a.mip == b.mip &&
+			    a.base_layer == b.base_layer) {
+				DropColor(pass, slot);
+				break;
+			}
 		}
 	}
 	if (DepthActive(hw) && BuildDepth(hw, false, pass.depth, why)) {

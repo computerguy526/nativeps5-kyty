@@ -125,6 +125,11 @@ void BuildPass(const HW::Context& ctx, PassInfo& pass);
 	return pass;
 }
 
+// psmdraw, once it has the pixel shader's program (none or inactive: slots = 0): keeps only the
+// colour slots the program really exports to (its Mrt outputs' locations). Call it before
+// FullOverwriteState and BeginOrContinue, then test Empty() again.
+void LimitColorSlots(PassInfo& pass, uint32_t slots);
+
 // The register half of PassInfo::full_overwrite: no blending, every component written, no kill, no
 // depth/stencil rejection, viewport and scissors over the whole target.
 [[nodiscard]] bool FullOverwriteState(const HW::Context& ctx, const PassInfo& pass);

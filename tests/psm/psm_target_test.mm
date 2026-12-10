@@ -156,6 +156,9 @@ void Set(HW::Context& hw, uint32_t slot, const HW::RenderTarget& rt) {
 void Masks(HW::Context& hw, uint32_t mask) {
 	hw.SetRenderTargetMask(mask);
 	hw.SetShaderMask(mask);
+	for (uint32_t slot = 0; slot < 8; slot++) {
+		hw.SetTargetOutputMode(slot, ((mask >> (slot * 4u)) & 0xfu) != 0 ? 4 : 0);
+	}
 }
 HW::DepthRenderTarget Depth(uint64_t address, uint32_t width, uint32_t height,
                             uint64_t stencil = 0, uint64_t htile = 0) {
@@ -198,8 +201,8 @@ PSM_TEST(build_mrt) {
 	Set(hw, 0, Color(0x100000, 1920, 1080));
 	Set(hw, 1, Color(0x900000, 1920, 1080, Prospero::ChannelLayout::k16_16_16_16, Prospero::ChannelType::kFloat));
 	Set(hw, 2, Color(0xa00000, 1920, 1080)); // bound, not written
+	Masks(hw, 0x0ff);
 	hw.SetRenderTargetMask(0xfff);
-	hw.SetShaderMask(0x0ff);
 	const auto p = BuildPass(hw);
 	PSM_EQ(p.color_mask, 3u);
 	PSM_EQ(p.width, 1920u);
@@ -215,6 +218,33 @@ PSM_TEST(build_mrt) {
 	PSM_EQ(MetalWriteMask(0x1), static_cast<uint32_t>(MTLColorWriteMaskRed));
 	PSM_EQ(MetalWriteMask(0x8), static_cast<uint32_t>(MTLColorWriteMaskAlpha));
 	PSM_EQ(MetalWriteMask(0x6), static_cast<uint32_t>(MTLColorWriteMaskGreen | MTLColorWriteMaskBlue));
+}
+
+PSM_TEST(build_exported_slots) {
+	HW::Context hw;
+	Set(hw, 0, Color(0x100000, 1024, 1024));
+	Set(hw, 1, Color(0x900000, 2048, 2048));
+	hw.SetDepthRenderTarget(Depth(0x1000000, 2048, 2048));
+	DepthOn(hw, true);
+	Masks(hw, 0xff);
+	PSM_EQ(BuildPass(hw).width, 1024u);
+	// Slot 0 is masked in but the shader has no export for it: not attached, and not the area.
+	hw.SetTargetOutputMode(0, 0);
+	auto p = BuildPass(hw);
+	PSM_EQ(p.color_mask, 2u);
+	PSM_EQ(p.width, 2048u);
+	// The same from the program.
+	Masks(hw, 0xff);
+	p = BuildPass(hw);
+	LimitColorSlots(p, 2u);
+	PSM_EQ(p.color_mask, 2u);
+	PSM_EQ(p.width, 2048u);
+	PSM_EQ(p.formats.color[0], 0u);
+	LimitColorSlots(p, 0u);
+	PSM_CHECK(p.color_mask == 0 && p.depth.bound && !p.Empty() && p.width == 2048u);
+	// One surface in two slots: the later one.
+	Set(hw, 1, Color(0x100000, 1024, 1024));
+	PSM_EQ(BuildPass(hw).color_mask, 2u);
 }
 
 PSM_TEST(build_depth_only) {
@@ -461,13 +491,20 @@ PSM_TEST(pass_prediction) {
 				DepthOn(hw, true);
 				(void)BeginOrContinue(BuildPass(hw));
 			}
+			const int made = g_begins - begins;
 			EndPass(EndReason::Compute);
-			return g_begins - begins;
+			// Another pass between the frames: what came before is part of the prediction.
+			Set(hw, 0, Color(0x1500000, 128, 128));
+			hw.SetDepthControl({});
+			(void)BeginOrContinue(BuildPass(hw));
+			EndPass(EndReason::Compute);
+			Set(hw, 0, Color(0x1100000, 128, 128));
+			return made;
 		};
+		(void)frame(false, false);
 		PSM_EQ(frame(true, false), 2);
 		PSM_EQ(frame(true, false), 2);
 		PSM_EQ(frame(true, false), 1);
-		PSM_CHECK(g_last_pass.depthAttachment.texture != nil);
 		// The first draw samples the depth target: it must not be attached.
 		PSM_EQ(frame(true, true), 2);
 		PSM_EQ(frame(true, false), 1);
@@ -688,6 +725,7 @@ PSM_TEST(full_overwrite_state) {
 	PSM_CHECK(!FullOverwriteState(hw, p));
 	hw.SetViewportScaleOffset(0, 128, 128, -64, 64, 1, 0);
 	hw.SetShaderMask(0x7);
+	hw.SetTargetOutputMode(0, 4);
 	PSM_CHECK(!FullOverwriteState(hw, BuildPass(hw)));
 }
 

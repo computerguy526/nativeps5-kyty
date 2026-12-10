@@ -68,6 +68,7 @@ std::unordered_map<uint64_t, Follow> g_follow;
 __unsafe_unretained id<MTLTexture> g_sampled[32];
 uint32_t                           g_sampled_count = 0;
 uint64_t     g_serial         = 0;
+uint64_t     g_last_key       = 0; // TargetsKey of the pass begun before (pass prediction)
 
 // NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
 bool MergeSubset() {
@@ -587,7 +588,10 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 		}
 		EndPass(why);
 	}
-	const auto key       = TargetsKey(pass);
+	// The same targets come back several times a frame; the pass before tells them apart.
+	const auto targets   = TargetsKey(pass);
+	const auto key       = targets ^ (g_last_key * 0x9e3779b97f4a7c15ull);
+	g_last_key           = targets;
 	static PassInfo planned;
 	const bool predicted = PredictPass(pass, key, planned);
 	g_sampled_count      = 0;
