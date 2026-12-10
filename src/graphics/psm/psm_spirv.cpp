@@ -26,6 +26,7 @@ struct ModuleScan {
 	std::vector<uint32_t> written_vars;   // variables (or 0xffffffff: a BDA pointer) stored to
 	std::vector<uint32_t> image_read;     // image variables read (OpImageRead, atomics)
 	std::vector<uint32_t> storage_vars;   // StorageBuffer variables
+	std::unordered_map<uint32_t, uint32_t> binding_of; // variable -> binding number
 	uint32_t              halves = 0;     // pairs of half conversions replaced
 	bool                  has_discard = false;
 	bool                  has_array_length = false;
@@ -286,6 +287,7 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				}
 				break;
 			case spv::OpDecorate:
+				if (count == 4 && w[2] == spv::DecorationBinding) s.binding_of[w[1]] = w[3];
 				if (count == 4 && w[2] == spv::DecorationBuiltIn &&
 				    (w[3] == spv::BuiltInBaryCoordKHR || w[3] == spv::BuiltInBaryCoordNoPerspKHR)) {
 					bary.push_back(w[1]);
@@ -458,12 +460,19 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	scan_options.fast_half = (flags & ShaderFlagFastHalf) != 0;
 	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads)) != 0) {
 		const auto first  = ScanModule(spirv, scan_options);
-		bool       writes = false;
+		bool       writes = false, guest_writes = false;
 		for (const auto var: first.written_vars) {
-			writes |= var == BdaVar ||
-			          std::ranges::find(first.storage_vars, var) != first.storage_vars.end();
+			const bool storage =
+			    std::ranges::find(first.storage_vars, var) != first.storage_vars.end();
+			const auto binding = first.binding_of.find(var);
+			const auto kind    = binding == first.binding_of.end()
+			                         ? Kind::Buffers
+			                         : static_cast<Kind>(binding->second % KindCount);
+			writes |= var == BdaVar || storage;
+			guest_writes |= var == BdaVar ||
+			                (storage && kind != Kind::MipStats && kind != Kind::FaultBuffer);
 		}
-		scan_options.near_unchecked = !writes && (flags & ShaderFlagNearUnchecked) != 0;
+		scan_options.near_unchecked = !guest_writes && (flags & ShaderFlagNearUnchecked) != 0;
 		scan_options.constant_reads = !writes && (flags & ShaderFlagConstantReads) != 0;
 	}
 	auto scan = ScanModule(spirv, scan_options);
