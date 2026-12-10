@@ -1,0 +1,486 @@
+// psmetal: render pipeline and depth-stencil state caches (psm_pipeline.h).
+
+#include "graphics/psm/psm_pipeline.h"
+
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_device.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <xxhash.h>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+struct Entry {
+	std::atomic<PipelineState> state {PipelineState::Pending};
+	id<MTLRenderPipelineState> pipeline = nil;
+};
+
+template <typename Key>
+struct BytesHash {
+	size_t operator()(const Key& key) const noexcept { return XXH3_64bits(&key, sizeof(key)); }
+};
+
+struct State {
+	std::unordered_map<PipelineKey, std::unique_ptr<Entry>, BytesHash<PipelineKey>> pipelines;
+	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
+	                        depth_stencil;
+	std::mutex              mutex; // done_cv, archive
+	std::condition_variable done_cv;
+	dispatch_queue_t        queue = nullptr;
+	id<MTLBinaryArchive>    archive      = nil;
+	NSURL*                  archive_url  = nil;
+	uint64_t                archive_adds = 0;
+	std::atomic<uint64_t>   requested {0}, ready {0}, failed {0}, compile_ns {0};
+};
+
+State& S() {
+	static auto* state = new State;
+	return *state;
+}
+
+dispatch_queue_t CompileQueue() {
+	auto& s = S();
+	if (s.queue == nullptr) {
+		s.queue = dispatch_queue_create(
+		    "psm.pipelines",
+		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
+	}
+	return s.queue;
+}
+
+uint8_t BlendFactor(uint8_t factor) {
+	switch (static_cast<Prospero::BlendFactor>(factor)) {
+		case Prospero::BlendFactor::kZero: return MTLBlendFactorZero;
+		case Prospero::BlendFactor::kOne: return MTLBlendFactorOne;
+		case Prospero::BlendFactor::kSrcColor: return MTLBlendFactorSourceColor;
+		case Prospero::BlendFactor::kOneMinusSrcColor: return MTLBlendFactorOneMinusSourceColor;
+		case Prospero::BlendFactor::kSrcAlpha: return MTLBlendFactorSourceAlpha;
+		case Prospero::BlendFactor::kOneMinusSrcAlpha: return MTLBlendFactorOneMinusSourceAlpha;
+		case Prospero::BlendFactor::kDstAlpha: return MTLBlendFactorDestinationAlpha;
+		case Prospero::BlendFactor::kOneMinusDstAlpha: return MTLBlendFactorOneMinusDestinationAlpha;
+		case Prospero::BlendFactor::kDstColor: return MTLBlendFactorDestinationColor;
+		case Prospero::BlendFactor::kOneMinusDstColor: return MTLBlendFactorOneMinusDestinationColor;
+		case Prospero::BlendFactor::kSrcAlphaSaturate: return MTLBlendFactorSourceAlphaSaturated;
+		case Prospero::BlendFactor::kConstantColor: return MTLBlendFactorBlendColor;
+		case Prospero::BlendFactor::kOneMinusConstantColor: return MTLBlendFactorOneMinusBlendColor;
+		case Prospero::BlendFactor::kSrc1Color: return MTLBlendFactorSource1Color;
+		case Prospero::BlendFactor::kOneMinusSrc1Color: return MTLBlendFactorOneMinusSource1Color;
+		case Prospero::BlendFactor::kSrc1Alpha: return MTLBlendFactorSource1Alpha;
+		case Prospero::BlendFactor::kOneMinusSrc1Alpha: return MTLBlendFactorOneMinusSource1Alpha;
+		case Prospero::BlendFactor::kConstantAlpha: return MTLBlendFactorBlendAlpha;
+		case Prospero::BlendFactor::kOneMinusConstantAlpha: return MTLBlendFactorOneMinusBlendAlpha;
+	}
+	return MTLBlendFactorZero;
+}
+
+uint8_t BlendOp(uint8_t op) {
+	switch (static_cast<Prospero::BlendOp>(op)) {
+		case Prospero::BlendOp::kAdd: return MTLBlendOperationAdd;
+		case Prospero::BlendOp::kSubtract: return MTLBlendOperationSubtract;
+		case Prospero::BlendOp::kMin: return MTLBlendOperationMin;
+		case Prospero::BlendOp::kMax: return MTLBlendOperationMax;
+		case Prospero::BlendOp::kReverseSubtract: return MTLBlendOperationReverseSubtract;
+	}
+	return MTLBlendOperationAdd;
+}
+
+uint8_t StencilOp(uint8_t value, uint8_t write_mask, uint8_t op_value) {
+	if (write_mask == 0) {
+		return MTLStencilOperationKeep;
+	}
+	switch (static_cast<Prospero::StencilOp>(value)) {
+		case Prospero::StencilOp::kKeep: return MTLStencilOperationKeep;
+		case Prospero::StencilOp::kZero: return MTLStencilOperationZero;
+		case Prospero::StencilOp::kReplaceTest: return MTLStencilOperationReplace;
+		case Prospero::StencilOp::kReplaceOp:
+			return (op_value & write_mask) == 0 ? MTLStencilOperationZero : MTLStencilOperationReplace;
+		case Prospero::StencilOp::kAddClamp: return MTLStencilOperationIncrementClamp;
+		case Prospero::StencilOp::kSubClamp: return MTLStencilOperationDecrementClamp;
+		case Prospero::StencilOp::kInvert: return MTLStencilOperationInvert;
+		case Prospero::StencilOp::kAddWrap: return MTLStencilOperationIncrementWrap;
+		case Prospero::StencilOp::kSubWrap: return MTLStencilOperationDecrementWrap;
+		case Prospero::StencilOp::kXor:
+			return (write_mask & op_value) == 0 ? MTLStencilOperationKeep
+			                                    : MTLStencilOperationInvert;
+		default: return MTLStencilOperationKeep;
+	}
+}
+
+// Guest compare functions (0 never .. 7 always) have Metal's numbering.
+uint8_t Compare(uint8_t func) {
+	return func & 7u;
+}
+
+// One stencil face; Vulkan/Metal share one reference between the test and every replacement.
+DepthStencilKey::Face StencilFace(uint8_t func, uint8_t fail, uint8_t zpass, uint8_t zfail,
+                                  uint8_t op_value, uint8_t mask, uint8_t write_mask,
+                                  uint8_t test_value, uint32_t& reference) {
+	DepthStencilKey::Face face;
+	face.func       = Compare(func);
+	face.read_mask  = mask;
+	face.write_mask = write_mask;
+	const uint8_t ops[3] = {fail, zpass, zfail};
+	uint8_t       out[3] {};
+	reference = test_value;
+	for (int i = 0; i < 3; i++) {
+		out[i] = StencilOp(ops[i], write_mask, op_value);
+		if (out[i] == MTLStencilOperationReplace) {
+			const uint8_t replacement =
+			    static_cast<Prospero::StencilOp>(ops[i]) == Prospero::StencilOp::kReplaceOp
+			        ? op_value
+			        : test_value;
+			reference = (reference & ~uint32_t {write_mask}) | (replacement & write_mask);
+		}
+	}
+	face.fail       = out[0];
+	face.pass       = out[1];
+	face.depth_fail = out[2];
+	return face;
+}
+
+void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment) {
+	auto&                      s     = S();
+	const auto                 begin = NowNs();
+	NSError*                   error = nil;
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (key.mesh != 0) {
+		auto* d                     = [MTLMeshRenderPipelineDescriptor new];
+		d.meshFunction              = vertex;
+		d.fragmentFunction          = fragment;
+		d.rasterSampleCount         = key.samples;
+		d.alphaToCoverageEnabled    = key.alpha_to_coverage != 0;
+		for (uint32_t i = 0; i < 8; i++) {
+			auto* c        = d.colorAttachments[i];
+			c.pixelFormat  = static_cast<MTLPixelFormat>(key.color_format[i]);
+			c.writeMask    = key.blend[i].write_mask;
+			if (key.blend[i].enable != 0) {
+				c.blendingEnabled             = YES;
+				c.sourceRGBBlendFactor        = static_cast<MTLBlendFactor>(key.blend[i].src);
+				c.destinationRGBBlendFactor   = static_cast<MTLBlendFactor>(key.blend[i].dst);
+				c.rgbBlendOperation           = static_cast<MTLBlendOperation>(key.blend[i].op);
+				c.sourceAlphaBlendFactor      = static_cast<MTLBlendFactor>(key.blend[i].asrc);
+				c.destinationAlphaBlendFactor = static_cast<MTLBlendFactor>(key.blend[i].adst);
+				c.alphaBlendOperation         = static_cast<MTLBlendOperation>(key.blend[i].aop);
+			}
+		}
+		d.depthAttachmentPixelFormat   = static_cast<MTLPixelFormat>(key.depth_format);
+		d.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.stencil_format);
+		pipeline = [Device() newRenderPipelineStateWithMeshDescriptor:d
+		                                                      options:MTLPipelineOptionNone
+		                                                   reflection:nil
+		                                                        error:&error];
+	} else {
+		auto* d = MakePipelineDescriptor(key, vertex, fragment);
+		id<MTLBinaryArchive> archive = nil;
+		{
+			std::lock_guard lock(s.mutex);
+			archive = s.archive;
+		}
+		if (archive != nil) {
+			d.binaryArchives = @[ archive ];
+		}
+		pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+		if (pipeline != nil && archive != nil) {
+			NSError* add_error = nil;
+			if ([archive addRenderPipelineFunctionsWithDescriptor:d error:&add_error]) {
+				std::lock_guard lock(s.mutex);
+				s.archive_adds++;
+			}
+		}
+	}
+	s.compile_ns.fetch_add(NowNs() - begin, std::memory_order_relaxed);
+	if (pipeline == nil) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1) < 64) {
+			PSM_LOG("pipeline failed (vs %016llx ps %016llx c0 %u depth %u samples %u): %s",
+			        static_cast<unsigned long long>(key.vertex_key),
+			        static_cast<unsigned long long>(key.fragment_key), key.color_format[0],
+			        key.depth_format, key.samples,
+			        error != nil ? error.localizedDescription.UTF8String : "?");
+		}
+		s.failed.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		s.ready.fetch_add(1, std::memory_order_relaxed);
+	}
+	entry->pipeline = pipeline;
+	{
+		std::lock_guard lock(s.mutex);
+		entry->state.store(pipeline != nil ? PipelineState::Ready : PipelineState::Failed,
+		                   std::memory_order_release);
+	}
+	s.done_cv.notify_all();
+}
+
+} // namespace
+
+bool FormatIsInteger(uint32_t f) {
+	switch (f) {
+		case MTLPixelFormatR8Uint:
+		case MTLPixelFormatR8Sint:
+		case MTLPixelFormatR16Uint:
+		case MTLPixelFormatR16Sint:
+		case MTLPixelFormatRG8Uint:
+		case MTLPixelFormatRG8Sint:
+		case MTLPixelFormatR32Uint:
+		case MTLPixelFormatR32Sint:
+		case MTLPixelFormatRG16Uint:
+		case MTLPixelFormatRG16Sint:
+		case MTLPixelFormatRGBA8Uint:
+		case MTLPixelFormatRGBA8Sint:
+		case MTLPixelFormatRGB10A2Uint:
+		case MTLPixelFormatRG32Uint:
+		case MTLPixelFormatRG32Sint:
+		case MTLPixelFormatRGBA16Uint:
+		case MTLPixelFormatRGBA16Sint:
+		case MTLPixelFormatRGBA32Uint:
+		case MTLPixelFormatRGBA32Sint: return true;
+		default: return false;
+	}
+}
+
+void SetBlend(PipelineKey::Blend& out, const HW::BlendControl& control, bool enable) {
+	if (!enable) {
+		return;
+	}
+	out.enable = 1;
+	out.src    = BlendFactor(control.color_srcblend);
+	out.dst    = BlendFactor(control.color_destblend);
+	out.op     = BlendOp(control.color_comb_fcn);
+	out.asrc   = control.separate_alpha_blend ? BlendFactor(control.alpha_srcblend) : out.src;
+	out.adst   = control.separate_alpha_blend ? BlendFactor(control.alpha_destblend) : out.dst;
+	out.aop    = control.separate_alpha_blend ? BlendOp(control.alpha_comb_fcn) : out.op;
+}
+
+DepthStencilKey MakeDepthStencil(const HW::Context& ctx, bool has_depth, bool has_stencil,
+                                 StencilRefs& refs) {
+	DepthStencilKey key;
+	const auto&     dc = ctx.GetDepthControl();
+	const auto&     rc = ctx.GetRenderControl();
+	const auto&     z  = ctx.GetDepthRenderTarget();
+	refs               = {};
+	if (has_depth && dc.z_enable) {
+		key.depth_func  = Compare(dc.zfunc);
+		key.depth_write = dc.z_write_enable && !z.depth_view.depth_write_disable &&
+		                          !rc.depth_clear_enable
+		                      ? 1
+		                      : 0;
+	}
+	if (has_stencil && dc.stencil_enable) {
+		const auto&   sc       = ctx.GetStencilControl();
+		const auto&   sm       = ctx.GetStencilMask();
+		const bool    disabled = rc.stencil_clear_enable || z.depth_view.stencil_write_disable;
+		const uint8_t wf       = disabled ? 0 : sm.stencil_writemask;
+		const uint8_t wb       = disabled ? 0 : sm.stencil_writemask_bf;
+		key.stencil            = 1;
+		key.front = StencilFace(dc.stencilfunc, sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail,
+		                        sm.stencil_opval, sm.stencil_mask, wf, sm.stencil_testval, refs.front);
+		if (dc.backface_enable) {
+			key.back = StencilFace(dc.stencilfunc_bf, sc.stencil_fail_bf, sc.stencil_zpass_bf,
+			                       sc.stencil_zfail_bf, sm.stencil_opval_bf, sm.stencil_mask_bf, wb,
+			                       sm.stencil_testval_bf, refs.back);
+		} else {
+			key.back  = key.front;
+			refs.back = refs.front;
+		}
+	}
+	return key;
+}
+
+MTLRenderPipelineDescriptor* MakePipelineDescriptor(const PipelineKey& key, id<MTLFunction> vertex,
+                                                    id<MTLFunction> fragment) {
+	auto* d                          = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction                 = vertex;
+	d.fragmentFunction               = fragment;
+	d.rasterSampleCount              = key.samples;
+	d.alphaToCoverageEnabled         = key.alpha_to_coverage != 0;
+	d.inputPrimitiveTopology         = static_cast<MTLPrimitiveTopologyClass>(key.topology);
+	for (uint32_t i = 0; i < 8; i++) {
+		if (key.color_format[i] == 0) {
+			continue;
+		}
+		auto* c       = d.colorAttachments[i];
+		c.pixelFormat = static_cast<MTLPixelFormat>(key.color_format[i]);
+		c.writeMask   = key.blend[i].write_mask;
+		if (key.blend[i].enable != 0) {
+			c.blendingEnabled             = YES;
+			c.sourceRGBBlendFactor        = static_cast<MTLBlendFactor>(key.blend[i].src);
+			c.destinationRGBBlendFactor   = static_cast<MTLBlendFactor>(key.blend[i].dst);
+			c.rgbBlendOperation           = static_cast<MTLBlendOperation>(key.blend[i].op);
+			c.sourceAlphaBlendFactor      = static_cast<MTLBlendFactor>(key.blend[i].asrc);
+			c.destinationAlphaBlendFactor = static_cast<MTLBlendFactor>(key.blend[i].adst);
+			c.alphaBlendOperation         = static_cast<MTLBlendOperation>(key.blend[i].aop);
+		}
+	}
+	d.depthAttachmentPixelFormat   = static_cast<MTLPixelFormat>(key.depth_format);
+	d.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.stencil_format);
+
+	bool                 any        = false;
+	MTLVertexDescriptor* descriptor = [MTLVertexDescriptor vertexDescriptor];
+	for (uint32_t i = 0; i < PipelineKey::MaxAttributes; i++) {
+		const auto& a = key.attributes[i];
+		if (a.format == 0) {
+			continue;
+		}
+		any                                   = true;
+		descriptor.attributes[i].format      = static_cast<MTLVertexFormat>(a.format);
+		descriptor.attributes[i].offset      = a.offset;
+		descriptor.attributes[i].bufferIndex = VertexBufferTop - a.binding;
+	}
+	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
+		const auto& buffer = key.buffers[b];
+		if (buffer.used == 0) {
+			continue;
+		}
+		auto* layout = descriptor.layouts[VertexBufferTop - b];
+		layout.stride       = buffer.stride;
+		layout.stepFunction = static_cast<MTLVertexStepFunction>(buffer.step);
+		layout.stepRate     = buffer.step == MTLVertexStepFunctionConstant ? 0 : 1;
+	}
+	if (any) {
+		d.vertexDescriptor = descriptor;
+	}
+	return d;
+}
+
+id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const ShaderModule* vertex,
+                                             const ShaderModule* fragment, int64_t wait_ms,
+                                             PipelineState& state) {
+	auto& s    = S();
+	auto& slot = s.pipelines[key];
+	if (slot == nullptr) {
+		slot                        = std::make_unique<Entry>();
+		auto*             entry     = slot.get();
+		id<MTLFunction>   vs        = vertex->function;
+		id<MTLFunction>   fs        = fragment != nullptr ? fragment->function : nil;
+		const PipelineKey key_copy  = key;
+		s.requested.fetch_add(1, std::memory_order_relaxed);
+		if (wait_ms < 0) {
+			Compile(entry, key_copy, vs, fs);
+		} else {
+			dispatch_async(CompileQueue(), ^{
+				@autoreleasepool {
+					Compile(entry, key_copy, vs, fs);
+				}
+			});
+		}
+	}
+	state = slot->state.load(std::memory_order_acquire);
+	if (state == PipelineState::Pending && wait_ms != 0) {
+		std::unique_lock lock(s.mutex);
+		const auto       done = [&] {
+			return slot->state.load(std::memory_order_acquire) != PipelineState::Pending;
+		};
+		if (wait_ms < 0) {
+			s.done_cv.wait(lock, done);
+		} else {
+			s.done_cv.wait_for(lock, std::chrono::milliseconds(wait_ms), done);
+		}
+		state = slot->state.load(std::memory_order_acquire);
+	}
+	return state == PipelineState::Ready ? slot->pipeline : nil;
+}
+
+id<MTLDepthStencilState> GetDepthStencilState(const DepthStencilKey& key) {
+	auto& slot = S().depth_stencil[key];
+	if (slot == nil) {
+		auto* d                = [MTLDepthStencilDescriptor new];
+		d.depthCompareFunction = static_cast<MTLCompareFunction>(key.depth_func);
+		d.depthWriteEnabled    = key.depth_write != 0;
+		if (key.stencil != 0) {
+			const auto face = [](const DepthStencilKey::Face& f) {
+				auto* out                     = [MTLStencilDescriptor new];
+				out.stencilCompareFunction    = static_cast<MTLCompareFunction>(f.func);
+				out.stencilFailureOperation   = static_cast<MTLStencilOperation>(f.fail);
+				out.depthFailureOperation     = static_cast<MTLStencilOperation>(f.depth_fail);
+				out.depthStencilPassOperation = static_cast<MTLStencilOperation>(f.pass);
+				out.readMask                  = f.read_mask;
+				out.writeMask                 = f.write_mask;
+				return out;
+			};
+			d.frontFaceStencil = face(key.front);
+			d.backFaceStencil  = face(key.back);
+		}
+		slot = [Device() newDepthStencilStateWithDescriptor:d];
+	}
+	return slot;
+}
+
+PipelineCounters GetPipelineCounters() {
+	auto&            s = S();
+	PipelineCounters c;
+	c.requested  = s.requested.load(std::memory_order_relaxed);
+	c.ready      = s.ready.load(std::memory_order_relaxed);
+	c.failed     = s.failed.load(std::memory_order_relaxed);
+	c.pending    = c.requested - std::min(c.requested, c.ready + c.failed);
+	c.compile_ns = s.compile_ns.load(std::memory_order_relaxed);
+	return c;
+}
+
+void InitPipelines(const char* cache_dir) {
+	auto& s = S();
+	if (cache_dir == nullptr || *cache_dir == '\0') {
+		return;
+	}
+	@autoreleasepool {
+		NSString* path = [NSString stringWithFormat:@"%s/psm.metalar", cache_dir];
+		s.archive_url  = [NSURL fileURLWithPath:path];
+		auto* d        = [MTLBinaryArchiveDescriptor new];
+		if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+			d.url = s.archive_url;
+		}
+		NSError* error = nil;
+		s.archive      = [Device() newBinaryArchiveWithDescriptor:d error:&error];
+		if (s.archive == nil && d.url != nil) {
+			d.url     = nil; // unreadable (another OS build): start over
+			s.archive = [Device() newBinaryArchiveWithDescriptor:d error:&error];
+		}
+		PSM_LOG("pipeline archive %s: %s", path.UTF8String, s.archive != nil ? "open" : "off");
+	}
+}
+
+void SavePipelines() {
+	auto& s = S();
+	@autoreleasepool {
+		id<MTLBinaryArchive> archive = nil;
+		{
+			std::lock_guard lock(s.mutex);
+			if (s.archive == nil || s.archive_adds == 0) {
+				return;
+			}
+			s.archive_adds = 0;
+			archive        = s.archive;
+		}
+		NSError* error = nil;
+		if (![archive serializeToURL:s.archive_url error:&error]) {
+			PSM_LOG("pipeline archive not written: %s", error.localizedDescription.UTF8String);
+		}
+	}
+}
+
+void ShutdownPipelines() {
+	auto& s = S();
+	if (s.queue != nullptr) {
+		dispatch_barrier_sync(s.queue, ^{
+		});
+	}
+	SavePipelines();
+}
+
+} // namespace Libs::Graphics::Psm

@@ -138,6 +138,14 @@ void InitDisk(State& state) {
 	std::printf("[psm] program cache: %s\n", dir);
 }
 
+bool PlainPixelPrograms() {
+	static const bool plain = [] {
+		const char* value = std::getenv("NPS5_PSM_LODSTATS");
+		return value == nullptr || std::strcmp(value, "1") != 0;
+	}();
+	return plain;
+}
+
 template <typename InputInfo>
 ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const InputInfo& input,
                                              ShaderType stage) {
@@ -162,6 +170,9 @@ ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const I
 	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
 		options.input_info.pixel = &input;
 		options.wave_size        = input.wave_size;
+		// Without GET_LOD_STATS feedback (atomics in the pixel shader turn hidden-surface removal
+		// off); NPS5_PSM_LODSTATS=1 keeps it.
+		options.plain_mip_stats_variant = PlainPixelPrograms();
 	} else {
 		options.input_info.compute = &input;
 		options.wave_size          = input.wave_size;
@@ -212,7 +223,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 			                                  .static_state    = key.static_state,
 			                                  .wave_size       = options.wave_size,
 			                                  .user_data_base  = options.user_data_base,
-			                                  .plain_mip_stats_variant = false,
+			                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
 			                                  .variant         = 0,
 			                                  .code            = params.code,
 			                                  .back_code       = params.back_code},
@@ -360,7 +371,8 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 		}
 		auto result = ShaderRecompiler::CompileProgram(std::move(*translated), options,
 		                                               prep.specialization, push_cursor);
-		program->spirv = std::move(result.spirv);
+		program->spirv = result.spirv_plain.empty() ? std::move(result.spirv)
+		                                           : std::move(result.spirv_plain);
 		program->info  = std::move(result.program).TakeCompiledInfo();
 		state.counters.compile_ns += NowNs() - begin;
 		if (program->spirv.empty()) {

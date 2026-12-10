@@ -1,0 +1,120 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_PIPELINE_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_PIPELINE_H_
+
+// psmetal: MTLRenderPipelineState / MTLDepthStencilState caches. Recording thread; pipelines are
+// built on background threads.
+
+#include "graphics/psm/psm_shader.h"
+
+#include <cstdint>
+#include <cstring>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::HW {
+class Context;
+struct BlendControl;
+} // namespace Libs::Graphics::HW
+
+namespace Libs::Graphics::Psm {
+
+// Everything a render pipeline depends on. No padding may stay uninitialised: value-initialise.
+struct PipelineKey {
+	struct Blend {
+		uint8_t write_mask = 0; // MTLColorWriteMask
+		uint8_t enable     = 0;
+		uint8_t src = 0, dst = 0, op = 0; // MTLBlendFactor / MTLBlendOperation
+		uint8_t asrc = 0, adst = 0, aop = 0;
+	};
+	struct VertexBuffer {
+		uint16_t stride = 0; // 0: constant
+		uint8_t  step   = 0; // MTLVertexStepFunction
+		uint8_t  used   = 0;
+	};
+	struct Attribute {
+		uint16_t offset  = 0;
+		uint8_t  format  = 0; // MTLVertexFormat; 0: unused
+		uint8_t  binding = 0; // the Kyty binding b, at [[buffer(30 - b)]]
+	};
+	static constexpr uint32_t MaxVertexBuffers = 24;
+	static constexpr uint32_t MaxAttributes    = 31;
+
+	uint64_t     vertex_key   = 0; // ShaderModule::key
+	uint64_t     fragment_key = 0; // 0: none
+	uint32_t     color_format[8] {};
+	uint32_t     depth_format   = 0;
+	uint32_t     stencil_format = 0;
+	uint8_t      samples           = 1;
+	uint8_t      topology          = 3; // MTLPrimitiveTopologyClass
+	uint8_t      alpha_to_coverage = 0;
+	uint8_t      mesh              = 0;
+	uint32_t     reserved          = 0;
+	Blend        blend[8] {};
+	VertexBuffer buffers[MaxVertexBuffers] {};
+	Attribute    attributes[MaxAttributes] {};
+	uint32_t     reserved2 = 0;
+
+	bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+static_assert(std::is_trivially_copyable_v<PipelineKey>);
+static_assert(std::has_unique_object_representations_v<PipelineKey>);
+
+enum class PipelineState : uint8_t { Pending, Ready, Failed };
+
+// Guest blend state -> the key's blend entry (write_mask is left alone). `blendable`: the format
+// can blend (not an integer format).
+void SetBlend(PipelineKey::Blend& out, const HW::BlendControl& control, bool enable);
+[[nodiscard]] bool FormatIsInteger(uint32_t pixel_format);
+
+struct DepthStencilKey {
+	struct Face {
+		uint8_t func = 7; // MTLCompareFunction
+		uint8_t fail = 0, depth_fail = 0, pass = 0; // MTLStencilOperation
+		uint8_t read_mask = 0, write_mask = 0;
+		uint8_t pad[2] {};
+	};
+	uint8_t depth_func  = 7; // MTLCompareFunctionAlways
+	uint8_t depth_write = 0;
+	uint8_t stencil     = 0;
+	uint8_t pad         = 0;
+	Face    front, back;
+
+	bool operator==(const DepthStencilKey& o) const {
+		return std::memcmp(this, &o, sizeof(*this)) == 0;
+	}
+};
+static_assert(std::has_unique_object_representations_v<DepthStencilKey>);
+
+struct StencilRefs {
+	uint32_t front = 0, back = 0;
+};
+// DB_DEPTH_CONTROL & co -> the key. depth_clear: DB_RENDER_CONTROL clears depth in this draw (no
+// depth writes: the clear itself is the pass's load action).
+DepthStencilKey MakeDepthStencil(const HW::Context& ctx, bool has_depth, bool has_stencil,
+                                 StencilRefs& refs);
+
+struct PipelineCounters {
+	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, compile_ns = 0;
+};
+PipelineCounters GetPipelineCounters();
+
+void InitPipelines(const char* cache_dir); // binary archive in cache_dir ("" / null: none)
+void SavePipelines();                      // writes the archive when it grew
+void ShutdownPipelines();
+
+#ifdef __OBJC__
+// nil: not there (yet): state tells. wait_ms: how long to wait for a new one (< 0: until done).
+id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const ShaderModule* vertex,
+                                             const ShaderModule* fragment, int64_t wait_ms,
+                                             PipelineState& state);
+id<MTLDepthStencilState>   GetDepthStencilState(const DepthStencilKey& key);
+// The descriptor of a key (tests).
+MTLRenderPipelineDescriptor* MakePipelineDescriptor(const PipelineKey& key, id<MTLFunction> vertex,
+                                                    id<MTLFunction> fragment);
+#endif
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_PIPELINE_H_
