@@ -25,6 +25,8 @@ struct ModuleScan {
 	std::vector<uint32_t> words;
 	std::vector<uint32_t> written_vars;   // variables (or 0xffffffff: a BDA pointer) stored to
 	std::vector<uint32_t> image_read;     // image variables read (OpImageRead, atomics)
+	std::vector<uint32_t> storage_vars;   // StorageBuffer variables
+	uint32_t              halves = 0;     // pairs of half conversions replaced
 	bool                  has_discard = false;
 	bool                  has_array_length = false;
 	bool                  exact = false; // NoContraction was there (stripped: the text says so)
@@ -34,7 +36,13 @@ struct ModuleScan {
 
 constexpr uint32_t BdaVar = 0xffffffffu;
 
-ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex) {
+struct ScanOptions {
+	bool unchecked = false, vertex = false;
+	bool fast_half = false, near_unchecked = false, constant_reads = false;
+};
+
+ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) {
+	const bool unchecked = options.unchecked, vertex = options.vertex;
 	ModuleScan s;
 	if (in.size() < 5 || in[0] != spv::MagicNumber) {
 		s.error = "not SPIR-V";
@@ -43,6 +51,15 @@ ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex)
 	std::unordered_map<uint32_t, uint32_t> base;      // pointer/image value -> variable
 	std::unordered_map<uint32_t, uint32_t> type_of;   // value -> type
 	std::unordered_map<uint32_t, uint32_t> ptr_class; // pointer type -> storage class
+	struct Def {
+		uint32_t op = 0, a = 0, b = 0, c = 0;
+	};
+	std::unordered_map<uint32_t, Def>      defs;      // fast_half: the integer instructions
+	std::unordered_map<uint32_t, uint32_t> half_of;   // f16 bits value -> the f32 bits it came from
+	std::unordered_map<uint32_t, uint32_t> bound_of;  // u32 value -> its largest possible value
+	std::unordered_map<uint32_t, uint32_t> constants; // 32-bit constants
+	std::vector<uint32_t>                  lengths;   // OpArrayLength results
+	uint32_t float_type = 0, vec2_type = 0, glsl = 0, true_id = 0;
 	std::vector<uint32_t>                  bary;        // BaryCoord input variables
 	std::vector<uint32_t>                  array_types;
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
@@ -84,12 +101,142 @@ ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex)
 			s.words.insert(s.words.end(), words);
 		};
 		const auto head = [](uint32_t n, spv::Op o) { return (n << 16u) | static_cast<uint32_t>(o); };
-		bool keep = true;
+		bool       keep       = true;
+		const auto constant   = [&](uint32_t id, uint32_t value) {
+			const auto f = constants.find(id);
+			return f != constants.end() && f->second == value;
+		};
+		const auto def_is = [&](uint32_t id, spv::Op o, Def& out) {
+			const auto f = defs.find(id);
+			if (f == defs.end() || f->second.op != static_cast<uint32_t>(o)) return false;
+			out = f->second;
+			return true;
+		};
+		if (options.near_unchecked && has_result && count >= 4) {
+			const auto limit = [&](uint32_t id, uint32_t& value) {
+				const auto f = bound_of.find(id);
+				if (f == bound_of.end()) return false;
+				value = f->second;
+				return true;
+			};
+			uint32_t a = 0, b = 0;
+			switch (op) {
+				case spv::OpBitFieldUExtract:
+					if (const auto f = constants.find(w[5]); f != constants.end() && f->second < 32) {
+						bound_of[w[2]] = (1u << f->second) - 1u;
+					}
+					break;
+				case spv::OpBitwiseAnd: {
+					const bool x = limit(w[3], a), y = limit(w[4], b);
+					if (x || y) bound_of[w[2]] = x && y ? std::min(a, b) : (x ? a : b);
+					break;
+				}
+				case spv::OpShiftRightLogical:
+					if (const auto f = constants.find(w[4]); f != constants.end() && f->second < 32) {
+						bound_of[w[2]] = (limit(w[3], a) ? a : 0xffffffffu) >> f->second;
+					}
+					break;
+				case spv::OpIAdd:
+				case spv::OpBitwiseOr:
+					if (limit(w[3], a) && limit(w[4], b) && a < 0x10000000u && b < 0x10000000u) {
+						bound_of[w[2]] = a + b;
+					}
+					break;
+				case spv::OpShiftLeftLogical:
+					if (const auto f = constants.find(w[4]); f != constants.end() && f->second < 16 &&
+					                                         limit(w[3], a) && a < 0x8000u) {
+						bound_of[w[2]] = a << f->second;
+					}
+					break;
+				case spv::OpSelect:
+					if (limit(w[4], a) && limit(w[5], b)) bound_of[w[2]] = std::max(a, b);
+					break;
+				case spv::OpCopyObject:
+					if (limit(w[3], a)) bound_of[w[2]] = a;
+					break;
+				default: break;
+			}
+		}
+		if (options.fast_half && has_result && has_type && count >= 5 && count <= 6) {
+			switch (op) {
+				case spv::OpBitwiseAnd:
+				case spv::OpShiftRightLogical:
+				case spv::OpShiftLeftLogical:
+				case spv::OpUGreaterThanEqual:
+				case spv::OpSelect:
+					defs[w[2]] = {static_cast<uint32_t>(op), w[3], w[4], count > 5 ? w[5] : 0u};
+					break;
+				default: break;
+			}
+		}
 		switch (op) {
+			case spv::OpConstantTrue: true_id = w[2]; break;
+			case spv::OpConstant:
+				if (count == 4) {
+					constants[w[2]] = w[3];
+					if (w[1] == uint_type) bound_of[w[2]] = w[3];
+				}
+				break;
+			case spv::OpExtInstImport:
+				if (count >= 4 && std::strncmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450", 12) == 0) {
+					glsl = w[1];
+				}
+				break;
+			case spv::OpTypeFloat:
+				if (w[2] == 32) float_type = w[1];
+				break;
+			case spv::OpTypeVector:
+				if (w[2] == float_type && w[3] == 2) vec2_type = w[1];
+				break;
+			case spv::OpULessThan:
+				if (options.near_unchecked && true_id != 0 &&
+				    std::ranges::find(lengths, w[4]) != lengths.end()) {
+					if (const auto f = bound_of.find(w[3]); f != bound_of.end() && f->second < 0x4000u) {
+						emit({head(4, spv::OpCopyObject), w[1], w[2], true_id});
+						keep = false;
+					}
+				}
+				break;
+			case spv::OpBitwiseOr:
+				if (options.fast_half) {
+					// A half: select(abs >= 0x7f800000, special, ...) | (bits >> 16 & 0x8000).
+					Def sel, sign, shift, test, mag;
+					for (uint32_t side = 0; side < 2; side++) {
+						const uint32_t l = w[3 + side], r = w[4 - side];
+						if (def_is(r, spv::OpBitwiseAnd, sign) && constant(sign.b, 0x8000u) &&
+						    def_is(sign.a, spv::OpShiftRightLogical, shift) && constant(shift.b, 16u) &&
+						    def_is(l, spv::OpSelect, sel) && def_is(sel.a, spv::OpUGreaterThanEqual, test) &&
+						    constant(test.b, 0x7f800000u) && def_is(test.a, spv::OpBitwiseAnd, mag) &&
+						    constant(mag.b, 0x7fffffffu) && mag.a == shift.a) {
+							half_of[w[2]] = shift.a;
+							break;
+						}
+						// Two of them: half | (half << 16).
+						if (half_of.contains(l) && def_is(r, spv::OpShiftLeftLogical, shift) &&
+						    constant(shift.b, 16u) && half_of.contains(shift.a) && glsl != 0 &&
+						    float_type != 0 && vec2_type != 0) {
+							const uint32_t x = bound++, y = bound++, v = bound++;
+							emit({head(4, spv::OpBitcast), float_type, x, half_of[l]});
+							emit({head(4, spv::OpBitcast), float_type, y, half_of[shift.a]});
+							emit({head(5, spv::OpCompositeConstruct), vec2_type, v, x, y});
+							emit({head(6, spv::OpExtInst), w[1], w[2], glsl, 58u /* PackHalf2x16 */, v});
+							s.halves++;
+							keep = false;
+							break;
+						}
+					}
+				}
+				break;
 			case spv::OpTypeInt:
 				if (w[2] == 32 && w[3] == 0) uint_type = w[1];
 				break;
-			case spv::OpTypePointer: ptr_class[w[1]] = w[2]; break;
+			case spv::OpTypePointer:
+				ptr_class[w[1]] = w[2];
+				if (options.constant_reads && w[2] == spv::StorageClassStorageBuffer) {
+					emit({w[0], w[1], spv::StorageClassUniform, w[3]});
+					keep = false;
+				}
+				break;
 			case spv::OpTypeArray: array_types.push_back(w[1]); break;
 			case spv::OpExtInst:
 				// Barycentrics at the centroid / a sample: Metal has them at the pixel only.
@@ -152,7 +299,16 @@ ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex)
 					s.exact = true;
 				}
 				break;
-			case spv::OpVariable: base[w[2]] = w[2]; break;
+			case spv::OpVariable:
+				base[w[2]] = w[2];
+				if (w[3] == spv::StorageClassStorageBuffer) {
+					s.storage_vars.push_back(w[2]);
+					if (options.constant_reads) {
+						emit({w[0], w[1], w[2], spv::StorageClassUniform});
+						keep = false;
+					}
+				}
+				break;
 			case spv::OpAccessChain:
 			case spv::OpInBoundsAccessChain:
 			case spv::OpCopyObject:
@@ -202,10 +358,15 @@ ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex)
 					emit({head(4, spv::OpConstant), uint_type, big_id, 0x40000000u});
 					emit({head(4, spv::OpConstant), uint_type, u0, 0u});
 					emit({head(4, spv::OpConstant), uint_type, u1, 1u});
+					if (vec2_type == 0 && float_type != 0 && options.fast_half) {
+						vec2_type = bound++;
+						emit({head(4, spv::OpTypeVector), vec2_type, float_type, 2u});
+					}
 				}
 				break;
 			case spv::OpArrayLength:
 				s.has_array_length = true;
+				lengths.push_back(w[2]);
 				if (unchecked && big_id != 0) {
 					// A dword index is a byte address >> 2: always below 2^30.
 					emit({head(4, spv::OpCopyObject), w[1], w[2], big_id});
@@ -291,8 +452,21 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
                      uint32_t missing_inputs) {
 	MslResult  result;
 	const auto model = Model(stage);
-	auto       scan  = ScanModule(spirv, (flags & ShaderFlagUnchecked) != 0,
-	                             model == spv::ExecutionModelVertex);
+	ScanOptions scan_options;
+	scan_options.unchecked = (flags & ShaderFlagUnchecked) != 0;
+	scan_options.vertex    = model == spv::ExecutionModelVertex;
+	scan_options.fast_half = (flags & ShaderFlagFastHalf) != 0;
+	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads)) != 0) {
+		const auto first  = ScanModule(spirv, scan_options);
+		bool       writes = false;
+		for (const auto var: first.written_vars) {
+			writes |= var == BdaVar ||
+			          std::ranges::find(first.storage_vars, var) != first.storage_vars.end();
+		}
+		scan_options.near_unchecked = !writes && (flags & ShaderFlagNearUnchecked) != 0;
+		scan_options.constant_reads = !writes && (flags & ShaderFlagConstantReads) != 0;
+	}
+	auto scan = ScanModule(spirv, scan_options);
 	if (!scan.error.empty()) {
 		result.error = scan.error;
 		return result;
@@ -468,6 +642,26 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 
 		compiler.rename_entry_point(entry.name, "main0", entry.execution_model);
 		std::string msl = CapLoops(compiler.compile());
+		if (scan_options.constant_reads && scan.has_array_length) {
+			// SPIRV-Cross declares the size tables of storage buffers only.
+			const auto main_at = msl.find(" main0(");
+			const auto body    = main_at == std::string::npos ? main_at : msl.find("\n{\n", main_at);
+			if (body != std::string::npos) {
+				std::string lines;
+				for (const auto& item: items) {
+					if (item.cls != SlotClass::Buffer) continue;
+					const auto token =
+					    "spvDescriptorSet0_" + compiler.get_name(item.id) + "BufferSize";
+					if (msl.find(token + "[") != std::string::npos &&
+					    msl.find("constant uint* " + token) == std::string::npos) {
+						lines += "    constant uint* " + token +
+						         " = &spvDescriptorSet0.spvBufferSizeConstants[" +
+						         std::to_string(slot_of[item.binding]) + "];\n";
+					}
+				}
+				msl.insert(body + 3, lines);
+			}
+		}
 		if (missing_inputs != 0 && !MslDropInputs(msl, missing_inputs)) {
 			result.error = "missing inputs: unexpected MSL";
 			return result;

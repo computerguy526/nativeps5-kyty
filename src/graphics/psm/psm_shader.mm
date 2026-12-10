@@ -18,6 +18,7 @@
 //   NPS5_PSM_SHADER_THREADS=<n>  compile threads (default 4)
 //   NPS5_PSM_MATH=0|1|2          MTLMathMode safe / relaxed (default) / fast
 //   NPS5_PSM_UNCHECKED=1         every module without bounds checks (ShaderFlagUnchecked)
+//   NPS5_PSM_SHADER_OPT=<mask>   1 fast half exports, 2 near reads unchecked, 4 constant reads (default 7)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
 
 namespace Libs::Graphics::Psm {
@@ -36,6 +37,7 @@ struct State {
 	std::string              dump;
 	int64_t                  math      = 1;
 	bool                     unchecked = false;
+	uint32_t                 opt       = 0; // ShaderFlags added to every module
 	std::mutex               mutex;
 	std::condition_variable  work, done;
 	std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules;
@@ -213,6 +215,9 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.device    = device;
 	s.math      = std::clamp<int64_t>(Env("NPS5_PSM_MATH", 1), 0, 2);
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
+	const auto opt = Env("NPS5_PSM_SHADER_OPT", 7);
+	s.opt = ((opt & 1) != 0 ? ShaderFlagFastHalf : 0u) | ((opt & 2) != 0 ? ShaderFlagNearUnchecked : 0u) |
+	        ((opt & 4) != 0 ? ShaderFlagConstantReads : 0u);
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);
@@ -242,6 +247,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
                               bool wait, uint32_t missing_inputs) {
 	auto& s = S();
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
+	flags |= s.opt;
 	uint64_t key = Mix(SpirvConverterVersion, id);
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));

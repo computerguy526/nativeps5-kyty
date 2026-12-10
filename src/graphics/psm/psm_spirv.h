@@ -43,6 +43,13 @@ enum ShaderFlags : uint32_t {
 	// Vertex, no attributes: PS5 RECTLIST drawn as a triangle list of 6 vertices per rectangle:
 	// vertex_id v -> guest vertices 3*(v/6) + 0..2, the 4th corner is made from them.
 	ShaderFlagRectList = 1u << 3u,
+	// GPU time (on by default: GetShaderModule adds them, NPS5_PSM_SHADER_OPT=<mask of 1, 2, 4>):
+	// V_CVT_PKRTZ_F16_F32's integer emulation -> the hardware's half conversion (nearest).
+	ShaderFlagFastHalf = 1u << 8u,
+	// Reads of a shader that writes no buffer, at a dword index provably below 2^14: no bounds check.
+	ShaderFlagNearUnchecked = 1u << 9u,
+	// A shader that writes no buffer reads its buffers in the constant address space.
+	ShaderFlagConstantReads = 1u << 10u,
 };
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
@@ -121,7 +128,7 @@ struct ArgWriter {
 };
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
-inline constexpr uint32_t SpirvConverterVersion = 2;
+inline constexpr uint32_t SpirvConverterVersion = 3;
 
 struct MslResult {
 	bool             ok = false;
