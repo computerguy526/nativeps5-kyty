@@ -677,6 +677,9 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		return true;
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
+	if (mesh && indirect) {
+		return false; // the caller reads the record on the CPU
+	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
 		d.counters.unsupported++;
 		return true;
@@ -1001,10 +1004,6 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 
 	// The draw.
 	if (mesh) {
-		if (indirect) {
-			Unsupported("indirect mesh draw");
-			return false;
-		}
 		EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
 		d.counters.mesh_draws++;
 	} else if (indirect) {
