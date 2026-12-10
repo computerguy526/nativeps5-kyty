@@ -148,6 +148,10 @@ struct State {
 	// that the CP's own wait for it does not drain the GPU.
 	std::mutex                   labels_mutex;
 	std::unordered_set<uint64_t> labels;
+	struct ReadWait {
+		uint64_t size = 0, count = 0, ns = 0;
+	};
+	std::unordered_map<uint64_t, ReadWait> read_waits; // (labels_mutex) since the last report
 
 	// Label-sized fills on the GPU timeline while a render pass is open: written by the next compute
 	// encoder or at the commit, so that they do not cut the pass.
@@ -1065,7 +1069,18 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 			s.labels.insert(address);
 		}
 	}
+	const auto start = NowNs();
 	Wait(tick, WaitReason::CpuRead);
+	{
+		auto&           s = S();
+		std::lock_guard lock(s.labels_mutex);
+		if (s.read_waits.size() < 512 || s.read_waits.contains(address)) {
+			auto& entry = s.read_waits[address];
+			entry.size  = size;
+			entry.count++;
+			entry.ns += NowNs() - start;
+		}
+	}
 	return true;
 }
 
@@ -1183,6 +1198,20 @@ int FormatStats(char* out, int size) {
 			add(" %s=%llu/%.2fms", wait_names[i], static_cast<unsigned long long>(n),
 			    static_cast<double>(now.wait_ns[i] - old.wait_ns[i]) / 1e6);
 		}
+	}
+	{
+		std::lock_guard lock(s.labels_mutex);
+		for (int top = 0; top < 4 && !s.read_waits.empty(); top++) {
+			const auto worst = std::max_element(
+			    s.read_waits.begin(), s.read_waits.end(),
+			    [](const auto& a, const auto& b) { return a.second.ns < b.second.ns; });
+			add(" [%llx+%llx %llux %.1fms]", static_cast<unsigned long long>(worst->first),
+			    static_cast<unsigned long long>(worst->second.size),
+			    static_cast<unsigned long long>(worst->second.count),
+			    static_cast<double>(worst->second.ns) / 1e6);
+			s.read_waits.erase(worst);
+		}
+		s.read_waits.clear();
 	}
 	text += " | flush";
 	for (int i = 0; i < N<FlushCause>(); i++) {
