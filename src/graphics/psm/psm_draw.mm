@@ -642,6 +642,13 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (!indirect && (args.index_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
+	// A garbage count can hang the GPU.
+	if (!indirect && (args.index_count > (1u << 24u) || args.instance_count > (1u << 20u) ||
+	                  uint64_t {args.index_count} * args.instance_count > (uint64_t {1} << 30u))) {
+		Unsupported("draw with an absurd count");
+		d.counters.unsupported++;
+		return true;
+	}
 	if (ConsumeTargetOp(ctx)) {
 		return true;
 	}
@@ -1078,8 +1085,7 @@ void DrawFrameEnd() {
 	d.frame++;
 	if (d.frame % 1800u == 0) {
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			SavePipelines();
-			FlushProgramCache();
+			SavePipelines(); // the program cache has a saver thread of its own
 		});
 	}
 }

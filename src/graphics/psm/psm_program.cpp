@@ -7,6 +7,7 @@
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
+#include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -86,7 +87,7 @@ bool ReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values)
 	if (size == 0) {
 		return true;
 	}
-	if (IR::NeverMappedAddress(address, size) || !LibKernel::Memory::IsGpuMapped(address, size)) {
+	if (IR::NeverMappedAddress(address, size) || !Memory::IsMapped(address, size)) {
 		std::memset(values.data(), 0, size);
 		return true;
 	}
@@ -286,7 +287,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	    .read_memory                = ReadGuest,
 	    .userdata                   = nullptr,
 	    .read_specialization_memory = ReadGuest,
-	    .is_guest_mapped            = LibKernel::Memory::IsGpuMapped,
+	    .is_guest_mapped            = Memory::IsMapped,
 	};
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		runtime.workgroup_counts = std::span<const uint32_t>(input.workgroup_counts);
