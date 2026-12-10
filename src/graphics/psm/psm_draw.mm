@@ -25,11 +25,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unistd.h>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -291,12 +293,39 @@ DrawState& D() {
 	return *state;
 }
 
-// How long a draw waits for a pipeline or shader that is not there yet: NPS5_PSM_PIPE_WAIT_MS
-// (default -1: until it is built; 0: skip the draw meanwhile). Skipping loses what a game renders
-// only once, such as a cached shadow map.
-int64_t PipelineWaitMs() {
-	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", -1);
+// How long a draw waits for a pipeline or shader that is not there yet: until it is built, or for
+// targets drawn every frame within NPS5_PSM_PIPE_BUDGET_MS a frame (default 6), see PipelineBudget.
+// NPS5_PSM_PIPE_WAIT_MS fixes it for every draw (-1: until built; 0: never wait).
+constexpr int64_t NoFixedWait = INT64_MIN;
+int64_t           FixedWaitMs() {
+	static const int64_t ms = EnvInt("NPS5_PSM_PIPE_WAIT_MS", NoFixedWait);
 	return ms;
+}
+
+PipelineBudget& Budget() {
+	static auto* budget = new PipelineBudget(
+	    static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_PIPE_BUDGET_MS", 6), 0)) * 1000000u);
+	return *budget;
+}
+
+// Waits for `module` (wait_ns < 0: until it is built). Returns whether it is ready.
+bool WaitModule(const ShaderModule* module, int64_t wait_ns) {
+	const auto pending = [&] {
+		return module->state.load(std::memory_order_acquire) == ShaderState::Pending;
+	};
+	if (pending() && wait_ns != 0) {
+		auto&          d     = D();
+		const uint64_t begin = NowNs();
+		// Built until then, or Metal's compiler is gone: nothing more to wait for.
+		const uint64_t limit = wait_ns < 0 ? uint64_t {30} * 1000000000u : static_cast<uint64_t>(wait_ns);
+		while (pending() && NowNs() - begin < limit) {
+			usleep(100);
+		}
+		const uint64_t waited = NowNs() - begin;
+		d.counters.pipeline_wait_ns += waited;
+		Budget().Spend(waited);
+	}
+	return module->state.load(std::memory_order_acquire) == ShaderState::Ready;
 }
 
 ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs) {
@@ -306,8 +335,7 @@ ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_in
 	                     (static_cast<uint64_t>(program.stage) << 60u);
 	auto& slot = d.modules[key];
 	if (slot == nullptr) {
-		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, PipelineWaitMs() < 0,
-		                       missing_inputs);
+		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, false, missing_inputs);
 	}
 	return slot;
 }
@@ -793,8 +821,25 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;
+	// How long this draw may wait, in ns (< 0: until it is built).
+	Budget().NoteTarget(pass.color_mask != 0
+	                        ? pass.color[std::countr_zero(pass.color_mask)].surface.address
+	                        : pass.depth.surface.address,
+	                    d.frame);
+	const bool must_wait = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0);
+	const auto wait_ns   = [&]() -> int64_t {
+		if (FixedWaitMs() != NoFixedWait) {
+			return FixedWaitMs() < 0 ? -1 : FixedWaitMs() * 1000000;
+		}
+		return must_wait ? -1 : static_cast<int64_t>(Budget().RemainingNs());
+	};
+	const auto wait_ms = [&]() -> int64_t {
+		const auto ns = wait_ns();
+		return ns <= 0 ? ns : (ns + 999999) / 1000000;
+	};
 	const auto skip_pending = [&](const ShaderModule* module) {
-		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready) {
+		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready ||
+		    WaitModule(module, wait_ns())) {
 			return false;
 		}
 		if (module->state.load(std::memory_order_acquire) == ShaderState::Failed) {
@@ -815,16 +860,14 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	} else if (primitive.rects) {
 		Unsupported("rectangle list drawn as triangles");
 	}
-	auto* vertex_module = Module(*vertex, vertex_flags, 0);
+	auto* vertex_module = Module(*vertex, vertex_flags, 0); // both are requested before any wait
+	auto* pixel_base    = pixel != nullptr ? Module(*pixel, ShaderFlagNone, 0) : nullptr;
 	if (skip_pending(vertex_module)) {
-		if (pixel != nullptr) {
-			(void)Module(*pixel, ShaderFlagNone, 0); // compile both at once
-		}
 		return true;
 	}
 	const ShaderModule* pixel_module = nullptr;
 	if (pixel != nullptr) {
-		auto* module = Module(*pixel, ShaderFlagNone, 0);
+		auto* module = pixel_base;
 		if (skip_pending(module)) {
 			return true;
 		}
@@ -952,7 +995,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	key.fragment_key      = pixel_module != nullptr ? pixel_module->key : 0;
 	key.topology          = static_cast<uint8_t>(primitive.cls);
 	key.mesh              = mesh ? 1 : 0;
-	const auto pipeline_of = [&](const TargetFormats& formats, int64_t wait_ms, PipelineState& state) {
+	const auto pipeline_of = [&](const TargetFormats& formats, int64_t wait, PipelineState& state) {
 		for (uint32_t slot = 0; slot < 8; slot++) {
 			key.color_format[slot] = formats.color[slot];
 			key.blend[slot]        = {};
@@ -974,7 +1017,14 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		key.samples           = formats.samples;
 		key.alpha_to_coverage =
 		    ps_active && key.samples > 1 && ctx.GetShaderRegisters().AlphaToMask() ? 1 : 0;
-		return GetRenderPipeline(key, vertex_module, pixel_module, wait_ms, state);
+		const auto                 begin    = NowNs();
+		id<MTLRenderPipelineState> pipeline = GetRenderPipeline(key, vertex_module, pixel_module,
+		                                                        wait, state);
+		if (const auto waited = NowNs() - begin; waited > 100000) { // it waited or compiled
+			d.counters.pipeline_wait_ns += waited;
+			Budget().Spend(waited);
+		}
+		return pipeline;
 	};
 	PipelineState state = PipelineState::Pending;
 	// A fullscreen draw that covers every pixel of its targets: no load of them, if it really is
@@ -1000,7 +1050,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (fullscreen && FullOverwriteState(ctx, pass)) {
 		static const bool enabled = EnvBool("NPS5_PSM_FULL_OVERWRITE", true);
 		pass.full_overwrite =
-		    enabled && pipeline_of(pass.formats, PipelineWaitMs(), state) != nil;
+		    enabled && pipeline_of(pass.formats, wait_ms(), state) != nil;
 		for (uint32_t slot = 0; slot < 8; slot++) {
 			if (pass.color[slot].bound && key.blend[slot].write_mask == 0) {
 				pass.full_overwrite = false;
@@ -1085,7 +1135,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		es        = EncoderState {};
 		es.serial = active.serial;
 	}
-	id<MTLRenderPipelineState> pipeline = pipeline_of(active.formats, PipelineWaitMs(), state);
+	id<MTLRenderPipelineState> pipeline = pipeline_of(active.formats, wait_ms(), state);
 	if (pipeline == nil) {
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;

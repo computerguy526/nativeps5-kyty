@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -108,6 +109,57 @@ inline void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_
 		}
 	}
 }
+
+// How long draws wait for shaders and pipelines that are not built yet. A draw into a target the
+// game renders every frame waits only while the frame's budget lasts and is then skipped: the next
+// frame draws it again. Anything else (a target younger than RecurrentFrames frames or drawn now and
+// then, a small or depth-only target: a cached shadow map, a probe, a lookup table) waits until the
+// pipeline is there: skipped, its contents would be missing for good.
+class PipelineBudget {
+public:
+	static constexpr uint32_t RecurrentFrames = 4;
+	static constexpr uint32_t SmallPixels     = 1280u * 720u;
+
+	explicit PipelineBudget(uint64_t budget_ns): m_budget_ns(budget_ns) {}
+
+	// Once for every draw (cheap while the target stays the same).
+	void NoteTarget(uint64_t target, uint64_t frame) {
+		if (target == m_target && frame == m_frame) {
+			return;
+		}
+		if (frame != m_frame) {
+			m_frame    = frame;
+			m_spent_ns = 0;
+		}
+		m_target = target;
+		auto& t  = m_targets[target];
+		if (t.streak == 0 || frame > t.last + 1) {
+			t.streak = 1;
+		} else if (frame == t.last + 1) {
+			t.streak++;
+		}
+		t.last      = frame;
+		m_recurrent = t.streak >= RecurrentFrames;
+	}
+	// The noted target's draws must not be lost.
+	[[nodiscard]] bool MustWait(uint32_t width, uint32_t height, bool has_color) const {
+		return !m_recurrent || !has_color || uint64_t {width} * height < SmallPixels;
+	}
+	[[nodiscard]] uint64_t RemainingNs() const {
+		return m_spent_ns >= m_budget_ns ? 0 : m_budget_ns - m_spent_ns;
+	}
+	void Spend(uint64_t ns) { m_spent_ns += ns; }
+
+private:
+	struct Target {
+		uint64_t last   = 0;
+		uint32_t streak = 0; // consecutive frames that drew to it
+	};
+	std::unordered_map<uint64_t, Target> m_targets;
+	uint64_t m_budget_ns = 0, m_spent_ns = 0;
+	uint64_t m_target = 0, m_frame = UINT64_MAX;
+	bool     m_recurrent = false;
+};
 
 // Whether a triangle strip of 4 vertices, or a triangle of 3, covers the whole clip space [-1, 1]^2.
 inline bool CornersCoverClipSpace(const float* x, const float* y, uint32_t count) {

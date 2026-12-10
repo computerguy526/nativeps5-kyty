@@ -90,4 +90,35 @@ PSM_TEST(fullscreen_shapes) {
 	PSM_CHECK(!CornersCoverClipSpace(uv, uw, 4));
 }
 
+PSM_TEST(pipeline_budget) {
+	PipelineBudget budget(6000000);
+	// A target is recurrent once it was drawn in four frames running.
+	for (uint64_t frame = 10; frame < 13; frame++) {
+		budget.NoteTarget(0x1000, frame);
+		PSM_CHECK(budget.MustWait(3840, 2160, true));
+	}
+	budget.NoteTarget(0x1000, 13);
+	PSM_CHECK(!budget.MustWait(3840, 2160, true));
+	// Depth-only and small targets are never skipped.
+	PSM_CHECK(budget.MustWait(3840, 2160, false));
+	PSM_CHECK(budget.MustWait(1024, 512, true));
+	// Another target in the same frame does not inherit it.
+	budget.NoteTarget(0x2000, 13);
+	PSM_CHECK(budget.MustWait(3840, 2160, true));
+	budget.NoteTarget(0x1000, 13);
+	PSM_CHECK(!budget.MustWait(3840, 2160, true));
+	// The budget is the frame's.
+	PSM_CHECK(budget.RemainingNs() == 6000000);
+	budget.Spend(4000000);
+	PSM_CHECK(budget.RemainingNs() == 2000000);
+	budget.Spend(9000000);
+	PSM_CHECK(budget.RemainingNs() == 0);
+	budget.NoteTarget(0x1000, 14);
+	PSM_CHECK(budget.RemainingNs() == 6000000);
+	PSM_CHECK(!budget.MustWait(3840, 2160, true));
+	// A frame without it starts over.
+	budget.NoteTarget(0x1000, 16);
+	PSM_CHECK(budget.MustWait(3840, 2160, true));
+}
+
 PSM_TEST_MAIN()
