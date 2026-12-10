@@ -41,6 +41,7 @@
 #include "graphics/host_gpu/renderer/pipeline/bgQueue.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/cacheIdentity.h"
 #include "graphics/host_gpu/renderer/pipeline/cacheUpgrade.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCachePersistMap.h"
@@ -2898,6 +2899,42 @@ std::vector<uint32_t> ApplySpirvVariantEdits(std::span<const uint32_t> code,
 }
 
 } // namespace
+
+// nps5 cachekeys (cacheIdentity.h): the codegen identity of the program cache and of the
+// cache-upgrade stamp. CodegenFingerprint() with the diagnostic switches (logs, dumps, statistics:
+// they change no translation) recorded as unset, so a diagnostic run keeps the warm caches; with
+// none of them set it is CodegenFingerprint() byte for byte. KYTY_CACHE_IDENTITY_DIAG_NEUTRAL=0:
+// the plain fingerprint (every set switch counts, as before). Exported for tools that print it.
+std::vector<uint8_t> CacheCodegenIdentity() {
+	auto fingerprint = ShaderRecompiler::CodegenFingerprint();
+	if (EnvU64("KYTY_CACHE_IDENTITY_DIAG_NEUTRAL", 1) == 0) return fingerprint;
+	CacheIdentity::Result result;
+	auto                  identity = CacheIdentity::Neutralize(
+	    fingerprint, ShaderRecompiler::CodegenSwitches(),
+	    [](const char* name) { return static_cast<const char*>(std::getenv(name)); },
+	    [](std::string_view name, std::string_view value) {
+		    return ShaderRecompiler::FingerprintSwitchValue(name, value);
+	    },
+	    &result);
+	static std::once_flag logged;
+	std::call_once(logged, [&] {
+		if (!result.section_found) {
+			PipelineCacheLog("Codegen identity: the fingerprint's switch section was not found; "
+			                 "every set switch stays in the cache identity");
+		} else if (!result.neutralized.empty()) {
+			std::string names;
+			for (const auto& name: result.neutralized)
+				names += (names.empty() ? "" : ", ") + name;
+			PipelineCacheLog(
+			    "Codegen identity: {} left out of the shader cache identity (they change no "
+			    "translation; their translation-time output covers only programs translated in "
+			    "this run: KYTY_PROGRAM_CACHE=0 translates every program again and leaves the "
+			    "cache file alone)",
+			    names);
+		}
+	});
+	return identity;
+}
 
 bool GeneratedStagesEnabled() {
 	static const bool enabled = [] {
@@ -10842,7 +10879,7 @@ void PipelineCache::InitializeDriverCache() {
 	// DecideCacheUpgrade once the pipeline list is known (nothing is touched before there is a list
 	// to prepare from: an upgrade sets the old cache aside).
 	if (EnvU64("KYTY_CACHE_UPGRADE", 1) != 0) {
-		const auto fingerprint = ShaderRecompiler::CodegenFingerprint();
+		const auto fingerprint = CacheCodegenIdentity(); // cacheIdentity.h
 		m_cache_identity =
 		    "v1;codegen=" + std::string(ShaderRecompiler::CodegenVersion().substr(0, 16)) + ";fp=" +
 		    CacheUpgrade::Hash16(std::string_view(reinterpret_cast<const char*>(fingerprint.data()),
@@ -11008,7 +11045,7 @@ void PipelineCache::InitializeProgramDiskCache() {
 	// named as well, so that no device-dependent input can be missed).
 	ProgramDiskCache::Settings settings;
 	settings.path           = path;
-	settings.identity       = ShaderRecompiler::CodegenFingerprint();
+	settings.identity = CacheCodegenIdentity(); // cacheIdentity.h: diagnostic switches left out
 	settings.periodic_saves = EnvU64("KYTY_PROGRAM_CACHE_SAVE", 1) != 0;
 	// KYTY_PROGRAM_CACHE_MAX_MB (default 512, 64..3584): GT7 fills 512 MiB of translated programs
 	// in its first sessions, after which new programs were no longer kept.

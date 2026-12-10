@@ -1387,6 +1387,11 @@ add_executable(generated_stage_tests EXCLUDE_FROM_ALL
 target_link_libraries(generated_stage_tests Vulkan::Headers xxhash libzstd_static)
 target_include_directories(generated_stage_tests PRIVATE ${inc_headers})
 
+# nps5 cachekeys: the shader caches' codegen identity without diagnostic switches (pipeline/cacheIdentity.h,
+# header only). Synthetic fingerprints.
+add_executable(cache_identity_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CacheIdentityTests.cpp")
+target_include_directories(cache_identity_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # kyty_pipeline_list predict (tools/pipeline-list/predictClone.h) and the predicted list level ("~pred"). Synthetic data only.
 add_executable(pipeline_predict_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PipelinePredictTests.cpp"
