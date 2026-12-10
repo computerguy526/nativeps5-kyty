@@ -120,6 +120,8 @@ struct State {
 	void*                 hook_context = nullptr;
 	bool                  stopping = false, running = false;
 	std::thread           runner;
+	id<MTLSharedEvent>    event = nil; // NPS5_PSM_EVENT_COMPLETE: the tick each command buffer ends with
+	std::thread           event_thread;
 	uint64_t              timeout_ns     = 0;
 	bool                  error_continue = false;
 
@@ -191,14 +193,17 @@ bool PriorityDoneLocked(const State& s, uint64_t tick) {
 	return s.priority.empty() || s.priority.front().tick > tick;
 }
 
-// A command buffer completed (Metal's completion thread).
+// A command buffer completed (Metal's completion thread, and the event thread before it).
 void Completed(uint64_t tick) {
 	auto& s = S();
 	{
 		std::lock_guard lock(s.mutex);
 		s.in_flight.erase(tick);
+		auto done = s.completed.load(std::memory_order_relaxed);
+		if (tick <= done) {
+			return; // the event thread was first
+		}
 		s.finished[tick] = true;
-		auto done        = s.completed.load(std::memory_order_relaxed);
 		while (!s.finished.empty() && s.finished.begin()->first == done + 1) {
 			done++;
 			s.finished.erase(s.finished.begin());
@@ -210,6 +215,32 @@ void Completed(uint64_t tick) {
 	}
 	s.runner_cv.notify_one();
 	s.done_cv.notify_all();
+}
+
+// NPS5_PSM_EVENT_COMPLETE=1: a tick completes when the GPU signals the event at the end of its
+// command buffer; Metal calls completion handlers noticeably later. The handler still completes the
+// tick when the signal never comes (a command buffer that failed).
+void EventThread(id<MTLSharedEvent> event) {
+	pthread_setname_np("psm events");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	auto& s = S();
+	for (;;) {
+		{
+			std::lock_guard lock(s.mutex);
+			if (s.stopping) {
+				return;
+			}
+		}
+		const auto next = s.completed.load(std::memory_order_acquire) + 1;
+		@autoreleasepool {
+			if ([event waitUntilSignaledValue:next timeoutMS:50]) {
+				const uint64_t last = event.signaledValue;
+				for (auto tick = next; tick <= last; tick++) {
+					Completed(tick);
+				}
+			}
+		}
+	}
 }
 
 void RunnerThread() {
@@ -332,6 +363,14 @@ void Initialize() {
 	std::memset(s.gds.contents, 0, GdsBytes);
 	Memory::AddResident(s.gds, Memory::ResidencyClass::Static);
 	s.runner = std::thread(RunnerThread);
+	if (EnvBool("NPS5_PSM_EVENT_COMPLETE", false)) {
+		s.event = [device newSharedEvent];
+		if (s.event != nil) {
+			// Ticks count on after a restart; a new event starts at 0.
+			s.event.signaledValue = s.completed.load(std::memory_order_relaxed);
+			s.event_thread        = std::thread(EventThread, s.event);
+		}
+	}
 }
 
 void Shutdown() {
@@ -357,6 +396,10 @@ void Shutdown() {
 	if (s.runner.joinable()) {
 		s.runner.join();
 	}
+	if (s.event_thread.joinable()) {
+		s.event_thread.join();
+	}
+	s.event = nil;
 	std::lock_guard lock(s.mutex);
 	s.running = false;
 	s.hook    = nullptr;
@@ -426,6 +469,9 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	{
 		std::lock_guard lock(s.mutex);
 		s.in_flight[tick] = NowNs();
+	}
+	if (s.event != nil) {
+		[cb encodeSignalEvent:s.event value:tick]; // after everything in the buffer
 	}
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		auto&      st     = S();
