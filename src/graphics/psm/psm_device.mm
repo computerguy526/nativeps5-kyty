@@ -488,6 +488,11 @@ void PresentTexture(id<MTLTexture> texture) {
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {
 			EndEncoders();
+			// The frame's work goes to the GPU before this thread may block for a drawable.
+			static const bool split = EnvBool("NPS5_PSM_PRESENT_SPLIT", true);
+			if (split) {
+				Commit("frame");
+			}
 			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
 			if (drawable != nil) {
 				MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
