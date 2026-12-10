@@ -4240,6 +4240,10 @@ if(APPLE)
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
 		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
 	set_target_properties(kyty_gpu_psm PROPERTIES PREFIX "" OUTPUT_NAME "kyty_gpu_psm" SUFFIX ".dylib")
+	if(KYTY_GPU_IPO) # ThinLTO, as for kyty_gpu
+		target_compile_options(kyty_gpu_psm PRIVATE -flto=thin)
+		target_link_options(kyty_gpu_psm PRIVATE -flto=thin)
+	endif()
 	set(KYTY_PSM_UNDEFINED "error" CACHE STRING "kyty_gpu_psm: error | dynamic_lookup (to list what is still undefined)")
 	target_link_options(kyty_gpu_psm PRIVATE -Wl,-undefined,${KYTY_PSM_UNDEFINED})
 endif()
