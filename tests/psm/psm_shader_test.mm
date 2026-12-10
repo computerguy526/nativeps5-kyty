@@ -369,6 +369,40 @@ static void TextTest() {
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
+// The options that are off by default (NPS5_PSM_SHADER_OPT): the steps on text, and their keys.
+static void OptionTextTest() {
+	// Two loop nests and a loop inside one: two resets, each half; a helper's loop keeps the budget.
+	const std::string check = "if (psm_budget == 0u) break;\n";
+	std::string msl = "void helper(thread uint& psm_budget)\n{\n    for (;;)\n    {\n        " + check +
+	                  "        psm_budget--;\n    }\n}\n\n"
+	                  "kernel void main0(uint x [[buffer(1)]])\n{\n    uint psm_budget = 4096u;\n"
+	                  "    for (;;)\n    {\n        " + check + "        psm_budget--;\n"
+	                  "        do\n        {\n            " + check + "            psm_budget--;\n"
+	                  "        } while (x);\n    }\n"
+	                  "    for (uint i = 0u; i < x; i++)\n    {\n        " + check + "        psm_budget--;\n    }\n}\n";
+	const auto plain = msl;
+	CHECK(MslResetLoopBudget(msl, 4096) == 2);
+	const std::string reset = "    psm_budget = 2048u;\n";
+	const auto        one   = msl.find(reset + "    for (;;)\n"), two = msl.find(reset + "    for (uint i");
+	CHECK(one != std::string::npos && two != std::string::npos && one > msl.find("main0("));
+	CHECK(msl.size() == plain.size() + 2 * reset.size());
+	std::string single = "fragment float4 main0()\n{\n    for (;;)\n    {\n        " + check + "        psm_budget--;\n    }\n}\n";
+	CHECK(MslResetLoopBudget(single, 4096) == 1 && single.find("    psm_budget = 4096u;\n    for (;;)") != std::string::npos);
+	std::string none = "fragment float4 main0()\n{\n    return 0;\n}\n";
+	CHECK(MslResetLoopBudget(none, 4096) == 0);
+	// The loops of a real text.
+	const auto loops = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagLoopReset);
+	CHECK(loops.ok && loops.msl.find("psm_budget = 131072u;") != std::string::npos);
+	const auto exits = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagLoopExit);
+	CHECK(exits.ok && (exits.msl.find("psm_more(") != std::string::npos || exits.msl.find("psm_last(") != std::string::npos));
+	// The default options' text and version do not depend on the new code; any other option has its own.
+	const auto before = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderOptDefault << ShaderOptShift);
+	CHECK(before.ok && before.msl.find("psm_budget = 131072u;") == std::string::npos);
+	CHECK(ConverterVersion(ShaderOptDefault << ShaderOptShift) == SpirvConverterVersion && ConverterVersion(0) == SpirvConverterVersion);
+	CHECK(ConverterVersion(ShaderFlagFixupClipSpace | ShaderFlagRectList) == SpirvConverterVersion);
+	for (uint32_t bit = 3; bit < 12; bit++) CHECK(ConverterVersion(1u << (bit + ShaderOptShift)) == SpirvOptionsVersion);
+}
+
 // 64-bit atomics: result-less minimum and maximum on buffers and RG32Uint textures (Apple9), bitwise
 // ones that touch one half; a module that reads a result is refused.
 static void LongTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -446,6 +480,7 @@ int main() {
 		LoopTest(device, queue);
 		RetryTest();
 		TextTest();
+		OptionTextTest();
 		LongTest(device, queue);
 		ShutdownShaders();
 	}

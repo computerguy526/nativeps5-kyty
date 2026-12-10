@@ -65,9 +65,23 @@ enum ShaderFlags : uint32_t {
 	// Reads off one guest pointer in a row: one look-up of the page table for the first and the last
 	// byte instead of one per dword.
 	ShaderFlagPageGroups = 1u << 15u,
-	// Measuring only: precise square roots, exponentials and sines -> the fast forms (last bits differ).
-	ShaderFlagFastRoots = 1u << 16u,
+	// Metal's fast sin, cos and rsqrt instead of the precise ones. The same bits (every f32 tried,
+	// tests/psm/psm_maths_test.mm) for rsqrt and for angles up to 2^17; precise:: only adds the exact
+	// reduction of larger ones, about 50 instructions each. The guest's are defined up to 2^11.
+	ShaderFlagFastTrig  = 1u << 16u,
+	// Metal's fast sqrt: up to 2 units in the last place off.
+	ShaderFlagFastRoots = 1u << 17u,
+	// Each outermost loop of the entry point starts with a budget of its own. One budget handed from
+	// loop to loop makes everything behind a loop conditional: the compiler then keeps loops that run
+	// once, and branches, that it removes otherwise.
+	ShaderFlagLoopReset = 1u << 18u,
+	// The ray tracing node test is a function that is called, not a copy at every place.
+	ShaderFlagNodeCall = 1u << 19u,
 };
+// NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
+inline constexpr uint32_t ShaderOptShift   = 8;
+inline constexpr uint32_t ShaderOptMask    = 0xfffu;
+inline constexpr uint32_t ShaderOptDefault = 7;
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
 
@@ -146,6 +160,12 @@ struct ArgWriter {
 
 // Bumped when the generated MSL or the reflection changes (part of every cache key).
 inline constexpr uint32_t SpirvConverterVersion = 8;
+// The version of the texts made with the options that are off by default: a change to one of those
+// raises this one, and what is stored for the default options stays valid.
+inline constexpr uint32_t SpirvOptionsVersion = 9;
+constexpr uint32_t ConverterVersion(uint32_t flags) {
+	return (flags >> ShaderOptShift & ShaderOptMask & ~7u) != 0 ? SpirvOptionsVersion : SpirvConverterVersion;
+}
 
 struct MslResult {
 	bool             ok = false;
@@ -161,6 +181,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 
 // Loop iterations a vertex or pixel shader invocation may run (0: the default, 4096).
 void SetGraphicsLoopBudget(uint32_t iterations);
+
+// A step of SpirvToMsl (tests): a new budget in front of every outermost loop of the entry point.
+// Returns the loops found.
+uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
 
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);

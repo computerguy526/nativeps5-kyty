@@ -24,7 +24,10 @@
 //   NPS5_PSM_SHADER_THREADS=<n>  compile threads (default 4)
 //   NPS5_PSM_MATH=0|1|2          MTLMathMode safe / relaxed (default) / fast
 //   NPS5_PSM_UNCHECKED=1         every module without bounds checks (ShaderFlagUnchecked)
-//   NPS5_PSM_SHADER_OPT=<mask>   1 fast half exports, 2 near reads unchecked, 4 constant reads (default 7)
+//   NPS5_PSM_SHADER_OPT=<mask>   1 fast half exports, 2 near reads unchecked, 4 constant reads (default 7); off:
+//                                8 constant reads beside our own feedback, 16 loop exits merged, 32 exact maths only
+//                                where asked for, 64 short denormal flush, 128 page groups, 256 fast sines,
+//                                512 fast roots, 1024 a budget per loop nest, 2048 node test called (psm_spirv.h)
 //   NPS5_PSM_LOOP_BUDGET=<n>     loop iterations of a vertex/pixel invocation (default 4096)
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
@@ -158,7 +161,7 @@ void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflect
 // What a text depends on besides the guest shader and its SPIR-V: the converter and our options.
 uint64_t TextAbi(uint32_t flags) {
 	auto& s = S();
-	return Mix(Mix(SpirvConverterVersion, flags), s.budget);
+	return Mix(Mix(ConverterVersion(flags), flags), s.budget);
 }
 
 // The module key of a record: the guest's identity alone, unless a caller asks for a variant the
@@ -351,9 +354,7 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
 	s.budget    = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
 	SetGraphicsLoopBudget(s.budget);
-	const auto opt = Env("NPS5_PSM_SHADER_OPT", 7);
-	s.opt = ((opt & 1) != 0 ? ShaderFlagFastHalf : 0u) | ((opt & 2) != 0 ? ShaderFlagNearUnchecked : 0u) |
-	        ((opt & 4) != 0 ? ShaderFlagConstantReads : 0u);
+	s.opt = (static_cast<uint32_t>(Env("NPS5_PSM_SHADER_OPT", ShaderOptDefault)) & ShaderOptMask) << ShaderOptShift;
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);
@@ -415,7 +416,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	const auto asked = flags;
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
 	flags |= s.opt;
-	uint64_t key = Mix(SpirvConverterVersion, id);
+	uint64_t key = Mix(ConverterVersion(flags), id);
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));
 	if (s.budget != 0) key = Mix(key, s.budget);

@@ -1116,6 +1116,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			               " loops (" + std::to_string(scan.loops) + " in the SPIR-V)";
 			return result;
 		}
+		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
@@ -1129,12 +1130,20 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				msl.replace(at, slow.size(), "inline T spvMulExtended(");
 			}
 		}
-		if ((flags & ShaderFlagFastRoots) != 0) {
-			for (const char* what: {"rsqrt(", "sqrt(", "exp2(", "log2(", "sin(", "cos("}) {
+		const auto fast = [&](std::initializer_list<const char*> functions) {
+			for (const char* what: functions) {
 				const auto from = std::string("precise::") + what, to = std::string("fast::") + what;
 				for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
 					msl.replace(at, from.size(), to);
 				}
+			}
+		};
+		if ((flags & ShaderFlagFastTrig) != 0) fast({"sin(", "cos(", "rsqrt("});
+		if ((flags & ShaderFlagFastRoots) != 0) fast({"sqrt("});
+		if ((flags & ShaderFlagNodeCall) != 0) {
+			const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
+			if (const auto at = msl.find(inlined); at != std::string::npos) {
+				msl.replace(at, inlined.size(), "static __attribute__((noinline))\nuint4 bvh_node_test(");
 			}
 		}
 		if ((scan_options.constant_reads || scan_options.device_vars != nullptr) && scan.has_array_length) {
@@ -1258,6 +1267,41 @@ bool StructMembers(const std::string& msl, const std::string& name, std::vector<
 }
 
 } // namespace
+
+uint32_t MslResetLoopBudget(std::string& msl, uint32_t total) {
+	const std::string name(LoopBudgetName);
+	const auto        entry = msl.find(" main0(");
+	const auto        start = entry == std::string::npos ? entry : msl.find("\n{\n", entry);
+	if (start == std::string::npos) return 0;
+	std::vector<size_t> heads; // where the line of each outermost loop begins
+	std::vector<size_t> open;  // the indents of the loops around the line
+	for (size_t pos = start + 3; pos < msl.size();) {
+		auto end = msl.find('\n', pos);
+		if (end == std::string::npos) end = msl.size();
+		const std::string_view line(msl.data() + pos, end - pos);
+		const auto             indent = line.find_first_not_of(' ');
+		const auto             body   = indent == std::string_view::npos ? std::string_view() : line.substr(indent);
+		if (!open.empty() && body.starts_with("}") && indent == open.back()) open.pop_back();
+		// The loops CapLoops gave a check: "{" on the next line, the check on the one after.
+		const bool loop = (body.starts_with("for (") || body.starts_with("while (") || body == "do") && !body.ends_with(";");
+		if (loop) {
+			const std::string head = "\n" + std::string(indent, ' ') + "{\n" + std::string(indent + 4, ' ') + "if (" + name + " == 0u) break;\n";
+			if (msl.compare(end, head.size(), head) == 0) {
+				if (open.empty()) heads.push_back(pos);
+				open.push_back(indent);
+			}
+		}
+		if (body == "}" && indent == 0) break; // the end of the entry point
+		pos = end + 1;
+	}
+	// More than one loop nest: half of it each, so one that never ends costs less than it did.
+	const uint32_t each = heads.size() > 1 ? total / 2 : total;
+	for (size_t i = heads.size(); i-- > 0;) {
+		const auto indent = msl.find_first_not_of(' ', heads[i]) - heads[i];
+		msl.insert(heads[i], std::string(indent, ' ') + name + " = " + std::to_string(each) + "u;\n");
+	}
+	return static_cast<uint32_t>(heads.size());
+}
 
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs) {
 	std::vector<Member> members;
