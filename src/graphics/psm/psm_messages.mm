@@ -229,7 +229,6 @@ void TogglePerformanceOverlayDetails() noexcept {
 	s.speed.store(true, std::memory_order_relaxed);
 	Psm::Messages::Start();
 }
-void PerformanceOverlayRecordFlip(uint32_t, uint32_t) noexcept {}
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t /*grade*/, std::span<const std::byte> /*icon*/) {
 	{
