@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <span>
+#include <xxhash.h>
 
 namespace Libs::Graphics::Psm {
 
@@ -90,6 +91,34 @@ uint32_t SpecializedPackedStride(const ShaderBufferResource& descriptor) {
 	return packed;
 }
 
+// The argument slots of a stage's images and samplers, kept for the next draw of the tick that binds
+// the same ones (draws of one material differ in their buffers). Only stages of which no image is
+// written by the GPU. NPS5_PSM_BIND_MEMO: 0 off, 1 on, 2 everything is resolved all the same and
+// compared.
+struct ImageMemo {
+	const ShaderModule*                         module = nullptr;
+	uint64_t                                    tick = 0, stamp = 0;
+	std::vector<IR::DescriptorValue>            images, samplers;
+	std::vector<std::pair<uint32_t, uint64_t>>  slots;
+};
+constexpr size_t ImageMemos = 4096;
+
+int64_t ImageMemoMode() {
+	static const int64_t mode = EnvInt("NPS5_PSM_BIND_MEMO", 0);
+	return mode;
+}
+
+ImageMemo& ImageMemoOf(const ShaderModule& module, const IR::ResourceSnapshot& snapshot) {
+	static_assert(sizeof(IR::DescriptorValue) == 36); // no padding in the hash
+	static auto* memos = new std::vector<ImageMemo>(ImageMemos);
+	auto hash = XXH3_64bits_withSeed(snapshot.images.data(),
+	                                 snapshot.images.size() * sizeof(IR::DescriptorValue),
+	                                 reinterpret_cast<uintptr_t>(&module));
+	hash      = XXH3_64bits_withSeed(snapshot.samplers.data(),
+	                                 snapshot.samplers.size() * sizeof(IR::DescriptorValue), hash);
+	return (*memos)[hash % ImageMemos];
+}
+
 struct Resolver {
 	const IR::CompiledShaderInfo& info;
 	const IR::ResourceSnapshot&   snapshot;
@@ -97,6 +126,7 @@ struct Resolver {
 	ArgWriter&                    args;
 	const DispatchBind*           dispatch; // null: a draw
 	bool                          evaluated = false; // the write ranges, for this stage
+	bool                          stable    = true;  // every image so far may be kept (ImageMemo)
 
 	// Guest buffer `index` at argument slot `slot`.
 	void Buffer(uint32_t slot, uint32_t index) {
@@ -215,6 +245,7 @@ struct Resolver {
 				ref = GetTexture(words.data(), use);
 			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
+			stable &= ref.stable;
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
@@ -381,6 +412,27 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		out.args_offset = block.offset;
 		ArgWriter args(refl, block.cpu, block.gpu_address);
 		Resolver  resolver {info, snapshot, out, args, dispatch};
+		// Images and samplers as an earlier draw of this tick bound them.
+		ImageMemo* memo  = nullptr;
+		bool       known = false;
+		uint64_t   stamp = 0;
+		if (ImageMemoMode() != 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		    !snapshot.images.empty()) {
+			memo  = &ImageMemoOf(module, snapshot);
+			stamp = TextureStamp();
+			known = stamp != 0 && memo->module == &module && memo->tick == out.tick &&
+			        memo->stamp == stamp && memo->images == snapshot.images &&
+			        memo->samplers == snapshot.samplers;
+			g_stats.memo_asked++;
+			if (known) {
+				g_stats.memo_hits++;
+				for (const auto& [slot, value]: memo->slots) {
+					args.slots[slot] = value;
+				}
+			}
+		}
+		const bool reuse = known && ImageMemoMode() != 2;
+		bool       differ = false;
 		// Shader data last: the buffers pack their base adjustments into it.
 		const SlotBinding* shader_data = nullptr;
 		for (const auto& binding: refl.bindings) {
@@ -394,7 +446,11 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 						resolver.Buffer(binding.slot + i, resources[i]);
 					}
 					break;
-				case Kind::Samplers: resolver.Samplers(binding, resources); break;
+				case Kind::Samplers:
+					if (!reuse) {
+						resolver.Samplers(binding, resources);
+					}
+					break;
 				case Kind::Gds:
 					resolver.Plain(binding.slot, Sync::GdsBuffer());
 					Sync::NoteGdsUse();
@@ -418,7 +474,45 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 					args.Buffer(binding.slot, lds.gpuAddress, lds_bytes);
 					break;
 				}
-				default: resolver.Images(binding, resources); break;
+				default:
+					if (!reuse) {
+						resolver.Images(binding, resources);
+					}
+					break;
+			}
+		}
+		if (known && !reuse) { // NPS5_PSM_BIND_MEMO=2
+			for (const auto& [slot, value]: memo->slots) {
+				differ |= args.slots[slot] != value;
+			}
+			if (differ && g_stats.memo_wrong++ < 16) {
+				PSM_LOG("bind memo: shader %016llx binds other images than it did before",
+				        static_cast<unsigned long long>(module.key));
+			}
+		}
+		if (memo != nullptr && !reuse) {
+			memo->module = nullptr;
+			// Nothing moved while they were resolved: they hold for the rest of the tick.
+			if (resolver.stable && stamp != 0 && stamp == TextureStamp() &&
+			    out.tick == Sync::CurrentTick()) {
+				memo->module   = &module;
+				memo->tick     = out.tick;
+				memo->stamp    = stamp;
+				memo->images   = snapshot.images;
+				memo->samplers = snapshot.samplers;
+				memo->slots.clear();
+				for (const auto& binding: refl.bindings) {
+					const auto kind = binding.kind;
+					if (kind == Kind::Buffers || kind == Kind::UniformBuffers || kind == Kind::Gds ||
+					    kind == Kind::BdaPagetable || kind == Kind::FaultBuffer ||
+					    kind == Kind::FlattenedSrt || kind == Kind::ShaderData ||
+					    kind == Kind::MipStats || kind == Kind::SharedMemory) {
+						continue;
+					}
+					for (uint32_t i = 0; i < binding.count; i++) {
+						memo->slots.emplace_back(binding.slot + i, args.slots[binding.slot + i]);
+					}
+				}
 			}
 		}
 		if (shader_data != nullptr) {

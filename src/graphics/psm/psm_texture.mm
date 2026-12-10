@@ -1,6 +1,7 @@
 #include "graphics/psm/psm_texture.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_detile.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_guard.h"
@@ -1347,6 +1348,7 @@ TextureRef NullRef(const ViewUse& use) {
 	ref.base        = ref.texture;
 	ref.resource_id = ref.texture.gpuResourceID._impl;
 	ref.null        = true;
+	ref.stable      = true;
 	return ref;
 }
 
@@ -1465,7 +1467,17 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.base        = s.texture;
 	ref.version     = entry->serial;
 	ref.target      = s.target;
+	ref.stable      = !s.target && s.mirror_uid == 0 && !entry->shared;
 	return ref;
+}
+
+uint64_t TextureStamp() noexcept {
+	const auto& g = G();
+	if (g.strict || g.unmap_flag.load(std::memory_order_relaxed) ||
+	    g.failed_flag.load(std::memory_order_relaxed)) {
+		return 0;
+	}
+	return g.registry_epoch + g.next_serial; // both only grow
 }
 
 // --- stand-in fills ------------------------------------------------------------------------------
@@ -2171,15 +2183,21 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 			saved += static_cast<uint64_t>(double(s.texture_bytes) * (1.0 / kept - 1.0));
 		}
 	}
+	static BindStats prev_bind;
+	const auto       bind = GetBindStats();
 	const double mb = 1048576.0;
 	const int  more = std::snprintf(
         out, static_cast<size_t>(size),
         "held %u: targets %.0f MB (idle %.0f) whole %.0f trimmed %.0f (saved %.0f) idle %.0f spare %.0f "
-        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | ",
+        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu | ",
         held, double(target_bytes) / mb, double(idle_targets) / mb, double(whole) / mb,
         double(trimmed) / mb, double(saved) / mb, double(idle) / mb, double(spare_bytes) / mb,
         (unsigned long long)now.dropped_idle, (unsigned long long)now.dropped_stale,
-        double(now.dropped_bytes) / mb, (unsigned long long)now.trim_grown);
+        double(now.dropped_bytes) / mb, (unsigned long long)now.trim_grown,
+        double(bind.resolve_ns - prev_bind.resolve_ns) / 1e6 / f,
+        double(bind.memo_hits - prev_bind.memo_hits) / f,
+        double(bind.memo_asked - prev_bind.memo_asked) / f, (unsigned long long)bind.memo_wrong);
+	prev_bind = bind;
 	if (more < 0 || more >= size) {
 		return more;
 	}

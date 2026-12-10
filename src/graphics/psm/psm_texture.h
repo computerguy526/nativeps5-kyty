@@ -97,7 +97,11 @@ struct TextureRef {
 	uint64_t       version     = 0;   // changes when the texture object for this T# is replaced
 	bool           null        = false;
 	bool           target      = false; // a render target / storage image of the GPU (hazards)
+	// The same T# and use give the same answer for the rest of the tick, while TextureStamp() stays.
+	bool           stable      = false;
 };
+// Changes whenever a stable answer may; 0: none may be kept now.
+[[nodiscard]] uint64_t TextureStamp() noexcept;
 
 // The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
 // Storage use: marks the surface as GPU-written by the current command buffer.

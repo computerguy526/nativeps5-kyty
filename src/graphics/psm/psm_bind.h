@@ -76,6 +76,8 @@ struct BindStats {
 	         resolve_ns = 0;
 	// Written buffers: with a proven range / taken whole (and those bytes).
 	uint64_t narrowed = 0, whole_writes = 0, whole_write_bytes = 0;
+	// NPS5_PSM_BIND_MEMO: stages with images asked / bound as before / (mode 2) bound otherwise.
+	uint64_t memo_asked = 0, memo_hits = 0, memo_wrong = 0;
 };
 [[nodiscard]] BindStats GetBindStats() noexcept;
 // NPS5_PSM_BINDLESS=1: shaders may sample bindless images (off by default; read once).
