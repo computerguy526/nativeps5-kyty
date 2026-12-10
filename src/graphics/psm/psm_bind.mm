@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_bind.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_bindless.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_memory.h"
@@ -262,6 +263,61 @@ struct Resolver {
 
 } // namespace
 
+bool BindlessEnabled() noexcept {
+	static const bool enabled = EnvBool("NPS5_PSM_BINDLESS", false) && EnvBool("KYTY_BINDLESS", true);
+	return enabled;
+}
+
+// Set 1 of a stage that samples bindless images: its flattened SRT, with the heaps' words patched.
+static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& info,
+                                                 const IR::ResourceSnapshot&   snapshot,
+                                                 StageBindings&                out) {
+	static auto* table = [] {
+		const BindlessTable::Host host {
+		    .tick      = Sync::CurrentTick,
+		    .completed = Sync::KnownGpuTick,
+		    .read      = Memory::Read,
+		    .texture   = [](const uint32_t* words, const ViewUse& use) { return GetTexture(words, use); },
+		    .numeric   = Prospero::SampledTextureNumericClass,
+		    .view      = ViewUseOf,
+		    .resident  = [](id<MTLAllocation> a) { Memory::AddResident(a, Memory::ResidencyClass::Static); }};
+		BindlessTable::Options options;
+		options.eager  = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_BINDLESS_EAGER", 256), 0, 65536));
+		options.budget = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_BINDLESS_BUDGET", 256), 1, 65536));
+		options.volumes_as_arrays = ShaderRecompiler::GetCodegenOptions().bindless_3d_as_array;
+		options.runtime_int       = ShaderRecompiler::GetCodegenOptions().runtime_int_images;
+		PSM_LOG("bindless images: table made (NPS5_PSM_BINDLESS=1)");
+		return new BindlessTable(Device(), host, options); // never destroyed
+	}();
+	static std::vector<uint32_t>       srt;
+	static std::vector<id<MTLTexture>> targets;
+	srt = snapshot.flattened_srt;
+	targets.clear();
+	table->Prepare(snapshot.bindless_heaps, info.info.images, srt, targets);
+	out.bindless = table;
+	for (id<MTLTexture> base: targets) {
+		out.reads_images = true;
+		NoteSampled(base);
+		if (Sync::TrackImages()) {
+			out.gpu_images.emplace_back(base, MTLResourceUsageRead);
+		}
+	}
+	static uint64_t logged = 0;
+	if (const auto tick = Sync::CurrentTick(); tick >= logged) {
+		logged       = tick + 1000;
+		const auto s = table->GetStats();
+		PSM_LOG("bindless: %llu stages, %u heaps, %u keys, %u slots, %u words; lookups %llu flagged %llu "
+		        "requests %llu changed %llu versions %llu idle %llu full %llu evicted %llu",
+		        static_cast<unsigned long long>(s.stages), s.heaps, s.keys, s.slots, s.used,
+		        static_cast<unsigned long long>(s.lookups), static_cast<unsigned long long>(s.flagged),
+		        static_cast<unsigned long long>(s.requests), static_cast<unsigned long long>(s.changed),
+		        static_cast<unsigned long long>(s.versions), static_cast<unsigned long long>(s.idle),
+		        static_cast<unsigned long long>(s.full),
+		        static_cast<unsigned long long>(s.evicted));
+	}
+	return srt;
+}
+
 static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& module,
                         StageBindings& out, const DispatchBind* dispatch) {
 	const auto start = NowNs();
@@ -277,6 +333,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.writes_memory  = module.refl.writes_memory;
 	out.shader_data.clear();
 	out.gpu_images.clear();
+	out.bindless = nullptr;
 	if (!stage) {
 		return false;
 	}
@@ -284,9 +341,13 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	const auto& snapshot = *stage.resources;
 	const auto& layout   = info.bindings;
 	out.unknown_access   = info.info.bda_writes || info.has_address_writes;
+	std::span<const uint32_t> flattened_srt = snapshot.flattened_srt;
 	if (module.refl.uses_bindless) {
-		Unsupported("bindless images");
-		return false;
+		if (!BindlessEnabled()) {
+			Unsupported("bindless images");
+			return false;
+		}
+		flattened_srt = PrepareBindless(info, snapshot, out);
 	}
 
 	// Shader data: user SGPRs, dispatch extents, buffer base adjustments, mip statistics fields.
@@ -340,7 +401,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 					break;
 				case Kind::BdaPagetable: resolver.Plain(binding.slot, Memory::BdaPageTable()); break;
 				case Kind::FaultBuffer: resolver.Plain(binding.slot, Memory::BdaFaultBuffer()); break;
-				case Kind::FlattenedSrt: resolver.Upload(binding.slot, snapshot.flattened_srt); break;
+				case Kind::FlattenedSrt: resolver.Upload(binding.slot, flattened_srt); break;
 				case Kind::ShaderData: shader_data = &binding; break;
 				case Kind::MipStats: {
 					const auto null = Memory::Null();
@@ -435,6 +496,9 @@ static void DeclareImages(id<MTLCommandEncoder> encoder, EncoderStage stage,
 void ApplyStage(id<MTLCommandEncoder> encoder, EncoderStage stage, const StageBindings& bindings) {
 	if (!bindings.gpu_images.empty()) {
 		DeclareImages(encoder, stage, bindings);
+	}
+	if (bindings.bindless != nullptr) {
+		bindings.bindless->Bind(encoder, stage);
 	}
 	if (bindings.args == nil) {
 		return;

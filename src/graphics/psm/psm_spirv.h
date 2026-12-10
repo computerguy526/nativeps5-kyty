@@ -9,7 +9,7 @@
 //                  sampler's gpuResourceID. Fill it with ArgWriter (below). Resources are reached
 //                  through it, so they must be resident (residency set / useResource).
 //   [[buffer(1)]]  Kyty's 128-byte push constants (IR::PushData), when uses_push.
-//   [[buffer(2)]]  reserved: bindless set 1 (uses_bindless).
+//   [[buffer(6..14)]] bindless set 1 (uses_bindless): its binding b at 6 + b; psm_bindless.h.
 //   [[buffer(30-b)]] fixed-function vertex buffer b (attribute index = SPIR-V location).
 //
 // Nothing is flipped: position is as Vulkan has it (y down, depth 0..w), unless a flag asks.
@@ -27,7 +27,7 @@ namespace Libs::Graphics::Psm {
 
 inline constexpr uint32_t ArgsBufferIndex     = 0;
 inline constexpr uint32_t PushBufferIndex     = 1;
-inline constexpr uint32_t BindlessBufferIndex = 2;
+inline constexpr uint32_t BindlessBufferIndex = 6; // + the binding of set 1
 inline constexpr uint32_t VertexBufferTop     = 30; // vertex buffer b -> [[buffer(30 - b)]]
 inline constexpr uint32_t PushConstantBytes   = 128;
 

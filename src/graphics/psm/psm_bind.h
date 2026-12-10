@@ -33,6 +33,8 @@ namespace Libs::Graphics::Psm {
 
 enum class EncoderStage : uint8_t { Compute, Vertex, Fragment, Object, Mesh };
 
+class BindlessTable; // psm_bindless.h
+
 struct StageBindings {
 	const ShaderModule* module = nullptr;
 	// The stage's shader data dwords at push_start (PushData::NoStart: in the argument buffer).
@@ -49,6 +51,7 @@ struct StageBindings {
 	uint64_t                          args_offset = 0;
 	// Images the GPU may write that the stage reads/writes (Sync::TrackImages only).
 	std::vector<std::pair<id<MTLTexture>, MTLResourceUsage>> gpu_images;
+	const BindlessTable* bindless = nullptr; // the stage samples bindless images (set 1)
 #endif
 };
 
@@ -75,6 +78,8 @@ struct BindStats {
 	uint64_t narrowed = 0, whole_writes = 0, whole_write_bytes = 0;
 };
 [[nodiscard]] BindStats GetBindStats() noexcept;
+// NPS5_PSM_BINDLESS=1: shaders may sample bindless images (off by default; read once).
+[[nodiscard]] bool BindlessEnabled() noexcept;
 
 #ifdef __OBJC__
 // Sets the argument buffer at [[buffer(0)]] of `stage` on a compute/render encoder.

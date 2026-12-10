@@ -4,6 +4,7 @@
 // ABI; the recompiler, memory and texture packages are small stand-ins.
 // psm-src: src/graphics/psm/psm_sync.mm
 // psm-src: src/graphics/psm/psm_bind.mm
+// psm-src: src/graphics/psm/psm_bindless.mm
 // psm-src: src/graphics/psm/psm_compute.mm
 // psm-src: src/graphics/psm/psm_cache.cpp
 // psm-src: src/graphics/psm/psm_cache_run.cpp
@@ -87,6 +88,12 @@ bool WriteRangeEvaluator::Spans(const WriteRangeProgram&, uint32_t, uint64_t,
 } // namespace IR
 } // namespace ShaderRecompiler
 
+namespace Prospero {
+TextureNumericClass SampledTextureNumericClass(BufferFormat) {
+	return TextureNumericClass::Float;
+}
+} // namespace Prospero
+
 namespace Psm {
 
 const Program* GetProgram(const ShaderParams&, ShaderComputeInputInfo& input, StagePrep& prep,
@@ -103,8 +110,27 @@ ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, u
 ViewUse ViewUseOf(const IR::ImageResource&) {
 	return {};
 }
-TextureRef GetTexture(const uint32_t*, const ViewUse&) {
-	return {};
+// A 1x1 texture whose red is the T#'s first word (0: null).
+TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
+	static NSMutableDictionary* made = [NSMutableDictionary new];
+	id<MTLTexture>              texture = made[@(words[0])];
+	if (texture == nil) {
+		auto* d   = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+		                                                               width:1 height:1 mipmapped:NO];
+		d.usage       = MTLTextureUsageShaderRead;
+		d.storageMode = MTLStorageModeShared;
+		texture       = [PsmTest::Device() newTextureWithDescriptor:d];
+		const auto red = static_cast<uint8_t>(words[0]);
+		[texture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&red bytesPerRow:1];
+		[g_residency addAllocation:texture];
+		[g_residency commit];
+		made[@(words[0])] = texture;
+	}
+	TextureRef ref;
+	ref.texture = ref.base = texture;
+	ref.resource_id        = texture.gpuResourceID._impl;
+	ref.null               = words[0] == 0;
+	return ref;
 }
 id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
@@ -398,6 +424,64 @@ PSM_TEST(null_buffers_are_harmless) {
 	PSM_EQ(*Word(4096), 0u);
 	PSM_EQ(Runs(), 1u);
 	PSM_CHECK(GetBindStats().null_buffers >= 2);
+}
+
+// Set 1 (psm_bindless): the heap's words of the flattened SRT, the image array, T#s that change
+// between two dispatches of one command buffer.
+PSM_TEST(bindless_images) {
+	if (!Start()) return;
+	::setenv("NPS5_PSM_BINDLESS", "1", 1);
+	Reset(1024, 4096, 256);
+	ShaderModule module;
+	module.stage   = ShaderType::Compute;
+	module.library = PsmTest::Library(
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "struct Args { device uint* src; device uint* dst; constant uint* srt; };\n"
+	     "struct Slot { texture2d<float> t; };\n"
+	     "kernel void main0(constant Args& a [[buffer(0)]], const device Slot* images [[buffer(6)]],\n"
+	     "                  const device uint* translation [[buffer(10)]],\n"
+	     "                  device uint* feedback [[buffer(11)]], uint i [[thread_position_in_grid]]) {\n"
+	     "  uint index = i < a.srt[3] ? a.srt[2] + i : 0u;\n"
+	     "  uint raw = translation[index];\n"
+	     "  a.dst[i] = 256u + uint(images[raw == ~0u ? 2u : raw].t.read(uint2(0)).x * 255.0 + 0.5);\n"
+	     "}\n");
+	module.function = [module.library newFunctionWithName:@"main0"];
+	using Kind      = IR::DescriptorBindingKind;
+	module.refl.bindings      = {{Kind::Buffers, SlotClass::Buffer, 0, 2}, {Kind::FlattenedSrt, SlotClass::Buffer, 2, 1}};
+	module.refl.slot_count    = 3;
+	module.refl.uses_bindless = true;
+	module.refl.workgroup[0]  = 64;
+	module.state = ShaderState::Ready;
+	Program program;
+	program.stage                         = ShaderType::Compute;
+	program.info                          = g_program->info;
+	program.info.shader_hash              = 0x1235;
+	program.info.bindings.descriptors     = {{Kind::Buffers, {0, 1}}, {Kind::FlattenedSrt, {}}};
+	program.info.info.images.resize(1);
+	program.info.info.images[0].dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	program.info.info.images[0].bindless  = true;
+	auto* const old_program = std::exchange(g_program, &program);
+	auto* const old_module  = std::exchange(g_module, &module);
+	for (uint32_t i = 0; i < 8; i++) { // T#s: a 2D texture (Type 9) at address i + 1
+		*Word(8192 + i * 32u)      = i + 1;
+		*Word(8192 + i * 32u + 4)  = 56u << 20u;
+		*Word(8192 + i * 32u + 12) = 9u << 28u;
+	}
+	g_resources.flattened_srt  = {5, 10, 0, 0};
+	g_resources.bindless_heaps = {{.base = Base + 8192, .size = 256, .image = 0, .mapping_offset = 2}};
+	Compute::Dispatch(g_context, g_shaders, Direct(1));
+	*Word(8192 + 2 * 32u)  = 77;
+	g_resources.buffers[1] = VSharp(Base + 12288, 256);
+	Compute::Dispatch(g_context, g_shaders, Direct(1));
+	Sync::WaitIdle();
+	for (uint32_t i = 0; i < 64; i++) {
+		const uint32_t want = i < 8 ? i + 1 : 0;
+		PSM_EQ(*Word(4096 + i * 4u), 256u + want);
+		PSM_EQ(*Word(12288 + i * 4u), 256u + (i == 2 ? 77u : want));
+	}
+	PSM_EQ(g_resources.flattened_srt[3], 0u); // the snapshot itself is not touched
+	g_program = old_program;
+	g_module  = old_module;
 }
 
 PSM_TEST(thread_dimensions_round_up) {

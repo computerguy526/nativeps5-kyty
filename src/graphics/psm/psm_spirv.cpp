@@ -1,5 +1,7 @@
 #include "graphics/psm/psm_spirv.h"
 
+#include "graphics/shader/recompiler/ir/BindlessBindings.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -35,6 +37,7 @@ struct ModuleScan {
 	std::vector<uint32_t> image_read;     // image variables read (OpImageRead, atomics)
 	std::vector<uint32_t> storage_vars;   // StorageBuffer variables
 	std::unordered_map<uint32_t, uint32_t> binding_of; // variable -> binding number
+	std::vector<uint32_t>                  bindless_vars; // variables of set 1
 	uint32_t              halves = 0;     // pairs of half conversions replaced
 	bool                  has_discard = false;
 	bool                  has_array_length = false;
@@ -350,6 +353,9 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 				break;
 			case spv::OpDecorate:
 				if (count == 4 && w[2] == spv::DecorationBinding) s.binding_of[w[1]] = w[3];
+				if (count == 4 && w[2] == spv::DecorationDescriptorSet && w[3] == IR::BindlessDescriptorSet) {
+					s.bindless_vars.push_back(w[1]);
+				}
 				if (count == 4 && w[2] == spv::DecorationBuiltIn &&
 				    (w[3] == spv::BuiltInBaryCoordKHR || w[3] == spv::BuiltInBaryCoordNoPerspKHR)) {
 					bary.push_back(w[1]);
@@ -716,7 +722,8 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			                         : static_cast<Kind>(binding->second % KindCount);
 			writes |= var == BdaVar || storage;
 			guest_writes |= var == BdaVar ||
-			                (storage && kind != Kind::MipStats && kind != Kind::FaultBuffer);
+			                (storage && kind != Kind::MipStats && kind != Kind::FaultBuffer &&
+			                 std::ranges::find(first.bindless_vars, var) == first.bindless_vars.end());
 		}
 		scan_options.near_unchecked = !guest_writes && (flags & ShaderFlagNearUnchecked) != 0;
 		scan_options.constant_reads = !writes && (flags & ShaderFlagConstantReads) != 0;
@@ -786,9 +793,25 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		uint32_t slot = 0;
 		std::map<uint32_t, uint32_t> slot_of; // set 0 binding -> first slot
 		for (const auto& item: items) {
-			if (item.set != 0) {
+			if (item.set == IR::BindlessDescriptorSet && item.binding <= IR::BindlessRuntimeRequests &&
+			    item.binding != IR::BindlessSamplers) {
+				// Bindless images: outside the argument buffer, each binding a buffer of its own
+				// (an image array is a buffer of resource ids).
+				if (!refl.uses_bindless) compiler.add_discrete_descriptor_set(item.set);
 				refl.uses_bindless = true;
-				result.error       = "bindless set";
+				spirv_cross::MSLResourceBinding b;
+				b.stage      = model;
+				b.basetype   = item.base;
+				b.desc_set   = item.set;
+				b.binding    = item.binding;
+				b.count      = item.cls == SlotClass::Buffer ? 1 : 0; // 0: a runtime array
+				b.msl_buffer = b.msl_texture = b.msl_sampler = BindlessBufferIndex + item.binding;
+				compiler.add_msl_resource_binding(b);
+				continue;
+			}
+			if (item.set != 0) {
+				result.error = "descriptor set " + std::to_string(item.set) + " binding " +
+				               std::to_string(item.binding);
 				return result;
 			}
 			const auto kind  = static_cast<Kind>(item.binding % KindCount);
@@ -920,7 +943,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			if (body != std::string::npos) {
 				std::string lines;
 				for (const auto& item: items) {
-					if (item.cls != SlotClass::Buffer) continue;
+					if (item.cls != SlotClass::Buffer || item.set != 0) continue;
 					// An 8/16/64-bit view of `buffers` has a name of its own, without the prefix.
 					const auto plain = compiler.get_name(item.id) + "BufferSize";
 					for (const auto& token: {"spvDescriptorSet0_" + plain, plain}) {

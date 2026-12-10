@@ -4,6 +4,7 @@
 
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -43,8 +44,9 @@ void SetupCodegen() {
 	// image atomics are not affected ("skip" would refuse those too).
 	::setenv("KYTY_ATOMIC64_IMAGE", "skipbuf", 0);
 	Recompiler::SetHostNativeHalf(false);
-	// psm_bind has no descriptor set 1. A title that needs bindless images (Rayman) needs both.
-	Recompiler::IR::SetBindlessImagesEnabled(false);
+	// Bindless images (descriptor set 1, psm_bindless.h): NPS5_PSM_BINDLESS=1. Off: a program that
+	// needs them is refused.
+	Recompiler::IR::SetBindlessImagesEnabled(BindlessEnabled());
 	// Every buffer access is bounds-checked by the shader itself (psm_spirv's sizes table).
 	Spirv::SetHostBufferRobustness({});
 	Spirv::SetHostBufferPairAtomics(false);
