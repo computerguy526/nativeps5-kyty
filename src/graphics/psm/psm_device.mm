@@ -156,7 +156,11 @@ void PerfLine() {
 		return;
 	}
 	const uint32_t frames = static_cast<uint32_t>(g.presents - g.last_perf_presents);
-	if (frames < static_cast<uint32_t>(EnvInt("NPS5_PSM_PERF_EVERY", 300))) {
+	// 300 presents, or 20 s of fewer (a slow title).
+	static const auto every   = static_cast<uint32_t>(EnvInt("NPS5_PSM_PERF_EVERY", 300));
+	static const auto seconds = static_cast<uint64_t>(EnvInt("NPS5_PSM_PERF_S", 20));
+	if (frames < every && (frames < 10 || seconds == 0 ||
+	                       now - g.last_perf_ns < seconds * 1'000'000'000ull)) {
 		return;
 	}
 	const double wall_ms = static_cast<double>(now - g.last_perf_ns) / 1e6 / frames;
@@ -206,7 +210,7 @@ void PerfLine() {
 		                 ? reinterpret_cast<const uint32_t*>(Sync::GdsData())[16382]
 		                 : 0u);
 	}
-	char line[1024];
+	char line[2048];
 	if (FormatPassStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] pass: %s\n", line);
 	}
