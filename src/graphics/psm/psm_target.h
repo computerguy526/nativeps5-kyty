@@ -144,9 +144,10 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 [[nodiscard]] bool IsMetadataRange(uint64_t address, uint64_t size);
 
 #ifdef __OBJC__
-// A draw about to be encoded samples this texture (TextureRef::base): ends the open pass when it is
-// one of the pass's attachments and the pass has written it (feedback loop), so the sample sees
-// the writes.
+// A draw or dispatch about to be encoded samples this texture (TextureRef::base; before its
+// encoder is asked for): makes a pending fast clear of it, and ends the open pass when it is one of
+// the pass's attachments and the pass has written it (feedback loop), so the sample sees the
+// writes.
 void NoteSampled(id<MTLTexture> base);
 
 // psmlead, at a flip: the texture with the contents of video-out buffer `address`. nil: never
@@ -158,7 +159,7 @@ id<MTLTexture> FindFlipSource(uint64_t address, uint32_t width, uint32_t height)
 
 struct TargetCounters {
 	uint64_t meta_clears = 0, meta_writes = 0, eliminates = 0, resolves = 0, depth_copies = 0,
-	         unsupported = 0, feedback_breaks = 0, flip_misses = 0;
+	         unsupported = 0, feedback_breaks = 0, flip_misses = 0, sampled_clears = 0;
 };
 [[nodiscard]] TargetCounters GetTargetCounters();
 

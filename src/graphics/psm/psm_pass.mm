@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <unordered_map>
 
 static_assert(static_cast<unsigned>(MTLPixelFormatDepth16Unorm) ==
               Libs::Graphics::Psm::PixelDepth16Unorm);
@@ -64,6 +65,14 @@ bool SameTarget(const Attached& open, const SurfaceDesc& surface, uint32_t mip, 
 	       t.width >= surface.width && t.height >= surface.height &&
 	       t.sampleCount == surface.samples;
 }
+
+// Colour targets with DCC/CMASK by texture: a fast clear can be pending when something samples one
+// that no draw bound since (MaterializePendingClear).
+struct ClearableTarget {
+	ColorAttachment color;
+	uint32_t        slot = 0;
+};
+std::unordered_map<const void*, ClearableTarget> g_clearable;
 
 // Whether the open pass can take a draw with these targets; `why` otherwise.
 bool CanContinue(const PassInfo& pass, EndReason& why) {
@@ -249,6 +258,12 @@ bool Begin(const PassInfo& pass) {
 				return false;
 			}
 			RegisterMeta(c.meta, c.surface.volume ? c.surface.depth : c.surface.layers);
+			if (c.meta.kind != MetaKind::None) {
+				if (g_clearable.size() > 512) {
+					g_clearable.clear();
+				}
+				g_clearable[(__bridge const void*)textures[slot]] = {c, slot};
+			}
 		}
 	}
 	const auto& d = pass.depth;
@@ -444,8 +459,30 @@ void NoteDrawEncoded(const PassInfo& pass) {
 	(void)pass;
 }
 
+// A pass that only clears, when a fast clear of this texture is pending.
+static void MaterializePendingClear(id<MTLTexture> base) {
+	if (!AnyMetaClearPending()) {
+		return;
+	}
+	const auto it = g_clearable.find((__bridge const void*)base);
+	if (it == g_clearable.end()) {
+		return;
+	}
+	const auto color = it->second.color;
+	if (!MetaClearPending(color.meta, color.base_layer, color.layer_count) ||
+	    FindSurface(color.surface.address) != base) {
+		return;
+	}
+	ClearTarget(color);
+	MutableTargetCounters().sampled_clears++;
+}
+
 void NoteSampled(id<MTLTexture> base) {
-	if (!g_pass.open || base == nil) {
+	if (base == nil) {
+		return;
+	}
+	MaterializePendingClear(base);
+	if (!g_pass.open) {
 		return;
 	}
 	// An attachment can be the sRGB twin view of the texture.

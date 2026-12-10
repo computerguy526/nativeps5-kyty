@@ -448,7 +448,21 @@ PSM_TEST(fast_clear_pass_readback) {
 		// Fast-clear eliminate with nothing pending: consumed, no pass.
 		hw.SetColorControl({2, 0xcc});
 		PSM_CHECK(ConsumeTargetOp(hw));
-		EndPass(EndReason::Blit);
+		// Sampled before any draw binds it again: the pending clear is made first.
+		hw.SetColorControl({1, 0xcc});
+		rt.clear_word0.word0 = 0xff112233u;
+		Set(hw, 0, rt);
+		(void)BeginOrContinue(BuildPass(hw));
+		EndPass(EndReason::Other);
+		(void)BeginOrContinue(BuildPass(hw));
+		NoteMetadataWrite(0x700000, 0x10000, true, 0);
+		const int begins = g_begins;
+		NoteSampled(FindSurface(0x100000));
+		PSM_EQ(g_begins, begins + 1);
+		PSM_CHECK(!PassOpen());
+		NoteSampled(FindSurface(0x100000));
+		PSM_EQ(g_begins, begins + 1);
+		PSM_EQ(GetTargetCounters().sampled_clears, 1u);
 		[BlitEncoder() copyFromTexture:FindFlipSource(0x100000, 64, 64)
 		                   sourceSlice:0
 		                   sourceLevel:0
@@ -463,9 +477,9 @@ PSM_TEST(fast_clear_pass_readback) {
 		g_cb   = nil;
 	}));
 	const auto* px = static_cast<const uint32_t*>(out.contents);
-	PSM_EQ(px[0], 0xff336699u);
-	PSM_EQ(px[64 * 64 - 1], 0xff336699u);
-	PSM_EQ(GetTargetCounters().meta_clears, 1u);
+	PSM_EQ(px[0], 0xff112233u);
+	PSM_EQ(px[64 * 64 - 1], 0xff112233u);
+	PSM_EQ(GetTargetCounters().meta_clears, 2u);
 	PSM_CHECK(g_written[0x100000] >= 2);
 }
 

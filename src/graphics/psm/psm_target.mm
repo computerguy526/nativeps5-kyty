@@ -731,6 +731,24 @@ bool TakeColorClear(const ColorAttachment& color, double out[4]) {
 	return decoded;
 }
 
+bool AnyMetaClearPending() {
+	return g_armed != 0;
+}
+
+void ClearTarget(const ColorAttachment& color) {
+	PassInfo pass;
+	pass.color[0]         = color;
+	pass.color_mask       = 1u;
+	pass.width            = std::max(color.surface.width >> color.mip, 1u);
+	pass.height           = std::max(color.surface.height >> color.mip, 1u);
+	pass.layers           = color.layer_count;
+	pass.formats.color[0] = color.pixel_format;
+	pass.formats.samples  = static_cast<uint8_t>(color.surface.samples);
+	pass.formats.layered  = pass.layers > 1 ? 1 : 0;
+	(void)BeginOrContinue(pass);
+	EndPass(EndReason::Clear);
+}
+
 // --- colour/depth block operations ---------------------------------------------------------------
 
 namespace {
@@ -750,19 +768,9 @@ void Eliminate(const HW::Context& hw) {
 		if (!MetaClearPending(color.meta, color.base_layer, color.layer_count)) {
 			continue;
 		}
-		// The open pass takes the clear when the target's next draw begins one; this makes the
-		// clear visible to anything that samples the target before that.
-		PassInfo pass;
-		pass.color[slot]         = color;
-		pass.color_mask          = 1u << slot;
-		pass.width               = std::max(color.surface.width >> color.mip, 1u);
-		pass.height              = std::max(color.surface.height >> color.mip, 1u);
-		pass.layers              = color.layer_count;
-		pass.formats.color[slot] = color.pixel_format;
-		pass.formats.samples     = static_cast<uint8_t>(color.surface.samples);
-		pass.formats.layered     = pass.layers > 1 ? 1 : 0;
-		(void)BeginOrContinue(pass);
-		EndPass(EndReason::Clear);
+		// The target's next pass would take the clear; this makes it visible to anything that
+		// samples the target before that.
+		ClearTarget(color);
 		g_counters.eliminates++;
 	}
 }

@@ -22,6 +22,10 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 // The same for a colour target, decoded. False: no clear (or one with no decodable colour).
 bool TakeColorClear(const ColorAttachment& color, double out[4]);
 
+[[nodiscard]] bool AnyMetaClearPending();
+// A pass that only takes the target's pending clear.
+void ClearTarget(const ColorAttachment& color);
+
 bool DecodeClearWords(Prospero::BufferFormat format, uint32_t word0, uint32_t word1, double out[4]);
 bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8_t code,
                    double out[4]);
