@@ -7,2899 +7,3048 @@
 	.weak_definition __ZN4Libs2Vr17OpenXrGetHeadPoseEv
 	.p2align 2
 __ZN4Libs2Vr17OpenXrGetHeadPoseEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s0@PAGE
 	add x0, x0, Lpsm_s0@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs2Vr19OpenXrGetControllerEi
 	.weak_definition __ZN4Libs2Vr19OpenXrGetControllerEi
 	.p2align 2
 __ZN4Libs2Vr19OpenXrGetControllerEi:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s1@PAGE
 	add x0, x0, Lpsm_s1@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency10EndCpuFlipEy
 	.weak_definition __ZN4Libs8Graphics10LowLatency10EndCpuFlipEy
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency10EndCpuFlipEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s2@PAGE
 	add x0, x0, Lpsm_s2@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency12BeginCpuFlipEv
 	.weak_definition __ZN4Libs8Graphics10LowLatency12BeginCpuFlipEv
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency12BeginCpuFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s3@PAGE
 	add x0, x0, Lpsm_s3@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency14AfterDcbSubmitEv
 	.weak_definition __ZN4Libs8Graphics10LowLatency14AfterDcbSubmitEv
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency14AfterDcbSubmitEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s4@PAGE
 	add x0, x0, Lpsm_s4@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv
 	.weak_definition __ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s5@PAGE
 	add x0, x0, Lpsm_s5@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency16TakeCpuFlipFrameEv
 	.weak_definition __ZN4Libs8Graphics10LowLatency16TakeCpuFlipFrameEv
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency16TakeCpuFlipFrameEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s6@PAGE
 	add x0, x0, Lpsm_s6@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency17OnGpuFlipReservedEv
 	.weak_definition __ZN4Libs8Graphics10LowLatency17OnGpuFlipReservedEv
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency17OnGpuFlipReservedEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s7@PAGE
 	add x0, x0, Lpsm_s7@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics10LowLatency19SetNextPresentFrameEy
 	.weak_definition __ZN4Libs8Graphics10LowLatency19SetNextPresentFrameEy
 	.p2align 2
 __ZN4Libs8Graphics10LowLatency19SetNextPresentFrameEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s8@PAGE
 	add x0, x0, Lpsm_s8@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache12AdvanceFrameEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache12AdvanceFrameEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache12AdvanceFrameEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s9@PAGE
 	add x0, x0, Lpsm_s9@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache12BdaFenceModeEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache12BdaFenceModeEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache12BdaFenceModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s10@PAGE
 	add x0, x0, Lpsm_s10@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache12WatchCpValueEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache12WatchCpValueEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache12WatchCpValueEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s11@PAGE
 	add x0, x0, Lpsm_s11@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache13BdaLazyAtFlipEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache13BdaLazyAtFlipEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache13BdaLazyAtFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s12@PAGE
 	add x0, x0, Lpsm_s12@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache13GpuFillSourceEyPN2vk6BufferEPy
 	.weak_definition __ZN4Libs8Graphics11BufferCache13GpuFillSourceEyPN2vk6BufferEPy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache13GpuFillSourceEyPN2vk6BufferEPy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s13@PAGE
 	add x0, x0, Lpsm_s13@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache16CpValueUnwrittenEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache16CpValueUnwrittenEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache16CpValueUnwrittenEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s14@PAGE
 	add x0, x0, Lpsm_s14@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache16HasGpuDirtyBytesEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache16HasGpuDirtyBytesEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache16HasGpuDirtyBytesEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s15@PAGE
 	add x0, x0, Lpsm_s15@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache17TryCpWriteThroughEyPKvy
 	.weak_definition __ZN4Libs8Graphics11BufferCache17TryCpWriteThroughEyPKvy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache17TryCpWriteThroughEyPKvy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s16@PAGE
 	add x0, x0, Lpsm_s16@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache18SettleRefusedPagesENSt3__14spanIKyLm18446744073709551615EEEbj
 	.weak_definition __ZN4Libs8Graphics11BufferCache18SettleRefusedPagesENSt3__14spanIKyLm18446744073709551615EEEbj
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache18SettleRefusedPagesENSt3__14spanIKyLm18446744073709551615EEEbj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s17@PAGE
 	add x0, x0, Lpsm_s17@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache19IsRegionGpuModifiedEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache19IsRegionGpuModifiedEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache19IsRegionGpuModifiedEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s18@PAGE
 	add x0, x0, Lpsm_s18@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache19IssueEagerReadbacksEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache19IssueEagerReadbacksEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache19IssueEagerReadbacksEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s19@PAGE
 	add x0, x0, Lpsm_s19@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache20BdaFenceFlipGateModeEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache20BdaFenceFlipGateModeEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache20BdaFenceFlipGateModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s20@PAGE
 	add x0, x0, Lpsm_s20@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache20InplaceBeforeCpWriteEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache20InplaceBeforeCpWriteEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache20InplaceBeforeCpWriteEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s21@PAGE
 	add x0, x0, Lpsm_s21@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache21BdaLazyLabelMustDeferEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache21BdaLazyLabelMustDeferEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache21BdaLazyLabelMustDeferEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s22@PAGE
 	add x0, x0, Lpsm_s22@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache21CpWriteThroughEnabledEv
 	.weak_definition __ZN4Libs8Graphics11BufferCache21CpWriteThroughEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache21CpWriteThroughEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s23@PAGE
 	add x0, x0, Lpsm_s23@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache21GpuDirtyMirrorMatchesEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache21GpuDirtyMirrorMatchesEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache21GpuDirtyMirrorMatchesEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s24@PAGE
 	add x0, x0, Lpsm_s24@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache21TakeEagerFlushRequestEb
 	.weak_definition __ZN4Libs8Graphics11BufferCache21TakeEagerFlushRequestEb
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache21TakeEagerFlushRequestEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s25@PAGE
 	add x0, x0, Lpsm_s25@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb
 	.weak_definition __ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s26@PAGE
 	add x0, x0, Lpsm_s26@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCache23WaitBackingPublicationsEyy
 	.weak_definition __ZN4Libs8Graphics11BufferCache23WaitBackingPublicationsEyy
 	.p2align 2
 __ZN4Libs8Graphics11BufferCache23WaitBackingPublicationsEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s27@PAGE
 	add x0, x0, Lpsm_s27@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_12TextureCacheE
 	.weak_definition __ZN4Libs8Graphics11BufferCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_12TextureCacheE
 	.p2align 2
 __ZN4Libs8Graphics11BufferCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_12TextureCacheE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s28@PAGE
 	add x0, x0, Lpsm_s28@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11BufferCacheD1Ev
 	.weak_definition __ZN4Libs8Graphics11BufferCacheD1Ev
 	.p2align 2
 __ZN4Libs8Graphics11BufferCacheD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s29@PAGE
 	add x0, x0, Lpsm_s29@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex11BecomeOwnerEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex11BecomeOwnerEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex11BecomeOwnerEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s30@PAGE
 	add x0, x0, Lpsm_s30@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex11ResignOwnerEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex11ResignOwnerEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex11ResignOwnerEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s31@PAGE
 	add x0, x0, Lpsm_s31@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex13OwnerLockSlowEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex13OwnerLockSlowEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex13OwnerLockSlowEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s32@PAGE
 	add x0, x0, Lpsm_s32@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex13RequesterLockEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex13RequesterLockEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex13RequesterLockEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s33@PAGE
 	add x0, x0, Lpsm_s33@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex15OwnerUnlockSlowEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex15OwnerUnlockSlowEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex15OwnerUnlockSlowEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s34@PAGE
 	add x0, x0, Lpsm_s34@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RenderMutex15RequesterUnlockEv
 	.weak_definition __ZN4Libs8Graphics11RenderMutex15RequesterUnlockEv
 	.p2align 2
 __ZN4Libs8Graphics11RenderMutex15RequesterUnlockEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s35@PAGE
 	add x0, x0, Lpsm_s35@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace10OnDispatchEjRKNS0_2HW17ComputeShaderInfoEjjjj
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace10OnDispatchEjRKNS0_2HW17ComputeShaderInfoEjjjj
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace10OnDispatchEjRKNS0_2HW17ComputeShaderInfoEjjjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s36@PAGE
 	add x0, x0, Lpsm_s36@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace12OnSubmissionEjyNSt3__14spanIKjLm18446744073709551615EEES5_
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace12OnSubmissionEjyNSt3__14spanIKjLm18446744073709551615EEES5_
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace12OnSubmissionEjyNSt3__14spanIKjLm18446744073709551615EEES5_:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s37@PAGE
 	add x0, x0, Lpsm_s37@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace14NoteDrawPacketEPKv
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace14NoteDrawPacketEPKv
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace14NoteDrawPacketEPKv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s38@PAGE
 	add x0, x0, Lpsm_s38@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace14TakeDrawPacketEv
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace14TakeDrawPacketEv
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace14TakeDrawPacketEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s39@PAGE
 	add x0, x0, Lpsm_s39@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace15OnFrameBoundaryEv
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace15OnFrameBoundaryEv
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace15OnFrameBoundaryEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s40@PAGE
 	add x0, x0, Lpsm_s40@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace16OnIndirectBufferENSt3__14spanIKjLm18446744073709551615EEEb
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace16OnIndirectBufferENSt3__14spanIKjLm18446744073709551615EEEb
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace16OnIndirectBufferENSt3__14spanIKjLm18446744073709551615EEEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s41@PAGE
 	add x0, x0, Lpsm_s41@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace16OnUnpreparedDrawEv
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace16OnUnpreparedDrawEv
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace16OnUnpreparedDrawEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s42@PAGE
 	add x0, x0, Lpsm_s42@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics11RepeatTrace7EnabledEv
 	.weak_definition __ZN4Libs8Graphics11RepeatTrace7EnabledEv
 	.p2align 2
 __ZN4Libs8Graphics11RepeatTrace7EnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s43@PAGE
 	add x0, x0, Lpsm_s43@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12SamplerCache12NextInstanceEv
 	.weak_definition __ZN4Libs8Graphics12SamplerCache12NextInstanceEv
 	.p2align 2
 __ZN4Libs8Graphics12SamplerCache12NextInstanceEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s44@PAGE
 	add x0, x0, Lpsm_s44@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12SamplerCacheD1Ev
 	.weak_definition __ZN4Libs8Graphics12SamplerCacheD1Ev
 	.p2align 2
 __ZN4Libs8Graphics12SamplerCacheD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s45@PAGE
 	add x0, x0, Lpsm_s45@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12StreamBuffer3MapEyyb
 	.weak_definition __ZN4Libs8Graphics12StreamBuffer3MapEyyb
 	.p2align 2
 __ZN4Libs8Graphics12StreamBuffer3MapEyyb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s46@PAGE
 	add x0, x0, Lpsm_s46@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12StreamBuffer6CommitEv
 	.weak_definition __ZN4Libs8Graphics12StreamBuffer6CommitEv
 	.p2align 2
 __ZN4Libs8Graphics12StreamBuffer6CommitEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s47@PAGE
 	add x0, x0, Lpsm_s47@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCache11RunNanScrubEv
 	.weak_definition __ZN4Libs8Graphics12TextureCache11RunNanScrubEv
 	.p2align 2
 __ZN4Libs8Graphics12TextureCache11RunNanScrubEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s48@PAGE
 	add x0, x0, Lpsm_s48@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCache19IsRegionGpuModifiedEyy
 	.weak_definition __ZN4Libs8Graphics12TextureCache19IsRegionGpuModifiedEyy
 	.p2align 2
 __ZN4Libs8Graphics12TextureCache19IsRegionGpuModifiedEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s49@PAGE
 	add x0, x0, Lpsm_s49@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCache23IsRegionGpuOwnedForReadEyy
 	.weak_definition __ZN4Libs8Graphics12TextureCache23IsRegionGpuOwnedForReadEyy
 	.p2align 2
 __ZN4Libs8Graphics12TextureCache23IsRegionGpuOwnedForReadEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s50@PAGE
 	add x0, x0, Lpsm_s50@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCache29ReleaseSupersededGpuOwnershipEv
 	.weak_definition __ZN4Libs8Graphics12TextureCache29ReleaseSupersededGpuOwnershipEv
 	.p2align 2
 __ZN4Libs8Graphics12TextureCache29ReleaseSupersededGpuOwnershipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s51@PAGE
 	add x0, x0, Lpsm_s51@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_11BufferCacheE
 	.weak_definition __ZN4Libs8Graphics12TextureCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_11BufferCacheE
 	.p2align 2
 __ZN4Libs8Graphics12TextureCacheC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerERNS0_11BufferCacheE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s52@PAGE
 	add x0, x0, Lpsm_s52@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics12TextureCacheD1Ev
 	.weak_definition __ZN4Libs8Graphics12TextureCacheD1Ev
 	.p2align 2
 __ZN4Libs8Graphics12TextureCacheD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s53@PAGE
 	add x0, x0, Lpsm_s53@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13BindlessTableC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerE
 	.weak_definition __ZN4Libs8Graphics13BindlessTableC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerE
 	.p2align 2
 __ZN4Libs8Graphics13BindlessTableC1ERNS0_14GraphicContextERNS0_16CommandSchedulerERNS0_11PageManagerE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s54@PAGE
 	add x0, x0, Lpsm_s54@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13BindlessTableD1Ev
 	.weak_definition __ZN4Libs8Graphics13BindlessTableD1Ev
 	.p2align 2
 __ZN4Libs8Graphics13BindlessTableD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s55@PAGE
 	add x0, x0, Lpsm_s55@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13EopTimestamps11OnGuestFlipEv
 	.weak_definition __ZN4Libs8Graphics13EopTimestamps11OnGuestFlipEv
 	.p2align 2
 __ZN4Libs8Graphics13EopTimestamps11OnGuestFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s56@PAGE
 	add x0, x0, Lpsm_s56@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13EopTimestamps7GetModeEv
 	.weak_definition __ZN4Libs8Graphics13EopTimestamps7GetModeEv
 	.p2align 2
 __ZN4Libs8Graphics13EopTimestamps7GetModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s57@PAGE
 	add x0, x0, Lpsm_s57@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13GpuOpProfiler11OnGuestFlipEv
 	.weak_definition __ZN4Libs8Graphics13GpuOpProfiler11OnGuestFlipEv
 	.p2align 2
 __ZN4Libs8Graphics13GpuOpProfiler11OnGuestFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s58@PAGE
 	add x0, x0, Lpsm_s58@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13GpuOpProfiler6Detail10CountFlushENS1_10FlushCauseE
 	.weak_definition __ZN4Libs8Graphics13GpuOpProfiler6Detail10CountFlushENS1_10FlushCauseE
 	.p2align 2
 __ZN4Libs8Graphics13GpuOpProfiler6Detail10CountFlushENS1_10FlushCauseE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s59@PAGE
 	add x0, x0, Lpsm_s59@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13GpuOpProfiler6Detail8LinkSiteERNS1_4SiteE
 	.weak_definition __ZN4Libs8Graphics13GpuOpProfiler6Detail8LinkSiteERNS1_4SiteE
 	.p2align 2
 __ZN4Libs8Graphics13GpuOpProfiler6Detail8LinkSiteERNS1_4SiteE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s60@PAGE
 	add x0, x0, Lpsm_s60@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13NoteCubeFrameEv
 	.weak_definition __ZN4Libs8Graphics13NoteCubeFrameEv
 	.p2align 2
 __ZN4Libs8Graphics13NoteCubeFrameEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s61@PAGE
 	add x0, x0, Lpsm_s61@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13PipelineCache19WaitRtKernelsAtFlipEv
 	.weak_definition __ZN4Libs8Graphics13PipelineCache19WaitRtKernelsAtFlipEv
 	.p2align 2
 __ZN4Libs8Graphics13PipelineCache19WaitRtKernelsAtFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s62@PAGE
 	add x0, x0, Lpsm_s62@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13PipelineCache4SaveEv
 	.weak_definition __ZN4Libs8Graphics13PipelineCache4SaveEv
 	.p2align 2
 __ZN4Libs8Graphics13PipelineCache4SaveEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s63@PAGE
 	add x0, x0, Lpsm_s63@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13PipelineCacheC1ERNS0_14GraphicContextE
 	.weak_definition __ZN4Libs8Graphics13PipelineCacheC1ERNS0_14GraphicContextE
 	.p2align 2
 __ZN4Libs8Graphics13PipelineCacheC1ERNS0_14GraphicContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s64@PAGE
 	add x0, x0, Lpsm_s64@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13PipelineCacheD1Ev
 	.weak_definition __ZN4Libs8Graphics13PipelineCacheD1Ev
 	.p2align 2
 __ZN4Libs8Graphics13PipelineCacheD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s65@PAGE
 	add x0, x0, Lpsm_s65@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics13RenderDocInitEv
 	.weak_definition __ZN4Libs8Graphics13RenderDocInitEv
 	.p2align 2
 __ZN4Libs8Graphics13RenderDocInitEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s66@PAGE
 	add x0, x0, Lpsm_s66@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14DescriptorHeapC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE
 	.weak_definition __ZN4Libs8Graphics14DescriptorHeapC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE
 	.p2align 2
 __ZN4Libs8Graphics14DescriptorHeapC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s67@PAGE
 	add x0, x0, Lpsm_s67@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14DescriptorHeapD1Ev
 	.weak_definition __ZN4Libs8Graphics14DescriptorHeapD1Ev
 	.p2align 2
 __ZN4Libs8Graphics14DescriptorHeapD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s68@PAGE
 	add x0, x0, Lpsm_s68@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy
 	.weak_definition __ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy
 	.p2align 2
 __ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s69@PAGE
 	add x0, x0, Lpsm_s69@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutor11ProcessPssrERNS0_13CommandBufferERKNS0_4Pssr7RequestE
 	.weak_definition __ZN4Libs8Graphics14RenderExecutor11ProcessPssrERNS0_13CommandBufferERKNS0_4Pssr7RequestE
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutor11ProcessPssrERNS0_13CommandBufferERKNS0_4Pssr7RequestE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s70@PAGE
 	add x0, x0, Lpsm_s70@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutor17SyncBindlessHeapsEv
 	.weak_definition __ZN4Libs8Graphics14RenderExecutor17SyncBindlessHeapsEv
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutor17SyncBindlessHeapsEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s71@PAGE
 	add x0, x0, Lpsm_s71@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutor20IndirectThreadsOnGpuEv
 	.weak_definition __ZN4Libs8Graphics14RenderExecutor20IndirectThreadsOnGpuEv
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutor20IndirectThreadsOnGpuEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s72@PAGE
 	add x0, x0, Lpsm_s72@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv
 	.weak_definition __ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s73@PAGE
 	add x0, x0, Lpsm_s73@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutorC1ERNS0_13RenderContextE
 	.weak_definition __ZN4Libs8Graphics14RenderExecutorC1ERNS0_13RenderContextE
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutorC1ERNS0_13RenderContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s74@PAGE
 	add x0, x0, Lpsm_s74@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics14RenderExecutorD1Ev
 	.weak_definition __ZN4Libs8Graphics14RenderExecutorD1Ev
 	.p2align 2
 __ZN4Libs8Graphics14RenderExecutorD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s75@PAGE
 	add x0, x0, Lpsm_s75@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15CommandRecorderD1Ev
 	.weak_definition __ZN4Libs8Graphics15CommandRecorderD1Ev
 	.p2align 2
 __ZN4Libs8Graphics15CommandRecorderD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s76@PAGE
 	add x0, x0, Lpsm_s76@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15LodStatsCounter6ReportEyjj
 	.weak_definition __ZN4Libs8Graphics15LodStatsCounter6ReportEyjj
 	.p2align 2
 __ZN4Libs8Graphics15LodStatsCounter6ReportEyjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s77@PAGE
 	add x0, x0, Lpsm_s77@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15LodStatsCounterC1ERNS0_13RenderContextE
 	.weak_definition __ZN4Libs8Graphics15LodStatsCounterC1ERNS0_13RenderContextE
 	.p2align 2
 __ZN4Libs8Graphics15LodStatsCounterC1ERNS0_13RenderContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s78@PAGE
 	add x0, x0, Lpsm_s78@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15LodStatsCounterD1Ev
 	.weak_definition __ZN4Libs8Graphics15LodStatsCounterD1Ev
 	.p2align 2
 __ZN4Libs8Graphics15LodStatsCounterD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s79@PAGE
 	add x0, x0, Lpsm_s79@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15MasterSemaphoreC1ERNS0_14GraphicContextEb
 	.weak_definition __ZN4Libs8Graphics15MasterSemaphoreC1ERNS0_14GraphicContextEb
 	.p2align 2
 __ZN4Libs8Graphics15MasterSemaphoreC1ERNS0_14GraphicContextEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s80@PAGE
 	add x0, x0, Lpsm_s80@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15MasterSemaphoreD1Ev
 	.weak_definition __ZN4Libs8Graphics15MasterSemaphoreD1Ev
 	.p2align 2
 __ZN4Libs8Graphics15MasterSemaphoreD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s81@PAGE
 	add x0, x0, Lpsm_s81@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15StreamCopyDefer14NoteGuestWriteEyy
 	.weak_definition __ZN4Libs8Graphics15StreamCopyDefer14NoteGuestWriteEyy
 	.p2align 2
 __ZN4Libs8Graphics15StreamCopyDefer14NoteGuestWriteEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s82@PAGE
 	add x0, x0, Lpsm_s82@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15StreamCopyDefer16NoteGpuOnlyWriteEyy
 	.weak_definition __ZN4Libs8Graphics15StreamCopyDefer16NoteGpuOnlyWriteEyy
 	.p2align 2
 __ZN4Libs8Graphics15StreamCopyDefer16NoteGpuOnlyWriteEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s83@PAGE
 	add x0, x0, Lpsm_s83@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15StreamCopyDefer17NoteFrameBoundaryEv
 	.weak_definition __ZN4Libs8Graphics15StreamCopyDefer17NoteFrameBoundaryEv
 	.p2align 2
 __ZN4Libs8Graphics15StreamCopyDefer17NoteFrameBoundaryEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s84@PAGE
 	add x0, x0, Lpsm_s84@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics15StreamCopyDefer23LabelWaitsForHostCopiesEv
 	.weak_definition __ZN4Libs8Graphics15StreamCopyDefer23LabelWaitsForHostCopiesEv
 	.p2align 2
 __ZN4Libs8Graphics15StreamCopyDefer23LabelWaitsForHostCopiesEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s85@PAGE
 	add x0, x0, Lpsm_s85@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16CommandScheduler11CommandPoolC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE
 	.weak_definition __ZN4Libs8Graphics16CommandScheduler11CommandPoolC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE
 	.p2align 2
 __ZN4Libs8Graphics16CommandScheduler11CommandPoolC1ERNS0_14GraphicContextERNS0_15MasterSemaphoreE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s86@PAGE
 	add x0, x0, Lpsm_s86@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16CommandScheduler11CommandPoolD1Ev
 	.weak_definition __ZN4Libs8Graphics16CommandScheduler11CommandPoolD1Ev
 	.p2align 2
 __ZN4Libs8Graphics16CommandScheduler11CommandPoolD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s87@PAGE
 	add x0, x0, Lpsm_s87@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16EopTimestampRing11RecordQueryERKNS0_11CommandSinkE
 	.weak_definition __ZN4Libs8Graphics16EopTimestampRing11RecordQueryERKNS0_11CommandSinkE
 	.p2align 2
 __ZN4Libs8Graphics16EopTimestampRing11RecordQueryERKNS0_11CommandSinkE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s88@PAGE
 	add x0, x0, Lpsm_s88@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16EopTimestampRing12TakeDeferredEjy
 	.weak_definition __ZN4Libs8Graphics16EopTimestampRing12TakeDeferredEjy
 	.p2align 2
 __ZN4Libs8Graphics16EopTimestampRing12TakeDeferredEjy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s89@PAGE
 	add x0, x0, Lpsm_s89@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16EopTimestampRing5QueueEjyyy
 	.weak_definition __ZN4Libs8Graphics16EopTimestampRing5QueueEjyyy
 	.p2align 2
 __ZN4Libs8Graphics16EopTimestampRing5QueueEjyyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s90@PAGE
 	add x0, x0, Lpsm_s90@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16EopTimestampRing7PublishEy
 	.weak_definition __ZN4Libs8Graphics16EopTimestampRing7PublishEy
 	.p2align 2
 __ZN4Libs8Graphics16EopTimestampRing7PublishEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s91@PAGE
 	add x0, x0, Lpsm_s91@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16EopTimestampRingD1Ev
 	.weak_definition __ZN4Libs8Graphics16EopTimestampRingD1Ev
 	.p2align 2
 __ZN4Libs8Graphics16EopTimestampRingD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s92@PAGE
 	add x0, x0, Lpsm_s92@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16GpuTimestampRingD1Ev
 	.weak_definition __ZN4Libs8Graphics16GpuTimestampRingD1Ev
 	.p2align 2
 __ZN4Libs8Graphics16GpuTimestampRingD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s93@PAGE
 	add x0, x0, Lpsm_s93@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16HideSplashScreenEv
 	.weak_definition __ZN4Libs8Graphics16HideSplashScreenEv
 	.p2align 2
 __ZN4Libs8Graphics16HideSplashScreenEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s94@PAGE
 	add x0, x0, Lpsm_s94@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16NativeRayTracingD1Ev
 	.weak_definition __ZN4Libs8Graphics16NativeRayTracingD1Ev
 	.p2align 2
 __ZN4Libs8Graphics16NativeRayTracingD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s95@PAGE
 	add x0, x0, Lpsm_s95@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounter12GetProxyModeEv
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounter12GetProxyModeEv
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounter12GetProxyModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s96@PAGE
 	add x0, x0, Lpsm_s96@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounter12SplitEnabledEv
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounter12SplitEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounter12SplitEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s97@PAGE
 	add x0, x0, Lpsm_s97@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounter19PriorityPublicationEv
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounter19PriorityPublicationEv
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounter19PriorityPublicationEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s98@PAGE
 	add x0, x0, Lpsm_s98@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounter4DumpEy
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounter4DumpEy
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounter4DumpEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s99@PAGE
 	add x0, x0, Lpsm_s99@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounter7EnabledEv
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounter7EnabledEv
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounter7EnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s100@PAGE
 	add x0, x0, Lpsm_s100@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounterC1ERNS0_13RenderContextE
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounterC1ERNS0_13RenderContextE
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounterC1ERNS0_13RenderContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s101@PAGE
 	add x0, x0, Lpsm_s101@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics16OcclusionCounterD1Ev
 	.weak_definition __ZN4Libs8Graphics16OcclusionCounterD1Ev
 	.p2align 2
 __ZN4Libs8Graphics16OcclusionCounterD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s102@PAGE
 	add x0, x0, Lpsm_s102@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics18EopCompletionClock12NoteDeferredEyy
 	.weak_definition __ZN4Libs8Graphics18EopCompletionClock12NoteDeferredEyy
 	.p2align 2
 __ZN4Libs8Graphics18EopCompletionClock12NoteDeferredEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s103@PAGE
 	add x0, x0, Lpsm_s103@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics18EopCompletionClock13DeferredValueEyy
 	.weak_definition __ZN4Libs8Graphics18EopCompletionClock13DeferredValueEyy
 	.p2align 2
 __ZN4Libs8Graphics18EopCompletionClock13DeferredValueEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s104@PAGE
 	add x0, x0, Lpsm_s104@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics18EopCompletionClock5GuestEN2vk9SemaphoreE
 	.weak_definition __ZN4Libs8Graphics18EopCompletionClock5GuestEN2vk9SemaphoreE
 	.p2align 2
 __ZN4Libs8Graphics18EopCompletionClock5GuestEN2vk9SemaphoreE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s105@PAGE
 	add x0, x0, Lpsm_s105@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics18EopCompletionClock5QueueEyyy
 	.weak_definition __ZN4Libs8Graphics18EopCompletionClock5QueueEyyy
 	.p2align 2
 __ZN4Libs8Graphics18EopCompletionClock5QueueEyyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s106@PAGE
 	add x0, x0, Lpsm_s106@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics18EopCompletionClock7PublishEv
 	.weak_definition __ZN4Libs8Graphics18EopCompletionClock7PublishEv
 	.p2align 2
 __ZN4Libs8Graphics18EopCompletionClock7PublishEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s107@PAGE
 	add x0, x0, Lpsm_s107@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics19BarrierBatchEnabledEv
 	.weak_definition __ZN4Libs8Graphics19BarrierBatchEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics19BarrierBatchEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s108@PAGE
 	add x0, x0, Lpsm_s108@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics20NotifyTrophyUnlockedENSt3__117basic_string_viewIcNS1_11char_traitsIcEEEEiNS1_4spanIKSt4byteLm18446744073709551615EEE
 	.weak_definition __ZN4Libs8Graphics20NotifyTrophyUnlockedENSt3__117basic_string_viewIcNS1_11char_traitsIcEEEEiNS1_4spanIKSt4byteLm18446744073709551615EEE
 	.p2align 2
 __ZN4Libs8Graphics20NotifyTrophyUnlockedENSt3__117basic_string_viewIcNS1_11char_traitsIcEEEEiNS1_4spanIKSt4byteLm18446744073709551615EEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s109@PAGE
 	add x0, x0, Lpsm_s109@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics20RenderDocOnGuestFlipERNS0_13RenderContextE
 	.weak_definition __ZN4Libs8Graphics20RenderDocOnGuestFlipERNS0_13RenderContextE
 	.p2align 2
 __ZN4Libs8Graphics20RenderDocOnGuestFlipERNS0_13RenderContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s110@PAGE
 	add x0, x0, Lpsm_s110@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics21QueueSubmissionBrokerD1Ev
 	.weak_definition __ZN4Libs8Graphics21QueueSubmissionBrokerD1Ev
 	.p2align 2
 __ZN4Libs8Graphics21QueueSubmissionBrokerD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s111@PAGE
 	add x0, x0, Lpsm_s111@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics22InitializeSplashScreenERKNSt3__14__fs10filesystem4pathE
 	.weak_definition __ZN4Libs8Graphics22InitializeSplashScreenERKNSt3__14__fs10filesystem4pathE
 	.p2align 2
 __ZN4Libs8Graphics22InitializeSplashScreenERKNSt3__14__fs10filesystem4pathE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s112@PAGE
 	add x0, x0, Lpsm_s112@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics23PipelineCacheGuestReadyEv
 	.weak_definition __ZN4Libs8Graphics23PipelineCacheGuestReadyEv
 	.p2align 2
 __ZN4Libs8Graphics23PipelineCacheGuestReadyEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s113@PAGE
 	add x0, x0, Lpsm_s113@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics23RenderDocRequestCaptureEv
 	.weak_definition __ZN4Libs8Graphics23RenderDocRequestCaptureEv
 	.p2align 2
 __ZN4Libs8Graphics23RenderDocRequestCaptureEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s114@PAGE
 	add x0, x0, Lpsm_s114@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics24GuestSyncBarriersEnabledEv
 	.weak_definition __ZN4Libs8Graphics24GuestSyncBarriersEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics24GuestSyncBarriersEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s115@PAGE
 	add x0, x0, Lpsm_s115@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics24PipelineCacheUe5AtCreateEv
 	.weak_definition __ZN4Libs8Graphics24PipelineCacheUe5AtCreateEv
 	.p2align 2
 __ZN4Libs8Graphics24PipelineCacheUe5AtCreateEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s116@PAGE
 	add x0, x0, Lpsm_s116@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics24TogglePerformanceOverlayEv
 	.weak_definition __ZN4Libs8Graphics24TogglePerformanceOverlayEv
 	.p2align 2
 __ZN4Libs8Graphics24TogglePerformanceOverlayEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s117@PAGE
 	add x0, x0, Lpsm_s117@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics25NativeRayTracingPipelinesD1Ev
 	.weak_definition __ZN4Libs8Graphics25NativeRayTracingPipelinesD1Ev
 	.p2align 2
 __ZN4Libs8Graphics25NativeRayTracingPipelinesD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s118@PAGE
 	add x0, x0, Lpsm_s118@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics25PerformanceOverlayEnabledEv
 	.weak_definition __ZN4Libs8Graphics25PerformanceOverlayEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics25PerformanceOverlayEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s119@PAGE
 	add x0, x0, Lpsm_s119@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics25PipelineCacheSaveForCloseEv
 	.weak_definition __ZN4Libs8Graphics25PipelineCacheSaveForCloseEv
 	.p2align 2
 __ZN4Libs8Graphics25PipelineCacheSaveForCloseEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s120@PAGE
 	add x0, x0, Lpsm_s120@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics25ProcessSystemOverlayInputERK9SDL_Event
 	.weak_definition __ZN4Libs8Graphics25ProcessSystemOverlayInputERK9SDL_Event
 	.p2align 2
 __ZN4Libs8Graphics25ProcessSystemOverlayInputERK9SDL_Event:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s121@PAGE
 	add x0, x0, Lpsm_s121@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics28InitializeSystemOverlayInputEP10SDL_Window
 	.weak_definition __ZN4Libs8Graphics28InitializeSystemOverlayInputEP10SDL_Window
 	.p2align 2
 __ZN4Libs8Graphics28InitializeSystemOverlayInputEP10SDL_Window:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s122@PAGE
 	add x0, x0, Lpsm_s122@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics28PerformanceOverlayRecordFlipEjj
 	.weak_definition __ZN4Libs8Graphics28PerformanceOverlayRecordFlipEjj
 	.p2align 2
 __ZN4Libs8Graphics28PerformanceOverlayRecordFlipEjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s123@PAGE
 	add x0, x0, Lpsm_s123@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics30PrepareNativeRayTracingRuntimeEi
 	.weak_definition __ZN4Libs8Graphics30PrepareNativeRayTracingRuntimeEi
 	.p2align 2
 __ZN4Libs8Graphics30PrepareNativeRayTracingRuntimeEi:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s124@PAGE
 	add x0, x0, Lpsm_s124@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics31TogglePerformanceOverlayDetailsEv
 	.weak_definition __ZN4Libs8Graphics31TogglePerformanceOverlayDetailsEv
 	.p2align 2
 __ZN4Libs8Graphics31TogglePerformanceOverlayDetailsEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s125@PAGE
 	add x0, x0, Lpsm_s125@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics3Psm12SetupCodegenEv
 	.weak_definition __ZN4Libs8Graphics3Psm12SetupCodegenEv
 	.p2align 2
 __ZN4Libs8Graphics3Psm12SetupCodegenEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s126@PAGE
 	add x0, x0, Lpsm_s126@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Dlss17ProbeBinaryImportEPKc
 	.weak_definition __ZN4Libs8Graphics4Dlss17ProbeBinaryImportEPKc
 	.p2align 2
 __ZN4Libs8Graphics4Dlss17ProbeBinaryImportEPKc:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s127@PAGE
 	add x0, x0, Lpsm_s127@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync10AddEqEventERNS0_13RenderContextExiPv
 	.weak_definition __ZN4Libs8Graphics4Sync10AddEqEventERNS0_13RenderContextExiPv
 	.p2align 2
 __ZN4Libs8Graphics4Sync10AddEqEventERNS0_13RenderContextExiPv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s128@PAGE
 	add x0, x0, Lpsm_s128@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync13DeleteEqEventERNS0_13RenderContextExi
 	.weak_definition __ZN4Libs8Graphics4Sync13DeleteEqEventERNS0_13RenderContextExi
 	.p2align 2
 __ZN4Libs8Graphics4Sync13DeleteEqEventERNS0_13RenderContextExi:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s129@PAGE
 	add x0, x0, Lpsm_s129@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync18ReadReferenceClockEv
 	.weak_definition __ZN4Libs8Graphics4Sync18ReadReferenceClockEv
 	.p2align 2
 __ZN4Libs8Graphics4Sync18ReadReferenceClockEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s130@PAGE
 	add x0, x0, Lpsm_s130@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe32EyRNS0_13CommandBufferEPjj
 	.weak_definition __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe32EyRNS0_13CommandBufferEPjj
 	.p2align 2
 __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe32EyRNS0_13CommandBufferEPjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s131@PAGE
 	add x0, x0, Lpsm_s131@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe64EyRNS0_13CommandBufferEPyy
 	.weak_definition __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe64EyRNS0_13CommandBufferEPyy
 	.p2align 2
 __ZN4Libs8Graphics4Sync18WriteAtEndOfPipe64EyRNS0_13CommandBufferEPyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s132@PAGE
 	add x0, x0, Lpsm_s132@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync19PrepareVideoOutFlipERNS0_13CommandBufferEiiix
 	.weak_definition __ZN4Libs8Graphics4Sync19PrepareVideoOutFlipERNS0_13CommandBufferEiiix
 	.p2align 2
 __ZN4Libs8Graphics4Sync19PrepareVideoOutFlipERNS0_13CommandBufferEiiix:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s133@PAGE
 	add x0, x0, Lpsm_s133@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync20ServiceBdaFenceFlipsERNS0_13RenderContextE
 	.weak_definition __ZN4Libs8Graphics4Sync20ServiceBdaFenceFlipsERNS0_13RenderContextE
 	.p2align 2
 __ZN4Libs8Graphics4Sync20ServiceBdaFenceFlipsERNS0_13RenderContextE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s134@PAGE
 	add x0, x0, Lpsm_s134@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync21WriteAtEndOfPipeGds32EyRNS0_13CommandBufferEPjjj
 	.weak_definition __ZN4Libs8Graphics4Sync21WriteAtEndOfPipeGds32EyRNS0_13CommandBufferEPjjj
 	.p2align 2
 __ZN4Libs8Graphics4Sync21WriteAtEndOfPipeGds32EyRNS0_13CommandBufferEPjjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s135@PAGE
 	add x0, x0, Lpsm_s135@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync22CompleteFlipFromRunnerERNS0_13RenderContextEy
 	.weak_definition __ZN4Libs8Graphics4Sync22CompleteFlipFromRunnerERNS0_13RenderContextEy
 	.p2align 2
 __ZN4Libs8Graphics4Sync22CompleteFlipFromRunnerERNS0_13RenderContextEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s136@PAGE
 	add x0, x0, Lpsm_s136@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync24WriteAtEndOfPipeOnlyFlipEyRNS0_13CommandBufferEiiixy
 	.weak_definition __ZN4Libs8Graphics4Sync24WriteAtEndOfPipeOnlyFlipEyRNS0_13CommandBufferEiiixy
 	.p2align 2
 __ZN4Libs8Graphics4Sync24WriteAtEndOfPipeOnlyFlipEyRNS0_13CommandBufferEiiixy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s137@PAGE
 	add x0, x0, Lpsm_s137@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync26TriggerEopEventAtEndOfPipeERNS0_13CommandBufferEij
 	.weak_definition __ZN4Libs8Graphics4Sync26TriggerEopEventAtEndOfPipeERNS0_13CommandBufferEij
 	.p2align 2
 __ZN4Libs8Graphics4Sync26TriggerEopEventAtEndOfPipeERNS0_13CommandBufferEij:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s138@PAGE
 	add x0, x0, Lpsm_s138@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync26WriteAtEndOfPipeWithFlip32EyRNS0_13CommandBufferEPjjiiixy
 	.weak_definition __ZN4Libs8Graphics4Sync26WriteAtEndOfPipeWithFlip32EyRNS0_13CommandBufferEPjjiiixy
 	.p2align 2
 __ZN4Libs8Graphics4Sync26WriteAtEndOfPipeWithFlip32EyRNS0_13CommandBufferEPjjiiixy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s139@PAGE
 	add x0, x0, Lpsm_s139@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt32EyRNS0_13CommandBufferEPjjij
 	.weak_definition __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt32EyRNS0_13CommandBufferEPjjij
 	.p2align 2
 __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt32EyRNS0_13CommandBufferEPjjij:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s140@PAGE
 	add x0, x0, Lpsm_s140@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt64EyRNS0_13CommandBufferEPyyij
 	.weak_definition __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt64EyRNS0_13CommandBufferEPyyij
 	.p2align 2
 __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithInterrupt64EyRNS0_13CommandBufferEPyyij:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s141@PAGE
 	add x0, x0, Lpsm_s141@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack32EyRNS0_13CommandBufferEPjj
 	.weak_definition __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack32EyRNS0_13CommandBufferEPjj
 	.p2align 2
 __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack32EyRNS0_13CommandBufferEPjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s142@PAGE
 	add x0, x0, Lpsm_s142@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack64EyRNS0_13CommandBufferEPyy
 	.weak_definition __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack64EyRNS0_13CommandBufferEPyy
 	.p2align 2
 __ZN4Libs8Graphics4Sync31WriteAtEndOfPipeWithWriteBack64EyRNS0_13CommandBufferEPyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s143@PAGE
 	add x0, x0, Lpsm_s143@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack32EyRNS0_13CommandBufferEPjjij
 	.weak_definition __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack32EyRNS0_13CommandBufferEPjjij
 	.p2align 2
 __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack32EyRNS0_13CommandBufferEPjjij:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s144@PAGE
 	add x0, x0, Lpsm_s144@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack64EyRNS0_13CommandBufferEPyyij
 	.weak_definition __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack64EyRNS0_13CommandBufferEPyyij
 	.p2align 2
 __ZN4Libs8Graphics4Sync40WriteAtEndOfPipeWithInterruptWriteBack64EyRNS0_13CommandBufferEPyyij:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s145@PAGE
 	add x0, x0, Lpsm_s145@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync44WriteAtEndOfPipeWithInterruptWriteBackFlip32EyRNS0_13CommandBufferEPjjiiixyi
 	.weak_definition __ZN4Libs8Graphics4Sync44WriteAtEndOfPipeWithInterruptWriteBackFlip32EyRNS0_13CommandBufferEPjjiiixyi
 	.p2align 2
 __ZN4Libs8Graphics4Sync44WriteAtEndOfPipeWithInterruptWriteBackFlip32EyRNS0_13CommandBufferEPjjiiixyi:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s146@PAGE
 	add x0, x0, Lpsm_s146@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics4Sync7ReadGdsERKNS0_6BufferEPjjj
 	.weak_definition __ZN4Libs8Graphics4Sync7ReadGdsERKNS0_6BufferEPjjj
 	.p2align 2
 __ZN4Libs8Graphics4Sync7ReadGdsERKNS0_6BufferEPjjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s147@PAGE
 	add x0, x0, Lpsm_s147@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics6Buffer10InvalidateEyy
 	.weak_definition __ZN4Libs8Graphics6Buffer10InvalidateEyy
 	.p2align 2
 __ZN4Libs8Graphics6Buffer10InvalidateEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s148@PAGE
 	add x0, x0, Lpsm_s148@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics7MetalFx12ResetHistoryEv
 	.weak_definition __ZN4Libs8Graphics7MetalFx12ResetHistoryEv
 	.p2align 2
 __ZN4Libs8Graphics7MetalFx12ResetHistoryEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s149@PAGE
 	add x0, x0, Lpsm_s149@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics7MetalFx14GetUpscaleModeEv
 	.weak_definition __ZN4Libs8Graphics7MetalFx14GetUpscaleModeEv
 	.p2align 2
 __ZN4Libs8Graphics7MetalFx14GetUpscaleModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s150@PAGE
 	add x0, x0, Lpsm_s150@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics7MetalFx14SetUpscaleModeENS1_4ModeE
 	.weak_definition __ZN4Libs8Graphics7MetalFx14SetUpscaleModeENS1_4ModeE
 	.p2align 2
 __ZN4Libs8Graphics7MetalFx14SetUpscaleModeENS1_4ModeE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s151@PAGE
 	add x0, x0, Lpsm_s151@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics7MetalFx15FrameGenEnabledEv
 	.weak_definition __ZN4Libs8Graphics7MetalFx15FrameGenEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics7MetalFx15FrameGenEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s152@PAGE
 	add x0, x0, Lpsm_s152@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics7MetalFx18SetFrameGenEnabledEb
 	.weak_definition __ZN4Libs8Graphics7MetalFx18SetFrameGenEnabledEb
 	.p2align 2
 __ZN4Libs8Graphics7MetalFx18SetFrameGenEnabledEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s153@PAGE
 	add x0, x0, Lpsm_s153@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep13UntouchedFineEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep13UntouchedFineEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep13UntouchedFineEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s154@PAGE
 	add x0, x0, Lpsm_s154@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep13UntouchedModeEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep13UntouchedModeEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep13UntouchedModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s155@PAGE
 	add x0, x0, Lpsm_s155@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep15DirectReadsModeEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep15DirectReadsModeEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep15DirectReadsModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s156@PAGE
 	add x0, x0, Lpsm_s156@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep16PacketHookActiveEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep16PacketHookActiveEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep16PacketHookActiveEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s157@PAGE
 	add x0, x0, Lpsm_s157@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep19DispatchPrepEnabledEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep19DispatchPrepEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep19DispatchPrepEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s158@PAGE
 	add x0, x0, Lpsm_s158@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep25SetServiceCommandsPendingEPFbvE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep25SetServiceCommandsPendingEPFbvE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep25SetServiceCommandsPendingEPFbvE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s159@PAGE
 	add x0, x0, Lpsm_s159@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep29RegisterIndirectWindowEnabledEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep29RegisterIndirectWindowEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep29RegisterIndirectWindowEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s160@PAGE
 	add x0, x0, Lpsm_s160@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep4Lean10NoteDigestEjjj
 	.weak_definition __ZN4Libs8Graphics8DrawPrep4Lean10NoteDigestEjjj
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep4Lean10NoteDigestEjjj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s161@PAGE
 	add x0, x0, Lpsm_s161@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep4Lean16DigestVerifyModeEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep4Lean16DigestVerifyModeEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep4Lean16DigestVerifyModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s162@PAGE
 	add x0, x0, Lpsm_s162@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep4Lean16NoteDigestVerifyEb
 	.weak_definition __ZN4Libs8Graphics8DrawPrep4Lean16NoteDigestVerifyEb
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep4Lean16NoteDigestVerifyEb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s163@PAGE
 	add x0, x0, Lpsm_s163@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep4Lean5PartsEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep4Lean5PartsEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep4Lean5PartsEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s164@PAGE
 	add x0, x0, Lpsm_s164@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine11DrainBeforeEy
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine11DrainBeforeEy
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine11DrainBeforeEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s165@PAGE
 	add x0, x0, Lpsm_s165@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine13SkipPublishedEy
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine13SkipPublishedEy
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine13SkipPublishedEy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s166@PAGE
 	add x0, x0, Lpsm_s166@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15CommitPublishedEyyj
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15CommitPublishedEyyj
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15CommitPublishedEyyj:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s167@PAGE
 	add x0, x0, Lpsm_s167@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15DropSpeculativeEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15DropSpeculativeEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15DropSpeculativeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s168@PAGE
 	add x0, x0, Lpsm_s168@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteDispatchEyRKNSt3__18functionIFvvEEE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteDispatchEyRKNSt3__18functionIFvvEEE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteDispatchEyRKNSt3__18functionIFvvEEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s169@PAGE
 	add x0, x0, Lpsm_s169@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteIndirectEyRKNSt3__18functionIFvvEEE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteIndirectEyRKNSt3__18functionIFvvEEE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15ExecuteIndirectEyRKNSt3__18functionIFvvEEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s170@PAGE
 	add x0, x0, Lpsm_s170@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15IndirectEnabledEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15IndirectEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15IndirectEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s171@PAGE
 	add x0, x0, Lpsm_s171@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15PublishDispatchERKNS1_12DispatchArgsERKNS0_2HW7ContextERKNS6_10UserConfigERKNS6_6ShaderERKNSt3__18functionIFbvEEE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15PublishDispatchERKNS1_12DispatchArgsERKNS0_2HW7ContextERKNS6_10UserConfigERKNS6_6ShaderERKNSt3__18functionIFbvEEE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15PublishDispatchERKNS1_12DispatchArgsERKNS0_2HW7ContextERKNS6_10UserConfigERKNS6_6ShaderERKNSt3__18functionIFbvEEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s172@PAGE
 	add x0, x0, Lpsm_s172@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine15PublishIndirectEbRKNS0_2HW7ContextERKNS3_10UserConfigERKNS3_6ShaderERKNSt3__18functionIFbvEEE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine15PublishIndirectEbRKNS0_2HW7ContextERKNS3_10UserConfigERKNS3_6ShaderERKNSt3__18functionIFbvEEE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine15PublishIndirectEbRKNS0_2HW7ContextERKNS3_10UserConfigERKNS3_6ShaderERKNSt3__18functionIFbvEEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s173@PAGE
 	add x0, x0, Lpsm_s173@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine17NoteDeferredFenceENS1_9FenceKindE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine17NoteDeferredFenceENS1_9FenceKindE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine17NoteDeferredFenceENS1_9FenceKindE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s174@PAGE
 	add x0, x0, Lpsm_s174@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine18PublishSpeculativeEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderEyy
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine18PublishSpeculativeEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderEyy
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine18PublishSpeculativeEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s175@PAGE
 	add x0, x0, Lpsm_s175@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine19FenceOverlapEnabledEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine19FenceOverlapEnabledEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine19FenceOverlapEnabledEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s176@PAGE
 	add x0, x0, Lpsm_s176@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine5DrainEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine5DrainEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine5DrainEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s177@PAGE
 	add x0, x0, Lpsm_s177@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine6SubmitEyPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine6SubmitEyPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine6SubmitEyPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s178@PAGE
 	add x0, x0, Lpsm_s178@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine7PublishEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderERKNSt3__18functionIFbvEEE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine7PublishEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderERKNSt3__18functionIFbvEEE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine7PublishEPKNS0_13DrawIndexArgsEPKNS0_12DrawAutoArgsERKNS0_2HW7ContextERKNS9_10UserConfigERKNS9_6ShaderERKNSt3__18functionIFbvEEE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s179@PAGE
 	add x0, x0, Lpsm_s179@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine8OnPacketENS1_11PacketClassENS1_9FenceKindE
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine8OnPacketENS1_11PacketClassENS1_9FenceKindE
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine8OnPacketENS1_11PacketClassENS1_9FenceKindE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s180@PAGE
 	add x0, x0, Lpsm_s180@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine8TryAdoptEyyRyS3_
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine8TryAdoptEyyRyS3_
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine8TryAdoptEyyRyS3_:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s181@PAGE
 	add x0, x0, Lpsm_s181@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6Engine9CommitOneEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6Engine9CommitOneEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6Engine9CommitOneEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s182@PAGE
 	add x0, x0, Lpsm_s182@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6EngineC1ERNS0_13RenderContextENSt3__18functionIFvvEEEPFvPvES9_
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6EngineC1ERNS0_13RenderContextENSt3__18functionIFvvEEEPFvPvES9_
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6EngineC1ERNS0_13RenderContextENSt3__18functionIFvvEEEPFvPvES9_:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s183@PAGE
 	add x0, x0, Lpsm_s183@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep6EngineD1Ev
 	.weak_definition __ZN4Libs8Graphics8DrawPrep6EngineD1Ev
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep6EngineD1Ev:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s184@PAGE
 	add x0, x0, Lpsm_s184@PAGEOFF
 	bl _psm_stub_hit
-	mov x0, #0
-	mov x1, #0
-	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldr x0, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep7GetModeEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep7GetModeEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep7GetModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s185@PAGE
 	add x0, x0, Lpsm_s185@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8DrawPrep9GetTotalsEv
 	.weak_definition __ZN4Libs8Graphics8DrawPrep9GetTotalsEv
 	.p2align 2
 __ZN4Libs8Graphics8DrawPrep9GetTotalsEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s186@PAGE
 	add x0, x0, Lpsm_s186@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics8ImageOps8ValidateERKNS0_9ImageInfoE
 	.weak_definition __ZN4Libs8Graphics8ImageOps8ValidateERKNS0_9ImageInfoE
 	.p2align 2
 __ZN4Libs8Graphics8ImageOps8ValidateERKNS0_9ImageInfoE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s187@PAGE
 	add x0, x0, Lpsm_s187@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9GpuTiming11OnGuestFlipEv
 	.weak_definition __ZN4Libs8Graphics9GpuTiming11OnGuestFlipEv
 	.p2align 2
 __ZN4Libs8Graphics9GpuTiming11OnGuestFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s188@PAGE
 	add x0, x0, Lpsm_s188@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean10ConfiguredEv
 	.weak_definition __ZN4Libs8Graphics9MovieLean10ConfiguredEv
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean10ConfiguredEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s189@PAGE
 	add x0, x0, Lpsm_s189@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean10NoteSettleEyyy
 	.weak_definition __ZN4Libs8Graphics9MovieLean10NoteSettleEyyy
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean10NoteSettleEyyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s190@PAGE
 	add x0, x0, Lpsm_s190@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean10NoteShaderEyy
 	.weak_definition __ZN4Libs8Graphics9MovieLean10NoteShaderEyy
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean10NoteShaderEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s191@PAGE
 	add x0, x0, Lpsm_s191@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean11OnFrontFlipEv
 	.weak_definition __ZN4Libs8Graphics9MovieLean11OnFrontFlipEv
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean11OnFrontFlipEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s192@PAGE
 	add x0, x0, Lpsm_s192@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean12DropDispatchERKNS0_2HW6ShaderEjjjbbb
 	.weak_definition __ZN4Libs8Graphics9MovieLean12DropDispatchERKNS0_2HW6ShaderEjjjbbb
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean12DropDispatchERKNS0_2HW6ShaderEjjjbbb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s193@PAGE
 	add x0, x0, Lpsm_s193@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean14NoteResolverOpENS1_10ResolverOpE
 	.weak_definition __ZN4Libs8Graphics9MovieLean14NoteResolverOpENS1_10ResolverOpE
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean14NoteResolverOpENS1_10ResolverOpE:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s194@PAGE
 	add x0, x0, Lpsm_s194@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean16TakeUncleanReadsEPFvyyPvES2_
 	.weak_definition __ZN4Libs8Graphics9MovieLean16TakeUncleanReadsEPFvyyPvES2_
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean16TakeUncleanReadsEPFvyyPvES2_:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s195@PAGE
 	add x0, x0, Lpsm_s195@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean17NoteSettleBuffersEyyyyy
 	.weak_definition __ZN4Libs8Graphics9MovieLean17NoteSettleBuffersEyyyyy
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean17NoteSettleBuffersEyyyyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s196@PAGE
 	add x0, x0, Lpsm_s196@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean17SettleBuffersModeEv
 	.weak_definition __ZN4Libs8Graphics9MovieLean17SettleBuffersModeEv
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean17SettleBuffersModeEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s197@PAGE
 	add x0, x0, Lpsm_s197@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean6ActiveEv
 	.weak_definition __ZN4Libs8Graphics9MovieLean6ActiveEv
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean6ActiveEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s198@PAGE
 	add x0, x0, Lpsm_s198@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean8DropDrawERKNS0_2HW7ContextERKNS2_6ShaderEbb
 	.weak_definition __ZN4Libs8Graphics9MovieLean8DropDrawERKNS0_2HW7ContextERKNS2_6ShaderEbb
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean8DropDrawERKNS0_2HW7ContextERKNS2_6ShaderEbb:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s199@PAGE
 	add x0, x0, Lpsm_s199@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZN4Libs8Graphics9MovieLean9SettleDueEv
 	.weak_definition __ZN4Libs8Graphics9MovieLean9SettleDueEv
 	.p2align 2
 __ZN4Libs8Graphics9MovieLean9SettleDueEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s200@PAGE
 	add x0, x0, Lpsm_s200@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics11BufferCache26IsRegionGpuModifiedRelaxedEyy
 	.weak_definition __ZNK4Libs8Graphics11BufferCache26IsRegionGpuModifiedRelaxedEyy
 	.p2align 2
 __ZNK4Libs8Graphics11BufferCache26IsRegionGpuModifiedRelaxedEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s201@PAGE
 	add x0, x0, Lpsm_s201@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics11BufferCache28HasPendingBackingPublicationEyy
 	.weak_definition __ZNK4Libs8Graphics11BufferCache28HasPendingBackingPublicationEyy
 	.p2align 2
 __ZNK4Libs8Graphics11BufferCache28HasPendingBackingPublicationEyy:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s202@PAGE
 	add x0, x0, Lpsm_s202@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics13CommandBuffer9StateSinkEv
 	.weak_definition __ZNK4Libs8Graphics13CommandBuffer9StateSinkEv
 	.p2align 2
 __ZNK4Libs8Graphics13CommandBuffer9StateSinkEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s203@PAGE
 	add x0, x0, Lpsm_s203@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics8DrawPrep6Engine14WindowHasSpaceEv
 	.weak_definition __ZNK4Libs8Graphics8DrawPrep6Engine14WindowHasSpaceEv
 	.p2align 2
 __ZNK4Libs8Graphics8DrawPrep6Engine14WindowHasSpaceEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s204@PAGE
 	add x0, x0, Lpsm_s204@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics8DrawPrep6Engine16SpeculativeSlotsEv
 	.weak_definition __ZNK4Libs8Graphics8DrawPrep6Engine16SpeculativeSlotsEv
 	.p2align 2
 __ZNK4Libs8Graphics8DrawPrep6Engine16SpeculativeSlotsEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s205@PAGE
 	add x0, x0, Lpsm_s205@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.globl __ZNK4Libs8Graphics8DrawPrep6Engine7PendingEv
 	.weak_definition __ZNK4Libs8Graphics8DrawPrep6Engine7PendingEv
 	.p2align 2
 __ZNK4Libs8Graphics8DrawPrep6Engine7PendingEv:
-	stp x29, x30, [sp, #-16]!
+	stp x29, x30, [sp, #-32]!
 	mov x29, sp
+	str x0, [sp, #16]
 	adrp x0, Lpsm_s206@PAGE
 	add x0, x0, Lpsm_s206@PAGEOFF
 	bl _psm_stub_hit
 	mov x0, #0
 	mov x1, #0
 	fmov d0, xzr
-	ldp x29, x30, [sp], #16
+	ldp x29, x30, [sp], #32
 	ret
 	.section __TEXT,__cstring,cstring_literals
 Lpsm_s0:	.asciz "Libs::Vr::OpenXrGetHeadPose()"

@@ -33,7 +33,7 @@ uint64_t Commit(const char* cause);
 
 // Flip: shows the guest display buffer (seam, from the EOP flip path). width/height of the buffer.
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t guest_format);
+                        uint32_t guest_format, bool swap_red_blue = false);
 
 #ifdef __OBJC__
 [[nodiscard]] id<MTLDevice>       Device() noexcept;       // any thread

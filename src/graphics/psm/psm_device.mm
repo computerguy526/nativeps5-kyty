@@ -108,7 +108,7 @@ void BuildPresentPipeline() {
 	     "vertex V psm_present_vs(uint vid [[vertex_id]]) {\n"
 	     "  V o; float2 p = float2(float((vid << 1) & 2), float(vid & 2));\n"
 	     "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
-	     "fragment float4 psm_present_fs(V in, texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+	     "fragment float4 psm_present_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
 	     "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n";
 	NSError*       error = nil;
 	id<MTLLibrary> lib   = [g.device newLibraryWithSource:source options:nil error:&error];
@@ -388,7 +388,7 @@ id<MTLCommandBuffer> CommandBuffer() {
 	if (g.cb == nil) {
 		MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
 		desc.retainedReferences          = EnvBool("NPS5_PSM_RETAIN", true);
-		desc.errorOptions = EnvBool("NPS5_PSM_CB_DIAG", false)
+		desc.errorOptions = EnvBool("NPS5_PSM_CB_DIAG", true)
 		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
 		                        : MTLCommandBufferErrorOptionNone;
 		g.cb = [g.queue commandBufferWithDescriptor:desc];
@@ -496,11 +496,17 @@ void PresentTexture(id<MTLTexture> texture) {
 				pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 				id<MTLRenderCommandEncoder> enc =
 				    [CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+				if (g.hooks_sync) {
+					Sync::OnRenderEncoderBegin(enc);
+				}
 				if (texture != nil) {
 					[enc setRenderPipelineState:g.present_pipeline];
 					[enc setFragmentTexture:texture atIndex:0];
 					[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 					[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+				if (g.hooks_sync) {
+					Sync::OnRenderEncoderEnd(enc);
 				}
 				[enc endEncoding];
 				[g.cb presentDrawable:drawable];
@@ -516,10 +522,12 @@ void PresentTexture(id<MTLTexture> texture) {
 }
 
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t guest_format) {
+                        uint32_t guest_format, bool swap_red_blue) {
 	(void)pitch;
 	(void)guest_format;
-	id<MTLTexture> texture = FindFlipSource(address, width, height);
+	id<MTLTexture> texture = EnvBool("NPS5_PSM_PRESENT_RAW", false)
+	                             ? FindFlipSource(address, width, height)
+	                             : DisplayView(address, swap_red_blue);
 	if (texture == nil) {
 		static bool once = false;
 		if (!once) {

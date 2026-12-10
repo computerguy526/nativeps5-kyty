@@ -2,7 +2,8 @@
 #define KYTY_GRAPHICS_PSM_PSM_H_
 
 // psmetal: shared basics of the direct-Metal renderer (kyty_gpu_psm.dylib). Plain C++.
-//  - guest addresses are uint64_t guest virtual addresses (identity-mapped in the host process);
+//  - guest addresses are uint64_t guest virtual addresses; NOT identity mapped: host pointer =
+//    guest + Guest::Bias() (use psm_memory.h Read/Write/Resolve or LibKernel::Memory::GuestReadPtr);
 //  - one recording thread (the CP/GPU thread) encodes; psm_device owns the command buffer and the
 //    encoders (psm_device.h); every package keeps its own counters and a Format*/Get* getter that
 //    the perf line reads;

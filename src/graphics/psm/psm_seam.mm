@@ -179,45 +179,6 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	Psm::Compute::Dispatch(*buffer.m_registers, *buffer.m_shaders, args);
 }
 
-// ---- RenderMutex (renderContext.cpp, the portable path) -----------------------------------------------
-void RenderMutex::BecomeOwner() {
-	m_mutex.Lock();
-	m_owner_exists = true;
-	m_asymmetric   = false;
-	m_owner_depth  = 0;
-	m_owner_locked = false;
-	t_owner        = true;
-	m_mutex.Unlock();
-}
-void RenderMutex::ResignOwner() {
-	m_mutex.Lock();
-	t_owner        = false;
-	m_owner_exists = false;
-	m_mutex.Unlock();
-}
-void RenderMutex::OwnerLockSlow() {
-	m_busy.store(0, std::memory_order_release);
-	m_mutex.Lock();
-	m_owner_locked = true;
-}
-void RenderMutex::OwnerUnlockSlow() {
-	m_owner_locked = false;
-	m_mutex.Unlock();
-}
-void RenderMutex::RequesterLock() {
-	if (t_requester_depth++ != 0) {
-		return;
-	}
-	m_mutex.Lock();
-}
-void RenderMutex::RequesterUnlock() {
-	if (--t_requester_depth != 0) {
-		return;
-	}
-	m_requested.store(0, std::memory_order_release);
-	m_mutex.Unlock();
-}
-
 // ---- RenderContext ---------------------------------------------------------------------------------------
 RenderContext::RenderContext(GraphicContext& graphics)
     : m_graphics(graphics), m_render_executor(*this),
@@ -364,7 +325,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	frame.pitch   = info.pitch;
 	frame.format  = static_cast<uint32_t>(info.guest_format);
 	frame.blank   = false;
-	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format);
+	const bool swap = info.pixel_format == vk::Format::eB8G8R8A8Srgb ||
+	                  info.pixel_format == vk::Format::eA2R10G10B10UnormPack32 || info.bgra16;
+	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format,
+	                        swap);
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }
