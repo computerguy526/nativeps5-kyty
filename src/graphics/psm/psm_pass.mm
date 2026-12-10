@@ -448,15 +448,19 @@ void NoteSampled(id<MTLTexture> base) {
 	if (!g_pass.open || base == nil) {
 		return;
 	}
+	// An attachment can be the sRGB twin view of the texture.
+	const auto is = [base](const Attached& a) {
+		return a.texture != nil && (a.texture == base || a.texture.parentTexture == base);
+	};
 	for (const auto& color: g_pass.color) {
-		if (color.texture == base) {
+		if (is(color)) {
 			MutableTargetCounters().feedback_breaks++;
 			EndPass(EndReason::Feedback);
 			return;
 		}
 	}
 	for (auto* plane: {&g_pass.depth, &g_pass.stencil}) {
-		if (plane->texture == base) {
+		if (is(*plane)) {
 			if (plane->written) {
 				MutableTargetCounters().feedback_breaks++;
 				EndPass(EndReason::Feedback);
