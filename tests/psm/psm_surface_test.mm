@@ -1,0 +1,448 @@
+// psm_texture: the surface registry (T#s, storage images and targets share textures), uploads from
+// guest memory through the upload command buffer, null textures and samplers. The device, memory,
+// sync and pass packages are stubbed here; guest memory is a plain buffer. Real Metal.
+// psm-src: src/graphics/psm/psm_texture.mm
+// psm-src: src/graphics/psm/psm_detile.mm
+// psm-src: src/graphics/psm/psm_format.cpp
+// psm-src: src/graphics/guest_gpu/gpu_format.cpp
+// psm-flags: -DFMT_HEADER_ONLY=1
+#include "psm_test.h"
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_detile.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_texture.h"
+
+#include <string_view>
+
+namespace Common {
+[[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text) {
+	std::fprintf(stderr, "EXIT %s:%d %.*s\n", file, line, int(text.size()), text.data());
+	std::abort();
+}
+[[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line) {
+	DbgExitHandler(file, line, expr);
+}
+[[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line) {
+	DbgExitHandler(file, line, expr);
+}
+} // namespace Common
+
+#define KYTY_COMMON_PROFILER_H_
+#define KYTY_PROFILER_FUNCTION(...)
+#include "graphics/guest_gpu/tile.cpp"
+
+// --- stubs ---------------------------------------------------------------------------------------
+
+namespace Libs::Graphics::Psm {
+namespace {
+constexpr uint64_t        GuestBase = 0x40000000ull;
+constexpr uint64_t        GuestSize = 64ull << 20u;
+id<MTLBuffer>             g_guest;
+id<MTLCommandBuffer>      g_cb;
+id<MTLBlitCommandEncoder> g_blit;
+uint64_t                  g_tick = 1, g_version = 1, g_epoch = 1, g_gpu_write = 0;
+int                       g_ends = 0, g_unsupported = 0, g_resident = 0;
+} // namespace
+
+void Unsupported(const char* what) {
+	g_unsupported++;
+	std::fprintf(stderr, "     unsupported: %s\n", what);
+}
+void EndPass(EndReason) { g_ends++; }
+id<MTLCommandBuffer> CommandBuffer() {
+	if (g_cb == nil) {
+		g_cb = [PsmTest::Queue() commandBuffer];
+		BeginCommandBuffer(g_cb);
+	}
+	return g_cb;
+}
+id<MTLBlitCommandEncoder> BlitEncoder() {
+	if (g_blit == nil) {
+		g_blit = [CommandBuffer() blitCommandEncoder];
+	}
+	return g_blit;
+}
+id<MTLComputeCommandEncoder> ComputeEncoder() {
+	[g_blit endEncoding];
+	g_blit = nil;
+	return [CommandBuffer() computeCommandEncoder];
+}
+namespace Memory {
+BufferRef Resolve(uint64_t address, uint64_t size, Access) {
+	BufferRef ref;
+	if (address < GuestBase || address >= GuestBase + GuestSize) {
+		return ref;
+	}
+	ref.buffer = g_guest;
+	ref.offset = address - GuestBase;
+	ref.size   = std::min(size, GuestBase + GuestSize - address);
+	return ref;
+}
+uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept { return Resolve(address, size, Access::Read).size; }
+uint64_t Version(uint64_t, uint64_t) { return g_version; }
+uint64_t PeekVersion(uint64_t, uint64_t) noexcept { return g_version; }
+uint64_t Epoch() noexcept { return g_epoch; }
+uint64_t GpuWriteTick(uint64_t, uint64_t) noexcept { return g_gpu_write; }
+void     AddResident(id<MTLAllocation>, ResidencyClass) { g_resident++; }
+void     RemoveResident(id<MTLAllocation>) { g_resident--; }
+} // namespace Memory
+namespace Sync {
+uint64_t CurrentTick() noexcept { return g_tick; }
+uint64_t KnownGpuTick() noexcept { return g_tick - 1; }
+void     DeferOperation(Common::UniqueFunction<void>&& op) { op(); }
+} // namespace Sync
+} // namespace Libs::Graphics::Psm
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+using Prospero::BufferFormat;
+using Prospero::TileMode;
+
+namespace {
+
+struct Words {
+	uint32_t w[8] = {};
+};
+
+// A 2D T#.
+Words Tsharp(uint64_t address, BufferFormat format, uint32_t width, uint32_t height, TileMode tile,
+             uint32_t levels = 1, Prospero::ImageType type = Prospero::ImageType::kColor2D,
+             uint32_t depth = 1, uint32_t swizzle = 0xfac) {
+	Words t;
+	t.w[0] = static_cast<uint32_t>(address >> 8u);
+	t.w[1] = static_cast<uint32_t>(address >> 40u) | (static_cast<uint32_t>(format) << 20u) |
+	         (((width - 1) & 3u) << 30u);
+	t.w[2] = ((width - 1) >> 2u) | ((height - 1) << 14u);
+	t.w[3] = swizzle | ((levels - 1) << 16u) | (static_cast<uint32_t>(tile) << 20u) |
+	         (static_cast<uint32_t>(type) << 28u);
+	t.w[4] = depth - 1;
+	t.w[5] = (levels - 1) << 4u;
+	return t;
+}
+
+void Init() {
+	static bool done = false;
+	if (done) {
+		return;
+	}
+	done    = true;
+	g_guest = [PsmTest::Device() newBufferWithLength:GuestSize options:MTLResourceStorageModeShared];
+	TextureInit(PsmTest::Device(), PsmTest::Queue());
+}
+
+uint8_t* Guest(uint64_t address) {
+	return static_cast<uint8_t*>(g_guest.contents) + (address - GuestBase);
+}
+
+// Commits the open command buffer the way psm_device does.
+bool Submit() {
+	(void)CommandBuffer();
+	[g_blit endEncoding];
+	g_blit = nil;
+	CommitUploads();
+	id<MTLCommandBuffer> cb   = g_cb;
+	g_cb                      = nil;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(done); }];
+	[cb commit];
+	g_tick++;
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+		std::fprintf(stderr, "no completion in 5 s\n");
+		std::_Exit(2);
+	}
+	return cb.error == nil;
+}
+
+// First `count` bytes of level 0, slice 0.
+std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texel) {
+	const auto    w = texture.width, h = texture.height;
+	id<MTLBuffer> out = PsmTest::Buffer(nullptr, w * h * bytes_per_texel);
+	(void)CommandBuffer();
+	[BlitEncoder() copyFromTexture:texture
+	                   sourceSlice:0
+	                   sourceLevel:0
+	                  sourceOrigin:MTLOriginMake(0, 0, 0)
+	                    sourceSize:MTLSizeMake(w, h, 1)
+	                      toBuffer:out
+	             destinationOffset:0
+	        destinationBytesPerRow:w * bytes_per_texel
+	      destinationBytesPerImage:w * h * bytes_per_texel];
+	PSM_CHECK(Submit());
+	const auto* p = static_cast<const uint8_t*>(out.contents);
+	return {p, p + w * h * bytes_per_texel};
+}
+
+const ViewUse Sampled2D {};
+
+} // namespace
+
+PSM_TEST(sampled_upload_and_reupload) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	TextureLayoutDesc d;
+	d.format = BufferFormat::k8_8_8_8UNorm;
+	d.tile   = TileMode::kStandard64KB;
+	d.width  = 64;
+	d.height = 32;
+	DetilePlan plan;
+	PSM_CHECK(BuildDetilePlan(d, plan));
+	std::vector<uint8_t> linear(plan.staging_bytes);
+	for (size_t i = 0; i < linear.size(); i++) {
+		linear[i] = static_cast<uint8_t>(i * 7);
+	}
+	const uint64_t address = GuestBase + 0x100000;
+	TileCpu(plan, linear.data(), Guest(address));
+	const auto t   = Tsharp(address, d.format, d.width, d.height, d.tile);
+	const auto ref = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(!ref.null && !ref.target);
+	PSM_CHECK(ref.texture.storageMode == MTLStorageModePrivate);
+	PSM_EQ(ref.texture.usage, MTLTextureUsage(MTLTextureUsageShaderRead));
+	auto texels = ReadTexture(ref.texture, 4);
+	PSM_CHECK(std::memcmp(texels.data(), linear.data(), texels.size()) == 0);
+	// Unchanged guest memory: no second upload. Changed: one, seen by the next draw.
+	const auto uploads = GetTextureStats().uploads;
+	(void)GetTexture(t.w, Sampled2D);
+	PSM_EQ(GetTextureStats().uploads, uploads);
+	for (auto& b: linear) {
+		b ^= 0xff;
+	}
+	TileCpu(plan, linear.data(), Guest(address));
+	g_version++;
+	g_epoch++;
+	const auto ref2 = GetTexture(t.w, Sampled2D);
+	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	texels = ReadTexture(ref2.texture, 4);
+	PSM_CHECK(std::memcmp(texels.data(), linear.data(), texels.size()) == 0);
+	// Bytes the GPU writes in the open tick: uploaded inside the main command buffer.
+	g_gpu_write = g_tick;
+	g_version++;
+	g_epoch++;
+	for (auto& b: linear) {
+		b ^= 0x5a;
+	}
+	TileCpu(plan, linear.data(), Guest(address));
+	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	g_gpu_write = 0;
+}
+
+PSM_TEST(linear_texture) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x200000;
+	for (uint32_t y = 0; y < 16; y++) {
+		for (uint32_t x = 0; x < 100; x++) {
+			Guest(address)[y * 256 + x] = static_cast<uint8_t>(x * 3 + y * 11); // 256-byte rows
+		}
+	}
+	const auto t   = Tsharp(address, BufferFormat::k8UNorm, 100, 16, TileMode::kLinear);
+	const auto ref = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(!ref.null);
+	const auto texels = ReadTexture(ref.texture, 1);
+	PSM_EQ(texels[5 * 100 + 7], uint8_t(7 * 3 + 5 * 11));
+}
+
+PSM_TEST(target_is_sampled_without_a_copy) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x400000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width   = 320;
+	d.height  = 180;
+	bool       fresh  = false;
+	const auto target = AcquireTarget(d, &fresh);
+	PSM_CHECK(target != nil && fresh);
+	PSM_CHECK((target.usage & MTLTextureUsageRenderTarget) != 0);
+	PSM_CHECK((target.usage & MTLTextureUsagePixelFormatView) == 0);
+	MarkTargetWritten(d.address);
+	PSM_CHECK(AcquireTarget(d, &fresh) == target && !fresh);
+	const auto uploads = GetTextureStats().uploads;
+	const auto t       = Tsharp(d.address, d.format, d.width, d.height, TileMode::kRenderTarget);
+	const auto ref     = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(ref.texture == target && ref.base == target && ref.target);
+	// The sRGB twin and a swizzle: views, no new texture.
+	const auto srgb = GetTexture(
+	    Tsharp(d.address, BufferFormat::k8_8_8_8Srgb, d.width, d.height, TileMode::kRenderTarget).w,
+	    Sampled2D);
+	PSM_CHECK(srgb.base == target && srgb.texture != target && srgb.texture.parentTexture == target);
+	PSM_EQ(uint32_t(srgb.texture.pixelFormat), uint32_t(MTLPixelFormatRGBA8Unorm_sRGB));
+	// Storage: the same texture.
+	ViewUse storage;
+	storage.storage  = true;
+	storage.identity = true;
+	PSM_CHECK(GetTexture(t.w, storage).base == target);
+	// Guest memory changes do not overwrite a live target.
+	g_version++;
+	g_epoch++;
+	PSM_CHECK(GetTexture(t.w, Sampled2D).base == target);
+	PSM_EQ(GetTextureStats().uploads, uploads);
+	PSM_CHECK(FindSurface(d.address) == target);
+	PSM_CHECK(Submit());
+}
+
+PSM_TEST(target_grows_and_keeps_its_contents) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x800000;
+	d.format  = BufferFormat::k16_16_16_16Float;
+	d.width = d.height = 64;
+	bool       fresh = false;
+	const auto a     = AcquireTarget(d, &fresh);
+	MarkTargetWritten(d.address);
+	d.layers     = 4;
+	const auto b = AcquireTarget(d, &fresh);
+	PSM_CHECK(a != b && !fresh && b.arrayLength == 4);
+	PSM_CHECK(g_ends > 0);
+	// A T# of one slice of it.
+	auto t = Tsharp(d.address, d.format, 64, 64, TileMode::kRenderTarget, 1,
+	                Prospero::ImageType::kColor2DArray, 4);
+	t.w[4] |= 2u << 16u;
+	const auto one = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(one.base == b && one.texture.textureType == MTLTextureType2D);
+	ViewUse array;
+	array.dim      = ViewUse::Dim::D2Array;
+	const auto two = GetTexture(t.w, array);
+	PSM_CHECK(two.texture.textureType == MTLTextureType2DArray && two.texture.arrayLength == 2);
+	PSM_CHECK(Submit());
+}
+
+PSM_TEST(depth_and_stencil_planes) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address  = GuestBase + 0xc00000;
+	d.format   = BufferFormat::k32Float;
+	d.tile     = TileMode::kDepth;
+	d.width    = 128;
+	d.height   = 128;
+	d.is_depth = true;
+	const auto depth = AcquireTarget(d);
+	PSM_EQ(uint32_t(depth.pixelFormat), uint32_t(MTLPixelFormatDepth32Float));
+	MarkTargetWritten(d.address);
+	const auto t = Tsharp(d.address, BufferFormat::k32Float, 128, 128, TileMode::kDepth);
+	PSM_CHECK(GetTexture(t.w, Sampled2D).base == depth);
+	ViewUse compare;
+	compare.depth_compare = true;
+	PSM_CHECK(GetTexture(t.w, compare).base == depth);
+	SurfaceDesc s = d;
+	s.address += 0x100000;
+	s.format     = BufferFormat::k8UInt;
+	s.is_depth   = false;
+	s.is_stencil = true;
+	const auto stencil = AcquireTarget(s);
+	PSM_EQ(uint32_t(stencil.pixelFormat), uint32_t(MTLPixelFormatStencil8));
+	MarkTargetWritten(s.address);
+	ViewUse uint_use;
+	uint_use.numeric = Prospero::TextureNumericClass::Uint;
+	PSM_CHECK(GetTexture(Tsharp(s.address, BufferFormat::k8UInt, 128, 128, TileMode::kDepth).w,
+	                     uint_use)
+	              .base == stencil);
+	// A CPU-filled depth-compare texture: a real depth format, uploaded.
+	const auto cpu = GetTexture(
+	    Tsharp(GuestBase + 0xe00000, BufferFormat::k16UNorm, 64, 64, TileMode::kDepth).w, compare);
+	PSM_EQ(uint32_t(cpu.texture.pixelFormat), uint32_t(MTLPixelFormatDepth16Unorm));
+	PSM_CHECK(Submit());
+}
+
+PSM_TEST(null_textures) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const Words zero;
+	for (const auto dim: {ViewUse::Dim::D2, ViewUse::Dim::D2Array, ViewUse::Dim::D3, ViewUse::Dim::D2Ms}) {
+		for (const bool depth: {false, true}) {
+			for (const bool storage: {false, true}) {
+				if ((depth && (storage || dim == ViewUse::Dim::D3)) ||
+				    (storage && dim == ViewUse::Dim::D2Ms)) {
+					continue;
+				}
+				ViewUse use;
+				use.dim           = dim;
+				use.depth_compare = depth;
+				use.storage       = storage;
+				const auto ref    = GetTexture(zero.w, use);
+				PSM_CHECK(ref.null && ref.texture != nil && ref.resource_id != 0);
+			}
+		}
+	}
+	// An address nothing is mapped at.
+	const auto far = GetTexture(
+	    Tsharp(0x7000000000ull, BufferFormat::k8UNorm, 4, 4, TileMode::kLinear).w, Sampled2D);
+	PSM_CHECK(far.null);
+}
+
+PSM_TEST(storage_image_mips) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto t = Tsharp(GuestBase + 0x1000000, BufferFormat::k16_16_16_16Float, 128, 128,
+	                      TileMode::kRenderTarget, 4);
+	ViewUse use;
+	use.storage = use.identity = true;
+	for (uint8_t mip = 0; mip < 4; mip++) {
+		use.mip        = mip;
+		const auto ref = GetTexture(t.w, use);
+		PSM_CHECK(!ref.null && ref.texture.width == (128u >> mip) && ref.texture.mipmapLevelCount == 1);
+		PSM_CHECK((ref.base.usage & MTLTextureUsageShaderWrite) != 0);
+	}
+	const auto sampled = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(sampled.target && sampled.texture.mipmapLevelCount == 4);
+	PSM_CHECK(Submit());
+}
+
+PSM_TEST(unmap_forgets) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x1400000;
+	const auto     t       = Tsharp(address, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kStandard64KB);
+	const auto     a       = GetTexture(t.w, Sampled2D).version;
+	TextureUnmap(address, 0x10000);
+	const auto b = GetTexture(t.w, Sampled2D).version;
+	PSM_CHECK(a != b);
+	PSM_CHECK(Submit());
+}
+
+PSM_TEST(samplers) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	// Trilinear, wrap, 8x anisotropy, lod 0..15.
+	uint32_t s[4] = {3u << 9u, 0xf00u << 12u, (3u << 20u) | (3u << 22u) | (2u << 26u), 0};
+	const auto a = GetSampler(s);
+	PSM_CHECK(a != nil && GetSampler(s) == a);
+	s[0] |= 4u << 12u; // compare GREATER
+	const auto b = GetSampler(s);
+	PSM_CHECK(b != nil && b != a);
+	for (uint32_t clamp = 0; clamp < 8; clamp++) {
+		for (uint32_t border = 0; border < 4; border++) {
+			uint32_t c[4] = {clamp | (clamp << 3u) | (clamp << 6u), 0, 0, border << 30u};
+			PSM_CHECK(GetSampler(c) != nil);
+		}
+	}
+	uint32_t unnormalized[4] = {1u << 15u, 0, 0, 0};
+	PSM_CHECK(GetSampler(unnormalized) != nil);
+	uint32_t minimum[4] = {1u << 29u, 0, (1u << 20u) | (1u << 22u), 0};
+	PSM_CHECK(GetSampler(minimum) != nil);
+}
+
+PSM_TEST_MAIN()
