@@ -37,8 +37,14 @@ void SetupCodegen() {
 	Recompiler::SetHostVertexSubgroups(false);
 	Recompiler::SetHostPsPerVertex(false);
 	Recompiler::SetHostBufferInt64Atomics(false);
+	// Without them the SPIR-V emitter ends the process at a 64-bit buffer atomic that is a real
+	// read-modify-write. This existing switch makes the translation refuse such a program instead:
+	// its draws and dispatches are left out (logged; ProgramCounters::refused). Programs with 64-bit
+	// image atomics are not affected ("skip" would refuse those too).
+	::setenv("KYTY_ATOMIC64_IMAGE", "skipbuf", 0);
 	Recompiler::SetHostNativeHalf(false);
-	Recompiler::IR::SetBindlessImagesEnabled(false); // psm_bind has no descriptor set 1
+	// psm_bind has no descriptor set 1. A title that needs bindless images (Rayman) needs both.
+	Recompiler::IR::SetBindlessImagesEnabled(false);
 	// Every buffer access is bounds-checked by the shader itself (psm_spirv's sizes table).
 	Spirv::SetHostBufferRobustness({});
 	Spirv::SetHostBufferPairAtomics(false);
