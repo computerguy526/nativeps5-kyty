@@ -699,6 +699,14 @@ bool CoversClipSpace(const ShaderVertexInputInfo& info, uint32_t first, uint32_t
 	return CornersCoverClipSpace(x, y, count);
 }
 
+bool WritesMemory(const IR::CompiledShaderInfo& info) {
+	return info.has_address_writes ||
+	       std::any_of(info.info.buffers.begin(), info.info.buffers.end(),
+	                   [](const auto& buffer) { return buffer.written; }) ||
+	       std::any_of(info.info.images.begin(), info.info.images.end(),
+	                   [](const auto& image) { return image.written || image.atomic; });
+}
+
 bool SameResources(const IR::ResourceSnapshot& a, const IR::ResourceSnapshot& b) {
 	return a.user_data == b.user_data && a.flattened_srt == b.flattened_srt &&
 	       a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
@@ -881,7 +889,8 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	auto& pass = d.pass;
 	pass       = PassInfo {};
 	BuildPass(ctx, pass);
-	if (pass.Empty()) {
+	// Without a target a draw can still write memory from its pixel shader (decided below).
+	if (pass.Empty() && (pass.unsupported != nullptr || !PixelShaderActive(ctx, shaders))) {
 		d.counters.no_target++;
 		if (DrawLogTake(d)) {
 			PSM_LOG("draw f%llu no target (%s) prim %u n %u mode %u target mask %x shader mask %x c0 %llx "
@@ -976,8 +985,13 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		LimitColorSlots(pass, exported & ~split);
 	}
 	if (pass.Empty()) {
-		d.counters.no_target++;
-		return true;
+		// A pixel shader that writes buffers or images draws without attachments. (Not the second
+		// half of a split draw: its targets were taken away from it.)
+		if (target_filter != ~0u || pixel == nullptr || !WritesMemory(pixel->info) ||
+		    !UseNoTargets(ctx, pass)) {
+			d.counters.no_target++;
+			return true;
+		}
 	}
 	if (ps_active && !mesh && !primitive.rects) {
 		ShaderLinkVertexPixelParameters(vertex_info, pixel_info);
@@ -1231,7 +1245,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	    instance_count == 1 && !primitive.fan && !primitive.quads &&
 	    (args.index_count == 3 ||
 	     (args.index_count == 4 && primitive.type == MTLPrimitiveTypeTriangleStrip)) &&
-	    (rect_variant || !primitive.rects) && pixel_module != nullptr;
+	    (rect_variant || !primitive.rects) && pixel_module != nullptr && pass.color_mask != 0;
 	const bool fullscreen =
 	    fullscreen_shape && !indexed &&
 	    (vertex_module->refl.attributes == 0
