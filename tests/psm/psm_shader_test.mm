@@ -369,6 +369,121 @@ static void TextTest() {
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
+// The options that are off by default (NPS5_PSM_SHADER_OPT): the steps on text, and their keys.
+static void OptionTextTest() {
+	// Two loop nests and a loop inside one: two resets, each half; a helper's loop keeps the budget.
+	const std::string check = "if (psm_budget == 0u) break;\n";
+	std::string msl = "void helper(thread uint& psm_budget)\n{\n    for (;;)\n    {\n        " + check +
+	                  "        psm_budget--;\n    }\n}\n\n"
+	                  "kernel void main0(uint x [[buffer(1)]])\n{\n    uint psm_budget = 4096u;\n"
+	                  "    for (;;)\n    {\n        " + check + "        psm_budget--;\n"
+	                  "        do\n        {\n            " + check + "            psm_budget--;\n"
+	                  "        } while (x);\n    }\n"
+	                  "    for (uint i = 0u; i < x; i++)\n    {\n        " + check + "        psm_budget--;\n    }\n}\n";
+	const auto plain = msl;
+	CHECK(MslResetLoopBudget(msl, 4096) == 2);
+	const std::string reset = "    psm_budget = 2048u;\n";
+	const auto        one   = msl.find(reset + "    for (;;)\n"), two = msl.find(reset + "    for (uint i");
+	CHECK(one != std::string::npos && two != std::string::npos && one > msl.find("main0("));
+	CHECK(msl.size() == plain.size() + 2 * reset.size());
+	std::string single = "fragment float4 main0()\n{\n    for (;;)\n    {\n        " + check + "        psm_budget--;\n    }\n}\n";
+	CHECK(MslResetLoopBudget(single, 4096) == 1 && single.find("    psm_budget = 4096u;\n    for (;;)") != std::string::npos);
+	std::string none = "fragment float4 main0()\n{\n    return 0;\n}\n";
+	CHECK(MslResetLoopBudget(none, 4096) == 0);
+	// The loops of a real text.
+	const auto loops = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagLoopReset);
+	CHECK(loops.ok && loops.msl.find("psm_budget = 131072u;") != std::string::npos);
+	const auto exits = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagLoopExit);
+	CHECK(exits.ok && (exits.msl.find("psm_more(") != std::string::npos || exits.msl.find("psm_last(") != std::string::npos));
+	// The default options' text and version do not depend on the new code; any other option has its own.
+	const auto before = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderOptDefault << ShaderOptShift);
+	CHECK(before.ok && before.msl.find("psm_budget = 131072u;") == std::string::npos);
+	CHECK(ConverterVersion(ShaderOptDefault << ShaderOptShift) == SpirvConverterVersion && ConverterVersion(0) == SpirvConverterVersion);
+	CHECK(ConverterVersion(ShaderFlagFixupClipSpace | ShaderFlagRectList) == SpirvConverterVersion);
+	for (uint32_t bit = 3; bit < 12; bit++) CHECK(ConverterVersion(1u << (bit + ShaderOptShift)) == SpirvOptionsVersion);
+}
+
+// Grouped look-ups of the guest page table: the same pointers, and the same pages noted as missing, as
+// the reads one by one; at every place a run of reads can have around a page's end.
+static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const std::string head =
+	    "#include <metal_stdlib>\nusing namespace metal;\n"
+	    "struct T\n{\n    ulong _m0[1];\n};\nstruct F\n{\n    uint _m0[1];\n};\n"
+	    "struct Set\n{\n    device T* bda_pagetable [[id(0)]];\n    device F* fault_buffer [[id(1)]];\n};\n"
+	    "static inline ulong get_bda_pointer(ulong a, device T& t, device F& f)\n{\n"
+	    "    const ulong p = t._m0[a >> 14ul];\n"
+	    "    if (p == 0ul) atomic_fetch_or_explicit((device atomic_uint*)&f._m0[a >> 19ul], 1u << (uint(a >> 14ul) & 31u), memory_order_relaxed);\n"
+	    "    return p == 0ul ? 0ul : p + (a & 16383ul);\n}\n"
+	    "kernel void main0(constant Set& spvDescriptorSet0 [[buffer(0)]], device const ulong* bases [[buffer(1)]], device ulong* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n{\n"
+	    "    ulong _7 = bases[id];\n    uint2 _8 = as_type<uint2>(_7);\n    uint hit = 0u;\n";
+	const auto look = [](const std::string& indent, int name, const std::string& address) {
+		const auto v = "_" + std::to_string(name);
+		return indent + "ulong " + v + " = get_bda_pointer(" + address + ", (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n" + indent + "if (" + v +
+		       " != 0ul)\n" + indent + "{\n" + indent + "    hit++;\n" + indent + "}\n" + indent + "out[id * 8u + " + std::to_string(name - 100) + "u] = " + v + ";\n";
+	};
+	// (A base with the first offset 0, offsets out of order, one far one; a group of two stays alone.)
+	const std::string text = head + look("    ", 100, "as_type<ulong>(_8) + ulong(0u)") + look("    ", 101, "(as_type<ulong>(_8) + ulong(0u)) + 64ul") +
+	                         look("    ", 102, "(as_type<ulong>(_8) + ulong(0u)) + 8ul") + look("    ", 103, "(as_type<ulong>(_8) + ulong(0u)) + 4096ul") + "    _7 = _7 + 4ul;\n" +
+	                         look("    ", 104, "_7 + 12ul") + look("    ", 105, "_7 + 8ul") + "    _7 = _7 + 4ul;\n" + look("    ", 106, "_7 + 12ul") + look("    ", 107, "_7 + 8ul") + "}\n";
+	auto grouped = text;
+	CHECK(MslGroupPages(grouped) == 1);
+	CHECK(grouped.find("psm_in_page(psm_first0, psm_last0, uint(psm_lo0) & 16383u, 4096u)") != std::string::npos);
+	// A run ends where a read may be skipped, and where the base changes.
+	for (const char* stop: {"    if (hit == 9u)\n    {\n        return;\n    }\n", "    _7 = _7 + 4ul;\n"}) {
+		std::string cut = head;
+		for (int i = 0; i < 4; i++) cut += look("    ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + (i == 1 ? stop : "");
+		cut += "}\n";
+		CHECK(MslGroupPages(cut) == 0);
+	}
+	std::string nested = head;
+	for (int i = 0; i < 3; i++) nested += "    if (hit == " + std::to_string(i) + "u)\n    {\n" + look("        ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + "    }\n";
+	nested += "}\n";
+	CHECK(MslGroupPages(nested) == 0);
+
+	constexpr uint32_t    Pages = 64, Bases = 4096;
+	std::vector<uint64_t> bases;
+	for (uint32_t i = 0; i < Bases; i++) {
+		const uint32_t page = 1 + (i * 7) % (Pages - 3);
+		bases.push_back(uint64_t(page) * 16384u + (i % 3 == 0 ? 16384u - 4 * (i % 40) - 4 : i % 3 == 1 ? 4096u * 3 - 64 + 4 * (i % 64) : 4 * (i % 2048)));
+	}
+	std::vector<uint64_t> results[2];
+	std::vector<uint32_t> faults[2];
+	for (int side = 0; side < 2; side++) {
+		NSError*                    error   = nil;
+		id<MTLLibrary>              library = [device newLibraryWithSource:@((side == 0 ? text : grouped).c_str()) options:nil error:&error];
+		CHECK(library != nil);
+		if (library == nil) return;
+		id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"] error:&error];
+		id<MTLBuffer> table = [device newBufferWithLength:(Pages + 4) * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> fault = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> in    = [device newBufferWithBytes:bases.data() length:bases.size() * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		std::memset(fault.contents, 0, 64);
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : 0x100000000ull + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
+		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:0];
+		[e setBuffer:in offset:0 atIndex:1];
+		[e setBuffer:out offset:0 atIndex:2];
+		[e useResource:table usage:MTLResourceUsageRead];
+		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		results[side].assign(static_cast<uint64_t*>(out.contents), static_cast<uint64_t*>(out.contents) + Bases * 8);
+		faults[side].assign(static_cast<uint32_t*>(fault.contents), static_cast<uint32_t*>(fault.contents) + 16);
+	}
+	CHECK(results[0] == results[1] && faults[0] == faults[1]);
+	CHECK(std::ranges::count(results[0], 0ull) > 100 && std::ranges::count(results[0], 0ull) < Bases * 4); // both kinds of page
+	CHECK(faults[0][0] != 0);
+}
+
 // 64-bit atomics: result-less minimum and maximum on buffers and RG32Uint textures (Apple9), bitwise
 // ones that touch one half; a module that reads a result is refused.
 static void LongTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -446,6 +561,8 @@ int main() {
 		LoopTest(device, queue);
 		RetryTest();
 		TextTest();
+		OptionTextTest();
+		PageGroupTest(device, queue);
 		LongTest(device, queue);
 		ShutdownShaders();
 	}
