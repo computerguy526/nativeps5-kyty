@@ -1,0 +1,982 @@
+// psm: timeline, completion operations, fences, CP memory packets (psm_sync.h).
+
+#include "graphics/psm/psm_sync.h"
+
+#include "common/guestAddress.h"
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_target.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <sys/mman.h>
+#include <thread>
+#include <unordered_map>
+
+namespace Libs::Graphics::Psm::Sync {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 Clock::now().time_since_epoch())
+	                                 .count());
+}
+
+struct Op {
+	Common::UniqueFunction<void> fn;
+	uint64_t                     tick = 0;
+};
+
+// A CPU fill/copy larger than this goes to the GPU even without pending GPU work on its range.
+constexpr uint64_t CpuCopyLimit = uint64_t {1} << 20u;
+
+template <typename E>
+constexpr int N() {
+	return static_cast<int>(E::Count);
+}
+
+struct AtomicStats {
+	std::array<std::atomic<uint64_t>, N<FlushCause>()>  flushes {};
+	std::array<std::atomic<uint64_t>, N<WaitReason>()>  waits {};
+	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
+	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
+	std::atomic<uint64_t> encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
+	    fills_gpu {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, gpu_ns {0}, cb_errors {0};
+};
+
+// The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
+struct ReadPages {
+	static constexpr uint32_t Bits  = 14;
+	static constexpr uint64_t Pages = uint64_t {1} << (40u - Bits);
+	uint32_t* ticks = nullptr;
+
+	ReadPages() {
+		void* p = ::mmap(nullptr, Pages * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+		                 MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+		ticks   = p == MAP_FAILED ? nullptr : static_cast<uint32_t*>(p);
+	}
+	template <typename Fn>
+	void ForPages(uint64_t address, uint64_t size, Fn&& fn) const {
+		if (ticks == nullptr || size == 0) {
+			return;
+		}
+		const auto first = address >> Bits;
+		const auto last  = (address + size - 1) >> Bits;
+		if (first >= Pages || last < first) {
+			return;
+		}
+		// A huge (unbounded) read range: the first 64 MiB stand for it.
+		const auto end = std::min({last, Pages - 1, first + 4096u});
+		for (auto page = first; page <= end; page++) {
+			fn(ticks[page]);
+		}
+	}
+};
+
+struct Range {
+	uint64_t begin = 0, end = 0;
+	bool     write = false;
+};
+
+struct State {
+	// Ticks.
+	std::atomic<uint64_t>        current {1};
+	std::atomic<uint64_t>        completed {0};
+	std::atomic<uint64_t>        priority_tick {0};
+	std::atomic<bool>            lost {false};
+	std::mutex                   mutex;
+	std::condition_variable      runner_cv; // the runner
+	std::condition_variable      done_cv;   // waiters (ticks, operations)
+	std::map<uint64_t, uint64_t> in_flight; // tick -> commit time
+	std::map<uint64_t, bool>     finished;  // out-of-order completions past `completed`
+	// Operations (mutex).
+	std::deque<Op>        priority;
+	bool                  priority_active      = false;
+	uint64_t              priority_active_tick = 0;
+	std::deque<Op>        pending;
+	std::atomic<uint64_t> pending_front {UINT64_MAX};
+	ProgressHook          hook         = nullptr;
+	void*                 hook_context = nullptr;
+	bool                  stopping = false, running = false;
+	std::thread           runner;
+	uint64_t              timeout_ns     = 0;
+	bool                  error_continue = false;
+
+	// Fences (recording thread).
+	id<MTLFence> fence_all = nil; // after every encoder
+	id<MTLFence> fence_mem = nil; // after encoders that stored to memory
+	bool         all_valid = false, mem_valid = false;
+	bool         pass_open = false, pass_writes = false;
+	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
+	bool         fences     = true;
+	bool         concurrent = false;
+	// Concurrent compute encoder: ranges accessed since its last barrier / by the next dispatch.
+	std::vector<Range> encoder_ranges, dispatch_ranges;
+	bool               encoder_unknown = false, force_barrier = false;
+
+	// GDS.
+	id<MTLBuffer>         gds = nil;
+	std::atomic<uint64_t> gds_tick {0};
+
+	ReadPages   reads;
+	AtomicStats stats;
+	Stats       printed;
+};
+
+State& S() {
+	static auto* state = new State; // never destroyed: completion handlers may run at exit
+	return *state;
+}
+
+thread_local bool t_runner = false;
+
+const char* CauseName(FlushCause c) {
+	static constexpr const char* names[] = {"slice", "eop",    "flip", "cpuread",
+	                                        "proxy", "finish", "wait", "other"};
+	return names[static_cast<int>(c)];
+}
+
+bool PriorityDoneLocked(const State& s, uint64_t tick) {
+	if (s.priority_active && s.priority_active_tick <= tick) {
+		return false;
+	}
+	return s.priority.empty() || s.priority.front().tick > tick;
+}
+
+// A command buffer completed (Metal's completion thread).
+void Completed(uint64_t tick) {
+	auto& s = S();
+	{
+		std::lock_guard lock(s.mutex);
+		s.in_flight.erase(tick);
+		s.finished[tick] = true;
+		auto done        = s.completed.load(std::memory_order_relaxed);
+		while (!s.finished.empty() && s.finished.begin()->first == done + 1) {
+			done++;
+			s.finished.erase(s.finished.begin());
+		}
+		s.completed.store(done, std::memory_order_release);
+	}
+	s.runner_cv.notify_one();
+	s.done_cv.notify_all();
+}
+
+void RunnerThread() {
+	t_runner = true;
+	pthread_setname_np("psm completion");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	auto&            s = S();
+	std::unique_lock lock(s.mutex);
+	for (;;) {
+		const auto ready = [&] {
+			return !s.priority.empty() &&
+			       s.priority.front().tick <= s.completed.load(std::memory_order_relaxed);
+		};
+		if (!ready()) {
+			if (s.stopping) {
+				return;
+			}
+			s.runner_cv.wait_for(lock, std::chrono::milliseconds(250));
+			// GPU watchdog: a command buffer that never completes takes the window server with
+			// it. Stop the process first; the kernel then tears its GPU context down.
+			if (s.timeout_ns != 0 && !s.in_flight.empty() && !s.lost.load()) {
+				const auto& [tick, start] = *s.in_flight.begin();
+				const auto  age           = NowNs() - start;
+				if (age > s.timeout_ns) {
+					s.lost.store(true);
+					PSM_LOG("gpu: command buffer of tick %llu did not complete in %.1f s",
+					        static_cast<unsigned long long>(tick), static_cast<double>(age) / 1e9);
+					lock.unlock();
+					FatalGpu("GPU command buffer timeout");
+				}
+			}
+			continue;
+		}
+		Op op = std::move(s.priority.front());
+		s.priority.pop_front();
+		s.priority_active      = true;
+		s.priority_active_tick = op.tick;
+		const auto hook         = s.hook;
+		auto*      hook_context = s.hook_context;
+		lock.unlock();
+		@autoreleasepool {
+			op.fn();
+			op.fn = {};
+			if (hook != nullptr) {
+				hook(hook_context);
+			}
+		}
+		lock.lock();
+		s.priority_active = false;
+		s.done_cv.notify_all();
+	}
+}
+
+void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
+	auto& s = S();
+	s.stats.cb_errors.fetch_add(1, std::memory_order_relaxed);
+	NSError* error = cb.error;
+	PSM_LOG("gpu: command buffer error, tick %llu: %s (code %ld)",
+	        static_cast<unsigned long long>(tick),
+	        error != nil ? error.localizedDescription.UTF8String : "?",
+	        error != nil ? static_cast<long>(error.code) : 0L);
+	NSArray<id<MTLCommandBufferEncoderInfo>>* infos =
+	    error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+	for (id<MTLCommandBufferEncoderInfo> info in infos) {
+		if (info.errorState != MTLCommandEncoderErrorStateCompleted) {
+			PSM_LOG("gpu:   encoder '%s' state %ld",
+			        info.label != nil ? info.label.UTF8String : "", static_cast<long>(info.errorState));
+		}
+	}
+	if (!s.error_continue) {
+		s.lost.store(true);
+		FatalGpu("GPU command buffer error");
+	}
+}
+
+} // namespace
+
+// --- life cycle -------------------------------------------------------------------------------
+
+void Initialize() {
+	auto& s = S();
+	{
+		std::lock_guard lock(s.mutex);
+		if (s.running) {
+			return;
+		}
+		s.running  = true;
+		s.stopping = false;
+	}
+	s.timeout_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_GPU_TIMEOUT_MS", 6000)) * 1000000u;
+	s.error_continue = EnvBool("NPS5_PSM_ERROR_CONTINUE", false);
+	s.fences         = EnvBool("NPS5_PSM_FENCES", true);
+	s.concurrent     = EnvBool("NPS5_PSM_CONCURRENT", false);
+	id<MTLDevice> device = Device();
+	s.fence_all       = [device newFence];
+	s.fence_all.label = @"psm all";
+	s.fence_mem       = [device newFence];
+	s.fence_mem.label = @"psm memory";
+	s.gds             = [device newBufferWithLength:GdsBytes
+                                options:MTLResourceStorageModeShared |
+                                        MTLResourceHazardTrackingModeUntracked];
+	s.gds.label = @"psm gds";
+	std::memset(s.gds.contents, 0, GdsBytes);
+	Memory::AddResident(s.gds, Memory::ResidencyClass::Static);
+	s.runner = std::thread(RunnerThread);
+}
+
+void Shutdown() {
+	auto& s = S();
+	{
+		std::lock_guard lock(s.mutex);
+		if (!s.running) {
+			return;
+		}
+	}
+	(void)Flush(FlushCause::Finish, CurrentTickHasPriorityWork());
+	Wait(CurrentTick() - 1, WaitReason::Shutdown);
+	PopPendingOperations();
+	DrainPriorityOperations();
+	{
+		std::lock_guard lock(s.mutex);
+		s.stopping = true;
+	}
+	s.runner_cv.notify_all();
+	if (s.runner.joinable()) {
+		s.runner.join();
+	}
+	std::lock_guard lock(s.mutex);
+	s.running = false;
+	s.hook    = nullptr;
+}
+
+// --- ticks ------------------------------------------------------------------------------------
+
+uint64_t CurrentTick() noexcept {
+	return S().current.load(std::memory_order_acquire);
+}
+
+uint64_t KnownGpuTick() noexcept {
+	return S().completed.load(std::memory_order_acquire);
+}
+
+uint64_t Backlog() noexcept {
+	const auto submitted = CurrentTick() - 1;
+	const auto done      = KnownGpuTick();
+	return submitted > done ? submitted - done : 0;
+}
+
+bool DeviceLost() noexcept {
+	return S().lost.load(std::memory_order_relaxed);
+}
+
+uint64_t OnCommit(id<MTLCommandBuffer> cb) {
+	auto&      s    = S();
+	const auto tick = s.current.load(std::memory_order_relaxed);
+	{
+		std::lock_guard lock(s.mutex);
+		s.in_flight[tick] = NowNs();
+	}
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		auto&      st     = S();
+		const auto gpu_ns = (done.GPUEndTime - done.GPUStartTime) * 1e9;
+		if (gpu_ns > 0) {
+			st.stats.gpu_ns.fetch_add(static_cast<uint64_t>(gpu_ns), std::memory_order_relaxed);
+			GetCounters().gpu_ns.fetch_add(static_cast<uint64_t>(gpu_ns),
+			                               std::memory_order_relaxed);
+		}
+		if (done.status == MTLCommandBufferStatusError) {
+			ReportCommandBufferError(tick, done);
+		}
+		Completed(tick);
+	}];
+	s.stats.commits.fetch_add(1, std::memory_order_relaxed);
+	s.current.store(tick + 1, std::memory_order_release);
+	s.encoder_ranges.clear();
+	s.dispatch_ranges.clear();
+	return tick;
+}
+
+uint64_t Flush(FlushCause cause, bool force) {
+	auto& s = S();
+	if (!force && !CommandBufferOpen() && !CurrentTickHasPriorityWork()) {
+		return CurrentTick() - 1;
+	}
+	if (!CommandBufferOpen()) {
+		(void)CommandBuffer(); // operations wait for this tick: an empty buffer carries it
+	}
+	s.stats.flushes[static_cast<int>(cause)].fetch_add(1, std::memory_order_relaxed);
+	(void)Commit(CauseName(cause));
+	return CurrentTick() - 1;
+}
+
+void Wait(uint64_t tick, WaitReason reason) {
+	auto& s = S();
+	if (KnownGpuTick() >= tick) {
+		return;
+	}
+	if (tick >= CurrentTick()) {
+		(void)Flush(reason == WaitReason::CpuRead ? FlushCause::CpuRead : FlushCause::Wait, true);
+		tick = std::min(tick, CurrentTick() - 1);
+	}
+	const auto start = NowNs();
+	{
+		std::unique_lock lock(s.mutex);
+		while (s.completed.load(std::memory_order_relaxed) < tick && !s.lost.load()) {
+			s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
+		}
+	}
+	const auto r = static_cast<int>(reason);
+	s.stats.waits[r].fetch_add(1, std::memory_order_relaxed);
+	s.stats.wait_ns[r].fetch_add(NowNs() - start, std::memory_order_relaxed);
+	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WaitIdle(WaitReason reason) {
+	(void)Flush(FlushCause::Finish);
+	Wait(CurrentTick() - 1, reason);
+	PopPendingOperations();
+}
+
+// --- completion operations --------------------------------------------------------------------
+
+void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind /*kind*/) {
+	auto& s = S();
+	{
+		std::lock_guard lock(s.mutex);
+		const auto      tick = s.current.load(std::memory_order_relaxed);
+		s.priority.push_back({std::move(op), tick});
+		s.priority_tick.store(tick, std::memory_order_relaxed);
+	}
+	// The tick is still recording: its completion wakes the runner.
+}
+
+void DeferOperation(Common::UniqueFunction<void>&& op) {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	const auto      tick = s.current.load(std::memory_order_relaxed);
+	if (s.pending.empty()) {
+		s.pending_front.store(tick, std::memory_order_relaxed);
+	}
+	s.pending.push_back({std::move(op), tick});
+}
+
+static void PopOperations(bool wait_for_priority) {
+	auto& s = S();
+	for (;;) {
+		if (s.pending_front.load(std::memory_order_relaxed) > KnownGpuTick()) {
+			return;
+		}
+		Op op;
+		{
+			std::unique_lock lock(s.mutex);
+			if (s.pending.empty() ||
+			    s.pending.front().tick > s.completed.load(std::memory_order_relaxed)) {
+				return;
+			}
+			const auto tick = s.pending.front().tick;
+			if (!PriorityDoneLocked(s, tick)) {
+				if (!wait_for_priority || t_runner) {
+					return;
+				}
+				s.done_cv.wait(lock, [&] { return PriorityDoneLocked(s, tick); });
+			}
+			op = std::move(s.pending.front());
+			s.pending.pop_front();
+			s.pending_front.store(s.pending.empty() ? UINT64_MAX : s.pending.front().tick,
+			                      std::memory_order_relaxed);
+		}
+		op.fn();
+	}
+}
+
+void PopReadyOperations() {
+	PopOperations(false);
+}
+
+void PopPendingOperations() {
+	PopOperations(true);
+}
+
+void WaitPriorityOperations(uint64_t tick) {
+	if (t_runner) {
+		return;
+	}
+	auto& s = S();
+	if (tick >= CurrentTick() && CurrentTickHasPriorityWork()) {
+		(void)Flush(FlushCause::Wait);
+	}
+	std::unique_lock lock(s.mutex);
+	while (!PriorityDoneLocked(s, tick) && !s.lost.load()) {
+		s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
+	}
+}
+
+void DrainPriorityOperations() {
+	WaitPriorityOperations(UINT64_MAX);
+}
+
+bool CurrentTickHasPriorityWork() noexcept {
+	return S().priority_tick.load(std::memory_order_relaxed) == CurrentTick();
+}
+
+bool InDeferredOperation() noexcept {
+	return t_runner;
+}
+
+void SetProgressHook(ProgressHook hook, void* context) {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	s.hook         = hook;
+	s.hook_context = context;
+}
+
+// --- fences and barriers ----------------------------------------------------------------------
+
+void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
+	auto& s       = S();
+	s.pass_open   = true;
+	s.pass_writes = false;
+	if (!s.fences || s.fence_all == nil) {
+		return;
+	}
+	constexpr auto geometry = MTLRenderStageVertex | MTLRenderStageMesh | MTLRenderStageObject;
+	if (s.all_valid) {
+		const bool all = s.vertex_images_until > CurrentTick();
+		[encoder waitForFence:s.fence_all
+		         beforeStages:all ? (geometry | MTLRenderStageFragment) : MTLRenderStageFragment];
+	}
+	if (s.mem_valid) {
+		[encoder waitForFence:s.fence_mem beforeStages:geometry];
+	}
+}
+
+void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder) {
+	auto& s     = S();
+	s.pass_open = false;
+	if (!s.fences || s.fence_all == nil) {
+		return;
+	}
+	[encoder updateFence:s.fence_all afterStages:MTLRenderStageFragment];
+	s.all_valid = true;
+	if (s.pass_writes) {
+		[encoder updateFence:s.fence_mem afterStages:MTLRenderStageFragment];
+		s.mem_valid = true;
+	}
+}
+
+void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
+	auto& s = S();
+	s.encoder_ranges.clear();
+	s.dispatch_ranges.clear();
+	s.encoder_unknown = false;
+	s.force_barrier   = false;
+	if (s.fences && s.all_valid) {
+		[encoder waitForFence:s.fence_all];
+	}
+}
+
+void OnComputeEncoderEnd(id<MTLComputeCommandEncoder> encoder) {
+	auto& s = S();
+	if (s.fences && s.fence_all != nil) {
+		[encoder updateFence:s.fence_all];
+		[encoder updateFence:s.fence_mem];
+		s.all_valid = true;
+		s.mem_valid = true;
+	}
+}
+
+void OnBlitEncoderBegin(id<MTLBlitCommandEncoder> encoder) {
+	auto& s = S();
+	if (s.fences && s.all_valid) {
+		[encoder waitForFence:s.fence_all];
+	}
+}
+
+void OnBlitEncoderEnd(id<MTLBlitCommandEncoder> encoder) {
+	auto& s = S();
+	if (s.fences && s.fence_all != nil) {
+		[encoder updateFence:s.fence_all];
+		[encoder updateFence:s.fence_mem];
+		s.all_valid = true;
+		s.mem_valid = true;
+	}
+}
+
+bool ConcurrentCompute() noexcept {
+	return S().concurrent;
+}
+
+void NotePassWritesMemory() {
+	auto& s = S();
+	if (s.pass_open) {
+		s.pass_writes = true;
+	}
+}
+
+void NoteVertexReadsImages() {
+	// Sticky for a while: the pass that samples is already open, its successors get the wait.
+	S().vertex_images_until = CurrentTick() + 120;
+}
+
+void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
+	auto& s = S();
+	if (!s.concurrent) {
+		s.dispatch_ranges.clear();
+		return;
+	}
+	bool hazard = s.force_barrier || s.encoder_unknown || (unknown && !s.encoder_ranges.empty());
+	for (size_t i = 0; !hazard && i < s.dispatch_ranges.size(); i++) {
+		const auto& a = s.dispatch_ranges[i];
+		hazard        = std::any_of(s.encoder_ranges.begin(), s.encoder_ranges.end(), [&](const Range& b) {
+            return (a.write || b.write) && a.begin < b.end && b.begin < a.end;
+        });
+	}
+	if (hazard) {
+		[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+		s.stats.memory_barriers.fetch_add(1, std::memory_order_relaxed);
+		s.encoder_ranges.clear();
+		s.encoder_unknown = false;
+		s.force_barrier   = false;
+	}
+	s.encoder_ranges.insert(s.encoder_ranges.end(), s.dispatch_ranges.begin(),
+	                        s.dispatch_ranges.end());
+	s.encoder_unknown |= unknown;
+	s.dispatch_ranges.clear();
+}
+
+void Barrier(BarrierKind kind) {
+	auto& s = S();
+	s.stats.barriers[static_cast<int>(kind)].fetch_add(1, std::memory_order_relaxed);
+	// Work of one encoder only: between encoders the fence chain orders everything.
+	if (s.pass_open && s.pass_writes) {
+		// Apple GPUs have no fragment-to-fragment memory barrier inside a pass: split it.
+		NoteEndReason(EndReason::Barrier);
+		EndEncoders();
+		s.stats.encoder_splits.fetch_add(1, std::memory_order_relaxed);
+	}
+	// A concurrent compute encoder takes its barriers from the ranges (BeforeDispatch): a guest
+	// barrier adds nothing unless a dispatch touched memory nobody noted.
+}
+
+// --- driver kernels -----------------------------------------------------------------------------
+
+} // namespace Libs::Graphics::Psm::Sync
+
+namespace Libs::Graphics::Psm::Compute {
+
+id<MTLComputePipelineState> BuiltinPipeline(const char* key, NSString* source, NSString* function) {
+	static std::mutex                                                   mutex;
+	static std::unordered_map<std::string, id<MTLComputePipelineState>> cache;
+	std::lock_guard                                                     lock(mutex);
+	const auto it = cache.find(key);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	NSError*        error   = nil;
+	id<MTLLibrary>  library = [Device() newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> fn      = library != nil ? [library newFunctionWithName:function] : nil;
+	id<MTLComputePipelineState> pipeline =
+	    fn != nil ? [Device() newComputePipelineStateWithFunction:fn error:&error] : nil;
+	if (pipeline == nil) {
+		PSM_LOG("driver kernel %s failed: %s", key,
+		        error != nil ? error.localizedDescription.UTF8String : "no function");
+	}
+	cache.emplace(key, pipeline);
+	return pipeline;
+}
+
+} // namespace Libs::Graphics::Psm::Compute
+
+namespace Libs::Graphics::Psm::Sync {
+
+namespace {
+
+NSString* const g_kernels = @"#include <metal_stdlib>\n"
+                             "using namespace metal;\n"
+                             "kernel void psm_fill(device uint* d [[buffer(0)]],\n"
+                             "                     constant uint& v [[buffer(1)]],\n"
+                             "                     uint i [[thread_position_in_grid]]) { d[i] = v; }\n"
+                             "kernel void psm_copy(device uint* d [[buffer(0)]],\n"
+                             "                     const device uint* s [[buffer(1)]],\n"
+                             "                     uint i [[thread_position_in_grid]]) { d[i] = s[i]; }\n";
+
+// One dword kernel over `dwords` elements on the open compute encoder.
+bool EncodeDwords(const char* function, id<MTLBuffer> dst, uint64_t dst_offset, id<MTLBuffer> src,
+                  uint64_t src_offset, uint32_t value, uint64_t dwords) {
+	const bool fill     = src == nil;
+	auto       pipeline = Compute::BuiltinPipeline(function, g_kernels, @(function));
+	if (pipeline == nil || dwords == 0 || dwords > UINT32_MAX) {
+		return false;
+	}
+	auto encoder = ComputeEncoder();
+	BeforeDispatch(encoder, true);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:dst offset:dst_offset atIndex:0];
+	if (fill) {
+		[encoder setBytes:&value length:sizeof(value) atIndex:1];
+	} else {
+		[encoder setBuffer:src offset:src_offset atIndex:1];
+	}
+	const auto group = std::min<uint64_t>(pipeline.maxTotalThreadsPerThreadgroup, 256);
+	[encoder dispatchThreads:MTLSizeMake(dwords, 1, 1)
+	    threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+	return true;
+}
+
+bool ReadPending(uint64_t address, uint64_t size) {
+	const auto done    = static_cast<uint32_t>(KnownGpuTick());
+	bool       pending = false;
+	S().reads.ForPages(address, size, [&](uint32_t& tick) { pending |= tick > done; });
+	return pending;
+}
+
+bool GdsPending() {
+	return S().gds_tick.load(std::memory_order_relaxed) > KnownGpuTick();
+}
+
+// Host bytes of a whole guest range, writable (the write watch opened); null when unmapped.
+uint8_t* HostWritable(uint64_t address, uint64_t size) {
+	if (!Memory::IsMapped(address, size)) {
+		return nullptr;
+	}
+	(void)Memory::NoteCpuWrite(address, size);
+	return Guest::Ptr<uint8_t>(address);
+}
+
+} // namespace
+
+// --- CP memory packets ------------------------------------------------------------------------
+
+void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
+	auto&      s      = S();
+	const auto dwords = bytes / 4u;
+	if (dwords == 0) {
+		return;
+	}
+	if (dst_gds) {
+		if (dst >= GdsBytes || bytes > GdsBytes - dst) {
+			Unsupported("gds fill out of range");
+			return;
+		}
+		if (GdsPending()) {
+			(void)EncodeDwords("psm_fill", s.gds, dst, nil, 0, value, dwords);
+			NoteGdsUse();
+			s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			std::fill_n(reinterpret_cast<uint32_t*>(GdsData() + dst), dwords, value);
+			s.stats.fills_cpu.fetch_add(1, std::memory_order_relaxed);
+		}
+		return;
+	}
+	NoteMetadataWrite(dst, bytes, true, value);
+	const bool gpu = bytes > CpuCopyLimit || Memory::IsGpuWritten(dst, bytes) ||
+	                 ReadPending(dst, bytes);
+	if (!gpu) {
+		if (auto* host = HostWritable(dst, bytes); host != nullptr) {
+			std::fill_n(reinterpret_cast<uint32_t*>(host), dwords, value);
+			s.stats.fills_cpu.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	const auto ref = Memory::Resolve(dst, bytes);
+	if (!ref) {
+		Unsupported("dma fill of unmapped memory");
+		return;
+	}
+	NoteGpuWrite(dst, ref.size);
+	(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, ref.size / 4u);
+	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds) {
+	auto& s = S();
+	if (bytes == 0 || (dst_gds && src_gds)) {
+		return;
+	}
+	if ((dst_gds && (dst >= GdsBytes || bytes > GdsBytes - dst)) ||
+	    (src_gds && (src >= GdsBytes || bytes > GdsBytes - src))) {
+		Unsupported("gds copy out of range");
+		return;
+	}
+	if (!dst_gds) {
+		NoteMetadataWrite(dst, bytes, false, 0);
+	}
+	const bool pending = ((dst_gds || src_gds) && GdsPending()) ||
+	                     (!src_gds && Memory::IsGpuWritten(src, bytes)) ||
+	                     (!dst_gds && (Memory::IsGpuWritten(dst, bytes) || ReadPending(dst, bytes)));
+	if (!pending && bytes <= CpuCopyLimit) {
+		const uint8_t* from = src_gds ? GdsData() + src
+		                      : Memory::IsMapped(src, bytes) ? Guest::Ptr<const uint8_t>(src)
+		                                                     : nullptr;
+		uint8_t*       to   = dst_gds ? GdsData() + dst : HostWritable(dst, bytes);
+		if (from == nullptr || to == nullptr) {
+			Unsupported("dma copy of unmapped memory");
+			return;
+		}
+		std::memmove(to, from, bytes);
+		s.stats.copies_cpu.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	id<MTLBuffer> from = s.gds, to = s.gds;
+	uint64_t      from_offset = src, to_offset = dst, size = bytes;
+	if (!src_gds) {
+		const auto ref = Memory::Resolve(src, bytes);
+		if (!ref) {
+			Unsupported("dma copy of unmapped memory");
+			return;
+		}
+		from        = ref.buffer;
+		from_offset = ref.offset;
+		size        = std::min(size, ref.size);
+		NoteGpuRead(src, size);
+	}
+	if (!dst_gds) {
+		const auto ref = Memory::Resolve(dst, size);
+		if (!ref) {
+			Unsupported("dma copy to unmapped memory");
+			return;
+		}
+		to        = ref.buffer;
+		to_offset = ref.offset;
+		size      = std::min(size, ref.size);
+		NoteGpuWrite(dst, size);
+	}
+	if (dst_gds || src_gds) {
+		NoteGdsUse();
+	}
+	if (((from_offset | to_offset | size) & 3u) == 0) {
+		(void)EncodeDwords("psm_copy", to, to_offset, from, from_offset, 0, size / 4u);
+	} else {
+		[BlitEncoder() copyFromBuffer:from
+		                 sourceOffset:from_offset
+		                     toBuffer:to
+		            destinationOffset:to_offset
+		                         size:size];
+	}
+	s.stats.copies_gpu.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
+	if (bytes == 0 || ((dst | bytes) & 3u) != 0 || bytes > CpuCopyLimit) {
+		return false;
+	}
+	// A label-sized write: only a pending GPU write of these very bytes orders it (a read of
+	// something else on the page must not split the pass). Larger ones also keep the bytes that
+	// recorded draws still read.
+	if (!Memory::IsGpuWritten(dst, bytes) && (bytes <= 8u || !ReadPending(dst, bytes))) {
+		return false;
+	}
+	const auto ref = Memory::Resolve(dst, bytes);
+	if (!ref || ref.size < bytes) {
+		return false;
+	}
+	const auto staged = Memory::Upload(data, bytes, 16);
+	if (staged.buffer == nil) {
+		return false;
+	}
+	NoteGpuWrite(dst, bytes);
+	if (!EncodeDwords("psm_copy", ref.buffer, ref.offset, staged.buffer, staged.offset, 0,
+	                  bytes / 4u)) {
+		return false;
+	}
+	S().stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+// --- CPU readback -----------------------------------------------------------------------------
+
+bool OnCpuRead(uint64_t address, uint64_t size) {
+	const auto tick = Memory::GpuWriteTick(address, size);
+	if (tick == 0 || IsFree(tick)) {
+		return false;
+	}
+	Wait(tick, WaitReason::CpuRead);
+	return true;
+}
+
+bool GpuWritePending(uint64_t address, uint64_t size) noexcept {
+	const auto tick = Memory::GpuWriteTick(address, size);
+	return tick != 0 && !IsFree(tick);
+}
+
+// --- GDS --------------------------------------------------------------------------------------
+
+uint8_t* GdsData() noexcept {
+	auto& s = S();
+	return s.gds != nil ? static_cast<uint8_t*>(s.gds.contents) : nullptr;
+}
+
+id<MTLBuffer> GdsBuffer() {
+	return S().gds;
+}
+
+void NoteGdsUse() {
+	S().gds_tick.store(CurrentTick(), std::memory_order_relaxed);
+}
+
+void ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count) {
+	const auto offset = uint64_t {dw_offset} * 4u;
+	const auto size   = uint64_t {dw_count} * 4u;
+	if (dst == nullptr || offset > GdsBytes || size > GdsBytes - offset) {
+		Unsupported("gds read out of range");
+		return;
+	}
+	if (GdsPending()) {
+		Wait(S().gds_tick.load(std::memory_order_relaxed), WaitReason::Gds);
+	}
+	std::memcpy(dst, GdsData() + offset, size);
+}
+
+// --- hazard tracking --------------------------------------------------------------------------
+
+void NoteGpuRead(uint64_t address, uint64_t size) {
+	auto&      s    = S();
+	const auto tick = static_cast<uint32_t>(CurrentTick());
+	s.reads.ForPages(address, size, [&](uint32_t& t) { t = tick; });
+	if (s.concurrent && size != 0) {
+		s.dispatch_ranges.push_back({address, address + size, false});
+	}
+}
+
+void NoteGpuWrite(uint64_t address, uint64_t size) {
+	auto& s = S();
+	Memory::MarkGpuWritten(address, size);
+	if (s.concurrent && size != 0) {
+		s.dispatch_ranges.push_back({address, address + size, true});
+	}
+}
+
+// --- statistics -------------------------------------------------------------------------------
+
+Stats GetStats() noexcept {
+	const auto& a = S().stats;
+	Stats       r;
+	for (int i = 0; i < N<FlushCause>(); i++) r.flushes[i] = a.flushes[i].load();
+	for (int i = 0; i < N<WaitReason>(); i++) {
+		r.waits[i]   = a.waits[i].load();
+		r.wait_ns[i] = a.wait_ns[i].load();
+	}
+	for (int i = 0; i < N<BarrierKind>(); i++) r.barriers[i] = a.barriers[i].load();
+	r.encoder_splits  = a.encoder_splits.load();
+	r.memory_barriers = a.memory_barriers.load();
+	r.commits         = a.commits.load();
+	r.fills_cpu       = a.fills_cpu.load();
+	r.fills_gpu       = a.fills_gpu.load();
+	r.copies_cpu      = a.copies_cpu.load();
+	r.copies_gpu      = a.copies_gpu.load();
+	r.writes_gpu      = a.writes_gpu.load();
+	r.gpu_ns          = a.gpu_ns.load();
+	r.cb_errors       = a.cb_errors.load();
+	return r;
+}
+
+int FormatStats(char* out, int size) {
+	static constexpr const char* wait_names[]    = {"cpuread", "cpuwrite", "tick", "idle", "lead",
+	                                                "upload",  "gds",      "unmap", "shutdown"};
+	static constexpr const char* barrier_names[] = {"eop",     "csrel", "acquire", "cspf",
+	                                                "pspf",    "dma",   "all"};
+	static_assert(std::size(wait_names) == N<WaitReason>());
+	static_assert(std::size(barrier_names) == N<BarrierKind>());
+	auto&      s   = S();
+	const auto now = GetStats();
+	const auto& old = s.printed;
+	std::string text;
+	char        part[96];
+	const auto  add = [&](const char* format, auto... args) {
+        std::snprintf(part, sizeof(part), format, args...);
+        text += part;
+	};
+	add("commits %llu gpu %.1fms", static_cast<unsigned long long>(now.commits - old.commits),
+	    static_cast<double>(now.gpu_ns - old.gpu_ns) / 1e6);
+	text += " | waits";
+	for (int i = 0; i < N<WaitReason>(); i++) {
+		if (const auto n = now.waits[i] - old.waits[i]; n != 0) {
+			add(" %s=%llu/%.2fms", wait_names[i], static_cast<unsigned long long>(n),
+			    static_cast<double>(now.wait_ns[i] - old.wait_ns[i]) / 1e6);
+		}
+	}
+	text += " | flush";
+	for (int i = 0; i < N<FlushCause>(); i++) {
+		if (const auto n = now.flushes[i] - old.flushes[i]; n != 0) {
+			add(" %s=%llu", CauseName(static_cast<FlushCause>(i)), static_cast<unsigned long long>(n));
+		}
+	}
+	text += " | barriers";
+	for (int i = 0; i < N<BarrierKind>(); i++) {
+		if (const auto n = now.barriers[i] - old.barriers[i]; n != 0) {
+			add(" %s=%llu", barrier_names[i], static_cast<unsigned long long>(n));
+		}
+	}
+	add(" splits=%llu mem=%llu", static_cast<unsigned long long>(now.encoder_splits - old.encoder_splits),
+	    static_cast<unsigned long long>(now.memory_barriers - old.memory_barriers));
+	add(" | fill %llu/%llu", static_cast<unsigned long long>(now.fills_cpu - old.fills_cpu),
+	    static_cast<unsigned long long>(now.fills_gpu - old.fills_gpu));
+	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
+	    static_cast<unsigned long long>(now.copies_gpu - old.copies_gpu),
+	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
+	if (now.cb_errors != 0) {
+		add(" | CB ERRORS %llu", static_cast<unsigned long long>(now.cb_errors));
+	}
+	s.printed = now;
+	const int n = std::snprintf(out, static_cast<size_t>(size), "%s", text.c_str());
+	return std::min(n, size - 1);
+}
+
+} // namespace Libs::Graphics::Psm::Sync

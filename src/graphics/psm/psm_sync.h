@@ -125,6 +125,7 @@ bool OnCpuRead(uint64_t address, uint64_t size);
 inline constexpr uint64_t GdsBytes = 64u * 1024u;
 [[nodiscard]] uint8_t*    GdsData() noexcept; // CPU view of the shared GDS buffer
 void                      ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count); // waits
+void                      NoteGdsUse(); // the binder: a recorded shader uses GDS
 
 // --- hazard tracking (binder side) ------------------------------------------------------------
 // Called by the binder for every guest range a draw/dispatch reads or writes. Serial encoders need
@@ -132,6 +133,11 @@ void                      ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw
 // memory barriers of concurrent compute encoders.
 void NoteGpuRead(uint64_t address, uint64_t size);
 void NoteGpuWrite(uint64_t address, uint64_t size);
+// The open render pass stores to buffers or images from a shader (the next encoders' vertex and
+// compute stages then wait for its fragment stage; a guest barrier splits the pass).
+void NotePassWritesMemory();
+// A vertex/mesh stage samples images: later passes' vertex stages wait for every earlier pass.
+void NoteVertexReadsImages();
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
@@ -157,6 +163,27 @@ int FormatStats(char* out, int size);
 // advances the tick; returns the tick the buffer carries.
 uint64_t      OnCommit(id<MTLCommandBuffer> cb);
 id<MTLBuffer> GdsBuffer();
+
+// psm_device's encoder manager: right after creating an encoder / right before endEncoding. The
+// fence chain that orders the encoders of the queue (resources are reached through argument
+// buffers, which Metal's hazard tracking does not see):
+//  - a compute/blit encoder waits for every earlier encoder;
+//  - a render pass's fragment stage waits for every earlier encoder; its vertex/mesh stages only
+//    for earlier compute/blit encoders and passes that stored to memory, so the vertex work of a
+//    pass overlaps the fragment work of the previous ones.
+void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder);
+void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder);
+void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder);
+void OnComputeEncoderEnd(id<MTLComputeCommandEncoder> encoder);
+void OnBlitEncoderBegin(id<MTLBlitCommandEncoder> encoder);
+void OnBlitEncoderEnd(id<MTLBlitCommandEncoder> encoder);
+
+// Compute binder: before a dispatch whose accesses the binder noted (NoteGpuRead/NoteGpuWrite since
+// the previous dispatch). Only a concurrent encoder (NPS5_PSM_CONCURRENT=1) gets a memory barrier.
+// unknown: the dispatch reads or writes ranges nobody noted (device addresses).
+void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown);
+// Whether psm_device opens compute encoders with MTLDispatchTypeConcurrent.
+[[nodiscard]] bool ConcurrentCompute() noexcept;
 #endif
 
 } // namespace Libs::Graphics::Psm::Sync
