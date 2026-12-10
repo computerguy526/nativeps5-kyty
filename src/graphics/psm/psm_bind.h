@@ -68,6 +68,8 @@ void PackPush(const StageBindings& bindings, uint32_t push[32]);
 struct BindStats {
 	uint64_t stages = 0, buffers = 0, images = 0, samplers = 0, null_buffers = 0, arg_bytes = 0,
 	         resolve_ns = 0;
+	// Written buffers: with a proven range / taken whole (and those bytes).
+	uint64_t narrowed = 0, whole_writes = 0, whole_write_bytes = 0;
 };
 [[nodiscard]] BindStats GetBindStats() noexcept;
 

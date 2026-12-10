@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
@@ -74,12 +75,26 @@ id<MTLBuffer> LdsBuffer(const DispatchBind& dispatch, uint64_t& bytes) {
 	return buffer;
 }
 
+// The stride/swizzle/ADD_TID bits as the resource specialization normalizes them.
+uint32_t SpecializedPackedStride(const ShaderBufferResource& descriptor) {
+	auto       packed  = descriptor.PackedStride();
+	const auto stride  = packed & 0x3fffu;
+	const bool swizzle = stride != 0u && ((packed >> 14u) & 1u) != 0u;
+	if (stride == 0u) {
+		packed &= ~((1u << 14u) | (3u << 16u));
+	} else if (!swizzle) {
+		packed &= ~(3u << 16u);
+	}
+	return packed;
+}
+
 struct Resolver {
 	const IR::CompiledShaderInfo& info;
 	const IR::ResourceSnapshot&   snapshot;
 	StageBindings&                out;
 	ArgWriter&                    args;
-	bool                          dispatch;
+	const DispatchBind*           dispatch; // null: a draw
+	bool                          evaluated = false; // the write ranges, for this stage
 
 	// Guest buffer `index` at argument slot `slot`.
 	void Buffer(uint32_t slot, uint32_t index) {
@@ -105,9 +120,9 @@ struct Resolver {
 		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
 		PackOffset(index, adjustment);
 		if (resource.written) {
-			Sync::NoteGpuWrite(base, ref.size);
+			NoteWrites(index, descriptor, address, ref.size - adjustment);
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
-			if (dispatch && !resource.read && !info.info.has_bitwise_xor &&
+			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {
 				const bool fill = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
 				                  snapshot.uniform_fill.resource == index;
@@ -116,6 +131,38 @@ struct Resolver {
 		} else {
 			Sync::NoteGpuRead(base, ref.size);
 		}
+	}
+
+	// The guest bytes the stage can write through buffer `index` (the recompiler's write-range
+	// proof), or the whole binding: what a version bump, a readback wait and a hazard cover.
+	void NoteWrites(uint32_t index, const ShaderBufferResource& descriptor, uint64_t address,
+	                uint64_t size) {
+		static IR::WriteRangeEvaluator         evaluator;
+		static std::vector<IR::WriteRangeSpan> spans;
+		const auto*                            entry = info.write_ranges.Find(index);
+		if (entry != nullptr && entry->bounded &&
+		    SpecializedPackedStride(descriptor) == entry->packed_stride) {
+			if (!evaluated) {
+				evaluated = true;
+				IR::WriteRangeInputs inputs {.user_data     = snapshot.user_data,
+				                             .flattened_srt = snapshot.flattened_srt};
+				if (dispatch != nullptr && dispatch->groups[0] != 0) {
+					inputs.groups     = {dispatch->groups[0], dispatch->groups[1], dispatch->groups[2]};
+					inputs.has_groups = true;
+				}
+				evaluator.Evaluate(info.write_ranges, inputs);
+			}
+			if (evaluator.Spans(info.write_ranges, index, size, spans)) {
+				for (const auto& span: spans) {
+					Sync::NoteGpuWrite(address + span.begin, span.end - span.begin);
+				}
+				g_stats.narrowed++;
+				return;
+			}
+		}
+		g_stats.whole_writes++;
+		g_stats.whole_write_bytes += size;
+		Sync::NoteGpuWrite(address, size);
 	}
 
 	void Null(uint32_t slot, uint32_t index) {
@@ -164,7 +211,7 @@ struct Resolver {
 				                            resource.written ? MTLResourceUsageRead | MTLResourceUsageWrite
 				                                             : MTLResourceUsageRead);
 			}
-			if (Sync::ConcurrentCompute() && dispatch && !ref.null) {
+			if (Sync::ConcurrentCompute() && dispatch != nullptr && !ref.null) {
 				const auto address = Decode<ShaderTextureResource>(snapshot.images[index]).Base40();
 				Sync::NoteImageAccess(address, resource.written);
 			}
@@ -260,7 +307,7 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 		out.args        = block.buffer;
 		out.args_offset = block.offset;
 		ArgWriter args(refl, block.cpu, block.gpu_address);
-		Resolver  resolver {info, snapshot, out, args, dispatch != nullptr};
+		Resolver  resolver {info, snapshot, out, args, dispatch};
 		// Shader data last: the buffers pack their base adjustments into it.
 		const SlotBinding* shader_data = nullptr;
 		for (const auto& binding: refl.bindings) {
