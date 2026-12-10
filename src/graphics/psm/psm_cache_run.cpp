@@ -56,29 +56,38 @@ void Diagnose(const Record& record, const char* kind) {
 
 } // namespace
 
-void Open(const std::string& dir) {
+void Open(const std::string& dir, const std::string& title) {
 	auto&            s = S();
 	std::scoped_lock lock(s.mutex);
 	if (s.open || dir.empty()) {
 		return;
 	}
 	s.dir = dir;
+	std::string name; // of the title's own files
+	for (const char c: title) {
+		if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			name += c;
+		}
+	}
+	if (name.empty()) {
+		name = "psm";
+	}
 	if (!s.store.Open(s.dir / "store")) {
 		std::fprintf(stderr, "[psm] cache: %s cannot be written, off\n", dir.c_str());
 		return;
 	}
 	s.open = true;
 	s.diag = EnvOn("NPS5_PSM_DIAG_LIVE_KEYS");
-	if (!s.journal.Open(s.dir / "psm.journal", &s.known)) {
+	if (!s.journal.Open(s.dir / (name + ".journal"), &s.known)) {
 		std::fprintf(stderr, "[psm] cache: the journal cannot be written\n");
 	}
 	const auto own = s.known.order.size();
 	Records    list;
-	if (ReadRecords(s.dir / "psm.list", list)) {
+	if (ReadRecords(s.dir / (name + ".list"), list)) {
 		s.known.Merge(list);
 	}
 	s.counters.known = s.known.order.size();
-	std::fprintf(stderr, "[psm] cache open: %s: %zu shaders and %zu pipelines known (journal %zu, list adds %zu)%s\n", dir.c_str(),
+	std::fprintf(stderr, "[psm] cache open: %s/%s.journal: %zu shaders and %zu pipelines known (journal %zu, list adds %zu)%s\n", dir.c_str(), name.c_str(),
 	             s.known.shaders.size(), s.known.pipelines.size(), own, s.known.order.size() - own,
 	             s.known.damaged_bytes != 0 ? ", damaged records skipped" : "");
 }

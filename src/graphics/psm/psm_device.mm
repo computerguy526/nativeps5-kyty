@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+#include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -492,7 +493,9 @@ void InitDevice() {
 	} else if (const char* home = std::getenv("HOME"); home != nullptr) {
 		cache_dir = std::string(home) + "/Library/Caches/nps5-psm";
 	}
-	Cache::Open(cache_dir);
+	std::string title;
+	(void)Loader::SystemContentParamSfoGetString("TITLE_ID", &title);
+	Cache::Open(cache_dir, title);
 	InitShaders(g.device, cache_dir);
 	if (Cache::IsOpen()) {
 		InitPipelines(cache_dir.c_str());

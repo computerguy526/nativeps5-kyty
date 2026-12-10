@@ -4,9 +4,9 @@
 // psmetal: the running game's shader/pipeline cache: opens the journal and the store (psm_cache.h),
 // builds what earlier sessions used before it is drawn, records and counts what this one uses.
 //
-//   <cache dir>/psm.journal   every shader and pipeline used, first-use order (keep it)
-//   <cache dir>/psm.list      records from elsewhere (other machines, converted lists); optional
-//   <cache dir>/store/        compiled results
+//   <cache dir>/<title>.journal   every shader and pipeline used, first-use order (keep it)
+//   <cache dir>/<title>.list      records from elsewhere (other machines, converted lists); optional
+//   <cache dir>/store/            compiled results, all titles'
 //   NPS5_PSM_PREPARE=0            nothing is built ahead
 //   NPS5_PSM_PREPARE_THREADS=<n>  (default: the performance cores - 2)
 //   NPS5_PSM_PREPARE_WAIT_S=<n>   the first draw waits this long for it at most (default 60)
@@ -21,8 +21,8 @@ struct PipelineKey;
 
 namespace Libs::Graphics::Psm::Cache {
 
-// Once, before the shader cache starts. dir "": everything here is off.
-void Open(const std::string& dir);
+// Once, before the shader cache starts. dir "": everything here is off. title "": "psm".
+void Open(const std::string& dir, const std::string& title = {});
 // Counters line, use counts, sync. Also what a normal exit calls.
 void Close();
 [[nodiscard]] bool   IsOpen();
