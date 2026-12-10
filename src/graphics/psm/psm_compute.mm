@@ -159,21 +159,29 @@ bool ResolvePatternFill(const Program& program, const ShaderComputeInputInfo& in
 	}
 	const uint64_t invocations = uint64_t {groups[0]} * input.threads_num[0];
 	const uint64_t dwords      = size / 4u;
-	if (invocations < dwords || invocations - dwords >= input.threads_num[0]) {
-		return false;
-	}
 	if (pattern != UINT32_MAX) {
+		if (invocations < dwords || invocations - dwords >= input.threads_num[0]) {
+			return false;
+		}
 		ShaderBufferResource v;
 		std::copy_n(resources.buffers[pattern].dwords.begin(), 4, v.fields);
 		return !Sync::GpuWritePending(v.Base48(), 4) && Memory::Read(v.Base48(), &word, 4);
 	}
+	// s[0:3] the V#, s[4:7] the dwords (thread i stores s[4 + (i & 3)]), s8 their number.
 	const auto& user = resources.user_data;
-	if (info.buffers.size() == 1 && user.size() >= 9 && user[4] == user[5] && user[4] == user[6] &&
-	    user[4] == user[7] && user[8] == dwords) {
-		word = user[4];
-		return true;
+	if (info.buffers.size() != 1 || user.size() < 9 || user[4] != user[5] || user[4] != user[6] ||
+	    user[4] != user[7] || user[8] == 0 || invocations < user[8] ||
+	    invocations - user[8] >= input.threads_num[0]) {
+		return false;
 	}
-	return false;
+	ShaderBufferResource v;
+	std::copy_n(resources.buffers[destination].dwords.begin(), 4, v.fields);
+	if (v.Stride() != 4 || v.SwizzleEnabled() || v.AddTid()) {
+		return false;
+	}
+	size = std::min<uint64_t>(size, uint64_t {user[8]} * 4u);
+	word = user[4];
+	return true;
 }
 
 // The first large dispatches and fills, and every kernel that only writes buffers, for the log.
