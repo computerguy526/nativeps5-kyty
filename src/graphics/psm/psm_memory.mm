@@ -1,0 +1,1281 @@
+// psm: guest memory on the GPU without copies (psm_memory.h).
+//
+// Windows. Guest memory is reached through no-copy MTLBuffers over 16 MiB aligned pieces
+// ("slot windows"), cut to the contiguous run of mapped guest memory they lie in, so a hole never
+// gets into a buffer and nothing is ever zero-filled or copied. A range that crosses a slot border
+// gets a window of its own (2 MiB aligned). Each window is made over a private read-write
+// mach_vm_remap of the guest view: one call whatever number of mappings the range spans, and the
+// page watch of the guest view (a store trap) never gets in the way of making a buffer.
+//
+// The idea of aligned lazily made no-copy windows, cut at holes, is PS4Recomp's (GuestBuffer in
+// ps4_gnm_draw.mm, GPL-2.0-or-later); the code is not.
+
+#import <Metal/Metal.h>
+
+#include "common/guestAddress.h"
+#include "graphics/psm/psm_memory.h"
+
+#ifndef PSM_MEMORY_TESTS
+#include "common/virtualMemory.h"
+#include "kernel/memory.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <os/lock.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace Libs::Graphics::Psm::Memory {
+
+namespace {
+
+constexpr uint64_t HostPage      = 16384;
+constexpr uint32_t HostPageBits  = 14;
+constexpr uint64_t AddressLimit  = uint64_t {1} << 40u;
+constexpr uint32_t SlotBits      = 24; // 16 MiB windows
+constexpr uint64_t SlotBytes     = uint64_t {1} << SlotBits;
+constexpr uint64_t SlotCount     = AddressLimit >> SlotBits;
+constexpr uint64_t CrossAlign    = uint64_t {2} << 20u;
+constexpr uint32_t RegionBits    = 22; // 4 MiB of versions and watches
+constexpr uint64_t RegionBytes   = uint64_t {1} << RegionBits;
+constexpr uint64_t RegionCount   = AddressLimit >> RegionBits;
+constexpr uint32_t RegionPages   = RegionBytes / HostPage;
+constexpr uint64_t UploadChunk   = uint64_t {4} << 20u;
+constexpr uint64_t BdaPages      = AddressLimit / HostPage;
+constexpr uint64_t BdaTableBytes = BdaPages * sizeof(uint64_t); // 512 MiB of address space
+constexpr uint64_t BdaChunkBytes = uint64_t {2} << 20u;          // 4 GiB of guest memory
+constexpr uint64_t BdaChunks     = BdaTableBytes / BdaChunkBytes;
+constexpr uint64_t FaultBytes    = BdaPages / 8;
+constexpr uint64_t NullBytes     = 65536;
+
+struct UnfairLock {
+	os_unfair_lock raw = OS_UNFAIR_LOCK_INIT;
+	void           lock() noexcept { os_unfair_lock_lock(&raw); }
+	void           unlock() noexcept { os_unfair_lock_unlock(&raw); }
+};
+using Guard = std::lock_guard<UnfairLock>;
+
+uint64_t NowNs() noexcept {
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+constexpr uint64_t Down(uint64_t v, uint64_t a) {
+	return v & ~(a - 1);
+}
+constexpr uint64_t Up(uint64_t v, uint64_t a) {
+	return (v + a - 1) & ~(a - 1);
+}
+
+bool EnvOn(const char* name, bool fallback) {
+	const char* v = std::getenv(name);
+	return v == nullptr || *v == 0 ? fallback : !(v[0] == '0' && v[1] == 0);
+}
+uint64_t EnvMb(const char* name, uint64_t fallback_mb) {
+	const char* v = std::getenv(name);
+	return (v == nullptr || *v == 0 ? fallback_mb : std::strtoull(v, nullptr, 0)) << 20u;
+}
+
+// The host protection of the guest's own view: writable = no trap, else the first store traps.
+bool ProtectGuest(uint64_t address, uint64_t size, bool writable) noexcept {
+#ifdef PSM_MEMORY_TESTS
+	return ::mprotect(Guest::Ptr<void>(address), size, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+#else
+	return LibKernel::Memory::ProtectGuestHostMemory(
+	    address, size,
+	    writable ? Common::VirtualMemory::Mode::ReadWrite : Common::VirtualMemory::Mode::Read);
+#endif
+}
+
+struct AtomicStats {
+	std::atomic<uint64_t> resolves {0}, resolve_fast {0}, resolve_failed {0}, clamped {0};
+	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
+	    window_ns {0};
+	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
+	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
+	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
+	    cpu_notes {0};
+	std::atomic<uint64_t> gpu_marks {0}, readback_waits {0};
+	std::atomic<uint64_t> bda_pages {0}, bda_faults {0}, bda_faults_unmapped {0},
+	    bda_table_rebuilds {0};
+};
+AtomicStats g_stats;
+void        Add(std::atomic<uint64_t>& counter, uint64_t value = 1) noexcept {
+    counter.fetch_add(value, std::memory_order_relaxed);
+}
+
+Timeline g_timeline;
+uint64_t Tick() noexcept {
+	return g_timeline.current != nullptr ? g_timeline.current() : 0;
+}
+uint64_t DoneTick() noexcept {
+	return g_timeline.completed != nullptr ? g_timeline.completed() : UINT64_MAX;
+}
+
+// --- mapped guest memory -----------------------------------------------------------------------
+// Contiguous runs, base -> end; neighbours are merged.
+UnfairLock                   g_runs_lock;
+std::map<uint64_t, uint64_t> g_runs;
+std::atomic<uint64_t>        g_mapped_bytes {0};
+std::atomic<uint64_t>        g_map_generation {1};
+
+bool FindRun(uint64_t address, uint64_t& base, uint64_t& end) noexcept {
+	const Guard lock(g_runs_lock);
+	auto        it = g_runs.upper_bound(address);
+	if (it == g_runs.begin()) return false;
+	--it;
+	if (address >= it->second) return false;
+	base = it->first;
+	end  = it->second;
+	return true;
+}
+
+// --- versions and the CPU write watch ------------------------------------------------------------
+struct Region {
+	UnfairLock            lock;
+	std::atomic<uint64_t> watched[RegionPages / 64] {};
+	std::atomic<uint32_t> version[RegionPages] {};
+};
+std::atomic<Region*>  g_regions[RegionCount];
+std::atomic<uint64_t> g_epoch {1};
+std::atomic<uint32_t> g_fault_ahead {4};
+
+Region* FindRegion(uint64_t address) noexcept {
+	return address < AddressLimit ? g_regions[address >> RegionBits].load(std::memory_order_acquire)
+	                              : nullptr;
+}
+Region* GetRegion(uint64_t address) {
+	auto& slot   = g_regions[address >> RegionBits];
+	auto* region = slot.load(std::memory_order_acquire);
+	if (region == nullptr) {
+		auto* made = new Region();
+		if (slot.compare_exchange_strong(region, made, std::memory_order_acq_rel)) return made;
+		delete made;
+	}
+	return region;
+}
+
+// Calls fn(region base, first page, last page) for every 4 MiB region the range touches.
+template <typename Fn>
+void ForEachRegion(uint64_t address, uint64_t size, Fn&& fn) {
+	if (size == 0 || address >= AddressLimit) return;
+	const uint64_t end = size < AddressLimit - address ? address + size : AddressLimit;
+	for (uint64_t at = address; at < end;) {
+		const uint64_t base  = Down(at, RegionBytes);
+		const uint64_t stop  = std::min(end, base + RegionBytes);
+		const auto     first = uint32_t((at - base) >> HostPageBits);
+		const auto     last  = uint32_t((stop - base + HostPage - 1) >> HostPageBits);
+		fn(base, first, last);
+		at = stop;
+	}
+}
+
+// Runs of consecutive pages of [first, last) for which take(page) is true: fn(first, last).
+template <typename Take, typename Fn>
+void ForEachPageRun(uint32_t first, uint32_t last, Take&& take, Fn&& fn) {
+	for (uint32_t page = first; page < last;) {
+		if (!take(page)) {
+			page++;
+			continue;
+		}
+		const uint32_t start = page;
+		while (page < last && take(page)) page++;
+		fn(start, page);
+	}
+}
+
+bool Watched(const Region& r, uint32_t page) noexcept {
+	return (r.watched[page / 64].load(std::memory_order_acquire) >> (page % 64u) & 1u) != 0;
+}
+
+// Opens the watched pages of [first, last) and advances their versions. Returns the pages opened.
+// Async-signal context allowed.
+uint32_t ReleaseWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) noexcept {
+	const Guard lock(r.lock);
+	uint32_t    opened = 0;
+	ForEachPageRun(
+	    first, last, [&](uint32_t p) { return Watched(r, p); },
+	    [&](uint32_t from, uint32_t to) {
+		    for (uint32_t p = from; p < to; p++) {
+			    r.version[p].fetch_add(1, std::memory_order_acq_rel);
+			    r.watched[p / 64].fetch_and(~(uint64_t {1} << (p % 64u)), std::memory_order_acq_rel);
+		    }
+		    opened += to - from;
+		    (void)ProtectGuest(base + uint64_t {from} * HostPage, uint64_t {to - from} * HostPage,
+		                       true);
+	    });
+	if (opened != 0) g_epoch.fetch_add(1, std::memory_order_acq_rel);
+	return opened;
+}
+
+void ArmWatch(Region& r, uint64_t base, uint32_t first, uint32_t last) {
+	const Guard lock(r.lock);
+	ForEachPageRun(
+	    first, last, [&](uint32_t p) { return !Watched(r, p); },
+	    [&](uint32_t from, uint32_t to) {
+		    // Only mapped memory can be protected; holes count as never written.
+		    for (uint32_t p = from; p < to; p++) {
+			    r.watched[p / 64].fetch_or(uint64_t {1} << (p % 64u), std::memory_order_acq_rel);
+		    }
+		    uint64_t       at  = base + uint64_t {from} * HostPage;
+		    const uint64_t end = base + uint64_t {to} * HostPage;
+		    while (at < end) {
+			    uint64_t run_base = 0, run_end = 0;
+			    if (!FindRun(at, run_base, run_end)) {
+				    at += HostPage;
+				    continue;
+			    }
+			    const uint64_t stop = std::min(end, Up(run_end, HostPage));
+			    (void)ProtectGuest(at, stop - at, false);
+			    at = stop;
+		    }
+		    Add(g_stats.watch_calls);
+		    Add(g_stats.watch_pages, to - from);
+	    });
+}
+
+// --- windows -------------------------------------------------------------------------------------
+struct Window {
+	uint64_t      base = 0, end = 0; // guest
+	uint64_t      gpu  = 0;
+	uint64_t      tick = 0;          // retired: the last tick that may use it
+	id<MTLBuffer> buffer;
+	Window*       next  = nullptr;   // slot windows: the next one starting in the slot
+	bool          cross = false;
+};
+
+UnfairLock           g_win_lock;
+Window*              g_slots[SlotCount]; // under g_win_lock
+std::vector<Window*> g_cross;            // windows over slot borders
+Window*              g_mru[4] {};
+uint32_t             g_mru_next = 0;
+std::vector<Window*> g_retired; // in tick order
+std::vector<uint64_t> g_remap_slots; // slots whose window an unmap cut, to be made again for BDA
+std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_refused; // ranges no buffer could be made of -> map generation
+
+id<MTLDevice>       g_device;
+id<MTLCommandQueue> g_queue;
+bool                g_untracked = false;
+uint64_t            g_max_window = uint64_t {1} << 30u;
+id<MTLBuffer>       g_null;
+
+// --- residency -----------------------------------------------------------------------------------
+UnfairLock          g_res_lock;
+id<MTLResidencySet> g_sets[int(ResidencyClass::Count)];
+std::atomic<bool>   g_set_dirty[int(ResidencyClass::Count)];
+struct ResidentEntry {
+	ResidencyClass    cls;
+	id<MTLAllocation> held; // an address in the map is never reused by another allocation
+};
+std::unordered_map<const void*, ResidentEntry>      g_resident;
+std::vector<std::pair<id<MTLAllocation>, uint64_t>> g_leaving; // (allocation, last tick)
+
+// --- BDA -----------------------------------------------------------------------------------------
+uint64_t*             g_bda_table = nullptr; // CPU view of the page table
+mach_vm_address_t     g_bda_zero  = 0;       // one zero chunk shared by every unused chunk
+bool                  g_bda_flat  = false;   // no sharing: a plain buffer
+bool                  g_bda_chunk_used[BdaChunks] {};
+bool                  g_bda_dirty = false; // a chunk was replaced: make the buffer again
+id<MTLBuffer>         g_bda_buffer;
+id<MTLBuffer>         g_bda_fault;
+bool                  g_bda_eager      = true;
+uint64_t              g_bda_max        = 0;
+uint64_t              g_bda_generation = 0;
+bool                  g_bda_scan       = true; // once a frame
+std::vector<uint64_t> g_bda_todo; // guest addresses of pieces without a window (untouched so far)
+size_t                g_bda_cursor = 0;
+constexpr uint32_t    BdaScanPerFrame = 4;
+
+void BdaUseChunk(uint64_t chunk) {
+	if (g_bda_flat || g_bda_chunk_used[chunk]) return;
+	mach_vm_address_t at = mach_vm_address_t(g_bda_table) + chunk * BdaChunkBytes;
+	if (mach_vm_allocate(mach_task_self(), &at, BdaChunkBytes, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) !=
+	    KERN_SUCCESS) {
+		std::fprintf(stderr, "[psm] memory: no memory for the BDA page table\n");
+		return;
+	}
+	g_bda_chunk_used[chunk] = true;
+	g_bda_dirty             = true;
+}
+
+// Publishes (or with `gone` takes back) a slot window's pages. g_win_lock held.
+void BdaWindow(const Window& w, bool gone) {
+	if (g_bda_table == nullptr || w.cross) return;
+	const uint64_t first = w.base >> HostPageBits, last = w.end >> HostPageBits;
+	for (uint64_t page = first; page < last; page++) {
+		const uint64_t chunk = page * sizeof(uint64_t) / BdaChunkBytes;
+		if (!g_bda_flat && !g_bda_chunk_used[chunk]) {
+			if (gone) continue;
+			BdaUseChunk(chunk);
+			if (!g_bda_chunk_used[chunk]) return;
+		}
+		const uint64_t value = w.gpu + (page - first) * HostPage;
+		if (!gone) {
+			g_bda_table[page] = value;
+		} else if (g_bda_table[page] == value) {
+			g_bda_table[page] = 0;
+		}
+	}
+	if (gone) {
+		g_stats.bda_pages.fetch_sub(last - first, std::memory_order_relaxed);
+	} else {
+		Add(g_stats.bda_pages, last - first);
+	}
+}
+
+// A no-copy buffer over guest [lo, hi) (host-page aligned, mapped). g_win_lock held.
+Window* MakeWindow(uint64_t lo, uint64_t hi, bool cross) {
+	const auto key = std::make_pair(lo, hi);
+	if (!g_refused.empty()) {
+		const auto it = g_refused.find(key);
+		if (it != g_refused.end()) {
+			if (it->second == g_map_generation.load(std::memory_order_acquire)) return nullptr;
+			g_refused.erase(it);
+		}
+	}
+	const uint64_t    start = NowNs();
+	const uint64_t    size  = hi - lo;
+	mach_vm_address_t view  = 0;
+	vm_prot_t         cur = 0, max = 0;
+	id<MTLBuffer>     buffer = nil;
+	kern_return_t     kr =
+	    mach_vm_remap(mach_task_self(), &view, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+	                  mach_vm_address_t(Guest::Ptr<void>(lo)), FALSE, &cur, &max, VM_INHERIT_NONE);
+	if (kr == KERN_SUCCESS) {
+		// The view comes with the guest pages' protection of this moment (the watch).
+		if (mach_vm_protect(mach_task_self(), view, size, FALSE, VM_PROT_READ | VM_PROT_WRITE) !=
+		    KERN_SUCCESS) {
+			(void)mach_vm_protect(mach_task_self(), view, size, FALSE, VM_PROT_READ);
+		}
+		const MTLResourceOptions options =
+		    MTLResourceStorageModeShared |
+		    (g_untracked ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeDefault);
+		buffer = [g_device newBufferWithBytesNoCopy:reinterpret_cast<void*>(view)
+		                                     length:size
+		                                    options:options
+		                                deallocator:^(void* p, NSUInteger n) {
+			                                (void)mach_vm_deallocate(mach_task_self(),
+			                                                         mach_vm_address_t(p), n);
+		                                }];
+		if (buffer == nil) (void)mach_vm_deallocate(mach_task_self(), view, size);
+	}
+	if (buffer == nil) {
+		g_refused[key] = g_map_generation.load(std::memory_order_acquire);
+		std::fprintf(stderr, "[psm] memory: no buffer over guest 0x%llx+0x%llx (remap %d)\n", lo, size, kr);
+		return nullptr;
+	}
+	auto* w   = new Window();
+	w->base   = lo;
+	w->end    = hi;
+	w->gpu    = buffer.gpuAddress;
+	w->buffer = buffer;
+	w->cross  = cross;
+	if (cross) {
+		g_cross.push_back(w);
+	} else {
+		auto*& slot = g_slots[lo >> SlotBits];
+		w->next     = slot;
+		slot        = w;
+		BdaWindow(*w, false);
+	}
+	AddResident(buffer, ResidencyClass::Static);
+	Add(g_stats.windows);
+	Add(g_stats.windows_made);
+	Add(g_stats.window_bytes, size);
+	Add(g_stats.window_ns, NowNs() - start);
+	return w;
+}
+
+// Takes a window out of use; its buffer lives until `tick` completed. g_win_lock held; the caller
+// has unlinked it.
+void RetireWindow(Window* w) {
+	BdaWindow(*w, true);
+	for (auto& m: g_mru) {
+		if (m == w) m = nullptr;
+	}
+	w->tick = Tick();
+	g_retired.push_back(w);
+	g_stats.windows.fetch_sub(1, std::memory_order_relaxed);
+	g_stats.window_bytes.fetch_sub(w->end - w->base, std::memory_order_relaxed);
+	Add(g_stats.windows_retired);
+}
+
+bool Holds(const Window* w, uint64_t address, uint64_t end) noexcept {
+	return w != nullptr && address >= w->base && end <= w->end;
+}
+
+// The slot window holding guest `address`, made when missing. g_win_lock held.
+Window* SlotWindow(uint64_t address) {
+	for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
+		if (Holds(w, address, address + 1)) return w;
+	}
+	uint64_t run_base = 0, run_end = 0;
+	if (!FindRun(address, run_base, run_end)) return nullptr;
+	const uint64_t slot = Down(address, SlotBytes);
+	const uint64_t lo   = std::max(slot, Down(run_base, HostPage));
+	const uint64_t hi   = std::min(slot + SlotBytes, Up(run_end, HostPage));
+	return MakeWindow(lo, hi, false);
+}
+
+// The window holding [address, +size); size is cut to the mapping. g_win_lock held.
+Window* FindWindow(uint64_t address, uint64_t& size) {
+	if (address == 0 || address >= AddressLimit || size == 0) return nullptr;
+	uint64_t end = size < AddressLimit - address ? address + size : AddressLimit;
+	for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
+		if (Holds(w, address, end)) {
+			Add(g_stats.resolve_fast);
+			return w;
+		}
+	}
+	for (auto* m: g_mru) {
+		if (Holds(m, address, end)) {
+			Add(g_stats.resolve_fast);
+			return m;
+		}
+	}
+	uint64_t run_base = 0, run_end = 0;
+	if (!FindRun(address, run_base, run_end)) return nullptr;
+	uint64_t limit = std::min(run_end, address + g_max_window);
+	if (end > limit) {
+		end  = limit;
+		size = end - address;
+		Add(g_stats.clamped);
+	}
+	const uint64_t slot = Down(address, SlotBytes);
+	if (end <= slot + SlotBytes) {
+		for (auto* w = g_slots[address >> SlotBits]; w != nullptr; w = w->next) {
+			if (Holds(w, address, end)) return w;
+		}
+		// The mapping grew since the slot's window was made: both stay.
+		const uint64_t lo = std::max(slot, Down(run_base, HostPage));
+		const uint64_t hi = std::min(slot + SlotBytes, Up(run_end, HostPage));
+		return MakeWindow(lo, hi, false);
+	}
+	Window* found = nullptr;
+	for (auto* w: g_cross) {
+		if (Holds(w, address, end)) {
+			found = w;
+			break;
+		}
+	}
+	if (found == nullptr) {
+		const uint64_t lo = std::max(Down(address, CrossAlign), Down(run_base, HostPage));
+		const uint64_t hi = std::min(Up(end, CrossAlign), Up(run_end, HostPage));
+		found             = MakeWindow(lo, hi, true);
+	}
+	if (found != nullptr) g_mru[g_mru_next++ & 3u] = found;
+	return found;
+}
+
+// --- GPU write ticks -------------------------------------------------------------------------------
+struct PendingWrite {
+	uint64_t lo, hi, tick;
+};
+UnfairLock                g_pending_lock;
+std::vector<PendingWrite> g_pending;
+uint32_t                  g_pending_slot[64] {};
+
+// --- uploads (recording thread) -------------------------------------------------------------------
+struct Chunk {
+	id<MTLBuffer> buffer;
+	uint8_t*      cpu  = nullptr;
+	uint64_t      gpu  = 0;
+	uint64_t      size = 0;
+	uint64_t      tick = 0; // last tick that wrote into it
+};
+Chunk              g_chunk;
+uint64_t           g_chunk_used = 0;
+std::vector<Chunk> g_busy; // in tick order
+std::vector<Chunk> g_free;
+
+bool NextChunk(uint64_t bytes) {
+	if (g_chunk.buffer != nil) {
+		g_chunk.tick = Tick();
+		g_busy.push_back(g_chunk);
+		g_chunk = {};
+	}
+	const uint64_t done = g_timeline.completed != nullptr ? DoneTick() : 0;
+	for (size_t i = 0; i < g_busy.size() && g_busy[i].tick <= done;) {
+		if (g_busy[i].size == UploadChunk && g_free.size() < 64) {
+			g_free.push_back(g_busy[i]);
+		} else {
+			RemoveResident(g_busy[i].buffer);
+		}
+		g_busy.erase(g_busy.begin() + ptrdiff_t(i));
+	}
+	g_chunk_used = 0;
+	if (bytes <= UploadChunk && !g_free.empty()) {
+		g_chunk = g_free.back();
+		g_free.pop_back();
+		return true;
+	}
+	const uint64_t size   = std::max(UploadChunk, Up(bytes, HostPage));
+	id<MTLBuffer>  buffer = [g_device newBufferWithLength:size
+                                                options:MTLResourceStorageModeShared |
+                                                        MTLResourceCPUCacheModeWriteCombined |
+                                                        MTLResourceHazardTrackingModeUntracked];
+	if (buffer == nil) return false;
+	AddResident(buffer, ResidencyClass::Static);
+	g_chunk = {buffer, static_cast<uint8_t*>(buffer.contents), buffer.gpuAddress, size, 0};
+	Add(g_stats.upload_chunks);
+	return true;
+}
+
+} // namespace
+
+// === guest mappings ==============================================================================
+
+void OnMap(uint64_t address, uint64_t size) {
+	if (size == 0 || address >= AddressLimit) return;
+	{
+		const Guard lock(g_runs_lock);
+		uint64_t    lo = address, hi = std::min(address + size, AddressLimit);
+		auto        it = g_runs.upper_bound(lo);
+		if (it != g_runs.begin() && std::prev(it)->second >= lo) --it;
+		while (it != g_runs.end() && it->first <= hi) {
+			lo = std::min(lo, it->first);
+			hi = std::max(hi, it->second);
+			g_mapped_bytes.fetch_sub(it->second - it->first, std::memory_order_relaxed);
+			it = g_runs.erase(it);
+		}
+		g_runs[lo] = hi;
+		g_mapped_bytes.fetch_add(hi - lo, std::memory_order_relaxed);
+		g_map_generation.fetch_add(1, std::memory_order_acq_rel);
+	}
+	// What was cached of the addresses (a hole reads as never written) is of other memory.
+	ForEachRegion(address, size, [](uint64_t base, uint32_t first, uint32_t last) {
+		if (auto* r = FindRegion(base); r != nullptr) (void)ReleaseWatch(*r, base, first, last);
+	});
+}
+
+void OnUnmap(uint64_t address, uint64_t size) {
+	if (size == 0 || address >= AddressLimit) return;
+	const uint64_t lo = address, hi = std::min(address + size, AddressLimit);
+	{
+		const Guard lock(g_runs_lock);
+		auto        it = g_runs.upper_bound(lo);
+		if (it != g_runs.begin()) --it;
+		while (it != g_runs.end() && it->first < hi) {
+			const uint64_t start = it->first, stop = it->second;
+			if (stop <= lo) {
+				++it;
+				continue;
+			}
+			it = g_runs.erase(it);
+			if (start < lo) g_runs[start] = lo;
+			if (stop > hi) g_runs[hi] = stop;
+			g_mapped_bytes.fetch_sub(std::min(stop, hi) - std::max(start, lo),
+			                         std::memory_order_relaxed);
+			it = g_runs.lower_bound(std::min(stop, hi));
+		}
+		g_map_generation.fetch_add(1, std::memory_order_acq_rel);
+	}
+	// Every watch in the range is off before the host releases the pages.
+	ForEachRegion(lo, hi - lo, [](uint64_t base, uint32_t first, uint32_t last) {
+		if (auto* r = FindRegion(base); r != nullptr) (void)ReleaseWatch(*r, base, first, last);
+	});
+	const Guard lock(g_win_lock);
+	for (uint64_t slot = lo >> SlotBits; slot <= (hi - 1) >> SlotBits; slot++) {
+		bool cut = false;
+		for (auto** link = &g_slots[slot]; *link != nullptr;) {
+			auto* w = *link;
+			if (w->base < hi && lo < w->end) {
+				*link = w->next;
+				cut |= w->base < lo || w->end > hi;
+				RetireWindow(w);
+			} else {
+				link = &w->next;
+			}
+		}
+		if (cut && g_bda_table != nullptr) g_remap_slots.push_back(slot);
+	}
+	for (size_t i = 0; i < g_cross.size();) {
+		auto* w = g_cross[i];
+		if (w->base < hi && lo < w->end) {
+			g_cross[i] = g_cross.back();
+			g_cross.pop_back();
+			RetireWindow(w);
+		} else {
+			i++;
+		}
+	}
+}
+
+bool IsMapped(uint64_t address, uint64_t size) noexcept {
+	uint64_t base = 0, end = 0;
+	return size != 0 && address != 0 && address < AddressLimit && FindRun(address, base, end) &&
+	       size <= end - address;
+}
+
+uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
+	uint64_t base = 0, end = 0;
+	if (address == 0 || address >= AddressLimit || !FindRun(address, base, end)) return 0;
+	return std::min(size, end - address);
+}
+
+// === CPU writes ==================================================================================
+
+bool HandleFault(uint64_t address, bool is_write) noexcept {
+	if (auto* r = FindRegion(address); r != nullptr && is_write) {
+		const uint64_t base  = Down(address, RegionBytes);
+		const auto     page  = uint32_t((address - base) >> HostPageBits);
+		const uint32_t ahead = g_fault_ahead.load(std::memory_order_relaxed);
+		if (Watched(*r, page)) {
+			const uint32_t first  = page / ahead * ahead;
+			const uint32_t opened = ReleaseWatch(*r, base, first, std::min(first + ahead, RegionPages));
+			Add(g_stats.faults);
+			Add(g_stats.fault_pages, opened);
+			return true;
+		}
+	}
+	// Another thread opened the page meanwhile (the access retries), or a fault that is not ours.
+	return IsMapped(address, 1);
+}
+
+bool NoteCpuWrite(uint64_t address, uint64_t size) noexcept {
+	uint32_t opened = 0;
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
+		auto* r = FindRegion(base);
+		if (r == nullptr) return;
+		for (uint32_t p = first; p < last; p++) {
+			if (Watched(*r, p)) {
+				opened += ReleaseWatch(*r, base, p, last);
+				break;
+			}
+		}
+	});
+	if (opened != 0) Add(g_stats.cpu_notes);
+	return opened != 0;
+}
+
+void ResyncProtection(uint64_t address, uint64_t size) noexcept {
+	(void)NoteCpuWrite(address, size);
+}
+
+uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept {
+	uint64_t sum = 1;
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
+		const auto* r = FindRegion(base);
+		if (r == nullptr) return;
+		for (uint32_t p = first; p < last; p++) sum += r->version[p].load(std::memory_order_acquire);
+	});
+	return sum;
+}
+
+uint64_t Version(uint64_t address, uint64_t size) {
+	uint64_t sum = 1;
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
+		auto* r   = GetRegion(base);
+		bool  all = true;
+		for (uint32_t word = first / 64; word <= (last - 1) / 64 && all; word++) {
+			uint64_t mask = ~uint64_t {0};
+			if (word == first / 64) mask &= ~uint64_t {0} << (first % 64u);
+			if (word == (last - 1) / 64) mask &= ~uint64_t {0} >> (63u - (last - 1) % 64u);
+			all = (r->watched[word].load(std::memory_order_acquire) & mask) == mask;
+		}
+		// Armed before the caller reads the bytes: a later store is seen by the next call.
+		if (!all) ArmWatch(*r, base, first, last);
+		for (uint32_t p = first; p < last; p++) sum += r->version[p].load(std::memory_order_acquire);
+	});
+	return sum;
+}
+
+uint64_t Epoch() noexcept {
+	return g_epoch.load(std::memory_order_acquire);
+}
+
+void SetFaultAheadPages(uint32_t host_pages) noexcept {
+	if (host_pages != 0 && (host_pages & (host_pages - 1)) == 0 && host_pages <= RegionPages) {
+		g_fault_ahead.store(host_pages, std::memory_order_relaxed);
+	}
+}
+
+// === GPU writes ==================================================================================
+
+void MarkGpuWritten(uint64_t address, uint64_t size) {
+	if (size == 0 || address >= AddressLimit) return;
+	Add(g_stats.gpu_marks);
+	bool bumped = false;
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
+		auto* r = FindRegion(base);
+		if (r == nullptr) return; // nothing was ever cached there
+		for (uint32_t p = first; p < last; p++) r->version[p].fetch_add(1, std::memory_order_acq_rel);
+		bumped = true;
+	});
+	if (bumped) g_epoch.fetch_add(1, std::memory_order_acq_rel);
+
+	const uint64_t tick = Tick();
+	const uint64_t hi   = address + size;
+	const Guard    lock(g_pending_lock);
+	auto&          slot = g_pending_slot[((address >> 8u) ^ size) & 63u];
+	if (slot < g_pending.size() && g_pending[slot].lo == address && g_pending[slot].hi == hi) {
+		g_pending[slot].tick = tick;
+		return;
+	}
+	if (g_pending.size() >= 512) {
+		const uint64_t done = DoneTick();
+		std::erase_if(g_pending, [&](const PendingWrite& w) { return w.tick <= done; });
+	}
+	slot = uint32_t(g_pending.size());
+	g_pending.push_back({address, hi, tick});
+}
+
+uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
+	const uint64_t done = DoneTick();
+	const uint64_t hi   = address + size;
+	uint64_t       tick = 0;
+	const Guard    lock(g_pending_lock);
+	for (const auto& w: g_pending) {
+		if (w.tick > done && w.tick > tick && w.lo < hi && address < w.hi) tick = w.tick;
+	}
+	return tick;
+}
+
+bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
+	return GpuWriteTick(address, size) != 0;
+}
+
+bool ReadbackRange(uint64_t address, uint64_t size) {
+	const uint64_t tick = GpuWriteTick(address, size);
+	if (tick == 0 || g_timeline.wait == nullptr) return false;
+	Add(g_stats.readback_waits);
+	g_timeline.wait(tick);
+	return true;
+}
+
+void SetTimeline(const Timeline& timeline) {
+	g_timeline = timeline;
+}
+
+// === CPU access ==================================================================================
+
+bool Read(uint64_t address, void* out, uint64_t size) {
+	const uint64_t usable = MappedSpan(address, size);
+	if (usable != size) std::memset(static_cast<uint8_t*>(out) + usable, 0, size - usable);
+	if (usable == 0) return size == 0;
+#ifdef PSM_MEMORY_TESTS
+	std::memcpy(out, Guest::Ptr<const void>(address), usable);
+#else
+	if (!LibKernel::Memory::GuestReadCopyNoFault(out, address, usable)) {
+		std::memset(out, 0, usable);
+		return false;
+	}
+#endif
+	return usable == size;
+}
+
+bool Write(uint64_t address, const void* data, uint64_t size) {
+	if (size == 0) return true;
+	if (!IsMapped(address, size)) return false;
+	(void)NoteCpuWrite(address, size);
+#ifdef PSM_MEMORY_TESTS
+	std::memcpy(Guest::Ptr<void>(address), data, size);
+	return true;
+#else
+	return LibKernel::Memory::TryWriteBacking(address, data, size);
+#endif
+}
+
+// === set-up ======================================================================================
+
+void SetUntracked(bool untracked) {
+	g_untracked = untracked;
+}
+
+void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	if (g_device != nil) return;
+	g_device = device;
+	g_queue  = queue;
+	if (EnvOn("NPS5_PSM_UNTRACKED", false)) g_untracked = true;
+	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", true);
+	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
+	g_max_window = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_WINDOW_MB", 1024), device.maxBufferLength);
+	static const char* const names[] = {"psm static", "psm dynamic"};
+	for (int i = 0; i < int(ResidencyClass::Count); i++) {
+		MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+		d.label                      = @(names[i]);
+		d.initialCapacity            = 1024;
+		NSError* error               = nil;
+		g_sets[i]                    = [device newResidencySetWithDescriptor:d error:&error];
+		if (g_sets[i] == nil) {
+			std::fprintf(stderr, "[psm] memory: no residency set: %s\n",
+			             error != nil ? error.localizedDescription.UTF8String : "?");
+			std::abort();
+		}
+		if (queue != nil) [queue addResidencySet:g_sets[i]];
+	}
+	g_null = [device newBufferWithLength:NullBytes options:MTLResourceStorageModeShared];
+	std::memset(g_null.contents, 0, NullBytes);
+	AddResident(g_null, ResidencyClass::Static);
+}
+
+void Shutdown() {
+	if (g_device == nil) return;
+	{
+		const Guard lock(g_win_lock);
+		for (auto& slot: g_slots) {
+			while (slot != nullptr) {
+				auto* w = slot;
+				slot    = w->next;
+				delete w;
+			}
+		}
+		for (auto* w: g_cross) delete w;
+		for (auto* w: g_retired) delete w;
+		g_cross.clear();
+		g_retired.clear();
+		g_refused.clear();
+		g_remap_slots.clear();
+		std::fill(std::begin(g_mru), std::end(g_mru), nullptr);
+		g_stats.windows      = 0;
+		g_stats.window_bytes = 0;
+	}
+	// No watch may outlive the renderer.
+	for (uint64_t i = 0; i < RegionCount; i++) {
+		if (auto* r = g_regions[i].load(std::memory_order_acquire); r != nullptr) {
+			(void)ReleaseWatch(*r, i << RegionBits, 0, RegionPages);
+		}
+	}
+	g_busy.clear();
+	g_free.clear();
+	g_chunk      = {};
+	g_chunk_used = 0;
+	g_null       = nil;
+	g_bda_buffer = nil;
+	g_bda_fault  = nil;
+	if (g_bda_table != nullptr && !g_bda_flat) {
+		(void)mach_vm_deallocate(mach_task_self(), mach_vm_address_t(g_bda_table), BdaTableBytes);
+		(void)mach_vm_deallocate(mach_task_self(), g_bda_zero, BdaChunkBytes);
+	}
+	g_bda_table      = nullptr;
+	g_bda_flat       = false;
+	g_bda_dirty      = false;
+	g_bda_generation = 0;
+	std::fill(std::begin(g_bda_chunk_used), std::end(g_bda_chunk_used), false);
+	{
+		const Guard lock(g_res_lock);
+		g_resident.clear();
+		g_leaving.clear();
+		for (int i = 0; i < int(ResidencyClass::Count); i++) {
+			if (g_queue != nil) [g_queue removeResidencySet:g_sets[i]];
+			g_sets[i] = nil;
+		}
+	}
+	g_queue  = nil;
+	g_device = nil;
+}
+
+// === guest range -> buffer =========================================================================
+
+BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
+	BufferRef ref;
+	Add(g_stats.resolves);
+	{
+		const Guard lock(g_win_lock);
+		const auto* w = FindWindow(address, size);
+		if (w == nullptr) {
+			Add(g_stats.resolve_failed);
+			return ref;
+		}
+		ref.buffer      = w->buffer;
+		ref.offset      = address - w->base;
+		ref.gpu_address = w->gpu + ref.offset;
+		ref.size        = size;
+	}
+	if (access != Access::Read) MarkGpuWritten(address, size);
+	return ref;
+}
+
+uint64_t GpuAddress(uint64_t address) {
+	if (address == 0 || address >= AddressLimit) return 0;
+	const Guard lock(g_win_lock);
+	const auto* w = SlotWindow(address);
+	return w != nullptr ? w->gpu + (address - w->base) : 0;
+}
+
+BufferRef Null() {
+	BufferRef ref;
+	ref.buffer      = g_null;
+	ref.gpu_address = g_null.gpuAddress;
+	return ref;
+}
+
+// === uploads =====================================================================================
+
+UploadRef Alloc(uint64_t size, uint64_t align) {
+	if (size == 0) size = 4;
+	uint64_t at = Up(g_chunk_used, align);
+	if (g_chunk.buffer == nil || at + size > g_chunk.size) {
+		if (!NextChunk(size)) return {};
+		at = 0;
+	}
+	g_chunk_used = at + size;
+	Add(g_stats.uploads);
+	Add(g_stats.upload_bytes, size);
+	UploadRef ref;
+	ref.buffer      = g_chunk.buffer;
+	ref.offset      = at;
+	ref.gpu_address = g_chunk.gpu + at;
+	ref.cpu         = g_chunk.cpu + at;
+	return ref;
+}
+
+UploadRef Upload(const void* data, uint64_t size, uint64_t align) {
+	const auto ref = Alloc(size, align);
+	if (ref.cpu != nullptr && size != 0) std::memcpy(ref.cpu, data, size);
+	return ref;
+}
+
+// === BDA =========================================================================================
+
+namespace {
+
+id<MTLBuffer> MakeBdaBuffer() {
+	return [g_device newBufferWithBytesNoCopy:g_bda_table
+	                                   length:BdaTableBytes
+	                                  options:MTLResourceStorageModeShared |
+	                                          MTLResourceHazardTrackingModeUntracked
+	                              deallocator:nil];
+}
+
+// The 512 MiB table as one range of address space whose unused 2 MiB pieces are all the same zero
+// pages: about 2 MiB of memory per 4 GiB of guest addresses in use. g_win_lock held.
+void CreateBdaTable() {
+	mach_vm_address_t at = 0;
+	vm_prot_t         cur = 0, max = 0;
+	bool              ok =
+	    mach_vm_allocate(mach_task_self(), &g_bda_zero, BdaChunkBytes, VM_FLAGS_ANYWHERE) ==
+	        KERN_SUCCESS &&
+	    mach_vm_allocate(mach_task_self(), &at, BdaTableBytes, VM_FLAGS_ANYWHERE) == KERN_SUCCESS;
+	for (uint64_t chunk = 0; ok && chunk < BdaChunks; chunk++) {
+		mach_vm_address_t piece = at + chunk * BdaChunkBytes;
+		ok = mach_vm_remap(mach_task_self(), &piece, BdaChunkBytes, 0,
+		                   VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), g_bda_zero, FALSE,
+		                   &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
+	}
+	if (ok) {
+		g_bda_table  = reinterpret_cast<uint64_t*>(at);
+		g_bda_buffer = MakeBdaBuffer();
+	}
+	if (g_bda_buffer == nil) {
+		std::fprintf(stderr, "[psm] memory: BDA page table: plain 512 MiB buffer\n");
+		g_bda_flat   = true;
+		g_bda_buffer = [g_device newBufferWithLength:BdaTableBytes
+		                                     options:MTLResourceStorageModeShared |
+		                                             MTLResourceHazardTrackingModeUntracked];
+		g_bda_table  = static_cast<uint64_t*>(g_bda_buffer.contents);
+	}
+	AddResident(g_bda_buffer, ResidencyClass::Static);
+	for (auto* slot: g_slots) {
+		for (auto* w = slot; w != nullptr; w = w->next) BdaWindow(*w, false);
+	}
+}
+
+// Whether the guest touched any page of [lo, hi): an untouched one would be filled with zeroes and
+// wired for nothing.
+bool Touched(uint64_t lo, uint64_t hi) {
+	char           pages[SlotBytes / HostPage];
+	const uint64_t size = hi - lo;
+	if (size > SlotBytes || ::mincore(Guest::Ptr<void>(lo), size, pages) != 0) return true;
+	for (uint64_t i = 0; i < size / HostPage; i++) {
+		if ((pages[i] & (MINCORE_INCORE | MINCORE_REFERENCED | MINCORE_MODIFIED | MINCORE_PAGED_OUT)) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Makes the slot windows of guest memory the game has touched: everything at the first call, then a
+// few pieces a frame (asking costs tens of microseconds a piece). g_win_lock held.
+void BdaMapTouched() {
+	const auto generation = g_map_generation.load(std::memory_order_acquire);
+	const bool first      = g_bda_generation == 0;
+	if (g_bda_generation != generation) {
+		g_bda_generation = generation;
+		g_bda_todo.clear();
+		g_bda_cursor = 0;
+		const Guard lock(g_runs_lock);
+		for (const auto& [lo, hi]: g_runs) {
+			for (uint64_t slot = Down(lo, SlotBytes); slot < hi; slot += SlotBytes) {
+				g_bda_todo.push_back(std::max(slot, lo));
+			}
+		}
+	}
+	for (uint32_t n = 0, asked = 0; n < g_bda_todo.size() && (first || asked < BdaScanPerFrame);) {
+		if (g_bda_cursor >= g_bda_todo.size()) g_bda_cursor = 0;
+		const uint64_t a = g_bda_todo[g_bda_cursor];
+		uint64_t       base = 0, end = 0;
+		n++;
+		if (!FindRun(a, base, end)) {
+			g_bda_cursor++;
+			continue;
+		}
+		const uint64_t b    = std::min(Down(a, SlotBytes) + SlotBytes, end);
+		bool           have = false;
+		for (auto* w = g_slots[a >> SlotBits]; w != nullptr && !have; w = w->next) {
+			have = Holds(w, a, b);
+		}
+		if (!have) {
+			asked++;
+			if (!Touched(a, Up(b, HostPage))) {
+				g_bda_cursor++;
+				continue;
+			}
+			if (g_stats.window_bytes.load(std::memory_order_relaxed) + (b - a) > g_bda_max) return;
+			uint64_t size = b - a;
+			(void)FindWindow(a, size);
+		}
+		g_bda_todo[g_bda_cursor] = g_bda_todo.back();
+		g_bda_todo.pop_back();
+	}
+}
+
+} // namespace
+
+id<MTLBuffer> BdaPageTable() {
+	const Guard lock(g_win_lock);
+	if (g_bda_table == nullptr) CreateBdaTable();
+	if (g_bda_eager && g_bda_scan) {
+		g_bda_scan = false;
+		BdaMapTouched();
+	}
+	while (!g_remap_slots.empty()) {
+		const uint64_t slot = g_remap_slots.back() << SlotBits;
+		g_remap_slots.pop_back();
+		for (uint64_t at = slot; at < slot + SlotBytes;) {
+			uint64_t base = 0, end = 0;
+			if (FindRun(at, base, end)) {
+				(void)SlotWindow(at);
+				at = Up(end, HostPage);
+			} else {
+				at += HostPage;
+			}
+		}
+	}
+	if (g_bda_dirty) {
+		g_bda_dirty = false;
+		if (id<MTLBuffer> fresh = MakeBdaBuffer(); fresh != nil) {
+			RemoveResident(g_bda_buffer);
+			g_bda_buffer = fresh;
+			AddResident(fresh, ResidencyClass::Static);
+			Add(g_stats.bda_table_rebuilds);
+		}
+	}
+	return g_bda_buffer;
+}
+
+id<MTLBuffer> BdaFaultBuffer() {
+	if (g_bda_fault == nil) {
+		g_bda_fault = [g_device newBufferWithLength:FaultBytes
+		                                    options:MTLResourceStorageModeShared |
+		                                            MTLResourceHazardTrackingModeUntracked];
+		std::memset(g_bda_fault.contents, 0, FaultBytes);
+		AddResident(g_bda_fault, ResidencyClass::Static);
+	}
+	return g_bda_fault;
+}
+
+// === residency ===================================================================================
+
+id<MTLResidencySet> ResidencySet(ResidencyClass cls) {
+	return g_sets[int(cls)];
+}
+
+void AddResident(id<MTLAllocation> allocation, ResidencyClass cls) {
+	if (allocation == nil) return;
+	const Guard lock(g_res_lock);
+	if (g_sets[int(cls)] == nil) return;
+	const void* key = (__bridge const void*)allocation;
+	if (!g_resident.emplace(key, ResidentEntry {cls, allocation}).second) {
+		// Back before its removal was carried out.
+		std::erase_if(g_leaving, [&](const auto& e) { return e.first == allocation; });
+		return;
+	}
+	[g_sets[int(cls)] addAllocation:allocation];
+	g_set_dirty[int(cls)].store(true, std::memory_order_release);
+	Add(g_stats.residency_count);
+}
+
+void RemoveResident(id<MTLAllocation> allocation) {
+	if (allocation == nil) return;
+	const Guard lock(g_res_lock);
+	if (g_resident.find((__bridge const void*)allocation) == g_resident.end()) return;
+	for (const auto& e: g_leaving) {
+		if (e.first == allocation) return;
+	}
+	g_leaving.emplace_back(allocation, Tick());
+}
+
+void CommitResidency() {
+	for (int i = 0; i < int(ResidencyClass::Count); i++) {
+		if (!g_set_dirty[i].load(std::memory_order_acquire)) continue;
+		const uint64_t start = NowNs();
+		const Guard    lock(g_res_lock);
+		g_set_dirty[i].store(false, std::memory_order_release);
+		[g_sets[i] commit];
+		Add(g_stats.residency_commits);
+		Add(g_stats.residency_ns, NowNs() - start);
+	}
+}
+
+// === frames and statistics ========================================================================
+
+namespace {
+
+void ScanBdaFaults() {
+	if (g_bda_fault == nil) return;
+	auto*                                      words = static_cast<uint32_t*>(g_bda_fault.contents);
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	{
+		const Guard lock(g_runs_lock);
+		runs.assign(g_runs.begin(), g_runs.end());
+	}
+	uint64_t last_word = UINT64_MAX;
+	for (const auto& [lo, hi]: runs) {
+		for (uint64_t word = lo >> (HostPageBits + 5); word <= (hi - 1) >> (HostPageBits + 5); word++) {
+			if (word == last_word || words[word] == 0) continue;
+			last_word           = word;
+			const uint32_t bits = __atomic_exchange_n(&words[word], 0u, __ATOMIC_RELAXED);
+			for (uint32_t b = 0; b < 32; b++) {
+				if ((bits >> b & 1u) == 0) continue;
+				Add(g_stats.bda_faults);
+				const Guard lock(g_win_lock);
+				if (SlotWindow(((word << 5u) + b) << HostPageBits) == nullptr) {
+					Add(g_stats.bda_faults_unmapped);
+				}
+			}
+		}
+	}
+}
+
+} // namespace
+
+void FrameEnd() {
+	const uint64_t done = g_timeline.completed != nullptr ? DoneTick() : 0;
+	std::vector<Window*> gone;
+	{
+		const Guard lock(g_win_lock);
+		g_bda_scan = true;
+		for (size_t i = 0; i < g_retired.size();) {
+			if (g_retired[i]->tick <= done) {
+				gone.push_back(g_retired[i]);
+				g_retired[i] = g_retired.back();
+				g_retired.pop_back();
+			} else {
+				i++;
+			}
+		}
+	}
+	std::vector<id<MTLAllocation>> left;
+	{
+		const Guard lock(g_res_lock);
+		for (auto* w: gone) {
+			const auto it = g_resident.find((__bridge const void*)w->buffer);
+			if (it == g_resident.end()) continue;
+			[g_sets[int(it->second.cls)] removeAllocation:w->buffer];
+			g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
+			g_resident.erase(it);
+			g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);
+		}
+		for (size_t i = 0; i < g_leaving.size();) {
+			if (g_leaving[i].second > done) {
+				i++;
+				continue;
+			}
+			const auto it = g_resident.find((__bridge const void*)g_leaving[i].first);
+			if (it != g_resident.end()) {
+				[g_sets[int(it->second.cls)] removeAllocation:g_leaving[i].first];
+				g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
+				g_resident.erase(it);
+				g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);
+			}
+			left.push_back(g_leaving[i].first);
+			g_leaving[i] = g_leaving.back();
+			g_leaving.pop_back();
+		}
+	}
+	// The set lets go of the memory at its next commit; the buffers are freed after it, here, outside
+	// every lock.
+	if (!gone.empty() || !left.empty()) CommitResidency();
+	for (auto* w: gone) delete w;
+	ScanBdaFaults();
+}
+
+Stats GetStats() noexcept {
+	Stats s;
+#define PSM_COPY(name) s.name = g_stats.name.load(std::memory_order_relaxed)
+	PSM_COPY(resolves);
+	PSM_COPY(resolve_fast);
+	PSM_COPY(resolve_failed);
+	PSM_COPY(clamped);
+	PSM_COPY(windows);
+	PSM_COPY(window_bytes);
+	PSM_COPY(windows_made);
+	PSM_COPY(windows_retired);
+	PSM_COPY(window_ns);
+	PSM_COPY(residency_commits);
+	PSM_COPY(residency_ns);
+	PSM_COPY(residency_count);
+	PSM_COPY(uploads);
+	PSM_COPY(upload_bytes);
+	PSM_COPY(upload_chunks);
+	PSM_COPY(faults);
+	PSM_COPY(fault_pages);
+	PSM_COPY(watch_calls);
+	PSM_COPY(watch_pages);
+	PSM_COPY(cpu_notes);
+	PSM_COPY(gpu_marks);
+	PSM_COPY(readback_waits);
+	PSM_COPY(bda_pages);
+	PSM_COPY(bda_faults);
+	PSM_COPY(bda_faults_unmapped);
+	PSM_COPY(bda_table_rebuilds);
+#undef PSM_COPY
+	s.mapped_bytes = g_mapped_bytes.load(std::memory_order_relaxed);
+	const Guard lock(g_runs_lock);
+	s.mapped_ranges = g_runs.size();
+	return s;
+}
+
+int FormatStats(char* out, int size, uint32_t frames) {
+	static Stats last;
+	const Stats  now = GetStats();
+	const double n   = frames != 0 ? frames : 1;
+	const auto   per = [&](uint64_t a, uint64_t b) { return double(a - b) / n; };
+	const int    len = std::snprintf(
+        out, size_t(size),
+        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms) resolve %.0f/f (fast %.0f fail %.1f "
+        "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
+        "gpuw %.0f/f bda %lluMB f%llu",
+        static_cast<unsigned long long>(now.mapped_bytes >> 20u),
+        static_cast<unsigned long long>(now.mapped_ranges),
+        static_cast<unsigned long long>(now.windows),
+        static_cast<unsigned long long>(now.window_bytes >> 20u),
+        static_cast<unsigned long long>(now.windows_made - last.windows_made),
+        static_cast<unsigned long long>(now.windows_retired - last.windows_retired),
+        double(now.window_ns - last.window_ns) * 1e-6, per(now.resolves, last.resolves),
+        per(now.resolve_fast, last.resolve_fast), per(now.resolve_failed, last.resolve_failed),
+        per(now.clamped, last.clamped), per(now.uploads, last.uploads),
+        per(now.upload_bytes, last.upload_bytes) / 1048576.0,
+        static_cast<unsigned long long>(now.residency_count),
+        per(now.residency_commits, last.residency_commits),
+        per(now.residency_ns, last.residency_ns) * 1e-6, per(now.faults, last.faults),
+        per(now.watch_calls, last.watch_calls), per(now.gpu_marks, last.gpu_marks),
+        static_cast<unsigned long long>(now.bda_pages >> 6u),
+        static_cast<unsigned long long>(now.bda_faults - last.bda_faults));
+	last = now;
+	return std::min(len, size > 0 ? size - 1 : 0);
+}
+
+} // namespace Libs::Graphics::Psm::Memory

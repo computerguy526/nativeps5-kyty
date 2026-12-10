@@ -1,0 +1,435 @@
+// psm_memory.mm on synthetic memory: an arena laid out like the runtime's (host = guest + bias, holes,
+// separately mapped neighbours), a store trap that calls HandleFault, and real GPU compute over it.
+// No game, no other kyty code (psm_memory.mm is part of this translation unit).
+#define PSM_MEMORY_TESTS 1
+#include "graphics/psm/psm_memory.mm"
+#include "psm_test.h"
+
+#include <signal.h>
+
+namespace Guest {
+uint64_t g_bias = 0;
+uint64_t (*g_call_guest)(uint64_t, const uint64_t*) = nullptr;
+} // namespace Guest
+
+namespace M = Libs::Graphics::Psm::Memory;
+
+namespace {
+
+#define CHECK PSM_CHECK
+
+constexpr uint64_t MB   = 1u << 20u;
+constexpr uint64_t Base = 0x200000000ull;
+
+std::atomic<uint64_t> g_tick {1}, g_done {0};
+std::atomic<int>      g_traps {0}, g_waits {0};
+
+void Trap(int sig, siginfo_t* info, void*) {
+	const auto host = reinterpret_cast<uint64_t>(info->si_addr);
+	g_traps++;
+	if (g_traps < 100000 && host >= Guest::g_bias && M::HandleFault(host - Guest::g_bias, true)) return;
+	signal(sig, SIG_DFL);
+}
+
+void MapGuest(uint64_t guest, uint64_t size, bool announce = true) {
+	void* p = mmap(Guest::Ptr<void>(guest), size, PROT_READ | PROT_WRITE,
+	               MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+	CHECK(p != MAP_FAILED);
+	if (announce) M::OnMap(guest, size);
+}
+void UnmapGuest(uint64_t guest, uint64_t size) {
+	M::OnUnmap(guest, size);
+	CHECK(mmap(Guest::Ptr<void>(guest), size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) !=
+	      MAP_FAILED);
+}
+
+uint64_t Footprint() {
+	task_vm_info_data_t    info {};
+	mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+	task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &n);
+	return info.phys_footprint;
+}
+
+NSString* const kSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct CopyArgs { device const uint* src; device uint* dst; uint words; };
+kernel void copy(constant CopyArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+	if (i < a.words) a.dst[i] = a.src[i];
+}
+// Kyty's get_bda_pointer().
+struct BdaArgs { device const ulong* table; device atomic_uint* faults; ulong guest; device uint* out; };
+kernel void bda(constant BdaArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+	ulong address = a.guest + ulong(i) * 4096;
+	uint  page    = uint(address >> 14);
+	ulong base    = a.table[page];
+	uint  value   = 0xdeadu;
+	if (base == 0) {
+		atomic_fetch_or_explicit(&a.faults[page >> 5], 1u << (page & 31), memory_order_relaxed);
+	} else {
+		value = *reinterpret_cast<device const uint*>(base + (address & 16383));
+	}
+	a.out[i] = value;
+}
+)";
+
+struct Gpu {
+	id<MTLDevice>               device;
+	id<MTLCommandQueue>         queue;
+	id<MTLComputePipelineState> copy, bda;
+
+	void Run(id<MTLComputePipelineState> pipeline, const void* args, uint64_t bytes, uint64_t threads) {
+		const auto up = M::Upload(args, bytes, 16);
+		M::CommitResidency();
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pipeline];
+		[e setBuffer:up.buffer offset:up.offset atIndex:0];
+		[e dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		const uint64_t tick = g_tick.fetch_add(1);
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.status == MTLCommandBufferStatusCompleted);
+		g_done = tick;
+	}
+	void Copy(uint64_t src, uint64_t dst, uint64_t bytes) {
+		const auto a = M::Resolve(src, bytes), b = M::Resolve(dst, bytes, M::Access::Write);
+		CHECK(a && b && a.size == bytes && b.size == bytes);
+		struct {
+			uint64_t src, dst;
+			uint32_t words, pad;
+		} args {a.gpu_address, b.gpu_address, uint32_t(bytes / 4), 0};
+		Run(copy, &args, sizeof(args), bytes / 4);
+	}
+	void Bda(uint64_t guest, uint32_t count, uint32_t* out, uint64_t out_guest) {
+		id<MTLBuffer> table = M::BdaPageTable(), faults = M::BdaFaultBuffer();
+		struct {
+			uint64_t table, faults, guest, out;
+		} args {table.gpuAddress, faults.gpuAddress, guest, M::Resolve(out_guest, count * 4, M::Access::Write).gpu_address};
+		Run(bda, &args, sizeof(args), count);
+		std::memcpy(out, Guest::Ptr<void>(out_guest), count * 4);
+	}
+};
+
+uint32_t* Words(uint64_t guest) {
+	return Guest::Ptr<uint32_t>(guest);
+}
+void Fill(uint64_t guest, uint64_t bytes, uint32_t seed) {
+	for (uint64_t i = 0; i < bytes / 4; i++) Words(guest)[i] = seed + uint32_t(i);
+}
+bool Is(uint64_t guest, uint64_t bytes, uint32_t seed) {
+	for (uint64_t i = 0; i < bytes / 4; i++) {
+		if (Words(guest)[i] != seed + uint32_t(i)) return false;
+	}
+	return true;
+}
+
+// Mapped runs, clamping and which ranges share a window.
+void TestResolve() {
+	CHECK(!M::IsMapped(Base, 1));
+	CHECK(!M::Resolve(Base, 4));
+	CHECK(!M::Resolve(0, 4));
+	CHECK(!M::Resolve(Base, 0));
+	MapGuest(Base, 40 * MB);
+	MapGuest(Base + 40 * MB, 8 * MB); // a neighbour mapped on its own
+	MapGuest(Base + 50 * MB, 6 * MB); // after a 2 MiB hole
+	CHECK(M::GetStats().mapped_ranges == 2);
+	CHECK(M::IsMapped(Base + 39 * MB, 2 * MB));
+	CHECK(!M::IsMapped(Base + 47 * MB, 2 * MB));
+	CHECK(M::MappedSpan(Base + 47 * MB, 8 * MB) == MB);
+
+	const auto a = M::Resolve(Base + 64, 1024);
+	CHECK(a && a.size == 1024);
+	CHECK(a.gpu_address == a.buffer.gpuAddress + a.offset);
+	const auto b = M::Resolve(Base + 16 * MB - 1024, 1024); // same 16 MiB window
+	CHECK(b.buffer == a.buffer && b.gpu_address - a.gpu_address == 16 * MB - 1024 - 64);
+	CHECK(M::GpuAddress(Base + 64) == a.gpu_address);
+	const auto made = M::GetStats().windows_made;
+	(void)M::Resolve(Base + 4096, 8 * MB);
+	CHECK(M::GetStats().windows_made == made); // cached
+	const auto c = M::Resolve(Base + 15 * MB, 4 * MB); // over a window border
+	CHECK(c && c.size == 4 * MB && c.buffer != a.buffer);
+	const auto c2 = M::Resolve(Base + 15 * MB + 4096, 3 * MB);
+	CHECK(c2.buffer == c.buffer);
+	const auto d = M::Resolve(Base + 38 * MB, 6 * MB); // over two separate mappings
+	CHECK(d && d.size == 6 * MB);
+	const auto e = M::Resolve(Base + 46 * MB, 64 * MB); // runs into the hole: cut
+	CHECK(e && e.size == 2 * MB);
+	CHECK(e.offset + e.size <= e.buffer.length);
+	CHECK(!M::Resolve(Base + 49 * MB, 16)); // in the hole
+	const auto f = M::Resolve(Base + 50 * MB, 16);
+	CHECK(f && f.size == 16);
+	CHECK(M::GpuAddress(Base + 49 * MB) == 0);
+	CHECK(M::Null() && M::Null().gpu_address != 0);
+}
+
+void TestGpuCopy(Gpu& gpu) {
+	Fill(Base + MB, MB, 1000);
+	gpu.Copy(Base + MB, Base + 3 * MB, MB);
+	CHECK(Is(Base + 3 * MB, MB, 1000));
+	// over the window border, and over the two mappings
+	Fill(Base + 15 * MB, 2 * MB, 77);
+	gpu.Copy(Base + 15 * MB, Base + 39 * MB, 2 * MB);
+	CHECK(Is(Base + 39 * MB, 2 * MB, 77));
+	// CPU writes after the window exists are what the GPU sees, and the other way round
+	Fill(Base + MB, MB, 5);
+	gpu.Copy(Base + MB, Base + 50 * MB, MB);
+	CHECK(Is(Base + 50 * MB, MB, 5));
+	CHECK(!M::IsGpuWritten(Base + 50 * MB, MB)); // completed
+	M::MarkGpuWritten(Base + 50 * MB, 4096);     // the open tick
+	CHECK(M::IsGpuWritten(Base + 50 * MB + 4092, 4));
+	CHECK(!M::IsGpuWritten(Base + 50 * MB + 4096, 4));
+	const int waits = g_waits;
+	CHECK(!M::ReadbackRange(Base + 50 * MB + 4096, 16));
+	CHECK(M::ReadbackRange(Base + 50 * MB, 16));
+	CHECK(g_waits == waits + 1);
+	CHECK(!M::ReadbackRange(Base + 50 * MB, 16));
+}
+
+void TestVersions(Gpu& gpu) {
+	const uint64_t t = Base + 8 * MB;
+	Fill(t, MB, 3);
+	const auto v0 = M::Version(t, MB), e0 = M::Epoch();
+	CHECK(v0 != 0 && M::Version(t, MB) == v0 && M::PeekVersion(t, MB) == v0);
+	const int traps = g_traps;
+	Words(t + 300000)[0] = 42; // a trapped store
+	CHECK(g_traps == traps + 1);
+	CHECK(Words(t + 300000)[0] == 42);
+	CHECK(M::Epoch() != e0);
+	const auto v1 = M::Version(t, MB);
+	CHECK(v1 > v0);
+	// Before the range is armed again a second store does not trap; after Version() it does.
+	Words(t + 300004)[0] = 43;
+	CHECK(g_traps == traps + 2);
+	const auto v2 = M::Version(t, MB);
+	CHECK(v2 > v1);
+	Words(t + MB)[0] = 1; // just behind the range: its page is not watched
+	CHECK(g_traps == traps + 2);
+	CHECK(M::PeekVersion(t, MB) == v2);
+	// Reads do not trap.
+	CHECK(Words(t + 16384)[0] == 3 + 4096);
+	CHECK(g_traps == traps + 2);
+	// 64 KiB open with one fault.
+	(void)M::Version(t, MB);
+	const int before = g_traps;
+	for (uint64_t o = 0; o < 65536; o += 4096) Words(t + o)[1] = 9;
+	CHECK(g_traps == before + 1);
+	// GPU writes: into a watched (read-only) guest page, no trap, version advances.
+	const auto v3 = M::Version(t, MB);
+	Fill(Base + MB, MB, 900);
+	const int quiet = g_traps;
+	gpu.Copy(Base + MB, t, MB);
+	CHECK(g_traps == quiet);
+	CHECK(M::Version(t, MB) > v3);
+	CHECK(Is(t, MB, 900));
+	// The GPU reads a watched range.
+	gpu.Copy(t, Base + 20 * MB, MB);
+	CHECK(Is(Base + 20 * MB, MB, 900));
+	// A window made while its pages are watched still lets the GPU write.
+	MapGuest(Base + 128 * MB, 16 * MB);
+	(void)M::Version(Base + 128 * MB, MB);
+	gpu.Copy(t, Base + 128 * MB, MB);
+	CHECK(Is(Base + 128 * MB, MB, 900));
+	// Writes around the trap.
+	const auto v4 = M::Version(t, MB);
+	CHECK(M::NoteCpuWrite(t + 4096, 16));
+	CHECK(M::Version(t, MB) > v4);
+	const uint32_t word = 0x1234;
+	const auto     v5   = M::Version(t, MB);
+	CHECK(M::Write(t + 128, &word, 4));
+	CHECK(M::Version(t, MB) > v5);
+	uint32_t back = 0;
+	CHECK(M::Read(t + 128, &back, 4) && back == word);
+	CHECK(!M::Read(Base + 48 * MB - 4, (uint64_t[1]) {}, 8));
+	CHECK(!M::Write(Base + 48 * MB, &word, 4));
+	CHECK(!M::NoteCpuWrite(Base + 30 * MB, MB)); // never watched
+}
+
+void TestUnmap(Gpu& gpu) {
+	const uint64_t r = Base + 256 * MB;
+	MapGuest(r, 32 * MB);
+	Fill(r, MB, 11);
+	gpu.Copy(r, Base + 4 * MB, MB);
+	CHECK(Is(Base + 4 * MB, MB, 11));
+	const auto v       = M::Version(r, MB);
+	const auto windows = M::GetStats().windows;
+	const auto old     = M::Resolve(r, 16);
+	UnmapGuest(r, 16 * MB);
+	CHECK(M::GetStats().windows < windows);
+	CHECK(!M::Resolve(r, 16));
+	CHECK(!M::IsMapped(r, 16) && M::IsMapped(r + 16 * MB, 16 * MB));
+	CHECK(M::Resolve(r + 16 * MB, 16));
+	CHECK(old.buffer.length != 0); // still alive: its tick is open
+	MapGuest(r, 16 * MB);          // new memory at the same address
+	Fill(r, MB, 2222);             // not trapped any more
+	CHECK(M::Version(r, MB) > v);
+	gpu.Copy(r, Base + 4 * MB, MB);
+	CHECK(Is(Base + 4 * MB, MB, 2222));
+	const auto residents = M::GetStats().residency_count;
+	M::FrameEnd();
+	CHECK(M::GetStats().residency_count < residents); // the retired windows left
+	// a hole in the middle of a mapping
+	UnmapGuest(r + 4 * MB, 4 * MB);
+	CHECK(M::Resolve(r + 3 * MB, 4 * MB).size == MB);
+	CHECK(M::Resolve(r + 8 * MB, MB).size == MB);
+	gpu.Copy(r, r + 8 * MB, MB);
+	CHECK(Is(r + 8 * MB, MB, 2222));
+}
+
+void TestBda(Gpu& gpu) {
+	const uint64_t out = Base + 5 * MB;
+	uint32_t       v[64] {};
+	for (int i = 0; i < 64; i++) Words(Base + 2 * MB + uint64_t(i) * 4096)[0] = 100 + uint32_t(i);
+	gpu.Bda(Base + 2 * MB, 64, v, out);
+	bool good = true;
+	for (int i = 0; i < 64; i++) good &= v[i] == 100 + uint32_t(i);
+	CHECK(good);
+	// A mapping in another 4 GiB of addresses: touched later, found through the fault bitmap.
+	const uint64_t far = Base + (uint64_t {9} << 30u);
+	MapGuest(far, 16 * MB);
+	gpu.Bda(far, 4, v, out);
+	CHECK(v[0] == 0xdead); // untouched when it was looked at
+	Words(far)[0] = 77;
+	M::FrameEnd();
+	CHECK(M::GetStats().bda_faults >= 1);
+	gpu.Bda(far, 1, v, out);
+	CHECK(v[0] == 77);
+	// Guest addresses that are not mapped stay missing, anywhere in the 40 bits.
+	gpu.Bda(Base + 49 * MB, 1, v, out);
+	CHECK(v[0] == 0xdead);
+	gpu.Bda(0xFFFFFF0000ull, 1, v, out);
+	CHECK(v[0] == 0xdead);
+	M::FrameEnd();
+	// Unmapped: gone from the table.
+	UnmapGuest(far, 16 * MB);
+	gpu.Bda(far, 1, v, out);
+	CHECK(v[0] == 0xdead);
+	// Part of a 16 MiB piece unmapped: the rest stays visible at once.
+	UnmapGuest(Base + 12 * MB, MB);
+	gpu.Bda(Base + 2 * MB, 1, v, out);
+	CHECK(v[0] == 100);
+	gpu.Bda(Base + 12 * MB, 1, v, out);
+	CHECK(v[0] == 0xdead);
+}
+
+void TestUpload(Gpu& gpu) {
+	const uint32_t data[4] = {1, 2, 3, 4};
+	const auto     a = M::Upload(data, sizeof(data), 256), b = M::Upload(data, sizeof(data), 256);
+	CHECK(a.cpu != nullptr && a.offset % 256 == 0 && b.offset % 256 == 0 && a.offset != b.offset);
+	CHECK(b.gpu_address - a.gpu_address == b.offset - a.offset);
+	const auto big = M::Alloc(6 * MB);
+	CHECK(big.buffer.length >= 6 * MB);
+	// 100 MB through the ring with every tick completed: a few chunks only.
+	const auto chunks = M::GetStats().upload_chunks;
+	for (int i = 0; i < 100; i++) {
+		(void)M::Alloc(MB);
+		g_done = g_tick.fetch_add(1);
+	}
+	CHECK(M::GetStats().upload_chunks - chunks <= 4);
+	// nothing completes: chunks are not reused
+	std::vector<uint64_t> seen;
+	for (int i = 0; i < 8; i++) {
+		const auto r = M::Alloc(4 * MB);
+		CHECK(std::find(seen.begin(), seen.end(), r.gpu_address) == seen.end());
+		seen.push_back(r.gpu_address);
+	}
+	// Residency: no change, no commit.
+	M::CommitResidency();
+	const auto commits = M::GetStats().residency_commits;
+	for (int i = 0; i < 10; i++) {
+		(void)M::Resolve(Base + 64, 1024);
+		M::CommitResidency();
+	}
+	CHECK(M::GetStats().residency_commits == commits);
+	(void)gpu;
+}
+
+void Speed() {
+	const uint64_t n     = 1000000;
+	uint64_t       sum   = 0;
+	uint64_t       start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (uint64_t i = 0; i < n; i++) sum += M::Resolve(Base + (i * 4096) % (8 * MB), 256).gpu_address;
+	const double resolve = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / double(n);
+	start                = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (uint64_t i = 0; i < 1000; i++) sum += M::Version(Base, 8 * MB);
+	const double version = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000.0;
+	start                = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (uint64_t i = 0; i < n; i++) sum += M::Alloc(64).gpu_address;
+	const double alloc = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / double(n);
+	std::printf("speed: resolve %.1f ns, upload alloc %.1f ns, version of 8 MiB %.0f ns (%llu)\n", resolve,
+	            alloc, version, sum & 1u);
+}
+
+// What a residency-set commit costs when one small buffer joined.
+void ResidencySpeed(const char* what, M::ResidencyClass cls) {
+	std::vector<id<MTLBuffer>> buffers;
+	uint64_t                   sum = 0;
+	for (int i = 0; i < 32; i++) {
+		id<MTLBuffer> b = [M::g_device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+		buffers.push_back(b);
+		M::AddResident(b, cls);
+		const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		M::CommitResidency();
+		sum += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+	}
+	std::printf("residency commit, one buffer joins, %s: %.1f us\n", what, double(sum) / 32e3);
+	for (auto b: buffers) M::RemoveResident(b);
+	g_done = g_tick.fetch_add(1);
+	const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	M::FrameEnd();
+	std::printf("  32 leave: %.1f us\n", double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-3);
+}
+
+} // namespace
+
+PSM_TEST(guest_memory) {
+	constexpr uint64_t arena = uint64_t {16} << 30u;
+	void* p = mmap(nullptr, arena, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+	PSM_CHECK(p != MAP_FAILED);
+	Guest::g_bias = reinterpret_cast<uint64_t>(p) - Base;
+	struct sigaction sa {};
+	sa.sa_sigaction = Trap;
+	sa.sa_flags     = SA_SIGINFO;
+	sigaction(SIGBUS, &sa, nullptr);
+	sigaction(SIGSEGV, &sa, nullptr);
+
+	Gpu gpu;
+	gpu.device = PsmTest::Device();
+	if (gpu.device == nil) return;
+	gpu.queue          = PsmTest::Queue();
+	NSError*       error = nil;
+	id<MTLLibrary> lib   = PsmTest::Library(kSource);
+	if (lib == nil) return;
+	gpu.copy = [gpu.device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copy"] error:&error];
+	gpu.bda  = [gpu.device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bda"] error:&error];
+
+	M::SetTimeline({[] { return g_tick.load(); }, [] { return g_done.load(); },
+	                [](uint64_t tick) {
+		                g_waits++;
+		                if (g_tick.load() <= tick) g_tick = tick + 1;
+		                g_done = tick;
+	                }});
+	M::Init(gpu.device, gpu.queue);
+	const auto start = Footprint();
+	TestResolve();
+	TestGpuCopy(gpu);
+	TestVersions(gpu);
+	TestUnmap(gpu);
+	const auto before_bda = Footprint();
+	ResidencySpeed("static, without the BDA table", M::ResidencyClass::Static);
+	TestBda(gpu);
+	const auto after_bda = Footprint();
+	ResidencySpeed("static, with the BDA table", M::ResidencyClass::Static);
+	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
+	TestUpload(gpu);
+	Speed();
+	char line[512];
+	M::FormatStats(line, sizeof(line), 1);
+	std::printf("%s\nfootprint: start %llu MB, before bda %llu MB, after %llu MB; device %llu MB\n", line,
+	            start >> 20u, before_bda >> 20u, after_bda >> 20u,
+	            uint64_t(gpu.device.currentAllocatedSize) >> 20u);
+	M::Shutdown();
+}
+
+PSM_TEST_MAIN()
