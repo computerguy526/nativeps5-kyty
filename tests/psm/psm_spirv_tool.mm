@@ -79,6 +79,10 @@ int main(int argc, char** argv) {
 	std::ranges::sort(files);
 	if (!out.empty()) fs::create_directories(out);
 	id<MTLDevice>      device = MTLCreateSystemDefaultDevice();
+	NSMutableString* text = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct O { float4 p [[position]];\n"];
+	for (int i = 0; i < 16; i++) [text appendFormat:@"float4 a%d [[user(locn%d)]];\n", i, i];
+	[text appendString:@"};\nvertex O vs() { return {}; }\n"];
+	id<MTLFunction> pass_vertex = [[device newLibraryWithSource:text options:nil error:nil] newFunctionWithName:@"vs"];
 	std::atomic<size_t> next {0}, passed {0}, skipped {0};
 	std::atomic<uint64_t> convert_ns {0}, compile_ns {0};
 	std::mutex         mutex;
@@ -142,12 +146,51 @@ int main(int argc, char** argv) {
 				}
 				continue;
 			}
-			if (pipelines && stage == ShaderType::Compute) {
-				id<MTLComputePipelineState> p =
-				    [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"]
-				                                          error:&error];
-				if (p == nil) {
-					fail(std::string("pipeline: ") + error.localizedDescription.UTF8String);
+			if (pipelines) {
+				id<MTLFunction> function = [library newFunctionWithName:@"main0"];
+				id              pso      = nil;
+				if (stage == ShaderType::Compute) {
+					pso = [device newComputePipelineStateWithFunction:function error:&error];
+				} else if (stage == ShaderType::Mesh) {
+					MTLMeshRenderPipelineDescriptor* d = [MTLMeshRenderPipelineDescriptor new];
+					d.meshFunction                     = function;
+					d.rasterizationEnabled             = NO;
+					d.maxTotalThreadsPerMeshThreadgroup =
+					    r.refl.workgroup[0] * r.refl.workgroup[1] * r.refl.workgroup[2];
+					pso = [device newRenderPipelineStateWithMeshDescriptor:d options:0 reflection:nil error:&error];
+				} else {
+					MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+					if (stage == ShaderType::Vertex) {
+						MTLVertexDescriptor* v = [MTLVertexDescriptor vertexDescriptor];
+						for (uint32_t a = 0; a < 31; a++) {
+							if ((r.refl.attributes >> a & 1u) == 0) continue;
+							const auto t            = r.refl.attribute_type[a];
+							v.attributes[a].format  = t == Psm::OutputType::Uint   ? MTLVertexFormatUInt4
+							                          : t == Psm::OutputType::Sint ? MTLVertexFormatInt4
+							                                                       : MTLVertexFormatFloat4;
+							v.attributes[a].bufferIndex = Psm::VertexBufferTop;
+							v.attributes[a].offset      = 0;
+							v.layouts[Psm::VertexBufferTop].stride = 16;
+						}
+						d.vertexDescriptor     = v;
+						d.vertexFunction       = function;
+						d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+					} else {
+						d.vertexFunction   = pass_vertex;
+						d.fragmentFunction = function;
+						for (uint32_t c = 0; c < 8; c++) {
+							const auto t = r.refl.color_type[c];
+							if (t == Psm::OutputType::None || (r.refl.dual_source && c > 0)) continue;
+							d.colorAttachments[c].pixelFormat = t == Psm::OutputType::Uint   ? MTLPixelFormatRGBA16Uint
+							                                    : t == Psm::OutputType::Sint ? MTLPixelFormatRGBA16Sint
+							                                                                 : MTLPixelFormatRGBA16Float;
+						}
+						d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+					}
+					pso = [device newRenderPipelineStateWithDescriptor:d error:&error];
+				}
+				if (pso == nil) {
+					fail(std::string("pipeline: ") + FirstError(error.localizedDescription.UTF8String));
 					continue;
 				}
 			}
