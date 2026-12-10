@@ -774,6 +774,35 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 		DrawOffsets(ucfg.GetIndexOffset(), vertex_info, vertex_offset, first_instance);
 	}
 
+	// CPU reads of bytes the GPU may still write: they can wait and commit, so before anything of
+	// this draw is uploaded.
+	uint32_t instance_count = args.instance_count;
+	if (args.gpu_instance_address != 0) {
+		(void)Memory::ReadbackRange(args.gpu_instance_address, 4);
+		(void)Memory::Read(args.gpu_instance_address, &instance_count, 4);
+		if (instance_count == 0) {
+			return true;
+		}
+	}
+	uint32_t record_count = args.max_count;
+	if (indirect && args.count_addr != 0) {
+		uint32_t count = 0;
+		(void)Memory::ReadbackRange(args.count_addr, 4);
+		(void)Memory::Read(args.count_addr, &count, 4);
+		record_count = std::min(count, args.max_count);
+		if (record_count == 0) {
+			return true;
+		}
+	}
+	d.guest_indices.clear();
+	if (!mesh && (primitive.fan || primitive.quads) &&
+	    (args.index_count > (1u << 22u) ||
+	     (indexed && !ReadGuestIndices(args.index_addr, args.index_count, args.index_type,
+	                                   d.guest_indices)))) {
+		d.counters.unsupported++;
+		return true;
+	}
+
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
 	if (!ResolveStage(vertex_info.stage, *vertex_module, d.vertex_bind)) {
 		d.counters.unsupported++;
@@ -795,16 +824,6 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	IndexView index;
 	uint32_t  draw_count = args.index_count;
 	if (!mesh && (primitive.fan || primitive.quads)) {
-		d.guest_indices.clear();
-		if (indexed && !ReadGuestIndices(args.index_addr, args.index_count, args.index_type,
-		                                 d.guest_indices)) {
-			d.counters.unsupported++;
-			return true;
-		}
-		if (args.index_count > (1u << 22u)) {
-			d.counters.unsupported++;
-			return true;
-		}
 		ExpandFans(d.fan_indices, args.index_count, primitive.quads ? 4 : args.index_count,
 		           d.guest_indices);
 		if (d.fan_indices.empty()) {
@@ -836,25 +855,6 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			return true;
 		}
 	}
-	uint32_t instance_count = args.instance_count;
-	if (args.gpu_instance_address != 0) {
-		(void)Memory::ReadbackRange(args.gpu_instance_address, 4);
-		(void)Memory::Read(args.gpu_instance_address, &instance_count, 4);
-		if (instance_count == 0) {
-			return true;
-		}
-	}
-	uint32_t record_count = args.max_count;
-	if (indirect && args.count_addr != 0) {
-		uint32_t count = 0;
-		(void)Memory::ReadbackRange(args.count_addr, 4);
-		(void)Memory::Read(args.count_addr, &count, 4);
-		record_count = std::min(count, args.max_count);
-		if (record_count == 0) {
-			return true;
-		}
-	}
-
 	// The pipeline of the draw in a pass of `formats`.
 	key.vertex_key        = vertex_module->key;
 	key.fragment_key      = pixel_module != nullptr ? pixel_module->key : 0;
