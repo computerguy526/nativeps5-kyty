@@ -1,0 +1,95 @@
+#ifndef KYTY_GRAPHICS_PSM_PSM_GUARD_H_
+#define KYTY_GRAPHICS_PSM_PSM_GUARD_H_
+
+// psmetal guard: the last line of defence against a GPU hang that takes the window server down.
+// Self-contained (Metal + libc only), any thread unless noted.
+//
+//  - Watch(cb) right before EVERY [cb commit] of the process: the guard tracks the buffer and adds
+//    its own completion handler.
+//  - A watchdog thread (100 ms period): while a buffer is in flight and none completed for
+//    stop_ms (1500) -> MaySubmit() turns false (stop encoding/committing); for exit_ms (3000) ->
+//    report + learned deny list + _exit(88). Killing the process makes the kernel drop its GPU work
+//    before the system's own GPU timeout reaches the window server.
+//  - Any command buffer error other than a tolerated out-of-memory: MaySubmit() false at once,
+//    report, _exit(86). No retries.
+//  - Memory: MemoryOk() is false once the device has allocated more than mem_percent (80) of
+//    recommendedMaxWorkingSetSize; the caller sheds caches / stops.
+//  - Work budget per command buffer: AddWork(units) -> true when the open buffer should be
+//    committed (split) before more is encoded; ResetWork() at commit.
+//  - Clamps for counts that come from guest or GPU memory.
+//  - Deny list: shaders noted with NoteShader() while a buffer was in flight at a stall or error
+//    are appended to <dir>/psm_deny.learned and denied from the next start on.
+//
+// Env: NPS5_PSM_GUARD=0 (off; never on the laptop) · NPS5_PSM_GUARD_STOP_MS · NPS5_PSM_GUARD_EXIT_MS ·
+//      NPS5_PSM_GUARD_MEM_PCT · NPS5_PSM_GUARD_DIR (deny list + report; default NPS5_PSM_CACHE_DIR
+//      or $HOME/.nps5/psm) · NPS5_PSM_GUARD_WORK (units a command buffer, default 4e9)
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::Psm::Guard {
+
+struct Limits {
+	uint32_t max_instances      = 1u << 16;  // instances of one draw
+	uint32_t max_vertices       = 1u << 24;  // vertices/indices of one draw
+	uint32_t max_draw_count     = 1u << 12;  // draws of one multi-draw
+	uint32_t max_dispatch_axis  = 1u << 12;  // thread groups on one axis
+	uint64_t max_dispatch_total = 1u << 22;  // thread groups of one dispatch
+	uint32_t max_mesh_groups    = 1u << 16;  // mesh thread groups of one draw
+};
+[[nodiscard]] const Limits& GetLimits() noexcept;
+
+// Clamps: return the value to use; `*clamped` counts (logged once per call site name).
+[[nodiscard]] uint32_t ClampCount(const char* what, uint64_t value, uint32_t limit) noexcept;
+// Draw: false = drop the draw (count 0 or absurd beyond clamping: index range outside the buffer).
+[[nodiscard]] bool ClampDraw(uint32_t& vertices, uint32_t& instances) noexcept;
+// Dispatch: clamps each axis and the product. false = drop (a zero axis).
+[[nodiscard]] bool ClampDispatch(uint32_t& x, uint32_t& y, uint32_t& z) noexcept;
+// An indexed draw's range against its index buffer: false = drop.
+[[nodiscard]] bool IndexRangeOk(uint64_t first, uint64_t count, uint64_t index_size,
+                                uint64_t buffer_bytes) noexcept;
+
+// Work units of the open command buffer (a unit ~ one shader invocation: pixels x overdraw,
+// vertices x instances, threads). True: commit before encoding more.
+[[nodiscard]] bool AddWork(uint64_t units) noexcept;
+void               ResetWork() noexcept;
+
+// False once the guard stopped the renderer (stall, error): encode and commit nothing more.
+[[nodiscard]] bool MaySubmit() noexcept;
+// Guest shader used by the open command buffer (recording thread; cheap, deduplicated per buffer).
+void NoteShader(uint64_t guest_hash) noexcept;
+// Built-in + NPS5_PSM_SHADER_DENY is psm_shader's; this is the learned list only.
+[[nodiscard]] bool Denied(uint64_t guest_hash) noexcept;
+[[nodiscard]] bool MemoryOk() noexcept;
+
+struct Stats {
+	uint64_t watched = 0, completed = 0, errors = 0, oom = 0, clamps = 0, splits = 0;
+	uint64_t max_stall_ms = 0, learned = 0;
+	bool     stopped = false;
+};
+[[nodiscard]] Stats GetStats() noexcept;
+
+// Tests: the exit function (default _exit) and the clock can be replaced.
+using ExitFn = void (*)(int code);
+void SetExitForTest(ExitFn fn) noexcept;
+// One watchdog step at time `now_ns` (tests drive it by hand with NPS5_PSM_GUARD_THREAD=0).
+void StepForTest(uint64_t now_ns) noexcept;
+// Bookkeeping without Metal (tests): a buffer committed / completed at `now_ns`.
+uint64_t NoteCommitForTest(uint64_t now_ns) noexcept;
+void     NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexcept;
+void     ResetForTest(const char* dir) noexcept;
+
+#ifdef __OBJC__
+// Once, before the first command buffer. Loads the learned deny list, starts the watchdog.
+void Init(id<MTLDevice> device);
+// Right before [cb commit]. Returns false when the buffer must NOT be committed (guard stopped).
+[[nodiscard]] bool Watch(id<MTLCommandBuffer> cb);
+#endif
+
+} // namespace Libs::Graphics::Psm::Guard
+
+#endif // KYTY_GRAPHICS_PSM_PSM_GUARD_H_
