@@ -98,6 +98,8 @@ struct State {
 	std::atomic<uint64_t>        current {1};
 	std::atomic<uint64_t>        completed {0};
 	std::atomic<uint64_t>        priority_tick {0};
+	std::atomic<uint64_t>*       mirror_current   = nullptr; // (mutex)
+	std::atomic<uint64_t>*       mirror_completed = nullptr; // (mutex)
 	std::atomic<bool>            lost {false};
 	std::mutex                   mutex;
 	std::condition_variable      runner_cv; // the runner
@@ -173,6 +175,9 @@ void Completed(uint64_t tick) {
 			s.finished.erase(s.finished.begin());
 		}
 		s.completed.store(done, std::memory_order_release);
+		if (s.mirror_completed != nullptr) {
+			s.mirror_completed->store(done, std::memory_order_release);
+		}
 	}
 	s.runner_cv.notify_one();
 	s.done_cv.notify_all();
@@ -319,6 +324,19 @@ uint64_t KnownGpuTick() noexcept {
 	return S().completed.load(std::memory_order_acquire);
 }
 
+void SetTickMirror(std::atomic<uint64_t>* current, std::atomic<uint64_t>* completed) noexcept {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	s.mirror_current   = current;
+	s.mirror_completed = completed;
+	if (current != nullptr) {
+		current->store(s.current.load(), std::memory_order_release);
+	}
+	if (completed != nullptr) {
+		completed->store(s.completed.load(), std::memory_order_release);
+	}
+}
+
 uint64_t Backlog() noexcept {
 	const auto submitted = CurrentTick() - 1;
 	const auto done      = KnownGpuTick();
@@ -350,7 +368,13 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 		Completed(tick);
 	}];
 	s.stats.commits.fetch_add(1, std::memory_order_relaxed);
-	s.current.store(tick + 1, std::memory_order_release);
+	{
+		std::lock_guard lock(s.mutex);
+		s.current.store(tick + 1, std::memory_order_release);
+		if (s.mirror_current != nullptr) {
+			s.mirror_current->store(tick + 1, std::memory_order_release);
+		}
+	}
 	s.encoder_ranges.clear();
 	s.dispatch_ranges.clear();
 	return tick;
@@ -367,6 +391,13 @@ uint64_t Flush(FlushCause cause, bool force) {
 		}
 		s.stats.flushes[static_cast<int>(cause)].fetch_add(1, std::memory_order_relaxed);
 		(void)Commit(CauseName(cause));
+	}
+	// Retirements of completed ticks; and the recording may not run far ahead of the GPU (the
+	// upload ring keeps every uncompleted tick's data).
+	PopReadyOperations();
+	constexpr uint64_t MaxLead = 128;
+	if (CurrentTick() > MaxLead && !t_runner) {
+		Wait(CurrentTick() - MaxLead, WaitReason::LeadBound);
 	}
 	return CurrentTick() - 1;
 }
@@ -781,7 +812,7 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 		return;
 	}
 	if (!dst_gds) {
-		NoteMetadataWrite(dst, bytes, false, 0);
+		NoteMetadataWrite(dst, bytes, true, 0xffffffffu); // a copy into metadata is not a clear
 	}
 	const bool pending = ((dst_gds || src_gds) && GdsPending()) ||
 	                     (!src_gds && Memory::IsGpuWritten(src, bytes)) ||

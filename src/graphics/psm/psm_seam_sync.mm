@@ -1,0 +1,409 @@
+// psmetal seam (sync half, owner: psmsync): the host_gpu classes the kept front end (guest_gpu, videoOut, window, kernel) talks
+// to, defined on top of the psm packages. The real host_gpu headers are used (same layouts as the
+// front end's objects); their Vulkan-backed members are never constructed: the stubs in
+// psm_seam_stubs.S stand in for every constructor/method not defined here and count their calls.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <SDL3/SDL.h>
+
+#define private public
+#define protected public
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/eopTimestamps.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "graphics/host_gpu/renderer/nativeRayTracing.h"
+#include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/presentation/presenter.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/windowInternal.h"
+#include "kernel/eventQueue.h"
+#include "kernel/eventQueueFilters.h"
+#include "kernel/memory.h"
+#include "kernel/pthread.h"
+#include "libs/errno.h"
+#undef private
+#undef protected
+
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
+
+namespace Libs::Graphics {
+
+// ---- CommandBuffer ----------------------------------------------------------------------------------
+CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
+    : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
+bool              CommandBuffer::IsInvalid() const { return false; }
+vk::CommandBuffer CommandBuffer::Handle() const { return nullptr; }
+void              CommandBuffer::EndRendering() const {
+	if (Psm::PassOpen()) {
+		Psm::EndPass(Psm::EndReason::Other);
+	}
+}
+void CommandBuffer::SetDebugInfo(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                 uint64_t) {}
+void CommandBuffer::RequestMemoryBarrier(vk::PipelineStageFlags2, vk::AccessFlags2,
+                                         vk::PipelineStageFlags2, vk::AccessFlags2,
+                                         BarrierOrigin) const {}
+void CommandBuffer::NoteGuestBarrierKind(GuestBarrierKind kind) const {
+	switch (kind) {
+		case GuestBarrierKind::CsPartialFlush:
+			Psm::Sync::Barrier(Psm::Sync::BarrierKind::CsPartialFlush);
+			break;
+		case GuestBarrierKind::GfxPartialFlush:
+			Psm::Sync::Barrier(Psm::Sync::BarrierKind::PsPartialFlush);
+			break;
+		case GuestBarrierKind::ReleaseMem:
+			Psm::Sync::Barrier(Psm::Sync::BarrierKind::ComputeRelease);
+			break;
+		default: break;
+	}
+}
+GuestBarrierMode GuestBarrierScope(GuestBarrierKind) { return GuestBarrierMode::Full; }
+// Guest barriers come through RequestMemoryBarrier/NoteGuestBarrierKind (false would record a
+// Vulkan barrier on the null handle).
+bool BarrierBatchEnabled() { return true; }
+bool GuestSyncBarriersEnabled() { return false; }
+
+// ---- CommandScheduler -------------------------------------------------------------------------------
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
+    : m_master(graphics, false), m_context(context), m_graphics(graphics),
+      m_command_pool(graphics, m_master), m_command(*this) {
+	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
+	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
+}
+CommandScheduler::~CommandScheduler() { Psm::Sync::SetTickMirror(nullptr, nullptr); }
+
+void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
+                             HW::Shader& shaders) {
+	m_command.Bind(registers, user_config, shaders);
+}
+CommandBuffer& CommandScheduler::Current() { return m_command; }
+CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
+void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
+void           CommandScheduler::Flush() {
+	m_flush_held = false;
+	(void)Psm::Sync::Flush(Psm::Sync::FlushCause::SliceEnd);
+}
+void CommandScheduler::FlushAndWait() {
+	m_flush_held = false;
+	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle);
+}
+void CommandScheduler::Finish() {
+	m_flush_held = false;
+	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle); // the registers stay bound
+}
+uint64_t CommandScheduler::Submit(SubmitInfo, bool) {
+	const auto tick = Psm::Sync::Flush(Psm::Sync::FlushCause::Other, true);
+	return tick;
+}
+void CommandScheduler::Wait(uint64_t tick) {
+	Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick);
+}
+void     CommandScheduler::WaitRecorded(uint64_t, bool) {}
+uint64_t CommandScheduler::Backlog() {
+	return Psm::Sync::Backlog();
+}
+void CommandScheduler::HoldFlush() { m_flush_held = true; } // KYTY_FLUSH_DEFER
+void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
+	Psm::Sync::SetProgressHook(hook, context);
+}
+void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                              PriorityOperationKind                kind) {
+	Psm::Sync::DeferPriorityOperation(std::move(operation),
+	                                  kind == PriorityOperationKind::EopInterrupt
+	                                      ? Psm::Sync::OpKind::EopInterrupt
+	                                      : Psm::Sync::OpKind::Generic);
+	m_priority_tick.store(Psm::Sync::CurrentTick(), std::memory_order_relaxed);
+}
+void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
+	Psm::Sync::DeferOperation(std::move(operation));
+}
+void CommandScheduler::PopPendingOperations() { Psm::Sync::PopPendingOperations(); }
+void CommandScheduler::PopReadyOperations() { Psm::Sync::PopReadyOperations(); }
+void CommandScheduler::DrainPriorityOperations() { Psm::Sync::DrainPriorityOperations(); }
+void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
+	Psm::Sync::WaitPriorityOperations(tick);
+}
+void MasterSemaphore::Refresh() {
+	m_current_tick.store(Psm::Sync::CurrentTick(), std::memory_order_release);
+	m_gpu_tick.store(Psm::Sync::KnownGpuTick(), std::memory_order_release);
+}
+void MasterSemaphore::Wait(uint64_t tick) {
+	Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick);
+	Refresh();
+}
+
+// ---- BufferCache: CP memory packets ---------------------------------------------------------------------
+void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, bool) {
+	Psm::Sync::FillBuffer(vaddr, size, value, is_gds);
+}
+void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst_gds,
+                             bool src_gds) {
+	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
+}
+bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
+	return Psm::Sync::TryWriteDataGpu(vaddr, data, size);
+}
+void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool, bool) {
+	(void)Psm::Sync::OnCpuRead(vaddr, size);
+}
+// "GPU dirty": uncompleted GPU work writes the bytes (guest memory is zero copy: once the tick
+// completed they are in it). The CP then waits for it (SynchronizeGpuBackingForRead) or lets the
+// GPU read them (indirect arguments).
+bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	return Psm::Sync::GpuWritePending(vaddr, size);
+}
+bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+	return Psm::Sync::GpuWritePending(vaddr, size);
+}
+bool BufferCache::IsRegionGpuModifiedRelaxed(uint64_t vaddr, uint64_t size) const {
+	return Psm::Sync::GpuWritePending(vaddr, size);
+}
+bool BufferCache::HasPendingBackingPublication(uint64_t, uint64_t) const { return false; }
+void BufferCache::WaitBackingPublications(uint64_t, uint64_t) {}
+bool BufferCache::GpuDirtyMirrorMatches(uint64_t, uint64_t) { return true; }
+void BufferCache::InplaceBeforeCpWrite(uint64_t, uint64_t) {}
+void BufferCache::IssueEagerReadbacks() {}
+bool BufferCache::TakeEagerFlushRequest(bool) { return false; }
+void BufferCache::AdvanceFrame() noexcept {}
+bool BufferCache::CpWriteThroughEnabled() { return false; }
+bool BufferCache::TryCpWriteThrough(uint64_t, const void*, uint64_t) { return false; }
+bool BufferCache::CpValueUnwritten(uint64_t, uint64_t) { return false; }
+bool BufferCache::BdaLazyLabelMustDefer() { return false; }
+bool BufferCache::BdaFenceFlipGateMode() { return false; }
+void BufferCache::BdaLazyAtFlip() {}
+
+bool TextureCache::IsRegionGpuModified(uint64_t, uint64_t) { return false; }
+bool TextureCache::IsRegionGpuOwnedForRead(uint64_t, uint64_t) { return false; }
+
+namespace StreamCopyDefer {
+bool LabelWaitsForHostCopies() { return false; }
+void NoteGuestWrite(uint64_t, uint64_t) {}
+void NoteGpuOnlyWrite(uint64_t, uint64_t) {}
+void NoteFrameBoundary() {}
+} // namespace StreamCopyDefer
+
+// ---- RenderMutex -------------------------------------------------------------------------------------
+void RenderMutex::BecomeOwner() {
+	m_mutex.Lock();
+	m_owner_exists = true;
+	m_asymmetric   = false; // every owner acquisition takes the mutex
+	m_owner_depth  = 0;
+	m_owner_locked = false;
+	t_owner        = true;
+	m_mutex.Unlock();
+}
+void RenderMutex::ResignOwner() {
+	m_mutex.Lock();
+	t_owner        = false;
+	m_owner_exists = false;
+	m_mutex.Unlock();
+}
+void RenderMutex::OwnerLockSlow() {
+	m_busy.store(0, std::memory_order_release);
+	m_mutex.Lock();
+	m_owner_locked = true;
+}
+void RenderMutex::OwnerUnlockSlow() {
+	m_owner_locked = false;
+	m_mutex.Unlock();
+}
+void RenderMutex::RequesterLock() {
+	if (t_requester_depth++ == 0) {
+		m_mutex.Lock();
+	}
+}
+void RenderMutex::RequesterUnlock() {
+	if (--t_requester_depth == 0) {
+		m_mutex.Unlock();
+	}
+}
+
+// ---- Sync: end-of-pipe events, flips, interrupts (host_gpu/renderer/sync.cpp) --------------------------
+// Labels themselves are written by the command processor (TryDeferLabel: at the tick's completion
+// with KYTY_LABEL_MODE=completion/split); these add the interrupt or the flip behind them, on the
+// completion runner of the recording tick.
+namespace Sync {
+
+uint64_t ReadReferenceClock() {
+	const auto host_frequency = LibKernel::KernelGetTscFrequency();
+	const auto host_ticks     = LibKernel::KernelReadTsc();
+	uint64_t   value          = 0;
+	if (!ScaleReferenceClock(host_ticks, host_frequency, value)) {
+		EXIT("cannot scale host clock, ticks=0x%016" PRIx64 " frequency=%" PRIu64 "\n", host_ticks,
+		     host_frequency);
+	}
+	return value;
+}
+
+void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id) {
+	Psm::Sync::Barrier(Psm::Sync::BarrierKind::GfxEop);
+	auto& renderer = buffer.GetContext();
+	renderer.GetCommandScheduler().DeferPriorityOperation(
+	    [&renderer, event_id, context_id] { renderer.TriggerInterrupt(event_id, context_id); },
+	    CommandScheduler::PriorityOperationKind::EopInterrupt);
+}
+
+static void Eop() {
+	Psm::Sync::Barrier(Psm::Sync::BarrierKind::GfxEop);
+}
+
+void WriteAtEndOfPipe32(uint64_t, CommandBuffer&, uint32_t*, uint32_t) { Eop(); }
+void WriteAtEndOfPipe64(uint64_t, CommandBuffer&, uint64_t*, uint64_t) { Eop(); }
+void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer&, uint32_t*, uint32_t, uint32_t) { Eop(); }
+void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer&, uint32_t*, uint32_t) { Eop(); }
+void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer&, uint64_t*, uint64_t) { Eop(); }
+void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t,
+                                     int event_id, uint32_t context_id) {
+	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+}
+void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& buffer, uint64_t*, uint64_t,
+                                     int event_id, uint32_t context_id) {
+	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t,
+                                              int event_id, uint32_t context_id) {
+	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& buffer, uint64_t*, uint64_t,
+                                              int event_id, uint32_t context_id) {
+	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+}
+
+void ServiceBdaFenceFlips(RenderContext&) {}
+
+void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id) {
+	renderer.GetVideoOut().CompleteFlip(request_id);
+}
+
+uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int flip_mode,
+                             int64_t flip_arg) {
+	for (;;) {
+		uint64_t   request_id = 0;
+		auto&      video_out  = buffer.GetContext().GetVideoOut();
+		const auto result =
+		    video_out.SubmitFlipFromGpu(buffer, handle, index, flip_mode, flip_arg, request_id);
+		if (result == OK) {
+			EXIT_IF(request_id == 0);
+			return request_id;
+		}
+		if (result != VideoOut::VIDEO_OUT_ERROR_FLIP_QUEUE_FULL) {
+			EXIT("GPU flip submission failed, result=%d handle=%d index=%d mode=%d arg=%" PRId64
+			     "\n",
+			     result, handle, index, flip_mode, flip_arg);
+		}
+		video_out.WaitForSubmitSlot(handle);
+	}
+}
+
+void WriteAtEndOfPipeOnlyFlip(uint64_t, CommandBuffer& buffer, int, int, int, int64_t,
+                              uint64_t request_id) {
+	auto& renderer = buffer.GetContext();
+	renderer.GetCommandScheduler().DeferPriorityOperation(
+	    [&renderer, request_id] { CompleteFlipFromRunner(renderer, request_id); });
+}
+void WriteAtEndOfPipeWithFlip32(uint64_t id, CommandBuffer& buffer, uint32_t*, uint32_t, int handle,
+                                int index, int flip_mode, int64_t flip_arg, uint64_t request_id) {
+	WriteAtEndOfPipeOnlyFlip(id, buffer, handle, index, flip_mode, flip_arg, request_id);
+}
+void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t, CommandBuffer& buffer, uint32_t*,
+                                                  uint32_t, int, int, int, int64_t,
+                                                  uint64_t request_id, int event_id) {
+	auto& renderer = buffer.GetContext();
+	renderer.GetCommandScheduler().DeferPriorityOperation([&renderer, event_id, request_id] {
+		CompleteFlipFromRunner(renderer, request_id);
+		renderer.TriggerInterrupt(event_id, 0);
+	});
+}
+
+static void InterruptEventResetFunc(LibKernel::EventQueue::KernelEqueueEvent* event) {
+	EXIT_IF(event == nullptr);
+	event->triggered    = false;
+	event->event.fflags = 0;
+	event->event.data   = 0;
+}
+
+// Interrupts the guest has not consumed yet merge into its pending event.
+static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* event,
+                                      void*                                     trigger_data) {
+	EXIT_IF(event == nullptr);
+	LibKernel::EventQueue::KernelEqueueApplyTrigger(
+	    event, LibKernel::EventQueue::GraphicsInterruptNextState(
+	               event->event, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(trigger_data))));
+}
+
+int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, int id,
+               void* udata) {
+	LibKernel::EventQueue::KernelEqueueEvent event;
+	event.triggered           = false;
+	event.event.ident         = static_cast<uintptr_t>(id);
+	event.event.filter        = LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS;
+	event.event.udata         = udata;
+	event.event.fflags        = 0;
+	event.event.data          = id;
+	event.filter.reset_func   = InterruptEventResetFunc;
+	event.filter.trigger_func = InterruptEventTriggerFunc;
+
+	const int result = LibKernel::EventQueue::KernelAddEvent(eq, event);
+	if (result == 0) {
+		renderer.AddInterruptEq(eq, id);
+	}
+	return result;
+}
+
+int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, int id) {
+	const int result = LibKernel::EventQueue::KernelDeleteEvent(
+	    eq, static_cast<uintptr_t>(id), LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS);
+	if (result == OK || result == LibKernel::KERNEL_ERROR_ENOENT) {
+		renderer.DeleteInterruptEq(eq, id);
+	}
+	return result;
+}
+
+void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
+	Psm::Sync::ReadGds(dst, dw_offset, dw_size);
+}
+
+} // namespace Sync
+
+} // namespace Libs::Graphics

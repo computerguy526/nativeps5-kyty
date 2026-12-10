@@ -156,8 +156,8 @@ struct Resolver {
 			}
 			const auto ref = GetTexture(words.data(), use);
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
-			if (ref.target && !dispatch) {
-				NoteSampled(ref.base); // a feedback loop ends the open pass
+			if (ref.target && !(resource.written && !resource.read)) {
+				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending fast clear
 			}
 			if (Sync::TrackImages() && ref.target && ref.base != nil) {
 				out.gpu_images.emplace_back(ref.base,

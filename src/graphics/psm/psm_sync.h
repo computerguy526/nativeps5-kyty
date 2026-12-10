@@ -18,6 +18,7 @@
 
 #include "common/uniqueFunction.h"
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 
@@ -73,6 +74,8 @@ void Shutdown();   // commits, waits for every tick, runs every operation, joins
 [[nodiscard]] inline bool IsFree(uint64_t tick) noexcept { return KnownGpuTick() >= tick; }
 // Committed ticks the GPU has not completed.
 [[nodiscard]] uint64_t Backlog() noexcept;
+// The front end reads the ticks inline (MasterSemaphore): these two follow them exactly. Null: none.
+void SetTickMirror(std::atomic<uint64_t>* current, std::atomic<uint64_t>* completed) noexcept;
 // Commits the open command buffer when it holds commands or an operation waits for its tick
 // (force: always). Returns the newest committed tick.
 uint64_t Flush(FlushCause cause, bool force = false);
