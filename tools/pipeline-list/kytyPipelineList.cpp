@@ -96,7 +96,9 @@
 //       (repeatable): the program cache's sources are one more code source of
 //       the proof, like a journal (their code joins the windows and covers
 //       runtime shaders); a list exported with --programs holds sources that
-//       no journal recorded.
+//       no journal recorded. --code-store <KYCODE1 file>: the store's code of
+//       the list's `<runtime>` shaders is known code too and covers them (a
+//       predicted list's shaders were never journaled).
 // --game is the game folder (the one with eboot.bin and sce_sys) or a .zar
 // archive of it (the launcher's "Compress game"); every command reads the same
 // files from either, and an export of a folder and of its archive writes the
@@ -1252,6 +1254,22 @@ int Verify(const Arguments& args) {
 			journaled.insert({hash.low, hash.high});
 		}
 		std::printf("programs %s: %zu codes as known code\n", path.c_str(), codes.size());
+	}
+	// --code-store: the store's code of the list's `<runtime>` shaders is known code too (a predicted list's shaders were never
+	// journaled; the store is where their code is).
+	if (!args.code_store.empty()) {
+		PipelineCodeStore store;
+		if (!store.OpenReadOnly(U8(args.code_store))) {
+			std::fprintf(stderr, "cannot read the code store %s\n", args.code_store.c_str());
+			return 2;
+		}
+		const auto codes = PipelineListTool::RuntimeCodesFromStore(file, store.ReadFn());
+		for (const auto& entry: codes) {
+			windows.Add(entry.code);
+			code_bytes += entry.code.size();
+			journaled.insert(entry.hash);
+		}
+		std::printf("code store %s: %zu runtime codes as known code\n", args.code_store.c_str(), codes.size());
 	}
 	std::printf("known code: %llu bytes of %llu listed shaders (%llu resolved) and %zu journal(s): %zu windows (%llu "
 	            "low-entropy windows skipped)\n",
