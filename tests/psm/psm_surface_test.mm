@@ -48,6 +48,8 @@ id<MTLCommandBuffer>      g_cb;
 id<MTLBlitCommandEncoder> g_blit;
 id<MTLComputeCommandEncoder> g_compute;
 uint64_t                  g_tick = 1, g_version = 1, g_epoch = 1, g_gpu_write = 0;
+uint64_t                  g_version_calls = 0;
+bool                      g_stamps = false; // NPS5_PSM_WATCH=1
 uint64_t                  g_lag = 1; // ticks the GPU is behind
 int                       g_ends = 0, g_unsupported = 0, g_resident = 0;
 } // namespace
@@ -99,7 +101,11 @@ BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	return ref;
 }
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept { return Resolve(address, size, Access::Read).size; }
-uint64_t Version(uint64_t, uint64_t) { return g_version; }
+uint64_t Version(uint64_t, uint64_t, WatchReason) {
+	g_version_calls++;
+	return g_version;
+}
+uint64_t Stamp(uint64_t, uint64_t) noexcept { return g_stamps ? g_version + 100 : 0; }
 uint64_t PeekVersion(uint64_t, uint64_t) noexcept { return g_version; }
 uint64_t Epoch() noexcept { return g_epoch; }
 uint64_t GpuWriteTick(uint64_t, uint64_t) noexcept { return g_gpu_write; }
@@ -385,6 +391,45 @@ PSM_TEST(cpu_rewritten_textures_are_renamed) {
 		}
 	}
 	PSM_EQ(GetTextureStats().textures, textures); // spares are reused
+}
+
+// Range stamps (NPS5_PSM_WATCH=1): a store somewhere else does not have the texture's pages counted again.
+PSM_TEST(an_unchanged_range_is_not_counted_again) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x2100000;
+	const auto     t       = Tsharp(address, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
+	for (const bool stamps: {false, true}) {
+		g_stamps = stamps;
+		std::memset(Guest(address), stamps ? 7 : 5, 4 * 256);
+		g_version++;
+		g_epoch++;
+		g_tick++;
+		(void)GetTexture(t.w, Sampled2D);
+		g_epoch++; // elsewhere
+		g_tick++;
+		(void)GetTexture(t.w, Sampled2D);
+		const auto calls   = g_version_calls;
+		const auto uploads = GetTextureStats().uploads;
+		for (int i = 0; i < 5; i++) {
+			g_epoch++;
+			g_tick++;
+			(void)GetTexture(t.w, Sampled2D);
+		}
+		PSM_EQ(g_version_calls - calls, uint64_t(stamps ? 0 : 5));
+		PSM_EQ(GetTextureStats().uploads, uploads);
+		// A change in the range is found at the next draw.
+		std::memset(Guest(address), 9, 4 * 256);
+		g_version++;
+		g_epoch++;
+		g_tick++;
+		const auto texels = ReadTexture(GetTexture(t.w, Sampled2D).texture, 1);
+		PSM_EQ(texels[70], uint8_t(9));
+		PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	}
+	g_stamps = false;
 }
 
 // A movie plane: the CPU writes the next picture over it before the GPU has run the upload.
