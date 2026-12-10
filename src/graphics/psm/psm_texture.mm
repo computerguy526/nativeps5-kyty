@@ -3,6 +3,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_detile.h"
+#include "graphics/host_gpu/renderer/image/gbCopyRemap.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <dlfcn.h>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -1129,6 +1131,33 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 
 // --- T# ------------------------------------------------------------------------------------------
 
+// KYTY_GBCOPY_REMAP (gbCopyRemap.h has the rule): a title whose patches render at a lower resolution
+// still allocates its G-buffer copy at the full one; the copy's writer and readers then get the
+// smaller extent, so a decal reads the texel under it.
+const std::vector<GbCopyRemap>& GbCopyRemaps() {
+	static const std::vector<GbCopyRemap> remaps = [] {
+		std::vector<GbCopyRemap> out;
+		const char*              value = std::getenv("KYTY_GBCOPY_REMAP");
+		if (value == nullptr || value[0] == 0 || std::strcmp(value, "0") == 0) {
+			return out;
+		}
+		if (std::strcmp(value, "auto") == 0) {
+			GbCopyChoices::DeriveFrom(
+			    reinterpret_cast<GbCopyChoices::CountFn>(dlsym(RTLD_DEFAULT, "nps5_choices_count")),
+			    reinterpret_cast<GbCopyChoices::DescFn>(dlsym(RTLD_DEFAULT, "nps5_choices_desc")),
+			    reinterpret_cast<GbCopyChoices::GetFn>(dlsym(RTLD_DEFAULT, "nps5_choices_get")), out);
+		} else {
+			(void)ParseGbCopyPairs(value, out);
+		}
+		for (const auto& r: out) {
+			PSM_LOG("KYTY_GBCOPY_REMAP: RGB10A2 textures %ux%u -> %ux%u", r.from_w, r.from_h, r.to_w,
+			        r.to_h);
+		}
+		return out;
+	}();
+	return remaps;
+}
+
 bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 	ShaderTextureResource t {};
 	std::memcpy(t.fields, words, use.r128 ? 16 : 32);
@@ -1165,6 +1194,10 @@ bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 	l.layers = array ? depth : 1u;
 	if (type == Prospero::ImageType::kCube) {
 		l.layers = std::max(l.layers, 6u);
+	}
+	if (w.format.pixel_format == MTLPixelFormatRGB10A2Unorm && !use.r128 &&
+	    type == Prospero::ImageType::kColor2D && t.MaxMip() == 0) {
+		(void)ApplyGbCopyRemap(GbCopyRemaps(), l.width, l.height);
 	}
 	const uint32_t last = t.LastLevel(), base = t.BaseLevel();
 	if (msaa) {

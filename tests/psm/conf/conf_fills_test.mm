@@ -12,6 +12,7 @@ static const bool g_env = [] {
 	setenv("KYTY_CS_INPUT_FILL", "acc9d3503b68b389:0:3e800000:3f000000:3f400000:3f800000,89903e4f6cffc041:0:3f000000:0:0:3f800000/8-11", 1);
 	setenv("KYTY_CS_INPUT_FILL_UNLESS_WRITTEN", "acc9d3503b68b389", 1);
 	setenv("KYTY_CS_INPUT_ZERO", "f7111245df3e4a07:0", 1);
+	setenv("KYTY_GBCOPY_REMAP", "48x24=24x12", 1);
 	setenv("KYTY_CS_PREFILL", "156a2f1673763153:0:12345678", 1);
 	setenv("KYTY_PS_INPUT_STANDIN", "9d58c4cd669c03d9:0:3e800000:3f000000:3f400000:3f800000", 1);
 	setenv("KYTY_PS_INPUT_STANDIN_ONLY", "1200000000", 1); // ExtraBase
@@ -49,6 +50,19 @@ PSM_TEST(fill_yields_to_a_producer) {
 	c.Cs(CONF_CS(cs_image_fill), Words({W(TextureSharp(t.address, 32, 32, t.format, t.tile)), W({0.5f, 2, -1, 1})}), 8, 8, 1, 2);
 	c.Dispatch(4, 4, 1);
 	EXPECT_ALL(Render(c, t, "fill_yields_to_a_producer"), {{0.5f, 2, -1, 1}});
+}
+
+// KYTY_GBCOPY_REMAP: the writer and the readers of a 10_10_10_2 texture of the listed size get the smaller one.
+PSM_TEST(fill_gbcopy_extent) {
+	CONF_START();
+	const auto t = NewTarget(48, 24, {9, 0, 0, 50, 4}); // 10_10_10_2 UNORM
+	Cmd        c;
+	c.Cs(CONF_CS(cs_image_fill), Words({W(TextureSharp(t.address, 48, 24, t.format, t.tile)), W({1.0f, 0, 1.0f, 1})}), 8, 8, 1, 2);
+	c.Dispatch(6, 3, 1);
+	const auto img = Render(c, t, "fill_gbcopy_extent");
+	EXPECT_RECT(img, 0, 0, 24, 12, {{1, 0, 1, 1}});
+	EXPECT_RECT(img, 24, 0, 48, 24, {{0, 0, 0, 0}});
+	EXPECT_RECT(img, 0, 12, 24, 24, {{0, 0, 0, 0}});
 }
 
 // Only the listed slices of a volume.
