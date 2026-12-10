@@ -75,6 +75,19 @@ kernel void bda(constant BdaArgs& a [[buffer(0)]], uint i [[thread_position_in_g
 }
 )";
 
+id<MTLCommandBuffer> g_open; // a command buffer being recorded (StaleWords)
+void CommitOpen() {
+	const uint64_t tick = g_tick.fetch_add(1);
+	if (g_open != nil) {
+		M::CommitResidency();
+		[g_open commit];
+		[g_open waitUntilCompleted];
+		CHECK(g_open.status == MTLCommandBufferStatusCompleted);
+		g_open = nil;
+	}
+	g_done = tick;
+}
+
 struct Gpu {
 	id<MTLDevice>               device;
 	id<MTLCommandQueue>         queue;
@@ -241,6 +254,79 @@ void TestOneBuffer(Gpu& gpu) {
 	CHECK(fresh);
 	UnmapGuest(at, 256 * MB);
 	UnmapGuest(at + 260 * MB, bytes - 260 * MB);
+}
+
+// psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
+// over the border that had no window. Returns the words read old.
+uint32_t StaleWords(Gpu& gpu, uint64_t border, bool ordered) {
+	MapGuest(border - 32 * MB, 64 * MB);
+	const uint64_t src = Base + 22 * MB, out = Base + 24 * MB, a = border - 65536, b = border - 131072;
+	Fill(src, 65536, 5000000);
+	Fill(b, 262144, 1);
+	(void)M::Resolve(border - 20 * MB, 16), (void)M::Resolve(border + 20 * MB, 16);
+	g_done = g_tick.load() - 1;
+	const auto encode = [&](uint64_t from, uint64_t to, uint64_t bytes) {
+		struct {
+			uint64_t src, dst;
+			uint32_t words, pad;
+		} args {from, to, uint32_t(bytes / 4), 0};
+		const auto up = M::Upload(&args, sizeof(args), 16);
+		M::CommitResidency();
+		if (g_open == nil) g_open = [gpu.queue commandBuffer];
+		id<MTLComputeCommandEncoder> e = [g_open computeCommandEncoder];
+		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+		[e setComputePipelineState:gpu.copy];
+		[e setBuffer:up.buffer offset:up.offset atIndex:0];
+		[e dispatchThreads:MTLSizeMake(bytes / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+	};
+	// the first dispatch reads A too, so that its lines are there
+	encode(M::Resolve(a, 65536).gpu_address, M::Resolve(out + MB, 65536, M::Access::Write).gpu_address, 65536);
+	encode(M::Resolve(src, 65536).gpu_address, M::Resolve(a, 65536, M::Access::Write).gpu_address, 65536);
+	const auto over = ordered ? M::ResolveOrdered(b, 262144) : M::Resolve(b, 262144);
+	CHECK(over && over.size == 262144);
+	encode(over.gpu_address + 65536, M::Resolve(out, 65536, M::Access::Write).gpu_address, 65536);
+	CommitOpen();
+	uint32_t stale = 0;
+	for (uint32_t i = 0; i < 16384; i++) stale += Words(out)[i] != 5000000 + i;
+	UnmapGuest(border - 32 * MB, 64 * MB);
+	g_done = g_tick.fetch_add(1);
+	M::FrameEnd();
+	return stale;
+}
+
+void TestOrdered(Gpu& gpu) {
+	const uint64_t at = Base + (uint64_t {16} << 30u);
+	// Waits only for pages that change buffer while they are being written.
+	MapGuest(at, 64 * MB);
+	g_done = g_tick.load() - 1;
+	CHECK(M::Resolve(at, 16) && M::Resolve(at + 16 * MB, 16));
+	M::MarkGpuWritten(at + 8 * MB, 4096);
+	int waits = g_waits;
+	CHECK(M::ResolveOrdered(at + 16 * MB - 65536, 131072)); // other pages: they stay behind
+	CHECK(g_waits == waits && M::GpuAddress(at + 8 * MB) + 8 * MB - 65536 != M::GpuAddress(at + 16 * MB - 65536));
+	CHECK(M::ResolveOrdered(at + 8 * MB, 4096)); // no change of buffer
+	CHECK(g_waits == waits);
+	CHECK(M::ResolveOrdered(at + 8 * MB, 12 * MB)); // these pages
+	CHECK(g_waits == waits + 1);
+	M::MarkGpuWrittenAnywhere();
+	waits = g_waits;
+	CHECK(M::ResolveOrdered(at + 15 * MB, 20 * MB));
+	CHECK(g_waits == waits + 1);
+	CHECK(M::ResolveOrdered(at + 40 * MB, 4096)); // nothing had these
+	CHECK(g_waits == waits + 1);
+	UnmapGuest(at, 64 * MB);
+	g_done = g_tick.fetch_add(1);
+	M::FrameEnd();
+	if (gpu.copy == nil) return;
+	uint32_t plain = 0, ordered = 0;
+	for (int i = 0; i < 8; i++) {
+		plain += StaleWords(gpu, at + 64 * MB + uint64_t(i) * 64 * MB, false);
+		ordered += StaleWords(gpu, at + 1024 * MB + uint64_t(i) * 64 * MB, true);
+	}
+	std::printf("old words over a fresh border, of %d: Resolve %u, ResolveOrdered %u\n", 8 * 16384, plain, ordered);
+	CHECK(ordered == 0);
+	CHECK(M::GetStats().alias_ranges == 0);
 }
 
 // A large window gives up the pages of a range over its border, once; then they join.
@@ -667,6 +753,7 @@ PSM_TEST(guest_memory) {
 	M::SetTimeline({[] { return g_tick.load(); }, [] { return g_done.load(); },
 	                [](uint64_t tick) {
 		                g_waits++;
+		                if (g_open != nil) return CommitOpen();
 		                if (g_tick.load() <= tick) g_tick = tick + 1;
 		                g_done = tick;
 	                }});
@@ -685,6 +772,7 @@ PSM_TEST(guest_memory) {
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
 	TestOneBuffer(gpu);
 	TestCut();
+	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);
 	TestThreads();

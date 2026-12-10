@@ -106,7 +106,8 @@ struct AtomicStats {
 	std::atomic<uint64_t> resolves {0}, resolve_fast {0}, resolve_failed {0}, clamped {0};
 	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
 	    window_ns {0}, window_merges {0}, alias_ranges {0},
-	    windows_evicted {0}, windows_cut {0}, retired_peak {0};
+	    windows_evicted {0}, windows_cut {0}, retired_peak {0},
+	    window_waits {0}, windows_unordered {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
@@ -450,6 +451,14 @@ std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
 	return it;
 }
 
+std::atomic<uint64_t> g_any_write_tick {0}; // MarkGpuWrittenAnywhere
+
+// The newest uncompleted tick that may write part of [lo, hi), 0 when none.
+uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
+	const uint64_t any = g_any_write_tick.load(std::memory_order_acquire);
+	return std::max(any > DoneTick() ? any : 0, GpuWriteTick(lo, hi - lo));
+}
+
 // A live window keeps [lo, hi) only; its buffer stays as it is. Another window has the other pages.
 void TrimWindow(Window* w, uint64_t lo, uint64_t hi) {
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
@@ -469,13 +478,27 @@ void TrimWindow(Window* w, uint64_t lo, uint64_t hi) {
 // The window over all of [lo, hi) (host-page aligned, mapped), made new: the pages leave the
 // windows that had them. [wish_lo, wish_hi): what it may take besides, as far as no window has it.
 // Null: no buffer can be made of it. g_win_lock held.
-Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi) {
+// What uncompleted work writes through the buffers the pages had is not there yet for the new one
+// (within a command buffer no barrier helps). Pages asked for: *wait = the tick to wait for, and
+// nothing is done; without `wait` the new buffer may be read too early. Other pages of a window
+// that would join are left where they are.
+Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi, uint64_t* wait) {
+	const auto held = FirstBehind(lo);
+	if (held != g_windows.end() && held->first < hi) {
+		if (const uint64_t tick = WriteTickFor(lo, hi); tick != 0) {
+			if (wait != nullptr) {
+				*wait = tick;
+				return nullptr;
+			}
+			Add(g_stats.windows_unordered);
+		}
+	}
 	for (bool grew = true; grew;) {
 		grew = false;
 		for (auto it = FirstBehind(lo); it != g_windows.end() && it->first < hi; ++it) {
 			const auto* w = it->second;
 			if (w->base >= lo && w->end <= hi) continue;
-			if (w->settled || w->end - w->base <= MergeBytes) {
+			if ((w->settled || w->end - w->base <= MergeBytes) && WriteTickFor(w->base, w->end) == 0) {
 				lo   = std::min(lo, w->base);
 				hi   = std::max(hi, w->end);
 				grew = true;
@@ -535,8 +558,9 @@ Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi
 	return made;
 }
 
-// The window holding [address, +size); size is cut to the mapping. g_win_lock held.
-Window* FindWindow(uint64_t address, uint64_t& size) {
+// The window holding [address, +size); size is cut to the mapping. g_win_lock held. wait: as for
+// CoverWindow; *wait != 0: nothing was found or done, wait for the tick and ask again.
+Window* FindWindow(uint64_t address, uint64_t& size, uint64_t* wait = nullptr) {
 	if (address == 0 || address >= AddressLimit || size == 0) return nullptr;
 	uint64_t end    = size < AddressLimit - address ? address + size : AddressLimit;
 	auto*&   cached = g_slots[address >> SlotBits];
@@ -563,9 +587,10 @@ Window* FindWindow(uint64_t address, uint64_t& size) {
 	}
 	const uint64_t lo = Down(address, HostPage), hi = Up(end, HostPage);
 	auto*          w  = CoverWindow(lo, hi, std::max(Down(address, SlotBytes), Down(run_base, HostPage)),
-	                                std::min(Up(end, SlotBytes), Up(run_end, HostPage)));
+	                                std::min(Up(end, SlotBytes), Up(run_end, HostPage)), wait);
+	if (wait != nullptr && *wait != 0) return nullptr;
 	// Something in there cannot be shared: just the pages asked for.
-	if (w == nullptr) w = CoverWindow(lo, hi, lo, hi);
+	if (w == nullptr) w = CoverWindow(lo, hi, lo, hi, nullptr);
 	if (w != nullptr) return cached = w;
 	// Last resort: a second buffer over pages that have one. GPU writes may be read stale.
 	w = MakeWindow(Down(address, HostPage), Up(end, HostPage), true);
@@ -933,6 +958,10 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 	}
 }
 
+void MarkGpuWrittenAnywhere() {
+	g_any_write_tick.store(Tick(), std::memory_order_release);
+}
+
 uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 	if (size == 0 || address >= AddressLimit) return 0;
 	const uint64_t done = DoneTick();
@@ -1095,23 +1124,48 @@ void Shutdown() {
 
 // === guest range -> buffer =========================================================================
 
-BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
+namespace {
+
+BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_wait) {
 	BufferRef ref;
 	Add(g_stats.resolves);
-	{
-		const Guard lock(g_win_lock);
-		const auto* w = FindWindow(address, size);
-		if (w == nullptr) {
-			Add(g_stats.resolve_failed);
-			return ref;
+	may_wait = may_wait && g_timeline.wait != nullptr;
+	for (bool again = true; again;) {
+		again         = false;
+		uint64_t tick = 0;
+		{
+			const Guard lock(g_win_lock);
+			const auto* w = FindWindow(address, size, may_wait ? &tick : nullptr);
+			if (w != nullptr) {
+				ref.buffer      = w->buffer;
+				ref.offset      = address - w->origin;
+				ref.gpu_address = w->gpu + (address - w->base);
+				ref.size        = size;
+			} else if (tick == 0) {
+				Add(g_stats.resolve_failed);
+				return ref;
+			}
 		}
-		ref.buffer      = w->buffer;
-		ref.offset      = address - w->origin;
-		ref.gpu_address = w->gpu + (address - w->base);
-		ref.size        = size;
+		if (tick != 0) {
+			// Outside the lock: this commits the open command buffer, which comes back here.
+			Add(g_stats.window_waits);
+			g_timeline.wait(tick);
+			may_wait = false;
+			again    = true;
+		}
 	}
 	if (access != Access::Read) MarkGpuWritten(address, size);
 	return ref;
+}
+
+} // namespace
+
+BufferRef Resolve(uint64_t address, uint64_t size, Access access) {
+	return ResolveRange(address, size, access, false);
+}
+
+BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
+	return ResolveRange(address, size, access, true);
 }
 
 uint64_t GpuAddress(uint64_t address) {
@@ -1508,6 +1562,8 @@ Stats GetStats() noexcept {
 	PSM_COPY(windows_evicted);
 	PSM_COPY(windows_cut);
 	PSM_COPY(retired_peak);
+	PSM_COPY(window_waits);
+	PSM_COPY(windows_unordered);
 	PSM_COPY(residency_commits);
 	PSM_COPY(residency_ns);
 	PSM_COPY(residency_count);
@@ -1552,7 +1608,7 @@ int FormatStats(char* out, int size, uint32_t frames) {
 	const auto   per = [&](uint64_t a, uint64_t b) { return double(a - b) / n; };
 	const int    len = std::snprintf(
         out, size_t(size),
-        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu cut %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
+        "mem mapped %lluMB/%llu win %llu/%lluMB (+%llu -%llu %.1fms merged %llu cut %llu waits %llu unordered %llu alias_ranges %llu) resolve %.0f/f (fast %.0f fail %.1f "
         "clamp %.1f) up %.0f/f %.2fMB/f res %llu commits %.2f/f %.3fms/f faults %.1f/f watch %.1f/f "
         "gpuw %.0f/f bda %lluMB f%llu | device %llu/%lluMB resident %lluMB used %lluMB retiring %lluMB (peak %lluMB) evicted %llu",
         static_cast<unsigned long long>(now.mapped_bytes >> 20u),
@@ -1564,6 +1620,8 @@ int FormatStats(char* out, int size, uint32_t frames) {
         double(now.window_ns - last.window_ns) * 1e-6,
         static_cast<unsigned long long>(now.window_merges - last.window_merges),
         static_cast<unsigned long long>(now.windows_cut - last.windows_cut),
+        static_cast<unsigned long long>(now.window_waits - last.window_waits),
+        static_cast<unsigned long long>(now.windows_unordered - last.windows_unordered),
         static_cast<unsigned long long>(now.alias_ranges), per(now.resolves, last.resolves),
         per(now.resolve_fast, last.resolve_fast), per(now.resolve_failed, last.resolve_failed),
         per(now.clamped, last.clamped), per(now.uploads, last.uploads),

@@ -66,6 +66,9 @@ void SetFaultAheadPages(uint32_t host_pages) noexcept;
 // The GPU writes [address, +size) in the tick being recorded (a storage buffer V#, DMA on the GPU
 // timeline, an image written back to guest memory). Advances the range's version.
 void MarkGpuWritten(uint64_t address, uint64_t size);
+// The GPU stores through guest pointers (BDA) in the tick being recorded: anywhere. Only
+// ResolveOrdered takes it into account.
+void MarkGpuWrittenAnywhere();
 // An uncompleted tick writes part of the range. Any thread.
 [[nodiscard]] bool IsGpuWritten(uint64_t address, uint64_t size) noexcept;
 // The newest uncompleted tick writing part of the range, 0 when none. Any thread.
@@ -95,6 +98,8 @@ struct Stats {
 	uint64_t window_merges = 0; // windows replaced by a larger one over a border
 	uint64_t windows_cut = 0;     // large windows that gave pages to a window over their border
 	uint64_t retired_peak = 0;    // most bytes of replaced windows waiting for their tick
+	uint64_t window_waits = 0;      // ResolveOrdered waits for work that writes pages changing buffer
+	uint64_t windows_unordered = 0; // such pages changing buffer without a wait (Resolve)
 	uint64_t windows_evicted = 0; // idle ones that left because the GPU's memory ran short
 	uint64_t used_bytes = 0, retired_bytes = 0; // windows resolved in the last 120 frames / on their way out
 	uint64_t resident_bytes = 0;                // both residency sets
@@ -142,6 +147,12 @@ void SetUntracked(bool untracked);
 // one buffer visible through another): refs of one page taken after each other name the same buffer,
 // except that a range over a window border gets a new window that takes its pages over.
 BufferRef Resolve(uint64_t address, uint64_t size, Access access = Access::Read);
+// For a range a shader is about to use: when its pages change buffer while uncompleted work writes
+// them, that work is committed and waited for first (rare: a first use over a window border), or
+// the new buffer would be read before the old one's writes are there. May end the open command
+// buffer: no encoder may be held across it, and what was resolved before it (the tick changed)
+// must be resolved again. Resolve itself never waits ("unordered" in the statistics).
+BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access = Access::Read);
 // GPU address of one guest byte (0: not mapped).
 [[nodiscard]] uint64_t GpuAddress(uint64_t address);
 // A zeroed buffer for null descriptors (64 KiB; writes to it are harmless and readable).
