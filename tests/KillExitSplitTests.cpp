@@ -282,6 +282,10 @@ void TestRegisteredAuto() {
 	Check(KillExits::FindEntry(0x51u) == g && KillExits::FindEntry(0x52u) == nullptr, "find entry: only programs with a rewrite");
 	Check(KillExits::FindRewritten(0x51u, g->rewritten) == g && KillExits::FindRewritten(0x51u, glyph) == nullptr,
 	      "find rewritten: the rewrite, not the original");
+	Check(g->rewritten.size() != glyph.size() && KillExits::OriginalSize(0x51u, g->rewritten) == glyph.size() &&
+	          KillExits::OriginalSize(0x51u, glyph) == glyph.size() && KillExits::OriginalSize(0x52u, plain) == plain.size() &&
+	          KillExits::OriginalSize(0x99u, g->rewritten) == g->rewritten.size(),
+	      "original size: the guest's program, for both forms; any other code its own");
 	// the same hash with other code words of another size is another program-cache identity
 	std::vector<uint32_t> longer = plain;
 	longer.insert(longer.begin(), 0xbf800000u); // S_NOP first

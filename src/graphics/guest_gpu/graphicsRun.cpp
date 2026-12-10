@@ -5566,7 +5566,9 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(), dst, value & 0xffffu,
 					              value >> 16u);
 					NoteCpWrite(reinterpret_cast<uint64_t>(dst), uint64_t {value >> 16u} * 4u);
-					TraceCpLabel("label-gds", dst, *dst, value >> 16u);
+					TraceCpLabel("label-gds", dst,
+					             *Guest::Ptr<const uint32_t>(reinterpret_cast<uint64_t>(dst)),
+					             value >> 16u);
 					Sync::WriteAtEndOfPipeGds32(m_submit_id, command, dst, value & 0xffffu,
 					                            value >> 16u);
 					if (with_interrupt) {

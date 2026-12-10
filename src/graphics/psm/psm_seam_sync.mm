@@ -865,7 +865,9 @@ int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue e
 }
 
 void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
-	Psm::Sync::ReadGds(dst, dw_offset, dw_size);
+	// dst is the packet's: a guest address.
+	(void)Psm::Memory::NoteCpuWrite(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
+	Psm::Sync::ReadGds(Guest::Host(dst), dw_offset, dw_size);
 }
 
 } // namespace Sync

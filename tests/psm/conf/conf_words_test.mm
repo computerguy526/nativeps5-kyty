@@ -154,6 +154,121 @@ PSM_TEST(words_target_grows) {
 	}
 }
 
+// KYTY_CMASK_FILL_CLEAR: a target's fast clear whose CMASK lies inside another image's memory (a transient pool).
+PSM_TEST(words_cmask_over_another_image) {
+	CONF_START();
+	const auto     a = NewTarget(512, 512), b = NewTarget(512, 512);
+	const uint64_t cmask = b.address + 65536;
+	Cmd            c = Begin(b);
+	Fill(c, {{0.1f, 0.2f, 0.3f, 1}});
+	for (int frame = 0; frame < 2; frame++) { // the second clears what the first one drew
+		c.Barrier();
+		c.DmaFill(cmask, 0, 65536);
+		c.Barrier();
+		Draw(c, a);
+		c.Color(0, a, 1u << 13u); // FAST_CLEAR
+		c.Cx(Pm4::CB_COLOR0_CMASK, static_cast<uint32_t>(cmask >> 8u));
+		c.Cx(Pm4::CB_COLOR0_CMASK_BASE_EXT, static_cast<uint32_t>(cmask >> 40u));
+		c.Cx(Pm4::CB_COLOR0_CLEAR_WORD0, 0xff0000ffu); // red
+		c.Cx(Pm4::CB_COLOR0_CLEAR_WORD1, 0u);
+		c.Cx(Pm4::CB_BLEND0_CONTROL, 1u | (1u << 8u) | (1u << 30u)); // added
+		c.Scissor(0, 0, 256, 512);
+		Fill(c, {{0, 0, 0.25f, 0}});
+	}
+	const auto img = Render(c, a, "words_cmask_over_another_image");
+	EXPECT_RECT(img, 0, 0, 256, 512, {{1, 0, 0.25f, 1}}, 0.006f);
+	EXPECT_RECT(img, 256, 0, 512, 512, {{1, 0, 0, 1}}, 0.006f);
+}
+
+// KYTY_HTILE_SLICE_CLEAR: filling one layer's HTILE clears that layer of a depth array, not the others.
+PSM_TEST(words_htile_of_one_layer) {
+	CONF_START();
+	constexpr uint32_t n = 512;
+	const auto         t = NewTarget(n, n);
+	const uint64_t     d = Alloc(uint64_t {n} * n * 8, 65536), htile = Alloc(65536, 65536); // 32 KiB a layer
+	Cmd                c = Begin(t);
+	const auto         depth = [&](uint32_t layer, uint32_t func, bool write) {
+		c.Depth(d, n, n, func, write);
+		c.Cx(Pm4::DB_Z_INFO, 3u | (0x18u << 4u) | (1u << 29u)); // TILE_SURFACE_ENABLE
+		c.Cx(Pm4::DB_HTILE_DATA_BASE, static_cast<uint32_t>(htile >> 8u));
+		c.Cx(Pm4::DB_HTILE_DATA_BASE_HI, static_cast<uint32_t>(htile >> 40u));
+		c.Cx(Pm4::DB_DEPTH_VIEW, layer | (layer << 13u));
+	};
+	for (const uint32_t layer : {1u, 0u}) {
+		depth(layer, 7, true);
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+	}
+	c.Barrier();
+	c.DmaFill(htile + 32768, 0xfffffff0u, 32768); // layer 1 is DB_DEPTH_CLEAR (0) again
+	c.Barrier();
+	depth(0, 4, false); // greater: hidden behind the 0.5 drawn there
+	c.Scissor(0, 0, n / 2, n);
+	Fill(c, {{1, 0, 0, 1}}, 0.3f);
+	depth(1, 4, false); // in front of the clear
+	c.Scissor(n / 2, 0, n / 2, n);
+	Fill(c, {{0, 1, 0, 1}}, 0.3f);
+	const auto img = Render(c, t, "words_htile_of_one_layer");
+	EXPECT_RECT(img, 0, 0, n / 2, n, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, n / 2, 0, n, n, {{0, 1, 0, 1}});
+}
+
+// KYTY_STENCIL_WRITE_PARTIAL: a buffer write into a part of the stencil plane's memory (here: behind the image, in the
+// same block) leaves the stencil that was drawn.
+PSM_TEST(words_stencil_written_in_part) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536), s = Alloc(256 * 256, 65536);
+	Cmd            c = Begin(t);
+	const auto     stencil = [&](uint32_t func, uint32_t pass_op, uint32_t ref) {
+		c.Depth(d, 64, 64, 7, false, false, 1.0f);
+		c.Cx(Pm4::DB_STENCIL_INFO, 1u | (0x18u << 4u));
+		c.Cx(Pm4::DB_STENCIL_READ_BASE, static_cast<uint32_t>(s >> 8u));
+		c.Cx(Pm4::DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(s >> 8u));
+		c.Cx(Pm4::DB_STENCIL_CLEAR, 0u);
+		c.Cx(Pm4::DB_DEPTH_CONTROL, 1u | (func << 8u) | (func << 20u) | (1u << 7u));
+		c.Cx(Pm4::DB_STENCIL_CONTROL, (pass_op << 4u) | (pass_op << 16u));
+		c.Cx(Pm4::DB_STENCILREFMASK, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+		c.Cx(Pm4::DB_STENCILREFMASK_BF, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+	};
+	for (int frame = 0; frame < 2; frame++) {
+		c.Barrier();
+		Draw(c, t);
+		stencil(7, 3, 0); // everything 0
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+		stencil(7, 3, 1); // the left half 1
+		c.Scissor(0, 0, 32, 64);
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+		c.Barrier();
+		CopyWords(c, Upload(std::vector<uint32_t>(1024, 0).data(), 4096), s + 65536 - 4096, 1024);
+		c.Barrier();
+		Draw(c, t);
+		stencil(2, 0, 1); // equal 1
+		Fill(c, {{0, 1, 0, 1}}, 0.5f);
+	}
+	const auto img = Render(c, t, "words_stencil_written_in_part");
+	EXPECT_RECT(img, 0, 0, 32, 64, {{0, 1, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 64, {{0, 0, 0, 1}});
+}
+
+// KYTY_TEXCACHE_OVERLAP_RESOLVE: one address as a texture with a mip chain and as one without: each reads its own layout.
+PSM_TEST(words_two_mip_counts) {
+	CONF_START();
+	const std::vector<uint32_t> px(65536 / 4, 0xff00ff00u);
+	const uint64_t              at = Upload(px.data(), 65536, 65536);
+	auto                        chain = TextureSharp(at, 64, 64, F8888_UNORM, 0x09);
+	chain.w[3] |= 6u << 16u; // LAST_LEVEL
+	chain.w[5] |= 6u << 4u;  // MAX_MIP
+	const uint64_t out = Alloc(64 * 64 * 16, 256);
+	Cmd            c, e;
+	c.Cs(CONF_CS(cs_mip_to_buffer), Words({W(chain), W(BufferSharp(out, 16, 64 * 64, F32x4_FLOAT)), {64u, 0u}}), 8, 8, 1, 2);
+	c.Dispatch(8, 8, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	EXPECT_ALL(Fetch(out, 64, 64, "words_two_mip_counts"), {{0, 1, 0, 1}});
+	Cmd::Target t;
+	t.address = at, t.w = 64, t.h = 64, t.format = F8888_UNORM, t.tile = 0x09;
+	EXPECT_ALL(Render(e, t, "words_two_mip_counts_one"), {{0, 1, 0, 1}});
+}
+
 // A block-compressed texture whose blocks a program writes as plain words (GPU-built virtual-texture pages): what is
 // sampled follows every write. In the Vulkan renderer these are views of one image; here a copy (NPS5_PSM_BLOCK_VIEWS).
 PSM_TEST(words_blocks_16) {
