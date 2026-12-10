@@ -335,7 +335,22 @@ ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_in
 	                     (static_cast<uint64_t>(program.stage) << 60u);
 	auto& slot = d.modules[key];
 	if (slot == nullptr) {
-		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, false, missing_inputs);
+		// The guest's hash is for psm_shader's list of shaders that hang the GPU (they come back
+		// Failed and their draws are skipped). Generic: it builds before and after that argument
+		// exists.
+		const auto get = [&](auto guest_hash) {
+			if constexpr (requires {
+				              GetShaderModule(program.spirv, program.stage, program.id, flags, false,
+				                              missing_inputs, guest_hash);
+			              }) {
+				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
+				                       missing_inputs, guest_hash);
+			} else {
+				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
+				                       missing_inputs);
+			}
+		};
+		slot = get(program.info.shader_hash);
 	}
 	return slot;
 }
