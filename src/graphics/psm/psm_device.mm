@@ -445,6 +445,18 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 		EndRenderPass();
 	}
 	g.render = [CommandBuffer() renderCommandEncoderWithDescriptor:descriptor];
+	{
+		static uint64_t serial = 0;
+		id<MTLTexture>  c0     = descriptor.colorAttachments[0].texture;
+		id<MTLTexture>  z      = descriptor.depthAttachment.texture;
+		g.render.label = [NSString stringWithFormat:@"render %llu p%llu %lux%lu c0fmt %lu z %d",
+		                                            (unsigned long long)++serial,
+		                                            (unsigned long long)g.presents,
+		                                            (unsigned long)(c0 != nil ? c0.width : z.width),
+		                                            (unsigned long)(c0 != nil ? c0.height : z.height),
+		                                            (unsigned long)(c0 != nil ? c0.pixelFormat : 0),
+		                                            z != nil ? 1 : 0];
+	}
 	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
 	DumpPassBegin(descriptor);
 	if (g.hooks_sync) {
@@ -476,6 +488,12 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 	EndRenderPass();
 	EndComputeBlit();
 	g.compute = [CommandBuffer() computeCommandEncoder];
+	{
+		static uint64_t serial = 0;
+		g.compute.label = [NSString stringWithFormat:@"compute %llu p%llu",
+		                                             (unsigned long long)++serial,
+		                                             (unsigned long long)g.presents];
+	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
 	if (g.hooks_sync) {
 		Sync::OnComputeEncoderBegin(g.compute);
@@ -493,6 +511,7 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 	EndRenderPass();
 	EndComputeBlit();
 	g.blit = [CommandBuffer() blitCommandEncoder];
+	g.blit.label = @"blit";
 	g_counters.blit_encoders.fetch_add(1, std::memory_order_relaxed);
 	if (g.hooks_sync) {
 		Sync::OnBlitEncoderBegin(g.blit);
