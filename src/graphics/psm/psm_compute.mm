@@ -465,6 +465,13 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		Sync::NoteGpuRead(args.indirect, sizeof(counts));
 	}
 
+	const bool timed = PassTimesWanted();
+	if (timed) [[unlikely]] {
+		char what[96];
+		std::snprintf(what, sizeof(what), "cs %016" PRIx64 " %s%ux%ux%u", program->info.shader_hash,
+		              gpu_counts ? "gpu-indirect " : "", counts[0], counts[1], counts[2]);
+		NoteDispatch(what);
+	}
 	auto              encoder = ComputeEncoder();
 	Memory::UploadRef guarded;
 	if (gpu_counts) {
@@ -491,6 +498,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	if (timed) [[unlikely]] {
+		EndDispatch();
+	}
 }
 
 } // namespace

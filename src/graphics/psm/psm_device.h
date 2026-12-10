@@ -31,6 +31,12 @@ void EndEncoders();
 uint64_t Commit(const char* cause);
 [[nodiscard]] bool CommandBufferOpen() noexcept;
 
+// NPS5_PSM_PASS_COMMIT frames (psm_device.mm): psm_compute calls NoteDispatch before it asks for the
+// encoder and EndDispatch after the dispatch, so each one has a command buffer of its own.
+[[nodiscard]] bool PassTimesWanted() noexcept;
+void               NoteDispatch(const char* what);
+void               EndDispatch();
+
 // Flip: shows the guest display buffer (seam, from the EOP flip path). width/height of the buffer.
 void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint32_t pitch,
                         uint32_t guest_format, bool swap_red_blue = false);

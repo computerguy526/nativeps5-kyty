@@ -53,6 +53,9 @@ struct State {
 	// frame dumps
 	int         dump_left = 0, dump_every = 1, dump_index = 0;
 	std::string dump_dir;
+	// NPS5_PSM_PASS_COMMIT
+	std::string pass_note;      // the open compute encoder's dispatch
+	uint64_t    pass_draws = 0; // PassDraws() when the open render pass began
 };
 State    g;
 Counters g_counters;
@@ -317,13 +320,73 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 	}];
 }
 
+// NPS5_PSM_PASS_COMMIT=<frames> (off by default, at most 20), from present NPS5_PSM_PASS_COMMIT_AT
+// (700) on: the GPU time of every encoder, from command buffer times only (no timestamp queries).
+// Each encoder gets a command buffer of its own. They stay ONE tick, which the last one carries, so
+// labels, waits and the life of upload memory do not change.
+bool PassCommit() {
+	static const int64_t frames = std::min<int64_t>(EnvInt("NPS5_PSM_PASS_COMMIT", 0), 20);
+	if (frames <= 0) {
+		return false;
+	}
+	static const int64_t at  = EnvInt("NPS5_PSM_PASS_COMMIT_AT", 700);
+	const auto           now = static_cast<int64_t>(g.presents);
+	return now >= at && now < at + frames;
+}
+
+uint64_t PassDraws() {
+	const auto counters = GetPassCounters();
+	return counters.passes + counters.continued;
+}
+
+void SplitCommandBuffer(std::string label) {
+	if (g.cb == nil) {
+		return;
+	}
+	CommitUploads();
+	Memory::CommitResidency();
+	static uint64_t serial = 0;
+	const uint64_t  index  = ++serial;
+	const uint64_t  frame  = g.presents;
+	const uint64_t  tick   = Sync::CurrentTick();
+	// Right after the pass's own NPS5_PSM_PASSLOG / NPS5_PSM_CSLOG line: `index` joins the two.
+	PSM_LOG("pass-rec %llu: %s", static_cast<unsigned long long>(index), label.c_str());
+	[g.cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		static double first = 0, last = 0;
+		const double  start = done.GPUStartTime, end = done.GPUEndTime;
+		double        alone = 0, from_first = 0;
+		{
+			std::lock_guard lock(g_gpu_mutex);
+			if (first == 0) {
+				first = start;
+			}
+			alone      = std::max(0.0, end - std::max(start, last));
+			last       = std::max(last, end);
+			from_first = start - first;
+		}
+		PSM_LOG("pass-time %llu f%llu t%llu: start %.4f ms, took %.4f ms, alone %.4f ms | %s",
+		        static_cast<unsigned long long>(index), static_cast<unsigned long long>(frame),
+		        static_cast<unsigned long long>(tick), from_first * 1e3, (end - start) * 1e3,
+		        alone * 1e3, label.c_str());
+	}];
+	AttachCompletion(g.cb);
+	[g.cb commit];
+	g.cb = nil;
+	(void)CommandBuffer(); // the tick is still open: waits look for an open command buffer
+}
+
 void EndComputeBlit() {
 	if (g.compute != nil) {
 		if (g.hooks_sync) {
 			Sync::OnComputeEncoderEnd(g.compute);
 		}
+		const std::string label = PassCommit() ? g.compute.label.UTF8String : "";
 		[g.compute endEncoding];
 		g.compute = nil;
+		if (!label.empty()) {
+			SplitCommandBuffer(label + " " + (g.pass_note.empty() ? "fills" : g.pass_note));
+		}
+		g.pass_note.clear();
 	}
 	if (g.blit != nil) {
 		if (g.hooks_sync) {
@@ -331,6 +394,9 @@ void EndComputeBlit() {
 		}
 		[g.blit endEncoding];
 		g.blit = nil;
+		if (PassCommit()) {
+			SplitCommandBuffer("blit");
+		}
 	}
 }
 
@@ -459,6 +525,9 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 	}
 	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
 	DumpPassBegin(descriptor);
+	if (PassCommit()) {
+		g.pass_draws = PassDraws();
+	}
 	if (g.hooks_sync) {
 		Sync::OnRenderEncoderBegin(g.render);
 	}
@@ -470,11 +539,24 @@ void EndRenderPass() {
 		if (g.hooks_sync) {
 			Sync::OnRenderEncoderEnd(g.render);
 		}
+		const std::string label = PassCommit() ? g.render.label.UTF8String : "";
 		[g.render endEncoding];
 		g.render = nil;
 		DumpPassEnd(g.cb);
+		if (!label.empty()) {
+			SplitCommandBuffer(label + " draws " + std::to_string(PassDraws() - g.pass_draws));
+		}
 	}
 }
+
+bool PassTimesWanted() noexcept { return PassCommit(); }
+
+void NoteDispatch(const char* what) {
+	EndComputeBlit(); // what is open is not this dispatch
+	g.pass_note = what;
+}
+
+void EndDispatch() { EndComputeBlit(); }
 
 id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
 
