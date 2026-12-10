@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -32,12 +33,17 @@ void SetupCodegen() {
 		options.relaxed_float      = options.relaxed_float || Config::RelaxedShaderFloatEnabled();
 		Recompiler::SetCodegenOptions(options);
 	}
-	// 32-wide SIMD groups; no subgroup operations, per-vertex inputs or 64-bit buffer atomics in
-	// the stages the recompiler asks about (as KosmicKrisp reports them).
+	// 32-wide SIMD groups; no subgroup operations or per-vertex inputs in the stages the recompiler
+	// asks about (as KosmicKrisp reports them).
 	Recompiler::SetHostComputeSubgroups32(true);
 	Recompiler::SetHostVertexSubgroups(false);
 	Recompiler::SetHostPsPerVertex(false);
-	Recompiler::SetHostBufferInt64Atomics(false);
+	// Apple9 and later have 64-bit min/max atomics, which psm_spirv converts; it refuses a module
+	// with another 64-bit atomic (its draws and dispatches are left out). Part of the codegen
+	// fingerprint. NPS5_PSM_ATOMIC64=0: as on an older GPU.
+	const auto* atomic64 = std::getenv("NPS5_PSM_ATOMIC64");
+	Recompiler::SetHostBufferInt64Atomics((atomic64 == nullptr || std::strcmp(atomic64, "0") != 0) &&
+	                                      HasAtomic64());
 	// Without them the SPIR-V emitter ends the process at a 64-bit buffer atomic that is a real
 	// read-modify-write. This existing switch makes the translation refuse such a program instead:
 	// its draws and dispatches are left out (logged; ProgramCounters::refused). Programs with 64-bit

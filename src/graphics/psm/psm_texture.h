@@ -39,6 +39,7 @@ struct ViewUse {
 	Dim  dim           = Dim::D2;
 	bool storage       = false; // written (or read_write) image
 	bool atomic        = false; // R32Uint view
+	bool atomic64      = false; // a 64-bit atomic on an RG32Uint texture (MSL texture2d<ulong>)
 	bool depth_compare = false; // MSL depth2d: a depth-format texture
 	bool depth_bits    = false; // a k16UInt T# of a D16 surface, read as UNorm (the shader converts)
 	bool identity      = false; // no DST_SEL swizzle (storage, or the shader converts the format)

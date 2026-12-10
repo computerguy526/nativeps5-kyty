@@ -1102,6 +1102,9 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 		                   s.pixel_format == MTLPixelFormatR32Sint)) {
 			usage |= MTLTextureUsageShaderAtomic;
 		}
+		if (use.atomic64 && s.pixel_format == MTLPixelFormatRG32Uint) {
+			usage |= MTLTextureUsageShaderAtomic;
+		}
 	}
 	const uint32_t view_format = s.is_depth || s.is_stencil ? s.pixel_format
 	                             : use.atomic               ? uint32_t {MTLPixelFormatR32Uint}
@@ -1270,7 +1273,7 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 	auto& g = G();
 	const uint64_t key = static_cast<uint64_t>(use.dim) | (static_cast<uint64_t>(use.numeric) << 8u) |
 	                     (use.storage ? 1ull << 16u : 0) | (use.depth_compare ? 1ull << 17u : 0) |
-	                     (use.atomic ? 1ull << 18u : 0);
+	                     (use.atomic ? 1ull << 18u : 0) | (use.atomic64 ? 1ull << 19u : 0);
 	auto& texture = g.nulls[key];
 	if (texture != nil) {
 		return texture;
@@ -1286,6 +1289,8 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 	}
 	if (use.depth_compare) {
 		d.pixelFormat = MTLPixelFormatDepth32Float;
+	} else if (use.atomic64) {
+		d.pixelFormat = MTLPixelFormatRG32Uint;
 	} else if (use.atomic) {
 		d.pixelFormat = MTLPixelFormatR32Uint;
 	} else {
@@ -1301,7 +1306,7 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 	if (use.storage) {
 		d.usage |= MTLTextureUsageShaderWrite;
 	}
-	if (use.atomic) {
+	if (use.atomic || use.atomic64) {
 		d.usage |= MTLTextureUsageShaderAtomic;
 	}
 	// Uninitialised private texels can hold anything: shared ones are written here.
@@ -1384,6 +1389,7 @@ ViewUse ViewUseOf(const ShaderRecompiler::IR::ImageResource& r) {
 	}
 	use.storage       = r.written;
 	use.atomic        = r.written && r.atomic && !r.atomic64;
+	use.atomic64      = r.written && r.atomic && r.atomic64;
 	use.depth_compare = r.depth_compare && !r.written;
 	use.identity      = r.written || r.conversion_format != Prospero::BufferFormat::kInvalid;
 	use.depth_bits    = ShaderRecompiler::IR::ReadsDepthBits(r);
@@ -1400,7 +1406,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	Key key {};
 	std::memcpy(key.words, words, use.r128 ? 16 : 32);
 	key.use[0] = static_cast<uint32_t>(use.dim) | (use.storage ? 1u << 8u : 0) |
-	             (use.atomic ? 1u << 9u : 0) | (use.depth_compare ? 1u << 10u : 0) |
+	             (use.atomic ? 1u << 9u : 0) | (use.atomic64 ? 1u << 15u : 0) | (use.depth_compare ? 1u << 10u : 0) |
 	             (use.identity ? 1u << 11u : 0) | (use.r128 ? 1u << 12u : 0) |
 	             (use.mip_dynamic ? 1u << 13u : 0) | (use.depth_bits ? 1u << 14u : 0) | (static_cast<uint32_t>(use.mip) << 16u);
 	key.use[1] = static_cast<uint32_t>(use.numeric);

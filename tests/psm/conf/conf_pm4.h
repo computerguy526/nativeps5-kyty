@@ -25,7 +25,7 @@ struct S4 {
 };
 
 // Unified buffer formats (Prospero::BufferFormat).
-inline constexpr uint32_t F32_UINT = 20, F32_FLOAT = 22, F8888_UNORM = 56, F32x4_FLOAT = 77, F16x4_FLOAT = 71;
+inline constexpr uint32_t F32_UINT = 20, F32_FLOAT = 22, F8888_UNORM = 56, F32x4_FLOAT = 77, F16x4_FLOAT = 71, F32x2_UINT = 62;
 
 inline V4 BufferSharp(uint64_t a, uint32_t stride, uint32_t records, uint32_t format) {
 	return {{static_cast<uint32_t>(a), static_cast<uint32_t>((a >> 32u) & 0xffffu) | (stride << 16u), records,

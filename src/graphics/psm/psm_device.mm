@@ -444,6 +444,10 @@ id<MTLDevice>       Device() noexcept { return g.device; }
 id<MTLCommandQueue> Queue() noexcept { return g.queue; }
 CAMetalLayer*       Layer() noexcept { return g.layer; }
 bool                DeviceReady() noexcept { return g.ready; }
+bool                HasAtomic64() noexcept {
+	id<MTLDevice> device = g.device != nil ? g.device : MTLCreateSystemDefaultDevice();
+	return [device supportsFamily:MTLGPUFamilyApple9];
+}
 bool                CommandBufferOpen() noexcept { return g.cb != nil; }
 
 // psm_seam_window.mm: sets the layer once the window exists.

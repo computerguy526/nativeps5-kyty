@@ -23,6 +23,9 @@ namespace Libs::Graphics::Psm {
 void InitDevice();
 void ShutdownDevice();
 [[nodiscard]] bool DeviceReady() noexcept;
+// Whether the GPU has 64-bit min/max atomics on buffers and RG32Uint textures (Apple9 and later).
+// Also before InitDevice.
+[[nodiscard]] bool HasAtomic64() noexcept;
 
 // Ends every open encoder (render pass included).
 void EndEncoders();

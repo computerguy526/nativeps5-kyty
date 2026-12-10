@@ -549,5 +549,41 @@ PSM_TEST(dispatch_thread_dimensions) {
 	PSM_EQ(bad, 0);
 }
 
+// --- 64-bit atomics (Apple9 and later; the row the maximum comes from must win over the other row's larger low dword)
+
+PSM_TEST(atomic64_image_max) {
+	CONF_START();
+	const auto sharp = Sharp2D(Alloc(1 << 17, 65536), 16, 16, F32x2_UINT);
+	Cmd        c;
+	for (int i = 0; i < 2; i++) { // the second one changes nothing
+		c.Cs(CONF_CS(cs_image_max64), Words({W(sharp)}), 8, 8, 1, 2);
+		c.Dispatch(4, 4, 1);
+		c.Barrier();
+	}
+	// A plain read of the same texture (two integers).
+	const uint64_t out = Alloc(16 * 16 * 16, 256);
+	c.Cs(CONF_CS(cs_image_to_buffer), Words({W(sharp), W(BufferSharp(out, 16, 256, F32x4_FLOAT)), {16u}}), 8, 8, 1, 2);
+	c.Dispatch(2, 2, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(out, 16 * 16 * 16);
+	const auto* p = HostAs<uint32_t>(out);
+	for (uint32_t i = 0; i < 256; i += 37) {
+		PSM_EQ(p[i * 4], (i % 16) * 2 + 1);
+		PSM_EQ(p[i * 4 + 1], (i / 16) * 2 + 1);
+	}
+}
+
+PSM_TEST(atomic64_buffer_max) {
+	CONF_START();
+	const uint64_t b = Alloc(256, 256);
+	Cmd            c;
+	c.Cs(CONF_CS(cs_buffer_max64), Words({W(BufferSharp(b, 8, 4, F32_UINT))}), 64, 1, 1, 1);
+	c.Dispatch(1, 1, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(b, 256);
+	PSM_EQ(HostAs<uint32_t>(b)[0], 0u);
+	PSM_EQ(HostAs<uint32_t>(b)[1], 63u);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

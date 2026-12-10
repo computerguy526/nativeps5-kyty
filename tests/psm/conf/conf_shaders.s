@@ -698,3 +698,25 @@
 	v_cndmask_b32_e64 v5, 0, 1, vcc
 	buffer_store_dwordx4 v[2:5], v1, s[0:3], 0 idxen
 	s_endpgm
+
+//@ cs_image_max64   s[0:7] storage T# (R32G32_UINT), s8/s9 group id (8x8): img[x/2, y/2] = max64(img, low y even ? 1000 : x, high y)
+	s_lshl_b32 s8, s8, 3
+	s_lshl_b32 s9, s9, 3
+	v_add_nc_u32_e32 v2, s8, v0
+	v_add_nc_u32_e32 v3, s9, v1
+	v_and_b32_e32 v6, 1, v3
+	v_cmp_eq_u32_e32 vcc, 0, v6
+	v_mov_b32_e32 v7, 0x3e8
+	v_cndmask_b32_e32 v4, v2, v7, vcc
+	v_mov_b32_e32 v5, v3
+	v_lshrrev_b32_e32 v0, 1, v2
+	v_lshrrev_b32_e32 v1, 1, v3
+	image_atomic_umax v[4:5], v[0:1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+	s_endpgm
+
+//@ cs_buffer_max64   s[0:3] V# (stride 8), s4 group id (64 threads): dst[0] = max64(dst[0], low 63 - i, high i)
+	v_sub_nc_u32_e32 v1, 63, v0
+	v_mov_b32_e32 v2, v0
+	v_mov_b32_e32 v3, 0
+	buffer_atomic_umax_x2 v[1:2], v3, s[0:3], 0 idxen
+	s_endpgm
