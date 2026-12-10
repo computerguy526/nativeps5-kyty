@@ -83,6 +83,32 @@ KeepRuntimeCode(Libs::Graphics::PipelineList::Builder::LocateFn inner, Libs::Gra
 	return uncovered;
 }
 
+// verify --code-store: the code of every `<runtime>` shader (and back half) of `file` that `read_hash` (a code store) holds, with its
+// hash. A predicted list's shaders were never journaled, so the store is the proof's only source of their code.
+struct StoreCode {
+	HashKey              hash;
+	std::vector<uint8_t> code;
+};
+[[nodiscard]] inline std::vector<StoreCode> RuntimeCodesFromStore(const Libs::Graphics::PipelineList::File&     file,
+                                                                  const Libs::Graphics::PipelineList::ReadHashFn& read_hash) {
+	using namespace Libs::Graphics;
+	std::vector<StoreCode> out;
+	const auto             runtime = PipelineList::RuntimeFileOf(file);
+	if (runtime == PipelineList::CodeFile::Executable || !read_hash) return out;
+	std::set<HashKey> seen;
+	for (const auto& shader: file.shaders) {
+		if (shader.file != runtime) continue;
+		const std::pair<HashKey, uint32_t> halves[2] = {{{shader.code_hash_low, shader.code_hash_high}, shader.code_size},
+		                                                {{shader.back_hash_low, shader.back_hash_high}, shader.back_code_size}};
+		for (const auto& [hash, words]: halves) {
+			if (words == 0 || !seen.insert(hash).second) continue;
+			StoreCode entry {hash, std::vector<uint8_t>(static_cast<size_t>(words) * 4)};
+			if (read_hash({hash.first, hash.second}, words * 4, entry.code)) out.push_back(std::move(entry));
+		}
+	}
+	return out;
+}
+
 // Merged stages (a front and a back half) of which exactly one half was kept as `<runtime>` code, so the halves sit in
 // different files and the export drops the shader. v1.4.2 drops them; they are counted so the export can say so.
 [[nodiscard]] inline uint64_t CountMixedMergedStages(const std::vector<Libs::Graphics::ShaderJournal::Source>& sources,

@@ -1279,7 +1279,33 @@ void TestExtractionStoreEdges() {
   }
 }
 
+// verify --code-store: the store gives the proof the code of the list's `<runtime>` shaders (front and back halves), each once;
+// codes the store lacks are left out (they stay "not covered").
+void TestRuntimeCodesFromStore() {
+	const auto  list = MakeRuntimeList();
+	MemoryStore store;
+	Fill(store, list);
+	const auto codes = PipelineListTool::RuntimeCodesFromStore(list.file, store.Fn());
+	CHECK(codes.size() == 4); // vertex, pixel, merged front + back
+	std::set<PipelineListTool::HashKey> hashes;
+	for (const auto& c: codes) {
+		hashes.insert(c.hash);
+		const auto h = PipelineList::CodeHash(c.code);
+		CHECK(c.hash == (PipelineListTool::HashKey {h.low, h.high}));
+	}
+	CHECK(PipelineListTool::RuntimeShadersNotCovered(list.file, hashes) == 0);
+	MemoryStore partial;
+	partial.Put(list.sources[0].code);
+	const auto some = PipelineListTool::RuntimeCodesFromStore(list.file, partial.Fn());
+	CHECK(some.size() == 1);
+	std::set<PipelineListTool::HashKey> one = {some.empty() ? PipelineListTool::HashKey {} : some[0].hash};
+	CHECK(PipelineListTool::RuntimeShadersNotCovered(list.file, one) == 2);
+	CHECK(PipelineListTool::RuntimeCodesFromStore(list.file, {}).empty());
+	CHECK(PipelineListTool::RuntimeCodesFromStore(PipelineList::File {}, store.Fn()).empty());
+}
+
 int main() {
+	TestRuntimeCodesFromStore();
 	TestRuntimeListFormat();
 	TestResolveRuntime();
 	TestMostlyMatches();
