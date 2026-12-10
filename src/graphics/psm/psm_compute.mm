@@ -148,9 +148,7 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 	return true;
 }
 
-} // namespace
-
-void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
+void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
 	const auto& cs = shaders.GetCs();
 	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost()) {
 		return;
@@ -267,6 +265,14 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+}
+
+} // namespace
+
+void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
+	@autoreleasepool {
+		DispatchImpl(registers, shaders, args);
+	}
 }
 
 Stats GetStats() noexcept {

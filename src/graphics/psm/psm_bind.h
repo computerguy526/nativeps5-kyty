@@ -22,6 +22,7 @@
 #include "graphics/shader/shader.h"
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #ifdef __OBJC__
@@ -45,6 +46,8 @@ struct StageBindings {
 #ifdef __OBJC__
 	__unsafe_unretained id<MTLBuffer> args = nil; // psmmem upload ring
 	uint64_t                          args_offset = 0;
+	// Images the GPU may write that the stage reads/writes (Sync::TrackImages only).
+	std::vector<std::pair<id<MTLTexture>, MTLResourceUsage>> gpu_images;
 #endif
 };
 

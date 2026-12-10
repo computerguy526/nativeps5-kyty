@@ -186,6 +186,11 @@ void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown);
 // Whether psm_device opens compute encoders with MTLDispatchTypeConcurrent.
 [[nodiscard]] bool ConcurrentCompute() noexcept;
 #endif
+// NPS5_PSM_TRACK=1: images the GPU writes are declared to Metal per encoder (psm_bind's
+// useResource), whose hazard tracking then orders render passes by what they share instead of the
+// fence chain (independent passes' fragment work overlaps). Buffers keep the fences.
+[[nodiscard]] bool     TrackImages() noexcept;
+[[nodiscard]] uint64_t EncoderSerial() noexcept; // changes with every render/compute encoder
 
 } // namespace Libs::Graphics::Psm::Sync
 

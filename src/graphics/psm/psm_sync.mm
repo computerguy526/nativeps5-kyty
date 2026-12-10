@@ -124,6 +124,8 @@ struct State {
 	bool         pass_open = false, pass_writes = false;
 	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
 	bool         fences     = true;
+	bool         track      = false; // image hazards are Metal's (TrackImages)
+	uint64_t     encoder_serial = 0;
 	bool         concurrent = false;
 	// Concurrent compute encoder: ranges accessed since its last barrier / by the next dispatch.
 	std::vector<Range> encoder_ranges, dispatch_ranges;
@@ -267,6 +269,7 @@ void Initialize() {
 	s.error_continue = EnvBool("NPS5_PSM_ERROR_CONTINUE", false);
 	s.fences         = EnvBool("NPS5_PSM_FENCES", true);
 	s.concurrent     = EnvBool("NPS5_PSM_CONCURRENT", false);
+	s.track          = EnvBool("NPS5_PSM_TRACK", false);
 	id<MTLDevice> device = Device();
 	s.fence_all       = [device newFence];
 	s.fence_all.label = @"psm all";
@@ -358,11 +361,13 @@ uint64_t Flush(FlushCause cause, bool force) {
 	if (!force && !CommandBufferOpen() && !CurrentTickHasPriorityWork()) {
 		return CurrentTick() - 1;
 	}
-	if (!CommandBufferOpen()) {
-		(void)CommandBuffer(); // operations wait for this tick: an empty buffer carries it
+	@autoreleasepool {
+		if (!CommandBufferOpen()) {
+			(void)CommandBuffer(); // operations wait for this tick: an empty buffer carries it
+		}
+		s.stats.flushes[static_cast<int>(cause)].fetch_add(1, std::memory_order_relaxed);
+		(void)Commit(CauseName(cause));
 	}
-	s.stats.flushes[static_cast<int>(cause)].fetch_add(1, std::memory_order_relaxed);
-	(void)Commit(CauseName(cause));
 	return CurrentTick() - 1;
 }
 
@@ -493,10 +498,19 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 	auto& s       = S();
 	s.pass_open   = true;
 	s.pass_writes = false;
+	s.encoder_serial++;
 	if (!s.fences || s.fence_all == nil) {
 		return;
 	}
 	constexpr auto geometry = MTLRenderStageVertex | MTLRenderStageMesh | MTLRenderStageObject;
+	if (s.track) {
+		// Render targets and storage images are declared per encoder (useResource): Metal orders
+		// the passes that share one, and independent passes overlap. Buffers stay ours.
+		if (s.mem_valid) {
+			[encoder waitForFence:s.fence_mem beforeStages:geometry | MTLRenderStageFragment];
+		}
+		return;
+	}
 	if (s.all_valid) {
 		const bool all = s.vertex_images_until > CurrentTick();
 		[encoder waitForFence:s.fence_all
@@ -527,6 +541,7 @@ void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
 	s.dispatch_ranges.clear();
 	s.encoder_unknown = false;
 	s.force_barrier   = false;
+	s.encoder_serial++;
 	if (s.fences && s.all_valid) {
 		[encoder waitForFence:s.fence_all];
 	}
@@ -561,6 +576,14 @@ void OnBlitEncoderEnd(id<MTLBlitCommandEncoder> encoder) {
 
 bool ConcurrentCompute() noexcept {
 	return S().concurrent;
+}
+
+bool TrackImages() noexcept {
+	return S().track;
+}
+
+uint64_t EncoderSerial() noexcept {
+	return S().encoder_serial;
 }
 
 void NotePassWritesMemory() {
@@ -665,18 +688,20 @@ bool EncodeDwords(const char* function, id<MTLBuffer> dst, uint64_t dst_offset, 
 	if (pipeline == nil || dwords == 0 || dwords > UINT32_MAX) {
 		return false;
 	}
-	auto encoder = ComputeEncoder();
-	BeforeDispatch(encoder, true);
-	[encoder setComputePipelineState:pipeline];
-	[encoder setBuffer:dst offset:dst_offset atIndex:0];
-	if (fill) {
-		[encoder setBytes:&value length:sizeof(value) atIndex:1];
-	} else {
-		[encoder setBuffer:src offset:src_offset atIndex:1];
+	@autoreleasepool {
+		auto encoder = ComputeEncoder();
+		BeforeDispatch(encoder, true);
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:dst offset:dst_offset atIndex:0];
+		if (fill) {
+			[encoder setBytes:&value length:sizeof(value) atIndex:1];
+		} else {
+			[encoder setBuffer:src offset:src_offset atIndex:1];
+		}
+		const auto group = std::min<uint64_t>(pipeline.maxTotalThreadsPerThreadgroup, 256);
+		[encoder dispatchThreads:MTLSizeMake(dwords, 1, 1)
+		    threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
 	}
-	const auto group = std::min<uint64_t>(pipeline.maxTotalThreadsPerThreadgroup, 256);
-	[encoder dispatchThreads:MTLSizeMake(dwords, 1, 1)
-	    threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
 	return true;
 }
 

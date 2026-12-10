@@ -159,6 +159,11 @@ struct Resolver {
 			if (ref.target && !dispatch) {
 				NoteSampled(ref.base); // a feedback loop ends the open pass
 			}
+			if (Sync::TrackImages() && ref.target && ref.base != nil) {
+				out.gpu_images.emplace_back(ref.base,
+				                            resource.written ? MTLResourceUsageRead | MTLResourceUsageWrite
+				                                             : MTLResourceUsageRead);
+			}
 			if (Sync::ConcurrentCompute() && dispatch && !ref.null) {
 				const auto address = Decode<ShaderTextureResource>(snapshot.images[index]).Base40();
 				Sync::NoteImageAccess(address, resource.written);
@@ -212,6 +217,7 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 	out.unknown_access = false;
 	out.writes_memory  = module.refl.writes_memory;
 	out.shader_data.clear();
+	out.gpu_images.clear();
 	if (!stage) {
 		return false;
 	}
@@ -316,7 +322,41 @@ BindStats GetBindStats() noexcept {
 	return g_stats;
 }
 
+// Declares the GPU-written images of the stage to the encoder, once per encoder and usage.
+static void DeclareImages(id<MTLCommandEncoder> encoder, EncoderStage stage,
+                          const StageBindings& bindings) {
+	static uint64_t                                         serial = 0;
+	static std::vector<std::pair<const void*, NSUInteger>> declared;
+	if (serial != Sync::EncoderSerial()) {
+		serial = Sync::EncoderSerial();
+		declared.clear();
+	}
+	for (const auto& [texture, usage]: bindings.gpu_images) {
+		const auto key = std::pair<const void*, NSUInteger> {
+		    (__bridge const void*)texture,
+		    static_cast<NSUInteger>(usage) | static_cast<NSUInteger>(stage) << 8u};
+		if (std::find(declared.begin(), declared.end(), key) != declared.end()) {
+			continue;
+		}
+		declared.push_back(key);
+		if (stage == EncoderStage::Compute) {
+			[static_cast<id<MTLComputeCommandEncoder>>(encoder) useResource:texture usage:usage];
+		} else {
+			const auto stages = stage == EncoderStage::Fragment ? MTLRenderStageFragment
+			                    : stage == EncoderStage::Vertex ? MTLRenderStageVertex
+			                    : stage == EncoderStage::Object ? MTLRenderStageObject
+			                                                    : MTLRenderStageMesh;
+			[static_cast<id<MTLRenderCommandEncoder>>(encoder) useResource:texture
+			                                                         usage:usage
+			                                                        stages:stages];
+		}
+	}
+}
+
 void ApplyStage(id<MTLCommandEncoder> encoder, EncoderStage stage, const StageBindings& bindings) {
+	if (!bindings.gpu_images.empty()) {
+		DeclareImages(encoder, stage, bindings);
+	}
 	if (bindings.args == nil) {
 		return;
 	}
