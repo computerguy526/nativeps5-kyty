@@ -75,6 +75,7 @@ struct Surface {
 	uint64_t version      = 0;    // Memory::Version of the bytes in `texture`
 	uint64_t epoch        = 0;    // Memory::Epoch when version was checked
 	uint64_t check_tick   = 0;
+	uint64_t check_frame  = 0;
 	uint64_t use_tick     = 0;
 	uint64_t use_frame    = 0;
 	std::shared_ptr<const DetilePlan> plan;
@@ -533,11 +534,14 @@ void EnsureCurrent(Surface& s) {
 		return;
 	}
 	const auto tick = Sync::CurrentTick();
-	if (s.has_content && s.check_tick == tick && !g.strict) {
+	// The check reads a counter per 16 KiB page: big textures once a frame, others once a tick.
+	if (s.has_content && !g.strict &&
+	    (s.check_tick == tick || (s.check_frame == g.frame && s.size > 512u * 1024u))) {
 		return;
 	}
-	s.epoch      = epoch;
-	s.check_tick = tick;
+	s.epoch       = epoch;
+	s.check_tick  = tick;
+	s.check_frame = g.frame;
 	const auto version = Memory::Version(s.address, s.size);
 	if (s.has_content && (version == s.version || (s.gpu_written && s.version == 0))) {
 		s.version = version;
