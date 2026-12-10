@@ -87,14 +87,14 @@ struct PassCounters {
 int FormatPassStats(char* out, int size, uint32_t frames);
 
 #ifdef __OBJC__
-// The encoder owner (psm_device). Unset: psm_pass opens encoders on PassHost::command_buffer.
+// The encoder owner (psm_device) sets these at start. Contract: before psm_device itself ends the
+// render encoder (another encoder kind, a commit) it calls EndPass(reason), which calls `end`.
 struct PassHost {
 	// Begins a render encoder on the open command buffer (ends any other encoder first).
 	id<MTLRenderCommandEncoder> (*begin)(MTLRenderPassDescriptor* descriptor) = nullptr;
 	// Ends the open render encoder.
 	void (*end)() = nullptr;
 	id<MTLDevice> (*device)()                = nullptr;
-	id<MTLCommandBuffer> (*command_buffer)() = nullptr; // for copies (psm_target)
 	id<MTLBlitCommandEncoder> (*blit)()      = nullptr; // begins/continues a blit encoder
 };
 void SetPassHost(const PassHost& host);
