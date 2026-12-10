@@ -16,9 +16,12 @@ using Kind  = ShaderRecompiler::IR::DescriptorBindingKind;
 namespace IR = ShaderRecompiler::IR;
 
 constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
-// Per-loop iteration budget of the generated MSL (0 iterations left: the loop is left). An endless
-// loop on the GPU can take the window server down with it.
-constexpr const char* LoopCap = "262144u";
+// The loop iterations one invocation may run, all its loops together (nested ones, those of the
+// functions it calls): once they are used up every loop is left. An endless loop on the GPU can
+// take the window server down with it. Compute has kernels that walk long lists in one thread.
+constexpr uint32_t    LoopBudgetCompute  = 262144;
+constexpr uint32_t    LoopBudgetGraphics = 65536;
+constexpr const char* LoopBudgetName     = "psm_budget";
 
 // What the pass over the module's words finds and rewrites.
 struct ModuleScan {
@@ -31,6 +34,8 @@ struct ModuleScan {
 	bool                  has_discard = false;
 	bool                  has_array_length = false;
 	bool                  exact = false; // NoContraction was there (stripped: the text says so)
+	uint32_t              loops = 0;      // OpLoopMerge count
+	uint32_t              budget_var = 0; // Private uint: the invocation's loop budget (loops != 0)
 	bool                  array_values = false; // whole arrays are copied: no native C arrays
 	std::string           error;
 };
@@ -40,6 +45,8 @@ constexpr uint32_t BdaVar = 0xffffffffu;
 struct ScanOptions {
 	bool unchecked = false, vertex = false;
 	bool fast_half = false, near_unchecked = false, constant_reads = false;
+	uint32_t loop_budget = LoopBudgetGraphics;
+	bool     mesh        = false; // SPIRV-Cross adds loops of its own (the output copies)
 };
 
 ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) {
@@ -66,7 +73,22 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
 	uint32_t                               bound     = in[3];
 	uint32_t                               big_id    = 0;
-	s.words.reserve(in.size() + 16);
+	// The functions with loops: each gets a use of the budget variable, so that SPIRV-Cross hands it
+	// to them (a Private variable becomes a reference parameter in MSL).
+	std::vector<bool> function_loops;
+	for (size_t i = 5; i < in.size() && (in[i] >> 16u) != 0; i += in[i] >> 16u) {
+		const auto op = static_cast<spv::Op>(in[i] & 0xffffu);
+		if (op == spv::OpFunction) function_loops.push_back(false);
+		if (op == spv::OpLoopMerge && !function_loops.empty()) {
+			function_loops.back() = true;
+			s.loops++;
+		}
+	}
+	if (options.mesh) function_loops.assign(function_loops.size(), true);
+	size_t function   = 0;     // functions seen
+	bool   in_entry   = false; // in the first block of a function, at its variables
+	bool   label_seen = false;
+	s.words.reserve(in.size() + 64);
 	s.words.insert(s.words.end(), in.begin(), in.begin() + 5);
 	const auto root = [&](uint32_t id) {
 		const auto f = base.find(id);
@@ -102,6 +124,17 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			s.words.insert(s.words.end(), words);
 		};
 		const auto head = [](uint32_t n, spv::Op o) { return (n << 16u) | static_cast<uint32_t>(o); };
+		if (in_entry && op == spv::OpLabel) {
+			label_seen = true;
+		} else if (in_entry && label_seen && op != spv::OpVariable && op != spv::OpLine &&
+		           op != spv::OpNoLine) {
+			in_entry = label_seen = false;
+			if (s.budget_var != 0 && function_loops[function - 1]) {
+				const uint32_t value = bound++;
+				emit({head(4, spv::OpLoad), uint_type, value, s.budget_var});
+				emit({head(3, spv::OpStore), s.budget_var, value});
+			}
+		}
 		bool       keep       = true;
 		const auto constant   = [&](uint32_t id, uint32_t value) {
 			const auto f = constants.find(id);
@@ -357,6 +390,20 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 			case spv::OpTerminateInvocation:
 			case spv::OpDemoteToHelperInvocation: s.has_discard = true; break;
 			case spv::OpFunction:
+				function++;
+				in_entry = true;
+				if ((s.loops != 0 || options.mesh) && s.budget_var == 0) {
+					if (uint_type == 0) {
+						uint_type = bound++;
+						emit({head(4, spv::OpTypeInt), uint_type, 32u, 0u});
+					}
+					const uint32_t pointer = bound++, initial = bound++;
+					s.budget_var = bound++;
+					emit({head(4, spv::OpTypePointer), pointer, spv::StorageClassPrivate, uint_type});
+					emit({head(4, spv::OpConstant), uint_type, initial, options.loop_budget});
+					emit({head(5, spv::OpVariable), pointer, s.budget_var, spv::StorageClassPrivate,
+					      initial});
+				}
 				if (big_id == 0 && uint_type != 0) {
 					big_id = bound++;
 					u0     = bound++;
@@ -402,43 +449,37 @@ spv::ExecutionModel Model(ShaderType stage) {
 	}
 }
 
-// Iteration budgets: every loop statement SPIRV-Cross wrote gets a counter. Line based: the loop
-// keyword starts a line and its "{" is the next line (the form SPIRV-Cross writes).
-std::string CapLoops(const std::string& in) {
+// Spends the loop budget: the first statement of every loop SPIRV-Cross wrote leaves it once the
+// budget is 0. Line based: the loop keyword starts a line and its "{" is the next line (the form
+// SPIRV-Cross writes). Returns the loops found in `found`, those given a check in `capped`.
+std::string CapLoops(const std::string& in, uint32_t& found, uint32_t& capped) {
 	std::string out;
 	out.reserve(in.size() + in.size() / 16);
-	uint32_t n       = 0;
-	bool     pending = false;
-	size_t   pos     = 0;
+	found = capped = 0;
+	const std::string name(LoopBudgetName);
+	bool              pending = false;
+	size_t            pos     = 0;
 	while (pos < in.size()) {
 		auto end = in.find('\n', pos);
 		if (end == std::string::npos) end = in.size();
 		std::string_view line(in.data() + pos, end - pos);
-		auto             first = line.find_first_not_of(" \t");
+		const auto       first = line.find_first_not_of(" \t");
 		const auto       body  = first == std::string_view::npos ? std::string_view() : line.substr(first);
-		if (pending && body == "{") {
-			out.append(line);
-			out += "\n";
-			out.append(first + 4, ' ');
-			out += "if (++psm_loop" + std::to_string(n) + " > " + LoopCap + ") break;\n";
-			pending = false;
-			pos     = end + 1;
-			continue;
-		}
-		pending = false;
-		// "while (x);" ends a do loop: not a statement of its own.
-		const bool loop = (body.starts_with("for (") || body.starts_with("while (") || body == "do") &&
-		                  !body.ends_with(";");
-		// The helper templates above the entry point have fixed bounds and no indentation.
-		if (loop && first >= 4 && body.find("uint i = ") == std::string_view::npos) {
-			++n;
-			out.append(first, ' ');
-			out += "uint psm_loop" + std::to_string(n) + " = 0u;\n";
-			pending = true;
-		}
 		out.append(line);
 		out += "\n";
 		pos = end + 1;
+		if (pending && body == "{") {
+			out.append(first + 4, ' ');
+			out += "if (" + name + " == 0u) break;\n";
+			out.append(first + 4, ' ');
+			out += name + "--;\n";
+			capped++;
+		}
+		// "while (x);" ends a do loop: not a statement of its own. SPIRV-Cross's own array copy
+		// helpers count to a template parameter.
+		pending = (body.starts_with("for (") || body.starts_with("while (") || body == "do") &&
+		          !body.ends_with(";") && !body.starts_with("for (uint i = 0; i < ");
+		found += pending ? 1 : 0;
 	}
 	return out;
 }
@@ -465,6 +506,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	ScanOptions scan_options;
 	scan_options.unchecked = (flags & ShaderFlagUnchecked) != 0;
 	scan_options.vertex    = model == spv::ExecutionModelVertex;
+	scan_options.mesh        = stage == ShaderType::Mesh;
+	scan_options.loop_budget = stage == ShaderType::Compute || stage == ShaderType::Mesh
+	                               ? LoopBudgetCompute
+	                               : LoopBudgetGraphics;
 	scan_options.fast_half = (flags & ShaderFlagFastHalf) != 0;
 	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads)) != 0) {
 		const auto first  = ScanModule(spirv, scan_options);
@@ -658,7 +703,15 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		}
 
 		compiler.rename_entry_point(entry.name, "main0", entry.execution_model);
-		std::string msl = CapLoops(compiler.compile());
+		if (scan.budget_var != 0) compiler.set_name(scan.budget_var, LoopBudgetName);
+		uint32_t    found = 0, capped = 0;
+		std::string msl = CapLoops(compiler.compile(), found, capped);
+		if (found != capped || found < scan.loops || (found != 0 && scan.budget_var == 0)) {
+			// Never run a loop the budget does not reach.
+			result.error = "loop budget: " + std::to_string(capped) + " of " + std::to_string(found) +
+			               " loops (" + std::to_string(scan.loops) + " in the SPIR-V)";
+			return result;
+		}
 		if (scan_options.constant_reads && scan.has_array_length) {
 			// SPIRV-Cross declares the size tables of storage buffers only.
 			const auto main_at = msl.find(" main0(");
@@ -678,6 +731,21 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				}
 				msl.insert(body + 3, lines);
 			}
+		}
+		if (stage == ShaderType::Mesh) {
+			// The counts are the guest program's: its outputs are copied up to the declared maximum.
+			const auto cap = [&](const char* size, uint32_t limit) {
+				const std::string with = "min(" + std::string(size) + ", " + std::to_string(limit) + "u)";
+				for (const auto* use: {"spvVI < ", "spvPI < ", "set_primitive_count("}) {
+					const auto what = std::string(use) + size;
+					for (size_t at = 0; (at = msl.find(what, at)) != std::string::npos;) {
+						msl.replace(at, what.size(), use + with);
+						at += std::strlen(use) + with.size();
+					}
+				}
+			};
+			cap("spvMeshSizes.x", refl.mesh_vertices);
+			cap("spvMeshSizes.y", refl.mesh_primitives);
 		}
 		if (missing_inputs != 0 && !MslDropInputs(msl, missing_inputs)) {
 			result.error = "missing inputs: unexpected MSL";

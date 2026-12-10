@@ -10,7 +10,9 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <initializer_list>
 #include <cstring>
 #include <vector>
 
@@ -100,7 +102,7 @@ static void AbiTest(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t fl
 	CHECK(w[3] == 5678);
 	CHECK(w[4] == 777);
 	CHECK(w[5] == 21);
-	CHECK(w[7] >= 262143u && w[7] <= 262145u);
+	CHECK(w[7] == 262144u);
 	uint8_t px[4] = {};
 	[t[2] getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
 	CHECK(px[0] == 0 && px[1] == 255);
@@ -223,6 +225,59 @@ static void RectTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(corner[0] > 230 && corner[1] > 230);
 }
 
+// One loop budget for the invocation: nested loops, a called function's loops and later loops all
+// spend it. (Every loop here ends by itself, after at most a few million iterations.)
+static void LoopTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	constexpr uint32_t budget = 262144;
+	auto*              m      = GetShaderModule(LoopComp, ShaderType::Compute, 30, 0, true);
+	CHECK(m->state == ShaderState::Ready);
+	if (m->state != ShaderState::Ready) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	const auto run = [&](std::initializer_list<uint32_t> loops, uint32_t out[3]) {
+		id<MTLBuffer> data = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		auto*         w    = static_cast<uint32_t*>(data.contents);
+		for (uint32_t i = 0; i < 8; i++) w[16 + i] = 1;
+		id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+		writer.Buffer(buffers->slot, data.gpuAddress, 256);
+		uint32_t push[32] = {};
+		std::copy(loops.begin(), loops.end(), push);
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+		[e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+		[e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+		[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		std::memcpy(out, w, 12);
+	};
+	uint32_t out[3] = {};
+	// Within the budget: nothing changes.
+	run({100, 50, 30, 20, 40}, out);
+	CHECK(out[0] == 5000 && out[1] == 600 && out[2] == 40);
+	// Nested: 2048 x 2048 iterations asked for; the budget ends both loops, and the ones after them.
+	run({2048, 2048, 30, 20, 40}, out);
+	CHECK(out[0] > budget - 2048 && out[0] < budget);
+	CHECK(out[1] == 0 && out[2] == 0);
+	// A loop calling a function with a loop.
+	run({0, 0, 2048, 2048, 40}, out);
+	CHECK(out[0] == 0 && out[1] > budget - 2048 && out[1] < budget && out[2] == 0);
+	// do ... while.
+	run({1, 1, 1, 1, 4 * budget}, out);
+	CHECK(out[2] > budget - 16 && out[2] < budget);
+	// The smaller budget of the graphics stages is in their text.
+	const auto vertex = SpirvToMsl(LoopComp, ShaderType::Vertex, 0);
+	CHECK(vertex.msl.find("psm_budget = 65536u") != std::string::npos);
+}
+
 // A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
 static void RetryTest() {
 	const auto before = GetShaderCounters();
@@ -272,6 +327,7 @@ int main() {
 		AbiTest(device, queue, ShaderFlagUnchecked);
 		OptTest(device, queue);
 		RectTest(device, queue);
+		LoopTest(device, queue);
 		RetryTest();
 		TextTest();
 		ShutdownShaders();
