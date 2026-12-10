@@ -88,6 +88,15 @@ bool EncodeDetile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, 
 bool EncodeTextureCopies(id<MTLBlitCommandEncoder> encoder, const DetilePlan& plan,
                          id<MTLBuffer> buffer, uint64_t offset, uint64_t size,
                          id<MTLTexture> texture);
+// The other way: the texture's levels and slices into `buffer`, where EncodeTextureCopies takes
+// them from.
+bool EncodeTextureReads(id<MTLBlitCommandEncoder> encoder, const DetilePlan& plan,
+                        id<MTLBuffer> buffer, uint64_t offset, uint64_t size,
+                        id<MTLTexture> texture);
+// EncodeDetile's inverse: the staging bytes at src_offset into the guest's tiled ones.
+bool EncodeTile(id<MTLComputeCommandEncoder> encoder, const DetilePlan& plan, id<MTLBuffer> src,
+                uint64_t src_offset, id<MTLBuffer> tiled, uint64_t tiled_offset,
+                uint64_t tiled_size);
 void DetileInit(id<MTLDevice> device);
 #endif
 

@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -375,6 +376,29 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 	return true;
 }
 
+bool PublishActive() {
+	static const bool active = Settings::Publish(std::getenv("NPS5_PSM_PUBLISH"),
+	                                             std::getenv("KYTY_COMPUTE_IMAGE_COPY"));
+	return active;
+}
+
+// The drawn images this dispatch reads through buffers (a surface copied as plain words): guest
+// memory gets their texels.
+void PublishSources(const ShaderRecompiler::IR::CompiledShaderInfo& info,
+                    const ShaderRecompiler::IR::ResourceSnapshot&   resources) {
+	const auto count = std::min(info.info.buffers.size(), resources.buffers.size());
+	for (size_t i = 0; i < count; i++) {
+		if (!info.info.buffers[i].read) {
+			continue;
+		}
+		ShaderBufferResource descriptor {};
+		std::memcpy(&descriptor, resources.buffers[i].dwords.data(), sizeof(descriptor));
+		if (const auto size = descriptor.GetSize(); size >= 4096u) {
+			(void)PublishTarget(descriptor.Base48(), size);
+		}
+	}
+}
+
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
 	const auto& cs = shaders.GetCs();
 	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() || !Guard::MaySubmit()) {
@@ -474,6 +498,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 
 	if (Fills::DispatchActive()) [[unlikely]] {
 		Fills::BeforeDispatch(program->info, *input.stage.resources, indirect);
+	}
+	if (PublishActive()) {
+		PublishSources(program->info, *input.stage.resources);
 	}
 	// Resources first (they may end a render pass), the compute encoder after them.
 	static StageBindings bindings;

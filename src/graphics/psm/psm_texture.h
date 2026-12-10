@@ -76,6 +76,7 @@ struct TextureStats {
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 	uint64_t dropped_idle = 0, dropped_stale = 0, dropped_bytes = 0; // textures freed, unused
 	uint64_t trim_grown = 0; // made again with finer levels (a T# asked for them)
+	uint64_t published = 0, published_bytes = 0; // PublishTarget
 };
 [[nodiscard]] TextureStats GetTextureStats() noexcept; // totals since start
 // One line of the difference to the previous call divided by `frames`; returns its length.
@@ -86,6 +87,9 @@ void TextureFrameEnd();
 // range that covers a live target replaces its contents at the next use (a clear in memory that
 // psm_target did not turn into a pass clear).
 void NoteMemoryWritten(uint64_t address, uint64_t size);
+// A dispatch about to be encoded reads [address, +size) as a buffer: when that is the memory of one
+// drawn image and nothing newer is in it, its texels go there first. True: they were written.
+bool PublishTarget(uint64_t address, uint64_t size);
 // Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
 void TextureUnmap(uint64_t address, uint64_t size);
 

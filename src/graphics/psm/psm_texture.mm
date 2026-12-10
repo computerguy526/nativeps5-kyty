@@ -38,7 +38,8 @@ constexpr uint64_t SnapshotBytes   = 4ull << 20u;  // re-uploads up to here take
 constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
 constexpr uint64_t StagingLimit    = 128ull << 20u; // more waits for earlier uploads (level loads)
 constexpr uint64_t FlushBytes      = 32ull << 20u; // staging bytes of one upload command buffer
-constexpr uint32_t TargetQuiet     = 3;            // frames without a GPU write before guest bytes count again
+constexpr uint64_t BlockStripBytes = 8ull << 20u;  // CopyBlocks
+constexpr uint32_t TargetQuiet     = 3;           // frames without a GPU write before guest bytes count again
 
 // --- surfaces ------------------------------------------------------------------------------------
 
@@ -100,6 +101,7 @@ struct Surface {
 	bool     uploaded       = false; // once: the next upload is a rewrite
 	uint64_t mirror_uid    = 0;
 	uint64_t mirror_serial = 0;
+	uint64_t published     = 0; // the write_serial whose texels are in guest memory (PublishTarget)
 	std::shared_ptr<const DetilePlan> plan;
 };
 
@@ -878,6 +880,62 @@ void CopyReinterpret(const Surface& from, Surface& to) {
 	G().stats.alias_copies++;
 }
 
+// Level 0 of `from` into the block-compressed `to`: each texel is the bits of one 4x4 block. Strip
+// by strip through one staging buffer (a virtual-texture pool is 66..98 MB).
+void CopyBlocks(const Surface& from, Surface& to) {
+	if (from.texture == nil || to.texture == nil) {
+		return;
+	}
+	const uint32_t block  = to.block;
+	const uint32_t width  = std::min(from.layout.width, (to.layout.width + block - 1) / block);
+	const uint32_t height = std::min(from.layout.height, (to.layout.height + block - 1) / block);
+	const uint32_t layers = std::min(from.layout.layers, to.layout.layers);
+	const uint64_t row    = uint64_t {width} * from.bytes;
+	const auto     rows   = static_cast<uint32_t>(
+        std::clamp<uint64_t>(BlockStripBytes / std::max<uint64_t>(row, 1), 1, height));
+	Chunk* chunk = TakeChunk(row * rows);
+	if (chunk == nullptr) {
+		return;
+	}
+	EndPass(EndReason::Blit);
+	id<MTLBlitCommandEncoder> blit = BlitEncoder();
+	for (uint32_t layer = 0; layer < layers; layer++) {
+		for (uint32_t y = 0; y < height; y += rows) {
+			const uint32_t strip = std::min(rows, height - y);
+			[blit copyFromTexture:from.texture
+			                 sourceSlice:layer
+			                 sourceLevel:0
+			                sourceOrigin:MTLOriginMake(0, y, 0)
+			                  sourceSize:MTLSizeMake(width, strip, 1)
+			                    toBuffer:chunk->buffer
+			           destinationOffset:0
+			      destinationBytesPerRow:row
+			    destinationBytesPerImage:row * strip];
+			[blit copyFromBuffer:chunk->buffer
+			           sourceOffset:0
+			      sourceBytesPerRow:row
+			    sourceBytesPerImage:row * strip
+			             sourceSize:MTLSizeMake(std::min(width * block, to.layout.width),
+			                                    std::min(strip * block, to.layout.height - y * block), 1)
+			              toTexture:to.texture
+			       destinationSlice:layer
+			       destinationLevel:0
+			      destinationOrigin:MTLOriginMake(0, y * block, 0)];
+		}
+	}
+	auto busy = chunk->busy;
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		busy->store(false, std::memory_order_release);
+	}];
+	static uint32_t logged = 0;
+	if (logged++ < 8) {
+		PSM_LOG("block texture 0x%llx %ux%u fmt %u taken from a %ux%u target of its blocks (pf %u)",
+		        (unsigned long long)to.address, to.layout.width, to.layout.height,
+		        uint32_t(to.layout.format), from.layout.width, from.layout.height, from.pixel_format);
+	}
+	G().stats.alias_copies++;
+}
+
 // The surface's texture with more usage / layers / levels, contents kept.
 bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t levels) {
 	auto&          g       = G();
@@ -919,19 +977,30 @@ std::vector<std::unique_ptr<Surface>>* SurfacesAt(uint64_t address) {
 }
 
 // A live target whose rows of blocks a T# of another extent shares (the same pitch): its texels are
-// where the T# says. nullptr: none (other memory layout: the memory was only reused).
+// where the T# says. A block-compressed T#: one whose texels are the T#'s blocks (the game made
+// them on the GPU: virtual-texture pages; NPS5_PSM_BLOCK_VIEWS=0: not looked for). nullptr: none
+// (other memory layout: the memory was only reused).
 Surface* FindMirror(const Wanted& w) {
-	const auto* list = SurfacesAt(w.address);
+	static const bool block_views = EnvBool("NPS5_PSM_BLOCK_VIEWS", true);
+	const uint32_t    block       = w.format.block;
+	const auto*       list        = SurfacesAt(w.address);
 	if (list == nullptr || w.samples != 1 || w.layout.volume || w.layout.layout_levels != 1 ||
-	    w.format.block != 1) {
+	    (block != 1 && !block_views)) {
 		return nullptr;
 	}
+	const auto same_rows = [&](const Surface& s) {
+		if (block != 1) {
+			return s.block == 1 && s.layout.width == (w.layout.width + block - 1) / block &&
+			       s.layout.height == (w.layout.height + block - 1) / block &&
+			       s.layout.layers == w.layout.layers;
+		}
+		return TileGetTexturePitch(s.layout.format, s.layout.width, s.layout.tile) ==
+		       TileGetTexturePitch(w.layout.format, w.layout.width, w.layout.tile);
+	};
 	Surface* live = nullptr;
 	for (const auto& p: *list) {
 		if (p->gpu_written && p->samples == 1 && !p->layout.volume && p->layout.layout_levels == 1 &&
-		    p->bytes == w.format.bytes && p->layout.tile == w.layout.tile &&
-		    TileGetTexturePitch(p->layout.format, p->layout.width, p->layout.tile) ==
-		        TileGetTexturePitch(w.layout.format, w.layout.width, w.layout.tile) &&
+		    p->bytes == w.format.bytes && p->layout.tile == w.layout.tile && same_rows(*p) &&
 		    (live == nullptr || p->write_serial > live->write_serial)) {
 			live = p.get();
 		}
@@ -949,7 +1018,11 @@ bool CopyFromMirror(Surface& s) {
 		if (s.mirror_serial != live.write_serial) {
 			s.mirror_serial = live.write_serial;
 			s.has_content   = true;
-			CopyReinterpret(live, s);
+			if (s.block != 1) {
+				CopyBlocks(live, s);
+			} else {
+				CopyReinterpret(live, s);
+			}
 		}
 		return true;
 	}
@@ -960,10 +1033,11 @@ bool CopyFromMirror(Surface& s) {
 // The texture's bytes go; guest memory fills it again at its next use. Not for GPU-written contents.
 void DropContents(Surface& s) {
 	DropTexture(s);
-	s.has_content = false;
-	s.uploaded    = false;
-	s.epoch       = 0;
-	s.version     = 0;
+	s.has_content   = false;
+	s.uploaded      = false;
+	s.epoch         = 0;
+	s.version       = 0;
+	s.mirror_serial = 0;
 }
 
 // Read-only surfaces: the texture holds the guest levels from `first` on.
@@ -1046,6 +1120,8 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	*shared = live_targets > 1;
 	if (best != nullptr && best->target) {
 		g.stats.target_hits++;
+	} else if (!use.storage && w.format.block != 1 && FindMirror(w) != nullptr) {
+		// Its blocks come from a target (below).
 	} else if (auto* list = SurfacesAt(w.address); list != nullptr) {
 		for (const auto& p: *list) {
 			if (p->gpu_written && g.frame - p->write_frame < 2) {
@@ -1394,6 +1470,12 @@ TextureRef NullRef(const ViewUse& use) {
 // The GPU writes the surface in the tick being recorded.
 void NoteWritten(Surface& s) {
 	auto& g        = G();
+	if (!s.gpu_written) {
+		// A T# of the same memory in another form may now be a copy of it (FindMirror).
+		if (const auto* list = SurfacesAt(s.address); list != nullptr && list->size() > 1) {
+			g.registry_epoch++;
+		}
+	}
 	s.has_content  = true;
 	s.gpu_written  = true;
 	s.memory_newer = false;
@@ -1868,6 +1950,93 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 			s->memory_newer = true;
 		}
 	}
+}
+
+bool PublishTarget(uint64_t address, uint64_t size) {
+	const auto newest = [&]() -> Surface* {
+		auto*    list  = SurfacesAt(address);
+		Surface* found = nullptr;
+		for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+			auto* p = (*list)[i].get();
+			if (p->gpu_written && (found == nullptr || p->write_serial > found->write_serial)) {
+				found = p;
+			}
+		}
+		return found;
+	};
+	auto* s = newest();
+	if (s == nullptr || s->published == s->write_serial || s->texture == nil || s->memory_newer ||
+	    s->samples != 1 || s->block != 1 || s->is_depth || s->is_stencil || s->first != 0 ||
+	    s->transform != UploadTransform::None) {
+		return false;
+	}
+	// The whole image (its last blocks may be left out as padding), as NoteMemoryWritten.
+	if (size < s->size - s->size / 16u || size > 2u * s->size + 65536u) {
+		return false;
+	}
+	// The memory has newer bytes: the CPU's, a buffer write's, or another target's.
+	if (Memory::PeekVersion(s->address, s->size) != s->version) {
+		return false;
+	}
+	const auto& targets = Targets();
+	for (const auto* t: targets) {
+		if (t != s && t->gpu_written && t->write_serial > s->write_serial &&
+		    t->address < s->address + s->size && s->address < t->address + t->size) {
+			return false;
+		}
+	}
+	const auto uid = s->uid;
+	NoteSampled(s->texture); // a pending clear of it is made first
+	s = newest();
+	if (s == nullptr || s->uid != uid) {
+		return false; // unmapped meanwhile
+	}
+	const auto plan = PlanOf(*s);
+	const auto dst  = Memory::Resolve(s->address, s->size);
+	Staging    staging;
+	if (plan->regions.empty() || !dst || dst.size < s->size ||
+	    (!plan->linear && !TakeStaging(plan->staging_bytes, staging))) {
+		return false;
+	}
+	EndPass(EndReason::Blit);
+	(void)EncodeTextureReads(BlitEncoder(), *plan, plan->linear ? dst.buffer : staging.buffer,
+	                         plan->linear ? dst.offset : staging.offset,
+	                         plan->linear ? dst.size : plan->staging_bytes, s->texture);
+	id<MTLComputeCommandEncoder> compute = plan->linear ? nil : ComputeEncoder();
+	// The write as any other of the GPU's: but what the targets over the memory hold stays.
+	static std::vector<Surface*> keep;
+	keep.clear();
+	for (auto* t: targets) {
+		if (!t->memory_newer) {
+			keep.push_back(t);
+		}
+	}
+	Sync::NoteGpuWrite(s->address, s->size);
+	for (auto* t: keep) {
+		t->memory_newer = false;
+	}
+	if (compute != nil) {
+		Sync::BeforeDispatch(compute, false);
+		(void)EncodeTile(compute, *plan, staging.buffer, staging.offset, dst.buffer, dst.offset,
+		                 dst.size);
+	}
+	if (staging.busy != nullptr) {
+		auto busy = staging.busy;
+		[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+			busy->store(false, std::memory_order_release);
+		}];
+	}
+	s->version   = Memory::Version(s->address, s->size);
+	s->published = s->write_serial;
+	auto& stats  = G().stats;
+	stats.published++;
+	stats.published_bytes += s->size;
+	if (stats.published <= 8) {
+		PSM_LOG("drawn image 0x%llx %ux%u pf %u tile %u put into guest memory for a buffer read",
+		        (unsigned long long)s->address, s->layout.width, s->layout.height, s->pixel_format,
+		        uint32_t(s->layout.tile));
+	}
+	return true;
 }
 
 void MarkTargetWritten(uint64_t address) {
