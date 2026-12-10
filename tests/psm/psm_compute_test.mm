@@ -110,6 +110,10 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
 void NoteSampled(id<MTLTexture>) {}
+namespace Guard {
+void NoteShader(uint64_t) {}
+bool MaySubmit() { return true; }
+} // namespace Guard
 namespace Fills {
 bool DispatchActive() { return false; }
 bool PrefillActive() { return false; }

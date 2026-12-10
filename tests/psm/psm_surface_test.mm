@@ -56,6 +56,9 @@ void Unsupported(const char* what) {
 void EndPass(EndReason) { g_ends++; }
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor*) { return nil; }
 void EndRenderPass() {}
+namespace Guard {
+void Watch(id<MTLCommandBuffer>) {}
+} // namespace Guard
 bool SurfaceFillPending(uint64_t) { return false; }
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
