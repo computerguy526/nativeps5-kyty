@@ -1239,7 +1239,17 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 	}
 	const auto tick = static_cast<uint32_t>(CurrentTick());
 	s.activity++;
-	s.reads.ForPages(address, size, [&](uint32_t& t) { t = tick; });
+	// A frame's draws bind the same few large buffers again and again: their pages say so already.
+	struct Noted {
+		uint64_t address = 0, size = 0;
+		uint32_t tick = 0;
+	};
+	static Noted known[256]; // recording thread
+	auto&        last = known[((address >> 4u) ^ (address >> 14u) ^ size) & 255u];
+	if (last.address != address || last.size != size || last.tick != tick) {
+		last = {address, size, tick};
+		s.reads.ForPages(address, size, [&](uint32_t& t) { t = tick; });
+	}
 	if (s.concurrent && size != 0) {
 		s.dispatch_ranges.push_back({address, address + size, false});
 	}
