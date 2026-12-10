@@ -366,6 +366,12 @@ void WindowContext::CreateVulkan() {
 	} else {
 		setenv("KYTY_LABEL_MODE", "completion", 1);
 	}
+	// kernel/memory.cpp caches "this range is clean, the CPU may read it" (cleanVerdictCache.h) and
+	// the Vulkan renderer invalidates that on GPU writes; psm does not, so the cache is off: a
+	// CPU read of a GPU-written record (indirect arguments) must wait for its tick every time.
+	if (std::getenv("NPS5_PSM_CLEAN_VERDICT_CACHE") == nullptr) {
+		setenv("KYTY_CLEAN_VERDICT_CACHE", "0", 1);
+	}
 	Psm::InitDevice();
 	Psm::SetupCodegen();
 	// A Metal layer on the game window (the window itself comes from window.cpp / SDL).
