@@ -36,6 +36,8 @@ struct Program {
 	std::vector<uint32_t>                        spirv;
 	// The Metal side's object for this program (psmshader's ShaderModule*), filled lazily.
 	mutable std::atomic<void*> host {nullptr};
+	// A pixel program that samples textures: its instrumented twin (psm_lodstats.h), once a draw asked.
+	mutable std::atomic<const Program*> counting {nullptr};
 };
 
 struct StagePrep {

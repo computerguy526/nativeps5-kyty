@@ -50,6 +50,26 @@
 	exp param0 v12, v13, v14, v15
 	s_endpgm
 
+//@ vs_wind   vs_pull's V#, s[12:15] V# constants: x times the count at byte 92 (a loop count's stand-in)
+	s_buffer_load_dword s16, s[12:15], 0x5c
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[12:15], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_i32_e32 v9, s16
+	v_mul_f32_e32 v0, v0, v9
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v12, v13, v14, v15
+	s_endpgm
+
+//@ vs_wind_other   the same, another program
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	s_buffer_load_dword s16, s[12:15], 0x5c
+	buffer_load_format_xyzw v[12:15], v5, s[8:11], 0 idxen offset:16
+	v_cvt_f32_i32_e32 v9, s16
+	v_mul_f32_e32 v0, v0, v9
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v12, v13, v14, v15
+	s_endpgm
+
 //@ vs_full   full-screen triangle from the vertex index, s8 = depth: attr = uv
 	v_and_b32_e32 v0, 1, v5
 	v_and_b32_e32 v1, 2, v5

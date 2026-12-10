@@ -44,6 +44,7 @@ struct StageBindings {
 	bool writes_memory = false; // buffer or image stores/atomics
 	bool reads_images  = false; // images the GPU writes (targets, storage images)
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
+	bool counts_levels  = false; // into the mip statistics of this point of the stream (psm_lodstats.h)
 	uint32_t null_buffers = 0, unsupported = 0;
 	uint64_t tick = 0; // the tick the bindings are valid for (Sync::CurrentTick() when resolved)
 #ifdef __OBJC__

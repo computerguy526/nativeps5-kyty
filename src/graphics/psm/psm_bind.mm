@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_bindless.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_fills.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -34,8 +35,8 @@ BindStats g_stats; // recording thread
 
 // A read through an unbounded V# (NUM_RECORDS = ~0) binds at most this much.
 constexpr uint64_t UnboundedLimit = uint64_t {256} << 20u;
-// LodStatsReport::NoCounterFlag: the instrumented shader counts nothing for the image.
-constexpr uint32_t NoMipCounter = 0x8000u;
+// What an instrumented shader counts nothing for.
+constexpr uint32_t NoMipCounter = LodStatsReport::NoCounterFlag;
 
 uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -134,6 +135,7 @@ struct Resolver {
 	const DispatchBind*           dispatch; // null: a draw
 	bool                          evaluated = false; // the write ranges, for this stage
 	bool                          stable    = true;  // every image so far may be kept (ImageMemo)
+	bool                          counts    = false; // the stage counts what it samples (LodStats)
 
 	// Guest buffer `index` at argument slot `slot`.
 	void Buffer(uint32_t slot, uint32_t index) {
@@ -254,6 +256,10 @@ struct Resolver {
 				ref = GetTexture(words.data(), use);
 			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
+			if (counts && index < info.bindings.mip_stats_count) {
+				out.shader_data[info.bindings.MipStatsOffsetDword() + index] = LodStats::Field(
+				    snapshot.images[index].dwords.data(), ref.first_level, LodStats::CountClamped());
+			}
 			stable &= ref.stable;
 			if (ref.surface != nullptr && ImageMemoMode() != 0) {
 				BoundSurfaces().push_back(ref.surface);
@@ -373,6 +379,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.null_buffers   = 0;
 	out.unsupported    = 0;
 	out.unknown_access = false;
+	out.counts_levels  = false;
 	out.writes_memory  = module.refl.writes_memory;
 	out.shader_data.clear();
 	out.gpu_images.clear();
@@ -424,11 +431,14 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		out.args_offset = block.offset;
 		ArgWriter args(refl, block.cpu, block.gpu_address);
 		Resolver  resolver {info, snapshot, out, args, dispatch};
+		resolver.counts = out.counts_levels = LodStats::Enabled() && layout.mip_stats_count != 0 &&
+		                                      std::any_of(refl.bindings.begin(), refl.bindings.end(),
+		                                                  [](const auto& b) { return b.kind == Kind::MipStats; });
 		// Images and samplers as an earlier draw of this tick bound them.
 		ImageMemo* memo  = nullptr;
 		bool       known = false;
 		uint64_t   stamp = 0;
-		if (ImageMemoMode() != 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		if (ImageMemoMode() != 0 && dispatch == nullptr && !module.refl.uses_bindless && !resolver.counts &&
 		    !snapshot.images.empty()) {
 			memo  = &ImageMemoOf(module, snapshot);
 			stamp = TextureStamp();
@@ -479,6 +489,10 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				case Kind::FlattenedSrt: resolver.Upload(binding.slot, flattened_srt); break;
 				case Kind::ShaderData: shader_data = &binding; break;
 				case Kind::MipStats: {
+					if (resolver.counts) {
+						args.Buffer(binding.slot, LodStats::CounterAddress(), LodStats::CounterBytes);
+						break;
+					}
 					const auto null = Memory::Null();
 					args.Buffer(binding.slot, null.gpu_address, null.size);
 					break;
