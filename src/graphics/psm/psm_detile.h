@@ -58,6 +58,10 @@ struct DetilePlan {
 
 // False: a layout the tiler does not know.
 bool BuildDetilePlan(const TextureLayoutDesc& desc, DetilePlan& out);
+// Keeps the levels from `first` on; they become levels 0, 1, ... of a texture that holds no finer
+// ones. guest_bytes becomes the bytes from the surface's start that the rest reads (a chain is
+// stored smallest level first). Single-layer 2D plans.
+void TrimDetilePlan(DetilePlan& plan, uint32_t first);
 // guest_bytes / align only (no regions).
 bool TextureGuestSize(const TextureLayoutDesc& desc, uint64_t& bytes, uint32_t& align);
 

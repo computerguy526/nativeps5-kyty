@@ -73,6 +73,8 @@ struct TextureStats {
 	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
+	uint64_t dropped_idle = 0, dropped_stale = 0, dropped_bytes = 0; // textures freed, unused
+	uint64_t trim_grown = 0; // made again with finer levels (a T# asked for them)
 };
 [[nodiscard]] TextureStats GetTextureStats() noexcept; // totals since start
 // One line of the difference to the previous call divided by `frames`; returns its length.

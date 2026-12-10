@@ -204,6 +204,47 @@ PSM_TEST(cpu_round_trip) {
 	}
 }
 
+// A chain without its finest levels: the same texels in fewer guest and staging bytes.
+PSM_TEST(trimmed_chain) {
+	uint32_t trimmed = 0;
+	for (const auto& c: TilingCases()) {
+		DetilePlan whole;
+		PSM_CHECK(BuildDetilePlan(c.desc, whole));
+		if (whole.linear || c.desc.volume || c.desc.layers != 1 || c.desc.levels < 2) {
+			continue;
+		}
+		for (uint32_t first = 1; first < c.desc.levels; first++) {
+			DetilePlan part = whole;
+			TrimDetilePlan(part, first);
+			trimmed++;
+			const auto           tiled = Pattern(whole.guest_bytes);
+			std::vector<uint8_t> a(whole.staging_bytes, 0), b(part.staging_bytes, 1);
+			PSM_CHECK(part.guest_bytes <= whole.guest_bytes);
+			PSM_CHECK(part.staging_bytes < whole.staging_bytes);
+			const std::vector<uint8_t> prefix(tiled.begin(), tiled.begin() + ptrdiff_t(part.guest_bytes));
+			DetileCpu(whole, tiled.data(), a.data());
+			DetileCpu(part, prefix.data(), b.data());
+			size_t at = 0;
+			bool   ok = true;
+			for (const auto& r: whole.regions) {
+				if (r.level < first) {
+					continue;
+				}
+				const auto& t = part.regions[at++];
+				ok &= t.level + first == r.level && t.width == r.width && t.height == r.height &&
+				      std::memcmp(a.data() + r.linear_offset, b.data() + t.linear_offset,
+				                  uint64_t {r.slice_bytes} * r.depth) == 0;
+			}
+			ok &= at == part.regions.size();
+			if (!ok) {
+				std::fprintf(stderr, "     %s first %u\n", c.name, first);
+			}
+			PSM_CHECK(ok);
+		}
+	}
+	PSM_CHECK(trimmed > 0);
+}
+
 // The same addresses as Kyty's own tiler for one known element (64 KiB standard, 32 bpp).
 PSM_TEST(known_offsets) {
 	const auto* table = DetileTable(TileBlockFamily::Standard64KB, 4);

@@ -226,6 +226,26 @@ bool BuildDetilePlan(const TextureLayoutDesc& desc, DetilePlan& out) {
 	return true;
 }
 
+void TrimDetilePlan(DetilePlan& plan, uint32_t first) {
+	if (first == 0) {
+		return;
+	}
+	std::erase_if(plan.regions, [&](const DetileRegion& r) { return r.level < first; });
+	uint64_t staging = 0, end = 0;
+	for (auto& r: plan.regions) {
+		r.level -= first;
+		end = std::max(end, r.tiled_offset + r.tiled_size);
+		if (!plan.linear) { // a linear plan's are guest offsets
+			r.linear_offset = staging;
+			staging += AlignUp(uint64_t {r.slice_bytes} * r.depth, 256);
+		}
+	}
+	if (!plan.linear) {
+		plan.staging_bytes = staging;
+	}
+	plan.guest_bytes = std::min(plan.guest_bytes, end);
+}
+
 namespace {
 
 template <bool Tile>

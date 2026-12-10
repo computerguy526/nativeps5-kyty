@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/host_gpu/renderer/image/residentTrim.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <time.h>
 #include <unordered_map>
 #include <vector>
 
@@ -58,6 +60,10 @@ struct Surface {
 	TextureLayoutDesc layout;
 	uint64_t          address = 0;
 	uint64_t          size    = 0; // guest bytes
+	// Texture memory (NPS5_PSM_TEX_TRIM): `texture` holds the guest levels from `first` on, the ones
+	// its T#s can sample; `live`: the guest bytes of those (from the start). A target holds all.
+	uint32_t          first   = 0;
+	uint64_t          live    = 0;
 	uint32_t          samples = 1;
 	uint32_t          bytes   = 0; // per element
 	uint32_t          block   = 1;
@@ -204,6 +210,11 @@ struct State {
 	bool         strict      = false;
 	bool         rt_reupload = false;
 	uint64_t     budget      = 0;
+	bool         trim        = true;
+	uint32_t     mip_skip = 0, mip_skip_min = 1024; // KYTY_TEX_MIP_SKIP, as the shipped renderer's
+	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
+	uint64_t     idle_ns = 0, stale_ns = 0;
+	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
 };
 State& G() {
 	static auto* state = new State;
@@ -247,10 +258,10 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	auto* d               = [MTLTextureDescriptor new];
 	d.textureType         = BaseType(s);
 	d.pixelFormat         = static_cast<MTLPixelFormat>(s.pixel_format);
-	d.width               = s.layout.width;
-	d.height              = s.layout.height;
+	d.width               = ResidentTrim::LevelExtent(s.layout.width, s.first);
+	d.height              = ResidentTrim::LevelExtent(s.layout.height, s.first);
 	d.depth               = s.layout.volume ? s.layout.depth : 1;
-	d.mipmapLevelCount    = s.layout.levels;
+	d.mipmapLevelCount    = ResidentTrim::NativeLevels(s.layout.levels, s.first);
 	d.arrayLength         = s.layout.volume ? 1 : s.layout.layers;
 	d.sampleCount         = s.samples;
 	d.storageMode         = MTLStorageModePrivate;
@@ -610,6 +621,8 @@ const std::shared_ptr<const DetilePlan>& PlanOf(Surface& s) {
 		auto plan = std::make_shared<DetilePlan>();
 		if (!BuildDetilePlan(s.layout, *plan)) {
 			plan->regions.clear();
+		} else {
+			TrimDetilePlan(*plan, s.first);
 		}
 		s.plan = std::move(plan);
 	}
@@ -630,27 +643,27 @@ void Upload(Surface& s) {
 	}
 	Pending p;
 	p.address   = s.address;
-	p.size      = s.size;
+	p.size      = s.live;
 	p.texture   = s.texture;
 	p.plan      = plan;
 	p.transform = s.transform;
 	p.staging   = StagingSize(*plan, s.transform);
 	p.surface   = s.uid;
 	g.stats.uploads++;
-	g.stats.upload_bytes += s.size;
+	g.stats.upload_bytes += s.live;
 	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
 	const bool rewrite = s.uploaded;
 	s.uploaded         = true;
-	if (Memory::GpuWriteTick(s.address, s.size) != 0) {
+	if (Memory::GpuWriteTick(s.address, s.live) != 0) {
 		UploadInline(p);
 		return;
 	}
 	// A texture the CPU rewrites (a movie plane): its bytes now. The GPU would read them a frame or
 	// two later, when the CPU may be writing the next picture there.
-	if (rewrite && s.size <= SnapshotBytes) {
-		p.snapshot = Memory::Alloc(s.size, 256);
+	if (rewrite && s.live <= SnapshotBytes) {
+		p.snapshot = Memory::Alloc(s.live, 256);
 		if (p.snapshot.cpu != nullptr) {
-			(void)Memory::Read(s.address, p.snapshot.cpu, s.size);
+			(void)Memory::Read(s.address, p.snapshot.cpu, s.live);
 			g.stats.snapshots++;
 		} else {
 			p.snapshot = {};
@@ -730,13 +743,13 @@ void EnsureCurrent(Surface& s) {
 	const auto tick = Sync::CurrentTick();
 	// The check reads a counter per 16 KiB page: big textures once a frame, others once a tick.
 	if (s.has_content && !g.strict &&
-	    (s.check_tick == tick || (s.check_frame == g.frame && s.size > 512u * 1024u))) {
+	    (s.check_tick == tick || (s.check_frame == g.frame && s.live > 512u * 1024u))) {
 		return;
 	}
 	s.epoch       = epoch;
 	s.check_tick  = tick;
 	s.check_frame = g.frame;
-	const auto version = Memory::Version(s.address, s.size);
+	const auto version = Memory::Version(s.address, s.live);
 	if (s.has_content && (version == s.version || (s.gpu_written && s.version == 0))) {
 		s.version = version;
 		return;
@@ -790,6 +803,7 @@ Surface* NewSurface(const TextureLayoutDesc& layout, uint64_t address, uint32_t 
 	if (s->size == 0) {
 		return nullptr;
 	}
+	s->live   = s->size;
 	auto* raw = s.get();
 	g.surfaces[address].push_back(std::move(s));
 	g.registry_epoch++;
@@ -874,6 +888,9 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	if (s.samples == 1 && TextureGuestSize(s.layout, size, align)) {
 		s.size = size;
 	}
+	if (s.first == 0) {
+		s.live = s.size;
+	}
 	if (old == nil) {
 		return MakeTexture(s, usage);
 	}
@@ -934,6 +951,47 @@ bool CopyFromMirror(Surface& s) {
 	}
 	s.mirror_uid = 0;
 	return false;
+}
+
+// The texture's bytes go; guest memory fills it again at its next use. Not for GPU-written contents.
+void DropContents(Surface& s) {
+	DropTexture(s);
+	s.has_content = false;
+	s.uploaded    = false;
+	s.epoch       = 0;
+	s.version     = 0;
+}
+
+// Read-only surfaces: the texture holds the guest levels from `first` on.
+void SetFirst(Surface& s, uint32_t first) {
+	if (s.first == first) {
+		return;
+	}
+	DropContents(s);
+	s.first = first;
+	s.plan  = nullptr;
+	s.live  = first != 0 ? std::min(std::max<uint64_t>(PlanOf(s)->guest_bytes, 1), s.size) : s.size;
+}
+
+// The first guest level a texture has to hold for the T#: what the view can sample (BASE_LEVEL,
+// MIN_LOD: the level the game streamed in), but not the KYTY_TEX_MIP_SKIP finest ones of a large one.
+uint32_t FirstLevel(const Surface& s, const Wanted& w, const ViewUse& use) {
+	const auto& g = G();
+	const auto& l = s.layout;
+	if (!g.trim || s.target || use.storage || use.depth_compare || use.depth_bits || s.is_depth ||
+	    s.is_stencil || s.samples != 1 || l.volume || l.layers != 1 || l.levels < 4 ||
+	    std::max(l.width, l.height) < 256) {
+		return 0;
+	}
+	const auto skip = ResidentTrim::MipSkipLevels(g.mip_skip, g.mip_skip_min, l.width, l.height,
+	                                              l.levels, s.bytes, s.block > 1);
+	auto first = ResidentTrim::SkipFloor(w.base_level, skip, l.levels);
+	// At least 64 texels of whole blocks stay: below it there is nothing to gain.
+	while (first > 0 && (std::min(l.width >> first, l.height >> first) < 64 ||
+	                     (s.block > 1 && (((l.width >> first) | (l.height >> first)) & 3u) != 0))) {
+		first--;
+	}
+	return std::min(first, l.levels - 1);
 }
 
 // The surface a T# reads (or, storage, writes).
@@ -1019,6 +1077,14 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	}
 	auto& s      = *best;
 	s.mirror_uid = 0;
+	// More levels when a T# asks for finer ones; fewer only when the texture is made anew.
+	if (const auto first = FirstLevel(s, w, use);
+	    first != s.first && !s.gpu_written && (s.texture == nil || first < s.first)) {
+		if (s.texture != nil) {
+			g.stats.trim_grown++;
+		}
+		SetFirst(s, first);
+	}
 	if (!s.target && !use.storage) {
 		if (const auto* live = FindMirror(w); live != nullptr) {
 			s.mirror_uid = live->uid;
@@ -1157,8 +1223,11 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 	           : use.storage              ? w.format.storage_format
 	                                      : w.format.pixel_format;
 	const auto level_max = static_cast<uint32_t>(s.texture.mipmapLevelCount);
-	v.level  = static_cast<uint16_t>(std::min(w.base_level, level_max - 1));
-	v.levels = static_cast<uint16_t>(std::min(w.level_count, level_max - v.level));
+	const auto base      = w.base_level > s.first ? w.base_level - s.first : 0u;
+	const auto hidden    = w.base_level < s.first ? s.first - w.base_level : 0u; // finer than it holds
+	v.level  = static_cast<uint16_t>(std::min(base, level_max - 1));
+	v.levels = static_cast<uint16_t>(
+	    std::min(w.level_count > hidden ? w.level_count - hidden : 1u, level_max - v.level));
 	const auto slice_max = s.layout.volume ? 1u : s.layout.layers;
 	v.slice  = static_cast<uint16_t>(std::min(w.base_layer, slice_max - 1));
 	v.slices = static_cast<uint16_t>(s.layout.volume ? 1u : std::min(w.layer_count, slice_max - v.slice));
@@ -1528,6 +1597,7 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		s->target = true;
 		g.registry_epoch++;
 	}
+	SetFirst(*s, 0); // a texture that becomes a target: every level
 	s->acquired = g.next_acquire++;
 	const auto usage = TargetUsage(*s, false) | (s->texture != nil ? s->usage : MTLTextureUsageUnknown);
 	if (s->texture == nil) {
@@ -1581,6 +1651,9 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 	if (s->texture != texture) {
 		DropTexture(*s);
 		Memory::AddResident(texture);
+		s->first         = 0;
+		s->live          = s->size;
+		s->plan          = nullptr;
 		s->texture       = texture;
 		s->usage         = texture.usage;
 		s->texture_bytes = texture.allocatedSize;
@@ -1780,6 +1853,17 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.min_lod     = EnvBool("NPS5_PSM_MIN_LOD", true);
 	g.memory_over_targets = EnvBool("NPS5_PSM_MEMORY_OVER_TARGETS", true);
 	g.budget      = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_MB", 4096)) << 20u;
+	g.trim        = EnvBool("NPS5_PSM_TEX_TRIM", true);
+	// The shipped renderer's switches, with its rule that the skip needs the trim.
+	if (EnvBool("KYTY_TEXTURE_RESIDENT_TRIM", false)) {
+		g.mip_skip     = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("KYTY_TEX_MIP_SKIP", 0), 0, 3));
+		g.mip_skip_min = static_cast<uint32_t>(std::max<int64_t>(EnvInt("KYTY_TEX_MIP_SKIP_MIN", 1024), 1));
+	}
+	g.idle_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_IDLE_S", 10)) * 1'000'000'000u;
+	g.stale_ns    = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_STALE_S", 2)) * 1'000'000'000u;
+	PSM_LOG("textures: trim %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
+	        g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
+	        (unsigned long long)(g.stale_ns / 1'000'000'000u));
 	DetileInit(device);
 }
 
@@ -1818,13 +1902,57 @@ void TextureUnmap(uint64_t address, uint64_t size) {
 	g.unmap_flag.store(true, std::memory_order_relaxed);
 }
 
+// The memory of textures not used for a while: the idle ones, and sooner those whose guest bytes are
+// something else by now (a streaming pool's slot, used again). Only what guest memory can fill again.
+static void DropIdle() {
+	auto&          g   = G();
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	g.times.emplace_back(g.frame, now);
+	uint64_t idle = 0, stale = 0; // frames used last before these
+	for (const auto& [frame, time]: g.times) {
+		if (g.idle_ns != 0 && now - time >= g.idle_ns) {
+			idle = frame;
+		}
+		if (g.stale_ns != 0 && now - time >= g.stale_ns) {
+			stale = frame;
+		}
+	}
+	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max(g.idle_ns, g.stale_ns)) {
+		g.times.pop_front();
+	}
+	if (idle == 0 && stale == 0) {
+		return;
+	}
+	for (auto& [address, list]: g.surfaces) {
+		for (auto& p: list) {
+			auto& s = *p;
+			if (s.texture == nil || s.target || s.gpu_written || !s.has_content) {
+				continue;
+			}
+			if (s.use_frame < idle) {
+				g.stats.dropped_idle++;
+				g.stats.dropped_bytes += s.texture_bytes;
+				DropContents(s);
+			} else if (s.use_frame < stale && s.version != 0 &&
+			           Memory::PeekVersion(s.address, s.live) != s.version) {
+				g.stats.dropped_stale++;
+				g.stats.dropped_bytes += s.texture_bytes;
+				DropContents(s);
+			}
+		}
+	}
+}
+
 void TextureFrameEnd() {
 	auto& g = G();
 	g.frame++;
+	if ((g.frame & 15u) == 0) {
+		ApplyUnmaps();
+		DropIdle();
+	}
 	if ((g.frame & 63u) != 0) {
 		return;
 	}
-	ApplyUnmaps();
 	if (g.entries.size() > 65536) {
 		g.entries.clear();
 	}
@@ -1885,7 +2013,50 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	for (const auto& c: G().chunks) {
 		staging += c.size;
 	}
-	const int           n   = std::snprintf(
+	// What the memory is: targets (and those unused for 120 frames), whole and trimmed textures,
+	// what the trim saved, spare copies.
+	uint64_t target_bytes = 0, idle_targets = 0, whole = 0, trimmed = 0, saved = 0, spare_bytes = 0, idle = 0;
+	uint32_t held = 0;
+	for (const auto& [address, list]: G().surfaces) {
+		for (const auto& p: list) {
+			const auto& s = *p;
+			if (s.texture == nil) {
+				continue;
+			}
+			held++;
+			spare_bytes += s.spares.size() * s.texture_bytes;
+			const bool old = G().frame - s.use_frame > 120;
+			if (s.target || s.gpu_written) {
+				target_bytes += s.texture_bytes;
+				idle_targets += old ? s.texture_bytes : 0;
+				continue;
+			}
+			idle += old ? s.texture_bytes : 0;
+			if (s.first == 0) {
+				whole += s.texture_bytes;
+				continue;
+			}
+			trimmed += s.texture_bytes;
+			const double kept = ResidentTrim::KeptFraction(s.layout.width, s.layout.height,
+			                                               s.layout.levels, s.first);
+			saved += static_cast<uint64_t>(double(s.texture_bytes) * (1.0 / kept - 1.0));
+		}
+	}
+	const double mb = 1048576.0;
+	const int  more = std::snprintf(
+        out, static_cast<size_t>(size),
+        "held %u: targets %.0f MB (idle %.0f) whole %.0f trimmed %.0f (saved %.0f) idle %.0f spare %.0f "
+        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | ",
+        held, double(target_bytes) / mb, double(idle_targets) / mb, double(whole) / mb,
+        double(trimmed) / mb, double(saved) / mb, double(idle) / mb, double(spare_bytes) / mb,
+        (unsigned long long)now.dropped_idle, (unsigned long long)now.dropped_stale,
+        double(now.dropped_bytes) / mb, (unsigned long long)now.trim_grown);
+	if (more < 0 || more >= size) {
+		return more;
+	}
+	out += more;
+	size -= more;
+	const int           n   = more + std::snprintf(
         out, static_cast<size_t>(size),
         "device %.0f MB textures %llu (%.0f MB) staging %.0f MB (waits %llu, retries %llu) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
         "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu",
