@@ -321,3 +321,259 @@
 	exp pos0 v10, v11, v2, v3 done
 	exp param0 v20, v21, v2, v3
 	s_endpgm
+
+//@ cs_image_pattern   s[0:7] storage T#, s8 scale (float), s9 slice, s10/s11 group id (8x8): img[x,y] = (x, y, x+y, 1) * scale
+	s_lshl_b32 s10, s10, 3
+	s_lshl_b32 s11, s11, 3
+	v_add_nc_u32_e32 v0, s10, v0
+	v_add_nc_u32_e32 v1, s11, v1
+	v_cvt_f32_u32_e32 v4, v0
+	v_cvt_f32_u32_e32 v5, v1
+	v_add_f32_e32 v6, v4, v5
+	v_mul_f32_e32 v4, s8, v4
+	v_mul_f32_e32 v5, s8, v5
+	v_mul_f32_e32 v6, s8, v6
+	v_mov_b32_e32 v7, s8
+	image_store v[4:7], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	s_endpgm
+
+//@ cs_image_pattern_uint   s[0:7] storage T#, s8 add, s9 unused, s10/s11 group id (8x8): img[x,y] = x + y * 256 + add
+	s_lshl_b32 s10, s10, 3
+	s_lshl_b32 s11, s11, 3
+	v_add_nc_u32_e32 v0, s10, v0
+	v_add_nc_u32_e32 v1, s11, v1
+	v_lshlrev_b32_e32 v4, 8, v1
+	v_add_nc_u32_e32 v4, v4, v0
+	v_add_nc_u32_e32 v4, s8, v4
+	image_store v4, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+	s_endpgm
+
+//@ cs_image_atomic   s[0:7] storage T# (R32_UINT), s8 value, s9 unused, s10/s11 group id (8x8): img[x/2, y/2] += value
+	s_lshl_b32 s10, s10, 3
+	s_lshl_b32 s11, s11, 3
+	v_add_nc_u32_e32 v0, s10, v0
+	v_add_nc_u32_e32 v1, s11, v1
+	v_lshrrev_b32_e32 v0, 1, v0
+	v_lshrrev_b32_e32 v1, 1, v1
+	v_mov_b32_e32 v4, s8
+	image_atomic_add v4, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+	s_endpgm
+
+//@ cs_uint_image_to_buffer   s[0:7] T# (uint), s[8:11] V# dst (stride 4), s12 width, s13/s14 group id (8x8): dst = img.x
+	s_lshl_b32 s13, s13, 3
+	s_lshl_b32 s14, s14, 3
+	v_add_nc_u32_e32 v0, s13, v0
+	v_add_nc_u32_e32 v1, s14, v1
+	image_load v2, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+	v_mul_lo_u32 v6, v1, s12
+	v_add_nc_u32_e32 v6, v6, v0
+	buffer_store_dword v2, v6, s[8:11], 0 idxen
+	s_endpgm
+
+//@ cs_volume_pattern   s[0:7] storage T# (3D), s8 scale, s9 unused, s10/s11/s12 group id (4x4x4): img = (x, y, z, 1) * scale
+	s_lshl_b32 s10, s10, 2
+	s_lshl_b32 s11, s11, 2
+	s_lshl_b32 s12, s12, 2
+	v_add_nc_u32_e32 v0, s10, v0
+	v_add_nc_u32_e32 v1, s11, v1
+	v_add_nc_u32_e32 v2, s12, v2
+	v_cvt_f32_u32_e32 v4, v0
+	v_cvt_f32_u32_e32 v5, v1
+	v_cvt_f32_u32_e32 v6, v2
+	v_mul_f32_e32 v4, s8, v4
+	v_mul_f32_e32 v5, s8, v5
+	v_mul_f32_e32 v6, s8, v6
+	v_mov_b32_e32 v7, s8
+	image_store v[4:7], v[0:2], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+	s_endpgm
+
+//@ cs_array_pattern   s[0:7] storage T# (2D array), s8 scale, s9 slice, s10/s11 group id (8x8): img[x,y,slice] = (x, y, slice, 1) * scale
+	s_lshl_b32 s10, s10, 3
+	s_lshl_b32 s11, s11, 3
+	v_add_nc_u32_e32 v0, s10, v0
+	v_add_nc_u32_e32 v1, s11, v1
+	v_mov_b32_e32 v2, s9
+	v_cvt_f32_u32_e32 v4, v0
+	v_cvt_f32_u32_e32 v5, v1
+	v_cvt_f32_u32_e32 v6, v2
+	v_mul_f32_e32 v4, s8, v4
+	v_mul_f32_e32 v5, s8, v5
+	v_mul_f32_e32 v6, s8, v6
+	v_mov_b32_e32 v7, s8
+	image_store v[4:7], v[0:2], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY unorm
+	s_endpgm
+
+//@ cs_sample   s[0:7] T#, s[8:11] S#, s[12:15] V# dst (stride 16), s16/s17 group id (8x8, 64 wide): dst = sample_lz((x+.5)/64, (y+.5)/64)
+	s_lshl_b32 s16, s16, 3
+	s_lshl_b32 s17, s17, 3
+	v_add_nc_u32_e32 v0, s16, v0
+	v_add_nc_u32_e32 v1, s17, v1
+	v_cvt_f32_u32_e32 v2, v0
+	v_cvt_f32_u32_e32 v3, v1
+	v_add_f32_e32 v2, 0.5, v2
+	v_add_f32_e32 v3, 0.5, v3
+	v_mul_f32_e32 v2, 0x3c800000, v2
+	v_mul_f32_e32 v3, 0x3c800000, v3
+	image_sample_lz v[4:7], v[2:3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+	v_lshlrev_b32_e32 v8, 6, v1
+	v_add_nc_u32_e32 v8, v8, v0
+	buffer_store_dwordx4 v[4:7], v8, s[12:15], 0 idxen
+	s_endpgm
+
+//@ cs_gather   s[0:7] T#, s[8:11] S#, s[12:15] V# dst (stride 16), s16/s17 group id (8x8, 64 wide): dst = gather4_lz red
+	s_lshl_b32 s16, s16, 3
+	s_lshl_b32 s17, s17, 3
+	v_add_nc_u32_e32 v0, s16, v0
+	v_add_nc_u32_e32 v1, s17, v1
+	v_cvt_f32_u32_e32 v2, v0
+	v_cvt_f32_u32_e32 v3, v1
+	v_mul_f32_e32 v2, 0x3c800000, v2
+	v_mul_f32_e32 v3, 0x3c800000, v3
+	image_gather4_lz v[4:7], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+	v_lshlrev_b32_e32 v8, 6, v1
+	v_add_nc_u32_e32 v8, v8, v0
+	buffer_store_dwordx4 v[4:7], v8, s[12:15], 0 idxen
+	s_endpgm
+
+//@ cs_global_copy   s[0:1] src address, s[4:7] V# dst (stride 4), s8 xor, s9 group id (64 threads): loads through a computed pointer
+	s_lshl_b32 s10, s9, 6
+	v_add_nc_u32_e32 v0, s10, v0
+	v_lshlrev_b32_e32 v1, 2, v0
+	v_add_co_u32 v2, vcc, s0, v1
+	v_mov_b32_e32 v3, s1
+	v_add_co_ci_u32_e32 v3, vcc, 0, v3, vcc
+	global_load_dword v4, v[2:3], off
+	v_xor_b32_e32 v4, s8, v4
+	buffer_store_dword v4, v0, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_linked_list   s[0:1] address of the first node {next lo, next hi, value, -}, s[4:7] V# dst: a pointer chase of 4 nodes, dst[thread] = sum of the values
+	v_mov_b32_e32 v10, s0
+	v_mov_b32_e32 v11, s1
+	v_mov_b32_e32 v12, 0
+	s_mov_b32 s8, 4
+.Lnext:
+	global_load_dwordx3 v[13:15], v[10:11], off
+	v_add_nc_u32_e32 v12, v12, v15
+	v_mov_b32_e32 v10, v13
+	v_mov_b32_e32 v11, v14
+	s_sub_u32 s8, s8, 1
+	s_cmp_lg_u32 s8, 0
+	s_cbranch_scc1 .Lnext
+	buffer_store_dword v12, v0, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_wave   s[0:3] V# dst (stride 16), s4 group id (64 threads): dst[i] = (lane index, active lanes, first lane's i*3, i odd ? 7 : 9)
+	s_lshl_b32 s5, s4, 6
+	v_add_nc_u32_e32 v1, s5, v0
+	v_mbcnt_lo_u32_b32 v2, -1, 0
+	v_mbcnt_hi_u32_b32 v2, -1, v2
+	s_bcnt1_i32_b64 s6, exec
+	v_mov_b32_e32 v3, s6
+	v_mul_u32_u24_e32 v4, 3, v0
+	v_readfirstlane_b32 s7, v4
+	v_mov_b32_e32 v4, s7
+	v_mov_b32_e32 v5, 9
+	v_and_b32_e32 v6, 1, v0
+	v_cmp_eq_u32_e32 vcc, 1, v6
+	s_and_saveexec_b64 s[8:9], vcc
+	v_mov_b32_e32 v5, 7
+	s_mov_b64 exec, s[8:9]
+	buffer_store_dwordx4 v[2:5], v1, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_loop   s[0:3] V# dst (stride 4), s4 group id (64 threads): dst[i] = i*(i+1)/2, by a loop of i rounds (divergent)
+	s_lshl_b32 s5, s4, 6
+	v_add_nc_u32_e32 v1, s5, v0
+	v_mov_b32_e32 v2, 0
+	v_mov_b32_e32 v3, 0
+	s_mov_b64 s[10:11], exec
+.Lloop:
+	v_cmp_lt_u32_e32 vcc, v3, v0
+	s_and_b64 exec, exec, vcc
+	s_cbranch_execz .Ldone
+	v_add_nc_u32_e32 v3, 1, v3
+	v_add_nc_u32_e32 v2, v2, v3
+	s_branch .Lloop
+.Ldone:
+	s_mov_b64 exec, s[10:11]
+	buffer_store_dword v2, v1, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_waterfall   s[0:1] address of a table of 4 V#s, s[4:7] V# dst, s8 group id (64 threads): dst[i] = table[i & 3][i] (descriptor picked per thread)
+	v_and_b32_e32 v1, 3, v0
+	s_mov_b64 s[20:21], exec
+.Lfall:
+	v_readfirstlane_b32 s9, v1
+	v_cmp_eq_u32_e32 vcc, s9, v1
+	s_and_saveexec_b64 s[22:23], vcc
+	s_lshl_b32 s9, s9, 4
+	s_load_dwordx4 s[12:15], s[0:1], s9
+	buffer_load_dword v2, v0, s[12:15], 0 idxen
+	s_xor_b64 exec, exec, s[22:23]
+	s_cbranch_execnz .Lfall
+	s_mov_b64 exec, s[20:21]
+	buffer_store_dword v2, v0, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_bytes   s[0:3] V# src (raw bytes), s[4:7] V# dst (stride 16), s8 group id (64 threads): dst[i] = (u8 at i, s8 at i, u16 at 2i, dword at i unaligned)
+	v_mov_b32_e32 v1, v0
+	buffer_load_ubyte v2, v1, s[0:3], 0 offen
+	buffer_load_sbyte v3, v1, s[0:3], 0 offen
+	v_lshlrev_b32_e32 v6, 1, v0
+	buffer_load_ushort v4, v6, s[0:3], 0 offen
+	v_lshlrev_b32_e32 v7, 2, v0
+	buffer_load_dword v5, v7, s[0:3], 0 offen
+	buffer_store_dwordx4 v[2:5], v0, s[4:7], 0 idxen
+	s_endpgm
+
+//@ cs_resinfo   s[0:7] T#, s[8:11] V# dst: dst[0] = (width, height, depth, levels)
+	v_mov_b32_e32 v1, 0
+	image_get_resinfo v[2:5], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	v_mov_b32_e32 v6, 0
+	buffer_store_dwordx4 v[2:5], v6, s[8:11], 0 idxen
+	s_endpgm
+
+//@ cs_thread_dims   s[0:3] V# dst (stride 4), s4 group id (64 threads): dst[group * 64 + thread] = 1 (partial last group)
+	s_lshl_b32 s5, s4, 6
+	v_add_nc_u32_e32 v1, s5, v0
+	v_mov_b32_e32 v2, 1
+	buffer_store_dword v2, v1, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_fill64   s[0:3] V# dst (stride 8), s4/s5 the two dwords, s6 group id (64 threads): the clear of a 64-bit target through its memory
+	s_lshl_b32 s7, s6, 6
+	v_add_nc_u32_e32 v1, s7, v0
+	v_mov_b32_e32 v2, s4
+	v_mov_b32_e32 v3, s5
+	buffer_store_dwordx2 v[2:3], v1, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_fill128   s[0:3] V# dst (stride 16), s[4:7] the four dwords, s8 group id (64 threads)
+	s_lshl_b32 s9, s8, 6
+	v_add_nc_u32_e32 v1, s9, v0
+	v_mov_b32_e32 v2, s4
+	v_mov_b32_e32 v3, s5
+	v_mov_b32_e32 v4, s6
+	v_mov_b32_e32 v5, s7
+	buffer_store_dwordx4 v[2:5], v1, s[0:3], 0 idxen
+	s_endpgm
+
+//@ cs_fill_sdk   s[0:3] V# dst (stride 4), s[4:7] pattern, s8 count, s9 group id (64 threads): the SDK's fill kernel, thread i stores pattern[i & 3]
+	s_lshl_b32 s10, s9, 6
+	v_add_nc_u32_e32 v1, s10, v0
+	v_cmp_gt_u32_e32 vcc, s8, v1
+	s_and_saveexec_b64 s[12:13], vcc
+	v_and_b32_e32 v2, 1, v1
+	v_cmp_eq_u32_e32 vcc, 1, v2
+	v_mov_b32_e32 v3, s4
+	v_mov_b32_e32 v4, s5
+	v_cndmask_b32_e32 v3, v3, v4, vcc
+	v_mov_b32_e32 v5, s6
+	v_mov_b32_e32 v6, s7
+	v_cndmask_b32_e32 v5, v5, v6, vcc
+	v_and_b32_e32 v2, 2, v1
+	v_cmp_eq_u32_e32 vcc, 2, v2
+	v_cndmask_b32_e32 v3, v3, v5, vcc
+	buffer_store_dword v3, v1, s[0:3], 0 idxen
+	s_endpgm
