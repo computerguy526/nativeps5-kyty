@@ -1,0 +1,551 @@
+#include "graphics/psm/psm_spirv.h"
+
+#include <algorithm>
+#include <cctype>
+#include <exception>
+#include <map>
+#include <spirv_cross/spirv_msl.hpp>
+#include <unordered_map>
+
+namespace Libs::Graphics::Psm {
+
+namespace {
+
+using Kind  = ShaderRecompiler::IR::DescriptorBindingKind;
+namespace IR = ShaderRecompiler::IR;
+
+constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
+// Per-loop iteration budget of the generated MSL (0 iterations left: the loop is left). An endless
+// loop on the GPU can take the window server down with it.
+constexpr const char* LoopCap = "262144u";
+
+// What the pass over the module's words finds and rewrites.
+struct ModuleScan {
+	std::vector<uint32_t> words;
+	std::vector<uint32_t> written_vars;   // variables (or 0xffffffff: a BDA pointer) stored to
+	std::vector<uint32_t> image_read;     // image variables read (OpImageRead, atomics)
+	bool                  has_discard = false;
+	bool                  has_array_length = false;
+	bool                  exact = false; // NoContraction was there (stripped: the text says so)
+	bool                  array_values = false; // whole arrays are copied: no native C arrays
+	std::string           error;
+};
+
+constexpr uint32_t BdaVar = 0xffffffffu;
+
+ModuleScan ScanModule(std::span<const uint32_t> in, bool unchecked, bool vertex) {
+	ModuleScan s;
+	if (in.size() < 5 || in[0] != spv::MagicNumber) {
+		s.error = "not SPIR-V";
+		return s;
+	}
+	std::unordered_map<uint32_t, uint32_t> base;      // pointer/image value -> variable
+	std::unordered_map<uint32_t, uint32_t> type_of;   // value -> type
+	std::unordered_map<uint32_t, uint32_t> ptr_class; // pointer type -> storage class
+	std::vector<uint32_t>                  bary;        // BaryCoord input variables
+	std::vector<uint32_t>                  array_types;
+	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
+	uint32_t                               bound     = in[3];
+	uint32_t                               big_id    = 0;
+	s.words.reserve(in.size() + 16);
+	s.words.insert(s.words.end(), in.begin(), in.begin() + 5);
+	const auto root = [&](uint32_t id) {
+		const auto f = base.find(id);
+		return f == base.end() ? 0u : f->second;
+	};
+	const auto note = [](std::vector<uint32_t>& list, uint32_t id) {
+		if (id != 0 && std::ranges::find(list, id) == list.end()) list.push_back(id);
+	};
+	const auto is_bda = [&](uint32_t ptr) {
+		const auto t = type_of.find(ptr);
+		if (t == type_of.end()) return false;
+		const auto c = ptr_class.find(t->second);
+		return c != ptr_class.end() && c->second == spv::StorageClassPhysicalStorageBuffer;
+	};
+	for (size_t i = 5; i < in.size();) {
+		const uint32_t count = in[i] >> 16u;
+		const auto     op    = static_cast<spv::Op>(in[i] & 0xffffu);
+		if (count == 0 || i + count > in.size()) {
+			s.error = "truncated SPIR-V";
+			return s;
+		}
+		const uint32_t* w = &in[i];
+		bool has_result = false, has_type = false;
+		spv::HasResultAndType(op, &has_result, &has_type);
+		if (has_result && has_type && count >= 3) {
+			type_of[w[2]] = w[1];
+			if (op != spv::OpConstantComposite && op != spv::OpConstantNull && op != spv::OpUndef &&
+			    std::ranges::find(array_types, w[1]) != array_types.end()) {
+				s.array_values = true;
+			}
+		}
+		const auto emit = [&](std::initializer_list<uint32_t> words) {
+			s.words.insert(s.words.end(), words);
+		};
+		const auto head = [](uint32_t n, spv::Op o) { return (n << 16u) | static_cast<uint32_t>(o); };
+		bool keep = true;
+		switch (op) {
+			case spv::OpTypeInt:
+				if (w[2] == 32 && w[3] == 0) uint_type = w[1];
+				break;
+			case spv::OpTypePointer: ptr_class[w[1]] = w[2]; break;
+			case spv::OpTypeArray: array_types.push_back(w[1]); break;
+			case spv::OpExtInst:
+				// Barycentrics at the centroid / a sample: Metal has them at the pixel only.
+				if (count >= 6 && w[4] >= 76u && w[4] <= 78u &&
+				    std::ranges::find(bary, w[5]) != bary.end()) {
+					emit({head(4, spv::OpLoad), w[1], w[2], w[5]});
+					keep = false;
+				}
+				break;
+			// Metal has no subgroups in vertex functions: each vertex is its own.
+			case spv::OpGroupNonUniformBallot:
+				if (vertex) {
+					const uint32_t bit = bound++;
+					emit({head(6, spv::OpSelect), uint_type, bit, w[4], u1, u0});
+					emit({head(7, spv::OpCompositeConstruct), w[1], w[2], bit, u0, u0, u0});
+					keep = false;
+				}
+				break;
+			case spv::OpGroupNonUniformBallotFindLSB:
+			case spv::OpGroupNonUniformBallotFindMSB:
+				if (vertex) {
+					emit({head(4, spv::OpCopyObject), w[1], w[2], u0});
+					keep = false;
+				}
+				break;
+			case spv::OpGroupNonUniformElect:
+				if (vertex) {
+					emit({head(5, spv::OpIEqual), w[1], w[2], u0, u0});
+					keep = false;
+				}
+				break;
+			case spv::OpGroupNonUniformIAdd:
+			case spv::OpGroupNonUniformUMin:
+			case spv::OpGroupNonUniformUMax:
+			case spv::OpGroupNonUniformBitwiseAnd:
+			case spv::OpGroupNonUniformBitwiseOr:
+				if (vertex && w[4] == spv::GroupOperationReduce) {
+					emit({head(4, spv::OpCopyObject), w[1], w[2], w[5]});
+					keep = false;
+				}
+				break;
+			case spv::OpGroupNonUniformBroadcastFirst:
+			case spv::OpGroupNonUniformShuffle:
+				if (vertex) {
+					emit({head(4, spv::OpCopyObject), w[1], w[2], w[4]});
+					keep = false;
+				}
+				break;
+			case spv::OpDecorate:
+				if (count == 4 && w[2] == spv::DecorationBuiltIn &&
+				    (w[3] == spv::BuiltInBaryCoordKHR || w[3] == spv::BuiltInBaryCoordNoPerspKHR)) {
+					bary.push_back(w[1]);
+				}
+				if (count == 4 && w[2] == spv::DecorationBuiltIn &&
+				    w[3] == spv::BuiltInSubgroupLocalInvocationId) {
+					lane_var = w[1];
+				}
+				if (count == 3 && w[2] == spv::DecorationNoContraction) {
+					keep    = false;
+					s.exact = true;
+				}
+				break;
+			case spv::OpVariable: base[w[2]] = w[2]; break;
+			case spv::OpAccessChain:
+			case spv::OpInBoundsAccessChain:
+			case spv::OpCopyObject:
+			case spv::OpLoad:
+				if (op == spv::OpLoad && vertex && w[3] == lane_var && lane_var != 0) {
+					emit({head(4, spv::OpCopyObject), w[1], w[2], u0});
+					keep = false;
+				}
+				if (const auto r = root(w[3]); r != 0) base[w[2]] = r;
+				break;
+			case spv::OpImageTexelPointer:
+				if (const auto r = root(w[3]); r != 0) {
+					base[w[2]] = r;
+					note(s.image_read, r);
+				}
+				break;
+			case spv::OpImageRead:
+			case spv::OpImageSparseRead: note(s.image_read, root(w[3])); break;
+			case spv::OpImageWrite: note(s.written_vars, root(w[1])); break;
+			case spv::OpStore: note(s.written_vars, is_bda(w[1]) ? BdaVar : root(w[1])); break;
+			case spv::OpAtomicStore:
+				note(s.written_vars, is_bda(w[1]) ? BdaVar : root(w[1]));
+				break;
+			case spv::OpAtomicExchange:
+			case spv::OpAtomicCompareExchange:
+			case spv::OpAtomicIIncrement:
+			case spv::OpAtomicIDecrement:
+			case spv::OpAtomicIAdd:
+			case spv::OpAtomicISub:
+			case spv::OpAtomicSMin:
+			case spv::OpAtomicUMin:
+			case spv::OpAtomicSMax:
+			case spv::OpAtomicUMax:
+			case spv::OpAtomicAnd:
+			case spv::OpAtomicOr:
+			case spv::OpAtomicXor:
+				note(s.written_vars, is_bda(w[3]) ? BdaVar : root(w[3]));
+				break;
+			case spv::OpKill:
+			case spv::OpTerminateInvocation:
+			case spv::OpDemoteToHelperInvocation: s.has_discard = true; break;
+			case spv::OpFunction:
+				if (big_id == 0 && uint_type != 0) {
+					big_id = bound++;
+					u0     = bound++;
+					u1     = bound++;
+					emit({head(4, spv::OpConstant), uint_type, big_id, 0x40000000u});
+					emit({head(4, spv::OpConstant), uint_type, u0, 0u});
+					emit({head(4, spv::OpConstant), uint_type, u1, 1u});
+				}
+				break;
+			case spv::OpArrayLength:
+				s.has_array_length = true;
+				if (unchecked && big_id != 0) {
+					// A dword index is a byte address >> 2: always below 2^30.
+					emit({head(4, spv::OpCopyObject), w[1], w[2], big_id});
+					keep = false;
+				}
+				break;
+			default: break;
+		}
+		if (keep) s.words.insert(s.words.end(), w, w + count);
+		i += count;
+	}
+	s.words[3] = bound;
+	if (unchecked) s.has_array_length = false;
+	return s;
+}
+
+spv::ExecutionModel Model(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Pixel: return spv::ExecutionModelFragment;
+		case ShaderType::Compute: return spv::ExecutionModelGLCompute;
+		case ShaderType::Mesh: return spv::ExecutionModelMeshEXT;
+		default: return spv::ExecutionModelVertex;
+	}
+}
+
+// Iteration budgets: every loop statement SPIRV-Cross wrote gets a counter. Line based: the loop
+// keyword starts a line and its "{" is the next line (the form SPIRV-Cross writes).
+std::string CapLoops(const std::string& in) {
+	std::string out;
+	out.reserve(in.size() + in.size() / 16);
+	uint32_t n       = 0;
+	bool     pending = false;
+	size_t   pos     = 0;
+	while (pos < in.size()) {
+		auto end = in.find('\n', pos);
+		if (end == std::string::npos) end = in.size();
+		std::string_view line(in.data() + pos, end - pos);
+		auto             first = line.find_first_not_of(" \t");
+		const auto       body  = first == std::string_view::npos ? std::string_view() : line.substr(first);
+		if (pending && body == "{") {
+			out.append(line);
+			out += "\n";
+			out.append(first + 4, ' ');
+			out += "if (++psm_loop" + std::to_string(n) + " > " + LoopCap + ") break;\n";
+			pending = false;
+			pos     = end + 1;
+			continue;
+		}
+		pending = false;
+		// "while (x);" ends a do loop: not a statement of its own.
+		const bool loop = (body.starts_with("for (") || body.starts_with("while (") || body == "do") &&
+		                  !body.ends_with(";");
+		// The helper templates above the entry point have fixed bounds and no indentation.
+		if (loop && first >= 4 && body.find("uint i = ") == std::string_view::npos) {
+			++n;
+			out.append(first, ' ');
+			out += "uint psm_loop" + std::to_string(n) + " = 0u;\n";
+			pending = true;
+		}
+		out.append(line);
+		out += "\n";
+		pos = end + 1;
+	}
+	return out;
+}
+
+uint32_t ArrayCount(const spirv_cross::SPIRType& type) {
+	if (type.array.empty()) return 1;
+	return type.array_size_literal.back() ? std::max<uint32_t>(type.array.back(), 1u) : 1u;
+}
+
+OutputType Component(const spirv_cross::SPIRType& type) {
+	switch (type.basetype) {
+		case spirv_cross::SPIRType::Int: return OutputType::Sint;
+		case spirv_cross::SPIRType::UInt: return OutputType::Uint;
+		default: return OutputType::Float;
+	}
+}
+
+} // namespace
+
+MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags) {
+	MslResult  result;
+	const auto model = Model(stage);
+	auto       scan  = ScanModule(spirv, (flags & ShaderFlagUnchecked) != 0,
+	                             model == spv::ExecutionModelVertex);
+	if (!scan.error.empty()) {
+		result.error = scan.error;
+		return result;
+	}
+	try {
+		spirv_cross::CompilerMSL compiler(std::move(scan.words));
+
+		auto common                   = compiler.get_common_options();
+		common.vertex.fixup_clipspace = (flags & ShaderFlagFixupClipSpace) != 0;
+		common.vertex.flip_vert_y     = (flags & ShaderFlagFlipY) != 0;
+		compiler.set_common_options(common);
+
+		auto options     = compiler.get_msl_options();
+		options.platform = spirv_cross::CompilerMSL::Options::macOS;
+		options.set_msl_version(3, 2);
+		options.argument_buffers      = true;
+		options.argument_buffers_tier = spirv_cross::CompilerMSL::Options::ArgumentBuffersTier::Tier2;
+		options.force_active_argument_buffer_resources = true;
+		options.force_native_arrays                    = !scan.array_values;
+		options.enable_clip_distance_user_varying      = false;
+		options.fixed_subgroup_size = model == spv::ExecutionModelVertex ? 0 : 32;
+		options.buffer_size_buffer_index               = 3;
+		options.swizzle_buffer_index                   = 4;
+		options.indirect_params_buffer_index           = 5;
+		compiler.set_msl_options(options);
+
+		auto&      refl      = result.refl;
+		const auto resources = compiler.get_shader_resources();
+		refl.stage           = stage;
+
+		struct Item {
+			uint32_t  set = 0, binding = 0, count = 0, id = 0;
+			SlotClass cls = SlotClass::Buffer;
+			spirv_cross::SPIRType::BaseType base = spirv_cross::SPIRType::Struct;
+		};
+		std::vector<Item> items;
+		const auto add = [&](const auto& list, SlotClass cls, spirv_cross::SPIRType::BaseType base) {
+			for (const auto& r: list) {
+				Item item;
+				item.set     = compiler.get_decoration(r.id, spv::DecorationDescriptorSet);
+				item.binding = compiler.get_decoration(r.id, spv::DecorationBinding);
+				item.count   = ArrayCount(compiler.get_type(r.type_id));
+				item.id      = r.id;
+				item.cls     = cls;
+				item.base    = base;
+				items.push_back(item);
+			}
+		};
+		add(resources.storage_buffers, SlotClass::Buffer, spirv_cross::SPIRType::Struct);
+		add(resources.uniform_buffers, SlotClass::Buffer, spirv_cross::SPIRType::Struct);
+		add(resources.separate_images, SlotClass::Texture, spirv_cross::SPIRType::Image);
+		add(resources.storage_images, SlotClass::StorageTexture, spirv_cross::SPIRType::Image);
+		add(resources.separate_samplers, SlotClass::Sampler, spirv_cross::SPIRType::Sampler);
+		std::ranges::stable_sort(items, {}, [](const Item& i) {
+			return (uint64_t {i.set} << 32u) | i.binding;
+		});
+
+		uint32_t slot = 0;
+		std::map<uint32_t, uint32_t> slot_of; // set 0 binding -> first slot
+		for (const auto& item: items) {
+			if (item.set != 0) {
+				refl.uses_bindless = true;
+				result.error       = "bindless set";
+				return result;
+			}
+			const auto kind  = static_cast<Kind>(item.binding % KindCount);
+			const bool alias = slot_of.contains(item.binding); // buffers_u8 ... of `buffers`
+			if (!alias) {
+				slot_of[item.binding] = slot;
+				refl.bindings.push_back({kind, item.cls, static_cast<uint16_t>(slot),
+				                         static_cast<uint16_t>(item.count)});
+				spirv_cross::MSLResourceBinding b;
+				b.stage       = model;
+				b.basetype    = item.base;
+				b.desc_set    = 0;
+				b.binding     = item.binding;
+				b.count       = item.count;
+				b.msl_buffer  = slot;
+				b.msl_texture = slot;
+				b.msl_sampler = slot;
+				compiler.add_msl_resource_binding(b);
+				slot += item.count;
+			}
+			if (item.cls == SlotClass::StorageTexture &&
+			    std::ranges::find(scan.image_read, item.id) == scan.image_read.end()) {
+				compiler.set_decoration(item.id, spv::DecorationNonReadable);
+			}
+			if (std::ranges::find(scan.written_vars, item.id) != scan.written_vars.end() &&
+			    kind != Kind::MipStats && kind != Kind::FaultBuffer) {
+				refl.writes_memory = true;
+			}
+			if (kind == Kind::BdaPagetable) refl.uses_bda = true;
+		}
+		if (std::ranges::find(scan.written_vars, BdaVar) != scan.written_vars.end()) {
+			refl.writes_memory = true;
+		}
+		if (scan.has_array_length) {
+			refl.sizes_slot = static_cast<int16_t>(slot);
+			spirv_cross::MSLResourceBinding b;
+			b.stage      = model;
+			b.basetype   = spirv_cross::SPIRType::UInt;
+			b.desc_set   = 0;
+			b.binding    = spirv_cross::kBufferSizeBufferBinding;
+			b.count      = 1;
+			b.msl_buffer = slot;
+			compiler.add_msl_resource_binding(b);
+			slot++;
+		}
+		refl.slot_count = static_cast<uint16_t>(slot);
+		{
+			spirv_cross::MSLResourceBinding b;
+			b.stage      = model;
+			b.basetype   = spirv_cross::SPIRType::Struct;
+			b.desc_set   = 0;
+			b.binding    = spirv_cross::kArgumentBufferBinding;
+			b.count      = 1;
+			b.msl_buffer = ArgsBufferIndex;
+			compiler.add_msl_resource_binding(b);
+			b.desc_set   = spirv_cross::kPushConstDescSet;
+			b.binding    = spirv_cross::kPushConstBinding;
+			b.msl_buffer = PushBufferIndex;
+			compiler.add_msl_resource_binding(b);
+		}
+		refl.uses_push   = !resources.push_constant_buffers.empty();
+		refl.has_discard = scan.has_discard;
+
+		const auto& entry = compiler.get_entry_points_and_stages().front();
+		const auto& modes = compiler.get_execution_mode_bitset();
+		refl.early_tests  = modes.get(spv::ExecutionModeEarlyFragmentTests);
+		refl.writes_depth = modes.get(spv::ExecutionModeDepthReplacing);
+		if (stage == ShaderType::Compute || stage == ShaderType::Mesh) {
+			for (uint32_t i = 0; i < 3; i++) {
+				refl.workgroup[i] =
+				    std::max(compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, i), 1u);
+			}
+		}
+		if (stage == ShaderType::Mesh) {
+			refl.mesh_vertices = compiler.get_execution_mode_argument(spv::ExecutionModeOutputVertices);
+			refl.mesh_primitives =
+			    compiler.get_execution_mode_argument(spv::ExecutionModeOutputPrimitivesEXT);
+		}
+		if (model == spv::ExecutionModelVertex) {
+			for (const auto& in: resources.stage_inputs) {
+				const auto location = compiler.get_decoration(in.id, spv::DecorationLocation);
+				if (location < 32) {
+					refl.attributes |= 1u << location;
+					refl.attribute_type[location] = Component(compiler.get_type(in.base_type_id));
+				}
+			}
+		}
+		if (stage == ShaderType::Pixel) {
+			for (const auto& out: resources.stage_outputs) {
+				const auto location = compiler.get_decoration(out.id, spv::DecorationLocation);
+				if (location < 8) {
+					refl.color_type[location] = Component(compiler.get_type(out.base_type_id));
+				}
+				if (compiler.has_decoration(out.id, spv::DecorationIndex) &&
+				    compiler.get_decoration(out.id, spv::DecorationIndex) == 1) {
+					refl.dual_source = true;
+				}
+			}
+		}
+
+		compiler.rename_entry_point(entry.name, "main0", entry.execution_model);
+		std::string msl = CapLoops(compiler.compile());
+		if (scan.exact) {
+			// NoContraction: the exact programs (vertex positions) are compiled uncontracted as a
+			// whole instead of through SPIRV-Cross's optnone helper functions.
+			msl.insert(0, "#pragma METAL fp contract(off)\n");
+		}
+		result.msl = std::move(msl);
+		result.ok  = true;
+	} catch (const std::exception& e) {
+		result.error = e.what();
+	}
+	return result;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Reflection bytes
+
+namespace {
+
+template <typename T>
+void Put(std::vector<uint8_t>& out, const T& value) {
+	const auto* p = reinterpret_cast<const uint8_t*>(&value);
+	out.insert(out.end(), p, p + sizeof(T));
+}
+
+struct Reader {
+	std::span<const uint8_t> bytes;
+	size_t                   at = 0;
+	bool                     ok = true;
+	template <typename T>
+	void Get(T& value) {
+		if (!ok || bytes.size() - at < sizeof(T)) {
+			ok = false;
+			return;
+		}
+		std::memcpy(&value, bytes.data() + at, sizeof(T));
+		at += sizeof(T);
+	}
+};
+
+// Everything but the vectors.
+template <typename Refl, typename Visit>
+void VisitPlain(Refl& r, Visit&& visit) {
+	visit(r.stage);
+	visit(r.slot_count);
+	visit(r.sizes_slot);
+	visit(r.uses_push);
+	visit(r.uses_bindless);
+	visit(r.uses_bda);
+	visit(r.writes_memory);
+	visit(r.early_tests);
+	visit(r.writes_depth);
+	visit(r.has_discard);
+	for (auto& v: r.workgroup) visit(v);
+	visit(r.attributes);
+	for (auto& v: r.attribute_type) visit(v);
+	for (auto& v: r.color_type) visit(v);
+	visit(r.dual_source);
+	visit(r.mesh_vertices);
+	visit(r.mesh_primitives);
+}
+
+} // namespace
+
+std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl) {
+	std::vector<uint8_t> out;
+	VisitPlain(refl, [&](const auto& v) { Put(out, v); });
+	Put(out, static_cast<uint32_t>(refl.bindings.size()));
+	for (const auto& b: refl.bindings) {
+		Put(out, b.kind);
+		Put(out, b.cls);
+		Put(out, b.slot);
+		Put(out, b.count);
+	}
+	return out;
+}
+
+bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
+	Reader r {bytes};
+	VisitPlain(refl, [&](auto& v) { r.Get(v); });
+	uint32_t count = 0;
+	r.Get(count);
+	if (!r.ok || count > KindCount) return false;
+	refl.bindings.resize(count);
+	for (auto& b: refl.bindings) {
+		r.Get(b.kind);
+		r.Get(b.cls);
+		r.Get(b.slot);
+		r.Get(b.count);
+	}
+	return r.ok && r.at == bytes.size();
+}
+
+} // namespace Libs::Graphics::Psm

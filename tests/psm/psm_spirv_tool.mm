@@ -1,0 +1,165 @@
+// psm_spirv_tool: offline check of the psm shader converter (graphics/psm/psm_spirv.h).
+//   psm_spirv_tool <dir|file.spv>... [--out DIR (write .metal)] [--flags N] [--jobs N] [--no-compile]
+//                  [--pipelines (also build compute pipeline states)] [--max-words N]
+// Every .spv -> MSL -> newLibraryWithSource on the local GPU; prints the pass count and the reasons
+// of the failures by count. Local shader dumps only; nothing it writes belongs in git.
+#include "graphics/psm/psm_spirv.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Libs::Graphics;
+namespace fs = std::filesystem;
+
+namespace {
+
+ShaderType StageOf(const std::vector<uint32_t>& w) {
+	for (size_t i = 5; i < w.size() && (w[i] >> 16u) != 0; i += w[i] >> 16u) {
+		if ((w[i] & 0xffffu) == 15u) { // OpEntryPoint
+			switch (w[i + 1]) {
+				case 0: return ShaderType::Vertex;
+				case 4: return ShaderType::Pixel;
+				case 5: return ShaderType::Compute;
+				case 5365: return ShaderType::Mesh;
+				default: return ShaderType::Unknown;
+			}
+		}
+	}
+	return ShaderType::Unknown;
+}
+
+std::string FirstError(const std::string& text) {
+	auto at = text.find("error:");
+	if (at == std::string::npos) at = 0;
+	auto line = text.substr(at, text.find('\n', at) - at);
+	for (auto& c: line) {
+		if (c >= '0' && c <= '9') c = '#';
+	}
+	return line.substr(0, 160);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	std::vector<fs::path> files;
+	std::string           out;
+	uint32_t              flags = 0, jobs = 2, math = 1;
+	uint64_t              max_words = 0;
+	bool                  compile = true, pipelines = false;
+	for (int i = 1; i < argc; i++) {
+		const std::string a = argv[i];
+		if (a == "--out" && i + 1 < argc) out = argv[++i];
+		else if (a == "--flags" && i + 1 < argc) flags = std::strtoul(argv[++i], nullptr, 0);
+		else if (a == "--jobs" && i + 1 < argc) jobs = std::strtoul(argv[++i], nullptr, 0);
+		else if (a == "--math" && i + 1 < argc) math = std::strtoul(argv[++i], nullptr, 0);
+		else if (a == "--max-words" && i + 1 < argc) max_words = std::strtoull(argv[++i], nullptr, 0);
+		else if (a == "--no-compile") compile = false;
+		else if (a == "--pipelines") pipelines = true;
+		else if (fs::is_directory(a)) {
+			for (const auto& e: fs::directory_iterator(a)) {
+				if (e.path().extension() == ".spv") files.push_back(e.path());
+			}
+		} else files.push_back(a);
+	}
+	std::ranges::sort(files);
+	if (!out.empty()) fs::create_directories(out);
+	id<MTLDevice>      device = MTLCreateSystemDefaultDevice();
+	std::atomic<size_t> next {0}, passed {0}, skipped {0};
+	std::atomic<uint64_t> convert_ns {0}, compile_ns {0};
+	std::mutex         mutex;
+	std::map<std::string, std::vector<std::string>> failures;
+	const auto work = [&] {
+		for (size_t i; (i = next++) < files.size();) @autoreleasepool {
+			std::ifstream         in(files[i], std::ios::binary);
+			std::string           bytes((std::istreambuf_iterator<char>(in)), {});
+			std::vector<uint32_t> words(bytes.size() / 4);
+			std::memcpy(words.data(), bytes.data(), words.size() * 4);
+			if (max_words != 0 && words.size() > max_words) {
+				skipped++;
+				continue;
+			}
+			const auto name  = files[i].stem().string();
+			const auto stage = StageOf(words);
+			const auto fail  = [&](const std::string& why) {
+				std::scoped_lock lock(mutex);
+				failures[why].push_back(name);
+			};
+			const auto t0 = std::chrono::steady_clock::now();
+			auto       r  = Psm::SpirvToMsl(words, stage, flags);
+			const auto t1 = std::chrono::steady_clock::now();
+			convert_ns += (t1 - t0).count();
+			if (!r.ok) {
+				fail("convert: " + r.error);
+				continue;
+			}
+			Psm::ShaderReflection back;
+			if (!Psm::DecodeReflection(Psm::EncodeReflection(r.refl), back) ||
+			    back.bindings.size() != r.refl.bindings.size() || back.slot_count != r.refl.slot_count) {
+				fail("reflection codec");
+				continue;
+			}
+			if (!out.empty()) {
+				std::ofstream o(fs::path(out) / (name + ".metal"), std::ios::binary);
+				o << r.msl;
+			}
+			if (!compile) {
+				passed++;
+				continue;
+			}
+			MTLCompileOptions* options = [MTLCompileOptions new];
+			options.languageVersion    = MTLLanguageVersion3_2;
+			options.mathMode           = static_cast<MTLMathMode>(math);
+			options.preserveInvariance = YES;
+			NSError* error             = nil;
+			id<MTLLibrary> library = [device newLibraryWithSource:@(r.msl.c_str()) options:options error:&error];
+			compile_ns += (std::chrono::steady_clock::now() - t1).count();
+			if (library == nil) {
+				const std::string text = error.localizedDescription.UTF8String;
+				fail("msl: " + FirstError(text));
+				if (!out.empty()) {
+					std::ofstream o(fs::path(out) / (name + ".err"), std::ios::binary);
+					o << text;
+				}
+				continue;
+			}
+			if (pipelines && stage == ShaderType::Compute) {
+				id<MTLComputePipelineState> p =
+				    [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"]
+				                                          error:&error];
+				if (p == nil) {
+					fail(std::string("pipeline: ") + error.localizedDescription.UTF8String);
+					continue;
+				}
+			}
+			passed++;
+		}
+	};
+	std::vector<std::thread> threads;
+	for (uint32_t t = 0; t < std::max(jobs, 1u); t++) threads.emplace_back(work);
+	for (auto& t: threads) t.join();
+	std::vector<std::pair<std::string, std::vector<std::string>>> sorted(failures.begin(), failures.end());
+	std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.size() > b.second.size(); });
+	for (const auto& [why, names]: sorted) {
+		std::printf("%5zu  %s\n       e.g.", names.size(), why.c_str());
+		for (size_t i = 0; i < std::min<size_t>(names.size(), 4); i++) std::printf(" %s", names[i].c_str());
+		std::printf("\n");
+	}
+	std::printf("%zu/%zu pass (%zu skipped), convert %.2f ms avg, compile %.1f ms avg\n", passed.load(), files.size(),
+	            skipped.load(), double(convert_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)),
+	            double(compile_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)));
+	return sorted.empty() ? 0 : 1;
+}
