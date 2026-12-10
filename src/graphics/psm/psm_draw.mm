@@ -741,7 +741,10 @@ bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runt
 int64_t NativeMeshIndirect() {
 	// 1 is not available: two runs had a GPU fault at the first indirect mesh draw whose record the
 	// CPU had not waited for (one of them without this path), and the reason is not known yet.
-	static const int64_t mode = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 2 ? 2 : 0;
+	static const int64_t mode = [] {
+		const auto value = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0);
+		return value == 2 || value == 3 ? value : int64_t {0};
+	}();
 	return mode;
 }
 
@@ -803,6 +806,62 @@ void CheckMeshIndirect(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bo
 		slot.tick  = Sync::CurrentTick();
 		slot.frame = frame;
 	}
+}
+
+// Mode 3: the GPU converts the record into a slot of its address, behind whatever wrote it; the draw
+// is a direct one with the newest result the GPU is done with, one or two frames old.
+enum class DelayedRecord : uint8_t { Cpu, Nothing, Draw }; // Cpu: the caller reads the record
+DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
+                              uint64_t frame, bool copy, DrawArgs& direct) {
+	struct Record {
+		DelayedRing   ring;
+		id<MTLBuffer> buffer = nil; // DelayedRing::Size results
+	};
+	static std::unordered_map<uint64_t, Record> records;
+	static uint64_t                             drawn = 0, nothing = 0;
+	static constexpr uint32_t Stride = 256;
+	// Records of ever new addresses would never have a result.
+	if (!records.contains(args.args_addr) && records.size() >= 16) {
+		return DelayedRecord::Cpu;
+	}
+	auto& record = records[args.args_addr];
+	if (record.buffer == nil) {
+		record.buffer = [Device() newBufferWithLength:Stride * DelayedRing::Size
+		                                      options:MTLResourceStorageModeShared |
+		                                              MTLResourceHazardTrackingModeUntracked];
+		if (record.buffer == nil) {
+			return DelayedRecord::Cpu;
+		}
+		Memory::AddResident(record.buffer);
+	}
+	const auto done   = [](uint64_t tick) { return Sync::IsFree(tick); };
+	const int  newest = record.ring.Newest(frame, done);
+	uint32_t   out[10] {};
+	if (newest >= 0) {
+		std::memcpy(out, static_cast<const uint8_t*>(record.buffer.contents) + Stride * newest,
+		            sizeof(out));
+	}
+	if (copy) {
+		const int  slot   = record.ring.Writable(newest, done);
+		const auto source = Memory::Resolve(args.args_addr, indexed ? 20 : 16);
+		if (slot >= 0 && source) {
+			Sync::NoteGpuRead(args.args_addr, indexed ? 20 : 16);
+			if (EncodeMeshIndirect(source.buffer, source.offset, MeshInputs(mesh, args, indexed),
+			                       record.buffer, Stride * static_cast<uint32_t>(slot))) {
+				record.ring.Written(slot, Sync::CurrentTick(), frame);
+			}
+		}
+	}
+	const bool draws = newest >= 0 && DirectMeshDraw(out, args, direct);
+	(draws ? drawn : nothing)++;
+	if (drawn + nothing <= 16 || (drawn + nothing) % 2000u == 0) {
+		PSM_LOG("delayed mesh record f%llu 0x%llx: %s, groups %u x%u count %u (%llu drawn, %llu not)",
+		        static_cast<unsigned long long>(frame),
+		        static_cast<unsigned long long>(args.args_addr),
+		        newest < 0 ? "no result yet" : (draws ? "drawn" : "empty"), out[0], out[1], out[4],
+		        static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(nothing));
+	}
+	return draws ? DelayedRecord::Draw : DelayedRecord::Nothing;
 }
 
 // NPS5_PSM_DRAWPROF=1: where a draw's CPU time goes, one line every 300 frames.
@@ -932,8 +991,20 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 			return true;
 		}
 		// NPS5_PSM_NATIVE_MESH_INDIRECT: 1 converts the record on the GPU, 2 only checks what that
-		// gives (logged; the draw itself takes the CPU path), 0 (default: a GPU hang was seen in a
-		// build that had it on) leaves it all to the CPU.
+		// gives (logged; the draw itself takes the CPU path), 3 draws with the record of one or two
+		// frames ago, 0 (default: a GPU hang was seen in a build that had 1 on) leaves it all to the
+		// CPU.
+		if (NativeMeshIndirect() == 3 && args.max_count == 1 && args.count_addr == 0 &&
+		    FinishMeshStage(vertex_info)) {
+			DrawArgs direct;
+			switch (DelayedMeshDraw(vertex_info.mesh, args, indexed, d.frame, target_filter == ~0u,
+			                        direct)) {
+				case DelayedRecord::Cpu: return false;
+				case DelayedRecord::Nothing: return true;
+				case DelayedRecord::Draw:
+					return DrawImpl(ctx, ucfg, shaders, direct, target_filter, split);
+			}
+		}
 		if (NativeMeshIndirect() != 1 || args.max_count != 1 || args.count_addr != 0) {
 			if (NativeMeshIndirect() == 2 && args.max_count == 1 && FinishMeshStage(vertex_info)) {
 				CheckMeshIndirect(vertex_info.mesh, args, indexed, d.frame);

@@ -121,4 +121,76 @@ PSM_TEST(pipeline_budget) {
 	PSM_CHECK(budget.MustWait(3840, 2160, true));
 }
 
+PSM_TEST(a_draw_takes_the_newest_result_the_gpu_is_done_with) {
+	DelayedRing ring;
+	uint64_t    gpu  = 0; // the newest completed tick
+	const auto  done = [&](uint64_t tick) { return tick <= gpu; };
+	// Nothing written, or nothing completed: no draw.
+	PSM_CHECK(ring.Newest(100, done) == -1);
+	const int first = ring.Writable(-1, done);
+	PSM_CHECK(first >= 0);
+	ring.Written(first, 10, 100);
+	PSM_CHECK(ring.Newest(100, done) == -1);
+	gpu = 9;
+	PSM_CHECK(ring.Newest(101, done) == -1);
+	// Frame 100's result is used while frame 101's is with the GPU.
+	const int second = ring.Writable(-1, done);
+	PSM_CHECK(second >= 0 && second != first);
+	ring.Written(second, 11, 101);
+	gpu = 10;
+	PSM_CHECK(ring.Newest(102, done) == first);
+	gpu = 11;
+	PSM_CHECK(ring.Newest(102, done) == second);
+	// An old result is not used: the draw was away in between.
+	PSM_CHECK(ring.Newest(101 + DelayedRing::MaxAge, done) == second);
+	PSM_CHECK(ring.Newest(102 + DelayedRing::MaxAge, done) == -1);
+}
+
+PSM_TEST(a_result_in_use_is_not_written) {
+	DelayedRing ring;
+	uint64_t    gpu  = 0;
+	const auto  done = [&](uint64_t tick) { return tick <= gpu; };
+	// Far behind: every slot is with the GPU, so there is no copy.
+	for (uint64_t tick = 1; tick <= DelayedRing::Size; tick++) {
+		const int slot = ring.Writable(ring.Newest(tick, done), done);
+		PSM_CHECK(slot >= 0);
+		ring.Written(slot, tick, tick);
+	}
+	PSM_CHECK(ring.Writable(ring.Newest(5, done), done) == -1);
+	// The first completes: it is the newest result, and stays.
+	gpu = 1;
+	const int newest = ring.Newest(5, done);
+	PSM_CHECK(newest >= 0 && ring.Writable(newest, done) == -1);
+	// A hundred frames, the GPU two behind: always a result, always a place for the copy.
+	gpu = DelayedRing::Size;
+	for (uint64_t frame = DelayedRing::Size + 1; frame < 100; frame++) {
+		gpu             = frame - 2;
+		const int use   = ring.Newest(frame, done);
+		const int write = ring.Writable(use, done);
+		PSM_CHECK(use >= 0 && write >= 0 && use != write);
+		ring.Written(write, frame, frame);
+	}
+}
+
+PSM_TEST(a_converted_record_becomes_a_direct_draw) {
+	DrawArgs indirect, direct;
+	indirect.kind       = DrawArgs::Kind::IndexedIndirect;
+	indirect.index_type = 1;
+	const uint32_t record[10] = {4, 2, 1, 0, 300, 0xfffffff9u, 3, 4, 0x18, 6};
+	PSM_CHECK(DirectMeshDraw(record, indirect, direct));
+	PSM_CHECK(direct.kind == DrawArgs::Kind::Indexed && direct.index_count == 300 &&
+	          direct.instance_count == 2 && direct.index_addr == 0x600000018ull);
+	PSM_CHECK(direct.base_vertex == -7 && direct.first_instance == 3 && direct.index_type == 1 &&
+	          direct.offsets_from_args && direct.args_addr == 0);
+	indirect.kind = DrawArgs::Kind::AutoIndirect;
+	PSM_CHECK(DirectMeshDraw(record, indirect, direct));
+	PSM_CHECK(direct.kind == DrawArgs::Kind::Auto && direct.first_vertex == 0xfffffff9u &&
+	          direct.index_addr == 0);
+	// A refused or never written record.
+	const uint32_t zero[10] {};
+	PSM_CHECK(!DirectMeshDraw(zero, indirect, direct));
+	const uint32_t refused[10] = {0, 0, 1, 0, 0xffffffffu};
+	PSM_CHECK(!DirectMeshDraw(refused, indirect, direct));
+}
+
 PSM_TEST_MAIN()

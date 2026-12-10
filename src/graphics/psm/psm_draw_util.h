@@ -5,6 +5,7 @@
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_draw.h"
 
 #include <algorithm>
 #include <cmath>
@@ -189,6 +190,72 @@ inline bool CornersCoverClipSpace(const float* x, const float* y, uint32_t count
 		}
 	}
 	return false;
+}
+
+// Which of a few GPU-written copies of an indirect record a draw uses: the newest one the GPU is done
+// with, so that nothing waits. done(tick): the GPU has completed that tick.
+class DelayedRing {
+public:
+	static constexpr uint32_t Size   = 4;
+	static constexpr uint64_t MaxAge = 8; // frames: an older copy is of another time, not of this draw
+
+	// The copy for a draw of this frame; -1: none (the draw is left out).
+	template <class Done>
+	[[nodiscard]] int Newest(uint64_t frame, Done done) const {
+		int best = -1;
+		for (uint32_t i = 0; i < Size; i++) {
+			const auto& slot = m_slots[i];
+			if (slot.serial != 0 && done(slot.tick) && frame - slot.frame <= MaxAge &&
+			    (best < 0 || slot.serial > m_slots[best].serial)) {
+				best = static_cast<int>(i);
+			}
+		}
+		return best;
+	}
+	// Where the next copy goes: never a slot still with the GPU, nor `keep` (Newest's). -1: none.
+	template <class Done>
+	[[nodiscard]] int Writable(int keep, Done done) const {
+		int best = -1;
+		for (uint32_t i = 0; i < Size; i++) {
+			const auto& slot = m_slots[i];
+			if (static_cast<int>(i) != keep && (slot.serial == 0 || done(slot.tick)) &&
+			    (best < 0 || slot.serial < m_slots[best].serial)) {
+				best = static_cast<int>(i);
+			}
+		}
+		return best;
+	}
+	void Written(int slot, uint64_t tick, uint64_t frame) { m_slots[slot] = {tick, frame, ++m_serial}; }
+
+private:
+	struct Slot {
+		uint64_t tick = 0, frame = 0, serial = 0; // serial 0: never written
+	};
+	Slot     m_slots[Size];
+	uint64_t m_serial = 0;
+};
+
+// The direct draw of a converted record (psm_ngg.h ConvertMeshRecord); false: it draws nothing.
+inline bool DirectMeshDraw(const uint32_t out[10], const DrawArgs& indirect, DrawArgs& direct) {
+	if (out[0] == 0 || out[1] == 0 || out[4] == 0) {
+		return false;
+	}
+	const bool indexed = indirect.kind == DrawArgs::Kind::IndexedIndirect;
+	direct             = {};
+	direct.kind        = indexed ? DrawArgs::Kind::Indexed : DrawArgs::Kind::Auto;
+	direct.index_count = out[4];
+	direct.instance_count = out[1];
+	if (indexed) {
+		direct.index_addr  = uint64_t {out[8]} | (uint64_t {out[9]} << 32u);
+		direct.base_vertex = static_cast<int32_t>(out[5]);
+		direct.index_type  = indirect.index_type;
+	} else {
+		direct.first_vertex = out[5];
+	}
+	direct.first_instance             = out[6];
+	direct.offsets_from_args          = true;
+	direct.render_target_slice_offset = indirect.render_target_slice_offset;
+	return true;
 }
 
 } // namespace Libs::Graphics::Psm
