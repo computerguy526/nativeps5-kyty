@@ -74,6 +74,7 @@ void NoteDrawEncoded(const PassInfo& pass);
 
 struct PassCounters {
 	uint64_t passes = 0, continued = 0, merged_subset = 0; // draws kept in a pass with more targets
+	uint64_t no_target_passes = 0, no_target_draws = 0; // passes without attachments, their draws
 	uint64_t predicted = 0, mispredicted = 0;              // passes begun with the next pass's targets
 	uint64_t ends[static_cast<int>(EndReason::Count)] {};
 	uint64_t loads = 0, clears = 0, dont_care = 0; // attachments by load action

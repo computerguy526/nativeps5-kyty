@@ -370,16 +370,8 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 		}
 	}
 	if (pass.color_mask == 0 && !pass.depth.bound) {
-		// Nothing attached (a pixel shader with storage writes only): the area is the scissors'.
-		const auto& v = hw.GetScreenViewport();
-		pass.width    = static_cast<uint32_t>(std::clamp(
-            std::min({v.screen_scissor_right, v.generic_scissor_right, v.window_scissor_right}), 1,
-            16384));
-		pass.height   = static_cast<uint32_t>(std::clamp(
-            std::min({v.screen_scissor_bottom, v.generic_scissor_bottom, v.window_scissor_bottom}), 1,
-            16384));
-		pass.layers   = 1;
-		samples       = 1;
+		pass.width = pass.height = pass.layers = 1; // UseNoTargets gives it its area
+		samples                                = 1;
 	}
 	pass.formats.samples = static_cast<uint8_t>(std::max(samples, 1u));
 	pass.formats.layered = pass.layers > 1 ? 1 : 0;
@@ -391,6 +383,42 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 			pass.unsupported = why;
 		}
 	}
+}
+
+bool UseNoTargets(const HW::Context& hw, PassInfo& pass) {
+	static const bool enabled = EnvBool("NPS5_PSM_NO_TARGETS", true);
+	if (!enabled || pass.unsupported != nullptr || pass.color_mask != 0 || pass.depth.bound) {
+		return false;
+	}
+	// Every fragment lies inside the scissors and the viewport (primitives are clipped to it), so
+	// their far corner bounds the area: not 16384 x 16384 tiles for a 128 x 128 draw.
+	const auto& v     = hw.GetScreenViewport();
+	const auto& vp    = v.viewports[0];
+	int         right = std::min({v.screen_scissor_right, v.window_scissor_right,
+	                              v.generic_scissor_right});
+	int         bottom = std::min({v.screen_scissor_bottom, v.window_scissor_bottom,
+	                               v.generic_scissor_bottom});
+	if (v.window_offset_x != 0 || v.window_offset_y != 0) {
+		right  = v.screen_scissor_right; // the offset moves the other two
+		bottom = v.screen_scissor_bottom;
+	} else if (hw.GetScanModeControl().vport_scissor_enable) {
+		right  = std::min(right, vp.viewport_scissor_right);
+		bottom = std::min(bottom, vp.viewport_scissor_bottom);
+	}
+	const auto far_edge = [](float scale, float offset) {
+		const float edge = std::ceil(offset + std::fabs(scale));
+		return edge >= 1.0f && edge <= 16384.0f ? static_cast<int>(edge) : 16384;
+	};
+	right  = std::min(right, far_edge(vp.xscale, vp.xoffset));
+	bottom = std::min(bottom, far_edge(vp.yscale, vp.yoffset));
+
+	pass.width           = static_cast<uint32_t>(std::clamp(right, 1, 16384));
+	pass.height          = static_cast<uint32_t>(std::clamp(bottom, 1, 16384));
+	pass.layers          = 1;
+	pass.formats         = {};
+	pass.formats.samples = 1;
+	pass.no_targets      = true;
+	return true;
 }
 
 bool FullOverwriteState(const HW::Context& hw, const PassInfo& pass) {

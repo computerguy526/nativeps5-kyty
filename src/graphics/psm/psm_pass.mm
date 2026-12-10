@@ -102,6 +102,11 @@ std::unordered_map<const void*, ClearableTarget> g_clearable;
 bool CanContinue(const PassInfo& pass, EndReason& why) {
 	const auto& open = g_pass;
 	why              = EndReason::Targets;
+	if (pass.no_targets || open.requested.no_targets) {
+		// A draw without targets joins only a pass without any.
+		return pass.no_targets && open.requested.no_targets && MergeSubset() &&
+		       open.active.width >= pass.width && open.active.height >= pass.height;
+	}
 	if (open.active.width != pass.width || open.active.height != pass.height ||
 	    open.active.layers != pass.layers || open.active.formats.samples != pass.formats.samples) {
 		return false;
@@ -322,7 +327,8 @@ bool Contains(const PassInfo& big, const PassInfo& small) {
 // `pass` follows the open pass directly.
 void Learn(const PassInfo& pass) {
 	const auto& open = g_pass;
-	if (!Predict() || open.predicted || !Contains(pass, open.requested) ||
+	if (!Predict() || open.predicted || pass.no_targets || open.requested.no_targets ||
+	    !Contains(pass, open.requested) ||
 	    (!open.requested.depth.bound && (pass.depth.depth_clear || pass.depth.stencil_clear))) {
 		return;
 	}
@@ -339,7 +345,7 @@ void Learn(const PassInfo& pass) {
 // The set to begin for a draw with `pass`: true when it is bigger.
 bool PredictPass(const PassInfo& pass, uint64_t key, PassInfo& out) {
 	// A full list: what else the draw samples is not known.
-	if (!Predict() || pass.full_overwrite || g_sampled_count >= 32) {
+	if (!Predict() || pass.full_overwrite || pass.no_targets || g_sampled_count >= 32) {
 		return false;
 	}
 	const auto it = g_follow.find(key);
@@ -539,6 +545,9 @@ bool Begin(const PassInfo& pass) {
 	active.has_depth       = d.bound;
 	active.has_stencil     = d.bound && d.has_stencil;
 	g_counters.passes++;
+	if (pass.no_targets) {
+		g_counters.no_target_passes++;
+	}
 	return true;
 }
 
@@ -570,7 +579,9 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 		EndReason why = EndReason::Targets;
 		if (CanContinue(pass, why)) {
 			g_counters.continued++;
-			if (pass.color_mask != g_pass.active.color_mask ||
+			if (pass.no_targets) {
+				g_counters.no_target_draws++;
+			} else if (pass.color_mask != g_pass.active.color_mask ||
 			    pass.depth.bound != g_pass.active.has_depth) {
 				g_counters.merged_subset++;
 			}
@@ -598,6 +609,9 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	if (!Begin(predicted ? planned : pass)) {
 		g_pass = {};
 		return g_pass.active;
+	}
+	if (pass.no_targets) {
+		g_counters.no_target_draws++;
 	}
 	g_pass.requested     = pass;
 	g_pass.requested_key = key;
@@ -742,6 +756,10 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
 	       per(now.clears, last.clears), per(now.dont_care, last.dont_care),
 	       per(now.unstored, last.unstored));
+	if (now.no_target_draws != last.no_target_draws) {
+		append(" no targets: %.1f passes %.1f draws", per(now.no_target_passes, last.no_target_passes),
+		       per(now.no_target_draws, last.no_target_draws));
+	}
 	last = now;
 	return used;
 }

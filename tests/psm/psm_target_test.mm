@@ -514,6 +514,102 @@ PSM_TEST(pass_prediction) {
 	}));
 }
 
+PSM_TEST(no_targets_area) {
+	HW::Context hw;
+	auto        p = BuildPass(hw);
+	PSM_CHECK(p.Empty());
+	// The viewport bounds the default 16384 x 16384 scissors.
+	hw.SetViewportScaleOffset(0, 64, 64, -32, 32, 1, 0);
+	PSM_CHECK(UseNoTargets(hw, p) && !p.Empty() && p.no_targets);
+	PSM_EQ(p.width, 128u);
+	PSM_EQ(p.height, 64u);
+	PSM_EQ(p.formats.samples, 1);
+	PSM_EQ(p.formats.color[0] | p.formats.depth | p.formats.stencil, 0u);
+	hw.SetGenericScissor(0, 0, 100, 40, false);
+	p = BuildPass(hw);
+	PSM_CHECK(UseNoTargets(hw, p));
+	PSM_EQ(p.width, 100u);
+	PSM_EQ(p.height, 40u);
+	// Any target: an ordinary pass.
+	Set(hw, 0, Color(0x100000, 256, 256));
+	Masks(hw, 0xf);
+	p = BuildPass(hw);
+	PSM_CHECK(!UseNoTargets(hw, p) && !p.no_targets);
+	// The slots the program does not export to taken away: without targets again.
+	LimitColorSlots(p, 0);
+	PSM_CHECK(p.Empty() && UseNoTargets(hw, p) && p.width == 100u);
+	// A target that cannot be made is not this case.
+	p             = BuildPass(hw);
+	p.color_mask  = 0;
+	p.unsupported = "test";
+	PSM_CHECK(!UseNoTargets(hw, p) && p.Empty());
+}
+
+// Draws without attachments whose pixel shader counts its fragments in a buffer.
+PSM_TEST(no_targets_pass) {
+	id<MTLDevice> device = PsmTest::Device();
+	if (device == nil) {
+		return;
+	}
+	Reset();
+	id<MTLLibrary> lib = PsmTest::Library(
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "vertex float4 v(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2) * 2 - 1; return float4(p, 0.5, 1); }\n"
+	     "struct O { uint mask [[sample_mask]]; };\n"
+	     "fragment O f(device atomic_uint& n [[buffer(0)]]) { atomic_fetch_add_explicit(&n, 1, memory_order_relaxed); O o; o.mask = 1; return o; }\n");
+	MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction               = [lib newFunctionWithName:@"v"];
+	d.fragmentFunction             = [lib newFunctionWithName:@"f"];
+	NSError* error                 = nil;
+	id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:d error:&error];
+	PSM_CHECK(state != nil);
+	id<MTLBuffer> count  = PsmTest::Buffer(nullptr, 16);
+	const auto    before = GetPassCounters();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		hw.SetViewportScaleOffset(0, 64, 64, -64, 64, 1, 0);
+		auto p = BuildPass(hw);
+		PSM_CHECK(UseNoTargets(hw, p));
+		const auto draw = [&](const ActivePass& a, double size) {
+			[a.encoder setRenderPipelineState:state];
+			[a.encoder setViewport:(MTLViewport) {0, 0, size, size, 0, 1}];
+			[a.encoder setFragmentBuffer:count offset:0 atIndex:0];
+			[a.encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		};
+		const auto& a = BeginOrContinue(p);
+		PSM_CHECK(a.encoder != nil && a.new_pass && a.width == 128 && a.color_mask == 0 && !a.has_depth);
+		draw(a, 128);
+		// The same again: the same pass. A smaller one too; a bigger one is another pass.
+		draw(BeginOrContinue(p), 128);
+		PSM_EQ(g_begins, 1);
+		hw.SetViewportScaleOffset(0, 32, 32, -32, 32, 1, 0);
+		p = BuildPass(hw);
+		(void)UseNoTargets(hw, p);
+		draw(BeginOrContinue(p), 64);
+		PSM_EQ(g_begins, 1);
+		hw.SetViewportScaleOffset(0, 128, 128, -128, 128, 1, 0);
+		p = BuildPass(hw);
+		(void)UseNoTargets(hw, p);
+		draw(BeginOrContinue(p), 256);
+		PSM_EQ(g_begins, 2);
+		// A draw with a target ends it, and the one after does not join the target's pass.
+		Set(hw, 0, Color(0x1700000, 256, 256));
+		Masks(hw, 0xf);
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		draw(BeginOrContinue(p), 256);
+		PSM_EQ(g_begins, 4);
+		EndPass(EndReason::Commit);
+		PSM_EQ(g_begins, g_ends);
+		g_cb = nil;
+	}));
+	PSM_EQ(*static_cast<const uint32_t*>(count.contents), 2u * 128u * 128u + 64u * 64u + 2u * 256u * 256u);
+	const auto after = GetPassCounters();
+	PSM_EQ(after.no_target_passes - before.no_target_passes, 3u);
+	PSM_EQ(after.no_target_draws - before.no_target_draws, 5u);
+	PSM_EQ(after.merged_subset, before.merged_subset);
+}
+
 PSM_TEST(fast_clear_pass_readback) {
 	if (PsmTest::Device() == nil) {
 		return;

@@ -111,10 +111,16 @@ struct PassInfo {
 	// begins does not load them. FullOverwriteState(ctx, pass) && a rect list (or a 3-vertex
 	// triangle) without vertex buffers.
 	bool          full_overwrite = false;
+	// No colour or depth target, but a pixel shader that writes memory (UseNoTargets): the pass
+	// has an area and no attachments.
+	bool          no_targets = false;
 	// A register state no target can be made for: the draw is left out (counted, logged once).
 	const char*   unsupported = nullptr;
 
-	[[nodiscard]] bool Empty() const { return unsupported != nullptr || (color_mask == 0 && !depth.bound); }
+	// Nothing to draw into.
+	[[nodiscard]] bool Empty() const {
+		return unsupported != nullptr || (color_mask == 0 && !depth.bound && !no_targets);
+	}
 };
 
 // Registers only: no Metal, no cache, unit tested on the CPU (tests/psm/psm_target_test.mm).
@@ -129,6 +135,12 @@ void BuildPass(const HW::Context& ctx, PassInfo& pass);
 // colour slots the program really exports to (its Mrt outputs' locations). Call it before
 // FullOverwriteState and BeginOrContinue, then test Empty() again.
 void LimitColorSlots(PassInfo& pass, uint32_t slots);
+
+// psmdraw, for a pass that is Empty() without being unsupported, when the draw's pixel program
+// writes memory (storage buffers, images or addresses): makes it a pass without attachments over
+// the draw's scissors and viewport; no pipeline colour/depth formats, one sample. True: no longer
+// Empty(). NPS5_PSM_NO_TARGETS=0: always false (such draws are left out).
+bool UseNoTargets(const HW::Context& ctx, PassInfo& pass);
 
 // The register half of PassInfo::full_overwrite: no blending, every component written, no kill, no
 // depth/stencil rejection, viewport and scissors over the whole target.
