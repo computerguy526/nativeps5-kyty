@@ -1,0 +1,61 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_SHADER_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_SHADER_H_
+
+// psmetal: SPIR-V program -> MTLFunction + reflection (background compile, disk cache).
+//
+//   auto* module = Psm::GetShaderModule(program->spirv, program->stage, program->id, flags);
+//   if (module->state.load(std::memory_order_acquire) != ShaderState::Ready) skip the draw;
+//   module->function, module->refl (psm_spirv.h: argument buffer ABI, ArgWriter)
+//
+// Dispatches pass wait = true (compute may not skip). Compiled with -fobjc-arc.
+
+#include "graphics/psm/psm_spirv.h"
+
+#include <atomic>
+#include <cstdint>
+#include <span>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace Libs::Graphics::Psm {
+
+enum class ShaderState : uint32_t { Pending, Ready, Failed };
+
+struct ShaderModule {
+	std::atomic<ShaderState> state {ShaderState::Pending};
+	uint64_t                 key = 0; // content hash + flags + converter version
+	ShaderType               stage = ShaderType::Unknown;
+	uint32_t                 flags = 0;
+	ShaderReflection         refl;    // valid once Ready
+	std::string              error;   // once Failed
+#ifdef __OBJC__
+	id<MTLLibrary>  library  = nil;
+	id<MTLFunction> function = nil;
+#else
+	void* library  = nullptr;
+	void* function = nullptr;
+#endif
+};
+
+// Once, from the device setup (psm_device). cache_dir: "" = no disk cache.
+#ifdef __OBJC__
+void InitShaders(id<MTLDevice> device, const std::string& cache_dir);
+#endif
+void ShutdownShaders(); // joins the compile threads
+
+// Never null; the module is never moved or freed. The first call for (id, flags) queues the compile
+// (wait = true: compiles it, or waits for it, before returning). Any thread. spirv is copied.
+ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
+                              uint32_t flags = ShaderFlagNone, bool wait = false);
+
+struct ShaderCounters {
+	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, disk_hits = 0;
+	uint64_t convert_ns = 0, library_ns = 0;
+};
+ShaderCounters GetShaderCounters();
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_SHADER_H_

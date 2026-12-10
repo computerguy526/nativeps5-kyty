@@ -1,0 +1,137 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_SPIRV_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_SPIRV_H_
+
+// psmetal: Kyty's SPIR-V -> MSL text + reflection (SPIRV-Cross; no Metal objects here).
+// The binding ABI of the generated MSL (work/psmetal/SHADER_ABI.md), the same for every stage:
+//
+//   [[buffer(0)]]  the stage's argument buffer: ShaderReflection::slot_count 8-byte slots. A slot
+//                  holds a buffer's GPU address (MTLBuffer.gpuAddress + offset), a texture's or a
+//                  sampler's gpuResourceID. Fill it with ArgWriter (below). Resources are reached
+//                  through it, so they must be resident (residency set / useResource).
+//   [[buffer(1)]]  Kyty's 128-byte push constants (IR::PushData), when uses_push.
+//   [[buffer(2)]]  reserved: bindless set 1 (uses_bindless).
+//   [[buffer(30-b)]] fixed-function vertex buffer b (attribute index = SPIR-V location).
+//
+// Nothing is flipped: position is as Vulkan has it (y down, depth 0..w), unless a flag asks.
+
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/shader.h"
+
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace Libs::Graphics::Psm {
+
+inline constexpr uint32_t ArgsBufferIndex     = 0;
+inline constexpr uint32_t PushBufferIndex     = 1;
+inline constexpr uint32_t BindlessBufferIndex = 2;
+inline constexpr uint32_t VertexBufferTop     = 30; // vertex buffer b -> [[buffer(30 - b)]]
+inline constexpr uint32_t PushConstantBytes   = 128;
+
+// Variant flags: part of the module key.
+enum ShaderFlags : uint32_t {
+	ShaderFlagNone = 0,
+	// dx_clip_space = false (OpenGL clip space): z = (z + w) / 2 at the end of the vertex shader.
+	ShaderFlagFixupClipSpace = 1u << 0u,
+	// position.y = -position.y.
+	ShaderFlagFlipY = 1u << 1u,
+	// No per-dword bounds checks: OpArrayLength reads as "everything fits" (no sizes table either).
+	ShaderFlagUnchecked = 1u << 2u,
+};
+
+enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
+
+// One of Kyty's descriptor bindings (BindingLayout::descriptors, in no particular order): element i
+// (the i-th of DescriptorBinding::resources; 0 for single buffers) is argument slot `slot + i`.
+struct SlotBinding {
+	ShaderRecompiler::IR::DescriptorBindingKind kind =
+	    ShaderRecompiler::IR::DescriptorBindingKind::Buffers;
+	SlotClass cls   = SlotClass::Buffer;
+	uint16_t  slot  = 0;
+	uint16_t  count = 0;
+};
+
+enum class OutputType : uint8_t { None, Float, Uint, Sint };
+
+struct ShaderReflection {
+	ShaderType               stage = ShaderType::Unknown;
+	std::vector<SlotBinding> bindings;
+	uint16_t                 slot_count = 0;  // 8-byte slots (sizes_slot included)
+	int16_t                  sizes_slot = -1; // >= 0: holds the GPU address of a uint32_t[slot_count]
+	                                          // table, entry s = byte size of the buffer in slot s
+	bool       uses_push      = false;
+	bool       uses_bindless  = false;
+	bool       uses_bda       = false; // reads the BDA page table (binding BdaPagetable)
+	bool       writes_memory  = false; // stores/atomics to buffers or storage textures
+	bool       early_tests    = false; // pixel: [[early_fragment_tests]]
+	bool       writes_depth   = false;
+	bool       has_discard    = false;
+	uint32_t   workgroup[3]   = {1, 1, 1}; // compute, mesh: threads per threadgroup
+	uint32_t   attributes     = 0;         // vertex: mask of stage_in attribute locations
+	OutputType attribute_type[32] {};      // vertex: component type of each attribute
+	OutputType color_type[8] {};           // pixel: [[color(n)]] type
+	bool       dual_source   = false;
+	uint32_t   mesh_vertices = 0, mesh_primitives = 0;
+
+	[[nodiscard]] const SlotBinding* Find(ShaderRecompiler::IR::DescriptorBindingKind kind) const {
+		for (const auto& b: bindings) {
+			if (b.kind == kind) return &b;
+		}
+		return nullptr;
+	}
+	// Bytes of the stage's argument block: the slots, then the sizes table.
+	[[nodiscard]] uint32_t ArgBytes() const {
+		return slot_count * 8u + (sizes_slot >= 0 ? (slot_count * 4u + 7u) / 8u * 8u : 0u);
+	}
+};
+
+// Fills one stage's argument block: ArgBytes() bytes of CPU-visible memory (8-byte aligned; use 16),
+// bound at [[buffer(0)]]. `gpu` = the block's own GPU address. Write every slot: unset slots are 0
+// (a null texture reads 0, a null buffer faults), so bind a zero page for null V#s.
+struct ArgWriter {
+	uint64_t* slots = nullptr;
+	uint32_t* sizes = nullptr;
+
+	ArgWriter(const ShaderReflection& r, void* cpu, uint64_t gpu) {
+		slots = static_cast<uint64_t*>(cpu);
+		std::memset(cpu, 0, r.ArgBytes());
+		if (r.sizes_slot >= 0) {
+			sizes               = reinterpret_cast<uint32_t*>(slots + r.slot_count);
+			slots[r.sizes_slot] = gpu + r.slot_count * 8u;
+		}
+	}
+	void Buffer(uint32_t slot, uint64_t address, uint64_t bytes) {
+		slots[slot] = address;
+		if (sizes != nullptr) sizes[slot] = bytes > 0xfffffffcu ? 0xfffffffcu : uint32_t(bytes);
+	}
+	// Texture or sampler: id.gpuResourceID (MTLResourceID is 8 bytes).
+	template <typename ResourceId>
+	void Resource(uint32_t slot, ResourceId id) {
+		static_assert(sizeof(ResourceId) == 8);
+		std::memcpy(&slots[slot], &id, 8);
+	}
+};
+
+// Bumped when the generated MSL or the reflection changes (part of every cache key).
+inline constexpr uint32_t SpirvConverterVersion = 1;
+
+struct MslResult {
+	bool             ok = false;
+	std::string      msl; // entry point "main0"
+	std::string      error;
+	ShaderReflection refl;
+};
+
+// Thread-safe. flags: ShaderFlags.
+MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags);
+
+// Reflection as bytes for the disk cache.
+std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);
+bool                 DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl);
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_SPIRV_H_
