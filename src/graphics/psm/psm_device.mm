@@ -288,7 +288,19 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 		if (done.status == MTLCommandBufferStatusError || done.error != nil) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
 			             done.error != nil ? done.error.description.UTF8String : "status error");
-			if (EnvBool("NPS5_PSM_CBERROR_EXIT", true)) {
+			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does).
+			static std::atomic<uint32_t> oom_count {0};
+			static std::atomic<uint64_t> oom_window_ns {0};
+			bool                         fatal = true;
+			if (done.error != nil && done.error.code == MTLCommandBufferErrorOutOfMemory) {
+				const auto now = NowNs();
+				if (now - oom_window_ns.load() > 60ull * 1000000000ull) {
+					oom_window_ns.store(now);
+					oom_count.store(0);
+				}
+				fatal = oom_count.fetch_add(1) >= 32;
+			}
+			if (fatal && EnvBool("NPS5_PSM_CBERROR_EXIT", true)) {
 				_exit(86);
 			}
 		}
