@@ -69,6 +69,7 @@ struct TextureStats {
 	uint64_t target_hits = 0, target_copies = 0, recreates = 0, null_binds = 0, unsupported = 0;
 	uint64_t renames = 0;
 	uint64_t staging_waits = 0, upload_retries = 0;
+	uint64_t snapshots = 0; // rewritten textures copied on the CPU at record time
 	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since

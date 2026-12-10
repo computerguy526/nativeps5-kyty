@@ -28,6 +28,7 @@ static_assert(MTLPixelFormatRGBA8Unorm == 70 && MTLPixelFormatRG11B10Float == 92
               MTLPixelFormatBC6H_RGBUfloat == 151 && MTLPixelFormatABGR4Unorm == 42);
 
 constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
+constexpr uint64_t SnapshotBytes   = 4ull << 20u;  // re-uploads up to here take the guest bytes at once
 constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
 constexpr uint64_t StagingLimit    = 128ull << 20u; // more waits for earlier uploads (level loads)
 constexpr uint64_t FlushBytes      = 32ull << 20u; // staging bytes of one upload command buffer
@@ -86,6 +87,7 @@ struct Surface {
 	// A live target of another extent over the same tiling rows (dynamic resolution, a sub-rectangle):
 	// this texture is a copy of the shared texels, remade when the target was written.
 	uint32_t upload_retries = 0;
+	bool     uploaded       = false; // once: the next upload is a rewrite
 	uint64_t mirror_uid    = 0;
 	uint64_t mirror_serial = 0;
 	std::shared_ptr<const DetilePlan> plan;
@@ -136,6 +138,7 @@ struct Pending {
 	UploadTransform                   transform = UploadTransform::None;
 	uint64_t                          staging   = 0;
 	uint64_t                          surface   = 0; // Surface::uid
+	Memory::UploadRef                 snapshot; // the guest bytes as they were (nil: read by the GPU)
 };
 
 struct Staging {
@@ -498,7 +501,14 @@ void FlushPending(bool signal) {
 		uint64_t                       offset  = staging.offset;
 		for (size_t i = 0; i < g.pending.size(); i++) {
 			const auto& p = g.pending[i];
-			sources[i]    = Memory::Resolve(p.address, p.size);
+			if (p.snapshot.buffer != nil) {
+				sources[i].buffer      = p.snapshot.buffer;
+				sources[i].offset      = p.snapshot.offset;
+				sources[i].gpu_address = p.snapshot.gpu_address;
+				sources[i].size        = p.size;
+			} else {
+				sources[i] = Memory::Resolve(p.address, p.size);
+			}
 			if (p.staging == 0 || !room || !sources[i]) {
 				continue;
 			}
@@ -627,9 +637,22 @@ void Upload(Surface& s) {
 	g.stats.uploads++;
 	g.stats.upload_bytes += s.size;
 	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
+	const bool rewrite = s.uploaded;
+	s.uploaded         = true;
 	if (Memory::GpuWriteTick(s.address, s.size) != 0) {
 		UploadInline(p);
 		return;
+	}
+	// A texture the CPU rewrites (a movie plane): its bytes now. The GPU would read them a frame or
+	// two later, when the CPU may be writing the next picture there.
+	if (rewrite && s.size <= SnapshotBytes) {
+		p.snapshot = Memory::Alloc(s.size, 256);
+		if (p.snapshot.cpu != nullptr) {
+			(void)Memory::Read(s.address, p.snapshot.cpu, s.size);
+			g.stats.snapshots++;
+		} else {
+			p.snapshot = {};
+		}
 	}
 	if (g.pending_staging != 0 && g.pending_staging + p.staging > FlushBytes) {
 		FlushPending(false);

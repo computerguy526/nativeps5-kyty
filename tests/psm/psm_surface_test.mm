@@ -110,8 +110,13 @@ UploadRef Alloc(uint64_t size, uint64_t align) {
 	UploadRef ref;
 	ref.buffer = ring;
 	ref.offset = used;
+	ref.cpu    = static_cast<uint8_t*>(ring.contents) + used;
 	used += size;
 	return ref;
+}
+bool Read(uint64_t address, void* out, uint64_t size) {
+	std::memcpy(out, static_cast<const uint8_t*>(g_guest.contents) + (address - GuestBase), size);
+	return true;
 }
 } // namespace Memory
 namespace Sync {
@@ -277,6 +282,40 @@ PSM_TEST(cpu_rewritten_textures_are_renamed) {
 		}
 	}
 	PSM_EQ(GetTextureStats().textures, textures); // spares are reused
+}
+
+// A movie plane: the CPU writes the next picture over it before the GPU has run the upload.
+PSM_TEST(rewritten_textures_keep_the_bytes_of_their_draw) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x3e00000;
+	const struct {
+		TileMode tile;
+		uint32_t width, height, bytes;
+	} cases[] = {{TileMode::kLinear, 256, 64, 256 * 64}, {TileMode::kStandard4KB, 64, 64, 4096}};
+	uint64_t at = address;
+	for (const auto& c: cases) {
+		const auto t = Tsharp(at, BufferFormat::k8UNorm, c.width, c.height, c.tile);
+		std::memset(Guest(at), 1, c.bytes);
+		g_version++;
+		g_epoch++;
+		(void)GetTexture(t.w, Sampled2D); // the first picture
+		PSM_CHECK(Submit());
+		std::memset(Guest(at), 2, c.bytes);
+		g_version++;
+		g_epoch++;
+		const auto ref = GetTexture(t.w, Sampled2D);
+		std::memset(Guest(at), 3, c.bytes); // too early
+		const auto texels = ReadTexture(ref.texture, 1);
+		bool       ok     = true;
+		for (const auto b: texels) {
+			ok &= b == 2;
+		}
+		PSM_CHECK(ok);
+		at += 0x10000;
+	}
 }
 
 PSM_TEST(min_lod_hides_levels) {
