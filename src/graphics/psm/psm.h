@@ -1,0 +1,52 @@
+#ifndef KYTY_GRAPHICS_PSM_PSM_H_
+#define KYTY_GRAPHICS_PSM_PSM_H_
+
+// psmetal: shared basics of the direct-Metal renderer (kyty_gpu_psm.dylib). Plain C++.
+//  - guest addresses are uint64_t guest virtual addresses (identity-mapped in the host process);
+//  - one recording thread (the CP/GPU thread) encodes; psm_device owns the command buffer and the
+//    encoders (psm_device.h); every package keeps its own counters and a Format*/Get* getter that
+//    the perf line reads;
+//  - PSM_LOG(fmt, ...) -> stderr "[psm] ..."; Unsupported("what") counts and logs the first uses.
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+namespace Libs::Graphics::Psm {
+
+using GuestAddr = uint64_t;
+
+#define PSM_LOG(...)                                                                               \
+	do {                                                                                           \
+		std::fprintf(stderr, "[psm] " __VA_ARGS__);                                                \
+		std::fputc('\n', stderr);                                                                  \
+	} while (0)
+
+// Counts an unsupported case; logs "[psm] unsupported: <what>" the first 4 times per call site
+// string and a total in the perf line. `what` must be a static string. Any thread.
+void Unsupported(const char* what);
+[[nodiscard]] uint64_t UnsupportedTotal() noexcept;
+
+// Environment switches (NPS5_PSM_*), read once by the caller.
+[[nodiscard]] inline int64_t EnvInt(const char* name, int64_t fallback) {
+	const char* v = std::getenv(name);
+	return (v != nullptr && *v != 0) ? std::strtoll(v, nullptr, 0) : fallback;
+}
+[[nodiscard]] inline bool EnvBool(const char* name, bool fallback) {
+	return EnvInt(name, fallback ? 1 : 0) != 0;
+}
+
+// Fatal GPU error (command buffer error, watchdog): logs and stops the app (_exit(70)).
+[[noreturn]] void FatalGpu(const char* why);
+
+// Frame totals kept by psm_device (the packages add to them where they have no own getter).
+struct Counters {
+	std::atomic<uint64_t> commits {0}, waits {0}, render_passes {0}, compute_encoders {0},
+	    blit_encoders {0}, presents {0}, cp_ns {0}, gpu_ns {0};
+};
+Counters& GetCounters() noexcept;
+
+} // namespace Libs::Graphics::Psm
+
+#endif // KYTY_GRAPHICS_PSM_PSM_H_
