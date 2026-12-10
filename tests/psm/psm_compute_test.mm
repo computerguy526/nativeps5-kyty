@@ -139,6 +139,7 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 }
 void NoteSampled(id<MTLTexture>) {}
 bool PointerStoresPending() noexcept { return false; }
+bool PublishTarget(uint64_t, uint64_t) { return false; }
 namespace LodStats {
 bool     Enabled() noexcept { return false; }
 bool     CountClamped() noexcept { return false; }

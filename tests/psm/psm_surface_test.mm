@@ -144,7 +144,10 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 	return true;
 }
 } // namespace Memory
+void NoteSampled(id<MTLTexture>) {}
 namespace Sync {
+void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
+void     NoteGpuWrite(uint64_t, uint64_t) {}
 uint64_t CurrentTick() noexcept { return g_tick; }
 uint64_t KnownGpuTick() noexcept { return g_tick - std::min(g_lag, g_tick); }
 void     DeferOperation(Common::UniqueFunction<void>&& op) { op(); }
