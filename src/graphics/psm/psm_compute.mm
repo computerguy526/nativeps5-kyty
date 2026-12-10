@@ -378,7 +378,8 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
 	const auto& cs = shaders.GetCs();
-	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() || !Guard::MaySubmit()) {
+	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() ||
+	    (!Guard::MaySubmit() && !Guard::AwaitRecovery())) {
 		return;
 	}
 	const bool indirect = args.indirect != 0;

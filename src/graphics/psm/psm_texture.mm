@@ -1581,6 +1581,12 @@ id<MTLTexture> AcquireForFill(const uint32_t* words, const ViewUse& use) {
 			s.target = true;
 			g.registry_epoch++; // T#s of the address resolve again
 		}
+		if (s.first != 0) { // a trimmed chain: a target holds every level (AcquireTarget would drop it)
+			SetFirst(s, 0);
+			if (!MakeTexture(s, TargetUsage(s, false) | s.usage)) {
+				return nil;
+			}
+		}
 		s.mirror_uid = 0;
 		NoteWritten(s);
 		return s.texture;
@@ -2185,7 +2191,7 @@ static void DropIdle() {
 	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max(g.idle_ns, g.stale_ns)) {
 		g.times.pop_front();
 	}
-	if (idle == 0 && stale == 0) {
+	if ((idle == 0 && stale == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
 		return;
 	}
 	for (auto& [address, list]: g.surfaces) {

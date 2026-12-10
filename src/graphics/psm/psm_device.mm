@@ -668,7 +668,12 @@ uint64_t Commit(const char* cause) {
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
 	AttachCompletion(g.cb);
-	if (GuardOn() && !Guard::Watch(g.cb)) {
+	// Held back while the GPU stalls: a tick that is never committed never completes.
+	bool watched = !GuardOn() || Guard::Watch(g.cb);
+	while (!watched && Guard::AwaitRecovery()) {
+		watched = Guard::Watch(g.cb);
+	}
+	if (!watched) {
 		// The guard has stopped the renderer: nothing more goes to the GPU; the process ends.
 		g.cb = nil;
 		return tick;

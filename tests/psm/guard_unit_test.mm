@@ -151,6 +151,44 @@ int main(int argc, char** argv) {
 	(void)G::NoteSideCommitForTest(now);
 	CHECK(G::AddWork(1500000000ull));
 
+	// 10. A stall past the stop that ends by itself: submitting goes on, and the next stall is found
+	// again. A command buffer error stays.
+	G::ResetForTest(dir.c_str());
+	now += 10000 * Ms;
+	G::StepForTest(now);
+	const auto slow = G::NoteCommitForTest(now);
+	for (int i = 0; i < 20; i++) G::StepForTest(now += 100 * Ms);
+	CHECK(!G::MaySubmit() && g_exit_code == 0 && G::GetStats().stopped);
+	G::NoteCompleteForTest(slow, now, 0);
+	CHECK(G::MaySubmit() && G::AwaitRecovery() && !G::GetStats().stopped && G::GetStats().recovered == 1);
+	for (int i = 0; i < 100; i++) G::StepForTest(now += 100 * Ms); // idle
+	CHECK(G::MaySubmit() && g_exit_code == 0);
+	const auto hung = G::NoteCommitForTest(now);
+	for (int i = 0; i < 15; i++) G::StepForTest(now += 100 * Ms);
+	CHECK(!G::MaySubmit() && g_exit_code == 0);
+	for (int i = 0; i < 15; i++) G::StepForTest(now += 100 * Ms);
+	CHECK(g_exit_code == 88 && !G::AwaitRecovery());
+	G::NoteCompleteForTest(hung, now, 0); // it is leaving: no way back
+	CHECK(!G::MaySubmit());
+	g_exit_code = 0;
+	G::ResetForTest(dir.c_str());
+	G::NoteCompleteForTest(G::NoteCommitForTest(now), now += Ms, 2);
+	CHECK(!G::MaySubmit() && !G::AwaitRecovery() && g_exit_code == 86);
+	G::NoteCompleteForTest(G::NoteCommitForTest(now), now += Ms, 0);
+	CHECK(!G::MaySubmit());
+	g_exit_code = 0;
+
+	// 11. Without a guard nothing is noted (two calls a draw).
+	setenv("NPS5_PSM_GUARD", "0", 1);
+	G::ResetForTest(dir.c_str());
+	G::NoteShader(0x8888ull);
+	CHECK(G::GetStats().open_shaders == 0);
+	setenv("NPS5_PSM_GUARD", "1", 1);
+	G::ResetForTest(dir.c_str());
+	G::NoteShader(0x8888ull);
+	G::NoteShader(0x8888ull);
+	CHECK(G::GetStats().open_shaders == 1);
+
 	std::printf(g_failed == 0 ? "guard_unit_test: PASS\n" : "guard_unit_test: %d FAILED\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

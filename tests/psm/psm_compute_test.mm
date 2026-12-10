@@ -137,9 +137,12 @@ id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 }
 void NoteSampled(id<MTLTexture>) {}
 bool PointerStoresPending() noexcept { return false; }
+uint64_t TextureStamp() noexcept { return 0; }
+void TouchTexture(void*) {}
 namespace Guard {
 void NoteShader(uint64_t) {}
-bool MaySubmit() { return true; }
+bool MaySubmit() noexcept { return true; }
+bool AwaitRecovery() noexcept { return true; }
 } // namespace Guard
 namespace Fills {
 bool DispatchActive() { return false; }

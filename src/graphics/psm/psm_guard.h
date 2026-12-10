@@ -7,7 +7,7 @@
 //  - Watch(cb) right before EVERY [cb commit] of the process: the guard tracks the buffer and adds
 //    its own completion handler.
 //  - A watchdog thread (100 ms period): while a buffer is in flight and none completed for
-//    stop_ms (1500) -> MaySubmit() turns false (stop encoding/committing); for exit_ms (3000) ->
+//    stop_ms (1500) -> MaySubmit() turns false (stop encoding/committing) until one does; for exit_ms (3000) ->
 //    report + learned deny list + _exit(88). Killing the process makes the kernel drop its GPU work
 //    before the system's own GPU timeout reaches the window server.
 //  - Any command buffer error other than a tolerated out-of-memory: MaySubmit() false at once,
@@ -58,9 +58,13 @@ struct Limits {
 [[nodiscard]] bool AddWork(uint64_t units) noexcept;
 void               ResetWork() noexcept;
 
-// False once the guard stopped the renderer (stall, error): encode and commit nothing more.
+// False while the guard stopped the renderer (stall, error): encode and commit nothing more.
 [[nodiscard]] bool MaySubmit() noexcept;
-// Guest shader used by the open command buffer (recording thread; cheap, deduplicated per buffer).
+// Recording thread, when MaySubmit() is false: waits until the stalled buffer completes (true: go on,
+// nothing was lost) or the guard leaves the process. False: stopped for good (an error).
+[[nodiscard]] bool AwaitRecovery() noexcept;
+// Guest shader used by the open command buffer (recording thread; cheap, deduplicated per buffer;
+// nothing without a guard).
 void NoteShader(uint64_t guest_hash) noexcept;
 // Built-in + NPS5_PSM_SHADER_DENY is psm_shader's; this is the learned list only.
 [[nodiscard]] bool Denied(uint64_t guest_hash) noexcept;
@@ -69,6 +73,8 @@ void NoteShader(uint64_t guest_hash) noexcept;
 struct Stats {
 	uint64_t watched = 0, completed = 0, errors = 0, oom = 0, clamps = 0, splits = 0;
 	uint64_t max_stall_ms = 0, learned = 0;
+	uint64_t recovered = 0;    // stalls that ended by themselves after the stop
+	uint64_t open_shaders = 0; // noted for the buffer being recorded
 	bool     stopped = false;
 };
 [[nodiscard]] Stats GetStats() noexcept;

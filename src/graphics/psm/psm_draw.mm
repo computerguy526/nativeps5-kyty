@@ -930,7 +930,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	if (!indirect && (args.index_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
-	if (!Guard::MaySubmit()) {
+	if (!Guard::MaySubmit() && !Guard::AwaitRecovery()) {
 		return true; // the guard stopped the renderer: nothing more is encoded
 	}
 	// A garbage count can hang the GPU.
