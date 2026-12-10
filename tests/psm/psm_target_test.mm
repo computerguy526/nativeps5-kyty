@@ -53,6 +53,10 @@ bool                               g_next_fresh = false;
 } // namespace
 
 void Unsupported(const char*) {}
+Counters& GetCounters() noexcept {
+	static Counters counters;
+	return counters;
+}
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* rp) {
 	[g_blit endEncoding];
 	g_blit      = nil;
@@ -506,6 +510,113 @@ PSM_TEST(eliminate_and_resolve) {
 	PSM_EQ(static_cast<const uint32_t*>(out.contents)[100], 0x80402010u);
 	PSM_EQ(GetTargetCounters().eliminates, 1u);
 	PSM_EQ(GetTargetCounters().resolves, 1u);
+}
+
+PSM_TEST(full_overwrite_state) {
+	HW::Context hw;
+	Set(hw, 0, Color(0x100000, 256, 128));
+	Masks(hw, 0xf);
+	hw.SetViewportScaleOffset(0, 128, 128, -64, 64, 1, 0);
+	auto p = BuildPass(hw);
+	PSM_CHECK(FullOverwriteState(hw, p));
+	hw.SetGenericScissor(0, 0, 255, 128, false);
+	PSM_CHECK(!FullOverwriteState(hw, p));
+	hw.SetGenericScissor(0, 0, 256, 128, false);
+	HW::BlendControl blend;
+	blend.enable = true;
+	hw.SetBlendControl(0, blend);
+	PSM_CHECK(!FullOverwriteState(hw, p));
+	hw.SetBlendControl(0, {});
+	hw.SetViewportScaleOffset(0, 64, 64, -64, 64, 1, 0);
+	PSM_CHECK(!FullOverwriteState(hw, p));
+	hw.SetViewportScaleOffset(0, 128, 128, -64, 64, 1, 0);
+	hw.SetShaderMask(0x7);
+	PSM_CHECK(!FullOverwriteState(hw, BuildPass(hw)));
+}
+
+// Load + DontCare of an attachment nothing wrote keeps its memory (compressed depth and colour).
+PSM_TEST(unwritten_is_kept_without_store) {
+	id<MTLDevice> device = PsmTest::Device();
+	if (device == nil) {
+		return;
+	}
+	Reset();
+	constexpr NSUInteger N   = 1024;
+	id<MTLLibrary>       lib = PsmTest::Library(
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "vertex float4 v(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2) * 2 - 1; return float4(p, 0.5, 1); }\n"
+         "vertex float4 tri(uint i [[vertex_id]]) { return float4(i == 1 ? 1 : -1, i == 2 ? 1 : -1, 0.75, 1); }\n"
+         "fragment float4 f(float4 p [[position]]) { return float4(fract(p.x / 7), fract(p.y / 5), 0.5, 1); }\n");
+	const auto pipeline = [&](NSString* vs, bool color, bool mask) {
+		MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction               = [lib newFunctionWithName:vs];
+		d.fragmentFunction             = color ? [lib newFunctionWithName:@"f"] : nil;
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.colorAttachments[0].writeMask   = mask ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+		d.depthAttachmentPixelFormat      = MTLPixelFormatDepth32Float;
+		NSError* error = nil;
+		id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:d error:&error];
+		PSM_CHECK(state != nil);
+		return state;
+	};
+	id<MTLRenderPipelineState> draw = pipeline(@"tri", true, true);
+	id<MTLRenderPipelineState> none = pipeline(@"v", true, false);
+	MTLDepthStencilDescriptor* dd   = [MTLDepthStencilDescriptor new];
+	dd.depthCompareFunction         = MTLCompareFunctionAlways;
+	dd.depthWriteEnabled            = YES;
+	id<MTLDepthStencilState> write  = [device newDepthStencilStateWithDescriptor:dd];
+	dd.depthWriteEnabled            = NO;
+	id<MTLDepthStencilState> test   = [device newDepthStencilStateWithDescriptor:dd];
+	id<MTLBuffer> before = PsmTest::Buffer(nullptr, N * N * 8);
+	id<MTLBuffer> after  = PsmTest::Buffer(nullptr, N * N * 8);
+	const auto copy = ^(id<MTLBuffer> to) {
+		for (int plane = 0; plane < 2; plane++) {
+			[BlitEncoder() copyFromTexture:FindSurface(plane == 0 ? 0x100000 : 0x300000)
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(N, N, 1)
+			                      toBuffer:to
+			             destinationOffset:plane * N * N * 4
+			        destinationBytesPerRow:N * 4
+			      destinationBytesPerImage:N * N * 4];
+		}
+		[g_blit endEncoding];
+		g_blit = nil;
+	};
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x100000, N, N));
+		hw.SetDepthRenderTarget(Depth(0x300000, N, N));
+		DepthOn(hw, true);
+		Masks(hw, 0xf);
+		g_next_fresh = true;
+		id<MTLRenderCommandEncoder> e = BeginOrContinue(BuildPass(hw)).encoder;
+		g_next_fresh = false;
+		[e setRenderPipelineState:draw];
+		[e setDepthStencilState:write];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		EndPass(EndReason::Other);
+		copy(before);
+		// A pass that writes neither: colour attached by merging only, depth tested only.
+		const auto stored = GetPassCounters().store_bytes;
+		hw.SetRenderTargetMask(0xf);
+		DepthOn(hw, false);
+		auto p = BuildPass(hw);
+		p.color[0].write_mask = 0;
+		e = BeginOrContinue(p).encoder;
+		[e setRenderPipelineState:none];
+		[e setDepthStencilState:test];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		EndPass(EndReason::Other);
+		PSM_EQ(GetPassCounters().store_bytes, stored);
+		copy(after);
+		g_cb = nil;
+	}));
+	PSM_CHECK(std::memcmp(before.contents, after.contents, N * N * 8) == 0);
+	const auto* px = static_cast<const uint32_t*>(before.contents);
+	PSM_CHECK(px[N * (N - 4) + 3] != px[N * (N - 4) + 4]); // the triangle's pattern is there
 }
 
 PSM_TEST_MAIN()

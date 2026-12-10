@@ -27,6 +27,8 @@ struct Attached {
 	uint32_t       layers  = 0;
 	bool           written = false; // by a draw or the pass's clear
 	bool           sampled = false; // a draw of this pass samples it
+	char           load    = '-';   // pass log: L/C/D
+	uint64_t       bytes   = 0;     // tile <-> memory bytes of a load or a store
 };
 
 struct OpenPass {
@@ -35,6 +37,7 @@ struct OpenPass {
 	Attached   depth;
 	Attached   stencil;
 	ActivePass active;
+	uint32_t   draws = 0;
 };
 
 OpenPass     g_pass;
@@ -126,7 +129,90 @@ void CountLoad(MTLLoadAction action, uint64_t bytes) {
 		case MTLLoadActionClear: g_counters.clears++; break;
 		default: g_counters.dont_care++; break;
 	}
-	g_counters.store_bytes += bytes;
+}
+
+// NPS5_PSM_STORE_UNWRITTEN=1 stores every attachment (A/B). Load + DontCare of an attachment no
+// draw of the pass wrote leaves its memory as it was (what STORE_OP_NONE is on this GPU).
+bool StoreUnwritten() {
+	static const bool on = EnvBool("NPS5_PSM_STORE_UNWRITTEN", false);
+	return on;
+}
+
+// NPS5_PSM_DONTCARE=0: a pass whose first draw covers its targets loads them all the same.
+bool DontCareLoads() {
+	static const bool on = EnvBool("NPS5_PSM_DONTCARE", true);
+	return on;
+}
+
+// NPS5_PSM_PASSLOG=<frames>: one line per pass for that many frames from present
+// NPS5_PSM_PASSLOG_AT (default 1200) on.
+bool PassLog() {
+	static const int64_t frames = EnvInt("NPS5_PSM_PASSLOG", 0);
+	static const int64_t at     = EnvInt("NPS5_PSM_PASSLOG_AT", 1200);
+	if (frames <= 0) {
+		return false;
+	}
+	const auto now = static_cast<int64_t>(GetCounters().presents.load(std::memory_order_relaxed));
+	return now >= at && now < at + frames;
+}
+
+char LoadName(MTLLoadAction action) {
+	return action == MTLLoadActionLoad ? 'L' : action == MTLLoadActionClear ? 'C' : 'D';
+}
+
+void StoreActions() {
+	id<MTLRenderCommandEncoder> encoder = g_pass.active.encoder;
+	const auto action = [](const Attached& a) {
+		if (!a.written && !StoreUnwritten()) {
+			g_counters.unstored++;
+			return MTLStoreActionDontCare;
+		}
+		g_counters.store_bytes += a.bytes;
+		return MTLStoreActionStore;
+	};
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		if (g_pass.color[slot].texture != nil) {
+			[encoder setColorStoreAction:action(g_pass.color[slot]) atIndex:slot];
+		}
+	}
+	if (g_pass.depth.texture != nil) {
+		[encoder setDepthStoreAction:action(g_pass.depth)];
+	}
+	if (g_pass.stencil.texture != nil) {
+		[encoder setStencilStoreAction:action(g_pass.stencil)];
+	}
+}
+
+void LogPass(const char* reason) {
+	char       line[640];
+	int        used   = 0;
+	const auto append = [&](const char* format, auto... args) {
+		if (used < static_cast<int>(sizeof(line)) - 1) {
+			used += std::max(std::snprintf(line + used, sizeof(line) - static_cast<size_t>(used),
+			                               format, args...),
+			                 0);
+			used = std::min(used, static_cast<int>(sizeof(line)) - 1);
+		}
+	};
+	const auto attachment = [&](const char* name, uint32_t index, const Attached& a) {
+		if (a.texture != nil) {
+			append(" %s%u=0x%llx.%u.%u:f%u:%c%c", name, index, static_cast<unsigned long long>(a.address),
+			       a.mip, a.layer, static_cast<unsigned>(a.texture.pixelFormat), a.load,
+			       a.written ? 'S' : '-');
+		}
+	};
+	const auto& a = g_pass.active;
+	append("pass f%llu #%llu %ux%ux%u s%u draws %u",
+	       static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+	       static_cast<unsigned long long>(a.serial), a.width, a.height, a.layers,
+	       static_cast<unsigned>(a.formats.samples), g_pass.draws);
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		attachment("c", slot, g_pass.color[slot]);
+	}
+	attachment("d", 0, g_pass.depth);
+	attachment("s", 0, g_pass.stencil);
+	append(" end=%s", reason);
+	PSM_LOG("%s", line);
 }
 
 void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture, uint32_t mip,
@@ -138,8 +224,9 @@ void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture,
 	} else {
 		a.slice = layer;
 	}
-	a.loadAction  = load;
-	a.storeAction = MTLStoreActionStore;
+	a.loadAction = load;
+	// Decided when the pass ends (StoreActions): an attachment nothing wrote is not stored.
+	a.storeAction = MTLStoreActionUnknown;
 }
 
 bool Begin(const PassInfo& pass) {
@@ -195,18 +282,23 @@ bool Begin(const PassInfo& pass) {
 		double        clear[4] = {};
 		const bool    cleared  = TakeColorClear(c, clear);
 		MTLLoadAction load     = cleared || fresh[slot] ? MTLLoadActionClear : MTLLoadActionLoad;
+		if (load == MTLLoadActionLoad && pass.full_overwrite && DontCareLoads()) {
+			load = MTLLoadActionDontCare;
+		}
 		SetAttachment(a, textures[slot], c.mip, c.base_layer, c.surface.volume, load);
 		if (load == MTLLoadActionClear) {
 			a.clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
 		}
-		CountLoad(load, AttachmentBytes(pass, c.bytes_per_element));
 		auto& o   = open.color[slot];
+		o.bytes   = AttachmentBytes(pass, c.bytes_per_element);
+		o.load    = LoadName(load);
+		CountLoad(load, o.bytes);
 		o.texture = textures[slot];
 		o.address = c.surface.address;
 		o.mip     = c.mip;
 		o.layer   = c.base_layer;
 		o.layers  = c.layer_count;
-		if (load == MTLLoadActionClear) {
+		if (load != MTLLoadActionLoad) {
 			MarkWritten(o);
 		}
 	}
@@ -218,7 +310,9 @@ bool Begin(const PassInfo& pass) {
 		const auto load       = clear ? MTLLoadActionClear : MTLLoadActionLoad;
 		SetAttachment(rp.depthAttachment, depth, 0, d.base_layer, false, load);
 		rp.depthAttachment.clearDepth = std::clamp(static_cast<double>(d.depth_clear_value), 0.0, 1.0);
-		CountLoad(load, AttachmentBytes(pass, d.bytes_per_element));
+		open.depth.bytes = AttachmentBytes(pass, d.bytes_per_element);
+		open.depth.load  = LoadName(load);
+		CountLoad(load, open.depth.bytes);
 		open.depth.texture = depth;
 		open.depth.address = d.surface.address;
 		open.depth.layer   = d.base_layer;
@@ -232,7 +326,9 @@ bool Begin(const PassInfo& pass) {
 			const auto stencil_load = stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
 			SetAttachment(rp.stencilAttachment, stencil, 0, d.base_layer, false, stencil_load);
 			rp.stencilAttachment.clearStencil = d.stencil_clear_value;
-			CountLoad(stencil_load, AttachmentBytes(pass, 1));
+			open.stencil.bytes = AttachmentBytes(pass, 1);
+			open.stencil.load  = LoadName(stencil_load);
+			CountLoad(stencil_load, open.stencil.bytes);
 			open.stencil.texture = stencil;
 			open.stencil.address = d.stencil.address;
 			open.stencil.layer   = d.base_layer;
@@ -264,6 +360,7 @@ bool Begin(const PassInfo& pass) {
 }
 
 void MarkDraw(const PassInfo& pass) {
+	g_pass.draws++;
 	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
 		if (pass.color[slot].bound && pass.color[slot].write_mask != 0) {
 			MarkWritten(g_pass.color[slot]);
@@ -320,6 +417,10 @@ void EndPass(EndReason reason) {
 		g_pending_reason = EndReason::Other;
 	}
 	g_counters.ends[static_cast<int>(reason)]++;
+	if (PassLog()) [[unlikely]] {
+		LogPass(kEndNames[static_cast<int>(reason)]);
+	}
+	StoreActions();
 	EndRenderPass();
 	g_pass = {};
 }
@@ -397,11 +498,12 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	}
 	const uint64_t passes = now.passes - last.passes;
 	const uint64_t draws  = passes + now.continued - last.continued;
-	append(") draws/pass %.1f subset %.1f load_mib=%.1f store_mib=%.1f (l/c/d %.0f/%.0f/%.0f)",
+	append(") draws/pass %.1f subset %.1f load_mib=%.1f store_mib=%.1f (l/c/d/ns %.0f/%.0f/%.0f/%.0f)",
 	       passes != 0 ? static_cast<double>(draws) / static_cast<double>(passes) : 0.0,
 	       per(now.merged_subset, last.merged_subset), per(now.load_bytes, last.load_bytes) / 1048576.0,
 	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
-	       per(now.clears, last.clears), per(now.dont_care, last.dont_care));
+	       per(now.clears, last.clears), per(now.dont_care, last.dont_care),
+	       per(now.unstored, last.unstored));
 	last = now;
 	return used;
 }

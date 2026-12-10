@@ -107,6 +107,10 @@ struct PassInfo {
 	uint32_t      layers     = 1;
 	uint32_t      color_mask = 0; // bound slots
 	TargetFormats formats;
+	// Set by psmdraw when the draw certainly covers every pixel of its colour targets: a pass it
+	// begins does not load them. FullOverwriteState(ctx, pass) && a rect list (or a 3-vertex
+	// triangle) without vertex buffers.
+	bool          full_overwrite = false;
 	// A register state no target can be made for: the draw is left out (counted, logged once).
 	const char*   unsupported = nullptr;
 
@@ -120,6 +124,10 @@ void BuildPass(const HW::Context& ctx, PassInfo& pass);
 	BuildPass(ctx, pass);
 	return pass;
 }
+
+// The register half of PassInfo::full_overwrite: no blending, every component written, no kill, no
+// depth/stencil rejection, viewport and scissors over the whole target.
+[[nodiscard]] bool FullOverwriteState(const HW::Context& ctx, const PassInfo& pass);
 
 // The draw packets that run a colour/depth block operation instead of drawing
 // (CB_COLOR_CONTROL.MODE eliminate fast clear, resolve, decompress; DB copies). True: handled (or

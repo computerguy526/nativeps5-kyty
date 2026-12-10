@@ -76,6 +76,7 @@ struct PassCounters {
 	uint64_t passes = 0, continued = 0, merged_subset = 0; // draws kept in a pass with more targets
 	uint64_t ends[static_cast<int>(EndReason::Count)] {};
 	uint64_t loads = 0, clears = 0, dont_care = 0; // attachments by load action
+	uint64_t unstored = 0;                         // attachments no draw wrote: not stored
 	uint64_t load_bytes = 0, store_bytes = 0;      // attachment bytes (tile memory <-> memory)
 	uint64_t clear_draws = 0;                      // depth_clear_in_draw
 };

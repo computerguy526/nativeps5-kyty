@@ -330,6 +330,60 @@ void BuildPass(const HW::Context& hw, PassInfo& pass) {
 	}
 }
 
+bool FullOverwriteState(const HW::Context& hw, const PassInfo& pass) {
+	if (pass.color_mask == 0) {
+		return false;
+	}
+	const auto& dc = hw.GetDepthControl();
+	const auto& cc = hw.GetColorControl();
+	const auto& sh = hw.GetShaderRegisters();
+	if ((dc.z_enable && dc.zfunc != 7) || dc.stencil_enable || dc.depth_bounds_enable ||
+	    cc.mode != 1 || cc.op != 0xcc || sh.db_shader_control.shader_kill_enable ||
+	    sh.db_shader_control.shader_mask_export_enable || sh.AlphaToMask() ||
+	    pass.formats.samples != 1) {
+		return false;
+	}
+	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
+		const auto& c = pass.color[slot];
+		if (!c.bound) {
+			continue;
+		}
+		const auto&    rt = hw.GetRenderTarget(slot);
+		const uint32_t components =
+		    Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type).components;
+		const uint32_t all = c.export_mapping.IsIdentity() ? (1u << components) - 1u : 0xfu;
+		const uint32_t exported = (sh.m_cbShaderMask >> (slot * 4u)) & 0xfu;
+		if (hw.GetBlendControl(slot).enable || (c.write_mask & all) != all ||
+		    (exported & all) != all || c.layer_count != 1) {
+			return false;
+		}
+	}
+	const auto& v      = hw.GetScreenViewport();
+	const auto& vp     = v.viewports[0];
+	const auto  width  = static_cast<int>(pass.width);
+	const auto  height = static_cast<int>(pass.height);
+	const auto  covers = [](float scale, float offset, int extent) {
+		const float half = std::fabs(scale);
+		return offset - half <= 0.5f && offset + half >= static_cast<float>(extent) - 0.5f;
+	};
+	if (!covers(vp.xscale, vp.xoffset, width) || !covers(vp.yscale, vp.yoffset, height) ||
+	    v.clip_rect_rule != 0xffffu || v.window_offset_x != 0 || v.window_offset_y != 0) {
+		return false;
+	}
+	const auto inside = [&](int left, int top, int right, int bottom) {
+		return left <= 0 && top <= 0 && right >= width && bottom >= height;
+	};
+	return inside(v.screen_scissor_left, v.screen_scissor_top, v.screen_scissor_right,
+	              v.screen_scissor_bottom) &&
+	       inside(v.window_scissor_left, v.window_scissor_top, v.window_scissor_right,
+	              v.window_scissor_bottom) &&
+	       inside(v.generic_scissor_left, v.generic_scissor_top, v.generic_scissor_right,
+	              v.generic_scissor_bottom) &&
+	       (!hw.GetScanModeControl().vport_scissor_enable ||
+	        inside(vp.viewport_scissor_left, vp.viewport_scissor_top, vp.viewport_scissor_right,
+	               vp.viewport_scissor_bottom));
+}
+
 // --- metadata ------------------------------------------------------------------------------------
 
 namespace {
