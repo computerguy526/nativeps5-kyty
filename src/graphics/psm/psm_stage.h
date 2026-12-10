@@ -155,11 +155,15 @@ private:
 // The CP thread, before anything that is not a direct draw: returns once every queued draw is
 // recorded. Nothing on any other thread (the stage itself records as the CP thread would).
 void DrainDraws() noexcept;
-// The command processor, before each packet it runs on this thread. fence: DrawPacketKeeps for a
-// direct draw or a packet that only changes registers; anything else (the packet's kind, for the
-// log) drains. Draws are only queued on a thread that calls this.
+// The command processor, before each operation it executes on this thread (CommandProcessor::
+// ExecuteOp: all its front ends come through there; a direct one also calls it before each packet).
+// fence: DrawPacketKeeps for a direct draw or what touches nothing of the renderer; anything else
+// (its kind, for the log) drains. Draws are only queued on a thread that calls this.
 inline constexpr uint32_t DrawPacketKeeps = 0xffu;
 void DrawPacket(uint32_t fence) noexcept;
+// The CP thread: a guest barrier (Sync::BarrierKind) behind the queued draws: it goes with the next
+// one, or runs as soon as they are drained.
+void DrawBarrier(uint32_t kind) noexcept;
 
 } // namespace Libs::Graphics::Psm
 

@@ -90,16 +90,19 @@ void CommandBuffer::SetDebugInfo(uint32_t, uint64_t, uint32_t, uint32_t, uint32_
 void CommandBuffer::RequestMemoryBarrier(vk::PipelineStageFlags2, vk::AccessFlags2,
                                          vk::PipelineStageFlags2, vk::AccessFlags2,
                                          BarrierOrigin) const {}
+static void GuestBarrier(Psm::Sync::BarrierKind kind) {
+	Psm::DrawBarrier(static_cast<uint32_t>(kind)); // behind the queued draws
+}
 void CommandBuffer::NoteGuestBarrierKind(GuestBarrierKind kind) const {
 	switch (kind) {
 		case GuestBarrierKind::CsPartialFlush:
-			Psm::Sync::Barrier(Psm::Sync::BarrierKind::CsPartialFlush);
+			GuestBarrier(Psm::Sync::BarrierKind::CsPartialFlush);
 			break;
 		case GuestBarrierKind::GfxPartialFlush:
-			Psm::Sync::Barrier(Psm::Sync::BarrierKind::PsPartialFlush);
+			GuestBarrier(Psm::Sync::BarrierKind::PsPartialFlush);
 			break;
 		case GuestBarrierKind::ReleaseMem:
-			Psm::Sync::Barrier(Psm::Sync::BarrierKind::ComputeRelease);
+			GuestBarrier(Psm::Sync::BarrierKind::ComputeRelease);
 			break;
 		default: break;
 	}
@@ -721,7 +724,7 @@ uint64_t ReadReferenceClock() {
 }
 
 void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id) {
-	Psm::Sync::Barrier(Psm::Sync::BarrierKind::GfxEop);
+	GuestBarrier(Psm::Sync::BarrierKind::GfxEop);
 	auto& renderer = buffer.GetContext();
 	renderer.GetCommandScheduler().DeferPriorityOperation(
 	    [&renderer, event_id, context_id] { renderer.TriggerInterrupt(event_id, context_id); },
@@ -729,7 +732,7 @@ void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t co
 }
 
 static void Eop() {
-	Psm::Sync::Barrier(Psm::Sync::BarrierKind::GfxEop);
+	GuestBarrier(Psm::Sync::BarrierKind::GfxEop);
 }
 
 static uint64_t At(const void* label) { return reinterpret_cast<uint64_t>(label); }

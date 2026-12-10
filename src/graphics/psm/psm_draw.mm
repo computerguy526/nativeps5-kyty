@@ -40,6 +40,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -300,6 +301,7 @@ struct DrawJob {
 	uint64_t              vertex_hash = 0;
 	bool                  ps_active   = false;
 	// A queued draw's own copies (psm_stage.h).
+	uint32_t       barriers = 0; // Sync::BarrierKinds (bits) before it
 	DrawArgs       args;
 	HW::Context    ctx;
 	HW::UserConfig ucfg;
@@ -1687,19 +1689,41 @@ struct DrawStage {
 	const std::unique_ptr<DrawJob[]> jobs {new DrawJob[Slots]};
 	uint64_t                         encode_ns = 0; // the stage's
 	uint64_t                         last_drains = 0, last_drain_ns = 0, last_published = 0, last_parks = 0, last_full = 0;
-	std::array<uint64_t, 32>         fences {}; // drains of queued draws by DrawPacket's kind
+	// Drains of queued draws by DrawPacket's kind, and what they waited.
+	static constexpr uint32_t        FenceWrites = 94, FenceOther = 95;
+	std::array<uint64_t, 96>         fences {}, fence_ns {};
+	uint32_t                         barriers = 0; // BarrierKinds (bits) behind the queued draws
 	StageQueue                       queue {Slots, Run, this, "psm draws"}; // last: its thread uses the rest
 
+	static void RunBarriers(uint32_t kinds) {
+		for (; kinds != 0; kinds &= kinds - 1u) {
+			Sync::Barrier(static_cast<Sync::BarrierKind>(std::countr_zero(kinds)));
+		}
+	}
 	static void Run(void* self, uint32_t slot) {
 		auto&      stage = *static_cast<DrawStage*>(self);
 		auto&      job   = stage.jobs[slot];
 		const auto begin = NowNs();
 		@autoreleasepool {
+			RunBarriers(job.barriers);
 			(void)EncodeDraw(job.ctx, job.ucfg, job.args, job);
 		}
 		stage.encode_ns += NowNs() - begin;
 	}
+	// The producer: everything queued is recorded.
+	void Settle(uint32_t fence) {
+		if (queue.Busy()) {
+			const auto before = queue.drain_ns;
+			queue.Drain();
+			fences[fence % fences.size()]++;
+			fence_ns[fence % fences.size()] += queue.drain_ns - before;
+		}
+		if (barriers != 0) {
+			RunBarriers(std::exchange(barriers, 0u));
+		}
+	}
 };
+static_assert(static_cast<uint32_t>(Sync::BarrierKind::Count) <= 32u);
 
 DrawStage* Stage() {
 	static auto* stage = EnvBool("NPS5_PSM_THREADS", false) ? new DrawStage : nullptr;
@@ -1749,9 +1773,10 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 	job.args = args;
 	job.ctx  = ctx;
 	job.ucfg = ucfg;
+	job.barriers = std::exchange(stage.barriers, 0u);
 	stage.queue.Publish();
 	if (writes) {
-		DrainDraws();
+		stage.Settle(DrawStage::FenceWrites);
 	}
 	return true;
 }
@@ -1763,7 +1788,7 @@ void DrainDraws() noexcept {
 		return;
 	}
 	if (auto* stage = Stage(); stage != nullptr) {
-		stage->queue.Drain();
+		stage->Settle(DrawStage::FenceOther);
 	}
 }
 
@@ -1772,10 +1797,20 @@ void DrawPacket(uint32_t fence) noexcept {
 	if (fence == DrawPacketKeeps) {
 		return;
 	}
-	if (auto* stage = Stage(); stage != nullptr && stage->queue.Busy()) {
-		stage->fences[fence % stage->fences.size()]++;
-		stage->queue.Drain();
+	if (auto* stage = Stage(); stage != nullptr) {
+		stage->Settle(fence);
 	}
+}
+
+void DrawBarrier(uint32_t kind) noexcept {
+	if (t_packets) {
+		if (auto* stage = Stage(); stage != nullptr && stage->queue.Busy()) {
+			stage->barriers |= 1u << kind;
+			return;
+		}
+	}
+	DrainDraws(); // a barrier that still waits for its draw
+	Sync::Barrier(static_cast<Sync::BarrierKind>(kind));
 }
 
 bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::Shader& shaders,
@@ -1813,10 +1848,11 @@ DrawCounters TakeDrawCounters() {
 		size_t at = 0;
 		for (size_t i = 0; i < stage->fences.size() && at < sizeof(text); i++) {
 			if (stage->fences[i] != 0) {
-				const int n = std::snprintf(text + at, sizeof(text) - at, " %zu:%llu", i,
-				                            static_cast<unsigned long long>(stage->fences[i]));
+				const int n = std::snprintf(text + at, sizeof(text) - at, " %zu:%llu/%.2fms", i,
+				                            static_cast<unsigned long long>(stage->fences[i]),
+				                            static_cast<double>(stage->fence_ns[i]) / 1e6);
 				at += n > 0 ? static_cast<size_t>(n) : 0u;
-				stage->fences[i] = 0;
+				stage->fences[i] = stage->fence_ns[i] = 0;
 			}
 		}
 		text[std::min(at, sizeof(text) - 1)] = '\0';

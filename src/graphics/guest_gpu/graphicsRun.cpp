@@ -694,6 +694,14 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
+#if defined(KYTY_PSM)
+	// Mapping changes, readbacks: after the draws queued for psm's draw stage. Those of
+	// TrySendCommand (labels of completed ticks) only write guest memory: they need not wait.
+	command = [operation = std::move(command)]() mutable {
+		DrainQueuedDraws();
+		operation();
+	};
+#endif
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	m_commands.push_back(std::move(command));
@@ -712,7 +720,6 @@ void GuestGpu::ProcessCommands() {
 			m_commands.pop_front();
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
-		DrainQueuedDraws();
 		{
 			const CpGaps::Scope gap(CpGaps::Cat::Service);
 			command();
@@ -6656,6 +6663,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 	using CpSeq::OpKind;
 	std::optional<CpOpTimer> op_timer;
 	const CpGaps::Scope      gap(OpGapCat(kind));
+#if defined(KYTY_PSM)
+	// Every mode of the front end comes through here, on the thread that records. What keeps the
+	// queued draws waiting: direct draws, waits (a read that needs the GPU drains by itself) and
+	// events (their barriers go with the next draw, an occlusion dump only writes guest memory).
+	Psm::DrawPacket(kind == OpKind::DrawIndex || kind == OpKind::DrawAuto ||
+	                        kind == OpKind::ReadCheck || kind == OpKind::WaitRegMem ||
+	                        (kind == OpKind::EventWrite && !OcclusionCounter::Enabled())
+	                    ? Psm::DrawPacketKeeps
+	                    : 32u + static_cast<uint32_t>(kind));
+#endif
 	if (CpOpStatsEnabled()) [[unlikely]] {
 		op_timer.emplace(kind == OpKind::EventWrite
 		                     ? EventWriteActivityName(
