@@ -11,12 +11,15 @@
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_texture.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderBindings.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -123,19 +126,73 @@ bool ResolveBufferFill(const ShaderComputeInputInfo& input, const uint32_t group
 	return true;
 }
 
-// The first large dispatches and fills, for the log.
+// The game's own fill kernels, which the recompiler does not prove: one written buffer, no images,
+// one invocation per dword of it, and the dword in a 4-byte buffer of its own (or, the SDK's kernel,
+// four times in the user data). The shape of the dispatch decides.
+bool ResolvePatternFill(const Program& program, const ShaderComputeInputInfo& input,
+                        const uint32_t groups[3], uint64_t& address, uint64_t& size, uint32_t& word) {
+	const auto& info      = program.info.info;
+	const auto& resources = *input.stage.resources;
+	if (!info.images.empty() || info.buffers.empty() || info.buffers.size() > 3 ||
+	    resources.buffers.size() != info.buffers.size() || groups[0] == 0 || groups[1] != 1 ||
+	    groups[2] != 1 || input.threads_num[1] != 1 || input.threads_num[2] != 1) {
+		return false;
+	}
+	uint32_t destination = UINT32_MAX, pattern = UINT32_MAX;
+	for (uint32_t i = 0; i < info.buffers.size(); i++) {
+		ShaderBufferResource v;
+		std::copy_n(resources.buffers[i].dwords.begin(), 4, v.fields);
+		if (info.buffers[i].written) {
+			if (info.buffers[i].read || info.buffers[i].atomic || destination != UINT32_MAX) {
+				return false;
+			}
+			destination = i;
+			address     = v.Base48();
+			size        = v.GetSize();
+		} else if (v.GetSize() == 4) {
+			pattern = i;
+		}
+	}
+	if (destination == UINT32_MAX || address == 0 || size < 256 || (size & 3u) != 0 ||
+	    (address & 3u) != 0) {
+		return false;
+	}
+	const uint64_t invocations = uint64_t {groups[0]} * input.threads_num[0];
+	const uint64_t dwords      = size / 4u;
+	if (invocations < dwords || invocations - dwords >= input.threads_num[0]) {
+		return false;
+	}
+	if (pattern != UINT32_MAX) {
+		ShaderBufferResource v;
+		std::copy_n(resources.buffers[pattern].dwords.begin(), 4, v.fields);
+		return !Sync::GpuWritePending(v.Base48(), 4) && Memory::Read(v.Base48(), &word, 4);
+	}
+	const auto& user = resources.user_data;
+	if (info.buffers.size() == 1 && user.size() >= 9 && user[4] == user[5] && user[4] == user[6] &&
+	    user[4] == user[7] && user[8] == dwords) {
+		word = user[4];
+		return true;
+	}
+	return false;
+}
+
+// The first large dispatches and fills, and every kernel that only writes buffers, for the log.
 void LogLarge(const Program& program, const ShaderComputeInputInfo& input, const uint32_t groups[3],
               bool fill, uint64_t address, uint64_t size, uint32_t word) {
 	static uint32_t                     logged = 0;
 	static std::unordered_set<uint64_t> seen;
-	if (logged >= 24 || (!fill && groups[0] <= 65535u)) {
+	const bool writes_buffers =
+	    program.info.info.images.empty() &&
+	    std::any_of(program.info.info.buffers.begin(), program.info.info.buffers.end(),
+	                [](const auto& buffer) { return buffer.written; });
+	if (logged >= 48 || (!fill && !writes_buffers && groups[0] <= 65535u)) {
 		return;
 	}
 	if (!seen.insert(program.info.shader_hash ^ (address * 31u)).second) {
 		return;
 	}
 	logged++;
-	char  text[512];
+	char  text[640];
 	int   at = std::snprintf(text, sizeof(text), "cs %016" PRIx64 " groups %ux%ux%u of %ux%ux%u",
                           program.info.shader_hash, groups[0], groups[1], groups[2],
                           input.threads_num[0], input.threads_num[1], input.threads_num[2]);
@@ -151,8 +208,66 @@ void LogLarge(const Program& program, const ShaderComputeInputInfo& input, const
 		                    " b%zu%s=0x%" PRIx64 "+0x%" PRIx64, i,
 		                    program.info.info.buffers[i].written ? "w" : "", v.Base48(),
 		                    v.GetSize());
+		if (uint32_t words[4] = {}; !program.info.info.buffers[i].written && v.GetSize() >= 4 &&
+		                            Memory::Read(v.Base48(), words, std::min<uint64_t>(v.GetSize(), 16))) {
+			at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at), "{%x %x %x %x}",
+			                    words[0], words[1], words[2], words[3]);
+		}
+	}
+	at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at), " user");
+	for (size_t i = 0; i < resources.user_data.size() && i < 10 && at < 490; i++) {
+		at += std::snprintf(text + at, sizeof(text) - static_cast<size_t>(at), " %x",
+		                    resources.user_data[i]);
 	}
 	PSM_LOG("%s", text);
+}
+
+// NPS5_PSM_CSLOG=<present>: every dispatch of the frame after that present (and of the next one).
+bool LogFrame() {
+	static const int64_t at = EnvInt("NPS5_PSM_CSLOG", -1);
+	if (at < 0) {
+		return false;
+	}
+	const auto present = static_cast<int64_t>(GetCounters().presents.load(std::memory_order_relaxed));
+	return present == at || present == at + 1;
+}
+
+void LogDispatch(const Program& program, const StagePrep& prep, const char* kind,
+                 const uint32_t groups[3], const ShaderModule* module) {
+	const auto& info = program.info.info;
+	std::string text;
+	char        part[200];
+	std::snprintf(part, sizeof(part), "cslog cs %016" PRIx64 " %s %ux%ux%u of %ux%ux%u bda %d lds %u",
+	              program.info.shader_hash, kind, groups[0], groups[1], groups[2],
+	              module != nullptr ? module->refl.workgroup[0] : 0,
+	              module != nullptr ? module->refl.workgroup[1] : 0,
+	              module != nullptr ? module->refl.workgroup[2] : 0, info.uses_dma ? 1 : 0,
+	              static_cast<unsigned>(info.uses_bvh));
+	text = part;
+	for (size_t i = 0; i < info.images.size() && i < prep.resources.images.size(); i++) {
+		const auto& image = info.images[i];
+		ShaderTextureResource t;
+		std::copy_n(prep.resources.images[i].dwords.begin(), 8, t.fields);
+		auto words = prep.resources.images[i].dwords;
+		const auto ref = GetTexture(words.data(), ViewUseOf(image));
+		std::snprintf(part, sizeof(part), " | i%zu%s%s %" PRIx64 " f%u %ux%u l%u-%u -> %p base %p %lux%lu pf%lu%s%s",
+		              i, image.written ? "W" : "", image.read ? "r" : "", t.Base40(),
+		              static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u,
+		              t.BaseLevel(), t.LastLevel(), (__bridge void*)ref.texture,
+		              (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.width),
+		              static_cast<unsigned long>(ref.texture.height),
+		              static_cast<unsigned long>(ref.texture.pixelFormat), ref.null ? " NULL" : "",
+		              ref.target ? " target" : "");
+		text += part;
+	}
+	for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size() && i < 12; i++) {
+		ShaderBufferResource v;
+		std::copy_n(prep.resources.buffers[i].dwords.begin(), 4, v.fields);
+		std::snprintf(part, sizeof(part), " | b%zu%s %" PRIx64 "+%" PRIx64, i,
+		              info.buffers[i].written ? "w" : "", v.Base48(), v.GetSize());
+		text += part;
+	}
+	PSM_LOG("%s", text.c_str());
 }
 
 NSString* const g_guard_source =
@@ -237,6 +352,11 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	}
 	if (!gpu_counts && (counts[0] == 0 || counts[1] == 0 || counts[2] == 0)) {
 		g_stats.skipped_zero++;
+		if (LogFrame()) {
+			PSM_LOG("cslog cs at 0x%" PRIx64 ": %s zero groups %ux%ux%u (args 0x%" PRIx64 ")",
+			        cs.cs_regs.data_addr, indirect ? "indirect" : "direct", counts[0], counts[1],
+			        counts[2], args.indirect);
+		}
 		return;
 	}
 
@@ -268,6 +388,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	const auto*      program     = GetProgram(params, input, prep, push_cursor);
 	if (program == nullptr) {
 		g_stats.no_program++;
+		if (LogFrame()) {
+			PSM_LOG("cslog cs at 0x%" PRIx64 ": no program", cs.cs_regs.data_addr);
+		}
 		return;
 	}
 	if (thread_dimensions) {
@@ -277,6 +400,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	const auto* pipeline = GetPipeline(*program);
 	if (pipeline == nullptr) {
 		g_stats.no_pipeline++;
+		if (LogFrame()) {
+			LogDispatch(*program, prep, "NO PIPELINE", counts, nullptr);
+		}
 		return;
 	}
 	const auto& module = *static_cast<const ShaderModule*>(
@@ -287,10 +413,17 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		return;
 	}
 
+	if (LogFrame()) {
+		LogDispatch(*program, prep, gpu_counts ? "gpu-indirect" : indirect ? "indirect" : "direct",
+		            counts, &module);
+	}
 	uint64_t   fill_address = 0, fill_size = 0;
 	uint32_t   fill_word = 0;
-	const bool fill      = !indirect && ResolveBufferFill(input, counts, args.mode, thread_dimensions,
-	                                                      fill_address, fill_size, fill_word);
+	const bool fill      = !indirect && (ResolveBufferFill(input, counts, args.mode, thread_dimensions,
+	                                                       fill_address, fill_size, fill_word) ||
+	                                (!thread_dimensions &&
+	                                 ResolvePatternFill(*program, input, counts, fill_address,
+	                                                    fill_size, fill_word)));
 	LogLarge(*program, input, counts, fill, fill_address, fill_size, fill_word);
 	if (fill && ConsumeSurfaceFill(fill_address, fill_size, fill_word)) {
 		g_stats.surface_fills++; // a surface's next pass clears instead
@@ -305,6 +438,8 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		std::copy_n(counts, 3, dispatch.groups);
 	}
 	dispatch.lds_dwords = input.lds_size_dwords;
+	dispatch.fill       = fill;
+	dispatch.fill_word  = fill_word;
 	if (!ResolveStage(input.stage, module, bindings, &dispatch)) {
 		g_stats.no_pipeline++;
 		return;

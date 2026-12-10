@@ -124,9 +124,10 @@ struct Resolver {
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {
-				const bool fill = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
-				                  snapshot.uniform_fill.resource == index;
-				NoteMetadataWrite(base, ref.size, fill, snapshot.uniform_fill.value);
+				const bool uniform = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
+				                     snapshot.uniform_fill.resource == index;
+				NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
+				                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
 			}
 		} else {
 			Sync::NoteGpuRead(base, ref.size);

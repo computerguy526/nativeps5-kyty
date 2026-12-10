@@ -56,6 +56,8 @@ struct StageBindings {
 struct DispatchBind {
 	uint32_t threads[3] = {}; // the thread extents (dispatch_thread_dword)
 	uint32_t groups[3]  = {}; // 0: an indirect dispatch
+	bool     fill = false;    // every dword it writes is fill_word
+	uint32_t fill_word  = 0;
 	uint32_t lds_dwords = 0;  // ShaderComputeInputInfo::lds_size_dwords (LDS in a device buffer)
 };
 
