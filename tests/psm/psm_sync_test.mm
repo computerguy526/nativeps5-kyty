@@ -351,9 +351,12 @@ PSM_TEST(draw_reads_keep_their_bytes_from_a_later_fill) {
 	PSM_EQ(*Word(1u << 20u), 42u); // not overwritten under the draw
 	PSM_EQ(Sync::GetStats().fills_gpu - s0.fills_gpu, uint64_t {1});
 	const uint32_t label = 1;
-	PSM_CHECK(!Sync::TryWriteDataGpu(Base + (1u << 20u) + 1024, &label, 4)); // label-sized: CPU
+	// Label-sized: behind recorded work only in a 16 KiB page that work reads, else the CPU's.
+	PSM_CHECK(Sync::TryWriteDataGpu(Base + (1u << 20u) + 1024, &label, 4));
+	PSM_CHECK(!Sync::TryWriteDataGpu(Base + (1u << 20u) + 65536, &label, 4));
 	Sync::WaitIdle();
 	PSM_EQ(*Word(1u << 20u), 43u);
+	PSM_EQ(*Word((1u << 20u) + 1024), 1u);
 }
 
 PSM_TEST(gds_fill_copy_read) {
