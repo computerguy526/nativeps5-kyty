@@ -30,6 +30,7 @@ void Start() {
 	static const bool done = [] {
 		const auto path = std::filesystem::temp_directory_path() / "psm_wind_test.tsv";
 		std::ofstream(path) << "steps\t*\t1111\t-\t92\n"
+		                       "still\t*\t1111\t-\t196,200\n"
 		                       "steps\t*\t2222\t-\t56\n"
 		                       "fast\t*\t2222\t-\tnostore\n";
 		setenv("KYTY_FOLIAGE_FILE", path.c_str(), 1);
@@ -81,6 +82,25 @@ PSM_TEST(a_list_and_a_cache_give_it_back) {
 	again.logical_stage = ShaderType::Vertex;
 	PSM_CHECK(ShaderRestoreFoliageWords(again, Key(Info(Wind))));
 	PSM_EQ(WindSteps::PinOf(again), WindSteps::PinWord(92, 2));
+}
+
+// No sway (the STILL key) and fewer steps together: the cheapest plants.
+PSM_TEST(no_sway_keeps_the_count) {
+	Start();
+	const auto  swaying = Key(Info(Wind));
+	std::string a, b;
+	FoliageLever::OnKey(a, b);
+	const auto still = Info(Wind);
+	PSM_EQ(still.cb_pin_count, 3u);
+	PSM_EQ(WindSteps::PinOf(still), WindSteps::PinWord(92, 2));
+	uint32_t plain = 0;
+	for (uint32_t i = 0; i < still.cb_pin_count; i++) {
+		plain += still.cb_pin_offsets[i] == 196 || still.cb_pin_offsets[i] == 200 ? 1u : 0u;
+	}
+	PSM_EQ(plain, 2u); // the wind's time, this frame's and the last one's
+	PSM_CHECK(Key(still) != swaying);
+	FoliageLever::OnKey(a, b);
+	PSM_CHECK(Key(Info(Wind)) == swaying);
 }
 
 PSM_TEST_MAIN()
