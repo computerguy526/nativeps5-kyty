@@ -206,14 +206,16 @@ void Complete(uint64_t id, uint64_t now, int error_code, bool oom) {
 	s.last_progress_ns = now;
 }
 
-uint64_t Commit(uint64_t now) {
+uint64_t Commit(uint64_t now, bool side = false) {
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
 	const auto      id = s.next_id++;
 	auto&           flight = s.in_flight[id];
 	flight.commit_ns       = now;
-	flight.shaders         = std::move(s.open_shaders);
-	s.open_shaders.clear();
+	if (!side) { // a side buffer holds none of the draws noted: they stay for the recorded one
+		flight.shaders = std::move(s.open_shaders);
+		s.open_shaders.clear();
+	}
 	s.stats.watched++;
 	return id;
 }
@@ -345,6 +347,7 @@ Stats GetStats() noexcept {
 void SetExitForTest(ExitFn fn) noexcept { g_exit.store(fn); }
 void StepForTest(uint64_t now_ns) noexcept { Step(now_ns); }
 uint64_t NoteCommitForTest(uint64_t now_ns) noexcept { return Commit(now_ns); }
+uint64_t NoteSideCommitForTest(uint64_t now_ns) noexcept { return Commit(now_ns, true); }
 void NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexcept {
 	Complete(id, now_ns, error_code, error_code == static_cast<int>(MTLCommandBufferErrorOutOfMemory));
 }
@@ -396,10 +399,10 @@ void Init(id<MTLDevice> device) {
 	});
 }
 
-bool Watch(id<MTLCommandBuffer> cb) {
-	ResetWork();
+bool Watch(id<MTLCommandBuffer> cb, bool side) {
+	if (!side) ResetWork();
 	if (!MaySubmit()) return false;
-	const auto flight = Commit(NowNs());
+	const auto flight = Commit(NowNs(), side);
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		const bool error = done.status == MTLCommandBufferStatusError || done.error != nil;
 		const int  code  = error ? (done.error != nil && done.error.code != 0 ? static_cast<int>(done.error.code) : -1) : 0;

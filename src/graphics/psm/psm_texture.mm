@@ -599,7 +599,7 @@ void FlushPending(bool signal) {
 		}
 		in_flight->fetch_sub(1, std::memory_order_release);
 	}];
-	(void)Guard::Watch(cb); // watched; committed even when stopped (its handler releases waiters)
+	(void)Guard::Watch(cb, true); // watched; committed even when stopped (its handler releases waiters)
 	[cb commit];
 	while (!g.sent.empty() && !g.sent.front().busy->load(std::memory_order_acquire)) {
 		g.sent.pop_front();
@@ -1394,7 +1394,7 @@ id<MTLTexture> NullTexture(const ViewUse& use) {
 		}
 		id<MTLCommandBuffer> cb = [g.queue commandBuffer];
 		[[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
-		(void)Guard::Watch(cb);
+		(void)Guard::Watch(cb, true);
 		[cb commit];
 	}
 	Memory::AddResident(texture);

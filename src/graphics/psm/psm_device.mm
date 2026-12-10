@@ -311,7 +311,7 @@ void DumpFrame(id<MTLTexture> source) {
 		             static_cast<unsigned long long>(present), w, h,
 		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 	}];
-	(void)Guard::Watch(cb);
+	(void)Guard::Watch(cb, true);
 	[cb commit];
 }
 
