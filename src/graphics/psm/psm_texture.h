@@ -14,8 +14,9 @@
 //   BeginCommandBuffer(cb) right after a main command buffer is created (encodes the wait for the
 //   uploads of it: an MTLEvent, the two cannot overlap on the GPU).
 //
-// Colour surfaces have RenderTarget|ShaderRead|ShaderWrite usage (lossless on this GPU family) and
-// depth ones RenderTarget|ShaderRead; a texture that is only read has ShaderRead.
+// Targets have RenderTarget|ShaderRead usage, read-only textures ShaderRead: both lossless. The first
+// storage use of a surface recreates it with ShaderWrite (which, like PixelFormatView, turns lossless
+// compression off: measured 2.6..5x slower sampling on an M4 Pro).
 //
 // All functions: recording (GPU/CP) thread.
 

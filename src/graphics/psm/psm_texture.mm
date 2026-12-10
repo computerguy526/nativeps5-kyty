@@ -192,15 +192,20 @@ MTLTextureType BaseType(const Surface& s) {
 	return s.layout.layers > 1 ? MTLTextureType2DArray : MTLTextureType2D;
 }
 
-MTLTextureUsage TargetUsage(const Surface& s) {
+// A target has no ShaderWrite: measured on an M4 Pro (4K, generated contents), ShaderWrite and
+// PixelFormatView alike turn lossless compression off: sampling 2.6..5x slower, RGBA16F load+store
+// 2.8x slower. A target that becomes a storage image gains it then (ResolveSurface).
+MTLTextureUsage TargetUsage(const Surface& s, bool storage) {
 	if (s.is_depth || s.is_stencil) {
 		return MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 	}
 	MTLTextureUsage usage = MTLTextureUsageShaderRead;
 	if (s.block == 1) {
-		usage |= MTLTextureUsageRenderTarget;
-		if (s.samples == 1) {
+		if (storage && s.samples == 1) {
 			usage |= MTLTextureUsageShaderWrite;
+		}
+		if (!storage || s.pixel_format != MTLPixelFormatRGB9E5Float) {
+			usage |= MTLTextureUsageRenderTarget;
 		}
 	}
 	return usage;
@@ -837,10 +842,7 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use) {
 			s.target = true;
 			g.registry_epoch++;
 		}
-		usage |= TargetUsage(s);
-		if (s.pixel_format == MTLPixelFormatRGB9E5Float) {
-			usage &= ~static_cast<MTLTextureUsage>(MTLTextureUsageRenderTarget);
-		}
+		usage |= TargetUsage(s, true);
 	}
 	const uint32_t view_format = s.is_depth || s.is_stencil ? s.pixel_format
 	                             : use.atomic               ? uint32_t {MTLPixelFormatR32Uint}
@@ -1301,7 +1303,7 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		g.registry_epoch++;
 	}
 	s->acquired = g.next_acquire++;
-	const auto usage = TargetUsage(*s) | (s->texture != nil ? s->usage : MTLTextureUsageUnknown);
+	const auto usage = TargetUsage(*s, false) | (s->texture != nil ? s->usage : MTLTextureUsageUnknown);
 	if (s->texture == nil) {
 		if (!MakeTexture(*s, usage)) {
 			return nil;

@@ -312,17 +312,20 @@ PSM_TEST(target_is_sampled_without_a_copy) {
 	    Sampled2D);
 	PSM_CHECK(srgb.base == target && srgb.texture != target && srgb.texture.parentTexture == target);
 	PSM_EQ(uint32_t(srgb.texture.pixelFormat), uint32_t(MTLPixelFormatRGBA8Unorm_sRGB));
-	// Storage: the same texture.
+	PSM_CHECK((target.usage & MTLTextureUsageShaderWrite) == 0); // lossless
+	// Storage: the surface gains ShaderWrite once (a new texture, contents copied).
 	ViewUse storage;
 	storage.storage  = true;
 	storage.identity = true;
-	PSM_CHECK(GetTexture(t.w, storage).base == target);
+	const auto written = GetTexture(t.w, storage).base;
+	PSM_CHECK(written != target && (written.usage & MTLTextureUsageShaderWrite) != 0);
+	PSM_CHECK(AcquireTarget(d, &fresh) == written && !fresh);
 	// Guest memory changes do not overwrite a live target.
 	g_version++;
 	g_epoch++;
-	PSM_CHECK(GetTexture(t.w, Sampled2D).base == target);
+	PSM_CHECK(GetTexture(t.w, Sampled2D).base == written);
 	PSM_EQ(GetTextureStats().uploads, uploads);
-	PSM_CHECK(FindSurface(d.address) == target);
+	PSM_CHECK(FindSurface(d.address) == written);
 	PSM_CHECK(Submit());
 }
 
