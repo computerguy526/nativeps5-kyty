@@ -1,0 +1,60 @@
+#ifndef EMULATOR_SRC_GRAPHICS_PSM_PSM_PROGRAM_H_
+#define EMULATOR_SRC_GRAPHICS_PSM_PSM_PROGRAM_H_
+
+// psmetal: guest shader -> SPIR-V program + this draw's resources (no Vulkan, no Metal). The
+// equivalent of PipelineCache::ProgramCache, shared by draws (psm_draw) and dispatches (psm_compute):
+//
+//   ShaderComputeInputInfo input {...};                     // dispatch fields filled by the caller
+//   ShaderParams params = PrepareProgram(cs_regs, sh_regs, input);
+//   uint32_t push_cursor = 0;
+//   StagePrep prep;                                         // reuse one object: keeps its capacity
+//   const Program* program = GetProgram(params, input, prep, push_cursor);
+//   // null: skip the dispatch (the recompiler refused it, or its tables cannot be read; logged)
+//   program->info      (CompiledShaderInfo: bindings layout, buffers/images/samplers, inputs)
+//   program->spirv     -> psmshader's SPIR-V -> MSL -> MTLFunction, cached in program->host
+//   prep.resources     (V#/T#/S# dwords, flattened SRT, user data of this draw)
+
+#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/shaderCompiler.h"
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+namespace Libs::Graphics::Psm {
+
+// One compiled permutation. Never moved or freed.
+struct Program {
+	uint64_t                                     id = 0; // content hash of the SPIR-V
+	ShaderType                                   stage = ShaderType::Unknown;
+	ShaderRecompiler::IR::CompiledShaderInfo     info;
+	ShaderRecompiler::IR::ResourceSpecialization specialization;
+	std::vector<uint32_t>                        spirv;
+	// The Metal side's object for this program (psmshader's ShaderModule*), filled lazily.
+	mutable std::atomic<void*> host {nullptr};
+};
+
+struct StagePrep {
+	ShaderRecompiler::IR::ResourceSnapshot       resources;
+	ShaderRecompiler::IR::ResourceSpecialization specialization;
+	const Program*                               program = nullptr;
+};
+
+// CP thread. Also sets input.stage = {&program->info, &prep.resources} and advances push_cursor.
+const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
+                          uint32_t& push_cursor);
+const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
+                          uint32_t& push_cursor);
+const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input, StagePrep& prep,
+                          uint32_t& push_cursor);
+
+struct ProgramCounters {
+	uint64_t translated = 0, permutations = 0, refused = 0, materialize_failed = 0, compile_ns = 0;
+};
+ProgramCounters GetProgramCounters();
+
+} // namespace Libs::Graphics::Psm
+
+#endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_PROGRAM_H_
