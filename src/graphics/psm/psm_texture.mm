@@ -138,6 +138,7 @@ struct Entry {
 	uint64_t                           epoch   = 0;       // g.registry_epoch
 	bool                               storage = false;
 	bool                               shared  = false; // several live targets share the address
+	uint8_t                            first_level = 0; // TextureRef::first_level
 	__unsafe_unretained id<MTLTexture> view    = nil; // owned by surface->views / the surface / null set
 	uint64_t                           resource_id = 0;
 };
@@ -1504,6 +1505,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		}
 		entry->surface     = view != nil ? surface : nullptr;
 		entry->view        = view;
+		entry->first_level = static_cast<uint8_t>(view != nil ? std::max(w.base_level, surface->first) : 0u);
 		entry->serial      = view != nil ? surface->serial : 0;
 		entry->resource_id = view != nil ? view.gpuResourceID._impl : 0;
 		entry->storage     = use.storage;
@@ -1535,6 +1537,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 			return NullRef(use);
 		}
 		entry->view        = view;
+		entry->first_level = static_cast<uint8_t>(std::max(w.base_level, s.first));
 		entry->serial      = s.serial;
 		entry->resource_id = view.gpuResourceID._impl;
 	}
@@ -1549,6 +1552,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.base        = s.texture;
 	ref.version     = entry->serial;
 	ref.target      = s.target;
+	ref.first_level = entry->first_level;
 	ref.stable      = !s.target && s.mirror_uid == 0 && !entry->shared;
 	ref.surface     = &s;
 	return ref;

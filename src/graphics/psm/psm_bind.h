@@ -34,6 +34,7 @@ namespace Libs::Graphics::Psm {
 enum class EncoderStage : uint8_t { Compute, Vertex, Fragment, Object, Mesh };
 
 class BindlessTable; // psm_bindless.h
+struct TextureRef;   // psm_texture.h
 
 struct StageBindings {
 	const ShaderModule* module = nullptr;
@@ -44,6 +45,7 @@ struct StageBindings {
 	bool writes_memory = false; // buffer or image stores/atomics
 	bool reads_images  = false; // images the GPU writes (targets, storage images)
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
+	bool counts_levels  = false; // into the mip statistics of this point of the stream (psm_lodstats.h)
 	uint32_t null_buffers = 0, unsupported = 0;
 	uint64_t tick = 0; // the tick the bindings are valid for (Sync::CurrentTick() when resolved)
 #ifdef __OBJC__
@@ -82,6 +84,11 @@ struct BindStats {
 [[nodiscard]] BindStats GetBindStats() noexcept;
 // NPS5_PSM_BINDLESS=1: shaders may sample bindless images (off by default; read once).
 [[nodiscard]] bool BindlessEnabled() noexcept;
+
+// Asked for each image of a draw's stage (psm_upscale.h); true: `ref` is bound instead. Null: none.
+using ImageHook = bool (*)(const ShaderRecompiler::IR::CompiledShaderInfo& info, uint32_t image,
+                           TextureRef& ref);
+void SetImageHook(ImageHook hook);
 
 #ifdef __OBJC__
 // Sets the argument buffer at [[buffer(0)]] of `stage` on a compute/render encoder.

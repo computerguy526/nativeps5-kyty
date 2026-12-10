@@ -15,6 +15,11 @@ class Context;
 class Shader;
 } // namespace Libs::Graphics::HW
 
+namespace Libs::Graphics::ShaderRecompiler::IR {
+struct CompiledShaderInfo;
+struct ResourceSnapshot;
+} // namespace Libs::Graphics::ShaderRecompiler::IR
+
 namespace Libs::Graphics::Psm {
 struct ShaderModule;
 }
@@ -47,6 +52,11 @@ struct Stats {
 [[nodiscard]] Stats GetStats() noexcept;
 
 void Shutdown();
+
+// Asked before each dispatch is recorded (psm_upscale.h); true: it is not. Null: none.
+using DispatchHook = bool (*)(const ShaderRecompiler::IR::CompiledShaderInfo&  info,
+                              const ShaderRecompiler::IR::ResourceSnapshot& resources);
+void SetDispatchHook(DispatchHook hook);
 
 // Builds and keeps the pipeline of a kernel a dispatch will ask for (psm_cache_prepare.h). Any thread.
 bool PrepareKernel(const ShaderModule& module);

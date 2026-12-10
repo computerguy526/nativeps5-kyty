@@ -2,6 +2,7 @@
 
 #include "graphics/psm/psm_draw.h"
 
+#include "common/liveSwitch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/viewportTransform.h"
 #include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
@@ -9,6 +10,7 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
@@ -22,6 +24,7 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_upscale.h"
 #include "graphics/psm/psm_vbuf.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -49,6 +52,13 @@ namespace Libs::Graphics::Psm {
 namespace {
 
 namespace IR = ShaderRecompiler::IR;
+
+// KYTY_DRAW_SKIP_VS / _PS (psm_draw_skip.h).
+ProgramList  g_skip_vertex, g_skip_pixel;
+Live::Switch g_skip_vertex_switch("KYTY_DRAW_SKIP_VS",
+                                  [](const char* value) { return g_skip_vertex.Parse(value); });
+Live::Switch g_skip_pixel_switch("KYTY_DRAW_SKIP_PS",
+                                 [](const char* value) { return g_skip_pixel.Parse(value); });
 
 uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -757,6 +767,7 @@ bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runt
 	if (enabled && slot.pass != 0 && PassOpen() && PassSerial() == slot.pass &&
 	    slot.bind.module == &module && slot.bind.tick == Sync::CurrentTick() &&
 	    !slot.bind.writes_memory && !slot.bind.unknown_access && !slot.bind.reads_images &&
+	    !slot.bind.counts_levels &&
 	    slot.prep.program == prep.program &&
 	    SameResources(slot.prep.resources, prep.resources)) {
 		reused++;
@@ -1099,6 +1110,11 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 	}
 	ApplyClipSpace(ctx, vertex_info);
 	ApplyFoliage(vertex_info, vertex_params.hash, pixel_params.hash); // (KYTY_FOLIAGE_FILE)
+	if (DrawSwitchedOff(g_skip_vertex, g_skip_pixel, vertex_params.hash, pixel_params.hash, ps_active,
+	                    indirect ? 0u : args.index_count)) [[unlikely]] {
+		d.counters.switched_off++;
+		return true;
+	}
 
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
@@ -1297,6 +1313,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 
 	profile.Mark(Lap::Modules);
+	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
+		if (Upscale::BeforeDraw(pixel->info, d.pixel_prep.resources, pass)) { // may end the open pass
+			return true;
+		}
+	}
 	// Resources: may upload, detile or end the open pass; nothing may be open after this.
 	if (!ResolveDrawStage(d.vertex_slot, job.vertex_prep, vertex_info.stage, *vertex_module,
 	                      d.counters.stage_reuse) ||
@@ -1706,6 +1727,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 	LogDraw(ctx, ucfg, args, d, job, active, "ok");
 	profile.Mark(Lap::Encode);
+	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
+		Upscale::AfterDraw();
+	}
 	return true;
 }
 

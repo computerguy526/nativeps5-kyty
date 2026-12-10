@@ -100,6 +100,7 @@ struct TextureRef {
 	uint64_t       version     = 0;   // changes when the texture object for this T# is replaced
 	bool           null        = false;
 	bool           target      = false; // a render target / storage image of the GPU (hazards)
+	uint8_t        first_level = 0;     // the guest's mip level that the view's level 0 shows
 	// The same T# and use give the same answer while TextureStamp() stays, if every use of it in
 	// between calls TouchTexture(surface) first (surface null: a null texture, nothing to call).
 	bool           stable      = false;
