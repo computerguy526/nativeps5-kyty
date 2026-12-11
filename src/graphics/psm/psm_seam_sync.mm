@@ -61,6 +61,9 @@
 #undef private
 #undef protected
 
+#if defined(KEEL_GPU)
+#include "keel/render.h"
+#endif
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
@@ -73,6 +76,12 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+
+#if defined(KEEL_GPU)
+namespace {
+const Keel::Renderer& KR() { return *Keel::Current(); } // keel/render.h: psm_keel.mm fills it
+} // namespace
+#endif
 
 namespace Libs::Graphics {
 
@@ -236,11 +245,19 @@ void           CommandScheduler::Flush() {
 }
 void CommandScheduler::FlushAndWait() {
 	m_flush_held = false;
+#if defined(KEEL_GPU)
+	KR().wait_idle(Keel::WaitReason::Idle);
+#else
 	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle);
+#endif
 }
 void CommandScheduler::Finish() {
 	m_flush_held = false;
+#if defined(KEEL_GPU)
+	KR().wait_idle(Keel::WaitReason::Idle); // the registers stay bound
+#else
 	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle); // the registers stay bound
+#endif
 }
 uint64_t CommandScheduler::Submit(SubmitInfo, bool) {
 	const auto tick = Psm::Sync::Flush(Psm::Sync::FlushCause::Other, true);
@@ -637,11 +654,19 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (!is_gds && FillLabel(vaddr, size, value)) {
 		return;
 	}
+#if defined(KEEL_GPU)
+	KR().fill(vaddr, size, value, is_gds);
+#else
 	Psm::Sync::FillBuffer(vaddr, size, value, is_gds);
+#endif
 }
 void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst_gds,
                              bool src_gds) {
+#if defined(KEEL_GPU)
+	KR().copy(dst, src, size, dst_gds, src_gds);
+#else
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
+#endif
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
 	if (Psm::Sync::TakeQueryClear(vaddr, size)) {
@@ -656,22 +681,42 @@ bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t
 			return false; // the caller defers it behind that label (CpVisibleLabelOverlaps), or writes it
 		}
 	}
+	#if defined(KEEL_GPU)
+	return WriteLabel(vaddr, data, size) || KR().write_data(vaddr, data, size);
+#else
 	return WriteLabel(vaddr, data, size) || Psm::Sync::TryWriteDataGpu(vaddr, data, size);
+#endif
 }
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool, bool) {
+#if defined(KEEL_GPU)
+	(void)KR().on_cpu_read(vaddr, size);
+#else
 	(void)Psm::Sync::OnCpuRead(vaddr, size);
+#endif
 }
 // "GPU dirty": uncompleted GPU work writes the bytes (guest memory is zero copy: once the tick
 // completed they are in it). The CP then waits for it (SynchronizeGpuBackingForRead) or lets the
 // GPU read them (indirect arguments).
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::IsRegionGpuModifiedRelaxed(uint64_t vaddr, uint64_t size) const {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::HasPendingBackingPublication(uint64_t, uint64_t) const { return false; }
 void BufferCache::WaitBackingPublications(uint64_t, uint64_t) {}
@@ -894,8 +939,13 @@ int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue e
 
 void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
 	// dst is the packet's: a guest address.
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
+	KR().read_gds(Guest::Host(dst), dw_offset, dw_size);
+#else
 	(void)Psm::Memory::NoteCpuWrite(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
 	Psm::Sync::ReadGds(Guest::Host(dst), dw_offset, dw_size);
+#endif
 }
 
 } // namespace Sync

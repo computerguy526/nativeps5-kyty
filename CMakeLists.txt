@@ -4243,14 +4243,16 @@ if(APPLE)
 		endforeach()
 		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt")
 	endif()
+	set(kyty_psm_own_all ${kyty_psm_own})
+	list(FILTER kyty_psm_own EXCLUDE REGEX "/psm_keel\\.mm$") # keel_gpu only (KEEL_GPU)
 	add_library(kyty_gpu_psm SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_psm_own})
 	target_compile_definitions(kyty_gpu_psm PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1)
 	target_include_directories(kyty_gpu_psm BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
 	target_include_directories(kyty_gpu_psm PRIVATE ${inc_headers} /opt/homebrew/opt/spirv-cross/include)
-	set(kyty_psm_cxx ${kyty_psm_own})
+	set(kyty_psm_cxx ${kyty_psm_own_all})
 	list(FILTER kyty_psm_cxx INCLUDE REGEX "\\.(cpp|mm)$")
 	set_source_files_properties(${kyty_psm_cxx} PROPERTIES COMPILE_OPTIONS "-Wno-error;-fexceptions;-Wno-unused-function;-Wno-unused-variable")
-	set(kyty_psm_objcxx ${kyty_psm_own})
+	set(kyty_psm_objcxx ${kyty_psm_own_all})
 	list(FILTER kyty_psm_objcxx INCLUDE REGEX "\\.mm$")
 	set_source_files_properties(${kyty_psm_objcxx} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;objective-c++;-Wno-error;-fexceptions;-fobjc-arc;-Wno-unused-function;-Wno-unused-variable")
 	target_link_libraries(kyty_gpu_psm PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
@@ -4264,6 +4266,31 @@ if(APPLE)
 	endif()
 	set(KYTY_PSM_UNDEFINED "error" CACHE STRING "kyty_gpu_psm: error | dynamic_lookup (to list what is still undefined)")
 	target_link_options(kyty_gpu_psm PRIVATE -Wl,-undefined,${KYTY_PSM_UNDEFINED})
+
+	# keel (side branch keel/*): keel_gpu.dylib = kyty_gpu_psm's sources with KEEL_GPU defined, so the front end reaches psm
+	# through keel/render.h (src/keel/include/keel/render.h, filled by psm_keel.mm); the generated weak stubs are replaced by
+	# strong, counted definitions (keel_legacy_stats.S, tools/keel/gen_legacy_stats.py) and the library links -undefined error
+	# with no weak symbol. Same entry symbol (KytyGpuGetApi), same ABI: NPS5_KYTY_GPU_LIB may name either library.
+	#   cmake --build <dir> --target keel_gpu
+	set(kyty_keel_own ${kyty_psm_own_all})
+	list(FILTER kyty_keel_own EXCLUDE REGEX "/psm_seam_stubs\\.S$")
+	list(APPEND kyty_keel_own "${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp"
+		"${KYTY_SOURCE_DIR}/keel/front/keel_legacy_stats.S")
+	add_library(keel_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_keel_own})
+	target_compile_definitions(keel_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1 KEEL_GPU=1)
+	target_include_directories(keel_gpu BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
+	target_include_directories(keel_gpu PRIVATE ${inc_headers} "${KYTY_SOURCE_DIR}/keel/include" /opt/homebrew/opt/spirv-cross/include)
+	set_source_files_properties("${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp" PROPERTIES COMPILE_OPTIONS "-Wno-error")
+	target_link_libraries(keel_gpu PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+	set_target_properties(keel_gpu PROPERTIES PREFIX "" OUTPUT_NAME "keel_gpu" SUFFIX ".dylib")
+	if(KYTY_GPU_IPO)
+		target_compile_options(keel_gpu PRIVATE -flto=thin)
+		target_link_options(keel_gpu PRIVATE -flto=thin)
+	endif()
+	target_link_options(keel_gpu PRIVATE -Wl,-undefined,error)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
