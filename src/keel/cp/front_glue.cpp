@@ -13,6 +13,9 @@
 
 namespace Keel::Cp {
 namespace {
+RegsHasher g_hasher = nullptr; // shadow::HashRegs of keel_gpu (shadow_kyty.cpp); null in standalone builds
+}
+namespace {
 
 // ---- the sink that executes ----
 class ExecSink final : public OpSink {
@@ -116,7 +119,7 @@ public:
 		*op = shadow::MakeTuple(v);
 		if ((r.h.flags & FlagHasSnapshot) != 0) {
 			*dirty = r.h.dirty;
-			if (shadow::HashRegsFn != nullptr) { *regs = shadow::HashRegsFn(m_front.State().ctx, m_front.State().ucfg, m_front.State().sh); *has_regs = true; }
+			if (g_hasher != nullptr) { *regs = g_hasher(m_front.State().ctx, m_front.State().ucfg, m_front.State().sh); *has_regs = true; }
 		}
 		return Step::Op;
 	}
@@ -219,7 +222,8 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 	return result;
 }
 
-void RegisterFront() {
+void RegisterFront(RegsHasher hasher) {
+	if (hasher != nullptr) g_hasher = hasher;
 	static glue::Front front;
 	front.run_slice = &Slice;
 	glue::SetFront(&front);

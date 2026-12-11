@@ -277,7 +277,27 @@ static void ConstRam() {
 	CHECK(got[0] == 0xa && got[1] == 0xb);
 }
 
+static void MemSemaphoreOnComputeOnly() {
+	alignas(8) uint64_t counter = 0;
+	const auto lo = static_cast<uint32_t>(Addr(&counter)), hi = static_cast<uint32_t>(Addr(&counter) >> 32);
+	Words sig = {Hdr(4, 0x39), lo, hi, 6u << 29}, wait = {Hdr(4, 0x39), lo, hi, 7u << 29};
+	Rig gfx; CHECK(gfx.Run(sig)); CHECK_EQ(gfx.sink.ops.size(), 0u); CHECK_EQ(gfx.front.Unsupported(), 1u); // Kyty: only a direct (compute) front
+	Rig cs({}, 0x20);
+	CHECK(!cs.Run(sig));                                   // lockstep like a wait: the back answers (signal: not suspended)
+	cs.front.Answer(OpKind::MemSemaphore, 0); CHECK(cs.front.Run(cs.exec));
+	CHECK(cs.sink.ops.size() == 1 && cs.sink.ops[0].Kind() == OpKind::MemSemaphore);
+	CHECK_EQ(cs.sink.ops[0].As<MemSemaphoreOp>().signal, 1u);
+	Words both = wait; Cat(both, DrawAuto());
+	Rig w({}, 0x20);
+	CHECK(!w.Run(both));                                   // a wait is lockstep: suspended until answered
+	CHECK_EQ(w.sink.ops[0].As<MemSemaphoreOp>().signal, 0u);
+	w.front.Answer(OpKind::MemSemaphore, 0);
+	CHECK(w.front.Run(w.exec));
+	CHECK_EQ(w.sink.ops.size(), 2u);
+}
+
 int main() {
+	MemSemaphoreOnComputeOnly();
 	Fillers();
 	RegisterWritesAndDirty();
 	WaitIsLockstep();
