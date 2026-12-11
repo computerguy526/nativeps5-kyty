@@ -812,6 +812,33 @@ static void ClearImage(id<MTLTexture> base) {
 	MutableTargetCounters().sampled_clears++;
 }
 
+std::string ClearLogImages(uint64_t meta) {
+	std::string out;
+	char        line[160];
+	for (const auto& [texture, color]: g_clearable_images) {
+		if (color.meta.address == meta) {
+			const bool target = g_clearable.contains(texture);
+			std::snprintf(line, sizeof(line), " | image 0x%llx %ux%u %p%s%s", static_cast<unsigned long long>(color.surface.address),
+			              color.surface.width, color.surface.height, texture, target ? " also a target" : "",
+			              (__bridge const void*)FindSurface(color.surface.address) == texture ? "" : " not the newest");
+			out += line;
+			if (target && g_clearable[texture].color.meta.address != meta) {
+				std::snprintf(line, sizeof(line), " of 0x%llx", static_cast<unsigned long long>(g_clearable[texture].color.meta.address));
+				out += line;
+			}
+		}
+	}
+	for (const auto& [texture, target]: g_clearable) {
+		if (target.color.meta.address == meta) {
+			std::snprintf(line, sizeof(line), " | target 0x%llx %ux%u %p%s", static_cast<unsigned long long>(target.color.surface.address),
+			              target.color.surface.width, target.color.surface.height, texture,
+			              (__bridge const void*)FindSurface(target.color.surface.address) == texture ? "" : " not the newest");
+			out += line;
+		}
+	}
+	return out;
+}
+
 // A pass that only clears, when a fast clear of this texture is pending.
 static void MaterializePendingClear(id<MTLTexture> base) {
 	if (!AnyMetaClearPending()) {

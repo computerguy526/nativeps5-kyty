@@ -487,6 +487,7 @@ struct MetaRange {
 	uint64_t armed  = 0; // one bit per slice (up to 64) with a pending fast clear
 	bool     word_known = false;
 	uint32_t word       = 0;
+	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
 };
 struct Fill {
 	uint64_t address = 0, size = 0;
@@ -533,6 +534,24 @@ bool WordClears(MetaKind kind, bool known, uint32_t word) {
 	}
 }
 
+// NPS5_PSM_CLEAR_LOG=<n> (0): at most n lines about fast clears that nothing took before the next one
+// came (an image that keeps what it had), and every 300 frames the clears of each range that had some.
+int64_t ClearLog() {
+	static const int64_t lines = EnvInt("NPS5_PSM_CLEAR_LOG", 0);
+	return lines;
+}
+
+void NoteMissedClear(uint64_t base, uint32_t kind, uint32_t word) {
+	static int64_t logged = 0;
+	if (logged >= ClearLog()) {
+		return;
+	}
+	logged++;
+	PSM_LOG("clear missed f%llu: 0x%llx kind %u word %08x%s",
+	        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+	        static_cast<unsigned long long>(base), kind, word, ClearLogImages(base).c_str());
+}
+
 // Applies a write to one range; true when it changed the range's state.
 void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 	const uint32_t slices = std::clamp(range.slices, 1u, 64u);
@@ -553,6 +572,11 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 	}
 	const bool was = range.armed != 0;
 	if (WordClears(range.kind, fill.word_known, fill.word)) {
+		range.fills++;
+		if ((range.armed & bits) != 0) {
+			range.missed++;
+			NoteMissedClear(base, static_cast<uint32_t>(range.kind), fill.word);
+		}
 		range.armed |= bits;
 		range.word_known = fill.word_known;
 		range.word       = fill.word;
@@ -1160,6 +1184,7 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 		g_armed--;
 	}
 	g_counters.meta_clears++;
+	range.taken++;
 	if (DumpBusy()) [[unlikely]] {
 		PSM_LOG("cslog metadata clear taken 0x%llx kind %u word %08x", static_cast<unsigned long long>(meta.address),
 		        static_cast<unsigned>(meta.kind), word);
@@ -1191,6 +1216,25 @@ bool TakeColorClear(const ColorAttachment& color, double out[4]) {
 
 bool AnyMetaClearPending() {
 	return g_armed != 0;
+}
+
+void ClearLogFrame() {
+	if (ClearLog() == 0) {
+		return;
+	}
+	static uint64_t frames = 0;
+	if (++frames % 300 != 0) {
+		return;
+	}
+	for (auto& [base, range]: g_meta) {
+		if (range.fills > 20 && range.kind == MetaKind::Dcc) {
+			PSM_LOG("clears f%llu: 0x%llx fills %u taken %u missed %u word %08x%s",
+			        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+			        static_cast<unsigned long long>(base), range.fills, range.taken, range.missed, range.word,
+			        range.missed != 0 ? ClearLogImages(base).c_str() : "");
+		}
+		range.fills = range.taken = range.missed = 0;
+	}
 }
 
 void ClearTarget(const ColorAttachment& color) {
