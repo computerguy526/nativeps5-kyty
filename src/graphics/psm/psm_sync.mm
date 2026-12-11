@@ -1,5 +1,8 @@
 // psm: timeline, completion operations, fences, CP memory packets (psm_sync.h).
 
+#if defined(KEEL_GPU)
+#include "keel/threads.h"
+#endif
 #include "graphics/psm/psm_sync.h"
 
 #include "graphics/psm/psm_guard.h"
@@ -272,6 +275,9 @@ void Completed(uint64_t tick) {
 void EventThread(id<MTLSharedEvent> event) {
 	pthread_setname_np("psm events");
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Completion, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
 	auto& s = S();
 	for (;;) {
 		{
@@ -296,6 +302,9 @@ void RunnerThread() {
 	t_runner = true;
 	pthread_setname_np("psm completion");
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Completion, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
 	for (;;) {

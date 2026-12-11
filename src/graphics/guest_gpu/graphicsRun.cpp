@@ -1,3 +1,6 @@
+#if defined(KEEL_GPU)
+#include "keel/threads.h"
+#endif
 #include "graphics/guest_gpu/graphicsRun.h"
 
 #include "common/assert.h"
@@ -2602,6 +2605,9 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	// The command processor is the frame-rate limit; keep it ahead of guest spin loops.
 	Common::RaiseCurrentThreadPriority();
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Recorder1, nullptr); // KEEL_QOS_ROLES=1 only; 0 touches nothing
+#endif
 	// KYTY_CPU_RESERVE: its own physical core.
 	Common::PlaceCurrentThread(Common::ThreadRole::Cp);
 	// KYTY_CP_GAP_STATS (drawPrep/cpGaps.h): this thread's time by cause.

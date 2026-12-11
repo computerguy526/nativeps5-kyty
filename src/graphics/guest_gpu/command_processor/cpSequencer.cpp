@@ -1,3 +1,6 @@
+#if defined(KEEL_GPU)
+#include "keel/threads.h"
+#endif
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
 
 #include "common/assert.h"
@@ -255,6 +258,9 @@ void Sequencer::Run() {
 	KYTY_PROFILER_THREAD("CpSequencer");
 	// The resolver waits for it at every ordering point, like a CP waits for its fetcher.
 	Common::RaiseCurrentThreadPriority();
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Parser, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
 	// KYTY_CPU_RESERVE=stages: its own physical core (common/cpuPlacement.h).
 	Common::PlaceCurrentThreadSequencer();
 #if defined(_WIN32)

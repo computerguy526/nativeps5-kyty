@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Keel thread-role table (src/keel/diag/threads.cpp).
 #include "check.h"
+#include "keel/cfg.h"
 #include "keel/threads.h"
+
+#include <atomic>
+#include <cstring>
+#include <thread>
+#include <vector>
 
 #include <map>
 #include <set>
@@ -12,6 +18,203 @@ static std::map<std::string, std::string> g_env;
 static const char* Get(const char* n) {
 	auto it = g_env.find(n);
 	return it == g_env.end() ? nullptr : it->second.c_str();
+}
+
+// A synthetic thread runs `fn` and its result comes back; the thread leaves its workgroup before it ends.
+template <typename F>
+static auto OnThread(F&& fn) {
+	decltype(fn()) result {};
+	std::thread t([&] { result = fn(); Keel::Threads::LeaveWorkgroup(); });
+	t.join();
+	return result;
+}
+
+struct Seen {
+	Applied a;
+	Qos     before = Qos::Unspecified, after = Qos::Unspecified;
+};
+
+static Seen Run(Role role, Getter get) {
+	return OnThread([&] {
+		Seen s;
+		s.before = CurrentQos();
+		s.a      = ApplyRole(role, "keel-synth", get);
+		s.after  = CurrentQos();
+		return s;
+	});
+}
+
+// Fake workgroup calls: count joins and leaves per workgroup pointer, hand out tokens, and refuse a second join of a thread.
+static std::atomic<int> g_joins {0}, g_leaves {0};
+static int FakeJoin(void* wg, void* token) {
+	if (wg == nullptr || token == nullptr) return 22;
+	std::memcpy(token, "fake-token", 11);
+	g_joins++;
+	return 0;
+}
+static void FakeLeave(void* wg, void* token) {
+	if (wg != nullptr && token != nullptr && std::memcmp(token, "fake-token", 11) == 0) g_leaves++;
+}
+static int g_fake_group; // a pointer to hand over; never dereferenced
+
+static void RolesTests() {
+	g_env.clear();
+	const WorkgroupOps fake = {FakeJoin, FakeLeave};
+	SetWorkgroupOps(&fake);
+	SetFrameWorkgroup(&g_fake_group);
+	// Switch off (the default): nothing is touched on any role - no class, no join, no name.
+	CHECK(!RolesEnabled(Get));
+	for (unsigned i = 0; i < static_cast<unsigned>(Role::Count); i++) {
+		const auto s = Run(static_cast<Role>(i), Get);
+		CHECK(!s.a.enabled && !s.a.qos && !s.a.joined);
+		CHECK(s.before == s.after);
+	}
+	CHECK(!Apply(Role::Recorder1));
+	CHECK(Qos::Unspecified == OnThread([] { Apply(Role::Recorder1); return CurrentQos(); }));
+	CHECK_EQ(g_joins.load(), 0); // not a single join with a workgroup at hand
+	g_env["KEEL_QOS_ROLES"] = "0";
+	CHECK(!RolesEnabled(Get));
+
+	// Switch on: the class of the role lands on the thread; the frame roles join the host's workgroup.
+	g_env["KEEL_QOS_ROLES"] = "1";
+	CHECK(RolesEnabled(Get));
+	struct Want { Role role; Qos qos; bool joins; };
+	const Want want[] = {
+	    {Role::Recorder1, Qos::UserInteractive, true}, {Role::Recorder2, Qos::UserInteractive, true},
+	    {Role::Completion, Qos::UserInteractive, true}, {Role::Parser, Qos::UserInitiated, true},
+	    {Role::Compile, Qos::Utility, false},           {Role::Io, Qos::Utility, false},
+	    {Role::Diag, Qos::Background, false},
+	};
+	int expect_joins = 0;
+	for (const auto& w: want) {
+		const auto s = Run(w.role, Get);
+		CHECK(s.a.enabled);
+		CHECK(s.a.qos);
+		CHECK(s.a.wanted == w.qos);
+		CHECK(s.after == w.qos);          // the thread really runs at that class
+		CHECK_EQ(s.a.joined, w.joins);
+		CHECK_EQ(JoinsFrameWorkgroup(w.role), w.joins);
+		expect_joins += w.joins ? 1 : 0;
+	}
+	CHECK_EQ(g_joins.load(), expect_joins);
+	CHECK_EQ(g_leaves.load(), expect_joins); // each synthetic thread left before it ended
+	// Roles made elsewhere are never applied from here, even with the switch on.
+	for (Role r: {Role::GuestMain, Role::GuestWorker, Role::AgcCaller, Role::HostMain}) {
+		const auto s = Run(r, Get);
+		CHECK(s.a.enabled && !s.a.qos && !s.a.joined);
+		CHECK(s.before == s.after);
+	}
+	// Overrides and the kill switch still rule; QoS only without the workgroup word.
+	g_env["KEEL_QOS_RECORDER1"] = "initiated";
+	CHECK(Run(Role::Recorder1, Get).after == Qos::UserInitiated);
+	g_env.erase("KEEL_QOS_RECORDER1");
+	const int j0 = g_joins.load();
+	g_env["KEEL_QOS_WORKGROUP"] = "0";
+	{
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.qos && !s.a.joined);
+		CHECK_EQ(g_joins.load(), j0);
+	}
+	g_env.erase("KEEL_QOS_WORKGROUP");
+	g_env["NPS5_THREAD_QOS"] = "0";
+	{
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.enabled && !s.a.qos && !s.a.joined);
+		CHECK(s.before == s.after);
+		CHECK_EQ(g_joins.load(), j0);
+	}
+	g_env.erase("NPS5_THREAD_QOS");
+	// No workgroup handed over: QoS is applied, nothing is joined (macOS makes none of its own).
+	SetFrameWorkgroup(nullptr);
+	CHECK(!HasFrameWorkgroup());
+	{
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.qos && !s.a.joined);
+		CHECK_EQ(g_joins.load(), j0);
+	}
+	SetFrameWorkgroup(&g_fake_group);
+	CHECK(HasFrameWorkgroup());
+
+	// A second ApplyRole on one thread does not join twice; leaving works once; a refusing join is reported as not joined.
+	const bool ok = OnThread([&] {
+		const auto a = ApplyRole(Role::Recorder1, nullptr, Get);
+		const auto b = ApplyRole(Role::Recorder1, nullptr, Get);
+		const bool left  = LeaveWorkgroup();
+		const bool again = LeaveWorkgroup();
+		return a.joined && !b.joined && left && !again;
+	});
+	CHECK(ok);
+	const WorkgroupOps refuse = {[](void*, void*) -> int { return 17; }, [](void*, void*) {}};
+	SetWorkgroupOps(&refuse);
+	{
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.qos && !s.a.joined); // a failed join leaves the QoS in place
+	}
+	SetWorkgroupOps(&fake);
+	// Many threads at once.
+	const int j1 = g_joins.load(), l1 = g_leaves.load();
+	std::atomic<int> good {0};
+	std::vector<std::thread> ts;
+	for (int i = 0; i < 8; i++) {
+		ts.emplace_back([&, i] {
+			const auto a = ApplyRole(i % 2 ? Role::Recorder1 : Role::Completion, nullptr, Get);
+			if (a.qos && a.joined && CurrentQos() == Qos::UserInteractive) good++;
+			LeaveWorkgroup();
+		});
+	}
+	for (auto& t: ts) t.join();
+	CHECK_EQ(good.load(), 8);
+	CHECK_EQ(g_joins.load() - j1, 8);
+	CHECK_EQ(g_leaves.load() - l1, 8);
+
+	// KEEL_QOS_WORKGROUP modes.
+	g_env.clear();
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_WORKGROUP"] = "0";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Off);
+	g_env["KEEL_QOS_WORKGROUP"] = "1";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_WORKGROUP"] = "audio";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Audio);
+	g_env["KEEL_QOS_WORKGROUP"] = "";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_ROLES"] = "1";
+	{
+		// Audio mode: with no host workgroup, a frame role joins the audio device's (when this machine has one), with the fake ops.
+		SetFrameWorkgroup(nullptr);
+		SetWorkgroupOps(&fake);
+		g_env["KEEL_QOS_WORKGROUP"] = "audio";
+		const bool have = AudioDeviceWorkgroup() != nullptr;
+		const int  j2 = g_joins.load();
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.qos);
+		CHECK_EQ(s.a.joined, have);
+		CHECK_EQ(g_joins.load() - j2, have ? 1 : 0);
+		// Compile and the other roles still never join.
+		CHECK(!Run(Role::Compile, Get).a.joined);
+		g_env.erase("KEEL_QOS_WORKGROUP");
+		CHECK(!Run(Role::Recorder1, Get).a.joined); // Host mode, none handed over
+	}
+	// The real system calls with the real audio device workgroup, when this machine has one: join, leave, no crash.
+	SetWorkgroupOps(nullptr);
+	SetFrameWorkgroup(nullptr);
+	if (void* wg = AudioDeviceWorkgroup(); wg != nullptr) {
+		SetFrameWorkgroup(wg);
+		const bool real = OnThread([&] {
+			const auto a = ApplyRole(Role::Recorder1, nullptr, Get);
+			const bool qos_ok = CurrentQos() == Qos::UserInteractive;
+			return a.qos && qos_ok; // joined is whatever the system says for a foreign thread; the leave must not fail
+		});
+		CHECK(real);
+		SetFrameWorkgroup(nullptr);
+	} else {
+		std::printf("note: no audio device workgroup here; the real join was not exercised\n");
+	}
+
+	// The switch is registered as a word with its default and a doc.
+	const auto* e = Keel::Cfg::Find("KEEL_QOS_ROLES");
+	CHECK(e != nullptr && std::string(e->def) == "0");
+	CHECK(Keel::Cfg::Find("KEEL_QOS_WORKGROUP") != nullptr);
 }
 
 int main() {
@@ -60,8 +263,6 @@ int main() {
 	CHECK(d.find("recorder1=interactive") != std::string::npos);
 	CHECK(d.find("compile=utility") != std::string::npos);
 	CHECK(d.find("diag=background") != std::string::npos);
-	// Apply on a role that is not ours to apply does nothing; on one that is, it may set a class (macOS) without failing.
-	CHECK(!Apply(Role::GuestMain));
-	(void)Apply(Role::Diag, "keel-test");
+	RolesTests();
 	return Finish("keel_threads_tests");
 }

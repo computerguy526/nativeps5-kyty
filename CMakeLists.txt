@@ -783,6 +783,7 @@ if(APPLE)
 		"${KYTY_SOURCE_DIR}/keel/diag/flightrec.cpp"
 		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp"
 		"${KYTY_SOURCE_DIR}/keel/diag/runtime.cpp")
+	target_link_libraries(keel_diag PUBLIC "-framework CoreAudio" "-framework CoreFoundation")
 	target_include_directories(keel_diag PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/diag")
 	target_compile_options(keel_diag PRIVATE -fexceptions) # watchdog.cpp uses try/catch; the project default is -fno-exceptions
 	foreach(keel_test KeelCfgTests KeelThreadsTests KeelDiagTests)
