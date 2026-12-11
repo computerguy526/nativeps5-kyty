@@ -190,7 +190,10 @@ public:
 		    (m.fsr30 && m_color_class != ImageClass::HdrColor && m_color_class != ImageClass::Color)) {
 			return Fail(flip, "an input is missing");
 		}
-		if (f.in_w >= f.out_w || f.in_h >= f.out_h || f.in_w > m.max_in_w || f.out_w > 3 * f.in_w ||
+		// A picture as large as its output is MetalFX's too: that is the game's dynamic resolution at its top, where a light
+		// scene (a menu) comes and goes every few frames. Each time the title's own filter would take over, unsharpened and with
+		// the history of when it ran last, and MetalFX would start again behind it: the whole picture flickers.
+		if (f.in_w > f.out_w || f.in_h > f.out_h || f.in_w > m.max_in_w || f.out_w > 3 * f.in_w ||
 		    f.out_h > 3 * f.in_h) {
 			return Fail(flip, "no upscale");
 		}

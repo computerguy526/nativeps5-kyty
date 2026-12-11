@@ -414,7 +414,7 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	}
 	s.calls++;
 	Sweep();
-	const bool content = job.in_w < job.color.width || job.in_h < job.color.height;
+	const bool content = job.content || job.in_w < job.color.width || job.in_h < job.color.height;
 	auto*      e       = Find({1, job.color.pixelFormat, job.depth.pixelFormat, job.motion.pixelFormat,
 	                           job.output.pixelFormat, job.color.width, job.color.height, job.output.width,
 	                           job.output.height, job.auto_exposure ? NSUInteger {1} : NSUInteger {0},
