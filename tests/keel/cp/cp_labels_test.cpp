@@ -241,7 +241,28 @@ static void FrameSequenceSupersede() {
 	CHECK(!c.write_guest);            // so the late label write must not undo the reset
 }
 
+// DeferFlipLabel (G 6325): split flips defer the 4-byte label, CP sees it at once, guest at completion; off / null dst: not deferred.
+static void FlipLabelDeferral() {
+	Engine e;
+	auto f = DeferFlipLabel(e, A, 3, true, 5);
+	CHECK(f.deferred && f.id != 0);
+	uint32_t v = 0;
+	CHECK(e.table().CpVisibleValue(A, 4, &v) && v == 3);
+	CHECK(e.table().CpuLabelPending(A, 4));
+	auto c = e.table().Complete(f.id);
+	CHECK(c.write_guest && c.wake && c.size == 4 && c.value == 3);
+	CHECK(!DeferFlipLabel(e, 0, 3, false, 5).deferred);
+	CHECK(!DeferFlipLabel(e, A, 3, false, 5, false).deferred);
+	CHECK(!e.table().Pending());
+	// a CP wait passed on the flip label, then a reset: the late write is skipped
+	auto g = DeferFlipLabel(e, B, 1, false, 6);
+	e.table().NoteWaited(B, 4);
+	e.OnCpWrite(B, 4);
+	CHECK(!e.table().Complete(g.id).write_guest);
+}
+
 int main() {
+	FlipLabelDeferral();
 	CpVisibleOverlayOrder(); LargeLabelNotVisible(); CompletionWritesGuest(); SupersedeOnlyIfWaited(); DroppedNotOverlaid();
 	NewestTick(); KindsAtCompletion(); CpuLabelPendingRule(); WriteOrder(); SameAddressSameTick(); SplitRules();
 	GpuWrittenAndTimelinePending(); AutoRules(); EopWordNeverCpu(); WantsMemoryRule(); BoundedTable(); QueuedTimelineWrite();

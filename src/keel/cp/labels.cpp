@@ -273,4 +273,14 @@ size_t Engine::RegisterQueued(uint64_t tick, LabelId* ids, size_t max_ids) {
 	return n;
 }
 
+FlipLabel DeferFlipLabel(Engine& e, uint64_t dst, uint32_t value, bool, uint64_t tick, bool split_flips) {
+	FlipLabel r;
+	if (!split_flips || dst == 0) {
+		return r;
+	}
+	r.id       = e.OnEndOfPipe(dst, sizeof(uint32_t), tick, value);
+	r.deferred = true;
+	return r;
+}
+
 } // namespace Keel::Cp::labels
