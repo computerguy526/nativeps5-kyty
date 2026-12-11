@@ -17,6 +17,10 @@
 #include <span>
 #include <vector>
 
+#if defined(KEEL_GPU)
+namespace Keel::Cp { struct ShadowKytyAccess; }
+#endif
+
 namespace Libs::Graphics {
 
 namespace DrawPrep {
@@ -305,6 +309,9 @@ public:
 private:
 	friend class CpSeq::Verifier;
 	friend class CpSeq::Sequencer;
+#if defined(KEEL_GPU)
+	friend struct Keel::Cp::ShadowKytyAccess; // KEEL_CP=2: reads the front state at a stream start (src/keel/cp/shadow_kyty.cpp)
+#endif
 
 	// ---- P3: ops ----
 	// The front hands an op to the back: executed directly (Direct), through the op ring
