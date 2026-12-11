@@ -22,11 +22,26 @@ static void FakeExit(int code) { g_exit_code = code; }
 
 constexpr uint64_t Ms = 1000000ull;
 
+// The line that the launcher reads, of the last exit.
+static std::string Reason(const std::string& dir) {
+	std::string text;
+	if (FILE* in = std::fopen((dir + "/psm_exit.reason").c_str(), "r"); in != nullptr) {
+		char buffer[512];
+		while (std::fgets(buffer, sizeof(buffer), in) != nullptr) text += buffer;
+		std::fclose(in);
+	}
+	return text;
+}
+
 int main(int argc, char** argv) {
 	const std::string dir = argc > 1 ? argv[1] : "/tmp/psm_guard_unit";
 	std::remove((dir + "/psm_deny.learned").c_str());
 	setenv("NPS5_PSM_GUARD_THREAD", "0", 1);
+	unsetenv("NPS5_EXIT_REASON");
+	unsetenv("NPS5_PSM_GUARD_STOP_MS");
+	unsetenv("NPS5_PSM_GUARD_EXIT_MS");
 	G::SetExitForTest(FakeExit);
+	G::SetFamilyForTest(10); // (1.5 s and 3 s; what other GPUs get: 17)
 
 	// 1. Steady completions: never a stop, however long the run.
 	G::ResetForTest(dir.c_str());
@@ -74,7 +89,7 @@ int main(int argc, char** argv) {
 	CHECK(G::MaySubmit() && g_exit_code == 0);
 	G::NoteCompleteForTest(c, now, 0);
 
-	// 5. Out of memory: 32 a minute tolerated, the 33rd leaves with 86. Any other error: at once.
+	// 5. Out of memory: 32 a minute tolerated, the 33rd leaves with 86 (memory). Any other error: at once, with 89.
 	for (int i = 0; i < 32; i++) {
 		const auto id = G::NoteCommitForTest(now);
 		G::NoteCompleteForTest(id, now += Ms, 8);
@@ -84,7 +99,7 @@ int main(int argc, char** argv) {
 		const auto id = G::NoteCommitForTest(now);
 		G::NoteCompleteForTest(id, now += Ms, 8);
 	}
-	CHECK(!G::MaySubmit() && g_exit_code == 86);
+	CHECK(!G::MaySubmit() && g_exit_code == 86 && Reason(dir).rfind("v1 gpu-memory 86 ", 0) == 0);
 	g_exit_code = 0;
 	G::ResetForTest(dir.c_str());
 	G::NoteShader(0x5555ull);
@@ -92,7 +107,7 @@ int main(int argc, char** argv) {
 		const auto id = G::NoteCommitForTest(now);
 		G::NoteCompleteForTest(id, now += Ms, 2);
 	}
-	CHECK(!G::MaySubmit() && g_exit_code == 86);
+	CHECK(!G::MaySubmit() && g_exit_code == 89);
 	g_exit_code = 0;
 	G::ResetForTest(dir.c_str());
 	CHECK(G::Denied(0x5555ull));
@@ -174,7 +189,7 @@ int main(int argc, char** argv) {
 	g_exit_code = 0;
 	G::ResetForTest(dir.c_str());
 	G::NoteCompleteForTest(G::NoteCommitForTest(now), now + Ms, 2);
-	CHECK(!G::MaySubmit() && !G::AwaitRecovery() && g_exit_code == 86);
+	CHECK(!G::MaySubmit() && !G::AwaitRecovery() && g_exit_code == 89);
 	G::NoteCompleteForTest(G::NoteCommitForTest(now + Ms), now + 2 * Ms, 0);
 	CHECK(!G::MaySubmit());
 	g_exit_code = 0;
@@ -192,7 +207,7 @@ int main(int argc, char** argv) {
 
 	// 12. The laptop's GPU recovery (2026-12-11): the first buffer to fail is an "InnocentVictim" and its error comes
 	// through the renderer's own handler before the guard's. No exit at once, nothing of the victim denied; the buffer
-	// at fault reports 100 ms later: its shader is the one denied, both are in the report, exit 86.
+	// at fault reports 100 ms later: its shader is the one denied, both are in the report, exit 89.
 	setenv("NPS5_PSM_GUARD", "1", 1);
 	std::remove((dir + "/psm_deny.learned").c_str());
 	std::remove((dir + "/psm_guard.report").c_str());
@@ -214,7 +229,7 @@ int main(int argc, char** argv) {
 	CHECK(g_exit_code == 0); // still waiting for the buffer at fault
 	CHECK(G::NoteErrorForTest(guilty, now, 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)",
 	                          "compute 130431 p2287", 4) == 2);
-	CHECK(g_exit_code == 86);
+	CHECK(g_exit_code == 89);
 	g_exit_code = 0;
 	{
 		std::string report;
@@ -232,7 +247,7 @@ int main(int argc, char** argv) {
 	G::ResetForTest(dir.c_str());
 	CHECK(G::Denied(0xbad0000000000001ull) && !G::Denied(0x600d000000000002ull));
 
-	// 13. Only a victim reports (the buffer at fault never comes back): after 250 ms the guard leaves with 86, with the
+	// 13. Only a victim reports (the buffer at fault never comes back): after 250 ms the guard leaves with 89, with the
 	// report of everything in flight, and denies NOTHING.
 	std::remove((dir + "/psm_deny.learned").c_str());
 	std::remove((dir + "/psm_guard.report").c_str());
@@ -246,7 +261,7 @@ int main(int argc, char** argv) {
 	G::StepForTest(now += 200 * Ms);
 	CHECK(g_exit_code == 0);
 	G::StepForTest(now += 100 * Ms);
-	CHECK(g_exit_code == 86);
+	CHECK(g_exit_code == 89);
 	g_exit_code = 0;
 	{
 		std::string report;
@@ -297,10 +312,86 @@ int main(int argc, char** argv) {
 	CHECK(G::NoteErrorForTest(ignored, now, 4, "Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)") == 2);
 	CHECK(G::Leaving() && !G::AwaitRecovery() && g_exit_code == 0);
 	G::StepForTest(now += 300 * Ms);
-	CHECK(g_exit_code == 86);
+	CHECK(g_exit_code == 89);
 	g_exit_code = 0;
 	G::ResetForTest(dir.c_str());
 	CHECK(!G::Denied(0x4444000000000006ull) && !G::Leaving() && G::MaySubmit());
+
+	// 17. How long a GPU may take, by its family: no row is looser than 1.5 s and 3 s, and a GPU that nobody tried gets the
+	// least of all of them.
+	for (const auto& row: G::StallTable) {
+		CHECK(row.limits.stop_ms >= 200 && row.limits.stop_ms <= 1500 && row.limits.exit_ms <= 3000 && row.limits.stop_ms < row.limits.exit_ms);
+		CHECK(G::StallLimitsOf(0).stop_ms <= row.limits.stop_ms && G::StallLimitsOf(0).exit_ms <= row.limits.exit_ms);
+		CHECK(G::StallLimitsOf(row.family).stop_ms == row.limits.stop_ms && G::StallLimitsOf(row.family).exit_ms == row.limits.exit_ms);
+		CHECK(row.family <= G::NewestFamily);
+	}
+	for (const int unknown: {0, 6, G::NewestFamily + 1, -1}) {
+		CHECK(G::StallLimitsOf(unknown).stop_ms == G::StallLimitsOf(0).stop_ms && G::StallLimitsOf(unknown).exit_ms == G::StallLimitsOf(0).exit_ms);
+	}
+	for (const int family: {9, 0}) { // the GPU of the laptop's hang, and one that nobody tried
+		const auto limits = G::StallLimitsOf(family);
+		CHECK(limits.stop_ms == 750 && limits.exit_ms == 1500);
+		G::SetFamilyForTest(family);
+		std::remove((dir + "/psm_deny.learned").c_str());
+		G::ResetForTest(dir.c_str());
+		g_exit_code = 0;
+		G::StepForTest(now += 10000 * Ms);
+		(void)G::NoteCommitForTest(now);
+		for (int i = 0; i < 7; i++) G::StepForTest(now += 100 * Ms);
+		CHECK(G::MaySubmit() && g_exit_code == 0);
+		G::StepForTest(now += 50 * Ms);
+		CHECK(!G::MaySubmit() && g_exit_code == 0);
+		for (int i = 0; i < 7; i++) G::StepForTest(now += 100 * Ms);
+		CHECK(g_exit_code == 0 && G::LongestStallMs() == 1450);
+		G::StepForTest(now += 50 * Ms);
+		CHECK(g_exit_code == 88);
+		// The launcher's line.
+		CHECK(Reason(dir).rfind("v1 gpu-stall 88 ", 0) == 0 && Reason(dir).find("stall 1500 ms") != std::string::npos);
+	}
+	// A person's own words still stand over the table.
+	setenv("NPS5_PSM_GUARD_STOP_MS", "300", 1);
+	setenv("NPS5_PSM_GUARD_EXIT_MS", "600", 1);
+	G::ResetForTest(dir.c_str());
+	g_exit_code = 0;
+	G::StepForTest(now += 10000 * Ms);
+	(void)G::NoteCommitForTest(now);
+	for (int i = 0; i < 6; i++) G::StepForTest(now += 100 * Ms);
+	CHECK(g_exit_code == 88);
+	unsetenv("NPS5_PSM_GUARD_STOP_MS");
+	unsetenv("NPS5_PSM_GUARD_EXIT_MS");
+
+	// 18. The launcher's line for a GPU error names the buffer at fault and its encoder, or says that only a victim is known.
+	G::SetFamilyForTest(10);
+	G::ResetForTest(dir.c_str());
+	g_exit_code = 0;
+	{
+		const auto id = G::NoteCommitForTest(now += 1000 * Ms);
+		CHECK(G::NoteErrorForTest(id, now, 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)", "compute 7", 4) == 2);
+		const auto line = Reason(dir);
+		CHECK(g_exit_code == 89 && line.rfind("v1 gpu-error 89 ", 0) == 0 && line.find("Caused GPU Timeout Error") != std::string::npos &&
+		      line.find("encoder 'compute 7'") != std::string::npos && line.find('\n') == line.size() - 1);
+	}
+	G::ResetForTest(dir.c_str());
+	g_exit_code = 0;
+	{
+		const auto id = G::NoteCommitForTest(now += 1000 * Ms); // only a victim ever reports
+		CHECK(G::NoteErrorForTest(id, now, 1, victim_text) == 2);
+		G::StepForTest(now += 300 * Ms);
+		CHECK(g_exit_code == 89 && Reason(dir).rfind("v1 gpu-error 89 ", 0) == 0 && Reason(dir).find("a victim of other work") != std::string::npos);
+	}
+	// The launcher's own place for it.
+	setenv("NPS5_EXIT_REASON", (dir + "/of_this_run").c_str(), 1);
+	std::remove((dir + "/psm_exit.reason").c_str());
+	G::ResetForTest(dir.c_str());
+	(void)G::NoteCommitForTest(now += 1000 * Ms);
+	CHECK(G::Fatal("GPU command buffer timeout") && Reason(dir).empty());
+	{
+		FILE* in = std::fopen((dir + "/of_this_run").c_str(), "r");
+		char  buffer[512] {};
+		CHECK(in != nullptr && std::fgets(buffer, sizeof(buffer), in) != nullptr && std::string(buffer).rfind("v1 gpu-stall 88 ", 0) == 0);
+		if (in != nullptr) std::fclose(in);
+	}
+	unsetenv("NPS5_EXIT_REASON");
 
 	std::printf(g_failed == 0 ? "guard_unit_test: PASS\n" : "guard_unit_test: %d FAILED\n", g_failed);
 	return g_failed == 0 ? 0 : 1;

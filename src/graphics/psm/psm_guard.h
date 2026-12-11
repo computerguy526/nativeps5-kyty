@@ -7,11 +7,12 @@
 //  - Watch(cb) right before EVERY [cb commit] of the process: the guard tracks the buffer and adds
 //    its own completion handler.
 //  - A watchdog thread (100 ms period): while a buffer is in flight and none completed for
-//    stop_ms (1500) -> MaySubmit() turns false (stop encoding/committing) until one does; for exit_ms (3000) ->
-//    report + learned deny list + _exit(88). Killing the process makes the kernel drop its GPU work
-//    before the system's own GPU timeout reaches the window server.
+//    stop_ms -> MaySubmit() turns false (stop encoding/committing) until one does; for exit_ms ->
+//    report + learned deny list + exit 88. Killing the process makes the kernel drop its GPU work
+//    before the system's own GPU timeout reaches the window server. How long: StallTable, by the GPU's family.
 //  - Any command buffer error other than a tolerated out-of-memory: MaySubmit() false at once,
-//    report, _exit(86). No retries.
+//    report, exit 89 (86 when it is out of memory all the time). No retries.
+//  - Why it left: one line in a file for the launcher (hybrid/exitReason.h, which has the codes too).
 //  - Memory: MemoryOk() is false once the device has allocated more than mem_percent (80) of
 //    recommendedMaxWorkingSetSize; the caller sheds caches / stops.
 //  - Work budget per command buffer: AddWork(units) -> true when the open buffer should be
@@ -20,7 +21,7 @@
 //  - Deny list: shaders noted with NoteShader() while a buffer was in flight at a stall or error
 //    are appended to <dir>/psm_deny.learned and denied from the next start on.
 //
-// Env: NPS5_PSM_GUARD=0 (off; never on the laptop) · NPS5_PSM_GUARD_STOP_MS · NPS5_PSM_GUARD_EXIT_MS ·
+// Env: NPS5_PSM_GUARD=0 (off; never on the laptop) · NPS5_PSM_GUARD_STOP_MS · NPS5_PSM_GUARD_EXIT_MS (over StallTable) ·
 //      NPS5_PSM_GUARD_MEM_PCT · NPS5_PSM_GUARD_DIR (deny list + report; default NPS5_PSM_CACHE_DIR
 //      or $HOME/.nps5/psm) · NPS5_PSM_GUARD_WORK (units a command buffer, default 4e9)
 //      NPS5_PSM_GUARD_INJECT=fault:<n>|victim:<n> (box tests only): the n-th frame buffer is reported as failed
@@ -71,6 +72,30 @@ void NoteShader(uint64_t guest_hash) noexcept;
 [[nodiscard]] bool Denied(uint64_t guest_hash) noexcept;
 [[nodiscard]] bool MemoryOk() noexcept;
 
+// How long nothing may come back from the GPU before the guard stops and leaves, by the GPU's family (MTLGPUFamilyApple<n>).
+// A family that has no row gets the least of every column. 1500 / 3000 were the limits of all of them until 2026-12-11;
+// no row is above those.
+//   7-9   M1 to M4. A compute job on an M4 Pro was ended by the SYSTEM between 0.4 and 1.4 s after the last good frame, so
+//         1500 / 3000 is too late there. 750 / 1500: half of that. A stall of 1.5 s has never been seen in a clean run
+//         on an M4 Pro (16 runs and a play of 26 minutes: the old stop at 1500 never spoke), so leaving then ends nothing
+//         that would have gone on. Whether it is soon enough is what tests/psm/gpu_ladder.mm measures.
+//   10    M5: stalls over 1.5 s went on by themselves.
+//   11    M6: compute jobs of 2 s came back, and endless ones ran until the guard left at 3 s without a report of the system.
+struct StallLimits {
+	uint32_t stop_ms = 0, exit_ms = 0;
+};
+struct FamilyLimits {
+	int         family;
+	StallLimits limits;
+};
+inline constexpr int          NewestFamily = 11;
+inline constexpr FamilyLimits StallTable[] = {
+    {7, {750, 1500}}, {8, {750, 1500}}, {9, {750, 1500}}, {10, {1500, 3000}}, {11, {1500, 3000}},
+};
+[[nodiscard]] StallLimits StallLimitsOf(int family) noexcept;
+// The longest time (so far) in which no command buffer came back while one was out, in ms (no lock).
+[[nodiscard]] uint64_t LongestStallMs() noexcept;
+
 struct Stats {
 	uint64_t watched = 0, completed = 0, errors = 0, oom = 0, clamps = 0, splits = 0;
 	uint64_t max_stall_ms = 0, learned = 0;
@@ -101,9 +126,13 @@ void     NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexc
 int      NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* description, const char* encoder = nullptr,
                           int encoder_state = 0) noexcept;
 uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept;
+// The GPU's family, from the next ResetForTest on (0: not known).
+void     SetFamilyForTest(int family) noexcept;
 void     ResetForTest(const char* dir) noexcept;
 
 #ifdef __OBJC__
+// The device's MTLGPUFamilyApple<n>; 0: newer than every row of StallTable, or none of them.
+[[nodiscard]] int AppleFamily(id<MTLDevice> device) noexcept;
 // Once, before the first command buffer. Loads the learned deny list, starts the watchdog.
 void Init(id<MTLDevice> device);
 // Right before [cb commit]. Returns false when the buffer must NOT be committed (guard stopped).
@@ -118,7 +147,7 @@ void Init(id<MTLDevice> device);
 }
 // THE door for a command buffer that came back with an error, from any completion handler (psm_sync's and psm_device's
 // run before the guard's own): once a buffer, whoever comes first. Tolerated: an out-of-memory within the allowance (32 a
-// minute), go on. Fatal: the guard has stopped the renderer and leaves the process itself (86) with its report - at once
+// minute), go on. Fatal: the guard has stopped the renderer and leaves the process itself (89) with its report - at once
 // when this buffer is the one at fault, within 250 ms when it is a victim of another's fault ("InnocentVictim": the
 // report then names the buffer at fault if it reports in that time, and never denies a victim's shaders). The caller
 // returns and does not exit. NotGuarded: no guard (NPS5_PSM_GUARD_ON=0): the caller's own handling.

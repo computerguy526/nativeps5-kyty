@@ -55,7 +55,7 @@ int RunAgain(const char* inject, const std::string& dir) {
 	std::vector<std::string> words {"CONF_GUARD_DRAWS=1", "NPS5_PSM_GUARD_ON=1", "NPS5_PSM_GUARD=1", "NPS5_PSM_GUARD_DIR=" + dir,
 	                                std::string("NPS5_PSM_GUARD_INJECT=") + inject};
 	for (char** e = environ; *e != nullptr; e++) {
-		if (std::strncmp(*e, "NPS5_PSM_GUARD", 14) != 0) words.emplace_back(*e);
+		if (std::strncmp(*e, "NPS5_PSM_GUARD", 14) != 0 && std::strncmp(*e, "NPS5_EXIT_REASON", 16) != 0) words.emplace_back(*e);
 	}
 	std::vector<char*> env;
 	for (auto& word: words) env.push_back(word.data());
@@ -89,11 +89,12 @@ PSM_TEST(guard_error_leaves_a_report) {
 	for (const bool victim: {false, true}) {
 		const std::string dir    = std::string(tmp != nullptr ? tmp : "/tmp") + "/conf_guard_" + std::to_string(getpid()) + (victim ? "v" : "f");
 		const auto        remove = [&dir] {
-			for (const char* file: {"/out", "/psm_guard.report", "/psm_deny.learned"}) std::remove((dir + file).c_str());
+			for (const char* file: {"/out", "/psm_guard.report", "/psm_deny.learned", "/psm_exit.reason"}) std::remove((dir + file).c_str());
 		};
 		mkdir(dir.c_str(), 0755);
 		remove();
-		PSM_EQ(RunAgain(victim ? "victim:12" : "fault:12", dir), 86);
+		PSM_EQ(RunAgain(victim ? "victim:12" : "fault:12", dir), 89);
+		PSM_CHECK(Text(dir + "/psm_exit.reason").rfind("v1 gpu-error 89 ", 0) == 0); // what the launcher reads
 		const auto report = Text(dir + "/psm_guard.report"), denied = Text(dir + "/psm_deny.learned");
 		PSM_CHECK(report.find(victim ? "victim: frame" : "AT FAULT: frame") != std::string::npos);
 		PSM_CHECK(report.find("shader ") != std::string::npos);

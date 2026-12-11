@@ -1,6 +1,8 @@
 // psmetal guard (see psm_guard.h). Self-contained: Metal + libc/libc++ only.
 #include "graphics/psm/psm_guard.h"
 
+#include "hybrid/exitReason.h"
+
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -21,6 +23,8 @@
 
 namespace Libs::Graphics::Psm::Guard {
 namespace {
+
+namespace Why = Hybrid::ExitReason;
 
 constexpr uint64_t Ms = 1000000ull;
 
@@ -47,6 +51,7 @@ struct Flight {
 struct Fault {
 	uint64_t                                 id = 0;
 	bool                                     victim = false; // discarded for another buffer's fault
+	bool                                     oom    = false; // out of memory, once too often
 	int                                      code = 0;
 	std::string                              text, label;
 	std::vector<std::pair<std::string, int>> encoders; // label, MTLCommandEncoderErrorState
@@ -66,7 +71,8 @@ struct State {
 	std::string                dir;
 	id<MTLDevice>              device = nil;
 	uint64_t                   mem_limit = 0;
-	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms;
+	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms; // StallLimitsOf(family)
+	int      family  = 0;                              // the GPU's (AppleFamily), 0: not known
 	uint64_t work_limit = 4000000000ull;
 	bool     enabled = false, exiting = false; // inert until Init()/ResetForTest()
 	bool     stalled = false;                  // g_stopped is because of a stall: it can end
@@ -85,10 +91,15 @@ std::atomic<bool>     g_on {false}; // State::enabled, without the lock
 std::atomic<bool>     g_leaving {false};
 std::atomic<uint64_t> g_work {0};
 std::atomic<uint64_t> g_clamps {0}, g_splits {0};
+std::atomic<uint64_t> g_longest {0}; // Stats::max_stall_ms, without the lock
 std::atomic<ExitFn>   g_exit {nullptr};
 Limits                g_limits;
 
-void Leave(int code) {
+// Ends the process: what happened goes to the file that the launcher reads (hybrid/exitReason.h), as the code says it.
+void Leave(const State& s, Why::Reason reason, const std::string& words) {
+	const auto path = Why::Path([](const char* name) { return std::getenv(name); }, s.dir);
+	(void)Why::Say(reason, words, path);
+	const int code = Why::Code(reason);
 	if (const auto fn = g_exit.load()) {
 		fn(code);
 		return;
@@ -111,9 +122,9 @@ void WriteAll(int fd, const std::string& text) {
 void AppendInFlight(const State& s, std::string& text, uint64_t now);
 void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>& learn);
 
-// Caller holds the mutex. Appends the shaders of every in-flight buffer to the learned list and
-// writes the report. Returns the number of shaders learned.
-size_t Report(State& s, const char* why, uint64_t stall_ms) {
+// Caller holds the mutex. Appends the shaders of the oldest in-flight buffer to the learned list and
+// writes the report. Returns what happened in one line (the reason file's).
+std::string Report(State& s, const char* why, uint64_t stall_ms) {
 	std::vector<uint64_t> hashes;
 	for (const auto& [id, flight]: s.in_flight) {
 		// The oldest buffer is the one the GPU is on; the younger ones wait behind it.
@@ -133,9 +144,10 @@ size_t Report(State& s, const char* why, uint64_t stall_ms) {
 		text += line;
 	}
 	AppendInFlight(s, text, NowNs());
-	const auto before = s.stats.learned;
 	WriteReport(s, text, learn ? hashes : std::vector<uint64_t> {});
-	return static_cast<size_t>(s.stats.learned - before);
+	std::snprintf(line, sizeof(line), "%s; stall %llu ms; in flight %zu", why, static_cast<unsigned long long>(stall_ms),
+	              s.in_flight.size());
+	return line;
 }
 
 const char* EncoderState(int state) {
@@ -194,7 +206,8 @@ void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>&
 }
 
 // The lock is held and released. Reports every error seen and everything in flight, learns the shaders of the
-// buffers AT FAULT (never a victim's: it was only in the way), and leaves with 86.
+// buffers AT FAULT (never a victim's: it was only in the way), and leaves: a GPU error, or out of memory when that is
+// all that the buffers at fault say.
 void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
 	s.exiting = true;
 	std::string           text;
@@ -232,8 +245,21 @@ void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
 		text += line;
 	}
 	WriteReport(s, text, learn ? suspects : std::vector<uint64_t> {});
+	const auto is_fault = [](const Fault& f) { return !f.victim; };
+	const auto named    = std::ranges::find_if(s.faults, is_fault);
+	const bool memory   = at_fault != 0 && std::ranges::all_of(s.faults, [](const Fault& f) { return f.victim || f.oom; });
+	std::string words   = "unknown";
+	if (named != s.faults.end() || !s.faults.empty()) {
+		const auto& f = named != s.faults.end() ? *named : s.faults.front();
+		words         = f.text + " (code " + std::to_string(f.code) + "), " + (f.victim ? "a victim of other work, " : "") + f.label;
+		for (const auto& [label, state]: f.encoders) {
+			if (state == 4) {
+				words += ", encoder '" + label + "'";
+			}
+		}
+	}
 	lock.unlock();
-	Leave(86);
+	Leave(s, memory ? Why::Reason::GpuMemory : Why::Reason::GpuError, words);
 }
 
 // A command buffer came back with an error (any handler, once per buffer; the lock is held, and released when the
@@ -263,6 +289,7 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	Fault fault;
 	fault.id       = id;
 	fault.victim   = victim;
+	fault.oom      = oom;
 	fault.code     = code;
 	fault.text     = text;
 	fault.encoders = std::move(encoders);
@@ -295,6 +322,7 @@ void Step(uint64_t now) {
 	const auto since = std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
 	const auto stall = now > since ? now - since : 0;
 	s.stats.max_stall_ms = std::max(s.stats.max_stall_ms, stall / Ms);
+	g_longest.store(s.stats.max_stall_ms, std::memory_order_relaxed);
 	if (stall >= s.stop_ns && !g_stopped.exchange(true)) {
 		s.stalled       = true;
 		s.stats.stopped = true;
@@ -306,9 +334,9 @@ void Step(uint64_t now) {
 	if (stall >= s.exit_ns) {
 		s.exiting = true;
 		g_leaving.store(true);
-		Report(s, "GPU stall, leaving before the system's GPU timeout", stall / Ms);
+		const auto words = Report(s, "GPU stall, leaving before the system's GPU timeout", stall / Ms);
 		lock.unlock();
-		Leave(88);
+		Leave(s, Why::Reason::GpuStall, words);
 	}
 }
 
@@ -364,19 +392,16 @@ void Setup(const char* dir_override) {
 	auto& s   = S();
 	s.enabled = EnvI("NPS5_PSM_GUARD", 1) != 0;
 	g_on.store(s.enabled, std::memory_order_relaxed);
-	s.stop_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_STOP_MS", 1500), 200, 4000)) * Ms;
+	const auto limits = StallLimitsOf(s.family);
+	s.stop_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_STOP_MS", limits.stop_ms), 200, 4000)) * Ms;
 	// Never later than 5 s: the system's own timeout must not come first.
-	s.exit_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_EXIT_MS", 3000), 400, 5000)) * Ms;
+	s.exit_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_EXIT_MS", limits.exit_ms), 400, 5000)) * Ms;
 	s.exit_ns = std::max(s.exit_ns, s.stop_ns);
 	s.work_limit = static_cast<uint64_t>(std::max<int64_t>(EnvI("NPS5_PSM_GUARD_WORK", 4000000000ll), 1000000));
 	if (dir_override != nullptr) {
 		s.dir = dir_override;
-	} else if (const char* d = std::getenv("NPS5_PSM_GUARD_DIR"); d != nullptr && *d != 0) {
-		s.dir = d;
-	} else if (const char* c = std::getenv("NPS5_PSM_CACHE_DIR"); c != nullptr && *c != 0) {
-		s.dir = c;
-	} else if (const char* home = std::getenv("HOME"); home != nullptr) {
-		s.dir = std::string(home) + "/.nps5/psm";
+	} else {
+		s.dir = Why::GuardDir([](const char* name) { return std::getenv(name); });
 	}
 	s.learned.clear();
 	if (!s.dir.empty()) {
@@ -402,6 +427,31 @@ uint32_t LogClamp(const char* what, uint64_t value, uint32_t limit) {
 }
 
 } // namespace
+
+StallLimits StallLimitsOf(int family) noexcept {
+	const FamilyLimits* row = nullptr;
+	for (const auto& f: StallTable) {
+		if (f.family == family) row = &f;
+	}
+	if (row != nullptr) return row->limits;
+	StallLimits least = StallTable[0].limits; // a GPU that nobody tried: the least of all of them
+	for (const auto& f: StallTable) {
+		least.stop_ms = std::min(least.stop_ms, f.limits.stop_ms);
+		least.exit_ms = std::min(least.exit_ms, f.limits.exit_ms);
+	}
+	return least;
+}
+
+int AppleFamily(id<MTLDevice> device) noexcept {
+	// Newer than the newest row: not known (it would otherwise pass for the row below it).
+	if (device == nil || [device supportsFamily:static_cast<MTLGPUFamily>(1000 + NewestFamily + 1)]) return 0;
+	for (int family = NewestFamily; family >= 7; family--) {
+		if ([device supportsFamily:static_cast<MTLGPUFamily>(1000 + family)]) return family; // MTLGPUFamilyApple<n>
+	}
+	return 0;
+}
+
+uint64_t LongestStallMs() noexcept { return g_longest.load(std::memory_order_relaxed); }
 
 const Limits& GetLimits() noexcept { return g_limits; }
 
@@ -515,9 +565,9 @@ bool Fatal(const char* why) noexcept {
 	g_stopped.store(true);
 	const auto now   = NowNs();
 	const auto since = s.in_flight.empty() ? now : std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
-	Report(s, why, now > since ? (now - since) / Ms : 0);
+	const auto words = Report(s, why, now > since ? (now - since) / Ms : 0);
 	lock.unlock();
-	Leave(88);
+	Leave(s, Why::Reason::GpuStall, words);
 	return true;
 }
 
@@ -544,6 +594,7 @@ int NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* descrip
 	if (verdict == 2) Complete(id, now_ns);
 	return verdict - 1;
 }
+void SetFamilyForTest(int family) noexcept { S().family = family; } // (before ResetForTest)
 uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept { return Commit(now_ns, true, nullptr, label); }
 void ResetForTest(const char* dir) noexcept {
 	auto& s = S();
@@ -564,6 +615,7 @@ void ResetForTest(const char* dir) noexcept {
 	}
 	g_stopped.store(false);
 	g_leaving.store(false);
+	g_longest.store(0);
 	g_work.store(0);
 	g_clamps.store(0);
 	g_splits.store(0);
@@ -573,15 +625,17 @@ void Init(id<MTLDevice> device) {
 	auto& s = S();
 	{
 		std::lock_guard lock(s.mutex);
+		s.family = AppleFamily(device);
 		Setup(nullptr);
 		s.device = device;
+		Why::Forget(Why::Path([](const char* name) { return std::getenv(name); }, s.dir)); // an earlier process's
 		if (EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) s.fault_wait_ns = 0; // it is the thread that ends the wait
 		const auto pct = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_MEM_PCT", 80), 10, 95));
 		s.mem_limit    = device != nil ? device.recommendedMaxWorkingSetSize / 100 * pct : 0;
 		std::fprintf(stderr,
-		             "[psm] guard: %s, stop %llu ms, exit %llu ms, device memory limit %llu MiB, learned deny %zu, dir %s\n",
+		             "[psm] guard: %s, stop %llu ms, exit %llu ms (GPU family %d), device memory limit %llu MiB, learned deny %zu, dir %s\n",
 		             s.enabled ? "on" : "OFF", static_cast<unsigned long long>(s.stop_ns / Ms),
-		             static_cast<unsigned long long>(s.exit_ns / Ms), static_cast<unsigned long long>(s.mem_limit >> 20),
+		             static_cast<unsigned long long>(s.exit_ns / Ms), s.family, static_cast<unsigned long long>(s.mem_limit >> 20),
 		             s.learned.size(), s.dir.c_str());
 	}
 	if (!s.enabled || EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) return;

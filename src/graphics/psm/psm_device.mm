@@ -32,6 +32,7 @@
 #include "graphics/psm/psm_target_internal.h"
 #include "graphics/psm/psm_texture.h"
 #include "graphics/psm/psm_upscale.h"
+#include "hybrid/exitReason.h"
 #include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
@@ -137,8 +138,7 @@ void StartWatchdog() {
 				             static_cast<long long>(limit_ms),
 				             static_cast<unsigned long long>(committed),
 				             static_cast<unsigned long long>(completed));
-				(void)Guard::Fatal("the renderer's watchdog: no command buffer completed"); // report + deny entry, 88
-				_exit(87);
+				FatalGpu("the renderer's watchdog: no command buffer completed", Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::GpuStall));
 			}
 		}
 	}).detach();
@@ -491,7 +491,9 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 				fatal = oom_count.fetch_add(1) >= 32;
 			}
 			if (fatal && EnvBool("NPS5_PSM_CBERROR_EXIT", true)) {
-				_exit(86);
+				const bool oom = done.error != nil && done.error.code == MTLCommandBufferErrorOutOfMemory;
+				FatalGpu(done.error != nil ? done.error.localizedDescription.UTF8String : "command buffer error",
+				         Hybrid::ExitReason::Code(oom ? Hybrid::ExitReason::Reason::GpuMemory : Hybrid::ExitReason::Reason::GpuError));
 			}
 		}
 		const double start = done.GPUStartTime, end = done.GPUEndTime;
@@ -628,10 +630,19 @@ void Unsupported(const char* what) {
 }
 uint64_t UnsupportedTotal() noexcept { return g_unsupported_total.load(std::memory_order_relaxed); }
 
-void FatalGpu(const char* why) {
+void FatalGpu(const char* why, int code) {
+	namespace Why = Hybrid::ExitReason;
 	std::fprintf(stderr, "[psm] fatal: %s\n", why);
-	(void)Guard::Fatal(why); // with a guard: its report of what was in flight, the deny entry, exit 88
-	_exit(70);
+	if (Guard::Fatal(why)) { // with a guard: its report of what was in flight, the deny entry, exit 88
+		sleep(2);            // (another thread is in it already: it leaves, with what it knows)
+	}
+	const auto get = [](const char* name) { return std::getenv(name); };
+	for (const auto reason: {Why::Reason::GpuStall, Why::Reason::GpuError, Why::Reason::GpuMemory}) {
+		if (Why::Code(reason) == code) {
+			(void)Why::Say(reason, std::string("(no guard) ") + why, Why::Path(get, Why::GuardDir(get)));
+		}
+	}
+	_exit(code);
 }
 
 Counters& GetCounters() noexcept { return g_counters; }

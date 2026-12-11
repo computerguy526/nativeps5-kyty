@@ -43,7 +43,7 @@ int                g_metadata = 0;
 void Unsupported(const char* what) {
 	std::fprintf(stderr, "unsupported: %s\n", what);
 }
-void FatalGpu(const char* why) {
+void FatalGpu(const char* why, int) {
 	std::fprintf(stderr, "FAIL fatal: %s\n", why);
 	std::_Exit(3);
 }

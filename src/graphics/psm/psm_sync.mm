@@ -16,6 +16,7 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+#include "hybrid/exitReason.h"
 
 #include <algorithm>
 #include <array>
@@ -317,7 +318,7 @@ void RunnerThread() {
 					PSM_LOG("gpu: command buffer of tick %llu did not complete in %.1f s",
 					        static_cast<unsigned long long>(tick), static_cast<double>(age) / 1e9);
 					lock.unlock();
-					FatalGpu("GPU command buffer timeout");
+					FatalGpu("GPU command buffer timeout", Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::GpuStall));
 				}
 			}
 			continue;
@@ -382,7 +383,7 @@ void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
 	}
 	if (!s.error_continue) {
 		s.lost.store(true);
-		FatalGpu("GPU command buffer error");
+		FatalGpu("GPU command buffer error", Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::GpuError));
 	}
 }
 

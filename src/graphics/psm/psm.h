@@ -64,8 +64,9 @@ inline const double g_ns_per_tick = NsPerTick();
 	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
-// Fatal GPU error (command buffer error, watchdog): logs and stops the app (_exit(70)).
-[[noreturn]] void FatalGpu(const char* why);
+// Fatal GPU error (command buffer error, watchdog): logs and stops the app. code: what it leaves with when there is no
+// guard, which knows better (hybrid/exitReason.h's codes; 70: there is no GPU to render with).
+[[noreturn]] void FatalGpu(const char* why, int code = 70);
 
 // Frame totals kept by psm_device (the packages add to them where they have no own getter).
 struct Counters {

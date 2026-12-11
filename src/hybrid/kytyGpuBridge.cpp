@@ -31,6 +31,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/kytyLogConsole.h"
@@ -1312,8 +1313,22 @@ void StartSelfMemoryLimit() {
 					             static_cast<unsigned long long>(mib), limit);
 					std::fflush(stderr);
 					std::fflush(stdout);
+					// Whoever started the process can tell it from a GPU error (hybrid/exitReason.h).
+					{
+						namespace Why  = Hybrid::ExitReason;
+						const auto get = [](const char* name) { return std::getenv(name); };
+#ifdef KYTY_PSM
+						const auto file = Why::Path(get, Why::GuardDir(get));
+#else
+						const auto file = Why::Path(get, std::string());
+#endif
+						(void)Why::Say(Why::Reason::MemoryLimit,
+						               "footprint " + std::to_string(mib) + " MiB > " +
+						                   std::to_string(limit) + " MiB",
+						               file);
+					}
 					FlightRec::BeforeMemoryLimitExit();
-					_exit(86);
+					_exit(Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::MemoryLimit));
 				}
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(250));

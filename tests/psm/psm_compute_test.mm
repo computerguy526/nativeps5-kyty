@@ -202,7 +202,7 @@ bool IsMetadataRange(uint64_t, uint64_t) {
 void Unsupported(const char* what) {
 	std::fprintf(stderr, "unsupported: %s\n", what);
 }
-void FatalGpu(const char* why) {
+void FatalGpu(const char* why, int) {
 	std::fprintf(stderr, "FAIL fatal: %s\n", why);
 	std::_Exit(3);
 }
