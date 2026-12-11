@@ -1331,6 +1331,9 @@ void CommandProcessor::TakeDeferredSubmit(Pm4Execution& execution) {
 }
 
 bool CommandProcessor::CarrySubmit() {
+	// psm: the draws still queued may commit this tick: what is carried is the tick after them. (Carrying
+	// the committed one, the rest of the recording would be nobody's: no slice end, no held flush.)
+	DrainQueuedDraws();
 	return SubmitDefer::Carry(m_submit_defer, g_pass_submit_defer.On(),
 	                          GetScheduler().InRendering(), GetScheduler().CurrentTick());
 }
