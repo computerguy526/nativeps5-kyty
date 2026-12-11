@@ -6,6 +6,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_sync.h"
 
 #include <algorithm>
@@ -16,6 +17,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#import <QuartzCore/QuartzCore.h>
 
 namespace Libs::Graphics::Psm {
 
@@ -256,7 +259,28 @@ bool ImageBudget() {
 } // namespace
 
 bool DumpBusy() {
-	static const auto frames = List("NPS5_PSM_DUMP_BUSY");
+	static const auto frames = List("NPS5_PSM_DUMP_BUSY"), at = List("NPS5_PSM_DUMP_FRAME");
+	static const bool timed = std::getenv("NPS5_PSM_DUMP_FRAME_S") != nullptr;
+	if (!at.empty() || timed) {
+		static DumpTimes times = [] {
+			DumpTimes list;
+			list.Init(std::getenv("NPS5_PSM_DUMP_FRAME_S"), 2, 1);
+			return list;
+		}();
+		static uint64_t last = UINT64_MAX;
+		static bool     now  = false;
+		if (const auto present = GetCounters().presents.load(std::memory_order_relaxed); present != last) {
+			last = present;
+			now  = at.contains(present) || (timed && times.Due(present, CACurrentMediaTime()));
+			if (now) {
+				PSM_LOG("dump: the frame after present %llu", static_cast<unsigned long long>(present));
+				g_images = 0;
+			}
+		}
+		if (now) {
+			return true;
+		}
+	}
 	if (frames.empty()) {
 		return false;
 	}
