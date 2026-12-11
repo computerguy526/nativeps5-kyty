@@ -10,6 +10,7 @@
 #include <exception>
 #include <map>
 #include <spirv_cross/spirv_msl.hpp>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,6 +29,11 @@ constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
 // of pixels at once: the smaller budget.
 constexpr uint32_t    LoopBudgetCompute  = 262144;
 constexpr uint32_t    LoopBudgetGraphics = 4096;
+// ShaderFlagSizedBudget: iterations = SizedBudgetWords / (words of the largest loop), at least SizedBudgetMin.
+constexpr uint32_t    SizedBudgetWords   = 1u << 26u;
+constexpr uint32_t    SizedBudgetMin     = 1024;
+// ShaderFlagSwapCap: retries of one compare-and-swap.
+constexpr uint32_t    SwapRetries        = 1024;
 std::atomic<uint32_t> g_graphics_budget {LoopBudgetGraphics};
 std::atomic<uint32_t> g_ray_nodes {0};
 constexpr uint32_t    RecompilerRayNodes = 8192; // KYTY_RT_NODE_BUDGET's default, a lane's
@@ -591,6 +597,91 @@ spv::ExecutionModel Model(ShaderType stage) {
 	}
 }
 
+// The words of the largest loop of a module: from its header block to its merge block (blocks are in structured
+// order; a nested loop is part of the one around it). 0: no loop. What one unit of a loop budget can cost.
+uint32_t LoopBodyWords(std::span<const uint32_t> in) {
+	std::unordered_map<uint32_t, size_t> merges; // merge block id -> word index of the loop's header
+	size_t                               label = 5, widest = 0;
+	for (size_t i = 5; i < in.size() && (in[i] >> 16u) != 0; i += in[i] >> 16u) {
+		const auto op = static_cast<spv::Op>(in[i] & 0xffffu);
+		if (op == spv::OpLabel) {
+			label = i;
+			if (const auto it = merges.find(in[i + 1]); it != merges.end()) {
+				widest = std::max(widest, i - it->second);
+				merges.erase(it);
+			}
+		} else if (op == spv::OpLoopMerge) {
+			merges[in[i + 1]] = label;
+		}
+	}
+	return static_cast<uint32_t>(std::min<size_t>(widest, 0xffffffffu));
+}
+
+// ShaderFlagSizedBudget: a loop budget whose worst case does not grow with the program. One unit costs about the
+// loop's words, so the iterations a thread may spend are SizedBudgetWords / words, between SizedBudgetMin and `most`.
+uint32_t SizedLoopBudget(uint32_t body_words, uint32_t most) {
+	if (body_words == 0) return most;
+	// NPS5_PSM_SIZED_BUDGET_WORDS: for tests only (how much margin real inputs have); not part of any cache key.
+	static const uint32_t words = [] {
+		const char* env = std::getenv("NPS5_PSM_SIZED_BUDGET_WORDS");
+		return env != nullptr && *env != 0 ? static_cast<uint32_t>(std::strtoull(env, nullptr, 0)) : SizedBudgetWords;
+	}();
+	return std::clamp<uint32_t>(words / body_words, SizedBudgetMin, most);
+}
+
+// ShaderFlagSwapCap: a retry loop of a compare-and-swap (SPIRV-Cross's do { ... } while (!compare_exchange(...) && ...))
+// gets a count of its own, SwapRetries, per execution of the loop, instead of the thread's shared budget. A cap that
+// is spent leaves the loop as a swap that lost to nobody, which is what a never-ending retry would not do either.
+// Returns the loops changed.
+uint32_t MslSwapCap(std::string& msl) {
+	std::vector<std::string> lines;
+	{
+		std::stringstream in(msl);
+		for (std::string l; std::getline(in, l);) lines.push_back(l);
+	}
+	const auto indent = [&](const std::string& l) { return l.find_first_not_of(' '); };
+	const std::string check = "if (psm_budget == 0u) break;", spend = "psm_budget--;";
+	uint32_t changed = 0;
+	for (size_t i = 0; i + 3 < lines.size(); i++) {
+		const auto n = indent(lines[i]);
+		if (n == std::string::npos || lines[i].substr(n) != "do" || lines[i + 1].substr(std::min(lines[i + 1].size(), n)) != "{") continue;
+		size_t close = 0;
+		for (size_t j = i + 2; j < lines.size(); j++) {
+			if (indent(lines[j]) == n && lines[j].compare(n, 8, "} while ") == 0) {
+				close = j;
+				break;
+			}
+		}
+		if (close == 0 || lines[close].find("compare_exchange") == std::string::npos) continue;
+		const auto m = n + 4;
+		if (lines[i + 2].substr(std::min(lines[i + 2].size(), m)) != check || lines[i + 3].substr(std::min(lines[i + 3].size(), m)) != spend) continue;
+		lines[i + 2] = std::string(m, ' ') + "if (psm_retry == 0u) break;";
+		lines[i + 3] = std::string(m, ' ') + "psm_retry--;";
+		lines[i]     = std::string(n, ' ') + "uint psm_retry = " + std::to_string(SwapRetries) + "u;\n" + lines[i];
+		changed++;
+	}
+	if (changed == 0) return 0;
+	msl.clear();
+	for (const auto& l: lines) msl += l + "\n";
+	return changed;
+}
+
+// ShaderFlagDispatchBudget: the program's loop budget is also at most the dispatch's (psm_dispatch_record.w, one
+// constant, read once into the thread's budget). Returns false: no budget to cap.
+bool MslDispatchBudget(std::string& msl) {
+	const std::string head = "uint psm_budget = ";
+	const auto        at   = msl.find(head);
+	const auto        main = msl.find(" main0(");
+	if (at == std::string::npos || main == std::string::npos || at < main) return false;
+	const auto end = msl.find("u;", at);
+	if (end == std::string::npos) return false;
+	const std::string number = msl.substr(at + head.size(), end - at - head.size());
+	if (number.empty() || number.find_first_not_of("0123456789") != std::string::npos) return false;
+	msl.replace(at, end + 2 - at, head + "min(" + number + "u, psm_dispatch_record.w);");
+	msl.insert(main + 7, "constant uint4& psm_dispatch_record [[buffer(" + std::to_string(DispatchBudgetBufferIndex) + ")]], ");
+	return true;
+}
+
 // Spends the loop budget: the first statement of every loop SPIRV-Cross wrote leaves it once the
 // budget is 0. Line based: the loop keyword starts a line and its "{" is the next line (the form
 // SPIRV-Cross writes). Returns the loops found in `found`, those given a check in `capped`.
@@ -933,6 +1024,9 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	scan_options.loop_budget = stage == ShaderType::Compute || stage == ShaderType::Mesh
 	                               ? LoopBudgetCompute
 	                               : g_graphics_budget.load(std::memory_order_relaxed);
+	if ((flags & ShaderFlagSizedBudget) != 0 && stage == ShaderType::Compute) {
+		scan_options.loop_budget = SizedLoopBudget(LoopBodyWords(spirv), scan_options.loop_budget);
+	}
 	scan_options.fast_half   = (flags & ShaderFlagFastHalf) != 0;
 	scan_options.short_flush = (flags & ShaderFlagShortFlush) != 0;
 	scan_options.ray_nodes   = (flags & ShaderFlagRayLimit) != 0 ? RayNodeLimit() : 0;
@@ -1180,9 +1274,14 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			if ((flags & ShaderFlagVectorReads) != 0) MslVectorReads(msl);
 			if ((flags & ShaderFlagSelectReads) != 0) MslSelectReads(msl);
 		}
+		if ((flags & ShaderFlagSwapCap) != 0) MslSwapCap(msl);
 		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
+		if ((flags & ShaderFlagDispatchBudget) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute &&
+		    scan.budget_var != 0 && MslDispatchBudget(msl)) {
+			refl.loop_words = std::max<uint32_t>(LoopBodyWords(spirv), 1u);
+		}
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
 			for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
@@ -2352,11 +2451,13 @@ std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl) {
 		Put(out, b.slot);
 		Put(out, b.count);
 	}
+	if (refl.loop_words != 0) Put(out, refl.loop_words); // (after all the rest: caches made without it read the same)
 	return out;
 }
 
 bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 	Reader r {bytes};
+	refl.loop_words = 0;
 	VisitPlain(refl, [&](auto& v) { r.Get(v); });
 	uint32_t count = 0;
 	r.Get(count);
@@ -2368,6 +2469,7 @@ bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 		r.Get(b.slot);
 		r.Get(b.count);
 	}
+	if (r.ok && r.at + sizeof(uint32_t) == bytes.size()) r.Get(refl.loop_words);
 	return r.ok && r.at == bytes.size();
 }
 

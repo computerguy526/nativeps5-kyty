@@ -89,12 +89,23 @@ enum ShaderFlags : uint32_t {
 	// Wave operations run in all lanes of their block (NPS5_PSM_WAVE_ALL): each is a statement of its own. Without
 	// it one that only an && or a ?: uses runs in the lanes where the condition holds.
 	ShaderFlagWaveAll = 1u << 23u,
+	// Compute: the loop budget depends on the program's loops: iterations = 2^26 words / the words of its largest loop
+	// (between 1,024 and the 262,144 of the shared budget), so that what a thread may spend has a worst case that does
+	// not grow with the program. Real inputs have to stay far below it (tests/psm/val/cs_ab.mm --budget).
+	ShaderFlagSizedBudget = 1u << 24u,
+	// A compare-and-swap's retry loop has 1,024 retries of its own per execution, not the shared budget.
+	ShaderFlagSwapCap = 1u << 25u,
+	// Compute: the loop budget is also capped per dispatch, from a constant the dispatch hands in ([[buffer(5)]], a uint4
+	// whose .w is the most loop iterations one thread may run, PsmDispatchBudget in psm_compute.h): work / (threads x words
+	// of the largest loop). ShaderReflection::loop_words says the program takes it. Not with ShaderFlagLoopReset.
+	ShaderFlagDispatchBudget = 1u << 26u,
 };
+inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
 // NPS5_PSM_WAVE_ALL's default.
 inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
-inline constexpr uint32_t ShaderOptMask    = 0x3fffu;
+inline constexpr uint32_t ShaderOptMask    = 0x73fffu; // (bits 14 and 15 are flags that are no options)
 inline constexpr uint32_t ShaderOptDefault = 7;
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
@@ -120,6 +131,7 @@ struct ShaderReflection {
 	bool       uses_push      = false;
 	bool       uses_bindless  = false;
 	bool       uses_bda       = false; // reads the BDA page table (binding BdaPagetable)
+	uint32_t   loop_words     = 0;     // compute, ShaderFlagDispatchBudget: words of the largest loop; != 0: buffer 5 is read
 	bool       writes_memory  = false; // stores/atomics to buffers or storage textures
 	bool       early_tests    = false; // pixel: [[early_fragment_tests]]
 	bool       writes_depth   = false;
