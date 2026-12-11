@@ -397,6 +397,49 @@ void ClearProviders();
 
 } // namespace Stats
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Shadow mode (design 3.2): KEEL_<X>=2 runs both implementations, uses Kyty's result and counts differences. Every workstream
+// reports through this one formatter; keel_gate.py reads the line (the last one per subsystem wins):
+//   [keel-shadow] <subsystem>: <N> compared, <M> mismatches
+namespace Shadow {
+
+// KEEL_<X> value: 0 = Kyty's code, 1 = Keel's, 2 = shadow. Anything unreadable or out of range is 0 (the safe side).
+[[nodiscard]] int ParseMode(const char* text);
+// KEEL_<NAME> from the environment (get: null = std::getenv); name is the word, for example "KEEL_AGC".
+[[nodiscard]] int ModeOf(const char* word, const char* (*get)(const char*) = nullptr);
+
+[[nodiscard]] std::string Line(std::string_view subsystem, uint64_t compared, uint64_t mismatches);
+struct Parsed {
+	std::string subsystem;
+	uint64_t    compared = 0, mismatches = 0;
+};
+[[nodiscard]] bool Parse(std::string_view line, Parsed& out);
+
+// A subsystem's counter. Thread safe. The first `kShown` mismatches are logged with their detail, the rest only counted.
+class Tally {
+public:
+	static constexpr uint32_t kShown = 8;
+	explicit Tally(std::string subsystem): m_subsystem(std::move(subsystem)) {}
+	void Match() noexcept { m_matches.fetch_add(1, std::memory_order_relaxed); }
+	// detail: one line of words, for example "word 12 differs: 0x1 vs 0x2".
+	void Mismatch(const std::string& detail);
+	// Both counted: equal -> Match, else Mismatch(detail()).
+	template <typename Detail>
+	void Compare(bool equal, Detail&& detail) {
+		if (equal) Match(); else Mismatch(detail());
+	}
+	[[nodiscard]] uint64_t Matches() const noexcept { return m_matches.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t Mismatches() const noexcept { return m_mismatches.load(std::memory_order_relaxed); }
+	[[nodiscard]] std::string Line() const { return Shadow::Line(m_subsystem, Matches() + Mismatches(), Mismatches()); }
+	void Emit() const { Log(Line()); }
+
+private:
+	std::string           m_subsystem;
+	std::atomic<uint64_t> m_matches {0}, m_mismatches {0};
+};
+
+} // namespace Shadow
+
 } // namespace Keel::Diag
 
 #endif // KEEL_DIAG_H_

@@ -711,6 +711,62 @@ static void StatsLines() {
 	CHECK(NowNs() >= n0);
 }
 
+// ------------------------------------------------------------------------------------------------------------------ shadow
+static void ShadowMode() {
+	namespace SH = Keel::Diag::Shadow;
+	CHECK_EQ(SH::ParseMode(nullptr), 0);
+	CHECK_EQ(SH::ParseMode(""), 0);
+	CHECK_EQ(SH::ParseMode("0"), 0);
+	CHECK_EQ(SH::ParseMode("1"), 1);
+	CHECK_EQ(SH::ParseMode("2"), 2);
+	CHECK_EQ(SH::ParseMode("3"), 0);
+	CHECK_EQ(SH::ParseMode("22"), 0);
+	CHECK_EQ(SH::ParseMode("x"), 0);
+	g_env.clear();
+	g_env["KEEL_AGC"] = "2";
+	CHECK_EQ(SH::ModeOf("KEEL_AGC", Get), 2);
+	CHECK_EQ(SH::ModeOf("KEEL_CP", Get), 0);
+	// The line keel_gate.py reads, byte for byte.
+	CHECK_EQ(SH::Line("agc", 1000, 0), "[keel-shadow] agc: 1000 compared, 0 mismatches\n");
+	CHECK_EQ(SH::Line("gmem", 0, 0), "[keel-shadow] gmem: 0 compared, 0 mismatches\n");
+	SH::Parsed p;
+	CHECK(SH::Parse("[keel-shadow] agc: 1000 compared, 3 mismatches\n", p));
+	CHECK_EQ(p.subsystem, "agc");
+	CHECK_EQ(p.compared, 1000u);
+	CHECK_EQ(p.mismatches, 3u);
+	CHECK(SH::Parse(SH::Line("cp", 18446744073709551615ull, 7), p) && p.compared == 18446744073709551615ull && p.mismatches == 7u);
+	CHECK(!SH::Parse("[keel-shadow] agc: lots compared", p));
+	CHECK(!SH::Parse("[mem] agc: 1 compared, 0 mismatches", p));
+	CHECK(!SH::Parse("[keel-shadow] agc 1 compared, 0 mismatches", p));
+	// The tally: totals include mismatches, only the first eight are detailed, the summary is a line the gate parses.
+	Hooks h;
+	h.log = Sink;
+	SetHooks(h);
+	g_lines.clear();
+	SH::Tally t("vout");
+	for (int i = 0; i < 100; i++) t.Match();
+	for (int i = 0; i < 12; i++) t.Compare(false, [i] { return "word " + std::to_string(i); });
+	t.Compare(true, []() -> std::string { std::abort(); }); // the detail is not built for a match
+	CHECK_EQ(t.Matches(), 101u);
+	CHECK_EQ(t.Mismatches(), 12u);
+	CHECK_EQ(g_lines.size(), 8u);
+	CHECK_EQ(g_lines[0], "[keel-shadow-detail] vout: mismatch 1: word 0\n");
+	CHECK_EQ(g_lines[7], "[keel-shadow-detail] vout: mismatch 8: word 7\n");
+	CHECK_EQ(t.Line(), "[keel-shadow] vout: 113 compared, 12 mismatches\n");
+	for (const auto& l: g_lines) CHECK(!SH::Parse(l, p)); // detail lines are not mistaken for the summary
+	g_lines.clear();
+	t.Emit();
+	CHECK(g_lines.size() == 1u && SH::Parse(g_lines[0], p) && p.subsystem == "vout" && p.compared == 113u && p.mismatches == 12u);
+	// Threads.
+	SH::Tally mt("mt");
+	std::vector<std::thread> ts;
+	for (int i = 0; i < 4; i++) ts.emplace_back([&mt] { for (int k = 0; k < 1000; k++) { mt.Match(); mt.Mismatch("x"); } });
+	for (auto& th: ts) th.join();
+	CHECK_EQ(mt.Matches(), 4000u);
+	CHECK_EQ(mt.Mismatches(), 4000u);
+	SetHooks(Hooks {});
+}
+
 int main() {
 	ExitReasons();
 	LiveSwitches();
@@ -723,5 +779,6 @@ int main() {
 	FlightWrapAndThreads();
 	FlightWindow();
 	StatsLines();
+	ShadowMode();
 	return Finish("keel_diag_tests");
 }

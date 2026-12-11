@@ -131,3 +131,52 @@ void ClearProviders() {
 } // namespace Stats
 
 } // namespace Keel::Diag
+
+namespace Keel::Diag::Shadow {
+
+int ParseMode(const char* text) {
+	if (text == nullptr || text[0] == 0 || text[1] != 0) {
+		return 0;
+	}
+	return text[0] >= '0' && text[0] <= '2' ? text[0] - '0' : 0;
+}
+
+int ModeOf(const char* word, const char* (*get)(const char*)) {
+	return ParseMode((get != nullptr ? get : +[](const char* n) -> const char* { return std::getenv(n); })(word));
+}
+
+std::string Line(std::string_view subsystem, uint64_t compared, uint64_t mismatches) {
+	return "[keel-shadow] " + std::string(subsystem) + ": " + std::to_string(compared) + " compared, " + std::to_string(mismatches) + " mismatches\n";
+}
+
+bool Parse(std::string_view line, Parsed& out) {
+	constexpr std::string_view head = "[keel-shadow] ";
+	if (line.substr(0, head.size()) != head) {
+		return false;
+	}
+	line.remove_prefix(head.size());
+	const auto colon = line.find(": ");
+	if (colon == std::string_view::npos) {
+		return false;
+	}
+	const std::string sub(line.substr(0, colon));
+	const std::string rest(line.substr(colon + 2));
+	unsigned long long n = 0, m = 0;
+	int                used = 0;
+	if (std::sscanf(rest.c_str(), "%llu compared, %llu mismatches%n", &n, &m, &used) != 2 || used == 0) {
+		return false;
+	}
+	out.subsystem  = sub;
+	out.compared   = n;
+	out.mismatches = m;
+	return true;
+}
+
+void Tally::Mismatch(const std::string& detail) {
+	const auto n = m_mismatches.fetch_add(1, std::memory_order_relaxed);
+	if (n < kShown) {
+		Log("[keel-shadow-detail] " + m_subsystem + ": mismatch " + std::to_string(n + 1) + ": " + detail + "\n");
+	}
+}
+
+} // namespace Keel::Diag::Shadow
