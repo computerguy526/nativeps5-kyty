@@ -9,6 +9,7 @@
 //       r<i>+<offset>/<stride>x<n>      n 32-bit words in guest memory: the first <offset> bytes behind the address in the table's
 //                                       words i and i + 1, one every <stride> bytes
 //       r<i>+<offset>/<stride>x<n>@<j>  ... of which only as many are looked at as word j says
+//   NPS5_PSM_COUNT_LOG=title   the kernels of this title that have a row in TitleCounts (NPS5_TITLE_ID; none: nothing)
 //   NPS5_PSM_COUNT_LIMIT=<n>   (10000) a count over it gets a line (the first 16), and the first of a kernel what is around it
 //   NPS5_PSM_COUNT_CLAMP=<n>   (0: off) a dispatch with such a count may run n loop iterations a thread. It needs the kernel to have a
 //                              budget for each dispatch (NPS5_PSM_SHADER_OPT bit 262144); a kernel without one is left out.
@@ -24,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <string>
 #include <vector>
@@ -128,6 +130,33 @@ namespace Detail {
 		at += *at == ',' ? 1 : 0;
 	}
 	return kernels;
+}
+
+// What ends the loops of the kernels that somebody has read, by title. All of it is off unless the word asks for it.
+struct TitleCount {
+	const char* id;
+	const char* word;
+};
+inline constexpr TitleCount TitleCounts[] = {
+    // One kernel with six loops, of which two have no bound of their own: one runs to word 98, one to a number in each of up to
+    // 100 records. Two more kernels with a loop to either of two words. What they read is the game's: a number that is garbage
+    // there is a suspect, no more, for a compute job that the system ended on an M4 (2026-12-11). NPS5_PSM_COUNT_CLAMP=1024 with
+    // NPS5_PSM_BOUNDS=1 keeps a dispatch with one over NPS5_PSM_COUNT_LIMIT short, and leaves all others alone. What the right
+    // numbers are is not known yet: the log alone says. (The words of the table are as the recompiler lays it out today.)
+    {"PPSA34056", "41643ecf9b8c4b1a:w90:w98:r0+812/16x100@90,61477bd83d759bfb:w262:w285,6500a3cc3dd85788:w257:w290"},
+};
+
+// The word as Parse takes it. id: the title's, or null.
+[[nodiscard]] inline const char* WordOf(const char* word, const char* id) {
+	if (word == nullptr || std::strcmp(word, "title") != 0) {
+		return word;
+	}
+	for (const auto& title: TitleCounts) {
+		if (id != nullptr && std::strcmp(id, title.id) == 0) {
+			return title.word;
+		}
+	}
+	return nullptr;
 }
 
 struct Found {

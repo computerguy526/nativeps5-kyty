@@ -31,7 +31,9 @@ Setup& TheSetup() {
 	static Setup setup = [] {
 		Setup    s;
 		uint32_t rejected = 0;
-		for (auto& kernel: Parse(std::getenv("NPS5_PSM_COUNT_LOG"), rejected)) {
+		const char* id = std::getenv("NPS5_TITLE_ID");
+		id             = id != nullptr && *id != 0 ? id : std::getenv("ASTROHYBRID_CACHE_TITLE_ID");
+		for (auto& kernel: Parse(WordOf(std::getenv("NPS5_PSM_COUNT_LOG"), id), rejected)) {
 			auto& w   = s.kernels.emplace_back();
 			w.tallies = std::vector<Tally>(kernel.counts.size());
 			w.late    = std::vector<std::atomic<uint64_t>>(kernel.counts.size());

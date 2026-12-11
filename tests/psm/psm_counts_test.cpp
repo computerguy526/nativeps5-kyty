@@ -150,4 +150,63 @@ PSM_TEST(the_clamp_is_off_unless_it_is_asked_for) {
 	PSM_CHECK(Iterations(false, 1024) == UINT32_MAX && Iterations(true, 1024) == 1024);
 }
 
+PSM_TEST(a_title_has_words_of_its_own) {
+	// Only when they are asked for, and only its own.
+	PSM_CHECK(WordOf(nullptr, "PPSA34056") == nullptr);
+	PSM_CHECK(WordOf("title", nullptr) == nullptr && WordOf("title", "") == nullptr && WordOf("title", "PPSA00000") == nullptr);
+	const char* own = "0123456789abcdef:w1";
+	PSM_CHECK(WordOf(own, "PPSA34056") == own && std::strcmp(WordOf("", "PPSA34056"), "") == 0);
+	// Every row is right.
+	for (const auto& title: TitleCounts) {
+		uint32_t   rejected = 9;
+		const auto kernels  = Parse(WordOf("title", title.id), rejected);
+		PSM_CHECK(rejected == 0 && !kernels.empty());
+		for (const auto& k: kernels) PSM_CHECK(k.hash != 0 && !k.counts.empty());
+	}
+}
+
+PSM_TEST(a_garbage_number_of_a_title_is_found) {
+	uint32_t   rejected = 9;
+	const auto kernels  = Parse(WordOf("title", "PPSA34056"), rejected);
+	PSM_CHECK(kernels.size() == 3 && kernels[0].counts.size() == 3 && kernels[1].counts.size() == 2 && kernels[2].counts.size() == 2);
+	Ram ram;
+	ram.words.assign(1024, 4u); // numbers as they should be
+	auto table = Table(300, Ram::Begin);
+	table[90] = 100; // records
+	table[98] = 12;
+	const auto over = [&](const Kernel& kernel) {
+		bool any = false;
+		for (const auto& count: kernel.counts) {
+			Tally t;
+			any |= t.Note(Look(count, table, ram), DefaultLimit, false);
+			PSM_CHECK(t.unread == 0);
+		}
+		return any;
+	};
+	for (const auto& k: kernels) PSM_CHECK(!over(k));
+	// A word of the table.
+	table[98] = 0xffffffffu;
+	PSM_CHECK(over(kernels[0]));
+	table[98] = 12;
+	// The number in the last record, and one behind it, which no loop runs to.
+	ram.words[(812 + 99 * 16) / 4] = 0x3f800000u;
+	PSM_CHECK(over(kernels[0]));
+	ram.words[(812 + 99 * 16) / 4] = 4;
+	ram.words[(812 + 100 * 16) / 4] = 0x3f800000u;
+	PSM_CHECK(!over(kernels[0]));
+	for (const uint32_t word: {262u, 285u}) {
+		table[word] = DefaultLimit + 1;
+		PSM_CHECK(over(kernels[1]) && !over(kernels[0]) && !over(kernels[2]));
+		table[word] = DefaultLimit;
+		PSM_CHECK(!over(kernels[1]));
+	}
+	for (const uint32_t word: {257u, 290u}) {
+		table[word] = 0xdeadbeefu;
+		PSM_CHECK(over(kernels[2]));
+		table[word] = 0;
+	}
+	// What such a dispatch may run then.
+	PSM_CHECK(Iterations(true, 1024) == 1024 && Iterations(true, 0) == UINT32_MAX);
+}
+
 PSM_TEST_MAIN()
