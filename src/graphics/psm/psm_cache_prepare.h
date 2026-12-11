@@ -54,8 +54,8 @@ void StartPrepare(KernelBuilder kernel, ListLoader list = {}, KernelBuilder warm
 // The KYPLST1 list NPS5_PSM_LIST names (1: this title's, psm_settings.h ListPath), its shaders from the
 // game's files; empty without it (psm_cache_translate.cpp).
 [[nodiscard]] ListLoader PipelineListLoader();
-// Until the journal's records of the scene the game starts in are built (NPS5_PSM_PREPARE_ALL=1: all
-// of the journal's), or NPS5_PSM_PREPARE_WAIT_S (wait_ms < 0) / wait_ms. For the CP thread's first
+// Until the journal's records of the scene the game starts in are built (NPS5_PSM_PREPARE_ALL=1, or a first start with a
+// list: all of the journal's), or NPS5_PSM_PREPARE_WAIT_S (wait_ms < 0) / wait_ms. For the CP thread's first
 // draw; never the main thread. True: done.
 bool WaitPrepared(int64_t wait_ms = -1);
 bool WaitListed(int64_t wait_ms); // everything, the list's too (tools, tests)
@@ -63,6 +63,8 @@ bool WaitListed(int64_t wait_ms); // everything, the list's too (tools, tests)
 void FollowScene();
 void StopPrepare(); // what is being built is finished, the rest is left
 [[nodiscard]] bool PrepareStopped();
+// When WaitPrepared gave up (its limit; CACurrentMediaTime in ms), 0: it did not. For the card.
+[[nodiscard]] uint64_t PrepareGaveUpMs();
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
 // The same by kind (shaders, pipelines, kernels), for the card's bar and the time left: what the first draw waits for, and
