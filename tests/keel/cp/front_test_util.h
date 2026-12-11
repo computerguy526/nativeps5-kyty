@@ -89,7 +89,7 @@ struct Rig {
 	FrontConfig cfg;
 	Front      front;
 	Execution  exec;
-	explicit Rig(const FrontConfig& c = {}) : cfg(c), front(sink, reader, 0, c) {}
+	explicit Rig(const FrontConfig& c = {}, uint32_t queue = 0) : cfg(c), front(sink, reader, queue, c) {}
 	// Starts a stream on `w` (which must outlive the run) and runs it until it ends or suspends.
 	bool Run(const Words& w) { front.BeginStream(exec, std::span<const uint32_t>(w.data(), w.size())); return front.Run(exec); }
 };

@@ -120,6 +120,7 @@ bool Front::Run(Execution& e) {
 }
 
 static void CountPacket(Execution& e) {
+	e.zero_retries = 0;
 	e.packets++;
 	e.made_progress = true;
 }
@@ -136,6 +137,13 @@ bool Front::Step(Execution& e) {
 	const auto remaining = cursor.commands.subspan(cursor.offset_dw);
 	const uint32_t* const packet = remaining.data();
 	auto verdict = decode::Classify(remaining);
+	if (verdict.Bad() && packet[0] == 0 && e.zero_retries < cfg_.zero_header_retries) {
+		// A zero header is memory the writer has not filled yet (a ring chunk, a buffer still being built): suspend, parse it again at
+		// the next slice. Kyty exits on it (opcode 0); a stream that really holds zeros is abandoned after the retries below.
+		e.zero_retries++;
+		e.suspended = true;
+		return false;
+	}
 	if (verdict.Bad()) {
 		// Design 4.6: settle, re-read that header once; still bad -> the policy abandons this buffer level (or stops).
 		reader_.Settle(packet);
@@ -302,9 +310,14 @@ void Front::WaitForRewind(bool valid) {
 void Front::WriteConstRam(uint32_t offset, const uint32_t* src, uint32_t dw_num) {
 	std::memcpy(s_.const_ram + offset / 4, src, static_cast<size_t>(dw_num) * 4);
 }
-void Front::MemSemaphore(uint64_t*, bool, bool) {
-	// ops.h has no MemSemaphore kind (asked of the lead): counted, no effect.
-	++unsupported_;
+// MEM_SEMAPHORE (async compute): signal sets / bumps the counter, wait suspends while it is zero. As Kyty's Direct front (compute
+// queues only; Kyty exits on any other front), the back executes it in order as a lockstep op.
+void Front::MemSemaphore(uint64_t* counter, bool signal, bool write) {
+	if (queue_ < 0x20u) { ++unsupported_; return; }
+	EXIT_IF(counter == nullptr);
+	MemSemaphoreOp op;
+	op.counter_addr = reinterpret_cast<uint64_t>(counter); op.signal = signal ? 1u : 0u; op.write = write ? 1u : 0u;
+	if (Submit(OpKind::MemSemaphore, &op).suspended) SuspendPm4();
 }
 
 // ---- op-emitting front methods ----

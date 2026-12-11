@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// keel_cp front glue. One Front per queue (the register files, bases and instance view of a queue persist across its submissions);
+// one Execution per in-flight submission (its buffer stack survives a suspended slice). Ops are executed by Back the moment the front
+// emits them (the recorder parses directly: cfg.cp_seq / the parser thread is a later stage; the ring form uses the same Front).
+#include "keel/cp/front_glue.h"
+
+#include <cstdio>
+#include <memory>
+#include <unordered_map>
+
+#include "keel/cp/front.h"
+#include "keel/cp/shadow.h"
+
+namespace Keel::Cp {
+namespace {
+RegsHasher g_hasher = nullptr; // shadow::HashRegs of keel_gpu (shadow_kyty.cpp); null in standalone builds
+}
+namespace {
+
+// ---- the sink that executes ----
+class ExecSink final : public OpSink {
+public:
+	back::Back*      back = nullptr;
+	Front*           front = nullptr;
+	bool             async_queue = false, other_runnable = false;
+	int              event_id = 0;
+	// results of the slice so far
+	bool             lockstep_pending = false, yield = false;
+	OpKind           lockstep_kind = OpKind::Count;
+	Result           lockstep_result {};
+	uint64_t         ops = 0;
+
+	uint64_t Emit(const OpHeader& h, const void* payload, const void* data) override {
+		OpHeader hh = h;
+		hh.sequence = ops++;
+		OpView v;
+		v.header = &hh; v.payload = static_cast<const uint8_t*>(payload); v.data = static_cast<const uint8_t*>(data);
+		back::Env env;
+		Keel::Regs regs;
+		if ((h.flags & FlagHasSnapshot) != 0) { // the state at this op is the draw's state: bound for the call only
+			regs.ctx = &front->State().ctx; regs.uc = &front->State().ucfg; regs.sh = &front->State().sh;
+			regs.dirty = h.dirty; regs.serial = front->State().serial;
+			env.regs = &regs;
+		}
+		env.async_queue = async_queue; env.other_queue_runnable = other_runnable; env.event_id = event_id;
+		const back::Outcome o = back->Execute(v, env);
+		if (IsLockstep(h.kind)) { lockstep_pending = true; lockstep_kind = h.kind; lockstep_result = o.result; }
+		if (o.yield_slice) yield = true;
+		return hh.sequence;
+	}
+};
+
+class BackReader final : public GuestReader {
+public:
+	back::Back* back = nullptr;
+	bool Read(uint64_t addr, uint64_t size, void* dst) override { return back->ReadGuestForCp(addr, dst, size); }
+};
+
+struct QueueFront {
+	ExecSink   sink;
+	BackReader reader;
+	Front      front;
+	QueueFront(back::Back* b, uint32_t queue, const FrontConfig& cfg) : front(sink, reader, queue, cfg) {
+		sink.back = b; sink.front = &front; reader.back = b;
+	}
+};
+
+struct SubState {
+	Execution exec;
+	bool      began = false;
+};
+
+struct Glue {
+	glue::Runtime*                                          rt = nullptr;
+	std::unordered_map<uint32_t, std::unique_ptr<QueueFront>> queues;
+	std::unordered_map<uint64_t, SubState>                  subs; // by admission sequence
+	bool                                                    logged_ce = false;
+};
+Glue g_glue;
+
+FrontConfig MakeConfig(const glue::Runtime& rt) {
+	FrontConfig c;
+	if (rt.config != nullptr) { c.indirect_runs = true; } // the live profiles: KYTY_INDIRECT_RUNS default on
+	return c;
+}
+
+sched::SliceResult Slice(void*, sched::Submission& s, glue::Runtime& rt) { return RunFrontSlice(s, rt); }
+
+// ---- shadow FrontRef: Keel's front as the reference of a Kyty stream (KEEL_CP=2) ----
+class KeelFrontRef final : public shadow::FrontRef {
+public:
+	KeelFrontRef() : m_front(m_sink, m_reader, 0, Cfg()) {}
+	void Begin(const shadow::KeelFrontStart& s) override {
+		FrontState& st = m_front.State();
+		st.ctx = *s.regs.ctx; st.ucfg = *s.regs.uc; st.sh = *s.regs.sh;
+		if (s.context_state_pushed && s.saved_regs.ctx != nullptr) st.saved_ctx = *s.saved_regs.ctx;
+		st.context_state_pushed = s.context_state_pushed;
+		st.user_data_marker = static_cast<Libs::Graphics::HW::UserSgprType>(s.user_data_marker);
+		st.index_type_and_size = s.index_type_and_size; st.index_buffer_size = s.index_buffer_size; st.index_base_addr = s.index_base_addr;
+		st.draw_indirect_args_base_addr = s.draw_indirect_base; st.dispatch_indirect_args_base_addr = s.dispatch_indirect_base;
+		st.indirect.draw_base = s.draw_indirect_base; st.indirect.dispatch_base = s.dispatch_indirect_base;
+		st.num_instances = s.front_num_instances; st.instances_known = s.front_instances_known;
+		st.predicate_skip = s.predicate_skip; st.de_count = s.de_count; st.ce_count = s.ce_count; st.ce_complete = s.ce_complete;
+		m_front.BeginStream(m_exec, std::span<const uint32_t>(s.commands, s.dwords));
+		m_sink.ops.clear();
+	}
+	Step Next(shadow::Tuple* op, bool* has_regs, shadow::RegsDigest* regs, uint64_t* dirty, bool* read_race) override {
+		*has_regs = false; *read_race = false;
+		for (;;) {
+			if (!m_sink.ops.empty()) break;
+			if (m_exec.Done()) return Step::End;
+			if (!m_front.Step(m_exec)) {
+				if (m_exec.exit_requested || m_sink.ops.empty()) return Step::Suspended;
+			}
+		}
+		Rec r = std::move(m_sink.ops.front());
+		m_sink.ops.erase(m_sink.ops.begin());
+		OpView v; v.header = &r.h; v.payload = r.payload.data(); v.data = r.data.empty() ? nullptr : r.data.data();
+		*op = shadow::MakeTuple(v);
+		if ((r.h.flags & FlagHasSnapshot) != 0) {
+			*dirty = r.h.dirty;
+			if (g_hasher != nullptr) { *regs = g_hasher(m_front.State().ctx, m_front.State().ucfg, m_front.State().sh); *has_regs = true; }
+		}
+		return Step::Op;
+	}
+	void Answer(OpKind kind, uint64_t value) override { m_front.Answer(kind, value); }
+
+private:
+	struct Rec { OpHeader h; std::vector<uint8_t> payload, data; };
+	struct Sink final : OpSink {
+		std::vector<Rec> ops;
+		uint64_t Emit(const OpHeader& h, const void* payload, const void* data) override {
+			Rec r; r.h = h; r.h.sequence = ops.size();
+			r.payload.assign(static_cast<const uint8_t*>(payload), static_cast<const uint8_t*>(payload) + PayloadSize(h.kind));
+			if (data != nullptr && h.data_size != 0) r.data.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + h.data_size);
+			ops.push_back(std::move(r));
+			return r.h.sequence;
+		}
+	};
+	struct Reader final : GuestReader {
+		bool Read(uint64_t addr, uint64_t size, void* dst) override { std::memcpy(dst, reinterpret_cast<const void*>(addr), size); return true; }
+	};
+	static FrontConfig Cfg() { FrontConfig c; c.read_check = true; return c; }
+	Sink      m_sink;
+	Reader    m_reader;
+	Front     m_front;
+	Execution m_exec;
+};
+shadow::FrontRef* MakeFrontRef() { return new KeelFrontRef(); }
+
+} // namespace
+
+void ResetFrontGlue() { g_glue = Glue {}; }
+
+sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
+	if (g_glue.rt != &rt) { g_glue = Glue {}; g_glue.rt = &rt; }
+	back::Back& back = *rt.back;
+	sched::SliceResult result;
+	if (s.kind == sched::Kind::FlipPreparation) { // a CPU flip, ordered on queue 0 at its admission position
+		back.FlushCarry();
+		rt.core->PrepareCpuFlip(back, s.request_id);
+		result.end = sched::SliceEnd::Complete; result.progress = true;
+		result.tick = rt.renderer != nullptr && rt.renderer->current_tick != nullptr ? rt.renderer->current_tick() : 0;
+		return result;
+	}
+	auto& slot = g_glue.queues[s.queue];
+	if (!slot) slot = std::make_unique<QueueFront>(&back, s.queue_id, MakeConfig(rt));
+	QueueFront& q = *slot;
+	SubState& ss = g_glue.subs[s.sequence];
+	const bool graphics = s.kind == sched::Kind::Graphics;
+	if (!ss.began) {
+		ss.began = true;
+		if (s.addr2 != 0 && s.dwords2 != 0 && !g_glue.logged_ce) { // AGC submits no constant stream; none is parsed in v1 (design 4.1)
+			g_glue.logged_ce = true;
+			std::fprintf(stderr, "[keel-cp] constant-engine buffer ignored (not used by AGC submissions)\n");
+		}
+		if (graphics && s.reset_processor) q.front.Reset();
+		q.front.ResetDeCe();
+		q.front.SetFlip({});
+		q.front.SetFlipWatermark(s.flip_watermark);
+		back.BeginSubmission();
+		if (!graphics) back.FlushCarry(); // a carried graphics recording goes out before this queue's first dispatch
+		q.front.BeginStream(ss.exec, std::span<const uint32_t>(reinterpret_cast<const uint32_t*>(s.addr), s.dwords));
+	}
+	q.sink.async_queue = !graphics;
+	q.sink.event_id = static_cast<int>(s.queue_id);
+	q.sink.other_runnable = graphics && rt.sched != nullptr && rt.sched->HasRunnableComputeWork();
+	q.sink.yield = false; q.sink.lockstep_pending = false;
+	bool blocked = false, yielded = false;
+	uint64_t packets_before = ss.exec.packets;
+	while (!ss.exec.Done()) {
+		const bool ok = q.front.Step(ss.exec);
+		if (ss.exec.exit_requested) { // KEEL_CP_BAD_PACKET=exit / too many bad buffers: end the submission, the owner reports it
+			std::fprintf(stderr, "[keel-cp] %s: bad packets, submission %llu ended\n", decode::kBadExitName, (unsigned long long)s.sequence);
+			ss.exec.stack.clear();
+			break;
+		}
+		if (!ok) {
+			if (q.sink.lockstep_pending) {
+				q.sink.lockstep_pending = false;
+				if (q.sink.lockstep_result.suspended) { blocked = true; break; } // the packet is parsed (and its op emitted) again at the retry
+				q.front.Answer(q.sink.lockstep_kind, q.sink.lockstep_result.value);
+				continue;
+			}
+			blocked = true; // a front-only wait (constant-engine counters, REWIND)
+			break;
+		}
+		if (q.sink.yield) { q.sink.yield = false; yielded = true; break; }
+	}
+	const bool progressed = ss.exec.packets != packets_before;
+	const bool complete = ss.exec.Done();
+	result.progress = progressed;
+	if (progressed) (void)glue::EndSlice(rt, true);
+	if (complete) {
+		back.EndSubmission();
+		g_glue.subs.erase(s.sequence);
+		result.end = sched::SliceEnd::Complete;
+		result.tick = rt.renderer != nullptr && rt.renderer->current_tick != nullptr ? rt.renderer->current_tick() : 0;
+	} else {
+		result.end = blocked ? sched::SliceEnd::Blocked : (yielded ? sched::SliceEnd::Yielded : sched::SliceEnd::Blocked);
+	}
+	return result;
+}
+
+void RegisterFront(RegsHasher hasher) {
+	if (hasher != nullptr) g_hasher = hasher;
+	static glue::Front front;
+	front.run_slice = &Slice;
+	glue::SetFront(&front);
+	shadow::SetFrontRefFactory(&MakeFrontRef);
+}
+
+} // namespace Keel::Cp
