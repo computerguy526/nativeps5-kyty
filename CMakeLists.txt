@@ -832,7 +832,7 @@ endif()
 if(APPLE)
 	file(GLOB keel_cp_src CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/keel/cp/*.cpp")
 	list(FILTER keel_cp_src EXCLUDE REGEX "/(shadow_kyty|ports_kyty)\\.cpp$")
-	list(APPEND keel_cp_src "${KYTY_SOURCE_DIR}/keel/cp/threads.mm")
+	list(APPEND keel_cp_src "${KYTY_SOURCE_DIR}/keel/cp/threads.mm" "${KYTY_SOURCE_DIR}/keel/trace/traceRenderer.cpp") # rig.cpp wraps the renderer with the trace digest
 	add_library(keel_cp STATIC EXCLUDE_FROM_ALL ${keel_cp_src})
 	target_include_directories(keel_cp PUBLIC "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" PRIVATE ${inc_headers})
 	target_link_libraries(keel_cp PUBLIC keel_diag "-framework Foundation")
