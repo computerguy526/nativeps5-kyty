@@ -158,6 +158,16 @@
 	exp mrt0 v0, v1, v2, v3 done vm
 	s_endpgm
 
+//@ ps_cbuf_table   s[0:1] pointer to a table {V# constants}: colour = constants[0..3] (descriptor read from memory)
+	s_load_dwordx4 s[4:7], s[0:1], 0x0
+	s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0
+	v_mov_b32_e32 v0, s8
+	v_mov_b32_e32 v1, s9
+	v_mov_b32_e32 v2, s10
+	v_mov_b32_e32 v3, s11
+	exp mrt0 v0, v1, v2, v3 done vm
+	s_endpgm
+
 //@ ps_tex   s[0:7] T#, s[8:11] S#, m0 from s12: colour = texture(attr0.xy)
 	s_mov_b32 m0, s12
 	v_interp_p1_f32_e32 v2, v0, attr0.x
