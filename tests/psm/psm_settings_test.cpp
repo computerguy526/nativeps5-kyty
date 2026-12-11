@@ -299,6 +299,51 @@ PSM_TEST(play_is_one_word) {
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_FPS_LIMIT_MILLI", "auto"}}) && !env.contains("NPS5_PSM_PACING"));
 }
 
+// Without a word, and against words: the guard is on and no mesh draw takes a record that nobody has looked at.
+PSM_TEST(nothing_runs_without_the_guard) {
+	using Words = std::map<std::string, std::string>;
+	Words      env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set   = [&](const char* name, const char* value) { env[name] = value; };
+	const auto start = [&](Words words) {
+		env = std::move(words);
+		return Apply(get, set);
+	};
+	auto ignored = start({});
+	PSM_CHECK(env == (Words {{"NPS5_PSM_GUARD_ON", "1"}}) && !ignored.guard && !ignored.mesh);
+	(void)start({{"NPS5_PSM_GUARD_ON", ""}});
+	PSM_CHECK(env["NPS5_PSM_GUARD_ON"] == "1");
+	for (const char* name: {"NPS5_PSM_GUARD_ON", "NPS5_PSM_GUARD", "NPS5_PSM_GUARD_THREAD"}) {
+		for (const char* off: {"0", "off"}) {
+			ignored = start({{name, off}});
+			PSM_CHECK(env[name] == "1" && env["NPS5_PSM_GUARD_ON"] == "1" && ignored.guard);
+			ignored = start({{name, off}, {"NPS5_PSM_TESTS", "0"}});
+			PSM_CHECK(env[name] == "1" && ignored.guard);
+			ignored = start({{name, off}, {"NPS5_PSM_TESTS", "1"}}); // this renderer's own tests
+			PSM_CHECK(env[name] == off && !ignored.guard);
+		}
+		ignored = start({{name, "1"}});
+		PSM_CHECK(env[name] == "1" && !ignored.guard);
+	}
+	PSM_CHECK(!start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_TESTS", "1"}, {"NPS5_PSM_GUARD_ON", "0"}}).guard);
+	PSM_CHECK(env["NPS5_PSM_GUARD_ON"] == "1"); // (playing is no test)
+	// The delayed record: only the safe one, and that needs nothing said about the guard now.
+	for (const char* safe: {"", "0", "2"}) {
+		ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", safe}, {"NPS5_PSM_TESTS", "1"}});
+		PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && ignored.mesh && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+	}
+	ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && ignored.mesh);
+	ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_DELAYED_ANYWAY", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "3" && !ignored.mesh && env["NPS5_PSM_GUARD_ON"] == "1");
+	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && env["NPS5_PSM_CLAMP_DRAWS"] == "1" && env["NPS5_PSM_DELAYED_ANYWAY"] == "0");
+	ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_GUARD_ON", "0"}, {"NPS5_PSM_TESTS", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0"); // not without the guard, in no test either
+}
+
 // Everything that playing a title means: a word more or less is a change of what people see.
 PSM_TEST(play_words_of_each_title) {
 	using Words = std::map<std::string, std::string>;

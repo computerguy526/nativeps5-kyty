@@ -2,7 +2,7 @@
 // What a game may do to a frame's memory once sceAgcSuspendPoint has come back, while the GPU has not reached the frame: the
 // counts and lists in it become anything at all. With NPS5_PSM_NATIVE_MESH_INDIRECT=3 nothing in a frame waits for the GPU,
 // so all of the frame is exposed: work that runs over such counts took seconds (a GPU stall at a level's start). Own
-// process: the words are read once. Fails with NPS5_PSM_FRAME_DONE=0.
+// process: the words are read once.
 #include "conf/conf_rays.h"
 
 #include <cstdlib>
@@ -12,6 +12,7 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("NPS5_PSM_PLAY", "0", 1); // (it forbids the mode below)
 	setenv("NPS5_PSM_NATIVE_MESH_INDIRECT", "3", 1);
+	setenv("NPS5_PSM_MESH_SAFE", "1", 1); // (it is 0 without)
 	setenv("NPS5_PSM_LABELS", "auto", 0);
 	setenv("NPS5_PSM_MAX_THREADS", "1048576", 1);
 	return true;

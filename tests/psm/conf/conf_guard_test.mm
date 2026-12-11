@@ -47,15 +47,17 @@ void Draws() {
 	std::this_thread::sleep_for(std::chrono::seconds(1)); // (the guard waits a little for the buffer at fault)
 }
 
-// Its exit code, -1: none.
-int RunAgain(const char* inject, const std::string& dir) {
+// Its exit code, -1: none. More words than what is needed for that: `more`.
+int RunAgain(const char* inject, const std::string& dir, std::initializer_list<const char*> more) {
 	char     path[4096];
 	uint32_t size = sizeof path;
 	if (_NSGetExecutablePath(path, &size) != 0) return -1;
-	std::vector<std::string> words {"CONF_GUARD_DRAWS=1", "NPS5_PSM_GUARD_ON=1", "NPS5_PSM_GUARD=1", "NPS5_PSM_GUARD_DIR=" + dir,
-	                                std::string("NPS5_PSM_GUARD_INJECT=") + inject};
+	std::vector<std::string> words {"CONF_GUARD_DRAWS=1", "NPS5_PSM_GUARD_DIR=" + dir, std::string("NPS5_PSM_GUARD_INJECT=") + inject};
+	words.insert(words.end(), more.begin(), more.end());
 	for (char** e = environ; *e != nullptr; e++) {
-		if (std::strncmp(*e, "NPS5_PSM_GUARD", 14) != 0) words.emplace_back(*e);
+		if (std::strncmp(*e, "NPS5_PSM_GUARD", 14) != 0 && std::strncmp(*e, "NPS5_PSM_PLAY=", 14) != 0 && std::strncmp(*e, "NPS5_PSM_TESTS=", 15) != 0) {
+			words.emplace_back(*e);
+		}
 	}
 	std::vector<char*> env;
 	for (auto& word: words) env.push_back(word.data());
@@ -93,7 +95,7 @@ PSM_TEST(guard_error_leaves_a_report) {
 		};
 		mkdir(dir.c_str(), 0755);
 		remove();
-		PSM_EQ(RunAgain(victim ? "victim:12" : "fault:12", dir), 86);
+		PSM_EQ(RunAgain(victim ? "victim:12" : "fault:12", dir, {"NPS5_PSM_GUARD_ON=1", "NPS5_PSM_GUARD=1"}), 86);
 		const auto report = Text(dir + "/psm_guard.report"), denied = Text(dir + "/psm_deny.learned");
 		PSM_CHECK(report.find(victim ? "victim: frame" : "AT FAULT: frame") != std::string::npos);
 		PSM_CHECK(report.find("shader ") != std::string::npos);
@@ -107,6 +109,31 @@ PSM_TEST(guard_error_leaves_a_report) {
 		remove();
 		rmdir(dir.c_str());
 	}
+}
+
+// In a game (NPS5_PSM_TESTS=0): without a word, and with words that would turn it off.
+PSM_TEST(guard_is_on_by_itself) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const char*       tmp = std::getenv("TMPDIR");
+	const std::string dir = std::string(tmp != nullptr ? tmp : "/tmp") + "/conf_guard_" + std::to_string(getpid()) + "o";
+	mkdir(dir.c_str(), 0755);
+	const auto remove = [&dir] {
+		for (const char* file: {"/out", "/psm_guard.report", "/psm_deny.learned"}) std::remove((dir + file).c_str());
+	};
+	const auto logged = [&dir](const char* what) { return Text(dir + "/out").find(what) != std::string::npos; };
+	remove();
+	PSM_EQ(RunAgain("fault:12", dir, {"NPS5_PSM_TESTS=0"}), 86);
+	PSM_CHECK(logged("guard: on, stop") && !logged("the guard stays on") && !Text(dir + "/psm_guard.report").empty());
+	remove();
+	PSM_EQ(RunAgain("fault:12", dir, {"NPS5_PSM_TESTS=0", "NPS5_PSM_GUARD_ON=0", "NPS5_PSM_GUARD=0", "NPS5_PSM_GUARD_THREAD=0"}), 86);
+	PSM_CHECK(logged("guard: on, stop") && logged("the guard stays on") && !Text(dir + "/psm_guard.report").empty());
+	remove();
+	// A test can, and it is told.
+	(void)RunAgain("fault:12", dir, {"NPS5_PSM_TESTS=1", "NPS5_PSM_GUARD_ON=0"});
+	PSM_CHECK(!logged("guard: on, stop") && logged("THE GPU GUARD IS OFF") && Text(dir + "/psm_guard.report").empty());
+	remove();
+	rmdir(dir.c_str());
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

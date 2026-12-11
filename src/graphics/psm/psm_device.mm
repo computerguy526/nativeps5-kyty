@@ -55,10 +55,9 @@ uint64_t NowNs() {
 	return AwakeNs();
 }
 
-// psmsafe's guard (psm_guard.h): stall watchdog at 3 s, error stop, learned deny list. Opt-in
-// tonight (NPS5_PSM_GUARD_ON=1) until a library with it has passed the hub gate.
+// The guard (psm_guard.h): stall watchdog at 3 s, error stop, learned deny list. Off only in the tests (Settings::ApplySafety).
 bool GuardOn() {
-	static const bool on = EnvBool("NPS5_PSM_GUARD_ON", false);
+	static const bool on = EnvBool("NPS5_PSM_GUARD_ON", true);
 	return on;
 }
 
@@ -693,9 +692,13 @@ void SetLayer(CAMetalLayer* layer) {
 [[gnu::constructor(101)]] static void ApplyFastWords() {
 	const auto get = [](const char* name) { return std::getenv(name); };
 	const auto set = [](const char* name, const char* value) { (void)::setenv(name, value, 1); };
-	(void)Settings::ApplyPlay(get, set);
-	Settings::ApplyMeshSafe(get, set);
-	Settings::ApplyFast(get, set);
+	const auto ignored = Settings::Apply(get, set);
+	if (ignored.guard) {
+		PSM_LOG("NPS5_PSM_GUARD*=0 is for this renderer's own tests: the guard stays on");
+	}
+	if (ignored.mesh) {
+		PSM_LOG("NPS5_PSM_NATIVE_MESH_INDIRECT=3 is ignored without NPS5_PSM_MESH_SAFE=1");
+	}
 }
 
 // The same for a title whose plants stand still: the words, and the rows of its wind programs.
@@ -747,6 +750,8 @@ void InitDevice() {
 	if (GuardOn()) {
 		Guard::Init(g.device);
 		PSM_LOG("guard: on");
+	} else {
+		PSM_LOG("**** THE GPU GUARD IS OFF (NPS5_PSM_GUARD_ON=0): work that hangs this GPU hangs the machine. For tests only. ****");
 	}
 	BuildPresentPipeline();
 
