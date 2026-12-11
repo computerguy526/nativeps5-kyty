@@ -59,6 +59,7 @@ struct FrontConfig {
 	bool start_instance_sgpr = true;                    // KYTY_START_INSTANCE_SGPR
 	bool indirect_vertex_base = false;                  // KYTY_INDIRECT_VERTEX_BASE
 	bool indirect_runs = true;                          // KYTY_INDIRECT_RUNS
+	uint32_t zero_header_retries = 4;                   // a zero header mid-buffer is "not written yet": the slice suspends and retries this many times, then the level is abandoned
 	bool reread_garbage_lists = true;                   // a SET_*_REG_INDIRECT list with unknown entries is "not written yet": read once more
 	bool (*is_bundle_kernel)(uint64_t cs_code_addr) = nullptr; // BundleCompact stand-in (null: off)
 	// KYTY_CONTEXT_CLEAR_DEFAULTS: (context offset, value) pairs a context-state Clear / PushClear loads (empty: the file stays empty).
@@ -78,6 +79,7 @@ struct Execution {
 	bool                      chain = false, suspended = false, made_progress = false;
 	uint64_t                  packets = 0;       // packets completed in this stream
 	uint32_t                  bad_packets = 0;   // buffer levels abandoned for a bad header
+	uint32_t                  zero_retries = 0;  // consecutive suspensions on a zero header at the same spot
 	bool                      exit_requested = false; // the bad-packet policy says: stop with decode::kBadExitName
 	[[nodiscard]] bool Done() const noexcept { return stack.empty(); }
 };

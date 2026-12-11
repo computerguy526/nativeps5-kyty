@@ -1,6 +1,7 @@
 #include "libs/agc.h"
 #if defined(KEEL_GPU)
 #include "keel/cp.h"
+#include "keel/cp/front_glue.h"
 #include "keel/cp/rig.h"
 namespace Libs::Graphics { class CommandBuffer; class RenderContext; }
 namespace Keel::Cp { // src/keel/cp/ports_kyty.cpp
@@ -119,6 +120,7 @@ void Initialize() {
 #if defined(KEEL_GPU)
 	// KEEL_CP=1: Keel's command processor takes submissions (Start refuses without a front, and for 0 and 2: Kyty's stays in charge).
 	if (const auto cp_config = Keel::Cp::ConfigFromEnvironment(); cp_config.mode != Keel::Cp::Mode::Kyty) {
+		Keel::Cp::RegisterFront(&Keel::Cp::shadow::HashRegs); // the slice runner (KEEL_CP=1) and the shadow's reference front (KEEL_CP=2)
 		static Keel::Cp::Ports cp_ports;
 		Keel::Cp::FillKytyPorts(&cp_ports);
 		Keel::Cp::BindKytyPorts(g_renderer, []() -> CommandBuffer& { return g_renderer->GetCommandScheduler().Current(); });

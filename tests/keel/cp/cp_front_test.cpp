@@ -251,6 +251,30 @@ static void BadHeader_f04ef148() { // the Rayman rc 65 fault: type 3, opcode 0xF
 	CHECK(x.exec.exit_requested);
 }
 
+static void ZeroHeaderIsNotWrittenYet() { // sharpemu idea 2: a zero header means "not written yet", not a filler and not a bad packet
+	Words w = DrawAuto(1);
+	const size_t at = w.size();
+	Cat(w, Words {0, 0, 0});
+	Cat(w, DrawAuto(2));
+	Rig r;
+	CHECK(!r.Run(w));                                   // suspended at the zero word
+	CHECK_EQ(r.sink.Count(OpKind::DrawAuto), 1u);
+	CHECK_EQ(r.exec.bad_packets, 0u);
+	CHECK(!r.front.Step(r.exec));                       // still unwritten
+	w[at] = Hdr(3, 0x2d); w[at + 1] = 55; w[at + 2] = 0; // the writer finished the packet
+	CHECK(r.front.Run(r.exec));
+	CHECK_EQ(r.sink.Count(OpKind::DrawAuto), 3u);
+	CHECK_EQ(r.sink.ops[1].As<DrawAutoOp>().vertex_count, 55u);
+	// zeros that never get written: after the retries the buffer level is abandoned (counted), the parse ends
+	Words z = DrawAuto(1); Cat(z, Words {0, 0, 0});
+	Rig q;
+	int slices = 0;
+	bool done = q.Run(z);
+	while (!done && ++slices < 20) done = q.front.Run(q.exec);
+	CHECK(slices <= 6 && q.exec.Done());
+	CHECK_EQ(q.exec.bad_packets, 1u);
+}
+
 static void CondExecAndPredication() {
 	Rig r;
 	alignas(8) uint32_t cond[4] = {1, 0, 0, 0};
@@ -277,7 +301,28 @@ static void ConstRam() {
 	CHECK(got[0] == 0xa && got[1] == 0xb);
 }
 
+static void MemSemaphoreOnComputeOnly() {
+	alignas(8) uint64_t counter = 0;
+	const auto lo = static_cast<uint32_t>(Addr(&counter)), hi = static_cast<uint32_t>(Addr(&counter) >> 32);
+	Words sig = {Hdr(4, 0x39), lo, hi, 6u << 29}, wait = {Hdr(4, 0x39), lo, hi, 7u << 29};
+	Rig gfx; CHECK(gfx.Run(sig)); CHECK_EQ(gfx.sink.ops.size(), 0u); CHECK_EQ(gfx.front.Unsupported(), 1u); // Kyty: only a direct (compute) front
+	Rig cs({}, 0x20);
+	CHECK(!cs.Run(sig));                                   // lockstep like a wait: the back answers (signal: not suspended)
+	cs.front.Answer(OpKind::MemSemaphore, 0); CHECK(cs.front.Run(cs.exec));
+	CHECK(cs.sink.ops.size() == 1 && cs.sink.ops[0].Kind() == OpKind::MemSemaphore);
+	CHECK_EQ(cs.sink.ops[0].As<MemSemaphoreOp>().signal, 1u);
+	Words both = wait; Cat(both, DrawAuto());
+	Rig w({}, 0x20);
+	CHECK(!w.Run(both));                                   // a wait is lockstep: suspended until answered
+	CHECK_EQ(w.sink.ops[0].As<MemSemaphoreOp>().signal, 0u);
+	w.front.Answer(OpKind::MemSemaphore, 0);
+	CHECK(w.front.Run(w.exec));
+	CHECK_EQ(w.sink.ops.size(), 2u);
+}
+
 int main() {
+	MemSemaphoreOnComputeOnly();
+	ZeroHeaderIsNotWrittenYet();
 	Fillers();
 	RegisterWritesAndDirty();
 	WaitIsLockstep();

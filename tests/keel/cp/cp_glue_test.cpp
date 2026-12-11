@@ -65,11 +65,14 @@ int main() {
 		Config lc; lc.mode = Mode::Keel; lc.cp_seq = false; lc.lead_max_ms = 1;
 		static Keel::Cp::Ports realclock; realclock = *Fake::PortsTable(); // the fake clock is constant; the bound needs time to pass
 		realclock.now_ns = [] { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
-		CHECK(Start(Fake::Table(), &realclock, lc));
+		static Keel::Renderer bounded; bounded = *Fake::Table(); // ABI 4: a bounded wait is used when the renderer has one
+		bounded.wait_tick_for = [](uint64_t, uint64_t) { Fake::g->timing.push_back("wait_tick_for"); return true; };
+		CHECK(Start(&bounded, &realclock, lc));
 		CHECK(Submit(0, 0x3000, 8, 0) != 0);
 		for (int i = 0; i < 2000 && g_lead_slices.load() < 1; i++) usleep(1000);
 		CHECK(g_lead_slices.load() >= 1);
-		int waits = 0; for (const auto& t : fs2.timing) if (t == "wait_tick") waits++;
+		int waits = 0; for (const auto& t : fs2.timing) if (t == "wait_tick_for") waits++;
+		for (const auto& t : fs2.timing) CHECK(t != "wait_tick"); // the unbounded wait is not used
 		CHECK(waits >= 1);
 		Shutdown();
 		glue::SetFront(nullptr);

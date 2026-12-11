@@ -208,6 +208,7 @@ private:
 	void    WriteData(const WriteDataOp&, const uint32_t* src);
 	void    ReferenceClock(const ReferenceClockOp&);
 	void    DmaData(const DmaDataOp&);
+	void    LodStats(const LodStatsOp&);
 	void    AfterDraw(bool dispatch, const Env&, Outcome&);
 	bool    PassOpen() const noexcept;
 
