@@ -14,4 +14,16 @@ for f in "$TREE"/src/keel/agc/*.cpp "$TREE/src/libs/agc.cpp" "$TREE/src/common/g
 done
 wait
 clang++ -arch arm64 -o "$OUT/keel_agc_diff_tests" "${objs[@]}" -Wl,-undefined,dynamic_lookup
+
+# Unit tests that need no Kyty object: only the keel_agc sources (without the Kyty-facing nids.cpp).
+uobjs=()
+for f in "$TREE"/src/keel/agc/*.cpp "$TREE/src/common/guestAddress.cpp" "$TREE/tests/keel/KeelAgcUnitTests.cpp"; do
+  case "$f" in */nids.cpp|*/shadow.cpp) continue;; esac
+  o="$OUT/u_$(basename "$f").o"
+  clang++ $FLAGS -I"$TREE/tests/keel" -c "$f" -o "$o" &
+  uobjs+=("$o")
+done
+wait
+clang++ -arch arm64 -o "$OUT/keel_agc_unit_tests" "${uobjs[@]}" -Wl,-undefined,dynamic_lookup
+"$OUT/keel_agc_unit_tests"
 "$OUT/keel_agc_diff_tests"
