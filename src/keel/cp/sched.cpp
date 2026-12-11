@@ -392,6 +392,7 @@ void Scheduler::RecorderMain() {
 				}
 				m_processing = false;
 				const uint64_t now = NowNs();
+				const bool     stopping = m_stopping;
 				uint64_t       sleep_ns = 0;
 				if (!m_cfg.wakeups) {
 					sleep_ns = 100ull * 1'000'000ull;
@@ -412,7 +413,7 @@ void Scheduler::RecorderMain() {
 					m_lock.Unlock();
 					{
 						SignpostScope sp(Sp::Wait, 3, 0);
-						(void)ParkWait(m_work.Word(), obs, m_stopping ? std::min<uint64_t>(sleep_ns, 10'000'000ull) : sleep_ns);
+						(void)ParkWait(m_work.Word(), obs, stopping ? std::min<uint64_t>(sleep_ns, 10'000'000ull) : sleep_ns);
 					}
 					m_work.EndPark();
 					m_lock.Lock();
@@ -429,7 +430,6 @@ void Scheduler::RecorderMain() {
 			m_next_queue   = (static_cast<uint32_t>(selected) + 1) % kQueueCount;
 			m_processing   = true;
 			has_submission = true;
-			stall_since    = 0;
 		}
 		m_lock.Unlock();
 
@@ -460,6 +460,7 @@ void Scheduler::RecorderMain() {
 		}
 		const bool complete = r.end == SliceEnd::Complete;
 		if (complete || r.progress) {
+			stall_since   = 0;
 			spin_deadline = 0;
 			m_progress++;
 		}
