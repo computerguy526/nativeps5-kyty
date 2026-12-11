@@ -825,6 +825,35 @@ if(APPLE)
 	target_link_options(keel_agc_diff_tests PRIVATE -Wl,-undefined,dynamic_lookup)
 endif()
 
+# keel_cp (workstream cp): our own command processor. keel_cp = the pure parts (src/keel/cp/*.cpp, threads.mm) as a static
+# library that links into keel_gpu; shadow_kyty.cpp and ports_kyty.cpp are the only files that include Kyty CP / VideoOut headers
+# and are compiled straight into keel_gpu. Tests build standalone (tests/keel/cp/build_cp_tests.sh, no cmake) or as the
+# targets below. Tests do not link keel_gpu.
+if(APPLE)
+	file(GLOB keel_cp_src CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/keel/cp/*.cpp")
+	list(FILTER keel_cp_src EXCLUDE REGEX "/(shadow_kyty|ports_kyty)\\.cpp$")
+	list(APPEND keel_cp_src "${KYTY_SOURCE_DIR}/keel/cp/threads.mm" "${KYTY_SOURCE_DIR}/keel/trace/traceRenderer.cpp") # rig.cpp wraps the renderer with the trace digest
+	add_library(keel_cp STATIC EXCLUDE_FROM_ALL ${keel_cp_src})
+	target_include_directories(keel_cp PUBLIC "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" PRIVATE ${inc_headers})
+	target_link_libraries(keel_cp PUBLIC keel_diag "-framework Foundation")
+	# The copy linked into keel_gpu: stats regions route through CpGaps::Scope so the "CpGaps 10s:" and limiter lines keep their text.
+	add_library(keel_cp_gpu STATIC EXCLUDE_FROM_ALL ${keel_cp_src})
+	target_compile_definitions(keel_cp_gpu PRIVATE KEEL_CP_CPGAPS=1)
+	target_include_directories(keel_cp_gpu PUBLIC "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" PRIVATE ${inc_headers})
+	target_link_libraries(keel_cp_gpu PUBLIC keel_diag "-framework Foundation")
+	file(GLOB keel_cp_gen_src CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/keel/cp/gen/*.cpp")
+	add_library(keel_cp_gen STATIC EXCLUDE_FROM_ALL ${keel_cp_gen_src})
+	target_include_directories(keel_cp_gen PUBLIC "${KYTY_TESTS_DIR}/keel/cp/gen" "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" PRIVATE ${inc_headers})
+	foreach(keel_cp_test cp_decode_test cp_front_test cp_front_diff_test cp_labels_test cp_waits_test cp_flip_test cp_back_test cp_back_core_test cp_rig_test cp_sched_test cp_gen_test cp_config_test cp_glue_test cp_bench)
+		add_executable(${keel_cp_test} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/cp/${keel_cp_test}.cpp")
+		target_include_directories(${keel_cp_test} PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" ${inc_headers})
+		target_link_libraries(${keel_cp_test} keel_cp keel_cp_gen)
+	endforeach()
+	add_executable(cpdiff EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/keel/cpdiff.cpp")
+	target_include_directories(cpdiff PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+	target_link_libraries(cpdiff keel_cp)
+endif()
+
 # KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
 add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
 target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -4388,6 +4417,7 @@ if(APPLE)
 	set(kyty_keel_own ${kyty_psm_own_all})
 	list(FILTER kyty_keel_own EXCLUDE REGEX "/psm_seam_stubs\\.S$")
 	file(GLOB keel_agc_src "${KYTY_SOURCE_DIR}/keel/agc/*.cpp")
+	list(APPEND kyty_keel_own "${KYTY_SOURCE_DIR}/keel/cp/shadow_kyty.cpp" "${KYTY_SOURCE_DIR}/keel/cp/ports_kyty.cpp")
 	list(APPEND kyty_keel_own ${keel_agc_src} "${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp"
 		"${KYTY_SOURCE_DIR}/keel/front/keel_legacy_stats.S")
 	add_library(keel_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" "${KYTY_SOURCE_DIR}/keel/host/ticker.cpp" ${kyty_gpu_psm_src} ${kyty_keel_own})
@@ -4405,6 +4435,7 @@ if(APPLE)
 		target_link_options(keel_gpu PRIVATE -flto=thin)
 	endif()
 	target_link_libraries(keel_gpu PRIVATE keel_diag keel_gmem)
+	target_link_libraries(keel_gpu PRIVATE keel_cp_gpu)
 	target_link_options(keel_gpu PRIVATE -Wl,-undefined,error)
 endif()
 

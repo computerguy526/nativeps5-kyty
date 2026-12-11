@@ -1,4 +1,13 @@
 #include "libs/agc.h"
+#if defined(KEEL_GPU)
+#include "keel/cp.h"
+#include "keel/cp/rig.h"
+namespace Libs::Graphics { class CommandBuffer; class RenderContext; }
+namespace Keel::Cp { // src/keel/cp/ports_kyty.cpp
+void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)());
+void FillKytyPorts(Ports* p);
+}
+#endif
 
 #include "common/guestAddress.h" // nps5: pointer parameters are host pointers, addresses in guest data are guest values
 #include "common/hleWaitStats.h"
@@ -107,10 +116,32 @@ void Initialize() {
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(Gen5Driver::Initialize() != OK);
 	ShaderInit();
+#if defined(KEEL_GPU)
+	// KEEL_CP=1: Keel's command processor takes submissions (Start refuses without a front, and for 0 and 2: Kyty's stays in charge).
+	if (const auto cp_config = Keel::Cp::ConfigFromEnvironment(); cp_config.mode != Keel::Cp::Mode::Kyty) {
+		static Keel::Cp::Ports cp_ports;
+		Keel::Cp::FillKytyPorts(&cp_ports);
+		Keel::Cp::BindKytyPorts(g_renderer, []() -> CommandBuffer& { return g_renderer->GetCommandScheduler().Current(); });
+		const Keel::Renderer*   cp_renderer = Keel::Current();
+		const Keel::Cp::Ports*  cp_use      = &cp_ports;
+		Keel::Cp::rig::Config   rig_config;
+		if (Keel::Cp::rig::ConfigFromEnv(&rig_config)) { // KEEL_RIG: a fake renderer records what the CP does
+			cp_renderer = Keel::Cp::rig::Install(rig_config);
+			cp_use      = Keel::Cp::rig::WrapPorts(cp_use);
+		}
+		const bool started = cp_config.mode == Keel::Cp::Mode::Keel && Keel::Cp::Start(cp_renderer, cp_use, cp_config);
+		LOGF("keel_cp: KEEL_CP=%d %s\n", static_cast<int>(cp_config.mode),
+		     started ? "keel_cp runs the command processor" : "Kyty's command processor stays in charge");
+	}
+#endif
 }
 
 void Shutdown() {
 	EXIT_IF(g_renderer == nullptr);
+#if defined(KEEL_GPU)
+	Keel::Cp::Shutdown();
+	Keel::Cp::rig::Finish();
+#endif
 	g_renderer->ShutdownGpu();
 	Gen5Driver::ReleaseDmem();
 	VideoOut::VideoOutShutdown();
@@ -1870,6 +1901,12 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	Live::CountTest(Live::TestCounter::SuspendPoints);
 	Live::TestSpinNs(g_test_suspend_spin_us.Get() * 1000);
 
+#if defined(KEEL_GPU)
+	if (Keel::Cp::Running()) {
+		Keel::Cp::FrameEnd();
+		return OK;
+	}
+#endif
 	EXIT_IF(g_renderer == nullptr);
 	g_renderer->GetGpu().Done();
 
@@ -4579,6 +4616,13 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	Live::CountTest(Live::TestCounter::AgcSubmits);
 	Live::TestSpinNs(Gen5::g_test_submit_spin_ns.Get());
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
+#if defined(KEEL_GPU)
+	if (Keel::Cp::Running()) { // KEEL_CP=1: our command processor takes the submission
+		Keel::Cp::Submit(0, Guest::Addr(dcb), size_in_dwords, 0);
+		Graphics::LowLatency::AfterDcbSubmit();
+		return;
+	}
+#endif
 	EXIT_IF(g_renderer == nullptr);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
 	// ASTROHYBRID_LOW_LATENCY: a submission carrying a flip ends the guest frame (lowLatency.h).
@@ -4642,6 +4686,12 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
 
+#if defined(KEEL_GPU)
+	if (Keel::Cp::Running()) {
+		Keel::Cp::Submit(queue, Guest::Addr(acb), size_in_dwords, 0);
+		return;
+	}
+#endif
 	EXIT_IF(g_renderer == nullptr);
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
@@ -4808,6 +4858,9 @@ int KYTY_SYSV_ABI AgcDriverSetTFRing(const volatile void* base, uint32_t size) {
 
 	g_tessellation_driver_state.tf_ring_base = Guest::Addr(base);
 	g_tessellation_driver_state.tf_ring_size = size;
+#if defined(KEEL_GPU)
+	Keel::Cp::SetTessFactorRing(g_tessellation_driver_state.tf_ring_base, size);
+#endif
 
 	LOGF("\t base = 0x%016" PRIx64 "\n"
 	     "\t size = 0x%08" PRIx32 "\n",
@@ -4822,6 +4875,9 @@ int KYTY_SYSV_ABI AgcDriverSetHsOffchipParam(uint64_t value0, uint64_t value1, u
 	g_tessellation_driver_state.hs_offchip_value0 = value0;
 	g_tessellation_driver_state.hs_offchip_value1 = value1;
 	g_tessellation_driver_state.hs_offchip_value2 = value2;
+#if defined(KEEL_GPU)
+	Keel::Cp::SetHsOffchip(value0, value1, value2);
+#endif
 
 	LOGF("\t value0 = 0x%016" PRIx64 "\n"
 	     "\t value1 = 0x%016" PRIx64 "\n"
