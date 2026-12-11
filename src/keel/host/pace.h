@@ -35,6 +35,9 @@ struct PaceInputs {
 	double           refresh_hz = 60.0; // screen
 	bool             adaptive   = false;
 	bool             rhythm_on  = false; // NPS5_PSM_PACING=2
+	// The interval of the front end's auto pacer (KYTY_PACER=1), when it runs one (0: none / not known here). With it, rule 2 uses
+	// this instead of an own Controller (one estimator for the process).
+	double           auto_interval_s = 0.0;
 };
 
 struct PacePlan {
@@ -67,7 +70,7 @@ public:
 			m_ctl.SetMode(mode, now_s);
 		}
 		m_ctl.SetRefresh(in.refresh_hz, now_s);
-		const double auto_T = m_ctl.Tick(now_s);
+		const double auto_T = in.auto_interval_s > 0.0 ? in.auto_interval_s : m_ctl.Tick(now_s);
 
 		PacePlan plan;
 		// Rule 1: the numeric words, in videoOut's order.
