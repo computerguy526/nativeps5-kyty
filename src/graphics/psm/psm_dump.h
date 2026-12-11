@@ -7,6 +7,8 @@
 //   "[psm] dumppass" line with its format, size, load action and range of values.
 //   NPS5_PSM_DUMP_BUSY=<n>[,<n>...]: the same for the frame after the n-th one with 30 render passes or more (a
 //   level's frames, however many presents the loading screen had). These frames have the cslog and drawlog lines too.
+//   NPS5_PSM_DUMP_FRAME=<n>[,<n>...]: all of the above, and the passlog lines, for the frames that begin after present n.
+//   NPS5_PSM_DUMP_FRAME_S=<s>[,<s>...]: the same for two frames on end, s seconds after the first frame.
 //   NPS5_PSM_DUMP_IMAGES=<n>: at most n pictures a frame of images that kernels and draws store into; RG32Uint ones
 //   also raw (.u32: 480x270 pairs of words), and depth and R32Float ones (.f32). <n> 0: every frame.
 // Local pictures of a run only; never part of a release.

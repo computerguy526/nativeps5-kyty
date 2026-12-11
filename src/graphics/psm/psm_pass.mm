@@ -5,6 +5,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_deadrt.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
@@ -227,6 +228,9 @@ bool DontCareLoads() {
 bool PassLog() {
 	static const int64_t frames = EnvInt("NPS5_PSM_PASSLOG", 0);
 	static const int64_t at     = EnvInt("NPS5_PSM_PASSLOG_AT", 1200);
+	if (DumpBusy()) [[unlikely]] {
+		return true;
+	}
 	if (frames <= 0) {
 		return false;
 	}
