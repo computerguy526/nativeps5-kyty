@@ -21,6 +21,7 @@
 #include "graphics/psm/psm_plants.h"
 #include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_stage.h"
@@ -680,6 +681,7 @@ void SetLayer(CAMetalLayer* layer) {
 	const auto get = [](const char* name) { return std::getenv(name); };
 	const auto set = [](const char* name, const char* value) { (void)::setenv(name, value, 1); };
 	(void)Settings::ApplyPlay(get, set);
+	Settings::ApplyMeshSafe(get, set);
 	Settings::ApplyFast(get, set);
 }
 
@@ -742,6 +744,7 @@ void InitDevice() {
 	Memory::SetTimeline(timeline);
 	Memory::Init(g.device, g.queue);
 	Sync::Initialize();
+	Records::Init();
 	TextureInit(g.device, g.queue);
 	Upscale::Init();
 	std::string cache_dir;
@@ -1008,6 +1011,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	Sync::BoundFrames();
 	DumpFrame(texture);
 	DrawFrameEnd();
+	Records::FrameEnd();
 	Upscale::FrameEnd();
 	Messages::FrameEnd();
 	TextureFrameEnd();

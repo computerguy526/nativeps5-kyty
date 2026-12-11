@@ -194,6 +194,24 @@ struct FrameWords {
 	return {waits, asked && waits};
 }
 
+// NPS5_PSM_MESH_SAFE=1 (off): the delayed mesh record (NPS5_PSM_NATIVE_MESH_INDIRECT=3, which somebody has to have set)
+// with everything that keeps a GPU from the game's memory (psm_records.h). Not without the guard: no delayed record then.
+// After ApplyPlay, which forbids that mode.
+template <typename Get, typename Set>
+void ApplyMeshSafe(Get&& get, Set&& set) {
+	const char* mesh = get("NPS5_PSM_NATIVE_MESH_INDIRECT");
+	if (!On(get("NPS5_PSM_MESH_SAFE"), false) || !IsSet(mesh) || std::strtoll(mesh, nullptr, 0) != 3) {
+		return;
+	}
+	if (!On(get("NPS5_PSM_GUARD_ON"), false)) {
+		set("NPS5_PSM_NATIVE_MESH_INDIRECT", "0");
+		return;
+	}
+	set("NPS5_PSM_FRAME_DONE", "1");
+	set("NPS5_PSM_CLAMP_DRAWS", "1");
+	set("NPS5_PSM_DELAYED_ANYWAY", "0");
+}
+
 // NPS5_PSM_PLAY=1: what a person plays with, in one word (off by default). Before ApplyFast.
 // Where the environment says nothing itself:
 inline constexpr Word PlayWords[] = {

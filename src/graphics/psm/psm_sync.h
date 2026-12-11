@@ -90,6 +90,9 @@ void SetPassMirror(bool* open, uint64_t* serial) noexcept;
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
 void SetDrawDrain(void (*drain)()) noexcept;
+// psm_records: told of guest memory that the GPU writes (before what writes it is recorded), and of writes of which nobody
+// knows where they go. The recording thread.
+void SetWriteHooks(void (*wrote)(uint64_t address, uint64_t size), void (*anywhere)()) noexcept;
 // Operations deferred behind queued draws: queued() counts the draws the calling thread has queued
 // (0: not the thread that queues); recording() is the number, from 1, of the draw the calling thread
 // records for it (UINT64_MAX: none). A commit in the middle of draw n moves the operations deferred
@@ -292,6 +295,7 @@ struct Stats {
 	// for: none, an older one, one of the last four.
 	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 	uint64_t dispatches_held = 0; // NPS5_PSM_HOLD_DISPATCH
+	uint64_t progress_waits = 0, progress_ns = 0; // WaitProgress: a queue of the game's that can do nothing but wait
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;

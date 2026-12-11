@@ -17,6 +17,7 @@
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
@@ -876,6 +877,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	Records::AfterDispatch();
 	if (DumpBusy()) [[unlikely]] {
 		DumpDispatch(*program, prep, gpu_counts ? static_cast<const uint32_t*>(guarded.cpu) : nullptr);
 	}

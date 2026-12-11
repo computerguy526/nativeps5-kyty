@@ -1074,3 +1074,25 @@
 	s_waitcnt 0
 	buffer_store_dwordx4 v[16:19], v1, s[8:11], 0 idxen
 	s_endpgm
+
+//@ cs_cull   s[0:3] V# (stride 4) of records of 8 dwords (count, instances, first, base, first instance, -, items, -), s4 group id (64 threads): record[group]: instances += items, which are counted one by one
+	s_lshl_b32 s5, s4, 3
+	s_add_u32 s6, s5, 6
+	s_add_u32 s7, s5, 1
+	v_mov_b32_e32 v1, s6
+	v_mov_b32_e32 v4, s7
+	buffer_load_dword v2, v1, s[0:3], 0 idxen
+	s_waitcnt 0
+	v_mov_b32_e32 v3, 0
+	s_mov_b64 s[10:11], exec
+.Lcull:
+	v_cmp_lt_u32_e32 vcc, v0, v2
+	s_and_b64 exec, exec, vcc
+	s_cbranch_execz .Lculled
+	v_add_nc_u32_e32 v3, 1, v3
+	v_add_nc_u32_e32 v0, 64, v0
+	s_branch .Lcull
+.Lculled:
+	s_mov_b64 exec, s[10:11]
+	buffer_atomic_add v3, v4, s[0:3], 0 idxen
+	s_endpgm

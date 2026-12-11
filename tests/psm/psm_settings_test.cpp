@@ -155,6 +155,39 @@ PSM_TEST(flips_are_not_told_at_once_without_the_wait_for_the_frame) {
 	PSM_CHECK(is(Frames(nullptr, nullptr, "0"), false, false));
 }
 
+PSM_TEST(a_safe_delayed_record_needs_the_guard) {
+	std::map<std::string, std::string> env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set   = [&](const char* name, const char* value) { env[name] = value; };
+	const auto start = [&](std::map<std::string, std::string> words) {
+		env = std::move(words);
+		(void)ApplyPlay(get, set);
+		ApplyMeshSafe(get, set);
+	};
+	using Words = std::map<std::string, std::string>;
+	// Nothing by itself: somebody has to have asked for the mode.
+	for (const Words& words: {Words {{"NPS5_PSM_MESH_SAFE", "1"}}, Words {{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}},
+	                          Words {{"NPS5_PSM_MESH_SAFE", "0"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}}}) {
+		start(words);
+		PSM_CHECK(env == words);
+	}
+	start({{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_GUARD_ON", "1"},
+	       {"NPS5_PSM_FRAME_DONE", "0"}, {"NPS5_PSM_DELAYED_ANYWAY", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "3" && env["NPS5_PSM_FRAME_DONE"] == "1");
+	PSM_CHECK(env["NPS5_PSM_CLAMP_DRAWS"] == "1" && env["NPS5_PSM_DELAYED_ANYWAY"] == "0");
+	// Without the guard: the mode is off.
+	start({{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_FRAME_DONE"));
+	start({{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_GUARD_ON", "0"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// Nor for somebody who plays.
+	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+}
+
 PSM_TEST(play_is_one_word) {
 	std::map<std::string, std::string> env;
 	const auto get = [&](const char* name) -> const char* {

@@ -164,6 +164,9 @@ void NoteShader(uint64_t) {}
 bool MaySubmit() noexcept { return true; }
 bool AwaitRecovery() noexcept { return true; }
 } // namespace Guard
+namespace Records {
+void AfterDispatch() {}
+} // namespace Records
 namespace Fills {
 bool DispatchActive() { return false; }
 bool PrefillActive() { return false; }

@@ -64,6 +64,7 @@ struct AtomicStats {
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
 	    loose_older {0}, loose_newest {0}, dispatches_held {0};
+	std::atomic<uint64_t> progress_waits {0}, progress_ns {0};
 	std::array<std::atomic<uint64_t>, N<VertexWhy>()> order_why {};
 };
 
@@ -654,12 +655,16 @@ uint64_t Activity() noexcept {
 }
 
 void WaitProgress(uint32_t us) {
-	auto&            s = S();
+	auto&            s     = S();
+	const auto       start = NowNs();
 	std::unique_lock lock(s.mutex);
 	const auto       done = s.completed.load(std::memory_order_relaxed);
 	s.done_cv.wait_for(lock, std::chrono::microseconds(us), [&] {
 		return s.completed.load(std::memory_order_relaxed) != done || s.lost.load();
 	});
+	lock.unlock();
+	s.stats.progress_waits.fetch_add(1, std::memory_order_relaxed);
+	s.stats.progress_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 }
 
 static std::atomic<uint64_t> g_flip_tick {0};
@@ -2008,9 +2013,19 @@ void FlushQueryResults() {
 // --- CPU readback -----------------------------------------------------------------------------
 
 static std::atomic<uint64_t> g_pointer_tick {0}; // the newest tick that stores through pointers
+static void (*g_wrote)(uint64_t, uint64_t) = nullptr; // SetWriteHooks
+static void (*g_wrote_anywhere)()          = nullptr;
+
+void SetWriteHooks(void (*wrote)(uint64_t, uint64_t), void (*anywhere)()) noexcept {
+	g_wrote          = wrote;
+	g_wrote_anywhere = anywhere;
+}
 
 void NotePointerWrites() {
 	g_pointer_tick.store(CurrentTick(), std::memory_order_relaxed);
+	if (g_wrote_anywhere != nullptr) {
+		g_wrote_anywhere();
+	}
 	if (auto& s = S(); s.marks != nullptr) {
 		s.marks->NoteAnywhere(s.encoder_serial + 3u); // (its encoder may not have begun)
 	}
@@ -2199,6 +2214,9 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 	if (s.plans) {
 		s.plan_ranges.push_back({address, address + size, true});
 	}
+	if (g_wrote != nullptr) {
+		g_wrote(address, size);
+	}
 	Memory::MarkGpuWritten(address, size);
 	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
 	if (s.marks != nullptr && !(s.reads != nullptr && s.collects)) { // (a dispatch's: PlanDispatch)
@@ -2260,6 +2278,8 @@ Stats GetStats() noexcept {
 	r.loose_older      = a.loose_older.load();
 	r.loose_newest     = a.loose_newest.load();
 	r.dispatches_held  = a.dispatches_held.load();
+	r.progress_waits   = a.progress_waits.load();
+	r.progress_ns      = a.progress_ns.load();
 	for (int i = 0; i < N<VertexWhy>(); i++) r.order_why[i] = a.order_why[i].load();
 	return r;
 }
@@ -2288,6 +2308,9 @@ int FormatStats(char* out, int size) {
 			add(" %s=%llu/%.2fms", wait_names[i], static_cast<unsigned long long>(n),
 			    static_cast<double>(now.wait_ns[i] - old.wait_ns[i]) / 1e6);
 		}
+	}
+	if (const auto n = now.progress_waits - old.progress_waits; n != 0) {
+		add(" progress=%llu/%.2fms", static_cast<unsigned long long>(n), static_cast<double>(now.progress_ns - old.progress_ns) / 1e6);
 	}
 	{
 		std::lock_guard lock(s.labels_mutex);

@@ -24,6 +24,7 @@
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_stage.h"
@@ -1135,13 +1136,14 @@ enum class DelayedRecord : uint8_t { Cpu, Nothing, Draw }; // Cpu: the caller re
 DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
                               uint64_t frame, bool copy, DrawArgs& direct) {
 	static const bool anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
-	const bool        waits  = !anyway && g_native_counts_frame != 0 && frame + 1u - g_native_counts_frame < 300;
+	const uint64_t    since  = frame + 1u - g_native_counts_frame; // frames
+	const bool        waits  = !anyway && g_native_counts_frame != 0 && since < 300;
 	if (static bool waited = false; waits != waited) {
 		waited = waits;
 		PSM_LOG("delayed mesh record f%llu: %s", static_cast<unsigned long long>(frame),
 		        waits ? "read on the CPU while the game draws with counts of its own kernels" : "delayed again");
 	}
-	if (waits) {
+	if (waits && since < 290) { // (from then on there is a result for the first frame that does not wait)
 		return DelayedRecord::Cpu;
 	}
 	struct Record {
@@ -1195,6 +1197,9 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 				record.ring.Written(slot, Sync::CurrentTick(), frame);
 			}
 		}
+	}
+	if (waits) {
+		return DelayedRecord::Cpu;
 	}
 	const bool draws = newest >= 0 && DirectMeshDraw(out, args, direct);
 	(draws ? drawn : nothing)++;
@@ -1342,7 +1347,8 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
-	if (!mesh && indirect) {
+	// (Records that are known and bounded keep nothing waiting: psm_records.h.)
+	if (!mesh && indirect && !(Records::On() && args.count_addr == 0 && Records::Known(args.args_addr, args.max_count, args.stride))) {
 		g_native_counts_frame = d.frame + 1u;
 	}
 	if (mesh && indirect) {
@@ -1921,9 +1927,23 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 
 	// The records of an indirect draw, made plausible on the GPU behind whatever wrote them.
-	uint64_t   record_stride = args.stride;
-	const bool clamped       = !mesh && indirect && ClampsDraws() &&
-	                           ClampRecords(args, indexed, std::min(record_count, ClampedMost), arguments, record_stride);
+	uint64_t record_stride = args.stride;
+	uint64_t taken_by      = 0; // the encoder that took them (psm_records.h)
+	if (!mesh && indirect && Records::On()) {
+		if (const auto place = Records::ForDraw(args.args_addr, record_count, args.stride, indexed, args.index_buffer_size); place.buffer != nullptr) {
+			arguments.buffer = (__bridge id<MTLBuffer>)place.buffer;
+			arguments.offset = place.offset;
+			record_stride    = Records::RecordStride;
+			taken_by         = place.encoder;
+		}
+	}
+	const bool clamped = !mesh && indirect && taken_by == 0 && ClampsDraws() &&
+	                     ClampRecords(args, indexed, std::min(record_count, ClampedMost), arguments, record_stride);
+	if (!mesh && indirect && Records::On() && taken_by == 0 && !clamped) {
+		Unsupported("indirect draw whose records cannot be bounded");
+		d.counters.unsupported++;
+		return true;
+	}
 
 	// The pass.
 	profile.Mark(Lap::Pipeline);
@@ -2033,6 +2053,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		const uint64_t bytes = indexed ? size * (from_base ? args.index_buffer_size : args.index_count) : 0;
 		if ((mesh && indirect) || clamped) {
 			take(Sync::MemoryMark(), Why::Mesh); // its arguments come from a kernel of ours
+		}
+		if (taken_by != 0) {
+			take({taken_by, 0}, Why::Mesh);
 		}
 		if (vertex_bind.reads_pointers) {
 			static std::vector<std::pair<uint64_t, uint64_t>> spans;
