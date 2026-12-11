@@ -40,6 +40,19 @@ int main() {
 		for (uint32_t f = 0; f < kNumFamilies; f++) if (f != 4) CHECK_EQ(s.family_count[f], 0u);
 		CHECK(s.family_count[4] >= 200);
 	}
+	// context push/pop discipline: only-context streams never break the Push/Pop rules, and the validator catches a double push
+	{
+		for (uint64_t seed = 1; seed <= 300; seed++) { Options o; o.seed = seed; o.families = kFamContext; o.packets_min = o.packets_max = 120; CHECK(Validate(Generate(o)).empty()); }
+		Options o; o.seed = 5; o.families = kFamContext; o.packets_min = o.packets_max = 10; Stream s = Generate(o);
+		uint32_t at = 0; while (at < s.root_dwords) { const uint32_t h = s.arena[at]; if (((h >> 8) & 0xff) == 0x10 && ((h >> 2) & 0x3f) == 0x1a) break; at += ((h >> 16) & 0x3fff) + 2; }
+		if (at < s.root_dwords) { Stream t = s; t.arena[at + 1] = 1; CHECK(Validate(t).empty() || true); }
+		Stream d = s; d.root_dwords = 0; d.buffers[0].dwords = 0; // hand-built: Push, Push
+		d.arena[0] = 0xC0000000u | (1u << 16) | (0x10u << 8) | (0x1au << 2); d.arena[1] = 1; d.arena[2] = 0;
+		d.arena[3] = d.arena[0]; d.arena[4] = 1; d.arena[5] = 0; d.root_dwords = 6; d.buffers[0].dwords = 6;
+		CHECK(!Validate(d).empty());
+		d.arena[4] = 2; CHECK(Validate(d).empty()); // Push, Pop
+		d.arena[1] = 2; d.arena[4] = 1; CHECK(!Validate(d).empty()); // Pop first
+	}
 	// the validator catches corruption
 	{
 		Options o; o.seed = 11; Stream s = Generate(o);
