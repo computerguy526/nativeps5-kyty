@@ -941,7 +941,7 @@ bool SameResources(const IR::ResourceSnapshot& a, const IR::ResourceSnapshot& b)
 bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runtime,
                       const ShaderModule& module, uint64_t& reused) {
 	static const bool enabled = EnvBool("NPS5_PSM_STAGE_MEMO", false);
-	if (enabled && slot.pass != 0 && PassOpen() && PassSerial() == slot.pass &&
+	if (enabled && slot.pass != 0 && PassOpen() && PassSerial() == slot.pass && !Sync::HoldsDispatches() &&
 	    slot.bind.module == &module && slot.bind.tick == Sync::CurrentTick() &&
 	    !slot.bind.writes_memory && !slot.bind.unknown_access && !slot.bind.reads_images &&
 	    !slot.bind.counts_levels &&
@@ -1902,6 +1902,24 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		}
 	}
 
+	// Dispatches wait for the open pass to end (Sync::HoldDispatch): not if this draw may see what they write, or
+	// writes itself. Its bindings have looked already (NoteGpuRead, NoteSampled); vertices and indices have not.
+	// (First of all: what a pass's draws share, ClampRecords, knows of no dispatch inside of one.)
+	if (Sync::HoldsDispatches()) [[unlikely]] {
+		const auto free = [](const StageBindings& b, const ShaderModule& m) {
+			return !b.writes_memory && !b.unknown_access && !b.reads_pointers && !b.shares_memory && !m.refl.uses_bda && !m.refl.uses_bindless;
+		};
+		bool first = mesh || indirect || !free(vertex_bind, *vertex_module) || (pixel_module != nullptr && !free(pixel_bind, *pixel_module)) ||
+		             (indexed && Sync::HeldWrites(args.index_addr, uint64_t {args.index_count} * 4u));
+		for (int i = 0; i < vertex_info.buffers_num; i++) {
+			const auto& b = vertex_info.buffers[i];
+			first |= Sync::HeldWrites(b.addr, uint64_t {std::max(b.stride, 64u)} * std::max(b.num_records, 1u));
+		}
+		if (first) {
+			(void)ComputeEncoder(); // ends the pass
+		}
+	}
+
 	// The records of an indirect draw, made plausible on the GPU behind whatever wrote them.
 	uint64_t   record_stride = args.stride;
 	const bool clamped       = !mesh && indirect && ClampsDraws() &&
@@ -1917,22 +1935,6 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	} else if (vertex_bind.reads_images && Sync::VertexSamples(vertex_bind.images_mark)) {
 		NoteVertexSplit(pass);
 		EndPass(EndReason::Barrier);
-	}
-	// Dispatches wait for the open pass to end (Sync::HoldDispatch): not if this draw may see what they write, or
-	// writes itself. Its bindings have looked already (NoteGpuRead, NoteSampled); vertices and indices have not.
-	if (Sync::HoldsDispatches()) [[unlikely]] {
-		const auto free = [](const StageBindings& b, const ShaderModule& m) {
-			return !b.writes_memory && !b.unknown_access && !b.reads_pointers && !b.shares_memory && !m.refl.uses_bda && !m.refl.uses_bindless;
-		};
-		bool first = mesh || indirect || !free(vertex_bind, *vertex_module) || (pixel_module != nullptr && !free(pixel_bind, *pixel_module)) ||
-		             (indexed && Sync::HeldWrites(args.index_addr, uint64_t {args.index_count} * 4u));
-		for (int i = 0; i < vertex_info.buffers_num; i++) {
-			const auto& b = vertex_info.buffers[i];
-			first |= Sync::HeldWrites(b.addr, uint64_t {std::max(b.stride, 64u)} * std::max(b.num_records, 1u));
-		}
-		if (first) {
-			(void)ComputeEncoder(); // ends the pass
-		}
 	}
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
