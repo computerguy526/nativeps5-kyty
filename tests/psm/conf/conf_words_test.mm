@@ -15,6 +15,7 @@ static const bool g_env = [] {
 	setenv("KYTY_DMA_PREFAULT_EXTENT_KB", "4096", 1);
 	setenv("KYTY_GDS_EOP_MODE", "defer", 1);
 	setenv("KYTY_MESH_RESTART", "1", 1);
+	setenv("NPS5_PSM_MESH_RESTART", "1", 1);
 	setenv("KYTY_PREDICATION_NO_DRAIN", "2", 1);
 	return true;
 }();

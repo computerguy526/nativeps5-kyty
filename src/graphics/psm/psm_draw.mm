@@ -1340,7 +1340,10 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 	// A strip with restart markers for a mesh shader: its runs.
 	d.mesh_segments.clear();
-	static const bool mesh_restart = EnvBool("KYTY_MESH_RESTART", false);
+	// NPS5_PSM_MESH_RESTART=1 besides the word, which every title's preset has: off until a game ran with
+	// it (it reads the indices of each such draw on the CPU).
+	static const bool mesh_restart =
+	    EnvBool("KYTY_MESH_RESTART", false) && EnvBool("NPS5_PSM_MESH_RESTART", false);
 	if (mesh && indexed && !indirect && mesh_restart) {
 		const uint32_t size = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
 		const auto     marker = RestartMarker(ucfg.GetPrimitiveResetControl(), ctx.GetPrimitiveResetIndex(),
