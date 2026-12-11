@@ -721,7 +721,7 @@ static void FlightProcessLayer() {
 	for (uint32_t i = 0; i < hdr.images; i++) { // entry: u64 base + char name[56]; the base bytes may be anything
 		const std::string name(tail.data() + i * 64 + 8, strnlen(tail.data() + i * 64 + 8, 56));
 		slash |= name.find('/') != std::string::npos;
-		ours |= name.find("Diag") != std::string::npos;
+		ours |= name == getprogname(); // the executable itself is in the table
 	}
 	CHECK(!slash); // basenames only: no user paths in a dump
 	CHECK(ours);
