@@ -1,6 +1,7 @@
 // psmetal: the shaders of a KYPLST1 pipeline list, translated from the game's own files before a
 // draw asks for them (psm_cache_prepare.h). NPS5_PSM_LIST=<list>: off without it.
 
+#include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
 #include "graphics/psm/psm_cache_list.h"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::Psm::Cache {
 
@@ -46,7 +48,7 @@ struct Listed {
 	PipelineList::Resolved                             resolved;
 	std::unordered_map<uint64_t, uint32_t>             entries; // guest shader -> index into resolved.entries
 	std::mutex                                         mutex;
-	std::unordered_map<uint64_t, const Psm::Program*>  programs;
+	std::unordered_set<uint64_t>                       refused;
 };
 
 ListInput Load(const std::string& path) {
@@ -69,9 +71,17 @@ ListInput Load(const std::string& path) {
 	const std::array<uint32_t, 3> sizes {static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderVertexInputInfo>()),
 	                                     static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderPixelInputInfo>()),
 	                                     static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderComputeInputInfo>())};
+	// The code of shaders that are in none of the game's files as such (packed libraries): what a session
+	// of the Vulkan renderer took out of them into this player's store.
+	PipelineCodeStore        store;
+	PipelineList::ReadHashFn stored;
+	if (const char* at = std::getenv("KYTY_PIPELINE_LIST_CODE_STORE"); at != nullptr && *at != 0 && store.OpenReadOnly(at)) {
+		stored = store.ReadFn();
+		std::fprintf(stderr, "[psm] cache: code store %s: %zu codes\n", at, store.Count());
+	}
 	listed->resolved = PipelineList::Resolve(
 	    list, sizes, [&](PipelineList::CodeFile which, uint64_t offset, std::span<uint8_t> code) { return files.Read(which, offset, code); },
-	    [](PipelineList::CodeFile) { return std::vector<uint8_t> {}; }, resolve);
+	    [](PipelineList::CodeFile) { return std::vector<uint8_t> {}; }, resolve, stored);
 	const auto foliage = ExpandFoliageList<ShaderJournal::Source>(
 	    list, listed->resolved, [](const ShaderJournal::Source& s) { return s.kind == ShaderJournal::Kind::Vertex; },
 	    [](const ShaderJournal::Source& s) { return s.kind == ShaderJournal::Kind::Pixel; });
@@ -91,35 +101,31 @@ ListInput Load(const std::string& path) {
 		                        i);
 	}
 	std::fprintf(stderr,
-	             "[psm] cache: list %s %s: %llu of %llu shaders are in the game's files, %llu pipelines of %llu (%llu of them equal here)\n",
+	             "[psm] cache: list %s %s: %llu of %llu shaders are in the game's files (%llu wait for the code store), %llu pipelines of %llu (%llu of "
+	             "them equal here)\n",
 	             list.info.title_id.c_str(), list.info.app_version.c_str(), static_cast<unsigned long long>(resolve.resolved),
-	             static_cast<unsigned long long>(resolve.shaders), static_cast<unsigned long long>(stats.converted),
+	             static_cast<unsigned long long>(resolve.shaders), static_cast<unsigned long long>(resolve.runtime_pending),
+	             static_cast<unsigned long long>(stats.converted),
 	             static_cast<unsigned long long>(stats.pipelines), static_cast<unsigned long long>(stats.merged));
 	out.program = [listed](const ShaderRecord& record) -> std::optional<ListedProgram> {
 		const auto found = listed->entries.find(record.guest);
 		if (found == listed->entries.end()) {
 			return std::nullopt;
 		}
-		const Psm::Program* program = nullptr;
 		{
 			std::scoped_lock lock(listed->mutex);
-			if (const auto it = listed->programs.find(record.guest); it != listed->programs.end()) {
-				program = it->second;
-				if (program == nullptr) {
-					return std::nullopt;
-				}
-			}
-		}
-		if (program == nullptr) {
-			const auto& entry = listed->resolved.entries[found->second];
-			program           = PrepareProgram(listed->resolved.sources[entry.source], entry);
-			std::scoped_lock lock(listed->mutex);
-			listed->programs[record.guest] = program;
-			if (program == nullptr) {
+			if (listed->refused.contains(record.guest)) {
 				return std::nullopt;
 			}
 		}
-		return ListedProgram {program->spirv, program->id, program->guest_key};
+		const auto& entry   = listed->resolved.entries[found->second];
+		auto        program = PrepareProgram(listed->resolved.sources[entry.source], entry);
+		if (program == nullptr) {
+			std::scoped_lock lock(listed->mutex);
+			listed->refused.insert(record.guest);
+			return std::nullopt;
+		}
+		return ListedProgram {program->spirv, program->id, program->guest_key, program};
 	};
 	return out;
 }
@@ -127,11 +133,18 @@ ListInput Load(const std::string& path) {
 } // namespace
 
 ListLoader PipelineListLoader() {
-	const char* path = std::getenv("NPS5_PSM_LIST");
-	if (path == nullptr || *path == 0) {
+	const auto text = [](const char* name) {
+		const char* v = std::getenv(name);
+		return std::string(v != nullptr ? v : "");
+	};
+	auto path = text("NPS5_PSM_LIST");
+	if (path == "1") {
+		path = text("KYTY_PIPELINE_LIST"); // the launcher's for this game and version
+	}
+	if (path.empty() || path == "0" || path == "1") {
 		return {};
 	}
-	return [file = std::string(path)] { return Load(file); };
+	return [file = std::move(path)] { return Load(file); };
 }
 
 } // namespace Libs::Graphics::Psm::Cache

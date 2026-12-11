@@ -214,6 +214,10 @@ static bool CondExecLogEnabled(); // sarosnormals (defined at ExecCondExec)
 namespace Psm { // psm_pointer_reads.h: stores through guest pointers that a CPU read may be ahead of
 void BeforeCpRead(uint64_t address, uint64_t size);
 bool PointerMayWrite(uint64_t address) noexcept;
+namespace Sync { // psm_sync.h
+const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
+void           ReleaseGds(const uint8_t* data) noexcept;
+} // namespace Sync
 } // namespace Psm
 #endif
 
@@ -5276,6 +5280,16 @@ bool CommandProcessor::TryDeferGdsRead(uint32_t* dst, uint32_t dw_offset, uint32
 	if (!GdsEopDeferEnabled() || dst == nullptr || dw_size == 0) {
 		return false;
 	}
+#if defined(KYTY_PSM)
+	// psm: its own copy of the range; the Vulkan objects below are never made.
+	DrainQueuedDraws();
+	const auto     size   = uint64_t {dw_size} * sizeof(uint32_t);
+	const uint8_t* mapped = Psm::Sync::SnapshotGds(dw_offset, dw_size);
+	if (mapped == nullptr) {
+		return false;
+	}
+	auto& scheduler = GetScheduler();
+#else
 	const auto* gds    = m_renderer.GetBufferCache().GetGdsBuffer();
 	const auto  offset = uint64_t {dw_offset} * sizeof(uint32_t);
 	const auto  size   = uint64_t {dw_size} * sizeof(uint32_t);
@@ -5317,6 +5331,7 @@ bool CommandProcessor::TryDeferGdsRead(uint32_t* dst, uint32_t dw_offset, uint32
 	                       nullptr);
 	// The GDS buffer's own shader accesses after this copy are ordered by their own barriers
 	// (it is written only by recorded GPU work), exactly as for any other transfer read.
+#endif
 
 	const auto address = reinterpret_cast<uint64_t>(dst);
 	const auto tick    = scheduler.CurrentTick();
@@ -5326,11 +5341,19 @@ bool CommandProcessor::TryDeferGdsRead(uint32_t* dst, uint32_t dw_offset, uint32
 	auto*     renderer = &m_renderer;
 	const int event_id = m_interrupt_event_id;
 	scheduler.DeferPriorityOperation(
-	    [renderer, &gpu, &download, mapped, staged, address, size, tick, interrupt, event_id,
-	     interrupt_context_id] {
+	    [renderer, &gpu,
+#if !defined(KYTY_PSM)
+	     &download, staged,
+#endif
+	     mapped, address, size, tick, interrupt, event_id, interrupt_context_id] {
+#if defined(KYTY_PSM)
+		    std::vector<uint8_t> bytes(mapped, mapped + size);
+		    Psm::Sync::ReleaseGds(mapped);
+#else
 		    // The download ring slot stays reserved until this tick's priority operations ran.
 		    download.Invalidate(staged, size);
 		    std::vector<uint8_t> bytes(mapped, mapped + size);
+#endif
 		    auto write = [renderer, &gpu, bytes = std::move(bytes), address, tick, interrupt,
 		                  event_id, interrupt_context_id](bool on_gpu_thread) {
 			    if (on_gpu_thread) {
@@ -5543,7 +5566,9 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(), dst, value & 0xffffu,
 					              value >> 16u);
 					NoteCpWrite(reinterpret_cast<uint64_t>(dst), uint64_t {value >> 16u} * 4u);
-					TraceCpLabel("label-gds", dst, *dst, value >> 16u);
+					TraceCpLabel("label-gds", dst,
+					             *Guest::Ptr<const uint32_t>(reinterpret_cast<uint64_t>(dst)),
+					             value >> 16u);
 					Sync::WriteAtEndOfPipeGds32(m_submit_id, command, dst, value & 0xffffu,
 					                            value >> 16u);
 					if (with_interrupt) {

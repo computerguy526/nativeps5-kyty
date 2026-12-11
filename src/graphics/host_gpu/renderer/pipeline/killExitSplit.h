@@ -738,6 +738,13 @@ inline const Entry* FindRewritten(uint64_t hash, std::span<const uint32_t> code)
 	return detail::FindRewrittenLocked(table, hash, code);
 }
 
+// The words of the guest's own program that `code` is, or is the rewrite of: what a pipeline list
+// and psm's shader cache know the program by.
+inline size_t OriginalSize(uint64_t hash, std::span<const uint32_t> code) {
+	const auto* entry = FindRewritten(hash, code);
+	return entry != nullptr ? entry->original.size() : code.size();
+}
+
 // nps5 rylevels: the entry of a program (by its guest hash) that has a rewrite, or null (the
 // verifier asks with the drawn program's hash).
 inline const Entry* FindEntry(uint64_t hash) {

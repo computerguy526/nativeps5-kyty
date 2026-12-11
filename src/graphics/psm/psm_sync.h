@@ -162,6 +162,11 @@ inline constexpr uint64_t GdsBytes = 64u * 1024u;
 [[nodiscard]] uint8_t*    GdsData() noexcept; // CPU view of the shared GDS buffer
 void                      ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count); // waits
 void                      NoteGdsUse(); // the binder: a recorded shader uses GDS
+// The range as it is at this point of the recording (copied on the GPU timeline), for a CPU that
+// reads it once CurrentTick() has completed and then gives it back (ReleaseGds, any thread).
+// nullptr: not possible now (ReadGds it is).
+const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
+void           ReleaseGds(const uint8_t* data) noexcept;
 
 // --- hazard tracking (binder side) ------------------------------------------------------------
 // Called by the binder for every guest range a draw/dispatch reads or writes. Serial encoders need
@@ -175,6 +180,17 @@ void NoteImageAccess(uint64_t address, bool write); // concurrent compute encode
 void NotePassWritesMemory();
 // A vertex/mesh stage samples images: later passes' vertex stages wait for every earlier pass.
 void NoteVertexReadsImages();
+// NPS5_PSM_VERTEX_WAIT=1 (off; 2: on and off in turns of 200 presents, to measure it in one run: the
+// sync line's "vertex waits" tells the blocks apart): not all later passes, only a pass whose own vertex stage samples an
+// image an earlier pass drew that vertex stages are not ordered behind anyway (they are behind every
+// compute and blit encoder and every pass that stored to memory).
+// The mark of an image that is being written: the encoder that does, or an older one's + 1.
+[[nodiscard]] uint64_t ImageWriteMark() noexcept;
+// Before BeginOrContinue, for a draw whose vertex stage samples an image of this mark (UINT64_MAX: not
+// known). True: the open pass must end first, the next one waits.
+[[nodiscard]] bool VertexSamples(uint64_t mark) noexcept;
+// The pass that is about to begin waits (psm_pass: one that had to before).
+void AskVertexWait() noexcept;
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
@@ -190,6 +206,9 @@ struct Stats {
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 	uint64_t ptr_reads = 0, ptr_ticks = 0; // NotePointerWrites
+	// Passes whose vertex stages waited for all earlier passes; that stored to memory; draws whose
+	// vertex stage samples an image the GPU writes, and those whose image was not ordered yet.
+	uint64_t vertex_waits = 0, memory_passes = 0, vertex_samples = 0, vertex_needs = 0;
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;

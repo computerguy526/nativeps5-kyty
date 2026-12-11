@@ -87,6 +87,31 @@ extern "C" __attribute__((visibility("default"))) const char* nps5_vfs_current_s
 	return std::getenv("CR_SCENE");
 }
 
+// A list's kernels are built for Metal's cache on disk only.
+static bool WarmKernel(const ShaderModule& m) {
+	const bool built = MakeKernel(m) != nil;
+	m.warm           = built;
+	return built;
+}
+
+// A pipeline list: somebody else's records, and the programs of the scene below from "the game's files".
+static Cache::ListLoader ListOf(const char* path) {
+	return [file = std::string(path != nullptr ? path : "")] {
+		Cache::ListInput in;
+		(void)Cache::ReadRecords(file, in.records);
+		in.program = [](const Cache::ShaderRecord& record) -> std::optional<Cache::ListedProgram> {
+			const std::span<const uint32_t> kernels[] {AbiComp, OptComp, LoopComp, AtomComp};
+			std::span<const uint32_t>       words;
+			if (record.guest >= 0x100 && record.guest < 0x104) words = kernels[record.guest - 0x100];
+			if (record.guest >= 0x200 && record.guest < 0x202) words = RectVert;
+			if (record.guest >= 0x300 && record.guest < 0x302) words = SumFrag;
+			if (words.empty()) return std::nullopt;
+			return Cache::ListedProgram {words, XXH3_64bits(words.data(), words.size_bytes()), record.guest};
+		};
+		return in;
+	};
+}
+
 // The scene: 2 vertex/pixel pairs in 3 states each, 4 kernels.
 static int Session() {
 	g_device = MTLCreateSystemDefaultDevice();
@@ -95,9 +120,16 @@ static int Session() {
 	Cache::Open(dir);
 	InitShaders(g_device, dir);
 	InitPipelines(dir.c_str());
-	if (!Has("no-prepare")) {
+	if (Has("list")) {
+		Cache::StartPrepare(PrepareKernel, ListOf(std::getenv("CR_LIST")), WarmKernel);
+		if (!Has("no-wait")) (void)Cache::WaitListed(60000);
+	} else if (!Has("no-prepare")) {
 		Cache::StartPrepare(PrepareKernel);
 		if (!Has("no-wait")) (void)Cache::WaitPrepared(60000);
+		uint64_t done = 0, first = 0;
+		(void)Cache::PrepareProgress(done, first);
+		std::printf("FIRST %llu\n", first);
+		if (Has("wait-all")) (void)Cache::WaitListed(60000);
 	}
 	const bool wait = !Has("quit-while-compiling");
 	std::span<const uint32_t> kernels[] {AbiComp, OptComp, LoopComp, AtomComp};
@@ -113,7 +145,7 @@ static int Session() {
 			std::scoped_lock lock(g_kernel_mutex);
 			if (const auto it = g_kernels.find(m->key); it != g_kernels.end()) ready = it->second;
 		}
-		Cache::NoteKernel(m->record, ready != nil);
+		Cache::NoteKernel(m->record, ready != nil || m->warm.load());
 		if (ready != nil || MakeKernel(*m) != nil) made++;
 	}
 	for (uint64_t pair = 0; pair < 2; pair++) {
@@ -139,13 +171,41 @@ static int Session() {
 				PipelineState state {};
 				if (GetRenderPipeline(key, vs, cut, -1, state) != nil && use == 0) made++;
 			}
+			if (variant == 0 && Has("depth-only")) { // a shadow map's: no pixel stage
+				PipelineKey depth {};
+				depth.vertex_key   = vs->key;
+				depth.depth_format = MTLPixelFormatDepth32Float;
+				PipelineState state {};
+				if (GetRenderPipeline(depth, vs, nullptr, -1, state) != nil) made++;
+			}
 			auto twin = key; // the same pipeline by another draw's key
 			twin.blend[7].dst = 9;
 			PipelineState state {};
 			(void)GetRenderPipeline(twin, vs, cut, -1, state);
 		}
 	}
+	for (uint32_t set = 0; set < 3; set++) { // 60 pipelines more, others for each set
+		if (!Has(("many-states-" + std::to_string(set)).c_str())) continue;
+		auto* vs  = Ask(RectVert, ShaderType::Vertex, 0x200, ShaderFlagRectList, 0, true);
+		auto* cut = Ask(SumFrag, ShaderType::Pixel, 0x300, 0, 8, true);
+		for (uint32_t k = 0; k < 60; k++) {
+			PipelineKey key {};
+			key.vertex_key          = vs->key;
+			key.fragment_key        = cut->key;
+			key.color_format[0]     = k % 2 != 0 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;
+			key.blend[0].write_mask = static_cast<uint8_t>(k / 4 + 1);
+			key.depth_format        = MTLPixelFormatDepth32Float_Stencil8;
+			key.stencil_format      = MTLPixelFormatDepth32Float_Stencil8;
+			key.samples             = k % 4 < 2 ? 1 : 4;
+			key.blend[0].enable     = 1;
+			key.blend[0].src        = static_cast<uint8_t>(set + 1);
+			key.blend[0].dst        = MTLBlendFactorOne;
+			PipelineState state {};
+			(void)GetRenderPipeline(key, vs, cut, -1, state);
+		}
+	}
 	const auto pipelines = GetPipelineCounters();
+	std::printf("KEPT kernels=%zu\n", g_kernels.size());
 	std::printf("RESULT modules=%u made=%u archive-hits=%llu archive-open=%d %s\n", modules, made, pipelines.archive_hits,
 	            pipelines.archive_open ? 1 : 0, Cache::FormatCounters(Cache::GetCounters()).c_str());
 	std::fflush(stdout);
@@ -265,7 +325,7 @@ PSM_TEST(the_watchdogs_exit_is_remembered) {
 // and built ahead the next time.
 PSM_TEST(quitting_while_compiling_keeps_everything) {
 	const auto dir = Dir("quit");
-	const auto q   = RunSession(dir, "quit-while-compiling", {"NPS5_PSM_SHADER_THREADS=1"});
+	const auto q   = RunSession(dir, "quit-while-compiling", {"NPS5_PSM_JOB_THREADS=1"});
 	PSM_CHECK(q.ok && WIFEXITED(q.status) && WEXITSTATUS(q.status) == 0);
 	const auto r = RunSession(dir, "");
 	PSM_EQ(r.c.shaders.store, uint64_t {10});
@@ -278,8 +338,8 @@ PSM_TEST(switches_that_change_no_shader_cost_nothing) {
 	const auto dir = Dir("switches");
 	CHECK_COLD(RunSession(dir, ""));
 	const std::string dump = "NPS5_PSM_MSL_DUMP=" + (dir / "dump").string();
-	for (const std::string& word: {std::string("NPS5_PSM_DIAG_LIVE_KEYS=1"), std::string("NPS5_PSM_SHADER_THREADS=1"),
-	                               std::string("NPS5_PSM_PREPARE_THREADS=1"), std::string("NPS5_PSM_PREPARE_THREADS=16"),
+	for (const std::string& word: {std::string("NPS5_PSM_DIAG_LIVE_KEYS=1"), std::string("NPS5_PSM_JOB_THREADS=1"),
+	                               std::string("NPS5_PSM_JOB_THREADS=12"),
 	                               std::string("KYTY_PACER=60"), std::string("KYTY_METALFX=1"), std::string("NPS5_HAPTICS=0"),
 	                               std::string("NPS5_WINDOW_SCREEN=builtin"), dump}) {
 		CHECK_WARM(RunSession(dir, "", {word}));
@@ -369,6 +429,71 @@ PSM_TEST(a_list_is_built_ahead_as_a_journal_is) {
 	PSM_CHECK(Cache::WriteRecords(b / "psm.list", records));
 	fs::copy(a / "store", b / "store", fs::copy_options::recursive);
 	CHECK_WARM(RunSession(b, ""));
+}
+
+// The first session of a player with the title's list: everything comes from the game's files ahead
+// of its use, and nothing the list names stays in memory for it.
+PSM_TEST(the_first_session_with_a_list_builds_nothing_live) {
+	const auto a = Dir("list-a"), b = Dir("list-b");
+	CHECK_COLD(RunSession(a, ""));
+	const std::vector<std::string> list {"CR_LIST=" + (a / "psm.journal").string()};
+	const auto                     first = RunSession(b, "list", list);
+	CHECK_WARM(first);
+	PSM_EQ(first.c.known, uint64_t {0});
+	PSM_EQ(first.c.prepared, uint64_t {16});
+	PSM_CHECK(first.text.find("KEPT kernels=0") != std::string::npos);
+	// Its journal has it all now: built first and kept, the list adds nothing.
+	const auto second = RunSession(b, "list", list);
+	CHECK_WARM(second);
+	PSM_EQ(second.c.prepared, uint64_t {16});
+	PSM_CHECK(second.text.find("KEPT kernels=4") != std::string::npos);
+	CHECK_WARM(RunSession(b, ""));
+}
+
+// The same, killed meanwhile, and with a game that asks for the same at the same time.
+PSM_TEST(a_list_is_interrupted) {
+	const auto a = Dir("cut-a"), b = Dir("cut-b"), c = Dir("cut-c");
+	CHECK_COLD(RunSession(a, ""));
+	const std::vector<std::string> list {"CR_LIST=" + (a / "psm.journal").string()};
+	const auto                     killed = RunSession(b, "list no-wait kill", list);
+	PSM_CHECK(WIFSIGNALED(killed.status) && killed.ok && killed.modules == 8 && killed.made == 10);
+	CHECK_WARM(RunSession(b, "list", list));
+	for (int i = 0; i < 4; i++) {
+		const auto r = RunSession(c, "list no-wait", list);
+		PSM_CHECK(r.ok && r.modules == 8 && r.made == 10);
+		PSM_EQ(r.c.shaders.store + r.c.shaders.live, uint64_t {10});
+		PSM_EQ(r.c.shaders.failed + r.c.pipelines.failed + r.c.kernels.failed, uint64_t {0});
+	}
+	const auto q = RunSession(Dir("cut-d"), "list no-wait quit-while-compiling", {list[0], "NPS5_PSM_JOB_THREADS=1"});
+	PSM_CHECK(q.ok && WIFEXITED(q.status) && WEXITSTATUS(q.status) == 0);
+	// A list that is not there is none.
+	CHECK_COLD(RunSession(Dir("cut-e"), "list", {"CR_LIST=/nonexistent"}));
+}
+
+// Records whose text is gone (another converter version): the list makes it again.
+PSM_TEST(a_list_makes_the_journals_lost_texts) {
+	const auto dir = Dir("lost"), a = Dir("lost-a");
+	CHECK_COLD(RunSession(a, ""));
+	fs::copy(a / "psm.journal", dir / "psm.journal");
+	const auto r = RunSession(dir, "list", {"CR_LIST=" + (a / "psm.journal").string()});
+	PSM_EQ(r.c.known, uint64_t {16});
+	CHECK_WARM(r);
+}
+
+// Sessions that each add pipelines to the archive, of those macOS 27.2 cannot add to one that was
+// read from its file ("expecting 'fragment' stage in pipeline no. .."): it holds everything.
+PSM_TEST(the_archive_grows_over_sessions) {
+	const auto                     dir = Dir("archive-grows");
+	const std::vector<std::string> on {"NPS5_PSM_ARCHIVE=1"};
+	for (uint32_t i = 0; i < 3; i++) {
+		const auto r = RunSession(dir, "depth-only many-states-" + std::to_string(i), on);
+		PSM_CHECK(r.ok && r.text.find("archive not written") == std::string::npos);
+		PSM_EQ(r.archive_hits, i == 0 ? 0u : 8u + 60u * i); // (a session's own 60 are built)
+		PSM_EQ(r.c.pipelines.live, uint64_t {i == 0 ? 8u + 60u : 60u});
+	}
+	const auto last = RunSession(dir, "depth-only many-states-2", on);
+	PSM_EQ(last.archive_hits, 8u + 180u);
+	PSM_EQ(last.c.pipelines.live, uint64_t {0});
 }
 
 PSM_TEST(a_draw_with_a_new_state_is_the_only_live_build) {
@@ -472,6 +597,24 @@ PSM_TEST(records_carry_the_scene) {
 	PSM_CHECK(records.usage[records.shaders[0].Key()].levels == std::vector<std::string> {"hub_level"});
 	PSM_CHECK(records.usage[records.pipelines[5].Key()].levels == std::vector<std::string> {"hub_level"});
 	PSM_CHECK(records.usage[records.pipelines[7].Key()].levels == std::vector<std::string> {"sky"});
+}
+
+// The first draw waits for the scene the game starts in; what later scenes use is built behind it.
+PSM_TEST(the_first_scene_comes_first) {
+	const auto dir = Dir("first");
+	CHECK_COLD(RunSession(dir, "", {"CR_SCENE=menu"}));
+	(void)RunSession(dir, "more-states", {"CR_SCENE=island"}); // two pipelines more
+	const auto r = RunSession(dir, "more-states wait-all", {"CR_SCENE=menu"});
+	PSM_CHECK(r.text.find("FIRST 16\n") != std::string::npos);
+	PSM_EQ(r.c.prepared, uint64_t {18});
+	PSM_EQ(r.c.pipelines.live, uint64_t {0});
+	PSM_EQ(r.c.pipelines.store, uint64_t {8});
+	const auto all = RunSession(dir, "more-states", {"NPS5_PSM_PREPARE_ALL=1"});
+	PSM_CHECK(all.text.find("FIRST 18\n") != std::string::npos);
+	PSM_EQ(all.c.prepared, uint64_t {18});
+	PSM_EQ(all.c.pipelines.live, uint64_t {0});
+	CHECK_COLD(RunSession(Dir("no-scene"), "")); // nobody names scenes: everything is the first's
+	PSM_CHECK(RunSession(Dir("no-scene", false), "").text.find("FIRST 16\n") != std::string::npos);
 }
 
 PSM_TEST(use_counts_and_order_are_kept) {

@@ -146,6 +146,10 @@ private:
 [[nodiscard]] std::vector<Records::Item> PrepareOrder(const Records&                                  records,
                                                       const std::function<uint64_t(const ShaderRecord&)>& size_of,
                                                       uint32_t window = 64);
+// The scene a game starts in: that of the earliest record which names one. Empty: none does.
+[[nodiscard]] std::string FirstScene(const Records& records);
+// Whether a record was used in that scene, or nobody knows where.
+[[nodiscard]] bool UsedIn(const Records& records, const Records::Item& item, const std::string& scene);
 
 // --- diagnostics ---------------------------------------------------------------------------------
 

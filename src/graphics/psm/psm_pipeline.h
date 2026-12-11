@@ -108,8 +108,7 @@ PipelineCounters GetPipelineCounters();
 // left alone. Render pipelines only (a compute pipeline in an archive crashes M5 + macOS 27.2).
 void InitPipelines(const char* cache_dir); // once; again: ignored
 void SavePipelines();                      // writes the archive when it grew (whole, then renamed)
-// Nothing more is looked up in the archive (what it holds was built ahead): it leaves memory, and
-// SavePipelines opens it again only to add what was built since.
+// Nothing more is looked up in the archive (what it holds was built ahead): it leaves memory.
 void ReleasePipelineArchive();
 void ShutdownPipelines();
 
@@ -120,8 +119,9 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
                                              PipelineState& state);
 id<MTLDepthStencilState>   GetDepthStencilState(const DepthStencilKey& key);
 // Builds a pipeline that a draw will ask for (NormalizeKey's form, psm_cache_state.h), on this
-// thread; any thread. False: it failed.
-bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment);
+// thread; any thread. keep: it stays in memory for the draw (else in Metal's cache on disk only).
+// False: it failed.
+bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment, bool keep = true);
 // The descriptor of a key (tests).
 MTLRenderPipelineDescriptor* MakePipelineDescriptor(const PipelineKey& key, id<MTLFunction> vertex,
                                                     id<MTLFunction> fragment);

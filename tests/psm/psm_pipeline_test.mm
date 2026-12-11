@@ -186,6 +186,37 @@ PSM_TEST(pipeline_background) {
 	PSM_CHECK(state == PipelineState::Ready);
 }
 
+// Asked for first without waiting, then with: the draw builds what nobody had started.
+PSM_TEST(a_draw_that_must_wait_gets_its_pipeline) {
+	auto*         vs  = MakeModule(@"vs", ShaderType::Vertex, 1);
+	auto*         fs  = MakeModule(@"fs", ShaderType::Pixel, 2);
+	PipelineKey   key = BaseKey(1, 2);
+	for (uint32_t i = 0; i < 12; i++) {
+		key.color_format[1]     = i % 2 != 0 ? MTLPixelFormatRGBA16Float : 0;
+		key.blend[0].write_mask = static_cast<uint8_t>(i / 2 + 1);
+		PipelineState state     = PipelineState::Ready;
+		(void)GetRenderPipeline(key, vs, fs, 0, state);
+		PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) != nil && state == PipelineState::Ready);
+	}
+}
+
+// Built ahead but not kept: the draw builds it again (from Metal's cache on disk).
+PSM_TEST(a_pipeline_that_is_not_kept) {
+	auto*       vs  = MakeModule(@"vs", ShaderType::Vertex, 1);
+	auto*       fs  = MakeModule(@"fs", ShaderType::Pixel, 2);
+	PipelineKey key = BaseKey(1, 2);
+	key.depth_format = MTLPixelFormatDepth32Float;
+	const auto before = GetPipelineCounters();
+	PSM_CHECK(PreparePipeline(key, vs, fs, false));
+	PSM_CHECK(GetPipelineCounters().ready == before.ready + 1);
+	PipelineState state = PipelineState::Ready;
+	(void)GetRenderPipeline(key, vs, fs, 0, state);
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) != nil);
+	PSM_CHECK(GetPipelineCounters().ready == before.ready + 2);
+	PSM_CHECK(PreparePipeline(key, vs, fs, false)); // there already
+	PSM_CHECK(GetPipelineCounters().ready == before.ready + 2);
+}
+
 PSM_TEST(depth_stencil_key) {
 	HW::Context      ctx;
 	HW::DepthControl dc;

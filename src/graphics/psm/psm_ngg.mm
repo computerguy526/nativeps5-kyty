@@ -80,6 +80,40 @@ void MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups) {
 	}
 }
 
+// As DrawPrep::DecidePrimitiveRestart with custom markers allowed (host_gpu/renderer/renderDraw.cpp).
+std::optional<uint32_t> RestartMarker(uint32_t control, uint32_t reset_index,
+                                      Prospero::PrimitiveType type, uint32_t index_size) {
+	if ((control & ~0x3u) != 0 || (control & 0x1u) == 0 ||
+	    (index_size != 1 && index_size != 2 && index_size != 4)) {
+		return std::nullopt;
+	}
+	if (type != Prospero::PrimitiveType::kLineStrip && type != Prospero::PrimitiveType::kTriFan &&
+	    type != Prospero::PrimitiveType::kTriStrip) {
+		return std::nullopt;
+	}
+	const auto mask = UINT32_MAX >> ((4u - index_size) * 8u);
+	if ((control & 0x2u) != 0 && (reset_index & ~mask) != 0) { // all 32 bits are compared: no match
+		return std::nullopt;
+	}
+	return reset_index & mask;
+}
+
+void SplitAtMarkers(std::span<const uint32_t> indices, uint32_t marker,
+                    const ShaderMeshInputInfo& mesh, std::vector<MeshSegment>& out) {
+	out.clear();
+	const auto total = static_cast<uint32_t>(indices.size());
+	uint32_t   start = 0;
+	for (uint32_t i = 0; i <= total; i++) {
+		if (i < total && indices[i] != marker) {
+			continue;
+		}
+		if (mesh.InputPrimitiveCount(i - start) != 0) {
+			out.push_back({start, i - start});
+		}
+		start = i + 1u;
+	}
+}
+
 void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], uint32_t out[10]) {
 	const bool     indexed = in.indexed != 0;
 	const uint32_t count =

@@ -5,9 +5,13 @@
 // (NPS5_PSM_*) says otherwise. Pure functions of the words' text (null: not set), so every rule is
 // unit tested without a GPU (tests/psm/psm_settings_test.cpp).
 
+#include "graphics/host_gpu/renderer/cache/addressBases.h"
+#include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 
 namespace Libs::Graphics::Psm::Settings {
 
@@ -57,6 +61,37 @@ inline constexpr int64_t NoFixedWait = INT64_MIN;
 		return On(psm, false);
 	}
 	return IsSet(image_copy) && std::strcmp(image_copy, "0") != 0;
+}
+
+// The guest memory a stage reads through pointers that goes into the page table before it runs
+// (Memory::BackPointer), in bytes behind each base, 0: none. Without it the first read of a page
+// nothing used yet gives 0: for a few frames, or for good in what a program that runs once makes
+// (a colour table).
+//   bases:  KYTY_BACK_ADDRESS_BASES=1, dispatches: the pointers the program loads from its tables
+//   draws:  KYTY_BACK_ADDRESS_BASES_GFX=<KiB>, the same for draws
+//   tables: KYTY_DMA_PREFAULT_EXTENT_KB=<KiB>, every stage: the 64 KiB aligned pointers of its user data
+struct PointerWords {
+	uint64_t bases = 0, draws = 0, tables = 0;
+	[[nodiscard]] bool Any() const { return (bases | draws | tables) != 0; }
+};
+
+[[nodiscard]] inline PointerWords Pointers(const char* bases, const char* draws,
+                                           const char* tables) {
+	constexpr uint64_t Page = 16384;
+	return {IsSet(bases) && std::strcmp(bases, "1") == 0 ? AddressBases::PagesPerBase * Page : 0,
+	        AddressBases::ParseGfxBytes(draws, Page), DmaPrefaultExtent::ParseBytes(tables)};
+}
+
+// f(address) for every pointer of a stage's user data (register pairs from an even register on) that
+// can be the base of a table.
+template <typename F>
+void ForEachTableBase(std::span<const uint32_t> user, uint32_t user_data_base, F&& f) {
+	for (size_t i = user_data_base % 2u; i + 1u < user.size(); i += 2u) {
+		if ((user[i] & (DmaPrefaultExtent::BaseAlign - 1u)) == 0 && user[i + 1u] != 0 &&
+		    user[i + 1u] <= 0xffu) {
+			f(uint64_t {user[i]} | (uint64_t {user[i + 1u]} << 32u));
+		}
+	}
 }
 
 } // namespace Libs::Graphics::Psm::Settings

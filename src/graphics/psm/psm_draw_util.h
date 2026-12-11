@@ -123,10 +123,10 @@ public:
 
 	explicit PipelineBudget(uint64_t budget_ns): m_budget_ns(budget_ns) {}
 
-	// Once for every draw (cheap while the target stays the same).
-	void NoteTarget(uint64_t target, uint64_t frame) {
+	// Once for every draw (cheap while the target stays the same). True: another target or frame.
+	bool NoteTarget(uint64_t target, uint64_t frame) {
 		if (target == m_target && frame == m_frame) {
-			return;
+			return false;
 		}
 		if (frame != m_frame) {
 			m_frame    = frame;
@@ -141,6 +141,7 @@ public:
 		}
 		t.last      = frame;
 		m_recurrent = t.streak >= RecurrentFrames;
+		return true;
 	}
 	// The noted target's draws must not be lost.
 	[[nodiscard]] bool MustWait(uint32_t width, uint32_t height, bool has_color) const {
@@ -160,6 +161,55 @@ private:
 	uint64_t m_budget_ns = 0, m_spent_ns = 0;
 	uint64_t m_target = 0, m_frame = UINT64_MAX;
 	bool     m_recurrent = false;
+};
+
+// The same for dispatches, which may lose far more: a dispatch is left out of a frame only when all
+// it writes are pictures of at least SmallPixels that a dispatch has written anew in each of the
+// last RecurrentFrames frames, with nothing else in their memory meanwhile (a game's transient
+// surfaces share it). What it writes besides pictures, or reads of them, is the caller's to check.
+class KernelBudget {
+public:
+	static constexpr uint32_t RecurrentFrames = 4;
+	static constexpr uint64_t SmallPixels     = 1280u * 720u;
+	static constexpr uint64_t AnyDraw         = UINT64_MAX; // the shape of a draw's target
+
+	explicit KernelBudget(uint64_t budget_ns): m_budget_ns(budget_ns) {}
+
+	// A picture was written. shape: its size and format.
+	void NoteWrite(uint64_t address, uint64_t shape, uint64_t frame) {
+		auto& p = m_pictures[address];
+		if (p.streak == 0 || p.shape != shape || frame > p.last + 1) {
+			p.streak = 1; // new, not last frame, or another surface in the same memory
+		} else if (frame == p.last + 1) {
+			p.streak++;
+		}
+		p.shape = shape;
+		p.last  = frame;
+	}
+	// It comes back every frame: missing once, it shows the frame before.
+	[[nodiscard]] bool EveryFrame(uint64_t address, uint64_t shape, uint64_t frame) const {
+		const auto it = m_pictures.find(address);
+		return it != m_pictures.end() && shape != AnyDraw && it->second.shape == shape &&
+		       it->second.streak >= RecurrentFrames && frame <= it->second.last + 1;
+	}
+	[[nodiscard]] uint64_t RemainingNs(uint64_t frame) const {
+		return frame != m_frame ? m_budget_ns : m_budget_ns - std::min(m_spent_ns, m_budget_ns);
+	}
+	void Spend(uint64_t frame, uint64_t ns) {
+		if (frame != m_frame) {
+			m_frame    = frame;
+			m_spent_ns = 0;
+		}
+		m_spent_ns += ns;
+	}
+
+private:
+	struct Picture {
+		uint64_t shape = 0, last = 0;
+		uint32_t streak = 0;
+	};
+	std::unordered_map<uint64_t, Picture> m_pictures;
+	uint64_t m_budget_ns = 0, m_spent_ns = 0, m_frame = UINT64_MAX;
 };
 
 // Whether a triangle strip of 4 vertices, or a triangle of 3, covers the whole clip space [-1, 1]^2.

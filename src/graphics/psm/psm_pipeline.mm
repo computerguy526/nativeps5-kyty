@@ -7,6 +7,7 @@
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_jobs.h"
 
 #include <array>
 #include <atomic>
@@ -39,6 +40,7 @@ struct Entry {
 	bool     used       = false; // a draw asked for it
 	uint64_t record_key = 0;     // of its journal record
 	uint64_t uses       = 0;
+	Jobs::Handle job; // its build, when a draw asked for it first
 };
 
 template <typename Key>
@@ -51,31 +53,22 @@ struct State {
 	// threads that build ahead).
 	std::unordered_map<PipelineKey, std::shared_ptr<Entry>, BytesHash<PipelineKey>> pipelines, normal;
 	std::mutex              normal_mutex;
+	std::unordered_set<PipelineKey, BytesHash<PipelineKey>> warm; // (normal_mutex) in Metal's cache on disk only
 	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
 	                        depth_stencil;
 	std::mutex              mutex; // done_cv, archive
 	std::unordered_set<uint64_t> large_meshes; // vertex modules over Metal's mesh output size
 	std::condition_variable done_cv;
-	dispatch_queue_t        queue = nullptr;
-	id<MTLBinaryArchive>    archive      = nil;
+	id<MTLBinaryArchive>   archive      = nil;
 	NSURL*                  archive_url  = nil;
-	NSMutableArray<MTLRenderPipelineDescriptor*>* archive_adds = [NSMutableArray new]; // built, not in the file
+	NSMutableArray<MTLRenderPipelineDescriptor*>* archive_all = [NSMutableArray new]; // what belongs in it
+	bool                    archive_old = false; // some of those are not in the file
 	std::atomic<uint64_t>   requested {0}, ready {0}, failed {0}, compile_ns {0}, archive_hits {0};
 };
 
 State& S() {
 	static auto* state = new State;
 	return *state;
-}
-
-dispatch_queue_t CompileQueue() {
-	auto& s = S();
-	if (s.queue == nullptr) {
-		s.queue = dispatch_queue_create(
-		    "psm.pipelines",
-		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
-	}
-	return s.queue;
 }
 
 uint8_t BlendFactor(uint8_t factor) {
@@ -225,15 +218,17 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			                                                    error:&error];
 			d.binaryArchives = nil;
 		}
-		if (pipeline != nil) {
+		const bool hit = pipeline != nil;
+		if (hit) {
 			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
-			if (pipeline != nil && s.archive_url != nil) {
-				std::lock_guard lock(s.mutex);
-				[s.archive_adds addObject:d];
-			}
+		}
+		if (pipeline != nil && s.archive_url != nil) {
+			std::lock_guard lock(s.mutex);
+			[s.archive_all addObject:d];
+			s.archive_old = s.archive_old || !hit;
 		}
 	}
 	s.compile_ns.fetch_add(NowNs() - begin, std::memory_order_relaxed);
@@ -266,14 +261,14 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 }
 
 // A draw's first use of a pipeline: its journal record (when both shaders' guest identity is known).
-void NoteUse(Entry& entry, const PipelineKey& normal, const ShaderModule& vertex, const ShaderModule* fragment) {
+void NoteUse(Entry& entry, const PipelineKey& normal, const ShaderModule& vertex, const ShaderModule* fragment, bool warm) {
 	if (vertex.record.guest == 0 || (fragment != nullptr && fragment->record.guest == 0)) {
 		return;
 	}
 	const Cache::PipelineRecord record {vertex.record.Key(), fragment != nullptr ? fragment->record.Key() : 0,
 	                                    Cache::EncodeState(normal)};
 	entry.record_key = record.Key();
-	Cache::NotePipeline(record, entry.state.load(std::memory_order_acquire) == PipelineState::Ready);
+	Cache::NotePipeline(record, warm || entry.state.load(std::memory_order_acquire) == PipelineState::Ready);
 }
 
 // "<gpu>-<OS build>": what an archive's contents are good for.
@@ -314,11 +309,19 @@ void ReleasePipelineArchive() {
 	s.archive = nil;
 }
 
-bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment) {
+bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment, bool keep) {
 	auto&                  s      = S();
 	const PipelineKey      normal = Cache::NormalizeKey(key);
 	std::shared_ptr<Entry> entry;
-	{
+	if (!keep) {
+		{
+			std::lock_guard lock(s.normal_mutex);
+			if (s.normal.contains(normal)) {
+				return true;
+			}
+		}
+		entry = std::make_shared<Entry>(); // gone with this call: Metal's cache on disk has it
+	} else {
 		std::lock_guard lock(s.normal_mutex);
 		auto&           known = s.normal[normal];
 		if (known != nullptr) {
@@ -329,7 +332,12 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 	}
 	s.requested.fetch_add(1, std::memory_order_relaxed);
 	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil);
-	return entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
+	const bool built = entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
+	if (built && !keep) {
+		std::lock_guard lock(s.normal_mutex);
+		s.warm.insert(normal);
+	}
+	return built;
 }
 
 bool MeshTooLarge(uint64_t vertex_key) {
@@ -475,6 +483,7 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 	if (slot == nullptr) {
 		const PipelineKey normal = Cache::NormalizeKey(key);
 		bool              mine   = false; // nobody builds it yet
+		bool              warm   = false;
 		{
 			std::lock_guard lock(s.normal_mutex);
 			auto&           known = s.normal[normal];
@@ -483,10 +492,11 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 				mine  = true;
 			}
 			slot = known;
+			warm = s.warm.contains(normal);
 		}
 		if (!slot->used) {
 			slot->used = true;
-			NoteUse(*slot, normal, *vertex, fragment);
+			NoteUse(*slot, normal, *vertex, fragment, warm);
 		}
 		if (mine) {
 			std::shared_ptr<Entry> entry = slot;
@@ -494,9 +504,10 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
 			s.requested.fetch_add(1, std::memory_order_relaxed);
 			if (wait_ms < 0) {
+				Jobs::WaitScope waiting;
 				Compile(entry.get(), normal, vs, fs);
 			} else {
-				dispatch_async(CompileQueue(), ^{
+				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs] {
 					@autoreleasepool {
 						Compile(entry.get(), normal, vs, fs);
 					}
@@ -507,6 +518,12 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 	slot->uses++;
 	state = slot->state.load(std::memory_order_acquire);
 	if (state == PipelineState::Pending && wait_ms != 0) {
+		Jobs::WaitScope waiting;
+		if (wait_ms >= 0) {
+			Jobs::ThePool().Raise(slot->job, Jobs::Need::Now);
+		} else if (const auto work = Jobs::ThePool().Take(slot->job)) {
+			work(); // nobody had started it
+		}
 		std::unique_lock lock(s.mutex);
 		const auto       done = [&] {
 			return slot->state.load(std::memory_order_acquire) != PipelineState::Pending;
@@ -584,33 +601,31 @@ void SavePipelines() {
 		// A process that ends meanwhile leaves the old archive, not half of one.
 		static std::mutex    saving;
 		std::lock_guard      one(saving);
-		id<MTLBinaryArchive> archive = nil;
-		NSMutableArray<MTLRenderPipelineDescriptor*>* adds = nil;
+		NSArray<MTLRenderPipelineDescriptor*>* all = nil;
 		{
 			std::lock_guard lock(s.mutex);
-			if (s.archive_url == nil || s.archive_adds.count == 0) {
+			// (While the known ones are still being built, it would lose the rest of them.)
+			if (s.archive_url == nil || !s.archive_old || Cache::GetCounters().preparing) {
 				return;
 			}
-			adds           = s.archive_adds;
-			s.archive_adds = [NSMutableArray new];
-			archive        = s.archive;
+			all           = [s.archive_all copy];
+			s.archive_old = false;
 		}
-		if (archive == nil) {
-			archive = OpenArchive(); // for this only
-		}
-		const auto begin = NowNs();
-		for (MTLRenderPipelineDescriptor* d in adds) {
+		// A new one each time. macOS 27.2 often cannot write one that was read from a file and added
+		// to: "expecting 'fragment' stage in pipeline no. ..".
+		NSError*             error   = nil;
+		id<MTLBinaryArchive> archive = [Device() newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
+		const auto           begin   = NowNs();
+		for (MTLRenderPipelineDescriptor* d in all) {
 			if (NowNs() - begin > 5000000000ull) {
-				break; // (the rest is in the journal)
+				PSM_LOG("pipeline archive not written: too long"); // (what it was about stays in the journal)
+				return;
 			}
 			[archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
 		}
-		NSError*          error     = nil;
-		NSURL*            temporary = [s.archive_url URLByAppendingPathExtension:[NSString stringWithFormat:@"tmp%d", getpid()]];
+		NSURL* temporary = [s.archive_url URLByAppendingPathExtension:[NSString stringWithFormat:@"tmp%d", getpid()]];
 		if (![archive serializeToURL:temporary error:&error]) {
 			PSM_LOG("pipeline archive not written: %s", error.localizedDescription.UTF8String);
-			std::lock_guard lock(s.mutex);
-			[s.archive_adds addObjectsFromArray:adds]; // again at the next save
 		} else if (::rename(temporary.path.fileSystemRepresentation, s.archive_url.path.fileSystemRepresentation) != 0) {
 			PSM_LOG("pipeline archive not replaced");
 		}
@@ -619,10 +634,6 @@ void SavePipelines() {
 
 void ShutdownPipelines() {
 	auto& s = S();
-	if (s.queue != nullptr) {
-		dispatch_barrier_sync(s.queue, ^{
-		});
-	}
 	for (const auto& [key, entry]: s.pipelines) {
 		if (entry->record_key != 0 && entry->uses != 0) {
 			Cache::UseRecord(entry->record_key, entry->uses);

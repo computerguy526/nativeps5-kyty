@@ -26,6 +26,10 @@
 #include "graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h"
 #include "psm_test.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <unistd.h>
 #include <vector>
 
 namespace Guest {
@@ -55,6 +59,9 @@ Psm::Program*      g_program  = nullptr;
 Psm::ShaderModule* g_module   = nullptr;
 IR::ResourceSnapshot g_resources;
 bool                 g_has_program = true;
+std::atomic<uint32_t> g_build_ms {0}; // how long a kernel takes to build
+// Before the first dispatch reads it.
+const int g_skip = setenv("NPS5_PSM_COMPUTE_SKIP", "1", 1);
 } // namespace
 
 // --- recompiler stand-ins -------------------------------------------------------------------------
@@ -103,8 +110,9 @@ const Program* GetProgram(const ShaderParams&, ShaderComputeInputInfo& input, St
 	input.stage    = {&g_program->info, &prep.resources};
 	return g_program;
 }
-ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool, uint32_t, uint64_t,
+ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool wait, uint32_t, uint64_t,
                               uint64_t) {
+	if (wait) usleep(g_build_ms.load() * 1000u); // (on a building thread)
 	return g_module;
 }
 ViewUse ViewUseOf(const IR::ImageResource&) {
@@ -162,6 +170,7 @@ uint64_t Prefill(const IR::CompiledShaderInfo&, uint32_t, uint64_t) { return 0; 
 bool StandIn(const IR::CompiledShaderInfo&, uint32_t, const uint32_t*, const ViewUse&, TextureRef&) { return false; }
 } // namespace Fills
 void NoteEndReason(EndReason) {}
+void NoteGuestFlush() {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
@@ -234,6 +243,9 @@ void RemoveResident(id<MTLAllocation>) {}
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && size <= Bytes && address - Base <= Bytes - size;
 }
+uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
+	return address >= Base && address < Base + Bytes ? std::min(size, Base + Bytes - address) : 0;
+}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
@@ -259,6 +271,9 @@ id<MTLBuffer> BdaPageTable() {
 }
 id<MTLBuffer> BdaFaultBuffer() {
 	return g_null;
+}
+uint32_t BackPointer(uint64_t, uint64_t) {
+	return 0;
 }
 UploadRef Alloc(uint64_t size, uint64_t) {
 	id<MTLBuffer> b = [PsmTest::Device() newBufferWithLength:size options:MTLResourceStorageModeShared];
@@ -585,6 +600,125 @@ PSM_TEST(missing_program_skips) {
 	Sync::WaitIdle();
 	PSM_EQ(Runs(), 0u);
 	PSM_CHECK(Compute::GetStats().no_program >= 1);
+}
+
+namespace {
+// A program of its own: its kernel is not built yet.
+void NewProgram() {
+	auto* program  = new Program;
+	program->stage = ShaderType::Compute;
+	program->info  = g_program->info;
+	g_program      = program;
+}
+void NextFrame() { GetCounters().presents.fetch_add(1); }
+} // namespace
+
+// A kernel is built on another thread; what it writes cannot be told to be replaceable: it waits.
+PSM_TEST(a_dispatch_waits_for_its_kernel) {
+	if (!Start()) return;
+	Reset(1024, 4096, 256);
+	NewProgram();
+	g_build_ms        = 120;
+	const auto before = Compute::GetStats();
+	Compute::Dispatch(g_context, g_shaders, Direct(1));
+	g_build_ms       = 0;
+	const auto after = Compute::GetStats();
+	PSM_EQ(after.dispatches - before.dispatches, uint64_t {1});
+	PSM_EQ(after.left_out - before.left_out, uint64_t {0});
+	PSM_CHECK(after.wait_ns - before.wait_ns >= 100'000'000u && after.wait_ns - before.wait_ns < 5'000'000'000u);
+	Compute::Dispatch(g_context, g_shaders, Direct(1)); // built now
+	PSM_EQ(Compute::GetStats().wait_ns, after.wait_ns);
+	Sync::WaitIdle();
+	PSM_EQ(Runs(), 2u);
+	PSM_EQ(*Word(4096), 1110u);
+}
+
+// With NPS5_PSM_COMPUTE_SKIP=1: a kernel that only writes a large picture which is made every frame is
+// left out of the frame; the same kernel waits when the picture is new, small, or a draw's target too.
+PSM_TEST(a_picture_of_every_frame_goes_without_its_dispatch) {
+	if (!Start()) return;
+	auto* const real_module = g_module;
+	auto* const real        = g_program;
+	g_module                = new ShaderModule;
+	g_module->stage         = ShaderType::Compute;
+	g_module->key           = 77;
+	g_module->library       = PsmTest::Library(@"#include <metal_stdlib>\nkernel void main0() {}\n");
+	g_module->function      = [g_module->library newFunctionWithName:@"main0"];
+	g_module->state         = ShaderState::Ready;
+	const auto picture      = [&](uint32_t address, uint32_t width, uint32_t height) {
+		ShaderRecompiler::IR::DescriptorValue t;
+		t.dword_count         = 8;
+		t.dwords[0]           = address;
+		t.dwords[1]           = ((width - 1u) & 3u) << 30u;
+		t.dwords[2]           = ((width - 1u) >> 2u) | ((height - 1u) << 14u);
+		g_resources           = {};
+		g_resources.user_data = {0, 0, 0, 0};
+		g_resources.images    = {t};
+	};
+	const auto program = [&] {
+		auto* p                = new Program;
+		p->stage               = ShaderType::Compute;
+		p->info.stage          = ShaderType::Compute;
+		p->info.shader_hash    = 0x5678;
+		p->info.info.images.resize(1);
+		p->info.info.images[0].written = true;
+		g_program              = p;
+	};
+	const auto frames = [&](uint32_t n) { // of an earlier kernel that makes the picture
+		program();
+		for (uint32_t i = 0; i < n; i++) {
+			NextFrame();
+			Compute::Dispatch(g_context, g_shaders, Direct(1));
+		}
+	};
+	// What a dispatch with a kernel that takes 150 ms does: 0 it runs (waiting), 1 it is left out.
+	const auto slow = [&]() -> uint64_t {
+		program();
+		g_build_ms        = 150;
+		const auto before = Compute::GetStats();
+		const auto begin  = std::chrono::steady_clock::now();
+		Compute::Dispatch(g_context, g_shaders, Direct(1));
+		const auto took  = std::chrono::steady_clock::now() - begin;
+		const auto after = Compute::GetStats();
+		g_build_ms       = 0;
+		PSM_EQ(after.left_out - before.left_out + after.dispatches - before.dispatches, uint64_t {1});
+		if (after.left_out != before.left_out) PSM_CHECK(took < std::chrono::milliseconds(100)); // (its 6 ms)
+		else PSM_CHECK(took >= std::chrono::milliseconds(140));
+		return after.left_out - before.left_out;
+	};
+	picture(0x1000, 1920, 1080);
+	NextFrame();
+	PSM_EQ(slow(), uint64_t {0}); // a new picture
+	frames(3);
+	NextFrame();
+	PSM_EQ(slow(), uint64_t {1}); // made in each of the last frames
+	for (int i = 0; i < 3; i++) { // and in the next ones, until the kernel is there
+		NextFrame();
+		Compute::Dispatch(g_context, g_shaders, Direct(1));
+	}
+	PSM_CHECK(Compute::GetStats().left_out >= 2);
+	usleep(400'000);
+	const auto ran = Compute::GetStats().dispatches;
+	NextFrame();
+	Compute::Dispatch(g_context, g_shaders, Direct(1));
+	PSM_EQ(Compute::GetStats().dispatches - ran, uint64_t {1});
+	picture(0x2000, 1920, 1080);
+	frames(4);
+	Compute::NoteDrawTarget(uint64_t {0x2000} << 8u); // a draw renders there too
+	NextFrame();
+	PSM_EQ(slow(), uint64_t {0});
+	picture(0x3000, 640, 360);
+	frames(4);
+	NextFrame();
+	PSM_EQ(slow(), uint64_t {0}); // a small one: a lookup table, a probe
+	picture(0x4000, 1920, 1080);
+	frames(4);
+	NextFrame();
+	NextFrame();
+	PSM_EQ(slow(), uint64_t {0}); // not every frame
+	Sync::WaitIdle();
+	g_module  = real_module;
+	g_program = real;
 }
 
 PSM_TEST(dispatches_in_order_see_each_other) {

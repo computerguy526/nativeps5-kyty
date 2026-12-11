@@ -9,11 +9,13 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -325,6 +327,7 @@ struct DrawState {
 	DrawCounters          counters; // EncodeDraw's
 	DrawCounters          prepared; // PrepareDraw's: unsupported, no_target, encode_ns
 	std::vector<uint32_t> guest_indices, fan_indices;
+	std::vector<MeshSegment> mesh_segments; // the runs between a mesh draw's restart markers
 	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
 	std::mutex                             large_mutex;
 	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
@@ -366,6 +369,8 @@ bool WaitModule(const ShaderModule* module, int64_t wait_ns) {
 		auto&          d     = D();
 		const uint64_t begin = NowNs();
 		// Built until then, or Metal's compiler is gone: nothing more to wait for.
+		Jobs::WaitScope waiting;
+		RaiseShaderModule(module);
 		const uint64_t limit = wait_ns < 0 ? uint64_t {30} * 1000000000u : static_cast<uint64_t>(wait_ns);
 		while (pending() && NowNs() - begin < limit) {
 			usleep(100);
@@ -679,6 +684,17 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			(void)Memory::Read(b.addr, head, sizeof(head));
 			add(" | in%d %llx %ux%u/%u [%g %g %g]", i, static_cast<ULL>(b.addr), b.stride,
 			    b.num_records, b.fetch_index, head[0], head[1], head[2]);
+		}
+	}
+	// The pixel stage's textures: address, guest format, size, mips.
+	if (ps && d.pixel_slot.prep.program != nullptr) {
+		const auto& images = d.pixel_slot.prep.resources.images;
+		for (size_t i = 0; i < images.size() && i < 10; i++) {
+			ShaderTextureResource t;
+			std::memcpy(t.fields, images[i].dwords.data(), sizeof(t.fields));
+			add(" | t%zu %llx f%u %ux%u l%u-%u", i, static_cast<ULL>(t.Base40()),
+			    static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, t.BaseLevel(),
+			    t.LastLevel());
 		}
 	}
 	PSM_LOG("%s", text);
@@ -1197,10 +1213,18 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;
 	// How long this draw may wait, in ns (< 0: until it is built).
-	Budget().NoteTarget(pass.color_mask != 0
-	                        ? pass.color[std::countr_zero(pass.color_mask)].surface.address
-	                        : pass.depth.surface.address,
-	                    d.frame);
+	const bool other_target = Budget().NoteTarget(
+	    pass.color_mask != 0 ? pass.color[std::countr_zero(pass.color_mask)].surface.address
+	                         : pass.depth.surface.address,
+	    d.frame);
+	if (other_target && Compute::SkipsDispatches()) [[unlikely]] {
+		for (uint32_t mask = pass.color_mask; mask != 0; mask &= mask - 1u) {
+			Compute::NoteDrawTarget(pass.color[std::countr_zero(mask)].surface.address);
+		}
+		if (pass.depth.bound) {
+			Compute::NoteDrawTarget(pass.depth.surface.address);
+		}
+	}
 	const bool must_wait = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0);
 	const auto wait_ns   = [&]() -> int64_t {
 		if (FixedWaitMs() != NoFixedWait) {
@@ -1314,6 +1338,24 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		d.counters.unsupported++;
 		return true;
 	}
+	// A strip with restart markers for a mesh shader: its runs.
+	d.mesh_segments.clear();
+	// NPS5_PSM_MESH_RESTART=1 besides the word, which every title's preset has: off until a game ran with
+	// it (it reads the indices of each such draw on the CPU).
+	static const bool mesh_restart =
+	    EnvBool("KYTY_MESH_RESTART", false) && EnvBool("NPS5_PSM_MESH_RESTART", false);
+	if (mesh && indexed && !indirect && mesh_restart) {
+		const uint32_t size = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
+		const auto     marker = RestartMarker(ucfg.GetPrimitiveResetControl(), ctx.GetPrimitiveResetIndex(),
+		                                      ucfg.GetPrimType(), size);
+		if (marker.has_value() && ReadGuestIndices(args.index_addr, args.index_count,
+		                                           args.index_type, d.guest_indices)) {
+			SplitAtMarkers(d.guest_indices, *marker, vertex_info.mesh, d.mesh_segments);
+			if (d.mesh_segments.empty()) {
+				return true; // markers only
+			}
+		}
+	}
 
 	profile.Mark(Lap::Modules);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
@@ -1360,9 +1402,6 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	uint32_t          draw_count = args.index_count;
 	Memory::BufferRef arguments;
 	const auto        bind_inputs = [&]() -> bool {
-		key = {};
-		std::fill(std::begin(vertex_views), std::end(vertex_views), BufferView {});
-		index = {};
 		if (!mesh && !BindVertexInput(vertex_info, *vertex_module, key, vertex_views)) {
 			d.counters.unsupported++;
 			return false;
@@ -1410,6 +1449,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (const auto tick = Memory::TakeUnorderedTick(); tick != 0 && !Sync::IsFree(tick)) [[unlikely]] {
 		Sync::Wait(tick, Sync::WaitReason::CpuRead);
 		resolve_again();
+		key = {};
+		std::fill(std::begin(vertex_views), std::end(vertex_views), BufferView {});
+		index = {};
 		if (!bind_inputs()) {
 			return true;
 		}
@@ -1556,6 +1598,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	// The pass.
 	profile.Mark(Lap::Pipeline);
+	// A vertex stage that samples what an earlier pass drew: its pass has to wait for that one.
+	if (vertex_bind.reads_images && Sync::VertexSamples(vertex_bind.images_mark)) {
+		NoteVertexSplit(pass);
+		EndPass(EndReason::Barrier);
+	}
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
 	profile.Mark(Lap::Pass);
@@ -1661,6 +1708,15 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
 			                                                            threads[2])];
 			d.counters.indirect_draws++;
+		} else if (!d.mesh_segments.empty()) {
+			for (const auto& segment: d.mesh_segments) {
+				MeshDraw part = mesh_draw;
+				part.count    = segment.count;
+				part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
+				MeshPush(part, push, vertex_info.mesh.split_groups != 0);
+				[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+				EncodeMesh(encoder, vertex_info.mesh, part, vertex_module->refl.workgroup);
+			}
 		} else {
 			EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
 		}

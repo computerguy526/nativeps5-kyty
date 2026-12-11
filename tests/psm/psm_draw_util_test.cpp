@@ -203,6 +203,61 @@ PSM_TEST(old_addresses_make_room) {
 	PSM_CHECK(table.Refused() > 900);
 }
 
+// Which dispatches a frame can do without while their kernel is built.
+PSM_TEST(a_dispatch_is_left_out_only_when_its_picture_comes_back_every_frame) {
+	KernelBudget budget(6'000'000);
+	PSM_CHECK(!budget.EveryFrame(1, 7, 10)); // never written
+	for (uint64_t frame = 10; frame < 13; frame++) {
+		budget.NoteWrite(1, 7, frame);
+		budget.NoteWrite(1, 7, frame); // (twice a frame)
+	}
+	PSM_CHECK(!budget.EveryFrame(1, 7, 13)); // three frames
+	budget.NoteWrite(1, 7, 13);
+	PSM_CHECK(budget.EveryFrame(1, 7, 13) && budget.EveryFrame(1, 7, 14));
+	PSM_CHECK(!budget.EveryFrame(1, 8, 14)); // another size or format
+	PSM_CHECK(!budget.EveryFrame(2, 7, 14)); // elsewhere
+	PSM_CHECK(!budget.EveryFrame(1, 7, 15)); // a frame without it: it is not made every frame
+	// Asked for and left out counts as written: it may stay out for some frames.
+	budget.NoteWrite(1, 7, 14);
+	PSM_CHECK(budget.EveryFrame(1, 7, 15));
+	budget.NoteWrite(1, 7, 16);
+	PSM_CHECK(!budget.EveryFrame(1, 7, 16));
+}
+
+PSM_TEST(pictures_that_share_memory_are_never_left_out) {
+	KernelBudget budget(6'000'000);
+	for (uint64_t frame = 0; frame < 20; frame++) { // two surfaces in one place, each every frame
+		budget.NoteWrite(1, 7, frame);
+		PSM_CHECK(!budget.EveryFrame(1, 8, frame));
+		budget.NoteWrite(1, 8, frame);
+		PSM_CHECK(!budget.EveryFrame(1, 7, frame));
+	}
+	for (uint64_t frame = 0; frame < 20; frame++) { // a dispatch's picture, and a draw's target
+		budget.NoteWrite(2, 7, frame);
+		budget.NoteWrite(2, KernelBudget::AnyDraw, frame);
+		PSM_CHECK(!budget.EveryFrame(2, 7, frame));
+		PSM_CHECK(!budget.EveryFrame(2, KernelBudget::AnyDraw, frame));
+	}
+}
+
+PSM_TEST(a_frame_waits_for_dispatches_within_its_budget) {
+	KernelBudget budget(6'000'000);
+	PSM_CHECK(budget.RemainingNs(1) == 6'000'000);
+	budget.Spend(1, 4'000'000);
+	PSM_CHECK(budget.RemainingNs(1) == 2'000'000);
+	budget.Spend(1, 40'000'000); // one that had to wait
+	PSM_CHECK(budget.RemainingNs(1) == 0);
+	PSM_CHECK(budget.RemainingNs(2) == 6'000'000); // the next frame
+	budget.Spend(2, 1'000'000);
+	PSM_CHECK(budget.RemainingNs(2) == 5'000'000);
+}
+
+PSM_TEST(a_target_is_noted_once_a_frame) {
+	PipelineBudget budget(6'000'000);
+	PSM_CHECK(budget.NoteTarget(1, 1) && !budget.NoteTarget(1, 1));
+	PSM_CHECK(budget.NoteTarget(2, 1) && budget.NoteTarget(1, 1) && budget.NoteTarget(1, 2));
+}
+
 PSM_TEST(a_converted_record_becomes_a_direct_draw) {
 	DrawArgs indirect, direct;
 	indirect.kind       = DrawArgs::Kind::IndexedIndirect;

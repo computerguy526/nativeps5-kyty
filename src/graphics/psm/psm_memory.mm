@@ -21,6 +21,7 @@
 
 #ifndef PSM_MEMORY_TESTS
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/gpuTouchedPages.h"
 #include "kernel/memory.h"
 #endif
 
@@ -514,6 +515,11 @@ std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
 
 std::atomic<uint64_t> g_any_write_tick {0}; // MarkGpuWrittenAnywhere
 std::atomic<uint64_t> g_unordered_tick {0}; // TakeUnorderedTick
+// NPS5_PSM_TOUCHED=1 (off): the front end's parser (KYTY_CP_SEQ=1, every title's preset) learns which pages
+// the GPU writes (gpuTouchedPages.h). It parses ahead and reads register tables and command bytes of other
+// pages at once; without the marks that is all of them, so tables a shader writes are read one frame old.
+// A page's very first write is still missed, as in the Vulkan renderer.
+bool g_touched = false;
 
 // The newest uncompleted tick that may write part of [lo, hi), 0 when none.
 uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
@@ -1050,6 +1056,11 @@ void MarkGpuWritten(uint64_t address, uint64_t size) {
 
 	const uint64_t tick = Tick();
 	const uint64_t hi   = size < AddressLimit - address ? address + size : AddressLimit;
+#ifndef PSM_MEMORY_TESTS
+	if (g_touched) {
+		Graphics::GpuTouched::NoteTransition(address, hi, Graphics::GpuTouched::DiagSource::BufferDirtyAdd);
+	}
+#endif
 	const Guard    lock(g_pending_lock);
 	PrunePending(DoneTick());
 	MarkPages(address, hi, tick);
@@ -1158,6 +1169,7 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g_quick_resolve.store(EnvOn("NPS5_PSM_QUICK_RESOLVE", false), std::memory_order_relaxed);
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
 	if (g_bda_eager) g_resident_frames = 0; // it maps memory on suspicion: idle says nothing
+	g_touched    = EnvOn("NPS5_PSM_TOUCHED", false);
 	g_bda_max    = EnvMb("NPS5_PSM_BDA_MAX_MB", 6144);
 	g_max_window = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_WINDOW_MB", 1024), device.maxBufferLength);
 	g_max_union  = std::min<uint64_t>(EnvMb("NPS5_PSM_MAX_UNION_MB", 4096), device.maxBufferLength);
@@ -1544,6 +1556,37 @@ id<MTLBuffer> BdaFaultBuffer() {
 		AddResident(g_bda_fault, ResidencyClass::Static);
 	}
 	return g_bda_fault;
+}
+
+uint32_t BackPointer(uint64_t address, uint64_t size) {
+	if (address == 0 || size == 0 || address >= AddressLimit) return 0;
+	const uint64_t hi   = size < AddressLimit - address ? address + size : AddressLimit;
+	uint32_t       made = 0;
+	const Guard    lock(g_win_lock);
+	for (uint64_t at = Down(address, HostPage); at < hi;) {
+		uint64_t base = 0, end = 0;
+		if (!FindRun(at, base, end)) {
+			at += HostPage;
+			continue;
+		}
+		const uint64_t stop = std::min(end, hi);
+		for (uint64_t slot = at >> SlotBits; slot <= (stop - 1) >> SlotBits; slot++) {
+			SetBit(g_bda_used, slot);
+		}
+		if (HasGaps(at, stop)) {
+			MapGaps(at, stop);
+			made++;
+			if (static uint32_t logged = 0; logged < 16) {
+				logged++;
+				std::fprintf(stderr,
+				             "[psm] memory: guest 0x%llx+0x%llx put into the page table before a shader "
+				             "reads it through a pointer\n",
+				             at, stop - at);
+			}
+		}
+		at = stop;
+	}
+	return made;
 }
 
 // === residency ===================================================================================

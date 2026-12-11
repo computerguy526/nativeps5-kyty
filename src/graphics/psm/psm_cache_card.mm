@@ -1,9 +1,11 @@
-// psmetal: the "PREPARING SHADERS" card (psm_cache_prepare.h): Core Animation layers over the Metal
-// layer, so it shows while the game presents nothing, costs its frames nothing and is in no frame
-// dump. Main thread; shown after 300 ms of preparing, gone when it ends.
+// psmetal: the card (psm_cache_prepare.h): Core Animation layers over the Metal layer, so it shows
+// while the game presents nothing, costs its frames nothing and is in no frame dump. Main thread;
+// "PREPARING SHADERS" after 300 ms of that, "COMPILING SHADERS" while the game waits for builds
+// (psm_jobs.h CardRule).
 
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_jobs.h"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -18,6 +20,8 @@ struct Card {
 	CALayer*          bar   = nil;
 	CATextLayer*      text  = nil;
 	int               ticks = 0;
+	uint64_t          built = 0; // by the pool, before the card
+	Jobs::CardRule    rule;
 };
 
 Card& C() {
@@ -54,24 +58,40 @@ void Build(CAMetalLayer* over) {
 void Tick() {
 	auto&         c    = C();
 	uint64_t      done = 0, total = 0;
-	const bool    running = PrepareProgress(done, total);
-	CAMetalLayer* over    = Layer();
+	const bool    preparing = PrepareProgress(done, total);
+	const bool    compiling = c.rule.Tick(Jobs::TheWaits().TotalNs()) && !preparing;
+	CAMetalLayer* over      = Layer();
 	c.ticks++;
+	if (!preparing && !compiling) {
+		if (c.box != nil) {
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			[c.box removeFromSuperlayer];
+			[CATransaction commit];
+			c.box = nil;
+		}
+		return;
+	}
+	if (over == nil || c.ticks < 3) {
+		return;
+	}
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
-	if (!running) {
-		[c.box removeFromSuperlayer];
-		c.box = nil;
-		dispatch_source_cancel(c.timer);
-		c.timer = nil;
-	} else if (over != nil && c.ticks >= 3) {
-		if (c.box == nil) {
-			Build(over);
-		}
-		c.box.frame   = CGRectMake(24, 24, Width, Height);
-		c.text.string = [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu", done, total];
-		c.bar.frame   = CGRectMake(0, 0, (Width - 2 * Margin) * (total != 0 ? double(done) / double(total) : 1.0), 5);
+	if (c.box == nil) {
+		Build(over);
+		c.built = Jobs::ThePool().GetCounts().done;
 	}
+	double part = total != 0 ? double(done) / double(total) : 1.0;
+	if (preparing) {
+		c.text.string = [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu", done, total];
+	} else {
+		// (How many more the game will ask for is not known: the bar runs round.)
+		const auto built = Jobs::ThePool().GetCounts().done - c.built;
+		c.text.string    = [NSString stringWithFormat:@"COMPILING SHADERS   %llu", built];
+		part             = double(c.ticks % 20 + 1) / 20.0;
+	}
+	c.box.frame = CGRectMake(24, 24, Width, Height);
+	c.bar.frame = CGRectMake(0, 0, (Width - 2 * Margin) * part, 5);
 	[CATransaction commit];
 }
 

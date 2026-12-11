@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@ struct Attached {
 	bool           sampled = false; // a draw of this pass samples it
 	char           load    = '-';   // pass log: L/C/D
 	uint64_t       bytes   = 0;     // tile <-> memory bytes of a load or a store
+	uint64_t       flush   = 0;     // depth: g_guest_flush at the last draw that wrote it
 };
 
 struct OpenPass {
@@ -69,6 +71,29 @@ __unsafe_unretained id<MTLTexture> g_sampled[32];
 uint32_t                           g_sampled_count = 0;
 uint64_t     g_serial         = 0;
 uint64_t     g_last_key       = 0; // TargetsKey of the pass begun before (pass prediction)
+EndReason    g_last_reason    = EndReason::Other; // why it ended
+// NoteVertexSplit: TargetsKey -> the present until which such a pass waits from its start.
+std::unordered_map<uint64_t, uint64_t> g_vertex_waits;
+
+uint64_t g_guest_flush = 1; // NoteGuestFlush
+
+// NPS5_PSM_DEPTH_FEEDBACK: a draw that samples the depth its own pass writes (soft particles between
+// draws that write depth) ends the pass, so that the depth is in memory: every such turn stores and
+// loads all targets.
+//   0 (default)  always
+//   1  only when the guest flushed since the depth was written: without a flush it cannot rely on it
+//   2  never: the draw reads the depth of the start of the pass (A CHANGE OF THE PICTURE where a soft
+//      particle meets something drawn in the same pass; the depth test itself is right)
+//   3  0, 1 and 2 in turns of 200 presents, to measure them in one run
+// A pass whose draws sampled the depth first may go on with draws that write it (1 to 3): the former
+// read it from memory, which holds the depth of the start of the pass until its end.
+int DepthFeedback() {
+	static const auto mode = static_cast<int>(EnvInt("NPS5_PSM_DEPTH_FEEDBACK", 0));
+	if (mode == 3) [[unlikely]] {
+		return static_cast<int>((GetCounters().presents.load(std::memory_order_relaxed) / 200u) % 3u);
+	}
+	return mode;
+}
 
 // NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
 bool MergeSubset() {
@@ -147,7 +172,8 @@ bool CanContinue(const PassInfo& pass, EndReason& why) {
 		why = EndReason::Clear;
 		return false;
 	}
-	if ((d.depth_write && open.depth.sampled) || (d.stencil_write && open.stencil.sampled)) {
+	if ((d.depth_write && open.depth.sampled && DepthFeedback() == 0) ||
+	    (d.stencil_write && open.stencil.sampled)) {
 		why = EndReason::Feedback;
 		return false;
 	}
@@ -201,6 +227,35 @@ char LoadName(MTLLoadAction action) {
 	return action == MTLLoadActionLoad ? 'L' : action == MTLLoadActionClear ? 'C' : 'D';
 }
 
+// NPS5_PSM_STORE_STATS=1 (off): what is stored and then cleared or covered before anything loads,
+// samples or shows it (the pass line's "wasted"). By texture, levels and slices together.
+bool StoreStats() {
+	static const bool on = EnvBool("NPS5_PSM_STORE_STATS", false);
+	return on;
+}
+struct Stored {
+	uint64_t bytes = 0;
+	bool     used  = true;
+};
+std::unordered_map<const void*, Stored> g_stored;
+
+const void* StoredKey(id<MTLTexture> texture) {
+	id<MTLTexture> parent = texture.parentTexture;
+	return (__bridge const void*)(parent != nil ? parent : texture);
+}
+
+void NoteLoadAction(id<MTLTexture> texture, MTLLoadAction load) {
+	const auto it = g_stored.find(StoredKey(texture));
+	if (it == g_stored.end()) {
+		return;
+	}
+	if (load != MTLLoadActionLoad && !it->second.used) {
+		g_counters.wasted_stores++;
+		g_counters.wasted_bytes += it->second.bytes;
+	}
+	it->second.used = true;
+}
+
 void StoreActions() {
 	id<MTLRenderCommandEncoder> encoder = g_pass.active.encoder;
 	const auto action = [](const Attached& a) {
@@ -209,6 +264,12 @@ void StoreActions() {
 			return MTLStoreActionDontCare;
 		}
 		g_counters.store_bytes += a.bytes;
+		if (StoreStats()) [[unlikely]] {
+			if (g_stored.size() > 4096) {
+				g_stored.clear();
+			}
+			g_stored[StoredKey(a.texture)] = {a.bytes, false};
+		}
 		return MTLStoreActionStore;
 	};
 	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
@@ -258,6 +319,9 @@ void LogPass(const char* reason) {
 
 void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture, uint32_t mip,
                    uint32_t layer, bool volume, MTLLoadAction load) {
+	if (StoreStats()) [[unlikely]] {
+		NoteLoadAction(texture, load);
+	}
 	a.texture = texture;
 	a.level   = mip;
 	if (volume) {
@@ -561,6 +625,7 @@ void MarkDraw(const PassInfo& pass) {
 	if (pass.depth.bound) {
 		if (pass.depth.depth_write) {
 			MarkWritten(g_pass.depth);
+			g_pass.depth.flush = g_guest_flush;
 		}
 		if (pass.depth.stencil_write) {
 			MarkWritten(g_pass.stencil);
@@ -602,11 +667,24 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	// The same targets come back several times a frame; the pass before tells them apart.
 	const auto targets   = TargetsKey(pass);
 	const auto key       = targets ^ (g_last_key * 0x9e3779b97f4a7c15ull);
+	const bool again     = targets == g_last_key;
 	g_last_key           = targets;
 	static PassInfo planned;
 	const bool predicted = PredictPass(pass, key, planned);
 	g_sampled_count      = 0;
-	if (!Begin(predicted ? planned : pass)) {
+	if (!g_vertex_waits.empty()) [[unlikely]] {
+		if (const auto it = g_vertex_waits.find(targets);
+		    it != g_vertex_waits.end() && it->second > GetCounters().presents.load(std::memory_order_relaxed)) {
+			Sync::AskVertexWait();
+		}
+	}
+	const auto loaded = g_counters.load_bytes;
+	const bool begun  = Begin(predicted ? planned : pass);
+	if (again) {
+		g_counters.again[static_cast<int>(g_last_reason)]++;
+		g_counters.again_bytes += g_counters.load_bytes - loaded;
+	}
+	if (!begun) {
 		g_pass = {};
 		return g_pass.active;
 	}
@@ -632,6 +710,7 @@ void EndPass(EndReason reason) {
 		g_pending_reason = EndReason::Other;
 	}
 	g_counters.ends[static_cast<int>(reason)]++;
+	g_last_reason = reason;
 	if (PassLog()) [[unlikely]] {
 		LogPass(kEndNames[static_cast<int>(reason)]);
 	}
@@ -644,6 +723,17 @@ void EndPass(EndReason reason) {
 		follow.misses++;
 	}
 	g_pass = {};
+}
+
+void NoteGuestFlush() {
+	g_guest_flush++;
+}
+
+void NoteVertexSplit(const PassInfo& pass) {
+	if (g_vertex_waits.size() > 256) {
+		g_vertex_waits.clear();
+	}
+	g_vertex_waits[TargetsKey(pass)] = GetCounters().presents.load(std::memory_order_relaxed) + 60;
 }
 
 void NoteEndReason(EndReason reason) {
@@ -683,6 +773,22 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 	MutableTargetCounters().sampled_clears++;
 }
 
+void NoteTextureUsed(id<MTLTexture> texture) {
+	if (texture == nil || !StoreStats()) {
+		return;
+	}
+	if (const auto it = g_stored.find(StoredKey(texture)); it != g_stored.end()) {
+		it->second.used = true;
+	}
+}
+
+void NotePassLog(const char* what) {
+	if (PassLog()) [[unlikely]] {
+		PSM_LOG("pass f%llu -- %s",
+		        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)), what);
+	}
+}
+
 void NoteSampled(id<MTLTexture> base) {
 	if (base == nil) {
 		return;
@@ -692,6 +798,7 @@ void NoteSampled(id<MTLTexture> base) {
 	if (g_sampled_count < 32) {
 		g_sampled[g_sampled_count++] = base;
 	}
+	NoteTextureUsed(base);
 	if (!g_pass.open) {
 		return;
 	}
@@ -709,6 +816,15 @@ void NoteSampled(id<MTLTexture> base) {
 	for (auto* plane: {&g_pass.depth, &g_pass.stencil}) {
 		if (is(*plane)) {
 			if (plane->written) {
+				const bool depth   = plane == &g_pass.depth;
+				const bool flushed = plane->flush != g_guest_flush;
+				if (const auto mode = DepthFeedback(); depth && (mode == 2 || (mode == 1 && !flushed))) {
+					g_counters.depth_kept++;
+					plane->sampled = true;
+					continue;
+				}
+				g_counters.depth_breaks += depth ? 1u : 0u;
+				g_counters.depth_flushed += depth && flushed ? 1u : 0u;
 				MutableTargetCounters().feedback_breaks++;
 				EndPass(EndReason::Feedback);
 				return;
@@ -756,6 +872,19 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
 	       per(now.clears, last.clears), per(now.dont_care, last.dont_care),
 	       per(now.unstored, last.unstored));
+	append(" again %.1f MiB (", per(now.again_bytes, last.again_bytes) / 1048576.0);
+	for (int i = 0; i < static_cast<int>(EndReason::Count); i++) {
+		if (now.again[i] != last.again[i]) {
+			append(" %s %.1f", kEndNames[i], per(now.again[i], last.again[i]));
+		}
+	}
+	append(")");
+	append(" depth read back %.1f (flushed %.1f) kept %.1f", per(now.depth_breaks, last.depth_breaks),
+	       per(now.depth_flushed, last.depth_flushed), per(now.depth_kept, last.depth_kept));
+	if (StoreStats()) {
+		append(" wasted %.1f stores %.1f MiB", per(now.wasted_stores, last.wasted_stores),
+		       per(now.wasted_bytes, last.wasted_bytes) / 1048576.0);
+	}
 	if (now.no_target_draws != last.no_target_draws) {
 		append(" no targets: %.1f passes %.1f draws", per(now.no_target_passes, last.no_target_passes),
 		       per(now.no_target_draws, last.no_target_draws));

@@ -170,8 +170,20 @@ struct Resolver {
 			    IsMetadataRange(base, ref.size)) {
 				const bool uniform = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
 				                     snapshot.uniform_fill.resource == index;
-				NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
-				                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
+				if (static int logged = 0; !dispatch->fill && !uniform && logged < 24) {
+					logged++;
+					PSM_LOG("metadata writer: cs %016llx, %ux%ux%u groups, buffer %u, stride %u x %u",
+					        static_cast<unsigned long long>(info.shader_hash), dispatch->groups[0],
+					        dispatch->groups[1], dispatch->groups[2], index, descriptor.Stride(),
+					        descriptor.NumRecords());
+				}
+				static const bool copies = EnvBool("NPS5_PSM_META_COPY", true);
+				if (copies && !dispatch->fill && !uniform && ReadsMetadata(ref.size)) {
+					NoteMetadataWrite(base, ref.size, true, 0xffffffffu); // a copy: no clear, and none pending
+				} else {
+					NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
+					                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
+				}
 			}
 		} else {
 			Sync::NoteGpuRead(base, ref.size);
@@ -181,6 +193,23 @@ struct Resolver {
 				}
 			}
 		}
+	}
+
+	// Whether the stage reads metadata of about `size` bytes: what it writes to other metadata is a
+	// copy or a conversion of that, not a clear (Kyty's rule: UpdateComputeMetaClears).
+	// NPS5_PSM_META_COPY=0: it counts as one.
+	[[nodiscard]] bool ReadsMetadata(uint64_t size) const {
+		for (size_t i = 0; i < info.info.buffers.size(); i++) {
+			if (info.info.buffers[i].written) {
+				continue;
+			}
+			const auto source = Decode<ShaderBufferResource>(snapshot.buffers[i]);
+			if (source.Base48() != 0 && source.GetSize() <= 2u * size &&
+			    IsMetadataRange(source.Base48(), source.GetSize())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// The guest bytes the stage can write through buffer `index` (the recompiler's write-range
@@ -268,6 +297,7 @@ struct Resolver {
 			}
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
+				out.images_mark  = std::max(out.images_mark, ref.mark);
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
 			}
 			if (Sync::TrackImages() && ref.target && ref.base != nil) {
@@ -348,6 +378,7 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 	out.bindless = table;
 	for (id<MTLTexture> base: targets) {
 		out.reads_images = true;
+		out.images_mark  = UINT64_MAX; // not known
 		NoteSampled(base);
 		if (Sync::TrackImages()) {
 			out.gpu_images.emplace_back(base, MTLResourceUsageRead);
@@ -378,6 +409,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.args           = nil;
 	out.args_offset    = 0;
 	out.reads_images   = false;
+	out.images_mark    = 0;
 	out.null_buffers   = 0;
 	out.unsupported    = 0;
 	out.unknown_access = false;
@@ -557,8 +589,35 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	return true;
 }
 
+// Guest memory the stage reads through pointers that the profile's words name: in the page table
+// before it runs (Settings::Pointers).
+static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
+	static const auto words = Settings::Pointers(std::getenv("KYTY_BACK_ADDRESS_BASES"),
+	                                             std::getenv("KYTY_BACK_ADDRESS_BASES_GFX"),
+	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	if (!words.Any() || !stage) {
+		return;
+	}
+	const auto& resources = *stage.resources;
+	if (const auto bytes = compute ? words.bases : words.draws; bytes != 0) {
+		for (const auto base:
+		     AddressBases::Bases(resources.flattened_srt, stage.program->info.address_bases)) {
+			(void)Memory::BackPointer(base, AddressBases::SpanAfter(base, bytes));
+		}
+	}
+	if (words.tables != 0) {
+		Settings::ForEachTableBase(
+		    resources.user_data, stage.program->user_data_base, [&](uint64_t base) {
+			    (void)Memory::BackPointer(base, Memory::MappedSpan(base, words.tables));
+		    });
+	}
+}
+
 bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
                   const DispatchBind* dispatch) {
+	if (module.refl.uses_bda) {
+		BackPointers(stage, dispatch != nullptr);
+	}
 	// A texture upload or a readback may commit in the middle: the argument block then belongs to
 	// the committed tick, so the stage is resolved again.
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {

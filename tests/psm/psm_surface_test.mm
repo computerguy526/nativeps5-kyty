@@ -148,6 +148,7 @@ void NoteSampled(id<MTLTexture>) {}
 namespace Sync {
 void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 void     NoteGpuWrite(uint64_t, uint64_t) {}
+uint64_t ImageWriteMark() noexcept { return 1; }
 uint64_t CurrentTick() noexcept { return g_tick; }
 uint64_t KnownGpuTick() noexcept { return g_tick - std::min(g_lag, g_tick); }
 void     DeferOperation(Common::UniqueFunction<void>&& op) { op(); }
