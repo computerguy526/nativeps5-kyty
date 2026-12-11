@@ -41,6 +41,7 @@ enum class OpKind : uint16_t {
 	StreamBegin,
 	StreamEnd,
 	LockstepRead, // a guest read the parser could not prove clean, done by the back in order
+	MemSemaphore, // async compute MEM_SEMAPHORE: signal sets / bumps a counter, wait suspends while it is zero (lockstep)
 	Count,
 };
 
@@ -51,6 +52,7 @@ const char* OpKindName(OpKind k) noexcept; // defined inline at the end
 [[nodiscard]] constexpr bool IsLockstep(OpKind k) noexcept {
 	switch (k) {
 		case OpKind::WaitRegMem: case OpKind::WaitFlipDone: case OpKind::Predication: case OpKind::CondExec: case OpKind::Branch:
+		case OpKind::MemSemaphore:
 		case OpKind::LockstepRead: return true;
 		default: return false;
 	}
@@ -141,6 +143,7 @@ struct ReadCheckOp { uint64_t address = 0, size = 0, hash = 0; };
 struct BundleCompactOp { uint32_t user_data[16] {}; };
 struct StreamBeginOp { uint64_t submission = 0; uint32_t queue = 0, reserved = 0; };
 struct StreamEndOp { uint64_t submission = 0, packets = 0; };
+struct MemSemaphoreOp { uint64_t counter_addr = 0; uint32_t signal = 0 /*1 signal, 0 wait*/, write = 0 /*signal: set to 1 instead of +1*/; };
 struct LockstepReadOp { uint64_t address = 0, size = 0, destination = 0; };
 
 template <typename T>
@@ -151,7 +154,7 @@ static_assert(IsPayload<DrawIndexOp> && IsPayload<DrawAutoOp> && IsPayload<DrawI
               IsPayload<WriteDataOp> && IsPayload<ReferenceClockOp> && IsPayload<DmaDataOp> && IsPayload<LodStatsOp> &&
               IsPayload<FlipOp> && IsPayload<WaitRegMemOp> && IsPayload<WaitFlipDoneOp> && IsPayload<DumpConstRamOp> &&
               IsPayload<PredicationOp> && IsPayload<CondExecOp> && IsPayload<BranchOp> && IsPayload<ReadCheckOp> &&
-              IsPayload<BundleCompactOp> && IsPayload<StreamBeginOp> && IsPayload<StreamEndOp> && IsPayload<LockstepReadOp>);
+              IsPayload<BundleCompactOp> && IsPayload<StreamBeginOp> && IsPayload<StreamEndOp> && IsPayload<LockstepReadOp> && IsPayload<MemSemaphoreOp>);
 
 // Payload size of a kind (0 for Count).
 [[nodiscard]] constexpr uint32_t PayloadSize(OpKind k) noexcept {
@@ -180,6 +183,7 @@ static_assert(IsPayload<DrawIndexOp> && IsPayload<DrawAutoOp> && IsPayload<DrawI
 		case OpKind::StreamBegin: return sizeof(StreamBeginOp);
 		case OpKind::StreamEnd: return sizeof(StreamEndOp);
 		case OpKind::LockstepRead: return sizeof(LockstepReadOp);
+		case OpKind::MemSemaphore: return sizeof(MemSemaphoreOp);
 		default: return 0;
 	}
 }
@@ -210,7 +214,7 @@ inline const char* OpKindName(OpKind k) noexcept {
 	static const char* const names[] = {"DrawIndex", "DrawAuto", "DrawIndirect", "DrawIndirectMulti", "DispatchDirect", "DispatchIndirect",
 	    "EndOfPipe", "ReleaseMem", "EventWrite", "WriteData", "ReferenceClock", "DmaData", "LodStats", "Flip", "WaitRegMem",
 	    "WaitFlipDone", "DumpConstRam", "Predication", "CondExec", "Branch", "ReadCheck", "BundleCompact", "StreamBegin", "StreamEnd",
-	    "LockstepRead", "Count"};
+	    "LockstepRead", "MemSemaphore", "Count"};
 	return static_cast<uint32_t>(k) <= static_cast<uint32_t>(OpKind::Count) ? names[static_cast<uint32_t>(k)] : "?";
 }
 
