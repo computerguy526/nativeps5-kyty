@@ -76,9 +76,10 @@ void NoteShader(uint64_t guest_hash) noexcept;
 // A family that has no row gets the least of every column. 1500 / 3000 were the limits of all of them until 2026-12-11;
 // no row is above those.
 //   7-9   M1 to M4. A compute job on an M4 Pro was ended by the SYSTEM between 0.4 and 1.4 s after the last good frame, so
-//         1500 / 3000 is too late there. 750 / 1500: half of that. A stall of 1.5 s has never been seen in a clean run
-//         on an M4 Pro (16 runs and a play of 26 minutes: the old stop at 1500 never spoke), so leaving then ends nothing
-//         that would have gone on. Whether it is soon enough is what tests/psm/gpu_ladder.mm measures.
+//         1500 / 3000 is too late there. 750 / 1500, half of that, is NOT PROVEN ON THE M4: nobody has measured how long the
+//         system waits there, and it was faster than 1.5 s once. All that is known: a stall of 1.5 s has never been seen in
+//         a clean run on an M4 Pro (16 runs and a play of 26 minutes: the old stop at 1500 never spoke), so leaving then ends
+//         nothing that would have gone on.
 //   10    M5: stalls over 1.5 s went on by themselves.
 //   11    M6: compute jobs of 2 s came back, and endless ones ran until the guard left at 3 s without a report of the system.
 struct StallLimits {
@@ -93,6 +94,8 @@ inline constexpr FamilyLimits StallTable[] = {
     {7, {750, 1500}}, {8, {750, 1500}}, {9, {750, 1500}}, {10, {1500, 3000}}, {11, {1500, 3000}},
 };
 [[nodiscard]] StallLimits StallLimitsOf(int family) noexcept;
+// Work longer than the limits has been seen to come back on that family: the guard is the first to act there.
+[[nodiscard]] constexpr bool StallLimitsProven(int family) noexcept { return family == 10 || family == 11; }
 // The longest time (so far) in which no command buffer came back while one was out, in ms (no lock).
 [[nodiscard]] uint64_t LongestStallMs() noexcept;
 

@@ -1,0 +1,121 @@
+// The bounds on kernels' loops in the generated text (psm_spirv.h, NPS5_PSM_BOUNDS) and the count of those that ran out
+// (NPS5_PSM_LOOP_COUNT, psm_loops.h). The converter alone: no GPU. Made-up programs.
+// psm-src: src/graphics/psm/psm_spirv.cpp
+// psm-flags: -I/opt/homebrew/opt/spirv-cross/include -DXXH_INLINE_ALL
+// psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_loops.h"
+#include "graphics/psm/psm_spirv.h"
+
+#include "psm_shader_spv.inc"
+#include "psm_test.h"
+
+#include <string>
+
+using namespace Libs::Graphics;
+using namespace Libs::Graphics::Psm;
+
+namespace {
+
+size_t Count(const std::string& text, const std::string& part) {
+	size_t n = 0;
+	for (size_t at = 0; (at = text.find(part, at)) != std::string::npos; at += part.size()) n++;
+	return n;
+}
+bool Has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+std::string Text(std::span<const uint32_t> spirv, uint32_t flags, ShaderType stage = ShaderType::Compute) {
+	const auto r = SpirvToMsl(spirv, stage, flags);
+	PSM_CHECK(r.ok);
+	return r.msl;
+}
+
+constexpr const char* Say = "psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);";
+
+} // namespace
+
+PSM_TEST(the_bounds_are_off_by_default) {
+	PSM_CHECK(!BoundsDefault);
+	PSM_CHECK((ShaderFlagBounds & ((ShaderOptDefault & ShaderOptMask) << ShaderOptShift)) == 0);
+	// One word for the three bits of NPS5_PSM_SHADER_OPT.
+	PSM_CHECK(ShaderFlagBounds == (65536u + 131072u + 262144u) << ShaderOptShift);
+	// The count is none of them: its flag cannot be asked for there.
+	PSM_CHECK((ShaderFlagLoopCount & (ShaderOptMask << ShaderOptShift)) == 0);
+	const auto plain = Text(LoopComp, 0);
+	for (const char* part: {"psm_loops_ended", "psm_loop_hits", "psm_dispatch_record", "psm_retry"}) PSM_CHECK(!Has(plain, part));
+}
+
+PSM_TEST(a_kernel_with_all_bounds) {
+	const auto loop = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagBounds);
+	PSM_CHECK(loop.ok && loop.refl.loop_words != 0);
+	PSM_CHECK(Has(loop.msl, "u, psm_dispatch_record.w);"));
+	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, ShaderFlagBounds);
+	PSM_CHECK(swap.ok && Has(swap.msl, "uint psm_retry = 1024u;"));
+	// Only kernels have them: a picture's programs keep their texts (and what was built of those).
+	PSM_CHECK(Text(LoopComp, ShaderFlagBounds & ~ShaderFlagSwapCap, ShaderType::Vertex) == Text(LoopComp, 0, ShaderType::Vertex));
+	PSM_CHECK(Text(LoopComp, ShaderFlagLoopCount, ShaderType::Vertex) == Text(LoopComp, 0, ShaderType::Vertex));
+}
+
+PSM_TEST(each_thread_says_how_its_loops_ended) {
+	for (const uint32_t bounds: {0u, uint32_t {ShaderFlagBounds}, uint32_t {ShaderFlagDispatchBudget | ShaderFlagLoopExit}}) {
+		const auto without = Text(LoopComp, bounds), with = Text(LoopComp, bounds | ShaderFlagLoopCount);
+		PSM_CHECK(Has(with, "kernel void main0(device atomic_uint* psm_loop_hits [[buffer(2)]], "));
+		PSM_CHECK(Count(with, "const uint psm_budget_given = psm_budget;") == 1);
+		// At the end of the entry point, once more for each return in it, and nowhere in the functions it calls.
+		PSM_CHECK(Count(with, Say) == 1 + Count(without.substr(without.find("main0(")), "return;"));
+		PSM_CHECK(with.find(Say) > with.find(" main0("));
+		// Nothing else is another one: without what was added it is the text without the flag.
+		PSM_CHECK(Count(with, "psm_budget--") == Count(without, "psm_budget--") && Count(with, "psm_budget == 0u") == Count(without, "psm_budget == 0u") + Count(with, Say));
+	}
+	// The dispatch's budget is taken first: what is counted as used is of that one.
+	const auto both = Text(LoopComp, ShaderFlagBounds | ShaderFlagLoopCount);
+	PSM_CHECK(both.find("psm_dispatch_record.w);") < both.find("psm_budget_given = psm_budget"));
+	// A kernel without loops is not touched. With a budget for each nest of loops (not a thread's) nothing is said.
+	PSM_CHECK(Text(LongComp, ShaderFlagLoopCount) == Text(LongComp, 0));
+	PSM_CHECK(Text(LoopComp, ShaderFlagLoopReset | ShaderFlagLoopCount) == Text(LoopComp, ShaderFlagLoopReset));
+}
+
+PSM_TEST(a_swap_that_gives_up_is_counted) {
+	const auto text = Text(AtomComp, ShaderFlagSwapCap | ShaderFlagLoopCount);
+	PSM_CHECK(Has(text, "if (psm_retry == 0u) { psm_swaps_out++; break; }"));
+	PSM_CHECK(!Has(text, "if (psm_retry == 0u) break;"));
+	PSM_CHECK(Count(text, "uint psm_swaps_out = 0u;") == 1);
+	// Without the cap a swap spends the thread's budget, and that is counted.
+	const auto plain = Text(AtomComp, ShaderFlagLoopCount);
+	PSM_CHECK(Has(plain, Say) && !Has(plain, "psm_swaps_out++"));
+}
+
+PSM_TEST(the_step_by_itself) {
+	const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n\n";
+	std::string       text = head + "void f(thread uint& psm_budget)\n{\n    uint psm_retry = 4u;\n    do\n    {\n        if (psm_retry == 0u) break;\n    } while (false);\n    return;\n}\n\n"
+	                        "kernel void main0(constant A& a [[buffer(0)]])\n{\n    uint psm_budget = 8u;\n    if (a.x)\n    {\n        return;\n    }\n    f(psm_budget);\n}\n";
+	uint32_t uncounted = 7;
+	PSM_CHECK(MslLoopCount(text, &uncounted));
+	PSM_CHECK(Count(text, Say) == 2); // the return and the end
+	PSM_CHECK(Has(text, "        psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);\n        return;\n"));
+	PSM_CHECK(text.ends_with("    f(psm_budget);\n    " + std::string(Say) + "\n}\n"));
+	PSM_CHECK(Count(text, "if (psm_retry == 0u) break;") == 1 && uncounted == 1); // (a function's: it is said that it is not seen)
+	// Not the expected form: the text stays.
+	for (std::string other: {std::string("kernel void main0(constant A& a [[buffer(0)]])\n{\n    uint psm_budget = 8u;\n}\n"), // no "using namespace"
+	                         head + "kernel void main0(constant A& a [[buffer(0)]])\n{\n    a.x;\n}\n",                          // no budget
+	                         head + "kernel void main0()\n{\n    uint psm_budget = 8u;\n}\n",                                    // nothing bound
+	                         std::string()}) {
+		const auto before = other;
+		PSM_CHECK(!MslLoopCount(other) && other == before);
+	}
+}
+
+PSM_TEST(the_bound_of_a_dispatch) {
+	namespace C = Compute;
+	// Threads x iterations x words stay within the work; small dispatches keep the converter's own budget.
+	PSM_CHECK(C::DefaultDispatchWork == uint64_t {1} << 43u);
+	PSM_CHECK(C::DispatchLoopBudget(64, 64, 4096, C::DefaultDispatchWork) > C::SharedLoopBudget);
+	const uint32_t full = C::DispatchLoopBudget(130560, 64, 4096, C::DefaultDispatchWork); // a 4K picture
+	PSM_CHECK(full >= 200 && uint64_t {full} * 130560 * 64 * 4096 <= C::DefaultDispatchWork);
+	PSM_CHECK(C::DispatchLoopBudget(1u << 22u, 1024, 1u << 20u, C::DefaultDispatchWork) == 1);
+	// The sized one: never under 1,024 iterations, never over the converter's own.
+	PSM_CHECK(SizedComputeBudget(0) == 262144 && SizedComputeBudget(1) == 262144 && SizedComputeBudget(1u << 30u) == 1024);
+	PSM_CHECK(SizedComputeBudget(8192) == 8192);
+}
+
+PSM_TEST_MAIN()

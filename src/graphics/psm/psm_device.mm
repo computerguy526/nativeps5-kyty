@@ -27,6 +27,7 @@
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_stage.h"
+#include "graphics/psm/psm_stubs.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_target_internal.h"
@@ -334,7 +335,7 @@ void PerfLine() {
 		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu (gpu-side %llu) loop_budget_cut=%llu (gpu-side %llu) "
 		             "no_program=%llu no_pipeline=%llu pipelines=%llu | shaders requested=%llu "
 		             "ready=%llu failed=%llu pending=%llu disk=%llu | programs translated=%llu "
-		             "refused=%llu materialize_failed=%llu | rt_budget_out=%u\n",
+		             "refused=%llu materialize_failed=%llu | rt_budget_out=%u | gpu_longest_stall=%llums stubs_missing=%llu (calls %llu)\n",
 		             (unsigned long long)compute.dispatches, (unsigned long long)compute.indirect,
 		             (unsigned long long)compute.skipped_zero, (unsigned long long)compute.refused,
 		             (unsigned long long)compute.gpu_refused, (unsigned long long)compute.budget_cut,
@@ -350,7 +351,12 @@ void PerfLine() {
 		             // (their rays then miss) in GDS dword end-2.
 		             Sync::GdsData() != nullptr
 		                 ? reinterpret_cast<const uint32_t*>(Sync::GdsData())[16382]
-		                 : 0u);
+		                 : 0u,
+		             (unsigned long long)Guard::LongestStallMs(), (unsigned long long)Stubs::GetCounts().functions,
+		             (unsigned long long)Stubs::GetCounts().calls);
+		for (const auto& text: Compute::LoopReport(6)) {
+			std::fprintf(stderr, "[psm] loops: %s\n", text.c_str());
+		}
 	}
 	std::fprintf(stderr, "[psm] gpu gaps: queued %.1f a frame %.2f ms, late %.1f a frame %.2f ms\n",
 	             g_gpu_gaps.queued.exchange(0) / f, g_gpu_gaps.queued_ns.exchange(0) / 1e6 / f,

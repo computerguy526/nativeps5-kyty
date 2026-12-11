@@ -633,9 +633,10 @@ void Init(id<MTLDevice> device) {
 		const auto pct = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_MEM_PCT", 80), 10, 95));
 		s.mem_limit    = device != nil ? device.recommendedMaxWorkingSetSize / 100 * pct : 0;
 		std::fprintf(stderr,
-		             "[psm] guard: %s, stop %llu ms, exit %llu ms (GPU family %d), device memory limit %llu MiB, learned deny %zu, dir %s\n",
+		             "[psm] guard: %s, stop %llu ms, exit %llu ms (GPU family %d%s), device memory limit %llu MiB, learned deny %zu, dir %s\n",
 		             s.enabled ? "on" : "OFF", static_cast<unsigned long long>(s.stop_ns / Ms),
-		             static_cast<unsigned long long>(s.exit_ns / Ms), s.family, static_cast<unsigned long long>(s.mem_limit >> 20),
+		             static_cast<unsigned long long>(s.exit_ns / Ms), s.family,
+		             StallLimitsProven(s.family) ? "" : ", NOT proven sooner than the system's own limit here", static_cast<unsigned long long>(s.mem_limit >> 20),
 		             s.learned.size(), s.dir.c_str());
 	}
 	if (!s.enabled || EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) return;

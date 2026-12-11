@@ -99,8 +99,18 @@ enum ShaderFlags : uint32_t {
 	// whose .w is the most loop iterations one thread may run, PsmDispatchBudget in psm_compute.h): work / (threads x words
 	// of the largest loop). ShaderReflection::loop_words says the program takes it. Not with ShaderFlagLoopReset.
 	ShaderFlagDispatchBudget = 1u << 26u,
+	// Compute (no bit of NPS5_PSM_SHADER_OPT: NPS5_PSM_LOOP_COUNT, a diagnostic): each thread says at its end whether it used up
+	// its loop budget, and the most iterations of all of them are kept (psm_loops.h), in the uint4 at [[buffer(2)]]. Not with
+	// ShaderFlagLoopReset, where a budget is none of the thread's.
+	ShaderFlagLoopCount = 1u << 27u,
 };
 inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
+inline constexpr uint32_t LoopCountBufferIndex      = 2;
+// NPS5_PSM_BOUNDS=1: every bound on a kernel's loops, whatever NPS5_PSM_SHADER_OPT says (its bits 65536, 131072 and 262144):
+// no loop of a kernel can keep the GPU busy for long. Off until a run of each title with NPS5_PSM_LOOP_COUNT=1 has shown that
+// no thread of it ever runs out (psm_loops.h).
+inline constexpr bool     BoundsDefault    = false;
+inline constexpr uint32_t ShaderFlagBounds = ShaderFlagSizedBudget | ShaderFlagSwapCap | ShaderFlagDispatchBudget;
 // NPS5_PSM_WAVE_ALL's default.
 inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
@@ -219,6 +229,13 @@ void                   SetRayNodeLimit(uint32_t nodes);
 // A step of SpirvToMsl (tests): a new budget in front of every outermost loop of the entry point.
 // Returns the loops found.
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
+
+// ShaderFlagSizedBudget's budget of a kernel whose largest loop has so many words (ShaderReflection::loop_words).
+[[nodiscard]] uint32_t SizedComputeBudget(uint32_t loop_words);
+
+// A step of SpirvToMsl (tests): ShaderFlagLoopCount. False: not the expected form, the text stays. uncounted: the
+// compare-and-swap loops with a cap of their own outside of the entry point, whose end is not seen.
+bool MslLoopCount(std::string& msl, uint32_t* uncounted = nullptr);
 
 // A step of SpirvToMsl (tests): bounds-checked dword reads without a branch. Returns the reads.
 uint32_t MslSelectReads(std::string& msl);

@@ -5,6 +5,8 @@
 // queues) and compute pipelines of the direct Metal renderer.
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -64,11 +66,14 @@ inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 
 // ShaderFlagDispatchBudget (NPS5_PSM_SHADER_OPT bit 262144): the most loop iterations one thread of a dispatch may run, so that
 // threads x iterations x words of the program's largest loop stays within `work`. The simple-loop rate measured on b1 (M6,
-// 12 cores): 3.25e11 thread-iterations a second of a loop of about 45 words = 1.5e13 words a second; 2^41 words is 0.15 s at
-// that rate, 0.3 s on a GPU half as fast (an estimate for the M4 Pro: the system killed one dispatch about 1 s in). A loop
-// that waits on memory or atomics takes several times longer for the same words: this is a bound on loops of the plain kind.
+// 12 cores): 3.25e11 thread-iterations a second of a loop of about 45 words = 1.5e13 words a second; 2^43 words is 0.6 s at
+// that rate, 1.2 s on a GPU half as fast (an estimate for the M4 Pro: the system killed one dispatch about 1 s in). A loop
+// that waits on memory or atomics takes several times longer for the same words: this is a bound on loops of the plain kind,
+// and by itself it does NOT keep every job on an M4 under 1 s.
+// 2^41 would cut real work (full-screen dispatches of kernels with a large loop that hardly runs); whether 2^43 does is what
+// NPS5_PSM_LOOP_COUNT=1 counts (psm_loops.h), and how far it can come down.
 // NPS5_PSM_DISPATCH_WORK overrides (in 2^20 words).
-inline constexpr uint64_t DefaultDispatchWork = uint64_t {1} << 41u;
+inline constexpr uint64_t DefaultDispatchWork = uint64_t {1} << 43u;
 inline constexpr uint32_t UnboundedLoops      = 0xffffffffu;
 [[nodiscard]] inline uint32_t DispatchLoopBudget(uint64_t groups, uint64_t threads_per_group, uint32_t words, uint64_t work) {
 	if (words == 0) {
@@ -89,6 +94,8 @@ struct Stats {
 	uint64_t left_out = 0, wait_ns = 0; // dispatches whose kernel was not built yet; waited for those
 };
 [[nodiscard]] Stats GetStats() noexcept;
+// With NPS5_PSM_LOOP_COUNT=1: whether any bound on loops was reached, since the start (psm_loops.h). Else none.
+[[nodiscard]] std::vector<std::string> LoopReport(size_t most_kernels);
 
 void Shutdown();
 

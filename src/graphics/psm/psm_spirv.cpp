@@ -1282,6 +1282,9 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		    scan.budget_var != 0 && MslDispatchBudget(msl)) {
 			refl.loop_words = std::max<uint32_t>(LoopBodyWords(spirv), 1u);
 		}
+		if ((flags & ShaderFlagLoopCount) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute && scan.budget_var != 0) {
+			MslLoopCount(msl);
+		}
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
 			for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
@@ -1432,6 +1435,63 @@ bool StructMembers(const std::string& msl, const std::string& name, std::vector<
 }
 
 } // namespace
+
+uint32_t SizedComputeBudget(uint32_t loop_words) {
+	return SizedLoopBudget(loop_words, LoopBudgetCompute);
+}
+
+bool MslLoopCount(std::string& msl, uint32_t* uncounted) {
+	const std::string use = "using namespace metal;\n", entry = " main0(", budget = "    uint psm_budget = ";
+	const auto        main = msl.find(entry);
+	const auto        own  = main == std::string::npos ? main : msl.find(budget, main);
+	const auto        line = own == std::string::npos ? own : msl.find('\n', own);
+	const auto        end  = line == std::string::npos ? line : msl.find("\n}", line);
+	if (end == std::string::npos || msl.find(use) == std::string::npos || msl.find(use) > main || msl.compare(main + entry.size(), 1, ")") == 0) {
+		return false;
+	}
+	const std::string say = "psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);\n";
+	std::string       out = msl.substr(0, line + 1) + "    const uint psm_budget_given = psm_budget;\n    uint psm_swaps_out = 0u;\n";
+	const std::string spent = "if (psm_retry == 0u) break;";
+	uint32_t          swaps = 0;
+	for (size_t pos = line + 1; pos <= end; ) { // the entry point's lines
+		const auto             stop   = msl.find('\n', pos);
+		const std::string_view text(msl.data() + pos, stop - pos);
+		const auto             indent = text.find_first_not_of(' ');
+		const auto             body   = indent == std::string_view::npos ? std::string_view() : text.substr(indent);
+		if (body == "return;") {
+			out.append(indent, ' ');
+			out += say;
+		}
+		if (body == spent) {
+			out.append(indent, ' ');
+			out += "if (psm_retry == 0u) { psm_swaps_out++; break; }\n";
+			swaps++;
+		} else {
+			out.append(text);
+			out += "\n";
+		}
+		pos = stop + 1;
+	}
+	out += "    " + say;
+	out += msl.substr(end + 1);
+	if (uncounted != nullptr) {
+		*uncounted = 0;
+		for (size_t at = 0; (at = msl.find(spent, at)) != std::string::npos; at += spent.size()) {
+			(*uncounted)++;
+		}
+		*uncounted -= swaps;
+	}
+	out.insert(main + entry.size(), "device atomic_uint* psm_loop_hits [[buffer(" + std::to_string(LoopCountBufferIndex) + ")]], ");
+	out.insert(out.find(use) + use.size(),
+	           "static inline __attribute__((always_inline)) void psm_loops_ended(device atomic_uint* hits, uint used, bool out, uint swaps)\n"
+	           "{\n"
+	           "    if (out) atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed);\n"
+	           "    if (swaps != 0u) atomic_fetch_add_explicit(hits + 1, swaps, memory_order_relaxed);\n"
+	           "    if (used > atomic_load_explicit(hits + 2, memory_order_relaxed)) atomic_fetch_max_explicit(hits + 2, used, memory_order_relaxed);\n"
+	           "}\n");
+	msl = std::move(out);
+	return true;
+}
 
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total) {
 	const std::string name(LoopBudgetName);

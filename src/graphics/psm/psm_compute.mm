@@ -14,6 +14,7 @@
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_loops.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
@@ -34,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -132,6 +134,7 @@ struct Kernel {
 	Pipeline                   pipeline; // and module: once not Pending
 	const ShaderModule*        module = nullptr;
 	Jobs::Handle               job;
+	uint32_t                   place = UINT32_MAX; // of its loops' count (LoopCounts)
 };
 
 // The ShaderFlags of a program's kernel.
@@ -632,6 +635,53 @@ std::array<uint32_t, 4> DirectBudgetRecord(uint32_t words, const uint32_t counts
 	return record;
 }
 
+// NPS5_PSM_LOOP_COUNT=1 (psm_loops.h): every kernel's text is made with ShaderFlagLoopCount, and counts in a place of its own.
+bool LoopCountOn() {
+	static const bool on = EnvBool("NPS5_PSM_LOOP_COUNT", false);
+	return on;
+}
+
+struct LoopCounts {
+	std::mutex                 mutex;
+	id<MTLBuffer>              buffer = nil; // Loops::Slot for each of:
+	std::vector<Loops::Kernel> kernels;      // ([0]: those that found no place)
+};
+LoopCounts& TheLoopCounts() {
+	static auto* counts = [] {
+		auto* c = new LoopCounts;
+		c->kernels.resize(1);
+		// (Not tracked: every kernel stores there, in no order, and none may wait for another because of it.)
+		c->buffer = [Device() newBufferWithLength:sizeof(Loops::Slot) * Loops::MaxKernels
+		                                  options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+		if (c->buffer != nil) {
+			std::memset(c->buffer.contents, 0, c->buffer.length);
+			c->buffer.label = @"psm loop counts";
+		}
+		return c;
+	}();
+	return *counts;
+}
+
+// A dispatch of the kernel: its place. threads: 0, only the GPU knows. bound: the iterations a thread may run.
+uint32_t NoteLoops(Kernel& kernel, uint64_t hash, uint32_t words, uint64_t threads, uint32_t bound) {
+	auto&            c = TheLoopCounts();
+	std::scoped_lock lock(c.mutex);
+	if (kernel.place == UINT32_MAX) {
+		kernel.place = c.kernels.size() < Loops::MaxKernels ? static_cast<uint32_t>(c.kernels.size()) : 0u;
+		if (kernel.place != 0) {
+			c.kernels.push_back({hash, words});
+		}
+	}
+	auto& known = c.kernels[kernel.place];
+	known.Note(threads, words != 0 ? bound : UINT32_MAX);
+	known.unknown = known.unknown || threads == 0;
+	return kernel.place;
+}
+
+void BindLoopCount(id<MTLComputeCommandEncoder> encoder, uint32_t place) {
+	[encoder setBuffer:TheLoopCounts().buffer offset:sizeof(Loops::Slot) * place atIndex:LoopCountBufferIndex];
+}
+
 void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
 	static uint32_t logged = 0;
 	g_stats.refused++;
@@ -891,6 +941,22 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		NoteDispatch(what);
 	}
 	Guard::NoteShader(program->info.shader_hash);
+	uint32_t loops_place = 0;
+	if (LoopCountOn()) [[unlikely]] {
+		if (TheLoopCounts().buffer == nil) { // (its text counts there)
+			g_stats.refused++;
+			return;
+		}
+		const uint64_t all = gpu_counts ? 0 : uint64_t {counts[0]} * counts[1] * counts[2] * threads;
+		uint32_t       bound = SharedLoopBudget;
+		if ((module.flags & ShaderFlagSizedBudget) != 0 && module.refl.loop_words != 0) {
+			bound = std::min(bound, SizedComputeBudget(module.refl.loop_words));
+		}
+		if (!gpu_counts) {
+			bound = std::min({bound, most_loops, DispatchLoopBudget(uint64_t {counts[0]} * counts[1] * counts[2], threads, module.refl.loop_words, DispatchWork())});
+		}
+		loops_place = NoteLoops(kernel, program->info.shader_hash, module.refl.loop_words, all, bound);
+	}
 	const bool unknown = bindings.unknown_access || module.refl.uses_bda || module.refl.uses_bindless || bindings.shares_memory;
 	// In the middle of a render pass that has no use for what it makes: behind the pass (Sync::HoldDispatch).
 	if (Sync::MayHoldDispatch() && !unknown && !gpu_counts && !timed && !bindings.reads_pointers && bindings.tick == Sync::CurrentTick() &&
@@ -903,11 +969,14 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads, most_loops);
 		Sync::HoldDispatch([held = bindings, state = pipeline->state, group = pipeline->group,
 		                    groups = MTLSizeMake(counts[0], counts[1], counts[2]), push, pushes, record,
-		                    words = module.refl.loop_words](id<MTLComputeCommandEncoder> encoder) {
+		                    words = module.refl.loop_words, loops_place](id<MTLComputeCommandEncoder> encoder) {
 			[encoder setComputePipelineState:state];
 			ApplyStage(encoder, EncoderStage::Compute, held);
 			if (words != 0) {
 				[encoder setBytes:record.data() length:sizeof(uint32_t) * 4 atIndex:DispatchBudgetBufferIndex];
+			}
+			if (LoopCountOn()) [[unlikely]] {
+				BindLoopCount(encoder, loops_place);
 			}
 			if (pushes) {
 				[encoder setBytes:push.data() length:push.size() * sizeof(uint32_t) atIndex:PushBufferIndex];
@@ -949,6 +1018,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 			[encoder setBytes:record.data() length:sizeof(uint32_t) * 4 atIndex:DispatchBudgetBufferIndex];
 		}
 	}
+	if (LoopCountOn()) [[unlikely]] {
+		BindLoopCount(encoder, loops_place);
+	}
 	if (gpu_counts) {
 		[encoder dispatchThreadgroupsWithIndirectBuffer:guarded.buffer
 		                           indirectBufferOffset:guarded.offset
@@ -986,6 +1058,20 @@ Stats GetStats() noexcept {
 		stats.gpu_budget_cut = hits[1];
 	}
 	return stats;
+}
+
+std::vector<std::string> LoopReport(size_t most_kernels) {
+	if (!LoopCountOn()) {
+		return {};
+	}
+	auto&            c = TheLoopCounts();
+	std::scoped_lock lock(c.mutex);
+	if (c.buffer == nil) {
+		return {};
+	}
+	std::vector<Loops::Slot> slots(c.kernels.size()); // (as far as the GPU has come)
+	std::memcpy(slots.data(), c.buffer.contents, slots.size() * sizeof(Loops::Slot));
+	return Loops::Report(c.kernels, slots, std::log2(static_cast<double>(DispatchWork())), most_kernels);
 }
 
 void SetDispatchHook(DispatchHook hook) {

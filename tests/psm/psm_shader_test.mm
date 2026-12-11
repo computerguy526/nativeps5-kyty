@@ -389,6 +389,56 @@ static void DispatchBudgetTest(id<MTLDevice> device, id<MTLCommandQueue> queue) 
 	CHECK(cut >= 64 && uint64_t {130560} * 64 * 4000 * cut <= C::DefaultDispatchWork);
 }
 
+// ShaderFlagLoopCount: a thread that used up its budget says so, and the most iterations of any thread are kept; what the
+// kernel computes stays the same.
+static void LoopCountTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	auto* m = GetShaderModule(LoopComp, ShaderType::Compute, 34, ShaderFlagDispatchBudget | ShaderFlagLoopCount, true);
+	CHECK(m->state == ShaderState::Ready && m->refl.loop_words != 0);
+	if (m->state != ShaderState::Ready || m->refl.loop_words == 0) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	constexpr uint32_t groups = 64;
+	const uint64_t     tpg    = m->refl.workgroup[0] * m->refl.workgroup[1] * m->refl.workgroup[2];
+	id<MTLBuffer>      hits   = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+	const auto*        counts = static_cast<const uint32_t*>(hits.contents);
+	const auto         run    = [&](std::initializer_list<uint32_t> loops, uint32_t budget) {
+        id<MTLBuffer> data = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        auto*         w    = static_cast<uint32_t*>(data.contents);
+        for (uint32_t i = 0; i < 8; i++) w[16 + i] = 1;
+        id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+        writer.Buffer(buffers->slot, data.gpuAddress, 256);
+        uint32_t push[32] = {};
+        std::copy(loops.begin(), loops.end(), push);
+        const uint32_t record[4] = {0, 0, 0, budget};
+        std::memset(hits.contents, 0, 64);
+        id<MTLCommandBuffer>         cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+        [e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+        [e setBytes:record length:16 atIndex:DispatchBudgetBufferIndex];
+        [e setBuffer:hits offset:16 atIndex:LoopCountBufferIndex]; // (its place: the second)
+        [e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(m->refl.workgroup[0], m->refl.workgroup[1], m->refl.workgroup[2])];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.error == nil);
+        CHECK(counts[0] == 0 && counts[1] == 0 && counts[2] == 0 && counts[3] == 0 && counts[8] == 0); // (nobody else's place)
+        return w[0];
+	};
+	// Within its budget: nobody ran out, and the most iterations are known: 10 rounds of 10 (and what ends the loops).
+	CHECK(run({10, 10, 0, 0, 1}, 100000) == 100);
+	CHECK(counts[4] == 0 && counts[5] == 0 && counts[6] >= 100 && counts[6] <= 130);
+	// Two nested loops without an end: every thread ran out, after all it had.
+	(void)run({0xffffffffu, 0xffffffffu, 0, 0, 1}, 1000);
+	CHECK(counts[4] == groups * tpg && counts[6] == 1000);
+}
+
 // A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
 static void RetryTest() {
 	const auto before = GetShaderCounters();
@@ -1096,6 +1146,7 @@ int main() {
 		RectTest(device, queue);
 		LoopTest(device, queue);
 		DispatchBudgetTest(device, queue);
+		LoopCountTest(device, queue);
 		RetryTest();
 		TextTest();
 		OptionTextTest();

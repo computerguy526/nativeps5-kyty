@@ -59,23 +59,45 @@
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_stubs.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
 
 // ---- stub accounting (psm_seam_stubs.S) -----------------------------------------------------------
+static std::atomic<uint64_t> g_missing_functions {0}, g_missing_calls {0}; // stubs that psm_stubs.h has no row for
+
 extern "C" void psm_stub_hit(const char* name) {
-	static std::mutex                                 mutex;
-	static std::unordered_map<const char*, uint64_t>* hits = nullptr;
+	struct Hits {
+		uint64_t count = 0;
+		bool     missing = false;
+	};
+	static std::mutex                             mutex;
+	static std::unordered_map<const char*, Hits>* hits = nullptr;
 	static const bool trace = Libs::Graphics::Psm::EnvBool("NPS5_PSM_STUB_TRACE", false);
-	std::lock_guard                                   lock(mutex);
+	std::lock_guard                               lock(mutex);
 	if (hits == nullptr) {
-		hits = new std::unordered_map<const char*, uint64_t>();
+		hits = new std::unordered_map<const char*, Hits>();
 	}
-	const auto count = ++(*hits)[name];
-	if (count == 1 || trace) {
+	auto& hit = (*hits)[name];
+	if (++hit.count == 1 || trace) {
 		std::fprintf(stderr, "[psm] unsupported: stub %s\n", name);
 	}
+	if (hit.count == 1 && Libs::Graphics::Psm::Stubs::WhyAllowed(name) == nullptr) {
+		hit.missing = true;
+		g_missing_functions.fetch_add(1, std::memory_order_relaxed);
+		std::fprintf(stderr,
+		             "[psm] *** MISSING: the game needs %s, which this renderer does not have: it did nothing, and the picture "
+		             "(or the game) may be wrong from here on ***\n",
+		             name);
+	}
+	if (hit.missing) {
+		g_missing_calls.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+Libs::Graphics::Psm::Stubs::Counts Libs::Graphics::Psm::Stubs::GetCounts() noexcept {
+	return {g_missing_functions.load(std::memory_order_relaxed), g_missing_calls.load(std::memory_order_relaxed)};
 }
 
 namespace Libs::Graphics::Psm {

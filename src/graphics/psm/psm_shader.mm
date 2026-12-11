@@ -32,6 +32,8 @@
 //   NPS5_PSM_LINK=1              vertex functions hand over only what the pixel function reads (psm_shader.h)
 //   NPS5_PSM_WAVE_ALL=0          wave operations may run in fewer lanes than their block's (psm_spirv.h)
 //   NPS5_PSM_LOOP_BUDGET=<n>    loop iterations of a vertex/pixel invocation (default 4096)
+//   NPS5_PSM_BOUNDS=1            all bounds on kernels' loops (psm_spirv.h; default 0)
+//   NPS5_PSM_LOOP_COUNT=1        counts the threads that ran out of one (psm_loops.h; a diagnostic, default 0)
 //   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (default 0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
@@ -388,6 +390,8 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES")));
 	s.opt = (static_cast<uint32_t>(Env("NPS5_PSM_SHADER_OPT", ShaderOptDefault)) & ShaderOptMask) << ShaderOptShift;
 	if (Env("NPS5_PSM_WAVE_ALL", WaveAllDefault ? 1 : 0) != 0) s.opt |= ShaderFlagWaveAll;
+	if (Env("NPS5_PSM_BOUNDS", BoundsDefault ? 1 : 0) != 0) s.opt |= ShaderFlagBounds;
+	if (Env("NPS5_PSM_LOOP_COUNT", 0) != 0) s.opt |= ShaderFlagLoopCount;
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);

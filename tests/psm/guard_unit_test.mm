@@ -328,7 +328,9 @@ int main(int argc, char** argv) {
 	for (const int unknown: {0, 6, G::NewestFamily + 1, -1}) {
 		CHECK(G::StallLimitsOf(unknown).stop_ms == G::StallLimitsOf(0).stop_ms && G::StallLimitsOf(unknown).exit_ms == G::StallLimitsOf(0).exit_ms);
 	}
+	// (NOT proven on the M4 that this is sooner than the system; only that it is what the table says.)
 	for (const int family: {9, 0}) { // the GPU of the laptop's hang, and one that nobody tried
+		CHECK(!G::StallLimitsProven(family));
 		const auto limits = G::StallLimitsOf(family);
 		CHECK(limits.stop_ms == 750 && limits.exit_ms == 1500);
 		G::SetFamilyForTest(family);
