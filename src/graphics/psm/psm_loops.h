@@ -7,6 +7,9 @@
 // its loop budget computed what it would have without any bound, so a run in which no thread ran out is the proof that the
 // bounds changed nothing in it. "loop_budget_cut" in the totals line is no such number: it counts dispatches that were GIVEN less.
 //
+// Threads are the GPU's: one of them runs two lanes of a 64-lane program (but see NPS5_PSM_CS_ONE_LANE), and runs out when either
+// lane does. So the number is not how many results changed; none is still none.
+//
 // With the word every kernel with loops says at each thread's end whether the budget was used up, and the most iterations any
 // thread used (one load a thread, and a store only where there is something new: a kernel's text is another one with it, so the
 // first start builds all of them). psm_device.mm's totals then come with
