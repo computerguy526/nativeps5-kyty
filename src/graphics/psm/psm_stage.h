@@ -7,6 +7,7 @@
 // Ownership: what the stage's thread touches belongs to it from Publish() until Drain() returned;
 // after that it is the producer's again, until the next Publish(). Both hand-overs order memory.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -170,6 +171,51 @@ private:
 	std::thread             m_thread; // last: it uses the rest
 };
 
+// Where the shaders of queued draws have stored to so far. One thread adds, any asks.
+class StoredRanges {
+public:
+	static constexpr uint32_t Most   = 256;    // ranges; with more: everywhere
+	static constexpr uint64_t Lately = 100000; // draws
+
+	// [lo, hi)
+	void Add(uint64_t lo, uint64_t hi) noexcept {
+		const auto n = m_count.load(std::memory_order_relaxed);
+		for (uint32_t i = 0; i < n && i < Most; i++) {
+			if (m_ranges[i].first <= lo && hi <= m_ranges[i].second) {
+				return;
+			}
+		}
+		if (n < Most) {
+			m_ranges[n] = {lo, hi};
+		}
+		if (n <= Most) {
+			m_count.store(n + 1u, std::memory_order_release);
+		}
+	}
+	// The draw with this number (they count up) stores nobody knows where: for a while, anything may.
+	void AddUnknown(uint64_t draw) noexcept { m_unknown.store(draw + 1u, std::memory_order_release); }
+	// Whether a draw before the one with this number may store to [lo, hi), as far as that is known.
+	[[nodiscard]] bool May(uint64_t lo, uint64_t hi, uint64_t draw) const noexcept {
+		const auto unknown = m_unknown.load(std::memory_order_acquire);
+		const auto n       = m_count.load(std::memory_order_acquire);
+		if (n > Most || (unknown != 0 && draw < unknown + Lately)) {
+			return true;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			if (lo < m_ranges[i].second && m_ranges[i].first < hi) {
+				return true;
+			}
+		}
+		return false;
+	}
+	[[nodiscard]] uint32_t Count() const noexcept { return m_count.load(std::memory_order_relaxed); }
+
+private:
+	std::array<std::pair<uint64_t, uint64_t>, Most> m_ranges {}; // an entry is written once, before it is counted
+	std::atomic<uint32_t>                           m_count {0};
+	std::atomic<uint64_t>                           m_unknown {0};
+};
+
 // --- who may touch the renderer ---------------------------------------------------------------------
 // NPS5_PSM_OWNER_CHECK=1 (2: and abort): what only the owner may do says so when the producer does it while
 // something it published may still run. That is a race whether or not the two threads met in it, so a
@@ -220,6 +266,8 @@ void DrainDraws() noexcept;
 inline constexpr uint32_t DrawPacketKeeps = 0xffu;
 inline constexpr uint32_t DrawPacketLabel = 93u; // an end-of-pipe label
 void DrawPacket(uint32_t fence) noexcept;
+// How often the CP thread waited for the third before it read memory (tests).
+[[nodiscard]] uint64_t CountPrepareWaits() noexcept;
 // DrainDraws, unless labels do not need it (NPS5_PSM_THREADS=2).
 void DrainDrawsForLabel() noexcept;
 // The CP thread: a guest barrier (Sync::BarrierKind) behind the queued draws: it goes with the next

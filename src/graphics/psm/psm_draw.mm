@@ -1526,6 +1526,17 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 				}
 			}
 		}
+		if (in_pass && split != 0) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				const auto  slot = static_cast<uint32_t>(std::countr_zero(split));
+				const auto &a = pass.color[slot], &b = pass.color[0];
+				PSM_LOG("split: in two passes: slots %x of %x, mesh %d, indirect %d | slot %u: layers %u+%u format %u, slot 0: %u+%u %u, the same image %d",
+				        split, pass.color_mask, mesh ? 1 : 0, indirect ? 1 : 0, slot, a.base_layer, a.layer_count,
+				        static_cast<uint32_t>(a.pixel_format), b.base_layer, b.layer_count, static_cast<uint32_t>(b.pixel_format),
+				        a.surface.address == b.surface.address ? 1 : 0);
+			}
+		}
 		LimitColorSlots(pass, exported & ~second);
 	}
 	if (pass.Empty()) {
@@ -2446,6 +2457,8 @@ struct DrawStage {
 	std::unique_ptr<StageQueue>      ahead; // the third thread; null: the CP thread prepares
 	uint64_t                         ahead_ns = 0, ahead_full = 0, last_ahead_parks = 0, wholes = 0, settled = 0; // ahead_ns, wholes, settled: its
 	bool                             unprepared = false; // draws were queued since the CP thread last knew what all of them store
+	StoredRanges                     stored;             // what draws have stored to so far
+	uint64_t                         reads_waited = 0;   // CountPrepareWaits
 	StageQueue                       queue {Slots, Run, this, "psm draws"}; // last: its thread uses the rest
 
 	DrawStage(bool keep_labels, bool prepare_ahead): labels(keep_labels) {
@@ -2508,6 +2521,7 @@ struct DrawStage {
                         [](const auto& image) { return image.written || image.atomic; }) ||
             IR::FindBinding(program->info.bindings, IR::DescriptorBindingKind::Gds) != nullptr ||
             (pointers && (info.bda_writes || program->info.has_address_writes))) {
+            stored.AddUnknown(queue.published);
             return false;
         }
         for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size(); i++) {
@@ -2518,6 +2532,9 @@ struct DrawStage {
             std::memcpy(resource.fields, prep.resources.buffers[i].dwords.data(), 16);
             const auto lo = resource.Base48();
             const auto hi = lo + std::min<uint64_t>(resource.GetSize(), uint64_t {1} << 32u);
+            if (lo != 0 && hi != lo) {
+                stored.Add(lo, hi);
+            }
             const std::lock_guard lock(writes_mutex);
             if (lo == 0 || hi == lo ||
                 std::any_of(writes.begin(), writes.end(),
@@ -2594,11 +2611,15 @@ void DrawStage::SettleWrites(uint64_t address, uint64_t size) {
 		return;
 	}
 	auto* stage = Stage();
-	if (!prepares && stage->unprepared) { // what they store is known when they are prepared
+	// What queued draws store is known for certain when they are prepared. Until then they are taken to store where draws have
+	// stored before: the CP thread reads between two draws what a wait packet asks for, which asks again, and the tables
+	// and headers of shaders, and to have it wait for each of these would be to have no third thread.
+	if (!prepares && stage->unprepared && stage->stored.May(address, address + size, stage->ahead->published)) {
 		const auto begin = NowNs();
 		stage->ahead->Drain();
 		stage->unprepared = false;
 		stage->fences[FenceReads]++;
+		stage->reads_waited++;
 		stage->fence_ns[FenceReads] += NowNs() - begin;
 	}
 	if (stage->noted.load(std::memory_order_acquire) == 0) {
@@ -2651,6 +2672,7 @@ void DrawStage::RunAhead(void* self, uint32_t slot) {
 		} else if (result != Prepared::Encode) {
 			job.skip = true; // (Refused: not with a draw that is queued)
 		} else if (split != 0) {
+			(void)UnknownStores(stage, job, stores);
 			job.whole = true;
 		} else {
 			unknown = UnknownStores(stage, job, stores);
@@ -2661,7 +2683,7 @@ void DrawStage::RunAhead(void* self, uint32_t slot) {
 	stage.queue.Publish();
 	if (job.whole) {
 		stage.wholes++;
-		stage.queue.Drain(); // the stage uses what this thread does
+		stage.SettleStage(); // the stage uses what this thread does
 	}
 	if (unknown) {
 		stage.settled++;
@@ -2749,6 +2771,11 @@ void DrainDraws() noexcept {
 	}
 }
 
+uint64_t CountPrepareWaits() noexcept {
+	const auto* stage = Stage();
+	return stage != nullptr ? stage->reads_waited : 0u;
+}
+
 void DrawPacket(uint32_t fence) noexcept {
 	t_packets = true;
 	if (fence == DrawPacketKeeps) {
@@ -2827,9 +2854,10 @@ DrawCounters TakeDrawCounters() {
 		text[std::min(at, sizeof(text) - 1)] = '\0';
 		const auto* ahead = stage->ahead.get();
 		if (ahead != nullptr) {
-			PSM_LOG("threads: prepared on the third thread %.2f ms, slept %llu, left to the second %llu, waited for it %llu",
+			PSM_LOG("threads: prepared on the third thread %.2f ms, slept %llu, left to the second %llu, waited for it %llu, stores in %u places",
 			        static_cast<double>(stage->ahead_ns) / 1e6, static_cast<unsigned long long>(ahead->parks - stage->last_ahead_parks),
-			        static_cast<unsigned long long>(stage->wholes), static_cast<unsigned long long>(stage->settled));
+			        static_cast<unsigned long long>(stage->wholes), static_cast<unsigned long long>(stage->settled),
+			        stage->stored.Count());
 			stage->last_ahead_parks = ahead->parks;
 			stage->ahead_ns = stage->wholes = stage->settled = 0;
 		}
