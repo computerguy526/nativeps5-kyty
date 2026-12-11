@@ -73,7 +73,7 @@ Runtime* LiveRuntime() noexcept { State* s = g_state.load(std::memory_order_acqu
 
 bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	if (g_state.load() != nullptr) return true;
-	if (c.mode == Mode::Kyty) return false;
+	if (c.mode != Mode::Keel) return false; // 0 = Kyty; 2 = shadow compares in Kyty's command processor, never takes over
 	if (r == nullptr || p == nullptr || !r->HasCore() || !r->HasStream() || !p->Complete()) return false;
 	if (g_front == nullptr || g_front->run_slice == nullptr) return false; // no front yet: stay on Kyty's command processor
 	auto st = std::make_unique<State>();
