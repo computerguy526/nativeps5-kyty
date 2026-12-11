@@ -677,11 +677,51 @@ bool MetadataCounts(const Surface& s) {
 	       s.layout.layout_levels <= 1 && s.block == 1;
 }
 
+// The bytes of a texel (twice, or one of 8 bytes) that is cleared to 0 or 1 in its colours and its alpha. False: not known
+// for this format.
+bool ClearWords(uint32_t pixel_format, bool rgb, bool alpha, bool alpha_msb, uint32_t words[2]) {
+	words[0] = words[1] = 0;
+	if (!rgb && !alpha) {
+		return true;
+	}
+	switch (pixel_format) {
+		case MTLPixelFormatRGBA8Unorm:
+		case MTLPixelFormatRGBA8Unorm_sRGB:
+		case MTLPixelFormatBGRA8Unorm:
+		case MTLPixelFormatBGRA8Unorm_sRGB:
+			words[0] = words[1] = alpha_msb ? (rgb ? 0x00ffffffu : 0u) | (alpha ? 0xff000000u : 0u)
+			                                : (rgb ? 0xffffff00u : 0u) | (alpha ? 0x000000ffu : 0u);
+			return true;
+		case MTLPixelFormatRGB10A2Unorm:
+		case MTLPixelFormatBGR10A2Unorm:
+			words[0] = words[1] = (rgb ? 0x3fffffffu : 0u) | (alpha ? 0xc0000000u : 0u);
+			return alpha_msb;
+		case MTLPixelFormatRGBA16Float: {
+			const bool first = alpha_msb ? rgb : alpha, last = alpha_msb ? alpha : rgb;
+			words[0] = (first ? 0x3c00u : 0u) | (rgb ? 0x3c000000u : 0u);
+			words[1] = (rgb ? 0x3c00u : 0u) | (last ? 0x3c000000u : 0u);
+			return true;
+		}
+		case MTLPixelFormatRG11B10Float:
+			words[0] = words[1] = rgb ? 0x781e03c0u : 0u;
+			return alpha_msb;
+		// No alpha: its bit says nothing.
+		case MTLPixelFormatR8Unorm:
+		case MTLPixelFormatRG8Unorm:
+		case MTLPixelFormatR16Unorm:
+		case MTLPixelFormatRG16Unorm:
+		case MTLPixelFormatR16Float:
+		case MTLPixelFormatRG16Float:
+		case MTLPixelFormatR32Float: return alpha_msb && !rgb;
+		default: return false;
+	}
+}
+
 // An image that a T# reads with compression, and whose compression data says that all of it is cleared: the hardware
 // shows the clear colour, not its memory, which is whatever was there before (a target that is cleared when it is made,
 // by a fill of that data, and that nothing is drawn to). What is drawn to has no need of it: its texture is newer.
 // NPS5_PSM_META_SAMPLED=0: its memory.
-bool ClearedInMetadata(const Surface& s, uint32_t& word) {
+bool ClearedInMetadata(const Surface& s, uint32_t words[2]) {
 	if (s.meta == 0 || !MetadataCounts(s)) {
 		return false;
 	}
@@ -709,17 +749,7 @@ bool ClearedInMetadata(const Surface& s, uint32_t& word) {
 	if (fill != (fill & 0xffu) * 0x01010101u || (fill & 0x3fu) != 0) {
 		return false; // not cleared, or to a colour that only the target's registers have
 	}
-	if (!rgb && !alpha) {
-		word = 0;
-		return true;
-	}
-	if (s.pixel_format != MTLPixelFormatRGBA8Unorm && s.pixel_format != MTLPixelFormatRGBA8Unorm_sRGB &&
-	    s.pixel_format != MTLPixelFormatBGRA8Unorm && s.pixel_format != MTLPixelFormatBGRA8Unorm_sRGB) {
-		return false;
-	}
-	word = s.meta_alpha_msb ? (rgb ? 0x00ffffffu : 0u) | (alpha ? 0xff000000u : 0u)
-	                        : (rgb ? 0xffffff00u : 0u) | (alpha ? 0x000000ffu : 0u);
-	return true;
+	return ClearWords(s.pixel_format, rgb, alpha, s.meta_alpha_msb, words);
 }
 
 // The compression data a T# names, as of a colour target that it is the texture of. False: none.
@@ -778,6 +808,17 @@ void NoteImageMeta(Surface& s, const uint32_t* words, const ViewUse& use) {
 	}
 }
 
+// Whether a fast clear of the image waits, one whose colour its compression data says.
+bool ClearWaits(const Surface& s) {
+	if (!AnyMetaClearPending() || !MetadataCounts(s)) {
+		return false;
+	}
+	SurfaceMeta meta;
+	meta.kind    = MetaKind::Dcc;
+	meta.address = s.meta;
+	return MetaClearPending(meta, 0, 1) && MetaClearNamesColour(meta);
+}
+
 void Upload(Surface& s) {
 	auto& g = G();
 	s.has_content = true;
@@ -803,15 +844,22 @@ void Upload(Surface& s) {
 	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
 	const bool rewrite = s.uploaded;
 	s.uploaded         = true;
-	if (uint32_t word = 0; ClearedInMetadata(s, word)) {
+	if (uint32_t words[2] = {}; ClearedInMetadata(s, words)) {
 		p.snapshot = Memory::Alloc(s.live, 256);
 		if (p.snapshot.cpu != nullptr) {
-			std::fill_n(static_cast<uint32_t*>(p.snapshot.cpu), s.live / 4u, word);
+			auto* out = static_cast<uint32_t*>(p.snapshot.cpu);
+			if (words[0] == words[1]) {
+				std::fill_n(out, s.live / 4u, words[0]);
+			} else {
+				for (uint64_t i = 0; i < s.live / 4u; i++) {
+					out[i] = words[i & 1u];
+				}
+			}
 			static uint32_t logged = 0;
 			if (logged++ < 16) {
-				PSM_LOG("texture 0x%llx %ux%u fmt %u: its compression data (0x%llx) says cleared: %08x instead of its memory",
+				PSM_LOG("texture 0x%llx %ux%u fmt %u: its compression data (0x%llx) says cleared: %08x %08x instead of its memory",
 				        (unsigned long long)s.address, s.layout.width, s.layout.height, uint32_t(s.layout.format),
-				        (unsigned long long)s.meta, word);
+				        (unsigned long long)s.meta, words[0], words[1]);
 			}
 		} else {
 			p.snapshot = {};
@@ -1898,6 +1946,15 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	auto& s = *entry->surface;
 	if (entry->says_meta && s.meta != entry->meta) {
 		NoteImageMeta(s, words, use); // (the last T# of it had other compression data, or none)
+	}
+	if (!s.target && !use.storage && entry->meta != 0 && ClearWaits(s)) {
+		// Nothing has written it: what it shows is this clear (an engine's layer that stays empty).
+		s.target = true;
+		g.registry_epoch++;
+		if (!Recreate(s, s.usage | TargetUsage(s, false), s.layout.layers, s.layout.levels)) {
+			return NullRef(use);
+		}
+		NoteImageMeta(s, words, use);
 	}
 	EnsureCurrent(s);
 	if (entry->serial != s.serial) {
