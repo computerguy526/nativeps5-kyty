@@ -5,6 +5,7 @@
 #include "common/liveSwitch.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/presentation/autoCap.h"
+#include "keel/host/signpost.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
 #include "graphics/psm/psm_cache_prepare.h"
@@ -215,6 +216,7 @@ void NoteShown(double at, double done, double interval) {
 
 // Presents, at least `interval` (0: none) after the frame before, or what the frames' own rhythm makes of it.
 void Present(id<CAMetalDrawable> drawable, double interval) {
+	KEEL_SIGNPOST_INTERVAL(sp, "present");
 	// NPS5_PSM_SHOWN=1: the times frames are on the screen are logged, paced or not.
 	static const bool log = EnvBool("NPS5_PSM_SHOWN", false);
 	const auto        screen = AutoCap::Snapshot();

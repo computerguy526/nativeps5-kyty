@@ -1,5 +1,7 @@
 #include "keel/host/kyty_pad_backend.h"
 
+#include "keel/host/ticker.h"
+
 #include "common/emulatorConfig.h"
 #include "common/latTrace.h"
 #include "graphics/presentation/window.h"
@@ -10,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -155,11 +158,32 @@ void RunKytyPadRelay(const KytyGpuHostCallbacks& host, const std::atomic<bool>& 
 	cfg.motion_rec = std::getenv("ASTROHYBRID_PAD_MOTION_REC");
 	cfg.dyld_path  = std::getenv("DYLD_LIBRARY_PATH");
 	PadRelay relay(backend, host, cfg, log);
-	while (!stop.load(std::memory_order_acquire)) {
+	const auto step = [&relay] {
 		const auto now = std::chrono::steady_clock::now().time_since_epoch();
 		relay.Step(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
-		std::this_thread::sleep_for(std::chrono::microseconds(period_us));
+	};
+	// KEEL_PAD_THREAD=1: the old shape (a thread sleeping for the period). Default under KEEL_HOST=1: a GCD timer on a serial
+	// queue at user-interactive QoS with a small leeway (input latency, and the kernel schedules it like the UI it serves).
+	const char* thread_env = std::getenv("KEEL_PAD_THREAD");
+	if (thread_env != nullptr && thread_env[0] == '1') {
+		while (!stop.load(std::memory_order_acquire)) {
+			step();
+			std::this_thread::sleep_for(std::chrono::microseconds(period_us));
+		}
+		return;
 	}
+	TickerConfig tc;
+	tc.period_ns = static_cast<uint64_t>(period_us) * 1000u;
+	tc.leeway_ns = std::min<uint64_t>(tc.period_ns / 20, 200000);
+	tc.qos       = Qos::UserInteractive;
+	tc.label     = "org.nps5.keel.pad";
+	Ticker ticker(tc, step);
+	ticker.Start();
+	if (log) log("input relay: GCD timer, user-interactive QoS");
+	while (!stop.load(std::memory_order_acquire)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(20)); // this thread only waits for the stop flag
+	}
+	ticker.Stop();
 }
 
 } // namespace Keel::Host

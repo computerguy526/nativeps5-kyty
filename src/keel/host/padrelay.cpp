@@ -1,5 +1,7 @@
 #include "keel/host/padrelay.h"
 
+#include "keel/host/signpost.h"
+
 #include <algorithm>
 #include <cstdarg>
 
@@ -99,6 +101,7 @@ void PadRelay::Recheck(uint64_t now_us) {
 }
 
 void PadRelay::Step(uint64_t now_us) {
+	KEEL_SIGNPOST_INTERVAL(sp, "pad_step");
 	if (!m_started) {
 		m_started = true;
 		m_check_us = m_log_us = now_us;
