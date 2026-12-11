@@ -49,6 +49,8 @@ public:
 	virtual bool PendingOverlaps(uint64_t addr, uint64_t size) = 0;
 	// A CP write landed on the bytes (supersedes pending labels there).
 	virtual void NoteCpWrite(uint64_t addr, uint64_t size) = 0;
+	// The same bytes went onto the GPU timeline (renderer->write_data accepted them): the wait journal's food.
+	virtual void NoteTimelineWrite(uint64_t addr, const void* data, uint64_t size) { (void)addr; (void)data; (void)size; }
 	// A GPU-timeline write took the bytes: drop CP-visible labels over them.
 	virtual void DropCpVisible(uint64_t addr, uint64_t size) = 0;
 };
@@ -155,6 +157,7 @@ public:
 	void EndSubmission() noexcept;
 	uint64_t SubmissionId() const noexcept { return m_submit_id; }
 
+	void SetDeps(const Deps& d) noexcept { m_d = d; if (!m_d.labels) m_d.labels = m_null_labels; if (!m_d.waits) m_d.waits = m_null_waits; if (!m_d.flips) m_d.flips = m_null_flips; }
 	// design 2.2: renderer->on_cpu_read (settle what the GPU owes), then ports->copy_out. false: not readable.
 	bool ReadGuestForCp(uint64_t addr, void* dst, uint64_t size);
 	template <typename T> T ReadGuestForCp(uint64_t addr) { T v {}; ReadGuestForCp(addr, &v, sizeof(T)); return v; }
@@ -169,6 +172,7 @@ public:
 	// The EOP effects of one decoded plan (see keel/front_eop.h); public so flips reuse it for their completion.
 	void EndOfPipeEffects(Keel::Front::EopVariant v, int event_id, uint32_t context_id, uint64_t flip_request);
 
+	int             EventId() const noexcept { return m_event_id; } // the queue's interrupt event of the op being executed
 	const Renderer* Rend() const noexcept { return m_r; }
 	const Ports*    Prt() const noexcept { return m_p; }
 	uint32_t        NumInstances() noexcept;          // instance state (Kyty NumInstances)
@@ -201,6 +205,7 @@ private:
 	FlushPolicy     m_flush;
 	Keel::Front::HoldTracker m_hold;
 	uint64_t        m_submit_id = 0;
+	int             m_event_id = 0;
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;

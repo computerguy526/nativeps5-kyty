@@ -502,7 +502,7 @@ void Back::WriteData(const WriteDataOp& op, const uint32_t* src) {
 	const uint32_t* data = one ? src + (op.dw_num - 1u) : src;
 	const uint64_t  bytes = one ? 4u : uint64_t {op.dw_num} * 4u;
 	if (!one && m_r->take_query_clear != nullptr && m_r->take_query_clear(op.dst, bytes)) return;
-	if (m_r->write_data != nullptr && m_r->write_data(op.dst, data, bytes)) { m_d.labels->DropCpVisible(op.dst, bytes); return; }
+	if (m_r->write_data != nullptr && m_r->write_data(op.dst, data, bytes)) { m_d.labels->DropCpVisible(op.dst, bytes); m_d.labels->NoteTimelineWrite(op.dst, data, bytes); return; }
 	C().Add(Ctr::WriteDataCpu);
 	if (bytes <= 8 && m_d.labels->PendingOverlaps(op.dst, bytes)) {
 		LabelWrite w;
@@ -538,6 +538,7 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	const OpKind k = v.Kind();
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
+	m_event_id = env.event_id;
 	Outcome out;
 	switch (k) {
 		case OpKind::DrawIndex: return DrawIndex(v, env);
