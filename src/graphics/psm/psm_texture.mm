@@ -3026,7 +3026,12 @@ static void CheckTextures() {
 		return;
 	}
 	static const bool     all  = EnvBool("NPS5_PSM_TEX_CHECK_ALL", false);
-	static uint64_t       last = ClockNs();
+	// The first round <s> seconds after the first frame, then one every NPS5_PSM_TEX_CHECK_EVERY seconds (10), each going on
+	// where the last one ended (192 MiB of textures a round).
+	static const uint64_t again = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_TEX_CHECK_EVERY", 10), 1)) * 1000000000ull;
+	static uint64_t       last  = ClockNs();
+	static uint64_t       wait  = every;
+	static uint64_t       from  = 0; // the surface uid the next round starts at
 	static uint32_t       round = 0;
 	struct Found {
 		std::mutex            mutex;
@@ -3050,8 +3055,9 @@ static void CheckTextures() {
 			}
 		}
 	}
-	if (const auto now = ClockNs(); now - last >= every) {
+	if (const auto now = ClockNs(); now - last >= wait) {
 		last = now;
+		wait = again;
 	} else {
 		return;
 	}
@@ -3060,11 +3066,26 @@ static void CheckTextures() {
 	}
 	round++;
 	uint64_t total = 0;
+	std::vector<Surface*> order;
 	for (auto& [address, list]: g.surfaces) {
 		for (auto& p: list) {
-			auto& s = *p;
+			if (p->uid >= from) {
+				order.push_back(p.get());
+			}
+		}
+	}
+	std::ranges::sort(order, {}, &Surface::uid);
+	from = 0; // (all of them: the next round starts at the beginning)
+	for (Surface* p: order) {
+		{
+			auto&      s       = *p;
+			const auto address = s.address;
+			if (total > (uint64_t {192} << 20u)) {
+				from = s.uid;
+				break;
+			}
 			if (s.texture == nil || !s.has_content || s.target || s.gpu_written || s.is_depth || s.is_stencil || s.samples != 1 || s.layout.volume ||
-			    s.transform != UploadTransform::None || s.use_frame + 1 < g.frame || s.mirror_uid != 0 || total > (uint64_t {192} << 20u)) {
+			    s.transform != UploadTransform::None || s.use_frame + 1 < g.frame || s.mirror_uid != 0) {
 				continue;
 			}
 			const auto& plan = PlanOf(s);
