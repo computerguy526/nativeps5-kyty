@@ -207,6 +207,10 @@ bool PassTimesWanted() noexcept {
 }
 void NoteDispatch(const char*) {}
 void EndDispatch() {}
+bool DumpBusy() {
+	return false;
+}
+void DumpKernelImage(id<MTLTexture>, uint64_t) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) g_cb = [PsmTest::Queue() commandBuffer];
 	return g_cb;

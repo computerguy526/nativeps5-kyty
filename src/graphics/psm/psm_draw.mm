@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
@@ -613,6 +614,9 @@ void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const 
 bool DrawLogTake(const DrawState& d) {
 	static int64_t       left  = EnvInt("NPS5_PSM_DRAWLOG", 0);
 	static const int64_t first = EnvInt("NPS5_PSM_DRAWLOG_FRAME", 0);
+	if (DumpBusy()) {
+		return true;
+	}
 	if (left <= 0 || static_cast<int64_t>(d.frame) < first) {
 		return false;
 	}
@@ -647,6 +651,43 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	                         ? d.pixel_slot.prep.program->info.shader_hash
 	                         : 0));
 	add(" %ux%u", active.width, active.height);
+	if (args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect) {
+		uint32_t w[5] {};
+		(void)Memory::Read(args.args_addr, w, sizeof(w));
+		add(" args %llx x%u/%u (%u %u %u %u %u) io %x", static_cast<ULL>(args.args_addr), args.max_count, args.stride,
+		    w[0], w[1], w[2], w[3], w[4], ucfg.GetIndexOffset());
+		if (DumpBusy()) {
+			const auto address = args.args_addr;
+			const auto serial  = active.serial;
+			[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+				uint32_t done[5] {};
+				(void)Memory::Read(address, done, sizeof(done));
+				PSM_LOG("drawdone p%llu args %llx (%u %u %u %u %u)", static_cast<unsigned long long>(serial),
+				        static_cast<unsigned long long>(address), done[0], done[1], done[2], done[3], done[4]);
+			}];
+		}
+	}
+	const auto user_words = [&](const char* name, const StagePrep& prep) {
+		add(" %s", name);
+		for (size_t i = 0; i < prep.resources.user_data.size() && i < 16; i++) {
+			add(" %x", prep.resources.user_data[i]);
+		}
+	};
+	if (DumpBusy() && d.vertex_slot.prep.program != nullptr) {
+		user_words("vu", d.vertex_slot.prep);
+	}
+	if (DumpBusy() && ps && d.pixel_slot.prep.program != nullptr) {
+		const auto& prep = d.pixel_slot.prep;
+		const auto& info = prep.program->info.info;
+		for (size_t i = 0; i < info.images.size() && i < prep.resources.images.size(); i++) {
+			if (info.images[i].written) {
+				auto       words = prep.resources.images[i].dwords;
+				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+				DumpDrawImage(ref.null ? nil : ref.texture);
+				add(" W%zu", i);
+			}
+		}
+	}
 	for (uint32_t i = 0; i < 8; i++) {
 		if (!pass.color[i].bound) {
 			continue;

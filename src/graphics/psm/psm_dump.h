@@ -5,6 +5,10 @@
 //   NPS5_PSM_DUMP_PASSES=<n>[,<n>...]: the frames that begin after present n. Each colour/depth
 //   attachment after each pass -> $KYTY_DUMP_DIR/p<present>_<pass>_<c0..c7|z>.bmp (640x360), and a
 //   "[psm] dumppass" line with its format, size, load action and range of values.
+//   NPS5_PSM_DUMP_BUSY=<n>[,<n>...]: the same for the frame after the n-th one with 30 render passes or more (a
+//   level's frames, however many presents the loading screen had). These frames have the cslog and drawlog lines too.
+//   NPS5_PSM_DUMP_IMAGES=<n>: at most n pictures a frame of images that kernels and draws store into; RG32Uint ones
+//   also raw (.u32: 640x360 pairs of words).
 // Local pictures of a run only; never part of a release.
 
 #ifdef __OBJC__
@@ -15,6 +19,11 @@ namespace Libs::Graphics::Psm {
 // psm_device: after creating a render encoder for `descriptor` / right after its endEncoding.
 void DumpPassBegin(MTLRenderPassDescriptor* descriptor);
 void DumpPassEnd(id<MTLCommandBuffer> cb);
+// Whether the frame being recorded is one of NPS5_PSM_DUMP_BUSY (the recording thread).
+[[nodiscard]] bool DumpBusy();
+// A draw of the open pass stores into it / a kernel just has.
+void DumpDrawImage(id<MTLTexture> texture);
+void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel);
 
 } // namespace Libs::Graphics::Psm
 

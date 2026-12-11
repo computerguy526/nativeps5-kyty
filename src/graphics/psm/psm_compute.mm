@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
@@ -452,6 +453,9 @@ void LogLarge(const Program& program, const ShaderComputeInputInfo& input, const
 // NPS5_PSM_CSLOG=<present>: every dispatch of the frame after that present (and of the next one).
 bool LogFrame() {
 	static const int64_t at = EnvInt("NPS5_PSM_CSLOG", -1);
+	if (DumpBusy()) {
+		return true;
+	}
 	if (at < 0) {
 		return false;
 	}
@@ -495,6 +499,47 @@ void LogDispatch(const Program& program, const StagePrep& prep, const char* kind
 		text += part;
 	}
 	PSM_LOG("%s", text.c_str());
+}
+
+// A dumped frame: pictures of what the dispatch stored into; with the command buffer's end, the group counts the GPU
+// used and the first words of the buffers written.
+void DumpDispatch(const Program& program, const StagePrep& prep, const uint32_t* counts) {
+	const auto& info = program.info.info;
+	const auto  hash = program.info.shader_hash;
+	std::vector<std::pair<uint32_t, uint64_t>> written;
+	for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size(); i++) {
+		ShaderBufferResource v;
+		std::copy_n(prep.resources.buffers[i].dwords.begin(), 4, v.fields);
+		if (info.buffers[i].written && written.size() < 4) {
+			written.emplace_back(static_cast<uint32_t>(i), v.Base48());
+		}
+	}
+	static uint32_t number = 0;
+	const auto      index  = ++number;
+	PSM_LOG("cslog number %u", index);
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		std::string text;
+		char        part[160];
+		if (counts != nullptr) {
+			std::snprintf(part, sizeof(part), " groups %ux%ux%u", counts[0], counts[1], counts[2]);
+			text += part;
+		}
+		for (const auto& [slot, address]: written) {
+			uint32_t w[8] {};
+			(void)Memory::Read(address, w, sizeof(w));
+			std::snprintf(part, sizeof(part), " | b%u %" PRIx64 " %x %x %x %x %x %x %x %x", slot, address, w[0], w[1],
+			              w[2], w[3], w[4], w[5], w[6], w[7]);
+			text += part;
+		}
+		PSM_LOG("csdone %u %016" PRIx64 "%s", index, hash, text.c_str());
+	}];
+	for (size_t i = 0; i < info.images.size() && i < prep.resources.images.size(); i++) {
+		if (info.images[i].written) {
+			auto       words = prep.resources.images[i].dwords;
+			const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+			DumpKernelImage(ref.null ? nil : ref.texture, hash);
+		}
+	}
 }
 
 NSString* const g_guard_source =
@@ -799,6 +844,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	if (DumpBusy()) [[unlikely]] {
+		DumpDispatch(*program, prep, gpu_counts ? static_cast<const uint32_t*>(guarded.cpu) : nullptr);
+	}
 	if (!pictures.empty()) {
 		NotePictures(pictures);
 	}
