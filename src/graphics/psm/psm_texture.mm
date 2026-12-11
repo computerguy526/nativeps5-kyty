@@ -234,6 +234,10 @@ struct State {
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
+	struct Kept { // the guest bytes of a surface with a kept_hash
+		uint64_t lo = 0, hi = 0;
+	};
+	std::vector<Kept> kept; // a few
 };
 State& G() {
 	static auto* state = new State;
@@ -1560,7 +1564,18 @@ void NoteWritten(Surface& s) {
 		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
-		s.kept_hash = SharesPages(s) ? GuestHash(s) : 0;
+		s.kept_hash = 0;
+		if (SharesPages(s)) {
+			s.kept_hash = GuestHash(s);
+			const State::Kept range {s.address, s.address + s.size};
+			if (std::none_of(g.kept.begin(), g.kept.end(),
+			                 [&](const auto& k) { return k.lo == range.lo && k.hi == range.hi; })) {
+				if (g.kept.size() >= 256) { // surfaces long gone
+					g.kept.erase(g.kept.begin(), g.kept.begin() + 128);
+				}
+				g.kept.push_back(range);
+			}
+		}
 	}
 	s.write_frame = g.frame;
 	s.use_tick  = tick;
@@ -2140,6 +2155,21 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	auto& g = G();
+	// A buffer write of a kept surface's own bytes (not the binding of a whole heap, which says nothing): they count.
+	for (size_t i = 0; i < g.kept.size();) {
+		const auto [lo, hi] = g.kept[i];
+		if (address >= hi || lo >= address + size || size > 4u * (hi - lo) + 65536u) {
+			i++;
+			continue;
+		}
+		if (auto* list = SurfacesAt(lo); list != nullptr) {
+			for (auto& p: *list) {
+				p->kept_hash = 0;
+			}
+		}
+		g.kept[i] = g.kept.back();
+		g.kept.pop_back();
+	}
 	if (size < 4096 || !g.memory_over_targets) {
 		return;
 	}
