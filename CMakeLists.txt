@@ -1112,6 +1112,13 @@ add_executable(keel_padrelay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/Keel
 target_include_directories(keel_padrelay_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_host_select_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelHostSelectTests.cpp")
 target_include_directories(keel_host_select_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_screen_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelScreenTests.cpp")
+target_include_directories(keel_screen_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelKeysTests.cpp")
+target_link_libraries(keel_keys_tests SDL3::SDL3-static)
+target_include_directories(keel_keys_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_menu_layer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelMenuLayerTests.cpp")
+target_include_directories(keel_menu_layer_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 
 # nps5 pacer: KYTY_PACER target selection / due times / switch parsing / summary, header only, no GPU.
 add_executable(pacer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PacerTests.cpp")
