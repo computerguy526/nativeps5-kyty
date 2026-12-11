@@ -68,6 +68,8 @@ void EndPass(EndReason reason);
 // Why the pass that ends next will end (psmsync: Barrier before asking for another encoder).
 void NoteEndReason(EndReason reason);
 [[nodiscard]] bool PassOpen();
+// A draw with these targets will open a pass of its own (false: it may still have to).
+[[nodiscard]] bool OpensPass(const PassInfo& pass);
 [[nodiscard]] uint64_t PassSerial(); // 0: none open
 // The open pass is ended because a draw of `pass` needs one whose vertex stages wait
 // (Sync::VertexSamples): for a while such a pass waits from its start.

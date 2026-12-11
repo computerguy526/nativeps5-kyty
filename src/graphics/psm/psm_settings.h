@@ -94,6 +94,40 @@ void ForEachTableBase(std::span<const uint32_t> user, uint32_t user_data_base, F
 	}
 }
 
+// NPS5_PSM_FAST=1: the words that together are the fastest measured (box 3, ASTRO, 2026-12-11: 51.9 ms a
+// frame without any, 32 with all), each where the environment says nothing itself. Off by default.
+struct Word {
+	const char* name;
+	const char* value;
+};
+inline constexpr Word FastWords[] = {
+    {"NPS5_PSM_THREADS", "2"},              // draws recorded on a thread of their own
+    {"NPS5_PSM_SRT_BATCH", "1"},            // a program's tables read in runs
+    {"NPS5_PSM_VS_RESET", "1"},             // vertex inputs cleared as far as they were filled
+    {"NPS5_PSM_CODE_HASH", "1"},            // program code hashed again only after a write
+    {"NPS5_PSM_QUICK_RESOLVE", "1"},        // the window an address was in last
+    {"NPS5_PSM_QUICK_BIND", "1"},           // the texture a descriptor was last
+    {"NPS5_PSM_BIND_MEMO", "1"},            // what a stage bound last
+    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, // no wait for an indirect mesh record
+    {"NPS5_PSM_VERTEX_WAIT", "1"},          // only passes that need it wait in their vertex stage
+    {"NPS5_PSM_DEPTH_FEEDBACK", "1"},       // a pass goes on when its depth is sampled
+    {"NPS5_PSM_FLUSH_HOLD", "3"},           // fewer command buffers
+    {"NPS5_PSM_MESH_RESTART", "1"},         // strips with restart markers
+};
+
+// get(name): the environment's text or null; set(name, value).
+template <typename Get, typename Set>
+void ApplyFast(Get&& get, Set&& set) {
+	if (!On(get("NPS5_PSM_FAST"), false)) {
+		return;
+	}
+	for (const auto& word: FastWords) {
+		if (!IsSet(get(word.name))) {
+			set(word.name, word.value);
+		}
+	}
+}
+
 } // namespace Libs::Graphics::Psm::Settings
 
 #endif // KYTY_GRAPHICS_PSM_SETTINGS_H_

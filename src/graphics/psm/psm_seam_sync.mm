@@ -136,20 +136,13 @@ CommandScheduler::CommandPool::~CommandPool() {}
 // NPS5_PSM_LAZY_SUBMIT=<lead> (default 2, 0: every slice submits). NPS5_PSM_FLUSH_HOLD=<n> (off):
 // outside passes too, for every kind of flush but a flip's, while n are left (psm_flush.h).
 namespace {
-int64_t LazyLead() {
-	static const int64_t lead = Psm::EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
-	return lead;
-}
+int64_t LazyLead() { return Psm::Sync::FlushState().lazy; }
 uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 
 Psm::FlushQuestion FlushState() {
-	static const int64_t word = Psm::EnvInt("NPS5_PSM_FLUSH_HOLD", 0);
-	Psm::FlushQuestion   q;
-	q.pass    = Psm::PassOpen();
-	q.flip    = Psm::Sync::FlipTick() == Psm::Sync::CurrentTick();
-	q.backlog = Psm::Sync::Backlog();
-	q.lazy    = LazyLead();
-	q.hold    = Psm::FlushHoldNow(word, Psm::GetCounters().presents.load(std::memory_order_relaxed));
+	Psm::FlushQuestion q = Psm::Sync::FlushState();
+	q.pass               = Psm::PassOpen();
+	q.flip               = Psm::Sync::FlipTick() == Psm::Sync::CurrentTick();
 	return q;
 }
 } // namespace

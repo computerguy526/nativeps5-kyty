@@ -11,6 +11,7 @@
 // thread's idle loop), with a flip, or with anything that waits for it.
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace Libs::Graphics::Psm {
 
@@ -51,11 +52,32 @@ struct FlushQuestion {
 	return q.backlog;
 }
 
-// NPS5_PSM_FLUSH_HOLD=<n>; below 0: off and -n in turns of 200 frames, to measure it in one run.
-[[nodiscard]] constexpr int64_t FlushHoldNow(int64_t word, uint64_t frame) {
-	if (word >= 0) return word;
-	return (frame / 200u) % 2u == 1u ? -word : 0;
+// Where a draw is about to open another pass: what is recorded goes now, because the GPU has less than
+// the hold's share left. The other half of the hold: a held recording is asked for after draws, and then
+// a pass is open again.
+[[nodiscard]] constexpr bool CommitBeforePass(const FlushQuestion& q) {
+	return q.lazy > 0 && q.hold > 0 && q.backlog < static_cast<uint64_t>(q.hold);
 }
+
+// NPS5_PSM_FLUSH_HOLD=<n>, or a list "0,3,5": one after the other in turns of 200 frames, to measure them
+// in one run.
+struct FlushWord {
+	static constexpr uint32_t Max = 8;
+	int64_t                   values[Max] {};
+	uint32_t                  count = 0;
+
+	explicit FlushWord(const char* text) {
+		while (text != nullptr && *text != 0 && count < Max) {
+			char* end       = nullptr;
+			values[count++] = std::strtoll(text, &end, 10);
+			if (end == text || *end != ',') break;
+			text = end + 1;
+		}
+	}
+	[[nodiscard]] int64_t At(uint64_t frame) const {
+		return count == 0 ? 0 : values[(frame / 200u) % count];
+	}
+};
 
 } // namespace Libs::Graphics::Psm
 

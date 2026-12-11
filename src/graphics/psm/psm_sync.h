@@ -19,6 +19,7 @@
 // All functions: recording (GPU) thread unless noted "any thread".
 
 #include "common/uniqueFunction.h"
+#include "graphics/psm/psm_flush.h"
 
 #include <atomic>
 #include <cstdint>
@@ -51,6 +52,7 @@ enum class FlushCause : uint8_t {
 	Finish,
 	Wait,
 	Other,
+	Pass, // before a pass, the GPU has little left (psm_flush.h)
 	Count
 };
 enum class BarrierKind : uint8_t {
@@ -232,6 +234,10 @@ struct Stats {
 void                NoteFlushHeld() noexcept;
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
+// The words of psm_flush.h and the backlog (pass, idle and flip are the caller's).
+[[nodiscard]] FlushQuestion FlushState() noexcept;
+// The thread that records, before it resolves anything of a draw that will open another pass.
+void CommitBeforePass();
 // "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
 // Returns the number of characters written (NUL-terminated).
 int FormatStats(char* out, int size);
