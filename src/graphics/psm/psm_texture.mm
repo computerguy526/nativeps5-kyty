@@ -2610,6 +2610,20 @@ id<MTLTexture> FindSurface(uint64_t address) {
 	return best != nullptr ? best->texture : nil;
 }
 
+bool TextureNamesMeta(uint64_t address, id<MTLTexture> texture, uint64_t meta) {
+	if (meta == 0 || texture == nil) {
+		return false;
+	}
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->texture == texture) {
+				return p->meta == meta;
+			}
+		}
+	}
+	return false;
+}
+
 id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 	Surface* best = nullptr;
 	if (auto* list = SurfacesAt(address); list != nullptr) {

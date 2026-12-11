@@ -870,6 +870,31 @@ std::string ClearLogImages(uint64_t meta) {
 }
 
 // A pass that only clears, when a fast clear of this texture is pending.
+// The clear of a target's compression data into that very texture, of the target's own size: nothing else is made or found
+// (another image was drawn over the target's memory since). False: not this texture's clear.
+static bool ClearOwnTexture(id<MTLTexture> base, const ColorAttachment& color) {
+	if (base.width != color.surface.width || base.height != color.surface.height || base.sampleCount != 1 ||
+	    base.textureType != MTLTextureType2D || base.mipmapLevelCount != 1 ||
+	    (base.usage & MTLTextureUsageRenderTarget) == 0 || static_cast<uint32_t>(base.pixelFormat) != color.pixel_format ||
+	    !TextureNamesMeta(color.surface.address, base, color.meta.address)) {
+		return false;
+	}
+	double value[4] = {};
+	if (!TakeColorClear(color, value)) {
+		return false;
+	}
+	EndPass(EndReason::Clear);
+	MTLRenderPassDescriptor* rp        = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture     = base;
+	rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor  = MTLClearColorMake(value[0], value[1], value[2], value[3]);
+	(void)BeginRenderPass(rp);
+	EndRenderPass();
+	MarkImageWritten(color.surface.address, base);
+	return true;
+}
+
 static void MaterializePendingClear(id<MTLTexture> base) {
 	if (!AnyMetaClearPending()) {
 		return;
@@ -880,8 +905,16 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 		return;
 	}
 	const auto color = it->second.color;
-	if (!MetaClearPending(color.meta, color.base_layer, color.layer_count) ||
-	    FindSurface(color.surface.address) != base) {
+	if (!MetaClearPending(color.meta, color.base_layer, color.layer_count)) {
+		return;
+	}
+	if (FindSurface(color.surface.address) != base) {
+		// Another image was drawn over the memory since (a frame's images in one heap, in turns). The hardware shows this
+		// one's clear all the same when its T# names that compression data: into this texture alone, as large as it is.
+		// Otherwise the clear stays for whatever the game does next.
+		if (color.layer_count == 1 && color.base_layer == 0 && ClearOwnTexture(base, color)) {
+			MutableTargetCounters().sampled_clears++;
+		}
 		return;
 	}
 	ClearTarget(color);

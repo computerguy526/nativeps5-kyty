@@ -161,6 +161,8 @@ void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
 void MarkTargetWritten(uint64_t address);
 // The newest texture at an address (video-out present, resolves, readbacks); nil when none.
 id<MTLTexture> FindSurface(uint64_t address);
+// Whether the last T# of the image at `address` whose texture is `texture` named `meta` as its compression data.
+[[nodiscard]] bool TextureNamesMeta(uint64_t address, id<MTLTexture> texture, uint64_t meta);
 // The same, to show on screen: a view of the stored (sRGB-encoded) values with alpha 1.
 // swap_red_blue: the display buffer's format is B8G8R8A8 / B10G10R10A2 / B16G16R16A16 (textures keep
 // the guest's byte order).

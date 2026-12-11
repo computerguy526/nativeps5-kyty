@@ -140,9 +140,18 @@ void MarkImageWritten(uint64_t, id<MTLTexture>) {}
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
 }
+std::map<uint64_t, id<MTLTexture>> g_newest; // FindSurface's answer where another image was drawn over a target's memory
 id<MTLTexture> FindSurface(uint64_t address) {
+	if (const auto it = g_newest.find(address); it != g_newest.end()) {
+		return it->second;
+	}
 	const auto it = g_textures.find(address);
 	return it != g_textures.end() ? it->second : nil;
+}
+std::map<const void*, uint64_t> g_named_meta; // the compression data the last T# of a texture named
+bool TextureNamesMeta(uint64_t, id<MTLTexture> texture, uint64_t meta) {
+	const auto it = g_named_meta.find((__bridge const void*)texture);
+	return meta != 0 && it != g_named_meta.end() && it->second == meta;
 }
 } // namespace Libs::Graphics::Psm
 
@@ -210,6 +219,7 @@ void Reset() {
 	EndPass(EndReason::Other);
 	ResetTargetStateForTests();
 	g_textures.clear();
+	g_newest.clear();
 	g_written.clear();
 	g_begins = g_ends = 0;
 	g_next_fresh = false;
@@ -732,6 +742,99 @@ PSM_TEST(fast_clear_pass_readback) {
 	PSM_EQ(px[64 * 64 - 1], 0xff112233u);
 	PSM_EQ(GetTargetCounters().meta_clears, 2u);
 	PSM_CHECK(g_written[0x100000] >= 2);
+}
+
+// One frame of two draws an image into memory that the other frame's image of another size uses as well, and clears the
+// other's compression data. When the other image is sampled, its clear is made first, into its own texture only: it is what
+// its T# shows, even though the address shows the other image now. (A menu whose background blur came back every second
+// frame.) Nothing else is made, found or cleared; a texture of another size or one that the T# does not name keeps its texels.
+PSM_TEST(a_clear_of_an_image_whose_memory_another_was_drawn_over) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	enum class Case { NotNamed, Named, OtherSize };
+	for (const auto c: {Case::NotNamed, Case::Named, Case::OtherSize}) {
+		Reset();
+		g_named_meta.clear();
+		id<MTLBuffer>          out   = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+		id<MTLBuffer>          newer = PsmTest::Buffer(nullptr, 128 * 128 * 4);
+		__block id<MTLTexture> layer = nil;
+		__block int            made  = 0;
+		const bool             clear = c == Case::Named;
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			auto rt                         = Color(0x100000, 64, 64);
+			rt.info.cmask_fast_clear_enable = true;
+			rt.cmask.addr                   = 0x700000;
+			rt.clear_word0.word0            = 0xff445566u;
+			Set(hw, 0, rt);
+			Masks(hw, 0xf);
+			(void)BeginOrContinue(BuildPass(hw)); // drawn, with its compression data known
+			EndPass(EndReason::Other);
+			layer = FindSurface(0x100000);
+			// The other frame's image at the same address, drawn after it: what the address shows now (128x128, its texels
+			// 0x11111111).
+			auto* td           = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:NO];
+			td.usage           = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			td.storageMode     = MTLStorageModePrivate;
+			g_newest[0x100000] = [PsmTest::Device() newTextureWithDescriptor:td];
+			auto* fill                            = [MTLRenderPassDescriptor renderPassDescriptor];
+			fill.colorAttachments[0].texture      = g_newest[0x100000];
+			fill.colorAttachments[0].loadAction   = MTLLoadActionClear;
+			fill.colorAttachments[0].storeAction  = MTLStoreActionStore;
+			fill.colorAttachments[0].clearColor   = MTLClearColorMake(0x11 / 255.0, 0x11 / 255.0, 0x11 / 255.0, 0x11 / 255.0);
+			[[cb renderCommandEncoderWithDescriptor:fill] endEncoding];
+			if (c == Case::OtherSize) {
+				// The T# names the data, but the texture is no longer the size the clear was for.
+				g_textures[0x100000] = layer = [PsmTest::Device() newTextureWithDescriptor:td];
+			}
+			PSM_CHECK(FindSurface(0x100000) != layer);
+			// The first image's data cleared; then a T# samples it.
+			NoteMetadataWrite(0x700000, 0x10000, true, 0);
+			if (c != Case::NotNamed) {
+				g_named_meta[(__bridge const void*)layer] = 0x700000;
+			}
+			const int  begins   = g_begins;
+			const auto textures = g_textures.size();
+			NoteSampled(layer);
+			made = g_begins - begins;
+			PSM_EQ(g_textures.size(), textures); // nothing made or found by its address
+			[BlitEncoder() copyFromTexture:layer
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(64, 64, 1)
+			                      toBuffer:out
+			             destinationOffset:0
+			        destinationBytesPerRow:256
+			      destinationBytesPerImage:256 * 64];
+			[g_blit copyFromTexture:g_newest[0x100000]
+			            sourceSlice:0
+			            sourceLevel:0
+			           sourceOrigin:MTLOriginMake(0, 0, 0)
+			             sourceSize:MTLSizeMake(128, 128, 1)
+			               toBuffer:newer
+			      destinationOffset:0
+			 destinationBytesPerRow:512
+			destinationBytesPerImage:512 * 128];
+			[g_blit endEncoding];
+			g_blit = nil;
+			g_cb   = nil;
+		}));
+		PSM_EQ(made, clear ? 1 : 0);
+		const auto* px = static_cast<const uint32_t*>(out.contents);
+		if (clear) {
+			PSM_EQ(px[0], 0xff445566u);
+			PSM_EQ(px[64 * 64 - 1], 0xff445566u);
+		} else {
+			PSM_CHECK(px[0] != 0xff445566u);
+		}
+		const auto* other = static_cast<const uint32_t*>(newer.contents);
+		PSM_EQ(other[0], 0x11111111u); // the image the address shows is never touched
+		PSM_EQ(other[128 * 128 - 1], 0x11111111u);
+		PSM_EQ(GetTargetCounters().sampled_clears, clear ? 1u : 0u);
+	}
 }
 
 PSM_TEST(fill_words) {
