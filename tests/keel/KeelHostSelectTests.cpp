@@ -33,6 +33,21 @@ int main() {
 		for (auto& t : rd) t.join();
 		if (bad != 0) fail++;
 	}
+	{
+		// window cell and capture handler
+		if (Keel::Host::CurrentWindow() != nullptr || Keel::Host::CaptureHandler() != nullptr) fail++;
+		Keel::HostWindow w; w.pixel_w = 1600; w.pixel_h = 900; w.refresh_hz = 120.0; w.adaptive = true;
+		Keel::Host::PublishWindow(w);
+		const auto* cw = Keel::Host::CurrentWindow();
+		if (cw == nullptr || cw->pixel_w != 1600 || cw->pixel_h != 900 || !cw->adaptive || cw->refresh_hz != 120.0) fail++;
+		static int hits = 0;
+		Keel::Host::SetCaptureHandler([] { hits++; });
+		if (Keel::Host::CaptureHandler() == nullptr) fail++;
+		Keel::Host::CaptureHandler()();
+		if (hits != 1) fail++;
+		Keel::Host::SetCaptureHandler(nullptr);
+		if (Keel::Host::CaptureHandler() != nullptr) fail++;
+	}
 	std::printf(fail == 0 ? "KeelHostSelectTests: ok\n" : "KeelHostSelectTests: %d FAILED\n", fail);
 	return fail == 0 ? 0 : 1;
 }

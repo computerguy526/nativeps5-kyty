@@ -63,6 +63,38 @@ inline PlanSnapshot CurrentPlan() {
 	        c.drawables.load(std::memory_order_relaxed)};
 }
 
+// The window the host made, for the renderer's start(const HostWindow*) (psm_keel.mm): published once by the window code,
+// read by anyone. An all-zero window = none yet.
+namespace Detail {
+inline HostWindow& WindowCell() {
+	static HostWindow w;
+	return w;
+}
+inline std::atomic<bool>& WindowReady() {
+	static std::atomic<bool> r {false};
+	return r;
+}
+} // namespace Detail
+inline void PublishWindow(const HostWindow& w) {
+	Detail::WindowCell() = w;
+	Detail::WindowReady().store(true, std::memory_order_release);
+}
+// nullptr until PublishWindow ran (the pointer stays valid for the process's life).
+inline const HostWindow* CurrentWindow() {
+	return Detail::WindowReady().load(std::memory_order_acquire) ? &Detail::WindowCell() : nullptr;
+}
+
+// The capture key '=' (host-level): a consumer registers its function; with none registered '=' is the game's key.
+using CaptureFn = void (*)();
+namespace Detail {
+inline std::atomic<CaptureFn>& CaptureCell() {
+	static std::atomic<CaptureFn> fn {nullptr};
+	return fn;
+}
+} // namespace Detail
+inline void      SetCaptureHandler(CaptureFn fn) { Detail::CaptureCell().store(fn, std::memory_order_release); }
+inline CaptureFn CaptureHandler() { return Detail::CaptureCell().load(std::memory_order_acquire); }
+
 } // namespace Host
 } // namespace Keel
 
