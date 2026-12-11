@@ -630,6 +630,16 @@ void WaitProgress(uint32_t us) {
 	});
 }
 
+static std::atomic<uint64_t> g_flip_tick {0};
+
+void NoteFlip() noexcept {
+	g_flip_tick.store(CurrentTick(), std::memory_order_relaxed);
+}
+
+uint64_t FlipTick() noexcept {
+	return g_flip_tick.load(std::memory_order_relaxed);
+}
+
 void NoteFlushHeld() noexcept {
 	S().stats.flushes_held.fetch_add(1, std::memory_order_relaxed);
 }

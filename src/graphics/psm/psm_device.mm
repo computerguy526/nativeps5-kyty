@@ -86,6 +86,12 @@ Counters g_counters;
 std::mutex            g_gpu_mutex;
 double                g_gpu_last_end = 0;
 std::atomic<uint64_t> g_gpu_busy_ns {0};
+// Where the GPU had nothing of ours to run, between two of our command buffers: `queued` ones had been
+// committed before the one ahead of them ended (the price of a border), `late` ones had not.
+struct GpuGaps {
+	std::atomic<uint64_t> queued {0}, queued_ns {0}, late {0}, late_ns {0};
+};
+GpuGaps g_gpu_gaps;
 std::atomic<uint64_t> g_committed {0}, g_completed {0};
 std::atomic<uint64_t> g_oldest_commit_ns {0};
 
@@ -289,6 +295,9 @@ void PerfLine() {
 		                 ? reinterpret_cast<const uint32_t*>(Sync::GdsData())[16382]
 		                 : 0u);
 	}
+	std::fprintf(stderr, "[psm] gpu gaps: queued %.1f a frame %.2f ms, late %.1f a frame %.2f ms\n",
+	             g_gpu_gaps.queued.exchange(0) / f, g_gpu_gaps.queued_ns.exchange(0) / 1e6 / f,
+	             g_gpu_gaps.late.exchange(0) / f, g_gpu_gaps.late_ns.exchange(0) / 1e6 / f);
 	char line[2048];
 	if (FormatPassStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] pass: %s\n", line);
@@ -402,6 +411,7 @@ void DumpFrame(id<MTLTexture> source) {
 
 void AttachCompletion(id<MTLCommandBuffer> cb) {
 	g_committed.fetch_add(1);
+	const double committed = CACurrentMediaTime(); // the clock of GPUStartTime
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		if (done.status == MTLCommandBufferStatusError || done.error != nil) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
@@ -425,6 +435,16 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 		const double start = done.GPUStartTime, end = done.GPUEndTime;
 		if (end > start) {
 			std::lock_guard lock(g_gpu_mutex);
+			if (g_gpu_last_end > 0 && start > g_gpu_last_end) {
+				const auto ns = static_cast<uint64_t>((start - g_gpu_last_end) * 1e9);
+				if (committed < g_gpu_last_end) {
+					g_gpu_gaps.queued++;
+					g_gpu_gaps.queued_ns += ns;
+				} else {
+					g_gpu_gaps.late++;
+					g_gpu_gaps.late_ns += ns;
+				}
+			}
 			const double from = start > g_gpu_last_end ? start : g_gpu_last_end;
 			if (end > from) {
 				g_gpu_busy_ns.fetch_add(static_cast<uint64_t>((end - from) * 1e9));

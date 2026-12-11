@@ -318,6 +318,7 @@ Presenter::~Presenter() = default;
 
 // Recording (GPU) thread, at the flip packet: the frame is shown right here.
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool hdr, bool) {
+	Psm::Sync::NoteFlip();
 	auto& frame   = m_impl->Take();
 	frame.address = info.data.address;
 	frame.width   = info.extent.width;
@@ -334,6 +335,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 }
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool,
                                                CommandBuffer*) {
+	Psm::Sync::NoteFlip();
 	auto& frame  = m_impl->Take();
 	frame        = {};
 	frame.width  = width;
