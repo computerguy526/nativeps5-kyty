@@ -59,10 +59,16 @@ public:
 	}
 	// How much of what was published has run. Any thread.
 	[[nodiscard]] uint64_t Done() const noexcept { return m_tail.load(std::memory_order_acquire); }
-	// Waits until `done()`, as Drain does.
+	// Waits until `done()`, a while away: it sleeps, 20 us at a time.
 	template <typename F>
-	static void WaitUntil(F&& done) {
-		Spin(std::forward<F>(done));
+	static void SleepUntil(F&& done) {
+		for (uint32_t i = 0; !done(); i++) {
+			if (i < 200u) {
+				Relax();
+			} else {
+				std::this_thread::sleep_for(std::chrono::microseconds(20));
+			}
+		}
 	}
 	// Whether something published may still run.
 	[[nodiscard]] bool Busy() const noexcept {
@@ -200,8 +206,9 @@ inline void CheckOwner(const char* what) noexcept {
 // resources (about half of a draw's time); a second thread binds and records it. The second thread
 // owns everything else of the renderer while draws are queued; every other piece of work of the CP
 // thread first waits until it is done (DrainDraws). See DrawPacket for who calls it.
-// =3: the CP thread only keeps a draw's registers; a third thread finds its programs and resources, for the second. It
-// never waits for the GPU and records nothing: a draw that would have it do so is left to the second as a whole.
+// =3: the CP thread finds a draw's targets and inputs, from its registers; a third thread its programs and resources, for
+// the second. It never waits for the GPU and records nothing: a draw that would have it do so is left to the second as a
+// whole.
 
 // The CP thread, before anything that is not a direct draw: returns once every queued draw is
 // recorded. Nothing on any other thread (the stage itself records as the CP thread would).
