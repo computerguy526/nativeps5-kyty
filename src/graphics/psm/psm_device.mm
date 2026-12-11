@@ -1,6 +1,7 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
 #include "graphics/psm/psm_device.h"
 
+#include "common/emulatorConfig.h"
 #include "common/liveSwitch.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/presentation/autoCap.h"
@@ -35,7 +36,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <atomic>
-#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -48,9 +49,7 @@ namespace Libs::Graphics::Psm {
 namespace {
 
 uint64_t NowNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 std::chrono::steady_clock::now().time_since_epoch())
-	                                 .count());
+	return AwakeNs();
 }
 
 // psmsafe's guard (psm_guard.h): stall watchdog at 3 s, error stop, learned deny list. Opt-in
@@ -632,7 +631,35 @@ bool                HasAtomic64() noexcept {
 }
 bool                CommandBufferOpen() noexcept { return g.cb != nil; }
 
-// psm_seam_window.mm: sets the layer once the window exists.
+// The window's size (the main thread): the picture's from the next frame on.
+static std::atomic<uint64_t> g_window_pixels {0}; // width << 32 | height; 0: as the layer was made
+
+void SetLayerSize(double width, double height, double scale) {
+	const double w = std::round(width * scale), h = std::round(height * scale);
+	if (!(w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0)) {
+		return;
+	}
+	g_window_pixels.store(static_cast<uint64_t>(w) << 32u | static_cast<uint64_t>(h), std::memory_order_relaxed);
+	if (g.layer != nil && g.layer.contentsScale != scale) {
+		g.layer.contentsScale = scale; // (the messages' text)
+	}
+}
+
+static void FollowWindow() {
+	static uint64_t followed = 0;
+	const auto      pixels   = g_window_pixels.load(std::memory_order_relaxed);
+	if (pixels == followed) {
+		return;
+	}
+	followed          = pixels;
+	const CGSize size = CGSizeMake(static_cast<double>(pixels >> 32u), static_cast<double>(pixels & 0xffffffffu));
+	if (!CGSizeEqualToSize(g.layer.drawableSize, size)) {
+		g.layer.drawableSize = size;
+		PSM_LOG("window: %.0fx%.0f pixels", size.width, size.height);
+	}
+}
+
+// psm_seam.mm: sets the layer once the window exists.
 void SetLayer(CAMetalLayer* layer) {
 	g.layer = layer;
 	if (layer != nil) {
@@ -649,8 +676,10 @@ void SetLayer(CAMetalLayer* layer) {
 
 // Before anything of this library reads a word.
 [[gnu::constructor(101)]] static void ApplyFastWords() {
-	Settings::ApplyFast([](const char* name) { return std::getenv(name); },
-	                    [](const char* name, const char* value) { (void)::setenv(name, value, 1); });
+	const auto get = [](const char* name) { return std::getenv(name); };
+	const auto set = [](const char* name, const char* value) { (void)::setenv(name, value, 1); };
+	(void)Settings::ApplyPlay(get, set);
+	Settings::ApplyFast(get, set);
 }
 
 // The same for a title whose plants stand still: the words, and the rows of its wind programs.
@@ -674,6 +703,16 @@ void InitDevice() {
 	g.queue = [g.device newCommandQueueWithMaxCommandBufferCount:512];
 	PSM_LOG("device: %s (psmetal direct Metal renderer)%s", g.device.name.UTF8String,
 	        EnvBool("NPS5_PSM_FAST", false) ? ", NPS5_PSM_FAST" : "");
+	if (EnvBool("NPS5_PSM_PLAY", false)) {
+		std::string words;
+		for (const char* name: {"NPS5_PSM_GUARD_ON", "NPS5_PSM_NATIVE_MESH_INDIRECT", "NPS5_PSM_LABELS", "NPS5_PSM_LINK", "NPS5_PSM_BINDLESS",
+		                        "NPS5_PSM_LIST", "NPS5_PSM_FRAME_DONE", "NPS5_PSM_BLOCK_VIEWS", "NPS5_PSM_PACING"}) {
+			if (const char* value = std::getenv(name); value != nullptr && *value != 0) {
+				words += std::string(" ") + (name + std::strlen("NPS5_PSM_")) + "=" + value;
+			}
+		}
+		PSM_LOG("NPS5_PSM_PLAY:%s", words.c_str());
+	}
 	if (Plants::g_title != nullptr) {
 		const char* steps = std::getenv("KYTY_WIND_STEPS");
 		PSM_LOG("plants: %s has no wind sway by default, KYTY_WIND_STEPS=%s", Plants::g_title, steps != nullptr ? steps : "");
@@ -912,14 +951,21 @@ void PresentTexture(id<MTLTexture> texture) {
 			if (split) {
 				Commit("frame");
 			}
+			FollowWindow();
 			const auto          asked    = NowNs();
 			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
 			g_drawable_ns.fetch_add(NowNs() - asked, std::memory_order_relaxed);
 			if (drawable != nil) {
+				const auto window_w = static_cast<uint32_t>(drawable.texture.width);
+				const auto window_h = static_cast<uint32_t>(drawable.texture.height);
+				const auto place    = texture == nil || Config::StretchEnabled()
+				                          ? PresentRect {0, 0, window_w, window_h}
+				                          : FitPicture(texture.width, texture.height, window_w, window_h);
+				const bool whole    = place.width == window_w && place.height == window_h;
 				MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
 				pass.colorAttachments[0].texture     = drawable.texture;
 				pass.colorAttachments[0].loadAction  =
-				    texture != nil ? MTLLoadActionDontCare : MTLLoadActionClear;
+				    texture != nil && whole ? MTLLoadActionDontCare : MTLLoadActionClear;
 				pass.colorAttachments[0].clearColor  = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
 				pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 				id<MTLRenderCommandEncoder> enc =
@@ -928,6 +974,8 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderBegin(enc);
 				}
 				if (texture != nil) {
+					[enc setViewport:MTLViewport {static_cast<double>(place.x), static_cast<double>(place.y), static_cast<double>(place.width),
+					                              static_cast<double>(place.height), 0.0, 1.0}];
 					SetPresentPipeline(enc);
 					[enc setFragmentTexture:texture atIndex:0];
 					[enc setFragmentSamplerState:g.present_sampler atIndex:0];

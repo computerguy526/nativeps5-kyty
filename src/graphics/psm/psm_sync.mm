@@ -35,12 +35,8 @@ namespace Libs::Graphics::Psm::Sync {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 uint64_t NowNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 Clock::now().time_since_epoch())
-	                                 .count());
+	return AwakeNs();
 }
 
 struct Op {

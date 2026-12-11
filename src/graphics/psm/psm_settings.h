@@ -181,6 +181,67 @@ void ApplyFast(Get&& get, Set&& set) {
 	}
 }
 
+// NPS5_PSM_PLAY=1: what a person plays with, in one word (off by default). Before ApplyFast.
+// Where the environment says nothing itself:
+inline constexpr Word PlayWords[] = {
+    {"NPS5_PSM_FAST", "1"},
+    {"NPS5_PSM_LABELS", "auto"},      // the game hears that work is done when it is, without a command buffer for each
+    {"NPS5_PSM_LINK", "1"},           // outputs that no pixel stage reads are left out
+    {"NPS5_PSM_BINDLESS", "profile"}, // where the profile has KYTY_BINDLESS=1
+    {"NPS5_PSM_LIST", "1"},           // the launcher's shader list
+};
+// And these whatever it says: the GPU is never left to a game without them.
+inline constexpr Word PlaySafeWords[] = {
+    {"NPS5_PSM_GUARD_ON", "1"},
+    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}, // (3 stalled the GPU in some levels)
+};
+// What single titles need, in front of PlayWords.
+struct PlayTitle {
+	const char*           id;
+	std::span<const Word> words;
+};
+inline constexpr Word PlayVideoInset[] = {{"NPS5_PSM_FRAME_DONE", "1"}}; // a picture in the picture, made beside the frame
+inline constexpr Word PlayVirtualTextures[] = {
+    {"NPS5_PSM_FRAME_DONE", "1"},
+    {"NPS5_PSM_BLOCK_VIEWS", "1"}, // texture pages that a kernel writes as plain words
+    {"KYTY_BACK_ADDRESS_BASES", "1"},
+    {"KYTY_BACK_ADDRESS_BASES_GFX", "1"},
+};
+inline constexpr PlayTitle PlayTitles[] = {{"PPSA01325", PlayVideoInset}, {"PPSA07631", PlayVirtualTextures}};
+
+// get, set: as ApplyFast. Whether the word is on.
+template <typename Get, typename Set>
+bool ApplyPlay(Get&& get, Set&& set) {
+	if (!On(get("NPS5_PSM_PLAY"), false)) {
+		return false;
+	}
+	const auto fill = [&](std::span<const Word> words) {
+		for (const auto& word: words) {
+			if (!IsSet(get(word.name))) {
+				set(word.name, word.value);
+			}
+		}
+	};
+	for (const auto& word: PlaySafeWords) {
+		set(word.name, word.value);
+	}
+	const char* id = get("NPS5_TITLE_ID");
+	id             = IsSet(id) ? id : get("ASTROHYBRID_CACHE_TITLE_ID");
+	for (const auto& title: PlayTitles) {
+		if (id != nullptr && std::strcmp(id, title.id) == 0) {
+			fill(title.words);
+		}
+	}
+	// A frame rate the profile holds the game to: the frames come on the screen at it too. (Not KYTY_FPS_LIMIT_MILLI,
+	// which only limits: those are shown as soon as they are done.)
+	if (const char* pacer = get("KYTY_PACER"); IsSet(pacer) && std::strtol(pacer, nullptr, 10) >= 10) {
+		constexpr Word paced[] = {{"NPS5_PSM_PACING", "1"}};
+		fill(paced);
+	}
+	fill(PlayWords);
+	return true;
+}
+
 } // namespace Libs::Graphics::Psm::Settings
 
 #endif // KYTY_GRAPHICS_PSM_SETTINGS_H_
