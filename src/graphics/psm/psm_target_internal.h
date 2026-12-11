@@ -48,6 +48,8 @@ void MaterializeSurfaceFill(id<MTLTexture> base);
 // `texture` is an image that a T# with compression names: a fast clear of that compression data is made before its next
 // use (NoteSampled), as for a target.
 void NoteClearableImage(id<MTLTexture> texture, const ColorAttachment& color);
+// It has none (any more).
+void ForgetClearableImage(id<MTLTexture> texture);
 // psm_texture: the GPU wrote this texture of the address.
 void MarkImageWritten(uint64_t address, id<MTLTexture> texture);
 // The same for the depth buffer at `address` (or the stencil with it): a pending fast clear (HTILE)
