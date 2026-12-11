@@ -222,6 +222,10 @@ bool           QueueQueryClear(uint64_t dst, const void* data, uint64_t bytes);
 bool           FrameDoneWaits() noexcept;
 uint64_t       RecordedTick() noexcept;
 void           WaitFrameDone(uint64_t tick);
+bool           TraceOn() noexcept; // NPS5_PSM_CP_TRACE
+void           Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));
+uint64_t       CurrentTick() noexcept;
+uint64_t       KnownGpuTick() noexcept;
 } // namespace Sync
 } // namespace Psm
 #endif
@@ -1108,6 +1112,14 @@ void GuestGpu::Done() {
 		Common::LockGuard queue_lock(m_queue_mutex);
 		target              = m_done_boundary;
 		m_done_boundary     = m_next_submission_sequence - 1;
+#if defined(KYTY_PSM)
+		if (Psm::Sync::TraceOn()) [[unlikely]] {
+			Psm::Sync::Trace("GAME suspend point: up to %llu, oldest unfinished %llu, newest %llu",
+			                 static_cast<unsigned long long>(target),
+			                 static_cast<unsigned long long>(m_in_flight.empty() ? 0 : *m_in_flight.begin()),
+			                 static_cast<unsigned long long>(m_done_boundary));
+		}
+#endif
 	}
 	if (IsGpuThread() || target == 0) {
 		return;
@@ -1137,6 +1149,9 @@ void GuestGpu::Done() {
 		}
 	}
 #if defined(KYTY_PSM)
+	if (Psm::Sync::TraceOn()) [[unlikely]] {
+		Psm::Sync::Trace("GAME suspend point returns");
+	}
 	// Nothing is copied when the packets are read: the GPU reads the frame's own memory, which
 	// the game takes back when this returns.
 	if (gpu_tick != 0) {
@@ -2012,6 +2027,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	    ReadDecision(CpDecide::SiteWait, reinterpret_cast<uint64_t>(addr), sizeof(T), &value);
 	bool        passed = TestWaitRegMemValue(value, ref, mask, func);
 #if defined(KYTY_PSM)
+	[[maybe_unused]] const T memory = value; // (before a pending label's value takes its place)
 	// psm (direct Metal, zero-copy guest memory), split labels: a pending label value is newer
 	// than guest memory. A reset that is still on the GPU timeline leaves the old "done" value of
 	// the frame before in memory; the wait must be tested against the pending value, or it passes
@@ -2042,6 +2058,27 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	} else if (!passed) {
 		LogCpAddress("wait-suspend", op.addr, static_cast<uint64_t>(value), sizeof(T), queue);
 	}
+#if defined(KYTY_PSM)
+	if (g_gpu_state != nullptr && Psm::Sync::TraceOn()) [[unlikely]] {
+		static uint64_t last[64] {};
+		const auto      key  = passed ? 0 : op.addr ^ (uint64_t {op.ref} << 40u);
+		auto&           seen = last[queue & 63u];
+		if (seen != key) { // the first failure, and the pass after one
+			seen               = key;
+			T          pending = memory;
+			const bool visible = g_gpu_state->CpVisibleLabelValue(op.addr, sizeof(T), &pending);
+			Psm::Sync::Trace("q%u wait %s: 0x%llx (%zu bytes) & %llx func %u ref %llx, memory %llx, pending %s%llx, its tick %llu, "
+			                 "tick %llu, GPU %llu",
+			                 queue, passed ? "passes" : "fails", static_cast<unsigned long long>(op.addr), sizeof(T),
+			                 static_cast<unsigned long long>(mask), static_cast<uint32_t>(func),
+			                 static_cast<unsigned long long>(ref), static_cast<unsigned long long>(memory),
+			                 visible ? "" : "none ", static_cast<unsigned long long>(pending),
+			                 static_cast<unsigned long long>(g_gpu_state->DeferredLabelTick(op.addr, sizeof(T))),
+			                 static_cast<unsigned long long>(Psm::Sync::CurrentTick()),
+			                 static_cast<unsigned long long>(Psm::Sync::KnownGpuTick()));
+		}
+	}
+#endif
 	blocked.Observed(static_cast<uint64_t>(value));
 	if (CpDecide::StatsEnabled()) {
 		// The suspension of a wait: its first failed evaluation to its pass, by the first one's
@@ -2496,6 +2533,13 @@ void GuestGpu::Enqueue(Submission submission) {
 		HangTrace::RecordCp(event);
 	}
 	m_in_flight.insert(submission.sequence);
+#if defined(KYTY_PSM)
+	if (Psm::Sync::TraceOn()) [[unlikely]] {
+		Psm::Sync::Trace("GAME submits q%u #%llu %zu words, fence %llu", submission.queue_id,
+		                 static_cast<unsigned long long>(submission.sequence), submission.commands.size(),
+		                 static_cast<unsigned long long>(submission.frame_fence));
+	}
+#endif
 	if (m_sequencer != nullptr && submission.queue_id == 0) {
 		// Admission order is the sequencer's parse order (and the resolver's queue-0 order).
 		CpSeq::Intake intake;
@@ -2611,6 +2655,18 @@ void GuestGpu::ThreadRun(void* data) {
 							queue.front().fence_hold_ns = CpNowNs();
 						}
 						fence_held = true;
+#if defined(KYTY_PSM)
+						if (Psm::Sync::TraceOn()) [[unlikely]] {
+							static uint64_t last = 0;
+							if (last != queue.front().sequence) {
+								last = queue.front().sequence;
+								Psm::Sync::Trace("q%u #%llu held by the frame fence %llu, oldest unfinished %llu", id,
+								                 static_cast<unsigned long long>(last),
+								                 static_cast<unsigned long long>(queue.front().frame_fence),
+								                 static_cast<unsigned long long>(*gpu->m_in_flight.begin()));
+							}
+						}
+#endif
 						continue;
 					}
 					if (queue.front().fence_hold_ns != 0 &&
@@ -2755,7 +2811,21 @@ void GuestGpu::ThreadRun(void* data) {
 			// The overlay's GPU-thread busy time (upstream 94094c692).
 			const Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+#if defined(KYTY_PSM)
+			const bool trace = Psm::Sync::TraceOn();
+			if (trace) [[unlikely]] {
+				Psm::Sync::Trace("slice q%u #%llu%s", submission.queue_id,
+				                 static_cast<unsigned long long>(submission.sequence), submission.started ? " again" : "");
+			}
+#endif
 			complete = gpu->Process(submission);
+#if defined(KYTY_PSM)
+			if (trace) [[unlikely]] {
+				Psm::Sync::Trace("slice q%u #%llu ends: %s", submission.queue_id,
+				                 static_cast<unsigned long long>(submission.sequence),
+				                 complete ? "complete" : submission.command_execution.Yielded() ? "yields" : "waits");
+			}
+#endif
 		}
 		HangWatchdog::NoteQueue(
 		    submission.queue_id, submission.sequence,
@@ -4929,6 +4999,11 @@ CpSeq::Result CommandProcessor::ExecWaitFlipDone(const CpSeq::WaitFlipDoneOp& op
 		const auto queue =
 		    m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
 		HangWatchdog::NoteQueueWait(queue, "WAIT_FLIP_DONE", handle, 0, 1, index, 0, 0);
+#if defined(KYTY_PSM)
+		if (Psm::Sync::TraceOn()) [[unlikely]] {
+			Psm::Sync::Trace("q%u waits for the flip of buffer %d", queue, index);
+		}
+#endif
 		return {true, 0};
 	}
 	m_flip_wait_suspended = false;
