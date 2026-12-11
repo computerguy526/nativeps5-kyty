@@ -23,6 +23,14 @@ namespace Libs::Graphics::Psm::Settings {
 	return IsSet(text) ? std::strtoll(text, nullptr, 0) != 0 : fallback;
 }
 
+// NPS5_PSM_CS_ONE_LANE (psmcs, default off): a wave64 compute program that the recompiler proves lane-local
+// (KYTY_LANE_LOCAL: no lane reads another, no LDS / GDS / lane counts) runs one guest lane per Metal thread
+// instead of two. Not set: the profile's KYTY_LANE_LOCAL is left as it is. Goes into the code generation's
+// fingerprint, so a program cache made with it is another cache.
+[[nodiscard]] inline bool CsOneLane(const char* psm, const char* profile) {
+	return IsSet(psm) ? On(psm, false) : On(profile, false);
+}
+
 // Bindless images. NPS5_PSM_BINDLESS: 0, 1, or "profile" = as the profile's KYTY_BINDLESS says (not
 // set: off). BindlessDefault stands in for it when it is not set: "profile" turns them on for every
 // title whose profile has KYTY_BINDLESS=1, once one of them ran clean.

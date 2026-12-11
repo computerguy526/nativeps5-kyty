@@ -33,6 +33,16 @@ PSM_TEST(bindless_follows_the_profile) {
 	PSM_CHECK(!Bindless("0", "1", "profile")); // its own word still turns them off
 }
 
+// NPS5_PSM_CS_ONE_LANE: off unless asked; its own word wins over the profile's KYTY_LANE_LOCAL.
+PSM_TEST(cs_one_lane) {
+	PSM_CHECK(!CsOneLane(nullptr, nullptr));
+	PSM_CHECK(!CsOneLane("", nullptr));
+	PSM_CHECK(CsOneLane("1", nullptr));
+	PSM_CHECK(!CsOneLane("0", "1")); // its own word turns the profile's off
+	PSM_CHECK(CsOneLane(nullptr, "1"));
+	PSM_CHECK(!CsOneLane(nullptr, "0"));
+}
+
 // KYTY_PIPELINE_SKIP: 1 (the shared preset) and not set leave the frame's budget in charge.
 PSM_TEST(draws_wait_for_pipelines) {
 	PSM_EQ(DrawWaitMs(nullptr, nullptr, nullptr), NoFixedWait);
