@@ -939,8 +939,16 @@ static double AutoCapFloor() {
 	return f >= 1.0 && f <= 240.0 ? f : AutoCap::kDefaultFloorFps;
 }
 
+// KYTY_FPS_AUTOCAP_MAX=<10..240> (default unset = none): KYTY_FPS_LIMIT_MILLI=auto never goes
+// above it (autoCap.h; promotion mode too). The ASTRO profile sets 60.
+static double AutoCapMax() {
+	const char*  v = std::getenv("KYTY_FPS_AUTOCAP_MAX");
+	const double f = v != nullptr ? std::strtod(v, nullptr) : 0.0;
+	return f >= 10.0 && f <= 240.0 ? f : 0.0;
+}
+
 struct AutoCapRun {
-	AutoCap::Controller    controller {AutoCapFloor()};
+	AutoCap::Controller    controller {AutoCapFloor(), AutoCapMax()};
 	AutoCap::Estimator     estimator; // vblank thread only
 	AutoCap::WorkEstimator work;
 	AutoCap::PromoCap      promo; // KYTY_FPS_AUTOCAP=promotion, adaptive (ProMotion) screens
@@ -993,8 +1001,11 @@ static void AutoCapTick(AutoCapRun& r, bool enabled) {
 			log = r.controller.Changed();
 		}
 	}
-	const auto cap_milli =
-	    static_cast<uint32_t>((r.promo_on ? r.promo.Cap() : r.controller.Cap()) * 1000.0 + 0.5);
+	double cap = r.promo_on ? r.promo.Cap() : r.controller.Cap();
+	if (static const double ceiling = AutoCapMax(); r.promo_on && ceiling > 0.0 && (cap <= 0.0 || cap > ceiling)) {
+		cap = ceiling;
+	}
+	const auto cap_milli = static_cast<uint32_t>(cap * 1000.0 + 0.5);
 	st.cap_milli.store(cap_milli, std::memory_order_relaxed);
 	if (log && r.promo_on) {
 		const auto& s = r.controller.Current();
