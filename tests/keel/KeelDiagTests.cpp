@@ -716,8 +716,14 @@ static void FlightProcessLayer() {
 	const size_t img_bytes = static_cast<size_t>(hdr.images) * 64;
 	CHECK(raw.size() > img_bytes);
 	const std::string tail = raw.substr(raw.size() - img_bytes);
-	CHECK(tail.find('/') == std::string::npos); // basenames only: no user paths in a dump
-	CHECK(tail.find("KeelDiagTests") != std::string::npos || tail.find("Diag") != std::string::npos);
+	bool slash = false, ours = false;
+	for (uint32_t i = 0; i < hdr.images; i++) { // entry: u64 base + char name[56]; the base bytes may be anything
+		const std::string name(tail.data() + i * 64 + 8, strnlen(tail.data() + i * 64 + 8, 56));
+		slash |= name.find('/') != std::string::npos;
+		ours |= name.find("Diag") != std::string::npos;
+	}
+	CHECK(!slash); // basenames only: no user paths in a dump
+	CHECK(ours);
 
 	// DumpSafe: no allocation path, names the file, refuses a second dump while one runs, honours the cap.
 	char path[512];
