@@ -170,6 +170,13 @@ struct Resolver {
 			    IsMetadataRange(base, ref.size)) {
 				const bool uniform = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
 				                     snapshot.uniform_fill.resource == index;
+				if (static int logged = 0; !dispatch->fill && !uniform && logged < 24) {
+					logged++;
+					PSM_LOG("metadata writer: cs %016llx, %ux%ux%u groups, buffer %u, stride %u x %u",
+					        static_cast<unsigned long long>(info.shader_hash), dispatch->groups[0],
+					        dispatch->groups[1], dispatch->groups[2], index, descriptor.Stride(),
+					        descriptor.NumRecords());
+				}
 				NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
 				                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
 			}
