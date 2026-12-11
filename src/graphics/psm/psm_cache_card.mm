@@ -253,7 +253,7 @@ void Tick() {
 		}
 	}
 	const CGSize size = over.bounds.size; // the window's, in points: a window of another size or fullscreen is read again each tick
-	const double fraction = c.bar.Update(Eta::Fraction(all), all_total != 0 || preparing);
+	const double fraction = c.bar.Update(Eta::CountFraction(all), all_total != 0 || preparing, all_done);
 	if (place == Eta::Place::Centre) {
 		const auto g = Eta::CardOf(size.width, size.height);
 		const CGFloat H = size.height;

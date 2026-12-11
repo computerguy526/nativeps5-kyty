@@ -49,6 +49,14 @@ inline constexpr Weights kWeights {};
 	return total > 0 ? std::clamp(WeightedDone(w, k) / total, 0.0, 1.0) : 1.0;
 }
 
+// The bar, the percent and the count line are ONE unit: the builds themselves (done / total of every kind); the weights only
+// serve the time left (the estimator). 1 when there is no work.
+[[nodiscard]] inline double CountFraction(const Work& w) {
+	const uint64_t total = w.shaders_total + w.pipelines_total + w.kernels_total;
+	const uint64_t done  = w.shaders_done + w.pipelines_done + w.kernels_done;
+	return total > 0 ? std::clamp(static_cast<double>(done) / static_cast<double>(total), 0.0, 1.0) : 1.0;
+}
+
 // What the time left is rounded to, in seconds, for the words below: 0 = "almost done".
 //   90 s and more: whole minutes; 57 to 90 s: 1 minute; under that: steps of 5 s, 10 s at least; under 8 s: done.
 [[nodiscard]] inline uint32_t Quantise(double seconds) {
@@ -234,9 +242,13 @@ inline constexpr uint64_t kGaveUpNoticeMs = 10000;
 class Bar {
 public:
 	// fraction 0..1 of the whole; finished or no work: the next work starts a new bar.
-	double Update(double fraction, bool work) {
-		if (!work) {
+	// done: builds finished so far (all kinds); fewer than before means other work has begun (a new session): a new bar.
+	double Update(double fraction, bool work, uint64_t done = 0) {
+		if (!work || done < m_done) {
 			m_shown = 0;
+		}
+		m_done = done;
+		if (!work) {
 			return 0;
 		}
 		m_shown = std::max(m_shown, std::clamp(fraction, 0.0, 1.0));
@@ -244,7 +256,8 @@ public:
 	}
 
 private:
-	double m_shown = 0;
+	double   m_shown = 0;
+	uint64_t m_done  = 0;
 };
 
 // What is on the screen: the card stays kCardGraceMs after the work it shows looked over (a phase that ends and one that starts
