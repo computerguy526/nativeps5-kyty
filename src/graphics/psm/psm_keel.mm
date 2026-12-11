@@ -141,6 +141,13 @@ bool     ApiIsGpuWritten(uint64_t addr, uint64_t size) { return P::Memory::IsGpu
 void     ApiLogGuestWrite(const char* what, uint64_t addr, uint64_t size) { P::Memory::LogGuestWrite(what, addr, size); }
 uint64_t ApiPresents() { return P::GetCounters().presents.load(std::memory_order_relaxed); }
 
+// ABI 3
+void ApiDrawPacket(uint32_t fence) { P::DrawPacket(fence); }
+bool ApiQueryResult(uint64_t address, uint64_t value) { return P::Sync::QueryResult(address, value); }
+void ApiFlushQueryResults() { P::Sync::FlushQueryResults(); }
+const uint8_t* ApiSnapshotGds(uint32_t dw_offset, uint32_t dw_count) { return P::Sync::SnapshotGds(dw_offset, dw_count); }
+void ApiReleaseGds(const uint8_t* data) { P::Sync::ReleaseGds(data); }
+
 const Keel::Renderer kPsm = [] {
 	Keel::Renderer r;
 	r.shutdown          = ApiShutdown;
@@ -169,6 +176,8 @@ const Keel::Renderer kPsm = [] {
 	r.drain_draws_for_label = ApiDrainDrawsForLabel; r.end_rendering = ApiEndRendering; r.barrier = ApiBarrier;
 	r.label_fill = ApiLabelFill; r.take_query_clear = ApiTakeQueryClear; r.is_gpu_written = ApiIsGpuWritten;
 	r.log_guest_write = ApiLogGuestWrite; r.presents = ApiPresents;
+	r.draw_packet = ApiDrawPacket; r.query_result = ApiQueryResult; r.flush_query_results = ApiFlushQueryResults;
+	r.snapshot_gds = ApiSnapshotGds; r.release_gds = ApiReleaseGds;
 	return r;
 }();
 // The table is installed when the library loads, before the host starts the GPU (psm is keel_gpu's only renderer).
