@@ -794,6 +794,24 @@ if(APPLE)
 	endforeach()
 endif()
 
+# keel_gmem (workstream E): guest memory for the GPU (range table, watch folding, CPU access, shadow). Standalone,
+# the tests need no GPU library and no game data (KeelGmemArenaTests.mm also drives a Metal fill when a device exists).
+# tests/keel/build_gmem_tests.sh builds and runs the same sources without cmake.
+if(APPLE)
+	add_library(keel_gmem STATIC EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/keel/gmem/gmem.cpp")
+	target_include_directories(keel_gmem PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/gmem")
+	foreach(gmem_test KeelGmemRangesTests KeelGmemWatchTests KeelGmemShadowTests)
+		string(TOLOWER "${gmem_test}" gmem_target)
+		add_executable(${gmem_target} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/${gmem_test}.cpp")
+		target_include_directories(${gmem_target} PRIVATE "${KYTY_SOURCE_DIR}/keel/gmem" "${KYTY_TESTS_DIR}/keel")
+		target_link_libraries(${gmem_target} keel_gmem)
+	endforeach()
+	add_executable(keelgmemarenatests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelGmemArenaTests.mm")
+	target_include_directories(keelgmemarenatests PRIVATE "${KYTY_TESTS_DIR}/keel")
+	target_compile_options(keelgmemarenatests PRIVATE -fobjc-arc)
+	target_link_libraries(keelgmemarenatests keel_gmem "-framework Metal" "-framework Foundation")
+endif()
+
 # keel_agc (workstream D): differential test of src/keel/agc against Kyty's libs/agc.cpp. Kyty's object is linked with
 # stubs (tests/keel/KeelAgcStubs.cpp) for the process services its other functions use, hence dynamic_lookup.
 # tests/keel/build_agc_tests.sh builds and runs the same sources without cmake (this is the path run on b1).
