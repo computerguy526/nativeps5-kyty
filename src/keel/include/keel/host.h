@@ -63,6 +63,17 @@ inline PlanSnapshot CurrentPlan() {
 	        c.drawables.load(std::memory_order_relaxed)};
 }
 
+// The auto pacer's interval (KYTY_PACER=1): the front end's one controller (videoOut.cpp PacerTick) publishes it; the renderer side
+// reads it (PresentPlan::Tick via PaceInputs::auto_interval_s). 0 = none. One controller, two readers: no second estimator.
+namespace Detail {
+inline std::atomic<double>& AutoPacerCell() {
+	static std::atomic<double> t {0.0};
+	return t;
+}
+} // namespace Detail
+inline void   SetAutoPacerInterval(double s) { Detail::AutoPacerCell().store(s, std::memory_order_relaxed); }
+inline double AutoPacerInterval() { return Detail::AutoPacerCell().load(std::memory_order_relaxed); }
+
 // The window the host made, for the renderer's start(const HostWindow*) (psm_keel.mm): published once by the window code,
 // read by anyone. An all-zero window = none yet.
 namespace Detail {
