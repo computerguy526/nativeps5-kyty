@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -317,6 +318,7 @@ struct DrawJob {
 	Primitive             primitive;
 	const Program*        vertex      = nullptr;
 	const Program*        pixel       = nullptr;
+	const Program*        counting    = nullptr; // pixel's twin with the mip statistics, where the draw asks for it
 	uint64_t              vertex_hash = 0;
 	uint64_t              programs    = 0; // a key of both stages' guest programs
 	ShaderParams          vertex_params, pixel_params; // between PrepareInputs and PreparePrograms
@@ -419,7 +421,16 @@ bool WaitModule(const ShaderModule* module, int64_t wait_ns) {
 	return module->state.load(std::memory_order_acquire) == ShaderState::Ready;
 }
 
-ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs) {
+// Whether both stages read their argument block and push constants alike.
+bool SameArguments(const ShaderReflection& a, const ShaderReflection& b) {
+	return a.slot_count == b.slot_count && a.sizes_slot == b.sizes_slot && a.uses_bindless == b.uses_bindless && a.uses_push == b.uses_push &&
+	       std::ranges::equal(a.bindings, b.bindings, [](const SlotBinding& x, const SlotBinding& y) {
+		       return x.kind == y.kind && x.cls == y.cls && x.slot == y.slot && x.count == y.count;
+	       });
+}
+
+// spare: the draw does without it until it is built.
+ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_inputs, bool spare = false) {
 	auto&          d   = D();
 	const uint64_t key = program.id ^ (program.guest_key * 0x94d049bb133111ebull) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull) ^
 	                     (uint64_t {missing_inputs} * 0xc2b2ae3d27d4eb4full) ^
@@ -427,21 +438,9 @@ ShaderModule* Module(const Program& program, uint32_t flags, uint32_t missing_in
 	auto& slot = d.modules[key];
 	if (slot == nullptr) {
 		// The guest's hash is for psm_shader's list of shaders that hang the GPU (they come back
-		// Failed and their draws are skipped). Generic: it builds before and after that argument
-		// exists.
-		const auto get = [&](auto guest_hash) {
-			if constexpr (requires {
-				              GetShaderModule(program.spirv, program.stage, program.id, flags, false,
-				                              missing_inputs, guest_hash, program.guest_key);
-			              }) {
-				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
-				                       missing_inputs, guest_hash, program.guest_key);
-			} else {
-				return GetShaderModule(program.spirv, program.stage, program.id, flags, false,
-				                       missing_inputs);
-			}
-		};
-		slot = get(program.info.shader_hash);
+		// Failed and their draws are skipped).
+		slot = GetShaderModule(program.spirv, program.stage, program.id, flags, false, missing_inputs,
+		                       program.info.shader_hash, program.guest_key, spare);
 	}
 	return slot;
 }
@@ -1488,11 +1487,12 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
 	    vertex_info.user_clip_planes);
 	const Program* pixel = nullptr;
+	job.counting         = nullptr;
 	if (ps_active) {
 		// The twin with the mip statistics has its depth test before the shader: what it discards would leave its depth.
 		const bool may_count = !((pixel_info.ps_pixel_kill_enable || ctx.GetShaderRegisters().AlphaToMask()) &&
 		                         ShaderRecompiler::DrawWritesDepthOrStencil(ctx));
-		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor, may_count);
+		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor, may_count, LodStats::Waits(), job.counting);
 		if (pixel == nullptr) {
 			counts.unsupported++;
 			return Prepared::Done;
@@ -1623,7 +1623,14 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			Compute::NoteDrawTarget(pass.depth.surface.address);
 		}
 	}
-	const bool must_wait = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0);
+	// NPS5_PSM_SKIP_HOLES=1 (off): also one that leaves a hole may be left out (StandsAlone), and any number in a frame.
+	static const bool skip_holes = EnvBool("NPS5_PSM_SKIP_HOLES", false);
+	const auto&       depth      = ctx.GetDepthControl();
+	const bool        counted    = args.kind == DrawArgs::Kind::Auto || args.kind == DrawArgs::Kind::Indexed;
+	const bool        must_wait  = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0) ||
+	                       (!skip_holes && (Budget().LeftOutEnough() ||
+	                                        !StandsAlone(depth.z_enable, pass.depth.bound && pass.depth.depth_write, depth.zfunc,
+	                                                     counted ? args.index_count : UINT32_MAX)));
 	const auto wait_ns   = [&]() -> int64_t {
 		if (FixedWaitMs() != NoFixedWait) {
 			return FixedWaitMs() < 0 ? -1 : FixedWaitMs() * 1000000;
@@ -1643,6 +1650,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			d.counters.unsupported++;
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 		if (pass.depth.bound && (pass.depth.depth_clear || pass.depth.stencil_clear)) {
 			(void)BeginOrContinue(pass); // the clear is the pass's load action
@@ -1662,21 +1670,30 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (skip_pending(vertex_module)) {
 		return true;
 	}
-	const ShaderModule* pixel_module = nullptr;
+	const ShaderModule* pixel_module    = nullptr;
+	const ShaderModule* counting_module = nullptr; // its twin with the mip statistics, if that is built
 	if (pixel != nullptr) {
 		auto* module = pixel_base;
 		if (skip_pending(module)) {
 			return true;
 		}
-		if (const auto missing =
-		        module->refl.input_locations & ~vertex_module->refl.output_locations;
-		    missing != 0) {
+		const auto missing = module->refl.input_locations & ~vertex_module->refl.output_locations;
+		if (missing != 0) {
 			module = Module(*pixel, ShaderFlagNone, missing);
 			if (skip_pending(module)) {
 				return true;
 			}
 		}
 		pixel_module = module;
+		if (job.counting != nullptr) {
+			auto* twin = Module(*job.counting, ShaderFlagNone, missing, true);
+			if (LodStats::Waits()) {
+				(void)WaitModule(twin, -1);
+			}
+			if (twin->state.load(std::memory_order_acquire) == ShaderState::Ready && SameArguments(twin->refl, module->refl)) {
+				counting_module = twin;
+			}
+		}
 	}
 
 	// A draw that can write nothing (an occlusion query's box; the queries are answered without the
@@ -2115,6 +2132,19 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		d.counters.no_target++;
 		return true;
 	}
+	// The pixel stage that counts texture levels in the plain one's place. It draws the same picture: until its
+	// pipeline is built nobody waits, the draw is not counted.
+	if (counting_module != nullptr) {
+		set_formats(active.formats);
+		key.fragment_key = counting_module->key;
+		id<MTLRenderPipelineState> counts = LodStats::Waits() ? nil : SparePipeline(key, vertex_module, counting_module);
+		if (counts != nil || LodStats::Waits()) {
+			pixel_module = counting_module;
+			pipeline     = counts; // (NPS5_PSM_APART has the plain one's)
+		} else {
+			key.fragment_key = pixel_module->key;
+		}
+	}
 	if (clamped) {
 		g_clamped_run.pass = active.serial;
 	}
@@ -2171,6 +2201,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			}
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 		LogDraw(ctx, ucfg, args, d, job, active, "no pipeline");
 		return true;
@@ -2404,6 +2435,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			d.counters.unsupported++;
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 	}
 	d.counters.draws++;

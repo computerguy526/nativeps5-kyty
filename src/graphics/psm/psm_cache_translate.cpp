@@ -111,11 +111,11 @@ ListInput Load(const std::string& path) {
 		const auto stages   = out.records.shaders.size();
 		const auto learned  = AddLearned(list, out.records);
 		const auto merged   = AddMergedPasses(out.records, out.own);
-		const char* word    = std::getenv("NPS5_PSM_LIST_COUNTING"); // seen: not in levels nobody played yet
+		// (NPS5_PSM_LIST_COUNTING=all: also those that no session had. Draws do without them until they are built.)
+		const char* word    = std::getenv("NPS5_PSM_LIST_COUNTING");
+		const bool  all     = word != nullptr ? std::string_view(word) == "all" : LodStats::Waits();
 		const auto counting = AddCounting(out.records, stages,
-		                                  !LodStats::Enabled()                                 ? CountingStages::None
-		                                  : word != nullptr && std::string_view(word) == "seen" ? CountingStages::Seen
-		                                                                                        : CountingStages::All);
+		                                  !LodStats::Enabled() ? CountingStages::None : all ? CountingStages::All : CountingStages::Seen);
 		if (learned != 0) {
 			std::fprintf(stderr, "[psm] cache: list: %zu pipelines this renderer's sessions had more, %zu for passes as theirs, %zu that count texture levels\n",
 			             learned, merged, counting);
@@ -127,6 +127,11 @@ ListInput Load(const std::string& path) {
 		listed->entries.emplace(GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base,
 		                                    entries[i].push_data_cursor, s.static_state, entries[i].specialization),
 		                        i);
+	}
+	for (const auto& s: out.records.shaders) {
+		if (!LodStats::Waits() && s.stage == static_cast<uint32_t>(ShaderType::Pixel) && !listed->entries.contains(s.guest) && listed->entries.contains(s.guest ^ CountingTwin)) {
+			out.spare.insert(s.Key());
+		}
 	}
 	// Those whose code was not found.
 	for (uint32_t i = 0; i < list.permutations.size() && i < listed->resolved.permutation_entry.size(); i++) {

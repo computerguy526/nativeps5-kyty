@@ -113,7 +113,7 @@ const Program* GetProgram(const ShaderParams&, ShaderComputeInputInfo& input, St
 	return g_program;
 }
 ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool wait, uint32_t, uint64_t,
-                              uint64_t) {
+                              uint64_t, bool) {
 	if (wait) usleep(g_build_ms.load() * 1000u); // (on a building thread)
 	return g_module;
 }

@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
 #include "graphics/host_gpu/renderer/windSteps.h"
 #include "graphics/psm/psm_cache.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
@@ -531,7 +532,8 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 template <typename InputInfo>
 std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
                                          const IR::ResourceSpecialization& specialization, std::string& why,
-                                         bool counting = false, uint32_t primitives = 0) { // of a mesh threadgroup (0: its own)
+                                         bool counting = false, uint32_t primitives = 0, // of a mesh threadgroup (0: its own)
+                                         bool drawn = false) { // its code is a draw's already
 	const auto kept = [](const Program* program) { return std::shared_ptr<const Program>(std::shared_ptr<void> {}, program); };
 	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
 	if (stored.input_info.size() != stored_bytes) {
@@ -562,7 +564,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
 		// As a draw (shader.cpp ApplyKillExits): a program KYTY_KILL_EXITS_SHADERS rewrites is
 		// translated from its rewritten code.
-		const auto* entry = params.back_code.empty()
+		const auto* entry = params.back_code.empty() && !drawn
 		                        ? KillExits::Registered(params.hash, params.code, true)
 		                        : nullptr;
 		if (entry != nullptr && !entry->rewritten.empty() && KillExits::UseRewritten(params.hash)) {
@@ -614,6 +616,18 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		}
 		return nullptr;
 	};
+	std::vector<uint8_t> specialization_bytes, info, encoded;
+	IR::EncodeSpecialization(specialization, specialization_bytes);
+	const auto name = [&](Program& program) {
+		program.id        = XXH3_64bits(program.spirv.data(), program.spirv.size() * sizeof(uint32_t));
+		program.guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count,
+		                                       GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
+		                                       specialization_bytes);
+		if (counting) {
+			program.guest_key ^= Cache::CountingTwin;
+		}
+	};
+	ProgramDiskCache::SourceKey disk_key;
 	{
 		std::scoped_lock lock(state.mutex);
 		InitDisk(state);
@@ -624,6 +638,33 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 			}
 			if (const auto* program = find(*it->second); program != nullptr && smaller(program->info) == 0) {
 				return kept(program);
+			}
+		}
+		if (state.disk != nullptr) {
+			ProgramDiskCache::BuildSourceKey({.stage           = static_cast<uint32_t>(stage),
+			                                  .hash            = key.hash,
+			                                  .user_data_count = key.user_data_count,
+			                                  .code_size       = key.code_size,
+			                                  .static_state    = key.static_state,
+			                                  .wave_size       = options.wave_size,
+			                                  .user_data_base  = options.user_data_base,
+			                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
+			                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
+			                                  .code            = params.code,
+			                                  .back_code       = params.back_code},
+			                                 disk_key);
+		}
+		if (drawn && state.disk != nullptr) { // an earlier session's, or a list's
+			const auto record = state.disk->FindPermutation(disk_key.digest, push_cursor, specialization_bytes);
+			auto       known  = std::make_shared<Program>();
+			if (record.has_value() && record->spirv.size() % 4u == 0 && !record->spirv.empty() &&
+			    IR::DecodeCompiledShaderInfo(record->info, known->info)) {
+				known->stage          = stage;
+				known->specialization = specialization;
+				known->spirv.resize(record->spirv.size() / 4u);
+				std::memcpy(known->spirv.data(), record->spirv.data(), record->spirv.size());
+				name(*known);
+				return known;
 			}
 		}
 	}
@@ -651,34 +692,11 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	if (const auto fit = smaller(program->info); fit != 0) {
 		return GetListed<InputInfo>(stored, entry, specialization, why, counting, fit);
 	}
-	std::vector<uint8_t> specialization_bytes, info, encoded;
-	IR::EncodeSpecialization(specialization, specialization_bytes);
 	IR::EncodeCompiledShaderInfo(program->info, info);
-	program->id        = XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
-	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count,
-	                                        GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
-	                                        specialization_bytes);
-	if (counting) {
-		program->guest_key ^= Cache::CountingTwin;
-	}
+	name(*program);
 	std::scoped_lock lock(state.mutex);
 	state.counters.compile_ns += NowNs() - begin;
 	state.counters.translated++;
-	ProgramDiskCache::SourceKey disk_key;
-	if (state.disk != nullptr) {
-		ProgramDiskCache::BuildSourceKey({.stage           = static_cast<uint32_t>(stage),
-		                                  .hash            = key.hash,
-		                                  .user_data_count = key.user_data_count,
-		                                  .code_size       = key.code_size,
-		                                  .static_state    = key.static_state,
-		                                  .wave_size       = options.wave_size,
-		                                  .user_data_base  = options.user_data_base,
-		                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
-		                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
-		                                  .code            = params.code,
-		                                  .back_code       = params.back_code},
-		                                 disk_key);
-	}
 	if (const auto it = state.sources.find(key); it != state.sources.end()) {
 		if (const auto* present = find(*it->second); present != nullptr) {
 			return kept(present); // a draw was quicker
@@ -699,6 +717,26 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	}
 	slot->programs.push_back(std::move(program));
 	return kept(slot->programs.back().get());
+}
+
+// The twin with the mip statistics of a draw's program, from what that one was made from. Any thread.
+void MakeCounting(const Program& plain, const ShaderJournal::Source& source, uint32_t push_cursor) {
+	std::string          why;
+	ShaderJournal::Entry entry;
+	entry.push_data_cursor = push_cursor;
+	auto twin              = GetListed<ShaderPixelInputInfo>(source, entry, plain.specialization, why, true, 0, true);
+	if (twin == nullptr) {
+		std::printf("[psm] mip statistics: ps 0x%016" PRIx64 " is not counted: %s\n", source.hash, why.c_str());
+		return;
+	}
+	static std::mutex mutex;
+	static auto*      twins = new std::vector<std::shared_ptr<const Program>>; // never freed, as all that draws use
+	const auto*       made  = twin.get();
+	{
+		std::scoped_lock lock(mutex);
+		twins->push_back(std::move(twin));
+	}
+	plain.counting.store(made, std::memory_order_release);
 }
 
 } // namespace
@@ -732,7 +770,8 @@ const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& inp
 	return Get(params, input, prep, push_cursor);
 }
 const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
-                          uint32_t& push_cursor, bool may_count) {
+                          uint32_t& push_cursor, bool may_count, bool wait, const Program*& counting) {
+	counting          = nullptr;
 	const auto  start = push_cursor;
 	const auto* plain = Get(params, input, prep, push_cursor);
 	if (plain == nullptr || !may_count || !LodStats::Enabled() || plain->info.bindings.mip_stats_count == 0 ||
@@ -743,20 +782,28 @@ const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& inpu
 		LodStats::NoteLeftOut();
 		return plain;
 	}
-	// The twin with the mip statistics: the same bindings and resources, another module.
-	if (const auto* twin = plain->counting.load(std::memory_order_acquire); twin != nullptr) {
-		prep.program = twin;
-		input.stage  = {.program = &twin->info, .resources = &prep.resources};
-		return twin;
+	counting = plain->counting.load(std::memory_order_acquire);
+	if (counting == nullptr && !plain->counting_asked.exchange(true)) {
+		// From copies of what the draw has (its code is the one it runs: ApplyKillExits has been there).
+		auto source             = std::make_shared<ShaderJournal::Source>();
+		source->stage           = static_cast<uint32_t>(StageOf(input));
+		source->kind            = ShaderJournal::Kind::Pixel;
+		source->hash            = params.hash;
+		source->user_data_count = params.user_data_count;
+		source->code_size       = static_cast<uint32_t>(params.code.size());
+		source->code.assign(params.code.begin(), params.code.end());
+		source->back_code.assign(params.back_code.begin(), params.back_code.end());
+		const auto* bytes = reinterpret_cast<const uint8_t*>(&input);
+		source->input_info.assign(bytes, bytes + ShaderStoredInputInfoSize<ShaderPixelInputInfo>());
+		const auto make = [plain, source, start] { MakeCounting(*plain, *source, start); };
+		if (wait) {
+			make();
+			counting = plain->counting.load(std::memory_order_acquire);
+		} else {
+			(void)Jobs::ThePool().Submit(Jobs::Need::Spare, make);
+		}
 	}
-	auto        cursor = start;
-	const auto* twin   = Get(params, input, prep, cursor, true);
-	plain->counting.store(twin != nullptr ? twin : plain, std::memory_order_release);
-	if (twin == nullptr) {
-		cursor = start;
-		return Get(params, input, prep, cursor);
-	}
-	return twin;
+	return plain;
 }
 const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input,
                           StagePrep& prep, uint32_t& push_cursor) {

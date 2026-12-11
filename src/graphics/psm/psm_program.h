@@ -37,8 +37,9 @@ struct Program {
 	std::vector<uint32_t>                        spirv;
 	// The Metal side's object for this program (psmshader's ShaderModule*), filled lazily.
 	mutable std::atomic<void*> host {nullptr};
-	// A pixel program that samples textures: its instrumented twin (psm_lodstats.h), once a draw asked.
+	// A pixel program that samples textures: its instrumented twin (psm_lodstats.h), once a draw asked and it is translated.
 	mutable std::atomic<const Program*> counting {nullptr};
+	mutable std::atomic<bool>           counting_asked {false};
 };
 
 struct StagePrep {
@@ -55,9 +56,12 @@ void               SetQuietReads(bool quiet) noexcept;
 // CP thread. Also sets input.stage = {&program->info, &prep.resources} and advances push_cursor.
 const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);
-// may_count: false, never the twin with the mip statistics (recompiler/LodStatsEarlyTests.h).
+// counting: the twin with the mip statistics if the draw asks for it and it is translated, else null. It has the
+// program's bindings and resources, and draws the same picture, so the draw goes on with the program until the twin is
+// built (it is translated on the pool, when nothing more urgent is; wait: now). may_count: false, never
+// (recompiler/LodStatsEarlyTests.h).
 const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
-                          uint32_t& push_cursor, bool may_count = true);
+                          uint32_t& push_cursor, bool may_count, bool wait, const Program*& counting);
 const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);
 

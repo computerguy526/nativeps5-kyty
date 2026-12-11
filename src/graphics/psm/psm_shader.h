@@ -62,7 +62,9 @@ void ShutdownShaders(); // joins the compile threads
 // (wait = true: compiles it, or waits for it, before returning). Any thread. spirv is copied.
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id,
                               uint32_t flags = ShaderFlagNone, bool wait = false,
-                              uint32_t missing_inputs = 0, uint64_t guest_hash = 0, uint64_t guest_key = 0);
+                              uint32_t missing_inputs = 0, uint64_t guest_hash = 0, uint64_t guest_key = 0,
+                              bool spare = false);
+// spare: the draw does without it until it is built, when nothing more urgent is (Jobs::Need::Spare).
 // guest_key: the guest shader's identity (Cache::GuestShader): with it the module's key and its
 // journal record name the guest's own data only, and the text goes to the store under it. A module
 // built ahead from the store is used when it was made from the same SPIR-V (id); else the SPIR-V is

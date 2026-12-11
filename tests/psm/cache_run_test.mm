@@ -142,6 +142,9 @@ static Cache::ListLoader ListOf(const char* path) {
 		in.why      = [](const Cache::ShaderRecord&) { return std::string("unknown here"); };
 		in.left_out = {"pipeline 9: made up"};
 		in.pending  = Has("code-missing") ? 1 : 0;
+		for (const auto& s: in.records.shaders) { // a pixel stage that draws do without
+			if (Has("spare") && s.guest == 0x301) in.spare.insert(s.Key());
+		}
 		return in;
 	};
 }
@@ -252,6 +255,22 @@ static int Session() {
 			PipelineState state {};
 			(void)GetRenderPipeline(key, vs, cut, -1, state);
 		}
+	}
+	if (Has("spare-pipeline")) {
+		auto*       vs  = Ask(RectVert, ShaderType::Vertex, 0x200, ShaderFlagRectList, 0, true);
+		auto*       cut = Ask(SumFrag, ShaderType::Pixel, 0x300, 0, 8, true);
+		PipelineKey key {};
+		key.vertex_key          = vs->key;
+		key.fragment_key        = cut->key;
+		key.color_format[0]     = MTLPixelFormatRG16Float;
+		key.blend[0].write_mask = 15;
+		id<MTLRenderPipelineState> first = SparePipeline(key, vs, cut), then = nil;
+		for (int i = 0; i < 10000 && then == nil; i++) {
+			usleep(1000);
+			then = SparePipeline(key, vs, cut);
+		}
+		std::printf("SPARE first=%s then=%s pipelines live=%llu\n", first == nil ? "nil" : "there", then == nil ? "nil" : "there",
+		            Cache::GetCounters().pipelines.live);
 	}
 	const auto pipelines = GetPipelineCounters();
 	std::printf("KEPT kernels=%zu\n", g_kernels.size());
@@ -557,6 +576,28 @@ PSM_TEST(the_first_draw_waits_for_a_list_once) {
 	PSM_CHECK(!fs::exists(e / "psm.prepared"));
 	PSM_CHECK(RunSession(e, "list hold no-draw", {list}).text.find("FIRST 16 ") != std::string::npos);
 	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
+}
+
+// What draws do without is built all the same, but the first one does not wait for it.
+PSM_TEST(the_first_draw_does_not_wait_for_what_it_can_do_without) {
+	const auto a = Dir("spare-a"), b = Dir("spare-b"), c = Dir("spare-c");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto r    = RunSession(b, "list hold no-draw spare", {list});
+	PSM_CHECK(r.text.find("FIRST 11 BUILT 11\n") != std::string::npos); // of 16: without a pixel stage in two forms and its 3 pipelines
+	PSM_CHECK(r.text.find("prepared 16 of 16 known shaders and pipelines") != std::string::npos);
+	PSM_CHECK(fs::exists(b / "psm.prepared"));
+	PSM_CHECK(RunSession(b, "list hold no-draw spare", {list}).text.find("FIRST 0 ") != std::string::npos);
+	CHECK_WARM(RunSession(b, "list hold spare", {list}));
+	// A prepare run builds it too.
+	const auto run = RunSession(c, "list hold spare", {list, "KYTY_PIPELINE_LIST_PREPARE=1"});
+	PSM_CHECK(run.text.find(" shaders=6 pipelines=6 known=0 compute=4\n") != std::string::npos);
+}
+
+// A pipeline that a draw does without: nil until it is built, and then it counts as built ahead.
+PSM_TEST(a_spare_pipeline_is_no_live_build) {
+	const auto r = RunSession(Dir("spare-d"), "spare-pipeline");
+	PSM_CHECK(r.text.find("SPARE first=nil then=there pipelines live=6\n") != std::string::npos);
 }
 
 // Of a list that says where its pipelines are used: those of the scene the game starts in.

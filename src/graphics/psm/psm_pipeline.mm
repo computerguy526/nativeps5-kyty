@@ -603,6 +603,43 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 	return state == PipelineState::Ready ? slot->pipeline : nil;
 }
 
+id<MTLRenderPipelineState> SparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment) {
+	auto& s    = S();
+	auto& slot = s.pipelines[key];
+	if (slot == nullptr) {
+		const PipelineKey normal = Cache::NormalizeKey(key);
+		bool              mine   = false;
+		{
+			std::lock_guard lock(s.normal_mutex);
+			auto&           known = s.normal[normal];
+			if (known == nullptr) {
+				known = std::make_shared<Entry>();
+				mine  = true;
+			}
+			slot = known;
+		}
+		if (mine) {
+			std::shared_ptr<Entry> entry = slot;
+			id<MTLFunction>        vs    = vertex->function;
+			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
+			s.requested.fetch_add(1, std::memory_order_relaxed);
+			entry->job = Jobs::ThePool().Submit(Jobs::Need::Spare, [entry, normal, vs, fs, vertex, fragment] {
+				@autoreleasepool {
+					Compile(entry.get(), normal, vs, fs, vertex, fragment);
+				}
+			});
+		}
+	}
+	if (slot->state.load(std::memory_order_acquire) != PipelineState::Ready) {
+		return nil;
+	}
+	if (!slot->used) {
+		slot->used = true;
+		NoteUse(*slot, Cache::NormalizeKey(key), *vertex, fragment, true);
+	}
+	return slot->pipeline;
+}
+
 bool RenderPipelineBuilt(const PipelineKey& key) {
 	auto& s = S();
 	if (const auto it = s.pipelines.find(key); it != s.pipelines.end()) {

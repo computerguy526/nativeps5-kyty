@@ -76,6 +76,7 @@ struct TextureStats {
 	uint64_t kept         = 0; // small GPU-written surfaces a write next to them did not touch
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 	uint64_t dropped_idle = 0, dropped_stale = 0, dropped_bytes = 0; // textures freed, unused
+	uint64_t dropped_rewritten = 0; // ... of those, because every page of the memory was stored to (NPS5_PSM_TARGET_REWRITTEN)
 	uint64_t dropped_targets = 0, dropped_target_bytes = 0; // ... of unused targets whose memory others were drawn over
 	uint64_t trim_grown = 0; // made again with finer levels (a T# asked for them)
 	uint64_t published = 0, published_bytes = 0; // PublishTarget
@@ -98,6 +99,8 @@ void TextureUnmap(uint64_t address, uint64_t size);
 void TextureTrimForTest(bool trim) noexcept;
 // Tests: NPS5_PSM_GOVERN on/off, and the governor's factor in permille (0: read the real one).
 void TextureGovernForTest(bool on, uint32_t permille) noexcept;
+// Tests: NPS5_PSM_TARGET_REWRITTEN on/off.
+void TextureTargetRewrittenForTest(bool on) noexcept;
 
 #ifdef __OBJC__
 

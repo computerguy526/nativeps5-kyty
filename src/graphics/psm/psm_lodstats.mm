@@ -65,6 +65,11 @@ void NoteLeftOut() noexcept {
 	g_left_out.store(true, std::memory_order_relaxed);
 }
 
+bool Waits() noexcept {
+	static const bool waits = EnvBool("NPS5_PSM_LODSTATS_WAIT", false) || EnvInt("NPS5_PSM_PIPE_WAIT_MS", 0) < 0;
+	return waits;
+}
+
 bool CountClamped() noexcept {
 	static const bool clamped = Format::ParseCountClamped(std::getenv("KYTY_LOD_STATS_COUNT"));
 	return clamped;
