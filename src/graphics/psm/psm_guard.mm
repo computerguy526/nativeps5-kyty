@@ -626,7 +626,27 @@ bool Watch(id<MTLCommandBuffer> cb, bool side, const char* label) {
 	if (!side) ResetWork();
 	if (!MaySubmit()) return false;
 	const auto flight = Commit(NowNs(), side, (__bridge const void*)cb, label);
+	// NPS5_PSM_GUARD_INJECT=fault:<n> | victim:<n> (tests on a box, never in a game run): the n-th frame buffer comes back
+	// as if Metal had failed it - at fault, or as the victim of another buffer's fault - so that the report and the deny
+	// entry can be seen written by the real library without hanging a GPU.
+	static const int inject = [] {
+		const char* v = std::getenv("NPS5_PSM_GUARD_INJECT");
+		if (v == nullptr) return 0;
+		if (std::strncmp(v, "fault:", 6) == 0) return std::max(std::atoi(v + 6), 0);
+		if (std::strncmp(v, "victim:", 7) == 0) return -std::max(std::atoi(v + 7), 0);
+		return 0;
+	}();
+	static std::atomic<int> frames {0};
+	const bool              injected = inject != 0 && !side && frames.fetch_add(1) + 1 == std::abs(inject);
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		if (injected) {
+			const bool victim = inject < 0;
+			(void)Failed(flight, NowNs(), victim ? 1 : 2, false, victim,
+			             victim ? "INJECTED: Discarded (victim of GPU error/recovery) (kIOGPUCommandBufferCallbackErrorInnocentVictim)"
+			                    : "INJECTED: Caused GPU Timeout Error (kIOGPUCommandBufferCallbackErrorTimeout)",
+			             {{"injected encoder", victim ? 2 : 4}}, "guard (injected)");
+			return;
+		}
 		const bool error = done.status == MTLCommandBufferStatusError || done.error != nil;
 		// The handlers before this one (psm_sync, psm_device) bring an error through the same door: once a buffer.
 		if (error && OnError(done, "guard") == ErrorVerdict::Fatal) return; // it stays in flight for the report

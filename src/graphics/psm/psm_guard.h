@@ -23,6 +23,7 @@
 // Env: NPS5_PSM_GUARD=0 (off; never on the laptop) · NPS5_PSM_GUARD_STOP_MS · NPS5_PSM_GUARD_EXIT_MS ·
 //      NPS5_PSM_GUARD_MEM_PCT · NPS5_PSM_GUARD_DIR (deny list + report; default NPS5_PSM_CACHE_DIR
 //      or $HOME/.nps5/psm) · NPS5_PSM_GUARD_WORK (units a command buffer, default 4e9)
+//      NPS5_PSM_GUARD_INJECT=fault:<n>|victim:<n> (box tests only): the n-th frame buffer is reported as failed
 
 #include <cstddef>
 #include <cstdint>
