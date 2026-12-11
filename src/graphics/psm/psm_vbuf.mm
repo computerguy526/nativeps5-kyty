@@ -107,7 +107,20 @@ VertexFormatInfo VertexFormat(Prospero::BufferFormat format, uint32_t components
 	}
 	const auto layout = LayoutOf(format);
 	if (layout.components == 0) return info;
-	const uint32_t n = std::clamp<uint32_t>(components, 1, layout.components);
+	// Fewer components than the guest's element has, where the Vulkan renderer reads fewer
+	// (shaders.cpp NarrowInputFormat): the pipelines of its lists are a draw's then.
+	const auto fewest = [&]() -> uint32_t {
+		switch (format) {
+			case BF::k32_32_32_32Float:
+			case BF::k32_32_32Float: return 1;
+			case BF::k16_16_16_16Float:
+			case BF::k8_8_8_8UNorm:
+			case BF::k8_8_8_8UInt: return components <= 2u ? 1 : 4;
+			case BF::k8_8_8_8SNorm: return components == 2u ? 2 : 4;
+			default: return 4;
+		}
+	}();
+	const uint32_t n = std::min<uint32_t>(std::max(std::clamp<uint32_t>(components, 1, 4), fewest), layout.components);
 	info.bytes       = n * layout.bits / 8u;
 	info.scaled      = layout.kind == Kind::UScaled || layout.kind == Kind::SScaled;
 

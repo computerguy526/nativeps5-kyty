@@ -187,6 +187,8 @@ PSM_TEST(broken_rows_are_left_out) {
 	PSM_EQ(s.bad_state, uint64_t {1});
 	PSM_EQ(r.pipelines.size(), size_t {0});
 	PSM_EQ(r.shaders.size(), size_t {3}); // the list's shaders are known all the same
+	PSM_CHECK(s.left_out == (std::vector<std::string> {"pipeline 0: a stage that is not in the list", "pipeline 1: no stages",
+	                                                   "pipeline 2: guest tessellation", "pipeline 3: its state cannot be read"}));
 }
 
 PSM_TEST(vulkan_state_to_metal) {
@@ -227,6 +229,8 @@ PSM_TEST(vulkan_vertex_input_to_metal) {
 	PSM_EQ(uint32_t(key.buffers[0].step), 1u); // per vertex
 	PSM_EQ(uint32_t(key.buffers[2].step), 2u); // per instance
 	PSM_EQ(uint32_t(key.buffers[3].step), 0u); // constant
+	PSM_EQ(uint32_t(key.buffers[3].stride), 8u); // (Metal ends the process at a stride of 0)
+	PSM_CHECK(KeyProblem(key) == nullptr);
 	PSM_EQ(uint32_t(key.buffers[0].stride), 32u);
 	PSM_EQ(uint32_t(key.buffers[5].used), 0u); // nothing reads it
 }

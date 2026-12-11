@@ -68,6 +68,21 @@ static int Coverage(const Records& live, const Records& list) {
 		std::printf("%s: %zu used; program in the list %zu (%.1f %%), exact guest shader %zu (%.1f %%)\n", stage < 6 ? names[stage] : "?",
 		            n[0], n[1], Percent(n[1], n[0]), n[2], Percent(n[2], n[0]));
 	}
+	// The same guest shader in another form (clip space fixed up, a ray limit...): another module.
+	std::set<std::tuple<uint32_t, uint64_t, uint32_t>> forms;
+	for (const auto& s: list.shaders) forms.insert({s.stage, s.guest, s.variant});
+	std::map<std::pair<uint32_t, uint32_t>, size_t> other_forms;
+	for (const auto& s: live.shaders) {
+		if (guests.contains({s.stage, s.guest}) && !forms.contains({s.stage, s.guest, s.variant})) other_forms[{s.stage, s.variant}]++;
+	}
+	// Pixel programs that count their mip levels (psm_program.cpp): the list's plain twin is there.
+	size_t counting = 0, unknown = 0;
+	for (const auto& s: live.shaders) {
+		if (s.stage != 2 || guests.contains({s.stage, s.guest})) continue;
+		guests.contains({s.stage, s.guest ^ 0x6c6f647374617473ull}) ? counting++ : unknown++;
+	}
+	if (counting + unknown != 0) std::printf("  ps not in the list: %zu count mip levels of one that is, %zu others\n", counting, unknown);
+	for (const auto& [form, n]: other_forms) std::printf("  %s in the list, but not in form %u: %zu\n", form.first < 6 ? names[form.first] : "?", form.second, n);
 	// Pipelines by guest shaders (a record of a list does not know the missing pixel inputs).
 	using Pair = std::pair<uint64_t, uint64_t>;
 	const auto pair_of = [](const PipelineRecord& p, const std::map<uint64_t, const ShaderRecord*>& shaders) -> Pair {
@@ -77,17 +92,37 @@ static int Coverage(const Records& live, const Records& list) {
 	std::map<Pair, std::vector<const PipelineRecord*>> known;
 	for (const auto& p: list.pipelines) known[pair_of(p, list_shader)].push_back(&p);
 	size_t                     exact = 0, pairs = 0;
-	std::map<std::string, int> differences;
+	std::map<std::string, int> differences, kinds; // kinds: why a pipeline is not in the list, one reason each
+	const auto kind_of = [](const std::vector<std::string>& diff) {
+		const auto any = [&](const char* what) { return std::ranges::any_of(diff, [&](const auto& d) { return d.starts_with(what); }); };
+		return any("colors") ? "other colour targets" : any("depth") || any("stencil") ? "other depth or stencil"
+		     : any("attribute") || any("buffer") ? "other vertex input" : any("color[") ? "other blending or write mask" : "other state";
+	};
 	for (const auto& p: live.pipelines) {
-		const auto it = known.find(pair_of(p, live_shader));
-		if (it == known.end()) continue;
+		const auto pair = pair_of(p, live_shader);
+		const auto it   = known.find(pair);
+		if (it == known.end()) {
+			const auto v = live_shader.find(p.vertex), f = live_shader.find(p.fragment);
+			const bool vs = v != live_shader.end() && guests.contains({v->second->stage, v->second->guest});
+			const bool ps = p.fragment == 0 || (f != live_shader.end() && guests.contains({f->second->stage, f->second->guest}));
+			kinds[!vs && v != live_shader.end() && v->second->stage == 5 ? "a mesh stage the list has in another form"
+			      : !vs ? "a vertex stage the list has in another form" : !ps ? "a pixel stage the list has in another form"
+			            : p.fragment == 0 ? "a vertex stage without its pixel stage" : "two stages the list has, not together"]++;
+			continue;
+		}
 		pairs++;
 		size_t                   best = SIZE_MAX;
 		std::vector<std::string> best_names;
 		for (const auto* k: it->second) {
 			std::map<std::string, uint32_t> a, b;
-			for (const auto& f: DescribeState(p.state)) a[f.name] = f.value;
-			for (const auto& f: DescribeState(k->state)) b[f.name] = f.value;
+			// (A journal from before psm_vbuf's rule has three components of 8 or 16 bits; now it is four.)
+			const auto wide = [](const Field& f) {
+				const bool three = f.value == 2 || f.value == 5 || f.value == 8 || f.value == 11 || f.value == 14 || f.value == 17 ||
+				                   f.value == 20 || f.value == 23 || f.value == 26;
+				return f.name.starts_with("attribute[") && f.name.ends_with(".format") && three ? f.value + 1 : f.value;
+			};
+			for (const auto& f: DescribeState(p.state)) a[f.name] = wide(f);
+			for (const auto& f: DescribeState(k->state)) b[f.name] = wide(f);
 			std::vector<std::string> diff;
 			for (const auto& [n, v]: a)
 				if (!b.contains(n) || b[n] != v) diff.push_back(n + (b.contains(n) ? " " + std::to_string(v) + " list " + std::to_string(b[n]) : " +"));
@@ -99,10 +134,12 @@ static int Coverage(const Records& live, const Records& list) {
 			}
 		}
 		if (best == 0) exact++;
+		else kinds[kind_of(best_names)]++;
 		for (const auto& n: best_names) differences[n]++;
 	}
 	std::printf("pipelines: %zu used; shader pair in the list %zu (%.1f %%), exact state too %zu (%.1f %%)\n", live.pipelines.size(), pairs,
 	            Percent(pairs, live.pipelines.size()), exact, Percent(exact, live.pipelines.size()));
+	for (const auto& [n, c]: kinds) std::printf("  not in the list: %4d %s\n", c, n.c_str());
 	std::vector<std::pair<int, std::string>> top;
 	for (const auto& [n, c]: differences) top.push_back({c, n});
 	std::sort(top.rbegin(), top.rend());
@@ -110,8 +147,136 @@ static int Coverage(const Records& live, const Records& list) {
 	return 0;
 }
 
+// For each guest shader a session used that the list has in another form: which one of its inputs, set
+// to another value, makes the session's key. (Keys are hashes: it is found by trying.)
+static int Why(const Records& live, const PipelineList::File& list) {
+	std::set<uint64_t> known;
+	for (const auto& p: list.permutations) {
+		const auto& s = list.shaders[p.shader];
+		known.insert(GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base, p.push_data_cursor, s.static_state, p.specialization));
+	}
+	// The values each word of a stage's state takes anywhere in the list, and small ones.
+	std::map<std::pair<uint32_t, size_t>, std::set<uint32_t>> values;
+	std::set<uint32_t>                                        pushes;
+	for (const auto& s: list.shaders)
+		for (size_t i = 0; i < s.static_state.size(); i++) values[{s.stage, i}].insert(s.static_state[i]);
+	for (uint32_t i = 0; i <= 40; i++) pushes.insert(i);
+	for (const auto& p: list.permutations) pushes.insert(p.push_data_cursor);
+	std::map<std::string, size_t> found;
+	const char*                   names[] {"?", "vs", "ps", "?", "cs", "ms"};
+	for (const auto& l: live.shaders) {
+		if (known.contains(l.guest)) continue;
+		std::string why;
+		for (const auto& p: list.permutations) {
+			const auto& s = list.shaders[p.shader];
+			if (s.hash != l.program || s.stage != l.stage || !why.empty()) continue;
+			const auto is = [&](const PipelineList::Shader& x, uint32_t push) {
+				return GuestShader(x.stage, x.hash, x.user_data_count, x.code_size, x.wave_size, x.user_data_base, push, x.static_state, p.specialization) == l.guest;
+			};
+			for (const auto push: pushes) {
+				if (is(s, push)) why = "push cursor " + std::to_string(push) + " list " + std::to_string(p.push_data_cursor);
+			}
+			for (size_t i = 0; i < s.static_state.size() && why.empty(); i++) {
+				auto other = s;
+				auto tries = values[{s.stage, i}];
+				for (uint32_t v = 0; v <= 32; v++) tries.insert(v);
+				for (uint32_t b = 0; s.stage == 2 && b < 1024; b++) { // (a colour target's channel order)
+					const auto shift = b / 256u * 8u;
+					tries.insert((s.static_state[i] & ~(0xffu << shift)) | (b & 0xffu) << shift);
+				}
+				for (const auto v: tries) {
+					other.static_state[i] = v;
+					if (!is(other, p.push_data_cursor)) continue;
+					char text[96];
+					std::snprintf(text, sizeof(text), "state word %zu of %zu: %x list %x", i, s.static_state.size(), v, s.static_state[i]);
+					why = text;
+					break;
+				}
+			}
+			for (size_t i = 0; i <= s.static_state.size() && why.empty(); i++) { // a word more, a word less
+				for (const uint32_t first: {0x48460000u, 0x494e0000u, 0u, 0x0b1d0000u}) {
+					for (uint32_t low = 0; low < 256 && why.empty(); low++) {
+						auto other = s;
+						other.static_state.insert(other.static_state.begin() + static_cast<long>(i), first | low);
+						char text[96];
+						std::snprintf(text, sizeof(text), "a state word more, at %zu: %x", i, first | low);
+						if (is(other, p.push_data_cursor)) why = text;
+					}
+				}
+				if (i < s.static_state.size() && why.empty()) {
+					auto other = s;
+					other.static_state.erase(other.static_state.begin() + static_cast<long>(i));
+					char text[96];
+					std::snprintf(text, sizeof(text), "a state word less, at %zu: %x", i, s.static_state[i]);
+					if (is(other, p.push_data_cursor)) why = text;
+				}
+			}
+			// Two words at once (a small push cursor may come on top).
+			const auto tries_of = [&](size_t i) {
+				std::set<uint32_t> tries = values[{s.stage, i}];
+				for (uint32_t v = 0; v <= 12; v++) tries.insert(v);
+				tries.insert({0x100u, 0x200u, 0xffffffffu});
+				if (s.static_state[i] == 0xe4e4e4e4u) {
+					for (uint32_t b = 0; b < 256; b++) tries.insert({0xe4e4e400u | b, 0xe4e400e4u | b << 8u, b * 0x01010101u});
+				}
+				while (tries.size() > 800) tries.erase(std::prev(tries.end()));
+				return std::vector<uint32_t>(tries.begin(), tries.end());
+			};
+			for (size_t i = 0; std::getenv("CACHE_TOOL_PAIRS") != nullptr && s.stage == 2 && i < s.static_state.size() && why.empty(); i++) {
+				const auto a = tries_of(i);
+				for (size_t k = i + 1; k < s.static_state.size() && why.empty(); k++) {
+					const auto b = tries_of(k);
+					auto       other = s;
+					for (const auto x: a) {
+						other.static_state[i] = x;
+						for (const auto y: b) {
+							other.static_state[k] = y;
+							if (!is(other, p.push_data_cursor)) continue;
+							char text[120];
+							std::snprintf(text, sizeof(text), "state words %zu: %x list %x, %zu: %x list %x", i, x, s.static_state[i], k, y, s.static_state[k]);
+							why = text;
+						}
+					}
+				}
+			}
+			// Another permutation's specialization with this one's state.
+			for (const auto& q: list.permutations) {
+				if (!why.empty() || list.shaders[q.shader].hash != l.program) continue;
+				for (const auto push: pushes) {
+					if (GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base, push, s.static_state, q.specialization) == l.guest)
+						why = "another permutation's specialization";
+				}
+			}
+		}
+		if (why.empty() && std::getenv("CACHE_TOOL_SHOW") != nullptr) { // what the list has of it
+			std::printf("%s %016" PRIx64 " wanted %016" PRIx64 "\n", l.stage < 6 ? names[l.stage] : "?", l.program, l.guest);
+			for (const auto& p: list.permutations) {
+				const auto& s = list.shaders[p.shader];
+				if (s.hash != l.program) continue;
+				std::printf("   ud %u code %u wave %u base %u push %u plain %d spec %zu bytes state", s.user_data_count, s.code_size, s.wave_size,
+				            s.user_data_base, p.push_data_cursor, s.plain_mip_stats_variant ? 1 : 0, p.specialization.size());
+				for (const auto w: s.static_state) std::printf(" %x", w);
+				std::printf("\n");
+			}
+		}
+		found[std::string(l.stage < 6 ? names[l.stage] : "?") + " " + (why.empty() ? "unknown" : why)]++;
+	}
+	std::vector<std::pair<size_t, std::string>> top;
+	for (const auto& [n, c]: found) top.push_back({c, n});
+	std::sort(top.rbegin(), top.rend());
+	for (const auto& [c, n]: top) std::printf("%5zu %s\n", c, n.c_str());
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	const std::string command = argc > 1 ? argv[1] : "";
+	if (command == "why" && argc > 3) {
+		Records              live;
+		std::ifstream        in(argv[3], std::ios::binary);
+		std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};
+		PipelineList::File   file;
+		return Load(argv[2], live) && PipelineList::Decode(bytes, file) ? Why(live, file) : 1;
+	}
 	if (command == "convert" && argc > 3) {
 		Records out;
 		for (int i = 3; i < argc; i++) {

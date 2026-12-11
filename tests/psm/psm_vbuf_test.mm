@@ -58,6 +58,21 @@ PSM_TEST(vertex_formats) {
 	PSM_CHECK(is(BFmt::k32_32_32_32SInt, 4, MTLVertexFormatInt4, 16));
 	PSM_CHECK(is(BFmt::k10_10_10_2UNorm, 4, MTLVertexFormatUInt1010102Normalized, 4));
 	PSM_CHECK(is(BFmt::k11_11_10Float, 3, MTLVertexFormatFloatRG11B10, 4));
+	// Fewer than the element has: only where the Vulkan renderer's lists have them so.
+	PSM_CHECK(is(BFmt::k16_16_16_16Float, 2, MTLVertexFormatHalf2, 4));
+	PSM_CHECK(is(BFmt::k16_16_16_16Float, 3, MTLVertexFormatHalf4, 8));
+	PSM_CHECK(is(BFmt::k16_16_16_16SNorm, 3, MTLVertexFormatShort4Normalized, 8));
+	PSM_CHECK(is(BFmt::k16_16_16_16SNorm, 2, MTLVertexFormatShort4Normalized, 8));
+	PSM_CHECK(is(BFmt::k16_16SNorm, 1, MTLVertexFormatShort2Normalized, 4));
+	PSM_CHECK(is(BFmt::k8_8_8_8UNorm, 1, MTLVertexFormatUCharNormalized, 1));
+	PSM_CHECK(is(BFmt::k8_8_8_8UNorm, 3, MTLVertexFormatUChar4Normalized, 4));
+	PSM_CHECK(is(BFmt::k8_8_8_8SNorm, 2, MTLVertexFormatChar2Normalized, 2));
+	PSM_CHECK(is(BFmt::k8_8_8_8SNorm, 1, MTLVertexFormatChar4Normalized, 4));
+	PSM_CHECK(is(BFmt::k8_8_8_8UInt, 2, MTLVertexFormatUChar2, 2));
+	PSM_CHECK(is(BFmt::k32_32_32_32Float, 1, MTLVertexFormatFloat, 4));
+	PSM_CHECK(is(BFmt::k32_32_32Float, 2, MTLVertexFormatFloat2, 8));
+	PSM_CHECK(is(BFmt::k32_32Float, 1, MTLVertexFormatFloat2, 8));
+	PSM_CHECK(is(BFmt::k32_32_32_32UInt, 2, MTLVertexFormatUInt4, 16));
 	PSM_CHECK(VertexFormat(BFmt::k8_8_8_8UScaled).scaled && !VertexFormat(BFmt::k8_8_8_8UInt).scaled);
 	PSM_EQ(VertexFormat(BFmt::k2_10_10_10UNorm).format, 0u); // Metal has none
 	PSM_EQ(VertexFormat(BFmt::kInvalid).format, 0u);

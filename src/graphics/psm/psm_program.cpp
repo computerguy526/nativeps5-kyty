@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -479,10 +480,11 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 // only (a draw that asks finds it); the caller's copy is the one in memory.
 template <typename InputInfo>
 std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
-                                         const IR::ResourceSpecialization& specialization) {
+                                         const IR::ResourceSpecialization& specialization, std::string& why) {
 	const auto kept = [](const Program* program) { return std::shared_ptr<const Program>(std::shared_ptr<void> {}, program); };
 	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
 	if (stored.input_info.size() != stored_bytes) {
+		why = "stage inputs of " + std::to_string(stored.input_info.size()) + " bytes, " + std::to_string(stored_bytes) + " in this build";
 		return nullptr;
 	}
 	auto input = std::make_unique<InputInfo>();
@@ -499,6 +501,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	}
 	ShaderParams params;
 	if (stored.user_data_count > params.user_data.size()) {
+		why = "too many user data words";
 		return nullptr;
 	}
 	params.code            = stored.code;
@@ -516,8 +519,16 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		}
 	}
 	const auto stage       = StageOf(*input);
-	if (stage != static_cast<ShaderType>(stored.stage) || stage == ShaderType::Mesh) {
-		return nullptr; // (a mesh stage's host words are set per draw, psm_ngg.mm)
+	if (stage != static_cast<ShaderType>(stored.stage)) {
+		why = "its stage inputs are another stage's";
+		return nullptr;
+	}
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		// The host's words of a mesh stage, as a draw sets them.
+		if (stage == ShaderType::Mesh && !FinishMeshStage(*input)) {
+			why = "a mesh stage over Metal's limits";
+			return nullptr;
+		}
 	}
 	Key key;
 	key.stage           = stage;
@@ -543,6 +554,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		InitDisk(state);
 		if (const auto it = state.sources.find(key); it != state.sources.end()) {
 			if (it->second->skip) {
+				why = "refused by the recompiler";
 				return nullptr;
 			}
 			if (const auto* program = find(*it->second); program != nullptr) {
@@ -552,11 +564,15 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	}
 	const auto begin      = NowNs();
 	auto       translated = Translate(params.code, options);
-	if (translated.skip_dispatch ||
-	    IR::UnsupportedResourceSpecialization(translated.program, specialization) != nullptr) {
+	if (translated.skip_dispatch) {
+		why = "refused by the recompiler: " + translated.skip_reason;
 		return nullptr;
 	}
-	auto plan   = IR::ExtractResourcePlan(translated.program);
+	if (const char* unsupported = IR::UnsupportedResourceSpecialization(translated.program, specialization); unsupported != nullptr) {
+		why = unsupported;
+		return nullptr;
+	}
+	auto plan  = IR::ExtractResourcePlan(translated.program);
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, push_cursor);
 	auto program            = std::make_unique<Program>();
 	program->stage          = stage;
@@ -564,6 +580,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	program->spirv          = result.spirv_plain.empty() ? std::move(result.spirv) : std::move(result.spirv_plain);
 	program->info           = std::move(result.program).TakeCompiledInfo();
 	if (program->spirv.empty()) {
+		why = "no SPIR-V";
 		return nullptr;
 	}
 	std::vector<uint8_t> specialization_bytes, info, encoded;
@@ -615,18 +632,24 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 
 } // namespace
 
-std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
+std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry,
+                                              std::string& why) {
 	IR::ResourceSpecialization specialization;
 	if (source.code.empty() || source.code.size() != source.code_size ||
-	    MergedSourceHash(source.code, source.back_code) != source.hash ||
-	    !IR::DecodeSpecializationCompat(entry.specialization, specialization)) {
+	    MergedSourceHash(source.code, source.back_code) != source.hash) {
+		why = "its code is not there";
+		return nullptr;
+	}
+	if (!IR::DecodeSpecializationCompat(entry.specialization, specialization)) {
+		why = "its specialization cannot be read";
 		return nullptr;
 	}
 	switch (source.kind) {
-		case ShaderJournal::Kind::Vertex: return GetListed<ShaderVertexInputInfo>(source, entry, specialization);
-		case ShaderJournal::Kind::Pixel: return GetListed<ShaderPixelInputInfo>(source, entry, specialization);
-		case ShaderJournal::Kind::Compute: return GetListed<ShaderComputeInputInfo>(source, entry, specialization);
+		case ShaderJournal::Kind::Vertex: return GetListed<ShaderVertexInputInfo>(source, entry, specialization, why);
+		case ShaderJournal::Kind::Pixel: return GetListed<ShaderPixelInputInfo>(source, entry, specialization, why);
+		case ShaderJournal::Kind::Compute: return GetListed<ShaderComputeInputInfo>(source, entry, specialization, why);
 	}
+	why = "an unknown stage";
 	return nullptr;
 }
 

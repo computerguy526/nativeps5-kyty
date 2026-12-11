@@ -9,6 +9,9 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_pipeline.h"
 
+#include <string>
+#include <vector>
+
 namespace Libs::Graphics::Psm::Cache {
 
 struct ListStats {
@@ -17,6 +20,7 @@ struct ListStats {
 	uint64_t merged = 0;                       // equal to another once converted
 	uint64_t unresolved = 0, bad_state = 0, unknown_format = 0;
 	uint64_t rect_lists = 0;                   // pipelines with the generated tessellation pair
+	std::vector<std::string> left_out;         // a line for each entry that makes no record, and why
 };
 
 // Appends the list's records to `out`, the list's order kept.

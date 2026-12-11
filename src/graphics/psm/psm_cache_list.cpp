@@ -140,6 +140,7 @@ StateResult StateFromVulkan(std::span<const uint32_t> words, uint32_t snapshot_w
 		out.attributes[location] = {static_cast<uint16_t>(get(at("vertex.attribute", i, ".offset"))),
 		                            static_cast<uint8_t>(format), static_cast<uint8_t>(binding)};
 	}
+	SettleVertexInput(out, UINT32_MAX);
 	out = NormalizeKey(out);
 	return StateResult::Ok;
 }
@@ -161,16 +162,17 @@ void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& s
 	};
 	stats.permutations += list.permutations.size();
 	for (const auto& p: list.pipelines) {
-		stats.pipelines++;
+		const auto number = stats.pipelines++;
 		uint32_t vertex = UINT32_MAX, fragment = UINT32_MAX;
-		bool     good = !p.stages.empty(), rects = false;
+		bool     rects = false;
+		const char* why = p.stages.empty() ? "no stages" : nullptr;
 		for (const auto& stage: p.stages) {
 			if (PipelineList::IsGeneratedStage(stage)) {
 				rects = true;
 				continue;
 			}
 			if (!usable(stage.permutation)) {
-				good = false;
+				why = "a stage that is not in the list";
 				break;
 			}
 			const auto type = static_cast<ShaderType>(list.shaders[list.permutations[stage.permutation].shader].stage);
@@ -179,17 +181,21 @@ void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& s
 			} else if (vertex == UINT32_MAX) {
 				vertex = stage.permutation;
 			} else {
-				good = false; // (a guest tessellation pipeline: not drawn by this renderer yet)
+				why = "guest tessellation"; // (not drawn by this renderer yet)
 			}
 		}
-		if (!good || vertex == UINT32_MAX) {
-			stats.unresolved++;
-			continue;
+		if (why == nullptr && vertex == UINT32_MAX) {
+			why = "no vertex stage";
 		}
 		PipelineKey key;
-		const auto  result = StateFromVulkan(p.words, p.snapshot_words, key);
-		if (result != StateResult::Ok) {
+		if (why != nullptr) {
+			stats.unresolved++;
+		} else if (const auto result = StateFromVulkan(p.words, p.snapshot_words, key); result != StateResult::Ok) {
 			(result == StateResult::Bad ? stats.bad_state : stats.unknown_format)++;
+			why = result == StateResult::Bad ? "its state cannot be read" : "a format without a Metal one";
+		}
+		if (why != nullptr) {
+			stats.left_out.push_back("pipeline " + std::to_string(number) + ": " + why);
 			continue;
 		}
 		const auto     vs = shader_of(vertex, rects);

@@ -105,9 +105,14 @@ static Cache::ListLoader ListOf(const char* path) {
 			if (record.guest >= 0x100 && record.guest < 0x104) words = kernels[record.guest - 0x100];
 			if (record.guest >= 0x200 && record.guest < 0x202) words = RectVert;
 			if (record.guest >= 0x300 && record.guest < 0x302) words = SumFrag;
+			if (record.guest >= 0x400 && record.guest < 0x410) { // one kernel by many names
+				return Cache::ListedProgram {AbiComp, XXH3_64bits(AbiComp, sizeof(AbiComp)), 0x100};
+			}
 			if (words.empty()) return std::nullopt;
 			return Cache::ListedProgram {words, XXH3_64bits(words.data(), words.size_bytes()), record.guest};
 		};
+		in.why      = [](const Cache::ShaderRecord&) { return std::string("unknown here"); };
+		in.left_out = {"pipeline 9: made up"};
 		return in;
 	};
 }
@@ -448,6 +453,29 @@ PSM_TEST(the_first_session_with_a_list_builds_nothing_live) {
 	PSM_EQ(second.c.prepared, uint64_t {16});
 	PSM_CHECK(second.text.find("KEPT kernels=4") != std::string::npos);
 	CHECK_WARM(RunSession(b, ""));
+}
+
+// Several of a list's kernels can be one here (a list is as another renderer sees the shaders): built
+// once, and no thread waits for what another one built and dropped. What cannot be built is named.
+PSM_TEST(a_list_with_one_kernel_by_many_names) {
+	const auto a = Dir("names-a"), b = Dir("names-b");
+	CHECK_COLD(RunSession(a, ""));
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(a / "psm.journal", records));
+	for (uint64_t n = 0x400; n < 0x420; n++) { // the second 16: in none of the game's files
+		(void)records.Add(Cache::ShaderRecord {n, n * 16, static_cast<uint32_t>(ShaderType::Compute)});
+	}
+	PSM_CHECK(Cache::WriteRecords(a / "many.list", records));
+	const auto begin = std::chrono::steady_clock::now();
+	const auto r     = RunSession(b, "list", {"CR_LIST=" + (a / "many.list").string()});
+	PSM_CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(20));
+	CHECK_WARM(r);
+	PSM_EQ(r.c.prepared, uint64_t {32});
+	size_t named = 0;
+	for (size_t at = 0; (at = r.text.find(": unknown here", at)) != std::string::npos; at++) named++;
+	PSM_EQ(named, size_t {16});
+	PSM_CHECK(r.text.find("not built (list): cs 0000000000004100: unknown here") != std::string::npos);
+	PSM_CHECK(r.text.find("not built (list): pipeline 9: made up") != std::string::npos);
 }
 
 // The same, killed meanwhile, and with a game that asks for the same at the same time.

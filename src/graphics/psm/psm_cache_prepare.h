@@ -11,6 +11,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace Libs::Graphics::Psm {
 struct ShaderModule;
@@ -31,6 +33,8 @@ struct ListedProgram {
 struct ListInput {
 	Records                                                          records;
 	std::function<std::optional<ListedProgram>(const ShaderRecord&)> program;
+	std::function<std::string(const ShaderRecord&)>                  why; // program gave nothing
+	std::vector<std::string>                                         left_out; // entries that made no record
 };
 using ListLoader = std::function<ListInput()>;
 

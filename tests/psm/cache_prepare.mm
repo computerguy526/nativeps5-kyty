@@ -1,6 +1,7 @@
-// cache_prepare <cache dir> [title id]: builds everything a cache dir's journal and list name, without a game or a window
-// (work/psmetal/cache_prepare.sh builds and runs it): fills the render pipeline archive after an OS update, and tells
-// what of a copied cache dir would not be ready. Exit 0: everything was built.
+// cache_prepare <cache dir> [title id] [--list <dir>]: builds everything a cache dir's journal and list name, without a game or a
+// window (work/psmetal/cache_prepare.sh builds and runs it): fills the render pipeline archive after an OS update, and tells
+// what of a copied cache dir would not be ready. --list: also a pipeline list's, translated by psm_list_corpus. Exit 0: everything
+// was built.
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_pipeline.h"
@@ -8,6 +9,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <xxhash.h>
 
 #import <Metal/Metal.h>
 
@@ -36,9 +44,53 @@ static bool Kernel(const ShaderModule& m) {
 	return [g_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error] != nil;
 }
 
+static bool Warm(const ShaderModule& m) {
+	m.warm = Kernel(m);
+	return m.warm;
+}
+
+// A list's records and SPIR-V as psm_list_corpus leaves them (tests/psm/corpus).
+static Cache::ListInput Translated(const std::string& dir) {
+	Cache::ListInput in;
+	(void)Cache::ReadRecords(dir + "/list.psm", in.records);
+	auto why = std::make_shared<std::unordered_map<uint64_t, std::string>>();
+	auto own = std::make_shared<std::unordered_map<uint64_t, uint64_t>>(); // the guest key of the result
+	std::ifstream index(dir + "/index.tsv");
+	for (std::string line; std::getline(index, line);) {
+		std::vector<std::string> f;
+		for (size_t at = 0, end = 0; end != std::string::npos; at = end + 1) f.push_back(line.substr(at, (end = line.find('\t', at)) - at));
+		if (f.size() < 6) continue;
+		const auto guest = std::stoull(f[0], nullptr, 16);
+		if (f[4] != "-") (*own)[guest] = std::stoull(f[4], nullptr, 16);
+		else (*why)[guest] = f[5];
+	}
+	in.program = [dir, own](const Cache::ShaderRecord& record) -> std::optional<Cache::ListedProgram> {
+		const auto it = own->find(record.guest);
+		if (it == own->end()) return std::nullopt;
+		char name[32];
+		std::snprintf(name, sizeof(name), "/%016llx.spv", static_cast<unsigned long long>(record.guest));
+		std::ifstream     file(dir + name, std::ios::binary);
+		const std::string bytes {std::istreambuf_iterator<char>(file), {}};
+		auto              words = std::make_shared<std::vector<uint32_t>>(bytes.size() / 4);
+		std::memcpy(words->data(), bytes.data(), words->size() * 4);
+		if (words->empty()) return std::nullopt;
+		return Cache::ListedProgram {*words, XXH3_64bits(words->data(), words->size() * 4), it->second, words};
+	};
+	in.why = [why](const Cache::ShaderRecord& record) {
+		const auto it = why->find(record.guest);
+		return it != why->end() ? it->second : std::string("no SPIR-V of it");
+	};
+	return in;
+}
+
 int main(int argc, char** argv) {
+	const char* list = nullptr;
+	if (argc > 3 && std::strcmp(argv[argc - 2], "--list") == 0) {
+		list = argv[argc - 1];
+		argc -= 2;
+	}
 	if (argc < 2) {
-		std::fprintf(stderr, "cache_prepare <cache dir> [title id]\n");
+		std::fprintf(stderr, "cache_prepare <cache dir> [title id] [--list <dir of psm_list_corpus>]\n");
 		return 2;
 	}
 	@autoreleasepool {
@@ -49,7 +101,11 @@ int main(int argc, char** argv) {
 		}
 		InitShaders(g_device, argv[1]);
 		InitPipelines(argv[1]);
-		Cache::StartPrepare(Kernel);
+		if (list != nullptr) {
+			Cache::StartPrepare(Kernel, [dir = std::string(list)] { return Translated(dir); }, Warm);
+		} else {
+			Cache::StartPrepare(Kernel);
+		}
 		(void)Cache::WaitListed(24ll * 3600 * 1000); // everything
 		Cache::StopPrepare();
 		SavePipelines();

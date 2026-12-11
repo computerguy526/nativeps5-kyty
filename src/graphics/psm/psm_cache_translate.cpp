@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_program.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -16,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace Libs::Graphics::Psm::Cache {
 
@@ -48,7 +48,7 @@ struct Listed {
 	PipelineList::Resolved                             resolved;
 	std::unordered_map<uint64_t, uint32_t>             entries; // guest shader -> index into resolved.entries
 	std::mutex                                         mutex;
-	std::unordered_set<uint64_t>                       refused;
+	std::unordered_map<uint64_t, std::string>          refused; // guest shader -> why
 };
 
 ListInput Load(const std::string& path) {
@@ -100,6 +100,22 @@ ListInput Load(const std::string& path) {
 		                                    entries[i].push_data_cursor, s.static_state, entries[i].specialization),
 		                        i);
 	}
+	// Those whose code was not found.
+	for (uint32_t i = 0; i < list.permutations.size() && i < listed->resolved.permutation_entry.size(); i++) {
+		const auto& p = list.permutations[i];
+		if (p.shader >= list.shaders.size() || listed->resolved.permutation_entry[i] != UINT32_MAX) {
+			continue;
+		}
+		const auto& s     = list.shaders[p.shader];
+		const auto  wanted = sizes[std::min<size_t>(static_cast<size_t>(s.kind), sizes.size() - 1)];
+		listed->refused.emplace(GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base,
+		                                    p.push_data_cursor, s.static_state, p.specialization),
+		                        s.input_info.size() != wanted ? "stage inputs of another build"
+		                        : listed->resolved.pending[p.shader]
+		                            ? "its code is in a packed library, and not in the code store"
+		                            : "its code is not in the game's files");
+	}
+	out.left_out = stats.left_out;
 	std::fprintf(stderr,
 	             "[psm] cache: list %s %s: %llu of %llu shaders are in the game's files (%llu wait for the code store), %llu pipelines of %llu (%llu of "
 	             "them equal here)\n",
@@ -118,14 +134,20 @@ ListInput Load(const std::string& path) {
 				return std::nullopt;
 			}
 		}
-		const auto& entry   = listed->resolved.entries[found->second];
-		auto        program = PrepareProgram(listed->resolved.sources[entry.source], entry);
+		const auto& entry = listed->resolved.entries[found->second];
+		std::string why;
+		auto        program = PrepareProgram(listed->resolved.sources[entry.source], entry, why);
 		if (program == nullptr) {
 			std::scoped_lock lock(listed->mutex);
-			listed->refused.insert(record.guest);
+			listed->refused.emplace(record.guest, std::move(why));
 			return std::nullopt;
 		}
 		return ListedProgram {program->spirv, program->id, program->guest_key, program};
+	};
+	out.why = [listed](const ShaderRecord& record) -> std::string {
+		std::scoped_lock lock(listed->mutex);
+		const auto       it = listed->refused.find(record.guest);
+		return it != listed->refused.end() ? it->second : "not in the list";
 	};
 	return out;
 }

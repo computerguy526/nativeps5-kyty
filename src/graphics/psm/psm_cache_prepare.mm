@@ -20,8 +20,10 @@
 #include <mutex>
 #include <pthread.h>
 #include <span>
+#include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics::Psm::Cache {
@@ -38,6 +40,7 @@ struct State {
 	KernelBuilder           kernel = nullptr, warm = nullptr;
 	Records                 records; // the journal's; fixed while running
 	ListInput               list;    // fixed once its items are queued
+	std::unordered_set<const ShaderModule*> kernels; // (mutex) the list's that are built
 	std::atomic<bool>       stop {false}, running {false}, first {false}; // first: the journal's
 	std::atomic<size_t>     total {0}, done {0}, built {0};
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
@@ -56,6 +59,25 @@ int64_t Env(const char* name, int64_t fallback) {
 	return v != nullptr && *v != 0 ? std::strtoll(v, nullptr, 0) : fallback;
 }
 
+// What an item that is being built cannot be built for.
+thread_local std::string t_why;
+
+const char* StageText(uint32_t stage) {
+	switch (static_cast<ShaderType>(stage)) {
+		case ShaderType::Vertex: return "vs";
+		case ShaderType::Pixel: return "ps";
+		case ShaderType::Compute: return "cs";
+		case ShaderType::Mesh: return "ms";
+		default: return "stage";
+	}
+}
+
+void Refuse(const ShaderRecord& record, const std::string& why) {
+	char name[40];
+	std::snprintf(name, sizeof(name), "%s %016llx: ", StageText(record.stage), static_cast<unsigned long long>(record.program));
+	t_why = name + why;
+}
+
 // Built, or null (no result in the store for it, denied, or it failed).
 ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 	ShaderModule* module = PrepareShaderModule(record, {}, 0, !listed);
@@ -71,11 +93,20 @@ ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 			continue;
 		}
 		if (i > 300000 || S().stop.load(std::memory_order_relaxed)) { // 30 s
+			Refuse(record, "not built in time");
 			return nullptr;
 		}
 		usleep(100);
 	}
-	return module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Ready ? module : nullptr;
+	if (module == nullptr) {
+		Refuse(record, ShaderDenied(record.program) ? "on the deny list" : listed && S().list.why ? S().list.why(record) : "no stored text");
+		return nullptr;
+	}
+	if (module->state.load(std::memory_order_acquire) != ShaderState::Ready) {
+		Refuse(record, module->error);
+		return nullptr;
+	}
+	return module;
 }
 
 const ShaderRecord* ShaderOf(const Records& known, uint64_t key) {
@@ -92,9 +123,18 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 		}
 		const auto kernel = listed ? S().warm : S().kernel;
 		if (record.stage == static_cast<uint32_t>(ShaderType::Compute) && kernel != nullptr) {
+			if (listed) { // (several of a list's records can be one kernel here; the first one's thread has it)
+				std::scoped_lock lock(S().mutex);
+				if (!S().kernels.insert(module).second) {
+					return true;
+				}
+			}
 			const bool built = kernel(*module);
 			if (listed) {
 				(void)ParkShaderModules(module); // nothing else uses it
+			}
+			if (!built) {
+				Refuse(record, "no pipeline from it");
 			}
 			return built;
 		}
@@ -105,11 +145,13 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 	const auto* fragment = record.fragment != 0 ? ShaderOf(known, record.fragment) : nullptr;
 	PipelineKey key {};
 	if (vertex == nullptr || (record.fragment != 0 && fragment == nullptr) || !DecodeState(record.state, key)) {
+		t_why = "pipeline: an unknown stage or state";
 		return false;
 	}
 	const auto* vertex_module   = Shader(*vertex, listed);
 	const auto* fragment_module = fragment != nullptr ? Shader(*fragment, listed) : nullptr;
 	if (vertex_module == nullptr || (fragment != nullptr && fragment_module == nullptr)) {
+		t_why = "pipeline of " + t_why;
 		return false;
 	}
 	if (fragment_module != nullptr && fragment->missing == 0) {
@@ -125,7 +167,30 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 	}
 	key.vertex_key   = vertex_module->key;
 	key.fragment_key = fragment_module != nullptr ? fragment_module->key : 0;
-	return PreparePipeline(key, vertex_module, fragment_module, !listed);
+	if (listed && key.mesh == 0) { // as psm_draw makes a key: what this vertex stage reads
+		SettleVertexInput(key, vertex_module->refl.attributes);
+	}
+	if (const char* problem = KeyProblem(key); problem != nullptr) { // (Metal ends the process at some of these)
+		t_why = std::string("pipeline: ") + problem;
+		return false;
+	}
+	const bool built = PreparePipeline(key, vertex_module, fragment_module, !listed);
+	if (!built) {
+		char name[64];
+		std::snprintf(name, sizeof(name), "pipeline vs %016llx ps %016llx: ", static_cast<unsigned long long>(vertex->program),
+		              static_cast<unsigned long long>(fragment != nullptr ? fragment->program : 0));
+		t_why = std::string(name) + "refused by Metal";
+	}
+	return built;
+}
+
+// A line for each item that cannot be built, up to 64 (NPS5_PSM_PREPARE_LOG=1: all of them).
+void NoteNotBuilt(bool listed) {
+	static std::atomic<uint32_t> lines {0};
+	static const uint32_t        most = Env("NPS5_PSM_PREPARE_LOG", 0) != 0 ? UINT32_MAX : 64;
+	if (lines.fetch_add(1) < most) {
+		std::fprintf(stderr, "[psm] cache: not built (%s): %s\n", listed ? "list" : "journal", t_why.c_str());
+	}
 }
 
 // The process's memory footprint (what the memory guard counts).
@@ -199,8 +264,11 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 	auto& s = S();
 	if (!s.stop.load(std::memory_order_relaxed)) {
 		@autoreleasepool {
+			t_why.clear();
 			if (BuildItem(known, item, tier == Tier::Listed)) {
 				s.built.fetch_add(1);
+			} else if (!s.stop.load(std::memory_order_relaxed)) {
+				NoteNotBuilt(tier == Tier::Listed);
 			}
 		}
 	}
@@ -269,6 +337,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.warm       = warm;
 		s.records    = Known();
 		s.list       = {};
+		s.kernels.clear();
 		s.total      = 0;
 		s.done       = 0;
 		s.built      = 0;
@@ -296,6 +365,10 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 			pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 			auto& state = S();
 			state.list  = load();
+			for (const auto& line: state.list.left_out) {
+				t_why = line;
+				NoteNotBuilt(true);
+			}
 			if (!state.stop.load()) {
 				Add(state.list.records, ListItems(), Tier::Listed);
 			}
