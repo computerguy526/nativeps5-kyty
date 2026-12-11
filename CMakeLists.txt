@@ -748,6 +748,24 @@ add_executable(compile_progress_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Compil
 target_include_directories(compile_progress_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 cpusurvey/cplreview: KYTY_CP_LEAD_MAX_MS bookkeeping (cpLeadBound.h, header only), no GPU.
+# keelcap (Keel workstream B): capture format / recorder / replayer / render-trace digest, plus the keelreplay tool.
+# Standalone sources: no Vulkan, no emulator objects. The round-trip test and the tool are arm64 macOS only.
+set(KEEL_CAP_TEST_SRC "${KYTY_SOURCE_DIR}/keel/cap/capRecorder.cpp")
+add_executable(keel_cap_format_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/CapFormatTests.cpp" ${KEEL_CAP_TEST_SRC})
+target_include_directories(keel_cap_format_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_link_libraries(keel_cap_format_tests libzstd_static)
+add_executable(keel_trace_digest_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/TraceDigestTests.cpp"
+	"${KYTY_SOURCE_DIR}/keel/trace/traceRenderer.cpp")
+target_include_directories(keel_trace_digest_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+	set(KEEL_CAP_FULL_SRC ${KEEL_CAP_TEST_SRC} "${KYTY_SOURCE_DIR}/keel/cap/capApi.cpp" "${KYTY_SOURCE_DIR}/keel/cap/capReplay.cpp")
+	add_executable(keel_cap_roundtrip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/CapRoundTripTests.cpp" ${KEEL_CAP_FULL_SRC})
+	target_include_directories(keel_cap_roundtrip_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_TESTS_DIR}/keel")
+	target_link_libraries(keel_cap_roundtrip_tests libzstd_static)
+	add_executable(keelreplay EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/keel/keelreplay.cpp" ${KEEL_CAP_FULL_SRC})
+	target_include_directories(keelreplay PRIVATE "${KYTY_SOURCE_DIR}")
+	target_link_libraries(keelreplay libzstd_static ${CMAKE_DL_LIBS})
+endif()
 add_executable(cp_lead_bound_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpLeadBoundTests.cpp")
 target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
@@ -4136,6 +4154,9 @@ if(APPLE)
 		list(REMOVE_ITEM kyty_gpu_src ${KYTY_GPU_X86_ONLY_SOURCES})
 		list(APPEND kyty_gpu_src "${KYTY_SOURCE_DIR}/hybrid/arm64Stubs.cpp")
 	endif()
+	# keelcap: the capture recorder (KEEL_CAP=<file>[,frames[,skip]]), off unless that word is set.
+	set(keel_cap_src "${KYTY_SOURCE_DIR}/keel/cap/capRecorder.cpp" "${KYTY_SOURCE_DIR}/keel/cap/capApi.cpp")
+	list(APPEND kyty_gpu_src ${keel_cap_src})
 	add_library(kyty_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
 	target_compile_definitions(kyty_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1)
 	# nps5: the host process already carries an SDL3 (Homebrew libSDL3 through sdl2-compat for the pad):
