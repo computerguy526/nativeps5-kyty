@@ -185,8 +185,10 @@ static void touch_compressible(void* p, uint64_t sz) {
         a[o] = (uint8_t)(o >> 14);
     }
 }
-static void p3_once(id<MTLDevice> d, id<MTLCommandQueue> q, bool resident) {
-    const char* tag = resident ? "resident" : "control";
+// mode 0: control (no buffer); 1: resident set + buffer; 2: buffer only (no residency set), queue kept busy
+static void p3_once(id<MTLDevice> d, id<MTLCommandQueue> q, int mode) {
+    bool resident = mode == 1;
+    const char* tag = mode == 0 ? "control" : mode == 1 ? "resident" : "bufonly";
     uint64_t sz = (uint64_t)(g_p3_gib * GIB);
     void* p = reserve(sz);
     if (!p) { row("P3", fmt("%s.mmap", tag), "failed"); return; }
@@ -194,6 +196,15 @@ static void p3_once(id<MTLDevice> d, id<MTLCommandQueue> q, bool resident) {
     id<MTLBuffer> b = nil;
     id rs = nil;
     uint64_t wr0 = wired_bytes();
+    if (mode == 2) {
+        b = nocopy(d, p, sz);
+        double t0 = now_ms();
+        while (now_ms() - t0 < 4000) {
+            gpu_fill(q, b, 0, 16, 0x24);
+            usleep(50 * 1000);
+        }
+        row("P3", "bufonly.wired_delta_after_4s_busy_mib", fmt("%.1f", ((double)wired_bytes() - (double)wr0) / MIB), "no residency set; GPU touches the buffer every 50 ms");
+    }
     if (resident) {
         b = nocopy(d, p, sz);
         if (!b) { row("P3", "resident.buffer", "refused"); munmap(p, sz); return; }
@@ -211,6 +222,21 @@ static void p3_once(id<MTLDevice> d, id<MTLCommandQueue> q, bool resident) {
             [q addResidencySet:rs];
             gpu_fill(q, b, 0, 16, 0x22);
             step("after_first_gpu_use");
+            // residency may be taken by a background thread: sample the wired count over time
+            const double ts[] = {0.25, 0.5, 1, 2, 3, 5};
+            double prev = 0;
+            for (double t : ts) {
+                usleep((useconds_t)((t - prev) * 1e6));
+                prev = t;
+                step(fmt("t%.2fs_idle", t).c_str());
+            }
+            // the same with the queue kept busy (a frame every 50 ms touching the buffer): is the wiring held?
+            double t0 = now_ms();
+            while (now_ms() - t0 < 6000) {
+                gpu_fill(q, b, 0, 16, 0x23);
+                usleep(50 * 1000);
+                if ((int)(now_ms() - t0) % 1000 < 60) step(fmt("busy_t%.0fs", (now_ms() - t0) / 1000).c_str());
+            }
         }
     }
     row("P3", fmt("%s.wired_delta_over_setup_mib", tag), fmt("%.1f", ((double)wired_bytes() - (double)wr0) / MIB),
@@ -248,8 +274,9 @@ static void p3_once(id<MTLDevice> d, id<MTLCommandQueue> q, bool resident) {
 }
 static void p3(id<MTLDevice> d, id<MTLCommandQueue> q) {
     row("P3", "touched_gib", fmt("%.2f", g_p3_gib));
-    p3_once(d, q, false);
-    p3_once(d, q, true);
+    p3_once(d, q, 0);
+    p3_once(d, q, 2);
+    p3_once(d, q, 1);
 }
 
 // ---- P4 ------------------------------------------------------------------------------------------------------------
