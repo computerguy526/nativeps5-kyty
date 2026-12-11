@@ -73,12 +73,22 @@ void LogUnknownReleaseMemGcr(uint32_t gcr_cntl) {
 
 } // namespace
 
-// SET_*_REG_INDIRECT pairs can be GPU-written. They are read once, synchronized, before any
-// register is applied (Front::ReadRegisterPairs); register setters do not touch guest
-// memory, so the copy stays current.
-static const uint32_t* ReadIndirectRegisterPairs(Front& cp, const uint32_t* address,
-                                                 uint32_t num_regs) {
-	return cp.ReadRegisterPairs(reinterpret_cast<uint64_t>(address), num_regs);
+// SET_*_REG_INDIRECT pairs can be GPU-written, or not written yet. They are read once, synchronized, before any register is
+// applied (Front::ReadRegisterPairs; register setters do not touch guest memory, so the copy stays current). The read happens
+// when this packet is parsed, which is after every wait before it has passed (the front never parses ahead). A list with
+// an entry no handler knows is "not written yet" (the real Rayman rc 65 / unknown-op class): it is read once more, then the
+// unknown entries are skipped (counted) by the per-space loops below, never fatal while skip_invalid is on.
+static bool ListHasUnknownEntry(Front& cp, Front::Space space, const uint32_t* list, uint32_t count);
+static const uint32_t* ReadIndirectRegisterPairs(Front& cp, Front::Space space, const uint32_t* address, uint32_t num_regs) {
+	const uint32_t* pairs = cp.ReadRegisterPairs(reinterpret_cast<uint64_t>(address), num_regs);
+	if (cp.Config().reread_garbage_lists && ListHasUnknownEntry(cp, space, pairs, num_regs)) {
+		cp.NoteIndirectReread();
+		pairs = cp.ReadRegisterPairs(reinterpret_cast<uint64_t>(address), num_regs);
+		if (ListHasUnknownEntry(cp, space, pairs, num_regs)) {
+			cp.NoteIndirectUnknownAfterReread();
+		}
+	}
+	return pairs;
 }
 
 #define CountFrameWork(...) ((void)0) // Kyty frame counters: not part of keel front
@@ -282,11 +292,7 @@ KYTY_HW_CTX_PARSER(HwCtxSetCentroidPriority) {
 // PA_SC_AA_MASK: kept for KYTY_AA_MASK_COVERAGE=1 (default off, startup; aaMaskCoverage.h, from the
 // GT7 fork's fc4111066), ignored otherwise as before.
 static void HwCtxSetAaMaskRegister(Front& cp, uint32_t cmd_offset, uint32_t value) {
-	static const bool kept = [] {
-		const char* text = std::getenv("KYTY_AA_MASK_COVERAGE");
-		return text != nullptr && text[0] != '\0' && text[0] != '0';
-	}();
-	if (!kept) return;
+	if (!cp.Config().aa_mask_coverage) return;
 	if (cmd_offset == Pm4::PA_SC_AA_MASK_X0Y0_X1Y0) {
 		cp.GetCtx().SetAaMask(0, value);
 	} else if (cmd_offset == Pm4::PA_SC_AA_MASK_X0Y1_X1Y1) {
@@ -296,13 +302,7 @@ static void HwCtxSetAaMaskRegister(Front& cp, uint32_t cmd_offset, uint32_t valu
 
 // DB_ALPHA_TO_MASK as alpha-to-coverage (upstream 13b291f99). KYTY_ALPHA_TO_MASK=0 ignores the
 // register as before (no coverage from alpha, early depth tests kept).
-static bool AlphaToMaskHonoured() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ALPHA_TO_MASK");
-		return value == nullptr || std::strcmp(value, "0") != 0;
-	}();
-	return enabled;
-}
+static bool AlphaToMaskHonoured(const Front& cp) { return cp.Config().alpha_to_mask; }
 
 static void HwCtxIgnoreDisabledUserClipPlane(Front& cp, uint32_t value) {
 	EXIT_NOT_IMPLEMENTED(value != 0 || cp.GetCtx().GetClipControl().user_clip_planes != 0);
@@ -1175,11 +1175,11 @@ static bool HwShIsUserAccumulatorRange(uint32_t first, uint32_t count, uint32_t 
 // The user accumulator registers are ignored; only their low 7 bits are defined. A value with
 // other bits set comes from a register list the game was rewriting as the GPU read it (GT7 at
 // launch). With KYTY_SKIP_INVALID it is logged a few times and ignored.
-static void HwShIgnoreUserAccumulatorRegister(uint32_t cmd_offset, uint32_t value) {
+static void HwShIgnoreUserAccumulatorRegister(const Front& cp, uint32_t cmd_offset, uint32_t value) {
 	if ((value & ~0x7fu) == 0) {
 		return;
 	}
-	EXIT_NOT_IMPLEMENTED(!Common::SkipInvalidEnabled());
+	EXIT_NOT_IMPLEMENTED(!cp.Config().skip_invalid);
 	static std::atomic<uint32_t> logged {0};
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 8u) {
 		LOGF("\t temporary: ignoring user accumulator register 0x%04" PRIx32 " = 0x%08" PRIx32
@@ -1198,7 +1198,7 @@ KYTY_HW_SH_PARSER(HwShIgnoreUserAccumulator) {
 	EXIT_NOT_IMPLEMENTED(reg_num == 0 || !valid_range);
 
 	for (uint32_t i = 0; i < reg_num; i++) {
-		HwShIgnoreUserAccumulatorRegister(cmd_offset + i, buffer[i]);
+		HwShIgnoreUserAccumulatorRegister(cp, cmd_offset + i, buffer[i]);
 	}
 
 	return reg_num;
@@ -1326,7 +1326,7 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0055800 && cmd_id != 0xc0065800 && cmd_id != 0xc0061050);
 	// KYTY_PM4_BARRIERS=guest (render.h GuestSyncBarriersEnabled): the guest's wait for its
 	// earlier work and its cache actions, recorded as a CS partial flush's full barrier.
-	if (GuestSyncBarriersEnabled()) {
+	if (cp.Config().guest_sync_barriers) {
 		cp.TriggerEvent(0x00000007, 0, 0);
 	}
 	return cmd_id == 0xc0061050 ? 7 : KYTY_PM4_LEN(cmd_id) - 1;
@@ -1334,7 +1334,6 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 
 KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, true); // KYTY_TRACE_PASS_CENSUS
 	CountFrameWork(cp, Profiler::FrameWork::DispatchDirectCommands);
 
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
@@ -1351,7 +1350,6 @@ KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 
 KYTY_CP_OP_PARSER(CpOpDispatchIndirect) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, true); // KYTY_TRACE_PASS_CENSUS
 	CountFrameWork(cp, Profiler::FrameWork::DispatchIndirectCommands);
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0011600 && cmd_id != 0xc0021600);
@@ -1613,12 +1611,8 @@ static int32_t FirstStageUserSgprAt(uint32_t location) {
 // The GS user SGPR at an SH register location, -1 for another register.
 // KYTY_START_INSTANCE_SGPR=0: indirect draws name no start-instance SGPR (the shaders still count
 // the instance ID from 0, as the GPU does).
-static int32_t GsUserSgprAt(uint32_t location) {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_START_INSTANCE_SGPR");
-		return value == nullptr || std::strcmp(value, "0") != 0;
-	}();
-	if (!enabled) {
+static int32_t GsUserSgprAt(const Front& cp, uint32_t location) {
+	if (!cp.Config().start_instance_sgpr) {
 		return -1;
 	}
 	const auto id = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
@@ -1632,39 +1626,28 @@ static int32_t GsUserSgprAt(uint32_t location) {
 // shader gets index VGPRs without the record's base vertex, as the GPU's are, and the base vertex
 // only in the GS user SGPR at BASE_VTX_LOC (none for SH_NOP). Off: Vulkan's vertex index, which
 // includes the base vertex, as before.
-static bool IndirectVertexBaseEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_INDIRECT_VERTEX_BASE");
-		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
-	}();
-	return enabled;
-}
+static bool IndirectVertexBaseEnabled(const Front& cp) { return cp.Config().indirect_vertex_base; }
 
 // KYTY_INDIRECT_RUNS (default on, upstream b30f2d6c9; read once; "0" emits one draw per packet as
 // before): runs of DRAW_INDIRECT / DRAW_INDEX_INDIRECT packets with identical words on consecutive
 // records are one indirect draw of several records (CpOpDrawIndirect,
 // Front::DrawIndirect).
-static bool IndirectRunsEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_INDIRECT_RUNS");
-		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
-	}();
-	return enabled;
-}
+static bool IndirectRunsEnabled(const Front& cp) { return cp.Config().indirect_runs; }
 
 static void SetIndirectVertexBase(Front& cp, uint32_t base_vertex_location) {
-	if (!IndirectVertexBaseEnabled()) {
+	if (!IndirectVertexBaseEnabled(cp)) {
 		return;
 	}
 	const auto id = base_vertex_location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
 	cp.GetShCtx().SetIndirectVertexBase(true, id < 32u ? static_cast<int32_t>(id) : -1);
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 	// Ported from chenxiao07/KytyPS5 3b351932d: only an indirect draw has the CP write a start
 	// instance (START_INST_LOC); the vertex shader is translated for it.
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
 	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
 	cp.GetShCtx().SetIndirectVertexBase(false, -1);
 
@@ -1689,7 +1672,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 // index count and the draw initiator.
 KYTY_CP_OP_PARSER(CpOpDrawIndexMultiInst) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
 	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
 	cp.GetShCtx().SetIndirectVertexBase(false, -1);
 
@@ -1717,7 +1700,6 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexMultiInst) {
 
 KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 	CountFrameWork(cp, Profiler::FrameWork::DrawIndirectCommands);
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0032400 && cmd_id != 0xc0032500);
@@ -1726,7 +1708,8 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	const auto draw_initiator = buffer[3];
 	const bool indexed        = (cmd_id == 0xc0032500);
 	// START_INST_LOC: the SH register the CP writes the arguments' start instance into.
-	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(buffer[2] & 0xffffu));
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
+	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(cp, buffer[2] & 0xffffu));
 	SetIndirectVertexBase(cp, buffer[1] & 0xffffu);
 	// The native indexed packet enables the high-half first-index destination in word 3.
 	const IndirectDrawRegisters registers {
@@ -1742,7 +1725,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	constexpr uint32_t packet_dw = 5;
 	const uint32_t record_size   = indexed ? 20u : 16u; // DrawIndexedIndirectArgs, DrawIndirectArgs
 	uint32_t       records       = 1;
-	if (IndirectRunsEnabled()) {
+	if (IndirectRunsEnabled(cp)) {
 		for (uint32_t at = 4; at + packet_dw < dw; at += packet_dw, records++) {
 			const auto* next = buffer + at;
 			if (next[0] != cmd_id || next[1] != uint64_t {next[-4]} + record_size ||
@@ -1753,7 +1736,6 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	}
 	// The per-packet counters count every packet of the run.
 	for (uint32_t i = 1; i < records; i++) {
-		if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 		CountFrameWork(cp, Profiler::FrameWork::DrawIndirectCommands);
 	}
 	cp.DrawIndirect(data_offset, registers, draw_initiator, indexed, records);
@@ -1763,13 +1745,13 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 
 KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 	CountFrameWork(cp, Profiler::FrameWork::DrawIndirectMultiCommands);
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0082c00 && cmd_id != 0xc0083800);
 
 	const auto data_offset        = buffer[0];
-	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(buffer[2] & 0xffffu));
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
+	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(cp, buffer[2] & 0xffffu));
 	SetIndirectVertexBase(cp, buffer[1] & 0xffffu);
 	const auto count_indirect     = (buffer[3] >> 30u) & 0x1u;
 	const auto max_count_or_count = buffer[4];
@@ -1800,9 +1782,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 
 KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0033500);
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
 	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
 	cp.GetShCtx().SetIndirectVertexBase(false, -1);
 
@@ -1821,9 +1803,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 
 KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	if (PassCensus::Tracking()) PassCensus::Packet(&cp, false); // KYTY_TRACE_PASS_CENSUS
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0012d00);
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
 	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
 	cp.GetShCtx().SetIndirectVertexBase(false, -1);
 
@@ -2083,21 +2065,43 @@ KYTY_CP_OP_PARSER(CpOpIndirectBuffer) {
 	return 3;
 }
 
+static bool ListHasUnknownEntry(Front& cp, Front::Space space, const uint32_t* list, uint32_t count) {
+	for (uint32_t i = 0; i < count; i++) {
+		const auto raw    = list[i * 2u];
+		const auto value  = list[i * 2u + 1u];
+		const auto offset = NormalizeRegisterOffset(raw);
+		if (raw == 0xffffffffu) continue; // the descriptor sentinel
+		switch (space) {
+			case Front::Space::Cx:
+				if (HwCtxIsFakeRegister(offset)) continue;
+				if (offset >= Pm4::CX_NUM) return true;
+				if (g_hw_ctx_indirect_func[offset] == nullptr && !(raw == 0x24au && value == 0u)) return true;
+				break;
+			case Front::Space::Sh:
+				if (offset == Pm4::SH_NOP) continue;
+				if (offset >= Pm4::SH_NUM) return true;
+				if (g_hw_sh_indirect_func[offset] == nullptr) return true;
+				break;
+			case Front::Space::Uc:
+				if (offset == Pm4::UC_NOP || (raw == 0u && value == 0u)) continue;
+				if (offset >= Pm4::UC_NUM) return true;
+				if (g_hw_uc_indirect_func[offset] == nullptr) return true;
+				break;
+		}
+	}
+	(void)cp;
+	return false;
+}
+
 // KYTY_DROP_STALE_REG_LISTS=1 (default off; the GT7 preset): GT7's indirect register lists are
 // sometimes not register pairs at all around boot and scene changes (floats in the offset slots:
 // read before written, or after reuse). Applying the pairs that happen to decode puts random values
 // into real registers. A list with an offset outside its register file is dropped whole.
-static bool DropStaleRegisterLists() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_DROP_STALE_REG_LISTS");
-		return value != nullptr && std::strcmp(value, "0") != 0;
-	}();
-	return on;
-}
+static bool DropStaleRegisterLists(const Front& cp) { return cp.Config().drop_stale_reg_lists; }
 
-static bool IndirectRegisterListIsStale(const uint32_t* list, uint32_t count, uint32_t num_regs,
+static bool IndirectRegisterListIsStale(const Front& cp, const uint32_t* list, uint32_t count, uint32_t num_regs,
                                         uint32_t nop, const char* kind) {
-	if (!DropStaleRegisterLists()) {
+	if (!DropStaleRegisterLists(cp)) {
 		return false;
 	}
 	uint32_t bad = count;
@@ -2148,8 +2152,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	indirect_buffer = ReadIndirectRegisterPairs(cp, indirect_buffer, indirect_num_dw);
-	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::CX_NUM, Pm4::CX_NOP,
+	indirect_buffer = ReadIndirectRegisterPairs(cp, Front::Space::Cx, indirect_buffer, indirect_num_dw);
+	if (IndirectRegisterListIsStale(cp, indirect_buffer, indirect_num_dw, Pm4::CX_NUM, Pm4::CX_NOP,
 	                                "CX")) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
@@ -2159,6 +2163,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
 		auto value          = indirect_buffer[1];
+		cp.MarkDirty(Front::Space::Cx, cmd_offset, 1); // every entry may change its register (a skipped one only over-marks)
 
 		if (HwCtxTrySetFakeRegister(cmd_offset, value)) {
 			continue;
@@ -2192,14 +2197,14 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 			if (raw_cmd_offset == 0x24au && value == 0u) {
 				static std::atomic_flag logged = ATOMIC_FLAG_INIT;
 				if (!logged.test_and_set(std::memory_order_relaxed)) {
-					Log::WriteToConsoleAndLog(
+					FrontLog(
 					    "\t diagnostic: ignoring indirect CX {0x24a, 0}; hardware effect unresolved\n");
 				}
 				continue;
 			}
 			// GT7: lists read before written / after reuse. Skipped like the other unknown
 			// indirect entries (KYTY_SKIP_INVALID).
-			if (!Common::SkipInvalidEnabled()) {
+			if (!cp.Config().skip_invalid) {
 				EXIT("unknown cx reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 			}
 			static std::atomic<uint32_t> unknown_reports {0};
@@ -2234,8 +2239,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		EXIT("indirect SH registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
-	indirect_buffer = ReadIndirectRegisterPairs(cp, indirect_buffer, indirect_num_dw);
-	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::SH_NUM, Pm4::SH_NOP,
+	indirect_buffer = ReadIndirectRegisterPairs(cp, Front::Space::Sh, indirect_buffer, indirect_num_dw);
+	if (IndirectRegisterListIsStale(cp, indirect_buffer, indirect_num_dw, Pm4::SH_NUM, Pm4::SH_NOP,
 	                                "SH")) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
@@ -2244,6 +2249,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
 		auto value          = indirect_buffer[1];
+		cp.MarkDirty(Front::Space::Sh, cmd_offset, 1); // every entry may change its register (a skipped one only over-marks)
 
 		// Not sure if this is correct
 		// if (raw_cmd_offset != cmd_offset) {
@@ -2260,7 +2266,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 
 		if (cmd_offset >= Pm4::SH_NUM) {
 			// Stale or partly written table entries (GT7 at boot, one run in several).
-			if (!Common::SkipInvalidEnabled()) {
+			if (!cp.Config().skip_invalid) {
 				EXIT("unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
 				     "), value = 0x%08" PRIx32 "\n",
 				     cmd_offset, raw_cmd_offset, value);
@@ -2279,7 +2285,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 
 		if (pfunc == nullptr) {
 			static std::atomic<uint32_t> unknown_reports {0};
-			const bool                   skip = Common::SkipInvalidEnabled();
+			const bool                   skip = cp.Config().skip_invalid;
 			if (!skip || unknown_reports.fetch_add(1, std::memory_order_relaxed) < 4u) {
 				LOGF("unknown indirect SH register: index=%" PRIu32 "/%" PRIu32
 				     ", regs=0x%016" PRIx64 ", offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "%s\n",
@@ -2320,8 +2326,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect UC registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	indirect_buffer = ReadIndirectRegisterPairs(cp, indirect_buffer, indirect_num_dw);
-	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::UC_NUM, Pm4::UC_NOP,
+	indirect_buffer = ReadIndirectRegisterPairs(cp, Front::Space::Uc, indirect_buffer, indirect_num_dw);
+	if (IndirectRegisterListIsStale(cp, indirect_buffer, indirect_num_dw, Pm4::UC_NUM, Pm4::UC_NOP,
 	                                "UC")) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
@@ -2329,6 +2335,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
 		auto value          = indirect_buffer[1];
+		cp.MarkDirty(Front::Space::Uc, cmd_offset, 1); // every entry may change its register (a skipped one only over-marks)
 
 		// Not sure if this is correct
 		// if (raw_cmd_offset != cmd_offset) {
@@ -2340,7 +2347,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 		if (cmd_offset == Pm4::UC_NOP) {
 			continue;
 		}
-		const bool skip_invalid = Common::SkipInvalidEnabled();
+		const bool skip_invalid = cp.Config().skip_invalid;
 		if (skip_invalid && raw_cmd_offset == 0u && value == 0u) {
 			// An all-zero pair: the list is not filled in yet or was released (GT7 leaving the
 			// garage). Register 0 has no handler.
@@ -2469,7 +2476,6 @@ KYTY_CP_OP_PARSER(CpOpPopMarker) {
 
 	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
 
-	if (PassCensus::Tracking()) PassCensus::Marker(&cp, nullptr); // KYTY_TRACE_PASS_CENSUS
 
 	return dw_num + 1;
 }
@@ -2481,7 +2487,6 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 
 	const char* str = reinterpret_cast<const char*>(buffer);
 
-	if (PassCensus::Tracking()) PassCensus::Marker(&cp, str); // KYTY_TRACE_PASS_CENSUS
 
 	return dw_num + 1;
 }
@@ -2525,6 +2530,7 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 
 	auto cmd_offset = NormalizeRegisterOffset(buffer[0]);
+	cp.MarkDirty(Front::Space::Cx, cmd_offset, KYTY_PM4_LEN(cmd_id) - 2u);
 
 	if (HwCtxTrySetFakeRegister(cmd_offset, buffer[1])) {
 		return 2;
@@ -2571,6 +2577,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 
 	auto cmd_offset = buffer[0];
+	cp.MarkDirty(Front::Space::Sh, cmd_offset, KYTY_PM4_LEN(cmd_id) - 2u);
 	if (cmd_offset == Pm4::SH_NOP) {
 		return 2;
 	}
@@ -2594,7 +2601,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 			}
 			return num_values + 1u;
 		}
-		if (Common::SkipInvalidEnabled()) {
+		if (cp.Config().skip_invalid) {
 			// usa-ratt/KytyPS5-GT7 8f279c916 (adapted): GT7 writes the removed PS block offsets
 			// 0x000/0x001 together mid-race. A SET_SH_REG of registers without a handler is
 			// skipped and logged (the first 8) instead of ending the emulator; the register tables
@@ -2620,7 +2627,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 
-	if (Gen5::AgcIsInternalDataPacket(cmd_id, buffer)) {
+	if (FrontIsInternalDataPacket(cmd_id, buffer)) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
@@ -2630,6 +2637,7 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	if (((cmd_id >> 8u) & 0xffu) == Pm4::IT_SET_UCONFIG_REG_INDEX) {
 		cmd_offset = raw_cmd_offset & 0x0fffffffu;
 	}
+	cp.MarkDirty(Front::Space::Uc, cmd_offset, KYTY_PM4_LEN(cmd_id) - 2u);
 
 	// if (raw_cmd_offset != cmd_offset) {
 	// 	LOGF_COLOR(Log::Color::Red,
@@ -3696,7 +3704,7 @@ void GraphicsInitJmpTablesCxIndirect() {
 	    [](KYTY_HW_CTX_INDIRECT_ARGS) { HwCtxIgnorePaScExtendedControl(cmd_offset, value); };
 	g_hw_ctx_indirect_func[Pm4::DB_ALPHA_TO_MASK] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetAlphaToMaskEnable(
-		    AlphaToMaskHonoured() && KYTY_PM4_GET(value, DB_ALPHA_TO_MASK, ALPHA_TO_MASK_ENABLE) != 0);
+		    AlphaToMaskHonoured(cp) && KYTY_PM4_GET(value, DB_ALPHA_TO_MASK, ALPHA_TO_MASK_ENABLE) != 0);
 	};
 	g_hw_ctx_indirect_func[Pm4::CB_COLOR_CONTROL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetColorControl(DecodeColorControl(value));
@@ -3768,7 +3776,7 @@ void GraphicsInitJmpTablesShIndirect() {
 	}
 	for (uint32_t slot = 0; slot < 4; slot++) {
 		g_hw_sh_indirect_func[Pm4::COMPUTE_USER_ACCUM_0 + slot] = [](KYTY_HW_SH_INDIRECT_ARGS) {
-			HwShIgnoreUserAccumulatorRegister(cmd_offset, value);
+			HwShIgnoreUserAccumulatorRegister(cp, cmd_offset, value);
 		};
 	}
 	for (uint32_t slot = 0; slot < 32; slot++) {
@@ -3794,15 +3802,15 @@ void GraphicsInitJmpTablesShIndirect() {
 	for (uint32_t slot = 0; slot < 4; slot++) {
 		g_hw_sh_indirect_func[Pm4::SPI_SHADER_USER_ACCUM_PS_0 + slot] =
 		    [](KYTY_HW_SH_INDIRECT_ARGS) {
-			    HwShIgnoreUserAccumulatorRegister(cmd_offset, value);
+			    HwShIgnoreUserAccumulatorRegister(cp, cmd_offset, value);
 		    };
 		g_hw_sh_indirect_func[Pm4::SPI_SHADER_USER_ACCUM_ESGS_0 + slot] =
 		    [](KYTY_HW_SH_INDIRECT_ARGS) {
-			    HwShIgnoreUserAccumulatorRegister(cmd_offset, value);
+			    HwShIgnoreUserAccumulatorRegister(cp, cmd_offset, value);
 		    };
 		g_hw_sh_indirect_func[Pm4::SPI_SHADER_USER_ACCUM_LSHS_0 + slot] =
 		    [](KYTY_HW_SH_INDIRECT_ARGS) {
-			    HwShIgnoreUserAccumulatorRegister(cmd_offset, value);
+			    HwShIgnoreUserAccumulatorRegister(cp, cmd_offset, value);
 		    };
 	}
 	g_hw_sh_indirect_func[Pm4::SPI_SHADER_PACE_ID_PS] = [](KYTY_HW_SH_INDIRECT_ARGS) {

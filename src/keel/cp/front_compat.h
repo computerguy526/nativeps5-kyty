@@ -10,7 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "common/skipInvalid.h"
+
 namespace Keel::Cp {
+namespace Pm4 = Libs::Graphics::Pm4; // hides Keel::Pm4 (keel/pm4.h) inside the ported handlers; include this header after decode.h
 [[noreturn]] void FrontFatal(const char* file, int line, const char* what);
 void FrontLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // The guest space is host memory at guest + bias (0 in tests). Every address the front keeps is a GUEST address.
@@ -21,6 +26,7 @@ template <typename T> [[nodiscard]] inline T* HostPtr(T* guest_valued) noexcept 
 [[nodiscard]] inline uint64_t GuestAddr(const volatile void* host) noexcept {
 	return host ? reinterpret_cast<uint64_t>(host) - FrontGuestBias() : 0;
 }
+bool FrontIsInternalDataPacket(uint32_t cmd_id, const uint32_t* payload);
 } // namespace Keel::Cp
 
 #define EXIT_IF(x) ((x) ? ::Keel::Cp::FrontFatal(__FILE__, __LINE__, #x) : (void)0)
@@ -29,9 +35,6 @@ template <typename T> [[nodiscard]] inline T* HostPtr(T* guest_valued) noexcept 
 #define KYTY_NOT_IMPLEMENTED ::Keel::Cp::FrontFatal(__FILE__, __LINE__, "not implemented")
 #define LOGF(...) ::Keel::Cp::FrontLog(__VA_ARGS__)
 
-#include "graphics/guest_gpu/hardwareContext.h"
-#include "graphics/guest_gpu/pm4.h"
-#include "common/skipInvalid.h"
 #define KYTY_PROFILER_DETAIL_FUNCTION() ((void)0)
 
 #endif
