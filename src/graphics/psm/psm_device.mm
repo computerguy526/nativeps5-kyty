@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
@@ -80,7 +81,8 @@ struct State {
 	uint64_t presents = 0, last_perf_ns = 0, last_perf_presents = 0;
 	uint64_t encode_ns = 0;
 	// frame dumps
-	int         dump_left = 0, dump_every = 1, dump_index = 0;
+	int         dump_left = 0, dump_index = 0;
+	DumpTimes   dump_times;
 	std::string dump_dir;
 	// NPS5_PSM_PASS_COMMIT
 	std::string pass_note;      // the open compute encoder's dispatch
@@ -394,7 +396,7 @@ void DumpFrame(id<MTLTexture> source) {
 	if (g.dump_left <= 0 || source == nil) {
 		return;
 	}
-	if ((g.presents % static_cast<uint64_t>(g.dump_every)) != 0) {
+	if (!g.dump_times.Due(g.presents, CACurrentMediaTime())) {
 		return;
 	}
 	const uint32_t w = 960, h = 540;
@@ -729,10 +731,8 @@ void InitDevice() {
 	}
 	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
 	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
-	g.dump_every = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1));
-	if (g.dump_every < 1) {
-		g.dump_every = 1;
-	}
+	g.dump_times.Init(std::getenv("NPS5_PSM_DUMP_AT"), static_cast<int>(EnvInt("NPS5_PSM_DUMP_BURST", 20)),
+	                  static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1)));
 	if (const char* dir = std::getenv("KYTY_DUMP_DIR"); dir != nullptr) {
 		g.dump_dir = dir;
 	} else {
