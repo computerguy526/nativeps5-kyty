@@ -129,6 +129,9 @@ ViewUse ViewUseOf(const IR::ImageResource&) {
 // A 1x1 texture whose red is the T#'s first word (0: null).
 uint64_t TextureStamp() noexcept { return 0; }
 void TouchTexture(void*) {}
+TextureMetaFacts TextureMetaOf(const uint32_t*, const ViewUse&) {
+	return {};
+}
 TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
 	static NSMutableDictionary* made = [NSMutableDictionary new];
 	id<MTLTexture>              texture = made[@(words[0])];
