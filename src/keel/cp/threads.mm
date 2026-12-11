@@ -123,10 +123,6 @@ void ParkWake(const std::atomic<uint32_t>& w, bool all) noexcept {
 // ---- threads -----------------------------------------------------------------------------------------------------------
 } // namespace Keel::Cp
 
-namespace Keel::Threads {
-Applied ApplyRole(Role role, const char* thread_name, Getter get) __attribute__((weak_import));
-}
-
 namespace Keel::Cp {
 namespace {
 std::atomic<RoleApplier> g_applier {nullptr};
@@ -142,13 +138,16 @@ void* ThreadMain(void* p) {
 		if (RoleApplier a = g_applier.load(std::memory_order_acquire)) {
 			a(b.role, b.name);
 		}
-	} else if (&Keel::Threads::ApplyRole != nullptr) {
+	}
+#if defined(KEEL_CP_LINK_DIAG) // the keel_cp CMake target (it links keel_diag) defines this; the standalone test script does not
+	else {
 		(void)Keel::Threads::ApplyRole(b.role, b.name, nullptr); // KEEL_QOS_ROLES=1 only; 0 touches nothing
 	}
+#endif
 	b.fn(b.arg);
-	if (&Keel::Threads::LeaveWorkgroup != nullptr) {
-		(void)Keel::Threads::LeaveWorkgroup();
-	}
+#if defined(KEEL_CP_LINK_DIAG)
+	(void)Keel::Threads::LeaveWorkgroup();
+#endif
 	return nullptr;
 }
 } // namespace
