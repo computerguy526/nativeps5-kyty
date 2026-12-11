@@ -113,6 +113,7 @@ void NoteGuestFlush() {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
+void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
 void NoteMemoryWritten(uint64_t, uint64_t) {}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;

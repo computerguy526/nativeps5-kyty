@@ -762,6 +762,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	                                 ResolvePatternFill(*program, input, counts, fill_address,
 	                                                    fill_size, fill_word)));
 	LogLarge(*program, input, counts, fill, fill_address, fill_size, fill_word);
+	if (fill) {
+		NoteSmallFill(fill_address, fill_size, fill_word);
+	}
 	if (fill && ConsumeSurfaceFill(fill_address, fill_size, fill_word)) {
 		g_stats.surface_fills++; // a surface's next pass clears instead
 		return;

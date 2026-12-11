@@ -108,6 +108,8 @@ struct Surface {
 	uint64_t mirror_uid    = 0;
 	uint64_t mirror_serial = 0;
 	uint64_t published     = 0; // the write_serial whose texels are in guest memory (PublishTarget)
+	uint64_t meta = 0; // where a T# of it that has compression keeps the compression data (DCC); 0: none
+	bool     meta_alpha_msb = false;
 	std::shared_ptr<const DetilePlan> plan;
 };
 
@@ -663,6 +665,67 @@ const std::shared_ptr<const DetilePlan>& PlanOf(Surface& s) {
 	return s.plan;
 }
 
+// An image that a T# reads with compression, and whose compression data says that all of it is cleared: the hardware
+// shows the clear colour, not its memory, which is whatever was there before (a target that is cleared when it is made,
+// by a fill of that data, and that nothing is drawn to). What is drawn to has no need of it: its texture is newer.
+// NPS5_PSM_META_SAMPLED=0: its memory.
+bool ClearedInMetadata(const Surface& s, uint32_t& word) {
+	static const bool on = EnvBool("NPS5_PSM_META_SAMPLED", true);
+	if (!on || s.meta == 0 || s.is_depth || s.is_stencil || s.samples != 1 || s.layout.volume || s.layout.layers != 1 ||
+	    s.layout.layout_levels > 1 || s.block != 1) {
+		return false;
+	}
+	TileSizeAlign size {};
+	if (!TileGetDccSize(s.layout.width, s.layout.height, 1, s.bytes, 1, s.layout.tile, size) || size.size == 0 ||
+	    size.size > (uint64_t {1} << 20u) || Memory::MappedSpan(s.meta, size.size) < size.size) {
+		return false;
+	}
+	// A key per 256 bytes of the image; the computed size is padded.
+	const uint64_t      keys = std::min<uint64_t>(size.size, (s.size + 255u) / 256u);
+	uint32_t            fill = 0;
+	if (Sync::GpuWritePending(s.meta, keys)) {
+		if (!LastMetadataFill(s.meta, keys, fill)) {
+			return false;
+		}
+	} else {
+		std::vector<uint8_t> bytes(keys);
+		if (!Memory::Read(s.meta, bytes.data(), keys) ||
+		    std::any_of(bytes.begin(), bytes.end(), [&](uint8_t b) { return b != bytes[0]; })) {
+			return false;
+		}
+		fill = bytes[0] * 0x01010101u;
+	}
+	const bool rgb = (fill & 0x80u) != 0, alpha = (fill & 0x40u) != 0;
+	if (fill != (fill & 0xffu) * 0x01010101u || (fill & 0x3fu) != 0) {
+		return false; // not cleared, or to a colour that only the target's registers have
+	}
+	if (!rgb && !alpha) {
+		word = 0;
+		return true;
+	}
+	if (s.pixel_format != MTLPixelFormatRGBA8Unorm && s.pixel_format != MTLPixelFormatRGBA8Unorm_sRGB &&
+	    s.pixel_format != MTLPixelFormatBGRA8Unorm && s.pixel_format != MTLPixelFormatBGRA8Unorm_sRGB) {
+		return false;
+	}
+	word = s.meta_alpha_msb ? (rgb ? 0x00ffffffu : 0u) | (alpha ? 0xff000000u : 0u)
+	                        : (rgb ? 0xffffff00u : 0u) | (alpha ? 0x000000ffu : 0u);
+	return true;
+}
+
+// Of a T# that is about to be read: its compression data.
+void NoteCompression(Surface& s, const uint32_t* words, const ViewUse& use) {
+	s.meta = 0;
+	if (use.r128 || use.storage) {
+		return;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	if (t.MetaCompress()) {
+		s.meta           = t.MetaAddr() << 8u;
+		s.meta_alpha_msb = t.DccAlphaPos();
+	}
+}
+
 void Upload(Surface& s) {
 	auto& g = G();
 	s.has_content = true;
@@ -688,7 +751,21 @@ void Upload(Surface& s) {
 	(plan->linear ? g.stats.linear_uploads : g.stats.gpu_detiles)++;
 	const bool rewrite = s.uploaded;
 	s.uploaded         = true;
-	if (Memory::GpuWriteTick(s.address, s.live) != 0) {
+	if (uint32_t word = 0; ClearedInMetadata(s, word)) {
+		p.snapshot = Memory::Alloc(s.live, 256);
+		if (p.snapshot.cpu != nullptr) {
+			std::fill_n(static_cast<uint32_t*>(p.snapshot.cpu), s.live / 4u, word);
+			static uint32_t logged = 0;
+			if (logged++ < 16) {
+				PSM_LOG("texture 0x%llx %ux%u fmt %u: its compression data (0x%llx) says cleared: %08x instead of its memory",
+				        (unsigned long long)s.address, s.layout.width, s.layout.height, uint32_t(s.layout.format),
+				        (unsigned long long)s.meta, word);
+			}
+		} else {
+			p.snapshot = {};
+		}
+	}
+	if (p.snapshot.buffer == nil && Memory::GpuWriteTick(s.address, s.live) != 0) {
 		// Bytes over a window border no buffer has crossed yet, written by recorded work: that work is
 		// committed and waited for (psm_memory.h). The binder resolves its stage again then.
 		if (g.may_commit) {
@@ -701,7 +778,7 @@ void Upload(Surface& s) {
 	}
 	// A texture the CPU rewrites (a movie plane): its bytes now. The GPU would read them a frame or
 	// two later, when the CPU may be writing the next picture there.
-	if (rewrite && s.live <= SnapshotBytes) {
+	if (p.snapshot.buffer == nil && rewrite && s.live <= SnapshotBytes) {
 		p.snapshot = Memory::Alloc(s.live, 256);
 		if (p.snapshot.cpu != nullptr) {
 			(void)Memory::Read(s.address, p.snapshot.cpu, s.live);
@@ -743,15 +820,21 @@ bool CopyFromMirror(Surface& s);
 void LogUpload(const Surface& s, const char* why) {
 	static int64_t       left = EnvInt("NPS5_PSM_TEX_LOG", 0);
 	static const int64_t at   = EnvInt("NPS5_PSM_TEX_LOG_AT", 600);
-	if (left <= 0 || static_cast<int64_t>(G().frame) < at) {
+	// NPS5_PSM_TEX_LOG_TARGETS=1: only of images the GPU can write and of ones with compression, the first three of each.
+	static const bool targets = EnvBool("NPS5_PSM_TEX_LOG_TARGETS", false);
+	if (left <= 0 || static_cast<int64_t>(G().frame) < at || (targets && !s.target && s.meta == 0)) {
+		return;
+	}
+	static std::unordered_map<uint64_t, uint32_t> seen;
+	if (targets && ++seen[s.address ^ (uint64_t {s.layout.width} << 48u) ^ uint64_t {s.pixel_format}] > 3) {
 		return;
 	}
 	left--;
-	PSM_LOG("texture upload f%llu: 0x%llx %ux%ux%u l%u fmt %u pf %u tile %u %s%s: %s",
+	PSM_LOG("texture upload f%llu: 0x%llx %ux%ux%u l%u fmt %u pf %u tile %u meta %llx %s%s: %s",
 	        (unsigned long long)G().frame, (unsigned long long)s.address, s.layout.width,
 	        s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers,
 	        s.layout.layout_levels, uint32_t(s.layout.format), s.pixel_format,
-	        uint32_t(s.layout.tile), s.target ? "target" : "read-only",
+	        uint32_t(s.layout.tile), (unsigned long long)s.meta, s.target ? "target" : "read-only",
 	        s.gpu_written ? " (GPU-written)" : "", why);
 }
 
@@ -1730,6 +1813,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		// ResolveSurface can drop entries only through DropSurface, which it does not call.
 		id<MTLTexture> view = nil;
 		if (surface != nullptr) {
+			NoteCompression(*surface, words, use);
 			EnsureCurrent(*surface);
 			view = surface->texture != nil ? ViewOf(*surface, w, use) : nil;
 		}

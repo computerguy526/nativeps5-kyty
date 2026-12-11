@@ -42,6 +42,9 @@ namespace Common {
 // --- stubs ---------------------------------------------------------------------------------------
 
 namespace Libs::Graphics::Psm {
+bool LastMetadataFill(uint64_t, uint64_t, uint32_t&) {
+	return false;
+}
 bool DumpBusy() {
 	return false;
 }

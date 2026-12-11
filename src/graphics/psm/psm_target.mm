@@ -810,6 +810,28 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	}
 }
 
+namespace {
+std::array<Fill, 128> g_small_fills;
+uint32_t              g_small_fill_next = 0;
+} // namespace
+
+void NoteSmallFill(uint64_t address, uint64_t size, uint32_t word) {
+	if (address != 0 && size != 0 && size <= (uint64_t {1} << 20u)) {
+		g_small_fills[g_small_fill_next++ % g_small_fills.size()] = {address, size, true, word};
+	}
+}
+
+bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word) {
+	for (uint32_t i = 1; i <= g_small_fills.size(); i++) { // the newest first
+		const auto& fill = g_small_fills[(g_small_fill_next - i) % g_small_fills.size()];
+		if (fill.size != 0 && fill.address < address + size && fill.address + fill.size > address) {
+			word = fill.word;
+			return fill.address <= address && fill.address + fill.size >= address + size;
+		}
+	}
+	return false;
+}
+
 bool IsMetadataRange(uint64_t address, uint64_t size) {
 	for (const auto& [base, range]: g_meta) {
 		if (base >= address + size) {
@@ -1364,6 +1386,7 @@ void ResetTargetStateForTests() {
 	g_meta.clear();
 	g_fills     = {};
 	g_fill_next = 0;
+	g_small_fills.fill({});
 	g_armed     = 0;
 	g_counters  = {};
 	g_surface_fills.clear();
