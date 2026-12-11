@@ -911,6 +911,9 @@ target_include_directories(sharpen_logic_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # macOS menu bar: switch, saved-choice rules and environment precedence (header only), no window.
 add_executable(macos_menu_config_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MacosMenuConfigTests.cpp")
 target_include_directories(macos_menu_config_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# Time left of shader builds, the box gate and where the progress shows (progressEta.h, header only), no GPU.
+add_executable(progress_eta_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProgressEtaTests.cpp")
+target_include_directories(progress_eta_tests PRIVATE "${KYTY_SOURCE_DIR}")
 # nps5 ryvel: KYTY_DRAW_VERIFY_VSB_TRIGGER / _DEREF parsing, window selection and arming (vsbDeref.h, header only), no GPU.
 add_executable(vsb_deref_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VsbDerefTests.cpp")
 target_include_directories(vsb_deref_tests PRIVATE "${KYTY_SOURCE_DIR}")

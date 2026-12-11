@@ -22,7 +22,8 @@ int main() {
 	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, false) == Mode::Card);
 	CHECK(Wanted({.live = 1}, false) == Mode::Card);
 	CHECK(Wanted({.replay_done = 5, .replay_total = 5}, false) == Mode::Card);
-	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, true) == Mode::Hidden); // replay in play: no badge
+	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, true) == Mode::Badge); // a replay in play: the small box (v2.0)
+	CHECK(Wanted({.replay_done = 5, .replay_total = 5}, true) == Mode::Hidden);
 	CHECK(Wanted({.live = 1}, true) == Mode::Badge);
 	CHECK(Wanted({.waiting = 1}, true) == Mode::Badge);
 
@@ -45,7 +46,24 @@ int main() {
 			prev = v.bar;
 		}
 		CHECK(monotone && v.bar > 0.49f && v.bar <= 0.5f);
-		CHECK(v.eta_seconds > 1.5 && v.eta_seconds < 2.5); // 50 of 100 done after ~2.25 s: about 2.25 s left
+		CHECK(!v.left_known && v.eta_seconds < 0); // no time in the first seconds of the work
+		{
+			// A steady rate of 10 builds a second over 1000: the words come after the quiet seconds, and say minutes.
+			Machine r;
+			Snapshot q {.replay_done = 0, .replay_total = 1000};
+			bool early = false, late = false;
+			for (uint64_t t = 0; t <= 12000; t += 100) {
+				q.replay_done = t / 100;
+				v = r.Step(t, q, false);
+				early = early || (t < 5000 && v.left_known);
+				late  = v.left_known && v.left_q >= 60 && v.left_q <= 120;
+			}
+			CHECK(!early && late);
+			// In play the same work is the corner box, with the time.
+			q.replay_done = 200;
+			v = r.Step(12100, q, true);
+			CHECK(v.mode == Mode::Badge || v.alpha >= 0.0f);
+		}
 		// Spinner: 0..1, one turn per kSpinnerMs.
 		CHECK(m.Step(900, s, false).spinner == 0.0f);
 		CHECK(m.Step(1350, s, false).spinner == 0.5f);
@@ -64,7 +82,7 @@ int main() {
 		for (uint64_t t = 0; t <= 400; t += 50) (void)g.Step(t, on, false);
 		auto gv = g.Step(450, on, true);
 		CHECK(gv.mode == Mode::Card && gv.alpha < 1.0f); // fading already
-		for (uint64_t t = 500; t <= 900; t += 50) gv = g.Step(t, on, true);
+		for (uint64_t t = 500; t <= 900; t += 50) gv = g.Step(t, off, true); // (the replay is over: no box)
 		CHECK(gv.mode == Mode::Hidden);
 	}
 

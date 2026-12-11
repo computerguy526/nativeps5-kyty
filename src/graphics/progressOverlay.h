@@ -110,7 +110,8 @@ inline bool LiveWork(const CompileProgress::Snapshot& s) {
 inline Mode Wanted(const CompileProgress::Snapshot& s, bool game_frame) {
 	if (!game_frame)
 		return Mode::Card; // from the first overlay paint until the first real game frame
-	return LiveWork(s) ? Mode::Badge : Mode::Hidden;
+	// In play: the small box while anything is built in the background (a replay too) or the game waits for a build.
+	return LiveWork(s) || ReplayActive(s) ? Mode::Badge : Mode::Hidden;
 }
 
 struct View {
@@ -122,6 +123,8 @@ struct View {
 	int32_t  live        = 0;
 	bool     waiting     = false;
 	double   eta_seconds = -1.0; // < 0 unknown
+	bool     left_known  = false; // the words of the time left (progressEta.h): about 2 min left
+	uint32_t left_q      = 0;
 };
 
 inline std::size_t FormatEta(char* out, std::size_t size, double seconds) {
@@ -217,11 +220,21 @@ public:
 			v.mode  = Mode::Badge;
 			v.alpha = m_badge_alpha;
 		}
-		if (ReplayActive(s) && m_replay_started && s.replay_done != 0 &&
-		    now_ms - m_replay_start_ms >= kEtaMinMs) {
-			const double per = static_cast<double>(now_ms - m_replay_start_ms) / 1000.0 /
-			                   static_cast<double>(s.replay_done);
-			v.eta_seconds    = per * static_cast<double>(s.replay_total - s.replay_done);
+		if (ReplayActive(s)) {
+			// The time left from the rate of the last seconds, weighted by kind (a snapshot without kinds counts libraries).
+			ProgressEta::Work w = s.work;
+			if (!w.Any()) {
+				w.shaders_done  = s.replay_done;
+				w.shaders_total = s.replay_total;
+			}
+			const auto left = m_eta.Update(now_ms, ProgressEta::WeightedDone(w), ProgressEta::WeightedTotal(w));
+			if (left.known) {
+				v.left_known  = true;
+				v.left_q      = left.quantised;
+				v.eta_seconds = left.seconds;
+			}
+		} else {
+			m_eta.Reset();
 		}
 		return v;
 	}
@@ -255,6 +268,7 @@ private:
 	float    m_card_alpha       = 0.0f;
 	float    m_badge_alpha      = 0.0f;
 	double   m_bar              = 0.0;
+	ProgressEta::Estimator m_eta;
 };
 
 } // namespace Libs::Graphics::ProgressOverlay

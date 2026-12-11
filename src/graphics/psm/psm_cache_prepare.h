@@ -4,6 +4,7 @@
 // psmetal: builds the shaders, pipelines and kernels of the journal and the list before the game
 // draws them (psm_cache_run.h has the switches).
 
+#include "graphics/progressEta.h"
 #include "graphics/psm/psm_cache.h"
 
 #include <cstdint>
@@ -64,6 +65,9 @@ void StopPrepare(); // what is being built is finished, the rest is left
 [[nodiscard]] bool PrepareStopped();
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
+// The same by kind (shaders, pipelines, kernels), for the card's bar and the time left: what the first draw waits for, and
+// everything that is queued (running: something is still built).
+bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all);
 
 // The card over the game's window (psm_cache_card.mm): "PREPARING SHADERS" while that runs,
 // "COMPILING SHADERS" while the game waits for builds.
