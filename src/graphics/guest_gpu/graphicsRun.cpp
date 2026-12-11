@@ -215,6 +215,9 @@ static bool CondExecLogEnabled(); // sarosnormals (defined at ExecCondExec)
 namespace Psm { // psm_pointer_reads.h: stores through guest pointers that a CPU read may be ahead of
 void BeforeCpRead(uint64_t address, uint64_t size);
 bool PointerMayWrite(uint64_t address) noexcept;
+namespace Memory { // psm_memory.h
+void LogGuestWrite(const char* what, uint64_t address, uint64_t size);
+} // namespace Memory
 namespace Sync { // psm_sync.h
 const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
 void           ReleaseGds(const uint8_t* data) noexcept;
@@ -924,6 +927,9 @@ void GuestGpu::RemoveDeferredLabel(uint64_t address, uint64_t tick) {
 		                                return label.address == address && label.tick == tick;
 	                                });
 	EXIT_IF(found == m_deferred_labels.end());
+#if defined(KYTY_PSM)
+	Psm::Memory::LogGuestWrite("a label of finished work", address, found->size); // (written just now)
+#endif
 	m_deferred_labels.erase(found);
 	HangWatchdog::NoteEvent(address, "deferred-label", tick, INT16_MIN, false, 0, 0, true);
 	m_deferred_label_count.store(static_cast<uint32_t>(m_deferred_labels.size()),
@@ -7164,6 +7170,9 @@ void CommandProcessor::CopyFrontState(const CommandProcessor& from) {
 // draw preparations then span the packets between ordering points, and a preparation that read
 // the written bytes must fail its certificate at commit (drawPrep.h, P3-SEQUENCER.md 2.6).
 void NoteCpWrite(uint64_t address, uint64_t size) {
+#if defined(KYTY_PSM)
+	Psm::Memory::LogGuestWrite("the command stream", address, size);
+#endif
 	InplaceStats::NoteCpWriteDefault(address, size);
 	if (CpSeq::ConfiguredMode() == CpSeq::Mode::Thread && address != 0 && size != 0) {
 		Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
