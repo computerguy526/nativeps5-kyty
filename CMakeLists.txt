@@ -756,7 +756,7 @@ target_include_directories(keel_cap_format_tests PRIVATE "${KYTY_SOURCE_DIR}")
 target_link_libraries(keel_cap_format_tests libzstd_static)
 add_executable(keel_trace_digest_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/TraceDigestTests.cpp"
 	"${KYTY_SOURCE_DIR}/keel/trace/traceRenderer.cpp")
-target_include_directories(keel_trace_digest_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_TESTS_DIR}/keel/stand_in")
+target_include_directories(keel_trace_digest_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
 	set(KEEL_CAP_FULL_SRC ${KEEL_CAP_TEST_SRC} "${KYTY_SOURCE_DIR}/keel/cap/capApi.cpp" "${KYTY_SOURCE_DIR}/keel/cap/capReplay.cpp")
 	add_executable(keel_cap_roundtrip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/CapRoundTripTests.cpp" ${KEEL_CAP_FULL_SRC})

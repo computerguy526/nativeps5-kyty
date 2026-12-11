@@ -13,8 +13,7 @@ Keel::Renderer        g_out;
 
 enum Tag : uint32_t {
 	kDrawAuto = 1, kDrawIndex, kDrawIndirect, kDispatch, kFill, kCopy, kWriteData, kReadGds,
-	kEop, kBeginStream, kEndStream, kFlush, kWait, kWaitIdle, kFlip, kPresentLast, kOnMap, kOnUnmap,
-	kNoteCpuWrite, kNoteProtection, kOnCpuRead, kDefer, kStart,
+	kEop, kWaitIdle, kPresent, kOnMap, kOnUnmap, kNoteCpuWrite, kOnCpuRead,
 };
 
 uint64_t U(bool b) {
@@ -33,29 +32,29 @@ void DrawAutoF(uint64_t id, const Keel::Regs& r, const Keel::DrawAuto& d) {
 	uint64_t h, n;
 	Regs(r, &h, &n);
 	g_d->Ordered(kDrawAuto, {d.vertex_count, d.instance_count, d.first_vertex, d.first_instance,
-	                         d.offset_source, d.rt_slice_offset, d.gpu_instance_address, h, n});
+	                         U(d.offsets_from_args), d.rt_slice_offset, d.gpu_instance_address, h, n});
 	g_in->draw_auto(id, r, d);
 }
 void DrawIndexF(uint64_t id, const Keel::Regs& r, const Keel::DrawIndex& d) {
 	uint64_t h, n;
 	Regs(r, &h, &n);
 	g_d->Ordered(kDrawIndex,
-	             {d.index_count, d.index_addr, d.instance_count, d.index_type_and_size,
+	             {d.index_count, d.index_addr, d.instance_count, d.index_type,
 	              static_cast<uint64_t>(static_cast<int64_t>(d.base_vertex)), d.first_instance,
-	              d.offset_source, d.rt_slice_offset, d.gpu_instance_address, h, n});
+	              U(d.offsets_from_args), d.rt_slice_offset, d.gpu_instance_address, h, n});
 	g_in->draw_index(id, r, d);
 }
-void DrawIndirectF(uint64_t id, const Keel::Regs& r, const Keel::DrawIndirect& d) {
+bool DrawIndirectF(uint64_t id, const Keel::Regs& r, const Keel::DrawIndirect& d) {
 	uint64_t h, n;
 	Regs(r, &h, &n);
 	g_d->Ordered(kDrawIndirect, {d.args_addr, d.stride, d.max_count, d.count_addr, U(d.indexed),
-	                             d.index_base_addr, d.index_buffer_size, d.index_type_and_size, h, n});
-	g_in->draw_indirect(id, r, d);
+	                             d.index_base_addr, d.index_buffer_size, d.index_type, h, n});
+	return g_in->draw_indirect(id, r, d);
 }
-void DispatchF(uint64_t id, Keel::Regs& r, const Keel::Dispatch& d) {
+void DispatchF(uint64_t id, const Keel::Regs& r, const Keel::Dispatch& d) {
 	uint64_t h, n;
 	Regs(r, &h, &n);
-	g_d->Ordered(kDispatch, {d.indirect_addr, d.x, d.y, d.z, d.initiator, U(d.ordered), h, n});
+	g_d->Ordered(kDispatch, {d.indirect_addr, d.groups[0], d.groups[1], d.groups[2], d.mode, U(d.async), h, n});
 	g_in->dispatch(id, r, d);
 }
 void FillF(uint64_t dst, uint64_t bytes, uint32_t v, bool gds) {
@@ -81,42 +80,14 @@ void EopF(uint64_t id, const Keel::EopAction& e) {
 	                    U(e.flip), static_cast<uint64_t>(static_cast<int64_t>(e.vo_handle)),
 	                    static_cast<uint64_t>(static_cast<int64_t>(e.vo_buffer)),
 	                    static_cast<uint64_t>(static_cast<int64_t>(e.vo_mode)),
-	                    static_cast<uint64_t>(e.flip_arg), e.flip_clock});
+	                    static_cast<uint64_t>(e.flip_arg), e.flip_request});
 	g_in->end_of_pipe(id, e);
-}
-void BeginStreamF(const Keel::Regs& r) {
-	if (g_opt.stream_control) {
-		g_d->Ordered(kBeginStream, {});
-	}
-	g_in->begin_stream(r);
-}
-void EndStreamF() {
-	if (g_opt.stream_control) {
-		g_d->Ordered(kEndStream, {});
-	}
-	g_in->end_stream();
-}
-uint64_t FlushF(uint8_t cause, bool force) {
-	if (g_opt.stream_control) {
-		g_d->Ordered(kFlush, {cause, U(force)});
-	}
-	return g_in->flush(cause, force);
-}
-void WaitF(uint64_t tick, Keel::WaitReason w) {
-	if (g_opt.stream_control) {
-		g_d->Ordered(kWait, {static_cast<uint64_t>(w)});
-	}
-	g_in->wait(tick, w);
 }
 void WaitIdleF(Keel::WaitReason w) {
 	if (g_opt.stream_control) {
 		g_d->Ordered(kWaitIdle, {static_cast<uint64_t>(w)});
 	}
 	g_in->wait_idle(w);
-}
-void DeferF(void (*fn)(void*), void* arg, uint8_t kind) {
-	g_d->Ordered(kDefer, {kind}); // the callable's address is not stable between runs
-	g_in->defer(fn, arg, kind);
 }
 void OnMapF(uint64_t a, uint64_t n) {
 	g_d->Unordered(kOnMap, {a, n});
@@ -130,25 +101,14 @@ bool NoteCpuWriteF(uint64_t a, uint64_t n) {
 	g_d->Unordered(kNoteCpuWrite, {a, n});
 	return g_in->note_cpu_write(a, n);
 }
-void NoteProtectionF(uint64_t a, uint64_t n, bool r, bool w) {
-	g_d->Unordered(kNoteProtection, {a, n, U(r), U(w)});
-	g_in->note_protection(a, n, r, w);
-}
 bool OnCpuReadF(uint64_t a, uint64_t n) {
 	g_d->Unordered(kOnCpuRead, {a, n});
 	return g_in->on_cpu_read(a, n);
 }
-void FlipF(int h, uint64_t addr, uint32_t w, uint32_t ht, uint32_t pitch, uint32_t fmt, int64_t arg) {
-	g_d->Ordered(kFlip, {static_cast<uint64_t>(static_cast<int64_t>(h)), addr, w, ht, pitch, fmt,
-	                     static_cast<uint64_t>(arg)});
-	g_in->flip(h, addr, w, ht, pitch, fmt, arg);
-}
-void PresentLastF() {
-	g_d->Ordered(kPresentLast, {});
-	g_in->present_last();
-}
-void FrameEndF() {
-	g_in->frame_end();
+// The present at the flip packet closes the frame: the hash covers everything since the last one.
+void PresentF(const Keel::PresentInfo& p) {
+	g_d->Ordered(kPresent, {p.address, p.width, p.height, p.pitch, p.format, U(p.swap_rb), U(p.hdr)});
+	g_in->present(p);
 	g_d->EndFrame();
 }
 } // namespace
@@ -172,20 +132,12 @@ const Keel::Renderer* WrapRenderer(const Keel::Renderer* inner, Digest* d, const
 	wrap(&g_out.write_data, WriteDataF);
 	wrap(&g_out.read_gds, ReadGdsF);
 	wrap(&g_out.end_of_pipe, EopF);
-	wrap(&g_out.begin_stream, BeginStreamF);
-	wrap(&g_out.end_stream, EndStreamF);
-	wrap(&g_out.flush, FlushF);
-	wrap(&g_out.wait, WaitF);
 	wrap(&g_out.wait_idle, WaitIdleF);
-	wrap(&g_out.defer, DeferF);
 	wrap(&g_out.on_map, OnMapF);
 	wrap(&g_out.on_unmap, OnUnmapF);
 	wrap(&g_out.note_cpu_write, NoteCpuWriteF);
-	wrap(&g_out.note_protection, NoteProtectionF);
 	wrap(&g_out.on_cpu_read, OnCpuReadF);
-	wrap(&g_out.flip, FlipF);
-	wrap(&g_out.present_last, PresentLastF);
-	wrap(&g_out.frame_end, FrameEndF);
+	wrap(&g_out.present, PresentF);
 	return &g_out;
 }
 

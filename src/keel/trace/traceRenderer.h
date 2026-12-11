@@ -13,7 +13,7 @@ namespace Keel::Trace {
 
 // Which call classes enter the digest. The defaults are the deterministic ones.
 struct TraceOptions {
-	bool stream_control = false; // flush / wait / hold: timing dependent in practice
+	bool stream_control = false; // wait_idle: timing dependent in practice
 	bool regs           = true;  // hash the register file (needs regs_hash)
 	// Hashes the register state at a draw; the integrator's psm_keel supplies it for the real
 	// Keel::Regs (the type is a bundle of references, so raw bytes are not meaningful).

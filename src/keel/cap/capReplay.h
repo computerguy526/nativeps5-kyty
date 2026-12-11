@@ -8,6 +8,11 @@
 // window (a fake renderer, or a headless setting): the replayer does not pump a main queue.
 #pragma once
 
+// Provenance: the ABI edge it records is src/hybrid/kytyGpuApi.h (ABI 1.x; becomes keel/abi.h), so this
+// module deliberately includes that one Kyty-side header and nothing else of Kyty. The slot trampoline
+// follows the pattern of KytyGpuUnboundTrap in hybrid/kytyGpuBridge.cpp (our own code). No code from
+// AnyPS5 or other projects; AnyPS5's pad/user-service side is not touched by keelcap.
+
 #include "hybrid/kytyGpuApi.h"
 #include "keel/cap/capIo.h"
 

@@ -1,6 +1,5 @@
-// Keel render-trace digest and the Renderer wrapper (against the design's keel/render.h declarations in
-// tests/keel/stand_in). Synthetic call streams only. Standalone:
-//   clang++ -std=c++20 -O1 -I../../src -Istand_in TraceDigestTests.cpp ../../src/keel/trace/traceRenderer.cpp \
+// Keel render-trace digest and the Renderer wrapper (against src/keel/include/keel/render.h). Synthetic call streams only. Standalone:
+//   clang++ -std=c++20 -O1 -I../../src -I../../src/keel/include TraceDigestTests.cpp ../../src/keel/trace/traceRenderer.cpp \
 //     -o /tmp/trace_digest_tests
 // CMake target: keel_trace_digest_tests.
 #include "keel/trace/traceRenderer.h"
@@ -15,27 +14,24 @@ namespace {
 
 // A recording inner renderer.
 struct Inner {
-	static inline int draws = 0, maps = 0, frames = 0, flips = 0, flushes = 0;
+	static inline int draws = 0, maps = 0, presents = 0, idles = 0;
 	static inline uint64_t last_dst = 0;
 };
 void IDrawAuto(uint64_t, const Keel::Regs&, const Keel::DrawAuto&) { Inner::draws++; }
 void IDrawIndex(uint64_t, const Keel::Regs&, const Keel::DrawIndex&) { Inner::draws++; }
-void IDrawIndirect(uint64_t, const Keel::Regs&, const Keel::DrawIndirect&) { Inner::draws++; }
-void IDispatch(uint64_t, Keel::Regs&, const Keel::Dispatch&) { Inner::draws++; }
+bool IDrawIndirect(uint64_t, const Keel::Regs&, const Keel::DrawIndirect&) { Inner::draws++; return true; }
+void IDispatch(uint64_t, const Keel::Regs&, const Keel::Dispatch&) { Inner::draws++; }
 void IFill(uint64_t, uint64_t, uint32_t, bool) {}
 void ICopy(uint64_t, uint64_t, uint64_t, bool, bool) {}
 bool IWrite(uint64_t dst, const void*, uint64_t) { Inner::last_dst = dst; return true; }
 void IEop(uint64_t, const Keel::EopAction&) {}
-uint64_t IFlush(uint8_t, bool) { Inner::flushes++; return 7; }
+void IWaitIdle(Keel::WaitReason) { Inner::idles++; }
 void IMap(uint64_t, uint64_t) { Inner::maps++; }
-void IFlip(int, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, int64_t) { Inner::flips++; }
-void IFrameEnd() { Inner::frames++; }
-bool IStart(const Keel::HostWindow*) { return true; }
+void IPresent(const Keel::PresentInfo&) { Inner::presents++; }
 bool INoteWrite(uint64_t, uint64_t) { return true; }
 
 Keel::Renderer MakeInner() {
 	Keel::Renderer r {};
-	r.start = IStart;
 	r.draw_auto = IDrawAuto;
 	r.draw_index = IDrawIndex;
 	r.draw_indirect = IDrawIndirect;
@@ -44,33 +40,41 @@ Keel::Renderer MakeInner() {
 	r.copy = ICopy;
 	r.write_data = IWrite;
 	r.end_of_pipe = IEop;
-	r.flush = IFlush;
+	r.wait_idle = IWaitIdle;
 	r.on_map = IMap;
 	r.on_unmap = IMap;
 	r.note_cpu_write = INoteWrite;
-	r.flip = IFlip;
-	r.frame_end = IFrameEnd;
+	r.present = IPresent;
 	return r;
 }
 
-// One synthetic frame; `variant` changes one argument of one call.
+// One synthetic frame; `variant` changes one argument of one call. The present closes the frame.
 void Frame(const Keel::Renderer* r, int variant, bool map_order_swapped) {
 	Keel::Regs regs {};
-	Keel::DrawAuto da {3, 1, 0, 0, 0, 0, 0};
+	Keel::DrawAuto da;
+	da.vertex_count = 3;
+	da.instance_count = 1;
 	r->draw_auto(1, regs, da);
-	Keel::DrawIndex di {36, 0x1000, 1, 2, 0, 0, 0, 0, 0};
-	di.index_count += static_cast<uint32_t>(variant == 1);
+	Keel::DrawIndex di;
+	di.index_count = 36 + static_cast<uint32_t>(variant == 1);
+	di.index_addr = 0x1000;
+	di.instance_count = 1;
 	r->draw_index(2, regs, di);
-	Keel::Dispatch d {0, 8, 8, 1, 0, true};
+	Keel::DrawIndirect dn;
+	dn.args_addr = 0x7000;
+	dn.stride = 16;
+	r->draw_indirect(5, regs, dn);
+	Keel::Dispatch d;
+	d.groups[0] = 8;
+	d.groups[1] = 8;
 	r->dispatch(3, regs, d);
 	r->fill(0x2000, 64, variant == 2 ? 5u : 4u, false);
 	uint32_t data[2] = {1, static_cast<uint32_t>(variant == 3 ? 9 : 2)};
 	r->write_data(0x3000, data, 8);
-	Keel::EopAction e {};
+	Keel::EopAction e;
 	e.dst = 0x4000;
 	e.value = 5;
 	e.value_bytes = 4;
-	e.interrupt_id = -1;
 	r->end_of_pipe(4, e);
 	if (map_order_swapped) {
 		r->on_unmap(0x9000, 0x1000);
@@ -79,8 +83,13 @@ void Frame(const Keel::Renderer* r, int variant, bool map_order_swapped) {
 		r->on_map(0x8000, 0x1000);
 		r->on_unmap(0x9000, 0x1000);
 	}
-	r->flip(1, 0x5000, 1920, 1080, 1920, 1, 7);
-	r->frame_end();
+	Keel::PresentInfo pi;
+	pi.address = 0x5000;
+	pi.width = 1920;
+	pi.height = 1080;
+	pi.pitch = 1920;
+	pi.format = 1;
+	r->present(pi);
 }
 
 } // namespace
@@ -205,11 +214,11 @@ int main() {
 		const Keel::Renderer inner = MakeInner();
 		Digest da(true), db(true), dc(true), dd(true);
 		const auto* ra = WrapRenderer(&inner, &da);
-		CHECK(ra->start != nullptr && ra->start(nullptr)); // passes through unchanged
-		CHECK(ra->handle_fault == nullptr);               // absent stays absent
+		CHECK(ra->abi == Keel::kRenderAbi && ra->size == sizeof(Keel::Renderer));
+		CHECK(ra->handle_fault == nullptr && ra->shutdown == nullptr); // absent stays absent
 		Frame(ra, 0, false);
 		Frame(ra, 0, false);
-		CHECK(Inner::draws == 6 && Inner::frames == 2 && Inner::flips == 2 && Inner::maps == 4);
+		CHECK(Inner::draws == 8 && Inner::presents == 2 && Inner::maps == 4);
 		CHECK(Inner::last_dst == 0x3000);
 		CHECK(da.Frames().size() == 2);
 		// identical stream -> identical digest; the two frames of one run differ only by their index
@@ -236,7 +245,7 @@ int main() {
 		// stream-control calls are left out by default, in on request
 		Digest d1, d2, d3;
 		WrapRenderer(&inner, &d1);
-		ra->flush(1, false);
+		ra->wait_idle(Keel::WaitReason::Idle);
 		d1.EndFrame();
 		WrapRenderer(&inner, &d2);
 		d2.EndFrame();
@@ -244,27 +253,53 @@ int main() {
 		TraceOptions on;
 		on.stream_control = true;
 		WrapRenderer(&inner, &d3, on);
-		ra->flush(1, false);
+		ra->wait_idle(Keel::WaitReason::Idle);
 		d3.EndFrame();
 		CHECK(d3.Frames() != d2.Frames());
-		CHECK(Inner::flushes == 2); // forwarded in every mode
+		CHECK(Inner::idles == 2); // forwarded in every mode
 		// a register hasher feeds the digest
 		TraceOptions rg;
 		rg.regs_hash = [](const Keel::Regs& r, uint64_t* h, uint64_t* n) {
-			*h = r.words[0];
+			*h = reinterpret_cast<uint64_t>(r.ctx);
 			*n = 8;
 		};
 		Digest r1, r2;
 		WrapRenderer(&inner, &r1, rg);
 		Keel::Regs regs {};
-		Keel::DrawAuto da1 {3, 1, 0, 0, 0, 0, 0};
+		Keel::DrawAuto da1;
+		da1.vertex_count = 3;
 		ra->draw_auto(1, regs, da1);
 		r1.EndFrame();
 		WrapRenderer(&inner, &r2, rg);
-		regs.words[0] = 1;
+		regs.ctx = reinterpret_cast<Libs::Graphics::HW::Context*>(uintptr_t(0x10));
 		ra->draw_auto(1, regs, da1);
 		r2.EndFrame();
 		CHECK(r1.Frames() != r2.Frames());
+		// the same frame, with the guest-memory notifications arriving from 1, 3 or 8 threads
+		auto hash_with_threads = [&](int threads) {
+			Digest dd(true);
+			const auto* rr = WrapRenderer(&inner, &dd);
+			Keel::Regs regs {};
+			Keel::DrawAuto a;
+			a.vertex_count = 3;
+			rr->draw_auto(1, regs, a);
+			std::vector<std::thread> th;
+			for (int t = 0; t < threads; ++t) {
+				th.emplace_back([&, t] {
+					for (int i = t; i < 240; i += threads) {
+						rr->on_map(0x10000 + uint64_t(i) * 0x1000, 0x1000);
+					}
+				});
+			}
+			for (auto& x : th) {
+				x.join();
+			}
+			Keel::PresentInfo pi;
+			rr->present(pi);
+			return dd.Frames()[0];
+		};
+		const uint64_t h1 = hash_with_threads(1);
+		CHECK(hash_with_threads(3) == h1 && hash_with_threads(8) == h1 && hash_with_threads(1) == h1);
 		UnwrapRenderer();
 	}
 	TEST_DONE("keel trace digest");
