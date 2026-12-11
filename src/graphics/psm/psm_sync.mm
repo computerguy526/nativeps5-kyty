@@ -656,6 +656,19 @@ uint64_t FlipTick() noexcept {
 	return g_flip_tick.load(std::memory_order_relaxed);
 }
 
+void BoundFrames() {
+	static const auto lead = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_FRAME_LEAD", 0), 0, 8));
+	if (lead == 0) {
+		return;
+	}
+	static std::array<uint64_t, 8> ticks {}; // the last flips'
+	static uint64_t                flips = 0;
+	if (flips >= lead) {
+		Wait(ticks[(flips - lead) % ticks.size()], WaitReason::LeadBound);
+	}
+	ticks[flips++ % ticks.size()] = CurrentTick() - 1;
+}
+
 FlushQuestion FlushState() noexcept {
 	static const int64_t   lazy = EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
 	static const FlushWord hold {std::getenv("NPS5_PSM_FLUSH_HOLD")};

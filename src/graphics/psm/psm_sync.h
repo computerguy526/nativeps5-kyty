@@ -267,6 +267,10 @@ struct Stats {
 void                NoteFlushHeld() noexcept;
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
+// After a flip is committed. NPS5_PSM_FRAME_LEAD=<n> (off; 1 to 8): waits for the flip n before it, so that the GPU is
+// never further behind. Nothing else bounds that (a game's own waits do, usually), and a game may reckon with a
+// bound: one's ray kernel met a hierarchy its CPU was changing.
+void BoundFrames();
 // The words of psm_flush.h and the backlog (pass, idle and flip are the caller's).
 [[nodiscard]] FlushQuestion FlushState() noexcept;
 // The thread that records, before it resolves anything of a draw that will open another pass.

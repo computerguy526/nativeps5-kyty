@@ -426,7 +426,14 @@ bool WaitValue(uint64_t guest, uint32_t value, int timeout_ms) {
 	return true;
 }
 
+std::vector<uint32_t> (*BusyWork)() = nullptr;
+
 bool SubmitAndWait(const std::vector<uint32_t>& packets, int timeout_ms) {
+	if (BusyWork != nullptr) Submit(BusyWork());
+	// CONF_REPEAT=<n>: the packets n times over, nobody waiting in between: frames of a game in flight over the same
+	// memory. (A case that adds up what it finds there fails for that.)
+	static const int repeat = std::getenv("CONF_REPEAT") != nullptr ? std::atoi(std::getenv("CONF_REPEAT")) : 1;
+	for (int i = 1; i < repeat; i++) Submit(packets);
 	static uint32_t serial = 0x1000;
 	const uint32_t  value  = ++serial;
 	const uint64_t  label  = Alloc(8, 8);

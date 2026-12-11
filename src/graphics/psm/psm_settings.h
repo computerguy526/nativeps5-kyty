@@ -108,7 +108,7 @@ inline constexpr Word FastWords[] = {
     {"NPS5_PSM_QUICK_RESOLVE", "1"},        // the window an address was in last
     {"NPS5_PSM_QUICK_BIND", "1"},           // the texture a descriptor was last
     {"NPS5_PSM_BIND_MEMO", "1"},            // what a stage bound last
-    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, // no wait for an indirect mesh record
+    // Not NPS5_PSM_NATIVE_MESH_INDIRECT=3 (3 ms more): a title's ray kernel hung the GPU with it.
     {"NPS5_PSM_VERTEX_WAIT", "3"},          // a vertex stage waits only for what it reads
     {"NPS5_PSM_SHADER_OPT", "12591"},       // cheaper vertex shaders (the first start compiles all again)
     {"NPS5_PSM_DEPTH_FEEDBACK", "1"},       // a pass goes on when its depth is sampled

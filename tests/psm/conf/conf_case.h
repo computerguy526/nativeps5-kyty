@@ -130,6 +130,20 @@ inline void Fill(Cmd& c, V4f colour, float z = 0.0f) {
 	c.DrawAuto(3);
 }
 
+// CONF_BUSY=<n>: everything that is waited for comes behind n slow dispatches of another submission. A case alone finds
+// an idle GPU, where the library does much on the CPU and at once; in a game the GPU is a frame or more behind.
+inline const bool g_busy_work = [] {
+	if (std::getenv("CONF_BUSY") == nullptr) return false;
+	BusyWork = [] {
+		static const uint64_t slow = Alloc(4096 * 64 * 4, 65536);
+		Cmd                   c;
+		c.Cs(CONF_CS(cs_loop), W(BufferSharp(slow, 4, 4096 * 64, F32_UINT)), 64, 1, 1, 1);
+		for (int i = std::atoi(std::getenv("CONF_BUSY")); i > 0; i--) c.Dispatch(4096, 1, 1);
+		return c.w;
+	};
+	return true;
+}();
+
 struct Vertex {
 	float pos[4];
 	float attr[4];

@@ -886,6 +886,7 @@ void PresentTexture(id<MTLTexture> texture) {
 		}
 	}
 	Commit("present");
+	Sync::BoundFrames();
 	DumpFrame(texture);
 	DrawFrameEnd();
 	Messages::FrameEnd();

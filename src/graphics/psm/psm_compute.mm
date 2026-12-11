@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_compute.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/rtSession.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
@@ -555,6 +556,27 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 
 DispatchHook g_dispatch_hook = nullptr;
 
+// NPS5_PSM_RT_GUARD=1 (off): the shipped renderer's guard (rtSession.h, KYTY_RT_BUDGET_GUARD): a ray kernel over a
+// hierarchy that is not valid runs every ray to the node budget (KYTY_RT_NODE_BUDGET), seconds in all. Once their
+// count in GDS jumps, ray kernels are left out for a while. The first such dispatch it cannot help.
+bool HoldsRays() {
+	static const bool on = EnvBool("NPS5_PSM_RT_GUARD", false);
+	if (!on) {
+		return false;
+	}
+	static RtSession::BudgetGuard guard;
+	uint32_t                      exhausted = 0;
+	std::memcpy(&exhausted, Sync::GdsData() + Sync::GdsBytes - ShaderRecompiler::RtNodeBudgetGdsFromEnd * 4u, 4);
+	const auto now   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
+	const auto trips = guard.Trips();
+	const bool allow = guard.Allow(exhausted, static_cast<uint64_t>(now.count()));
+	if (guard.Trips() != trips) {
+		PSM_LOG("ray guard: %u rays ran out of nodes (an invalid hierarchy?): ray kernels left out for %llu ms", exhausted,
+		        static_cast<unsigned long long>(guard.CurrentHoldMs()));
+	}
+	return !allow;
+}
+
 bool PublishActive() {
 	static const bool active = Settings::Publish(std::getenv("NPS5_PSM_PUBLISH"),
 	                                             std::getenv("KYTY_COMPUTE_IMAGE_COPY"));
@@ -671,6 +693,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	const uint64_t threads = pipeline->group.width * pipeline->group.height * pipeline->group.depth;
 	if (!gpu_counts && !Plausible(counts, threads)) {
 		LogRefused(program->info.shader_hash, counts, indirect ? "indirect" : "direct");
+		return;
+	}
+	if (program->info.info.uses_bvh && HoldsRays()) [[unlikely]] {
 		return;
 	}
 

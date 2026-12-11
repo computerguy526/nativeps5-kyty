@@ -57,6 +57,8 @@ void* Entry(const char* function);
 // Submits the packets (graphics queue) and waits until a label written by a final RELEASE_MEM is visible.
 // False: not visible within timeout_ms.
 bool SubmitAndWait(const std::vector<uint32_t>& packets, int timeout_ms = 5000);
+// Packets SubmitAndWait submits first (conf_case.h, CONF_BUSY), null: none.
+extern std::vector<uint32_t> (*BusyWork)();
 void Submit(const std::vector<uint32_t>& packets); // no label, no wait
 void SubmitCompute(uint32_t queue, const std::vector<uint32_t>& packets); // async compute queue 0..55
 bool WaitValue(uint64_t guest, uint32_t value, int timeout_ms = 5000);
