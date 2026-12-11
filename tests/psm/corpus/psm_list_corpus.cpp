@@ -3,9 +3,8 @@
 //   psm_list_corpus --out DIR [--jobs N] [--timeout SEC]
 // NPS5_PSM_LIST=<list>, KYTY_PIPELINE_LIST_EXE=<the game's executable>, KYTY_PIPELINE_LIST_CODE_STORE
 // and the title's KYTY_* words come from the environment, as in the game.
-//   DIR/<guest key>.spv   a shader permutation's SPIR-V (.h1.spv ...: a mesh stage with halved groups)
-//   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result and its variant
-//                         (and the keys of the halved forms), why not
+//   DIR/<guest key>.spv   a shader permutation's SPIR-V
+//   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result and its variant, why not
 //   DIR/left_out.tsv      entries of the list that make no record
 //   DIR/list.psm          the records (psm_cache.h), what `cache_prepare --list DIR` builds
 //   DIR/mine.psm          the same by the names this renderer has for them (cache_tool coverage)
@@ -14,7 +13,6 @@
 #include "common/emulatorConfig.h"
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_cache_prepare.h"
-#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_spirv.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -77,26 +75,16 @@ int Translate(const Cache::ListInput& list, const Cache::ShaderRecord& record, c
 		std::printf("WHY %s\n", list.why(record).c_str());
 		return 3;
 	}
-	const auto save = [&](const Cache::ListedProgram& result, const std::string& form) {
+	const auto save = [&](const Cache::ListedProgram& result) {
 		char name[32];
 		std::snprintf(name, sizeof(name), "/%016" PRIx64, record.guest);
-		std::FILE* file = std::fopen((out + name + form + ".spv").c_str(), "wb");
+		std::FILE* file = std::fopen((out + name + ".spv").c_str(), "wb");
 		const bool ok   = file != nullptr && std::fwrite(result.spirv.data(), 4, result.spirv.size(), file) == result.spirv.size();
 		if (file != nullptr) std::fclose(file);
 		return ok;
 	};
-	if (!save(*program, "")) return 4;
-	std::string keys; // of a mesh stage with its groups halved, once and more (psm_large_mesh.h)
-	uint64_t    last = program->guest_key;
-	for (uint32_t n = 0; record.stage == 5 && LargeMesh::Halve(record.program, n); n++) {
-		const auto halved = list.program(record);
-		if (!halved.has_value() || halved->guest_key == last) break;
-		if (!save(*halved, ".h" + std::to_string(n + 1))) return 4;
-		char key[24];
-		std::snprintf(key, sizeof(key), " %016" PRIx64, last = halved->guest_key);
-		keys += key;
-	}
-	std::printf("KEY %016" PRIx64 " %u%s\n", program->guest_key, program->variant, keys.c_str());
+	if (!save(*program)) return 4;
+	std::printf("KEY %016" PRIx64 " %u\n", program->guest_key, program->variant);
 	return 0;
 }
 

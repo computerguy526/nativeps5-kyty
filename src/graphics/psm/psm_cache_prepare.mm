@@ -1,11 +1,11 @@
 // psmetal: builds the known shaders, pipelines and kernels ahead of their use (psm_cache_prepare.h).
 
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_memgov.h"
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_jobs.h"
-#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
 
@@ -81,9 +81,7 @@ void Refuse(const ShaderRecord& record, const std::string& why) {
 
 // Built, or null (no result in the store for it, denied, or it failed).
 ShaderModule* Shader(const ShaderRecord& record, bool listed) {
-	// (A mesh stage with halved groups is another program than the record's.)
-	const bool    halved = listed && record.stage == static_cast<uint32_t>(ShaderType::Mesh) && LargeMesh::Halvings(record.program) != 0;
-	ShaderModule* module = halved ? nullptr : PrepareShaderModule(record, {}, 0, !listed);
+	ShaderModule* module = PrepareShaderModule(record, {}, 0, !listed);
 	if (module == nullptr && listed && S().list.program) {
 		if (const auto program = S().list.program(record); program.has_value()) {
 			auto own  = record;
@@ -152,7 +150,6 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 		t_why = "pipeline: an unknown stage or state";
 		return false;
 	}
-	const auto  halvings        = LargeMesh::Halvings(vertex->program);
 	const auto* vertex_module   = Shader(*vertex, listed);
 	const auto* fragment_module = fragment != nullptr ? Shader(*fragment, listed) : nullptr;
 	if (vertex_module == nullptr || (fragment != nullptr && fragment_module == nullptr)) {
@@ -180,9 +177,6 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 		return false;
 	}
 	const bool built = PreparePipeline(key, vertex_module, fragment_module, !listed);
-	if (!built && listed && key.mesh != 0 && MeshTooLarge(key.vertex_key) && LargeMesh::Halve(vertex->program, halvings)) {
-		return BuildItem(known, item, listed); // in smaller groups, as a draw of it
-	}
 	if (!built) {
 		char name[64];
 		std::snprintf(name, sizeof(name), "pipeline vs %016llx ps %016llx: ", static_cast<unsigned long long>(vertex->program),
@@ -259,6 +253,7 @@ void Less() {
 	if (const auto total = s.total.load(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 	}
+	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
 	{
 		std::scoped_lock lock(s.mutex);
 		s.running.store(false);

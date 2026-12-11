@@ -7,6 +7,8 @@
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_memgov.h"
+#include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_stage.h"
@@ -237,6 +239,8 @@ struct State {
 	uint32_t     mip_skip = 0, mip_skip_min = 1024; // KYTY_TEX_MIP_SKIP, as the shipped renderer's
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
+	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
+	std::atomic<uint32_t> forced_permille {0}; // tests: a factor in place of the governor's
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
 	struct Kept { // the guest bytes of a surface with a kept_hash
 		uint64_t lo = 0, hi = 0;
@@ -2682,10 +2686,11 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		g.mip_skip     = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("KYTY_TEX_MIP_SKIP", 0), 0, 3));
 		g.mip_skip_min = static_cast<uint32_t>(std::max<int64_t>(EnvInt("KYTY_TEX_MIP_SKIP_MIN", 1024), 1));
 	}
+	g.govern      = EnvBool("NPS5_PSM_GOVERN", false);
 	g.idle_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_IDLE_S", 10)) * 1'000'000'000u;
 	g.stale_ns    = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_STALE_S", 2)) * 1'000'000'000u;
-	PSM_LOG("textures: trim %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
-	        g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
+	PSM_LOG("textures: trim %d, govern %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
+	        g.govern ? 1 : 0, g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
 	        (unsigned long long)(g.stale_ns / 1'000'000'000u));
 	DetileInit(device);
 }
@@ -2727,16 +2732,55 @@ void TextureUnmap(uint64_t address, uint64_t size) {
 
 // The memory of textures not used for a while: the idle ones, and sooner those whose guest bytes are
 // something else by now (a streaming pool's slot, used again). Only what guest memory can fill again.
+// What the caches may keep now: the set limits, scaled down while the footprint governor's factor
+// (or a level release's) is below 1000 and NPS5_PSM_GOVERN is on. `flush`: the governor has just
+// activated, so what has been idle for a second goes now.
+static MemGov::Limits CurrentLimits(bool* flush) {
+	auto&                g    = G();
+	const MemGov::Limits base = {g.budget, g.idle_ns, g.stale_ns, 120, 32ull << 20u, 300};
+	if (flush != nullptr) {
+		*flush = false;
+	}
+	if (!g.govern) {
+		return base;
+	}
+	uint32_t permille = g.forced_permille.load(std::memory_order_relaxed);
+	if (permille == 0) {
+		permille = MemGov::Combine(Hybrid::g_footprint_budget_permille.load(std::memory_order_relaxed),
+		                           Hybrid::g_level_budget_permille.load(std::memory_order_relaxed));
+		if (flush != nullptr && Hybrid::g_footprint_pool_flush.exchange(false, std::memory_order_relaxed)) {
+			*flush = true;
+		}
+	}
+	if (permille >= 1000 && !(flush != nullptr && *flush)) {
+		return base;
+	}
+	auto l = MemGov::Under(base, std::min<uint32_t>(permille, 1000));
+	if (flush != nullptr && *flush) {
+		(void)MemGov::Relieve("footprint governor active");
+		l.idle_ns = l.idle_ns != 0 ? std::min(l.idle_ns, MemGov::FlushIdleNs) : MemGov::FlushIdleNs;
+	}
+	static std::atomic<uint32_t> last {1000};
+	if (last.exchange(permille) != permille) {
+		PSM_LOG("memory pressure: caches at %u permille: textures <= %llu MB, idle %llu ms, spares %llu frames, staging %llu MB",
+		        permille, (unsigned long long)(l.texture_budget >> 20u), (unsigned long long)(l.idle_ns / 1'000'000u),
+		        (unsigned long long)l.spare_frames, (unsigned long long)(l.staging_keep >> 20u));
+	}
+	return l;
+}
+
 static void DropIdle() {
 	auto&          g   = G();
 	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	g.times.emplace_back(g.frame, now);
+	bool       flush = false;
+	const auto limit = CurrentLimits(&flush);
 	uint64_t idle = 0, stale = 0; // frames used last before these
 	for (const auto& [frame, time]: g.times) {
-		if (g.idle_ns != 0 && now - time >= g.idle_ns) {
+		if (limit.idle_ns != 0 && now - time >= limit.idle_ns) {
 			idle = frame;
 		}
-		if (g.stale_ns != 0 && now - time >= g.stale_ns) {
+		if (limit.stale_ns != 0 && now - time >= limit.stale_ns) {
 			stale = frame;
 		}
 	}
@@ -2767,6 +2811,10 @@ static void DropIdle() {
 }
 
 void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
+void TextureGovernForTest(bool on, uint32_t permille) noexcept {
+	G().govern = on;
+	G().forced_permille.store(permille, std::memory_order_relaxed);
+}
 
 void TextureFrameEnd() {
 	auto& g = G();
@@ -2782,9 +2830,10 @@ void TextureFrameEnd() {
 		g.entries.clear();
 		g.entries_cleared++;
 	}
+	const auto limit = CurrentLimits(nullptr);
 	for (auto& [address, list]: g.surfaces) {
 		for (auto& s: list) {
-			if (!s->spares.empty() && g.frame - s->use_frame > 120) {
+			if (!s->spares.empty() && g.frame - s->use_frame > limit.spare_frames) {
 				DropSpares(*s);
 			}
 		}
@@ -2793,9 +2842,9 @@ void TextureFrameEnd() {
 	uint64_t kept = 0;
 	std::erase_if(g.chunks, [&](const Chunk& c) {
 		kept += c.size;
-		return kept > (32ull << 20u) && !c.busy->load(std::memory_order_acquire);
+		return kept > limit.staging_keep && !c.busy->load(std::memory_order_acquire);
 	});
-	if (g.stats.texture_bytes <= g.budget) {
+	if (g.stats.texture_bytes <= limit.texture_budget) {
 		return;
 	}
 	struct Old {
@@ -2804,14 +2853,14 @@ void TextureFrameEnd() {
 	std::vector<Old> old;
 	for (const auto& [address, list]: g.surfaces) {
 		for (const auto& s: list) {
-			if (s->texture != nil && !s->gpu_written && g.frame - s->use_frame > 300) {
+			if (s->texture != nil && !s->gpu_written && g.frame - s->use_frame > limit.age_frames) {
 				old.push_back({s->use_frame, address, s->uid});
 			}
 		}
 	}
 	std::sort(old.begin(), old.end(), [](const Old& a, const Old& b) { return a.frame < b.frame; });
 	for (const auto& o: old) {
-		if (g.stats.texture_bytes <= g.budget * 9 / 10) {
+		if (g.stats.texture_bytes <= limit.texture_budget * 9 / 10) {
 			break;
 		}
 		auto& list = g.surfaces[o.address];

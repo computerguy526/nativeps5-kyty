@@ -15,7 +15,6 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
-#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
 #include "psm_mesh_spv.inc"
@@ -123,17 +122,16 @@ static Cache::ListLoader ListOf(const char* path) {
 			if (record.guest >= 0x100 && record.guest < 0x104) words = kernels[record.guest - 0x100];
 			if (record.guest >= 0x200 && record.guest < 0x202) words = RectVert;
 			if (record.guest >= 0x300 && record.guest < 0x302) words = SumFrag;
-			if (record.guest == 0x500) { // a mesh stage over Metal's output size, and with its groups halved once
-				static const std::vector<uint32_t> large(std::begin(LargeMeshShader), std::end(LargeMeshShader));
+			if (record.guest == 0x500) { // a mesh stage over Metal's output size
+				return Cache::ListedProgram {LargeMeshShader, XXH3_64bits(LargeMeshShader, sizeof(LargeMeshShader)), 0x500};
+			}
+			if (record.guest == 0x501) { // the same in smaller groups, as psm_program.cpp hands it over
 				static const std::vector<uint32_t> small = [] {
-					auto half = large;
+					std::vector<uint32_t> half(std::begin(LargeMeshShader), std::end(LargeMeshShader));
 					for (auto& w: half) w = w == 256 ? 128u : w == 128 ? 64u : w; // (its limits, and nothing else)
 					return half;
 				}();
-				const auto halvings = LargeMesh::Halvings(record.program);
-				if (halvings > 1) return std::nullopt;
-				const auto& form = halvings == 0 ? large : small;
-				return Cache::ListedProgram {form, XXH3_64bits(form.data(), form.size() * 4), 0x500 + halvings};
+				return Cache::ListedProgram {small, XXH3_64bits(small.data(), small.size() * 4), 0x777};
 			}
 			if (record.guest >= 0x400 && record.guest < 0x410) { // one kernel by many names
 				return Cache::ListedProgram {AbiComp, XXH3_64bits(AbiComp, sizeof(AbiComp)), 0x100};
@@ -508,17 +506,17 @@ PSM_TEST(a_list_with_one_kernel_by_many_names) {
 	PSM_CHECK(r.text.find("not built (list): pipeline 9: made up") != std::string::npos);
 }
 
-// A mesh stage that puts out more than Metal's 32 KiB is built with its groups halved, as a draw of it
-// asks for it: once, whichever of its pipelines is refused first.
-PSM_TEST(a_lists_large_mesh_is_built_in_smaller_groups) {
+// A list's mesh stages: one that puts out more than Metal's 32 KiB is refused and named, the same one
+// under the name of its smaller groups is built.
+PSM_TEST(a_lists_mesh_stages) {
 	const auto     a = Dir("mesh-a"), b = Dir("mesh-b");
 	Cache::Records records;
-	const Cache::ShaderRecord mesh {0x500, 0x5000, static_cast<uint32_t>(ShaderType::Mesh)};
-	(void)records.Add(mesh);
-	for (const auto format: {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm}) {
+	for (const uint64_t guest: {0x500, 0x501}) {
+		const Cache::ShaderRecord mesh {guest, guest * 16, static_cast<uint32_t>(ShaderType::Mesh)};
+		(void)records.Add(mesh);
 		PipelineKey key {};
 		key.mesh         = 1;
-		key.depth_format = static_cast<uint32_t>(format);
+		key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float);
 		Cache::PipelineRecord pipeline;
 		pipeline.vertex = mesh.Key();
 		pipeline.state  = Cache::EncodeState(key);
@@ -527,9 +525,10 @@ PSM_TEST(a_lists_large_mesh_is_built_in_smaller_groups) {
 	PSM_CHECK(Cache::WriteRecords(a / "mesh.list", records));
 	const auto r = RunSession(b, "list", {"CR_LIST=" + (a / "mesh.list").string()});
 	PSM_CHECK(r.ok);
-	PSM_CHECK(r.text.find("mesh size") != std::string::npos); // (the first one is refused)
+	PSM_CHECK(r.text.find("mesh size") != std::string::npos);
 	Expect(__LINE__, "prepared", r.c.prepared, 3, r);
-	PSM_CHECK(r.text.find("not built (list): pipeline vs") == std::string::npos);
+	PSM_CHECK(r.text.find("not built (list): pipeline vs 0000000000005000 ps 0000000000000000: refused by Metal") != std::string::npos);
+	PSM_CHECK(r.text.find("not built (list): pipeline vs 0000000000005010") == std::string::npos);
 }
 
 // The same, killed meanwhile, and with a game that asks for the same at the same time.

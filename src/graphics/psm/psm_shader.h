@@ -84,6 +84,17 @@ void RaiseShaderModule(const ShaderModule* module);
 // The size of a record's stored text (0: none).
 [[nodiscard]] uint64_t StoredTextBytes(const Cache::ShaderRecord& record);
 
+#ifdef __OBJC__
+// NPS5_PSM_LINK=1 (default 0): a render pipeline's two functions, made again from their modules' texts so that the
+// vertex function hands over only what the pixel function reads (MslLink). Nil: use the modules' own (switched off,
+// nothing to gain, or a text that does not fit). Any thread; takes as long as compiling both. Neither the modules'
+// keys nor the pipelines' change: the same switch holds for the whole run.
+struct LinkedFunctions {
+	id<MTLFunction> vertex = nil, fragment = nil;
+};
+LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment);
+#endif
+
 // Guest shaders that are never run (Failed at once): those known to hang the GPU, and
 // NPS5_PSM_SHADER_DENY=<hash>[,<hash>...] (hexadecimal; "none" first: without the built-in ones).
 [[nodiscard]] bool ShaderDenied(uint64_t guest_hash);

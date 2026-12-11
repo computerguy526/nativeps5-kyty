@@ -11,13 +11,14 @@
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
 #include "graphics/host_gpu/renderer/windSteps.h"
 #include "graphics/psm/psm_cache.h"
-#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_plants.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
+#include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
 #include "graphics/shader/shaderVertexAliases.h"
@@ -186,6 +187,8 @@ const char* StageName(ShaderType stage) {
 	}
 }
 
+std::mutex& CsLaneMutex();
+
 void InitDisk(State& state) {
 	if (state.disk_tried) {
 		return;
@@ -197,7 +200,10 @@ void InitDisk(State& state) {
 	}
 	ProgramDiskCache::Settings settings;
 	settings.path           = std::filesystem::path(dir) / "psm.programs.bin";
-	settings.identity       = ShaderRecompiler::CodegenFingerprint();
+	{
+		std::scoped_lock lock(CsLaneMutex());
+		settings.identity = ShaderRecompiler::CodegenFingerprint();
+	}
 	settings.periodic_saves = true;
 	std::error_code error;
 	std::filesystem::create_directories(dir, error);
@@ -239,6 +245,20 @@ ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const I
 	return options;
 }
 
+// NPS5_PSM_CS_ONE_LANE (psm_settings.h): which compute programs ask the recompiler for one guest lane per
+// thread. The recompiler's own switch is global, so compute translations take turns and each sets it for
+// its own program; it is put back before the next one (and before anything fingerprints the code
+// generation: InitDisk takes the same lock), so the fingerprint and every other program stay as they are.
+std::mutex& CsLaneMutex() {
+	static std::mutex mutex;
+	return mutex;
+}
+bool CsOneLane(ShaderType stage, uint64_t hash) {
+	static const char* word = std::getenv("NPS5_PSM_CS_ONE_LANE");
+	return stage == ShaderType::Compute &&
+	       Settings::CsOneLane(word, ShaderRecompiler::GetCodegenOptions().lane_local, hash);
+}
+
 // ShaderRecompiler::TranslateProgram. A vertex program with a wind detail (KYTY_WIND_STEPS, its
 // count in a pin of the input info): with the guest words of that variant.
 ShaderRecompiler::TranslateResult Translate(std::span<const uint32_t>               code,
@@ -246,6 +266,17 @@ ShaderRecompiler::TranslateResult Translate(std::span<const uint32_t>           
 	std::vector<uint32_t> patched;
 	if (options.stage == ShaderType::Vertex) {
 		code = WindSteps::CodeFor(code, options.input_info.vertex, patched);
+	}
+	if (options.stage == ShaderType::Compute && std::getenv("NPS5_PSM_CS_ONE_LANE") != nullptr) {
+		std::scoped_lock lock(CsLaneMutex());
+		auto             codegen = ShaderRecompiler::GetCodegenOptions();
+		const bool       before  = codegen.lane_local;
+		codegen.lane_local       = CsOneLane(options.stage, options.shader_hash);
+		ShaderRecompiler::SetCodegenOptions(codegen);
+		auto result = ShaderRecompiler::TranslateProgram(code, options);
+		codegen.lane_local = before;
+		ShaderRecompiler::SetCodegenOptions(codegen);
+		return result;
 	}
 	return ShaderRecompiler::TranslateProgram(code, options);
 }
@@ -295,7 +326,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 			                                  .wave_size       = options.wave_size,
 			                                  .user_data_base  = options.user_data_base,
 			                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
-			                                  .variant         = 0,
+			                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
 			                                  .code            = params.code,
 			                                  .back_code       = params.back_code},
 			                                 *disk_key);
@@ -485,7 +516,8 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 // only (a draw that asks finds it); the caller's copy is the one in memory.
 template <typename InputInfo>
 std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
-                                         const IR::ResourceSpecialization& specialization, std::string& why) {
+                                         const IR::ResourceSpecialization& specialization, std::string& why,
+                                         uint32_t primitives = 0) { // of a mesh threadgroup (0: its own)
 	const auto kept = [](const Program* program) { return std::shared_ptr<const Program>(std::shared_ptr<void> {}, program); };
 	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
 	if (stored.input_info.size() != stored_bytes) {
@@ -531,14 +563,23 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 		// The host's words of a mesh stage, as a draw sets them.
 		if (stage == ShaderType::Mesh) {
-			for (uint32_t i = LargeMesh::Halvings(params.hash); i > 0 && ShrinkMesh(input->mesh); i--) {
+			(void)ShrinkMesh(input->mesh, primitives);
+			if (!FinishMeshStage(*input)) {
+				why = "a mesh stage over Metal's limits";
+				return nullptr;
 			}
 		}
-		if (stage == ShaderType::Mesh && !FinishMeshStage(*input)) {
-			why = "a mesh stage over Metal's limits";
-			return nullptr;
-		}
 	}
+	// The primitives a mesh threadgroup may have where it puts out more than Metal takes: a draw of it asks for
+	// that program (psm_draw.mm). 0: it fits, or there is no smaller one.
+	const auto smaller = [&](const IR::CompiledShaderInfo& compiled) -> uint32_t {
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			const auto vectors = std::ranges::count_if(compiled.info.outputs,[](const auto& output) { return output.kind == IR::StageOutputKind::Parameter; });
+			const auto bytes   = MeshOutputBytes(input->mesh, static_cast<uint32_t>(vectors));
+			return stage == ShaderType::Mesh && bytes > MaxMeshOutput ? FitMesh(input->mesh, bytes) : 0u;
+		}
+		return 0;
+	};
 	Key key;
 	key.stage           = stage;
 	key.hash            = params.hash;
@@ -566,7 +607,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 				why = "refused by the recompiler";
 				return nullptr;
 			}
-			if (const auto* program = find(*it->second); program != nullptr) {
+			if (const auto* program = find(*it->second); program != nullptr && smaller(program->info) == 0) {
 				return kept(program);
 			}
 		}
@@ -592,6 +633,9 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		why = "no SPIR-V";
 		return nullptr;
 	}
+	if (const auto fit = smaller(program->info); fit != 0) {
+		return GetListed<InputInfo>(stored, entry, specialization, why, fit);
+	}
 	std::vector<uint8_t> specialization_bytes, info, encoded;
 	IR::EncodeSpecialization(specialization, specialization_bytes);
 	IR::EncodeCompiledShaderInfo(program->info, info);
@@ -612,7 +656,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		                                  .wave_size       = options.wave_size,
 		                                  .user_data_base  = options.user_data_base,
 		                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
-		                                  .variant         = 0,
+		                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
 		                                  .code            = params.code,
 		                                  .back_code       = params.back_code},
 		                                 disk_key);

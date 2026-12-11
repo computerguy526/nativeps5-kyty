@@ -6,7 +6,6 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
-#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_sync.h"
 #include "psm_test.h"
@@ -99,7 +98,7 @@ PSM_TEST(a_large_mesh_is_drawn_in_smaller_groups) {
 			mesh.max_vertices         = 64u * out;
 			mesh.max_primitives       = 64u * (out - 2u);
 			uint32_t last             = mesh.max_vertices;
-			while (ShrinkMesh(mesh)) {
+			while (ShrinkMesh(mesh, mesh.primitives_per_group / 2)) {
 				PSM_CHECK(mesh.max_vertices < last || last <= mesh.vertices_per_group * 2);
 				last = mesh.max_vertices;
 				PSM_CHECK(mesh.max_vertices >= mesh.primitives_per_group * out);
@@ -118,21 +117,35 @@ PSM_TEST(a_large_mesh_is_drawn_in_smaller_groups) {
 	}
 	ShaderMeshInputInfo meshlet;
 	meshlet.primitives_per_group = 64;
+	meshlet.max_vertices         = 128;
 	meshlet.fast_launch          = true;
-	PSM_CHECK(!ShrinkMesh(meshlet));
+	PSM_CHECK(!ShrinkMesh(meshlet, 32));
+	PSM_EQ(FitMesh(meshlet, 50000), 0u);
 }
 
-// How often: learned by draws and by lists, and each refusal counts once, whoever else saw it.
-PSM_TEST(a_large_mesh_is_halved_once_for_each_size) {
-	PSM_EQ(LargeMesh::Halvings(7), 0u);
-	PSM_CHECK(LargeMesh::Halve(7, 0));
-	PSM_CHECK(LargeMesh::Halve(7, 0)); // (another pipeline of the same size)
-	PSM_EQ(LargeMesh::Halvings(7), 1u);
-	PSM_EQ(LargeMesh::Halvings(8), 0u);
-	for (uint32_t n = 1; n < LargeMesh::Most; n++) PSM_CHECK(LargeMesh::Halve(7, n));
-	PSM_EQ(LargeMesh::Halvings(7), LargeMesh::Most);
-	PSM_CHECK(!LargeMesh::Halve(7, LargeMesh::Most));
-	PSM_EQ(LargeMesh::Halvings(7), LargeMesh::Most);
+// As many primitives a group as fit: one that is an eighth too large does not lose half of them.
+PSM_TEST(a_large_mesh_loses_no_more_than_it_has_to) {
+	ShaderMeshInputInfo mesh;
+	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);
+	mesh.primitives_per_group = 18;
+	mesh.vertices_per_group   = 54;
+	mesh.max_vertices         = 256;
+	mesh.max_primitives       = 200;
+	PSM_EQ(MeshOutputBytes(mesh, 8), 36864u);
+	PSM_EQ(FitMesh(mesh, 0), 9u);
+	const auto fit = FitMesh(mesh, 36864);
+	PSM_EQ(fit, 15u);
+	auto small = mesh;
+	PSM_CHECK(ShrinkMesh(small, fit));
+	PSM_CHECK(MeshOutputBytes(small, 8) <= MaxMeshOutput);
+	PSM_CHECK(small.max_vertices == 214 && small.max_primitives == 167 && small.vertices_per_group == 45);
+	// Other draws of the same frame were prepared before it was known: they ask for the same.
+	PSM_CHECK(!ShrinkMesh(small, fit) && !ShrinkMesh(small, 18) && !ShrinkMesh(small, 0));
+	PSM_EQ(small.primitives_per_group, 15u);
+	auto one = mesh;
+	one.primitives_per_group = 1;
+	PSM_EQ(FitMesh(one, 36864), 0u);
+	PSM_EQ(FitMesh(mesh, 100u * 32768u), 1u); // as small as it gets
 }
 
 PSM_TEST(mesh_record_twin_matches_the_cpu_path) {

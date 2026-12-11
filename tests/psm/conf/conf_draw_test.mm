@@ -644,7 +644,7 @@ PSM_TEST(gs_points_many_groups) {
 	GsQuads("gs_points_many_groups", 47, true);
 }
 
-// A program that puts out more than a Metal mesh threadgroup can (32 KiB): drawn all the same, the first time it may be missing.
+// A program that puts out more than a Metal mesh threadgroup can (32 KiB): drawn all the same, from the first time on.
 PSM_TEST(ngg_too_large_for_one_group) {
 	CONF_START();
 	std::vector<Vertex> v;
@@ -655,7 +655,6 @@ PSM_TEST(ngg_too_large_for_one_group) {
 		for (const auto& p : {a, b, d, d, b, e}) v.push_back(p);
 	}
 	const auto user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex), 256), static_cast<uint32_t>(v.size()), 0.0f);
-	Image      img;
 	for (int k = 0; k < 3; k++) {
 		const auto t = NewTarget(64, 32);
 		Cmd        c = Begin(t);
@@ -664,10 +663,10 @@ PSM_TEST(ngg_too_large_for_one_group) {
 		c.Ngg(static_cast<uint32_t>(user.size()), 1024, 60, 180);
 		c.Ps(CONF_PS(ps_color), W({1, 0, 0, 1}));
 		c.DrawAuto(static_cast<uint32_t>(v.size()));
-		img = Render(c, t, "ngg_too_large_for_one_group");
+		const Image img = Render(c, t, "ngg_too_large_for_one_group");
+		EXPECT_RECT(img, 25, 0, 64, 32, {{1, 0, 0, 1}});
+		EXPECT_RECT(img, 0, 0, 23, 32, {{0, 0, 1, 1}});
 	}
-	EXPECT_RECT(img, 25, 0, 64, 32, {{1, 0, 0, 1}});
-	EXPECT_RECT(img, 0, 0, 23, 32, {{0, 0, 1, 1}});
 }
 
 // The NGG program drawn by an indexed indirect record: known to the CPU, or written by the GPU just before.

@@ -57,7 +57,7 @@ struct State {
 	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
 	                        depth_stencil;
 	std::mutex              mutex; // done_cv, archive
-	std::unordered_set<uint64_t> large_meshes; // vertex modules over Metal's mesh output size
+	std::unordered_map<uint64_t, uint64_t> large_meshes; // vertex modules over Metal's mesh output size: theirs
 	std::condition_variable done_cv;
 	id<MTLBinaryArchive>   archive      = nil;
 	NSURL*                  archive_url  = nil;
@@ -172,7 +172,9 @@ id<MTLFunction> EmptyFragment() {
 	return function;
 }
 
-void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment) {
+// vs, fs: the modules the two functions are from.
+void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment, const ShaderModule* vs,
+             const ShaderModule* fs) {
 	auto&                      s     = S();
 	const auto                 begin = NowNs();
 	NSError*                   error = nil;
@@ -204,7 +206,9 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		                                                   reflection:nil
 		                                                        error:&error];
 	} else {
-		auto* d = MakePipelineDescriptor(key, vertex, fragment);
+		const auto linked = LinkFunctions(vs, fs);
+		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
+		                                         : MakePipelineDescriptor(key, vertex, fragment);
 		id<MTLBinaryArchive> archive = nil;
 		{
 			std::lock_guard lock(s.mutex);
@@ -225,6 +229,13 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
 		}
+		if (pipeline == nil && linked.vertex != nil) {
+			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
+			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
+			d        = MakePipelineDescriptor(key, vertex, fragment);
+			error    = nil;
+			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+		}
 		if (pipeline != nil && s.archive_url != nil) {
 			std::lock_guard lock(s.mutex);
 			[s.archive_all addObject:d];
@@ -241,12 +252,14 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        key.depth_format, key.samples,
 			        error != nil ? error.localizedDescription.UTF8String : "?");
 		}
-		// ("Total mesh size ... exceeds", or its outputs' threadgroup memory: "Threadgroup memory size ...".)
-		if (key.mesh != 0 && error != nil &&
-		    ([error.localizedDescription containsString:@"mesh size"] ||
-		     [error.localizedDescription containsString:@"hreadgroup memory size"])) {
+		const bool mesh_size = key.mesh != 0 && [error.localizedDescription containsString:@"mesh size"];
+		if (mesh_size || (key.mesh != 0 && [error.localizedDescription containsString:@"hreadgroup memory size"])) {
+			// "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)". ("Threadgroup memory size
+			// (45176) ..." is not of the outputs alone: not known.)
+			const char*     open  = std::strchr(error.localizedDescription.UTF8String, '(');
+			const uint64_t  bytes = mesh_size && open != nullptr ? std::strtoull(open + 1, nullptr, 10) : 0;
 			std::lock_guard lock(s.mutex);
-			s.large_meshes.insert(key.vertex_key);
+			s.large_meshes[key.vertex_key] = bytes;
 		}
 		s.failed.fetch_add(1, std::memory_order_relaxed);
 		Cache::NoteFailed(Cache::Failed::Pipeline);
@@ -333,7 +346,7 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 		entry = known;
 	}
 	s.requested.fetch_add(1, std::memory_order_relaxed);
-	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil);
+	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil, vertex, fragment);
 	const bool built = entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
 	if (built && !keep) {
 		std::lock_guard lock(s.normal_mutex);
@@ -342,10 +355,12 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 	return built;
 }
 
-bool MeshTooLarge(uint64_t vertex_key) {
+bool MeshTooLarge(uint64_t vertex_key, uint64_t& bytes) {
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
-	return s.large_meshes.contains(vertex_key);
+	const auto      it = s.large_meshes.find(vertex_key);
+	bytes              = it != s.large_meshes.end() ? it->second : 0;
+	return it != s.large_meshes.end();
 }
 
 bool FormatIsInteger(uint32_t f) {
@@ -507,11 +522,11 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			s.requested.fetch_add(1, std::memory_order_relaxed);
 			if (wait_ms < 0) {
 				Jobs::WaitScope waiting;
-				Compile(entry.get(), normal, vs, fs);
+				Compile(entry.get(), normal, vs, fs, vertex, fragment);
 			} else {
-				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs] {
+				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs, vertex, fragment] {
 					@autoreleasepool {
-						Compile(entry.get(), normal, vs, fs);
+						Compile(entry.get(), normal, vs, fs, vertex, fragment);
 					}
 				});
 			}

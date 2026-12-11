@@ -419,6 +419,29 @@ PSM_TEST(idle_textures_leave_only_when_trimming) {
 	TextureTrimForTest(true);
 }
 
+// NPS5_PSM_GOVERN: with the governor's factor low or at 1000 the idle ones still leave (the floors keep a
+// second), and with the word off a factor is not read at all.
+PSM_TEST(governed_caches_still_drop_idle_textures) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const auto t = Tsharp(GuestBase + 0x3c00000, BufferFormat::k8_8_8_8UNorm, 64, 64, TileMode::kLinear);
+	TextureTrimForTest(true);
+	for (const uint32_t permille: {100u, 1000u}) {
+		TextureGovernForTest(true, permille);
+		(void)GetTexture(t.w, Sampled2D);
+		PSM_CHECK(Submit());
+		const auto dropped = GetTextureStats().dropped_idle;
+		for (int frame = 0; frame < 64; frame++) {
+			TextureFrameEnd();
+			usleep(25000);
+		}
+		PSM_CHECK(GetTextureStats().dropped_idle > dropped);
+	}
+	TextureGovernForTest(false, 0);
+}
+
 PSM_TEST(cpu_rewritten_textures_are_renamed) {
 	if (PsmTest::Device() == nil) {
 		return;
