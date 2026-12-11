@@ -155,6 +155,17 @@
 	exp mrt0 v4, v5, v6, v7 done vm
 	s_endpgm
 
+//@ ps_tex_kill   ps_tex, which discards where attr0.x is 0.5 or more
+	s_mov_b32 m0, s12
+	v_interp_p1_f32_e32 v2, v0, attr0.x
+	v_interp_p1_f32_e32 v3, v0, attr0.y
+	v_interp_p2_f32_e32 v2, v1, attr0.x
+	v_interp_p2_f32_e32 v3, v1, attr0.y
+	image_sample v[4:7], v[2:3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+	v_cmpx_gt_f32_e32 0.5, v2
+	exp mrt0 v4, v5, v6, v7 done vm
+	s_endpgm
+
 //@ ps_upscale   s[0:3] V# constants, s[4:11] T# motion, s[12:19] T# colour, s[20:23] S#: the bindings of an upscale pass; draws green
 	s_buffer_load_dword s24, s[0:3], 0x34
 	v_mov_b32_e32 v2, 0.5

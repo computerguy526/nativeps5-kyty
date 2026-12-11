@@ -5,6 +5,7 @@
 #include "common/liveSwitch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/viewportTransform.h"
+#include "graphics/host_gpu/renderer/lodStatsEarlyDraw.h"
 #include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
@@ -1438,7 +1439,10 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 	profile.Mark(Lap::PreparePs);
 	const Program* pixel = nullptr;
 	if (ps_active) {
-		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor);
+		// The twin with the mip statistics has its depth test before the shader: what it discards would leave its depth.
+		const bool may_count = !((pixel_info.ps_pixel_kill_enable || ctx.GetShaderRegisters().AlphaToMask()) &&
+		                         ShaderRecompiler::DrawWritesDepthOrStencil(ctx));
+		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor, may_count);
 		if (pixel == nullptr) {
 			d.prepared.unsupported++;
 			return Prepared::Done;

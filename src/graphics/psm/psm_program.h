@@ -50,8 +50,9 @@ struct StagePrep {
 // CP thread. Also sets input.stage = {&program->info, &prep.resources} and advances push_cursor.
 const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);
+// may_count: false, never the twin with the mip statistics (recompiler/LodStatsEarlyTests.h).
 const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
-                          uint32_t& push_cursor);
+                          uint32_t& push_cursor, bool may_count = true);
 const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);
 

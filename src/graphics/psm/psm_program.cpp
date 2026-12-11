@@ -711,10 +711,10 @@ const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& inp
 	return Get(params, input, prep, push_cursor);
 }
 const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& input, StagePrep& prep,
-                          uint32_t& push_cursor) {
+                          uint32_t& push_cursor, bool may_count) {
 	const auto  start = push_cursor;
 	const auto* plain = Get(params, input, prep, push_cursor);
-	if (plain == nullptr || !LodStats::Enabled() || plain->info.bindings.mip_stats_count == 0 ||
+	if (plain == nullptr || !may_count || !LodStats::Enabled() || plain->info.bindings.mip_stats_count == 0 ||
 	    !LodStats::AnyCounter(prep.resources.images)) {
 		return plain;
 	}

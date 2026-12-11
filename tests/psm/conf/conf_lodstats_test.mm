@@ -113,5 +113,36 @@ PSM_TEST(lodstats_same_picture) {
 	PSM_CHECK(img[0].px == img[1].px);
 }
 
+// What a draw discards leaves no depth, with the statistics too (whose program tests before it runs): a draw that
+// writes depth then counts nothing, one behind an equal test does.
+PSM_TEST(lodstats_discarded_depth) {
+	CONF_START();
+	const uint64_t r = Alloc(ReportBytes, 256), depth = Alloc(128ull * 128 * 4, 65536);
+	const auto     t = NewTarget(48, 48);
+	Cmd            c = Begin(t);
+	c.Depth(depth, 48, 48, 7, true, true, 1.0f);
+	Fill(c, {{0, 0, 0, 1}}, 1.0f);
+	const auto quad = [&](int counter, uint32_t func, bool write) {
+		c.Depth(depth, 48, 48, func, write);
+		c.Cx(Pm4::DB_SHADER_CONTROL, (1u << 4u) | (1u << 6u)); // KILL_ENABLE
+		c.Vs(CONF_VS(vs_pull), VertexSharp(Quad(-1, -1, 1, 1, 0.25f), 6));
+		c.Ps(CONF_PS(ps_tex_kill), Words({W(Texture(counter, 0)), W(SamplerSharp(true))}));
+		c.DrawAuto(6);
+		c.Cx(Pm4::DB_SHADER_CONTROL, 1u << 4u);
+	};
+	Report(c, r, Reset);
+	quad(5, 1, true);
+	quad(6, 2, false);
+	c.Depth(depth, 48, 48, 1, true);
+	Fill(c, {{0, 1, 0, 1}}, 0.5f); // behind the quad
+	Report(c, r, Reset);
+	const auto img = Render(c, t, "lodstats_discarded_depth");
+	CpuReads(r, ReportBytes);
+	const float grey = 0x55 / 255.0f;
+	EXPECT_RECT(img, 0, 0, 24, 48, {{grey, grey, grey, grey}});
+	EXPECT_RECT(img, 24, 0, 48, 48, {{0, 1, 0, 1}});
+	PSM_EQ(Level(r, 6), 2u);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
