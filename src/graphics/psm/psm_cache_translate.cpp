@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_spirv.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -89,7 +90,8 @@ ListInput Load(const std::string& path) {
 		std::fprintf(stderr, "[psm] cache: foliage: %u wind pipelines -> %u more (%u programs)\n", foliage.pipelines_seen,
 		             foliage.pipelines_added, foliage.sources_added);
 	}
-	ListStats stats;
+	const auto matched = MatchDraws(list, listed->resolved);
+	ListStats  stats;
 	if (PipelineList::MostlyMatches(resolve)) {
 		FromPipelineList(list, out.records, stats);
 	}
@@ -117,12 +119,13 @@ ListInput Load(const std::string& path) {
 	}
 	out.left_out = stats.left_out;
 	std::fprintf(stderr,
-	             "[psm] cache: list %s %s: %llu of %llu shaders are in the game's files (%llu wait for the code store), %llu pipelines of %llu (%llu of "
-	             "them equal here)\n",
+	             "[psm] cache: list %s %s: %llu of %llu shaders are there (%llu from the code store, %llu wait for it), %llu pipelines of %llu (%llu of "
+	             "them equal here; %u with %u stages in another form here)\n",
 	             list.info.title_id.c_str(), list.info.app_version.c_str(), static_cast<unsigned long long>(resolve.resolved),
-	             static_cast<unsigned long long>(resolve.shaders), static_cast<unsigned long long>(resolve.runtime_pending),
-	             static_cast<unsigned long long>(stats.converted),
-	             static_cast<unsigned long long>(stats.pipelines), static_cast<unsigned long long>(stats.merged));
+	             static_cast<unsigned long long>(resolve.shaders), static_cast<unsigned long long>(resolve.runtime_resolved),
+	             static_cast<unsigned long long>(resolve.runtime_pending), static_cast<unsigned long long>(stats.converted),
+	             static_cast<unsigned long long>(stats.pipelines), static_cast<unsigned long long>(stats.merged), matched.pipelines,
+	             matched.permutations);
 	out.program = [listed](const ShaderRecord& record) -> std::optional<ListedProgram> {
 		const auto found = listed->entries.find(record.guest);
 		if (found == listed->entries.end()) {
@@ -142,7 +145,11 @@ ListInput Load(const std::string& path) {
 			listed->refused.emplace(record.guest, std::move(why));
 			return std::nullopt;
 		}
-		return ListedProgram {program->spirv, program->id, program->guest_key, program};
+		// (As psm_compute asks for a kernel with ray queries.)
+		const uint32_t variant = program->info.info.uses_bvh && program->stage == ShaderType::Compute && RayNodeLimit() != 0
+		                             ? static_cast<uint32_t>(VariantRayLimit)
+		                             : 0u;
+		return ListedProgram {program->spirv, program->id, program->guest_key, program, variant};
 	};
 	out.why = [listed](const ShaderRecord& record) -> std::string {
 		std::scoped_lock lock(listed->mutex);

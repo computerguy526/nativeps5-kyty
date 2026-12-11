@@ -23,6 +23,15 @@ struct ListStats {
 	std::vector<std::string> left_out;         // a line for each entry that makes no record, and why
 };
 
+// Before FromPipelineList: the list's pipelines as this renderer's draws name their stages. It keeps
+// the colour targets that the Vulkan renderer has in images of blue before red in red before blue
+// (psm_format.h), so their pixel stages write them swapped; and the push data of its mesh draws is a
+// word shorter. Adds the shaders and permutations that needs.
+struct MatchStats {
+	uint32_t shaders = 0, permutations = 0, pipelines = 0; // added, added, changed
+};
+MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved);
+
 // Appends the list's records to `out`, the list's order kept.
 void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& stats);
 

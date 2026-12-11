@@ -7,8 +7,11 @@
 
 #include "graphics/psm/psm_cache_list.h"
 #include "graphics/psm/psm_cache_state.h"
+#include "graphics/shader/shader.h"
 #include "psm_test.h"
 
+#include <cstring>
+#include <memory>
 #include <string>
 
 namespace Libs::Graphics::Psm {
@@ -277,6 +280,157 @@ PSM_TEST(depth_only_pipelines) {
 	PSM_EQ(key.depth_format, 250u);
 	PSM_EQ(key.stencil_format, 0u);
 	PSM_EQ(key.fragment_key, uint64_t {0});
+}
+
+namespace {
+
+template <typename T>
+std::vector<uint8_t> Bytes(const T& value) {
+	const auto* first = reinterpret_cast<const uint8_t*>(&value);
+	return {first, first + sizeof(T)};
+}
+
+// List() with a pixel stage of `targets` colour targets (Vulkan formats) and two interpolators.
+PipelineList::File PixelList(const std::vector<uint32_t>& targets, uint32_t mask = UINT32_MAX) {
+	auto                 f = List();
+	ShaderPixelInputInfo info;
+	info.input_num                = 2;
+	info.interpolator_settings[0] = 7;
+	info.interpolator_settings[1] = 8;
+	info.target_shader_mask       = mask;
+	f.shaders[1].input_info       = Bytes(info);
+	f.shaders[1].static_state     = {0, 2, 32, 5, 0xe4e4e4e4u, 0xe4e4e4e4u, 7, 8};
+	auto vk   = Vk {};
+	vk.colors = targets;
+	vk.blends.assign(targets.size(), {0, 0, 0, 0, 0, 0, 0, 1}); // (writes red)
+	f.pipelines[0].words          = vk.Words();
+	f.pipelines[0].snapshot_words = static_cast<uint32_t>(f.pipelines[0].words.size());
+	return f;
+}
+
+const PipelineList::Shader& PixelOf(const PipelineList::File& f, size_t pipeline) {
+	return f.shaders[f.permutations[f.pipelines[pipeline].stages[1].permutation].shader];
+}
+
+Prospero::ColorComponentMapping MappingOf(const PipelineList::Shader& shader, uint32_t i) {
+	ShaderPixelInputInfo info;
+	std::memcpy(static_cast<void*>(&info), shader.input_info.data(), sizeof(info));
+	return info.target_export_mapping[i];
+}
+
+} // namespace
+
+// A target in blue before red is one in red before blue here, which the pixel stage writes swapped.
+PSM_TEST(blue_first_targets_are_red_first_here) {
+	for (const auto& [vk, metal]: {std::pair {44u, 70u}, {45u, 72u}, {50u, 71u}, {58u, 90u}}) {
+		auto f = PixelList({37, vk});
+		PipelineList::Resolved r;
+		r.sources.resize(3);
+		r.usable = {true, true, true};
+		r.entries.resize(2);
+		r.entry_permutation = {0, 1};
+		r.permutation_entry = {0, 1, UINT32_MAX};
+		const auto stats = MatchDraws(f, r);
+		PSM_EQ(stats.shaders, 1u);
+		PSM_EQ(stats.permutations, 1u);
+		PSM_EQ(stats.pipelines, 1u);
+		PSM_CHECK(PixelOf(f, 0).static_state == (std::vector<uint32_t> {0, 2, 32, 5, 0xe4e4c6e4u, 0xe4e4e4e4u, 7, 8}));
+		PSM_CHECK(MappingOf(PixelOf(f, 0), 0).IsIdentity());
+		PSM_CHECK(MappingOf(PixelOf(f, 0), 1) == Prospero::ColorMappingBgra);
+		PSM_CHECK(f.shaders[1].static_state[4] == 0xe4e4e4e4u); // the list's own stays
+		// The resolved side is in step.
+		PSM_EQ(r.sources.size(), f.shaders.size());
+		PSM_EQ(r.usable.size(), f.shaders.size());
+		PSM_EQ(r.permutation_entry.size(), f.permutations.size());
+		PSM_EQ(r.entries[r.permutation_entry[3]].source, 3u);
+		PSM_EQ(r.entry_permutation[r.permutation_entry[3]], 3u);
+		PSM_CHECK(r.sources[3].static_state == f.shaders[3].static_state);
+		// Red is written where blue is there.
+		PipelineKey key;
+		const auto& p = f.pipelines[0];
+		PSM_CHECK(StateFromVulkan(p.words, p.snapshot_words, key) == StateResult::Ok);
+		PSM_EQ(key.color_format[1], metal);
+		PSM_EQ(uint32_t(key.blend[0].write_mask), 8u);
+		PSM_EQ(uint32_t(key.blend[1].write_mask), 2u);
+	}
+}
+
+PSM_TEST(other_targets_keep_their_pixel_stage) {
+	auto                   f = PixelList({37, 64});
+	PipelineList::Resolved r;
+	const auto             stats = MatchDraws(f, r);
+	PSM_EQ(stats.shaders + stats.permutations + stats.pipelines, 0u);
+	PSM_EQ(f.shaders.size(), size_t {3});
+}
+
+// Two pipelines of one pixel stage: one twin.
+PSM_TEST(a_swapped_pixel_stage_is_made_once) {
+	auto f = PixelList({44});
+	f.pipelines.push_back(f.pipelines[0]);
+	PipelineList::Resolved r;
+	const auto             stats = MatchDraws(f, r);
+	PSM_EQ(stats.shaders, 1u);
+	PSM_EQ(stats.permutations, 1u);
+	PSM_EQ(stats.pipelines, 2u);
+	PSM_EQ(f.pipelines[0].stages[1].permutation, f.pipelines[1].stages[1].permutation);
+}
+
+// Export 0 of a shader that writes target 1 only goes to target 1 (CB_SHADER_MASK).
+PSM_TEST(a_swapped_export_follows_the_shader_mask) {
+	auto                   f = PixelList({44, 37}, 0xf0u);
+	PipelineList::Resolved r;
+	PSM_EQ(MatchDraws(f, r).pipelines, 0u);
+	f = PixelList({37, 44}, 0xf0u);
+	PSM_EQ(MatchDraws(f, r).pipelines, 1u);
+	PSM_EQ(PixelOf(f, 0).static_state[4], 0xe4e4e4c6u);
+}
+
+// A key or input info of another layout is left as it is.
+PSM_TEST(a_pixel_stage_of_another_layout_is_left) {
+	for (int broken = 0; broken < 3; broken++) {
+		auto f = PixelList({44});
+		if (broken == 0) f.shaders[1].static_state = {0, 99};
+		if (broken == 1) f.shaders[1].input_info.resize(16);
+		if (broken == 2) f.shaders[1].static_state[4] = 0x12345678u;
+		PipelineList::Resolved r;
+		PSM_EQ(MatchDraws(f, r).pipelines, 0u);
+	}
+}
+
+// The push data of a mesh draw that can be split there is a word shorter here, for both stages.
+PSM_TEST(mesh_stages_push_a_word_less) {
+	for (const uint32_t split: {0u, 1u}) {
+		auto                  f    = List();
+		auto                  info = std::make_unique<ShaderVertexInputInfo>();
+		info->logical_stage        = ShaderType::Mesh;
+		info->mesh.split_groups    = split;
+		f.shaders[0].stage         = static_cast<uint32_t>(ShaderType::Mesh);
+		f.shaders[0].input_info    = Bytes(*info);
+		f.shaders[0].input_info.resize(ShaderStoredInputInfoSize<ShaderVertexInputInfo>());
+		f.permutations[0].push_data_cursor = 22;
+		f.permutations[1].push_data_cursor = 7;
+		PipelineList::Resolved r;
+		const auto             stats = MatchDraws(f, r);
+		const auto             push  = [&](size_t stage) { return f.permutations[f.pipelines[0].stages[stage].permutation].push_data_cursor; };
+		PSM_EQ(stats.pipelines, split);
+		PSM_EQ(push(0), 22u - split);
+		PSM_EQ(push(1), 7u - split);
+	}
+}
+
+// A clip space of -1 to 1 is corrected in the vertex stage.
+PSM_TEST(a_clip_space_of_minus_one_names_the_fixed_vertex_stage) {
+	auto  f     = List();
+	auto& words = f.pipelines[0].words;
+	// (Words(): the header, one colour, two stages, no buffers, then topology, 0, 1, 1, 1, *0*.)
+	const size_t at = 6 + 1 + 1 + 2 * 6 + 1 + 1 + 5;
+	words[at]       = 1;
+	Records   r;
+	ListStats s;
+	FromPipelineList(f, r, s);
+	PSM_EQ(r.pipelines.size(), size_t {1});
+	PSM_EQ(r.shaders[0].variant, uint32_t(VariantFixupClip));
+	PSM_EQ(r.shaders[1].variant, 0u);
 }
 
 PSM_TEST(every_blend_factor_has_a_metal_one) {

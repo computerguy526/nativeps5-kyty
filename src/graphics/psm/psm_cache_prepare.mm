@@ -85,6 +85,7 @@ ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 		if (const auto program = S().list.program(record); program.has_value()) {
 			auto own  = record;
 			own.guest = program->guest_key;
+			own.variant |= program->variant;
 			module    = PrepareShaderModule(own, program->spirv, program->id, false);
 		}
 	}

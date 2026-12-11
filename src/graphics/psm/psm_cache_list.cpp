@@ -2,10 +2,17 @@
 
 #include "graphics/psm/psm_cache_list.h"
 
+#include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/pipeline/liveKeyDiag.h"
 #include "graphics/psm/psm_cache_state.h"
+#include "graphics/shader/shader.h"
 
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 
 namespace Libs::Graphics::Psm::Cache {
@@ -15,8 +22,8 @@ uint32_t ColorFormatOf(uint32_t vk) {
 	    {9, 10},    {10, 12},   {13, 13},   {14, 14},   // R8 unorm, snorm, uint, sint
 	    {16, 30},   {17, 32},   {20, 33},   {21, 34},   // RG8
 	    {37, 70},   {38, 72},   {41, 73},   {42, 74},   {43, 71}, // RGBA8, srgb
-	    {44, 80},   {50, 81},   // BGRA8, srgb
-	    {58, 94},   {64, 90},   {68, 91},   // BGR10A2, RGB10A2, uint
+	    {44, 70},   {45, 72},   {50, 71},   // BGRA8, snorm, srgb: RGBA8 here (psm_format.h), see MatchDraws
+	    {58, 90},   {64, 90},   {68, 91},   // BGR10A2 (as RGB10A2), RGB10A2, uint
 	    {70, 20},   {71, 22},   {74, 23},   {75, 24},   {76, 25},   // R16
 	    {77, 60},   {78, 62},   {81, 63},   {82, 64},   {83, 65},   // RG16
 	    {91, 110},  {92, 112},  {95, 113},  {96, 114},  {97, 115},  // RGBA16
@@ -56,12 +63,187 @@ uint8_t BlendFactorOf(uint32_t vk) {
 	return vk < std::size(factors) ? factors[vk] : 0;
 }
 
-StateResult StateFromVulkan(std::span<const uint32_t> words, uint32_t snapshot_words, PipelineKey& out) {
-	out = PipelineKey {};
-	std::unordered_map<std::string, uint32_t> fields;
+namespace {
+
+using Fields = std::unordered_map<std::string, uint32_t>;
+Fields FieldsOf(std::span<const uint32_t> words, uint32_t snapshot_words) {
+	Fields fields;
 	for (const auto& f: LiveKeyDiag::Describe(words, snapshot_words)) {
 		fields.emplace(f.name, f.value);
 	}
+	return fields;
+}
+
+// A colour target that the Vulkan renderer keeps in an image of blue before red.
+bool BlueFirst(uint32_t vk) {
+	return vk == 44 || vk == 45 || vk == 50 || vk == 58;
+}
+
+// The order in which a pixel stage writes the components of such a target, there (none needed) and here.
+constexpr uint8_t InOrder = Prospero::ColorMappingRgba.packed, Swapped = Prospero::ColorMappingBgra.packed;
+
+// The target that export i of a pixel stage goes to (shader.cpp ShaderPixelExportTarget).
+uint32_t ExportTarget(uint32_t mask, uint32_t i) {
+	if (mask == UINT32_MAX) {
+		return i;
+	}
+	for (uint32_t slot = 0; slot < 8; slot++) {
+		if ((mask >> (slot * 4u) & 0xfu) != 0 && i-- == 0) {
+			return slot;
+		}
+	}
+	return 8;
+}
+
+template <typename T>
+bool ReadAt(const std::vector<uint8_t>& bytes, size_t at, T& value) {
+	if (bytes.size() < at + sizeof(T)) {
+		return false;
+	}
+	std::memcpy(static_cast<void*>(&value), bytes.data() + at, sizeof(T));
+	return true;
+}
+
+// A shader of the list once more, with another state: its number.
+uint32_t AddShader(PipelineList::File& list, PipelineList::Resolved& r, uint32_t from, std::vector<uint32_t> state, std::vector<uint8_t> info) {
+	const auto number = static_cast<uint32_t>(list.shaders.size());
+	const auto again  = [&](auto& values) {
+		if (values.size() == number) {
+			const auto value = values[from];
+			values.push_back(value);
+		}
+	};
+	again(r.usable);
+	again(r.pending);
+	again(r.offsets);
+	again(r.back_offsets);
+	if (r.sources.size() == number) {
+		auto source         = r.sources[from];
+		source.static_state = state;
+		source.input_info   = info;
+		r.sources.push_back(std::move(source));
+	}
+	auto shader         = list.shaders[from];
+	shader.static_state = std::move(state);
+	shader.input_info   = std::move(info);
+	list.shaders.push_back(std::move(shader));
+	return number;
+}
+
+uint32_t AddPermutation(PipelineList::File& list, PipelineList::Resolved& r, uint32_t from, uint32_t shader, uint32_t push) {
+	const auto number       = static_cast<uint32_t>(list.permutations.size());
+	auto       permutation  = list.permutations[from];
+	permutation.shader      = shader;
+	permutation.push_data_cursor = push;
+	list.permutations.push_back(std::move(permutation));
+	if (r.permutation_entry.size() == number) {
+		const auto entry = r.permutation_entry[from];
+		if (entry == UINT32_MAX) {
+			r.permutation_entry.push_back(UINT32_MAX);
+		} else {
+			auto copy             = r.entries[entry];
+			copy.source           = shader;
+			copy.push_data_cursor = push;
+			r.permutation_entry.push_back(static_cast<uint32_t>(r.entries.size()));
+			r.entries.push_back(std::move(copy));
+			r.entry_permutation.push_back(number);
+		}
+	}
+	return number;
+}
+
+} // namespace
+
+MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved) {
+	MatchStats stats;
+	std::map<std::pair<uint32_t, uint64_t>, uint32_t>           shaders;      // (shader, mapping) -> its twin
+	std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> permutations; // (permutation, shader, push) -> its twin
+	const auto twin = [&](uint32_t permutation, uint32_t shader, uint32_t push) {
+		const auto [it, added] = permutations.try_emplace({permutation, shader, push}, 0u);
+		if (added) {
+			it->second = AddPermutation(list, resolved, permutation, shader, push);
+			stats.permutations++;
+		}
+		return it->second;
+	};
+	for (auto& pipeline: list.pipelines) {
+		uint32_t mesh = UINT32_MAX, pixel = UINT32_MAX; // indices of its stages
+		for (uint32_t i = 0; i < pipeline.stages.size(); i++) {
+			const auto& stage = pipeline.stages[i];
+			if (PipelineList::IsGeneratedStage(stage) || stage.permutation >= list.permutations.size() ||
+			    list.permutations[stage.permutation].shader >= list.shaders.size()) {
+				continue;
+			}
+			switch (static_cast<ShaderType>(list.shaders[list.permutations[stage.permutation].shader].stage)) {
+				case ShaderType::Mesh: mesh = i; break;
+				case ShaderType::Pixel: pixel = i; break;
+				default: break;
+			}
+		}
+		bool changed = false;
+		// A mesh draw's push data is a word longer there (the first group of a split draw).
+		uint32_t split = 0;
+		if (mesh != UINT32_MAX) {
+			const auto& info = list.shaders[list.permutations[pipeline.stages[mesh].permutation].shader].input_info;
+			(void)ReadAt(info, offsetof(ShaderVertexInputInfo, mesh) + offsetof(ShaderMeshInputInfo, split_groups), split);
+		}
+		for (const auto at: {mesh, pixel}) {
+			if (split == 0 || at == UINT32_MAX) {
+				continue;
+			}
+			auto&      permutation = pipeline.stages[at].permutation;
+			const auto push        = list.permutations[permutation].push_data_cursor;
+			if (push != 0) {
+				permutation = twin(permutation, list.permutations[permutation].shader, push - 1u);
+				changed     = true;
+			}
+		}
+		// Targets in another channel order: the pixel stage writes them swapped.
+		if (pixel != UINT32_MAX) {
+			auto&      permutation = pipeline.stages[pixel].permutation;
+			const auto from        = list.permutations[permutation].shader;
+			auto       state       = list.shaders[from].static_state;
+			auto       info        = list.shaders[from].input_info;
+			uint32_t   mask        = 0;
+			std::array<uint8_t, 8> mapping {};
+			constexpr auto         mapping_at = offsetof(ShaderPixelInputInfo, target_export_mapping);
+			// (The mapping is the two words before the interpolators', shaderStaticKey.cpp.)
+			const size_t interpolators = state.size() > 1 ? state[1] : 0;
+			if (ReadAt(info, mapping_at, mapping) && ReadAt(info, offsetof(ShaderPixelInputInfo, target_shader_mask), mask) &&
+			    state.size() >= interpolators + 4u) {
+				const auto words    = state.size() - interpolators - 2u;
+				const auto fields   = FieldsOf(pipeline.words, pipeline.snapshot_words);
+				const auto original = mapping;
+				for (uint32_t i = 0; i < 8; i++) {
+					const auto format = fields.find("color[" + std::to_string(ExportTarget(mask, i)) + "].format");
+					if (format != fields.end() && BlueFirst(format->second) && mapping[i] == InOrder &&
+					    (state[words + i / 4u] >> (i % 4u * 8u) & 0xffu) == InOrder) {
+						mapping[i] = Swapped;
+						state[words + i / 4u] ^= uint32_t {InOrder ^ Swapped} << (i % 4u * 8u);
+					}
+				}
+				if (mapping != original) {
+					std::memcpy(info.data() + mapping_at, mapping.data(), mapping.size());
+					uint64_t key = 0;
+					std::memcpy(&key, mapping.data(), sizeof(key));
+					const auto [it, added] = shaders.try_emplace({from, key}, 0u);
+					if (added) {
+						it->second = AddShader(list, resolved, from, std::move(state), std::move(info));
+						stats.shaders++;
+					}
+					permutation = twin(permutation, it->second, list.permutations[permutation].push_data_cursor);
+					changed     = true;
+				}
+			}
+		}
+		stats.pipelines += changed ? 1 : 0;
+	}
+	return stats;
+}
+
+StateResult StateFromVulkan(std::span<const uint32_t> words, uint32_t snapshot_words, PipelineKey& out) {
+	out = PipelineKey {};
+	const auto fields = FieldsOf(words, snapshot_words);
 	if (!fields.contains("basePipelineIndex")) {
 		return StateResult::Bad; // (unnamed words: not a snapshot)
 	}
@@ -99,8 +281,11 @@ StateResult StateFromVulkan(std::span<const uint32_t> words, uint32_t snapshot_w
 			return StateResult::UnknownFormat;
 		}
 		auto&      b    = out.blend[i];
-		const auto mask = get(at("blend", i, ".writeMask")); // R 1, G 2, B 4, A 8 -> R 8, G 4, B 2, A 1
-		b.write_mask    = static_cast<uint8_t>((mask & 1u) << 3u | (mask & 2u) << 1u | (mask & 4u) >> 1u | (mask & 8u) >> 3u);
+		auto mask = get(at("blend", i, ".writeMask")); // R 1, G 2, B 4, A 8 -> R 8, G 4, B 2, A 1
+		if (BlueFirst(vk)) {
+			mask = Prospero::ColorMappingBgra.ApplyMask(mask);
+		}
+		b.write_mask   = static_cast<uint8_t>((mask & 1u) << 3u | (mask & 2u) << 1u | (mask & 4u) >> 1u | (mask & 8u) >> 3u);
 		b.enable        = get(at("blend", i, ".enable")) != 0 && !FormatIsInteger(out.color_format[i]) ? 1 : 0;
 		b.src           = BlendFactorOf(get(at("blend", i, ".srcColor")));
 		b.dst           = BlendFactorOf(get(at("blend", i, ".dstColor")));
@@ -198,8 +383,12 @@ void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& s
 			stats.left_out.push_back("pipeline " + std::to_string(number) + ": " + why);
 			continue;
 		}
-		const auto     vs = shader_of(vertex, rects);
+		auto           vs = shader_of(vertex, rects);
 		PipelineRecord record;
+		if (const auto fields = FieldsOf(p.words, p.snapshot_words); fields.contains("depthClipControl.negativeOneToOne") &&
+		                                                             fields.at("depthClipControl.negativeOneToOne") != 0) {
+			vs.variant |= VariantFixupClip; // a clip space of -1 to 1
+		}
 		record.vertex = vs.Key();
 		stats.shaders += out.Add(vs) ? 1 : 0;
 		if (fragment != UINT32_MAX) {
