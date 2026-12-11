@@ -623,11 +623,24 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
 	static const auto words = Settings::Pointers(std::getenv("KYTY_BACK_ADDRESS_BASES"),
 	                                             std::getenv("KYTY_BACK_ADDRESS_BASES_GFX"),
-	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"),
+	                                             std::getenv("KYTY_DMA_PREFAULT_BASES_KB"),
+	                                             std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
 	if (!words.Any() || !stage) {
 		return;
 	}
 	const auto& resources = *stage.resources;
+	// The heaps of a compute program (psm_heaps.h): a base in any pair of its user data or flattened SRT, whole behind it; what is
+	// mapped inside one later comes before the next program reads.
+	if (words.heaps != 0 && compute) {
+		auto& heaps = Memory::HeapWalker();
+		heaps.SetBytes(words.heaps);
+		(void)heaps.Pending([](uint64_t start, uint64_t size) { (void)Memory::BackPointer(start, size); });
+		(void)heaps.Stage(
+		    resources.user_data, stage.program->user_data_base, resources.flattened_srt, Memory::MapGeneration(),
+		    Memory::FlipCount(), [](uint64_t base) { return Memory::MappedSpan(base, 1) != 0; },
+		    [](uint64_t base, uint64_t bytes) { (void)Memory::BackPointer(base, Memory::MappedSpan(base, bytes)); });
+	}
 	if (const auto bytes = compute ? words.bases : words.draws; bytes != 0) {
 		for (const auto base:
 		     AddressBases::Bases(resources.flattened_srt, stage.program->info.address_bases)) {

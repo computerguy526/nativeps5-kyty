@@ -23,6 +23,8 @@
 //
 // Threads: "any thread" where noted, otherwise the recording (GPU) thread.
 
+#include "graphics/psm/psm_heaps.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -42,6 +44,11 @@ void               OnUnmap(uint64_t address, uint64_t size);
 [[nodiscard]] bool IsMapped(uint64_t address, uint64_t size) noexcept; // whole range
 // The bytes of [address, +size) that are mapped from `address` on (0: `address` is not mapped).
 [[nodiscard]] uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept;
+// Changes with every map and unmap; flips so far (psm_heaps.h Walker: a heap is walked again after a change, in a later frame).
+[[nodiscard]] uint64_t MapGeneration() noexcept;
+[[nodiscard]] uint64_t FlipCount() noexcept;
+// The heaps of the stages that were given their base (KYTY_DMA_PREFAULT_BASES_KB); OnMap tells it of new mappings.
+[[nodiscard]] Heaps::Walker& HeapWalker() noexcept;
 
 // --- CPU writes (any thread) ------------------------------------------------------------------
 // RenderContext::HandleFault, in the faulting thread's signal handler. True: the access retries.
@@ -144,6 +151,8 @@ struct Stats {
 	uint64_t gpu_marks = 0, readback_waits = 0;
 	uint64_t pending_scans = 0, pending_scanned = 0; // GpuWriteTick: the list looked at, its entries
 	uint64_t bda_pages = 0, bda_faults = 0, bda_faults_unmapped = 0, bda_table_rebuilds = 0;
+	uint64_t bda_fault_frames = 0; // flips in which a shader met a page that was missing (it read zeros)
+	uint64_t bda_window_pages = 0; // made resident around a first touch (KYTY_BDA_FAULT_NEIGHBOURS_KB)
 	uint64_t mapped_bytes = 0, mapped_ranges = 0;
 };
 [[nodiscard]] Stats GetStats() noexcept; // totals since start (gauges: windows*, mapped*)

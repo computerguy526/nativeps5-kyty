@@ -124,7 +124,7 @@ struct AtomicStats {
 	    arm_ns {0}, arm_failed {0}, checks {0}, check_pages {0}, stamp_checks {0};
 	std::atomic<uint64_t> gpu_marks {0}, readback_waits {0}, pending_scans {0}, pending_scanned {0};
 	std::atomic<uint64_t> bda_pages {0}, bda_faults {0}, bda_faults_unmapped {0},
-	    bda_table_rebuilds {0};
+	    bda_table_rebuilds {0}, bda_fault_frames {0}, bda_window_pages {0};
 };
 AtomicStats g_stats;
 void        Add(std::atomic<uint64_t>& counter, uint64_t value = 1) noexcept {
@@ -832,6 +832,7 @@ void OnMap(uint64_t address, uint64_t size) {
 		g_mapped_bytes.fetch_add(hi - lo, std::memory_order_relaxed);
 		g_map_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
+	if (HeapWalker().Bytes() != 0) (void)HeapWalker().NoteMap(address, size); // inside a walked heap: before the next stage
 	// What was cached of the addresses (a hole reads as never written) is of other memory.
 	ForEachRegion(address, size, [](uint64_t base, uint32_t first, uint32_t last) {
 		if (auto* r = FindRegion(base); r != nullptr) (void)ReleaseWatch(*r, base, first, last);
@@ -914,6 +915,17 @@ bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	uint64_t base = 0, end = 0;
 	return size != 0 && address != 0 && address < AddressLimit && FindRunCached(address, base, end) &&
 	       size <= end - address;
+}
+
+uint64_t MapGeneration() noexcept {
+	return g_map_generation.load(std::memory_order_acquire);
+}
+uint64_t FlipCount() noexcept {
+	return g_flip.load(std::memory_order_relaxed);
+}
+Heaps::Walker& HeapWalker() noexcept {
+	static Heaps::Walker walker(DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_DMA_PREFAULT_BASES_KB")));
+	return walker;
 }
 
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
@@ -1762,6 +1774,10 @@ void ScanBdaFaults() {
 		runs.assign(g_runs.begin(), g_runs.end());
 	}
 	uint64_t last_word = UINT64_MAX;
+	static const uint64_t  window_bytes = DmaPrefaultExtent::ParseBytes(std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
+	static Heaps::FirstTouches firsts, minute;
+	static uint64_t            minute_ns = 0;
+	std::vector<Heaps::Pf::Window> windows;
 	for (const auto& [lo, hi]: runs) {
 		for (uint64_t word = lo >> (HostPageBits + 5); word <= (hi - 1) >> (HostPageBits + 5); word++) {
 			if (word == last_word || words[word] == 0) continue;
@@ -1773,6 +1789,17 @@ void ScanBdaFaults() {
 				const Guard lock(g_win_lock);
 				uint64_t       size    = 1;
 				const uint64_t address = ((word << 5u) + b) << HostPageBits;
+				{
+					const uint64_t frames = firsts.frames;
+					firsts.Note(g_frame);
+					minute.Note(g_frame);
+					if (firsts.frames != frames) Add(g_stats.bda_fault_frames);
+				}
+				if (window_bytes != 0) {
+					if (const auto w = Heaps::FaultWindow(address, window_bytes, uint64_t {1} << HostPageBits); w.size != 0) {
+						windows.push_back(w);
+					}
+				}
 				SetBit(g_bda_used, address >> SlotBits);
 				if (static uint32_t logged = 0; logged < 32) {
 					logged++;
@@ -1786,6 +1813,27 @@ void ScanBdaFaults() {
 				}
 			}
 		}
+	}
+	// A page met missing brings the pages around it: what is read through pointers is first touched a few pages at a time.
+	for (const auto& w: windows) {
+		const uint32_t made = BackPointer(w.start, w.size);
+		if (made != 0) Add(g_stats.bda_window_pages, made);
+	}
+	// What the next play must be able to say: how often a kernel read zeros for a page nobody had put into the table.
+	if (const uint64_t now = NowNs(); minute_ns == 0) {
+		minute_ns = now;
+	} else if (now - minute_ns >= 60'000'000'000ull) {
+		if (minute.pages != 0 || firsts.pages != 0) {
+			std::fprintf(stderr,
+			             "[psm] memory: first touches in the last %.0f s: %llu pages in %llu frames (since the start: %llu in "
+			             "%llu); windows made resident around them %llu\n",
+			             double(now - minute_ns) * 1e-9, static_cast<unsigned long long>(minute.pages),
+			             static_cast<unsigned long long>(minute.frames), static_cast<unsigned long long>(firsts.pages),
+			             static_cast<unsigned long long>(firsts.frames),
+			             static_cast<unsigned long long>(g_stats.bda_window_pages.load(std::memory_order_relaxed)));
+		}
+		minute    = {};
+		minute_ns = now;
 	}
 }
 
@@ -1854,6 +1902,8 @@ Stats GetStats() noexcept {
 	PSM_COPY(bda_pages);
 	PSM_COPY(bda_faults);
 	PSM_COPY(bda_faults_unmapped);
+	PSM_COPY(bda_fault_frames);
+	PSM_COPY(bda_window_pages);
 	PSM_COPY(bda_table_rebuilds);
 #undef PSM_COPY
 	s.mapped_bytes = g_mapped_bytes.load(std::memory_order_relaxed);
