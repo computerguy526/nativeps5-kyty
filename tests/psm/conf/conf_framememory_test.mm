@@ -10,6 +10,7 @@
 using namespace Conf;
 
 static const bool g_env = [] {
+	setenv("NPS5_PSM_PLAY", "0", 1); // (it forbids the mode below)
 	setenv("NPS5_PSM_NATIVE_MESH_INDIRECT", "3", 1);
 	setenv("NPS5_PSM_LABELS", "auto", 0);
 	setenv("NPS5_PSM_MAX_THREADS", "1048576", 1);
