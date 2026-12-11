@@ -177,8 +177,12 @@ struct Resolver {
 					        dispatch->groups[1], dispatch->groups[2], index, descriptor.Stride(),
 					        descriptor.NumRecords());
 				}
-				NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
-				                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
+				if (!dispatch->fill && !uniform && ReadsMetadata(ref.size)) {
+					NoteMetadataWrite(base, ref.size, true, 0xffffffffu); // a copy: no clear, and none pending
+				} else {
+					NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
+					                  dispatch->fill ? dispatch->fill_word : snapshot.uniform_fill.value);
+				}
 			}
 		} else {
 			Sync::NoteGpuRead(base, ref.size);
@@ -188,6 +192,22 @@ struct Resolver {
 				}
 			}
 		}
+	}
+
+	// Whether the stage reads metadata of about `size` bytes: what it writes to other metadata is a
+	// copy or a conversion of that, not a clear (Kyty's rule: UpdateComputeMetaClears).
+	[[nodiscard]] bool ReadsMetadata(uint64_t size) const {
+		for (size_t i = 0; i < info.info.buffers.size(); i++) {
+			if (info.info.buffers[i].written) {
+				continue;
+			}
+			const auto source = Decode<ShaderBufferResource>(snapshot.buffers[i]);
+			if (source.Base48() != 0 && source.GetSize() <= 2u * size &&
+			    IsMetadataRange(source.Base48(), source.GetSize())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// The guest bytes the stage can write through buffer `index` (the recompiler's write-range
