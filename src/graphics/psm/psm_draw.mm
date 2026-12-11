@@ -1851,8 +1851,8 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	id<MTLRenderPipelineState> pipeline = nil;
 	// In a pass with more targets than its own, which asks for another pipeline: while that one is not built and
 	// the one for its own targets is (a list has it), it takes a pass of its own instead of waiting. The same if
-	// Metal has no pipeline for the larger set. NPS5_PSM_APART=0: never.
-	static const bool apart = EnvBool("NPS5_PSM_APART", true);
+	// Metal has no pipeline for the larger set. NPS5_PSM_APART=1 (off).
+	static const bool apart = EnvBool("NPS5_PSM_APART", false);
 	if (apart && encoder != nil && !pass.no_targets &&
 	    (active.color_mask != pass.color_mask || active.has_depth != pass.depth.bound || active.has_stencil != pass.depth.has_stencil)) {
 		pipeline = pipeline_of(active.formats, 0, state);

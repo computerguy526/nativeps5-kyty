@@ -3,7 +3,12 @@
 // store those pixels' depth and stencil into the scene's own buffers, as images of plain numbers (R32F over Z32F, R8
 // over the stencil), between draws that use them as depth and stencil. Every frame the drawn part is somewhere else.
 #include "conf/conf_case.h"
+
+#include <cstdlib>
 using namespace Conf;
+
+// (draws_with_fewer_targets; the word is read once.)
+[[maybe_unused]] static const int g_apart = setenv("NPS5_PSM_APART", "1", 0);
 
 namespace {
 
