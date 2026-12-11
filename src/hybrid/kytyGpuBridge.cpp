@@ -43,6 +43,8 @@
 #include "hybrid/ue5HostBridge.h"
 #include "hybrid/virtualPad.h"
 #include "kernel/eventQueue.h"
+#include "keel/host.h"
+#include "keel/host/kyty_pad_backend.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "kytyGitVersion.h"
@@ -1464,7 +1466,15 @@ int ApiStartGraphics() {
 		Log(0, "input relay: off (the host plays a scripted pad)");
 	}
 	if (g_host.publish_pad != nullptr && !scripted_pad) {
-		g_relay = std::thread(Relay);
+		// KEEL_HOST=1 (keel/* only, default 0): the same relay through Keel's host shell (src/keel/host).
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+			g_relay = std::thread([] {
+				Keel::Host::RunKytyPadRelay(g_host, g_relay_stop, g_relay_period_us,
+				                            [](const char* line) { Log(0, "%s", line); });
+			});
+		} else {
+			g_relay = std::thread(Relay);
+		}
 	}
 	// A hosted-memory host owns the fault handler and calls handle_fault for Kyty's watched pages.
 	if (!g_hosted_memory &&

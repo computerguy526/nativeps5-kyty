@@ -1084,6 +1084,16 @@ target_include_directories(upgrade_completion_tests PRIVATE "${KYTY_SOURCE_DIR}"
 add_executable(autocap_exit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AutoCapExitTests.cpp")
 target_include_directories(autocap_exit_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
 
+# Keel host (workstream C, keel/* only): pacing plan, card policy, pad relay (headers + padrelay.cpp, no GPU, no SDL).
+add_executable(keel_pace_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelPaceTests.cpp")
+target_include_directories(keel_pace_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_cards_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelCardsTests.cpp")
+target_include_directories(keel_cards_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_padrelay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelPadRelayTests.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp")
+target_include_directories(keel_padrelay_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_host_select_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelHostSelectTests.cpp")
+target_include_directories(keel_host_select_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+
 # nps5 pacer: KYTY_PACER target selection / due times / switch parsing / summary, header only, no GPU.
 add_executable(pacer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PacerTests.cpp")
 target_include_directories(pacer_tests PRIVATE "${KYTY_SOURCE_DIR}/graphics/presentation")
@@ -4116,7 +4126,7 @@ if(APPLE)
 		list(REMOVE_ITEM kyty_gpu_src ${KYTY_GPU_X86_ONLY_SOURCES})
 		list(APPEND kyty_gpu_src "${KYTY_SOURCE_DIR}/hybrid/arm64Stubs.cpp")
 	endif()
-	add_library(kyty_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
+	add_library(kyty_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" ${kyty_gpu_src})
 	target_compile_definitions(kyty_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1)
 	# nps5: the host process already carries an SDL3 (Homebrew libSDL3 through sdl2-compat for the pad):
 	# a second, static copy in the dylib duplicates its Objective-C classes. KYTY_GPU_SDL3_DYLIB
@@ -4133,7 +4143,7 @@ if(APPLE)
 	target_link_options(kyty_gpu PRIVATE -Wl,-undefined,error)
 	# ovguard: key-stability unit test of the SPIR-V back end (deny-listed shader: SPIR-V identical at low and high KYTY_GPU_ACCURACY).
 	# The compute-test harness needs the x86 emulator; this target is the same sources as the dylib plus a main, so it builds and runs on arm64.
-	add_executable(ovguard_spirv_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OvguardSpirvTests.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
+	add_executable(ovguard_spirv_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OvguardSpirvTests.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" ${kyty_gpu_src})
 	target_compile_definitions(ovguard_spirv_tests PRIVATE KYTY_GPU_DYLIB=1)
 	target_link_libraries(ovguard_spirv_tests PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
 	target_include_directories(ovguard_spirv_tests PRIVATE ${inc_headers})
@@ -4152,7 +4162,7 @@ if(APPLE)
 	target_include_directories(kill_exit_spirv_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
 	# keyfit: kyty_spv_dump = the SPIR-V of one permutation of a program cache under the process env (tools/spirv-dump/kytySpvDump.cpp).
 	# Same sources as the dylib plus a main, like the arm64 unit-test executables, so KYTY_* codegen words act exactly as in the title.
-	add_executable(kyty_spv_dump EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/spirv-dump/kytySpvDump.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
+	add_executable(kyty_spv_dump EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/spirv-dump/kytySpvDump.cpp" "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" ${kyty_gpu_src})
 	target_compile_definitions(kyty_spv_dump PRIVATE KYTY_GPU_DYLIB=1)
 	target_link_libraries(kyty_spv_dump PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS})
 	target_include_directories(kyty_spv_dump PRIVATE ${inc_headers} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pipeline-list")
@@ -4243,7 +4253,7 @@ if(APPLE)
 		endforeach()
 		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt")
 	endif()
-	add_library(kyty_gpu_psm SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_psm_own})
+	add_library(kyty_gpu_psm SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" ${kyty_gpu_psm_src} ${kyty_psm_own})
 	target_compile_definitions(kyty_gpu_psm PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1)
 	target_include_directories(kyty_gpu_psm BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
 	target_include_directories(kyty_gpu_psm PRIVATE ${inc_headers} /opt/homebrew/opt/spirv-cross/include)
