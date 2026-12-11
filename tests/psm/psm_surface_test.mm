@@ -5,6 +5,7 @@
 // psm-src: src/graphics/psm/psm_detile.mm
 // psm-src: src/graphics/psm/psm_format.cpp
 // psm-src: src/graphics/guest_gpu/gpu_format.cpp
+// psm-flags: -DXXH_INLINE_ALL
 // psm-flags: -DFMT_HEADER_ONLY=1
 #include "psm_test.h"
 
@@ -148,6 +149,7 @@ void NoteSampled(id<MTLTexture>) {}
 namespace Sync {
 void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 void     NoteGpuWrite(uint64_t, uint64_t) {}
+bool     GpuWritePending(uint64_t, uint64_t) noexcept { return g_gpu_write != 0; }
 uint64_t ImageWriteMark() noexcept { return 1; }
 uint64_t CurrentTick() noexcept { return g_tick; }
 uint64_t KnownGpuTick() noexcept { return g_tick - std::min(g_lag, g_tick); }

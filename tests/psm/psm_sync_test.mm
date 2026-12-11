@@ -83,7 +83,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 	if (g_compute == nil) {
 		EndEncoders();
 		g_compute = [CommandBuffer()
-		    computeCommandEncoderWithDispatchType:Sync::ConcurrentCompute()
+		    computeCommandEncoderWithDispatchType:Sync::OpenConcurrent()
 		                                              ? MTLDispatchTypeConcurrent
 		                                              : MTLDispatchTypeSerial];
 		Sync::OnComputeEncoderBegin(g_compute);
@@ -202,6 +202,7 @@ void SlowStore(uint64_t offset, uint32_t value) {
 	     "  atomic_store_explicit(d, x == 0x12345u ? v + 1u : v, memory_order_relaxed);\n}\n";
 	id<MTLComputePipelineState> p = Compute::BuiltinPipeline("slow", source, @"slow");
 	id<MTLComputeCommandEncoder> e = ComputeEncoder();
+	Sync::BeginDispatchRanges();
 	Sync::NoteGpuWrite(Base + offset, 4);
 	Sync::BeforeDispatch(e, false);
 	[e setComputePipelineState:p];
@@ -459,6 +460,7 @@ PSM_TEST(concurrent_encoder_barriers_only_on_hazards) {
 	const auto s0 = Sync::GetStats();
 	auto       e  = ComputeEncoder();
 	const auto Dispatch = [&](uint64_t read, uint64_t write) {
+		Sync::BeginDispatchRanges();
 		Sync::NoteGpuRead(Base + read, 256);
 		Sync::NoteGpuWrite(Base + write, 256);
 		Sync::BeforeDispatch(e, false);
