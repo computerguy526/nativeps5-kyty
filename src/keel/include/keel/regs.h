@@ -19,6 +19,10 @@ struct Regs {
 	Libs::Graphics::HW::Context*    ctx = nullptr;
 	Libs::Graphics::HW::UserConfig* uc  = nullptr;
 	Libs::Graphics::HW::Shader*     sh  = nullptr;
+	// Which register groups changed since the draw before (a bit per group, the command processor's own numbering); all ones =
+	// assume everything changed, which is what Kyty's front end always says. serial grows with every submission it describes.
+	uint64_t dirty  = ~uint64_t {0};
+	uint32_t serial = 0;
 	[[nodiscard]] bool Valid() const noexcept { return ctx != nullptr && uc != nullptr && sh != nullptr; }
 };
 
