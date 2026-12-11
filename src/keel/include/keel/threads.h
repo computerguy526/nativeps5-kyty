@@ -81,6 +81,11 @@ void SetFrameWorkgroup(void* os_workgroup);
 // when there is no device or no such property. For audio threads; not retained here.
 [[nodiscard]] void* AudioDeviceWorkgroup();
 
+// KEEL_QOS_WORKGROUP: Off ("0"), Host (default: the workgroup the host handed over) or Audio ("audio", experimental: the default
+// output device's IO workgroup, for the A/B only; its deadlines are the audio period's, so it is not a default).
+enum class WorkgroupMode : uint8_t { Off, Host, Audio };
+[[nodiscard]] WorkgroupMode WorkgroupModeOf(Getter get = nullptr);
+
 // The join and leave calls, replaceable so tests can count them on synthetic workgroups (null ops: the system's).
 struct WorkgroupOps {
 	int (*join)(void* workgroup, void* token)  = nullptr; // 0: joined

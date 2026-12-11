@@ -91,7 +91,7 @@ Qos Policy(Role role, Getter get) {
 namespace {
 
 KEEL_CFG(KEEL_QOS_ROLES, Bool, "0", "1: the thread-role table drives QoS classes and the frame workgroup (default 0: nothing here touches a thread)");
-KEEL_CFG(KEEL_QOS_WORKGROUP, Bool, "1", "with KEEL_QOS_ROLES=1: the frame roles join the frame os_workgroup (0: QoS only)");
+KEEL_CFG(KEEL_QOS_WORKGROUP, Str, "1", "with KEEL_QOS_ROLES=1: 1 the frame roles join the host-provided workgroup, 0 QoS only, audio (experiment) the audio device workgroup");
 
 #if defined(__APPLE__)
 std::atomic<void*>          g_frame_wg {nullptr};
@@ -129,6 +129,13 @@ bool On(const char* word, Getter get, bool def) {
 
 } // namespace
 
+WorkgroupMode WorkgroupModeOf(Getter get) {
+	const char* v = (get != nullptr ? get : Env)("KEEL_QOS_WORKGROUP");
+	if (v == nullptr || *v == 0) return WorkgroupMode::Host;
+	if (std::strcmp(v, "audio") == 0) return WorkgroupMode::Audio;
+	return Cfg::ParseBool(v, true) ? WorkgroupMode::Host : WorkgroupMode::Off;
+}
+
 bool RolesEnabled(Getter get) {
 	return On("KEEL_QOS_ROLES", get, false);
 }
@@ -151,9 +158,13 @@ Applied ApplyRole(Role role, const char* thread_name, Getter get) {
 	if (Info(role).applied && out.wanted != Qos::Unspecified) {
 		out.qos = pthread_set_qos_class_self_np(ToApple(out.wanted), 0) == 0;
 	}
-	if (Info(role).applied && JoinsFrameWorkgroup(role) && On("KEEL_QOS_WORKGROUP", get, true) && t_joined == nullptr &&
+	if (Info(role).applied && JoinsFrameWorkgroup(role) && WorkgroupModeOf(get) != WorkgroupMode::Off && t_joined == nullptr &&
 	    out.wanted != Qos::Unspecified) { // NPS5_THREAD_QOS=0 makes every role Unspecified: no join either
 		void* wg = g_frame_wg.load(std::memory_order_acquire);
+		if (wg == nullptr && WorkgroupModeOf(get) == WorkgroupMode::Audio) {
+			static void* const audio = AudioDeviceWorkgroup(); // looked up once
+			wg = audio;
+		}
 		const WorkgroupOps* ops = g_ops.load(std::memory_order_acquire);
 		if (ops == nullptr) ops = &kReal;
 		if (wg != nullptr && ops->join(wg, &t_token) == 0) {

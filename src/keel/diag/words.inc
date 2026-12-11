@@ -8,7 +8,7 @@
 
 KEEL_WORD(KEEL_DIAG, Bool, "0", "keel", "1: Keel's diagnostics module (config registry, live switches, watchdog, flight recorder, exit reasons) instead of Kyty's")
 KEEL_WORD(KEEL_QOS_ROLES, Bool, "0", "keel", "1: the thread-role table sets QoS classes and joins the frame workgroup (default 0: nothing touches a thread)")
-KEEL_WORD(KEEL_QOS_WORKGROUP, Bool, "1", "keel", "with KEEL_QOS_ROLES=1: 0 = QoS only, no workgroup join")
+KEEL_WORD(KEEL_QOS_WORKGROUP, Str, "1", "keel", "with KEEL_QOS_ROLES=1: 1 = join the host-provided frame workgroup, 0 = QoS only, audio = the audio device workgroup (experiment)")
 KEEL_WORD(KEEL_CAP, Str, "", "keel", "capture file for the recorder at the library edge: <file>[,<frames>] (workstream keelcap)")
 KEEL_WORD(KEEL_HOST, Int, "0", "keel", "0: Kyty's window, input and pacing; 1: Keel's host shell (workstream host)")
 KEEL_WORD(KEEL_AGC, Int, "0", "keel", "0: Kyty's AGC writers; 1: Keel's; 2: both, compare, use Kyty's (workstream agc)")

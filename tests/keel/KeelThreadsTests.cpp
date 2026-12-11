@@ -167,6 +167,34 @@ static void RolesTests() {
 	CHECK_EQ(g_joins.load() - j1, 8);
 	CHECK_EQ(g_leaves.load() - l1, 8);
 
+	// KEEL_QOS_WORKGROUP modes.
+	g_env.clear();
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_WORKGROUP"] = "0";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Off);
+	g_env["KEEL_QOS_WORKGROUP"] = "1";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_WORKGROUP"] = "audio";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Audio);
+	g_env["KEEL_QOS_WORKGROUP"] = "";
+	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
+	g_env["KEEL_QOS_ROLES"] = "1";
+	{
+		// Audio mode: with no host workgroup, a frame role joins the audio device's (when this machine has one), with the fake ops.
+		SetFrameWorkgroup(nullptr);
+		SetWorkgroupOps(&fake);
+		g_env["KEEL_QOS_WORKGROUP"] = "audio";
+		const bool have = AudioDeviceWorkgroup() != nullptr;
+		const int  j2 = g_joins.load();
+		const auto s = Run(Role::Recorder1, Get);
+		CHECK(s.a.qos);
+		CHECK_EQ(s.a.joined, have);
+		CHECK_EQ(g_joins.load() - j2, have ? 1 : 0);
+		// Compile and the other roles still never join.
+		CHECK(!Run(Role::Compile, Get).a.joined);
+		g_env.erase("KEEL_QOS_WORKGROUP");
+		CHECK(!Run(Role::Recorder1, Get).a.joined); // Host mode, none handed over
+	}
 	// The real system calls with the real audio device workgroup, when this machine has one: join, leave, no crash.
 	SetWorkgroupOps(nullptr);
 	SetFrameWorkgroup(nullptr);
