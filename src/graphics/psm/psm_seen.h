@@ -11,8 +11,10 @@
 //
 // Which triangle of the pre-pass is which of the later draw's: the same indices, and an instance with the same 64
 // bytes, its matrix (the positions are the same bit by bit, or the equal test would fail). They are looked for in every
-// buffer of the vertex program that holds 64 bytes for each instance. What is not found is drawn as ever, and a
-// triangle that is listed and hidden after all is only work: the depth test still decides.
+// buffer of the vertex program that holds 64 bytes for each instance and looks like matrices: other buffers have that
+// size by chance (the 256 bytes of a table of numbers in a draw of four). Where two of them say two things the draw is left
+// alone. What is not found is drawn as ever, and a triangle that is listed and hidden after all is only work: the depth
+// test still decides.
 //
 // The pass that gets the image: one with no colours that clears a depth buffer which a draw behind an equal test used
 // in one of the frames before. Its draws of meshes that such a draw used write; all others leave the image alone.
@@ -124,18 +126,23 @@ public:
 	}
 	// The pre-pass draws this mesh without writing what it draws: no draw of it is cut short.
 	void Miss(const Mesh& mesh) { m_missed.insert(mesh.Key()); }
-	// The entry of a later draw's instance.
+	// The entry of a later draw's instance: the one that all of these that are known name (there is last frame's matrix,
+	// too, which is the same for what stands still).
 	[[nodiscard]] std::optional<uint32_t> Find(const Mesh& mesh, std::span<const uint64_t> matrices) const {
 		const uint64_t key = mesh.Key();
 		if (m_missed.contains(key)) {
 			return std::nullopt;
 		}
+		std::optional<uint32_t> found;
 		for (const auto m: matrices) {
 			if (const auto it = m_keys.find(Mix(key, m)); it != m_keys.end() && it->second != None) {
-				return it->second;
+				if (found && *found != it->second) {
+					return std::nullopt;
+				}
+				found = it->second;
 			}
 		}
-		return std::nullopt;
+		return found;
 	}
 
 private:
@@ -162,6 +169,13 @@ inline uint32_t MatrixArrays(std::span<const ShaderRecompiler::IR::DescriptorVal
 	return n;
 }
 
+// Four rows of four floats, the fourth column 0, 0, 0, 1.
+inline bool LooksLikeMatrix(const uint8_t* bytes) {
+	uint32_t w[16];
+	std::memcpy(w, bytes, MatrixBytes);
+	return (w[3] | w[7] | w[11]) << 1u == 0 && w[15] == 0x3f800000u;
+}
+
 // --- psm_seen.mm (the recording thread) -------------------------------------------------------------------------
 [[nodiscard]] bool On() noexcept;
 
@@ -169,6 +183,7 @@ inline uint32_t MatrixArrays(std::span<const ShaderRecompiler::IR::DescriptorVal
 struct Draw {
 	Mesh                  mesh;
 	uint64_t              gpu_indices = 0;
+	uint64_t              vertex      = 0; // the guest program's hash, for the log
 	uint32_t              instances   = 0;
 	std::vector<uint64_t> matrices; // hashes: instance after instance, `arrays` each
 	uint32_t              arrays = 0;
@@ -192,6 +207,9 @@ void Miss(const Mesh& mesh, uint64_t depth);
 void               List();
 [[nodiscard]] bool Listed() noexcept;
 void               FrameEnd();
+// NPS5_PSM_SEEN_LOG: what became of a draw.
+void LogDraw(const char* what, const Mesh& mesh, uint32_t instances, uint32_t arrays, std::span<const ShaderRecompiler::IR::DescriptorValue> buffers,
+             uint64_t vertex);
 
 #ifdef __OBJC__
 // psm_pass: a pass begins; cleared: it clears its depth buffer. The image for it to have, or nil.

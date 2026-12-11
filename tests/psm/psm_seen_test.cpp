@@ -18,6 +18,8 @@ PSM_TEST(an_instance_is_found_by_its_mesh_and_matrix) {
 	PSM_EQ(table.Add(b, 8, Hashes {11}).value(), 2u);
 	PSM_EQ(table.Find(a, Hashes {12}).value(), 1u);
 	PSM_EQ(table.Find(a, Hashes {99, 11}).value(), 0u); // one of its buffers holds it
+	PSM_CHECK(!table.Find(a, Hashes {12, 11}));        // two say two things
+	PSM_EQ(table.Find(a, Hashes {12, 12}).value(), 1u);
 	PSM_EQ(table.Find(b, Hashes {11}).value(), 2u);
 	PSM_CHECK(!table.Find(b, Hashes {12}) && !table.Find(based, Hashes {11}) && !table.Find(a, Hashes {}));
 	// Whole words of marks: 10 triangles take 12.
@@ -85,6 +87,21 @@ PSM_TEST(the_buffers_of_64_bytes_an_instance) {
 	PSM_EQ(MatrixArrays(buffers, 5, out), 0u);
 	const std::vector<Value> many {sharp(0x1000, 64, 1), sharp(0x2000, 64, 1), sharp(0x3000, 64, 1), sharp(0x4000, 64, 1), sharp(0x5000, 64, 1)};
 	PSM_EQ(MatrixArrays(many, 1, out), MostArrays);
+}
+
+PSM_TEST(a_matrix_has_a_fourth_column) {
+	const auto looks = [](std::array<float, 16> m) { return LooksLikeMatrix(reinterpret_cast<const uint8_t*>(m.data())); };
+	std::array<float, 16> m {-0.26f, 0, -0.97f, 0, 0, 1, 0, -0.0f, 0.97f, 0, -0.26f, 0, 4.4f, 5, -8.2f, 1};
+	PSM_CHECK(looks(m));
+	for (const int i: {3, 7, 11}) {
+		auto other = m;
+		other[i]   = 1e-40f;
+		PSM_CHECK(!looks(other));
+	}
+	m[15] = 0;
+	PSM_CHECK(!looks(m));
+	const uint32_t numbers[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+	PSM_CHECK(!LooksLikeMatrix(reinterpret_cast<const uint8_t*>(numbers)));
 }
 
 PSM_TEST_MAIN()
