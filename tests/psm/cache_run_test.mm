@@ -17,8 +17,25 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
+#include "psm_mesh_spv.inc"
 #include "psm_shader_spv.inc"
 #include "psm_test.h"
+
+// psm_mesh_spv.inc (glslangValidator --target-env vulkan1.3 -Os -g0 --vn LargeMeshShader):
+//   #version 460
+//   #extension GL_EXT_mesh_shader : require
+//   layout(local_size_x = 32) in;
+//   layout(triangles, max_vertices = 256, max_primitives = 128) out;
+//   layout(location = 0) out vec4 a[]; ... (location = 7) out vec4 h[];
+//   void main() {
+//     SetMeshOutputsEXT(256, 128);
+//     for (uint i = gl_LocalInvocationIndex; i < 256; i += 32) {
+//       vec4 v = vec4(i, 0, 0.5, 1);
+//       gl_MeshVerticesEXT[i].gl_Position = v;
+//       a[i] = v; ... h[i] = v;
+//     }
+//     for (uint i = gl_LocalInvocationIndex; i < 128; i += 32) gl_PrimitiveTriangleIndicesEXT[i] = uvec3(i, i + 1, i + 2);
+//   }
 
 #include <atomic>
 #include <cstdio>
@@ -105,9 +122,25 @@ static Cache::ListLoader ListOf(const char* path) {
 			if (record.guest >= 0x100 && record.guest < 0x104) words = kernels[record.guest - 0x100];
 			if (record.guest >= 0x200 && record.guest < 0x202) words = RectVert;
 			if (record.guest >= 0x300 && record.guest < 0x302) words = SumFrag;
+			if (record.guest == 0x500) { // a mesh stage over Metal's output size
+				return Cache::ListedProgram {LargeMeshShader, XXH3_64bits(LargeMeshShader, sizeof(LargeMeshShader)), 0x500};
+			}
+			if (record.guest == 0x501) { // the same in smaller groups, as psm_program.cpp hands it over
+				static const std::vector<uint32_t> small = [] {
+					std::vector<uint32_t> half(std::begin(LargeMeshShader), std::end(LargeMeshShader));
+					for (auto& w: half) w = w == 256 ? 128u : w == 128 ? 64u : w; // (its limits, and nothing else)
+					return half;
+				}();
+				return Cache::ListedProgram {small, XXH3_64bits(small.data(), small.size() * 4), 0x777};
+			}
+			if (record.guest >= 0x400 && record.guest < 0x410) { // one kernel by many names
+				return Cache::ListedProgram {AbiComp, XXH3_64bits(AbiComp, sizeof(AbiComp)), 0x100};
+			}
 			if (words.empty()) return std::nullopt;
 			return Cache::ListedProgram {words, XXH3_64bits(words.data(), words.size_bytes()), record.guest};
 		};
+		in.why      = [](const Cache::ShaderRecord&) { return std::string("unknown here"); };
+		in.left_out = {"pipeline 9: made up"};
 		return in;
 	};
 }
@@ -448,6 +481,54 @@ PSM_TEST(the_first_session_with_a_list_builds_nothing_live) {
 	PSM_EQ(second.c.prepared, uint64_t {16});
 	PSM_CHECK(second.text.find("KEPT kernels=4") != std::string::npos);
 	CHECK_WARM(RunSession(b, ""));
+}
+
+// Several of a list's kernels can be one here (a list is as another renderer sees the shaders): built
+// once, and no thread waits for what another one built and dropped. What cannot be built is named.
+PSM_TEST(a_list_with_one_kernel_by_many_names) {
+	const auto a = Dir("names-a"), b = Dir("names-b");
+	CHECK_COLD(RunSession(a, ""));
+	Cache::Records records;
+	PSM_CHECK(Cache::ReadRecords(a / "psm.journal", records));
+	for (uint64_t n = 0x400; n < 0x420; n++) { // the second 16: in none of the game's files
+		(void)records.Add(Cache::ShaderRecord {n, n * 16, static_cast<uint32_t>(ShaderType::Compute)});
+	}
+	PSM_CHECK(Cache::WriteRecords(a / "many.list", records));
+	const auto begin = std::chrono::steady_clock::now();
+	const auto r     = RunSession(b, "list", {"CR_LIST=" + (a / "many.list").string()});
+	PSM_CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(20));
+	CHECK_WARM(r);
+	PSM_EQ(r.c.prepared, uint64_t {32});
+	size_t named = 0;
+	for (size_t at = 0; (at = r.text.find(": unknown here", at)) != std::string::npos; at++) named++;
+	PSM_EQ(named, size_t {16});
+	PSM_CHECK(r.text.find("not built (list): cs 0000000000004100: unknown here") != std::string::npos);
+	PSM_CHECK(r.text.find("not built (list): pipeline 9: made up") != std::string::npos);
+}
+
+// A list's mesh stages: one that puts out more than Metal's 32 KiB is refused and named, the same one
+// under the name of its smaller groups is built.
+PSM_TEST(a_lists_mesh_stages) {
+	const auto     a = Dir("mesh-a"), b = Dir("mesh-b");
+	Cache::Records records;
+	for (const uint64_t guest: {0x500, 0x501}) {
+		const Cache::ShaderRecord mesh {guest, guest * 16, static_cast<uint32_t>(ShaderType::Mesh)};
+		(void)records.Add(mesh);
+		PipelineKey key {};
+		key.mesh         = 1;
+		key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float);
+		Cache::PipelineRecord pipeline;
+		pipeline.vertex = mesh.Key();
+		pipeline.state  = Cache::EncodeState(key);
+		(void)records.Add(pipeline);
+	}
+	PSM_CHECK(Cache::WriteRecords(a / "mesh.list", records));
+	const auto r = RunSession(b, "list", {"CR_LIST=" + (a / "mesh.list").string()});
+	PSM_CHECK(r.ok);
+	PSM_CHECK(r.text.find("mesh size") != std::string::npos);
+	Expect(__LINE__, "prepared", r.c.prepared, 3, r);
+	PSM_CHECK(r.text.find("not built (list): pipeline vs 0000000000005000 ps 0000000000000000: refused by Metal") != std::string::npos);
+	PSM_CHECK(r.text.find("not built (list): pipeline vs 0000000000005010") == std::string::npos);
 }
 
 // The same, killed meanwhile, and with a game that asks for the same at the same time.

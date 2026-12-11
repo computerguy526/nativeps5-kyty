@@ -7,6 +7,8 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_pipeline.h"
 
+#include <algorithm>
+
 namespace Libs::Graphics::Psm::Cache {
 
 inline constexpr uint32_t StateVersion = 1; // of the words' layout
@@ -47,6 +49,59 @@ inline constexpr uint32_t StateVersion = 1; // of the words' layout
 		}
 	}
 	return out;
+}
+
+// Bytes of an attribute of a MTLVertexFormat; 0: not one.
+[[nodiscard]] inline uint32_t VertexFormatBytes(uint32_t format) {
+	static constexpr uint8_t bytes[] {0, 2, 3, 4, 2, 3, 4, 2, 3, 4, 2,  3,  4, 4, 6,  8,  4, 6, 8,  4,  6, 8, 4, 6, 8, 4, 6, 8, 4,
+	                                  8, 12, 16, 4, 8, 12, 16, 4, 8, 12, 16, 4, 4, 4, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 4, 4};
+	return format < sizeof(bytes) ? bytes[format] : 0u;
+}
+
+// The vertex input of a key that came from another renderer, as psm_draw makes one: only the
+// attributes the vertex stage reads (mask), and a constant buffer as long as what is read of it.
+inline void SettleVertexInput(PipelineKey& key, uint32_t attributes) {
+	uint32_t ends[PipelineKey::MaxVertexBuffers] {};
+	for (uint32_t i = 0; i < PipelineKey::MaxAttributes; i++) {
+		auto& a = key.attributes[i];
+		if ((attributes & (1u << i)) == 0) {
+			a = {};
+		} else if (a.format != 0 && a.binding < PipelineKey::MaxVertexBuffers) {
+			ends[a.binding] = std::max(ends[a.binding], a.offset + VertexFormatBytes(a.format));
+		}
+	}
+	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
+		auto& buffer = key.buffers[b];
+		if (ends[b] == 0) {
+			buffer = {};
+		} else if (buffer.step == 0) { // MTLVertexStepFunctionConstant
+			buffer.stride = static_cast<uint16_t>((ends[b] + 3u) & ~3u);
+		}
+	}
+}
+
+// Why Metal would not take a key's vertex input (it ends the process); null: it would.
+[[nodiscard]] inline const char* KeyProblem(const PipelineKey& key) {
+	for (uint32_t i = 0; key.mesh == 0 && i < PipelineKey::MaxAttributes; i++) {
+		const auto& a = key.attributes[i];
+		if (a.format == 0) {
+			continue;
+		}
+		if (a.binding >= PipelineKey::MaxVertexBuffers || VertexFormatBytes(a.format) == 0) {
+			return "a vertex attribute that is none";
+		}
+		const auto& buffer = key.buffers[a.binding];
+		if (buffer.stride == 0) {
+			return "a vertex buffer without a stride";
+		}
+		if (buffer.stride % 4u != 0) {
+			return "a vertex stride that is no multiple of 4";
+		}
+		if (a.offset + VertexFormatBytes(a.format) > buffer.stride) {
+			return "a vertex attribute past its stride";
+		}
+	}
+	return nullptr;
 }
 
 // visit(name, index, field, value) for every word of the normal form, in order.

@@ -252,11 +252,12 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        key.depth_format, key.samples,
 			        error != nil ? error.localizedDescription.UTF8String : "?");
 		}
-		if (key.mesh != 0 && error != nil &&
-		    [error.localizedDescription containsString:@"mesh size"]) {
-			// "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)"
+		const bool mesh_size = key.mesh != 0 && [error.localizedDescription containsString:@"mesh size"];
+		if (mesh_size || (key.mesh != 0 && [error.localizedDescription containsString:@"hreadgroup memory size"])) {
+			// "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)". ("Threadgroup memory size
+			// (45176) ..." is not of the outputs alone: not known.)
 			const char*     open  = std::strchr(error.localizedDescription.UTF8String, '(');
-			const uint64_t  bytes = open != nullptr ? std::strtoull(open + 1, nullptr, 10) : 0;
+			const uint64_t  bytes = mesh_size && open != nullptr ? std::strtoull(open + 1, nullptr, 10) : 0;
 			std::lock_guard lock(s.mutex);
 			s.large_meshes[key.vertex_key] = bytes;
 		}

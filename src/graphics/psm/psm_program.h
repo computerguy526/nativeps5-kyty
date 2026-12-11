@@ -56,9 +56,10 @@ const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& in
                           uint32_t& push_cursor);
 
 // A program of a pipeline list (pipelineList.h: its stage inputs and code are in `source`),
-// translated ahead of the draw that will ask for it. Any thread. Null: this build cannot use it.
+// translated ahead of the draw that will ask for it. Any thread. Null: this build cannot use it (why).
 // With the persistent program cache it is in memory only as long as the caller has it.
-std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry);
+std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry,
+                                              std::string& why);
 
 struct ProgramCounters {
 	uint64_t translated = 0, permutations = 0, refused = 0, materialize_failed = 0, compile_ns = 0;

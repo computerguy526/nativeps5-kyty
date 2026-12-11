@@ -11,6 +11,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace Libs::Graphics::Psm {
 struct ShaderModule;
@@ -27,10 +29,13 @@ struct ListedProgram {
 	std::span<const uint32_t>   spirv;
 	uint64_t                    id = 0, guest_key = 0;
 	std::shared_ptr<const void> owner; // of spirv (null: it is never freed)
+	uint32_t                    variant = 0; // the form it is asked for in, besides the record's (Variant bits)
 };
 struct ListInput {
 	Records                                                          records;
 	std::function<std::optional<ListedProgram>(const ShaderRecord&)> program;
+	std::function<std::string(const ShaderRecord&)>                  why; // program gave nothing
+	std::vector<std::string>                                         left_out; // entries that made no record
 };
 using ListLoader = std::function<ListInput()>;
 

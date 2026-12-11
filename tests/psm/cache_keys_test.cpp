@@ -201,6 +201,50 @@ PSM_TEST(depth_only_and_mesh_normal_forms) {
 	PSM_CHECK(!(NormalizeKey(a) == NormalizeKey(b)));
 }
 
+// A key from another renderer's list becomes a draw's: what the vertex stage reads, and constant
+// buffers of a size.
+PSM_TEST(a_lists_vertex_input_becomes_a_draws) {
+	auto key = SampleKey(); // attribute 0 float3 and 1 float2 (at 12) in buffer 2
+	SettleVertexInput(key, 3);
+	PSM_CHECK(key == SampleKey());
+	SettleVertexInput(key, 1); // the stage reads no attribute 1
+	PSM_EQ(uint32_t(key.attributes[1].format), 0u);
+	PSM_EQ(uint32_t(key.buffers[2].stride), 20u); // the draw's own stride stays
+	key.attributes[3] = {4, 8, 5}; // three bytes at 4 of a constant buffer
+	key.buffers[5]    = {0, 0, 1};
+	key.buffers[6]    = {16, 1, 1}; // nothing reads it
+	SettleVertexInput(key, 9);
+	PSM_EQ(uint32_t(key.buffers[5].stride), 8u);
+	PSM_EQ(uint32_t(key.buffers[5].step), 0u);
+	PSM_EQ(uint32_t(key.buffers[6].used), 0u);
+	SettleVertexInput(key, 0);
+	PSM_CHECK(NormalizeKey(key).buffers[2].used == 0 && KeyProblem(key) == nullptr);
+	PSM_EQ(VertexFormatBytes(30), 12u); // float3
+	PSM_EQ(VertexFormatBytes(24), 8u);  // short4 normalized
+	PSM_EQ(VertexFormatBytes(53), 2u);  // half
+	PSM_EQ(VertexFormatBytes(55), 4u);
+	PSM_EQ(VertexFormatBytes(56), 0u);
+	PSM_EQ(VertexFormatBytes(43), 0u);
+}
+
+// What Metal ends the process for is refused before it is asked.
+PSM_TEST(keys_that_metal_would_not_take) {
+	PSM_CHECK(KeyProblem(SampleKey()) == nullptr);
+	auto key              = SampleKey();
+	key.buffers[2].stride = 0;
+	PSM_CHECK(KeyProblem(key) != nullptr);
+	key.mesh = 1; // (a mesh pipeline has no vertex input)
+	PSM_CHECK(KeyProblem(key) == nullptr);
+	key                   = SampleKey();
+	key.buffers[2].stride = 16; // attribute 1 ends at 20
+	PSM_CHECK(KeyProblem(key) != nullptr);
+	key.buffers[2].stride = 21;
+	PSM_CHECK(KeyProblem(key) != nullptr);
+	key                      = SampleKey();
+	key.attributes[0].format = 200;
+	PSM_CHECK(KeyProblem(key) != nullptr);
+}
+
 PSM_TEST(state_words_round_trip) {
 	const auto  key = NormalizeKey(SampleKey());
 	PipelineKey back;

@@ -552,12 +552,23 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	auto&          s     = S();
 	const uint32_t asked = Cache::FlagsOf(record.variant);
 	const auto     key   = RecordModuleKey(record, asked);
+	std::shared_ptr<Job> again;
 	{
 		std::scoped_lock lock(s.mutex);
 		if (const auto it = s.modules.find(key); it != s.modules.end()) {
-			it->second->kept = it->second->kept || keep;
-			return it->second.get();
+			auto& module = *it->second;
+			module.kept  = module.kept || keep;
+			if (!module.parked) return &module;
+			module.parked  = false;
+			again          = std::make_shared<Job>();
+			again->module  = &module;
+			again->missing = record.missing;
+			again->spirv.assign(spirv.begin(), spirv.end());
 		}
+	}
+	if (again != nullptr) {
+		Build(again);
+		return again->module;
 	}
 	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
 	const auto     stored = FindText(record, flags, id);

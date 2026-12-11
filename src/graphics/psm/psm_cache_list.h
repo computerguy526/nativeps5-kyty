@@ -9,6 +9,9 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_pipeline.h"
 
+#include <string>
+#include <vector>
+
 namespace Libs::Graphics::Psm::Cache {
 
 struct ListStats {
@@ -17,7 +20,18 @@ struct ListStats {
 	uint64_t merged = 0;                       // equal to another once converted
 	uint64_t unresolved = 0, bad_state = 0, unknown_format = 0;
 	uint64_t rect_lists = 0;                   // pipelines with the generated tessellation pair
+	std::vector<std::string> left_out;         // a line for each entry that makes no record, and why
 };
+
+// Before FromPipelineList: the list's pipelines as this renderer's draws name their stages. It keeps
+// the colour targets that the Vulkan renderer has in images of blue before red in red before blue
+// (psm_format.h), so their pixel stages write them swapped; pixel stages write integers to integer
+// targets; and the push data of its mesh draws is a word shorter. Adds the shaders and permutations
+// that needs.
+struct MatchStats {
+	uint32_t shaders = 0, permutations = 0, pipelines = 0; // added, added, changed
+};
+MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved);
 
 // Appends the list's records to `out`, the list's order kept.
 void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& stats);
