@@ -1962,7 +1962,7 @@ struct SystemOverlay::Impl {
 			lib_total             = snapshot.lib_total;
 		}
 		bool game_frame = GameFrameSeen().load(std::memory_order_relaxed);
-		if (ApplyDemo(now_ms, snapshot)) {
+		if (ApplyDemo(now_ms, snapshot, game_frame)) {
 			game_frame = false;
 		}
 		// load card: the presenter's watchdog asks for the load card (game flips stopped while

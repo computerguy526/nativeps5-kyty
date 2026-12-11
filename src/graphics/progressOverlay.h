@@ -81,16 +81,25 @@ inline bool InDumps() {
 inline constexpr uint64_t kDemoMs = 12000, kDemoTotal = 400;
 // Applies the demo to a snapshot; returns true while the demo overrides (then the caller treats the
 // game frame as unseen).
-inline bool ApplyDemo(uint64_t now_ms, CompileProgress::Snapshot& s) {
-	static uint64_t start = 0;
+inline bool ApplyDemo(uint64_t now_ms, CompileProgress::Snapshot& s, bool game_frame_seen = true) {
+	static uint64_t start = 0, box_start = 0;
 	if (!DemoEnabled()) return false;
 	if (start == 0) start = now_ms;
 	const uint64_t t = now_ms - start;
-	if (t >= 2 * kDemoMs) return false;
-	// The first kDemoMs: the card before the first picture. The next kDemoMs: the same work behind the game, for the box.
-	s.replay_total = kDemoTotal;
-	s.replay_done  = (t % kDemoMs) * kDemoTotal / kDemoMs;
-	return t < kDemoMs;
+	if (t < kDemoMs) { // the card before the first picture
+		s.replay_total = kDemoTotal;
+		s.replay_done  = t * kDemoTotal / kDemoMs;
+		return true;
+	}
+	// Then the same work behind the game, for the box: it starts when the game has a picture (a slow start must not use it up).
+	if (!game_frame_seen) return false;
+	if (box_start == 0) box_start = now_ms;
+	const uint64_t u = now_ms - box_start;
+	if (u >= kDemoMs) return false;
+	s.replay_total  = kDemoTotal;
+	s.replay_done   = u * kDemoTotal / kDemoMs;
+	s.hold_session  = false;
+	return false;
 }
 
 // Set by the presenter when a real (non blank) main-bus guest frame is presented.
