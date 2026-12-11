@@ -1623,7 +1623,14 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			Compute::NoteDrawTarget(pass.depth.surface.address);
 		}
 	}
-	const bool must_wait = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0);
+	// NPS5_PSM_SKIP_HOLES=1 (off): also one that leaves a hole may be left out (StandsAlone), and any number in a frame.
+	static const bool skip_holes = EnvBool("NPS5_PSM_SKIP_HOLES", false);
+	const auto&       depth      = ctx.GetDepthControl();
+	const bool        counted    = args.kind == DrawArgs::Kind::Auto || args.kind == DrawArgs::Kind::Indexed;
+	const bool        must_wait  = Budget().MustWait(pass.width, pass.height, pass.color_mask != 0) ||
+	                       (!skip_holes && (Budget().LeftOutEnough() ||
+	                                        !StandsAlone(depth.z_enable, pass.depth.bound && pass.depth.depth_write, depth.zfunc,
+	                                                     counted ? args.index_count : UINT32_MAX)));
 	const auto wait_ns   = [&]() -> int64_t {
 		if (FixedWaitMs() != NoFixedWait) {
 			return FixedWaitMs() < 0 ? -1 : FixedWaitMs() * 1000000;
@@ -1643,6 +1650,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			d.counters.unsupported++;
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 		if (pass.depth.bound && (pass.depth.depth_clear || pass.depth.stencil_clear)) {
 			(void)BeginOrContinue(pass); // the clear is the pass's load action
@@ -2193,6 +2201,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			}
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 		LogDraw(ctx, ucfg, args, d, job, active, "no pipeline");
 		return true;
@@ -2426,6 +2435,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			d.counters.unsupported++;
 		} else {
 			d.counters.skipped_compiling++;
+			Budget().NoteLeftOut();
 		}
 	}
 	d.counters.draws++;

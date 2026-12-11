@@ -258,6 +258,34 @@ PSM_TEST(a_target_is_noted_once_a_frame) {
 	PSM_CHECK(budget.NoteTarget(2, 1) && budget.NoteTarget(1, 1) && budget.NoteTarget(1, 2));
 }
 
+// Only an object with its own depth may be missing for a frame.
+PSM_TEST(what_leaves_a_hole) {
+	constexpr uint32_t Less = 1, Equal = 2, LessEqual = 3, GreaterEqual = 6, Always = 7;
+	for (const uint32_t compare: {Less, LessEqual, GreaterEqual}) {
+		PSM_CHECK(StandsAlone(true, true, compare, 300));
+		PSM_CHECK(!StandsAlone(true, false, compare, 300)); // behind a pre-pass, or a light
+		PSM_CHECK(!StandsAlone(true, true, compare, 3) && !StandsAlone(true, true, compare, 6)); // over the whole picture
+	}
+	PSM_CHECK(!StandsAlone(true, true, Equal, 300) && !StandsAlone(true, false, Equal, 300));
+	PSM_CHECK(!StandsAlone(false, false, Less, 300) && !StandsAlone(false, true, Less, 300));
+	PSM_CHECK(!StandsAlone(true, true, Always, 300) && !StandsAlone(true, true, 0, 300));
+}
+
+// A few of them: not the scene.
+PSM_TEST(only_a_few_draws_are_left_out) {
+	PipelineBudget budget(6'000'000);
+	budget.NoteTarget(0x1000, 7);
+	for (uint32_t i = 0; i < PipelineBudget::MostLeftOut; i++) {
+		PSM_CHECK(!budget.LeftOutEnough());
+		budget.NoteLeftOut();
+	}
+	PSM_CHECK(budget.LeftOutEnough());
+	budget.NoteTarget(0x2000, 7); // another target of the frame
+	PSM_CHECK(budget.LeftOutEnough());
+	budget.NoteTarget(0x1000, 8); // the next frame
+	PSM_CHECK(!budget.LeftOutEnough());
+}
+
 PSM_TEST(a_converted_record_becomes_a_direct_draw) {
 	DrawArgs indirect, direct;
 	indirect.kind       = DrawArgs::Kind::IndexedIndirect;

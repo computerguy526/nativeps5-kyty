@@ -152,8 +152,17 @@ inline void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_
 	}
 }
 
+// Whether a draw is an object with a depth of its own (DB_DEPTH_CONTROL: its test, its write, the compare function):
+// left out of a frame, it is not there, and what is behind it shows. Any other draw leaves a hole in the picture: what a
+// depth pre-pass has drawn already (an equal test, or no depth of its own: nothing behind it is drawn), a pass over the
+// whole picture, a light that is added to it. A quad may be as large as the picture.
+[[nodiscard]] constexpr bool StandsAlone(bool depth_test, bool depth_write, uint32_t compare, uint32_t vertices) {
+	constexpr uint32_t Never = 0, Equal = 2, Always = 7;
+	return depth_test && depth_write && compare != Never && compare != Equal && compare != Always && vertices > 6;
+}
+
 // How long draws wait for shaders and pipelines that are not built yet. A draw into a target the
-// game renders every frame waits only while the frame's budget lasts and is then skipped: the next
+// game renders every frame (that StandsAlone) waits only while the frame's budget lasts and is then skipped: the next
 // frame draws it again. Anything else (a target younger than RecurrentFrames frames or drawn now and
 // then, a small or depth-only target: a cached shadow map, a probe, a lookup table) waits until the
 // pipeline is there: skipped, its contents would be missing for good.
@@ -161,6 +170,7 @@ class PipelineBudget {
 public:
 	static constexpr uint32_t RecurrentFrames = 4;
 	static constexpr uint32_t SmallPixels     = 1280u * 720u;
+	static constexpr uint32_t MostLeftOut     = 16; // draws of a frame; more are not an object but the scene
 
 	explicit PipelineBudget(uint64_t budget_ns): m_budget_ns(budget_ns) {}
 
@@ -172,6 +182,7 @@ public:
 		if (frame != m_frame) {
 			m_frame    = frame;
 			m_spent_ns = 0;
+			m_left_out = 0;
 		}
 		m_target = target;
 		auto& t  = m_targets[target];
@@ -192,6 +203,9 @@ public:
 		return m_spent_ns >= m_budget_ns ? 0 : m_budget_ns - m_spent_ns;
 	}
 	void Spend(uint64_t ns) { m_spent_ns += ns; }
+	// A draw of this frame was left out; and whether no other one may be.
+	void               NoteLeftOut() { m_left_out++; }
+	[[nodiscard]] bool LeftOutEnough() const { return m_left_out >= MostLeftOut; }
 
 private:
 	struct Target {
@@ -201,6 +215,7 @@ private:
 	std::unordered_map<uint64_t, Target> m_targets;
 	uint64_t m_budget_ns = 0, m_spent_ns = 0;
 	uint64_t m_target = 0, m_frame = UINT64_MAX;
+	uint32_t m_left_out  = 0; // of the frame's draws
 	bool     m_recurrent = false;
 };
 
