@@ -2982,7 +2982,122 @@ void TextureGovernForTest(bool on, uint32_t permille) noexcept {
 	G().forced_permille.store(permille, std::memory_order_relaxed);
 }
 
+// NPS5_PSM_TEX_CHECK=<s> (a diagnostic, off): every so many seconds the textures that the last frame used and only the game's
+// CPU fills are compared with the game's memory as it is now: a line for each that differs (its finest level), and a
+// picture of it ($KYTY_DUMP_DIR/stale_<n>_<address>.bmp) in the next frame. One that the game is just writing differs rightly.
+// NPS5_PSM_TEX_CHECK_ALL=1: a line and a picture of every one up to 1,024 wide.
+static void CheckTextures() {
+	static const uint64_t every = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_TEX_CHECK", 0), 0)) * 1000000000ull;
+	if (every == 0) {
+		return;
+	}
+	static const bool     all  = EnvBool("NPS5_PSM_TEX_CHECK_ALL", false);
+	static uint64_t       last = ClockNs();
+	static uint32_t       round = 0;
+	struct Found {
+		std::mutex            mutex;
+		std::vector<uint64_t> wrong; // Surface::uid
+		std::atomic<uint32_t> checked {0}, differ {0};
+	};
+	static auto* found = new Found;
+	auto&        g     = G();
+	if (std::vector<uint64_t> wrong; [&] {
+		    const std::lock_guard lock(found->mutex);
+		    wrong.swap(found->wrong);
+		    return !wrong.empty();
+	    }()) {
+		for (auto& [address, list]: g.surfaces) {
+			for (auto& s: list) {
+				if (s->texture != nil && std::ranges::find(wrong, s->uid) != wrong.end()) {
+					char name[64];
+					std::snprintf(name, sizeof(name), "stale_%u_%llx_%ux%u", round, static_cast<unsigned long long>(address), s->layout.width, s->layout.height);
+					DumpTexture(s->texture, name);
+				}
+			}
+		}
+	}
+	if (const auto now = ClockNs(); now - last >= every) {
+		last = now;
+	} else {
+		return;
+	}
+	if (round != 0) {
+		PSM_LOG("texcheck: round %u: %u textures compared, %u differ from the game's memory", round, found->checked.exchange(0), found->differ.exchange(0));
+	}
+	round++;
+	uint64_t total = 0;
+	for (auto& [address, list]: g.surfaces) {
+		for (auto& p: list) {
+			auto& s = *p;
+			if (s.texture == nil || !s.has_content || s.target || s.gpu_written || s.is_depth || s.is_stencil || s.samples != 1 || s.layout.volume ||
+			    s.transform != UploadTransform::None || s.use_frame + 1 < g.frame || s.mirror_uid != 0 || total > (uint64_t {192} << 20u)) {
+				continue;
+			}
+			const auto& plan = PlanOf(s);
+			if (plan->regions.empty() || Memory::MappedSpan(s.address, s.live) < s.live || Memory::GpuWriteTick(s.address, s.live) != 0) {
+				continue;
+			}
+			const auto     region = plan->regions[0];
+			const uint64_t bytes  = uint64_t {region.slice_bytes};
+			id<MTLBuffer>  out    = bytes != 0 ? [g.device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+			if (out == nil || region.pitch_bytes < region.width * plan->bytes) {
+				continue;
+			}
+			total += bytes;
+			auto tiled  = std::make_shared<std::vector<uint8_t>>(s.live);
+			auto linear = std::make_shared<std::vector<uint8_t>>(plan->linear ? 0 : plan->staging_bytes);
+			(void)Memory::Read(s.address, tiled->data(), s.live);
+			if (!plan->linear) {
+				DetileCpu(*plan, tiled->data(), linear->data());
+			}
+			[BlitEncoder() copyFromTexture:s.texture
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(region.texel_width, region.texel_height, 1)
+			                      toBuffer:out
+			             destinationOffset:0
+			        destinationBytesPerRow:region.pitch_bytes
+			      destinationBytesPerImage:bytes];
+			char text[200];
+			std::snprintf(text, sizeof(text), "0x%llx %ux%u l%u from %u fmt %u pf %u tile %u, 0x%llx bytes, its frame %llu, version %llu%s",
+			              static_cast<unsigned long long>(address), s.layout.width, s.layout.height, s.layout.layout_levels, s.first,
+			              uint32_t(s.layout.format), s.pixel_format, uint32_t(s.layout.tile), static_cast<unsigned long long>(s.live),
+			              static_cast<unsigned long long>(s.use_frame), static_cast<unsigned long long>(s.version), s.meta != 0 ? ", compressed" : "");
+			if (all && s.layout.width <= 1024) {
+				char name[64];
+				std::snprintf(name, sizeof(name), "tex_%u_%llx_%ux%u", round, static_cast<unsigned long long>(address), s.layout.width, s.layout.height);
+				DumpTexture(s.texture, name);
+				PSM_LOG("texcheck: %s", text);
+			}
+			[CommandBuffer() addCompletedHandler:[=, uid = s.uid, element = plan->bytes, line = std::string(text)](id<MTLCommandBuffer>) {
+				const auto* memory = linear->empty() ? tiled->data() + region.tiled_offset : linear->data() + region.linear_offset;
+				const auto* ours   = static_cast<const uint8_t*>(out.contents);
+				uint64_t    wrong  = 0;
+				for (uint32_t y = 0; y < region.height; y++) {
+					for (uint32_t x = 0; x < region.width; x++) {
+						const uint64_t at = uint64_t {y} * region.pitch_bytes + uint64_t {x} * element;
+						if (linear->empty() && region.tiled_offset + at + element > tiled->size()) {
+							continue;
+						}
+						wrong += std::memcmp(memory + at, ours + at, element) != 0 ? 1 : 0;
+					}
+				}
+				found->checked++;
+				if (wrong != 0) {
+					found->differ++;
+					PSM_LOG("texcheck: DIFFERS: %s: %llu of %llu elements", line.c_str(), static_cast<unsigned long long>(wrong),
+					        static_cast<unsigned long long>(uint64_t {region.width} * region.height));
+					const std::lock_guard lock(found->mutex);
+					found->wrong.push_back(uid);
+				}
+			}];
+		}
+	}
+}
+
 void TextureFrameEnd() {
+	CheckTextures();
 	auto& g = G();
 	g.frame++;
 	if ((g.frame & 15u) == 0) {

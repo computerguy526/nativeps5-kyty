@@ -27,6 +27,8 @@ void DumpPassEnd(id<MTLCommandBuffer> cb);
 // A draw of the open pass stores into it / a kernel just has.
 void DumpDrawImage(id<MTLTexture> texture);
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel);
+// A picture of it -> $KYTY_DUMP_DIR/<name>.bmp, whatever frame this is (the recording thread; ends the open encoder).
+void DumpTexture(id<MTLTexture> texture, const char* name);
 
 } // namespace Libs::Graphics::Psm
 
