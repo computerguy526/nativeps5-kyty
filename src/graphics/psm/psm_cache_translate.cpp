@@ -94,6 +94,12 @@ ListInput Load(const std::string& path) {
 	ListStats  stats;
 	if (PipelineList::MostlyMatches(resolve)) {
 		FromPipelineList(list, out.records, stats);
+		const auto own     = out.records.pipelines.size();
+		const auto learned = AddLearned(list, out.records);
+		const auto merged  = AddMergedPasses(out.records, own);
+		if (learned != 0) {
+			std::fprintf(stderr, "[psm] cache: list: %zu pipelines this renderer's sessions had more, and %zu for passes as theirs\n", learned, merged);
+		}
 	}
 	const auto& entries = listed->resolved.entries;
 	for (uint32_t i = 0; i < entries.size(); i++) {

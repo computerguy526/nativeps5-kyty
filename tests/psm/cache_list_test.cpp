@@ -467,6 +467,99 @@ PSM_TEST(mesh_stages_push_a_word_less) {
 	}
 }
 
+// What this renderer's sessions learned is in the list: a section of its own, which every reader keeps.
+PSM_TEST(a_list_holds_what_sessions_learned) {
+	auto      f = List();
+	Records   own;
+	ListStats s;
+	FromPipelineList(f, own, s);
+	PipelineKey key;
+	PSM_CHECK(DecodeState(own.pipelines[0].state, key));
+	key.depth_format = 252; // (it is drawn in a pass with depth)
+	Records learned;
+	for (const auto& shader: own.shaders) (void)learned.Add(shader);
+	auto more  = own.pipelines[0];
+	more.state = EncodeState(key);
+	(void)learned.Add(own.pipelines[0]); // (known)
+	(void)learned.Add(more);
+	learned.usage[more.Key()].levels = {"sky"};
+	f.others.emplace_back(static_cast<uint32_t>(PipelineList::SectionId::MetalPipelines), EncodeRecords(learned));
+	f.others.emplace_back(4711u, std::vector<uint8_t> {1, 2, 3});
+	PipelineList::File read, again;
+	PSM_CHECK(PipelineList::Decode(PipelineList::Encode(f), read));
+	PSM_CHECK(PipelineList::Decode(PipelineList::Encode(read), again));
+	PSM_CHECK(again.others == f.others);
+	PSM_EQ(again.pipelines.size(), f.pipelines.size());
+	Records   r;
+	ListStats t;
+	FromPipelineList(again, r, t);
+	PSM_EQ(r.pipelines.size(), size_t {1});
+	PSM_EQ(AddLearned(again, r), size_t {1});
+	PSM_CHECK(r.pipelines[1] == more);
+	PSM_CHECK(r.usage[more.Key()].levels == std::vector<std::string> {"sky"});
+	PSM_EQ(AddLearned(List(), r), size_t {0});
+}
+
+// Draws of one set of targets are drawn in passes of another, larger one: learned from one pipeline, it
+// holds for every pipeline of that set. What they write stays the same.
+PSM_TEST(learned_passes_hold_for_all_pipelines) {
+	const ShaderRecord vs[] {{1, 1, 1}, {2, 2, 1}}, ps {3, 3, 2};
+	Records            r;
+	for (const auto& v: vs) (void)r.Add(v);
+	(void)r.Add(ps);
+	const auto add = [&](const ShaderRecord& v, const ShaderRecord& p, PipelineKey key) {
+		PipelineRecord record;
+		record.vertex   = v.Key();
+		record.fragment = p.Key();
+		record.state    = EncodeState(key);
+		(void)r.Add(record);
+		return record;
+	};
+	PipelineKey colour {}, other {}, plain {};
+	colour.color_format[0]     = 115;
+	colour.depth_format        = 252;
+	colour.blend[0].write_mask = 15;
+	colour.fragment_key        = 1;
+	plain = other = colour;
+	plain.color_format[0] = 70; // another set
+	(void)add(vs[0], ps, colour);
+	other.blend[0].write_mask = 8;
+	const auto b              = add(vs[1], ps, other);
+	(void)add(vs[1], ps, plain);
+	r.usage[b.Key()].levels = {"sky"};
+	const auto listed = r.pipelines.size();
+	// A session drew the first one in a pass with a second colour target, its pixel stage without an input.
+	auto missing = ps;
+	missing.missing = 4;
+	(void)r.Add(missing);
+	auto merged             = colour;
+	merged.color_format[1] = 115;
+	(void)add(vs[0], missing, merged);
+	// Something else is different too: not such a pass.
+	auto odd               = colour;
+	odd.color_format[2]    = 115;
+	odd.blend[0].write_mask = 1;
+	(void)add(vs[0], ps, odd);
+	auto smaller            = colour;
+	smaller.depth_format    = 0;
+	(void)add(vs[0], ps, smaller);
+	const auto before = r.pipelines.size();
+	PSM_EQ(AddMergedPasses(r, listed), size_t {2}); // (the first one's too: with all its inputs)
+	const auto& last = r.pipelines.back();
+	PipelineKey key;
+	PSM_CHECK(DecodeState(last.state, key));
+	PSM_EQ(last.vertex, vs[1].Key());
+	PSM_EQ(key.color_format[0], 115u);
+	PSM_EQ(key.color_format[1], 115u);
+	PSM_EQ(uint32_t(key.blend[0].write_mask), 8u);
+	PSM_EQ(uint32_t(key.blend[1].write_mask), 0u);
+	PSM_CHECK(r.usage[last.Key()].levels == std::vector<std::string> {"sky"});
+	PSM_EQ(r.pipelines.size(), before + 2);
+	PSM_EQ(AddMergedPasses(r, listed), size_t {0}); // once
+	Records none;
+	PSM_EQ(AddMergedPasses(none, 5), size_t {0});
+}
+
 // A clip space of -1 to 1 is corrected in the vertex stage.
 PSM_TEST(a_clip_space_of_minus_one_names_the_fixed_vertex_stage) {
 	auto  f     = List();

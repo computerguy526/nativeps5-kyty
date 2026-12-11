@@ -245,5 +245,40 @@ PSM_TEST(image_clear_in_metadata) {
 	}
 }
 
+// Draws with fewer targets than those before and after them (colour alone between draws with depth): they are drawn in
+// the same pass, or, while the pipeline for that is not built and the one for a pass of their own is, in their own.
+// Each write mask is another pipeline, which the first submission builds for a pass of its own only.
+PSM_TEST(draws_with_fewer_targets) {
+	CONF_START();
+	const Scene t;
+	for (uint32_t mask = 1; mask < 16; mask++) {
+		Cmd alone;
+		Colour(alone, t);
+		alone.Cx(Pm4::CB_TARGET_MASK, mask);
+		Fill(alone, {{0, 0, 0, 1}});
+		(void)Render(alone, t.colour, nullptr);
+		Cmd c;
+		Colour(c, t);
+		c.Depth(t.z, N, N, 7, true, true, 0.0f); // cleared
+		Fill(c, {{0, 0, 0, 1}}, 0.0f);
+		c.Depth(t.z, N, N, 7, true);
+		Half(c, 0);
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+		Colour(c, t);
+		c.Cx(Pm4::DB_Z_INFO, 0u);
+		c.Cx(Pm4::DB_DEPTH_CONTROL, 0u);
+		c.Cx(Pm4::CB_TARGET_MASK, mask);
+		c.Scissor(0, 0, N, N / 2);
+		Fill(c, {{1, 1, 1, 1}}); // the colour alone
+		Colour(c, t);
+		c.Depth(t.z, N, N, 4, false);
+		Fill(c, {{0, 1, 0, 1}}, 0.25f); // what is in front of the left half hides it there
+		const auto img = Render(c, t.colour, mask == 5 ? "draws_with_fewer_targets" : nullptr);
+		EXPECT_RECT(img, 0, 0, N / 2, N / 2, {{mask & 1u ? 1.0f : 0.0f, mask & 2u ? 1.0f : 0.0f, mask & 4u ? 1.0f : 0.0f, 1}});
+		EXPECT_RECT(img, 0, N / 2, N / 2, N, {{0, 0, 0, 1}});
+		EXPECT_RECT(img, N / 2, 0, N, N, {{0, 1, 0, 1}});
+	}
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

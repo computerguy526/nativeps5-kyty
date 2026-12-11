@@ -33,6 +33,16 @@ struct MatchStats {
 };
 MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved);
 
+// What this renderer's own sessions learned, in the list itself (its section MetalPipelines): pipelines of
+// the list's stages that the Vulkan renderer does not have, above all those of passes with more targets than
+// a draw has (psm_pass.h). Written by cache_tool harvest.
+//   AddLearned        they follow the list's own records. How many.
+//   AddMergedPasses   records[0, listed) are the list's pipelines, the others learned: which sets of targets
+//                     draws of which set were drawn in is learned from those, and every pipeline of such a
+//                     set follows with the larger one. How many.
+size_t AddLearned(const PipelineList::File& list, Records& records);
+size_t AddMergedPasses(Records& records, size_t listed);
+
 // Appends the list's records to `out`, the list's order kept.
 void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& stats);
 

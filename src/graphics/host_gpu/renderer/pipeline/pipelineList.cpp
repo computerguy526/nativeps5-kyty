@@ -584,6 +584,7 @@ std::vector<uint8_t> Encode(const File& file, int zstd_level) {
 	// Only lists that read code from data files carry the files section.
 	if (!file.files.empty()) sections.emplace_back(SectionId::Files, EncodeFiles(file.files));
 	if (!generated.empty()) sections.emplace_back(SectionId::GeneratedPipelines, EncodePipelines(generated));
+	for (const auto& [id, raw]: file.others) sections.emplace_back(static_cast<SectionId>(id), raw);
 	std::vector<uint8_t> out(FileMagic, FileMagic + sizeof(FileMagic));
 	Put<uint32_t>(out, FormatVersion);
 	Put<uint32_t>(out, static_cast<uint32_t>(std::size(sections)));
@@ -681,6 +682,12 @@ bool Decode(std::span<const uint8_t> bytes, File& file, std::string* error) {
 	if (const auto* files = find(SectionId::Files);
 	    files != nullptr && !DecodeFiles(*files, file.files)) {
 		return Fail(error, "malformed files section");
+	}
+	file.others.clear();
+	for (auto& [id, raw]: sections) {
+		if (id < static_cast<uint32_t>(SectionId::Info) || id > static_cast<uint32_t>(SectionId::GeneratedPipelines)) {
+			file.others.emplace_back(id, std::move(raw));
+		}
 	}
 	for (const auto& shader: file.shaders) {
 		if (static_cast<uint32_t>(shader.file) > file.files.size())

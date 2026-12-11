@@ -62,6 +62,9 @@ struct ActivePass {
 // attachments of it (same texture, level, layer; the rest of the attachments stay bound with write
 // mask 0), otherwise a new pass. The reference is valid until the next call.
 const ActivePass& BeginOrContinue(const PassInfo& pass);
+// The same in a pass of its own, with the draw's own targets only: the pipeline for the larger set is not
+// built yet, the one for this set is.
+const ActivePass& BeginApart(const PassInfo& pass);
 
 // Ends the open pass, if any. psm_device calls it before any other encoder and before a commit.
 void EndPass(EndReason reason);

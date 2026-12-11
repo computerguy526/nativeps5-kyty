@@ -109,6 +109,7 @@ struct Records {
 [[nodiscard]] std::vector<uint8_t> EncodeUses(uint64_t key, uint64_t uses);
 void                               DecodeRecords(std::span<const uint8_t> bytes, Records& out);
 [[nodiscard]] bool                 ReadRecords(const std::filesystem::path& path, Records& out);
+[[nodiscard]] std::vector<uint8_t> EncodeRecords(const Records& records); // all of them
 // A journal or list file with these records (temporary file + rename).
 bool WriteRecords(const std::filesystem::path& path, const Records& records);
 

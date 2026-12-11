@@ -312,7 +312,7 @@ void PerfLine() {
 	             "[psm] perf: fps=%.1f draws=%.1f dispatches=%.1f passes=%.1f commits=%.1f "
 	             "waits=%.2f cp_ms=%.2f encode_ms=%.2f gpu_ms=%.2f wall_ms=%.2f skipped=%.1f "
 	             "unsupported_draws=%.1f no_target=%.1f pipelines=%llu unsupported_total=%llu "
-	             "draw_ms=%.2f dispatch_ms=%.2f left_out=%.1f\n",
+	             "draw_ms=%.2f dispatch_ms=%.2f left_out=%.1f apart=%.1f\n",
 	             1000.0 / wall_ms, draw.draws / f,
 	             static_cast<double>(compute.dispatches - prev_compute.dispatches) / f,
 	             static_cast<double>(pass.passes - prev_pass.passes) / f, commits / f, waits / f,
@@ -321,7 +321,7 @@ void PerfLine() {
 	             static_cast<unsigned long long>(draw.pipelines_created),
 	             static_cast<unsigned long long>(g_unsupported_total.load()),
 	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f,
-	             (draw.query_only + draw.switched_off) / f);
+	             (draw.query_only + draw.switched_off) / f, draw.apart / f);
 	{
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();

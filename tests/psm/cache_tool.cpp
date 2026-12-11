@@ -181,6 +181,7 @@ static int Passes(const Records& live, const Records& list) {
 	for (const auto& p: list.pipelines) {
 		PipelineKey k;
 		if (!DecodeState(p.state, k)) continue;
+		k.fragment_key = p.fragment;
 		sets[targets_of(k)]++;
 		known[{guest[p.vertex], guest[p.fragment]}].push_back(k);
 	}
@@ -192,6 +193,7 @@ static int Passes(const Records& live, const Records& list) {
 		PipelineKey k;
 		const auto  it = known.find({guest[p.vertex], guest[p.fragment]});
 		if (it == known.end() || !DecodeState(p.state, k)) continue;
+		k.fragment_key   = p.fragment;
 		const auto t     = targets_of(k);
 		const auto state = EncodeState(k);
 		bool       has = false, sub = false, other = false;
@@ -236,6 +238,136 @@ static int Passes(const Records& live, const Records& list) {
 	            "%zu of them with a set the list has; every pipeline with every larger set: %zu more than %zu\n",
 	            sets.size(), merged, writes, named, added, list.pipelines.size());
 	return 0;
+}
+
+// What sessions' journals have and a list does not, into the list (psm_cache_list.h AddLearned): pipelines of
+// its stages. dir: the list through psm_list_corpus (its records, and what its stages are called in a session).
+static int Harvest(const char* out_path, const char* in_path, const std::string& dir, std::span<char*> journals) {
+	std::ifstream        in(in_path, std::ios::binary);
+	std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};
+	PipelineList::File   file;
+	std::string          error;
+	Records              list, learned;
+	if (!PipelineList::Decode(bytes, file, &error) || !Load((dir + "/list.psm").c_str(), list)) {
+		std::fprintf(stderr, "%s: %s\n", in_path, error.c_str());
+		return 1;
+	}
+	constexpr auto section = static_cast<uint32_t>(PipelineList::SectionId::MetalPipelines);
+	for (const auto& [id, raw]: file.others) {
+		if (id == section) DecodeRecords(raw, learned);
+	}
+	const auto before = learned.pipelines.size();
+	std::erase_if(file.others, [](const auto& s) { return s.first == section; });
+	std::map<uint64_t, uint64_t> name; // a session's name of a guest shader -> the list's
+	std::ifstream                index(dir + "/index.tsv");
+	for (std::string line; std::getline(index, line);) {
+		std::vector<std::string> f;
+		for (size_t at = 0, end = 0; end != std::string::npos; at = end + 1) f.push_back(line.substr(at, (end = line.find('\t', at)) - at));
+		if (f.size() < 6 || f[4] == "-") continue;
+		const auto theirs = std::stoull(f[0], nullptr, 16), mine = std::stoull(f[4], nullptr, 16);
+		if (theirs == mine) name[mine] = theirs;
+		else name.emplace(mine, theirs);
+	}
+	// The list's vertex formats: by vertex stage, attribute and what it is with a fourth component.
+	const auto wide = [](uint32_t f) { return f >= 2 && f <= 26 && f % 3 == 2 ? f + 1 : f; };
+	std::map<std::tuple<uint64_t, size_t, uint32_t>, uint8_t> formats;
+	for (const auto& p: list.pipelines) {
+		const auto  s = list.shader_index.find(p.vertex);
+		PipelineKey key;
+		if (s == list.shader_index.end() || !DecodeState(p.state, key)) continue;
+		for (size_t i = 0; i < PipelineKey::MaxAttributes; i++) {
+			if (const auto f = key.attributes[i].format; f != 0) formats[{list.shaders[s->second].guest, i, wide(f)}] = f;
+		}
+	}
+	const char*                     names[] {"?", "vs", "ps", "?", "cs", "ms"};
+	std::map<std::string, size_t>   left;
+	size_t                          seen = 0, known = 0, pushes = 0;
+	// A stage the list has for draws with other push data (a pixel stage for mesh draws only, say): once more.
+	const auto by_push = [&](const ShaderRecord& r) {
+		const auto count = file.permutations.size();
+		for (size_t i = 0; i < count; i++) {
+			const auto& s = file.shaders[file.permutations[i].shader];
+			if (s.hash != r.program || s.stage != r.stage) continue;
+			for (uint32_t push = 0; push <= 40; push++) {
+				if (GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base, push, s.static_state,
+				                file.permutations[i].specialization) != r.guest) continue;
+				auto more             = file.permutations[i];
+				more.push_data_cursor = push;
+				file.permutations.push_back(std::move(more));
+				name[r.guest] = r.guest;
+				pushes++;
+				return true;
+			}
+		}
+		return false;
+	};
+	for (const char* path: journals) {
+		Records live;
+		if (!Load(path, live)) return 1;
+		for (const auto& p: live.pipelines) {
+			seen++;
+			ShaderRecord stages[2];
+			std::string  why;
+			for (int i = 0; i < 2; i++) {
+				const auto key = i == 0 ? p.vertex : p.fragment;
+				if (key == 0) continue;
+				const auto s = live.shader_index.find(key);
+				if (s == live.shader_index.end()) {
+					why = "a stage the journal has not";
+					continue;
+				}
+				stages[i] = live.shaders[s->second];
+				auto n    = name.find(stages[i].guest);
+				if (n == name.end() && by_push(stages[i])) n = name.find(stages[i].guest);
+				if (n == name.end()) {
+					char text[64];
+					std::snprintf(text, sizeof(text), "%s %016" PRIx64 " in a form the list has not", names[std::min(stages[i].stage, 5u)], stages[i].program);
+					why = text;
+					continue;
+				}
+				stages[i].guest   = n->second;
+				stages[i].missing = 0; // (found out when it is built)
+			}
+			PipelineKey key;
+			if (!DecodeState(p.state, key)) why = "a state that cannot be read";
+			key.fragment_key = p.fragment; // (without one nothing is blended)
+			for (size_t i = 0; why.empty() && i < PipelineKey::MaxAttributes; i++) {
+				// (A journal from before psm_vbuf's rule may have three components where it is four now: as in the
+				// list's other pipelines of the same vertex stage.)
+				auto& a = key.attributes[i];
+				if (const auto f = formats.find({stages[0].guest, i, wide(a.format)}); f != formats.end()) a.format = f->second;
+			}
+			if (!why.empty()) {
+				left[why]++;
+				continue;
+			}
+			PipelineRecord record;
+			record.vertex   = stages[0].Key();
+			record.fragment = p.fragment != 0 ? stages[1].Key() : 0;
+			record.state    = EncodeState(key);
+			if (list.pipeline_index.contains(record.Key())) {
+				known++;
+				continue;
+			}
+			(void)learned.Add(stages[0]);
+			if (p.fragment != 0) (void)learned.Add(stages[1]);
+			(void)learned.Add(record);
+			if (const auto u = live.usage.find(p.Key()); u != live.usage.end()) {
+				auto& levels = learned.usage[record.Key()].levels;
+				for (const auto& level: u->second.levels) {
+					if (std::ranges::find(levels, level) == levels.end()) levels.push_back(level);
+				}
+			}
+		}
+	}
+	if (!learned.pipelines.empty()) file.others.emplace_back(section, EncodeRecords(learned));
+	const auto    result = PipelineList::Encode(file);
+	std::ofstream to(out_path, std::ios::binary | std::ios::trunc);
+	to.write(reinterpret_cast<const char*>(result.data()), static_cast<std::streamsize>(result.size()));
+	std::printf("%zu pipelines in the journals: %zu the list has, %zu new (%zu learned in all), %zu stages with other push data; %zu bytes -> %zu\n",
+	            seen, known, learned.pipelines.size() - before, learned.pipelines.size(), pushes, bytes.size(), result.size());
+	for (const auto& [why, n]: left) std::printf("  left: %4zu %s\n", n, why.c_str());
+	return to.good() ? 0 : 1;
 }
 
 // For each guest shader a session used that the list has in another form: which one of its inputs, set
@@ -448,6 +580,10 @@ int main(int argc, char** argv) {
 		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
 		return Passes(live, list);
 	}
-	std::fprintf(stderr, "cache_tool convert <out> <kyplst>... | merge <out> <in>... | show <in> [all] | coverage <live> <list>\n");
+	if (command == "harvest" && argc > 5) {
+		return Harvest(argv[2], argv[3], argv[4], {argv + 5, static_cast<size_t>(argc - 5)});
+	}
+	std::fprintf(stderr, "cache_tool convert <out> <kyplst>... | merge <out> <in>... | show <in> [all] | coverage <live> <list> | "
+	                     "harvest <out.kyplst> <in.kyplst> <psm_list_corpus dir> <journal>...\n");
 	return 2;
 }

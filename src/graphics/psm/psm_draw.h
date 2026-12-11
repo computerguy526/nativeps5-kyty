@@ -60,6 +60,7 @@ bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::S
 struct DrawCounters {
 	uint64_t draws             = 0; // encoded
 	uint64_t skipped_compiling = 0; // dropped while a pipeline compiles in the background
+	uint64_t apart             = 0; // in a pass of their own until the pipeline for a larger one is built
 	uint64_t unsupported       = 0;
 	uint64_t no_target         = 0; // nothing to draw into / no shader
 	uint64_t pipelines_created = 0;

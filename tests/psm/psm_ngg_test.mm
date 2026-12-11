@@ -148,6 +148,22 @@ PSM_TEST(a_large_mesh_loses_no_more_than_it_has_to) {
 	PSM_EQ(FitMesh(mesh, 100u * 32768u), 1u); // as small as it gets
 }
 
+// Metal counts a threadgroup's vertices in fours: 170 of 192 bytes are 33,024, not 32,640.
+PSM_TEST(a_mesh_s_vertices_count_in_fours) {
+	ShaderMeshInputInfo mesh;
+	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);
+	mesh.primitives_per_group = 18;
+	mesh.vertices_per_group   = 54;
+	mesh.max_vertices         = 170;
+	mesh.max_primitives       = 136;
+	PSM_EQ(MeshOutputBytes(mesh, 11), 33024u);
+	mesh.max_vertices = 192;
+	const auto bytes  = MeshOutputBytes(mesh, 11);
+	PSM_EQ(bytes, 36864u);
+	PSM_CHECK(ShrinkMesh(mesh, FitMesh(mesh, bytes)));
+	PSM_CHECK(MeshOutputBytes(mesh, 11) <= MaxMeshOutput);
+}
+
 PSM_TEST(mesh_record_twin_matches_the_cpu_path) {
 	ShaderMeshInputInfo mesh;
 	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);

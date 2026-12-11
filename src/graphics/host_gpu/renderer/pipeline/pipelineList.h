@@ -111,6 +111,9 @@ enum class SectionId : uint32_t {
 	// up to PipelineJournalStagesMax stages (optional). A reader without the section skips it and
 	// keeps the rest of the list; Decode appends them to File::pipelines.
 	GeneratedPipelines = 7,
+	// The direct-Metal renderer's own pipelines (graphics/psm/psm_cache_list.h): records of its journal,
+	// for stages of this list. This renderer skips it.
+	MetalPipelines = 1000,
 };
 
 // The file a shader's code is read from.
@@ -266,6 +269,8 @@ struct File {
 	std::vector<Permutation> permutations;
 	std::vector<Pipeline>    pipelines;
 	std::vector<std::string> files; // data files (CodeFile n >= 1 is files[n - 1])
+	// Sections this reader does not know (id, bytes): another renderer's. Kept when it is written again.
+	std::vector<std::pair<uint32_t, std::vector<uint8_t>>> others;
 };
 
 [[nodiscard]] std::vector<uint8_t> Encode(const File& file, int zstd_level = 19);

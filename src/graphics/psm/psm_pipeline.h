@@ -119,6 +119,9 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
                                              const ShaderModule* fragment, int64_t wait_ms,
                                              PipelineState& state);
 id<MTLDepthStencilState>   GetDepthStencilState(const DepthStencilKey& key);
+// Whether GetRenderPipeline has it without waiting (or for a list's, with Metal's cache on disk: within a
+// millisecond). The recording thread.
+[[nodiscard]] bool RenderPipelineBuilt(const PipelineKey& key);
 // Builds a pipeline that a draw will ask for (NormalizeKey's form, psm_cache_state.h), on this
 // thread; any thread. keep: it stays in memory for the draw (else in Metal's cache on disk only).
 // False: it failed.

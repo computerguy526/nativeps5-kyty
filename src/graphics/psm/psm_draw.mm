@@ -1612,7 +1612,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	key.fragment_key      = pixel_module != nullptr ? pixel_module->key : 0;
 	key.topology          = static_cast<uint8_t>(primitive.cls);
 	key.mesh              = mesh ? 1 : 0;
-	const auto pipeline_of = [&](const TargetFormats& formats, int64_t wait, PipelineState& state) {
+	const auto set_formats = [&](const TargetFormats& formats) {
 		for (uint32_t slot = 0; slot < 8; slot++) {
 			key.color_format[slot] = formats.color[slot];
 			key.blend[slot]        = {};
@@ -1634,6 +1634,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		key.samples           = formats.samples;
 		key.alpha_to_coverage =
 		    ps_active && key.samples > 1 && ctx.GetShaderRegisters().AlphaToMask() ? 1 : 0;
+	};
+	const auto pipeline_of = [&](const TargetFormats& formats, int64_t wait, PipelineState& state) {
+		set_formats(formats);
 		const auto                 begin    = NowNs();
 		id<MTLRenderPipelineState> pipeline = GetRenderPipeline(key, vertex_module, pixel_module,
 		                                                        wait, state);
@@ -1747,6 +1750,22 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
 	profile.Mark(Lap::Pass);
+	id<MTLRenderPipelineState> pipeline = nil;
+	// In a pass with more targets than its own, which asks for another pipeline: while that one is not built and
+	// the one for its own targets is (a list has it), it takes a pass of its own instead of waiting. The same if
+	// Metal has no pipeline for the larger set. NPS5_PSM_APART=0: never.
+	static const bool apart = EnvBool("NPS5_PSM_APART", true);
+	if (apart && encoder != nil && !pass.no_targets &&
+	    (active.color_mask != pass.color_mask || active.has_depth != pass.depth.bound || active.has_stencil != pass.depth.has_stencil)) {
+		pipeline = pipeline_of(active.formats, 0, state);
+		if (pipeline == nil) [[unlikely]] {
+			set_formats(pass.formats);
+			if (state == PipelineState::Failed || RenderPipelineBuilt(key)) {
+				encoder = BeginApart(pass).encoder; // (`active` is that pass now)
+				d.counters.apart++;
+			}
+		}
+	}
 	if (encoder == nil) {
 		d.counters.no_target++;
 		return true;
@@ -1756,7 +1775,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		es        = EncoderState {};
 		es.serial = active.serial;
 	}
-	id<MTLRenderPipelineState> pipeline = pipeline_of(active.formats, wait_ms(), state);
+	if (pipeline == nil) {
+		pipeline = pipeline_of(active.formats, wait_ms(), state);
+	}
 	if (pipeline == nil) {
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;

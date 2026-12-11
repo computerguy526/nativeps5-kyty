@@ -408,7 +408,7 @@ bool ReadRecords(const std::filesystem::path& path, Records& out) {
 	return true;
 }
 
-bool WriteRecords(const std::filesystem::path& path, const Records& records) {
+std::vector<uint8_t> EncodeRecords(const Records& records) {
 	std::vector<uint8_t> bytes;
 	std::string          level;
 	const auto           append = [&](const std::vector<uint8_t>& b) { bytes.insert(bytes.end(), b.begin(), b.end()); };
@@ -438,6 +438,11 @@ bool WriteRecords(const std::filesystem::path& path, const Records& records) {
 	for (const auto& [key, count]: uses) {
 		append(EncodeUses(key, count));
 	}
+	return bytes;
+}
+
+bool WriteRecords(const std::filesystem::path& path, const Records& records) {
+	const auto bytes = EncodeRecords(records);
 	return WriteWhole(path, bytes.data(), bytes.size(), true);
 }
 

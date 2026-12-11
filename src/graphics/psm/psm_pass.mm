@@ -63,6 +63,7 @@ struct Follow {
 };
 
 OpenPass     g_pass;
+bool         g_apart = false; // BeginApart: no larger set
 PassCounters g_counters;
 EndReason    g_pending_reason = EndReason::Other;
 
@@ -684,7 +685,7 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	const bool again     = targets == g_last_key;
 	g_last_key           = targets;
 	static PassInfo planned;
-	const bool predicted = PredictPass(pass, key, planned);
+	const bool predicted = !g_apart && PredictPass(pass, key, planned);
 	g_sampled_count      = 0;
 	if (!g_vertex_waits.empty()) [[unlikely]] {
 		if (const auto it = g_vertex_waits.find(targets);
@@ -710,6 +711,17 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	g_pass.predicted     = predicted;
 	MarkDraw(pass);
 	return g_pass.active;
+}
+
+const ActivePass& BeginApart(const PassInfo& pass) {
+	if (g_pass.open) {
+		g_pass.extra_used = true; // (a prediction is not to blame)
+		EndPass(EndReason::Targets);
+	}
+	g_apart            = true;
+	const auto& active = BeginOrContinue(pass);
+	g_apart            = false;
+	return active;
 }
 
 void EndPass(EndReason reason) {

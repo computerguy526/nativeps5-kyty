@@ -39,8 +39,15 @@ bool FinishMeshStage(ShaderVertexInputInfo& info) {
 	return true;
 }
 
+namespace {
+// (Metal counts vertices in fours.)
+uint32_t Fours(uint32_t vertices) {
+	return (vertices + 3u) & ~3u;
+}
+} // namespace
+
 uint32_t MeshOutputBytes(const ShaderMeshInputInfo& mesh, uint32_t vectors) {
-	return mesh.max_vertices * 16u * (vectors + 1u);
+	return Fours(mesh.max_vertices) * 16u * (vectors + 1u);
 }
 
 namespace {
@@ -61,7 +68,7 @@ uint32_t FitMesh(const ShaderMeshInputInfo& mesh, uint64_t bytes) {
 		return mesh.primitives_per_group / 2u;
 	}
 	for (uint32_t primitives = mesh.primitives_per_group - 1u; primitives > 1; primitives--) {
-		if (SharedVertices(mesh, primitives) * bytes <= uint64_t {MaxMeshOutput} * mesh.max_vertices) {
+		if (Fours(SharedVertices(mesh, primitives)) * bytes <= uint64_t {MaxMeshOutput} * Fours(mesh.max_vertices)) {
 			return primitives;
 		}
 	}

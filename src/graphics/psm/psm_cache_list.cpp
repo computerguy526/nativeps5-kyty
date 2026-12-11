@@ -8,12 +8,14 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -267,6 +269,114 @@ MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved
 		stats.pipelines += changed ? 1 : 0;
 	}
 	return stats;
+}
+
+size_t AddLearned(const PipelineList::File& list, Records& records) {
+	const auto before = records.pipelines.size();
+	for (const auto& [id, bytes]: list.others) {
+		if (id == static_cast<uint32_t>(PipelineList::SectionId::MetalPipelines)) {
+			Records learned;
+			DecodeRecords(bytes, learned);
+			records.Merge(learned);
+		}
+	}
+	return records.pipelines.size() - before;
+}
+
+namespace {
+
+// The formats of a pass: colours, depth, stencil; samples.
+using Targets = std::array<uint32_t, 11>;
+Targets TargetsOf(const PipelineKey& key) {
+	Targets t {};
+	std::copy(std::begin(key.color_format), std::end(key.color_format), t.begin());
+	t[8]  = key.depth_format;
+	t[9]  = key.stencil_format;
+	t[10] = key.samples;
+	return t;
+}
+
+// `b` has all targets of `a`, and others.
+bool IsLarger(const Targets& a, const Targets& b) {
+	for (size_t i = 0; i < 10; i++) {
+		if (a[i] != 0 && a[i] != b[i]) {
+			return false;
+		}
+	}
+	return a[10] == b[10] && a != b;
+}
+
+// The key of a draw in a pass with these targets: it writes none of the others.
+PipelineKey WithTargets(PipelineKey key, const Targets& t) {
+	for (size_t i = 0; i < 8; i++) {
+		if (key.color_format[i] != t[i]) {
+			key.color_format[i] = t[i];
+			key.blend[i]        = {};
+		}
+	}
+	key.depth_format   = t[8];
+	key.stencil_format = t[9];
+	return key;
+}
+
+} // namespace
+
+size_t AddMergedPasses(Records& records, size_t listed) {
+	const auto total = records.pipelines.size();
+	listed           = std::min(listed, total);
+	// (Stages by what they are made from: a learned record's pixel stage may name inputs that it misses.)
+	using Stages        = std::array<uint64_t, 4>;
+	const auto stage_of = [&](uint64_t key, Stages& out, size_t at) {
+		if (const auto it = records.shader_index.find(key); it != records.shader_index.end()) {
+			out[at]     = records.shaders[it->second].guest;
+			out[at + 1] = records.shaders[it->second].variant;
+		}
+	};
+	const auto stages_of = [&](const PipelineRecord& p) {
+		Stages out {};
+		stage_of(p.vertex, out, 0);
+		stage_of(p.fragment, out, 2);
+		return out;
+	};
+	std::map<Stages, std::vector<size_t>>  own; // the list's
+	std::vector<PipelineKey>               keys(total);
+	std::vector<bool>                      good(total);
+	for (size_t i = 0; i < total; i++) {
+		good[i] = DecodeState(records.pipelines[i].state, keys[i]);
+		keys[i].fragment_key = records.pipelines[i].fragment; // (without one nothing is blended)
+		if (good[i] && i < listed) {
+			own[stages_of(records.pipelines[i])].push_back(i);
+		}
+	}
+	std::set<std::pair<Targets, Targets>> pairs;
+	for (size_t i = listed; i < total; i++) {
+		const auto it = good[i] ? own.find(stages_of(records.pipelines[i])) : own.end();
+		if (it == own.end()) {
+			continue;
+		}
+		for (const auto k: it->second) {
+			const auto small = TargetsOf(keys[k]), large = TargetsOf(keys[i]);
+			if (IsLarger(small, large) && EncodeState(WithTargets(keys[k], large)) == EncodeState(keys[i])) {
+				pairs.emplace(small, large);
+			}
+		}
+	}
+	for (size_t i = 0; i < listed; i++) {
+		if (!good[i]) {
+			continue;
+		}
+		const auto small = TargetsOf(keys[i]);
+		for (auto it = pairs.lower_bound({small, Targets {}}); it != pairs.end() && it->first == small; ++it) {
+			auto       record = records.pipelines[i];
+			const auto from   = records.usage.find(record.Key());
+			const auto levels = from != records.usage.end() ? from->second.levels : std::vector<std::string> {};
+			record.state      = EncodeState(WithTargets(keys[i], it->second));
+			if (records.Add(record) && !levels.empty()) {
+				records.usage[record.Key()].levels = levels;
+			}
+		}
+	}
+	return records.pipelines.size() - total;
 }
 
 StateResult StateFromVulkan(std::span<const uint32_t> words, uint32_t snapshot_words, PipelineKey& out) {

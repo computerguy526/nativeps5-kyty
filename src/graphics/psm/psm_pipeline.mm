@@ -555,6 +555,19 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 	return state == PipelineState::Ready ? slot->pipeline : nil;
 }
 
+bool RenderPipelineBuilt(const PipelineKey& key) {
+	auto& s = S();
+	if (const auto it = s.pipelines.find(key); it != s.pipelines.end()) {
+		return it->second->state.load(std::memory_order_acquire) == PipelineState::Ready;
+	}
+	const PipelineKey normal = Cache::NormalizeKey(key);
+	std::lock_guard   lock(s.normal_mutex);
+	if (const auto it = s.normal.find(normal); it != s.normal.end()) {
+		return it->second->state.load(std::memory_order_acquire) == PipelineState::Ready;
+	}
+	return s.warm.contains(normal);
+}
+
 id<MTLDepthStencilState> GetDepthStencilState(const DepthStencilKey& key) {
 	auto& slot = S().depth_stencil[key];
 	if (slot == nil) {
