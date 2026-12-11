@@ -89,6 +89,11 @@ public:
 	explicit UeAdapter(const UeSettings& settings): m(settings) {}
 
 	[[nodiscard]] const UeSettings& Settings() const { return m; }
+	// Another mode, between two frames. (The title's passes run until some frames were scaled again.)
+	void SetMode(MetalFx::Mode mode) {
+		m.mode    = mode;
+		m_healthy = 0;
+	}
 
 	// fsr30: whether a dispatch of this program may belong to the upscaler without a block of its
 	// own (the passes share one block a frame).

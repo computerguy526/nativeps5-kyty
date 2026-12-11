@@ -498,6 +498,7 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 			const double from = start > g_gpu_last_end ? start : g_gpu_last_end;
 			if (end > from) {
 				g_gpu_busy_ns.fetch_add(static_cast<uint64_t>((end - from) * 1e9));
+				g_counters.gpu_busy_ns.fetch_add(static_cast<uint64_t>((end - from) * 1e9), std::memory_order_relaxed);
 				g_gpu_last_end = end;
 			}
 		}
@@ -951,6 +952,9 @@ void PresentTexture(id<MTLTexture> texture) {
 	NoteTextureUsed(texture);
 	g.presents++;
 	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
+	if (texture != nil) {
+		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
+	}
 	Cache::FollowScene();
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {
@@ -1004,6 +1008,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	Sync::BoundFrames();
 	DumpFrame(texture);
 	DrawFrameEnd();
+	Upscale::FrameEnd();
 	Messages::FrameEnd();
 	TextureFrameEnd();
 	ClearLogFrame();

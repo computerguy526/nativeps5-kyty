@@ -142,7 +142,59 @@ PSM_TEST(the_rate_is_of_the_last_half_second) {
 	PSM_CHECK(speed.Update(145, 11.5));
 	PSM_NEAR(speed.fps, 30.0, 1e-9);
 	speed.Reset();
-	PSM_CHECK(!speed.Update(1000, 60.0));
+	PSM_CHECK(!speed.Update(1000, 60.0, 5'000'000'000ull));
+	PSM_CHECK(speed.Update(1020, 60.5, 5'400'000'000ull)); // 20 frames, 400 ms of the GPU
+	PSM_NEAR(speed.fps, 40.0, 1e-9);
+	PSM_NEAR(speed.gpu_ms, 20.0, 1e-9);
+	PSM_CHECK(speed.Update(1020, 61.5, 5'400'000'000ull) && speed.fps == 0 && speed.gpu_ms == 0); // none
+}
+
+PSM_TEST(the_overlay_s_text) {
+	Messages::Numbers n;
+	const auto        text = [&n](bool details, size_t line) {
+		Messages::View view;
+		Messages::SpeedText(view, n, details);
+		return std::string(view.speed[line]);
+	};
+	PSM_CHECK(text(true, 0) == "Waiting for frames" && text(true, 1).empty());
+	n.fps     = 40;
+	n.gpu_ms  = 20;
+	n.memory  = 9ull << 30u;
+	n.picture = 3840ull << 32u | 2160u;
+	n.window  = 2560ull << 32u | 1440u;
+	PSM_CHECK(text(false, 0) == "40.0 fps   25.0 ms" && text(false, 1).empty());
+	PSM_CHECK(text(true, 1) == "GPU 20.0 ms a frame, busy 80 %");
+	PSM_CHECK(text(true, 2) == "Memory 9.0 GB");
+	n.limit = 17ull << 30u;
+	PSM_CHECK(text(true, 2) == "Memory 9.0 of 17.0 GB");
+	PSM_CHECK(text(true, 3) == "Picture 3840x2160, window 2560x1440");
+	n.gpu_ms = 26;
+	PSM_CHECK(text(true, 1) == "GPU 26.0 ms a frame, busy 100 %");
+	auto*          root = Root();
+	Messages::View view;
+	Messages::SpeedText(view, n, true);
+	Messages::Show(root, view);
+	PSM_EQ(root.sublayers.count, NSUInteger {2});
+	PSM_EQ(root.sublayers[1].sublayers.count, NSUInteger {5});
+}
+
+PSM_TEST(a_trophy_has_its_picture) {
+	auto*          root = Root();
+	Messages::View view;
+	std::strcpy(view.trophy[0], "Gold trophy earned");
+	std::strcpy(view.trophy[1], "A name");
+	Messages::Show(root, view);
+	const auto without = root.sublayers[1].frame;
+	auto*      icon    = [[NSImage alloc] initWithSize:NSMakeSize(64, 64)];
+	view.trophy_icon   = (__bridge const void*)icon;
+	Messages::Show(root, view);
+	auto* box = root.sublayers[1];
+	PSM_EQ(box.sublayers.count, NSUInteger {3});
+	const auto picture = box.sublayers[2].frame, text = box.sublayers[0].frame;
+	PSM_CHECK(box.sublayers[2].contents == icon && [TextOf(box, 1) isEqualToString:@"A name"]);
+	PSM_CHECK(CGRectGetMaxX(picture) < CGRectGetMinX(text) && picture.size.width > 20);
+	PSM_CHECK(CGRectGetMinY(picture) > 0 && CGRectGetMaxY(picture) < box.bounds.size.height);
+	PSM_CHECK(box.frame.size.width > without.size.width && CGRectGetMaxX(box.frame) < 1280);
 }
 
 PSM_TEST(f2_and_a_trophy_do_not_need_a_window) {

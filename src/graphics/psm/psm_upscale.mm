@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -594,45 +595,57 @@ static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSna
 	Report(s);
 }
 
-void Init() {
-	if (g_state != nullptr) {
-		return;
-	}
+// The mode: KYTY_METALFX's, then the menu's. (The menu asks for it before the device is there, too.)
+static std::atomic<MetalFx::Mode>& ModeNow() {
+	static std::atomic<MetalFx::Mode> mode {MetalFx::ParseUpscaleMode(std::getenv("KYTY_METALFX"))};
+	return mode;
+}
+static std::atomic<bool> g_mode_changed {false}, g_forget {false}; // what FrameEnd has to do
+
+// Everything the words and this mode ask for; the recording thread, between two frames.
+static void Start(MetalFx::Mode mode) {
 	const auto get      = [](const char* name) { return std::getenv(name); };
-	const auto settings = ParseUeSettings(get);
+	auto       settings = ParseUeSettings(get);
+	settings.mode       = mode;
 	uint64_t   hash     = 0;
 	int        index    = -1;
 	const bool pass     = settings.mode != MetalFx::Mode::Off && ParseInputPass(std::getenv("KYTY_METALFX_PASS"), hash, index);
 	const auto sharp  = Sharpen::ParseConfig(std::getenv("KYTY_SHARPEN"));
 	// A title's own upscale pass, unless another one is named.
 	const bool titles = !pass && !settings.log && (settings.mode != MetalFx::Mode::Off || sharp.on);
-	if (!settings.log && !pass && !titles) {
-		return;
+	if (g_state == nullptr) {
+		if (!settings.log && !pass && !titles) {
+			return;
+		}
+		const Scaler::Order order {.blit_begin    = Sync::OnBlitEncoderBegin,
+		                           .blit_end      = Sync::OnBlitEncoderEnd,
+		                           .compute_begin = Sync::OnComputeEncoderBegin,
+		                           .compute_end   = Sync::OnComputeEncoderEnd,
+		                           .render_begin  = Sync::OnRenderEncoderBegin,
+		                           .render_end    = Sync::OnRenderEncoderEnd};
+		Scaler::Init(Device(), order);
+		g_state          = new State(settings);
+		g_state->sharpen = sharp.on ? sharp.strength : 0.0f;
+		if (settings.log) {
+			Compute::SetDispatchHook(OnDispatch);
+		}
 	}
-	const Scaler::Order order {.blit_begin    = Sync::OnBlitEncoderBegin,
-	                           .blit_end      = Sync::OnBlitEncoderEnd,
-	                           .compute_begin = Sync::OnComputeEncoderBegin,
-	                           .compute_end   = Sync::OnComputeEncoderEnd,
-	                           .render_begin  = Sync::OnRenderEncoderBegin,
-	                           .render_end    = Sync::OnRenderEncoderEnd};
-	Scaler::Init(Device(), order);
-	g_state          = new State(settings);
-	g_state->sharpen = sharp.on ? sharp.strength : 0.0f;
+	auto& s     = *g_state;
+	s.adapter.SetMode(mode);
+	s.history.Reset();
+	s.input_ref = {};
+	s.pending   = false;
+	s.titles    = titles;
 	if (titles) {
-		g_state->title  = ParseTitlePass(std::getenv("KYTY_METALFX_PASS"));
-		g_state->titles = true;
-		g_draws         = true;
+		s.title = ParseTitlePass(std::getenv("KYTY_METALFX_PASS"));
 	}
-	if (settings.log) {
-		Compute::SetDispatchHook(OnDispatch);
-	}
-	if (pass && Scaler::SupportsSpatial()) {
-		g_state->input       = true;
-		g_state->input_hash  = hash;
-		g_state->input_index = index;
-		g_draws              = true;
+	s.input = pass && Scaler::SupportsSpatial();
+	if (s.input) {
+		s.input_hash  = hash;
+		s.input_index = index;
 		SetImageHook(OnImage);
 	}
+	g_draws = s.titles || s.input;
 	PSM_LOG("metalfx: mode %s, title upscaler %s%s, input pass %016llx, sharpen %.2f, widest input %u "
 	        "(temporal %s, spatial %s on this GPU)",
 	        settings.mode == MetalFx::Mode::Temporal  ? "temporal"
@@ -643,6 +656,22 @@ void Init() {
 	        static_cast<unsigned long long>(g_state->input ? hash : 0),
 	        static_cast<double>(g_state->sharpen), settings.max_in_w,
 	        Scaler::SupportsTemporal() ? "yes" : "NO", Scaler::SupportsSpatial() ? "yes" : "NO");
+}
+
+void Init() {
+	if (g_state == nullptr) {
+		g_mode_changed.store(false);
+		Start(ModeNow().load());
+	}
+}
+
+void FrameEnd() {
+	if (g_mode_changed.load(std::memory_order_relaxed) && g_mode_changed.exchange(false)) {
+		Start(ModeNow().load());
+	}
+	if (g_forget.load(std::memory_order_relaxed) && g_forget.exchange(false) && g_state != nullptr) {
+		g_state->history.Reset();
+	}
 }
 
 int FormatStats(char* out, int size) {
@@ -660,3 +689,28 @@ int FormatStats(char* out, int size) {
 }
 
 } // namespace Libs::Graphics::Psm::Upscale
+
+// The menu's calls (host_gpu/renderer/metalfx.h); any thread.
+namespace Libs::Graphics::MetalFx {
+
+Mode GetUpscaleMode() {
+	return Psm::Upscale::ModeNow().load();
+}
+void SetUpscaleMode(Mode mode) {
+	if (Psm::Upscale::ModeNow().exchange(mode) != mode) {
+		Psm::Upscale::g_mode_changed.store(true);
+	}
+}
+void ResetHistory() {
+	Psm::Upscale::g_forget.store(true);
+}
+bool FrameGenEnabled() {
+	return false;
+}
+void SetFrameGenEnabled(bool enabled) {
+	if (enabled) {
+		PSM_LOG("metalfx: frame generation is not in this renderer");
+	}
+}
+
+} // namespace Libs::Graphics::MetalFx

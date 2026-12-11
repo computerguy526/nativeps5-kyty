@@ -50,5 +50,30 @@ PSM_TEST(upscale_leaves_other_sizes_alone) {
 	EXPECT_ALL(Pass(128, 72, 128, 72, "upscale_same_size"), {{0, 1, 0, 1}});
 }
 
+// The menu's entries, while the game runs: off, the pass draws; on again, MetalFX does. From the next frame on.
+PSM_TEST(upscale_follows_the_menu) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto set   = reinterpret_cast<void (*)(uint8_t)>(Symbol("_ZN4Libs8Graphics7MetalFx14SetUpscaleModeENS1_4ModeE"));
+	const auto get   = reinterpret_cast<uint8_t (*)()>(Symbol("_ZN4Libs8Graphics7MetalFx14GetUpscaleModeEv"));
+	const auto frame = reinterpret_cast<void (*)()>(Symbol("_ZN4Libs8Graphics3Psm7Upscale8FrameEndEv"));
+	PSM_CHECK(set != nullptr && get != nullptr && frame != nullptr);
+	if (set == nullptr || get == nullptr || frame == nullptr) return;
+	const auto scaled = [](const Image& img) { return !NearPixel(img.At(40, 70), {{0, 1, 0, 1}}, 0.01f); };
+	PSM_EQ(get(), 1);
+	if (!scaled(Pass(128, 72, 256, 144, nullptr))) { // this GPU has no MetalFX
+		PsmTest::Skipped() = true;
+		return;
+	}
+	set(0);
+	PSM_EQ(get(), 0);
+	frame();
+	EXPECT_ALL(Pass(128, 72, 256, 144, nullptr), {{0, 1, 0, 1}});
+	set(1);
+	frame();
+	PSM_CHECK(scaled(Pass(128, 72, 256, 144, nullptr)));
+	PSM_EQ(get(), 1);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
