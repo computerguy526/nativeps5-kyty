@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
@@ -31,6 +32,7 @@
 #include "graphics/psm/psm_vbuf.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -312,7 +314,9 @@ struct DrawJob {
 	const Program*        vertex      = nullptr;
 	const Program*        pixel       = nullptr;
 	uint64_t              vertex_hash = 0;
+	uint64_t              programs    = 0; // a key of both stages' guest programs
 	bool                  ps_active   = false;
+	bool                  query_only  = false; // NPS5_PSM_QUERY_SKIP=2: it would have been left out
 	// A queued draw's own copies (psm_stage.h).
 	uint32_t       barriers = 0; // Sync::BarrierKinds (bits) before it
 	DrawArgs       args;
@@ -332,6 +336,7 @@ struct DrawState {
 	std::mutex                             large_mutex;
 	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
 	std::atomic<bool>                      large_any {false}; // large_meshes holds one
+	KnownPrograms                          query_programs; // write no memory (NPS5_PSM_QUERY_SKIP)
 	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
 	uint64_t              frame = 0;
 	bool                  initialized = false;
@@ -609,6 +614,9 @@ void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const 
 bool DrawLogTake(const DrawState& d) {
 	static int64_t       left  = EnvInt("NPS5_PSM_DRAWLOG", 0);
 	static const int64_t first = EnvInt("NPS5_PSM_DRAWLOG_FRAME", 0);
+	if (DumpBusy()) {
+		return true;
+	}
 	if (left <= 0 || static_cast<int64_t>(d.frame) < first) {
 		return false;
 	}
@@ -624,7 +632,7 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	const bool  ps          = job.ps_active;
 	const auto& pass        = job.pass;
 	const auto& vertex_info = job.vertex_info;
-	char   text[2048];
+	char   text[4096];
 	size_t at  = 0;
 	const auto add = [&](const char* format, auto... values) {
 		if (at < sizeof(text)) {
@@ -643,6 +651,43 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	                         ? d.pixel_slot.prep.program->info.shader_hash
 	                         : 0));
 	add(" %ux%u", active.width, active.height);
+	if (args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect) {
+		uint32_t w[5] {};
+		(void)Memory::Read(args.args_addr, w, sizeof(w));
+		add(" args %llx x%u/%u (%u %u %u %u %u) io %x", static_cast<ULL>(args.args_addr), args.max_count, args.stride,
+		    w[0], w[1], w[2], w[3], w[4], ucfg.GetIndexOffset());
+		if (DumpBusy()) {
+			const auto address = args.args_addr;
+			const auto serial  = active.serial;
+			[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+				uint32_t done[5] {};
+				(void)Memory::Read(address, done, sizeof(done));
+				PSM_LOG("drawdone p%llu args %llx (%u %u %u %u %u)", static_cast<unsigned long long>(serial),
+				        static_cast<unsigned long long>(address), done[0], done[1], done[2], done[3], done[4]);
+			}];
+		}
+	}
+	const auto user_words = [&](const char* name, const StagePrep& prep) {
+		add(" %s", name);
+		for (size_t i = 0; i < prep.resources.user_data.size() && i < 16; i++) {
+			add(" %x", prep.resources.user_data[i]);
+		}
+	};
+	if (DumpBusy() && d.vertex_slot.prep.program != nullptr) {
+		user_words("vu", d.vertex_slot.prep);
+	}
+	if (DumpBusy() && ps && d.pixel_slot.prep.program != nullptr) {
+		const auto& prep = d.pixel_slot.prep;
+		const auto& info = prep.program->info.info;
+		for (size_t i = 0; i < info.images.size() && i < prep.resources.images.size(); i++) {
+			if (info.images[i].written) {
+				auto       words = prep.resources.images[i].dwords;
+				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+				DumpDrawImage(ref.null ? nil : ref.texture);
+				add(" W%zu", i);
+			}
+		}
+	}
 	for (uint32_t i = 0; i < 8; i++) {
 		if (!pass.color[i].bound) {
 			continue;
@@ -660,6 +705,7 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 		    dc.z_enable ? 1 : 0, pass.depth.depth_write ? 1 : 0, dc.zfunc,
 		    pass.depth.depth_clear ? " CLR" : "",
 		    active.depth_clear_in_draw ? " clr-in-draw" : "", dc.stencil_enable ? 1 : 0);
+		add(" ht:%llx+%llx", static_cast<ULL>(pass.depth.meta.address), static_cast<ULL>(pass.depth.meta.size));
 	}
 	const auto& v = ctx.GetScreenViewport().viewports[0];
 	add(" vp %g,%g %gx%g z %g+%g", v.xoffset, v.yoffset, v.xscale, v.yscale, v.zoffset, v.zscale);
@@ -686,6 +732,20 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			    b.num_records, b.fetch_index, head[0], head[1], head[2]);
 		}
 	}
+	// A fullscreen draw's constants: the pixel stage's buffers.
+	if (ps && d.pixel_slot.prep.program != nullptr && args.index_count <= 6) {
+		const auto& buffers = d.pixel_slot.prep.resources.buffers;
+		for (size_t i = 0; i < buffers.size() && i < 8; i++) {
+			ShaderBufferResource resource;
+			std::memcpy(resource.fields, buffers[i].dwords.data(), 16);
+			float head[16] {};
+			(void)Memory::Read(resource.Base48(), head, sizeof(head));
+			add(" | pb%zu %llx %ux%u [", i, static_cast<ULL>(resource.Base48()), resource.Stride(),
+			    resource.NumRecords());
+			for (const float v: head) add("%.4g ", static_cast<double>(v));
+			add("%s", "]");
+		}
+	}
 	// The pixel stage's textures: address, guest format, size, mips.
 	if (ps && d.pixel_slot.prep.program != nullptr) {
 		const auto& images = d.pixel_slot.prep.resources.images;
@@ -695,6 +755,12 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			add(" | t%zu %llx f%u %ux%u l%u-%u", i, static_cast<ULL>(t.Base40()),
 			    static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, t.BaseLevel(),
 			    t.LastLevel());
+			if (const auto& info = d.pixel_slot.prep.program->info.info; DumpBusy() && i < info.images.size()) {
+				auto       words = images[i].dwords;
+				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+				add(" -> %p pf%lu%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
+				    ref.null ? " NULL" : "");
+			}
 		}
 	}
 	PSM_LOG("%s", text);
@@ -797,6 +863,28 @@ bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runt
 	std::swap(slot.prep, prep);
 	runtime.resources = &slot.prep.resources;
 	return ResolveStage(runtime, module, slot.bind);
+}
+
+// The guest memory a stage reads through computed addresses, with these index bytes of a mesh draw. False: not known.
+bool PointerSpans(const StagePrep& prep, uint64_t indices, uint64_t indices_end,
+                  std::vector<std::pair<uint64_t, uint64_t>>& spans) {
+	static auto* evaluator = new ShaderRecompiler::IR::WriteRangeEvaluator;
+	const auto&  ranges    = prep.program->info.write_ranges;
+	if (!ranges.dma.bounded) {
+		return false;
+	}
+	evaluator->Evaluate(ranges, {.user_data = prep.resources.user_data, .flattened_srt = prep.resources.flattened_srt});
+	ShaderRecompiler::IR::DmaReachInputs reach;
+	reach.read = [](void*, uint64_t address, std::span<uint32_t> words) {
+		return !Memory::IsGpuWritten(address, words.size_bytes()) &&
+		       Memory::Read(address, words.data(), words.size_bytes());
+	};
+	reach.mesh_index_known = true;
+	reach.mesh_index_begin = indices;
+	reach.mesh_index_end   = indices_end;
+	spans.clear();
+	ShaderRecompiler::IR::DmaReachFailure why;
+	return evaluator->DmaSpans(ranges, reach, spans, why);
 }
 
 int64_t NativeMeshIndirect() {
@@ -1134,6 +1222,18 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 		d.prepared.switched_off++;
 		return Prepared::Done;
 	}
+	// NPS5_PSM_QUERY_SKIP (off): an occlusion query's box, which EncodeDraw leaves out, is left out here once
+	// its programs are known to write no memory; 2: it goes on, and EncodeDraw says where that would be wrong.
+	static const int64_t query_skip = EnvInt("NPS5_PSM_QUERY_SKIP", 0);
+	job.programs   = vertex_params.hash ^ (ps_active ? std::rotl(pixel_params.hash, 17) : 0u);
+	job.query_only = query_skip != 0 && !mesh && OcclusionDrawSkip::Enabled() &&
+	                 !WritesTargets(pass.color_mask, pass.depth.bound, pass.depth.depth_write, pass.depth.depth_clear,
+	                                pass.depth.stencil_write, pass.depth.stencil_clear) &&
+	                 d.query_programs.Has(job.programs);
+	if (job.query_only && query_skip == 1) {
+		d.prepared.query_only++;
+		return Prepared::Done;
+	}
 
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
@@ -1301,7 +1401,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		     (pixel_module->refl.writes_memory || pixel->info.has_address_writes));
 		if (OcclusionDrawSkip::Classify(facts) == OcclusionDrawSkip::Verdict::Skip) {
 			d.counters.query_only++;
+			d.query_programs.Add(job.programs);
 			return true;
+		}
+		if (job.query_only) [[unlikely]] {
+			PSM_LOG("query skip: WRONG, programs %016llx write", static_cast<unsigned long long>(job.programs));
 		}
 	}
 
@@ -1665,43 +1769,55 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	profile.Mark(Lap::State);
 	// What the vertex stage reads that the GPU writes.
+	bool reads_anywhere = pixel_module != nullptr && pixel_bind.reads_pointers;
 	if (Sync::OrdersVertices()) {
 		using Why = Sync::VertexWhy;
-		uint64_t   mark = 0;
+		Mark       mark;
 		Why        why  = Why::Range;
-		const auto take = [&](uint64_t m, Why w) {
-			if (m > mark) {
-				mark = m;
-				why  = w;
-			}
+		const auto take = [&](const Mark& m, Why w) {
+			why = m.strict > mark.strict ? w : why;
+			mark.Take(m);
 		};
-		if (vertex_bind.memory_mark == UINT64_MAX) {
-			take(Sync::MemoryMark(), Why::Pointer);
-		} else {
-			take(vertex_bind.memory_mark, Why::Range);
+		// Memory read otherwise than through a binding (those have noted it: NoteGpuRead).
+		const auto range = [&](uint64_t address, uint64_t size, Why w) {
+			take(Sync::WriteMark(address, size), w);
+			Sync::NoteDrawRead(address, size);
+		};
+		take(vertex_bind.memory_mark, Why::Range);
+		const bool     from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
+		const uint64_t indices   = from_base ? args.index_base_addr : args.index_addr;
+		const uint64_t size      = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
+		const uint64_t bytes = indexed ? size * (from_base ? args.index_buffer_size : args.index_count) : 0;
+		if (mesh && indirect) {
+			take(Sync::MemoryMark(), Why::Mesh); // its arguments come from a kernel of ours
 		}
-		if (mesh) {
-			take(Sync::MemoryMark(), Why::Mesh); // its indices come through a pointer, its arguments from a kernel
+		if (vertex_bind.reads_pointers) {
+			static std::vector<std::pair<uint64_t, uint64_t>> spans;
+			if (PointerSpans(d.vertex_slot.prep, indices, indices + bytes, spans)) {
+				for (const auto& [lo, hi]: spans) {
+					range(lo, hi - lo, Why::Pointer);
+				}
+			} else {
+				take(Sync::MemoryMark(), Why::Pointer);
+				reads_anywhere = true;
+			}
+		} else if (bytes != 0) {
+			range(indices, bytes, Why::Index);
 		}
 		if (vertex_bind.has_images) {
-			take(std::max(Sync::BlitMark(), vertex_bind.reads_images ? vertex_bind.images_mark : 0), Why::Image);
+			take({std::max(Sync::BlitMark(), vertex_bind.reads_images ? vertex_bind.images_mark : 0), 0}, Why::Image);
 		}
 		for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
 			if (key.buffers[b].used != 0) {
-				take(Sync::WriteMark(vertex_views[b].address, vertex_views[b].ref.size), Why::Input);
+				range(vertex_views[b].address, vertex_views[b].ref.size, Why::Input);
 			}
 		}
-		if (!mesh && indexed) {
-			const bool     from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
-			const uint64_t count     = from_base ? args.index_buffer_size : args.index_count;
-			take(Sync::WriteMark(from_base ? args.index_base_addr : args.index_addr, count * 4u), Why::Index);
-		}
 		if (indirect) {
-			take(Sync::WriteMark(args.args_addr, uint64_t {args.max_count} * args.stride + 20u), Why::Arguments);
+			range(args.args_addr, uint64_t {args.max_count} * args.stride + 20u, Why::Arguments);
 		}
 		// Its own stores: behind everything that may read or write there.
 		if (vertex_bind.writes_memory || vertex_bind.unknown_access) {
-			take(UINT64_MAX, Why::Store);
+			take({AnyEncoder, Sync::MemoryMark().loose}, Why::Store);
 		}
 		Sync::VertexNeeds(encoder, mark, why);
 	}
@@ -1817,6 +1933,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 	d.counters.draws++;
 	NoteDrawEncoded(pass);
+	Sync::DrawEncoded(reads_anywhere);
 	d.vertex_slot.pass = active.serial;
 	if (pixel_module != nullptr) {
 		d.pixel_slot.pass = active.serial;
@@ -1960,6 +2077,10 @@ DrawStage* Stage() {
 			                   []() -> uint64_t {
 				                   return StageQueue::OnStage() ? Stage()->recording : UINT64_MAX;
 			                   });
+			if (const auto check = EnvInt("NPS5_PSM_OWNER_CHECK", 0); check != 0) {
+				g_owner_check.fatal = check >= 2;
+				g_owner_check.queue = &stage->queue;
+			}
 			PSM_LOG("threads: draws are recorded on a second thread%s",
 			        stage->labels ? ", labels do not wait for them" : "");
 		}
@@ -2102,6 +2223,7 @@ DrawCounters TakeDrawCounters() {
 	out.unsupported += d.prepared.unsupported;
 	out.no_target += d.prepared.no_target;
 	out.switched_off += d.prepared.switched_off;
+	out.query_only += d.prepared.query_only;
 	out.encode_ns += d.prepared.encode_ns;
 	d.prepared = {};
 	if (auto* stage = Stage(); stage != nullptr) {

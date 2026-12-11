@@ -11,6 +11,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -46,6 +48,7 @@ public:
 		return static_cast<uint32_t>(head) & m_mask;
 	}
 	void Publish() {
+		t_producer = true;
 		m_head.store(m_head.load(std::memory_order_relaxed) + 1u, std::memory_order_seq_cst);
 		published++;
 		if (m_parked.load(std::memory_order_seq_cst)) {
@@ -72,6 +75,8 @@ public:
 	// --- any thread ---
 	// Whether the calling thread is a stage's own.
 	[[nodiscard]] static bool OnStage() noexcept { return t_on_stage; }
+	// Whether it is one that publishes.
+	[[nodiscard]] static bool OnProducer() noexcept { return t_producer; }
 
 	// The producer's; read them drained.
 	uint64_t published = 0, drains = 0, drain_ns = 0, full = 0;
@@ -131,7 +136,7 @@ private:
 		}
 	}
 
-	inline static thread_local bool t_on_stage = false;
+	inline static thread_local bool t_on_stage = false, t_producer = false;
 
 	const uint64_t          m_mask;
 	const Run               m_run;
@@ -145,6 +150,32 @@ private:
 	std::condition_variable m_wake;
 	std::thread             m_thread; // last: it uses the rest
 };
+
+// --- who may touch the renderer ---------------------------------------------------------------------
+// NPS5_PSM_OWNER_CHECK=1 (2: and abort): what only the owner may do says so when the producer does it while
+// something it published may still run. That is a race whether or not the two threads met in it, so a
+// test needs no luck to find one (and no ThreadSanitizer, which the guest's addresses keep out).
+struct OwnerCheck {
+	std::atomic<const StageQueue*> queue {nullptr}; // null: off
+	std::atomic<bool>              fatal {false};
+	std::atomic<uint64_t>          found {0};
+};
+inline OwnerCheck g_owner_check;
+
+inline void CheckOwner(const char* what) noexcept {
+	const auto* queue = g_owner_check.queue.load(std::memory_order_relaxed);
+	if (queue == nullptr || StageQueue::OnStage() || !StageQueue::OnProducer() || !queue->Busy()) [[likely]] {
+		return;
+	}
+	const auto found = g_owner_check.found.fetch_add(1, std::memory_order_relaxed);
+	if (found < 32 || found % 10000u == 0) {
+		std::fprintf(stderr, "[psm] owner check: RACE, %s beside the draw stage (%llu so far)\n", what,
+		             static_cast<unsigned long long>(found + 1));
+	}
+	if (g_owner_check.fatal.load(std::memory_order_relaxed)) {
+		std::abort();
+	}
+}
 
 // --- the draw stage (psm_draw.mm) ------------------------------------------------------------------
 // NPS5_PSM_THREADS=1 (default 0): the CP thread parses packets and finds a draw's programs and

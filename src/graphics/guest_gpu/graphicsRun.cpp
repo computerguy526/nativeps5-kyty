@@ -217,6 +217,10 @@ bool PointerMayWrite(uint64_t address) noexcept;
 namespace Sync { // psm_sync.h
 const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
 void           ReleaseGds(const uint8_t* data) noexcept;
+bool           QueryResult(uint64_t address, uint64_t value);
+bool           FrameDoneWaits() noexcept;
+uint64_t       RecordedTick() noexcept;
+void           WaitFrameDone(uint64_t tick);
 } // namespace Sync
 } // namespace Psm
 #endif
@@ -1108,6 +1112,7 @@ void GuestGpu::Done() {
 		return;
 	}
 	HangWatchdog::Scope blocked("agc-done-prefix", reinterpret_cast<uint64_t>(this), target);
+	uint64_t            gpu_tick = 0; // psm: what the GPU must have finished as well
 	const auto wait_start = HangTrace::Enabled() ? HangTrace::NowNs() : 0;
 	const auto pace_start = PaceLog::Enabled() ? PaceLog::NowNs() : 0;
 	{
@@ -1125,7 +1130,18 @@ void GuestGpu::Done() {
 			}
 			--m_done_waiters;
 		}
+		for (auto it = m_consumed_ticks.begin();
+		     it != m_consumed_ticks.end() && it->first <= target; it = m_consumed_ticks.erase(it)) {
+			gpu_tick = std::max(gpu_tick, it->second);
+		}
 	}
+#if defined(KYTY_PSM)
+	// Nothing is copied when the packets are read: the GPU reads the frame's own memory, which
+	// the game takes back when this returns.
+	if (gpu_tick != 0) {
+		Psm::Sync::WaitFrameDone(gpu_tick);
+	}
+#endif
 	if (HangTrace::Enabled()) {
 		HangTrace::RecordDoneWait(HangTrace::NowNs() - wait_start);
 	}
@@ -2764,6 +2780,10 @@ void GuestGpu::ThreadRun(void* data) {
 		if (complete || submission.slice_progress) {
 			spin_deadline = 0;
 		}
+#if defined(KYTY_PSM)
+		const uint64_t gpu_tick =
+		    complete && Psm::Sync::FrameDoneWaits() ? Psm::Sync::RecordedTick() : 0;
+#endif
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete && submission.command_execution.Yielded()) {
 			// Yielded to other queues: runnable again in round-robin order.
@@ -2781,6 +2801,14 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 			}
 			gpu->m_in_flight.erase(submission.sequence);
+#if defined(KYTY_PSM)
+			if (gpu_tick != 0) {
+				if (gpu->m_consumed_ticks.size() >= 4096) { // a game without suspend points
+					gpu->m_consumed_ticks.erase(gpu->m_consumed_ticks.begin());
+				}
+				gpu->m_consumed_ticks[submission.sequence] = gpu_tick;
+			}
+#endif
 			if (gpu->m_done_waiters != 0) {
 				gpu->m_done_progress.SignalAll();
 			}
@@ -5971,6 +5999,12 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
 			constexpr uint64_t counter_mask = ready_bit - 1u;
 			auto*              results      = Guest::Ptr<volatile uint64_t>(event_address);
 			const auto         value        = ready_bit | m_synthetic_occlusion_counter;
+#if defined(KYTY_PSM)
+			if (Psm::Sync::QueryResult(event_address, value)) {
+				m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
+				break;
+			}
+#endif
 			StreamCopyDefer::NoteGpuOnlyWrite(event_address, (16u * 2u - 1u) * sizeof(uint64_t));
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;

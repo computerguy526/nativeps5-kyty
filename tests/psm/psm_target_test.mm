@@ -41,6 +41,9 @@ bool TileGetDepthSize(uint32_t, uint32_t, uint32_t, Prospero::DepthFormat, Prosp
 } // namespace Libs::Graphics
 
 namespace Libs::Graphics::Psm {
+bool DumpBusy() {
+	return false;
+}
 namespace {
 id<MTLCommandBuffer>               g_cb;
 id<MTLRenderCommandEncoder>        g_encoder;

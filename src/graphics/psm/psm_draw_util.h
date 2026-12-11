@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_draw.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -25,6 +26,46 @@ struct Rect {
 inline Rect Intersect(const Rect& a, const Rect& b) {
 	return {std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right),
 	        std::min(a.bottom, b.bottom)};
+}
+
+// --- draws that can write nothing ----------------------------------------------------------------
+
+// The programs (a key of the stages' guest programs) found to write no memory, so that the next draw of
+// an occlusion query's box is left out before its resources are looked up. One thread adds, another may
+// ask. A key that does not fit is never found, which costs only time.
+class KnownPrograms {
+public:
+	static constexpr uint32_t Slots = 512, Probes = 8;
+
+	void Add(uint64_t key) {
+		for (uint32_t i = 0; i < Probes && key != 0; i++) {
+			uint64_t empty = 0;
+			auto&    slot  = m_keys[Slot(key, i)];
+			if (slot.compare_exchange_strong(empty, key, std::memory_order_relaxed) || empty == key) {
+				return;
+			}
+		}
+	}
+	[[nodiscard]] bool Has(uint64_t key) const {
+		for (uint32_t i = 0; i < Probes && key != 0; i++) {
+			const auto found = m_keys[Slot(key, i)].load(std::memory_order_relaxed);
+			if (found == key) return true;
+			if (found == 0) return false;
+		}
+		return false;
+	}
+
+private:
+	static uint32_t Slot(uint64_t key, uint32_t i) {
+		return static_cast<uint32_t>(((key ^ (key >> 32u)) + i) % Slots);
+	}
+	std::atomic<uint64_t> m_keys[Slots] {};
+};
+
+// What a pass lets a draw write, its shaders aside.
+[[nodiscard]] inline bool WritesTargets(uint32_t color_mask, bool depth_bound, bool depth_write, bool depth_clear,
+                                        bool stencil_write, bool stencil_clear) {
+	return color_mask != 0 || (depth_bound && (depth_write || depth_clear || stencil_write || stencil_clear));
 }
 
 inline bool ClipRuleMask(uint16_t rule, uint8_t& mask) {

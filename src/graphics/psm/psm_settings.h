@@ -63,6 +63,21 @@ inline constexpr int64_t NoFixedWait = INT64_MIN;
 	return IsSet(image_copy) && std::strcmp(image_copy, "0") != 0;
 }
 
+// Ray kernels over a hierarchy that is not valid (a level that still streams): every ray runs to the recompiler's
+// budget (KYTY_RT_NODE_BUDGET, 8192 nodes), seconds in all.
+//   RayGuard (NPS5_PSM_RT_GUARD): ray kernels are left out for a while once rays ran out of their budget. On where the
+//     profile has KYTY_RT_BUDGET_GUARD=1.
+//   RayNodes (NPS5_PSM_RAY_NODES): another budget, 0 (default): the recompiler's. One that valid walks run out of makes
+//     the guard leave the rays out all the time, and what they light is black: 1024 was too few.
+[[nodiscard]] inline bool RayGuard(const char* psm, const char* profile) {
+	return On(psm, On(profile, false));
+}
+[[nodiscard]] inline uint32_t RayNodes(const char* psm) {
+	constexpr int64_t Most  = 1 << 16;
+	const auto        nodes = IsSet(psm) ? std::strtoll(psm, nullptr, 0) : 0;
+	return nodes < 0 ? 0u : static_cast<uint32_t>(nodes > Most ? Most : nodes);
+}
+
 // The guest memory a stage reads through pointers that goes into the page table before it runs
 // (Memory::BackPointer), in bytes behind each base, 0: none. Without it the first read of a page
 // nothing used yet gives 0: for a few frames, or for good in what a program that runs once makes
@@ -95,7 +110,7 @@ void ForEachTableBase(std::span<const uint32_t> user, uint32_t user_data_base, F
 }
 
 // NPS5_PSM_FAST=1: the words that together are the fastest measured (box 3, ASTRO, 2026-12-11: 51.9 ms a
-// frame without any, 32 with all), each where the environment says nothing itself. Off by default.
+// frame without any), each where the environment says nothing itself. Off by default.
 struct Word {
 	const char* name;
 	const char* value;
@@ -108,8 +123,9 @@ inline constexpr Word FastWords[] = {
     {"NPS5_PSM_QUICK_RESOLVE", "1"},        // the window an address was in last
     {"NPS5_PSM_QUICK_BIND", "1"},           // the texture a descriptor was last
     {"NPS5_PSM_BIND_MEMO", "1"},            // what a stage bound last
-    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, // no wait for an indirect mesh record
-    {"NPS5_PSM_VERTEX_WAIT", "1"},          // only passes that need it wait in their vertex stage
+    // Not NPS5_PSM_NATIVE_MESH_INDIRECT=3 (3 ms more): a title's ray kernel hung the GPU with it.
+    {"NPS5_PSM_VERTEX_WAIT", "3"},          // a vertex stage waits only for what it reads
+    {"NPS5_PSM_SHADER_OPT", "12591"},       // cheaper vertex shaders (the first start compiles all again)
     {"NPS5_PSM_DEPTH_FEEDBACK", "1"},       // a pass goes on when its depth is sampled
     {"NPS5_PSM_FLUSH_HOLD", "3"},           // fewer command buffers
     {"NPS5_PSM_MESH_RESTART", "1"},         // strips with restart markers

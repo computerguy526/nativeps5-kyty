@@ -1,0 +1,160 @@
+// psm-src: tests/psm/conf/conf_host.mm
+// Depth and stencil made by a program: an engine that draws part of the scene into an image of ids lets a compute pass
+// store those pixels' depth and stencil into the scene's own buffers, as images of plain numbers (R32F over Z32F, R8
+// over the stencil), between draws that use them as depth and stencil. Every frame the drawn part is somewhere else.
+#include "conf/conf_case.h"
+using namespace Conf;
+
+namespace {
+
+constexpr uint32_t N = 64;
+
+struct Scene {
+	Cmd::Target colour = NewTarget(N, N);
+	uint64_t    z = Alloc(128 * 128 * 4, 65536), s = Alloc(256 * 256, 65536), htile = Alloc(65536, 65536);
+};
+
+void Colour(Cmd& c, const Scene& t) {
+	c.DrawDefaults();
+	c.Color(0, t.colour);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	c.Viewport(N, N);
+}
+void Half(Cmd& c, int half) { c.Scissor(half * 32, 0, 32, N); }
+void Whole(Cmd& c) { c.Scissor(0, 0, N, N); }
+void Htile(Cmd& c, const Scene& t) {
+	c.Cx(Pm4::DB_Z_INFO, 3u | (0x18u << 4u) | (1u << 29u)); // TILE_SURFACE_ENABLE
+	c.Cx(Pm4::DB_HTILE_DATA_BASE, static_cast<uint32_t>(t.htile >> 8u));
+	c.Cx(Pm4::DB_HTILE_DATA_BASE_HI, static_cast<uint32_t>(t.htile >> 40u));
+}
+// The export: x < 32, y < 16.
+void Export(Cmd& c, uint64_t at, uint32_t format, const std::vector<uint32_t>& value) {
+	c.Barrier();
+	c.Cs(CONF_CS(cs_image_fill), Words({W(TextureSharp(at, N, N, format, 0x18)), value}), 8, 8, 1, 2);
+	c.Dispatch(4, 2, 1);
+	c.Barrier();
+}
+// What the depth is (reverse Z): black 0.4 or more, green less, blue less than 0.1.
+void Show(Cmd& c, const Scene& t, bool htile = false) {
+	Colour(c, t);
+	const std::pair<V4f, float> steps[] = {{{{0, 1, 0, 1}}, 0.4f}, {{{0, 0, 1, 1}}, 0.1f}};
+	for (const auto& [colour, z] : steps) {
+		c.Depth(t.z, N, N, 4, false);
+		if (htile) Htile(c, t);
+		Fill(c, colour, z);
+	}
+}
+
+} // namespace
+
+// The program's pixels over the drawn ones; both count for the tests after it, and for who samples the depth.
+PSM_TEST(export_depth_over_drawn) {
+	CONF_START();
+	const Scene t;
+	for (int frame = 0; frame < 4; frame++) {
+		const int half = frame & 1;
+		Cmd       c;
+		Colour(c, t);
+		c.Depth(t.z, N, N, 7, true, true, 0.0f); // cleared
+		Fill(c, {{0, 0, 0, 1}}, 0.0f);
+		c.Depth(t.z, N, N, 7, true);
+		Half(c, half);
+		Fill(c, {{0, 0, 0, 1}}, 0.25f);
+		Export(c, t.z, F32_FLOAT, W({0.5f, 0, 0, 0}));
+		Show(c, t);
+		Cmd::Target depth;
+		depth.address = t.z, depth.w = depth.h = N, depth.format = F32_FLOAT, depth.tile = 0x18;
+		const uint64_t sampled = CopyOut(c, depth);
+		const auto     img     = Render(c, t.colour, "export_depth_over_drawn");
+		const auto     z       = Fetch(sampled, N, N);
+		for (int h = 0; h < 2; h++) {
+			const uint32_t x = h * 32, top = h == 0 ? 16 : 0;
+			const bool     drawn = h == half;
+			EXPECT_RECT(img, x, top, x + 32, N, {{0, drawn ? 1.0f : 0, drawn ? 0 : 1.0f, 1}});
+			EXPECT_RECT(z, x, top, x + 32, N, {{drawn ? 0.25f : 0, 0, 0, 1}});
+		}
+		EXPECT_RECT(img, 0, 0, 32, 16, {{0, 0, 0, 1}});
+		EXPECT_RECT(z, 0, 0, 32, 16, {{0.5f, 0, 0, 1}});
+	}
+}
+
+// The same for the stencil: green where it is 1 (drawn), blue where it is 2 (the program's).
+PSM_TEST(export_stencil_over_drawn) {
+	CONF_START();
+	const Scene t;
+	for (int frame = 0; frame < 4; frame++) {
+		const int half = frame & 1;
+		Cmd       c;
+		const auto stencil = [&](uint32_t func, uint32_t pass_op, uint32_t ref) {
+			c.Depth(t.z, N, N, 7, false);
+			c.Cx(Pm4::DB_STENCIL_INFO, 1u | (0x18u << 4u));
+			c.Cx(Pm4::DB_STENCIL_READ_BASE, static_cast<uint32_t>(t.s >> 8u));
+			c.Cx(Pm4::DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(t.s >> 8u));
+			c.Cx(Pm4::DB_DEPTH_CONTROL, 1u | (func << 8u) | (func << 20u) | (1u << 7u));
+			c.Cx(Pm4::DB_STENCIL_CONTROL, (pass_op << 4u) | (pass_op << 16u));
+			c.Cx(Pm4::DB_STENCILREFMASK, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+			c.Cx(Pm4::DB_STENCILREFMASK_BF, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+		};
+		Colour(c, t);
+		stencil(7, 3, 0); // everything 0
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+		stencil(7, 3, 1);
+		Half(c, half);
+		Fill(c, {{0, 0, 0, 1}}, 0.5f);
+		Export(c, t.s, 5, {2u, 0u, 0u, 0u}); // R8_UINT
+		Colour(c, t);
+		stencil(2, 0, 1); // equal 1
+		Fill(c, {{0, 1, 0, 1}}, 0.5f);
+		stencil(2, 0, 2); // equal 2
+		Fill(c, {{0, 0, 1, 1}}, 0.5f);
+		const auto img = Render(c, t.colour, "export_stencil_over_drawn");
+		for (int h = 0; h < 2; h++) {
+			const uint32_t x = h * 32, top = h == 0 ? 16 : 0;
+			EXPECT_RECT(img, x, top, x + 32, N, {{0, h == half ? 1.0f : 0, 0, 1}});
+		}
+		EXPECT_RECT(img, 0, 0, 32, 16, {{0, 0, 1, 1}});
+	}
+}
+
+// A fast clear (HTILE) with no draw between it and the export: the clear comes first.
+PSM_TEST(export_depth_after_fast_clear) {
+	CONF_START();
+	const Scene t;
+	for (int frame = 0; frame < 2; frame++) {
+		Cmd c;
+		Colour(c, t);
+		c.Depth(t.z, N, N, 7, true);
+		Htile(c, t);
+		Fill(c, {{0, 0, 0, 1}}, 0.9f);
+		c.Barrier();
+		c.DmaFill(t.htile, 0xfffffff0u, 32768); // DB_DEPTH_CLEAR (0) again
+		Export(c, t.z, F32_FLOAT, W({0.5f, 0, 0, 0}));
+		Show(c, t, true);
+		const auto img = Render(c, t.colour, "export_depth_after_fast_clear");
+		EXPECT_RECT(img, 0, 0, 32, 16, {{0, 0, 0, 1}});
+		EXPECT_RECT(img, 32, 0, N, N, {{0, 0, 1, 1}});
+		EXPECT_RECT(img, 0, 16, 32, N, {{0, 0, 1, 1}});
+	}
+}
+
+// A program's buffer over a whole heap (16 MB of it here) says nothing about the HTILE that lies in there too.
+PSM_TEST(export_heap_buffer_over_htile) {
+	CONF_START();
+	Scene          t;
+	const uint64_t heap = Alloc(16u << 20u, 65536);
+	t.htile             = heap + (8u << 20u);
+	Cmd c;
+	Colour(c, t);
+	c.Depth(t.z, N, N, 7, true);
+	Htile(c, t);
+	Fill(c, {{0, 0, 0, 1}}, 0.25f);
+	c.Barrier();
+	c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(heap, 4, 4u << 20u, F32_UINT)), {7u}}), 64, 1, 1, 1);
+	c.Dispatch(1, 1, 1);
+	c.Barrier();
+	Show(c, t, true);
+	EXPECT_ALL(Render(c, t.colour, "export_heap_buffer_over_htile"), {{0, 1, 0, 1}});
+}
+
+static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
+int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

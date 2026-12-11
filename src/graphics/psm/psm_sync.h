@@ -20,6 +20,7 @@
 
 #include "common/uniqueFunction.h"
 #include "graphics/psm/psm_flush.h"
+#include "graphics/psm/psm_order.h"
 
 #include <atomic>
 #include <cstdint>
@@ -109,6 +110,12 @@ void WaitIdle(WaitReason reason = WaitReason::Idle); // Flush + wait + priority 
 void WaitProgress(uint32_t us);
 // KYTY-style split: submit the frame's work (SubmitDone) without waiting.
 inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
+// NPS5_PSM_FRAME_DONE=1 (off): a game's end of frame (sceAgcSuspendPoint) also waits until the GPU has finished the
+// frame it waits for. Without it that frame's packets have only been read: a game that takes the frame's memory back
+// then overwrites what the GPU has not read yet, the end of the frame first (what is drawn last, a HUD).
+[[nodiscard]] bool     FrameDoneWaits() noexcept;
+[[nodiscard]] uint64_t RecordedTick() noexcept; // recording thread: the tick that ends what is recorded now
+void                   WaitFrameDone(uint64_t tick);
 // A fatal command-buffer error was seen (timeout, page fault...): nothing more is committed.
 [[nodiscard]] bool DeviceLost() noexcept;
 
@@ -143,6 +150,13 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
 // label the caller registers) while guest threads see it in order. False: nothing was recorded.
 [[nodiscard]] bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value);
 void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds);
+// An occlusion query's counters (EVENT_WRITE ZPASS_DONE), which are answered without the GPU: `value` into 16 qwords 16
+// bytes apart. True: recorded on the GPU timeline, because a recorded write covers that memory (the game's own clear of
+// the query, which would come after a write by the CPU and make everything invisible). False: the caller writes them.
+// NPS5_PSM_QUERY_ORDER=0: always false.
+[[nodiscard]] bool QueryResult(uint64_t address, uint64_t value);
+// The answers recorded so far, before what follows may read them: a dispatch, a label, the end of the command buffer.
+void FlushQueryResults();
 // WRITE_DATA: true when the bytes were recorded on the GPU timeline (the destination is written by
 // uncompleted GPU work); false: the caller writes them with the CPU now.
 [[nodiscard]] bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes);
@@ -201,12 +215,33 @@ void AskVertexWait() noexcept;
 enum class VertexWhy : uint8_t { Range, Input, Index, Arguments, Image, Pointer, Mesh, Store, Count };
 [[nodiscard]] bool     TracksWrites() noexcept;   // 3 or 4: the marks below are kept
 [[nodiscard]] bool     OrdersVertices() noexcept; // for the passes of this turn
-// The newest encoder that may have written the range, 0: none that is known of.
-[[nodiscard]] uint64_t WriteMark(uint64_t address, uint64_t size) noexcept;
-[[nodiscard]] uint64_t MemoryMark() noexcept; // ... any memory
+// The newest encoders that may have written the range.
+[[nodiscard]] Mark     WriteMark(uint64_t address, uint64_t size) noexcept;
+[[nodiscard]] Mark     MemoryMark() noexcept; // ... any memory
 [[nodiscard]] uint64_t BlitMark() noexcept;   // the newest blit encoder (textures filled on the GPU timeline)
 // The open pass wrote an image of this mark itself: it ends before a vertex stage samples it.
 [[nodiscard]] bool WrittenInPass(uint64_t mark) noexcept;
+// NPS5_PSM_COMPUTE_WAIT=1 (off; 2: in turns of 200 presents; only with NPS5_PSM_VERTEX_WAIT=3): a compute encoder
+// waits only for the encoders that wrote what its kernels read, or touched what they overwrite, not for everything
+// before it: a frame's first kernels then run beside the end of the frame before. Such a loose encoder (psm_order.h)
+// has kernels only whose buffers are all known and that write no images; anything else gets a strict one.
+struct DispatchUse {
+	bool     strict         = false; // it may not be loose
+	bool     reads_anywhere = false; // through pointers
+	bool     images         = false; // it reads some
+	uint64_t images_mark    = 0;     // StageBindings::images_mark
+};
+// A dispatch whose resources are resolved (BeginDispatchRanges): ComputeEncoder() then gives it the kind it gets.
+void PlanDispatch(const DispatchUse& use);
+void EndDispatchRanges() noexcept; // it is encoded, or left out
+// psm_device's ComputeEncoder(): whether what is asked for may be loose (asked once), whether the open one will do,
+// and the next that begins is loose.
+[[nodiscard]] bool TakeLoose() noexcept;
+[[nodiscard]] bool KeepsCompute(bool loose) noexcept;
+void               BeginsLoose() noexcept;
+// A draw reads the range otherwise than NoteGpuRead knows; it is encoded (reads_anywhere: through pointers, too).
+void NoteDrawRead(uint64_t address, uint64_t size);
+void DrawEncoded(bool reads_anywhere);
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
@@ -219,6 +254,7 @@ struct Stats {
 	uint64_t memory_barriers = 0; // in-encoder memory barriers
 	uint64_t commits         = 0;
 	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0, writes_cpu = 0, label_fills = 0;
+	uint64_t query_results = 0, query_flushes = 0; // NPS5_PSM_QUERY_ORDER
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 	uint64_t ptr_reads = 0, ptr_ticks = 0; // NotePointerWrites
@@ -228,12 +264,19 @@ struct Stats {
 	// NPS5_PSM_VERTEX_WAIT=3: passes whose vertex stages waited for nothing, for an encoder older than the
 	// newest that stored to memory, for that one or a later one, and why the latter (VertexWhy).
 	uint64_t order_none = 0, order_older = 0, order_newest = 0, order_why[static_cast<int>(VertexWhy::Count)] {};
+	// NPS5_PSM_COMPUTE_WAIT: loose encoders, the dispatches in them; the encoders by the strict one they waited
+	// for: none, an older one, one of the last four.
+	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
+// After a flip is committed. NPS5_PSM_FRAME_LEAD=<n> (off; 1 to 8): waits for the flip n before it, so that the GPU is
+// never further behind. Nothing else bounds that (a game's own waits do, usually), and a game may reckon with a
+// bound: one's ray kernel met a hierarchy its CPU was changing.
+void BoundFrames();
 // The words of psm_flush.h and the backlog (pass, idle and flip are the caller's).
 [[nodiscard]] FlushQuestion FlushState() noexcept;
 // The thread that records, before it resolves anything of a draw that will open another pass.
@@ -272,8 +315,8 @@ void BeginDispatchRanges() noexcept;
 // 1, or 2: in turns of 400 presents.
 [[nodiscard]] bool OpenConcurrent() noexcept;
 [[nodiscard]] bool ConcurrentCompute() noexcept; // some may be
-// Before a draw of the open pass whose vertex stage reads what encoder `mark` wrote (VertexOrder).
-void VertexNeeds(id<MTLRenderCommandEncoder> encoder, uint64_t mark, VertexWhy why);
+// Before a draw of the open pass whose vertex stage reads what the encoders of `mark` wrote (EncoderOrder).
+void VertexNeeds(id<MTLRenderCommandEncoder> encoder, const Mark& mark, VertexWhy why);
 #endif
 // NPS5_PSM_TRACK=1: images the GPU writes are declared to Metal per encoder (psm_bind's
 // useResource), whose hazard tracking then orders render passes by what they share instead of the

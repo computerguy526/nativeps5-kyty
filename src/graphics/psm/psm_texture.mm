@@ -5,9 +5,11 @@
 #include "graphics/psm/psm_detile.h"
 #include "graphics/host_gpu/renderer/image/gbCopyRemap.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
@@ -234,6 +236,10 @@ struct State {
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
+	struct Kept { // the guest bytes of a surface with a kept_hash
+		uint64_t lo = 0, hi = 0;
+	};
+	std::vector<Kept> kept; // a few
 };
 State& G() {
 	static auto* state = new State;
@@ -630,6 +636,7 @@ void UploadInline(const Pending& p) {
 	}
 	if (p.staging != 0) {
 		const auto encoder = ComputeEncoder();
+		Sync::NoteDrawRead(p.address, p.size);
 		Sync::BeforeDispatch(encoder, true);
 		EncodeDetile(encoder, *p.plan, src.buffer, src.offset, src.size, staging.buffer,
 		             staging.offset, p.transform);
@@ -750,10 +757,10 @@ void LogUpload(const Surface& s, const char* why) {
 
 // A GPU-written surface that shares its first or last 16 KiB page with other memory (a small lookup table). Writes are
 // seen by the page: one next to it looks like one of its own, and its guest bytes, which the GPU never wrote, would
-// replace what it holds. NPS5_PSM_KEEP_SMALL=1; off, they do.
+// replace what it holds. NPS5_PSM_KEEP_SMALL=0: they do.
 constexpr uint64_t KeptBytes = 64u * 1024u;
 bool SharesPages(const Surface& s) {
-	static const bool on = EnvBool("NPS5_PSM_KEEP_SMALL", false); // until a game has shown it
+	static const bool on = EnvBool("NPS5_PSM_KEEP_SMALL", true);
 	return on && s.size <= KeptBytes && ((s.address | (s.address + s.size)) & 0x3fffu) != 0;
 }
 // Never 0.
@@ -1560,7 +1567,18 @@ void NoteWritten(Surface& s) {
 		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
-		s.kept_hash = SharesPages(s) ? GuestHash(s) : 0;
+		s.kept_hash = 0;
+		if (SharesPages(s)) {
+			s.kept_hash = GuestHash(s);
+			const State::Kept range {s.address, s.address + s.size};
+			if (std::none_of(g.kept.begin(), g.kept.end(),
+			                 [&](const auto& k) { return k.lo == range.lo && k.hi == range.hi; })) {
+				if (g.kept.size() >= 256) { // surfaces long gone
+					g.kept.erase(g.kept.begin(), g.kept.begin() + 128);
+				}
+				g.kept.push_back(range);
+			}
+		}
 	}
 	s.write_frame = g.frame;
 	s.use_tick  = tick;
@@ -1598,10 +1616,75 @@ static bool QuickBind() {
 	return on;
 }
 
+// A storage image over a depth buffer or a stencil plane (the same memory as plain numbers: a compute
+// pass that exports depth). It is a texture of its own here, so before a program stores into some of
+// it, it takes what was drawn, a pending fast clear included. The way back is TakeDepthNumbers.
+// NPS5_PSM_IMAGE_FROM_DEPTH=0: it does not (its other texels are what programs left there before).
+static void TakeFromDepth(const uint32_t* words, const ViewUse& use) {
+	static const bool on = EnvBool("NPS5_PSM_IMAGE_FROM_DEPTH", true);
+	if (!on || use.r128) {
+		return;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	const auto address = t.Base40();
+	const auto newest  = [&]() -> Surface* {
+		const auto* list  = SurfacesAt(address);
+		Surface*    plane = nullptr;
+		for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+			auto* p = (*list)[i].get();
+			if ((p->is_depth || p->is_stencil) && p->gpu_written && p->texture != nil &&
+			    p->samples == 1 && p->layout.tile == t.TileMode() &&
+			    (plane == nullptr || p->write_serial > plane->write_serial)) {
+				plane = p;
+			}
+		}
+		return plane;
+	};
+	auto* plane = newest();
+	if (plane == nullptr) {
+		return;
+	}
+	Wanted w;
+	if (!Decode(words, use, w) || w.samples != 1 || w.format.bytes != plane->bytes ||
+	    !SameExtent(*plane, w.layout, 1) || w.layout.layers != plane->layout.layers) {
+		return;
+	}
+	const auto uid = plane->uid;
+	MaterializeDepthClear(address, plane->texture);
+	plane = newest();
+	if (plane == nullptr || plane->uid != uid) {
+		return;
+	}
+	bool  shared = false;
+	auto* image  = ResolveSurface(w, use, &shared);
+	if (image == nullptr || image == plane || image->texture == nil ||
+	    (image->gpu_written && image->write_serial >= plane->write_serial)) {
+		return;
+	}
+	CopyReinterpret(*plane, *image);
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog image 0x%llx takes depth %p -> %p", (unsigned long long)address, (__bridge void*)plane->texture,
+		        (__bridge void*)image->texture);
+	}
+	NoteWritten(*image);
+	image->write_serial = plane->write_serial; // the same contents
+	static uint32_t logged = 0;
+	if (logged++ < 8) {
+		PSM_LOG("%s 0x%llx %ux%u is stored into as an image: its texels go there first",
+		        plane->is_depth ? "depth buffer" : "stencil", (unsigned long long)address,
+		        plane->layout.width, plane->layout.height);
+	}
+}
+
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
+	CheckOwner("GetTexture");
 	auto& g = G();
 	const MayCommit commits;
 	ApplyUnmaps();
+	if (use.storage) {
+		TakeFromDepth(words, use);
+	}
 	g.stats.lookups++;
 	Key key {};
 	std::memcpy(key.words, words, use.r128 ? 16 : 32);
@@ -1965,7 +2048,7 @@ bool ResolveAlias(Surface& s) {
 // NPS5_PSM_DEPTH_FROM_IMAGE=0: it starts from a clear instead.
 bool TakeDepthNumbers(Surface& s) {
 	static const bool on = EnvBool("NPS5_PSM_DEPTH_FROM_IMAGE", true);
-	if (!on || !s.is_depth || s.samples != 1 || s.memory_newer) {
+	if (!on || (!s.is_depth && !s.is_stencil) || s.samples != 1 || s.memory_newer) {
 		return false;
 	}
 	Surface* newest = nullptr;
@@ -1996,9 +2079,20 @@ bool TakeDepthNumbers(Surface& s) {
 				return false;
 			}
 			break;
+		case MTLPixelFormatR8Uint:
+		case MTLPixelFormatR8Unorm: // (a colour target in memory used again is no stencil)
+			if (s.pixel_format != MTLPixelFormatStencil8 || newest->layout.tile != s.layout.tile) {
+				return false;
+			}
+			break;
 		default: return false;
 	}
 	CopyReinterpret(*newest, s);
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog depth 0x%llx takes image %p -> %p (writes %llu > %llu)", static_cast<unsigned long long>(s.address),
+		        (__bridge void*)newest->texture, (__bridge void*)s.texture,
+		        static_cast<unsigned long long>(newest->write_serial), static_cast<unsigned long long>(s.write_serial));
+	}
 	NoteWritten(s);
 	s.write_serial = newest->write_serial; // the same contents: not again before the next write of it
 	return true;
@@ -2140,6 +2234,21 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	auto& g = G();
+	// A buffer write of a kept surface's own bytes (not the binding of a whole heap, which says nothing): they count.
+	for (size_t i = 0; i < g.kept.size();) {
+		const auto [lo, hi] = g.kept[i];
+		if (address >= hi || lo >= address + size || size > 4u * (hi - lo) + 65536u) {
+			i++;
+			continue;
+		}
+		if (auto* list = SurfacesAt(lo); list != nullptr) {
+			for (auto& p: *list) {
+				p->kept_hash = 0;
+			}
+		}
+		g.kept[i] = g.kept.back();
+		g.kept.pop_back();
+	}
 	if (size < 4096 || !g.memory_over_targets) {
 		return;
 	}

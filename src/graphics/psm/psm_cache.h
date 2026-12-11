@@ -30,8 +30,9 @@ namespace Libs::Graphics::Psm::Cache {
 
 // --- records -------------------------------------------------------------------------------------
 
-// Variants the guest's state asks for (ShaderFlags of psm_spirv.h that are not our own options).
-enum Variant : uint32_t { VariantNone = 0, VariantFixupClip = 1, VariantFlipY = 2, VariantRectList = 4 };
+// Variants the guest's state asks for (ShaderFlags of psm_spirv.h that are not our own options), and the one of ours
+// that only ray kernels have (the others' records stay as they are).
+enum Variant : uint32_t { VariantNone = 0, VariantFixupClip = 1, VariantFlipY = 2, VariantRectList = 4, VariantRayLimit = 8 };
 
 struct ShaderRecord {
 	uint64_t guest   = 0; // GuestShader(): the guest program and its guest state

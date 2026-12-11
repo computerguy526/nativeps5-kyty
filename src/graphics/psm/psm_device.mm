@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -456,8 +457,15 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 	}];
 }
 
+uint64_t PassDraws() {
+	const auto counters = GetPassCounters();
+	return counters.passes + counters.continued;
+}
+
 // NPS5_PSM_PASS_COMMIT=<frames> (off by default, at most 20), from present NPS5_PSM_PASS_COMMIT_AT
-// (700) on: the GPU time of every encoder, from command buffer times only (no timestamp queries).
+// (700; -n: the first frame after one of n draws, a level's start) on: the GPU time of every encoder, from
+// command buffer times only (no timestamp queries). After a GPU stall the first "pass-rec" line without its
+// "pass-time" is what the GPU hangs in.
 // Each encoder gets a command buffer of its own. They stay ONE tick, which the last one carries, so
 // labels, waits and the life of upload memory do not change.
 bool PassCommit() {
@@ -465,14 +473,23 @@ bool PassCommit() {
 	if (frames <= 0) {
 		return false;
 	}
-	static const int64_t at  = EnvInt("NPS5_PSM_PASS_COMMIT_AT", 700);
-	const auto           now = static_cast<int64_t>(g.presents);
-	return now >= at && now < at + frames;
-}
-
-uint64_t PassDraws() {
-	const auto counters = GetPassCounters();
-	return counters.passes + counters.continued;
+	static int64_t at  = EnvInt("NPS5_PSM_PASS_COMMIT_AT", 700);
+	const auto     now = static_cast<int64_t>(g.presents);
+	if (at < 0) {
+		static int64_t  frame = now;
+		static uint64_t before = PassDraws();
+		if (now != frame) {
+			const auto draws = PassDraws();
+			if (draws - before >= static_cast<uint64_t>(-at) * static_cast<uint64_t>(now - frame)) {
+				PSM_LOG("pass commit: from frame %lld, after one of %llu draws", static_cast<long long>(now),
+				        static_cast<unsigned long long>(draws - before));
+				at = now;
+			}
+			frame  = now;
+			before = draws;
+		}
+	}
+	return at >= 0 && now >= at && now < at + frames;
 }
 
 void SplitCommandBuffer(std::string label) {
@@ -658,10 +675,14 @@ void ShutdownDevice() {
 }
 
 id<MTLCommandBuffer> CommandBuffer() {
+	CheckOwner("CommandBuffer");
 	if (g.cb == nil) {
 		MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
 		desc.retainedReferences          = EnvBool("NPS5_PSM_RETAIN", true);
-		desc.errorOptions = EnvBool("NPS5_PSM_CB_DIAG", true)
+		// NPS5_PSM_CB_DIAG: 1 (on) a GPU error names the encoders that failed; 2 measures what that costs:
+		// on and off in turns of 100 frames.
+		static const int64_t diag = EnvInt("NPS5_PSM_CB_DIAG", 1);
+		desc.errorOptions = diag == 1 || (diag == 2 && (g.presents / 100u) % 2u == 0)
 		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
 		                        : MTLCommandBufferErrorOptionNone;
 		g.cb = [g.queue commandBufferWithDescriptor:desc];
@@ -671,6 +692,7 @@ id<MTLCommandBuffer> CommandBuffer() {
 }
 
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor) {
+	CheckOwner("BeginRenderPass");
 	EndComputeBlit();
 	if (g.render != nil) {
 		EndRenderPass();
@@ -700,6 +722,7 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 }
 
 void EndRenderPass() {
+	CheckOwner("EndRenderPass");
 	if (g.render != nil) {
 		if (g.hooks_sync) {
 			Sync::OnRenderEncoderEnd(g.render);
@@ -726,7 +749,9 @@ void EndDispatch() { EndComputeBlit(); }
 id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
 
 id<MTLComputeCommandEncoder> ComputeEncoder() {
-	if (g.compute != nil) {
+	CheckOwner("ComputeEncoder");
+	const bool loose = Sync::TakeLoose();
+	if (g.compute != nil && Sync::KeepsCompute(loose)) {
 		return g.compute;
 	}
 	if (PassOpen()) {
@@ -745,6 +770,9 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 		                                             (unsigned long long)g.presents];
 	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (loose) {
+		Sync::BeginsLoose();
+	}
 	if (g.hooks_sync) {
 		Sync::OnComputeEncoderBegin(g.compute);
 	}
@@ -752,6 +780,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 }
 
 id<MTLBlitCommandEncoder> BlitEncoder() {
+	CheckOwner("BlitEncoder");
 	if (g.blit != nil) {
 		return g.blit;
 	}
@@ -779,10 +808,12 @@ void EndEncoders() {
 }
 
 uint64_t Commit(const char* cause) {
+	CheckOwner("Commit");
 	(void)cause;
 	if (g.cb == nil) {
 		return 0;
 	}
+	Sync::FlushQueryResults();
 	EndEncoders();
 	NotePassLog("commit");
 	CommitUploads();
@@ -855,6 +886,7 @@ void PresentTexture(id<MTLTexture> texture) {
 		}
 	}
 	Commit("present");
+	Sync::BoundFrames();
 	DumpFrame(texture);
 	DrawFrameEnd();
 	Messages::FrameEnd();

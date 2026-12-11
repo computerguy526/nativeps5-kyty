@@ -28,6 +28,8 @@ constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
 constexpr uint32_t    LoopBudgetCompute  = 262144;
 constexpr uint32_t    LoopBudgetGraphics = 4096;
 std::atomic<uint32_t> g_graphics_budget {LoopBudgetGraphics};
+std::atomic<uint32_t> g_ray_nodes {0};
+constexpr uint32_t    RecompilerRayNodes = 8192; // KYTY_RT_NODE_BUDGET's default, a lane's
 constexpr const char* LoopBudgetName     = "psm_budget";
 
 // What the pass over the module's words finds and rewrites.
@@ -48,6 +50,7 @@ struct ModuleScan {
 	bool                  swaps = false;  // compare-and-swaps: SPIRV-Cross writes a retry loop
 	uint32_t              budget_var = 0; // Private uint: the invocation's loop budget (loops != 0)
 	bool                  array_values = false; // whole arrays are copied: no native C arrays
+	uint32_t              ray_limits = 0; // comparisons with the ray budget replaced
 	std::vector<uint32_t> atomics64;      // results of 64-bit read-modify-writes
 	std::string           error;
 };
@@ -60,6 +63,7 @@ struct ScanOptions {
 	uint32_t loop_budget = LoopBudgetGraphics;
 	bool     mesh        = false; // SPIRV-Cross adds loops of its own (the output copies)
 	bool     short_flush = false;
+	uint32_t ray_nodes   = 0; // a lane's node tests, 0: as the recompiler has it
 	// The storage buffers that stay writable while every other one is read as constant (null: off).
 	const std::vector<uint32_t>* device_vars = nullptr;
 };
@@ -97,6 +101,10 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 	uint32_t                               uint_type = 0, u0 = 0, u1 = 0, lane_var = 0;
 	uint32_t                               bound     = in[3];
 	uint32_t                               big_id    = 0;
+	// ray_nodes: the recompiler's count of node tests (a variable of the entry point), its values, and the new
+	// limits of an invocation of one lane and of two (which counts for both).
+	uint32_t                               ray_count = 0, ray_limit[2] = {};
+	std::unordered_set<uint32_t>           ray_counts;
 	// The functions with loops: each gets a use of the budget variable, so that SPIRV-Cross hands it
 	// to them (a Private variable becomes a reference parameter in MSL).
 	std::vector<bool> function_loops;
@@ -234,6 +242,21 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 					defs[w[2]] = {static_cast<uint32_t>(op), w[3], w[4], count > 5 ? w[5] : 0u};
 					break;
 				default: break;
+			}
+		}
+		if (options.ray_nodes != 0) {
+			if (op == spv::OpName && count == 6 &&
+			    std::strncmp(reinterpret_cast<const char*>(w + 2), "bvh_node_count", 15) == 0) {
+				ray_count = w[1];
+			} else if (op == spv::OpLoad && ray_count != 0 && w[3] == ray_count) {
+				ray_counts.insert(w[2]);
+			} else if ((op == spv::OpULessThan || op == spv::OpUGreaterThan) && ray_counts.contains(w[3])) {
+				const bool two = constant(w[4], RecompilerRayNodes * 2u);
+				if (ray_limit[0] != 0 && (two || constant(w[4], RecompilerRayNodes))) {
+					emit({w[0], w[1], w[2], w[3], ray_limit[two ? 1 : 0]});
+					s.ray_limits++;
+					keep = false;
+				}
 			}
 		}
 		switch (op) {
@@ -510,6 +533,12 @@ ModuleScan ScanModule(std::span<const uint32_t> in, const ScanOptions& options) 
 					emit({head(5, spv::OpVariable), pointer, s.budget_var, spv::StorageClassPrivate,
 					      initial});
 				}
+				if (ray_count != 0 && ray_limit[0] == 0 && uint_type != 0) {
+					for (uint32_t lanes = 1; lanes <= 2; lanes++) {
+						ray_limit[lanes - 1] = bound++;
+						emit({head(4, spv::OpConstant), uint_type, ray_limit[lanes - 1], options.ray_nodes * lanes});
+					}
+				}
 				if (big_id == 0 && uint_type != 0) {
 					big_id = bound++;
 					u0     = bound++;
@@ -735,6 +764,17 @@ bool AnyRead(std::span<const uint32_t> words, const std::vector<uint32_t>& ids) 
 	return std::ranges::any_of(watched, [&](uint32_t id) { return read.contains(id); });
 }
 
+// The first line of a text with wave operations that are statements of their own (ShaderFlagWaveAll).
+constexpr char WaveMark[] = "// wave operations in all lanes\n";
+
+// What a lane gets from it depends on the lanes that run it with it.
+bool IsWaveOperation(spv::Op op) {
+	const auto code = static_cast<uint32_t>(op);
+	return (code >= spv::OpGroupNonUniformElect && code <= spv::OpGroupNonUniformQuadSwap) ||
+	       (code >= spv::OpSubgroupBallotKHR && code <= spv::OpSubgroupReadInvocationKHR) ||
+	       code == spv::OpGroupNonUniformQuadAllKHR || code == spv::OpGroupNonUniformQuadAnyKHR;
+}
+
 // SPIRV-Cross's MSL plus the 64-bit atomics, which it refuses and Metal has in one form (Apple9):
 // an unsigned minimum or maximum that returns nothing, on a buffer or on a texture2d<ulong> (an
 // RG32Uint texture with MTLTextureUsageShaderAtomic). A constant or/xor/and that leaves one half of
@@ -742,15 +782,24 @@ bool AnyRead(std::span<const uint32_t> words, const std::vector<uint32_t>& ids) 
 // refused the modules that read a result).
 class MslCompiler final : public spirv_cross::CompilerMSL {
 public:
-	explicit MslCompiler(std::vector<uint32_t> words): CompilerMSL(std::move(words)) {}
+	explicit MslCompiler(std::vector<uint32_t> words, bool wave_all): CompilerMSL(std::move(words)), m_wave_all(wave_all) {}
 
 	std::string refused;
+	bool        waves = false; // wave operations were made statements of their own
 
 protected:
 	void emit_instruction(const spirv_cross::Instruction& instruction) override {
 		const auto* ops  = stream(instruction);
 		const auto  op   = static_cast<spv::Op>(instruction.op);
 		const char* name = nullptr;
+		// A wave operation is a statement of its own. As part of the one expression that uses it, it would be behind an
+		// && or in a ?:, where Metal runs it only in the lanes for which the condition holds: the first lanes of each
+		// row, which have no lane to add, were then missing from the ballot that the others look them up in, and a
+		// prefix sum left them out.
+		if (m_wave_all && IsWaveOperation(op)) {
+			waves = true;
+			forced_temporaries.insert(ops[1]);
+		}
 		switch (op) {
 			case spv::OpAtomicUMax: name = "atomic_max"; break;
 			case spv::OpAtomicUMin: name = "atomic_min"; break;
@@ -837,6 +886,7 @@ private:
 	}
 
 	std::unordered_map<uint32_t, uint32_t> m_widened; // 64-bit value -> the 32-bit one it extends
+	bool                                   m_wave_all = false;
 };
 
 bool WordChar(char c) {
@@ -863,6 +913,14 @@ void SetGraphicsLoopBudget(uint32_t iterations) {
 	                        std::memory_order_relaxed);
 }
 
+void SetRayNodeLimit(uint32_t nodes) {
+	g_ray_nodes.store(nodes, std::memory_order_relaxed);
+}
+
+uint32_t RayNodeLimit() {
+	return g_ray_nodes.load(std::memory_order_relaxed);
+}
+
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs) {
 	MslResult  result;
@@ -876,6 +934,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	                               : g_graphics_budget.load(std::memory_order_relaxed);
 	scan_options.fast_half   = (flags & ShaderFlagFastHalf) != 0;
 	scan_options.short_flush = (flags & ShaderFlagShortFlush) != 0;
+	scan_options.ray_nodes   = (flags & ShaderFlagRayLimit) != 0 ? RayNodeLimit() : 0;
 	std::vector<uint32_t> device_vars;
 	bool                  constant_pointers = false; // guest memory is not written: pointers read it as constant
 	if ((flags & (ShaderFlagNearUnchecked | ShaderFlagConstantReads | ShaderFlagConstantSplit)) != 0) {
@@ -918,7 +977,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		return result;
 	}
 	try {
-		MslCompiler compiler(std::move(scan.words));
+		MslCompiler compiler(std::move(scan.words), (flags & ShaderFlagWaveAll) != 0);
 
 		auto common                   = compiler.get_common_options();
 		common.vertex.fixup_clipspace = (flags & ShaderFlagFixupClipSpace) != 0;
@@ -1213,6 +1272,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				}
 			}
 		}
+		if (compiler.waves) msl.insert(0, WaveMark);
 		result.msl = std::move(msl);
 		result.ok  = true;
 	} catch (const std::exception& e) {
@@ -1386,6 +1446,21 @@ void InsertReadHelpers(std::string& msl, bool vectors) {
 }
 
 } // namespace
+
+bool MslFits(const std::string& msl, uint32_t flags) {
+	const bool all = (flags & ShaderFlagWaveAll) != 0;
+	if (msl.compare(0, sizeof(WaveMark) - 1, WaveMark) == 0) {
+		return all;
+	}
+	if (!all) {
+		return true;
+	}
+	for (size_t at = 0; (at = msl.find("simd_", at)) != std::string::npos; at += 5) {
+		// (Not a wave operation, and our own.)
+		if (msl.compare(at + 5, 16, "is_helper_thread") != 0) return false;
+	}
+	return msl.find("quad_") == std::string::npos;
+}
 
 uint32_t MslSelectReads(std::string& msl) {
 	if (msl.find("using namespace metal;\n") == std::string::npos) return 0;

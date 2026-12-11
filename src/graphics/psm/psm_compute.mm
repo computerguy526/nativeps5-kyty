@@ -3,10 +3,12 @@
 #include "graphics/psm/psm_compute.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/rtSession.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_guard.h"
@@ -31,6 +33,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -128,10 +131,15 @@ struct Kernel {
 	Jobs::Handle               job;
 };
 
+// The ShaderFlags of a program's kernel.
+uint32_t RayFlags(const Program& program) {
+	return program.info.info.uses_bvh && RayNodeLimit() != 0 ? ShaderFlagRayLimit : ShaderFlagNone;
+}
+
 // On a building thread.
 void BuildKernel(Kernel& kernel, const Program& program) {
 	@autoreleasepool {
-		auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+		auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, RayFlags(program),
 		                               /*wait=*/true, 0, program.info.shader_hash, program.guest_key);
 		Pipeline pipeline;
 		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready && module->function != nil) {
@@ -166,7 +174,7 @@ Kernel& AskKernel(const Program& program) {
 	slot         = std::make_unique<Kernel>();
 	auto& kernel = *slot;
 	// (Its record goes to the journal now, whatever happens to the build.)
-	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, RayFlags(program),
 	                               /*wait=*/false, 0, program.info.shader_hash, program.guest_key);
 	bool  ready  = false;
 	if (program.guest_key != 0 && module->state.load(std::memory_order_acquire) == ShaderState::Ready) {
@@ -445,6 +453,9 @@ void LogLarge(const Program& program, const ShaderComputeInputInfo& input, const
 // NPS5_PSM_CSLOG=<present>: every dispatch of the frame after that present (and of the next one).
 bool LogFrame() {
 	static const int64_t at = EnvInt("NPS5_PSM_CSLOG", -1);
+	if (DumpBusy()) {
+		return true;
+	}
 	if (at < 0) {
 		return false;
 	}
@@ -488,6 +499,47 @@ void LogDispatch(const Program& program, const StagePrep& prep, const char* kind
 		text += part;
 	}
 	PSM_LOG("%s", text.c_str());
+}
+
+// A dumped frame: pictures of what the dispatch stored into; with the command buffer's end, the group counts the GPU
+// used and the first words of the buffers written.
+void DumpDispatch(const Program& program, const StagePrep& prep, const uint32_t* counts) {
+	const auto& info = program.info.info;
+	const auto  hash = program.info.shader_hash;
+	std::vector<std::pair<uint32_t, uint64_t>> written;
+	for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size(); i++) {
+		ShaderBufferResource v;
+		std::copy_n(prep.resources.buffers[i].dwords.begin(), 4, v.fields);
+		if (info.buffers[i].written && written.size() < 4) {
+			written.emplace_back(static_cast<uint32_t>(i), v.Base48());
+		}
+	}
+	static uint32_t number = 0;
+	const auto      index  = ++number;
+	PSM_LOG("cslog number %u", index);
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		std::string text;
+		char        part[160];
+		if (counts != nullptr) {
+			std::snprintf(part, sizeof(part), " groups %ux%ux%u", counts[0], counts[1], counts[2]);
+			text += part;
+		}
+		for (const auto& [slot, address]: written) {
+			uint32_t w[8] {};
+			(void)Memory::Read(address, w, sizeof(w));
+			std::snprintf(part, sizeof(part), " | b%u %" PRIx64 " %x %x %x %x %x %x %x %x", slot, address, w[0], w[1],
+			              w[2], w[3], w[4], w[5], w[6], w[7]);
+			text += part;
+		}
+		PSM_LOG("csdone %u %016" PRIx64 "%s", index, hash, text.c_str());
+	}];
+	for (size_t i = 0; i < info.images.size() && i < prep.resources.images.size(); i++) {
+		if (info.images[i].written) {
+			auto       words = prep.resources.images[i].dwords;
+			const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+			DumpKernelImage(ref.null ? nil : ref.texture, hash);
+		}
+	}
 }
 
 NSString* const g_guard_source =
@@ -555,6 +607,27 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 
 DispatchHook g_dispatch_hook = nullptr;
 
+// The shipped renderer's guard (rtSession.h, KYTY_RT_BUDGET_GUARD): a ray kernel over a hierarchy that is not valid
+// runs every ray to the node budget. Once their count in GDS jumps, ray kernels are left out for a while. The first
+// such dispatch it cannot help (NPS5_PSM_RAY_NODES makes it shorter).
+bool HoldsRays() {
+	static const bool on = Settings::RayGuard(std::getenv("NPS5_PSM_RT_GUARD"), std::getenv("KYTY_RT_BUDGET_GUARD"));
+	if (!on) {
+		return false;
+	}
+	static RtSession::BudgetGuard guard;
+	uint32_t                      exhausted = 0;
+	std::memcpy(&exhausted, Sync::GdsData() + Sync::GdsBytes - ShaderRecompiler::RtNodeBudgetGdsFromEnd * 4u, 4);
+	const auto now   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
+	const auto trips = guard.Trips();
+	const bool allow = guard.Allow(exhausted, static_cast<uint64_t>(now.count()));
+	if (guard.Trips() != trips) {
+		PSM_LOG("ray guard: %u rays ran out of nodes (an invalid hierarchy?): ray kernels left out for %llu ms", exhausted,
+		        static_cast<unsigned long long>(guard.CurrentHoldMs()));
+	}
+	return !allow;
+}
+
 bool PublishActive() {
 	static const bool active = Settings::Publish(std::getenv("NPS5_PSM_PUBLISH"),
 	                                             std::getenv("KYTY_COMPUTE_IMAGE_COPY"));
@@ -579,6 +652,7 @@ void PublishSources(const ShaderRecompiler::IR::CompiledShaderInfo& info,
 }
 
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
+	Sync::FlushQueryResults(); // the kernel may count them; before its own ranges are collected
 	const auto& cs = shaders.GetCs();
 	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() ||
 	    (!Guard::MaySubmit() && !Guard::AwaitRecovery())) {
@@ -672,6 +746,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		LogRefused(program->info.shader_hash, counts, indirect ? "indirect" : "direct");
 		return;
 	}
+	if (program->info.info.uses_bvh && HoldsRays()) [[unlikely]] {
+		return;
+	}
 
 	if (LogFrame()) {
 		LogDispatch(*program, prep, gpu_counts ? "gpu-indirect" : indirect ? "indirect" : "direct",
@@ -711,6 +788,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	dispatch.lds_dwords = input.lds_size_dwords;
 	dispatch.fill       = fill;
 	dispatch.fill_word  = fill_word;
+	struct Ranges {
+		~Ranges() { Sync::EndDispatchRanges(); }
+	} ranges;
 	if (!ResolveStage(input.stage, module, bindings, &dispatch)) {
 		g_stats.no_pipeline++;
 		return;
@@ -733,6 +813,11 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		NoteDispatch(what);
 	}
 	Guard::NoteShader(program->info.shader_hash);
+	const bool unknown = bindings.unknown_access || module.refl.uses_bda || module.refl.uses_bindless || bindings.shares_memory;
+	Sync::PlanDispatch({.strict         = unknown || gpu_counts || timed || bindings.writes_images,
+	                    .reads_anywhere = bindings.reads_pointers,
+	                    .images         = bindings.has_images,
+	                    .images_mark    = bindings.images_mark});
 	auto              encoder = ComputeEncoder();
 	Memory::UploadRef guarded;
 	if (gpu_counts) {
@@ -741,8 +826,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		}
 		Sync::BeforeDispatch(encoder, true);
 	} else {
-		Sync::BeforeDispatch(encoder, bindings.unknown_access || module.refl.uses_bda ||
-		                                  module.refl.uses_bindless || bindings.shares_memory);
+		Sync::BeforeDispatch(encoder, unknown);
 	}
 	[encoder setComputePipelineState:pipeline->state];
 	ApplyStage(encoder, EncoderStage::Compute, bindings);
@@ -760,6 +844,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	if (DumpBusy()) [[unlikely]] {
+		DumpDispatch(*program, prep, gpu_counts ? static_cast<const uint32_t*>(guarded.cpu) : nullptr);
+	}
 	if (!pictures.empty()) {
 		NotePictures(pictures);
 	}

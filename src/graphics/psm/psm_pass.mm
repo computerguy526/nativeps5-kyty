@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 
@@ -122,6 +123,9 @@ struct ClearableTarget {
 	uint32_t        slot = 0;
 };
 std::unordered_map<const void*, ClearableTarget> g_clearable;
+// Depth buffers with HTILE as they were bound last, by the address of the depth and of the stencil
+// plane (MaterializeDepthClear).
+std::unordered_map<uint64_t, DepthAttachment> g_clearable_depth;
 
 // Whether the open pass can take a draw with these targets; `why` otherwise.
 bool CanContinue(const PassInfo& pass, EndReason& why) {
@@ -504,6 +508,15 @@ bool Begin(const PassInfo& pass) {
 		if (d.has_stencil) {
 			NoteTargetSurface(d.stencil, 1);
 		}
+		if (d.meta.kind != MetaKind::None) {
+			if (g_clearable_depth.size() > 512) {
+				g_clearable_depth.clear();
+			}
+			g_clearable_depth[d.surface.address] = d;
+			if (d.has_stencil) {
+				g_clearable_depth[d.stencil.address] = d;
+			}
+		}
 	}
 
 	MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -640,6 +653,7 @@ static_assert(sizeof(kEndNames) / sizeof(kEndNames[0]) == static_cast<size_t>(En
 } // namespace
 
 const ActivePass& BeginOrContinue(const PassInfo& pass) {
+	CheckOwner("BeginOrContinue");
 	if (g_pass.open) {
 		EndReason why = EndReason::Targets;
 		if (CanContinue(pass, why)) {
@@ -699,6 +713,7 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 }
 
 void EndPass(EndReason reason) {
+	CheckOwner("EndPass");
 	if (!g_pass.open) {
 		g_pending_reason = EndReason::Other;
 		return;
@@ -775,6 +790,38 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 		return;
 	}
 	ClearTarget(color);
+	MutableTargetCounters().sampled_clears++;
+}
+
+void MaterializeDepthClear(uint64_t address, id<MTLTexture> depth) {
+	MaterializeSurfaceFill(depth);
+	if (!AnyMetaClearPending()) {
+		return;
+	}
+	const auto it = g_clearable_depth.find(address);
+	if (it == g_clearable_depth.end()) {
+		return;
+	}
+	const auto d = it->second;
+	if (!MetaClearPending(d.meta, d.base_layer, d.layer_count)) {
+		return;
+	}
+	// A pass that only takes it.
+	PassInfo pass;
+	pass.depth               = d;
+	pass.depth.depth_write   = false;
+	pass.depth.stencil_write = false;
+	pass.depth.depth_clear   = false;
+	pass.depth.stencil_clear = false;
+	pass.width               = d.surface.width;
+	pass.height              = d.surface.height;
+	pass.layers              = d.layer_count;
+	pass.formats.depth       = d.pixel_format;
+	pass.formats.stencil     = d.has_stencil ? PixelStencil8 : 0;
+	pass.formats.samples     = static_cast<uint8_t>(d.surface.samples);
+	pass.formats.layered     = pass.layers > 1 ? 1 : 0;
+	(void)BeginOrContinue(pass);
+	EndPass(EndReason::Clear);
 	MutableTargetCounters().sampled_clears++;
 }
 

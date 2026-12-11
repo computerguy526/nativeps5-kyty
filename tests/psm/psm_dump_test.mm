@@ -1,0 +1,145 @@
+// psm_dump.mm: pictures of every kind of texture a pass or a kernel can write. A view of the wrong kind stops the app
+// (Metal's own check), so a kind that cannot be pictured has to be left out.
+// psm-src: src/graphics/psm/psm_dump.mm
+#include "psm_test.h"
+
+#include "graphics/psm/psm.h"
+#include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_sync.h"
+
+#include <sys/stat.h>
+#include <string>
+#include <unistd.h>
+
+namespace {
+id<MTLCommandBuffer> g_cb = nil;
+}
+
+namespace Libs::Graphics::Psm {
+Counters& GetCounters() noexcept {
+	static Counters counters;
+	return counters;
+}
+id<MTLDevice> Device() noexcept {
+	return PsmTest::Device();
+}
+id<MTLCommandBuffer> CommandBuffer() {
+	return g_cb;
+}
+void EndEncoders() {}
+namespace Sync {
+void OnComputeEncoderBegin(id<MTLComputeCommandEncoder>) {}
+void OnComputeEncoderEnd(id<MTLComputeCommandEncoder>) {}
+} // namespace Sync
+namespace Compute {
+id<MTLComputePipelineState> BuiltinPipeline(const char*, NSString* source, NSString* function) {
+	NSError* error = nil;
+	return [Device() newComputePipelineStateWithFunction:[PsmTest::Library(source) newFunctionWithName:function]
+	                                               error:&error];
+}
+} // namespace Compute
+} // namespace Libs::Graphics::Psm
+
+using namespace Libs::Graphics::Psm;
+
+namespace {
+
+id<MTLTexture> Texture(MTLTextureType type, MTLPixelFormat format, uint32_t size, uint32_t depth, uint32_t layers,
+                       uint32_t samples = 1, bool read = true) {
+	auto* d           = [MTLTextureDescriptor new];
+	d.textureType     = type;
+	d.pixelFormat     = format;
+	d.width           = size;
+	d.height          = size;
+	d.depth           = depth;
+	d.arrayLength     = layers;
+	d.sampleCount     = samples;
+	d.mipmapLevelCount = samples == 1 ? 2 : 1;
+	d.storageMode     = MTLStorageModePrivate;
+	d.usage           = MTLTextureUsageRenderTarget | (read ? MTLTextureUsageShaderRead : 0);
+	return [Device() newTextureWithDescriptor:d];
+}
+
+std::string Folder() {
+	static const std::string path = [] {
+		char text[] = "/tmp/psm_dump_test.XXXXXX";
+		return std::string(mkdtemp(text));
+	}();
+	return path;
+}
+
+bool Written(const char* name) {
+	struct stat info {};
+	return ::stat((Folder() + name).c_str(), &info) == 0 && info.st_size > 54;
+}
+
+// A pass that clears the texture, with its picture.
+void Pass(id<MTLTexture> texture, uint32_t level, uint32_t slice, bool depth) {
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb                        = cb;
+		MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		if (depth) {
+			rp.depthAttachment.texture     = texture;
+			rp.depthAttachment.slice       = slice;
+			rp.depthAttachment.level       = level;
+			rp.depthAttachment.loadAction  = MTLLoadActionClear;
+			rp.depthAttachment.storeAction = MTLStoreActionStore;
+		} else {
+			auto* c       = rp.colorAttachments[0];
+			c.texture     = texture;
+			c.level       = level;
+			c.loadAction  = MTLLoadActionClear;
+			c.storeAction = MTLStoreActionStore;
+			(texture.textureType == MTLTextureType3D ? (c.depthPlane = slice) : (c.slice = slice));
+		}
+		id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+		DumpPassBegin(rp);
+		[encoder endEncoding];
+		DumpPassEnd(cb);
+	}));
+}
+
+} // namespace
+
+PSM_TEST(every_kind_of_target) {
+	if (Device() == nil) return;
+	setenv("NPS5_PSM_DUMP_PASSES", "0", 1);
+	setenv("KYTY_DUMP_DIR", Folder().c_str(), 1);
+	Pass(Texture(MTLTextureType2D, MTLPixelFormatRGBA16Float, 256, 1, 1), 0, 0, false);
+	Pass(Texture(MTLTextureType3D, MTLPixelFormatRGBA16Float, 256, 24, 1), 0, 5, false); // (what stopped the game)
+	Pass(Texture(MTLTextureType3D, MTLPixelFormatR32Uint, 256, 24, 1), 1, 3, false);
+	Pass(Texture(MTLTextureType2DArray, MTLPixelFormatRG32Uint, 256, 1, 4), 0, 3, false);
+	Pass(Texture(MTLTextureTypeCube, MTLPixelFormatRGBA8Unorm, 256, 1, 1), 1, 5, false);
+	Pass(Texture(MTLTextureTypeCubeArray, MTLPixelFormatRGBA8Unorm, 256, 1, 2), 0, 11, false);
+	Pass(Texture(MTLTextureType2DArray, MTLPixelFormatDepth32Float, 256, 1, 4), 0, 2, true);
+	Pass(Texture(MTLTextureTypeCube, MTLPixelFormatDepth32Float, 256, 1, 1), 0, 2, true);
+	// Left out: multisampled, not readable.
+	Pass(Texture(MTLTextureType2DMultisample, MTLPixelFormatRGBA8Unorm, 256, 1, 1, 4), 0, 0, false);
+	Pass(Texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 256, 1, 1, 1, false), 0, 0, false);
+	for (const char* name: {"/p0_00_c0.bmp", "/p0_01_c0.bmp", "/p0_02_c0.bmp", "/p0_03_c0.bmp", "/p0_03_c0.u32",
+	                        "/p0_04_c0.bmp", "/p0_05_c0.bmp", "/p0_06_z.bmp", "/p0_06_z.f32", "/p0_07_z.bmp"}) {
+		PSM_CHECK(Written(name));
+	}
+	PSM_CHECK(!Written("/p0_08_c0.bmp"));
+	PSM_CHECK(!Written("/p0_09_c0.bmp"));
+}
+
+PSM_TEST(views) {
+	if (Device() == nil) return;
+	auto volume = Texture(MTLTextureType3D, MTLPixelFormatRGBA8Unorm, 64, 8, 1);
+	PSM_CHECK(DumpView(volume, 0, 7).textureType == MTLTextureType3D);
+	PSM_CHECK(DumpView(volume, 0, 8) == nil);
+	PSM_CHECK(DumpView(volume, 1, 4) == nil); // four planes in level 1
+	auto cube = Texture(MTLTextureTypeCube, MTLPixelFormatRGBA8Unorm, 64, 1, 1);
+	PSM_CHECK(DumpView(cube, 0, 5).textureType == MTLTextureType2D);
+	PSM_CHECK(DumpView(cube, 0, 6) == nil);
+	auto layers = Texture(MTLTextureType2DArray, MTLPixelFormatRGBA8Unorm, 64, 1, 3);
+	PSM_CHECK(DumpView(layers, 1, 2).textureType == MTLTextureType2D);
+	PSM_CHECK(DumpView(layers, 1, 3) == nil);
+	PSM_CHECK(DumpView(layers, 2, 0) == nil);
+	PSM_CHECK(DumpView(Texture(MTLTextureType2DMultisample, MTLPixelFormatRGBA8Unorm, 64, 1, 1, 4), 0, 0) == nil);
+}
+
+PSM_TEST_MAIN()

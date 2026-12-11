@@ -42,6 +42,9 @@ namespace Common {
 // --- stubs ---------------------------------------------------------------------------------------
 
 namespace Libs::Graphics::Psm {
+bool DumpBusy() {
+	return false;
+}
 namespace {
 constexpr uint64_t        GuestBase = 0x40000000ull;
 constexpr uint64_t        GuestSize = 64ull << 20u;
@@ -146,9 +149,11 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 }
 } // namespace Memory
 void NoteSampled(id<MTLTexture>) {}
+void MaterializeDepthClear(uint64_t, id<MTLTexture>) {}
 namespace Sync {
 void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 void     NoteGpuWrite(uint64_t, uint64_t) {}
+void     NoteDrawRead(uint64_t, uint64_t) {}
 bool     GpuWritePending(uint64_t, uint64_t) noexcept { return g_gpu_write != 0; }
 uint64_t ImageWriteMark() noexcept { return 1; }
 uint64_t CurrentTick() noexcept { return g_tick; }

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -165,6 +166,8 @@ private:
 	uint64_t                                       m_next_submission_sequence = 1;
 	uint64_t                                       m_done_boundary            = 0;
 	uint32_t                                       m_done_waiters             = 0;
+	// psm, NPS5_PSM_FRAME_DONE: the GPU tick each consumed submission ends in (m_queue_mutex).
+	std::map<uint64_t, uint64_t>                   m_consumed_ticks;
 	Common::CondVar                                m_done_progress;
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;

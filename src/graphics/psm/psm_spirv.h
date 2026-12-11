@@ -84,7 +84,14 @@ enum ShaderFlags : uint32_t {
 	// Vertex shaders: bounds-checked reads of two to four dwords in a row are one load (bone matrices);
 	// the dwords outside the buffer are left out of it. Best with ShaderFlagSelectReads.
 	ShaderFlagVectorReads = 1u << 21u,
+	// Ray kernels (no bit of NPS5_PSM_SHADER_OPT): SetRayNodeLimit's budget instead of the recompiler's.
+	ShaderFlagRayLimit = 1u << 22u,
+	// Wave operations run in all lanes of their block (NPS5_PSM_WAVE_ALL): each is a statement of its own. Without
+	// it one that only an && or a ?: uses runs in the lanes where the condition holds.
+	ShaderFlagWaveAll = 1u << 23u,
 };
+// NPS5_PSM_WAVE_ALL's default.
+inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
 inline constexpr uint32_t ShaderOptMask    = 0x3fffu;
@@ -186,8 +193,16 @@ struct MslResult {
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs = 0);
 
+// The text is the one of ShaderFlagWaveAll that these flags ask for. One without wave operations is both.
+[[nodiscard]] bool MslFits(const std::string& msl, uint32_t flags);
+
 // Loop iterations a vertex or pixel shader invocation may run (0: the default, 4096).
 void SetGraphicsLoopBudget(uint32_t iterations);
+// The hierarchy nodes one ray of a kernel may test (ShaderFlagRayLimit); then every loop of it is left. The
+// recompiler's own budget (KYTY_RT_NODE_BUDGET, 8192) bounds a kernel over an invalid hierarchy to seconds.
+// 0: the recompiler's.
+void                   SetRayNodeLimit(uint32_t nodes);
+[[nodiscard]] uint32_t RayNodeLimit();
 
 // A step of SpirvToMsl (tests): a new budget in front of every outermost loop of the entry point.
 // Returns the loops found.
