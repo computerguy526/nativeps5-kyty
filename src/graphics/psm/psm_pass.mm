@@ -801,6 +801,10 @@ void NoteClearableImage(id<MTLTexture> texture, const ColorAttachment& color) {
 	g_clearable_images[(__bridge const void*)texture] = color;
 }
 
+void ForgetClearableImage(id<MTLTexture> texture) {
+	g_clearable_images.erase((__bridge const void*)texture);
+}
+
 static void ClearImage(id<MTLTexture> base) {
 	const auto it = g_clearable_images.find((__bridge const void*)base);
 	if (it == g_clearable_images.end() || !MetaClearPending(it->second.meta, 0, 1) ||

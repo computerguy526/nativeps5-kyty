@@ -485,6 +485,7 @@ struct MetaRange {
 	MetaKind kind   = MetaKind::None;
 	uint32_t slices = 1;
 	uint64_t armed  = 0; // one bit per slice (up to 64) with a pending fast clear
+	bool     target = false; // of a render target (not only of an image that a T# names)
 	bool     word_known = false;
 	uint32_t word       = 0;
 	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
@@ -778,6 +779,7 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 		return;
 	}
 	Fill fill {address, size, word_known, word};
+	const Fill told = fill;
 	if (DumpBusy()) [[unlikely]] {
 		PSM_LOG("cslog metadata write 0x%llx+0x%llx word %d %08x meta %d", static_cast<unsigned long long>(address),
 		        static_cast<unsigned long long>(size), word_known ? 1 : 0, word, IsMetadataRange(address, size) ? 1 : 0);
@@ -821,7 +823,9 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
 		if (it->first + it->second.size > address) {
 			known = true;
-			ApplyFill(it->first, it->second, fill);
+			// (what a word that is not known may be is a guess for targets: kernels write all kinds of things to the
+			// memory of an image that a frame does not use)
+			ApplyFill(it->first, it->second, it->second.target ? fill : told);
 		}
 	}
 	if (known) {
@@ -1146,6 +1150,7 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	}
 	const auto [it, inserted] = g_meta.try_emplace(meta.address);
 	auto& range               = it->second;
+	range.target |= past;
 	if (!inserted && range.kind == meta.kind && range.size >= meta.size) {
 		return;
 	}
