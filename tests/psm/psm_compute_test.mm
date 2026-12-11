@@ -170,6 +170,7 @@ uint64_t Prefill(const IR::CompiledShaderInfo&, uint32_t, uint64_t) { return 0; 
 bool StandIn(const IR::CompiledShaderInfo&, uint32_t, const uint32_t*, const ViewUse&, TextureRef&) { return false; }
 } // namespace Fills
 void NoteEndReason(EndReason) {}
+void NoteGuestFlush() {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
