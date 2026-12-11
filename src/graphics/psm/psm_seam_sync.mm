@@ -144,8 +144,8 @@ using BarrierKind = Psm::Sync::BarrierKind;
 using FlushCause  = Psm::Sync::FlushCause;
 using FlushAnswer = Psm::FlushAnswer;
 using DeferKind   = Psm::Sync::OpKind;
-inline uint64_t CurrentTick() { return Fx::CurrentTick(); }
-inline uint64_t KnownGpuTick() { return Fx::KnownGpuTick(); }
+inline uint64_t CurrentTick() { return Psm::Sync::CurrentTick(); }
+inline uint64_t KnownGpuTick() { return Psm::Sync::KnownGpuTick(); }
 inline uint64_t Activity() { return Psm::Sync::Activity(); }
 inline int64_t  LazyLead() { return Psm::Sync::FlushState().lazy; }
 inline void     WaitTick(uint64_t tick) { Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick); }
@@ -160,8 +160,8 @@ inline void PopReady() { Psm::Sync::PopReadyOperations(); }
 inline void PopPending() { Psm::Sync::PopPendingOperations(); }
 inline void DrainPriority() { Psm::Sync::DrainPriorityOperations(); }
 inline void WaitPriority(uint64_t tick) { Psm::Sync::WaitPriorityOperations(tick); }
-inline void DrainDraws() { Fx::DrainDraws(); }
-inline void DrainDrawsForLabel() { Fx::DrainDrawsForLabel(); }
+inline void DrainDraws() { Psm::DrainDraws(); }
+inline void DrainDrawsForLabel() { Psm::DrainDrawsForLabel(); }
 inline void EndRendering() {
 	Fx::DrainDraws();
 	if (Psm::PassOpen()) {
@@ -169,11 +169,11 @@ inline void EndRendering() {
 	}
 }
 inline void Barrier(BarrierKind kind) { Psm::DrawBarrier(static_cast<uint32_t>(kind)); } // behind the queued draws
-inline bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) { return Fx::LabelFill(dst, bytes, value); }
-inline bool TakeQueryClear(uint64_t dst, uint64_t bytes) { return Fx::TakeQueryClear(dst, bytes); }
-inline bool IsGpuWritten(uint64_t addr, uint64_t size) { return Fx::IsGpuWritten(addr, size); }
-inline void LogGuestWrite(const char* what, uint64_t addr, uint64_t size) { Fx::LogGuestWrite(what, addr, size); }
-inline uint64_t Presents() { return Fx::Presents(); }
+inline bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) { return Psm::Sync::LabelFill(dst, bytes, value); }
+inline bool TakeQueryClear(uint64_t dst, uint64_t bytes) { return Psm::Sync::TakeQueryClear(dst, bytes); }
+inline bool IsGpuWritten(uint64_t addr, uint64_t size) { return Psm::Memory::IsGpuWritten(addr, size); }
+inline void LogGuestWrite(const char* what, uint64_t addr, uint64_t size) { Psm::Memory::LogGuestWrite(what, addr, size); }
+inline uint64_t Presents() { return Psm::GetCounters().presents.load(std::memory_order_relaxed); }
 inline bool IsMapped(uint64_t addr, uint64_t size) { return Psm::Memory::IsMapped(addr, size); }
 inline bool NoteCpuWrite(uint64_t addr, uint64_t size) { return Psm::Memory::NoteCpuWrite(addr, size); }
 inline void Connect(Libs::Graphics::MasterSemaphore& m, bool* pass_open, uint64_t* pass_serial, bool (*recording)()) {
@@ -183,7 +183,7 @@ inline void Connect(Libs::Graphics::MasterSemaphore& m, bool* pass_open, uint64_
 	static bool (*front)() = nullptr;
 	front                  = recording;
 	Psm::Sync::SetRecordingThreadCheck([] { return front() || Psm::StageQueue::OnStage(); });
-	Psm::Sync::SetDrawDrain([] { Fx::DrainDraws(); });
+	Psm::Sync::SetDrawDrain([] { Psm::DrainDraws(); });
 }
 inline void Disconnect() {
 	Psm::Sync::SetTickMirror(nullptr, nullptr);
