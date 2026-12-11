@@ -2374,6 +2374,7 @@ std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl) {
 
 bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 	Reader r {bytes};
+	refl.loop_words = 0;
 	VisitPlain(refl, [&](auto& v) { r.Get(v); });
 	uint32_t count = 0;
 	r.Get(count);

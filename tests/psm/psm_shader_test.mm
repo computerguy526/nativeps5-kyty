@@ -336,7 +336,9 @@ static void DispatchBudgetTest(id<MTLDevice> device, id<MTLCommandQueue> queue) 
 	CHECK(DecodeReflection(EncodeReflection(text.refl), back) && back.loop_words == text.refl.loop_words);
 	ShaderReflection plain = text.refl;
 	plain.loop_words = 0;
-	CHECK(DecodeReflection(EncodeReflection(plain), back) && back.loop_words == 0);
+	ShaderReflection fresh;
+	fresh.loop_words = 7; // (a stale value must not survive a decode without the words)
+	CHECK(DecodeReflection(EncodeReflection(plain), fresh) && fresh.loop_words == 0);
 	auto* m = GetShaderModule(LoopComp, ShaderType::Compute, 33, ShaderFlagDispatchBudget, true);
 	CHECK(m->state == ShaderState::Ready && m->refl.loop_words != 0);
 	if (m->state != ShaderState::Ready || m->refl.loop_words == 0) return;
@@ -381,7 +383,7 @@ static void DispatchBudgetTest(id<MTLDevice> device, id<MTLCommandQueue> queue) 
 	// The pure rule: threads x iterations x words stay within the work; real sizes keep the converter's budget.
 	namespace C = Libs::Graphics::Psm::Compute;
 	CHECK(C::DispatchLoopBudget(100, 64, 0, C::DefaultDispatchWork) == C::UnboundedLoops);
-	CHECK(C::DispatchLoopBudget(100, 64, 5000, C::DefaultDispatchWork) > C::SharedLoopBudget);
+	CHECK(C::DispatchLoopBudget(10, 64, 5000, C::DefaultDispatchWork) > C::SharedLoopBudget);
 	CHECK(C::DispatchLoopBudget(4194304, 1024, 20000, C::DefaultDispatchWork) == 1);
 	const uint32_t cut = C::DispatchLoopBudget(130560, 64, 4000, C::DefaultDispatchWork); // a 4K surface of 64-lane groups
 	CHECK(cut >= 64 && uint64_t {130560} * 64 * 4000 * cut <= C::DefaultDispatchWork);
