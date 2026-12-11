@@ -209,6 +209,31 @@ int main() {
 		(void)p.TickAndPublish(1.1, In(0, 0, 0));
 		CHECK(CurrentPlan().drawables == 2 && CurrentPlan().min_duration_s == 0.0);
 	}
+	// ---- the front end's auto interval drives rule 2 (one estimator: PresentPlan has none of its own when given one)
+	{
+		PresentPlan p;
+		auto in = In(0, 1, 0, 120.0);
+		in.auto_interval_s = 1.0 / 30.0;
+		auto a = p.TickAndPublish(1.0, in);
+		CHECK(a.source == PaceSource::PacerAuto);
+		NEARV(a.throttle_s, 1.0 / 30.0, 1e-9);
+		NEARV(a.min_duration_s, Libs::Graphics::Psm::Pacing::MinimumDuration(1.0 / 30.0, 120.0), 1e-12);
+		CHECK(CurrentPlan().drawables == 3);
+		in.auto_interval_s = 0.0;                       // the pacer went unpaced
+		a = p.TickAndPublish(2.0, in);
+		CHECK(a.source == PaceSource::None && a.throttle_s == 0.0 && CurrentPlan().drawables == 2);
+		in.auto_interval_s = 0.025;                     // but KYTY_PACER is off (word 0): the front end's number is ignored
+		in.words.pacer = 0;
+		a = p.TickAndPublish(3.0, in);
+		CHECK(a.source == PaceSource::None);
+		in.words.pacer = 1; in.words.limit_milli = 30000; // a numeric word still beats it
+		a = p.TickAndPublish(4.0, in);
+		CHECK(a.source == PaceSource::LimitMilli && std::fabs(a.throttle_s - 1.0 / 30.0) < 1e-9);
+		// the cell between the front end and the renderer
+		SetAutoPacerInterval(0.0333);
+		CHECK(AutoPacerInterval() == 0.0333);
+		SetAutoPacerInterval(0.0);
+	}
 	std::printf(g_fail == 0 ? "KeelPaceTests: ok\n" : "KeelPaceTests: %d FAILED\n", g_fail);
 	return g_fail == 0 ? 0 : 1;
 }

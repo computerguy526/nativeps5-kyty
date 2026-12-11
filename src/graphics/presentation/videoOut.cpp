@@ -11,6 +11,7 @@
 #include "common/hleWaitStats.h"
 #include "common/latTrace.h"
 #include "common/limiter.h"
+#include "keel/host.h"
 #include "common/liveSwitch.h"
 #include "common/logging/log.h"
 #include "common/paceLog.h"
@@ -1077,6 +1078,7 @@ static void PacerTick(PacerRun& r) {
 	g_pacer_on_flag.store(value != 0 && !explicit_limit, std::memory_order_relaxed);
 	if (value == 0 || explicit_limit) {
 		g_pacer_ticks.store(0, std::memory_order_relaxed);
+		Keel::Host::SetAutoPacerInterval(0.0);
 		return;
 	}
 	const auto freq = static_cast<double>(Common::Timer::QueryPerformanceFrequency());
@@ -1097,6 +1099,7 @@ static void PacerTick(PacerRun& r) {
 	}
 	r.ctl.SetMovie(PacerMovieHint(r, now));
 	const double T = r.ctl.Tick(now);
+	Keel::Host::SetAutoPacerInterval(T); // read by the renderer side (keel/host/pace.h) under KEEL_HOST=1; unused otherwise
 	g_pacer_ticks.store(T > 0.0 ? static_cast<uint64_t>(T * freq + 0.5) : 0,
 	                    std::memory_order_relaxed);
 	char mb[16];

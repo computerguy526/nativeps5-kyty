@@ -1,3 +1,102 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Owner: part decode. One row per opcode / custom NOP: min/max body words, class (State/Draw/Sync/Wait/Flow/Mem), handler.
-// X(name, opcode, min_words, max_words, class)
+// Owner: part decode. The PM4 opcode table: one row per opcode and per custom NOP (R) id. Sizes are BODY words (header excluded,
+// = count field + 1). Sources: the cmd_id checks of Kyty's handlers in graphics/guest_gpu/command_processor/pm4Handlers.cpp;
+// rows Kyty has no handler for are flagged Unh (they take 1..max or the size real hardware uses; the front decides what to do).
+// Flags: Two = only min or max is valid (not the range between); Unh = Kyty has no handler; Cond = COND_EXEC guard check.
+//
+// KEEL_CP_HANDLER(Name)                                   one id per handler (names follow Kyty's CpOp* functions)
+// KEEL_CP_STD(IT_x, min, max, Class, Handler, Flags)      opcode IT_x (value from keel/pm4.h)
+// KEEL_CP_CUSTOM(R_x, min, max, Class, Handler, Flags)    NOP with R == R_x
+// Classes: Filler State Draw Sync Wait Flow Mem
+
+#ifdef KEEL_CP_HANDLER
+KEEL_CP_HANDLER(Nop) KEEL_CP_HANDLER(PushMarker) KEEL_CP_HANDLER(PopMarker) KEEL_CP_HANDLER(SetBase)
+KEEL_CP_HANDLER(ClearState) KEEL_CP_HANDLER(IndexBufferSize) KEEL_CP_HANDLER(DispatchDirect)
+KEEL_CP_HANDLER(DispatchIndirect) KEEL_CP_HANDLER(SetPredication) KEEL_CP_HANDLER(CondExec)
+KEEL_CP_HANDLER(DrawIndirect) KEEL_CP_HANDLER(IndexBase) KEEL_CP_HANDLER(DrawIndex) KEEL_CP_HANDLER(ContextControl)
+KEEL_CP_HANDLER(IndexType) KEEL_CP_HANDLER(DrawIndirectMulti) KEEL_CP_HANDLER(DrawIndexAuto) KEEL_CP_HANDLER(NumInstances)
+KEEL_CP_HANDLER(DrawIndexOffset) KEEL_CP_HANDLER(WriteData) KEEL_CP_HANDLER(MemSemaphore) KEEL_CP_HANDLER(DrawIndexMultiInst)
+KEEL_CP_HANDLER(WaitRegMem32) KEEL_CP_HANDLER(IndirectBuffer) KEEL_CP_HANDLER(CopyData) KEEL_CP_HANDLER(CpDma)
+KEEL_CP_HANDLER(PfpSyncMe) KEEL_CP_HANDLER(SurfaceSync) KEEL_CP_HANDLER(EventWrite) KEEL_CP_HANDLER(EventWriteEop)
+KEEL_CP_HANDLER(EventWriteEos) KEEL_CP_HANDLER(ReleaseMem) KEEL_CP_HANDLER(DmaData) KEEL_CP_HANDLER(AcquireMem)
+KEEL_CP_HANDLER(Rewind) KEEL_CP_HANDLER(IndirectShRegs) KEEL_CP_HANDLER(IndirectUcRegs) KEEL_CP_HANDLER(SetConfigReg)
+KEEL_CP_HANDLER(SetContextReg) KEEL_CP_HANDLER(SetShaderReg) KEEL_CP_HANDLER(SetQueueReg) KEEL_CP_HANDLER(SetUconfigReg)
+KEEL_CP_HANDLER(WriteConstRam) KEEL_CP_HANDLER(DumpConstRam) KEEL_CP_HANDLER(IncrementCeCounter)
+KEEL_CP_HANDLER(IncrementDeCounter) KEEL_CP_HANDLER(WaitOnCeCounter) KEEL_CP_HANDLER(WaitOnDeCounterDiff)
+KEEL_CP_HANDLER(DispatchDraw) KEEL_CP_HANDLER(GetLodStats) KEEL_CP_HANDLER(WaitRegMem64) KEEL_CP_HANDLER(IndirectCxRegs)
+KEEL_CP_HANDLER(DispatchReset) KEEL_CP_HANDLER(DrawReset) KEEL_CP_HANDLER(WaitFlipDone) KEEL_CP_HANDLER(Flip)
+KEEL_CP_HANDLER(ContextState) KEEL_CP_HANDLER(Pssr)
+#endif
+
+#ifdef KEEL_CP_STD
+KEEL_CP_STD(IT_NOP,                       1, 0x3fff, Filler, Nop,               0)  // R selects the custom rows below
+KEEL_CP_STD(IT_SET_BASE,                  3, 3,      State,  SetBase,           0)
+KEEL_CP_STD(IT_CLEAR_STATE,               1, 1,      State,  ClearState,        0)
+KEEL_CP_STD(IT_INDEX_BUFFER_SIZE,         1, 1,      State,  IndexBufferSize,   0)
+KEEL_CP_STD(IT_DISPATCH_DIRECT,           4, 4,      Draw,   DispatchDirect,    0)
+KEEL_CP_STD(IT_DISPATCH_INDIRECT,         2, 3,      Draw,   DispatchIndirect,  Two)
+KEEL_CP_STD(IT_SET_PREDICATION,           2, 0x4000, Flow,   SetPredication,    0)
+KEEL_CP_STD(IT_COND_EXEC,                 4, 0x4000, Flow,   CondExec,          Cond)
+KEEL_CP_STD(IT_DRAW_INDIRECT,             4, 4,      Draw,   DrawIndirect,      0)
+KEEL_CP_STD(IT_DRAW_INDEX_INDIRECT,       4, 4,      Draw,   DrawIndirect,      0)
+KEEL_CP_STD(IT_INDEX_BASE,                2, 2,      State,  IndexBase,         0)
+KEEL_CP_STD(IT_DRAW_INDEX_2,              5, 5,      Draw,   DrawIndex,         0)
+KEEL_CP_STD(IT_CONTEXT_CONTROL,           1, 0x4000, State,  ContextControl,    Unh)
+KEEL_CP_STD(IT_INDEX_TYPE,                1, 1,      State,  IndexType,         0)
+KEEL_CP_STD(IT_DRAW_INDIRECT_MULTI,       9, 9,      Draw,   DrawIndirectMulti, 0)
+KEEL_CP_STD(IT_DRAW_INDEX_AUTO,           2, 2,      Draw,   DrawIndexAuto,     0)
+KEEL_CP_STD(IT_NUM_INSTANCES,             1, 1,      State,  NumInstances,      0)
+KEEL_CP_STD(IT_INDIRECT_BUFFER_CNST,      1, 0x4000, Flow,   IndirectBuffer,    Unh)
+KEEL_CP_STD(IT_DRAW_INDEX_OFFSET_2,       4, 4,      Draw,   DrawIndexOffset,   0)
+KEEL_CP_STD(IT_WRITE_DATA,                3, 0x4000, Mem,    WriteData,         0)
+KEEL_CP_STD(IT_MEM_SEMAPHORE,             3, 3,      Wait,   MemSemaphore,      0)
+KEEL_CP_STD(IT_DRAW_INDEX_INDIRECT_MULTI, 9, 9,      Draw,   DrawIndirectMulti, 0)
+KEEL_CP_STD(IT_DRAW_INDEX_MULTI_INST,     8, 8,      Draw,   DrawIndexMultiInst,0)
+KEEL_CP_STD(IT_WAIT_REG_MEM,              6, 6,      Wait,   WaitRegMem32,      0)
+KEEL_CP_STD(IT_INDIRECT_BUFFER,           3, 13,     Flow,   IndirectBuffer,    Two)  // 3 = call/chain, 13 = conditional branch
+KEEL_CP_STD(IT_COPY_DATA,                 5, 5,      Mem,    CopyData,          0)
+KEEL_CP_STD(IT_CP_DMA,                    1, 0x4000, Mem,    CpDma,             Unh)
+KEEL_CP_STD(IT_PFP_SYNC_ME,               1, 1,      Sync,   PfpSyncMe,         0)
+KEEL_CP_STD(IT_SURFACE_SYNC,              1, 0x4000, Sync,   SurfaceSync,       Unh)
+KEEL_CP_STD(IT_EVENT_WRITE,               1, 0x4000, Sync,   EventWrite,        0)  // event type 0x39 needs 3 (front)
+KEEL_CP_STD(IT_EVENT_WRITE_EOP,           5, 5,      Sync,   EventWriteEop,     0)
+KEEL_CP_STD(IT_EVENT_WRITE_EOS,           4, 4,      Sync,   EventWriteEos,     0)
+KEEL_CP_STD(IT_RELEASE_MEM,               7, 7,      Sync,   ReleaseMem,        0)
+KEEL_CP_STD(IT_DMA_DATA,                  6, 6,      Mem,    DmaData,           0)
+KEEL_CP_STD(IT_ACQUIRE_MEM,               6, 7,      Sync,   AcquireMem,        0)
+KEEL_CP_STD(IT_REWIND,                    1, 1,      Wait,   Rewind,            0)
+KEEL_CP_STD(IT_SET_SH_REG_INDIRECT,       4, 4,      State,  IndirectShRegs,    0)
+KEEL_CP_STD(IT_SET_UCONFIG_REG_INDIRECT,  4, 4,      State,  IndirectUcRegs,    0)
+KEEL_CP_STD(IT_SET_CONFIG_REG,            2, 0x4000, State,  SetConfigReg,      Unh)
+KEEL_CP_STD(IT_SET_CONTEXT_REG,           2, 0x4000, State,  SetContextReg,     0)
+KEEL_CP_STD(IT_SET_SH_REG,                2, 0x4000, State,  SetShaderReg,      0)
+KEEL_CP_STD(IT_SET_QUEUE_REG,             2, 0x4000, State,  SetQueueReg,       Unh)
+KEEL_CP_STD(IT_SET_UCONFIG_REG,           2, 0x4000, State,  SetUconfigReg,     0)
+KEEL_CP_STD(IT_SET_UCONFIG_REG_INDEX,     2, 0x4000, State,  SetUconfigReg,     0)
+KEEL_CP_STD(IT_WRITE_CONST_RAM,           1, 0x4000, Mem,    WriteConstRam,     0)
+KEEL_CP_STD(IT_DUMP_CONST_RAM,            4, 4,      Mem,    DumpConstRam,      0)
+KEEL_CP_STD(IT_INCREMENT_CE_COUNTER,      1, 1,      Sync,   IncrementCeCounter,0)
+KEEL_CP_STD(IT_INCREMENT_DE_COUNTER,      1, 1,      Sync,   IncrementDeCounter,0)
+KEEL_CP_STD(IT_WAIT_ON_CE_COUNTER,        1, 1,      Wait,   WaitOnCeCounter,   0)
+KEEL_CP_STD(IT_WAIT_ON_DE_COUNTER_DIFF,   1, 1,      Wait,   WaitOnDeCounterDiff,0)
+KEEL_CP_STD(IT_DISPATCH_DRAW,             1, 0x4000, Draw,   DispatchDraw,      Unh)
+KEEL_CP_STD(IT_GET_LOD_STATS,             4, 4,      Mem,    GetLodStats,       0)
+KEEL_CP_STD(IT_WAIT_REG_MEM_64,           8, 8,      Wait,   WaitRegMem64,      0)
+KEEL_CP_STD(IT_SET_CONTEXT_REG_INDIRECT,  4, 4,      State,  IndirectCxRegs,    0)
+#endif
+
+#ifdef KEEL_CP_CUSTOM
+KEEL_CP_CUSTOM(R_ZERO,           1, 0x3fff, Filler, Nop,          0)
+KEEL_CP_CUSTOM(R_DRAW_RESET,     1, 0x3fff, State,  DrawReset,    Unh)
+KEEL_CP_CUSTOM(R_WAIT_FLIP_DONE, 6, 6,      Wait,   WaitFlipDone, 0)
+KEEL_CP_CUSTOM(R_DISPATCH_RESET, 1, 1,      State,  DispatchReset,0)
+KEEL_CP_CUSTOM(R_PUSH_MARKER,    1, 0x3fff, Filler, PushMarker,   0)
+KEEL_CP_CUSTOM(R_POP_MARKER,     1, 0x3fff, Filler, PopMarker,    0)
+KEEL_CP_CUSTOM(R_ACQUIRE_MEM,    7, 7,      Sync,   AcquireMem,   0)
+KEEL_CP_CUSTOM(R_WRITE_DATA,     3, 0x3fff, Mem,    WriteData,    Unh)
+KEEL_CP_CUSTOM(R_FLIP,           5, 5,      Sync,   Flip,         0)
+KEEL_CP_CUSTOM(R_RELEASE_MEM,    7, 7,      Sync,   ReleaseMem,   0)
+KEEL_CP_CUSTOM(R_DMA_DATA,       6, 6,      Mem,    DmaData,      Unh)
+KEEL_CP_CUSTOM(R_CONTEXT_STATE,  2, 4,      State,  ContextState, Two)
+KEEL_CP_CUSTOM(R_PSSR,           52, 0x3fff,Sync,   Pssr,         0)
+#endif
