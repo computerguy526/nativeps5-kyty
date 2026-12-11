@@ -220,7 +220,9 @@ inline constexpr Word PlayVirtualTextures[] = {
     {"KYTY_BACK_ADDRESS_BASES", "1"},
     {"KYTY_BACK_ADDRESS_BASES_GFX", "1"},
 };
-inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}};
+// Even motion for 0.7 ms a frame: the game's own clock steps 1.0 ms from frame to frame instead of 3.7 (one level).
+inline constexpr Word PlayEvenMotion[] = {{"NPS5_PSM_FLIP_NOW", "1"}};
+inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}, {"PPSA21567", PlayEvenMotion}};
 
 // get, set: as ApplyFast. Whether the word is on.
 template <typename Get, typename Set>

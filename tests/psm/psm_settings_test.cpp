@@ -187,9 +187,11 @@ PSM_TEST(play_is_one_word) {
 		PSM_CHECK(env["KYTY_BACK_ADDRESS_BASES"] == "1" && env["KYTY_BACK_ADDRESS_BASES_GFX"] == "64");
 	}
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}}));
-	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && !env.contains("NPS5_PSM_FLIP_NOW"));
+	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && env["NPS5_PSM_FLIP_NOW"] == "1");
 	PSM_CHECK(!env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}}) && env["NPS5_PSM_FRAME_DONE"] == "0");
+	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW")); // (single titles only)
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}, {"NPS5_PSM_FLIP_NOW", "0"}}) && env["NPS5_PSM_FLIP_NOW"] == "0");
 	// Even frames at the profile's rate.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}}) && env["NPS5_PSM_PACING"] == "1");
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "0"}}) && !env.contains("NPS5_PSM_PACING"));
