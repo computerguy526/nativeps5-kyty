@@ -13,8 +13,10 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
+#include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ProgramCodec.h"
 #include "graphics/shader/shaderVertexAliases.h"
@@ -183,6 +185,8 @@ const char* StageName(ShaderType stage) {
 	}
 }
 
+std::mutex& CsLaneMutex();
+
 void InitDisk(State& state) {
 	if (state.disk_tried) {
 		return;
@@ -194,7 +198,10 @@ void InitDisk(State& state) {
 	}
 	ProgramDiskCache::Settings settings;
 	settings.path           = std::filesystem::path(dir) / "psm.programs.bin";
-	settings.identity       = ShaderRecompiler::CodegenFingerprint();
+	{
+		std::scoped_lock lock(CsLaneMutex());
+		settings.identity = ShaderRecompiler::CodegenFingerprint();
+	}
 	settings.periodic_saves = true;
 	std::error_code error;
 	std::filesystem::create_directories(dir, error);
@@ -236,6 +243,20 @@ ShaderRecompiler::CompileOptions MakeOptions(const ShaderParams& params, const I
 	return options;
 }
 
+// NPS5_PSM_CS_ONE_LANE (psm_settings.h): which compute programs ask the recompiler for one guest lane per
+// thread. The recompiler's own switch is global, so compute translations take turns and each sets it for
+// its own program; it is put back before the next one (and before anything fingerprints the code
+// generation: InitDisk takes the same lock), so the fingerprint and every other program stay as they are.
+std::mutex& CsLaneMutex() {
+	static std::mutex mutex;
+	return mutex;
+}
+bool CsOneLane(ShaderType stage, uint64_t hash) {
+	static const char* word = std::getenv("NPS5_PSM_CS_ONE_LANE");
+	return stage == ShaderType::Compute &&
+	       Settings::CsOneLane(word, ShaderRecompiler::GetCodegenOptions().lane_local, hash);
+}
+
 // ShaderRecompiler::TranslateProgram. A vertex program with a wind detail (KYTY_WIND_STEPS, its
 // count in a pin of the input info): with the guest words of that variant.
 ShaderRecompiler::TranslateResult Translate(std::span<const uint32_t>               code,
@@ -243,6 +264,17 @@ ShaderRecompiler::TranslateResult Translate(std::span<const uint32_t>           
 	std::vector<uint32_t> patched;
 	if (options.stage == ShaderType::Vertex) {
 		code = WindSteps::CodeFor(code, options.input_info.vertex, patched);
+	}
+	if (options.stage == ShaderType::Compute && std::getenv("NPS5_PSM_CS_ONE_LANE") != nullptr) {
+		std::scoped_lock lock(CsLaneMutex());
+		auto             codegen = ShaderRecompiler::GetCodegenOptions();
+		const bool       before  = codegen.lane_local;
+		codegen.lane_local       = CsOneLane(options.stage, options.shader_hash);
+		ShaderRecompiler::SetCodegenOptions(codegen);
+		auto result = ShaderRecompiler::TranslateProgram(code, options);
+		codegen.lane_local = before;
+		ShaderRecompiler::SetCodegenOptions(codegen);
+		return result;
 	}
 	return ShaderRecompiler::TranslateProgram(code, options);
 }
@@ -292,7 +324,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 			                                  .wave_size       = options.wave_size,
 			                                  .user_data_base  = options.user_data_base,
 			                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
-			                                  .variant         = 0,
+			                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
 			                                  .code            = params.code,
 			                                  .back_code       = params.back_code},
 			                                 *disk_key);
@@ -586,7 +618,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		                                  .wave_size       = options.wave_size,
 		                                  .user_data_base  = options.user_data_base,
 		                                  .plain_mip_stats_variant = options.plain_mip_stats_variant,
-		                                  .variant         = 0,
+		                                  .variant         = CsOneLane(stage, key.hash) ? 1u : 0u,
 		                                  .code            = params.code,
 		                                  .back_code       = params.back_code},
 		                                 disk_key);
