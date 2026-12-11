@@ -4331,6 +4331,7 @@ if(APPLE)
 		target_compile_options(keel_gpu PRIVATE -flto=thin)
 		target_link_options(keel_gpu PRIVATE -flto=thin)
 	endif()
+	target_link_libraries(keel_gpu PRIVATE keel_diag)
 	target_link_options(keel_gpu PRIVATE -Wl,-undefined,error)
 endif()
 

@@ -34,6 +34,9 @@
 #include "keel/cap/capRecorder.h"
 #include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
+#if defined(KEEL_GPU)
+#include "keel/diag.h"
+#endif
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/kytyLogConsole.h"
 #include "hybrid/levelRelease.h"
@@ -757,6 +760,12 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 	if (host == nullptr) {
 		return KYTY_GPU_E_ARGUMENT;
 	}
+#if defined(KEEL_GPU)
+	{ // KEEL_DIAG=0|1|2 (default 0: nothing of Keel's diagnostics acts); the mode is read from the environment by Init.
+		Keel::Diag::Runtime::InitOptions diag_options;
+		(void)Keel::Diag::Runtime::Init(diag_options);
+	}
+#endif
 	Libs::Graphics::Dlss::ProbeBinaryImport("bridge init");
 	if ((host->abi_version >> 16u) != KYTY_GPU_ABI_VERSION_MAJOR ||
 	    host->struct_size < KYTY_GPU_HOST_CALLBACKS_SIZE_1_3) {
@@ -1503,6 +1512,9 @@ void ClosePadAudioStreams() {
 
 void ApiShutdown() {
 	std::lock_guard lock(g_lifecycle);
+#if defined(KEEL_GPU)
+	Keel::Diag::Runtime::Shutdown(); // stops its threads and removes its handlers; mode 2 prints the [keel-shadow] line
+#endif
 	g_shutdown_requested.store(true, std::memory_order_release);
 	// A UE5 shader library extraction still inside the host stops at its next group (bounded wait).
 	Libs::Graphics::Ue5CodeWarm::RequestCancel();
