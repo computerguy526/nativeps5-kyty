@@ -9,7 +9,7 @@ using namespace Conf;
 
 // The library reads it once.
 static const bool g_env = [] {
-	setenv("NPS5_PSM_HOLD_DISPATCH", "1", 1);
+	setenv("NPS5_PSM_HOLD_DISPATCH", "1", 0);
 	setenv("NPS5_PSM_DEPTH_FEEDBACK", "1", 0);
 	return true;
 }();
@@ -158,6 +158,8 @@ PSM_TEST(hold_depth_sampled) {
 	const uint64_t     z = Alloc(128 * 128 * 4, 65536), to = Alloc(N * N * 16, 256);
 	Cmd                c = Begin(t);
 	c.Depth(z, N, N, 7, true, true, 0.0f); // cleared
+	Fill(c, {{1, 0, 0, 1}});
+	c.Depth(z, N, N, 7, true);
 	Fill(c, {{1, 0, 0, 1}}, 0.25f);
 	c.Cs(CONF_CS(cs_image_to_buffer), Words({W(TextureSharp(z, N, N, F32_FLOAT, 0x18)), W(BufferSharp(to, 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
 	c.Dispatch(N / 8, N / 8, 1);
@@ -168,6 +170,7 @@ PSM_TEST(hold_depth_sampled) {
 	int wrong = 0;
 	for (uint32_t i = 0; i < N * N; i++) wrong += std::abs(HostAs<float>(to)[i * 4] - 0.25f) > 0.001f;
 	PSM_EQ(wrong, 0);
+	PSM_EQ(static_cast<int>(HostAs<float>(to)[0] * 1000), 250);
 }
 
 // A label behind it: the CPU that waits for that reads the results, with the pass still going on in the next submit.
