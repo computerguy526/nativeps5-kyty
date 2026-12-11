@@ -41,6 +41,9 @@ Counters&     GetCounters() noexcept {
 }
 } // namespace Psm
 } // namespace Libs::Graphics
+namespace Libs::VideoOut { // graphics/presentation/videoOut.cpp
+const char* FrameLimitLabel() { return nullptr; }
+} // namespace Libs::VideoOut
 namespace Libs::Dialog::SystemDialog { // libs/dialog.cpp
 static bool         g_open = false;
 static HostSnapshot g_dialog {};
