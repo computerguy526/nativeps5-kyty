@@ -760,7 +760,8 @@ if(APPLE)
 		"${KYTY_SOURCE_DIR}/keel/diag/live.cpp"
 		"${KYTY_SOURCE_DIR}/keel/diag/watchdog.cpp"
 		"${KYTY_SOURCE_DIR}/keel/diag/flightrec.cpp"
-		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp")
+		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/runtime.cpp")
 	target_include_directories(keel_diag PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/diag")
 	foreach(keel_test KeelCfgTests KeelThreadsTests KeelDiagTests)
 		string(TOLOWER "${keel_test}" keel_target)
