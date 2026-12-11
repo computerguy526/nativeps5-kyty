@@ -162,7 +162,8 @@ void Adversary(const char* name, uint32_t mode, int writers, double seconds) {
 	uint64_t       rounds = 0, missed = 0;
 	const int      traps  = g_traps;
 	const uint64_t end    = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + uint64_t(seconds * 1e9);
-	while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end) {
+	const uint64_t last   = end + uint64_t(30e9); // a busy machine: until there were enough rounds to count
+	for (uint64_t now = 0; (now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) < end || (rounds <= 100 && now < last);) {
 		rounds++;
 		busy.store(writers, std::memory_order_release);
 		round.fetch_add(1, std::memory_order_acq_rel);
