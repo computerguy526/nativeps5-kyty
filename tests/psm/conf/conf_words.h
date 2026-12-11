@@ -86,6 +86,29 @@ inline uint32_t ReadThroughPointer(uint64_t at, bool from_table) {
 	return sum;
 }
 
+// Two separate quads as ONE strip with a restart marker between them, through a mesh shader (NGG).
+inline Image StripWithRestart(const char* record) {
+	const auto t = NewTarget(80, 32);
+	Cmd        c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	std::vector<Vertex> v;
+	for (const float x : {-0.4f, 0.6f}) {
+		for (int i = 0; i < 4; i++) v.push_back({{x + (i & 1) * 0.2f, (i & 2) != 0 ? -1.0f : 1.0f, 0, 1}, {1, 1, 0, 1}});
+	}
+	v.resize(256, v[0]);
+	v[255] = {{0.1f, 1, 0, 1}, {1, 1, 0, 1}}; // what the marker names, taken for an index
+	const uint8_t idx[] = {0, 1, 2, 3, 0xff, 4, 5, 6, 7};
+	const auto    user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), static_cast<uint32_t>(v.size()));
+	c.Uc(Pm4::VGT_PRIMITIVE_TYPE, 6u);
+	c.Uc(Pm4::GE_MULTI_PRIM_IB_RESET_EN, 1u);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.DrawIndexed(Upload(idx, sizeof idx), 9, 2); // 8-bit indices
+	c.Uc(Pm4::GE_MULTI_PRIM_IB_RESET_EN, 0u);
+	return Render(c, t, record);
+}
+
 // EVENT_WRITE_EOS, "store GDS": the counter a program left there goes to memory behind it; what is put there afterwards
 // does not. Gives the value that arrived (0xdead: none).
 inline uint32_t GdsAtEndOfPipe() {

@@ -14,8 +14,21 @@ static const bool g_env = [] {
 	unsetenv("KYTY_DMA_PREFAULT_EXTENT_KB");
 	unsetenv("KYTY_GDS_EOP_MODE");
 	unsetenv("NPS5_PSM_BDA_EAGER");
+	unsetenv("KYTY_MESH_RESTART");
 	return true;
 }();
+
+// Without KYTY_MESH_RESTART: the marker is taken for an index, so there is something between the quads.
+PSM_TEST(words_off_mesh_restart) {
+	CONF_START();
+	const auto img = StripWithRestart("words_off_mesh_restart");
+	uint32_t   wrong = 0;
+	for (uint32_t x = 0; x < 80; x++) {
+		const bool quad = (x >= 24 && x < 32) || (x >= 64 && x < 72);
+		for (uint32_t y = 1; y < 31; y++) wrong += (img.At(x, y)[0] > 0.5f) != quad;
+	}
+	PSM_CHECK(wrong != 0);
+}
 
 // Without KYTY_BACK_ADDRESS_BASES / KYTY_DMA_PREFAULT_EXTENT_KB: the first read through a pointer to memory nothing used
 // yet gives zeros.

@@ -14,8 +14,20 @@ static const bool g_env = [] {
 	setenv("KYTY_BACK_ADDRESS_BASES", "1", 1);
 	setenv("KYTY_DMA_PREFAULT_EXTENT_KB", "4096", 1);
 	setenv("KYTY_GDS_EOP_MODE", "defer", 1);
+	setenv("KYTY_MESH_RESTART", "1", 1);
 	return true;
 }();
+
+// KYTY_MESH_RESTART: the two quads of a strip, and nothing between them.
+PSM_TEST(words_mesh_restart) {
+	CONF_START();
+	const auto img = StripWithRestart("words_mesh_restart"); // quads at x 24..32 and 64..72
+	EXPECT_RECT(img, 0, 0, 23, 32, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 25, 0, 31, 32, {{1, 1, 0, 1}});
+	EXPECT_RECT(img, 33, 0, 63, 32, {{0, 0, 0, 1}});
+	EXPECT_RECT(img, 65, 0, 71, 32, {{1, 1, 0, 1}});
+	EXPECT_RECT(img, 73, 0, 80, 32, {{0, 0, 0, 1}});
+}
 
 // KYTY_BACK_ADDRESS_BASES: a program that runs once reads a table through a pointer it loads (a colour table's
 // parameters): all of it, the first time.
