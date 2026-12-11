@@ -251,6 +251,30 @@ static void BadHeader_f04ef148() { // the Rayman rc 65 fault: type 3, opcode 0xF
 	CHECK(x.exec.exit_requested);
 }
 
+static void ZeroHeaderIsNotWrittenYet() { // sharpemu idea 2: a zero header means "not written yet", not a filler and not a bad packet
+	Words w = DrawAuto(1);
+	const size_t at = w.size();
+	Cat(w, Words {0, 0, 0});
+	Cat(w, DrawAuto(2));
+	Rig r;
+	CHECK(!r.Run(w));                                   // suspended at the zero word
+	CHECK_EQ(r.sink.Count(OpKind::DrawAuto), 1u);
+	CHECK_EQ(r.exec.bad_packets, 0u);
+	CHECK(!r.front.Step(r.exec));                       // still unwritten
+	w[at] = Hdr(3, 0x2d); w[at + 1] = 55; w[at + 2] = 0; // the writer finished the packet
+	CHECK(r.front.Run(r.exec));
+	CHECK_EQ(r.sink.Count(OpKind::DrawAuto), 3u);
+	CHECK_EQ(r.sink.ops[1].As<DrawAutoOp>().vertex_count, 55u);
+	// zeros that never get written: after the retries the buffer level is abandoned (counted), the parse ends
+	Words z = DrawAuto(1); Cat(z, Words {0, 0, 0});
+	Rig q;
+	int slices = 0;
+	bool done = q.Run(z);
+	while (!done && ++slices < 20) done = q.front.Run(q.exec);
+	CHECK(slices <= 6 && q.exec.Done());
+	CHECK_EQ(q.exec.bad_packets, 1u);
+}
+
 static void CondExecAndPredication() {
 	Rig r;
 	alignas(8) uint32_t cond[4] = {1, 0, 0, 0};
@@ -298,6 +322,7 @@ static void MemSemaphoreOnComputeOnly() {
 
 int main() {
 	MemSemaphoreOnComputeOnly();
+	ZeroHeaderIsNotWrittenYet();
 	Fillers();
 	RegisterWritesAndDirty();
 	WaitIsLockstep();

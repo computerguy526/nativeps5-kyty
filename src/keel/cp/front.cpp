@@ -120,6 +120,7 @@ bool Front::Run(Execution& e) {
 }
 
 static void CountPacket(Execution& e) {
+	e.zero_retries = 0;
 	e.packets++;
 	e.made_progress = true;
 }
@@ -136,6 +137,13 @@ bool Front::Step(Execution& e) {
 	const auto remaining = cursor.commands.subspan(cursor.offset_dw);
 	const uint32_t* const packet = remaining.data();
 	auto verdict = decode::Classify(remaining);
+	if (verdict.Bad() && packet[0] == 0 && e.zero_retries < cfg_.zero_header_retries) {
+		// A zero header is memory the writer has not filled yet (a ring chunk, a buffer still being built): suspend, parse it again at
+		// the next slice. Kyty exits on it (opcode 0); a stream that really holds zeros is abandoned after the retries below.
+		e.zero_retries++;
+		e.suspended = true;
+		return false;
+	}
 	if (verdict.Bad()) {
 		// Design 4.6: settle, re-read that header once; still bad -> the policy abandons this buffer level (or stops).
 		reader_.Settle(packet);
