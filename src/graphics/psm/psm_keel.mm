@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_slice.h"
@@ -153,6 +154,7 @@ bool ApiWaitTickFor(uint64_t tick, uint64_t timeout_ns) {
 	}
 	return true;
 }
+void ApiLodReport(uint64_t dst, uint32_t size, uint32_t control) { P::LodReport(dst, size, control); }
 
 // ABI 3
 void ApiDrawPacket(uint32_t fence) { P::DrawPacket(fence); }
@@ -190,6 +192,7 @@ const Keel::Renderer kPsm = [] {
 	r.label_fill = ApiLabelFill; r.take_query_clear = ApiTakeQueryClear; r.is_gpu_written = ApiIsGpuWritten;
 	r.log_guest_write = ApiLogGuestWrite; r.presents = ApiPresents;
 	r.wait_tick_for = ApiWaitTickFor;
+	r.lod_report = ApiLodReport;
 	r.draw_packet = ApiDrawPacket; r.query_result = ApiQueryResult; r.flush_query_results = ApiFlushQueryResults;
 	r.snapshot_gds = ApiSnapshotGds; r.release_gds = ApiReleaseGds;
 	return r;

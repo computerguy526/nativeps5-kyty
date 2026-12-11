@@ -138,7 +138,7 @@ struct Renderer {
 	void (*flush_query_results)()                                       = nullptr; // write the batched query results
 	const uint8_t* (*snapshot_gds)(uint32_t dw_offset, uint32_t dw_count) = nullptr; // read GDS once the open tick completed, then release_gds; null: use read_gds
 	void (*release_gds)(const uint8_t* data)                            = nullptr;
-	void (*lod_report)(uint64_t dst, uint32_t a, uint32_t b)            = nullptr; // GET_LOD_STATS gpu report (semantics: lead to specify; psm not mapped yet)
+	void (*lod_report)(uint64_t dst, uint32_t size, uint32_t control)   = nullptr; // GET_LOD_STATS: report at this point of the stream (dst 0: none; size bytes; the packet's control dword: reset bits); psm answers when NPS5_PSM_LODSTATS=1
 	// stream control (see above)
 	void     (*connect)(const StreamLink&)                         = nullptr;
 	void     (*disconnect)()                                       = nullptr;
