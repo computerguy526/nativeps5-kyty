@@ -55,6 +55,7 @@ enum class FlushCause : uint8_t {
 	Wait,
 	Other,
 	Pass, // before a pass, the GPU has little left (psm_flush.h)
+	Dry,  // before a draw, the GPU has nothing left
 	Count
 };
 enum class BarrierKind : uint8_t {
@@ -328,6 +329,7 @@ void BoundFrames();
 [[nodiscard]] FlushQuestion FlushState() noexcept;
 // The thread that records, before it resolves anything of a draw that will open another pass.
 void CommitBeforePass();
+void CommitDry();
 // "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
 // Returns the number of characters written (NUL-terminated).
 int FormatStats(char* out, int size);

@@ -252,10 +252,14 @@ inline constexpr Word PlayQueries[] = {
     {"NPS5_PSM_QUERY_BATCH", "1"}, // thousands of occlusion queries a frame, in one go: a hitch of 60 ms is one of 35
     {"NPS5_PSM_QUERY_SKIP", "1"},  // and their boxes are not prepared
 };
+inline constexpr Word PlayDry[] = {
+    {"NPS5_PSM_FLUSH_DRY", "150"}, // a GPU that has run dry gets what is recorded: 3 to 4 ms a frame (three levels)
+};
 // MetalFX, off with KYTY_METALFX=off. How large the scene is drawn is not up to this library: the launcher and the title's
 // own option have said so before it is loaded. (A title whose profile has KYTY_METALFX needs nothing here.)
 inline constexpr Word PlayTemporal[] = {
     {"KYTY_METALFX", "temporal"},
+    {"NPS5_PSM_METALFX_JITTER", "1"}, // the title's own is too small for it: grain
 };
 inline constexpr Word PlaySpatial[] = {
     {"KYTY_METALFX", "spatial"},
@@ -265,7 +269,9 @@ inline constexpr Word PlaySpatial[] = {
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
+    {"PPSA21567", PlayDry},
     {"PPSA21567", PlayTemporal},
+    {"PPSA01325", PlayDry},
     {"PPSA01325", PlaySpatial},
 };
 
@@ -307,6 +313,45 @@ bool ApplyPlay(Get&& get, Set&& set) {
 		set("NPS5_PSM_CACHE_DIR", (std::string(home) + "/Library/Caches/nps5-psm").c_str());
 	}
 	return true;
+}
+
+// What no game runs without, whatever its words say, and for which it needs none. After ApplyPlay, before ApplyMeshSafe.
+//   The guard (psm_guard.h). Its words turn it off only in this renderer's own tests (NPS5_PSM_TESTS=1, which tests/psm/conf
+//   sets), and then InitDevice says so.
+//   No mesh draw with a record that nobody has looked at: NPS5_PSM_NATIVE_MESH_INDIRECT=3 without NPS5_PSM_MESH_SAFE=1 is 0.
+// What it was asked for and did not do:
+struct Ignored {
+	bool guard = false, mesh = false;
+};
+template <typename Get, typename Set>
+Ignored ApplySafety(Get&& get, Set&& set) {
+	Ignored    ignored;
+	const bool tests = On(get("NPS5_PSM_TESTS"), false);
+	if (!IsSet(get("NPS5_PSM_GUARD_ON"))) {
+		set("NPS5_PSM_GUARD_ON", "1");
+	}
+	for (const char* name: {"NPS5_PSM_GUARD_ON", "NPS5_PSM_GUARD", "NPS5_PSM_GUARD_THREAD"}) {
+		if (!tests && !On(get(name), true)) {
+			ignored.guard = true;
+			set(name, "1");
+		}
+	}
+	const auto number = [&](const char* name) { return IsSet(get(name)) ? std::strtoll(get(name), nullptr, 0) : 0; };
+	if (number("NPS5_PSM_NATIVE_MESH_INDIRECT") == 3 && number("NPS5_PSM_MESH_SAFE") != 1) {
+		ignored.mesh = true;
+		set("NPS5_PSM_NATIVE_MESH_INDIRECT", "0");
+	}
+	return ignored;
+}
+
+// All of these, when the library is loaded.
+template <typename Get, typename Set>
+Ignored Apply(Get&& get, Set&& set) {
+	(void)ApplyPlay(get, set);
+	const auto ignored = ApplySafety(get, set);
+	ApplyMeshSafe(get, set);
+	ApplyFast(get, set);
+	return ignored;
 }
 
 // The pipeline list that NPS5_PSM_LIST=<path> | 1 means. 1: this title's, the first of these that is there:

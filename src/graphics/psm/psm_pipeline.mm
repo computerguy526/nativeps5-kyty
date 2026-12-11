@@ -186,11 +186,17 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 	NSError*                   error = nil;
 	id<MTLRenderPipelineState> pipeline = nil;
 	const char* const          problem  = Cache::BlendProblem(key);
+	id<MTLFunction> mesh_fragment = fragment;
+	if (problem == nullptr && key.mesh != 0 && key.OwnFunctions()) {
+		mesh_fragment = VariantFunctions(vs, fs, key.variant).fragment;
+	}
 	if (problem != nullptr) { // (Metal would end the process)
+	} else if (key.mesh != 0 && mesh_fragment == nil && key.OwnFunctions()) {
+		error = [NSError errorWithDomain:@"psm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"no such variant of a mesh shader's pipeline"}];
 	} else if (key.mesh != 0) {
 		auto* d                     = [MTLMeshRenderPipelineDescriptor new];
 		d.meshFunction              = vertex;
-		d.fragmentFunction          = fragment != nil ? fragment : EmptyFragment();
+		d.fragmentFunction          = mesh_fragment != nil ? mesh_fragment : EmptyFragment();
 		d.rasterSampleCount         = key.samples;
 		d.alphaToCoverageEnabled    = key.alpha_to_coverage != 0;
 		for (uint32_t i = 0; i < 8; i++) {

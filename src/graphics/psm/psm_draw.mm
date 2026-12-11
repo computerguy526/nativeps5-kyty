@@ -1515,7 +1515,7 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 		const auto second = split;
 		// One slot more on the same image (its alpha, say): not in a pass of its own.
 		static const bool in_pass = EnvBool("NPS5_PSM_SPLIT_IN_PASS", false);
-		if (in_pass && std::has_single_bit(split) && !mesh && !indirect) {
+		if (in_pass && std::has_single_bit(split) && !indirect) {
 			const auto slot = static_cast<uint32_t>(std::countr_zero(split));
 			for (uint32_t lower = 0; lower < slot && job.twice == 0; lower++) {
 				const auto &a = pass.color[lower], &b = pass.color[slot];
@@ -1604,8 +1604,13 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
 	profile.Begin();
 	// Nothing of the draw is resolved yet, so it may begin the next tick.
+	static const FlushWord dry_word {std::getenv("NPS5_PSM_FLUSH_DRY")};
 	if (CommitBeforePass(Sync::FlushState()) && CommandBufferOpen() && OpensPass(pass)) {
 		Sync::CommitBeforePass();
+	} else if (static FlushDry dry; dry_word.count != 0 &&
+	           dry.BeforeDraw(Sync::CurrentTick(), dry_word.At(GetCounters().presents.load(std::memory_order_relaxed)), Sync::Backlog) &&
+	           CommandBufferOpen()) {
+		Sync::CommitDry();
 	}
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone

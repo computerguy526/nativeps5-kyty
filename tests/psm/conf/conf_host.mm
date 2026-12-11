@@ -190,6 +190,10 @@ bool DoStart() {
 		std::fprintf(stderr, "conf: no library (PSM_CONF_LIB=%s)\n", path != nullptr ? path : "");
 		return false;
 	}
+	setenv("NPS5_PSM_TESTS", "1", 0); // psm_settings.h ApplySafety
+	if (const char* out = std::getenv("PSM_CONF_OUT"); out != nullptr && *out != 0) {
+		setenv("NPS5_PSM_GUARD_DIR", (std::string(out) + "/guard").c_str(), 0); // (not where the games' one is)
+	}
 	g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	if (g_lib == nullptr) {
 		std::fprintf(stderr, "FAIL conf: dlopen %s: %s\n", path, dlerror());
