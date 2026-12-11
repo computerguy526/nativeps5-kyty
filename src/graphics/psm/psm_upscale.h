@@ -16,6 +16,7 @@
 //   KYTY_METALFX=spatial|temporal: MetalFX in place of that pass's draw (layout 1019).
 //
 //   NPS5_PSM_METALFX_4K=1|2, with it: its picture at the screen's size (psm_upscale_logic.h FullMode).
+//   NPS5_PSM_METALFX_JITTER=1, with temporal: the scene is drawn a part of a pixel aside (SceneJitter).
 //
 // Not here: KYTY_METALFX_PASS of the other forms, _COMPUTE_PASS, _REACTIVE*, _FG*, _JITTER, _CYCLE, _FIND, and
 // KYTY_METALFX on a pass of layout 1007.
@@ -50,6 +51,9 @@ void FrameEnd();
                               const ShaderRecompiler::IR::ResourceSnapshot& resources, const PassInfo& pass);
 // After a draw BeforeDraw let through was encoded (ends the pass when it has something to add).
 void AfterDraw();
+
+// What a draw with a depth buffer of w x h is moved by this frame, in pixels, to the right and down. False: not at all.
+[[nodiscard]] bool SceneMove(uint32_t w, uint32_t h, float (&move)[2]) noexcept;
 
 // How many pictures NPS5_PSM_METALFX_4K has made (tests).
 [[nodiscard]] uint64_t CountFull() noexcept;

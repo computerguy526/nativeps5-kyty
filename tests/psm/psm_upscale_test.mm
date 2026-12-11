@@ -515,6 +515,33 @@ PSM_TEST(the_screen_is_found_by_the_pictures_size) {
 	PSM_CHECK(!f.Full(1280, 720, 3840, 2160, w, h) && f.Pick(images, 3840, 2160) == -1);
 }
 
+PSM_TEST(the_scene_is_moved_by_less_than_half_a_pixel) {
+	Upscale::SceneJitter j;
+	float                move[2] {7, 7};
+	PSM_CHECK(!j.Of(1280, 720, move) && move[0] == 7);
+	double sum[2] {}, least[2] {1, 1}, most[2] {-1, -1};
+	std::vector<std::pair<float, float>> all;
+	for (int i = 0; i < 72; i++) {
+		j.Next(1280, 720, 3840);
+		PSM_CHECK(j.Of(1280, 720, move) && !j.Of(1920, 1080, move));
+		for (int k = 0; k < 2; k++) {
+			sum[k] += static_cast<double>(move[k]);
+			least[k] = std::min(least[k], static_cast<double>(move[k]));
+			most[k]  = std::max(most[k], static_cast<double>(move[k]));
+		}
+		all.emplace_back(move[0], move[1]);
+	}
+	for (int k = 0; k < 2; k++) {
+		PSM_CHECK(least[k] >= -0.5 && least[k] < -0.45 && most[k] < 0.5 && most[k] > 0.45 && std::fabs(sum[k] / 72) < 0.02);
+	}
+	std::sort(all.begin(), all.end());
+	PSM_CHECK(std::adjacent_find(all.begin(), all.end()) == all.end()); // 72 places
+	j.Stop();
+	PSM_CHECK(!j.Of(1280, 720, move));
+	j.Next(1280, 720, 3840); // and once more from the first
+	PSM_CHECK(j.Of(1280, 720, move) && std::find(all.begin(), all.end(), std::pair<float, float> {move[0], move[1]}) != all.end());
+}
+
 // What an effect did to the small picture is on the large one, whose own detail stays; no number becomes the effect's.
 PSM_TEST(the_detail_of_the_large_picture_stays) {
 	if (!Ready()) {
