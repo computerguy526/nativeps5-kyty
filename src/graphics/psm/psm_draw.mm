@@ -1379,7 +1379,7 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
 	// (Records that are known and bounded keep nothing waiting: psm_records.h.)
-	if (!mesh && indirect && !(Records::On() && args.count_addr == 0 && Records::Known(args.args_addr, args.max_count, args.stride))) {
+	if (!mesh && indirect && !(Records::On() && args.count_addr == 0 && Records::Known(args.args_addr, args.max_count, args.stride, indexed, args.index_buffer_size))) {
 		g_native_counts_frame = d.frame + 1u;
 	}
 	if (mesh && indirect) {
