@@ -190,7 +190,7 @@ thread_local bool t_runner = false;
 
 const char* CauseName(FlushCause c) {
 	static constexpr const char* names[] = {"slice", "eop",    "flip", "cpuread",
-	                                        "proxy", "finish", "wait", "other"};
+	                                        "proxy", "finish", "wait", "other", "pass"};
 	return names[static_cast<int>(c)];
 }
 
@@ -613,6 +613,22 @@ void NoteFlip() noexcept {
 
 uint64_t FlipTick() noexcept {
 	return g_flip_tick.load(std::memory_order_relaxed);
+}
+
+FlushQuestion FlushState() noexcept {
+	static const int64_t   lazy = EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
+	static const FlushWord hold {std::getenv("NPS5_PSM_FLUSH_HOLD")};
+	FlushQuestion          q;
+	q.backlog = Backlog();
+	q.lazy    = lazy;
+	q.hold    = hold.count == 0 ? 0 : hold.At(GetCounters().presents.load(std::memory_order_relaxed));
+	return q;
+}
+
+void CommitBeforePass() {
+	// (Not Flush: this may be the draw stage, which must not run the command processor's operations.)
+	S().stats.flushes[static_cast<int>(FlushCause::Pass)].fetch_add(1, std::memory_order_relaxed);
+	(void)Commit(CauseName(FlushCause::Pass));
 }
 
 void NoteFlushHeld() noexcept {

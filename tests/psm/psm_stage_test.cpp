@@ -216,11 +216,31 @@ PSM_TEST(flush_holds_outside_passes_while_the_gpu_has_work) {
 		q.flip = true;
 		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
 	}
-	PSM_EQ(Flush::FlushHoldNow(3, 250), int64_t {3});
-	PSM_EQ(Flush::FlushHoldNow(0, 250), int64_t {0});
-	PSM_EQ(Flush::FlushHoldNow(-3, 199), int64_t {0});
-	PSM_EQ(Flush::FlushHoldNow(-3, 200), int64_t {3});
-	PSM_EQ(Flush::FlushHoldNow(-3, 400), int64_t {0});
+}
+
+PSM_TEST(flush_commits_before_a_pass_when_the_gpu_has_little_left) {
+	Flush::FlushQuestion q;
+	for (uint64_t backlog = 0; backlog < 6; backlog++) {
+		q.backlog = backlog;
+		q.hold    = 0;
+		PSM_CHECK(!Flush::CommitBeforePass(q));
+		q.hold = 3;
+		PSM_EQ(Flush::CommitBeforePass(q), backlog < 3);
+	}
+}
+
+PSM_TEST(flush_word_is_a_number_or_turns_of_several) {
+	PSM_EQ(Flush::FlushWord(nullptr).At(900), int64_t {0});
+	PSM_EQ(Flush::FlushWord("").At(900), int64_t {0});
+	PSM_EQ(Flush::FlushWord("3").At(0), int64_t {3});
+	PSM_EQ(Flush::FlushWord("3").At(900), int64_t {3});
+	const Flush::FlushWord turns("0,3,12");
+	PSM_EQ(turns.At(199), int64_t {0});
+	PSM_EQ(turns.At(200), int64_t {3});
+	PSM_EQ(turns.At(599), int64_t {12});
+	PSM_EQ(turns.At(600), int64_t {0});
+	PSM_EQ(Flush::FlushWord("1,2,3,4,5,6,7,8,9").count, 8u);
+	PSM_EQ(Flush::FlushWord("4,").count, 1u);
 }
 
 PSM_TEST_MAIN()

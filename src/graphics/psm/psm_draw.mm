@@ -1209,6 +1209,10 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	const bool indexed =
 	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
 	profile.Begin();
+	// Nothing of the draw is resolved yet, so it may begin the next tick.
+	if (CommitBeforePass(Sync::FlushState()) && CommandBufferOpen() && OpensPass(pass)) {
+		Sync::CommitBeforePass();
+	}
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
 	                                                           : ShaderFlagFixupClipSpace;

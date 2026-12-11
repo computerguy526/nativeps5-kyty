@@ -746,6 +746,11 @@ bool PassOpen() {
 	return g_pass.open;
 }
 
+bool OpensPass(const PassInfo& pass) {
+	EndReason why = EndReason::Other;
+	return !g_pass.open || !CanContinue(pass, why);
+}
+
 uint64_t PassSerial() {
 	return g_pass.open ? g_pass.active.serial : 0;
 }
