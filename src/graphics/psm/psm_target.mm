@@ -1,6 +1,11 @@
 // psm: CB/DB registers -> render targets, fast clears and colour/depth block operations.
 // The register rules are those of host_gpu/renderer/{colorRenderTarget,depthRenderTarget}.cpp.
 
+#include "graphics/psm/psm_depth_use.h"
+
+#include <cstdlib>
+#include <cstring>
+
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_dump.h"
 
@@ -130,16 +135,34 @@ bool BuildColor(const HW::RenderTarget& rt, uint32_t mask, ColorAttachment& out,
 	return true;
 }
 
+// KYTY_DEPTH_COMPRESS_DISABLE_BIND=1 (Rayman, off otherwise): a draw that only expands a cleared HTILE depth image (depth and stencil
+// tests off, DEPTH_COMPRESS_DISABLE set) still has its depth target bound, so that the pending fast clear lands. Left out, the
+// 1x1 stand-in shadow map of levels without sun is never cleared and a later read gives 0 where it should give "lit" (white
+// light bars). The decision is the normal renderer's own (depthTargetActive.h).
+bool CompressDisableBind() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DEPTH_COMPRESS_DISABLE_BIND");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+
 bool DepthActive(const HW::Context& hw) {
 	const auto& z           = hw.GetDepthRenderTarget();
 	const auto& rc          = hw.GetRenderControl();
 	const auto& dc          = hw.GetDepthControl();
 	const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
-	const bool  depth =
-	    dc.z_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.copy_depth_to_color;
-	const bool stencil =
-	    has_stencil && (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
-	return depth || stencil;
+	const DepthUse use {dc.z_enable,
+	                    dc.depth_bounds_enable,
+	                    dc.stencil_enable,
+	                    rc.depth_clear_enable,
+	                    rc.stencil_clear_enable,
+	                    rc.copy_depth_to_color,
+	                    rc.copy_stencil_to_color,
+	                    rc.depth_compress_disable,
+	                    z.z_info.htile_acceleration,
+	                    has_stencil};
+	return DepthTargetUsed(use, CompressDisableBind());
 }
 
 bool StencilFaceWrites(uint8_t func, uint8_t mask, uint8_t write_mask, uint8_t fail, uint8_t zpass,
