@@ -1918,6 +1918,22 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		NoteVertexSplit(pass);
 		EndPass(EndReason::Barrier);
 	}
+	// Dispatches wait for the open pass to end (Sync::HoldDispatch): not if this draw may see what they write, or
+	// writes itself. Its bindings have looked already (NoteGpuRead, NoteSampled); vertices and indices have not.
+	if (Sync::HoldsDispatches()) [[unlikely]] {
+		const auto free = [](const StageBindings& b, const ShaderModule& m) {
+			return !b.writes_memory && !b.unknown_access && !b.reads_pointers && !b.shares_memory && !m.refl.uses_bda && !m.refl.uses_bindless;
+		};
+		bool first = mesh || indirect || !free(vertex_bind, *vertex_module) || (pixel_module != nullptr && !free(pixel_bind, *pixel_module)) ||
+		             (indexed && Sync::HeldWrites(args.index_addr, uint64_t {args.index_count} * 4u));
+		for (int i = 0; i < vertex_info.buffers_num; i++) {
+			const auto& b = vertex_info.buffers[i];
+			first |= Sync::HeldWrites(b.addr, uint64_t {std::max(b.stride, 64u)} * std::max(b.num_records, 1u));
+		}
+		if (first) {
+			(void)ComputeEncoder(); // ends the pass
+		}
+	}
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
 	profile.Mark(Lap::Pass);

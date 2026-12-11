@@ -308,6 +308,9 @@ struct Resolver {
 			out.writes_images |= resource.written;
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
+				if (resource.written) {
+					Sync::NoteImage((__bridge const void*)ref.base, true); // (read: NoteSampled says so)
+				}
 				const auto encoder = Sync::EncoderSerial();
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
 				out.images_mark = std::max(out.images_mark, Sync::EncoderSerial() == encoder ? ref.mark

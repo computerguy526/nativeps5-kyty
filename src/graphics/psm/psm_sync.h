@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <span>
 
 #ifdef __OBJC__
@@ -198,6 +199,19 @@ void           ReleaseGds(const uint8_t* data) noexcept;
 void NoteGpuRead(uint64_t address, uint64_t size);
 void NoteGpuWrite(uint64_t address, uint64_t size);
 void NoteImageAccess(uint64_t address, bool write); // concurrent compute encoders only
+// NPS5_PSM_HOLD_DISPATCH=1 (off): a dispatch whose accesses are all known does not cut the render pass that is open:
+// it is held, and encoded when the pass has ended. Whatever may see what it writes, or changes what it reads, has it
+// encoded first, which ends the pass: a range or an image of a draw or of another dispatch (NoteGpuRead, NoteGpuWrite,
+// NoteImage, HeldWrites), any other encoder, a commit.
+[[nodiscard]] bool MayHoldDispatch() noexcept; // the one whose resources were resolved last (BeginDispatchRanges)
+[[nodiscard]] bool HoldsDispatches() noexcept;
+[[nodiscard]] bool HeldWrites(uint64_t address, uint64_t size) noexcept;
+// An image the GPU writes is bound (image: its allocation).
+void NoteImage(const void* image, bool write);
+#ifdef __OBJC__
+// What encodes it: once, in a compute encoder of the same tick.
+void HoldDispatch(std::function<void(id<MTLComputeCommandEncoder>)> encode);
+#endif
 // The open render pass stores to buffers or images from a shader (the next encoders' vertex and
 // compute stages then wait for its fragment stage; a guest barrier splits the pass).
 void NotePassWritesMemory();
@@ -275,6 +289,7 @@ struct Stats {
 	// NPS5_PSM_COMPUTE_WAIT: loose encoders, the dispatches in them; the encoders by the strict one they waited
 	// for: none, an older one, one of the last four.
 	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
+	uint64_t dispatches_held = 0; // NPS5_PSM_HOLD_DISPATCH
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
