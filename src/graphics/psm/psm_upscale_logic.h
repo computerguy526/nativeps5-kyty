@@ -71,6 +71,8 @@ struct UeImage {
 	uint64_t   id = 0; // any name the caller gives it; 0: not bound
 	uint32_t   w = 0, h = 0;
 	ImageClass cls = ImageClass::Other;
+	uint32_t   format  = 0; // any number, the same for the same format
+	bool       written = false;
 };
 
 // What the caller does with the dispatch.
@@ -78,6 +80,7 @@ enum class UeAction : uint8_t { Run, Skip, Scale };
 
 struct UeJob {
 	uint64_t           color = 0, depth = 0, motion = 0, output = 0; // UeImage ids
+	uint64_t           second = 0; // it gets the output's picture as well (MetalFx::SecondOutput); 0: none
 	MetalFx::Fsr3Frame frame;
 	bool               content        = false; // the inputs may be larger than the content
 	bool               reset          = false;
@@ -127,7 +130,8 @@ public:
 			m_depth = m_depth_r32 = m_motion = m_color = 0;
 		}
 		const uint32_t index  = m_index++;
-		uint64_t       color = 0, output = 0;
+		uint64_t       color = 0, output = 0, second = 0;
+		auto           twice = MetalFx::SecondOutput::None;
 		bool           last = false;
 		if (m.fsr30) {
 			const auto pick = [&](const MetalFx::UeRole& role, uint64_t& to) {
@@ -145,6 +149,12 @@ public:
 			if (m.roles.output.Set() && m.roles.output.hash == hash) {
 				pick(m.roles.output, output);
 				last = true;
+				const auto at = static_cast<size_t>(m.roles.output.binding);
+				if (output != 0 && at + 1 < images.size() && images[at + 1].id != 0 && images[at + 1].id != output) {
+					const auto &a = images[at], &b = images[at + 1];
+					twice  = MetalFx::SecondOutputOf(b.written, b.w, b.h, b.format, a.w, a.h, a.format);
+					second = twice == MetalFx::SecondOutput::Copy ? b.id : 0;
+				}
 			}
 			color = m_color;
 		} else {
@@ -197,6 +207,9 @@ public:
 		    f.out_h > 3 * f.in_h) {
 			return Fail(flip, "no upscale");
 		}
+		if (twice == MetalFx::SecondOutput::Own) {
+			return Fail(flip, "a second output of another kind");
+		}
 		const bool uv = m.fsr30 && m.roles.motion.uv;
 		if (m.fsr30 && !uv && (f.mv_cancel[0] != 0.0f || f.mv_cancel[1] != 0.0f)) {
 			return Fail(flip, "the motion vectors need a bias"); // none of the profiles has it
@@ -206,6 +219,7 @@ public:
 		job.depth   = depth;
 		job.motion  = m_motion;
 		job.output  = output;
+		job.second  = second;
 		job.frame   = f;
 		job.content = m.fsr30;
 		job.reset   = block_reset || m_last_eval + 1 != flip;

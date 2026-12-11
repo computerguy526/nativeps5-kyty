@@ -225,6 +225,8 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 			image.w   = static_cast<uint32_t>(ref.base.width);
 			image.h   = static_cast<uint32_t>(ref.base.height);
 			image.cls = ClassOf(ref.base);
+			image.format  = static_cast<uint32_t>(ref.base.pixelFormat);
+			image.written = info.info.images[i].written;
 			s.held.push_back(ref.base);
 		}
 		images.push_back(image);
@@ -288,8 +290,29 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 		for (id<MTLTexture> t: {scale.color, scale.depth, scale.motion, scale.output}) {
 			NoteSampled(t); // a pending fast clear of it first
 		}
+		id<MTLTexture> second = job.second != 0 ? texture(job.second) : nil;
+		if (second != nil) {
+			NoteSampled(second);
+		}
 		EndEncoders();
 		ok = Scaler::Temporal(CommandBuffer(), scale);
+		if (ok && second != nil) {
+			[BlitEncoder() copyFromTexture:scale.output
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(scale.output.width, scale.output.height, 1)
+			                     toTexture:second
+			              destinationSlice:0
+			              destinationLevel:0
+			             destinationOrigin:MTLOriginMake(0, 0, 0)];
+			static bool logged = false;
+			if (!logged) {
+				logged = true;
+				PSM_LOG("metalfx: upscaler shader %016llx writes its picture twice: so does the scaler",
+				        static_cast<unsigned long long>(info.shader_hash));
+			}
+		}
 	}
 	s.adapter.Done(flip, ok);
 	s.in_w  = job.frame.in_w;

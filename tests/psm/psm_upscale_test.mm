@@ -704,4 +704,62 @@ PSM_TEST(roles_name_the_images_under_dynamic_resolution) {
 	PSM_CHECK(a.OnDispatch(0xb2, 13, &f, outputs, job) == UeAction::Run);
 }
 
+// A level was black: its upscaler's last pass wrote the picture into a second image as well, which the frame goes on with.
+// What the second one is may change from frame to frame.
+PSM_TEST(a_pass_that_writes_its_picture_twice) {
+	using MetalFx::SecondOutput;
+	using MetalFx::SecondOutputOf;
+	PSM_CHECK(SecondOutputOf(true, 1440, 810, 92, 1440, 810, 92) == SecondOutput::Copy);
+	PSM_CHECK(SecondOutputOf(true, 4, 4, 70, 1440, 810, 92) == SecondOutput::None); // the stand-in
+	PSM_CHECK(SecondOutputOf(true, 16, 16, 92, 1440, 810, 92) == SecondOutput::None);
+	PSM_CHECK(SecondOutputOf(false, 1440, 810, 92, 1440, 810, 92) == SecondOutput::None); // only read
+	PSM_CHECK(SecondOutputOf(true, 0, 0, 0, 1440, 810, 92) == SecondOutput::None);
+	PSM_CHECK(SecondOutputOf(true, 1440, 810, 115, 1440, 810, 92) == SecondOutput::Own); // another format
+	PSM_CHECK(SecondOutputOf(true, 1920, 1080, 92, 1440, 810, 92) == SecondOutput::Own); // another size
+	PSM_CHECK(SecondOutputOf(true, 1440, 16, 92, 1440, 810, 92) == SecondOutput::Own);
+
+	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr30"}, {"KYTY_METALFX_MV_SIGN", "-1"},
+	                            {"KYTY_METALFX_UE_ROLES", "color=a1:2,depth=a1:0,motion=a1:1:uv,output=b2:1,keep=a1"}}));
+	MetalFx::Fsr3Frame f;
+	f.in_w = 1280, f.in_h = 720, f.max_w = f.out_w = 1440, f.max_h = f.out_h = 810;
+	f.mv_scale[0] = f.mv_scale[1] = 1.0f;
+	f.has_prev_jitter             = false;
+	const std::vector<UeImage> inputs {{1, 1440, 810, ImageClass::R32F}, {2, 1440, 810, ImageClass::RG16F}, {3, 1440, 810, ImageClass::HdrColor}};
+	const UeImage history {5, 1440, 810, ImageClass::HdrColor, 115, true}, output {7, 1440, 810, ImageClass::HdrColor, 92, true};
+	const UeImage second {9, 1440, 810, ImageClass::HdrColor, 92, true}, dummy {8, 4, 4, ImageClass::Color, 70, true};
+	const UeImage larger {10, 1920, 1080, ImageClass::HdrColor, 92, true}, other {11, 1440, 810, ImageClass::HdrColor, 115, true};
+	struct Frame {
+		UeAction             before; // what becomes of the passes before the last one
+		std::vector<UeImage> images;
+		UeAction             action;
+		uint64_t             second = 0;
+	};
+	using enum UeAction;
+	std::vector<Frame> frames;
+	for (int i = 0; i < 12; i++) frames.push_back({i < 8 ? Run : Skip, {history, output, i % 2 != 0 ? second : dummy}, Scale, i % 2 != 0 ? 9u : 0u}); // in turns
+	frames.push_back({Skip, {history, output}, Scale});            // nothing behind it
+	frames.push_back({Skip, {history, output, output}, Scale});    // the same image again
+	frames.push_back({Skip, {history, output, UeImage {}}, Scale}); // not bound
+	frames.push_back({Skip, {history, output, larger}, Run});      // the title's own pass writes both
+	frames.push_back({Run, {history, output, other}, Run});        // and from here on all of its passes run
+	frames.push_back({Run, {history, output, second}, Scale, 9});  // the scaler at once again
+	frames.push_back({Run, {history, output, second}, Scale, 9});
+	uint64_t flip   = 0;
+	bool     resets = true; // the history starts again after a frame without the scaler
+	for (const auto& frame: frames) {
+		f.word31 = static_cast<uint32_t>(++flip);
+		Upscale::UeJob job;
+		PSM_CHECK(a.OnDispatch(0xa1, flip, &f, inputs, job) == Run);
+		PSM_CHECK(a.OnDispatch(0xc3, flip, &f, {}, job) == frame.before);
+		PSM_CHECK(a.OnDispatch(0xb2, flip, nullptr, frame.images, job) == frame.action);
+		if (frame.action == Scale) {
+			PSM_EQ(job.output, 7u);
+			PSM_EQ(job.second, frame.second);
+			PSM_EQ(job.reset, resets);
+			a.Done(flip, true);
+		}
+		resets = frame.action != Scale;
+	}
+}
+
 PSM_TEST_MAIN()
