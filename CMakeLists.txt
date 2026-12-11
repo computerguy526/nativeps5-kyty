@@ -751,6 +751,25 @@ target_include_directories(compile_progress_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(cp_lead_bound_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpLeadBoundTests.cpp")
 target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# Keel diagnostics module (src/keel: config registry, exit reasons, live switches, watchdog, flight recorder, thread roles).
+# Standalone, POSIX + the standard library; tests need no GPU and no game data.
+if(APPLE)
+	add_library(keel_diag STATIC EXCLUDE_FROM_ALL
+		"${KYTY_SOURCE_DIR}/keel/diag/cfg.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/diag.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/live.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/watchdog.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/flightrec.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp")
+	target_include_directories(keel_diag PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/diag")
+	foreach(keel_test KeelCfgTests KeelThreadsTests KeelDiagTests)
+		string(TOLOWER "${keel_test}" keel_target)
+		add_executable(${keel_target} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/${keel_test}.cpp")
+		target_include_directories(${keel_target} PRIVATE "${KYTY_SOURCE_DIR}")
+		target_link_libraries(${keel_target} keel_diag)
+	endforeach()
+endif()
+
 # KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
 add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
 target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
