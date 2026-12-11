@@ -217,6 +217,21 @@ FlushAnswer Back::SliceEnd() noexcept {
 	return a;
 }
 
+// GET_LOD_STATS (Kyty ExecLodStats): body = {buffer size, dst low (64-byte aligned), dst high, control}. gpu mode: the renderer reports
+// (render.h lod_report; psm answers with NPS5_PSM_LODSTATS=1 and does nothing otherwise). Other modes: the "zero" fallback (no data
+// yet: the streamer does not thrash, textures decay), written through the ports so the renderer hears about it.
+void Back::LodStats(const LodStatsOp& op) {
+	const uint32_t size = op.body[0];
+	const uint64_t dst  = (op.body[1] & 0xffffffc0u) | (static_cast<uint64_t>(op.body[2]) << 32u);
+	if (dst == 0 || size == 0) return;
+	if (m_o.lod_stats_gpu) {
+		if (m_r->lod_report != nullptr) m_r->lod_report(dst, size, op.body[3]);
+		return;
+	}
+	static const uint8_t zeros[4096] = {};
+	for (uint64_t off = 0; off < size; off += sizeof(zeros)) CpWrite(dst + off, zeros, std::min<uint64_t>(sizeof(zeros), size - off));
+}
+
 void Back::ReleaseHeld() noexcept {
 	if (!m_hold.held) return;
 	m_hold.Release();
@@ -601,7 +616,7 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 		case OpKind::Predication: C().Add(Ctr::Predication); out.result = m_d.waits->Predication(*this, v.As<PredicationOp>()); break;
 		case OpKind::CondExec: C().Add(Ctr::CondExec); out.result = m_d.waits->CondExec(*this, v.As<CondExecOp>()); break;
 		case OpKind::Branch: C().Add(Ctr::Branch); out.result = m_d.waits->Branch(*this, v.As<BranchOp>()); break;
-		case OpKind::LodStats: C().Add(Ctr::LodStats); break; // LOD report: gpu mode needs the renderer's capture path; counted only (see report)
+		case OpKind::LodStats: C().Add(Ctr::LodStats); LodStats(v.As<LodStatsOp>()); break;
 		case OpKind::MemSemaphore: { // async compute: signal sets (write) or bumps the counter; wait suspends while it is zero, else takes one
 			const auto& m = v.As<MemSemaphoreOp>();
 			uint32_t c = ReadGuestForCp<uint32_t>(m.counter_addr);

@@ -334,6 +334,23 @@ void TestDmaEventsClock() {
 	CHECK_EQ(Fake::Rd(0xa00, 8), uint64_t {1010});
 }
 
+static uint64_t g_lod_dst = 0; static uint32_t g_lod_size = 0, g_lod_ctl = 0; static int g_lod_calls = 0;
+void TestLodStats() {
+	Rig r; Env e = WithRegs(nullptr);
+	Fake::Wr(0xc000, "\x55\x55\x55\x55\x55\x55\x55\x55", 8);
+	LodStatsOp op; op.body[0] = 64; op.body[1] = 0xc000u | 0x3f; op.body[2] = 0; op.body[3] = 0x80000u;
+	{ Options o = Opt(); o.lod_stats_gpu = false; Back b(Fake::Table(), Fake::PortsTable(), o); // fallback: zero fill, 64-byte aligned dst
+	  b.Execute(OpBuf::Make(OpKind::LodStats, op).View(), e);
+	  CHECK_EQ(Fake::Rd(0xc000, 8), uint64_t {0}); }
+	static Keel::Renderer rr; rr = *Fake::Table();
+	rr.lod_report = [](uint64_t d, uint32_t s, uint32_t c) { g_lod_dst = d; g_lod_size = s; g_lod_ctl = c; g_lod_calls++; };
+	{ Options o = Opt(); o.lod_stats_gpu = true; Back b(&rr, Fake::PortsTable(), o); // gpu: the renderer reports, nothing written
+	  Fake::Wr(0xc000, "\x55\x55\x55\x55\x55\x55\x55\x55", 8);
+	  b.Execute(OpBuf::Make(OpKind::LodStats, op).View(), e);
+	  CHECK_EQ(g_lod_calls, 1); CHECK_EQ(g_lod_dst, uint64_t {0xc000}); CHECK_EQ(g_lod_size, 64u); CHECK_EQ(g_lod_ctl, 0x80000u);
+	  CHECK_EQ(Fake::Rd(0xc000, 8), uint64_t {0x5555555555555555ull}); }
+}
+
 void TestMemSemaphore() {
 	Rig r; Back b(Fake::Table(), Fake::PortsTable(), Opt()); Env e = WithRegs(nullptr);
 	MemSemaphoreOp w; w.counter_addr = 0xb00; w.signal = 0;
@@ -541,6 +558,7 @@ int main() {
 	TestDmaEventsClock();
 	TestReadGuestForCp();
 	TestMemSemaphore();
+	TestLodStats();
 	TestScheduleParity();
 	TestCarryAndHold();
 	TestStats();
