@@ -32,6 +32,10 @@ struct Front {
 };
 
 void SetFront(const Front* front) noexcept; // null: none
+
+// The end of a slice, as design 3.2 rule 4 says: a slice that made progress asks the renderer slice_end(idle) through Back::SliceEnd
+// (Commit / Hold / Wait). The front glue calls this at the end of every run_slice. Returns the renderer's answer.
+FlushAnswer EndSlice(Runtime& rt, bool made_progress) noexcept;
 [[nodiscard]] const Front* GetFront() noexcept;
 
 // Test access (cp_glue_test): the live runtime, or null before Start.

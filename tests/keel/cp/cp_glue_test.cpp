@@ -15,6 +15,17 @@ static Keel::Cp::sched::SliceResult Slice(void*, Keel::Cp::sched::Submission&, K
 	return {Keel::Cp::sched::SliceEnd::Complete, true, 0};
 }
 
+static std::atomic<int> g_lead_slices {0};
+static Keel::Cp::sched::SliceResult LeadSlice(void*, Keel::Cp::sched::Submission&, Keel::Cp::glue::Runtime& rt) {
+	// two flushes 5 ms apart with a 1 ms lead bound: the second flush must wait for the tick of the first (via wait_tick)
+	rt.back->MaybeFlush(Keel::FlushCause::Other, true);
+	usleep(5000);
+	rt.back->MaybeFlush(Keel::FlushCause::Other, true);
+	(void)Keel::Cp::glue::EndSlice(rt, true);
+	g_lead_slices++;
+	return {Keel::Cp::sched::SliceEnd::Complete, true, 0};
+}
+
 int main() {
 	using namespace Keel::Cp;
 	Config cfg; cfg.mode = Mode::Keel;
@@ -45,5 +56,20 @@ int main() {
 	Shutdown(); Shutdown();
 	CHECK(!Running());
 	glue::SetFront(nullptr);
+
+	// Lead bound (KYTY_CP_LEAD_MAX_MS) and EndSlice are wired: a flush hook runs the bound after every flush.
+	{
+		Fake::State fs2; Fake::g = &fs2; fs2.schedule = Fake::Schedule::OneLate; // a tick stays unfinished until the next flush
+		glue::Front lf; lf.run_slice = &LeadSlice; glue::SetFront(&lf);
+		Config lc; lc.mode = Mode::Keel; lc.cp_seq = false; lc.lead_max_ms = 1;
+		CHECK(Start(Fake::Table(), Fake::PortsTable(), lc));
+		CHECK(Submit(0, 0x3000, 8, 0) != 0);
+		for (int i = 0; i < 2000 && g_lead_slices.load() < 1; i++) usleep(1000);
+		CHECK(g_lead_slices.load() >= 1);
+		int waits = 0; for (const auto& t : fs2.timing) if (t == "wait_tick") waits++;
+		CHECK(waits >= 1);
+		Shutdown();
+		glue::SetFront(nullptr);
+	}
 	return Finish("cp_glue_test");
 }

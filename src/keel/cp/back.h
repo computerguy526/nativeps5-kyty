@@ -179,6 +179,8 @@ public:
 	// interrupt: after the write, ports->interrupt(event_id, context). Runs on the renderer's completion runner via defer_priority.
 	void DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool interrupt = false, int event_id = 0, uint32_t context = 0);
 	void SetLink(const StreamLink* l) noexcept { m_link = l; }
+	// Called after every flush the back took (MaybeFlush, ReleaseHeld, FlushCarry, a Commit answer of SliceEnd): the lead bound hook.
+	void SetFlushHook(void (*fn)(void*), void* ctx) noexcept { m_flush_hook = fn; m_flush_hook_ctx = ctx; }
 
 	// The EOP effects of one decoded plan (see keel/front_eop.h); public so flips reuse it for their completion.
 	void EndOfPipeEffects(Keel::Front::EopVariant v, int event_id, uint32_t context_id, uint64_t flip_request);
@@ -222,6 +224,8 @@ private:
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;
 	const StreamLink* m_link = nullptr;
+	void (*m_flush_hook)(void*) = nullptr; void* m_flush_hook_ctx = nullptr;
+	void NoteFlushed() noexcept { if (m_flush_hook != nullptr) m_flush_hook(m_flush_hook_ctx); }
 	// default ports
 	LabelsPort* m_null_labels; WaitsPort* m_null_waits; FlipsPort* m_null_flips;
 };

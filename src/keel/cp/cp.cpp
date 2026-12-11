@@ -11,6 +11,7 @@
 #include "keel/cp/back.h"
 #include "keel/cp/back_ports.h"
 #include "keel/cp/cp_glue.h"
+#include "keel/cp/leadctl.h"
 #include "keel/cp/sched.h"
 #include "keel/cp/stats.h"
 
@@ -31,12 +32,30 @@ struct State {
 	glue::Runtime                     runtime;
 	uint64_t                          tess_base = 0, hs_a = 0, hs_b = 0, hs_c = 0;
 	uint32_t                          tess_size = 0, defaults_version = 0;
+	LeadBound                         lead;   // KYTY_CP_LEAD_MAX_MS, recorder thread only
+	LeadOps                           lead_ops;
 };
 std::atomic<State*>        g_state {nullptr};
 const glue::Front*         g_front = nullptr;
 // Driver state AGC functions write before Start (kept so a later Start sees it).
 uint64_t g_tess_base = 0, g_hs_a = 0, g_hs_b = 0, g_hs_c = 0;
 uint32_t g_tess_size = 0, g_defaults_version = 0;
+
+// Lead bound: after every flush the back took, wait for a GPU tick older than the bound (design 1.2 CP_LEAD_MAX_MS; leadctl.h).
+// render.h has no bounded wait, so wait_tick (unbounded) serves; it is only asked for ticks the GPU already owes for longer than
+// the bound. A bounded wait entry (wait_tick_for) is asked of keel-seam.
+uint64_t LeadCurrentTick(void* c) { auto* st = static_cast<State*>(c); return st->renderer->current_tick != nullptr ? st->renderer->current_tick() : 0; }
+uint64_t LeadGpuTick(void* c) { auto* st = static_cast<State*>(c); return st->renderer->known_gpu_tick != nullptr ? st->renderer->known_gpu_tick() : 0; }
+void     LeadRefresh(void*) {}
+LeadWait LeadWaitFn(void* c, uint64_t tick, uint64_t) {
+	auto* st = static_cast<State*>(c);
+	if (st->renderer->wait_tick == nullptr) return LeadWait::Failed;
+	if (tick >= LeadCurrentTick(c)) return LeadWait::NotDispatched;
+	st->renderer->wait_tick(tick);
+	return LeadWait::Done;
+}
+uint64_t LeadNow(void* c) { auto* st = static_cast<State*>(c); return st->ports->now_ns(); }
+void AfterFlushHook(void* c) { auto* st = static_cast<State*>(c); (void)st->lead.AfterSubmit(st->lead_ops); }
 
 bool RecorderThread() { return sched::Scheduler::IsRecordingThread(); }
 
@@ -72,6 +91,9 @@ void BeforePick(void* ctx) {
 namespace glue {
 void SetFront(const Front* front) noexcept { g_front = front; }
 const Front* GetFront() noexcept { return g_front; }
+FlushAnswer EndSlice(Runtime& rt, bool made_progress) noexcept {
+	return made_progress && rt.back != nullptr ? rt.back->SliceEnd() : FlushAnswer::Commit;
+}
 Runtime* LiveRuntime() noexcept { State* s = g_state.load(std::memory_order_acquire); return s != nullptr ? &s->runtime : nullptr; }
 } // namespace glue
 
@@ -91,6 +113,9 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	back::Options bo = back::Options::From(c);
 	st->back = std::make_unique<back::Back>(r, p, bo);
 	st->back->SetLink(&st->link);
+	st->lead_ops = {st.get(), &LeadCurrentTick, &LeadGpuTick, &LeadRefresh, &LeadWaitFn, &LeadNow};
+	st->lead.SetLimitMs(c.lead_max_ms);
+	if (c.lead_max_ms != 0) st->back->SetFlushHook(&AfterFlushHook, st.get());
 	back::CoreOptions co;
 	co.journal = c.wait_journal; co.split_write_data = c.split_write_data; co.split_flips = c.split_flips;
 	co.flip_watermark = false; co.predication_no_drain = static_cast<int>(c.predication_no_drain);

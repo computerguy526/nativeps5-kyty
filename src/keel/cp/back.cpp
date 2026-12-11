@@ -213,14 +213,14 @@ FlushAnswer Back::SliceEnd() noexcept {
 	const FlushAnswer a     = m_r->slice_end(idle);
 	m_hold.OnAnswer(a, activity);
 	if (a == FlushAnswer::Hold) { C().Add(Ctr::FlushesHeld); if (m_r->note_flush_held) m_r->note_flush_held(); }
-	else if (a == FlushAnswer::Commit) { C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); m_carry = false; }
+	else if (a == FlushAnswer::Commit) { C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); m_carry = false; NoteFlushed(); }
 	return a;
 }
 
 void Back::ReleaseHeld() noexcept {
 	if (!m_hold.held) return;
 	m_hold.Release();
-	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::SliceEnd, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); }
+	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::SliceEnd, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
 	m_carry = false;
 }
 
@@ -229,7 +229,7 @@ void Back::FlushCarry() noexcept {
 	m_carry = false;
 	m_hold.Release();
 	if (m_r->end_rendering != nullptr) m_r->end_rendering();
-	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::Other, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); }
+	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::Other, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
 }
 
 bool Back::PassOpen() const noexcept { return m_link != nullptr && m_link->pass_open != nullptr && *m_link->pass_open; }
@@ -242,6 +242,7 @@ bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
 	m_hold.Release();
 	m_flush.OnFlushTaken();
 	C().Add(Ctr::FlushesTaken);
+	NoteFlushed();
 	return true;
 }
 
