@@ -17,6 +17,7 @@
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -314,6 +315,7 @@ struct DrawJob {
 	const Program*        vertex      = nullptr;
 	const Program*        pixel       = nullptr;
 	uint64_t              vertex_hash = 0;
+	uint32_t              halvings    = 0; // of a mesh shader's groups (psm_large_mesh.h)
 	uint64_t              programs    = 0; // a key of both stages' guest programs
 	bool                  ps_active   = false;
 	bool                  query_only  = false; // NPS5_PSM_QUERY_SKIP=2: it would have been left out
@@ -333,9 +335,6 @@ struct DrawState {
 	std::vector<uint32_t> guest_indices, fan_indices;
 	std::vector<MeshSegment> mesh_segments; // the runs between a mesh draw's restart markers
 	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
-	std::mutex                             large_mutex;
-	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
-	std::atomic<bool>                      large_any {false}; // large_meshes holds one
 	KnownPrograms                          query_programs; // write no memory (NPS5_PSM_QUERY_SKIP)
 	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
 	uint64_t              frame = 0;
@@ -1191,12 +1190,8 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 			return Prepared::Refused; // the caller reads the records on the CPU
 		}
 	}
-	if (mesh && d.large_any.load(std::memory_order_acquire)) {
-		const std::lock_guard lock(d.large_mutex);
-		if (const auto it = d.large_meshes.find(vertex_params.hash); it != d.large_meshes.end()) {
-			for (uint32_t i = 0; i < it->second && ShrinkMesh(vertex_info.mesh); i++) {
-			}
-		}
+	job.halvings = mesh ? LargeMesh::Halvings(vertex_params.hash) : 0;
+	for (uint32_t i = 0; i < job.halvings && ShrinkMesh(vertex_info.mesh); i++) {
 	}
 	if (mesh && !FinishMeshStage(vertex_info)) {
 		d.prepared.unsupported++;
@@ -1731,15 +1726,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (pipeline == nil) {
 		if (state == PipelineState::Failed) {
 			d.counters.unsupported++;
-			if (mesh && MeshTooLarge(key.vertex_key)) { // drawn in smaller groups from the next one on
-				const std::lock_guard lock(d.large_mutex);
-				if (auto& halved = d.large_meshes[job.vertex_hash]; halved < 4) {
-					halved++;
-					d.large_any.store(true, std::memory_order_release);
-					PSM_LOG("mesh shader %016llx is over Metal's output size: %u primitives a group",
-					        static_cast<unsigned long long>(job.vertex_hash),
-					        vertex_info.mesh.primitives_per_group / 2u);
-				}
+			if (mesh && MeshTooLarge(key.vertex_key) && LargeMesh::Halvings(job.vertex_hash) == job.halvings &&
+			    LargeMesh::Halve(job.vertex_hash, job.halvings)) { // drawn in smaller groups from the next one on
+				PSM_LOG("mesh shader %016llx is over Metal's output size: %u primitives a group",
+				        static_cast<unsigned long long>(job.vertex_hash),
+				        vertex_info.mesh.primitives_per_group / 2u);
 			}
 		} else {
 			d.counters.skipped_compiling++;

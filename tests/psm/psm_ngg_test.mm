@@ -6,6 +6,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_sync.h"
 #include "psm_test.h"
@@ -119,6 +120,19 @@ PSM_TEST(a_large_mesh_is_drawn_in_smaller_groups) {
 	meshlet.primitives_per_group = 64;
 	meshlet.fast_launch          = true;
 	PSM_CHECK(!ShrinkMesh(meshlet));
+}
+
+// How often: learned by draws and by lists, and each refusal counts once, whoever else saw it.
+PSM_TEST(a_large_mesh_is_halved_once_for_each_size) {
+	PSM_EQ(LargeMesh::Halvings(7), 0u);
+	PSM_CHECK(LargeMesh::Halve(7, 0));
+	PSM_CHECK(LargeMesh::Halve(7, 0)); // (another pipeline of the same size)
+	PSM_EQ(LargeMesh::Halvings(7), 1u);
+	PSM_EQ(LargeMesh::Halvings(8), 0u);
+	for (uint32_t n = 1; n < LargeMesh::Most; n++) PSM_CHECK(LargeMesh::Halve(7, n));
+	PSM_EQ(LargeMesh::Halvings(7), LargeMesh::Most);
+	PSM_CHECK(!LargeMesh::Halve(7, LargeMesh::Most));
+	PSM_EQ(LargeMesh::Halvings(7), LargeMesh::Most);
 }
 
 PSM_TEST(mesh_record_twin_matches_the_cpu_path) {

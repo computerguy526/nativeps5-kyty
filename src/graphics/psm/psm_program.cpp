@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
 #include "graphics/host_gpu/renderer/windSteps.h"
 #include "graphics/psm/psm_cache.h"
+#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
@@ -529,6 +530,10 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 		// The host's words of a mesh stage, as a draw sets them.
+		if (stage == ShaderType::Mesh) {
+			for (uint32_t i = LargeMesh::Halvings(params.hash); i > 0 && ShrinkMesh(input->mesh); i--) {
+			}
+		}
 		if (stage == ShaderType::Mesh && !FinishMeshStage(*input)) {
 			why = "a mesh stage over Metal's limits";
 			return nullptr;

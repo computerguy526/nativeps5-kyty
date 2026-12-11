@@ -241,8 +241,10 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        key.depth_format, key.samples,
 			        error != nil ? error.localizedDescription.UTF8String : "?");
 		}
+		// ("Total mesh size ... exceeds", or its outputs' threadgroup memory: "Threadgroup memory size ...".)
 		if (key.mesh != 0 && error != nil &&
-		    [error.localizedDescription containsString:@"mesh size"]) {
+		    ([error.localizedDescription containsString:@"mesh size"] ||
+		     [error.localizedDescription containsString:@"hreadgroup memory size"])) {
 			std::lock_guard lock(s.mutex);
 			s.large_meshes.insert(key.vertex_key);
 		}

@@ -3,8 +3,9 @@
 //   psm_list_corpus --out DIR [--jobs N] [--timeout SEC]
 // NPS5_PSM_LIST=<list>, KYTY_PIPELINE_LIST_EXE=<the game's executable>, KYTY_PIPELINE_LIST_CODE_STORE
 // and the title's KYTY_* words come from the environment, as in the game.
-//   DIR/<guest key>.spv   a shader permutation's SPIR-V
-//   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result, why not
+//   DIR/<guest key>.spv   a shader permutation's SPIR-V (.h1.spv ...: a mesh stage with halved groups)
+//   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result and its variant
+//                         (and the keys of the halved forms), why not
 //   DIR/left_out.tsv      entries of the list that make no record
 //   DIR/list.psm          the records (psm_cache.h), what `cache_prepare --list DIR` builds
 //   DIR/mine.psm          the same by the names this renderer has for them (cache_tool coverage)
@@ -13,6 +14,9 @@
 #include "common/emulatorConfig.h"
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_large_mesh.h"
+#include "graphics/psm/psm_settings.h"
+#include "graphics/psm/psm_spirv.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 
 #include <chrono>
@@ -73,12 +77,26 @@ int Translate(const Cache::ListInput& list, const Cache::ShaderRecord& record, c
 		std::printf("WHY %s\n", list.why(record).c_str());
 		return 3;
 	}
-	char path[1024];
-	std::snprintf(path, sizeof(path), "%s/%016" PRIx64 ".spv", out.c_str(), record.guest);
-	std::FILE* file = std::fopen(path, "wb");
-	if (file == nullptr || std::fwrite(program->spirv.data(), 4, program->spirv.size(), file) != program->spirv.size()) return 4;
-	std::fclose(file);
-	std::printf("KEY %016" PRIx64 "\n", program->guest_key);
+	const auto save = [&](const Cache::ListedProgram& result, const std::string& form) {
+		char name[32];
+		std::snprintf(name, sizeof(name), "/%016" PRIx64, record.guest);
+		std::FILE* file = std::fopen((out + name + form + ".spv").c_str(), "wb");
+		const bool ok   = file != nullptr && std::fwrite(result.spirv.data(), 4, result.spirv.size(), file) == result.spirv.size();
+		if (file != nullptr) std::fclose(file);
+		return ok;
+	};
+	if (!save(*program, "")) return 4;
+	std::string keys; // of a mesh stage with its groups halved, once and more (psm_large_mesh.h)
+	uint64_t    last = program->guest_key;
+	for (uint32_t n = 0; record.stage == 5 && LargeMesh::Halve(record.program, n); n++) {
+		const auto halved = list.program(record);
+		if (!halved.has_value() || halved->guest_key == last) break;
+		if (!save(*halved, ".h" + std::to_string(n + 1))) return 4;
+		char key[24];
+		std::snprintf(key, sizeof(key), " %016" PRIx64, last = halved->guest_key);
+		keys += key;
+	}
+	std::printf("KEY %016" PRIx64 " %u%s\n", program->guest_key, program->variant, keys.c_str());
 	return 0;
 }
 
@@ -104,6 +122,7 @@ int main(int argc, char** argv) {
 	setenv("NPS5_PSM_ATOMIC64", "0", 1); // (asks no GPU; as on Apple9:)
 	SetupCodegen();
 	ShaderRecompiler::SetHostBufferInt64Atomics(true);
+	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES"))); // (InitShaders)
 	const auto load = Cache::PipelineListLoader();
 	if (!load) {
 		std::fprintf(stderr, "no NPS5_PSM_LIST\n");
@@ -127,6 +146,7 @@ int main(int argc, char** argv) {
 	std::map<uint32_t, std::pair<size_t, size_t>>           stages; // ok, not
 	std::map<std::pair<uint32_t, std::string>, size_t>      why;
 	std::map<uint64_t, uint64_t>                            own; // a record's guest shader -> what it is called here
+	std::map<uint64_t, uint32_t>                            variant; // ... and the form it is asked for in
 	const auto finish = [&](Job& j, bool late) {
 		char buffer[4096];
 		for (ssize_t n; (n = ::read(j.fd, buffer, sizeof(buffer))) > 0;) {
@@ -143,7 +163,8 @@ int main(int argc, char** argv) {
 		(rc == 0 ? stages[r.stage].first : stages[r.stage].second)++;
 		if (rc != 0) why[{r.stage, reason}]++;
 		std::fprintf(index, "%016" PRIx64 "\t%016" PRIx64 "\t%u\t%d\t%s\t%s\n", r.guest, r.program, r.stage, rc,
-		             key != std::string::npos ? j.said.substr(key + 4, 16).c_str() : "-", reason.c_str());
+		             key != std::string::npos ? j.said.substr(key + 4, j.said.find('\n', key) - key - 4).c_str() : "-", reason.c_str());
+		if (rc == 0 && key != std::string::npos) variant[r.guest] = static_cast<uint32_t>(std::atoi(j.said.c_str() + key + 4 + 17));
 	};
 	while (next < records.size() || !live.empty()) {
 		while (live.size() < jobs && next < records.size()) {
@@ -194,7 +215,10 @@ int main(int argc, char** argv) {
 		if (!item.pipeline) {
 			auto       record = list.records.shaders[item.index];
 			const auto before = record.Key();
-			if (const auto it = own.find(record.guest); it != own.end()) record.guest = it->second;
+			if (const auto it = own.find(record.guest); it != own.end()) {
+				record.variant |= variant[record.guest];
+				record.guest = it->second;
+			}
 			renamed[before] = record.Key();
 			(void)mine.Add(record);
 			continue;

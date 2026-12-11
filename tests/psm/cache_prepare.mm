@@ -4,6 +4,7 @@
 // was built.
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_large_mesh.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
 
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -54,27 +56,42 @@ static Cache::ListInput Translated(const std::string& dir) {
 	Cache::ListInput in;
 	(void)Cache::ReadRecords(dir + "/list.psm", in.records);
 	auto why = std::make_shared<std::unordered_map<uint64_t, std::string>>();
-	auto own = std::make_shared<std::unordered_map<uint64_t, uint64_t>>(); // the guest key of the result
+	struct Own {
+		std::vector<uint64_t> keys; // the guest key of the result, and of its forms with halved groups
+		uint32_t              variant = 0;
+	};
+	auto own = std::make_shared<std::unordered_map<uint64_t, Own>>();
 	std::ifstream index(dir + "/index.tsv");
 	for (std::string line; std::getline(index, line);) {
 		std::vector<std::string> f;
 		for (size_t at = 0, end = 0; end != std::string::npos; at = end + 1) f.push_back(line.substr(at, (end = line.find('\t', at)) - at));
 		if (f.size() < 6) continue;
 		const auto guest = std::stoull(f[0], nullptr, 16);
-		if (f[4] != "-") (*own)[guest] = std::stoull(f[4], nullptr, 16);
-		else (*why)[guest] = f[5];
+		if (f[4] == "-") {
+			(*why)[guest] = f[5];
+			continue;
+		}
+		std::istringstream said(f[4]);
+		auto&              o = (*own)[guest];
+		std::string        word;
+		for (size_t i = 0; said >> word; i++) {
+			if (i == 1) o.variant = static_cast<uint32_t>(std::stoul(word));
+			else o.keys.push_back(std::stoull(word, nullptr, 16));
+		}
 	}
 	in.program = [dir, own](const Cache::ShaderRecord& record) -> std::optional<Cache::ListedProgram> {
 		const auto it = own->find(record.guest);
 		if (it == own->end()) return std::nullopt;
 		char name[32];
-		std::snprintf(name, sizeof(name), "/%016llx.spv", static_cast<unsigned long long>(record.guest));
-		std::ifstream     file(dir + name, std::ios::binary);
+		std::snprintf(name, sizeof(name), "/%016llx", static_cast<unsigned long long>(record.guest));
+		const size_t      halved = record.stage == 5 ? LargeMesh::Halvings(record.program) : 0;
+		if (halved >= it->second.keys.size()) return std::nullopt;
+		std::ifstream     file(dir + name + (halved != 0 ? ".h" + std::to_string(halved) : "") + ".spv", std::ios::binary);
 		const std::string bytes {std::istreambuf_iterator<char>(file), {}};
 		auto              words = std::make_shared<std::vector<uint32_t>>(bytes.size() / 4);
 		std::memcpy(words->data(), bytes.data(), words->size() * 4);
 		if (words->empty()) return std::nullopt;
-		return Cache::ListedProgram {*words, XXH3_64bits(words->data(), words->size() * 4), it->second, words};
+		return Cache::ListedProgram {*words, XXH3_64bits(words->data(), words->size() * 4), it->second.keys[halved], words, it->second.variant};
 	};
 	in.why = [why](const Cache::ShaderRecord& record) {
 		const auto it = why->find(record.guest);
