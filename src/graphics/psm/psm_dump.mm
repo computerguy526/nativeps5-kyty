@@ -349,6 +349,15 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 	g_pass.active = false;
 	@autoreleasepool {
 		for (const auto& at: g_pass.attachments) {
+			PSM_LOG("dumppass %llu/%u %s: fmt %lu %lux%lu samples %lu level %u slice %u load %lu store %lu "
+			        "tex %p usage %lx",
+			        static_cast<unsigned long long>(g_pass.present), g_pass.index, at.name,
+			        static_cast<unsigned long>(at.texture.pixelFormat),
+			        static_cast<unsigned long>(at.texture.width),
+			        static_cast<unsigned long>(at.texture.height),
+			        static_cast<unsigned long>(at.texture.sampleCount), at.level, at.slice,
+			        static_cast<unsigned long>(at.load), static_cast<unsigned long>(at.store),
+			        (__bridge void*)at.texture, static_cast<unsigned long>(at.texture.usage));
 			// NPS5_PSM_DUMP_GAP=<n>: a texture again only n passes after its last picture, or when it is cleared.
 			static const int64_t gap = EnvInt("NPS5_PSM_DUMP_GAP", 0);
 			static std::unordered_map<const void*, uint64_t> last; // texture -> frame << 32 | pass
@@ -361,15 +370,6 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 				}
 				seen = now;
 			}
-			PSM_LOG("dumppass %llu/%u %s: fmt %lu %lux%lu samples %lu level %u slice %u load %lu store %lu "
-			        "tex %p usage %lx",
-			        static_cast<unsigned long long>(g_pass.present), g_pass.index, at.name,
-			        static_cast<unsigned long>(at.texture.pixelFormat),
-			        static_cast<unsigned long>(at.texture.width),
-			        static_cast<unsigned long>(at.texture.height),
-			        static_cast<unsigned long>(at.texture.sampleCount), at.level, at.slice,
-			        static_cast<unsigned long>(at.load), static_cast<unsigned long>(at.store),
-			        (__bridge void*)at.texture, static_cast<unsigned long>(at.texture.usage));
 			if (at.texture.sampleCount > 1 || at.texture.width < 200 || at.texture.height < 100) {
 				continue;
 			}

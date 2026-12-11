@@ -705,6 +705,7 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 		    dc.z_enable ? 1 : 0, pass.depth.depth_write ? 1 : 0, dc.zfunc,
 		    pass.depth.depth_clear ? " CLR" : "",
 		    active.depth_clear_in_draw ? " clr-in-draw" : "", dc.stencil_enable ? 1 : 0);
+		add(" ht:%llx+%llx", static_cast<ULL>(pass.depth.meta.address), static_cast<ULL>(pass.depth.meta.size));
 	}
 	const auto& v = ctx.GetScreenViewport().viewports[0];
 	add(" vp %g,%g %gx%g z %g+%g", v.xoffset, v.yoffset, v.xscale, v.yscale, v.zoffset, v.zscale);
