@@ -209,14 +209,23 @@ private:
 	uint64_t m_need_since = 0, m_hold_until = 0;
 };
 
-// Where the progress shows: in the middle of the window until the game's first picture (when a prepare holds the game), the
-// small box in the corner after it, while something is built behind the game or the game waits for a build.
+// Where the progress shows: in the middle of the window as long as the prepare holds the game's first draw (preparing),
+// whatever the game has shown meanwhile (a title shows empty frames before it draws: they are no picture of the game); the
+// small box in the corner after it, while something is built behind the game or the game waits for a build. picture_seen:
+// the game has drawn; it says nothing about the place since the rule above (kept for the callers).
 enum class Place : uint8_t { None, Centre, Corner };
 [[nodiscard]] inline Place PlaceOf(bool picture_seen, bool preparing, bool background, bool game_waits) {
-	if (!picture_seen && preparing) {
+	(void)picture_seen;
+	if (preparing) {
 		return Place::Centre;
 	}
-	return background || game_waits || (preparing && picture_seen) ? Place::Corner : Place::None;
+	return background || game_waits ? Place::Corner : Place::None;
+}
+// When the prepare holds the first draw for longer than its limit, the game goes on: the card says so for this long, in the
+// middle, before the box in the corner takes the rest of the builds over. gave_up_ms: when that was (0: never).
+inline constexpr uint64_t kGaveUpNoticeMs = 10000;
+[[nodiscard]] inline bool GaveUpNotice(uint64_t gave_up_ms, uint64_t now_ms) {
+	return gave_up_ms != 0 && now_ms >= gave_up_ms && now_ms - gave_up_ms < kGaveUpNoticeMs;
 }
 // The box also gives the time, when it is known and more than this.
 inline constexpr uint32_t kBoxMinLeftS = 5;

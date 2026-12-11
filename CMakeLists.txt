@@ -748,8 +748,47 @@ add_executable(compile_progress_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Compil
 target_include_directories(compile_progress_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 cpusurvey/cplreview: KYTY_CP_LEAD_MAX_MS bookkeeping (cpLeadBound.h, header only), no GPU.
+# keelcap (Keel workstream B): capture format / recorder / replayer / render-trace digest, plus the keelreplay tool.
+# Standalone sources: no Vulkan, no emulator objects. The round-trip test and the tool are arm64 macOS only.
+set(KEEL_CAP_TEST_SRC "${KYTY_SOURCE_DIR}/keel/cap/capRecorder.cpp")
+add_executable(keel_cap_format_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/CapFormatTests.cpp" ${KEEL_CAP_TEST_SRC})
+target_include_directories(keel_cap_format_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_link_libraries(keel_cap_format_tests libzstd_static)
+add_executable(keel_trace_digest_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/TraceDigestTests.cpp"
+	"${KYTY_SOURCE_DIR}/keel/trace/traceRenderer.cpp")
+target_include_directories(keel_trace_digest_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+	set(KEEL_CAP_FULL_SRC ${KEEL_CAP_TEST_SRC} "${KYTY_SOURCE_DIR}/keel/cap/capApi.cpp" "${KYTY_SOURCE_DIR}/keel/cap/capReplay.cpp")
+	add_executable(keel_cap_roundtrip_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/CapRoundTripTests.cpp" ${KEEL_CAP_FULL_SRC})
+	target_include_directories(keel_cap_roundtrip_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_TESTS_DIR}/keel")
+	target_link_libraries(keel_cap_roundtrip_tests libzstd_static)
+	add_executable(keelreplay EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/keel/keelreplay.cpp" ${KEEL_CAP_FULL_SRC})
+	target_include_directories(keelreplay PRIVATE "${KYTY_SOURCE_DIR}")
+	target_link_libraries(keelreplay libzstd_static ${CMAKE_DL_LIBS})
+endif()
 add_executable(cp_lead_bound_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CpLeadBoundTests.cpp")
 target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
+# Keel diagnostics module (src/keel: config registry, exit reasons, live switches, watchdog, flight recorder, thread roles).
+# Standalone, POSIX + the standard library; tests need no GPU and no game data.
+if(APPLE)
+	add_library(keel_diag STATIC EXCLUDE_FROM_ALL
+		"${KYTY_SOURCE_DIR}/keel/diag/cfg.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/diag.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/live.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/watchdog.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/flightrec.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp"
+		"${KYTY_SOURCE_DIR}/keel/diag/runtime.cpp")
+	target_include_directories(keel_diag PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/diag")
+	target_compile_options(keel_diag PRIVATE -fexceptions) # watchdog.cpp uses try/catch; the project default is -fno-exceptions
+	foreach(keel_test KeelCfgTests KeelThreadsTests KeelDiagTests)
+		string(TOLOWER "${keel_test}" keel_target)
+		add_executable(${keel_target} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/${keel_test}.cpp")
+		target_include_directories(${keel_target} PRIVATE "${KYTY_SOURCE_DIR}")
+		target_link_libraries(${keel_target} keel_diag)
+	endforeach()
+endif()
 
 # KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
 add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
@@ -4116,6 +4155,9 @@ if(APPLE)
 		list(REMOVE_ITEM kyty_gpu_src ${KYTY_GPU_X86_ONLY_SOURCES})
 		list(APPEND kyty_gpu_src "${KYTY_SOURCE_DIR}/hybrid/arm64Stubs.cpp")
 	endif()
+	# keelcap: the capture recorder (KEEL_CAP=<file>[,frames[,skip]]), off unless that word is set.
+	set(keel_cap_src "${KYTY_SOURCE_DIR}/keel/cap/capRecorder.cpp" "${KYTY_SOURCE_DIR}/keel/cap/capApi.cpp")
+	list(APPEND kyty_gpu_src ${keel_cap_src})
 	add_library(kyty_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_src})
 	target_compile_definitions(kyty_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1)
 	# nps5: the host process already carries an SDL3 (Homebrew libSDL3 through sdl2-compat for the pad):
@@ -4243,14 +4285,16 @@ if(APPLE)
 		endforeach()
 		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/graphics/psm/psm_seam_exclude.txt")
 	endif()
+	set(kyty_psm_own_all ${kyty_psm_own})
+	list(FILTER kyty_psm_own EXCLUDE REGEX "/psm_keel\\.mm$") # keel_gpu only (KEEL_GPU)
 	add_library(kyty_gpu_psm SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_psm_own})
 	target_compile_definitions(kyty_gpu_psm PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1)
 	target_include_directories(kyty_gpu_psm BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
-	target_include_directories(kyty_gpu_psm PRIVATE ${inc_headers} /opt/homebrew/opt/spirv-cross/include)
-	set(kyty_psm_cxx ${kyty_psm_own})
+	target_include_directories(kyty_gpu_psm PRIVATE ${inc_headers} "${KYTY_SOURCE_DIR}/keel/include" /opt/homebrew/opt/spirv-cross/include)
+	set(kyty_psm_cxx ${kyty_psm_own_all})
 	list(FILTER kyty_psm_cxx INCLUDE REGEX "\\.(cpp|mm)$")
 	set_source_files_properties(${kyty_psm_cxx} PROPERTIES COMPILE_OPTIONS "-Wno-error;-fexceptions;-Wno-unused-function;-Wno-unused-variable")
-	set(kyty_psm_objcxx ${kyty_psm_own})
+	set(kyty_psm_objcxx ${kyty_psm_own_all})
 	list(FILTER kyty_psm_objcxx INCLUDE REGEX "\\.mm$")
 	set_source_files_properties(${kyty_psm_objcxx} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;objective-c++;-Wno-error;-fexceptions;-fobjc-arc;-Wno-unused-function;-Wno-unused-variable")
 	target_link_libraries(kyty_gpu_psm PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
@@ -4264,6 +4308,32 @@ if(APPLE)
 	endif()
 	set(KYTY_PSM_UNDEFINED "error" CACHE STRING "kyty_gpu_psm: error | dynamic_lookup (to list what is still undefined)")
 	target_link_options(kyty_gpu_psm PRIVATE -Wl,-undefined,${KYTY_PSM_UNDEFINED})
+
+	# keel (side branch keel/*): keel_gpu.dylib = kyty_gpu_psm's sources with KEEL_GPU defined, so the front end reaches psm
+	# through keel/render.h (src/keel/include/keel/render.h, filled by psm_keel.mm); the generated weak stubs are replaced by
+	# strong, counted definitions (keel_legacy_stats.S, tools/keel/gen_legacy_stats.py) and the library links -undefined error
+	# with no weak symbol. Same entry symbol (KytyGpuGetApi), same ABI: NPS5_KYTY_GPU_LIB may name either library.
+	#   cmake --build <dir> --target keel_gpu
+	set(kyty_keel_own ${kyty_psm_own_all})
+	list(FILTER kyty_keel_own EXCLUDE REGEX "/psm_seam_stubs\\.S$")
+	list(APPEND kyty_keel_own "${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp"
+		"${KYTY_SOURCE_DIR}/keel/front/keel_legacy_stats.S")
+	add_library(keel_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_keel_own})
+	target_compile_definitions(keel_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1 KEEL_GPU=1)
+	target_include_directories(keel_gpu BEFORE PRIVATE "${KYTY_SOURCE_DIR}/graphics/psm/shadow")
+	target_include_directories(keel_gpu PRIVATE ${inc_headers} "${KYTY_SOURCE_DIR}/keel/include" /opt/homebrew/opt/spirv-cross/include)
+	set_source_files_properties("${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp" PROPERTIES COMPILE_OPTIONS "-Wno-error")
+	target_link_libraries(keel_gpu PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
+		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+	set_target_properties(keel_gpu PROPERTIES PREFIX "" OUTPUT_NAME "keel_gpu" SUFFIX ".dylib")
+	if(KYTY_GPU_IPO)
+		target_compile_options(keel_gpu PRIVATE -flto=thin)
+		target_link_options(keel_gpu PRIVATE -flto=thin)
+	endif()
+	target_link_libraries(keel_gpu PRIVATE keel_diag)
+	target_link_options(keel_gpu PRIVATE -Wl,-undefined,error)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
