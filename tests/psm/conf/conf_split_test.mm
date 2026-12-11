@@ -83,5 +83,28 @@ PSM_TEST(split_and_read) {
 	PSM_CHECK(it.px == ic.px);
 }
 
+// The same from a mesh shader (as titles draw what they split: a quad of a few indices).
+PSM_TEST(split_from_a_mesh_shader) {
+	CONF_START();
+	const auto t = NewTarget(64, 64, Rgba16F);
+	std::vector<Vertex> v;
+	for (const auto& [x, y] : {std::pair<float, float> {-0.5f, 1}, {1, 1}, {-0.5f, -1}, {1, -1}}) v.push_back({{x, y, 0, 1}, {0, 0, 0, 1}});
+	const uint16_t six[] = {0, 1, 2, 2, 1, 3};
+	const auto     user = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), static_cast<uint32_t>(v.size()), 0.0f);
+	const uint64_t indices = Upload(six, sizeof(six), 256);
+	Cmd            c = Begin(t);
+	Fill(c, {{0.25f, 0.5f, 0, 1}});
+	for (uint32_t k = 0; k < 3; k++) {
+		Both(c, t);
+		c.Vs(CONF_VS(vs_ngg), user);
+		c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+		c.Ps(CONF_PS(ps_mrt2), W({0.25f, 0.5f, 1, 0.5f, 1, 1, 1, 0.125f * float(k + 1)}));
+		c.DrawIndexed(indices, 6, 0);
+	}
+	const auto img = Render(c, t, "split_mesh");
+	EXPECT_RECT(img, 17, 0, 64, 64, {{0.625f, 1.25f, 1.5f, 0.375f}}, 0.006f);
+	EXPECT_RECT(img, 0, 0, 15, 64, {{0.25f, 0.5f, 0, 1}}, 0.006f);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

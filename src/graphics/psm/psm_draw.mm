@@ -1515,7 +1515,7 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 		const auto second = split;
 		// One slot more on the same image (its alpha, say): not in a pass of its own.
 		static const bool in_pass = EnvBool("NPS5_PSM_SPLIT_IN_PASS", false);
-		if (in_pass && std::has_single_bit(split) && !mesh && !indirect) {
+		if (in_pass && std::has_single_bit(split) && !indirect) {
 			const auto slot = static_cast<uint32_t>(std::countr_zero(split));
 			for (uint32_t lower = 0; lower < slot && job.twice == 0; lower++) {
 				const auto &a = pass.color[lower], &b = pass.color[slot];
