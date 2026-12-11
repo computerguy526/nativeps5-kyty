@@ -1129,6 +1129,48 @@ static void WaveTextTest() {
 	}
 }
 
+// A NaN that is a marker (a BVH walk's 0xffffffff "no node", Playroom's light probes): KosmicKrisp printed such a constant as
+// the canonical NAN (KK_NAN_BITS=1 cures it); psm goes through SPIR-V, whose constants are typed, and SPIRV-Cross keeps the bits.
+// The text must name the bits, and the GPU's compare of the integer bits after a float select must still match (math mode relaxed).
+static void NanBitsTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto text = SpirvToMsl(NanComp, ShaderType::Compute, 0);
+	CHECK(text.ok);
+	CHECK(text.msl.find("as_type<float>(0xffffffffu") != std::string::npos);
+	CHECK(text.msl.find("as_type<float>(0x7fc01234u") != std::string::npos);
+	CHECK(text.msl.find("NAN") == std::string::npos);
+	auto* m = GetShaderModule(NanComp, ShaderType::Compute, 60, 0, true);
+	CHECK(m->state == ShaderState::Ready);
+	if (m->state != ShaderState::Ready) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	id<MTLBuffer> data = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	std::memset(data.contents, 0xcc, 256);
+	id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+	writer.Buffer(buffers->slot, data.gpuAddress, 256);
+	uint32_t push[32] = {0xffffffffu};
+	id<MTLCommandBuffer>         cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+	[e setComputePipelineState:pso];
+	[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+	[e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+	[e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	CHECK(cb.error == nil);
+	const auto* w = static_cast<const uint32_t*>(data.contents);
+	for (uint32_t i = 0; i < 8; i++) {
+		CHECK(w[i] == ((i & 1u) == 0u ? 1u : 0u));      // the marker comes back as the marker
+		CHECK(w[8 + i] == ((i & 1u) == 0u ? 1u : 0u));  // and a constant NaN too
+		CHECK(w[16 + i] == ((i & 1u) == 0u ? 0x7fc01234u : 0x3f800000u)); // a payload stays
+	}
+}
+
 int main() {
 	setenv("NPS5_PSM_SIZED_BUDGET_WORDS", "1", 1); // (ShaderFlagSizedBudget: the least budget, read once)
 	WaveTextTest();
@@ -1157,6 +1199,7 @@ int main() {
 		FitMeshTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);
+		NanBitsTest(device, queue);
 		ShutdownShaders();
 	}
 	std::printf(g_failures == 0 ? "psm_shader_test: ok\n" : "psm_shader_test: %d failures\n", g_failures);
