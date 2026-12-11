@@ -3,12 +3,14 @@
 // psm-src: tests/psm/conf/conf_host.mm
 #include "conf/conf_case.h"
 
+#include <cmath>
 #include <cstdlib>
 using namespace Conf;
 
 // The library reads it once.
 static const bool g_env = [] {
 	setenv("NPS5_PSM_HOLD_DISPATCH", "1", 1);
+	setenv("NPS5_PSM_DEPTH_FEEDBACK", "1", 0);
 	return true;
 }();
 
@@ -145,6 +147,27 @@ PSM_TEST(hold_vertices) {
 	c.DrawIndexed(ib, 6, 1);
 	const auto img = Render(c, t, "hold_vertices");
 	for (const uint32_t p : {0u, 13u, 31u, 63u}) EXPECT_PX(img, p, 63u - p, {{(p + 0.5f) / 64, (63.5f - p) / 64, 0, 1}});
+}
+
+// It reads the depth that draws of the pass write before and behind it: a pass goes on when its depth is sampled
+// (NPS5_PSM_DEPTH_FEEDBACK=1), but what it reads is what was there when it came.
+PSM_TEST(hold_depth_sampled) {
+	CONF_START();
+	constexpr uint32_t N = 64;
+	const auto         t = NewTarget(N, N);
+	const uint64_t     z = Alloc(128 * 128 * 4, 65536), to = Alloc(N * N * 16, 256);
+	Cmd                c = Begin(t);
+	c.Depth(z, N, N, 7, true, true, 0.0f); // cleared
+	Fill(c, {{1, 0, 0, 1}}, 0.25f);
+	c.Cs(CONF_CS(cs_image_to_buffer), Words({W(TextureSharp(z, N, N, F32_FLOAT, 0x18)), W(BufferSharp(to, 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
+	c.Dispatch(N / 8, N / 8, 1);
+	c.Depth(z, N, N, 7, true);
+	Fill(c, {{0, 1, 0, 1}}, 0.75f);
+	EXPECT_ALL(Render(c, t, "hold_depth_sampled"), {{0, 1, 0, 1}});
+	CpuReads(to, N * N * 16);
+	int wrong = 0;
+	for (uint32_t i = 0; i < N * N; i++) wrong += std::abs(HostAs<float>(to)[i * 4] - 0.25f) > 0.001f;
+	PSM_EQ(wrong, 0);
 }
 
 // A label behind it: the CPU that waits for that reads the results, with the pass still going on in the next submit.

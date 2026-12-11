@@ -949,6 +949,7 @@ void NoteSampled(id<MTLTexture> base) {
 	}
 	for (auto* plane: {&g_pass.depth, &g_pass.stencil}) {
 		if (is(*plane)) {
+			Sync::NeedsPassEnd(); // (a dispatch; a draw is in the pass anyway)
 			if (plane->written) {
 				const bool depth   = plane == &g_pass.depth;
 				const bool flushed = plane->flush != g_guest_flush;

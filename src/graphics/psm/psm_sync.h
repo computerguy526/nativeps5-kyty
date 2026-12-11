@@ -208,6 +208,8 @@ void NoteImageAccess(uint64_t address, bool write); // concurrent compute encode
 [[nodiscard]] bool HeldWrites(uint64_t address, uint64_t size) noexcept;
 // An image the GPU writes is bound (image: its allocation).
 void NoteImage(const void* image, bool write);
+// What is being resolved reads what later draws of the open pass may write: it is not held.
+void NeedsPassEnd() noexcept;
 #ifdef __OBJC__
 // What encodes it: once, in a compute encoder of the same tick.
 void HoldDispatch(std::function<void(id<MTLComputeCommandEncoder>)> encode);

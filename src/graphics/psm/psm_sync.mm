@@ -1077,6 +1077,10 @@ void NoteImage(const void* image, bool write) {
 	}
 }
 
+void NeedsPassEnd() noexcept {
+	S().plans = false;
+}
+
 void HoldDispatch(std::function<void(id<MTLComputeCommandEncoder>)> encode) {
 	auto& s = S();
 	s.held.push_back(std::move(encode));

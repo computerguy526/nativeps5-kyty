@@ -59,6 +59,7 @@ void Unsupported(const char*) {}
 namespace Sync {
 void AskVertexWait() noexcept {}
 void NoteImage(const void*, bool) {}
+void NeedsPassEnd() noexcept {}
 } // namespace Sync
 namespace Memory {
 uint32_t g_guest_word = 0xffffffffu; // what every guest dword reads as
