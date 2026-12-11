@@ -19,7 +19,7 @@
 
 namespace Keel {
 
-inline constexpr uint32_t kRenderAbi = 1;
+inline constexpr uint32_t kRenderAbi = 2; // 2: Regs::dirty/serial, frame_end, sync_bindless (additive; a renderer may leave all three null / ignore them)
 
 struct DrawAuto {
 	uint32_t vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
@@ -126,6 +126,9 @@ struct Renderer {
 	void (*wait_idle)(WaitReason)                                 = nullptr;
 	// present (recording thread, at the flip packet)
 	void (*present)(const PresentInfo&)                           = nullptr;
+	// per-frame and per-submission housekeeping (ABI 2; null = nothing to do)
+	void (*frame_end)()                                                 = nullptr; // a frame ended (garbage collection, counters)
+	void (*sync_bindless)()                                             = nullptr; // start of a submission: refresh bindless heaps
 	// stream control (see above)
 	void     (*connect)(const StreamLink&)                         = nullptr;
 	void     (*disconnect)()                                       = nullptr;
