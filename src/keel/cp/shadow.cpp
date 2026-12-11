@@ -17,9 +17,9 @@ uint64_t Hash64(const void* data, size_t n, uint64_t seed) noexcept {
 	return Mix(h, n);
 }
 
-Tuple MakeTuple(OpKind kind, uint64_t packet, const void* payload, uint32_t payload_size, const void* data, uint32_t data_size) noexcept {
+Tuple MakeTuple(OpKind kind, uint64_t packet, const void* payload, uint32_t payload_size, const void* data, uint32_t data_size, uint16_t flags) noexcept {
 	Tuple t;
-	t.kind = kind; t.packet = packet;
+	t.kind = kind; t.packet = packet; t.flags = static_cast<uint16_t>(flags & kComparedFlags);
 	t.payload_size = payload_size > kMaxPayload ? kMaxPayload : payload_size;
 	if (payload != nullptr && t.payload_size != 0) std::memcpy(t.payload, payload, t.payload_size);
 	t.data_size = data_size;
@@ -27,7 +27,7 @@ Tuple MakeTuple(OpKind kind, uint64_t packet, const void* payload, uint32_t payl
 	return t;
 }
 Tuple MakeTuple(const OpView& v) noexcept {
-	return MakeTuple(v.Kind(), v.header->packet, v.payload, PayloadSize(v.Kind()), v.data, v.DataSize());
+	return MakeTuple(v.Kind(), v.header->packet, v.payload, PayloadSize(v.Kind()), v.data, v.DataSize(), v.header->flags);
 }
 
 #define KS_F(S, f) {#f, static_cast<uint32_t>(offsetof(S, f)), static_cast<uint32_t>(sizeof(S::f))}
@@ -97,6 +97,7 @@ Diff Compare(const Tuple& ref, const Tuple& got) noexcept {
 	Diff d;
 	if (ref.kind != got.kind) { d.where = Diff::Where::Kind; d.a = static_cast<uint64_t>(ref.kind); d.b = static_cast<uint64_t>(got.kind); return d; }
 	if (ref.packet != got.packet) { d.where = Diff::Where::Packet; d.a = ref.packet; d.b = got.packet; return d; }
+	if (ref.flags != got.flags) { d.where = Diff::Where::Flags; d.a = ref.flags; d.b = got.flags; return d; }
 	if (ref.payload_size != got.payload_size) { d.where = Diff::Where::PayloadSize; d.a = ref.payload_size; d.b = got.payload_size; return d; }
 	if (std::memcmp(ref.payload, got.payload, ref.payload_size) != 0) {
 		uint32_t n = 0; const FieldInfo* f = Fields(ref.kind, &n);
@@ -116,7 +117,7 @@ Diff Compare(const Tuple& ref, const Tuple& got) noexcept {
 
 std::string Describe(const Tuple& t) {
 	char b[64]; std::string s = OpKindName(t.kind);
-	std::snprintf(b, sizeof b, " pkt %llu {", static_cast<unsigned long long>(t.packet)); s += b;
+	std::snprintf(b, sizeof b, " pkt %llu flags 0x%x {", static_cast<unsigned long long>(t.packet), t.flags); s += b;
 	uint32_t n = 0; const FieldInfo* f = Fields(t.kind, &n);
 	for (uint32_t i = 0; i < n; i++) {
 		if (f[i].offset + f[i].size > t.payload_size) continue;
@@ -132,6 +133,7 @@ std::string Describe(const Diff& d, const Tuple& ref, const Tuple& got) {
 		case Diff::Where::None: return "equal";
 		case Diff::Where::Kind: std::snprintf(b, sizeof b, "kind: ref %s vs got %s", OpKindName(ref.kind), OpKindName(got.kind)); break;
 		case Diff::Where::Packet: std::snprintf(b, sizeof b, "packet index: ref %llu vs got %llu", (unsigned long long)d.a, (unsigned long long)d.b); break;
+		case Diff::Where::Flags: std::snprintf(b, sizeof b, "flags: ref 0x%llx vs got 0x%llx", (unsigned long long)d.a, (unsigned long long)d.b); break;
 		case Diff::Where::PayloadSize: std::snprintf(b, sizeof b, "payload size: ref %llu vs got %llu", (unsigned long long)d.a, (unsigned long long)d.b); break;
 		case Diff::Where::Field: std::snprintf(b, sizeof b, "field %s: ref 0x%llx vs got 0x%llx", d.field, (unsigned long long)d.a, (unsigned long long)d.b); break;
 		case Diff::Where::DataSize: std::snprintf(b, sizeof b, "inline data size: ref %llu vs got %llu", (unsigned long long)d.a, (unsigned long long)d.b); break;
@@ -192,7 +194,7 @@ bool Comparator::Regs(uint64_t packet, const RegsDigest& ref, const RegsDigest& 
 // ---- text format ------------------------------------------------------------------------------------------------------------
 std::string FormatOp(const Tuple& t) {
 	std::string s = "op "; s += OpKindName(t.kind);
-	char b[64]; std::snprintf(b, sizeof b, " pkt=%llu psize=%u payload=", (unsigned long long)t.packet, t.payload_size); s += b;
+	char b[64]; std::snprintf(b, sizeof b, " pkt=%llu flags=%x psize=%u payload=", (unsigned long long)t.packet, t.flags, t.payload_size); s += b;
 	for (uint32_t i = 0; i < t.payload_size; i++) { std::snprintf(b, sizeof b, "%02x", t.payload[i]); s += b; }
 	if (t.payload_size == 0) s += "-";
 	std::snprintf(b, sizeof b, " dsize=%u dhash=%llx", t.data_size, (unsigned long long)t.data_hash); s += b;
@@ -203,20 +205,20 @@ std::string FormatRegs(uint64_t packet, const RegsDigest& d) {
 }
 
 bool ParseLine(const std::string& line, Item* out) {
-	char kind[48], payload[2 * kMaxPayload + 4]; unsigned long long pkt = 0, dh = 0, rh = 0; unsigned psize = 0, dsize = 0, fields = 0;
+	char kind[48], payload[2 * kMaxPayload + 4]; unsigned long long pkt = 0, dh = 0, rh = 0; unsigned psize = 0, dsize = 0, fields = 0, flags = 0;
 	if (line.rfind("regs ", 0) == 0) {
 		if (std::sscanf(line.c_str(), "regs pkt=%llu hash=%llx fields=%u", &pkt, &rh, &fields) != 3) return false;
 		out->is_regs = true; out->packet = pkt; out->regs.hash = rh; out->regs.fields = fields; return true;
 	}
 	if (line.rfind("op ", 0) != 0) return false;
-	if (std::sscanf(line.c_str(), "op %47s pkt=%llu psize=%u payload=%255s dsize=%u dhash=%llx", kind, &pkt, &psize, payload, &dsize, &dh) != 6) return false;
+	if (std::sscanf(line.c_str(), "op %47s pkt=%llu flags=%x psize=%u payload=%255s dsize=%u dhash=%llx", kind, &pkt, &flags, &psize, payload, &dsize, &dh) != 7) return false;
 	if (psize > kMaxPayload) return false;
 	Tuple t; bool found = false;
 	for (uint32_t k = 0; k <= static_cast<uint32_t>(OpKind::Count); k++) if (std::strcmp(OpKindName(static_cast<OpKind>(k)), kind) == 0) { t.kind = static_cast<OpKind>(k); found = true; break; }
 	if (!found) return false;
 	if (std::strlen(payload) != (psize == 0 ? 1 : 2u * psize)) return false;
 	for (uint32_t i = 0; i < psize; i++) { unsigned v; if (std::sscanf(payload + 2 * i, "%2x", &v) != 1) return false; t.payload[i] = static_cast<uint8_t>(v); }
-	t.packet = pkt; t.payload_size = psize; t.data_size = dsize; t.data_hash = dh;
+	t.packet = pkt; t.flags = static_cast<uint16_t>(flags); t.payload_size = psize; t.data_size = dsize; t.data_hash = dh;
 	out->is_regs = false; out->op = t; out->packet = pkt; return true;
 }
 
@@ -239,5 +241,9 @@ FirstDiff CompareStreams(const std::vector<Item>& a, const std::vector<Item>& b)
 	if (a.size() != b.size()) { std::snprintf(buf, sizeof buf, "stream a has %zu items, b has %zu (first extra item is %zu)", a.size(), b.size(), n); return {false, n, buf}; }
 	return r;
 }
+
+static FrontRefFactory g_factory = nullptr;
+void SetFrontRefFactory(FrontRefFactory f) noexcept { g_factory = f; }
+FrontRefFactory GetFrontRefFactory() noexcept { return g_factory; }
 
 } // namespace Keel::Cp::shadow

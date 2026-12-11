@@ -16,14 +16,18 @@
 #include <vector>
 
 #include "keel/cp/ops.h"
+#include "keel/regs.h"
 
 namespace Keel::Cp::shadow {
 
 inline constexpr uint32_t kMaxPayload = 128;
+// Header flags that change behaviour and so are part of the tuple (a draw that inherits its instance count from the back state).
+inline constexpr uint16_t kComparedFlags = FlagInheritInstances;
 
 struct Tuple {
 	OpKind   kind         = OpKind::Count;
 	uint64_t packet       = 0;           // packets the front completed in the stream before the emitting packet
+	uint16_t flags        = 0;           // only the compared header flags (kComparedFlags)
 	uint32_t payload_size = 0;
 	uint32_t data_size    = 0;
 	uint64_t data_hash    = 0;           // of the inline data bytes (0 when none)
@@ -35,7 +39,7 @@ struct Tuple {
 // Ops of the transport kinds (StreamBegin/End, LockstepRead) are never compared.
 [[nodiscard]] constexpr bool Compared(OpKind k) noexcept { return !IsTransport(k) && k != OpKind::Count; }
 
-[[nodiscard]] Tuple MakeTuple(OpKind kind, uint64_t packet, const void* payload, uint32_t payload_size, const void* data, uint32_t data_size) noexcept;
+[[nodiscard]] Tuple MakeTuple(OpKind kind, uint64_t packet, const void* payload, uint32_t payload_size, const void* data, uint32_t data_size, uint16_t flags = 0) noexcept;
 [[nodiscard]] Tuple MakeTuple(const OpView& v) noexcept; // a Keel op (header.packet, payload, inline data)
 
 // Named fields of a payload (offsetof/sizeof of ops.h structs). The inline data is not a field.
@@ -43,7 +47,7 @@ struct FieldInfo { const char* name; uint32_t offset, size; };
 [[nodiscard]] const FieldInfo* Fields(OpKind kind, uint32_t* count) noexcept;
 
 struct Diff {
-	enum class Where : uint8_t { None, Kind, Packet, PayloadSize, Field, DataSize, DataHash };
+	enum class Where : uint8_t { None, Kind, Packet, Flags, PayloadSize, Field, DataSize, DataHash };
 	Where       where = Where::None;
 	const char* field = "";     // Where::Field: the first differing field
 	uint64_t    a = 0, b = 0;   // the two values (field value, packet number, size, hash)
@@ -120,7 +124,7 @@ private:
 
 // ---- text stream format (cpdiff) --------------------------------------------------------------------------------------------
 // "keel-cpops v1" then one line per item:
-//   op <kind-name> pkt=<n> psize=<n> payload=<hex> dsize=<n> dhash=<hex>
+//   op <kind-name> pkt=<n> flags=<hex> psize=<n> payload=<hex> dsize=<n> dhash=<hex>
 //   regs pkt=<n> hash=<hex> fields=<n>
 // '#' lines are comments. Writers and readers are symmetric; Parse returns false on a malformed line.
 inline constexpr const char* kStreamMagic = "keel-cpops v1";
@@ -130,6 +134,45 @@ struct Item { bool is_regs = false; Tuple op; uint64_t packet = 0; RegsDigest re
 [[nodiscard]] bool ParseLine(const std::string& line, Item* out);
 struct FirstDiff { bool equal = true; size_t index = 0; std::string text; };
 [[nodiscard]] FirstDiff CompareStreams(const std::vector<Item>& a, const std::vector<Item>& b);
+
+
+// ---- the live tap's reference front (Keel's front, supplied by the part that owns it) ------------------------------------------
+// shadow_kyty.cpp runs one FrontRef per followed stream. The front agent (or the lead's glue) adapts Keel::Cp::front to this
+// interface and registers a factory; without one KEEL_CP=2 only reports "front not built" and compares nothing.
+struct KeelFrontStart {            // Kyty's front state at the start of a stream (values; pointers valid during Begin only)
+	Keel::Regs regs;               // the register files (the step-1 HW:: objects) to copy
+	Keel::Regs saved_regs;         // the context pushed by R_CONTEXT_STATE Push (ctx only), when context_state_pushed
+	bool       context_state_pushed = false;
+	uint32_t   user_data_marker = 0;       // HW::UserSgprType
+	uint32_t   index_type_and_size = 0, index_buffer_size = 0;
+	uint64_t   index_base_addr = 0, draw_indirect_base = 0, dispatch_indirect_base = 0;
+	uint32_t   front_num_instances = 1;
+	bool       front_instances_known = true;
+	bool       predicate_skip = false;
+	uint32_t   de_count = 0, ce_count = 0;
+	bool       ce_complete = false;
+	uint32_t   queue = 0;
+	uint64_t   stream_id = 0;
+	const uint32_t* commands = nullptr; // the stream's root buffer
+	size_t     dwords = 0;
+};
+class FrontRef {
+public:
+	enum class Step : uint8_t { Op, End, Suspended };
+	virtual ~FrontRef() = default;
+	virtual void Begin(const KeelFrontStart& s) = 0;
+	// Runs Keel's front to its next op (comparable kinds only: transport ops are skipped by the implementation). For a draw/dispatch op
+	// fills *regs with the register digest at that op and *dirty with its dirty mask. *read_race: the front's own guest read saw other
+	// bytes than Kyty's (the implementation compares ReadCheck hashes); the tap counts it as a divergence and stops the stream.
+	virtual Step Next(Tuple* op, bool* has_regs, RegsDigest* regs, uint64_t* dirty, bool* read_race) = 0;
+	// The result of a lockstep op Kyty executed (value; suspended results are not answered, the packet is retried).
+	virtual void Answer(OpKind kind, uint64_t value) = 0;
+	// Kyty executed a ReadCheck-able guest read (register pairs) and hashed these bytes: lets the implementation compare its own read.
+	virtual void NoteKytyRead(uint64_t address, uint64_t size, uint64_t hash) = 0;
+};
+using FrontRefFactory = FrontRef* (*)();
+void SetFrontRefFactory(FrontRefFactory f) noexcept;
+[[nodiscard]] FrontRefFactory GetFrontRefFactory() noexcept;
 
 } // namespace Keel::Cp::shadow
 

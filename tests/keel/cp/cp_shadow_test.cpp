@@ -36,6 +36,8 @@ int main() {
 	}
 	CHECK(Compare(base, MakeTuple(OpKind::DrawAuto, 12, &d, sizeof d, nullptr, 0)).where == Diff::Where::Kind);
 	CHECK(Compare(base, MakeTuple(OpKind::DrawIndex, 13, &d, sizeof d, nullptr, 0)).where == Diff::Where::Packet);
+	CHECK(Compare(base, MakeTuple(OpKind::DrawIndex, 12, &d, sizeof d, nullptr, 0, FlagInheritInstances)).where == Diff::Where::Flags);
+	CHECK(Compare(base, MakeTuple(OpKind::DrawIndex, 12, &d, sizeof d, nullptr, 0, FlagHasSnapshot | FlagAdvanceEpoch)).Equal()); // transport flags ignored
 	{ const uint32_t w1[2] = {1, 2}, w2[2] = {1, 3}; WriteDataOp wd{}; wd.dw_num = 2;
 		Tuple a = MakeTuple(OpKind::WriteData, 1, &wd, sizeof wd, w1, 8), b = MakeTuple(OpKind::WriteData, 1, &wd, sizeof wd, w2, 8), c = MakeTuple(OpKind::WriteData, 1, &wd, sizeof wd, w1, 4);
 		CHECK(Compare(a, b).where == Diff::Where::DataHash); CHECK(Compare(a, c).where == Diff::Where::DataSize); CHECK(Compare(a, a).Equal()); }
