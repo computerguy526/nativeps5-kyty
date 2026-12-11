@@ -79,4 +79,12 @@ PSM_TEST(what_is_no_upscale_stays_the_titles) {
 	PSM_CHECK(narrow.Frame(1281, 720) == UeAction::Run && narrow.Frame(1280, 720) == UeAction::Scale);
 }
 
+// MetalFX measures the exposure as in the normal version (metalfx.cpp): on, unless the word says 0.
+PSM_TEST(auto_exposure_is_the_normal_versions) {
+	PSM_CHECK(Words({}).auto_exposure);
+	PSM_CHECK(Words({{"KYTY_METALFX", "temporal"}}).auto_exposure);
+	PSM_CHECK(!Words({{"KYTY_METALFX_AUTO_EXPOSURE", "0"}}).auto_exposure);
+	PSM_CHECK(Words({{"KYTY_METALFX_AUTO_EXPOSURE", "1"}}).auto_exposure);
+}
+
 PSM_TEST_MAIN()
