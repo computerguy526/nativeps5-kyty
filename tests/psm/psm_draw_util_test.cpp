@@ -279,4 +279,38 @@ PSM_TEST(a_converted_record_becomes_a_direct_draw) {
 	PSM_CHECK(!DirectMeshDraw(refused, indirect, direct));
 }
 
+PSM_TEST(known_programs_are_found_and_no_others) {
+	static KnownPrograms known;
+	PSM_CHECK(!known.Has(0));
+	PSM_CHECK(!known.Has(77));
+	known.Add(0);
+	PSM_CHECK(!known.Has(0));
+	uint64_t key = 0x9e3779b97f4a7c15ull;
+	std::vector<uint64_t> keys;
+	for (int i = 0; i < 200; i++) {
+		keys.push_back(key);
+		key = (key ^ (key >> 29u)) * 0xbf58476d1ce4e5b9ull;
+	}
+	for (int i = 0; i < 100; i++) {
+		known.Add(keys[i]);
+		known.Add(keys[i]);
+	}
+	for (int i = 0; i < 200; i++) PSM_EQ(known.Has(keys[i]), i < 100);
+	// Full: what does not fit is not found, what was there still is.
+	for (uint64_t k = 1; k < 100000; k++) known.Add(k * 0x100000001b3ull);
+	for (int i = 0; i < 100; i++) PSM_CHECK(known.Has(keys[i]));
+	for (int i = 100; i < 200; i++) PSM_CHECK(!known.Has(keys[i]));
+}
+
+PSM_TEST(a_query_box_writes_no_target) {
+	PSM_CHECK(!WritesTargets(0, false, false, false, false, false));
+	PSM_CHECK(!WritesTargets(0, true, false, false, false, false));
+	PSM_CHECK(!WritesTargets(0, false, true, true, true, true)); // no depth buffer
+	PSM_CHECK(WritesTargets(1, true, false, false, false, false));
+	PSM_CHECK(WritesTargets(0, true, true, false, false, false));
+	PSM_CHECK(WritesTargets(0, true, false, true, false, false));
+	PSM_CHECK(WritesTargets(0, true, false, false, true, false));
+	PSM_CHECK(WritesTargets(0, true, false, false, false, true));
+}
+
 PSM_TEST_MAIN()
