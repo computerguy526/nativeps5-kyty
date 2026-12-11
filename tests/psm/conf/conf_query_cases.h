@@ -4,6 +4,8 @@
 // The cases of conf_query_test.mm and conf_query_batch_test.mm: processes of their own, the words are read once.
 #include "conf/conf_case.h"
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 using namespace Conf;
@@ -217,7 +219,10 @@ void thousands() {
 		for (uint32_t q = 0; q < Many; q++) Query(c, blocks + q * Block);
 		o = Read(c, blocks + (Many - Queries) * Block);
 	}
+	const auto begin = std::chrono::steady_clock::now();
 	PSM_CHECK(SubmitAndWait(c.w));
+	std::fprintf(stderr, "     3 x %u queries: %.1f ms\n", Many,
+	             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
 	for (const auto o : out) PSM_EQ(Visible(o), Queries);
 }
 
