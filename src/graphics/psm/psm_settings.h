@@ -189,6 +189,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_LINK", "1"},           // outputs that no pixel stage reads are left out
     {"NPS5_PSM_BINDLESS", "profile"}, // where the profile has KYTY_BINDLESS=1
     {"NPS5_PSM_LIST", "1"},           // the launcher's shader list
+    {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
 };
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {
