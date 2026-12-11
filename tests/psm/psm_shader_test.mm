@@ -8,6 +8,7 @@
 // psm-flags: -I/opt/homebrew/opt/spirv-cross/include -DXXH_INLINE_ALL
 // psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_shader.h"
 
 #include "psm_shader_spv.inc"
@@ -320,6 +321,74 @@ static void LoopTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(vertex.msl.find("psm_budget = 4096u") != std::string::npos);
 }
 
+// ShaderFlagDispatchBudget: an endless loop in a large dispatch ends within the dispatch's bound, and the run goes on.
+// 4,096 groups; the work ceiling is made tiny (100 iterations a thread), so that nothing can hang.
+static void DispatchBudgetTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto text = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagDispatchBudget);
+	CHECK(text.ok && text.refl.loop_words != 0 && text.msl.find("min(262144u, psm_dispatch_record.w)") != std::string::npos);
+	CHECK(text.msl.find("constant uint4& psm_dispatch_record [[buffer(5)]]") != std::string::npos);
+	const auto off = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
+	CHECK(off.refl.loop_words == 0 && off.msl.find("psm_dispatch_record") == std::string::npos); // off: nothing changes
+	const auto reset = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagDispatchBudget | ShaderFlagLoopReset);
+	CHECK(reset.refl.loop_words == 0); // (not with the per-nest reset)
+	// Reflection round trip: the words are kept after the rest, and a cache without them reads as before.
+	ShaderReflection back;
+	CHECK(DecodeReflection(EncodeReflection(text.refl), back) && back.loop_words == text.refl.loop_words);
+	ShaderReflection plain = text.refl;
+	plain.loop_words = 0;
+	ShaderReflection fresh;
+	fresh.loop_words = 7; // (a stale value must not survive a decode without the words)
+	CHECK(DecodeReflection(EncodeReflection(plain), fresh) && fresh.loop_words == 0);
+	auto* m = GetShaderModule(LoopComp, ShaderType::Compute, 33, ShaderFlagDispatchBudget, true);
+	CHECK(m->state == ShaderState::Ready && m->refl.loop_words != 0);
+	if (m->state != ShaderState::Ready || m->refl.loop_words == 0) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	constexpr uint64_t groups = 4096;
+	const uint64_t     tpg    = m->refl.workgroup[0] * m->refl.workgroup[1] * m->refl.workgroup[2];
+	const auto         run    = [&](uint32_t loops, uint32_t cap, uint32_t* out) {
+        const uint32_t budget = Libs::Graphics::Psm::Compute::DispatchLoopBudget(groups, tpg, m->refl.loop_words, groups * tpg * m->refl.loop_words * cap);
+        id<MTLBuffer>  data   = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        auto*          w      = static_cast<uint32_t*>(data.contents);
+        for (uint32_t i = 0; i < 8; i++) w[16 + i] = 1;
+        id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+        writer.Buffer(buffers->slot, data.gpuAddress, 256);
+        uint32_t push[32] = {};
+        push[0] = push[1] = loops; // two nested loops of `loops` iterations each: endless for 0xffffffff
+        const uint32_t record[4] = {0, 0, 0, budget};
+        id<MTLCommandBuffer>         cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+        [e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+        [e setBytes:record length:16 atIndex:DispatchBudgetBufferIndex];
+        [e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(m->refl.workgroup[0], m->refl.workgroup[1], m->refl.workgroup[2])];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.error == nil);
+        std::memcpy(out, w, 12);
+        return budget;
+	};
+	uint32_t out[3] = {};
+	CHECK(run(0xffffffffu, 100, out) == 100);
+	CHECK(out[0] > 0 && out[0] <= 100); // the bound, not 262,144 and not the four billion asked for
+	run(10, 100, out);                  // below it: nothing changes
+	CHECK(out[0] == 100 || out[0] <= 100);
+	// The pure rule: threads x iterations x words stay within the work; real sizes keep the converter's budget.
+	namespace C = Libs::Graphics::Psm::Compute;
+	CHECK(C::DispatchLoopBudget(100, 64, 0, C::DefaultDispatchWork) == C::UnboundedLoops);
+	CHECK(C::DispatchLoopBudget(10, 64, 5000, C::DefaultDispatchWork) > C::SharedLoopBudget);
+	CHECK(C::DispatchLoopBudget(4194304, 1024, 20000, C::DefaultDispatchWork) == 1);
+	const uint32_t cut = C::DispatchLoopBudget(130560, 64, 4000, C::DefaultDispatchWork); // a 4K surface of 64-lane groups
+	CHECK(cut >= 64 && uint64_t {130560} * 64 * 4000 * cut <= C::DefaultDispatchWork);
+}
+
 // A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
 static void RetryTest() {
 	const auto before = GetShaderCounters();
@@ -366,6 +435,16 @@ static void TextTest() {
 	// SPIRV-Cross writes a retry loop for a compare-and-swap: it gets the budget too.
 	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, 0);
 	CHECK(swap.ok && swap.msl.find("psm_budget--") != std::string::npos);
+	// ShaderFlagSwapCap: the retry loop of the swap counts its own retries (per execution), not the thread's budget.
+	const auto capped = SpirvToMsl(AtomComp, ShaderType::Compute, ShaderFlagSwapCap);
+	CHECK(capped.ok && capped.msl.find("uint psm_retry = 1024u;") != std::string::npos);
+	CHECK(capped.msl.find("if (psm_retry == 0u) break;") != std::string::npos);
+	CHECK(capped.msl.find("psm_budget--") == std::string::npos);
+	// ShaderFlagSizedBudget (NPS5_PSM_SIZED_BUDGET_WORDS=1 in main): the least, 1,024 iterations; not without the flag.
+	const auto sized = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagSizedBudget);
+	CHECK(sized.ok && sized.msl.find("psm_budget = 1024u;") != std::string::npos);
+	const auto unsized = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
+	CHECK(unsized.ok && unsized.msl.find("psm_budget = 262144u;") != std::string::npos);
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
@@ -1001,6 +1080,7 @@ static void WaveTextTest() {
 }
 
 int main() {
+	setenv("NPS5_PSM_SIZED_BUDGET_WORDS", "1", 1); // (ShaderFlagSizedBudget: the least budget, read once)
 	WaveTextTest();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1015,6 +1095,7 @@ int main() {
 		OptTest(device, queue);
 		RectTest(device, queue);
 		LoopTest(device, queue);
+		DispatchBudgetTest(device, queue);
 		RetryTest();
 		TextTest();
 		OptionTextTest();

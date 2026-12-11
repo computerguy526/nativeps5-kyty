@@ -518,7 +518,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	                                        GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
 	                                        specialization_bytes);
 	if (counting && program->guest_key != 0) {
-		program->guest_key ^= 0x6c6f647374617473ull; // not the plain program's
+		program->guest_key ^= Cache::CountingTwin;
 	}
 	state.counters.permutations++;
 	source.programs.push_back(std::move(program));
@@ -531,7 +531,7 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 template <typename InputInfo>
 std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, const ShaderJournal::Entry& entry,
                                          const IR::ResourceSpecialization& specialization, std::string& why,
-                                         uint32_t primitives = 0) { // of a mesh threadgroup (0: its own)
+                                         bool counting = false, uint32_t primitives = 0) { // of a mesh threadgroup (0: its own)
 	const auto kept = [](const Program* program) { return std::shared_ptr<const Program>(std::shared_ptr<void> {}, program); };
 	constexpr auto stored_bytes = ShaderStoredInputInfoSize<InputInfo>();
 	if (stored.input_info.size() != stored_bytes) {
@@ -599,8 +599,9 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	key.hash            = params.hash;
 	key.user_data_count = params.user_data_count;
 	key.code_size       = static_cast<uint32_t>(params.code.size());
+	key.counting        = counting;
 	BuildStageStaticKey(*input, key.static_state);
-	const auto options     = MakeOptions(params, *input, stage);
+	const auto options     = MakeOptions(params, *input, stage, counting);
 	const auto push_cursor = entry.push_data_cursor;
 	auto&      state       = TheState();
 	const auto find        = [&](const Source& source) -> const Program* {
@@ -648,7 +649,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 		return nullptr;
 	}
 	if (const auto fit = smaller(program->info); fit != 0) {
-		return GetListed<InputInfo>(stored, entry, specialization, why, fit);
+		return GetListed<InputInfo>(stored, entry, specialization, why, counting, fit);
 	}
 	std::vector<uint8_t> specialization_bytes, info, encoded;
 	IR::EncodeSpecialization(specialization, specialization_bytes);
@@ -657,6 +658,9 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count,
 	                                        GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
 	                                        specialization_bytes);
+	if (counting) {
+		program->guest_key ^= Cache::CountingTwin;
+	}
 	std::scoped_lock lock(state.mutex);
 	state.counters.compile_ns += NowNs() - begin;
 	state.counters.translated++;
@@ -700,7 +704,7 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 } // namespace
 
 std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry,
-                                              std::string& why) {
+                                              std::string& why, bool counting) {
 	IR::ResourceSpecialization specialization;
 	if (source.code.empty() || source.code.size() != source.code_size ||
 	    MergedSourceHash(source.code, source.back_code) != source.hash) {
@@ -713,7 +717,7 @@ std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& sourc
 	}
 	switch (source.kind) {
 		case ShaderJournal::Kind::Vertex: return GetListed<ShaderVertexInputInfo>(source, entry, specialization, why);
-		case ShaderJournal::Kind::Pixel: return GetListed<ShaderPixelInputInfo>(source, entry, specialization, why);
+		case ShaderJournal::Kind::Pixel: return GetListed<ShaderPixelInputInfo>(source, entry, specialization, why, counting);
 		case ShaderJournal::Kind::Compute: return GetListed<ShaderComputeInputInfo>(source, entry, specialization, why);
 	}
 	why = "an unknown stage";

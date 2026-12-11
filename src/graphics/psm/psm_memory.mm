@@ -519,7 +519,7 @@ std::map<uint64_t, Window*>::iterator FirstBehind(uint64_t address) {
 
 std::atomic<uint64_t> g_any_write_tick {0}; // MarkGpuWrittenAnywhere
 std::atomic<uint64_t> g_unordered_tick {0}; // TakeUnorderedTick
-// NPS5_PSM_TOUCHED=1 (off): the front end's parser (KYTY_CP_SEQ=1, every title's preset) learns which pages
+// NPS5_PSM_TOUCHED=1 (off; on in NPS5_PSM_PLAY): the front end's parser (KYTY_CP_SEQ=1, every title's preset) learns which pages
 // the GPU writes (gpuTouchedPages.h). It parses ahead and reads register tables and command bytes of other
 // pages at once; without the marks that is all of them, so tables a shader writes are read one frame old.
 // A page's very first write is still missed, as in the Vulkan renderer.

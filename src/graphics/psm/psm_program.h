@@ -63,9 +63,10 @@ const Program* GetProgram(const ShaderParams& params, ShaderComputeInputInfo& in
 
 // A program of a pipeline list (pipelineList.h: its stage inputs and code are in `source`),
 // translated ahead of the draw that will ask for it. Any thread. Null: this build cannot use it (why).
-// With the persistent program cache it is in memory only as long as the caller has it.
+// With the persistent program cache it is in memory only as long as the caller has it. counting: the pixel
+// program's twin with the mip statistics.
 std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& source, const ShaderJournal::Entry& entry,
-                                              std::string& why);
+                                              std::string& why, bool counting = false);
 
 struct ProgramCounters {
 	uint64_t translated = 0, permutations = 0, refused = 0, materialize_failed = 0, compile_ns = 0;

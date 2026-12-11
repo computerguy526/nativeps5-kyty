@@ -63,6 +63,7 @@ struct State {
 	std::vector<uint64_t> written; // to take behind the dispatch that is being recorded
 	uint64_t              encoder = 0;
 	uint64_t              early = 0, late = 0, refused = 0, over = 0, frames = 0;
+	uint64_t              unseen = 0; // OnlyWatches(): written by the GPU in a way that nobody looked behind
 };
 State& S() {
 	static auto* state = new State; // never destroyed: the GPU uses it
@@ -199,20 +200,20 @@ void NoteWritesAnywhere() {
 } // namespace
 
 bool On() noexcept {
-	static const bool on = EnvBool("NPS5_PSM_MESH_SAFE", false) && EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3;
+	static const bool on = EnvBool("NPS5_PSM_MESH_SAFE", false) && !OnlyWatches() && EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3;
 	return on;
 }
 
 bool OnlyWatches() noexcept {
-	static const bool watches = On() && EnvInt("NPS5_PSM_MESH_SAFE", 0) == 2;
+	static const bool watches = EnvInt("NPS5_PSM_MESH_SAFE", 0) == 2;
 	return watches;
 }
 
 void Init() {
-	if (On()) {
+	if (On() || OnlyWatches()) {
 		Sync::AddMemoryHooks({NoteWrite, NoteWritesAnywhere, nullptr});
-		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are taken and bounded%s",
-		        OnlyWatches() ? "; the mesh record is read on the CPU" : "");
+		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are %s",
+		        OnlyWatches() ? "watched: every draw is as without it" : "taken and bounded");
 	}
 }
 
@@ -230,12 +231,15 @@ bool Known(uint64_t address, uint32_t count, uint64_t stride) {
 
 void AfterDispatch() {
 	auto& s = S();
-	if (!On() || s.written.empty()) {
+	if (s.written.empty()) { // (so it is when neither word is on)
 		return;
 	}
 	static std::vector<uint64_t> list;
 	list.clear();
 	list.swap(s.written);
+	if (Sync::HoldsDispatches()) {
+		return; // it may be one of those that writes them, and it has not run: they are taken at the draw
+	}
 	if (Take(list) != nullptr) {
 		s.early += list.size();
 	}
@@ -285,8 +289,46 @@ Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, u
 	return {(__bridge void*)slot->buffer, Header + uint64_t {place} * RecordStride, s.encoder};
 }
 
+void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements) {
+	auto&          s     = S();
+	const uint32_t bytes = indexed ? 20 : 16;
+	const auto     frame = Frame();
+	for (uint32_t i = 0; i < std::min(count, 64u); i++) {
+		const auto at = address + uint64_t {i} * stride;
+		Entry      bounds;
+		{
+			std::lock_guard lock(s.mutex);
+			const auto*     site = s.sites.Use(at, indexed, elements, frame);
+			if (site == nullptr) {
+				s.refused++;
+				continue;
+			}
+			if (site->taken == frame + 1u) {
+				continue; // the kernel behind its dispatch tells
+			}
+			bounds = Sites::EntryOf(*site);
+		}
+		s.any.store(true, std::memory_order_relaxed);
+		const auto tick = Memory::GpuWriteTick(at, bytes);
+		uint32_t   record[5] {};
+		if ((tick != 0 && !Sync::IsFree(tick)) || !Memory::Read(at, record, bytes)) {
+			s.unseen++; // (a record's first frame: whose it is was not known then)
+			continue;
+		}
+		const bool fits = Fits(bounds, record);
+		s.late++;
+		s.over += fits ? 0 : 1;
+		std::lock_guard lock(s.mutex);
+		s.sites.Result(at, std::min<uint64_t>(uint64_t {record[0]} * record[1], 0xffffffffu), fits, frame);
+	}
+}
+
+uint64_t CountOver() noexcept {
+	return S().over;
+}
+
 void FrameEnd() {
-	if (!On()) {
+	if (!On() && !OnlyWatches()) {
 		return;
 	}
 	auto& s = S();
@@ -301,9 +343,10 @@ void FrameEnd() {
 			sites = s.sites.Size();
 			known = s.sites.CountKnown(Frame());
 		}
-		PSM_LOG("records: %zu, %zu of them known | taken behind their dispatch %llu, at the draw %llu, refused %llu | OVER THEIR BOUNDS %llu",
+		PSM_LOG("records: %zu, %zu of them known | taken behind their dispatch %llu, at the draw %llu, refused %llu, unseen %llu | OVER THEIR BOUNDS %llu%s",
 		        sites, known, static_cast<unsigned long long>(s.early), static_cast<unsigned long long>(s.late),
-		        static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.over));
+		        static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.unseen), static_cast<unsigned long long>(s.over),
+		        OnlyWatches() ? " (only watched)" : "");
 	}
 }
 

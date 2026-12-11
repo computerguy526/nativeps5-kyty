@@ -31,6 +31,7 @@ struct ListedProgram {
 	std::shared_ptr<const void> owner; // of spirv (null: it is never freed)
 	uint32_t                    variant = 0; // the form it is asked for in, besides the record's (Variant bits)
 };
+inline constexpr const char* NotNeeded = "not needed"; // ListInput::why of a shader that no draw can ask for: no failure
 struct ListInput {
 	Records                                                          records;
 	std::function<std::optional<ListedProgram>(const ShaderRecord&)> program;
@@ -46,7 +47,7 @@ using ListLoader = std::function<ListInput()>;
 // kernels first and by `warm`; none of that stays in memory. As long as this Mac has not built all of
 // it once, the first draw waits for a part of it too (NPS5_PSM_PREPARE_HOLD).
 void StartPrepare(KernelBuilder kernel, ListLoader list = {}, KernelBuilder warm = nullptr);
-// The KYPLST1 list NPS5_PSM_LIST names (1: the launcher's, KYTY_PIPELINE_LIST), its shaders from the
+// The KYPLST1 list NPS5_PSM_LIST names (1: this title's, psm_settings.h ListPath), its shaders from the
 // game's files; empty without it (psm_cache_translate.cpp).
 [[nodiscard]] ListLoader PipelineListLoader();
 // Until the journal's records of the scene the game starts in are built (NPS5_PSM_PREPARE_ALL=1: all

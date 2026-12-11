@@ -43,6 +43,14 @@ MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved
 size_t AddLearned(const PipelineList::File& list, Records& records);
 size_t AddMergedPasses(Records& records, size_t listed);
 
+// Pixel stages with the mip statistics (psm_lodstats.h). A list has none, but what sessions learned names some that
+// draws asked for, and so says that this title has textures which are counted. records.shaders[0, listed) are the
+// list's own. All: then every pipeline with a pixel stage follows with that stage's counting one (which one a draw asks
+// for depends on its textures, so a level nobody played yet may ask for any); Seen: those of the pixel stages that were
+// asked for, in whatever pass and with whatever vertex stage. How many. None: nothing asks for them, they are taken out.
+enum class CountingStages : uint8_t { None, Seen, All };
+size_t AddCounting(Records& records, size_t listed, CountingStages which);
+
 // Appends the list's records to `out`, the list's order kept.
 void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& stats);
 

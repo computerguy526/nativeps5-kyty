@@ -477,6 +477,26 @@ PSM_TEST(the_counters_line_round_trips) {
 	PSM_CHECK(!ParseCounters("cache: shaders store=1 live=", back));
 }
 
+// What the gate reads: 0 in each line, however much was built before.
+PSM_TEST(live_builds_are_counted_between_two_lines) {
+	Counters before, now;
+	before.shaders   = {.store = 5, .live = 2, .failed = 1};
+	before.pipelines = {.store = 9, .live = 20, .failed = 0};
+	now              = before;
+	uint64_t built   = 9;
+	PSM_CHECK(ParseLive("[psm] " + FormatLive(before, now), built));
+	PSM_EQ(built, uint64_t {0});
+	now.pipelines.live += 3;
+	now.kernels.live += 1;
+	now.shaders.store += 4; // (were there already)
+	now.preparing   = true;
+	const auto text = FormatLive(before, now);
+	PSM_CHECK(ParseLive(text, built));
+	PSM_EQ(built, uint64_t {4});
+	PSM_CHECK(text.find("26 since the start") != std::string::npos && text.find("still being built") != std::string::npos);
+	PSM_CHECK(!ParseLive("[psm] perf: fps=60", built));
+}
+
 // --- the store ---
 
 PSM_TEST(store_keeps_texts_by_content) {

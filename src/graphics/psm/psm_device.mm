@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
@@ -80,7 +81,8 @@ struct State {
 	uint64_t presents = 0, last_perf_ns = 0, last_perf_presents = 0;
 	uint64_t encode_ns = 0;
 	// frame dumps
-	int         dump_left = 0, dump_every = 1, dump_index = 0;
+	int         dump_left = 0, dump_index = 0;
+	DumpTimes   dump_times;
 	std::string dump_dir;
 	// NPS5_PSM_PASS_COMMIT
 	std::string pass_note;      // the open compute encoder's dispatch
@@ -329,12 +331,14 @@ void PerfLine() {
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();
 		std::fprintf(stderr,
-		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu "
+		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu (gpu-side %llu) loop_budget_cut=%llu (gpu-side %llu) "
 		             "no_program=%llu no_pipeline=%llu pipelines=%llu | shaders requested=%llu "
 		             "ready=%llu failed=%llu pending=%llu disk=%llu | programs translated=%llu "
 		             "refused=%llu materialize_failed=%llu | rt_budget_out=%u\n",
 		             (unsigned long long)compute.dispatches, (unsigned long long)compute.indirect,
 		             (unsigned long long)compute.skipped_zero, (unsigned long long)compute.refused,
+		             (unsigned long long)compute.gpu_refused, (unsigned long long)compute.budget_cut,
+		             (unsigned long long)compute.gpu_budget_cut,
 		             (unsigned long long)compute.no_program, (unsigned long long)compute.no_pipeline,
 		             (unsigned long long)compute.pipelines_built,
 		             (unsigned long long)shaders.requested, (unsigned long long)shaders.ready,
@@ -394,7 +398,7 @@ void DumpFrame(id<MTLTexture> source) {
 	if (g.dump_left <= 0 || source == nil) {
 		return;
 	}
-	if ((g.presents % static_cast<uint64_t>(g.dump_every)) != 0) {
+	if (!g.dump_times.Due(g.presents, CACurrentMediaTime())) {
 		return;
 	}
 	const uint32_t w = 960, h = 540;
@@ -729,10 +733,8 @@ void InitDevice() {
 	}
 	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
 	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
-	g.dump_every = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1));
-	if (g.dump_every < 1) {
-		g.dump_every = 1;
-	}
+	g.dump_times.Init(std::getenv("NPS5_PSM_DUMP_AT"), static_cast<int>(EnvInt("NPS5_PSM_DUMP_BURST", 20)),
+	                  static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1)));
 	if (const char* dir = std::getenv("KYTY_DUMP_DIR"); dir != nullptr) {
 		g.dump_dir = dir;
 	} else {
@@ -963,6 +965,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	NoteTextureUsed(texture);
 	g.presents++;
 	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
+	Cache::NoteFrame(NowNs());
 	if (texture != nil) {
 		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
 	}

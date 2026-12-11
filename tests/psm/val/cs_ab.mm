@@ -36,6 +36,7 @@ namespace {
 // cs_ab: not the own back end; --own spv:DIR makes the third program psm's text of DIR/<module>.spv (a converter or recompiler variant)
 // at --own-flags (hex). Compute only.
 uint32_t g_own_flags = 0x700;
+uint32_t g_dispatch_budget = 0xffffffffu; // --dispatch-budget N: .w of buffer 5 for programs that take it
 std::string g_alt_dir;
 
 constexpr uint32_t Size           = 32; // render target
@@ -734,6 +735,10 @@ struct NewProgram {
 				[e setComputePipelineState:cpso];
 				[e setBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
 				[e setBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
+				if (refl.loop_words != 0) {
+					const uint32_t record[4] = {0, 0, 0, g_dispatch_budget};
+					[e setBytes:record length:16 atIndex:Psm::DispatchBudgetBufferIndex];
+				}
 				for (id<MTLResource> x in keep) [e useResource:x usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 				// (Made-up inputs: one large dispatch instead.)
 				for (uint32_t again = 0; again < (g_large ? 1u : std::max(g_scale * g_scale, 1u)); again++)
@@ -892,6 +897,7 @@ int main(int argc, char** argv) {
 		else if (a == "--inputs") inputs_dir = next(); // captured inputs: <dir>/<module>.inp
 		else if (a == "--budget") budget = std::stoul(next());
 		else if (a == "--own") { own_dir = next(); if (own_dir.rfind("spv:", 0) == 0) g_alt_dir = own_dir.substr(4); }
+		else if (a == "--dispatch-budget") g_dispatch_budget = uint32_t(std::stoul(next()));
 		else if (a == "--own-flags") g_own_flags = std::strtoul(next().c_str(), nullptr, 16);
 		else if (a == "--time") rounds = uint32_t(std::clamp(std::stoul(next()), 0ul, 40ul));
 		else if (a == "--out") out_path = next();

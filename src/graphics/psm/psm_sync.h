@@ -301,10 +301,12 @@ struct Stats {
 	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 	uint64_t dispatches_held = 0; // NPS5_PSM_HOLD_DISPATCH
 	uint64_t progress_waits = 0, progress_ns = 0; // WaitProgress: a queue of the game's that can do nothing but wait
+	uint64_t run_ons = 0; // ... another could, and did (NPS5_PSM_RUN_ON)
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
+void                NoteRunOn() noexcept;
 // NPS5_PSM_CP_TRACE=<present> (a diagnostic): in the three frames (NPS5_PSM_CP_TRACE_FRAMES) from that one on (0: from the start), a line for every slice of a queue, wait
 // that fails or passes, flush, commit, finished command buffer and submission: who waits for what. In memory, then logged.
 [[nodiscard]] bool     TraceOn() noexcept;

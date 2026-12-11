@@ -5,6 +5,7 @@
 
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
 
 using namespace Libs::Graphics::Psm::Settings;
@@ -183,9 +184,74 @@ PSM_TEST(a_safe_delayed_record_needs_the_guard) {
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_FRAME_DONE"));
 	start({{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_GUARD_ON", "0"}});
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// Only watching: nothing is set, and the mode is off.
+	start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_GUARD_ON", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}});
+	PSM_CHECK(env.size() == 3 && env["NPS5_PSM_FRAME_DONE"] == "0");
+	start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}});
+	PSM_CHECK(env.size() == 2);
+	for (const char* mode: {"1", "3"}) {
+		start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", mode}, {"NPS5_PSM_GUARD_ON", "1"}});
+		PSM_CHECK(env.size() == 3 && env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	}
 	// Nor for somebody who plays.
 	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+}
+
+// Whoever plays has the title's list, whatever else is set: every title there is one for.
+PSM_TEST(play_uses_the_shipped_list_in_every_title) {
+	std::map<std::string, std::string> env;
+	std::set<std::string>              files;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set    = [&](const char* name, const char* value) { env[name] = value; };
+	const auto exists = [&](const std::string& path) { return files.contains(path); };
+	std::string why;
+	const auto  list = [&](std::map<std::string, std::string> words, const char* library = "/lib") {
+		env = std::move(words);
+		(void)ApplyPlay(get, set);
+		return ListPath(get, exists, library, why);
+	};
+	for (const char* id: {"PPSA21567", "PPSA01325", "PPSA07631", "PPSA34056", "PPSA19461", "PPSA28997"}) {
+		const auto name = std::string(id) + ".kyplst", launcher = std::string("/games/") + id + "/pipelines.kyplst";
+		// As the launcher starts the game.
+		files = {launcher};
+		PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", id}, {"KYTY_PIPELINE_LIST", launcher}}) == launcher);
+		PSM_CHECK(why.empty());
+		// This renderer's own (it has more) goes first, by either name of the title.
+		files = {launcher, "/b/" + name, "/lib/psm-lists/" + name};
+		for (const char* key: {"NPS5_TITLE_ID", "ASTROHYBRID_CACHE_TITLE_ID"}) {
+			PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {key, id}, {"KYTY_PIPELINE_LIST", launcher}, {"NPS5_PSM_LISTS", "/a:/b:/c"}}) == "/b/" + name);
+			PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {key, id}, {"KYTY_PIPELINE_LIST", launcher}}) == "/lib/psm-lists/" + name);
+		}
+		// A test's "the other renderer's list is off".
+		PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", id}, {"KYTY_PIPELINE_LIST", "0"}, {"NPS5_PSM_LISTS", "/b"}}) == "/b/" + name);
+		// None anywhere: that is said.
+		files.clear();
+		for (const char* word: {"0", "", "/gone.kyplst"}) {
+			PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", id}, {"KYTY_PIPELINE_LIST", word}, {"NPS5_PSM_LISTS", ":/a::"}}).empty());
+			PSM_CHECK(why.find(id) != std::string::npos);
+		}
+	}
+	// Nobody plays, or it was turned off: none, and nothing to say.
+	files = {"/l.kyplst"};
+	PSM_CHECK(list({{"NPS5_TITLE_ID", "PPSA21567"}, {"KYTY_PIPELINE_LIST", "/l.kyplst"}}).empty() && why.empty());
+	PSM_CHECK(list({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_LIST", "0"}, {"KYTY_PIPELINE_LIST", "/l.kyplst"}}).empty() && why.empty());
+	// A path is that list.
+	PSM_CHECK(list({{"NPS5_PSM_LIST", "/l.kyplst"}, {"KYTY_PIPELINE_LIST", "0"}}) == std::string("/l.kyplst"));
+	PSM_CHECK(list({{"NPS5_PSM_LIST", "/m.kyplst"}}).empty() && !why.empty());
+	PSM_CHECK(list({{"NPS5_PSM_LIST", "1"}, {"KYTY_PIPELINE_LIST", "/l.kyplst"}}, "") == std::string("/l.kyplst")); // (no title id)
+	// What is built is kept from one start to the next.
+	(void)list({{"NPS5_PSM_PLAY", "1"}, {"HOME", "/hm"}});
+	PSM_CHECK(env["NPS5_PSM_CACHE_DIR"] == std::string("/hm/Library/Caches/nps5-psm"));
+	PSM_CHECK(env["NPS5_PSM_GUARD_DIR"] == std::string("/hm/.nps5/psm")); // as without this
+	(void)list({{"NPS5_PSM_PLAY", "1"}, {"HOME", "/hm"}, {"NPS5_PSM_CACHE_DIR", "/mine"}});
+	PSM_CHECK(env["NPS5_PSM_CACHE_DIR"] == std::string("/mine"));
+	PSM_CHECK(!env.contains("NPS5_PSM_GUARD_DIR"));
+	(void)list({{"HOME", "/hm"}});
+	PSM_CHECK(!env.contains("NPS5_PSM_CACHE_DIR"));
 }
 
 PSM_TEST(play_is_one_word) {
@@ -204,7 +270,7 @@ PSM_TEST(play_is_one_word) {
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}}));
 	PSM_EQ(env.size(), 1 + std::size(PlayWords) + std::size(PlaySafeWords));
 	PSM_CHECK(env["NPS5_PSM_FAST"] == "1" && env["NPS5_PSM_LABELS"] == "auto" && env["NPS5_PSM_GUARD_ON"] == "1");
-	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && env["NPS5_PSM_TOUCHED"] == "1");
 	// What somebody set stays, but not what makes it safe.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"},
 	                 {"NPS5_PSM_LIST", "0"},
@@ -221,9 +287,10 @@ PSM_TEST(play_is_one_word) {
 	}
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}}));
 	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && env["NPS5_PSM_FLIP_NOW"] == "1");
+	PSM_CHECK(env["NPS5_PSM_QUERY_BATCH"] == "1" && env["NPS5_PSM_QUERY_SKIP"] == "1");
 	PSM_CHECK(!env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}}) && env["NPS5_PSM_FRAME_DONE"] == "0");
-	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW")); // (single titles only)
+	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW") && !env.contains("NPS5_PSM_QUERY_BATCH")); // (single titles only)
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}, {"NPS5_PSM_FLIP_NOW", "0"}}) && env["NPS5_PSM_FLIP_NOW"] == "0");
 	// Even frames at the profile's rate.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}}) && env["NPS5_PSM_PACING"] == "1");

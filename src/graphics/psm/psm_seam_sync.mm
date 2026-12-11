@@ -68,6 +68,7 @@
 #include "graphics/psm/psm_labels.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_runon.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -198,9 +199,21 @@ void           CommandScheduler::Flush() {
 	// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
 	question.idle = m_flush_held && activity == g_held_activity;
 	const auto answer = Psm::AskFlush(question);
+	// NPS5_PSM_RUN_ON=1 (off; or turns of 200 frames, "0,1"): not while another queue can run (psm_runon.h).
+	static const Psm::FlushWord run_on_word {std::getenv("NPS5_PSM_RUN_ON")};
+	bool                        go_on = false;
+	if (answer == Psm::FlushAnswer::Wait && run_on_word.At(Psm::GetCounters().presents.load(std::memory_order_relaxed)) != 0) {
+		static thread_local Psm::RunOn run_on;
+		uint64_t                       progress = 0;
+		const bool                     can_run  = Psm::QueuesCanGoOn(progress);
+		go_on                                   = run_on.GoesOn(can_run, progress);
+	}
 	if (Psm::Sync::TraceOn()) [[unlikely]] {
 		Psm::Sync::Trace("flush: %s (backlog %llu, pass %d, idle %d)",
-		                 answer == Psm::FlushAnswer::Hold ? "held" : answer == Psm::FlushAnswer::Wait ? "waits" : "commits",
+		                 go_on                                  ? "goes on, something can run"
+		                 : answer == Psm::FlushAnswer::Hold ? "held"
+		                 : answer == Psm::FlushAnswer::Wait ? "waits"
+		                                                    : "commits",
 		                 static_cast<unsigned long long>(question.backlog), question.pass ? 1 : 0, question.idle ? 1 : 0);
 	}
 	switch (answer) {
@@ -210,7 +223,11 @@ void           CommandScheduler::Flush() {
 			Psm::Sync::NoteFlushHeld();
 			return;
 		case Psm::FlushAnswer::Wait:
-			Psm::Sync::WaitProgress(100); // new submissions may still join the recording
+			if (go_on) {
+				Psm::Sync::NoteRunOn();
+			} else {
+				Psm::Sync::WaitProgress(100); // new submissions may still join the recording
+			}
 			return;
 		case Psm::FlushAnswer::Commit: break;
 	}
