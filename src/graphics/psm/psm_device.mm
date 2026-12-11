@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_memory.h"
@@ -745,6 +746,7 @@ void InitDevice() {
 	Memory::Init(g.device, g.queue);
 	Sync::Initialize();
 	Records::Init();
+	Early::Init();
 	TextureInit(g.device, g.queue);
 	Upscale::Init();
 	std::string cache_dir;
@@ -1012,6 +1014,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	DumpFrame(texture);
 	DrawFrameEnd();
 	Records::FrameEnd();
+	Early::FrameEnd();
 	Upscale::FrameEnd();
 	Messages::FrameEnd();
 	TextureFrameEnd();

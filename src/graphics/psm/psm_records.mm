@@ -210,7 +210,7 @@ bool OnlyWatches() noexcept {
 
 void Init() {
 	if (On()) {
-		Sync::SetWriteHooks(NoteWrite, NoteWritesAnywhere);
+		Sync::AddMemoryHooks({NoteWrite, NoteWritesAnywhere, nullptr});
 		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are taken and bounded%s",
 		        OnlyWatches() ? "; the mesh record is read on the CPU" : "");
 	}

@@ -2013,18 +2013,21 @@ void FlushQueryResults() {
 // --- CPU readback -----------------------------------------------------------------------------
 
 static std::atomic<uint64_t> g_pointer_tick {0}; // the newest tick that stores through pointers
-static void (*g_wrote)(uint64_t, uint64_t) = nullptr; // SetWriteHooks
-static void (*g_wrote_anywhere)()          = nullptr;
+static MemoryHooks g_hooks[2];
+static uint32_t    g_hooks_count = 0;
 
-void SetWriteHooks(void (*wrote)(uint64_t, uint64_t), void (*anywhere)()) noexcept {
-	g_wrote          = wrote;
-	g_wrote_anywhere = anywhere;
+void AddMemoryHooks(const MemoryHooks& hooks) noexcept {
+	if (g_hooks_count < std::size(g_hooks)) {
+		g_hooks[g_hooks_count++] = hooks;
+	}
 }
 
 void NotePointerWrites() {
 	g_pointer_tick.store(CurrentTick(), std::memory_order_relaxed);
-	if (g_wrote_anywhere != nullptr) {
-		g_wrote_anywhere();
+	for (uint32_t i = 0; i < g_hooks_count; i++) {
+		if (g_hooks[i].wrote_anywhere != nullptr) {
+			g_hooks[i].wrote_anywhere();
+		}
 	}
 	if (auto& s = S(); s.marks != nullptr) {
 		s.marks->NoteAnywhere(s.encoder_serial + 3u); // (its encoder may not have begun)
@@ -2184,6 +2187,11 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 	if (s.plans) {
 		s.plan_ranges.push_back({address, address + size, false});
 	}
+	for (uint32_t i = 0; i < g_hooks_count; i++) {
+		if (g_hooks[i].reads != nullptr) [[unlikely]] {
+			g_hooks[i].reads(address, size);
+		}
+	}
 	const auto tick = static_cast<uint32_t>(CurrentTick());
 	s.activity.fetch_add(1, std::memory_order_relaxed);
 	// A frame's draws bind the same few large buffers again and again: their pages say so already.
@@ -2214,8 +2222,10 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 	if (s.plans) {
 		s.plan_ranges.push_back({address, address + size, true});
 	}
-	if (g_wrote != nullptr) {
-		g_wrote(address, size);
+	for (uint32_t i = 0; i < g_hooks_count; i++) {
+		if (g_hooks[i].wrote != nullptr) {
+			g_hooks[i].wrote(address, size);
+		}
 	}
 	Memory::MarkGpuWritten(address, size);
 	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows

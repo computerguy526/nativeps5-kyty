@@ -90,9 +90,14 @@ void SetPassMirror(bool* open, uint64_t* serial) noexcept;
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
 void SetDrawDrain(void (*drain)()) noexcept;
-// psm_records: told of guest memory that the GPU writes (before what writes it is recorded), and of writes of which nobody
-// knows where they go. The recording thread.
-void SetWriteHooks(void (*wrote)(uint64_t address, uint64_t size), void (*anywhere)()) noexcept;
+// psm_records, psm_early: told of guest memory that the GPU writes (before what writes it is recorded), of writes of which
+// nobody knows where they go, and of memory that a binding reads. The recording thread. Any of them may be null.
+struct MemoryHooks {
+	void (*wrote)(uint64_t address, uint64_t size) = nullptr;
+	void (*wrote_anywhere)()                       = nullptr;
+	void (*reads)(uint64_t address, uint64_t size) = nullptr;
+};
+void AddMemoryHooks(const MemoryHooks& hooks) noexcept; // two at most
 // Operations deferred behind queued draws: queued() counts the draws the calling thread has queued
 // (0: not the thread that queues); recording() is the number, from 1, of the draw the calling thread
 // records for it (UINT64_MAX: none). A commit in the middle of draw n moves the operations deferred
