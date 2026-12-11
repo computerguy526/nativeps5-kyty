@@ -1,13 +1,12 @@
 // psm-src: tests/psm/conf/conf_host.mm
 // Ray kernels over a hierarchy that is not valid: not there yet, half written, another program's bytes (a level that still
-// streams). The game's loop ends at a leaf, so it would not end: it has to within a number of node tests (1,024 a ray;
-// valid walks are of less than 256) that is no more than a fraction of a second. NPS5_PSM_RAY_NODES=0: Kyty's 8,192.
+// streams). The game's loop ends at a leaf, so it would not end: it has to within a number of node tests.
 #include "conf/conf_rays.h"
 using namespace Conf;
 
 static const bool g_env = [] {
-	setenv("KYTY_RT_BUDGET_GUARD", "1", 0); // a title's profile says so
-	setenv("NPS5_PSM_RT_GUARD", "0", 0);    // (conf_rayguard_test.mm)
+	setenv("NPS5_PSM_RAY_NODES", "1024", 1); // (the recompiler's: 8,192)
+	setenv("NPS5_PSM_RT_GUARD", "0", 1);     // (conf_rayguard_test.mm)
 	return true;
 }();
 

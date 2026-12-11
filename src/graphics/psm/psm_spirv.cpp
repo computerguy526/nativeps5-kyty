@@ -764,12 +764,7 @@ bool AnyRead(std::span<const uint32_t> words, const std::vector<uint32_t>& ids) 
 	return std::ranges::any_of(watched, [&](uint32_t id) { return read.contains(id); });
 }
 
-// SPIRV-Cross's MSL plus the 64-bit atomics, which it refuses and Metal has in one form (Apple9):
-// an unsigned minimum or maximum that returns nothing, on a buffer or on a texture2d<ulong> (an
-// RG32Uint texture with MTLTextureUsageShaderAtomic). A constant or/xor/and that leaves one half of
-// the value alone is exact as one 32-bit atomic. Any other form is refused (SpirvToMsl has already
-// refused the modules that read a result).
-// The first line of a text with wave operations, since they are statements of their own.
+// The first line of a text with wave operations that are statements of their own (ShaderFlagWaveAll).
 constexpr char WaveMark[] = "// wave operations in all lanes\n";
 
 // What a lane gets from it depends on the lanes that run it with it.
@@ -780,12 +775,17 @@ bool IsWaveOperation(spv::Op op) {
 	       code == spv::OpGroupNonUniformQuadAllKHR || code == spv::OpGroupNonUniformQuadAnyKHR;
 }
 
+// SPIRV-Cross's MSL plus the 64-bit atomics, which it refuses and Metal has in one form (Apple9):
+// an unsigned minimum or maximum that returns nothing, on a buffer or on a texture2d<ulong> (an
+// RG32Uint texture with MTLTextureUsageShaderAtomic). A constant or/xor/and that leaves one half of
+// the value alone is exact as one 32-bit atomic. Any other form is refused (SpirvToMsl has already
+// refused the modules that read a result).
 class MslCompiler final : public spirv_cross::CompilerMSL {
 public:
-	explicit MslCompiler(std::vector<uint32_t> words): CompilerMSL(std::move(words)) {}
+	explicit MslCompiler(std::vector<uint32_t> words, bool wave_all): CompilerMSL(std::move(words)), m_wave_all(wave_all) {}
 
 	std::string refused;
-	bool        waves = false; // the program has wave operations
+	bool        waves = false; // wave operations were made statements of their own
 
 protected:
 	void emit_instruction(const spirv_cross::Instruction& instruction) override {
@@ -796,7 +796,7 @@ protected:
 		// && or in a ?:, where Metal runs it only in the lanes for which the condition holds: the first lanes of each
 		// row, which have no lane to add, were then missing from the ballot that the others look them up in, and a
 		// prefix sum left them out.
-		if (IsWaveOperation(op)) {
+		if (m_wave_all && IsWaveOperation(op)) {
 			waves = true;
 			forced_temporaries.insert(ops[1]);
 		}
@@ -886,6 +886,7 @@ private:
 	}
 
 	std::unordered_map<uint32_t, uint32_t> m_widened; // 64-bit value -> the 32-bit one it extends
+	bool                                   m_wave_all = false;
 };
 
 bool WordChar(char c) {
@@ -976,7 +977,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		return result;
 	}
 	try {
-		MslCompiler compiler(std::move(scan.words));
+		MslCompiler compiler(std::move(scan.words), (flags & ShaderFlagWaveAll) != 0);
 
 		auto common                   = compiler.get_common_options();
 		common.vertex.fixup_clipspace = (flags & ShaderFlagFixupClipSpace) != 0;
@@ -1446,15 +1447,19 @@ void InsertReadHelpers(std::string& msl, bool vectors) {
 
 } // namespace
 
-bool MslOutdated(const std::string& msl) {
+bool MslFits(const std::string& msl, uint32_t flags) {
+	const bool all = (flags & ShaderFlagWaveAll) != 0;
 	if (msl.compare(0, sizeof(WaveMark) - 1, WaveMark) == 0) {
-		return false;
+		return all;
+	}
+	if (!all) {
+		return true;
 	}
 	for (size_t at = 0; (at = msl.find("simd_", at)) != std::string::npos; at += 5) {
 		// (Not a wave operation, and our own.)
-		if (msl.compare(at + 5, 16, "is_helper_thread") != 0) return true;
+		if (msl.compare(at + 5, 16, "is_helper_thread") != 0) return false;
 	}
-	return msl.find("quad_") != std::string::npos;
+	return msl.find("quad_") == std::string::npos;
 }
 
 uint32_t MslSelectReads(std::string& msl) {

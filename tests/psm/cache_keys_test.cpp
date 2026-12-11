@@ -110,7 +110,7 @@ PSM_TEST(shader_record_key) {
 // Our own options are in no record: only the guest's variants are.
 PSM_TEST(our_options_are_not_in_a_record) {
 	for (const uint32_t flag: {uint32_t(ShaderFlagUnchecked), uint32_t(ShaderFlagFastHalf), uint32_t(ShaderFlagNearUnchecked),
-	                           uint32_t(ShaderFlagConstantReads)}) {
+	                           uint32_t(ShaderFlagConstantReads), uint32_t(ShaderFlagWaveAll)}) {
 		PSM_EQ(VariantOf(flag), 0u);
 		PSM_EQ(VariantOf(flag | ShaderFlagRectList), uint32_t(VariantRectList));
 	}

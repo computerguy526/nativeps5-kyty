@@ -609,7 +609,7 @@ DispatchHook g_dispatch_hook = nullptr;
 
 // The shipped renderer's guard (rtSession.h, KYTY_RT_BUDGET_GUARD): a ray kernel over a hierarchy that is not valid
 // runs every ray to the node budget. Once their count in GDS jumps, ray kernels are left out for a while. The first
-// such dispatch it cannot help: RayFlags' budget bounds that one.
+// such dispatch it cannot help (NPS5_PSM_RAY_NODES makes it shorter).
 bool HoldsRays() {
 	static const bool on = Settings::RayGuard(std::getenv("NPS5_PSM_RT_GUARD"), std::getenv("KYTY_RT_BUDGET_GUARD"));
 	if (!on) {

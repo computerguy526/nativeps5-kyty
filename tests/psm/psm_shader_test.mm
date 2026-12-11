@@ -619,17 +619,22 @@ static void LongTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(px[0] == 0 && px[1] == 0 && px[2] == 93u && px[3] == 8u);
 }
 
-// Stored texts with wave operations from before they were statements of their own are made again; no others are.
-static void OutdatedTest() {
-	CHECK(MslOutdated("    if (a && spvSubgroupBallotBitExtract(uint4(as_type<uint2>((simd_vote::vote_t)simd_ballot(b))), c))\n"));
-	CHECK(MslOutdated("    bool h = simd_is_helper_thread();\n    uint v = simd_shuffle(w, 3u);\n"));
-	CHECK(!MslOutdated("// wave operations in all lanes\n    uint v = simd_shuffle(w, 3u);\n"));
-	CHECK(!MslOutdated("    bool h = simd_is_helper_thread();\n"));
-	CHECK(!MslOutdated("    uint v = w + 3u;\n"));
+// The two texts of a shader with wave operations never take each other's place; others have one.
+static void WaveTextTest() {
+	constexpr uint32_t Other = ShaderFlagFastHalf, All = ShaderFlagWaveAll | ShaderFlagFastHalf;
+	for (const char* plain: {"    if (a && spvSubgroupBallotBitExtract(uint4(as_type<uint2>((simd_vote::vote_t)simd_ballot(b))), c))\n",
+	                         "    bool h = simd_is_helper_thread();\n    uint v = simd_shuffle(w, 3u);\n", "    uint v = quad_broadcast(w, 3u);\n"}) {
+		CHECK(MslFits(plain, Other) && !MslFits(plain, All));
+	}
+	const char* all = "// wave operations in all lanes\n    uint v = simd_shuffle(w, 3u);\n";
+	CHECK(MslFits(all, All) && !MslFits(all, Other));
+	for (const char* none: {"    bool h = simd_is_helper_thread();\n", "    uint v = w + 3u;\n"}) {
+		CHECK(MslFits(none, Other) && MslFits(none, All));
+	}
 }
 
 int main() {
-	OutdatedTest();
+	WaveTextTest();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (device == nil) {

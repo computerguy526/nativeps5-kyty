@@ -28,8 +28,9 @@
 //                                8 constant reads beside our own feedback, 16 loop exits merged, 32 exact maths only
 //                                where asked for, 64 short denormal flush, 128 page groups, 256 fast sines,
 //                                512 fast roots, 1024 a budget per loop nest, 2048 node test called (psm_spirv.h)
-//   NPS5_PSM_LOOP_BUDGET=<n>     loop iterations of a vertex/pixel invocation (default 4096)
-//   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
+//   NPS5_PSM_WAVE_ALL=0          wave operations may run in fewer lanes than their block's (psm_spirv.h)
+//   NPS5_PSM_LOOP_BUDGET=<n>    loop iterations of a vertex/pixel invocation (default 4096)
+//   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (default 0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
 
@@ -143,7 +144,7 @@ bool LoadText(const ShaderModule& m, std::string& msl, ShaderReflection& refl) {
 	if (size > bytes.size() - 8) return false;
 	if (!DecodeReflection({reinterpret_cast<const uint8_t*>(bytes.data()) + 8, size}, refl)) return false;
 	msl = bytes.substr(8 + size);
-	return !msl.empty() && !MslOutdated(msl);
+	return !msl.empty() && MslFits(msl, m.flags);
 }
 
 void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflection& refl) {
@@ -203,22 +204,31 @@ id<MTLLibrary> MakeLibrary(const std::string& msl, const Cache::TextHash& hash, 
 	return library;
 }
 
+// What the store has for a record with these flags, and (msl) its text; made from that SPIR-V (0: any). One stored with the
+// other ShaderFlagWaveAll will do when the two would be the same, or when it was made before that flag was one.
+std::optional<Cache::StoredShader> FindText(const Cache::ShaderRecord& record, uint32_t flags, uint64_t spirv,
+                                            std::string* msl = nullptr) {
+	auto& store = Cache::GetStore();
+	for (const uint32_t f: {flags, flags ^ ShaderFlagWaveAll}) {
+		auto found = store.Find(record.Key(), TextAbi(f));
+		if (!found.has_value() || (spirv != 0 && found->spirv != spirv)) continue;
+		auto text = store.Text(found->text);
+		if (!text.has_value() || text->empty() || !MslFits(*text, flags)) continue;
+		if (msl != nullptr) *msl = std::move(*text);
+		return found;
+	}
+	return std::nullopt;
+}
+
 // The stored text of a record's module, made from that SPIR-V (0: any, which is then set).
 bool LoadStored(ShaderModule& m, uint64_t& spirv, std::string& msl) {
-	const auto stored = Cache::GetStore().Find(m.record.Key(), TextAbi(m.flags));
-	if (!stored.has_value() || (spirv != 0 && stored->spirv != spirv)) return false;
-	auto text = Cache::GetStore().Text(stored->text);
-	if (!text.has_value() || MslOutdated(*text) || !DecodeReflection(stored->reflection, m.refl)) return false;
-	msl    = std::move(*text);
+	std::string text;
+	const auto  stored = FindText(m.record, m.flags, spirv, &text);
+	if (!stored.has_value() || !DecodeReflection(stored->reflection, m.refl)) return false;
+	msl    = std::move(text);
 	m.text = stored->text;
 	spirv  = stored->spirv;
 	return true;
-}
-
-// Whether the store has this text, and it can still be used.
-bool TextUsable(const Cache::TextHash& hash) {
-	const auto text = Cache::GetStore().Text(hash);
-	return text.has_value() && !text->empty() && !MslOutdated(*text);
 }
 
 void Queue(const std::shared_ptr<Job>& job);
@@ -357,8 +367,9 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
 	s.budget    = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
 	SetGraphicsLoopBudget(s.budget);
-	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES"), std::getenv("KYTY_RT_BUDGET_GUARD")));
+	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES")));
 	s.opt = (static_cast<uint32_t>(Env("NPS5_PSM_SHADER_OPT", ShaderOptDefault)) & ShaderOptMask) << ShaderOptShift;
+	if (Env("NPS5_PSM_WAVE_ALL", WaveAllDefault ? 1 : 0) != 0) s.opt |= ShaderFlagWaveAll;
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);
@@ -379,9 +390,8 @@ namespace {
 void KeepText(const Job& job) {
 	const auto& m = *job.module;
 	if (m.record.guest == 0 || !Cache::IsOpen() || job.spirv.empty()) return;
-	auto&      store = Cache::GetStore();
-	const auto found = store.Find(m.record.Key(), TextAbi(m.flags));
-	if (found.has_value() && found->spirv == m.spirv && TextUsable(found->text)) return;
+	auto& store = Cache::GetStore();
+	if (FindText(m.record, m.flags, m.spirv).has_value()) return;
 	auto r = SpirvToMsl(job.spirv, m.stage, m.flags, job.missing);
 	if (!r.ok) return;
 	const auto hash = Cache::HashText(r.msl);
@@ -542,8 +552,8 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 		}
 	}
 	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
-	const auto     stored = Cache::GetStore().Find(record.Key(), TextAbi(flags));
-	const bool have   = stored.has_value() && (id == 0 || stored->spirv == id) && TextUsable(stored->text);
+	const auto     stored = FindText(record, flags, id);
+	const bool     have   = stored.has_value();
 	if (!have && spirv.empty()) return nullptr;
 	auto module    = std::make_unique<ShaderModule>();
 	module->key    = key;
@@ -571,8 +581,8 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {
 	auto&          s     = S();
 	const uint32_t flags = Cache::FlagsOf(record.variant) | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
-	const auto     found = Cache::GetStore().Find(record.Key(), TextAbi(flags));
-	return found.has_value() && TextUsable(found->text) ? Cache::GetStore().TextBytes(found->text) : 0;
+	const auto     found = FindText(record, flags, 0);
+	return found.has_value() ? Cache::GetStore().TextBytes(found->text) : 0;
 }
 
 bool ShaderDenied(uint64_t guest_hash) {

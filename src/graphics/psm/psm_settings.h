@@ -64,19 +64,18 @@ inline constexpr int64_t NoFixedWait = INT64_MIN;
 }
 
 // Ray kernels over a hierarchy that is not valid (a level that still streams): every ray runs to the recompiler's
-// budget (KYTY_RT_NODE_BUDGET, 8192 nodes), seconds in all. Where the profile has KYTY_RT_BUDGET_GUARD=1:
-//   RayGuard (NPS5_PSM_RT_GUARD):  ray kernels are left out for a while once rays ran out of their budget
-//   RayNodes (NPS5_PSM_RAY_NODES): and the budget is 1024 nodes, four times a valid walk's (0: the recompiler's)
+// budget (KYTY_RT_NODE_BUDGET, 8192 nodes), seconds in all.
+//   RayGuard (NPS5_PSM_RT_GUARD): ray kernels are left out for a while once rays ran out of their budget. On where the
+//     profile has KYTY_RT_BUDGET_GUARD=1.
+//   RayNodes (NPS5_PSM_RAY_NODES): another budget, 0 (default): the recompiler's. One that valid walks run out of makes
+//     the guard leave the rays out all the time, and what they light is black: 1024 was too few.
 [[nodiscard]] inline bool RayGuard(const char* psm, const char* profile) {
 	return On(psm, On(profile, false));
 }
-[[nodiscard]] inline uint32_t RayNodes(const char* psm, const char* profile) {
-	constexpr int64_t Most = 1 << 16;
-	if (IsSet(psm)) {
-		const auto nodes = std::strtoll(psm, nullptr, 0);
-		return nodes < 0 ? 0u : static_cast<uint32_t>(nodes > Most ? Most : nodes);
-	}
-	return On(profile, false) ? 1024u : 0u;
+[[nodiscard]] inline uint32_t RayNodes(const char* psm) {
+	constexpr int64_t Most  = 1 << 16;
+	const auto        nodes = IsSet(psm) ? std::strtoll(psm, nullptr, 0) : 0;
+	return nodes < 0 ? 0u : static_cast<uint32_t>(nodes > Most ? Most : nodes);
 }
 
 // The guest memory a stage reads through pointers that goes into the page table before it runs

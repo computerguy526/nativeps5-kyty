@@ -86,7 +86,12 @@ enum ShaderFlags : uint32_t {
 	ShaderFlagVectorReads = 1u << 21u,
 	// Ray kernels (no bit of NPS5_PSM_SHADER_OPT): SetRayNodeLimit's budget instead of the recompiler's.
 	ShaderFlagRayLimit = 1u << 22u,
+	// Wave operations run in all lanes of their block (NPS5_PSM_WAVE_ALL): each is a statement of its own. Without
+	// it one that only an && or a ?: uses runs in the lanes where the condition holds.
+	ShaderFlagWaveAll = 1u << 23u,
 };
+// NPS5_PSM_WAVE_ALL's default.
+inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
 inline constexpr uint32_t ShaderOptMask    = 0x3fffu;
@@ -188,9 +193,8 @@ struct MslResult {
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs = 0);
 
-// A stored text with wave operations from before they were statements of their own (wrong prefix sums): made again.
-// Only those texts are, not all of them as with a new SpirvConverterVersion.
-[[nodiscard]] bool MslOutdated(const std::string& msl);
+// The text is the one of ShaderFlagWaveAll that these flags ask for. One without wave operations is both.
+[[nodiscard]] bool MslFits(const std::string& msl, uint32_t flags);
 
 // Loop iterations a vertex or pixel shader invocation may run (0: the default, 4096).
 void SetGraphicsLoopBudget(uint32_t iterations);
