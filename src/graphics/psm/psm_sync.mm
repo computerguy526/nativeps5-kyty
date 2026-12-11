@@ -605,6 +605,9 @@ uint64_t Flush(FlushCause cause, bool force) {
 	return CurrentTick() - 1;
 }
 
+// The newest tick that a thread which cannot commit it waits for (FlipNow).
+static std::atomic<uint64_t> g_wanted_tick {0};
+
 void Wait(uint64_t tick, WaitReason reason) {
 	auto& s = S();
 	if (KnownGpuTick() >= tick) {
@@ -615,6 +618,9 @@ void Wait(uint64_t tick, WaitReason reason) {
 	if (tick >= CurrentTick() && (recording || reason == WaitReason::Shutdown)) {
 		(void)Flush(reason == WaitReason::CpuRead ? FlushCause::CpuRead : FlushCause::Wait, true);
 		tick = std::min(tick, CurrentTick() - 1);
+	} else if (tick >= CurrentTick()) {
+		for (auto old = g_wanted_tick.load(); old < tick && !g_wanted_tick.compare_exchange_weak(old, tick);) {
+		}
 	}
 	const auto start = NowNs();
 	{
@@ -656,6 +662,11 @@ uint64_t FlipTick() noexcept {
 	return g_flip_tick.load(std::memory_order_relaxed);
 }
 
+bool FlipNow() noexcept {
+	static const bool on = EnvBool("NPS5_PSM_FLIP_NOW", false);
+	return on;
+}
+
 void BoundFrames() {
 	static const auto lead = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_FRAME_LEAD", 0), 0, 8));
 	if (lead == 0) {
@@ -674,6 +685,7 @@ FlushQuestion FlushState() noexcept {
 	static const FlushWord hold {std::getenv("NPS5_PSM_FLUSH_HOLD")};
 	FlushQuestion          q;
 	q.backlog = Backlog();
+	q.wanted  = FlipNow() && g_wanted_tick.load(std::memory_order_relaxed) >= CurrentTick();
 	q.lazy    = lazy;
 	q.hold    = hold.count == 0 ? 0 : hold.At(GetCounters().presents.load(std::memory_order_relaxed));
 	return q;

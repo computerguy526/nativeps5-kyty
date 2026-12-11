@@ -330,6 +330,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	                  info.pixel_format == vk::Format::eA2R10G10B10UnormPack32 || info.bgra16;
 	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format,
 	                        swap, hdr);
+	// That committed the frame: the tick that will tell the game of the flip is the one after it.
+	if (Psm::Sync::FlipNow()) {
+		Psm::Sync::NoteFlip();
+	}
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }

@@ -254,6 +254,24 @@ PSM_TEST(flush_commits_before_a_pass_when_the_gpu_has_little_left) {
 	}
 }
 
+PSM_TEST(flush_of_what_a_thread_waits_for_is_not_held) {
+	Flush::FlushQuestion q;
+	q.hold   = 3;
+	q.wanted = true;
+	for (uint64_t backlog = 0; backlog < 6; backlog++) {
+		q.backlog = backlog;
+		q.pass = q.idle = false;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
+		PSM_EQ(Flush::BacklogFor(q), uint64_t {0}); // nor by the front end's rules
+		PSM_CHECK(Flush::CommitBeforePass(q));
+		// A pass is not cut for it while there is more to record.
+		q.pass = true;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Hold);
+		PSM_EQ(Flush::BacklogFor(q), uint64_t {64});
+		q.idle = true;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
+	}
+}
 PSM_TEST(flush_word_is_a_number_or_turns_of_several) {
 	PSM_EQ(Flush::FlushWord(nullptr).At(900), int64_t {0});
 	PSM_EQ(Flush::FlushWord("").At(900), int64_t {0});
