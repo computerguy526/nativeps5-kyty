@@ -742,7 +742,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		Sync::BeforeDispatch(encoder, true);
 	} else {
 		Sync::BeforeDispatch(encoder, bindings.unknown_access || module.refl.uses_bda ||
-		                                  module.refl.uses_bindless);
+		                                  module.refl.uses_bindless || bindings.shares_memory);
 	}
 	[encoder setComputePipelineState:pipeline->state];
 	ApplyStage(encoder, EncoderStage::Compute, bindings);

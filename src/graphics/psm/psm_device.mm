@@ -707,7 +707,9 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 	EndRenderPass();
 	EndComputeBlit();
 	NotePassLog("compute encoder");
-	g.compute = [CommandBuffer() computeCommandEncoder];
+	g.compute = Sync::OpenConcurrent()
+	                ? [CommandBuffer() computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+	                : [CommandBuffer() computeCommandEncoder];
 	{
 		static uint64_t serial = 0;
 		g.compute.label = [NSString stringWithFormat:@"compute %llu p%llu",

@@ -136,6 +136,7 @@ struct Resolver {
 	bool                          evaluated = false; // the write ranges, for this stage
 	bool                          stable    = true;  // every image so far may be kept (ImageMemo)
 	bool                          counts    = false; // the stage counts what it samples (LodStats)
+	bool                          marks     = false; // a vertex stage whose reads are ordered (StageBindings::memory_mark)
 
 	// Guest buffer `index` at argument slot `slot`.
 	void Buffer(uint32_t slot, uint32_t index) {
@@ -161,6 +162,9 @@ struct Resolver {
 		const auto bytes = resource.written ? ref.size & ~uint64_t {3} : (ref.size + 3u) & ~uint64_t {3};
 		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
 		PackOffset(index, adjustment);
+		if (marks) {
+			out.memory_mark = std::max(out.memory_mark, Sync::WriteMark(base, ref.size));
+		}
 		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
 		// says written, the function writes nothing.)
 		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
@@ -305,9 +309,8 @@ struct Resolver {
 				                            resource.written ? MTLResourceUsageRead | MTLResourceUsageWrite
 				                                             : MTLResourceUsageRead);
 			}
-			if (Sync::ConcurrentCompute() && dispatch != nullptr && !ref.null) {
-				const auto address = Decode<ShaderTextureResource>(snapshot.images[index]).Base40();
-				Sync::NoteImageAccess(address, resource.written);
+			if (Sync::ConcurrentCompute() && dispatch != nullptr && ref.base != nil) {
+				Sync::NoteImageAccess(reinterpret_cast<uint64_t>((__bridge const void*)ref.base), resource.written);
 			}
 		}
 	}
@@ -410,6 +413,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.args_offset    = 0;
 	out.reads_images   = false;
 	out.images_mark    = 0;
+	out.has_images     = module.refl.uses_bindless;
+	out.memory_mark    = module.refl.uses_bda ? UINT64_MAX : 0;
+	out.shares_memory  = false;
 	out.null_buffers   = 0;
 	out.unsupported    = 0;
 	out.unknown_access = false;
@@ -465,6 +471,8 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		out.args_offset = block.offset;
 		ArgWriter args(refl, block.cpu, block.gpu_address);
 		Resolver  resolver {info, snapshot, out, args, dispatch};
+		resolver.marks = dispatch == nullptr && info.stage != ShaderType::Pixel && Sync::TracksWrites();
+		out.has_images |= !snapshot.images.empty();
 		resolver.counts = out.counts_levels = LodStats::Enabled() && layout.mip_stats_count != 0 &&
 		                                      std::any_of(refl.bindings.begin(), refl.bindings.end(),
 		                                                  [](const auto& b) { return b.kind == Kind::MipStats; });
@@ -517,6 +525,8 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				case Kind::Gds:
 					resolver.Plain(binding.slot, Sync::GdsBuffer());
 					Sync::NoteGdsUse();
+					out.memory_mark   = UINT64_MAX;
+					out.shares_memory = true;
 					break;
 				case Kind::BdaPagetable: resolver.Plain(binding.slot, Memory::BdaPageTable()); break;
 				case Kind::FaultBuffer: resolver.Plain(binding.slot, Memory::BdaFaultBuffer()); break;
@@ -539,6 +549,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 						return false;
 					}
 					args.Buffer(binding.slot, lds.gpuAddress, lds_bytes);
+					out.shares_memory = true;
 					break;
 				}
 				default:
@@ -622,6 +633,9 @@ bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, S
 	// the committed tick, so the stage is resolved again.
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		out.tick = Sync::CurrentTick();
+		if (dispatch != nullptr) {
+			Sync::BeginDispatchRanges();
+		}
 		if (!ResolveOnce(stage, module, out, dispatch)) {
 			return false;
 		}

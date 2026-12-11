@@ -627,7 +627,9 @@ void UploadInline(const Pending& p) {
 		return;
 	}
 	if (p.staging != 0) {
-		EncodeDetile(ComputeEncoder(), *p.plan, src.buffer, src.offset, src.size, staging.buffer,
+		const auto encoder = ComputeEncoder();
+		Sync::BeforeDispatch(encoder, true);
+		EncodeDetile(encoder, *p.plan, src.buffer, src.offset, src.size, staging.buffer,
 		             staging.offset, p.transform);
 	}
 	EncodeBlitsOf(BlitEncoder(), p, staging.buffer, staging.offset, src);
@@ -2195,7 +2197,7 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 		t->memory_newer = false;
 	}
 	if (compute != nil) {
-		Sync::BeforeDispatch(compute, false);
+		Sync::BeforeDispatch(compute, true);
 		(void)EncodeTile(compute, *plan, staging.buffer, staging.offset, dst.buffer, dst.offset,
 		                 dst.size);
 	}

@@ -191,6 +191,20 @@ void NoteVertexReadsImages();
 [[nodiscard]] bool VertexSamples(uint64_t mark) noexcept;
 // The pass that is about to begin waits (psm_pass: one that had to before).
 void AskVertexWait() noexcept;
+// NPS5_PSM_VERTEX_WAIT=3 (off; 4: 1 and 3 in turns of 200 presents): a pass's vertex stages wait only for the
+// encoders that wrote what they read, not for every compute and blit encoder before it: dispatches and the passes
+// between two heavy passes then run beside the vertex work of the second. The encoders still end in their order, so
+// the newest such encoder is all there is to wait for (psm_order.h). The sync line's "vertex order" counts the
+// passes by what they waited for.
+enum class VertexWhy : uint8_t { Range, Input, Index, Arguments, Image, Pointer, Mesh, Store, Count };
+[[nodiscard]] bool     TracksWrites() noexcept;   // 3 or 4: the marks below are kept
+[[nodiscard]] bool     OrdersVertices() noexcept; // for the passes of this turn
+// The newest encoder that may have written the range, 0: none that is known of.
+[[nodiscard]] uint64_t WriteMark(uint64_t address, uint64_t size) noexcept;
+[[nodiscard]] uint64_t MemoryMark() noexcept; // ... any memory
+[[nodiscard]] uint64_t BlitMark() noexcept;   // the newest blit encoder (textures filled on the GPU timeline)
+// The open pass wrote an image of this mark itself: it ends before a vertex stage samples it.
+[[nodiscard]] bool WrittenInPass(uint64_t mark) noexcept;
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
@@ -209,6 +223,9 @@ struct Stats {
 	// Passes whose vertex stages waited for all earlier passes; that stored to memory; draws whose
 	// vertex stage samples an image the GPU writes, and those whose image was not ordered yet.
 	uint64_t vertex_waits = 0, memory_passes = 0, vertex_samples = 0, vertex_needs = 0;
+	// NPS5_PSM_VERTEX_WAIT=3: passes whose vertex stages waited for nothing, for an encoder older than the
+	// newest that stored to memory, for that one or a later one, and why the latter (VertexWhy).
+	uint64_t order_none = 0, order_older = 0, order_newest = 0, order_why[static_cast<int>(VertexWhy::Count)] {};
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
@@ -241,8 +258,14 @@ void OnBlitEncoderEnd(id<MTLBlitCommandEncoder> encoder);
 // the previous dispatch). Only a concurrent encoder (NPS5_PSM_CONCURRENT=1) gets a memory barrier.
 // unknown: the dispatch reads or writes ranges nobody noted (device addresses).
 void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown);
-// Whether psm_device opens compute encoders with MTLDispatchTypeConcurrent.
-[[nodiscard]] bool ConcurrentCompute() noexcept;
+// The resources of a dispatch are resolved from here on: what is noted is what it accesses.
+void BeginDispatchRanges() noexcept;
+// Whether the compute encoder psm_device is about to open is an MTLDispatchTypeConcurrent one. NPS5_PSM_CONCURRENT:
+// 1, or 2: in turns of 400 presents.
+[[nodiscard]] bool OpenConcurrent() noexcept;
+[[nodiscard]] bool ConcurrentCompute() noexcept; // some may be
+// Before a draw of the open pass whose vertex stage reads what encoder `mark` wrote (VertexOrder).
+void VertexNeeds(id<MTLRenderCommandEncoder> encoder, uint64_t mark, VertexWhy why);
 #endif
 // NPS5_PSM_TRACK=1: images the GPU writes are declared to Metal per encoder (psm_bind's
 // useResource), whose hazard tracking then orders render passes by what they share instead of the

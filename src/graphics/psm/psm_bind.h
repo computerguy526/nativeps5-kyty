@@ -45,7 +45,11 @@ struct StageBindings {
 	bool writes_memory = false; // buffer or image stores/atomics
 	bool reads_images  = false; // images the GPU writes (targets, storage images)
 	uint64_t images_mark = 0;   // the newest of those writes (Sync::VertexSamples)
+	bool     has_images  = false; // any
+	// A vertex stage: the newest encoder that wrote what it reads (Sync::WriteMark), UINT64_MAX: any memory may be.
+	uint64_t memory_mark = 0;
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
+	bool shares_memory  = false; // GDS, or LDS in a device buffer: with other dispatches
 	bool counts_levels  = false; // into the mip statistics of this point of the stream (psm_lodstats.h)
 	uint32_t null_buffers = 0, unsupported = 0;
 	uint64_t tick = 0; // the tick the bindings are valid for (Sync::CurrentTick() when resolved)

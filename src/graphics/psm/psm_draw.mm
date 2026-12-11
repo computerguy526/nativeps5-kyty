@@ -1599,7 +1599,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	// The pass.
 	profile.Mark(Lap::Pipeline);
 	// A vertex stage that samples what an earlier pass drew: its pass has to wait for that one.
-	if (vertex_bind.reads_images && Sync::VertexSamples(vertex_bind.images_mark)) {
+	if (vertex_bind.reads_images && Sync::OrdersVertices()) {
+		if (Sync::WrittenInPass(vertex_bind.images_mark)) {
+			EndPass(EndReason::Barrier);
+		}
+	} else if (vertex_bind.reads_images && Sync::VertexSamples(vertex_bind.images_mark)) {
 		NoteVertexSplit(pass);
 		EndPass(EndReason::Barrier);
 	}
@@ -1656,6 +1660,47 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 
 	profile.Mark(Lap::State);
+	// What the vertex stage reads that the GPU writes.
+	if (Sync::OrdersVertices()) {
+		using Why = Sync::VertexWhy;
+		uint64_t   mark = 0;
+		Why        why  = Why::Range;
+		const auto take = [&](uint64_t m, Why w) {
+			if (m > mark) {
+				mark = m;
+				why  = w;
+			}
+		};
+		if (vertex_bind.memory_mark == UINT64_MAX) {
+			take(Sync::MemoryMark(), Why::Pointer);
+		} else {
+			take(vertex_bind.memory_mark, Why::Range);
+		}
+		if (mesh) {
+			take(Sync::MemoryMark(), Why::Mesh); // its indices come through a pointer, its arguments from a kernel
+		}
+		if (vertex_bind.has_images) {
+			take(std::max(Sync::BlitMark(), vertex_bind.reads_images ? vertex_bind.images_mark : 0), Why::Image);
+		}
+		for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
+			if (key.buffers[b].used != 0) {
+				take(Sync::WriteMark(vertex_views[b].address, vertex_views[b].ref.size), Why::Input);
+			}
+		}
+		if (!mesh && indexed) {
+			const bool     from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
+			const uint64_t count     = from_base ? args.index_buffer_size : args.index_count;
+			take(Sync::WriteMark(from_base ? args.index_base_addr : args.index_addr, count * 4u), Why::Index);
+		}
+		if (indirect) {
+			take(Sync::WriteMark(args.args_addr, uint64_t {args.max_count} * args.stride + 20u), Why::Arguments);
+		}
+		// Its own stores: behind everything that may read or write there.
+		if (vertex_bind.writes_memory || vertex_bind.unknown_access) {
+			take(UINT64_MAX, Why::Store);
+		}
+		Sync::VertexNeeds(encoder, mark, why);
+	}
 	// Arguments.
 	ApplyStage(encoder, mesh ? EncoderStage::Mesh : EncoderStage::Vertex, vertex_bind);
 	if (pixel_module != nullptr) {
