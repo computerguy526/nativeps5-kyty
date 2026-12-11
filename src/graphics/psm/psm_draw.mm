@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
@@ -390,12 +391,6 @@ int64_t           FixedWaitMs() {
 	    Settings::DrawWaitMs(std::getenv("NPS5_PSM_PIPE_WAIT_MS"), std::getenv("KYTY_PIPELINE_SKIP"),
 	                         std::getenv("KYTY_PIPELINE_TAKE_TIMEOUT_MS"));
 	return ms;
-}
-
-// NPS5_PSM_PIPE_WAIT_MS=-1 (the test suites): draws wait for what they can do without, too.
-bool WaitsForSpare() {
-	static const bool waits = EnvInt("NPS5_PSM_PIPE_WAIT_MS", 0) < 0;
-	return waits;
 }
 
 PipelineBudget& Budget() {
@@ -1495,7 +1490,7 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 		// The twin with the mip statistics has its depth test before the shader: what it discards would leave its depth.
 		const bool may_count = !((pixel_info.ps_pixel_kill_enable || ctx.GetShaderRegisters().AlphaToMask()) &&
 		                         ShaderRecompiler::DrawWritesDepthOrStencil(ctx));
-		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor, may_count, WaitsForSpare(), job.counting);
+		pixel = GetProgram(pixel_params, pixel_info, job.pixel_prep, push_cursor, may_count, LodStats::Waits(), job.counting);
 		if (pixel == nullptr) {
 			counts.unsupported++;
 			return Prepared::Done;
@@ -1682,7 +1677,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		pixel_module = module;
 		if (job.counting != nullptr) {
 			auto* twin = Module(*job.counting, ShaderFlagNone, missing, true);
-			if (WaitsForSpare()) {
+			if (LodStats::Waits()) {
 				(void)WaitModule(twin, -1);
 			}
 			if (twin->state.load(std::memory_order_acquire) == ShaderState::Ready && SameArguments(twin->refl, module->refl)) {
@@ -2132,8 +2127,8 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (counting_module != nullptr) {
 		set_formats(active.formats);
 		key.fragment_key = counting_module->key;
-		id<MTLRenderPipelineState> counts = WaitsForSpare() ? nil : SparePipeline(key, vertex_module, counting_module);
-		if (counts != nil || WaitsForSpare()) {
+		id<MTLRenderPipelineState> counts = LodStats::Waits() ? nil : SparePipeline(key, vertex_module, counting_module);
+		if (counts != nil || LodStats::Waits()) {
 			pixel_module = counting_module;
 			pipeline     = counts; // (NPS5_PSM_APART has the plain one's)
 		} else {

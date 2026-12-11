@@ -162,6 +162,9 @@ private:
 // not built yet uses the plain one as well, and is not noted: the reports of all the others go on.)
 [[nodiscard]] bool Counting() noexcept;
 void               NoteLeftOut() noexcept;
+// NPS5_PSM_LODSTATS_WAIT=1 (off): draws wait for their counting program, and the first one for those of a list. (The
+// test suites' NPS5_PSM_PIPE_WAIT_MS=-1 too.)
+[[nodiscard]] bool Waits() noexcept;
 [[nodiscard]] bool CountClamped() noexcept; // KYTY_LOD_STATS_COUNT (read once)
 // The counters of the draw being recorded: CounterBytes at this GPU address.
 [[nodiscard]] uint64_t CounterAddress();
