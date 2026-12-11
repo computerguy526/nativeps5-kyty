@@ -193,12 +193,19 @@ int main() {
 	// where it shows
 	CHECK(PlaceOf(false, true, false, false) == Place::Centre);
 	CHECK(PlaceOf(false, true, true, true) == Place::Centre);
-	CHECK(PlaceOf(true, true, true, false) == Place::Corner);
+	// The game has shown frames (empty ones, before its first draw) while the prepare still holds it: the middle, not the corner.
+	CHECK(PlaceOf(true, true, true, false) == Place::Centre);
+	CHECK(PlaceOf(true, true, false, false) == Place::Centre);
+	CHECK(PlaceOf(true, true, true, true) == Place::Centre);
 	CHECK(PlaceOf(true, false, true, false) == Place::Corner);
 	CHECK(PlaceOf(true, false, false, true) == Place::Corner);
 	CHECK(PlaceOf(true, false, false, false) == Place::None);
 	CHECK(PlaceOf(false, false, false, false) == Place::None);
 	CHECK(PlaceOf(false, false, true, false) == Place::Corner);
+	// The limit of the hold: the middle says so for a while, then the corner takes over.
+	CHECK(!GaveUpNotice(0, 5000));
+	CHECK(GaveUpNotice(1000, 1000) && GaveUpNotice(1000, 1000 + kGaveUpNoticeMs - 1));
+	CHECK(!GaveUpNotice(1000, 1000 + kGaveUpNoticeMs) && !GaveUpNotice(5000, 4000));
 
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
