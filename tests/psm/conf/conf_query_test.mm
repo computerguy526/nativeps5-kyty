@@ -6,10 +6,13 @@
 #include "conf/conf_case.h"
 
 #include <cstdlib>
+#include <vector>
 using namespace Conf;
 
 static const bool g_env = [] {
 	setenv("NPS5_PSM_QUERY_ORDER", "1", 0);
+	setenv("NPS5_PSM_THREADS", "2", 0);
+	setenv("NPS5_PSM_OWNER_CHECK", "2", 0); // the process ends where the packets' thread touches what the stage uses
 	return true;
 }();
 
@@ -120,41 +123,60 @@ PSM_TEST(query_answers_alone) {
 	PSM_EQ(Visible(out), Queries);
 }
 
-// Draws between the queries: the events do not wait for the thread that records those (NPS5_PSM_THREADS=2). Passes begin
-// and end meanwhile. Each answer is given many times over: what it touches must not be the other thread's.
+// A level's frame: each query is cleared, then its boxes are drawn between its two counters, with other draws, labels
+// and submits nobody waits for in between, and the clears and counters of other queries. Some queries are cleared and
+// not asked. Run with NPS5_PSM_THREADS=2 NPS5_PSM_OWNER_CHECK=2 it dies where the packets' thread touches what the draw
+// stage is using.
 PSM_TEST(query_answers_between_draws) {
 	CONF_START();
-	const uint64_t blocks = Alloc(Queries * Block, 256), v = Quad(-1, -1, 1, 1), w = Alloc(6 * 32, 256);
-	const auto     t = NewTarget(64, 64), other = NewTarget(64, 64);
-	for (uint32_t round = 0; round < 6; round++) {
-		Cmd c = Begin(t);
-		c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(v, 4, 48, F32_UINT)), W(BufferSharp(w, 4, 48, F32_UINT)), {0u}}), 64, 1, 1, 1);
-		c.Dispatch(1, 1, 1);
-		c.Barrier();
-		for (uint32_t q = 0; q < Queries; q++) Clear(c, blocks + q * Block);
-		const auto draws = [&](uint32_t q) {
-			c.DrawDefaults();
-			c.Viewport(64, 64);
-			c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
-			for (uint32_t i = 0; i < 6; i++) {
-				c.Color(0, (q + i) % 2u == 0 ? other : t);
-				c.Vs(CONF_VS(vs_pull), VertexSharp(w, 6));
-				c.Ps(CONF_PS(ps_color), W({0.0f, 1.0f, 0.0f, 1.0f}));
-				c.DrawAuto(6);
+	uint32_t   state = 0x1234567u;
+	const auto rng   = [&](uint32_t n) {
+		state ^= state << 13u;
+		state ^= state >> 17u;
+		state ^= state << 5u;
+		return state % n;
+	};
+	const uint64_t blocks = Alloc(Queries * Block, 256);
+	const uint64_t label  = Alloc(8, 8);
+	const auto     t = NewTarget(64, 64), u = NewTarget(64, 64);
+	Cmd            c = Begin(t);
+	struct Expect { uint64_t out; uint32_t visible; };
+	std::vector<Expect> expects;
+	const auto draws = [&] {
+		for (uint32_t i = rng(5); i != 0; i--) Fill(c, {{float(rng(256)) / 255.0f, 0.5f, 0.25f, 1}});
+	};
+	for (uint32_t frame = 0; frame < 24; frame++) {
+		struct Step { uint8_t step; bool asked; };
+		std::vector<Step> steps(Queries);
+		for (auto& s : steps) s = {0, rng(8) != 0};
+		uint32_t left = Queries, visible = 0;
+		for (const auto& s : steps) visible += s.asked ? 1u : 0u;
+		while (left != 0) {
+			const uint32_t q = rng(Queries);
+			auto&          s = steps[q];
+			if (s.step == 3) continue;
+			const uint64_t block = blocks + q * Block;
+			if (s.step == 0) Clear(c, block);
+			else if (s.asked) Counters(c, s.step == 1 ? block : block + 8);
+			s.step++;
+			if (s.step == 3) left--;
+			draws();
+			switch (rng(40)) {
+				case 0: c.Label(label, frame * 1000u + q + 1u); break;
+				case 1: // a submit nobody waits for
+					c.Label(label, frame * 1000u + q + 1u);
+					Submit(c.w);
+					c = Begin(t);
+					break;
+				case 2: c.Barrier(); c.Color(0, u); break;
+				case 3: c.Barrier(); c.Color(0, t); break;
+				default: break;
 			}
-		};
-		for (uint32_t q = 0; q < Queries; q++) {
-			draws(q);
-			for (int i = 0; i < 100; i++) Counters(c, blocks + q * Block);
-			draws(q);
-			for (int i = 0; i < 100; i++) Counters(c, blocks + q * Block + 8);
 		}
-		const uint64_t out = Read(c, blocks);
-		PSM_CHECK(SubmitAndWait(c.w));
-		PSM_EQ(Visible(out), Queries);
-		Cmd d;
-		EXPECT_ALL(Render(d, t, "query_between_draws"), {{0, 1, 0, 1}});
+		expects.push_back({Read(c, blocks), visible});
 	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	for (const auto& e : expects) PSM_EQ(Visible(e.out), e.visible);
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

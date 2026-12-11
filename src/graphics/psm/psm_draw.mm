@@ -2029,6 +2029,10 @@ DrawStage* Stage() {
 			                   []() -> uint64_t {
 				                   return StageQueue::OnStage() ? Stage()->recording : UINT64_MAX;
 			                   });
+			if (const auto check = EnvInt("NPS5_PSM_OWNER_CHECK", 0); check != 0) {
+				g_owner_check.fatal = check >= 2;
+				g_owner_check.queue = &stage->queue;
+			}
 			PSM_LOG("threads: draws are recorded on a second thread%s",
 			        stage->labels ? ", labels do not wait for them" : "");
 		}

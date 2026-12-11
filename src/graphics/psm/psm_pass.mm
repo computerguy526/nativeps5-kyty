@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 
@@ -640,6 +641,7 @@ static_assert(sizeof(kEndNames) / sizeof(kEndNames[0]) == static_cast<size_t>(En
 } // namespace
 
 const ActivePass& BeginOrContinue(const PassInfo& pass) {
+	CheckOwner("BeginOrContinue");
 	if (g_pass.open) {
 		EndReason why = EndReason::Targets;
 		if (CanContinue(pass, why)) {
@@ -699,6 +701,7 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 }
 
 void EndPass(EndReason reason) {
+	CheckOwner("EndPass");
 	if (!g_pass.open) {
 		g_pending_reason = EndReason::Other;
 		return;

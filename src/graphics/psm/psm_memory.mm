@@ -18,6 +18,7 @@
 
 #include "common/guestAddress.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_stage.h"
 
 #ifndef PSM_MEMORY_TESTS
 #include "common/virtualMemory.h"
@@ -1356,6 +1357,7 @@ BufferRef Null() {
 // === uploads =====================================================================================
 
 UploadRef Alloc(uint64_t size, uint64_t align) {
+	CheckOwner("Memory::Alloc");
 	if (size == 0) size = 4;
 	uint64_t at = Up(g_chunk_used, align);
 	if (g_chunk.buffer == nil || at + size > g_chunk.size) {
@@ -1374,6 +1376,7 @@ UploadRef Alloc(uint64_t size, uint64_t align) {
 }
 
 UploadRef Upload(const void* data, uint64_t size, uint64_t align) {
+	CheckOwner("Memory::Upload");
 	const auto ref = Alloc(size, align);
 	if (ref.cpu != nullptr && size != 0) std::memcpy(ref.cpu, data, size);
 	return ref;
