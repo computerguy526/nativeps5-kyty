@@ -160,10 +160,11 @@ PSM_TEST(play_is_one_word) {
 	// What somebody set stays, but not what makes it safe.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"},
 	                 {"NPS5_PSM_LIST", "0"},
+	                 {"NPS5_PSM_FLIP_NOW", "0"},
 	                 {"NPS5_PSM_LINK", ""},
 	                 {"NPS5_PSM_GUARD_ON", "0"},
 	                 {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}}));
-	PSM_CHECK(env["NPS5_PSM_LIST"] == "0" && env["NPS5_PSM_LINK"] == "1");
+	PSM_CHECK(env["NPS5_PSM_LIST"] == "0" && env["NPS5_PSM_FLIP_NOW"] == "0" && env["NPS5_PSM_LINK"] == "1");
 	PSM_CHECK(env["NPS5_PSM_GUARD_ON"] == "1" && env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
 	// A title's own, by either name of it; a word of the profile's goes first.
 	for (const char* name: {"NPS5_TITLE_ID", "ASTROHYBRID_CACHE_TITLE_ID"}) {

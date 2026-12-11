@@ -190,6 +190,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_BINDLESS", "profile"}, // where the profile has KYTY_BINDLESS=1
     {"NPS5_PSM_LIST", "1"},           // the launcher's shader list
     {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
+    {"NPS5_PSM_FLIP_NOW", "1"},       // even motion: the game hears of each frame when it is done (FLUSH_HOLD: later)
 };
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {
