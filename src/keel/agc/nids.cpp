@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "keel/agc/nids.h"
+
+#include "keel/agc/agc.h"
+#include "keel/agc/shadow.h"
+
+#include "graphics/shader/shader.h" // complete ShaderRegister for the argument conversion
+#include "libs/agc.h" // Kyty's functions: the reference the shadow mode compares with
+
+#include <cstdlib>
+#include <cstring>
+
+namespace Keel::Agc {
+
+namespace K = ::Keel::Agc;
+namespace Y = ::Libs::Graphics::Gen5;
+
+namespace {
+
+struct Entry {
+	const char* function;
+	const void* keel;
+	const void* shadow;
+};
+
+#define KEEL_AGC_FN(n) \
+	{#n, reinterpret_cast<const void*>(&K::n), reinterpret_cast<const void*>(Shadow::MakeShadow<&K::n, &Y::n>())},
+const Entry g_entries[] = {
+#include "keel/agc/functions.inc"
+};
+#undef KEEL_AGC_FN
+
+const NotPorted g_not_ported[] = {
+    {"AgcInit", "stores the register-defaults version that the command processor reads (AgcContextClearDefaults)"},
+    {"AgcGetRegisterDefaults2", "builds the defaults tables in guest memory once per version; shares state with the command processor"},
+    {"AgcGetRegisterDefaults2Internal", "as AgcGetRegisterDefaults2"},
+    {"AgcCreateShader", "registers the shader's user data with the shader recompiler (ShaderMapUserData) and the UE5 warm list"},
+    {"AgcGetFusedShaderSize", "shader family: not ported yet (pure on Shader structs; see the hand-back list)"},
+    {"AgcFuseShaderHalves", "shader family: not ported yet"},
+    {"AgcFuseShaderHalves_0200", "shader family: not ported yet"},
+    {"AgcCreatePrimState", "shader family: not ported yet"},
+    {"AgcUpdatePrimState", "shader family: not ported yet"},
+    {"AgcCreateInterpolantMapping", "shader family: not ported yet"},
+    {"AgcCreateInterpolantMapping2", "shader family: not ported yet"},
+    {"AgcSuspendPoint", "frame boundary: tells the GPU thread the frame is done (GetGpu().Done()) and runs the measurement doses"},
+    {"AgcDriverSubmitDcb", "queues the command buffer on the command processor"},
+    {"AgcDriverSubmitAcb", "queues the compute command buffer on the command processor"},
+    {"AgcDriverSetTFRing", "writes the tessellation driver state that the command processor reads"},
+    {"AgcDriverSetHsOffchipParam", "writes the tessellation driver state that the command processor reads"},
+    {"AgcDriverGetEqContextId", "reads a kernel event (LibKernel::EventQueue::KernelEvent) owned by the runtime"},
+    {"BridgeAgcDriverAddEqEvent", "bridge function: event queue handles belong to the host runtime"},
+    {"BridgeAgcDriverDeleteEqEvent", "bridge function: event queue handles belong to the host runtime"},
+};
+
+const Entry* Find(const char* function) {
+	for (const auto& e: g_entries) {
+		if (std::strcmp(e.function, function) == 0) {
+			return &e;
+		}
+	}
+	return nullptr;
+}
+
+} // namespace
+
+Mode ModeFromEnvironment() {
+	const char* v = std::getenv("KEEL_AGC");
+	if (v == nullptr) return Mode::Kyty;
+	if (std::strcmp(v, "1") == 0) return Mode::Keel;
+	if (std::strcmp(v, "2") == 0) return Mode::Shadow;
+	return Mode::Kyty;
+}
+
+const void* Resolve(const char* function, Mode mode) {
+	if (mode == Mode::Kyty || function == nullptr) return nullptr;
+	const auto* e = Find(function);
+	if (e == nullptr) return nullptr;
+	return mode == Mode::Keel ? e->keel : e->shadow;
+}
+
+const NotPorted* NotPortedList(size_t* count) {
+	*count = sizeof(g_not_ported) / sizeof(g_not_ported[0]);
+	return g_not_ported;
+}
+
+bool IsPorted(const char* function) {
+	return Find(function) != nullptr;
+}
+
+} // namespace Keel::Agc
