@@ -179,7 +179,9 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 	const auto                 begin = NowNs();
 	NSError*                   error = nil;
 	id<MTLRenderPipelineState> pipeline = nil;
-	if (key.mesh != 0) {
+	const char* const          problem  = Cache::BlendProblem(key);
+	if (problem != nullptr) { // (Metal would end the process)
+	} else if (key.mesh != 0) {
 		auto* d                     = [MTLMeshRenderPipelineDescriptor new];
 		d.meshFunction              = vertex;
 		d.fragmentFunction          = fragment != nil ? fragment : EmptyFragment();
@@ -250,7 +252,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), key.color_format[0],
 			        key.depth_format, key.samples,
-			        error != nil ? error.localizedDescription.UTF8String : "?");
+			        problem != nullptr ? problem : error != nil ? error.localizedDescription.UTF8String : "?");
 		}
 		const bool mesh_size = key.mesh != 0 && [error.localizedDescription containsString:@"mesh size"];
 		if (mesh_size || (key.mesh != 0 && [error.localizedDescription containsString:@"hreadgroup memory size"])) {

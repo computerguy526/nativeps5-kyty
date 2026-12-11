@@ -80,8 +80,28 @@ inline void SettleVertexInput(PipelineKey& key, uint32_t attributes) {
 	}
 }
 
-// Why Metal would not take a key's vertex input (it ends the process); null: it would.
+// Why Metal would not take a key's blending (it ends the process); null: it would. One colour target only
+// blends with two sources: a draw that does cannot be in a pass with more of them.
+[[nodiscard]] inline const char* BlendProblem(const PipelineKey& key) {
+	uint32_t colours = 0;
+	bool     two     = false;
+	for (uint32_t i = 0; i < 8; i++) {
+		if (key.color_format[i] == 0) {
+			continue;
+		}
+		colours++;
+		const auto& b      = key.blend[i];
+		const auto  second = [](uint8_t factor) { return factor >= 15 && factor <= 18; }; // MTLBlendFactorSource1Color ...
+		two |= key.fragment_key != 0 && b.enable != 0 && b.write_mask != 0 && (second(b.src) || second(b.dst) || second(b.asrc) || second(b.adst));
+	}
+	return two && colours > 1 ? "two blend sources with several colour targets" : nullptr;
+}
+
+// Why Metal would not take a key's blending or vertex input (it ends the process); null: it would.
 [[nodiscard]] inline const char* KeyProblem(const PipelineKey& key) {
+	if (const char* problem = BlendProblem(key); problem != nullptr) {
+		return problem;
+	}
 	for (uint32_t i = 0; key.mesh == 0 && i < PipelineKey::MaxAttributes; i++) {
 		const auto& a = key.attributes[i];
 		if (a.format == 0) {

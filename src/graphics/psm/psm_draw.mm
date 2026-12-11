@@ -9,6 +9,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
@@ -1851,17 +1852,23 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	id<MTLRenderPipelineState> pipeline = nil;
 	// In a pass with more targets than its own, which asks for another pipeline: while that one is not built and
 	// the one for its own targets is (a list has it), it takes a pass of its own instead of waiting. The same if
-	// Metal has no pipeline for the larger set. NPS5_PSM_APART=1 (off).
+	// Metal has no pipeline for the larger set. NPS5_PSM_APART=1 (off). Always: a draw that blends with two
+	// sources, where that pass has several colour targets (Metal ends the process at such a pipeline).
 	static const bool apart = EnvBool("NPS5_PSM_APART", false);
-	if (apart && encoder != nil && !pass.no_targets &&
+	if ((apart || job.pixel_info.dual_source_blending) && encoder != nil && !pass.no_targets &&
 	    (active.color_mask != pass.color_mask || active.has_depth != pass.depth.bound || active.has_stencil != pass.depth.has_stencil)) {
-		pipeline = pipeline_of(active.formats, 0, state);
-		if (pipeline == nil) [[unlikely]] {
-			set_formats(pass.formats);
-			if (state == PipelineState::Failed || RenderPipelineBuilt(key)) {
-				encoder = BeginApart(pass).encoder; // (`active` is that pass now)
-				d.counters.apart++;
+		set_formats(active.formats);
+		bool leave = Cache::BlendProblem(key) != nullptr;
+		if (apart && !leave) {
+			pipeline = pipeline_of(active.formats, 0, state);
+			if (pipeline == nil) [[unlikely]] {
+				set_formats(pass.formats);
+				leave = state == PipelineState::Failed || RenderPipelineBuilt(key);
 			}
+		}
+		if (leave) {
+			encoder = BeginApart(pass).encoder; // (`active` is that pass now)
+			d.counters.apart++;
 		}
 	}
 	if (encoder == nil) {

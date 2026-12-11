@@ -119,12 +119,12 @@ int main(int argc, char** argv) {
 	}
 	const auto list = load();
 	if (!Cache::WriteRecords(out + "/list.psm", list.records)) return 2;
-	Cache::Records own;
+	Cache::Records alone;
 	for (const auto& item: list.records.order) {
-		if (!item.pipeline) (void)own.Add(list.records.shaders[item.index]);
-		else if (item.index < list.own) (void)own.Add(list.records.pipelines[item.index]);
+		if (!item.pipeline) (void)alone.Add(list.records.shaders[item.index]);
+		else if (item.index < list.own) (void)alone.Add(list.records.pipelines[item.index]);
 	}
-	if (!Cache::WriteRecords(out + "/own.psm", own)) return 2;
+	if (!Cache::WriteRecords(out + "/own.psm", alone)) return 2;
 	if (std::FILE* file = std::fopen((out + "/left_out.tsv").c_str(), "w"); file != nullptr) {
 		for (const auto& line: list.left_out) std::fprintf(file, "%s\n", line.c_str());
 		std::fclose(file);

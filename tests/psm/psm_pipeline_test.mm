@@ -38,6 +38,8 @@ struct FIn { float4 c [[user(locn0)]]; };
 fragment float4 fs(FIn in [[stage_in]]) { return in.c; }
 struct FIn2 { float4 c [[user(locn0)]]; float4 d [[user(locn5)]]; };
 fragment float4 fs_missing(FIn2 in [[stage_in]]) { return in.c + in.d; }
+struct FOut2 { float4 a [[color(0), index(0)]]; float4 b [[color(0), index(1)]]; };
+fragment FOut2 fs_two(FIn in [[stage_in]]) { return {in.c, in.c}; }
 struct VIn { float2 p [[attribute(3)]]; };
 vertex VOut vs_in(VIn in [[stage_in]]) { VOut o; o.pos = float4(in.p, 0.5, 1); o.c = float4(0, 1, 0, 1); return o; }
 )";
@@ -169,6 +171,23 @@ PSM_TEST(pipeline_missing_input_fails) {
 	PSM_CHECK(GetRenderPipeline(BaseKey(1, 5), vs, fs, -1, state) == nil);
 	PSM_CHECK(state == PipelineState::Failed);
 	PSM_CHECK(GetPipelineCounters().failed >= 1);
+}
+
+// Two blend sources with two colour targets: Metal would end the process; it is refused.
+PSM_TEST(pipeline_of_two_sources_has_one_target) {
+	auto*       vs  = MakeModule(@"vs", ShaderType::Vertex, 1);
+	auto*       fs  = MakeModule(@"fs_two", ShaderType::Pixel, 6);
+	PipelineKey key = BaseKey(1, 6);
+	HW::BlendControl blend;
+	blend.color_srcblend       = 1;
+	blend.color_destblend      = 15; // the second source's colour
+	blend.separate_alpha_blend = false;
+	SetBlend(key.blend[0], blend, true);
+	PipelineState state = PipelineState::Pending;
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) != nil);
+	key.color_format[1] = MTLPixelFormatRGBA16Float;
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) == nil);
+	PSM_CHECK(state == PipelineState::Failed);
 }
 
 PSM_TEST(pipeline_background) {

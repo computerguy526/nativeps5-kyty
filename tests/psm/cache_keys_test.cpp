@@ -243,6 +243,21 @@ PSM_TEST(keys_that_metal_would_not_take) {
 	key                      = SampleKey();
 	key.attributes[0].format = 200;
 	PSM_CHECK(KeyProblem(key) != nullptr);
+	// Two blend sources: with one colour target only.
+	for (uint8_t factor = 0; factor < 20; factor++) {
+		for (int place = 0; place < 4; place++) {
+			PipelineKey k {};
+			k.fragment_key    = 1;
+			k.color_format[0] = 70;
+			k.blend[0]        = {15, 1, 1, 0, 0, 1, 0, 0};
+			(place == 0 ? k.blend[0].src : place == 1 ? k.blend[0].dst : place == 2 ? k.blend[0].asrc : k.blend[0].adst) = factor;
+			PSM_CHECK(KeyProblem(k) == nullptr);
+			k.color_format[3] = 115; // (not written)
+			PSM_CHECK((KeyProblem(k) != nullptr) == (factor >= 15 && factor <= 18));
+			k.blend[0].enable = 0;
+			PSM_CHECK(KeyProblem(k) == nullptr);
+		}
+	}
 }
 
 PSM_TEST(state_words_round_trip) {

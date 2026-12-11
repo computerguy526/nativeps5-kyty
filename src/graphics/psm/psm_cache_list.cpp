@@ -370,7 +370,11 @@ size_t AddMergedPasses(Records& records, size_t listed) {
 			auto       record = records.pipelines[i];
 			const auto from   = records.usage.find(record.Key());
 			const auto levels = from != records.usage.end() ? from->second.levels : std::vector<std::string> {};
-			record.state      = EncodeState(WithTargets(keys[i], it->second));
+			const auto key    = WithTargets(keys[i], it->second);
+			if (BlendProblem(key) != nullptr) {
+				continue; // (such a draw leaves that pass)
+			}
+			record.state = EncodeState(key);
 			if (records.Add(record) && !levels.empty()) {
 				records.usage[record.Key()].levels = levels;
 			}

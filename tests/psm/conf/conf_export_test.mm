@@ -285,6 +285,43 @@ PSM_TEST(draws_with_fewer_targets) {
 	}
 }
 
+// A draw that blends with two sources between draws with two colour targets: Metal ends the process at a pipeline that
+// does with both attached, so it leaves their pass.
+PSM_TEST(draw_with_two_sources_between_two_targets) {
+	CONF_START();
+	const auto a = NewTarget(N, N), b = NewTarget(N, N);
+	Cmd        c;
+	const auto both = [&](V4f first, V4f second) {
+		c.DrawDefaults();
+		c.Viewport(N, N);
+		c.Color(0, a);
+		c.Color(1, b);
+		c.Cx(Pm4::CB_TARGET_MASK, 0xffu);
+		c.Vs(CONF_VS(vs_full), W({0.0f}));
+		c.Ps(CONF_PS(ps_mrt2), W({first.v[0], first.v[1], first.v[2], first.v[3], second.v[0], second.v[1], second.v[2], second.v[3]}));
+	};
+	for (int frame = 0; frame < 3; frame++) { // (from the second one on a pass may begin with the next one's targets)
+		both({{0.5f, 0.5f, 0.5f, 1}}, {{0, 0, 1, 1}});
+		c.DrawAuto(3);
+		c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+		c.Cx(Pm4::CB_BLEND0_CONTROL, 1u | (15u << 8u) | (1u << 30u)); // what is there times the second source, and the first
+		c.Ps(CONF_PS(ps_mrt2), W({0.25f, 0, 0.125f, 0, 0.5f, 1, 0, 1}));
+		c.Scissor(0, 0, N, N / 2);
+		c.DrawAuto(3);
+		both({{1, 0, 0, 1}}, {{0, 1, 0, 1}});
+		c.Scissor(0, N * 3 / 4, N, N / 4);
+		c.DrawAuto(3);
+	}
+	const uint64_t oa = CopyOut(c, a), ob = CopyOut(c, b);
+	PSM_CHECK(SubmitAndWait(c.w));
+	const auto ia = Fetch(oa, N, N, "two_sources_0"), ib = Fetch(ob, N, N, "two_sources_1");
+	EXPECT_RECT(ia, 0, 0, N, N / 2, {{0.5f, 0.5f, 0.125f, 1}});
+	EXPECT_RECT(ia, 0, N / 2, N, N * 3 / 4, {{0.5f, 0.5f, 0.5f, 1}});
+	EXPECT_RECT(ia, 0, N * 3 / 4, N, N, {{1, 0, 0, 1}});
+	EXPECT_RECT(ib, 0, 0, N, N * 3 / 4, {{0, 0, 1, 1}});
+	EXPECT_RECT(ib, 0, N * 3 / 4, N, N, {{0, 1, 0, 1}});
+}
+
 // An engine's frame lays its images out anew: where the compression data of one is, another frame has a small image. A
 // fill of the compression data is that image's clear, not a fill of the small image.
 PSM_TEST(image_clear_in_metadata_over_an_image) {
