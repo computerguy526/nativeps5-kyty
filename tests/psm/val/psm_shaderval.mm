@@ -511,6 +511,8 @@ struct Mt {
 struct NewProgram {
 	double                     ms = 0; // the last run, GPU
 	bool                       timed = false;
+	uint32_t                   layers = 1, order = 0; // timed, pixel
+	bool                       early = false, no_discard = false, never = false; // timed, pixel: what the text is made to do
 	std::string                sink; // timed: the pixel function
 	Mt&                        mt;
 	const Iface&               f;
@@ -544,6 +546,15 @@ struct NewProgram {
 	bool Build(const std::vector<uint32_t>& pass_vertex, uint32_t capture_stride) {
 		stride             = capture_stride;
 		NSError*        e  = nil;
+		if (timed && f.model == 4) {
+			const auto all = [&](const std::string& from, const std::string& to) {
+				for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) msl.replace(at, from.size(), to);
+			};
+			if (!early) all("[[ early_fragment_tests ]] ", "");
+			if (no_discard) all("discard_fragment();", ";");
+			// (The shader can discard and never does.)
+			if (never) all("discard_fragment();", msl.find("& vsharp [[buffer(1)]]") != std::string::npos ? "if (vsharp._m0[31] == 3735928559u) discard_fragment();" : ";");
+		}
 		if (timed && f.model == 0) {
 			// Only timed, so the game's own text (nothing is stored): every vertex ends up at one point, so
 			// that no triangle is clipped or drawn, and a pixel function reads all outputs and the position.
@@ -589,11 +600,11 @@ struct NewProgram {
 				v.attributes[a].bufferIndex = Psm::VertexBufferTop;
 				v.attributes[a].offset      = a * 16;
 			}
-			for (const auto& o: f.outputs) d.colorAttachments[o.location].pixelFormat = MTLPixelFormatRGBA32Float;
-			const bool depth = f.writes_depth || f.outputs.empty(); // (nothing but discards to see)
+			for (const auto& o: f.outputs) d.colorAttachments[o.location].pixelFormat = timed ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+			const bool depth = timed || f.writes_depth || f.outputs.empty(); // (nothing but discards to see)
 			if (depth) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
 			MTLDepthStencilDescriptor* sd = [MTLDepthStencilDescriptor new];
-			sd.depthCompareFunction       = MTLCompareFunctionAlways;
+			sd.depthCompareFunction       = timed ? MTLCompareFunctionLess : MTLCompareFunctionAlways;
 			sd.depthWriteEnabled          = depth;
 			dss                           = [mt.dev newDepthStencilStateWithDescriptor:sd];
 		} else {
@@ -718,7 +729,8 @@ struct NewProgram {
 				MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor new];
 				float                    clear;
 				std::memcpy(&clear, &ClearBits, 4);
-				MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:Size height:Size mipmapped:NO];
+				const uint32_t        area = timed && f.model == 4 ? 512 : Size;
+				MTLTextureDescriptor* td   = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:timed && f.model == 4 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float width:area height:area mipmapped:NO];
 				td.usage                 = MTLTextureUsageRenderTarget;
 				td.storageMode           = MTLStorageModePrivate;
 				if (f.model == 4) {
@@ -730,13 +742,13 @@ struct NewProgram {
 						rp.colorAttachments[o.location].storeAction = MTLStoreActionStore;
 						rp.colorAttachments[o.location].clearColor  = MTLClearColorMake(clear, clear, clear, clear);
 					}
-					if (f.writes_depth || f.outputs.empty()) {
+					if (timed || f.writes_depth || f.outputs.empty()) {
 						td.pixelFormat                  = MTLPixelFormatDepth32Float;
 						depth                           = [mt.dev newTextureWithDescriptor:td];
 						rp.depthAttachment.texture      = depth;
 						rp.depthAttachment.loadAction   = MTLLoadActionClear;
 						rp.depthAttachment.storeAction  = MTLStoreActionStore;
-						rp.depthAttachment.clearDepth   = 0;
+						rp.depthAttachment.clearDepth   = timed ? 1 : 0;
 					}
 				} else {
 					td.pixelFormat                     = MTLPixelFormatRGBA8Unorm;
@@ -756,7 +768,14 @@ struct NewProgram {
 					[e setViewport:(MTLViewport) {0, double(Size), double(Size), -double(Size), 0, 1}];
 					[e setFrontFacingWinding:MTLWindingCounterClockwise];
 					if (probe) [e setScissorRect:(MTLScissorRect) {0, 0, g_probe_size, g_probe_size}];
-					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+					// Timed: opaque layers over each other, the nearest first (order 0) or last.
+					for (uint32_t layer = 0; layer < (timed ? layers : 1u); layer++) {
+						if (timed) {
+							const double z = 0.1 + 0.8 * double(order == 0 ? layer : layers - 1 - layer) / double(layers);
+							[e setViewport:(MTLViewport) {0, double(area), double(area), -double(area), z, z}];
+						}
+						[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+					}
 				} else {
 					[e setVertexBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
 					[e setVertexBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
@@ -775,10 +794,11 @@ struct NewProgram {
 				             toBuffer:b destinationOffset:0 destinationBytesPerRow:w * texel destinationBytesPerImage:size_t(w) * h * texel];
 				backs.push_back({name, b});
 			};
-			for (auto& [k, x]: colors) want("mrt" + std::to_string(k), x, Size, Size, 1, 16);
-			if (depth != nil) want("depth", depth, Size, Size, 1, 4);
+			const bool drawn = timed && f.model == 4; // (nothing to compare)
+			for (auto& [k, x]: colors) if (!drawn) want("mrt" + std::to_string(k), x, Size, Size, 1, 16);
+			if (depth != nil && !drawn) want("depth", depth, Size, Size, 1, 4);
 			for (const auto& [s, t]: in.textures) {
-				if (t.storage) want("image" + std::to_string(s.first) + "." + std::to_string(s.second), texs[s], t.w, t.h, t.d, 16);
+				if (t.storage && !drawn) want("image" + std::to_string(s.first) + "." + std::to_string(s.second), texs[s], t.w, t.h, t.d, 16);
 			}
 			[blit endEncoding];
 			dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -841,7 +861,7 @@ int main(int argc, char** argv) {
 	std::string              inputs_dir;
 	bool                     probe_only = false;
 	Watch                    watch; // --watch: triage of one compute module
-	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget, vtime = 0;
+	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget, vtime = 0, overdraw = 0;
 	Mt                       mt;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
@@ -866,6 +886,7 @@ int main(int argc, char** argv) {
 		else if (a == "--inputs") inputs_dir = next(); // captured inputs: <dir>/<module>.inp
 		else if (a == "--budget") budget = std::stoul(next());
 		else if (a == "--vtime") vtime = uint32_t(std::clamp(std::stoul(next()), 0ul, 40000ul)); // vertex: time with this many instances
+		else if (a == "--overdraw") overdraw = uint32_t(std::clamp(std::stoul(next()), 0ul, 16ul)); // pixel: time this many layers
 		else if (a == "--out") out_path = next();
 		else if (a.starts_with("--")) {
 			std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -1019,7 +1040,7 @@ int main(int argc, char** argv) {
 										if (differ++ == 0) er = rv, ep = pv;
 									}
 								}
-								if (differ != 0 || one != 0) std::printf("   #%u %%%u: both %u one-sided %u differ %u  R %08x %g  P %08x %g\n", watch.index[s], watch.ids[s], both, one, differ, er, double(std::bit_cast<float>(er)), ep, double(std::bit_cast<float>(ep)));
+								if (differ != 0 || one != 0 || std::getenv("WATCH_ALL") != nullptr) std::printf("   #%u %%%u: both %u one-sided %u differ %u  R %08x %g  P %08x %g\n", watch.index[s], watch.ids[s], both, one, differ, er, double(std::bit_cast<float>(er)), ep, double(std::bit_cast<float>(ep)));
 							}
 						}
 					}
@@ -1059,6 +1080,39 @@ int main(int argc, char** argv) {
 					             c.max_half_ulp, c.seen.size(), cleared, changed, unstable, ign.diff, c.where.c_str(), Hex(c.r).c_str(), Hex(c.p).c_str());
 				}
 			}
+		}
+		auto drawn = MakeInputs(f, profiles.empty() ? Profile::Signed : profiles.front(), 1);
+		if (overdraw != 0 && f.model == 4 && (inputs_dir.empty() || OverlayCaptured(ReadWords(inputs_dir + "/" + name + ".inp"), drawn))) {
+			// One layer / <overdraw> layers nearest first / nearest last: how the text is (tested late), without its
+			// discards, tested early, and the first one again.
+			if (!inflight.empty()) std::ofstream(inflight) << name << "\noverdraw\n";
+			Outputs     none;
+			std::string line = "{\"f\":\"" + name + "\",\"v\":\"OD\"";
+			std::vector<std::unique_ptr<NewProgram>> programs;
+			bool                                     fine = true;
+			for (int k = 0; fine && k < 5; k++) {
+				auto p        = std::make_unique<NewProgram>(mt, f);
+				p->timed      = true;
+				p->no_discard = k == 1;
+				p->early      = k == 2;
+				p->never      = k == 3;
+				fine          = p->Convert(original, flag_sets.front()) && p->Build(pass, 0);
+				if (!fine) skip("overdraw: " + p->error);
+				programs.push_back(std::move(p));
+			}
+			double low[5][3] = {{1e9, 1e9, 1e9}, {1e9, 1e9, 1e9}, {1e9, 1e9, 1e9}, {1e9, 1e9, 1e9}, {1e9, 1e9, 1e9}};
+			for (int round = 0; fine && round < 7; round++) {
+				for (int q = 0; fine && q < 15; q++) {
+					const int k = (q + round) % 5, how = q / 5;
+					programs[k]->layers = how == 0 ? 1 : overdraw;
+					programs[k]->order  = how == 2 ? 1 : 0;
+					fine                = programs[k]->Run(drawn, none);
+					low[k][how]         = std::min(low[k][how], programs[k]->ms);
+				}
+			}
+			const char* tags[5] = {"late", "nodiscard", "early", "never", "again"};
+			for (int k = 0; fine && k < 5; k++) line += ",\"" + std::string(tags[k]) + "\":[" + std::to_string(low[k][0]) + "," + std::to_string(low[k][1]) + "," + std::to_string(low[k][2]) + "]";
+			if (fine) std::fprintf(jf, "%s}\n", line.c_str());
 		}
 		auto timed = MakeInputs(f, profiles.empty() ? Profile::Signed : profiles.front(), 1);
 		if (vtime != 0 && f.model == 0 && (inputs_dir.empty() || OverlayCaptured(ReadWords(inputs_dir + "/" + name + ".inp"), timed))) {
