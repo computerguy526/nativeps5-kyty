@@ -229,10 +229,6 @@ int main() {
 		in.words.pacer = 1; in.words.limit_milli = 30000; // a numeric word still beats it
 		a = p.TickAndPublish(4.0, in);
 		CHECK(a.source == PaceSource::LimitMilli && std::fabs(a.throttle_s - 1.0 / 30.0) < 1e-9);
-		// the cell between the front end and the renderer
-		SetAutoPacerInterval(0.0333);
-		CHECK(AutoPacerInterval() == 0.0333);
-		SetAutoPacerInterval(0.0);
 	}
 	std::printf(g_fail == 0 ? "KeelPaceTests: ok\n" : "KeelPaceTests: %d FAILED\n", g_fail);
 	return g_fail == 0 ? 0 : 1;

@@ -1,4 +1,5 @@
 // KEEL_PACE=adaptive rate request (src/keel/host/rate.h): range from the interval, debounce and hold, release, panel limits.
+#include "graphics/psm/psm_pacing.h"
 #include "keel/host/rate.h"
 
 #include <cstdio>
@@ -72,6 +73,25 @@ int main() {
 		(void)c.Tick(0.0, 0.025, pro); (void)c.Tick(0.6, 0.025, pro);
 		(void)c.Tick(3.0, 0.025, fixed);
 		CHECK(c.Tick(5.1, 0.025, fixed) && !c.Current().set);
+	}
+	// ---- the auto pacer's interval never reaches the panel request: the interval psm sees (psm_pacing.h IntervalOf, what Present
+	//      hands to LinkClock::SetInterval) is the NUMERIC words only. KYTY_PACER=1 (auto) gives none, whatever the front end chose
+	//      (laptop pair keelpm 2026-12-11: letting it through made the pacer step its interval up in a loop).
+	{
+		using Libs::Graphics::Psm::Pacing::IntervalOf;
+		using Libs::Graphics::Psm::Pacing::Words;
+		for (int64_t autom : {0, 25000, 30000, 40000}) for (int64_t lim : {0, 20, 24}) {
+			Words w; w.pacer = 1; w.limit_milli = 0; w.auto_milli = static_cast<uint32_t>(autom); w.limit = lim == 0 ? 0 : 0;
+			CHECK(IntervalOf(w) == 0.0);                         // auto pacer: no interval on this side
+			RateController c;
+			for (int i = 0; i < 200; i++) (void)c.Tick(i * 0.1, IntervalOf(w), pro);
+			CHECK(c.Changes() == 0 && !c.Current().set);        // so no request to the panel
+		}
+		Words n; n.pacer = 0; n.limit_milli = 30000;             // a pinned numeric interval does reach it
+		RateController c2;
+		(void)c2.Tick(0.0, IntervalOf(n), pro); CHECK(c2.Tick(0.6, IntervalOf(n), pro) && std::fabs(c2.Current().preferred - 30.0f) < 0.01f);
+		Words f; f.pacer = 30;                                   // KYTY_PACER=30 is numeric too
+		CHECK(std::fabs(IntervalOf(f) - 1.0 / 30.0) < 1e-9);
 	}
 	std::printf(g_fail == 0 ? "KeelRateTests: ok\n" : "KeelRateTests: %d FAILED\n", g_fail);
 	return g_fail == 0 ? 0 : 1;
