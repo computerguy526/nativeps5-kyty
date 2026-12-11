@@ -182,6 +182,31 @@ PSM_TEST(stage_stops_with_work_left) {
 	PSM_EQ(c.runs, 5);
 }
 
+PSM_TEST(stage_says_who_touches_what_is_not_theirs) {
+	using namespace Libs::Graphics::Psm;
+	struct Ctx { std::atomic<bool> go {false}; } c;
+	StageQueue q(8, [](void* p, uint32_t) {
+		CheckOwner("the stage itself"); // never counts
+		while (!static_cast<Ctx*>(p)->go) std::this_thread::yield();
+	}, &c, "owner");
+	CheckOwner("off");
+	g_owner_check.queue = &q;
+	CheckOwner("nothing queued");
+	PSM_EQ(g_owner_check.found.load(), uint64_t {0});
+	(void)q.Reserve();
+	q.Publish();
+	CheckOwner("the producer while one runs");
+	PSM_EQ(g_owner_check.found.load(), uint64_t {1});
+	std::thread([] { CheckOwner("a thread that publishes nothing"); }).join();
+	PSM_EQ(g_owner_check.found.load(), uint64_t {1});
+	c.go = true;
+	q.Drain();
+	CheckOwner("drained");
+	PSM_EQ(g_owner_check.found.load(), uint64_t {1});
+	g_owner_check.queue = nullptr;
+	g_owner_check.found = 0;
+}
+
 namespace Flush = Libs::Graphics::Psm;
 using Flush::FlushAnswer;
 

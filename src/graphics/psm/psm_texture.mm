@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
@@ -1615,6 +1616,7 @@ static bool QuickBind() {
 }
 
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
+	CheckOwner("GetTexture");
 	auto& g = G();
 	const MayCommit commits;
 	ApplyUnmaps();

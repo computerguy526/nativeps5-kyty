@@ -19,6 +19,7 @@
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -658,6 +659,7 @@ void ShutdownDevice() {
 }
 
 id<MTLCommandBuffer> CommandBuffer() {
+	CheckOwner("CommandBuffer");
 	if (g.cb == nil) {
 		MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
 		desc.retainedReferences          = EnvBool("NPS5_PSM_RETAIN", true);
@@ -674,6 +676,7 @@ id<MTLCommandBuffer> CommandBuffer() {
 }
 
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor) {
+	CheckOwner("BeginRenderPass");
 	EndComputeBlit();
 	if (g.render != nil) {
 		EndRenderPass();
@@ -703,6 +706,7 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 }
 
 void EndRenderPass() {
+	CheckOwner("EndRenderPass");
 	if (g.render != nil) {
 		if (g.hooks_sync) {
 			Sync::OnRenderEncoderEnd(g.render);
@@ -729,6 +733,7 @@ void EndDispatch() { EndComputeBlit(); }
 id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
 
 id<MTLComputeCommandEncoder> ComputeEncoder() {
+	CheckOwner("ComputeEncoder");
 	const bool loose = Sync::TakeLoose();
 	if (g.compute != nil && Sync::KeepsCompute(loose)) {
 		return g.compute;
@@ -759,6 +764,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 }
 
 id<MTLBlitCommandEncoder> BlitEncoder() {
+	CheckOwner("BlitEncoder");
 	if (g.blit != nil) {
 		return g.blit;
 	}
@@ -786,6 +792,7 @@ void EndEncoders() {
 }
 
 uint64_t Commit(const char* cause) {
+	CheckOwner("Commit");
 	(void)cause;
 	if (g.cb == nil) {
 		return 0;

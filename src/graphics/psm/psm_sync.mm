@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_order.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
 
@@ -1222,6 +1223,7 @@ static void LooseNeeds(id<MTLComputeCommandEncoder> encoder) {
 }
 
 void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
+	CheckOwner("BeforeDispatch");
 	auto& s = S();
 	if (s.marks != nullptr) {
 		s.pending_writes.Settle(s.encoder_serial, s.compute_loose, *s.marks);
@@ -1266,6 +1268,7 @@ void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
 }
 
 void Barrier(BarrierKind kind) {
+	CheckOwner("Barrier");
 	auto& s = S();
 	s.stats.barriers[static_cast<int>(kind)].fetch_add(1, std::memory_order_relaxed);
 	s.activity.fetch_add(1, std::memory_order_relaxed);
@@ -1879,6 +1882,7 @@ void ReleaseGds(const uint8_t* data) noexcept {
 // --- hazard tracking --------------------------------------------------------------------------
 
 void NoteGpuRead(uint64_t address, uint64_t size) {
+	CheckOwner("NoteGpuRead");
 	auto& s = S();
 	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
 		(void)ComputeEncoder(); // ends the open pass; the fills go first
@@ -1904,6 +1908,7 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 }
 
 void NoteGpuWrite(uint64_t address, uint64_t size) {
+	CheckOwner("NoteGpuWrite");
 	auto& s = S();
 	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
 		(void)ComputeEncoder();
