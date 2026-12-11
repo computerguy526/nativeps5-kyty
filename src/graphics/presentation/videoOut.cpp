@@ -940,7 +940,7 @@ static double AutoCapFloor() {
 }
 
 // KYTY_FPS_AUTOCAP_MAX=<10..240> (default unset = none): KYTY_FPS_LIMIT_MILLI=auto never goes
-// above it (autoCap.h; promotion mode too). The ASTRO profile sets 60.
+// above it (autoCap.h; promotion mode too). A title's profile may set it (60).
 static double AutoCapMax() {
 	const char*  v = std::getenv("KYTY_FPS_AUTOCAP_MAX");
 	const double f = v != nullptr ? std::strtod(v, nullptr) : 0.0;
