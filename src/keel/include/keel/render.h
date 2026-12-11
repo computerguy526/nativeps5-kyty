@@ -11,6 +11,7 @@
 // state (tick and pass mirrors, labels, flush policy, end-of-pipe) stay in psm_seam_sync.mm; their fields are declared here as
 // the target shape and stay null until moved (Renderer::Has() says which are set).
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -64,7 +65,32 @@ struct EopAction { // target shape of the twelve WriteAtEndOfPipe* variants (not
 	int64_t  flip_arg = 0;
 	uint64_t flip_request = 0;
 };
-enum class WaitReason : uint8_t { CpuRead, Label, Flip, Unmap, Idle, Shutdown };
+enum class WaitReason : uint8_t { CpuRead, Label, Flip, Unmap, Idle, Shutdown, Tick };
+
+// Stream control (design 2.3, "stream control"), the shapes of the sync/labels/flush group:
+//  - Ticks: one tick is one GPU submission. The front end reads the open tick (current_tick), the newest finished one
+//    (known_gpu_tick) and a counter that grows with everything recorded (activity); StreamLink hands the renderer the front
+//    end's own atomics to mirror them into, so the front end reads them inline.
+//  - Slice end: slice_end(idle) is the whole decision "hold / wait for the GPU a little / go on / commit" (the renderer owns the
+//    rule; the front end only remembers that it holds). flush(cause, force) is the plain submit. backlog() is what the front
+//    end's own hold rules are told.
+//  - Deferred work runs on the renderer's completion runner when the tick completed: defer_priority(fn, arg, kind) for end-of-pipe
+//    interrupts, flips and labels (ordered ahead of defer), defer(fn, arg) for the rest; fn(arg) is called exactly once, or
+//    never at shutdown. pop_ready never waits; pop_pending, drain_priority and wait_priority do.
+//  - Barriers are noted behind the queued draws (barrier), and end_rendering closes the open pass.
+//  - Labels: label_fill writes a word on the GPU timeline (false: the CP must write it), take_query_clear says that a
+//    WRITE_DATA was a query reset the renderer took, is_gpu_written says that uncompleted GPU work owns the bytes.
+enum class BarrierKind : uint8_t { GfxEop, ComputeRelease, AcquireMem, CsPartialFlush, PsPartialFlush };
+enum class FlushCause : uint8_t { SliceEnd, Other };
+enum class FlushAnswer : uint8_t { Commit, Hold, Wait };
+enum class DeferKind : uint8_t { Generic, EopInterrupt };
+struct StreamLink {
+	std::atomic<uint64_t>* tick = nullptr;      // mirrors current_tick()
+	std::atomic<uint64_t>* gpu_tick = nullptr;  // mirrors known_gpu_tick()
+	bool*                  pass_open = nullptr; // the front end's "a render pass is open" flag
+	uint64_t*              pass_serial = nullptr;
+	bool (*front_is_recording_thread)() = nullptr; // the front end's GPU thread
+};
 
 struct PresentInfo {
 	uint64_t address = 0;
@@ -100,6 +126,34 @@ struct Renderer {
 	void (*wait_idle)(WaitReason)                                 = nullptr;
 	// present (recording thread, at the flip packet)
 	void (*present)(const PresentInfo&)                           = nullptr;
+	// stream control (see above)
+	void     (*connect)(const StreamLink&)                         = nullptr;
+	void     (*disconnect)()                                       = nullptr;
+	uint64_t (*current_tick)()                                     = nullptr;
+	uint64_t (*known_gpu_tick)()                                   = nullptr;
+	uint64_t (*activity)()                                         = nullptr;
+	int64_t  (*lazy_lead)()                                        = nullptr; // NPS5_PSM_LAZY_SUBMIT
+	void     (*wait_tick)(uint64_t tick)                           = nullptr;
+	uint64_t (*flush)(FlushCause, bool force)                      = nullptr;
+	FlushAnswer (*slice_end)(bool idle)                            = nullptr;
+	uint64_t (*backlog)()                                          = nullptr;
+	void     (*note_flush_held)()                                  = nullptr;
+	void     (*set_progress_hook)(void (*hook)(void*), void* ctx)  = nullptr;
+	void     (*defer_priority)(void (*fn)(void*), void* arg, DeferKind) = nullptr;
+	void     (*defer)(void (*fn)(void*), void* arg)                = nullptr;
+	void     (*pop_ready)()                                        = nullptr;
+	void     (*pop_pending)()                                      = nullptr;
+	void     (*drain_priority)()                                   = nullptr;
+	void     (*wait_priority)(uint64_t tick)                       = nullptr;
+	void     (*drain_draws)()                                      = nullptr;
+	void     (*drain_draws_for_label)()                            = nullptr;
+	void     (*end_rendering)()                                    = nullptr;
+	void     (*barrier)(BarrierKind)                               = nullptr;
+	bool     (*label_fill)(uint64_t dst, uint64_t bytes, uint32_t value) = nullptr;
+	bool     (*take_query_clear)(uint64_t dst, uint64_t bytes)     = nullptr;
+	bool     (*is_gpu_written)(uint64_t addr, uint64_t size)       = nullptr;
+	void     (*log_guest_write)(const char* what, uint64_t addr, uint64_t size) = nullptr;
+	uint64_t (*presents)()                                         = nullptr;
 	// target shape, not routed yet (null)
 	void (*end_of_pipe)(uint64_t submit_id, const EopAction&)     = nullptr;
 
@@ -107,6 +161,13 @@ struct Renderer {
 		return draw_auto && draw_index && draw_indirect && dispatch && fill && copy && write_data && read_gds && on_map &&
 		       on_unmap && handle_fault && note_cpu_write && is_mapped && on_cpu_read && gpu_write_pending && wait_idle &&
 		       present && shutdown;
+	}
+	// The stream-control group (everything psm_seam_sync.mm needs of the renderer besides HasCore()).
+	[[nodiscard]] bool HasStream() const noexcept {
+		return connect && disconnect && current_tick && known_gpu_tick && activity && lazy_lead && wait_tick && flush &&
+		       slice_end && backlog && note_flush_held && set_progress_hook && defer_priority && defer && pop_ready &&
+		       pop_pending && drain_priority && wait_priority && drain_draws && drain_draws_for_label && end_rendering &&
+		       barrier && label_fill && take_query_clear && is_gpu_written && log_guest_write && presents;
 	}
 };
 
