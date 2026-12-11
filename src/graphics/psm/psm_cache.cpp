@@ -831,6 +831,20 @@ std::string FormatCounters(const Counters& c) {
 	return text;
 }
 
+std::string FormatLive(const Counters& before, const Counters& now) {
+	const uint64_t s = now.shaders.live - before.shaders.live, p = now.pipelines.live - before.pipelines.live,
+	               k = now.kernels.live - before.kernels.live;
+	char           text[256];
+	std::snprintf(text, sizeof(text), "live builds 10s: %" PRIu64 " (shaders %" PRIu64 " pipelines %" PRIu64 " kernels %" PRIu64 "), %" PRIu64 " since the start%s",
+	              s + p + k, s, p, k, now.shaders.live + now.pipelines.live + now.kernels.live, now.preparing ? ", the list is still being built" : "");
+	return text;
+}
+
+bool ParseLive(const std::string& line, uint64_t& built) {
+	const auto at = line.find("live builds 10s: ");
+	return at != std::string::npos && std::sscanf(line.c_str() + at, "live builds 10s: %" SCNu64 " (", &built) == 1;
+}
+
 bool ParseCounters(const std::string& line, Counters& c) {
 	const auto at = line.find("cache: shaders store=");
 	if (at == std::string::npos) {

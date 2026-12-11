@@ -90,6 +90,7 @@ Hold HoldWord() {
 
 // What an item that is being built cannot be built for.
 thread_local std::string t_why;
+thread_local bool        t_not_needed = false; // ... and nothing asks for it
 
 const char* StageText(uint32_t stage) {
 	switch (static_cast<ShaderType>(stage)) {
@@ -104,7 +105,8 @@ const char* StageText(uint32_t stage) {
 void Refuse(const ShaderRecord& record, const std::string& why) {
 	char name[40];
 	std::snprintf(name, sizeof(name), "%s %016llx: ", StageText(record.stage), static_cast<unsigned long long>(record.program));
-	t_why = name + why;
+	t_why        = name + why;
+	t_not_needed = why == NotNeeded;
 }
 
 // Built, or null (no result in the store for it, denied, or it failed).
@@ -344,7 +346,8 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 	if (!s.stop.load(std::memory_order_relaxed)) {
 		@autoreleasepool {
 			t_why.clear();
-			if (BuildItem(known, item, listed)) {
+			t_not_needed = false;
+			if (BuildItem(known, item, listed) || t_not_needed) {
 				s.built.fetch_add(1);
 				s.kinds_built[KindOf(known, item)].fetch_add(1);
 			} else if (!s.stop.load(std::memory_order_relaxed)) {
