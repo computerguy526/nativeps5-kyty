@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// keel_cp back with the real cores (labels / waits / flip) behind EngineCore, against the fake renderer under three completion
+// schedules. Synthetic data only.
+#include <atomic>
+#include <cstdarg>
+#include <map>
+#include <string>
+
+#include "../check.h"
+#include "fake_renderer.h"
+#include "keel/cp/back.h"
+#include "keel/cp/back_ports.h"
+#include "keel/cp/stats.h"
+
+using namespace Keel;
+using namespace Keel::Cp;
+using namespace Keel::Cp::back;
+
+namespace {
+struct OpBuf {
+	OpHeader h {}; alignas(8) uint8_t payload[256] {}; std::vector<uint8_t> data;
+	template <typename T> static OpBuf Make(OpKind k, const T& p, const void* d = nullptr, uint32_t dsize = 0) {
+		OpBuf b; b.h.kind = k; b.h.data_size = dsize; std::memcpy(b.payload, &p, sizeof(T));
+		if (d) b.data.assign(static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + dsize);
+		return b;
+	}
+	OpView View() const { OpView v; v.header = &h; v.payload = payload; v.data = data.empty() ? nullptr : data.data(); return v; }
+};
+Regs g_regs { reinterpret_cast<Libs::Graphics::HW::Context*>(1), reinterpret_cast<Libs::Graphics::HW::UserConfig*>(1), reinterpret_cast<Libs::Graphics::HW::Shader*>(1) };
+Env E() { Env e; e.regs = &g_regs; e.event_id = 0x21; return e; }
+Options Opt() { Options o; o.idle_flush_draws = 0; o.gfx_slice_draws = 0; return o; }
+
+struct Rig {
+	Fake::State st;
+	std::unique_ptr<Back> back;
+	std::unique_ptr<EngineCore> core;
+	explicit Rig(Fake::Schedule s) {
+		st.schedule = s; Fake::g = &st;
+		back = std::make_unique<Back>(Fake::Table(), Fake::PortsTable(), Opt());
+		core = std::make_unique<EngineCore>(*back, CoreOptions {});
+		back->SetDeps(core->AsDeps());
+	}
+	~Rig() { core.reset(); back.reset(); Fake::g = nullptr; }
+	void Run(const OpBuf& b) { back->Execute(b.View(), E()); }
+};
+
+EndOfPipeOp Eop32(uint64_t dst, uint32_t value, uint32_t isel) {
+	EndOfPipeOp e; e.dst = dst; e.value = value; e.event_write_source = 2; e.eop_event_type = 0x2f; e.event_index = 6; e.size = 4; e.interrupt_selector = isel; e.interrupt_context_id = 5; return e;
+}
+WaitRegMemOp Wait(uint64_t addr, uint64_t ref, uint32_t func = 3 /* equal */) { WaitRegMemOp w; w.addr = addr; w.ref = ref; w.mask = 0xffffffff; w.func = func; w.size = 4; return w; }
+
+// The CP sees a label at once (before the tick completed); the game sees it at completion; then wake, then interrupt.
+void TestSplitLabelVisibility(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5000, 0xfeed, 2)));
+	CHECK_EQ(Fake::Rd(0x5000, 4), uint64_t {0});
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5000, 0xfeed)).View(), E());
+	CHECK(!res.result.suspended);                       // passes on the pending CP-visible value
+	res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5000, 0xbeef)).View(), E());
+	CHECK(res.result.suspended);                        // a different value: suspends
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5000, 4), uint64_t {0xfeed});
+	res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5000, 0xfeed)).View(), E());
+	CHECK(!res.result.suspended);                       // and from memory after completion
+	CHECK(r.st.events.size() == 3 && r.st.events[1].rfind("wake 5000", 0) == 0 && r.st.events[2] == "interrupt 33 5");
+}
+
+// A CP write over a label a wait already passed on supersedes it (hardware wrote the label before the wait passed): the late
+// label write must not clobber the newer CP value.
+void TestSupersede(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5100, 1, 0)));
+	auto w = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5100, 1)).View(), E());
+	CHECK(!w.result.suspended);
+	uint32_t v = 0x99; WriteDataOp wd; wd.dst = 0x5100; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &v, 4));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5100, 4), uint64_t {0x99});
+}
+
+// A WRITE_DATA over a pending label's bytes is deferred behind it (write order per address kept).
+void TestWriteDataBehindLabel(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5200, 7, 0)));
+	uint32_t v = 8; WriteDataOp wd; wd.dst = 0x5200; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &v, 4));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5200, 4), uint64_t {8}); // the newer value wins, written after the label
+}
+
+void TestFlips(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	FlipOp f; f.handle = 1; f.index = 2; f.flip_mode = 1; f.flip_arg = 77; f.variant = static_cast<uint32_t>(FlipVariant::Plain);
+	r.Run(OpBuf::Make(OpKind::Flip, f));
+	CHECK_EQ(r.st.flips.size(), size_t {1});
+	// (the flip part flushes at the frame boundary, so under the Immediate schedule the tick may already be complete here)
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(r.st.events.size(), size_t {1});
+	CHECK_EQ(r.st.events[0], std::string("flip_complete 101"));
+	// flip + label + interrupt: label deferred with the interrupt behind it
+	f.variant = static_cast<uint32_t>(FlipVariant::LabelInterrupt); f.dst = 0x5300; f.value = 3; f.eop_event_type = 4; f.cache_action = 0x38;
+	r.st.events.clear();
+	r.Run(OpBuf::Make(OpKind::Flip, f));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5300, 4), uint64_t {3});
+	bool wrote = false, flipped = false, intr = false;
+	for (auto& e : r.st.events) { wrote |= e.rfind("write 5300", 0) == 0; flipped |= e.rfind("flip_complete", 0) == 0; intr |= e == "interrupt 33 0"; }
+	CHECK(wrote && flipped && intr);
+}
+
+void TestPredicationCondBranch(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	uint64_t one = 1, zero = 0; Fake::Wr(0x6000, &one, 8); Fake::Wr(0x6010, &zero, 8);
+	PredicationOp p; p.address = 0x6000; p.condition = 0; p.op = 3; p.wait_op = 0;
+	auto res = r.back->Execute(OpBuf::Make(OpKind::Predication, p).View(), E());
+	CHECK_EQ(res.result.value, uint64_t {1});           // condition 0: skip when value != 0
+	p.address = 0x6010;
+	res = r.back->Execute(OpBuf::Make(OpKind::Predication, p).View(), E());
+	CHECK_EQ(res.result.value, uint64_t {0});
+	uint32_t c = 5; Fake::Wr(0x6020, &c, 4);
+	CondExecOp ce; ce.address = 0x6020;
+	CHECK_EQ(r.back->Execute(OpBuf::Make(OpKind::CondExec, ce).View(), E()).result.value, uint64_t {1});
+	ce.address = 0x6030;
+	CHECK_EQ(r.back->Execute(OpBuf::Make(OpKind::CondExec, ce).View(), E()).result.value, uint64_t {0});
+	BranchOp br; br.compare_addr = 0x6000; br.mask = 0xffffffff; br.reference = 1; br.function = 3;
+	CHECK_EQ(r.back->Execute(OpBuf::Make(OpKind::Branch, br).View(), E()).result.value, uint64_t {1});
+	// occlusion predication: pending results suspend when wait_op == 0
+	PredicationOp o; o.address = 0x7000; o.op = 1; o.wait_op = 0;
+	CHECK(r.back->Execute(OpBuf::Make(OpKind::Predication, o).View(), E()).result.suspended);
+	uint64_t res32[32];
+	for (int i = 0; i < 16; i++) { res32[i * 2] = (1ull << 63) | 10; res32[i * 2 + 1] = (1ull << 63) | 14; }
+	Fake::Wr(0x7000, res32, sizeof(res32));
+	auto out = r.back->Execute(OpBuf::Make(OpKind::Predication, o).View(), E());
+	CHECK(!out.result.suspended);
+	CHECK_EQ(out.result.value, uint64_t {1});           // 16 * 4 != 0: skip (condition 0)
+}
+
+// The same op stream through the real cores gives the same guest-visible outcome under all schedules.
+std::string RunStream(Fake::Schedule s) {
+	Rig r(s);
+	r.back->BeginSubmission();
+	for (int f = 0; f < 4; f++) {
+		r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x9000 + 16u * f, 100 + f, 2)));
+		auto w = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x9000 + 16u * f, 100 + f)).View(), E());
+		if (w.result.suspended) return "wait suspended";
+		uint32_t v = 7 * f; WriteDataOp wd; wd.dst = 0x9100 + 4u * f; wd.dw_num = 1;
+		r.Run(OpBuf::Make(OpKind::WriteData, wd, &v, 4));
+		FlipOp fl; fl.variant = static_cast<uint32_t>(FlipVariant::Label); fl.dst = 0x9200 + 4u * f; fl.value = f + 1;
+		r.Run(OpBuf::Make(OpKind::Flip, fl));
+		Fake::Flush(FlushCause::SliceEnd, true);
+	}
+	Fake::CompleteAll();
+	std::map<std::string, std::vector<std::string>> per;
+	std::string out;
+	for (auto& e : r.st.events) {
+		if (e.rfind("interrupt", 0) == 0) per["interrupts"].push_back(e);
+		else if (e.rfind("flip_complete", 0) == 0) per["flips"].push_back(e);
+		else per[e.substr(e.find(' ') + 1, 4)].push_back(e);
+	}
+	for (auto& kv : per) { out += kv.first + ":"; for (auto& e : kv.second) out += e + ";"; out += "\n"; }
+	for (auto& c : r.st.calls) out += c + "\n";
+	for (auto& kv : r.st.mem) out += std::to_string(kv.first) + "=" + std::to_string(kv.second) + ",";
+	return out;
+}
+} // namespace
+
+int main() {
+	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
+		TestSplitLabelVisibility(s);
+		TestSupersede(s);
+		TestWriteDataBehindLabel(s);
+		TestFlips(s);
+		TestPredicationCondBranch(s);
+	}
+	const std::string a = RunStream(Fake::Schedule::Immediate);
+	CHECK(a.find("wait suspended") == std::string::npos);
+	CHECK(RunStream(Fake::Schedule::OneLate) == a);
+	CHECK(RunStream(Fake::Schedule::NLate) == a);
+	return Finish("cp_back_core_test");
+}
