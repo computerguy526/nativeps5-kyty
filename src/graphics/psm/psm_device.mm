@@ -457,8 +457,15 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 	}];
 }
 
+uint64_t PassDraws() {
+	const auto counters = GetPassCounters();
+	return counters.passes + counters.continued;
+}
+
 // NPS5_PSM_PASS_COMMIT=<frames> (off by default, at most 20), from present NPS5_PSM_PASS_COMMIT_AT
-// (700) on: the GPU time of every encoder, from command buffer times only (no timestamp queries).
+// (700; -n: the first frame after one of n draws, a level's start) on: the GPU time of every encoder, from
+// command buffer times only (no timestamp queries). After a GPU stall the first "pass-rec" line without its
+// "pass-time" is what the GPU hangs in.
 // Each encoder gets a command buffer of its own. They stay ONE tick, which the last one carries, so
 // labels, waits and the life of upload memory do not change.
 bool PassCommit() {
@@ -466,14 +473,23 @@ bool PassCommit() {
 	if (frames <= 0) {
 		return false;
 	}
-	static const int64_t at  = EnvInt("NPS5_PSM_PASS_COMMIT_AT", 700);
-	const auto           now = static_cast<int64_t>(g.presents);
-	return now >= at && now < at + frames;
-}
-
-uint64_t PassDraws() {
-	const auto counters = GetPassCounters();
-	return counters.passes + counters.continued;
+	static int64_t at  = EnvInt("NPS5_PSM_PASS_COMMIT_AT", 700);
+	const auto     now = static_cast<int64_t>(g.presents);
+	if (at < 0) {
+		static int64_t  frame = now;
+		static uint64_t before = PassDraws();
+		if (now != frame) {
+			const auto draws = PassDraws();
+			if (draws - before >= static_cast<uint64_t>(-at) * static_cast<uint64_t>(now - frame)) {
+				PSM_LOG("pass commit: from frame %lld, after one of %llu draws", static_cast<long long>(now),
+				        static_cast<unsigned long long>(draws - before));
+				at = now;
+			}
+			frame  = now;
+			before = draws;
+		}
+	}
+	return at >= 0 && now >= at && now < at + frames;
 }
 
 void SplitCommandBuffer(std::string label) {
