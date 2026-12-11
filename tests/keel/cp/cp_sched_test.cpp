@@ -3,7 +3,7 @@
 // Run under ThreadSanitizer too (CPFLAGS="-fsanitize=thread"). Latency numbers: KEEL_SCHED_LATENCY=1 prints p50/p99.
 #include "../check.h"
 #include "keel/cp/sched.h"
-#include "keel/cp/leadbound.h"
+#include "keel/cp/leadctl.h"
 
 #include <algorithm>
 #include <atomic>

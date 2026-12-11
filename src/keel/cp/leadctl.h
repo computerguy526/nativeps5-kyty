@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Owner: part sched. KYTY_CP_LEAD_MAX_MS (live in the ASTRO, Playroom and PPSA21564 profiles, =16): after a submit of the CP, wait until no
+// Owner: part sched. The controller around KYTY_CP_LEAD_MAX_MS (keel-cp-labels' leadbound.h is the bookkeeping core; this file carries the rules of Kyty BoundCpLead with injected renderer calls). KYTY_CP_LEAD_MAX_MS (live in the ASTRO, Playroom and PPSA21564 profiles, =16): after a submit of the CP, wait until no
 // recording it submitted more than the bound ago is still incomplete on the GPU. Timing only; the wait is the one a readback drain makes on an
 // earlier tick. Bounded (the bound + 50 ms), never fatal: a timeout or failure Abandons that tick and holds the bound off until it completes.
 // The newest recording is never waited for (the GPU would be left without work). Same rules as Kyty's cpLeadBound.h + BoundCpLead
 // (graphicsRun.cpp), as our own code; the renderer calls are injected (LeadOps), so this is pure and unit-tested. Recorder thread only.
-#ifndef KEEL_CP_LEADBOUND_H_
-#define KEEL_CP_LEADBOUND_H_
+#ifndef KEEL_CP_LEADCTL_H_
+#define KEEL_CP_LEADCTL_H_
 
 #include <algorithm>
 #include <array>
@@ -127,4 +127,4 @@ private:
 
 } // namespace Keel::Cp
 
-#endif // KEEL_CP_LEADBOUND_H_
+#endif // KEEL_CP_LEADCTL_H_
