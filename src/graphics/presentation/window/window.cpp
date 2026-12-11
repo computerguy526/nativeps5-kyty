@@ -211,7 +211,6 @@ static void RefreshDisplayLuminance(SDL_Window* window) {
 static void RefreshDisplayLuminance(SDL_Window* /*window*/) {}
 #endif
 
-constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
 
 static void GameEventQuit(WindowLoopState& game) {
 	LOGF("Event: quit\n");
@@ -946,15 +945,6 @@ ProgressTitle& GetProgressTitle() {
 	return state;
 }
 
-std::string ProgressTitleName() {
-	static std::string name;
-	char               title[128];
-	if (name.empty() && Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title))) {
-		name = title;
-	}
-	return name.empty() ? std::string("Kyty") : name;
-}
-
 // nps5 autocap: the display the window is on, from its NSScreen (objc runtime: no AppKit link
 // needed, the window exists so AppKit is loaded). Adaptive = NSScreen minimumRefreshInterval <
 // maximumRefreshInterval (ProMotion / Adaptive-Sync). Runs on the window (main) thread. Returns
@@ -992,9 +982,8 @@ bool QueryWindowScreen(SDL_Window* window, AutoCap::Screen& out) {
 
 void RefreshProgressTitle(SDL_Window* window, uint64_t now_ms) {
 	auto&      state = GetProgressTitle();
-	const auto text  = CompileProgress::ValidUtf8Title(
-	    CompileProgress::ComposeTitle(state.first_frame ? state.base : ProgressTitleName(),
-	                                  CompileProgress::Read(), state.first_frame));
+	const auto text  = CompileProgress::ValidUtf8Title(CompileProgress::ComposeTitle(
+	    state.base, CompileProgress::Read(), state.first_frame, now_ms));
 	if (!state.throttle.ShouldSet(now_ms, text)) {
 		return;
 	}
@@ -1486,7 +1475,8 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
-	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
+	// (the caption that the loop keeps until the first frame)
+	context.window = SDL_CreateWindow(CompileProgress::LoadingTitle(0).c_str(), width, height, window_flags);
 
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());

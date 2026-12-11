@@ -5,7 +5,8 @@
 // The pipeline cache, the shader precompile replay and the pipeline journal replay publish plain
 // relaxed counters here; the window's main thread reads them (at most every kTitleIntervalMs) and
 // appends a status to the title ("compiling shaders N/M", "compiling shader (live) K",
-// "(draw waiting)", "loading..."). Hot paths only do relaxed fetch_add/sub on these counters.
+// "(draw waiting)"). Before the first frame the title is LoadingTitle(). Hot paths only do relaxed
+// fetch_add/sub on these counters.
 // KYTY_PROGRESS_TITLE=0 turns the title text off; KYTY_PROGRESS_TITLE_LOG=1 logs each title change
 // to stderr. Header-only so the unit test (tests/CompileProgressTests.cpp) needs no emulator.
 
@@ -182,13 +183,18 @@ inline std::string FormatStatus(const Snapshot& s) {
 	return text;
 }
 
-// The whole title: base title, an em dash and the status; before the first frame the base is
-// `name` and an idle status reads "loading...".
-inline std::string ComposeTitle(const std::string& base, const Snapshot& s, bool first_frame_seen) {
-	auto status = FormatStatus(s);
-	if (!first_frame_seen && status.empty()) status = "loading\xE2\x80\xA6";
-	if (status.empty()) return base;
-	return base + " \xE2\x80\x94 " + status;
+// The title until the first frame, whatever is being built: a dot, two, three and again.
+inline constexpr uint64_t kLoadingDotMs = 500;
+inline std::string LoadingTitle(uint64_t now_ms) {
+	return "NativePS5 - loading" + std::string(1 + now_ms / kLoadingDotMs % 3, '.');
+}
+
+// The whole title: base title, a hyphen and the status; before the first frame LoadingTitle().
+inline std::string ComposeTitle(const std::string& base, const Snapshot& s, bool first_frame_seen,
+                                uint64_t now_ms) {
+	if (!first_frame_seen) return LoadingTitle(now_ms);
+	const auto status = FormatStatus(s);
+	return status.empty() ? base : base + " - " + status;
 }
 
 // A window title must be valid UTF-8: SDL's Cocoa backend builds an NSString from it, which is nil
