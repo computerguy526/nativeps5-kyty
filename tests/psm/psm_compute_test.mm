@@ -115,6 +115,9 @@ ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, u
 	if (wait) usleep(g_build_ms.load() * 1000u); // (on a building thread)
 	return g_module;
 }
+uint32_t RayNodeLimit() {
+	return 0;
+}
 ViewUse ViewUseOf(const IR::ImageResource&) {
 	return {};
 }
