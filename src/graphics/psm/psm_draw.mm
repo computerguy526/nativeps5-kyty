@@ -518,7 +518,7 @@ bool BindVertexInput(const ShaderVertexInputInfo& info, const ShaderModule& modu
 
 void SetRasterState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const HW::Context& ctx,
                     const HW::UserConfig& ucfg, const ActivePass& active, const PassInfo& pass,
-                    bool indexed_viewports, bool& empty) {
+                    bool indexed_viewports, const float (&move)[2], bool& empty) {
 	const auto& vp    = ctx.GetScreenViewport();
 	const auto  count = indexed_viewports ? 16u : 1u;
 
@@ -527,6 +527,8 @@ void SetRasterState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const
 	empty = true;
 	for (uint32_t i = 0; i < count; i++) {
 		viewports[i] = GuestViewport(ctx, i);
+		viewports[i].originX += move[0];
+		viewports[i].originY += move[1];
 		const auto rect =
 		    FinalScissor(vp, ctx.GetScanModeControl(), i, active.width, active.height);
 		scissors[i] = {static_cast<NSUInteger>(rect.left), static_cast<NSUInteger>(rect.top),
@@ -2181,8 +2183,14 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
 		    return output.kind == IR::StageOutputKind::ViewportIndex;
 	    });
+	// NPS5_PSM_METALFX_JITTER: what is drawn of the scene. Not what only covers the screen: it would read beside its pixels.
+	float move[2] {};
+	if (pass.depth.bound && !ctx.GetClipControl().clip_disable && Upscale::DrawActive() &&
+	    (indirect || args.index_count > 6 || instance_count > 1 || pass.depth.depth_write || ctx.GetDepthControl().zfunc == 2u)) {
+		(void)Upscale::SceneMove(pass.depth.surface.width, pass.depth.surface.height, move);
+	}
 	bool empty = false;
-	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, empty);
+	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, move, empty);
 	if (empty) {
 		LogDraw(ctx, ucfg, args, d, job, active, "empty scissor");
 		return true;

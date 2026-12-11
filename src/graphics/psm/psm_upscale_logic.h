@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/metalfxLogic.h"
 #include "graphics/host_gpu/renderer/metalfxUe.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -416,6 +417,45 @@ public:
 private:
 	uint32_t m_w = 0, m_h = 0, m_full_w = 0, m_full_h = 0, m_missed = 0;
 	bool     m_waiting = false;
+};
+
+// NPS5_PSM_METALFX_JITTER=1 (off): the scene's draws are moved by a part of a pixel, another one each frame, and temporal
+// MetalFX is told. It makes a picture's detail of what several frames sampled in other places; a title's own jitter may be
+// far smaller than that (made for an upscaler of its own), and then there is no more in many frames than in one.
+class SceneJitter {
+public:
+	// The upscale pass made its picture: the next frame's offset, for a scene of in_w x in_h that becomes out_w wide.
+	void Next(uint32_t in_w, uint32_t in_h, uint32_t out_w) {
+		const auto phases = std::clamp(8u * out_w * out_w / std::max(in_w * in_w, 1u), 8u, 128u); // (Apple's: 8 x the pixels)
+		m_index           = m_index % phases + 1u;
+		m_x               = Halton(m_index, 2) - 0.5f;
+		m_y               = Halton(m_index, 3) - 0.5f;
+		m_w               = in_w;
+		m_h               = in_h;
+	}
+	// Not in the next frame: its picture may be made another way.
+	void Stop() { m_w = m_h = 0; }
+	// What a w x h scene's draws of this frame are moved by, in pixels, to the right and down.
+	[[nodiscard]] bool Of(uint32_t w, uint32_t h, float (&move)[2]) const {
+		if (m_w == 0 || w != m_w || h != m_h) {
+			return false;
+		}
+		move[0] = m_x;
+		move[1] = m_y;
+		return true;
+	}
+	[[nodiscard]] static float Halton(uint32_t index, uint32_t base) {
+		float f = 1.0f, r = 0.0f;
+		for (; index > 0; index /= base) {
+			f /= static_cast<float>(base);
+			r += f * static_cast<float>(index % base);
+		}
+		return r;
+	}
+
+private:
+	uint32_t m_index = 0, m_w = 0, m_h = 0;
+	float    m_x = 0.0f, m_y = 0.0f;
 };
 
 enum class TitleAction : uint8_t { Draw, Sharpen, Scale };

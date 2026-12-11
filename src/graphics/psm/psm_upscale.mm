@@ -68,6 +68,9 @@ struct State {
 	bool           full_refused = false, full_last = false; // full_last: the last picture was made at the screen's size
 	id<MTLTexture> detail = nil, small = nil; // this frame's: the scene at the screen's size, and what its effects were given
 	uint64_t       full_draws = 0, last_full = 0;
+	// NPS5_PSM_METALFX_JITTER.
+	bool           jitter = false;
+	SceneJitter    scene;
 	struct DepthOf { // the depth plane a colour target was drawn with
 		uint64_t color = 0, depth = 0;
 	};
@@ -345,6 +348,8 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
                       const IR::ResourceSnapshot& resources, const PassInfo& pass) {
 	auto&       s    = *g_state;
 	const auto& mode = s.adapter.Settings().mode;
+	const SceneJitter drawn = s.scene; // what this frame's scene was drawn with
+	s.scene.Stop();
 	if (!pass.color[0].bound) {
 		return false;
 	}
@@ -433,6 +438,10 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		// Jitter in input pixels; motion in UV, previous = uv - motion, with both frames' jitter in it.
 		job.jitter[0]   = settings.jitter_sign * frame.jitter[0] * w;
 		job.jitter[1]   = settings.jitter_sign * frame.jitter[1] * h;
+		if (float move[2] {}; drawn.Of(frame.in_w, frame.in_h, move)) { // (the motion vectors know nothing of it)
+			job.jitter[0] += move[0];
+			job.jitter[1] += move[1];
+		}
 		job.mv_scale[0] = -settings.mv_sign * w;
 		job.mv_scale[1] = -settings.mv_sign * h;
 		job.mv_bias[0]  = frame.jitter[0] - frame.jitter[2];
@@ -461,6 +470,10 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 			s.detail = full;
 			s.small  = output;
 		}
+	}
+	if (temporal && s.jitter) {
+		s.scene = drawn;
+		s.scene.Next(frame.in_w, frame.in_h, full != nil ? static_cast<uint32_t>(full.width) : frame.out_w);
 	}
 	MarkTargetWritten(target.address);
 	if (s.title_scaled++ == 0) {
@@ -752,6 +765,11 @@ static void Start(MetalFx::Mode mode) {
 	s.full         = {};
 	s.full_refused = false;
 	s.full_mode    = FullMode::Off;
+	s.scene        = {};
+	s.jitter       = titles && mode == MetalFx::Mode::Temporal && EnvBool("NPS5_PSM_METALFX_JITTER", false);
+	if (s.jitter) {
+		PSM_LOG("metalfx: the scene is drawn a part of a pixel aside");
+	}
 	if (const char* word = std::getenv("NPS5_PSM_METALFX_4K"); titles && word != nullptr) {
 		s.full_mode = std::strcmp(word, "1") == 0 && mode == MetalFx::Mode::Temporal ? FullMode::Temporal
 		              : std::strcmp(word, "2") == 0 && mode != MetalFx::Mode::Off     ? FullMode::Spatial
@@ -797,6 +815,10 @@ void FrameEnd() {
 	if (g_forget.load(std::memory_order_relaxed) && g_forget.exchange(false) && g_state != nullptr) {
 		g_state->history.Reset();
 	}
+}
+
+bool SceneMove(uint32_t w, uint32_t h, float (&move)[2]) noexcept {
+	return g_state != nullptr && g_state->jitter && g_state->scene.Of(w, h, move);
 }
 
 uint64_t CountFull() noexcept {
