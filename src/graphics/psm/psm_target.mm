@@ -762,6 +762,18 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 			PSM_LOG("metadata write 0x%llx+0x%llx: word not known, holds %08x%s",
 			        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 			        last, same ? "" : " (mixed)");
+			for (const auto& [base, range]: g_meta) {
+				if (base < address + size && base + range.size > address) {
+					PSM_LOG("  metadata there: 0x%llx+0x%llx %s, slices %u, pending %llx",
+					        static_cast<unsigned long long>(base),
+					        static_cast<unsigned long long>(range.size),
+					        range.kind == MetaKind::Htile  ? "HTILE"
+					        : range.kind == MetaKind::Dcc  ? "DCC"
+					        : range.kind == MetaKind::Cmask ? "CMASK"
+					                                        : "?",
+					        range.slices, static_cast<unsigned long long>(range.armed));
+				}
+			}
 		}
 		if (same) {
 			fill.word_known = true;
