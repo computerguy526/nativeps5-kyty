@@ -165,6 +165,7 @@ void NoteShader(uint64_t) noexcept {}
 bool MaySubmit() noexcept { return true; }
 bool AwaitRecovery() noexcept { return true; }
 ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::NotGuarded; }
+bool         Injected(id<MTLCommandBuffer>) noexcept { return false; }
 } // namespace Guard
 namespace Records {
 void AfterDispatch() {}

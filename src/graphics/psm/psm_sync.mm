@@ -562,7 +562,7 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 			GetCounters().gpu_ns.fetch_add(static_cast<uint64_t>(gpu_ns),
 			                               std::memory_order_relaxed);
 		}
-		if (done.status == MTLCommandBufferStatusError) {
+		if (done.status == MTLCommandBufferStatusError || Guard::Injected(done)) {
 			ReportCommandBufferError(tick, done);
 		}
 		Completed(tick);

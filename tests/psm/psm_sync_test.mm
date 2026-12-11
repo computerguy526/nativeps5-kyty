@@ -168,6 +168,7 @@ bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 
 namespace Guard {
 ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::NotGuarded; }
+bool         Injected(id<MTLCommandBuffer>) noexcept { return false; }
 } // namespace Guard
 
 } // namespace Libs::Graphics::Psm

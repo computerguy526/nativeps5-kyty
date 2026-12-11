@@ -599,15 +599,40 @@ void Init(id<MTLDevice> device) {
 	});
 }
 
+// NPS5_PSM_GUARD_INJECT=fault:<n> | victim:<n> (tests on a box, never in a game run): the n-th frame buffer comes back as if
+// Metal had failed it - at fault, or as the victim of another buffer's fault (< 0) - through every handler, so that the
+// report and the deny entry can be seen written by the real library without hanging a GPU.
+static int Inject() {
+	static const int inject = [] {
+		const char* v = std::getenv("NPS5_PSM_GUARD_INJECT");
+		if (v == nullptr) return 0;
+		if (std::strncmp(v, "fault:", 6) == 0) return std::max(std::atoi(v + 6), 0);
+		if (std::strncmp(v, "victim:", 7) == 0) return -std::max(std::atoi(v + 7), 0);
+		return 0;
+	}();
+	return inject;
+}
+static std::atomic<const void*> g_injected {nullptr};
+
+bool Injected(id<MTLCommandBuffer> done) noexcept {
+	const auto* key = g_injected.load(std::memory_order_relaxed);
+	return key != nullptr && key == (__bridge const void*)done;
+}
+
 ErrorVerdict OnError(id<MTLCommandBuffer> done, const char* who) {
 	if (!g_on.load(std::memory_order_relaxed)) return ErrorVerdict::NotGuarded;
-	NSError*          error = done.error;
-	const std::string text  = error != nil && error.localizedDescription != nil ? error.localizedDescription.UTF8String : "status error";
-	const int         code  = error != nil ? static_cast<int>(error.code) : -1;
+	NSError*    error = done.error;
+	std::string text  = error != nil && error.localizedDescription != nil ? error.localizedDescription.UTF8String : "status error";
+	const int   code  = error != nil ? static_cast<int>(error.code) : -1;
 	std::vector<std::pair<std::string, int>> encoders;
 	NSArray<id<MTLCommandBufferEncoderInfo>>* infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
 	for (id<MTLCommandBufferEncoderInfo> info in infos) {
 		encoders.emplace_back(info.label != nil ? info.label.UTF8String : "", static_cast<int>(info.errorState));
+	}
+	if (error == nil && Injected(done)) {
+		text = Inject() < 0 ? "INJECTED: Discarded (victim of GPU error/recovery) (kIOGPUCommandBufferCallbackErrorInnocentVictim)"
+		                    : "INJECTED: Caused GPU Timeout Error (kIOGPUCommandBufferCallbackErrorTimeout)";
+		encoders.emplace_back("injected encoder", Inject() < 0 ? 2 : 4);
 	}
 	uint64_t id = 0;
 	{
@@ -626,28 +651,10 @@ bool Watch(id<MTLCommandBuffer> cb, bool side, const char* label) {
 	if (!side) ResetWork();
 	if (!MaySubmit()) return false;
 	const auto flight = Commit(NowNs(), side, (__bridge const void*)cb, label);
-	// NPS5_PSM_GUARD_INJECT=fault:<n> | victim:<n> (tests on a box, never in a game run): the n-th frame buffer comes back
-	// as if Metal had failed it - at fault, or as the victim of another buffer's fault - so that the report and the deny
-	// entry can be seen written by the real library without hanging a GPU.
-	static const int inject = [] {
-		const char* v = std::getenv("NPS5_PSM_GUARD_INJECT");
-		if (v == nullptr) return 0;
-		if (std::strncmp(v, "fault:", 6) == 0) return std::max(std::atoi(v + 6), 0);
-		if (std::strncmp(v, "victim:", 7) == 0) return -std::max(std::atoi(v + 7), 0);
-		return 0;
-	}();
 	static std::atomic<int> frames {0};
-	const bool              injected = inject != 0 && !side && frames.fetch_add(1) + 1 == std::abs(inject);
+	if (Inject() != 0 && !side && frames.fetch_add(1) + 1 == std::abs(Inject())) g_injected.store((__bridge const void*)cb);
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-		if (injected) {
-			const bool victim = inject < 0;
-			(void)Failed(flight, NowNs(), victim ? 1 : 2, false, victim,
-			             victim ? "INJECTED: Discarded (victim of GPU error/recovery) (kIOGPUCommandBufferCallbackErrorInnocentVictim)"
-			                    : "INJECTED: Caused GPU Timeout Error (kIOGPUCommandBufferCallbackErrorTimeout)",
-			             {{"injected encoder", victim ? 2 : 4}}, "guard (injected)");
-			return;
-		}
-		const bool error = done.status == MTLCommandBufferStatusError || done.error != nil;
+		const bool error = done.status == MTLCommandBufferStatusError || done.error != nil || Injected(done);
 		// The handlers before this one (psm_sync, psm_device) bring an error through the same door: once a buffer.
 		if (error && OnError(done, "guard") == ErrorVerdict::Fatal) return; // it stays in flight for the report
 		Complete(flight, NowNs());

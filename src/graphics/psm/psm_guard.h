@@ -123,6 +123,8 @@ void Init(id<MTLDevice> device);
 // report then names the buffer at fault if it reports in that time, and never denies a victim's shaders). The caller
 // returns and does not exit. NotGuarded: no guard (NPS5_PSM_GUARD_ON=0): the caller's own handling.
 [[nodiscard]] ErrorVerdict OnError(id<MTLCommandBuffer> done, const char* who);
+// A test says that this buffer failed (NPS5_PSM_GUARD_INJECT): whoever looks at a buffer's status asks.
+[[nodiscard]] bool Injected(id<MTLCommandBuffer> done) noexcept;
 #endif
 
 } // namespace Libs::Graphics::Psm::Guard

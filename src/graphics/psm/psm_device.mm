@@ -467,7 +467,7 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 	g_committed.fetch_add(1);
 	const double committed = CACurrentMediaTime(); // the clock of GPUStartTime
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-		if (done.status == MTLCommandBufferStatusError || done.error != nil) {
+		if (done.status == MTLCommandBufferStatusError || done.error != nil || Guard::Injected(done)) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
 			             done.error != nil ? done.error.description.UTF8String : "status error");
 			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does). With the guard its door
