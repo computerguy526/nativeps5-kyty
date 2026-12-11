@@ -1085,8 +1085,14 @@ bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	    !DecodeFillWord(format, word, value)) {
 		return false;
 	}
+	// Compression data is there too (a frame that lays its images out anew has another one where the data of one is):
+	// the fill is made, for the image with that data. With the size of neither, it is nothing else.
+	const bool metadata = IsMetadataRange(address, size);
+	if (metadata && size != least && size != most) {
+		return false;
+	}
 	ArmSurfaceFill(address, size, word);
-	if (others != 0 || size > most || FillClearMode() == 2) {
+	if (others != 0 || size > most || FillClearMode() == 2 || metadata) {
 		return false;
 	}
 	g_counters.fills_consumed++;
