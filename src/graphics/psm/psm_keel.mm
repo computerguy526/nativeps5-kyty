@@ -93,6 +93,8 @@ const Keel::Renderer kPsm = [] {
 	r.present           = ApiPresent;
 	return r;
 }();
+// The table is installed when the library loads, before the host starts the GPU (psm is keel_gpu's only renderer).
+const bool kInstalled = (Keel::SetRenderer(&kPsm), true);
 } // namespace
 
 namespace Keel {
