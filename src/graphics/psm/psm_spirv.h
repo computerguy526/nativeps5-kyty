@@ -232,6 +232,15 @@ struct LinkStats {
 };
 bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats = nullptr);
 
+// NPS5_PSM_SEEN (psm_seen.h). Both return false, and leave the texts, when those have not the expected form.
+// The texts of a pipeline that draws depth alone (what else its pixel function puts out has no target), rewritten so that each pixel gets
+// the number of the triangle it shows, in colour slot 7: the instance's entry of a table at [[buffer(5)]] + the
+// triangle's number in its instance. Not for a pixel function that discards behind early tests: what it discards has
+// its depth.
+bool MslWriteIds(std::string& vertex, std::string& pixel);
+// A vertex function whose instance is the number at [[buffer(5)]], for a draw of one instance (base instance 0).
+bool MslOneInstance(std::string& vertex);
+
 // A mesh function that puts out, or keeps in threadgroup memory, more than Metal's 32 KiB, rewritten for a pixel
 // function that reads these locations (a mask): outputs it does not read are left out, and what a primitive hands
 // over from its vertices is made at the end from those. What the pixel function gets is the same. False: there is

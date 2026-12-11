@@ -22,6 +22,7 @@ inline constexpr uint32_t StateVersion = 1; // of the words' layout
 	out.stencil_format = in.stencil_format;
 	out.samples        = in.samples != 0 ? in.samples : 1;
 	out.mesh           = in.mesh != 0 ? 1 : 0;
+	out.variant        = in.variant;
 	out.topology       = out.mesh != 0 ? 0 : in.topology; // a mesh pipeline has none
 	// Coverage comes from the pixel stage's alpha.
 	out.alpha_to_coverage = out.samples > 1 && in.fragment_key != 0 && in.alpha_to_coverage != 0 ? 1 : 0;

@@ -633,6 +633,26 @@ id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fr
 	return function;
 }
 
+LinkedFunctions SeenFunctions(const ShaderModule* vertex, const ShaderModule* fragment, bool writes) {
+	if (vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
+	std::string vs = TextOf(*vertex), fs = TextOf(*fragment);
+	if (vs.empty() || fs.empty()) return {};
+	if (S().link) (void)MslLink(vs, fs);
+	LinkedFunctions out;
+	NSError*        error = nil;
+	const bool      fits  = writes ? MslWriteIds(vs, fs) : MslOneInstance(vs);
+	@autoreleasepool {
+		if (fits) out.vertex = [MakeLibrary(vs, {}, &error) newFunctionWithName:@"main0"];
+		if (out.vertex != nil) out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (out.fragment == nil && logged.fetch_add(1) < 16) {
+		std::fprintf(stderr, "[psm] seen: %s + %s stay as they are: %.300s\n", KeyName(*vertex).c_str(), KeyName(*fragment).c_str(),
+		             error != nil ? error.localizedDescription.UTF8String : "another form of text");
+	}
+	return out.fragment != nil ? out : LinkedFunctions {};
+}
+
 LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment) {
 	auto& s = S();
 	if (!s.link || vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
