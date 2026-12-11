@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/drawPrep/prepStats.h"
 #include "graphics/host_gpu/syncEpoch.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,12 @@ void Relax() noexcept {
 uint32_t SnapshotCount() {
 	static const auto count =
 	    static_cast<uint32_t>(EnvUnsigned("KYTY_CP_SEQ_SNAPSHOTS", 64, 4, 4096));
+	return count;
+}
+
+uint32_t SnapshotWake() {
+	static const auto count = std::min(
+	    static_cast<uint32_t>(EnvUnsigned("KYTY_CP_SEQ_WAKE", 0, 0, 4096)), SnapshotCount());
 	return count;
 }
 
@@ -156,7 +163,7 @@ void Sequencer::NoteHandoffDone(uint64_t submission) {
 	Bump();
 }
 
-bool Sequencer::WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewake_at) {
+bool Sequencer::WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewake_at, bool may_spin) {
 	Profiler::ScopedFrameWait frame_wait(Profiler::FrameWait::CpSeqSequencerWait);
 	auto                      start = NowNs();
 	// KYTY_SPIN_GATE: the wait spins only while the PC keeps CPUs idle. KYTY_SPIN_BUDGET: only a
@@ -179,7 +186,7 @@ bool Sequencer::WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewak
 		if (Stopping()) {
 			return false;
 		}
-		if ((spins & 63u) != 63u || NowNs() - start < spin_ns) {
+		if (may_spin && ((spins & 63u) != 63u || NowNs() - start < spin_ns)) {
 			Relax();
 			continue;
 		}
@@ -203,6 +210,30 @@ bool Sequencer::WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewak
 		start    = NowNs();
 		spin_tsc = DrawPrep::PrepStats::Tsc();
 	}
+}
+
+uint64_t Sequencer::FreedBy(std::deque<uint64_t>& ops, uint32_t count) const {
+	const auto executed = Executed();
+	while (!ops.empty() && ops.front() < executed) {
+		ops.pop_front();
+	}
+	return ops.empty() ? 0u : ops[ops.size() >= count ? count - 1u : 0u] + 1u;
+}
+
+bool Sequencer::AwaitSnapshot(std::deque<uint64_t>& ops) {
+	if (m_snapshots.HasFree()) {
+		return true;
+	}
+	const auto wake = SnapshotWake();
+	if (wake == 0) {
+		const auto wake_at = FreedBy(ops);
+		return Wait([this] { return m_snapshots.HasFree(); }, wake_at, wake_at);
+	}
+	// All entries are in use, so `ops` holds as many (a snapshot's op has been emitted: the
+	// resolver gets to it without the sequencer).
+	const auto wanted  = std::min(wake, m_snapshots.Capacity());
+	const auto wake_at = FreedBy(ops, wanted);
+	return Wait([this, wanted] { return m_snapshots.Free() >= wanted; }, wake_at, wake_at, false);
 }
 
 uint64_t Sequencer::AwaitAnswer(uint64_t op_sequence) {

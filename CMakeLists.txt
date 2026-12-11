@@ -2220,6 +2220,18 @@ if(LINUX)
 	target_link_libraries(cp_sequencer_tests Threads::Threads)
 endif()
 
+# The sequencer thread's waits (KYTY_CP_SEQ_WAKE): no lost wake-up, order, stopping while it sleeps. No Vulkan device.
+add_executable(cp_sequencer_wait_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CpSequencerWaitTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/cpSequencer.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandStream.cpp"
+)
+target_link_libraries(cp_sequencer_wait_tests common fmt::fmt Vulkan::Headers xxhash)
+target_include_directories(cp_sequencer_wait_tests PRIVATE ${inc_headers})
+if(LINUX)
+	target_link_libraries(cp_sequencer_wait_tests Threads::Threads)
+endif()
+
 add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
 
 set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")

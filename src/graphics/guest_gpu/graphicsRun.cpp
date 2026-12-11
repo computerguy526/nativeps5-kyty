@@ -7838,11 +7838,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
 
 uint32_t CommandProcessor::TakeSnapshot() {
 	auto& ring = m_sequencer->Snapshots();
-	if (!ring.HasFree()) {
-		const auto wake_at = OldestPendingOp(m_snapshot_ops);
-		if (!m_sequencer->Wait([&ring] { return ring.HasFree(); }, wake_at, wake_at)) {
-			return 0; // stopping
-		}
+	if (!m_sequencer->AwaitSnapshot(m_snapshot_ops)) {
+		return 0; // stopping
 	}
 	// The op this snapshot is for is the next one emitted.
 	m_snapshot_ops.push_back(m_ops->Emitted());
@@ -7897,15 +7894,19 @@ CpSeq::RegisterState* CommandProcessor::OpSnapshot(CpSeq::OpKind kind, const voi
 }
 
 uint64_t CommandProcessor::OldestPendingOp(std::deque<uint64_t>& ops) const {
-	const auto executed = m_sequencer->Executed();
-	while (!ops.empty() && ops.front() < executed) {
-		ops.pop_front();
-	}
-	return ops.empty() ? 0u : ops.front() + 1u;
+	return m_sequencer->FreedBy(ops);
 }
 
 bool CommandProcessor::WaitForWindowSpace() {
-	auto*      engine  = m_draw_prep.get();
+	auto* engine = m_draw_prep.get();
+	if (const auto wake = CpSeq::SnapshotWake(); wake != 0) { // KYTY_CP_SEQ_WAKE: a batch of slots
+		const auto wake_at = m_sequencer->FreedBy(m_published_ops, wake);
+		return m_sequencer->Wait(
+		    [this, engine, wake_at] {
+			    return engine->WindowHasSpace() && m_sequencer->Executed() >= wake_at;
+		    },
+		    wake_at, wake_at, false);
+	}
 	const auto wake_at = OldestPendingOp(m_published_ops);
 	return m_sequencer->Wait([engine] { return engine->WindowHasSpace(); }, wake_at, wake_at);
 }
