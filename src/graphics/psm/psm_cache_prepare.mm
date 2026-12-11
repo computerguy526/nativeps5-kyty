@@ -1,6 +1,7 @@
 // psmetal: builds the known shaders, pipelines and kernels ahead of their use (psm_cache_prepare.h).
 
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_memgov.h"
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
@@ -186,6 +187,7 @@ void Less() {
 	if (const auto total = s.total.load(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 	}
+	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
 	{
 		std::scoped_lock lock(s.mutex);
 		s.running.store(false);

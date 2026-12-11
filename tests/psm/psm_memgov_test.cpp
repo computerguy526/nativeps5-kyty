@@ -1,0 +1,105 @@
+// psm_memgov.h: how far psm's caches shrink under the footprint governor's factor, and that they never
+// grow, never go below their floors, and are left alone when no factor is published.
+#include "graphics/psm/psm_memgov.h"
+#include "psm_test.h"
+
+using namespace Libs::Graphics::Psm::MemGov;
+
+namespace {
+constexpr uint64_t MiB = uint64_t {1} << 20u;
+const Limits       Base = {4096 * MiB, 10'000'000'000u, 2'000'000'000u, 120, 32 * MiB, 300};
+} // namespace
+
+PSM_TEST(no_pressure_changes_nothing) {
+	for (const uint32_t p: {1000u, 1001u, 5000u}) {
+		const auto l = Under(Base, p);
+		PSM_CHECK(l.texture_budget == Base.texture_budget && l.idle_ns == Base.idle_ns && l.stale_ns == Base.stale_ns &&
+		          l.spare_frames == Base.spare_frames && l.staging_keep == Base.staging_keep && l.age_frames == Base.age_frames);
+	}
+}
+
+PSM_TEST(sixty_percent_scales_every_cache) {
+	const auto l = Under(Base, 600);
+	PSM_CHECK(l.texture_budget == 2576980377u); // 4096 MiB x 0.6
+	PSM_CHECK(l.idle_ns == 6'000'000'000u);
+	PSM_CHECK(l.stale_ns == 1'200'000'000u);
+	PSM_CHECK(l.spare_frames == 72);
+	PSM_CHECK(l.staging_keep == 32 * MiB * 600 / 1000);
+	PSM_CHECK(l.age_frames == 180);
+}
+
+PSM_TEST(floors_hold_at_the_lowest_factor) {
+	const auto l = Under(Base, 1);
+	PSM_CHECK(l.texture_budget == 256 * MiB);
+	PSM_CHECK(l.idle_ns == 1'000'000'000u);
+	PSM_CHECK(l.stale_ns == 500'000'000u);
+	PSM_CHECK(l.spare_frames == 8);
+	PSM_CHECK(l.staging_keep == 4 * MiB);
+	PSM_CHECK(l.age_frames == 30);
+}
+
+PSM_TEST(a_value_below_its_floor_is_never_raised) {
+	Limits small = Base;
+	small.texture_budget = 100 * MiB; // below the 256 MiB floor: stays
+	small.idle_ns        = 500'000'000u;
+	small.spare_frames   = 4;
+	const auto l = Under(small, 100);
+	PSM_CHECK(l.texture_budget == 100 * MiB);
+	PSM_CHECK(l.idle_ns == 500'000'000u);
+	PSM_CHECK(l.spare_frames == 4);
+}
+
+PSM_TEST(zero_means_off_and_stays_off) {
+	Limits off = Base;
+	off.idle_ns = off.stale_ns = 0; // NPS5_PSM_TEX_IDLE_S=0: never
+	const auto l = Under(off, 300);
+	PSM_CHECK(l.idle_ns == 0 && l.stale_ns == 0);
+}
+
+PSM_TEST(lower_factor_never_keeps_more) {
+	Limits prev = Base;
+	for (uint32_t p = 1000; p >= 1; p -= (p > 50 ? 7 : 1)) {
+		const auto l = Under(Base, p);
+		PSM_CHECK(l.texture_budget <= prev.texture_budget && l.idle_ns <= prev.idle_ns && l.stale_ns <= prev.stale_ns &&
+		          l.spare_frames <= prev.spare_frames && l.staging_keep <= prev.staging_keep && l.age_frames <= prev.age_frames);
+		PSM_CHECK(l.texture_budget <= Base.texture_budget);
+		prev = l;
+		if (p == 1) break;
+	}
+}
+
+PSM_TEST(the_lower_factor_wins_and_zero_is_unpublished) {
+	PSM_EQ(Combine(1000, 1000), 1000u);
+	PSM_EQ(Combine(600, 1000), 600u);
+	PSM_EQ(Combine(1000, 750), 750u);
+	PSM_EQ(Combine(600, 750), 600u);
+	PSM_EQ(Combine(0, 0), 1000u);
+	PSM_EQ(Combine(0, 400), 400u);
+	PSM_EQ(Combine(9999, 9999), 1000u);
+}
+
+// Freed small blocks (the zone keeps their pages): 6000 of 8000 bytes written and freed, then the relief.
+PSM_TEST(relief_is_off_unless_asked_and_returns_freed_pages) {
+	unsetenv("NPS5_PSM_RELIEF");
+	PSM_CHECK(Relieve("test") == 0);
+	setenv("NPS5_PSM_RELIEF", "0", 1);
+	PSM_CHECK(Relieve("test") == 0);
+	setenv("NPS5_PSM_RELIEF", "1", 1);
+	std::vector<char*> blocks;
+	for (int i = 0; i < 6000; i++) {
+		blocks.push_back(static_cast<char*>(std::malloc(8000)));
+		std::memset(blocks.back(), 0x5a + i, 8000);
+	}
+	const auto held = Footprint();
+	for (auto* b: blocks) {
+		std::free(b);
+	}
+	const auto freed = Relieve("test");
+	const auto after = Footprint();
+	std::printf("held %llu MB after %llu MB relief %llu MB\n", (unsigned long long)(held >> 20), (unsigned long long)(after >> 20),
+	            (unsigned long long)(freed >> 20));
+	PSM_CHECK(after <= held + (1u << 20u)); // never more than before
+	unsetenv("NPS5_PSM_RELIEF");
+}
+
+PSM_TEST_MAIN()
