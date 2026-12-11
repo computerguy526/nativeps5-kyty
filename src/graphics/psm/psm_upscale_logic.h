@@ -24,7 +24,9 @@ struct UeSettings {
 	uint32_t          max_in_w = 1920;
 	float             mv_sign = 1.0f, jitter_sign = 1.0f, jitter_sign_y = 1.0f;
 	bool              depth_reversed = false, depth_reversed_set = false;
-	bool              auto_exposure = false;
+	// As metalfx.cpp: MetalFX measures the exposure itself unless KYTY_METALFX_AUTO_EXPOSURE=0. (With an exposure of 1 a title's
+	// pre-exposed HDR scene blew out to lavender and white in Rayman's level 1 and menus.)
+	bool              auto_exposure = true;
 };
 
 // From the KYTY_METALFX* words; `get` = std::getenv. (Defaults as metalfx.cpp.)
