@@ -65,11 +65,12 @@ enum ShaderFlags : uint32_t {
 	// Reads off one guest pointer in a row: one look-up of the page table for the first and the last
 	// byte instead of one per dword.
 	ShaderFlagPageGroups = 1u << 15u,
-	// Metal's fast sin, cos and rsqrt instead of the precise ones. The same bits (every f32 tried,
-	// tests/psm/psm_maths_test.mm) for rsqrt and for angles up to 2^17; precise:: only adds the exact
-	// reduction of larger ones, about 50 instructions each. The guest's are defined up to 2^11.
+	// Metal's fast sin and cos instead of the precise ones. The same bits for angles up to 2^17 (every
+	// f32 tried, tests/psm/psm_maths_test.mm); precise:: only adds the exact reduction of larger
+	// ones, about 50 instructions each. The guest's are defined up to 2^11.
 	ShaderFlagFastTrig  = 1u << 16u,
-	// Metal's fast sqrt: up to 2 units in the last place off.
+	// Metal's fast sqrt (up to 2 units in the last place off) and rsqrt: the same bits by itself, but
+	// the compiler combines it with what is around it, which moves the last bit of some normals.
 	ShaderFlagFastRoots = 1u << 17u,
 	// Each outermost loop of the entry point starts with a budget of its own. One budget handed from
 	// loop to loop makes everything behind a loop conditional: the compiler then keeps loops that run
@@ -77,10 +78,16 @@ enum ShaderFlags : uint32_t {
 	ShaderFlagLoopReset = 1u << 18u,
 	// The ray tracing node test is a function that is called, not a copy at every place.
 	ShaderFlagNodeCall = 1u << 19u,
+	// Vertex shaders: a bounds-checked read of a dword loads either that dword or the buffer's first one, and then
+	// selects: no branch around each load, so the compiler can move the loads to where they are used.
+	ShaderFlagSelectReads = 1u << 20u,
+	// Vertex shaders: bounds-checked reads of two to four dwords in a row are one load (bone matrices);
+	// the dwords outside the buffer are left out of it. Best with ShaderFlagSelectReads.
+	ShaderFlagVectorReads = 1u << 21u,
 };
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
-inline constexpr uint32_t ShaderOptMask    = 0xfffu;
+inline constexpr uint32_t ShaderOptMask    = 0x3fffu;
 inline constexpr uint32_t ShaderOptDefault = 7;
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
@@ -162,7 +169,7 @@ struct ArgWriter {
 inline constexpr uint32_t SpirvConverterVersion = 8;
 // The version of the texts made with the options that are off by default: a change to one of those
 // raises this one, and what is stored for the default options stays valid.
-inline constexpr uint32_t SpirvOptionsVersion = 9;
+inline constexpr uint32_t SpirvOptionsVersion = 11;
 constexpr uint32_t ConverterVersion(uint32_t flags) {
 	return (flags >> ShaderOptShift & ShaderOptMask & ~7u) != 0 ? SpirvOptionsVersion : SpirvConverterVersion;
 }
@@ -185,6 +192,11 @@ void SetGraphicsLoopBudget(uint32_t iterations);
 // A step of SpirvToMsl (tests): a new budget in front of every outermost loop of the entry point.
 // Returns the loops found.
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
+
+// A step of SpirvToMsl (tests): bounds-checked dword reads without a branch. Returns the reads.
+uint32_t MslSelectReads(std::string& msl);
+// The same for reads of neighbouring dwords: one load for two to four of them. Returns the loads.
+uint32_t MslVectorReads(std::string& msl);
 
 // A step of SpirvToMsl (tests): three or more reads in a row off one guest pointer look the page table
 // up once or twice (the first and the last read's page), as far as no read may be skipped in between.

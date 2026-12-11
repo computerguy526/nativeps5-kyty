@@ -403,6 +403,80 @@ static void OptionTextTest() {
 	for (uint32_t bit = 3; bit < 12; bit++) CHECK(ConverterVersion(1u << (bit + ShaderOptShift)) == SpirvOptionsVersion);
 }
 
+// Bounds-checked reads without a branch, and several in one load: the same dwords, inside the buffer, across
+// its end and outside.
+static void ReadTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto checked = [](int name, const std::string& index, const std::string& array, const std::string& dwords) {
+		const auto v = "_" + std::to_string(name);
+		return "    uint " + v + ";\n    if (" + index + " < " + dwords + ")\n    {\n        " + v + " = " + array + "[" + index + "];\n    }\n    else\n    {\n        " + v + " = 0u;\n    }\n";
+	};
+	std::string text = "#include <metal_stdlib>\nusing namespace metal;\nstruct B\n{\n    uint _m0[1];\n};\n"
+	                   "struct Set\n{\n    constant B* buffers [[id(0)]][1];\n    constant uint* sizes [[id(1)]];\n};\n"
+	                   "kernel void main0(constant Set& spvDescriptorSet0 [[buffer(0)]], device const uint* in [[buffer(1)]], device uint* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n{\n"
+	                   "    uint _1 = in[id * 2u];\n    uint _2 = in[id * 2u + 1u];\n    uint _3 = 8u;\n    uint _9 = (spvDescriptorSet0.sizes[0] - 0) / 4;\n";
+	const std::string array = "spvDescriptorSet0.buffers[0u]->_m0";
+	for (int k = 0; k < 4; k++) { // a row of four, indexed as the buffer loads with an offset of their own
+		const auto a = "_" + std::to_string(10 + k), b = "_" + std::to_string(20 + k);
+		text += "    uint " + a + " = ((_1 * 16u) + " + (k == 0 ? std::string("_3") : "(_3 + " + std::to_string(4 * k) + "u)") + ") + _2;\n";
+		text += "    uint " + b + " = ((" + a + " >= _2) ? " + a + " : 4294967295u) >> 2u;\n" + checked(30 + k, b, array, "_9");
+	}
+	for (int k = 0; k < 3; k++) { // three, the other way round; then one that does not follow
+		const auto b = "_" + std::to_string(40 + k);
+		text += "    uint " + b + " = ((_1 + " + std::to_string(4 * k + 4) + "u) >> 2u) + (_2 >> 2u);\n" + checked(50 + k, b, array, "_9");
+	}
+	text += "    uint _60 = ((_1 + 64u) >> 2u) + (_2 >> 2u);\n" + checked(61, "_60", array, "(spvDescriptorSet0.sizes[0] - 0) / 4");
+	for (int k = 0; k < 8; k++) text += "    out[id * 8u + " + std::to_string(k) + "u] = _" + std::to_string(k < 4 ? 30 + k : k < 7 ? 46 + k : 61) + ";\n";
+	text += "}\n";
+	std::string select = text, vector = text;
+	CHECK(MslSelectReads(select) == 8 && select.find("if (_") == std::string::npos);
+	CHECK(MslVectorReads(vector) == 2 && vector.find("psm_read4(") != std::string::npos && vector.find("psm_read3(") != std::string::npos);
+	std::string both = vector;
+	CHECK(MslSelectReads(both) == 1 && both.find("if (_") == std::string::npos);
+	constexpr uint32_t    Dwords = 37, Cases = 4096;
+	std::vector<uint32_t> in;
+	for (uint32_t i = 0; i < Cases; i++) {
+		in.push_back(i < 1024 ? i : i < 2048 ? 0x0fffff00u + i : 0x40000000u + i * 65537u);
+		in.push_back(i % 3 == 0 ? 0u : i % 7);
+	}
+	std::vector<uint32_t> results[4];
+	for (int side = 0; side < 4; side++) {
+		NSError*       error   = nil;
+		id<MTLLibrary> library = [device newLibraryWithSource:@((side == 0 ? text : side == 1 ? select : side == 2 ? vector : both).c_str()) options:nil error:&error];
+		CHECK(library != nil);
+		if (library == nil) return;
+		id<MTLComputePipelineState> pso  = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"] error:&error];
+		id<MTLBuffer>               data = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+		for (uint32_t i = 0; i < 1024; i++) static_cast<uint32_t*>(data.contents)[i] = i < Dwords ? 1000 + i : 0xdeadbeefu;
+		id<MTLBuffer> size = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		*static_cast<uint32_t*>(size.contents) = Dwords * 4;
+		id<MTLBuffer> args = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		static_cast<uint64_t*>(args.contents)[0] = data.gpuAddress;
+		static_cast<uint64_t*>(args.contents)[1] = size.gpuAddress;
+		id<MTLBuffer>                list = [device newBufferWithBytes:in.data() length:in.size() * 4 options:MTLResourceStorageModeShared];
+		id<MTLBuffer>                out  = [device newBufferWithLength:Cases * 32 options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer>         cb   = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e    = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:0];
+		[e setBuffer:list offset:0 atIndex:1];
+		[e setBuffer:out offset:0 atIndex:2];
+		[e useResource:data usage:MTLResourceUsageRead];
+		[e useResource:size usage:MTLResourceUsageRead];
+		[e dispatchThreads:MTLSizeMake(Cases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		results[side].assign(static_cast<uint32_t*>(out.contents), static_cast<uint32_t*>(out.contents) + Cases * 8);
+	}
+	CHECK(results[0] == results[1] && results[0] == results[2] && results[0] == results[3]);
+	CHECK(std::ranges::count(results[0], 0xdeadbeefu) == 0 && std::ranges::count_if(results[0], [](uint32_t v) { return v >= 1000; }) > 100);
+	// A row that begins inside and ends outside.
+	bool partly = false;
+	for (uint32_t i = 0; i < Cases; i++) partly |= results[0][i * 8] != 0 && results[0][i * 8 + 3] == 0;
+	CHECK(partly);
+}
+
 // Grouped look-ups of the guest page table: the same pointers, and the same pages noted as missing, as
 // the reads one by one; at every place a run of reads can have around a page's end.
 static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -562,6 +636,7 @@ int main() {
 		RetryTest();
 		TextTest();
 		OptionTextTest();
+		ReadTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);
 		ShutdownShaders();

@@ -1116,6 +1116,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			               " loops (" + std::to_string(scan.loops) + " in the SPIR-V)";
 			return result;
 		}
+		if (model == spv::ExecutionModelVertex) { // (pixel and compute shaders gain nothing)
+			if ((flags & ShaderFlagVectorReads) != 0) MslVectorReads(msl);
+			if ((flags & ShaderFlagSelectReads) != 0) MslSelectReads(msl);
+		}
 		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
@@ -1139,8 +1143,8 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				}
 			}
 		};
-		if ((flags & ShaderFlagFastTrig) != 0) fast({"sin(", "cos(", "rsqrt("});
-		if ((flags & ShaderFlagFastRoots) != 0) fast({"sqrt("});
+		if ((flags & ShaderFlagFastTrig) != 0) fast({"sin(", "cos("});
+		if ((flags & ShaderFlagFastRoots) != 0) fast({"rsqrt(", "sqrt("});
 		if ((flags & ShaderFlagNodeCall) != 0) {
 			const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
 			if (const auto at = msl.find(inlined); at != std::string::npos) {
@@ -1302,6 +1306,219 @@ uint32_t MslResetLoopBudget(std::string& msl, uint32_t total) {
 		msl.insert(heads[i], std::string(indent, ' ') + name + " = " + std::to_string(each) + "u;\n");
 	}
 	return static_cast<uint32_t>(heads.size());
+}
+
+namespace {
+
+// A bounds-checked read of one dword, as SPIRV-Cross writes it:
+//   uint _2;
+//   if (_1 < <dwords>)
+//   {
+//       _2 = <array>[_1];
+//   }
+//   else
+//   {
+//       _2 = 0u;
+//   }
+struct CheckedRead {
+	std::string_view name, index, dwords, array; // _2, _1, the size in dwords, "spvDescriptorSet0.buffers[1u]->_m0"
+};
+constexpr size_t CheckedReadLines = 9;
+
+struct TextLines {
+	std::vector<std::string_view> lines;
+	explicit TextLines(const std::string& text) {
+		for (size_t pos = 0; pos < text.size();) {
+			auto end = text.find('\n', pos);
+			if (end == std::string::npos) end = text.size();
+			lines.emplace_back(text.data() + pos, end - pos);
+			pos = end + 1;
+		}
+	}
+	[[nodiscard]] size_t Indent(size_t i) const { return i < lines.size() ? lines[i].find_first_not_of(' ') : std::string_view::npos; }
+	// The line without its indent, which has to be `indent`.
+	[[nodiscard]] std::string_view At(size_t i, size_t indent) const {
+		return indent != std::string_view::npos && Indent(i) == indent ? lines[i].substr(indent) : std::string_view();
+	}
+	bool Read(size_t i, size_t indent, CheckedRead& r) const {
+		const auto name = At(i, indent), test = At(i + 1, indent), read = At(i + 3, indent + 4);
+		if (!name.starts_with("uint _") || !name.ends_with(";") || !test.starts_with("if (_") || !test.ends_with(")")) return false;
+		r.name = name.substr(5, name.size() - 6);
+		const auto less = test.find(" < ");
+		if (less == std::string_view::npos || !std::ranges::all_of(r.name, WordChar)) return false;
+		r.index  = test.substr(4, less - 4);
+		r.dwords = test.substr(less + 3, test.size() - less - 4);
+		if (!std::ranges::all_of(r.index, WordChar) || At(i + 2, indent) != "{" || At(i + 4, indent) != "}" || At(i + 5, indent) != "else" ||
+		    At(i + 6, indent) != "{" || At(i + 7, indent + 4) != std::string(r.name) + " = 0u;" || At(i + 8, indent) != "}") {
+			return false;
+		}
+		const auto start = std::string(r.name) + " = ", stop = "._m0[" + std::string(r.index) + "];", stop2 = "->_m0[" + std::string(r.index) + "];";
+		if (!read.starts_with(start) || (!read.ends_with(stop) && !read.ends_with(stop2))) return false;
+		r.array = read.substr(start.size(), read.size() - start.size() - r.index.size() - 3); // up to "_m0"
+		return r.array.starts_with("spvDescriptorSet0.") || r.array.starts_with("(*spvDescriptorSet0.");
+	}
+};
+
+// The reads' helpers. The first dword of a binding can always be read (psm_bind.mm: an empty one is
+// 16 zero bytes).
+void InsertReadHelpers(std::string& msl, bool vectors) {
+	const std::string use = "using namespace metal;\n";
+	if (msl.find("uint psm_read(") != std::string::npos && !vectors) return;
+	std::string helper;
+	for (const std::string space: {"constant", "device"}) {
+		const std::string start = "static inline __attribute__((always_inline)) ";
+		if (msl.find(start + "uint psm_read(" + space) == std::string::npos) {
+			helper += start + "uint psm_read(" + space + " const uint* p, uint i, uint n)\n"
+			          "{\n    const bool inside = i < n;\n    const uint v = p[select(0u, i, inside)];\n    return select(0u, v, inside);\n}\n";
+		}
+		for (uint32_t width = 2; vectors && width <= 4; width++) {
+			const auto  w = std::to_string(width);
+			std::string steps;
+			for (uint32_t k = 0; k < width; k++) steps += std::string(k != 0 ? ", " : "") + std::to_string(k) + "u";
+			// (A row that ends behind the buffer reads at most 12 bytes there, and leaves them out.)
+			helper += start + "uint" + w + " psm_read" + w + "(" + space + " const uint* p, bool row, uint i, uint n)\n{\n" +
+			          "    const bool first = row && i < n;\n" +
+			          "    const uint" + w + " v = uint" + w + "(*(" + space + " const packed_uint" + w + "*)(p + select(0u, i, first)));\n" +
+			          "    return select(uint" + w + "(0u), v, first && (i + uint" + w + "(" + steps + ") < n));\n}\n";
+		}
+	}
+	msl.insert(msl.find(use) + use.size(), helper);
+}
+
+} // namespace
+
+uint32_t MslSelectReads(std::string& msl) {
+	if (msl.find("using namespace metal;\n") == std::string::npos) return 0;
+	const TextLines text(msl);
+	uint32_t        found = 0;
+	std::string     out;
+	out.reserve(msl.size() + 1024);
+	for (size_t i = 0; i < text.lines.size(); i++) {
+		const auto  indent = text.Indent(i);
+		CheckedRead r;
+		if (text.Read(i, indent, r)) {
+			out.append(indent, ' ').append("uint ").append(r.name).append(" = psm_read(").append(r.array).append(", ").append(r.index).append(", ").append(r.dwords).append(");\n");
+			found++;
+			i += CheckedReadLines - 1;
+		} else {
+			out.append(text.lines[i]).append("\n");
+		}
+	}
+	if (found == 0) return 0;
+	msl = std::move(out);
+	InsertReadHelpers(msl, false);
+	return found;
+}
+
+uint32_t MslVectorReads(std::string& msl) {
+	if (msl.find("using namespace metal;\n") == std::string::npos) return 0;
+	const TextLines text(msl);
+	// One read with the lines before it that work out its index:
+	//   uint _a = ((<p>) + (<y> + 8u)) + <c>;
+	//   uint _1 = ((_a >= <c>) ? _a : 4294967295u) >> 2u;      or      uint _1 = ((<p> + 8u) >> 2u) + (<c> >> 2u);
+	struct Element {
+		CheckedRead read;
+		size_t      lines = 0;
+		std::string key;         // what two reads of a row have in common
+		uint32_t    offset = 0;  // in bytes
+		std::string row;         // whether the first read's index is followed by the others'
+	};
+	const auto number = [](std::string_view s, uint32_t& value) { // "8u"
+		if (s.size() < 2 || s.size() > 7 || !s.ends_with("u")) return false;
+		value = 0;
+		for (const char c: s.substr(0, s.size() - 1)) {
+			if (c < '0' || c > '9') return false;
+			value = value * 10 + uint32_t(c - '0');
+		}
+		return true;
+	};
+	// "<rest> + 8u" -> its parts.
+	const auto plus = [&](std::string_view s, std::string_view& rest, uint32_t& value) {
+		const auto at = s.rfind(" + ");
+		if (at == std::string_view::npos || !number(s.substr(at + 3), value)) return false;
+		rest = s.substr(0, at);
+		return true;
+	};
+	const auto word = [](std::string_view s) { return !s.empty() && std::ranges::all_of(s, WordChar); };
+	const auto define = [&](size_t i, size_t indent, std::string_view& name, std::string_view& value) { // "uint _1 = <value>;"
+		const auto line = text.At(i, indent);
+		const auto eq   = line.find(" = ");
+		if (!line.starts_with("uint _") || !line.ends_with(";") || eq == std::string_view::npos) return false;
+		name  = line.substr(5, eq - 5);
+		value = line.substr(eq + 3, line.size() - eq - 4);
+		return word(name);
+	};
+	const auto parse = [&](size_t i, size_t indent, Element& e) {
+		std::string_view name, value, name2, value2;
+		if (!define(i, indent, name, value)) return false;
+		if (define(i + 1, indent, name2, value2) && text.Read(i + 2, indent, e.read) && e.read.index == name2) {
+			const auto at = value.rfind(" + ");
+			if (at == std::string_view::npos) return false;
+			const auto c = value.substr(at + 3);
+			auto       p = value.substr(0, at);
+			if (!word(c) || !p.starts_with("(") || !p.ends_with(")") ||
+			    value2 != "((" + std::string(name) + " >= " + std::string(c) + ") ? " + std::string(name) + " : 4294967295u) >> 2u") {
+				return false;
+			}
+			p = p.substr(1, p.size() - 2); // "<x> + _y" or "<x> + (_y + 8u)"
+			std::string_view y;
+			e.offset = 0;
+			if (p.ends_with("u)")) {
+				const auto open = p.rfind('(');
+				if (open == std::string_view::npos || !plus(p.substr(open + 1, p.size() - open - 2), y, e.offset) || !word(y)) return false;
+				e.key = std::string(p.substr(0, open)) + std::string(y);
+			} else {
+				e.key = std::string(p);
+			}
+			e.key += "|" + std::string(c);
+			e.row   = std::string(name) + " >= " + std::string(c);
+			e.lines = 2 + CheckedReadLines;
+		} else if (text.Read(i + 1, indent, e.read) && e.read.index == name) {
+			// "((<p> + 8u) >> 2u) + (<c> >> 2u)"
+			const auto mid = value.find(" >> 2u) + (");
+			if (mid == std::string_view::npos || !value.starts_with("((") || !value.ends_with(" >> 2u)") || value.find(')') != mid - 1) return false;
+			std::string_view p;
+			if (!plus(value.substr(2, mid - 3), p, e.offset) || !word(p)) return false;
+			e.key   = std::string(p) + value.data()[0] + std::string(value.substr(mid));
+			e.row   = std::string(p) + " <= " + std::to_string(0xffffffffu - e.offset - 16u) + "u";
+			e.lines = 1 + CheckedReadLines;
+		} else {
+			return false;
+		}
+		e.key += "|" + std::string(e.read.array) + "|" + std::string(e.read.dwords);
+		return true;
+	};
+	uint32_t    rows = 0;
+	std::string out;
+	out.reserve(msl.size() + 4096);
+	for (size_t i = 0; i < text.lines.size();) {
+		const auto           indent = text.Indent(i);
+		std::vector<Element> row;
+		size_t               next = i;
+		for (Element e; row.size() < 4 && indent != std::string_view::npos && parse(next, indent, e); e = {}) {
+			if (!row.empty() && (e.key != row[0].key || e.offset != row[0].offset + 4 * row.size())) break;
+			next += e.lines;
+			row.push_back(std::move(e));
+		}
+		if (row.size() < 2) {
+			out.append(text.lines[i]).append("\n");
+			i++;
+			continue;
+		}
+		const std::string pad(indent, ' '), n = std::to_string(rows++), width = std::to_string(row.size());
+		for (size_t at = i; const auto& e: row) { // (the indices stay: something else may use them)
+			for (size_t k = 0; k + CheckedReadLines < e.lines; k++) out.append(text.lines[at + k]).append("\n");
+			at += e.lines;
+		}
+		out += pad + "const uint" + width + " psm_row" + n + " = psm_read" + width + "(" + std::string(row[0].read.array) + ", " + row[0].row + ", " +
+		       std::string(row[0].read.index) + ", " + std::string(row[0].read.dwords) + ");\n";
+		for (size_t k = 0; k < row.size(); k++) out += pad + "uint " + std::string(row[k].read.name) + " = psm_row" + n + "[" + std::to_string(k) + "];\n";
+		i = next;
+	}
+	if (rows == 0) return 0;
+	msl = std::move(out);
+	InsertReadHelpers(msl, true);
+	return rows;
 }
 
 uint32_t MslGroupPages(std::string& msl) {

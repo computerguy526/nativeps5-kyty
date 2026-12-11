@@ -43,6 +43,7 @@ constexpr uint32_t LoopBudget  = 256;
 
 uint32_t g_probe_size = 4; // --probe-size (with --probe-only: how the time grows, to find what hangs)
 bool     g_probe_times = false;
+uint32_t g_instances   = 1; // a vertex shader's draw: this many instances of the same vertices
 
 [[noreturn]] void Stop(int code, const std::string& why) {
 	std::printf("{\"stop\":%d,\"why\":\"%s\"}\n", code, why.c_str());
@@ -210,6 +211,7 @@ struct RefProgram {
 	bool                  compute = false, with_depth = false;
 
 	RefProgram(Vk& v, const Iface& i): vk(v), f(i) {}
+	double ms = 0; // the last run, submit to fence
 	bool Module(const std::vector<uint32_t>& w, VkShaderModule& m) {
 		VkShaderModuleCreateInfo mi {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, w.size() * 4, w.data()};
 		VK(vkCreateShaderModule(vk.dev, &mi, nullptr, &m));
@@ -432,7 +434,7 @@ struct RefProgram {
 			vkCmdBindVertexBuffers(c, 0, 1, &vertices.b, &zero);
 			VkRect2D sci {{0, 0}, {probe ? g_probe_size : Size, probe ? g_probe_size : Size}};
 			vkCmdSetScissor(c, 0, 1, &sci);
-			vkCmdDraw(c, f.model == 4 ? 6 : probe ? 3 : VertexCount, 1, 0, 0);
+			vkCmdDraw(c, f.model == 4 ? 6 : probe ? 3 : VertexCount, f.model == 4 || probe ? 1 : g_instances, 0, 0);
 			vkCmdEndRendering(c);
 		}
 		full();
@@ -460,9 +462,11 @@ struct RefProgram {
 		VkFence           fence {};
 		VkFenceCreateInfo fi {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 		VK(vkCreateFence(vk.dev, &fi, nullptr, &fence));
-		const auto t0 = NowMs();
+		const auto   t0 = NowMs();
+		const double w0 = CFAbsoluteTimeGetCurrent();
 		if (const auto r = vkQueueSubmit(vk.queue, 1, &si, fence); r != VK_SUCCESS) Stop(4, "R submit " + std::to_string(int(r)));
 		if (const auto r = vkWaitForFences(vk.dev, 1, &fence, VK_TRUE, uint64_t(CbTimeoutMs) * 1000 * 1000); r != VK_SUCCESS) Stop(r == VK_TIMEOUT ? 5 : 4, "R wait " + std::to_string(int(r)));
+		ms = (CFAbsoluteTimeGetCurrent() - w0) * 1000.0;
 		if (g_probe_times) std::printf("   R %u x %u: %llu ms submit to fence\n", g_probe_size, g_probe_size, NowMs() - t0), std::fflush(stdout);
 		if (probe && NowMs() - t0 > ProbeMs) return error = "R probe slow: " + std::to_string(NowMs() - t0) + " ms", false;
 		const auto words = [](const void* p, size_t bytes) {
@@ -505,6 +509,9 @@ struct Mt {
 };
 
 struct NewProgram {
+	double                     ms = 0; // the last run, GPU
+	bool                       timed = false;
+	std::string                sink; // timed: the pixel function
 	Mt&                        mt;
 	const Iface&               f;
 	std::string                error, msl;
@@ -537,6 +544,30 @@ struct NewProgram {
 	bool Build(const std::vector<uint32_t>& pass_vertex, uint32_t capture_stride) {
 		stride             = capture_stride;
 		NSError*        e  = nil;
+		if (timed && f.model == 0) {
+			// Only timed, so the game's own text (nothing is stored): every vertex ends up at one point, so
+			// that no triangle is clipped or drawn, and a pixel function reads all outputs and the position.
+			const std::string back = "\n    return out;\n", open = "struct main0_out\n{\n";
+			const auto        start = msl.find(open);
+			const auto        at    = msl.rfind(back);
+			if (start == std::string::npos || at == std::string::npos) return error = "timed: unexpected text", false;
+			std::string members, sum = "i.psm_pos";
+			for (size_t pos = start + open.size(); msl.compare(pos, 2, "};") != 0;) {
+				const auto end  = msl.find('\n', pos);
+				const auto line = msl.substr(pos, end - pos);
+				if (line.find("[[user(locn") != std::string::npos && line.find("float4 ") != std::string::npos) {
+					members += line + "\n";
+					const auto name = line.find("float4 ") + 7;
+					sum += " + i." + line.substr(name, line.find(' ', name) - name);
+				}
+				pos = end + 1;
+			}
+			sink = "#include <metal_stdlib>\nusing namespace metal;\nstruct psm_in\n{\n" + members + "    float4 psm_pos [[user(psmpos)]];\n};\n"
+			       "fragment float4 main0(psm_in i [[stage_in]]) { return " + sum + "; }\n";
+			msl.insert(at, std::string("\n    out.psm_pos = out.gl_Position; out.gl_Position = float4(0.0, 0.0, 0.5, 1.0);") +
+			                   (msl.find("gl_ClipDistance [[") != std::string::npos ? " out.gl_ClipDistance[0] = 0.0;" : ""));
+			msl.insert(start + open.size(), "    float4 psm_pos [[user(psmpos)]];\n");
+		}
 		id<MTLFunction> fn = Function(msl);
 		if (fn == nil) return false;
 		if (f.model == 5) {
@@ -567,6 +598,7 @@ struct NewProgram {
 			dss                           = [mt.dev newDepthStencilStateWithDescriptor:sd];
 		} else {
 			d.vertexFunction       = fn;
+			if (!sink.empty()) d.fragmentFunction = Function(sink);
 			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
 			bool any = false;
 			for (const auto& a: f.inputs) {
@@ -728,7 +760,9 @@ struct NewProgram {
 				} else {
 					[e setVertexBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
 					[e setVertexBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
-					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:probe ? 3 : VertexCount]; // (no fragment function)
+					// (no fragment function; timed with a viewport that leaves no triangle a pixel)
+					if (g_instances > 1) [e setViewport:(MTLViewport) {0, 0, 1e-3, 1e-3, 0, 1}];
+					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:probe ? 3 : VertexCount instanceCount:probe ? 1 : g_instances];
 				}
 				[e endEncoding];
 			}
@@ -753,7 +787,8 @@ struct NewProgram {
 			if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, int64_t(CbTimeoutMs) * int64_t(NSEC_PER_MSEC))) != 0) Stop(5, "P command buffer timeout");
 			if (cb.status == MTLCommandBufferStatusError) Stop(4, std::string("P gpu error: ") + cb.error.localizedDescription.UTF8String);
 			if (g_probe_times) std::printf("   P %u x %u: %.2f ms GPU\n", g_probe_size, g_probe_size, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0), std::fflush(stdout);
-			if (const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; probe && ms > ProbeMs) return error = "P probe slow: " + std::to_string(int(ms)) + " ms", false;
+			ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+			if (probe && ms > ProbeMs) return error = "P probe slow: " + std::to_string(int(ms)) + " ms", false;
 			const auto words = [](const void* p, size_t bytes) {
 				std::vector<uint32_t> v(bytes / 4);
 				std::memcpy(v.data(), p, v.size() * 4);
@@ -806,7 +841,7 @@ int main(int argc, char** argv) {
 	std::string              inputs_dir;
 	bool                     probe_only = false;
 	Watch                    watch; // --watch: triage of one compute module
-	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget;
+	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget, vtime = 0;
 	Mt                       mt;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
@@ -830,6 +865,7 @@ int main(int argc, char** argv) {
 		else if (a == "--probe-only") probe_only = g_probe_times = true; // only the 4x4 / one group runs, to find what hangs
 		else if (a == "--inputs") inputs_dir = next(); // captured inputs: <dir>/<module>.inp
 		else if (a == "--budget") budget = std::stoul(next());
+		else if (a == "--vtime") vtime = uint32_t(std::clamp(std::stoul(next()), 0ul, 40000ul)); // vertex: time with this many instances
 		else if (a == "--out") out_path = next();
 		else if (a.starts_with("--")) {
 			std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -874,6 +910,7 @@ int main(int argc, char** argv) {
 			capture = CaptureCompute(w, CaptureBinding, Groups[0], local, watch.count != 0 ? &watch : nullptr) * 8 * local * Groups[0] * Groups[1];
 		}
 		std::vector<std::string> names;
+		const auto               original = w; // (timed: what the game runs)
 		if (f.model == 0) {
 			const auto cap = CaptureVertex(w, CaptureBinding, VertexCount);
 			stride         = cap.stride;
@@ -1022,6 +1059,49 @@ int main(int argc, char** argv) {
 					             c.max_half_ulp, c.seen.size(), cleared, changed, unstable, ign.diff, c.where.c_str(), Hex(c.r).c_str(), Hex(c.p).c_str());
 				}
 			}
+		}
+		auto timed = MakeInputs(f, profiles.empty() ? Profile::Signed : profiles.front(), 1);
+		if (vtime != 0 && f.model == 0 && (inputs_dir.empty() || OverlayCaptured(ReadWords(inputs_dir + "/" + name + ".inp"), timed))) {
+			// ns a vertex: many instances less one, the smallest of nine. The reference by the wall clock.
+			Outputs none;
+			if (!inflight.empty()) std::ofstream(inflight) << name << "\ntiming\n";
+			bool built = true;
+			news.clear();
+			for (const auto flags: flag_sets) {
+				auto p   = std::make_unique<NewProgram>(mt, f);
+				p->timed = true;
+				built &= p->Convert(original, flags) && p->Build(pass, 0);
+				if (!built) skip("timed: " + p->error);
+				news.push_back(std::move(p));
+			}
+			if (!built) continue;
+			// Program 0: the reference; the last: the first of the others once more (A/A).
+			const size_t        programs = news.size() + 2;
+			std::vector<double> low(programs, 1e9), one(programs, 1e9);
+			bool                fine = true;
+			for (int round = 0; fine && round < 9; round++) {
+				for (size_t q = 0; fine && q < programs; q++) {
+					const size_t k = (q + size_t(round)) % programs;
+					if (k == 0 && round > 2) continue;
+					NewProgram* p = k == 0 ? nullptr : news[k == programs - 1 ? 0 : k - 1].get();
+					if (p != nullptr && p->rpso == nil) continue; // (the same text as an earlier one)
+					for (int many = round == 0 ? 0 : 1; fine && many < 2; many++) {
+						g_instances    = many != 0 ? vtime : 1;
+						fine           = p == nullptr ? ref.Run(timed, none) : p->Run(timed, none);
+						const double t = p == nullptr ? ref.ms : p->ms;
+						auto&        x = many != 0 ? low[k] : one[k];
+						x              = std::min(x, t);
+					}
+				}
+			}
+			g_instances      = 1;
+			std::string line = "{\"f\":\"" + name + "\",\"v\":\"VTIME\"";
+			for (size_t k = 0; fine && k < programs; k++) {
+				if (low[k] > 1e8) continue;
+				line += ",\"" + (k == 0 ? "r" : k == programs - 1 ? "again" : "p" + Hex(flag_sets[k - 1], 1)) +
+				        "\":" + std::to_string((low[k] - std::min(one[k], low[k])) * 1e6 / (double(vtime - 1) * VertexCount));
+			}
+			std::fprintf(jf, "%s}\n", line.c_str());
 		}
 		std::fflush(jf);
 		// (Vulkan objects are left to the process's end: one process per few modules.)
