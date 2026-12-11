@@ -689,6 +689,20 @@ void NoteFlushHeld() noexcept {
 	S().stats.flushes_held.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool FrameDoneWaits() noexcept {
+	static const bool on = EnvBool("NPS5_PSM_FRAME_DONE", false);
+	return on;
+}
+
+uint64_t RecordedTick() noexcept {
+	DrainQueuedDraws();
+	return CommandBufferOpen() ? CurrentTick() : CurrentTick() - 1;
+}
+
+void WaitFrameDone(uint64_t tick) {
+	Wait(tick, WaitReason::Idle);
+}
+
 void WaitIdle(WaitReason reason) {
 	(void)Flush(FlushCause::Finish);
 	Wait(CurrentTick() - 1, reason);
