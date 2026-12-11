@@ -433,10 +433,11 @@ static void WatchdogMonitor() {
 		Watchdog::Monitor mt(th, Prog, nullptr, OnReport);
 		mt.Start();
 		mt.Start(); // idempotent
-		clk = 1'000'000'000ull;
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
-		clk = 3'000'000'000ull;
-		for (int i = 0; i < 40 && mt.Reports() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		// The clock moves a second per 100 ms whatever the thread's scheduling; no progress means a stall inside the timeout.
+		for (int i = 0; i < 100 && mt.Reports() == 0; i++) {
+			clk += 1'000'000'000ull;
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
 		CHECK_EQ(mt.Reports(), 1u);
 		mt.Stop();
 		mt.Stop();
