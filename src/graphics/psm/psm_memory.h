@@ -79,6 +79,8 @@ void SetFaultAheadPages(uint32_t host_pages) noexcept;
 // The GPU writes [address, +size) in the tick being recorded (a storage buffer V#, DMA on the GPU
 // timeline, an image written back to guest memory). Advances the range's version.
 void MarkGpuWritten(uint64_t address, uint64_t size);
+// NPS5_PSM_WRITE_LOG (psm_writelog.h): says so if the range is in the word's. Any thread.
+void LogGuestWrite(const char* what, uint64_t address, uint64_t size);
 // The GPU stores through guest pointers (BDA) in the tick being recorded: anywhere. Only
 // ResolveOrdered and GpuWriteTickAny take it into account.
 void MarkGpuWrittenAnywhere();

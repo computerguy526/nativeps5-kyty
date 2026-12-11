@@ -1671,6 +1671,7 @@ uint8_t* HostWritable(uint64_t address, uint64_t size) {
 	if (!Memory::IsMapped(address, size)) {
 		return nullptr;
 	}
+	Memory::LogGuestWrite("a fill or copy on the CPU", address, size);
 	(void)Memory::NoteCpuWrite(address, size);
 	return Guest::Ptr<uint8_t>(address);
 }

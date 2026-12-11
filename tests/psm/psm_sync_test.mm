@@ -125,6 +125,7 @@ void AddResident(id<MTLAllocation>, ResidencyClass) {}
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && size <= Bytes && address - Base <= Bytes - size;
 }
+void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }

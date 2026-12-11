@@ -7,6 +7,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_counts.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_draw_util.h"
@@ -617,11 +618,13 @@ bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 }
 
 // What buffer 5 holds for a dispatch of known counts (only .w is read); counts a cut below the converter's own budget.
-std::array<uint32_t, 4> DirectBudgetRecord(uint32_t words, const uint32_t counts[3], uint64_t threads_per_group) {
+// most: the loop iterations that a thread may run at most (Counts::BeforeDispatch; UINT32_MAX: as many as that).
+std::array<uint32_t, 4> DirectBudgetRecord(uint32_t words, const uint32_t counts[3], uint64_t threads_per_group, uint32_t most) {
 	std::array<uint32_t, 4> record {0, 0, 0, UnboundedLoops};
 	if (words != 0) {
 		const uint64_t groups = uint64_t {counts[0]} * counts[1] * counts[2];
 		record[3]             = DispatchLoopBudget(groups, threads_per_group, words, DispatchWork());
+		record[3]             = std::min(record[3], most);
 		if (record[3] < SharedLoopBudget) {
 			g_stats.budget_cut++;
 		}
@@ -838,6 +841,14 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 			return;
 		}
 	}
+	uint32_t most_loops = UINT32_MAX;
+	if (Counts::Active()) [[unlikely]] {
+		most_loops = Counts::BeforeDispatch(program->info.shader_hash, input.stage.resources->flattened_srt, counts);
+		if (most_loops != UINT32_MAX && (module.refl.loop_words == 0 || gpu_counts)) { // it cannot be told to run fewer
+			g_stats.refused++;
+			return;
+		}
+	}
 	if (Fills::DispatchActive()) [[unlikely]] {
 		Fills::BeforeDispatch(program->info, *input.stage.resources, indirect);
 	}
@@ -889,7 +900,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		if (pushes) {
 			PackPush(bindings, push.data());
 		}
-		const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads);
+		const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads, most_loops);
 		Sync::HoldDispatch([held = bindings, state = pipeline->state, group = pipeline->group,
 		                    groups = MTLSizeMake(counts[0], counts[1], counts[2]), push, pushes, record,
 		                    words = module.refl.loop_words](id<MTLComputeCommandEncoder> encoder) {
@@ -934,7 +945,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		if (gpu_counts) {
 			[encoder setBuffer:guarded.buffer offset:guarded.offset atIndex:DispatchBudgetBufferIndex]; // (.w: the guard's)
 		} else {
-			const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads);
+			const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads, most_loops);
 			[encoder setBytes:record.data() length:sizeof(uint32_t) * 4 atIndex:DispatchBudgetBufferIndex];
 		}
 	}

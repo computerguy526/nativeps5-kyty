@@ -19,6 +19,7 @@
 #include "common/guestAddress.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_stage.h"
+#include "graphics/psm/psm_writelog.h"
 
 #ifndef PSM_MEMORY_TESTS
 #include "common/virtualMemory.h"
@@ -811,8 +812,11 @@ bool NextChunk(uint64_t bytes) {
 
 // === guest mappings ==============================================================================
 
+static void LogUnmap(uint64_t lo, uint64_t hi);
+
 void OnMap(uint64_t address, uint64_t size) {
 	if (size == 0 || address >= AddressLimit) return;
+	LogGuestWrite("(the game maps)", address, size);
 	{
 		const Guard lock(g_runs_lock);
 		uint64_t    lo = address, hi = std::min(address + size, AddressLimit);
@@ -837,6 +841,7 @@ void OnMap(uint64_t address, uint64_t size) {
 void OnUnmap(uint64_t address, uint64_t size) {
 	if (size == 0 || address >= AddressLimit) return;
 	const uint64_t lo = address, hi = std::min(address + size, AddressLimit);
+	LogUnmap(lo, hi);
 	{
 		const Guard lock(g_runs_lock);
 		auto        it = g_runs.upper_bound(lo);
@@ -1045,8 +1050,32 @@ void SetFaultAheadPages(uint32_t host_pages) noexcept {
 
 // === GPU writes ==================================================================================
 
+static const WriteLog::Range g_write_log = WriteLog::Parse(std::getenv("NPS5_PSM_WRITE_LOG"));
+
+void LogGuestWrite(const char* what, uint64_t address, uint64_t size) {
+	if (!g_write_log.Hits(address, size)) [[likely]] return;
+	static std::atomic<uint32_t> lines {0};
+	if (lines.fetch_add(1, std::memory_order_relaxed) < 4000) {
+		std::fprintf(stderr, "[psm] guest write %.3f: %s 0x%llx +0x%llx, tick %llu, GPU at %llu\n", double(NowNs()) / 1e6, what,
+		        (unsigned long long)address, (unsigned long long)size, (unsigned long long)Tick(), (unsigned long long)DoneTick());
+	}
+}
+
+// The game unmaps [lo, hi): is GPU work that writes it still to come?
+static void LogUnmap(uint64_t lo, uint64_t hi) {
+	if (!g_write_log.On()) [[likely]] return;
+	LogGuestWrite("(the game unmaps)", lo, hi - lo);
+	static std::atomic<uint32_t> late {0};
+	if (const uint64_t tick = GpuWriteTick(lo, hi - lo); tick != 0 && late.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::fprintf(stderr, "[psm] guest write %.3f: LATE: the game unmaps 0x%llx +0x%llx, a GPU write of tick %llu is still to come (GPU at %llu)\n",
+		             double(NowNs()) / 1e6, (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long long)tick,
+		        (unsigned long long)DoneTick());
+	}
+}
+
 void MarkGpuWritten(uint64_t address, uint64_t size) {
 	if (size == 0 || address >= AddressLimit) return;
+	LogGuestWrite("GPU work recorded", address, size);
 	Add(g_stats.gpu_marks);
 	bool bumped = false;
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
@@ -1145,6 +1174,7 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 bool Write(uint64_t address, const void* data, uint64_t size) {
 	if (size == 0) return true;
 	if (!IsMapped(address, size)) return false;
+	LogGuestWrite("a report", address, size);
 	(void)NoteCpuWrite(address, size);
 #ifdef PSM_MEMORY_TESTS
 	std::memcpy(Guest::Ptr<void>(address), data, size);

@@ -580,6 +580,7 @@ static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
 	}
 	switch (DecideLabel(vaddr, size, wide)) {
 		case Psm::Labels::Action::CpuNow:
+			Psm::Memory::LogGuestWrite("a label at record time", vaddr, size);
 			(void)Psm::Memory::NoteCpuWrite(vaddr, size);
 			std::memcpy(Guest::Ptr<void>(vaddr), &wide, size);
 			if (value != 0) {
