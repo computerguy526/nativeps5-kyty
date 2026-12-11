@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/metaReadState.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_gistandin.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace Libs::Graphics::Psm::Fills {
@@ -290,12 +292,38 @@ void BeforeDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapsh
 			FillInput(info, resources, entry, t.Base40(), zero.count, "input-zero");
 		}
 	}
+	static const auto standin = GiStandin::Parse(std::getenv("KYTY_GI_STANDIN"), std::getenv("KYTY_GI_STANDIN_TARGETS"),
+	                                             std::getenv("KYTY_GI_STANDIN_NOSIGNAL"),
+	                                             std::getenv("KYTY_GI_STANDIN_NOSIGNAL_CS"));
+	bool bare = false; // a level without a light probe
+	if (standin.On()) {
+		static GiStandin::Level level;
+		static bool             was = false;
+		uint64_t                texels = UINT64_MAX;
+		if (hash == standin.source && standin.slot < bound) {
+			const auto t = Texture(resources.images[standin.slot]);
+			texels       = t.IsNull() ? 1 : (t.Width5() + uint64_t {1}) * (t.Height5() + uint64_t {1});
+		}
+		level.Note(standin, hash, frame, texels);
+		bare = level.WithoutProbe(standin, frame);
+		if (bare != was) {
+			was = bare;
+			PSM_LOG("gi stand-in: %s (frame %" PRIu64 ")",
+			        bare ? "a level without a light probe, its own fill" : "the fill of the other levels", frame);
+		}
+	}
 	for (auto& fill: InputFills()) {
 		if (!Meta::InputFillApplies(fill, hash, images, bound, written(fill.slot), false)) {
 			continue;
 		}
 		const auto t = Texture(resources.images[fill.slot]);
 		if (t.IsNull() || Yields(fill, "input-fill", t.Base40(), frame)) {
+			continue;
+		}
+		if (bare && standin.IsTarget(hash, fill.slot)) {
+			auto own                              = fill;
+			std::tie(own.words[0], own.words[1]) = GiStandin::Words(standin);
+			FillInput(info, resources, own, t.Base40(), fill.count, "input-fill");
 			continue;
 		}
 		FillInput(info, resources, fill, t.Base40(), fill.count, "input-fill");

@@ -9,6 +9,8 @@
 //       listed read-only slot is cleared to the listed words (as if a producer pass had written it);
 //       KYTY_CS_INPUT_FILL_UNLESS_WRITTEN[_BY,_HOLD]: not when another program wrote the image.
 //       An item with @<gate> (a diagnostic of the Vulkan renderer) never acts here.
+//   KYTY_GI_STANDIN, _TARGETS, _NOSIGNAL[_CS]  other words for some of those fills on a level without a light probe
+//       (psm_gistandin.h).
 //   KYTY_CS_PREFILL                            a listed program's read-only buffer reads one word.
 //   KYTY_PS_INPUT_STANDIN[_ONLY]               a listed pixel program's read-only image reads a
 //       1x1 texture of the listed words instead of its own (only where it names the _ONLY address).
