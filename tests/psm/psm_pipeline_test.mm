@@ -21,6 +21,9 @@ void Unsupported(const char*) {}
 LinkedFunctions LinkFunctions(const ShaderModule*, const ShaderModule*) { // (psm_shader.mm; off)
 	return {};
 }
+id<MTLFunction> FitMeshFunction(const ShaderModule*, const ShaderModule*) {
+	return nil;
+}
 } // namespace Libs::Graphics::Psm
 
 using namespace Libs::Graphics;

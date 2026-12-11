@@ -122,4 +122,18 @@ PSM_TEST(present_pq_primaries) {
 	}
 }
 
+PSM_TEST(the_picture_keeps_its_shape) {
+	using Libs::Graphics::Psm::FitPicture;
+	const auto is = [](const Libs::Graphics::Psm::PresentRect& r, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+		return r.x == x && r.y == y && r.width == w && r.height == h;
+	};
+	PSM_CHECK(is(FitPicture(3840, 2160, 2560, 1440), 0, 0, 2560, 1440));
+	PSM_CHECK(is(FitPicture(3840, 2160, 3024, 1964), 0, 131, 3024, 1701)); // 16:10: bars above and below
+	PSM_CHECK(is(FitPicture(3840, 2160, 3440, 1440), 440, 0, 2560, 1440)); // 21:9: at the sides
+	PSM_CHECK(is(FitPicture(1280, 720, 3840, 2160), 0, 0, 3840, 2160));
+	PSM_CHECK(is(FitPicture(1920, 1080, 2561, 1440), 0, 0, 2561, 1440)); // a rounding
+	PSM_CHECK(is(FitPicture(0, 0, 640, 480), 0, 0, 640, 480));
+	PSM_CHECK(is(FitPicture(100000, 1, 640, 480), 0, 0, 640, 480)); // (nothing of it would be left)
+}
+
 PSM_TEST_MAIN()

@@ -5,6 +5,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_messages.h"
+#include "libs/dialog.h"
 #include "psm_test.h"
 
 #import <AppKit/AppKit.h>
@@ -12,7 +13,9 @@
 
 #include <cstddef>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace Libs::Graphics {
 bool PerformanceOverlayEnabled() noexcept;
@@ -38,6 +41,18 @@ Counters&     GetCounters() noexcept {
 }
 } // namespace Psm
 } // namespace Libs::Graphics
+namespace Libs::Dialog::SystemDialog { // libs/dialog.cpp
+static bool         g_open = false;
+static HostSnapshot g_dialog {};
+bool GetHostSnapshot(HostSnapshot* snapshot) {
+	*snapshot = g_dialog;
+	return g_open;
+}
+void SetVisibilityCallback(void (*)()) {}
+bool HostClose(uint64_t generation) {
+	return generation == g_dialog.generation && std::exchange(g_open, false);
+}
+} // namespace Libs::Dialog::SystemDialog
 
 using namespace Libs::Graphics;
 using namespace Libs::Graphics::Psm;
@@ -139,6 +154,37 @@ PSM_TEST(f2_and_a_trophy_do_not_need_a_window) {
 	TogglePerformanceOverlay();
 	PSM_CHECK(!PerformanceOverlayEnabled());
 	NotifyTrophyUnlocked("A name", 1, {});
+}
+
+PSM_TEST(a_system_window_closes_by_itself) {
+	namespace Dialogs = Libs::Dialog::SystemDialog;
+	const auto said = [](double seconds) {
+		Messages::View view;
+		Messages::DialogView(view, seconds);
+		return std::string(view.dialog[0]) + "|" + view.dialog[1];
+	};
+	PSM_CHECK(said(1.0) == "|");
+	Dialogs::g_open   = true;
+	Dialogs::g_dialog = {Dialogs::Kind::Error, 7, static_cast<int32_t>(0x80550006u)};
+	PSM_CHECK(said(100.0).find("0x80550006") != std::string::npos && Dialogs::g_open);
+	PSM_CHECK(said(104.9) != "|" && Dialogs::g_open);
+	PSM_CHECK(said(105.1) != "|" && !Dialogs::g_open);
+	PSM_CHECK(said(105.2) == "|");
+	Dialogs::g_open   = true; // another one has its own time
+	Dialogs::g_dialog = {Dialogs::Kind::Signin, 8, 0};
+	PSM_CHECK(said(106.0).find("sign-in") != std::string::npos && Dialogs::g_open);
+	PSM_CHECK(said(110.0) != "|" && Dialogs::g_open);
+	(void)said(111.1);
+	PSM_CHECK(!Dialogs::g_open);
+	auto*          root = Root();
+	Messages::View view;
+	std::strcpy(view.dialog[0], "The game reports an error.");
+	std::strcpy(view.dialog[1], "Error code 0x00000001.");
+	Messages::Show(root, view);
+	PSM_EQ(root.sublayers.count, NSUInteger {2});
+	const auto r = root.sublayers[1].frame;
+	PSM_NEAR(CGRectGetMidX(r), 640.0, 1.0);
+	PSM_NEAR(CGRectGetMidY(r), 360.0, 1.0);
 }
 
 PSM_TEST_MAIN()

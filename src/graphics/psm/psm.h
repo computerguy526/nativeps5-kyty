@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <time.h>
 
 namespace Libs::Graphics::Psm {
 
@@ -56,6 +57,12 @@ inline const double g_ns_per_tick = NsPerTick();
 	return static_cast<uint64_t>(static_cast<double>(ticks) * Detail::g_ns_per_tick);
 }
 #endif
+
+// The time the Mac has been awake, in ns (any thread), for what waits for the GPU: a closed lid is no stall.
+// (std::chrono::steady_clock goes on while it sleeps.)
+[[nodiscard]] inline uint64_t AwakeNs() noexcept {
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 // Fatal GPU error (command buffer error, watchdog): logs and stops the app (_exit(70)).
 [[noreturn]] void FatalGpu(const char* why);

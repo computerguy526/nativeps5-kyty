@@ -620,6 +620,9 @@ void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
+	if (Psm::Sync::TakeQueryClear(vaddr, size)) {
+		return true;
+	}
 	if (size == 4u || size == 8u) {
 		uint64_t value = 0;
 		std::memcpy(&value, data, size);

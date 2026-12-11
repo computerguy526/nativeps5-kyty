@@ -158,6 +158,12 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 [[nodiscard]] bool QueryResult(uint64_t address, uint64_t value);
 // The answers recorded so far, before what follows may read them: a dispatch, a label, the end of the command buffer.
 void FlushQueryResults();
+// NPS5_PSM_QUERY_BATCH=1 (off): a WRITE_DATA of zeros over memory that has held a query's counters (the game's clear of
+// the query) waits with the answers, and FlushQueryResults writes all of it with one kernel. Without it a level that asks
+// thousands of queries a frame has a kernel for every clear. The command processor's thread, before ExecuteOp's
+// DrawPacket; true: queued, the packet drains nothing, and TakeQueryClear says so to its TryWriteDataGpu.
+[[nodiscard]] bool QueueQueryClear(uint64_t dst, const void* data, uint64_t bytes);
+[[nodiscard]] bool TakeQueryClear(uint64_t dst, uint64_t bytes) noexcept;
 // WRITE_DATA: true when the bytes were recorded on the GPU timeline (the destination is written by
 // uncompleted GPU work); false: the caller writes them with the CPU now.
 [[nodiscard]] bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes);
@@ -256,6 +262,7 @@ struct Stats {
 	uint64_t commits         = 0;
 	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0, writes_cpu = 0, label_fills = 0;
 	uint64_t query_results = 0, query_flushes = 0; // NPS5_PSM_QUERY_ORDER
+	uint64_t query_clears = 0;                     // NPS5_PSM_QUERY_BATCH
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 	uint64_t ptr_reads = 0, ptr_ticks = 0; // NotePointerWrites

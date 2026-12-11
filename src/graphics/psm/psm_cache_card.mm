@@ -95,7 +95,8 @@ void Tick() {
 			const auto seconds = (total - done) * ticks / (done - c.first) / 10u;
 			left = seconds >= 90 ? [NSString stringWithFormat:@"   %llu MIN LEFT", (seconds + 30) / 60] : seconds >= 50 ? @"   1 MIN LEFT" : @"   SECONDS LEFT";
 		}
-		c.text.string = [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu%@", done, total, left];
+		c.text.string = total == 0 ? @"PREPARING SHADERS   READING THE GAME'S" // (its list, and the library they are in)
+		                           : [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu%@", done, total, left];
 	} else {
 		// (How many more the game will ask for is not known: the bar runs round.)
 		const auto built = Jobs::ThePool().GetCounts().done - c.built;

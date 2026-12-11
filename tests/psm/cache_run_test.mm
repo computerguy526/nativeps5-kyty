@@ -141,6 +141,7 @@ static Cache::ListLoader ListOf(const char* path) {
 		};
 		in.why      = [](const Cache::ShaderRecord&) { return std::string("unknown here"); };
 		in.left_out = {"pipeline 9: made up"};
+		in.pending  = Has("code-missing") ? 1 : 0;
 		return in;
 	};
 }
@@ -541,15 +542,20 @@ PSM_TEST(the_first_draw_waits_for_a_list_once) {
 	const auto a = Dir("hold-a"), b = Dir("hold-b"), c = Dir("hold-c");
 	CHECK_COLD(RunSession(a, ""));
 	const auto list = ListByScene(a);
-	const auto all  = RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all"});
+	const auto all  = RunSession(b, "list hold no-draw", {list, "CR_SCENE=menu"}); // (by default: all of it)
 	PSM_CHECK(all.text.find("FIRST 16 BUILT 16\n") != std::string::npos);
 	PSM_CHECK(fs::exists(b / "psm.prepared"));
-	PSM_CHECK(RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all"}).text.find("FIRST 0 ") != std::string::npos);
+	PSM_CHECK(RunSession(b, "list hold no-draw", {list}).text.find("FIRST 0 ") != std::string::npos);
 	// Another switch of the converter's, or another list: once more.
 	PSM_CHECK(RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all", "NPS5_PSM_LOOP_BUDGET=77"}).text.find("FIRST 16 ") != std::string::npos);
 	PSM_CHECK(RunSession(b, "list hold no-draw", {"CR_LIST=" + (a / "psm.journal").string(), "NPS5_PSM_PREPARE_HOLD=all"}).text.find("FIRST 16 ") !=
 	          std::string::npos);
 	PSM_CHECK(RunSession(c, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=none"}).text.find("FIRST 0 ") != std::string::npos);
+	// Code that this player's store has not yet: it is not all built, and waited for again.
+	const auto e = Dir("hold-e");
+	(void)RunSession(e, "list hold no-draw code-missing", {list});
+	PSM_CHECK(!fs::exists(e / "psm.prepared"));
+	PSM_CHECK(RunSession(e, "list hold no-draw", {list}).text.find("FIRST 16 ") != std::string::npos);
 	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
 }
 
@@ -560,6 +566,7 @@ PSM_TEST(the_first_draw_waits_for_the_scene_of_a_list) {
 	const auto list  = ListByScene(a);
 	const auto first = [&](const char* dir, std::vector<std::string> words) {
 		words.push_back(list);
+		words.push_back("NPS5_PSM_PREPARE_HOLD=scene");
 		const auto r  = RunSession(Dir(dir), "list hold no-draw", words);
 		const auto at = r.text.find("FIRST ");
 		return at != std::string::npos ? std::atoi(r.text.c_str() + at + 6) : -1;

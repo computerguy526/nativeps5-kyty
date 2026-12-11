@@ -140,4 +140,44 @@ PSM_TEST(fast_sets_what_nobody_set) {
 	PSM_CHECK(env["NPS5_PSM_DEPTH_FEEDBACK"] == "1");
 }
 
+PSM_TEST(play_is_one_word) {
+	std::map<std::string, std::string> env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set   = [&](const char* name, const char* value) { env[name] = value; };
+	const auto start = [&](std::map<std::string, std::string> words) {
+		env = std::move(words);
+		return ApplyPlay(get, set);
+	};
+	PSM_CHECK(!start({}) && env.empty());
+	PSM_CHECK(!start({{"NPS5_PSM_PLAY", "0"}}) && env.size() == 1);
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}}));
+	PSM_EQ(env.size(), 1 + std::size(PlayWords) + std::size(PlaySafeWords));
+	PSM_CHECK(env["NPS5_PSM_FAST"] == "1" && env["NPS5_PSM_LABELS"] == "auto" && env["NPS5_PSM_GUARD_ON"] == "1");
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// What somebody set stays, but not what makes it safe.
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"},
+	                 {"NPS5_PSM_LIST", "0"},
+	                 {"NPS5_PSM_LINK", ""},
+	                 {"NPS5_PSM_GUARD_ON", "0"},
+	                 {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}}));
+	PSM_CHECK(env["NPS5_PSM_LIST"] == "0" && env["NPS5_PSM_LINK"] == "1");
+	PSM_CHECK(env["NPS5_PSM_GUARD_ON"] == "1" && env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// A title's own, by either name of it; a word of the profile's goes first.
+	for (const char* name: {"NPS5_TITLE_ID", "ASTROHYBRID_CACHE_TITLE_ID"}) {
+		PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {name, "PPSA07631"}, {"KYTY_BACK_ADDRESS_BASES_GFX", "64"}}));
+		PSM_CHECK(env["NPS5_PSM_BLOCK_VIEWS"] == "1" && env["NPS5_PSM_FRAME_DONE"] == "1");
+		PSM_CHECK(env["KYTY_BACK_ADDRESS_BASES"] == "1" && env["KYTY_BACK_ADDRESS_BASES_GFX"] == "64");
+	}
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}}));
+	PSM_CHECK(!env.contains("NPS5_PSM_FRAME_DONE") && !env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
+	// Even frames at the profile's rate.
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}}) && env["NPS5_PSM_PACING"] == "1");
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "0"}}) && !env.contains("NPS5_PSM_PACING"));
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}, {"NPS5_PSM_PACING", "0"}}) && env["NPS5_PSM_PACING"] == "0");
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_FPS_LIMIT_MILLI", "auto"}}) && !env.contains("NPS5_PSM_PACING"));
+}
+
 PSM_TEST_MAIN()

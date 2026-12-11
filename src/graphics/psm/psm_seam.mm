@@ -78,6 +78,30 @@ extern "C" void psm_stub_hit(const char* name) {
 	}
 }
 
+namespace Libs::Graphics::Psm {
+void SetLayerSize(double width, double height, double scale); // psm_device.mm
+} // namespace Libs::Graphics::Psm
+
+// The view of the game's picture: says how large it is when that changes (another window size, fullscreen, another
+// display). The main thread.
+@interface PsmGameView : NSView
+@end
+@implementation PsmGameView
+- (void)saySize {
+	if (self.window != nil) {
+		Libs::Graphics::Psm::SetLayerSize(self.bounds.size.width, self.bounds.size.height, self.window.backingScaleFactor);
+	}
+}
+- (void)setFrameSize:(NSSize)size {
+	[super setFrameSize:size];
+	[self saySize];
+}
+- (void)viewDidChangeBackingProperties {
+	[super viewDidChangeBackingProperties];
+	[self saySize];
+}
+@end
+
 namespace Libs::Graphics {
 
 namespace Psm {
@@ -391,7 +415,7 @@ void WindowContext::CreateVulkan() {
 	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
 	if (ns_window != nil) {
 		NSView* content = ns_window.contentView;
-		NSView* view    = [[NSView alloc] initWithFrame:content.bounds];
+		NSView* view    = [[PsmGameView alloc] initWithFrame:content.bounds];
 		view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 		CAMetalLayer* layer   = [CAMetalLayer layer];
 		view.wantsLayer       = YES;

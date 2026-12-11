@@ -172,6 +172,12 @@ id<MTLFunction> EmptyFragment() {
 	return function;
 }
 
+// A mesh function was refused for its size: "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)",
+// "Threadgroup memory size (45176) exceeds the maximum threadgroup memory allowed (32768)".
+bool MeshRefused(NSError* error) {
+	return [error.localizedDescription containsString:@"mesh size"] || [error.localizedDescription containsString:@"hreadgroup memory size"];
+}
+
 // vs, fs: the modules the two functions are from.
 void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment, const ShaderModule* vs,
              const ShaderModule* fs) {
@@ -207,6 +213,17 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		                                                      options:MTLPipelineOptionNone
 		                                                   reflection:nil
 		                                                        error:&error];
+		if (pipeline == nil && MeshRefused(error)) {
+			if (id<MTLFunction> smaller = FitMeshFunction(vs, fs); smaller != nil) {
+				d.meshFunction       = smaller;
+				NSError* again       = nil;
+				pipeline             = [Device() newRenderPipelineStateWithMeshDescriptor:d
+				                                                                  options:MTLPipelineOptionNone
+				                                                               reflection:nil
+				                                                                    error:&again];
+				error = again != nil ? again : error;
+			}
+		}
 	} else {
 		const auto linked = LinkFunctions(vs, fs);
 		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
@@ -255,7 +272,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			        problem != nullptr ? problem : error != nil ? error.localizedDescription.UTF8String : "?");
 		}
 		const bool mesh_size = key.mesh != 0 && [error.localizedDescription containsString:@"mesh size"];
-		if (mesh_size || (key.mesh != 0 && [error.localizedDescription containsString:@"hreadgroup memory size"])) {
+		if (key.mesh != 0 && MeshRefused(error)) {
 			// "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)". ("Threadgroup memory size
 			// (45176) ..." is not of the outputs alone: not known.)
 			const char*     open  = std::strchr(error.localizedDescription.UTF8String, '(');

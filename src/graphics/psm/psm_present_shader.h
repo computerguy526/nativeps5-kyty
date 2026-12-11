@@ -6,6 +6,7 @@
 // host_gpu/shaders/gpu_video_out_downscale.frag (KYTY_HDR_TO_SDR).
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -56,6 +57,24 @@ inline PqToSdr PqToSdrFromEnv() {
 		return parsed >= 1.0f && parsed <= 10000.0f ? parsed : fallback;
 	};
 	return {nits("KYTY_HDR_TO_SDR_WHITE_NITS", 203.0f), nits("KYTY_HDR_TO_SDR_PEAK_NITS", 1000.0f)};
+}
+
+// Where a picture goes in a window of another shape, in the window's pixels: as large as it fits, in the middle.
+struct PresentRect {
+	uint32_t x = 0, y = 0, width = 0, height = 0;
+};
+[[nodiscard]] inline PresentRect FitPicture(uint64_t width, uint64_t height, uint32_t window_width, uint32_t window_height) {
+	uint64_t w = window_width, h = window_height;
+	if (width != 0 && height != 0 && width * h > height * w) {
+		h = height * w / width;
+	} else if (width != 0 && height != 0) {
+		w = width * h / height;
+	}
+	// (A pixel or two of border would be a rounding, not a shape.)
+	w = window_width - w <= 2u || w == 0 ? window_width : w;
+	h = window_height - h <= 2u || h == 0 ? window_height : h;
+	return {static_cast<uint32_t>((window_width - w) / 2u), static_cast<uint32_t>((window_height - h) / 2u), static_cast<uint32_t>(w),
+	        static_cast<uint32_t>(h)};
 }
 
 } // namespace Libs::Graphics::Psm

@@ -1951,6 +1951,183 @@ bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats) {
 	return true;
 }
 
+namespace {
+
+// A line "    name[index] = value;" of a text.
+struct StoreLine {
+	size_t      line = 0, length = 0; // ('\n' included)
+	std::string index, value;
+};
+std::vector<StoreLine> StoresTo(const std::string& msl, const std::string& name) {
+	std::vector<StoreLine> out;
+	const auto             what = name + "[";
+	for (size_t at = 0; (at = msl.find(what, at)) != std::string::npos; at += what.size()) {
+		const auto line = msl.rfind('\n', at) + 1; // (npos + 1: 0)
+		const auto eol  = msl.find('\n', at), close = msl.find("] = ", at);
+		if (msl.find_first_not_of(' ', line) != at || eol == std::string::npos || close == std::string::npos || close > eol || msl[eol - 1] != ';') {
+			continue;
+		}
+		out.push_back({line, eol + 1 - line, msl.substr(at + what.size(), close - at - what.size()), msl.substr(close + 4, eol - 1 - close - 4)});
+	}
+	return out;
+}
+
+// How often a text has "name[".
+size_t Uses(const std::string& msl, const std::string& name) {
+	const auto what  = name + "[";
+	size_t     count = 0;
+	for (size_t at = 0; (at = msl.find(what, at)) != std::string::npos; at += what.size()) {
+		count += at == 0 || (!WordChar(msl[at - 1]) && msl[at - 1] != '.') ? 1 : 0;
+	}
+	return count;
+}
+
+// A mesh function's array of an output that only the copy at its end reads: without its stores, one element long;
+// the copy ("spvV.name = name[spvVI];") becomes `copy` (""  : it is gone). False: something else reads it.
+bool DropMeshArray(std::string& msl, const std::string& name, const std::string& variable, const std::string& index, const std::string& copy) {
+	const auto stores  = StoresTo(msl, name);
+	const auto source  = "        " + variable + "." + name + " = " + name + "[" + index + "];\n";
+	const auto at      = msl.find(source);
+	const auto declare = msl.find("    threadgroup ");
+	if (at == std::string::npos || declare == std::string::npos || Uses(msl, name) != stores.size() + 2) { // (the copy, the declaration)
+		return false;
+	}
+	std::string text = msl;
+	text.replace(at, source.size(), copy);
+	for (size_t i = stores.size(); i-- > 0;) { // (the stores are in front of the copy)
+		if (stores[i].line > at) {
+			return false;
+		}
+		text.erase(stores[i].line, stores[i].length);
+	}
+	uint32_t shrunk = 0; // the declaration, and the parameter of the function that stored it
+	for (const auto& [before, after]: {std::pair<std::string, std::string> {" " + name + "[", "];\n"}, {"(&" + name + ")[", "]"}}) {
+		for (size_t from = 0; (from = text.find(before, from)) != std::string::npos;) {
+			const auto digits = from + before.size();
+			const auto end    = text.find_first_not_of("0123456789", digits);
+			from              = digits;
+			if (end == std::string::npos || end == digits || text.compare(end, after.size(), after) != 0) {
+				continue;
+			}
+			text.replace(digits, end - digits, "1");
+			shrunk++;
+		}
+	}
+	if (shrunk == 0) {
+		return false;
+	}
+	msl = std::move(text);
+	return true;
+}
+
+// What a primitive's output is made from, where that is its vertices' values in threadgroup memory: it is made at
+// the end from those (the primitive's indices: spvI) instead of being kept for each. "": it is something else.
+std::string LatePrimitiveValue(const std::string& msl, const std::string& name) {
+	std::unordered_set<std::string> arrays; // in threadgroup memory
+	const auto entry = msl.find("[[mesh]] void main0(");
+	for (size_t at = entry; entry != std::string::npos && (at = msl.find("\n    threadgroup ", at)) != std::string::npos; at++) {
+		const auto eol = msl.find('\n', at + 1), open = msl.find('[', at);
+		if (eol != std::string::npos && open != std::string::npos && open < eol) {
+			const auto space = msl.rfind(' ', open);
+			arrays.insert(msl.substr(space + 1, open - space - 1));
+		}
+	}
+	std::string result;
+	for (const auto& store: StoresTo(msl, name)) {
+		const auto what = "gl_PrimitiveTriangleIndicesEXT[" + store.index + "] = uint3(";
+		const auto at   = msl.find(what);
+		const auto end  = at != std::string::npos ? msl.find(");\n", at) : at;
+		if (end == std::string::npos) {
+			return {};
+		}
+		std::string value = store.value, corners = msl.substr(at + what.size(), end - at - what.size());
+		for (const char* corner: {"x", "y", "z"}) {
+			const auto comma = corners.find(", ");
+			const auto word  = corners.substr(0, comma);
+			if (word.empty() || !std::ranges::all_of(word, WordChar) || (comma == std::string::npos) != (*corner == 'z')) {
+				return {};
+			}
+			ReplaceAll(value, 0, word, std::string("spvI.") + corner);
+			corners = comma != std::string::npos ? corners.substr(comma + 2) : std::string();
+		}
+		if (!result.empty() && value != result) {
+			return {};
+		}
+		result = std::move(value);
+	}
+	// Nothing in it but those arrays at those indices.
+	for (size_t at = 0; at < result.size();) {
+		if (!WordChar(result[at])) {
+			at++;
+			continue;
+		}
+		auto end = at;
+		while (end < result.size() && WordChar(result[end])) end++;
+		const auto word   = result.substr(at, end - at);
+		const bool member = at > 0 && result[at - 1] == '.';
+		const bool array  = arrays.contains(word) && result.compare(end, 6, "[spvI.") == 0;
+		const bool type   = word == "as_type" || word == "spvI" || FloatWidth(word) != 0 || word == "uint" || word == "uint2" || word == "uint3" || word == "uint4";
+		if (!member && !array && !type) {
+			return {};
+		}
+		at = end;
+	}
+	return result;
+}
+
+} // namespace
+
+bool MslFitMesh(std::string& msl, uint32_t pixel_inputs) {
+	std::vector<Member> vertex, primitive;
+	size_t              begin = 0, end = 0;
+	if (!StructMembers(msl, "spvPerVertex", vertex, begin, end) || !StructMembers(msl, "spvPerPrimitive", primitive, begin, end)) {
+		return false;
+	}
+	std::string text    = msl;
+	bool        changed = false;
+	const auto  drop    = [&](const Member& m, const std::string& line, const char* variable, const char* index) {
+		const auto at = text.find(line);
+		if (at == std::string::npos || !DropMeshArray(text, m.name, variable, index, "")) {
+			return false;
+		}
+		text.erase(text.find(line), line.size());
+		changed = true;
+		return true;
+	};
+	for (const auto& m: vertex) {
+		const auto line = msl.substr(m.line, m.length);
+		if (const int location = UserLocation(line); location >= 0 && (pixel_inputs >> location & 1u) == 0) {
+			(void)drop(m, line, "spvV", "spvVI");
+		}
+	}
+	static const std::string Begin = "        spvPerPrimitive spvP = {};\n", Corners = "        const uint3 spvI = gl_PrimitiveTriangleIndicesEXT[spvPI];\n";
+	size_t left = primitive.size();
+	for (const auto& m: primitive) {
+		const auto line     = msl.substr(m.line, m.length);
+		const int  location = UserLocation(line);
+		if (location < 0) {
+			continue;
+		}
+		if ((pixel_inputs >> location & 1u) == 0) {
+			left -= left > 1 && drop(m, line, "spvP", "spvPI") ? 1 : 0;
+			continue;
+		}
+		const auto value = LatePrimitiveValue(text, m.name);
+		const auto at    = text.find(Begin);
+		if (value.empty() || at == std::string::npos || !DropMeshArray(text, m.name, "spvP", "spvPI", "        spvP." + m.name + " = " + value + ";\n")) {
+			continue;
+		}
+		if (text.find(Corners) == std::string::npos) {
+			text.insert(text.find(Begin) + Begin.size(), Corners);
+		}
+		changed = true;
+	}
+	if (changed) {
+		msl = std::move(text);
+	}
+	return changed;
+}
+
 bool MslRectList(std::string& msl) {
 	std::vector<Member> members;
 	size_t              begin = 0, end = 0;

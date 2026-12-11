@@ -23,7 +23,12 @@ struct View {
 	float                panel_alpha = 0;
 	char                 speed[2][96] {}; // the performance overlay (F2), top right; empty: off
 	char                 trophy[2][96] {}; // an unlocked trophy, below it; empty: none
+	char                 dialog[2][96] {}; // a window of the system's that the game waits for, in the middle; empty: none
 };
+
+// An error or sign-in window of the system's (libs/dialog.h): said for a few seconds, then closed, as a player would: the
+// game waits until it is. seconds: a clock that only goes on.
+void DialogView(View& view, double seconds);
 
 // The performance overlay's numbers: feed it the presented frames, it gives the rate of the last
 // half second or more.

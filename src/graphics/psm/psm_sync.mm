@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_order.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_query_batch.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -34,12 +35,8 @@ namespace Libs::Graphics::Psm::Sync {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 uint64_t NowNs() {
-	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                 Clock::now().time_since_epoch())
-	                                 .count());
+	return AwakeNs();
 }
 
 struct Op {
@@ -62,7 +59,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
-	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, gpu_ns {0}, cb_errors {0},
+	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, query_clears {0}, gpu_ns {0}, cb_errors {0},
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
 	    loose_older {0}, loose_newest {0};
@@ -1374,7 +1371,17 @@ NSString* const g_kernels = @"#include <metal_stdlib>\n"
                              "kernel void psm_query(const device Query* q [[buffer(0)]],\n"
                              "                      uint i [[thread_position_in_grid]]) {\n"
                              "  device ulong* d = reinterpret_cast<device ulong*>(q[i].address);\n"
-                             "  for (uint k = 0; k < 16; k++) d[k * 2] = q[i].value; }\n";
+                             "  for (uint k = 0; k < 16; k++) d[k * 2] = q[i].value; }\n"
+                             // Pieces of 256 bytes (psm_query_batch.h): the dwords of the mask; both of a qword at once.
+                             "struct QueryPiece { ulong address, mask; uint2 data[32]; };\n"
+                             "kernel void psm_query_pieces(const device QueryPiece* p [[buffer(0)]],\n"
+                             "                             uint i [[thread_position_in_grid]]) {\n"
+                             "  const device QueryPiece& q = p[i / 32u];\n"
+                             "  const uint k = i % 32u, m = uint(q.mask >> (k * 2u)) & 3u;\n"
+                             "  device uint* d = reinterpret_cast<device uint*>(q.address) + k * 2u;\n"
+                             "  if (m == 3u) *reinterpret_cast<device ulong*>(d) = as_type<ulong>(q.data[k]);\n"
+                             "  else if (m == 1u) d[0] = q.data[k].x;\n"
+                             "  else if (m == 2u) d[1] = q.data[k].y; }\n";
 
 // The answers to occlusion queries that go behind recorded writes of their memory (psm_sync.h, QueryResult).
 struct QueryQueue {
@@ -1386,6 +1393,9 @@ struct QueryQueue {
 	std::vector<Result>                    results;
 	std::vector<uint64_t>                  guests; // ... their guest addresses
 	std::unordered_set<uint64_t>           pieces; // of `results`
+	// NPS5_PSM_QUERY_BATCH: the queries' clears and answers together, and the pieces that ever held an answer.
+	QueryBatch                             batch;
+	std::unordered_set<uint64_t>           known;
 	std::atomic<bool>                      any {false};
 };
 QueryQueue& Queries() {
@@ -1396,7 +1406,12 @@ bool OrdersQueries() {
 	static const bool on = EnvBool("NPS5_PSM_QUERY_ORDER", true);
 	return on;
 }
+bool BatchesQueries() {
+	static const bool on = OrdersQueries() && EnvBool("NPS5_PSM_QUERY_BATCH", false);
+	return on;
+}
 constexpr uint64_t QuerySmallWrite = 4096;
+constexpr size_t   QueryPiecesMost = 8192; // in a batch
 // A recorded (GPU) write of guest memory by a packet: the answers waiting for this memory come before it.
 void NoteSmallWrite(uint64_t address, uint64_t bytes) {
 	if (!OrdersQueries() || bytes == 0 || bytes > QuerySmallWrite) {
@@ -1413,6 +1428,7 @@ void NoteSmallWrite(uint64_t address, uint64_t bytes) {
 			q.writes[piece] = CurrentTick();
 			flush |= q.pieces.contains(piece);
 		}
+		flush |= q.batch.Touches(address, bytes);
 	}
 	if (flush) {
 		FlushQueryResults();
@@ -1595,6 +1611,9 @@ bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
 }
 
 void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds) {
+	if (BatchesQueries()) {
+		FlushQueryResults(); // it may read or write them
+	}
 	auto& s = S();
 	if (bytes == 0 || (dst_gds && src_gds)) {
 		return;
@@ -1704,6 +1723,81 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 
 static constexpr uint64_t QuerySpan = (16u * 2u - 1u) * sizeof(uint64_t); // 16 counters, 16 bytes apart
 
+// More than fits: everything queued is recorded, and then the queries.
+static void FlushFullQueries() {
+	if (const auto drain = S().drain.load(std::memory_order_acquire); drain != nullptr) {
+		drain();
+	}
+	FlushQueryResults();
+}
+
+// Into the batch: f(batch, where the range's pieces are for the GPU). False: nothing was done. Any thread, as QueryResult.
+template <typename F>
+static bool AddToBatch(uint64_t address, uint64_t bytes, F&& f) {
+	constexpr uint64_t Piece = QueryBatch::PieceBytes;
+	const uint64_t     first = QueryBatch::FirstPiece(address);
+	const uint32_t     count = QueryBatch::PieceCount(address, bytes);
+	uint64_t           gpu[QueryBatch::MostPieces];
+	if (count > std::size(gpu)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const auto ref = Memory::Resolve((first + i) * Piece, Piece);
+		if (!ref || ref.size < Piece) {
+			return false;
+		}
+		gpu[i] = ref.gpu_address;
+	}
+	auto& q      = Queries();
+	bool  marked = false, full = false;
+	{
+		std::lock_guard lock(q.mutex);
+		marked = q.batch.Covers(address, bytes); // (by what is in it)
+		f(q.batch, gpu);
+		full = q.batch.Size() >= QueryPiecesMost;
+		q.any.store(true, std::memory_order_release);
+	}
+	if (!marked) {
+		Memory::MarkGpuWritten(address, bytes); // a CPU read of it waits
+	}
+	if (full) {
+		FlushFullQueries();
+	}
+	return true;
+}
+
+static thread_local std::pair<uint64_t, uint64_t> t_query_clear {0, 0}; // the one that was queued, for TakeQueryClear
+
+bool QueueQueryClear(uint64_t dst, const void* data, uint64_t bytes) {
+	t_query_clear = {0, 0};
+	if (!BatchesQueries() || bytes < 16u || bytes > QueryBatch::MostBytes || ((dst | bytes) & 3u) != 0) {
+		return false;
+	}
+	auto& q = Queries();
+	{
+		std::lock_guard lock(q.mutex);
+		for (uint64_t piece = dst >> 8u; piece <= (dst + bytes - 1u) >> 8u; piece++) {
+			if (!q.known.contains(piece)) {
+				return false;
+			}
+		}
+	}
+	const auto* words = static_cast<const uint32_t*>(data);
+	if (std::any_of(words, words + bytes / 4u, [](uint32_t word) { return word != 0; }) ||
+	    !AddToBatch(dst, bytes, [&](QueryBatch& batch, const uint64_t* gpu) { batch.Write(dst, bytes, nullptr, gpu); })) {
+		return false;
+	}
+	t_query_clear = {dst, bytes};
+	S().stats.query_clears.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+bool TakeQueryClear(uint64_t dst, uint64_t bytes) noexcept {
+	const bool queued = bytes != 0 && t_query_clear == std::pair {dst, bytes};
+	t_query_clear     = {0, 0};
+	return queued;
+}
+
 // On the command processor's thread while the draw stage records (events do not wait for it: DrawPacket): nothing
 // of the renderer's but what any thread may use. FlushQueryResults does the rest, with the writes.
 bool QueryResult(uint64_t address, uint64_t value) {
@@ -1719,9 +1813,20 @@ bool QueryResult(uint64_t address, uint64_t value) {
             const auto it = q.writes.find(piece);
             return it != q.writes.end() && !IsFree(it->second);
 		};
-		if (!recorded(first) && !recorded(last)) {
+		if (BatchesQueries()) {
+			if (q.known.size() > 262144) {
+				q.known.clear();
+			}
+			q.known.insert({first, last});
+		}
+		if (!recorded(first) && !recorded(last) && !q.batch.Touches(address, Span)) {
 			return false;
 		}
+	}
+	if (BatchesQueries() && (address & 7u) == 0 &&
+	    AddToBatch(address, Span, [&](QueryBatch& batch, const uint64_t* gpu) { batch.Count(address, 16, value, gpu); })) {
+		S().stats.query_results.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 	const auto ref = Memory::Resolve(address, Span);
 	if (!ref || ref.size < Span) {
@@ -1740,12 +1845,35 @@ bool QueryResult(uint64_t address, uint64_t value) {
 	}
 	S().stats.query_results.fetch_add(1, std::memory_order_relaxed);
 	if (full) {
-		if (const auto drain = S().drain.load(std::memory_order_acquire); drain != nullptr) {
-			drain();
-		}
-		FlushQueryResults();
+		FlushFullQueries();
 	}
 	return true;
+}
+
+static void RecordQueryBatch(const QueryBatch::Taken& taken) {
+	constexpr size_t Most     = 4096; // pieces in one kernel: 1.1 MB
+	auto             pipeline = Compute::BuiltinPipeline("psm_query_pieces", g_kernels, @"psm_query_pieces");
+	if (pipeline == nil) {
+		Unsupported("occlusion query batch");
+		return;
+	}
+	@autoreleasepool {
+		taken.ForEachRange([](uint64_t address, uint64_t bytes) { NoteGpuWrite(address, bytes); });
+		for (size_t at = 0; at < taken.pieces.size(); at += Most) {
+			const auto count  = std::min(Most, taken.pieces.size() - at);
+			const auto staged = Memory::Upload(taken.pieces.data() + at, count * sizeof(QueryBatch::Piece), 16);
+			if (staged.buffer == nil) {
+				Unsupported("occlusion query batch");
+				return;
+			}
+			auto encoder = ComputeEncoder();
+			BeforeDispatch(encoder, true);
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:staged.buffer offset:staged.offset atIndex:0];
+			[encoder dispatchThreads:MTLSizeMake(count * 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		}
+	}
+	S().stats.query_flushes.fetch_add(1, std::memory_order_relaxed);
 }
 
 void FlushQueryResults() {
@@ -1755,12 +1883,20 @@ void FlushQueryResults() {
 	}
 	std::vector<QueryQueue::Result> results;
 	std::vector<uint64_t>           guests;
+	QueryBatch::Taken               taken;
 	{
 		std::lock_guard lock(q.mutex);
 		results.swap(q.results);
 		guests.swap(q.guests);
 		q.pieces.clear();
+		taken = q.batch.Take();
+		for (const auto guest: taken.guests) {
+			q.writes[guest >> 8u] = CurrentTick();
+		}
 		q.any.store(false, std::memory_order_release);
+	}
+	if (!taken.pieces.empty()) {
+		RecordQueryBatch(taken);
 	}
 	if (results.empty()) {
 		return;
@@ -2011,6 +2147,7 @@ Stats GetStats() noexcept {
 	r.writes_gpu      = a.writes_gpu.load();
 	r.query_results   = a.query_results.load();
 	r.query_flushes   = a.query_flushes.load();
+	r.query_clears    = a.query_clears.load();
 	r.writes_cpu      = a.writes_cpu.load();
 	r.label_fills     = a.label_fills.load();
 	r.gpu_ns          = a.gpu_ns.load();
@@ -2097,6 +2234,9 @@ int FormatStats(char* out, int size) {
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
 	add(" queries %llu/%llu", static_cast<unsigned long long>(now.query_results - old.query_results),
 	    static_cast<unsigned long long>(now.query_flushes - old.query_flushes));
+	if (now.query_clears != old.query_clears) {
+		add(" (with %llu clears)", static_cast<unsigned long long>(now.query_clears - old.query_clears));
+	}
 	add(" ptr %llu/%llu", static_cast<unsigned long long>(now.ptr_reads - old.ptr_reads),
 	    static_cast<unsigned long long>(now.ptr_ticks - old.ptr_ticks));
 	add(" vertex waits %llu mem passes %llu samples %llu/%llu",
