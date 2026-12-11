@@ -28,6 +28,7 @@
 //                                8 constant reads beside our own feedback, 16 loop exits merged, 32 exact maths only
 //                                where asked for, 64 short denormal flush, 128 page groups, 256 fast sines,
 //                                512 fast roots, 1024 a budget per loop nest, 2048 node test called (psm_spirv.h)
+//   NPS5_PSM_LINK=1              vertex functions hand over only what the pixel function reads (psm_shader.h)
 //   NPS5_PSM_WAVE_ALL=0          wave operations may run in fewer lanes than their block's (psm_spirv.h)
 //   NPS5_PSM_LOOP_BUDGET=<n>    loop iterations of a vertex/pixel invocation (default 4096)
 //   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (default 0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
@@ -57,6 +58,7 @@ struct State {
 	std::string              dump;
 	int64_t                  math      = 1;
 	bool                     unchecked = false;
+	bool                     link      = false; // NPS5_PSM_LINK
 	uint32_t                 opt       = 0; // ShaderFlags added to every module
 	uint32_t                 budget    = 0; // NPS5_PSM_LOOP_BUDGET (0: the default)
 	std::mutex               mutex;
@@ -67,6 +69,7 @@ struct State {
 	std::atomic<uint32_t>                                       faults {0}; // tests: builds to fail
 	std::mutex                                                  library_mutex;
 	std::unordered_map<std::string, id<MTLLibrary>>             libraries; // by text hash
+	std::unordered_map<const ShaderModule*, std::string>        texts; // (library_mutex) for LinkFunctions: those the store has not
 	std::string                                                 compiler;  // of prebuilt libraries
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
@@ -289,6 +292,10 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			}
 			s.library_ns += NowNs() - t1;
 		}
+		if (s.link && error.empty() && !recorded && (m.stage == ShaderType::Vertex || m.stage == ShaderType::Pixel)) {
+			std::scoped_lock lock(s.library_mutex);
+			s.texts[&m] = msl;
+		}
 		if (!error.empty() && transient && job.attempt < MaxRetries) {
 			job.attempt++;
 			std::fprintf(stderr, "[psm] shader %s retry %u (%.200s)\n", KeyName(m).c_str(), job.attempt,
@@ -365,7 +372,8 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.device    = device;
 	s.math      = std::clamp<int64_t>(Env("NPS5_PSM_MATH", 1), 0, 2);
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
-	s.budget    = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
+	s.link      = Env("NPS5_PSM_LINK", 0) != 0;
+	s.budget   = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
 	SetGraphicsLoopBudget(s.budget);
 	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES")));
 	s.opt = (static_cast<uint32_t>(Env("NPS5_PSM_SHADER_OPT", ShaderOptDefault)) & ShaderOptMask) << ShaderOptShift;
@@ -576,6 +584,48 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	s.requested++;
 	Build(job);
 	return job->module;
+}
+
+LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment) {
+	auto& s = S();
+	if (!s.link || vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
+	const auto text = [&s](const ShaderModule& m) -> std::string {
+		{
+			std::scoped_lock lock(s.library_mutex);
+			if (const auto it = s.texts.find(&m); it != s.texts.end()) return it->second;
+		}
+		if (m.text.Empty() || !Cache::IsOpen()) return {};
+		return Cache::GetStore().Text(m.text).value_or(std::string());
+	};
+	std::string vs = text(*vertex), fs = text(*fragment);
+	LinkStats   stats;
+	if (vs.empty() || fs.empty() || !MslLink(vs, fs, &stats)) return {};
+	LinkedFunctions out;
+	@autoreleasepool {
+		const auto make = [](const std::string& msl) -> id<MTLFunction> {
+			NSError*       error   = nil;
+			id<MTLLibrary> library = MakeLibrary(msl, {}, &error);
+			if (library == nil) {
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1) < 8) std::fprintf(stderr, "[psm] link: %.400s\n", error != nil ? error.localizedDescription.UTF8String : "?");
+			}
+			return [library newFunctionWithName:@"main0"];
+		};
+		out.vertex = make(vs);
+		if (out.vertex != nil) out.fragment = make(fs);
+	}
+	if (out.fragment == nil) return {};
+	static std::atomic<uint64_t> pipelines {0}, slots[2], components[2];
+	slots[0] += stats.slots_before;
+	slots[1] += stats.slots_after;
+	components[0] += stats.components_before;
+	components[1] += stats.components_after;
+	if (const auto n = ++pipelines; n == 1 || n % 100 == 0) {
+		std::fprintf(stderr, "[psm] link: %llu pipelines, on average %.1f parameters of %.1f components -> %.1f of %.1f\n",
+		             static_cast<unsigned long long>(n), double(slots[0]) / double(n), double(components[0]) / double(n),
+		             double(slots[1]) / double(n), double(components[1]) / double(n));
+	}
+	return out;
 }
 
 uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {

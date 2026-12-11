@@ -403,6 +403,117 @@ static void OptionTextTest() {
 	for (uint32_t bit = 3; bit < 12; bit++) CHECK(ConverterVersion(1u << (bit + ShaderOptShift)) == SpirvOptionsVersion);
 }
 
+// A pipeline's two texts cut down to what the pixel function reads: the same picture, fewer parameters.
+static void LinkTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n\n";
+	const auto vertex_text = [&](const std::string& end) {
+		std::string t = head + "struct main0_out\n{\n";
+		for (int k = 0; k < 6; k++) t += "    float4 out_param_" + std::to_string(k) + " [[user(locn" + std::to_string(k == 5 ? 31 : k) + ")]];\n";
+		t += "    float4 gl_Position [[position, invariant]];\n    float gl_ClipDistance [[clip_distance]] [1];\n};\n\n"
+		     "vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n{\n    main0_out out = {};\n"
+		     "    float2 p = float2(gl_VertexIndex == 1u ? 3.0 : -1.0, gl_VertexIndex == 2u ? 3.0 : -1.0);\n"
+		     "    out.gl_Position = float4(p * (1.0 + float(gl_VertexIndex)), 0.5, 1.0 + float(gl_VertexIndex));\n    out.gl_ClipDistance[0] = p.x - p.y + 2.5;\n";
+		for (int k = 0; k < 6; k++) {
+			t += "    out.out_param_" + std::to_string(k) + " = float4(p, p.yx * 0.3) * 0." + std::to_string(k + 3) + " + float4(0.1, 0.2, 0.3, 0.4);\n";
+		}
+		return t + end + "    return out;\n}\n\n";
+	};
+	const std::string vertex = vertex_text("");
+	const std::string inputs = "struct main0_in\n{\n    float4 in_param_0 [[user(locn0), centroid_perspective]];\n    float4 in_param_1 [[user(locn1)]];\n"
+	                           "    float4 in_param_2 [[user(locn2), flat]];\n    float4 in_param_3 [[user(locn3), center_no_perspective]];\n"
+	                           "    float4 in_field_3_31 [[user(locn31)]];\n    float3 gl_BaryCoordEXT [[barycentric_coord, center_perspective]];\n};\n\n";
+	const std::string pixel  = head + "struct main0_out\n{\n    float4 c [[color(0)]];\n    float4 d [[color(1)]];\n};\n\n" + inputs +
+	                          "[[ early_fragment_tests ]] fragment main0_out main0(main0_in in [[stage_in]], float4 gl_FragCoord [[position]])\n{\n    main0_out out = {};\n"
+	                          "    float4 whole = in.in_param_1;\n    uint _1 = as_type<uint>(in.in_param_0.y);\n"
+	                          "    out.c = float4(in.in_param_0.xz, as_type<float>(_1), in.in_param_2.w) + whole * 0.5;\n"
+	                          "    if (gl_FragCoord.x < 3.0)\n    {\n        discard_fragment();\n        return out;\n    }\n"
+	                          "    out.d = float4(in.in_field_3_31.y, in.in_param_3.yx, in.in_field_3_31.w + in.gl_BaryCoordEXT.x);\n    return out;\n}\n";
+	std::string vs = vertex, fs = pixel;
+	LinkStats   stats;
+	CHECK(MslLink(vs, fs, &stats));
+	CHECK(stats.slots_before == 5 && stats.components_before == 20 && stats.components_after == 3 + 4 + 1 + 2 + 2);
+	CHECK(stats.slots_after == 5); // (four ways of interpolating; the six components of one of them need two)
+	CHECK(vs.find("user(locn") == std::string::npos && fs.find("user(locn") == std::string::npos);
+	CHECK(fs.find("float psm_l") != std::string::npos && fs.find(", flat]]") != std::string::npos);
+
+	std::vector<uint32_t> pictures[2];
+	for (int side = 0; side < 2; side++) {
+		NSError*           error   = nil;
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		options.preserveInvariance = YES;
+		id<MTLLibrary> v = [device newLibraryWithSource:@((side == 0 ? vertex : vs).c_str()) options:options error:&error];
+		id<MTLLibrary> f = [device newLibraryWithSource:@((side == 0 ? pixel : fs).c_str()) options:options error:&error];
+		CHECK(v != nil && f != nil);
+		if (v == nil || f == nil) {
+			std::printf("%s\n", error.localizedDescription.UTF8String);
+			return;
+		}
+		auto* d            = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction   = [v newFunctionWithName:@"main0"];
+		d.fragmentFunction = [f newFunctionWithName:@"main0"];
+		d.colorAttachments[0].pixelFormat = d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA32Float;
+		id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:d error:&error];
+		CHECK(pso != nil);
+		if (pso == nil) {
+			std::printf("%s\n", error.localizedDescription.UTF8String);
+			return;
+		}
+		constexpr uint32_t Size = 64;
+		auto* td       = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:Size height:Size mipmapped:NO];
+		td.usage       = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> targets[2] = {[device newTextureWithDescriptor:td], [device newTextureWithDescriptor:td]};
+		auto* rp = [MTLRenderPassDescriptor new];
+		for (int k = 0; k < 2; k++) {
+			rp.colorAttachments[k].texture     = targets[k];
+			rp.colorAttachments[k].loadAction  = MTLLoadActionClear;
+			rp.colorAttachments[k].storeAction = MTLStoreActionStore;
+		}
+		id<MTLCommandBuffer>        cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e  = [cb renderCommandEncoderWithDescriptor:rp];
+		[e setRenderPipelineState:pso];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		for (int k = 0; k < 2; k++) {
+			std::vector<uint32_t> bytes(Size * Size * 4);
+			[targets[k] getBytes:bytes.data() bytesPerRow:Size * 16 fromRegion:MTLRegionMake2D(0, 0, Size, Size) mipmapLevel:0];
+			pictures[side].insert(pictures[side].end(), bytes.begin(), bytes.end());
+		}
+	}
+	uint32_t drawn = 0;
+	for (const auto word: pictures[0]) drawn += word != 0;
+	CHECK(drawn > 8192 && pictures[0] == pictures[1]);
+
+	// Left alone: nothing to gain, an input nobody writes, a second way out, another vertex form.
+	const auto refused = [](std::string a, std::string b) {
+		const auto a0 = a, b0 = b;
+		return !MslLink(a, b) && a == a0 && b == b0;
+	};
+	const std::string full = head + "struct main0_in\n{\n    float4 in_param_0 [[user(locn0)]];\n};\n\nfragment float4 main0(main0_in in [[stage_in]])\n{\n    return in.in_param_0;\n}\n";
+	CHECK(refused(vertex, full));
+	std::string other = pixel;
+	other.replace(other.find("user(locn31)"), 12, "user(locn17)");
+	CHECK(refused(vertex, other));
+	CHECK(refused(vertex_text("    if (p.x > 7.0)\n    {\n        return out;\n    }\n"), pixel));
+	std::string rects = vertex;
+	CHECK(MslRectList(rects) && refused(rects, pixel));
+	CHECK(refused(pixel, vertex) && refused("", ""));
+	// An input that chooses its own place keeps its parameter whole.
+	std::string chooses = pixel;
+	chooses.replace(chooses.find("    float4 in_param_1 "), 22, "    interpolant<float4, interpolation::perspective> in_param_1 ");
+	chooses.replace(chooses.find("in.in_param_1;"), 14, "in.in_param_1.interpolate_at_center();");
+	vs = vertex;
+	CHECK(MslLink(vs, chooses) && chooses.find("in_param_1 [[user(locn1)]]") != std::string::npos && vs.find("out_param_1 [[user(locn1)]]") != std::string::npos);
+	for (const auto& t: {vs, chooses}) {
+		NSError* error = nil;
+		CHECK([device newLibraryWithSource:@(t.c_str()) options:nil error:&error] != nil);
+		if (error != nil) std::printf("%s\n", error.localizedDescription.UTF8String);
+	}
+}
+
 // Bounds-checked reads without a branch, and several in one load: the same dwords, inside the buffer, across
 // its end and outside.
 static void ReadTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -652,6 +763,7 @@ int main() {
 		TextTest();
 		OptionTextTest();
 		ReadTest(device, queue);
+		LinkTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);
 		ShutdownShaders();

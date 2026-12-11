@@ -18,6 +18,9 @@ id<MTLDevice>        Device() noexcept {
 	return g_device;
 }
 void Unsupported(const char*) {}
+LinkedFunctions LinkFunctions(const ShaderModule*, const ShaderModule*) { // (psm_shader.mm; off)
+	return {};
+}
 } // namespace Libs::Graphics::Psm
 
 using namespace Libs::Graphics;
