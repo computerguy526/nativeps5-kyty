@@ -1162,6 +1162,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	}
 	Commit("present");
 	Sync::BoundFrames();
+	DumpTextureQueue();
 	DumpFrame(texture);
 	DrawFrameEnd();
 	Records::FrameEnd();

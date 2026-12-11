@@ -65,6 +65,11 @@ NSString* const g_source =
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
      "  d[i.y * n.x + i.x] = as_type<float4>(t.read(uint3(min(i * s / n, s - 1), z))); }\n"
+     // Compressed formats: sampled, nearest.
+     "kernel void dump_s(texture2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
+     "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
+     "  constexpr sampler s(filter::nearest, address::clamp_to_edge);\n"
+     "  d[i.y * n.x + i.x] = t.sample(s, (float2(i) + 0.5f) / float2(n)); }\n"
      "kernel void dump_z(depth2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
@@ -187,9 +192,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 		return;
 	}
 	const bool  volume   = view.textureType == MTLTextureType3D;
+	const bool  packed   = format >= MTLPixelFormatBC1_RGBA && format <= MTLPixelFormatASTC_12x12_HDR; // compressed blocks
 	const char* function = depth         ? "dump_z"
 	                       : uint_format ? (volume ? "dump_u3" : "dump_u")
+	                       : packed      ? (volume ? "" : "dump_s")
 	                                     : (volume ? "dump_f3" : "dump_f");
+	if (*function == 0) {
+		return;
+	}
 	auto        pipeline = Compute::BuiltinPipeline(function, g_source, @(function));
 	if (pipeline == nil) {
 		return;
@@ -332,6 +342,39 @@ void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
 	        static_cast<unsigned long>(texture.width), static_cast<unsigned long>(texture.height),
 	        (__bridge void*)texture);
 	Picture(CommandBuffer(), texture, 0, 0, name);
+}
+
+namespace {
+std::vector<std::pair<id<MTLTexture>, std::string>> g_texture_queue;
+} // namespace
+
+void QueueTextureDump(id<MTLTexture> texture, const char* name) {
+	static const int64_t most = EnvInt("NPS5_PSM_DUMP_TEXTURES", 0);
+	if (texture == nil || static_cast<int64_t>(g_texture_queue.size()) >= most) {
+		return;
+	}
+	for (const auto& [t, n]: g_texture_queue) {
+		if (t == texture) {
+			return;
+		}
+	}
+	g_texture_queue.emplace_back(texture, name);
+}
+
+void DumpTextureQueue() {
+	static int64_t frames = 0;
+	if (g_texture_queue.empty()) {
+		return;
+	}
+	if (frames++ == 0) { // the first dumped frame's textures only
+		for (const auto& [t, n]: g_texture_queue) {
+			PSM_LOG("dumptexture %s: %lux%lu pf %lu levels %lu", n.c_str(), static_cast<unsigned long>(t.width),
+			        static_cast<unsigned long>(t.height), static_cast<unsigned long>(t.pixelFormat),
+			        static_cast<unsigned long>(t.mipmapLevelCount));
+			DumpTexture(t, n.c_str());
+		}
+	}
+	g_texture_queue.clear();
 }
 
 void DumpTexture(id<MTLTexture> texture, const char* name) {

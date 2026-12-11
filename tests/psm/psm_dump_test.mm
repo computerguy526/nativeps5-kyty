@@ -11,6 +11,7 @@
 
 #include <sys/stat.h>
 #include <string>
+#include <vector>
 #include <unistd.h>
 
 namespace {
@@ -140,6 +141,41 @@ PSM_TEST(views) {
 	PSM_CHECK(DumpView(layers, 1, 3) == nil);
 	PSM_CHECK(DumpView(layers, 2, 0) == nil);
 	PSM_CHECK(DumpView(Texture(MTLTextureType2DMultisample, MTLPixelFormatRGBA8Unorm, 64, 1, 1, 4), 0, 0) == nil);
+}
+
+// The textures a dumped frame samples, compressed ones too (they are sampled, not read). A texture is pictured once.
+PSM_TEST(sampled_textures) {
+	if (Device() == nil) return;
+	setenv("KYTY_DUMP_DIR", Folder().c_str(), 1);
+	setenv("NPS5_PSM_DUMP_TEXTURES", "8", 1);
+	auto* d        = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:YES];
+	d.usage        = MTLTextureUsageShaderRead;
+	d.storageMode  = MTLStorageModeShared;
+	id<MTLTexture> bc = [Device() newTextureWithDescriptor:d];
+	std::vector<uint16_t> blocks(16 * 16 * 4);
+	for (size_t b = 0; b < 16 * 16; b++) {
+		blocks[b * 4 + 0] = 0xf800; // both end points red, every index 0
+		blocks[b * 4 + 1] = 0xf800;
+	}
+	[bc replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:blocks.data() bytesPerRow:16 * 8];
+	auto plain = Texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 64, 1, 1);
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		QueueTextureDump(bc, "t_bc");
+		QueueTextureDump(bc, "t_bc_again");
+		QueueTextureDump(plain, "t_plain");
+		DumpTextureQueue();
+	}));
+	PSM_CHECK(Written("/t_bc.bmp"));
+	PSM_CHECK(!Written("/t_bc_again.bmp"));
+	PSM_CHECK(Written("/t_plain.bmp"));
+	// Only the first dumped frame's.
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		QueueTextureDump(plain, "t_later");
+		DumpTextureQueue();
+	}));
+	PSM_CHECK(!Written("/t_later.bmp"));
 }
 
 PSM_TEST_MAIN()
