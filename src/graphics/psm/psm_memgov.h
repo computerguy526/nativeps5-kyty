@@ -23,6 +23,8 @@ struct Limits {
 	uint64_t spare_frames   = 0; // a spare texture of a renamed surface stays this many frames
 	uint64_t staging_keep   = 0; // idle upload staging chunks kept, bytes
 	uint64_t age_frames     = 0; // above the budget, a texture unused this many frames may go
+	uint64_t target_idle_ns = 0; // an idle target whose memory is gone/rewritten leaves after this long (0: never)
+	uint64_t target_snap_ns = 0; // ... its page counters are first taken after this long
 };
 
 // A value times permille/1000, not below `floor` (or the value itself when that is smaller), never above it.
@@ -50,6 +52,8 @@ struct Limits {
 	l.spare_frames         = Scale(base.spare_frames, permille, 8);
 	l.staging_keep         = Scale(base.staging_keep, permille, 4 * MiB);
 	l.age_frames           = Scale(base.age_frames, permille, 30);
+	l.target_idle_ns       = Scale(base.target_idle_ns, permille, 3'000'000'000u);
+	l.target_snap_ns       = Scale(base.target_snap_ns, permille, 1'000'000'000u);
 	return l;
 }
 

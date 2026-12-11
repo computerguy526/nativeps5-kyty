@@ -2833,7 +2833,7 @@ void TextureUnmap(uint64_t address, uint64_t size) {
 // activated, so what has been idle for a second goes now.
 static MemGov::Limits CurrentLimits(bool* flush) {
 	auto&                g    = G();
-	const MemGov::Limits base = {g.budget, g.idle_ns, g.stale_ns, 120, 32ull << 20u, 300};
+	const MemGov::Limits base = {g.budget, g.idle_ns, g.stale_ns, 120, 32ull << 20u, 300, g.target_idle_ns, g.target_snap_ns};
 	if (flush != nullptr) {
 		*flush = false;
 	}
@@ -2939,10 +2939,10 @@ static void DropIdle() {
 		if (limit.stale_ns != 0 && now - time >= limit.stale_ns) {
 			stale = frame;
 		}
-		if (g.target_idle_ns != 0 && now - time >= g.target_idle_ns) {
+		if (limit.target_idle_ns != 0 && now - time >= limit.target_idle_ns) {
 			target_idle = frame;
 		}
-		if (g.target_snap_ns != 0 && now - time >= g.target_snap_ns) {
+		if (limit.target_snap_ns != 0 && now - time >= limit.target_snap_ns) {
 			target_snap = frame;
 		}
 	}

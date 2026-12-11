@@ -7,7 +7,7 @@ using namespace Libs::Graphics::Psm::MemGov;
 
 namespace {
 constexpr uint64_t MiB = uint64_t {1} << 20u;
-const Limits       Base = {4096 * MiB, 10'000'000'000u, 2'000'000'000u, 120, 32 * MiB, 300};
+const Limits       Base = {4096 * MiB, 10'000'000'000u, 2'000'000'000u, 120, 32 * MiB, 300, 10'000'000'000u, 2'000'000'000u};
 } // namespace
 
 PSM_TEST(no_pressure_changes_nothing) {
@@ -47,6 +47,18 @@ PSM_TEST(a_value_below_its_floor_is_never_raised) {
 	PSM_CHECK(l.texture_budget == 100 * MiB);
 	PSM_CHECK(l.idle_ns == 500'000'000u);
 	PSM_CHECK(l.spare_frames == 4);
+}
+
+// Under pressure an idle target is let go sooner (the governor's teeth on the biggest psm-owned item), never below its floor.
+PSM_TEST(targets_are_let_go_sooner_under_pressure) {
+	const auto l = Under(Base, 600);
+	PSM_CHECK(l.target_idle_ns == 6'000'000'000u && l.target_snap_ns == 1'200'000'000u);
+	const auto low = Under(Base, 1);
+	PSM_CHECK(low.target_idle_ns == 3'000'000'000u && low.target_snap_ns == 1'000'000'000u);
+	PSM_CHECK(Under(Base, 1000).target_idle_ns == Base.target_idle_ns);
+	Limits off = Base;
+	off.target_idle_ns = off.target_snap_ns = 0; // NPS5_PSM_TARGET_IDLE_S=0: they stay, under pressure too
+	PSM_CHECK(Under(off, 200).target_idle_ns == 0 && Under(off, 200).target_snap_ns == 0);
 }
 
 PSM_TEST(zero_means_off_and_stays_off) {
