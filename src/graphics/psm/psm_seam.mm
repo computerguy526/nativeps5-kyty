@@ -120,7 +120,14 @@ void SetLayerSize(double width, double height, double scale); // psm_device.mm
 @end
 @implementation KeelLinkTarget
 - (void)tick:(CADisplayLink*)link API_AVAILABLE(macos(14.0)) {
-	Keel::Host::LinkClock::Get().Feed(link.timestamp, link.targetTimestamp, link.duration);
+	auto& clock = Keel::Host::LinkClock::Get();
+	clock.Feed(link.timestamp, link.targetTimestamp, link.duration);
+	// KEEL_PACE=adaptive: the rate the interval in force needs, asked of the panel (debounced in rate.h).
+	Keel::Host::FrameRange range;
+	if (Keel::Host::AdaptiveEnabled() && clock.Control(link.timestamp, &range)) {
+		link.preferredFrameRateRange = range.set ? CAFrameRateRangeMake(range.min, range.max, range.preferred) : CAFrameRateRangeDefault;
+		std::fprintf(stderr, "[psm] keel-link: panel rate request %s %.1f fps\n", range.set ? "pinned to" : "released,", range.set ? range.preferred : 0.0f);
+	}
 }
 @end
 
@@ -562,9 +569,14 @@ void WindowContext::CreateVulkan() {
 				CADisplayLink* link           = [content displayLinkWithTarget:target selector:@selector(tick:)];
 				[link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 				NSScreen* screen = ns_window.screen;
-				Keel::Host::LinkClock::Get().SetAdaptive(screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval);
-				PSM_LOG("keel-host: KEEL_PACE=link, display link running (%s)",
-				        screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval ? "adaptive screen: no grid, falls back" : "fixed refresh");
+				const bool adaptive_panel = screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval;
+				// link: an adaptive panel has no grid (falls back). adaptive: the rate is ours to pin, so the grid is the pinned rate's.
+				Keel::Host::LinkClock::Get().SetAdaptive(adaptive_panel && !Keel::Host::AdaptiveEnabled());
+				if (adaptive_panel && screen.minimumRefreshInterval > 0.0 && screen.maximumRefreshInterval > 0.0) {
+					Keel::Host::LinkClock::Get().SetPanel({1.0 / screen.maximumRefreshInterval, 1.0 / screen.minimumRefreshInterval});
+				}
+				PSM_LOG("keel-host: KEEL_PACE=%s, display link running (%s)", Keel::Host::AdaptiveEnabled() ? "adaptive" : "link",
+				        adaptive_panel ? (Keel::Host::AdaptiveEnabled() ? "adaptive screen: rate requested from the interval" : "adaptive screen: no grid, falls back") : "fixed refresh");
 			} else {
 				PSM_LOG("keel-host: KEEL_PACE=link needs macOS 14, off");
 			}
