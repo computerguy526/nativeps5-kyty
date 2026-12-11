@@ -52,6 +52,40 @@ static MeshIndirectInputs Inputs(bool indexed) {
 	return in;
 }
 
+PSM_TEST(restart_marker) {
+	using P = Prospero::PrimitiveType;
+	PSM_CHECK(RestartMarker(1, 0xffffffffu, P::kTriStrip, 2) == 0xffffu); // the marker in 16 bits
+	PSM_CHECK(RestartMarker(1, 0xffffffffu, P::kTriFan, 4) == 0xffffffffu);
+	PSM_CHECK(RestartMarker(1, 0xffffffffu, P::kLineStrip, 1) == 0xffu);
+	PSM_CHECK(RestartMarker(1, 0x1234u, P::kTriStrip, 2) == 0x1234u); // the game's own
+	// None: switched off, not a strip, not indexed, all 32 bits compared, a control word not known.
+	PSM_CHECK(!RestartMarker(0, 0xffffffffu, P::kTriStrip, 2));
+	PSM_CHECK(!RestartMarker(1, 0xffffffffu, P::kTriList, 2));
+	PSM_CHECK(!RestartMarker(1, 0xffffffffu, P::kTriStrip, 0));
+	PSM_CHECK(!RestartMarker(3, 0xffffffffu, P::kTriStrip, 2));
+	PSM_CHECK(RestartMarker(3, 0xffffu, P::kTriStrip, 2) == 0xffffu);
+	PSM_CHECK(!RestartMarker(4, 0xffffffffu, P::kTriStrip, 2));
+}
+
+PSM_TEST(restart_runs) {
+	ShaderMeshInputInfo mesh;
+	mesh.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip);
+	const auto runs = [&](std::vector<uint32_t> indices) {
+		std::vector<MeshSegment>                   out {{9, 9}}; // what was in it goes
+		std::vector<std::pair<uint32_t, uint32_t>> pairs;
+		SplitAtMarkers(indices, 0xffffu, mesh, out);
+		for (const auto& s: out) pairs.emplace_back(s.first, s.count);
+		return pairs;
+	};
+	using R          = std::vector<std::pair<uint32_t, uint32_t>>;
+	constexpr auto M = 0xffffu;
+	PSM_CHECK(runs({0, 1, 2, 3}) == (R {{0, 4}}));
+	PSM_CHECK(runs({0, 1, 2, 3, M, 4, 5, 6}) == (R {{0, 4}, {5, 3}}));
+	PSM_CHECK(runs({M, M, 0, 1, 2, M}) == (R {{2, 3}}));
+	PSM_CHECK(runs({0, 1, M, 2, 3, 4}) == (R {{3, 3}})); // two indices are no triangle
+	PSM_CHECK(runs({M, M}).empty() && runs({}).empty() && runs({0, 1}).empty());
+}
+
 // Smaller groups of one shader: every primitive in exactly one, room for all a group's vertices.
 PSM_TEST(a_large_mesh_is_drawn_in_smaller_groups) {
 	for (const auto type: {Prospero::PrimitiveType::kTriList, Prospero::PrimitiveType::kTriStrip,

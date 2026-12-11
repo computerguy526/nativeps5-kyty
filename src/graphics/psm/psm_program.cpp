@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_program.h"
 
 #include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/pipeline/killExitSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
 #include "graphics/host_gpu/renderer/windSteps.h"
@@ -149,6 +150,13 @@ void VerifySrtBatch(const IR::ResourcePlan& plan, IR::SrtRuntime runtime, const 
 		std::fprintf(stderr, "[psm] srt batch: %" PRIu64 " walks compared, %" PRIu64 " wrong\n",
 		             checked, wrong);
 	}
+}
+
+// The guest's own code size, for the program's identity (Cache::GuestShader): a pixel program that
+// KYTY_KILL_EXITS_SHADERS rewrote is known by its original code, as in the pipeline lists.
+uint32_t GuestCodeSize(ShaderType stage, uint64_t hash, std::span<const uint32_t> code) {
+	return static_cast<uint32_t>(stage == ShaderType::Pixel ? KillExits::OriginalSize(hash, code)
+	                                                        : code.size());
 }
 
 template <typename InputInfo>
@@ -455,8 +463,8 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	}
 	program->id =
 	    XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
-	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count, key.code_size,
-	                                        options.wave_size, options.user_data_base, push_cursor, key.static_state,
+	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count,
+	                                        GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
 	                                        specialization_bytes);
 	if (counting && program->guest_key != 0) {
 		program->guest_key ^= 0x6c6f647374617473ull; // not the plain program's
@@ -497,6 +505,16 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	params.back_code       = stored.back_code;
 	params.user_data_count = stored.user_data_count;
 	params.hash            = stored.hash;
+	if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		// As a draw (shader.cpp ApplyKillExits): a program KYTY_KILL_EXITS_SHADERS rewrites is
+		// translated from its rewritten code.
+		const auto* entry = params.back_code.empty()
+		                        ? KillExits::Registered(params.hash, params.code, true)
+		                        : nullptr;
+		if (entry != nullptr && !entry->rewritten.empty() && KillExits::UseRewritten(params.hash)) {
+			params.code = entry->rewritten;
+		}
+	}
 	const auto stage       = StageOf(*input);
 	if (stage != static_cast<ShaderType>(stored.stage) || stage == ShaderType::Mesh) {
 		return nullptr; // (a mesh stage's host words are set per draw, psm_ngg.mm)
@@ -552,8 +570,8 @@ std::shared_ptr<const Program> GetListed(const ShaderJournal::Source& stored, co
 	IR::EncodeSpecialization(specialization, specialization_bytes);
 	IR::EncodeCompiledShaderInfo(program->info, info);
 	program->id        = XXH3_64bits(program->spirv.data(), program->spirv.size() * sizeof(uint32_t));
-	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count, key.code_size,
-	                                        options.wave_size, options.user_data_base, push_cursor, key.static_state,
+	program->guest_key = Cache::GuestShader(static_cast<uint32_t>(stage), key.hash, key.user_data_count,
+	                                        GuestCodeSize(stage, key.hash, params.code), options.wave_size, options.user_data_base, push_cursor, key.static_state,
 	                                        specialization_bytes);
 	std::scoped_lock lock(state.mutex);
 	state.counters.compile_ns += NowNs() - begin;

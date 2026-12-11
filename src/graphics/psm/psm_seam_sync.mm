@@ -153,10 +153,9 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");
 	}
 	// Vulkan calls on the null device: the CP lead bound (vkWaitSemaphores; Sync::Flush bounds the
-	// lead instead), deferred GDS reads (recorded copies).
+	// lead instead).
 	setenv("KYTY_CP_LEAD_MAX_MS", "0", 1);
 	(void)Live::ReloadFromEnvironment("KYTY_CP_LEAD_MAX_MS");
-	setenv("KYTY_GDS_EOP_MODE", "sync", 1);
 	// Never an idle flush inside a render pass.
 	setenv("KYTY_IDLE_FLUSH_PASS", "1", 0);
 	(void)Live::ReloadFromEnvironment("KYTY_IDLE_FLUSH_PASS");
@@ -866,7 +865,9 @@ int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue e
 }
 
 void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
-	Psm::Sync::ReadGds(dst, dw_offset, dw_size);
+	// dst is the packet's: a guest address.
+	(void)Psm::Memory::NoteCpuWrite(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
+	Psm::Sync::ReadGds(Guest::Host(dst), dw_offset, dw_size);
 }
 
 } // namespace Sync

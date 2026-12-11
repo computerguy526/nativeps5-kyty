@@ -560,8 +560,35 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	return true;
 }
 
+// Guest memory the stage reads through pointers that the profile's words name: in the page table
+// before it runs (Settings::Pointers).
+static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
+	static const auto words = Settings::Pointers(std::getenv("KYTY_BACK_ADDRESS_BASES"),
+	                                             std::getenv("KYTY_BACK_ADDRESS_BASES_GFX"),
+	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	if (!words.Any() || !stage) {
+		return;
+	}
+	const auto& resources = *stage.resources;
+	if (const auto bytes = compute ? words.bases : words.draws; bytes != 0) {
+		for (const auto base:
+		     AddressBases::Bases(resources.flattened_srt, stage.program->info.address_bases)) {
+			(void)Memory::BackPointer(base, AddressBases::SpanAfter(base, bytes));
+		}
+	}
+	if (words.tables != 0) {
+		Settings::ForEachTableBase(
+		    resources.user_data, stage.program->user_data_base, [&](uint64_t base) {
+			    (void)Memory::BackPointer(base, Memory::MappedSpan(base, words.tables));
+		    });
+	}
+}
+
 bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
                   const DispatchBind* dispatch) {
+	if (module.refl.uses_bda) {
+		BackPointers(stage, dispatch != nullptr);
+	}
 	// A texture upload or a readback may commit in the middle: the argument block then belongs to
 	// the committed tick, so the stage is resolved again.
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {

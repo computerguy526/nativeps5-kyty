@@ -8,6 +8,9 @@
 #include "graphics/shader/shader.h"
 
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -37,6 +40,19 @@ struct MeshDraw {
 // that runs for seconds. (It bounds the work of the mesh stage; overdraw it cannot bound.)
 [[nodiscard]] bool     MeshDrawFits(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances);
 void                   MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups);
+
+// Primitive restart (KYTY_MESH_RESTART=1). A mesh shader fetches its own indices and knows no
+// marker, so every run of a strip or fan between two of them is drawn by itself.
+struct MeshSegment {
+	uint32_t first = 0, count = 0; // indices of the draw
+};
+// The marker of an indexed draw; nothing: it has none. control: GE_MULTI_PRIM_IB_RESET_EN.
+[[nodiscard]] std::optional<uint32_t> RestartMarker(uint32_t control, uint32_t reset_index,
+                                                    Prospero::PrimitiveType type,
+                                                    uint32_t                index_size);
+// The runs that hold a primitive.
+void SplitAtMarkers(std::span<const uint32_t> indices, uint32_t marker,
+                    const ShaderMeshInputInfo& mesh, std::vector<MeshSegment>& out);
 
 // An indirect mesh draw (one record): a one-thread kernel turns the record the GPU wrote into the
 // mesh threadgroup counts and the push-constant dwords MeshPush makes of a CPU-read record.

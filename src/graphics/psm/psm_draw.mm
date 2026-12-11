@@ -327,6 +327,7 @@ struct DrawState {
 	DrawCounters          counters; // EncodeDraw's
 	DrawCounters          prepared; // PrepareDraw's: unsupported, no_target, encode_ns
 	std::vector<uint32_t> guest_indices, fan_indices;
+	std::vector<MeshSegment> mesh_segments; // the runs between a mesh draw's restart markers
 	std::unordered_map<uint64_t, ShaderModule*> modules; // program id ^ variant
 	std::mutex                             large_mutex;
 	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
@@ -1337,6 +1338,21 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		d.counters.unsupported++;
 		return true;
 	}
+	// A strip with restart markers for a mesh shader: its runs.
+	d.mesh_segments.clear();
+	static const bool mesh_restart = EnvBool("KYTY_MESH_RESTART", false);
+	if (mesh && indexed && !indirect && mesh_restart) {
+		const uint32_t size = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
+		const auto     marker = RestartMarker(ucfg.GetPrimitiveResetControl(), ctx.GetPrimitiveResetIndex(),
+		                                      ucfg.GetPrimType(), size);
+		if (marker.has_value() && ReadGuestIndices(args.index_addr, args.index_count,
+		                                           args.index_type, d.guest_indices)) {
+			SplitAtMarkers(d.guest_indices, *marker, vertex_info.mesh, d.mesh_segments);
+			if (d.mesh_segments.empty()) {
+				return true; // markers only
+			}
+		}
+	}
 
 	profile.Mark(Lap::Modules);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
@@ -1689,6 +1705,15 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
 			                                                            threads[2])];
 			d.counters.indirect_draws++;
+		} else if (!d.mesh_segments.empty()) {
+			for (const auto& segment: d.mesh_segments) {
+				MeshDraw part = mesh_draw;
+				part.count    = segment.count;
+				part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
+				MeshPush(part, push, vertex_info.mesh.split_groups != 0);
+				[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+				EncodeMesh(encoder, vertex_info.mesh, part, vertex_module->refl.workgroup);
+			}
 		} else {
 			EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
 		}

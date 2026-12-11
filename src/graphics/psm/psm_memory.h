@@ -216,6 +216,9 @@ UploadRef Upload(const void* data, uint64_t size, uint64_t align = 16);
 // guest memory the game touched is in the table from the start.
 id<MTLBuffer> BdaPageTable();
 id<MTLBuffer> BdaFaultBuffer();
+// Work about to be recorded reads [address, +size) through a pointer: what is mapped of it is in the
+// table from now on, and stays. Returns how many pieces were missing. Before BdaPageTable().
+uint32_t BackPointer(uint64_t address, uint64_t size);
 
 // --- residency -----------------------------------------------------------------------------------
 // Static: guest windows, upload chunks, BDA tables. Dynamic: textures/heaps of the other packages.

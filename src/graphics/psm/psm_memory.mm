@@ -1558,6 +1558,37 @@ id<MTLBuffer> BdaFaultBuffer() {
 	return g_bda_fault;
 }
 
+uint32_t BackPointer(uint64_t address, uint64_t size) {
+	if (address == 0 || size == 0 || address >= AddressLimit) return 0;
+	const uint64_t hi   = size < AddressLimit - address ? address + size : AddressLimit;
+	uint32_t       made = 0;
+	const Guard    lock(g_win_lock);
+	for (uint64_t at = Down(address, HostPage); at < hi;) {
+		uint64_t base = 0, end = 0;
+		if (!FindRun(at, base, end)) {
+			at += HostPage;
+			continue;
+		}
+		const uint64_t stop = std::min(end, hi);
+		for (uint64_t slot = at >> SlotBits; slot <= (stop - 1) >> SlotBits; slot++) {
+			SetBit(g_bda_used, slot);
+		}
+		if (HasGaps(at, stop)) {
+			MapGaps(at, stop);
+			made++;
+			if (static uint32_t logged = 0; logged < 16) {
+				logged++;
+				std::fprintf(stderr,
+				             "[psm] memory: guest 0x%llx+0x%llx put into the page table before a shader "
+				             "reads it through a pointer\n",
+				             at, stop - at);
+			}
+		}
+		at = stop;
+	}
+	return made;
+}
+
 // === residency ===================================================================================
 
 id<MTLResidencySet> ResidencySet(ResidencyClass cls) {

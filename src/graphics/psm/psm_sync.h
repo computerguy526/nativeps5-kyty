@@ -162,6 +162,11 @@ inline constexpr uint64_t GdsBytes = 64u * 1024u;
 [[nodiscard]] uint8_t*    GdsData() noexcept; // CPU view of the shared GDS buffer
 void                      ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count); // waits
 void                      NoteGdsUse(); // the binder: a recorded shader uses GDS
+// The range as it is at this point of the recording (copied on the GPU timeline), for a CPU that
+// reads it once CurrentTick() has completed and then gives it back (ReleaseGds, any thread).
+// nullptr: not possible now (ReadGds it is).
+const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
+void           ReleaseGds(const uint8_t* data) noexcept;
 
 // --- hazard tracking (binder side) ------------------------------------------------------------
 // Called by the binder for every guest range a draw/dispatch reads or writes. Serial encoders need

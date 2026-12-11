@@ -242,6 +242,9 @@ void RemoveResident(id<MTLAllocation>) {}
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && size <= Bytes && address - Base <= Bytes - size;
 }
+uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
+	return address >= Base && address < Base + Bytes ? std::min(size, Base + Bytes - address) : 0;
+}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
@@ -267,6 +270,9 @@ id<MTLBuffer> BdaPageTable() {
 }
 id<MTLBuffer> BdaFaultBuffer() {
 	return g_null;
+}
+uint32_t BackPointer(uint64_t, uint64_t) {
+	return 0;
 }
 UploadRef Alloc(uint64_t size, uint64_t) {
 	id<MTLBuffer> b = [PsmTest::Device() newBufferWithLength:size options:MTLResourceStorageModeShared];

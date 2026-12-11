@@ -1324,6 +1324,46 @@ void ReadGds(uint32_t* dst, uint32_t dw_offset, uint32_t dw_count) {
 	std::memcpy(dst, GdsData() + offset, size);
 }
 
+static constexpr uint32_t GdsShots     = 64;
+static constexpr uint64_t GdsShotBytes = 1024;
+static id<MTLBuffer>      g_gds_shots  = nil;
+static std::atomic<bool>  g_gds_taken[GdsShots] {};
+
+const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count) {
+	auto&      s      = S();
+	const auto offset = uint64_t {dw_offset} * 4u;
+	const auto size   = uint64_t {dw_count} * 4u;
+	if (s.gds == nil || size == 0 || size > GdsShotBytes || offset > GdsBytes ||
+	    size > GdsBytes - offset) {
+		return nullptr;
+	}
+	if (g_gds_shots == nil) {
+		g_gds_shots = [Device() newBufferWithLength:GdsShots * GdsShotBytes
+		                                    options:MTLResourceStorageModeShared |
+		                                            MTLResourceHazardTrackingModeUntracked];
+		if (g_gds_shots == nil) {
+			return nullptr;
+		}
+	}
+	for (uint32_t i = 0; i < GdsShots; i++) {
+		if (g_gds_taken[i].exchange(true, std::memory_order_acquire)) {
+			continue;
+		}
+		if (!EncodeDwords("psm_copy", g_gds_shots, i * GdsShotBytes, s.gds, offset, 0, dw_count)) {
+			g_gds_taken[i].store(false, std::memory_order_release);
+			return nullptr;
+		}
+		NoteGdsUse();
+		return static_cast<const uint8_t*>(g_gds_shots.contents) + i * GdsShotBytes;
+	}
+	return nullptr;
+}
+
+void ReleaseGds(const uint8_t* data) noexcept {
+	const auto at = static_cast<uint64_t>(data - static_cast<const uint8_t*>(g_gds_shots.contents));
+	g_gds_taken[(at / GdsShotBytes) % GdsShots].store(false, std::memory_order_release);
+}
+
 // --- hazard tracking --------------------------------------------------------------------------
 
 void NoteGpuRead(uint64_t address, uint64_t size) {
