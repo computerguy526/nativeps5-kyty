@@ -39,8 +39,10 @@ void Init(id<MTLDevice> device, const Order& order);
 
 struct TemporalJob {
 	id<MTLTexture> color = nil, depth = nil, motion = nil, output = nil;
-	// The pixels of the inputs in use (the top-left of the textures).
+	// The pixels of the inputs in use (the top-left of the textures). content: they may be fewer in another frame, so the
+	// scaler (and its history) is the same when all of them are.
 	uint32_t in_w = 0, in_h = 0;
+	bool     content = false;
 	float    jitter[2] {};   // in input pixels
 	float    mv_scale[2] {}; // the motion texture's values -> input pixels to the previous position
 	float    mv_bias[2] {};  // taken off the motion texture's values first (the jitter in them)

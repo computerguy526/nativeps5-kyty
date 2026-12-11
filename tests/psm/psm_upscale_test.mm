@@ -282,6 +282,39 @@ PSM_TEST(temporal_reads_only_the_content_of_a_larger_texture) {
 	}
 }
 
+// The game's dynamic resolution goes up to the output's size and down again: one scaler, whose history stays.
+PSM_TEST(temporal_goes_on_at_the_outputs_size) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 720, 405, Drawn), out = Make(MTLPixelFormatRGBA16Float, 720, 405, Stored);
+	id<MTLTexture> depth = Make(MTLPixelFormatR32Float, 720, 405, Drawn), motion = Make(MTLPixelFormatRG16Float, 720, 405, Drawn);
+	const auto     before = Scaler::GetStats();
+	for (int frame = 0; frame < 8; frame++) {
+		const uint32_t w = frame % 2 == 0 ? 640u : 720u, h = frame % 2 == 0 ? 360u : 405u;
+		__block bool   ok = false;
+		PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			Upload(cb, in, Gradient(720, 405, w, h));
+			Still(cb, depth, motion);
+			Scaler::TemporalJob job;
+			job.color = in;
+			job.depth = depth;
+			job.motion = motion;
+			job.output = out;
+			job.in_w = w;
+			job.in_h = h;
+			job.content = true;
+			ok = Scaler::Temporal(cb, job);
+		});
+		PSM_CHECK(ok);
+	}
+	const auto after = Scaler::GetStats();
+	PSM_CHECK(after.temporal - before.temporal == 8);
+	PSM_CHECK(after.resets - before.resets == 1);
+	PSM_CHECK(Error(ReadBack(out), 720, 405) < 0.03);
+}
+
 PSM_TEST(sharpen_is_the_shipped_kernel) {
 	if (!Ready()) {
 		return;

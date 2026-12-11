@@ -309,6 +309,14 @@ void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
 	Picture(CommandBuffer(), texture, 0, 0, name);
 }
 
+void DumpTexture(id<MTLTexture> texture, const char* name) {
+	if (texture == nil || DumpView(texture, 0, 0) == nil) {
+		return;
+	}
+	EndEncoders();
+	Picture(CommandBuffer(), texture, 0, 0, (std::string("/") + name).c_str());
+}
+
 void DumpPassBegin(MTLRenderPassDescriptor* descriptor) {
 	g_pass.active      = false;
 	const bool busy    = DumpBusy();

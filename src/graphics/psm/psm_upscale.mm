@@ -265,6 +265,7 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 	scale.output         = texture(job.output);
 	scale.in_w           = job.frame.in_w;
 	scale.in_h           = job.frame.in_h;
+	scale.content        = job.content;
 	scale.depth_reversed = job.depth_reversed;
 	scale.reset          = job.reset;
 	scale.auto_exposure  = s.adapter.Settings().auto_exposure;
