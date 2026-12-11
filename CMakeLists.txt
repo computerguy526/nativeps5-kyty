@@ -4126,6 +4126,8 @@ if(APPLE)
 		list(REMOVE_ITEM kyty_gpu_src ${KYTY_GPU_X86_ONLY_SOURCES})
 		list(APPEND kyty_gpu_src "${KYTY_SOURCE_DIR}/hybrid/arm64Stubs.cpp")
 	endif()
+	# keel/* only: public Keel headers (keel/host.h ...) for the bridge and the gpu libraries
+	include_directories("${KYTY_SOURCE_DIR}/keel/include")
 	add_library(kyty_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" "${KYTY_SOURCE_DIR}/keel/host/padrelay.cpp" "${KYTY_SOURCE_DIR}/keel/host/kyty_pad_backend.cpp" ${kyty_gpu_src})
 	target_compile_definitions(kyty_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1)
 	# nps5: the host process already carries an SDL3 (Homebrew libSDL3 through sdl2-compat for the pad):
