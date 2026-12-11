@@ -65,6 +65,9 @@ void StopPrepare(); // what is being built is finished, the rest is left
 [[nodiscard]] bool PrepareStopped();
 // When WaitPrepared gave up (its limit; CACurrentMediaTime in ms), 0: it did not. For the card.
 [[nodiscard]] uint64_t PrepareGaveUpMs();
+// Whether everything the prepare will build is counted (the list is read and queued): until then a total is not the total and
+// the card shows no percent.
+[[nodiscard]] bool PrepareTotalKnown();
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
 // The same by kind (shaders, pipelines, kernels), for the card's bar and the time left: what the first draw waits for, and

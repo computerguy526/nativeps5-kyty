@@ -267,6 +267,18 @@ int main() {
 		CHECK(std::lround(shown * 100.0) == 65);
 	}
 
+	// the time line is never blank for long: estimating... until the rate is known
+	CHECK(!ShowEstimating(false, 2999) && ShowEstimating(false, 3000) && !ShowEstimating(true, 60000));
+	CHECK(std::string(kEstimatingText) == "estimating...");
+	// honest count: more work found (the list read after the journal) lowers the fraction instead of leaving it full
+	{
+		Work w;
+		w.shaders_total = 1; w.shaders_done = 1; // the journal's one item, before the list is counted
+		CHECK(CountFraction(w) == 1.0);
+		w.shaders_total = 5487; // the list is queued
+		CHECK(CountFraction(w) < 0.001);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

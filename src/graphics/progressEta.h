@@ -282,6 +282,13 @@ private:
 	uint64_t m_centre_until = 0;
 };
 
+// The card's time line is never blank once it has been up for a few seconds: "estimating..." until the rate is known.
+inline constexpr uint64_t kEstimatingAfterMs = 3000;
+[[nodiscard]] inline bool ShowEstimating(bool time_known, uint64_t card_shown_ms) {
+	return !time_known && card_shown_ms >= kEstimatingAfterMs;
+}
+inline constexpr const char* kEstimatingText = "estimating...";
+
 // The box also gives the time, when it is known and more than this.
 inline constexpr uint32_t kBoxMinLeftS = 5;
 

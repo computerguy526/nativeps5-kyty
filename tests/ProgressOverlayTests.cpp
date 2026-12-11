@@ -131,6 +131,19 @@ int main() {
 		CHECK(n.Step(3000, plain, true).mode != Mode::Card);
 	}
 
+	// the card says "estimating..." after a few seconds without a known rate (a replay too slow or too new to measure), never blank
+	{
+		Machine m;
+		Snapshot stuck {.replay_done = 5, .replay_total = 1000};
+		bool early = false, late = false;
+		for (uint64_t t = 0; t <= 8000; t += 100) {
+			const auto v = m.Step(t, stuck, false);
+			early = early || (t < 2900 && v.left_estimating);
+			late  = t > 4000 && v.left_estimating && !v.left_known;
+		}
+		CHECK(!early && late);
+	}
+
 	// Badge: delay, hold, fade-out; short compiles never show it.
 	{
 		Machine m;

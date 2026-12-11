@@ -135,6 +135,7 @@ struct View {
 	double   eta_seconds = -1.0; // < 0 unknown
 	bool     left_known  = false; // the words of the time left (progressEta.h): about 2 min left
 	uint32_t left_q      = 0;
+	bool     left_estimating = false; // work has gone on for a few seconds and the rate is not known: "estimating..."
 };
 
 inline std::size_t FormatEta(char* out, std::size_t size, double seconds) {
@@ -249,6 +250,8 @@ public:
 				v.left_known  = true;
 				v.left_q      = left.quantised;
 				v.eta_seconds = left.seconds;
+			} else if (m_replay_started && ProgressEta::ShowEstimating(false, now_ms - m_replay_start_ms)) {
+				v.left_estimating = true;
 			}
 		} else {
 			m_eta.Reset();

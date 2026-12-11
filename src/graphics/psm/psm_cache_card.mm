@@ -34,7 +34,7 @@ struct Card {
 	Eta::Estimator    estimator;
 	Eta::BoxGate      gate;
 	Eta::Presence     presence;
-	Eta::Bar          bar;
+	uint64_t          shown_since = 0; // when the card (the middle one) came up
 	Eta::Place        place = Eta::Place::None; // what is on the screen
 	// The middle card: a panel over the window with the block in the middle (the look of v1.5's: progressEta.h CardOf).
 	CALayer *panel = nil, *track = nil, *fill = nil, *ring = nil, *arc = nil, *sweep = nil;
@@ -250,7 +250,6 @@ void Tick() {
 			c.estimator.Reset();
 			[CATransaction commit];
 		}
-		(void)c.bar.Update(0, false);
 		return;
 	}
 	if (c.ticks < 3 && place == Eta::Place::Corner) {
@@ -258,6 +257,9 @@ void Tick() {
 	}
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
+	if (place != Eta::Place::Centre) {
+		c.shown_since = 0;
+	}
 	if (place != c.place) { // the card's look to the box's: the same source goes on (the estimator is not reset)
 		Remove(c);
 		c.place = place;
@@ -268,7 +270,9 @@ void Tick() {
 		}
 	}
 	const CGSize size = over.bounds.size; // the window's, in points: a window of another size or fullscreen is read again each tick
-	const double fraction = c.bar.Update(Eta::CountFraction(all), all_total != 0 || preparing, all_done);
+	// One unit: the count's fraction (honest: it goes down only when more work is found), no percent until all is counted.
+	const bool   counted  = PrepareTotalKnown() && all_total != 0;
+	const double fraction = Eta::CountFraction(all);
 	if (place == Eta::Place::Centre) {
 		const auto g = Eta::CardOf(size.width, size.height);
 		const CGFloat H = size.height;
@@ -280,7 +284,10 @@ void Tick() {
 		c.track.frame  = CGRectMake(g.bar.x, top(g.bar.y, g.bar.h), g.bar.w, g.bar.h);
 		c.track.cornerRadius = g.bar.h * 0.5;
 		c.fill.cornerRadius  = g.bar.h * 0.5;
-		const bool known = all_total != 0;
+		const bool known = counted;
+		if (c.shown_since == 0) {
+			c.shown_since = now_ms;
+		}
 		c.fill.frame   = CGRectMake(0, 0, known ? std::max<CGFloat>(g.bar.h, g.bar.w * fraction) : g.bar.w * 0.25, g.bar.h);
 		if (!known) { // v1.5: nothing counted yet, a pill sweeps along the track
 			if ([c.fill animationForKey:@"sweep"] == nil) {
@@ -303,11 +310,14 @@ void Tick() {
 		c.counts.frame  = CGRectMake(g.bar.x, top(g.counts_y, line), g.bar.w / 2, line);
 		c.percent.frame = CGRectMake(g.bar.x + g.bar.w / 2, top(g.counts_y, line), g.bar.w / 2, line);
 		c.left.frame    = CGRectMake(0, top(g.left_y, line), size.width, line);
-		c.title.string  = known ? @"PREPARING SHADERS" : @"LOADING";
-		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : @"";
+		c.title.string  = @"PREPARING SHADERS";
+		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : (all_done != 0 ? [NSString stringWithFormat:@"%llu", all_done] : @"");
 		c.percent.string = known ? [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))] : @"";
-		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY"
-		                          : Left(c, now_ms, all, false);
+		NSString* words = Left(c, now_ms, all, false);
+		if (words.length == 0 && Eta::ShowEstimating(false, now_ms - c.shown_since)) {
+			words = @"estimating...";
+		}
+		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY" : words;
 	} else {
 		// "COMPILING n" (n still to build), "DRAW WAITING" while the game waits for a build, the time under it.
 		const uint64_t todo = all_total > all_done ? all_total - all_done : Jobs::ThePool().GetCounts().queued + Jobs::ThePool().GetCounts().running;
