@@ -562,6 +562,11 @@ uint32_t MaxGroups() {
 	return value;
 }
 
+uint64_t MaxThreads() {
+	static const auto value = static_cast<uint64_t>(EnvInt("NPS5_PSM_MAX_THREADS", DefaultMaxThreads));
+	return value;
+}
+
 // Whether a dispatch is small enough to run (a garbage count hangs the GPU).
 bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 	const auto max = MaxGroups();
@@ -569,7 +574,7 @@ bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 		return false;
 	}
 	const auto total = uint64_t {groups[0]} * groups[1] * groups[2];
-	return total <= DefaultMaxThreads / std::max<uint64_t>(threads_per_group, 1u);
+	return total <= MaxThreads() / std::max<uint64_t>(threads_per_group, 1u);
 }
 
 void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
@@ -594,7 +599,7 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 	struct {
 		uint32_t groups, pad;
 		uint64_t total;
-	} limits {MaxGroups(), 0, DefaultMaxThreads / std::max<uint64_t>(threads_per_group, 1u)};
+	} limits {MaxGroups(), 0, MaxThreads() / std::max<uint64_t>(threads_per_group, 1u)};
 	Sync::BeforeDispatch(encoder, true);
 	[encoder setComputePipelineState:guard];
 	[encoder setBuffer:source.buffer offset:source.offset atIndex:0];

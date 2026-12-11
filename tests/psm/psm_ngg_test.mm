@@ -148,6 +148,48 @@ PSM_TEST(a_large_mesh_loses_no_more_than_it_has_to) {
 	PSM_EQ(FitMesh(mesh, 100u * 32768u), 1u); // as small as it gets
 }
 
+PSM_TEST(garbage_records_draw_nothing) {
+	const auto instances = [](std::initializer_list<uint32_t> record, bool indexed) {
+		ClampInputs in;
+		in.indexed = indexed ? 1 : 0;
+		uint32_t out[5] {};
+		ClampRecord(in, record.begin(), out);
+		for (size_t i: {0u, 2u, 3u}) PSM_EQ(out[i], record.begin()[i]);
+		PSM_EQ(out[4], indexed ? record.begin()[4] : 0u);
+		return out[1];
+	};
+	for (const bool indexed: {false, true}) {
+		PSM_EQ(instances({12798, 14, 123336, 0xfffffff0u, 5}, indexed), 14u);
+		PSM_EQ(instances({1u << 24u, 4, 0, 0, 0}, indexed), 4u);
+		PSM_EQ(instances({1024, 1u << 16u, 0, 0, 0}, indexed), 1u << 16u);
+		PSM_EQ(instances({0, 0, 0, 0, 0}, indexed), 0u);
+		PSM_EQ(instances({(1u << 24u) + 1u, 1, 0, 0, 0}, indexed), 0u);
+		PSM_EQ(instances({3, (1u << 16u) + 1u, 0, 0, 0}, indexed), 0u);
+		PSM_EQ(instances({1u << 24u, 5, 0, 0, 0}, indexed), 0u); // too much in all
+		PSM_EQ(instances({0x3f800000u, 0x3f800000u, 0, 0, 0}, indexed), 0u);
+		PSM_EQ(instances({0xffffffffu, 0xffffffffu, 0, 0, 0}, indexed), 0u);
+	}
+}
+
+PSM_TEST(bounded_records_of_a_pass) {
+	ClampedRun run;
+	PSM_EQ(run.Find(0, false, 0), -1);
+	PSM_EQ(run.StrideAt(0x1000, 20), 20u); // nothing known yet: records side by side
+	run.first = 0x1000, run.pass = 7, run.stride = 32, run.count = 15, run.indexed = true, run.last = 0x1000;
+	PSM_EQ(run.Find(0x1000, true, 7), 0);
+	PSM_EQ(run.Find(0x1000 + 14 * 32, true, 7), 14);
+	PSM_EQ(run.Find(0x1000 + 15 * 32, true, 7), -1);
+	PSM_EQ(run.Find(0x1000 + 20, true, 7), -1);
+	PSM_EQ(run.Find(0x0fe0, true, 7), -1);
+	PSM_EQ(run.Find(0x1020, false, 7), -1);
+	PSM_EQ(run.Find(0x1020, true, 8), -1); // another pass: they may have been written since
+	PSM_EQ(run.Find(0x1020, true, 0), -1);
+	PSM_EQ(run.StrideAt(0x1000 + 20, 20), 20u); // the way from the one before
+	PSM_EQ(run.StrideAt(0x1000 + 48, 20), 48u);
+	PSM_EQ(run.StrideAt(0x1000 + 8, 20), 32u);
+	PSM_EQ(run.StrideAt(0x9000, 20), 32u);
+}
+
 PSM_TEST(mesh_record_twin_matches_the_cpu_path) {
 	ShaderMeshInputInfo mesh;
 	mesh.input_primitive      = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);

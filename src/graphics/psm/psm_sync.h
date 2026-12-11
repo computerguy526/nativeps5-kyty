@@ -110,7 +110,8 @@ void WaitIdle(WaitReason reason = WaitReason::Idle); // Flush + wait + priority 
 void WaitProgress(uint32_t us);
 // KYTY-style split: submit the frame's work (SubmitDone) without waiting.
 inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
-// NPS5_PSM_FRAME_DONE=1 (off): a game's end of frame (sceAgcSuspendPoint) also waits until the GPU has finished the
+// NPS5_PSM_FRAME_DONE=1 (off; on with NPS5_PSM_NATIVE_MESH_INDIRECT=3, without whose wait in the middle of a frame all
+// of it is exposed and not only its end): a game's end of frame (sceAgcSuspendPoint) also waits until the GPU has finished the
 // frame it waits for. Without it that frame's packets have only been read: a game that takes the frame's memory back
 // then overwrites what the GPU has not read yet, the end of the frame first (what is drawn last, a HUD).
 [[nodiscard]] bool     FrameDoneWaits() noexcept;

@@ -165,6 +165,51 @@ void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], u
 	out[9] = static_cast<uint32_t>(address >> 32u);
 }
 
+void ClampRecord(const ClampInputs& in, const uint32_t record[5], uint32_t out[5]) {
+	std::copy_n(record, 5, out);
+	if (in.indexed == 0) {
+		out[4] = 0;
+	}
+	if (record[0] > in.max_vertices || record[1] > in.max_instances ||
+	    uint64_t {record[0]} * record[1] > in.max_total) {
+		out[1] = 0;
+	}
+}
+
+NSString* const ClampRecordsKernel = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct In { uint stride, indexed, max_vertices, max_instances; ulong max_total; };
+kernel void psm_clamp_records(device const uint* r [[buffer(0)]], device uint* o [[buffer(1)]], constant In& in [[buffer(2)]],
+                              device atomic_uint* left_out [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  device const uint* s = r + i * (in.stride / 4u);
+  device uint* d = o + i * 8u;
+  const uint vertices = s[0], instances = s[1];
+  const bool large = vertices > in.max_vertices || instances > in.max_instances ||
+                     ulong(vertices) * ulong(instances) > in.max_total;
+  if (large && vertices != 0u && instances != 0u) atomic_fetch_add_explicit(left_out, 1u, memory_order_relaxed);
+  d[0] = vertices; d[1] = large ? 0u : instances; d[2] = s[2]; d[3] = s[3]; d[4] = in.indexed != 0u ? s[4] : 0u;
+}
+)";
+
+bool EncodeClampRecords(id<MTLBuffer> records, uint64_t offset, const ClampInputs& in, uint32_t count, id<MTLBuffer> out,
+                        uint64_t out_offset, id<MTLBuffer> left_out) {
+	id<MTLComputePipelineState> pipeline =
+	    Compute::BuiltinPipeline("psm_clamp_records", ClampRecordsKernel, @"psm_clamp_records");
+	if (pipeline == nil || records == nil || out == nil || left_out == nil || count == 0) {
+		return false;
+	}
+	id<MTLComputeCommandEncoder> encoder = ComputeEncoder();
+	Sync::BeforeDispatch(encoder, true);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:records offset:offset atIndex:0];
+	[encoder setBuffer:out offset:out_offset atIndex:1];
+	[encoder setBytes:&in length:sizeof(in) atIndex:2];
+	[encoder setBuffer:left_out offset:0 atIndex:3];
+	[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(count, 32u), 1, 1)];
+	return true;
+}
+
 NSString* const MeshIndirectKernel = @R"(
 #include <metal_stdlib>
 using namespace metal;

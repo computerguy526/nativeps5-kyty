@@ -214,12 +214,12 @@ struct Cmd {
 		Packet(Pm4::IT_INDEX_BUFFER_SIZE, {count});
 	}
 	void DrawIndexOffset(uint32_t offset, uint32_t n, uint32_t max) { Packet(Pm4::IT_DRAW_INDEX_OFFSET_2, {max, offset, n, 0u}); }
-	// The record at args; vertex/instance offsets go to the GS user SGPRs vtx and inst (-1: none).
-	void DrawIndirect(uint64_t args, bool indexed, int vtx = -1, int inst = -1) {
+	// The record at args (a multiple of 8) + offset; vertex/instance offsets go to the GS user SGPRs vtx and inst (-1: none).
+	void DrawIndirect(uint64_t args, bool indexed, int vtx = -1, int inst = -1, uint32_t offset = 0) {
 		Packet(Pm4::IT_SET_BASE, {1u, static_cast<uint32_t>(args), static_cast<uint32_t>(args >> 32u)});
 		const uint32_t nop = Pm4::SH_NOP, base = Pm4::SPI_SHADER_USER_DATA_GS_0;
 		Packet(indexed ? Pm4::IT_DRAW_INDEX_INDIRECT : Pm4::IT_DRAW_INDIRECT,
-		       {0u, vtx < 0 ? nop : base + static_cast<uint32_t>(vtx), inst < 0 ? nop : base + static_cast<uint32_t>(inst),
+		       {offset, vtx < 0 ? nop : base + static_cast<uint32_t>(vtx), inst < 0 ? nop : base + static_cast<uint32_t>(inst),
 		        indexed ? 0u : 2u});
 	}
 	void DispatchIndirect(uint64_t args) {
