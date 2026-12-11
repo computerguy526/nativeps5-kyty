@@ -5,6 +5,7 @@
 #include "common/liveSwitch.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/presentation/autoCap.h"
+#include "keel/host/link.h"
 #include "keel/host/signpost.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
@@ -194,7 +195,10 @@ Pacing::Rhythm        g_rhythm;
 uint64_t              g_held      = 0; // frames that were given a least time since the last line
 std::atomic<uint64_t> g_drawable_ns {0}; // waited for drawables since the last line
 
+std::atomic<double> g_last_shown {0.0}; // when the previous frame was on the screen (KEEL_PACE=link)
+
 void NoteShown(double at, double done, double interval) {
+	g_last_shown.store(at, std::memory_order_relaxed);
 	char     line[200] = "";
 	uint64_t held = 0, frames = 0;
 	{
@@ -206,6 +210,11 @@ void NoteShown(double at, double done, double interval) {
 			held   = g_held;
 			g_held = 0;
 		}
+	}
+	if (line[0] != 0 && Keel::Host::LinkEnabled()) {
+		auto& clock = Keel::Host::LinkClock::Get();
+		std::fprintf(stderr, "[psm] keel-link: period %.3f ms, on the grid %u, fell back %u, callbacks %u\n", clock.Period() * 1000.0,
+		             clock.Used(), clock.Fallbacks(), clock.Feeds());
 	}
 	if (line[0] != 0) {
 		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s, held back at least %llu, drawables waited for %.2f ms a frame\n",
@@ -226,6 +235,9 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 		least = std::max(least, g_rhythm.Duration(screen.refresh_hz, screen.adaptive));
 		g_held += least > 0.0 ? 1 : 0;
 	}
+	// KEEL_PACE=link (KEEL_HOST=1): with an interval in force, the frame is aimed at a refresh of the display's own clock
+	// (keel/host/link.h); no grid yet (or an adaptive screen) = the path below, unchanged.
+	const bool link = Keel::Host::LinkEnabled() && interval > 0.0;
 	if (log || PacingOwn() || interval > 0.0) {
 		const auto done = std::make_shared<std::atomic<double>>(0.0);
 		[g.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -236,6 +248,13 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 		[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
 			NoteShown(shown.presentedTime, done->load(), interval);
 		}];
+	}
+	if (link) {
+		const double at = Keel::Host::LinkClock::Get().PresentTime(CACurrentMediaTime(), g_last_shown.load(std::memory_order_relaxed), interval);
+		if (at > 0.0) {
+			[g.cb presentDrawable:drawable atTime:at];
+			return;
+		}
 	}
 	if (least > 0.0) {
 		[g.cb presentDrawable:drawable afterMinimumDuration:least];

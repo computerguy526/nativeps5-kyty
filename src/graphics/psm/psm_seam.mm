@@ -27,6 +27,7 @@
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <SDL3/SDL.h>
@@ -52,6 +53,7 @@
 #include "graphics/presentation/window/windowInternal.h"
 #include "keel/host.h"
 #include "keel/host/layer.h"
+#include "keel/host/link.h"
 #include "kernel/memory.h"
 #undef private
 #undef protected
@@ -112,6 +114,16 @@ void SetLayerSize(double width, double height, double scale); // psm_device.mm
 
 // The view of the game's picture: says how large it is when that changes (another window size, fullscreen, another
 // display). The main thread.
+// KEEL_PACE=link: the display link's callback (main thread run loop) feeds the process-wide LinkClock.
+@interface KeelLinkTarget : NSObject
+- (void)tick:(CADisplayLink*)link API_AVAILABLE(macos(14.0));
+@end
+@implementation KeelLinkTarget
+- (void)tick:(CADisplayLink*)link API_AVAILABLE(macos(14.0)) {
+	Keel::Host::LinkClock::Get().Feed(link.timestamp, link.targetTimestamp, link.duration);
+}
+@end
+
 @interface PsmGameView : NSView
 @end
 @implementation PsmGameView
@@ -543,6 +555,19 @@ void WindowContext::CreateVulkan() {
 			Keel::Host::PublishWindow(Keel::Host::MakeHostWindow((__bridge void*)ns_window, (__bridge void*)layer, settings, max_fps, adaptive));
 			PSM_LOG("keel-host: layer %ux%u scale %.1f drawables %d vsync %d refresh %.0f%s", settings.pixel_w, settings.pixel_h,
 			        settings.scale, settings.drawables, settings.display_sync ? 1 : 0, max_fps, adaptive ? " adaptive" : "");
+		}
+		if (Keel::Host::LinkEnabled()) {
+			if (@available(macOS 14.0, *)) {
+				static KeelLinkTarget* target = [KeelLinkTarget new];
+				CADisplayLink* link           = [content displayLinkWithTarget:target selector:@selector(tick:)];
+				[link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+				NSScreen* screen = ns_window.screen;
+				Keel::Host::LinkClock::Get().SetAdaptive(screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval);
+				PSM_LOG("keel-host: KEEL_PACE=link, display link running (%s)",
+				        screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval ? "adaptive screen: no grid, falls back" : "fixed refresh");
+			} else {
+				PSM_LOG("keel-host: KEEL_PACE=link needs macOS 14, off");
+			}
 		}
 		Psm::SetLayer(layer);
 		PSM_LOG("window: Metal layer %.0fx%.0f", layer.drawableSize.width,
