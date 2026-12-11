@@ -1,6 +1,8 @@
 // psmetal conformance: NPS5_PSM_METALFX_JITTER=1 (psm_upscale_logic.h SceneJitter): of a still scene of stripes about as fine as
 // its pixels, temporal MetalFX makes a picture close to the one drawn at the picture's size. Without the word, or told the
-// wrong way round, it doesn't. Own process: the words are read once.
+// wrong way round, it doesn't. Own process: the words are read once. Auto exposure off: with MetalFX measuring the exposure of
+// this nearly black scene itself (the default since psm-mfxae) the same stripes come out at 9.4 and 14.2 dB, which says
+// nothing about the jitter.
 // psm-src: tests/psm/conf/conf_host.mm
 #include "conf/conf_case.h"
 
@@ -13,6 +15,7 @@ static const bool g_env = [] {
 	setenv("KYTY_METALFX", "temporal", 1);
 	setenv("KYTY_METALFX_PASS", "78763e11c67e87f0:1019", 1);
 	setenv("NPS5_PSM_METALFX_JITTER", "1", 0);
+	setenv("KYTY_METALFX_AUTO_EXPOSURE", "0", 1);
 	return true;
 }();
 
