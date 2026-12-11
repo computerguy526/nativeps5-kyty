@@ -2139,8 +2139,13 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			key.variant  = 0;
 			seen_entries = {};
 		}
-	} else if (Seen::On() && indexed && pass.color_mask == 0 && pass.depth.bound && pass.depth.depth_write) {
-		Seen::Miss({args.index_addr, index.count, vertex_offset + args.base_vertex}, pass.depth.surface.address);
+	} else if (Seen::On() && indexed && pass.depth.bound && pass.depth.depth_write) {
+		const Seen::Mesh mesh_drawn {args.index_addr, index.count, vertex_offset + args.base_vertex};
+		if (pass.color_mask == 0) {
+			Seen::Miss(mesh_drawn, pass.depth.surface.address);
+		}
+		Seen::LogDraw(pass.color_mask == 0 ? "depth, another pass" : "depth and colours", mesh_drawn, instance_count, 0,
+		              d.vertex_slot.prep.resources.buffers, vertex->info.shader_hash);
 	}
 	if (pipeline == nil) {
 		pipeline = pipeline_of(active.formats, wait_ms(), state);
