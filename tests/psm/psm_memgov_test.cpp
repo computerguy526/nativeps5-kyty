@@ -79,6 +79,15 @@ PSM_TEST(the_lower_factor_wins_and_zero_is_unpublished) {
 }
 
 // Freed small blocks (the zone keeps their pages): 6000 of 8000 bytes written and freed, then the relief.
+PSM_TEST(ranges_cover_bytes_once) {
+	std::vector<std::pair<uint64_t, uint64_t>> none, parts {{300, 400}, {50, 150}, {120, 200}, {130, 140}}, all {{180, 900}, {0, 180}},
+	    outside {{0, 100}, {200, 300}};
+	PSM_CHECK(CoveredBytes(100, 200, none) == 0);
+	PSM_CHECK(CoveredBytes(100, 350, parts) == 150);
+	PSM_CHECK(CoveredBytes(100, 200, all) == 100);
+	PSM_CHECK(CoveredBytes(100, 200, outside) == 0);
+}
+
 PSM_TEST(relief_is_off_unless_asked_and_returns_freed_pages) {
 	unsetenv("NPS5_PSM_RELIEF");
 	PSM_CHECK(Relieve("test") == 0);

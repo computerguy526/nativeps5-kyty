@@ -86,6 +86,10 @@ bool Watch(id<MTLCommandBuffer>, bool) { return true; }
 } // namespace Guard
 BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }
+bool MetaClearPending(const SurfaceMeta&, uint32_t, uint32_t) { return false; }
+bool AnyMetaClearPending() { return false; }
+bool MetaClearNamesColour(const SurfaceMeta&) { return false; }
+void ForgetClearableImage(id<MTLTexture>) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
 		g_cb = [PsmTest::Queue() commandBuffer];
@@ -212,6 +216,7 @@ void Init() {
 	done    = true;
 	g_guest = [PsmTest::Device() newBufferWithLength:GuestSize options:MTLResourceStorageModeShared];
 	setenv("NPS5_PSM_TEX_IDLE_S", "1", 0);
+	setenv("NPS5_PSM_TARGET_IDLE_S", "1", 0);
 	TextureInit(PsmTest::Device(), PsmTest::Queue());
 }
 
@@ -822,6 +827,57 @@ PSM_TEST(aliased_targets) {
 	const auto copies = GetTextureStats().alias_copies;
 	(void)AcquireTarget(c, &fresh);
 	PSM_CHECK(!fresh && GetTextureStats().alias_copies == copies + 1);
+	PSM_CHECK(Submit());
+}
+
+// A transient heap that moved on: a target nothing uses leaves once others were drawn over all of its memory, not while a
+// part of it is its own; the others stay. Used again it starts as at first.
+PSM_TEST(overwritten_targets_leave) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc a;
+	a.address = GuestBase + 0x3000000;
+	a.format  = BufferFormat::k8_8_8_8UNorm;
+	a.width = a.height = 1024; // 4 MiB
+	SurfaceDesc top = a;       // its first half
+	top.height      = 512;
+	top.format      = BufferFormat::k16_16Float;
+	SurfaceDesc bottom = top;
+	bottom.address += 0x200000;
+	const auto draw = [](const SurfaceDesc& d) {
+		(void)AcquireTarget(d);
+		MarkTargetWritten(d.address);
+	};
+	const auto wait = [] {
+		const auto before = GetTextureStats().dropped_targets;
+		for (int frame = 0; frame < 144; frame++) {
+			TextureFrameEnd();
+			usleep(12000);
+		}
+		return GetTextureStats().dropped_targets - before;
+	};
+	draw(a);
+	draw(top);
+	PSM_CHECK(Submit());
+	(void)wait(); // (those of the cases before)
+	PSM_CHECK(FindSurface(a.address) != nil);
+	const auto held = GetTextureStats().texture_bytes;
+	PSM_EQ(wait(), uint64_t {0}); // half of it is still its own
+	draw(bottom);
+	PSM_CHECK(Submit());
+	PSM_EQ(wait(), uint64_t {1});
+	PSM_CHECK(GetTextureStats().texture_bytes < held + (2u << 20u) + 65536u - (3u << 20u));
+	PSM_CHECK(FindSurface(top.address) != nil && FindSurface(bottom.address) != nil);
+	bool fresh = false;
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh);
+	MarkTargetWritten(a.address);
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && !fresh);
+	// The newest of all its memory: it stays, and the two halves are nobody's now.
+	PSM_CHECK(Submit());
+	PSM_EQ(wait(), uint64_t {2});
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && !fresh);
 	PSM_CHECK(Submit());
 }
 
