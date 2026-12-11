@@ -864,6 +864,13 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 				auto       words = images[i].dwords;
 				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
 				const auto mf    = TextureMetaOf(words.data(), ViewUseOf(info.images[i]));
+				if (!ref.null && !ref.target && ref.base != nil && ref.base.width >= 32) {
+					char name[96];
+					std::snprintf(name, sizeof(name), "p%llu_t%llx_%lux%lu_pf%lu", ULL {d.frame}, static_cast<ULL>(t.Base40()),
+					              static_cast<unsigned long>(ref.base.width), static_cast<unsigned long>(ref.base.height),
+					              static_cast<unsigned long>(ref.base.pixelFormat));
+					QueueTextureDump(ref.base, name);
+				}
 				add(" -> %p pf%lu%s m%llx%s%s%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
 				    ref.null ? " NULL" : "", static_cast<ULL>(mf.raw_meta), mf.compressed ? "c" : "",
 				    mf.clear_waits ? " CLEARWAITS" : "", mf.fill_waits ? " FILLWAITS" : "");
