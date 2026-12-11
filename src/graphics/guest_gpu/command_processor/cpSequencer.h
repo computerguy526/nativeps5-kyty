@@ -36,6 +36,13 @@
 // Register snapshots (dispatches, indirect draws, and draws outside the draw-prep window):
 // KYTY_CP_SEQ_SNAPSHOTS entries (default 64), taken by the sequencer, released by the resolver
 // in order after the op executed.
+// KYTY_CP_SEQ_WAKE=<n> (default 0: off): when there is none left, the sequencer does not spin but
+// sleeps until n are free. Without it a sequencer far ahead of the resolver (which takes a few
+// microseconds a draw) spins for one entry after the other, all frame long: on macOS at real-time
+// priority, 0.7 to 0.9 of a fast core, half of it in sched_yield. The same for the slots of the
+// draw-prep window. The sequencer keeps the command processor's priority (NPS5_QOS_GPU=rt: the
+// real-time band): asleep it costs nothing there, and without it a busy machine wakes it too late
+// (tests/CpSequencerWaitTests.cpp --bench: the resolver then waits for it, milliseconds at a time).
 
 #include "graphics/guest_gpu/command_processor/cpOps.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -73,6 +80,9 @@ public:
 	[[nodiscard]] bool HasFree() const noexcept {
 		return m_acquired - m_released.load(std::memory_order_seq_cst) < m_entries.size();
 	}
+	[[nodiscard]] uint32_t Free() const noexcept {
+		return static_cast<uint32_t>(m_entries.size() - (m_acquired - m_released.load(std::memory_order_seq_cst)));
+	}
 	// Requires HasFree(). The entry's index, for the op.
 	[[nodiscard]] uint32_t Acquire() noexcept {
 		return static_cast<uint32_t>(m_acquired++ % m_entries.size());
@@ -86,6 +96,9 @@ private:
 	uint64_t                   m_acquired = 0; // producer only
 	alignas(64) std::atomic<uint64_t> m_released {0};
 };
+
+// KYTY_CP_SEQ_WAKE.
+[[nodiscard]] uint32_t SnapshotWake();
 
 // A queue-0 submission in admission order.
 struct Intake {
@@ -126,14 +139,19 @@ public:
 	// NoteExecuted wakes it once the executed ops reach `wake_at` (0: at every op); explicit
 	// notifications always wake it. After a first wake that found `ready()` false, `rewake_at`
 	// applies. False when the sequencer is stopping. The time counts as FrameWait
-	// CpSeqSequencerWait.
+	// CpSeqSequencerWait. spins: false, it parks at once.
 	template <typename Ready>
-	bool Wait(Ready&& ready, uint64_t wake_at = 0, uint64_t rewake_at = 0) {
+	bool Wait(Ready&& ready, uint64_t wake_at = 0, uint64_t rewake_at = 0, bool spins = true) {
 		if (ready()) {
 			return true;
 		}
-		return WaitSlow(ReadyRef(ready), wake_at, rewake_at);
+		return WaitSlow(ReadyRef(ready), wake_at, rewake_at, spins);
 	}
+	// The op + 1 that frees the `count`th of what `ops` (in order) hold, once those that executed
+	// are dropped from it; that frees the oldest, if there are fewer. 0: none does.
+	uint64_t FreedBy(std::deque<uint64_t>& ops, uint32_t count = 1) const;
+	// A snapshot entry is free (waits for it). ops: the ops that hold one, in order.
+	bool AwaitSnapshot(std::deque<uint64_t>& ops);
 	// The result of lockstep op `op_sequence` (waits for it).
 	[[nodiscard]] uint64_t AwaitAnswer(uint64_t op_sequence);
 	[[nodiscard]] uint64_t Executed() const noexcept {
@@ -168,7 +186,7 @@ private:
 		void* m_object;
 		bool (*m_call)(void*);
 	};
-	bool WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewake_at);
+	bool WaitSlow(const ReadyRef& ready, uint64_t wake_at, uint64_t rewake_at, bool spins);
 	void Bump() noexcept;
 	void Run();
 
