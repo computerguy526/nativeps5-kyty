@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#ifndef KEEL_CP_H_
+#define KEEL_CP_H_
+
+// keel/cp.h (design 2.1): the public face of keel_cp, what keel_agc, the bridge and keel_vout call. KEEL_CP=0|1|2 selects
+// Kyty's command processor, ours, or shadow (Kyty's result used, ours compared).
+
+#include <cstdint>
+
+#include "keel/cp_ports.h"
+#include "keel/render.h"
+
+namespace Keel::Cp {
+
+enum class Mode : uint8_t { Kyty = 0, Keel = 1, Shadow = 2 };
+
+// Every word of design 1.2 as a typed field. Filled from the KEEL_CFG registry by FromEnvironment() (back/sched own the
+// fields they read; add fields here through the lead).
+struct Config {
+	Mode     mode                  = Mode::Kyty;
+	bool     cp_seq                = true;   // KYTY_CP_SEQ: a parser thread in front of the recorder
+	bool     cp_seq_prefetch       = false;  // KYTY_CP_SEQ_PREFETCH (only if M0 shows it acts)
+	uint32_t seq_ring_kb           = 1024;   // KYTY_CP_SEQ_RING_KB
+	uint32_t seq_snapshots         = 64;     // KYTY_CP_SEQ_SNAPSHOTS
+	uint32_t seq_spin_us           = 0;      // KYTY_CP_SEQ_SPIN_US
+	uint32_t seq_wake              = 0;      // KYTY_CP_SEQ_WAKE
+	bool     label_split           = true;   // KYTY_LABEL_MODE=split
+	bool     split_flips           = true;   // KYTY_LABEL_SPLIT_FLIPS
+	bool     split_write_data      = true;   // KYTY_LABEL_SPLIT_WRITE_DATA
+	bool     wait_journal          = true;   // KYTY_CP_WAIT_JOURNAL
+	bool     decision_memory       = true;   // KYTY_CP_DECISION_MEMORY
+	uint32_t eop_flush_batch       = 64;     // KYTY_EOP_FLUSH_BATCH
+	bool     frame_fence           = true;   // KYTY_FRAME_FENCE
+	bool     frame_done            = true;   // NPS5_PSM_FRAME_DONE (FrameEnd waits for the GPU tick)
+	uint32_t agc_done_mode         = 0;      // KYTY_AGC_DONE_MODE (0 = unbounded, 1 = bounded)
+	uint32_t done_bound            = 2;      // in-flight bound in bounded mode
+	bool     run_on                = false;  // NPS5_PSM_RUN_ON
+	uint32_t flush_hold            = 3;      // NPS5_PSM_FLUSH_HOLD
+	bool     flush_dry             = false;  // NPS5_PSM_FLUSH_DRY
+	bool     lazy_submit           = false;  // NPS5_PSM_LAZY_SUBMIT
+	uint32_t lead_max_ms           = 0;      // KYTY_CP_LEAD_MAX_MS
+	uint32_t predication_no_drain  = 0;      // KYTY_PREDICATION_NO_DRAIN (SAROS: 2)
+	uint32_t gds_eop_mode          = 0;      // KYTY_GDS_EOP_MODE (0 = now, 1 = defer)
+	uint32_t lod_stats_mode        = 0;      // KYTY_LOD_STATS_MODE (0 = off, 1 = gpu)
+	bool     indirect_gpu_args     = false;  // KYTY_INDIRECT_GPU_ARGS
+	bool     native_indirect       = false;  // KYTY_NATIVE_INDIRECT
+	bool     indirect_runs         = false;  // KYTY_INDIRECT_RUNS
+	bool     indirect_draw_index   = false;  // KYTY_INDIRECT_DRAW_INDEX
+	bool     bundle_compact        = false;  // KYTY_BUNDLE_COMPACT
+	uint32_t gfx_slice_draws       = 0;      // GFX_SLICE_DRAWS
+	// bad packets (design 4.6)
+	bool     bad_packet_exit       = false;  // KEEL_CP_BAD_PACKET=exit (default abandon)
+	uint32_t bad_max               = 16;     // KEEL_CP_BAD_MAX
+	const char* dump_bad_dir       = nullptr; // KEEL_CP_DUMP_BAD
+	// diagnostics
+	bool     stats                 = false;  // KEEL_CP_STATS
+	bool     signposts             = false;  // KEEL_SIGNPOSTS
+	bool     shadow_exit           = false;  // KEEL_CP_SHADOW_EXIT
+};
+
+// Reads KEEL_CP and the words above once (through the KEEL_CFG registry where it is linked, getenv otherwise).
+[[nodiscard]] Mode   ModeFromEnvironment() noexcept;
+[[nodiscard]] Config ConfigFromEnvironment() noexcept;
+
+bool     Start(const Renderer*, const Ports*, const Config&); // threads up; false: stays on Kyty
+void     Shutdown();
+[[nodiscard]] bool Running() noexcept;                        // Start succeeded and Shutdown has not run
+
+// AgcDriverSubmitDcb / SubmitMultiDcbs / SubmitAcb. Memory is borrowed until the submission completed. Any guest thread; no wait.
+// queue: 0 or 0x20... Returns the admission sequence.
+uint64_t Submit(uint32_t queue, uint64_t guest_addr, uint32_t dwords, uint32_t flags);
+void     SubmitFlipPreparation(uint64_t request_id);          // sceVideoOutSubmitFlip path (CPU flip), ordered on queue 0
+void     FrameEnd();                                          // sceAgcSuspendPoint: bounded wait / frame-done rule
+
+// Service commands from other threads (unmap, readback, shutdown): run on the recorder between ops, in order.
+void     Post(void (*fn)(void*), void* arg);
+void     PostSync(void (*fn)(void*), void* arg);
+bool     TryPost(void (*fn)(void*), void* arg);
+void     NotifyProgress();                                    // something a blocked queue may wait for changed
+bool     IsRecordingThread() noexcept;
+bool     CanGoOn(uint64_t* progress);                         // psm's run-on question
+
+// Driver state that AGC functions write and the CP reads (keel-agc's hand-over list, design 2.4)
+void     SetRegisterDefaultsVersion(uint32_t v);
+void     SetTessFactorRing(uint64_t base, uint32_t size);
+void     SetHsOffchip(uint64_t a, uint64_t b, uint64_t c);
+
+int      FormatStats(char* out, int size);                    // "cp q0 sub 41 ops 3110 snap 1062 waits 22 (label 19 flip 1 ...) ..."
+
+} // namespace Keel::Cp
+
+#endif // KEEL_CP_H_
