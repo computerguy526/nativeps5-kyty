@@ -237,6 +237,7 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 	}
 	// KEEL_PACE=link (KEEL_HOST=1): with an interval in force, the frame is aimed at a refresh of the display's own clock
 	// (keel/host/link.h); no grid yet (or an adaptive screen) = the path below, unchanged.
+	if (Keel::Host::AdaptiveEnabled()) Keel::Host::LinkClock::Get().SetInterval(interval);
 	const bool link = Keel::Host::LinkEnabled() && interval > 0.0;
 	if (log || PacingOwn() || interval > 0.0) {
 		const auto done = std::make_shared<std::atomic<double>>(0.0);

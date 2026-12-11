@@ -1124,6 +1124,8 @@ add_executable(keel_signpost_on_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/K
 target_include_directories(keel_signpost_on_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_link_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelLinkTests.cpp")
 target_include_directories(keel_link_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_rate_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelRateTests.cpp")
+target_include_directories(keel_rate_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_screen_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelScreenTests.cpp")
 target_include_directories(keel_screen_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelKeysTests.cpp")

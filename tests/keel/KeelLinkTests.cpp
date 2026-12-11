@@ -12,7 +12,8 @@ using namespace Keel::Host;
 
 int main() {
 	CHECK(!ParseLink(nullptr) && !ParseLink("") && !ParseLink("1") && !ParseLink("Link") && ParseLink("link"));
-	CHECK(!LinkEnabled()); // KEEL_HOST unset: off whatever KEEL_PACE says
+	CHECK(ParsePaceMode("adaptive") == PaceMode::Adaptive && ParsePaceMode("link") == PaceMode::Link && ParsePaceMode("x") == PaceMode::Off && ParsePaceMode(nullptr) == PaceMode::Off);
+	CHECK(!LinkEnabled() && !AdaptiveEnabled()); // KEEL_HOST unset: off whatever KEEL_PACE says
 	auto& c = LinkClock::Get();
 	// not ready: fallback (0) and counted
 	CHECK(c.PresentTime(10.0, 0.0, 0.033) == 0.0 && c.Fallbacks() == 1 && c.Used() == 0);
@@ -39,6 +40,14 @@ int main() {
 	std::thread asker([&] { for (int i = 0; i < 20000; i++) { const double now2 = 1000.0 + (i % 5000) * P + 0.002; const double x = c.PresentTime(now2, 0.0, 0.0); if (x != 0.0 && (x + 0.004 < now2 - 1e-9 || x + 0.004 > now2 + P + 0.002)) bad++; } });
 	asker.join(); stop = true; feeder.join();
 	CHECK(bad == 0);
+	// adaptive control through the clock: an interval and a panel give one request after the debounce
+	c.Reset();
+	c.SetPanel({24.0, 120.0});
+	FrameRange fr;
+	c.SetInterval(1.0 / 30.0);
+	CHECK(!c.Control(1.0, &fr));
+	CHECK(c.Control(1.6, &fr) && fr.set && std::fabs(fr.preferred - 30.0f) < 0.01f);
+	CHECK(!c.Control(2.0, &fr));
 	std::printf(g_fail == 0 ? "KeelLinkTests: ok\n" : "KeelLinkTests: %d FAILED\n", g_fail);
 	return g_fail == 0 ? 0 : 1;
 }

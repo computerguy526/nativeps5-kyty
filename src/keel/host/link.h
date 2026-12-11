@@ -7,6 +7,7 @@
 // screen, link not running) = it answers 0 and the caller keeps today's afterMinimumDuration path.
 
 #include "keel/host.h"
+#include "keel/host/rate.h"
 #include "keel/host/vsync.h"
 
 #include <cstdlib>
@@ -15,11 +16,22 @@
 
 namespace Keel::Host {
 
-inline bool ParseLink(const char* v) { return v != nullptr && std::strcmp(v, "link") == 0; }
-inline bool LinkEnabled() {
-	static const bool on = Selected() == Impl::Keel && ParseLink(std::getenv("KEEL_PACE"));
-	return on;
+enum class PaceMode { Off, Link, Adaptive };
+// KEEL_PACE=link: aim presents at the display's refreshes. KEEL_PACE=adaptive: that, plus on an adaptive-refresh panel ask the system
+// for the rate that divides the interval in force (rate.h). Anything else: off.
+inline PaceMode ParsePaceMode(const char* v) {
+	if (v == nullptr) return PaceMode::Off;
+	if (std::strcmp(v, "link") == 0) return PaceMode::Link;
+	if (std::strcmp(v, "adaptive") == 0) return PaceMode::Adaptive;
+	return PaceMode::Off;
 }
+inline bool ParseLink(const char* v) { return ParsePaceMode(v) != PaceMode::Off; }
+inline PaceMode Mode() {
+	static const PaceMode m = Selected() == Impl::Keel ? ParsePaceMode(std::getenv("KEEL_PACE")) : PaceMode::Off;
+	return m;
+}
+inline bool LinkEnabled() { return Mode() != PaceMode::Off; }
+inline bool AdaptiveEnabled() { return Mode() == PaceMode::Adaptive; }
 
 class LinkClock {
 public:
@@ -43,15 +55,28 @@ public:
 		(t > 0.0 ? m_used : m_fallback)++;
 		return t;
 	}
+	// KEEL_PACE=adaptive: the interval in force (renderer side, each frame) and the panel; Control() is ticked from the link callback.
+	void SetInterval(double s) { std::lock_guard l(m_mutex); m_interval = s; }
+	void SetPanel(const PanelRange& p) { std::lock_guard l(m_mutex); m_panel = p; }
+	// True when the request to the display link changed; `out` is the new request (set=false: release).
+	bool Control(double now, FrameRange* out) {
+		std::lock_guard l(m_mutex);
+		if (!m_rate.Tick(now, m_interval, m_panel)) return false;
+		*out = m_rate.Current();
+		return true;
+	}
 	double   Period() { std::lock_guard l(m_mutex); return m_grid.Period(); }
 	unsigned Used() { std::lock_guard l(m_mutex); return m_used; }
 	unsigned Fallbacks() { std::lock_guard l(m_mutex); return m_fallback; }
 	unsigned Feeds() { std::lock_guard l(m_mutex); return m_feeds; }
-	void     Reset() { std::lock_guard l(m_mutex); m_grid = VsyncGrid(); m_used = m_fallback = m_feeds = 0; }
+	void     Reset() { std::lock_guard l(m_mutex); m_grid = VsyncGrid(); m_rate = RateController(); m_interval = 0.0; m_used = m_fallback = m_feeds = 0; }
 
 private:
 	std::mutex m_mutex;
 	VsyncGrid  m_grid;
+	RateController m_rate;
+	PanelRange     m_panel;
+	double         m_interval = 0.0;
 	unsigned   m_used = 0, m_fallback = 0, m_feeds = 0;
 };
 
