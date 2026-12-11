@@ -391,6 +391,45 @@ PSM_TEST(stencil_mark_and_test) {
 	EXPECT_RECT(img, 32, 0, 64, 64, {{0, 0, 1, 1}});
 }
 
+// The same, but what marks the stencil is a shader for a mask of integers with its colours off: the pass it comes in has
+// a colour target such a shader cannot go with. It marks all the same, and leaves the colours alone.
+PSM_TEST(stencil_marked_by_a_mask_of_integers) {
+	CONF_START();
+	const auto     t = NewTarget(64, 64);
+	const uint64_t d = Alloc(128 * 128 * 4, 65536), s = Alloc(256 * 256, 65536);
+	for (const uint32_t format : {7u, 8u}) { // UINT16_ABGR, SINT16_ABGR
+		Cmd c = Begin(t);
+		c.Depth(d, 64, 64, 7, true, false, 1.0f);
+		c.Cx(Pm4::DB_STENCIL_INFO, 1u | (0x18u << 4u));
+		c.Cx(Pm4::DB_STENCIL_READ_BASE, static_cast<uint32_t>(s >> 8u));
+		c.Cx(Pm4::DB_STENCIL_WRITE_BASE, static_cast<uint32_t>(s >> 8u));
+		const auto stencil = [&](uint32_t func, uint32_t pass_op, uint32_t ref) {
+			c.Cx(Pm4::DB_DEPTH_CONTROL, 1u | (func << 8u) | (func << 20u) | (1u << 7u));
+			c.Cx(Pm4::DB_STENCIL_CONTROL, (pass_op << 4u) | (pass_op << 16u));
+			c.Cx(Pm4::DB_STENCILREFMASK, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+			c.Cx(Pm4::DB_STENCILREFMASK_BF, ref | (0xffu << 8u) | (0xffu << 16u) | (1u << 24u));
+		};
+		stencil(7, 3, 0); // everything 0
+		Fill(c, {{1, 0, 0, 1}}, 0.5f);
+		stencil(7, 3, 1);
+		c.Cx(Pm4::CB_TARGET_MASK, 0u);
+		c.Cx(Pm4::SPI_SHADER_COL_FORMAT, format);
+		c.Cx(Pm4::DB_SHADER_CONTROL, (1u << 4u) | (1u << 6u)); // KILL_ENABLE: the shader runs
+		c.Scissor(0, 0, 32, 64);
+		Fill(c, {{1, 1, 1, 1}}, 0.5f);
+		c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+		c.Cx(Pm4::SPI_SHADER_COL_FORMAT, 0x99999999u);
+		c.Cx(Pm4::DB_SHADER_CONTROL, 1u << 4u);
+		c.Scissor(0, 0, 64, 48);
+		stencil(2, 0, 1); // equal 1
+		Fill(c, {{0, 1, 0, 1}}, 0.5f);
+		const auto img = Render(c, t, format == 7 ? "stencil_marked_by_a_mask_of_integers" : nullptr);
+		EXPECT_RECT(img, 0, 0, 32, 48, {{0, 1, 0, 1}});
+		EXPECT_RECT(img, 32, 0, 64, 64, {{1, 0, 0, 1}});
+		EXPECT_RECT(img, 0, 48, 32, 64, {{1, 0, 0, 1}});
+	}
+}
+
 // Read-only depth: tested against while the pixel shader samples it.
 PSM_TEST(depth_test_and_sample) {
 	CONF_START();

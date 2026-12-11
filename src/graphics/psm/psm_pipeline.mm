@@ -407,6 +407,20 @@ bool FormatIsInteger(uint32_t f) {
 	}
 }
 
+bool OutputsMismatch(const PipelineKey& key, const OutputType (&outputs)[8]) {
+	for (uint32_t i = 0; i < 8; i++) {
+		if (key.color_format[i] == 0 || outputs[i] == OutputType::None) {
+			continue;
+		}
+		const bool integer = FormatIsInteger(key.color_format[i]);
+		// (Signed against unsigned is left to Metal: no draw is known that has it.)
+		if (integer != (outputs[i] != OutputType::Float)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void SetBlend(PipelineKey::Blend& out, const HW::BlendControl& control, bool enable) {
 	if (!enable) {
 		return;
