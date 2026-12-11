@@ -91,6 +91,8 @@ uint64_t NowNs() {
 	                                 .count());
 }
 
+thread_local bool t_quiet = false, t_blocked = false; // SetQuietReads
+
 // Guest reads of the resource walk: 0 outside the GPU-mapped ranges, as the GPU reads an unmapped
 // page; bytes an unfinished GPU job writes are waited for.
 bool ReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values) {
@@ -102,7 +104,15 @@ bool ReadGuest(void* /*userdata*/, uint64_t address, std::span<uint32_t> values)
 		std::memset(values.data(), 0, size);
 		return true;
 	}
-	(void)Sync::OnCpuRead(address, size);
+	if (t_quiet) {
+		if (t_blocked || Sync::GpuWritePending(address, size)) {
+			t_blocked = true;
+			std::memset(values.data(), 0, size);
+			return true;
+		}
+	} else {
+		(void)Sync::OnCpuRead(address, size);
+	}
 	std::memcpy(values.data(), LibKernel::Memory::GuestReadPtr(address, size), size);
 	return true;
 }
@@ -397,8 +407,12 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		runtime.workgroup_counts = std::span<const uint32_t>(input.workgroup_counts);
 	}
-	if (!IR::MaterializeResources(source.plan, runtime, IR::ThreadEvaluationScratch(),
-	                              prep.resources, prep.specialization)) {
+	const bool walked = IR::MaterializeResources(source.plan, runtime, IR::ThreadEvaluationScratch(),
+	                                             prep.resources, prep.specialization);
+	if (t_blocked) [[unlikely]] {
+		return nullptr; // what it read is not there yet
+	}
+	if (!walked) {
 		state.counters.materialize_failed++;
 		if (source.failures++ == 0) {
 			std::printf("[psm] unsupported: %s 0x%016" PRIx64 " resources cannot be read\n",
@@ -709,6 +723,9 @@ std::shared_ptr<const Program> PrepareProgram(const ShaderJournal::Source& sourc
 	why = "an unknown stage";
 	return nullptr;
 }
+
+void SetQuietReads(bool quiet) noexcept { t_quiet = quiet; }
+bool TakeBlockedRead() noexcept { return std::exchange(t_blocked, false); }
 
 const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor) {

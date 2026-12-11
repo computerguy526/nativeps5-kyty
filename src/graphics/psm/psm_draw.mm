@@ -329,6 +329,10 @@ struct DrawJob {
 	DrawArgs       args;
 	HW::Context    ctx;
 	HW::UserConfig ucfg;
+	// NPS5_PSM_THREADS=3: and these.
+	HW::Shader shaders;
+	bool       skip = false;  // there is nothing to draw
+	bool       whole = false; // it is prepared by the stage
 };
 
 struct DrawState {
@@ -2378,10 +2382,37 @@ struct DrawStage {
 	uint32_t                         barriers = 0; // BarrierKinds (bits) behind the queued draws
 	uint64_t                         recording = 0; // the stage's: the draw it records, from 1
 	const bool                       labels; // an end-of-pipe label lets queued draws wait
-	std::vector<std::pair<uint64_t, uint64_t>> writes; // NoteWrites: [lo, hi)
+	std::mutex                       writes_mutex;
+	std::vector<std::pair<uint64_t, uint64_t>> writes; // (writes_mutex) NoteWrites: [lo, hi)
+	std::unique_ptr<StageQueue>      ahead; // the third thread; null: the CP thread prepares
+	uint64_t                         ahead_ns = 0, ahead_full = 0, last_ahead_parks = 0, wholes = 0; // ahead_ns, wholes: its
+	// Draws with these shaders (a key of their addresses) have stored nothing that the CP could read: a guess, for draws
+	// that are not prepared yet.
+	std::array<std::atomic<uint64_t>, 4096> plain {};
 	StageQueue                       queue {Slots, Run, this, "psm draws"}; // last: its thread uses the rest
 
-	explicit DrawStage(bool keep_labels): labels(keep_labels) {}
+	DrawStage(bool keep_labels, bool prepare_ahead): labels(keep_labels) {
+		if (prepare_ahead) {
+			ahead = std::make_unique<StageQueue>(Slots, RunAhead, this, "psm prepares", false);
+		}
+	}
+	[[nodiscard]] bool     Busy() const noexcept { return (ahead != nullptr && ahead->Busy()) || queue.Busy(); }
+	[[nodiscard]] uint64_t Queued() const noexcept { return ahead != nullptr ? ahead->published : queue.published; }
+	[[nodiscard]] static uint64_t PlainKey(const HW::Shader& shaders) {
+		const uint64_t key = shaders.GetVs().es_regs.data_addr * 0x9e3779b97f4a7c15ull ^ std::rotl(shaders.GetPs().ps_regs.data_addr, 29);
+		return key != 0 ? key : 1u;
+	}
+	[[nodiscard]] std::atomic<uint64_t>& PlainSlot(uint64_t key) { return plain[(key >> 32u ^ key >> 8u) % plain.size()]; }
+	static void RunAhead(void* self, uint32_t slot);
+	// What is queued and prepared is recorded (the thread that prepares, or the CP thread while that one is idle).
+	void        SettleStage() {
+		queue.Drain();
+		const std::lock_guard lock(writes_mutex);
+		if (!writes.empty()) {
+			writes.clear();
+			Sync::SetQueuedWrites(nullptr);
+		}
+	}
 	static void RunBarriers(uint32_t kinds) {
 		for (; kinds != 0; kinds &= kinds - 1u) {
 			Sync::Barrier(static_cast<Sync::BarrierKind>(std::countr_zero(kinds)));
@@ -2394,7 +2425,16 @@ struct DrawStage {
 		stage.recording++;
 		@autoreleasepool {
 			RunBarriers(job.barriers);
-			(void)EncodeDraw(job.ctx, job.ucfg, job.args, job);
+			if (job.skip) {
+			} else if (job.whole) { // (the thread that prepares waits meanwhile)
+				uint32_t split = 0, none = 0;
+				(void)DrawImpl(job.ctx, job.ucfg, job.shaders, job.args, ~0u, split);
+				if (split != 0) {
+					(void)DrawImpl(job.ctx, job.ucfg, job.shaders, job.args, split, none);
+				}
+			} else {
+				(void)EncodeDraw(job.ctx, job.ucfg, job.args, job);
+			}
 		}
 		stage.encode_ns += NowNs() - begin;
 	}
@@ -2423,6 +2463,7 @@ struct DrawStage {
             std::memcpy(resource.fields, prep.resources.buffers[i].dwords.data(), 16);
             const auto lo = resource.Base48();
             const auto hi = lo + std::min<uint64_t>(resource.GetSize(), uint64_t {1} << 32u);
+            const std::lock_guard lock(writes_mutex);
             if (lo == 0 || hi == lo ||
                 std::any_of(writes.begin(), writes.end(),
                             [&](const auto& w) { return w.first <= lo && hi <= w.second; })) {
@@ -2438,16 +2479,16 @@ struct DrawStage {
 	}
 	// The producer: everything queued is recorded.
 	void Settle(uint32_t fence) {
-		if (queue.Busy()) {
-			const auto before = queue.drain_ns;
-			queue.Drain();
+		if (Busy()) {
+			const auto begin = NowNs();
+			if (ahead != nullptr) {
+				ahead->Drain();
+			}
+			queue.Drain(); // (this thread's from here on)
 			fences[fence % fences.size()]++;
-			fence_ns[fence % fences.size()] += queue.drain_ns - before;
+			fence_ns[fence % fences.size()] += NowNs() - begin;
 		}
-		if (!writes.empty()) {
-			writes.clear();
-			Sync::SetQueuedWrites(nullptr);
-		}
+		SettleStage();
 		if (barriers != 0) {
 			RunBarriers(std::exchange(barriers, 0u));
 		}
@@ -2464,20 +2505,22 @@ thread_local bool t_packets = false;
 DrawStage* Stage() {
 	static auto* stage = []() -> DrawStage* {
 		const auto mode = EnvInt("NPS5_PSM_THREADS", 0);
-		return mode > 0 ? new DrawStage(mode >= 2) : nullptr;
+		return mode > 0 ? new DrawStage(mode >= 2, mode >= 3) : nullptr;
 	}();
 	static const bool ordered = [] {
 		if (stage != nullptr) {
-			Sync::SetDrawOrder([]() -> uint64_t { return t_packets ? Stage()->queue.published : 0u; },
+			Sync::SetDrawOrder([]() -> uint64_t { return t_packets ? Stage()->Queued() : 0u; },
 			                   []() -> uint64_t {
 				                   return StageQueue::OnStage() ? Stage()->recording : UINT64_MAX;
 			                   });
 			if (const auto check = EnvInt("NPS5_PSM_OWNER_CHECK", 0); check != 0) {
 				g_owner_check.fatal = check >= 2;
+				g_owner_check.ahead = stage->ahead.get();
 				g_owner_check.queue = &stage->queue;
 			}
-			PSM_LOG("threads: draws are recorded on a second thread%s",
-			        stage->labels ? ", labels do not wait for them" : "");
+			PSM_LOG("threads: draws are recorded on a second thread%s%s",
+			        stage->labels ? ", labels do not wait for them" : "",
+			        stage->ahead != nullptr ? ", prepared on a third" : "");
 		}
 		return stage != nullptr;
 	}();
@@ -2486,15 +2529,78 @@ DrawStage* Stage() {
 }
 
 void DrawStage::SettleWrites(uint64_t address, uint64_t size) {
-	if (!t_packets) {
+	const bool prepares = StageQueue::OnAhead();
+	if (!t_packets && !prepares) {
 		return;
 	}
 	auto* stage = Stage();
-	for (const auto& [lo, hi]: stage->writes) {
-		if (address < hi && lo < address + size) {
-			stage->Settle(FenceWrites);
+	{
+		const std::lock_guard lock(stage->writes_mutex);
+		if (std::ranges::none_of(stage->writes, [&](const auto& w) { return address < w.second && w.first < address + size; })) {
 			return;
 		}
+	}
+	if (prepares) {
+		stage->SettleStage();
+	} else {
+		stage->Settle(FenceWrites);
+	}
+}
+
+// Whether the stores of a draw about to be recorded later are not all noted (NoteWrites).
+bool UnknownStores(DrawStage& stage, const DrawJob& job, bool& any) {
+	const auto stores = [](const Program* program) {
+		return program != nullptr &&
+		       (WritesMemory(program->info) || program->info.info.bda_writes ||
+		        IR::FindBinding(program->info.bindings, IR::DescriptorBindingKind::Gds) != nullptr);
+	};
+	// The next draws' resources are read with the CPU: what this one writes must be known by then.
+	any = stores(job.vertex) || stores(job.pixel);
+	return any && !(stage.labels && stage.NoteWrites(job.vertex, job.vertex_prep) && stage.NoteWrites(job.pixel, job.pixel_prep));
+}
+
+void DrawStage::RunAhead(void* self, uint32_t slot) {
+	auto& stage = *static_cast<DrawStage*>(self);
+	auto& job   = stage.jobs[slot];
+	static const bool quiet = [] {
+		SetQuietReads(true);
+		return true;
+	}();
+	(void)quiet;
+	const auto begin    = NowNs();
+	auto&      prepared = D().prepared;
+	const auto missing  = prepared.unsupported;
+	bool       unknown = false, stores = false;
+	uint32_t   split = 0;
+	job.skip = job.whole = false;
+	@autoreleasepool {
+		const auto result = PrepareDraw(job.ctx, job.ucfg, job.shaders, job.args, ~0u, split, job);
+		if (TakeBlockedRead()) { // it needs what the GPU writes: not here
+			job.whole            = true;
+			prepared.unsupported = missing;
+		} else if (result != Prepared::Encode) {
+			job.skip = true; // (Refused: not with a draw that is queued)
+		} else if (split != 0) {
+			job.whole = true;
+		} else {
+			unknown = UnknownStores(stage, job, stores);
+		}
+	}
+	if (!job.whole) {
+		const auto key = PlainKey(job.shaders);
+		if (auto& known = stage.PlainSlot(key); stores != (known.load(std::memory_order_relaxed) != key)) {
+			known.store(stores ? 0 : key, std::memory_order_relaxed);
+		}
+	}
+	stage.ahead_ns += NowNs() - begin;
+	(void)stage.queue.Reserve(); // `slot`: every draw goes through both
+	stage.queue.Publish();
+	if (job.whole) {
+		stage.wholes++;
+		stage.queue.Drain(); // the stage uses what this thread does
+	}
+	if (unknown) {
+		stage.SettleStage();
 	}
 }
 
@@ -2516,6 +2622,26 @@ bool Queueable(const HW::Context& ctx, const DrawArgs& args) {
 
 bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& ucfg,
                const HW::Shader& shaders, const DrawArgs& args) {
+	if (stage.ahead != nullptr) {
+		// Every draw goes through both queues, so a slot is free when the stage is done with it.
+		const auto free = [&] { return stage.ahead->published - stage.queue.Done() < DrawStage::Slots; };
+		if (!free()) {
+			stage.ahead_full++;
+			StageQueue::WaitUntil(free);
+		}
+		auto& job    = stage.jobs[stage.ahead->Reserve()];
+		job.args     = args;
+		job.ctx      = ctx;
+		job.ucfg     = ucfg;
+		job.shaders  = shaders;
+		job.barriers = std::exchange(stage.barriers, 0u);
+		const auto key = DrawStage::PlainKey(shaders);
+		stage.ahead->Publish();
+		if (stage.PlainSlot(key).load(std::memory_order_relaxed) != key) {
+			stage.ahead->Drain(); // what it stores is noted, then
+		}
+		return true;
+	}
 	auto&    job   = stage.jobs[stage.queue.Reserve()];
 	uint32_t split = 0;
 	switch (PrepareDraw(ctx, ucfg, shaders, args, ~0u, split, job)) {
@@ -2530,17 +2656,8 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 		(void)DrawImpl(ctx, ucfg, shaders, args, split, none);
 		return ok;
 	}
-	const auto stores = [](const Program* program) {
-		return program != nullptr &&
-		       (WritesMemory(program->info) || program->info.info.bda_writes ||
-		        IR::FindBinding(program->info.bindings, IR::DescriptorBindingKind::Gds) != nullptr);
-	};
-	// The next draws' resources are read with the CPU: what this one writes must be known by then.
-	bool writes = stores(job.vertex) || stores(job.pixel);
-	if (writes && stage.labels) {
-		writes = !(stage.NoteWrites(job.vertex, job.vertex_prep) &&
-		           stage.NoteWrites(job.pixel, job.pixel_prep));
-	}
+	bool       stores = false;
+	const bool writes = UnknownStores(stage, job, stores);
 	job.args = args;
 	job.ctx  = ctx;
 	job.ucfg = ucfg;
@@ -2581,7 +2698,7 @@ void DrainDrawsForLabel() noexcept {
 
 void DrawBarrier(uint32_t kind) noexcept {
 	if (t_packets) {
-		if (auto* stage = Stage(); stage != nullptr && stage->queue.Busy()) {
+		if (auto* stage = Stage(); stage != nullptr && stage->Busy()) {
 			stage->barriers |= 1u << kind;
 			return;
 		}
@@ -2635,18 +2752,29 @@ DrawCounters TakeDrawCounters() {
 			}
 		}
 		text[std::min(at, sizeof(text) - 1)] = '\0';
+		const auto* ahead = stage->ahead.get();
+		if (ahead != nullptr) {
+			PSM_LOG("threads: prepared on the third thread %.2f ms, slept %llu, left to the second %llu",
+			        static_cast<double>(stage->ahead_ns) / 1e6, static_cast<unsigned long long>(ahead->parks - stage->last_ahead_parks),
+			        static_cast<unsigned long long>(stage->wholes));
+			stage->last_ahead_parks = ahead->parks;
+			stage->ahead_ns = stage->wholes = 0;
+		}
+		const auto drains   = (ahead != nullptr ? ahead : &q)->drains;
+		const auto drain_ns = (ahead != nullptr ? ahead : &q)->drain_ns + (ahead != nullptr ? q.drain_ns : 0u);
+		const auto full     = q.full + stage->ahead_full;
 		PSM_LOG("threads: draws queued %llu, stage busy %.2f ms, CP preparing %.2f ms, drains %llu waited "
 		        "%.2f ms, ring full %llu, stage slept %llu | drained by packet kind:%s",
 		        static_cast<unsigned long long>(q.published - stage->last_published),
 		        static_cast<double>(stage->encode_ns) / 1e6, static_cast<double>(out.encode_ns) / 1e6,
-		        static_cast<unsigned long long>(q.drains - stage->last_drains),
-		        static_cast<double>(q.drain_ns - stage->last_drain_ns) / 1e6,
-		        static_cast<unsigned long long>(q.full - stage->last_full),
+		        static_cast<unsigned long long>(drains - stage->last_drains),
+		        static_cast<double>(drain_ns - stage->last_drain_ns) / 1e6,
+		        static_cast<unsigned long long>(full - stage->last_full),
 		        static_cast<unsigned long long>(q.parks - stage->last_parks), text);
 		stage->last_published = q.published;
-		stage->last_drains    = q.drains;
-		stage->last_drain_ns  = q.drain_ns;
-		stage->last_full      = q.full;
+		stage->last_drains    = drains;
+		stage->last_drain_ns  = drain_ns;
+		stage->last_full      = full;
 		stage->last_parks     = q.parks;
 		stage->encode_ns      = 0;
 	}

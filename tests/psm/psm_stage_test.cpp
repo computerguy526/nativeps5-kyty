@@ -99,6 +99,95 @@ std::vector<uint64_t> Play(uint32_t seed, uint32_t commands, bool threaded, uint
 	return seen;
 }
 
+// Three threads (NPS5_PSM_THREADS=3): the producer publishes to one that prepares, which publishes the same slots to the
+// stage. What preparing uses is its own, or the producer's once both are drained, or the stage's for a job left whole.
+struct Chain {
+	struct Work {
+		std::vector<uint32_t> raw;
+		Job                   job;
+		bool                  skip = false, whole = false;
+	};
+	Renderer                               r;
+	std::unordered_map<uint32_t, uint64_t> caches; // what preparing uses
+	uint64_t                               prepared = 0;
+	Work                                   work[Slots];
+	StageQueue                             queue {Slots, Run, this, "test stage"};
+	StageQueue                             ahead {Slots, RunAhead, this, "test ahead", false};
+
+	void Prepare(Work& w) {
+		w.job.data.resize(w.raw.size());
+		for (size_t i = 0; i < w.raw.size(); i++) {
+			auto& known = caches[w.raw[i] % 61u];
+			known       = known * 31u + w.raw[i];
+			w.job.data[i] = static_cast<uint32_t>(known);
+		}
+		w.job.resource = w.raw.empty() ? 0 : w.raw[0] / 7u;
+		w.skip         = w.raw.size() % 13u == 5u;
+		prepared++;
+	}
+	void Record(Work& w) {
+		if (!w.skip) r.Draw(w.job.data, w.job.resource);
+	}
+	static void RunAhead(void* self, uint32_t slot) {
+		auto& c = *static_cast<Chain*>(self);
+		auto& w = c.work[slot];
+		w.whole = !w.raw.empty() && w.raw[0] % 41u == 3u;
+		if (!w.whole) c.Prepare(w);
+		const bool again = c.queue.Reserve() == slot;
+		PSM_CHECK(again && StageQueue::OnAhead() && !StageQueue::OnStage());
+		c.queue.Publish();
+		if (w.whole || w.raw.size() % 29u == 7u) c.queue.Drain();
+	}
+	static void Run(void* self, uint32_t slot) {
+		auto& c = *static_cast<Chain*>(self);
+		auto& w = c.work[slot];
+		if (w.whole) c.Prepare(w);
+		c.Record(w);
+		if ((c.r.draws & 1023u) == 0) std::this_thread::sleep_for(std::chrono::microseconds(150));
+	}
+	void Drain() {
+		ahead.Drain();
+		queue.Drain();
+	}
+};
+
+std::vector<uint64_t> PlayChain(uint32_t seed, uint32_t commands, bool threaded) {
+	std::vector<uint64_t> seen;
+	std::mt19937          rng(seed);
+	Chain                 c;
+	Chain::Work           local;
+	for (uint32_t i = 0; i < commands; i++) {
+		const auto what = rng() % 1000u;
+		if (what < 950) {
+			const uint32_t size = rng() % 48u, seed2 = rng();
+			const auto     free = [&] { return c.ahead.published - c.queue.Done() < Slots; };
+			if (threaded && !free()) StageQueue::WaitUntil(free);
+			auto& w = threaded ? c.work[c.ahead.Reserve()] : local;
+			w.raw.resize(size);
+			for (uint32_t k = 0; k < size; k++) w.raw[k] = seed2 * (k + 1u);
+			if (threaded) {
+				c.ahead.Publish();
+				if (seed2 % 61u == 0) c.ahead.Drain(); // its stores are noted, then
+			} else {
+				c.Prepare(w);
+				c.Record(w);
+			}
+			continue;
+		}
+		const auto arg = rng();
+		if (threaded) c.Drain();
+		if (what < 965) c.r.Commit();
+		else if (what < 980) c.caches.erase(arg % 61u); // the producer itself prepares something
+		else if (what < 998) seen.push_back(c.r.Wait());
+		else std::this_thread::sleep_for(std::chrono::microseconds(arg % 400u));
+	}
+	if (threaded) c.Drain();
+	seen.push_back(c.r.Wait());
+	seen.push_back(c.r.draws);
+	seen.push_back(c.prepared);
+	return seen;
+}
+
 } // namespace
 
 PSM_TEST(stage_runs_everything_in_order) {
@@ -130,13 +219,17 @@ PSM_TEST(stage_a_reserved_slot_is_given_again) {
 }
 
 PSM_TEST(stage_is_known_by_its_thread) {
-	struct Ctx { bool on = false; } c;
-	StageQueue q(4, [](void* p, uint32_t) { static_cast<Ctx*>(p)->on = StageQueue::OnStage(); }, &c, "thread");
-	(void)q.Reserve();
-	q.Publish();
-	q.Drain();
-	PSM_CHECK(c.on);
-	PSM_CHECK(!StageQueue::OnStage());
+	struct Ctx { bool on = false, ahead = false; } c, d;
+	const auto look = [](void* p, uint32_t) { *static_cast<Ctx*>(p) = {StageQueue::OnStage(), StageQueue::OnAhead()}; };
+	StageQueue q(4, look, &c, "thread"), before(4, look, &d, "ahead", false);
+	for (auto* queue: {&q, &before}) {
+		(void)queue->Reserve();
+		queue->Publish();
+		queue->Drain();
+		PSM_EQ(queue->Done(), 1u);
+	}
+	PSM_CHECK(c.on && !c.ahead && !d.on && d.ahead);
+	PSM_CHECK(!StageQueue::OnStage() && !StageQueue::OnAhead());
 }
 
 PSM_TEST(stage_wakes_after_it_slept) {
@@ -157,6 +250,12 @@ PSM_TEST(stage_random_streams_give_what_one_thread_gives) {
 		const auto one = Play(seed, 20000, false), two = Play(seed, 20000, true, &drains);
 		PSM_CHECK(one == two);
 		PSM_CHECK(drains > 100);
+	}
+}
+
+PSM_TEST(stage_behind_one_that_prepares_gives_what_one_thread_gives) {
+	for (uint32_t seed = 1; seed <= 12; seed++) {
+		PSM_CHECK(PlayChain(seed, 20000, false) == PlayChain(seed, 20000, true));
 	}
 }
 

@@ -47,6 +47,11 @@ struct StagePrep {
 	const Program*                               program = nullptr;
 };
 
+// This thread's resource walks do not wait for the GPU: one that meets memory the GPU still writes gives up, which
+// TakeBlockedRead says once (GetProgram then returns null, and nothing is counted as missing).
+void               SetQuietReads(bool quiet) noexcept;
+[[nodiscard]] bool TakeBlockedRead() noexcept;
+
 // CP thread. Also sets input.stage = {&program->info, &prep.resources} and advances push_cursor.
 const Program* GetProgram(const ShaderParams& params, ShaderVertexInputInfo& input, StagePrep& prep,
                           uint32_t& push_cursor);

@@ -16,6 +16,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <thread>
+#include <utility>
 
 namespace Libs::Graphics::Psm {
 
@@ -23,9 +24,10 @@ class StageQueue {
 public:
 	using Run = void (*)(void* context, uint32_t slot);
 
-	// slots: a power of two. The thread starts here.
-	StageQueue(uint32_t slots, Run run, void* context, const char* name)
-	    : m_mask(slots - 1u), m_run(run), m_context(context), m_thread([this, name] { Loop(name); }) {}
+	// slots: a power of two. The thread starts here. records: it is the one that owns the renderer (OnStage), not one
+	// that only prepares (OnAhead).
+	StageQueue(uint32_t slots, Run run, void* context, const char* name, bool records = true)
+	    : m_mask(slots - 1u), m_run(run), m_context(context), m_records(records), m_thread([this, name] { Loop(name); }) {}
 	~StageQueue() {
 		m_stop.store(true, std::memory_order_seq_cst);
 		Wake();
@@ -55,6 +57,13 @@ public:
 			Wake();
 		}
 	}
+	// How much of what was published has run. Any thread.
+	[[nodiscard]] uint64_t Done() const noexcept { return m_tail.load(std::memory_order_acquire); }
+	// Waits until `done()`, as Drain does.
+	template <typename F>
+	static void WaitUntil(F&& done) {
+		Spin(std::forward<F>(done));
+	}
 	// Whether something published may still run.
 	[[nodiscard]] bool Busy() const noexcept {
 		return m_tail.load(std::memory_order_acquire) != m_head.load(std::memory_order_relaxed);
@@ -75,6 +84,8 @@ public:
 	// --- any thread ---
 	// Whether the calling thread is a stage's own.
 	[[nodiscard]] static bool OnStage() noexcept { return t_on_stage; }
+	// Whether it is one that prepares for a stage.
+	[[nodiscard]] static bool OnAhead() noexcept { return t_on_ahead; }
 	// Whether it is one that publishes.
 	[[nodiscard]] static bool OnProducer() noexcept { return t_producer; }
 
@@ -107,7 +118,8 @@ private:
 		m_wake.notify_one();
 	}
 	void Loop(const char* name) {
-		t_on_stage = true;
+		t_on_stage = m_records;
+		t_on_ahead = !m_records;
 		pthread_setname_np(name);
 		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 		uint64_t   tail = 0;
@@ -136,11 +148,12 @@ private:
 		}
 	}
 
-	inline static thread_local bool t_on_stage = false, t_producer = false;
+	inline static thread_local bool t_on_stage = false, t_on_ahead = false, t_producer = false;
 
 	const uint64_t          m_mask;
 	const Run               m_run;
 	void* const             m_context;
+	const bool              m_records;
 	alignas(128) std::atomic<uint64_t> m_head {0}; // published
 	uint64_t                m_seen = 0;            // the producer's last look at m_tail
 	alignas(128) std::atomic<uint64_t> m_tail {0}; // run
@@ -157,6 +170,7 @@ private:
 // test needs no luck to find one (and no ThreadSanitizer, which the guest's addresses keep out).
 struct OwnerCheck {
 	std::atomic<const StageQueue*> queue {nullptr}; // null: off
+	std::atomic<const StageQueue*> ahead {nullptr}; // the thread that prepares for it, if any
 	std::atomic<bool>              fatal {false};
 	std::atomic<uint64_t>          found {0};
 };
@@ -164,7 +178,11 @@ inline OwnerCheck g_owner_check;
 
 inline void CheckOwner(const char* what) noexcept {
 	const auto* queue = g_owner_check.queue.load(std::memory_order_relaxed);
-	if (queue == nullptr || StageQueue::OnStage() || !StageQueue::OnProducer() || !queue->Busy()) [[likely]] {
+	if (queue == nullptr || StageQueue::OnStage() || !StageQueue::OnProducer()) [[likely]] {
+		return;
+	}
+	const auto* ahead = g_owner_check.ahead.load(std::memory_order_relaxed);
+	if (!queue->Busy() && (ahead == nullptr || StageQueue::OnAhead() || !ahead->Busy())) {
 		return;
 	}
 	const auto found = g_owner_check.found.fetch_add(1, std::memory_order_relaxed);
@@ -182,6 +200,8 @@ inline void CheckOwner(const char* what) noexcept {
 // resources (about half of a draw's time); a second thread binds and records it. The second thread
 // owns everything else of the renderer while draws are queued; every other piece of work of the CP
 // thread first waits until it is done (DrainDraws). See DrawPacket for who calls it.
+// =3: the CP thread only keeps a draw's registers; a third thread finds its programs and resources, for the second. It
+// never waits for the GPU and records nothing: a draw that would have it do so is left to the second as a whole.
 
 // The CP thread, before anything that is not a direct draw: returns once every queued draw is
 // recorded. Nothing on any other thread (the stage itself records as the CP thread would).
