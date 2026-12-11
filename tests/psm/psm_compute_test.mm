@@ -14,6 +14,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_counts.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
@@ -172,6 +173,10 @@ void BeginDispatch() noexcept {}
 void NoteBuffer(uint32_t, uint64_t, uint64_t) {}
 void AfterDispatch(uint64_t) {}
 } // namespace Records
+namespace Counts {
+bool Active() noexcept { return false; }
+uint32_t BeforeDispatch(uint64_t, std::span<const uint32_t>, const uint32_t*) { return UINT32_MAX; }
+} // namespace Counts
 namespace Fills {
 bool DispatchActive() { return false; }
 bool PrefillActive() { return false; }
@@ -262,6 +267,7 @@ bool IsMapped(uint64_t address, uint64_t size) noexcept {
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && address < Base + Bytes ? std::min(size, Base + Bytes - address) : 0;
 }
+void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
