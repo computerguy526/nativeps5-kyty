@@ -17,6 +17,7 @@
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -580,6 +581,12 @@ void SetLayer(CAMetalLayer* layer) {
 	}
 }
 
+// Before anything of this library reads a word.
+[[gnu::constructor(101)]] static void ApplyFastWords() {
+	Settings::ApplyFast([](const char* name) { return std::getenv(name); },
+	                    [](const char* name, const char* value) { (void)::setenv(name, value, 1); });
+}
+
 void InitDevice() {
 	if (g.ready) {
 		return;
@@ -589,7 +596,8 @@ void InitDevice() {
 		FatalGpu("no Metal device");
 	}
 	g.queue = [g.device newCommandQueueWithMaxCommandBufferCount:512];
-	PSM_LOG("device: %s (psmetal direct Metal renderer)", g.device.name.UTF8String);
+	PSM_LOG("device: %s (psmetal direct Metal renderer)%s", g.device.name.UTF8String,
+	        EnvBool("NPS5_PSM_FAST", false) ? ", NPS5_PSM_FAST" : "");
 	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
 	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
 	g.dump_every = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1));

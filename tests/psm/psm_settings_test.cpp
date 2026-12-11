@@ -3,6 +3,10 @@
 #include "graphics/psm/psm_settings.h"
 #include "psm_test.h"
 
+#include <iterator>
+#include <map>
+#include <string>
+
 using namespace Libs::Graphics::Psm::Settings;
 
 // Off unless this renderer's own word turns them on: a profile that has KYTY_BINDLESS=1 changes nothing.
@@ -86,6 +90,28 @@ PSM_TEST(pointer_table_bases) {
 	PSM_CHECK(found({0x00070000u}, 0).empty() && found({}, 0).empty());
 	PSM_CHECK(found({0x00010000u, 1u, 0x00020000u, 2u}, 8) ==
 	          (std::vector<uint64_t> {0x100010000ull, 0x200020000ull}));
+}
+
+PSM_TEST(fast_sets_what_nobody_set) {
+	std::map<std::string, std::string> env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set = [&](const char* name, const char* value) { env[name] = value; };
+	ApplyFast(get, set);
+	PSM_CHECK(env.empty());
+	env["NPS5_PSM_FAST"] = "0";
+	ApplyFast(get, set);
+	PSM_EQ(env.size(), size_t {1});
+	env["NPS5_PSM_FAST"]       = "1";
+	env["NPS5_PSM_THREADS"]    = "0";
+	env["NPS5_PSM_FLUSH_HOLD"] = "";
+	ApplyFast(get, set);
+	PSM_EQ(env.size(), 1 + std::size(FastWords));
+	PSM_CHECK(env["NPS5_PSM_THREADS"] == "0");
+	PSM_CHECK(env["NPS5_PSM_FLUSH_HOLD"] == "3");
+	PSM_CHECK(env["NPS5_PSM_DEPTH_FEEDBACK"] == "1");
 }
 
 PSM_TEST_MAIN()
