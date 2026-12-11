@@ -347,6 +347,77 @@ private:
 	bool       m_any = false;
 };
 
+// NPS5_PSM_METALFX_4K (off): a title's own upscale pass draws a picture smaller than the screen; its effects work on that,
+// and the draw that brings it to the screen's colours also stretches it. MetalFX does that better:
+//   1: temporal MetalFX goes from the scene to the screen's size at once. The title's effects get it made smaller, and
+//      what they changed is put on the large one before that last draw.
+//   2: temporal MetalFX as without the word, and the spatial one from the effects' result to the screen's size.
+// What is drawn on the screen's size before or after (the HUD) stays as it is.
+enum class FullMode : uint8_t { Off, Temporal, Spatial };
+
+struct PictureImage {
+	uint32_t w = 0, h = 0;
+	bool     hdr = false; // colours from before the last draw's curve
+};
+
+// Which draw that is, and the screen's size: from the picture's own size, frame after frame.
+class FullSize {
+public:
+	static constexpr uint32_t MostMissed = 30; // frames
+
+	// The upscale pass drew w x h.
+	void Drawn(uint32_t w, uint32_t h) {
+		if (m_waiting && ++m_missed > MostMissed) {
+			m_full_w = m_full_h = 0;
+		}
+		if (w != m_w || h != m_h) {
+			m_full_w = m_full_h = 0;
+		}
+		m_w       = w;
+		m_h       = h;
+		m_waiting = true;
+	}
+	[[nodiscard]] bool Waiting() const { return m_waiting; }
+	// Whether tw x th is the picture's shape, larger.
+	[[nodiscard]] bool Larger(uint32_t tw, uint32_t th) const {
+		const auto skew = static_cast<int64_t>(m_w) * th - static_cast<int64_t>(m_h) * tw;
+		return tw > m_w && th > m_h && skew <= int64_t {tw} + th && -skew <= int64_t {tw} + th;
+	}
+	// A draw into tw x th: which of its images is the picture (the scene's colours at its size, on a larger target of its
+	// shape); -1: none.
+	[[nodiscard]] int Pick(std::span<const PictureImage> images, uint32_t tw, uint32_t th) const {
+		if (!m_waiting || !Larger(tw, th)) {
+			return -1;
+		}
+		for (size_t i = 0; i < images.size(); i++) {
+			if (images[i].hdr && images[i].w == m_w && images[i].h == m_h) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	}
+	void Found(uint32_t tw, uint32_t th) {
+		m_waiting = false;
+		m_missed  = 0;
+		m_full_w  = tw;
+		m_full_h  = th;
+	}
+	// The size to scale in_w x in_h to for a picture of out_w x out_h. False: it isn't known yet, or it is more than three
+	// times the input, which MetalFX doesn't do.
+	[[nodiscard]] bool Full(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, uint32_t& w, uint32_t& h) const {
+		if (out_w != m_w || out_h != m_h || m_full_w == 0 || m_full_w > 3u * in_w || m_full_h > 3u * in_h) {
+			return false;
+		}
+		w = m_full_w;
+		h = m_full_h;
+		return true;
+	}
+
+private:
+	uint32_t m_w = 0, m_h = 0, m_full_w = 0, m_full_h = 0, m_missed = 0;
+	bool     m_waiting = false;
+};
+
 enum class TitleAction : uint8_t { Draw, Sharpen, Scale };
 
 // images: how many the draw binds. constants: they could be read. `why` is set for a Draw that

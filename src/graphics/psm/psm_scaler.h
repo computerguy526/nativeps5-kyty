@@ -65,6 +65,15 @@ bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job);
 // Sharpens `texture` in place (a copy of it is read). RGBA16F or RG11B10F, RenderTarget or ShaderWrite.
 bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength);
 
+// `from`, made smaller (by up to 2), drawn over all of `to` (RGBA16F or RG11B10F, a render target).
+bool Shrink(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to);
+// What was done to a smaller picture, done to the large one: output = detail + (changed - small), the latter two (of one
+// size) stretched. Where that isn't a number: `changed`. The output: of the size of `detail`, RGBA16F, ShaderWrite.
+struct DetailJob {
+	id<MTLTexture> detail = nil, small = nil, changed = nil, output = nil;
+};
+bool Detail(id<MTLCommandBuffer> cb, const DetailJob& job);
+
 // A private texture of the scaler, one for each format, size and usage (and slot); kept until it
 // has not been asked for during 600 evaluations.
 id<MTLTexture> Scratch(MTLPixelFormat format, NSUInteger width, NSUInteger height,

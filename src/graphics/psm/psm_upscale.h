@@ -15,6 +15,8 @@
 //       KYTY_METALFX_PASS=<hash>[:1019|:1007].
 //   KYTY_METALFX=spatial|temporal: MetalFX in place of that pass's draw (layout 1019).
 //
+//   NPS5_PSM_METALFX_4K=1|2, with it: its picture at the screen's size (psm_upscale_logic.h FullMode).
+//
 // Not here: KYTY_METALFX_PASS of the other forms, _COMPUTE_PASS, _REACTIVE*, _FG*, _JITTER, _CYCLE, _FIND, and
 // KYTY_METALFX on a pass of layout 1007.
 //
@@ -48,6 +50,9 @@ void FrameEnd();
                               const ShaderRecompiler::IR::ResourceSnapshot& resources, const PassInfo& pass);
 // After a draw BeforeDraw let through was encoded (ends the pass when it has something to add).
 void AfterDraw();
+
+// How many pictures NPS5_PSM_METALFX_4K has made (tests).
+[[nodiscard]] uint64_t CountFull() noexcept;
 
 // "metalfx <n> evals ..." per interval; 0: nothing to say.
 int FormatStats(char* out, int size);

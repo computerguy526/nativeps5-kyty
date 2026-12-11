@@ -384,7 +384,6 @@ void PerfLine() {
 	g.last_perf_presents = g.presents;
 }
 
-// 960x540 top-down BGRA BMP of `texture` (read back through a scaled copy).
 void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
 	if (g.present_pq && g.present_pq_pipeline != nil) {
 		[encoder setRenderPipelineState:g.present_pq_pipeline];
@@ -394,6 +393,8 @@ void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
 	}
 }
 
+// 960x540 top-down BGRA BMP of `source` (read back through a scaled copy); NPS5_PSM_DUMP_FULL=1: of its own size (33 MB
+// a picture at 4K).
 void DumpFrame(id<MTLTexture> source) {
 	if (g.dump_left <= 0 || source == nil) {
 		return;
@@ -401,7 +402,8 @@ void DumpFrame(id<MTLTexture> source) {
 	if (!g.dump_times.Due(g.presents, CACurrentMediaTime())) {
 		return;
 	}
-	const uint32_t w = 960, h = 540;
+	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
+	const uint32_t    w = full ? static_cast<uint32_t>(source.width) : 960u, h = full ? static_cast<uint32_t>(source.height) : 540u;
 	MTLTextureDescriptor* desc =
 	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 	                                                       width:w

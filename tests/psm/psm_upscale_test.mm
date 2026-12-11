@@ -10,6 +10,7 @@
 
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -483,6 +484,72 @@ PSM_TEST(the_history_starts_again_at_a_gap_or_a_size) {
 	h.Reset();
 	f.frame = 16;
 	PSM_CHECK(h.Observe(f));
+}
+
+PSM_TEST(the_screen_is_found_by_the_pictures_size) {
+	using Upscale::PictureImage;
+	Upscale::FullSize f;
+	uint32_t          w = 0, h = 0;
+	const PictureImage images[] = {{1, 1, true}, {3840, 2160, true}, {2432, 1368, false}, {2432, 1368, true}};
+	PSM_CHECK(!f.Waiting() && f.Pick(images, 3840, 2160) == -1 && !f.Full(1280, 720, 2432, 1368, w, h));
+	f.Drawn(2432, 1368);
+	PSM_CHECK(f.Waiting() && !f.Full(1280, 720, 2432, 1368, w, h));
+	PSM_EQ(f.Pick(images, 3840, 2160), 3);
+	PSM_EQ(f.Pick({images, 3}, 3840, 2160), -1); // (not a scene's colours)
+	PSM_EQ(f.Pick(images, 2432, 1368), -1);      // an effect
+	PSM_EQ(f.Pick(images, 4096, 2160), -1);      // another shape
+	PSM_EQ(f.Pick(images, 1280, 720), -1);
+	f.Found(3840, 2160);
+	PSM_CHECK(!f.Waiting() && f.Pick(images, 3840, 2160) == -1); // once a frame
+	f.Drawn(2432, 1368);
+	PSM_CHECK(f.Full(1280, 720, 2432, 1368, w, h) && w == 3840 && h == 2160);
+	PSM_CHECK(!f.Full(960, 540, 2432, 1368, w, h)); // four times the input
+	PSM_CHECK(!f.Full(1280, 720, 1920, 1080, w, h));
+	// Frames without that draw: the size is forgotten.
+	for (uint32_t i = 0; i < Upscale::FullSize::MostMissed; i++) f.Drawn(2432, 1368);
+	PSM_CHECK(f.Full(1280, 720, 2432, 1368, w, h));
+	f.Drawn(2432, 1368);
+	PSM_CHECK(!f.Full(1280, 720, 2432, 1368, w, h));
+	f.Found(3840, 2160);
+	f.Drawn(3840, 2160); // a loading screen
+	PSM_CHECK(!f.Full(1280, 720, 3840, 2160, w, h) && f.Pick(images, 3840, 2160) == -1);
+}
+
+// What an effect did to the small picture is on the large one, whose own detail stays; no number becomes the effect's.
+PSM_TEST(the_detail_of_the_large_picture_stays) {
+	if (!Ready()) {
+		return;
+	}
+	constexpr uint32_t W = 24, H = 12, w = 16, h = 8;
+	std::vector<float> large(W * H * 4), small(w * h * 4, 0.5f), changed(w * h * 4, 0.5f);
+	for (uint32_t i = 0; i < W * H; i++) { // a checkerboard around 0.5, which the small one can't show
+		for (uint32_t k = 0; k < 4; k++) large[i * 4 + k] = ((i % W) ^ (i / W)) & 1u ? 0.75f : 0.25f;
+	}
+	for (uint32_t i = 0; i < w * h; i++) changed[i * 4] = 1.5f; // the effect: one more in red
+	large[(5 * W + 7) * 4 + 1] = std::numeric_limits<float>::infinity();
+	Scaler::DetailJob job;
+	job.detail  = Make(MTLPixelFormatRGBA16Float, W, H, Sampled);
+	job.small   = Make(MTLPixelFormatRGBA16Float, w, h, Sampled);
+	job.changed = Make(MTLPixelFormatRGBA16Float, w, h, Sampled);
+	job.output  = Make(MTLPixelFormatRGBA16Float, W, H, Stored);
+	__block bool ok = false;
+	(void)PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, job.detail, large);
+		Upload(cb, job.small, small);
+		Upload(cb, job.changed, changed);
+		ok = Scaler::Detail(cb, job);
+	});
+	PSM_CHECK(ok);
+	const auto out   = ReadBack(job.output);
+	uint32_t   wrong = 0;
+	for (uint32_t i = 0; i < W * H; i++) {
+		const bool  inf = i == 5 * W + 7;
+		const float d   = ((i % W) ^ (i / W)) & 1u ? 0.75f : 0.25f;
+		wrong += std::fabs(out[i * 4] - (d + 1.0f)) > 0.01f || std::fabs(out[i * 4 + 1] - (inf ? 0.5f : d)) > 0.01f ? 1 : 0;
+	}
+	PSM_EQ(wrong, 0u);
+	Scaler::DetailJob bad;
+	PSM_CHECK(!Scaler::Detail(nil, bad));
 }
 
 PSM_TEST(the_accumulate_pass_of_fsr3_is_replaced) {
