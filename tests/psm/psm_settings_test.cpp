@@ -356,12 +356,13 @@ PSM_TEST(play_words_of_each_title) {
 	                        {"KYTY_METALFX", "temporal"}, {"NPS5_PSM_METALFX_JITTER", "1"}};
 	const Words spatial  = {{"NPS5_PSM_FLUSH_DRY", "150"}, {"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, {"KYTY_METALFX_MAX_IN_W", "4096"}};
 	const Words virtual_textures = {{"NPS5_PSM_BLOCK_VIEWS", "1"}, {"KYTY_BACK_ADDRESS_BASES", "1"}, {"KYTY_BACK_ADDRESS_BASES_GFX", "1"}};
+	const Words heaps = {{"KYTY_DMA_PREFAULT_BASES_KB", "16384"}, {"KYTY_BDA_FAULT_NEIGHBOURS_KB", "4096"}};
 	struct Title {
 		const char* id;
 		Words       own; // (the profile's words, MetalFX's among them, are the launcher's)
 	};
 	const Title titles[] = {{"PPSA21567", temporal}, {"PPSA01325", spatial}, {"PPSA07631", virtual_textures},
-	                        {"PPSA34056", {}},       {"PPSA19461", {}},      {"PPSA28997", {}}};
+	                        {"PPSA34056", heaps},    {"PPSA19461", {}},      {"PPSA28997", {}}};
 	Words      env;
 	const auto get = [&](const char* name) -> const char* {
 		const auto it = env.find(name);

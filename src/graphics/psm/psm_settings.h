@@ -270,6 +270,12 @@ inline constexpr Word PlaySpatial[] = {
     {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, // the last colour pass
     {"KYTY_METALFX_MAX_IN_W", "4096"},
 };
+// A level's first use of some data: kernels read it through pointers before it is in the page table, and see zeros (exploding
+// characters for a frame). What these cost is not measured here; the old renderer went from 26.6 to 37.4 ms in its first form.
+inline constexpr Word PlayHeaps[] = {
+    {"KYTY_DMA_PREFAULT_BASES_KB", "16384"},
+    {"KYTY_BDA_FAULT_NEIGHBOURS_KB", "4096"},
+};
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
@@ -277,6 +283,7 @@ inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA21567", PlayTemporal},
     {"PPSA01325", PlayDry},
     {"PPSA01325", PlaySpatial},
+    {"PPSA34056", PlayHeaps},
 };
 
 // get, set: as ApplyFast. Whether the word is on.

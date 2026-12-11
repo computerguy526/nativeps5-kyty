@@ -639,7 +639,7 @@ static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
 		(void)heaps.Stage(
 		    resources.user_data, stage.program->user_data_base, resources.flattened_srt, Memory::MapGeneration(),
 		    Memory::FlipCount(), [](uint64_t base) { return Memory::MappedSpan(base, 1) != 0; },
-		    [](uint64_t base, uint64_t bytes) { (void)Memory::BackPointer(base, Memory::MappedSpan(base, bytes)); });
+		    [](uint64_t base, uint64_t bytes) { (void)Memory::BackPointer(base, bytes); }); // (a heap has holes)
 	}
 	if (const auto bytes = compute ? words.bases : words.draws; bytes != 0) {
 		for (const auto base:

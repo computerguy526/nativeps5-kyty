@@ -297,6 +297,16 @@ id<MTLBuffer> BdaPageTable() {
 id<MTLBuffer> BdaFaultBuffer() {
 	return g_null;
 }
+uint64_t MapGeneration() noexcept {
+	return 1;
+}
+uint64_t FlipCount() noexcept {
+	return 0;
+}
+Heaps::Walker& HeapWalker() noexcept {
+	static Heaps::Walker walker;
+	return walker;
+}
 uint32_t BackPointer(uint64_t, uint64_t) {
 	return 0;
 }

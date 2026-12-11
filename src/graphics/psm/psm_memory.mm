@@ -157,6 +157,13 @@ bool FindRun(uint64_t address, uint64_t& base, uint64_t& end) noexcept {
 	return true;
 }
 
+// Where the first range after an address that is in none begins (UINT64_MAX: there is none).
+uint64_t NextRun(uint64_t address) noexcept {
+	const Guard lock(g_runs_lock);
+	const auto  it = g_runs.upper_bound(address);
+	return it != g_runs.end() ? it->first : UINT64_MAX;
+}
+
 // --- versions and the CPU write watch ------------------------------------------------------------
 struct Region {
 	UnfairLock            lock;
@@ -1622,7 +1629,7 @@ uint32_t BackPointer(uint64_t address, uint64_t size) {
 	for (uint64_t at = Down(address, HostPage); at < hi;) {
 		uint64_t base = 0, end = 0;
 		if (!FindRun(at, base, end)) {
-			at += HostPage;
+			at = NextRun(at);
 			continue;
 		}
 		const uint64_t stop = std::min(end, hi);
