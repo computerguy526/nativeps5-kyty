@@ -183,6 +183,15 @@ PSM_TEST(a_safe_delayed_record_needs_the_guard) {
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_FRAME_DONE"));
 	start({{"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_GUARD_ON", "0"}});
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// Only watching: nothing is set, and the mode is off.
+	start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_GUARD_ON", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}});
+	PSM_CHECK(env.size() == 3 && env["NPS5_PSM_FRAME_DONE"] == "0");
+	start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}});
+	PSM_CHECK(env.size() == 2);
+	for (const char* mode: {"1", "3"}) {
+		start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", mode}, {"NPS5_PSM_GUARD_ON", "1"}});
+		PSM_CHECK(env.size() == 3 && env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	}
 	// Nor for somebody who plays.
 	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
 	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
@@ -221,9 +230,10 @@ PSM_TEST(play_is_one_word) {
 	}
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}}));
 	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && env["NPS5_PSM_FLIP_NOW"] == "1");
+	PSM_CHECK(env["NPS5_PSM_QUERY_BATCH"] == "1" && env["NPS5_PSM_QUERY_SKIP"] == "1");
 	PSM_CHECK(!env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}}) && env["NPS5_PSM_FRAME_DONE"] == "0");
-	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW")); // (single titles only)
+	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW") && !env.contains("NPS5_PSM_QUERY_BATCH")); // (single titles only)
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}, {"NPS5_PSM_FLIP_NOW", "0"}}) && env["NPS5_PSM_FLIP_NOW"] == "0");
 	// Even frames at the profile's rate.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}}) && env["NPS5_PSM_PACING"] == "1");

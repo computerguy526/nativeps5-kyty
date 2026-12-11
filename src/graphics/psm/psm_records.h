@@ -14,7 +14,9 @@
 //    record is read on the CPU, as without it (psm_draw.mm DelayedMeshDraw).
 //  - So it is in a level's first 300 frames (Start): both stalls that there were came right behind a level's load.
 // What this does not bound: how many pixels a draw covers.
-// NPS5_PSM_MESH_SAFE=2: only watches. All of the above is done and counted, but the mesh record is always read on the CPU.
+// NPS5_PSM_MESH_SAFE=2: only watches, with the mesh record read on the CPU (NPS5_PSM_NATIVE_MESH_INDIRECT=0, which it sets):
+// the records are looked at behind the dispatches that wrote them, and counted; every draw reads the game's own record,
+// whatever it holds, and no pass is ended for it. No other word is set.
 
 #include <algorithm>
 #include <cstdint>
@@ -159,8 +161,8 @@ private:
 inline constexpr uint32_t FrameTotal   = (1u << 26u) / 16u; // vertices x instances of all draws of a frame, in 16s
 inline constexpr uint32_t RecordStride = 32;                // of the taken ones
 
-[[nodiscard]] bool On() noexcept;
-[[nodiscard]] bool OnlyWatches() noexcept;
+[[nodiscard]] bool On() noexcept;          // draws read the taken records
+[[nodiscard]] bool OnlyWatches() noexcept; // they do not
 void               Init();
 // Any thread: all `count` records of a draw, `stride` bytes apart, are known.
 [[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride);
@@ -176,6 +178,9 @@ struct Place {
 };
 // elements: of the draw's index buffer, 0: not known. May end the open pass.
 [[nodiscard]] Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
+// OnlyWatches(): a draw is about to be recorded that reads these from the game's memory.
+void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
+uint64_t CountOver() noexcept; // records over their bounds so far (tests)
 
 } // namespace Libs::Graphics::Psm::Records
 

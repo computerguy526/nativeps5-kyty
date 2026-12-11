@@ -1143,9 +1143,6 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 	const uint64_t        started = Records::On() ? start.Draw(frame, NowNs()) : 0; // (NPS5_PSM_MESH_SAFE)
 	const uint64_t        since   = frame + 1u - std::max(counts, started); // frames
 	const bool            waits   = std::max(counts, started) != 0 && since < 300;
-	if (Records::OnlyWatches()) {
-		return DelayedRecord::Cpu;
-	}
 	if (static bool waited = false; waits != waited) {
 		waited = waits;
 		PSM_LOG("delayed mesh record f%llu: %s", static_cast<unsigned long long>(frame),
@@ -1944,6 +1941,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	// The records of an indirect draw, made plausible on the GPU behind whatever wrote them.
 	uint64_t record_stride = args.stride;
 	uint64_t taken_by      = 0; // the encoder that took them (psm_records.h)
+	if (!mesh && indirect && Records::OnlyWatches()) [[unlikely]] {
+		Records::WatchDraw(args.args_addr, record_count, args.stride, indexed, args.index_buffer_size);
+	}
 	if (!mesh && indirect && Records::On()) {
 		if (const auto place = Records::ForDraw(args.args_addr, record_count, args.stride, indexed, args.index_buffer_size); place.buffer != nullptr) {
 			arguments.buffer = (__bridge id<MTLBuffer>)place.buffer;

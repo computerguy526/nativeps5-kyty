@@ -196,10 +196,16 @@ struct FrameWords {
 
 // NPS5_PSM_MESH_SAFE=1 (off): the delayed mesh record (NPS5_PSM_NATIVE_MESH_INDIRECT=3, which somebody has to have set)
 // with everything that keeps a GPU from the game's memory (psm_records.h). Not without the guard: no delayed record then.
-// After ApplyPlay, which forbids that mode.
+// After ApplyPlay, which forbids that mode. NPS5_PSM_MESH_SAFE=2 only watches: never with that mode, and nothing else is set.
 template <typename Get, typename Set>
 void ApplyMeshSafe(Get&& get, Set&& set) {
 	const char* mesh = get("NPS5_PSM_NATIVE_MESH_INDIRECT");
+	if (const char* safe = get("NPS5_PSM_MESH_SAFE"); IsSet(safe) && std::strtoll(safe, nullptr, 0) == 2) {
+		if (On(mesh, false)) {
+			set("NPS5_PSM_NATIVE_MESH_INDIRECT", "0");
+		}
+		return;
+	}
 	if (!On(get("NPS5_PSM_MESH_SAFE"), false) || !IsSet(mesh) || std::strtoll(mesh, nullptr, 0) != 3) {
 		return;
 	}
@@ -238,9 +244,12 @@ inline constexpr Word PlayVirtualTextures[] = {
     {"KYTY_BACK_ADDRESS_BASES", "1"},
     {"KYTY_BACK_ADDRESS_BASES_GFX", "1"},
 };
-// Even motion for 0.7 ms a frame: the game's own clock steps 1.0 ms from frame to frame instead of 3.7 (one level).
-inline constexpr Word PlayEvenMotion[] = {{"NPS5_PSM_FLIP_NOW", "1"}};
-inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}, {"PPSA21567", PlayEvenMotion}};
+inline constexpr Word PlayQueries[] = {
+    {"NPS5_PSM_FLIP_NOW", "1"},    // even motion for 0.7 ms a frame: the game's clock steps 1.0 ms instead of 3.7 (one level)
+    {"NPS5_PSM_QUERY_BATCH", "1"}, // thousands of occlusion queries a frame, in one go: a hitch of 60 ms is one of 35
+    {"NPS5_PSM_QUERY_SKIP", "1"},  // and their boxes are not prepared
+};
+inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}, {"PPSA21567", PlayQueries}};
 
 // get, set: as ApplyFast. Whether the word is on.
 template <typename Get, typename Set>
