@@ -37,9 +37,9 @@ namespace {
 
 // The journal's records are built first and stay in memory; the game's first draw waits for those of
 // the scene the game starts in. A list's come behind and leave memory again: only Metal's cache on disk and our
-// store keep them, so that what the game does ask for of them takes milliseconds. The first draw waits for those
-// of the first scene too, until this Mac has built the whole list once (<title>.prepared says so); the others are
-// built beside the game.
+// store keep them, so that what the game does ask for of them takes milliseconds. The first draw waits for them
+// too (or for those of the first scene, the others being built beside the game), until this Mac has built the whole
+// list once (<title>.prepared says so).
 enum class Hold : uint8_t { None, Scene, All };
 
 struct State {
@@ -82,10 +82,10 @@ bool PrepareRun() {
 
 Hold HoldWord() {
 	const char* v = std::getenv("NPS5_PSM_PREPARE_HOLD");
-	if (PrepareRun() || (v != nullptr && std::strcmp(v, "all") == 0)) {
+	if (PrepareRun() || v == nullptr) {
 		return Hold::All;
 	}
-	return v != nullptr && (std::strcmp(v, "none") == 0 || std::strcmp(v, "0") == 0) ? Hold::None : Hold::Scene;
+	return std::strcmp(v, "scene") == 0 ? Hold::Scene : std::strcmp(v, "none") == 0 || std::strcmp(v, "0") == 0 ? Hold::None : Hold::All;
 }
 
 // What an item that is being built cannot be built for.
