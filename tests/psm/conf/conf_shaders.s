@@ -50,14 +50,17 @@
 	exp param0 v12, v13, v14, v15
 	s_endpgm
 
-//@ vs_plants   s[8:11] V# as vs_pull's, s[12:15] V# of 64 bytes an instance: x, y, z to add to the position times w; s16 x to add
+//@ vs_plants   s[8:11] V# as vs_pull's, s[12:15] V# of 64 bytes an instance: a matrix (its first number the scale, its last row to add); s[16:19] V#: x to add
+	s_buffer_load_dword s20, s[16:19], 0x0
 	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
 	buffer_load_format_xyzw v[12:15], v5, s[8:11], 0 idxen offset:16
 	v_lshlrev_b32_e32 v9, 2, v8
+	buffer_load_format_xyzw v[20:23], v9, s[12:15], 0 idxen
+	v_add_nc_u32_e32 v9, 3, v9
 	buffer_load_format_xyzw v[16:19], v9, s[12:15], 0 idxen
-	v_mad_f32 v0, v0, v19, v16
-	v_add_f32_e32 v0, s16, v0
-	v_mad_f32 v1, v1, v19, v17
+	v_mad_f32 v0, v0, v20, v16
+	v_add_f32_e32 v0, s20, v0
+	v_mad_f32 v1, v1, v20, v17
 	v_add_f32_e32 v2, v2, v18
 	exp pos0 v0, v1, v2, v3 done
 	exp param0 v12, v13, v14, v15

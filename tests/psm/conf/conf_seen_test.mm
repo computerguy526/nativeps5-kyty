@@ -37,6 +37,20 @@ PSM_TEST(seen_moving) {
 	}
 }
 
+// Another buffer of the vertex program has an instance's size by chance, and the colours' draws have their instances in
+// another order than the depth's: not to be taken for the matrices. (One that looks like them leaves the draw alone.)
+PSM_TEST(seen_buffers_of_the_same_size) {
+	CONF_START();
+	auto p = NewPlants();
+	for (int k = 0; k < 20; k++) {
+		Place(p, k);
+		const int  trap = k % 4 == 3 ? 2 : 1;
+		const auto img  = DrawPlants(p, nullptr, false, false, trap);
+		PSM_EQ(Differ(img, DrawPlants(p, nullptr, true, false, trap), "seen: picture", k), 0u);
+		usleep(40000);
+	}
+}
+
 // Two views in one depth buffer, one after the other: the plants of one are not those of the other. The last one draws the
 // colours right away.
 PSM_TEST(seen_two_views) {

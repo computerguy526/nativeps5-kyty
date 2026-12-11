@@ -22,8 +22,8 @@ inline void Place(Plants& p, int k) {
 	std::vector<Matrix> m(Plants::Count);
 	for (uint32_t i = 0; i < Plants::Count; i++) {
 		m[i] = {};
-		m[i].v[0] = -0.75f + 0.5f * float(i % 4) + 0.03f * float(k), m[i].v[1] = -0.6f + 0.6f * float(i / 4), m[i].v[2] = 0.25f + 0.05f * float((i * 5 + uint32_t(k)) % 12);
-		m[i].v[3] = 0.9f, m[i].v[7] = float(i);
+		m[i].v[0] = m[i].v[5] = 0.9f, m[i].v[10] = m[i].v[15] = 1;
+		m[i].v[12] = -0.75f + 0.5f * float(i % 4) + 0.03f * float(k), m[i].v[13] = -0.6f + 0.6f * float(i / 4), m[i].v[14] = 0.25f + 0.05f * float((i * 5 + uint32_t(k)) % 12);
 	}
 	p.all = Upload(m.data(), m.size() * sizeof(Matrix), 256);
 	std::vector<Matrix> part[2];
@@ -64,14 +64,26 @@ inline Plants NewPlants() {
 }
 // One view: the plants of `all` before those of `some` behind an equal test, in the target. wide: with 32-bit indices, which
 // are never cut short. x: the view's place. once: the colours at once, and then once more behind an equal test.
-// nothing: the depth's pixel program has no outputs.
+// nothing: the depth's pixel program has no outputs. trap: the buffer with the view's place has 64 bytes an instance, too
+// (1), and looks like matrices (2).
 struct PlantsView {
 	const Plants& p;
 	bool          wide = false, nothing = false;
 	float         x    = 0;
+	int           trap = 0;
+	[[nodiscard]] std::vector<uint32_t> Place(uint32_t count) const {
+		std::vector<float> v(count * 16u, 0.25f);
+		for (uint32_t i = 0; trap == 2 && i < count; i++) {
+			std::fill_n(&v[i * 16u], 16, 0.0f);
+			v[i * 16u + 1u] = float(i), v[i * 16u + 15u] = 1;
+		}
+		for (uint32_t i = 0; trap == 1 && i < count; i++) v[i * 16u + 1u] = float(i);
+		v[0] = x;
+		return W(BufferSharp(Upload(v.data(), v.size() * 4, 256), 16, trap != 0 ? count * 4u : 1u, F32x4_FLOAT));
+	}
 	void          Plant(Cmd& c, uint64_t instances, uint32_t count, bool kills) const {
 		c.Cx(Pm4::DB_SHADER_CONTROL, (1u << 4u) | (kills ? 1u << 6u : 0u));
-		c.Vs(CONF_VS(vs_plants), Words({W(BufferSharp(p.vertices, 32, 49, F32x4_FLOAT)), W(BufferSharp(instances, 16, count * 4u, F32x4_FLOAT)), W({x})}));
+		c.Vs(CONF_VS(vs_plants), Words({W(BufferSharp(p.vertices, 32, 49, F32x4_FLOAT)), W(BufferSharp(instances, 16, count * 4u, F32x4_FLOAT)), Place(count)}));
 		const auto tex = Words({W(TextureSharp(p.texture, 64, 64, F8888_UNORM, 0)), W(SamplerSharp(false))});
 		if (kills) c.Ps(CONF_PS(ps_tex_kill), tex);
 		else c.Ps(CONF_PS(ps_tex), tex);
@@ -105,9 +117,9 @@ struct PlantsView {
 		Plant(c, p.some[1], Plants::Count / 3, false);
 	}
 };
-inline Image DrawPlants(const Plants& p, const char* record, bool wide = false, bool nothing = false) {
+inline Image DrawPlants(const Plants& p, const char* record, bool wide = false, bool nothing = false, int trap = 0) {
 	Cmd c = Begin(p.target);
-	PlantsView {p, wide, nothing}.Draw(c, p.target);
+	PlantsView {p, wide, nothing, 0, trap}.Draw(c, p.target);
 	return Render(c, p.target, record);
 }
 // How many pixels of two pictures are not the same; says where.

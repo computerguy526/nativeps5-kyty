@@ -10,6 +10,7 @@
 #include <algorithm>
 
 // See psm_seen.h. NPS5_PSM_SEEN=1 turns it on; 3 (tests): as if nothing were seen. A line every 300 frames.
+// NPS5_PSM_SEEN_LOG=<frame> (off): that frame's draws, what became of each and why.
 
 namespace Libs::Graphics::Psm::Seen {
 
@@ -93,6 +94,25 @@ bool On() noexcept {
 	return on;
 }
 
+static bool Logs() {
+	static const int64_t frame = EnvInt("NPS5_PSM_SEEN_LOG", -1);
+	return static_cast<int64_t>(S().frame) == frame;
+}
+
+void LogDraw(const char* what, const Mesh& mesh, uint32_t instances, uint32_t arrays, std::span<const ShaderRecompiler::IR::DescriptorValue> buffers,
+             uint64_t vertex) {
+	if (!Logs()) [[likely]] {
+		return;
+	}
+	std::string sizes;
+	for (const auto& b: buffers) {
+		const uint64_t stride = (b.dwords[1] >> 16u) & 0x3fffu;
+		sizes += " " + std::to_string(stride != 0 ? stride * b.dwords[2] : b.dwords[2]);
+	}
+	PSM_LOG("seen-log: %s vs %016llx indices %llx n %u base %d instances %u arrays %u | buffers%s", what, static_cast<unsigned long long>(vertex),
+	        static_cast<unsigned long long>(mesh.indices), mesh.count, mesh.base, instances, arrays, sizes.c_str());
+}
+
 bool ReadMatrices(Draw& draw, std::span<const ShaderRecompiler::IR::DescriptorValue> buffers) {
 	std::array<uint64_t, MostArrays> arrays {};
 	draw.matrices.clear();
@@ -104,6 +124,13 @@ bool ReadMatrices(Draw& draw, std::span<const ShaderRecompiler::IR::DescriptorVa
 	bytes.resize(size_t {draw.instances} * MatrixBytes);
 	for (uint32_t a = 0; a < draw.arrays; a++) {
 		if (Memory::IsGpuWritten(arrays[a], bytes.size()) || !Memory::Read(arrays[a], bytes.data(), bytes.size())) {
+			continue;
+		}
+		bool matrices = true;
+		for (uint32_t i = 0; i < draw.instances && matrices; i++) {
+			matrices = LooksLikeMatrix(&bytes[size_t {i} * MatrixBytes]);
+		}
+		if (!matrices) {
 			continue;
 		}
 		for (uint32_t i = 0; i < draw.instances; i++) {
@@ -125,20 +152,24 @@ std::span<const uint32_t> Find(Draw& draw, uint64_t depth, std::span<const Shade
 	s.draws++;
 	s.found.clear();
 	if (s.depth != depth || s.table.Empty()) {
+		LogDraw("equal, no pre-pass", draw.mesh, draw.instances, 0, buffers, draw.vertex);
 		return {};
 	}
 	if (!ReadMatrices(draw, buffers)) {
 		s.unknown++;
+		LogDraw("equal, no matrices", draw.mesh, draw.instances, draw.arrays, buffers, draw.vertex);
 		return {};
 	}
 	for (uint32_t i = 0; i < draw.instances; i++) {
 		const auto entry = s.table.Find(draw.mesh, draw.Of(i));
 		if (!entry) {
 			s.found.clear();
+			LogDraw("equal, not found", draw.mesh, draw.instances, draw.arrays, buffers, draw.vertex);
 			return {};
 		}
 		s.found.push_back(*entry);
 	}
+	LogDraw("equal, found", draw.mesh, draw.instances, draw.arrays, buffers, draw.vertex);
 	s.found_draws++;
 	s.found_instances += draw.instances;
 	return s.found;
@@ -255,6 +286,7 @@ Ids AddDraw(Draw& draw, std::span<const ShaderRecompiler::IR::DescriptorValue> b
 	auto& s = S();
 	if (!ReadMatrices(draw, buffers)) {
 		s.unknown++;
+		LogDraw("pre-pass, no matrices", draw.mesh, draw.instances, draw.arrays, buffers, draw.vertex);
 		return {};
 	}
 	static std::vector<uint32_t> first;
@@ -266,6 +298,7 @@ Ids AddDraw(Draw& draw, std::span<const ShaderRecompiler::IR::DescriptorValue> b
 		}
 		first.push_back(s.table.Entries()[*entry].base);
 	}
+	LogDraw("pre-pass, added", draw.mesh, draw.instances, draw.arrays, buffers, draw.vertex);
 	const auto upload = Memory::Upload(first.data(), first.size() * 4u, 16);
 	return {upload.buffer, upload.offset};
 }
@@ -292,8 +325,8 @@ void FrameEnd() {
 	}
 	const double   f    = static_cast<double>(s.frames);
 	const uint32_t left = s.left != nil ? *static_cast<const uint32_t*>(s.left.contents) : 0;
-	PSM_LOG("seen: a frame: %.2f passes of %.0f instances, %.0f triangles, %.0f of them seen | behind an equal test %.1f draws, %.1f of %.0f "
-	        "instances cut short | no matrices %.1f, missed %.1f",
+	PSM_LOG("seen: a frame: %.2f passes of %.0f instances, %.0f triangles, %.0f of them seen | behind an equal test %.1f draws, %.1f of them cut "
+	        "short (%.0f instances) | no matrices %.1f, missed %.1f",
 	        double(s.passes) / f, double(s.instances) / f, double(s.triangles) / f, double(left - s.left_before) / f, double(s.draws) / f,
 	        double(s.found_draws) / f, double(s.found_instances) / f, double(s.unknown) / f, double(s.missed) / f);
 	s.left_before = left;

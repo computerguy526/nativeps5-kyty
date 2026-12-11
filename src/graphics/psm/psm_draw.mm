@@ -1989,6 +1989,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		out.mesh        = {args.index_addr, index.count, vertex_offset + args.base_vertex};
 		out.gpu_indices = index.buffer.gpuAddress + index.offset;
 		out.instances   = instance_count;
+		out.vertex      = vertex->info.shader_hash;
 	};
 	const bool seen_kind = Seen::On() && !mesh && !indirect && indexed && pass.depth.bound && index.buffer != nil &&
 	                       index.type == MTLIndexTypeUInt16 && primitive.type == MTLPrimitiveTypeTriangle && !primitive.fan &&
@@ -2000,6 +2001,10 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	    std::ranges::none_of(key.buffers, [](const auto& b) { return b.used != 0 && b.step == MTLVertexStepFunctionPerInstance; })) {
 		seen_draw(seen);
 		seen_entries = Seen::Find(seen, pass.depth.surface.address, d.vertex_slot.prep.resources.buffers);
+	}
+	if (Seen::On() && !seen_kind && indexed && pass.depth.bound && pass.color_mask != 0 && ctx.GetDepthControl().z_enable && ctx.GetDepthControl().zfunc == 2u) {
+		Seen::LogDraw("equal, of another kind", {args.index_addr, index.count, vertex_offset + args.base_vertex}, instance_count, 0,
+		              d.vertex_slot.prep.resources.buffers, vertex->info.shader_hash);
 	}
 	if (Seen::On() && Seen::Unlisted() && OpensPass(pass)) {
 		Seen::List();
@@ -2078,6 +2083,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		}
 		if (pipeline == nil) {
 			key.variant = PipelineKey::BesideIds;
+			Seen::LogDraw("pre-pass, not", mesh_drawn, instance_count, 0, d.vertex_slot.prep.resources.buffers, vertex->info.shader_hash);
 		}
 	} else if (!seen_entries.empty()) {
 		key.variant = PipelineKey::OneInstance;
