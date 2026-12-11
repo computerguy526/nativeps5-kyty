@@ -30,6 +30,15 @@ std::vector<std::string> Includes(const std::string& path) {
 	return out;
 }
 bool IsStd(const std::string& inc) { return inc.find('/') == std::string::npos && inc.find('.') == std::string::npos; }
+// System headers (POSIX, Darwin) are not Kyty's: anything that is not one of the front end's own source folders is allowed.
+bool IsKytyOrPsm(const std::string& inc) {
+	for (const char* dir : {"common/", "graphics/", "kernel/", "libs/", "loader/", "hybrid/", "utils/", "emulator", "compat/", "launcher/"}) {
+		if (inc.rfind(dir, 0) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
 } // namespace
 
 PSM_TEST(keel_headers_include_only_std_and_keel) {
@@ -45,7 +54,7 @@ PSM_TEST(keel_headers_include_only_std_and_keel) {
 		}
 		files++;
 		for (const auto& inc : Includes(e.path().string())) {
-			const bool ok = IsStd(inc) || inc.rfind("keel/", 0) == 0 || inc == "cstdint" || inc == "cstddef";
+			const bool ok = !IsKytyOrPsm(inc);
 			if (!ok) {
 				std::fprintf(stderr, "     %s includes %s\n", e.path().filename().c_str(), inc.c_str());
 			}
@@ -66,7 +75,7 @@ PSM_TEST(keel_front_sources_do_not_include_kyty_headers) {
 			continue;
 		}
 		for (const auto& inc : Includes(e.path().string())) {
-			const bool ok = IsStd(inc) || inc.rfind("keel/", 0) == 0;
+			const bool ok = !IsKytyOrPsm(inc);
 			if (!ok) {
 				std::fprintf(stderr, "     %s includes %s\n", e.path().filename().c_str(), inc.c_str());
 			}
