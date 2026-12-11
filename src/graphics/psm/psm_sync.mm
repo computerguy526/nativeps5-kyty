@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -231,6 +232,9 @@ void Completed(uint64_t tick) {
 	{
 		std::lock_guard lock(s.mutex);
 		s.in_flight.erase(tick);
+		if (TraceOn()) [[unlikely]] {
+			Trace("GPU finished %llu", static_cast<unsigned long long>(tick));
+		}
 		auto done = s.completed.load(std::memory_order_relaxed);
 		if (tick <= done) {
 			return; // the event thread was first
@@ -530,6 +534,9 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 		std::lock_guard lock(s.mutex);
 		s.in_flight[tick] = NowNs();
 	}
+	if (TraceOn()) [[unlikely]] {
+		Trace("commit %llu, GPU at %llu", static_cast<unsigned long long>(tick), static_cast<unsigned long long>(KnownGpuTick()));
+	}
 	if (s.event != nil) {
 		[cb encodeSignalEvent:s.event value:tick]; // after everything in the buffer
 	}
@@ -667,7 +674,57 @@ bool FlipNow() noexcept {
 	return on;
 }
 
+namespace {
+std::atomic<int> g_trace {-1}; // -1: not known yet, 0: off, 1: on, 2: over
+std::mutex       g_trace_mutex;
+std::string*     g_trace_text = nullptr;
+
+void TraceFrame() {
+	static const int64_t from = EnvInt("NPS5_PSM_CP_TRACE", 0);
+	const auto           now  = static_cast<int64_t>(GetCounters().presents.load(std::memory_order_relaxed));
+	if (from <= 0 || g_trace.load(std::memory_order_relaxed) == 2) {
+		return;
+	}
+	const bool on = now >= from && now < from + 3;
+	if (on) {
+		g_trace.store(1, std::memory_order_relaxed);
+		Trace("---- present %lld", static_cast<long long>(now));
+	} else if (now >= from + 3) {
+		g_trace.store(2, std::memory_order_relaxed);
+		std::lock_guard lock(g_trace_mutex);
+		if (g_trace_text != nullptr) {
+			std::fwrite(g_trace_text->data(), 1, g_trace_text->size(), stderr);
+			g_trace_text->clear();
+		}
+	}
+}
+} // namespace
+
+bool TraceOn() noexcept { return g_trace.load(std::memory_order_relaxed) == 1; }
+
+void Trace(const char* format, ...) {
+	char    line[320];
+	va_list args;
+	va_start(args, format);
+	const int n = std::vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	if (n <= 0) {
+		return;
+	}
+	const double    ms = static_cast<double>(NowNs()) / 1e6;
+	std::lock_guard lock(g_trace_mutex);
+	if (g_trace_text == nullptr) {
+		g_trace_text = new std::string;
+	}
+	if (g_trace_text->size() < (4u << 20u)) {
+		char head[48];
+		std::snprintf(head, sizeof(head), "[psm] cptrace %.3f ", ms);
+		g_trace_text->append(head).append(line).append("\n");
+	}
+}
+
 void BoundFrames() {
+	TraceFrame();
 	static const auto lead = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_FRAME_LEAD", 0), 0, 8));
 	if (lead == 0) {
 		return;

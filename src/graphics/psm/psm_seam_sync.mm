@@ -197,7 +197,13 @@ void           CommandScheduler::Flush() {
 	auto       question = FlushState();
 	// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
 	question.idle = m_flush_held && activity == g_held_activity;
-	switch (Psm::AskFlush(question)) {
+	const auto answer = Psm::AskFlush(question);
+	if (Psm::Sync::TraceOn()) [[unlikely]] {
+		Psm::Sync::Trace("flush: %s (backlog %llu, pass %d, idle %d)",
+		                 answer == Psm::FlushAnswer::Hold ? "held" : answer == Psm::FlushAnswer::Wait ? "waits" : "commits",
+		                 static_cast<unsigned long long>(question.backlog), question.pass ? 1 : 0, question.idle ? 1 : 0);
+	}
+	switch (answer) {
 		case Psm::FlushAnswer::Hold:
 			m_flush_held    = true;
 			g_held_activity = activity;

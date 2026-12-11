@@ -272,6 +272,10 @@ struct Stats {
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
+// NPS5_PSM_CP_TRACE=<present> (a diagnostic): in the three frames from that one on, a line for every slice of a queue, wait
+// that fails or passes, flush, commit, finished command buffer and submission: who waits for what. In memory, then logged.
+[[nodiscard]] bool     TraceOn() noexcept;
+void                   Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
 // NPS5_PSM_FLIP_NOW=1 (off): what a flush may hold back (psm_flush.h) is neither the tick that tells the game of a
