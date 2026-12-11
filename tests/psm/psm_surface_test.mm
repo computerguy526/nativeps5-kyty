@@ -42,6 +42,9 @@ namespace Common {
 // --- stubs ---------------------------------------------------------------------------------------
 
 namespace Libs::Graphics::Psm {
+bool DumpBusy() {
+	return false;
+}
 namespace {
 constexpr uint64_t        GuestBase = 0x40000000ull;
 constexpr uint64_t        GuestSize = 64ull << 20u;

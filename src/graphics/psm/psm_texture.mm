@@ -5,6 +5,7 @@
 #include "graphics/psm/psm_detile.h"
 #include "graphics/host_gpu/renderer/image/gbCopyRemap.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
@@ -1662,6 +1663,10 @@ static void TakeFromDepth(const uint32_t* words, const ViewUse& use) {
 		return;
 	}
 	CopyReinterpret(*plane, *image);
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog image 0x%llx takes depth %p -> %p", (unsigned long long)address, (__bridge void*)plane->texture,
+		        (__bridge void*)image->texture);
+	}
 	NoteWritten(*image);
 	image->write_serial = plane->write_serial; // the same contents
 	static uint32_t logged = 0;
@@ -2083,6 +2088,11 @@ bool TakeDepthNumbers(Surface& s) {
 		default: return false;
 	}
 	CopyReinterpret(*newest, s);
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog depth 0x%llx takes image %p -> %p (writes %llu > %llu)", static_cast<unsigned long long>(s.address),
+		        (__bridge void*)newest->texture, (__bridge void*)s.texture,
+		        static_cast<unsigned long long>(newest->write_serial), static_cast<unsigned long long>(s.write_serial));
+	}
 	NoteWritten(s);
 	s.write_serial = newest->write_serial; // the same contents: not again before the next write of it
 	return true;

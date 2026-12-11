@@ -20,7 +20,7 @@ namespace Libs::Graphics::Psm {
 
 namespace {
 
-constexpr uint32_t W = 640, H = 360;
+constexpr uint32_t W = 480, H = 270;
 
 std::set<uint64_t> List(const char* name) {
 	std::set<uint64_t> list;
@@ -53,6 +53,14 @@ NSString* const g_source =
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
      "  d[i.y * n.x + i.x] = as_type<float4>(t.read(min(i * s / n, s - 1))); }\n"
+     "kernel void dump_f3(texture3d<float> t [[texture(0)]], device float4* d [[buffer(0)]], constant uint& z [[buffer(1)]],\n"
+     "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
+     "  uint2 s = uint2(t.get_width(), t.get_height());\n"
+     "  d[i.y * n.x + i.x] = t.read(uint3(min(i * s / n, s - 1), z)); }\n"
+     "kernel void dump_u3(texture3d<uint> t [[texture(0)]], device float4* d [[buffer(0)]], constant uint& z [[buffer(1)]],\n"
+     "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
+     "  uint2 s = uint2(t.get_width(), t.get_height());\n"
+     "  d[i.y * n.x + i.x] = as_type<float4>(t.read(uint3(min(i * s / n, s - 1), z))); }\n"
      "kernel void dump_z(depth2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
@@ -95,7 +103,7 @@ int64_t  g_images       = 0; // of this frame
 
 void WriteBmp(const std::string& path, const std::vector<float>& values, bool depth, float lo,
               float hi) {
-	std::vector<uint8_t> pixels(size_t {W} * H * 4);
+	std::vector<uint8_t> pixels(size_t {W} * H * 3);
 	const auto           byte = [](float v) {
         return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
 	};
@@ -112,13 +120,13 @@ void WriteBmp(const std::string& path, const std::vector<float>& values, bool de
 				rgb[c]        = hi > 1.5f ? x / (1.0f + x) : x;
 			}
 		}
-		pixels[i * 4 + 0] = byte(rgb[2]);
-		pixels[i * 4 + 1] = byte(rgb[1]);
-		pixels[i * 4 + 2] = byte(rgb[0]);
-		pixels[i * 4 + 3] = 255;
+		pixels[i * 3 + 0] = byte(rgb[2]);
+		pixels[i * 3 + 1] = byte(rgb[1]);
+		pixels[i * 3 + 2] = byte(rgb[0]);
 	}
+	static_assert(W % 4 == 0); // rows without padding
 	uint8_t        header[54] {'B', 'M'};
-	const uint32_t size = 54 + W * H * 4, offset = 54, dib = 40, planes = 1u | (32u << 16u);
+	const uint32_t size = 54 + W * H * 3, offset = 54, dib = 40, planes = 1u | (24u << 16u);
 	const int32_t  width = W, height = -static_cast<int32_t>(H);
 	std::memcpy(header + 2, &size, 4);
 	std::memcpy(header + 10, &offset, 4);
@@ -133,19 +141,53 @@ void WriteBmp(const std::string& path, const std::vector<float>& values, bool de
 	}
 }
 
+} // namespace
+
+id<MTLTexture> DumpView(id<MTLTexture> texture, uint32_t level, uint32_t slice) {
+	if ((texture.usage & MTLTextureUsageShaderRead) == 0 || level >= texture.mipmapLevelCount) {
+		return nil;
+	}
+	MTLTextureType type   = MTLTextureType2D;
+	NSUInteger     slices = texture.arrayLength;
+	switch (texture.textureType) {
+		case MTLTextureType2D:
+		case MTLTextureType2DArray: break;
+		case MTLTextureTypeCube:
+		case MTLTextureTypeCubeArray: slices *= 6; break;
+		case MTLTextureType3D: // (a view of one is one too: `slice` is for the kernel)
+			type   = MTLTextureType3D;
+			slices = std::max<NSUInteger>(texture.depth >> level, 1);
+			break;
+		default: return nil;
+	}
+	if (slice >= slices) {
+		return nil;
+	}
+	return [texture newTextureViewWithPixelFormat:texture.pixelFormat
+	                                  textureType:type
+	                                       levels:NSMakeRange(level, 1)
+	                                       slices:NSMakeRange(type == MTLTextureType3D ? 0 : slice, 1)];
+}
+
+namespace {
+
 // A picture of one level and slice, encoded at the command buffer's end (no encoder is open).
 void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, uint32_t slice, const char* name) {
 	const auto format      = texture.pixelFormat;
 	const bool depth       = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
 	                   format == MTLPixelFormatDepth32Float_Stencil8;
 	const bool uint_format = IsUint(format);
-	id<MTLTexture> view    = [texture newTextureViewWithPixelFormat:format
-                                                     textureType:MTLTextureType2D
-                                                          levels:NSMakeRange(level, 1)
-                                                          slices:NSMakeRange(slice, 1)];
-	const char* function = depth ? "dump_z" : uint_format ? "dump_u" : "dump_f";
+	// Multisampled, 1D and buffer textures: no picture.
+	id<MTLTexture> view = DumpView(texture, level, slice);
+	if (view == nil) {
+		return;
+	}
+	const bool  volume   = view.textureType == MTLTextureType3D;
+	const char* function = depth         ? "dump_z"
+	                       : uint_format ? (volume ? "dump_u3" : "dump_u")
+	                                     : (volume ? "dump_f3" : "dump_f");
 	auto        pipeline = Compute::BuiltinPipeline(function, g_source, @(function));
-	if (view == nil || pipeline == nil) {
+	if (pipeline == nil) {
 		return;
 	}
 	id<MTLBuffer> out = [Device() newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
@@ -154,12 +196,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 	[encoder setComputePipelineState:pipeline];
 	[encoder setTexture:view atIndex:0];
 	[encoder setBuffer:out offset:0 atIndex:0];
+	[encoder setBytes:&slice length:sizeof(slice) atIndex:1];
 	[encoder dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	Sync::OnComputeEncoderEnd(encoder);
 	[encoder endEncoding];
 	const char*       dir  = std::getenv("KYTY_DUMP_DIR");
 	const std::string path = std::string(dir != nullptr ? dir : ".") + name;
 	const bool        raw  = format == MTLPixelFormatRG32Uint;
+	const bool        one  = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatR32Float;
 	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
 		std::vector<float> values(size_t {W} * H * 4);
 		if (uint_format) {
@@ -178,6 +222,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 			}
 		} else {
 			std::memcpy(values.data(), out.contents, values.size() * sizeof(float));
+			if (one) {
+				std::vector<float> first(size_t {W} * H);
+				for (size_t i = 0; i < first.size(); i++) first[i] = values[i * 4];
+				if (FILE* f = std::fopen((path + ".f32").c_str(), "wb"); f != nullptr) {
+					std::fwrite(first.data(), 4, first.size(), f);
+					std::fclose(f);
+				}
+			}
 		}
 		float  lo = 1e30f, hi = -1e30f;
 		double sum = 0;
@@ -207,6 +259,10 @@ bool DumpBusy() {
 	if (frames.empty()) {
 		return false;
 	}
+	static const bool always = frames.contains(0);
+	if (always) {
+		return true;
+	}
 	static uint64_t last = 0, passes = 0, busy = 0;
 	static bool     active = false;
 	const auto&     counters = GetCounters();
@@ -225,8 +281,7 @@ bool DumpBusy() {
 }
 
 void DumpDrawImage(id<MTLTexture> texture) {
-	if (!g_pass.active || texture == nil || texture.width < 200 || texture.textureType != MTLTextureType2D ||
-	    !ImageBudget()) {
+	if (!g_pass.active || texture == nil || texture.width < 400 || !ImageBudget()) {
 		return;
 	}
 	for (const auto& at: g_pass.attachments) {
@@ -239,8 +294,7 @@ void DumpDrawImage(id<MTLTexture> texture) {
 }
 
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
-	if (texture == nil || texture.width < 200 || texture.textureType != MTLTextureType2D || !ImageBudget() ||
-	    (texture.usage & MTLTextureUsageShaderRead) == 0) {
+	if (texture == nil || texture.width < 400 || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
 		return;
 	}
 	g_images++;
@@ -273,7 +327,8 @@ void DumpPassBegin(MTLRenderPassDescriptor* descriptor) {
 	for (uint32_t i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor* a = descriptor.colorAttachments[i];
 		if (a.texture != nil) {
-			Attachment at {a.texture, static_cast<uint32_t>(a.level), static_cast<uint32_t>(a.slice),
+			const auto slice = a.texture.textureType == MTLTextureType3D ? a.depthPlane : a.slice;
+			Attachment at {a.texture, static_cast<uint32_t>(a.level), static_cast<uint32_t>(slice),
 			               a.loadAction, a.storeAction};
 			std::snprintf(at.name, sizeof(at.name), "c%u", i);
 			g_pass.attachments.push_back(at);
@@ -315,7 +370,7 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 			        static_cast<unsigned long>(at.texture.sampleCount), at.level, at.slice,
 			        static_cast<unsigned long>(at.load), static_cast<unsigned long>(at.store),
 			        (__bridge void*)at.texture, static_cast<unsigned long>(at.texture.usage));
-			if (at.texture.sampleCount > 1 || (at.texture.usage & MTLTextureUsageShaderRead) == 0) {
+			if (at.texture.sampleCount > 1 || at.texture.width < 200 || at.texture.height < 100) {
 				continue;
 			}
 			char name[64];

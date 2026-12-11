@@ -754,6 +754,12 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			add(" | t%zu %llx f%u %ux%u l%u-%u", i, static_cast<ULL>(t.Base40()),
 			    static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, t.BaseLevel(),
 			    t.LastLevel());
+			if (const auto& info = d.pixel_slot.prep.program->info.info; DumpBusy() && i < info.images.size()) {
+				auto       words = images[i].dwords;
+				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+				add(" -> %p pf%lu%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
+				    ref.null ? " NULL" : "");
+			}
 		}
 	}
 	PSM_LOG("%s", text);

@@ -2,6 +2,7 @@
 // The register rules are those of host_gpu/renderer/{colorRenderTarget,depthRenderTarget}.cpp.
 
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_dump.h"
 
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -753,6 +754,10 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 		return;
 	}
 	Fill fill {address, size, word_known, word};
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog metadata write 0x%llx+0x%llx word %d %08x meta %d", static_cast<unsigned long long>(address),
+		        static_cast<unsigned long long>(size), word_known ? 1 : 0, word, IsMetadataRange(address, size) ? 1 : 0);
+	}
 	if (!word_known && MetaPeek() && IsMetadataRange(address, size)) {
 		uint32_t   last = 0;
 		const bool same = LastFillWord(address, size, last);
@@ -1133,6 +1138,10 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 		g_armed--;
 	}
 	g_counters.meta_clears++;
+	if (DumpBusy()) [[unlikely]] {
+		PSM_LOG("cslog metadata clear taken 0x%llx kind %u word %08x", static_cast<unsigned long long>(meta.address),
+		        static_cast<unsigned>(meta.kind), word);
+	}
 	return true;
 }
 
