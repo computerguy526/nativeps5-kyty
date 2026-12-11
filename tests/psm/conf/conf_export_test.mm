@@ -363,5 +363,42 @@ PSM_TEST(image_clear_in_metadata_over_an_image) {
 	}
 }
 
+// The memory of an image's compression data is something else's once the image is read without any: what kernels write
+// there leaves the image alone.
+PSM_TEST(image_keeps_without_metadata) {
+	CONF_START();
+	const uint64_t a = Alloc(128 * 128 * 4, 65536), dcc = Alloc(4096, 4096), out = Alloc(N * N * 16, 256), again = Alloc(N * N * 16, 256);
+	std::memset(Host(dcc), 0xff, 4096);
+	CpuWrote(dcc, 4096);
+	const auto plain = TextureSharp(a, N, N, F8888_UNORM, 0x1b, 0xfacu);
+	auto       read  = plain;
+	read.w[6] |= (1u << 21u) | (1u << 22u) | static_cast<uint32_t>(((dcc >> 8u) & 0xffu) << 24u);
+	read.w[7] = static_cast<uint32_t>(dcc >> 16u);
+	Cmd        c;
+	const auto show = [&](const auto& sharp, uint64_t to) {
+		c.Cs(CONF_CS(cs_image_to_buffer), Words({W(sharp), W(BufferSharp(to, 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+	};
+	const auto store = [&] {
+		c.Cs(CONF_CS(cs_image_fill), Words({W(plain), W({0.5f, 0.5f, 0.5f, 0.5f})}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+	};
+	store();
+	show(read, out); // (its compression data is known from here)
+	for (int i = 0; i < 2; i++) {
+		store();
+		show(plain, again);
+		c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(dcc, 4, 1024, F32_UINT)), {0u, 0u, 0u, 0u, 1024u}}), 64, 1, 1, 1);
+		c.Dispatch(16, 1, 1);
+		c.Barrier();
+		show(plain, again);
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(again, N * N * 16);
+	for (const uint32_t at: {0u, N * N * 2u + 17u, N * N * 4u - 4u}) PSM_NEAR(HostAs<float>(again)[at], 0.5f, 0.01f);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

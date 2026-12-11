@@ -152,6 +152,8 @@ struct Entry {
 	uint8_t                            first_level = 0; // TextureRef::first_level
 	__unsafe_unretained id<MTLTexture> view    = nil; // owned by surface->views / the surface / null set
 	uint64_t                           resource_id = 0;
+	bool                               says_meta = false; // the T# says whether the image has compression, and where
+	uint64_t                           meta      = 0;
 };
 
 struct Pending {
@@ -753,6 +755,27 @@ bool NoteCompression(Surface& s, const uint32_t* words, const ViewUse& use, Colo
 	color.meta.size          = size.size;
 	color.meta.dcc_alpha_msb = s.meta_alpha_msb;
 	return true;
+}
+
+// The compression data a T# names; 0: none.
+uint64_t MetaAddressOf(const uint32_t* words, const ViewUse& use) {
+	if (use.r128) {
+		return 0;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	return t.MetaCompress() ? t.MetaAddr() << 8u : 0;
+}
+
+// What a T# that is about to be used says of its image's compression. One that reads the image without any means that
+// the memory where that data was is something else's now: what is written there clears nothing here.
+void NoteImageMeta(Surface& s, const uint32_t* words, const ViewUse& use) {
+	ColorAttachment color;
+	if (NoteCompression(s, words, use, color)) {
+		NoteClearableImage(s.texture, color);
+	} else if (!use.storage && !use.r128) {
+		ForgetClearableImage(s.texture);
+	}
 }
 
 void Upload(Surface& s) {
@@ -1842,9 +1865,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		// ResolveSurface can drop entries only through DropSurface, which it does not call.
 		id<MTLTexture> view = nil;
 		if (surface != nullptr) {
-			if (ColorAttachment color; NoteCompression(*surface, words, use, color)) {
-				NoteClearableImage(surface->texture, color);
-			}
+			NoteImageMeta(*surface, words, use);
 			EnsureCurrent(*surface);
 			view = surface->texture != nil ? ViewOf(*surface, w, use) : nil;
 		}
@@ -1854,6 +1875,8 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		entry->serial      = view != nil ? surface->serial : 0;
 		entry->resource_id = view != nil ? view.gpuResourceID._impl : 0;
 		entry->storage     = use.storage;
+		entry->meta        = MetaAddressOf(words, use);
+		entry->says_meta   = view != nil && !use.r128 && (entry->meta != 0 || !use.storage);
 		entry->shared      = shared;
 		entry->epoch       = g.registry_epoch;
 	} else {
@@ -1873,6 +1896,9 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		return NullRef(use);
 	}
 	auto& s = *entry->surface;
+	if (entry->says_meta && s.meta != entry->meta) {
+		NoteImageMeta(s, words, use); // (the last T# of it had other compression data, or none)
+	}
 	EnsureCurrent(s);
 	if (entry->serial != s.serial) {
 		// Renamed by EnsureCurrent: the view of the new texture.
