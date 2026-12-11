@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_order.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_query_batch.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -671,9 +672,20 @@ uint64_t FlipTick() noexcept {
 	return g_flip_tick.load(std::memory_order_relaxed);
 }
 
+static const Settings::FrameWords& FrameWordsNow() noexcept {
+	static const auto words = [] {
+		const char* flip_now = std::getenv("NPS5_PSM_FLIP_NOW");
+		const auto  w        = Settings::Frames(std::getenv("NPS5_PSM_FRAME_DONE"), flip_now, std::getenv("NPS5_PSM_NATIVE_MESH_INDIRECT"));
+		if (Settings::On(flip_now, false) && !w.flip_now) {
+			PSM_LOG("NPS5_PSM_FLIP_NOW=1 is left out: it needs NPS5_PSM_FRAME_DONE=1");
+		}
+		return w;
+	}();
+	return words;
+}
+
 bool FlipNow() noexcept {
-	static const bool on = EnvBool("NPS5_PSM_FLIP_NOW", false);
-	return on;
+	return FrameWordsNow().flip_now;
 }
 
 void BoundFrames() {
@@ -711,8 +723,7 @@ void NoteFlushHeld() noexcept {
 }
 
 bool FrameDoneWaits() noexcept {
-	static const bool on = EnvBool("NPS5_PSM_FRAME_DONE", EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3);
-	return on;
+	return FrameWordsNow().done;
 }
 
 uint64_t RecordedTick() noexcept {

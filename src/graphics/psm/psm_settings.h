@@ -181,6 +181,19 @@ void ApplyFast(Get&& get, Set&& set) {
 	}
 }
 
+// done: NPS5_PSM_FRAME_DONE=1, the game's end of a frame waits until the GPU is done with it (also where
+// NPS5_PSM_NATIVE_MESH_INDIRECT=3 or the next word asks for it). flip_now: NPS5_PSM_FLIP_NOW=1, the game hears of a flip
+// as soon as its frame is done. Never without the other one: what keeps a game from writing over a frame that the GPU
+// still reads may be that it hears of its frames late. NPS5_PSM_FRAME_DONE=0: neither.
+struct FrameWords {
+	bool done = false, flip_now = false;
+};
+[[nodiscard]] inline FrameWords Frames(const char* done, const char* flip_now, const char* mesh_indirect) {
+	const bool asked = On(flip_now, false);
+	const bool waits = On(done, asked || (IsSet(mesh_indirect) && std::strtoll(mesh_indirect, nullptr, 0) == 3));
+	return {waits, asked && waits};
+}
+
 // NPS5_PSM_PLAY=1: what a person plays with, in one word (off by default). Before ApplyFast.
 // Where the environment says nothing itself:
 inline constexpr Word PlayWords[] = {
@@ -190,8 +203,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_BINDLESS", "profile"}, // where the profile has KYTY_BINDLESS=1
     {"NPS5_PSM_LIST", "1"},           // the launcher's shader list
     {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
-    // Not NPS5_PSM_FLIP_NOW=1 (even motion, 0.8 ms more) without NPS5_PSM_FRAME_DONE=1: what keeps a game from writing
-    // over a frame that the GPU still reads may be that it hears of its frames late.
+    {"NPS5_PSM_FRAME_DONE", "1"},     // the game does not write over a frame that the GPU still reads
 };
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {
@@ -203,14 +215,12 @@ struct PlayTitle {
 	const char*           id;
 	std::span<const Word> words;
 };
-inline constexpr Word PlayVideoInset[] = {{"NPS5_PSM_FRAME_DONE", "1"}}; // a picture in the picture, made beside the frame
 inline constexpr Word PlayVirtualTextures[] = {
-    {"NPS5_PSM_FRAME_DONE", "1"},
     {"NPS5_PSM_BLOCK_VIEWS", "1"}, // texture pages that a kernel writes as plain words
     {"KYTY_BACK_ADDRESS_BASES", "1"},
     {"KYTY_BACK_ADDRESS_BASES_GFX", "1"},
 };
-inline constexpr PlayTitle PlayTitles[] = {{"PPSA01325", PlayVideoInset}, {"PPSA07631", PlayVirtualTextures}};
+inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}};
 
 // get, set: as ApplyFast. Whether the word is on.
 template <typename Get, typename Set>

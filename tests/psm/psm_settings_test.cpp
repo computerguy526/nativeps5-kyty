@@ -140,6 +140,21 @@ PSM_TEST(fast_sets_what_nobody_set) {
 	PSM_CHECK(env["NPS5_PSM_DEPTH_FEEDBACK"] == "1");
 }
 
+PSM_TEST(flips_are_not_told_at_once_without_the_wait_for_the_frame) {
+	const auto is = [](const FrameWords& w, bool done, bool flip_now) { return w.done == done && w.flip_now == flip_now; };
+	PSM_CHECK(is(Frames(nullptr, nullptr, nullptr), false, false));
+	PSM_CHECK(is(Frames("1", nullptr, nullptr), true, false));
+	PSM_CHECK(is(Frames("1", "1", nullptr), true, true));
+	PSM_CHECK(is(Frames(nullptr, "1", nullptr), true, true)); // turns it on
+	PSM_CHECK(is(Frames("", "1", "0"), true, true));
+	PSM_CHECK(is(Frames("0", "1", nullptr), false, false)); // is left out
+	PSM_CHECK(is(Frames("0", "1", "3"), false, false));
+	PSM_CHECK(is(Frames(nullptr, "0", "3"), true, false));
+	PSM_CHECK(is(Frames(nullptr, nullptr, "3"), true, false));
+	PSM_CHECK(is(Frames("0", nullptr, "3"), false, false));
+	PSM_CHECK(is(Frames(nullptr, nullptr, "0"), false, false));
+}
+
 PSM_TEST(play_is_one_word) {
 	std::map<std::string, std::string> env;
 	const auto get = [&](const char* name) -> const char* {
@@ -172,7 +187,9 @@ PSM_TEST(play_is_one_word) {
 		PSM_CHECK(env["KYTY_BACK_ADDRESS_BASES"] == "1" && env["KYTY_BACK_ADDRESS_BASES_GFX"] == "64");
 	}
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}}));
-	PSM_CHECK(!env.contains("NPS5_PSM_FRAME_DONE") && !env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
+	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && !env.contains("NPS5_PSM_FLIP_NOW"));
+	PSM_CHECK(!env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}}) && env["NPS5_PSM_FRAME_DONE"] == "0");
 	// Even frames at the profile's rate.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "30"}}) && env["NPS5_PSM_PACING"] == "1");
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_PACER", "0"}}) && !env.contains("NPS5_PSM_PACING"));
