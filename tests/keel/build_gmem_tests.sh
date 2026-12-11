@@ -9,5 +9,7 @@ for t in Ranges Watch Shadow; do
   clang++ $FLAGS "$TREE/tests/keel/KeelGmem${t}Tests.cpp" "$TREE/src/keel/gmem/gmem.cpp" -o "$OUT/gmem_${t}_tests" &
 done
 clang++ $FLAGS -fobjc-arc "$TREE/tests/keel/KeelGmemArenaTests.mm" "$TREE/src/keel/gmem/gmem.cpp" -framework Metal -framework Foundation -o "$OUT/gmem_arena_tests" &
+clang++ $FLAGS -std=c++20 -fobjc-arc -I"$TREE/src" "$TREE/tests/keel/KeelSegPtrTests.mm" "$TREE/src/graphics/psm/psm_segptr.cpp" -framework Metal -framework Foundation -o "$OUT/segptr_tests" &
 wait
+"$OUT/segptr_tests"
 for t in Ranges Watch Shadow arena; do "$OUT/gmem_${t}_tests"; done
