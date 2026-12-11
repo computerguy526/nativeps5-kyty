@@ -4,6 +4,7 @@
 // is another one. Own process: the words are read once.
 #include "conf/conf_case.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
@@ -158,10 +159,19 @@ PSM_TEST(loops_that_ran_out_are_counted) {
 	};
 	if (ThreadsOut(none) != 0) say("small dispatches", none);
 	PSM_CHECK(right >= 2 && right < 64 && right_gpu == right); // (NPS5_PSM_BOUNDS alone bounds them, whoever knows the size)
-	// Every thread whose result is another one ran out; one a group may have come to its end with the last of its budget.
-	const uint64_t wrong = 16ull * (64 - right), first = ThreadsOut(some), second = ThreadsOut(more);
-	if (first < wrong || first > wrong + 16) say("large dispatch", some);
-	if (second < 2 * wrong || second > 2 * wrong + 32) say("large dispatch, the GPU's size", more);
+	// Every thread whose result is another one ran out; one a group may have come to its end with the last of its budget. (A
+	// thread of the GPU may be two of the program's, i and i + 32, and goes on as long as either.)
+	const uint64_t first = ThreadsOut(some), second = ThreadsOut(more);
+	const auto     fits  = [&](uint64_t n, uint64_t dispatches) {
+		for (const uint64_t in_group: {64, 32}) {
+			const uint64_t out_of_them = dispatches * 16 * std::min<uint64_t>(in_group, 64 - right);
+			if (n >= out_of_them && n <= out_of_them + dispatches * 16) return true;
+		}
+		return false;
+	};
+	const std::string seen = " (right in a group: " + std::to_string(right) + ")";
+	if (!fits(first, 1)) say("large dispatch", some + seen);
+	if (!fits(second, 2) || second != 2 * first) say("large dispatch, the GPU's size", more + seen);
 	if (some.find(" in 1 of ") == std::string::npos) say("one kernel", some);
 	if (kernel.find(" RAN OUT: threads ") == std::string::npos) say("its name", kernel);
 }
