@@ -28,6 +28,7 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -822,6 +823,29 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	}
 	Guard::NoteShader(program->info.shader_hash);
 	const bool unknown = bindings.unknown_access || module.refl.uses_bda || module.refl.uses_bindless || bindings.shares_memory;
+	// In the middle of a render pass that has no use for what it makes: behind the pass (Sync::HoldDispatch).
+	if (Sync::MayHoldDispatch() && !unknown && !gpu_counts && !timed && !bindings.reads_pointers && bindings.tick == Sync::CurrentTick() &&
+	    !Fills::DispatchActive() && !DumpBusy()) {
+		std::array<uint32_t, ShaderRecompiler::IR::PushData::DwordCount> push {};
+		const bool pushes = module.refl.uses_push;
+		if (pushes) {
+			PackPush(bindings, push.data());
+		}
+		Sync::HoldDispatch([held = bindings, state = pipeline->state, group = pipeline->group,
+		                    groups = MTLSizeMake(counts[0], counts[1], counts[2]), push, pushes](id<MTLComputeCommandEncoder> encoder) {
+			[encoder setComputePipelineState:state];
+			ApplyStage(encoder, EncoderStage::Compute, held);
+			if (pushes) {
+				[encoder setBytes:push.data() length:push.size() * sizeof(uint32_t) atIndex:PushBufferIndex];
+			}
+			[encoder dispatchThreadgroups:groups threadsPerThreadgroup:group];
+		});
+		g_stats.dispatches++;
+		if (!pictures.empty()) {
+			NotePictures(pictures);
+		}
+		return;
+	}
 	Sync::PlanDispatch({.strict         = unknown || gpu_counts || timed || bindings.writes_images,
 	                    .reads_anywhere = bindings.reads_pointers,
 	                    .images         = bindings.has_images,

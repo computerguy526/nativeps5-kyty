@@ -796,6 +796,9 @@ id<MTLCommandBuffer> CommandBuffer() {
 
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor) {
 	CheckOwner("BeginRenderPass");
+	if (Sync::HoldsDispatches()) [[unlikely]] { // they waited for the pass before
+		(void)ComputeEncoder();
+	}
 	EndComputeBlit();
 	if (g.render != nil) {
 		EndRenderPass();
@@ -887,6 +890,9 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 	if (g.blit != nil) {
 		return g.blit;
 	}
+	if (Sync::HoldsDispatches()) [[unlikely]] {
+		(void)ComputeEncoder();
+	}
 	if (PassOpen()) {
 		EndPass(EndReason::Blit);
 	}
@@ -905,6 +911,9 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 void EndEncoders() {
 	if (PassOpen()) {
 		EndPass(EndReason::Commit);
+	}
+	if (Sync::HoldsDispatches()) [[unlikely]] {
+		(void)ComputeEncoder();
 	}
 	EndRenderPass();
 	EndComputeBlit();

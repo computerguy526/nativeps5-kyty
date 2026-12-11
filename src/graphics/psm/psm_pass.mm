@@ -928,6 +928,7 @@ void NoteSampled(id<MTLTexture> base) {
 	}
 	MaterializePendingClear(base);
 	MaterializeSurfaceFill(base);
+	Sync::NoteImage((__bridge const void*)base, false);
 	if (g_sampled_count < 32) {
 		g_sampled[g_sampled_count++] = base;
 	}

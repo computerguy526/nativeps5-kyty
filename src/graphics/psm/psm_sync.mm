@@ -62,7 +62,7 @@ struct AtomicStats {
 	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, query_clears {0}, gpu_ns {0}, cb_errors {0},
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
-	    loose_older {0}, loose_newest {0};
+	    loose_older {0}, loose_newest {0}, dispatches_held {0};
 	std::array<std::atomic<uint64_t>, N<VertexWhy>()> order_why {};
 };
 
@@ -195,6 +195,17 @@ struct State {
 		uint32_t      dwords = 0, value = 0;
 	};
 	std::vector<SmallFill> small_fills;
+
+	// NPS5_PSM_HOLD_DISPATCH: the dispatches that wait for the open pass to end, with the ranges and images they use
+	// (held_*); and those of the one that is being resolved (plan_*, while `plans`).
+	struct ImageUse {
+		const void* image = nullptr;
+		bool        write = false;
+	};
+	bool                  hold = false, plans = false;
+	std::vector<std::function<void(id<MTLComputeCommandEncoder>)>> held;
+	std::vector<Range>    held_ranges, plan_ranges;
+	std::vector<ImageUse> held_images, plan_images;
 
 	std::atomic<uint64_t> activity {0}; // the command processor's and the draw stage's
 	ReadPages   read_pages;
@@ -379,7 +390,8 @@ void Initialize() {
 	s.concurrent       = EnvInt("NPS5_PSM_CONCURRENT", 0) != 0;
 	s.concurrent_turns = EnvInt("NPS5_PSM_CONCURRENT", 0) == 2;
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
-	s.sync_all       = EnvBool("NPS5_PSM_SYNC_ALL", false);
+	s.hold           = EnvBool("NPS5_PSM_HOLD_DISPATCH", false);
+	s.sync_all      = EnvBool("NPS5_PSM_SYNC_ALL", false);
 	s.vertex_turns   = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 2;
 	s.vertex_precise = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 1;
 	if (const auto mode = EnvInt("NPS5_PSM_VERTEX_WAIT", 0); mode == 3 || mode == 4) {
@@ -514,7 +526,7 @@ bool DeviceLost() noexcept {
 
 uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	auto&      s    = S();
-	if (!s.small_fills.empty()) {
+	if (!s.small_fills.empty() || !s.held.empty()) {
 		// The encoders ended: one of our own for them.
 		id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
 		OnComputeEncoderBegin(encoder);
@@ -929,6 +941,7 @@ void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder) {
 }
 
 static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder);
+static void EncodeHeld(id<MTLComputeCommandEncoder> encoder);
 
 void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
 	auto& s = S();
@@ -953,6 +966,9 @@ void OnComputeEncoderBegin(id<MTLComputeCommandEncoder> encoder) {
 	}
 	if (const auto loose = TakeLooseFence(); loose != nil) {
 		[encoder waitForFence:loose];
+	}
+	if (!s.held.empty()) { // (before the fills: one of those may be a label behind them)
+		EncodeHeld(encoder);
 	}
 	if (!s.small_fills.empty()) {
 		EncodeSmallFills(encoder);
@@ -1027,10 +1043,64 @@ void BeginDispatchRanges() noexcept {
 	auto& s = S();
 	s.dispatch_ranges.clear();
 	s.collects = s.concurrent || s.reads != nullptr;
+	s.plan_ranges.clear();
+	s.plan_images.clear();
+	s.plans = s.hold && s.pass_open && !s.collects;
+}
+
+bool MayHoldDispatch() noexcept {
+	const auto& s = S();
+	return s.plans && s.pass_open && s.held.size() < 16;
+}
+
+bool HoldsDispatches() noexcept {
+	return !S().held.empty();
+}
+
+// Whether a held dispatch comes into the way of somebody who reads (or writes) the range.
+static bool HeldTouches(uint64_t begin, uint64_t end, bool write) noexcept {
+	const auto& ranges = S().held_ranges;
+	return std::ranges::any_of(ranges, [&](const Range& r) { return (write || r.write) && begin < r.end && r.begin < end; });
+}
+
+bool HeldWrites(uint64_t address, uint64_t size) noexcept {
+	return HeldTouches(address, address + size, false);
+}
+
+void NoteImage(const void* image, bool write) {
+	auto& s = S();
+	if (!s.held.empty() && std::ranges::any_of(s.held_images, [&](const auto& i) { return i.image == image && (write || i.write); })) {
+		(void)ComputeEncoder(); // ends the open pass; the held ones go first
+	}
+	if (s.plans) {
+		s.plan_images.push_back({image, write});
+	}
+}
+
+void HoldDispatch(std::function<void(id<MTLComputeCommandEncoder>)> encode) {
+	auto& s = S();
+	s.held.push_back(std::move(encode));
+	s.held_ranges.insert(s.held_ranges.end(), s.plan_ranges.begin(), s.plan_ranges.end());
+	s.held_images.insert(s.held_images.end(), s.plan_images.begin(), s.plan_images.end());
+	s.plans = false;
+	s.activity.fetch_add(1, std::memory_order_relaxed);
+	s.stats.dispatches_held.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void EncodeHeld(id<MTLComputeCommandEncoder> encoder) {
+	auto&      s    = S();
+	const auto held = std::exchange(s.held, {});
+	s.held_ranges.clear();
+	s.held_images.clear();
+	for (const auto& encode: held) {
+		BeforeDispatch(encoder, true);
+		encode(encoder);
+	}
 }
 
 void EndDispatchRanges() noexcept {
 	auto& s = S();
+	s.plans = false;
 	if (std::exchange(s.collects, false)) { // it was left out
 		s.dispatch_ranges.clear();
 	}
@@ -2077,8 +2147,12 @@ void ReleaseGds(const uint8_t* data) noexcept {
 void NoteGpuRead(uint64_t address, uint64_t size) {
 	CheckOwner("NoteGpuRead");
 	auto& s = S();
-	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
+	if ((!s.small_fills.empty() && SmallFillPending(address, size)) ||
+	    (!s.held.empty() && HeldTouches(address, address + size, false))) {
 		(void)ComputeEncoder(); // ends the open pass; the fills go first
+	}
+	if (s.plans) {
+		s.plan_ranges.push_back({address, address + size, false});
 	}
 	const auto tick = static_cast<uint32_t>(CurrentTick());
 	s.activity.fetch_add(1, std::memory_order_relaxed);
@@ -2103,8 +2177,12 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 void NoteGpuWrite(uint64_t address, uint64_t size) {
 	CheckOwner("NoteGpuWrite");
 	auto& s = S();
-	if (!s.small_fills.empty() && SmallFillPending(address, size)) {
+	if ((!s.small_fills.empty() && SmallFillPending(address, size)) ||
+	    (!s.held.empty() && HeldTouches(address, address + size, true))) {
 		(void)ComputeEncoder();
+	}
+	if (s.plans) {
+		s.plan_ranges.push_back({address, address + size, true});
 	}
 	Memory::MarkGpuWritten(address, size);
 	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
@@ -2166,6 +2244,7 @@ Stats GetStats() noexcept {
 	r.loose_none       = a.loose_none.load();
 	r.loose_older      = a.loose_older.load();
 	r.loose_newest     = a.loose_newest.load();
+	r.dispatches_held  = a.dispatches_held.load();
 	for (int i = 0; i < N<VertexWhy>(); i++) r.order_why[i] = a.order_why[i].load();
 	return r;
 }
@@ -2227,6 +2306,9 @@ int FormatStats(char* out, int size) {
 	add(" | fill %llu/%llu/%llu", static_cast<unsigned long long>(now.fills_cpu - old.fills_cpu),
 	    static_cast<unsigned long long>(now.fills_gpu - old.fills_gpu),
 	    static_cast<unsigned long long>(now.fills_held - old.fills_held));
+	if (const auto n = now.dispatches_held - old.dispatches_held; n != 0) {
+		add(" held-cs %llu", static_cast<unsigned long long>(n));
+	}
 	add(" label %llu wd-cpu %llu", static_cast<unsigned long long>(now.label_fills - old.label_fills),
 	    static_cast<unsigned long long>(now.writes_cpu - old.writes_cpu));
 	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
