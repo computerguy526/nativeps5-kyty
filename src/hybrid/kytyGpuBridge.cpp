@@ -795,9 +795,18 @@ void KeelGmemStart() {
 		keel_gmem_shadow_defer(true);
 		g_keel_gmem_poll_stop.store(false);
 		g_keel_gmem_poll = std::thread([] {
+			uint64_t last_line_checks = 0;
+			int      ticks            = 0;
 			while (!g_keel_gmem_poll_stop.load(std::memory_order_acquire)) {
 				keel_gmem_shadow_poll();
 				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				// A run is usually ended by a signal (no shutdown): the counters go out every 10 s while they change; the last line wins.
+				if (++ticks % 200 == 0 && keel_gmem_shadow_checks() != last_line_checks) {
+					last_line_checks = keel_gmem_shadow_checks();
+					std::fprintf(stderr, "[keel-shadow] gmem: %llu compared, %llu mismatches\n",
+					             static_cast<unsigned long long>(last_line_checks),
+					             static_cast<unsigned long long>(keel_gmem_shadow_mismatches()));
+				}
 			}
 		});
 	}
