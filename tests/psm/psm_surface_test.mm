@@ -929,7 +929,7 @@ PSM_TEST(rewritten_targets_leave) {
 	Memory::StoreTo(a.address, 4u << 20u); // every page
 	Memory::StoreTo(b.address, 2u << 20u); // half of the pages
 	PSM_EQ(wait(), uint64_t {1});
-	PSM_CHECK(FindSurface(a.address) != nil && FindSurface(b.address) != nil);
+	PSM_CHECK(FindSurface(a.address) == nil && FindSurface(b.address) != nil);
 	bool fresh = false;
 	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh); // its next use is like its first
 	TextureTargetRewrittenForTest(false);
