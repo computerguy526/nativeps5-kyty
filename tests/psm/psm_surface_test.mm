@@ -44,6 +44,16 @@ namespace Common {
 
 namespace Libs::Graphics::Psm {
 void NoteClearableImage(id<MTLTexture>, const ColorAttachment&) {}
+void ForgetClearableImage(id<MTLTexture>) {}
+bool AnyMetaClearPending() {
+	return false;
+}
+bool MetaClearPending(const SurfaceMeta&, uint32_t, uint32_t) {
+	return false;
+}
+bool MetaClearNamesColour(const SurfaceMeta&) {
+	return false;
+}
 bool LastMetadataFill(uint64_t, uint64_t, uint32_t&) {
 	return false;
 }
