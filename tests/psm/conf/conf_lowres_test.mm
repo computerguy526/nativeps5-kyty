@@ -152,4 +152,7 @@ PSM_TEST(lowres_depth_by_a_kernel_memory_reused) {
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
-int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
+int main(int argc, char** argv) {
+	setenv("NPS5_PSM_DEPTH_FROM_IMAGE", "1", 0); // off by default; the library reads it once
+	return Conf::RunMain(argc, argv, Body);
+}

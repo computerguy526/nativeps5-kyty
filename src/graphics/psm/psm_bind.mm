@@ -177,7 +177,8 @@ struct Resolver {
 					        dispatch->groups[1], dispatch->groups[2], index, descriptor.Stride(),
 					        descriptor.NumRecords());
 				}
-				if (!dispatch->fill && !uniform && ReadsMetadata(ref.size)) {
+				static const bool copies = EnvBool("NPS5_PSM_META_COPY", false);
+				if (copies && !dispatch->fill && !uniform && ReadsMetadata(ref.size)) {
 					NoteMetadataWrite(base, ref.size, true, 0xffffffffu); // a copy: no clear, and none pending
 				} else {
 					NoteMetadataWrite(base, ref.size, dispatch->fill || uniform,
@@ -195,7 +196,8 @@ struct Resolver {
 	}
 
 	// Whether the stage reads metadata of about `size` bytes: what it writes to other metadata is a
-	// copy or a conversion of that, not a clear (Kyty's rule: UpdateComputeMetaClears).
+	// copy or a conversion of that, not a clear (Kyty's rule: UpdateComputeMetaClears). With
+	// NPS5_PSM_META_COPY=1; off by default.
 	[[nodiscard]] bool ReadsMetadata(uint64_t size) const {
 		for (size_t i = 0; i < info.info.buffers.size(); i++) {
 			if (info.info.buffers[i].written) {
