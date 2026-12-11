@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
@@ -69,6 +70,9 @@ __unsafe_unretained id<MTLTexture> g_sampled[32];
 uint32_t                           g_sampled_count = 0;
 uint64_t     g_serial         = 0;
 uint64_t     g_last_key       = 0; // TargetsKey of the pass begun before (pass prediction)
+EndReason    g_last_reason    = EndReason::Other; // why it ended
+// NoteVertexSplit: TargetsKey -> the present until which such a pass waits from its start.
+std::unordered_map<uint64_t, uint64_t> g_vertex_waits;
 
 // NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
 bool MergeSubset() {
@@ -602,11 +606,24 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	// The same targets come back several times a frame; the pass before tells them apart.
 	const auto targets   = TargetsKey(pass);
 	const auto key       = targets ^ (g_last_key * 0x9e3779b97f4a7c15ull);
+	const bool again     = targets == g_last_key;
 	g_last_key           = targets;
 	static PassInfo planned;
 	const bool predicted = PredictPass(pass, key, planned);
 	g_sampled_count      = 0;
-	if (!Begin(predicted ? planned : pass)) {
+	if (!g_vertex_waits.empty()) [[unlikely]] {
+		if (const auto it = g_vertex_waits.find(targets);
+		    it != g_vertex_waits.end() && it->second > GetCounters().presents.load(std::memory_order_relaxed)) {
+			Sync::AskVertexWait();
+		}
+	}
+	const auto loaded = g_counters.load_bytes;
+	const bool begun  = Begin(predicted ? planned : pass);
+	if (again) {
+		g_counters.again[static_cast<int>(g_last_reason)]++;
+		g_counters.again_bytes += g_counters.load_bytes - loaded;
+	}
+	if (!begun) {
 		g_pass = {};
 		return g_pass.active;
 	}
@@ -632,6 +649,7 @@ void EndPass(EndReason reason) {
 		g_pending_reason = EndReason::Other;
 	}
 	g_counters.ends[static_cast<int>(reason)]++;
+	g_last_reason = reason;
 	if (PassLog()) [[unlikely]] {
 		LogPass(kEndNames[static_cast<int>(reason)]);
 	}
@@ -644,6 +662,13 @@ void EndPass(EndReason reason) {
 		follow.misses++;
 	}
 	g_pass = {};
+}
+
+void NoteVertexSplit(const PassInfo& pass) {
+	if (g_vertex_waits.size() > 256) {
+		g_vertex_waits.clear();
+	}
+	g_vertex_waits[TargetsKey(pass)] = GetCounters().presents.load(std::memory_order_relaxed) + 60;
 }
 
 void NoteEndReason(EndReason reason) {
@@ -756,6 +781,13 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	       per(now.store_bytes, last.store_bytes) / 1048576.0, per(now.loads, last.loads),
 	       per(now.clears, last.clears), per(now.dont_care, last.dont_care),
 	       per(now.unstored, last.unstored));
+	append(" again %.1f MiB (", per(now.again_bytes, last.again_bytes) / 1048576.0);
+	for (int i = 0; i < static_cast<int>(EndReason::Count); i++) {
+		if (now.again[i] != last.again[i]) {
+			append(" %s %.1f", kEndNames[i], per(now.again[i], last.again[i]));
+		}
+	}
+	append(")");
 	if (now.no_target_draws != last.no_target_draws) {
 		append(" no targets: %.1f passes %.1f draws", per(now.no_target_passes, last.no_target_passes),
 		       per(now.no_target_draws, last.no_target_draws));

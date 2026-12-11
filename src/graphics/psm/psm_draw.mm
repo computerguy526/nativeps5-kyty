@@ -1579,6 +1579,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	// The pass.
 	profile.Mark(Lap::Pipeline);
+	// A vertex stage that samples what an earlier pass drew: its pass has to wait for that one.
+	if (vertex_bind.reads_images && Sync::VertexSamples(vertex_bind.images_mark)) {
+		NoteVertexSplit(pass);
+		EndPass(EndReason::Barrier);
+	}
 	const auto&                 active  = BeginOrContinue(pass);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
 	profile.Mark(Lap::Pass);

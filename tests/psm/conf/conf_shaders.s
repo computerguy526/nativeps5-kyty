@@ -76,6 +76,13 @@
 	exp param0 v12, v13, v14, v15
 	s_endpgm
 
+//@ vs_fetch   s[8:15] T#: the position of vertex i is the texel (i, 0)
+	v_mov_b32_e32 v6, 0
+	image_load v[0:3], v[5:6], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+	exp pos0 v0, v1, v2, v3 done
+	exp param0 v0, v1, v2, v3
+	s_endpgm
+
 //@ vs_full   full-screen triangle from the vertex index, s8 = depth: attr = uv
 	v_and_b32_e32 v0, 1, v5
 	v_and_b32_e32 v1, 2, v5

@@ -53,6 +53,9 @@ bool                               g_next_fresh = false;
 } // namespace
 
 void Unsupported(const char*) {}
+namespace Sync {
+void AskVertexWait() noexcept {}
+} // namespace Sync
 namespace Memory {
 uint32_t g_guest_word = 0xffffffffu; // what every guest dword reads as
 bool     Read(uint64_t, void* out, uint64_t size) {

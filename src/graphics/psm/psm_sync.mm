@@ -60,7 +60,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
 	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, gpu_ns {0}, cb_errors {0},
-	    ptr_reads {0}, ptr_ticks {0};
+	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -136,6 +136,11 @@ struct State {
 	bool*        mirror_pass        = nullptr;
 	uint64_t*    mirror_pass_serial = nullptr;
 	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
+	// NPS5_PSM_VERTEX_WAIT=1: the encoder up to which vertex stages are behind everything; whether the
+	// next / the open pass waits for all earlier ones.
+	bool         vertex_precise = false;
+	uint64_t     vertex_ordered = 0;
+	bool         vertex_wait_next = false, pass_waits = false;
 	bool         fences     = true;
 	bool         sync_all   = false; // diagnosis: every stage of an encoder waits for all earlier ones
 	bool         serial     = false; // diagnosis: every flush waits for the GPU
@@ -353,6 +358,7 @@ void Initialize() {
 	s.concurrent     = EnvBool("NPS5_PSM_CONCURRENT", false);
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
 	s.sync_all       = EnvBool("NPS5_PSM_SYNC_ALL", false);
+	s.vertex_precise = EnvBool("NPS5_PSM_VERTEX_WAIT", false);
 	s.serial         = EnvBool("NPS5_PSM_SERIAL", false);
 	id<MTLDevice> device = Device();
 	s.fence_all       = [device newFence];
@@ -715,9 +721,13 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 		*s.mirror_pass        = true;
 		*s.mirror_pass_serial = s.encoder_serial;
 	}
+	const bool all     = s.sync_all || std::exchange(s.vertex_wait_next, false) ||
+	                 (!s.vertex_precise && s.vertex_images_until > CurrentTick());
+	s.pass_waits       = all;
 	if (!s.fences || s.fence_all == nil) {
 		return;
 	}
+	s.stats.vertex_waits.fetch_add(all ? 1u : 0u, std::memory_order_relaxed);
 	constexpr auto geometry = MTLRenderStageVertex | MTLRenderStageMesh | MTLRenderStageObject;
 	if (s.track) {
 		// Render targets and storage images are declared per encoder (useResource): Metal orders
@@ -728,7 +738,6 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 		return;
 	}
 	if (s.all_valid) {
-		const bool all = s.sync_all || s.vertex_images_until > CurrentTick();
 		[encoder waitForFence:s.fence_all
 		         beforeStages:all ? (geometry | MTLRenderStageFragment) : MTLRenderStageFragment];
 	}
@@ -750,7 +759,9 @@ void OnRenderEncoderEnd(id<MTLRenderCommandEncoder> encoder) {
 	s.all_valid = true;
 	if (s.pass_writes) {
 		[encoder updateFence:s.fence_mem afterStages:MTLRenderStageFragment];
-		s.mem_valid = true;
+		s.mem_valid      = true;
+		s.vertex_ordered = s.encoder_serial;
+		s.stats.memory_passes.fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
@@ -776,13 +787,15 @@ void OnComputeEncoderEnd(id<MTLComputeCommandEncoder> encoder) {
 	if (s.fences && s.fence_all != nil) {
 		[encoder updateFence:s.fence_all];
 		[encoder updateFence:s.fence_mem];
-		s.all_valid = true;
-		s.mem_valid = true;
+		s.all_valid      = true;
+		s.mem_valid      = true;
+		s.vertex_ordered = s.encoder_serial;
 	}
 }
 
 void OnBlitEncoderBegin(id<MTLBlitCommandEncoder> encoder) {
 	auto& s = S();
+	s.encoder_serial++;
 	if (s.fences && s.all_valid) {
 		[encoder waitForFence:s.fence_all];
 	}
@@ -793,8 +806,9 @@ void OnBlitEncoderEnd(id<MTLBlitCommandEncoder> encoder) {
 	if (s.fences && s.fence_all != nil) {
 		[encoder updateFence:s.fence_all];
 		[encoder updateFence:s.fence_mem];
-		s.all_valid = true;
-		s.mem_valid = true;
+		s.all_valid      = true;
+		s.mem_valid      = true;
+		s.vertex_ordered = s.encoder_serial;
 	}
 }
 
@@ -820,6 +834,33 @@ void NotePassWritesMemory() {
 void NoteVertexReadsImages() {
 	// Sticky for a while: the pass that samples is already open, its successors get the wait.
 	S().vertex_images_until = CurrentTick() + 120;
+}
+
+uint64_t ImageWriteMark() noexcept {
+	// The encoder that writes it may not have begun yet.
+	return S().encoder_serial + 1u;
+}
+
+bool VertexSamples(uint64_t mark) noexcept {
+	auto& s = S();
+	s.stats.vertex_samples.fetch_add(1, std::memory_order_relaxed);
+	if (mark <= s.vertex_ordered) {
+		return false;
+	}
+	s.stats.vertex_needs.fetch_add(1, std::memory_order_relaxed);
+	if (!s.vertex_precise || (s.pass_open && s.pass_waits)) {
+		return false;
+	}
+	s.vertex_wait_next = true;
+	return s.pass_open;
+}
+
+void AskVertexWait() noexcept {
+	S().vertex_wait_next = true;
+}
+
+bool PreciseVertexWaits() noexcept {
+	return S().vertex_precise;
 }
 
 void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {
@@ -1352,6 +1393,10 @@ Stats GetStats() noexcept {
 	r.cb_errors       = a.cb_errors.load();
 	r.ptr_reads       = a.ptr_reads.load();
 	r.ptr_ticks       = a.ptr_ticks.load();
+	r.vertex_waits    = a.vertex_waits.load();
+	r.memory_passes   = a.memory_passes.load();
+	r.vertex_samples  = a.vertex_samples.load();
+	r.vertex_needs    = a.vertex_needs.load();
 	return r;
 }
 
@@ -1419,6 +1464,11 @@ int FormatStats(char* out, int size) {
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
 	add(" ptr %llu/%llu", static_cast<unsigned long long>(now.ptr_reads - old.ptr_reads),
 	    static_cast<unsigned long long>(now.ptr_ticks - old.ptr_ticks));
+	add(" vertex waits %llu mem passes %llu samples %llu/%llu",
+	    static_cast<unsigned long long>(now.vertex_waits - old.vertex_waits),
+	    static_cast<unsigned long long>(now.memory_passes - old.memory_passes),
+	    static_cast<unsigned long long>(now.vertex_samples - old.vertex_samples),
+	    static_cast<unsigned long long>(now.vertex_needs - old.vertex_needs));
 	if (now.cb_errors != 0) {
 		add(" | CB ERRORS %llu", static_cast<unsigned long long>(now.cb_errors));
 	}

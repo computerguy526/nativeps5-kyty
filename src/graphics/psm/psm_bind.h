@@ -44,6 +44,7 @@ struct StageBindings {
 	// What the stage touches (psm_sync hazards).
 	bool writes_memory = false; // buffer or image stores/atomics
 	bool reads_images  = false; // images the GPU writes (targets, storage images)
+	uint64_t images_mark = 0;   // the newest of those writes (Sync::VertexSamples)
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
 	bool counts_levels  = false; // into the mip statistics of this point of the stream (psm_lodstats.h)
 	uint32_t null_buffers = 0, unsupported = 0;

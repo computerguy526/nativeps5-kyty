@@ -268,6 +268,7 @@ struct Resolver {
 			}
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
+				out.images_mark  = std::max(out.images_mark, ref.mark);
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
 			}
 			if (Sync::TrackImages() && ref.target && ref.base != nil) {
@@ -348,6 +349,7 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 	out.bindless = table;
 	for (id<MTLTexture> base: targets) {
 		out.reads_images = true;
+		out.images_mark  = UINT64_MAX; // not known
 		NoteSampled(base);
 		if (Sync::TrackImages()) {
 			out.gpu_images.emplace_back(base, MTLResourceUsageRead);
@@ -378,6 +380,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.args           = nil;
 	out.args_offset    = 0;
 	out.reads_images   = false;
+	out.images_mark    = 0;
 	out.null_buffers   = 0;
 	out.unsupported    = 0;
 	out.unknown_access = false;

@@ -87,6 +87,7 @@ struct Surface {
 	bool     gpu_written = false; // the texture is newer than guest memory
 	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
+	uint64_t write_mark   = 0;    // Sync::ImageWriteMark of the last one
 	uint64_t write_frame  = 0;
 	uint64_t acquired     = 0;    // order of AcquireTarget
 	uint64_t version      = 0;    // Memory::Version of the bytes in `texture`
@@ -1523,6 +1524,7 @@ void NoteWritten(Surface& s) {
 	s.gpu_written  = true;
 	s.memory_newer = false;
 	s.write_serial = g.next_write++;
+	s.write_mark   = Sync::ImageWriteMark();
 	const auto tick = Sync::CurrentTick();
 	if (s.write_frame != g.frame || s.version == 0) {
 		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
@@ -1666,6 +1668,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.base        = s.texture;
 	ref.version     = entry->serial;
 	ref.target      = s.target;
+	ref.mark        = s.write_mark;
 	ref.first_level = entry->first_level;
 	ref.stable      = !s.target && s.mirror_uid == 0 && !entry->shared;
 	ref.surface     = &s;

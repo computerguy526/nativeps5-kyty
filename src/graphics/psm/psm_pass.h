@@ -69,6 +69,9 @@ void EndPass(EndReason reason);
 void NoteEndReason(EndReason reason);
 [[nodiscard]] bool PassOpen();
 [[nodiscard]] uint64_t PassSerial(); // 0: none open
+// The open pass is ended because a draw of `pass` needs one whose vertex stages wait
+// (Sync::VertexSamples): for a while such a pass waits from its start.
+void NoteVertexSplit(const PassInfo& pass);
 // Nothing to do today (BeginOrContinue already marked the draw's targets as written).
 void NoteDrawEncoded(const PassInfo& pass);
 
@@ -81,6 +84,9 @@ struct PassCounters {
 	uint64_t unstored = 0;                         // attachments no draw wrote: not stored
 	uint64_t load_bytes = 0, store_bytes = 0;      // attachment bytes (tile memory <-> memory)
 	uint64_t clear_draws = 0;                      // depth_clear_in_draw
+	// Passes begun with the targets of the one before, by why that one ended; what they load.
+	uint64_t again[static_cast<int>(EndReason::Count)] {};
+	uint64_t again_bytes = 0;
 };
 [[nodiscard]] PassCounters GetPassCounters();
 // "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
