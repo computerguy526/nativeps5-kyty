@@ -229,6 +229,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_LIST", "1"},           // the title's shader list (ListPath)
     {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
     {"NPS5_PSM_FRAME_DONE", "1"},     // the game does not write over a frame that the GPU still reads
+    {"NPS5_PSM_TOUCHED", "1"},        // tables that shaders write are not read one submission old (KYTY_CP_SEQ=1)
 };
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {

@@ -270,7 +270,7 @@ PSM_TEST(play_is_one_word) {
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}}));
 	PSM_EQ(env.size(), 1 + std::size(PlayWords) + std::size(PlaySafeWords));
 	PSM_CHECK(env["NPS5_PSM_FAST"] == "1" && env["NPS5_PSM_LABELS"] == "auto" && env["NPS5_PSM_GUARD_ON"] == "1");
-	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && env["NPS5_PSM_TOUCHED"] == "1");
 	// What somebody set stays, but not what makes it safe.
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"},
 	                 {"NPS5_PSM_LIST", "0"},
