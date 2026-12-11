@@ -111,6 +111,28 @@ PSM_TEST(kept_next_to_gpu_writes) {
 	EXPECT_ALL(t.Read("kept_gpu_2"), {{0.5f, 0.5f, 0.5f, 0.5f}});
 }
 
+// A kernel rewrites half of the table's memory through a buffer, every frame, and a draw of the same frame reads it: each
+// frame shows that frame's values, not those of the first or the last one.
+PSM_TEST(kept_yields_to_a_kernel_of_each_frame) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const Table t;
+	Frames(1);
+	t.Make({{0.25f, 0.5f, 1, 1}});
+	Frames(6);
+	const uint32_t half[5] = {0x38003800u, 0x3c003c00u, 0x34003400u, 0x40004000u, 0x38003800u};
+	const float    value[5] = {0.5f, 1, 0.25f, 2, 0.5f};
+	for (uint32_t i = 0; i < 5; i++) {
+		Cmd c;
+		c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(t.image.address + 4096, 4, 1024, F32_UINT)), {half[i], half[i], half[i], half[i], 1024u}}), 64, 1, 1, 1);
+		c.Dispatch(16, 1, 1);
+		c.Barrier();
+		const auto img = Render(c, t.image, "kept_each_frame");
+		EXPECT_RECT(img, 0, 16, 32, 32, {{value[i], value[i], value[i], value[i]}});
+		Frames(1);
+	}
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) {
 	setenv("NPS5_PSM_KEEP_SMALL", "1", 0); // the library reads it once
