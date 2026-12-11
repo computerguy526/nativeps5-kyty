@@ -2,6 +2,7 @@
 // psm_keel.mm: fills Keel::Renderer (keel/render.h) from psm's public headers. No Kyty header is included here: the
 // front end's types never reach this file (keel/front_convert.h does that marshalling on the other side of the table).
 // Behaviour reference: the same calls made inline by psm_seam.mm / psm_seam_sync.mm before the table existed.
+#include <chrono>
 #include <cstdint>
 
 #include "keel/render.h"
@@ -141,6 +142,18 @@ bool     ApiIsGpuWritten(uint64_t addr, uint64_t size) { return P::Memory::IsGpu
 void     ApiLogGuestWrite(const char* what, uint64_t addr, uint64_t size) { P::Memory::LogGuestWrite(what, addr, size); }
 uint64_t ApiPresents() { return P::GetCounters().presents.load(std::memory_order_relaxed); }
 
+// ABI 4: polls the GPU's progress in 100 us slices; never flushes the open tick.
+bool ApiWaitTickFor(uint64_t tick, uint64_t timeout_ns) {
+	const auto start = std::chrono::steady_clock::now();
+	while (!P::Sync::IsFree(tick)) {
+		if (static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()) >= timeout_ns) {
+			return P::Sync::IsFree(tick);
+		}
+		P::Sync::WaitProgress(100);
+	}
+	return true;
+}
+
 // ABI 3
 void ApiDrawPacket(uint32_t fence) { P::DrawPacket(fence); }
 bool ApiQueryResult(uint64_t address, uint64_t value) { return P::Sync::QueryResult(address, value); }
@@ -176,6 +189,7 @@ const Keel::Renderer kPsm = [] {
 	r.drain_draws_for_label = ApiDrainDrawsForLabel; r.end_rendering = ApiEndRendering; r.barrier = ApiBarrier;
 	r.label_fill = ApiLabelFill; r.take_query_clear = ApiTakeQueryClear; r.is_gpu_written = ApiIsGpuWritten;
 	r.log_guest_write = ApiLogGuestWrite; r.presents = ApiPresents;
+	r.wait_tick_for = ApiWaitTickFor;
 	r.draw_packet = ApiDrawPacket; r.query_result = ApiQueryResult; r.flush_query_results = ApiFlushQueryResults;
 	r.snapshot_gds = ApiSnapshotGds; r.release_gds = ApiReleaseGds;
 	return r;

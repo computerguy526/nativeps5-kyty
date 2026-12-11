@@ -120,12 +120,12 @@ PSM_TEST(indirect_refusal_is_reported_to_the_caller) {
 }
 
 PSM_TEST(abi2_additions_default_to_assume_everything_changed_and_are_optional) {
-	PSM_EQ(Keel::kRenderAbi, 3u);
+	PSM_EQ(Keel::kRenderAbi, 4u);
 	const Keel::Regs r;
 	PSM_CHECK(r.dirty == ~uint64_t {0} && r.serial == 0);
 	const Keel::Renderer empty;
 	PSM_CHECK(empty.frame_end == nullptr && empty.sync_bindless == nullptr);
-	PSM_CHECK(empty.draw_packet == nullptr && empty.query_result == nullptr && empty.snapshot_gds == nullptr && empty.release_gds == nullptr);
+	PSM_CHECK(empty.wait_tick_for == nullptr && empty.draw_packet == nullptr && empty.query_result == nullptr && empty.snapshot_gds == nullptr && empty.release_gds == nullptr);
 	auto fake = MakeFake();
 	PSM_CHECK(fake.HasCore()); // frame_end / sync_bindless stay optional: HasCore does not ask for them
 }
