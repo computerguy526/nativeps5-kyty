@@ -1108,12 +1108,21 @@ void SetFaultAheadPages(uint32_t host_pages) noexcept {
 
 static const WriteLog::Range g_write_log = WriteLog::Parse(std::getenv("NPS5_PSM_WRITE_LOG"));
 
+static thread_local uint64_t t_writer = 0; // the program whose stage is being bound (NoteWriterForLog)
+void NoteWriterForLog(uint64_t program) noexcept {
+	t_writer = program;
+}
+
 void LogGuestWrite(const char* what, uint64_t address, uint64_t size) {
 	if (!g_write_log.Hits(address, size)) [[likely]] return;
+	// NPS5_PSM_WRITE_LOG_NOMAP=1: not the game's mapping and unmapping (a pool's pages, by the thousand).
+	static const bool no_maps = std::getenv("NPS5_PSM_WRITE_LOG_NOMAP") != nullptr && std::getenv("NPS5_PSM_WRITE_LOG_NOMAP")[0] == '1';
+	if (no_maps && what[0] == '(') return;
 	static std::atomic<uint32_t> lines {0};
-	if (lines.fetch_add(1, std::memory_order_relaxed) < 4000) {
-		std::fprintf(stderr, "[psm] guest write %.3f: %s 0x%llx +0x%llx, tick %llu, GPU at %llu\n", double(NowNs()) / 1e6, what,
-		        (unsigned long long)address, (unsigned long long)size, (unsigned long long)Tick(), (unsigned long long)DoneTick());
+	if (lines.fetch_add(1, std::memory_order_relaxed) < 20000) {
+		std::fprintf(stderr, "[psm] guest write %.3f: %s 0x%llx +0x%llx, tick %llu, GPU at %llu, by %016llx\n", double(NowNs()) / 1e6,
+		             what, (unsigned long long)address, (unsigned long long)size, (unsigned long long)Tick(),
+		             (unsigned long long)DoneTick(), (unsigned long long)t_writer);
 	}
 }
 

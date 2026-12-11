@@ -58,6 +58,8 @@ void               OnUnmap(uint64_t address, uint64_t size);
 // of guest memory by the command processor itself (it goes around the watch). Opens the pages and
 // advances their version. True when something there was watched.
 bool NoteCpuWrite(uint64_t address, uint64_t size) noexcept;
+// (NPS5_PSM_WRITE_LOG) The program whose resources are being bound on this thread: its writes are logged as its.
+void NoteWriterForLog(uint64_t program) noexcept;
 // RenderContext::ResyncHostProtection (a guest mprotect replaced the host protection).
 void ResyncProtection(uint64_t address, uint64_t size) noexcept;
 
