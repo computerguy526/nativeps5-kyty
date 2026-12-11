@@ -1902,6 +1902,15 @@ bool MslOneInstance(std::string& vertex) {
 	return true;
 }
 
+bool MslSwapOutputs(std::string& pixel, uint32_t a, uint32_t b) {
+	const std::string first = "[[color(" + std::to_string(a) + ")]]", second = "[[color(" + std::to_string(b) + ")]]";
+	if (a == b || pixel.find(second) == std::string::npos || pixel.find("), index(") != std::string::npos) return false;
+	ReplaceAll(pixel, 0, first, "[[psm_color]]");
+	ReplaceAll(pixel, 0, second, first);
+	ReplaceAll(pixel, 0, "[[psm_color]]", second);
+	return true;
+}
+
 bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats) {
 	std::vector<Member> outputs, inputs;
 	size_t              out_begin = 0, out_end = 0, in_begin = 0, in_end = 0;

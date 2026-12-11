@@ -21,6 +21,9 @@ void Unsupported(const char*) {}
 LinkedFunctions LinkFunctions(const ShaderModule*, const ShaderModule*) { // (psm_shader.mm; off)
 	return {};
 }
+LinkedFunctions VariantFunctions(const ShaderModule*, const ShaderModule*, uint32_t) {
+	return {};
+}
 id<MTLFunction> FitMeshFunction(const ShaderModule*, const ShaderModule*) {
 	return nil;
 }

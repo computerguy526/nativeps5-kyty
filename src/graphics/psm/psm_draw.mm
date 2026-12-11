@@ -321,6 +321,9 @@ struct DrawJob {
 	uint64_t              programs    = 0; // a key of both stages' guest programs
 	bool                  ps_active   = false;
 	bool                  query_only  = false; // NPS5_PSM_QUERY_SKIP=2: it would have been left out
+	// NPS5_PSM_SPLIT_IN_PASS: the draw once more in the same pass, with the pixel program's output of slot `twice` in
+	// slot `twice_to`. 0: not.
+	uint8_t               twice = 0, twice_to = 0, twice_mask = 0;
 	// A queued draw's own copies (psm_stage.h).
 	uint32_t       barriers = 0; // Sync::BarrierKinds (bits) before it
 	DrawArgs       args;
@@ -1460,9 +1463,26 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 		}
 	}
 	LimitColorSlots(pass, exported & target_filter);
+	job.twice = 0;
 	if (target_filter == ~0u) {
 		split = AliasedSlots(pass);
-		LimitColorSlots(pass, exported & ~split);
+		const auto second = split;
+		// One slot more on the same image (its alpha, say): not in a pass of its own.
+		static const bool in_pass = EnvBool("NPS5_PSM_SPLIT_IN_PASS", false);
+		if (in_pass && std::has_single_bit(split) && !mesh && !indirect) {
+			const auto slot = static_cast<uint32_t>(std::countr_zero(split));
+			for (uint32_t lower = 0; lower < slot && job.twice == 0; lower++) {
+				const auto &a = pass.color[lower], &b = pass.color[slot];
+				if (a.bound && a.surface.address == b.surface.address && a.mip == b.mip && a.base_layer == b.base_layer &&
+				    a.layer_count == b.layer_count && a.pixel_format == b.pixel_format) {
+					job.twice      = static_cast<uint8_t>(slot);
+					job.twice_to   = static_cast<uint8_t>(lower);
+					job.twice_mask = b.write_mask;
+					split          = 0;
+				}
+			}
+		}
+		LimitColorSlots(pass, exported & ~second);
 	}
 	if (pass.Empty()) {
 		// A pixel shader that writes buffers or images draws without attachments. (Not the second
@@ -2203,81 +2223,106 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (pixel != nullptr && pixel_module != nullptr) {
 		Guard::NoteShader(pixel->info.shader_hash);
 	}
-	if (mesh) {
-		if (mesh_args.buffer != nil) {
-			const auto* threads = vertex_module->refl.workgroup;
-			[encoder drawMeshThreadgroupsWithIndirectBuffer:mesh_args.buffer
-			                           indirectBufferOffset:mesh_args.offset
-			                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-			                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
-			                                                            threads[2])];
-			d.counters.indirect_draws++;
-		} else if (!d.mesh_segments.empty()) {
-			for (const auto& segment: d.mesh_segments) {
-				MeshDraw part = mesh_draw;
-				part.count    = segment.count;
-				part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
-				MeshPush(part, push, vertex_info.mesh.split_groups != 0);
-				[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
-				EncodeMesh(encoder, vertex_info.mesh, part, vertex_module->refl.workgroup);
+	const auto issue = [&] {
+		if (mesh) {
+			if (mesh_args.buffer != nil) {
+				const auto* threads = vertex_module->refl.workgroup;
+				[encoder drawMeshThreadgroupsWithIndirectBuffer:mesh_args.buffer
+				                           indirectBufferOffset:mesh_args.offset
+				                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+				                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
+				                                                            threads[2])];
+				d.counters.indirect_draws++;
+			} else if (!d.mesh_segments.empty()) {
+				for (const auto& segment: d.mesh_segments) {
+					MeshDraw part = mesh_draw;
+					part.count    = segment.count;
+					part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
+					MeshPush(part, push, vertex_info.mesh.split_groups != 0);
+					[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+					EncodeMesh(encoder, vertex_info.mesh, part, vertex_module->refl.workgroup);
+				}
+			} else {
+				EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
 			}
+			d.counters.mesh_draws++;
+		} else if (indirect) {
+			for (uint32_t i = 0; i < std::min(record_count, 4096u); i++) {
+				const auto offset = arguments.offset + uint64_t {i} * record_stride;
+				if (indexed) {
+					[encoder drawIndexedPrimitives:primitive.type
+					                     indexType:index.type
+					                   indexBuffer:index.buffer
+					             indexBufferOffset:index.offset
+					                indirectBuffer:arguments.buffer
+					          indirectBufferOffset:offset];
+				} else {
+					[encoder drawPrimitives:primitive.type
+					          indirectBuffer:arguments.buffer
+					    indirectBufferOffset:offset];
+				}
+			}
+			d.counters.indirect_draws++;
+		} else if (!seen_entries.empty()) {
+			for (uint32_t i = 0; i < seen_entries.size(); i++) {
+				[encoder setVertexBytes:&i length:sizeof(i) atIndex:Seen::InstanceIndex];
+				[encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+				                     indexType:MTLIndexTypeUInt16
+				                   indexBuffer:Seen::Indices()
+				             indexBufferOffset:0
+				                indirectBuffer:Seen::Records()
+				          indirectBufferOffset:uint64_t {seen_entries[i]} * Seen::RecordBytes];
+			}
+		} else if (index.buffer != nil) {
+			const int64_t base = indexed ? int64_t {vertex_offset} + args.base_vertex
+			                             : int64_t {vertex_offset} + args.first_vertex;
+			[encoder drawIndexedPrimitives:primitive.type
+			                    indexCount:draw_count
+			                     indexType:index.type
+			                   indexBuffer:index.buffer
+			             indexBufferOffset:index.offset
+			                 instanceCount:instance_count
+			                    baseVertex:base
+			                  baseInstance:first_instance];
 		} else {
-			EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
-		}
-		d.counters.mesh_draws++;
-	} else if (indirect) {
-		for (uint32_t i = 0; i < std::min(record_count, 4096u); i++) {
-			const auto offset = arguments.offset + uint64_t {i} * record_stride;
-			if (indexed) {
-				[encoder drawIndexedPrimitives:primitive.type
-				                     indexType:index.type
-				                   indexBuffer:index.buffer
-				             indexBufferOffset:index.offset
-				                indirectBuffer:arguments.buffer
-				          indirectBufferOffset:offset];
+			const auto first = static_cast<uint32_t>(vertex_offset + static_cast<int32_t>(args.first_vertex));
+			if (rect_variant) {
+				// Six vertices for every three of the guest (the variant divides vertex_id again).
+				[encoder drawPrimitives:MTLPrimitiveTypeTriangle
+				            vertexStart:first * 2u
+				            vertexCount:args.index_count / 3u * 6u
+				          instanceCount:instance_count
+				           baseInstance:first_instance];
 			} else {
 				[encoder drawPrimitives:primitive.type
-				          indirectBuffer:arguments.buffer
-				    indirectBufferOffset:offset];
+				            vertexStart:first
+				            vertexCount:args.index_count
+				          instanceCount:instance_count
+				           baseInstance:first_instance];
 			}
 		}
-		d.counters.indirect_draws++;
-	} else if (!seen_entries.empty()) {
-		for (uint32_t i = 0; i < seen_entries.size(); i++) {
-			[encoder setVertexBytes:&i length:sizeof(i) atIndex:Seen::InstanceIndex];
-			[encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-			                     indexType:MTLIndexTypeUInt16
-			                   indexBuffer:Seen::Indices()
-			             indexBufferOffset:0
-			                indirectBuffer:Seen::Records()
-			          indirectBufferOffset:uint64_t {seen_entries[i]} * Seen::RecordBytes];
+	};
+	issue();
+	if (job.twice != 0 && pixel_module != nullptr && pixel_module->refl.color_type[job.twice] != OutputType::None) {
+		const uint32_t slot = job.twice, to = job.twice_to;
+		set_formats(active.formats);
+		key.variant = PipelineKey::SwapOutputs | (to << 8u) | (slot << 12u);
+		for (auto& blend: key.blend) {
+			blend = {};
 		}
-	} else if (index.buffer != nil) {
-		const int64_t base = indexed ? int64_t {vertex_offset} + args.base_vertex
-		                             : int64_t {vertex_offset} + args.first_vertex;
-		[encoder drawIndexedPrimitives:primitive.type
-		                    indexCount:draw_count
-		                     indexType:index.type
-		                   indexBuffer:index.buffer
-		             indexBufferOffset:index.offset
-		                 instanceCount:instance_count
-		                    baseVertex:base
-		                  baseInstance:first_instance];
-	} else {
-		const auto first = static_cast<uint32_t>(vertex_offset + static_cast<int32_t>(args.first_vertex));
-		if (rect_variant) {
-			// Six vertices for every three of the guest (the variant divides vertex_id again).
-			[encoder drawPrimitives:MTLPrimitiveTypeTriangle
-			            vertexStart:first * 2u
-			            vertexCount:args.index_count / 3u * 6u
-			          instanceCount:instance_count
-			           baseInstance:first_instance];
+		const auto& control      = ctx.GetBlendControl(slot);
+		key.blend[to].write_mask = static_cast<uint8_t>(MetalWriteMask(job.twice_mask));
+		SetBlend(key.blend[to], control, control.enable && !ctx.GetRenderTarget(slot).info.blend_bypass && !FormatIsInteger(key.color_format[to]));
+		PipelineState              second_state = PipelineState::Pending;
+		id<MTLRenderPipelineState> second       = GetRenderPipeline(key, vertex_module, pixel_module, wait_ms(), second_state);
+		if (second != nil) {
+			[encoder setRenderPipelineState:second];
+			es.pipeline = second;
+			issue();
+		} else if (second_state == PipelineState::Failed) {
+			d.counters.unsupported++;
 		} else {
-			[encoder drawPrimitives:primitive.type
-			            vertexStart:first
-			            vertexCount:args.index_count
-			          instanceCount:instance_count
-			           baseInstance:first_instance];
+			d.counters.skipped_compiling++;
 		}
 	}
 	d.counters.draws++;

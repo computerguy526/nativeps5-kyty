@@ -225,8 +225,8 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			}
 		}
 	} else {
-		const bool seen   = key.variant == PipelineKey::WritesIds || key.variant == PipelineKey::OneInstance;
-		const auto linked = seen ? SeenFunctions(vs, fs, key.variant == PipelineKey::WritesIds) : LinkFunctions(vs, fs);
+		const bool own    = key.OwnFunctions();
+		const auto linked = own ? VariantFunctions(vs, fs, key.variant) : LinkFunctions(vs, fs);
 		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
 		                                         : MakePipelineDescriptor(key, vertex, fragment);
 		id<MTLBinaryArchive> archive = nil;
@@ -243,7 +243,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			d.binaryArchives = nil;
 		}
 		const bool hit = pipeline != nil;
-		if (seen && linked.vertex == nil) { // the draw goes its usual way
+		if (own && linked.vertex == nil) { // the draw goes its usual way
 			pipeline = nil;
 		} else if (hit) {
 			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
@@ -251,7 +251,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
 		}
-		if (pipeline == nil && linked.vertex != nil && !seen) {
+		if (pipeline == nil && linked.vertex != nil && !own) {
 			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
 			d        = MakePipelineDescriptor(key, vertex, fragment);
@@ -265,10 +265,10 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 	}
 	s.compile_ns.fetch_add(NowNs() - begin, std::memory_order_relaxed);
-	if (pipeline == nil && (key.variant == PipelineKey::WritesIds || key.variant == PipelineKey::OneInstance)) {
+	if (pipeline == nil && key.OwnFunctions()) {
 		s.failed.fetch_add(1, std::memory_order_relaxed);
-		if (error != nil) { // (SeenFunctions has said what else it may be)
-			PSM_LOG("seen: no pipeline (vs %016llx ps %016llx): %s", static_cast<unsigned long long>(key.vertex_key),
+		if (error != nil) { // (VariantFunctions has said what else it may be)
+			PSM_LOG("variant: no pipeline (vs %016llx ps %016llx): %s", static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), error.localizedDescription.UTF8String);
 		}
 	} else if (pipeline == nil) {

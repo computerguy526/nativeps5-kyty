@@ -4,6 +4,7 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_settings.h"
 
 #import <Foundation/Foundation.h>
@@ -69,7 +70,7 @@ struct State {
 	std::atomic<uint32_t>                                       faults {0}; // tests: builds to fail
 	std::mutex                                                  library_mutex;
 	std::unordered_map<std::string, id<MTLLibrary>>             libraries; // by text hash
-	std::unordered_map<const ShaderModule*, std::string>        texts; // (library_mutex) for LinkFunctions: those the store has not
+	std::unordered_map<const ShaderModule*, std::string>        texts; // (library_mutex) for LinkFunctions and VariantFunctions: those the store has not
 	std::string                                                 compiler;  // of prebuilt libraries
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
@@ -633,21 +634,30 @@ id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fr
 	return function;
 }
 
-LinkedFunctions SeenFunctions(const ShaderModule* vertex, const ShaderModule* fragment, bool writes) {
+static bool ChangeTexts(std::string& vertex, std::string& pixel, uint32_t variant) {
+	switch (variant & 0xffu) {
+		case PipelineKey::WritesIds: return MslWriteIds(vertex, pixel);
+		case PipelineKey::OneInstance: return MslOneInstance(vertex);
+		case PipelineKey::SwapOutputs: return MslSwapOutputs(pixel, variant >> 8u & 7u, variant >> 12u & 7u);
+		default: return false;
+	}
+}
+
+LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant) {
 	if (vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
 	std::string vs = TextOf(*vertex), fs = TextOf(*fragment);
 	if (vs.empty() || fs.empty()) return {};
 	if (S().link) (void)MslLink(vs, fs);
 	LinkedFunctions out;
 	NSError*        error = nil;
-	const bool      fits  = writes ? MslWriteIds(vs, fs) : MslOneInstance(vs);
+	const bool      fits  = ChangeTexts(vs, fs, variant);
 	@autoreleasepool {
 		if (fits) out.vertex = [MakeLibrary(vs, {}, &error) newFunctionWithName:@"main0"];
 		if (out.vertex != nil) out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
 	}
 	static std::atomic<uint32_t> logged {0};
 	if (out.fragment == nil && logged.fetch_add(1) < 16) {
-		std::fprintf(stderr, "[psm] seen: %s + %s stay as they are: %.300s\n", KeyName(*vertex).c_str(), KeyName(*fragment).c_str(),
+		std::fprintf(stderr, "[psm] variant %x of %s + %s: none: %.300s\n", variant, KeyName(*vertex).c_str(), KeyName(*fragment).c_str(),
 		             error != nil ? error.localizedDescription.UTF8String : "another form of text");
 	}
 	return out.fragment != nil ? out : LinkedFunctions {};

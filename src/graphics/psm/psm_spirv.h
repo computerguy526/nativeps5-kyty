@@ -241,6 +241,10 @@ bool MslWriteIds(std::string& vertex, std::string& pixel);
 // A vertex function whose instance is the number at [[buffer(5)]], for a draw of one instance (base instance 0).
 bool MslOneInstance(std::string& vertex);
 
+// NPS5_PSM_SPLIT_IN_PASS (psm_draw.mm): a pixel function's outputs `a` and `b` change places. False: it has no output b,
+// or blends with two sources; the text stays.
+bool MslSwapOutputs(std::string& pixel, uint32_t a, uint32_t b);
+
 // A mesh function that puts out, or keeps in threadgroup memory, more than Metal's 32 KiB, rewritten for a pixel
 // function that reads these locations (a mask): outputs it does not read are left out, and what a primitive hands
 // over from its vertices is made at the end from those. What the pixel function gets is the same. False: there is

@@ -38,9 +38,12 @@ struct PipelineKey {
 		uint8_t  format  = 0; // MTLVertexFormat; 0: unused
 		uint8_t  binding = 0; // the Kyty binding b, at [[buffer(30 - b)]]
 	};
-	// variant: the pre-pass's draws that write which triangle they are, the later draws of one instance, and the rest
-	// of the draws in the former's pass (nothing special, only not for the lists of pipelines).
-	static constexpr uint32_t WritesIds = 1, OneInstance = 2, BesideIds = 3;
+	// variant. NPS5_PSM_SEEN: the pre-pass's draws that write which triangle they are, the later draws of one instance,
+	// and the rest of the draws in the former's pass (nothing special, only not for the lists of pipelines).
+	// NPS5_PSM_SPLIT_IN_PASS: the pixel function's outputs of two slots change places (| one << 8 | the other << 12).
+	static constexpr uint32_t WritesIds = 1, OneInstance = 2, BesideIds = 3, SwapOutputs = 4;
+	[[nodiscard]] uint32_t VariantKind() const { return variant & 0xffu; }
+	[[nodiscard]] bool     OwnFunctions() const { return variant != 0 && VariantKind() != BesideIds; }
 	static constexpr uint32_t MaxVertexBuffers = 24;
 	static constexpr uint32_t MaxAttributes    = 31;
 
@@ -53,7 +56,7 @@ struct PipelineKey {
 	uint8_t      topology          = 3; // MTLPrimitiveTopologyClass
 	uint8_t      alpha_to_coverage = 0;
 	uint8_t      mesh              = 0;
-	uint32_t     variant           = 0; // NPS5_PSM_SEEN (psm_seen.h)
+	uint32_t     variant           = 0; // 0: none
 	Blend        blend[8] {};
 	VertexBuffer buffers[MaxVertexBuffers] {};
 	Attribute    attributes[MaxAttributes] {};
