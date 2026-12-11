@@ -1,15 +1,218 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// keel_cp stub (lead). Owner: part back. Replace with the real interface.
+// keel_cp back (design 2.3, 3.2, 4.1, 4.4): executes ops through keel/render.h and keel/cp_ports.h. One Back per queue stream
+// owner (the graphics queue and every compute queue share one Back: submission id, instance state, flush batching are the
+// recorder's, not per queue). Runs on the recorder thread only, except ReadGuestForCp which the front may call under lockstep.
+//
+// What lives elsewhere and is reached through the ports below (agreed by message with keel-cp-labels / keel-cp-flip):
+//   LabelsPort  labels.h  : split-label table (CP-visible values, write order, supersede)
+//   WaitsPort   waits.h   : WAIT_REG_MEM compare + journal, predication, COND_EXEC, branch
+//   FlipsPort   flip.h    : R_FLIP forms, WAIT_FLIP_DONE, CPU flip preparation
+// Back owns the glue and the order of effects; the three cores own the rules. Until a core lands the NullXxx defaults keep the
+// back testable (a label is written plainly at tick completion, a wait passes, a flip is submitted and completed).
 #ifndef KEEL_CP_BACK_H_
 #define KEEL_CP_BACK_H_
 
 #include <cstdint>
+#include <vector>
+
+#include "keel/cp.h"
 #include "keel/cp/ops.h"
+#include "keel/cp/stats.h"
+#include "keel/front_eop.h"
+#include "keel/front_hold.h"
 
 namespace Keel::Cp::back {
 
-// stub marker so the part links; delete with the first real function
-[[nodiscard]] int StubVersion() noexcept;
+class Back;
+
+enum class LabelSource : uint8_t { Eop, Flip, WriteData };
+
+// A label word the CP produced. `tick` is the renderer tick the producing work belongs to (current_tick() at record time).
+struct LabelWrite {
+	uint64_t    dst = 0, value = 0;
+	uint32_t    bytes = 4; // 4 or 8
+	uint64_t    tick = 0;
+	LabelSource source = LabelSource::Eop;
+	bool        interrupt = false;       // raise the queue's EOP interrupt (context below) after the guest-visible write
+	uint32_t    interrupt_context = 0;
+	int         event_id = 0;            // the queue's interrupt event id
+	bool        clock = false;           // value is a reference-clock sample (cbtime)
+};
+
+class LabelsPort {
+public:
+	virtual ~LabelsPort() = default;
+	// CP-visible at once; the guest-visible write (and the interrupt when asked) is the port's job, through Back::DeferGuestWrite
+	// at completion of `tick`. true: deferred, interrupt included. false: nothing done; Back writes now and runs the interrupt plan.
+	virtual bool Write(Back&, const LabelWrite&) = 0;
+	// WRITE_DATA split rule: true when a pending label overlaps [addr, addr+size) (the write is then deferred like a label).
+	virtual bool PendingOverlaps(uint64_t addr, uint64_t size) = 0;
+	// A CP write landed on the bytes (supersedes pending labels there).
+	virtual void NoteCpWrite(uint64_t addr, uint64_t size) = 0;
+	// The same bytes went onto the GPU timeline (renderer->write_data accepted them): the wait journal's food.
+	virtual void NoteTimelineWrite(uint64_t addr, const void* data, uint64_t size) { (void)addr; (void)data; (void)size; }
+	// A GPU-timeline write took the bytes: drop CP-visible labels over them.
+	virtual void DropCpVisible(uint64_t addr, uint64_t size) = 0;
+};
+class WaitsPort {
+public:
+	virtual ~WaitsPort() = default;
+	virtual Result WaitRegMem(Back&, const WaitRegMemOp&)  = 0;
+	virtual Result Predication(Back&, const PredicationOp&) = 0;
+	virtual Result CondExec(Back&, const CondExecOp&)       = 0;
+	virtual Result Branch(Back&, const BranchOp&)           = 0;
+};
+class FlipsPort {
+public:
+	virtual ~FlipsPort() = default;
+	virtual void   Flip(Back&, const FlipOp&)            = 0; // present at the packet, label by the split-flip rule, deferred completion
+	virtual Result WaitFlipDone(Back&, const WaitFlipDoneOp&) = 0;
+	virtual void   PrepareCpuFlip(Back&, uint64_t request_id) = 0;
+};
+
+struct Deps {
+	LabelsPort* labels = nullptr; // null: NullLabels (plain write at completion)
+	WaitsPort*  waits  = nullptr; // null: NullWaits (every wait passes, predication 0)
+	FlipsPort*  flips  = nullptr; // null: NullFlips
+};
+
+struct Options {
+	uint32_t eop_flush_batch  = 64;   // KYTY_EOP_FLUSH_BATCH
+	uint32_t eop_flush_packets = 256; // KYTY_EOP_FLUSH_PACKETS (ops since the last flush, at an EOP)
+	uint32_t idle_flush_draws = 8;    // KYTY_IDLE_FLUSH_DRAWS (0 = off)
+	uint32_t gfx_slice_draws  = 128;  // KYTY_GFX_SLICE_DRAWS (0 = off)
+	bool     occlusion_always_visible = true; // EVENT_WRITE 0x39 without a renderer query path: publish "visible"
+	bool     lod_stats_gpu    = false;
+	bool     bundle_compact   = false;
+	static Options From(const Config&) noexcept;
+};
+
+struct Env { // what the recorder tells Back per op beyond the op itself
+	const Regs* regs = nullptr; // the draw/dispatch snapshot (op.header->snapshot resolved by sched), null otherwise
+	bool        async_queue = false;
+	bool        other_queue_runnable = false; // sched: another queue has runnable work (slice yield rule)
+	int         event_id = 0;                 // the queue's interrupt event id (EOP interrupts)
+};
+
+struct Outcome {
+	Result result {};
+	bool   yield_slice = false; // the graphics slice should end after this packet
+};
+
+// Pure flush bookkeeping (no renderer): the batching rules of design 4.4 / Kyty's BufferFlushForEop, MaybeFlushIdleGpu, MaybeYieldSlice.
+class FlushPolicy {
+public:
+	explicit FlushPolicy(const Options& o) : m_o(o) {}
+	// An EOP request was made; true: take a flush now (caller still checks pass_open).
+	bool OnEop() noexcept;
+	void OnFlushTaken() noexcept { m_eop_requests = 0; }
+	// A draw (dispatch = false) or dispatch was recorded. `tick` = renderer current tick, `gpu_tick` = newest completed tick.
+	// true: submit early (the GPU is idle and the recording has enough work).
+	bool OnDraw(bool dispatch, uint64_t tick, uint64_t gpu_tick, bool in_pass) noexcept;
+	bool OnSliceDraw(bool other_runnable) noexcept; // true: yield
+	void ResetSlice() noexcept { m_slice = 0; }
+private:
+	Options  m_o;
+	uint32_t m_eop_requests = 0, m_idle_draws = 0, m_slice = 0;
+	uint64_t m_idle_tick = ~0ull;
+};
+
+// Pure decode of an end-of-pipe packet (Kyty's WriteAtEndOfPipe<T> selector tables). ok = false: a form Kyty EXITs on.
+struct EopDecision {
+	enum class Kind : uint8_t { Label, Gds, InterruptOnly } kind = Kind::Label;
+	bool     ok = false;
+	uint8_t  bytes = 0;     // label size 4 or 8
+	bool     clock = false; // value = reference clock sample
+	bool     writeback = false;
+	bool     interrupt = false;
+	bool     dropped = false; // INT_SEL=1 on the graphics queue: the "dropped label" form (no barrier, label carries the interrupt)
+	uint32_t gds_offset = 0, gds_dwords = 0;
+	Keel::Front::EopVariant variant = Keel::Front::EopVariant::Write32;
+};
+[[nodiscard]] EopDecision DecodeEop(const EndOfPipeOp&, bool async_queue) noexcept;
+// RELEASE_MEM body -> the EndOfPipeOp the handler produced (after its barrier/interrupt-only forms). barrier: emit ComputeRelease.
+struct ReleaseMemPlan {
+	enum class Form : uint8_t { InterruptOnly, DroppedLabel, EndOfPipe } form = Form::InterruptOnly;
+	bool       barrier = false;
+	bool       flush_after = false; // BufferFlushForEop after it
+	EndOfPipeOp eop {};             // Form::EndOfPipe
+	uint32_t   data_sel = 0, interrupt_selector = 0, context = 0;
+	uint64_t   dst = 0, value = 0;
+	bool       ok = true;
+};
+[[nodiscard]] ReleaseMemPlan DecodeReleaseMem(const ReleaseMemOp&) noexcept;
+
+class Back {
+public:
+	Back(const Renderer* r, const Ports* p, const Options& o, const Deps& d = {});
+	~Back();
+	Back(const Back&)            = delete;
+	Back& operator=(const Back&) = delete;
+
+	// One op, in stream order. Transport ops (StreamBegin/End) are handled by sched, not here.
+	Outcome Execute(const OpView& op, const Env& env);
+
+	// Submission start/end bookkeeping (sched calls these around a submission's ops).
+	void BeginSubmission() noexcept; // new submission id
+	void EndSubmission() noexcept;
+	uint64_t SubmissionId() const noexcept { return m_submit_id; }
+
+	void SetDeps(const Deps& d) noexcept { m_d = d; if (!m_d.labels) m_d.labels = m_null_labels; if (!m_d.waits) m_d.waits = m_null_waits; if (!m_d.flips) m_d.flips = m_null_flips; }
+	// design 2.2: renderer->on_cpu_read (settle what the GPU owes), then ports->copy_out. false: not readable.
+	bool ReadGuestForCp(uint64_t addr, void* dst, uint64_t size);
+	template <typename T> T ReadGuestForCp(uint64_t addr) { T v {}; ReadGuestForCp(addr, &v, sizeof(T)); return v; }
+
+	// Writes through ports->write (tells the renderer) and notes the labels port.
+	bool CpWrite(uint64_t addr, const void* data, uint64_t size);
+	// "when the tick completed, write these bytes, then wake the address": the guest-visible half of a split label.
+	// interrupt: after the write, ports->interrupt(event_id, context). Runs on the renderer's completion runner via defer_priority.
+	void DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool interrupt = false, int event_id = 0, uint32_t context = 0);
+	void SetLink(const StreamLink* l) noexcept { m_link = l; }
+
+	// The EOP effects of one decoded plan (see keel/front_eop.h); public so flips reuse it for their completion.
+	void EndOfPipeEffects(Keel::Front::EopVariant v, int event_id, uint32_t context_id, uint64_t flip_request);
+
+	int             EventId() const noexcept { return m_event_id; } // the queue's interrupt event of the op being executed
+	const Renderer* Rend() const noexcept { return m_r; }
+	const Ports*    Prt() const noexcept { return m_p; }
+	uint32_t        NumInstances() noexcept;          // instance state (Kyty NumInstances)
+	uint32_t        InstancesKnown() const noexcept { return m_num_instances; }
+	const FlushPolicy& Flush() const noexcept { return m_flush; }
+	// Flush once if the recording is not inside a pass; returns whether a flush happened.
+	bool            MaybeFlush(FlushCause c, bool force) noexcept;
+
+	struct Pending { uint64_t args_addr; uint32_t stride, max_count; uint64_t count_addr; };
+
+private:
+	Outcome DrawIndex(const OpView&, const Env&);
+	Outcome DrawAuto(const OpView&, const Env&);
+	void    DrawIndirect(const OpView&, const Env&, bool multi);
+	void    CpuIndirectOne(const DrawIndirectOp&, const Env&, uint64_t args_addr);
+	void    Dispatch(const OpView&, const Env&);
+	void    EndOfPipe(const EndOfPipeOp&, const Env&);
+	void    ReleaseMem(const ReleaseMemOp&, const Env&);
+	void    EventWrite(const EventWriteOp&, const Env&);
+	void    WriteData(const WriteDataOp&, const uint32_t* src);
+	void    ReferenceClock(const ReferenceClockOp&);
+	void    DmaData(const DmaDataOp&);
+	void    AfterDraw(bool dispatch, const Env&, Outcome&);
+	bool    PassOpen() const noexcept;
+
+	const Renderer* m_r;
+	const Ports*    m_p;
+	Options         m_o;
+	Deps            m_d;
+	FlushPolicy     m_flush;
+	Keel::Front::HoldTracker m_hold;
+	uint64_t        m_submit_id = 0;
+	int             m_event_id = 0;
+	uint32_t        m_num_instances = 1;
+	std::vector<Pending> m_pending;
+	uint64_t        m_synthetic_occlusion = 0;
+	const StreamLink* m_link = nullptr;
+	// default ports
+	LabelsPort* m_null_labels; WaitsPort* m_null_waits; FlipsPort* m_null_flips;
+};
 
 } // namespace Keel::Cp::back
 
