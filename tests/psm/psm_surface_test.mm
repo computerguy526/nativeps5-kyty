@@ -137,6 +137,15 @@ uint64_t Version(uint64_t, uint64_t, WatchReason) {
 }
 uint64_t Stamp(uint64_t, uint64_t) noexcept { return g_stamps ? g_version + 100 : 0; }
 uint64_t PeekVersion(uint64_t, uint64_t) noexcept { return g_version; }
+// The page counters: one per 16 KiB, raised by StoreTo (a test's stand-in for a CPU store into the memory).
+std::unordered_map<uint64_t, uint64_t> g_page_stores;
+void StoreTo(uint64_t address, uint64_t size) {
+	for (uint64_t page = address >> 14u; page <= (address + size - 1) >> 14u; page++) g_page_stores[page]++;
+}
+void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) noexcept {
+	out.clear();
+	for (uint64_t page = address >> 14u; page <= (address + size - 1) >> 14u; page++) out.push_back(g_page_stores[page]);
+}
 uint64_t Epoch() noexcept { return g_epoch; }
 uint64_t GpuWriteTick(uint64_t, uint64_t) noexcept { return g_gpu_write; }
 void     AddResident(id<MTLAllocation>, ResidencyClass) { g_resident++; }
@@ -214,6 +223,7 @@ void Init() {
 	g_guest = [PsmTest::Device() newBufferWithLength:GuestSize options:MTLResourceStorageModeShared];
 	setenv("NPS5_PSM_TEX_IDLE_S", "1", 0);
 	setenv("NPS5_PSM_TARGET_IDLE_S", "1", 0);
+	setenv("NPS5_PSM_TARGET_SNAP_S", "1", 0);
 	TextureInit(PsmTest::Device(), PsmTest::Queue());
 }
 
@@ -875,6 +885,54 @@ PSM_TEST(overwritten_targets_leave) {
 	PSM_CHECK(Submit());
 	PSM_EQ(wait(), uint64_t {2});
 	PSM_CHECK(AcquireTarget(a, &fresh) != nil && !fresh);
+	PSM_CHECK(Submit());
+}
+
+// NPS5_PSM_TARGET_REWRITTEN: a target nothing uses leaves once a CPU store has reached EVERY page of its memory after it went
+// idle; one store into half of it is not enough; off, nothing leaves by this rule.
+PSM_TEST(rewritten_targets_leave) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc a;
+	a.address = GuestBase + 0x3800000;
+	a.format  = BufferFormat::k8_8_8_8UNorm;
+	a.width = a.height = 1024; // 4 MiB
+	SurfaceDesc b = a;
+	b.address += 0x400000;
+	const auto draw = [](const SurfaceDesc& d) {
+		(void)AcquireTarget(d);
+		MarkTargetWritten(d.address);
+	};
+	const auto wait = [] {
+		const auto before = GetTextureStats().dropped_rewritten;
+		for (int frame = 0; frame < 160; frame++) {
+			TextureFrameEnd();
+			usleep(12000);
+		}
+		return GetTextureStats().dropped_rewritten - before;
+	};
+	draw(a);
+	draw(b);
+	PSM_CHECK(Submit());
+	TextureTargetRewrittenForTest(false);
+	(void)wait();
+	Memory::StoreTo(a.address, 4u << 20u);
+	Memory::StoreTo(b.address, 2u << 20u);
+	PSM_EQ(wait(), uint64_t {0}); // off: no change
+	TextureTargetRewrittenForTest(true);
+	draw(a); // used again: its memory is its own, the snapshot starts over
+	draw(b);
+	PSM_CHECK(Submit());
+	(void)wait(); // idle: the page counters are taken
+	Memory::StoreTo(a.address, 4u << 20u); // every page
+	Memory::StoreTo(b.address, 2u << 20u); // half of the pages
+	PSM_EQ(wait(), uint64_t {1});
+	PSM_CHECK(FindSurface(a.address) != nil && FindSurface(b.address) != nil);
+	bool fresh = false;
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh); // its next use is like its first
+	TextureTargetRewrittenForTest(false);
 	PSM_CHECK(Submit());
 }
 

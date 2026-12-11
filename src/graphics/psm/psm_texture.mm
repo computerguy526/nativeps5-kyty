@@ -88,6 +88,9 @@ struct Surface {
 	std::vector<View> views;
 	std::vector<Spare> spares;
 
+	// NPS5_PSM_TARGET_REWRITTEN: the page counters of its memory when it had been idle a while (use_frame of that moment).
+	std::vector<uint64_t> idle_pages;
+	uint64_t              idle_pages_use = 0;
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
 	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
@@ -242,6 +245,8 @@ struct State {
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
 	uint64_t     target_idle_ns = 0; // a target none of whose memory is its own any more
+	uint64_t     target_snap_ns = 0; // NPS5_PSM_TARGET_REWRITTEN: idle this long, its pages are counted
+	bool         target_rewritten = false;
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
 	std::atomic<uint32_t> forced_permille {0}; // tests: a factor in place of the governor's
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
@@ -2778,6 +2783,8 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.idle_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_IDLE_S", 10)) * 1'000'000'000u;
 	g.stale_ns    = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_STALE_S", 2)) * 1'000'000'000u;
 	g.target_idle_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_S", 10)) * 1'000'000'000u;
+	g.target_snap_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_SNAP_S", 2)) * 1'000'000'000u;
+	g.target_rewritten = EnvBool("NPS5_PSM_TARGET_REWRITTEN", false);
 	PSM_LOG("textures: trim %d, govern %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
 	        g.govern ? 1 : 0, g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
 	        (unsigned long long)(g.stale_ns / 1'000'000'000u));
@@ -2875,12 +2882,29 @@ static uint64_t OverwrittenBytes(const Surface& s) {
 // nobody's any more. A frame's transient heap leaves them behind by the hundred, when it puts its images elsewhere
 // (another scene, another size). The texture goes; the next use is like the first.
 // NPS5_PSM_TARGET_IDLE_S=<seconds> (10; 0: they stay).
-static void DropOverwritten(uint64_t idle) {
+static void DropOverwritten(uint64_t idle, uint64_t snap) {
 	constexpr uint64_t Smallest = 1u << 20u;
 	auto&              g        = G();
+	static std::vector<uint64_t> now_pages;
 	for (auto* s: Targets()) {
-		if (s->texture == nil || !s->gpu_written || s->use_frame >= idle || s->size < Smallest ||
-		    OverwrittenBytes(*s) < s->size) {
+		if (s->texture == nil || !s->gpu_written || s->use_frame >= idle || s->size < Smallest) {
+			if (!s->idle_pages.empty() && s->use_frame != s->idle_pages_use) {
+				s->idle_pages.clear(); // used again: its memory is its own again
+			}
+			continue;
+		}
+		bool dead = OverwrittenBytes(*s) >= s->size;
+		// Also dead (NPS5_PSM_TARGET_REWRITTEN, off): since it went idle, a CPU or buffer store has reached EVERY page of its
+		// memory (the game put other data there). Counted from a snapshot of the page counters taken when it had been idle for
+		// NPS5_PSM_TARGET_SNAP_S seconds and not used since; stores in the first seconds are not seen, so it is late, not early.
+		if (!dead && g.target_rewritten && snap != 0 && !s->idle_pages.empty() && s->idle_pages_use == s->use_frame) {
+			Memory::PageVersions(s->address, s->size, now_pages);
+			dead = MemGov::AllPagesChanged(s->idle_pages, now_pages);
+			if (dead) {
+				g.stats.dropped_rewritten++;
+			}
+		}
+		if (!dead) {
 			continue;
 		}
 		g.stats.dropped_targets++;
@@ -2889,6 +2913,15 @@ static void DropOverwritten(uint64_t idle) {
 		s->gpu_written  = false;
 		s->memory_newer = false;
 		s->write_frame  = 0;
+		s->idle_pages.clear();
+	}
+	if (g.target_rewritten && snap != 0) {
+		for (auto* s: Targets()) {
+			if (s->texture != nil && s->gpu_written && s->use_frame < snap && s->size >= Smallest && s->idle_pages.empty()) {
+				Memory::PageVersions(s->address, s->size, s->idle_pages);
+				s->idle_pages_use = s->use_frame;
+			}
+		}
 	}
 }
 
@@ -2898,7 +2931,7 @@ static void DropIdle() {
 	g.times.emplace_back(g.frame, now);
 	bool       flush = false;
 	const auto limit = CurrentLimits(&flush);
-	uint64_t idle = 0, stale = 0, target_idle = 0; // frames used last before these
+	uint64_t idle = 0, stale = 0, target_idle = 0, target_snap = 0; // frames used last before these
 	for (const auto& [frame, time]: g.times) {
 		if (limit.idle_ns != 0 && now - time >= limit.idle_ns) {
 			idle = frame;
@@ -2909,12 +2942,15 @@ static void DropIdle() {
 		if (g.target_idle_ns != 0 && now - time >= g.target_idle_ns) {
 			target_idle = frame;
 		}
+		if (g.target_snap_ns != 0 && now - time >= g.target_snap_ns) {
+			target_snap = frame;
+		}
 	}
-	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max({g.idle_ns, g.stale_ns, g.target_idle_ns})) {
+	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max({g.idle_ns, g.stale_ns, g.target_idle_ns, g.target_snap_ns})) {
 		g.times.pop_front();
 	}
 	if (target_idle != 0 && g.trim && (g.frame & 63u) == 0) {
-		DropOverwritten(target_idle);
+		DropOverwritten(target_idle, target_snap);
 	}
 	if ((idle == 0 && stale == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
 		return;
@@ -2940,6 +2976,7 @@ static void DropIdle() {
 }
 
 void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
+void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
 void TextureGovernForTest(bool on, uint32_t permille) noexcept {
 	G().govern = on;
 	G().forced_permille.store(permille, std::memory_order_relaxed);
@@ -3056,7 +3093,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         out, static_cast<size_t>(size),
         "held %u: targets %.0f MB (idle %.0f) whole %.0f trimmed %.0f (saved %.0f) idle %.0f spare %.0f "
         "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu "
-        "| idle targets overwritten %.0f MB, dropped %llu (%.0f MB) | ",
+        "| idle targets overwritten %.0f MB, dropped %llu (%.0f MB, %llu by rewrite) | ",
         held, double(target_bytes) / mb, double(idle_targets) / mb, double(whole) / mb,
         double(trimmed) / mb, double(saved) / mb, double(idle) / mb, double(spare_bytes) / mb,
         (unsigned long long)now.dropped_idle, (unsigned long long)now.dropped_stale,
@@ -3064,7 +3101,8 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(bind.resolve_ns - prev_bind.resolve_ns) / 1e6 / f,
         double(bind.memo_hits - prev_bind.memo_hits) / f,
         double(bind.memo_asked - prev_bind.memo_asked) / f, (unsigned long long)bind.memo_wrong,
-        double(overwritten) / mb, (unsigned long long)now.dropped_targets, double(now.dropped_target_bytes) / mb);
+        double(overwritten) / mb, (unsigned long long)now.dropped_targets, double(now.dropped_target_bytes) / mb,
+        (unsigned long long)now.dropped_rewritten);
 	prev_bind = bind;
 	if (more < 0 || more >= size) {
 		return more;

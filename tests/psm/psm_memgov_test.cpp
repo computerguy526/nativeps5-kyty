@@ -79,6 +79,18 @@ PSM_TEST(the_lower_factor_wins_and_zero_is_unpublished) {
 }
 
 // Freed small blocks (the zone keeps their pages): 6000 of 8000 bytes written and freed, then the relief.
+// A target's memory counts as rewritten only when EVERY page's counter went up since the snapshot.
+PSM_TEST(all_pages_changed_needs_every_page) {
+	const std::vector<uint64_t> before {5, 5, 9, 0};
+	PSM_CHECK(AllPagesChanged(before, {6, 7, 10, 1}));
+	PSM_CHECK(!AllPagesChanged(before, {6, 7, 10, 0}));  // one page untouched
+	PSM_CHECK(!AllPagesChanged(before, {6, 5, 10, 1}));
+	PSM_CHECK(!AllPagesChanged(before, {4, 7, 10, 1}));  // a counter that went down is no store
+	PSM_CHECK(!AllPagesChanged({}, {}));                 // nothing to compare: not rewritten
+	PSM_CHECK(!AllPagesChanged(before, {6, 7, 10}));     // other size: not the same memory
+	PSM_CHECK(!AllPagesChanged(before, {}));
+}
+
 PSM_TEST(ranges_cover_bytes_once) {
 	std::vector<std::pair<uint64_t, uint64_t>> none, parts {{300, 400}, {50, 150}, {120, 200}, {130, 140}}, all {{180, 900}, {0, 180}},
 	    outside {{0, 100}, {200, 300}};
