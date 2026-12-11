@@ -225,6 +225,21 @@ void Tick() {
 		place = box ? Eta::Place::Corner : Eta::Place::None;
 	}
 	place = c.presence.Tick(now_ms, place); // the card does not close between two phases
+	{ // (what the card sees, for the log: a change of place, and every 5 s)
+		static Eta::Place last_place = Eta::Place::None;
+		static uint64_t   last_say   = 0;
+		if (place != last_place || now_ms - last_say >= 5000) {
+			if (place != Eta::Place::None || last_place != Eta::Place::None) {
+				std::fprintf(stderr, "[psm] card: %s (preparing %d, background %d, waits %d, picture %d) first %llu/%llu all %llu/%llu\n",
+				             place == Eta::Place::Centre ? "centre" : place == Eta::Place::Corner ? "corner" : "none", preparing, background, waits, picture,
+				             static_cast<unsigned long long>(first.shaders_done + first.pipelines_done + first.kernels_done),
+				             static_cast<unsigned long long>(first.shaders_total + first.pipelines_total + first.kernels_total),
+				             static_cast<unsigned long long>(all_done), static_cast<unsigned long long>(all_total));
+			}
+			last_place = place;
+			last_say   = now_ms;
+		}
+	}
 	CAMetalLayer* over = Layer();
 	LayerDumpTick(over); // (checks only: a word that is not set costs one flag read)
 	if (place == Eta::Place::None || over == nil) {

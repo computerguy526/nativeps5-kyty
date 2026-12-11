@@ -18,9 +18,6 @@ void LayerDumpTick(CAMetalLayer* over) {
 	if (at == nullptr || *at == 0 || over == nil) {
 		return;
 	}
-	if (GetCounters().presents.load(std::memory_order_relaxed) == 0) {
-		return; // the clock starts at the first picture, as NPS5_PSM_DUMP_AT's does
-	}
 	static DumpTimes times = [] {
 		DumpTimes t;
 		t.Init(std::getenv("NPS5_PSM_LAYER_DUMP_AT"), 1, 1);
