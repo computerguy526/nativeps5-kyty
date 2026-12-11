@@ -7,6 +7,7 @@
 #include "fake_renderer.h"
 
 #include <atomic>
+#include <chrono>
 
 static std::atomic<int> g_slices {0};
 static Keel::Cp::sched::SliceResult Slice(void*, Keel::Cp::sched::Submission&, Keel::Cp::glue::Runtime& rt) {
@@ -62,7 +63,9 @@ int main() {
 		Fake::State fs2; Fake::g = &fs2; fs2.schedule = Fake::Schedule::NLate; fs2.late = 10; // ticks stay unfinished: the bound must wait
 		glue::Front lf; lf.run_slice = &LeadSlice; glue::SetFront(&lf);
 		Config lc; lc.mode = Mode::Keel; lc.cp_seq = false; lc.lead_max_ms = 1;
-		CHECK(Start(Fake::Table(), Fake::PortsTable(), lc));
+		static Keel::Cp::Ports realclock; realclock = *Fake::PortsTable(); // the fake clock is constant; the bound needs time to pass
+		realclock.now_ns = [] { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
+		CHECK(Start(Fake::Table(), &realclock, lc));
 		CHECK(Submit(0, 0x3000, 8, 0) != 0);
 		for (int i = 0; i < 2000 && g_lead_slices.load() < 1; i++) usleep(1000);
 		CHECK(g_lead_slices.load() >= 1);
