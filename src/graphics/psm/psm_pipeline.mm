@@ -57,7 +57,7 @@ struct State {
 	std::unordered_map<DepthStencilKey, id<MTLDepthStencilState>, BytesHash<DepthStencilKey>>
 	                        depth_stencil;
 	std::mutex              mutex; // done_cv, archive
-	std::unordered_set<uint64_t> large_meshes; // vertex modules over Metal's mesh output size
+	std::unordered_map<uint64_t, uint64_t> large_meshes; // vertex modules over Metal's mesh output size: theirs
 	std::condition_variable done_cv;
 	id<MTLBinaryArchive>   archive      = nil;
 	NSURL*                  archive_url  = nil;
@@ -243,8 +243,11 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 		if (key.mesh != 0 && error != nil &&
 		    [error.localizedDescription containsString:@"mesh size"]) {
+			// "Total mesh size (36864) exceeds the maximum mesh size allowed (32768)"
+			const char*     open  = std::strchr(error.localizedDescription.UTF8String, '(');
+			const uint64_t  bytes = open != nullptr ? std::strtoull(open + 1, nullptr, 10) : 0;
 			std::lock_guard lock(s.mutex);
-			s.large_meshes.insert(key.vertex_key);
+			s.large_meshes[key.vertex_key] = bytes;
 		}
 		s.failed.fetch_add(1, std::memory_order_relaxed);
 		Cache::NoteFailed(Cache::Failed::Pipeline);
@@ -340,10 +343,12 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 	return built;
 }
 
-bool MeshTooLarge(uint64_t vertex_key) {
+bool MeshTooLarge(uint64_t vertex_key, uint64_t& bytes) {
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
-	return s.large_meshes.contains(vertex_key);
+	const auto      it = s.large_meshes.find(vertex_key);
+	bytes              = it != s.large_meshes.end() ? it->second : 0;
+	return it != s.large_meshes.end();
 }
 
 bool FormatIsInteger(uint32_t f) {

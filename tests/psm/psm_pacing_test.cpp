@@ -136,6 +136,105 @@ PSM_TEST(a_frame_waits_one_interval_at_most) {
 	PSM_CHECK(b - a <= 1.0 / 30.0 + 1e-6 && b - a >= 1.0 / 30.0 - 0.0084);
 }
 
+// Frames that are done at `ready`, on a screen of `hz` (0: one that shows a frame at any time), with the frames' own
+// rhythm or without. What is known when a frame is presented: frames done two before it, shown three before it.
+static std::vector<double> OwnRhythm(const std::vector<double>& ready, double hz, bool on) {
+	Rhythm              rhythm;
+	std::vector<double> shown;
+	for (size_t i = 0; i < ready.size(); i++) {
+		if (i >= 2) {
+			rhythm.Done(ready[i - 2]);
+		}
+		if (i >= 3) {
+			rhythm.Shown(ready[i - 3], shown[i - 3]);
+		}
+		Screen screen {hz > 0.0 ? hz : 1e6, on ? rhythm.Duration(hz > 0.0 ? hz : 120.0, hz <= 0.0) : 0.0, {}};
+		if (!shown.empty()) {
+			screen.shown.push_back(shown.back());
+		}
+		shown.push_back(screen.Show(ready[i]));
+	}
+	return shown;
+}
+static double Step(const std::vector<double>& t) {
+	double sum = 0.0;
+	for (size_t i = 2; i < t.size(); i++) {
+		sum += std::fabs((t[i] - t[i - 1]) - (t[i - 1] - t[i - 2]));
+	}
+	return 1000.0 * sum / static_cast<double>(t.size() - 2);
+}
+static std::vector<double> Every(const std::vector<double>& gaps, int n) {
+	std::vector<double> t;
+	double              at = 1.0;
+	for (int i = 0; i < n; i++) {
+		t.push_back(at += gaps[static_cast<size_t>(i) % gaps.size()] / 1000.0);
+	}
+	return t;
+}
+
+PSM_TEST(own_rhythm_evens_frames_that_take_turns) {
+	const auto ready = Every({33.6, 38.8}, 300);
+	const auto plain = OwnRhythm(ready, 0.0, false), paced = OwnRhythm(ready, 0.0, true);
+	PSM_CHECK(Step(plain) > 5.0 && Step(paced) < 2.0);
+	for (size_t i = 0; i < ready.size(); i++) {
+		PSM_CHECK(paced[i] - ready[i] < 0.004);
+	}
+	PSM_NEAR(paced.back(), ready.back(), 0.004); // and none was lost
+}
+
+PSM_TEST(own_rhythm_on_screens_with_a_refresh) {
+	for (const double hz: {60.0, 120.0}) {
+		for (const auto& gaps: {std::vector<double> {25.7, 24.8, 30.3, 16.7, 34.8, 25.8, 34.3, 18.7}, std::vector<double> {33.6, 38.8},
+		                        std::vector<double> {16.0, 17.5}, std::vector<double> {36.2}, std::vector<double> {70.7, 0.5}}) {
+			const auto   ready = Every(gaps, 400);
+			const auto   plain = OwnRhythm(ready, hz, false), paced = OwnRhythm(ready, hz, true);
+			double       worst = 0.0;
+			for (size_t i = 0; i < ready.size(); i++) {
+				worst = std::max(worst, paced[i] - ready[i]);
+			}
+			// Never slower than without, never far behind, and not less even.
+			PSM_NEAR(paced.back(), plain.back(), gaps.back() < 1.0 ? 0.045 : 2.5 / hz); // (the second of a pair waits)
+			PSM_CHECK(worst < 0.050);
+			PSM_CHECK(Step(paced) <= Step(plain) + 0.5);
+		}
+	}
+	const auto ready = Every({25.7, 24.8, 30.3, 16.7, 34.8, 25.8, 34.3, 18.7}, 400);
+	PSM_CHECK(Step(OwnRhythm(ready, 120.0, true)) < 0.7 * Step(OwnRhythm(ready, 120.0, false)));
+}
+
+PSM_TEST(own_rhythm_lets_a_game_speed_up) {
+	for (const double hz: {0.0, 60.0, 120.0}) {
+		auto ready = Every({40.0}, 60);
+		for (int i = 0; i < 60; i++) {
+			ready.push_back(ready.back() + 0.025);
+		}
+		const auto paced = OwnRhythm(ready, hz, true);
+		for (size_t i = 80; i < ready.size(); i++) {
+			PSM_CHECK(paced[i] - ready[i] < 0.035); // caught up
+		}
+	}
+}
+
+PSM_TEST(own_rhythm_waits_for_enough_frames) {
+	Rhythm r;
+	PSM_CHECK(r.Duration(60.0, true) == 0.0);
+	for (int i = 0; i < 8; i++) {
+		r.Done(1.0 + 0.03 * i);
+		PSM_CHECK(r.Duration(60.0, true) == 0.0);
+	}
+	r.Done(1.0 + 0.03 * 8);
+	PSM_NEAR(r.Duration(60.0, true), 0.03 * 0.98, 1e-9);
+	PSM_NEAR(r.Duration(60.0, false), MinimumDuration(1.0 / 60.0, 60.0), 1e-9);
+	r.Shown(2.0, 2.05); // far behind
+	PSM_CHECK(r.Duration(60.0, true) == 0.0);
+	r.Shown(2.0, 2.004);
+	PSM_CHECK(r.Duration(60.0, true) > 0.0);
+	for (int i = 0; i < 9; i++) {
+		r.Done(3.0 + 0.5 * i); // a loading screen
+	}
+	PSM_CHECK(r.Duration(60.0, true) == 0.0);
+}
+
 PSM_TEST(statistics) {
 	ShownStats s;
 	for (int i = 0; i < 101; i++) {

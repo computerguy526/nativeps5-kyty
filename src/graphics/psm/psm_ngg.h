@@ -21,10 +21,17 @@ namespace Libs::Graphics::Psm {
 // Completes vertex_info.mesh with the host's mesh limits (before GetProgram: part of the program
 // key). False: the shader does not fit; its draws are skipped.
 bool FinishMeshStage(ShaderVertexInputInfo& info);
-// Half the primitives in a mesh threadgroup, and half of what it may put out, for a shader whose
-// outputs exceed Metal's 32 KiB ("Total mesh size"). Before FinishMeshStage's caller asks for the
-// program. False: it cannot be halved.
-bool ShrinkMesh(ShaderMeshInputInfo& mesh);
+// A shader whose outputs exceed what a Metal mesh threadgroup may put out ("Total mesh size") is drawn in smaller
+// groups.
+inline constexpr uint32_t MaxMeshOutput = 32u * 1024u;
+// What a group puts out at most, with this many vectors a vertex besides its position: Metal's number.
+[[nodiscard]] uint32_t MeshOutputBytes(const ShaderMeshInputInfo& mesh, uint32_t vectors);
+// The most primitives a group may have for that to fit, where with as many as the mesh has now it is `bytes` (0:
+// not known). 0: no smaller group is possible.
+[[nodiscard]] uint32_t FitMesh(const ShaderMeshInputInfo& mesh, uint64_t bytes);
+// So many primitives in a group, and as much less of what it may put out. Before FinishMeshStage's caller asks for
+// the program. False: it has no more than that, or cannot be made smaller.
+bool ShrinkMesh(ShaderMeshInputInfo& mesh, uint32_t primitives);
 
 struct MeshDraw {
 	uint32_t count          = 0; // vertices or indices

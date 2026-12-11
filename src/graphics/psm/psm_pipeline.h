@@ -67,8 +67,9 @@ enum class PipelineState : uint8_t { Pending, Ready, Failed };
 // can blend (not an integer format).
 void SetBlend(PipelineKey::Blend& out, const HW::BlendControl& control, bool enable);
 [[nodiscard]] bool FormatIsInteger(uint32_t pixel_format);
-// A mesh pipeline of this vertex module failed because the shader's outputs exceed Metal's limit.
-[[nodiscard]] bool MeshTooLarge(uint64_t vertex_key);
+// A mesh pipeline of this vertex module failed because the shader's outputs exceed Metal's limit; `bytes`: what they
+// are, 0 when that is not known.
+[[nodiscard]] bool MeshTooLarge(uint64_t vertex_key, uint64_t& bytes);
 
 struct DepthStencilKey {
 	struct Face {

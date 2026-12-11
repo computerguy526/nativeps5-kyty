@@ -153,11 +153,17 @@ Live::Switch g_limit("KYTY_FPS_LIMIT", [](const char* value) -> int64_t {
 Live::Switch g_pacer("KYTY_PACER",
                      [](const char* v) -> int64_t { return ::Pacer::ParseSwitchValue(v); });
 
-// NPS5_PSM_PACING=1 (off until a title ran with it): frames keep the interval of the words. Without it
-// each frame is shown as soon as it is done, whatever the words say.
+// NPS5_PSM_PACING=1 (off until a title ran with it): frames keep the interval of the words; 2: and where they keep
+// none, their own (Pacing::Rhythm). Without it each frame is shown as soon as it is done, whatever the words say.
+int64_t PacingMode() {
+	static const int64_t mode = EnvInt("NPS5_PSM_PACING", 0);
+	return mode;
+}
 bool PacingOn() {
-	static const bool on = EnvBool("NPS5_PSM_PACING", false);
-	return on;
+	return PacingMode() != 0;
+}
+bool PacingOwn() {
+	return PacingMode() == 2;
 }
 
 // The interval in force, seconds; 0: none.
@@ -174,20 +180,58 @@ double PaceInterval() {
 	return Pacing::IntervalOf(words);
 }
 
-std::mutex         g_shown_mutex;
-Pacing::ShownStats g_shown;
+std::mutex            g_shown_mutex; // of these four
+Pacing::ShownStats    g_shown;
+Pacing::Rhythm        g_rhythm;
+uint64_t              g_held      = 0; // frames that were given a least time since the last line
+std::atomic<uint64_t> g_drawable_ns {0}; // waited for drawables since the last line
 
-void NoteShown(double at, double interval) {
-	char line[160] = "";
+void NoteShown(double at, double done, double interval) {
+	char     line[200] = "";
+	uint64_t held = 0, frames = 0;
 	{
 		std::lock_guard lock(g_shown_mutex);
+		g_rhythm.Shown(done, at);
 		g_shown.Add(at, interval);
-		if (g_shown.Due(600)) {
+		if (frames = g_shown.gaps.size(); g_shown.Due(300)) {
 			g_shown.Take(line, sizeof(line));
+			held   = g_held;
+			g_held = 0;
 		}
 	}
 	if (line[0] != 0) {
-		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s\n", interval * 1000.0, line);
+		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s, held back at least %llu, drawables waited for %.2f ms a frame\n",
+		             interval * 1000.0, line, static_cast<unsigned long long>(held),
+		             static_cast<double>(g_drawable_ns.exchange(0)) / 1e6 / static_cast<double>(frames));
+	}
+}
+
+// Presents, at least `interval` (0: none) after the frame before, or what the frames' own rhythm makes of it.
+void Present(id<CAMetalDrawable> drawable, double interval) {
+	// NPS5_PSM_SHOWN=1: the times frames are on the screen are logged, paced or not.
+	static const bool log = EnvBool("NPS5_PSM_SHOWN", false);
+	const auto        screen = AutoCap::Snapshot();
+	double            least  = Pacing::MinimumDuration(interval, screen.refresh_hz);
+	if (PacingOwn()) {
+		std::lock_guard lock(g_shown_mutex);
+		least = std::max(least, g_rhythm.Duration(screen.refresh_hz, screen.adaptive));
+		g_held += least > 0.0 ? 1 : 0;
+	}
+	if (log || PacingOwn() || interval > 0.0) {
+		const auto done = std::make_shared<std::atomic<double>>(0.0);
+		[g.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			done->store(cb.GPUEndTime);
+			std::lock_guard lock(g_shown_mutex);
+			g_rhythm.Done(cb.GPUEndTime);
+		}];
+		[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+			NoteShown(shown.presentedTime, done->load(), interval);
+		}];
+	}
+	if (least > 0.0) {
+		[g.cb presentDrawable:drawable afterMinimumDuration:least];
+	} else {
+		[g.cb presentDrawable:drawable];
 	}
 }
 
@@ -198,11 +242,11 @@ void PaceLayer(CAMetalLayer* layer, double interval) {
 		return;
 	}
 	previous                 = interval;
-	const bool sync          = EnvBool("NPS5_PSM_VSYNC", interval > 0.0);
+	const bool sync          = EnvBool("NPS5_PSM_VSYNC", interval > 0.0 || PacingOwn());
 	layer.displaySyncEnabled = sync;
 	const CGSize size        = layer.drawableSize;
 	PSM_LOG("pacing: interval %.2f ms%s, vsync %s, %lu drawables of %.0fx%.0f (%.1f MiB)",
-	        interval * 1000.0, interval > 0.0 ? "" : " (none: frames are shown when done)",
+	        interval * 1000.0, PacingOwn() ? ", else the frames' own" : interval > 0.0 ? "" : " (none: frames are shown when done)",
 	        sync ? "on" : "off", static_cast<unsigned long>(layer.maximumDrawableCount), size.width,
 	        size.height,
 	        static_cast<double>(layer.maximumDrawableCount) * size.width * size.height * 4.0 / 1048576.0);
@@ -594,7 +638,7 @@ void SetLayer(CAMetalLayer* layer) {
 		layer.framebufferOnly    = YES;
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
 		// Paced: one on the screen, one waiting for its place, one to draw into.
-		const bool paced = PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0);
+		const bool paced = PacingOwn() || (PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0));
 		layer.maximumDrawableCount = EnvInt("NPS5_PSM_DRAWABLES", paced ? 3 : 2) >= 3 ? 3 : 2;
 		layer.allowsNextDrawableTimeout = YES;
 	}
@@ -850,7 +894,9 @@ void PresentTexture(id<MTLTexture> texture) {
 			if (split) {
 				Commit("frame");
 			}
+			const auto          asked    = NowNs();
 			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
+			g_drawable_ns.fetch_add(NowNs() - asked, std::memory_order_relaxed);
 			if (drawable != nil) {
 				MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
 				pass.colorAttachments[0].texture     = drawable.texture;
@@ -875,15 +921,7 @@ void PresentTexture(id<MTLTexture> texture) {
 				[enc endEncoding];
 				const double interval = PaceInterval();
 				PaceLayer(g.layer, interval);
-				if (interval > 0.0) {
-					[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-						NoteShown(shown.presentedTime, interval);
-					}];
-					[g.cb presentDrawable:drawable
-					    afterMinimumDuration:Pacing::MinimumDuration(interval, AutoCap::Snapshot().refresh_hz)];
-				} else {
-					[g.cb presentDrawable:drawable];
-				}
+				Present(drawable, interval);
 			}
 		}
 	}
