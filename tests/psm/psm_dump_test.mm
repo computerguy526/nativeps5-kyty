@@ -178,4 +178,32 @@ PSM_TEST(sampled_textures) {
 	PSM_CHECK(!Written("/t_later.bmp"));
 }
 
+// NPS5_PSM_DUMP_COUNT: what a picture would show, as numbers over every texel.
+PSM_TEST(counts_of_values_that_are_no_numbers) {
+	if (Device() == nil) return;
+	auto* d       = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:40 height:30 mipmapped:NO];
+	d.usage       = MTLTextureUsageShaderRead;
+	d.storageMode = MTLStorageModeShared;
+	id<MTLTexture> t = [Device() newTextureWithDescriptor:d];
+	std::vector<uint16_t> texels(40 * 30 * 4, 0x3c00); // 1.0
+	texels[0] = 0x7e00;  // NaN
+	texels[5] = 0x7c00;  // infinite
+	texels[9] = 0xfc00;  // minus infinite
+	texels[13] = 0x7bff; // 65504
+	texels[17] = 0xd800; // -128
+	[t replaceRegion:MTLRegionMake2D(0, 0, 40, 30) mipmapLevel:0 withBytes:texels.data() bytesPerRow:40 * 8];
+	setenv("NPS5_PSM_DUMP_COUNT", "1", 1);
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		DumpTexture(t, "counted");
+	}));
+	unsetenv("NPS5_PSM_DUMP_COUNT");
+	const auto c = LastDumpCount();
+	PSM_EQ(c.nan, 1u);
+	PSM_EQ(c.inf, 2u);
+	PSM_EQ(c.huge, 1u);
+	PSM_NEAR(c.max, 65504.0, 0.0);
+	PSM_CHECK(!Written("/counted.bmp"));
+}
+
 PSM_TEST_MAIN()
