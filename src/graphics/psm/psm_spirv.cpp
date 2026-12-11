@@ -769,17 +769,37 @@ bool AnyRead(std::span<const uint32_t> words, const std::vector<uint32_t>& ids) 
 // RG32Uint texture with MTLTextureUsageShaderAtomic). A constant or/xor/and that leaves one half of
 // the value alone is exact as one 32-bit atomic. Any other form is refused (SpirvToMsl has already
 // refused the modules that read a result).
+// The first line of a text with wave operations, since they are statements of their own.
+constexpr char WaveMark[] = "// wave operations in all lanes\n";
+
+// What a lane gets from it depends on the lanes that run it with it.
+bool IsWaveOperation(spv::Op op) {
+	const auto code = static_cast<uint32_t>(op);
+	return (code >= spv::OpGroupNonUniformElect && code <= spv::OpGroupNonUniformQuadSwap) ||
+	       (code >= spv::OpSubgroupBallotKHR && code <= spv::OpSubgroupReadInvocationKHR) ||
+	       code == spv::OpGroupNonUniformQuadAllKHR || code == spv::OpGroupNonUniformQuadAnyKHR;
+}
+
 class MslCompiler final : public spirv_cross::CompilerMSL {
 public:
 	explicit MslCompiler(std::vector<uint32_t> words): CompilerMSL(std::move(words)) {}
 
 	std::string refused;
+	bool        waves = false; // the program has wave operations
 
 protected:
 	void emit_instruction(const spirv_cross::Instruction& instruction) override {
 		const auto* ops  = stream(instruction);
 		const auto  op   = static_cast<spv::Op>(instruction.op);
 		const char* name = nullptr;
+		// A wave operation is a statement of its own. As part of the one expression that uses it, it would be behind an
+		// && or in a ?:, where Metal runs it only in the lanes for which the condition holds: the first lanes of each
+		// row, which have no lane to add, were then missing from the ballot that the others look them up in, and a
+		// prefix sum left them out.
+		if (IsWaveOperation(op)) {
+			waves = true;
+			forced_temporaries.insert(ops[1]);
+		}
 		switch (op) {
 			case spv::OpAtomicUMax: name = "atomic_max"; break;
 			case spv::OpAtomicUMin: name = "atomic_min"; break;
@@ -1251,6 +1271,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				}
 			}
 		}
+		if (compiler.waves) msl.insert(0, WaveMark);
 		result.msl = std::move(msl);
 		result.ok  = true;
 	} catch (const std::exception& e) {
@@ -1424,6 +1445,17 @@ void InsertReadHelpers(std::string& msl, bool vectors) {
 }
 
 } // namespace
+
+bool MslOutdated(const std::string& msl) {
+	if (msl.compare(0, sizeof(WaveMark) - 1, WaveMark) == 0) {
+		return false;
+	}
+	for (size_t at = 0; (at = msl.find("simd_", at)) != std::string::npos; at += 5) {
+		// (Not a wave operation, and our own.)
+		if (msl.compare(at + 5, 16, "is_helper_thread") != 0) return true;
+	}
+	return msl.find("quad_") != std::string::npos;
+}
 
 uint32_t MslSelectReads(std::string& msl) {
 	if (msl.find("using namespace metal;\n") == std::string::npos) return 0;

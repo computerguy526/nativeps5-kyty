@@ -188,6 +188,10 @@ struct MslResult {
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs = 0);
 
+// A stored text with wave operations from before they were statements of their own (wrong prefix sums): made again.
+// Only those texts are, not all of them as with a new SpirvConverterVersion.
+[[nodiscard]] bool MslOutdated(const std::string& msl);
+
 // Loop iterations a vertex or pixel shader invocation may run (0: the default, 4096).
 void SetGraphicsLoopBudget(uint32_t iterations);
 // The hierarchy nodes one ray of a kernel may test (ShaderFlagRayLimit); then every loop of it is left. The

@@ -143,7 +143,7 @@ bool LoadText(const ShaderModule& m, std::string& msl, ShaderReflection& refl) {
 	if (size > bytes.size() - 8) return false;
 	if (!DecodeReflection({reinterpret_cast<const uint8_t*>(bytes.data()) + 8, size}, refl)) return false;
 	msl = bytes.substr(8 + size);
-	return !msl.empty();
+	return !msl.empty() && !MslOutdated(msl);
 }
 
 void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflection& refl) {
@@ -208,11 +208,17 @@ bool LoadStored(ShaderModule& m, uint64_t& spirv, std::string& msl) {
 	const auto stored = Cache::GetStore().Find(m.record.Key(), TextAbi(m.flags));
 	if (!stored.has_value() || (spirv != 0 && stored->spirv != spirv)) return false;
 	auto text = Cache::GetStore().Text(stored->text);
-	if (!text.has_value() || !DecodeReflection(stored->reflection, m.refl)) return false;
+	if (!text.has_value() || MslOutdated(*text) || !DecodeReflection(stored->reflection, m.refl)) return false;
 	msl    = std::move(*text);
 	m.text = stored->text;
 	spirv  = stored->spirv;
 	return true;
+}
+
+// Whether the store has this text, and it can still be used.
+bool TextUsable(const Cache::TextHash& hash) {
+	const auto text = Cache::GetStore().Text(hash);
+	return text.has_value() && !text->empty() && !MslOutdated(*text);
 }
 
 void Queue(const std::shared_ptr<Job>& job);
@@ -375,7 +381,7 @@ void KeepText(const Job& job) {
 	if (m.record.guest == 0 || !Cache::IsOpen() || job.spirv.empty()) return;
 	auto&      store = Cache::GetStore();
 	const auto found = store.Find(m.record.Key(), TextAbi(m.flags));
-	if (found.has_value() && found->spirv == m.spirv && store.TextBytes(found->text) != 0) return;
+	if (found.has_value() && found->spirv == m.spirv && TextUsable(found->text)) return;
 	auto r = SpirvToMsl(job.spirv, m.stage, m.flags, job.missing);
 	if (!r.ok) return;
 	const auto hash = Cache::HashText(r.msl);
@@ -537,7 +543,7 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	}
 	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
 	const auto     stored = Cache::GetStore().Find(record.Key(), TextAbi(flags));
-	const bool have   = stored.has_value() && (id == 0 || stored->spirv == id) && Cache::GetStore().TextBytes(stored->text) != 0;
+	const bool have   = stored.has_value() && (id == 0 || stored->spirv == id) && TextUsable(stored->text);
 	if (!have && spirv.empty()) return nullptr;
 	auto module    = std::make_unique<ShaderModule>();
 	module->key    = key;
@@ -566,7 +572,7 @@ uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {
 	auto&          s     = S();
 	const uint32_t flags = Cache::FlagsOf(record.variant) | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
 	const auto     found = Cache::GetStore().Find(record.Key(), TextAbi(flags));
-	return found.has_value() ? Cache::GetStore().TextBytes(found->text) : 0;
+	return found.has_value() && TextUsable(found->text) ? Cache::GetStore().TextBytes(found->text) : 0;
 }
 
 bool ShaderDenied(uint64_t guest_hash) {

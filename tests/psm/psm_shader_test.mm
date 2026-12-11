@@ -619,7 +619,17 @@ static void LongTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(px[0] == 0 && px[1] == 0 && px[2] == 93u && px[3] == 8u);
 }
 
+// Stored texts with wave operations from before they were statements of their own are made again; no others are.
+static void OutdatedTest() {
+	CHECK(MslOutdated("    if (a && spvSubgroupBallotBitExtract(uint4(as_type<uint2>((simd_vote::vote_t)simd_ballot(b))), c))\n"));
+	CHECK(MslOutdated("    bool h = simd_is_helper_thread();\n    uint v = simd_shuffle(w, 3u);\n"));
+	CHECK(!MslOutdated("// wave operations in all lanes\n    uint v = simd_shuffle(w, 3u);\n"));
+	CHECK(!MslOutdated("    bool h = simd_is_helper_thread();\n"));
+	CHECK(!MslOutdated("    uint v = w + 3u;\n"));
+}
+
 int main() {
+	OutdatedTest();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (device == nil) {
