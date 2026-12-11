@@ -59,7 +59,7 @@ int main() {
 
 	// Lead bound (KYTY_CP_LEAD_MAX_MS) and EndSlice are wired: a flush hook runs the bound after every flush.
 	{
-		Fake::State fs2; Fake::g = &fs2; fs2.schedule = Fake::Schedule::OneLate; // a tick stays unfinished until the next flush
+		Fake::State fs2; Fake::g = &fs2; fs2.schedule = Fake::Schedule::NLate; fs2.late = 10; // ticks stay unfinished: the bound must wait
 		glue::Front lf; lf.run_slice = &LeadSlice; glue::SetFront(&lf);
 		Config lc; lc.mode = Mode::Keel; lc.cp_seq = false; lc.lead_max_ms = 1;
 		CHECK(Start(Fake::Table(), Fake::PortsTable(), lc));
