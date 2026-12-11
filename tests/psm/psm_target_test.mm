@@ -752,8 +752,9 @@ PSM_TEST(a_clear_of_an_image_whose_memory_another_was_drawn_over) {
 	if (PsmTest::Device() == nil) {
 		return;
 	}
-	enum class Case { NotNamed, Named, OtherSize };
-	for (const auto c: {Case::NotNamed, Case::Named, Case::OtherSize}) {
+	enum class Case { NotNamed, Named, OtherSize, Off };
+	for (const auto c: {Case::NotNamed, Case::Named, Case::OtherSize, Case::Off}) {
+		SetClearOwnForTest(c != Case::Off); // (off: NPS5_PSM_CLEAR_OWN not set, the clear stays pending)
 		Reset();
 		g_named_meta.clear();
 		id<MTLBuffer>          out   = PsmTest::Buffer(nullptr, 64 * 64 * 4);
@@ -835,6 +836,7 @@ PSM_TEST(a_clear_of_an_image_whose_memory_another_was_drawn_over) {
 		PSM_EQ(other[128 * 128 - 1], 0x11111111u);
 		PSM_EQ(GetTargetCounters().sampled_clears, clear ? 1u : 0u);
 	}
+	SetClearOwnForTest(false);
 }
 
 PSM_TEST(fill_words) {

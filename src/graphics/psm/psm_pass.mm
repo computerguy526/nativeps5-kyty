@@ -10,6 +10,7 @@
 #include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <unordered_map>
 
@@ -870,6 +871,20 @@ std::string ClearLogImages(uint64_t meta) {
 }
 
 // A pass that only clears, when a fast clear of this texture is pending.
+// NPS5_PSM_CLEAR_OWN=1 (off; on in one title's words): ClearOwnTexture below. It costs a pass of its own each time (Sky: about 1.6
+// passes and 1.5 ms a frame more), where it is not needed.
+static std::atomic<int> g_clear_own {-1};
+static bool ClearOwnOn() {
+	int on = g_clear_own.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_CLEAR_OWN", false) ? 1 : 0;
+		g_clear_own.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetClearOwnForTest(bool on) noexcept {
+	g_clear_own.store(on ? 1 : 0, std::memory_order_relaxed);
+}
 // The clear of a target's compression data into that very texture, of the target's own size: nothing else is made or found
 // (another image was drawn over the target's memory since). False: not this texture's clear.
 static bool ClearOwnTexture(id<MTLTexture> base, const ColorAttachment& color) {
@@ -912,7 +927,7 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 		// Another image was drawn over the memory since (a frame's images in one heap, in turns). The hardware shows this
 		// one's clear all the same when its T# names that compression data: into this texture alone, as large as it is.
 		// Otherwise the clear stays for whatever the game does next.
-		if (color.layer_count == 1 && color.base_layer == 0 && ClearOwnTexture(base, color)) {
+		if (ClearOwnOn() && color.layer_count == 1 && color.base_layer == 0 && ClearOwnTexture(base, color)) {
 			MutableTargetCounters().sampled_clears++;
 		}
 		return;

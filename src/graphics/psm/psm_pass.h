@@ -109,6 +109,8 @@ void NoteTextureUsed(id<MTLTexture> texture);
 // "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
 // difference to the previous call divided by `frames`. NUL-terminated; returns the length.
 int FormatPassStats(char* out, int size, uint32_t frames);
+// Tests: NPS5_PSM_CLEAR_OWN on or off (psm_pass.mm ClearOwnTexture).
+void SetClearOwnForTest(bool on) noexcept;
 
 // Encoders come from psm_device (BeginRenderPass/EndRenderPass). Contract: before psm_device itself
 // ends the render encoder (another encoder kind, a commit) it calls EndPass(reason) here, which

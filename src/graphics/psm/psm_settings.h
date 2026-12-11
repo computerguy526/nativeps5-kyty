@@ -276,6 +276,11 @@ inline constexpr Word PlayHeaps[] = {
     {"KYTY_DMA_PREFAULT_BASES_KB", "16384"},
     {"KYTY_BDA_FAULT_NEIGHBOURS_KB", "4096"},
 };
+// The same title's images of two sizes take turns in one heap: a fast clear of the one that is not drawn last is made into
+// its own texture when it is sampled (its menu's blur, a forest that was black every second frame).
+inline constexpr Word PlayClearOwn[] = {
+    {"NPS5_PSM_CLEAR_OWN", "1"},
+};
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
@@ -284,6 +289,7 @@ inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA01325", PlayDry},
     {"PPSA01325", PlaySpatial},
     {"PPSA34056", PlayHeaps},
+    {"PPSA34056", PlayClearOwn},
 };
 
 // get, set: as ApplyFast. Whether the word is on.
