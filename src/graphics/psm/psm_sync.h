@@ -272,7 +272,7 @@ struct Stats {
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
-// NPS5_PSM_CP_TRACE=<present> (a diagnostic): in the three frames from that one on, a line for every slice of a queue, wait
+// NPS5_PSM_CP_TRACE=<present> (a diagnostic): in the three frames (NPS5_PSM_CP_TRACE_FRAMES) from that one on (0: from the start), a line for every slice of a queue, wait
 // that fails or passes, flush, commit, finished command buffer and submission: who waits for what. In memory, then logged.
 [[nodiscard]] bool     TraceOn() noexcept;
 void                   Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));

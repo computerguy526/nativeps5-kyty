@@ -2026,6 +2026,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	    ReadDecision(CpDecide::SiteWait, reinterpret_cast<uint64_t>(addr), sizeof(T), &value);
 	bool        passed = TestWaitRegMemValue(value, ref, mask, func);
 #if defined(KYTY_PSM)
+	[[maybe_unused]] const T memory = value; // (before a pending label's value takes its place)
 	// psm (direct Metal, zero-copy guest memory), split labels: a pending label value is newer
 	// than guest memory. A reset that is still on the GPU timeline leaves the old "done" value of
 	// the frame before in memory; the wait must be tested against the pending value, or it passes
@@ -2062,9 +2063,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 		const auto      key  = passed ? 0 : op.addr ^ (uint64_t {op.ref} << 40u);
 		auto&           seen = last[queue & 63u];
 		if (seen != key) { // the first failure, and the pass after one
-			seen          = key;
-			T memory      = 0;
-			std::memcpy(&memory, addr, sizeof(T));
+			seen               = key;
 			T          pending = memory;
 			const bool visible = g_gpu_state->CpVisibleLabelValue(op.addr, sizeof(T), &pending);
 			Psm::Sync::Trace("q%u wait %s: 0x%llx (%zu bytes) & %llx func %u ref %llx, memory %llx, pending %s%llx, its tick %llu, "

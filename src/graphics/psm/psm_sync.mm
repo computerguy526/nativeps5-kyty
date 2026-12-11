@@ -675,27 +675,29 @@ bool FlipNow() noexcept {
 }
 
 namespace {
-std::atomic<int> g_trace {-1}; // -1: not known yet, 0: off, 1: on, 2: over
+std::atomic<int> g_trace {EnvInt("NPS5_PSM_CP_TRACE", -1) == 0 ? 1 : 0}; // 0: off, 1: on, 2: over
 std::mutex       g_trace_mutex;
 std::string*     g_trace_text = nullptr;
 
 void TraceFrame() {
-	static const int64_t from = EnvInt("NPS5_PSM_CP_TRACE", 0);
+	static const int64_t from = EnvInt("NPS5_PSM_CP_TRACE", -1), frames = EnvInt("NPS5_PSM_CP_TRACE_FRAMES", 3);
 	const auto           now  = static_cast<int64_t>(GetCounters().presents.load(std::memory_order_relaxed));
-	if (from <= 0 || g_trace.load(std::memory_order_relaxed) == 2) {
+	if (from < 0 || g_trace.load(std::memory_order_relaxed) == 2) {
 		return;
 	}
-	const bool on = now >= from && now < from + 3;
-	if (on) {
-		g_trace.store(1, std::memory_order_relaxed);
-		Trace("---- present %lld", static_cast<long long>(now));
-	} else if (now >= from + 3) {
-		g_trace.store(2, std::memory_order_relaxed);
+	if (now < from) {
+		return;
+	}
+	g_trace.store(now < from + frames ? 1 : 2, std::memory_order_relaxed);
+	{ // (a frame at a time: what comes after may not get to the end)
 		std::lock_guard lock(g_trace_mutex);
 		if (g_trace_text != nullptr) {
 			std::fwrite(g_trace_text->data(), 1, g_trace_text->size(), stderr);
 			g_trace_text->clear();
 		}
+	}
+	if (now < from + frames) {
+		Trace("---- present %lld", static_cast<long long>(now));
 	}
 }
 } // namespace
@@ -716,10 +718,12 @@ void Trace(const char* format, ...) {
 	if (g_trace_text == nullptr) {
 		g_trace_text = new std::string;
 	}
-	if (g_trace_text->size() < (4u << 20u)) {
-		char head[48];
-		std::snprintf(head, sizeof(head), "[psm] cptrace %.3f ", ms);
-		g_trace_text->append(head).append(line).append("\n");
+	char head[48];
+	std::snprintf(head, sizeof(head), "[psm] cptrace %.3f ", ms);
+	g_trace_text->append(head).append(line).append("\n");
+	if (g_trace_text->size() > (static_cast<size_t>(GetCounters().presents.load(std::memory_order_relaxed) != 0 ? 256u : 4u) << 10u)) {
+		std::fwrite(g_trace_text->data(), 1, g_trace_text->size(), stderr);
+		g_trace_text->clear();
 	}
 }
 
