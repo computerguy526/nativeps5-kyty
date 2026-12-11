@@ -42,16 +42,17 @@ uint64_t g_tess_base = 0, g_hs_a = 0, g_hs_b = 0, g_hs_c = 0;
 uint32_t g_tess_size = 0, g_defaults_version = 0;
 
 // Lead bound: after every flush the back took, wait for a GPU tick older than the bound (design 1.2 CP_LEAD_MAX_MS; leadctl.h).
-// render.h has no bounded wait, so wait_tick (unbounded) serves; it is only asked for ticks the GPU already owes for longer than
-// the bound. A bounded wait entry (wait_tick_for) is asked of keel-seam.
+// render.h ABI 4 has wait_tick_for (bounded, never flushes); an older table falls back to wait_tick (unbounded), only asked for
+// ticks the GPU already owes for longer than the bound.
 uint64_t LeadCurrentTick(void* c) { auto* st = static_cast<State*>(c); return st->renderer->current_tick != nullptr ? st->renderer->current_tick() : 0; }
 uint64_t LeadGpuTick(void* c) { auto* st = static_cast<State*>(c); return st->renderer->known_gpu_tick != nullptr ? st->renderer->known_gpu_tick() : 0; }
 void     LeadRefresh(void*) {}
-LeadWait LeadWaitFn(void* c, uint64_t tick, uint64_t) {
+LeadWait LeadWaitFn(void* c, uint64_t tick, uint64_t timeout_ns) {
 	auto* st = static_cast<State*>(c);
-	if (st->renderer->wait_tick == nullptr) return LeadWait::Failed;
 	if (tick >= LeadCurrentTick(c)) return LeadWait::NotDispatched;
-	st->renderer->wait_tick(tick);
+	if (st->renderer->wait_tick_for != nullptr) return st->renderer->wait_tick_for(tick, timeout_ns) ? LeadWait::Done : LeadWait::Timeout;
+	if (st->renderer->wait_tick == nullptr) return LeadWait::Failed;
+	st->renderer->wait_tick(tick); // older renderer table: unbounded
 	return LeadWait::Done;
 }
 uint64_t LeadNow(void* c) { auto* st = static_cast<State*>(c); return st->ports->now_ns(); }
