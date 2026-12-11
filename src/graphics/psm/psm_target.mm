@@ -810,6 +810,28 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	}
 }
 
+namespace {
+std::array<Fill, 128> g_small_fills;
+uint32_t              g_small_fill_next = 0;
+} // namespace
+
+void NoteSmallFill(uint64_t address, uint64_t size, uint32_t word) {
+	if (address != 0 && size != 0 && size <= (uint64_t {1} << 20u)) {
+		g_small_fills[g_small_fill_next++ % g_small_fills.size()] = {address, size, true, word};
+	}
+}
+
+bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word) {
+	for (uint32_t i = 1; i <= g_small_fills.size(); i++) { // the newest first
+		const auto& fill = g_small_fills[(g_small_fill_next - i) % g_small_fills.size()];
+		if (fill.size != 0 && fill.address < address + size && fill.address + fill.size > address) {
+			word = fill.word;
+			return fill.address <= address && fill.address + fill.size >= address + size;
+		}
+	}
+	return false;
+}
+
 bool IsMetadataRange(uint64_t address, uint64_t size) {
 	for (const auto& [base, range]: g_meta) {
 		if (base >= address + size) {
@@ -1088,7 +1110,7 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 	}
 }
 
-void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
+void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	if (meta.kind == MetaKind::None || meta.address == 0 || meta.size == 0) {
 		return;
 	}
@@ -1105,7 +1127,7 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
 	range.size   = meta.size;
 	range.slices = std::max(slices, 1u);
 	// The oldest fill first.
-	for (uint32_t i = 0; i < g_fills.size(); i++) {
+	for (uint32_t i = 0; past && i < g_fills.size(); i++) {
 		auto& fill = g_fills[(g_fill_next + i) % g_fills.size()];
 		if (fill.size != 0 && fill.address < meta.address + meta.size &&
 		    fill.address + fill.size > meta.address) {
@@ -1143,6 +1165,11 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 		        static_cast<unsigned>(meta.kind), word);
 	}
 	return true;
+}
+
+bool MetaClearNamesColour(const SurfaceMeta& meta) {
+	const auto it = g_meta.find(meta.address);
+	return it != g_meta.end() && it->second.word_known && (it->second.word & 0x3fu) == 0;
 }
 
 bool TakeColorClear(const ColorAttachment& color, double out[4]) {
@@ -1364,6 +1391,7 @@ void ResetTargetStateForTests() {
 	g_meta.clear();
 	g_fills     = {};
 	g_fill_next = 0;
+	g_small_fills.fill({});
 	g_armed     = 0;
 	g_counters  = {};
 	g_surface_fills.clear();

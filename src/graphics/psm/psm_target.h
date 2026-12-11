@@ -156,6 +156,10 @@ bool ConsumeTargetOp(const HW::Context& ctx);
 // psmsync: a DMA fill, or a dispatch with a writable buffer over [address, +size), is about to run.
 // word_known: every dword written is `word` (DMA_DATA fill, a fill shader's constant). A range that
 // holds a target's CMASK/DCC/HTILE arms that target's fast clear: its next pass loads with Clear.
+// A fill of a small range with a known word, by a kernel or a DMA (recorded, perhaps not run yet).
+void NoteSmallFill(uint64_t address, uint64_t size, uint32_t word);
+// The word of the newest one that touches the range. False: none does, or it does not cover it.
+[[nodiscard]] bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word);
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word);
 // psmsync: a dispatch or DMA proven to write `word` to every dword of [address, +size) is about to
 // run. A live surface whose memory it covers is cleared instead (its next pass loads with Clear;

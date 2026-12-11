@@ -156,5 +156,94 @@ PSM_TEST(export_heap_buffer_over_htile) {
 	EXPECT_ALL(Render(c, t.colour, "export_heap_buffer_over_htile"), {{0, 1, 0, 1}});
 }
 
+// --- an image whose compression data (DCC) says that all of it is cleared, and that nothing was drawn to: a window's
+// target that is cleared when it is made, and stays empty. Its memory is what was there before.
+
+namespace {
+std::vector<float> Sampled(uint32_t code, bool gpu, bool compressed = true) {
+	const uint64_t a = Alloc(128 * 128 * 4, 65536), dcc = Alloc(4096, 4096), out = Alloc(N * N * 16, 256);
+	for (uint32_t i = 0; i < 128 * 128; i++) HostAs<uint32_t>(a)[i] = (i * 2654435761u) | 0x80808080u;
+	CpuWrote(a, 128 * 128 * 4);
+	std::memset(Host(dcc), gpu ? 0xff : static_cast<int>(code), 4096);
+	CpuWrote(dcc, 4096);
+	Cmd c;
+	if (gpu) {
+		const uint32_t word = code * 0x01010101u;
+		c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(dcc, 4, 1024, F32_UINT)), {word, word, word, word, 1024u}}), 64, 1, 1, 1);
+		c.Dispatch(16, 1, 1);
+		c.Barrier();
+	}
+	auto t = TextureSharp(a, N, N, F8888_UNORM, 0x1b, 0xfacu);
+	if (compressed) {
+		t.w[6] |= (1u << 21u) | (1u << 22u) | static_cast<uint32_t>(((dcc >> 8u) & 0xffu) << 24u);
+		t.w[7] = static_cast<uint32_t>(dcc >> 16u);
+	}
+	c.Cs(CONF_CS(cs_image_to_buffer), Words({W(t), W(BufferSharp(out, 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
+	c.Dispatch(N / 8, N / 8, 1);
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(out, N * N * 16);
+	return {HostAs<float>(out), HostAs<float>(out) + N * N * 4};
+}
+bool All(const std::vector<float>& v, float r, float g, float b, float a) {
+	for (size_t i = 0; i < v.size(); i += 4) {
+		if (v[i] != r || v[i + 1] != g || v[i + 2] != b || v[i + 3] != a) return false;
+	}
+	return true;
+}
+} // namespace
+
+PSM_TEST(sampled_clear_in_metadata) {
+	CONF_START();
+	for (const bool gpu: {false, true}) {
+		PSM_CHECK(All(Sampled(0x00, gpu), 0, 0, 0, 0));
+		PSM_CHECK(All(Sampled(0x40, gpu), 0, 0, 0, 1));
+		PSM_CHECK(All(Sampled(0xc0, gpu), 1, 1, 1, 1));
+	}
+	// Not compressed, or not an image with compression: its memory.
+	PSM_CHECK(!All(Sampled(0xff, false), 0, 0, 0, 0));
+	PSM_CHECK(Sampled(0xff, true)[0] > 0.5f);
+	PSM_CHECK(Sampled(0x00, true, false)[0] > 0.5f);
+}
+
+// --- an image that kernels read and write in place (a screen's shadow mask), and that the game clears before that by a
+// fill of its compression data alone, every frame. Without that clear each frame goes on from the one before.
+
+PSM_TEST(image_clear_in_metadata) {
+	CONF_START();
+	const uint64_t a = Alloc(128 * 128 * 4, 65536), dcc = Alloc(4096, 4096);
+	std::memset(Host(dcc), 0xff, 4096);
+	CpuWrote(dcc, 4096);
+	auto written = TextureSharp(a, N, N, F8888_UNORM, 0x1b, 0xfacu), read = written;
+	read.w[6] |= (1u << 21u) | (1u << 22u) | static_cast<uint32_t>(((dcc >> 8u) & 0xffu) << 24u);
+	read.w[7] = static_cast<uint32_t>(dcc >> 16u);
+	// What the read of each step sees, and the fill before it (0: none).
+	const struct {
+		uint32_t fill;
+		float    seen;
+	} steps[] = {{0xc0c0c0c0u, 1.0f}, {0xc0c0c0c0u, 1.0f}, {0, 0.5f}, {0x00000001u, 0.0f}, {0xffffffffu, 0.5f}, {0xc0c0c0c0u, 1.0f}};
+	std::vector<uint64_t> out;
+	Cmd                   c;
+	for (const auto& step: steps) {
+		if (step.fill != 0) {
+			const uint32_t word = step.fill == 1u ? 0u : step.fill;
+			c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(dcc, 4, 1024, F32_UINT)), {word, word, word, word, 1024u}}), 64, 1, 1, 1);
+			c.Dispatch(16, 1, 1);
+			c.Barrier();
+		}
+		out.push_back(Alloc(N * N * 16, 256));
+		c.Cs(CONF_CS(cs_image_to_buffer), Words({W(read), W(BufferSharp(out.back(), 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+		c.Cs(CONF_CS(cs_image_fill), Words({W(written), W({0.5f, 0.5f, 0.5f, 0.5f})}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	for (size_t i = 0; i < out.size(); i++) {
+		CpuReads(out[i], N * N * 16);
+		for (const uint32_t at: {0u, N * N * 2u + 17u, N * N * 4u - 4u}) PSM_NEAR(HostAs<float>(out[i])[at], steps[i].seen, 0.01f);
+	}
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

@@ -1527,6 +1527,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 		}
 		return;
 	}
+	NoteSmallFill(dst, bytes, value);
 	NoteMetadataWrite(dst, bytes, true, value);
 	if (bytes >= 65536u && ConsumeSurfaceFill(dst, bytes, value)) {
 		return; // a surface's next pass clears instead

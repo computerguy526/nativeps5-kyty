@@ -120,6 +120,7 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh) {
 	}
 	return t;
 }
+void MarkImageWritten(uint64_t, id<MTLTexture>) {}
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
 }

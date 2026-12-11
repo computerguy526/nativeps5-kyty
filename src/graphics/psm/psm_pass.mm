@@ -775,6 +775,43 @@ void NoteDrawEncoded(const PassInfo& pass) {
 	(void)pass;
 }
 
+// Images that a T# with compression names, by texture. Kernels write them, so no bind as a target takes their clears.
+static std::unordered_map<const void*, ColorAttachment> g_clearable_images;
+
+void NoteClearableImage(id<MTLTexture> texture, const ColorAttachment& color) {
+	if (texture == nil) {
+		return;
+	}
+	RegisterMeta(color.meta, 1, false);
+	if (g_clearable_images.size() > 512) {
+		g_clearable_images.clear();
+	}
+	g_clearable_images[(__bridge const void*)texture] = color;
+}
+
+static void ClearImage(id<MTLTexture> base) {
+	const auto it = g_clearable_images.find((__bridge const void*)base);
+	if (it == g_clearable_images.end() || !MetaClearPending(it->second.meta, 0, 1) ||
+	    !MetaClearNamesColour(it->second.meta) || (base.usage & MTLTextureUsageRenderTarget) == 0) {
+		return;
+	}
+	const auto color = it->second;
+	double value[4] = {};
+	if (!TakeColorClear(color, value)) {
+		return;
+	}
+	EndPass(EndReason::Clear);
+	MTLRenderPassDescriptor* rp         = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture      = base;
+	rp.colorAttachments[0].loadAction   = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction  = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor   = MTLClearColorMake(value[0], value[1], value[2], value[3]);
+	(void)BeginRenderPass(rp);
+	EndRenderPass();
+	MarkImageWritten(color.surface.address, base);
+	MutableTargetCounters().sampled_clears++;
+}
+
 // A pass that only clears, when a fast clear of this texture is pending.
 static void MaterializePendingClear(id<MTLTexture> base) {
 	if (!AnyMetaClearPending()) {
@@ -782,6 +819,7 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 	}
 	const auto it = g_clearable.find((__bridge const void*)base);
 	if (it == g_clearable.end()) {
+		ClearImage(base); // (a target knows the colours that only its registers have)
 		return;
 	}
 	const auto color = it->second.color;
