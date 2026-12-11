@@ -173,6 +173,8 @@ struct Renderer {
 
 // The renderer the front end calls. psm_keel.mm installs psm's at load; a test installs a fake. Never null once a
 // renderer is installed; calls before that are a programming error (Current() returns null).
+// The register state at a draw as a digest (psm_keel_regs.mm): keel/trace's TraceOptions.regs_hash. n = bytes hashed.
+void            PsmRegsHash(const Regs&, uint64_t* out_hash, uint64_t* out_n);
 void            SetRenderer(const Renderer* renderer) noexcept;
 const Renderer* Current() noexcept;
 

@@ -17,6 +17,10 @@
 #import <Metal/Metal.h>
 
 #include "common/guestAddress.h"
+#if defined(KEEL_GPU)
+#include "keel/cap/capHook.h"
+#include "keel/render.h"
+#endif
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_writelog.h"
@@ -1194,6 +1198,9 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 		std::memset(out, 0, usable);
 		return false;
 	}
+#endif
+#if defined(KEEL_GPU)
+	Keel::Cap::NoteGuestRead(address, out, usable); // keelcap: what psm read of guest memory through its own alias
 #endif
 	return usable == size;
 }
