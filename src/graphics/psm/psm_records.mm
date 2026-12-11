@@ -21,8 +21,8 @@ namespace Libs::Graphics::Psm::Records {
 
 namespace {
 
-// state: [0] records over their bounds, [1] vertices x instances so far, in 16s. out: five dwords, vertices x instances,
-// 1 (fitted) or 2 (not). Each word of the game's is read once: the game may write them meanwhile.
+// state: [1] vertices x instances so far, in 16s. out: five dwords, vertices x instances, 1 (fitted) or 2 (not), the
+// instances that it asked for. Each word of the game's is read once: the game may write them meanwhile.
 NSString* const Kernel = @R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -39,30 +39,45 @@ kernel void psm_take_records(device const Entry* entries [[buffer(0)]], device u
   if (fits && total != 0ul) {
     fits = atomic_fetch_add_explicit(state + 1, uint(total / 16ul) + 1u, memory_order_relaxed) <= most;
   }
-  if (!fits) atomic_fetch_add_explicit(state, 1u, memory_order_relaxed);
   device uint* d = out + i * 8u;
   d[0] = vertices; d[1] = fits ? instances : 0u; d[2] = first; d[3] = third; d[4] = fourth;
-  d[5] = uint(min(total, 0xfffffffful)); d[6] = fits ? 1u : 2u; d[7] = 0u;
+  d[5] = uint(min(total, 0xfffffffful)); d[6] = fits ? 1u : 2u; d[7] = instances;
 }
 )";
 
-constexpr uint32_t Slots = 8, PerSlot = 2000, Header = 256;
+constexpr uint32_t Slots = 8, PerSlot = 4000, Header = 256;
 
+// A record that was taken.
+struct Taken {
+	Entry    bounds;      // (its address: for the GPU)
+	uint64_t address = 0; // in guest memory
+	uint64_t key     = 0; // whose (Writers); 0: known by its address (Sites)
+	bool     used    = false; // by a draw: only then is it one
+};
 // The records taken in one frame.
 struct Slot {
-	id<MTLBuffer>         buffer = nil;
-	uint64_t              frame = 0, tick = 0; // frame + 1; the last tick that uses it
-	std::vector<uint64_t> addresses;
+	id<MTLBuffer>      buffer = nil;
+	uint64_t           frame = 0, tick = 0; // frame + 1; the last tick that uses it
+	std::vector<Taken> taken;
 };
 struct State {
-	std::mutex            mutex; // the sites
+	std::mutex            mutex; // the sites, the writers, the buffers
 	Sites                 sites;
-	std::atomic<bool>     any {false}; // a draw used one
+	Writers               writers;
+	Buffers               buffers;
+	std::atomic<bool>     any {false}; // a draw used a record
+	std::atomic<uint64_t> held {0};    // frame + 1 of the last draw whose record was not known
 	// The recording thread's:
+	struct Bound {
+		uint64_t address = 0, size = 0;
+		uint32_t binding = 0;
+	};
 	Slot                  slots[Slots];
-	std::vector<uint64_t> written; // to take behind the dispatch that is being recorded
-	uint64_t              encoder = 0;
-	uint64_t              early = 0, late = 0, refused = 0, over = 0, frames = 0;
+	std::vector<uint64_t> written; // sites to take behind the dispatch that is being recorded
+	std::vector<Bound>    bound;   // what it may write
+	uint64_t              encoder = 0, frames = 0, told = 0;
+	std::atomic<uint64_t> early {0}, drawn {0}, late {0}, refused {0}, over {0}, free {0};
+	uint64_t              counted = 0, uncopied = 0; // frames; draws whose kernel's records were not taken
 	uint64_t              unseen = 0; // OnlyWatches(): written by the GPU in a way that nobody looked behind
 };
 State& S() {
@@ -74,17 +89,40 @@ uint64_t Frame() {
 	return GetCounters().presents.load(std::memory_order_relaxed);
 }
 
+using ULL = unsigned long long;
+
+// record: the five dwords, as the game had them.
+void SayOver(const Entry& bounds, uint64_t address, uint64_t key, const uint32_t record[5], const char* where) {
+	auto& s = S();
+	s.over.fetch_add(1, std::memory_order_relaxed);
+	if (s.told++ < 24) {
+		PSM_LOG("records: over its bounds (%s): 0x%llx of kernel %016llx: count %u instances %u, %u %u %u | at most %u x %u, %llu in all, %u indices",
+		        where, static_cast<ULL>(address), static_cast<ULL>(key), record[0], record[1], record[2], record[3], record[4], bounds.vertices,
+		        bounds.instances, static_cast<ULL>(bounds.total), bounds.elements);
+	}
+}
+
 // What the GPU has made of a slot's records.
 void Harvest(const Slot& slot) {
 	auto&       s     = S();
 	const auto* bytes = static_cast<const uint8_t*>(slot.buffer.contents);
-	s.over += *reinterpret_cast<const uint32_t*>(bytes);
 	std::lock_guard lock(s.mutex);
-	for (size_t i = 0; i < slot.addresses.size(); i++) {
-		uint32_t record[8];
+	for (size_t i = 0; i < slot.taken.size(); i++) {
+		const auto& taken = slot.taken[i];
+		uint32_t    record[8];
 		std::memcpy(record, bytes + Header + i * RecordStride, sizeof(record));
-		if (record[6] != 0) {
-			s.sites.Result(slot.addresses[i], record[5], record[6] == 1, slot.frame - 1u);
+		if (!taken.used || record[6] == 0) {
+			continue; // (no draw's: it may be anything)
+		}
+		const bool fitted = record[6] == 1;
+		if (!fitted) {
+			const uint32_t words[5] {record[0], record[7], record[2], record[3], record[4]};
+			SayOver(taken.bounds, taken.address, taken.key, words, "taken");
+		}
+		if (taken.key != 0) {
+			s.writers.Result(taken.key, record[5], fitted, slot.frame - 1u);
+		} else {
+			s.sites.Result(taken.address, record[5], fitted, slot.frame - 1u);
 		}
 	}
 }
@@ -103,7 +141,7 @@ Slot* Now() {
 	}
 	if (slot.buffer != nil) {
 		Harvest(slot);
-		std::memset(slot.buffer.contents, 0, Header + slot.addresses.size() * RecordStride);
+		std::memset(slot.buffer.contents, 0, Header + slot.taken.size() * RecordStride);
 	} else {
 		slot.buffer = [Device() newBufferWithLength:Header + PerSlot * RecordStride
 		                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
@@ -114,23 +152,61 @@ Slot* Now() {
 		std::memset(slot.buffer.contents, 0, slot.buffer.length);
 		Memory::AddResident(slot.buffer);
 	}
-	slot.addresses.clear();
+	slot.taken.clear();
 	slot.frame = frame;
 	slot.tick  = Sync::CurrentTick();
 	return &slot;
 }
+// The slot that has the records taken in `frame`. Null: not any more.
+Slot* Of(uint64_t frame) {
+	auto& slot = S().slots[(frame + 1u) % Slots];
+	return slot.frame == frame + 1u && slot.buffer != nil ? &slot : nullptr;
+}
 
-// Takes the records at these addresses (sites all of them), one behind the other, on the compute encoder (which ends an
-// open pass). Null: not.
-Slot* Take(std::span<const uint64_t> addresses) {
+// Takes these records, one behind the other, on the compute encoder (which ends an open pass); their bounds' addresses
+// are not set yet. Null: not.
+Slot* Take(std::vector<Taken>& records) {
 	auto&                       s        = S();
 	auto*                       slot     = Now();
 	id<MTLComputePipelineState> pipeline = Compute::BuiltinPipeline("psm_take_records", Kernel, @"psm_take_records");
-	if (slot == nullptr || pipeline == nil || addresses.empty() || slot->addresses.size() + addresses.size() > PerSlot) {
+	if (slot == nullptr || pipeline == nil || records.empty() || slot->taken.size() + records.size() > PerSlot) {
 		return nullptr;
 	}
 	static std::vector<Entry> entries;
 	entries.clear();
+	for (auto& record: records) {
+		const uint32_t bytes = record.bounds.indexed != 0 ? 20 : 16;
+		const auto     ref   = Memory::Resolve(record.address, bytes);
+		if (!ref || ref.size < bytes) {
+			return nullptr;
+		}
+		record.bounds.address = ref.gpu_address;
+		entries.push_back(record.bounds);
+		Sync::NoteGpuRead(record.address, bytes);
+	}
+	id<MTLComputeCommandEncoder> encoder = ComputeEncoder();
+	const auto                   upload  = Memory::Upload(entries.data(), entries.size() * sizeof(Entry), 16);
+	if (encoder == nil || upload.buffer == nil) {
+		return nullptr;
+	}
+	Sync::BeforeDispatch(encoder, true);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:upload.buffer offset:upload.offset atIndex:0];
+	[encoder setBuffer:slot->buffer offset:Header + slot->taken.size() * RecordStride atIndex:1];
+	[encoder setBuffer:slot->buffer offset:0 atIndex:2];
+	[encoder setBytes:&FrameTotal length:sizeof(FrameTotal) atIndex:3];
+	[encoder dispatchThreads:MTLSizeMake(entries.size(), 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<size_t>(entries.size(), 32), 1, 1)];
+	slot->tick = Sync::CurrentTick();
+	slot->taken.insert(slot->taken.end(), records.begin(), records.end());
+	s.encoder = Sync::EncoderSerial();
+	return slot;
+}
+
+// The records at these addresses (sites all of them). Null: not.
+Slot* TakeSites(std::span<const uint64_t> addresses, bool used) {
+	auto&                     s = S();
+	static std::vector<Taken> records;
+	records.clear();
 	{
 		std::lock_guard lock(s.mutex);
 		for (const auto address: addresses) {
@@ -138,42 +214,65 @@ Slot* Take(std::span<const uint64_t> addresses) {
 			if (site == nullptr) {
 				return nullptr;
 			}
-			entries.push_back(Sites::EntryOf(*site));
+			records.push_back({Sites::EntryOf(*site), address, 0, used});
 		}
 	}
-	for (size_t i = 0; i < addresses.size(); i++) {
-		const uint32_t bytes = entries[i].indexed != 0 ? 20 : 16;
-		const auto     ref   = Memory::Resolve(addresses[i], bytes);
-		if (!ref || ref.size < bytes) {
-			return nullptr;
-		}
-		entries[i].address = ref.gpu_address;
-		Sync::NoteGpuRead(addresses[i], bytes);
-	}
-	id<MTLComputeCommandEncoder> encoder = ComputeEncoder();
-	const auto                   upload  = Memory::Upload(entries.data(), entries.size() * sizeof(Entry), 16);
-	if (encoder == nil || upload.buffer == nil) {
-		return nullptr;
-	}
-	const auto first = static_cast<uint32_t>(slot->addresses.size());
-	Sync::BeforeDispatch(encoder, true);
-	[encoder setComputePipelineState:pipeline];
-	[encoder setBuffer:upload.buffer offset:upload.offset atIndex:0];
-	[encoder setBuffer:slot->buffer offset:Header + uint64_t {first} * RecordStride atIndex:1];
-	[encoder setBuffer:slot->buffer offset:0 atIndex:2];
-	[encoder setBytes:&FrameTotal length:sizeof(FrameTotal) atIndex:3];
-	[encoder dispatchThreads:MTLSizeMake(entries.size(), 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<size_t>(entries.size(), 32), 1, 1)];
-	slot->tick = Sync::CurrentTick();
-	s.encoder  = Sync::EncoderSerial();
-	std::lock_guard lock(s.mutex);
-	for (size_t i = 0; i < addresses.size(); i++) {
-		slot->addresses.push_back(addresses[i]);
-		if (auto* site = s.sites.Find(addresses[i]); site != nullptr) {
-			site->place = first + static_cast<uint32_t>(i);
-			site->taken = slot->frame;
+	auto* slot = Take(records);
+	if (slot != nullptr) {
+		const auto      first = static_cast<uint32_t>(slot->taken.size() - records.size());
+		std::lock_guard lock(s.mutex);
+		for (size_t i = 0; i < addresses.size(); i++) {
+			if (auto* site = s.sites.Find(addresses[i]); site != nullptr) {
+				site->place = first + static_cast<uint32_t>(i);
+				site->taken = slot->frame;
+			}
 		}
 	}
 	return slot;
+}
+
+// A buffer that a kernel has written: if it is one that writes records, they are taken. How many.
+size_t TakeBuffer(uint64_t address, uint64_t size, uint64_t key) {
+	auto&                     s     = S();
+	Buffers::Buffer           buffer {.size = size, .key = key, .frame = Frame()};
+	static std::vector<Taken> records;
+	records.clear();
+	{
+		std::lock_guard lock(s.mutex);
+		if (const auto* writer = s.writers.Find(key); writer != nullptr) {
+			const auto bounds = Writers::EntryOf(*writer);
+			buffer.count      = writer->Count(size);
+			buffer.first      = writer->first;
+			buffer.stride     = writer->stride;
+			for (uint32_t i = 0; i < buffer.count; i++) {
+				records.push_back({bounds, address + buffer.first + uint64_t {i} * buffer.stride, key, false});
+			}
+		}
+	}
+	if (!records.empty()) {
+		if (auto* slot = Take(records); slot != nullptr) {
+			buffer.taken = true;
+			buffer.place = static_cast<uint32_t>(slot->taken.size() - records.size());
+		}
+	}
+	std::lock_guard lock(s.mutex);
+	s.buffers.Add(address, buffer);
+	return buffer.taken ? records.size() : 0;
+}
+
+// A draw uses the record at `address`, which a dispatch wrote: its kernel is known for it from now on. The place of what
+// was taken, -1: none was. buffer: null, no dispatch wrote it; base: where it is. The mutex is held.
+int UseBuffer(uint64_t address, bool indexed, uint32_t elements, const Buffers::Buffer*& buffer, uint64_t& base) {
+	auto&                  s     = S();
+	const Buffers::Buffer* found = nullptr;
+	base                         = s.buffers.Find(address, indexed ? 20 : 16, found);
+	buffer                       = base != 0 ? found : nullptr;
+	if (base == 0) {
+		return -1;
+	}
+	(void)s.writers.Use(found->key, static_cast<uint32_t>(address - base), indexed, elements, Frame());
+	const auto index = found->Index(address - base);
+	return index >= 0 ? static_cast<int>(found->place) + index : -1;
 }
 
 // The GPU writes guest memory (Sync::NoteGpuWrite: before what writes it is recorded).
@@ -183,6 +282,7 @@ void NoteWrite(uint64_t address, uint64_t size) {
 		return;
 	}
 	std::lock_guard lock(s.mutex);
+	s.buffers.Wrote(address, size);
 	s.sites.Wrote(address, size, Frame(), [&s](uint64_t site) {
 		if (s.written.size() < 256 && std::ranges::find(s.written, site) == s.written.end()) {
 			s.written.push_back(site);
@@ -194,6 +294,7 @@ void NoteWritesAnywhere() {
 	if (s.any.load(std::memory_order_relaxed)) {
 		std::lock_guard lock(s.mutex);
 		s.sites.WroteAnywhere();
+		s.buffers.WroteAnywhere();
 	}
 }
 
@@ -217,30 +318,67 @@ void Init() {
 	}
 }
 
-bool Known(uint64_t address, uint32_t count, uint64_t stride) {
-	auto&           s     = S();
-	const auto      frame = Frame();
-	std::lock_guard lock(s.mutex);
-	for (uint32_t i = 0; i < count; i++) {
-		if (!s.sites.Known(address + uint64_t {i} * stride, frame)) {
-			return false;
-		}
+// Whether a record is bounded and its kernel (or it) known. The mutex is held.
+static bool IsKnown(uint64_t address, uint64_t frame) {
+	auto&                  s      = S();
+	const Buffers::Buffer* buffer = nullptr;
+	if (const auto base = s.buffers.Find(address, 16, buffer); base != 0) {
+		return buffer->Index(address - base) >= 0 && s.writers.Known(buffer->key, frame);
 	}
-	return count != 0;
+	return s.sites.Known(address, frame);
 }
 
-void AfterDispatch() {
+bool Known(uint64_t address, uint32_t count, uint64_t stride) {
+	auto&      s     = S();
+	const auto frame = Frame();
+	bool       known = count != 0;
+	{
+		std::lock_guard lock(s.mutex);
+		for (uint32_t i = 0; i < count && known; i++) {
+			known = IsKnown(address + uint64_t {i} * stride, frame);
+		}
+	}
+	if (!known) {
+		s.held.store(frame + 1u, std::memory_order_relaxed);
+	}
+	return known;
+}
+
+void BeginDispatch() noexcept {
+	S().bound.clear();
+}
+
+void NoteBuffer(uint32_t binding, uint64_t address, uint64_t size) {
 	auto& s = S();
-	if (s.written.empty()) { // (so it is when neither word is on)
+	if (size < 16u || size > Writers::LargestBuffer || !s.any.load(std::memory_order_relaxed)) {
+		return; // (`any`: nothing of the kind is drawn, or neither word is on)
+	}
+	for (const auto& bound: s.bound) {
+		if (bound.address == address && bound.size == size) {
+			return; // (the resources are bound again after a commit)
+		}
+	}
+	s.bound.push_back({address, size, binding});
+}
+
+void AfterDispatch(uint64_t kernel) {
+	auto& s = S();
+	if (s.written.empty() && s.bound.empty()) { // (so it is when neither word is on)
 		return;
 	}
-	static std::vector<uint64_t> list;
+	static std::vector<uint64_t>     list;
+	static std::vector<State::Bound> bound;
 	list.clear();
 	list.swap(s.written);
+	bound.clear();
+	bound.swap(s.bound);
 	if (Sync::HoldsDispatches()) {
 		return; // it may be one of those that writes them, and it has not run: they are taken at the draw
 	}
-	if (Take(list) != nullptr) {
+	for (const auto& b: bound) {
+		s.early += TakeBuffer(b.address, b.size, kernel ^ (uint64_t {b.binding} + 1u) * 0x9e3779b97f4a7c15ull);
+	}
+	if (!list.empty() && TakeSites(list, false) != nullptr) {
 		s.early += list.size();
 	}
 }
@@ -252,14 +390,51 @@ Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, u
 		s.refused++;
 		return {};
 	}
+	s.any.store(true, std::memory_order_relaxed);
 	const auto                   frame = Frame();
 	static std::vector<uint64_t> list;
 	list.clear();
+	// A buffer whose records were not taken behind its dispatch, as it was not known yet where they are: now.
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t base = 0, size = 0, key = 0;
+		{
+			std::lock_guard        lock(s.mutex);
+			const Buffers::Buffer* buffer = nullptr;
+			if (UseBuffer(address + uint64_t {i} * stride, indexed, elements, buffer, base) < 0 && buffer != nullptr) {
+				size = buffer->size;
+				key  = buffer->key;
+			}
+		}
+		if (size != 0) {
+			s.late += TakeBuffer(base, size, key);
+		}
+	}
 	bool     taken = false;
 	uint32_t place = 0;
 	{
 		std::lock_guard lock(s.mutex);
 		for (uint32_t i = 0; i < count; i++) {
+			const Buffers::Buffer* buffer = nullptr;
+			uint64_t               base   = 0;
+			const auto             at     = UseBuffer(address + uint64_t {i} * stride, indexed, elements, buffer, base);
+			if (buffer != nullptr) {
+				auto* slot = at >= 0 ? Of(buffer->frame) : nullptr;
+				if (slot == nullptr || (i != 0 && (!taken || static_cast<uint32_t>(at) != place + i))) {
+					s.uncopied++; // (bounded at the draw: psm_draw.mm ClampRecords)
+					return {};
+				}
+				slot->taken[static_cast<size_t>(at)].used = true;
+				if (i == 0) {
+					taken = true;
+					place = static_cast<uint32_t>(at);
+				}
+				if (i + 1u == count) {
+					slot->tick = Sync::CurrentTick();
+					s.drawn++;
+					return {(__bridge void*)slot->buffer, Header + uint64_t {place} * RecordStride, s.encoder};
+				}
+				continue;
+			}
 			const auto* site = s.sites.Use(address + uint64_t {i} * stride, indexed, elements, frame);
 			if (site == nullptr) {
 				s.refused++;
@@ -269,21 +444,23 @@ Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, u
 			taken = count == 1 && site->taken == frame + 1u;
 			place = site->place;
 		}
-	}
-	s.any.store(true, std::memory_order_relaxed);
-	auto* slot = taken ? Now() : nullptr;
-	if (slot == nullptr) {
-		place = 0;
-		slot  = Now();
-		if (slot != nullptr) {
-			place = static_cast<uint32_t>(slot->addresses.size());
-			slot  = Take(list);
+		if (list.size() != count) {
+			s.refused++; // (some of a dispatch's, some not)
+			return {};
 		}
+	}
+	auto* slot = taken ? Now() : nullptr;
+	if (slot == nullptr || place >= slot->taken.size()) {
+		slot = TakeSites(list, true);
 		if (slot == nullptr) {
 			s.refused++;
 			return {};
 		}
+		place = static_cast<uint32_t>(slot->taken.size()) - count;
 		s.late++;
+	} else {
+		slot->taken[place].used = true;
+		s.drawn++;
 	}
 	slot->tick = Sync::CurrentTick();
 	return {(__bridge void*)slot->buffer, Header + uint64_t {place} * RecordStride, s.encoder};
@@ -293,60 +470,111 @@ void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, 
 	auto&          s     = S();
 	const uint32_t bytes = indexed ? 20 : 16;
 	const auto     frame = Frame();
+	(void)Known(address, count, stride); // (for the line in the log)
+	s.any.store(true, std::memory_order_relaxed);
 	for (uint32_t i = 0; i < std::min(count, 64u); i++) {
 		const auto at = address + uint64_t {i} * stride;
 		Entry      bounds;
+		uint64_t   key = 0;
 		{
-			std::lock_guard lock(s.mutex);
-			const auto*     site = s.sites.Use(at, indexed, elements, frame);
-			if (site == nullptr) {
-				s.refused++;
-				continue;
+			std::lock_guard        lock(s.mutex);
+			const Buffers::Buffer* buffer = nullptr;
+			uint64_t               base   = 0;
+			const auto             place  = UseBuffer(at, indexed, elements, buffer, base);
+			if (buffer != nullptr) {
+				if (auto* slot = place >= 0 ? Of(buffer->frame) : nullptr; slot != nullptr) {
+					slot->taken[static_cast<size_t>(place)].used = true; // the kernel behind its dispatch tells
+					s.drawn++;
+					continue;
+				}
+				key = buffer->key;
+				s.uncopied++;
+				if (const auto* writer = s.writers.Find(key); writer != nullptr) {
+					bounds = Writers::EntryOf(*writer);
+				}
+			} else {
+				const auto* site = s.sites.Use(at, indexed, elements, frame);
+				if (site == nullptr) {
+					s.refused++;
+					continue;
+				}
+				if (site->taken == frame + 1u) {
+					if (auto* slot = Of(frame); slot != nullptr && site->place < slot->taken.size()) {
+						slot->taken[site->place].used = true;
+						s.drawn++;
+						continue;
+					}
+				}
+				bounds = Sites::EntryOf(*site);
 			}
-			if (site->taken == frame + 1u) {
-				continue; // the kernel behind its dispatch tells
-			}
-			bounds = Sites::EntryOf(*site);
 		}
-		s.any.store(true, std::memory_order_relaxed);
 		const auto tick = Memory::GpuWriteTick(at, bytes);
 		uint32_t   record[5] {};
 		if ((tick != 0 && !Sync::IsFree(tick)) || !Memory::Read(at, record, bytes)) {
 			s.unseen++; // (a record's first frame: whose it is was not known then)
 			continue;
 		}
-		const bool fits = Fits(bounds, record);
-		s.late++;
-		s.over += fits ? 0 : 1;
+		const bool      fits = Fits(bounds, record);
 		std::lock_guard lock(s.mutex);
-		s.sites.Result(at, std::min<uint64_t>(uint64_t {record[0]} * record[1], 0xffffffffu), fits, frame);
+		s.late++;
+		if (!fits) {
+			SayOver(bounds, at, key, record, "at the draw");
+		}
+		const auto total = std::min<uint64_t>(uint64_t {record[0]} * record[1], 0xffffffffu);
+		if (key != 0) {
+			s.writers.Result(key, total, fits, frame);
+		} else {
+			s.sites.Result(at, total, fits, frame);
+		}
 	}
 }
 
 uint64_t CountOver() noexcept {
 	return S().over;
 }
+uint64_t CountTaken() noexcept {
+	return S().drawn;
+}
+uint64_t CountFree() noexcept {
+	return S().free;
+}
 
 void FrameEnd() {
 	if (!On() && !OnlyWatches()) {
 		return;
 	}
-	auto& s = S();
-	if (++s.frames % 64u == 0) {
+	auto&      s     = S();
+	const auto frame = Frame();
+	s.frames++;
+	{
 		std::lock_guard lock(s.mutex);
-		s.sites.Forget(Frame());
+		s.buffers.Forget(frame);
+		if (s.frames % 64u == 0) {
+			s.sites.Forget(frame);
+			s.writers.Forget(frame);
+		}
 	}
-	if (s.frames % 300u == 0 && s.any.load(std::memory_order_relaxed)) {
-		size_t sites = 0, known = 0;
+	if (!s.any.load(std::memory_order_relaxed)) {
+		return;
+	}
+	s.counted++;
+	if (const auto held = s.held.load(std::memory_order_relaxed); held == 0 || frame + 1u >= held + Remembered) {
+		s.free++;
+	}
+	if (s.frames % 300u == 0) {
+		size_t sites = 0, known = 0, writers = 0, known_writers = 0;
 		{
 			std::lock_guard lock(s.mutex);
-			sites = s.sites.Size();
-			known = s.sites.CountKnown(Frame());
+			sites         = s.sites.Size();
+			known         = s.sites.CountKnown(frame);
+			writers       = s.writers.Size();
+			known_writers = s.writers.CountKnown(frame);
 		}
-		PSM_LOG("records: %zu, %zu of them known | taken behind their dispatch %llu, at the draw %llu, refused %llu, unseen %llu | OVER THEIR BOUNDS %llu%s",
-		        sites, known, static_cast<unsigned long long>(s.early), static_cast<unsigned long long>(s.late),
-		        static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.unseen), static_cast<unsigned long long>(s.over),
-		        OnlyWatches() ? " (only watched)" : "");
+		PSM_LOG("records: %zu kernels write some, %zu of them known; %zu by their address, %zu known | taken behind their dispatch %llu, draws with one of "
+		        "those %llu, taken at the draw %llu, not taken %llu, refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
+		        writers, known_writers, sites, known, static_cast<ULL>(s.early), static_cast<ULL>(s.drawn), static_cast<ULL>(s.late),
+		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
+		        static_cast<ULL>(s.counted), OnlyWatches() ? " (only watched)" : "");
 	}
 }
 

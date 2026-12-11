@@ -92,6 +92,76 @@ PSM_TEST(a_write_makes_a_taken_record_old) {
 	for (const uint64_t at: {0x1000, 0x1020, 0x1040, 0x1060}) PSM_EQ(sites.Find(at)->taken, uint64_t {0});
 }
 
+PSM_TEST(a_kernel_is_known_by_its_records) {
+	Writers            writers;
+	constexpr uint64_t K = 0xcc07, Other = 0xcc08;
+	uint64_t           frame = 100;
+	PSM_CHECK(!writers.Known(K, frame) && writers.Find(K) == nullptr);
+	// Where they are: the draws tell.
+	PSM_CHECK(writers.Use(K, 64, true, 600, frame) != nullptr);
+	PSM_CHECK(writers.Find(K)->Count(0x220) == 1 && writers.Find(K)->Count(83) == 0 && writers.Find(K)->Count(84) == 1);
+	PSM_CHECK(writers.Use(K, 0, true, 900, frame) != nullptr);
+	PSM_CHECK(writers.Find(K)->stride == 64 && writers.Find(K)->Count(0x220) == 9);
+	(void)writers.Use(K, 32, true, 30, frame);
+	PSM_CHECK(writers.Find(K)->stride == 32 && writers.Find(K)->first == 0 && writers.Find(K)->Count(0x220) == 17);
+	PSM_CHECK(writers.Find(K)->Count(uint64_t {1} << 16u) == Writers::MostRecords && writers.Find(K)->Count(19) == 0);
+	PSM_EQ(Writers::EntryOf(*writers.Find(K)).elements, 900u);
+	// Eight frames, however many records each has.
+	for (uint32_t i = 0; i < Enough; i++) {
+		PSM_CHECK(!writers.Known(K, frame));
+		frame++;
+		for (int k = 0; k < 20; k++) writers.Result(K, 300u * (i + 1u), true, frame);
+	}
+	PSM_CHECK(writers.Known(K, frame) && !writers.Known(Other, frame));
+	PSM_EQ(Writers::EntryOf(*writers.Find(K)).total, LeastTotal);
+	// One over its bounds.
+	writers.Result(K, 0xffffffffu, false, ++frame);
+	const auto wrong = frame;
+	for (uint32_t i = 0; i < Enough; i++) writers.Result(K, 300, true, ++frame);
+	PSM_CHECK(!writers.Known(K, wrong + Remembered - 1) && writers.Known(K, wrong + Remembered));
+	// Records of another layout, or of another kind of draw: from the start.
+	frame = wrong + Remembered;
+	(void)writers.Use(K, 36, true, 600, frame);
+	PSM_CHECK(!writers.Known(K, frame) && writers.Find(K)->first == 36 && writers.Find(K)->stride == 0);
+	for (uint32_t i = 0; i < Enough; i++) writers.Result(K, 300, true, ++frame);
+	PSM_CHECK(writers.Known(K, frame));
+	(void)writers.Use(K, 36, false, 0, frame);
+	PSM_CHECK(!writers.Known(K, frame) && !writers.Find(K)->indexed && writers.Find(K)->Bytes() == 16);
+	// Not too many, and not for ever.
+	for (uint64_t i = 1; i < Writers::Most; i++) PSM_CHECK(writers.Use(0x10000 + i, 0, true, 6, frame) != nullptr);
+	PSM_CHECK(writers.Use(0x20000, 0, true, 6, frame) == nullptr && writers.Use(K, 36, false, 0, frame) != nullptr);
+	writers.Forget(frame + Remembered + 1);
+	PSM_EQ(writers.Size(), size_t {0});
+}
+
+PSM_TEST(a_record_is_found_in_its_buffer) {
+	Buffers                buffers;
+	const Buffers::Buffer* b = nullptr;
+	PSM_EQ(buffers.Find(0x1000, 16, b), uint64_t {0});
+	buffers.Add(0x1000, {.size = 0x220, .key = 1, .frame = 7, .taken = true, .place = 40, .count = 17, .first = 0, .stride = 32});
+	PSM_CHECK(buffers.Find(0x1000, 20, b) == 0x1000 && b->key == 1 && b->Index(0) == 0 && b->Index(32) == 1 && b->Index(16 * 32) == 16);
+	PSM_CHECK(b->Index(17 * 32) == -1 && b->Index(4) == -1);
+	PSM_CHECK(buffers.Find(0x1200, 20, b) == 0x1000 && buffers.Find(0x1210, 20, b) == 0 && buffers.Find(0x0ff0, 16, b) == 0 && buffers.Find(0x1220, 4, b) == 0);
+	// Somebody else writes there: it is not what was taken.
+	buffers.Add(0x2000, {.size = 64, .key = 2, .frame = 7, .taken = true, .place = 60, .count = 1, .first = 8, .stride = 0});
+	buffers.Wrote(0x121f, 0x100);
+	PSM_CHECK(buffers.Find(0x1000, 16, b) == 0x1000 && b->Index(0) == -1);
+	PSM_CHECK(buffers.Find(0x2008, 16, b) == 0x2000 && b->Index(8) == 0 && b->Index(0) == -1 && b->Index(28) == -1);
+	buffers.Wrote(0x1ff0, 16), buffers.Wrote(0x2040, 16);
+	PSM_CHECK(buffers.Find(0x2008, 16, b) == 0x2000 && b->Index(8) == 0);
+	// A dispatch that writes some of it makes a buffer of its own.
+	buffers.Add(0x2020, {.size = 64, .key = 3, .frame = 8});
+	PSM_CHECK(buffers.Find(0x2008, 16, b) == 0 && buffers.Find(0x2020, 16, b) == 0x2020 && b->key == 3);
+	buffers.Add(0x2020, {.size = 32, .key = 4, .frame = 8, .taken = true});
+	PSM_CHECK(buffers.Find(0x2020, 16, b) == 0x2020 && b->key == 4 && buffers.Find(0x2040, 16, b) == 0);
+	buffers.WroteAnywhere();
+	PSM_CHECK(buffers.Find(0x2020, 16, b) == 0x2020 && !b->taken);
+	buffers.Forget(8);
+	PSM_EQ(buffers.Size(), size_t {2});
+	buffers.Forget(9);
+	PSM_EQ(buffers.Size(), size_t {1});
+}
+
 PSM_TEST(records_are_forgotten_and_bounded_in_number) {
 	Sites sites;
 	for (uint64_t i = 0; i < Sites::Most; i++) PSM_CHECK(sites.Use(0x1000 + i * 32, true, 6, 100) != nullptr);

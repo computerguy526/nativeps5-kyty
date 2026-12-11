@@ -8,10 +8,14 @@
 // busy for seconds. So:
 //  - Right behind the dispatch that wrote it, or where that is not known yet, right before the draw (which ends the
 //    open pass), a kernel of ours takes the record into memory of ours and bounds it. The draw reads only that.
-//  - Bounds: the draw's index buffer, 65,536 instances, four times the most that the record ever had, and a total for
-//    all of them in a frame. What is over them draws nothing and is counted.
-//  - A record is known once it was right in eight frames. While a frame draws with one that is not, the delayed mesh
-//    record is read on the CPU, as without it (psm_draw.mm DelayedMeshDraw).
+//  - Such records are mostly in the frame's own memory: the next frame has them somewhere else. So what is known is
+//    known of the kernel that writes them (Writers): where in its buffer they are, and how large they get. All records of
+//    such a buffer are taken behind the dispatch, before a draw has asked for one.
+//  - Bounds: the largest index buffer that this kernel's draws had, 65,536 instances, four times the most that a record
+//    of its ever had, and a total for all of them in a frame. What is over them draws nothing and is counted.
+//  - A kernel is known once the records of its that draws used were right in eight frames. While a frame draws with a
+//    record that was not taken, or whose kernel is not known, the delayed mesh record is read on the CPU, as without it
+//    (psm_draw.mm DelayedMeshDraw). A record that no dispatch wrote through a binding is known by its address (Sites).
 //  - So it is in a level's first 300 frames (Start): both stalls that there were came right behind a level's load.
 // What this does not bound: how many pixels a draw covers.
 // NPS5_PSM_MESH_SAFE=2: only watches, with the mesh record read on the CPU (NPS5_PSM_NATIVE_MESH_INDIRECT=0, which it sets):
@@ -21,6 +25,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <numeric>
+#include <unordered_map>
 
 namespace Libs::Graphics::Psm::Records {
 
@@ -40,13 +46,28 @@ static_assert(sizeof(Entry) == 32);
 	       (e.indexed == 0 || uint64_t {record[2]} + record[0] <= e.elements);
 }
 
+inline constexpr uint32_t Enough     = 8;   // right results
+inline constexpr uint64_t Remembered = 300; // frames
+inline constexpr uint64_t MostTotal = uint64_t {1} << 24u, LeastTotal = uint64_t {1} << 18u;
+
+// elements: of the index buffer, 0: not known; most: vertices x instances of the results that were right so far.
+[[nodiscard]] inline Entry EntryOf(bool indexed, uint32_t elements, uint32_t right, uint64_t most) {
+	Entry e;
+	e.vertices  = indexed && elements != 0 ? std::min(elements, 1u << 24u) : 1u << 20u;
+	e.instances = 1u << 16u;
+	e.total     = right >= Enough ? std::clamp(most * 4u, LeastTotal, MostTotal) : MostTotal;
+	e.indexed   = indexed ? 1 : 0;
+	e.elements  = elements != 0 ? elements : UINT32_MAX;
+	return e;
+}
+
 // The records that draws use, by their guest addresses. One thread at a time.
 class Sites {
 public:
 	static constexpr size_t   Most       = 1024;
-	static constexpr uint32_t Enough     = 8;   // right results
-	static constexpr uint64_t Remembered = 300; // frames
-	static constexpr uint64_t MostTotal = uint64_t {1} << 24u, LeastTotal = uint64_t {1} << 18u;
+	static constexpr uint32_t Enough     = Records::Enough;
+	static constexpr uint64_t Remembered = Records::Remembered;
+	static constexpr uint64_t MostTotal = Records::MostTotal, LeastTotal = Records::LeastTotal;
 
 	struct Site {
 		bool     indexed  = false;
@@ -100,15 +121,7 @@ public:
 			site.taken = 0;
 		}
 	}
-	[[nodiscard]] static Entry EntryOf(const Site& site) {
-		Entry e;
-		e.vertices  = site.indexed && site.elements != 0 ? std::min(site.elements, 1u << 24u) : 1u << 20u;
-		e.instances = 1u << 16u;
-		e.total     = site.right >= Enough ? std::clamp(site.most * 4u, LeastTotal, MostTotal) : MostTotal;
-		e.indexed   = site.indexed ? 1 : 0;
-		e.elements  = site.elements != 0 ? site.elements : UINT32_MAX;
-		return e;
-	}
+	[[nodiscard]] static Entry EntryOf(const Site& site) { return Records::EntryOf(site.indexed, site.elements, site.right, site.most); }
 	// What a taken record was: vertices x instances; whether it fitted.
 	void Result(uint64_t address, uint64_t total, bool fitted, uint64_t frame) {
 		auto* site = Find(address);
@@ -139,6 +152,172 @@ private:
 	std::map<uint64_t, Site> m_sites;
 };
 
+// The kernels that write the records of draws. A key: the kernel and the binding that it writes them through. One thread at
+// a time.
+class Writers {
+public:
+	static constexpr size_t   Most          = 256;
+	static constexpr uint32_t MostRecords   = 256; // of a buffer
+	static constexpr uint64_t LargestBuffer = uint64_t {1} << 16u;
+
+	struct Writer {
+		uint32_t first = 0, stride = 0; // where its records are in a buffer, in bytes; no stride: there is one
+		bool     indexed     = false;
+		uint32_t elements    = 0; // of the largest index buffer; 0: not known
+		uint64_t most        = 0; // vertices x instances of its right results
+		uint32_t right       = 0; // frames with right results
+		uint64_t right_frame = 0; // frame + 1 of the last one
+		uint64_t wrong       = 0; // frame + 1 of the last result over its bounds; 0: none
+		uint64_t used        = 0; // frame
+		[[nodiscard]] uint32_t Bytes() const { return indexed ? 20u : 16u; }
+		// How many records a buffer of `size` bytes has.
+		[[nodiscard]] uint32_t Count(uint64_t size) const {
+			if (size < uint64_t {first} + Bytes()) {
+				return 0;
+			}
+			return stride == 0 ? 1u : static_cast<uint32_t>(std::min<uint64_t>((size - first - Bytes()) / stride + 1u, MostRecords));
+		}
+	};
+
+	// A draw uses a record at `offset` of a buffer that this kernel wrote. Null: too many kernels.
+	Writer* Use(uint64_t key, uint32_t offset, bool indexed, uint32_t elements, uint64_t frame) {
+		auto it = m_writers.find(key);
+		if (it == m_writers.end()) {
+			if (m_writers.size() >= Most) {
+				return nullptr;
+			}
+			it               = m_writers.emplace(key, Writer {}).first;
+			it->second.first = offset;
+		}
+		auto& w = it->second;
+		const auto again = [&] { // other records than they were: from the start
+			const auto wrong = w.wrong;
+			w                = Writer {};
+			w.first          = offset;
+			w.wrong          = wrong;
+		};
+		if (w.used != 0 && w.indexed != indexed) {
+			again();
+		}
+		w.indexed = indexed;
+		if (offset != w.first) {
+			const auto stride = std::gcd(w.stride, offset > w.first ? offset - w.first : w.first - offset);
+			if (stride < w.Bytes()) {
+				again();
+				w.indexed = indexed;
+			} else {
+				w.stride = stride;
+				w.first  = offset % stride;
+			}
+		}
+		w.elements = std::max(w.elements, elements);
+		w.used     = frame;
+		return &w;
+	}
+	[[nodiscard]] const Writer* Find(uint64_t key) const {
+		const auto it = m_writers.find(key);
+		return it != m_writers.end() ? &it->second : nullptr;
+	}
+	// A record of its that a draw used.
+	void Result(uint64_t key, uint64_t total, bool fitted, uint64_t frame) {
+		const auto it = m_writers.find(key);
+		if (it == m_writers.end()) {
+			return;
+		}
+		auto& w = it->second;
+		if (!fitted) {
+			w.right = 0;
+			w.wrong = std::max(w.wrong, frame + 1u);
+			return;
+		}
+		w.most = std::max(w.most, total);
+		if (w.right_frame != frame + 1u) {
+			w.right_frame = frame + 1u;
+			w.right++;
+		}
+	}
+	[[nodiscard]] bool Known(uint64_t key, uint64_t frame) const {
+		const auto* w = Find(key);
+		return w != nullptr && w->right >= Enough && (w->wrong == 0 || frame + 1u >= w->wrong + Remembered);
+	}
+	[[nodiscard]] static Entry EntryOf(const Writer& w) { return Records::EntryOf(w.indexed, w.elements, w.right, w.most); }
+	void Forget(uint64_t frame) {
+		std::erase_if(m_writers, [frame](const auto& w) { return w.second.used + Remembered < frame; });
+	}
+	[[nodiscard]] size_t Size() const { return m_writers.size(); }
+	[[nodiscard]] size_t CountKnown(uint64_t frame) const {
+		return static_cast<size_t>(std::ranges::count_if(m_writers, [&](const auto& w) { return Known(w.first, frame); }));
+	}
+
+private:
+	std::unordered_map<uint64_t, Writer> m_writers;
+};
+
+// The buffers that dispatches have written, in this frame and the one before. One thread at a time.
+class Buffers {
+public:
+	struct Buffer {
+		uint64_t size = 0, key = 0, frame = 0;
+		bool     taken = false; // its records, and nothing has written there since
+		uint32_t place = 0, count = 0, first = 0, stride = 0; // where, then (Writers::Writer)
+		// Which of the taken records is at `offset`; -1: none.
+		[[nodiscard]] int Index(uint64_t offset) const {
+			if (!taken || offset < first) {
+				return -1;
+			}
+			const auto at = offset - first;
+			if (stride == 0) {
+				return at == 0 ? 0 : -1;
+			}
+			return at % stride == 0 && at / stride < count ? static_cast<int>(at / stride) : -1;
+		}
+	};
+	// What was written before where this one is, is gone.
+	void Add(uint64_t address, const Buffer& buffer) {
+		Each(address, buffer.size, [this](auto it) { return m_buffers.erase(it); });
+		m_buffers[address] = buffer;
+	}
+	// Something else writes [address, +size), or somewhere.
+	void Wrote(uint64_t address, uint64_t size) {
+		Each(address, size, [](auto it) {
+			it->second.taken = false;
+			return std::next(it);
+		});
+	}
+	void WroteAnywhere() {
+		for (auto& [address, buffer]: m_buffers) {
+			buffer.taken = false;
+		}
+	}
+	// The one that all of [address, +bytes) is in: its own address, or 0.
+	uint64_t Find(uint64_t address, uint32_t bytes, const Buffer*& buffer) const {
+		auto it = m_buffers.upper_bound(address);
+		if (it == m_buffers.begin()) {
+			return 0;
+		}
+		--it;
+		buffer = &it->second;
+		return address + bytes <= it->first + it->second.size ? it->first : 0;
+	}
+	void Forget(uint64_t frame) {
+		std::erase_if(m_buffers, [frame](const auto& b) { return b.second.frame + 1u < frame; });
+	}
+	[[nodiscard]] size_t Size() const { return m_buffers.size(); }
+
+private:
+	template <typename F>
+	void Each(uint64_t address, uint64_t size, F&& f) { // (none is larger than Writers::LargestBuffer, and they lie apart)
+		auto it = m_buffers.upper_bound(address);
+		if (it != m_buffers.begin() && std::prev(it)->first + std::prev(it)->second.size > address) {
+			--it;
+		}
+		while (it != m_buffers.end() && it->first < address + size) {
+			it = f(it);
+		}
+	}
+	std::map<uint64_t, Buffer> m_buffers; // by address
+};
+
 // When a level has started, by the frames' mesh draws: at the first one, and at one that comes a quarter of a second or
 // more behind the one before it (a load).
 class Start {
@@ -166,8 +345,11 @@ inline constexpr uint32_t RecordStride = 32;                // of the taken ones
 void               Init();
 // Any thread: all `count` records of a draw, `stride` bytes apart, are known.
 [[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride);
-// The recording thread. Behind a dispatch, in its encoder: takes the records it wrote.
-void AfterDispatch();
+// The recording thread. A dispatch: before its resources are bound, for each buffer it may write, and behind it, in its
+// encoder, where the records it wrote are taken.
+void BeginDispatch() noexcept;
+void NoteBuffer(uint32_t binding, uint64_t address, uint64_t size);
+void AfterDispatch(uint64_t kernel);
 void FrameEnd();
 
 // Where a draw's `count` records are in memory of ours, RecordStride apart.
@@ -180,7 +362,11 @@ struct Place {
 [[nodiscard]] Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
 // OnlyWatches(): a draw is about to be recorded that reads these from the game's memory.
 void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
-uint64_t CountOver() noexcept; // records over their bounds so far (tests)
+// So far (tests): draws' records over their bounds; draws whose record had been taken behind its dispatch; frames in which
+// nothing would have had to wait.
+uint64_t CountOver() noexcept;
+uint64_t CountTaken() noexcept;
+uint64_t CountFree() noexcept;
 
 } // namespace Libs::Graphics::Psm::Records
 

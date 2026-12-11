@@ -53,7 +53,8 @@ struct Records {
 	uint32_t stride = 0, count = 0;
 	bool     indexed = false;
 	uint64_t at = 0;
-	Records(uint32_t stride_, uint32_t count_, bool indexed_): stride(stride_), count(count_), indexed(indexed_), at(Alloc(stride_ * count_, 256)) {}
+	Records(uint32_t stride_, uint32_t count_, bool indexed_, uint64_t at_ = 0)
+	    : stride(stride_), count(count_), indexed(indexed_), at(at_ != 0 ? at_ : Alloc(stride_ * count_, 256)) {}
 
 	void ByKernel(Cmd& c, const std::vector<Counts>& records) const {
 		std::vector<uint32_t> words(count * stride / 4u, All);

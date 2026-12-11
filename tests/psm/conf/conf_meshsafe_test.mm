@@ -175,45 +175,70 @@ PSM_TEST(safe_culling_kernel) {
 
 // What it is for: a frame's indirect mesh draw waits for the GPU while the frame draws with records that are not known, and
 // in a level's first 300 frames; after that it does not, and draws all the same.
-PSM_TEST(safe_mesh_record_waits_no_more) {
-	CONF_START();
-	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
-	const auto counters = reinterpret_cast<const std::atomic<uint64_t>* (*)()>(Symbol("_ZN4Libs8Graphics3Psm11GetCountersEv"));
-	PSM_CHECK(counters != nullptr);
-	if (counters == nullptr) return;
-	const auto          t = NewTarget(64, 32), other = NewTarget(4 * Wide, High);
-	const Records       draws(20, 4, true), mesh(20, 1, true);
-	std::vector<Vertex> v;
-	for (const auto& [x, y] : {std::pair<float, float> {-0.4f, 1}, {1, 1}, {-0.4f, -1}, {1, -1}}) v.push_back({{x, y, 0, 1}, {1, 0, 0, 1}});
-	const uint16_t idx[]  = {0, 1, 2, 2, 1, 3};
-	const uint64_t list   = Upload(idx, sizeof idx);
-	const auto     user   = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 4, 0.0f);
-	const auto     frame  = [&] { // the waits of one
-		const auto before = counters()[1].load();
-		Cmd        c      = Begin(other);
-		Fill(c, Black);
-		draws.ByKernel(c, {{3, 1, 0, 0, 0}, {6, 1, 0, 0, 0}, {3, 2, 0, 0, 0}, {3, 1, 3, 0, 0}});
-		draws.Draw(c);
-		mesh.ByKernel(c, {{6, 1, 0, 0, 0}});
-		c.DrawDefaults();
-		c.Color(0, t);
-		c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
-		c.Viewport(64, 32);
-		Fill(c, Black);
-		c.Vs(CONF_VS(vs_ngg), user);
-		c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
-		c.Ps(CONF_PS(ps_attr), {0u});
-		c.IndexBase(list, 6, 0);
-		c.DrawIndirect(mesh.at, true);
-		const auto img = Render(c, t, nullptr);
-		EXPECT_RECT(img, 20, 4, 60, 28, {{1, 0, 0, 1}});
-		const auto waits = counters()[1].load() - before;
-		PSM_CHECK(Flip());
-		return waits;
-	};
+namespace {
+
+const std::atomic<uint64_t>* Counters() {
+	static const auto fn = reinterpret_cast<const std::atomic<uint64_t>* (*)()>(Symbol("_ZN4Libs8Graphics3Psm11GetCountersEv"));
+	return fn != nullptr ? fn() : nullptr;
+}
+uint64_t Over() {
+	static const auto fn = reinterpret_cast<uint64_t (*)()>(Symbol("_ZN4Libs8Graphics3Psm7Records9CountOverEv"));
+	PSM_CHECK(fn != nullptr);
+	return fn != nullptr ? fn() : 0;
+}
+
+const std::vector<Counts> Right {{3, 1, 0, 0, 0}, {6, 1, 0, 0, 0}, {3, 2, 0, 0, 0}, {3, 1, 3, 0, 0}};
+
+// A frame that draws with these records, in front of an indirect mesh draw. How often it waited. columns: those that are
+// green.
+uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Right, uint32_t columns = 0xf) {
+	static const auto    t = NewTarget(64, 32), other = NewTarget(4 * Wide, High);
+	static const Records mesh(20, 1, true);
+	static const auto    user = [] {
+		std::vector<Vertex> v;
+		for (const auto& [x, y] : {std::pair<float, float> {-0.4f, 1}, {1, 1}, {-0.4f, -1}, {1, -1}}) v.push_back({{x, y, 0, 1}, {1, 0, 0, 1}});
+		return VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 4, 0.0f);
+	}();
+	static const uint16_t idx[]  = {0, 1, 2, 2, 1, 3};
+	static const uint64_t list   = Upload(idx, sizeof idx);
+	const auto            before = Counters()[1].load();
+	Cmd                   c      = Begin(other);
+	Fill(c, Black);
+	draws.ByKernel(c, records);
+	draws.Draw(c);
+	mesh.ByKernel(c, {{6, 1, 0, 0, 0}});
+	c.DrawDefaults();
+	c.Color(0, t);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	c.Viewport(64, 32);
+	Fill(c, Black);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.IndexBase(list, 6, 0);
+	c.DrawIndirect(mesh.at, true);
+	const auto img = Render(c, t, nullptr);
+	EXPECT_RECT(img, 20, 4, 60, 28, {{1, 0, 0, 1}});
+	const auto waits = Counters()[1].load() - before;
+	Cmd        look  = Begin(other);
+	PSM_EQ(Columns(Render(look, other, nullptr), 4), columns);
+	PSM_CHECK(Flip());
+	return waits;
+}
+
+// The same for records that are somewhere else in every frame.
+Records Elsewhere() {
+	static uint32_t k    = 0;
+	static uint64_t pool = Alloc(4096 * 256, 65536);
+	Records         r(20, 4, true, pool + uint64_t {k++ % 4096u} * 256u);
+	return r;
+}
+template <typename F>
+void WaitsNoMore(F&& frame) {
 	uint64_t early = 0, late = 0, again = 0;
+	std::this_thread::sleep_for(std::chrono::milliseconds(400)); // (a start, whatever was drawn before)
 	for (int i = 0; i < 8; i++) early += frame() != 0;
-	for (int i = 0; i < 330; i++) (void)frame();
+	for (int i = 0; i < 640; i++) (void)frame(); // (the cases before have garbage by the same kernel: 300 more)
 	for (int i = 0; i < 8; i++) late += frame() != 0;
 	PSM_CHECK(early >= 6); // (the kernel can be done by then)
 	PSM_EQ(late, uint64_t {0});
@@ -225,6 +250,74 @@ PSM_TEST(safe_mesh_record_waits_no_more) {
 	for (int i = 0; i < 330; i++) (void)frame();
 	for (int i = 0; i < 8; i++) late += frame() != 0;
 	PSM_EQ(late, uint64_t {0});
+}
+
+} // namespace
+
+PSM_TEST(safe_mesh_record_waits_no_more) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const Records draws(20, 4, true);
+	WaitsNoMore([&] { return MeshFrame(draws); });
+}
+
+// The records are somewhere else in every frame: it is their kernel that is known. Garbage of it is bounded as ever, and
+// then the frames wait again.
+PSM_TEST(safe_mesh_record_with_records_elsewhere) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const auto before = Over();
+	WaitsNoMore([] { return MeshFrame(Elsewhere()); });
+	PSM_EQ(Over(), before);
+	const double start = Ms();
+	PSM_EQ(MeshFrame(Elsewhere(), {{3, 1, 0, 0, 0}, {Huge, 1, 0, 0, 0}, {3, All, 0, 0, 0}, {NotANumber, NotANumber, 0, 0, 0}}, 1u), uint64_t {0});
+	uint64_t waits = 0;
+	for (int i = 0; i < 24; i++) waits += MeshFrame(Elsewhere()) != 0; // (what the GPU found is known some frames later)
+	PSM_CHECK(waits >= 10);
+	PSM_EQ(Over(), before + 3);
+	PSM_CHECK(Ms() - start < 4000);
+}
+
+// A kernel writes records in one frame and something else in the next, where no draw looks; and once more over the records
+// of the same frame, before and behind their draw.
+PSM_TEST(safe_kernel_that_writes_other_things) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto                before = Over();
+	bool                      slow   = false;
+	const std::vector<Counts> other(4, Counts {NotANumber, All, One, Huge, All}), off(4, Counts {3, 0, 0, 0, 0});
+	static const auto         t = NewTarget(16 * Wide, High);
+	for (int frame = 0; frame < 24; frame++) {
+		const Records r = Elsewhere();
+		if (frame % 2 == 1) {
+			Cmd c;
+			r.ByKernel(c, other);
+			PSM_CHECK(SubmitAndWait(c.w));
+		} else {
+			PSM_EQ(Frame(r, Right, slow), 0xfu);
+			Cmd c = Begin(t); // the same buffer: something else, records that draw nothing, something else, records
+			Fill(c, Black);
+			r.ByKernel(c, other);
+			r.ByKernel(c, off);
+			r.Draw(c);
+			c.Barrier();
+			r.ByKernel(c, other);
+			const auto none = Render(c, t, nullptr);
+			PSM_EQ(Columns(none, 4), 0u);
+			Cmd d = Begin(t);
+			r.ByKernel(d, Right);
+			r.Draw(d);
+			d.Barrier();
+			r.ByKernel(d, other);
+			PSM_EQ(Columns(Render(d, t, nullptr), 4), 0xfu);
+		}
+		PSM_CHECK(Flip());
+	}
+	for (int i = 0; i < 10; i++) PSM_CHECK(Flip());
+	PSM_EQ(Over(), before);
+	PSM_CHECK(!slow);
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

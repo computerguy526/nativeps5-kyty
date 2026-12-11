@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -170,6 +171,9 @@ struct Resolver {
 		// says written, the function writes nothing.)
 		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
 			NoteWrites(index, descriptor, address, ref.size - adjustment);
+			if (dispatch != nullptr) {
+				Records::NoteBuffer(index, address, ref.size - adjustment);
+			}
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {

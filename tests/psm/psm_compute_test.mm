@@ -168,7 +168,9 @@ ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::N
 bool         Injected(id<MTLCommandBuffer>) noexcept { return false; }
 } // namespace Guard
 namespace Records {
-void AfterDispatch() {}
+void BeginDispatch() noexcept {}
+void NoteBuffer(uint32_t, uint64_t, uint64_t) {}
+void AfterDispatch(uint64_t) {}
 } // namespace Records
 namespace Fills {
 bool DispatchActive() { return false; }

@@ -857,6 +857,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	struct Ranges {
 		~Ranges() { Sync::EndDispatchRanges(); }
 	} ranges;
+	Records::BeginDispatch();
 	if (!ResolveStage(input.stage, module, bindings, &dispatch)) {
 		g_stats.no_pipeline++;
 		return;
@@ -946,7 +947,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
-	Records::AfterDispatch();
+	Records::AfterDispatch(program->info.shader_hash);
 	if (DumpBusy()) [[unlikely]] {
 		DumpDispatch(*program, prep, gpu_counts ? static_cast<const uint32_t*>(guarded.cpu) : nullptr);
 	}
