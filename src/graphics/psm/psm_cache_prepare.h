@@ -36,6 +36,7 @@ struct ListInput {
 	std::function<std::optional<ListedProgram>(const ShaderRecord&)> program;
 	std::function<std::string(const ShaderRecord&)>                  why; // program gave nothing
 	std::vector<std::string>                                         left_out; // entries that made no record
+	size_t own = 0; // the list's own pipelines, which come first (then what sessions learned: tools)
 };
 using ListLoader = std::function<ListInput()>;
 

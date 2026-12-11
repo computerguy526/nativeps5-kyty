@@ -248,7 +248,7 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 	PipelineList::File   file;
 	std::string          error;
 	Records              list, learned;
-	if (!PipelineList::Decode(bytes, file, &error) || !Load((dir + "/list.psm").c_str(), list)) {
+	if (!PipelineList::Decode(bytes, file, &error) || !Load((dir + "/own.psm").c_str(), list)) {
 		std::fprintf(stderr, "%s: %s\n", in_path, error.c_str());
 		return 1;
 	}

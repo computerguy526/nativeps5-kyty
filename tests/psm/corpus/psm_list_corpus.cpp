@@ -7,7 +7,8 @@
 //   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result and its variant, why not
 //   DIR/left_out.tsv      entries of the list that make no record
 //   DIR/list.psm          the records (psm_cache.h), what `cache_prepare --list DIR` builds
-//   DIR/mine.psm          the same by the names this renderer has for them (cache_tool coverage)
+//   DIR/own.psm           those of the list alone, without what sessions learned (cache_tool harvest)
+//   DIR/mine.psm         the same by the names this renderer has for them (cache_tool coverage)
 // Each permutation runs in its own child (the recompiler ends the process on an encoding it refuses).
 // Game-derived output: local only. Links the direct-Metal library's objects (lists.sh build).
 #include "common/emulatorConfig.h"
@@ -118,6 +119,12 @@ int main(int argc, char** argv) {
 	}
 	const auto list = load();
 	if (!Cache::WriteRecords(out + "/list.psm", list.records)) return 2;
+	Cache::Records own;
+	for (const auto& item: list.records.order) {
+		if (!item.pipeline) (void)own.Add(list.records.shaders[item.index]);
+		else if (item.index < list.own) (void)own.Add(list.records.pipelines[item.index]);
+	}
+	if (!Cache::WriteRecords(out + "/own.psm", own)) return 2;
 	if (std::FILE* file = std::fopen((out + "/left_out.tsv").c_str(), "w"); file != nullptr) {
 		for (const auto& line: list.left_out) std::fprintf(file, "%s\n", line.c_str());
 		std::fclose(file);
