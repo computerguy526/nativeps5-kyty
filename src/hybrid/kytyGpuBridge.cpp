@@ -768,6 +768,10 @@ bool  g_stage_only = false;
 // reads it yet: Kyty's tracker still answers); 2: shadow, the table is compared with the host's range table after every change and
 // with Kyty's reads, mismatches counted and printed as "[keel-shadow] gmem: N compared, M mismatches" at shutdown.
 int g_keel_gmem_mode = 0;
+// Shadow mode compares from a thread of its own: the runtime registers memory from inside its own table lock, and a comparison
+// that asks the host (query_memory) from inside that call would wait on the lock it is holding (the b1 start-up stall).
+std::atomic<bool> g_keel_gmem_poll_stop {false};
+std::thread       g_keel_gmem_poll;
 
 int KeelGmemModeFromEnv() { return Keel::Front::GmemMode(std::getenv("KEEL_GMEM")); }
 
@@ -787,12 +791,27 @@ void KeelGmemStart() {
 	};
 	keel_gmem_init(&h);
 	keel_gmem_shadow_enable(g_keel_gmem_mode == 2);
+	if (g_keel_gmem_mode == 2) {
+		keel_gmem_shadow_defer(true);
+		g_keel_gmem_poll_stop.store(false);
+		g_keel_gmem_poll = std::thread([] {
+			while (!g_keel_gmem_poll_stop.load(std::memory_order_acquire)) {
+				keel_gmem_shadow_poll();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+		});
+	}
 	Log(0, "keel gmem: mode %d (%s)", g_keel_gmem_mode, g_keel_gmem_mode == 2 ? "shadow" : "fed, not read");
 }
 
 void KeelGmemStop() {
 	if (g_keel_gmem_mode == 0) {
 		return;
+	}
+	if (g_keel_gmem_poll.joinable()) {
+		g_keel_gmem_poll_stop.store(true, std::memory_order_release);
+		g_keel_gmem_poll.join();
+		keel_gmem_shadow_poll(); // what was queued since
 	}
 	if (g_keel_gmem_mode == 2) {
 		std::fprintf(stderr, "[keel-shadow] gmem: %llu compared, %llu mismatches\n",

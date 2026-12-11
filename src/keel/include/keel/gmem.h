@@ -91,6 +91,12 @@ void keel_gmem_listen(const KeelGmemListener* listener); /* at most 4; set befor
 /* Compares the range table against host.query_memory (the reference) for every piece after each change, and one in 64
  * read answers against host.ref_copy_out. Counts differences, prints the first eight, never changes an answer. */
 void     keel_gmem_shadow_enable(bool on);
+/* Deferred comparison of the range table with host.query_memory: a runtime that calls register / unregister / protect from inside
+ * its own table lock would deadlock on a query made from inside the call. With defer on, the ranges are queued and
+ * keel_gmem_shadow_poll() (a thread that holds none of the host's locks) compares them, asking again before it counts a
+ * difference (the host's table and ours change in two steps). */
+void     keel_gmem_shadow_defer(bool on);
+void     keel_gmem_shadow_poll(void);
 uint64_t keel_gmem_shadow_mismatches(void);
 uint64_t keel_gmem_shadow_checks(void);
 
