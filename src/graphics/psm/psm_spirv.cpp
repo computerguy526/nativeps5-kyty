@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cstdlib>
 #include <exception>
@@ -1764,6 +1765,189 @@ bool MslDropInputs(std::string& msl, uint32_t missing_inputs) {
 		           "    T interpolate_at_sample(uint) const thread { return T(0); }\n"
 		           "    T interpolate_at_offset(float2) const thread { return T(0); }\n};\n\n");
 	}
+	return true;
+}
+
+namespace {
+
+// "float" 1 .. "float4" 4; 0: another type.
+uint32_t FloatWidth(const std::string& type) {
+	if (type == "float") return 1;
+	return type.size() == 6 && type.starts_with("float") && type[5] >= '2' && type[5] <= '4' ? uint32_t(type[5] - '0') : 0u;
+}
+
+// The N of a member's "[[user(locnN)...]]"; -1: it has none. rest: what follows inside the brackets (", flat").
+int UserLocation(const std::string& line, std::string* rest = nullptr) {
+	const auto at = line.find("[[user(locn");
+	if (at == std::string::npos) return -1;
+	char*      end   = nullptr;
+	const auto value = std::strtoul(line.c_str() + at + 11, &end, 10);
+	const auto stop  = line.find("]]", at);
+	if (*end != ')' || stop == std::string::npos || value >= 32) return -1;
+	if (rest != nullptr) *rest = line.substr(static_cast<size_t>(end + 1 - line.c_str()), stop - static_cast<size_t>(end + 1 - line.c_str()));
+	return static_cast<int>(value);
+}
+
+// The components of "in.<name>" that the text reads from `from` on (bit 0: x).
+uint32_t ReadComponents(const std::string& msl, size_t from, const std::string& name, uint32_t width) {
+	const auto what = "in." + name;
+	uint32_t   mask = 0;
+	for (size_t at = from; (at = msl.find(what, at)) != std::string::npos;) {
+		const bool start = at == 0 || (!WordChar(msl[at - 1]) && msl[at - 1] != '.');
+		at += what.size();
+		if (!start || (at < msl.size() && WordChar(msl[at]))) continue;
+		const uint32_t all = (1u << width) - 1u;
+		if (width == 1 || at >= msl.size() || msl[at] != '.') {
+			mask |= all;
+			continue;
+		}
+		size_t   end   = at + 1;
+		uint32_t found = 0;
+		for (; end < msl.size() && WordChar(msl[end]); end++) {
+			const auto c = std::string_view("xyzw").find(msl[end]);
+			found |= c != std::string_view::npos && c < width ? 1u << c : ~0u;
+		}
+		mask |= found == 0 || found > all ? all : found;
+	}
+	return mask;
+}
+
+// ".x" .. ".w"; "" for a float.
+std::string Component(uint32_t width, uint32_t c) {
+	return width == 1 ? std::string() : std::string(".") + "xyzw"[c];
+}
+
+} // namespace
+
+bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats) {
+	std::vector<Member> outputs, inputs;
+	size_t              out_begin = 0, out_end = 0, in_begin = 0, in_end = 0;
+	if (!StructMembers(vertex, "main0_out", outputs, out_begin, out_end) || !StructMembers(pixel, "main0_in", inputs, in_begin, in_end)) {
+		return false;
+	}
+	// One way in and one way out of both.
+	static const std::string Begin = "\n{\n", Declared = "    main0_out out = {};\n", Return = "    return out;\n";
+	const auto vertex_entry = vertex.find("vertex main0_out main0(", out_end);
+	const auto pixel_entry  = pixel.find(" main0(main0_in in [[stage_in]]", in_end);
+	if (vertex_entry == std::string::npos || pixel_entry == std::string::npos) return false;
+	const auto vertex_body = vertex.find(Begin, vertex_entry), pixel_body = pixel.find(Begin, pixel_entry);
+	if (vertex_body == std::string::npos || pixel_body == std::string::npos) return false;
+	const auto declared = vertex.find(Declared, vertex_body), returned = vertex.find(Return, vertex_body);
+	if (declared == std::string::npos || returned == std::string::npos || returned < declared || vertex.find(" return", vertex_body) != returned + 3 ||
+	    vertex.find(" return", returned + 4) != std::string::npos) {
+		return false;
+	}
+	// What the pixel function reads, by the way it is interpolated.
+	struct Input {
+		const Member* member = nullptr;
+		const Member* output = nullptr;
+		uint32_t      width = 0, components = 0; // (a mask)
+	};
+	std::map<int, const Member*> written;
+	for (const auto& m: outputs) {
+		if (const int location = UserLocation(vertex.substr(m.line, m.length)); location >= 0 && FloatWidth(m.type) != 0) written[location] = &m;
+	}
+	std::vector<std::pair<std::string, std::vector<Input>>> ways;
+	std::unordered_set<const Member*>                       stay; // outputs that inputs of another type read as they are
+	LinkStats                                               s;
+	for (const auto& m: inputs) {
+		std::string way;
+		const int   location = UserLocation(pixel.substr(m.line, m.length), &way);
+		if (location < 0) {
+			if (pixel.substr(m.line, m.length).find("[[user(") != std::string::npos) return false;
+			continue; // (barycentrics)
+		}
+		const auto output = written.find(location);
+		if (output == written.end()) return false;
+		const auto width = FloatWidth(m.type);
+		if (width == 0) {
+			stay.insert(output->second); // interpolant<>: the function chooses the place itself
+			continue;
+		}
+		Input input {&m, output->second, width, ReadComponents(pixel, pixel_body, m.name, width)};
+		if (input.components >> FloatWidth(output->second->type) != 0) return false;
+		s.slots_before++;
+		s.components_before += width;
+		auto at = std::ranges::find(ways, way, &std::pair<std::string, std::vector<Input>>::first);
+		if (at == ways.end()) at = ways.insert(ways.end(), {way, {}});
+		at->second.push_back(input);
+	}
+	// Component by component into the new parameters: whole ones first, then those that fill one up together.
+	struct Part {
+		const Input* input = nullptr;
+		uint32_t     component = 0;
+	};
+	struct Slot {
+		std::string       way;
+		std::vector<Part> parts;
+	};
+	std::vector<Slot> slots;
+	for (auto& [way, list]: ways) {
+		std::vector<const Input*> sizes[5], order;
+		for (const auto& input: list) sizes[std::popcount(input.components)].push_back(&input);
+		const auto take = [&](uint32_t n) {
+			order.push_back(sizes[n].front());
+			sizes[n].erase(sizes[n].begin());
+		};
+		while (!sizes[4].empty()) take(4);
+		while (!sizes[3].empty() && !sizes[1].empty()) take(3), take(1);
+		while (!sizes[2].empty()) take(2);
+		while (!sizes[1].empty()) take(1);
+		while (!sizes[3].empty()) take(3);
+		bool open = false;
+		for (const auto* input: order) {
+			for (uint32_t c = 0; c < 4; c++) {
+				if ((input->components >> c & 1u) == 0) continue;
+				if (!open || slots.back().parts.size() == 4) slots.push_back({way, {}});
+				open = true;
+				slots.back().parts.push_back({input, c});
+				s.components_after++;
+			}
+		}
+	}
+	s.slots_after = static_cast<uint32_t>(slots.size());
+	if (slots.empty() || (s.slots_after >= s.slots_before && s.components_after >= s.components_before)) return false;
+
+	// Both structures get the new parameters in place of the old ones, which become plain variables.
+	std::string in_fields, out_fields, fill, unpack;
+	for (size_t n = 0; n < slots.size(); n++) {
+		const auto&    slot  = slots[n];
+		const uint32_t width = static_cast<uint32_t>(slot.parts.size());
+		const auto     name = "psm_l" + std::to_string(n), type = "float" + (width == 1 ? std::string() : std::to_string(width));
+		out_fields += "    " + type + " " + name + " [[user(psm" + std::to_string(n) + ")]];\n";
+		in_fields += "    " + type + " " + name + " [[user(psm" + std::to_string(n) + ")" + slot.way + "]];\n";
+		std::string value;
+		for (uint32_t k = 0; k < width; k++) {
+			const auto& [input, c] = slot.parts[k];
+			value += (k == 0 ? "" : ", ") + ("psm_out." + input->output->name) + Component(FloatWidth(input->output->type), c);
+			unpack += "    psm_in." + input->member->name + Component(input->width, c) + " = in." + name + Component(width, k) + ";\n";
+		}
+		fill += "    out." + name + " = " + (width == 1 ? value : type + "(" + value + ")") + ";\n";
+	}
+	const auto rewrite = [&](std::string& msl, const std::vector<Member>& members, const std::string& variables, const std::string& variable,
+	                         const std::string& fields, const auto& moves) {
+		std::string plain, kept;
+		for (const auto& m: members) {
+			if (moves(m)) plain += "    " + m.type + " " + m.name + ";\n";
+			else kept += msl.substr(m.line, m.length);
+		}
+		const auto first = members.front().line, last = members.back().line + members.back().length;
+		const auto begin = msl.rfind("struct ", first);
+		for (const auto& m: members) {
+			if (moves(m)) ReplaceAll(msl, last, variable + "." + m.name, "psm_" + variable + "." + m.name);
+		}
+		msl.replace(first, last - first, kept + fields);
+		msl.insert(begin, "struct " + variables + "\n{\n" + plain + "};\n\n");
+	};
+	// (From the end of a text to its front: the places found above stay right.)
+	vertex.insert(returned, fill);
+	vertex.insert(declared + Declared.size(), "    psm_outputs psm_out = {};\n");
+	pixel.insert(pixel_body + Begin.size(), "    psm_inputs psm_in = {};\n" + unpack);
+	rewrite(vertex, outputs, "psm_outputs", "out", out_fields,
+	        [&](const Member& m) { return UserLocation(vertex.substr(m.line, m.length)) >= 0 && FloatWidth(m.type) != 0 && !stay.contains(&m); });
+	rewrite(pixel, inputs, "psm_inputs", "in", in_fields,
+	        [&](const Member& m) { return UserLocation(pixel.substr(m.line, m.length)) >= 0 && FloatWidth(m.type) != 0; });
+	if (stats != nullptr) *stats = s;
 	return true;
 }
 

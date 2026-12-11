@@ -172,7 +172,9 @@ id<MTLFunction> EmptyFragment() {
 	return function;
 }
 
-void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment) {
+// vs, fs: the modules the two functions are from.
+void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment, const ShaderModule* vs,
+             const ShaderModule* fs) {
 	auto&                      s     = S();
 	const auto                 begin = NowNs();
 	NSError*                   error = nil;
@@ -204,7 +206,9 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		                                                   reflection:nil
 		                                                        error:&error];
 	} else {
-		auto* d = MakePipelineDescriptor(key, vertex, fragment);
+		const auto linked = LinkFunctions(vs, fs);
+		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
+		                                         : MakePipelineDescriptor(key, vertex, fragment);
 		id<MTLBinaryArchive> archive = nil;
 		{
 			std::lock_guard lock(s.mutex);
@@ -222,6 +226,13 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		if (hit) {
 			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
 		} else {
+			error    = nil;
+			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+		}
+		if (pipeline == nil && linked.vertex != nil) {
+			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
+			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
+			d        = MakePipelineDescriptor(key, vertex, fragment);
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
 		}
@@ -331,7 +342,7 @@ bool PreparePipeline(const PipelineKey& key, const ShaderModule* vertex, const S
 		entry = known;
 	}
 	s.requested.fetch_add(1, std::memory_order_relaxed);
-	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil);
+	Compile(entry.get(), normal, vertex->function, fragment != nullptr ? fragment->function : nil, vertex, fragment);
 	const bool built = entry->state.load(std::memory_order_acquire) == PipelineState::Ready;
 	if (built && !keep) {
 		std::lock_guard lock(s.normal_mutex);
@@ -505,11 +516,11 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			s.requested.fetch_add(1, std::memory_order_relaxed);
 			if (wait_ms < 0) {
 				Jobs::WaitScope waiting;
-				Compile(entry.get(), normal, vs, fs);
+				Compile(entry.get(), normal, vs, fs, vertex, fragment);
 			} else {
-				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs] {
+				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs, vertex, fragment] {
 					@autoreleasepool {
-						Compile(entry.get(), normal, vs, fs);
+						Compile(entry.get(), normal, vs, fs, vertex, fragment);
 					}
 				});
 			}

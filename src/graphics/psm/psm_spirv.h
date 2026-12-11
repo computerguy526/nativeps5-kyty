@@ -222,6 +222,16 @@ uint32_t MslGroupPages(std::string& msl);
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);
 bool MslRectList(std::string& msl);
 
+// The texts of a pipeline's vertex and pixel function, rewritten so that the vertex function hands over only the
+// components the pixel function reads, packed into as few parameters as they need (inputs interpolated in the same
+// way share one). Every export is a float4 otherwise: Metal leaves out parameters nobody reads, but not components,
+// and a triangle that reaches the screen pays for each (M6: 8 x float4 1.54 ms a million, 8 x float2 1.00, 4 x float4
+// 0.87). What each input holds does not change. False: nothing to gain, or not the expected form; the texts stay.
+struct LinkStats {
+	uint32_t slots_before = 0, slots_after = 0, components_before = 0, components_after = 0;
+};
+bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats = nullptr);
+
 // Reflection as bytes for the disk cache.
 std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);
 bool                 DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl);

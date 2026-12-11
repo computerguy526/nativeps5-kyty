@@ -522,8 +522,43 @@ struct NewProgram {
 	id<MTLRenderPipelineState>  rpso = nil;
 	id<MTLDepthStencilState>    dss  = nil;
 	uint32_t                    stride = 0;
+	bool                        link   = false; // (flag bit 31) MslLink with the other stage's text
+	Psm::LinkStats              linked;
+	// Vertex, a pair: grids of small triangles on the screen; `sink` (set by SinkOf) reads what the pixel program reads.
+	static constexpr uint32_t GridCells = 100, GridSide = 1024, GridDraws = 100;
+	bool                      grid = false, keep_picture = false;
 
 	NewProgram(Mt& m, const Iface& i): mt(m), f(i) {}
+	// A pixel function that adds up the inputs a pixel program's text reads. "": it reads none.
+	static std::string SinkOf(const std::string& ps) {
+		const std::string open  = "struct main0_in\n{\n";
+		const auto        start = ps.find(open);
+		if (start == std::string::npos) return {};
+		std::string members, sum;
+		int         n = 0;
+		size_t      pos = start + open.size();
+		for (; ps.compare(pos, 2, "};") != 0;) {
+			const auto end  = ps.find('\n', pos);
+			const auto line = ps.substr(pos, end - pos);
+			pos             = end + 1;
+			if (line.find("[[user(locn") == std::string::npos || !line.starts_with("    float4 ")) continue;
+			members += line + "\n";
+			const auto name = line.substr(11, line.find(' ', 11) - 11);
+			for (const char c: {'x', 'y', 'z', 'w'}) {
+				const auto whole = "in." + name, one = whole + "." + c;
+				bool       read = false;
+				for (size_t at = 0; !read && (at = ps.find(whole, at)) != std::string::npos;) {
+					at += whole.size();
+					read = ps[at] != '.' && !std::isalnum(static_cast<unsigned char>(ps[at])) && ps[at] != '_';
+					for (size_t q = at + 1; !read && ps[at] == '.' && std::isalpha(static_cast<unsigned char>(ps[q])); q++) read = ps[q] == c;
+				}
+				if (read) sum += std::string("    r.") + "xyzw"[n % 4] + " += " + one + " * " + std::to_string(1 + n / 4) + ".0;\n", n++;
+			}
+		}
+		if (n == 0) return {};
+		return "#include <metal_stdlib>\nusing namespace metal;\nstruct main0_out\n{\n    float4 c [[color(0)]];\n};\n\n" + open + members +
+		       "};\n\nfragment main0_out main0(main0_in in [[stage_in]])\n{\n    main0_out out = {};\n    float4 r = float4(0.0);\n" + sum + "    out.c = r;\n    return out;\n}\n";
+	}
 	id<MTLFunction> Function(const std::string& text) {
 		MTLCompileOptions* o = [MTLCompileOptions new];
 		o.languageVersion    = MTLLanguageVersion3_2;
@@ -537,7 +572,8 @@ struct NewProgram {
 	}
 	bool Convert(const std::vector<uint32_t>& w, uint32_t flags) {
 		const auto stage = f.model == 0 ? ShaderType::Vertex : f.model == 4 ? ShaderType::Pixel : ShaderType::Compute;
-		auto       r     = Psm::SpirvToMsl(w, stage, flags);
+		link             = flags >> 31u != 0;
+		auto       r     = Psm::SpirvToMsl(w, stage, flags & 0x7fffffffu);
 		if (!r.ok) return error = "convert: " + r.error, false;
 		msl  = r.msl;
 		refl = r.refl;
@@ -555,7 +591,26 @@ struct NewProgram {
 			// (The shader can discard and never does.)
 			if (never) all("discard_fragment();", msl.find("& vsharp [[buffer(1)]]") != std::string::npos ? "if (vsharp._m0[31] == 3735928559u) discard_fragment();" : ";");
 		}
-		if (timed && f.model == 0) {
+		std::string pass_text;
+		if (f.model == 4) {
+			const auto vr = Psm::SpirvToMsl(pass_vertex, ShaderType::Vertex, 0);
+			if (!vr.ok) return error = "pass vertex: " + vr.error, false;
+			pass_text = vr.msl;
+			if (link) (void)Psm::MslLink(pass_text, msl, &linked);
+		}
+		if (grid) {
+			if (link && !Psm::MslLink(msl, sink, &linked)) return error = "not linked", false;
+			// The program's own position is worked out and then only looked at.
+			const std::string back = "    return out;\n", entry = "vertex main0_out main0(";
+			const auto        at = msl.rfind(back), in = msl.find(entry);
+			if (at == std::string::npos || in == std::string::npos) return error = "grid: unexpected text", false;
+			const bool has_id = msl.find("gl_VertexIndex [[vertex_id]]") != std::string::npos;
+			msl.insert(at, std::string("    out.gl_Position = float4(float2(uint2(") + (has_id ? "gl_VertexIndex" : "psm_vid") + " % 101u, " + (has_id ? "gl_VertexIndex" : "psm_vid") +
+			                   " / 101u)) / 50.0 - 1.0, dot(out.gl_Position, float4(1.0)) > 1e37 ? 0.25 : 0.5, 1.0);\n" +
+			                   (msl.find("gl_ClipDistance [[") != std::string::npos ? "    out.gl_ClipDistance[0] = max(out.gl_ClipDistance[0], 0.0);\n" : ""));
+			if (!has_id) msl.insert(in + entry.size(), "uint psm_vid [[vertex_id]], ");
+		}
+		if (timed && f.model == 0 && !grid) {
 			// Only timed, so the game's own text (nothing is stored): every vertex ends up at one point, so
 			// that no triangle is clipped or drawn, and a pixel function reads all outputs and the position.
 			const std::string back = "\n    return out;\n", open = "struct main0_out\n{\n";
@@ -591,9 +646,7 @@ struct NewProgram {
 		MTLVertexDescriptor*         v     = [MTLVertexDescriptor vertexDescriptor];
 		v.layouts[Psm::VertexBufferTop].stride = pixel ? 16 * (1 + VaryingCount) : 16 * AttributeSlots;
 		if (pixel) {
-			const auto vr = Psm::SpirvToMsl(pass_vertex, ShaderType::Vertex, 0);
-			if (!vr.ok) return error = "pass vertex: " + vr.error, false;
-			d.vertexFunction   = Function(vr.msl);
+			d.vertexFunction   = Function(pass_text);
 			d.fragmentFunction = fn;
 			for (uint32_t a = 0; a <= VaryingCount; a++) {
 				v.attributes[a].format      = MTLVertexFormatFloat4;
@@ -610,7 +663,7 @@ struct NewProgram {
 		} else {
 			d.vertexFunction       = fn;
 			if (!sink.empty()) d.fragmentFunction = Function(sink);
-			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+			d.colorAttachments[0].pixelFormat = grid ? MTLPixelFormatRGBA32Float : MTLPixelFormatRGBA8Unorm;
 			bool any = false;
 			for (const auto& a: f.inputs) {
 				if ((refl.attributes >> a.location & 1u) == 0) continue;
@@ -751,10 +804,11 @@ struct NewProgram {
 						rp.depthAttachment.clearDepth   = timed ? 1 : 0;
 					}
 				} else {
-					td.pixelFormat                     = MTLPixelFormatRGBA8Unorm;
+					td.pixelFormat                     = grid ? MTLPixelFormatRGBA32Float : MTLPixelFormatRGBA8Unorm;
+					if (grid) td.width = td.height = GridSide;
 					rp.colorAttachments[0].texture     = [mt.dev newTextureWithDescriptor:td];
 					rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
-					rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+					rp.colorAttachments[0].storeAction = grid ? MTLStoreActionStore : MTLStoreActionDontCare;
 				}
 				id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
 				[e setRenderPipelineState:rpso];
@@ -779,9 +833,28 @@ struct NewProgram {
 				} else {
 					[e setVertexBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
 					[e setVertexBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
+					if (grid) {
+						// The captured vertices over and over; the triangles in columns eight cells wide.
+						const uint32_t     side = GridCells + 1, bytes = uint32_t(in.vertices.size() * 4);
+						id<MTLBuffer>      many = [mt.dev newBufferWithLength:size_t(side) * side * 16 * AttributeSlots options:MTLResourceStorageModeShared];
+						for (size_t at = 0; bytes != 0 && at + bytes <= many.length; at += bytes) std::memcpy(static_cast<char*>(many.contents) + at, in.vertices.data(), bytes);
+						std::vector<uint16_t> cells;
+						for (uint32_t b = 0; b < GridCells; b += 8) for (uint32_t y = 0; y < GridCells; y++) for (uint32_t x = b; x < std::min(b + 8, GridCells); x++) {
+							const uint32_t a = y * side + x;
+							for (const uint32_t i: {a, a + 1, a + side, a + 1, a + side + 1, a + side}) cells.push_back(uint16_t(i));
+						}
+						id<MTLBuffer> ib = Shared(cells.data(), cells.size() * 2);
+						[e setVertexBuffer:many offset:0 atIndex:Psm::VertexBufferTop];
+						for (uint32_t q = 0; q < GridDraws; q++) {
+							const double tile = double(GridSide) / 10.0;
+							[e setViewport:(MTLViewport) {double(q % 10) * tile, double(q / 10) * tile, tile, tile, 0, 1}];
+							[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:cells.size() indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0];
+						}
+					}
 					// (no fragment function; timed with a viewport that leaves no triangle a pixel)
-					if (g_instances > 1) [e setViewport:(MTLViewport) {0, 0, 1e-3, 1e-3, 0, 1}];
-					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:probe ? 3 : VertexCount instanceCount:probe ? 1 : g_instances];
+					else if (g_instances > 1) [e setViewport:(MTLViewport) {0, 0, 1e-3, 1e-3, 0, 1}];
+					if (grid && keep_picture) colors[0] = rp.colorAttachments[0].texture;
+					if (!grid) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:probe ? 3 : VertexCount instanceCount:probe ? 1 : g_instances];
 				}
 				[e endEncoding];
 			}
@@ -795,7 +868,7 @@ struct NewProgram {
 				backs.push_back({name, b});
 			};
 			const bool drawn = timed && f.model == 4; // (nothing to compare)
-			for (auto& [k, x]: colors) if (!drawn) want("mrt" + std::to_string(k), x, Size, Size, 1, 16);
+			for (auto& [k, x]: colors) if (!drawn) want("mrt" + std::to_string(k), x, grid ? GridSide : Size, grid ? GridSide : Size, 1, 16);
 			if (depth != nil && !drawn) want("depth", depth, Size, Size, 1, 4);
 			for (const auto& [s, t]: in.textures) {
 				if (t.storage && !drawn) want("image" + std::to_string(s.first) + "." + std::to_string(s.second), texs[s], t.w, t.h, t.d, 16);
@@ -859,6 +932,7 @@ int main(int argc, char** argv) {
 	std::vector<uint32_t>    flag_sets = {0x700, 0};
 	std::string              out_path, pass_path, inflight; // inflight: file naming the module on the GPU
 	std::string              inputs_dir;
+	std::map<std::string, std::vector<std::string>> pairs;
 	bool                     probe_only = false;
 	Watch                    watch; // --watch: triage of one compute module
 	uint32_t                 seeds = 1, dump = 0, budget = LoopBudget, vtime = 0, overdraw = 0;
@@ -888,7 +962,10 @@ int main(int argc, char** argv) {
 		else if (a == "--vtime") vtime = uint32_t(std::clamp(std::stoul(next()), 0ul, 40000ul)); // vertex: time with this many instances
 		else if (a == "--overdraw") overdraw = uint32_t(std::clamp(std::stoul(next()), 0ul, 16ul)); // pixel: time this many layers
 		else if (a == "--out") out_path = next();
-		else if (a.starts_with("--")) {
+		else if (a == "--pairs") { // lines "<vertex module> <pixel .spv>": MslLink on the pair
+			std::ifstream in(next());
+			for (std::string v, p; in >> v >> p;) pairs[v].push_back(p);
+		} else if (a.starts_with("--")) {
 			std::fprintf(stderr, "unknown option %s\n", a.c_str());
 			return 2;
 		} else files.push_back(a);
@@ -1156,6 +1233,58 @@ int main(int argc, char** argv) {
 				        "\":" + std::to_string((low[k] - std::min(one[k], low[k])) * 1e6 / (double(vtime - 1) * VertexCount));
 			}
 			std::fprintf(jf, "%s}\n", line.c_str());
+		}
+		// --pairs: the program with each pixel program of its line, as it is and linked: the same picture? ms for
+		// 2 M small triangles on the screen.
+		const auto pair = pairs.find(name);
+		if (pair != pairs.end() && f.model == 0 && (inputs_dir.empty() || OverlayCaptured(ReadWords(inputs_dir + "/" + name + ".inp"), timed))) {
+			for (const auto& file_ps: pair->second) {
+				if (!inflight.empty()) std::ofstream(inflight) << name << "\npair\n";
+				const auto  ps     = ReadWords(file_ps);
+				auto        second = Psm::SpirvToMsl(ps, ShaderType::Pixel, flag_sets.front());
+				NewProgram  plain(mt, f), linked(mt, f);
+				NewProgram* both[2] = {&plain, &linked};
+				std::string why     = second.ok ? "" : second.error;
+				Outputs     pictures[2];
+				double      low[3] = {1e9, 1e9, 1e9};
+				for (int k = 0; why.empty() && k < 2; k++) {
+					auto& p        = *both[k];
+					p.grid         = true;
+					p.keep_picture = true;
+					if (!p.Convert(original, flag_sets.front())) { why = p.error; break; }
+					if (const auto missing = second.refl.input_locations & ~p.refl.output_locations; missing != 0 && k == 0) second = Psm::SpirvToMsl(ps, ShaderType::Pixel, flag_sets.front(), missing);
+					p.sink = NewProgram::SinkOf(second.msl);
+					p.link = k == 1;
+					if (p.sink.empty()) why = "the pixel program reads nothing";
+					else if (!p.Build(pass, 0) || !p.Run(timed, pictures[k])) why = p.error;
+					p.keep_picture = false;
+				}
+				Outputs none;
+				for (int round = 0; why.empty() && round < 7; round++) {
+					for (int q = 0; q < 3; q++) {
+						const int k = (q + round) % 3;
+						if (!both[k % 2]->Run(timed, none)) why = both[k % 2]->error;
+						low[k] = std::min(low[k], both[k % 2]->ms);
+					}
+				}
+				const auto ps_name = file_ps.substr(file_ps.find_last_of('/') + 1);
+				if (!why.empty()) {
+					std::fprintf(jf, "{\"f\":\"%s\",\"ps\":\"%s\",\"v\":\"NOPAIR\",\"why\":\"%s\"}\n", name.c_str(), ps_name.c_str(), Esc(why).c_str());
+					continue;
+				}
+				size_t words = 0, same = 0, drawn = 0;
+				for (size_t o = 0; o < pictures[0].size() && o < pictures[1].size(); o++) {
+					if (pictures[0][o].name != "mrt0") continue;
+					for (size_t i = 0; i < pictures[0][o].words.size(); i++) {
+						words++;
+						same += pictures[0][o].words[i] == pictures[1][o].words[i];
+						drawn += pictures[0][o].words[i] != 0;
+					}
+				}
+				std::fprintf(jf, "{\"f\":\"%s\",\"ps\":\"%s\",\"v\":\"PAIR\",\"words\":%zu,\"same\":%zu,\"drawn\":%zu,\"slots\":[%u,%u],\"components\":[%u,%u],\"plain\":%.4f,\"linked\":%.4f,\"again\":%.4f}\n",
+				             name.c_str(), ps_name.c_str(), words, same, drawn, linked.linked.slots_before, linked.linked.slots_after, linked.linked.components_before,
+				             linked.linked.components_after, low[0], low[1], low[2]);
+			}
 		}
 		std::fflush(jf);
 		// (Vulkan objects are left to the process's end: one process per few modules.)
