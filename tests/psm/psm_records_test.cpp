@@ -32,6 +32,19 @@ PSM_TEST(a_record_fits_or_not) {
 	PSM_CHECK(fits(1u << 20u, 1, 1000) && !fits((1u << 20u) + 1u, 1));
 }
 
+PSM_TEST(a_level_starts_behind_a_pause) {
+	Start          start;
+	constexpr auto Ms = uint64_t {1'000'000};
+	uint64_t       now = 5000 * Ms, frame = 100;
+	PSM_EQ(start.Draw(frame, now), 101u); // the first one
+	for (int i = 0; i < 400; i++) PSM_EQ(start.Draw(++frame, now += 33 * Ms), 101u);
+	PSM_EQ(start.Draw(frame, now += 249 * Ms), 101u);
+	PSM_EQ(start.Draw(++frame, now += 250 * Ms), frame + 1u); // a load
+	const auto started = frame + 1u;
+	PSM_EQ(start.Draw(++frame, now += 16 * Ms), started);
+	PSM_EQ(start.Draw(frame += 200, now += 5000 * Ms), frame + 1u); // none for long
+}
+
 PSM_TEST(a_record_is_known_after_eight_right_ones) {
 	Sites    sites;
 	uint64_t frame = 1000;

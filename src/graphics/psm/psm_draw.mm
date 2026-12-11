@@ -1135,13 +1135,20 @@ uint64_t g_native_counts_frame = 0;
 enum class DelayedRecord : uint8_t { Cpu, Nothing, Draw }; // Cpu: the caller reads the record
 DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
                               uint64_t frame, bool copy, DrawArgs& direct) {
-	static const bool anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
-	const uint64_t    since  = frame + 1u - g_native_counts_frame; // frames
-	const bool        waits  = !anyway && g_native_counts_frame != 0 && since < 300;
+	static const bool     anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
+	static Records::Start start;
+	const uint64_t        counts  = anyway ? 0 : g_native_counts_frame;
+	const uint64_t        started = Records::On() ? start.Draw(frame, NowNs()) : 0; // (NPS5_PSM_MESH_SAFE)
+	const uint64_t        since   = frame + 1u - std::max(counts, started); // frames
+	const bool            waits   = std::max(counts, started) != 0 && since < 300;
+	if (Records::OnlyWatches()) {
+		return DelayedRecord::Cpu;
+	}
 	if (static bool waited = false; waits != waited) {
 		waited = waits;
 		PSM_LOG("delayed mesh record f%llu: %s", static_cast<unsigned long long>(frame),
-		        waits ? "read on the CPU while the game draws with counts of its own kernels" : "delayed again");
+		        !waits ? "delayed again" : started > counts ? "read on the CPU, a level starts"
+		                                                    : "read on the CPU while the game draws with counts of its own kernels");
 	}
 	if (waits && since < 290) { // (from then on there is a result for the first frame that does not wait)
 		return DelayedRecord::Cpu;

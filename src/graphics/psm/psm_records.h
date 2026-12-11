@@ -12,7 +12,9 @@
 //    all of them in a frame. What is over them draws nothing and is counted.
 //  - A record is known once it was right in eight frames. While a frame draws with one that is not, the delayed mesh
 //    record is read on the CPU, as without it (psm_draw.mm DelayedMeshDraw).
+//  - So it is in a level's first 300 frames (Start): both stalls that there were came right behind a level's load.
 // What this does not bound: how many pixels a draw covers.
+// NPS5_PSM_MESH_SAFE=2: only watches. All of the above is done and counted, but the mesh record is always read on the CPU.
 
 #include <algorithm>
 #include <cstdint>
@@ -135,11 +137,30 @@ private:
 	std::map<uint64_t, Site> m_sites;
 };
 
+// When a level has started, by the frames' mesh draws: at the first one, and at one that comes a quarter of a second or
+// more behind the one before it (a load).
+class Start {
+public:
+	static constexpr uint64_t Pause = 250'000'000; // ns
+	// A mesh draw in `frame` at `now`. The frame + 1 of the last start.
+	uint64_t Draw(uint64_t frame, uint64_t now) {
+		if (m_started == 0 || now >= m_last + Pause) {
+			m_started = frame + 1u;
+		}
+		m_last = now;
+		return m_started;
+	}
+
+private:
+	uint64_t m_started = 0, m_last = 0;
+};
+
 // --- psm_records.mm ---------------------------------------------------------------------------------------------
 inline constexpr uint32_t FrameTotal   = (1u << 26u) / 16u; // vertices x instances of all draws of a frame, in 16s
 inline constexpr uint32_t RecordStride = 32;                // of the taken ones
 
 [[nodiscard]] bool On() noexcept;
+[[nodiscard]] bool OnlyWatches() noexcept;
 void               Init();
 // Any thread: all `count` records of a draw, `stride` bytes apart, are known.
 [[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride);

@@ -269,8 +269,8 @@ PSM_TEST(safe_culling_kernel) {
 	PSM_CHECK(!slow);
 }
 
-// What it is for: a frame's indirect mesh draw waits for the GPU while the frame draws with records that are not known; once
-// all of them are, and have been for 300 frames, it does not, and draws all the same.
+// What it is for: a frame's indirect mesh draw waits for the GPU while the frame draws with records that are not known, and
+// in a level's first 300 frames; after that it does not, and draws all the same. (NPS5_PSM_MESH_SAFE=2: it always waits.)
 PSM_TEST(safe_mesh_record_waits_no_more) {
 	CONF_START();
 	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
@@ -307,12 +307,21 @@ PSM_TEST(safe_mesh_record_waits_no_more) {
 		PSM_CHECK(Flip());
 		return waits;
 	};
-	uint64_t early = 0, late = 0;
+	uint64_t early = 0, late = 0, again = 0;
 	for (int i = 0; i < 8; i++) early += frame() != 0;
 	for (int i = 0; i < 330; i++) (void)frame();
 	for (int i = 0; i < 8; i++) late += frame() != 0;
 	PSM_CHECK(early >= 6); // (the kernel can be done by then)
-	PSM_EQ(late, uint64_t {0});
+	const bool only_watches = std::string(std::getenv("NPS5_PSM_MESH_SAFE")) == "2";
+	PSM_CHECK(only_watches ? late >= 6 : late == 0);
+	// A pause, as where a level is loaded: from the start.
+	std::this_thread::sleep_for(std::chrono::milliseconds(400));
+	for (int i = 0; i < 8; i++) again += frame() != 0;
+	PSM_CHECK(again >= 6);
+	late = 0;
+	for (int i = 0; i < 330; i++) (void)frame();
+	for (int i = 0; i < 8; i++) late += frame() != 0;
+	PSM_CHECK(only_watches ? late >= 6 : late == 0);
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

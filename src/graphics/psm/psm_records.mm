@@ -203,10 +203,16 @@ bool On() noexcept {
 	return on;
 }
 
+bool OnlyWatches() noexcept {
+	static const bool watches = On() && EnvInt("NPS5_PSM_MESH_SAFE", 0) == 2;
+	return watches;
+}
+
 void Init() {
 	if (On()) {
 		Sync::SetWriteHooks(NoteWrite, NoteWritesAnywhere);
-		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are taken and bounded");
+		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are taken and bounded%s",
+		        OnlyWatches() ? "; the mesh record is read on the CPU" : "");
 	}
 }
 
