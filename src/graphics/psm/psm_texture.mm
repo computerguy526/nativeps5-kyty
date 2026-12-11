@@ -1997,6 +1997,26 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	return ref;
 }
 
+TextureMetaFacts TextureMetaOf(const uint32_t* words, const ViewUse& use) {
+	TextureMetaFacts out;
+	if (use.r128) {
+		return out;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	out.compressed = t.MetaCompress();
+	out.raw_meta   = t.MetaAddr() << 8u;
+	out.meta       = MetaAddressOf(words, use);
+	if (out.raw_meta != 0) {
+		SurfaceMeta meta;
+		meta.kind       = MetaKind::Dcc;
+		meta.address    = out.raw_meta;
+		out.clear_waits = MetaClearPending(meta, 0, 1);
+	}
+	out.fill_waits = SurfaceFillPending(t.Base40());
+	return out;
+}
+
 void TouchTexture(void* surface) {
 	auto&           s = *static_cast<Surface*>(surface);
 	const MayCommit commits;

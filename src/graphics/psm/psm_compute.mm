@@ -474,7 +474,7 @@ void LogDispatch(const Program& program, const StagePrep& prep, const char* kind
                  const uint32_t groups[3], const ShaderModule* module) {
 	const auto& info = program.info.info;
 	std::string text;
-	char        part[200];
+	char        part[320];
 	std::snprintf(part, sizeof(part), "cslog cs %016" PRIx64 " %s %ux%ux%u of %ux%ux%u bda %d lds %u",
 	              program.info.shader_hash, kind, groups[0], groups[1], groups[2],
 	              module != nullptr ? module->refl.workgroup[0] : 0,
@@ -488,14 +488,16 @@ void LogDispatch(const Program& program, const StagePrep& prep, const char* kind
 		std::copy_n(prep.resources.images[i].dwords.begin(), 8, t.fields);
 		auto words = prep.resources.images[i].dwords;
 		const auto ref = GetTexture(words.data(), ViewUseOf(image));
-		std::snprintf(part, sizeof(part), " | i%zu%s%s %" PRIx64 " f%u %ux%u l%u-%u -> %p base %p %lux%lu pf%lu%s%s",
+		const auto mf  = TextureMetaOf(words.data(), ViewUseOf(image));
+		std::snprintf(part, sizeof(part), " | i%zu%s%s %" PRIx64 " f%u %ux%u l%u-%u -> %p base %p %lux%lu pf%lu%s%s m%" PRIx64 "%s%s%s",
 		              i, image.written ? "W" : "", image.read ? "r" : "", t.Base40(),
 		              static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u,
 		              t.BaseLevel(), t.LastLevel(), (__bridge void*)ref.texture,
 		              (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.width),
 		              static_cast<unsigned long>(ref.texture.height),
 		              static_cast<unsigned long>(ref.texture.pixelFormat), ref.null ? " NULL" : "",
-		              ref.target ? " target" : "");
+		              ref.target ? " target" : "", mf.raw_meta, mf.compressed ? "c" : "", mf.clear_waits ? " CLEARWAITS" : "",
+		              mf.fill_waits ? " FILLWAITS" : "");
 		text += part;
 	}
 	for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size() && i < 12; i++) {

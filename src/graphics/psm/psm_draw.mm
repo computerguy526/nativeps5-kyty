@@ -863,8 +863,10 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			if (const auto& info = d.pixel_slot.prep.program->info.info; DumpBusy() && i < info.images.size()) {
 				auto       words = images[i].dwords;
 				const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
-				add(" -> %p pf%lu%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
-				    ref.null ? " NULL" : "");
+				const auto mf    = TextureMetaOf(words.data(), ViewUseOf(info.images[i]));
+				add(" -> %p pf%lu%s m%llx%s%s%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
+				    ref.null ? " NULL" : "", static_cast<ULL>(mf.raw_meta), mf.compressed ? "c" : "",
+				    mf.clear_waits ? " CLEARWAITS" : "", mf.fill_waits ? " FILLWAITS" : "");
 			}
 		}
 	}

@@ -128,6 +128,13 @@ void TouchTexture(void* surface);
 // The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
 // Storage use: marks the surface as GPU-written by the current command buffer.
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use);
+// (Logs.) The compression data a T# names, whether it says compressed, and whether a fast clear of that data or a buffer
+// fill of the image's memory is waiting.
+struct TextureMetaFacts {
+	uint64_t meta = 0, raw_meta = 0;
+	bool     compressed = false, clear_waits = false, fill_waits = false;
+};
+[[nodiscard]] TextureMetaFacts TextureMetaOf(const uint32_t* words, const ViewUse& use);
 // The same for a recompiler resource + its descriptor value (StagePrep::resources.images[i]).
 // mip: element k of a storage binding with mip_count > 1 (one array element per mip).
 inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource,
