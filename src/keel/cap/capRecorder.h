@@ -44,6 +44,8 @@ struct Options {
 	std::string frame_fn      = "AgcSuspendPoint";
 	uint64_t    created_unix  = 0;
 	size_t      chunk_target  = 1u << 20;
+	bool        async_io      = true; // file output through dispatch_io (KEEL_CAP_ASYNC=0: synchronous)
+	size_t      max_inflight  = 64u << 20; // raw bytes queued for the writer before the recorder waits
 };
 
 // "file[,frames[,skip]]". false on an empty or malformed spec.
@@ -81,6 +83,10 @@ public:
 	uint64_t Records() const { return writer_.Records(); }
 	const std::vector<uint8_t>& MemoryData() const { return writer_.MemoryData(); }
 	const Options& Opt() const { return opt_; }
+	// os_signpost intervals ("CaptureWindow" for the window, "CaptureFrame" per frame inside it): how many
+	// were begun / ended (always balanced after Finish). Emission itself needs Instruments to observe.
+	uint64_t SignpostsBegun() const { return sp_begun_.load(); }
+	uint64_t SignpostsEnded() const { return sp_ended_.load(); }
 
 private:
 	struct Sig {
@@ -101,6 +107,10 @@ private:
 	std::atomic<bool>            finished_ {false};
 	std::atomic<uint32_t>        frames_seen_ {0};
 	std::atomic<uint64_t>        dropped_ {0};
+	std::atomic<uint64_t>        sp_begun_ {0}, sp_ended_ {0};
+	bool                         sp_window_open_ = false, sp_frame_open_ = false;
+	void                         SignpostBegin(bool window);
+	void                         SignpostEnd(bool window);
 	uint64_t                     bias_       = 0;
 	uint64_t                     read_spent_ = 0;
 	RangeTable                   ranges_;

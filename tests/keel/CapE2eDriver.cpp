@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 int main(int argc, char** argv) {
@@ -22,6 +23,7 @@ int main(int argc, char** argv) {
 	auto slots = reinterpret_cast<void** (*)()>(dlsym(lib, "FakeSlots"));
 	Keel::Cap::Options o;
 	o.path = argv[2];
+	o.async_io = std::getenv("CAP_SYNC") == nullptr; // default: dispatch_io; CAP_SYNC=1: fwrite
 	const KytyGpuApi* api = Keel::Cap::WrapApi(get(KYTY_GPU_ABI_VERSION), o, slots(), 3);
 
 	static KytyGpuHostInfo info {sizeof(KytyGpuHostInfo), KYTY_GPU_HOST_HOSTED_MEMORY, 1ull << 40,

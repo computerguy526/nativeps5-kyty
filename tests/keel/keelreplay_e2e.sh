@@ -12,6 +12,10 @@ clang++ -std=c++20 -O1 -dynamiclib -I"$root/src" -I"$here" "$here/FakeLibMain.cp
 clang++ -std=c++20 -O1 -I"$root/src" $Z $SRC "$here/CapE2eDriver.cpp" -o "$tmp/driver"
 clang++ -std=c++20 -O1 -I"$root/src" $Z $SRC "$root/tools/keel/keelreplay.cpp" -o "$tmp/keelreplay"
 "$tmp/driver" "$tmp/fake.dylib" "$tmp/s.cap"
+CAP_SYNC=1 "$tmp/driver" "$tmp/fake.dylib" "$tmp/sync.cap"
+# (stack words of a Call hold run-specific addresses, so compare the record list, not the bytes)
+"$tmp/keelreplay" list "$tmp/s.cap" > "$tmp/l1.txt"; "$tmp/keelreplay" list "$tmp/sync.cap" > "$tmp/l2.txt"
+cmp -s "$tmp/l1.txt" "$tmp/l2.txt" || { echo "FAILED: dispatch_io capture lists different records than the synchronous one"; exit 1; }
 fail=0
 ck() { if ! eval "$1"; then echo "FAILED: $1"; fail=1; fi; }
 "$tmp/keelreplay" info "$tmp/s.cap" > "$tmp/info.txt"
