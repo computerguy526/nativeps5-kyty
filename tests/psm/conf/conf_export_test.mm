@@ -245,5 +245,46 @@ PSM_TEST(image_clear_in_metadata) {
 	}
 }
 
+// An engine's frame lays its images out anew: where the compression data of one is, another frame has a small image. A
+// fill of the compression data is that image's clear, not a fill of the small image.
+PSM_TEST(image_clear_in_metadata_over_an_image) {
+	CONF_START();
+	const uint64_t a = Alloc(128 * 128 * 4, 65536), dcc = Alloc(65536, 65536);
+	std::memset(Host(dcc), 0xff, 65536);
+	CpuWrote(dcc, 65536);
+	auto written = TextureSharp(a, N, N, F8888_UNORM, 0x1b, 0xfacu), read = written;
+	read.w[6] |= (1u << 21u) | (1u << 22u) | static_cast<uint32_t>(((dcc >> 8u) & 0xffu) << 24u);
+	read.w[7] = static_cast<uint32_t>(dcc >> 16u);
+	const auto            small = TextureSharp(dcc, 32, 1, F32_FLOAT, 0x1b, 0xfacu);
+	const float           seen[] = {-1.0f, 1.0f, 1.0f, 1.0f}; // (the first read makes the compression data known)
+	std::vector<uint64_t> out;
+	Cmd                   c;
+	for (size_t i = 0; i < std::size(seen); i++) {
+		if (i != 0) {
+			if (i != 1) { // the other frame's image
+				c.Cs(CONF_CS(cs_image_fill), Words({W(small), W({2.0f, 2.0f, 2.0f, 2.0f})}), 8, 8, 1, 2);
+				c.Dispatch(4, 1, 1);
+				c.Barrier();
+			}
+			const uint32_t word = 0xc0c0c0c0u;
+			c.Cs(CONF_CS(cs_fill_sdk), Words({W(BufferSharp(dcc, 4, 1024, F32_UINT)), {word, word, word, word, 1024u}}), 64, 1, 1, 1);
+			c.Dispatch(16, 1, 1);
+			c.Barrier();
+		}
+		out.push_back(Alloc(N * N * 16, 256));
+		c.Cs(CONF_CS(cs_image_to_buffer), Words({W(read), W(BufferSharp(out.back(), 16, N * N, F32x4_FLOAT)), {N}}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+		c.Cs(CONF_CS(cs_image_fill), Words({W(written), W({0.5f, 0.5f, 0.5f, 0.5f})}), 8, 8, 1, 2);
+		c.Dispatch(N / 8, N / 8, 1);
+		c.Barrier();
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	for (size_t i = 1; i < out.size(); i++) {
+		CpuReads(out[i], N * N * 16);
+		for (const uint32_t at: {0u, N * N * 2u + 17u, N * N * 4u - 4u}) PSM_NEAR(HostAs<float>(out[i])[at], seen[i], 0.01f);
+	}
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
