@@ -9,6 +9,7 @@
 #include "graphics/psm/psm_cache_state.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +153,70 @@ static int Coverage(const Records& live, const Records& list) {
 	for (const auto& [n, c]: differences) top.push_back({c, n});
 	std::sort(top.rbegin(), top.rend());
 	for (size_t i = 0; i < top.size() && i < 15; i++) std::printf("  differs: %-40s %d\n", top[i].second.c_str(), top[i].first);
+	return 0;
+}
+
+// A draw is kept in a pass with more targets than it has (psm_pass.h): how many of a session's pipelines
+// are one of the list's with more targets, and how many of those targets another of its pipelines has.
+static int Passes(const Records& live, const Records& list) {
+	using Targets = std::array<uint32_t, 11>;
+	const auto targets_of = [](const PipelineKey& k) {
+		Targets t {};
+		for (size_t i = 0; i < 8; i++) t[i] = k.color_format[i];
+		t[8]  = k.depth_format;
+		t[9]  = k.stencil_format;
+		t[10] = k.samples;
+		return t;
+	};
+	const auto more = [](const Targets& a, const Targets& b) { // b has all of a's, and others
+		for (size_t i = 0; i < 10; i++)
+			if (a[i] != 0 && a[i] != b[i]) return false;
+		return a[10] == b[10] && a != b;
+	};
+	std::map<uint64_t, uint64_t> guest;
+	for (const auto* r: {&live, &list})
+		for (const auto& s: r->shaders) guest[s.Key()] = s.guest;
+	std::map<Targets, size_t>                                                 sets;
+	std::map<std::pair<uint64_t, uint64_t>, std::vector<PipelineKey>>         known;
+	for (const auto& p: list.pipelines) {
+		PipelineKey k;
+		if (!DecodeState(p.state, k)) continue;
+		sets[targets_of(k)]++;
+		known[{guest[p.vertex], guest[p.fragment]}].push_back(k);
+	}
+	size_t added = 0, merged = 0, named = 0, writes = 0;
+	for (const auto& [a, n]: sets)
+		for (const auto& [b, unused]: sets) added += more(a, b) ? n : 0;
+	for (const auto& p: live.pipelines) {
+		PipelineKey k;
+		const auto  it = known.find({guest[p.vertex], guest[p.fragment]});
+		if (it == known.end() || !DecodeState(p.state, k)) continue;
+		const auto t     = targets_of(k);
+		const auto state = EncodeState(k);
+		bool       has = false, sub = false, other = false;
+		for (const auto& l: it->second) {
+			has |= EncodeState(l) == state;
+			const auto lt = targets_of(l);
+			if (!more(lt, t)) continue;
+			auto less = k;
+			for (size_t i = 0; i < 8; i++) {
+				if (lt[i] != 0) continue;
+				other |= less.blend[i].write_mask != 0;
+				less.color_format[i] = 0;
+				less.blend[i]        = {};
+			}
+			less.depth_format   = l.depth_format;
+			less.stencil_format = l.stencil_format;
+			sub |= EncodeState(less) == EncodeState(l);
+		}
+		if (has || !sub) continue;
+		merged++;
+		named += sets.contains(t) ? 1 : 0;
+		writes += other ? 1 : 0;
+	}
+	std::printf("%zu sets of targets in the list; %zu pipelines of the session are one of the list's with more targets (%zu write them), "
+	            "%zu of them with a set the list has; every pipeline with every larger set: %zu more than %zu\n",
+	            sets.size(), merged, writes, named, added, list.pipelines.size());
 	return 0;
 }
 
@@ -359,6 +424,11 @@ int main(int argc, char** argv) {
 		Records live, list;
 		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
 		return Coverage(live, list);
+	}
+	if (command == "passes" && argc > 3) {
+		Records live, list;
+		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
+		return Passes(live, list);
 	}
 	std::fprintf(stderr, "cache_tool convert <out> <kyplst>... | merge <out> <in>... | show <in> [all] | coverage <live> <list>\n");
 	return 2;
