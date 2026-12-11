@@ -3,7 +3,9 @@
 
 // psmetal: the foliage lever (host_gpu/renderer/foliageLever.h) on psm's draws: what the Vulkan
 // pipeline cache does with it. The table, the keys, the scene and the recompiler's half are the
-// shared code; KYTY_FOLIAGE_FILE / _START / _PREWARM mean what they mean there. Off without a file.
+// shared code; KYTY_FOLIAGE_FILE / _START mean what they mean there. Off without a file, but for the
+// titles whose plants stand still by default (psm_plants.h). A pipeline list gets the launch state;
+// with KYTY_FOLIAGE_PREWARM=1 also the states the keys switch to (0: neither).
 
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
@@ -12,6 +14,7 @@
 #include "graphics/shader/shaderVertexAliases.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -42,8 +45,8 @@ inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t 
 	ApplyFoliageEffect(info, FoliageLever::ForDraw(vertex, pixel, pixel != 0));
 }
 
-// A pipeline list: its wind pipelines once more in every state the keys can switch to, so that the
-// first draw in one compiles nothing. Before the list becomes cache records.
+// A pipeline list: its wind pipelines once more in the state they are drawn in, so that the first draw
+// compiles nothing. Before the list becomes cache records.
 template <typename Source, typename File, typename Resolved, typename IsVertex, typename IsPixel>
 FoliageListExpand::Stats ExpandFoliageList(File& file, Resolved& resolved, IsVertex&& is_vertex,
                                            IsPixel&& is_pixel) {
@@ -53,8 +56,13 @@ FoliageListExpand::Stats ExpandFoliageList(File& file, Resolved& resolved, IsVer
 	return FoliageListExpand::ExpandListVariants(
 	    file, resolved, is_vertex, is_pixel,
 	    [](const Source& vertex, const Source* pixel) {
-		    return FoliageLever::PrewarmEffectsLoaded(
-		        vertex.hash, pixel != nullptr ? pixel->hash : 0, pixel != nullptr);
+		    static const bool every = [] {
+			    const char* word = std::getenv("KYTY_FOLIAGE_PREWARM");
+			    return word != nullptr && *word == '1';
+		    }();
+		    const auto hash = pixel != nullptr ? pixel->hash : 0;
+		    return every ? FoliageLever::PrewarmEffectsLoaded(vertex.hash, hash, pixel != nullptr)
+		                 : FoliageLever::LaunchEffectsLoaded(vertex.hash, hash, pixel != nullptr);
 	    },
 	    [](const Source& stock, const FoliageLever::Effect& effect, Source& out) {
 		    constexpr auto stored = ShaderStoredInputInfoSize<ShaderVertexInputInfo>();

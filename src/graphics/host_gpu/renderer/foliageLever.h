@@ -601,6 +601,22 @@ inline std::vector<uint32_t> PrewarmSteps(const Table& table, uint32_t start, bo
 	return out;
 }
 
+// The effects of one draw in the state `st`, in the scenes that have rows of their own for it and in
+// every other scene. Empty when the program has no row, or none acts.
+inline std::vector<Effect> StateEffects(const Table& table, const State& st, uint64_t vs_hash,
+                                        uint64_t ps_hash, bool ps_known) {
+	std::vector<Effect>      out;
+	std::vector<std::string> scenes {"*"};
+	for (const auto& r: table.rows)
+		if (r.vs == vs_hash && std::find(scenes.begin(), scenes.end(), r.scene) == scenes.end())
+			scenes.push_back(r.scene);
+	for (const auto& scene: scenes) {
+		const auto e = EffectOf(SelectActive(table, scene, st), vs_hash, ps_hash, ps_known);
+		if (e.Any() && std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+	}
+	return out;
+}
+
 // Toast / panel text.
 inline std::string Headline(const State& s) {
 	return std::string("Foliage sway: ") + (s.still ? "STILL" : "on");
@@ -644,7 +660,10 @@ inline std::string StepsPanelLine(const State& s, uint32_t rows) {
 // ---- runtime half (foliageLever.cpp) ----
 inline ActiveSet g_active;
 
-// KYTY_FOLIAGE_FILE given (read once).
+// Rows for every table (a renderer's own, for the title it runs), before anything else of this half
+// is called: the option is on with them even without KYTY_FOLIAGE_FILE.
+void SetDefaultRows(std::string rows);
+// KYTY_FOLIAGE_FILE or default rows given (read once).
 [[nodiscard]] bool        Enabled() noexcept;
 [[nodiscard]] inline bool Active() {
 	return g_active.Count() != 0;
@@ -670,6 +689,9 @@ void OnScene(const std::string& scene);
 [[nodiscard]] bool                PrewarmEnabled() noexcept;
 [[nodiscard]] std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash,
                                                        bool ps_known);
+// The same, but only the launch state's (KYTY_FOLIAGE_START, KYTY_WIND_STEPS).
+[[nodiscard]] std::vector<Effect> LaunchEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash,
+                                                      bool ps_known);
 // The 4 panel lines (empty when off).
 [[nodiscard]] std::vector<std::string> Panel();
 
