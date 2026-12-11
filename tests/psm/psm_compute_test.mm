@@ -283,6 +283,7 @@ void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
+void NoteWriterForLog(uint64_t) noexcept {}
 bool Read(uint64_t address, void* out, uint64_t size) {
 	if (!IsMapped(address, size)) return false;
 	std::memcpy(out, static_cast<uint8_t*>(g_memory.contents) + (address - Base), size);

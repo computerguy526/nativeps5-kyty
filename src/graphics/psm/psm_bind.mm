@@ -657,6 +657,7 @@ static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
 
 bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
                   const DispatchBind* dispatch) {
+	Memory::NoteWriterForLog(stage.program != nullptr ? stage.program->shader_hash : 0);
 	if (module.refl.uses_bda) {
 		BackPointers(stage, dispatch != nullptr);
 	}

@@ -129,6 +129,7 @@ void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
+void NoteWriterForLog(uint64_t) noexcept {}
 BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	if (!IsMapped(address, size)) {
 		return {};
