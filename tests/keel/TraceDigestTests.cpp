@@ -257,6 +257,43 @@ int main() {
 		d3.EndFrame();
 		CHECK(d3.Frames() != d2.Frames());
 		CHECK(Inner::idles == 2); // forwarded in every mode
+		// the stream group: barriers and label writes are part of the digest, flush/end_rendering only on request
+		{
+			Keel::Renderer in2 = inner;
+			static int fl = 0;
+			in2.barrier = [](Keel::BarrierKind) {};
+			in2.label_fill = [](uint64_t, uint64_t, uint32_t) { return true; };
+			in2.take_query_clear = [](uint64_t, uint64_t) { return false; };
+			in2.flush = [](Keel::FlushCause, bool) { fl++; return uint64_t(1); };
+			in2.end_rendering = [] {};
+			Digest b1, b2, b3, b4;
+			const auto* rr = WrapRenderer(&in2, &b1);
+			rr->barrier(Keel::BarrierKind::GfxEop);
+			CHECK(rr->label_fill(0x10, 4, 1) && !rr->take_query_clear(0x20, 4));
+			rr->flush(Keel::FlushCause::Other, true);
+			rr->end_rendering();
+			b1.EndFrame();
+			CHECK(fl == 1);
+			WrapRenderer(&in2, &b2);
+			rr->barrier(Keel::BarrierKind::ComputeRelease);
+			CHECK(rr->label_fill(0x10, 4, 1) && !rr->take_query_clear(0x20, 4));
+			b2.EndFrame();
+			CHECK(b1.Frames() != b2.Frames());
+			WrapRenderer(&in2, &b3);
+			rr->barrier(Keel::BarrierKind::GfxEop);
+			CHECK(rr->label_fill(0x10, 4, 1) && !rr->take_query_clear(0x20, 4));
+			b3.EndFrame();
+			CHECK(b1.Frames() == b3.Frames()); // flush / end_rendering were left out
+			TraceOptions on;
+			on.stream_control = true;
+			WrapRenderer(&in2, &b4, on);
+			rr->barrier(Keel::BarrierKind::GfxEop);
+			CHECK(rr->label_fill(0x10, 4, 1) && !rr->take_query_clear(0x20, 4));
+			rr->flush(Keel::FlushCause::Other, true);
+			rr->end_rendering();
+			b4.EndFrame();
+			CHECK(b4.Frames() != b1.Frames() && fl == 2);
+		}
 		// a register hasher feeds the digest
 		TraceOptions rg;
 		rg.regs_hash = [](const Keel::Regs& r, uint64_t* h, uint64_t* n) {
