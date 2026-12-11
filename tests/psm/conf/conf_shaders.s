@@ -422,6 +422,49 @@
 	exp param0 v20, v21, v2, v3
 	s_endpgm
 
+//@ vs_parts   vs_rotate with a second attribute at byte 16 and three parameters: it, it backwards, the position
+	buffer_load_format_xyzw v[0:3], v5, s[8:11], 0 idxen
+	buffer_load_format_xyzw v[24:27], v5, s[8:11], 0 idxen offset:16
+	v_mul_f32_e32 v10, s12, v0
+	v_mul_f32_e32 v11, s13, v0
+	v_mul_f32_e32 v12, s13, v1
+	v_mul_f32_e32 v13, s12, v1
+	v_sub_f32_e32 v10, v10, v12
+	v_add_f32_e32 v11, v11, v13
+	v_mov_b32_e32 v14, 0x3dcccccd
+	v_mac_f32_e32 v2, v14, v10
+	exp pos0 v10, v11, v2, v3 done
+	exp param0 v24, v25, v26, v27
+	exp param1 v27, v26, v25, v24
+	exp param2 v10, v11, v2, v3
+	s_endpgm
+
+//@ ps_parts   vs_parts' parameters: colour = attr0.y, attr1.w, attr2.x, attr0.w
+	s_mov_b32 m0, s1
+	v_interp_p1_f32_e32 v2, v0, attr0.y
+	v_interp_p1_f32_e32 v3, v0, attr1.w
+	v_interp_p1_f32_e32 v4, v0, attr2.x
+	v_interp_p1_f32_e32 v5, v0, attr0.w
+	v_interp_p2_f32_e32 v2, v1, attr0.y
+	v_interp_p2_f32_e32 v3, v1, attr1.w
+	v_interp_p2_f32_e32 v4, v1, attr2.x
+	v_interp_p2_f32_e32 v5, v1, attr0.w
+	exp mrt0 v2, v3, v4, v5 done vm
+	s_endpgm
+
+//@ ps_parts2   vs_parts' parameters: colour = attr1.z, attr2.y, attr2.x, attr1.x
+	s_mov_b32 m0, s1
+	v_interp_p1_f32_e32 v2, v0, attr1.z
+	v_interp_p1_f32_e32 v3, v0, attr2.y
+	v_interp_p1_f32_e32 v4, v0, attr2.x
+	v_interp_p1_f32_e32 v5, v0, attr1.x
+	v_interp_p2_f32_e32 v2, v1, attr1.z
+	v_interp_p2_f32_e32 v3, v1, attr2.y
+	v_interp_p2_f32_e32 v4, v1, attr2.x
+	v_interp_p2_f32_e32 v5, v1, attr1.x
+	exp mrt0 v2, v3, v4, v5 done vm
+	s_endpgm
+
 //@ cs_image_pattern   s[0:7] storage T#, s8 scale (float), s9 slice, s10/s11 group id (8x8): img[x,y] = (x, y, x+y, 1) * scale
 	s_lshl_b32 s10, s10, 3
 	s_lshl_b32 s11, s11, 3
