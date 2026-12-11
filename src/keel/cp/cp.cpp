@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// keel::Cp public functions (keel/cp.h) as glue over sched.h, back.h, back_ports.h, stats.h. Owner: lead.
+// One process-wide runtime (one command processor). Start() builds Back + EngineCore + Scheduler; the front registers through
+// cp_glue.h. KEEL_CP words are read by the caller (ConfigFromEnvironment); this file never calls getenv.
+#include "keel/cp.h"
+
+#include <atomic>
+#include <cstdio>
+#include <memory>
+
+#include "keel/cp/back.h"
+#include "keel/cp/back_ports.h"
+#include "keel/cp/cp_glue.h"
+#include "keel/cp/sched.h"
+#include "keel/cp/stats.h"
+
+namespace Keel::Cp {
+namespace {
+
+struct State {
+	Config                            config;
+	const Renderer*                   renderer = nullptr;
+	const Ports*                      ports    = nullptr;
+	StreamLink                        link {};
+	std::atomic<uint64_t>             tick {0}, gpu_tick {0};
+	bool                              pass_open = false;
+	uint64_t                          pass_serial = 0;
+	std::unique_ptr<back::Back>       back;
+	std::unique_ptr<back::EngineCore> core;
+	std::unique_ptr<sched::Scheduler> sched;
+	glue::Runtime                     runtime;
+	uint64_t                          tess_base = 0, hs_a = 0, hs_b = 0, hs_c = 0;
+	uint32_t                          tess_size = 0, defaults_version = 0;
+};
+std::atomic<State*>        g_state {nullptr};
+const glue::Front*         g_front = nullptr;
+// Driver state AGC functions write before Start (kept so a later Start sees it).
+uint64_t g_tess_base = 0, g_hs_a = 0, g_hs_b = 0, g_hs_c = 0;
+uint32_t g_tess_size = 0, g_defaults_version = 0;
+
+bool RecorderThread() { return sched::Scheduler::IsRecordingThread(); }
+
+sched::SliceResult RunSlice(void* ctx, sched::Submission& s) {
+	auto* st = static_cast<State*>(ctx);
+	return g_front->run_slice(g_front->ctx, s, st->runtime);
+}
+void OnRecorderStart(void* ctx) {
+	(void)ctx;
+	stats::InstallCpGapsHook();
+	stats::AttachRecorderThread();
+}
+void NotifyProgressThunk() { Keel::Cp::NotifyProgress(); }
+uint64_t NextFlipRequest(void* ctx) {
+	auto* st = static_cast<State*>(ctx);
+	return st->ports != nullptr && st->ports->flip_next_request_id != nullptr ? st->ports->flip_next_request_id() : UINT64_MAX;
+}
+void WaitFrameDone(void* ctx, uint64_t tick) {
+	auto* st = static_cast<State*>(ctx);
+	if (st->renderer != nullptr && st->renderer->wait_tick != nullptr && tick != 0) st->renderer->wait_tick(tick);
+}
+void BeforePick(void* ctx) {
+	auto* st = static_cast<State*>(ctx);
+	if (st->renderer->drain_draws != nullptr) st->renderer->drain_draws();
+}
+
+} // namespace
+
+namespace glue {
+void SetFront(const Front* front) noexcept { g_front = front; }
+const Front* GetFront() noexcept { return g_front; }
+Runtime* LiveRuntime() noexcept { State* s = g_state.load(std::memory_order_acquire); return s != nullptr ? &s->runtime : nullptr; }
+} // namespace glue
+
+bool Start(const Renderer* r, const Ports* p, const Config& c) {
+	if (g_state.load() != nullptr) return true;
+	if (c.mode == Mode::Kyty) return false;
+	if (r == nullptr || p == nullptr || !r->HasCore() || !r->HasStream() || !p->Complete()) return false;
+	if (g_front == nullptr || g_front->run_slice == nullptr) return false; // no front yet: stay on Kyty's command processor
+	auto st = std::make_unique<State>();
+	st->config = c; st->renderer = r; st->ports = p;
+	st->tess_base = g_tess_base; st->tess_size = g_tess_size; st->hs_a = g_hs_a; st->hs_b = g_hs_b; st->hs_c = g_hs_c;
+	st->defaults_version = g_defaults_version;
+	st->link.tick = &st->tick; st->link.gpu_tick = &st->gpu_tick; st->link.pass_open = &st->pass_open; st->link.pass_serial = &st->pass_serial;
+	st->link.front_is_recording_thread = &RecorderThread;
+	r->connect(st->link);
+
+	back::Options bo = back::Options::From(c);
+	st->back = std::make_unique<back::Back>(r, p, bo);
+	st->back->SetLink(&st->link);
+	back::CoreOptions co;
+	co.journal = c.wait_journal; co.split_write_data = c.split_write_data; co.split_flips = c.split_flips;
+	co.flip_watermark = false; co.predication_no_drain = static_cast<int>(c.predication_no_drain);
+	co.notify_progress = &NotifyProgressThunk;
+	st->core = std::make_unique<back::EngineCore>(*st->back, co);
+	st->back->SetDeps(st->core->AsDeps());
+
+	sched::Executor ex;
+	ex.ctx = st.get(); ex.run_slice = &RunSlice; ex.on_recorder_start = &OnRecorderStart; ex.next_flip_request = &NextFlipRequest;
+	ex.wait_frame_done = c.frame_done ? &WaitFrameDone : nullptr; ex.before_pick = &BeforePick;
+	// flush_held / release_held / carry_pending / flush_carry stay null until Back exposes its HoldTracker state (asked of part back).
+	sched::Config sc = sched::ConfigFromEnv();
+	sc.frame_fence = c.frame_fence; sc.parser_thread = c.cp_seq && g_front->parser != nullptr;
+	st->sched = std::make_unique<sched::Scheduler>(ex, sc);
+
+	st->runtime = {st->back.get(), st->core.get(), st->sched.get(), r, p, &st->config};
+	if (!st->sched->Start(g_front->parser, g_front->parser_ctx)) { r->disconnect(); return false; }
+	g_state.store(st.release(), std::memory_order_release);
+	return true;
+}
+
+void Shutdown() {
+	State* st = g_state.exchange(nullptr);
+	if (st == nullptr) return;
+	st->sched->Stop();
+	if (st->renderer != nullptr && st->renderer->disconnect != nullptr) st->renderer->disconnect();
+	delete st;
+}
+bool Running() noexcept { return g_state.load(std::memory_order_acquire) != nullptr; }
+
+uint64_t Submit(uint32_t queue, uint64_t guest_addr, uint32_t dwords, uint32_t flags) {
+	State* st = g_state.load(std::memory_order_acquire);
+	return st != nullptr ? st->sched->Submit(queue, guest_addr, dwords, flags) : 0;
+}
+void SubmitFlipPreparation(uint64_t request_id) {
+	if (State* st = g_state.load(std::memory_order_acquire)) st->sched->SubmitFlipPreparation(request_id);
+}
+void FrameEnd() {
+	State* st = g_state.load(std::memory_order_acquire);
+	if (st == nullptr) return;
+	st->sched->FrameEnd();
+	stats::NoteFrame();
+}
+void Post(void (*fn)(void*), void* arg) { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->Post(fn, arg); }
+void PostSync(void (*fn)(void*), void* arg) { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->PostSync(fn, arg); }
+bool TryPost(void (*fn)(void*), void* arg) {
+	State* st = g_state.load(std::memory_order_acquire);
+	return st != nullptr && st->sched->TryPost(fn, arg);
+}
+void NotifyProgress() { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->NotifyProgress(); }
+bool IsRecordingThread() noexcept { return sched::Scheduler::IsRecordingThread(); }
+bool CanGoOn(uint64_t* progress) {
+	State* st = g_state.load(std::memory_order_acquire);
+	return st != nullptr && st->sched->CanGoOn(progress);
+}
+
+void SetRegisterDefaultsVersion(uint32_t v) { g_defaults_version = v; if (State* st = g_state.load()) st->defaults_version = v; }
+void SetTessFactorRing(uint64_t base, uint32_t size) { g_tess_base = base; g_tess_size = size; if (State* st = g_state.load()) { st->tess_base = base; st->tess_size = size; } }
+void SetHsOffchip(uint64_t a, uint64_t b, uint64_t c) { g_hs_a = a; g_hs_b = b; g_hs_c = c; if (State* st = g_state.load()) { st->hs_a = a; st->hs_b = b; st->hs_c = c; } }
+
+int FormatStats(char* out, int size) {
+	State* st = g_state.load(std::memory_order_acquire);
+	if (st == nullptr || out == nullptr || size <= 0) return 0;
+	int n = st->sched->FormatStats(out, size);
+	return n < 0 ? 0 : n;
+}
+
+} // namespace Keel::Cp
