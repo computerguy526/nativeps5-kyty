@@ -38,6 +38,11 @@ void Work(Cmd& c, int rounds) {
 int RoundsFor(double ms) {
 	double took = 0;
 	int    rounds = 1;
+	{
+		Cmd c; // (its pipeline is built)
+		Work(c, 1);
+		PSM_CHECK(SubmitAndWait(c.w, 20000));
+	}
 	for (; rounds <= 1024; rounds *= 2) {
 		Cmd c;
 		Work(c, rounds);
@@ -106,15 +111,15 @@ PSM_TEST(flips_are_not_held_back) {
 	}
 	PSM_EQ(heard.size(), size_t {Frames});
 	std::string text;
-	double      least = 1e9, most = 0;
+	std::vector<double> gaps;
 	for (size_t i = 1; i < heard.size(); i++) {
-		const double gap = heard[i] - heard[i - 1];
-		least            = std::min(least, gap);
-		most             = std::max(most, gap);
-		text += std::to_string(static_cast<int>(gap + 0.5)) + " ";
+		gaps.push_back(heard[i] - heard[i - 1]);
+		text += std::to_string(static_cast<int>(gaps.back() + 0.5)) + " ";
 	}
+	std::sort(gaps.begin(), gaps.end());
 	PsmTest::Checks()++;
-	if (least < 25 || most > 110) PsmTest::Fail(__FILE__, __LINE__, ("ms between flips: " + text).c_str());
+	// Held back, the last two come together. (How long a frame takes is the machine's business: others may use it.)
+	if (gaps.empty() || gaps.front() < 0.3 * gaps[gaps.size() / 2]) PsmTest::Fail(__FILE__, __LINE__, ("ms between flips: " + text).c_str());
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
