@@ -58,6 +58,10 @@ void WaitFrameDone(void* ctx, uint64_t tick) {
 	auto* st = static_cast<State*>(ctx);
 	if (st->renderer != nullptr && st->renderer->wait_tick != nullptr && tick != 0) st->renderer->wait_tick(tick);
 }
+bool FlushHeld(void* ctx) { return static_cast<State*>(ctx)->back->HeldFlushPending(); }
+void ReleaseHeld(void* ctx) { static_cast<State*>(ctx)->back->ReleaseHeld(); }
+bool CarryPending(void* ctx) { return static_cast<State*>(ctx)->back->CarryPending(); }
+void FlushCarry(void* ctx) { static_cast<State*>(ctx)->back->FlushCarry(); }
 void BeforePick(void* ctx) {
 	auto* st = static_cast<State*>(ctx);
 	if (st->renderer->drain_draws != nullptr) st->renderer->drain_draws();
@@ -97,7 +101,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	sched::Executor ex;
 	ex.ctx = st.get(); ex.run_slice = &RunSlice; ex.on_recorder_start = &OnRecorderStart; ex.next_flip_request = &NextFlipRequest;
 	ex.wait_frame_done = c.frame_done ? &WaitFrameDone : nullptr; ex.before_pick = &BeforePick;
-	// flush_held / release_held / carry_pending / flush_carry stay null until Back exposes its HoldTracker state (asked of part back).
+	ex.flush_held = &FlushHeld; ex.release_held = &ReleaseHeld; ex.carry_pending = &CarryPending; ex.flush_carry = &FlushCarry;
 	sched::Config sc = sched::ConfigFromEnv();
 	sc.frame_fence = c.frame_fence; sc.parser_thread = c.cp_seq && g_front->parser != nullptr;
 	st->sched = std::make_unique<sched::Scheduler>(ex, sc);
