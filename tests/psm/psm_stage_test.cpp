@@ -160,8 +160,8 @@ std::vector<uint64_t> PlayChain(uint32_t seed, uint32_t commands, bool threaded)
 		const auto what = rng() % 1000u;
 		if (what < 950) {
 			const uint32_t size = rng() % 48u, seed2 = rng();
-			const auto     free = [&] { return c.ahead.published - c.queue.Done() < Slots; };
-			if (threaded && !free()) StageQueue::WaitUntil(free);
+			const auto     queued = [&] { return c.ahead.published - c.queue.Done(); };
+			if (threaded && queued() >= Slots) StageQueue::SleepUntil([&] { return queued() <= Slots * 3u / 4u; });
 			auto& w = threaded ? c.work[c.ahead.Reserve()] : local;
 			w.raw.resize(size);
 			for (uint32_t k = 0; k < size; k++) w.raw[k] = seed2 * (k + 1u);
