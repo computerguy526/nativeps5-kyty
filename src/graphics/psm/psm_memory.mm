@@ -321,6 +321,7 @@ struct Window {
 	std::shared_ptr<char> share; // held by every window of the buffer (one cut in two)
 	bool          settled = false; // was cut, or took part of a cut window: joined whole next time
 	bool          alias = false; // over pages that also have another buffer (counted: alias_ranges)
+	bool          listed = false; // retired: still in the page table
 };
 
 UnfairLock                  g_win_lock;
@@ -484,10 +485,12 @@ std::atomic<uint64_t> g_window_changes {1};
 std::atomic<bool>     g_quick_resolve {false}; // NPS5_PSM_QUICK_RESOLVE (ResolveRange)
 
 // Takes a window out of use; its buffer lives until `tick` completed. g_win_lock held; the caller
-// has unlinked it.
+// has unlinked it. The GPU work recorded so far may read any of its pages through pointers (a page
+// next to one the game unmaps): they leave the page table once that has completed, and the buffer
+// lives on until what may have read the table before has completed too (ReleaseCompleted).
 void RetireWindow(Window* w) {
 	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
-	BdaWindow(*w, true); // only entries no newer window has replaced
+	w->listed = g_bda_table != nullptr && !w->alias;
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
 		if (g_slots[slot] == w) g_slots[slot] = nullptr;
 	}
@@ -1644,8 +1647,13 @@ void ReleaseCompleted() {
 	{
 		const Guard lock(g_win_lock);
 		for (size_t i = 0; i < g_retired.size();) {
-			if (g_retired[i]->tick <= done) {
-				gone.push_back(g_retired[i]);
+			if (auto* w = g_retired[i]; w->tick <= done && w->listed) {
+				BdaWindow(*w, true); // only entries no newer window has replaced
+				w->listed = false;
+				w->tick   = Tick();
+				i++;
+			} else if (w->tick <= done) {
+				gone.push_back(w);
 				g_retired[i] = g_retired.back();
 				g_retired.pop_back();
 			} else {

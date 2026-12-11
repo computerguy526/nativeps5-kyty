@@ -10,7 +10,7 @@ using namespace Conf;
 
 namespace {
 
-constexpr uint32_t Rays = 65536, Nodes = 400;
+constexpr uint32_t Rays = 3u << 21u, Nodes = 500; // about 150 ms
 constexpr uint64_t Slot = 16ull << 20u;
 
 void Chain(uint64_t h) {
@@ -86,7 +86,9 @@ PSM_TEST(ray_windows_merge_under_it) {
 	}
 }
 
-// The game unmaps memory in the same buffer.
+// The game unmaps memory in the same buffer (a level streams): the other pages of it stay where they are. They were
+// missing until the next draw or dispatch that reads through pointers was recorded; rays through what a missing page
+// reads as do not end.
 PSM_TEST(ray_windows_unmap_beside_it) {
 	CONF_START();
 	const uint64_t out = Alloc(Rays * 4, 65536), scratch = Alloc(1 << 20u, 65536), chain = Alloc(65536, 65536);
@@ -106,7 +108,16 @@ PSM_TEST(ray_windows_unmap_beside_it) {
 		UnmapExtra(at + Slot / 2, Slot / 2);
 		PSM_CHECK(SubmitAndWait(ReadPackets(chain, 65536, scratch)));
 		Check(__FILE__, __LINE__, out);
+		if (delay_ms != 0) { // and the memory itself, which the rays go on reading
+			Rearm(out);
+			Submit(RayPackets(at, out));
+			std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+		}
 		UnmapExtra(at, Slot / 2);
+		if (delay_ms != 0) {
+			PSM_CHECK(SubmitAndWait(ReadPackets(chain, 65536, scratch)));
+			Check(__FILE__, __LINE__, out);
+		}
 	}
 }
 

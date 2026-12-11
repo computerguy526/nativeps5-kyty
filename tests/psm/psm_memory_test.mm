@@ -380,7 +380,9 @@ void TestCut() {
 	CHECK(M::GpuAddress(at + 5 * MB) == 0);
 	g_done = g_tick.fetch_add(1);
 	const auto before = M::GetStats().residency_count;
-	M::FrameEnd();
+	M::FrameEnd(); // out of the page table
+	g_done = g_tick.fetch_add(1);
+	M::FrameEnd(); // and, once nobody can have read it there, gone
 	CHECK(M::GetStats().residency_count < before && M::GetStats().retired_bytes == 0);
 	CHECK(M::GetStats().alias_ranges == 0);
 }
@@ -613,12 +615,23 @@ void TestBda(Gpu& gpu) {
 	gpu.Bda(0xFFFFFF0000ull, 1, v, out);
 	CHECK(v[0] == 0xdead);
 	M::FrameEnd();
-	// Unmapped: gone from the table.
+	const auto frame = [] {
+		g_done = g_tick.fetch_add(1);
+		M::FrameEnd();
+	};
+	// Unmapped: gone from the table, but not before what was recorded until now has completed.
 	UnmapGuest(far, 16 * MB);
+	CHECK(M::g_bda_table[far >> 14u] != 0);
+	frame();
+	CHECK(M::g_bda_table[far >> 14u] == 0);
 	gpu.Bda(far, 1, v, out);
 	CHECK(v[0] == 0xdead);
-	// Part of a 16 MiB piece unmapped: the rest stays visible at once.
+	// Part of a 16 MiB piece unmapped: the rest stays visible all the time.
 	UnmapGuest(Base + 12 * MB, MB);
+	CHECK(M::g_bda_table[(Base + 2 * MB) >> 14u] != 0);
+	gpu.Bda(Base + 2 * MB, 1, v, out);
+	CHECK(v[0] == 100);
+	frame();
 	gpu.Bda(Base + 2 * MB, 1, v, out);
 	CHECK(v[0] == 100);
 	gpu.Bda(Base + 12 * MB, 1, v, out);
