@@ -163,7 +163,13 @@ def relink(build, target, roots, out):
     dest = os.path.join(out, "census.dylib")
     mp = os.path.join(out, "census.map")
     link = link.replace(m.group(0), " -o " + dest, 1)
-    link += " -Wl,-dead_strip -Wl,-map,%s -Wl,-exported_symbols_list,%s" % (mp, roots)
+    extra = " -Wl,-dead_strip -Wl,-map,%s -Wl,-exported_symbols_list,%s" % (mp, roots)
+    # ninja's last command ends in " && :" (CMake's link wrapper): the flags go before it, not after it as arguments of ":".
+    tail = " && :"
+    if link.rstrip().endswith(tail):
+        link = link.rstrip()[: -len(tail)] + extra + tail
+    else:
+        link += extra
     print("census: relinking into", dest, flush=True)
     subprocess.run(link, shell=True, check=True, cwd=build)
     return mp
