@@ -542,7 +542,8 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 			}
 			if (!state.stop.load()) {
 				auto       items = ListItems();
-				const auto text  = state.list.records.order.empty() ? std::string() : PreparedText(state.list.records);
+				const bool whole = !state.list.records.order.empty() && state.list.pending == 0;
+				const auto text  = whole ? PreparedText(state.list.records) : std::string();
 				const auto rest  = Waited(items, !text.empty() && IsPrepared(text) && !PrepareRun() ? Hold::None : hold);
 				state.prepared   = text;
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
@@ -605,6 +606,10 @@ void StopPrepare() {
 		s.loader.join();
 	}
 	(void)WaitListed(30000); // what is queued returns at once
+}
+
+bool PrepareStopped() {
+	return S().stop.load(std::memory_order_relaxed);
 }
 
 bool PrepareProgress(uint64_t& done, uint64_t& total) {
