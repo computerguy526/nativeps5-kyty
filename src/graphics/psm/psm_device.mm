@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
@@ -258,7 +259,8 @@ void PerfLine() {
 	const double          f    = static_cast<double>(frames);
 	const auto commits = g_counters.commits.exchange(0);
 	const auto waits   = g_counters.waits.exchange(0);
-	const auto cp_ns   = g_counters.cp_ns.exchange(0);
+	static ThreadCpuTime cpu_time; // the command thread shows the frames
+	const auto cp_ns   = cpu_time.Take();
 	const auto gpu_ns  = g_gpu_busy_ns.exchange(0);
 	std::fprintf(stderr,
 	             "[psm] perf: fps=%.1f draws=%.1f dispatches=%.1f passes=%.1f commits=%.1f "
