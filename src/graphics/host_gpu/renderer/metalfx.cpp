@@ -1909,7 +1909,7 @@ struct UeState {
 	std::unordered_map<uint64_t, int> ptr_hint; // table word of the block pointer, per shader
 	uint64_t         flip  = ~0ull;
 	uint32_t index = 0;
-	ImageId  depth, depth_r32, motion, replaced;
+	ImageId                           depth, depth_r32, motion, replaced, replaced_second;
 	uint32_t         healthy    = 0;
 	uint64_t cool_until = 0, last_eval_flip = 0;
 	uint64_t skipped = 0, kept = 0;
@@ -1952,6 +1952,38 @@ UeState& Ue() {
 	return state;
 }
 
+// The picture MetalFX made (and sharpened) into the pass's second output as well (SecondOutput):
+// two images of one size and format. Outside rendering, after Execute; the caller of UeDispatch
+// commits the GPU write. False: nothing was recorded.
+bool CopyToSecondOutput(CommandBuffer& buffer, TextureCache& cache, ImageId output, ImageId second,
+                        uint64_t hash) {
+	Image* from = cache.TryGetImage(output);
+	Image* to   = cache.TryGetImage(second);
+	if (from == nullptr || to == nullptr) {
+		return false;
+	}
+	const auto cmd = buffer.Handle();
+	from->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+	              cmd);
+	to->Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, cmd);
+	vk::ImageCopy region {};
+	region.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	region.dstSubresource = region.srcSubresource;
+	region.extent         = vk::Extent3D {from->info.extent.width, from->info.extent.height, 1};
+	cmd.copyImage(from->backing.image, vk::ImageLayout::eTransferSrcOptimal, to->backing.image,
+	              vk::ImageLayout::eTransferDstOptimal, 1, &region);
+	buffer.ForgetBoundState();
+	to->NoteContentWrite();
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		std::printf("MetalFX ue: shader %016llx writes its picture twice: so does MetalFX\n",
+		            static_cast<unsigned long long>(hash));
+		std::fflush(stdout);
+	}
+	return true;
+}
+
 } // namespace
 
 bool UeEnabled() {
@@ -1963,6 +1995,10 @@ ImageId UeOutput() {
 	return Ue().replaced;
 }
 
+ImageId UeSecondOutput() {
+	return Ue().replaced_second;
+}
+
 int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureCache& cache,
                const RenderContext* context) {
 	if (bindings.runtime == nullptr || !*bindings.runtime) {
@@ -1970,7 +2006,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	}
 	auto&     u = Ue();
 	Fsr3Frame f;
-	bool      found = false;
+	bool      found   = false;
+	u.replaced_second = {};
 	for (const auto& source: bindings.buffer_sources) {
 		if (source.address != 0 && source.size >= 96 && source.size <= 256 &&
 		    (u.fsr30
@@ -2065,7 +2102,8 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	}
 	const uint32_t index = u.index++;
 	const auto     hash  = bindings.runtime->program->shader_hash;
-	ImageId        color {}, output {};
+	ImageId                       color {}, output {}, second {};
+	SecondOutput                  twice      = SecondOutput::None;
 	uint32_t       out_colors = 0;
 	std::array<MaskCandidate, 16> masks {};
 	std::array<ImageId, 16>       mask_ids {};
@@ -2090,6 +2128,21 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 		if (u.roles.output.Set() && u.roles.output.hash == hash) {
 			pick(u.roles.output, output);
 			last30 = true;
+			// The image bound behind the output: the pass may write its picture there too.
+			const auto  at    = static_cast<size_t>(u.roles.output.binding) + 1;
+			const auto& infos = bindings.runtime->program->info.images;
+			if (output && at < bindings.images.size() && at < infos.size()) {
+				const ImageId id    = bindings.images[at].image_id;
+				const Image*  first = cache.TryGetImage(output);
+				const Image*  image = id && id != output ? cache.TryGetImage(id) : nullptr;
+				if (image != nullptr) {
+					twice = SecondOutputOf(
+					    infos[at].written, image->info.extent.width, image->info.extent.height,
+					    static_cast<uint64_t>(image->backing.format), first->info.extent.width,
+					    first->info.extent.height, static_cast<uint64_t>(first->backing.format));
+					second = twice == SecondOutput::Copy ? id : ImageId {};
+				}
+			}
 		}
 		color      = u.color30;
 		out_colors = output ? 2 : 0;
@@ -2288,6 +2341,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 	    f.out_h > 3 * f.in_h) {
 		return fail(Fallback::NoUpscale);
 	}
+	if (twice == SecondOutput::Own) {
+		return fail(Fallback::Sizes); // the title's own pass writes both
+	}
 	EnsureDriverCommands(s);
 	if (live_mode == Mode::Temporal && s.command == nullptr) {
 		return fail(Fallback::NoDriver);
@@ -2385,6 +2441,9 @@ int UeDispatch(CommandBuffer& buffer, const PreparedBindings& bindings, TextureC
 				buffer.ForgetBoundState();
 				(void)sharp; // Skip::None: the output was written (the caller commits the write)
 			}
+		}
+		if (second && CopyToSecondOutput(buffer, cache, p.output, second, hash)) {
+			u.replaced_second = second;
 		}
 	}
 	if (fg_on) {

@@ -305,6 +305,32 @@ template <typename Read>
 	                                                                         : cancel / scale;
 }
 
+// ---- the second output of the FSR 3.0 pass (pure, unit-tested) ----
+
+// Snowdrop's accumulate pass writes its picture into the image of the output= role and, when the
+// title asks for it, the same picture into the image bound behind it, which the frame then goes on
+// with (it draws over that one and keeps the other as it is). What replaces the pass has to fill
+// both: with the first alone, such a scene is black. Where the title does not ask, the second is a
+// stand-in of a few texels.
+enum class SecondOutput : uint8_t {
+	None, // not asked for
+	Copy, // gets a copy of the first
+	Own,  // of another size or format: the title's own pass has to write it
+};
+inline constexpr uint32_t         SecondOutputStandIn = 16; // a stand-in's most texels a side
+[[nodiscard]] inline SecondOutput SecondOutputOf(bool written, uint32_t w, uint32_t h,
+                                                 uint64_t format, uint32_t out_w, uint32_t out_h,
+                                                 uint64_t out_format) {
+	if (!written || w == 0 || h == 0) {
+		return SecondOutput::None;
+	}
+	if (w == out_w && h == out_h && format == out_format) {
+		return SecondOutput::Copy;
+	}
+	return w <= SecondOutputStandIn && h <= SecondOutputStandIn ? SecondOutput::None
+	                                                            : SecondOutput::Own;
+}
+
 // ---- mfxreact: reactive mask + history reset (pure, unit-tested; metalfx.cpp wires them) ----
 
 // What an FSR3 dispatch image binding looks like to the mask picker.

@@ -4390,6 +4390,9 @@ void RenderExecutor::DispatchDirectOne(uint64_t submit_id, CommandBuffer& buffer
 			if (ue == 2) {
 				auto& ue_cache = m_context.GetTextureCache();
 				ue_cache.CommitGpuWrite(ue_cache.GetImage(MetalFx::UeOutput()));
+				if (const ImageId second = MetalFx::UeSecondOutput(); second) {
+					ue_cache.CommitGpuWrite(ue_cache.GetImage(second));
+				}
 			}
 			ResetBindings();
 			return;
@@ -5365,6 +5368,9 @@ void RenderExecutor::DispatchIndirectOne(uint64_t submit_id, CommandBuffer& buff
 			if (ue == 2) {
 				auto& ue_cache = m_context.GetTextureCache();
 				ue_cache.CommitGpuWrite(ue_cache.GetImage(MetalFx::UeOutput()));
+				if (const ImageId second = MetalFx::UeSecondOutput(); second) {
+					ue_cache.CommitGpuWrite(ue_cache.GetImage(second));
+				}
 			}
 			ResetBindings();
 			return;

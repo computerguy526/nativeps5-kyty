@@ -167,8 +167,9 @@ void               FindLog(const char* kind, const PreparedBindings& bindings, T
 //   (texture value x the block's scale = UV; its jitter cancellation becomes the KK motion bias).
 //   log30: the "MetalFX ue:" lines for that block only.
 // Returns 0: record the dispatch; 1: do not record it; 2: MetalFX was recorded in its place and the
-// caller commits the GPU write of UeOutput().
+// caller commits the GPU write of UeOutput() and, when it is set, of UeSecondOutput().
 [[nodiscard]] ImageId UeOutput();
+[[nodiscard]] ImageId UeSecondOutput();
 [[nodiscard]] bool    UeEnabled();
 // rygpu: `context` (optional) lets fsr30 read a FSR 3.0 block through a guest pointer of the shader
 // resource table, only where RenderContext::IsMapped says the bytes are mapped.

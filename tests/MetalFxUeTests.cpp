@@ -21,6 +21,8 @@ using Libs::Graphics::MetalFx::ReactiveChannel;
 using Libs::Graphics::MetalFx::ReactiveValue;
 using Libs::Graphics::MetalFx::UeRoles;
 using Libs::Graphics::MetalFx::UpscaleColourFormatOk;
+using Libs::Graphics::MetalFx::SecondOutput;
+using Libs::Graphics::MetalFx::SecondOutputOf;
 
 namespace {
 // 862d9f3ce00c9c80, gameplay (words 0-23; the rest of the 144 bytes is zero here)
@@ -442,6 +444,33 @@ int main() {
         CHECK(MotionBiasFromCancel(0.25f, 0.0f) == 0.0f);
         CHECK(MotionBiasFromCancel(1.0f, 1e-38f) == 0.0f ||
               std::isfinite(MotionBiasFromCancel(1.0f, 1e-38f)));
+        // The FSR 3.0 pass's second output: a copy of the first; a stand-in
+        // of a few texels where the title asks for none; of another kind:
+        // the title's own pass. (Vulkan formats: 122 the output's, 97 the
+        // history's, 37 the stand-in's.)
+        {
+          using enum SecondOutput;
+          CHECK(SecondOutputOf(true, 1440, 810, 122, 1440, 810, 122) == Copy);
+          CHECK(SecondOutputOf(true, 4, 4, 37, 1440, 810, 122) == None);
+          CHECK(SecondOutputOf(true, 16, 16, 122, 1440, 810, 122) == None);
+          CHECK(SecondOutputOf(false, 1440, 810, 122, 1440, 810, 122) == None);
+          CHECK(SecondOutputOf(true, 0, 0, 0, 1440, 810, 122) == None);
+          CHECK(SecondOutputOf(true, 1440, 810, 97, 1440, 810, 122) == Own);
+          CHECK(SecondOutputOf(true, 1920, 1080, 122, 1440, 810, 122) == Own);
+          CHECK(SecondOutputOf(true, 720, 405, 122, 1440, 810, 122) == Own);
+          CHECK(SecondOutputOf(true, 1440, 16, 122, 1440, 810, 122) == Own);
+          CHECK(SecondOutputOf(true, 17, 4, 37, 1440, 810, 122) == Own);
+          // As large as a stand-in itself: still the same picture.
+          CHECK(SecondOutputOf(true, 16, 16, 122, 16, 16, 122) == Copy);
+          // The title asks for it in one frame and not in the next: each
+          // frame by itself.
+          for (int frame = 0; frame < 6; frame++) {
+            const bool asks = frame % 2 != 0;
+            CHECK(SecondOutputOf(true, asks ? 1440 : 4, asks ? 810 : 4,
+                                 asks ? 122 : 37, 1440, 810,
+                                 122) == (asks ? Copy : None));
+          }
+        }
         std::printf("metalfx_ue_tests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
