@@ -123,16 +123,20 @@ inline constexpr int64_t NoFixedWait = INT64_MIN;
 //   bases:  KYTY_BACK_ADDRESS_BASES=1, dispatches: the pointers the program loads from its tables
 //   draws:  KYTY_BACK_ADDRESS_BASES_GFX=<KiB>, the same for draws
 //   tables: KYTY_DMA_PREFAULT_EXTENT_KB=<KiB>, every stage: the 64 KiB aligned pointers of its user data
+//   heaps:  KYTY_DMA_PREFAULT_BASES_KB=<KiB>, compute: every 64 KiB aligned pointer of its user data AND of its flattened SRT
+//           that lies in mapped memory, once per mapping change (psm_heaps.h); mappings made later inside it follow
+//   window: KYTY_BDA_FAULT_NEIGHBOURS_KB=<KiB>, a page a shader met missing brings its aligned window of that size
 struct PointerWords {
-	uint64_t bases = 0, draws = 0, tables = 0;
-	[[nodiscard]] bool Any() const { return (bases | draws | tables) != 0; }
+	uint64_t bases = 0, draws = 0, tables = 0, heaps = 0, window = 0;
+	[[nodiscard]] bool Any() const { return (bases | draws | tables | heaps) != 0; }
 };
 
-[[nodiscard]] inline PointerWords Pointers(const char* bases, const char* draws,
-                                           const char* tables) {
+[[nodiscard]] inline PointerWords Pointers(const char* bases, const char* draws, const char* tables,
+                                           const char* heaps = nullptr, const char* window = nullptr) {
 	constexpr uint64_t Page = 16384;
 	return {IsSet(bases) && std::strcmp(bases, "1") == 0 ? AddressBases::PagesPerBase * Page : 0,
-	        AddressBases::ParseGfxBytes(draws, Page), DmaPrefaultExtent::ParseBytes(tables)};
+	        AddressBases::ParseGfxBytes(draws, Page), DmaPrefaultExtent::ParseBytes(tables),
+	        DmaPrefaultExtent::ParseBytes(heaps), DmaPrefaultExtent::ParseBytes(window)};
 }
 
 // f(address) for every pointer of a stage's user data (register pairs from an even register on) that
