@@ -119,4 +119,37 @@ PSM_TEST(a_full_ring_loses_nothing) {
 	PSM_EQ(r.Level(1), 6u);
 }
 
+// NPS5_PSM_LODSTATS_EVERY: which frames count, and what the others' reports say.
+PSM_TEST(reports_between_the_frames_that_count) {
+	PSM_CHECK(LodStats::CountsIn(0, 8) && LodStats::CountsIn(1, 8) && !LodStats::CountsIn(2, 8) && !LodStats::CountsIn(7, 8) && LodStats::CountsIn(8, 8));
+	for (uint64_t frame = 0; frame < 5; frame++) PSM_CHECK(LodStats::CountsIn(frame, 1) && LodStats::CountsIn(frame, 2));
+	LodStats::Repeats         repeats;
+	LodStats::Repeats::Report one {}, two {}, three {};
+	one[70] = 1, two[70] = 2, three[70] = 3;
+	PSM_CHECK(repeats.Next() == nullptr);
+	repeats.Keep(one);
+	repeats.Keep(two);
+	for (int round = 0; round < 3; round++) { // two reports a frame
+		PSM_EQ((*repeats.Next())[70], 1);
+		PSM_EQ((*repeats.Next())[70], 2);
+	}
+	repeats.Keep(three);
+	PSM_EQ((*repeats.Next())[70], 3);
+	PSM_EQ((*repeats.Next())[70], 3);
+	for (uint8_t i = 0; i < 20; i++) { // more than are kept
+		one[70] = i;
+		repeats.Keep(one);
+	}
+	PSM_CHECK(repeats.Next() != nullptr);
+	// Half counted: dropped, and the next report is whole again.
+	Ring r;
+	r.Draw(3, 2);
+	const int part = r.ring->Take();
+	r.Draw(4, 5);
+	const int whole = r.ring->Take();
+	r.ring->Discard(static_cast<uint32_t>(part), true);
+	r.ring->Finish(static_cast<uint32_t>(whole), true, r.report.data());
+	PSM_CHECK(r.Level(3) == 15u && r.Level(4) == 5u);
+}
+
 PSM_TEST_MAIN()

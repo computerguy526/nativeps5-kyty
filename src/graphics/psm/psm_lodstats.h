@@ -97,6 +97,14 @@ public:
 		Clear(words);
 		m_busy[slot].store(false, std::memory_order_release);
 	}
+	// The same for a slot that only a part of its draws counted into: what they counted is dropped.
+	void Discard(uint32_t slot, bool reset) {
+		if (reset) {
+			Clear(m_kept.data());
+		}
+		Clear(Counters(slot));
+		m_busy[slot].store(false, std::memory_order_release);
+	}
 	[[nodiscard]] uint32_t* Counters(uint32_t slot) const {
 		return reinterpret_cast<uint32_t*>(m_memory + size_t {slot} * SlotBytes);
 	}
@@ -113,7 +121,46 @@ private:
 	std::array<uint32_t, Words>          m_kept {}; // counted since the last reset (Finish)
 };
 
+// Reports of draws that all counted, for the reports of draws that did not (NPS5_PSM_LODSTATS_EVERY). A game that asks
+// several times a frame gets them again in their order. One thread at a time.
+class Repeats {
+public:
+	using Report = std::array<uint8_t, Format::ReportSize>;
+	// The report of draws that counted.
+	void Keep(const Report& report) {
+		if (m_repeats) { // the first of a new stretch
+			m_repeats = false;
+			m_size    = 0;
+			m_next    = 0;
+		}
+		m_reports[m_size % m_reports.size()] = report;
+		m_size                               = m_size + 1u < m_reports.size() ? m_size + 1u : static_cast<uint32_t>(m_reports.size());
+	}
+	// The one to write instead. Null: none was kept yet.
+	const Report* Next() {
+		if (m_size == 0) {
+			return nullptr;
+		}
+		m_repeats = true;
+		return &m_reports[m_next++ % m_size];
+	}
+
+private:
+	std::array<Report, 8> m_reports {};
+	uint32_t              m_size = 0, m_next = 0;
+	bool                  m_repeats = false;
+};
+// Whether the draws of this frame count: two frames in every `every` do, so that at least one report is whole.
+[[nodiscard]] constexpr bool CountsIn(uint64_t frame, uint32_t every) {
+	return every <= 2u || frame % every < 2u;
+}
+
 [[nodiscard]] bool Enabled() noexcept; // NPS5_PSM_LODSTATS=1 and KYTY_LOD_STATS_MODE=gpu (read once)
+// NPS5_PSM_LODSTATS_EVERY=<n> (default 1: every frame): the draws of two frames in every n count, and the reports of the
+// others say what those found. A pixel program that counts stores to memory, and behind one that does the GPU shades
+// what is hidden, too. Not counting: the draw uses its plain program, which is noted.
+[[nodiscard]] bool Counting() noexcept;
+void               NoteLeftOut() noexcept;
 [[nodiscard]] bool CountClamped() noexcept; // KYTY_LOD_STATS_COUNT (read once)
 // The counters of the draw being recorded: CounterBytes at this GPU address.
 [[nodiscard]] uint64_t CounterAddress();
