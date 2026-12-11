@@ -33,19 +33,24 @@ struct Card {
 	Jobs::CardRule    rule;
 	Eta::Estimator    estimator;
 	Eta::BoxGate      gate;
+	Eta::Presence     presence;
+	Eta::Bar          bar;
 	Eta::Place        place = Eta::Place::None; // what is on the screen
-	uint64_t          built_before = 0;
-	// The middle card: a panel over the window with the block in the middle.
-	CALayer *panel = nil, *track = nil, *fill = nil;
+	// The middle card: a panel over the window with the block in the middle (the look of v1.5's: progressEta.h CardOf).
+	CALayer *panel = nil, *track = nil, *fill = nil, *ring = nil, *arc = nil, *sweep = nil;
 	CATextLayer *title = nil, *counts = nil, *percent = nil, *left = nil;
-	// The corner box.
-	CALayer *box = nil, *box_track = nil, *box_fill = nil;
-	CATextLayer *box_text = nil, *box_left = nil;
+	// The corner box (BoxOf).
+	CALayer *box = nil, *box_ring = nil, *box_arc = nil;
+	CATextLayer *box_text = nil, *box_waiting = nil, *box_left = nil;
 };
 
 Card& C() {
 	static auto* card = new Card;
 	return *card;
+}
+
+NSColor* Rgb(int r, int g, int b, int a = 255) {
+	return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a / 255.0];
 }
 
 CATextLayer* Text(CGFloat size, NSColor* colour, NSTextAlignment align, CGFloat scale) {
@@ -57,28 +62,76 @@ CATextLayer* Text(CGFloat size, NSColor* colour, NSTextAlignment align, CGFloat 
 	return text;
 }
 
-NSColor* Amber() { return [NSColor colorWithCalibratedRed:1.0 green:0.78 blue:0.2 alpha:1]; }
+// v1.5's spinner: a faint ring, and a 0.3-turn amber arc that turns once in 0.9 s (a Core Animation animation: no tick of ours).
+void BuildSpinner(CALayer* parent, CALayer* __strong& ring_out, CALayer* __strong& arc_out, CGFloat scale) {
+	auto* ring        = [CAShapeLayer layer];
+	ring.fillColor    = nil;
+	ring.strokeColor  = Rgb(56, 61, 74).CGColor;
+	ring.contentsScale = scale;
+	auto* arc         = [CAShapeLayer layer];
+	arc.fillColor     = nil;
+	arc.strokeColor   = Rgb(255, 199, 51).CGColor;
+	arc.strokeStart   = 0;
+	arc.strokeEnd     = 0.3;
+	arc.lineCap       = kCALineCapButt;
+	arc.contentsScale = scale;
+	auto* turn        = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+	turn.fromValue    = @0.0;
+	turn.toValue      = @(-2.0 * M_PI); // clockwise on the screen
+	turn.duration     = 0.9;
+	turn.repeatCount  = HUGE_VALF;
+	[arc addAnimation:turn forKey:@"turn"];
+	[parent addSublayer:ring];
+	[parent addSublayer:arc];
+	ring_out = ring;
+	arc_out  = arc;
+}
+void PlaceSpinner(CALayer* ring_layer, CALayer* arc_layer, CGFloat cx, CGFloat cy_top, CGFloat radius, CGFloat thickness, CGFloat height) {
+	const CGRect frame = CGRectMake(cx - radius, height - cy_top - radius, 2 * radius, 2 * radius);
+	for (CAShapeLayer* layer in @[ (CAShapeLayer*)ring_layer, (CAShapeLayer*)arc_layer ]) {
+		layer.bounds    = CGRectMake(0, 0, 2 * radius, 2 * radius);
+		layer.position  = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+		layer.lineWidth = thickness;
+		CGPathRef path  = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, 2 * radius, 2 * radius), nullptr);
+		if (layer == (CAShapeLayer*)arc_layer) { // starts at the top and goes clockwise
+			CGMutablePathRef arc = CGPathCreateMutable();
+			CGPathAddArc(arc, nullptr, radius, radius, radius, M_PI_2, M_PI_2 - 2 * M_PI, true);
+			layer.path = arc;
+			CGPathRelease(arc);
+		} else {
+			layer.path = path;
+		}
+		CGPathRelease(path);
+	}
+}
 
 void Remove(Card& c) {
 	[c.panel removeFromSuperlayer];
 	[c.box removeFromSuperlayer];
-	c.panel = c.track = c.fill = c.box = c.box_track = c.box_fill = nil;
-	c.title = c.counts = c.percent = c.left = c.box_text = c.box_left = nil;
+	c.panel = c.track = c.fill = c.ring = c.arc = c.sweep = c.box = c.box_ring = c.box_arc = nil;
+	c.title = c.counts = c.percent = c.left = c.box_text = c.box_waiting = c.box_left = nil;
 	c.place = Eta::Place::None;
+}
+
+void Appear(CALayer* layer, double seconds) { // v1.5 fades in (150 ms)
+	auto* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+	fade.fromValue = @0.0;
+	fade.toValue   = @1.0;
+	fade.duration  = seconds;
+	[layer addAnimation:fade forKey:@"in"];
 }
 
 void BuildCentre(Card& c, CAMetalLayer* over) {
 	const CGFloat scale = over.contentsScale;
 	c.panel                 = [CALayer layer];
-	c.panel.backgroundColor = [NSColor colorWithCalibratedRed:15 / 255.0 green:18 / 255.0 blue:23 / 255.0 alpha:0.97].CGColor;
+	c.panel.backgroundColor = Rgb(15, 18, 23, 247).CGColor;
 	c.panel.zPosition       = 1000;
+	BuildSpinner(c.panel, c.ring, c.arc, scale);
 	c.title                 = Text(28, [NSColor whiteColor], NSTextAlignmentCenter, scale);
 	c.track                 = [CALayer layer];
-	c.track.backgroundColor = [NSColor colorWithCalibratedRed:56 / 255.0 green:61 / 255.0 blue:74 / 255.0 alpha:1].CGColor;
-	c.track.cornerRadius    = 6;
+	c.track.backgroundColor = Rgb(56, 61, 74).CGColor;
 	c.fill                  = [CALayer layer];
-	c.fill.backgroundColor  = Amber().CGColor;
-	c.fill.cornerRadius     = 6;
+	c.fill.backgroundColor  = Rgb(255, 199, 51).CGColor;
 	[c.track addSublayer:c.fill];
 	c.counts  = Text(14, [NSColor whiteColor], NSTextAlignmentLeft, scale);
 	c.percent = Text(14, [NSColor whiteColor], NSTextAlignmentRight, scale);
@@ -87,29 +140,25 @@ void BuildCentre(Card& c, CAMetalLayer* over) {
 		[c.panel addSublayer:layer];
 	}
 	[over addSublayer:c.panel];
+	Appear(c.panel, 0.15);
 }
-
-constexpr CGFloat BoxWidth = 330, BoxHeight = 58, Margin = 14;
 
 void BuildBox(Card& c, CAMetalLayer* over) {
 	const CGFloat scale  = over.contentsScale;
 	c.box                = [CALayer layer];
-	c.box.backgroundColor = [NSColor colorWithCalibratedRed:15 / 255.0 green:18 / 255.0 blue:23 / 255.0 alpha:0.92].CGColor;
-	c.box.cornerRadius   = 12;
+	c.box.backgroundColor = Rgb(15, 18, 23, 235).CGColor;
+	c.box.borderColor    = Rgb(255, 255, 255, 28).CGColor;
+	c.box.borderWidth    = 1;
 	c.box.zPosition      = 1000;
+	BuildSpinner(c.box, c.box_ring, c.box_arc, scale);
 	c.box_text           = Text(14, [NSColor whiteColor], NSTextAlignmentLeft, scale);
-	c.box_left           = Text(12, [NSColor colorWithCalibratedWhite:0.7 alpha:1], NSTextAlignmentLeft, scale);
-	c.box_track          = [CALayer layer];
-	c.box_track.backgroundColor = [NSColor colorWithCalibratedWhite:1 alpha:0.2].CGColor;
-	c.box_track.cornerRadius    = 2.5;
-	c.box_fill           = [CALayer layer];
-	c.box_fill.backgroundColor = Amber().CGColor;
-	c.box_fill.cornerRadius    = 2.5;
-	[c.box_track addSublayer:c.box_fill];
-	for (CALayer* layer in @[ c.box_text, c.box_left, c.box_track ]) {
+	c.box_waiting        = Text(12, Rgb(176, 180, 192), NSTextAlignmentLeft, scale);
+	c.box_left           = Text(12, Rgb(176, 180, 192), NSTextAlignmentLeft, scale);
+	for (CALayer* layer in @[ c.box_text, c.box_waiting, c.box_left ]) {
 		[c.box addSublayer:layer];
 	}
 	[over addSublayer:c.box];
+	Appear(c.box, 0.15);
 }
 
 // The time left, in words, for the work; "" when it is not known.
@@ -121,6 +170,10 @@ NSString* Left(Card& c, uint64_t now_ms, const Eta::Work& work, bool for_box) {
 	char words[48];
 	Eta::FormatLeft(words, sizeof(words), left.quantised);
 	return [NSString stringWithUTF8String:words];
+}
+
+CGFloat Width(NSString* text, CGFloat size) {
+	return text.length == 0 ? 0 : [text sizeWithAttributes:@{NSFontAttributeName : [NSFont fontWithName:@"Helvetica" size:size]}].width;
 }
 
 void Tick() {
@@ -158,12 +211,20 @@ void Tick() {
 	}
 	bool background = running && Eta::WeightedDone(all) < Eta::WeightedTotal(all);
 	c.ticks++;
+	// ONE source for the card and the box: everything that is built, of every kind and in every phase, as one total.
+	const auto sum = [](const Eta::Work& w) { return std::pair<uint64_t, uint64_t> {w.shaders_done + w.pipelines_done + w.kernels_done, w.shaders_total + w.pipelines_total + w.kernels_total}; };
+	const auto [all_done, all_total] = sum(all);
+	if (!demo || demo_start == 0) {
+		done = all_done;
+		total = all_total;
+	}
 	auto place = Eta::PlaceOf(picture, preparing, background, waits);
 	// The box: after some need that lasts, and a second after it (no flicker for the builds of a moment).
 	const bool box = c.gate.Tick(now_ms, place == Eta::Place::Corner);
 	if (place != Eta::Place::Centre) {
 		place = box ? Eta::Place::Corner : Eta::Place::None;
 	}
+	place = c.presence.Tick(now_ms, place); // the card does not close between two phases
 	CAMetalLayer* over = Layer();
 	LayerDumpTick(over); // (checks only: a word that is not set costs one flag read)
 	if (place == Eta::Place::None || over == nil) {
@@ -174,6 +235,7 @@ void Tick() {
 			c.estimator.Reset();
 			[CATransaction commit];
 		}
+		(void)c.bar.Update(0, false);
 		return;
 	}
 	if (c.ticks < 3 && place == Eta::Place::Corner) {
@@ -181,54 +243,84 @@ void Tick() {
 	}
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
-	if (place != c.place) { // the time of one place is not the other's
+	if (place != c.place) { // the card's look to the box's: the same source goes on (the estimator is not reset)
 		Remove(c);
-		c.estimator.Reset();
 		c.place = place;
 		if (place == Eta::Place::Centre) {
 			BuildCentre(c, over);
 		} else {
 			BuildBox(c, over);
-			c.built_before = Jobs::ThePool().GetCounts().done;
 		}
 	}
 	const CGSize size = over.bounds.size; // the window's, in points: a window of another size or fullscreen is read again each tick
+	const double fraction = c.bar.Update(Eta::Fraction(all), all_total != 0 || preparing);
 	if (place == Eta::Place::Centre) {
-		const double  fraction = Eta::Fraction(first);
-		const CGFloat bar_w = std::min<CGFloat>(400, size.width * 0.75), bar_h = 12;
-		const CGFloat left_x = (size.width - bar_w) / 2, mid_y = size.height / 2;
-		c.panel.frame  = CGRectMake(0, 0, size.width, size.height);
-		c.title.frame  = CGRectMake(0, mid_y + 26, size.width, 36);
-		c.track.frame  = CGRectMake(left_x, mid_y - 6, bar_w, bar_h);
-		c.fill.frame   = CGRectMake(0, 0, std::max<CGFloat>(bar_h, bar_w * fraction), bar_h);
-		c.counts.frame = CGRectMake(left_x, mid_y - 34, bar_w / 2, 20);
-		c.percent.frame = CGRectMake(left_x + bar_w / 2, mid_y - 34, bar_w / 2, 20);
-		c.left.frame   = CGRectMake(0, mid_y - 62, size.width, 20);
-		c.title.string = @"PREPARING SHADERS";
-		c.counts.string = total == 0 ? @"READING THE GAME'S SHADERS" : [NSString stringWithFormat:@"%llu / %llu", done, total];
-		c.percent.string = [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))];
-		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY"
-		                          : Left(c, now_ms, first, false);
-	} else {
-		// What is built behind the game; where only a wait is known, how many were built since (the bar runs round).
-		const bool    known = preparing || background;
-		const Eta::Work& work = preparing ? first : all;
-		double        fraction = known ? Eta::Fraction(work) : double(c.ticks % 20 + 1) / 20.0;
-		NSString*     left = @"";
-		if (known) {
-			c.box_text.string = [NSString stringWithFormat:@"COMPILING SHADERS   %llu / %llu", work.shaders_done + work.pipelines_done + work.kernels_done,
-			                                                work.shaders_total + work.pipelines_total + work.kernels_total];
-			left = Left(c, now_ms, work, true);
+		const auto g = Eta::CardOf(size.width, size.height);
+		const CGFloat H = size.height;
+		auto top = [H](CGFloat y, CGFloat h) { return H - y - h; };
+		c.panel.frame = CGRectMake(0, 0, size.width, H);
+		PlaceSpinner(c.ring, c.arc, g.spinner_cx, g.spinner_cy, g.spinner_radius, g.spinner_thickness, H);
+		c.title.fontSize = g.title_size;
+		c.title.frame  = CGRectMake(0, top(g.title_y, g.title_size * 1.2), size.width, g.title_size * 1.2);
+		c.track.frame  = CGRectMake(g.bar.x, top(g.bar.y, g.bar.h), g.bar.w, g.bar.h);
+		c.track.cornerRadius = g.bar.h * 0.5;
+		c.fill.cornerRadius  = g.bar.h * 0.5;
+		const bool known = all_total != 0;
+		c.fill.frame   = CGRectMake(0, 0, known ? std::max<CGFloat>(g.bar.h, g.bar.w * fraction) : g.bar.w * 0.25, g.bar.h);
+		if (!known) { // v1.5: nothing counted yet, a pill sweeps along the track
+			if ([c.fill animationForKey:@"sweep"] == nil) {
+				auto* sweep = [CABasicAnimation animationWithKeyPath:@"position.x"];
+				sweep.fromValue = @(g.bar.w * 0.125);
+				sweep.toValue   = @(g.bar.w * 0.875);
+				sweep.duration  = 0.9;
+				sweep.autoreverses = YES;
+				sweep.repeatCount  = HUGE_VALF;
+				sweep.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+				[c.fill addAnimation:sweep forKey:@"sweep"];
+			}
 		} else {
-			c.box_text.string = [NSString stringWithFormat:@"COMPILING SHADERS   %llu", Jobs::ThePool().GetCounts().done - c.built_before];
+			[c.fill removeAnimationForKey:@"sweep"];
 		}
-		// (The time is in the box when it is known and more than 5 s: "almost done" is not a time of more than 5 s.)
-		c.box_left.string = left;
-		c.box.frame       = CGRectMake(24, 24, BoxWidth, BoxHeight);
-		c.box_text.frame  = CGRectMake(Margin, 30, BoxWidth - 2 * Margin, 20);
-		c.box_left.frame  = CGRectMake(Margin, 12, BoxWidth - 2 * Margin, 16);
-		c.box_track.frame = CGRectMake(Margin, 6, BoxWidth - 2 * Margin, 5);
-		c.box_fill.frame  = CGRectMake(0, 0, (BoxWidth - 2 * Margin) * fraction, 5);
+		const CGFloat line = g.small_size * 1.25;
+		for (CATextLayer* t in @[ c.counts, c.percent, c.left ]) {
+			t.fontSize = g.small_size;
+		}
+		c.counts.frame  = CGRectMake(g.bar.x, top(g.counts_y, line), g.bar.w / 2, line);
+		c.percent.frame = CGRectMake(g.bar.x + g.bar.w / 2, top(g.counts_y, line), g.bar.w / 2, line);
+		c.left.frame    = CGRectMake(0, top(g.left_y, line), size.width, line);
+		c.title.string  = known ? @"PREPARING SHADERS" : @"LOADING";
+		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : @"";
+		c.percent.string = known ? [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))] : @"";
+		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY"
+		                          : Left(c, now_ms, all, false);
+	} else {
+		// "COMPILING n" (n still to build), "DRAW WAITING" while the game waits for a build, the time under it.
+		const uint64_t todo = all_total > all_done ? all_total - all_done : Jobs::ThePool().GetCounts().queued + Jobs::ThePool().GetCounts().running;
+		NSString*      main = [NSString stringWithFormat:@"COMPILING %llu", std::max<uint64_t>(todo, 1)];
+		NSString*      left = Left(c, now_ms, all, true);
+		NSString*      wait = waits ? @"DRAW WAITING" : @"";
+		const float    f    = Eta::Scale(size.height);
+		const int      extras = (wait.length != 0) + (left.length != 0);
+		const auto     g = Eta::BoxOf(size.width, size.height, Width(main, 14 * f), std::max(Width(wait, 14 * f * 0.85f), Width(left, 14 * f * 0.85f)), extras);
+		const CGFloat  H = size.height;
+		c.box.frame        = CGRectMake(g.box.x, H - g.box.y - g.box.h, g.box.w, g.box.h);
+		c.box.cornerRadius = g.radius;
+		const CGRect inner = c.box.frame;
+		PlaceSpinner(c.box_ring, c.box_arc, g.spinner_cx - inner.origin.x, g.spinner_cy - g.box.y, g.spinner_radius, g.spinner_thickness, inner.size.height);
+		const CGFloat tw = g.box.w - (g.text_x - g.box.x) - 10 * f;
+		c.box_text.fontSize = g.size;
+		c.box_text.frame    = CGRectMake(g.text_x - g.box.x, g.box.h - (g.text_y - g.box.y) - g.size * 1.2, tw, g.size * 1.2);
+		c.box_text.string   = main;
+		int row = 0;
+		for (CATextLayer* t in @[ c.box_waiting, c.box_left ]) {
+			NSString* str = t == c.box_waiting ? wait : left;
+			t.string      = str;
+			t.fontSize    = g.extra_size;
+			if (str.length != 0) {
+				t.frame = CGRectMake(g.text_x - g.box.x, g.box.h - (g.extra_y - g.box.y + g.extra_step * row) - g.extra_size * 1.2, tw, g.extra_size * 1.2);
+				row++;
+			}
+		}
 	}
 	[CATransaction commit];
 }

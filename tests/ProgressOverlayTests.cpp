@@ -86,6 +86,25 @@ int main() {
 		CHECK(gv.mode == Mode::Hidden);
 	}
 
+	// one dialog: phases of a replay in play (the count of one phase ends, the next starts a moment later) keep one box
+	{
+		Machine m;
+		Snapshot phase {.replay_done = 3, .replay_total = 10}, gap {};
+		uint64_t t = 0;
+		bool shown_once = false, vanished = false;
+		for (int round = 0; round < 3; round++) {
+			for (int i = 0; i < 20; i++, t += 100) {
+				const auto v = m.Step(t, phase, true);
+				shown_once = shown_once || v.mode == Mode::Badge;
+			}
+			for (int i = 0; i < 6; i++, t += 100) { // 0.6 s between two phases
+				const auto v = m.Step(t, gap, true);
+				vanished = vanished || (shown_once && v.mode != Mode::Badge);
+			}
+		}
+		CHECK(shown_once && !vanished);
+	}
+
 	// Badge: delay, hold, fade-out; short compiles never show it.
 	{
 		Machine m;

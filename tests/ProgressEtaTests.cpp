@@ -207,6 +207,44 @@ int main() {
 	CHECK(GaveUpNotice(1000, 1000) && GaveUpNotice(1000, 1000 + kGaveUpNoticeMs - 1));
 	CHECK(!GaveUpNotice(1000, 1000 + kGaveUpNoticeMs) && !GaveUpNotice(5000, 4000));
 
+	// one dialog: the bar never goes back while work goes on, a new total only slows it, finished starts a new bar
+	{
+		Bar b;
+		CHECK(b.Update(0.2, true) == 0.2 && b.Update(0.5, true) == 0.5);
+		CHECK(b.Update(0.3, true) == 0.5); // the total grew (the list was loaded after the journal): not back
+		CHECK(b.Update(0.7, true) == 0.7 && b.Update(1.0, true) == 1.0);
+		CHECK(b.Update(1.0, false) == 0.0 && b.Update(0.1, true) == 0.1); // finished: the next work is a new bar
+		CHECK(b.Update(7.0, true) == 1.0 && b.Update(-1.0, true) == 1.0);
+	}
+	// one dialog: a phase that ends and the next that starts never close the card; only a real end does, after the grace
+	{
+		Presence p;
+		uint64_t t = 0;
+		bool closed_between = false;
+		for (int phase = 0; phase < 4; phase++) {
+			for (int i = 0; i < 30; i++, t += 100) {
+				closed_between = closed_between || (p.Tick(t, Place::Centre) != Place::Centre);
+			}
+			for (int i = 0; i < 12; i++, t += 100) { // a gap of 1.2 s between two phases: nothing wanted
+				closed_between = closed_between || (p.Tick(t, Place::None) != Place::Centre);
+			}
+		}
+		CHECK(!closed_between);
+		CHECK(p.Tick(t, Place::None) == Place::Centre);                       // still within the grace
+		CHECK(p.Tick(t + 1600, Place::None) == Place::None);                  // really over
+		// the card hands over to the box only when the box is what is wanted (builds that go on behind the game)
+		Presence q;
+		CHECK(q.Tick(0, Place::Centre) == Place::Centre && q.Tick(100, Place::Corner) == Place::Corner);
+		CHECK(q.Tick(200, Place::None) == Place::None);
+		// a box never turns into the card by itself and a box that ends is gone at once (its own gate holds it a second)
+		Presence r;
+		CHECK(r.Tick(0, Place::Corner) == Place::Corner && r.Tick(100, Place::None) == Place::None);
+		// the place with the whole list not yet built: the card, whatever the game has shown
+		CHECK(PlaceOf(true, true, true, true) == Place::Centre && PlaceOf(false, true, false, false) == Place::Centre);
+		// and the box only for builds after it
+		CHECK(PlaceOf(true, false, true, false) == Place::Corner && PlaceOf(true, false, false, true) == Place::Corner);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

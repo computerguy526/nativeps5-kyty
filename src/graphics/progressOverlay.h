@@ -222,12 +222,11 @@ public:
 			v.alpha = m_badge_alpha;
 		}
 		if (ReplayActive(s)) {
-			// The time left from the rate of the last seconds, weighted by kind (a snapshot without kinds counts libraries).
-			ProgressEta::Work w = s.work;
-			if (!w.Any()) {
-				w.shaders_done  = s.replay_done;
-				w.shaders_total = s.replay_total;
-			}
+			// The time left from the rate of the last seconds, over the same unit as the bar (the one unit of every compile path
+			// when the snapshot has it: systemOverlay.cpp puts it in replay_*).
+			ProgressEta::Work w;
+			w.shaders_done  = s.replay_done;
+			w.shaders_total = s.replay_total;
 			const auto left = m_eta.Update(now_ms, ProgressEta::WeightedDone(w), ProgressEta::WeightedTotal(w));
 			if (left.known) {
 				v.left_known  = true;
