@@ -95,10 +95,7 @@ uint64_t NowNs() {
 }
 
 uint64_t Mix(uint64_t h, uint64_t v) {
-	h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
-	h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ull;
-	h = (h ^ (h >> 27u)) * 0x94d049bb133111ebull;
-	return h ^ (h >> 31u);
+	return MixKey(h, v);
 }
 
 const char* StageName(ShaderType stage) {
@@ -166,9 +163,7 @@ void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflect
 
 // What a text depends on besides the guest shader and its SPIR-V: the converter and our options.
 uint64_t TextAbi(uint32_t flags) {
-	auto& s = S();
-	const auto abi = Mix(Mix(ConverterVersion(flags), flags), s.budget);
-	return (flags & ShaderFlagRayLimit) != 0 ? Mix(abi, RayNodeLimit()) : abi;
+	return TextKey(flags, S().budget, RayNodeLimit(), SizedBudgetWords());
 }
 
 } // namespace
@@ -450,6 +445,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	key          = Mix(key, static_cast<uint64_t>(stage));
 	if (s.budget != 0) key = Mix(key, s.budget);
 	if ((flags & ShaderFlagRayLimit) != 0) key = Mix(key, RayNodeLimit());
+	if ((flags & ShaderFlagSizedBudget) != 0) key = Mix(key, SizedBudgetWords());
 	Cache::ShaderRecord record;
 	if (guest_key != 0) {
 		record = {guest_key, guest_hash, static_cast<uint32_t>(stage), Cache::VariantOf(asked), missing_inputs};

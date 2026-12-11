@@ -490,9 +490,9 @@ static void TextTest() {
 	CHECK(capped.ok && capped.msl.find("uint psm_retry = 1024u;") != std::string::npos);
 	CHECK(capped.msl.find("if (psm_retry == 0u) break;") != std::string::npos);
 	CHECK(capped.msl.find("psm_budget--") == std::string::npos);
-	// ShaderFlagSizedBudget (NPS5_PSM_SIZED_BUDGET_WORDS=1 in main): the least, 1,024 iterations; not without the flag.
+	// ShaderFlagSizedBudget (NPS5_PSM_SIZED_BUDGET_WORDS=1 in main): the least, 4,096 iterations; not without the flag.
 	const auto sized = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagSizedBudget);
-	CHECK(sized.ok && sized.msl.find("psm_budget = 1024u;") != std::string::npos);
+	CHECK(sized.ok && sized.msl.find("psm_budget = 4096u;") != std::string::npos);
 	const auto unsized = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
 	CHECK(unsized.ok && unsized.msl.find("psm_budget = 262144u;") != std::string::npos);
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);

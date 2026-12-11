@@ -29,9 +29,12 @@ constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
 // of pixels at once: the smaller budget.
 constexpr uint32_t    LoopBudgetCompute  = 262144;
 constexpr uint32_t    LoopBudgetGraphics = 4096;
-// ShaderFlagSizedBudget: iterations = SizedBudgetWords / (words of the largest loop), at least SizedBudgetMin.
-constexpr uint32_t    SizedBudgetWords   = 1u << 26u;
-constexpr uint32_t    SizedBudgetMin     = 1024;
+// ShaderFlagSizedBudget: iterations = SizedBudgetWords() / (words of the largest loop), at least SizedBudgetMin.
+// 2^26 and 1,024 cut real work: a fog kernel of 67,045 words that goes through 64 slices, and in each of them through 9
+// volumes, 4 cascades and as many as 64 lights, runs 5,185 iterations. What so many words cost a thread is far less than they
+// say: an iteration of an inner loop is charged as one of the whole. The time of a job is the dispatch's bound's to keep.
+constexpr uint32_t    SizedBudgetDefault = 1u << 29u;
+constexpr uint32_t    SizedBudgetMin     = 4096;
 // ShaderFlagSwapCap: retries of one compare-and-swap.
 constexpr uint32_t    SwapRetries        = 1024;
 std::atomic<uint32_t> g_graphics_budget {LoopBudgetGraphics};
@@ -617,16 +620,11 @@ uint32_t LoopBodyWords(std::span<const uint32_t> in) {
 	return static_cast<uint32_t>(std::min<size_t>(widest, 0xffffffffu));
 }
 
-// ShaderFlagSizedBudget: a loop budget whose worst case does not grow with the program. One unit costs about the
-// loop's words, so the iterations a thread may spend are SizedBudgetWords / words, between SizedBudgetMin and `most`.
+// ShaderFlagSizedBudget: a loop budget whose worst case does not grow with the program. One unit costs at most the
+// loop's words, so the iterations a thread may spend are SizedBudgetWords() / words, between SizedBudgetMin and `most`.
 uint32_t SizedLoopBudget(uint32_t body_words, uint32_t most) {
 	if (body_words == 0) return most;
-	// NPS5_PSM_SIZED_BUDGET_WORDS: for tests only (how much margin real inputs have); not part of any cache key.
-	static const uint32_t words = [] {
-		const char* env = std::getenv("NPS5_PSM_SIZED_BUDGET_WORDS");
-		return env != nullptr && *env != 0 ? static_cast<uint32_t>(std::strtoull(env, nullptr, 0)) : SizedBudgetWords;
-	}();
-	return std::clamp<uint32_t>(words / body_words, SizedBudgetMin, most);
+	return std::clamp<uint32_t>(SizedBudgetWords() / body_words, SizedBudgetMin, most);
 }
 
 // ShaderFlagSwapCap: a retry loop of a compare-and-swap (SPIRV-Cross's do { ... } while (!compare_exchange(...) && ...))
@@ -1435,6 +1433,15 @@ bool StructMembers(const std::string& msl, const std::string& name, std::vector<
 }
 
 } // namespace
+
+uint32_t SizedBudgetWords() {
+	static const uint32_t words = [] {
+		const char* env = std::getenv("NPS5_PSM_SIZED_BUDGET_WORDS");
+		return env != nullptr && *env != 0 ? static_cast<uint32_t>(std::min<unsigned long long>(std::strtoull(env, nullptr, 0), UINT32_MAX))
+		                                   : SizedBudgetDefault;
+	}();
+	return words;
+}
 
 uint32_t SizedComputeBudget(uint32_t loop_words) {
 	return SizedLoopBudget(loop_words, LoopBudgetCompute);

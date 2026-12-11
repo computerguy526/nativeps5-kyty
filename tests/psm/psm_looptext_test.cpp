@@ -113,9 +113,49 @@ PSM_TEST(the_bound_of_a_dispatch) {
 	const uint32_t full = C::DispatchLoopBudget(130560, 64, 4096, C::DefaultDispatchWork); // a 4K picture
 	PSM_CHECK(full >= 200 && uint64_t {full} * 130560 * 64 * 4096 <= C::DefaultDispatchWork);
 	PSM_CHECK(C::DispatchLoopBudget(1u << 22u, 1024, 1u << 20u, C::DefaultDispatchWork) == 1);
-	// The sized one: never under 1,024 iterations, never over the converter's own.
-	PSM_CHECK(SizedComputeBudget(0) == 262144 && SizedComputeBudget(1) == 262144 && SizedComputeBudget(1u << 30u) == 1024);
-	PSM_CHECK(SizedComputeBudget(8192) == 8192);
+	// The sized one: never under 4,096 iterations, never over the converter's own.
+	PSM_CHECK(SizedComputeBudget(0) == 262144 && SizedComputeBudget(1) == 262144 && SizedComputeBudget(1u << 30u) == 4096);
+	PSM_CHECK(SizedComputeBudget(8192) == 65536);
+}
+
+PSM_TEST(the_bounds_leave_real_work_alone) {
+	// A fog kernel: 240 groups of 32 threads, its outer loop 67,045 words. It goes through 64 slices, and in each one through
+	// 9 volumes, 4 cascades and the lights of its tile, which it takes at most 64 of; each loop looks once more than it runs.
+	const auto Runs = [](uint32_t slices, uint32_t volumes, uint32_t cascades, uint32_t lights) {
+		return (slices + 1) + slices * ((volumes + 1) + (cascades + 1) + (lights + 1));
+	};
+	PSM_CHECK(Runs(64, 9, 4, 64) == 5185);
+	const uint32_t bound = std::min(SizedComputeBudget(67045), Compute::DispatchLoopBudget(240, 32, 67045, Compute::DefaultDispatchWork));
+	PSM_CHECK(bound == 8007 && bound > Runs(64, 9, 4, 64) && bound > Runs(64, 53, 4, 64) && bound < Runs(64, 54, 4, 64));
+	// Its twin, and the largest loop that is known: the least, over what either is seen to need (5,185, 30).
+	PSM_CHECK(SizedComputeBudget(67035) >= 8007 && SizedComputeBudget(253491) == 4096);
+	// A loop that never ends stays within the dispatch's bound.
+	PSM_CHECK(uint64_t {bound} * 240 * 32 * 67045 < Compute::DefaultDispatchWork);
+}
+
+PSM_TEST(what_a_text_is_stored_under) {
+	constexpr uint32_t Words = 1u << 29u;
+	PSM_CHECK(SizedBudgetWords() == Words); // (NPS5_PSM_SIZED_BUDGET_WORDS is not set here)
+	// Without the sized budget the keys are what they were: what is stored for all the other texts stays found.
+	const auto Mix = [](uint64_t h, uint64_t v) {
+		h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+		h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ull;
+		h = (h ^ (h >> 27u)) * 0x94d049bb133111ebull;
+		return h ^ (h >> 31u);
+	};
+	for (const uint32_t flags: {0u, ShaderOptDefault << ShaderOptShift, 12591u << ShaderOptShift, uint32_t {ShaderFlagSwapCap}}) {
+		const auto before = Mix(Mix(ConverterVersion(flags), flags), 0);
+		PSM_CHECK(TextKey(flags, 0, 0, Words) == before && TextKey(flags, 0, 77, 1) == before);
+		PSM_CHECK(TextKey(flags | ShaderFlagRayLimit, 0, 77, Words) == Mix(Mix(Mix(ConverterVersion(flags), flags | ShaderFlagRayLimit), 0), 77));
+	}
+	// With it they depend on its words: the old texts (2^26) are not taken for new ones, nor a test's for a run's.
+	for (const uint32_t flags: {uint32_t {ShaderFlagSizedBudget}, uint32_t {ShaderFlagBounds}, 471343u << ShaderOptShift}) {
+		PSM_CHECK((flags & ShaderFlagSizedBudget) != 0);
+		const auto key = TextKey(flags, 0, 0, Words);
+		PSM_CHECK(key == TextKey(flags, 0, 0, Words) && key != TextKey(flags, 0, 0, 1u << 26u) && key != TextKey(flags, 0, 0, 1));
+		PSM_CHECK(key != Mix(Mix(ConverterVersion(flags), flags), 0)); // (what they were stored under without it)
+		PSM_CHECK(key != TextKey(flags & ~ShaderFlagSizedBudget, 0, 0, Words) && key != TextKey(flags, 1, 0, Words));
+	}
 }
 
 PSM_TEST_MAIN()

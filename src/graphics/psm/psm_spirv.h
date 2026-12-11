@@ -89,9 +89,9 @@ enum ShaderFlags : uint32_t {
 	// Wave operations run in all lanes of their block (NPS5_PSM_WAVE_ALL): each is a statement of its own. Without
 	// it one that only an && or a ?: uses runs in the lanes where the condition holds.
 	ShaderFlagWaveAll = 1u << 23u,
-	// Compute: the loop budget depends on the program's loops: iterations = 2^26 words / the words of its largest loop
-	// (between 1,024 and the 262,144 of the shared budget), so that what a thread may spend has a worst case that does
-	// not grow with the program. Real inputs have to stay far below it (tests/psm/val/cs_ab.mm --budget).
+	// Compute: the loop budget depends on the program's loops: iterations = 2^29 words / the words of its largest loop
+	// (between 4,096 and the 262,144 of the shared budget), so that what a thread may spend has a worst case that does
+	// not grow with the program. Real inputs have to stay below it (NPS5_PSM_LOOP_COUNT=1; tests/psm/val/cs_ab.mm --budget).
 	ShaderFlagSizedBudget = 1u << 24u,
 	// A compare-and-swap's retry loop has 1,024 retries of its own per execution, not the shared budget.
 	ShaderFlagSwapCap = 1u << 25u,
@@ -201,6 +201,24 @@ inline constexpr uint32_t SpirvConverterVersion = 8;
 inline constexpr uint32_t SpirvOptionsVersion = 11;
 constexpr uint32_t ConverterVersion(uint32_t flags) {
 	return (flags >> ShaderOptShift & ShaderOptMask & ~7u) != 0 ? SpirvOptionsVersion : SpirvConverterVersion;
+}
+
+// (What is stored under a key stays found only as long as this is as it is.)
+constexpr uint64_t MixKey(uint64_t h, uint64_t v) {
+	h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+	h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ull;
+	h = (h ^ (h >> 27u)) * 0x94d049bb133111ebull;
+	return h ^ (h >> 31u);
+}
+// ShaderFlagSizedBudget's words: 2^29, or NPS5_PSM_SIZED_BUDGET_WORDS (for tests: how much margin real inputs have). Read once.
+[[nodiscard]] uint32_t SizedBudgetWords();
+// What a text depends on besides the guest shader and its SPIR-V: the converter and the options. graphics_budget, ray_nodes and
+// sized_words are those of this run; the last two count only for the texts that have them in it.
+constexpr uint64_t TextKey(uint32_t flags, uint32_t graphics_budget, uint32_t ray_nodes, uint32_t sized_words) {
+	auto key = MixKey(MixKey(ConverterVersion(flags), flags), graphics_budget);
+	if ((flags & ShaderFlagRayLimit) != 0) key = MixKey(key, ray_nodes);
+	if ((flags & ShaderFlagSizedBudget) != 0) key = MixKey(key, sized_words);
+	return key;
 }
 
 struct MslResult {
