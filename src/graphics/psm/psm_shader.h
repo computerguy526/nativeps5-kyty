@@ -95,6 +95,9 @@ struct LinkedFunctions {
 	id<MTLFunction> vertex = nil, fragment = nil;
 };
 LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment);
+// The functions of a pipeline of NPS5_PSM_SEEN (psm_seen.h), linked as above: writes: MslWriteIds, else MslOneInstance.
+// Nil: it cannot be.
+LinkedFunctions SeenFunctions(const ShaderModule* vertex, const ShaderModule* fragment, bool writes);
 // A mesh function that Metal refused as too large, made again for this pixel function with less to hand over
 // (MslFitMesh). Nil: it cannot be. Any thread; takes as long as compiling it.
 id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fragment);

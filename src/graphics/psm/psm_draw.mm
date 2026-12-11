@@ -26,6 +26,7 @@
 #include "graphics/psm/psm_pointer_reads.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_records.h"
+#include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/psm/psm_stage.h"
@@ -1812,6 +1813,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			         control.enable && !ctx.GetRenderTarget(slot).info.blend_bypass &&
 			             !FormatIsInteger(key.color_format[slot]));
 		}
+		if (key.variant == PipelineKey::WritesIds) {
+			key.blend[Seen::Slot].write_mask = MTLColorWriteMaskAll;
+		}
 		key.depth_format      = formats.depth;
 		key.stencil_format    = formats.stencil;
 		key.samples           = formats.samples;
@@ -1956,6 +1960,30 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		return true;
 	}
 
+	// NPS5_PSM_SEEN (psm_seen.h): a draw behind an equal test, and one of the pre-pass before it.
+	const auto seen_draw = [&](Seen::Draw& out) {
+		out.mesh        = {args.index_addr, index.count, vertex_offset + args.base_vertex};
+		out.gpu_indices = index.buffer.gpuAddress + index.offset;
+		out.instances   = instance_count;
+	};
+	const bool seen_kind = Seen::On() && !mesh && !indirect && indexed && pass.depth.bound && index.buffer != nil &&
+	                       index.type == MTLIndexTypeUInt16 && primitive.type == MTLPrimitiveTypeTriangle && !primitive.fan &&
+	                       !primitive.quads && first_instance == 0 && pixel_module != nullptr && !vertex_bind.writes_memory &&
+	                       !vertex_bind.unknown_access;
+	static Seen::Draw         seen;
+	std::span<const uint32_t> seen_entries;
+	if (seen_kind && pass.color_mask != 0 && ctx.GetDepthControl().z_enable && ctx.GetDepthControl().zfunc == 2u &&
+	    std::ranges::none_of(key.buffers, [](const auto& b) { return b.used != 0 && b.step == MTLVertexStepFunctionPerInstance; })) {
+		seen_draw(seen);
+		seen_entries = Seen::Find(seen, pass.depth.surface.address, d.vertex_slot.prep.resources.buffers);
+	}
+	if (Seen::On() && Seen::Unlisted() && OpensPass(pass)) {
+		Seen::List();
+	}
+	if (!seen_entries.empty() && !Seen::Listed()) {
+		seen_entries = {};
+	}
+
 	// The pass.
 	profile.Mark(Lap::Pipeline);
 	// A vertex stage that samples what an earlier pass drew: its pass has to wait for that one.
@@ -2005,6 +2033,37 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (es.serial != active.serial) {
 		es        = EncoderState {};
 		es.serial = active.serial;
+	}
+	Seen::Ids seen_ids;
+	if (Seen::On() && Seen::Writes(active.serial)) [[unlikely]] {
+		const Seen::Mesh mesh_drawn {args.index_addr, index.count, vertex_offset + args.base_vertex};
+		pipeline    = nil;
+		if (indexed && pass.depth.depth_write && Seen::Wanted(mesh_drawn)) {
+			if (seen_kind && !pixel_module->refl.writes_memory) {
+				key.variant = PipelineKey::WritesIds;
+				pipeline    = pipeline_of(active.formats, 0, state);
+				if (pipeline != nil) {
+					seen_draw(seen);
+					seen_ids = Seen::AddDraw(seen, d.vertex_slot.prep.resources.buffers);
+				}
+			}
+			if (seen_ids.buffer == nil) {
+				pipeline = nil;
+				Seen::Miss(mesh_drawn, pass.depth.surface.address);
+			}
+		}
+		if (pipeline == nil) {
+			key.variant = PipelineKey::BesideIds;
+		}
+	} else if (!seen_entries.empty()) {
+		key.variant = PipelineKey::OneInstance;
+		pipeline    = pipeline_of(active.formats, 0, state);
+		if (pipeline == nil) { // not yet
+			key.variant  = 0;
+			seen_entries = {};
+		}
+	} else if (Seen::On() && indexed && pass.color_mask == 0 && pass.depth.bound && pass.depth.depth_write) {
+		Seen::Miss({args.index_addr, index.count, vertex_offset + args.base_vertex}, pass.depth.surface.address);
 	}
 	if (pipeline == nil) {
 		pipeline = pipeline_of(active.formats, wait_ms(), state);
@@ -2062,7 +2121,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		const uint64_t indices   = from_base ? args.index_base_addr : args.index_addr;
 		const uint64_t size      = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
 		const uint64_t bytes = indexed ? size * (from_base ? args.index_buffer_size : args.index_count) : 0;
-		if ((mesh && indirect) || clamped) {
+		if ((mesh && indirect) || clamped || !seen_entries.empty()) {
 			take(Sync::MemoryMark(), Why::Mesh); // its arguments come from a kernel of ours
 		}
 		if (taken_by != 0) {
@@ -2132,6 +2191,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			[encoder setVertexBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
 		}
 	}
+	if (seen_ids.buffer != nil) {
+		[encoder setVertexBuffer:seen_ids.buffer offset:seen_ids.offset atIndex:Seen::InstanceIndex];
+	}
 	if (pixel_module != nullptr && pixel_module->refl.uses_push) {
 		[encoder setFragmentBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
 	}
@@ -2180,6 +2242,16 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			}
 		}
 		d.counters.indirect_draws++;
+	} else if (!seen_entries.empty()) {
+		for (uint32_t i = 0; i < seen_entries.size(); i++) {
+			[encoder setVertexBytes:&i length:sizeof(i) atIndex:Seen::InstanceIndex];
+			[encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+			                     indexType:MTLIndexTypeUInt16
+			                   indexBuffer:Seen::Indices()
+			             indexBufferOffset:0
+			                indirectBuffer:Seen::Records()
+			          indirectBufferOffset:uint64_t {seen_entries[i]} * Seen::RecordBytes];
+		}
 	} else if (index.buffer != nil) {
 		const int64_t base = indexed ? int64_t {vertex_offset} + args.base_vertex
 		                             : int64_t {vertex_offset} + args.first_vertex;
@@ -2546,6 +2618,7 @@ DrawCounters TakeDrawCounters() {
 void DrawFrameEnd() {
 	auto& d = D();
 	d.frame++;
+	Seen::FrameEnd();
 	if (d.frame % 300u == 0) {
 		Profile().Report(EncodeProfile());
 	}

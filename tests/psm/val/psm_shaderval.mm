@@ -511,6 +511,7 @@ struct Mt {
 struct NewProgram {
 	double                     ms = 0; // the last run, GPU
 	bool                       timed = false;
+	bool                       position = false; // timed: the position alone is read
 	uint32_t                   layers = 1, order = 0; // timed, pixel
 	bool                       early = false, no_discard = false, never = false; // timed, pixel: what the text is made to do
 	std::string                sink; // timed: the pixel function
@@ -573,9 +574,20 @@ struct NewProgram {
 	bool Convert(const std::vector<uint32_t>& w, uint32_t flags) {
 		const auto stage = f.model == 0 ? ShaderType::Vertex : f.model == 4 ? ShaderType::Pixel : ShaderType::Compute;
 		link             = flags >> 31u != 0;
-		auto       r     = Psm::SpirvToMsl(w, stage, flags & 0x7fffffffu);
+		auto       r     = Psm::SpirvToMsl(w, stage, flags & 0x1fffffffu);
+		position         = (flags >> 29u & 1u) != 0;
 		if (!r.ok) return error = "convert: " + r.error, false;
 		msl  = r.msl;
+		if (timed && f.model == 0) {
+			// Every instance reads the first one's data (a number the compiler doesn't know). Bit 30: the number of
+			// the instance is the draw's, not the vertex's.
+			const std::string id = "uint gl_InstanceIndex [[instance_id]]";
+			const auto        at = msl.find(id), body = at == std::string::npos ? at : msl.find("\n{\n", at);
+			if (body != std::string::npos) {
+				msl.insert(body + 3, (flags >> 30u & 1u) != 0 ? "    uint gl_InstanceIndex = psm_instance;\n" : "    uint gl_InstanceIndex = psm_number & psm_instance;\n");
+				msl.replace(at, id.size(), "uint psm_number [[instance_id]], constant uint& psm_instance [[buffer(5)]]");
+			}
+		}
 		refl = r.refl;
 		return true;
 	}
@@ -621,7 +633,7 @@ struct NewProgram {
 			for (size_t pos = start + open.size(); msl.compare(pos, 2, "};") != 0;) {
 				const auto end  = msl.find('\n', pos);
 				const auto line = msl.substr(pos, end - pos);
-				if (line.find("[[user(locn") != std::string::npos && line.find("float4 ") != std::string::npos) {
+				if (!position && line.find("[[user(locn") != std::string::npos && line.find("float4 ") != std::string::npos) {
 					members += line + "\n";
 					const auto name = line.find("float4 ") + 7;
 					sum += " + i." + line.substr(name, line.find(' ', name) - name);
@@ -833,6 +845,7 @@ struct NewProgram {
 				} else {
 					[e setVertexBuffer:args offset:0 atIndex:Psm::ArgsBufferIndex];
 					[e setVertexBytes:in.push length:128 atIndex:Psm::PushBufferIndex];
+					if (timed) { const uint32_t zero = 0; [e setVertexBytes:&zero length:4 atIndex:5]; }
 					if (grid) {
 						// The captured vertices over and over; the triangles in columns eight cells wide.
 						const uint32_t     side = GridCells + 1, bytes = uint32_t(in.vertices.size() * 4);

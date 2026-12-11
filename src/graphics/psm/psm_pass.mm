@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
@@ -606,6 +607,15 @@ bool Begin(const PassInfo& pass) {
 		}
 	}
 
+	id<MTLTexture> seen = Seen::On() ? Seen::PassBegins(pass, d.bound && rp.depthAttachment.loadAction == MTLLoadActionClear) : nil;
+	if (seen != nil) {
+		auto* a       = rp.colorAttachments[Seen::Slot];
+		a.texture     = seen;
+		a.loadAction  = MTLLoadActionClear;
+		a.clearColor  = MTLClearColorMake(4294967295.0, 0, 0, 0);
+		a.storeAction = MTLStoreActionStore;
+	}
+
 	id<MTLRenderCommandEncoder> encoder = BeginRenderPass(rp);
 	if (encoder == nil) {
 		return false;
@@ -616,6 +626,10 @@ bool Begin(const PassInfo& pass) {
 	active.serial          = ++g_serial;
 	active.new_pass        = true;
 	active.formats         = pass.formats;
+	if (seen != nil) {
+		active.formats.color[Seen::Slot] = MTLPixelFormatR32Uint;
+		Seen::PassBegan(active.serial);
+	}
 	active.color_mask      = pass.color_mask;
 	active.width           = pass.width;
 	active.height          = pass.height;

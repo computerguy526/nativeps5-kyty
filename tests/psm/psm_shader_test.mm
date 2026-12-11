@@ -548,6 +548,104 @@ static void FitMeshTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(build(depth, "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 main0(float4 p [[position]]) { return p; }\n") != nil);
 }
 
+// NPS5_PSM_SEEN: a pixel gets its triangle's number, and a vertex function for one instance.
+static void SeenTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const std::string head   = "#include <metal_stdlib>\nusing namespace metal;\n\n";
+	const std::string vertex = head + "struct main0_out\n{\n    float4 out_param_0 [[user(locn0)]];\n    float4 gl_Position [[position, invariant]];\n};\n\n"
+	    "vertex main0_out main0(constant float4& push [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]], uint gl_BaseInstance [[base_instance]])\n{\n"
+	    "    main0_out out = {};\n    float2 p = float2(float(gl_VertexIndex % 5u), float(gl_VertexIndex / 5u) + 4.0 * float(gl_InstanceIndex - gl_BaseInstance));\n"
+	    "    out.gl_Position = float4(p / 8.0 - 1.0, 0.5, 1.0);\n    out.out_param_0 = push;\n    return out;\n}\n\n";
+	const std::string in     = "struct main0_in\n{\n    float4 in_param_0 [[user(locn0)]];\n};\n\n";
+	const std::string pixels[] = {
+	    head + in + "fragment void main0(main0_in in [[stage_in]], float4 gl_FragCoord [[position]])\n{\n    if (in.in_param_0.x > 1.0)\n    {\n        discard_fragment();\n        return;\n    }\n"
+	                "    if (gl_FragCoord.x < 1.0)\n    {\n        discard_fragment();\n    }\n}\n\n",
+	    head + "fragment void main0(float4 gl_FragCoord [[position]])\n{\n    if (gl_FragCoord.x < 1.0)\n    {\n        discard_fragment();\n    }\n}\n\n",
+	    head + "[[ early_fragment_tests ]] fragment void main0()\n{\n}\n\n",
+	    head + "struct main0_out\n{\n    float4 c [[color(0)]];\n};\n\n" + in +
+	        "fragment main0_out main0(main0_in in [[stage_in]], float4 gl_FragCoord [[position]])\n{\n    main0_out out = {};\n    out.c = in.in_param_0;\n"
+	        "    if (gl_FragCoord.x < 1.0)\n    {\n        discard_fragment();\n        return out;\n    }\n    return out;\n}\n\n"};
+	for (size_t n = 0; n < std::size(pixels); n++) {
+		std::string vs = vertex, fs = pixels[n];
+		CHECK(MslWriteIds(vs, fs));
+		NSError*           error   = nil;
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		options.preserveInvariance = YES;
+		id<MTLLibrary> v = [device newLibraryWithSource:@(vs.c_str()) options:options error:&error];
+		id<MTLLibrary> f = [device newLibraryWithSource:@(fs.c_str()) options:options error:&error];
+		auto*          d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction   = [v newFunctionWithName:@"main0"];
+		d.fragmentFunction = [f newFunctionWithName:@"main0"];
+		d.colorAttachments[7].pixelFormat = MTLPixelFormatR32Uint;
+		id<MTLRenderPipelineState> pso = v != nil && f != nil ? [device newRenderPipelineStateWithDescriptor:d error:&error] : nil;
+		CHECK(pso != nil);
+		if (pso == nil) {
+			std::printf("%zu: %s\n", n, error.localizedDescription.UTF8String);
+			continue;
+		}
+		constexpr uint32_t Size = 16;
+		auto* td       = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:Size height:Size mipmapped:NO];
+		td.usage       = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> target = [device newTextureWithDescriptor:td];
+		auto* rp = [MTLRenderPassDescriptor new];
+		rp.colorAttachments[7].texture     = target;
+		rp.colorAttachments[7].loadAction  = MTLLoadActionClear;
+		rp.colorAttachments[7].clearColor  = MTLClearColorMake(4294967295.0, 0, 0, 0);
+		rp.colorAttachments[7].storeAction = MTLStoreActionStore;
+		std::vector<uint16_t> indices; // four by four cells, two triangles each
+		for (uint32_t y = 0; y < 4; y++) {
+			for (uint32_t x = 0; x < 4; x++) {
+				const uint32_t a = y * 5 + x;
+				for (const uint32_t i: {a, a + 1, a + 5, a + 5, a + 1, a + 6}) indices.push_back(static_cast<uint16_t>(i));
+			}
+		}
+		const uint32_t first[] = {1000, 64, 500, 0};
+		const float    push[4] = {0, 0, 0, 0};
+		id<MTLCommandBuffer>        cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e  = [cb renderCommandEncoderWithDescriptor:rp];
+		[e setRenderPipelineState:pso];
+		[e setVertexBytes:push length:16 atIndex:1];
+		[e setVertexBytes:first length:16 atIndex:5];
+		id<MTLBuffer> ib = [device newBufferWithBytes:indices.data() length:indices.size() * 2 options:MTLResourceStorageModeShared];
+		[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.size() indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0 instanceCount:4 baseVertex:0 baseInstance:7];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		std::vector<uint32_t> got(Size * Size);
+		[target getBytes:got.data() bytesPerRow:Size * 4 fromRegion:MTLRegionMake2D(0, 0, Size, Size) mipmapLevel:0];
+		uint32_t wrong = 0;
+		for (uint32_t y = 0; y < Size; y++) { // a cell is a pixel; row 0 is at the top: the last instance's
+			for (uint32_t x = 0; x < Size; x++) {
+				const uint32_t up = Size - 1 - y, id = got[y * Size + x], cell = first[up / 4] + (up % 4 * 4 + x) * 2;
+				const bool     none = x >= 4 || (x == 0 && n != 2);
+				wrong += none ? id != UINT32_MAX : id != cell && id != cell + 1;
+			}
+		}
+		CHECK(wrong == 0);
+	}
+	std::string one = vertex;
+	CHECK(MslOneInstance(one) && one.find("[[instance_id]]") == std::string::npos);
+	NSError* error = nil;
+	CHECK([device newLibraryWithSource:@(one.c_str()) options:nil error:&error] != nil);
+	std::string alike = vertex;
+	alike.replace(alike.find(", uint gl_InstanceIndex [[instance_id]]"), 39, "");
+	const auto before = alike;
+	CHECK(MslOneInstance(alike) && alike == before);
+	// Left alone: what it discards keeps its depth, another use of the slot, of the number or of the buffer, another form.
+	const auto refused = [](std::string a, std::string b) {
+		const auto a0 = a, b0 = b;
+		return !MslWriteIds(a, b) && a == a0 && b == b0;
+	};
+	std::string early = pixels[0], slot = pixels[3], number = pixels[1], buffer = vertex;
+	early.insert(early.find("fragment void"), "[[ early_fragment_tests ]] ");
+	slot.replace(slot.find("color(0)"), 8, "color(7)");
+	number.insert(number.find("float4 gl_FragCoord"), "uint gl_PrimitiveID [[primitive_id]], ");
+	buffer.replace(buffer.find("buffer(1)"), 9, "buffer(5)");
+	CHECK(refused(vertex, early) && refused(vertex, slot) && refused(vertex, number) && refused(buffer, pixels[0]) && refused(pixels[0], vertex) && refused("", ""));
+	CHECK(!MslOneInstance(buffer));
+}
+
 // A pipeline's two texts cut down to what the pixel function reads: the same picture, fewer parameters.
 static void LinkTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n\n";
@@ -909,6 +1007,8 @@ int main() {
 		OptionTextTest();
 		ReadTest(device, queue);
 		LinkTest(device, queue);
+		SeenTest(device, queue);
+	SeenTest(device, queue);
 		FitMeshTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);

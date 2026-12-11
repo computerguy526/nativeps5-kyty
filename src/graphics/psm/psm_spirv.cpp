@@ -1819,6 +1819,89 @@ std::string Component(uint32_t width, uint32_t c) {
 
 } // namespace
 
+namespace {
+// The function that starts with `entry` ("vertex main0_out main0("): where its parameters end and its body begins
+// (behind "{\n"). False: there is none.
+bool EntryPoint(const std::string& msl, const std::string& entry, size_t& parameters_end, size_t& body) {
+	const auto at = msl.find(entry);
+	if (at == std::string::npos || msl.find(entry, at + 1) != std::string::npos) return false;
+	parameters_end = msl.find(")\n{\n", at);
+	if (parameters_end == std::string::npos) return false;
+	body = parameters_end + 4;
+	return true;
+}
+} // namespace
+
+bool MslWriteIds(std::string& vertex, std::string& pixel) {
+	static const std::string VertexEntry = "vertex main0_out main0(", Out = "struct main0_out\n{\n",
+	                         In = "struct main0_in\n{\n", Declared = "    main0_out out = {};\n", Number = "in.psm_id + psm_triangle";
+	std::string v = vertex, p = pixel;
+	size_t      end = 0, body = 0;
+	if (!EntryPoint(v, VertexEntry, end, body) || v.find("[[buffer(5)]]") != std::string::npos) return false;
+	const auto declared = v.find(Declared, body);
+	if (declared == std::string::npos) return false;
+	v.insert(declared + Declared.size(), "    out.psm_id = psm_ids[gl_InstanceIndex - gl_BaseInstance];\n");
+	std::string more = ", constant uint* psm_ids [[buffer(5)]]";
+	if (v.find("uint gl_InstanceIndex [[instance_id]]") == std::string::npos) more += ", uint gl_InstanceIndex [[instance_id]]";
+	if (v.find("uint gl_BaseInstance [[base_instance]]") == std::string::npos) more += ", uint gl_BaseInstance [[base_instance]]";
+	if (v[end - 1] == '(') more.erase(0, 2);
+	v.insert(end, more);
+	const auto out = v.find(Out);
+	if (out == std::string::npos) return false;
+	v.insert(out + Out.size(), "    uint psm_id [[user(psmid)]];\n");
+
+	const bool        nothing    = p.find("fragment void main0(") != std::string::npos; // else outputs that the pass has no target for
+	const std::string PixelEntry = nothing ? "fragment void main0(" : "fragment main0_out main0(";
+	if (!EntryPoint(p, PixelEntry, end, body) || p.find("[[primitive_id]]") != std::string::npos || p.find("[[color(7)") != std::string::npos ||
+	    (p.find("[[ early_fragment_tests ]]") != std::string::npos && p.find("discard_fragment()") != std::string::npos)) {
+		return false;
+	}
+	const auto last = p.rfind("}\n"); // the function's own: it is the text's last
+	if (last == std::string::npos || last < body || p[last - 1] != '\n') return false;
+	std::string code = p.substr(body, last - body);
+	if (nothing) {
+		ReplaceAll(code, 0, "return;", "return psm_out { " + Number + " };");
+		code += "    return psm_out { " + Number + " };\n";
+	} else {
+		const auto declared_out = code.find(Declared);
+		if (declared_out == std::string::npos) return false;
+		code.insert(declared_out + Declared.size(), "    out.psm_id = " + Number + ";\n");
+	}
+	p.replace(body, last - body, code);
+	const bool inputs = p.find("main0_in in [[stage_in]]") != std::string::npos;
+	p.insert(end, std::string(p[end - 1] == '(' ? "" : ", ") + (inputs ? "" : "main0_in in [[stage_in]], ") + "uint psm_triangle [[primitive_id]]");
+	auto entry = p.find(PixelEntry);
+	if (nothing) p.replace(entry, PixelEntry.size(), "fragment psm_out main0(");
+	if (const auto tests = p.rfind("[[ early_fragment_tests ]] ", entry); tests != std::string::npos && tests + 27 == entry) entry = tests;
+	p.insert(entry, std::string(inputs ? "" : "struct main0_in\n{\n    uint psm_id [[user(psmid), flat]];\n};\n\n") +
+	                    (nothing ? "struct psm_out\n{\n    uint id [[color(7)]];\n};\n\n" : ""));
+	if (!nothing) {
+		const auto outputs = p.find(Out);
+		if (outputs == std::string::npos) return false;
+		p.insert(outputs + Out.size(), "    uint psm_id [[color(7)]];\n");
+	}
+	if (inputs) {
+		const auto in = p.find(In);
+		if (in == std::string::npos) return false;
+		p.insert(in + In.size(), "    uint psm_id [[user(psmid), flat]];\n");
+	}
+	vertex = std::move(v);
+	pixel  = std::move(p);
+	return true;
+}
+
+bool MslOneInstance(std::string& vertex) {
+	static const std::string Entry = "vertex main0_out main0(", Id = "uint gl_InstanceIndex [[instance_id]]";
+	size_t                   end = 0, body = 0;
+	if (!EntryPoint(vertex, Entry, end, body) || vertex.find("[[buffer(5)]]") != std::string::npos) return false;
+	const auto id = vertex.find(Id);
+	if (id == std::string::npos) return true; // all instances are alike
+	if (id > end) return false;
+	vertex.insert(body, "    uint gl_InstanceIndex = psm_instance;\n");
+	vertex.replace(id, Id.size(), "constant uint& psm_instance [[buffer(5)]]");
+	return true;
+}
+
 bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats) {
 	std::vector<Member> outputs, inputs;
 	size_t              out_begin = 0, out_end = 0, in_begin = 0, in_end = 0;

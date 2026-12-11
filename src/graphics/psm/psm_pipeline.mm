@@ -225,7 +225,8 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			}
 		}
 	} else {
-		const auto linked = LinkFunctions(vs, fs);
+		const bool seen   = key.variant == PipelineKey::WritesIds || key.variant == PipelineKey::OneInstance;
+		const auto linked = seen ? SeenFunctions(vs, fs, key.variant == PipelineKey::WritesIds) : LinkFunctions(vs, fs);
 		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
 		                                         : MakePipelineDescriptor(key, vertex, fragment);
 		id<MTLBinaryArchive> archive = nil;
@@ -242,13 +243,15 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			d.binaryArchives = nil;
 		}
 		const bool hit = pipeline != nil;
-		if (hit) {
+		if (seen && linked.vertex == nil) { // the draw goes its usual way
+			pipeline = nil;
+		} else if (hit) {
 			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
 		}
-		if (pipeline == nil && linked.vertex != nil) {
+		if (pipeline == nil && linked.vertex != nil && !seen) {
 			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
 			d        = MakePipelineDescriptor(key, vertex, fragment);
@@ -262,7 +265,13 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 	}
 	s.compile_ns.fetch_add(NowNs() - begin, std::memory_order_relaxed);
-	if (pipeline == nil) {
+	if (pipeline == nil && (key.variant == PipelineKey::WritesIds || key.variant == PipelineKey::OneInstance)) {
+		s.failed.fetch_add(1, std::memory_order_relaxed);
+		if (error != nil) { // (SeenFunctions has said what else it may be)
+			PSM_LOG("seen: no pipeline (vs %016llx ps %016llx): %s", static_cast<unsigned long long>(key.vertex_key),
+			        static_cast<unsigned long long>(key.fragment_key), error.localizedDescription.UTF8String);
+		}
+	} else if (pipeline == nil) {
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1) < 64) {
 			PSM_LOG("pipeline failed (vs %016llx ps %016llx c0 %u depth %u samples %u): %s",
@@ -296,7 +305,7 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 
 // A draw's first use of a pipeline: its journal record (when both shaders' guest identity is known).
 void NoteUse(Entry& entry, const PipelineKey& normal, const ShaderModule& vertex, const ShaderModule* fragment, bool warm) {
-	if (vertex.record.guest == 0 || (fragment != nullptr && fragment->record.guest == 0)) {
+	if (normal.variant != 0 || vertex.record.guest == 0 || (fragment != nullptr && fragment->record.guest == 0)) {
 		return;
 	}
 	const Cache::PipelineRecord record {vertex.record.Key(), fragment != nullptr ? fragment->record.Key() : 0,
