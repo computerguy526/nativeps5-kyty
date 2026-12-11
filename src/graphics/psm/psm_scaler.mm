@@ -39,6 +39,9 @@ struct State {
 	id<MTLComputePipelineState> cas   = nil;
 	id<MTLComputePipelineState> bias  = nil;
 	id<MTLRenderPipelineState>  cas_target[2] = {}; // RGBA16F, RG11B10F
+	id<MTLRenderPipelineState>  shrink[2]     = {}; // the same
+	id<MTLComputePipelineState> detail        = nil;
+	bool                        full_failed   = false;
 	bool                        cas_failed = false;
 	std::vector<Entry>          entries;
 	std::vector<ScratchTexture> scratch;
@@ -136,6 +139,59 @@ bool CasReady() {
 		}
 	}
 	return s.cas != nil;
+}
+
+NSString* const g_full_source =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "constexpr sampler linear_edge(filter::linear, address::clamp_to_edge);\n"
+     "vertex float4 psm_full_vertex(uint i [[vertex_id]]) {\n"
+     "  return float4(i == 1u ? 3.0f : -1.0f, i == 2u ? 3.0f : -1.0f, 0.0f, 1.0f);\n"
+     "}\n"
+     "fragment float4 psm_shrink(float4 at [[position]], texture2d<float> src [[texture(0)]],\n"
+     "                           constant float2& size [[buffer(0)]]) {\n"
+     "  const float2 uv = at.xy / size, o = 0.25f / size;\n"
+     "  return 0.25f * (src.sample(linear_edge, uv - o) + src.sample(linear_edge, uv + o) +\n"
+     "                  src.sample(linear_edge, uv + float2(o.x, -o.y)) + src.sample(linear_edge, uv + float2(-o.x, o.y)));\n"
+     "}\n"
+     "kernel void psm_detail(texture2d<float, access::read> detail [[texture(0)]], texture2d<float> base [[texture(1)]],\n"
+     "                       texture2d<float> changed [[texture(2)]], texture2d<float, access::write> dst [[texture(3)]],\n"
+     "                       uint2 p [[thread_position_in_grid]]) {\n"
+     "  const float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());\n"
+     "  const float4 c = changed.sample(linear_edge, uv, level(0.0f));\n"
+     "  const float3 v = detail.read(p).rgb + (c.rgb - base.sample(linear_edge, uv, level(0.0f)).rgb);\n"
+     "  const uint3 bits = as_type<uint3>(v) & 0x7f800000u;\n" // the finite test, fast math or not
+     "  dst.write(float4(select(clamp(v, 0.0f, 65504.0f), c.rgb, bits == 0x7f800000u), c.a), p);\n"
+     "}\n";
+
+bool FullReady() {
+	auto& s = S();
+	if (s.detail == nil && !s.full_failed) {
+		NSError*           error   = nil;
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		options.mathMode           = MTLMathModeSafe;
+		id<MTLLibrary>  library    = [s.device newLibraryWithSource:g_full_source options:options error:&error];
+		id<MTLFunction> function   = [library newFunctionWithName:@"psm_detail"];
+		id<MTLComputePipelineState> detail =
+		    function != nil ? [s.device newComputePipelineStateWithFunction:function error:&error] : nil;
+		for (int i = 0; i < 2 && detail != nil; i++) {
+			auto* d                           = [MTLRenderPipelineDescriptor new];
+			d.label                           = @"scaler: shrink";
+			d.vertexFunction                  = [library newFunctionWithName:@"psm_full_vertex"];
+			d.fragmentFunction                = [library newFunctionWithName:@"psm_shrink"];
+			d.colorAttachments[0].pixelFormat = i == 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float;
+			s.shrink[i] = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
+			if (s.shrink[i] == nil) {
+				detail = nil;
+			}
+		}
+		s.detail = detail;
+		if (detail == nil) {
+			s.full_failed = true;
+			PSM_LOG("metalfx: no kernels for NPS5_PSM_METALFX_4K (%s)", error != nil ? error.localizedDescription.UTF8String : "?");
+		}
+	}
+	return s.detail != nil;
 }
 
 // Frees what no evaluation used for a long time (the sizes of a loading screen). The command buffers
@@ -523,6 +579,59 @@ bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job) {
 	scaler.outputTexture = nil;
 	After(cb, target != job.output ? target : nil, job.output);
 	s.stats.spatial++;
+	return true;
+}
+
+bool Shrink(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to) {
+	auto& s = S();
+	if (cb == nil || s.fence == nil || !Flat(from) || !SharpenFits(to, MTLTextureUsageRenderTarget) || !FullReady()) {
+		return Refuse();
+	}
+	auto* rp                            = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture      = to;
+	rp.colorAttachments[0].loadAction   = MTLLoadActionDontCare;
+	rp.colorAttachments[0].storeAction  = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+	encoder.label                       = @"scaler: shrink";
+	if (s.order.render_begin != nullptr) {
+		s.order.render_begin(encoder);
+	}
+	[encoder waitForFence:s.fence beforeStages:MTLRenderStageFragment];
+	const float size[2] {static_cast<float>(to.width), static_cast<float>(to.height)};
+	[encoder setRenderPipelineState:s.shrink[to.pixelFormat == MTLPixelFormatRGBA16Float ? 0 : 1]];
+	[encoder setFragmentTexture:from atIndex:0];
+	[encoder setFragmentBytes:size length:sizeof(size) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	if (s.order.render_end != nullptr) {
+		s.order.render_end(encoder);
+	}
+	[encoder endEncoding];
+	return true;
+}
+
+bool Detail(id<MTLCommandBuffer> cb, const DetailJob& job) {
+	auto& s = S();
+	if (cb == nil || s.fence == nil || !Flat(job.detail) || !Flat(job.small) || !Flat(job.changed) || !Flat(job.output) ||
+	    job.output.width != job.detail.width || job.output.height != job.detail.height ||
+	    (job.output.usage & MTLTextureUsageShaderWrite) == 0 || !FullReady()) {
+		return Refuse();
+	}
+	id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+	compute.label                        = @"scaler: detail";
+	if (s.order.compute_begin != nullptr) {
+		s.order.compute_begin(compute);
+	}
+	[compute waitForFence:s.fence];
+	[compute setComputePipelineState:s.detail];
+	[compute setTexture:job.detail atIndex:0];
+	[compute setTexture:job.small atIndex:1];
+	[compute setTexture:job.changed atIndex:2];
+	[compute setTexture:job.output atIndex:3];
+	[compute dispatchThreads:MTLSizeMake(job.output.width, job.output.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	if (s.order.compute_end != nullptr) {
+		s.order.compute_end(compute);
+	}
+	[compute endEncoding];
 	return true;
 }
 
