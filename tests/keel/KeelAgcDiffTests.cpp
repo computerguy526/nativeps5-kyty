@@ -14,12 +14,14 @@
 #include "keel/agc/agc.h"
 #include "keel/agc/env.h"
 #include "keel/agc/nids.h"
+#include "keel/agc/shader_family.h"
 #include "keel/agc/shadow.h"
 
 #include "common/guestAddress.h"
 #include "common/logging/log.h"
 #include "libs/agc.h"
 #include "graphics/shader/shader.h"
+#include "graphics/guest_gpu/pm4.h"
 
 #include <csetjmp>
 #include <cstdio>
@@ -38,6 +40,7 @@ namespace Y = Libs::Graphics::Gen5;
 
 extern int g_kyty_flip_notes;
 static int          g_keel_flip_notes = 0;
+static int          g_init_seen = -1;
 static bool         g_trinity = false;
 static sigjmp_buf   g_jmp;
 static bool         g_armed = false;
@@ -422,6 +425,255 @@ static void DiffOne(const char* name, KF keel, YF kyty, uint64_t seed, uint32_t 
 	}
 }
 
+
+// ---- shader family and register defaults: random worlds, Kyty on a snapshot, Keel on the same start ------------------
+
+namespace LG = Libs::Graphics;
+
+struct World {
+	std::vector<uint64_t> mem = std::vector<uint64_t>(16384, 0); // 128 KiB, all objects live in it
+	size_t                at  = 0;
+	uint64_t              bias = 0;
+	template <class T> T* Alloc(size_t count = 1) {
+		const size_t bytes = (sizeof(T) * count + 15) & ~size_t {15};
+		T* p = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(mem.data()) + at);
+		at += bytes;
+		return p;
+	}
+	template <class T> T* G(T* host) const { return host == nullptr ? nullptr : reinterpret_cast<T*>(reinterpret_cast<uint64_t>(host) - bias); }
+};
+
+static const uint32_t kGsCx[] = {Libs::Graphics::Pm4::VGT_GS_ONCHIP_CNTL, Libs::Graphics::Pm4::GE_NGG_SUBGRP_CNTL, Libs::Graphics::Pm4::SPI_VS_OUT_CONFIG, Libs::Graphics::Pm4::PA_CL_VS_OUT_CNTL, Libs::Graphics::Pm4::GE_MAX_OUTPUT_PER_SUBGROUP};
+
+static uint32_t RandWord(Rng& r) { return r.Chance(30) ? static_cast<uint32_t>(r.Below(70)) : static_cast<uint32_t>(r.Next()); }
+
+static LG::Shader* MakeShader(World& w, Rng& r, uint8_t type) {
+	auto* s = w.Alloc<LG::Shader>();
+	std::memset(s, 0, sizeof(*s));
+	s->type = type;
+	s->file_header = 0x34333231;
+	s->version = 0x18;
+	s->code = reinterpret_cast<const volatile void*>(r.Next() & 0x0000ffffff00ull);
+	// specials: right offsets most of the time
+	auto* sp = w.Alloc<LG::ShaderSpecialRegs>();
+	std::memset(sp, 0, sizeof(*sp));
+	const bool good = r.Chance(85);
+	sp->ge_cntl.offset              = good ? Libs::Graphics::Pm4::GE_CNTL : r.Below(0x400);
+	sp->ge_user_vgpr_en.offset      = good ? Libs::Graphics::Pm4::GE_USER_VGPR_EN : r.Below(0x400);
+	sp->vgt_shader_stages_en.offset = good ? Libs::Graphics::Pm4::VGT_SHADER_STAGES_EN : r.Below(0x400);
+	sp->vgt_gs_out_prim_type.offset = good ? Libs::Graphics::Pm4::VGT_GS_OUT_PRIM_TYPE : r.Below(0x400);
+	sp->ge_cntl.value = RandWord(r);
+	sp->ge_user_vgpr_en.value = RandWord(r);
+	sp->vgt_shader_stages_en.value = static_cast<uint32_t>(r.Next()) & (r.Chance(50) ? 0xffffffffu : 0x00400020u);
+	sp->vgt_gs_out_prim_type.value = RandWord(r);
+	s->specials = w.G(sp);
+	// cx registers for the GS occupancy maths
+	const uint32_t ncx = 5 + r.Below(4);
+	auto* cx = w.Alloc<LG::ShaderRegister>(ncx);
+	for (uint32_t i = 0; i < ncx; ++i) cx[i] = {i < 5 ? kGsCx[(i + r.Below(5)) % 5] : 0x100u + i, RandWord(r)};
+	// make the five required offsets present exactly once
+	for (uint32_t i = 0; i < 5; ++i) cx[i].offset = kGsCx[i];
+	for (uint32_t i = 0; i + 1 < ncx; ++i) if (r.Chance(30)) std::swap(cx[i], cx[ncx - 1 - i < ncx ? ncx - 1 - i : i]);
+	s->cx_registers = w.G(cx);
+	s->num_cx_registers = static_cast<uint8_t>(ncx);
+	// sh registers for fuse: checksum twice, rsrc1/2 of both stages, program address pairs
+	std::vector<LG::ShaderRegister> sh;
+	for (uint32_t off: {Libs::Graphics::Pm4::SPI_SHADER_PGM_CHKSUM_GS, Libs::Graphics::Pm4::SPI_SHADER_PGM_CHKSUM_GS, Libs::Graphics::Pm4::SPI_SHADER_PGM_CHKSUM_HS, Libs::Graphics::Pm4::SPI_SHADER_PGM_CHKSUM_HS,
+	                    Libs::Graphics::Pm4::SPI_SHADER_PGM_RSRC1_GS, Libs::Graphics::Pm4::SPI_SHADER_PGM_RSRC2_GS, Libs::Graphics::Pm4::SPI_SHADER_PGM_RSRC1_HS, Libs::Graphics::Pm4::SPI_SHADER_PGM_RSRC2_HS}) {
+		sh.push_back({off, RandWord(r)});
+	}
+	sh.push_back({Libs::Graphics::Pm4::SPI_SHADER_PGM_LO_ES, RandWord(r)});
+	sh.push_back({Libs::Graphics::Pm4::SPI_SHADER_PGM_LO_ES + 1, RandWord(r)});
+	sh.push_back({Libs::Graphics::Pm4::SPI_SHADER_PGM_LO_LS, RandWord(r)});
+	sh.push_back({Libs::Graphics::Pm4::SPI_SHADER_PGM_LO_LS + 1, RandWord(r)});
+	for (size_t i = sh.size(); i > 1; --i) if (r.Chance(15)) std::swap(sh[i - 1], sh[r.Below(static_cast<uint32_t>(i))]);
+	auto* shr = w.Alloc<LG::ShaderRegister>(sh.size());
+	std::memcpy(shr, sh.data(), sh.size() * sizeof(LG::ShaderRegister));
+	s->sh_registers = w.G(shr);
+	s->num_sh_registers = static_cast<uint8_t>(sh.size());
+	// semantics
+	const uint32_t nin = r.Below(40), nout = r.Below(12);
+	auto* in = w.Alloc<LG::ShaderSemantic>(std::max<uint32_t>(nin, 1));
+	auto* out = w.Alloc<LG::ShaderSemantic>(std::max<uint32_t>(nout, 1));
+	for (uint32_t i = 0; i < nin; ++i) { uint32_t v = static_cast<uint32_t>(r.Next()); if (r.Chance(60)) v = (v & ~0xffu) | r.Below(8); std::memcpy(&in[i], &v, 4); }
+	for (uint32_t i = 0; i < nout; ++i) { uint32_t v = static_cast<uint32_t>(r.Next()); if (r.Chance(60)) v = (v & ~0xffu) | r.Below(8); std::memcpy(&out[i], &v, 4); }
+	s->input_semantics = nin ? w.G(in) : (r.Chance(10) ? nullptr : w.G(in));
+	s->output_semantics = nout ? w.G(out) : (r.Chance(10) ? nullptr : w.G(out));
+	s->num_input_semantics = nin;
+	s->num_output_semantics = static_cast<uint16_t>(nout);
+	return s;
+}
+
+static uint8_t PickType(Rng& r, bool front_back) {
+	(void)front_back;
+	return static_cast<uint8_t>(r.Chance(85) ? r.Below(8) : r.Below(12));
+}
+
+template <class F>
+static void DiffWorld(const char* name, uint64_t seed, uint32_t iters, F&& body) {
+	// body(World&, Rng&, int which) runs the call: which 0 = Kyty, 1 = Keel; returns a return key.
+	auto& counters = g_counters[name];
+	if (std::getenv("KEEL_AGC_VERBOSE")) std::fprintf(stderr, "  %s\n", name);
+	for (uint32_t it = 0; it < iters; ++it) {
+		World w;
+		w.bias = (it & 1) ? 0x10000000000ull : 0;
+		Guest::g_bias = w.bias;
+		Rng build {seed + it * 7919ull};
+		// The call is described by the generator inside body via a copy of `build` taken at the same state for both runs.
+		struct Snap { std::vector<uint64_t> mem; };
+		Rng call_rng = build;
+		// build the world once through a dry-run builder: body(w, rng, -1) builds and returns the call lambda
+		auto call = body(w, call_rng);
+		Snap s0 {w.mem};
+		g_fatal = false; g_armed = true;
+		int64_t ry = 0, rk = 0; bool fy = false, fk = false;
+		if (sigsetjmp(g_jmp, 1) == 0) ry = call(0);
+		fy = g_fatal; g_armed = false;
+		Snap s1 {w.mem};
+		w.mem = s0.mem;
+		g_fatal = false; g_armed = true;
+		if (sigsetjmp(g_jmp, 1) == 0) rk = call(1);
+		fk = g_fatal; g_armed = false;
+		counters.calls++;
+		if (fy != fk) { Fail(name, seed + it, "fatal outcome differs"); continue; }
+		if (fy) { counters.fatal++; continue; }
+		if (ry != rk) Fail(name, seed + it, "return value differs");
+		else if (std::memcmp(w.mem.data(), s1.mem.data(), w.mem.size() * 8) != 0) Fail(name, seed + it, "memory differs");
+		else counters.ok++;
+	}
+	Guest::g_bias = 0;
+}
+
+static void DiffShaderFamily(uint64_t seed, uint32_t iters) {
+	using KS = K::SizeAlign;
+	DiffWorld("AgcGetFusedShaderSize", seed + 1, iters, [](World& w, Rng& r) {
+		auto* front = MakeShader(w, r, PickType(r, true));
+		auto* back = MakeShader(w, r, PickType(r, true));
+		if (r.Chance(60)) { back->type = static_cast<uint8_t>(front->type == 4 ? 6 : front->type == 5 ? 7 : back->type); }
+		auto* dst = w.Alloc<KS>();
+		return [=](int which) -> int64_t {
+			dst->m_size = 77; dst->m_align = 77;
+			return which == 0 ? Y::AgcGetFusedShaderSize(reinterpret_cast<LG::SizeAlign*>(dst), front, back)
+			                  : K::AgcGetFusedShaderSize(dst, front, back);
+		};
+	});
+	for (int variant = 0; variant < 2; ++variant) {
+		DiffWorld(variant ? "AgcFuseShaderHalves" : "AgcFuseShaderHalves_0200", seed + 2 + variant, iters, [variant](World& w, Rng& r) {
+			const bool gs = r.Chance(50);
+			auto* front = MakeShader(w, r, gs ? 4 : 5);
+			auto* back = MakeShader(w, r, r.Chance(90) ? (gs ? 6 : 7) : r.Below(9));
+			auto* fused = w.Alloc<LG::Shader>();
+			std::memset(fused, 0, sizeof(*fused));
+			void* scratch = r.Chance(50) ? static_cast<void*>(w.Alloc<LG::ShaderRegister>(32)) : nullptr;
+			return [=](int which) -> int64_t {
+				if (variant == 0) return which == 0 ? Y::AgcFuseShaderHalves_0200(fused, front, back, scratch) : K::AgcFuseShaderHalves_0200(fused, front, back, scratch);
+				return which == 0 ? Y::AgcFuseShaderHalves(fused, front, back, scratch) : K::AgcFuseShaderHalves(fused, front, back, scratch);
+			};
+		});
+	}
+	DiffWorld("AgcCreatePrimState", seed + 4, iters, [](World& w, Rng& r) {
+		auto* hs = r.Chance(40) ? MakeShader(w, r, r.Chance(90) ? 3 : 2) : nullptr;
+		auto* gs = r.Chance(95) ? MakeShader(w, r, r.Chance(90) ? 2 : 3) : nullptr;
+		auto* cx = r.Chance(85) ? w.Alloc<LG::ShaderRegister>(4) : nullptr;
+		auto* uc = r.Chance(85) ? w.Alloc<LG::ShaderRegister>(4) : nullptr;
+		const uint32_t prim = r.Chance(80) ? r.Below(24) : static_cast<uint32_t>(r.Next());
+		return [=](int which) -> int64_t { return which == 0 ? Y::AgcCreatePrimState(cx, uc, hs, gs, prim) : K::AgcCreatePrimState(cx, uc, hs, gs, prim); };
+	});
+	DiffWorld("AgcUpdatePrimState", seed + 5, iters, [](World& w, Rng& r) {
+		auto* cx = r.Chance(85) ? w.Alloc<LG::ShaderRegister>(4) : nullptr;
+		auto* uc = r.Chance(85) ? w.Alloc<LG::ShaderRegister>(4) : nullptr;
+		for (int i = 0; cx && i < 4; ++i) cx[i] = {r.Below(0x400), RandWord(r)};
+		for (int i = 0; uc && i < 4; ++i) uc[i] = {r.Below(0x400), RandWord(r)};
+		const uint32_t prim = r.Chance(80) ? r.Below(24) : static_cast<uint32_t>(r.Next());
+		return [=](int which) -> int64_t { return which == 0 ? Y::AgcUpdatePrimState(cx, uc, prim) : K::AgcUpdatePrimState(cx, uc, prim); };
+	});
+	DiffWorld("AgcGetGsOversubscription", seed + 6, iters, [](World& w, Rng& r) {
+		auto* gs = MakeShader(w, r, 2);
+		auto* regs = w.Alloc<LG::ShaderRegister>(2);
+		const uint32_t budget = r.Chance(10) ? 0 : r.Chance(10) ? 0xffffffffu : r.Chance(70) ? r.Below(5000) : static_cast<uint32_t>(r.Next());
+		const float factor = static_cast<float>(r.Below(2000)) / 1000.0f;
+		return [=](int which) -> int64_t { return which == 0 ? Y::AgcGetGsOversubscription(regs, gs, budget, factor) : K::AgcGetGsOversubscription(regs, gs, budget, factor); };
+	});
+	for (int variant = 0; variant < 2; ++variant) {
+		DiffWorld(variant ? "AgcCreateInterpolantMapping2" : "AgcCreateInterpolantMapping", seed + 7 + variant, iters, [variant](World& w, Rng& r) {
+			auto* gs = r.Chance(90) ? MakeShader(w, r, 2) : nullptr;
+			auto* ps = r.Chance(90) ? MakeShader(w, r, 1) : nullptr;
+			if (ps && ps->num_input_semantics > 32) ps->num_input_semantics = 32; // both would write past the 32 registers
+			auto* regs = w.Alloc<LG::ShaderRegister>(40);
+			for (int i = 0; i < 40; ++i) regs[i] = {r.Below(0x400), RandWord(r)};
+			return [=](int which) -> int64_t {
+				if (variant == 0) return which == 0 ? Y::AgcCreateInterpolantMapping(regs, gs, ps) : K::AgcCreateInterpolantMapping(regs, gs, ps);
+				return which == 0 ? Y::AgcCreateInterpolantMapping2(regs, gs, ps) : K::AgcCreateInterpolantMapping2(regs, gs, ps);
+			};
+		});
+	}
+}
+
+// Register defaults: Kyty and Keel build the same tables. Non-hosted: host pointer tables, compared by counts and the
+// types words. Hosted: tables in guest memory at the same guest addresses (both bump allocators start at the same
+// base and are called in lockstep), compared byte for byte plus the returned guest address.
+extern bool g_stub_hosted;
+
+struct RawDefaults { LG::ShaderRegister** tbl[4]; uint32_t cnt[4]; const uint32_t* types; uint32_t count; };
+static_assert(sizeof(RawDefaults) == 0x40);
+
+static void DiffRegisterDefaults() {
+	std::vector<uint32_t> keel_versions;
+	K::Env env;
+	env.fatal            = [](const char*, const char*, int) { Trip(); };
+	env.error            = [](const char*) {};
+	env.hosted_active    = [] { return g_stub_hosted; };
+	env.on_agc_init      = [](uint32_t v) { g_init_seen = static_cast<int>(v); };
+	K::Env::Set(env);
+
+	// AgcInit: the version reaches the host hook; return value equals Kyty's.
+	for (uint32_t v = 0; v < 20; ++v) {
+		g_init_seen = -1;
+		const int rk = K::AgcInit(nullptr, v);
+		const int ry = Y::AgcInit(nullptr, v);
+		if (rk != ry || g_init_seen != static_cast<int>(v)) Fail("AgcInit", v, "differs");
+		g_counters["AgcInit"].calls++;
+		g_counters["AgcInit"].ok++;
+	}
+	// Non-hosted tables.
+	g_stub_hosted = false;
+	Guest::g_bias = 0;
+	for (int internal = 0; internal < 2; ++internal) {
+		const char* name = internal ? "AgcGetRegisterDefaults2Internal" : "AgcGetRegisterDefaults2";
+		for (uint32_t v = 0; v < 20; ++v) {
+			auto* ry = static_cast<RawDefaults*>(internal ? Y::AgcGetRegisterDefaults2Internal(v) : Y::AgcGetRegisterDefaults2(v));
+			auto* rk = static_cast<RawDefaults*>(internal ? K::AgcGetRegisterDefaults2Internal(v) : K::AgcGetRegisterDefaults2(v));
+			bool same = ry != nullptr && rk != nullptr && ry->count == rk->count;
+			for (int tb = 0; same && tb < 4; ++tb) same = ry->cnt[tb] == rk->cnt[tb] && (ry->tbl[tb] == nullptr) == (rk->tbl[tb] == nullptr);
+			if (same) same = (ry->types == nullptr) == (rk->types == nullptr) && (ry->types == nullptr || std::memcmp(ry->types, rk->types, ry->count * 3u * 4u) == 0);
+			g_counters[name].calls++;
+			if (!same) Fail(name, v, "non-hosted tables differ (counts / types words)"); else g_counters[name].ok++;
+		}
+	}
+	// Hosted tables, in a guest region at a bias that maps 0x0fe0100000.. onto a real arena.
+	static std::vector<uint8_t> region(0x200000 + 0x10000);
+	uint8_t* base = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(region.data()) + 0xffff) & ~uint64_t {0xffff});
+	const uint64_t guest_base = 0x0fe0100000ull;
+	Guest::g_bias = reinterpret_cast<uint64_t>(base) - guest_base;
+	g_stub_hosted = true;
+	std::vector<uint8_t> snap;
+	for (int internal = 0; internal < 2; ++internal) {
+		const char* name = internal ? "AgcGetRegisterDefaults2Internal" : "AgcGetRegisterDefaults2";
+		for (uint32_t v = 0; v < 20; ++v) {
+			// (lockstep: both allocators were fresh and receive the same request sequence)
+			void* py = internal ? Y::AgcGetRegisterDefaults2Internal(v) : Y::AgcGetRegisterDefaults2(v);
+			snap.assign(base, base + 0x100000);
+			void* pk = internal ? K::AgcGetRegisterDefaults2Internal(v) : K::AgcGetRegisterDefaults2(v);
+			g_counters[name].calls++;
+			if (py != pk) Fail(name, v, "hosted table address differs");
+			else if (std::memcmp(snap.data(), base, 0x100000) != 0) Fail(name, v, "hosted table bytes differ");
+			else g_counters[name].ok++;
+		}
+	}
+	g_stub_hosted = false;
+	Guest::g_bias = 0;
+}
+
 // ---- out-parameter and stateful functions, checked by hand ------------------------------------
 
 static void DiffOutParams(uint64_t seed, uint32_t iters) {
@@ -490,6 +742,8 @@ int main() {
 #include "keel/agc/functions.inc"
 #undef KEEL_AGC_FN
 	DiffOutParams(seed, iters);
+	DiffShaderFamily(seed + 99, iters);
+	DiffRegisterDefaults();
 
 	// KEEL_AGC=2 wrappers: the shadow of every function must report no mismatch, and must report one
 	// for a deliberately wrong Keel function.

@@ -18,3 +18,8 @@ int g_kyty_flip_notes = 0;
 namespace Libs::Graphics::LowLatency {
 void NoteFlipPacket() { ++g_kyty_flip_notes; }
 } // namespace Libs::Graphics::LowLatency
+
+bool g_stub_hosted = false;
+namespace Libs::LibKernel::Memory {
+bool HostedActive() { return g_stub_hosted; }
+} // namespace Libs::LibKernel::Memory
