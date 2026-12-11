@@ -70,6 +70,18 @@ NSString* const g_source =
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  constexpr sampler s(filter::nearest, address::clamp_to_edge);\n"
      "  d[i.y * n.x + i.x] = t.sample(s, (float2(i) + 0.5f) / float2(n)); }\n"
+     // NPS5_PSM_DUMP_COUNT: every texel of a level: NaN, infinite, |v| >= 65000 (fp16's end), the largest |v| (as bits).
+     "static void count4(float4 v, device atomic_uint* c) {\n"
+     "  for (int k = 0; k < 4; k++) {\n"
+     "    const uint b = as_type<uint>(v[k]);\n"
+     "    if ((b & 0x7f800000u) == 0x7f800000u) { atomic_fetch_add_explicit(c + ((b & 0x7fffffu) != 0u ? 0 : 1), 1u, memory_order_relaxed); continue; }\n"
+     "    const uint a = b & 0x7fffffffu;\n"
+     "    if (as_type<float>(a) >= 65000.0f) atomic_fetch_add_explicit(c + 2, 1u, memory_order_relaxed);\n"
+     "    atomic_fetch_max_explicit(c + 3, a, memory_order_relaxed); } }\n"
+     "kernel void count_f(texture2d<float> t [[texture(0)]], device atomic_uint* c [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+     "  if (i.x < t.get_width() && i.y < t.get_height()) count4(t.read(i), c); }\n"
+     "kernel void count_z(depth2d<float> t [[texture(0)]], device atomic_uint* c [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+     "  if (i.x < t.get_width() && i.y < t.get_height()) count4(float4(t.read(i), 0.0f, 0.0f, 0.0f), c); }\n"
      "kernel void dump_z(depth2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
@@ -181,7 +193,54 @@ id<MTLTexture> DumpView(id<MTLTexture> texture, uint32_t level, uint32_t slice) 
 namespace {
 
 // A picture of one level and slice, encoded at the command buffer's end (no encoder is open).
+DumpCount g_last_count;
+
+bool CountMode() {
+	return EnvBool("NPS5_PSM_DUMP_COUNT", false); // (read each time: a dumped frame only)
+}
+
+// NPS5_PSM_DUMP_COUNT=1: a "count" line instead of a picture: every texel of the level, all of its size.
+void Count(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, uint32_t slice, const char* name) {
+	const auto     format = texture.pixelFormat;
+	const bool     depth  = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
+	                   format == MTLPixelFormatDepth32Float_Stencil8;
+	id<MTLTexture> view   = DumpView(texture, level, slice);
+	if (view == nil || IsUint(format) || view.textureType == MTLTextureType3D ||
+	    (format >= MTLPixelFormatBC1_RGBA && format <= MTLPixelFormatASTC_12x12_HDR)) {
+		return;
+	}
+	const char* function = depth ? "count_z" : "count_f";
+	auto        pipeline = Compute::BuiltinPipeline(function, g_source, @(function));
+	if (pipeline == nil) {
+		return;
+	}
+	id<MTLBuffer> counts = [Device() newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	std::memset(counts.contents, 0, 16);
+	id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+	Sync::OnComputeEncoderBegin(encoder);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setTexture:view atIndex:0];
+	[encoder setBuffer:counts offset:0 atIndex:0];
+	[encoder dispatchThreads:MTLSizeMake(view.width, view.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	Sync::OnComputeEncoderEnd(encoder);
+	[encoder endEncoding];
+	const std::string line  = name;
+	const auto        w     = view.width, h = view.height;
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+		const auto* c   = static_cast<const uint32_t*>(counts.contents);
+		float       big = 0.0f;
+		std::memcpy(&big, &c[3], 4);
+		g_last_count = {c[0], c[1], c[2], big};
+		PSM_LOG("count %s: fmt %lu %lux%lu nan %u inf %u huge %u max %g", line.c_str(), static_cast<unsigned long>(format),
+		        static_cast<unsigned long>(w), static_cast<unsigned long>(h), c[0], c[1], c[2], static_cast<double>(big));
+	}];
+}
+
 void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, uint32_t slice, const char* name) {
+	if (CountMode()) {
+		Count(cb, texture, level, slice, name);
+		return;
+	}
 	const auto format      = texture.pixelFormat;
 	const bool depth       = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
 	                   format == MTLPixelFormatDepth32Float_Stencil8;
@@ -274,7 +333,7 @@ bool DumpBusy() {
 	if (!at.empty() || timed) {
 		static DumpTimes times = [] {
 			DumpTimes list;
-			list.Init(std::getenv("NPS5_PSM_DUMP_FRAME_S"), 2, 1);
+			list.Init(std::getenv("NPS5_PSM_DUMP_FRAME_S"), static_cast<int>(std::clamp<int64_t>(EnvInt("NPS5_PSM_DUMP_FRAME_BURST", 2), 1, 64)), 1);
 			return list;
 		}();
 		static uint64_t last = UINT64_MAX;
@@ -316,7 +375,7 @@ bool DumpBusy() {
 }
 
 void DumpDrawImage(id<MTLTexture> texture) {
-	if (!g_pass.active || texture == nil || texture.width < 400 || !ImageBudget()) {
+	if (!g_pass.active || texture == nil || (texture.width < 400 && !CountMode()) || !ImageBudget()) {
 		return;
 	}
 	for (const auto& at: g_pass.attachments) {
@@ -329,7 +388,7 @@ void DumpDrawImage(id<MTLTexture> texture) {
 }
 
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
-	if (texture == nil || texture.width < 400 || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
+	if (texture == nil || (texture.width < 400 && !CountMode()) || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
 		return;
 	}
 	g_images++;
@@ -375,6 +434,10 @@ void DumpTextureQueue() {
 		}
 	}
 	g_texture_queue.clear();
+}
+
+DumpCount LastDumpCount() {
+	return g_last_count;
 }
 
 void DumpTexture(id<MTLTexture> texture, const char* name) {
@@ -447,7 +510,7 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 				}
 				seen = now;
 			}
-			if (at.texture.sampleCount > 1 || at.texture.width < 200 || at.texture.height < 100) {
+			if (at.texture.sampleCount > 1 || ((at.texture.width < 200 || at.texture.height < 100) && !CountMode())) {
 				continue;
 			}
 			char name[64];
