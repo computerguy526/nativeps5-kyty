@@ -271,6 +271,23 @@
 	exp mrtz v4, off, off, off done vm
 	s_endpgm
 
+//@ ps_copy_depth   s[0:7] T#, the pixel's place in v2, v3 (POS_X, POS_Y): exports the texel of that place as its depth, no colour
+	v_cvt_u32_f32_e32 v4, v2
+	v_cvt_u32_f32_e32 v5, v3
+	image_load v6, v[4:5], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+	exp mrtz v6, off, off, off done vm
+	s_endpgm
+
+//@ ps_soft   s[0:7] T# depth, s[8:11] S#, s12 own depth, s13/s14 1 / size, the pixel's place in v2, v3: a particle that fades by the depth behind it: (0.5, 0, 0, 0.5) where own >= depth, else nothing
+	v_mul_f32_e32 v4, s13, v2
+	v_mul_f32_e32 v5, s14, v3
+	image_sample_lz v6, v[4:5], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+	v_cmpx_ge_f32_e32 s12, v6
+	v_mov_b32_e32 v0, 0.5
+	v_mov_b32_e32 v1, 0
+	exp mrt0 v0, v1, v1, v0 done vm
+	s_endpgm
+
 //@ cs_vec4   s[0:3] V# dst (stride 16), s4 group id (64 threads): dst[i] = (float i, 1, 2, 3)
 	s_lshl_b32 s5, s4, 6
 	v_add_nc_u32_e32 v0, s5, v0
