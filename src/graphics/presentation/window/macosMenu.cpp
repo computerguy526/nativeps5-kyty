@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/window/macosMenuConfig.h"
+#include "graphics/presentation/window/windowTitle.h"
 
 #include <SDL3/SDL.h>
 #include <string>
@@ -46,6 +47,7 @@ enum MenuTag : long {
 	kFullscreen  = 3,
 	kOverlay     = 4,
 	kTrophies    = 5,
+	kTitleSpeed  = 6,
 	kScaleOff    = 10,
 	kScaleSpat   = 11,
 	kScaleTemp   = 12,
@@ -58,6 +60,7 @@ enum MenuTag : long {
 struct MenuItems {
 	SDL_Window* window     = nullptr;
 	void*       target     = nullptr;
+	void*       speed      = nullptr;
 	void*       scale_off  = nullptr;
 	void*       scale_spat = nullptr;
 	void*       scale_temp = nullptr;
@@ -236,6 +239,10 @@ void RunMenuAction(long tag) {
 			}
 			break;
 		case kOverlay: TogglePerformanceOverlay(); break;
+		case kTitleSpeed:
+			WindowTitle::SpeedShown() = !WindowTitle::SpeedShown();
+			MacosMenuSync();
+			break;
 		case kTrophies: {
 			std::string error;
 			if (!LibNpTrophy2::OpenViewer(&error)) {
@@ -429,6 +436,7 @@ void MacosMenuInit(SDL_Window* window) {
 	void* app_menu = NewObj("NSMenu");
 	AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
 	AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
+	s.speed = AddItem(app_menu, "Frame Rate in Window Title", "", 0, kTitleSpeed, s.target);
 	if (MenuConfig::TrophyViewerItem(EnvLookup)) {
 		AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
 	}
@@ -486,6 +494,7 @@ void MacosMenuSync() {
 	auto&      s    = State();
 	const auto mode = MetalFx::GetUpscaleMode();
 	const bool fg   = MetalFx::FrameGenEnabled();
+	SetChecked(s.speed, WindowTitle::SpeedShown());
 	// A grey row is never ticked: it would say something that is not so.
 	SetChecked(s.scale_off, s.fx_usable && mode == MetalFx::Mode::Off);
 	SetChecked(s.scale_spat, s.fx_usable && mode == MetalFx::Mode::Spatial);

@@ -78,7 +78,7 @@ struct WindowContext {
 	void                                                    RecreateSurface();
 	void                                                    RefreshSurfaceCapabilities();
 	void                                                    UpdateIcon();
-	void UpdateTitle(uint64_t frame_num, double current_fps);
+	void                                                    UpdateTitle(double current_fps);
 	/// Resizes the drawable surface to the given pixel dimensions.
 	/// Sets `minimized = false` on a positive size; sets `minimized = true` and returns early on a
 	/// nonpositive one.
