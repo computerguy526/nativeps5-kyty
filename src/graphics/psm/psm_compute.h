@@ -50,6 +50,18 @@ inline constexpr uint64_t DefaultMaxTotalGroups = uint64_t {1} << 22u;
 // Total threads of one dispatch above this are refused (2^28: a 4K surface is 2^23); NPS5_PSM_MAX_THREADS overrides.
 inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 
+// Whether a dispatch of these group counts is small enough to run: every axis and the product of the three within
+// max_axis / max_groups, and the threads within max_threads (pure; psm_compute.mm gives it its limits).
+[[nodiscard]] inline bool DispatchPlausible(const uint32_t groups[3], uint64_t threads_per_group, uint32_t max_axis,
+                                            uint64_t max_groups, uint64_t max_threads) {
+	if (groups[0] > max_axis || groups[1] > max_axis || groups[2] > max_axis) {
+		return false;
+	}
+	const uint64_t total = uint64_t {groups[0]} * groups[1] * groups[2];
+	const uint64_t per   = threads_per_group > 1u ? threads_per_group : 1u;
+	return total <= max_groups && total <= max_threads / per;
+}
+
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
 	         no_pipeline = 0, pipelines_built = 0, surface_fills = 0;

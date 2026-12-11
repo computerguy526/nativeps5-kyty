@@ -602,6 +602,36 @@ PSM_TEST(absurd_dispatches_do_not_run) {
 	Sync::WaitIdle();
 	PSM_EQ(Runs(), 0u);
 	PSM_EQ(Sync::GetStats().cb_errors, uint64_t {0});
+	PSM_EQ(Compute::GetStats().gpu_refused - before.gpu_refused, uint64_t {1}); // and it is counted (totals line)
+	// Just over KosmicKrisp's 4,194,304 groups in one axis, and over it in all three together: nothing either.
+	const uint32_t over[2][3] = {{4194305u, 1, 1}, {2048, 2049, 1}};
+	for (const auto& o: over) {
+		(void)CommandBuffer();
+		Sync::NoteGpuRead(Base + at, 12);
+		for (int i = 0; i < 3; i++) Sync::FillBuffer(Base + at + static_cast<uint64_t>(i) * 4u, 4, o[i], false);
+		Compute::Dispatch(g_context, g_shaders, args);
+		Sync::WaitIdle();
+		PSM_EQ(Runs(), 0u);
+	}
+	PSM_EQ(Compute::GetStats().gpu_refused - before.gpu_refused, uint64_t {3});
+}
+
+// The ceiling: no looser than KosmicKrisp's clamp of 4,194,304 groups, whatever the group size; the old limits
+// (2^23 an axis, 2^28 threads) allowed twice as many groups of 8 threads, and groups of 1.
+PSM_TEST(dispatch_ceiling_is_kosmickrisps) {
+	const auto ok = [](uint32_t x, uint32_t y, uint32_t z, uint64_t tpg) {
+		const uint32_t g[3] = {x, y, z};
+		return Compute::DispatchPlausible(g, tpg, Compute::DefaultMaxGroups, Compute::DefaultMaxTotalGroups,
+		                                  Compute::DefaultMaxThreads);
+	};
+	PSM_CHECK(ok(4194304, 1, 1, 8) && ok(130560, 1, 1, 64) && ok(2048, 2048, 1, 8));
+	PSM_CHECK(!ok(4194305, 1, 1, 1));       // over in an axis (the old limit allowed 2^23)
+	PSM_CHECK(!ok(2048, 2049, 1, 8));       // over together, each axis fine, 33.6 M threads (old: allowed)
+	PSM_CHECK(!ok(1, 1, 4194305, 64));
+	PSM_CHECK(!ok(100000000, 1, 1, 64));
+	PSM_CHECK(!ok(0xffffffffu, 0xffffffffu, 1, 64)); // (the product does not wrap)
+	PSM_CHECK(!ok(65536, 65536, 1, 1));
+	PSM_CHECK(!ok(4096, 1024, 1024, 1));
 }
 
 PSM_TEST(missing_program_skips) {

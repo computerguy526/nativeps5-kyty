@@ -366,6 +366,16 @@ static void TextTest() {
 	// SPIRV-Cross writes a retry loop for a compare-and-swap: it gets the budget too.
 	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, 0);
 	CHECK(swap.ok && swap.msl.find("psm_budget--") != std::string::npos);
+	// ShaderFlagSwapCap: the retry loop of the swap counts its own retries (per execution), not the thread's budget.
+	const auto capped = SpirvToMsl(AtomComp, ShaderType::Compute, ShaderFlagSwapCap);
+	CHECK(capped.ok && capped.msl.find("uint psm_retry = 1024u;") != std::string::npos);
+	CHECK(capped.msl.find("if (psm_retry == 0u) break;") != std::string::npos);
+	CHECK(capped.msl.find("psm_budget--") == std::string::npos);
+	// ShaderFlagSizedBudget (NPS5_PSM_SIZED_BUDGET_WORDS=1 in main): the least, 1,024 iterations; not without the flag.
+	const auto sized = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagSizedBudget);
+	CHECK(sized.ok && sized.msl.find("psm_budget = 1024u;") != std::string::npos);
+	const auto unsized = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
+	CHECK(unsized.ok && unsized.msl.find("psm_budget = 262144u;") != std::string::npos);
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
@@ -890,6 +900,7 @@ static void WaveTextTest() {
 }
 
 int main() {
+	setenv("NPS5_PSM_SIZED_BUDGET_WORDS", "1", 1); // (ShaderFlagSizedBudget: the least budget, read once)
 	WaveTextTest();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();

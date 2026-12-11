@@ -597,12 +597,7 @@ id<MTLBuffer> GuardHits() {
 
 // Whether a dispatch is small enough to run (a garbage count hangs the GPU).
 bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
-	const auto max = MaxGroups();
-	if (groups[0] > max || groups[1] > max || groups[2] > max) {
-		return false;
-	}
-	const auto total = uint64_t {groups[0]} * groups[1] * groups[2];
-	return total <= MaxGroupsOf(threads_per_group);
+	return DispatchPlausible(groups, threads_per_group, MaxGroups(), MaxTotalGroups(), MaxThreads());
 }
 
 void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
