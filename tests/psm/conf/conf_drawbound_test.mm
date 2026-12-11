@@ -58,7 +58,9 @@ void Column(const char* file, int line, const Image& img, uint32_t k, bool drawn
 static void Bounded(uint32_t stride) {
 	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
 	PSM_CHECK(g_env);
-	const auto img = Draws("drawn_records_are_bounded", {{3, 1, 0, 0}, {(1u << 24u) + 3u, 1, 0, 0}, {3, 70000, 0, 0}, {3, 1, 0, 0}}, stride);
+	// (Too many also for a draw whose record the CPU reads: the kernel can be done by then, as after a first pipeline's
+	// compile. The bound of the GPU's records to the word: psm_ngg_test.)
+	const auto img = Draws("drawn_records_are_bounded", {{3, 1, 0, 0}, {(1u << 24u) + 3u, 1, 0, 0}, {3, (1u << 20u) + 1u, 0, 0}, {3, 1, 0, 0}}, stride);
 	Column(__FILE__, __LINE__, img, 0, true);
 	Column(__FILE__, __LINE__, img, 1, false);
 	Column(__FILE__, __LINE__, img, 2, false);
