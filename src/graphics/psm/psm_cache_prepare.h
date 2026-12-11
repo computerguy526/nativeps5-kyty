@@ -37,6 +37,7 @@ struct ListInput {
 	std::function<std::string(const ShaderRecord&)>                  why; // program gave nothing
 	std::vector<std::string>                                         left_out; // entries that made no record
 	size_t own = 0; // the list's own pipelines, which come first (then what sessions learned: tools)
+	size_t pending = 0; // shaders whose code this player's store has not yet: the list is not all built then
 };
 using ListLoader = std::function<ListInput()>;
 
@@ -56,6 +57,7 @@ bool WaitListed(int64_t wait_ms); // everything, the list's too (tools, tests)
 // Each frame: what the scene the game has entered needs of the list is built before the rest of it.
 void FollowScene();
 void StopPrepare(); // what is being built is finished, the rest is left
+[[nodiscard]] bool PrepareStopped();
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
 

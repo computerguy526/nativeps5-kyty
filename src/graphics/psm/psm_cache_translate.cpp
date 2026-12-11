@@ -4,8 +4,10 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
+#include "graphics/psm/psm_cache_code.h"
 #include "graphics/psm/psm_cache_list.h"
 #include "graphics/psm/psm_cache_prepare.h"
+#include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_foliage.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_spirv.h"
@@ -53,6 +55,9 @@ struct Listed {
 };
 
 ListInput Load(const std::string& path) {
+	struct Decided {
+		~Decided() { ListCodeDecided(); }
+	} decided; // (whatever happens here: the game's start waits for it)
 	ListInput            out;
 	std::ifstream        in(path, std::ios::binary);
 	std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};
@@ -72,8 +77,11 @@ ListInput Load(const std::string& path) {
 	const std::array<uint32_t, 3> sizes {static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderVertexInputInfo>()),
 	                                     static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderPixelInputInfo>()),
 	                                     static_cast<uint32_t>(ShaderStoredInputInfoSize<ShaderComputeInputInfo>())};
-	// The code of shaders that are in none of the game's files as such (packed libraries): what a session
-	// of the Vulkan renderer took out of them into this player's store.
+	// The code of shaders that are in none of the game's files as such (packed libraries): what was taken out of
+	// them into this player's store, the first time now (before the game starts).
+	(void)FetchListCode(
+	    list, sizes, [&](PipelineList::CodeFile which, uint64_t offset, std::span<uint8_t> code) { return files.Read(which, offset, code); },
+	    PrepareStopped);
 	PipelineCodeStore        store;
 	PipelineList::ReadHashFn stored;
 	if (const char* at = std::getenv("KYTY_PIPELINE_LIST_CODE_STORE"); at != nullptr && *at != 0 && store.OpenReadOnly(at)) {
@@ -124,6 +132,7 @@ ListInput Load(const std::string& path) {
 		                            : "its code is not in the game's files");
 	}
 	out.left_out = stats.left_out;
+	out.pending  = resolve.runtime_pending;
 	std::fprintf(stderr,
 	             "[psm] cache: list %s %s: %llu of %llu shaders are there (%llu from the code store, %llu wait for it), %llu pipelines of %llu (%llu of "
 	             "them equal here; %u with %u stages in another form here)\n",
@@ -178,6 +187,9 @@ ListLoader PipelineListLoader() {
 	}
 	if (path.empty() || path == "0" || path == "1") {
 		return {};
+	}
+	if (IsOpen() && text("NPS5_PSM_PREPARE") != "0") { // (StartPrepare will load it)
+		ExpectListCode();
 	}
 	return [file = std::move(path)] { return Load(file); };
 }
