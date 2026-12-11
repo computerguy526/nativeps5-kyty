@@ -218,6 +218,7 @@ namespace Sync { // psm_sync.h
 const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
 void           ReleaseGds(const uint8_t* data) noexcept;
 bool           QueryResult(uint64_t address, uint64_t value);
+bool           QueueQueryClear(uint64_t dst, const void* data, uint64_t bytes);
 bool           FrameDoneWaits() noexcept;
 uint64_t       RecordedTick() noexcept;
 void           WaitFrameDone(uint64_t tick);
@@ -6749,8 +6750,15 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
 #if defined(KYTY_PSM)
 	// Every mode of the front end comes through here, on the thread that records. What keeps the
 	// queued draws waiting: direct draws, waits (a read that needs the GPU drains by itself) and
-	// events (their barriers go with the next draw, an occlusion dump only writes guest memory).
-	Psm::DrawPacket(kind == OpKind::DrawIndex || kind == OpKind::DrawAuto ||
+	// events (their barriers go with the next draw, an occlusion dump only writes guest memory), and the
+	// clear of an occlusion query.
+	bool query_clear = false;
+	if (kind == OpKind::WriteData) {
+		const auto& op = *static_cast<const CpSeq::WriteDataOp*>(payload);
+		query_clear    = ((op.write_control >> 16u) & 1u) == 0 &&
+		              Psm::Sync::QueueQueryClear(op.dst, data, uint64_t {op.dw_num} * 4u);
+	}
+	Psm::DrawPacket(query_clear || kind == OpKind::DrawIndex || kind == OpKind::DrawAuto ||
 	                        kind == OpKind::ReadCheck || kind == OpKind::WaitRegMem ||
 	                        (kind == OpKind::EventWrite && !OcclusionCounter::Enabled())
 	                    ? Psm::DrawPacketKeeps
