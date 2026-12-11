@@ -4368,7 +4368,7 @@ if(APPLE)
 	target_link_libraries(kyty_gpu_psm PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
-		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics" compression) # compression: psm_ptrcap_format (Apple's libcompression)
 	set_target_properties(kyty_gpu_psm PROPERTIES PREFIX "" OUTPUT_NAME "kyty_gpu_psm" SUFFIX ".dylib")
 	if(KYTY_GPU_IPO) # ThinLTO, as for kyty_gpu
 		target_compile_options(kyty_gpu_psm PRIVATE -flto=thin)
@@ -4395,7 +4395,7 @@ if(APPLE)
 	target_link_libraries(keel_gpu PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
-		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics" compression) # compression: psm_ptrcap_format (Apple's libcompression)
 	set_target_properties(keel_gpu PROPERTIES PREFIX "" OUTPUT_NAME "keel_gpu" SUFFIX ".dylib")
 	if(KYTY_GPU_IPO)
 		target_compile_options(keel_gpu PRIVATE -flto=thin)
