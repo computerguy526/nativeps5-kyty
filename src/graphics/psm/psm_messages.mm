@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "libs/dialog.h"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -17,6 +18,9 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+union SDL_Event;
+struct SDL_Window;
 
 namespace Libs::Graphics::Psm::Messages {
 
@@ -93,12 +97,13 @@ NSAttributedString* Line(const char* text, CGFloat size, NSColor* colour) {
 }
 
 void Tick() {
+	View view;
+	DialogView(view, Now());
 	CAMetalLayer* over = Layer();
 	if (over == nil) {
 		return;
 	}
 	static bool shown = false;
-	View        view;
 	if (SceneSkip::ToastWanted() && !SceneSkip::ToastView(view.toast[0], sizeof(view.toast[0]), view.toast[1],
 	                                                      sizeof(view.toast[1]), view.toast_alpha)) {
 		view.toast_alpha = 0;
@@ -126,7 +131,7 @@ void Tick() {
 			state.trophy.clear();
 		}
 	}
-	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0;
+	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0 || view.dialog[0][0] != 0;
 	if (any || std::exchange(shown, any)) {
 		shown = any;
 		Show(over, view);
@@ -134,6 +139,32 @@ void Tick() {
 }
 
 } // namespace
+
+void DialogView(View& view, double seconds) {
+	namespace Dialogs = Libs::Dialog::SystemDialog;
+	constexpr double      Shown      = 5.0;
+	static uint64_t       generation = 0;
+	static double         since      = 0;
+	Dialogs::HostSnapshot dialog {};
+	if (!Dialogs::GetHostSnapshot(&dialog)) {
+		return;
+	}
+	if (std::exchange(generation, dialog.generation) != dialog.generation) {
+		since = seconds;
+		PSM_LOG("the game shows a system window (%s, 0x%08x)", dialog.kind == Dialogs::Kind::Signin ? "sign-in" : "error",
+		        static_cast<uint32_t>(dialog.error_code));
+	}
+	if (dialog.kind == Dialogs::Kind::Signin) {
+		std::snprintf(view.dialog[0], sizeof(view.dialog[0]), "PlayStation Network sign-in is unavailable.");
+		std::snprintf(view.dialog[1], sizeof(view.dialog[1]), "The game goes on in a moment.");
+	} else {
+		std::snprintf(view.dialog[0], sizeof(view.dialog[0]), "The game reports an error.");
+		std::snprintf(view.dialog[1], sizeof(view.dialog[1]), "Error code 0x%08X. The game goes on in a moment.", static_cast<uint32_t>(dialog.error_code));
+	}
+	if (seconds - since >= Shown) {
+		(void)Dialogs::HostClose(dialog.generation);
+	}
+}
 
 void Show(CALayer* root, const View& view) {
 	[CATransaction begin];
@@ -181,6 +212,12 @@ void Show(CALayer* root, const View& view) {
 		top          = box.position.y - 8 * f;
 		[root addSublayer:box];
 	}
+	if (view.dialog[0][0] != 0) { // in the middle
+		auto* box    = Box(@[ Line(view.dialog[0], 22 * f, NSColor.whiteColor), Line(view.dialog[1], 16 * f, Colour(SceneSkip::PanelKind::Heading)) ],
+		                   20 * f, scale, 1.0f);
+		box.position = CGPointMake((size.width - box.bounds.size.width) / 2, (size.height - box.bounds.size.height) / 2);
+		[root addSublayer:box];
+	}
 	[CATransaction commit];
 }
 
@@ -213,6 +250,14 @@ void FrameEnd() {
 
 // The front end's calls (presentation/performanceOverlay.h, systemOverlay.h).
 namespace Libs::Graphics {
+
+// The system's own windows. (Messages and saves are answered by the front end; text entry is not here.)
+void InitializeSystemOverlayInput(SDL_Window* /*window*/) {
+	Libs::Dialog::SystemDialog::SetVisibilityCallback([] { Psm::Messages::Start(); });
+}
+bool ProcessSystemOverlayInput(const SDL_Event& /*event*/) {
+	return false;
+}
 
 bool PerformanceOverlayEnabled() noexcept {
 	return Psm::Messages::S().speed.load(std::memory_order_relaxed);
