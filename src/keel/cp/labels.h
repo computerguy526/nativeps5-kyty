@@ -173,6 +173,15 @@ private:
 	std::deque<QueuedWrite> m_queued;
 };
 
+// Flip label (CommandProcessor::DeferFlipLabel, G 6325; KYTY_LABEL_SPLIT_FLIPS default on): under split a flip's 4-byte label is
+// deferred like any EOP label. deferred=false (dst null or split flips off): the caller writes it at record time
+// (write_label_now). When `interrupt`, the caller raises the flip's interrupt after the label's write at completion.
+struct FlipLabel {
+	bool    deferred = false;
+	LabelId id = 0;
+};
+FlipLabel DeferFlipLabel(Engine& e, uint64_t dst, uint32_t value, bool interrupt, uint64_t tick, bool split_flips = true);
+
 } // namespace Keel::Cp::labels
 
 #endif // KEEL_CP_LABELS_H_
