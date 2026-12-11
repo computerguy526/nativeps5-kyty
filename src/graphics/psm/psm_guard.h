@@ -79,6 +79,11 @@ struct Stats {
 };
 [[nodiscard]] Stats GetStats() noexcept;
 
+enum class ErrorVerdict { NotGuarded = 0, Tolerated = 1, Fatal = 2 };
+// A fatal GPU state that is not a command buffer's error (a timeout of the renderer's own): the guard's report of what
+// is in flight, the learned deny entry as for a stall, exit 88. False without a guard: the caller's own exit.
+bool Fatal(const char* why) noexcept;
+
 // Tests: the exit function (default _exit) and the clock can be replaced.
 using ExitFn = void (*)(int code);
 void SetExitForTest(ExitFn fn) noexcept;
@@ -89,6 +94,10 @@ uint64_t NoteCommitForTest(uint64_t now_ns) noexcept;
 // A buffer of its own beside the one being recorded (uploads, dumps): Watch(cb, true).
 uint64_t NoteSideCommitForTest(uint64_t now_ns) noexcept;
 void     NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexcept;
+// An error with its text (a victim is known by it) and one encoder; returns the ErrorVerdict as an int.
+int      NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* description, const char* encoder = nullptr,
+                          int encoder_state = 0) noexcept;
+uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept;
 void     ResetForTest(const char* dir) noexcept;
 
 #ifdef __OBJC__
@@ -97,7 +106,15 @@ void Init(id<MTLDevice> device);
 // Right before [cb commit]. Returns false when the buffer must NOT be committed (guard stopped).
 // side: a buffer beside the one being recorded (texture uploads, dumps, clears of its own): the
 // shaders noted so far and the work counted stay with the recorded buffer, whose draws they are.
-[[nodiscard]] bool Watch(id<MTLCommandBuffer> cb, bool side = false);
+// label: what a side buffer is, for the report ("psm uploads"); a static string.
+[[nodiscard]] bool Watch(id<MTLCommandBuffer> cb, bool side = false, const char* label = nullptr);
+// THE door for a command buffer that came back with an error, from any completion handler (psm_sync's and psm_device's
+// run before the guard's own): once a buffer, whoever comes first. Tolerated: an out-of-memory within the allowance (32 a
+// minute), go on. Fatal: the guard has stopped the renderer and leaves the process itself (86) with its report - at once
+// when this buffer is the one at fault, within 250 ms when it is a victim of another's fault ("InnocentVictim": the
+// report then names the buffer at fault if it reports in that time, and never denies a victim's shaders). The caller
+// returns and does not exit. NotGuarded: no guard (NPS5_PSM_GUARD_ON=0): the caller's own handling.
+[[nodiscard]] ErrorVerdict OnError(id<MTLCommandBuffer> done, const char* who);
 #endif
 
 } // namespace Libs::Graphics::Psm::Guard

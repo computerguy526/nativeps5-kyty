@@ -190,6 +190,99 @@ int main(int argc, char** argv) {
 	G::NoteShader(0x8888ull);
 	CHECK(G::GetStats().open_shaders == 1);
 
+	// 12. The laptop's GPU recovery (2026-12-11): the first buffer to fail is an "InnocentVictim" and its error comes
+	// through the renderer's own handler before the guard's. No exit at once, nothing of the victim denied; the buffer
+	// at fault reports 100 ms later: its shader is the one denied, both are in the report, exit 86.
+	setenv("NPS5_PSM_GUARD", "1", 1);
+	std::remove((dir + "/psm_deny.learned").c_str());
+	std::remove((dir + "/psm_guard.report").c_str());
+	G::ResetForTest(dir.c_str());
+	g_exit_code = 0;
+	now += 10000 * Ms;
+	G::NoteShader(0xbad0000000000001ull); // the kernel that hangs
+	const auto guilty = G::NoteCommitForTest(now);
+	G::NoteShader(0x600d000000000002ull); // an innocent frame behind it
+	const auto victim = G::NoteCommitForTest(now += 5 * Ms);
+	const auto uploads = G::NoteLabelledCommitForTest(now, "psm uploads");
+	(void)uploads;
+	const char* victim_text = "Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)";
+	CHECK(G::NoteErrorForTest(victim, now += 900 * Ms, 1, victim_text, "compute 130436 p2287", 2) == 2); // Fatal
+	CHECK(g_exit_code == 0 && !G::MaySubmit() && !G::AwaitRecovery());
+	CHECK(G::NoteErrorForTest(victim, now, 1, victim_text) == 2); // the second handler of the same buffer: once
+	CHECK(G::GetStats().errors == 1);
+	G::StepForTest(now += 100 * Ms);
+	CHECK(g_exit_code == 0); // still waiting for the buffer at fault
+	CHECK(G::NoteErrorForTest(guilty, now, 2, "Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout)",
+	                          "compute 130431 p2287", 4) == 2);
+	CHECK(g_exit_code == 86);
+	g_exit_code = 0;
+	{
+		std::string report;
+		if (FILE* in = std::fopen((dir + "/psm_guard.report").c_str(), "r"); in != nullptr) {
+			char buffer[512];
+			while (std::fgets(buffer, sizeof(buffer), in) != nullptr) report += buffer;
+			std::fclose(in);
+		}
+		CHECK(report.find("AT FAULT: frame") != std::string::npos && report.find("victim: frame") != std::string::npos);
+		CHECK(report.find("encoder 'compute 130431 p2287' faulted") != std::string::npos);
+		CHECK(report.find("encoder 'compute 130436 p2287' affected") != std::string::npos);
+		CHECK(report.find("in flight: psm uploads") != std::string::npos);
+		CHECK(report.find("bad0000000000001") != std::string::npos && report.find("600d000000000002") != std::string::npos);
+	}
+	G::ResetForTest(dir.c_str());
+	CHECK(G::Denied(0xbad0000000000001ull) && !G::Denied(0x600d000000000002ull));
+
+	// 13. Only a victim reports (the buffer at fault never comes back): after 250 ms the guard leaves with 86, with the
+	// report of everything in flight, and denies NOTHING.
+	std::remove((dir + "/psm_deny.learned").c_str());
+	std::remove((dir + "/psm_guard.report").c_str());
+	G::ResetForTest(dir.c_str());
+	G::NoteShader(0x1111000000000003ull);
+	const auto first = G::NoteCommitForTest(now += 1000 * Ms);
+	G::NoteShader(0x2222000000000004ull);
+	const auto second = G::NoteCommitForTest(now);
+	(void)first;
+	CHECK(G::NoteErrorForTest(second, now += 500 * Ms, 1, victim_text) == 2);
+	G::StepForTest(now += 200 * Ms);
+	CHECK(g_exit_code == 0);
+	G::StepForTest(now += 100 * Ms);
+	CHECK(g_exit_code == 86);
+	g_exit_code = 0;
+	{
+		std::string report;
+		if (FILE* in = std::fopen((dir + "/psm_guard.report").c_str(), "r"); in != nullptr) {
+			char buffer[512];
+			while (std::fgets(buffer, sizeof(buffer), in) != nullptr) report += buffer;
+			std::fclose(in);
+		}
+		CHECK(report.find("suspect unknown") != std::string::npos && report.find("1111000000000003") != std::string::npos);
+	}
+	G::ResetForTest(dir.c_str());
+	CHECK(!G::Denied(0x1111000000000003ull) && !G::Denied(0x2222000000000004ull));
+
+	// 14. The renderer's own timeout (no error from Metal): the guard's report and deny entry, exit 88.
+	G::NoteShader(0x3333000000000005ull);
+	(void)G::NoteCommitForTest(now += 1000 * Ms);
+	CHECK(G::Fatal("GPU command buffer timeout") && g_exit_code == 88);
+	g_exit_code = 0;
+	G::ResetForTest(dir.c_str());
+	CHECK(G::Denied(0x3333000000000005ull));
+
+	// 15. Out of memory through the door: tolerated (the buffer is done), counted once a buffer though two handlers
+	// bring it; and without a guard the door says so and the caller keeps its own handling.
+	std::remove((dir + "/psm_deny.learned").c_str());
+	G::ResetForTest(dir.c_str());
+	{
+		const auto id = G::NoteCommitForTest(now += Ms);
+		CHECK(G::NoteErrorForTest(id, now, 8, "out of memory") == 1 && G::MaySubmit() && g_exit_code == 0);
+		CHECK(G::GetStats().oom == 1);
+	}
+	setenv("NPS5_PSM_GUARD", "0", 1);
+	G::ResetForTest(dir.c_str());
+	CHECK(G::NoteErrorForTest(0, now, 1, victim_text) == 0 && g_exit_code == 0 && !G::Fatal("x"));
+	setenv("NPS5_PSM_GUARD", "1", 1);
+	G::ResetForTest(dir.c_str());
+
 	std::printf(g_failed == 0 ? "guard_unit_test: PASS\n" : "guard_unit_test: %d FAILED\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

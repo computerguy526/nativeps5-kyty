@@ -38,6 +38,19 @@ uint64_t NowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 struct Flight {
 	uint64_t              commit_ns = 0;
 	std::vector<uint64_t> shaders;
+	const void*           key     = nullptr; // the command buffer (OnError finds the buffer by it)
+	const char*           label   = "frame"; // what the buffer is ("psm uploads" hold no guest shader)
+	int                   verdict = 0;       // of its error, once one handler has brought it (ErrorVerdict + 1)
+};
+
+// One command buffer that came back with an error.
+struct Fault {
+	uint64_t                                 id = 0;
+	bool                                     victim = false; // discarded for another buffer's fault
+	int                                      code = 0;
+	std::string                              text, label;
+	std::vector<std::pair<std::string, int>> encoders; // label, MTLCommandEncoderErrorState
+	std::vector<uint64_t>                    shaders;
 };
 
 struct State {
@@ -57,6 +70,10 @@ struct State {
 	uint64_t work_limit = 4000000000ull;
 	bool     enabled = false, exiting = false; // inert until Init()/ResetForTest()
 	bool     stalled = false;                  // g_stopped is because of a stall: it can end
+	// Fatal errors seen. The report waits fault_wait_ns from the first for the buffer AT FAULT: the
+	// first to fail is often a victim ("InnocentVictim"), and what it held is not to blame.
+	std::vector<Fault> faults;
+	uint64_t           fault_ns = 0, fault_wait_ns = 250 * Ms;
 	Stats    stats;
 };
 State& S() {
@@ -90,6 +107,9 @@ void WriteAll(int fd, const std::string& text) {
 	}
 }
 
+void AppendInFlight(const State& s, std::string& text, uint64_t now);
+void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>& learn);
+
 // Caller holds the mutex. Appends the shaders of every in-flight buffer to the learned list and
 // writes the report. Returns the number of shaders learned.
 size_t Report(State& s, const char* why, uint64_t stall_ms) {
@@ -111,36 +131,155 @@ size_t Report(State& s, const char* why, uint64_t stall_ms) {
 		std::snprintf(line, sizeof(line), "[psm] guard:   shader %016llx\n", static_cast<unsigned long long>(hash));
 		text += line;
 	}
+	AppendInFlight(s, text, NowNs());
+	const auto before = s.stats.learned;
+	WriteReport(s, text, learn ? hashes : std::vector<uint64_t> {});
+	return static_cast<size_t>(s.stats.learned - before);
+}
+
+const char* EncoderState(int state) {
+	switch (state) {
+		case 1: return "completed";
+		case 2: return "affected";
+		case 3: return "pending";
+		case 4: return "faulted";
+		default: return "unknown";
+	}
+}
+
+void AppendShaders(std::string& text, const std::vector<uint64_t>& shaders) {
+	char line[64];
+	for (const auto hash: shaders) {
+		std::snprintf(line, sizeof(line), "[psm] guard:     shader %016llx\n", static_cast<unsigned long long>(hash));
+		text += line;
+	}
+}
+
+// Everything in flight, by label and age: what the GPU held when it failed.
+void AppendInFlight(const State& s, std::string& text, uint64_t now) {
+	char line[200];
+	for (const auto& [id, flight]: s.in_flight) {
+		std::snprintf(line, sizeof(line), "[psm] guard:   in flight: %s #%llu, %llu ms, %zu shaders\n", flight.label,
+		              static_cast<unsigned long long>(id),
+		              static_cast<unsigned long long>(now > flight.commit_ns ? (now - flight.commit_ns) / Ms : 0),
+		              flight.shaders.size());
+		text += line;
+		AppendShaders(text, flight.shaders);
+	}
+}
+
+// To stderr and <dir>/psm_guard.report; `learn` to the learned deny list.
+void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>& learn) {
+	char line[96];
 	WriteAll(2, text);
-	if (!s.dir.empty()) {
-		::mkdir(s.dir.c_str(), 0755);
-		if (const int fd = ::open((s.dir + "/psm_guard.report").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
-			std::snprintf(line, sizeof(line), "--- pid %d uptime_ns %llu\n", getpid(),
-			              static_cast<unsigned long long>(NowNs()));
-			WriteAll(fd, line + text);
-			::close(fd);
+	if (s.dir.empty()) return;
+	::mkdir(s.dir.c_str(), 0755);
+	if (const int fd = ::open((s.dir + "/psm_guard.report").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
+		std::snprintf(line, sizeof(line), "--- pid %d uptime_ns %llu\n", getpid(), static_cast<unsigned long long>(NowNs()));
+		WriteAll(fd, line + text);
+		::close(fd);
+	}
+	if (learn.empty()) return;
+	if (const int fd = ::open(DenyPath(s).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
+		std::string list;
+		for (const auto hash: learn) {
+			std::snprintf(line, sizeof(line), "%016llx\n", static_cast<unsigned long long>(hash));
+			list += line;
 		}
-		if (learn) {
-			if (const int fd = ::open(DenyPath(s).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
-				std::string list;
-				for (const auto hash: hashes) {
-					std::snprintf(line, sizeof(line), "%016llx\n", static_cast<unsigned long long>(hash));
-					list += line;
-				}
-				WriteAll(fd, list);
-				::close(fd);
+		WriteAll(fd, list);
+		::close(fd);
+	}
+	s.stats.learned += learn.size();
+}
+
+// The lock is held and released. Reports every error seen and everything in flight, learns the shaders of the
+// buffers AT FAULT (never a victim's: it was only in the way), and leaves with 86.
+void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
+	s.exiting = true;
+	std::string           text;
+	char                  line[400];
+	std::vector<uint64_t> suspects;
+	size_t                at_fault = 0;
+	std::snprintf(line, sizeof(line), "[psm] guard: GPU error, stopping (no retry); %zu buffer(s) failed; in flight %zu\n",
+	              s.faults.size(), s.in_flight.size());
+	text += line;
+	for (const auto& fault: s.faults) {
+		std::snprintf(line, sizeof(line), "[psm] guard:   %s: %s #%llu: %s (code %d)\n", fault.victim ? "victim" : "AT FAULT",
+		              fault.label.c_str(), static_cast<unsigned long long>(fault.id), fault.text.c_str(), fault.code);
+		text += line;
+		for (const auto& [label, state]: fault.encoders) {
+			if (state == 1) continue;
+			std::snprintf(line, sizeof(line), "[psm] guard:     encoder '%s' %s\n", label.c_str(), EncoderState(state));
+			text += line;
+		}
+		AppendShaders(text, fault.shaders);
+		if (!fault.victim) {
+			at_fault++;
+			for (const auto hash: fault.shaders) {
+				if (std::ranges::find(suspects, hash) == suspects.end()) suspects.push_back(hash);
 			}
-			s.stats.learned += hashes.size();
-			return hashes.size();
 		}
 	}
-	return 0;
+	AppendInFlight(s, text, now);
+	// More than 8 would deny half a frame; none: the buffer at fault held no guest shader (uploads) or never reported.
+	const bool learn = !suspects.empty() && suspects.size() <= 8;
+	if (at_fault == 0) {
+		text += "[psm] guard: suspect unknown: only victims reported; nothing is denied (see what was in flight)\n";
+	} else {
+		std::snprintf(line, sizeof(line), "[psm] guard: suspected: %zu shader(s) of the buffer(s) at fault%s\n", suspects.size(),
+		              learn ? " (denied from the next start)" : suspects.empty() ? " (it held none of the game's)" : " (too many to deny)");
+		text += line;
+	}
+	WriteReport(s, text, learn ? suspects : std::vector<uint64_t> {});
+	lock.unlock();
+	Leave(86);
+}
+
+// A command buffer came back with an error (any handler, once per buffer; the lock is held, and released when the
+// guard leaves). Returns the ErrorVerdict + 1 of that buffer.
+int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now, int code, bool oom, bool victim,
+         const std::string& text, std::vector<std::pair<std::string, int>> encoders, const char* who) {
+	const auto it = s.in_flight.find(id);
+	if (it != s.in_flight.end() && it->second.verdict != 0) return it->second.verdict; // another handler brought it
+	if (!s.enabled) return 1;
+	s.stats.errors++;
+	int verdict = 3;
+	if (oom) {
+		// Momentary (wired memory short): the buffer's work is lost. 32 a minute as kk-safe.
+		s.stats.oom++;
+		if (now - s.oom_window_ns > 60000 * Ms) {
+			s.oom_window_ns = now;
+			s.oom_in_window = 0;
+		}
+		verdict = ++s.oom_in_window > 32 ? 3 : 2;
+	}
+	if (it != s.in_flight.end()) it->second.verdict = verdict;
+	if (verdict == 2 || s.exiting) return verdict;
+	g_stopped.store(true);
+	s.stalled       = false; // for good: AwaitRecovery says no
+	s.stats.stopped = true;
+	Fault fault;
+	fault.id       = id;
+	fault.victim   = victim;
+	fault.code     = code;
+	fault.text     = text;
+	fault.encoders = std::move(encoders);
+	fault.label    = it != s.in_flight.end() ? it->second.label : who;
+	if (it != s.in_flight.end()) fault.shaders = it->second.shaders;
+	s.faults.push_back(std::move(fault));
+	if (s.fault_ns == 0) s.fault_ns = now;
+	if (!victim) FinishFaults(s, lock, now); // the buffer at fault is known: no need to wait
+	return verdict;
 }
 
 void Step(uint64_t now) {
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
 	if (!s.enabled || s.exiting) return;
+	if (s.fault_ns != 0) { // only victims so far: the buffer at fault had its time to report
+		if (now - s.fault_ns >= s.fault_wait_ns) FinishFaults(s, lock, now);
+		return;
+	}
 	// The watchdog itself was not scheduled (debugger, SIGSTOP, starved machine): no verdict from a
 	// gap; the stall window starts again.
 	const bool gap = s.last_step_ns != 0 && now - s.last_step_ns > 1000 * Ms;
@@ -169,42 +308,10 @@ void Step(uint64_t now) {
 	}
 }
 
-void Complete(uint64_t id, uint64_t now, int error_code, bool oom) {
+void Complete(uint64_t id, uint64_t now) {
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
 	s.stats.completed++;
-	if (error_code != 0) {
-		s.stats.errors++;
-		bool fatal = true;
-		if (oom) {
-			// Momentary (wired memory short): the buffer's work is lost. 32 a minute as kk-safe.
-			s.stats.oom++;
-			if (now - s.oom_window_ns > 60000 * Ms) {
-				s.oom_window_ns = now;
-				s.oom_in_window = 0;
-			}
-			fatal = ++s.oom_in_window > 32;
-		}
-		if (fatal && s.enabled && !s.exiting) {
-			s.exiting = true;
-			g_stopped.store(true);
-			s.stats.stopped = true;
-			// The failed buffer is the culprit: report it as the oldest.
-			const auto it = s.in_flight.find(id);
-			if (it != s.in_flight.end() && it != s.in_flight.begin()) {
-				Flight own = std::move(it->second);
-				s.in_flight.erase(it);
-				s.in_flight.erase(s.in_flight.begin(), s.in_flight.end());
-				s.in_flight[id] = std::move(own);
-			}
-			char why[96];
-			std::snprintf(why, sizeof(why), "command buffer error %d, stopping (no retry)", error_code);
-			Report(s, why, 0);
-			lock.unlock();
-			Leave(86);
-			return;
-		}
-	}
 	s.in_flight.erase(id);
 	s.last_progress_ns = now;
 	if (s.stalled && !s.exiting) { // slow, not hung: it goes on (AwaitRecovery)
@@ -216,12 +323,26 @@ void Complete(uint64_t id, uint64_t now, int error_code, bool oom) {
 	}
 }
 
-uint64_t Commit(uint64_t now, bool side = false) {
+// An error of buffer `id` (0: one the guard does not know). Returns ErrorVerdict + 1.
+int Failed(uint64_t id, uint64_t now, int code, bool oom, bool victim, const std::string& text,
+           std::vector<std::pair<std::string, int>> encoders, const char* who) {
+	auto&            s = S();
+	std::unique_lock lock(s.mutex);
+	return Fail(s, lock, id, now, code, oom, victim, text, std::move(encoders), who);
+}
+
+bool IsVictim(const std::string& text) {
+	return text.find("InnocentVictim") != std::string::npos || text.find("victim of GPU") != std::string::npos;
+}
+
+uint64_t Commit(uint64_t now, bool side = false, const void* key = nullptr, const char* label = nullptr) {
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
 	const auto      id = s.next_id++;
 	auto&           flight = s.in_flight[id];
 	flight.commit_ns       = now;
+	flight.key             = key;
+	flight.label           = label != nullptr ? label : side ? "side buffer (uploads, dumps: no guest shader)" : "frame";
 	if (!side) { // a side buffer holds none of the draws noted: they stay for the recorded one
 		flight.shaders = std::move(s.open_shaders);
 		s.open_shaders.clear();
@@ -372,18 +493,54 @@ Stats GetStats() noexcept {
 	return out;
 }
 
+bool Fatal(const char* why) noexcept {
+	auto&            s = S();
+	std::unique_lock lock(s.mutex);
+	if (!s.enabled || s.exiting) return s.exiting;
+	if (s.fault_ns != 0) { // an error is being reported already
+		FinishFaults(s, lock, NowNs());
+		return true;
+	}
+	s.exiting = true;
+	g_stopped.store(true);
+	const auto now   = NowNs();
+	const auto since = s.in_flight.empty() ? now : std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
+	Report(s, why, now > since ? (now - since) / Ms : 0);
+	lock.unlock();
+	Leave(88);
+	return true;
+}
+
 void SetExitForTest(ExitFn fn) noexcept { g_exit.store(fn); }
 void StepForTest(uint64_t now_ns) noexcept { Step(now_ns); }
 uint64_t NoteCommitForTest(uint64_t now_ns) noexcept { return Commit(now_ns); }
 uint64_t NoteSideCommitForTest(uint64_t now_ns) noexcept { return Commit(now_ns, true); }
 void NoteCompleteForTest(uint64_t id, uint64_t now_ns, int error_code) noexcept {
-	Complete(id, now_ns, error_code, error_code == static_cast<int>(MTLCommandBufferErrorOutOfMemory));
+	if (error_code == 0) {
+		Complete(id, now_ns);
+		return;
+	}
+	const bool oom = error_code == static_cast<int>(MTLCommandBufferErrorOutOfMemory);
+	if (Failed(id, now_ns, error_code, oom, false, "error", {}, "test") == 2) Complete(id, now_ns);
 }
+int NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* description, const char* encoder, int encoder_state) noexcept {
+	const std::string text = description != nullptr ? description : "";
+	std::vector<std::pair<std::string, int>> encoders;
+	if (encoder != nullptr) encoders.emplace_back(encoder, encoder_state);
+	const bool oom     = code == static_cast<int>(MTLCommandBufferErrorOutOfMemory);
+	const int  verdict = Failed(id, now_ns, code, oom, IsVictim(text), text, std::move(encoders), "test");
+	if (verdict == 2) Complete(id, now_ns);
+	return verdict - 1;
+}
+uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept { return Commit(now_ns, true, nullptr, label); }
 void ResetForTest(const char* dir) noexcept {
 	auto& s = S();
 	{
 		std::lock_guard lock(s.mutex);
 		s.in_flight.clear();
+		s.faults.clear();
+		s.fault_ns = 0;
+		s.stalled = false;
 		s.open_shaders.clear();
 		s.next_id = 1;
 		s.last_progress_ns = s.last_step_ns = s.oom_window_ns = 0;
@@ -428,18 +585,38 @@ void Init(id<MTLDevice> device) {
 	});
 }
 
-bool Watch(id<MTLCommandBuffer> cb, bool side) {
+ErrorVerdict OnError(id<MTLCommandBuffer> done, const char* who) {
+	if (!g_on.load(std::memory_order_relaxed)) return ErrorVerdict::NotGuarded;
+	NSError*          error = done.error;
+	const std::string text  = error != nil && error.localizedDescription != nil ? error.localizedDescription.UTF8String : "status error";
+	const int         code  = error != nil ? static_cast<int>(error.code) : -1;
+	std::vector<std::pair<std::string, int>> encoders;
+	NSArray<id<MTLCommandBufferEncoderInfo>>* infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+	for (id<MTLCommandBufferEncoderInfo> info in infos) {
+		encoders.emplace_back(info.label != nil ? info.label.UTF8String : "", static_cast<int>(info.errorState));
+	}
+	uint64_t id = 0;
+	{
+		auto&           s = S();
+		std::lock_guard lock(s.mutex);
+		for (const auto& [flight_id, flight]: s.in_flight) {
+			if (flight.key == (__bridge const void*)done) id = flight_id;
+		}
+	}
+	const int verdict = Failed(id, NowNs(), code, error != nil && error.code == MTLCommandBufferErrorOutOfMemory, IsVictim(text), text,
+	                           std::move(encoders), who);
+	return static_cast<ErrorVerdict>(verdict - 1);
+}
+
+bool Watch(id<MTLCommandBuffer> cb, bool side, const char* label) {
 	if (!side) ResetWork();
 	if (!MaySubmit()) return false;
-	const auto flight = Commit(NowNs(), side);
+	const auto flight = Commit(NowNs(), side, (__bridge const void*)cb, label);
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		const bool error = done.status == MTLCommandBufferStatusError || done.error != nil;
-		const int  code  = error ? (done.error != nil && done.error.code != 0 ? static_cast<int>(done.error.code) : -1) : 0;
-		if (error) {
-			std::fprintf(stderr, "[psm] guard: command buffer error: %s\n",
-			             done.error != nil ? done.error.localizedDescription.UTF8String : "status error");
-		}
-		Complete(flight, NowNs(), code, error && done.error.code == MTLCommandBufferErrorOutOfMemory);
+		// The handlers before this one (psm_sync, psm_device) bring an error through the same door: once a buffer.
+		if (error && OnError(done, "guard") == ErrorVerdict::Fatal) return; // it stays in flight for the report
+		Complete(flight, NowNs());
 	}];
 	return true;
 }

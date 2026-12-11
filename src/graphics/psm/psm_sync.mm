@@ -2,6 +2,8 @@
 
 #include "graphics/psm/psm_sync.h"
 
+#include "graphics/psm/psm_guard.h"
+
 #include "common/guestAddress.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
@@ -351,6 +353,14 @@ void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
 			PSM_LOG("gpu:   encoder '%s' state %ld",
 			        info.label != nil ? info.label.UTF8String : "", static_cast<long>(info.errorState));
 		}
+	}
+	// With the guard every error goes through its one door (psm_guard.h): it keeps the out-of-memory allowance,
+	// writes what was in flight and which buffer was at fault, learns the deny entry and leaves the process itself.
+	// Leaving here first (rc 70) left no report and no deny entry (a GPU recovery in a laptop run, 2026-12-11).
+	switch (Guard::OnError(cb, "frame (sync)")) {
+		case Guard::ErrorVerdict::Tolerated: return;
+		case Guard::ErrorVerdict::Fatal: s.lost.store(true); return;
+		case Guard::ErrorVerdict::NotGuarded: break;
 	}
 	// Out of memory is momentary (the machine is short of wired memory): the work of that buffer is
 	// lost, a frame glitches. KosmicKrisp's guard tolerates the same, 32 of them a minute.

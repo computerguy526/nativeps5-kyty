@@ -135,6 +135,7 @@ void StartWatchdog() {
 				             static_cast<long long>(limit_ms),
 				             static_cast<unsigned long long>(committed),
 				             static_cast<unsigned long long>(completed));
+				(void)Guard::Fatal("the renderer's watchdog: no command buffer completed"); // report + deny entry, 88
 				_exit(87);
 			}
 		}
@@ -468,11 +469,13 @@ void AttachCompletion(id<MTLCommandBuffer> cb) {
 		if (done.status == MTLCommandBufferStatusError || done.error != nil) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
 			             done.error != nil ? done.error.description.UTF8String : "status error");
-			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does).
+			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does). With the guard its door
+			// decides (once a buffer, whichever handler comes first) and the guard leaves the process with its report.
 			static std::atomic<uint32_t> oom_count {0};
 			static std::atomic<uint64_t> oom_window_ns {0};
-			bool                         fatal = true;
-			if (done.error != nil && done.error.code == MTLCommandBufferErrorOutOfMemory) {
+			const auto                   verdict = Guard::OnError(done, "frame (device)");
+			bool                         fatal   = verdict == Guard::ErrorVerdict::NotGuarded;
+			if (fatal && done.error != nil && done.error.code == MTLCommandBufferErrorOutOfMemory) {
 				const auto now = NowNs();
 				if (now - oom_window_ns.load() > 60ull * 1000000000ull) {
 					oom_window_ns.store(now);
@@ -619,6 +622,7 @@ uint64_t UnsupportedTotal() noexcept { return g_unsupported_total.load(std::memo
 
 void FatalGpu(const char* why) {
 	std::fprintf(stderr, "[psm] fatal: %s\n", why);
+	(void)Guard::Fatal(why); // with a guard: its report of what was in flight, the deny entry, exit 88
 	_exit(70);
 }
 

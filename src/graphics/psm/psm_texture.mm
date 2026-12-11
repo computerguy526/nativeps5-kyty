@@ -623,7 +623,7 @@ void FlushPending(bool signal) {
 		}
 		in_flight->fetch_sub(1, std::memory_order_release);
 	}];
-	(void)Guard::Watch(cb, true); // watched; committed even when stopped (its handler releases waiters)
+	(void)Guard::Watch(cb, true, "psm uploads (detile kernels, no guest shader)"); // committed even when stopped (its handler releases waiters)
 	[cb commit];
 	while (!g.sent.empty() && !g.sent.front().busy->load(std::memory_order_acquire)) {
 		g.sent.pop_front();
