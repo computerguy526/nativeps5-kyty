@@ -11,10 +11,18 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
+
+namespace Common { // (shaderStaticKey.cpp's checks)
+void DbgExitIfHandler(const char* expr, const char*, int line) {
+	std::fprintf(stderr, "exit if %s (%d)\n", expr, line);
+	std::abort();
+}
+} // namespace Common
 
 using namespace Libs::Graphics;
 using namespace Libs::Graphics::Psm;
@@ -275,7 +283,12 @@ int main(int argc, char** argv) {
 		std::ifstream        in(argv[3], std::ios::binary);
 		std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};
 		PipelineList::File   file;
-		return Load(argv[2], live) && PipelineList::Decode(bytes, file) ? Why(live, file) : 1;
+		PipelineList::Resolved none;
+		if (!Load(argv[2], live) || !PipelineList::Decode(bytes, file)) {
+			return 1;
+		}
+		MatchDraws(file, none);
+		return Why(live, file);
 	}
 	if (command == "convert" && argc > 3) {
 		Records out;
@@ -288,7 +301,9 @@ int main(int argc, char** argv) {
 				std::fprintf(stderr, "%s: %s\n", argv[i], error.c_str());
 				return 1;
 			}
-			ListStats stats;
+			ListStats              stats;
+			PipelineList::Resolved none;
+			MatchDraws(file, none);
 			FromPipelineList(file, out, stats);
 			std::printf("%s %s: %" PRIu64 " permutations -> %" PRIu64 " shaders; %" PRIu64 " pipelines -> %" PRIu64 " (%" PRIu64
 			            " equal once converted, %" PRIu64 " rect lists); not converted: %" PRIu64 " unresolved, %" PRIu64

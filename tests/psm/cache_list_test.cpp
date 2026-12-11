@@ -1,6 +1,7 @@
 // psm-src: src/graphics/psm/psm_cache.cpp
 // psm-src: src/graphics/psm/psm_cache_list.cpp
 // psm-src: src/graphics/host_gpu/renderer/pipeline/pipelineList.cpp
+// psm-src: src/graphics/shader/shaderStaticKey.cpp
 // psm-flags: -DXXH_INLINE_ALL -Wno-invalid-offsetof /opt/homebrew/lib/libzstd.a
 // The Vulkan renderer's pipeline lists as records of this renderer (psm_cache_list.h): synthetic
 // lists.
@@ -8,17 +9,35 @@
 #include "graphics/psm/psm_cache_list.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/shaderCompiler.h"
 #include "psm_test.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
 
 namespace Libs::Graphics::Psm {
 bool FormatIsInteger(uint32_t f) {
-	return f == 53 || f == 73; // (psm_pipeline.mm's, without Metal)
+	switch (f) { // (psm_pipeline.mm's, without Metal)
+		case 53:
+		case 54:
+		case 73:
+		case 103:
+		case 123:
+		case 124: return true;
+		default: return false;
+	}
 }
 } // namespace Libs::Graphics::Psm
+
+namespace Common { // (shaderStaticKey.cpp's checks)
+void DbgExitIfHandler(const char* expr, const char*, int line) {
+	std::fprintf(stderr, "exit if %s (%d)\n", expr, line);
+	std::abort();
+}
+} // namespace Common
 
 using namespace Libs::Graphics;
 using namespace Libs::Graphics::Psm;
@@ -298,8 +317,9 @@ PipelineList::File PixelList(const std::vector<uint32_t>& targets, uint32_t mask
 	info.interpolator_settings[0] = 7;
 	info.interpolator_settings[1] = 8;
 	info.target_shader_mask       = mask;
-	f.shaders[1].input_info       = Bytes(info);
-	f.shaders[1].static_state     = {0, 2, 32, 5, 0xe4e4e4e4u, 0xe4e4e4e4u, 7, 8};
+	for (auto& mode: info.target_output_mode) mode = 9; // (four floats)
+	f.shaders[1].input_info = Bytes(info);
+	BuildStageStaticKey(info, f.shaders[1].static_state);
 	auto vk   = Vk {};
 	vk.colors = targets;
 	vk.blends.assign(targets.size(), {0, 0, 0, 0, 0, 0, 0, 1}); // (writes red)
@@ -312,10 +332,18 @@ const PipelineList::Shader& PixelOf(const PipelineList::File& f, size_t pipeline
 	return f.shaders[f.permutations[f.pipelines[pipeline].stages[1].permutation].shader];
 }
 
-Prospero::ColorComponentMapping MappingOf(const PipelineList::Shader& shader, uint32_t i) {
+// The inputs of a pixel stage, which its key agrees with.
+ShaderPixelInputInfo InfoOf(const PipelineList::Shader& shader) {
 	ShaderPixelInputInfo info;
 	std::memcpy(static_cast<void*>(&info), shader.input_info.data(), sizeof(info));
-	return info.target_export_mapping[i];
+	std::vector<uint32_t> key;
+	BuildStageStaticKey(info, key);
+	PSM_CHECK(key == shader.static_state);
+	return info;
+}
+
+Prospero::ColorComponentMapping MappingOf(const PipelineList::Shader& shader, uint32_t i) {
+	return InfoOf(shader).target_export_mapping[i];
 }
 
 } // namespace
@@ -334,10 +362,9 @@ PSM_TEST(blue_first_targets_are_red_first_here) {
 		PSM_EQ(stats.shaders, 1u);
 		PSM_EQ(stats.permutations, 1u);
 		PSM_EQ(stats.pipelines, 1u);
-		PSM_CHECK(PixelOf(f, 0).static_state == (std::vector<uint32_t> {0, 2, 32, 5, 0xe4e4c6e4u, 0xe4e4e4e4u, 7, 8}));
 		PSM_CHECK(MappingOf(PixelOf(f, 0), 0).IsIdentity());
 		PSM_CHECK(MappingOf(PixelOf(f, 0), 1) == Prospero::ColorMappingBgra);
-		PSM_CHECK(f.shaders[1].static_state[4] == 0xe4e4e4e4u); // the list's own stays
+		PSM_CHECK(MappingOf(f.shaders[1], 1).IsIdentity()); // the list's own stays
 		// The resolved side is in step.
 		PSM_EQ(r.sources.size(), f.shaders.size());
 		PSM_EQ(r.usable.size(), f.shaders.size());
@@ -382,7 +409,29 @@ PSM_TEST(a_swapped_export_follows_the_shader_mask) {
 	PSM_EQ(MatchDraws(f, r).pipelines, 0u);
 	f = PixelList({37, 44}, 0xf0u);
 	PSM_EQ(MatchDraws(f, r).pipelines, 1u);
-	PSM_EQ(PixelOf(f, 0).static_state[4], 0xe4e4e4c6u);
+	PSM_CHECK(MappingOf(PixelOf(f, 0), 0) == Prospero::ColorMappingBgra);
+}
+
+// Metal refuses a pipeline whose pixel stage writes floats to an integer target.
+PSM_TEST(integer_targets_take_integer_outputs) {
+	for (const auto& [vk, mode]: {std::pair {98u, 7}, {99u, 10}, {101u, 7}, {107u, 7}, {108u, 10}, {100u, 9}, {109u, 9}}) {
+		auto                   f = PixelList({vk, 37});
+		PipelineList::Resolved r;
+		PSM_EQ(MatchDraws(f, r).pipelines, mode == 9 ? 0u : 1u);
+		PSM_EQ(int(InfoOf(PixelOf(f, 0)).target_output_mode[0]), mode);
+		PSM_EQ(int(InfoOf(PixelOf(f, 0)).target_output_mode[1]), 9);
+	}
+}
+
+// An export that is off has neither.
+PSM_TEST(an_export_that_is_off_keeps_its_form) {
+	auto f    = PixelList({44});
+	auto info = InfoOf(f.shaders[1]);
+	info.target_output_mode[0] = 0;
+	f.shaders[1].input_info    = Bytes(info);
+	BuildStageStaticKey(info, f.shaders[1].static_state);
+	PipelineList::Resolved r;
+	PSM_EQ(MatchDraws(f, r).pipelines, 0u);
 }
 
 // A key or input info of another layout is left as it is.
@@ -391,7 +440,7 @@ PSM_TEST(a_pixel_stage_of_another_layout_is_left) {
 		auto f = PixelList({44});
 		if (broken == 0) f.shaders[1].static_state = {0, 99};
 		if (broken == 1) f.shaders[1].input_info.resize(16);
-		if (broken == 2) f.shaders[1].static_state[4] = 0x12345678u;
+		if (broken == 2) f.shaders[1].static_state[4]++;
 		PipelineList::Resolved r;
 		PSM_EQ(MatchDraws(f, r).pipelines, 0u);
 	}
