@@ -781,6 +781,7 @@ if(APPLE)
 		"${KYTY_SOURCE_DIR}/keel/diag/threads.cpp"
 		"${KYTY_SOURCE_DIR}/keel/diag/runtime.cpp")
 	target_include_directories(keel_diag PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/diag")
+	target_compile_options(keel_diag PRIVATE -fexceptions) # watchdog.cpp uses try/catch; the project default is -fno-exceptions
 	foreach(keel_test KeelCfgTests KeelThreadsTests KeelDiagTests)
 		string(TOLOWER "${keel_test}" keel_target)
 		add_executable(${keel_target} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/${keel_test}.cpp")
