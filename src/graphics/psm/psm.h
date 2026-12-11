@@ -71,6 +71,8 @@ inline const double g_ns_per_tick = NsPerTick();
 struct Counters {
 	std::atomic<uint64_t> commits {0}, waits {0}, render_passes {0}, compute_encoders {0},
 	    blit_encoders {0}, presents {0}, gpu_ns {0};
+	std::atomic<uint64_t> gpu_busy_ns {0}; // since the start; command buffers that ran at the same time count once
+	std::atomic<uint64_t> picture {0};     // the last one shown, width << 32 | height
 };
 Counters& GetCounters() noexcept;
 

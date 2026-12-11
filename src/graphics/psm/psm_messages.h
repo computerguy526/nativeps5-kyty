@@ -21,8 +21,9 @@ struct View {
 	SceneSkip::PanelText panel[SceneSkip::kPanelMaxLines] {};
 	size_t               panel_lines = 0;
 	float                panel_alpha = 0;
-	char                 speed[2][96] {}; // the performance overlay (F2), top right; empty: off
+	char                 speed[5][96] {}; // the performance overlay (F2), top right; empty: off
 	char                 trophy[2][96] {}; // an unlocked trophy, below it; empty: none
+	const void*          trophy_icon = nullptr; // its picture (an NSImage that somebody else keeps)
 	char                 dialog[2][96] {}; // a window of the system's that the game waits for, in the middle; empty: none
 };
 
@@ -30,32 +31,43 @@ struct View {
 // game waits until it is. seconds: a clock that only goes on.
 void DialogView(View& view, double seconds);
 
-// The performance overlay's numbers: feed it the presented frames, it gives the rate of the last
-// half second or more.
+// The performance overlay's numbers: feed it the presented frames and the time the GPU was busy, it gives those of
+// the last half second or more.
 class Speed {
 public:
-	// seconds: a clock that only goes on. True: `fps` is new.
-	bool Update(uint64_t presents, double seconds) {
+	// seconds: a clock that only goes on. True: they are new.
+	bool Update(uint64_t presents, double seconds, uint64_t gpu_ns = 0) {
 		if (m_since < 0) {
 			m_presents = presents;
+			m_gpu_ns   = gpu_ns;
 			m_since    = seconds;
 			return false;
 		}
 		if (seconds - m_since < 0.5) {
 			return false;
 		}
-		fps        = static_cast<double>(presents - m_presents) / (seconds - m_since);
-		m_presents = presents;
-		m_since    = seconds;
+		const auto frames = static_cast<double>(presents - m_presents);
+		fps               = frames / (seconds - m_since);
+		gpu_ms            = frames > 0 ? static_cast<double>(gpu_ns - m_gpu_ns) / 1e6 / frames : 0;
+		m_presents        = presents;
+		m_gpu_ns          = gpu_ns;
+		m_since           = seconds;
 		return true;
 	}
 	void   Reset() { m_since = -1; }
-	double fps = 0;
+	double fps = 0, gpu_ms = 0; // frames a second; of the GPU for one
 
 private:
-	uint64_t m_presents = 0;
+	uint64_t m_presents = 0, m_gpu_ns = 0;
 	double   m_since    = -1;
 };
+
+// The overlay's text. memory: bytes, of `limit` (0: none); picture, window: width << 32 | height.
+struct Numbers {
+	double   fps = 0, gpu_ms = 0;
+	uint64_t memory = 0, limit = 0, picture = 0, window = 0;
+};
+void SpeedText(View& view, const Numbers& numbers, bool details);
 
 // Every flip (any thread): starts the messages once a key that can show one is on.
 void FrameEnd();

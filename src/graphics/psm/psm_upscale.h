@@ -38,6 +38,8 @@ namespace Libs::Graphics::Psm::Upscale {
 // Reads the words and, when one is set, hooks the dispatches (psm_compute.h SetDispatchHook) and
 // the image bindings of draws (psm_bind.h SetImageHook).
 void Init();
+// After each frame: the mode the menu asked for meanwhile (MetalFx::SetUpscaleMode).
+void FrameEnd();
 
 // psm_draw, before it resolves the pixel stage's resources (they read what this made).
 [[nodiscard]] bool DrawActive() noexcept;

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mach/mach.h>
 #include <mutex>
 #include <span>
 #include <string>
@@ -35,6 +36,9 @@ struct State {
 	std::mutex        mutex; // the trophy
 	std::string       trophy;
 	double            trophy_until = 0;
+	int32_t           trophy_grade = 0;
+	uint64_t          trophy_number = 0;
+	NSData*           trophy_png = nil;
 };
 State& S() {
 	static auto* state = new State;
@@ -61,19 +65,21 @@ NSColor* Colour(SceneSkip::PanelKind kind) {
 }
 
 // A box of text lines; the first one is at the top.
-CALayer* Box(NSArray<NSAttributedString*>* lines, CGFloat pad, CGFloat scale, float alpha) {
+// icon: a picture in front of them, as high as they are.
+CALayer* Box(NSArray<NSAttributedString*>* lines, CGFloat pad, CGFloat scale, float alpha, NSImage* icon = nil) {
 	CGFloat w = 0, h = 2 * pad;
 	for (NSAttributedString* line in lines) {
 		w = std::max(w, std::ceil(line.size.width));
 		h += std::ceil(line.size.height);
 	}
+	const CGFloat picture = icon != nil ? h - 2 * pad : 0, left = pad + (icon != nil ? picture + pad : 0);
 	auto* box           = [CALayer layer];
 	box.name            = Name;
 	box.zPosition       = 1001;
 	box.cornerRadius    = 8;
 	box.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.09 alpha:0.9].CGColor;
 	box.opacity         = alpha;
-	box.bounds          = CGRectMake(0, 0, w + 2 * pad, h);
+	box.bounds          = CGRectMake(0, 0, left + w + pad, h);
 	box.anchorPoint     = CGPointMake(0, 0);
 	CGFloat y           = h - pad;
 	for (NSAttributedString* line in lines) {
@@ -81,8 +87,15 @@ CALayer* Box(NSArray<NSAttributedString*>* lines, CGFloat pad, CGFloat scale, fl
 		text.contentsScale = scale;
 		text.string        = line;
 		y -= std::ceil(line.size.height);
-		text.frame = CGRectMake(pad, y, w + 1, std::ceil(line.size.height));
+		text.frame = CGRectMake(left, y, w + 1, std::ceil(line.size.height));
 		[box addSublayer:text];
+	}
+	if (icon != nil) {
+		auto* layer           = [CALayer layer];
+		layer.contents        = icon;
+		layer.contentsGravity = kCAGravityResizeAspect;
+		layer.frame           = CGRectMake(pad, pad, picture, picture);
+		[box addSublayer:layer];
 	}
 	return box;
 }
@@ -94,6 +107,13 @@ NSAttributedString* Line(const char* text, CGFloat size, NSColor* colour) {
 		                                       NSFontAttributeName : [NSFont systemFontOfSize:size],
 		                                       NSForegroundColorAttributeName : colour
 	                                       }];
+}
+
+// The process's memory, as the memory guard counts it.
+uint64_t Footprint() {
+	task_vm_info_data_t    info {};
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS ? info.phys_footprint : 0;
 }
 
 void Tick() {
@@ -114,21 +134,37 @@ void Tick() {
 	auto&         state = S();
 	static Speed  speed;
 	if (state.speed.load(std::memory_order_relaxed)) {
-		(void)speed.Update(GetCounters().presents.load(std::memory_order_relaxed), Now());
-		std::snprintf(view.speed[0], sizeof(view.speed[0]), "%.1f fps", speed.fps);
-		if (state.details.load(std::memory_order_relaxed) && speed.fps > 0) {
-			std::snprintf(view.speed[1], sizeof(view.speed[1]), "%.1f ms a frame, direct Metal", 1000.0 / speed.fps);
-		}
+		const auto& counters = GetCounters();
+		(void)speed.Update(counters.presents.load(std::memory_order_relaxed), Now(), counters.gpu_busy_ns.load(std::memory_order_relaxed));
+		static const auto limit = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_SELF_MEM_LIMIT_MB", 0), 0)) << 20u;
+		Numbers           numbers;
+		numbers.fps     = speed.fps;
+		numbers.gpu_ms  = speed.gpu_ms;
+		numbers.memory  = Footprint();
+		numbers.limit   = limit;
+		numbers.picture = counters.picture.load(std::memory_order_relaxed);
+		numbers.window  = static_cast<uint64_t>(over.drawableSize.width) << 32u | static_cast<uint64_t>(over.drawableSize.height);
+		SpeedText(view, numbers, state.details.load(std::memory_order_relaxed));
 	} else {
 		speed.Reset();
 	}
+	static NSImage* icon    = nil; // of the trophy with this number
+	static uint64_t icon_of = 0;
 	{
 		std::scoped_lock lock(state.mutex);
 		if (!state.trophy.empty() && Now() < state.trophy_until) {
-			std::snprintf(view.trophy[0], sizeof(view.trophy[0]), "Trophy earned");
+			static constexpr const char* grades[] = {"Trophy earned", "Platinum trophy earned", "Gold trophy earned", "Silver trophy earned",
+			                                         "Bronze trophy earned"};
+			const auto grade = state.trophy_grade > 0 && state.trophy_grade < 5 ? state.trophy_grade : 0;
+			std::snprintf(view.trophy[0], sizeof(view.trophy[0]), "%s", grades[grade]);
 			std::snprintf(view.trophy[1], sizeof(view.trophy[1]), "%s", state.trophy.c_str());
+			if (std::exchange(icon_of, state.trophy_number) != state.trophy_number) {
+				icon = state.trophy_png != nil ? [[NSImage alloc] initWithData:state.trophy_png] : nil;
+			}
+			view.trophy_icon = (__bridge const void*)icon;
 		} else {
 			state.trophy.clear();
+			state.trophy_png = nil;
 		}
 	}
 	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0 || view.dialog[0][0] != 0;
@@ -139,6 +175,29 @@ void Tick() {
 }
 
 } // namespace
+
+void SpeedText(View& view, const Numbers& n, bool details) {
+	auto& out = view.speed;
+	if (!(n.fps > 0)) {
+		std::snprintf(out[0], sizeof(out[0]), "Waiting for frames");
+		return;
+	}
+	std::snprintf(out[0], sizeof(out[0]), "%.1f fps   %.1f ms", n.fps, 1000.0 / n.fps);
+	if (!details) {
+		return;
+	}
+	std::snprintf(out[1], sizeof(out[1]), "GPU %.1f ms a frame, busy %.0f %%", n.gpu_ms, std::min(n.gpu_ms * n.fps / 10.0, 100.0));
+	const auto gb = [](uint64_t bytes) { return static_cast<double>(bytes) / 1073741824.0; };
+	if (n.limit != 0) {
+		std::snprintf(out[2], sizeof(out[2]), "Memory %.1f of %.1f GB", gb(n.memory), gb(n.limit));
+	} else {
+		std::snprintf(out[2], sizeof(out[2]), "Memory %.1f GB", gb(n.memory));
+	}
+	const auto w = [](uint64_t size) { return static_cast<unsigned>(size >> 32u); };
+	const auto h = [](uint64_t size) { return static_cast<unsigned>(size & 0xffffffffu); };
+	std::snprintf(out[3], sizeof(out[3]), "Picture %ux%u, window %ux%u", w(n.picture), h(n.picture), w(n.window), h(n.window));
+	std::snprintf(out[4], sizeof(out[4]), "Direct Metal");
+}
 
 void DialogView(View& view, double seconds) {
 	namespace Dialogs = Libs::Dialog::SystemDialog;
@@ -199,15 +258,19 @@ void Show(CALayer* root, const View& view) {
 		[root addSublayer:box];
 	}
 	CGFloat top = size.height - 16 * f; // top right, one below the other
-	for (const auto& [lines_of, colour]: {std::pair {view.speed, NSColor.whiteColor}, std::pair {view.trophy, NSColor.whiteColor}}) {
-		if (lines_of[0][0] == 0) {
+	struct Part {
+		std::span<const char[96]> text;
+		const void*               icon;
+	};
+	for (const auto& part: {Part {view.speed, nullptr}, Part {view.trophy, view.trophy_icon}}) {
+		if (part.text[0][0] == 0) {
 			continue;
 		}
-		auto* lines = [NSMutableArray arrayWithObject:Line(lines_of[0], 18 * f, colour)];
-		if (lines_of[1][0] != 0) {
-			[lines addObject:Line(lines_of[1], 15 * f, Colour(SceneSkip::PanelKind::Heading))];
+		auto* lines = [NSMutableArray arrayWithObject:Line(part.text[0], 18 * f, NSColor.whiteColor)];
+		for (size_t i = 1; i < part.text.size() && part.text[i][0] != 0; i++) {
+			[lines addObject:Line(part.text[i], 15 * f, Colour(SceneSkip::PanelKind::Heading))];
 		}
-		auto* box    = Box(lines, 10 * f, scale, 1.0f);
+		auto* box    = Box(lines, 10 * f, scale, 1.0f, (__bridge NSImage*)part.icon);
 		box.position = CGPointMake(size.width - box.bounds.size.width - 16 * f, top - box.bounds.size.height);
 		top          = box.position.y - 8 * f;
 		[root addSublayer:box];
@@ -275,12 +338,15 @@ void TogglePerformanceOverlayDetails() noexcept {
 	Psm::Messages::Start();
 }
 
-void NotifyTrophyUnlocked(std::string_view name, int32_t /*grade*/, std::span<const std::byte> /*icon*/) {
+void NotifyTrophyUnlocked(std::string_view name, int32_t grade, std::span<const std::byte> icon) {
 	{
 		auto&            s = Psm::Messages::S();
 		std::scoped_lock lock(s.mutex);
 		s.trophy       = name;
 		s.trophy_until = Psm::Messages::Now() + Psm::Messages::TrophySeconds;
+		s.trophy_grade = grade;
+		s.trophy_png   = icon.empty() ? nil : [NSData dataWithBytes:icon.data() length:icon.size()];
+		s.trophy_number++;
 	}
 	Psm::Messages::Start();
 }
