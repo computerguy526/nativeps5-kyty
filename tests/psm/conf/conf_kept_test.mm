@@ -112,4 +112,7 @@ PSM_TEST(kept_next_to_gpu_writes) {
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
-int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
+int main(int argc, char** argv) {
+	setenv("NPS5_PSM_KEEP_SMALL", "1", 0); // the library reads it once
+	return Conf::RunMain(argc, argv, Body);
+}
