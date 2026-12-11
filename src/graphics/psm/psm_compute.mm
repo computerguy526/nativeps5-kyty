@@ -1,6 +1,7 @@
 // psm: compute dispatches (psm_compute.h).
 
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_ptrcap.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
@@ -1009,6 +1010,12 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		uint32_t push[ShaderRecompiler::IR::PushData::DwordCount] = {};
 		PackPush(bindings, push);
 		[encoder setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+	}
+	if (PtrCap::Capturing() && !gpu_counts) [[unlikely]] { // NPS5_PSM_PTRCAP (psm_ptrcap.h)
+		uint32_t capture_push[ShaderRecompiler::IR::PushData::DwordCount] = {};
+		if (module.refl.uses_push) PackPush(bindings, capture_push);
+		const uint32_t group[3] = {static_cast<uint32_t>(pipeline->group.width), static_cast<uint32_t>(pipeline->group.height), static_cast<uint32_t>(pipeline->group.depth)};
+		PtrCap::OnDispatch(module, bindings, counts, group, module.refl.uses_push ? capture_push : nullptr, ShaderRecompiler::IR::PushData::DwordCount);
 	}
 	if (module.refl.loop_words != 0) {
 		if (gpu_counts) {

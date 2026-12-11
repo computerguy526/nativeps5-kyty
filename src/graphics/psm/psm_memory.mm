@@ -18,6 +18,7 @@
 
 #include "common/guestAddress.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_ptrcap.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_writelog.h"
 
@@ -1847,6 +1848,7 @@ void ScanBdaFaults() {
 } // namespace
 
 void FrameEnd() {
+	PtrCap::OnFlip(); // NPS5_PSM_PTRCAP: no-op unless the word is set
 	g_flip.fetch_add(1, std::memory_order_relaxed);
 	{
 		const Guard lock(g_win_lock);
