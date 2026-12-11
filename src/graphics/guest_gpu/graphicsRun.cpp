@@ -96,6 +96,7 @@
 #include "compat/arm64/nps5Arm64Intrin.h" // nps5: _mm_pause
 #endif
 #if defined(KYTY_PSM)
+#include "graphics/psm/psm_runon.h"
 #include "graphics/psm/psm_stage.h"
 #endif
 
@@ -854,6 +855,27 @@ bool GuestGpu::HasRunnableComputeWork() {
 	}
 	return false;
 }
+
+#if defined(KYTY_PSM)
+bool GuestGpu::CanGoOn(uint64_t& progress) {
+	progress = m_progress;
+	Common::LockGuard lock(m_queue_mutex);
+	if (!m_commands.empty()) {
+		return true;
+	}
+	for (const auto& queue: m_queues) {
+		if (!queue.empty() &&
+		    Psm::CanRun({.waiting = true, .stopped = queue.front().blocked, .fenced = !FrameFencePassed(queue.front())})) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Psm::QueuesCanGoOn(uint64_t& progress) {
+	return g_gpu_thread && g_gpu_state != nullptr && g_gpu_state->CanGoOn(progress);
+}
+#endif
 
 // KYTY_FRAME_FENCE=0 lets a submission admitted after sceAgcSuspendPoint (bounded Done) start
 // while submissions admitted before that Done are still pending on other queues. By default the
@@ -2782,6 +2804,7 @@ void GuestGpu::ThreadRun(void* data) {
 				DrawRun::NoteForeignActivity("service command");
 			}
 			spin_deadline = 0;
+			gpu->m_progress++;
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
@@ -2850,6 +2873,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 		if (complete || submission.slice_progress) {
 			spin_deadline = 0;
+			gpu->m_progress++;
 		}
 #if defined(KYTY_PSM)
 		const uint64_t gpu_tick =

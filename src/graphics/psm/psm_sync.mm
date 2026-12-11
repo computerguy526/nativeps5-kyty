@@ -67,7 +67,7 @@ struct AtomicStats {
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
 	    loose_older {0}, loose_newest {0}, dispatches_held {0};
-	std::atomic<uint64_t> progress_waits {0}, progress_ns {0};
+	std::atomic<uint64_t> progress_waits {0}, progress_ns {0}, run_ons {0};
 	std::array<std::atomic<uint64_t>, N<VertexWhy>()> order_why {};
 };
 
@@ -680,6 +680,9 @@ void WaitProgress(uint32_t us) {
 		return s.completed.load(std::memory_order_relaxed) != done || s.lost.load();
 	});
 	lock.unlock();
+	if (s.lost.load()) { // (nothing will progress: whoever waits asks again at once, until the process has ended)
+		std::this_thread::sleep_for(std::chrono::microseconds(us));
+	}
 	s.stats.progress_waits.fetch_add(1, std::memory_order_relaxed);
 	s.stats.progress_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 }
@@ -792,6 +795,10 @@ void CommitBeforePass() {
 	// (Not Flush: this may be the draw stage, which must not run the command processor's operations.)
 	S().stats.flushes[static_cast<int>(FlushCause::Pass)].fetch_add(1, std::memory_order_relaxed);
 	(void)Commit(CauseName(FlushCause::Pass));
+}
+
+void NoteRunOn() noexcept {
+	S().stats.run_ons.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteFlushHeld() noexcept {
@@ -2361,6 +2368,7 @@ Stats GetStats() noexcept {
 	r.dispatches_held  = a.dispatches_held.load();
 	r.progress_waits   = a.progress_waits.load();
 	r.progress_ns      = a.progress_ns.load();
+	r.run_ons          = a.run_ons.load();
 	for (int i = 0; i < N<VertexWhy>(); i++) r.order_why[i] = a.order_why[i].load();
 	return r;
 }
@@ -2392,6 +2400,9 @@ int FormatStats(char* out, int size) {
 	}
 	if (const auto n = now.progress_waits - old.progress_waits; n != 0) {
 		add(" progress=%llu/%.2fms", static_cast<unsigned long long>(n), static_cast<double>(now.progress_ns - old.progress_ns) / 1e6);
+	}
+	if (const auto n = now.run_ons - old.run_ons; n != 0) {
+		add(" run-on=%llu", static_cast<unsigned long long>(n));
 	}
 	{
 		std::lock_guard lock(s.labels_mutex);
