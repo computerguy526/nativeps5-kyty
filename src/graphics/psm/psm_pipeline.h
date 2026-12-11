@@ -127,6 +127,9 @@ void ShutdownPipelines();
 id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const ShaderModule* vertex,
                                              const ShaderModule* fragment, int64_t wait_ms,
                                              PipelineState& state);
+// For a draw that does without it: nil until it is built, when nothing more urgent is (Jobs::Need::Spare). Nobody waits,
+// so it counts as built ahead when a draw first has it. The recording thread.
+id<MTLRenderPipelineState> SparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment);
 id<MTLDepthStencilState>   GetDepthStencilState(const DepthStencilKey& key);
 // Whether GetRenderPipeline has it without waiting (or for a list's, with Metal's cache on disk: within a
 // millisecond). The recording thread.

@@ -253,6 +253,14 @@ void PrintDone(const char* what, size_t built, size_t total) {
 	             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
 }
 
+// The first draws of later sessions need not wait for this list.
+void NoteListPrepared() {
+	auto& s = S();
+	if (!s.stop.load() && !s.prepared.empty()) {
+		std::ofstream(TitleFile(".prepared"), std::ios::trunc) << s.prepared << '\n';
+	}
+}
+
 // One less to wait for of what the first draw needs.
 void FirstLess() {
 	auto& s = S();
@@ -261,6 +269,9 @@ void FirstLess() {
 	}
 	if (s.hold != Hold::None) {
 		PrintDone("of what the first draw waits for", s.built.load(), s.first_total.load());
+	}
+	if (s.hold == Hold::All) {
+		NoteListPrepared(); // (what it does not wait for now it does not wait for later either)
 	}
 	if (!PrepareRun()) {
 		Jobs::ThePool().Boost(0);
@@ -320,9 +331,7 @@ void Less() {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 	}
 	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
-	if (!s.stop.load() && !s.prepared.empty()) {
-		std::ofstream(TitleFile(".prepared"), std::ios::trunc) << s.prepared << '\n';
-	}
+	NoteListPrepared();
 	if (PrepareRun()) {
 		EndPrepareRun();
 	}
@@ -388,6 +397,12 @@ void Add(const Records& known, std::span<const Records::Item> items, Tier tier) 
 	}
 }
 
+// An item of the list that draws do without until it is built.
+bool IsSpare(const Records::Item& item) {
+	const auto& list = S().list;
+	return list.spare.contains(item.pipeline ? list.records.pipelines[item.index].fragment : list.records.shaders[item.index].Key());
+}
+
 // Those of the list's items that the first draw waits for come first; where the others begin.
 std::vector<Records::Item>::iterator Waited(std::vector<Records::Item>& items, Hold hold) {
 	const auto& list  = S().list.records;
@@ -398,8 +413,11 @@ std::vector<Records::Item>::iterator Waited(std::vector<Records::Item>& items, H
 	if (hold == Hold::None) {
 		return items.begin();
 	}
+	const auto end = PrepareRun() || S().list.spare.empty()
+	                     ? items.end()
+	                     : std::ranges::stable_partition(items, [](const Records::Item& item) { return !IsSpare(item); }).begin();
 	if (hold == Hold::All || std::ranges::none_of(list.pipelines, named)) {
-		return items.end();
+		return end;
 	}
 	std::vector<std::string> scenes;
 	const char*              word = std::getenv("NPS5_PSM_PREPARE_SCENES");
@@ -425,7 +443,7 @@ std::vector<Records::Item>::iterator Waited(std::vector<Records::Item>& items, H
 			shaders.insert({p.vertex, p.fragment});
 		}
 	}
-	return std::ranges::stable_partition(items, [&](const Records::Item& item) {
+	return std::ranges::stable_partition(items.begin(), end, [&](const Records::Item& item) {
 		       if (item.pipeline) {
 			       return here(list.pipelines[item.index]);
 		       }
@@ -439,6 +457,9 @@ std::vector<Records::Item>::iterator Waited(std::vector<Records::Item>& items, H
 std::string PreparedText(const Records& list) {
 	uint64_t h = ShaderTextAbi();
 	for (const auto& item: list.order) {
+		if (IsSpare(item)) {
+			continue;
+		}
 		h = (h ^ (item.pipeline ? list.pipelines[item.index].Key() : list.shaders[item.index].Key())) * 0x9e3779b97f4a7c15ull;
 		h ^= h >> 29u;
 	}

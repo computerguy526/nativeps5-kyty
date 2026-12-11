@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -39,6 +40,8 @@ struct ListInput {
 	std::vector<std::string>                                         left_out; // entries that made no record
 	size_t own = 0; // the list's own pipelines, which come first (then what sessions learned: tools)
 	size_t pending = 0; // shaders whose code this player's store has not yet: the list is not all built then
+	std::unordered_set<uint64_t> spare; // pixel stages (record keys) that draws do without until they are built: the
+	                                    // first draw does not wait for them and their pipelines
 };
 using ListLoader = std::function<ListInput()>;
 
