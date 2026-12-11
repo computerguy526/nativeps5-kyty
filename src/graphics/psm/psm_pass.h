@@ -87,7 +87,14 @@ struct PassCounters {
 	// Passes begun with the targets of the one before, by why that one ended; what they load.
 	uint64_t again[static_cast<int>(EndReason::Count)] {};
 	uint64_t again_bytes = 0;
+	uint64_t wasted_stores = 0, wasted_bytes = 0; // NPS5_PSM_STORE_STATS
 };
+// The pass log (NPS5_PSM_PASSLOG) also names what comes between passes.
+void NotePassLog(const char* what);
+#ifdef __OBJC__
+// Something outside the passes reads the texture (NPS5_PSM_STORE_STATS).
+void NoteTextureUsed(id<MTLTexture> texture);
+#endif
 [[nodiscard]] PassCounters GetPassCounters();
 // "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
 // difference to the previous call divided by `frames`. NUL-terminated; returns the length.

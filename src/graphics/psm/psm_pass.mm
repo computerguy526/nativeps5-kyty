@@ -205,6 +205,35 @@ char LoadName(MTLLoadAction action) {
 	return action == MTLLoadActionLoad ? 'L' : action == MTLLoadActionClear ? 'C' : 'D';
 }
 
+// NPS5_PSM_STORE_STATS=1 (off): what is stored and then cleared or covered before anything loads,
+// samples or shows it (the pass line's "wasted"). By texture, levels and slices together.
+bool StoreStats() {
+	static const bool on = EnvBool("NPS5_PSM_STORE_STATS", false);
+	return on;
+}
+struct Stored {
+	uint64_t bytes = 0;
+	bool     used  = true;
+};
+std::unordered_map<const void*, Stored> g_stored;
+
+const void* StoredKey(id<MTLTexture> texture) {
+	id<MTLTexture> parent = texture.parentTexture;
+	return (__bridge const void*)(parent != nil ? parent : texture);
+}
+
+void NoteLoadAction(id<MTLTexture> texture, MTLLoadAction load) {
+	const auto it = g_stored.find(StoredKey(texture));
+	if (it == g_stored.end()) {
+		return;
+	}
+	if (load != MTLLoadActionLoad && !it->second.used) {
+		g_counters.wasted_stores++;
+		g_counters.wasted_bytes += it->second.bytes;
+	}
+	it->second.used = true;
+}
+
 void StoreActions() {
 	id<MTLRenderCommandEncoder> encoder = g_pass.active.encoder;
 	const auto action = [](const Attached& a) {
@@ -213,6 +242,12 @@ void StoreActions() {
 			return MTLStoreActionDontCare;
 		}
 		g_counters.store_bytes += a.bytes;
+		if (StoreStats()) [[unlikely]] {
+			if (g_stored.size() > 4096) {
+				g_stored.clear();
+			}
+			g_stored[StoredKey(a.texture)] = {a.bytes, false};
+		}
 		return MTLStoreActionStore;
 	};
 	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
@@ -262,6 +297,9 @@ void LogPass(const char* reason) {
 
 void SetAttachment(MTLRenderPassAttachmentDescriptor* a, id<MTLTexture> texture, uint32_t mip,
                    uint32_t layer, bool volume, MTLLoadAction load) {
+	if (StoreStats()) [[unlikely]] {
+		NoteLoadAction(texture, load);
+	}
 	a.texture = texture;
 	a.level   = mip;
 	if (volume) {
@@ -708,6 +746,22 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 	MutableTargetCounters().sampled_clears++;
 }
 
+void NoteTextureUsed(id<MTLTexture> texture) {
+	if (texture == nil || !StoreStats()) {
+		return;
+	}
+	if (const auto it = g_stored.find(StoredKey(texture)); it != g_stored.end()) {
+		it->second.used = true;
+	}
+}
+
+void NotePassLog(const char* what) {
+	if (PassLog()) [[unlikely]] {
+		PSM_LOG("pass f%llu -- %s",
+		        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)), what);
+	}
+}
+
 void NoteSampled(id<MTLTexture> base) {
 	if (base == nil) {
 		return;
@@ -717,6 +771,7 @@ void NoteSampled(id<MTLTexture> base) {
 	if (g_sampled_count < 32) {
 		g_sampled[g_sampled_count++] = base;
 	}
+	NoteTextureUsed(base);
 	if (!g_pass.open) {
 		return;
 	}
@@ -788,6 +843,10 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 		}
 	}
 	append(")");
+	if (StoreStats()) {
+		append(" wasted %.1f stores %.1f MiB", per(now.wasted_stores, last.wasted_stores),
+		       per(now.wasted_bytes, last.wasted_bytes) / 1048576.0);
+	}
 	if (now.no_target_draws != last.no_target_draws) {
 		append(" no targets: %.1f passes %.1f draws", per(now.no_target_passes, last.no_target_passes),
 		       per(now.no_target_draws, last.no_target_draws));

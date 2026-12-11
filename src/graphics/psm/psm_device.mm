@@ -706,6 +706,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 	}
 	EndRenderPass();
 	EndComputeBlit();
+	NotePassLog("compute encoder");
 	g.compute = [CommandBuffer() computeCommandEncoder];
 	{
 		static uint64_t serial = 0;
@@ -729,6 +730,7 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 	}
 	EndRenderPass();
 	EndComputeBlit();
+	NotePassLog("blit encoder");
 	g.blit = [CommandBuffer() blitCommandEncoder];
 	g.blit.label = @"blit";
 	g_counters.blit_encoders.fetch_add(1, std::memory_order_relaxed);
@@ -752,6 +754,7 @@ uint64_t Commit(const char* cause) {
 		return 0;
 	}
 	EndEncoders();
+	NotePassLog("commit");
 	CommitUploads();
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
@@ -773,6 +776,7 @@ uint64_t Commit(const char* cause) {
 }
 
 void PresentTexture(id<MTLTexture> texture) {
+	NoteTextureUsed(texture);
 	g.presents++;
 	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
 	if (g.layer != nil && g.present_pipeline != nil) {
