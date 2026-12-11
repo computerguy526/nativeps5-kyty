@@ -4,7 +4,10 @@
 #include "keel/cfg.h"
 #include "keel/threads.h"
 
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <atomic>
+#include <mutex>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -167,6 +170,36 @@ static void RolesTests() {
 	CHECK_EQ(g_joins.load() - j1, 8);
 	CHECK_EQ(g_leaves.load() - l1, 8);
 
+	// One line per role, once, says what was applied (so a run log proves the switch took effect).
+	static std::vector<std::string> lines;
+	static std::mutex lm;
+	lines.clear();
+	SetRoleLog([](const std::string& l) { std::lock_guard<std::mutex> g(lm); lines.push_back(l); });
+	SetFrameWorkgroup(&g_fake_group);
+	SetWorkgroupOps(&fake);
+	g_env["KEEL_QOS_ROLES"] = "1";
+	Run(Role::Recorder1, Get);
+	Run(Role::Recorder1, Get); // the second is silent
+	Run(Role::Compile, Get);
+	CHECK_EQ(lines.size(), 2u);
+	CHECK_EQ(lines[0], "[keel-qos] recorder1: user-interactive (was default), workgroup joined\n");
+	CHECK_EQ(lines[1], "[keel-qos] compile: utility (was default), workgroup not for this role\n");
+	g_env["KEEL_QOS_ROLES"] = "0";
+	lines.clear();
+	SetRoleLog([](const std::string& l) { std::lock_guard<std::mutex> g(lm); lines.push_back(l); });
+	Run(Role::Parser, Get); // switch off: silent
+	CHECK(lines.empty());
+	// "was" is the class the thread had; a role that leaves the class alone says so.
+	lines.clear();
+	SetRoleLog([](const std::string& l) { std::lock_guard<std::mutex> g(lm); lines.push_back(l); });
+	g_env["KEEL_QOS_ROLES"] = "1";
+	OnThread([&] { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); ApplyRole(Role::Recorder2, nullptr, Get); return 0; });
+	OnThread([&] { ApplyRole(Role::GuestMain, nullptr, Get); return 0; });
+	CHECK_EQ(lines.size(), 2u);
+	CHECK_EQ(lines[0], "[keel-qos] recorder2: user-interactive (was user-initiated), workgroup joined\n");
+	CHECK_EQ(lines[1], "[keel-qos] guest-main: unchanged (default), workgroup not for this role\n");
+	SetRoleLog([](const std::string&) {});
+	g_env["KEEL_QOS_ROLES"] = "1";
 	// KEEL_QOS_WORKGROUP modes.
 	g_env.clear();
 	CHECK(WorkgroupModeOf(Get) == WorkgroupMode::Host);
@@ -218,6 +251,7 @@ static void RolesTests() {
 }
 
 int main() {
+	SetRoleLog([](const std::string&) {}); // the lines are for logs; the tests that check them set their own sink
 	g_env.clear();
 	// One row per role, in order, with unique stable names.
 	std::set<std::string> names;
