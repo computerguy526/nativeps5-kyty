@@ -316,6 +316,7 @@ struct TitleFrame {
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0, frame = 0;
 	float    jitter[4] {}; // UV: this frame's, the last one's
 	bool     motion = false;
+	bool     cut    = false; // the camera has jumped: the title's own pass shows this frame alone
 };
 inline constexpr size_t TitleConstantBytes = 56;
 
@@ -326,16 +327,18 @@ inline constexpr size_t TitleConstantBytes = 56;
 	f.out_h  = words[5];
 	f.in_w   = words[6];
 	f.in_h   = words[7];
+	f.cut    = words[10] == 1;
 	f.frame  = words[11];
 	f.motion = words[13] != 0;
 	return f;
 }
 
-// Whether MetalFX starts again from this frame: its frames are not one after the other, or a size changed.
+// Whether MetalFX starts again from this frame: the camera has jumped, its frames are not one after the other, or a size
+// changed.
 class TitleHistory {
 public:
 	[[nodiscard]] bool Observe(const TitleFrame& f) {
-		const bool reset = !m_any || f.frame != m_last.frame + 1u || f.in_w != m_last.in_w ||
+		const bool reset = !m_any || f.cut || f.frame != m_last.frame + 1u || f.in_w != m_last.in_w ||
 		                   f.in_h != m_last.in_h || f.out_w != m_last.out_w || f.out_h != m_last.out_h;
 		m_last = f;
 		m_any  = true;
@@ -456,6 +459,30 @@ public:
 private:
 	uint32_t m_index = 0, m_w = 0, m_h = 0;
 	float    m_x = 0.0f, m_y = 0.0f;
+};
+
+// What the log says of a title's upscale pass: when its sizes or its state change (a title that draws some frames at
+// another size, or whose camera jumps, shows in no other way), at most Most times.
+class TitleChanges {
+public:
+	static constexpr uint32_t Most = 200;
+
+	// Whether this frame's differs from the last one's; frames: how many there were of those.
+	[[nodiscard]] bool Observe(const TitleFrame& f, bool scaled, uint32_t& frames) {
+		const bool same = m_any && f.in_w == m_last.in_w && f.in_h == m_last.in_h && f.out_w == m_last.out_w &&
+		                  f.out_h == m_last.out_h && f.motion == m_last.motion && f.cut == m_last.cut && scaled == m_scaled;
+		frames   = m_frames;
+		m_frames = same ? m_frames + 1u : 1u;
+		m_last   = f;
+		m_scaled = scaled;
+		m_any    = true;
+		return !same && m_told < Most && ++m_told != 0;
+	}
+
+private:
+	TitleFrame m_last;
+	bool       m_scaled = false, m_any = false;
+	uint32_t   m_frames = 0, m_told = 0;
 };
 
 enum class TitleAction : uint8_t { Draw, Sharpen, Scale };

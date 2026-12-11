@@ -138,7 +138,7 @@ struct DepthPair {
 
 // 2936e5eca99d75e7: the pass in 01.019 (ASTROHYBRID_DLSS).
 // Pass profiles: pixel shader hash + constant layout (the shape is checked against the draw).
-//   V1019 (2936e5eca99d75e7, ASTROHYBRID_DLSS): jitter UV dwords 0-3, out 4-5, in 6-7, frame 11,
+//   V1019 (2936e5eca99d75e7, ASTROHYBRID_DLSS): jitter UV dwords 0-3, out 4-5, in 6-7, camera cut 10, frame 11,
 //     motion used 13; images motion, colour; depth = the attachment drawn with the motion target.
 //   V1007 (5a34b303576ee324): out 0-1, in 2-3, in-1 4-5, 6 == 1 "copy, no history" (camera cut),
 //     frame 7, motion valid 9; images motion (.xy UV, previous = uv - mv), colour (.w = linear view
@@ -2884,6 +2884,7 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		p.out_h  = cb[5];
 		p.in_w   = cb[6];
 		p.in_h   = cb[7];
+		p.cut    = cb[10] == 1; // "copy, no history", as V1007's word 6
 		p.frame  = cb[11];
 		mv_valid = cb[13] != 0;
 	}
