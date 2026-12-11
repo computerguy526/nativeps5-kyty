@@ -10,6 +10,8 @@
 // KYTY_PROGRESS_TITLE=0 turns the title text off; KYTY_PROGRESS_TITLE_LOG=1 logs each title change
 // to stderr. Header-only so the unit test (tests/CompileProgressTests.cpp) needs no emulator.
 
+#include "graphics/progressEta.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -143,6 +145,8 @@ struct Snapshot {
 	int32_t  waiting      = 0;
 	// Pipeline list unit (0 total = no list loaded) and the library sub-step.
 	uint64_t list_done = 0, list_total = 0, lib_done = 0, lib_total = 0;
+	// The replay work by kind (for the time left, progressEta.h): libraries, pipelines, compute prewarm.
+	ProgressEta::Work work;
 };
 
 inline Snapshot Read() {
@@ -162,6 +166,12 @@ inline Snapshot Read() {
 	s.list_done  = std::min<uint64_t>(c.unit_done.load(std::memory_order_relaxed), s.list_total);
 	s.lib_total  = c.shader_total.load(std::memory_order_relaxed);
 	s.lib_done   = c.shader_done.load(std::memory_order_relaxed);
+	s.work.shaders_total   = s.lib_total;
+	s.work.shaders_done    = s.lib_done;
+	s.work.pipelines_total = c.pipeline_total.load(std::memory_order_relaxed);
+	s.work.pipelines_done  = c.pipeline_done.load(std::memory_order_relaxed);
+	s.work.kernels_total   = pw_total;
+	s.work.kernels_done    = pw_done;
 	return s;
 }
 

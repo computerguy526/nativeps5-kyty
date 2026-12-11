@@ -3,14 +3,17 @@
 #include "graphics/host_gpu/renderer/metalfx.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/window/macosMenuConfig.h"
+#include "graphics/presentation/window/windowTitle.h"
 
 #include <SDL3/SDL.h>
 #include <string>
 
 #if defined(__APPLE__)
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <string>
@@ -44,6 +47,7 @@ enum MenuTag : long {
 	kFullscreen  = 3,
 	kOverlay     = 4,
 	kTrophies    = 5,
+	kTitleSpeed  = 6,
 	kScaleOff    = 10,
 	kScaleSpat   = 11,
 	kScaleTemp   = 12,
@@ -56,11 +60,14 @@ enum MenuTag : long {
 struct MenuItems {
 	SDL_Window* window     = nullptr;
 	void*       target     = nullptr;
+	void*       speed      = nullptr;
 	void*       scale_off  = nullptr;
 	void*       scale_spat = nullptr;
 	void*       scale_temp = nullptr;
 	void*       fg_off     = nullptr;
 	void*       fg_on      = nullptr;
+	bool        fg_ok      = true;
+	bool        fx_usable  = true; // MetalFX rows can do something with this renderer and title
 	// Astro's Playroom: the render size of the scene, applied at the next launch
 	// (patch.render_scale)
 	void* render_items[4] = {};
@@ -203,12 +210,14 @@ void SaveInteractiveMenuConfig() {
 	}
 }
 
-void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
-	if (sender == nullptr) {
+void RunMenuAction(long tag) {
+	auto& s = State();
+	// A grey row does nothing, however it is pressed (a script too).
+	if (((tag == kFgOff || tag == kFgOn) && !s.fg_ok) ||
+	    ((tag == kScaleOff || tag == kScaleSpat || tag == kScaleTemp) && !s.fx_usable)) {
+		std::fprintf(stderr, "[menu] row %ld is grey in this renderer: nothing done\n", tag);
 		return;
 	}
-	const long tag = reinterpret_cast<LongFn>(objc_msgSend)(sender, sel_registerName("tag"));
-	auto&      s   = State();
 	if (tag >= kRenderFirst && tag < kRenderFirst + 4) {
 		if (WritePlayroomRender(static_cast<int>(tag - kRenderFirst))) {
 			s.render_index = static_cast<int>(tag - kRenderFirst);
@@ -230,6 +239,10 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 			}
 			break;
 		case kOverlay: TogglePerformanceOverlay(); break;
+		case kTitleSpeed:
+			WindowTitle::SpeedShown() = !WindowTitle::SpeedShown();
+			MacosMenuSync();
+			break;
 		case kTrophies: {
 			std::string error;
 			if (!LibNpTrophy2::OpenViewer(&error)) {
@@ -265,6 +278,47 @@ void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
 			break;
 		case kResetFx: MetalFx::ResetHistory(); break;
 		default: break;
+	}
+}
+
+void HandleMenuAction(id /*self*/, SEL /*_cmd*/, id sender) {
+	if (sender == nullptr) {
+		return;
+	}
+	RunMenuAction(reinterpret_cast<LongFn>(objc_msgSend)(sender, sel_registerName("tag")));
+}
+
+// NPS5_MENU_TEST_SCRIPT (macosMenuConfig.h; automated checks only): the rows pressed by a script, on the main thread, with a log line.
+void StartMenuScript() {
+	const char* text = std::getenv("NPS5_MENU_TEST_SCRIPT");
+	if (text == nullptr || text[0] == '\0') {
+		return;
+	}
+	const auto script = MenuConfig::ParseMenuScript(text);
+	std::fprintf(stderr, "[menu] test script: %zu presses, %u bad entries\n", script.presses.size(), script.bad);
+	const auto t0 = std::chrono::steady_clock::now();
+	for (const auto& press: script.presses) {
+		const long tag = press.item == "overlay"          ? kOverlay
+		                 : press.item == "scale_off"      ? kScaleOff
+		                 : press.item == "scale_spatial"  ? kScaleSpat
+		                 : press.item == "scale_temporal" ? kScaleTemp
+		                 : press.item == "fg_off"         ? kFgOff
+		                 : press.item == "fg_on"          ? kFgOn
+		                 : press.item == "reset"          ? kResetFx
+		                                                  : kFullscreen;
+		const auto item = press.item;
+		const auto at   = t0 + std::chrono::milliseconds(press.at_ms);
+		auto*      block_state = new std::pair<long, std::string>(tag, item);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::duration_cast<std::chrono::nanoseconds>(at - t0).count()),
+		               dispatch_get_main_queue(), ^{
+			               const auto mode_before = static_cast<int>(MetalFx::GetUpscaleMode());
+			               std::fprintf(stderr, "[menu] test script: press %s (upscale mode %d, overlay %d)\n", block_state->second.c_str(),
+			                            mode_before, PerformanceOverlayEnabled() ? 1 : 0);
+			               RunMenuAction(block_state->first);
+			               std::fprintf(stderr, "[menu] test script: after %s: upscale mode %d, overlay %d\n", block_state->second.c_str(),
+			                            static_cast<int>(MetalFx::GetUpscaleMode()), PerformanceOverlayEnabled() ? 1 : 0);
+			               delete block_state;
+		               });
 	}
 }
 
@@ -382,6 +436,7 @@ void MacosMenuInit(SDL_Window* window) {
 	void* app_menu = NewObj("NSMenu");
 	AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
 	AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
+	s.speed = AddItem(app_menu, "Frame Rate in Window Title", "", 0, kTitleSpeed, s.target);
 	if (MenuConfig::TrophyViewerItem(EnvLookup)) {
 		AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
 	}
@@ -397,14 +452,22 @@ void MacosMenuInit(SDL_Window* window) {
 	                                                  NsString("Graphics"));
 	reinterpret_cast<VoidBoolFn>(objc_msgSend)(gfx_menu, sel_registerName("setAutoenablesItems:"),
 	                                           0);
-	AddItem(gfx_menu, "Upscaling (MetalFX)", "", 0, 0, nullptr, false);
-	s.scale_off  = AddItem(gfx_menu, "Off (Game Upscaler)", "", 0, kScaleOff, s.target);
-	s.scale_spat = AddItem(gfx_menu, "MetalFX Spatial", "", 0, kScaleSpat, s.target);
-	s.scale_temp = AddItem(gfx_menu, "MetalFX Temporal", "", 0, kScaleTemp, s.target);
+#if defined(KYTY_PSM)
+	constexpr bool kPsm = true; // the Metal renderer: rows that cannot work there are grey, with the reason
+#else
+	constexpr bool kPsm = false;
+#endif
+	s.fx_usable            = MenuConfig::UpscaleUsable(EnvLookup, kPsm);
+	const bool fg_usable   = MenuConfig::FrameGenUsable(kPsm);
+	AddItem(gfx_menu, s.fx_usable ? "Upscaling (MetalFX)" : MenuConfig::kUpscaleGreyTitle, "", 0, 0, nullptr, false);
+	s.scale_off  = AddItem(gfx_menu, "Off (Game Upscaler)", "", 0, kScaleOff, s.target, s.fx_usable);
+	s.scale_spat = AddItem(gfx_menu, "MetalFX Spatial", "", 0, kScaleSpat, s.target, s.fx_usable);
+	s.scale_temp = AddItem(gfx_menu, "MetalFX Temporal", "", 0, kScaleTemp, s.target, s.fx_usable);
 	AddSeparator(gfx_menu);
-	AddItem(gfx_menu, "Frame Generation (MetalFX)", "", 0, 0, nullptr, false);
-	s.fg_off = AddItem(gfx_menu, "Off", "", 0, kFgOff, s.target);
-	s.fg_on  = AddItem(gfx_menu, "MetalFX Frame Interpolation (2x)", "", 0, kFgOn, s.target);
+	AddItem(gfx_menu, fg_usable ? "Frame Generation (MetalFX)" : MenuConfig::kFrameGenGreyTitle, "", 0, 0, nullptr, false);
+	s.fg_off = AddItem(gfx_menu, "Off", "", 0, kFgOff, s.target, fg_usable);
+	s.fg_on  = AddItem(gfx_menu, "MetalFX Frame Interpolation (2x)", "", 0, kFgOn, s.target, fg_usable);
+	s.fg_ok  = fg_usable;
 	AddSeparator(gfx_menu);
 	if (IsPlayroomTitle()) {
 		const bool env_set = std::getenv("NPS5_PLAYROOM_RENDER") != nullptr;
@@ -426,15 +489,25 @@ void MacosMenuInit(SDL_Window* window) {
 	MacosMenuSync();
 }
 
+void MacosMenuStartScript() {
+	static bool started = false;
+	if (!started) {
+		started = true;
+		StartMenuScript(); // the first press is at its time after this call: the scenery runtime's start, the first picture
+	}
+}
+
 void MacosMenuSync() {
 	auto&      s    = State();
 	const auto mode = MetalFx::GetUpscaleMode();
 	const bool fg   = MetalFx::FrameGenEnabled();
-	SetChecked(s.scale_off, mode == MetalFx::Mode::Off);
-	SetChecked(s.scale_spat, mode == MetalFx::Mode::Spatial);
-	SetChecked(s.scale_temp, mode == MetalFx::Mode::Temporal);
-	SetChecked(s.fg_off, !fg);
-	SetChecked(s.fg_on, fg);
+	SetChecked(s.speed, WindowTitle::SpeedShown());
+	// A grey row is never ticked: it would say something that is not so.
+	SetChecked(s.scale_off, s.fx_usable && mode == MetalFx::Mode::Off);
+	SetChecked(s.scale_spat, s.fx_usable && mode == MetalFx::Mode::Spatial);
+	SetChecked(s.scale_temp, s.fx_usable && mode == MetalFx::Mode::Temporal);
+	SetChecked(s.fg_off, s.fg_ok && !fg);
+	SetChecked(s.fg_on, s.fg_ok && fg);
 	for (int i = 0; i < 4; i++) {
 		if (s.render_items[i] != nullptr) {
 			SetChecked(s.render_items[i], i == s.render_index);
@@ -452,6 +525,7 @@ void MacosMenuShutdown() {
 void MacosMenuInit(SDL_Window*) {}
 void MacosMenuSync() {}
 void MacosMenuShutdown() {}
+void MacosMenuStartScript() {}
 
 #endif
 

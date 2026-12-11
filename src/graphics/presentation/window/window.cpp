@@ -8,7 +8,6 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
-#include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/compileProgress.h"
@@ -32,7 +31,7 @@
 #include "graphics/presentation/window/macosMenu.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "graphics/presentation/window/windowInternal.h"
-#include "kytyGitVersion.h"
+#include "graphics/presentation/window/windowTitle.h"
 #include "libs/controller.h"
 #include "libs/wheelHost.h"
 #include "loader/systemContent.h"
@@ -48,7 +47,6 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
-#include <fmt/format.h>
 #include <memory>
 #include <mutex>
 #include <objc/message.h>
@@ -932,7 +930,7 @@ void WindowContext::ProcessEvent(double time_s) {
 
 namespace {
 
-// The window title with compile progress (window thread only). `base` is the diagnostic title
+// The window title with compile progress (window thread only). `base` is the title
 // UpdateTitle built (empty before the first frame); the status is appended on every poll.
 struct ProgressTitle {
 	std::string                    base;
@@ -1127,8 +1125,7 @@ bool WindowContext::RunStep(int max_wait_ms) {
 	if (elapsed >= kTitleIntervalMs) {
 		const auto frames = loop.presented_frames.load(std::memory_order_relaxed);
 		if (frames != 0) {
-			UpdateTitle(frames, static_cast<double>(frames - r.title_frames) * 1000.0 /
-			                        static_cast<double>(elapsed));
+			UpdateTitle(static_cast<double>(frames - r.title_frames) * 1000.0 / static_cast<double>(elapsed));
 		}
 		r.title_time   = now;
 		r.title_frames = frames;
@@ -1703,29 +1700,13 @@ void WindowContext::UpdateIcon() {
 	}
 }
 
-void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
-	static char title[128];
-	static char title_id[12];
-	static char app_ver[12];
-	static bool has_title = Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));
-	static bool has_title_id =
-	    Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
-	static bool has_app_ver =
-	    Loader::SystemContentParamSfoGetString("APP_VER", app_ver, sizeof(app_ver));
-	static const std::string processor_name = Common::GetSystemInfo().ProcessorName;
-
-	static constexpr auto build_type = KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release";
-
-	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
-	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
-	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
-	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
-	    device_name, processor_name, frame_num, current_fps);
-	if (const auto* limit = VideoOut::FrameLimitLabel()) {
-		text += fmt::format(" | FPS limit: {}", limit);
+void WindowContext::UpdateTitle(double current_fps) {
+	static const auto play = WindowTitle::Play(std::getenv("NPS5_VERSION"), std::getenv("NPS5_WINDOW_TITLE_NAME"));
+	auto              text = play;
+	if (WindowTitle::SpeedShown().load(std::memory_order_relaxed)) {
+		text += WindowTitle::Speed(current_fps, VideoOut::FrameLimitLabel());
 	}
-	// ASTROHYBRID_WINDOW_TITLE (default unset): a fixed window title instead of the diagnostic one.
+	// ASTROHYBRID_WINDOW_TITLE (default unset): a fixed window title instead.
 	static const char* fixed_title = std::getenv("ASTROHYBRID_WINDOW_TITLE");
 	if (fixed_title != nullptr && fixed_title[0] != '\0') {
 		text = fixed_title;

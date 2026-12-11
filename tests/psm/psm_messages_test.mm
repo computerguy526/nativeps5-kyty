@@ -167,6 +167,10 @@ PSM_TEST(the_overlay_s_text) {
 	PSM_CHECK(text(true, 2) == "Memory 9.0 GB");
 	n.limit = 17ull << 30u;
 	PSM_CHECK(text(true, 2) == "Memory 9.0 of 17.0 GB");
+	n.frame_limit = "30 FPS";
+	PSM_CHECK(text(false, 0) == "40.0 fps   25.0 ms   limit 30 FPS");
+	n.frame_limit = nullptr;
+	PSM_CHECK(text(false, 0) == "40.0 fps   25.0 ms");
 	PSM_CHECK(text(true, 3) == "Picture 3840x2160, window 2560x1440");
 	n.gpu_ms = 26;
 	PSM_CHECK(text(true, 1) == "GPU 26.0 ms a frame, busy 100 %");

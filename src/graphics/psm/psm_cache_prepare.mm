@@ -60,6 +60,7 @@ struct State {
 	std::string             prepared;          // what <title>.prepared says once the list is built
 	std::atomic<uint64_t>   said_ns {0};       // the last line of progress
 	std::atomic<size_t>     kinds[3] {}, kinds_built[3] {}; // shaders, pipelines, kernels
+	std::atomic<size_t>     kinds_done[3] {}, first_kinds[3] {}, first_done[3] {}; // (for the card's time left: built or not)
 	std::map<std::string, std::vector<Jobs::Handle>> by_scene; // (mutex) the list's pipelines that wait, by scene
 	std::string             followed;                          // (mutex) the scene FollowScene saw last
 };
@@ -365,6 +366,10 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 		}
 	}
 	s.done.fetch_add(1);
+	s.kinds_done[KindOf(known, item)].fetch_add(1);
+	if (tier == Tier::First || tier == Tier::ListFirst) {
+		s.first_done[KindOf(known, item)].fetch_add(1);
+	}
 	Note(true);
 	Say();
 	if (tier == Tier::First || tier == Tier::ListFirst) {
@@ -383,6 +388,9 @@ void Add(const Records& known, std::span<const Records::Item> items, Tier tier) 
 	}
 	for (const auto& item: items) {
 		s.kinds[KindOf(known, item)].fetch_add(1);
+		if (tier == Tier::First || tier == Tier::ListFirst) {
+			s.first_kinds[KindOf(known, item)].fetch_add(1);
+		}
 		auto job = Jobs::ThePool().Submit(tier == Tier::Listed ? Jobs::Need::Later : Jobs::Need::Ahead,
 		                                  [&known, item, tier] { Run(known, item, tier); });
 		if (tier != Tier::Listed || !item.pipeline) {
@@ -634,6 +642,22 @@ void StopPrepare() {
 
 bool PrepareStopped() {
 	return S().stop.load(std::memory_order_relaxed);
+}
+
+bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all) {
+	auto& s = S();
+	// (done is read before total: a build that finishes between them only makes the fraction a little low)
+	const auto fill = [](ProgressEta::Work& w, const std::atomic<size_t> (&done)[3], const std::atomic<size_t> (&total)[3]) {
+		w.shaders_done    = done[0].load();
+		w.pipelines_done  = done[1].load();
+		w.kernels_done    = done[2].load();
+		w.shaders_total   = std::max<uint64_t>(total[0].load(), w.shaders_done);
+		w.pipelines_total = std::max<uint64_t>(total[1].load(), w.pipelines_done);
+		w.kernels_total   = std::max<uint64_t>(total[2].load(), w.kernels_done);
+	};
+	fill(first, s.first_done, s.first_kinds);
+	fill(all, s.kinds_done, s.kinds);
+	return s.running.load();
 }
 
 bool PrepareProgress(uint64_t& done, uint64_t& total) {

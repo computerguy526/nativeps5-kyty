@@ -143,6 +143,25 @@ int main() {
     CHECK(ParseScript(big).at_ms.size() == 64);
   }
 
+  // the Metal renderer refuses what it cannot hold: ON is refused with a reason, OFF always works
+  {
+    CHECK(RefusedOnMetal("gi_probes") != nullptr);
+    CHECK(RefusedOnMetal("cheat_jump") == nullptr && RefusedOnMetal("") == nullptr);
+    Fake f;
+    f.flags[0] = 0;
+    Controller k = Make(f, ParseConfig("alpha", "GI", nullptr));
+    k.SetRefuseOn(RefusedOnMetal("gi_probes"));
+    auto set = [&f](int i, int on) { return f.set(i, on); };
+    auto r = k.OnKey(true, set);
+    CHECK(r.consumed && r.refused && !r.changed && !r.failed);
+    CHECK(f.flags[0] == 0 && r.line1 == "GI: not available" && !r.line2.empty());
+    CHECK(k.PanelLine().find("not in this renderer") != std::string::npos);
+    CHECK(!k.OnKey(false, set).refused); // key up
+    f.flags[0] = 1; // somebody switched it on: the key still switches it off
+    r = k.OnKey(true, set);
+    CHECK(r.changed && !r.refused && f.flags[0] == 0);
+  }
+
   // routing
   {
     using namespace Libs::Graphics::KeyRoute;

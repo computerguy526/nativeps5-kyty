@@ -2085,6 +2085,13 @@ struct SystemOverlay::Impl {
 				              col(255, 255, 255), text);
 				// card3: count-based only (X / T and the bar); no time-based ETA.
 				float line_y = y + small_size + gap * 0.5f;
+				if (view.left_known) { // v2.0: the time left (progressEta.h), the same words as the Metal renderer's card
+					ProgressEta::FormatLeft(text, sizeof(text), view.left_q);
+					draw->AddText(font, small_size,
+					              {(screen.x - text_width(small_size, text)) * 0.5f, line_y},
+					              col(255, 255, 255), text);
+					line_y += small_size + gap * 0.5f;
+				}
 				if (view.live > 0) {
 					std::snprintf(text, sizeof(text), "+%d new", view.live);
 					draw->AddText(font, small_size,
@@ -2106,12 +2113,21 @@ struct SystemOverlay::Impl {
 
 		// Badge: bottom-left pill (the performance overlay and trophies use the top-right).
 		const float size = 14.0f * f, pad = 10.0f * f, r = 8.0f * f, margin = 16.0f * f;
-		if (view.live > 1) {
+		if (view.live == 0 && view.total != 0) { // built behind the game (a replay in play)
+			std::snprintf(text, sizeof(text), "COMPILING SHADERS %llu / %llu",
+			              static_cast<unsigned long long>(view.done),
+			              static_cast<unsigned long long>(view.total));
+		} else if (view.live > 1) {
 			std::snprintf(text, sizeof(text), "COMPILING %d", view.live);
 		} else {
 			std::snprintf(text, sizeof(text), "COMPILING 1");
 		}
-		const char*  extra = view.waiting ? "DRAW WAITING" : nullptr;
+		// The second line: a draw that waits, else the time left when it is known and more than a few seconds.
+		char left_text[48] {};
+		if (view.left_known && view.left_q >= ProgressEta::kBoxMinLeftS) {
+			ProgressEta::FormatLeft(left_text, sizeof(left_text), view.left_q);
+		}
+		const char*  extra = view.waiting ? "DRAW WAITING" : (left_text[0] != '\0' ? left_text : nullptr);
 		const float  w1    = text_width(size, text),
 		             w2    = extra != nullptr ? text_width(size * 0.85f, extra) : 0.0f;
 		const float  tw    = std::max(w1, w2);

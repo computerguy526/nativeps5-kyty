@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics::MenuConfig {
 
@@ -49,6 +51,84 @@ using GetEnvFn = const char* (*)(const char* name);
 // The saved choices are read and written only outside an nps5 run and with a settings directory.
 [[nodiscard]] inline bool SavedConfigAllowed(GetEnvFn get) {
 	return !UnderNps5Run(get) && Set(get, "PS4RECOMP_DATA_DIR");
+}
+
+// The Metal renderer (psm): which MetalFX rows of the Graphics menu can do anything there.
+//  - Frame Generation: that renderer has none, the rows are grey with the reason.
+//  - Upscaling: it scales only where it knows the title's pass (KYTY_METALFX_PASS, KYTY_METALFX_UE_ROLES) or the title has
+//    its own scaler that KYTY_METALFX (a value other than off / 0) hands to MetalFX; otherwise the rows are grey.
+// Everywhere else (the Vulkan renderer: psm false) every row is usable.
+[[nodiscard]] inline bool FrameGenUsable(bool psm) {
+	return !psm;
+}
+[[nodiscard]] inline bool UpscaleUsable(GetEnvFn get, bool psm) {
+	if (!psm) {
+		return true;
+	}
+	if (Set(get, "KYTY_METALFX_PASS") || Set(get, "KYTY_METALFX_UE_ROLES")) {
+		return true;
+	}
+	const char* mode = get("KYTY_METALFX");
+	return mode != nullptr && mode[0] != '\0' && std::strcmp(mode, "off") != 0 && std::strcmp(mode, "0") != 0;
+}
+inline constexpr const char* kFrameGenGreyTitle = "Frame Generation: not in the Metal renderer";
+inline constexpr const char* kUpscaleGreyTitle  = "Upscaling (MetalFX): not for this title in the Metal renderer";
+
+// NPS5_MENU_TEST_SCRIPT (automated checks only, never set by a profile): "<seconds>:<item>[,...]" presses a menu row at that
+// second after the menu was built, through the same action as a click. Items: overlay, scale_off, scale_spatial,
+// scale_temporal, fg_off, fg_on, reset, fullscreen. Sorted by time, at most 32; bad entries (and Quit) are counted and dropped.
+struct MenuPress {
+	unsigned long at_ms = 0;
+	std::string   item;
+};
+struct MenuScript {
+	std::vector<MenuPress> presses;
+	unsigned               bad = 0;
+};
+[[nodiscard]] inline bool KnownMenuItem(const std::string& item) {
+	for (const char* name: {"overlay", "scale_off", "scale_spatial", "scale_temporal", "fg_off", "fg_on", "reset", "fullscreen"}) {
+		if (item == name) {
+			return true;
+		}
+	}
+	return false;
+}
+[[nodiscard]] inline MenuScript ParseMenuScript(const char* text) {
+	MenuScript out;
+	while (text != nullptr && *text != '\0') {
+		const char*       end  = std::strchr(text, ',');
+		std::string item(text, end != nullptr ? static_cast<size_t>(end - text) : std::strlen(text));
+		text = end != nullptr ? end + 1 : nullptr;
+		while (!item.empty() && item.front() == ' ') {
+			item.erase(0, 1);
+		}
+		while (!item.empty() && item.back() == ' ') {
+			item.pop_back();
+		}
+		if (item.empty()) {
+			continue;
+		}
+		const auto  colon = item.find(':');
+		std::string when  = colon == std::string::npos ? "" : item.substr(0, colon);
+		std::string what  = colon == std::string::npos ? "" : item.substr(colon + 1);
+		bool        ok    = !when.empty() && when.size() <= 8 && when[0] != '.' && KnownMenuItem(what) && out.presses.size() < 32;
+		int         dots  = 0;
+		for (const char c: when) {
+			dots += c == '.';
+			ok = ok && (c == '.' || (c >= '0' && c <= '9'));
+		}
+		if (!ok || dots > 1) {
+			out.bad++;
+			continue;
+		}
+		out.presses.push_back({static_cast<unsigned long>(std::atof(when.c_str()) * 1000.0 + 0.5), what});
+	}
+	for (size_t i = 1; i < out.presses.size(); i++) {
+		for (size_t j = i; j > 0 && out.presses[j].at_ms < out.presses[j - 1].at_ms; j--) {
+			std::swap(out.presses[j], out.presses[j - 1]);
+		}
+	}
+	return out;
 }
 
 enum class Upscale { Unset, Off, Spatial, Temporal };
