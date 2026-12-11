@@ -227,7 +227,7 @@ thread_local bool t_runner = false;
 
 const char* CauseName(FlushCause c) {
 	static constexpr const char* names[] = {"slice", "eop",    "flip", "cpuread",
-	                                        "proxy", "finish", "wait", "other", "pass"};
+	                                        "proxy", "finish", "wait", "other", "pass", "dry"};
 	return names[static_cast<int>(c)];
 }
 
@@ -795,6 +795,11 @@ void CommitBeforePass() {
 	// (Not Flush: this may be the draw stage, which must not run the command processor's operations.)
 	S().stats.flushes[static_cast<int>(FlushCause::Pass)].fetch_add(1, std::memory_order_relaxed);
 	(void)Commit(CauseName(FlushCause::Pass));
+}
+
+void CommitDry() {
+	S().stats.flushes[static_cast<int>(FlushCause::Dry)].fetch_add(1, std::memory_order_relaxed);
+	(void)Commit(CauseName(FlushCause::Dry));
 }
 
 void NoteRunOn() noexcept {

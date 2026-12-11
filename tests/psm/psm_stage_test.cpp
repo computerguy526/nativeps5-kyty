@@ -411,6 +411,24 @@ PSM_TEST(flush_of_what_a_thread_waits_for_is_not_held) {
 		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
 	}
 }
+PSM_TEST(flush_when_the_gpu_has_run_dry) {
+	Flush::FlushDry dry;
+	uint64_t        backlog = 1;
+	uint32_t        asked   = 0;
+	const auto      gpu     = [&] { asked++; return backlog; };
+	for (int i = 0; i < 1000; i++) PSM_CHECK(!dry.BeforeDraw(7, 0, gpu)); // off
+	PSM_EQ(asked, 0u);
+	for (int i = 0; i < 400; i++) PSM_CHECK(!dry.BeforeDraw(8, 300, gpu)); // it has work
+	PSM_CHECK(asked > 0 && asked < 10);
+	backlog      = 0;
+	int  waited  = 0;
+	while (!dry.BeforeDraw(8, 300, gpu)) waited++;
+	PSM_CHECK(waited < 16);
+	// Committed: the next ones count again.
+	int draws = 0;
+	while (!dry.BeforeDraw(9, 300, gpu)) draws++;
+	PSM_CHECK(draws >= 300 && draws < 316);
+}
 PSM_TEST(flush_word_is_a_number_or_turns_of_several) {
 	PSM_EQ(Flush::FlushWord(nullptr).At(900), int64_t {0});
 	PSM_EQ(Flush::FlushWord("").At(900), int64_t {0});

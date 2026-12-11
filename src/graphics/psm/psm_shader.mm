@@ -645,15 +645,20 @@ static bool ChangeTexts(std::string& vertex, std::string& pixel, uint32_t varian
 }
 
 LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant) {
-	if (vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
-	std::string vs = TextOf(*vertex), fs = TextOf(*fragment);
-	if (vs.empty() || fs.empty()) return {};
-	if (S().link) (void)MslLink(vs, fs);
+	if (vertex == nullptr || fragment == nullptr || fragment->stage != ShaderType::Pixel) return {};
+	// A mesh shader stays as it is: only what changes nothing but the pixels' text has one.
+	const bool mesh = vertex->stage == ShaderType::Mesh && (variant & 0xffu) == PipelineKey::SwapOutputs;
+	if (!mesh && vertex->stage != ShaderType::Vertex) return {};
+	std::string vs = mesh ? std::string() : TextOf(*vertex), fs = TextOf(*fragment);
+	if ((!mesh && vs.empty()) || fs.empty()) return {};
+	if (S().link && !mesh) (void)MslLink(vs, fs);
 	LinkedFunctions out;
 	NSError*        error = nil;
 	const bool      fits  = ChangeTexts(vs, fs, variant);
 	@autoreleasepool {
-		if (fits) out.vertex = [MakeLibrary(vs, {}, &error) newFunctionWithName:@"main0"];
+		if (fits && mesh) {
+			out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
+		} else if (fits) out.vertex = [MakeLibrary(vs, {}, &error) newFunctionWithName:@"main0"];
 		if (out.vertex != nil) out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
 	}
 	static std::atomic<uint32_t> logged {0};
