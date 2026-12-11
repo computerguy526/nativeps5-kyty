@@ -63,7 +63,7 @@ inline const double g_ns_per_tick = NsPerTick();
 // Frame totals kept by psm_device (the packages add to them where they have no own getter).
 struct Counters {
 	std::atomic<uint64_t> commits {0}, waits {0}, render_passes {0}, compute_encoders {0},
-	    blit_encoders {0}, presents {0}, cp_ns {0}, gpu_ns {0};
+	    blit_encoders {0}, presents {0}, gpu_ns {0};
 };
 Counters& GetCounters() noexcept;
 
