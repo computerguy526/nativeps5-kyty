@@ -282,6 +282,18 @@ private:
 	uint64_t m_centre_until = 0;
 };
 
+// The last few builds of a list may never finish (an entry nothing can build, a build that waits for the game): a card or a box
+// that stays for them says "100 %" for minutes. What is left is a tail, and no work to show, when it is at most this many
+// builds or this share of the whole (the game that really waits for one is the box, by `waits`).
+inline constexpr uint64_t kTailMin = 3, kTailPerMille = 10; // 3 builds, 1 %
+[[nodiscard]] inline bool IsTail(uint64_t done, uint64_t total) {
+	if (done >= total) {
+		return true;
+	}
+	const uint64_t left = total - done;
+	return left <= std::max<uint64_t>(kTailMin, total * kTailPerMille / 1000);
+}
+
 // One dialog from the first build to the last: while the game is held (preparing) the card is in the middle; when the first
 // draw is let go and the list is not built yet, the SAME card stays in the middle (bar, count and time going on) until it is
 // built, so that the card never turns into a box in the middle of the list. Only when what is left is long (more than

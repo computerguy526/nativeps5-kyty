@@ -162,7 +162,7 @@ public:
 			if (ReplayActive(s)) {
 				m_hold_card_until = now_ms + ProgressEta::Presence::kCardGraceMs;
 			}
-			const bool background = ReplayActive(s) || now_ms < m_hold_card_until;
+			const bool background = (ReplayActive(s) && !ProgressEta::IsTail(s.replay_done, s.replay_total)) || now_ms < m_hold_card_until;
 			const bool starting = !m_hold_seen && ReplayActive(s); // (the card is up from the first paint)
 			m_hold_seen = m_hold_seen || starting;
 			if (m_hold.Tick(now_ms, !game_frame || starting, background, s.waiting > 0, m_left_known, m_left_s) == ProgressEta::Place::Centre) {

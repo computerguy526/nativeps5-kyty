@@ -311,6 +311,15 @@ int main() {
 		CHECK(p.Tick(0, false, true, false, false, 0) == Place::Corner && p.Tick(5000, false, true, false, true, 5.0) == Place::Corner);
 	}
 
+	// a tail that never finishes (5522 of 5524, the run of the warm start) is no work to show
+	CHECK(IsTail(5522, 5524) && IsTail(5524, 5524) && IsTail(97, 100) && IsTail(0, 3));
+	CHECK(!IsTail(5400, 5524) && !IsTail(0, 100) && !IsTail(90, 100) && !IsTail(5000, 5524));
+	{
+		CardHold h; // the card for the real work, none for the tail
+		CHECK(h.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(h.Tick(5000, false, !IsTail(5522, 5524), false, false, 0) == Place::None);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }
