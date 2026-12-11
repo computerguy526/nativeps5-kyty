@@ -31,6 +31,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "keel/cap/capRecorder.h"
 #include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
 #include "hybrid/kytyGpuApi.h"
@@ -1822,7 +1823,19 @@ extern "C" __attribute__((used)) void* KytyGpuLazyResolve(uint32_t index) {
 }
 
 extern "C" KYTY_GPU_EXPORT const KytyGpuApi* KytyGpuGetApi(uint32_t abi_version) {
-	return (abi_version >> 16u) == KYTY_GPU_ABI_VERSION_MAJOR ? &g_api : nullptr;
+	if ((abi_version >> 16u) != KYTY_GPU_ABI_VERSION_MAJOR) {
+		return nullptr;
+	}
+	// keelcap: KEEL_CAP=<file>[,<frames>[,<skip>]] records everything that crosses this table
+	// (src/keel/cap/capRecorder.h). Unset = this table itself, no wrapper, no cost.
+	static const KytyGpuApi* const api = [] {
+		Keel::Cap::Options opt;
+		if (Keel::Cap::OptionsFromEnv(&opt)) {
+			return Keel::Cap::WrapApi(&g_api, opt, g_kyty_gpu_slots, g_row_count);
+		}
+		return &g_api;
+	}();
+	return api;
 }
 
 static int ResolvePadAudioController(bool prefer_ps5) {
