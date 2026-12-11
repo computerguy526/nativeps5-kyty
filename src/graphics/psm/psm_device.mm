@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/presentation/autoCap.h"
 #include "keel/host/link.h"
+#include "keel/host/pace.h"
 #include "keel/host/signpost.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
@@ -175,7 +176,8 @@ bool PacingOwn() {
 	return PacingMode() == 2;
 }
 
-// The interval in force, seconds; 0: none.
+// The interval in force, seconds; 0: none. KEEL_HOST=1: through keel/host/pace.h, so that the auto pacer's interval (KYTY_PACER=1,
+// chosen in the front end) is known here too; the numeric words come out as before.
 double PaceInterval() {
 	if (!PacingOn()) {
 		return 0.0;
@@ -186,6 +188,24 @@ double PaceInterval() {
 	    words.limit_milli < 0 ? AutoCap::State().cap_milli.load(std::memory_order_relaxed) : 0;
 	words.limit = g_limit.Get();
 	words.pacer = g_pacer.Get();
+	if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		static std::mutex                mutex;
+		static Keel::Host::PresentPlan   plan;
+		const auto                       screen = AutoCap::Snapshot();
+		Keel::Host::PaceInputs           in;
+		in.words           = words;
+		in.refresh_hz      = screen.refresh_hz > 0.0 ? screen.refresh_hz : 60.0;
+		in.adaptive        = screen.adaptive;
+		in.auto_interval_s = Keel::Host::AutoPacerInterval();
+		std::lock_guard lock(mutex);
+		const auto      p = plan.TickAndPublish(CACurrentMediaTime(), in);
+		if (plan.Changed()) {
+			char line[160];
+			Keel::Host::PresentPlan::Format(line, sizeof line, p);
+			std::fprintf(stderr, "%s\n", line);
+		}
+		return p.throttle_s;
+	}
 	return Pacing::IntervalOf(words);
 }
 
