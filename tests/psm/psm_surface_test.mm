@@ -149,6 +149,7 @@ void NoteSampled(id<MTLTexture>) {}
 namespace Sync {
 void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 void     NoteGpuWrite(uint64_t, uint64_t) {}
+void     NoteDrawRead(uint64_t, uint64_t) {}
 bool     GpuWritePending(uint64_t, uint64_t) noexcept { return g_gpu_write != 0; }
 uint64_t ImageWriteMark() noexcept { return 1; }
 uint64_t CurrentTick() noexcept { return g_tick; }
