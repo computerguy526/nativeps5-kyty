@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unordered_map>
 #include <vector>
+#include <xxhash.h>
 
 // psmetal: see psm_texture.h.
 
@@ -93,6 +94,7 @@ struct Surface {
 	uint64_t version      = 0;    // Memory::Version of the bytes in `texture`
 	uint64_t epoch        = 0;    // Memory::Epoch when version was checked
 	uint64_t stamp        = 0;    // Memory::Stamp of all its bytes, taken before version (0: none)
+	uint64_t kept_hash    = 0;    // of its guest bytes at the last GPU write (0: not kept, SharesPages)
 	uint64_t check_tick   = 0;
 	uint64_t check_frame  = 0;
 	uint64_t use_tick     = 0;
@@ -746,6 +748,22 @@ void LogUpload(const Surface& s, const char* why) {
 	        s.gpu_written ? " (GPU-written)" : "", why);
 }
 
+// A GPU-written surface that shares its first or last 16 KiB page with other memory (a small lookup table). Writes are
+// seen by the page: one next to it looks like one of its own, and its guest bytes, which the GPU never wrote, would
+// replace what it holds. NPS5_PSM_KEEP_SMALL=0: they do.
+constexpr uint64_t KeptBytes = 64u * 1024u;
+bool SharesPages(const Surface& s) {
+	static const bool on = EnvBool("NPS5_PSM_KEEP_SMALL", true);
+	return on && s.size <= KeptBytes && ((s.address | (s.address + s.size)) & 0x3fffu) != 0;
+}
+// Never 0.
+uint64_t GuestHash(const Surface& s) {
+	static thread_local std::vector<uint8_t> bytes;
+	bytes.resize(s.size);
+	(void)Memory::Read(s.address, bytes.data(), s.size);
+	return XXH3_64bits(bytes.data(), bytes.size()) | 1u;
+}
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
@@ -793,6 +811,16 @@ void EnsureCurrent(Surface& s) {
 	const auto version = Memory::Version(s.address, s.live);
 	if (s.has_content && (version == s.version || (s.gpu_written && s.version == 0))) {
 		s.version = version;
+		return;
+	}
+	if (s.has_content && s.gpu_written && s.kept_hash != 0 && GuestHash(s) == s.kept_hash) {
+		// Something else in its pages. A GPU write that is still on its way may be one of its own: asked again.
+		if (Sync::GpuWritePending(s.address, s.size)) {
+			s.stamp = s.epoch = s.check_frame = 0;
+		} else {
+			s.version = version;
+		}
+		g.stats.kept++;
 		return;
 	}
 	s.version = version;
@@ -1532,6 +1560,7 @@ void NoteWritten(Surface& s) {
 		// Arms the watch: only a later CPU or buffer write makes guest memory count again.
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
+		s.kept_hash = SharesPages(s) ? GuestHash(s) : 0;
 	}
 	s.write_frame = g.frame;
 	s.use_tick  = tick;
@@ -2628,7 +2657,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int           n   = more + std::snprintf(
         out, static_cast<size_t>(size),
         "device %.0f MB textures %llu (%.0f MB) staging %.0f MB (waits %llu, retries %llu) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
-        "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu",
+        "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu kept %llu",
         double(G().device.currentAllocatedSize) / 1048576.0, (unsigned long long)now.textures,
         double(now.texture_bytes) / 1048576.0, double(staging) / 1048576.0,
         (unsigned long long)now.staging_waits, (unsigned long long)now.upload_retries,
@@ -2642,7 +2671,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(now.shape_misses - prev.shape_misses) / f,
         double(now.memory_uploads - prev.memory_uploads) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
-        (unsigned long long)now.views, (unsigned long long)now.samplers);
+        (unsigned long long)now.views, (unsigned long long)now.samplers, (unsigned long long)now.kept);
 	prev = now;
 	return n;
 }
