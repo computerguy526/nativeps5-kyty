@@ -32,6 +32,9 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "keel/cap/capRecorder.h"
+#if defined(KEEL_GPU)
+#include "keel/agc/nids.h"
+#endif
 #include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
 #if defined(KEEL_GPU)
@@ -864,6 +867,11 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 	Libs::InitLibKernel_1_Mem(&symbols);
 
 	uint32_t missing = 0;
+#if defined(KEEL_GPU)
+	// keel (side branch): KEEL_AGC=1 binds Keel's AGC functions, 2 runs both and compares (src/keel/agc/nids.h).
+	const auto keel_agc_mode = Keel::Agc::ModeFromEnvironment();
+	uint32_t   keel_agc_bound = 0;
+#endif
 	for (uint32_t i = 0; i < g_row_count; ++i) {
 		void* target = nullptr;
 		if (g_rows[i].binding == KYTY_GPU_BINDING_BRIDGE) {
@@ -871,6 +879,12 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 		} else if (const auto* record = symbols.FindByNid(g_rows[i].nid, Loader::SymbolType::Func);
 		           record != nullptr) {
 			target = reinterpret_cast<void*>(record->vaddr);
+#if defined(KEEL_GPU)
+			if (const void* keel = Keel::Agc::Resolve(g_rows[i].function, keel_agc_mode); keel != nullptr) {
+				target = const_cast<void*>(keel);
+				++keel_agc_bound;
+			}
+#endif
 		}
 		if (target == nullptr) {
 			Log(2, "init: %s %s (%s) has no implementation", g_rows[i].library, g_rows[i].nid,
@@ -887,6 +901,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 	if (missing != 0) {
 		return KYTY_GPU_E_UNKNOWN_NID;
 	}
+#if defined(KEEL_GPU)
+	Log(0, "init: KEEL_AGC=%d (%u exports bound to keel_agc)", static_cast<int>(keel_agc_mode), keel_agc_bound);
+#endif
 	g_state.store(State::Initialized);
 	Log(0, "init: %u graphics NIDs bound (Kyty %s, source %s)", g_row_count, KYTY_GIT_VERSION,
 	    KYTY_NPS5_SRC_SHA);

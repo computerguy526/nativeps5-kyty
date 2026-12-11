@@ -790,6 +790,19 @@ if(APPLE)
 	endforeach()
 endif()
 
+# keel_agc (workstream D): differential test of src/keel/agc against Kyty's libs/agc.cpp. Kyty's object is linked with
+# stubs (tests/keel/KeelAgcStubs.cpp) for the process services its other functions use, hence dynamic_lookup.
+# tests/keel/build_agc_tests.sh builds and runs the same sources without cmake (this is the path run on b1).
+if(APPLE)
+	file(GLOB keel_agc_test_src "${KYTY_SOURCE_DIR}/keel/agc/*.cpp")
+	add_executable(keel_agc_diff_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelAgcDiffTests.cpp"
+		"${KYTY_TESTS_DIR}/keel/KeelAgcStubs.cpp" ${keel_agc_test_src}
+		"${KYTY_SOURCE_DIR}/libs/agc.cpp" "${KYTY_SOURCE_DIR}/common/guestAddress.cpp")
+	target_include_directories(keel_agc_diff_tests PRIVATE ${inc_headers})
+	target_link_libraries(keel_agc_diff_tests fmt::fmt)
+	target_link_options(keel_agc_diff_tests PRIVATE -Wl,-undefined,dynamic_lookup)
+endif()
+
 # KYTY_LIMITER: per-frame limiter verdict, median, GPU-interval clipping, event packing (renderer/limiterLogic.h, header only), no GPU.
 add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
 target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -4316,7 +4329,8 @@ if(APPLE)
 	#   cmake --build <dir> --target keel_gpu
 	set(kyty_keel_own ${kyty_psm_own_all})
 	list(FILTER kyty_keel_own EXCLUDE REGEX "/psm_seam_stubs\\.S$")
-	list(APPEND kyty_keel_own "${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp"
+	file(GLOB keel_agc_src "${KYTY_SOURCE_DIR}/keel/agc/*.cpp")
+	list(APPEND kyty_keel_own ${keel_agc_src} "${KYTY_SOURCE_DIR}/keel/front/render_registry.cpp"
 		"${KYTY_SOURCE_DIR}/keel/front/keel_legacy_stats.S")
 	add_library(keel_gpu SHARED EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/hybrid/kytyGpuBridge.cpp" ${kyty_gpu_psm_src} ${kyty_keel_own})
 	target_compile_definitions(keel_gpu PRIVATE KYTY_GPU_BUILDING_DLL=1 KYTY_GPU_DYLIB=1 KYTY_PSM=1 KEEL_GPU=1)
