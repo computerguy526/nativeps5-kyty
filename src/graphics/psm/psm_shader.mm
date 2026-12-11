@@ -606,18 +606,37 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	return job->module;
 }
 
+namespace {
+// A built module's text; "": it is not there any more.
+std::string TextOf(const ShaderModule& m) {
+	auto& s = S();
+	{
+		std::scoped_lock lock(s.library_mutex);
+		if (const auto it = s.texts.find(&m); it != s.texts.end()) return it->second;
+	}
+	if (m.text.Empty() || !Cache::IsOpen()) return {};
+	return Cache::GetStore().Text(m.text).value_or(std::string());
+}
+} // namespace
+
+id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fragment) {
+	if (mesh == nullptr || mesh->stage != ShaderType::Mesh) return nil;
+	std::string msl = TextOf(*mesh);
+	if (msl.empty() || !MslFitMesh(msl, fragment != nullptr ? fragment->refl.input_locations : 0u)) return nil;
+	NSError*        error    = nil;
+	id<MTLFunction> function = [MakeLibrary(msl, {}, &error) newFunctionWithName:@"main0"];
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1) < 8) {
+		std::fprintf(stderr, "[psm] mesh shader %s puts out more than Metal takes: less of it%s%.300s\n", KeyName(*mesh).c_str(),
+		             error != nil ? ": " : "", error != nil ? error.localizedDescription.UTF8String : "");
+	}
+	return function;
+}
+
 LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment) {
 	auto& s = S();
 	if (!s.link || vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
-	const auto text = [&s](const ShaderModule& m) -> std::string {
-		{
-			std::scoped_lock lock(s.library_mutex);
-			if (const auto it = s.texts.find(&m); it != s.texts.end()) return it->second;
-		}
-		if (m.text.Empty() || !Cache::IsOpen()) return {};
-		return Cache::GetStore().Text(m.text).value_or(std::string());
-	};
-	std::string vs = text(*vertex), fs = text(*fragment);
+	std::string vs = TextOf(*vertex), fs = TextOf(*fragment);
 	LinkStats   stats;
 	if (vs.empty() || fs.empty() || !MslLink(vs, fs, &stats)) return {};
 	LinkedFunctions out;

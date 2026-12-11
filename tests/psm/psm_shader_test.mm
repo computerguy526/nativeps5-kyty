@@ -403,6 +403,151 @@ static void OptionTextTest() {
 	for (uint32_t bit = 3; bit < 12; bit++) CHECK(ConverterVersion(1u << (bit + ShaderOptShift)) == SpirvOptionsVersion);
 }
 
+// A mesh function of `vertices` in the form SPIRV-Cross gives it: a strip over the whole target, four parameters, and
+// two of them handed over once more by primitives (one ANDed, one for each corner).
+static std::string MeshText(uint32_t vertices, uint32_t primitives) {
+	const auto v = std::to_string(vertices), p = std::to_string(primitives);
+	std::string t = "#include <metal_stdlib>\nusing namespace metal;\n\nconstant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(32, 1, 1);\n\n"
+	                "struct spvPerVertex\n{\n    float4 gl_Position [[position]];\n";
+	for (int k = 0; k < 4; k++) t += "    float4 out_param_" + std::to_string(k) + " [[user(locn" + std::to_string(k) + ")]];\n";
+	t += "};\n\nstruct spvPerPrimitive\n{\n    uint4 out_param_1_prim [[user(locn17)]];\n    uint4 out_param_2_prim0 [[user(locn26)]];\n"
+	     "    uint4 out_param_2_prim1 [[user(locn27)]];\n    uint4 out_param_2_prim2 [[user(locn28)]];\n    bool gl_CullPrimitiveEXT [[primitive_culled]];\n};\n\n"
+	     "using spvMesh_t = mesh<spvPerVertex, spvPerPrimitive, " + v + ", " + p + ", topology::triangle>;\n\n"
+	     "static inline __attribute__((always_inline))\nvoid _69(thread uint& gl_LocalInvocationIndex";
+	struct Array {
+		const char *type, *name;
+		bool        primitive;
+	};
+	const Array arrays[] {{"float4", "gl_Position", false},        {"float4", "out_param_0", false},      {"float4", "out_param_1", false},
+	                      {"float4", "_22", false},                {"uint4", "out_param_1_prim", true},   {"float4", "out_param_2", false},
+	                      {"float4", "_30", false},                {"uint4", "out_param_2_prim0", true},  {"uint4", "out_param_2_prim1", true},
+	                      {"uint4", "out_param_2_prim2", true},    {"float4", "out_param_3", false},      {"uint3", "gl_PrimitiveTriangleIndicesEXT", true},
+	                      {"bool", "gl_CullPrimitiveEXT", true}};
+	for (const auto& a: arrays) t += std::string(", threadgroup ") + a.type + " (&" + a.name + ")[" + (a.primitive ? p : v) + "]";
+	t += ", threadgroup uint (&lds_dwords)[1024], threadgroup uint2& spvMeshSizes)\n{\n"
+	     "    if (gl_LocalInvocationIndex == 0)\n    {\n        spvMeshSizes = uint2(" + v + "u, " + p + "u);\n    }\n"
+	     "    lds_dwords[gl_LocalInvocationIndex * 32u] = gl_LocalInvocationIndex;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+	     "    uint _5 = lds_dwords[((gl_LocalInvocationIndex + 1u) & 31u) * 32u];\n"
+	     "    for (uint _6 = gl_LocalInvocationIndex; _6 < " + v + "u; _6 += 32u)\n    {\n"
+	     "        _22[_6] = float4(float(_6 >> 2u), 3.0, float(_6 >> 1u), 5.0);\n        _30[_6] = float4(float(_6), float(_6) * 0.5, 7.0, float(_5) * 0.0);\n    }\n"
+	     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+	     "    for (uint _7 = gl_LocalInvocationIndex; _7 < " + v + "u; _7 += 32u)\n    {\n"
+	     "        gl_Position[_7] = float4(float(_7 >> 1u) / " + std::to_string(vertices / 2 - 1) + ".0 * 2.0 - 1.0, (_7 & 1u) != 0u ? 1.0 : -1.0, 0.5, 1.0);\n"
+	     "        out_param_0[_7] = float4(float(_7), 1.0, 2.0, 3.0);\n        out_param_1[_7] = _22[_7];\n        out_param_2[_7] = _30[_7];\n"
+	     "        out_param_3[_7] = float4(float(_7) * 0.25, (_7 & 1u) != 0u ? 1.0 : 0.0, 0.0, 1.0);\n    }\n"
+	     "    for (uint _8 = gl_LocalInvocationIndex; _8 < " + p + "u; _8 += 32u)\n    {\n"
+	     "        uint _9 = _8 & 511u;\n        uint _10 = (_8 + 1u) & 511u;\n        uint _11 = (_8 + 2u) & 511u;\n"
+	     "        gl_PrimitiveTriangleIndicesEXT[_8] = uint3(_9, _10, _11);\n        gl_CullPrimitiveEXT[_8] = (_8 % 7u) == 5u;\n"
+	     "        out_param_1_prim[_8] = (as_type<uint4>(_22[_9]) & as_type<uint4>(_22[_10])) & as_type<uint4>(_22[_11]);\n"
+	     "        out_param_2_prim0[_8] = as_type<uint4>(_30[_9]);\n        out_param_2_prim1[_8] = as_type<uint4>(_30[_10]);\n"
+	     "        out_param_2_prim2[_8] = as_type<uint4>(_30[_11]);\n    }\n}\n\n"
+	     "[[mesh]] void main0(uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], spvMesh_t spvMesh)\n{\n    threadgroup uint2 spvMeshSizes;\n";
+	for (const auto& a: arrays) t += std::string("    threadgroup ") + a.type + " " + a.name + "[" + (a.primitive ? p : v) + "];\n";
+	t += "    threadgroup uint lds_dwords[1024];\n    if (gl_LocalInvocationIndex == 0) spvMeshSizes.y = 0u;\n    _69(gl_LocalInvocationIndex";
+	for (const auto& a: arrays) t += std::string(", ") + a.name;
+	t += ", lds_dwords, spvMeshSizes);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (spvMeshSizes.y == 0)\n    {\n        return;\n    }\n"
+	     "    spvMesh.set_primitive_count(min(spvMeshSizes.y, " + p + "u));\n"
+	     "    const uint spvThreadCount [[maybe_unused]] = (gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z);\n"
+	     "    for (uint spvVI = gl_LocalInvocationIndex; spvVI < min(spvMeshSizes.x, " + v + "u); spvVI += spvThreadCount)\n    {\n        spvPerVertex spvV = {};\n"
+	     "        spvV.gl_Position = gl_Position[spvVI];\n";
+	for (int k = 0; k < 4; k++) t += "        spvV.out_param_" + std::to_string(k) + " = out_param_" + std::to_string(k) + "[spvVI];\n";
+	t += "        spvMesh.set_vertex(spvVI, spvV);\n    }\n    for (uint spvPI = gl_LocalInvocationIndex; spvPI < min(spvMeshSizes.y, " + p + "u); spvPI += spvThreadCount)\n    {\n";
+	for (int k = 0; k < 3; k++) {
+		t += "        spvMesh.set_index(spvPI * 3u + " + std::to_string(k) + "u, gl_PrimitiveTriangleIndicesEXT[spvPI]." + "xyz"[k] + ");\n";
+	}
+	t += "        spvPerPrimitive spvP = {};\n";
+	for (const char* name: {"out_param_1_prim", "out_param_2_prim0", "out_param_2_prim1", "out_param_2_prim2", "gl_CullPrimitiveEXT"}) {
+		t += std::string("        spvP.") + name + " = " + name + "[spvPI];\n";
+	}
+	return t + "        spvMesh.set_primitive(spvPI, spvP);\n    }\n}\n\n";
+}
+
+// A mesh function over Metal's 32 KiB, with less to hand over: the pixel function gets the same.
+static void FitMeshTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	// All four of the primitives' values | the first one only.
+	const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n\nstruct main0_in\n{\n    float4 in_param_0 [[user(locn0), flat]];\n"
+	                         "    float4 in_param_3 [[user(locn3)]];\n    uint4 in_param_1_prim0 [[user(locn17)]];\n";
+	const std::string all  = head + "    uint4 in_param_2_prim0 [[user(locn26)]];\n    uint4 in_param_2_prim1 [[user(locn27)]];\n    uint4 in_param_2_prim2 [[user(locn28)]];\n};\n\n"
+	                                "fragment float4 main0(main0_in in [[stage_in]])\n{\n    return float4(in.in_param_0.xy, in.in_param_3.xy) + as_type<float4>(in.in_param_1_prim0)"
+	                                " + as_type<float4>(in.in_param_2_prim0) * 2.0 + as_type<float4>(in.in_param_2_prim1) * 4.0 + as_type<float4>(in.in_param_2_prim2).yxzw * 8.0;\n}\n";
+	const std::string one  = head + "};\n\nfragment float4 main0(main0_in in [[stage_in]])\n{\n    return float4(in.in_param_0.xy, in.in_param_3.xy) + as_type<float4>(in.in_param_1_prim0);\n}\n";
+	constexpr uint32_t One = 1u << 0u | 1u << 3u | 1u << 17u, All = One | 7u << 26u;
+	const auto build = [&](const std::string& mesh, const std::string& pixel) -> id<MTLRenderPipelineState> {
+		NSError*       error = nil;
+		id<MTLLibrary> m = [device newLibraryWithSource:@(mesh.c_str()) options:nil error:&error], f = [device newLibraryWithSource:@(pixel.c_str()) options:nil error:&error];
+		CHECK(m != nil && f != nil);
+		if (m == nil || f == nil) {
+			std::printf("%s\n", error.localizedDescription.UTF8String);
+			return nil;
+		}
+		auto* d            = [MTLMeshRenderPipelineDescriptor new];
+		d.meshFunction     = [m newFunctionWithName:@"main0"];
+		d.fragmentFunction = [f newFunctionWithName:@"main0"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+		return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+	};
+	const auto draw = [&](id<MTLRenderPipelineState> pso) {
+		constexpr uint32_t    Size = 128;
+		std::vector<uint32_t> out(Size * Size * 4);
+		if (pso == nil) return out;
+		auto* td       = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:Size height:Size mipmapped:NO];
+		td.usage       = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> target = [device newTextureWithDescriptor:td];
+		auto*          rp     = [MTLRenderPassDescriptor new];
+		rp.colorAttachments[0].texture     = target;
+		rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLCommandBuffer>        cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e  = [cb renderCommandEncoderWithDescriptor:rp];
+		[e setRenderPipelineState:pso];
+		[e drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		[target getBytes:out.data() bytesPerRow:Size * 16 fromRegion:MTLRegionMake2D(0, 0, Size, Size) mipmapLevel:0];
+		return out;
+	};
+	const auto drawn = [](const std::vector<uint32_t>& picture) {
+		return static_cast<size_t>(std::count_if(picture.begin(), picture.end(), [](uint32_t w) { return w != 0; }));
+	};
+	for (const auto& [pixel, inputs]: {std::pair {all, All}, {one, One}}) {
+		// One that fits anyway: the same picture.
+		const auto  small = MeshText(64, 62);
+		std::string fit   = small;
+		CHECK(MslFitMesh(fit, inputs));
+		CHECK(fit.find("out_param_1 [[user(locn1)]]") == std::string::npos && fit.find("out_param_3 [[user(locn3)]]") != std::string::npos);
+		CHECK((fit.find("out_param_2_prim1 [[user(locn27)]]") != std::string::npos) == (inputs == All));
+		CHECK(fit.find("spvP.out_param_1_prim = (as_type<uint4>(_22[spvI.x]) & as_type<uint4>(_22[spvI.y])) & as_type<uint4>(_22[spvI.z]);") != std::string::npos);
+		const auto before = draw(build(small, pixel)), after = draw(build(fit, pixel));
+		CHECK(drawn(before) > 20000 && before == after);
+		std::string again = fit;
+		CHECK(!MslFitMesh(again, inputs) && again == fit);
+		// One that Metal refuses.
+		std::string large = MeshText(256, 254);
+		CHECK(build(large, pixel) == nil);
+		CHECK(MslFitMesh(large, inputs));
+		id<MTLRenderPipelineState> pso = build(large, pixel);
+		CHECK(pso != nil);
+		CHECK(drawn(draw(pso)) > 20000);
+	}
+	// Left alone: a value that is not its vertices' alone, an array something else reads, another form.
+	std::string own = MeshText(64, 62);
+	own.replace(own.find("as_type<uint4>(_30[_10])"), 24, "as_type<uint4>(_30[_10]) + _8");
+	CHECK(MslFitMesh(own, All) && own.find("out_param_2_prim1[_8] = ") != std::string::npos && own.find("out_param_2_prim0[_8] = ") == std::string::npos);
+	std::string read = MeshText(64, 62);
+	read.replace(read.find("_30[_7];\n"), 9, "_30[_7] + out_param_1[_7];\n");
+	CHECK(MslFitMesh(read, All) && read.find("out_param_1 [[user(locn1)]]") != std::string::npos);
+	CHECK(build(own, all) != nil && build(read, all) != nil);
+	std::string other = "fragment float4 main0() { return 0; }\n";
+	CHECK(!MslFitMesh(other, 0));
+	// Without a pixel function's inputs one of the primitives' values stays (a structure needs a member).
+	std::string depth = MeshText(64, 62);
+	CHECK(MslFitMesh(depth, 0) && depth.find("out_param_0 [[user") == std::string::npos && depth.find("gl_CullPrimitiveEXT [[primitive_culled]]") != std::string::npos);
+	CHECK(build(depth, "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 main0(float4 p [[position]]) { return p; }\n") != nil);
+}
+
 // A pipeline's two texts cut down to what the pixel function reads: the same picture, fewer parameters.
 static void LinkTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n\n";
@@ -764,6 +909,7 @@ int main() {
 		OptionTextTest();
 		ReadTest(device, queue);
 		LinkTest(device, queue);
+		FitMeshTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);
 		ShutdownShaders();

@@ -95,6 +95,9 @@ struct LinkedFunctions {
 	id<MTLFunction> vertex = nil, fragment = nil;
 };
 LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment);
+// A mesh function that Metal refused as too large, made again for this pixel function with less to hand over
+// (MslFitMesh). Nil: it cannot be. Any thread; takes as long as compiling it.
+id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fragment);
 #endif
 
 // Guest shaders that are never run (Failed at once): those known to hang the GPU, and

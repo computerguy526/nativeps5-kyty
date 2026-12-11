@@ -232,6 +232,12 @@ struct LinkStats {
 };
 bool MslLink(std::string& vertex, std::string& pixel, LinkStats* stats = nullptr);
 
+// A mesh function that puts out, or keeps in threadgroup memory, more than Metal's 32 KiB, rewritten for a pixel
+// function that reads these locations (a mask): outputs it does not read are left out, and what a primitive hands
+// over from its vertices is made at the end from those. What the pixel function gets is the same. False: there is
+// nothing of that kind, or it is not in the expected form; the text stays.
+bool MslFitMesh(std::string& msl, uint32_t pixel_inputs);
+
 // Reflection as bytes for the disk cache.
 std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);
 bool                 DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl);

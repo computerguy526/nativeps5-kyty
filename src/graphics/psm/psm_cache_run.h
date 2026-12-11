@@ -11,9 +11,9 @@
 //   NPS5_PSM_PREPARE_THREADS=<n>  (default: the performance cores - 2)
 //   NPS5_PSM_PREPARE_WAIT_S=<n>   the first draw waits this long for it at most (default 60; with a list 900)
 //   NPS5_PSM_PREPARE_HOLD=<how>   how much of a list (NPS5_PSM_LIST) it waits for, while this Mac has not built
-//                                 it all once: "scene" (default: the scene the game starts in, all of a list that
-//                                 names none), "all" or "none"; the rest is built beside the game, what the scene
-//                                 it enters needs before the rest
+//                                 it all once: "all" (default), "scene" (the scene the game starts in; all of a
+//                                 list that names none) or "none"; the rest is built beside the game, what the
+//                                 scene it enters needs before the rest
 //   NPS5_PSM_PREPARE_SCENES=a,b   these count as the scene it starts in
 //   KYTY_PIPELINE_LIST_PREPARE=1  a prepare run: everything is built, then the process ends (exit code 0)
 //   NPS5_PSM_DIAG_LIVE_KEYS=1     names every live build's nearest record and what differs
