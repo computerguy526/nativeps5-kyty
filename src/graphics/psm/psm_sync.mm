@@ -61,7 +61,7 @@ struct AtomicStats {
 	std::array<std::atomic<uint64_t>, N<WaitReason>()>  wait_ns {};
 	std::array<std::atomic<uint64_t>, N<BarrierKind>()> barriers {};
 	std::atomic<uint64_t> flushes_held {0}, encoder_splits {0}, memory_barriers {0}, commits {0}, fills_cpu {0},
-	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, gpu_ns {0}, cb_errors {0},
+	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, gpu_ns {0}, cb_errors {0},
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
 	    loose_older {0}, loose_newest {0};
@@ -1326,7 +1326,55 @@ NSString* const g_kernels = @"#include <metal_stdlib>\n"
                              "                     uint i [[thread_position_in_grid]]) { d[i] = v; }\n"
                              "kernel void psm_copy(device uint* d [[buffer(0)]],\n"
                              "                     const device uint* s [[buffer(1)]],\n"
-                             "                     uint i [[thread_position_in_grid]]) { d[i] = s[i]; }\n";
+                             "                     uint i [[thread_position_in_grid]]) { d[i] = s[i]; }\n"
+                             // An occlusion query's counters: one of each of the 16 pairs.
+                             "struct Query { ulong address, value; };\n"
+                             "kernel void psm_query(const device Query* q [[buffer(0)]],\n"
+                             "                      uint i [[thread_position_in_grid]]) {\n"
+                             "  device ulong* d = reinterpret_cast<device ulong*>(q[i].address);\n"
+                             "  for (uint k = 0; k < 16; k++) d[k * 2] = q[i].value; }\n";
+
+// The answers to occlusion queries that go behind recorded writes of their memory (psm_sync.h, QueryResult).
+struct QueryQueue {
+	struct Result {
+		uint64_t address, value; // a GPU address
+	};
+	std::mutex                             mutex;
+	std::unordered_map<uint64_t, uint64_t> writes; // 256-byte piece of guest memory -> tick of a recorded small write
+	std::vector<Result>                    results;
+	std::unordered_set<uint64_t>           pieces; // of `results`
+	std::atomic<bool>                      any {false};
+};
+QueryQueue& Queries() {
+	static auto* queue = new QueryQueue;
+	return *queue;
+}
+bool OrdersQueries() {
+	static const bool on = EnvBool("NPS5_PSM_QUERY_ORDER", false);
+	return on;
+}
+constexpr uint64_t QuerySmallWrite = 4096;
+// A recorded (GPU) write of guest memory by a packet: the answers waiting for this memory come before it.
+void NoteSmallWrite(uint64_t address, uint64_t bytes) {
+	if (!OrdersQueries() || bytes == 0 || bytes > QuerySmallWrite) {
+		return;
+	}
+	auto& q     = Queries();
+	bool  flush = false;
+	{
+		std::lock_guard lock(q.mutex);
+		if (q.writes.size() > 65536) {
+			q.writes.clear();
+		}
+		for (uint64_t piece = address >> 8u; piece <= (address + bytes - 1u) >> 8u; piece++) {
+			q.writes[piece] = CurrentTick();
+			flush |= q.pieces.contains(piece);
+		}
+	}
+	if (flush) {
+		FlushQueryResults();
+	}
+}
 
 // One dword kernel over `dwords` elements on the open compute encoder.
 bool EncodeDwords(const char* function, id<MTLBuffer> dst, uint64_t dst_offset, id<MTLBuffer> src,
@@ -1468,6 +1516,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 		return;
 	}
 	NoteGpuWrite(dst, ref.size);
+	NoteSmallWrite(dst, bytes);
 	if (bytes <= 8u && s.pass_open && s.small_fills.size() < 1024) {
 		s.small_fills.push_back({dst, ref.buffer, ref.offset, static_cast<uint32_t>(ref.size / 4u), value});
 		s.stats.fills_held.fetch_add(1, std::memory_order_relaxed);
@@ -1478,6 +1527,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 }
 
 bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
+	FlushQueryResults(); // who sees the label may read them
 	auto& s = S();
 	if (bytes == 0 || bytes > 8u || ((dst | bytes) & 3u) != 0 || !GpuBusy() ||
 	    Memory::IsGpuWritten(dst, bytes)) {
@@ -1596,12 +1646,82 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 		return false;
 	}
 	NoteGpuWrite(dst, bytes);
+	NoteSmallWrite(dst, bytes);
 	if (!EncodeDwords("psm_copy", ref.buffer, ref.offset, staged.buffer, staged.offset, 0,
 	                  bytes / 4u)) {
 		return false;
 	}
 	S().stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
 	return true;
+}
+
+bool QueryResult(uint64_t address, uint64_t value) {
+	constexpr uint64_t Span = (16u * 2u - 1u) * sizeof(uint64_t); // 16 counters, 16 bytes apart
+	if (!OrdersQueries()) {
+		return false;
+	}
+	auto&          q     = Queries();
+	const uint64_t first = address >> 8u, last = (address + Span - 1u) >> 8u;
+	{
+		std::lock_guard lock(q.mutex);
+		const auto      recorded = [&](uint64_t piece) {
+            const auto it = q.writes.find(piece);
+            return it != q.writes.end() && !IsFree(it->second);
+		};
+		if (!recorded(first) && !recorded(last)) {
+			return false;
+		}
+	}
+	const auto ref = Memory::Resolve(address, Span);
+	if (!ref || ref.size < Span) {
+		return false;
+	}
+	NoteGpuWrite(address, Span);
+	bool full = false;
+	{
+		std::lock_guard lock(q.mutex);
+		q.results.push_back({ref.gpu_address, value});
+		q.pieces.insert(first);
+		q.pieces.insert(last);
+		full = q.results.size() >= 16384;
+		q.any.store(true, std::memory_order_release);
+	}
+	S().stats.query_results.fetch_add(1, std::memory_order_relaxed);
+	if (full) {
+		FlushQueryResults();
+	}
+	return true;
+}
+
+void FlushQueryResults() {
+	auto& q = Queries();
+	if (!q.any.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::vector<QueryQueue::Result> results;
+	{
+		std::lock_guard lock(q.mutex);
+		results.swap(q.results);
+		q.pieces.clear();
+		q.any.store(false, std::memory_order_release);
+	}
+	if (results.empty()) {
+		return;
+	}
+	auto pipeline = Compute::BuiltinPipeline("psm_query", g_kernels, @"psm_query");
+	const auto staged = Memory::Upload(results.data(), results.size() * sizeof(QueryQueue::Result), 16);
+	if (pipeline == nil || staged.buffer == nil) {
+		Unsupported("occlusion query results");
+		return;
+	}
+	@autoreleasepool {
+		auto encoder = ComputeEncoder();
+		BeforeDispatch(encoder, true);
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:staged.buffer offset:staged.offset atIndex:0];
+		[encoder dispatchThreads:MTLSizeMake(results.size(), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	}
+	S().stats.query_flushes.fetch_add(1, std::memory_order_relaxed);
 }
 
 // --- CPU readback -----------------------------------------------------------------------------
@@ -1827,6 +1947,8 @@ Stats GetStats() noexcept {
 	r.copies_cpu      = a.copies_cpu.load();
 	r.copies_gpu      = a.copies_gpu.load();
 	r.writes_gpu      = a.writes_gpu.load();
+	r.query_results   = a.query_results.load();
+	r.query_flushes   = a.query_flushes.load();
 	r.writes_cpu      = a.writes_cpu.load();
 	r.label_fills     = a.label_fills.load();
 	r.gpu_ns          = a.gpu_ns.load();
@@ -1911,6 +2033,8 @@ int FormatStats(char* out, int size) {
 	add(" copy %llu/%llu wd-gpu %llu", static_cast<unsigned long long>(now.copies_cpu - old.copies_cpu),
 	    static_cast<unsigned long long>(now.copies_gpu - old.copies_gpu),
 	    static_cast<unsigned long long>(now.writes_gpu - old.writes_gpu));
+	add(" queries %llu/%llu", static_cast<unsigned long long>(now.query_results - old.query_results),
+	    static_cast<unsigned long long>(now.query_flushes - old.query_flushes));
 	add(" ptr %llu/%llu", static_cast<unsigned long long>(now.ptr_reads - old.ptr_reads),
 	    static_cast<unsigned long long>(now.ptr_ticks - old.ptr_ticks));
 	add(" vertex waits %llu mem passes %llu samples %llu/%llu",

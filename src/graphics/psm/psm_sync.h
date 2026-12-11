@@ -144,6 +144,13 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
 // label the caller registers) while guest threads see it in order. False: nothing was recorded.
 [[nodiscard]] bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value);
 void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool src_gds);
+// An occlusion query's counters (EVENT_WRITE ZPASS_DONE), which are answered without the GPU: `value` into 16 qwords 16
+// bytes apart. True: recorded on the GPU timeline, because a recorded write covers that memory (the game's own clear of
+// the query, which would come after a write by the CPU and make everything invisible). False: the caller writes them.
+// NPS5_PSM_QUERY_ORDER=1 (off): otherwise always false.
+[[nodiscard]] bool QueryResult(uint64_t address, uint64_t value);
+// The answers recorded so far, before what follows may read them: a dispatch, a label, the end of the command buffer.
+void FlushQueryResults();
 // WRITE_DATA: true when the bytes were recorded on the GPU timeline (the destination is written by
 // uncompleted GPU work); false: the caller writes them with the CPU now.
 [[nodiscard]] bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes);
@@ -241,6 +248,7 @@ struct Stats {
 	uint64_t memory_barriers = 0; // in-encoder memory barriers
 	uint64_t commits         = 0;
 	uint64_t fills_cpu = 0, fills_gpu = 0, fills_held = 0, copies_cpu = 0, copies_gpu = 0, writes_gpu = 0, writes_cpu = 0, label_fills = 0;
+	uint64_t query_results = 0, query_flushes = 0; // NPS5_PSM_QUERY_ORDER
 	uint64_t gpu_ns     = 0; // sum of GPUEndTime - GPUStartTime
 	uint64_t cb_errors  = 0;
 	uint64_t ptr_reads = 0, ptr_ticks = 0; // NotePointerWrites

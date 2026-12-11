@@ -579,6 +579,7 @@ void PublishSources(const ShaderRecompiler::IR::CompiledShaderInfo& info,
 }
 
 void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& args) {
+	Sync::FlushQueryResults(); // the kernel may count them; before its own ranges are collected
 	const auto& cs = shaders.GetCs();
 	if (cs.cs_regs.data_addr == 0 || Sync::DeviceLost() ||
 	    (!Guard::MaySubmit() && !Guard::AwaitRecovery())) {

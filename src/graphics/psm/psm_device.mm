@@ -790,6 +790,7 @@ uint64_t Commit(const char* cause) {
 	if (g.cb == nil) {
 		return 0;
 	}
+	Sync::FlushQueryResults();
 	EndEncoders();
 	NotePassLog("commit");
 	CommitUploads();

@@ -217,6 +217,7 @@ bool PointerMayWrite(uint64_t address) noexcept;
 namespace Sync { // psm_sync.h
 const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
 void           ReleaseGds(const uint8_t* data) noexcept;
+bool           QueryResult(uint64_t address, uint64_t value);
 } // namespace Sync
 } // namespace Psm
 #endif
@@ -5971,6 +5972,12 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
 			constexpr uint64_t counter_mask = ready_bit - 1u;
 			auto*              results      = Guest::Ptr<volatile uint64_t>(event_address);
 			const auto         value        = ready_bit | m_synthetic_occlusion_counter;
+#if defined(KYTY_PSM)
+			if (Psm::Sync::QueryResult(event_address, value)) {
+				m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
+				break;
+			}
+#endif
 			StreamCopyDefer::NoteGpuOnlyWrite(event_address, (16u * 2u - 1u) * sizeof(uint64_t));
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;
