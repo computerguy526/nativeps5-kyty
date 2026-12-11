@@ -661,7 +661,10 @@ id<MTLCommandBuffer> CommandBuffer() {
 	if (g.cb == nil) {
 		MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
 		desc.retainedReferences          = EnvBool("NPS5_PSM_RETAIN", true);
-		desc.errorOptions = EnvBool("NPS5_PSM_CB_DIAG", true)
+		// NPS5_PSM_CB_DIAG: 1 (on) a GPU error names the encoders that failed; 2 measures what that costs:
+		// on and off in turns of 100 frames.
+		static const int64_t diag = EnvInt("NPS5_PSM_CB_DIAG", 1);
+		desc.errorOptions = diag == 1 || (diag == 2 && (g.presents / 100u) % 2u == 0)
 		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
 		                        : MTLCommandBufferErrorOptionNone;
 		g.cb = [g.queue commandBufferWithDescriptor:desc];

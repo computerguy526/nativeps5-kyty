@@ -313,7 +313,9 @@ struct DrawJob {
 	const Program*        vertex      = nullptr;
 	const Program*        pixel       = nullptr;
 	uint64_t              vertex_hash = 0;
+	uint64_t              programs    = 0; // a key of both stages' guest programs
 	bool                  ps_active   = false;
+	bool                  query_only  = false; // NPS5_PSM_QUERY_SKIP=2: it would have been left out
 	// A queued draw's own copies (psm_stage.h).
 	uint32_t       barriers = 0; // Sync::BarrierKinds (bits) before it
 	DrawArgs       args;
@@ -333,6 +335,7 @@ struct DrawState {
 	std::mutex                             large_mutex;
 	std::unordered_map<uint64_t, uint32_t> large_meshes; // guest shader -> times its groups are halved
 	std::atomic<bool>                      large_any {false}; // large_meshes holds one
+	KnownPrograms                          query_programs; // write no memory (NPS5_PSM_QUERY_SKIP)
 	uint64_t              pipelines_seen = 0, pipeline_ns_seen = 0;
 	uint64_t              frame = 0;
 	bool                  initialized = false;
@@ -1157,6 +1160,18 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 		d.prepared.switched_off++;
 		return Prepared::Done;
 	}
+	// NPS5_PSM_QUERY_SKIP (off): an occlusion query's box, which EncodeDraw leaves out, is left out here once
+	// its programs are known to write no memory; 2: it goes on, and EncodeDraw says where that would be wrong.
+	static const int64_t query_skip = EnvInt("NPS5_PSM_QUERY_SKIP", 0);
+	job.programs   = vertex_params.hash ^ (ps_active ? std::rotl(pixel_params.hash, 17) : 0u);
+	job.query_only = query_skip != 0 && !mesh && OcclusionDrawSkip::Enabled() &&
+	                 !WritesTargets(pass.color_mask, pass.depth.bound, pass.depth.depth_write, pass.depth.depth_clear,
+	                                pass.depth.stencil_write, pass.depth.stencil_clear) &&
+	                 d.query_programs.Has(job.programs);
+	if (job.query_only && query_skip == 1) {
+		d.prepared.query_only++;
+		return Prepared::Done;
+	}
 
 	uint32_t push_cursor = IR::PushData::GraphicsPushStart(
 	    mesh ? IR::PushData::MeshDrawDwords(vertex_info.mesh.split_groups != 0) : 0,
@@ -1324,7 +1339,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		     (pixel_module->refl.writes_memory || pixel->info.has_address_writes));
 		if (OcclusionDrawSkip::Classify(facts) == OcclusionDrawSkip::Verdict::Skip) {
 			d.counters.query_only++;
+			d.query_programs.Add(job.programs);
 			return true;
+		}
+		if (job.query_only) [[unlikely]] {
+			PSM_LOG("query skip: WRONG, programs %016llx write", static_cast<unsigned long long>(job.programs));
 		}
 	}
 
@@ -2138,6 +2157,7 @@ DrawCounters TakeDrawCounters() {
 	out.unsupported += d.prepared.unsupported;
 	out.no_target += d.prepared.no_target;
 	out.switched_off += d.prepared.switched_off;
+	out.query_only += d.prepared.query_only;
 	out.encode_ns += d.prepared.encode_ns;
 	d.prepared = {};
 	if (auto* stage = Stage(); stage != nullptr) {
