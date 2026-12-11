@@ -251,7 +251,9 @@ inline constexpr Word PlayQueries[] = {
     {"NPS5_PSM_FLIP_NOW", "1"},    // even motion for 0.7 ms a frame: the game's clock steps 1.0 ms instead of 3.7 (one level)
     {"NPS5_PSM_QUERY_BATCH", "1"}, // thousands of occlusion queries a frame, in one go: a hitch of 60 ms is one of 35
     {"NPS5_PSM_QUERY_SKIP", "1"},  // and their boxes are not prepared
-    {"NPS5_PSM_FLUSH_DRY", "150"}, // a GPU that has run dry gets what is recorded: 3 to 4 ms a frame (two levels)
+};
+inline constexpr Word PlayDry[] = {
+    {"NPS5_PSM_FLUSH_DRY", "150"}, // a GPU that has run dry gets what is recorded: 3 to 4 ms a frame (three levels)
 };
 // MetalFX, off with KYTY_METALFX=off. How large the scene is drawn is not up to this library: the launcher and the title's
 // own option have said so before it is loaded. (A title whose profile has KYTY_METALFX needs nothing here.)
@@ -267,7 +269,9 @@ inline constexpr Word PlaySpatial[] = {
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
+    {"PPSA21567", PlayDry},
     {"PPSA21567", PlayTemporal},
+    {"PPSA01325", PlayDry},
     {"PPSA01325", PlaySpatial},
 };
 

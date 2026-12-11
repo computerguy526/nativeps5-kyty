@@ -354,7 +354,7 @@ PSM_TEST(play_words_of_each_title) {
 	};
 	const Words temporal = {{"NPS5_PSM_FLIP_NOW", "1"}, {"NPS5_PSM_QUERY_BATCH", "1"}, {"NPS5_PSM_QUERY_SKIP", "1"}, {"NPS5_PSM_FLUSH_DRY", "150"},
 	                        {"KYTY_METALFX", "temporal"}, {"NPS5_PSM_METALFX_JITTER", "1"}};
-	const Words spatial  = {{"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, {"KYTY_METALFX_MAX_IN_W", "4096"}};
+	const Words spatial  = {{"NPS5_PSM_FLUSH_DRY", "150"}, {"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, {"KYTY_METALFX_MAX_IN_W", "4096"}};
 	const Words virtual_textures = {{"NPS5_PSM_BLOCK_VIEWS", "1"}, {"KYTY_BACK_ADDRESS_BASES", "1"}, {"KYTY_BACK_ADDRESS_BASES_GFX", "1"}};
 	struct Title {
 		const char* id;
