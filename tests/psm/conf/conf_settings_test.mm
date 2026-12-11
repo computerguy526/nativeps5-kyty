@@ -23,7 +23,7 @@ static const bool g_env = [] {
 	setenv("KYTY_SCENE_SKIP_FILE", (dir + "/conf_scenery.tsv").c_str(), 1);
 	setenv("KYTY_FOLIAGE_FILE", (dir + "/conf_foliage.tsv").c_str(), 1);
 	setenv("KYTY_WIND_STEPS", "off", 1);
-	unsetenv("NPS5_PSM_LODSTATS");
+	setenv("NPS5_PSM_LODSTATS", "0", 1); // (NPS5_PSM_PLAY turns it on)
 	return true;
 }();
 
