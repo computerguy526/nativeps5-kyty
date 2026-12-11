@@ -83,6 +83,8 @@ bool HelpShaderModule(ShaderModule* module);
 void RaiseShaderModule(const ShaderModule* module);
 // The size of a record's stored text (0: none).
 [[nodiscard]] uint64_t StoredTextBytes(const Cache::ShaderRecord& record);
+// What all texts depend on besides their shaders: the converter's version and this run's switches.
+[[nodiscard]] uint64_t ShaderTextAbi();
 
 #ifdef __OBJC__
 // NPS5_PSM_LINK=1 (default 0): a render pipeline's two functions, made again from their modules' texts so that the

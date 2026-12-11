@@ -902,6 +902,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	NoteTextureUsed(texture);
 	g.presents++;
 	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
+	Cache::FollowScene();
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {
 			EndEncoders();

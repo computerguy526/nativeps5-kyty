@@ -155,7 +155,22 @@ static int Session() {
 	InitPipelines(dir.c_str());
 	if (Has("list")) {
 		Cache::StartPrepare(PrepareKernel, ListOf(std::getenv("CR_LIST")), WarmKernel);
+		if (Has("hold")) { // as a game's first draw
+			(void)Cache::WaitPrepared();
+			uint64_t done = 0, first = 0;
+			(void)Cache::PrepareProgress(done, first);
+			std::printf("FIRST %llu BUILT %llu\n", first, Cache::GetCounters().prepared >= first ? first : 0ull);
+		}
+		for (int i = 0; i < 3000 && Has("follow"); i++) { // frames of a game in a scene
+			Cache::FollowScene();
+			usleep(1000);
+		}
 		if (!Has("no-wait")) (void)Cache::WaitListed(60000);
+		if (Has("no-draw")) {
+			Cache::StopPrepare();
+			Cache::Close();
+			return 0;
+		}
 	} else if (!Has("no-prepare")) {
 		Cache::StartPrepare(PrepareKernel);
 		if (!Has("no-wait")) (void)Cache::WaitPrepared(60000);
@@ -504,6 +519,79 @@ PSM_TEST(a_list_with_one_kernel_by_many_names) {
 	PSM_EQ(named, size_t {16});
 	PSM_CHECK(r.text.find("not built (list): cs 0000000000004100: unknown here") != std::string::npos);
 	PSM_CHECK(r.text.find("not built (list): pipeline 9: made up") != std::string::npos);
+}
+
+// The records of the scene's session `a`, its pipelines in two levels, the kernels and shaders in none.
+static std::string ListByScene(const fs::path& a) {
+	Cache::Records records, list;
+	PSM_CHECK(Cache::ReadRecords(a / "psm.journal", records));
+	for (const auto& s: records.shaders) (void)list.Add(s);
+	for (size_t i = 0; i < records.pipelines.size(); i++) {
+		(void)list.Add(records.pipelines[i]);
+		list.usage[records.pipelines[i].Key()].levels = {i < 3 ? "menu" : "island"};
+	}
+	PSM_EQ(list.pipelines.size(), size_t {6});
+	PSM_CHECK(Cache::WriteRecords(a / "scenes.list", list));
+	return "CR_LIST=" + (a / "scenes.list").string();
+}
+
+// The game's first draw waits for a list, as long as this Mac has not built all of it once: after that
+// it is built beside the game (Metal's cache has it).
+PSM_TEST(the_first_draw_waits_for_a_list_once) {
+	const auto a = Dir("hold-a"), b = Dir("hold-b"), c = Dir("hold-c");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto all  = RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all"});
+	PSM_CHECK(all.text.find("FIRST 16 BUILT 16\n") != std::string::npos);
+	PSM_CHECK(fs::exists(b / "psm.prepared"));
+	PSM_CHECK(RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all"}).text.find("FIRST 0 ") != std::string::npos);
+	// Another switch of the converter's, or another list: once more.
+	PSM_CHECK(RunSession(b, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=all", "NPS5_PSM_LOOP_BUDGET=77"}).text.find("FIRST 16 ") != std::string::npos);
+	PSM_CHECK(RunSession(b, "list hold no-draw", {"CR_LIST=" + (a / "psm.journal").string(), "NPS5_PSM_PREPARE_HOLD=all"}).text.find("FIRST 16 ") !=
+	          std::string::npos);
+	PSM_CHECK(RunSession(c, "list hold no-draw", {list, "NPS5_PSM_PREPARE_HOLD=none"}).text.find("FIRST 0 ") != std::string::npos);
+	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
+}
+
+// Of a list that says where its pipelines are used: those of the scene the game starts in.
+PSM_TEST(the_first_draw_waits_for_the_scene_of_a_list) {
+	const auto a = Dir("scene-a");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list  = ListByScene(a);
+	const auto first = [&](const char* dir, std::vector<std::string> words) {
+		words.push_back(list);
+		const auto r  = RunSession(Dir(dir), "list hold no-draw", words);
+		const auto at = r.text.find("FIRST ");
+		return at != std::string::npos ? std::atoi(r.text.c_str() + at + 6) : -1;
+	};
+	// 4 kernels; a level has 3 pipelines and their vertex and pixel stage (with the missing input: the record's own).
+	const int menu = first("scene-b", {"CR_SCENE=menu"});
+	PSM_EQ(menu, 4 + 3 + 2);
+	PSM_EQ(first("scene-c", {"CR_SCENE=island"}), 4 + 3 + 2);
+	PSM_EQ(first("scene-d", {"CR_SCENE=menu", "NPS5_PSM_PREPARE_SCENES=x,island"}), 4 + 6 + 4);
+	PSM_EQ(first("scene-e", {"CR_SCENE=somewhere"}), menu); // (none of the list's: its first one)
+	PSM_EQ(first("scene-f", {}), menu);
+}
+
+// What the scene the game enters needs of a list comes before the rest of it.
+PSM_TEST(a_list_follows_the_game) {
+	const auto a = Dir("follow-a");
+	CHECK_COLD(RunSession(a, ""));
+	const auto r = RunSession(Dir("follow-b"), "list follow", {ListByScene(a), "CR_SCENE=island", "NPS5_PSM_PREPARE_HOLD=none", "NPS5_PSM_JOB_THREADS=1"});
+	CHECK_WARM(r);
+	PSM_CHECK(r.text.find("scene island: 3 of the list's pipelines before the others") != std::string::npos);
+}
+
+// A prepare run builds everything and ends.
+PSM_TEST(a_prepare_run) {
+	const auto a = Dir("run-a"), b = Dir("run-b");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto r    = RunSession(b, "list hold", {list, "KYTY_PIPELINE_LIST_PREPARE=1"});
+	PSM_CHECK(WIFEXITED(r.status) && WEXITSTATUS(r.status) == 0 && r.text.find("RESULT") == std::string::npos);
+	PSM_CHECK(r.text.find("KYTY_EVENT: prepare-done ") != std::string::npos);
+	PSM_CHECK(r.text.find(" shaders=6 pipelines=6 known=0 compute=4\n") != std::string::npos);
+	CHECK_WARM(RunSession(b, "list hold", {list}));
 }
 
 // A list's mesh stages: one that puts out more than Metal's 32 KiB is refused and named, the same one

@@ -144,6 +144,22 @@ public:
 		}
 	}
 
+	// While the game waits for all of it (before it starts): this many threads, none of them kept free, at the
+	// game's own priority. 0: as before again (jobs that run are finished).
+	void Boost(uint32_t threads) {
+		{
+			std::scoped_lock lock(m_mutex);
+			if (m_stop) {
+				return;
+			}
+			m_boost = threads;
+			while (m_threads.size() < std::max(m_count, m_boost)) {
+				m_threads.emplace_back([this] { Worker(); });
+			}
+		}
+		m_work.notify_all();
+	}
+
 	struct Counts {
 		uint64_t queued = 0, running = 0, done = 0;
 	};
@@ -161,8 +177,13 @@ private:
 	// A build takes up to seconds and cannot be interrupted: one thread is kept for what the game
 	// asks for.
 	[[nodiscard]] bool MayStart() const {
-		return !m_queue.empty() &&
-		       (!IsAhead(*m_queue.begin()->second) || m_count == 1 || m_ahead + 1 < m_count);
+		if (m_queue.empty()) {
+			return false;
+		}
+		if (m_boost != 0 || !IsAhead(*m_queue.begin()->second)) {
+			return true;
+		}
+		return m_count == 1 ? m_ahead == 0 : m_ahead + 1 < m_count;
 	}
 
 	void Worker() {
@@ -170,7 +191,7 @@ private:
 		auto qos = QOS_CLASS_UNSPECIFIED;
 		for (;;) {
 			Handle job;
-			bool   ahead = false;
+			bool   ahead = false, boost = false;
 			{
 				std::unique_lock lock(m_mutex);
 				m_work.wait(lock, [&] { return m_stop || MayStart(); });
@@ -183,10 +204,11 @@ private:
 				ahead      = IsAhead(*job);
 				m_ahead += ahead ? 1 : 0;
 				m_running++;
+				boost = m_boost != 0;
 			}
 			// (Metal's compiler service takes the caller's class: what may be needed runs beside
 			// the game, not instead of it.)
-			if (const auto want = job->need == Need::Later ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED; want != qos) {
+			if (const auto want = job->need == Need::Later && !boost ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED; want != qos) {
 				qos = want;
 				pthread_set_qos_class_self_np(want, 0);
 			}
@@ -207,7 +229,7 @@ private:
 	std::condition_variable  m_work;
 	std::map<Key, Handle>    m_queue;
 	std::vector<std::thread> m_threads;
-	uint32_t                 m_count = 1, m_ahead = 0;
+	uint32_t                 m_count = 1, m_boost = 0, m_ahead = 0;
 	uint64_t                 m_order = 0, m_running = 0, m_done = 0;
 	bool                     m_stop = false;
 };

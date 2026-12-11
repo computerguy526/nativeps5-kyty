@@ -40,8 +40,9 @@ struct ListInput {
 using ListLoader = std::function<ListInput()>;
 
 // After Cache::Open, InitShaders and InitPipelines: the journal's records are built on the pool
-// (psm_jobs.h) and stay in memory. list (on a thread of its own): what is built behind them, beside
-// the game, its kernels first and by `warm`; none of that stays in memory.
+// (psm_jobs.h) and stay in memory. list (on a thread of its own): what is built behind them, its
+// kernels first and by `warm`; none of that stays in memory. As long as this Mac has not built all of
+// it once, the first draw waits for a part of it too (NPS5_PSM_PREPARE_HOLD).
 void StartPrepare(KernelBuilder kernel, ListLoader list = {}, KernelBuilder warm = nullptr);
 // The KYPLST1 list NPS5_PSM_LIST names (1: the launcher's, KYTY_PIPELINE_LIST), its shaders from the
 // game's files; empty without it (psm_cache_translate.cpp).
@@ -51,6 +52,8 @@ void StartPrepare(KernelBuilder kernel, ListLoader list = {}, KernelBuilder warm
 // draw; never the main thread. True: done.
 bool WaitPrepared(int64_t wait_ms = -1);
 bool WaitListed(int64_t wait_ms); // everything, the list's too (tools, tests)
+// Each frame: what the scene the game has entered needs of the list is built before the rest of it.
+void FollowScene();
 void StopPrepare(); // what is being built is finished, the rest is left
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);

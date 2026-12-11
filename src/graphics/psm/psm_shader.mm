@@ -168,6 +168,15 @@ uint64_t TextAbi(uint32_t flags) {
 	return (flags & ShaderFlagRayLimit) != 0 ? Mix(abi, RayNodeLimit()) : abi;
 }
 
+} // namespace
+
+uint64_t ShaderTextAbi() {
+	auto& s = S();
+	return Mix(TextAbi(s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u)), s.link ? 1 : 0);
+}
+
+namespace {
+
 // The module key of a record: the guest's identity alone, unless a caller asks for a variant the
 // record does not name.
 uint64_t RecordModuleKey(const Cache::ShaderRecord& record, uint32_t asked) {

@@ -1,11 +1,12 @@
 // psmetal: builds the known shaders, pipelines and kernels ahead of their use (psm_cache_prepare.h).
 
 #include "graphics/psm/psm_cache_prepare.h"
-#include "graphics/psm/psm_memgov.h"
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
+#include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
 
@@ -17,7 +18,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <mach/mach.h>
+#include <map>
 #include <mutex>
 #include <pthread.h>
 #include <span>
@@ -32,8 +36,12 @@ namespace Libs::Graphics::Psm::Cache {
 namespace {
 
 // The journal's records are built first and stay in memory; the game's first draw waits for those of
-// the scene the game starts in. A list's come behind, beside the game, and leave memory again: only Metal's cache on disk and our
-// store keep them, so that what the game does ask for of them takes milliseconds.
+// the scene the game starts in. A list's come behind and leave memory again: only Metal's cache on disk and our
+// store keep them, so that what the game does ask for of them takes milliseconds. The first draw waits for those
+// of the first scene too, until this Mac has built the whole list once (<title>.prepared says so); the others are
+// built beside the game.
+enum class Hold : uint8_t { None, Scene, All };
+
 struct State {
 	std::mutex              mutex;
 	std::condition_variable changed;
@@ -45,9 +53,15 @@ struct State {
 	std::atomic<bool>       stop {false}, running {false}, first {false}; // first: the journal's
 	std::atomic<size_t>     total {0}, done {0}, built {0};
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
-	size_t                  first_total = 0;
+	std::atomic<size_t>     first_total {0};
 	std::chrono::steady_clock::time_point begin;
 	uint64_t                              begin_footprint = 0;
+	Hold                    hold = Hold::None; // (fixed while running: these four)
+	std::string             prepared;          // what <title>.prepared says once the list is built
+	std::atomic<uint64_t>   said_ns {0};       // the last line of progress
+	std::atomic<size_t>     kinds[3] {}, kinds_built[3] {}; // shaders, pipelines, kernels
+	std::map<std::string, std::vector<Jobs::Handle>> by_scene; // (mutex) the list's pipelines that wait, by scene
+	std::string             followed;                          // (mutex) the scene FollowScene saw last
 };
 
 State& S() {
@@ -58,6 +72,20 @@ State& S() {
 int64_t Env(const char* name, int64_t fallback) {
 	const char* v = std::getenv(name);
 	return v != nullptr && *v != 0 ? std::strtoll(v, nullptr, 0) : fallback;
+}
+
+// A run that builds everything and ends (the launcher's word, as for the Vulkan renderer).
+bool PrepareRun() {
+	static const bool on = Env("KYTY_PIPELINE_LIST_PREPARE", 0) != 0;
+	return on;
+}
+
+Hold HoldWord() {
+	const char* v = std::getenv("NPS5_PSM_PREPARE_HOLD");
+	if (PrepareRun() || (v != nullptr && std::strcmp(v, "all") == 0)) {
+		return Hold::All;
+	}
+	return v != nullptr && (std::strcmp(v, "none") == 0 || std::strcmp(v, "0") == 0) ? Hold::None : Hold::Scene;
 }
 
 // What an item that is being built cannot be built for.
@@ -229,12 +257,48 @@ void FirstLess() {
 	if (s.first_left.fetch_sub(1) != 1) {
 		return;
 	}
+	if (s.hold != Hold::None) {
+		PrintDone("of what the first draw waits for", s.built.load(), s.first_total.load());
+	}
+	if (!PrepareRun()) {
+		Jobs::ThePool().Boost(0);
+	}
 	{
 		std::scoped_lock lock(s.mutex);
 		s.first.store(false);
 		Note(s.left.load() > 1);
 	}
 	s.changed.notify_all();
+}
+
+// While the game waits: a line every 5 s, and for a prepare run the launcher's (common/kytyEvents.h).
+void Say() {
+	auto&      s    = S();
+	const auto now  = ElapsedNs();
+	auto       last = s.said_ns.load();
+	if (now - last < (PrepareRun() ? 1000000000ull : 5000000000ull) || !s.said_ns.compare_exchange_strong(last, now)) {
+		return;
+	}
+	if (PrepareRun()) {
+		std::printf("KYTY_EVENT: prepare-progress frame=0 t=%.1f phase=pipelines shaders=%zu/%zu pipelines=%zu/%zu compute=%zu/%zu\n",
+		            static_cast<double>(now) / 1e9, s.kinds_built[0].load(), s.kinds[0].load(), s.kinds_built[1].load(), s.kinds[1].load(),
+		            s.kinds_built[2].load(), s.kinds[2].load());
+		std::fflush(stdout);
+	} else if (s.hold != Hold::None && s.first.load()) {
+		const auto total = s.first_total.load();
+		std::fprintf(stderr, "[psm] cache: preparing: %zu of %zu before the game's first draw\n", total - std::min(total, s.first_left.load()), total);
+	}
+}
+
+// The prepare run's end.
+[[noreturn]] void EndPrepareRun() {
+	auto& s = S();
+	std::printf("KYTY_EVENT: prepare-done frame=0 t=%.1f seconds=%.0f shaders=%zu pipelines=%zu known=0 compute=%zu\n",
+	            static_cast<double>(ElapsedNs()) / 1e9, static_cast<double>(ElapsedNs()) / 1e9, s.kinds_built[0].load(), s.kinds_built[1].load(),
+	            s.kinds_built[2].load());
+	std::fflush(stdout);
+	Close();
+	_exit(0);
 }
 
 // One less of all. The last: what only the preparing needed leaves memory.
@@ -254,6 +318,12 @@ void Less() {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 	}
 	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
+	if (!s.stop.load() && !s.prepared.empty()) {
+		std::ofstream(TitleFile(".prepared"), std::ios::trunc) << s.prepared << '\n';
+	}
+	if (PrepareRun()) {
+		EndPrepareRun();
+	}
 	{
 		std::scoped_lock lock(s.mutex);
 		s.running.store(false);
@@ -261,23 +331,31 @@ void Less() {
 	s.changed.notify_all();
 }
 
-enum class Tier : uint8_t { First, Rest, Listed }; // the first draw waits for it | the journal's others | a list's
+// The journal's: the first draw waits for it | its others. A list's, likewise.
+enum class Tier : uint8_t { First, Rest, ListFirst, Listed };
+
+size_t KindOf(const Records& known, const Records::Item& item) {
+	return item.pipeline ? 1 : known.shaders[item.index].stage == static_cast<uint32_t>(ShaderType::Compute) ? 2 : 0;
+}
 
 void Run(const Records& known, const Records::Item& item, Tier tier) {
-	auto& s = S();
+	auto&      s      = S();
+	const bool listed = tier == Tier::Listed || tier == Tier::ListFirst;
 	if (!s.stop.load(std::memory_order_relaxed)) {
 		@autoreleasepool {
 			t_why.clear();
-			if (BuildItem(known, item, tier == Tier::Listed)) {
+			if (BuildItem(known, item, listed)) {
 				s.built.fetch_add(1);
+				s.kinds_built[KindOf(known, item)].fetch_add(1);
 			} else if (!s.stop.load(std::memory_order_relaxed)) {
-				NoteNotBuilt(tier == Tier::Listed);
+				NoteNotBuilt(listed);
 			}
 		}
 	}
 	s.done.fetch_add(1);
 	Note(true);
-	if (tier == Tier::First) {
+	Say();
+	if (tier == Tier::First || tier == Tier::ListFirst) {
 		FirstLess();
 	}
 	Less();
@@ -287,14 +365,90 @@ void Add(const Records& known, std::span<const Records::Item> items, Tier tier) 
 	auto& s = S();
 	s.total.fetch_add(items.size());
 	s.left.fetch_add(items.size());
-	if (tier == Tier::First) {
-		s.first_total = items.size();
+	if (tier == Tier::First || tier == Tier::ListFirst) {
+		s.first_total.fetch_add(items.size());
 		s.first_left.fetch_add(items.size());
 	}
 	for (const auto& item: items) {
-		(void)Jobs::ThePool().Submit(tier == Tier::Listed ? Jobs::Need::Later : Jobs::Need::Ahead,
-		                             [&known, item, tier] { Run(known, item, tier); });
+		s.kinds[KindOf(known, item)].fetch_add(1);
+		auto job = Jobs::ThePool().Submit(tier == Tier::Listed ? Jobs::Need::Later : Jobs::Need::Ahead,
+		                                  [&known, item, tier] { Run(known, item, tier); });
+		if (tier != Tier::Listed || !item.pipeline) {
+			continue;
+		}
+		if (const auto usage = known.usage.find(known.pipelines[item.index].Key()); usage != known.usage.end()) {
+			std::scoped_lock lock(s.mutex);
+			for (const auto& scene: usage->second.levels) {
+				s.by_scene[scene].push_back(job);
+			}
+		}
 	}
+}
+
+// Those of the list's items that the first draw waits for come first; where the others begin.
+std::vector<Records::Item>::iterator Waited(std::vector<Records::Item>& items, Hold hold) {
+	const auto& list  = S().list.records;
+	const auto  named = [&](const PipelineRecord& p) {
+		const auto it = list.usage.find(p.Key());
+		return it != list.usage.end() && !it->second.levels.empty();
+	};
+	if (hold == Hold::None) {
+		return items.begin();
+	}
+	if (hold == Hold::All || std::ranges::none_of(list.pipelines, named)) {
+		return items.end();
+	}
+	std::vector<std::string> scenes;
+	const char*              word = std::getenv("NPS5_PSM_PREPARE_SCENES");
+	for (std::string rest = word != nullptr ? word : ""; !rest.empty();) {
+		const auto comma = rest.find(',');
+		scenes.push_back(rest.substr(0, comma));
+		rest = comma != std::string::npos ? rest.substr(comma + 1) : "";
+	}
+	if (auto scene = CurrentScene(); !scene.empty()) {
+		scenes.push_back(std::move(scene));
+	}
+	const auto here = [&](const PipelineRecord& p) {
+		const auto it = list.usage.find(p.Key());
+		return it == list.usage.end() || it->second.levels.empty() ||
+		       std::ranges::any_of(it->second.levels, [&](const auto& level) { return std::ranges::find(scenes, level) != scenes.end(); });
+	};
+	if (std::ranges::none_of(list.pipelines, [&](const auto& p) { return named(p) && here(p); })) {
+		scenes.push_back(FirstScene(list)); // (the one it starts in is none of the list's)
+	}
+	std::unordered_set<uint64_t> shaders; // of those pipelines
+	for (const auto& p: list.pipelines) {
+		if (here(p)) {
+			shaders.insert({p.vertex, p.fragment});
+		}
+	}
+	return std::ranges::stable_partition(items, [&](const Records::Item& item) {
+		       if (item.pipeline) {
+			       return here(list.pipelines[item.index]);
+		       }
+		       const auto& shader = list.shaders[item.index]; // (where a kernel runs is not known)
+		       return shader.stage == static_cast<uint32_t>(ShaderType::Compute) || shaders.contains(shader.Key());
+	       }).begin();
+}
+
+// What a list that is all built was built from: its entries as they are asked for here, the converter,
+// and the system whose cache has the results.
+std::string PreparedText(const Records& list) {
+	uint64_t h = ShaderTextAbi();
+	for (const auto& item: list.order) {
+		h = (h ^ (item.pipeline ? list.pipelines[item.index].Key() : list.shaders[item.index].Key())) * 0x9e3779b97f4a7c15ull;
+		h ^= h >> 29u;
+	}
+	char text[160];
+	std::snprintf(text, sizeof(text), "list %016llx os %s device %s", static_cast<unsigned long long>(h),
+	              NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String, Device().name.UTF8String);
+	return text;
+}
+
+bool IsPrepared(const std::string& text) {
+	std::ifstream in(TitleFile(".prepared"));
+	std::string   line;
+	return std::getline(in, line) && line == text;
 }
 
 // The list's items that the journal's did not build, kernels first: a dispatch waits for its kernel,
@@ -346,11 +500,24 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.built      = 0;
 		s.left       = 1;
 		s.first_left = 1;
+		s.first_total = 0;
+		s.said_ns    = 0;
+		s.prepared.clear();
+		s.by_scene.clear();
+		s.followed.clear();
+		for (auto& n: s.kinds) n = 0;
+		for (auto& n: s.kinds_built) n = 0;
+		s.hold       = list ? HoldWord() : Hold::None;
 		s.stop       = false;
 		s.running    = true;
 		s.first      = true;
 		s.begin      = std::chrono::steady_clock::now();
 		s.begin_footprint = Footprint();
+	}
+	// Nothing is drawn yet: as many builds at once as Metal runs.
+	if (s.hold != Hold::None || PrepareRun()) {
+		const auto most = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
+		Jobs::ThePool().Boost(std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u));
 	}
 	// What the scene the game starts in uses comes first, and the first draw waits for that only.
 	auto       items = PrepareOrder(s.records, StoredTextBytes);
@@ -363,9 +530,10 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	Note(!items.empty());
 	if (list) {
 		s.left.fetch_add(1);
-		s.loader = std::thread([load = std::move(list)] {
+		s.first_left.fetch_add(s.hold != Hold::None ? 1 : 0);
+		s.loader = std::thread([load = std::move(list), hold = s.hold] {
 			pthread_setname_np("psm-prepare");
-			pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+			pthread_set_qos_class_self_np(hold != Hold::None ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 			auto& state = S();
 			state.list  = load();
 			for (const auto& line: state.list.left_out) {
@@ -373,7 +541,15 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 				NoteNotBuilt(true);
 			}
 			if (!state.stop.load()) {
-				Add(state.list.records, ListItems(), Tier::Listed);
+				auto       items = ListItems();
+				const auto text  = state.list.records.order.empty() ? std::string() : PreparedText(state.list.records);
+				const auto rest  = Waited(items, !text.empty() && IsPrepared(text) && !PrepareRun() ? Hold::None : hold);
+				state.prepared   = text;
+				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
+				Add(state.list.records, {rest, items.end()}, Tier::Listed);
+			}
+			if (hold != Hold::None) {
+				FirstLess();
 			}
 			Less();
 		});
@@ -388,7 +564,7 @@ bool WaitPrepared(int64_t wait_ms) {
 		return true;
 	}
 	if (wait_ms < 0) {
-		wait_ms = Env("NPS5_PSM_PREPARE_WAIT_S", 60) * 1000;
+		wait_ms = PrepareRun() ? 24ll * 3600 * 1000 : Env("NPS5_PSM_PREPARE_WAIT_S", s.hold != Hold::None ? 900 : 60) * 1000;
 	}
 	std::unique_lock lock(s.mutex);
 	return s.changed.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return !s.first.load(); });
@@ -398,6 +574,28 @@ bool WaitListed(int64_t wait_ms) {
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
 	return s.changed.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return !s.running.load(); });
+}
+
+void FollowScene() {
+	auto& s = S();
+	if (!s.running.load(std::memory_order_relaxed)) {
+		return;
+	}
+	const auto                scene = CurrentScene();
+	std::vector<Jobs::Handle> jobs;
+	{
+		std::scoped_lock lock(s.mutex);
+		const auto       it = s.by_scene.find(scene);
+		if (it == s.by_scene.end() || s.followed == scene) {
+			return; // (a scene's jobs may still be added: it is looked for again)
+		}
+		s.followed = scene;
+		jobs       = it->second;
+	}
+	for (const auto& job: jobs) {
+		Jobs::ThePool().Raise(job, Jobs::Need::Ahead);
+	}
+	std::fprintf(stderr, "[psm] cache: scene %s: %zu of the list's pipelines before the others\n", scene.c_str(), jobs.size());
 }
 
 void StopPrepare() {

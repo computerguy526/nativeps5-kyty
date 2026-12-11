@@ -105,6 +105,10 @@ int main(int argc, char** argv) {
 	}
 	@autoreleasepool {
 		g_device = MTLCreateSystemDefaultDevice();
+		if (const char* v = std::getenv("CP_MAXIMIZE"); v != nullptr && *v == '1') { // (a measurement)
+			g_device.shouldMaximizeConcurrentCompilation = YES;
+		}
+		std::printf("Metal compiles %lu at once\n", static_cast<unsigned long>(g_device.maximumConcurrentCompilationTaskCount));
 		Cache::Open(argv[1], argc > 2 ? argv[2] : "");
 		if (g_device == nil || !Cache::IsOpen()) {
 			return 2;

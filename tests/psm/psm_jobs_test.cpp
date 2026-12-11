@@ -84,6 +84,30 @@ PSM_TEST(one_thread_is_kept_for_the_game) {
 	PSM_CHECK(pool.GetCounts().done == 9);
 }
 
+// Before the game starts all threads build, and more of them; then it is as it was.
+PSM_TEST(more_threads_while_the_game_waits) {
+	Gate later;
+	Pool pool(2);
+	pool.Boost(6);
+	for (int i = 0; i < 6; i++) (void)pool.Submit(Need::Later, [&] { later.Wait(); });
+	PSM_CHECK(later.Inside(6));
+	pool.Boost(0);
+	Gate again;
+	for (int i = 0; i < 3; i++) (void)pool.Submit(Need::Ahead, [&] { again.Wait(); });
+	later.Open();
+	PSM_CHECK(again.Inside(1));
+	for (int i = 0; i < 500 && pool.GetCounts().done < 6; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	PSM_CHECK(again.inside.load() == 1); // (one of two is kept for the game)
+	Gate now;
+	(void)pool.Submit(Need::Now, [&] { now.Wait(); });
+	PSM_CHECK(now.Inside(1));
+	now.Open();
+	again.Open();
+	for (int i = 0; i < 500 && pool.GetCounts().done < 10; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(pool.GetCounts().done == 10);
+}
+
 PSM_TEST(one_thread_alone_does_everything) {
 	Log  log;
 	Pool pool(1);

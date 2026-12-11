@@ -21,6 +21,8 @@ struct Card {
 	CATextLayer*      text  = nil;
 	int               ticks = 0;
 	uint64_t          built = 0; // by the pool, before the card
+	int               begun = 0; // the tick at which something was prepared first: how much
+	uint64_t          first = 0;
 	Jobs::CardRule    rule;
 };
 
@@ -29,7 +31,7 @@ Card& C() {
 	return *card;
 }
 
-constexpr CGFloat Width = 360, Height = 64, Margin = 14;
+constexpr CGFloat Width = 430, Height = 64, Margin = 14;
 
 void Build(CAMetalLayer* over) {
 	auto& c             = C();
@@ -83,7 +85,17 @@ void Tick() {
 	}
 	double part = total != 0 ? double(done) / double(total) : 1.0;
 	if (preparing) {
-		c.text.string = [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu", done, total];
+		// How long it will take, once it has run for 10 s of the 100 ms ticks.
+		if (c.begun == 0 && done != 0) {
+			c.begun = c.ticks;
+			c.first = done;
+		}
+		NSString* left = @"";
+		if (const auto ticks = static_cast<uint64_t>(c.ticks - c.begun); c.begun != 0 && ticks >= 100 && done > c.first && total > done) {
+			const auto seconds = (total - done) * ticks / (done - c.first) / 10u;
+			left = seconds >= 90 ? [NSString stringWithFormat:@"   %llu MIN LEFT", (seconds + 30) / 60] : seconds >= 50 ? @"   1 MIN LEFT" : @"   SECONDS LEFT";
+		}
+		c.text.string = [NSString stringWithFormat:@"PREPARING SHADERS   %llu / %llu%@", done, total, left];
 	} else {
 		// (How many more the game will ask for is not known: the bar runs round.)
 		const auto built = Jobs::ThePool().GetCounts().done - c.built;

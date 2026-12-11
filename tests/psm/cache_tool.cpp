@@ -185,6 +185,7 @@ static int Passes(const Records& live, const Records& list) {
 		known[{guest[p.vertex], guest[p.fragment]}].push_back(k);
 	}
 	size_t added = 0, merged = 0, named = 0, writes = 0;
+	std::map<std::pair<Targets, Targets>, size_t> seen;
 	for (const auto& [a, n]: sets)
 		for (const auto& [b, unused]: sets) added += more(a, b) ? n : 0;
 	for (const auto& p: live.pipelines) {
@@ -194,6 +195,7 @@ static int Passes(const Records& live, const Records& list) {
 		const auto t     = targets_of(k);
 		const auto state = EncodeState(k);
 		bool       has = false, sub = false, other = false;
+		std::set<Targets> from;
 		for (const auto& l: it->second) {
 			has |= EncodeState(l) == state;
 			const auto lt = targets_of(l);
@@ -207,13 +209,29 @@ static int Passes(const Records& live, const Records& list) {
 			}
 			less.depth_format   = l.depth_format;
 			less.stencil_format = l.stencil_format;
-			sub |= EncodeState(less) == EncodeState(l);
+			if (EncodeState(less) == EncodeState(l)) {
+				sub = true;
+				from.insert(lt);
+			}
 		}
 		if (has || !sub) continue;
 		merged++;
 		named += sets.contains(t) ? 1 : 0;
 		writes += other ? 1 : 0;
+		for (const auto& f: from) seen[{f, t}]++;
 	}
+	size_t by_pairs = 0, again = 0;
+	for (const auto& [pair, n]: seen) {
+		by_pairs += sets[pair.first];
+		again += n > 1 ? n : 0;
+		const auto text = [](const Targets& t) {
+			std::string out;
+			for (size_t i = 0; i < 10; i++) out += (i == 0 ? "" : " ") + std::to_string(t[i]);
+			return out;
+		};
+		std::printf("  %3zu pipelines: [%s] in a pass of [%s]; the list has %zu of the first\n", n, text(pair.first).c_str(), text(pair.second).c_str(), sets[pair.first]);
+	}
+	std::printf("%zu pairs of sets, %zu pipelines in those seen more than once; every pipeline with its set's pairs: %zu more\n", seen.size(), again, by_pairs);
 	std::printf("%zu sets of targets in the list; %zu pipelines of the session are one of the list's with more targets (%zu write them), "
 	            "%zu of them with a set the list has; every pipeline with every larger set: %zu more than %zu\n",
 	            sets.size(), merged, writes, named, added, list.pipelines.size());

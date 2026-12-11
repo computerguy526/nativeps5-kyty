@@ -17,6 +17,7 @@ struct State {
 	bool                  open = false, diag = false;
 	uint32_t              diag_lines = 0;
 	std::filesystem::path dir;
+	std::string           name; // of the title's own files
 	Journal               journal;
 	Store                 store;
 	Records               known;
@@ -97,6 +98,7 @@ void Open(const std::string& dir, const std::string& title) {
 		return;
 	}
 	s.open = true;
+	s.name = name;
 	s.diag = EnvOn("NPS5_PSM_DIAG_LIVE_KEYS");
 	if (!s.journal.Open(s.dir / (name + ".journal"), &s.known)) {
 		std::fprintf(stderr, "[psm] cache: the journal cannot be written\n");
@@ -125,6 +127,13 @@ Store& GetStore() {
 }
 const Records& Known() {
 	return S().known;
+}
+std::string CurrentScene() {
+	return Scene();
+}
+std::filesystem::path TitleFile(const char* ending) {
+	auto& s = S();
+	return s.open ? s.dir / (s.name + ending) : std::filesystem::path();
 }
 bool DiagLiveKeys() {
 	return S().diag;
