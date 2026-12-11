@@ -535,6 +535,47 @@ PSM_TEST(meta_dcc_clear_compute) {
 	DccClear("meta_dcc_cs_0001", 0x40404040u, {{0, 0, 0, 1}}, true);
 	DccClear("meta_dcc_cs_reg", 0x20202020u, {{0, 1, 0, 1}}, true, 0xff00ff00u);
 }
+// A kernel copies one target's DCC memory over another's (an engine's copy of its scene colour: the texels by one
+// dispatch, the DCC by another). Both hold a clear code from a frame ago: no clear of either.
+PSM_TEST(meta_dcc_copied) {
+	CONF_START();
+	const uint32_t n = 512;
+	Cmd::Target    t[2];
+	uint64_t       dcc[2];
+	Cmd            c;
+	c.DrawDefaults();
+	c.Viewport(n, n);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	const auto bind = [&](uint32_t i) {
+		c.Color(0, t[i], (1u << 28u)); // DCC_ENABLE
+		c.Cx(Pm4::CB_COLOR0_DCC_CONTROL, 0x208u);
+		c.Cx(Pm4::CB_COLOR0_DCC_BASE, static_cast<uint32_t>(dcc[i] >> 8u));
+		c.Cx(Pm4::CB_COLOR0_DCC_BASE_EXT, static_cast<uint32_t>(dcc[i] >> 40u));
+	};
+	for (uint32_t i = 0; i < 2; i++) {
+		t[i].w = t[i].h = n;
+		t[i].address    = Alloc(uint64_t {n} * n * 4, 65536);
+		dcc[i]          = Alloc(4096, 65536);
+		std::memset(Host(dcc[i]), 0, 4096);
+		CpuWrote(dcc[i], 4096);
+		bind(i);
+		Fill(c, i == 0 ? V4f {{1, 0, 0, 1}} : V4f {{0, 1, 0, 1}});
+	}
+	c.Barrier();
+	c.Cs(CONF_CS(cs_formatted), Words({W(BufferSharp(dcc[0], 16, 256, F32x4_FLOAT)), W(BufferSharp(dcc[1], 16, 256, F32x4_FLOAT))}), 64, 1, 1, 1);
+	c.Dispatch(4, 1, 1);
+	c.Barrier();
+	c.DrawDefaults();
+	c.Viewport(n, n);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	bind(1);
+	c.Cx(Pm4::CB_BLEND0_CONTROL, 1u | (1u << 8u) | (1u << 30u));
+	c.Scissor(0, 0, n / 2, n);
+	Fill(c, {{0, 0, 0.25f, 0}});
+	const auto img = Render(c, t[1], "meta_dcc_copied");
+	EXPECT_RECT(img, 0, 0, n / 2, n, {{0, 1, 0.25f, 1}}, 0.006f);
+	EXPECT_RECT(img, n / 2, 0, n, n, {{0, 1, 0, 1}}, 0.006f);
+}
 // HTILE filled with a clear word: the depth is DB_DEPTH_CLEAR again.
 static void HtileClear(const char* name, bool compute) {
 	const uint32_t n = 512;
