@@ -1,7 +1,581 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// keel_cp stub (lead). Owner: part back.
+// keel_cp back (part back). Behaviour reference: Kyty's CommandProcessor::Exec* under the live configuration
+// (graphics/guest_gpu/graphicsRun.cpp, command_processor/pm4Handlers.cpp ExecReleaseMem, psm/psm_seam_sync.mm Sync::). Ports of
+// those functions say so at the function.
 #include "keel/cp/back.h"
 
+#include <algorithm>
+#include <cstring>
+#include <memory>
+
 namespace Keel::Cp::back {
-int StubVersion() noexcept { return 0; }
+
+using stats::Ctr;
+namespace {
+stats::Counters& C() { return stats::Global(); }
+constexpr uint64_t kNullPage = 0x10000;
+constexpr uint32_t kInstanceCountOffset = 4; // IndirectInstanceCountOffset: instance_count in a DrawIndirectArgs / DrawIndexedIndirectArgs record
+struct DrawIndirectArgs { uint32_t vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location; };
+struct DrawIndexedIndirectArgs { uint32_t index_count_per_instance, instance_count, start_index_location; int32_t base_vertex_location; uint32_t start_instance_location; };
+
+uint32_t IndexSize(uint32_t type_and_size) noexcept { return type_and_size == 0 ? 2u : type_and_size == 1 ? 4u : 1u; }
+uint32_t IndexType(uint32_t type_and_size) noexcept { return type_and_size > 2 ? 0u : type_and_size; }
+
+// Default ports -----------------------------------------------------------------------------------------------------------
+class NullLabels final : public LabelsPort {
+public:
+	bool Write(Back& b, const LabelWrite& w) override {
+		b.DeferGuestWrite(w.dst, w.value, w.bytes, w.interrupt, w.event_id, w.interrupt_context);
+		return true;
+	}
+	bool PendingOverlaps(uint64_t, uint64_t) override { return false; }
+	void NoteCpWrite(uint64_t, uint64_t) override {}
+	void DropCpVisible(uint64_t, uint64_t) override {}
+};
+class NullWaits final : public WaitsPort {
+public:
+	Result WaitRegMem(Back&, const WaitRegMemOp&) override { return {}; }
+	Result Predication(Back&, const PredicationOp&) override { return {}; }
+	Result CondExec(Back&, const CondExecOp&) override { Result r; r.value = 1; return r; }
+	Result Branch(Back&, const BranchOp&) override { return {}; }
+};
+class NullFlips final : public FlipsPort {
+public:
+	void Flip(Back& b, const FlipOp& op) override {
+		if (b.Prt()->flip_submit == nullptr) return;
+		uint64_t id = 0;
+		while (b.Prt()->flip_submit(op.handle, op.index, op.flip_mode, op.flip_arg, &id) < 0) b.Prt()->flip_wait_slot(op.handle);
+		b.EndOfPipeEffects(Keel::Front::EopVariant::OnlyFlip, 0, 0, id);
+	}
+	Result WaitFlipDone(Back&, const WaitFlipDoneOp&) override { return {}; }
+	void   PrepareCpuFlip(Back& b, uint64_t id) override { if (b.Prt()->flip_prepare) b.Prt()->flip_prepare(id); }
+};
+NullLabels g_null_labels; NullWaits g_null_waits; NullFlips g_null_flips;
+} // namespace
+
+Options Options::From(const Config& c) noexcept {
+	Options o;
+	o.eop_flush_batch = c.eop_flush_batch ? c.eop_flush_batch : 1;
+	o.gfx_slice_draws = c.gfx_slice_draws;
+	o.lod_stats_gpu   = c.lod_stats_mode != 0;
+	o.bundle_compact  = c.bundle_compact;
+	return o;
+}
+
+// ---- pure decode -----------------------------------------------------------------------------------------------------------
+// Port of CommandProcessor::WriteAtEndOfPipe<T>'s selector tables (graphicsRun.cpp). Forms it EXITs on come back ok = false.
+EopDecision DecodeEop(const EndOfPipeOp& op, bool async_queue) noexcept {
+	using V = Keel::Front::EopVariant;
+	EopDecision d;
+	if (op.cache_policy != 0 || op.event_write_dest != 0) return d;
+	const bool is32 = op.size == 4;
+	bool       ordered_sel1 = false;
+	switch (op.interrupt_selector) {
+		case 0: case 3: d.interrupt = false; break;
+		case 1: if (!async_queue) { ordered_sel1 = true; d.interrupt = true; } else d.interrupt = true; break;
+		case 2: d.interrupt = true; break;
+		default: return d;
+	}
+	const uint32_t src = op.event_write_source, type = op.eop_event_type, idx = op.event_index, act = op.cache_action;
+	auto label = [&](uint8_t bytes, bool wb, bool clock) {
+		d.ok = true; d.kind = EopDecision::Kind::Label; d.bytes = bytes; d.writeback = wb; d.clock = clock;
+		if (bytes == 4) d.variant = d.interrupt ? (wb ? V::InterruptWriteBack32 : V::Interrupt32) : (wb ? V::WriteBack32 : V::Write32);
+		else d.variant = d.interrupt ? (wb ? V::InterruptWriteBack64 : V::Interrupt64) : (wb ? V::WriteBack64 : V::Write64);
+	};
+	if (ordered_sel1) { // graphics queue, INT_SEL=1: the "dropped label" form when there is a label, else an interrupt only
+		uint32_t size = 0; bool clock = false;
+		if (is32) size = src == 2 ? 4u : 0u;
+		else if (src == 1) size = 4; else if (src == 2) size = 8; else if (src == 4) { size = 8; clock = true; }
+		if (size != 0 && op.dst != 0) { label(static_cast<uint8_t>(size), false, clock); d.dropped = true; return d; }
+		d.ok = true; d.kind = EopDecision::Kind::InterruptOnly; d.variant = V::Interrupt32; return d;
+	}
+	if (src == 1) {
+		if (is32) {
+			if (type == 0x2f && act == 0 && idx == 6) {
+				d.ok = true; d.kind = EopDecision::Kind::Gds; d.variant = V::WriteGds32;
+				d.gds_offset = static_cast<uint32_t>(op.value) & 0xffffu; d.gds_dwords = static_cast<uint32_t>(op.value) >> 16u;
+			}
+		} else if (type == 4 && act == 0 && idx == 5) {
+			label(4, false, false);
+		}
+		return d;
+	}
+	if (src == 2 || src == 4) {
+		if (is32) {
+			if (src == 2 && type == 0x2f && idx == 6) { if (act == 0) label(4, false, false); else if (act == 0x38) label(4, true, false); }
+			return d;
+		}
+		const bool clock = src == 4;
+		bool wb = false, hit = false;
+		switch (act) {
+			case 0x00:
+				switch (type) {
+					case 0x04: hit = idx == 5; break;
+					case 0x14: case 0x28: case 0x2f: hit = idx == 0; break;
+					case 0x2b: case 0x2d: case 0x30: hit = idx == 0 && !d.interrupt; break;
+					default: break;
+				}
+				break;
+			case 0x38:
+				wb = true;
+				switch (type) {
+					case 0x04: case 0x28: hit = idx == 5 || idx == 0; break;
+					case 0x14: hit = idx == 0; break;
+					case 0x2b: case 0x2d: hit = idx == 0 && !d.interrupt; break;
+					case 0x2f: hit = idx == 6 && !d.interrupt; break;
+					default: break;
+				}
+				break;
+			case 0x3b: wb = true; hit = type == 4 && idx == 5 && d.interrupt; break;
+			default: break;
+		}
+		if (hit) label(8, wb, clock);
+	}
+	return d;
+}
+
+// Port of CommandProcessor::ExecReleaseMem.
+ReleaseMemPlan DecodeReleaseMem(const ReleaseMemOp& op) noexcept {
+	ReleaseMemPlan p;
+	const uint32_t* b = op.body;
+	constexpr uint32_t Gl2MetaInv = 1u << 1, Gl0 = 1u << 2, Gl1 = 1u << 3, Gl2Inv = 1u << 8, Gl2Wb = 1u << 9;
+	uint32_t cache_policy = (b[0] >> 25u) & 3u, type = b[0] & 0x3fu, idx = (b[0] >> 8u) & 7u, gcr = (b[0] >> 12u) & 0xfffu;
+	const uint32_t release_dst = (b[1] >> 16u) & 3u;
+	uint32_t       data_sel = (b[1] >> 29u) & 7u;
+	const uint32_t isel = (b[1] >> 24u) & 7u;
+	p.dst = b[2] | (static_cast<uint64_t>(b[3]) << 32u);
+	p.value = b[4] | (static_cast<uint64_t>(b[5]) << 32u);
+	p.context = b[6] & 0x07ffffffu; p.data_sel = data_sel; p.interrupt_selector = isel;
+	(void)cache_policy;
+	if (release_dst > 1 || !(data_sel <= 3 || data_sel == 5)) { p.ok = false; return p; }
+	if (isel > 4) { p.ok = false; return p; }
+	const bool needs_barrier = type != 0x28u || (gcr & (Gl2MetaInv | Gl0 | Gl1 | Gl2Inv | Gl2Wb)) != 0;
+	const bool wb = (gcr & Gl2Wb) != 0;
+	if (data_sel == 0 || isel == 4) {
+		p.barrier = type != 0x28u || gcr != 0;
+		if (isel == 4 && data_sel != 0 && data_sel <= 3 && p.dst != 0) { p.form = ReleaseMemPlan::Form::DroppedLabel; p.flush_after = true; return p; }
+		p.form = ReleaseMemPlan::Form::InterruptOnly; p.flush_after = isel == 1 || isel == 2 || isel == 4; return p;
+	}
+	if (release_dst == 0 && p.dst == 0) {
+		p.barrier = type != 0x28u || gcr != 0; p.form = ReleaseMemPlan::Form::InterruptOnly; p.flush_after = isel == 1 || isel == 2 || isel == 4; return p;
+	}
+	p.barrier = needs_barrier;
+	uint32_t action = wb ? 0x38u : 0u;
+	EndOfPipeOp& e = p.eop;
+	e.dst = p.dst; e.interrupt_selector = isel; e.interrupt_context_id = p.context;
+	p.form = ReleaseMemPlan::Form::EndOfPipe;
+	if (data_sel == 1) { e.eop_event_type = 0x2f; e.event_index = 6; e.event_write_source = 2; e.cache_action = action; e.value = static_cast<uint32_t>(p.value); e.size = 4; p.flush_after = true; return p; }
+	if (data_sel == 5) { e.eop_event_type = 0x2f; e.event_index = 6; e.event_write_source = 1; e.cache_action = wb ? 0u : action; e.value = static_cast<uint32_t>(p.value); e.size = 4; p.flush_after = isel == 1; return p; }
+	const bool keep = (type == 0x04 && action == 0) || (type == 0x2f && idx == 6 && action == 0x38);
+	e.eop_event_type = type; e.cache_action = action; e.value = p.value; e.size = 8;
+	e.event_index = keep ? idx : 0;
+	e.event_write_source = data_sel == 2 ? 2u : 4u;
+	return p;
+}
+
+// ---- flush policy ----------------------------------------------------------------------------------------------------------
+bool FlushPolicy::OnEop() noexcept {
+	return ++m_eop_requests >= m_o.eop_flush_batch;
+}
+bool FlushPolicy::OnDraw(bool, uint64_t tick, uint64_t gpu_tick, bool in_pass) noexcept {
+	const uint32_t min_draws = m_o.idle_flush_draws;
+	if (min_draws == 0) return false;
+	if (tick != m_idle_tick) { m_idle_tick = tick; m_idle_draws = 0; }
+	if (++m_idle_draws < min_draws) return false;
+	if (in_pass && m_idle_draws < min_draws * 4u) return false;
+	return gpu_tick + 1 >= tick; // the GPU has finished everything already submitted
+}
+bool FlushPolicy::OnSliceDraw(bool other_runnable) noexcept {
+	const uint32_t limit = m_o.gfx_slice_draws;
+	if (limit == 0) return false;
+	if (++m_slice < limit || (m_slice % limit) != 0) return false;
+	return other_runnable;
+}
+
+// ---- Back --------------------------------------------------------------------------------------------------------------------
+Back::Back(const Renderer* r, const Ports* p, const Options& o, const Deps& d)
+    : m_r(r), m_p(p), m_o(o), m_d(d), m_flush(o), m_null_labels(&g_null_labels), m_null_waits(&g_null_waits), m_null_flips(&g_null_flips) {
+	if (m_d.labels == nullptr) m_d.labels = m_null_labels;
+	if (m_d.waits == nullptr) m_d.waits = m_null_waits;
+	if (m_d.flips == nullptr) m_d.flips = m_null_flips;
+}
+Back::~Back() = default;
+
+void Back::BeginSubmission() noexcept { m_submit_id++; C().Add(Ctr::Submissions); }
+void Back::EndSubmission() noexcept {}
+
+bool Back::PassOpen() const noexcept { return m_link != nullptr && m_link->pass_open != nullptr && *m_link->pass_open; }
+
+bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
+	if (m_r->flush == nullptr) return false;
+	if (!force && PassOpen()) { C().Add(Ctr::FlushesSkippedInPass); return false; }
+	stats::Scope s(stats::Region::Flush);
+	m_r->flush(c, force);
+	m_flush.OnFlushTaken();
+	C().Add(Ctr::FlushesTaken);
+	return true;
+}
+
+bool Back::ReadGuestForCp(uint64_t addr, void* dst, uint64_t size) {
+	if (m_r->on_cpu_read != nullptr) { C().Add(Ctr::CpuReadSettles); (void)m_r->on_cpu_read(addr, size); }
+	return m_p->copy_out != nullptr && m_p->copy_out(addr, dst, size);
+}
+
+bool Back::CpWrite(uint64_t addr, const void* data, uint64_t size) {
+	const bool ok = m_p->write != nullptr && m_p->write(addr, data, size);
+	m_d.labels->NoteCpWrite(addr, size);
+	return ok;
+}
+
+namespace {
+struct DeferredWrite {
+	Back* back; uint64_t addr, value; uint32_t bytes; bool interrupt; int event_id; uint32_t context;
+};
+void RunDeferredWrite(void* arg) {
+	std::unique_ptr<DeferredWrite> w(static_cast<DeferredWrite*>(arg));
+	const Ports* p = w->back->Prt();
+	if (w->bytes != 0) { p->write(w->addr, &w->value, w->bytes); if (p->wake_address) p->wake_address(w->addr); }
+	if (w->interrupt) p->interrupt(w->event_id, w->context);
+}
+struct DeferredInterrupt { const Ports* p; int event_id; uint32_t context; uint64_t flip; Keel::Front::EopPlan plan; };
+void RunDeferredEop(void* arg) {
+	std::unique_ptr<DeferredInterrupt> d(static_cast<DeferredInterrupt*>(arg));
+	if (d->plan.flip) d->p->flip_complete(d->flip);
+	if (d->plan.interrupt) d->p->interrupt(d->event_id, d->plan.interrupt_before_flip_ctx0 ? 0u : d->context);
+}
+} // namespace
+
+void Back::DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool interrupt, int event_id, uint32_t context) {
+	auto* w = new DeferredWrite {this, addr, value, bytes, interrupt, event_id, context};
+	m_r->defer_priority(&RunDeferredWrite, w, interrupt ? DeferKind::EopInterrupt : DeferKind::Generic);
+	C().Add(Ctr::Labels);
+}
+
+// Keel::Front::EopPlanFor run (psm_seam_sync.mm RunEop): barrier now, interrupt and/or flip completion when the tick completed.
+void Back::EndOfPipeEffects(Keel::Front::EopVariant v, int event_id, uint32_t context_id, uint64_t flip_request) {
+	const auto plan = Keel::Front::EopPlanFor(v);
+	if (plan.barrier && m_r->barrier != nullptr) m_r->barrier(BarrierKind::GfxEop);
+	if (!plan.interrupt && !plan.flip) return;
+	auto* d = new DeferredInterrupt {m_p, event_id, context_id, flip_request, plan};
+	m_r->defer_priority(&RunDeferredEop, d, plan.eop_kind ? DeferKind::EopInterrupt : DeferKind::Generic);
+	if (plan.interrupt) C().Add(Ctr::Interrupts);
+}
+
+uint32_t Back::NumInstances() noexcept {
+	if (m_pending.empty()) return m_num_instances;
+	for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it) {
+		uint32_t count = it->max_count;
+		if (it->count_addr != 0) {
+			if (m_r->is_mapped != nullptr && !m_r->is_mapped(it->count_addr, 4)) break;
+			count = std::min(ReadGuestForCp<uint32_t>(it->count_addr), it->max_count);
+		}
+		if (count == 0) continue;
+		const uint64_t a = it->args_addr + static_cast<uint64_t>(count - 1u) * it->stride + kInstanceCountOffset;
+		if (m_r->is_mapped != nullptr && !m_r->is_mapped(a, 4)) break;
+		m_num_instances = ReadGuestForCp<uint32_t>(a);
+		break;
+	}
+	m_pending.clear();
+	return m_num_instances;
+}
+
+void Back::AfterDraw(bool dispatch, const Env& env, Outcome& out) {
+	const bool in_pass = PassOpen();
+	uint64_t   gpu = 0, cur = m_r->current_tick != nullptr ? m_r->current_tick() : 0;
+	gpu = (m_link != nullptr && m_link->gpu_tick != nullptr) ? m_link->gpu_tick->load(std::memory_order_relaxed)
+	                                                         : (m_r->known_gpu_tick != nullptr ? m_r->known_gpu_tick() : 0);
+	if (m_flush.OnDraw(dispatch, cur, gpu, in_pass)) MaybeFlush(FlushCause::Other, false);
+	if (!env.async_queue && m_flush.OnSliceDraw(env.other_queue_runnable)) {
+		C().Add(Ctr::SliceYields);
+		out.yield_slice = true;
+	}
+}
+
+Outcome Back::DrawIndex(const OpView& v, const Env& env) {
+	const auto& op = v.As<DrawIndexOp>();
+	Outcome out;
+	if (env.regs == nullptr || m_r->draw_index == nullptr) return out;
+	Keel::DrawIndex d;
+	d.index_count = op.index_count; d.index_addr = op.index_addr; d.instance_count = op.instance_count;
+	d.index_type = IndexType(op.index_type_and_size); d.base_vertex = op.base_vertex; d.first_instance = op.first_instance;
+	d.offsets_from_args = op.offset_source != 0; d.rt_slice_offset = op.render_target_slice_offset;
+	if ((v.header->flags & FlagInheritInstances) != 0) {
+		if (!m_pending.empty() && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); m_r->drain_draws(); }
+		d.instance_count = NumInstances();
+	}
+	m_r->draw_index(m_submit_id, *env.regs, d);
+	C().Add(Ctr::Draws);
+	AfterDraw(false, env, out);
+	return out;
+}
+
+Outcome Back::DrawAuto(const OpView& v, const Env& env) {
+	const auto& op = v.As<DrawAutoOp>();
+	Outcome out;
+	if (env.regs == nullptr || m_r->draw_auto == nullptr) return out;
+	Keel::DrawAuto d;
+	d.vertex_count = op.vertex_count; d.instance_count = op.instance_count; d.first_vertex = op.first_vertex;
+	d.first_instance = op.first_instance; d.offsets_from_args = op.offset_source != 0; d.rt_slice_offset = op.render_target_slice_offset;
+	if ((v.header->flags & FlagInheritInstances) != 0) {
+		if (!m_pending.empty() && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); m_r->drain_draws(); }
+		d.instance_count = NumInstances();
+	}
+	m_r->draw_auto(m_submit_id, *env.regs, d);
+	C().Add(Ctr::Draws);
+	AfterDraw(false, env, out);
+	return out;
+}
+
+// Port of ExecDrawIndirect's CPU path: the record is read through the settle, expanded to a direct draw.
+void Back::CpuIndirectOne(const DrawIndirectOp& op, const Env& env, uint64_t args_addr) {
+	const bool indexed = (op.flags & IndirectFlagIndexed) != 0;
+	m_pending.clear();
+	C().Add(Ctr::IndirectCpuPath);
+	if (env.regs == nullptr) return;
+	Outcome ignored;
+	if (!indexed) {
+		const auto a = ReadGuestForCp<DrawIndirectArgs>(args_addr);
+		m_num_instances = a.instance_count;
+		Keel::DrawAuto d;
+		d.vertex_count = a.vertex_count_per_instance; d.instance_count = a.instance_count;
+		d.first_vertex = a.start_vertex_location; d.first_instance = a.start_instance_location; d.offsets_from_args = true;
+		m_r->draw_auto(m_submit_id, *env.regs, d);
+	} else {
+		const auto a = ReadGuestForCp<DrawIndexedIndirectArgs>(args_addr);
+		const uint32_t count = op.index_buffer_size != 0 ? std::min(a.index_count_per_instance, op.index_buffer_size) : a.index_count_per_instance;
+		m_num_instances = a.instance_count;
+		Keel::DrawIndex d;
+		d.index_count = count; d.index_addr = op.index_base_addr + static_cast<uint64_t>(a.start_index_location) * IndexSize(op.index_type_and_size);
+		d.instance_count = a.instance_count; d.index_type = IndexType(op.index_type_and_size); d.base_vertex = a.base_vertex_location;
+		d.first_instance = a.start_instance_location; d.offsets_from_args = true;
+		m_r->draw_index(m_submit_id, *env.regs, d);
+	}
+	C().Add(Ctr::Draws);
+	AfterDraw(false, env, ignored);
+}
+
+void Back::DrawIndirect(const OpView& v, const Env& env, bool multi) {
+	const auto& op = v.As<DrawIndirectOp>();
+	C().Add(Ctr::Indirect);
+	if ((op.flags & IndirectFlagSetInstances) != 0) { m_num_instances = op.num_instances; m_pending.clear(); }
+	const bool indexed = (op.flags & IndirectFlagIndexed) != 0;
+	const uint32_t record = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
+	const uint64_t args = op.args_base + op.data_offset;
+	const uint32_t records = multi ? op.max_count_or_count : std::max(op.max_count_or_count, 1u);
+	const uint32_t stride = multi ? op.stride : record;
+	if (op.args_base == 0 || args < kNullPage) { C().Add(Ctr::IndirectSkipped); return; } // null / null-page: skipped, counted, never read
+	if (m_r->draw_indirect != nullptr && env.regs != nullptr) {
+		Keel::DrawIndirect d;
+		d.args_addr = args; d.stride = stride; d.max_count = multi ? op.max_count_or_count : records; d.count_addr = multi ? op.count_addr : 0;
+		d.indexed = indexed; d.index_base_addr = op.index_base_addr; d.index_buffer_size = op.index_buffer_size;
+		d.index_type = IndexType(op.index_type_and_size);
+		if (m_r->draw_indirect(m_submit_id, *env.regs, d)) {
+			m_pending.push_back({args, stride, d.max_count, d.count_addr});
+			C().Add(Ctr::Draws);
+			Outcome o; AfterDraw(false, env, o);
+			return;
+		}
+	}
+	// CPU path: one record, or every record of a multi draw
+	uint32_t n = multi ? op.max_count_or_count : 1u;
+	if (multi && op.count_addr != 0) n = std::min(ReadGuestForCp<uint32_t>(op.count_addr), op.max_count_or_count);
+	for (uint32_t i = 0; i < n; i++) CpuIndirectOne(op, env, args + static_cast<uint64_t>(i) * stride);
+}
+
+void Back::Dispatch(const OpView& v, const Env& env) {
+	if (env.regs == nullptr || m_r->dispatch == nullptr) return;
+	Keel::Dispatch d;
+	if (v.Kind() == OpKind::DispatchDirect) {
+		const auto& op = v.As<DispatchDirectOp>();
+		d.groups[0] = op.x; d.groups[1] = op.y; d.groups[2] = op.z; d.mode = op.mode;
+	} else {
+		const auto& op = v.As<DispatchIndirectOp>();
+		d.indirect_addr = op.args_addr; d.mode = op.mode;
+	}
+	d.async = env.async_queue;
+	m_r->dispatch(m_submit_id, *env.regs, d);
+	C().Add(Ctr::Dispatches);
+	Outcome o; AfterDraw(true, env, o);
+}
+
+void Back::EndOfPipe(const EndOfPipeOp& op, const Env& env) {
+	C().Add(Ctr::Eop);
+	const EopDecision d = DecodeEop(op, env.async_queue);
+	if (!d.ok) { C().Add(Ctr::BadPackets); return; }
+	if (d.kind == EopDecision::Kind::InterruptOnly) {
+		EndOfPipeEffects(Keel::Front::EopVariant::Interrupt32, env.event_id, op.interrupt_context_id, 0);
+		return;
+	}
+	if (d.kind == EopDecision::Kind::Gds) {
+		if (m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); m_r->drain_draws(); }
+		std::vector<uint32_t> buf(d.gds_dwords);
+		if (d.gds_dwords != 0 && m_r->read_gds != nullptr) m_r->read_gds(buf.data(), d.gds_offset, d.gds_dwords);
+		if (m_r->barrier != nullptr) m_r->barrier(BarrierKind::GfxEop);
+		if (op.dst != 0 && d.gds_dwords != 0) CpWrite(op.dst, buf.data(), uint64_t {d.gds_dwords} * 4u);
+		if (d.interrupt) m_p->interrupt(env.event_id, op.interrupt_context_id);
+		return;
+	}
+	const uint64_t value = d.clock && m_p->reference_clock != nullptr ? m_p->reference_clock() : op.value;
+	LabelWrite w;
+	w.dst = op.dst; w.value = d.bytes == 4 ? (value & 0xffffffffu) : value; w.bytes = d.bytes;
+	w.tick = m_r->current_tick != nullptr ? m_r->current_tick() : 0; w.source = LabelSource::Eop;
+	w.interrupt = d.interrupt; w.interrupt_context = op.interrupt_context_id; w.event_id = env.event_id; w.clock = d.clock;
+	const bool deferred = m_d.labels->Write(*this, w);
+	if (d.dropped) { // no barrier; the label carried the interrupt, or it is written now and the interrupt rides the tick
+		if (!deferred) {
+			CpWrite(w.dst, &w.value, w.bytes);
+			EndOfPipeEffects(Keel::Front::EopVariant::Interrupt32, env.event_id, op.interrupt_context_id, 0);
+		}
+		return;
+	}
+	if (deferred) { // label (and its interrupt) are the port's; only the barrier remains: the non-interrupt variant of the plan
+		EndOfPipeEffects(d.bytes == 4 ? (d.writeback ? Keel::Front::EopVariant::WriteBack32 : Keel::Front::EopVariant::Write32)
+		                              : (d.writeback ? Keel::Front::EopVariant::WriteBack64 : Keel::Front::EopVariant::Write64),
+		                 env.event_id, op.interrupt_context_id, 0);
+		return;
+	}
+	CpWrite(w.dst, &w.value, w.bytes);
+	EndOfPipeEffects(d.variant, env.event_id, op.interrupt_context_id, 0);
+}
+
+void Back::ReleaseMem(const ReleaseMemOp& op, const Env& env) {
+	const ReleaseMemPlan p = DecodeReleaseMem(op);
+	if (!p.ok) { C().Add(Ctr::BadPackets); return; }
+	if (p.barrier && m_r->barrier != nullptr) m_r->barrier(BarrierKind::ComputeRelease);
+	auto flush = [&] { if (m_flush.OnEop()) MaybeFlush(FlushCause::Other, false); C().Add(Ctr::FlushRequests); };
+	switch (p.form) {
+		case ReleaseMemPlan::Form::InterruptOnly:
+			if (p.interrupt_selector == 1 || p.interrupt_selector == 2 || p.interrupt_selector == 4) {
+				EndOfPipeEffects(Keel::Front::EopVariant::Interrupt32, env.event_id, p.context, 0);
+			}
+			if (p.flush_after) flush();
+			return;
+		case ReleaseMemPlan::Form::DroppedLabel: {
+			LabelWrite w;
+			w.dst = p.dst; w.bytes = p.data_sel == 1 ? 4u : 8u; w.clock = p.data_sel == 3;
+			w.value = w.clock && m_p->reference_clock != nullptr ? m_p->reference_clock() : (w.bytes == 4 ? (p.value & 0xffffffffu) : p.value);
+			w.tick = m_r->current_tick != nullptr ? m_r->current_tick() : 0; w.interrupt = true;
+			w.interrupt_context = p.context; w.event_id = env.event_id;
+			if (!m_d.labels->Write(*this, w)) {
+				CpWrite(w.dst, &w.value, w.bytes);
+				EndOfPipeEffects(Keel::Front::EopVariant::Interrupt32, env.event_id, p.context, 0);
+			}
+			flush();
+			return;
+		}
+		case ReleaseMemPlan::Form::EndOfPipe:
+			EndOfPipe(p.eop, env);
+			if (p.flush_after) flush();
+			return;
+	}
+}
+
+void Back::EventWrite(const EventWriteOp& op, const Env&) {
+	C().Add(Ctr::Events);
+	const bool valid_cache_index = op.event_index == 0 || op.event_index == 7;
+	auto barrier = [&](BarrierKind k) { if (m_r->barrier != nullptr) m_r->barrier(k); };
+	switch (op.event_type) {
+		case 0x07: barrier(BarrierKind::CsPartialFlush); break;
+		case 0x0f: case 0x10: barrier(BarrierKind::PsPartialFlush); break;
+		case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
+			if (!valid_cache_index) { C().Add(Ctr::BadPackets); break; }
+			barrier(BarrierKind::AcquireMem); break; // (noted only), psm_seam_sync.mm GuestBarrierKind::CbDb/MetaWriteback
+		case 0x0d: case 0x0e: case 0x12: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x38: case 0x3a: break; // ignored as Kyty does
+		case 0x39: { // occlusion counter dump. render.h has no query path yet: the always-visible publication of Kyty's performance mode.
+			if (op.event_index != 1 || op.address == 0 || (op.address & 7u) != 0) { C().Add(Ctr::BadPackets); break; }
+			constexpr uint64_t ready = 1ull << 63u;
+			const uint64_t value = ready | m_synthetic_occlusion;
+			m_synthetic_occlusion = (m_synthetic_occlusion + 1u) & (ready - 1u);
+			CpWrite(op.address, &value, sizeof(value));
+			break;
+		}
+		default: break; // unknown event types are counted by Events, not fatal (design 4.1)
+	}
+}
+
+void Back::WriteData(const WriteDataOp& op, const uint32_t* src) {
+	const uint32_t dst_sel = ((op.write_control >> 30u) & 1u) | ((op.write_control >> 7u) & 0x1eu);
+	const bool     one = ((op.write_control >> 16u) & 1u) != 0;
+	if (!(dst_sel == 0 || dst_sel == 2 || dst_sel == 4 || dst_sel == 5 || dst_sel == 6)) { C().Add(Ctr::BadPackets); return; }
+	if (op.dw_num == 0 || src == nullptr) return;
+	C().Add(Ctr::WriteData);
+	const uint32_t* data = one ? src + (op.dw_num - 1u) : src;
+	const uint64_t  bytes = one ? 4u : uint64_t {op.dw_num} * 4u;
+	if (!one && m_r->take_query_clear != nullptr && m_r->take_query_clear(op.dst, bytes)) return;
+	if (m_r->write_data != nullptr && m_r->write_data(op.dst, data, bytes)) { m_d.labels->DropCpVisible(op.dst, bytes); m_d.labels->NoteTimelineWrite(op.dst, data, bytes); return; }
+	C().Add(Ctr::WriteDataCpu);
+	if (bytes <= 8 && m_d.labels->PendingOverlaps(op.dst, bytes)) {
+		LabelWrite w;
+		w.dst = op.dst; w.bytes = static_cast<uint32_t>(bytes); w.source = LabelSource::WriteData;
+		std::memcpy(&w.value, data, bytes);
+		w.tick = m_r->current_tick != nullptr ? m_r->current_tick() : 0;
+		if (m_d.labels->Write(*this, w)) return;
+	}
+	CpWrite(op.dst, data, bytes); // repeated writes to one address end with the last dword
+}
+
+void Back::ReferenceClock(const ReferenceClockOp& op) {
+	if (op.dst == 0 || (op.num_bytes != 4 && op.num_bytes != 8) || (op.dst & (op.num_bytes - 1u)) != 0) { C().Add(Ctr::BadPackets); return; }
+	const uint64_t v = m_p->reference_clock != nullptr ? m_p->reference_clock() : 0;
+	CpWrite(op.dst, &v, op.num_bytes);
+}
+
+void Back::DmaData(const DmaDataOp& op) {
+	if (op.num_bytes == 0) return;
+	if (op.engine > 1 || op.dst_cache_policy > 3 || op.src_cache_policy > 3 || op.wait_for_previous > 1 || op.write_confirm > 1 || op.block_engine > 1) { C().Add(Ctr::BadPackets); return; }
+	if (static_cast<uint32_t>(op.dst) == 0x3022cu) return;
+	C().Add(Ctr::Dma);
+	auto gds = [](uint8_t sel, bool& is) { if (sel == 0 || sel == 3) { is = false; return true; } if (sel == 1) { is = true; return true; } return false; };
+	if (op.dst_sel == 2) { if (op.src_sel != 3) C().Add(Ctr::BadPackets); return; }
+	bool dst_gds = false, src_gds = false;
+	if (!gds(op.dst_sel, dst_gds)) { C().Add(Ctr::BadPackets); return; }
+	if (op.src_sel == 2) { if (m_r->fill) m_r->fill(op.dst, op.num_bytes, static_cast<uint32_t>(op.src & 0xffffffffu), dst_gds); return; }
+	if (!gds(op.src_sel, src_gds) || (src_gds && dst_gds)) { C().Add(Ctr::BadPackets); return; }
+	if (m_r->copy) m_r->copy(op.dst, op.src, op.num_bytes, dst_gds, src_gds);
+}
+
+Outcome Back::Execute(const OpView& v, const Env& env) {
+	const OpKind k = v.Kind();
+	stats::Scope scope(stats::RegionOf(k));
+	stats::Global().NoteOp(k);
+	m_event_id = env.event_id;
+	Outcome out;
+	switch (k) {
+		case OpKind::DrawIndex: return DrawIndex(v, env);
+		case OpKind::DrawAuto: return DrawAuto(v, env);
+		case OpKind::DrawIndirect: DrawIndirect(v, env, false); break;
+		case OpKind::DrawIndirectMulti: DrawIndirect(v, env, true); break;
+		case OpKind::DispatchDirect: case OpKind::DispatchIndirect: Dispatch(v, env); break;
+		case OpKind::EndOfPipe: EndOfPipe(v.As<EndOfPipeOp>(), env); break;
+		case OpKind::ReleaseMem: ReleaseMem(v.As<ReleaseMemOp>(), env); break;
+		case OpKind::EventWrite: EventWrite(v.As<EventWriteOp>(), env); break;
+		case OpKind::WriteData: WriteData(v.As<WriteDataOp>(), reinterpret_cast<const uint32_t*>(v.data)); break;
+		case OpKind::ReferenceClock: ReferenceClock(v.As<ReferenceClockOp>()); break;
+		case OpKind::DmaData: DmaData(v.As<DmaDataOp>()); break;
+		case OpKind::DumpConstRam: {
+			const auto& op = v.As<DumpConstRamOp>();
+			if (op.dst != 0 && op.dw_num != 0 && v.data != nullptr) CpWrite(op.dst, v.data, uint64_t {op.dw_num} * 4u);
+			break;
+		}
+		case OpKind::Flip: C().Add(Ctr::Flips); m_d.flips->Flip(*this, v.As<FlipOp>()); break;
+		case OpKind::WaitRegMem: {
+			out.result = m_d.waits->WaitRegMem(*this, v.As<WaitRegMemOp>());
+			C().Add(out.result.suspended ? Ctr::WaitsReg : Ctr::WaitsPassed);
+			break;
+		}
+		case OpKind::WaitFlipDone: {
+			out.result = m_d.flips->WaitFlipDone(*this, v.As<WaitFlipDoneOp>());
+			C().Add(out.result.suspended ? Ctr::WaitsFlip : Ctr::WaitsPassed);
+			break;
+		}
+		case OpKind::Predication: C().Add(Ctr::Predication); out.result = m_d.waits->Predication(*this, v.As<PredicationOp>()); break;
+		case OpKind::CondExec: C().Add(Ctr::CondExec); out.result = m_d.waits->CondExec(*this, v.As<CondExecOp>()); break;
+		case OpKind::Branch: C().Add(Ctr::Branch); out.result = m_d.waits->Branch(*this, v.As<BranchOp>()); break;
+		case OpKind::LodStats: C().Add(Ctr::LodStats); break; // LOD report: gpu mode needs the renderer's capture path; counted only (see report)
+		case OpKind::BundleCompact: break;                     // SAROS opt-in: not ported yet
+		case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd: case OpKind::LockstepRead: case OpKind::Count: break;
+	}
+	return out;
+}
+
 } // namespace Keel::Cp::back

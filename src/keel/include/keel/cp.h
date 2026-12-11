@@ -28,7 +28,7 @@ struct Config {
 	bool     split_flips           = true;   // KYTY_LABEL_SPLIT_FLIPS
 	bool     split_write_data      = true;   // KYTY_LABEL_SPLIT_WRITE_DATA
 	bool     wait_journal          = true;   // KYTY_CP_WAIT_JOURNAL
-	bool     decision_memory       = true;   // KYTY_CP_DECISION_MEMORY
+	bool     decision_memory       = false;  // KYTY_CP_DECISION_MEMORY (0 in every live profile; only the wait journal is live)
 	uint32_t eop_flush_batch       = 64;     // KYTY_EOP_FLUSH_BATCH
 	bool     frame_fence           = true;   // KYTY_FRAME_FENCE
 	bool     frame_done            = true;   // NPS5_PSM_FRAME_DONE (FrameEnd waits for the GPU tick)
@@ -59,6 +59,8 @@ struct Config {
 };
 
 // Reads KEEL_CP and the words above once (through the KEEL_CFG registry where it is linked, getenv otherwise).
+// The same, from any lookup (tests inject one); get(name) returns nullptr when unset.
+[[nodiscard]] Config ConfigFromGetter(const char* (*get)(const char* name)) noexcept;
 [[nodiscard]] Mode   ModeFromEnvironment() noexcept;
 [[nodiscard]] Config ConfigFromEnvironment() noexcept;
 
