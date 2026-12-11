@@ -66,6 +66,7 @@ private:
 struct Numbers {
 	double   fps = 0, gpu_ms = 0;
 	uint64_t memory = 0, limit = 0, picture = 0, window = 0;
+	const char* frame_limit = nullptr; // the label of Ctrl+F2's frame-rate limit (videoOut.h); null: none
 };
 void SpeedText(View& view, const Numbers& numbers, bool details);
 

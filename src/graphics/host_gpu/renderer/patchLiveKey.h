@@ -86,8 +86,17 @@ inline Config ParseConfig(const char* patch, const char* label, const char* inve
 	return c;
 }
 
+// The Metal renderer (psm, build define KYTY_PSM) cannot hold some settings: the key refuses to switch the feature ON
+// and says why (a line a player can read). Pure: nullptr = nothing refused.
+//   gi_probes: the probes' textures grow from 0.9 to 7.6 GB in 14 s on that renderer and the game ends at the memory limit.
+inline const char* RefusedOnMetal(std::string_view patch) noexcept {
+	return patch == "gi_probes" ? "not in the Metal renderer (too much memory)" : nullptr;
+}
+
 class Controller {
 public:
+	// A reason the feature may not be switched ON (nullptr: no such reason). Off is always allowed.
+	void SetRefuseOn(const char* reason) { m_refuse = reason; }
 	// `find(patch key)` -> index of the patch in the binary or -1; `get(index)` -> its current flag
 	// (asked again on every press and panel: the launch word applies only when the patches
 	// resolve, which may be after Init). Available only when the config is enabled and the patch
@@ -112,6 +121,7 @@ public:
 		bool        consumed = false; // the key is ours (down, up and repeat never reach the game)
 		bool        changed  = false;
 		bool        failed   = false; // the setter refused (patches not resolved yet)
+		bool        refused  = false; // the renderer cannot hold the feature on (SetRefuseOn): nothing was changed
 		std::string line1, line2;     // the toast
 	};
 	// `set(index, flag)` -> new flag 0/1, or -1 when refused.
@@ -121,7 +131,13 @@ public:
 		r.consumed = true;
 		if (!pressed) return r;
 		const bool want_feature = !FeatureOn();
-		const int  v = set(m_index, (m_cfg.invert ? !want_feature : want_feature) ? 1 : 0);
+		if (want_feature && m_refuse != nullptr) {
+			r.refused = true;
+			r.line1   = m_cfg.label + ": not available";
+			r.line2   = m_refuse;
+			return r;
+		}
+		const int v = set(m_index, (m_cfg.invert ? !want_feature : want_feature) ? 1 : 0);
 		if (v < 0) {
 			r.failed = true;
 			r.line1  = m_cfg.label + ": not available yet";
@@ -141,7 +157,7 @@ public:
 		std::string line = std::string(kKeyLabel) + "  " + m_cfg.label;
 		while (line.size() < 22)
 			line += ' ';
-		return line + (FeatureOn() ? "on" : "off");
+		return line + (FeatureOn() ? "on" : m_refuse != nullptr ? "off (not in this renderer)" : "off");
 	}
 	// "[patchkey] Shift+6: GI -> off (patch gi_probes flag 1)"
 	[[nodiscard]] std::string LogLine() const {
@@ -154,6 +170,7 @@ public:
 private:
 	Config                  m_cfg;
 	std::function<int(int)> m_get;
+	const char*             m_refuse = nullptr;
 	int                     m_index = -1;
 	bool                    m_avail = false;
 	bool                    m_flag  = false;

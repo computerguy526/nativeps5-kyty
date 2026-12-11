@@ -4,6 +4,7 @@
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/presentation/videoOut.h"
 #include "libs/dialog.h"
 
 #import <AppKit/AppKit.h>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <mach/mach.h>
 #include <mutex>
 #include <span>
@@ -143,6 +145,7 @@ void Tick() {
 		numbers.memory  = Footprint();
 		numbers.limit   = limit;
 		numbers.picture = counters.picture.load(std::memory_order_relaxed);
+		numbers.frame_limit = Libs::VideoOut::FrameLimitLabel();
 		numbers.window  = static_cast<uint64_t>(over.drawableSize.width) << 32u | static_cast<uint64_t>(over.drawableSize.height);
 		SpeedText(view, numbers, state.details.load(std::memory_order_relaxed));
 	} else {
@@ -183,6 +186,10 @@ void SpeedText(View& view, const Numbers& n, bool details) {
 		return;
 	}
 	std::snprintf(out[0], sizeof(out[0]), "%.1f fps   %.1f ms", n.fps, 1000.0 / n.fps);
+	if (n.frame_limit != nullptr && n.frame_limit[0] != 0) { // Ctrl+F2 changes it; the player sees what it is now
+		const auto used = std::strlen(out[0]);
+		std::snprintf(out[0] + used, sizeof(out[0]) - used, "   limit %s", n.frame_limit);
+	}
 	if (!details) {
 		return;
 	}

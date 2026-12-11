@@ -66,6 +66,9 @@ Runtime& R() {
 			    return -1;
 		    },
 		    [r](int i) { return r->api.get(i); });
+#if defined(KYTY_PSM)
+		if (cfg.enabled) r->ctl.SetRefuseOn(RefusedOnMetal(cfg.patch));
+#endif
 		if (cfg.enabled) {
 			std::fprintf(stderr, "[patchkey] NPS5_PATCH_LIVE_KEY=%s: %s\n", cfg.patch.c_str(),
 			             r->ctl.Available()
@@ -90,7 +93,7 @@ bool HandleKey(bool pressed) {
 	auto&                       r = R();
 	std::lock_guard<std::mutex> lock(r.mu);
 	const auto res = r.ctl.OnKey(pressed, [&r](int i, int on) { return r.api.live_set(i, on); });
-	if (res.changed || res.failed) {
+	if (res.changed || res.failed || res.refused) {
 		std::fprintf(stderr, "[patchkey] %s (%s)\n", res.line1.c_str(), res.line2.c_str());
 		if (res.changed) std::fprintf(stderr, "%s\n", r.ctl.LogLine().c_str());
 		SceneSkip::ShowToast(res.line1, res.line2);
@@ -121,19 +124,21 @@ void StartScript() {
 				    stderr, "[patchkey] key script: press at %.1f s\n",
 				    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 				auto& r = R();
-				int   v = -1;
+				int   v       = -1;
+				bool  refused = false;
 				{
 					std::lock_guard<std::mutex> lock(r.mu);
 					const auto                  res = r.ctl.OnKey(
 					    true, [&r, &v](int i, int on) { return v = r.api.live_set(i, on); });
-					if (res.changed || res.failed) {
+					refused = res.refused;
+					if (res.changed || res.failed || res.refused) {
 						std::fprintf(stderr, "[patchkey] %s (%s)\n", res.line1.c_str(),
 						             res.line2.c_str());
 						if (res.changed) std::fprintf(stderr, "%s\n", r.ctl.LogLine().c_str());
 						SceneSkip::ShowToast(res.line1, res.line2);
 					}
 				}
-				if (v >= 0) break;
+				if (v >= 0 || refused) break;
 				std::this_thread::sleep_for(std::chrono::seconds(1));
 			}
 		}
