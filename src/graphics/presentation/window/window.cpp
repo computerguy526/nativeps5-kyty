@@ -35,6 +35,7 @@
 #include "keel/host.h"
 #include "keel/host/keys.h"
 #include "keel/host/screen.h"
+#include "keel/host/signpost.h"
 #include "libs/controller.h"
 #include "libs/wheelHost.h"
 #include "loader/systemContent.h"
@@ -589,6 +590,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 // True: the key is the window's and the game never sees it.
 static bool HandleKeelKey(WindowLoopState& game, const SDL_Event& event, bool pressed) {
 	namespace K = Keel::Host::Keys;
+	KEEL_SIGNPOST_EVENT("key");
 #if defined(__APPLE__)
 	constexpr bool kApple = true;
 #else
