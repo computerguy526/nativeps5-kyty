@@ -49,6 +49,14 @@ inline constexpr Weights kWeights {};
 	return total > 0 ? std::clamp(WeightedDone(w, k) / total, 0.0, 1.0) : 1.0;
 }
 
+// The bar, the percent and the count line are ONE unit: the builds themselves (done / total of every kind); the weights only
+// serve the time left (the estimator). 1 when there is no work.
+[[nodiscard]] inline double CountFraction(const Work& w) {
+	const uint64_t total = w.shaders_total + w.pipelines_total + w.kernels_total;
+	const uint64_t done  = w.shaders_done + w.pipelines_done + w.kernels_done;
+	return total > 0 ? std::clamp(static_cast<double>(done) / static_cast<double>(total), 0.0, 1.0) : 1.0;
+}
+
 // What the time left is rounded to, in seconds, for the words below: 0 = "almost done".
 //   90 s and more: whole minutes; 57 to 90 s: 1 minute; under that: steps of 5 s, 10 s at least; under 8 s: done.
 [[nodiscard]] inline uint32_t Quantise(double seconds) {
@@ -227,7 +235,126 @@ inline constexpr uint64_t kGaveUpNoticeMs = 10000;
 [[nodiscard]] inline bool GaveUpNotice(uint64_t gave_up_ms, uint64_t now_ms) {
 	return gave_up_ms != 0 && now_ms >= gave_up_ms && now_ms - gave_up_ms < kGaveUpNoticeMs;
 }
+
+// ---- one dialog for everything that is built ------------------------------------------------------------------------------
+// One source (the sum of every kind and every phase: journal, list, kernels, what the game asks for), one bar that never goes
+// back while the work goes on (more work found only slows it), and a dialog that stays when a phase ends and the next starts.
+class Bar {
+public:
+	// fraction 0..1 of the whole; finished or no work: the next work starts a new bar.
+	// done: builds finished so far (all kinds); fewer than before means other work has begun (a new session): a new bar.
+	double Update(double fraction, bool work, uint64_t done = 0) {
+		if (!work || done < m_done) {
+			m_shown = 0;
+		}
+		m_done = done;
+		if (!work) {
+			return 0;
+		}
+		m_shown = std::max(m_shown, std::clamp(fraction, 0.0, 1.0));
+		return m_shown;
+	}
+
+private:
+	double   m_shown = 0;
+	uint64_t m_done  = 0;
+};
+
+// What is on the screen: the card stays kCardGraceMs after the work it shows looked over (a phase that ends and one that starts
+// a moment later is the same dialog), then goes; the box has its own gate. Tick every 100 ms with the place that is wanted.
+class Presence {
+public:
+	static constexpr uint64_t kCardGraceMs = 1500;
+	Place Tick(uint64_t now_ms, Place wanted) {
+		if (wanted == Place::Centre) {
+			m_centre_until = now_ms + kCardGraceMs;
+			m_now          = Place::Centre;
+		} else if (m_now == Place::Centre && wanted == Place::None && now_ms < m_centre_until) {
+			// still the card
+		} else {
+			m_now = wanted;
+		}
+		return m_now;
+	}
+
+private:
+	Place    m_now = Place::None;
+	uint64_t m_centre_until = 0;
+};
+
 // The box also gives the time, when it is known and more than this.
 inline constexpr uint32_t kBoxMinLeftS = 5;
+
+// ---- the look: the geometry of v1.5's card and corner box (presentation/systemOverlay.cpp), so that the Metal renderer's
+// layers sit where the Vulkan renderer's drawing does. y grows downward, in the window's own units; f = max(0.5, height / 720).
+// Colours (r, g, b, a of 255): panel 15 18 23 247; bar track 56 61 74; bar and spinner arc 255 199 51; box 15 18 23 235 with a
+// white edge of alpha 28; text white, the second box line 176 180 192.
+[[nodiscard]] inline float Scale(float height) {
+	return std::max(0.5f, height / 720.0f);
+}
+struct Rect {
+	float x = 0, y = 0, w = 0, h = 0;
+};
+struct CardGeometry {
+	float title_size = 0, small_size = 0, spinner_radius = 0, spinner_thickness = 0;
+	float spinner_cx = 0, spinner_cy = 0;
+	float title_y = 0; // top of the title line
+	Rect  bar;
+	float counts_y = 0; // top of the "N / M" and percent line (the time line is one line below)
+	float left_y = 0;   // the time line
+	float lines_gap = 0;
+};
+[[nodiscard]] inline CardGeometry CardOf(float width, float height) {
+	const float f = Scale(height);
+	CardGeometry g;
+	g.title_size = 28.0f * f;
+	g.small_size = 14.0f * f;
+	const float gap = 18.0f * f, bar_h = std::max(6.0f, 12.0f * f), bar_w = std::min(400.0f * f, width * 0.75f);
+	g.spinner_radius = 16.0f * f;
+	g.spinner_thickness = std::max(2.0f, 3.0f * f);
+	g.lines_gap = gap * 0.5f;
+	const float block = g.spinner_radius * 2.0f + gap + g.title_size + gap + bar_h + gap + g.small_size + gap * 0.5f + g.small_size;
+	float       y     = std::max(0.0f, (height - block) * 0.5f);
+	g.spinner_cx = width * 0.5f;
+	g.spinner_cy = y + g.spinner_radius;
+	y += g.spinner_radius * 2.0f + gap;
+	g.title_y = y;
+	y += g.title_size + gap;
+	g.bar = {(width - bar_w) * 0.5f, y, bar_w, bar_h};
+	y += bar_h + gap;
+	g.counts_y = y;
+	g.left_y   = y + g.small_size + gap * 0.5f;
+	return g;
+}
+struct BoxGeometry {
+	Rect  box;
+	float size = 0, extra_size = 0, radius = 0, spinner_radius = 0, spinner_thickness = 0;
+	float spinner_cx = 0, spinner_cy = 0, text_x = 0, text_y = 0, extra_y = 0, extra_step = 0;
+};
+// text_w: width of the first line, extra_w: of the widest further line; extras: how many further lines (0..2).
+[[nodiscard]] inline BoxGeometry BoxOf(float width, float height, float text_w, float extra_w, int extras) {
+	(void)width;
+	const float f = Scale(height);
+	BoxGeometry g;
+	g.size = 14.0f * f;
+	g.extra_size = g.size * 0.85f;
+	const float pad = 10.0f * f, r = 8.0f * f, margin = 16.0f * f;
+	g.extra_step = g.extra_size + 2.0f * f;
+	const float h = pad * 2.0f + (extras > 0 ? g.size + g.extra_step * static_cast<float>(extras) : std::max(g.size, r * 2.0f));
+	const float w = pad * 3.0f + r * 2.0f + std::max(text_w, extra_w);
+	g.box = {margin, height - margin - h, w, h};
+	g.radius = std::min(h * 0.5f, 14.0f * f);
+	g.spinner_radius = r;
+	g.spinner_thickness = std::max(2.0f, 2.0f * f);
+	g.spinner_cx = g.box.x + pad + r;
+	g.spinner_cy = g.box.y + h * 0.5f;
+	g.text_x = g.box.x + pad * 2.0f + r * 2.0f;
+	g.text_y = extras > 0 ? g.box.y + pad : g.box.y + (h - g.size) * 0.5f;
+	g.extra_y = g.box.y + pad + g.size + 2.0f * f;
+	return g;
+}
+// What the box says: v1's "COMPILING n" (n: builds in flight or still to do), "DRAW WAITING" when the game waits, and under it
+// the time left when it is known and more than kBoxMinLeftS.
+
 
 } // namespace Libs::Graphics::ProgressEta

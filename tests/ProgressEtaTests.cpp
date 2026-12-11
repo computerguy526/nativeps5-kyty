@@ -207,6 +207,66 @@ int main() {
 	CHECK(GaveUpNotice(1000, 1000) && GaveUpNotice(1000, 1000 + kGaveUpNoticeMs - 1));
 	CHECK(!GaveUpNotice(1000, 1000 + kGaveUpNoticeMs) && !GaveUpNotice(5000, 4000));
 
+	// one dialog: the bar never goes back while work goes on, a new total only slows it, finished starts a new bar
+	{
+		Bar b;
+		CHECK(b.Update(0.2, true) == 0.2 && b.Update(0.5, true) == 0.5);
+		CHECK(b.Update(0.3, true) == 0.5); // the total grew (the list was loaded after the journal): not back
+		CHECK(b.Update(0.7, true) == 0.7 && b.Update(1.0, true) == 1.0);
+		CHECK(b.Update(1.0, false) == 0.0 && b.Update(0.1, true) == 0.1); // finished: the next work is a new bar
+		CHECK(b.Update(7.0, true) == 1.0 && b.Update(-1.0, true) == 1.0);
+		Bar c; // other work begins without a gap in between (fewer done than before): a new bar, not the old full one
+		CHECK(c.Update(1.0, true, 430) == 1.0 && c.Update(0.1, true, 30) == 0.1 && c.Update(0.05, true, 31) == 0.1);
+	}
+	// one dialog: a phase that ends and the next that starts never close the card; only a real end does, after the grace
+	{
+		Presence p;
+		uint64_t t = 0;
+		bool closed_between = false;
+		for (int phase = 0; phase < 4; phase++) {
+			for (int i = 0; i < 30; i++, t += 100) {
+				closed_between = closed_between || (p.Tick(t, Place::Centre) != Place::Centre);
+			}
+			for (int i = 0; i < 12; i++, t += 100) { // a gap of 1.2 s between two phases: nothing wanted
+				closed_between = closed_between || (p.Tick(t, Place::None) != Place::Centre);
+			}
+		}
+		CHECK(!closed_between);
+		CHECK(p.Tick(t, Place::None) == Place::Centre);                       // still within the grace
+		CHECK(p.Tick(t + 1600, Place::None) == Place::None);                  // really over
+		// the card hands over to the box only when the box is what is wanted (builds that go on behind the game)
+		Presence q;
+		CHECK(q.Tick(0, Place::Centre) == Place::Centre && q.Tick(100, Place::Corner) == Place::Corner);
+		CHECK(q.Tick(200, Place::None) == Place::None);
+		// a box never turns into the card by itself and a box that ends is gone at once (its own gate holds it a second)
+		Presence r;
+		CHECK(r.Tick(0, Place::Corner) == Place::Corner && r.Tick(100, Place::None) == Place::None);
+		// the place with the whole list not yet built: the card, whatever the game has shown
+		CHECK(PlaceOf(true, true, true, true) == Place::Centre && PlaceOf(false, true, false, false) == Place::Centre);
+		// and the box only for builds after it
+		CHECK(PlaceOf(true, false, true, false) == Place::Corner && PlaceOf(true, false, false, true) == Place::Corner);
+	}
+
+	// bar, percent and count tell one story: the count's fraction, whatever the kinds weigh (the case of 279 / 430 shown full)
+	{
+		Work w;
+		w.shaders_total = 300; w.pipelines_total = 100; w.kernels_total = 30; // 430 builds
+		w.shaders_done = 279; // all of what is done are the cheap kind: weighted it would look further than the count
+		CHECK(std::abs(CountFraction(w) - 279.0 / 430.0) < 1e-9);
+		w.shaders_done = 100; w.pipelines_done = 79; w.kernels_done = 100 - 100 + 0;
+		CHECK(std::abs(CountFraction(w) - 179.0 / 430.0) < 1e-9 && std::abs(Fraction(w) - CountFraction(w)) > 0.01); // they differ
+		Work none;
+		CHECK(CountFraction(none) == 1.0);
+		// the card's own sequence: a finished session left the bar full; other work begins with 279 of 430 done
+		Bar bar;
+		CHECK(bar.Update(CountFraction(Work {430, 430, 0, 0, 0, 0}), true, 430) == 1.0);
+		Work again;
+		again.shaders_total = 300; again.pipelines_total = 100; again.kernels_total = 30; again.shaders_done = 279;
+		const double shown = bar.Update(CountFraction(again), true, 279);
+		CHECK(std::abs(shown - 279.0 / 430.0) < 1e-9); // 65 %, as the count says, not 100 %
+		CHECK(std::lround(shown * 100.0) == 65);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

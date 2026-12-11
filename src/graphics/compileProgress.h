@@ -147,6 +147,9 @@ struct Snapshot {
 	uint64_t list_done = 0, list_total = 0, lib_done = 0, lib_total = 0;
 	// The replay work by kind (for the time left, progressEta.h): libraries, pipelines, compute prewarm.
 	ProgressEta::Work work;
+	// A launch hold ran this session (KYTY_PIPELINE_REPLAY_ALL: the first start of a title builds its list before the game goes
+	// on): v2.0's card then stays until the whole list is built, whatever the game has shown (progressOverlay.h).
+	bool hold_session = false;
 };
 
 inline Snapshot Read() {
@@ -172,6 +175,7 @@ inline Snapshot Read() {
 	s.work.pipelines_done  = c.pipeline_done.load(std::memory_order_relaxed);
 	s.work.kernels_total   = pw_total;
 	s.work.kernels_done    = pw_done;
+	s.hold_session         = c.launch_hold.load(std::memory_order_relaxed) != 0;
 	return s;
 }
 

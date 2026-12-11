@@ -86,6 +86,51 @@ int main() {
 		CHECK(gv.mode == Mode::Hidden);
 	}
 
+	// one dialog: phases of a replay in play (the count of one phase ends, the next starts a moment later) keep one box
+	{
+		Machine m;
+		Snapshot phase {.replay_done = 3, .replay_total = 10}, gap {};
+		uint64_t t = 0;
+		bool shown_once = false, vanished = false;
+		for (int round = 0; round < 3; round++) {
+			for (int i = 0; i < 20; i++, t += 100) {
+				const auto v = m.Step(t, phase, true);
+				shown_once = shown_once || v.mode == Mode::Badge;
+			}
+			for (int i = 0; i < 6; i++, t += 100) { // 0.6 s between two phases
+				const auto v = m.Step(t, gap, true);
+				vanished = vanished || (shown_once && v.mode != Mode::Badge);
+			}
+		}
+		CHECK(shown_once && !vanished);
+	}
+
+	// v2.0: with a launch hold the card stays through the game's first frames, through a gap between phases, until the list is done
+	{
+		Machine m;
+		Snapshot run {.replay_done = 3, .replay_total = 10, .hold_session = true}, gap {.hold_session = true};
+		Snapshot plain {.replay_done = 3, .replay_total = 10}; // no hold: v1.5's rule (the card ends at the first game frame)
+		uint64_t t = 0;
+		bool closed = false;
+		for (int i = 0; i < 40; i++, t += 100) {
+			const auto v = m.Step(t, run, true); // the game has shown frames
+			closed = closed || (i > 2 && v.mode != Mode::Card); // (the first 150 ms are the fade-in)
+		}
+		for (int i = 0; i < 10; i++, t += 100) {
+			closed = closed || m.Step(t, gap, true).mode != Mode::Card; // a gap of 1 s between two phases
+		}
+		CHECK(!closed);
+		for (int i = 0; i < 40; i++, t += 100) {
+			(void)m.Step(t, gap, true); // the list is done
+		}
+		CHECK(!m.Visible());
+		Machine n;
+		for (uint64_t u = 0; u < 3000; u += 100) {
+			(void)n.Step(u, plain, true);
+		}
+		CHECK(n.Step(3000, plain, true).mode != Mode::Card);
+	}
+
 	// Badge: delay, hold, fade-out; short compiles never show it.
 	{
 		Machine m;
