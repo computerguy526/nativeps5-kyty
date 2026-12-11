@@ -309,6 +309,46 @@ PSM_TEST(stage_says_who_touches_what_is_not_theirs) {
 namespace Flush = Libs::Graphics::Psm;
 using Flush::FlushAnswer;
 
+using Libs::Graphics::Psm::StoredRanges;
+
+PSM_TEST(stored_ranges_say_where_draws_may_store) {
+	StoredRanges r;
+	PSM_CHECK(!r.May(0, ~uint64_t {0}, 5));
+	r.Add(1000, 2000);
+	r.Add(1100, 1200); // inside
+	PSM_EQ(r.Count(), 1u);
+	PSM_CHECK(r.May(1999, 2003, 5) && r.May(900, 1001, 5) && r.May(0, 5000, 5) && r.May(1500, 1504, 5));
+	PSM_CHECK(!r.May(2000, 2004, 5) && !r.May(996, 1000, 5));
+	r.AddUnknown(70);
+	PSM_CHECK(r.May(2000, 2004, 70) && r.May(2000, 2004, 70 + StoredRanges::Lately) && !r.May(2000, 2004, 71 + StoredRanges::Lately));
+	for (uint64_t i = 0; i < StoredRanges::Most - 1u; i++) r.Add(10000 + i * 100, 10004 + i * 100);
+	PSM_EQ(r.Count(), StoredRanges::Most);
+	PSM_CHECK(!r.May(2000, 2004, 10000000) && r.May(10000 + (StoredRanges::Most - 2u) * 100, 10001 + (StoredRanges::Most - 2u) * 100, 10000000));
+	r.Add(1200, 1300); // still inside
+	PSM_CHECK(!r.May(2000, 2004, 10000000));
+	for (int i = 0; i < 3; i++) r.Add(5, 6); // too many
+	PSM_CHECK(r.May(2000, 2004, 10000000));
+}
+
+PSM_TEST(stored_ranges_are_seen_by_another_thread) {
+	StoredRanges          r;
+	std::atomic<uint64_t> added {0};
+	std::thread           adds([&] {
+        for (uint64_t i = 0; i < 200; i++) {
+            r.Add(i * 100, i * 100 + 10);
+            added.store(i + 1, std::memory_order_relaxed);
+            if (i == 150) r.AddUnknown(1);
+        }
+    });
+	uint64_t wrong = 0;
+	while (added.load(std::memory_order_relaxed) < 200) {
+		const auto n = r.Count();
+		if (n != 0) wrong += r.May((n - 1) * 100, (n - 1) * 100 + 1, 1000000) ? 0 : 1;
+	}
+	adds.join();
+	PSM_EQ(wrong, uint64_t {0});
+}
+
 PSM_TEST(flush_as_before_without_the_word) {
 	for (uint64_t backlog = 0; backlog < 5; backlog++) {
 		Flush::FlushQuestion q;

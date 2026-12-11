@@ -129,5 +129,52 @@ PSM_TEST(prepared_before_the_suspend_point) {
 	Check(Render(c, t, "prepared_before_the_suspend_point"));
 }
 
+// What the CP thread reads between the draws (their vertex tables, the labels of wait packets) doesn't make it wait until
+// the draws before are prepared, though some of them store (elsewhere).
+PSM_TEST(prepared_beside_what_stores) {
+	CONF_START();
+	const auto waits = reinterpret_cast<uint64_t (*)()>(Symbol("_ZN4Libs8Graphics3Psm17CountPrepareWaitsEv"));
+	if (!IsPsm() || waits == nullptr) { PsmTest::Skipped() = true; return; }
+	const auto     t      = Row();
+	const uint64_t stored = Alloc(64, 256), label = Alloc(8, 256);
+	const auto     before = waits();
+	Cmd            c      = Begin(t);
+	for (uint32_t i = 0; i < Cells; i++) {
+		c.Scissor(i * Side, 0, Side, Side);
+		c.Vs(CONF_VS(vs_counted), W(BufferSharp(stored, 4, 1, F32_UINT)));
+		c.Ps(CONF_PS(ps_color), W({0, 0, 1, 1}));
+		c.DrawAuto(3);
+		c.Label(label, i + 1);
+		c.w.insert(c.w.end(), {0xc0053c00u, 0x13u, static_cast<uint32_t>(label), static_cast<uint32_t>(label >> 32u), i + 1, 0xffffffffu, 10u});
+		Draws(c, Upload(Colours(i).data(), Colours(i).size() * 4, 64), i, 10);
+	}
+	PSM_CHECK(SubmitAndWait(c.w, 20000));
+	PSM_CHECK(waits() - before < 8);
+	Cmd r = Begin(t);
+	Check(Render(r, t, "prepared_beside_what_stores"));
+}
+
+// The packets wait for what a draw's own vertex shader stores, where no draw has stored before and where the last one did.
+PSM_TEST(prepared_wait_for_a_stored_word) {
+	CONF_START();
+	const auto t = Row();
+	for (uint32_t round = 0; round < 2; round++) {
+		Cmd c = Begin(t);
+		for (uint32_t i = 0; i < Cells; i++) {
+			static std::vector<uint64_t> words(Cells);
+			if (round == 0) words[i] = Alloc(64, 256);
+			c.Scissor(i * Side, 0, Side, Side);
+			c.Vs(CONF_VS(vs_counted), W(BufferSharp(words[i], 4, 1, F32_UINT)));
+			c.Ps(CONF_PS(ps_color), W({0, 0, 1, 1}));
+			for (uint32_t k = 0; k < 20; k++) c.DrawAuto(3);
+			c.w.insert(c.w.end(), {0xc0053c00u, 0x15u, static_cast<uint32_t>(words[i]), static_cast<uint32_t>(words[i] >> 32u), (round + 1) * 60u, 0xffffffffu, 10u});
+			Draws(c, Upload(Colours(i).data(), Colours(i).size() * 4, 64), i, 3);
+		}
+		PSM_CHECK(SubmitAndWait(c.w, 20000));
+		Cmd r = Begin(t);
+		Check(Render(r, t, "prepared_wait_for_a_stored_word"));
+	}
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }
