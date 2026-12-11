@@ -11,6 +11,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_target_internal.h"
 
@@ -122,6 +123,19 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh) {
 	}
 	return t;
 }
+namespace Seen {
+id<MTLTexture> g_image; // of a pass that clears its depth and has no colours
+uint64_t       g_pass = 0;
+bool           On() noexcept {
+	return g_image != nil;
+}
+id<MTLTexture> PassBegins(const PassInfo& pass, bool cleared) {
+	return cleared && pass.color_mask == 0 ? g_image : nil;
+}
+void PassBegan(uint64_t serial) {
+	g_pass = serial;
+}
+} // namespace Seen
 void MarkImageWritten(uint64_t, id<MTLTexture>) {}
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
@@ -471,6 +485,48 @@ PSM_TEST(pass_merging) {
 		char line[256];
 		PSM_CHECK(FormatPassStats(line, sizeof(line), 1) > 20);
 		PSM_CHECK(std::string(line).find("load_mib=") != std::string::npos);
+	}));
+}
+
+// NPS5_PSM_SEEN's image beside the depth: in the pass's formats, not among its targets.
+PSM_TEST(pass_with_an_image_beside_its_depth) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		auto* td       = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:256 height:256 mipmapped:NO];
+		td.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModePrivate;
+		Seen::g_image  = [PsmTest::Device() newTextureWithDescriptor:td];
+		HW::Context hw;
+		hw.SetDepthRenderTarget(Depth(0x300000, 256, 256));
+		DepthOn(hw, true);
+		Masks(hw, 0);
+		g_next_fresh = true; // (it clears)
+		const auto a = BeginOrContinue(BuildPass(hw));
+		g_next_fresh = false;
+		PSM_CHECK(a.encoder != nil && a.new_pass && a.color_mask == 0 && Seen::g_pass == a.serial);
+		PSM_EQ(a.formats.color[Seen::Slot], static_cast<uint32_t>(MTLPixelFormatR32Uint));
+		PSM_CHECK(g_last_pass.colorAttachments[Seen::Slot].texture == Seen::g_image && g_last_pass.colorAttachments[Seen::Slot].clearColor.red == 4294967295.0);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[Seen::Slot].loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[Seen::Slot].storeAction), static_cast<int>(MTLStoreActionStore));
+		PSM_CHECK(!BeginOrContinue(BuildPass(hw)).new_pass);
+		// Another pass of the same depth, not cleared; one with colours.
+		EndPass(EndReason::Other);
+		const auto b = BeginOrContinue(BuildPass(hw));
+		PSM_CHECK(b.new_pass && b.formats.color[Seen::Slot] == 0 && g_last_pass.colorAttachments[Seen::Slot].texture == nil);
+		EndPass(EndReason::Other);
+		Set(hw, 0, Color(0x100000, 256, 256));
+		Masks(hw, 0xf);
+		g_next_fresh = true;
+		const auto c = BeginOrContinue(BuildPass(hw));
+		g_next_fresh = false;
+		PSM_CHECK(c.new_pass && c.formats.color[Seen::Slot] == 0 && Seen::g_pass == a.serial);
+		EndPass(EndReason::Commit);
+		PSM_EQ(g_begins, g_ends);
+		Seen::g_image = nil;
 	}));
 }
 

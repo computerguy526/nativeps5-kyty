@@ -723,6 +723,19 @@ static void SeenTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	buffer.replace(buffer.find("buffer(1)"), 9, "buffer(5)");
 	CHECK(refused(vertex, early) && refused(vertex, slot) && refused(vertex, number) && refused(buffer, pixels[0]) && refused(pixels[0], vertex) && refused("", ""));
 	CHECK(!MslOneInstance(buffer));
+
+	// NPS5_PSM_SPLIT_IN_PASS: two outputs change places.
+	std::string two = head + "struct main0_out\n{\n    float4 out_mrt_0 [[color(0)]];\n    float4 out_mrt_1 [[color(1)]];\n    float4 out_mrt_2 [[color(2)]];\n};\n\n"
+	                         "fragment main0_out main0()\n{\n    main0_out out = {};\n    out.out_mrt_1 = float4(1.0);\n    return out;\n}\n";
+	const auto text = two;
+	CHECK(MslSwapOutputs(two, 0, 1) && two.find("out_mrt_0 [[color(1)]]") != std::string::npos && two.find("out_mrt_1 [[color(0)]]") != std::string::npos && two.find("out_mrt_2 [[color(2)]]") != std::string::npos);
+	CHECK([device newLibraryWithSource:@(two.c_str()) options:nil error:&error] != nil);
+	CHECK(MslSwapOutputs(two, 0, 1) && two == text);
+	CHECK(!MslSwapOutputs(two, 0, 3) && !MslSwapOutputs(two, 1, 1) && two == text);
+	CHECK(MslSwapOutputs(two, 4, 2) && two.find("out_mrt_2 [[color(4)]]") != std::string::npos);
+	std::string dual = text;
+	dual.replace(dual.find("[[color(1)]]"), 12, "[[color(0), index(1)]]");
+	CHECK(!MslSwapOutputs(dual, 0, 2));
 }
 
 // A pipeline's two texts cut down to what the pixel function reads: the same picture, fewer parameters.
