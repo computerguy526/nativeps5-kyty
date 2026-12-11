@@ -95,6 +95,8 @@ bool PublishTarget(uint64_t address, uint64_t size);
 void TextureUnmap(uint64_t address, uint64_t size);
 // Tests: NPS5_PSM_TEX_TRIM after TextureInit.
 void TextureTrimForTest(bool trim) noexcept;
+// Tests: NPS5_PSM_GOVERN on/off, and the governor's factor in permille (0: read the real one).
+void TextureGovernForTest(bool on, uint32_t permille) noexcept;
 
 #ifdef __OBJC__
 
