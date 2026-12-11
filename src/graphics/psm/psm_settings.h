@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <span>
+#include <string>
 
 namespace Libs::Graphics::Psm::Settings {
 
@@ -225,7 +226,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_LABELS", "auto"},      // the game hears that work is done when it is, without a command buffer for each
     {"NPS5_PSM_LINK", "1"},           // outputs that no pixel stage reads are left out
     {"NPS5_PSM_BINDLESS", "profile"}, // where the profile has KYTY_BINDLESS=1
-    {"NPS5_PSM_LIST", "1"},           // the launcher's shader list
+    {"NPS5_PSM_LIST", "1"},           // the title's shader list (ListPath)
     {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
     {"NPS5_PSM_FRAME_DONE", "1"},     // the game does not write over a frame that the GPU still reads
 };
@@ -281,7 +282,58 @@ bool ApplyPlay(Get&& get, Set&& set) {
 		fill(paced);
 	}
 	fill(PlayWords);
+	// What was built is kept (psm_device.mm's own folder; the translated programs go there only where the word says it).
+	if (const char* home = get("HOME"); IsSet(home) && !IsSet(get("NPS5_PSM_CACHE_DIR"))) {
+		if (!IsSet(get("NPS5_PSM_GUARD_DIR"))) { // (what the guard has learned stays where it was)
+			set("NPS5_PSM_GUARD_DIR", (std::string(home) + "/.nps5/psm").c_str());
+		}
+		set("NPS5_PSM_CACHE_DIR", (std::string(home) + "/Library/Caches/nps5-psm").c_str());
+	}
 	return true;
+}
+
+// The pipeline list that NPS5_PSM_LIST=<path> | 1 means. 1: this title's, the first of these that is there:
+//   <a folder of NPS5_PSM_LISTS>/<title id>.kyplst    folders with ':' between them
+//   <library>/psm-lists/<title id>.kyplst             next to the renderer's library
+//   KYTY_PIPELINE_LIST                                the launcher's, for the game and version it starts
+// exists(path): it can be read. Empty: none; `why` (also empty: nobody asked for one).
+template <typename Get, typename Exists>
+std::string ListPath(Get&& get, Exists&& exists, const std::string& library, std::string& why) {
+	why.clear();
+	const char* word = get("NPS5_PSM_LIST");
+	if (!IsSet(word) || std::strcmp(word, "0") == 0) {
+		return {};
+	}
+	if (std::strcmp(word, "1") != 0) {
+		if (!exists(std::string(word))) {
+			why = std::string("NPS5_PSM_LIST=") + word + " cannot be read";
+			return {};
+		}
+		return word;
+	}
+	const char* id = get("NPS5_TITLE_ID");
+	id             = IsSet(id) ? id : get("ASTROHYBRID_CACHE_TITLE_ID");
+	const char* dirs = get("NPS5_PSM_LISTS");
+	if (IsSet(id)) {
+		const auto file = std::string("/") + id + ".kyplst";
+		for (std::string rest = IsSet(dirs) ? dirs : ""; !rest.empty();) {
+			const auto colon = rest.find(':');
+			const auto path  = rest.substr(0, colon) + file;
+			if (colon != 0 && exists(path)) {
+				return path;
+			}
+			rest = colon != std::string::npos ? rest.substr(colon + 1) : "";
+		}
+		if (const auto path = library + "/psm-lists" + file; !library.empty() && exists(path)) {
+			return path;
+		}
+	}
+	const char* launcher = get("KYTY_PIPELINE_LIST");
+	if (IsSet(launcher) && std::strcmp(launcher, "0") != 0 && exists(std::string(launcher))) {
+		return launcher;
+	}
+	why = std::string(IsSet(id) ? id : "no title id") + ", NPS5_PSM_LISTS=" + (IsSet(dirs) ? dirs : "") + ", KYTY_PIPELINE_LIST=" + (IsSet(launcher) ? launcher : "");
+	return {};
 }
 
 } // namespace Libs::Graphics::Psm::Settings

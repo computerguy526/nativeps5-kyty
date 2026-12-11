@@ -4,6 +4,8 @@
 //   show <in> [all]                          what it holds
 //   programs <in>                            the guest programs and program pairs, by digest
 //   coverage <live journal> <list>           how much of what a session used the list names
+//   expand <out list.psm> <out mine.psm> <psm_list_corpus dir> <list.kyplst> <0|1|2: CountingStages>
+//   newest <journal> <n> <list>              its pipelines from the n-th on, and what the list has of each
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_cache_list.h"
 #include "graphics/psm/psm_cache_state.h"
@@ -88,7 +90,7 @@ static int Coverage(const Records& live, const Records& list) {
 	size_t counting = 0, unknown = 0;
 	for (const auto& s: live.shaders) {
 		if (s.stage != 2 || guests.contains({s.stage, s.guest})) continue;
-		guests.contains({s.stage, s.guest ^ 0x6c6f647374617473ull}) ? counting++ : unknown++;
+		guests.contains({s.stage, s.guest ^ CountingTwin}) ? counting++ : unknown++;
 	}
 	if (counting + unknown != 0) std::printf("  ps not in the list: %zu count mip levels of one that is, %zu others\n", counting, unknown);
 	for (const auto& [form, n]: other_forms) std::printf("  %s in the list, but not in form %u: %zu\n", form.first < 6 ? names[form.first] : "?", form.second, n);
@@ -153,6 +155,38 @@ static int Coverage(const Records& live, const Records& list) {
 	for (const auto& [n, c]: differences) top.push_back({c, n});
 	std::sort(top.rbegin(), top.rend());
 	for (size_t i = 0; i < top.size() && i < 15; i++) std::printf("  differs: %-40s %d\n", top[i].second.c_str(), top[i].first);
+	return 0;
+}
+
+// A journal's pipelines from the first-th on (what the runs after the first ones built), one line each: whether
+// the list has its stages, and the pipeline. (Coverage has the totals.)
+static int Newest(const Records& live, size_t first, const Records& list) {
+	std::map<uint64_t, const ShaderRecord*> live_shader, list_shader;
+	for (const auto& s: live.shaders) live_shader[s.Key()] = &s;
+	for (const auto& s: list.shaders) list_shader[s.Key()] = &s;
+	std::set<std::pair<uint32_t, uint64_t>>                     guests;
+	std::map<std::pair<uint64_t, uint64_t>, std::set<StateWords>> states;
+	const auto guest = [](const auto& shaders, uint64_t key) { const auto i = shaders.find(key); return i != shaders.end() ? i->second->guest : 0ull; };
+	for (const auto& s: list.shaders) guests.insert({s.stage, s.guest});
+	for (const auto& p: list.pipelines) states[{guest(list_shader, p.vertex), guest(list_shader, p.fragment)}].insert(p.state);
+	for (size_t i = first; i < live.pipelines.size(); i++) {
+		const auto& p = live.pipelines[i];
+		const auto  v = live_shader.find(p.vertex), f = live_shader.find(p.fragment);
+		const auto  stage = [&](const auto& it) -> std::string {
+            if (it == live_shader.end()) return "-";
+			const auto& s = *it->second;
+			char        text[80];
+			std::snprintf(text, sizeof(text), "%016" PRIx64 " %s", s.program,
+			              guests.contains({s.stage, s.guest}) ? "in" : s.stage == 2 && guests.contains({s.stage, s.guest ^ CountingTwin}) ? "TWIN" : "OTHER FORM");
+			return text;
+		};
+		const auto vg = guest(live_shader, p.vertex), fg = guest(live_shader, p.fragment);
+		const auto has = [&](uint64_t fragment) {
+			const auto it = states.find({vg, fragment});
+			return it == states.end() ? "no pair" : it->second.contains(p.state) ? "IN" : "other state";
+		};
+		std::printf("%4zu vs %s | ps %s | pipeline %s, its plain twin's %s\n", i, stage(v).c_str(), stage(f).c_str(), has(fg), has(fg ^ CountingTwin));
+	}
 	return 0;
 }
 
@@ -317,15 +351,24 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 					continue;
 				}
 				stages[i] = live.shaders[s->second];
-				auto n    = name.find(stages[i].guest);
+				// (With the mip statistics: the list has the plain program.)
+				uint64_t twin = 0;
+				auto     n    = name.find(stages[i].guest);
 				if (n == name.end() && by_push(stages[i])) n = name.find(stages[i].guest);
+				if (n == name.end() && stages[i].stage == 2) {
+					twin  = CountingTwin;
+					auto plain = stages[i];
+					plain.guest ^= twin;
+					n = name.find(plain.guest);
+					if (n == name.end() && by_push(plain)) n = name.find(plain.guest);
+				}
 				if (n == name.end()) {
 					char text[64];
 					std::snprintf(text, sizeof(text), "%s %016" PRIx64 " in a form the list has not", names[std::min(stages[i].stage, 5u)], stages[i].program);
 					why = text;
 					continue;
 				}
-				stages[i].guest   = n->second;
+				stages[i].guest   = n->second ^ twin;
 				stages[i].missing = 0; // (found out when it is built)
 			}
 			PipelineKey key;
@@ -368,6 +411,51 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 	            seen, known, learned.pipelines.size() - before, learned.pipelines.size(), pushes, bytes.size(), result.size());
 	for (const auto& [why, n]: left) std::printf("  left: %4zu %s\n", n, why.c_str());
 	return to.good() ? 0 : 1;
+}
+
+// All that a list is built from (psm_cache_translate.cpp), as records, without the converter: by the list's names
+// for its stages (what cache_prepare --list builds), and by a session's (coverage).
+static int Expand(const char* list_path, const char* mine_path, const std::string& dir, const char* in_path, CountingStages counting) {
+	std::ifstream        in(in_path, std::ios::binary);
+	std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};
+	PipelineList::File   file;
+	Records              records;
+	if (!PipelineList::Decode(bytes, file) || !Load((dir + "/own.psm").c_str(), records)) return 1;
+	const auto own = records.pipelines.size(), stages = records.shaders.size();
+	const auto learned = AddLearned(file, records), merged = AddMergedPasses(records, own), counts = AddCounting(records, stages, counting);
+	std::printf("%zu of the list, %zu learned, %zu for passes as theirs, %zu that count texture levels: %zu pipelines, %zu shaders\n", own, learned,
+	            merged, counts, records.pipelines.size(), records.shaders.size());
+	std::map<uint64_t, std::pair<uint64_t, uint32_t>> name; // the list's name of a guest shader -> a session's, and its variant
+	std::ifstream                                     index(dir + "/index.tsv");
+	for (std::string line; std::getline(index, line);) {
+		std::vector<std::string> f;
+		for (size_t at = 0, end = 0; end != std::string::npos; at = end + 1) f.push_back(line.substr(at, (end = line.find('\t', at)) - at));
+		if (f.size() < 6 || f[4] == "-") continue;
+		const auto space = f[4].find(' ');
+		name[std::stoull(f[0], nullptr, 16)] = {std::stoull(f[4], nullptr, 16), space != std::string::npos ? static_cast<uint32_t>(std::stoul(f[4].substr(space))) : 0u};
+	}
+	Records                      mine;
+	std::map<uint64_t, uint64_t> renamed; // record keys
+	for (const auto& item: records.order) {
+		if (!item.pipeline) {
+			auto       s      = records.shaders[item.index];
+			const auto before = s.Key();
+			if (const auto it = name.find(s.guest); it != name.end()) {
+				s.guest = it->second.first;
+				s.variant |= it->second.second;
+			} else if (const auto plain = name.find(s.guest ^ CountingTwin); plain != name.end()) {
+				s.guest = plain->second.first ^ CountingTwin;
+			}
+			renamed[before] = s.Key();
+			(void)mine.Add(s);
+			continue;
+		}
+		auto p     = records.pipelines[item.index];
+		p.vertex   = renamed[p.vertex];
+		p.fragment = p.fragment != 0 ? renamed[p.fragment] : 0;
+		(void)mine.Add(p);
+	}
+	return WriteRecords(list_path, records) && WriteRecords(mine_path, mine) ? 0 : 1;
 }
 
 // For each guest shader a session used that the list has in another form: which one of its inputs, set
@@ -575,10 +663,47 @@ int main(int argc, char** argv) {
 		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
 		return Coverage(live, list);
 	}
+	if (command == "newest" && argc > 4) {
+		Records live, list;
+		if (!Load(argv[2], live) || !Load(argv[4], list)) return 1;
+		return Newest(live, std::strtoull(argv[3], nullptr, 10), list);
+	}
+	if (command == "counting" && argc > 3) { // <journal> <mine.psm>: what sets of targets pixel stages with mip statistics were drawn to
+		Records live, list;
+		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
+		std::set<uint64_t> plain, twins;
+		for (const auto& s: list.shaders) if (s.stage == 2) plain.insert(s.guest);
+		std::map<std::vector<uint32_t>, std::array<std::set<uint64_t>, 4>> sets; // pipelines / pixel stages of the session that count, of it that do not, of the list
+		const auto add = [&](const Records& r, bool session) {
+			for (const auto& p: r.pipelines) {
+				PipelineKey k;
+				const auto  it = r.shader_index.find(p.fragment);
+				if (it == r.shader_index.end() || !DecodeState(p.state, k)) continue;
+				std::vector<uint32_t> t(std::begin(k.color_format), std::end(k.color_format));
+				t.push_back(k.depth_format);
+				const auto guest = r.shaders[it->second].guest;
+				const bool twin  = session && !plain.contains(guest) && plain.contains(guest ^ CountingTwin);
+				auto&      n     = sets[t];
+				n[!session ? 2 : twin ? 0 : 1].insert(p.Key());
+				if (!session) n[3].insert(guest);
+			}
+		};
+		add(live, true);
+		add(list, false);
+		for (const auto& [t, n]: sets) {
+			if (n[0].empty() && n[1].empty()) continue;
+			for (const auto f: t) std::printf("%u ", f);
+			std::printf(": session counting %zu, not %zu; list %zu pipelines, %zu pixel stages\n", n[0].size(), n[1].size(), n[2].size(), n[3].size());
+		}
+		return 0;
+	}
 	if (command == "passes" && argc > 3) {
 		Records live, list;
 		if (!Load(argv[2], live) || !Load(argv[3], list)) return 1;
 		return Passes(live, list);
+	}
+	if (command == "expand" && argc > 6) {
+		return Expand(argv[2], argv[3], argv[4], argv[5], static_cast<CountingStages>(std::atoi(argv[6])));
 	}
 	if (command == "harvest" && argc > 5) {
 		return Harvest(argv[2], argv[3], argv[4], {argv + 5, static_cast<size_t>(argc - 5)});

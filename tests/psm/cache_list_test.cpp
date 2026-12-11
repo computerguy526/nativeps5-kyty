@@ -560,6 +560,60 @@ PSM_TEST(learned_passes_hold_for_all_pipelines) {
 	PSM_EQ(AddMergedPasses(none, 5), size_t {0});
 }
 
+// Pixel stages with the mip statistics: what one session drew with one of them goes for all of that stage's pipelines.
+PSM_TEST(a_pixel_stage_that_counts_has_all_pipelines_of_the_plain_one) {
+	const ShaderRecord vs[] {{1, 1, 1}, {2, 2, 1}}, ps {3, 3, 2}, other {4, 4, 2}, cs {5, 5, 4};
+	Records            r;
+	for (const auto& s: {vs[0], vs[1], ps, other, cs}) (void)r.Add(s);
+	PipelineKey key {}, larger {};
+	key.color_format[0]     = 115;
+	key.depth_format        = 252;
+	key.blend[0].write_mask = 15;
+	key.fragment_key        = 1;
+	larger                  = key;
+	larger.color_format[1]  = 70;
+	const auto add = [&](const ShaderRecord& v, const ShaderRecord* p, const PipelineKey& k) {
+		const PipelineRecord record {v.Key(), p != nullptr ? p->Key() : 0, EncodeState(k)};
+		(void)r.Add(record);
+		return record;
+	};
+	(void)add(vs[0], &ps, key);
+	const auto b = add(vs[1], &ps, key);
+	(void)add(vs[0], &other, key);
+	(void)add(vs[0], nullptr, key);
+	r.usage[b.Key()].levels = {"sky"};
+	const auto listed = r.pipelines.size(), stages = r.shaders.size();
+	Records    same = r;
+	PSM_EQ(AddCounting(same, stages, CountingStages::All), size_t {0}); // nobody counted
+	PSM_EQ(same.pipelines.size(), listed);
+	// A session: in a pass with more targets, counting.
+	auto counting = ps;
+	counting.guest ^= CountingTwin;
+	(void)r.Add(counting);
+	const auto seen = add(vs[0], &counting, larger);
+	Records    off  = r;
+	PSM_EQ(AddMergedPasses(r, listed), size_t {4}); // the list's four of that set: learned from it all the same
+	PSM_EQ(AddCounting(r, stages, CountingStages::Seen), size_t {3}); // both vertex stages x both sets of targets, one of which was seen
+	for (const auto& v: vs) {
+		for (const auto* k: {&key, &larger}) {
+			const PipelineRecord record {v.Key(), counting.Key(), EncodeState(*k)};
+			PSM_CHECK(r.pipeline_index.contains(record.Key()));
+		}
+	}
+	const PipelineRecord like_b {vs[1].Key(), counting.Key(), EncodeState(key)};
+	PSM_CHECK(r.usage[like_b.Key()].levels == std::vector<std::string> {"sky"});
+	PSM_EQ(AddCounting(r, stages, CountingStages::Seen), size_t {0}); // once
+	// A level nobody played yet may ask for any pixel stage's: the other one's two sets.
+	PSM_EQ(AddCounting(r, stages, CountingStages::All), size_t {2});
+	PSM_EQ(AddCounting(r, stages, CountingStages::All), size_t {0});
+	// Without the statistics (NPS5_PSM_LODSTATS=0) none is left, and all else is.
+	PSM_EQ(AddCounting(off, stages, CountingStages::None), size_t {0});
+	PSM_EQ(off.pipelines.size(), listed);
+	PSM_EQ(off.shaders.size(), stages);
+	PSM_CHECK(!off.pipeline_index.contains(seen.Key()));
+	PSM_CHECK(off.usage[b.Key()].levels == std::vector<std::string> {"sky"});
+}
+
 // A clip space of -1 to 1 is corrected in the vertex stage.
 PSM_TEST(a_clip_space_of_minus_one_names_the_fixed_vertex_stage) {
 	auto  f     = List();

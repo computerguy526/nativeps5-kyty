@@ -1,5 +1,5 @@
 // psmetal: the shaders of a KYPLST1 pipeline list, translated from the game's own files before a
-// draw asks for them (psm_cache_prepare.h). NPS5_PSM_LIST=<list>: off without it.
+// draw asks for them (psm_cache_prepare.h). NPS5_PSM_LIST=<list>|1 (psm_settings.h ListPath): off without it.
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCodeStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
@@ -9,16 +9,21 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_foliage.h"
+#include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_program.h"
+#include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_spirv.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace Libs::Graphics::Psm::Cache {
@@ -102,11 +107,18 @@ ListInput Load(const std::string& path) {
 	ListStats  stats;
 	if (PipelineList::MostlyMatches(resolve)) {
 		FromPipelineList(list, out.records, stats);
-		out.own            = out.records.pipelines.size();
-		const auto learned = AddLearned(list, out.records);
-		const auto merged  = AddMergedPasses(out.records, out.own);
+		out.own             = out.records.pipelines.size();
+		const auto stages   = out.records.shaders.size();
+		const auto learned  = AddLearned(list, out.records);
+		const auto merged   = AddMergedPasses(out.records, out.own);
+		const char* word    = std::getenv("NPS5_PSM_LIST_COUNTING"); // seen: not in levels nobody played yet
+		const auto counting = AddCounting(out.records, stages,
+		                                  !LodStats::Enabled()                                 ? CountingStages::None
+		                                  : word != nullptr && std::string_view(word) == "seen" ? CountingStages::Seen
+		                                                                                        : CountingStages::All);
 		if (learned != 0) {
-			std::fprintf(stderr, "[psm] cache: list: %zu pipelines this renderer's sessions had more, and %zu for passes as theirs\n", learned, merged);
+			std::fprintf(stderr, "[psm] cache: list: %zu pipelines this renderer's sessions had more, %zu for passes as theirs, %zu that count texture levels\n",
+			             learned, merged, counting);
 		}
 	}
 	const auto& entries = listed->resolved.entries;
@@ -142,7 +154,11 @@ ListInput Load(const std::string& path) {
 	             static_cast<unsigned long long>(stats.pipelines), static_cast<unsigned long long>(stats.merged), matched.pipelines,
 	             matched.permutations);
 	out.program = [listed](const ShaderRecord& record) -> std::optional<ListedProgram> {
-		const auto found = listed->entries.find(record.guest);
+		auto       found    = listed->entries.find(record.guest);
+		const bool counting = found == listed->entries.end() && record.stage == static_cast<uint32_t>(ShaderType::Pixel);
+		if (counting) {
+			found = listed->entries.find(record.guest ^ CountingTwin);
+		}
 		if (found == listed->entries.end()) {
 			return std::nullopt;
 		}
@@ -154,10 +170,15 @@ ListInput Load(const std::string& path) {
 		}
 		const auto& entry = listed->resolved.entries[found->second];
 		std::string why;
-		auto        program = PrepareProgram(listed->resolved.sources[entry.source], entry, why);
+		auto        program = PrepareProgram(listed->resolved.sources[entry.source], entry, why, counting);
 		if (program == nullptr) {
 			std::scoped_lock lock(listed->mutex);
 			listed->refused.emplace(record.guest, std::move(why));
+			return std::nullopt;
+		}
+		if (counting && program->info.bindings.mip_stats_count == 0) { // nothing to count: the plain program is drawn with
+			std::scoped_lock lock(listed->mutex);
+			listed->refused.emplace(record.guest, NotNeeded);
 			return std::nullopt;
 		}
 		// (As psm_compute asks for a kernel with ray queries.)
@@ -181,11 +202,17 @@ ListLoader PipelineListLoader() {
 		const char* v = std::getenv(name);
 		return std::string(v != nullptr ? v : "");
 	};
-	auto path = text("NPS5_PSM_LIST");
-	if (path == "1") {
-		path = text("KYTY_PIPELINE_LIST"); // the launcher's for this game and version
+	std::string library; // the folder this library is in
+	if (Dl_info info {}; ::dladdr(reinterpret_cast<const void*>(&Load), &info) != 0 && info.dli_fname != nullptr) {
+		library = std::filesystem::path(info.dli_fname).parent_path().string();
 	}
-	if (path.empty() || path == "0" || path == "1") {
+	std::string why;
+	const auto  path = Settings::ListPath([](const char* name) { return std::getenv(name); },
+	                                      [](const std::string& file) { return ::access(file.c_str(), R_OK) == 0; }, library, why);
+	if (path.empty()) {
+		if (!why.empty()) {
+			std::fprintf(stderr, "[psm] cache: NO SHADER LIST, so shaders are built while the game runs: %s\n", why.c_str());
+		}
 		return {};
 	}
 	if (IsOpen() && text("NPS5_PSM_PREPARE") != "0") { // (StartPrepare will load it)

@@ -965,6 +965,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	NoteTextureUsed(texture);
 	g.presents++;
 	g_counters.presents.fetch_add(1, std::memory_order_relaxed);
+	Cache::NoteFrame(NowNs());
 	if (texture != nil) {
 		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
 	}

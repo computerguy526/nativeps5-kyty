@@ -52,6 +52,8 @@ struct ShaderRecord {
                                    uint32_t code_size, uint32_t wave_size, uint32_t user_data_base,
                                    uint32_t push_cursor, std::span<const uint32_t> static_state,
                                    std::span<const uint8_t> specialization);
+// A pixel program with its mip statistics (psm_lodstats.h): the plain program's guest identity ^ this.
+inline constexpr uint64_t CountingTwin = 0x6c6f647374617473ull;
 
 // The fixed-function state of a pipeline as words, written field by field (no padding, unused fields
 // left out): psm_cache_state.h.
@@ -217,6 +219,10 @@ struct Counters {
 // "[psm] cache: ..." without the prefix; the shader gate reads it. live=0 in all three = warm.
 [[nodiscard]] std::string FormatCounters(const Counters& c);
 [[nodiscard]] bool        ParseCounters(const std::string& line, Counters& c);
+// "[psm] live builds 10s: 0 (...)" without the prefix: what was built while the game ran, in the time between two looks
+// at the counters and since the start. The gate of a title whose list is whole: 0 in each such line.
+[[nodiscard]] std::string FormatLive(const Counters& before, const Counters& now);
+[[nodiscard]] bool        ParseLive(const std::string& line, uint64_t& built);
 
 } // namespace Libs::Graphics::Psm::Cache
 

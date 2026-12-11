@@ -350,7 +350,12 @@ size_t AddMergedPasses(Records& records, size_t listed) {
 	}
 	std::set<std::pair<Targets, Targets>> pairs;
 	for (size_t i = listed; i < total; i++) {
-		const auto it = good[i] ? own.find(stages_of(records.pipelines[i])) : own.end();
+		auto stages = stages_of(records.pipelines[i]);
+		auto it     = good[i] ? own.find(stages) : own.end();
+		if (good[i] && it == own.end()) { // (its pixel stage with the mip statistics?)
+			stages[2] ^= CountingTwin;
+			it = own.find(stages);
+		}
 		if (it == own.end()) {
 			continue;
 		}
@@ -378,6 +383,68 @@ size_t AddMergedPasses(Records& records, size_t listed) {
 			if (records.Add(record) && !levels.empty()) {
 				records.usage[record.Key()].levels = levels;
 			}
+		}
+	}
+	return records.pipelines.size() - total;
+}
+
+size_t AddCounting(Records& records, size_t listed, CountingStages which) {
+	constexpr auto     pixel = static_cast<uint32_t>(ShaderType::Pixel);
+	std::set<uint64_t> plain; // guest shaders of the list's own pixel stages
+	for (size_t i = 0; i < std::min(listed, records.shaders.size()); i++) {
+		if (records.shaders[i].stage == pixel) {
+			plain.insert(records.shaders[i].guest);
+		}
+	}
+	const auto counts = [&](const ShaderRecord& s) {
+		return s.stage == pixel && !plain.contains(s.guest) && plain.contains(s.guest ^ CountingTwin);
+	};
+	if (which == CountingStages::None) {
+		Records left;
+		for (const auto& item: records.order) {
+			if (!item.pipeline) {
+				if (!counts(records.shaders[item.index])) {
+					(void)left.Add(records.shaders[item.index]);
+				}
+				continue;
+			}
+			const auto& p  = records.pipelines[item.index];
+			const auto  it = records.shader_index.find(p.fragment);
+			if (it == records.shader_index.end() || !counts(records.shaders[it->second])) {
+				(void)left.Add(p);
+			}
+		}
+		left.usage = std::move(records.usage);
+		records    = std::move(left);
+		return 0;
+	}
+	std::set<uint64_t> seen; // plain guest shaders whose counting one was drawn with
+	for (const auto& s: records.shaders) {
+		if (counts(s)) {
+			seen.insert(s.guest ^ CountingTwin);
+		}
+	}
+	if (!seen.empty() && which == CountingStages::All) {
+		seen = plain;
+	}
+	const auto total = records.pipelines.size();
+	for (size_t i = 0; i < total; i++) {
+		auto       record = records.pipelines[i];
+		const auto it     = records.shader_index.find(record.fragment);
+		if (it == records.shader_index.end()) {
+			continue;
+		}
+		auto stage = records.shaders[it->second];
+		if (stage.stage != pixel || !seen.contains(stage.guest)) {
+			continue;
+		}
+		const auto from   = records.usage.find(record.Key());
+		const auto levels = from != records.usage.end() ? from->second.levels : std::vector<std::string> {};
+		stage.guest ^= CountingTwin;
+		(void)records.Add(stage);
+		record.fragment = stage.Key();
+		if (records.Add(record) && !levels.empty()) {
+			records.usage[record.Key()].levels = levels;
 		}
 	}
 	return records.pipelines.size() - total;

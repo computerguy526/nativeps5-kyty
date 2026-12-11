@@ -43,6 +43,8 @@ void NoteFailed(Failed kind);
 void NoteVerified(bool same_text); // a text made again: the same / another one
 void UseRecord(uint64_t key, uint64_t count);
 void NoteSkipped(uint64_t draws, uint64_t wait_ns);
+// Each frame (one thread): a line every 10 s, what was built while the game ran (FormatLive).
+void NoteFrame(uint64_t now_ns);
 
 [[nodiscard]] Counters GetCounters();
 void                   Report(); // the counters line when it changed, and the journal's sync

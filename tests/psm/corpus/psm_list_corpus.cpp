@@ -119,9 +119,12 @@ int main(int argc, char** argv) {
 	}
 	const auto list = load();
 	if (!Cache::WriteRecords(out + "/list.psm", list.records)) return 2;
-	Cache::Records alone;
+	Cache::Records     alone;
+	std::set<uint64_t> drawn; // the stages of the list's own pipelines
+	for (size_t i = 0; i < list.own; i++) drawn.insert({list.records.pipelines[i].vertex, list.records.pipelines[i].fragment});
 	for (const auto& item: list.records.order) {
-		if (!item.pipeline) (void)alone.Add(list.records.shaders[item.index]);
+		if (!item.pipeline && (list.records.shaders[item.index].stage == 4 || drawn.contains(list.records.shaders[item.index].Key()))) (void)alone.Add(list.records.shaders[item.index]);
+		else if (!item.pipeline) continue;
 		else if (item.index < list.own) (void)alone.Add(list.records.pipelines[item.index]);
 	}
 	if (!Cache::WriteRecords(out + "/own.psm", alone)) return 2;
