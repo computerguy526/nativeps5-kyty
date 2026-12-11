@@ -6,6 +6,7 @@
 // link: the interval KYTY_PACER=1 chose reaches the screen side as well as the guest throttle.
 // Pure: no clock, no SDL, no objc. tests/keel/KeelPaceTests.cpp.
 
+#include "keel/host.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
 
@@ -96,6 +97,12 @@ public:
 		return plan;
 	}
 
+	// Tick() then make the result the process-wide plan (Keel::Host::CurrentPlan()).
+	PacePlan TickAndPublish(double now_s, const PaceInputs& in) {
+		const PacePlan p = Tick(now_s, in);
+		PublishPlan({p.throttle_s, p.min_duration_s, p.drawables});
+		return p;
+	}
 	bool           Changed() const { return m_changed; }
 	const PacePlan& Last() const { return m_last; }
 	const Pacer::Controller& Controller() const { return m_ctl; }

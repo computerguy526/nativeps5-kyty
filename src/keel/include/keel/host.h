@@ -4,6 +4,7 @@
 // Keel host shell (workstream C): window, pads, haptics, present pacing, cards. Public header: plain types only.
 // KEEL_HOST=0|1 (default 0, read once at start): 0 = Kyty's own shell, 1 = Keel's. Exists only on keel/*.
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -30,6 +31,36 @@ inline Impl ParseSelected(const char* value) {
 inline Impl Selected() {
 	static const Impl impl = ParseSelected(std::getenv("KEEL_HOST"));
 	return impl;
+}
+
+// The present plan (src/keel/host/pace.h PresentPlan), as the renderer and the flip throttle read it. One writer (the pace
+// thread, PublishPlan), any reader (CurrentPlan); each field is its own relaxed atomic, a reader may see fields of two
+// neighbouring plans for one frame, which is harmless (they only ever differ by one interval step).
+struct PlanSnapshot {
+	double throttle_s     = 0.0; // guest throttle; 0 = none
+	double min_duration_s = 0.0; // presentDrawable:afterMinimumDuration:; 0 = show when done
+	int    drawables      = 2;
+};
+namespace Detail {
+struct PlanCell {
+	std::atomic<double> throttle {0.0}, min_duration {0.0};
+	std::atomic<int>    drawables {2};
+};
+inline PlanCell& Cell() {
+	static PlanCell c;
+	return c;
+}
+} // namespace Detail
+inline void PublishPlan(const PlanSnapshot& p) {
+	auto& c = Detail::Cell();
+	c.throttle.store(p.throttle_s, std::memory_order_relaxed);
+	c.min_duration.store(p.min_duration_s, std::memory_order_relaxed);
+	c.drawables.store(p.drawables, std::memory_order_relaxed);
+}
+inline PlanSnapshot CurrentPlan() {
+	auto& c = Detail::Cell();
+	return {c.throttle.load(std::memory_order_relaxed), c.min_duration.load(std::memory_order_relaxed),
+	        c.drawables.load(std::memory_order_relaxed)};
 }
 
 } // namespace Host

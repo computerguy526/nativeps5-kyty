@@ -199,6 +199,16 @@ int main() {
 		const auto a = Run(p, in, t, 4.0, 0.010);
 		CHECK(a.throttle_s > 0.0);
 	}
+	// ---- TickAndPublish makes the plan the one the renderer reads
+	{
+		PresentPlan p;
+		(void)p.TickAndPublish(1.0, In(30000, 0, 0, 120.0));
+		const auto c = CurrentPlan();
+		NEARV(c.throttle_s, 1.0 / 30.0, 1e-9);
+		CHECK(c.drawables == 3 && c.min_duration_s > 0.0 && c.min_duration_s < c.throttle_s);
+		(void)p.TickAndPublish(1.1, In(0, 0, 0));
+		CHECK(CurrentPlan().drawables == 2 && CurrentPlan().min_duration_s == 0.0);
+	}
 	std::printf(g_fail == 0 ? "KeelPaceTests: ok\n" : "KeelPaceTests: %d FAILED\n", g_fail);
 	return g_fail == 0 ? 0 : 1;
 }
