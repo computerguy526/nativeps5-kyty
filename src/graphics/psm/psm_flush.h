@@ -25,7 +25,8 @@ struct FlushQuestion {
 	bool     pass    = false; // a render pass is open
 	bool     idle    = false; // nothing was recorded since the flush was held: the idle loop asks
 	bool     flip    = false; // a flip is in what would be held
-	uint64_t backlog = 0;     // committed and not done
+	bool     wanted  = false; // another thread waits for what would be held (NPS5_PSM_FLIP_NOW)
+	uint64_t backlog = 0;    // committed and not done
 	int64_t  lazy    = 2;     // NPS5_PSM_LAZY_SUBMIT
 	int64_t  hold    = 0;     // NPS5_PSM_FLUSH_HOLD: hold outside passes too while so many are left; 0 off
 };
@@ -33,6 +34,7 @@ struct FlushQuestion {
 [[nodiscard]] constexpr FlushAnswer AskFlush(const FlushQuestion& q) {
 	if (q.lazy <= 0) return FlushAnswer::Commit;
 	if (q.idle) {
+		if (q.wanted) return FlushAnswer::Commit;
 		// A pass is cut only when the GPU would run dry.
 		return q.backlog >= static_cast<uint64_t>(q.pass ? 1 : q.lazy) ? FlushAnswer::Wait : FlushAnswer::Commit;
 	}
@@ -40,7 +42,7 @@ struct FlushQuestion {
 	// slice on what is recorded but not committed (GPU waits commit by themselves, flips are
 	// committed outside a pass), and a queue that waits for it reaches the idle loop.
 	if (q.pass) return FlushAnswer::Hold;
-	if (q.hold > 0 && !q.flip && q.backlog >= static_cast<uint64_t>(q.hold)) return FlushAnswer::Hold;
+	if (q.hold > 0 && !q.flip && !q.wanted && q.backlog >= static_cast<uint64_t>(q.hold)) return FlushAnswer::Hold;
 	return FlushAnswer::Commit;
 }
 
@@ -48,6 +50,7 @@ struct FlushQuestion {
 // and let a held recording go at 1 or less).
 [[nodiscard]] constexpr uint64_t BacklogFor(const FlushQuestion& q) {
 	if (q.lazy > 0 && q.pass) return q.backlog < 64 ? 64 : q.backlog;
+	if (q.wanted) return 0;
 	if (q.lazy > 0 && q.hold > 2 && q.backlog < static_cast<uint64_t>(q.hold)) return q.backlog < 1 ? q.backlog : 1;
 	return q.backlog;
 }
@@ -56,7 +59,7 @@ struct FlushQuestion {
 // the hold's share left. The other half of the hold: a held recording is asked for after draws, and then
 // a pass is open again.
 [[nodiscard]] constexpr bool CommitBeforePass(const FlushQuestion& q) {
-	return q.lazy > 0 && q.hold > 0 && q.backlog < static_cast<uint64_t>(q.hold);
+	return q.lazy > 0 && q.hold > 0 && (q.wanted || q.backlog < static_cast<uint64_t>(q.hold));
 }
 
 // NPS5_PSM_FLUSH_HOLD=<n>, or a list "0,3,5": one after the other in turns of 200 frames, to measure them

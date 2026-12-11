@@ -1019,3 +1019,15 @@
 	s_mov_b64 exec, s[12:13]
 	buffer_store_dword v2, v1, s[4:7], 0 idxen
 	s_endpgm
+
+//@ cs_bvh    s[0:3] hierarchy V#, s[4:7] V# cases (stride 64: node pointer, extent, origin, direction, 1 / direction), s[8:11] V# dst (stride 16), s12 group id (64 threads): dst[i] = what the ray of case i makes of its node
+	s_lshl_b32 s13, s12, 6
+	v_add_nc_u32_e32 v1, s13, v0
+	buffer_load_dwordx4 v[20:23], v1, s[4:7], 0 idxen
+	buffer_load_dwordx4 v[24:27], v1, s[4:7], 0 idxen offset:16
+	buffer_load_dwordx3 v[28:30], v1, s[4:7], 0 idxen offset:32
+	s_waitcnt 0
+	image_bvh_intersect_ray v[16:19], v[20:30], s[0:3]
+	s_waitcnt 0
+	buffer_store_dwordx4 v[16:19], v1, s[8:11], 0 idxen
+	s_endpgm
