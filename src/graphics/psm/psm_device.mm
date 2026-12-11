@@ -25,6 +25,7 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_target_internal.h"
 #include "graphics/psm/psm_texture.h"
 #include "graphics/psm/psm_upscale.h"
 #include "loader/systemContent.h"
@@ -948,6 +949,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	DrawFrameEnd();
 	Messages::FrameEnd();
 	TextureFrameEnd();
+	ClearLogFrame();
 	Memory::FrameEnd();
 	PerfLine();
 }

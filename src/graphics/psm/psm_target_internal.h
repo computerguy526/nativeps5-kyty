@@ -3,6 +3,7 @@
 
 // Between psm_target.mm and psm_pass.mm (and their tests). Not for other packages.
 
+#include <string>
 #include "graphics/psm/psm_target.h"
 
 namespace Libs::Graphics::Psm {
@@ -26,6 +27,9 @@ bool TakeColorClear(const ColorAttachment& color, double out[4]);
 [[nodiscard]] bool MetaClearNamesColour(const SurfaceMeta& meta);
 
 [[nodiscard]] bool AnyMetaClearPending();
+// NPS5_PSM_CLEAR_LOG (psm_target.mm): after each frame / what is known of the images with this compression data.
+void                      ClearLogFrame();
+[[nodiscard]] std::string ClearLogImages(uint64_t meta);
 // A pass that only takes the target's pending clear.
 void ClearTarget(const ColorAttachment& color);
 

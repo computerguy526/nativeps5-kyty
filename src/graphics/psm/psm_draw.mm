@@ -976,11 +976,101 @@ void CheckMeshIndirect(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bo
 	}
 }
 
+// NPS5_PSM_CLAMP_DRAWS=1 (off): the records of indirect draws go through ClampRecords. (A garbage one keeps the GPU busy
+// for seconds: 16 million vertices of full-screen triangles are enough.)
+bool ClampsDraws() {
+	static const bool on = EnvBool("NPS5_PSM_CLAMP_DRAWS", false);
+	return on;
+}
+
+ClampedRun g_clamped_run;
+
+// Bounds the records of an indirect draw that the GPU reads: `arguments` and `stride` become those of the bounded ones.
+// Ends the open pass, but for a draw whose record was bounded with one before it. False: they stay as they are.
+bool ClampRecords(const DrawArgs& args, bool indexed, uint32_t count, Memory::BufferRef& arguments, uint64_t& stride) {
+	auto&                    run = g_clamped_run;
+	static Memory::UploadRef records;
+	static id<MTLBuffer>     left_out = nil;
+	const uint32_t           bytes    = indexed ? 20 : 16;
+	const auto               use      = [&](uint32_t place) {
+		arguments.buffer = records.buffer;
+		arguments.offset = records.offset + uint64_t {place} * ClampedStride;
+		stride           = ClampedStride;
+		run.last         = args.args_addr;
+		return true;
+	};
+	if (count == 1) {
+		if (const int place = run.Find(args.args_addr, indexed, PassSerial()); place >= 0) {
+			return use(static_cast<uint32_t>(place));
+		}
+	}
+	if (left_out == nil) {
+		left_out = [Device() newBufferWithLength:16
+		                                 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+		std::memset(left_out.contents, 0, 16);
+		Memory::AddResident(left_out);
+	}
+	ClampInputs in;
+	in.indexed = indexed ? 1 : 0;
+	in.stride  = count > 1 ? static_cast<uint32_t>(args.stride) : run.StrideAt(args.args_addr, bytes);
+	auto all   = arguments;
+	if (count == 1) { // and those that may follow it
+		if (const auto more = Memory::Resolve(args.args_addr, uint64_t {ClampedRun::Ahead} * in.stride); more && more.buffer == arguments.buffer) {
+			all   = more;
+			count = more.size < bytes ? 1u : static_cast<uint32_t>(std::min<uint64_t>((more.size - bytes) / in.stride + 1u, ClampedRun::Ahead));
+		}
+	}
+	const auto made = Memory::Alloc(uint64_t {count} * ClampedStride, 16);
+	if (made.buffer == nil) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) { // nothing is drawn until the kernel has written them
+		std::memset(static_cast<uint8_t*>(made.cpu) + uint64_t {i} * ClampedStride, 0, ClampedStride);
+	}
+	Sync::NoteGpuRead(args.args_addr, uint64_t {count - 1u} * in.stride + bytes);
+	if (!EncodeClampRecords(all.buffer, all.offset, in, count, made.buffer, made.offset, left_out)) {
+		return false;
+	}
+	records     = made;
+	run.first   = args.args_addr;
+	run.stride  = in.stride;
+	run.count   = count;
+	run.indexed = indexed;
+	run.pass    = 0; // (the one that begins now: EncodeDraw)
+	static uint64_t runs = 0;
+	static uint32_t said = 0;
+	const auto      now  = __atomic_load_n(static_cast<const uint32_t*>(left_out.contents), __ATOMIC_RELAXED);
+	if (runs++; now != said || runs == 1 || runs % 5000 == 0) {
+		said = now;
+		PSM_LOG("indirect draws: %llu runs of records bounded, %u records were too large to be drawn",
+		        static_cast<unsigned long long>(runs), now);
+	}
+	return use(0);
+}
+
+// The last frame (+ 1; 0: none) with an indirect draw whose counts the GPU reads from the game's memory (the command
+// processor's thread).
+uint64_t g_native_counts_frame = 0;
+
 // Mode 3: the GPU converts the record into a slot of its address, behind whatever wrote it; the draw
 // is a direct one with the newest result the GPU is done with, one or two frames old.
+// Only where nothing else of the frame draws with counts that the GPU reads from the game's memory: nothing bounds those,
+// and the wait for the record, which this saves, is what kept the game from overwriting them before the GPU has read
+// them. Two levels with such draws (instances culled by a kernel) stalled the GPU without it, those that have none never
+// did. NPS5_PSM_DELAYED_ANYWAY=1: there too.
 enum class DelayedRecord : uint8_t { Cpu, Nothing, Draw }; // Cpu: the caller reads the record
 DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
                               uint64_t frame, bool copy, DrawArgs& direct) {
+	static const bool anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
+	const bool        waits  = !anyway && g_native_counts_frame != 0 && frame + 1u - g_native_counts_frame < 300;
+	if (static bool waited = false; waits != waited) {
+		waited = waits;
+		PSM_LOG("delayed mesh record f%llu: %s", static_cast<unsigned long long>(frame),
+		        waits ? "read on the CPU while the game draws with counts of its own kernels" : "delayed again");
+	}
+	if (waits) {
+		return DelayedRecord::Cpu;
+	}
 	struct Record {
 		DelayedRing   ring;
 		id<MTLBuffer> buffer = nil; // DelayedRing::Size results
@@ -1179,6 +1269,9 @@ Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const H
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
+	if (!mesh && indirect) {
+		g_native_counts_frame = d.frame + 1u;
+	}
 	if (mesh && indirect) {
 		// The engine's per-flip draw with fewer indices than one primitive: it draws nothing,
 		// whatever its record holds (host_gpu/renderer/meshIndirect.h AlwaysEmpty).
@@ -1736,6 +1829,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		}
 	}
 
+	// The records of an indirect draw, made plausible on the GPU behind whatever wrote them.
+	uint64_t   record_stride = args.stride;
+	const bool clamped       = !mesh && indirect && ClampsDraws() &&
+	                           ClampRecords(args, indexed, std::min(record_count, ClampedMost), arguments, record_stride);
+
 	// The pass.
 	profile.Mark(Lap::Pipeline);
 	// A vertex stage that samples what an earlier pass drew: its pass has to wait for that one.
@@ -1769,6 +1867,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (encoder == nil) {
 		d.counters.no_target++;
 		return true;
+	}
+	if (clamped) {
+		g_clamped_run.pass = active.serial;
 	}
 	auto& es = d.encoder;
 	if (es.serial != active.serial) {
@@ -1831,7 +1932,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		const uint64_t indices   = from_base ? args.index_base_addr : args.index_addr;
 		const uint64_t size      = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
 		const uint64_t bytes = indexed ? size * (from_base ? args.index_buffer_size : args.index_count) : 0;
-		if (mesh && indirect) {
+		if ((mesh && indirect) || clamped) {
 			take(Sync::MemoryMark(), Why::Mesh); // its arguments come from a kernel of ours
 		}
 		if (vertex_bind.reads_pointers) {
@@ -1931,7 +2032,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		d.counters.mesh_draws++;
 	} else if (indirect) {
 		for (uint32_t i = 0; i < std::min(record_count, 4096u); i++) {
-			const auto offset = arguments.offset + uint64_t {i} * args.stride;
+			const auto offset = arguments.offset + uint64_t {i} * record_stride;
 			if (indexed) {
 				[encoder drawIndexedPrimitives:primitive.type
 				                     indexType:index.type

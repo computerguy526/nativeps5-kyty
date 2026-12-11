@@ -23,7 +23,7 @@ namespace Libs::Graphics::Psm {
 bool FinishMeshStage(ShaderVertexInputInfo& info);
 // A shader whose outputs exceed what a Metal mesh threadgroup may put out ("Total mesh size") is drawn in smaller
 // groups.
-inline constexpr uint32_t MaxMeshOutput = 32u * 1024u;
+inline constexpr uint32_t MaxMeshOutput = 32u * 1024u - 512u; // (what a primitive has of its own is not counted: 384 seen)
 // What a group puts out at most, with this many vectors a vertex besides its position: Metal's number.
 [[nodiscard]] uint32_t MeshOutputBytes(const ShaderMeshInputInfo& mesh, uint32_t vectors);
 // The most primitives a group may have for that to fit, where with as many as the mesh has now it is `bytes` (0:
@@ -78,7 +78,44 @@ static constexpr uint32_t MeshIndirectBytes      = 144; // {groups, instances, 1
 // The kernel's result as the CPU computes it (tests): out[0..2] the counts, out[4..9] the push dwords.
 void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], uint32_t out[10]);
 
+// The records of indirect draws as the GPU finds them, bounded: a record with more than that is one of no instances
+// (NPS5_PSM_CLAMP_DRAWS). Metal reads them itself, and nothing else bounds a garbage record.
+struct ClampInputs {
+	uint32_t stride = 20, indexed = 0;   // bytes from one record to the next; five dwords, else four
+	uint32_t max_vertices = 1u << 24u, max_instances = 1u << 16u;
+	uint64_t max_total = uint64_t {1} << 26u; // vertices x instances
+};
+inline constexpr uint32_t ClampedStride = 32; // of the bounded records
+inline constexpr uint32_t ClampedMost   = 4096;
+void ClampRecord(const ClampInputs& in, const uint32_t record[5], uint32_t out[5]);
+// The bounded records of the open render pass: those of a run of records are made with the first one asked for (it ends
+// the pass before), as many as may be there. In a pass nothing writes them.
+struct ClampedRun {
+	static constexpr uint32_t Ahead = 32; // records made for a draw of one
+	uint64_t first = 0, pass = 0, last = 0; // pass: its serial; last: the address asked for before
+	uint32_t stride = 20, count = 0;
+	bool     indexed = false;
+	// The place of the record at `address` in the run; -1: it has none. open: the open pass (0: none).
+	[[nodiscard]] int Find(uint64_t address, bool is_indexed, uint64_t open) const {
+		if (count == 0 || is_indexed != indexed || open == 0 || open != pass || address < first ||
+		    (address - first) % stride != 0 || (address - first) / stride >= count) {
+			return -1;
+		}
+		return static_cast<int>((address - first) / stride);
+	}
+	// The stride of a new run that starts at `address`: the way from the record before it, when it is a short one.
+	[[nodiscard]] uint32_t StrideAt(uint64_t address, uint32_t record_bytes) const {
+		const uint64_t way = address > last ? address - last : 0;
+		return last != 0 && way >= record_bytes && way <= 256 && way % 4 == 0 ? static_cast<uint32_t>(way) : stride;
+	}
+};
+
 #ifdef __OBJC__
+extern NSString* const ClampRecordsKernel; // MSL; function psm_clamp_records
+// Records the kernel on the compute encoder (ends the open pass): `count` records into `out`, ClampedStride apart.
+// `left_out` (a buffer of one dword) counts those that were too large. False: nothing recorded.
+bool EncodeClampRecords(id<MTLBuffer> records, uint64_t offset, const ClampInputs& in, uint32_t count, id<MTLBuffer> out,
+                        uint64_t out_offset, id<MTLBuffer> left_out);
 extern NSString* const MeshIndirectKernel; // MSL; function psm_mesh_indirect
 // Records the kernel on the compute encoder (ends the open pass). `out`: MeshIndirectBytes of upload
 // memory, the push block already in it. False: nothing recorded.

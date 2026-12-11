@@ -702,7 +702,7 @@ void NoteFlushHeld() noexcept {
 }
 
 bool FrameDoneWaits() noexcept {
-	static const bool on = EnvBool("NPS5_PSM_FRAME_DONE", false);
+	static const bool on = EnvBool("NPS5_PSM_FRAME_DONE", EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3);
 	return on;
 }
 
