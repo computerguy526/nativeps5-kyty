@@ -11,6 +11,8 @@ namespace Libs::Graphics {
 // outside Apple.
 void MacosMenuInit(SDL_Window* window);
 void MacosMenuSync();
+// NPS5_MENU_TEST_SCRIPT (checks only, off): starts its clock; called at the first picture (host_gpu/renderer/sceneSkip.cpp).
+void MacosMenuStartScript();
 void MacosMenuShutdown();
 
 } // namespace Libs::Graphics

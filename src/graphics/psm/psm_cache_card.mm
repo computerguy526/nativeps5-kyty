@@ -12,12 +12,14 @@
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_layer_dump.h"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace Libs::Graphics::Psm::Cache {
 
@@ -125,12 +127,32 @@ void Tick() {
 	auto&  c      = C();
 	const auto now_ms = static_cast<uint64_t>(CACurrentMediaTime() * 1000.0);
 	Eta::Work  first, all;
-	const bool running = PrepareWork(first, all);
+	bool       running = PrepareWork(first, all);
 	uint64_t   done = 0, total = 0;
-	const bool preparing  = PrepareProgress(done, total);
-	const bool picture    = GetCounters().presents.load(std::memory_order_relaxed) != 0;
+	bool       preparing  = PrepareProgress(done, total);
+	bool       picture    = GetCounters().presents.load(std::memory_order_relaxed) != 0;
 	const bool waits      = c.rule.Tick(Jobs::TheWaits().TotalNs()) && !preparing;
-	const bool background = running && Eta::WeightedDone(all) < Eta::WeightedTotal(all);
+	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, then 20 s of it behind the game for the box.
+	static const bool demo = std::getenv("NPS5_PSM_CARD_DEMO") != nullptr;
+	static uint64_t   demo_start = 0; // the first real picture: the clock of the other checks' words
+	if (demo && demo_start == 0 && picture) {
+		demo_start = now_ms;
+	}
+	if (demo && demo_start != 0 && now_ms - demo_start < 40000) {
+		const uint64_t t = now_ms - demo_start;
+		const double   part = double(t % 20000) / 20000.0;
+		const auto     fill = [part](Eta::Work& w) {
+            w = {static_cast<uint64_t>(300 * part), 300, static_cast<uint64_t>(100 * part), 100, static_cast<uint64_t>(30 * part), 30};
+		};
+		fill(first);
+		fill(all);
+		running   = true;
+		preparing = t < 20000;
+		picture   = t >= 20000;
+		done      = first.shaders_done + first.pipelines_done + first.kernels_done;
+		total     = first.shaders_total + first.pipelines_total + first.kernels_total;
+	}
+	bool background = running && Eta::WeightedDone(all) < Eta::WeightedTotal(all);
 	c.ticks++;
 	auto place = Eta::PlaceOf(picture, preparing, background, waits);
 	// The box: after some need that lasts, and a second after it (no flicker for the builds of a moment).
@@ -139,6 +161,7 @@ void Tick() {
 		place = box ? Eta::Place::Corner : Eta::Place::None;
 	}
 	CAMetalLayer* over = Layer();
+	LayerDumpTick(over); // (checks only: a word that is not set costs one flag read)
 	if (place == Eta::Place::None || over == nil) {
 		if (c.place != Eta::Place::None) {
 			[CATransaction begin];

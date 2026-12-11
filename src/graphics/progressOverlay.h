@@ -86,10 +86,11 @@ inline bool ApplyDemo(uint64_t now_ms, CompileProgress::Snapshot& s) {
 	if (!DemoEnabled()) return false;
 	if (start == 0) start = now_ms;
 	const uint64_t t = now_ms - start;
-	if (t >= kDemoMs) return false;
+	if (t >= 2 * kDemoMs) return false;
+	// The first kDemoMs: the card before the first picture. The next kDemoMs: the same work behind the game, for the box.
 	s.replay_total = kDemoTotal;
-	s.replay_done  = t * kDemoTotal / kDemoMs;
-	return true;
+	s.replay_done  = (t % kDemoMs) * kDemoTotal / kDemoMs;
+	return t < kDemoMs;
 }
 
 // Set by the presenter when a real (non blank) main-bus guest frame is presented.

@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/cheatKeys.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/patchLiveKey.h"
+#include "graphics/presentation/window/macosMenu.h"
 #include "graphics/host_gpu/renderer/physLiveKey.h"
 #include "graphics/host_gpu/renderer/pipeline/launchPhase.h"
 
@@ -80,6 +81,7 @@ Runtime& R() {
 		StartKeyScript(*r);
 		PatchLive::StartScript(); // NPS5_PATCH_LIVE_KEY_SCRIPT (opt-in patch key, default off)
 		CheatKeys::StartScript(); // NPS5_CHEAT_KEYS_SCRIPT (opt-in cheat keys, default off)
+		MacosMenuStartScript();   // NPS5_MENU_TEST_SCRIPT (checks only, default off)
 		return r;
 	}();
 	return *rt;

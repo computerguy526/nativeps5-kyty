@@ -487,7 +487,14 @@ void MacosMenuInit(SDL_Window* window) {
 
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), menubar);
 	MacosMenuSync();
-	StartMenuScript();
+}
+
+void MacosMenuStartScript() {
+	static bool started = false;
+	if (!started) {
+		started = true;
+		StartMenuScript(); // the first press is at its time after this call: the scenery runtime's start, the first picture
+	}
 }
 
 void MacosMenuSync() {
@@ -518,6 +525,7 @@ void MacosMenuShutdown() {
 void MacosMenuInit(SDL_Window*) {}
 void MacosMenuSync() {}
 void MacosMenuShutdown() {}
+void MacosMenuStartScript() {}
 
 #endif
 
