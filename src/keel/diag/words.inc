@@ -18,11 +18,12 @@ KEEL_WORD(KYTY_LIVE_FILE, Path, "", "kyty", "live switch file: KEY=VALUE lines a
 KEEL_WORD(KYTY_LIVE_TEST_CP_SPIN_US, Int, "0", "kyty", "live: busy-wait this many microseconds at every guest flip (A/B harness test)")
 KEEL_WORD(KYTY_HANG_WATCHDOG, Str, "1", "kyty", "0 off, auto (only for one GPU family), anything else on")
 KEEL_WORD(KYTY_FLIGHTREC, Int, "0", "kyty", "0 off (public default), 1 light, 2 verbose")
+KEEL_WORD(NPS5_KYTY_PSM, Bool, "", "launcher", "the launcher's switch to the direct Metal renderer (read by scripts and presets, not by the library)")
+KEEL_WORD(APS5_GDS_IMPORT, Bool, "", "anyps5", "AnyPS5 runtime: GDS import (read by AnyPS5's runtime, not by this tree)")
 
 // keel-cfg-generated-begin: scripts/keel_cfg_words.py, do not edit by hand
 KEEL_WORD(APS5_DUMP_FRAMES, Int, "", "anyps5", "AnyPS5 back end: number of frames to dump as pictures (with APS5_DUMP_FRAMES_EVERY); output is game data")
 KEEL_WORD(APS5_DUMP_FRAMES_EVERY, Int, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp")
-KEEL_WORD_UNOWNED(APS5_GDS_IMPORT, Bool, "set by games; no scanned source reads it")
 KEEL_WORD(APS5_GS_GROUP_MAX_PRIMITIVES, Int, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp")
 KEEL_WORD(APS5_NO_MAP_IMPORT, Bool, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp")
 KEEL_WORD(APS5_NO_VOLUME_DRAW_OWN_BATCH, Bool, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp")
@@ -295,7 +296,6 @@ KEEL_WORD(NPS5_KK_SWITCH_TREE, Bool, "", "recomp", "opt-in: lowers large switch 
 KEEL_WORD(NPS5_KYTY_ALIAS_TRIM_MS, Int, "", "recomp", "`=<ms>` interval of the alias-view trim of the memory seam; macOS counts a page once per mapping, so untrimmed alias views double the footprint (19.7-20.6 -> 16.2 GiB in a level). Canonical 1000")
 KEEL_WORD(NPS5_KYTY_OPTIN_ROUTES, Bool, "", "recomp", "1 = the four opt-in Kyty routes are bound (needs a Kyty with seam rows 142-145)")
 KEEL_WORD(NPS5_KYTY_PROGRESS_VERDICT, Bool, "", "recomp", "set by games; read in pkg/runtime/modules/libSceAnyPS5/nps5_kyty.c")
-KEEL_WORD_UNOWNED(NPS5_KYTY_PSM, Bool, "set by games; no scanned source reads it")
 KEEL_WORD(NPS5_KYTY_RANGES_FAST, Bool, "", "recomp", "1 = the Kyty seam range table uses binary search and block cuts (default off)")
 KEEL_WORD(NPS5_KYTY_STATS, Int, "", "recomp", "`=<seconds>` logs fault counts and time in the fault handler per interval")
 KEEL_WORD(NPS5_KYTY_TRACE, Bool, "", "recomp", "set by games; read in pkg/runtime/modules/libSceAnyPS5/nps5_kyty.c")

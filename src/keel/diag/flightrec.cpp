@@ -6,8 +6,17 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_state.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <thread>
 
 namespace Keel::Diag::FlightRec {
 
@@ -186,31 +195,71 @@ void Recorder::NotePresent() noexcept {
 		return;
 	}
 	const uint32_t p = m_present.fetch_add(1, std::memory_order_relaxed) + 1;
+	m_present_t.store(Ticks(), std::memory_order_relaxed);
 	Rec(EvPresent, p);
 }
 
-std::string Recorder::Dump(const char* why, int sig) noexcept {
-	if (m_level == 0) {
-		return {};
+namespace {
+
+// Allocation-free text builder for paths and messages (the dump may run in a signal handler).
+struct Out {
+	char   buf[512];
+	size_t len = 0;
+	void Str(const char* s) noexcept {
+		for (; s != nullptr && *s != 0 && len + 1 < sizeof(buf); s++) buf[len++] = *s;
+		buf[len] = 0;
 	}
+	void U64(uint64_t v) noexcept {
+		char tmp[24];
+		int  n = 0;
+		do { tmp[n++] = static_cast<char>('0' + v % 10); v /= 10; } while (v != 0 && n < 24);
+		while (n > 0 && len + 1 < sizeof(buf)) buf[len++] = tmp[--n];
+		buf[len] = 0;
+	}
+};
+
+} // namespace
+
+bool Recorder::DumpSafe(const char* why, int sig, char* path_out, size_t cap) noexcept {
+	if (path_out != nullptr && cap > 0) path_out[0] = 0;
+	if (m_level == 0) {
+		return false;
+	}
+	uint32_t idle = 0;
+	if (!m_busy.compare_exchange_strong(idle, 1, std::memory_order_acquire)) {
+		return false; // another dump is running (a signal during a dump): one at a time
+	}
+	struct Release { std::atomic<uint32_t>& b; ~Release() { b.store(0, std::memory_order_release); } } release {m_busy};
 	const uint32_t k = m_dumps.fetch_add(1);
 	if (k >= m_opt.max_dumps) {
 		m_dumps.store(m_opt.max_dumps);
-		return {};
+		return false;
 	}
 	char tag[32];
 	SetWhy(tag, sizeof(tag), why);
-	std::string path = m_opt.dir;
-	path += m_opt.tag.empty() ? "/flightrec_" + std::to_string(::getpid()) : "/" + m_opt.tag;
-	path += "." + std::to_string(k) + "." + tag + ".flightrec";
+	Out path;
+	path.Str(m_opt.dir.c_str());
+	if (!m_opt.tag.empty()) {
+		path.Str("/");
+		path.Str(m_opt.tag.c_str());
+	} else {
+		path.Str("/flightrec_");
+		path.U64(static_cast<uint64_t>(::getpid()));
+	}
+	path.Str(".");
+	path.U64(k);
+	path.Str(".");
+	path.Str(tag);
+	path.Str(".flightrec");
 	(void)::mkdir(m_opt.dir.c_str(), 0755);
-	const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	const int fd = ::open(path.buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
-		return {};
+		return false;
 	}
 	mach_timebase_info_data_t tb {};
 	mach_timebase_info(&tb);
 	uint32_t rings = std::min<uint32_t>(m_ring_count.load(std::memory_order_acquire), static_cast<uint32_t>(m_rings.size()));
+	const uint32_t nimg = m_image_n.load(std::memory_order_acquire);
 	FileHeader h {};
 	std::memcpy(h.magic, "KYFLREC1", 8);
 	h.version     = 2;
@@ -226,8 +275,8 @@ std::string Recorder::Dump(const char* why, int sig) noexcept {
 	h.t_dump      = Ticks();
 	std::memcpy(h.why, tag, sizeof(tag));
 	h.window_ns = m_opt.window_ns;
+	h.images    = nimg;
 	h.level     = static_cast<uint32_t>(m_level);
-	// window in ticks
 	const uint64_t window_ticks = m_opt.window_ns * tb.denom / tb.numer;
 	const uint64_t cutoff       = m_opt.window_ns == 0 || h.t_dump < window_ticks ? 0 : h.t_dump - window_ticks;
 	bool           ok           = WriteAll(fd, &h, sizeof(h));
@@ -262,8 +311,338 @@ std::string Recorder::Dump(const char* why, int sig) noexcept {
 		const uint64_t after = r->head.load(std::memory_order_acquire);
 		ok                   = ok && WriteAll(fd, &after, sizeof(after));
 	}
+	for (uint32_t i = 0; ok && i < nimg; i++) { // image table: base + basename
+		ok = WriteAll(fd, &m_images[i], sizeof(Image));
+	}
 	ok = ::close(fd) == 0 && ok;
-	return ok ? path : std::string();
+	Out msg;
+	msg.Str(ok ? "[flightrec] wrote " : "[flightrec] FAILED ");
+	msg.Str(path.buf);
+	msg.Str(" (");
+	msg.Str(tag);
+	msg.Str(", flip ");
+	msg.U64(m_flip.load(std::memory_order_relaxed));
+	msg.Str(")\n");
+	if (m_opt.announce) {
+		(void)!::write(2, msg.buf, msg.len);
+	}
+	if (ok && path_out != nullptr) {
+		std::snprintf(path_out, cap, "%s", path.buf);
+	}
+	return ok;
+}
+
+std::string Recorder::Dump(const char* why, int sig) noexcept {
+	char path[512];
+	return DumpSafe(why, sig, path, sizeof(path)) ? std::string(path) : std::string();
+}
+
+void Recorder::RefreshImages() noexcept {
+	const uint32_t n = _dyld_image_count();
+	uint32_t       k = 0;
+	// Two passes: our own images first, then the system ones, so a full table never drops the GPU library.
+	for (uint32_t pass = 0; pass < 2; pass++) {
+		for (uint32_t i = 0; i < n && k < kMaxImages; i++) {
+			const char* nm = _dyld_get_image_name(i);
+			if (nm == nullptr) {
+				continue;
+			}
+			const bool sys = std::strncmp(nm, "/System/", 8) == 0 || std::strncmp(nm, "/usr/lib/", 9) == 0;
+			if (sys != (pass == 1)) {
+				continue;
+			}
+			const char* base = std::strrchr(nm, '/'); // basename only: no user paths in a dump
+			base             = base != nullptr ? base + 1 : nm;
+			m_images[k].base = reinterpret_cast<uint64_t>(_dyld_get_image_header(i));
+			std::snprintf(m_images[k].name, sizeof(m_images[k].name), "%s", base);
+			k++;
+		}
+	}
+	m_image_n.store(k, std::memory_order_release);
+}
+
+void Recorder::Heartbeat() noexcept {
+	if (m_level == 0) {
+		return;
+	}
+	static thread_local bool port_set = false;
+	if (!port_set) {
+		port_set = true;
+		m_main_port.store(pthread_mach_thread_np(pthread_self()), std::memory_order_relaxed);
+	}
+	m_hb_t.store(Ticks(), std::memory_order_relaxed);
+}
+
+void Recorder::NoteFrameTime(uint32_t frame_ms) noexcept {
+	if (m_level == 0) {
+		return;
+	}
+	uint32_t cur = m_frame_ms_max.load(std::memory_order_relaxed);
+	while (frame_ms > cur && !m_frame_ms_max.compare_exchange_weak(cur, frame_ms, std::memory_order_relaxed)) {
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+void (*g_mem_extra)(MemExtra&) = nullptr;
+
+std::atomic<Recorder*> g_active {nullptr};
+struct sigaction       g_old[4];
+bool                   g_have[4] {};
+constexpr int          kSigs[4] = {SIGABRT, SIGTERM, SIGUSR2, SIGINFO};
+
+int Slot(int sig) {
+	for (int i = 0; i < 4; i++) if (kSigs[i] == sig) return i;
+	return -1;
+}
+
+void Handler(int sig, siginfo_t* info, void* ctx) {
+	const int saved_errno = errno;
+	if (Recorder* r = g_active.load(std::memory_order_acquire); r != nullptr) {
+		const char* why = sig == SIGABRT ? "sigabrt" : sig == SIGTERM ? "sigterm" : sig == SIGUSR2 ? "gpuwatchdog" : "siginfo";
+		char        path[512];
+		(void)r->DumpSafe(why, sig, path, sizeof(path));
+	}
+	errno = saved_errno;
+	const int i = Slot(sig);
+	if (i < 0 || !g_have[i]) {
+		return;
+	}
+	const struct sigaction& old = g_old[i];
+	if ((old.sa_flags & SA_SIGINFO) != 0 && old.sa_sigaction != nullptr) {
+		old.sa_sigaction(sig, info, ctx);
+	} else if (old.sa_handler == SIG_DFL) {
+		if (sig == SIGABRT || sig == SIGTERM) { // the default would end the process: restore it and deliver again
+			struct sigaction dfl {};
+			dfl.sa_handler = SIG_DFL;
+			sigemptyset(&dfl.sa_mask);
+			sigaction(sig, &dfl, nullptr);
+			raise(sig);
+		}
+	} else if (old.sa_handler != SIG_IGN && old.sa_handler != nullptr) {
+		old.sa_handler(sig);
+	}
+}
+
+} // namespace
+
+bool InstallHandlers(Recorder& recorder) {
+	if (!recorder.On()) {
+		return false;
+	}
+	g_active.store(&recorder, std::memory_order_release);
+	for (int i = 0; i < 4; i++) {
+		if (g_have[i]) {
+			continue; // already installed (a second call only switches the recorder)
+		}
+		struct sigaction sa {};
+		sa.sa_sigaction = Handler;
+		sa.sa_flags     = SA_SIGINFO;
+		sigemptyset(&sa.sa_mask);
+		struct sigaction prev {};
+		if (sigaction(kSigs[i], &sa, &prev) == 0) {
+			g_old[i]  = prev;
+			g_have[i] = true;
+		}
+	}
+	return true;
+}
+
+void RemoveHandlers() {
+	g_active.store(nullptr, std::memory_order_release);
+	for (int i = 0; i < 4; i++) {
+		if (g_have[i]) {
+			sigaction(kSigs[i], &g_old[i], nullptr);
+			g_have[i] = false;
+		}
+	}
+}
+
+void SetMemExtraProvider(void (*fn)(MemExtra&)) noexcept {
+	g_mem_extra = fn;
+}
+
+void ReadMem(MemSample& out) noexcept {
+	task_vm_info_data_t info {};
+	mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &cnt) == KERN_SUCCESS) {
+		out.footprint  = info.phys_footprint;
+		out.resident   = info.resident_size;
+		out.compressed = info.compressed;
+	}
+	xsw_usage sw {};
+	size_t    len = sizeof(sw);
+	if (sysctlbyname("vm.swapusage", &sw, &len, nullptr, 0) == 0) {
+		out.swap_used = sw.xsu_used;
+	}
+	rusage ru {};
+	if (getrusage(RUSAGE_SELF, &ru) == 0) {
+		out.majflt = static_cast<uint64_t>(ru.ru_majflt);
+		out.minflt = static_cast<uint64_t>(ru.ru_minflt);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+uint64_t Monitor::NowTicks() noexcept {
+	return Ticks();
+}
+
+uint64_t Monitor::NsToTicks(uint64_t ns) noexcept {
+	mach_timebase_info_data_t tb {};
+	mach_timebase_info(&tb);
+	return ns * tb.denom / tb.numer;
+}
+
+namespace {
+
+// Walks the frame-pointer chain of a thread (suspended for the walk). No allocation while it is suspended; reads go through
+// vm_read_overwrite so a bad frame pointer cannot fault us.
+uint32_t Backtrace(uint32_t port, uint64_t* out, uint32_t cap) noexcept {
+#if defined(__arm64__)
+	if (port == 0 || cap < 2) {
+		return 0;
+	}
+	const mach_port_t th = static_cast<mach_port_t>(port);
+	if (th == pthread_mach_thread_np(pthread_self())) {
+		return 0; // a thread cannot walk itself while suspended
+	}
+	if (thread_suspend(th) != KERN_SUCCESS) {
+		return 0;
+	}
+	uint32_t               n = 0;
+	arm_thread_state64_t   st {};
+	mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(th, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &cnt) == KERN_SUCCESS) {
+		constexpr uint64_t mask = 0x00007fffffffffffull;
+		out[n++]                = reinterpret_cast<uint64_t>(arm_thread_state64_get_pc(st)) & mask;
+		out[n++]                = reinterpret_cast<uint64_t>(arm_thread_state64_get_lr(st)) & mask;
+		uint64_t fp             = reinterpret_cast<uint64_t>(arm_thread_state64_get_fp(st)) & mask;
+		for (; n < cap && fp != 0 && (fp & 15u) == 0;) {
+			uint64_t  frame[2] = {0, 0};
+			vm_size_t got      = 0;
+			if (vm_read_overwrite(mach_task_self(), fp, sizeof(frame), reinterpret_cast<vm_address_t>(frame), &got) != KERN_SUCCESS || got != sizeof(frame)) {
+				break;
+			}
+			out[n++] = frame[1] & mask;
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0] & mask;
+		}
+	}
+	thread_resume(th);
+	return n;
+#else
+	(void)port; (void)out; (void)cap;
+	return 0;
+#endif
+}
+
+} // namespace
+
+Monitor::Monitor(Recorder& recorder): m_rec(recorder) {
+	m_last_sample = Ticks();
+}
+
+Monitor::~Monitor() {
+	Stop();
+}
+
+uint32_t Monitor::Step(uint64_t now) {
+	if (!m_rec.On()) {
+		return 0;
+	}
+	uint32_t dumps = 0;
+	const auto ms = [](uint64_t ticks) {
+		mach_timebase_info_data_t tb {};
+		mach_timebase_info(&tb);
+		return ticks * tb.numer / tb.denom / 1'000'000ull;
+	};
+	// 1 Hz samples.
+	if (now - m_last_sample >= NsToTicks(1'000'000'000ull)) {
+		m_last_sample = now;
+		MemSample s {};
+		ReadMem(s);
+		constexpr uint64_t MB = 1048576;
+		m_rec.RecShared(EvMem, (s.footprint / MB) << 32 | (s.resident / MB), (s.compressed / MB) << 32 | (s.swap_used / MB), s.majflt, s.minflt);
+		MemExtra e {};
+		if (g_mem_extra != nullptr) {
+			g_mem_extra(e);
+			m_rec.RecShared(EvMemExtra, e.direct_alloc_mb, e.direct_mapped_mb, e.flexible_mb, e.value);
+		}
+		// Counters since the last sample.
+		uint64_t d[64];
+		for (unsigned i = 0; i < 64; i++) {
+			const uint64_t c = m_rec.m_count[i].load(std::memory_order_relaxed);
+			d[i]             = c - m_prev_counts[i];
+			m_prev_counts[i] = c;
+		}
+		m_rec.RecShared(EvCounters, d[EvDraw] + d[EvDispatch], d[EvUpload] | d[EvSyncSkip] << 32, d[EvFault] | d[EvSnapRead] << 32, d[EvCpWrite] | d[EvPipeCompile] << 32);
+	}
+	// A frame over 2 s (NoteFrameTime) or a present gap.
+	if (const uint32_t fm = m_rec.m_frame_ms_max.exchange(0, std::memory_order_relaxed); fm > 2000) {
+		m_rec.RecShared(EvStall, 3, fm);
+		dumps += m_rec.DumpSafe("slowframe", 0, nullptr, 0) ? 1 : 0;
+	}
+	const uint64_t pt = m_rec.m_present_t.load(std::memory_order_relaxed);
+	if (pt != 0 && now > pt) {
+		const uint64_t gap = ms(now - pt);
+		if (gap < 2000) {
+			m_gap2 = m_gap10 = false;
+		}
+		if (gap > 2000 && !m_gap2) {
+			m_gap2 = true;
+			m_rec.RecShared(EvStall, 1, gap);
+			dumps += m_rec.DumpSafe("presentgap2", 0, nullptr, 0) ? 1 : 0;
+		}
+		if (gap > 10000 && !m_gap10) {
+			m_gap10 = true;
+			m_rec.RecShared(EvStall, 1, gap);
+			dumps += m_rec.DumpSafe("presentgap10", 0, nullptr, 0) ? 1 : 0;
+		}
+	}
+	// Main thread heartbeat.
+	const uint64_t hb = m_rec.m_hb_t.load(std::memory_order_relaxed);
+	if (hb != 0 && now > hb) {
+		const uint64_t gap = ms(now - hb);
+		if (gap < 2000) {
+			m_hang = false;
+		} else if (!m_hang) {
+			m_hang = true;
+			m_rec.RecShared(EvStall, 2, gap);
+			uint64_t bt[4] = {};
+			if (Backtrace(m_rec.m_main_port.load(std::memory_order_relaxed), bt, 4) > 0) {
+				m_rec.RecShared(EvBacktrace, bt[0], bt[1], bt[2], bt[3]);
+			}
+			dumps += m_rec.DumpSafe("mainhang", 0, nullptr, 0) ? 1 : 0;
+		}
+	}
+	return dumps;
+}
+
+void Monitor::Start() {
+	if (m_thread != nullptr) {
+		return;
+	}
+	m_stop.store(false);
+	m_rec.RefreshImages();
+	m_thread = new std::thread([this] {
+		(void)Threads::Apply(Threads::Role::Diag, "Keel.FlightRec");
+		while (!m_stop.load(std::memory_order_relaxed)) {
+			Step(Ticks());
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	});
+}
+
+void Monitor::Stop() {
+	m_stop.store(true);
+	if (auto* t = static_cast<std::thread*>(m_thread); t != nullptr) {
+		t->join();
+		delete t;
+		m_thread = nullptr;
+	}
 }
 
 } // namespace Keel::Diag::FlightRec

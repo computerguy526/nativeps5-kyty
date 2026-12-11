@@ -313,6 +313,7 @@ struct Options {
 	std::string tag;                  // file stem; empty: flightrec_<pid>
 	uint32_t    max_dumps = 12;
 	uint32_t    max_rings = 16;
+	bool        announce = true; // a one-line "[flightrec] wrote <path> (<why>, flip N)" on stderr, as Kyty's recorder prints
 };
 // KYTY_FLIGHTREC=0|1|2 and KYTY_FLIGHTREC_{N,DIR,TAG,WINDOW_S,MAXDUMPS}, with Kyty's defaults for each level.
 [[nodiscard]] Options OptionsFromEnvironment(const char* (*get)(const char*) = nullptr);
@@ -342,17 +343,84 @@ public:
 	[[nodiscard]] uint32_t Count(Ev ev) const noexcept { return m_count[static_cast<unsigned>(ev) & 63u].load(std::memory_order_relaxed); }
 	// Writes <dir>/<tag>.<n>.<why>.flightrec; returns the path, "" when over max_dumps or unwritable. why: [a-z0-9_] tag.
 	std::string Dump(const char* why, int sig = 0) noexcept;
+	// The same without allocation or locks: safe in a signal handler. path (cap bytes) receives the file name; false: none written.
+	bool DumpSafe(const char* why, int sig, char* path, size_t cap) noexcept;
+	// Dump kinds Kyty has: the self memory limit exit (code 86) and a fatal fault nobody resolved. Both dump synchronously.
+	void BeforeMemoryLimitExit() noexcept { char p[512]; (void)DumpSafe("memlimit", 0, p, sizeof(p)); }
+	void OnUnresolvedFault(int sig) noexcept { char p[512]; (void)DumpSafe(sig == 10 ? "sigbus" : "sigsegv", sig, p, sizeof(p)); }
+
+	// Image table (base + basename of every loaded image, so frame addresses can be named); not signal safe: call it from a
+	// helper thread or at start-up. The dump carries the last table.
+	void               RefreshImages() noexcept;
+	[[nodiscard]] uint32_t ImageCount() const noexcept { return m_image_n.load(std::memory_order_acquire); }
+
+	// Main-thread run-loop heartbeat (once per window-loop step) and the present path's wall-clock frame time; the Monitor reads them.
+	void Heartbeat() noexcept;
+	void NoteFrameTime(uint32_t frame_ms) noexcept;
+	[[nodiscard]] const Options& Opts() const noexcept { return m_opt; }
 
 private:
+	friend class Monitor;
 	struct Ring;
+	struct Image {
+		uint64_t base;
+		char     name[56];
+	};
+	static constexpr uint32_t kMaxImages = 256;
 	Ring* NewRing(bool shared) noexcept;
 	Options                 m_opt;
 	int                     m_level;
-	std::atomic<uint32_t>   m_flip {0}, m_present {0}, m_dumps {0}, m_ring_count {0};
+	std::atomic<uint32_t>   m_flip {0}, m_present {0}, m_dumps {0}, m_ring_count {0}, m_image_n {0}, m_busy {0};
 	std::atomic<uint32_t>   m_count[64] {};
+	std::atomic<uint64_t>   m_present_t {0}, m_hb_t {0};
+	std::atomic<uint32_t>   m_main_port {0}, m_frame_ms_max {0};
 	std::vector<Ring*>      m_rings;
 	Ring*                   m_shared = nullptr;
+	Image                   m_images[kMaxImages] {};
 	uint64_t                m_id;
+};
+
+// Process-wide memory numbers (task_info, vm.swapusage, getrusage: the same numbers as KYTY_MEMLOG's [mem] line).
+struct MemSample {
+	uint64_t footprint = 0, resident = 0, compressed = 0, swap_used = 0; // bytes
+	uint64_t majflt = 0, minflt = 0;
+};
+void ReadMem(MemSample& out) noexcept;
+// A host-provided extra 1 Hz sample (direct memory etc., MB): called from the monitor.
+struct MemExtra {
+	uint64_t direct_alloc_mb = 0, direct_mapped_mb = 0, flexible_mb = 0, value = 0;
+};
+void SetMemExtraProvider(void (*fn)(MemExtra&)) noexcept;
+
+// Signal handlers: SIGABRT, SIGTERM (dump, then the previous disposition), SIGUSR2 (the driver's GPU watchdog) and SIGINFO
+// (`kill -INFO <pid>`; SIGUSR1 stays the guest-signal transport): each dumps through DumpSafe and chains to what was installed
+// before. One recorder is active at a time. Returns false when the recorder is off.
+bool InstallHandlers(Recorder& recorder);
+void RemoveHandlers();
+
+// The monitor (Kyty's flightRec monitor thread): 1 Hz EvMem / EvMemExtra / EvCounters samples, and dumps for a frame over 2 s,
+// a present gap over 2 s and over 10 s, and a main-thread heartbeat gap over 2 s (with the thread's backtrace). Step() is one poll
+// at a given time, for tests; Start() runs it every 100 ms on a utility thread.
+class Monitor {
+public:
+	explicit Monitor(Recorder& recorder);
+	~Monitor();
+	Monitor(const Monitor&)            = delete;
+	Monitor& operator=(const Monitor&) = delete;
+	// now_ticks: the recorder's clock (mach ticks). Returns how many dumps this poll wrote.
+	uint32_t Step(uint64_t now_ticks);
+	void     Start();
+	void     Stop();
+	[[nodiscard]] static uint64_t NowTicks() noexcept;
+	[[nodiscard]] static uint64_t NsToTicks(uint64_t ns) noexcept;
+
+private:
+	Recorder&     m_rec;
+	uint64_t      m_last_sample = 0;
+	uint64_t      m_prev_counts[64] {};
+	bool          m_gap2 = false, m_gap10 = false, m_hang = false;
+	void*         m_thread = nullptr;
+	std::atomic<bool> m_stop {false};
 };
 
 // File layout (decode.py): FileHeader, per ring RingHeader + `count` records oldest first + u64 head after the copy.
@@ -396,6 +464,80 @@ size_t Emit(void (*log)(const std::string& line));
 void ClearProviders();
 
 } // namespace Stats
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shadow mode (design 3.2): KEEL_<X>=2 runs both implementations, uses Kyty's result and counts differences. Every workstream
+// reports through this one formatter; keel_gate.py reads the line (the last one per subsystem wins):
+//   [keel-shadow] <subsystem>: <N> compared, <M> mismatches
+namespace Shadow {
+
+// KEEL_<X> value: 0 = Kyty's code, 1 = Keel's, 2 = shadow. Anything unreadable or out of range is 0 (the safe side).
+[[nodiscard]] int ParseMode(const char* text);
+// KEEL_<NAME> from the environment (get: null = std::getenv); name is the word, for example "KEEL_AGC".
+[[nodiscard]] int ModeOf(const char* word, const char* (*get)(const char*) = nullptr);
+
+[[nodiscard]] std::string Line(std::string_view subsystem, uint64_t compared, uint64_t mismatches);
+struct Parsed {
+	std::string subsystem;
+	uint64_t    compared = 0, mismatches = 0;
+};
+[[nodiscard]] bool Parse(std::string_view line, Parsed& out);
+
+// A subsystem's counter. Thread safe. The first `kShown` mismatches are logged with their detail, the rest only counted.
+class Tally {
+public:
+	static constexpr uint32_t kShown = 8;
+	explicit Tally(std::string subsystem): m_subsystem(std::move(subsystem)) {}
+	void Match() noexcept { m_matches.fetch_add(1, std::memory_order_relaxed); }
+	// detail: one line of words, for example "word 12 differs: 0x1 vs 0x2".
+	void Mismatch(const std::string& detail);
+	// Both counted: equal -> Match, else Mismatch(detail()).
+	template <typename Detail>
+	void Compare(bool equal, Detail&& detail) {
+		if (equal) Match(); else Mismatch(detail());
+	}
+	[[nodiscard]] uint64_t Matches() const noexcept { return m_matches.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t Mismatches() const noexcept { return m_mismatches.load(std::memory_order_relaxed); }
+	[[nodiscard]] std::string Line() const { return Shadow::Line(m_subsystem, Matches() + Mismatches(), Mismatches()); }
+	void Emit() const { Log(Line()); }
+
+private:
+	std::string           m_subsystem;
+	std::atomic<uint64_t> m_matches {0}, m_mismatches {0};
+};
+
+} // namespace Shadow
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The switch: KEEL_DIAG=0|1|2 (0 Kyty's diagnostics, 1 Keel's, 2 shadow). The library's start-up calls Init(mode) once and
+// Shutdown() at exit; Kyty's call sites stay in place until the mode is 1 on every title.
+//   0  nothing runs here.
+//   1  Keel's recorder (when KYTY_FLIGHTREC says so), signal handlers, monitor, watchdog monitor and live-switch poll run; the
+//      exit reason is written by SayExit().
+//   2  shadow: nothing of ours acts; SayExit() builds the line the way Keel would and compares it with the line Kyty wrote
+//      (CompareExit), and the tally "diag" is reported at Shutdown().
+namespace Runtime {
+
+struct InitOptions {
+	int         mode = 0;
+	std::string watchdog_dir; // default directory of the watchdog report
+	const char* (*get)(const char*) = nullptr;
+};
+// Returns the mode that is in effect (an unreadable KEEL_DIAG is 0). Idempotent: a second call changes nothing.
+int  Init(const InitOptions& options);
+int  Mode();
+void Shutdown(); // stops threads, removes handlers, emits the shadow line in mode 2
+[[nodiscard]] FlightRec::Recorder* Recorder();           // null unless mode 1 and the recorder is on
+[[nodiscard]] Watchdog::Monitor*   WatchdogMonitor();    // null unless mode 1 and KYTY_HANG_WATCHDOG is not 0/auto
+// Mode 1: writes the exit-reason file (path from NPS5_EXIT_REASON / the guard dir) and returns true when written.
+// Mode 2: compares Keel's line for the reason with kyty_line (the line Kyty wrote, "" = none) and counts the result; false.
+bool SayExit(ExitReason::Reason reason, const std::string& words, const std::string& path, const std::string& kyty_line = {});
+// The shadow tally of mode 2 (null in the other modes).
+[[nodiscard]] Shadow::Tally* DiagTally();
+// Compares a line Keel built with the one Kyty built, ignoring the pid and time fields of the exit line (fields 3 and 4).
+[[nodiscard]] bool SameExitLine(const std::string& a, const std::string& b);
+
+} // namespace Runtime
 
 } // namespace Keel::Diag
 

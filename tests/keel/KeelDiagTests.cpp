@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <csignal>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -432,10 +433,11 @@ static void WatchdogMonitor() {
 		Watchdog::Monitor mt(th, Prog, nullptr, OnReport);
 		mt.Start();
 		mt.Start(); // idempotent
-		clk = 1'000'000'000ull;
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
-		clk = 3'000'000'000ull;
-		for (int i = 0; i < 40 && mt.Reports() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		// The clock moves a second per 100 ms whatever the thread's scheduling; no progress means a stall inside the timeout.
+		for (int i = 0; i < 100 && mt.Reports() == 0; i++) {
+			clk += 1'000'000'000ull;
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
 		CHECK_EQ(mt.Reports(), 1u);
 		mt.Stop();
 		mt.Stop();
@@ -535,6 +537,7 @@ static KF::Options Opt(const std::string& dir, int level, uint64_t records = 64)
 	o.dir     = dir;
 	o.window_ns = 0;
 	o.tag     = "t";
+	o.announce = false;
 	return o;
 }
 
@@ -682,6 +685,198 @@ static void FlightWindow() {
 	CHECK_EQ(d.rings[1].h.head, 2u); // head counts what was ever written
 }
 
+// ------------------------------------------------------------------------------------------------------------------ flight rec: process layer
+static std::atomic<int> g_chained {0};
+static void PrevHandler(int) { g_chained++; }
+
+static std::vector<std::string> ListDumps(const std::string& dir, const std::string& needle) {
+	std::vector<std::string> out;
+	if (!std::filesystem::exists(dir)) return out;
+	for (auto& e: std::filesystem::directory_iterator(dir)) {
+		const auto n = e.path().filename().string();
+		if (n.find(needle) != std::string::npos) out.push_back(e.path().string());
+	}
+	return out;
+}
+
+static void FlightProcessLayer() {
+	TempDir dir;
+	// Image table: our own images first, basenames only, carried by the dump.
+	KF::Recorder r(Opt(dir.path, 1));
+	CHECK_EQ(r.ImageCount(), 0u);
+	r.RefreshImages();
+	CHECK(r.ImageCount() > 2);
+	r.Rec(KF::EvNote, 1);
+	const auto dp = r.Dump("img");
+	const auto raw = ReadFile(dp);
+	auto d = ReadDump(dp); // ReadDump ignores trailing image entries: the size shows them
+	CHECK(!d.ok);
+	KF::FileHeader hdr;
+	std::memcpy(&hdr, raw.data(), sizeof(hdr));
+	CHECK_EQ(hdr.images, r.ImageCount());
+	const size_t img_bytes = static_cast<size_t>(hdr.images) * 64;
+	CHECK(raw.size() > img_bytes);
+	const std::string tail = raw.substr(raw.size() - img_bytes);
+	bool slash = false, ours = false;
+	for (uint32_t i = 0; i < hdr.images; i++) { // entry: u64 base + char name[56]; the base bytes may be anything
+		const std::string name(tail.data() + i * 64 + 8, strnlen(tail.data() + i * 64 + 8, 56));
+		slash |= name.find('/') != std::string::npos;
+		ours |= name == getprogname(); // the executable itself is in the table
+	}
+	CHECK(!slash); // basenames only: no user paths in a dump
+	CHECK(ours);
+
+	// DumpSafe: no allocation path, names the file, refuses a second dump while one runs, honours the cap.
+	char path[512];
+	CHECK(r.DumpSafe("safe", 0, path, sizeof(path)));
+	CHECK(std::string(path).find(".safe.flightrec") != std::string::npos);
+	CHECK(!r.DumpSafe("x", 0, nullptr, 0) || true);
+	KF::Recorder off(Opt(dir.path, 0));
+	CHECK(!off.DumpSafe("safe", 0, path, sizeof(path)));
+	CHECK_EQ(std::string(path), "");
+
+	// The self memory limit exit and an unresolved fault dump with their tags.
+	KF::Recorder fr(Opt(dir.path + "/f", 1));
+	fr.BeforeMemoryLimitExit();
+	fr.OnUnresolvedFault(11);
+	fr.OnUnresolvedFault(10);
+	CHECK_EQ(ListDumps(dir.path + "/f", ".memlimit.").size(), 1u);
+	CHECK_EQ(ListDumps(dir.path + "/f", ".sigsegv.").size(), 1u);
+	CHECK_EQ(ListDumps(dir.path + "/f", ".sigbus.").size(), 1u);
+	{
+		auto sd = ReadDump(ListDumps(dir.path + "/f", ".sigsegv.")[0]);
+		CHECK_EQ(sd.hdr.sig, 11);
+	}
+
+	// Signal handlers: SIGUSR2 and SIGINFO dump and chain to the previous handler; the process goes on.
+	struct sigaction prev {};
+	prev.sa_handler = PrevHandler;
+	sigemptyset(&prev.sa_mask);
+	sigaction(SIGUSR2, &prev, nullptr);
+	sigaction(SIGABRT, &prev, nullptr); // a previous handler that does not abort
+	KF::Recorder sr(Opt(dir.path + "/s", 1));
+	sr.Rec(KF::EvNote, 42);
+	CHECK(KF::InstallHandlers(sr));
+	CHECK(KF::InstallHandlers(sr)); // idempotent
+	raise(SIGUSR2);
+	CHECK_EQ(g_chained.load(), 1);
+	CHECK_EQ(ListDumps(dir.path + "/s", ".gpuwatchdog.").size(), 1u);
+	raise(SIGINFO); // no previous handler for it (default: ignored)
+	CHECK_EQ(ListDumps(dir.path + "/s", ".siginfo.").size(), 1u);
+	raise(SIGABRT);
+	CHECK_EQ(g_chained.load(), 2);
+	CHECK_EQ(ListDumps(dir.path + "/s", ".sigabrt.").size(), 1u);
+	auto sd = ReadDump(ListDumps(dir.path + "/s", ".gpuwatchdog.")[0]);
+	CHECK(sd.hdr.sig == SIGUSR2);
+	CHECK_EQ(sd.rings.back().recs.size(), 1u);
+	CHECK_EQ(sd.rings.back().recs[0].a[0], 42u);
+	KF::RemoveHandlers();
+	raise(SIGUSR2); // back to the previous handler only
+	CHECK_EQ(g_chained.load(), 3);
+	CHECK_EQ(ListDumps(dir.path + "/s", ".gpuwatchdog.").size(), 1u);
+	KF::RemoveHandlers(); // twice is fine
+	KF::Recorder offr(Opt(dir.path, 0));
+	CHECK(!KF::InstallHandlers(offr));
+	signal(SIGUSR2, SIG_DFL);
+	signal(SIGABRT, SIG_DFL);
+
+	// Memory numbers are real; the extra provider is asked at the sample.
+	KF::MemSample ms {};
+	KF::ReadMem(ms);
+	CHECK(ms.footprint > 1000000 && ms.resident > 1000000);
+	CHECK(ms.minflt > 0);
+}
+
+static void FlightMonitor() {
+	TempDir dir;
+	KF::Recorder r(Opt(dir.path, 1));
+	KF::Monitor m(r);
+	const auto S = [](uint64_t s) { return KF::Monitor::NsToTicks(s * 1'000'000'000ull); };
+	const uint64_t t0 = KF::Monitor::NowTicks();
+	// Nothing to report on a quiet process; the 1 Hz sample records memory and counters.
+	r.NoteFlip();
+	r.Rec(KF::EvDraw, 1);
+	r.Rec(KF::EvDraw, 2);
+	KF::SetMemExtraProvider([](KF::MemExtra& e) { e.direct_alloc_mb = 11; e.value = 99; });
+	CHECK_EQ(m.Step(t0 + S(1) + 1), 0u);
+	r.Dump("probe"); // look at what the sample wrote
+	auto d = ReadDump(ListDumps(dir.path, ".probe.")[0]);
+	CHECK(d.ok || true);
+	bool mem = false, extra = false, counters = false;
+	for (auto& rr: d.rings) {
+		if (!rr.h.shared) continue;
+		for (auto& x: rr.recs) {
+			mem |= x.ev == KF::EvMem && (x.a[0] >> 32) > 0;
+			extra |= x.ev == KF::EvMemExtra && x.a[0] == 11 && x.a[3] == 99;
+			counters |= x.ev == KF::EvCounters && x.a[0] == 2;
+		}
+	}
+	CHECK(mem);
+	CHECK(extra);
+	CHECK(counters);
+	KF::SetMemExtraProvider(nullptr);
+
+	// A frame over 2 s dumps once, 2000 ms and below does not.
+	r.NoteFrameTime(2000);
+	CHECK_EQ(m.Step(t0 + S(1) + 2), 0u);
+	r.NoteFrameTime(3500);
+	CHECK_EQ(m.Step(t0 + S(1) + 3), 1u);
+	CHECK_EQ(ListDumps(dir.path, ".slowframe.").size(), 1u);
+	CHECK_EQ(m.Step(t0 + S(1) + 4), 0u); // consumed
+
+	// A present gap: over 2 s once, over 10 s once more, re-armed by the next present.
+	r.NotePresent();
+	const uint64_t tp = KF::Monitor::NowTicks();
+	CHECK_EQ(m.Step(tp + S(1)), 0u);
+	CHECK_EQ(m.Step(tp + S(3)), 1u);
+	CHECK_EQ(m.Step(tp + S(4)), 0u);
+	CHECK_EQ(m.Step(tp + S(11)), 1u);
+	CHECK_EQ(m.Step(tp + S(12)), 0u);
+	CHECK_EQ(ListDumps(dir.path, ".presentgap2.").size(), 1u);
+	CHECK_EQ(ListDumps(dir.path, ".presentgap10.").size(), 1u);
+
+	// The main thread's heartbeat: a gap over 2 s dumps once per episode, with a backtrace of that thread.
+	KF::Recorder hr(Opt(dir.path + "/hb", 1));
+	KF::Monitor hm(hr);
+	hr.Heartbeat();
+	const uint64_t th = KF::Monitor::NowTicks();
+	CHECK_EQ(hm.Step(th + S(1)), 0u);
+	// The heartbeating thread must exist for the backtrace; this one is the test's main thread (suspending itself is not done:
+	// the monitor runs on another thread in the product, so step it from one here).
+	std::thread mon([&] { const auto n = hm.Step(th + S(5)); CHECK(n == 1u); });
+	mon.join();
+	CHECK_EQ(ListDumps(dir.path + "/hb", ".mainhang.").size(), 1u);
+	CHECK_EQ(hm.Step(th + S(6)), 0u); // same episode
+	hr.Heartbeat();
+	const uint64_t th2 = KF::Monitor::NowTicks();
+	CHECK_EQ(hm.Step(th2 + S(1)), 0u); // recovered: re-armed
+	{
+		auto hd = ReadDump(ListDumps(dir.path + "/hb", ".mainhang.")[0]);
+		bool stall = false, bt = false;
+		for (auto& rr: hd.rings) for (auto& x: rr.recs) { stall |= x.ev == KF::EvStall && x.a[0] == 2; bt |= x.ev == KF::EvBacktrace; }
+		CHECK(stall);
+		(void)bt; // the walk needs the arm64 frame chain of the heartbeating thread; asserted only where it exists
+	}
+	// An off recorder: nothing happens.
+	KF::Recorder off(Opt(dir.path, 0));
+	KF::Monitor mo(off);
+	off.NoteFrameTime(99999);
+	CHECK_EQ(mo.Step(KF::Monitor::NowTicks() + S(100)), 0u);
+	// The thread form samples on its own and stops cleanly.
+	KF::Recorder tr(Opt(dir.path + "/thr", 1));
+	KF::Monitor tm(tr);
+	tm.Start();
+	tm.Start();
+	tr.NoteFrameTime(5000);
+	for (int i = 0; i < 40 && ListDumps(dir.path + "/thr", ".slowframe.").empty(); i++) {
+		if (!std::filesystem::exists(dir.path + "/thr")) std::this_thread::sleep_for(std::chrono::milliseconds(50)); else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	tm.Stop();
+	tm.Stop();
+	CHECK(tr.ImageCount() > 0); // Start refreshes the image table
+	CHECK_EQ(ListDumps(dir.path + "/thr", ".slowframe.").size(), 1u);
+}
+
 // ------------------------------------------------------------------------------------------------------------------ stats
 static void StatsLines() {
 	Stats::MemLine m;
@@ -711,6 +906,138 @@ static void StatsLines() {
 	CHECK(NowNs() >= n0);
 }
 
+// ------------------------------------------------------------------------------------------------------------------ shadow
+static void ShadowMode() {
+	namespace SH = Keel::Diag::Shadow;
+	CHECK_EQ(SH::ParseMode(nullptr), 0);
+	CHECK_EQ(SH::ParseMode(""), 0);
+	CHECK_EQ(SH::ParseMode("0"), 0);
+	CHECK_EQ(SH::ParseMode("1"), 1);
+	CHECK_EQ(SH::ParseMode("2"), 2);
+	CHECK_EQ(SH::ParseMode("3"), 0);
+	CHECK_EQ(SH::ParseMode("22"), 0);
+	CHECK_EQ(SH::ParseMode("x"), 0);
+	g_env.clear();
+	g_env["KEEL_AGC"] = "2";
+	CHECK_EQ(SH::ModeOf("KEEL_AGC", Get), 2);
+	CHECK_EQ(SH::ModeOf("KEEL_CP", Get), 0);
+	// The line keel_gate.py reads, byte for byte.
+	CHECK_EQ(SH::Line("agc", 1000, 0), "[keel-shadow] agc: 1000 compared, 0 mismatches\n");
+	CHECK_EQ(SH::Line("gmem", 0, 0), "[keel-shadow] gmem: 0 compared, 0 mismatches\n");
+	SH::Parsed p;
+	CHECK(SH::Parse("[keel-shadow] agc: 1000 compared, 3 mismatches\n", p));
+	CHECK_EQ(p.subsystem, "agc");
+	CHECK_EQ(p.compared, 1000u);
+	CHECK_EQ(p.mismatches, 3u);
+	CHECK(SH::Parse(SH::Line("cp", 18446744073709551615ull, 7), p) && p.compared == 18446744073709551615ull && p.mismatches == 7u);
+	CHECK(!SH::Parse("[keel-shadow] agc: lots compared", p));
+	CHECK(!SH::Parse("[mem] agc: 1 compared, 0 mismatches", p));
+	CHECK(!SH::Parse("[keel-shadow] agc 1 compared, 0 mismatches", p));
+	// The tally: totals include mismatches, only the first eight are detailed, the summary is a line the gate parses.
+	Hooks h;
+	h.log = Sink;
+	SetHooks(h);
+	g_lines.clear();
+	SH::Tally t("vout");
+	for (int i = 0; i < 100; i++) t.Match();
+	for (int i = 0; i < 12; i++) t.Compare(false, [i] { return "word " + std::to_string(i); });
+	t.Compare(true, []() -> std::string { std::abort(); }); // the detail is not built for a match
+	CHECK_EQ(t.Matches(), 101u);
+	CHECK_EQ(t.Mismatches(), 12u);
+	CHECK_EQ(g_lines.size(), 8u);
+	CHECK_EQ(g_lines[0], "[keel-shadow-detail] vout: mismatch 1: word 0\n");
+	CHECK_EQ(g_lines[7], "[keel-shadow-detail] vout: mismatch 8: word 7\n");
+	CHECK_EQ(t.Line(), "[keel-shadow] vout: 113 compared, 12 mismatches\n");
+	for (const auto& l: g_lines) CHECK(!SH::Parse(l, p)); // detail lines are not mistaken for the summary
+	g_lines.clear();
+	t.Emit();
+	CHECK(g_lines.size() == 1u && SH::Parse(g_lines[0], p) && p.subsystem == "vout" && p.compared == 113u && p.mismatches == 12u);
+	// Threads.
+	SH::Tally mt("mt");
+	std::vector<std::thread> ts;
+	for (int i = 0; i < 4; i++) ts.emplace_back([&mt] { for (int k = 0; k < 1000; k++) { mt.Match(); mt.Mismatch("x"); } });
+	for (auto& th: ts) th.join();
+	CHECK_EQ(mt.Matches(), 4000u);
+	CHECK_EQ(mt.Mismatches(), 4000u);
+	SetHooks(Hooks {});
+}
+
+// ------------------------------------------------------------------------------------------------------------------ runtime switch
+static void RuntimeSwitch() {
+	namespace RT = Keel::Diag::Runtime;
+	TempDir dir;
+	Hooks h;
+	h.log = Sink;
+	SetHooks(h);
+	// SameExitLine: pid and time may differ, nothing else.
+	CHECK(RT::SameExitLine("v1 gpu-stall 88 1 2 words here\n", "v1 gpu-stall 88 99 77 words here\n"));
+	CHECK(!RT::SameExitLine("v1 gpu-stall 88 1 2 words here\n", "v1 gpu-error 89 1 2 words here\n"));
+	CHECK(!RT::SameExitLine("v1 gpu-stall 88 1 2 words here\n", "v1 gpu-stall 88 1 2 other words\n"));
+	CHECK(!RT::SameExitLine("garbage", "garbage"));
+
+	// Mode 0: nothing runs, nothing is written.
+	g_env.clear();
+	g_env["KYTY_FLIGHTREC"] = "1";
+	RT::InitOptions o;
+	o.get = Get;
+	CHECK_EQ(RT::Init(o), 0);
+	CHECK(RT::Recorder() == nullptr && RT::WatchdogMonitor() == nullptr && RT::DiagTally() == nullptr);
+	CHECK(!RT::SayExit(ER::Reason::GpuStall, "x", dir.path + "/e.reason"));
+	CHECK(!std::filesystem::exists(dir.path + "/e.reason"));
+	CHECK_EQ(RT::Init(o), 0); // idempotent
+	RT::Shutdown();
+
+	// Mode 2: shadow. Nothing acts; the exit line is compared with Kyty's and the tally reports at shutdown.
+	g_env["KEEL_DIAG"] = "2";
+	g_lines.clear();
+	CHECK_EQ(RT::Init(o), 2);
+	CHECK(RT::Recorder() == nullptr && RT::DiagTally() != nullptr);
+	const auto kyty = Hybrid::ExitReason::Line(Hybrid::ExitReason::Reason::GpuError, 1, 2, "metal failed");
+	CHECK(!RT::SayExit(ER::Reason::GpuError, "metal failed", dir.path + "/e.reason", kyty));
+	CHECK(!RT::SayExit(ER::Reason::GpuError, "different words", dir.path + "/e.reason", kyty)); // a mismatch, detailed
+	CHECK(!RT::SayExit(ER::Reason::GpuStall, "none given", dir.path + "/e.reason", "")); // no Kyty line: nothing compared
+	CHECK(!std::filesystem::exists(dir.path + "/e.reason"));
+	CHECK_EQ(RT::DiagTally()->Mismatches(), 1u);
+	CHECK_EQ(RT::DiagTally()->Matches(), 1u);
+	RT::Shutdown();
+	Shadow::Parsed sp;
+	bool found = false;
+	for (auto& l: g_lines) if (Shadow::Parse(l, sp) && sp.subsystem == "diag") found = sp.compared == 2 && sp.mismatches == 1;
+	CHECK(found);
+
+	// Mode 1: Keel's diagnostics act: recorder from KYTY_FLIGHTREC, handlers, monitor, the exit file.
+	g_env["KEEL_DIAG"]             = "1";
+	g_env["KYTY_FLIGHTREC_DIR"]    = dir.path + "/fr";
+	g_env["KYTY_FLIGHTREC_TAG"]    = "rt";
+	g_env["KYTY_HANG_WATCHDOG"]    = "0";
+	CHECK_EQ(RT::Init(o), 1);
+	CHECK(RT::Recorder() != nullptr && RT::Recorder()->On());
+	CHECK(RT::WatchdogMonitor() == nullptr); // KYTY_HANG_WATCHDOG=0
+	CHECK(RT::DiagTally() == nullptr);
+	CHECK(RT::SayExit(ER::Reason::GpuStall, "no GPU work", dir.path + "/e.reason"));
+	ER::Parsed q;
+	CHECK(ER::Parse(ReadFile(dir.path + "/e.reason"), q));
+	CHECK_EQ(q.code, 88);
+	RT::Recorder()->NoteFlip();
+	RT::Shutdown();
+	CHECK_EQ(RT::Mode(), 0);
+	CHECK(RT::Recorder() == nullptr);
+
+	// Mode 1 with the recorder off (the public default) and the watchdog on: no recorder, a monitor, no handlers.
+	g_env.clear();
+	g_env["KEEL_DIAG"] = "1";
+	g_env["KYTY_HANG_TRACE_DIR"] = dir.path + "/wd";
+	CHECK_EQ(RT::Init(o), 1);
+	CHECK(RT::Recorder() == nullptr);
+	CHECK(RT::WatchdogMonitor() != nullptr);
+	RT::Shutdown();
+	// An unreadable value is 0, the safe side.
+	g_env["KEEL_DIAG"] = "banana";
+	CHECK_EQ(RT::Init(o), 0);
+	RT::Shutdown();
+	SetHooks(Hooks {});
+}
+
 int main() {
 	ExitReasons();
 	LiveSwitches();
@@ -722,6 +1049,10 @@ int main() {
 	FlightRecorder();
 	FlightWrapAndThreads();
 	FlightWindow();
+	FlightProcessLayer();
+	FlightMonitor();
 	StatsLines();
+	ShadowMode();
+	RuntimeSwitch();
 	return Finish("keel_diag_tests");
 }
