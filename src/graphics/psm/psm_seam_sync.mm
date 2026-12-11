@@ -64,6 +64,7 @@
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_flush.h"
 #include "graphics/psm/psm_labels.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
@@ -132,13 +133,25 @@ CommandScheduler::CommandPool::~CommandPool() {}
 // (KYTY_FLUSH_DEFER, the front end's own hold) and goes when the GPU is down to its last buffer, or
 // with any other flush. Labels of the held tick wait for the same GPU work either way, so they do
 // not decline the hold (upstream's rule): m_priority_tick stays 0.
-// NPS5_PSM_LAZY_SUBMIT=<lead> (default 2, 0: every slice submits).
+// NPS5_PSM_LAZY_SUBMIT=<lead> (default 2, 0: every slice submits). NPS5_PSM_FLUSH_HOLD=<n> (off):
+// outside passes too, for every kind of flush but a flip's, while n are left (psm_flush.h).
 namespace {
 int64_t LazyLead() {
 	static const int64_t lead = Psm::EnvInt("NPS5_PSM_LAZY_SUBMIT", 2);
 	return lead;
 }
 uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
+
+Psm::FlushQuestion FlushState() {
+	static const int64_t word = Psm::EnvInt("NPS5_PSM_FLUSH_HOLD", 0);
+	Psm::FlushQuestion   q;
+	q.pass    = Psm::PassOpen();
+	q.flip    = Psm::Sync::FlipTick() == Psm::Sync::CurrentTick();
+	q.backlog = Psm::Sync::Backlog();
+	q.lazy    = LazyLead();
+	q.hold    = Psm::FlushHoldNow(word, Psm::GetCounters().presents.load(std::memory_order_relaxed));
+	return q;
+}
 } // namespace
 static CommandScheduler* g_guest_scheduler = nullptr;
 static bool              HasPendingLabels();
@@ -187,26 +200,20 @@ CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
 	Psm::DrainDraws();
-	if (LazyLead() > 0) {
-		const bool pass     = Psm::PassOpen();
-		const auto activity = Psm::Sync::Activity();
-		// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
-		const bool idle = m_flush_held && activity == g_held_activity;
-		if (pass && !idle) {
-			// A commit inside an open pass costs a store and a load of all its targets. Nothing
-			// blocks in a slice on what is recorded but not committed (GPU waits commit by
-			// themselves, flips were committed outside a pass), and a queue that waits for it
-			// reaches the idle loop.
+	const auto activity = Psm::Sync::Activity();
+	auto       question = FlushState();
+	// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
+	question.idle = m_flush_held && activity == g_held_activity;
+	switch (Psm::AskFlush(question)) {
+		case Psm::FlushAnswer::Hold:
 			m_flush_held    = true;
 			g_held_activity = activity;
 			Psm::Sync::NoteFlushHeld();
 			return;
-		}
-		// A pass is cut only when the GPU would run dry.
-		if (idle && Psm::Sync::Backlog() >= static_cast<uint64_t>(pass ? 1 : LazyLead())) {
+		case Psm::FlushAnswer::Wait:
 			Psm::Sync::WaitProgress(100); // new submissions may still join the recording
 			return;
-		}
+		case Psm::FlushAnswer::Commit: break;
 	}
 	m_flush_held = false;
 	(void)Psm::Sync::Flush(Psm::Sync::FlushCause::SliceEnd);
@@ -228,11 +235,8 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 void     CommandScheduler::WaitRecorded(uint64_t, bool) {}
 uint64_t CommandScheduler::Backlog() {
-	// The slice-end rule (hold while the GPU has work) and the release of a held flush ask this:
-	// a commit inside an open pass costs a store and a load of all its targets, so a slice that
-	// ends inside one always holds. Waits, flips and presents still commit.
-	const auto backlog = Psm::Sync::Backlog();
-	return LazyLead() > 0 && Psm::PassOpen() ? std::max<uint64_t>(backlog, 64) : backlog;
+	// The slice-end rule (hold while the GPU has work) and the release of a held flush ask this.
+	return Psm::BacklogFor(FlushState());
 }
 void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
 	Psm::DrainDraws();

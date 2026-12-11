@@ -4,6 +4,7 @@
 #include "psm_test.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flush.h"
 #include "graphics/psm/psm_stage.h"
 
 #include <chrono>
@@ -179,6 +180,47 @@ PSM_TEST(stage_stops_with_work_left) {
 		q.Drain();
 	}
 	PSM_EQ(c.runs, 5);
+}
+
+namespace Flush = Libs::Graphics::Psm;
+using Flush::FlushAnswer;
+
+PSM_TEST(flush_as_before_without_the_word) {
+	for (uint64_t backlog = 0; backlog < 5; backlog++) {
+		Flush::FlushQuestion q;
+		q.backlog = backlog;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
+		PSM_EQ(Flush::BacklogFor(q), backlog);
+		q.idle = true;
+		PSM_CHECK(Flush::AskFlush(q) == (backlog >= 2 ? FlushAnswer::Wait : FlushAnswer::Commit));
+		q.pass = true;
+		PSM_CHECK(Flush::AskFlush(q) == (backlog >= 1 ? FlushAnswer::Wait : FlushAnswer::Commit));
+		q.idle = false;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Hold);
+		PSM_EQ(Flush::BacklogFor(q), uint64_t {64});
+		q.lazy = 0;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
+		PSM_EQ(Flush::BacklogFor(q), backlog);
+	}
+}
+
+PSM_TEST(flush_holds_outside_passes_while_the_gpu_has_work) {
+	Flush::FlushQuestion q;
+	q.hold = 3;
+	for (uint64_t backlog = 0; backlog < 6; backlog++) {
+		q.backlog = backlog;
+		q.flip    = false;
+		PSM_CHECK(Flush::AskFlush(q) == (backlog >= 3 ? FlushAnswer::Hold : FlushAnswer::Commit));
+		// A held recording goes as soon as a flush would: the front end lets it go at 1 or less.
+		PSM_EQ(Flush::BacklogFor(q) > 1, backlog >= 3);
+		q.flip = true;
+		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
+	}
+	PSM_EQ(Flush::FlushHoldNow(3, 250), int64_t {3});
+	PSM_EQ(Flush::FlushHoldNow(0, 250), int64_t {0});
+	PSM_EQ(Flush::FlushHoldNow(-3, 199), int64_t {0});
+	PSM_EQ(Flush::FlushHoldNow(-3, 200), int64_t {3});
+	PSM_EQ(Flush::FlushHoldNow(-3, 400), int64_t {0});
 }
 
 PSM_TEST_MAIN()

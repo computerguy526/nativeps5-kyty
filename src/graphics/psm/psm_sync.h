@@ -213,6 +213,8 @@ struct Stats {
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
+void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
+[[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
 // "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
 // Returns the number of characters written (NUL-terminated).
 int FormatStats(char* out, int size);
