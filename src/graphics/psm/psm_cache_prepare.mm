@@ -19,11 +19,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mach/mach.h>
 #include <map>
 #include <mutex>
 #include <pthread.h>
+#include <QuartzCore/QuartzCore.h>
 #include <span>
 #include <string>
 #include <thread>
@@ -54,6 +56,7 @@ struct State {
 	std::atomic<size_t>     total {0}, done {0}, built {0};
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
+	std::atomic<uint64_t>   gave_up_ms {0}; // the first draw went on before the prepare was done (CACurrentMediaTime ms); 0: no
 	std::chrono::steady_clock::time_point begin;
 	uint64_t                              begin_footprint = 0;
 	Hold                    hold = Hold::None; // (fixed while running: these four)
@@ -551,11 +554,13 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		const auto most = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
 		Jobs::ThePool().Boost(std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u));
 	}
-	// What the scene the game starts in uses comes first, and the first draw waits for that only.
+	// What the scene the game starts in uses comes first, and the first draw waits for that only. On a first start with a
+	// list (this Mac has not built it: no <title>.prepared), the first draw waits for all of it, the journal's too.
 	auto       items = PrepareOrder(s.records, StoredTextBytes);
 	const auto scene = FirstScene(s.records);
+	const bool all   = Env("NPS5_PSM_PREPARE_ALL", 0) != 0 || (s.hold == Hold::All && !std::filesystem::exists(TitleFile(".prepared")));
 	const auto rest  = std::ranges::stable_partition(items, [&](const Records::Item& item) {
-		return Env("NPS5_PSM_PREPARE_ALL", 0) != 0 || UsedIn(s.records, item, scene);
+		return all || UsedIn(s.records, item, scene);
 	});
 	Add(s.records, {items.begin(), rest.begin()}, Tier::First);
 	Add(s.records, {rest.begin(), rest.end()}, Tier::Rest);
@@ -597,10 +602,17 @@ bool WaitPrepared(int64_t wait_ms) {
 		return true;
 	}
 	if (wait_ms < 0) {
-		wait_ms = PrepareRun() ? 24ll * 3600 * 1000 : Env("NPS5_PSM_PREPARE_WAIT_S", s.hold != Hold::None ? 900 : 60) * 1000;
+		// (a list on the slowest Mac: about 30 minutes)
+		wait_ms = PrepareRun() ? 24ll * 3600 * 1000 : Env("NPS5_PSM_PREPARE_WAIT_S", s.hold != Hold::None ? 3600 : 60) * 1000;
 	}
 	std::unique_lock lock(s.mutex);
-	return s.changed.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return !s.first.load(); });
+	const bool done = s.changed.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return !s.first.load(); });
+	if (!done) {
+		s.gave_up_ms = std::max<uint64_t>(1, static_cast<uint64_t>(CACurrentMediaTime() * 1000.0));
+		std::fprintf(stderr, "[psm] cache: the first draw waited %lld s, its limit (NPS5_PSM_PREPARE_WAIT_S): the game goes on, the rest is built behind it\n",
+		             static_cast<long long>(wait_ms / 1000));
+	}
+	return done;
 }
 
 bool WaitListed(int64_t wait_ms) {
@@ -658,6 +670,10 @@ bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all) {
 	fill(first, s.first_done, s.first_kinds);
 	fill(all, s.kinds_done, s.kinds);
 	return s.running.load();
+}
+
+uint64_t PrepareGaveUpMs() {
+	return S().gave_up_ms.load(std::memory_order_relaxed);
 }
 
 bool PrepareProgress(uint64_t& done, uint64_t& total) {
