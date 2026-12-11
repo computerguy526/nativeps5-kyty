@@ -5,7 +5,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 OUT=${PSM_TEST_OUT:-${TMPDIR:-/tmp}/psm-tests}; mkdir -p "$OUT"
-INC=(-I"$ROOT/src/graphics/psm/shadow" -I"$ROOT/src/compat/arm64" -I"$ROOT/src" -I"$HERE")
+INC=(-I"$ROOT/src/keel/include" -I"$ROOT/src/graphics/psm/shadow" -I"$ROOT/src/compat/arm64" -I"$ROOT/src" -I"$HERE")
 for d in ${PSM_TEST_INC:-}; do INC+=(-I"$d"); done
 FW=(-framework Foundation -framework Metal -framework QuartzCore -framework Cocoa)
 # GPU tests wait while a timed run owns the machine (exit 4 + reason; FORCE=1 overrides)

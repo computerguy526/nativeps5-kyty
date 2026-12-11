@@ -130,6 +130,10 @@ void Tick() {
 	bool       running = PrepareWork(first, all);
 	uint64_t   done = 0, total = 0;
 	bool       preparing  = PrepareProgress(done, total);
+	// The prepare's limit was reached: the game goes on. The middle says so for a while, then the box has the rest.
+	const auto gave_up    = PrepareGaveUpMs();
+	const bool notice     = preparing && Eta::GaveUpNotice(gave_up, now_ms);
+	preparing             = preparing && (gave_up == 0 || notice);
 	bool       picture    = GetCounters().presents.load(std::memory_order_relaxed) != 0;
 	const bool waits      = c.rule.Tick(Jobs::TheWaits().TotalNs()) && !preparing;
 	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, then 20 s of it behind the game for the box.
@@ -203,7 +207,8 @@ void Tick() {
 		c.title.string = @"PREPARING SHADERS";
 		c.counts.string = total == 0 ? @"READING THE GAME'S SHADERS" : [NSString stringWithFormat:@"%llu / %llu", done, total];
 		c.percent.string = [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))];
-		c.left.string    = Left(c, now_ms, first, false);
+		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY"
+		                          : Left(c, now_ms, first, false);
 	} else {
 		// What is built behind the game; where only a wait is known, how many were built since (the bar runs round).
 		const bool    known = preparing || background;

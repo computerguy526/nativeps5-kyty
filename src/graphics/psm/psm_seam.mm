@@ -54,6 +54,10 @@
 #undef private
 #undef protected
 
+#if defined(KEEL_GPU)
+#include "keel/front_convert.h"
+#include "keel/render.h"
+#endif
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
@@ -146,6 +150,16 @@ constinit thread_local Site* t_site  = nullptr;
 constinit thread_local Site* t_scope = nullptr;
 } // namespace GpuOpProfiler::Detail
 
+#if defined(KEEL_GPU)
+namespace {
+// KEEL_GPU: the front end reaches the renderer through keel/render.h (psm_keel.mm fills the table).
+Keel::Regs KeelRegs(Libs::Graphics::CommandBuffer& buffer) {
+	return Keel::Regs {buffer.m_registers, buffer.m_user_config, buffer.m_shaders};
+}
+const Keel::Renderer& KR() { return *Keel::Current(); }
+} // namespace
+#endif
+
 // ---- RenderExecutor: draws and dispatches -------------------------------------------------------------
 namespace {
 struct EncodeTimer {
@@ -154,7 +168,11 @@ struct EncodeTimer {
 };
 } // namespace
 
-void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexArgs& args) {
+void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args) {
+#if defined(KEEL_GPU)
+	KR().draw_index(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawIndex(args, DrawOffsetSource::IndirectArgs));
+	return;
+#endif
 	Psm::DrawArgs draw {};
 	draw.kind              = Psm::DrawArgs::Kind::Indexed;
 	draw.index_count       = args.index_count;
@@ -169,7 +187,11 @@ void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexA
 	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
 }
 
-void RenderExecutor::DrawAuto(uint64_t, CommandBuffer& buffer, const DrawAutoArgs& args) {
+void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
+#if defined(KEEL_GPU)
+	KR().draw_auto(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawAuto(args, DrawOffsetSource::IndirectArgs));
+	return;
+#endif
 	Psm::DrawArgs draw {};
 	draw.kind              = Psm::DrawArgs::Kind::Auto;
 	draw.index_count       = args.vertex_count;
@@ -182,8 +204,11 @@ void RenderExecutor::DrawAuto(uint64_t, CommandBuffer& buffer, const DrawAutoArg
 	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
 }
 
-bool RenderExecutor::DrawIndirectNative(uint64_t, CommandBuffer& buffer,
+bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffer,
                                         const DrawIndirectSource& source) {
+#if defined(KEEL_GPU)
+	return KR().draw_indirect(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawIndirect(source));
+#endif
 	static const bool native = Psm::EnvBool("NPS5_PSM_NATIVE_INDIRECT", true);
 	if (!native) {
 		return false;
@@ -204,6 +229,10 @@ bool RenderExecutor::DrawIndirectNative(uint64_t, CommandBuffer& buffer,
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t x,
                                     uint32_t y, uint32_t z, uint32_t mode, bool async_compute) {
 	EncodeTimer                 timer;
+#if defined(KEEL_GPU)
+	KR().dispatch(submit_id, KeelRegs(buffer), Keel::Front::MakeDispatchDirect(x, y, z, mode, async_compute));
+	return;
+#endif
 	Psm::Compute::DispatchArgs args {};
 	args.groups[0] = x;
 	args.groups[1] = y;
@@ -217,6 +246,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, u
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                       uint64_t args_addr, uint32_t mode, bool async_compute) {
 	EncodeTimer                 timer;
+#if defined(KEEL_GPU)
+	KR().dispatch(submit_id, KeelRegs(buffer), Keel::Front::MakeDispatchIndirect(args_addr, mode, async_compute));
+	return;
+#endif
 	Psm::Compute::DispatchArgs args {};
 	args.mode      = mode;
 	args.indirect  = args_addr;
@@ -262,44 +295,80 @@ void RenderContext::ShutdownGpu() {
 		m_gpu->Shutdown();
 		m_gpu.reset();
 	}
+#if defined(KEEL_GPU)
+	KR().shutdown();
+#else
 	Psm::ShutdownDevice();
+#endif
 }
 GuestGpu&                 RenderContext::GetGpu() const { return *m_gpu; }
 VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const { return *m_video_out; }
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+#if defined(KEEL_GPU)
+	return KR().handle_fault(fault_vaddr, access == PageFaultAccess::Write);
+#else
 	return Psm::Memory::HandleFault(fault_vaddr, access == PageFaultAccess::Write);
+#endif
 }
 bool RenderContext::IsStoreInPlaceCandidate(uint64_t) noexcept { return false; }
 bool RenderContext::TryStoreInPlace(uint64_t, uint64_t, uint64_t, const void*, uint64_t) noexcept {
 	return false;
 }
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+#if defined(KEEL_GPU)
+	return KR().is_mapped(vaddr, size);
+#else
 	return Psm::Memory::IsMapped(vaddr, size);
+#endif
 }
 bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().on_cpu_read(vaddr, size);
+#else
 	(void)Psm::Sync::OnCpuRead(vaddr, size);
+#endif
 	return true;
 }
 std::string RenderContext::DescribeGpuBackingForRead(uint64_t, uint64_t) { return "psm"; }
 void        RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	KR().on_map(vaddr, size);
+#else
 	Psm::Memory::OnMap(vaddr, size);
+#endif
 }
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	KR().on_unmap(vaddr, size);
+#else
 	Psm::TextureUnmap(vaddr, size);
 	Psm::Memory::OnUnmap(vaddr, size);
+#endif
 }
 void RenderContext::RunGarbageCollector() {}
 void RenderContext::NoteGuestProtection(uint64_t, uint64_t, bool, bool) noexcept {}
@@ -364,7 +433,9 @@ Presenter::~Presenter() = default;
 
 // Recording (GPU) thread, at the flip packet: the frame is shown right here.
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool hdr, bool) {
+#if !defined(KEEL_GPU)
 	Psm::Sync::NoteFlip();
+#endif
 	auto& frame   = m_impl->Take();
 	frame.address = info.data.address;
 	frame.width   = info.extent.width;
@@ -374,12 +445,17 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	frame.blank   = false;
 	const bool swap = info.pixel_format == vk::Format::eB8G8R8A8Srgb ||
 	                  info.pixel_format == vk::Format::eA2R10G10B10UnormPack32 || info.bgra16;
+#if defined(KEEL_GPU)
+	// Psm::Sync::NoteFlip before the present and again when it committed the frame: ApiPresent (psm_keel.mm).
+	KR().present(Keel::PresentInfo {frame.address, frame.width, frame.height, frame.pitch, frame.format, swap, hdr});
+#else
 	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format,
 	                        swap, hdr);
 	// That committed the frame: the tick that will tell the game of the flip is the one after it.
 	if (Psm::Sync::FlipNow()) {
 		Psm::Sync::NoteFlip();
 	}
+#endif
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }

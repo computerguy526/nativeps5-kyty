@@ -9,7 +9,7 @@
 //   <cache dir>/store/            compiled results, all titles'
 //   NPS5_PSM_PREPARE=0            nothing is built ahead
 //   NPS5_PSM_PREPARE_THREADS=<n>  (default: the performance cores - 2)
-//   NPS5_PSM_PREPARE_WAIT_S=<n>   the first draw waits this long for it at most (default 60; with a list 900)
+//   NPS5_PSM_PREPARE_WAIT_S=<n>   the first draw waits this long for it at most (default 60; with a list 3600)
 //   NPS5_PSM_PREPARE_HOLD=<how>   how much of a list (NPS5_PSM_LIST) it waits for, while this Mac has not built
 //                                 it all once: "all" (default), "scene" (the scene the game starts in; all of a
 //                                 list that names none) or "none"; the rest is built beside the game, what the
