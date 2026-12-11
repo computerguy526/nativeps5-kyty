@@ -18,15 +18,14 @@ struct HoldTracker {
 
 	[[nodiscard]] bool Idle(uint64_t activity) const noexcept { return held && activity == held_activity; }
 	// `activity` is the value Idle() was asked with (read before the answer).
-	void OnAnswer(Keel::FlushAnswer answer, uint64_t activity) noexcept {
-		switch (answer) {
-			case Keel::FlushAnswer::Hold:
-				held          = true;
-				held_activity = activity;
-				break;
-			case Keel::FlushAnswer::Commit: held = false; break;
-			case Keel::FlushAnswer::Wait: break; // still held (or never held): unchanged
-		}
+	template <class Answer> // Keel::FlushAnswer or psm's (same names)
+	void OnAnswer(Answer answer, uint64_t activity) noexcept {
+		if (answer == Answer::Hold) {
+			held          = true;
+			held_activity = activity;
+		} else if (answer == Answer::Commit) {
+			held = false;
+		} // Wait: still held (or never held): unchanged
 	}
 	// FlushAndWait / Finish / Hold paths of the scheduler.
 	void Release() noexcept { held = false; }
