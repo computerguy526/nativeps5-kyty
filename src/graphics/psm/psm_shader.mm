@@ -4,6 +4,7 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_settings.h"
 
 #import <Foundation/Foundation.h>
 
@@ -28,6 +29,7 @@
 //                                where asked for, 64 short denormal flush, 128 page groups, 256 fast sines,
 //                                512 fast roots, 1024 a budget per loop nest, 2048 node test called (psm_spirv.h)
 //   NPS5_PSM_LOOP_BUDGET=<n>     loop iterations of a vertex/pixel invocation (default 4096)
+//   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
 
@@ -158,7 +160,8 @@ void SaveText(const ShaderModule& m, const std::string& msl, const ShaderReflect
 // What a text depends on besides the guest shader and its SPIR-V: the converter and our options.
 uint64_t TextAbi(uint32_t flags) {
 	auto& s = S();
-	return Mix(Mix(ConverterVersion(flags), flags), s.budget);
+	const auto abi = Mix(Mix(ConverterVersion(flags), flags), s.budget);
+	return (flags & ShaderFlagRayLimit) != 0 ? Mix(abi, RayNodeLimit()) : abi;
 }
 
 // The module key of a record: the guest's identity alone, unless a caller asks for a variant the
@@ -348,6 +351,7 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
 	s.budget    = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
 	SetGraphicsLoopBudget(s.budget);
+	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES"), std::getenv("KYTY_RT_BUDGET_GUARD")));
 	s.opt = (static_cast<uint32_t>(Env("NPS5_PSM_SHADER_OPT", ShaderOptDefault)) & ShaderOptMask) << ShaderOptShift;
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
@@ -406,6 +410,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));
 	if (s.budget != 0) key = Mix(key, s.budget);
+	if ((flags & ShaderFlagRayLimit) != 0) key = Mix(key, RayNodeLimit());
 	Cache::ShaderRecord record;
 	if (guest_key != 0) {
 		record = {guest_key, guest_hash, static_cast<uint32_t>(stage), Cache::VariantOf(asked), missing_inputs};

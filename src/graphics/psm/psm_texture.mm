@@ -756,10 +756,10 @@ void LogUpload(const Surface& s, const char* why) {
 
 // A GPU-written surface that shares its first or last 16 KiB page with other memory (a small lookup table). Writes are
 // seen by the page: one next to it looks like one of its own, and its guest bytes, which the GPU never wrote, would
-// replace what it holds. NPS5_PSM_KEEP_SMALL=1; off, they do.
+// replace what it holds. NPS5_PSM_KEEP_SMALL=0: they do.
 constexpr uint64_t KeptBytes = 64u * 1024u;
 bool SharesPages(const Surface& s) {
-	static const bool on = EnvBool("NPS5_PSM_KEEP_SMALL", false); // until a game has shown it
+	static const bool on = EnvBool("NPS5_PSM_KEEP_SMALL", true);
 	return on && s.size <= KeptBytes && ((s.address | (s.address + s.size)) & 0x3fffu) != 0;
 }
 // Never 0.

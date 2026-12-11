@@ -63,6 +63,22 @@ inline constexpr int64_t NoFixedWait = INT64_MIN;
 	return IsSet(image_copy) && std::strcmp(image_copy, "0") != 0;
 }
 
+// Ray kernels over a hierarchy that is not valid (a level that still streams): every ray runs to the recompiler's
+// budget (KYTY_RT_NODE_BUDGET, 8192 nodes), seconds in all. Where the profile has KYTY_RT_BUDGET_GUARD=1:
+//   RayGuard (NPS5_PSM_RT_GUARD):  ray kernels are left out for a while once rays ran out of their budget
+//   RayNodes (NPS5_PSM_RAY_NODES): and the budget is 1024 nodes, four times a valid walk's (0: the recompiler's)
+[[nodiscard]] inline bool RayGuard(const char* psm, const char* profile) {
+	return On(psm, On(profile, false));
+}
+[[nodiscard]] inline uint32_t RayNodes(const char* psm, const char* profile) {
+	constexpr int64_t Most = 1 << 16;
+	if (IsSet(psm)) {
+		const auto nodes = std::strtoll(psm, nullptr, 0);
+		return nodes < 0 ? 0u : static_cast<uint32_t>(nodes > Most ? Most : nodes);
+	}
+	return On(profile, false) ? 1024u : 0u;
+}
+
 // The guest memory a stage reads through pointers that goes into the page table before it runs
 // (Memory::BackPointer), in bytes behind each base, 0: none. Without it the first read of a page
 // nothing used yet gives 0: for a few frames, or for good in what a program that runs once makes

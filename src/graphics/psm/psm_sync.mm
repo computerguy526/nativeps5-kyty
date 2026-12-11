@@ -1367,7 +1367,7 @@ QueryQueue& Queries() {
 	return *queue;
 }
 bool OrdersQueries() {
-	static const bool on = EnvBool("NPS5_PSM_QUERY_ORDER", false);
+	static const bool on = EnvBool("NPS5_PSM_QUERY_ORDER", true);
 	return on;
 }
 constexpr uint64_t QuerySmallWrite = 4096;

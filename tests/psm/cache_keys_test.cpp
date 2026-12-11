@@ -114,7 +114,8 @@ PSM_TEST(our_options_are_not_in_a_record) {
 		PSM_EQ(VariantOf(flag), 0u);
 		PSM_EQ(VariantOf(flag | ShaderFlagRectList), uint32_t(VariantRectList));
 	}
-	for (const uint32_t flag: {uint32_t(ShaderFlagFixupClipSpace), uint32_t(ShaderFlagFlipY), uint32_t(ShaderFlagRectList)}) {
+	for (const uint32_t flag: {uint32_t(ShaderFlagFixupClipSpace), uint32_t(ShaderFlagFlipY), uint32_t(ShaderFlagRectList),
+	                           uint32_t(ShaderFlagRayLimit)}) {
 		PSM_CHECK(VariantOf(flag) != 0);
 		PSM_EQ(FlagsOf(VariantOf(flag)), flag);
 	}

@@ -32,6 +32,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -129,10 +130,15 @@ struct Kernel {
 	Jobs::Handle               job;
 };
 
+// The ShaderFlags of a program's kernel.
+uint32_t RayFlags(const Program& program) {
+	return program.info.info.uses_bvh && RayNodeLimit() != 0 ? ShaderFlagRayLimit : ShaderFlagNone;
+}
+
 // On a building thread.
 void BuildKernel(Kernel& kernel, const Program& program) {
 	@autoreleasepool {
-		auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+		auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, RayFlags(program),
 		                               /*wait=*/true, 0, program.info.shader_hash, program.guest_key);
 		Pipeline pipeline;
 		if (module->state.load(std::memory_order_acquire) == ShaderState::Ready && module->function != nil) {
@@ -167,7 +173,7 @@ Kernel& AskKernel(const Program& program) {
 	slot         = std::make_unique<Kernel>();
 	auto& kernel = *slot;
 	// (Its record goes to the journal now, whatever happens to the build.)
-	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, ShaderFlagNone,
+	auto* module = GetShaderModule(program.spirv, ShaderType::Compute, program.id, RayFlags(program),
 	                               /*wait=*/false, 0, program.info.shader_hash, program.guest_key);
 	bool  ready  = false;
 	if (program.guest_key != 0 && module->state.load(std::memory_order_acquire) == ShaderState::Ready) {
@@ -556,11 +562,11 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 
 DispatchHook g_dispatch_hook = nullptr;
 
-// NPS5_PSM_RT_GUARD=1 (off): the shipped renderer's guard (rtSession.h, KYTY_RT_BUDGET_GUARD): a ray kernel over a
-// hierarchy that is not valid runs every ray to the node budget (KYTY_RT_NODE_BUDGET), seconds in all. Once their
-// count in GDS jumps, ray kernels are left out for a while. The first such dispatch it cannot help.
+// The shipped renderer's guard (rtSession.h, KYTY_RT_BUDGET_GUARD): a ray kernel over a hierarchy that is not valid
+// runs every ray to the node budget. Once their count in GDS jumps, ray kernels are left out for a while. The first
+// such dispatch it cannot help: RayFlags' budget bounds that one.
 bool HoldsRays() {
-	static const bool on = EnvBool("NPS5_PSM_RT_GUARD", false);
+	static const bool on = Settings::RayGuard(std::getenv("NPS5_PSM_RT_GUARD"), std::getenv("KYTY_RT_BUDGET_GUARD"));
 	if (!on) {
 		return false;
 	}

@@ -147,7 +147,7 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 // An occlusion query's counters (EVENT_WRITE ZPASS_DONE), which are answered without the GPU: `value` into 16 qwords 16
 // bytes apart. True: recorded on the GPU timeline, because a recorded write covers that memory (the game's own clear of
 // the query, which would come after a write by the CPU and make everything invisible). False: the caller writes them.
-// NPS5_PSM_QUERY_ORDER=1 (off): otherwise always false.
+// NPS5_PSM_QUERY_ORDER=0: always false.
 [[nodiscard]] bool QueryResult(uint64_t address, uint64_t value);
 // The answers recorded so far, before what follows may read them: a dispatch, a label, the end of the command buffer.
 void FlushQueryResults();

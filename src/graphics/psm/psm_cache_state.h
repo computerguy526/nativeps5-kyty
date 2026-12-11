@@ -187,12 +187,14 @@ void VisitState(const PipelineKey& key, Fn&& visit) {
 [[nodiscard]] inline uint32_t VariantOf(uint32_t shader_flags) {
 	return ((shader_flags & ShaderFlagFixupClipSpace) != 0 ? VariantFixupClip : 0u) |
 	       ((shader_flags & ShaderFlagFlipY) != 0 ? VariantFlipY : 0u) |
-	       ((shader_flags & ShaderFlagRectList) != 0 ? VariantRectList : 0u);
+	       ((shader_flags & ShaderFlagRectList) != 0 ? VariantRectList : 0u) |
+	       ((shader_flags & ShaderFlagRayLimit) != 0 ? VariantRayLimit : 0u);
 }
 [[nodiscard]] inline uint32_t FlagsOf(uint32_t variant) {
 	return ((variant & VariantFixupClip) != 0 ? ShaderFlagFixupClipSpace : 0u) |
 	       ((variant & VariantFlipY) != 0 ? ShaderFlagFlipY : 0u) |
-	       ((variant & VariantRectList) != 0 ? ShaderFlagRectList : 0u);
+	       ((variant & VariantRectList) != 0 ? ShaderFlagRectList : 0u) |
+	       ((variant & VariantRayLimit) != 0 ? ShaderFlagRayLimit : 0u);
 }
 
 } // namespace Libs::Graphics::Psm::Cache

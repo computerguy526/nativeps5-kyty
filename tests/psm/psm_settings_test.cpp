@@ -92,6 +92,18 @@ PSM_TEST(pointer_table_bases) {
 	          (std::vector<uint64_t> {0x100010000ull, 0x200020000ull}));
 }
 
+PSM_TEST(ray_guard_where_the_profile_has_it) {
+	PSM_CHECK(!RayGuard(nullptr, nullptr) && !RayGuard("", "0") && !RayGuard("0", "1"));
+	PSM_CHECK(RayGuard(nullptr, "1") && RayGuard("1", nullptr) && RayGuard("1", "0"));
+	PSM_EQ(RayNodes(nullptr, nullptr), 0u);
+	PSM_EQ(RayNodes(nullptr, "0"), 0u);
+	PSM_EQ(RayNodes(nullptr, "1"), 1024u);
+	PSM_EQ(RayNodes("0", "1"), 0u);
+	PSM_EQ(RayNodes("512", nullptr), 512u);
+	PSM_EQ(RayNodes("-1", "1"), 0u);
+	PSM_EQ(RayNodes("99999999", "1"), 65536u);
+}
+
 PSM_TEST(fast_sets_what_nobody_set) {
 	std::map<std::string, std::string> env;
 	const auto get = [&](const char* name) -> const char* {

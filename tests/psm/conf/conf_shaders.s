@@ -975,3 +975,30 @@
 	v_mov_b32_e32 v3, 0
 	buffer_atomic_umax_x2 v[1:2], v3, s[0:3], 0 idxen
 	s_endpgm
+
+//@ cs_rays   s[0:3] hierarchy V#, s[4:7] V# dst (stride 4), s8 root node pointer, s9 group id (64 threads): a ray from (-4, -4, -4) along (1, 1, 1) goes from node to first child until there is none (-1); dst[i] = the nodes it tested
+	s_lshl_b32 s10, s9, 6
+	v_add_nc_u32_e32 v1, s10, v0
+	v_mov_b32_e32 v2, 0
+	v_mov_b32_e32 v20, s8
+	v_mov_b32_e32 v21, 0x7f7fffff
+	v_mov_b32_e32 v22, -4.0
+	v_mov_b32_e32 v23, -4.0
+	v_mov_b32_e32 v24, -4.0
+	v_mov_b32_e32 v25, 1.0
+	v_mov_b32_e32 v26, 1.0
+	v_mov_b32_e32 v27, 1.0
+	v_mov_b32_e32 v28, 1.0
+	v_mov_b32_e32 v29, 1.0
+	v_mov_b32_e32 v30, 1.0
+	s_mov_b64 s[12:13], exec
+.Lray:
+	image_bvh_intersect_ray v[16:19], v[20:30], s[0:3]
+	v_add_nc_u32_e32 v2, 1, v2
+	v_mov_b32_e32 v20, v16
+	v_cmp_ne_u32_e32 vcc, -1, v16
+	s_and_b64 exec, exec, vcc
+	s_cbranch_execnz .Lray
+	s_mov_b64 exec, s[12:13]
+	buffer_store_dword v2, v1, s[4:7], 0 idxen
+	s_endpgm
