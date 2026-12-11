@@ -91,6 +91,21 @@ static const uint32_t* ReadIndirectRegisterPairs(Front& cp, Front::Space space, 
 	return pairs;
 }
 
+// The start-instance / base-vertex SGPR ids live with the GS user SGPRs; a write that changes nothing does not dirty the group (the
+// draw handlers reset both on every direct draw).
+static void FrontSetStartInstance(Front& cp, int32_t id) {
+	if (cp.GetShCtx().GetVs().start_instance_user_sgpr == id) return;
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs);
+	cp.GetShCtx().SetStartInstanceUserSgpr(id);
+}
+static void FrontSetIndirectVertexBase(Front& cp, bool indirect, int32_t base_vertex_sgpr) {
+	const auto& vs = cp.GetShCtx().GetVs();
+	const int32_t want = indirect ? base_vertex_sgpr : -1;
+	if (vs.indirect_vertex_base == indirect && vs.base_vertex_user_sgpr == want) return;
+	cp.MarkGroups(uint64_t {1} << kGroupUdGs);
+	cp.GetShCtx().SetIndirectVertexBase(indirect, base_vertex_sgpr);
+}
+
 #define CountFrameWork(...) ((void)0) // Kyty frame counters: not part of keel front
 
 static HW::BlendControl DecodeBlendControl(uint32_t value) {
@@ -1639,17 +1654,15 @@ static void SetIndirectVertexBase(Front& cp, uint32_t base_vertex_location) {
 		return;
 	}
 	const auto id = base_vertex_location - Pm4::SPI_SHADER_USER_DATA_GS_0;
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetIndirectVertexBase(true, id < 32u ? static_cast<int32_t>(id) : -1);
+	FrontSetIndirectVertexBase(cp, true, id < 32u ? static_cast<int32_t>(id) : -1);
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 	// Ported from chenxiao07/KytyPS5 3b351932d: only an indirect draw has the CP write a start
 	// instance (START_INST_LOC); the vertex shader is translated for it.
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
-	cp.GetShCtx().SetIndirectVertexBase(false, -1);
+	FrontSetStartInstance(cp, -1);
+	FrontSetIndirectVertexBase(cp, false, -1);
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0042700);
 
@@ -1672,9 +1685,8 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 // index count and the draw initiator.
 KYTY_CP_OP_PARSER(CpOpDrawIndexMultiInst) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
-	cp.GetShCtx().SetIndirectVertexBase(false, -1);
+	FrontSetStartInstance(cp, -1);
+	FrontSetIndirectVertexBase(cp, false, -1);
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0073a00);
 
@@ -1708,8 +1720,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	const auto draw_initiator = buffer[3];
 	const bool indexed        = (cmd_id == 0xc0032500);
 	// START_INST_LOC: the SH register the CP writes the arguments' start instance into.
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(cp, buffer[2] & 0xffffu));
+	FrontSetStartInstance(cp, GsUserSgprAt(cp, buffer[2] & 0xffffu));
 	SetIndirectVertexBase(cp, buffer[1] & 0xffffu);
 	// The native indexed packet enables the high-half first-index destination in word 3.
 	const IndirectDrawRegisters registers {
@@ -1750,8 +1761,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0082c00 && cmd_id != 0xc0083800);
 
 	const auto data_offset        = buffer[0];
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(GsUserSgprAt(cp, buffer[2] & 0xffffu));
+	FrontSetStartInstance(cp, GsUserSgprAt(cp, buffer[2] & 0xffffu));
 	SetIndirectVertexBase(cp, buffer[1] & 0xffffu);
 	const auto count_indirect     = (buffer[3] >> 30u) & 0x1u;
 	const auto max_count_or_count = buffer[4];
@@ -1784,9 +1794,8 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0033500);
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
-	cp.GetShCtx().SetIndirectVertexBase(false, -1);
+	FrontSetStartInstance(cp, -1);
+	FrontSetIndirectVertexBase(cp, false, -1);
 
 	uint32_t max_index_size = buffer[0];
 	uint32_t index_offset   = buffer[1];
@@ -1805,9 +1814,8 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
 	KYTY_PROFILER_DETAIL_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0012d00);
-	cp.MarkGroups(uint64_t {1} << kGroupUdGs); // start-instance / base-vertex SGPR ids live with the GS user SGPRs
-	cp.GetShCtx().SetStartInstanceUserSgpr(-1);
-	cp.GetShCtx().SetIndirectVertexBase(false, -1);
+	FrontSetStartInstance(cp, -1);
+	FrontSetIndirectVertexBase(cp, false, -1);
 
 	uint32_t index_count = buffer[0];
 	uint32_t flags       = buffer[1];
