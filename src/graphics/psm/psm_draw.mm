@@ -866,11 +866,13 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 				const auto mf    = TextureMetaOf(words.data(), ViewUseOf(info.images[i]));
 				if (!ref.null && !ref.target && ref.base != nil && ref.base.width >= 32) {
 					char name[96];
-					std::snprintf(name, sizeof(name), "p%llu_t%llx_%lux%lu_pf%lu", ULL {d.frame}, static_cast<ULL>(t.Base40()),
+					std::snprintf(name, sizeof(name), "p%llu_t%llx_%lux%lu_pf%lu_v%u", ULL {d.frame}, static_cast<ULL>(t.Base40()),
 					              static_cast<unsigned long>(ref.base.width), static_cast<unsigned long>(ref.base.height),
-					              static_cast<unsigned long>(ref.base.pixelFormat));
-					QueueTextureDump(ref.base, name);
+					              static_cast<unsigned long>(ref.base.pixelFormat), static_cast<unsigned>(ref.first_level));
+					QueueTextureDump(ref.texture, name); // the view that is sampled, its first level
 				}
+				add(" w1 %08x minlod %u first %u", images[i].dwords[1], static_cast<unsigned>(t.MinLod()),
+				    static_cast<unsigned>(ref.first_level));
 				add(" -> %p pf%lu%s m%llx%s%s%s", (__bridge void*)ref.base, static_cast<unsigned long>(ref.texture.pixelFormat),
 				    ref.null ? " NULL" : "", static_cast<ULL>(mf.raw_meta), mf.compressed ? "c" : "",
 				    mf.clear_waits ? " CLEARWAITS" : "", mf.fill_waits ? " FILLWAITS" : "");
