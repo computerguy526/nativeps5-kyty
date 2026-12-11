@@ -22,6 +22,7 @@ int main() {
 	CHECK_EQ(Submit(0, 0x1000, 8, 0), 0ull);   // not started: nothing admitted
 	CHECK(!Start(nullptr, nullptr, cfg));      // null renderer/ports
 	CHECK(!Start(nullptr, nullptr, Config{}));  // mode Kyty
+	{ Config sh; sh.mode = Mode::Shadow; CHECK(!Start(nullptr, nullptr, sh)); }
 	Shutdown(); Shutdown();                    // safe without Start
 	CHECK(!Running());
 	// With a front registered, Start brings the threads up and Submit reaches run_slice.
