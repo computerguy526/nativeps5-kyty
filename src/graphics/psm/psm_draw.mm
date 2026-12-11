@@ -630,6 +630,78 @@ void SetDepthState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const 
 	}
 }
 
+// NPS5_PSM_INDEX_STATS=<frame> (off): how many vertices that frame's triangle lists make the GPU shade. Apple's keeps about
+// the last 32 (M6: a grid indexed in columns of up to 30 cells is shaded once, in columns of 40 twice).
+void NoteIndices(const DrawState& d, const DrawArgs& args, uint64_t vertex, uint32_t instances, bool blended, bool depth_only) {
+	static const int64_t wanted = EnvInt("NPS5_PSM_INDEX_STATS", -1);
+	static bool          done   = wanted < 0;
+	if (done || static_cast<int64_t>(d.frame) < wanted) [[likely]] {
+		return;
+	}
+	struct Sum {
+		uint64_t draws = 0, triangles = 0, distinct = 0, shaded = 0; // the last three times the instances
+		void     Add(const Sum& o, uint64_t times) {
+			draws += o.draws, triangles += o.triangles * times, distinct += o.distinct * times, shaded += o.shaded * times;
+		}
+	};
+	struct List {
+		Sum      sum;
+		uint64_t bytes = 0;
+	};
+	static std::unordered_map<uint64_t, Sum>                   programs;
+	static std::unordered_map<uint64_t, List>                  lists;
+	static Sum                                                 groups[3]; // depth only, colour, blended
+	static int64_t                                             frame = -1;
+	static const auto line = [](const char* what, const Sum& s) {
+		PSM_LOG("indices: %s: %llu draws, %.3f M triangles, distinct vertices a triangle %.3f, shaded %.3f", what, static_cast<unsigned long long>(s.draws),
+		        double(s.triangles) / 1e6, double(s.distinct) / double(std::max<uint64_t>(s.triangles, 1)), double(s.shaded) / double(std::max<uint64_t>(s.triangles, 1)));
+	};
+	if (frame >= 0 && static_cast<int64_t>(d.frame) != frame) {
+		done = true;
+		uint64_t bytes = 0;
+		for (const auto& [key, list]: lists) bytes += list.bytes;
+		PSM_LOG("indices: frame %lld: %zu different lists, %.2f MB", static_cast<long long>(frame), lists.size(), double(bytes) / 1e6);
+		static const char* const names[3] = {"depth only", "colour", "blended"};
+		for (int i = 0; i < 3; i++) line(names[i], groups[i]);
+		std::vector<std::pair<uint64_t, Sum>> order(programs.begin(), programs.end());
+		std::ranges::sort(order, [](const auto& a, const auto& b) { return a.second.shaded > b.second.shaded; });
+		for (size_t i = 0; i < order.size() && i < 24; i++) {
+			char name[24];
+			std::snprintf(name, sizeof(name), "vs %016llx", static_cast<unsigned long long>(order[i].first));
+			line(name, order[i].second);
+		}
+		return;
+	}
+	frame = static_cast<int64_t>(d.frame);
+	if (args.kind != DrawArgs::Kind::Indexed || args.index_type > 1 || args.index_count < 3 || args.index_count > 1u << 22u) {
+		return;
+	}
+	const uint32_t size = args.index_type == 0 ? 2 : 4;
+	auto&          list = lists[args.index_addr ^ uint64_t {args.index_count} << 44u ^ uint64_t {size} << 40u];
+	if (list.bytes == 0) {
+		list.bytes = uint64_t {args.index_count} * size;
+		std::vector<uint8_t> data(list.bytes);
+		if (!Memory::Read(args.index_addr, data.data(), data.size())) {
+			return;
+		}
+		std::unordered_map<uint32_t, uint64_t> when; // the index -> the number of vertices shaded when it was last one of them
+		auto&                                  s = list.sum;
+		for (uint32_t i = 0; i < args.index_count / 3 * 3; i++) {
+			uint32_t index = 0;
+			std::memcpy(&index, data.data() + size_t {i} * size, size);
+			const auto [it, first] = when.try_emplace(index, 0);
+			if (first || s.shaded - it->second >= 32) {
+				it->second = ++s.shaded;
+			}
+		}
+		s.triangles = args.index_count / 3;
+		s.distinct  = when.size();
+		s.draws     = 1;
+	}
+	programs[vertex].Add(list.sum, instances);
+	groups[blended ? 2 : depth_only ? 0 : 1].Add(list.sum, instances);
+}
+
 // NPS5_PSM_DRAWLOG=n: n draws, one line each, from frame NPS5_PSM_DRAWLOG_FRAME (default 0) on.
 bool DrawLogTake(const DrawState& d) {
 	static int64_t       left  = EnvInt("NPS5_PSM_DRAWLOG", 0);
@@ -2102,6 +2174,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		Sync::NoteVertexReadsImages();
 	}
 	LogDraw(ctx, ucfg, args, d, job, active, "ok");
+	NoteIndices(d, args, vertex->info.shader_hash, instance_count, std::ranges::any_of(key.blend, [](const auto& b) { return b.enable != 0; }), pass.color_mask == 0);
 	profile.Mark(Lap::Encode);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
 		Upscale::AfterDraw();
