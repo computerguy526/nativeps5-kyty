@@ -1342,6 +1342,7 @@ struct QueryQueue {
 	std::mutex                             mutex;
 	std::unordered_map<uint64_t, uint64_t> writes; // 256-byte piece of guest memory -> tick of a recorded small write
 	std::vector<Result>                    results;
+	std::vector<uint64_t>                  guests; // ... their guest addresses
 	std::unordered_set<uint64_t>           pieces; // of `results`
 	std::atomic<bool>                      any {false};
 };
@@ -1541,6 +1542,9 @@ bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
 	if (s.pass_open) {
 		s.small_fills.push_back({dst, ref.buffer, ref.offset, dwords, value});
 	} else {
+		if (s.marks != nullptr) { // not written by the GPU as far as the CPU knows, but by this encoder
+			s.pending_writes.Add(dst, dst + bytes, s.encoder_serial + 1u, false, *s.marks);
+		}
 		(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, dwords);
 	}
 	s.stats.label_fills.fetch_add(1, std::memory_order_relaxed);
@@ -1655,8 +1659,12 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	return true;
 }
 
+static constexpr uint64_t QuerySpan = (16u * 2u - 1u) * sizeof(uint64_t); // 16 counters, 16 bytes apart
+
+// On the command processor's thread while the draw stage records (events do not wait for it: DrawPacket): nothing
+// of the renderer's but what any thread may use. FlushQueryResults does the rest, with the writes.
 bool QueryResult(uint64_t address, uint64_t value) {
-	constexpr uint64_t Span = (16u * 2u - 1u) * sizeof(uint64_t); // 16 counters, 16 bytes apart
+	constexpr uint64_t Span = QuerySpan;
 	if (!OrdersQueries()) {
 		return false;
 	}
@@ -1676,11 +1684,12 @@ bool QueryResult(uint64_t address, uint64_t value) {
 	if (!ref || ref.size < Span) {
 		return false;
 	}
-	NoteGpuWrite(address, Span);
+	Memory::MarkGpuWritten(address, Span); // a CPU read of it waits
 	bool full = false;
 	{
 		std::lock_guard lock(q.mutex);
 		q.results.push_back({ref.gpu_address, value});
+		q.guests.push_back(address);
 		q.pieces.insert(first);
 		q.pieces.insert(last);
 		full = q.results.size() >= 16384;
@@ -1688,6 +1697,9 @@ bool QueryResult(uint64_t address, uint64_t value) {
 	}
 	S().stats.query_results.fetch_add(1, std::memory_order_relaxed);
 	if (full) {
+		if (const auto drain = S().drain.load(std::memory_order_acquire); drain != nullptr) {
+			drain();
+		}
 		FlushQueryResults();
 	}
 	return true;
@@ -1699,9 +1711,11 @@ void FlushQueryResults() {
 		return;
 	}
 	std::vector<QueryQueue::Result> results;
+	std::vector<uint64_t>           guests;
 	{
 		std::lock_guard lock(q.mutex);
 		results.swap(q.results);
+		guests.swap(q.guests);
 		q.pieces.clear();
 		q.any.store(false, std::memory_order_release);
 	}
@@ -1715,6 +1729,9 @@ void FlushQueryResults() {
 		return;
 	}
 	@autoreleasepool {
+		for (const auto address: guests) { // for this encoder, and this tick
+			NoteGpuWrite(address, QuerySpan);
+		}
 		auto encoder = ComputeEncoder();
 		BeforeDispatch(encoder, true);
 		[encoder setComputePipelineState:pipeline];
