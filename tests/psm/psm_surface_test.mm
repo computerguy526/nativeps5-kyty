@@ -86,10 +86,6 @@ bool Watch(id<MTLCommandBuffer>, bool) { return true; }
 } // namespace Guard
 BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }
-bool MetaClearPending(const SurfaceMeta&, uint32_t, uint32_t) { return false; }
-bool AnyMetaClearPending() { return false; }
-bool MetaClearNamesColour(const SurfaceMeta&) { return false; }
-void ForgetClearableImage(id<MTLTexture>) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
 		g_cb = [PsmTest::Queue() commandBuffer];
