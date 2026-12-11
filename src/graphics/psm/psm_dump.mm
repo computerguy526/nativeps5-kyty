@@ -13,6 +13,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -173,6 +174,18 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 	@autoreleasepool {
 		for (const auto& at: g_pass.attachments) {
 			const bool depth = at.name[0] == 'z';
+			// NPS5_PSM_DUMP_GAP=<n>: a texture again only n passes after its last picture, or when it is cleared.
+			static const int64_t gap = EnvInt("NPS5_PSM_DUMP_GAP", 0);
+			static std::unordered_map<const void*, uint64_t> last; // texture -> frame << 32 | pass
+			if (gap > 0) {
+				const uint64_t now  = (uint64_t {g_pass.present} << 32u) | g_pass.index;
+				auto&          seen = last[(__bridge const void*)at.texture];
+				if (seen != 0 && (seen >> 32u) == g_pass.present && now - seen < static_cast<uint64_t>(gap) &&
+				    at.load != MTLLoadActionClear) {
+					continue;
+				}
+				seen = now;
+			}
 			const bool uint_format = IsUint(at.texture.pixelFormat);
 			PSM_LOG("dumppass %llu/%u %s: fmt %lu %lux%lu samples %lu level %u slice %u load %lu store %lu "
 			        "tex %p usage %lx",

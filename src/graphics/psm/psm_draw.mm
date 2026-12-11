@@ -628,7 +628,7 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 	const bool  ps          = job.ps_active;
 	const auto& pass        = job.pass;
 	const auto& vertex_info = job.vertex_info;
-	char   text[2048];
+	char   text[4096];
 	size_t at  = 0;
 	const auto add = [&](const char* format, auto... values) {
 		if (at < sizeof(text)) {
@@ -688,6 +688,20 @@ void LogDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawArgs&
 			(void)Memory::Read(b.addr, head, sizeof(head));
 			add(" | in%d %llx %ux%u/%u [%g %g %g]", i, static_cast<ULL>(b.addr), b.stride,
 			    b.num_records, b.fetch_index, head[0], head[1], head[2]);
+		}
+	}
+	// A fullscreen draw's constants: the pixel stage's buffers.
+	if (ps && d.pixel_slot.prep.program != nullptr && args.index_count <= 6) {
+		const auto& buffers = d.pixel_slot.prep.resources.buffers;
+		for (size_t i = 0; i < buffers.size() && i < 8; i++) {
+			ShaderBufferResource resource;
+			std::memcpy(resource.fields, buffers[i].dwords.data(), 16);
+			float head[16] {};
+			(void)Memory::Read(resource.Base48(), head, sizeof(head));
+			add(" | pb%zu %llx %ux%u [", i, static_cast<ULL>(resource.Base48()), resource.Stride(),
+			    resource.NumRecords());
+			for (const float v: head) add("%.4g ", static_cast<double>(v));
+			add("%s", "]");
 		}
 	}
 	// The pixel stage's textures: address, guest format, size, mips.
