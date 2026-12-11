@@ -7,7 +7,6 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
-#include "graphics/psm/psm_settings.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
@@ -32,8 +31,6 @@ void SetupCodegen() {
 		options.bda_access_tags    = false;           // psm_memory's page table carries no tag bits
 		options.bda_tags_gpu_count = false;
 		options.relaxed_float      = options.relaxed_float || Config::RelaxedShaderFloatEnabled();
-		// NPS5_PSM_CS_ONE_LANE=1: proven lane-local wave64 compute programs run one lane per thread.
-		options.lane_local = Settings::CsOneLane(std::getenv("NPS5_PSM_CS_ONE_LANE"), std::getenv("KYTY_LANE_LOCAL"));
 		Recompiler::SetCodegenOptions(options);
 	}
 	// 32-wide SIMD groups; no subgroup operations or per-vertex inputs in the stages the recompiler

@@ -33,14 +33,19 @@ PSM_TEST(bindless_follows_the_profile) {
 	PSM_CHECK(!Bindless("0", "1", "profile")); // its own word still turns them off
 }
 
-// NPS5_PSM_CS_ONE_LANE: off unless asked; its own word wins over the profile's KYTY_LANE_LOCAL.
+// NPS5_PSM_CS_ONE_LANE: not set = the profile's word; "1"/"all", "0", a hash list, '-' denies.
 PSM_TEST(cs_one_lane) {
-	PSM_CHECK(!CsOneLane(nullptr, nullptr));
-	PSM_CHECK(!CsOneLane("", nullptr));
-	PSM_CHECK(CsOneLane("1", nullptr));
-	PSM_CHECK(!CsOneLane("0", "1")); // its own word turns the profile's off
-	PSM_CHECK(CsOneLane(nullptr, "1"));
-	PSM_CHECK(!CsOneLane(nullptr, "0"));
+	const uint64_t a = 0x1ee410d969a9880dull, b = 0x4bf3b92602fbe696ull;
+	PSM_CHECK(!CsOneLane(nullptr, false, a));
+	PSM_CHECK(CsOneLane(nullptr, true, a));
+	PSM_CHECK(!CsOneLane("", false, a));
+	PSM_CHECK(CsOneLane("1", false, a) && CsOneLane("all", false, b));
+	PSM_CHECK(!CsOneLane("0", true, a));
+	PSM_CHECK(CsOneLane("1ee410d969a9880d", false, a));
+	PSM_CHECK(!CsOneLane("1ee410d969a9880d", false, b)); // a list alone: only those
+	PSM_CHECK(!CsOneLane("all,-1ee410d969a9880d", false, a));
+	PSM_CHECK(CsOneLane("all,-1ee410d969a9880d", false, b));
+	PSM_CHECK(CsOneLane("1ee410d969a9880d,4bf3b92602fbe696", false, b));
 }
 
 // KYTY_PIPELINE_SKIP: 1 (the shared preset) and not set leave the frame's budget in charge.

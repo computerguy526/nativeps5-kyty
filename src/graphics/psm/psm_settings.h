@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/cache/addressBases.h"
 #include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -23,12 +24,40 @@ namespace Libs::Graphics::Psm::Settings {
 	return IsSet(text) ? std::strtoll(text, nullptr, 0) != 0 : fallback;
 }
 
-// NPS5_PSM_CS_ONE_LANE (psmcs, default off): a wave64 compute program that the recompiler proves lane-local
-// (KYTY_LANE_LOCAL: no lane reads another, no LDS / GDS / lane counts) runs one guest lane per Metal thread
-// instead of two. Not set: the profile's KYTY_LANE_LOCAL is left as it is. Goes into the code generation's
-// fingerprint, so a program cache made with it is another cache.
-[[nodiscard]] inline bool CsOneLane(const char* psm, const char* profile) {
-	return IsSet(psm) ? On(psm, false) : On(profile, false);
+// NPS5_PSM_CS_ONE_LANE (psmcs, default off): which wave64 compute programs the recompiler may run one guest
+// lane per Metal thread (when it proves them lane-local) instead of two. psm decides per program when it
+// translates it, so the recompiler's code generation (and its fingerprint) is the same either way; the
+// choice is part of the program's own disk key (variant 1). Not set: as the profile's KYTY_LANE_LOCAL says,
+// for all. "1" / "all": every program; "0": none; else a comma list of guest hashes in hex, a leading '-'
+// leaves one out ("all,-1ee410d969a9880d"); a list of plain hashes alone means only those.
+[[nodiscard]] inline bool CsOneLane(const char* psm, bool profile_default, uint64_t hash) {
+	if (!IsSet(psm)) {
+		return profile_default;
+	}
+	bool all = false, listed = false, denied = false;
+	const char* p = psm;
+	while (*p != 0) {
+		const char* end = std::strchr(p, ',');
+		const size_t n   = end != nullptr ? static_cast<size_t>(end - p) : std::strlen(p);
+		if (n == 1 && (p[0] == '1' || p[0] == '0')) {
+			all = p[0] == '1';
+		} else if (n == 3 && std::strncmp(p, "all", 3) == 0) {
+			all = true;
+		} else if (n > 0) {
+			const bool minus = p[0] == '-';
+			char       buf[24] = {};
+			std::strncpy(buf, p + (minus ? 1 : 0), std::min<size_t>(n - (minus ? 1 : 0), 20));
+			const auto h = std::strtoull(buf, nullptr, 16);
+			if (h == hash) {
+				(minus ? denied : listed) = true;
+			}
+		}
+		p += n + (end != nullptr ? 1 : 0);
+	}
+	if (denied) {
+		return false;
+	}
+	return listed || all;
 }
 
 // Bindless images. NPS5_PSM_BINDLESS: 0, 1, or "profile" = as the profile's KYTY_BINDLESS says (not
