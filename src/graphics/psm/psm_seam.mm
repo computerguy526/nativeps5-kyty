@@ -50,6 +50,8 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "keel/host.h"
+#include "keel/host/layer.h"
 #include "kernel/memory.h"
 #undef private
 #undef protected
@@ -523,6 +525,25 @@ void WindowContext::CreateVulkan() {
 		layer.drawableSize    = CGSizeMake(size.width * ns_window.backingScaleFactor,
 		                                   size.height * ns_window.backingScaleFactor);
 		[content addSubview:view];
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+			// KEEL_HOST=1: the layer's numbers come from keel/host/layer.h and the window is published for start(const HostWindow*).
+			const auto settings = Keel::Host::MakeLayerSettings(size.width, size.height, ns_window.backingScaleFactor,
+			                                                    Keel::Host::CurrentPlan().drawables, std::getenv("NPS5_PSM_VSYNC"),
+			                                                    std::getenv("NPS5_PSM_DRAWABLES"));
+			layer.pixelFormat              = MTLPixelFormatBGRA8Unorm;
+			layer.framebufferOnly          = settings.framebuffer_only;
+			layer.contentsScale            = settings.scale;
+			layer.drawableSize             = CGSizeMake(settings.pixel_w, settings.pixel_h);
+			layer.maximumDrawableCount     = static_cast<NSUInteger>(settings.drawables);
+			layer.displaySyncEnabled       = settings.display_sync;
+			layer.allowsNextDrawableTimeout = settings.drawable_timeout;
+			NSScreen* screen               = ns_window.screen;
+			const double max_fps           = screen != nil ? static_cast<double>(screen.maximumFramesPerSecond) : 0.0;
+			const bool   adaptive          = screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval;
+			Keel::Host::PublishWindow(Keel::Host::MakeHostWindow((__bridge void*)ns_window, (__bridge void*)layer, settings, max_fps, adaptive));
+			PSM_LOG("keel-host: layer %ux%u scale %.1f drawables %d vsync %d refresh %.0f%s", settings.pixel_w, settings.pixel_h,
+			        settings.scale, settings.drawables, settings.display_sync ? 1 : 0, max_fps, adaptive ? " adaptive" : "");
+		}
 		Psm::SetLayer(layer);
 		PSM_LOG("window: Metal layer %.0fx%.0f", layer.drawableSize.width,
 		        layer.drawableSize.height);
