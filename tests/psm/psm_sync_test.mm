@@ -109,6 +109,7 @@ uint64_t Commit(const char*) {
 	return tick;
 }
 void NoteEndReason(EndReason) {}
+void NoteGuestFlush() {}
 void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }

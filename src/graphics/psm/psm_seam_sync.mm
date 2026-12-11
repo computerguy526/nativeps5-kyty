@@ -104,6 +104,10 @@ void CommandBuffer::NoteGuestBarrierKind(GuestBarrierKind kind) const {
 		case GuestBarrierKind::ReleaseMem:
 			GuestBarrier(Psm::Sync::BarrierKind::ComputeRelease);
 			break;
+		case GuestBarrierKind::CbDbWriteback:
+		case GuestBarrierKind::MetaWriteback:
+			GuestBarrier(Psm::Sync::BarrierKind::AcquireMem); // (noted only)
+			break;
 		default: break;
 	}
 }

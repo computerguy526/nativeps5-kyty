@@ -893,6 +893,12 @@ void Barrier(BarrierKind kind) {
 	auto& s = S();
 	s.stats.barriers[static_cast<int>(kind)].fetch_add(1, std::memory_order_relaxed);
 	s.activity.fetch_add(1, std::memory_order_relaxed);
+	if (kind != BarrierKind::CsPartialFlush) {
+		NoteGuestFlush(); // what was drawn is meant to be read
+	}
+	if (kind == BarrierKind::AcquireMem) { // colour and depth write-back: no work of shaders
+		return;
+	}
 	// Work of one encoder only: between encoders the fence chain orders everything.
 	if (s.pass_open && s.pass_writes) {
 		// Apple GPUs have no fragment-to-fragment memory barrier inside a pass: split it.

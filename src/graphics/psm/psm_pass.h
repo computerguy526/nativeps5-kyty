@@ -72,6 +72,8 @@ void NoteEndReason(EndReason reason);
 // The open pass is ended because a draw of `pass` needs one whose vertex stages wait
 // (Sync::VertexSamples): for a while such a pass waits from its start.
 void NoteVertexSplit(const PassInfo& pass);
+// The guest flushed what it has drawn so far (psm_sync's barriers), for shaders to read.
+void NoteGuestFlush();
 // Nothing to do today (BeginOrContinue already marked the draw's targets as written).
 void NoteDrawEncoded(const PassInfo& pass);
 
@@ -88,6 +90,9 @@ struct PassCounters {
 	uint64_t again[static_cast<int>(EndReason::Count)] {};
 	uint64_t again_bytes = 0;
 	uint64_t wasted_stores = 0, wasted_bytes = 0; // NPS5_PSM_STORE_STATS
+	// Draws that sample the depth their pass has written: the pass was ended, of those with a guest
+	// flush since; it was kept (NPS5_PSM_DEPTH_FEEDBACK).
+	uint64_t depth_breaks = 0, depth_flushed = 0, depth_kept = 0;
 };
 // The pass log (NPS5_PSM_PASSLOG) also names what comes between passes.
 void NotePassLog(const char* what);

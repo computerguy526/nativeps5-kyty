@@ -31,6 +31,7 @@ struct Attached {
 	bool           sampled = false; // a draw of this pass samples it
 	char           load    = '-';   // pass log: L/C/D
 	uint64_t       bytes   = 0;     // tile <-> memory bytes of a load or a store
+	uint64_t       flush   = 0;     // depth: g_guest_flush at the last draw that wrote it
 };
 
 struct OpenPass {
@@ -73,6 +74,26 @@ uint64_t     g_last_key       = 0; // TargetsKey of the pass begun before (pass 
 EndReason    g_last_reason    = EndReason::Other; // why it ended
 // NoteVertexSplit: TargetsKey -> the present until which such a pass waits from its start.
 std::unordered_map<uint64_t, uint64_t> g_vertex_waits;
+
+uint64_t g_guest_flush = 1; // NoteGuestFlush
+
+// NPS5_PSM_DEPTH_FEEDBACK: a draw that samples the depth its own pass writes (soft particles between
+// draws that write depth) ends the pass, so that the depth is in memory: every such turn stores and
+// loads all targets.
+//   0 (default)  always
+//   1  only when the guest flushed since the depth was written: without a flush it cannot rely on it
+//   2  never: the draw reads the depth of the start of the pass (A CHANGE OF THE PICTURE where a soft
+//      particle meets something drawn in the same pass; the depth test itself is right)
+//   3  0, 1 and 2 in turns of 200 presents, to measure them in one run
+// A pass whose draws sampled the depth first may go on with draws that write it (1 to 3): the former
+// read it from memory, which holds the depth of the start of the pass until its end.
+int DepthFeedback() {
+	static const auto mode = static_cast<int>(EnvInt("NPS5_PSM_DEPTH_FEEDBACK", 0));
+	if (mode == 3) [[unlikely]] {
+		return static_cast<int>((GetCounters().presents.load(std::memory_order_relaxed) / 200u) % 3u);
+	}
+	return mode;
+}
 
 // NPS5_PSM_MERGE=0: a draw continues a pass only with exactly the pass's targets.
 bool MergeSubset() {
@@ -151,7 +172,8 @@ bool CanContinue(const PassInfo& pass, EndReason& why) {
 		why = EndReason::Clear;
 		return false;
 	}
-	if ((d.depth_write && open.depth.sampled) || (d.stencil_write && open.stencil.sampled)) {
+	if ((d.depth_write && open.depth.sampled && DepthFeedback() == 0) ||
+	    (d.stencil_write && open.stencil.sampled)) {
 		why = EndReason::Feedback;
 		return false;
 	}
@@ -603,6 +625,7 @@ void MarkDraw(const PassInfo& pass) {
 	if (pass.depth.bound) {
 		if (pass.depth.depth_write) {
 			MarkWritten(g_pass.depth);
+			g_pass.depth.flush = g_guest_flush;
 		}
 		if (pass.depth.stencil_write) {
 			MarkWritten(g_pass.stencil);
@@ -702,6 +725,10 @@ void EndPass(EndReason reason) {
 	g_pass = {};
 }
 
+void NoteGuestFlush() {
+	g_guest_flush++;
+}
+
 void NoteVertexSplit(const PassInfo& pass) {
 	if (g_vertex_waits.size() > 256) {
 		g_vertex_waits.clear();
@@ -789,6 +816,15 @@ void NoteSampled(id<MTLTexture> base) {
 	for (auto* plane: {&g_pass.depth, &g_pass.stencil}) {
 		if (is(*plane)) {
 			if (plane->written) {
+				const bool depth   = plane == &g_pass.depth;
+				const bool flushed = plane->flush != g_guest_flush;
+				if (const auto mode = DepthFeedback(); depth && (mode == 2 || (mode == 1 && !flushed))) {
+					g_counters.depth_kept++;
+					plane->sampled = true;
+					continue;
+				}
+				g_counters.depth_breaks += depth ? 1u : 0u;
+				g_counters.depth_flushed += depth && flushed ? 1u : 0u;
 				MutableTargetCounters().feedback_breaks++;
 				EndPass(EndReason::Feedback);
 				return;
@@ -843,6 +879,8 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 		}
 	}
 	append(")");
+	append(" depth read back %.1f (flushed %.1f) kept %.1f", per(now.depth_breaks, last.depth_breaks),
+	       per(now.depth_flushed, last.depth_flushed), per(now.depth_kept, last.depth_kept));
 	if (StoreStats()) {
 		append(" wasted %.1f stores %.1f MiB", per(now.wasted_stores, last.wasted_stores),
 		       per(now.wasted_bytes, last.wasted_bytes) / 1048576.0);
