@@ -92,6 +92,7 @@ PSM_TEST(upscale_menu_bar) {
 		return;
 	}
 	setenv("NPS5_TITLE_RUN", "1", 1); // (nothing saved is read or written)
+	unsetenv("KYTY_MACOS_MENUBAR");   // (NPS5_PSM_PLAY has set it)
 	// (the menu is the main thread's, which waits in its run loop; the frames are this one's)
 	const auto on_main = [](auto&& what) {
 		__block bool ok = false;
