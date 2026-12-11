@@ -1929,6 +1929,50 @@ bool ResolveAlias(Surface& s) {
 	return false;
 }
 
+// A depth buffer whose memory was last written as an image of plain numbers of its size (a kernel that makes a small
+// depth buffer: R32F over Z32F): it takes that image's texels. True: it did, and holds its current contents.
+// NPS5_PSM_DEPTH_FROM_IMAGE=0: it starts from a clear instead.
+bool TakeDepthNumbers(Surface& s) {
+	static const bool on = EnvBool("NPS5_PSM_DEPTH_FROM_IMAGE", true);
+	if (!on || !s.is_depth || s.samples != 1 || s.memory_newer) {
+		return false;
+	}
+	Surface* newest = nullptr;
+	for (auto* t: Targets()) {
+		const bool same_place = t->address == s.address && SameExtent(*t, s.layout, s.samples);
+		const bool covers = t->address <= s.address && t->address + t->size >= s.address + s.size;
+		if (t != &s && t->gpu_written && t->write_serial > s.write_serial && (same_place || covers) &&
+		    (newest == nullptr || t->write_serial > newest->write_serial)) {
+			newest = t;
+		}
+	}
+	if (newest == nullptr || newest->memory_newer || newest->address != s.address ||
+	    !SameExtent(*newest, s.layout, s.samples) ||
+	    newest->layout.layers != s.layout.layers) {
+		return false;
+	}
+	switch (newest->pixel_format) {
+		case MTLPixelFormatR32Float:
+		case MTLPixelFormatR32Uint:
+		case MTLPixelFormatR32Sint:
+			if (s.pixel_format != MTLPixelFormatDepth32Float) {
+				return false;
+			}
+			break;
+		case MTLPixelFormatR16Unorm:
+		case MTLPixelFormatR16Uint:
+			if (s.pixel_format != MTLPixelFormatDepth16Unorm) {
+				return false;
+			}
+			break;
+		default: return false;
+	}
+	CopyReinterpret(*newest, s);
+	NoteWritten(s);
+	s.write_serial = newest->write_serial; // the same contents: not again before the next write of it
+	return true;
+}
+
 // The last writer of all of a new colour target's memory is a buffer write (a fill kernel, a DMA), as
 // far as that is known: no image over any of it was drawn since.
 bool FilledInMemory(const Surface& s) {
@@ -1996,7 +2040,9 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 			return nil;
 		}
 	}
-	if (s->has_content) {
+	if (TakeDepthNumbers(*s)) {
+		// Not fresh: the image's texels.
+	} else if (s->has_content) {
 		EnsureCurrent(*s);
 		if (ResolveAlias(*s) && fresh != nullptr) {
 			*fresh = true;
