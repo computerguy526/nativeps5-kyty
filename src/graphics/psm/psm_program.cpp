@@ -718,6 +718,10 @@ const Program* GetProgram(const ShaderParams& params, ShaderPixelInputInfo& inpu
 	    !LodStats::AnyCounter(prep.resources.images)) {
 		return plain;
 	}
+	if (!LodStats::Counting()) { // not in this frame
+		LodStats::NoteLeftOut();
+		return plain;
+	}
 	// The twin with the mip statistics: the same bindings and resources, another module.
 	if (const auto* twin = plain->counting.load(std::memory_order_acquire); twin != nullptr) {
 		prep.program = twin;

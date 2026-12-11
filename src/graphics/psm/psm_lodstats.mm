@@ -10,6 +10,8 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 namespace Libs::Graphics {
@@ -21,8 +23,12 @@ namespace {
 struct State {
 	id<MTLBuffer> buffer = nil;
 	CounterRing   ring;
+	Repeats       repeats; // the thread of the priority operations
 	uint64_t      reports = 0, missed = 0; // recording thread
 };
+
+// A draw since the last report was to count and did not.
+std::atomic<bool> g_left_out {false};
 
 State& S() {
 	static auto* state = [] {
@@ -48,6 +54,15 @@ bool Enabled() noexcept {
 		       (mode == nullptr || *mode == 0 || std::strcmp(mode, "gpu") == 0);
 	}();
 	return enabled;
+}
+
+bool Counting() noexcept {
+	static const auto every = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_LODSTATS_EVERY", 1), 1, 64));
+	return CountsIn(GetCounters().presents.load(std::memory_order_relaxed), every);
+}
+
+void NoteLeftOut() noexcept {
+	g_left_out.store(true, std::memory_order_relaxed);
 }
 
 bool CountClamped() noexcept {
@@ -88,9 +103,18 @@ void LodStatsCounter::Report(uint64_t destination, uint32_t size, uint32_t contr
 		return;
 	}
 	s.reports++;
-	Sync::DeferPriorityOperation([ring = &s.ring, slot, reset, writes, destination, size] {
-		std::array<uint8_t, LodStats::Format::ReportSize> report;
-		ring->Finish(static_cast<uint32_t>(slot), reset, report.data());
+	const bool part = LodStats::g_left_out.exchange(false, std::memory_order_relaxed);
+	Sync::DeferPriorityOperation([ring = &s.ring, repeats = &s.repeats, slot, reset, writes, part, destination, size] {
+		LodStats::Repeats::Report report;
+		if (const auto* whole = part ? repeats->Next() : nullptr; whole != nullptr) {
+			ring->Discard(static_cast<uint32_t>(slot), reset);
+			report = *whole;
+		} else {
+			ring->Finish(static_cast<uint32_t>(slot), reset, report.data());
+			if (!part) {
+				repeats->Keep(report);
+			}
+		}
 		if (writes) {
 			(void)Memory::Write(destination, report.data(), std::min<uint64_t>(size, report.size()));
 		}
