@@ -138,7 +138,7 @@ struct State {
 	uint64_t     vertex_images_until = 0; // passes' vertex stages wait for everything until this tick
 	// NPS5_PSM_VERTEX_WAIT=1: the encoder up to which vertex stages are behind everything; whether the
 	// next / the open pass waits for all earlier ones.
-	bool         vertex_precise = false;
+	bool         vertex_precise = false, vertex_turns = false;
 	uint64_t     vertex_ordered = 0;
 	bool         vertex_wait_next = false, pass_waits = false;
 	bool         fences     = true;
@@ -358,7 +358,8 @@ void Initialize() {
 	s.concurrent     = EnvBool("NPS5_PSM_CONCURRENT", false);
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
 	s.sync_all       = EnvBool("NPS5_PSM_SYNC_ALL", false);
-	s.vertex_precise = EnvBool("NPS5_PSM_VERTEX_WAIT", false);
+	s.vertex_turns   = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 2;
+	s.vertex_precise = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 1;
 	s.serial         = EnvBool("NPS5_PSM_SERIAL", false);
 	id<MTLDevice> device = Device();
 	s.fence_all       = [device newFence];
@@ -721,6 +722,9 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 		*s.mirror_pass        = true;
 		*s.mirror_pass_serial = s.encoder_serial;
 	}
+	if (s.vertex_turns) [[unlikely]] {
+		s.vertex_precise = (GetCounters().presents.load(std::memory_order_relaxed) / 200u) % 2u == 1u;
+	}
 	const bool all     = s.sync_all || std::exchange(s.vertex_wait_next, false) ||
 	                 (!s.vertex_precise && s.vertex_images_until > CurrentTick());
 	s.pass_waits       = all;
@@ -857,10 +861,6 @@ bool VertexSamples(uint64_t mark) noexcept {
 
 void AskVertexWait() noexcept {
 	S().vertex_wait_next = true;
-}
-
-bool PreciseVertexWaits() noexcept {
-	return S().vertex_precise;
 }
 
 void BeforeDispatch(id<MTLComputeCommandEncoder> encoder, bool unknown) {

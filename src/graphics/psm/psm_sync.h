@@ -175,7 +175,8 @@ void NoteImageAccess(uint64_t address, bool write); // concurrent compute encode
 void NotePassWritesMemory();
 // A vertex/mesh stage samples images: later passes' vertex stages wait for every earlier pass.
 void NoteVertexReadsImages();
-// NPS5_PSM_VERTEX_WAIT=1 (off): not all later passes, only a pass whose own vertex stage samples an
+// NPS5_PSM_VERTEX_WAIT=1 (off; 2: on and off in turns of 200 presents, to measure it in one run: the
+// sync line's "vertex waits" tells the blocks apart): not all later passes, only a pass whose own vertex stage samples an
 // image an earlier pass drew that vertex stages are not ordered behind anyway (they are behind every
 // compute and blit encoder and every pass that stored to memory).
 // The mark of an image that is being written: the encoder that does, or an older one's + 1.
@@ -185,7 +186,6 @@ void NoteVertexReadsImages();
 [[nodiscard]] bool VertexSamples(uint64_t mark) noexcept;
 // The pass that is about to begin waits (psm_pass: one that had to before).
 void AskVertexWait() noexcept;
-[[nodiscard]] bool PreciseVertexWaits() noexcept;
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
