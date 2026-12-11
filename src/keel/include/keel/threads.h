@@ -22,7 +22,8 @@ enum class Role : uint8_t {
 	Recorder2,   // psm's second recording thread (NPS5_PSM_THREADS=2)
 	Completion,  // psm_sync completion runner
 	HostMain,    // the process main thread: window and event pump
-	Compile,     // shader compile, prepare, cache I/O pools
+	Compile,     // shader compile, prepare pools
+	Io,          // file and cache I/O (pipeline list, program cache, package reads)
 	Diag,        // watchdog, statistics, live-switch poll, flight-recorder monitor
 	Count
 };
@@ -48,8 +49,44 @@ struct RoleInfo {
 using Getter = const char* (*)(const char*);
 [[nodiscard]] Qos Policy(Role role, Getter get = nullptr);
 
-// Sets the calling thread's class from Policy(role) and names it; true when something was set. macOS only.
+// KEEL_QOS_ROLES=1 (default 0): the table drives Apple's mechanisms. With 0 nothing here touches a thread: no QoS call, no
+// workgroup join, not even a name (so the switch off changes nothing). With 1:
+//   * the calling thread's QoS class becomes Policy(role) (pthread_set_qos_class_self_np; Unspecified leaves it);
+//   * the roles that work to the frame (Recorder1, Recorder2, Completion, Parser) join the frame workgroup, unless
+//     KEEL_QOS_WORKGROUP=0. macOS has no public call that makes a workgroup, so the frame workgroup is the one the host hands
+//     over (the display's, from the presentation layer) with SetFrameWorkgroup(); without one nothing is joined. The audio
+//     device's workgroup (AudioDeviceWorkgroup()) is for audio threads only and is never joined by a frame role.
+[[nodiscard]] bool RolesEnabled(Getter get = nullptr);
+
+struct Applied {
+	bool enabled = false;    // the switch was on
+	bool qos     = false;    // a QoS class was set
+	bool joined  = false;    // a workgroup was joined
+	Qos  wanted  = Qos::Unspecified;
+};
+// Applies the role to the calling thread (macOS; elsewhere only the policy part is reported). thread_name: names the thread.
+Applied ApplyRole(Role role, const char* thread_name = nullptr, Getter get = nullptr);
+// The old form: true when a QoS class was set.
 bool Apply(Role role, const char* thread_name = nullptr);
+// The calling thread's current QoS class (Unspecified: default class or unknown).
+[[nodiscard]] Qos CurrentQos();
+// Leaves the workgroup the calling thread joined through ApplyRole (a thread must leave before it exits); false: none joined.
+bool LeaveWorkgroup();
+// True when the role joins the frame workgroup.
+[[nodiscard]] bool JoinsFrameWorkgroup(Role role) noexcept;
+// Hands over the workgroup the frame threads belong to (an os_workgroup_t, not owned: the host keeps it alive); null: none.
+void SetFrameWorkgroup(void* os_workgroup);
+[[nodiscard]] bool HasFrameWorkgroup();
+// The default output device's IO workgroup (CoreAudio kAudioDevicePropertyIOThreadOSWorkgroup) as an os_workgroup_t, or null
+// when there is no device or no such property. For audio threads; not retained here.
+[[nodiscard]] void* AudioDeviceWorkgroup();
+
+// The join and leave calls, replaceable so tests can count them on synthetic workgroups (null ops: the system's).
+struct WorkgroupOps {
+	int (*join)(void* workgroup, void* token)  = nullptr; // 0: joined
+	void (*leave)(void* workgroup, void* token) = nullptr;
+};
+void SetWorkgroupOps(const WorkgroupOps* ops);
 
 // "role=qos" per row, one line, for the start-up log.
 [[nodiscard]] std::string Describe(Getter get = nullptr);

@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "keel/threads.h"
 
+#include "keel/cfg.h"
+
+#include <atomic>
 #include <cctype>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <CoreAudio/CoreAudio.h>
+#include <mach/mach_time.h>
 #include <pthread/qos.h>
+#include <os/workgroup.h>
+#include <os/workgroup_interval.h>
 #endif
 
 namespace Keel::Threads {
@@ -27,6 +35,7 @@ constexpr RoleInfo kRoles[] = {
     {Role::Completion, "completion", Qos::UserInteractive, true, "P", "psm_sync.mm"},
     {Role::HostMain, "host-main", Qos::Unspecified, false, "P", "the process main thread, runtime serves the main queue"},
     {Role::Compile, "compile", Qos::Utility, true, "E", "psm_jobs.h spare work, shaderPrecompile.cpp"},
+    {Role::Io, "io", Qos::Utility, true, "E", "pipelineCache.cpp / program cache I/O at utility"},
     {Role::Diag, "diag", Qos::Background, true, "E", "limiter.cpp, pipelineCache.cpp background threads"},
 };
 static_assert(sizeof(kRoles) / sizeof(kRoles[0]) == static_cast<size_t>(Role::Count), "one row per role");
@@ -78,28 +87,164 @@ Qos Policy(Role role, Getter get) {
 	return Info(role).qos;
 }
 
-bool Apply(Role role, const char* thread_name) {
-	const Qos qos = Policy(role);
-	bool      did = false;
+
+namespace {
+
+KEEL_CFG(KEEL_QOS_ROLES, Bool, "0", "1: the thread-role table drives QoS classes and the frame workgroup (default 0: nothing here touches a thread)");
+KEEL_CFG(KEEL_QOS_WORKGROUP, Bool, "1", "with KEEL_QOS_ROLES=1: the frame roles join the frame os_workgroup (0: QoS only)");
+
+#if defined(__APPLE__)
+std::atomic<void*>          g_frame_wg {nullptr};
+std::atomic<const WorkgroupOps*> g_ops {nullptr};
+struct alignas(8) Token { char bytes[64]; };
+thread_local Token t_token;
+thread_local void* t_joined       = nullptr;
+thread_local const WorkgroupOps* t_ops = nullptr; // the ops the join used, so the leave matches it
+
+int RealJoin(void* wg, void* token) {
+	return os_workgroup_join(static_cast<os_workgroup_t>(wg), static_cast<os_workgroup_join_token_t>(token));
+}
+void RealLeave(void* wg, void* token) {
+	os_workgroup_leave(static_cast<os_workgroup_t>(wg), static_cast<os_workgroup_join_token_t>(token));
+}
+const WorkgroupOps kReal = {RealJoin, RealLeave};
+static_assert(sizeof(os_workgroup_join_token_s) <= sizeof(Token));
+
+qos_class_t ToApple(Qos q) {
+	switch (q) {
+		case Qos::Background: return QOS_CLASS_BACKGROUND;
+		case Qos::Utility: return QOS_CLASS_UTILITY;
+		case Qos::UserInitiated: return QOS_CLASS_USER_INITIATED;
+		case Qos::UserInteractive: return QOS_CLASS_USER_INTERACTIVE;
+		case Qos::Unspecified: break;
+	}
+	return QOS_CLASS_DEFAULT;
+}
+#endif
+
+bool On(const char* word, Getter get, bool def) {
+	const char* v = (get != nullptr ? get : Env)(word);
+	return v == nullptr || *v == 0 ? def : Cfg::ParseBool(v, def);
+}
+
+} // namespace
+
+bool RolesEnabled(Getter get) {
+	return On("KEEL_QOS_ROLES", get, false);
+}
+
+bool JoinsFrameWorkgroup(Role role) noexcept {
+	return role == Role::Recorder1 || role == Role::Recorder2 || role == Role::Completion || role == Role::Parser;
+}
+
+Applied ApplyRole(Role role, const char* thread_name, Getter get) {
+	Applied out;
+	if (!RolesEnabled(get)) {
+		return out; // the switch off changes nothing: no QoS call, no join, no name
+	}
+	out.enabled = true;
+	out.wanted  = Policy(role, get);
 #if defined(__APPLE__)
 	if (thread_name != nullptr) {
 		pthread_setname_np(thread_name);
 	}
-	if (Info(role).applied && qos != Qos::Unspecified) {
-		qos_class_t cls = QOS_CLASS_DEFAULT;
-		switch (qos) {
-			case Qos::Background: cls = QOS_CLASS_BACKGROUND; break;
-			case Qos::Utility: cls = QOS_CLASS_UTILITY; break;
-			case Qos::UserInitiated: cls = QOS_CLASS_USER_INITIATED; break;
-			case Qos::UserInteractive: cls = QOS_CLASS_USER_INTERACTIVE; break;
-			case Qos::Unspecified: break;
+	if (Info(role).applied && out.wanted != Qos::Unspecified) {
+		out.qos = pthread_set_qos_class_self_np(ToApple(out.wanted), 0) == 0;
+	}
+	if (Info(role).applied && JoinsFrameWorkgroup(role) && On("KEEL_QOS_WORKGROUP", get, true) && t_joined == nullptr &&
+	    out.wanted != Qos::Unspecified) { // NPS5_THREAD_QOS=0 makes every role Unspecified: no join either
+		void* wg = g_frame_wg.load(std::memory_order_acquire);
+		const WorkgroupOps* ops = g_ops.load(std::memory_order_acquire);
+		if (ops == nullptr) ops = &kReal;
+		if (wg != nullptr && ops->join(wg, &t_token) == 0) {
+			t_joined   = wg;
+			t_ops      = ops;
+			out.joined = true;
 		}
-		did = pthread_set_qos_class_self_np(cls, 0) == 0;
 	}
 #else
 	(void)thread_name;
 #endif
-	return did;
+	return out;
+}
+
+bool Apply(Role role, const char* thread_name) {
+	return ApplyRole(role, thread_name).qos;
+}
+
+Qos CurrentQos() {
+#if defined(__APPLE__)
+	qos_class_t cls = QOS_CLASS_UNSPECIFIED;
+	int         rel = 0;
+	if (pthread_get_qos_class_np(pthread_self(), &cls, &rel) == 0) {
+		switch (cls) {
+			case QOS_CLASS_BACKGROUND: return Qos::Background;
+			case QOS_CLASS_UTILITY: return Qos::Utility;
+			case QOS_CLASS_USER_INITIATED: return Qos::UserInitiated;
+			case QOS_CLASS_USER_INTERACTIVE: return Qos::UserInteractive;
+			default: break;
+		}
+	}
+#endif
+	return Qos::Unspecified;
+}
+
+bool LeaveWorkgroup() {
+#if defined(__APPLE__)
+	if (t_joined == nullptr) {
+		return false;
+	}
+	t_ops->leave(t_joined, &t_token);
+	t_joined = nullptr;
+	t_ops    = nullptr;
+	return true;
+#else
+	return false;
+#endif
+}
+
+void SetFrameWorkgroup(void* wg) {
+#if defined(__APPLE__)
+	g_frame_wg.store(wg, std::memory_order_release);
+#else
+	(void)wg;
+#endif
+}
+
+bool HasFrameWorkgroup() {
+#if defined(__APPLE__)
+	return g_frame_wg.load(std::memory_order_acquire) != nullptr;
+#else
+	return false;
+#endif
+}
+
+void SetWorkgroupOps(const WorkgroupOps* ops) {
+#if defined(__APPLE__)
+	g_ops.store(ops, std::memory_order_release);
+#else
+	(void)ops;
+#endif
+}
+
+void* AudioDeviceWorkgroup() {
+#if defined(__APPLE__)
+	AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+	AudioDeviceID dev = kAudioObjectUnknown;
+	UInt32        size = sizeof(dev);
+	if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &dev) != noErr || dev == kAudioObjectUnknown) {
+		return nullptr;
+	}
+	AudioObjectPropertyAddress wa = {kAudioDevicePropertyIOThreadOSWorkgroup, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+	os_workgroup_t wg = nullptr;
+	size = sizeof(wg);
+	if (AudioObjectGetPropertyData(dev, &wa, 0, nullptr, &size, &wg) != noErr) {
+		return nullptr;
+	}
+	return wg;
+#else
+	return nullptr;
+#endif
 }
 
 std::string Describe(Getter get) {
