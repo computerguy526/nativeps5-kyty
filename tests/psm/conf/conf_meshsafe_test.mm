@@ -369,5 +369,23 @@ PSM_TEST(safe_kernel_that_writes_other_things) {
 	PSM_CHECK(!slow);
 }
 
+// (Last: the kernel's records are bounded by the largest index buffer its draws had.)
+// A draw with a larger index buffer than any before: what it draws from behind the old end is not left out.
+PSM_TEST(safe_records_with_a_larger_index_buffer) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto before = Over();
+	bool       slow   = false;
+	for (uint32_t frame = 0; frame < 48; frame++) {
+		Records r = Elsewhere();
+		r.elements = frame < 24 ? 6 : frame < 36 ? 12 : 24;
+		PSM_EQ(Frame(r, {{3, 1, 0, 0, 0}, {6, 1, r.elements - 6, 0, 0}, {3, 1, r.elements - 3, 0, 0}, {r.elements, 1, 0, 0, 0}}, slow), 0xfu);
+		PSM_CHECK(Flip());
+	}
+	for (int i = 0; i < 10; i++) PSM_CHECK(Flip());
+	PSM_EQ(Over(), before);
+	PSM_CHECK(!slow);
+}
+
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
 int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

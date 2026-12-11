@@ -260,7 +260,10 @@ public:
 		uint64_t size = 0, key = 0, frame = 0;
 		bool     taken = false; // its records, and nothing has written there since
 		uint32_t place = 0, count = 0, first = 0, stride = 0; // where, then (Writers::Writer)
-		uint64_t kernel = 0, written_at = 0, written = 0;     // for the log: what wrote it; what has written there since, bytes
+		uint32_t elements = 0; // of the index buffer that bounds them; 0: none does
+		uint64_t kernel = 0, written_at = 0, written = 0; // for the log: what wrote it; what has written there since, bytes
+		// Whether a draw with an index buffer of so many may use them: no larger one was known.
+		[[nodiscard]] bool Bounds(bool indexed, uint32_t count) const { return !indexed || elements == 0 || count <= elements; }
 		// Which of the taken records is at `offset`; -1: none.
 		[[nodiscard]] int Index(uint64_t offset) const {
 			if (!taken || offset < first) {
@@ -351,8 +354,8 @@ inline constexpr uint32_t RecordStride = 32;                // of the taken ones
 [[nodiscard]] bool On() noexcept;          // draws read the taken records
 [[nodiscard]] bool OnlyWatches() noexcept; // they do not
 void               Init();
-// Any thread: all `count` records of a draw, `stride` bytes apart, are known.
-[[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride);
+// Any thread: all `count` records of a draw, `stride` bytes apart, are known. elements: of its index buffer.
+[[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
 // The recording thread. A dispatch: before its resources are bound, for each buffer it may write, and behind it, in its
 // encoder, where the records it wrote are taken; and once more those of other dispatches that it has written over.
 void BeginDispatch() noexcept;

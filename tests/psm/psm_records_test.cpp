@@ -143,6 +143,11 @@ PSM_TEST(a_record_is_found_in_its_buffer) {
 	PSM_CHECK(buffers.Find(0x1000, 20, b) == 0x1000 && b->key == 1 && b->Index(0) == 0 && b->Index(32) == 1 && b->Index(16 * 32) == 16);
 	PSM_CHECK(b->Index(17 * 32) == -1 && b->Index(4) == -1);
 	PSM_CHECK(buffers.Find(0x1200, 20, b) == 0x1000 && buffers.Find(0x1210, 20, b) == 0 && buffers.Find(0x0ff0, 16, b) == 0 && buffers.Find(0x1220, 4, b) == 0);
+	// Bounded by the largest index buffer known then: a draw with a larger one has no use for it.
+	PSM_CHECK(b->Bounds(true, 5000000) && b->Bounds(false, 0));
+	Buffers::Buffer bounded = *b;
+	bounded.elements        = 600;
+	PSM_CHECK(bounded.Bounds(true, 600) && !bounded.Bounds(true, 601) && bounded.Bounds(true, 0) && bounded.Bounds(false, 5000));
 	// Somebody else writes there: it is not what was taken.
 	buffers.Add(0x2000, {.size = 64, .key = 2, .frame = 7, .taken = true, .place = 60, .count = 1, .first = 8, .stride = 0});
 	std::vector<uint64_t> old;

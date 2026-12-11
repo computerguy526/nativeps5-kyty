@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::Psm::Records {
@@ -59,6 +60,7 @@ struct Taken {
 struct Slot {
 	id<MTLBuffer>      buffer = nil;
 	uint64_t           frame = 0, tick = 0; // frame + 1; the last tick that uses it
+	bool               told = false;        // Harvest
 	std::vector<Taken> taken;
 };
 struct State {
@@ -82,7 +84,8 @@ struct State {
 	std::atomic<uint64_t> early {0}, drawn {0}, late {0}, refused {0}, over {0}, free {0};
 	uint64_t              counted = 0, uncopied = 0; // frames; draws whose kernel's records were not taken
 	// ... since nobody knew that there are any; since something else has written there; since it is behind those that were.
-	uint64_t              unknown = 0, rewritten = 0, behind = 0, said = 0;
+	// Or its index buffer is larger than any before.
+	uint64_t              unknown = 0, rewritten = 0, behind = 0, larger = 0, said = 0;
 	uint64_t              unseen = 0; // OnlyWatches(): written by the GPU in a way that nobody looked behind
 };
 State& S() {
@@ -108,7 +111,10 @@ void SayOver(const Entry& bounds, uint64_t address, uint64_t key, const uint32_t
 }
 
 // What the GPU has made of a slot's records.
-void Harvest(const Slot& slot) {
+void Harvest(Slot& slot) {
+	if (std::exchange(slot.told, true)) {
+		return;
+	}
 	auto&       s     = S();
 	const auto* bytes = static_cast<const uint8_t*>(slot.buffer.contents);
 	std::lock_guard lock(s.mutex);
@@ -158,6 +164,7 @@ Slot* Now() {
 		Memory::AddResident(slot.buffer);
 	}
 	slot.taken.clear();
+	slot.told  = false;
 	slot.frame = frame;
 	slot.tick  = Sync::CurrentTick();
 	return &slot;
@@ -260,6 +267,7 @@ size_t TakeBuffer(uint64_t address, uint64_t size, uint64_t key, uint64_t kernel
 			buffer.count      = writer->Count(size);
 			buffer.first      = writer->first;
 			buffer.stride     = writer->stride;
+			buffer.elements   = writer->indexed ? writer->elements : 0;
 			for (uint32_t i = 0; i < buffer.count; i++) {
 				records.push_back({bounds, address + buffer.first + uint64_t {i} * buffer.stride, key, false});
 			}
@@ -287,6 +295,9 @@ int UseBuffer(uint64_t address, bool indexed, uint32_t elements, const Buffers::
 		return -1;
 	}
 	(void)s.writers.Use(found->key, static_cast<uint32_t>(address - base), indexed, elements, Frame());
+	if (!found->Bounds(indexed, elements)) {
+		return -1; // (as one that was not taken: with the new bound, next)
+	}
 	const auto index = found->Index(address - base);
 	return index >= 0 ? static_cast<int>(found->place) + index : -1;
 }
@@ -369,23 +380,23 @@ void Init() {
 }
 
 // Whether a record is bounded and its kernel (or it) known. The mutex is held.
-static bool IsKnown(uint64_t address, uint64_t frame) {
+static bool IsKnown(uint64_t address, uint64_t frame, bool indexed, uint32_t elements) {
 	auto&                  s      = S();
 	const Buffers::Buffer* buffer = nullptr;
 	if (const auto base = s.buffers.Find(address, 16, buffer); base != 0) {
-		return buffer->Index(address - base) >= 0 && s.writers.Known(buffer->key, frame);
+		return buffer->Index(address - base) >= 0 && buffer->Bounds(indexed, elements) && s.writers.Known(buffer->key, frame);
 	}
 	return s.sites.Known(address, frame);
 }
 
-bool Known(uint64_t address, uint32_t count, uint64_t stride) {
+bool Known(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements) {
 	auto&      s     = S();
 	const auto frame = Frame();
 	bool       known = count != 0;
 	{
 		std::lock_guard lock(s.mutex);
 		for (uint32_t i = 0; i < count && known; i++) {
-			known = IsKnown(address + uint64_t {i} * stride, frame);
+			known = IsKnown(address + uint64_t {i} * stride, frame, indexed, elements);
 		}
 	}
 	if (!known) {
@@ -395,11 +406,14 @@ bool Known(uint64_t address, uint32_t count, uint64_t stride) {
 }
 
 // A draw's record was not taken although a dispatch has written it: why. The mutex is held.
-static void SayUncopied(const Buffers::Buffer& buffer, uint64_t base, uint64_t address) {
+static void SayUncopied(const Buffers::Buffer& buffer, uint64_t base, uint64_t address, bool indexed, uint32_t elements) {
 	auto&       s   = S();
 	const char* why = "nobody knew of any";
 	s.uncopied++;
-	if (buffer.taken) {
+	if (buffer.taken && !buffer.Bounds(indexed, elements)) {
+		why = "its draw has a larger index buffer than any before";
+		s.larger++;
+	} else if (buffer.taken) {
 		why = "it is behind those that were";
 		s.behind++;
 	} else if (buffer.written != 0) {
@@ -552,7 +566,7 @@ void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, 
 	auto&          s     = S();
 	const uint32_t bytes = indexed ? 20 : 16;
 	const auto     frame = Frame();
-	(void)Known(address, count, stride); // (for the line in the log)
+	(void)Known(address, count, stride, indexed, elements); // (for the line in the log)
 	s.any.store(true, std::memory_order_relaxed);
 	for (uint32_t i = 0; i < std::min(count, 64u); i++) {
 		const auto at = address + uint64_t {i} * stride;
@@ -570,7 +584,7 @@ void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, 
 					continue;
 				}
 				key = buffer->key;
-				SayUncopied(*buffer, base, at);
+				SayUncopied(*buffer, base, at, indexed, elements);
 				if (const auto* writer = s.writers.Find(key); writer != nullptr) {
 					bounds = Writers::EntryOf(*writer);
 				}
@@ -639,6 +653,11 @@ void FrameEnd() {
 	if (!s.any.load(std::memory_order_relaxed)) {
 		return;
 	}
+	for (auto& slot: s.slots) { // (the frame before this one may still draw with its own)
+		if (slot.buffer != nil && !slot.told && slot.frame < frame && Sync::IsFree(slot.tick)) {
+			Harvest(slot);
+		}
+	}
 	s.counted++;
 	if (const auto held = s.held.load(std::memory_order_relaxed); held == 0 || frame + 1u >= held + Remembered) {
 		s.free++;
@@ -653,9 +672,9 @@ void FrameEnd() {
 			known_writers = s.writers.CountKnown(frame);
 		}
 		PSM_LOG("records: %zu kernels write some, %zu of them known; %zu by their address, %zu known | taken behind their dispatch %llu, once more %llu, draws with one of "
-		        "those %llu, taken at the draw %llu, not taken %llu (none known %llu, written since %llu, behind %llu), refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
+		        "those %llu, taken at the draw %llu, not taken %llu (none known %llu, written since %llu, behind %llu, larger %llu), refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
 		        writers, known_writers, sites, known, static_cast<ULL>(s.early), static_cast<ULL>(s.again), static_cast<ULL>(s.drawn), static_cast<ULL>(s.late),
-		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.unknown), static_cast<ULL>(s.rewritten), static_cast<ULL>(s.behind), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
+		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.unknown), static_cast<ULL>(s.rewritten), static_cast<ULL>(s.behind), static_cast<ULL>(s.larger), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
 		        static_cast<ULL>(s.counted), OnlyWatches() ? " (only watched)" : "");
 	}
 }
