@@ -329,12 +329,13 @@ void PerfLine() {
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();
 		std::fprintf(stderr,
-		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu "
+		             "[psm] totals: compute dispatches=%llu indirect=%llu zero=%llu refused=%llu (gpu-side %llu) "
 		             "no_program=%llu no_pipeline=%llu pipelines=%llu | shaders requested=%llu "
 		             "ready=%llu failed=%llu pending=%llu disk=%llu | programs translated=%llu "
 		             "refused=%llu materialize_failed=%llu | rt_budget_out=%u\n",
 		             (unsigned long long)compute.dispatches, (unsigned long long)compute.indirect,
 		             (unsigned long long)compute.skipped_zero, (unsigned long long)compute.refused,
+		             (unsigned long long)compute.gpu_refused,
 		             (unsigned long long)compute.no_program, (unsigned long long)compute.no_pipeline,
 		             (unsigned long long)compute.pipelines_built,
 		             (unsigned long long)shaders.requested, (unsigned long long)shaders.ready,

@@ -43,13 +43,17 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 // Guest group counts above this in any axis are refused (a garbage indirect count can hang the
 // GPU); NPS5_PSM_MAX_GROUPS overrides.
 // (Linear fills of a 4K surface are 130,560 groups of 64 in X.)
-inline constexpr uint32_t DefaultMaxGroups = 1u << 23u;
+// 2^22: no looser than KosmicKrisp's clamp (4,194,304).
+inline constexpr uint32_t DefaultMaxGroups = 1u << 22u;
+// Groups of one dispatch (all axes) above this are refused too; NPS5_PSM_MAX_TOTAL_GROUPS overrides.
+inline constexpr uint64_t DefaultMaxTotalGroups = uint64_t {1} << 22u;
 // Total threads of one dispatch above this are refused (2^28: a 4K surface is 2^23); NPS5_PSM_MAX_THREADS overrides.
 inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
 	         no_pipeline = 0, pipelines_built = 0, surface_fills = 0;
+	uint64_t gpu_refused = 0; // indirect counts the GPU-side guard zeroed (read back late, a few frames behind)
 	uint64_t left_out = 0, wait_ns = 0; // dispatches whose kernel was not built yet; waited for those
 };
 [[nodiscard]] Stats GetStats() noexcept;

@@ -549,12 +549,12 @@ NSString* const g_guard_source =
      "using namespace metal;\n"
      "struct Limits { uint groups; uint pad; ulong total; };\n"
      "kernel void psm_guard(const device uint* s [[buffer(0)]], device uint* d [[buffer(1)]],\n"
-     "                      constant Limits& l [[buffer(2)]],\n"
+     "                      constant Limits& l [[buffer(2)]], device atomic_uint* hits [[buffer(3)]],\n"
      "                      uint i [[thread_position_in_grid]]) {\n"
      "  if (i != 0) return;\n"
      "  uint3 g = uint3(s[0], s[1], s[2]);\n"
      "  bool ok = all(g <= uint3(l.groups)) && ulong(g.x) * ulong(g.y) * ulong(g.z) <= l.total;\n"
-     "  if (!ok) g = uint3(0);\n"
+     "  if (!ok) { g = uint3(0); atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed); }\n"
      "  d[0] = g.x; d[1] = g.y; d[2] = g.z;\n"
      "}\n";
 
@@ -569,6 +569,32 @@ uint64_t MaxThreads() {
 	return value;
 }
 
+uint64_t MaxTotalGroups() {
+	static const auto value = static_cast<uint64_t>(EnvInt("NPS5_PSM_MAX_TOTAL_GROUPS", DefaultMaxTotalGroups));
+	return value;
+}
+
+// The most groups of this size one dispatch may have: by threads and by groups (KosmicKrisp's clamp).
+uint64_t MaxGroupsOf(uint64_t threads_per_group) {
+	return std::min(MaxThreads() / std::max<uint64_t>(threads_per_group, 1u), MaxTotalGroups());
+}
+
+std::atomic<const volatile uint32_t*> g_hits_cpu {nullptr};
+
+// Counts the GPU-side guard's zeroed dispatches (one dword in a buffer of its own that stays resident).
+id<MTLBuffer> GuardHits() {
+	static id<MTLBuffer> buffer = [] {
+		id<MTLBuffer> b = [Device() newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		if (b != nil) {
+			std::memset(b.contents, 0, 64);
+			Memory::AddResident(b, Memory::ResidencyClass::Static);
+			g_hits_cpu.store(static_cast<const volatile uint32_t*>(b.contents), std::memory_order_release);
+		}
+		return b;
+	}();
+	return buffer;
+}
+
 // Whether a dispatch is small enough to run (a garbage count hangs the GPU).
 bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 	const auto max = MaxGroups();
@@ -576,7 +602,7 @@ bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 		return false;
 	}
 	const auto total = uint64_t {groups[0]} * groups[1] * groups[2];
-	return total <= MaxThreads() / std::max<uint64_t>(threads_per_group, 1u);
+	return total <= MaxGroupsOf(threads_per_group);
 }
 
 void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
@@ -601,12 +627,17 @@ bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRe
 	struct {
 		uint32_t groups, pad;
 		uint64_t total;
-	} limits {MaxGroups(), 0, MaxThreads() / std::max<uint64_t>(threads_per_group, 1u)};
+	} limits {MaxGroups(), 0, MaxGroupsOf(threads_per_group)};
+	const auto hits = GuardHits();
+	if (hits == nil) {
+		return false;
+	}
 	Sync::BeforeDispatch(encoder, true);
 	[encoder setComputePipelineState:guard];
 	[encoder setBuffer:source.buffer offset:source.offset atIndex:0];
 	[encoder setBuffer:guarded.buffer offset:guarded.offset atIndex:1];
 	[encoder setBytes:&limits length:sizeof(limits) atIndex:2];
+	[encoder setBuffer:hits offset:0 atIndex:3];
 	[encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 	(void)pipeline;
 	return true;
@@ -900,6 +931,9 @@ void Dispatch(HW::Context& registers, HW::Shader& shaders, const DispatchArgs& a
 Stats GetStats() noexcept {
 	auto stats            = g_stats;
 	stats.pipelines_built = TheBuilt().live.load(std::memory_order_relaxed);
+	if (const auto* hits = g_hits_cpu.load(std::memory_order_acquire); hits != nullptr) {
+		stats.gpu_refused = *hits;
+	}
 	return stats;
 }
 
