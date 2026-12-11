@@ -167,9 +167,12 @@ public:
 	virtual Step Next(Tuple* op, bool* has_regs, RegsDigest* regs, uint64_t* dirty, bool* read_race) = 0;
 	// The result of a lockstep op Kyty executed (value; suspended results are not answered, the packet is retried).
 	virtual void Answer(OpKind kind, uint64_t value) = 0;
-	// Kyty executed a ReadCheck-able guest read (register pairs) and hashed these bytes: lets the implementation compare its own read.
-	virtual void NoteKytyRead(uint64_t address, uint64_t size, uint64_t hash) = 0;
 };
+// Implemented in shadow_kyty.cpp (keel_gpu only; tests that need them include that file).
+[[nodiscard]] RegsDigest HashRegs(const Libs::Graphics::HW::Context& c, const Libs::Graphics::HW::UserConfig& u, const Libs::Graphics::HW::Shader& s);
+[[nodiscard]] bool MapKytyKind(uint32_t kyty_cp_seq_kind, OpKind* out);
+[[nodiscard]] bool KytyToTuple(uint32_t kyty_cp_seq_kind, uint64_t packet, uint16_t kyty_header_flags, const void* payload, const void* data, uint32_t data_size, Tuple* out);
+
 using FrontRefFactory = FrontRef* (*)();
 void SetFrontRefFactory(FrontRefFactory f) noexcept;
 [[nodiscard]] FrontRefFactory GetFrontRefFactory() noexcept;
