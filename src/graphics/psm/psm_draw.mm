@@ -1604,8 +1604,13 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	    args.kind == DrawArgs::Kind::Indexed || args.kind == DrawArgs::Kind::IndexedIndirect;
 	profile.Begin();
 	// Nothing of the draw is resolved yet, so it may begin the next tick.
+	static const FlushWord dry_word {std::getenv("NPS5_PSM_FLUSH_DRY")};
 	if (CommitBeforePass(Sync::FlushState()) && CommandBufferOpen() && OpensPass(pass)) {
 		Sync::CommitBeforePass();
+	} else if (static FlushDry dry; dry_word.count != 0 &&
+	           dry.BeforeDraw(Sync::CurrentTick(), dry_word.At(GetCounters().presents.load(std::memory_order_relaxed)), Sync::Backlog) &&
+	           CommandBufferOpen()) {
+		Sync::CommitDry();
 	}
 	// MTLFunctions.
 	uint32_t vertex_flags = ctx.GetClipControl().dx_clip_space ? ShaderFlagNone
