@@ -718,7 +718,4 @@ PSM_TEST(raster_flat_shade) {
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
-int main(int argc, char** argv) {
-	setenv("NPS5_PSM_META_COPY", "1", 0); // off by default; the library reads it once
-	return Conf::RunMain(argc, argv, Body);
-}
+int main(int argc, char** argv) { return Conf::RunMain(argc, argv, Body); }

@@ -1931,9 +1931,9 @@ bool ResolveAlias(Surface& s) {
 
 // A depth buffer whose memory was last written as an image of plain numbers of its size (a kernel that makes a small
 // depth buffer: R32F over Z32F): it takes that image's texels. True: it did, and holds its current contents.
-// NPS5_PSM_DEPTH_FROM_IMAGE=1; without it (the default) it starts from a clear instead.
+// NPS5_PSM_DEPTH_FROM_IMAGE=0: it starts from a clear instead.
 bool TakeDepthNumbers(Surface& s) {
-	static const bool on = EnvBool("NPS5_PSM_DEPTH_FROM_IMAGE", false);
+	static const bool on = EnvBool("NPS5_PSM_DEPTH_FROM_IMAGE", true);
 	if (!on || !s.is_depth || s.samples != 1 || s.memory_newer) {
 		return false;
 	}
