@@ -2,6 +2,7 @@
 // keel/render.h: the table, the registry and a recording fake renderer driven the way the front end drives it. No GPU.
 // psm-src: src/keel/front/render_registry.cpp
 #include "keel/front_convert.h"
+#include "keel/front_hold.h"
 #include "keel/render.h"
 #include "psm_test.h"
 
@@ -126,6 +127,112 @@ PSM_TEST(regs_validity) {
 	PSM_CHECK(!r.Valid());
 	r.sh  = reinterpret_cast<Libs::Graphics::HW::Shader*>(0x30);
 	PSM_CHECK(r.Valid());
+}
+
+// ---- stream control ----
+namespace {
+struct StreamLog {
+	std::vector<std::string> calls;
+	uint64_t                 tick = 1, gpu_tick = 0, activity = 0;
+	std::vector<Keel::DeferKind> kinds;
+	int ran = 0;
+};
+StreamLog g_stream;
+
+Keel::Renderer MakeStreamFake() {
+	Keel::Renderer r = MakeFake();
+	r.connect = [](const Keel::StreamLink& l) { g_stream.calls.push_back("connect"); if (l.tick) l.tick->store(g_stream.tick); };
+	r.disconnect = [] { g_stream.calls.push_back("disconnect"); };
+	r.current_tick = [] { return g_stream.tick; };
+	r.known_gpu_tick = [] { return g_stream.gpu_tick; };
+	r.activity = [] { return g_stream.activity; };
+	r.lazy_lead = [] { return int64_t {2}; };
+	r.wait_tick = [](uint64_t) { g_stream.calls.push_back("wait_tick"); };
+	r.flush = [](Keel::FlushCause, bool) { g_stream.calls.push_back("flush"); return ++g_stream.tick; };
+	r.slice_end = [](bool idle) { g_stream.calls.push_back(idle ? "slice_end(idle)" : "slice_end"); return Keel::FlushAnswer::Hold; };
+	r.backlog = [] { return uint64_t {7}; };
+	r.note_flush_held = [] {};
+	r.set_progress_hook = [](void (*)(void*), void*) {};
+	r.defer_priority = [](void (*fn)(void*), void* arg, Keel::DeferKind k) { g_stream.kinds.push_back(k); fn(arg); };
+	r.defer = [](void (*fn)(void*), void* arg) { fn(arg); };
+	r.pop_ready = [] {}; r.pop_pending = [] {}; r.drain_priority = [] {}; r.wait_priority = [](uint64_t) {};
+	r.drain_draws = [] {}; r.drain_draws_for_label = [] {}; r.end_rendering = [] {};
+	r.barrier = [](Keel::BarrierKind) {};
+	r.label_fill = [](uint64_t, uint64_t, uint32_t) { return true; };
+	r.take_query_clear = [](uint64_t, uint64_t) { return false; };
+	r.is_gpu_written = [](uint64_t, uint64_t) { return false; };
+	r.log_guest_write = [](const char*, uint64_t, uint64_t) {};
+	r.presents = [] { return uint64_t {3}; };
+	return r;
+}
+} // namespace
+
+PSM_TEST(stream_group_is_required_as_a_whole) {
+	const auto full = MakeStreamFake();
+	PSM_CHECK(full.HasCore() && full.HasStream());
+	PSM_CHECK(!MakeFake().HasStream());
+	auto r = full;
+	r.slice_end = nullptr;
+	PSM_CHECK(!r.HasStream());
+}
+
+PSM_TEST(deferred_callbacks_run_exactly_once_with_their_argument) {
+	g_stream = {};
+	const auto fake = MakeStreamFake();
+	int hits = 0;
+	struct Box { int* hits; };
+	Box box {&hits};
+	fake.defer_priority([](void* a) { ++*static_cast<Box*>(a)->hits; }, &box, Keel::DeferKind::EopInterrupt);
+	fake.defer([](void* a) { ++*static_cast<Box*>(a)->hits; }, &box);
+	PSM_EQ(hits, 2);
+	PSM_CHECK(g_stream.kinds.size() == 1 && g_stream.kinds[0] == Keel::DeferKind::EopInterrupt);
+}
+
+PSM_TEST(stream_link_hands_over_the_front_ends_atomics) {
+	g_stream = {};
+	g_stream.tick = 41;
+	const auto fake = MakeStreamFake();
+	std::atomic<uint64_t> tick {0}, gpu {0};
+	Keel::StreamLink link;
+	link.tick = &tick;
+	link.gpu_tick = &gpu;
+	fake.connect(link);
+	PSM_EQ(tick.load(), 41u);
+	fake.disconnect();
+	PSM_CHECK((g_stream.calls == std::vector<std::string> {"connect", "disconnect"}));
+}
+
+// Differential: HoldTracker against the inline bookkeeping CommandScheduler::Flush had (m_flush_held / g_held_activity),
+// over random answer and activity sequences (20000 steps, seed printed).
+PSM_TEST(hold_tracker_differential) {
+	struct Old { // psm_seam_sync.mm before the table
+		bool held = false; uint64_t held_activity = 0;
+		void Step(uint64_t activity, Keel::FlushAnswer answer, bool& idle_out) {
+			idle_out = held && activity == held_activity;
+			switch (answer) {
+				case Keel::FlushAnswer::Hold: held = true; held_activity = activity; break;
+				case Keel::FlushAnswer::Wait: break;
+				case Keel::FlushAnswer::Commit: held = false; break;
+			}
+		}
+	};
+	uint64_t x = 0x4b45454c;
+	auto next = [&x] { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
+	std::printf("seed 0x4b45454c\n");
+	Old old;
+	Keel::Front::HoldTracker now;
+	uint64_t activity = 0;
+	for (int i = 0; i < 20000; i++) {
+		if (next() % 3 != 0) activity += next() % 3; // often unchanged: the idle case
+		const auto answer = static_cast<Keel::FlushAnswer>(next() % 3);
+		bool old_idle = false;
+		const bool new_idle = now.Idle(activity);
+		old.Step(activity, answer, old_idle);
+		now.OnAnswer(answer, activity);
+		PSM_CHECK(new_idle == old_idle);
+		PSM_CHECK(now.held == old.held && now.held_activity == old.held_activity);
+		if (next() % 17 == 0) { now.Release(); old.held = false; }
+	}
 }
 
 PSM_TEST_MAIN()

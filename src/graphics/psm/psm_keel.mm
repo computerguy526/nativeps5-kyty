@@ -11,6 +11,9 @@
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_slice.h"
+#include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_texture.h"
 
@@ -71,6 +74,73 @@ void ApiPresent(const Keel::PresentInfo& info) {
 	}
 }
 
+// ---- stream control: the sync / flush / defer group (behaviour reference: psm_seam_sync.mm before the table) ----
+bool (*g_front_recording)() = nullptr;
+bool IsRecordingThread() { return (g_front_recording != nullptr && g_front_recording()) || P::StageQueue::OnStage(); }
+
+void ApiConnect(const Keel::StreamLink& link) {
+	g_front_recording = link.front_is_recording_thread;
+	P::Sync::SetTickMirror(link.tick, link.gpu_tick);
+	P::Sync::SetPassMirror(link.pass_open, link.pass_serial);
+	P::Sync::SetRecordingThreadCheck(IsRecordingThread);
+	P::Sync::SetDrawDrain([] { P::DrainDraws(); });
+}
+void ApiDisconnect() {
+	P::Sync::SetTickMirror(nullptr, nullptr);
+	P::Sync::SetPassMirror(nullptr, nullptr);
+}
+uint64_t ApiCurrentTick() { return P::Sync::CurrentTick(); }
+uint64_t ApiKnownGpuTick() { return P::Sync::KnownGpuTick(); }
+uint64_t ApiActivity() { return P::Sync::Activity(); }
+int64_t  ApiLazyLead() { return P::Sync::FlushState().lazy; }
+void     ApiWaitTick(uint64_t tick) { P::Sync::Wait(tick, P::Sync::WaitReason::Tick); }
+uint64_t ApiFlush(Keel::FlushCause cause, bool force) {
+	return P::Sync::Flush(cause == Keel::FlushCause::SliceEnd ? P::Sync::FlushCause::SliceEnd : P::Sync::FlushCause::Other, force);
+}
+Keel::FlushAnswer ApiSliceEnd(bool idle) {
+	switch (P::SliceEnd(idle)) {
+		case P::FlushAnswer::Hold: return Keel::FlushAnswer::Hold;
+		case P::FlushAnswer::Wait: return Keel::FlushAnswer::Wait;
+		default: return Keel::FlushAnswer::Commit;
+	}
+}
+uint64_t ApiBacklog() { return P::SliceBacklog(); }
+void     ApiNoteFlushHeld() { P::Sync::NoteFlushHeld(); }
+void     ApiSetProgressHook(void (*hook)(void*), void* ctx) { P::Sync::SetProgressHook(hook, ctx); }
+void ApiDeferPriority(void (*fn)(void*), void* arg, Keel::DeferKind kind) {
+	P::Sync::DeferPriorityOperation([fn, arg] { fn(arg); },
+	                                kind == Keel::DeferKind::EopInterrupt ? P::Sync::OpKind::EopInterrupt : P::Sync::OpKind::Generic);
+}
+void ApiDefer(void (*fn)(void*), void* arg) { P::Sync::DeferOperation([fn, arg] { fn(arg); }); }
+void ApiPopReady() { P::Sync::PopReadyOperations(); }
+void ApiPopPending() { P::Sync::PopPendingOperations(); }
+void ApiDrainPriority() { P::Sync::DrainPriorityOperations(); }
+void ApiWaitPriority(uint64_t tick) { P::Sync::WaitPriorityOperations(tick); }
+void ApiDrainDraws() { P::DrainDraws(); }
+void ApiDrainDrawsForLabel() { P::DrainDrawsForLabel(); }
+void ApiEndRendering() {
+	P::DrainDraws();
+	if (P::PassOpen()) {
+		P::EndPass(P::EndReason::Other);
+	}
+}
+void ApiBarrier(Keel::BarrierKind kind) {
+	P::Sync::BarrierKind k = P::Sync::BarrierKind::GfxEop;
+	switch (kind) {
+		case Keel::BarrierKind::GfxEop: k = P::Sync::BarrierKind::GfxEop; break;
+		case Keel::BarrierKind::ComputeRelease: k = P::Sync::BarrierKind::ComputeRelease; break;
+		case Keel::BarrierKind::AcquireMem: k = P::Sync::BarrierKind::AcquireMem; break;
+		case Keel::BarrierKind::CsPartialFlush: k = P::Sync::BarrierKind::CsPartialFlush; break;
+		case Keel::BarrierKind::PsPartialFlush: k = P::Sync::BarrierKind::PsPartialFlush; break;
+	}
+	P::DrawBarrier(static_cast<uint32_t>(k)); // behind the queued draws
+}
+bool     ApiLabelFill(uint64_t dst, uint64_t bytes, uint32_t value) { return P::Sync::LabelFill(dst, bytes, value); }
+bool     ApiTakeQueryClear(uint64_t dst, uint64_t bytes) { return P::Sync::TakeQueryClear(dst, bytes); }
+bool     ApiIsGpuWritten(uint64_t addr, uint64_t size) { return P::Memory::IsGpuWritten(addr, size); }
+void     ApiLogGuestWrite(const char* what, uint64_t addr, uint64_t size) { P::Memory::LogGuestWrite(what, addr, size); }
+uint64_t ApiPresents() { return P::GetCounters().presents.load(std::memory_order_relaxed); }
+
 const Keel::Renderer kPsm = [] {
 	Keel::Renderer r;
 	r.shutdown          = ApiShutdown;
@@ -91,6 +161,14 @@ const Keel::Renderer kPsm = [] {
 	r.gpu_write_pending = ApiGpuWritePending;
 	r.wait_idle         = ApiWaitIdle;
 	r.present           = ApiPresent;
+	r.connect = ApiConnect; r.disconnect = ApiDisconnect; r.current_tick = ApiCurrentTick; r.known_gpu_tick = ApiKnownGpuTick;
+	r.activity = ApiActivity; r.lazy_lead = ApiLazyLead; r.wait_tick = ApiWaitTick; r.flush = ApiFlush; r.slice_end = ApiSliceEnd;
+	r.backlog = ApiBacklog; r.note_flush_held = ApiNoteFlushHeld; r.set_progress_hook = ApiSetProgressHook;
+	r.defer_priority = ApiDeferPriority; r.defer = ApiDefer; r.pop_ready = ApiPopReady; r.pop_pending = ApiPopPending;
+	r.drain_priority = ApiDrainPriority; r.wait_priority = ApiWaitPriority; r.drain_draws = ApiDrainDraws;
+	r.drain_draws_for_label = ApiDrainDrawsForLabel; r.end_rendering = ApiEndRendering; r.barrier = ApiBarrier;
+	r.label_fill = ApiLabelFill; r.take_query_clear = ApiTakeQueryClear; r.is_gpu_written = ApiIsGpuWritten;
+	r.log_guest_write = ApiLogGuestWrite; r.presents = ApiPresents;
 	return r;
 }();
 // The table is installed when the library loads, before the host starts the GPU (psm is keel_gpu's only renderer).

@@ -4,6 +4,8 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/window/macosMenuConfig.h"
 #include "graphics/presentation/window/windowTitle.h"
+#include "keel/host.h"
+#include "keel/host/menu.h"
 
 #include <SDL3/SDL.h>
 #include <string>
@@ -367,6 +369,62 @@ void LoadInteractiveMenuConfig() {
 	std::fflush(stdout);
 }
 
+// KEEL_HOST=1: the same two menus from the model of keel/host/menu.h (tested in tests/keel/KeelMenuLayerTests.cpp); the AppKit
+// calls and the action target stay the ones above. Returns the Graphics menu and fills the item handles by tag.
+void* BuildKeelMenus(MenuItems& s, void* app_mi, const std::string& app_name) {
+#if defined(KYTY_PSM)
+	constexpr bool kPsm = true;
+#else
+	constexpr bool kPsm = false;
+#endif
+	Keel::Host::Menu::Options mo;
+	mo.get      = EnvLookup;
+	mo.psm      = kPsm;
+	mo.app_name = app_name;
+	mo.playroom = IsPlayroomTitle();
+	if (mo.playroom) {
+		const bool env_set = std::getenv("NPS5_PLAYROOM_RENDER") != nullptr;
+		s.render_index     = ReadPlayroomRender();
+		s.render_usable    = !env_set && !GameSettingsFile().empty();
+		mo.render_usable   = s.render_usable;
+		for (const char* label: kPlayroomRenderLabels) {
+			mo.render_labels.emplace_back(label);
+		}
+	}
+	const auto model = Keel::Host::Menu::Build(mo);
+	if (model.size() != 2) {
+		return nullptr;
+	}
+	s.fx_usable = MenuConfig::UpscaleUsable(EnvLookup, kPsm);
+	s.fg_ok     = MenuConfig::FrameGenUsable(kPsm);
+	void* menus[2] = {NewObj("NSMenu"), nullptr};
+	void* gfx = reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSMenu"), sel_registerName("alloc"));
+	gfx = reinterpret_cast<IdIdFn>(objc_msgSend)(gfx, sel_registerName("initWithTitle:"), NsString(model[1].title.c_str()));
+	reinterpret_cast<VoidBoolFn>(objc_msgSend)(gfx, sel_registerName("setAutoenablesItems:"), 0);
+	menus[1] = gfx;
+	for (int m = 0; m < 2; m++) {
+		for (const auto& it: model[static_cast<size_t>(m)].items) {
+			if (it.separator) {
+				AddSeparator(menus[m]);
+				continue;
+			}
+			const bool clickable = it.tag != 0;
+			void* item = AddItem(menus[m], it.title.c_str(), it.key.c_str(), it.mods, it.tag, clickable ? s.target : nullptr,
+			                     clickable && it.enabled);
+			using namespace Keel::Host::Menu;
+			if (it.tag == kTitleSpeed) s.speed = item;
+			else if (it.tag == kScaleOff) s.scale_off = item;
+			else if (it.tag == kScaleSpat) s.scale_spat = item;
+			else if (it.tag == kScaleTemp) s.scale_temp = item;
+			else if (it.tag == kFgOff) s.fg_off = item;
+			else if (it.tag == kFgOn) s.fg_on = item;
+			else if (it.tag >= kRenderFirst && it.tag < kRenderFirst + 4) s.render_items[it.tag - kRenderFirst] = item;
+		}
+	}
+	reinterpret_cast<VoidIdFn>(objc_msgSend)(app_mi, sel_registerName("setSubmenu:"), menus[0]);
+	return gfx;
+}
+
 } // namespace
 
 void MacosMenuInit(SDL_Window* window) {
@@ -432,57 +490,64 @@ void MacosMenuInit(SDL_Window* window) {
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(menubar, sel_registerName("addItem:"), app_mi);
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(menubar, sel_registerName("addItem:"), gfx_mi);
 
-	// App menu
-	void* app_menu = NewObj("NSMenu");
-	AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
-	AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
-	s.speed = AddItem(app_menu, "Frame Rate in Window Title", "", 0, kTitleSpeed, s.target);
-	if (MenuConfig::TrophyViewerItem(EnvLookup)) {
-		AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
+	void* gfx_menu = nullptr;
+	if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		gfx_menu = BuildKeelMenus(s, app_mi, app_name);
 	}
-	AddSeparator(app_menu);
-	const std::string quit_title = "Quit " + app_name;
-	AddItem(app_menu, quit_title.c_str(), "q", kCmdMask, kQuit, s.target);
-	reinterpret_cast<VoidIdFn>(objc_msgSend)(app_mi, sel_registerName("setSubmenu:"), app_menu);
-
-	// Graphics / MetalFX menu
-	void* gfx_menu =
-	    reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSMenu"), sel_registerName("alloc"));
-	gfx_menu = reinterpret_cast<IdIdFn>(objc_msgSend)(gfx_menu, sel_registerName("initWithTitle:"),
-	                                                  NsString("Graphics"));
-	reinterpret_cast<VoidBoolFn>(objc_msgSend)(gfx_menu, sel_registerName("setAutoenablesItems:"),
-	                                           0);
-#if defined(KYTY_PSM)
-	constexpr bool kPsm = true; // the Metal renderer: rows that cannot work there are grey, with the reason
-#else
-	constexpr bool kPsm = false;
-#endif
-	s.fx_usable            = MenuConfig::UpscaleUsable(EnvLookup, kPsm);
-	const bool fg_usable   = MenuConfig::FrameGenUsable(kPsm);
-	AddItem(gfx_menu, s.fx_usable ? "Upscaling (MetalFX)" : MenuConfig::kUpscaleGreyTitle, "", 0, 0, nullptr, false);
-	s.scale_off  = AddItem(gfx_menu, "Off (Game Upscaler)", "", 0, kScaleOff, s.target, s.fx_usable);
-	s.scale_spat = AddItem(gfx_menu, "MetalFX Spatial", "", 0, kScaleSpat, s.target, s.fx_usable);
-	s.scale_temp = AddItem(gfx_menu, "MetalFX Temporal", "", 0, kScaleTemp, s.target, s.fx_usable);
-	AddSeparator(gfx_menu);
-	AddItem(gfx_menu, fg_usable ? "Frame Generation (MetalFX)" : MenuConfig::kFrameGenGreyTitle, "", 0, 0, nullptr, false);
-	s.fg_off = AddItem(gfx_menu, "Off", "", 0, kFgOff, s.target, fg_usable);
-	s.fg_on  = AddItem(gfx_menu, "MetalFX Frame Interpolation (2x)", "", 0, kFgOn, s.target, fg_usable);
-	s.fg_ok  = fg_usable;
-	AddSeparator(gfx_menu);
-	if (IsPlayroomTitle()) {
-		const bool env_set = std::getenv("NPS5_PLAYROOM_RENDER") != nullptr;
-		s.render_index     = ReadPlayroomRender();
-		s.render_usable    = !env_set && !GameSettingsFile().empty();
-		AddSeparator(gfx_menu);
-		AddItem(gfx_menu, "Render Resolution (applies at next launch)", "", 0, 0, nullptr, false);
-		for (int i = 0; i < 4; i++) {
-			s.render_items[i] = AddItem(gfx_menu, kPlayroomRenderLabels[i], "", 0, kRenderFirst + i,
-			                            s.target, s.render_usable);
+	if (gfx_menu == nullptr) {
+		// App menu
+		void* app_menu = NewObj("NSMenu");
+		AddItem(app_menu, "Toggle Fullscreen", "f", kCmdMask | kCtrlMask, kFullscreen, s.target);
+		AddItem(app_menu, "Performance Overlay", "p", kCmdMask, kOverlay, s.target);
+		s.speed = AddItem(app_menu, "Frame Rate in Window Title", "", 0, kTitleSpeed, s.target);
+		if (MenuConfig::TrophyViewerItem(EnvLookup)) {
+			AddItem(app_menu, "Trophies Viewer", "t", kCmdMask, kTrophies, s.target);
 		}
+		AddSeparator(app_menu);
+		const std::string quit_title = "Quit " + app_name;
+		AddItem(app_menu, quit_title.c_str(), "q", kCmdMask, kQuit, s.target);
+		reinterpret_cast<VoidIdFn>(objc_msgSend)(app_mi, sel_registerName("setSubmenu:"), app_menu);
+
+		// Graphics / MetalFX menu
+		gfx_menu =
+		    reinterpret_cast<IdFn>(objc_msgSend)(objc_getClass("NSMenu"), sel_registerName("alloc"));
+		gfx_menu = reinterpret_cast<IdIdFn>(objc_msgSend)(gfx_menu, sel_registerName("initWithTitle:"),
+		                                                  NsString("Graphics"));
+		reinterpret_cast<VoidBoolFn>(objc_msgSend)(gfx_menu, sel_registerName("setAutoenablesItems:"),
+		                                           0);
+	#if defined(KYTY_PSM)
+		constexpr bool kPsm = true; // the Metal renderer: rows that cannot work there are grey, with the reason
+	#else
+		constexpr bool kPsm = false;
+	#endif
+		s.fx_usable            = MenuConfig::UpscaleUsable(EnvLookup, kPsm);
+		const bool fg_usable   = MenuConfig::FrameGenUsable(kPsm);
+		AddItem(gfx_menu, s.fx_usable ? "Upscaling (MetalFX)" : MenuConfig::kUpscaleGreyTitle, "", 0, 0, nullptr, false);
+		s.scale_off  = AddItem(gfx_menu, "Off (Game Upscaler)", "", 0, kScaleOff, s.target, s.fx_usable);
+		s.scale_spat = AddItem(gfx_menu, "MetalFX Spatial", "", 0, kScaleSpat, s.target, s.fx_usable);
+		s.scale_temp = AddItem(gfx_menu, "MetalFX Temporal", "", 0, kScaleTemp, s.target, s.fx_usable);
 		AddSeparator(gfx_menu);
-		AddItem(gfx_menu, "Output Resolution", "", 0, 0, nullptr, false);
+		AddItem(gfx_menu, fg_usable ? "Frame Generation (MetalFX)" : MenuConfig::kFrameGenGreyTitle, "", 0, 0, nullptr, false);
+		s.fg_off = AddItem(gfx_menu, "Off", "", 0, kFgOff, s.target, fg_usable);
+		s.fg_on  = AddItem(gfx_menu, "MetalFX Frame Interpolation (2x)", "", 0, kFgOn, s.target, fg_usable);
+		s.fg_ok  = fg_usable;
+		AddSeparator(gfx_menu);
+		if (IsPlayroomTitle()) {
+			const bool env_set = std::getenv("NPS5_PLAYROOM_RENDER") != nullptr;
+			s.render_index     = ReadPlayroomRender();
+			s.render_usable    = !env_set && !GameSettingsFile().empty();
+			AddSeparator(gfx_menu);
+			AddItem(gfx_menu, "Render Resolution (applies at next launch)", "", 0, 0, nullptr, false);
+			for (int i = 0; i < 4; i++) {
+				s.render_items[i] = AddItem(gfx_menu, kPlayroomRenderLabels[i], "", 0, kRenderFirst + i,
+				                            s.target, s.render_usable);
+			}
+			AddSeparator(gfx_menu);
+			AddItem(gfx_menu, "Output Resolution", "", 0, 0, nullptr, false);
+		}
+		AddItem(gfx_menu, "Reset Temporal & FrameGen History", "", 0, kResetFx, s.target);
+
 	}
-	AddItem(gfx_menu, "Reset Temporal & FrameGen History", "", 0, kResetFx, s.target);
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(gfx_mi, sel_registerName("setSubmenu:"), gfx_menu);
 
 	reinterpret_cast<VoidIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), menubar);
