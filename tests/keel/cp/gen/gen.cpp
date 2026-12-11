@@ -67,7 +67,7 @@ constexpr uint32_t kAny = 0xffffffffu;
 constexpr Run kCx[] = {
 	{0x0, 1, false, kAny},   {0x2, 1, false, kAny},   {0x3, 2, true, kAny},     {0x7, 1, false, kAny},   {0x8, 2, true, kAny},
 	{0xA, 1, false, kAny},   {0xB, 1, false, kAny},   {0xC, 2, true, kAny},     {0x10, 1, false, kAny},  {0x11, 1, false, kAny},
-	{0x80, 1, false, kAny},  {0x81, 2, true, kAny},   {0x8D, 1, false, kAny},   {0x8E, 2, true, kAny},   {0x90, 2, true, kAny},
+	{0x80, 1, false, kAny},  {0x81, 2, true, kAny},   {0x8D, 1, false, kAny},   {0x8E, 1, false, kAny},  {0x90, 2, true, kAny},
 	{0x94, 32, true, kAny},  {0xB4, 32, true, kAny},  {0x105, 4, true, kAny},   {0x10B, 1, false, kAny},  {0x10C, 2, true, kAny},
 	{0x10F, 96, true, kAny}, {0x191, 32, true, kAny}, {0x1B1, 1, false, kAny},  {0x1B3, 2, true, kAny},   {0x1B6, 1, false, kAny},
 	{0x1B8, 1, false, kAny}, {0x1C3, 3, true, kAny},  {0x1E0, 1, false, kAny},  {0x1E1, 1, false, kAny},  {0x1E2, 1, false, kAny},
