@@ -720,9 +720,11 @@ void InitDevice() {
 	if (EnvBool("NPS5_PSM_PLAY", false)) {
 		std::string words;
 		for (const char* name: {"NPS5_PSM_GUARD_ON", "NPS5_PSM_NATIVE_MESH_INDIRECT", "NPS5_PSM_LABELS", "NPS5_PSM_LINK", "NPS5_PSM_BINDLESS",
-		                        "NPS5_PSM_LIST", "NPS5_PSM_LODSTATS", "NPS5_PSM_FLIP_NOW", "NPS5_PSM_FRAME_DONE", "NPS5_PSM_BLOCK_VIEWS", "NPS5_PSM_PACING"}) {
+		                        "NPS5_PSM_LIST", "NPS5_PSM_LODSTATS", "NPS5_PSM_FLIP_NOW", "NPS5_PSM_FRAME_DONE", "NPS5_PSM_TOUCHED", "NPS5_PSM_BLOCK_VIEWS",
+		                        "NPS5_PSM_PACING", "KYTY_METALFX", "KYTY_METALFX_PASS", "KYTY_SHARPEN", "KYTY_MACOS_MENUBAR"}) {
 			if (const char* value = std::getenv(name); value != nullptr && *value != 0) {
-				words += std::string(" ") + (name + std::strlen("NPS5_PSM_")) + "=" + value;
+				const bool own = std::strncmp(name, "NPS5_PSM_", std::strlen("NPS5_PSM_")) == 0;
+				words += std::string(" ") + (own ? name + std::strlen("NPS5_PSM_") : name) + "=" + value;
 			}
 		}
 		PSM_LOG("NPS5_PSM_PLAY:%s", words.c_str());

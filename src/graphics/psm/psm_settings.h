@@ -230,6 +230,7 @@ inline constexpr Word PlayWords[] = {
     {"NPS5_PSM_LODSTATS", "1"},       // full texture detail, where the profile has KYTY_LOD_STATS_MODE=gpu
     {"NPS5_PSM_FRAME_DONE", "1"},     // the game does not write over a frame that the GPU still reads
     {"NPS5_PSM_TOUCHED", "1"},        // tables that shaders write are not read one submission old (KYTY_CP_SEQ=1)
+    {"KYTY_MACOS_MENUBAR", "1"},      // the menu that turns MetalFX off and on while playing
 };
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {
@@ -251,7 +252,22 @@ inline constexpr Word PlayQueries[] = {
     {"NPS5_PSM_QUERY_BATCH", "1"}, // thousands of occlusion queries a frame, in one go: a hitch of 60 ms is one of 35
     {"NPS5_PSM_QUERY_SKIP", "1"},  // and their boxes are not prepared
 };
-inline constexpr PlayTitle PlayTitles[] = {{"PPSA07631", PlayVirtualTextures}, {"PPSA21567", PlayQueries}};
+// MetalFX, off with KYTY_METALFX=off. How large the scene is drawn is not up to this library: the launcher and the title's
+// own option have said so before it is loaded. (A title whose profile has KYTY_METALFX needs nothing here.)
+inline constexpr Word PlayTemporal[] = {
+    {"KYTY_METALFX", "temporal"},
+};
+inline constexpr Word PlaySpatial[] = {
+    {"KYTY_METALFX", "spatial"},
+    {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, // the last colour pass
+    {"KYTY_METALFX_MAX_IN_W", "4096"},
+};
+inline constexpr PlayTitle PlayTitles[] = {
+    {"PPSA07631", PlayVirtualTextures},
+    {"PPSA21567", PlayQueries},
+    {"PPSA21567", PlayTemporal},
+    {"PPSA01325", PlaySpatial},
+};
 
 // get, set: as ApplyFast. Whether the word is on.
 template <typename Get, typename Set>

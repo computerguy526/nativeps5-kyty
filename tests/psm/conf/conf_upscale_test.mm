@@ -3,6 +3,8 @@
 // psm-src: tests/psm/conf/conf_host.mm
 #include "conf/conf_case.h"
 
+#import <AppKit/AppKit.h>
+
 #include <cstdlib>
 using namespace Conf;
 
@@ -73,6 +75,55 @@ PSM_TEST(upscale_follows_the_menu) {
 	frame();
 	PSM_CHECK(scaled(Pass(128, 72, 256, 144, nullptr)));
 	PSM_EQ(get(), 1);
+}
+
+// The same by the menu bar's own entries, as a person picks them.
+PSM_TEST(upscale_menu_bar) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto init  = reinterpret_cast<void (*)(void*)>(Symbol("_ZN4Libs8Graphics13MacosMenuInitEP10SDL_Window"));
+	const auto get   = reinterpret_cast<uint8_t (*)()>(Symbol("_ZN4Libs8Graphics7MetalFx14GetUpscaleModeEv"));
+	const auto frame = reinterpret_cast<void (*)()>(Symbol("_ZN4Libs8Graphics3Psm7Upscale8FrameEndEv"));
+	PSM_CHECK(init != nullptr && get != nullptr && frame != nullptr);
+	if (init == nullptr || get == nullptr || frame == nullptr) return;
+	const auto scaled = [](const Image& img) { return !NearPixel(img.At(40, 70), {{0, 1, 0, 1}}, 0.01f); };
+	if (!scaled(Pass(128, 72, 256, 144, nullptr))) { // this GPU has no MetalFX
+		PsmTest::Skipped() = true;
+		return;
+	}
+	setenv("NPS5_TITLE_RUN", "1", 1); // (nothing saved is read or written)
+	// (the menu is the main thread's, which waits in its run loop; the frames are this one's)
+	const auto on_main = [](auto&& what) {
+		__block bool ok = false;
+		dispatch_sync(dispatch_get_main_queue(), ^{ ok = what([NSApplication sharedApplication]); });
+		return ok;
+	};
+	PSM_CHECK(on_main([&](NSApplication* app) {
+		NSMenu* before = app.mainMenu;
+		init(nullptr);
+		return app.mainMenu == before; // the application keeps its own menu ...
+	}));
+	setenv("KYTY_MACOS_MENUBAR", "1", 1); // ... without this word
+	const auto pick = [&](NSString* title) {
+		const bool done = on_main([&](NSApplication* app) {
+			init(nullptr);
+			for (NSMenuItem* top in app.mainMenu.itemArray) {
+				if (NSMenuItem* item = [top.submenu itemWithTitle:title]; item != nil && item.target != nil) {
+					reinterpret_cast<void (*)(id, SEL, id)>([item.target methodForSelector:item.action])(item.target, item.action, item);
+					return true;
+				}
+			}
+			return false;
+		});
+		frame();
+		return done;
+	};
+	PSM_CHECK(pick(@"Off (Game Upscaler)"));
+	PSM_EQ(get(), 0);
+	EXPECT_ALL(Pass(128, 72, 256, 144, nullptr), {{0, 1, 0, 1}});
+	PSM_CHECK(pick(@"MetalFX Spatial"));
+	PSM_EQ(get(), 1);
+	PSM_CHECK(scaled(Pass(128, 72, 256, 144, nullptr)));
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

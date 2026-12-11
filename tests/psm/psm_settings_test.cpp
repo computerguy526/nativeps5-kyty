@@ -299,4 +299,47 @@ PSM_TEST(play_is_one_word) {
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"KYTY_FPS_LIMIT_MILLI", "auto"}}) && !env.contains("NPS5_PSM_PACING"));
 }
 
+// Everything that playing a title means: a word more or less is a change of what people see.
+PSM_TEST(play_words_of_each_title) {
+	using Words = std::map<std::string, std::string>;
+	const Words everywhere = {
+	    {"NPS5_PSM_PLAY", "1"},          {"NPS5_PSM_GUARD_ON", "1"},   {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}, {"NPS5_PSM_FAST", "1"},
+	    {"NPS5_PSM_LABELS", "auto"},     {"NPS5_PSM_LINK", "1"},       {"NPS5_PSM_BINDLESS", "profile"},       {"NPS5_PSM_LIST", "1"},
+	    {"NPS5_PSM_LODSTATS", "1"},      {"NPS5_PSM_FRAME_DONE", "1"}, {"NPS5_PSM_TOUCHED", "1"},              {"KYTY_MACOS_MENUBAR", "1"},
+	};
+	const Words temporal = {{"NPS5_PSM_FLIP_NOW", "1"}, {"NPS5_PSM_QUERY_BATCH", "1"}, {"NPS5_PSM_QUERY_SKIP", "1"}, {"KYTY_METALFX", "temporal"}};
+	const Words spatial  = {{"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, {"KYTY_METALFX_MAX_IN_W", "4096"}};
+	const Words virtual_textures = {{"NPS5_PSM_BLOCK_VIEWS", "1"}, {"KYTY_BACK_ADDRESS_BASES", "1"}, {"KYTY_BACK_ADDRESS_BASES_GFX", "1"}};
+	struct Title {
+		const char* id;
+		Words       own; // (the profile's words, MetalFX's among them, are the launcher's)
+	};
+	const Title titles[] = {{"PPSA21567", temporal}, {"PPSA01325", spatial}, {"PPSA07631", virtual_textures},
+	                        {"PPSA34056", {}},       {"PPSA19461", {}},      {"PPSA28997", {}}};
+	Words      env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set = [&](const char* name, const char* value) { env[name] = value; };
+	for (const auto& title: titles) {
+		auto want = everywhere;
+		want.insert(title.own.begin(), title.own.end());
+		want["NPS5_TITLE_ID"] = title.id;
+		env                   = {{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", title.id}};
+		PSM_CHECK(ApplyPlay(get, set));
+		PSM_CHECK(env == want);
+		// One word turns MetalFX off, and another scaler that somebody asked for stays.
+		for (const char* word: {"off", "spatial"}) {
+			want["KYTY_METALFX"] = word;
+			env = {{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", title.id}, {"KYTY_METALFX", word}};
+			PSM_CHECK(ApplyPlay(get, set));
+			PSM_CHECK(env == want);
+		}
+		// Without the word for playing: nothing of it.
+		env = {{"NPS5_TITLE_ID", title.id}};
+		PSM_CHECK(!ApplyPlay(get, set) && env.size() == 1);
+	}
+}
+
 PSM_TEST_MAIN()
