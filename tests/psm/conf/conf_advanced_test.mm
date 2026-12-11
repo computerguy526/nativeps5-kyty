@@ -478,6 +478,35 @@ PSM_TEST(queue_async_compute) {
 	PSM_EQ(bad, 0);
 }
 
+// The queue that waits is there first, long before the one that writes the label: it really stops. Each way round.
+PSM_TEST(queue_waits_for_a_later_one) {
+	CONF_START();
+	for (const bool graphics_waits : {true, false}) {
+		const uint64_t a = Alloc(4096), b = Alloc(4096), label = Alloc(8, 8), done = Alloc(8, 8);
+		Cmd            waits, writes;
+		waits.w.insert(waits.w.end(),
+		               {0xc0053c00u, 0x13u, static_cast<uint32_t>(label), static_cast<uint32_t>(label >> 32u), 0x55u, 0xffffffffu, 10u});
+		CopyCs(waits, a, b, 1024, 0);
+		waits.Label(done, 0x66u);
+		writes.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(a, 4, 1024, F32_UINT)), {60u}}), 64, 1, 1, 1);
+		writes.Dispatch(16, 1, 1);
+		writes.Label(label, 0x55u);
+		if (graphics_waits) Submit(waits.w);
+		else SubmitCompute(1, waits.w);
+		usleep(20000);
+		CpuReads(done, 4);
+		PSM_CHECK(*HostAs<uint32_t>(done) != 0x66u); // it has not run
+		if (graphics_waits) SubmitCompute(0, writes.w);
+		else Submit(writes.w);
+		PSM_CHECK(WaitValue(done, 0x66u));
+		PSM_CHECK(SubmitAndWait({}));
+		CpuReads(b, 4096);
+		int bad = 0;
+		for (uint32_t i = 0; i < 1024; i++) bad += HostAs<uint32_t>(b)[i] != 60 + i;
+		PSM_EQ(bad, 0);
+	}
+}
+
 PSM_TEST(gds_counter) {
 	CONF_START();
 	const uint64_t dst = Alloc(64);
