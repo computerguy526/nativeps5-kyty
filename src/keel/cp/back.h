@@ -154,7 +154,18 @@ public:
 
 	// Submission start/end bookkeeping (sched calls these around a submission's ops).
 	void BeginSubmission() noexcept; // new submission id
-	void EndSubmission() noexcept;
+	void EndSubmission() noexcept;  // a submission that ends inside an open pass carries its recording to the next graphics slice
+
+	// Slice end (design 3.2 rule 4): renderer->slice_end(idle) -> Commit / Hold / Wait, remembered by HoldTracker. idle: nothing was
+	// recorded since the last held answer (activity unchanged). Regression: slice end in a pass holds its flush (10cc20d71 family).
+	FlushAnswer SliceEnd() noexcept;
+	// Held flush (HoldTracker): a flush was held at a slice end; sched releases it before the recorder sleeps.
+	[[nodiscard]] bool HeldFlushPending() const noexcept { return m_hold.held; }
+	void               ReleaseHeld() noexcept;   // ReleaseHeldFlush: submit the held recording now
+	// Carry: a submission ended inside a pass (e289d19e5): the next graphics slice goes on recording it; a compute slice (or an
+	// idle recorder) first ends the carry with FlushCarry.
+	[[nodiscard]] bool CarryPending() const noexcept { return m_carry; }
+	void               FlushCarry() noexcept;
 	uint64_t SubmissionId() const noexcept { return m_submit_id; }
 
 	void SetDeps(const Deps& d) noexcept { m_d = d; if (!m_d.labels) m_d.labels = m_null_labels; if (!m_d.waits) m_d.waits = m_null_waits; if (!m_d.flips) m_d.flips = m_null_flips; }
@@ -206,6 +217,7 @@ private:
 	Keel::Front::HoldTracker m_hold;
 	uint64_t        m_submit_id = 0;
 	int             m_event_id = 0;
+	bool            m_carry = false;
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;

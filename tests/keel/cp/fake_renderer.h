@@ -47,6 +47,9 @@ struct State {
 	uint32_t flip_req = 100;
 	std::vector<std::string> flips;
 	uint64_t flushes = 0;
+	Keel::FlushAnswer slice_answer = Keel::FlushAnswer::Commit;
+	uint64_t activity = 0;
+	std::vector<bool> slice_idle_asked;
 };
 inline State* g = nullptr;
 
@@ -104,11 +107,11 @@ inline const Keel::Renderer* Table() {
 	r.connect = [](const StreamLink&) {}; r.disconnect = [] {};
 	r.current_tick = [] { return g->tick; };
 	r.known_gpu_tick = [] { return g->gpu_tick.load(); };
-	r.activity = [] { return uint64_t {0}; };
+	r.activity = [] { return g->activity; };
 	r.lazy_lead = [] { return int64_t {0}; };
 	r.wait_tick = [](uint64_t t) { g->timing.push_back("wait_tick"); RunUpTo(t); };
 	r.flush = Flush;
-	r.slice_end = [](bool) { return FlushAnswer::Commit; };
+	r.slice_end = [](bool idle) { g->slice_idle_asked.push_back(idle); return g->slice_answer; };
 	r.backlog = [] { return uint64_t {0}; };
 	r.note_flush_held = [] {};
 	r.set_progress_hook = [](void (*)(void*), void*) {};

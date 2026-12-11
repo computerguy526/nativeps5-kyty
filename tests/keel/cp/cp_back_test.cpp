@@ -394,6 +394,55 @@ void TestScheduleParity() {
 	}
 }
 
+// Named regressions (sched asks, design 3.2 rule 4): e289d19e5 a submission that ends inside a pass carries its recording to the next
+// graphics slice; 10cc20d71 family: a slice end in a pass holds its flush, the next ask with nothing recorded since is "idle", a held
+// flush is released before the recorder sleeps; 5ddd62288 optional submits are not taken inside a pass.
+void TestCarryAndHold() {
+	Rig r;
+	Back b(Fake::Table(), Fake::PortsTable(), Opt());
+	std::atomic<uint64_t> t {1}, gt {0}; bool pass = true; uint64_t serial = 0;
+	StreamLink link; link.tick = &t; link.gpu_tick = &gt; link.pass_open = &pass; link.pass_serial = &serial;
+	b.SetLink(&link);
+	// carry
+	b.BeginSubmission();
+	b.EndSubmission();
+	CHECK(b.CarryPending());
+	b.BeginSubmission(); // the next graphics slice continues it: nothing flushed
+	CHECK(b.CarryPending());
+	CHECK_EQ(r.st.flushes, uint64_t {0});
+	b.FlushCarry();
+	CHECK(!b.CarryPending());
+	CHECK_EQ(r.st.flushes, uint64_t {1});
+	b.FlushCarry(); // idempotent
+	CHECK_EQ(r.st.flushes, uint64_t {1});
+	pass = false;
+	b.EndSubmission(); // ended outside a pass: no carry
+	CHECK(!b.CarryPending());
+	// hold: Hold is remembered; with the activity counter unchanged the next ask is idle; a Commit answer ends the hold
+	r.st.slice_answer = FlushAnswer::Hold; r.st.activity = 5;
+	CHECK(b.SliceEnd() == FlushAnswer::Hold);
+	CHECK(b.HeldFlushPending());
+	CHECK(b.SliceEnd() == FlushAnswer::Hold);   // asked again at once
+	CHECK(r.st.slice_idle_asked.size() == 2 && !r.st.slice_idle_asked[0] && r.st.slice_idle_asked[1]);
+	r.st.activity = 6;                            // something was recorded since: not idle
+	b.SliceEnd();
+	CHECK(!r.st.slice_idle_asked.back());
+	const uint64_t before = r.st.flushes;
+	b.ReleaseHeld();                              // released before the recorder sleeps
+	CHECK(!b.HeldFlushPending());
+	CHECK_EQ(r.st.flushes, before + 1);
+	b.ReleaseHeld();                              // nothing held: nothing happens
+	CHECK_EQ(r.st.flushes, before + 1);
+	r.st.slice_answer = FlushAnswer::Hold; b.SliceEnd();
+	r.st.slice_answer = FlushAnswer::Commit; b.SliceEnd();
+	CHECK(!b.HeldFlushPending());
+	r.st.slice_answer = FlushAnswer::Wait; b.SliceEnd(); // Wait: unchanged
+	CHECK(!b.HeldFlushPending());
+	r.st.slice_answer = FlushAnswer::Hold; b.SliceEnd();
+	b.MaybeFlush(FlushCause::Other, true);        // any real flush ends the hold
+	CHECK(!b.HeldFlushPending());
+}
+
 // ---- stats ----------------------------------------------------------------------------------------------------------------
 struct HookLog { static inline std::vector<std::string> v; };
 void TestStats() {
@@ -477,6 +526,7 @@ int main() {
 	TestDmaEventsClock();
 	TestReadGuestForCp();
 	TestScheduleParity();
+	TestCarryAndHold();
 	TestStats();
 	TestParserCategoryNames();
 	return Finish("cp_back_test");
