@@ -64,6 +64,7 @@
 #if defined(KEEL_GPU)
 #include "keel/render.h"
 #endif
+#include "keel/front_eop.h"
 #include "keel/front_hold.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
@@ -854,48 +855,67 @@ void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t co
 	    CommandScheduler::PriorityOperationKind::EopInterrupt);
 }
 
-static void Eop() {
-	GuestBarrier(Fx::BarrierKind::GfxEop);
-}
-
 static uint64_t At(const void* label) { return reinterpret_cast<uint64_t>(label); }
 
-void WriteAtEndOfPipe32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
-	LogLabel("eop", At(dst), 4, value);
-	Eop();
+// The twelve variants are one thing: what they do is data (keel/front_eop.h, EopPlanFor): a GFX end-of-pipe barrier now, then
+// on the completion runner of the tick an interrupt and/or the completion of a flip request.
+void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id);
+static void RunEop(Keel::Front::EopVariant variant, CommandBuffer& buffer, uint64_t label, uint64_t value, int event_id,
+                   uint32_t context_id, uint64_t request_id) {
+	const auto plan = Keel::Front::EopPlanFor(variant);
+	if (plan.log != Keel::Front::EopLog::None) {
+		LogLabel(plan.log == Keel::Front::EopLog::Eop ? "eop" : "eop-int", label, plan.log_bytes, value);
+	}
+	if (plan.barrier) {
+		GuestBarrier(Fx::BarrierKind::GfxEop);
+	}
+	auto& renderer = buffer.GetContext();
+	if (plan.flip && plan.interrupt) { // flip first, then the interrupt (context 0)
+		renderer.GetCommandScheduler().DeferPriorityOperation([&renderer, event_id, request_id] {
+			CompleteFlipFromRunner(renderer, request_id);
+			renderer.TriggerInterrupt(event_id, 0);
+		});
+	} else if (plan.flip) {
+		renderer.GetCommandScheduler().DeferPriorityOperation(
+		    [&renderer, request_id] { CompleteFlipFromRunner(renderer, request_id); });
+	} else if (plan.interrupt) {
+		renderer.GetCommandScheduler().DeferPriorityOperation(
+		    [&renderer, event_id, context_id] { renderer.TriggerInterrupt(event_id, context_id); },
+		    CommandScheduler::PriorityOperationKind::EopInterrupt);
+	}
 }
-void WriteAtEndOfPipe64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
-	LogLabel("eop", At(dst), 8, value);
-	Eop();
+
+using Keel::Front::EopVariant;
+void WriteAtEndOfPipe32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value) {
+	RunEop(EopVariant::Write32, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer&, uint32_t*, uint32_t, uint32_t) { Eop(); }
-void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
-	LogLabel("eop", At(dst), 4, value);
-	Eop();
+void WriteAtEndOfPipe64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value) {
+	RunEop(EopVariant::Write64, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
-	LogLabel("eop", At(dst), 8, value);
-	Eop();
+void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer& b, uint32_t*, uint32_t, uint32_t) {
+	RunEop(EopVariant::WriteGds32, b, 0, 0, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& buffer, uint32_t* dst, uint32_t value,
-                                     int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 4, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value) {
+	RunEop(EopVariant::WriteBack32, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& buffer, uint64_t* dst, uint64_t value,
-                                     int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 8, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value) {
+	RunEop(EopVariant::WriteBack64, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& buffer, uint32_t* dst,
-                                              uint32_t value, int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 4, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value, int event_id,
+                                     uint32_t context_id) {
+	RunEop(EopVariant::Interrupt32, b, At(dst), value, event_id, context_id, 0);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& buffer, uint64_t* dst,
-                                              uint64_t value, int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 8, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value, int event_id,
+                                     uint32_t context_id) {
+	RunEop(EopVariant::Interrupt64, b, At(dst), value, event_id, context_id, 0);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value, int event_id,
+                                              uint32_t context_id) {
+	RunEop(EopVariant::InterruptWriteBack32, b, At(dst), value, event_id, context_id, 0);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value, int event_id,
+                                              uint32_t context_id) {
+	RunEop(EopVariant::InterruptWriteBack64, b, At(dst), value, event_id, context_id, 0);
 }
 
 void ServiceBdaFenceFlips(RenderContext&) {}
@@ -924,24 +944,16 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	}
 }
 
-void WriteAtEndOfPipeOnlyFlip(uint64_t, CommandBuffer& buffer, int, int, int, int64_t,
-                              uint64_t request_id) {
-	auto& renderer = buffer.GetContext();
-	renderer.GetCommandScheduler().DeferPriorityOperation(
-	    [&renderer, request_id] { CompleteFlipFromRunner(renderer, request_id); });
+void WriteAtEndOfPipeOnlyFlip(uint64_t, CommandBuffer& buffer, int, int, int, int64_t, uint64_t request_id) {
+	RunEop(EopVariant::OnlyFlip, buffer, 0, 0, 0, 0, request_id);
 }
-void WriteAtEndOfPipeWithFlip32(uint64_t id, CommandBuffer& buffer, uint32_t*, uint32_t, int handle,
-                                int index, int flip_mode, int64_t flip_arg, uint64_t request_id) {
-	WriteAtEndOfPipeOnlyFlip(id, buffer, handle, index, flip_mode, flip_arg, request_id);
+void WriteAtEndOfPipeWithFlip32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t, int, int, int, int64_t,
+                                uint64_t request_id) {
+	RunEop(EopVariant::Flip32, buffer, 0, 0, 0, 0, request_id);
 }
-void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t, CommandBuffer& buffer, uint32_t*,
-                                                  uint32_t, int, int, int, int64_t,
-                                                  uint64_t request_id, int event_id) {
-	auto& renderer = buffer.GetContext();
-	renderer.GetCommandScheduler().DeferPriorityOperation([&renderer, event_id, request_id] {
-		CompleteFlipFromRunner(renderer, request_id);
-		renderer.TriggerInterrupt(event_id, 0);
-	});
+void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t, int, int, int,
+                                                  int64_t, uint64_t request_id, int event_id) {
+	RunEop(EopVariant::InterruptWriteBackFlip32, buffer, 0, 0, event_id, 0, request_id);
 }
 
 static void InterruptEventResetFunc(LibKernel::EventQueue::KernelEqueueEvent* event) {
