@@ -191,7 +191,8 @@ const std::vector<Counts> Right {{3, 1, 0, 0, 0}, {6, 1, 0, 0, 0}, {3, 2, 0, 0, 
 
 // A frame that draws with these records, in front of an indirect mesh draw. How often it waited. columns: those that are
 // green.
-uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Right, uint32_t columns = 0xf) {
+template <typename After>
+uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records, uint32_t columns, After&& after) {
 	static const auto    t = NewTarget(64, 32), other = NewTarget(4 * Wide, High);
 	static const Records mesh(20, 1, true);
 	static const auto    user = [] {
@@ -205,6 +206,7 @@ uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Ri
 	Cmd                   c      = Begin(other);
 	Fill(c, Black);
 	draws.ByKernel(c, records);
+	after(c);
 	draws.Draw(c);
 	mesh.ByKernel(c, {{6, 1, 0, 0, 0}});
 	c.DrawDefaults();
@@ -224,6 +226,10 @@ uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Ri
 	PSM_EQ(Columns(Render(look, other, nullptr), 4), columns);
 	PSM_CHECK(Flip());
 	return waits;
+}
+
+uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Right, uint32_t columns = 0xf) {
+	return MeshFrame(draws, records, columns, [](Cmd&) {});
 }
 
 // The same for records that are somewhere else in every frame.
@@ -278,6 +284,49 @@ PSM_TEST(safe_mesh_record_with_records_elsewhere) {
 	PSM_CHECK(waits >= 10);
 	PSM_EQ(Over(), before + 3);
 	PSM_CHECK(Ms() - start < 4000);
+}
+
+// Hundreds of records in one buffer.
+PSM_TEST(safe_mesh_record_with_many_records) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	constexpr uint32_t  Many = 700;
+	static const auto   pool = Alloc(64 * 14336, 65536);
+	uint32_t            k    = 0;
+	std::vector<Counts> records(Many, Counts {3, 0, 0, 0, 0});
+	for (const uint32_t i: {0u, 256u, 400u, 699u}) records[i] = {3, 1, 0, 0, 0};
+	WaitsNoMore([&] {
+		Records r(20, Many, true, pool + uint64_t {k++ % 64u} * 14336u);
+		r.which = {0, 256, 400, 699};
+		return MeshFrame(r, records);
+	});
+}
+
+// Another kernel, and a packet, change a word of records that had been taken: the draws have what was written last, and
+// the frames do not wait.
+PSM_TEST(safe_mesh_record_with_records_changed) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const std::vector<Counts> first {{3, 1, 0, 0, 0}, {3, 0, 0, 0, 0}, {3, 0, 0, 0, 0}, {3, 1, 0, 0, 0}};
+	uint32_t                  k = 0;
+	WaitsNoMore([&] {
+		const Records  r  = Elsewhere();
+		const uint32_t on = k++ % 3u; // the last one is switched off in every third frame
+		return MeshFrame(r, first, on == 0 ? 7u : 0xfu, [&](Cmd& c) {
+			c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(r.at + 20 + 4, 4, 1, F32_UINT)), {1u}}), 64, 1, 1, 1);
+			c.Dispatch(1, 1, 1);
+			c.Barrier();
+			if (on == 0) {
+				c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(r.at + 60 + 4, 4, 1, F32_UINT)), {0u}}), 64, 1, 1, 1);
+				c.Dispatch(1, 1, 1);
+				c.Barrier();
+			}
+			c.WriteData(r.at + 40 + 4, {1u});
+			c.Barrier();
+		});
+	});
 }
 
 // A kernel writes records in one frame and something else in the next, where no draw looks; and once more over the records

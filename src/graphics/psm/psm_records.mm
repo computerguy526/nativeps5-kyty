@@ -45,7 +45,8 @@ kernel void psm_take_records(device const Entry* entries [[buffer(0)]], device u
 }
 )";
 
-constexpr uint32_t Slots = 8, PerSlot = 4000, Header = 256;
+constexpr uint32_t Slots = 8, PerSlot = 8192, Header = 256;
+constexpr uint32_t MostAgain = 256; // buffers whose records are taken once more, a frame
 
 // A record that was taken.
 struct Taken {
@@ -75,6 +76,8 @@ struct State {
 	Slot                  slots[Slots];
 	std::vector<uint64_t> written; // sites to take behind the dispatch that is being recorded
 	std::vector<Bound>    bound;   // what it may write
+	std::vector<uint64_t> stale;   // buffers with taken records that something has written to since
+	uint64_t              again_frame = 0, again_count = 0, again = 0; // taken once more: in that frame, in all
 	uint64_t              encoder = 0, frames = 0, told = 0;
 	std::atomic<uint64_t> early {0}, drawn {0}, late {0}, refused {0}, over {0}, free {0};
 	uint64_t              counted = 0, uncopied = 0; // frames; draws whose kernel's records were not taken
@@ -176,15 +179,26 @@ Slot* Take(std::vector<Taken>& records) {
 	}
 	static std::vector<Entry> entries;
 	entries.clear();
+	// All of a buffer's lie behind one another: they are looked up as one.
+	const auto& front = records.front();
+	const auto  span  = records.back().address + 20u - front.address;
+	const auto  all   = records.back().address >= front.address && front.key != 0 ? Memory::Resolve(front.address, span) : Memory::BufferRef {};
+	if (all && all.size >= span) {
+		Sync::NoteGpuRead(front.address, span);
+	}
 	for (auto& record: records) {
 		const uint32_t bytes = record.bounds.indexed != 0 ? 20 : 16;
-		const auto     ref   = Memory::Resolve(record.address, bytes);
-		if (!ref || ref.size < bytes) {
-			return nullptr;
+		if (all && all.size >= record.address - front.address + bytes && all.size >= span) {
+			record.bounds.address = all.gpu_address + (record.address - front.address);
+		} else {
+			const auto ref = Memory::Resolve(record.address, bytes);
+			if (!ref || ref.size < bytes) {
+				return nullptr;
+			}
+			record.bounds.address = ref.gpu_address;
+			Sync::NoteGpuRead(record.address, bytes);
 		}
-		record.bounds.address = ref.gpu_address;
 		entries.push_back(record.bounds);
-		Sync::NoteGpuRead(record.address, bytes);
 	}
 	id<MTLComputeCommandEncoder> encoder = ComputeEncoder();
 	const auto                   upload  = Memory::Upload(entries.data(), entries.size() * sizeof(Entry), 16);
@@ -284,7 +298,11 @@ void NoteWrite(uint64_t address, uint64_t size) {
 		return;
 	}
 	std::lock_guard lock(s.mutex);
-	s.buffers.Wrote(address, size);
+	s.buffers.Wrote(address, size, [&s](uint64_t buffer) {
+		if (s.stale.size() < 256 && std::ranges::find(s.stale, buffer) == s.stale.end()) {
+			s.stale.push_back(buffer);
+		}
+	});
 	s.sites.Wrote(address, size, Frame(), [&s](uint64_t site) {
 		if (s.written.size() < 256 && std::ranges::find(s.written, site) == s.written.end()) {
 			s.written.push_back(site);
@@ -297,6 +315,36 @@ void NoteWritesAnywhere() {
 		std::lock_guard lock(s.mutex);
 		s.sites.WroteAnywhere();
 		s.buffers.WroteAnywhere();
+	}
+}
+
+// What has written over taken records is recorded: they are taken once more.
+void TakeAgain() {
+	auto& s = S();
+	if (s.stale.empty() || Sync::HoldsDispatches()) {
+		return;
+	}
+	static std::vector<uint64_t> list;
+	list.clear();
+	list.swap(s.stale);
+	if (const auto frame = Frame() + 1u; s.again_frame != frame) {
+		s.again_frame = frame;
+		s.again_count = 0;
+	}
+	for (const auto address: list) {
+		Buffers::Buffer was;
+		{
+			std::lock_guard        lock(s.mutex);
+			const Buffers::Buffer* buffer = nullptr;
+			if (s.buffers.Find(address, 16, buffer) != address || buffer->taken || buffer->count == 0) {
+				continue; // (there is another now)
+			}
+			was = *buffer;
+		}
+		if (s.again_count++ >= MostAgain) {
+			return;
+		}
+		s.again += TakeBuffer(address, was.size, was.key, was.kernel);
 	}
 }
 
@@ -314,7 +362,7 @@ bool OnlyWatches() noexcept {
 
 void Init() {
 	if (On() || OnlyWatches()) {
-		Sync::AddMemoryHooks({NoteWrite, NoteWritesAnywhere, nullptr});
+		Sync::AddMemoryHooks({NoteWrite, NoteWritesAnywhere, nullptr, TakeAgain});
 		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are %s",
 		        OnlyWatches() ? "watched: every draw is as without it" : "taken and bounded");
 	}
@@ -386,7 +434,7 @@ void NoteBuffer(uint32_t binding, uint64_t address, uint64_t size) {
 
 void AfterDispatch(uint64_t kernel) {
 	auto& s = S();
-	if (s.written.empty() && s.bound.empty()) { // (so it is when neither word is on)
+	if (s.written.empty() && s.bound.empty() && s.stale.empty()) { // (so it is when neither word is on)
 		return;
 	}
 	static std::vector<uint64_t>     list;
@@ -398,12 +446,22 @@ void AfterDispatch(uint64_t kernel) {
 	if (Sync::HoldsDispatches()) {
 		return; // it may be one of those that writes them, and it has not run: they are taken at the draw
 	}
+	const auto frame = Frame();
 	for (const auto& b: bound) {
+		{ // in the middle of another's records: those are taken once more
+			std::lock_guard        lock(s.mutex);
+			const Buffers::Buffer* buffer = nullptr;
+			const auto             base   = s.buffers.Find(b.address, static_cast<uint32_t>(b.size), buffer);
+			if (base != 0 && buffer->frame == frame && buffer->count != 0 && (base != b.address || buffer->size != b.size)) {
+				continue;
+			}
+		}
 		s.early += TakeBuffer(b.address, b.size, kernel ^ (uint64_t {b.binding} + 1u) * 0x9e3779b97f4a7c15ull, kernel);
 	}
 	if (!list.empty() && TakeSites(list, false) != nullptr) {
 		s.early += list.size();
 	}
+	TakeAgain();
 }
 
 Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements) {
@@ -594,9 +652,9 @@ void FrameEnd() {
 			writers       = s.writers.Size();
 			known_writers = s.writers.CountKnown(frame);
 		}
-		PSM_LOG("records: %zu kernels write some, %zu of them known; %zu by their address, %zu known | taken behind their dispatch %llu, draws with one of "
+		PSM_LOG("records: %zu kernels write some, %zu of them known; %zu by their address, %zu known | taken behind their dispatch %llu, once more %llu, draws with one of "
 		        "those %llu, taken at the draw %llu, not taken %llu (none known %llu, written since %llu, behind %llu), refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
-		        writers, known_writers, sites, known, static_cast<ULL>(s.early), static_cast<ULL>(s.drawn), static_cast<ULL>(s.late),
+		        writers, known_writers, sites, known, static_cast<ULL>(s.early), static_cast<ULL>(s.again), static_cast<ULL>(s.drawn), static_cast<ULL>(s.late),
 		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.unknown), static_cast<ULL>(s.rewritten), static_cast<ULL>(s.behind), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
 		        static_cast<ULL>(s.counted), OnlyWatches() ? " (only watched)" : "");
 	}

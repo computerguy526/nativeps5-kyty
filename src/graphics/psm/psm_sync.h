@@ -91,11 +91,13 @@ void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
 void SetDrawDrain(void (*drain)()) noexcept;
 // psm_records, psm_early: told of guest memory that the GPU writes (before what writes it is recorded), of writes of which
-// nobody knows where they go, and of memory that a binding reads. The recording thread. Any of them may be null.
+// nobody knows where they go, of memory that a binding reads, and when a packet's own GPU write has been recorded. The
+// recording thread. Any of them may be null.
 struct MemoryHooks {
 	void (*wrote)(uint64_t address, uint64_t size) = nullptr;
 	void (*wrote_anywhere)()                       = nullptr;
 	void (*reads)(uint64_t address, uint64_t size) = nullptr;
+	void (*packet_wrote)()                         = nullptr;
 };
 void AddMemoryHooks(const MemoryHooks& hooks) noexcept; // two at most
 // Operations deferred behind queued draws: queued() counts the draws the calling thread has queued

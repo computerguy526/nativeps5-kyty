@@ -53,6 +53,7 @@ struct Records {
 	uint32_t stride = 0, count = 0;
 	bool     indexed = false;
 	uint64_t at = 0;
+	std::vector<uint32_t> which; // those that are drawn; none: all
 	Records(uint32_t stride_, uint32_t count_, bool indexed_, uint64_t at_ = 0)
 	    : stride(stride_), count(count_), indexed(indexed_), at(at_ != 0 ? at_ : Alloc(stride_ * count_, 256)) {}
 
@@ -64,18 +65,19 @@ struct Records {
 		c.Dispatch((n + 63u) / 64u, 1, 1);
 		c.Barrier();
 	}
-	// Column k of the target is made green by the draw of record k.
+	// Column k of the target is made green by the draw of record k (of which[k]).
 	void Draw(Cmd& c) const {
 		static const uint16_t idx[] = {0, 1, 2, 0, 1, 2};
 		static const uint64_t list  = Upload(idx, sizeof idx);
-		for (uint32_t k = 0; k < count; k++) {
+		const auto columns = which.empty() ? count : static_cast<uint32_t>(which.size());
+		for (uint32_t k = 0; k < columns; k++) {
 			c.Scissor(k * Wide, 0, Wide, High);
 			c.Vs(CONF_VS(vs_full), W({0.0f}));
 			c.Ps(CONF_PS(ps_color), W({0, 1, 0, 1}));
 			if (indexed) c.IndexBase(list, 6, 0);
-			c.DrawIndirect(at, indexed, -1, -1, k * stride);
+			c.DrawIndirect(at, indexed, -1, -1, (which.empty() ? k : which[k]) * stride);
 		}
-		c.Scissor(0, 0, count * Wide, High);
+		c.Scissor(0, 0, columns * Wide, High);
 	}
 };
 

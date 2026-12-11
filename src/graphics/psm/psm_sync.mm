@@ -1702,6 +1702,8 @@ static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder) {
 
 // --- CP memory packets ------------------------------------------------------------------------
 
+static void PacketWrote(); // (MemoryHooks)
+
 void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	auto&      s      = S();
 	const auto dwords = bytes / 4u;
@@ -1752,6 +1754,7 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	}
 	(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, ref.size / 4u);
 	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
 }
 
 bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
@@ -1857,6 +1860,7 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 		                         size:size];
 	}
 	s.stats.copies_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
 }
 
 bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
@@ -1886,6 +1890,7 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 		return false;
 	}
 	S().stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
 	return true;
 }
 
@@ -2097,6 +2102,14 @@ static uint32_t    g_hooks_count = 0;
 void AddMemoryHooks(const MemoryHooks& hooks) noexcept {
 	if (g_hooks_count < std::size(g_hooks)) {
 		g_hooks[g_hooks_count++] = hooks;
+	}
+}
+
+static void PacketWrote() {
+	for (uint32_t i = 0; i < g_hooks_count; i++) {
+		if (g_hooks[i].packet_wrote != nullptr) {
+			g_hooks[i].packet_wrote();
+		}
 	}
 }
 

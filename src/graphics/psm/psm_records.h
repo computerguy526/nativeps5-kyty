@@ -157,7 +157,7 @@ private:
 class Writers {
 public:
 	static constexpr size_t   Most          = 256;
-	static constexpr uint32_t MostRecords   = 256; // of a buffer
+	static constexpr uint32_t MostRecords   = 1024; // of a buffer
 	static constexpr uint64_t LargestBuffer = uint64_t {1} << 16u;
 
 	struct Writer {
@@ -278,13 +278,15 @@ public:
 		Each(address, buffer.size, [this](auto it) { return m_buffers.erase(it); });
 		m_buffers[address] = buffer;
 	}
-	// Something else writes [address, +size), or somewhere.
-	void Wrote(uint64_t address, uint64_t size) {
+	// Something else writes [address, +size), or somewhere. f(a buffer's address): what was taken of it is old now.
+	template <typename F>
+	void Wrote(uint64_t address, uint64_t size, F&& f) {
 		Each(address, size, [&](auto it) {
 			auto& buffer = it->second;
 			if (buffer.taken) {
 				buffer.written_at = address;
 				buffer.written    = size;
+				f(it->first);
 			}
 			buffer.taken = false;
 			return std::next(it);
@@ -352,7 +354,7 @@ void               Init();
 // Any thread: all `count` records of a draw, `stride` bytes apart, are known.
 [[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride);
 // The recording thread. A dispatch: before its resources are bound, for each buffer it may write, and behind it, in its
-// encoder, where the records it wrote are taken.
+// encoder, where the records it wrote are taken; and once more those of other dispatches that it has written over.
 void BeginDispatch() noexcept;
 void NoteBuffer(uint32_t binding, uint64_t address, uint64_t size);
 void AfterDispatch(uint64_t kernel);

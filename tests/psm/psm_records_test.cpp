@@ -105,6 +105,7 @@ PSM_TEST(a_kernel_is_known_by_its_records) {
 	(void)writers.Use(K, 32, true, 30, frame);
 	PSM_CHECK(writers.Find(K)->stride == 32 && writers.Find(K)->first == 0 && writers.Find(K)->Count(0x220) == 17);
 	PSM_CHECK(writers.Find(K)->Count(uint64_t {1} << 16u) == Writers::MostRecords && writers.Find(K)->Count(19) == 0);
+	PSM_EQ(writers.Find(K)->Count(0x2680), 308u);
 	PSM_EQ(Writers::EntryOf(*writers.Find(K)).elements, 900u);
 	// Eight frames, however many records each has.
 	for (uint32_t i = 0; i < Enough; i++) {
@@ -144,10 +145,16 @@ PSM_TEST(a_record_is_found_in_its_buffer) {
 	PSM_CHECK(buffers.Find(0x1200, 20, b) == 0x1000 && buffers.Find(0x1210, 20, b) == 0 && buffers.Find(0x0ff0, 16, b) == 0 && buffers.Find(0x1220, 4, b) == 0);
 	// Somebody else writes there: it is not what was taken.
 	buffers.Add(0x2000, {.size = 64, .key = 2, .frame = 7, .taken = true, .place = 60, .count = 1, .first = 8, .stride = 0});
-	buffers.Wrote(0x121f, 0x100);
+	std::vector<uint64_t> old;
+	const auto            note = [&old](uint64_t at) { old.push_back(at); };
+	buffers.Wrote(0x121f, 0x100, note);
+	PSM_CHECK(old == std::vector<uint64_t> {0x1000});
+	buffers.Wrote(0x1000, 4, note); // (it is old already)
+	PSM_EQ(old.size(), size_t {1});
 	PSM_CHECK(buffers.Find(0x1000, 16, b) == 0x1000 && b->Index(0) == -1);
 	PSM_CHECK(buffers.Find(0x2008, 16, b) == 0x2000 && b->Index(8) == 0 && b->Index(0) == -1 && b->Index(28) == -1);
-	buffers.Wrote(0x1ff0, 16), buffers.Wrote(0x2040, 16);
+	buffers.Wrote(0x1ff0, 16, note), buffers.Wrote(0x2040, 16, note);
+	PSM_EQ(old.size(), size_t {1});
 	PSM_CHECK(buffers.Find(0x2008, 16, b) == 0x2000 && b->Index(8) == 0);
 	// A dispatch that writes some of it makes a buffer of its own.
 	buffers.Add(0x2020, {.size = 64, .key = 3, .frame = 8});
