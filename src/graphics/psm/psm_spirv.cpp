@@ -666,6 +666,22 @@ uint32_t MslSwapCap(std::string& msl) {
 	return changed;
 }
 
+// ShaderFlagDispatchBudget: the program's loop budget is also at most the dispatch's (psm_dispatch_record.w, one
+// constant, read once into the thread's budget). Returns false: no budget to cap.
+bool MslDispatchBudget(std::string& msl) {
+	const std::string head = "uint psm_budget = ";
+	const auto        at   = msl.find(head);
+	const auto        main = msl.find(" main0(");
+	if (at == std::string::npos || main == std::string::npos || at < main) return false;
+	const auto end = msl.find("u;", at);
+	if (end == std::string::npos) return false;
+	const std::string number = msl.substr(at + head.size(), end - at - head.size());
+	if (number.empty() || number.find_first_not_of("0123456789") != std::string::npos) return false;
+	msl.replace(at, end + 2 - at, head + "min(" + number + "u, psm_dispatch_record.w);");
+	msl.insert(main + 7, "constant uint4& psm_dispatch_record [[buffer(" + std::to_string(DispatchBudgetBufferIndex) + ")]], ");
+	return true;
+}
+
 // Spends the loop budget: the first statement of every loop SPIRV-Cross wrote leaves it once the
 // budget is 0. Line based: the loop keyword starts a line and its "{" is the next line (the form
 // SPIRV-Cross writes). Returns the loops found in `found`, those given a check in `capped`.
@@ -1262,6 +1278,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
+		if ((flags & ShaderFlagDispatchBudget) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute &&
+		    scan.budget_var != 0 && MslDispatchBudget(msl)) {
+			refl.loop_words = std::max<uint32_t>(LoopBodyWords(spirv), 1u);
+		}
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
 			for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
@@ -2348,6 +2368,7 @@ std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl) {
 		Put(out, b.slot);
 		Put(out, b.count);
 	}
+	if (refl.loop_words != 0) Put(out, refl.loop_words); // (after all the rest: caches made without it read the same)
 	return out;
 }
 
@@ -2364,6 +2385,7 @@ bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 		r.Get(b.slot);
 		r.Get(b.count);
 	}
+	if (r.ok && r.at + sizeof(uint32_t) == bytes.size()) r.Get(refl.loop_words);
 	return r.ok && r.at == bytes.size();
 }
 

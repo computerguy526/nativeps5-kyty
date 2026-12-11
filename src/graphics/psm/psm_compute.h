@@ -62,9 +62,29 @@ inline constexpr uint64_t DefaultMaxThreads = uint64_t {1} << 28u;
 	return total <= max_groups && total <= max_threads / per;
 }
 
+// ShaderFlagDispatchBudget (NPS5_PSM_SHADER_OPT bit 262144): the most loop iterations one thread of a dispatch may run, so that
+// threads x iterations x words of the program's largest loop stays within `work`. The simple-loop rate measured on b1 (M6,
+// 12 cores): 3.25e11 thread-iterations a second of a loop of about 45 words = 1.5e13 words a second; 2^41 words is 0.15 s at
+// that rate, 0.3 s on a GPU half as fast (an estimate for the M4 Pro: the system killed one dispatch about 1 s in). A loop
+// that waits on memory or atomics takes several times longer for the same words: this is a bound on loops of the plain kind.
+// NPS5_PSM_DISPATCH_WORK overrides (in 2^20 words).
+inline constexpr uint64_t DefaultDispatchWork = uint64_t {1} << 41u;
+inline constexpr uint32_t UnboundedLoops      = 0xffffffffu;
+[[nodiscard]] inline uint32_t DispatchLoopBudget(uint64_t groups, uint64_t threads_per_group, uint32_t words, uint64_t work) {
+	if (words == 0) {
+		return UnboundedLoops;
+	}
+	const uint64_t threads = (groups > 0 ? groups : 1u) * (threads_per_group > 0 ? threads_per_group : 1u);
+	const uint64_t each    = work / (threads * words); // (threads x words cannot wrap: groups are under 2^22, words under 2^32)
+	return each >= UnboundedLoops ? UnboundedLoops : each == 0 ? 1u : static_cast<uint32_t>(each);
+}
+// A budget above the converter's own constant (262,144) changes nothing.
+inline constexpr uint32_t SharedLoopBudget = 262144;
+
 struct Stats {
 	uint64_t dispatches = 0, indirect = 0, skipped_zero = 0, refused = 0, no_program = 0,
 	         no_pipeline = 0, pipelines_built = 0, surface_fills = 0;
+	uint64_t budget_cut = 0, gpu_budget_cut = 0; // dispatches whose loop budget the work ceiling cut below 262,144 (CPU / GPU-read counts)
 	uint64_t gpu_refused = 0; // indirect counts the GPU-side guard zeroed (read back late, a few frames behind)
 	uint64_t left_out = 0, wait_ns = 0; // dispatches whose kernel was not built yet; waited for those
 };

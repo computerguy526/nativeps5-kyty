@@ -547,7 +547,7 @@ void DumpDispatch(const Program& program, const StagePrep& prep, const uint32_t*
 NSString* const g_guard_source =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
-     "struct Limits { uint groups; uint pad; ulong total; };\n"
+     "struct Limits { uint groups; uint words; ulong total; ulong work; uint tpg; uint pad; };\n"
      "kernel void psm_guard(const device uint* s [[buffer(0)]], device uint* d [[buffer(1)]],\n"
      "                      constant Limits& l [[buffer(2)]], device atomic_uint* hits [[buffer(3)]],\n"
      "                      uint i [[thread_position_in_grid]]) {\n"
@@ -556,6 +556,14 @@ NSString* const g_guard_source =
      "  bool ok = all(g <= uint3(l.groups)) && ulong(g.x) * ulong(g.y) * ulong(g.z) <= l.total;\n"
      "  if (!ok) { g = uint3(0); atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed); }\n"
      "  d[0] = g.x; d[1] = g.y; d[2] = g.z;\n"
+     "  uint b = 0xffffffffu;\n"
+     "  if (l.words != 0u) {\n"
+     "    ulong threads = max(ulong(g.x) * ulong(g.y) * ulong(g.z), 1ul) * ulong(max(l.tpg, 1u));\n"
+     "    ulong each = l.work / (threads * ulong(l.words));\n"
+     "    b = each >= 0xfffffffful ? 0xffffffffu : each == 0ul ? 1u : uint(each);\n"
+     "    if (b < 262144u) atomic_fetch_add_explicit(hits + 1, 1u, memory_order_relaxed);\n"
+     "  }\n"
+     "  d[3] = b;\n"
      "}\n";
 
 uint32_t MaxGroups() {
@@ -581,6 +589,14 @@ uint64_t MaxGroupsOf(uint64_t threads_per_group) {
 
 std::atomic<const volatile uint32_t*> g_hits_cpu {nullptr};
 
+uint64_t DispatchWork() {
+	static const auto value = [] {
+		const auto mega = EnvInt("NPS5_PSM_DISPATCH_WORK", 0);
+		return mega > 0 ? static_cast<uint64_t>(mega) << 20u : DefaultDispatchWork;
+	}();
+	return value;
+}
+
 // Counts the GPU-side guard's zeroed dispatches (one dword in a buffer of its own that stays resident).
 id<MTLBuffer> GuardHits() {
 	static id<MTLBuffer> buffer = [] {
@@ -600,6 +616,19 @@ bool Plausible(const uint32_t groups[3], uint64_t threads_per_group) {
 	return DispatchPlausible(groups, threads_per_group, MaxGroups(), MaxTotalGroups(), MaxThreads());
 }
 
+// What buffer 5 holds for a dispatch of known counts (only .w is read); counts a cut below the converter's own budget.
+std::array<uint32_t, 4> DirectBudgetRecord(uint32_t words, const uint32_t counts[3], uint64_t threads_per_group) {
+	std::array<uint32_t, 4> record {0, 0, 0, UnboundedLoops};
+	if (words != 0) {
+		const uint64_t groups = uint64_t {counts[0]} * counts[1] * counts[2];
+		record[3]             = DispatchLoopBudget(groups, threads_per_group, words, DispatchWork());
+		if (record[3] < SharedLoopBudget) {
+			g_stats.budget_cut++;
+		}
+	}
+	return record;
+}
+
 void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
 	static uint32_t logged = 0;
 	g_stats.refused++;
@@ -612,17 +641,18 @@ void LogRefused(uint64_t hash, const uint32_t groups[3], const char* why) {
 // Encodes the bound dispatch from a GPU-written argument record: a guard kernel copies the three
 // counts into the upload ring, or zeros when they are not plausible.
 bool EncodeIndirect(id<MTLComputeCommandEncoder> encoder, const Memory::BufferRef& source,
-                    const Pipeline& pipeline, uint64_t threads_per_group,
+                    const Pipeline& pipeline, uint64_t threads_per_group, uint32_t loop_words,
                     Memory::UploadRef& guarded) {
-	guarded    = Memory::Alloc(16, 16);
+	guarded    = Memory::Alloc(16, loop_words != 0 ? 256 : 16); // (.w is bound as a constant: [[buffer(5)]])
 	auto guard = BuiltinPipeline("psm_guard", g_guard_source, @"psm_guard");
 	if (guarded.buffer == nil || guard == nil) {
 		return false;
 	}
 	struct {
-		uint32_t groups, pad;
-		uint64_t total;
-	} limits {MaxGroups(), 0, MaxGroupsOf(threads_per_group)};
+		uint32_t groups, words;
+		uint64_t total, work;
+		uint32_t tpg, pad;
+	} limits {MaxGroups(), loop_words, MaxGroupsOf(threads_per_group), DispatchWork(), static_cast<uint32_t>(threads_per_group), 0};
 	const auto hits = GuardHits();
 	if (hits == nil) {
 		return false;
@@ -858,10 +888,15 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		if (pushes) {
 			PackPush(bindings, push.data());
 		}
+		const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads);
 		Sync::HoldDispatch([held = bindings, state = pipeline->state, group = pipeline->group,
-		                    groups = MTLSizeMake(counts[0], counts[1], counts[2]), push, pushes](id<MTLComputeCommandEncoder> encoder) {
+		                    groups = MTLSizeMake(counts[0], counts[1], counts[2]), push, pushes, record,
+		                    words = module.refl.loop_words](id<MTLComputeCommandEncoder> encoder) {
 			[encoder setComputePipelineState:state];
 			ApplyStage(encoder, EncoderStage::Compute, held);
+			if (words != 0) {
+				[encoder setBytes:record.data() length:sizeof(uint32_t) * 4 atIndex:DispatchBudgetBufferIndex];
+			}
 			if (pushes) {
 				[encoder setBytes:push.data() length:push.size() * sizeof(uint32_t) atIndex:PushBufferIndex];
 			}
@@ -880,7 +915,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	auto              encoder = ComputeEncoder();
 	Memory::UploadRef guarded;
 	if (gpu_counts) {
-		if (!EncodeIndirect(encoder, source, *pipeline, threads, guarded)) {
+		if (!EncodeIndirect(encoder, source, *pipeline, threads, module.refl.loop_words, guarded)) {
 			return;
 		}
 		Sync::BeforeDispatch(encoder, true);
@@ -893,6 +928,14 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		uint32_t push[ShaderRecompiler::IR::PushData::DwordCount] = {};
 		PackPush(bindings, push);
 		[encoder setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+	}
+	if (module.refl.loop_words != 0) {
+		if (gpu_counts) {
+			[encoder setBuffer:guarded.buffer offset:guarded.offset atIndex:DispatchBudgetBufferIndex]; // (.w: the guard's)
+		} else {
+			const auto record = DirectBudgetRecord(module.refl.loop_words, counts, threads);
+			[encoder setBytes:record.data() length:sizeof(uint32_t) * 4 atIndex:DispatchBudgetBufferIndex];
+		}
 	}
 	if (gpu_counts) {
 		[encoder dispatchThreadgroupsWithIndirectBuffer:guarded.buffer
@@ -927,7 +970,8 @@ Stats GetStats() noexcept {
 	auto stats            = g_stats;
 	stats.pipelines_built = TheBuilt().live.load(std::memory_order_relaxed);
 	if (const auto* hits = g_hits_cpu.load(std::memory_order_acquire); hits != nullptr) {
-		stats.gpu_refused = *hits;
+		stats.gpu_refused = hits[0];
+		stats.gpu_budget_cut = hits[1];
 	}
 	return stats;
 }
