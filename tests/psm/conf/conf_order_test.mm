@@ -1,5 +1,6 @@
 // psmetal conformance: what one encoder writes and the next one's vertex stages read (NPS5_PSM_VERTEX_WAIT=3: they wait
-// for nothing else), and dispatches of one encoder that depend on each other (NPS5_PSM_CONCURRENT=1).
+// for nothing else), what kernels read and overwrite (NPS5_PSM_COMPUTE_WAIT=1: the same for theirs), and dispatches of
+// one encoder that depend on each other (NPS5_PSM_CONCURRENT=1).
 // psm-src: tests/psm/conf/conf_host.mm
 // Each picture shows a green quad in its left or right half, in turn: what was there the frame before is the other half.
 // With NPS5_PSM_NO_WAITS=1, which leaves the waits out, these cases fail.
@@ -12,6 +13,7 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("NPS5_PSM_VERTEX_WAIT", "3", 0);
 	setenv("NPS5_PSM_CONCURRENT", "1", 0);
+	setenv("NPS5_PSM_COMPUTE_WAIT", "1", 0);
 	return true;
 }();
 
@@ -273,6 +275,131 @@ PSM_TEST(order_pixels_to_kernel_to_pixels) {
 		c.DrawAuto(3);
 		const auto seen = Render(c, out, odd ? "order_pixels_odd" : "order_pixels_even");
 		ExpectRect(__FILE__, __LINE__, seen, 0, 0, 64, 64, odd ? V4f {{1, 0, 0, 1}} : V4f {{0, 1, 0, 1}});
+	}
+}
+
+// --- what a kernel overwrites ----------------------------------------------------------------------
+
+namespace {
+
+enum class What { VertexBuffer, VertexInput, Indices, Arguments };
+
+// A pass whose last draw reads some memory, behind much other vertex work; then a kernel that overwrites the memory.
+// The picture is of what was there. written: by a kernel, too (else by the CPU, and no kernel has touched it before).
+void Overwritten(const char* name, What what, bool written) {
+	CONF_START();
+	const uint32_t both_indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+	const uint32_t both_args[]    = {6, 1, 0, 0, 6, 1, 6, 0};
+	const uint64_t quads          = BothQuads();
+	uint64_t       from           = quads;
+	uint32_t       dwords         = 48;
+	if (what == What::Indices) from = Upload(both_indices, sizeof both_indices), dwords = 6;
+	if (what == What::Arguments) from = Upload(both_args, sizeof both_args), dwords = 4;
+	const auto half = [&](bool left) { return from + (left ? 0u : dwords * 4u); };
+	uint64_t   m    = Alloc(65536, 65536);
+	const auto out  = NewTarget(64, 64);
+	static const uint64_t vs = VertexTableShader(Sh::vs_table, std::size(Sh::vs_table), 0, 2, {0, 12});
+	for (int frame = 0; frame < Frames; frame++) {
+		const bool left = frame % 2 == 0;
+		Cmd        c;
+		if (written) {
+			Copy(c, m, half(left), dwords);
+		} else {
+			m = Alloc(65536, 65536);
+			std::memcpy(Host(m), Host(half(left)), dwords * 4u);
+			CpuWrote(m, dwords * 4u);
+		}
+		Out(c, out);
+		c.Scissor(0, 0, 1, 1);
+		for (int i = 0; i < 4; i++) {
+			c.Vs(CONF_VS(vs_full), W({0.0f}));
+			c.Ps(CONF_PS(ps_color), W({0.0f, 0.0f, 1.0f, 1.0f}));
+			c.DrawAuto(300000);
+		}
+		c.Scissor(0, 0, 64, 64);
+		c.Vs(CONF_VS(vs_pull), VertexSharp(what == What::VertexBuffer ? m : quads, what == What::VertexBuffer ? 6 : 12));
+		c.Ps(CONF_PS(ps_attr), {0u});
+		switch (what) {
+			case What::VertexBuffer: c.DrawAuto(6); break;
+			case What::VertexInput: {
+				const auto     sharps    = Words({W(BufferSharp(m, 32, 6, F32x4_FLOAT)), W(BufferSharp(m + 16, 32, 6, F32x4_FLOAT))});
+				const uint64_t table     = Upload(sharps.data(), sharps.size() * 4);
+				const uint32_t attribs[] = {0u | (311u << 5u), 1u | (311u << 5u)};
+				const uint64_t at        = Upload(attribs, sizeof attribs);
+				c.Vs(vs, {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u), static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32u)});
+				c.DrawAuto(6);
+				break;
+			}
+			case What::Indices: c.DrawIndexed(m, 6, 1); break;
+			case What::Arguments: c.DrawIndirect(m, false); break;
+		}
+		c.Barrier();
+		Copy(c, m, half(!left), dwords);
+		CHECK_HALF(c, out, name, left);
+	}
+}
+
+} // namespace
+
+PSM_TEST(order_overwritten_vertex_buffer) { Overwritten("order_overwritten_vertex_buffer", What::VertexBuffer, true); }
+PSM_TEST(order_overwritten_vertex_input) { Overwritten("order_overwritten_vertex_input", What::VertexInput, true); }
+PSM_TEST(order_overwritten_indices) { Overwritten("order_overwritten_indices", What::Indices, true); }
+PSM_TEST(order_overwritten_arguments) { Overwritten("order_overwritten_arguments", What::Arguments, true); }
+// The first kernel that writes there.
+PSM_TEST(order_overwritten_cpu_vertices) { Overwritten("order_overwritten_cpu_vertices", What::VertexBuffer, false); }
+PSM_TEST(order_overwritten_cpu_indices) { Overwritten("order_overwritten_cpu_indices", What::Indices, false); }
+
+// What a vertex shader stored, read by a kernel; and a kernel in between that has nothing to do with either.
+PSM_TEST(order_vertex_stores_to_kernel) {
+	CONF_START();
+	const uint32_t zero[64] = {};
+	const uint64_t from = Upload(zero, sizeof zero), count = Alloc(65536, 65536), seen = Alloc(65536, 65536), other = Alloc(65536, 65536);
+	const auto     out  = NewTarget(64, 64);
+	for (uint32_t frame = 0; frame < 4; frame++) {
+		Cmd c;
+		Copy(c, count, from, 1);
+		Copy(c, seen, from, 1);
+		Out(c, out);
+		c.Scissor(0, 0, 1, 1);
+		c.Vs(CONF_VS(vs_counted), Sharp(count, 1));
+		c.Ps(CONF_PS(ps_color), W({1.0f, 0.0f, 0.0f, 1.0f}));
+		c.DrawAuto(300000);
+		c.Barrier();
+		Copy(c, other, from, 64);
+		Target(c, out);
+		Fill(c, {{0, 0, 1, 1}});
+		c.Barrier();
+		Copy(c, seen, count, 1);
+		PSM_CHECK(SubmitAndWait(c.w));
+		CpuReads(seen, 4);
+		// (Metal may run a vertex more than once; never less.)
+		PSM_CHECK(*HostAs<uint32_t>(seen) >= 99999u);
+	}
+}
+
+// Kernels of two encoders, with passes between them and after.
+PSM_TEST(order_kernels_across_passes) {
+	CONF_START();
+	const uint64_t quads = BothQuads(), a = Alloc(65536, 65536), v = Alloc(65536, 65536);
+	const auto     out = NewTarget(64, 64), between = NewTarget(64, 64);
+	for (int frame = 0; frame < Frames; frame++) {
+		const bool left = frame % 2 == 0;
+		Cmd        c;
+		Copy(c, v, quads + (left ? 6 * 32 : 0), 48); // the wrong ones
+		Out(c, between);
+		c.Vs(CONF_VS(vs_pull), VertexSharp(v, 6));
+		c.Ps(CONF_PS(ps_attr), {0u});
+		c.DrawAuto(6);
+		c.Barrier();
+		SlowCopy(c, a, quads + (left ? 0 : 6 * 32), 48);
+		Out(c, between);
+		c.Barrier();
+		Copy(c, v, a, 48);
+		Out(c, out);
+		c.Vs(CONF_VS(vs_pull), VertexSharp(v, 6));
+		c.Ps(CONF_PS(ps_attr), {0u});
+		c.DrawAuto(6);
+		CHECK_HALF(c, out, "order_kernels_across_passes", left);
 	}
 }
 

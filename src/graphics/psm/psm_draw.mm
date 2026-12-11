@@ -31,6 +31,7 @@
 #include "graphics/psm/psm_vbuf.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -797,6 +798,28 @@ bool ResolveDrawStage(StageSlot& slot, StagePrep& prep, ShaderStageRuntime& runt
 	std::swap(slot.prep, prep);
 	runtime.resources = &slot.prep.resources;
 	return ResolveStage(runtime, module, slot.bind);
+}
+
+// The guest memory a stage reads through computed addresses, with these index bytes of a mesh draw. False: not known.
+bool PointerSpans(const StagePrep& prep, uint64_t indices, uint64_t indices_end,
+                  std::vector<std::pair<uint64_t, uint64_t>>& spans) {
+	static auto* evaluator = new ShaderRecompiler::IR::WriteRangeEvaluator;
+	const auto&  ranges    = prep.program->info.write_ranges;
+	if (!ranges.dma.bounded) {
+		return false;
+	}
+	evaluator->Evaluate(ranges, {.user_data = prep.resources.user_data, .flattened_srt = prep.resources.flattened_srt});
+	ShaderRecompiler::IR::DmaReachInputs reach;
+	reach.read = [](void*, uint64_t address, std::span<uint32_t> words) {
+		return !Memory::IsGpuWritten(address, words.size_bytes()) &&
+		       Memory::Read(address, words.data(), words.size_bytes());
+	};
+	reach.mesh_index_known = true;
+	reach.mesh_index_begin = indices;
+	reach.mesh_index_end   = indices_end;
+	spans.clear();
+	ShaderRecompiler::IR::DmaReachFailure why;
+	return evaluator->DmaSpans(ranges, reach, spans, why);
 }
 
 int64_t NativeMeshIndirect() {
@@ -1665,43 +1688,55 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	profile.Mark(Lap::State);
 	// What the vertex stage reads that the GPU writes.
+	bool reads_anywhere = pixel_module != nullptr && pixel_bind.reads_pointers;
 	if (Sync::OrdersVertices()) {
 		using Why = Sync::VertexWhy;
-		uint64_t   mark = 0;
+		Mark       mark;
 		Why        why  = Why::Range;
-		const auto take = [&](uint64_t m, Why w) {
-			if (m > mark) {
-				mark = m;
-				why  = w;
-			}
+		const auto take = [&](const Mark& m, Why w) {
+			why = m.strict > mark.strict ? w : why;
+			mark.Take(m);
 		};
-		if (vertex_bind.memory_mark == UINT64_MAX) {
-			take(Sync::MemoryMark(), Why::Pointer);
-		} else {
-			take(vertex_bind.memory_mark, Why::Range);
+		// Memory read otherwise than through a binding (those have noted it: NoteGpuRead).
+		const auto range = [&](uint64_t address, uint64_t size, Why w) {
+			take(Sync::WriteMark(address, size), w);
+			Sync::NoteDrawRead(address, size);
+		};
+		take(vertex_bind.memory_mark, Why::Range);
+		const bool     from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
+		const uint64_t indices   = from_base ? args.index_base_addr : args.index_addr;
+		const uint64_t size      = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
+		const uint64_t bytes = indexed ? size * (from_base ? args.index_buffer_size : args.index_count) : 0;
+		if (mesh && indirect) {
+			take(Sync::MemoryMark(), Why::Mesh); // its arguments come from a kernel of ours
 		}
-		if (mesh) {
-			take(Sync::MemoryMark(), Why::Mesh); // its indices come through a pointer, its arguments from a kernel
+		if (vertex_bind.reads_pointers) {
+			static std::vector<std::pair<uint64_t, uint64_t>> spans;
+			if (PointerSpans(d.vertex_slot.prep, indices, indices + bytes, spans)) {
+				for (const auto& [lo, hi]: spans) {
+					range(lo, hi - lo, Why::Pointer);
+				}
+			} else {
+				take(Sync::MemoryMark(), Why::Pointer);
+				reads_anywhere = true;
+			}
+		} else if (bytes != 0) {
+			range(indices, bytes, Why::Index);
 		}
 		if (vertex_bind.has_images) {
-			take(std::max(Sync::BlitMark(), vertex_bind.reads_images ? vertex_bind.images_mark : 0), Why::Image);
+			take({std::max(Sync::BlitMark(), vertex_bind.reads_images ? vertex_bind.images_mark : 0), 0}, Why::Image);
 		}
 		for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; b++) {
 			if (key.buffers[b].used != 0) {
-				take(Sync::WriteMark(vertex_views[b].address, vertex_views[b].ref.size), Why::Input);
+				range(vertex_views[b].address, vertex_views[b].ref.size, Why::Input);
 			}
 		}
-		if (!mesh && indexed) {
-			const bool     from_base = args.kind == DrawArgs::Kind::IndexedIndirect;
-			const uint64_t count     = from_base ? args.index_buffer_size : args.index_count;
-			take(Sync::WriteMark(from_base ? args.index_base_addr : args.index_addr, count * 4u), Why::Index);
-		}
 		if (indirect) {
-			take(Sync::WriteMark(args.args_addr, uint64_t {args.max_count} * args.stride + 20u), Why::Arguments);
+			range(args.args_addr, uint64_t {args.max_count} * args.stride + 20u, Why::Arguments);
 		}
 		// Its own stores: behind everything that may read or write there.
 		if (vertex_bind.writes_memory || vertex_bind.unknown_access) {
-			take(UINT64_MAX, Why::Store);
+			take({AnyEncoder, Sync::MemoryMark().loose}, Why::Store);
 		}
 		Sync::VertexNeeds(encoder, mark, why);
 	}
@@ -1817,6 +1852,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 	d.counters.draws++;
 	NoteDrawEncoded(pass);
+	Sync::DrawEncoded(reads_anywhere);
 	d.vertex_slot.pass = active.serial;
 	if (pixel_module != nullptr) {
 		d.pixel_slot.pass = active.serial;

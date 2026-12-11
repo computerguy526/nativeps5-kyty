@@ -163,7 +163,7 @@ struct Resolver {
 		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
 		PackOffset(index, adjustment);
 		if (marks) {
-			out.memory_mark = std::max(out.memory_mark, Sync::WriteMark(base, ref.size));
+			out.memory_mark.Take(Sync::WriteMark(base, ref.size));
 		}
 		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
 		// says written, the function writes nothing.)
@@ -299,10 +299,13 @@ struct Resolver {
 			if (ref.surface != nullptr && ImageMemoMode() != 0) {
 				BoundSurfaces().push_back(ref.surface);
 			}
+			out.writes_images |= resource.written;
 			if (ref.target) {
 				out.reads_images = true; // only images the GPU writes order passes
-				out.images_mark  = std::max(out.images_mark, ref.mark);
+				const auto encoder = Sync::EncoderSerial();
 				NoteSampled(ref.base); // ends a feedback loop's pass, makes a pending clear
+				out.images_mark = std::max(out.images_mark, Sync::EncoderSerial() == encoder ? ref.mark
+				                                                                            : Sync::ImageWriteMark());
 			}
 			if (Sync::TrackImages() && ref.target && ref.base != nil) {
 				out.gpu_images.emplace_back(ref.base,
@@ -414,7 +417,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	out.reads_images   = false;
 	out.images_mark    = 0;
 	out.has_images     = module.refl.uses_bindless;
-	out.memory_mark    = module.refl.uses_bda ? UINT64_MAX : 0;
+	out.memory_mark    = {};
+	out.reads_pointers = module.refl.uses_bda;
+	out.writes_images  = false;
 	out.shares_memory  = false;
 	out.null_buffers   = 0;
 	out.unsupported    = 0;
@@ -525,7 +530,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				case Kind::Gds:
 					resolver.Plain(binding.slot, Sync::GdsBuffer());
 					Sync::NoteGdsUse();
-					out.memory_mark   = UINT64_MAX;
+					out.memory_mark.Take(Sync::MemoryMark());
 					out.shares_memory = true;
 					break;
 				case Kind::BdaPagetable: resolver.Plain(binding.slot, Memory::BdaPageTable()); break;

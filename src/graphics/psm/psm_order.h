@@ -1,90 +1,131 @@
 #ifndef KYTY_GRAPHICS_PSM_ORDER_H_
 #define KYTY_GRAPHICS_PSM_ORDER_H_
 
-// psm: which encoder last wrote a piece of guest memory (psm_sync, NPS5_PSM_VERTEX_WAIT=3). No Metal in here.
+// psm: which encoder last touched a piece of guest memory, and which encoders another one waits for (psm_sync,
+// NPS5_PSM_VERTEX_WAIT=3, NPS5_PSM_COMPUTE_WAIT=1). No Metal in here.
+//
+// Encoders are numbered as they begin. Most are strict: they end behind everything begun before them, so waiting
+// for one is waiting for all before it. A loose one, a compute encoder that waits only for what it needs, says
+// nothing of the strict ones before it; it is behind the loose ones before it. A strict one is behind those, too.
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
 
-// Encoders are numbered as they begin. Every 4 KiB page (modulo 1 GiB) holds the number of the newest encoder
-// that wrote into it. It errs towards newer ones only: pages 1 GiB apart share a number.
+// The newest strict and the newest loose encoder of some, 0: none.
+struct Mark {
+	uint64_t strict = 0, loose = 0;
+
+	void Take(const Mark& other) {
+		strict = std::max(strict, other.strict);
+		loose  = std::max(loose, other.loose);
+	}
+	[[nodiscard]] bool Any() const noexcept { return strict != 0 || loose != 0; }
+	bool operator==(const Mark&) const = default;
+};
+inline constexpr uint64_t AnyEncoder = UINT64_MAX; // Mark::strict: not known which
+
+// Every 4 KiB page (modulo 1 GiB) holds the newest encoder noted for it. It errs towards newer ones only: pages
+// 1 GiB apart share a number.
 class WriteMarks {
 public:
 	static constexpr uint32_t PageBits = 12;
 	static constexpr uint64_t Slots    = uint64_t {1} << 18u;
 	static constexpr uint64_t Most     = uint64_t {64} << 20u; // a larger range counts as everything
 
-	// [lo, hi) is written by encoder `mark`.
-	void Note(uint64_t lo, uint64_t hi, uint64_t mark) {
+	// [lo, hi) is touched by encoder `mark`.
+	void Note(uint64_t lo, uint64_t hi, uint64_t mark, bool loose = false) {
 		if (hi <= lo) {
 			return;
 		}
-		m_generation++;
-		if (hi - lo > Most) {
-			m_wide = std::max(m_wide, mark);
+		auto& noted = m_noted[((lo >> 4u) ^ (lo >> 13u) ^ hi) % m_noted.size()];
+		if (noted.lo == lo && noted.hi == hi && noted.mark == mark && noted.loose == loose) {
 			return;
 		}
+		noted = {lo, hi, mark, loose};
+		m_generation++;
+		if (hi - lo > Most) {
+			(loose ? m_wide.loose : m_wide.strict) = std::max(loose ? m_wide.loose : m_wide.strict, mark);
+			return;
+		}
+		const auto value = static_cast<uint32_t>(mark << 1u) | (loose ? 1u : 0u);
 		for (uint64_t page = lo >> PageBits; page <= (hi - 1) >> PageBits; page++) {
 			auto& slot = m_pages[page % Slots];
-			slot       = std::max(slot, static_cast<uint32_t>(mark));
+			slot       = std::max(slot, value);
 		}
 	}
 	// Somewhere, nobody knows where.
 	void NoteAnywhere(uint64_t mark) {
-		m_wide = std::max(m_wide, mark);
-		m_generation++;
+		if (mark > m_wide.strict) {
+			m_wide.strict = mark;
+			m_generation++;
+		}
 	}
 
-	// The newest encoder that may have written part of [lo, hi); 0: none has.
-	[[nodiscard]] uint64_t Newest(uint64_t lo, uint64_t hi) {
-		if (hi <= lo) {
-			return 0;
-		}
+	// The newest encoders that may have touched part of [lo, hi).
+	[[nodiscard]] Mark Newest(uint64_t lo, uint64_t hi) { return Ask(lo, hi).mark; }
+	// Every page of it has been noted before.
+	[[nodiscard]] bool Known(uint64_t lo, uint64_t hi) { return Ask(lo, hi).all; }
+
+private:
+	struct Known_ {
+		uint64_t lo = 0, hi = 0, generation = 0;
+		Mark     mark;
+		bool     all = false;
+	};
+	struct Noted {
+		uint64_t lo = 0, hi = 0, mark = 0;
+		bool     loose = false;
+	};
+
+	const Known_& Ask(uint64_t lo, uint64_t hi) {
 		// Draws bind the same ranges again and again.
 		auto& known = m_known[((lo >> 4u) ^ (lo >> 13u) ^ hi) % m_known.size()];
 		if (known.lo == lo && known.hi == hi && known.generation == m_generation) {
-			return known.mark;
+			return known;
 		}
-		uint64_t mark = m_wide;
+		known = {lo, hi, m_generation, hi > lo ? m_wide : Mark {}, true};
+		if (hi <= lo) {
+			return known;
+		}
 		if (hi - lo > Most) {
-			mark = UINT64_MAX;
-		} else {
-			for (uint64_t page = lo >> PageBits; page <= (hi - 1) >> PageBits; page++) {
-				mark = std::max<uint64_t>(mark, m_pages[page % Slots]);
-			}
+			known.mark.strict = AnyEncoder;
+			known.all         = false;
+			return known;
 		}
-		known = {lo, hi, m_generation, mark};
-		return mark;
+		for (uint64_t page = lo >> PageBits; page <= (hi - 1) >> PageBits; page++) {
+			const auto value = m_pages[page % Slots];
+			auto&      mark  = (value & 1u) != 0 ? known.mark.loose : known.mark.strict;
+			mark             = std::max<uint64_t>(mark, value >> 1u);
+			known.all &= value != 0;
+		}
+		return known;
 	}
 
-private:
-	struct Known {
-		uint64_t lo = 0, hi = 0, generation = 0, mark = 0;
-	};
-	std::vector<uint32_t>   m_pages = std::vector<uint32_t>(Slots);
-	std::array<Known, 1024> m_known {};
-	uint64_t                m_wide = 0, m_generation = 1;
+	std::vector<uint32_t>    m_pages = std::vector<uint32_t>(Slots); // mark << 1 | loose
+	std::array<Known_, 1024> m_known {};
+	std::array<Noted, 1024>  m_noted {};
+	Mark                     m_wide;
+	uint64_t                 m_generation = 1;
 };
 
-// The writes noted for an encoder that may not have begun yet: a dispatch's resources are resolved first. Each
-// counts for the encoder it was noted for and for those that begin until it is settled (the dispatch is encoded), or
-// until three have begun.
+// The writes noted for an encoder that may not have begun yet: a draw's or a dispatch's resources are resolved
+// first. Each counts for the encoder it was noted for and for those that begin until it is settled (the draw or
+// the dispatch is encoded), or until three have begun.
 class PendingWrites {
 public:
-	void Add(uint64_t lo, uint64_t hi, uint64_t mark, WriteMarks& marks) {
-		marks.Note(lo, hi, mark);
+	void Add(uint64_t lo, uint64_t hi, uint64_t mark, bool loose, WriteMarks& marks) {
+		marks.Note(lo, hi, mark, loose);
 		m_writes.push_back({lo, hi, mark, 0});
 	}
 	// Encoder `mark` began.
-	void Began(uint64_t mark, WriteMarks& marks) {
+	void Began(uint64_t mark, bool loose, WriteMarks& marks) {
 		for (auto& w: m_writes) {
 			if (w.mark < mark) {
-				marks.Note(w.lo, w.hi, mark);
+				marks.Note(w.lo, w.hi, mark, loose);
 				w.mark = mark;
 			}
 			w.age++;
@@ -92,10 +133,10 @@ public:
 		std::erase_if(m_writes, [](const Write& w) { return w.age >= 3; });
 	}
 	// What was noted is recorded in encoder `mark`.
-	void Settle(uint64_t mark, WriteMarks& marks) {
+	void Settle(uint64_t mark, bool loose, WriteMarks& marks) {
 		for (const auto& w: m_writes) {
 			if (w.mark < mark) {
-				marks.Note(w.lo, w.hi, mark);
+				marks.Note(w.lo, w.hi, mark, loose);
 			}
 		}
 		m_writes.clear();
@@ -110,34 +151,46 @@ private:
 	std::vector<Write> m_writes;
 };
 
-// What one render pass's vertex stages wait for: encoder numbers, each behind all smaller ones.
-class VertexOrder {
+// What one encoder (a pass's vertex stages, a loose compute encoder) waits for.
+class EncoderOrder {
 public:
 	static constexpr uint64_t Fences = 256; // encoder n's fence is n % Fences
 
-	void Begin(uint64_t pass) {
-		m_pass  = pass;
-		m_waits = 0;
+	// The encoder is `self`; it waits for loose encoder `behind` and those before that one already.
+	void Begin(uint64_t self, uint64_t behind = 0) {
+		m_self   = self;
+		m_strict = 0;
+		m_loose  = behind;
 	}
-	// A draw of the pass reads what encoder `mark` wrote; all up to `done` are complete. The encoder whose fence to
-	// wait for, 0: none is needed. (A mark that is not before the pass, or not known, is the newest before it.)
-	[[nodiscard]] uint64_t Needs(uint64_t mark, uint64_t done) {
-		mark = std::min(mark, m_pass - 1u);
-		if (mark <= m_waits || mark <= done) {
-			return 0;
+	// The fences to wait for: 0, none; AnyEncoder as the strict one: everything begun before it.
+	using Waits = Mark;
+	// It uses what the encoders of `mark` touched; all up to `done` are complete.
+	[[nodiscard]] Waits Needs(const Mark& mark, uint64_t done) {
+		Waits out;
+		if (mark.strict > done && std::min(mark.strict, m_self - 1u) > m_strict) {
+			if (mark.strict >= m_self || m_self - mark.strict >= Fences) {
+				return All(); // not known, or its fence is another encoder's by now
+			}
+			out.strict = m_strict = mark.strict;
+			m_loose    = std::max(m_loose, m_strict);
 		}
-		// Its fence is in use again already: the oldest one that is not.
-		mark = m_pass >= Fences ? std::max(mark, m_pass - Fences + 1u) : mark;
-		if (mark <= m_waits) {
-			return 0;
+		if (mark.loose < m_self && mark.loose > m_loose && mark.loose > done) {
+			if (m_self - mark.loose >= Fences) {
+				return All();
+			}
+			out.loose = m_loose = mark.loose;
 		}
-		m_waits = mark;
-		return mark;
+		return out;
 	}
-	[[nodiscard]] uint64_t Waits() const noexcept { return m_waits; }
+	[[nodiscard]] uint64_t Strict() const noexcept { return m_strict; }
 
 private:
-	uint64_t m_pass = 0, m_waits = 0;
+	Waits All() {
+		m_strict = m_loose = m_self - 1u;
+		return {AnyEncoder, 0};
+	}
+
+	uint64_t m_self = 0, m_strict = 0, m_loose = 0;
 };
 
 } // namespace Libs::Graphics::Psm

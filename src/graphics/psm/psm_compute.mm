@@ -711,6 +711,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	dispatch.lds_dwords = input.lds_size_dwords;
 	dispatch.fill       = fill;
 	dispatch.fill_word  = fill_word;
+	struct Ranges {
+		~Ranges() { Sync::EndDispatchRanges(); }
+	} ranges;
 	if (!ResolveStage(input.stage, module, bindings, &dispatch)) {
 		g_stats.no_pipeline++;
 		return;
@@ -733,6 +736,11 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		NoteDispatch(what);
 	}
 	Guard::NoteShader(program->info.shader_hash);
+	const bool unknown = bindings.unknown_access || module.refl.uses_bda || module.refl.uses_bindless || bindings.shares_memory;
+	Sync::PlanDispatch({.strict         = unknown || gpu_counts || timed || bindings.writes_images,
+	                    .reads_anywhere = bindings.reads_pointers,
+	                    .images         = bindings.has_images,
+	                    .images_mark    = bindings.images_mark});
 	auto              encoder = ComputeEncoder();
 	Memory::UploadRef guarded;
 	if (gpu_counts) {
@@ -741,8 +749,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		}
 		Sync::BeforeDispatch(encoder, true);
 	} else {
-		Sync::BeforeDispatch(encoder, bindings.unknown_access || module.refl.uses_bda ||
-		                                  module.refl.uses_bindless || bindings.shares_memory);
+		Sync::BeforeDispatch(encoder, unknown);
 	}
 	[encoder setComputePipelineState:pipeline->state];
 	ApplyStage(encoder, EncoderStage::Compute, bindings);

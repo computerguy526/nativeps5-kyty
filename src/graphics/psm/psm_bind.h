@@ -18,6 +18,7 @@
 // Recording thread. A StageBindings is valid for the tick it was resolved in (no commit between
 // ResolveStage and ApplyStage).
 
+#include "graphics/psm/psm_order.h"
 #include "graphics/psm/psm_shader.h"
 #include "graphics/shader/shader.h"
 
@@ -46,8 +47,10 @@ struct StageBindings {
 	bool reads_images  = false; // images the GPU writes (targets, storage images)
 	uint64_t images_mark = 0;   // the newest of those writes (Sync::VertexSamples)
 	bool     has_images  = false; // any
-	// A vertex stage: the newest encoder that wrote what it reads (Sync::WriteMark), UINT64_MAX: any memory may be.
-	uint64_t memory_mark = 0;
+	// A vertex stage: the newest encoders that wrote what it reads (Sync::WriteMark) through its bindings.
+	Mark memory_mark;
+	bool reads_pointers = false; // guest memory through computed addresses, too
+	bool writes_images  = false;
 	bool unknown_access = false; // device-address (BDA) loads/stores: any range
 	bool shares_memory  = false; // GDS, or LDS in a device buffer: with other dispatches
 	bool counts_levels  = false; // into the mip statistics of this point of the stream (psm_lodstats.h)

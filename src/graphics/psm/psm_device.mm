@@ -726,7 +726,8 @@ void EndDispatch() { EndComputeBlit(); }
 id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
 
 id<MTLComputeCommandEncoder> ComputeEncoder() {
-	if (g.compute != nil) {
+	const bool loose = Sync::TakeLoose();
+	if (g.compute != nil && Sync::KeepsCompute(loose)) {
 		return g.compute;
 	}
 	if (PassOpen()) {
@@ -745,6 +746,9 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 		                                             (unsigned long long)g.presents];
 	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (loose) {
+		Sync::BeginsLoose();
+	}
 	if (g.hooks_sync) {
 		Sync::OnComputeEncoderBegin(g.compute);
 	}

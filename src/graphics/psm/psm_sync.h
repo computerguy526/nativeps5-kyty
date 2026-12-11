@@ -20,6 +20,7 @@
 
 #include "common/uniqueFunction.h"
 #include "graphics/psm/psm_flush.h"
+#include "graphics/psm/psm_order.h"
 
 #include <atomic>
 #include <cstdint>
@@ -201,12 +202,33 @@ void AskVertexWait() noexcept;
 enum class VertexWhy : uint8_t { Range, Input, Index, Arguments, Image, Pointer, Mesh, Store, Count };
 [[nodiscard]] bool     TracksWrites() noexcept;   // 3 or 4: the marks below are kept
 [[nodiscard]] bool     OrdersVertices() noexcept; // for the passes of this turn
-// The newest encoder that may have written the range, 0: none that is known of.
-[[nodiscard]] uint64_t WriteMark(uint64_t address, uint64_t size) noexcept;
-[[nodiscard]] uint64_t MemoryMark() noexcept; // ... any memory
+// The newest encoders that may have written the range.
+[[nodiscard]] Mark     WriteMark(uint64_t address, uint64_t size) noexcept;
+[[nodiscard]] Mark     MemoryMark() noexcept; // ... any memory
 [[nodiscard]] uint64_t BlitMark() noexcept;   // the newest blit encoder (textures filled on the GPU timeline)
 // The open pass wrote an image of this mark itself: it ends before a vertex stage samples it.
 [[nodiscard]] bool WrittenInPass(uint64_t mark) noexcept;
+// NPS5_PSM_COMPUTE_WAIT=1 (off; 2: in turns of 200 presents; only with NPS5_PSM_VERTEX_WAIT=3): a compute encoder
+// waits only for the encoders that wrote what its kernels read, or touched what they overwrite, not for everything
+// before it: a frame's first kernels then run beside the end of the frame before. Such a loose encoder (psm_order.h)
+// has kernels only whose buffers are all known and that write no images; anything else gets a strict one.
+struct DispatchUse {
+	bool     strict         = false; // it may not be loose
+	bool     reads_anywhere = false; // through pointers
+	bool     images         = false; // it reads some
+	uint64_t images_mark    = 0;     // StageBindings::images_mark
+};
+// A dispatch whose resources are resolved (BeginDispatchRanges): ComputeEncoder() then gives it the kind it gets.
+void PlanDispatch(const DispatchUse& use);
+void EndDispatchRanges() noexcept; // it is encoded, or left out
+// psm_device's ComputeEncoder(): whether what is asked for may be loose (asked once), whether the open one will do,
+// and the next that begins is loose.
+[[nodiscard]] bool TakeLoose() noexcept;
+[[nodiscard]] bool KeepsCompute(bool loose) noexcept;
+void               BeginsLoose() noexcept;
+// A draw reads the range otherwise than NoteGpuRead knows; it is encoded (reads_anywhere: through pointers, too).
+void NoteDrawRead(uint64_t address, uint64_t size);
+void DrawEncoded(bool reads_anywhere);
 
 // --- statistics -------------------------------------------------------------------------------
 struct Stats {
@@ -228,6 +250,9 @@ struct Stats {
 	// NPS5_PSM_VERTEX_WAIT=3: passes whose vertex stages waited for nothing, for an encoder older than the
 	// newest that stored to memory, for that one or a later one, and why the latter (VertexWhy).
 	uint64_t order_none = 0, order_older = 0, order_newest = 0, order_why[static_cast<int>(VertexWhy::Count)] {};
+	// NPS5_PSM_COMPUTE_WAIT: loose encoders, the dispatches in them; the encoders by the strict one they waited
+	// for: none, an older one, one of the last four.
+	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
@@ -272,8 +297,8 @@ void BeginDispatchRanges() noexcept;
 // 1, or 2: in turns of 400 presents.
 [[nodiscard]] bool OpenConcurrent() noexcept;
 [[nodiscard]] bool ConcurrentCompute() noexcept; // some may be
-// Before a draw of the open pass whose vertex stage reads what encoder `mark` wrote (VertexOrder).
-void VertexNeeds(id<MTLRenderCommandEncoder> encoder, uint64_t mark, VertexWhy why);
+// Before a draw of the open pass whose vertex stage reads what the encoders of `mark` wrote (EncoderOrder).
+void VertexNeeds(id<MTLRenderCommandEncoder> encoder, const Mark& mark, VertexWhy why);
 #endif
 // NPS5_PSM_TRACK=1: images the GPU writes are declared to Metal per encoder (psm_bind's
 // useResource), whose hazard tracking then orders render passes by what they share instead of the

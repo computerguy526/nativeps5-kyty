@@ -634,6 +634,7 @@ void UploadInline(const Pending& p) {
 	}
 	if (p.staging != 0) {
 		const auto encoder = ComputeEncoder();
+		Sync::NoteDrawRead(p.address, p.size);
 		Sync::BeforeDispatch(encoder, true);
 		EncodeDetile(encoder, *p.plan, src.buffer, src.offset, src.size, staging.buffer,
 		             staging.offset, p.transform);
