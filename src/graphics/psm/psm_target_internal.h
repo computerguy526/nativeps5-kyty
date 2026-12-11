@@ -13,7 +13,8 @@ inline constexpr uint32_t PixelDepth32Float = 252;
 inline constexpr uint32_t PixelStencil8     = 253;
 
 // The target's metadata becomes known (its fills are watched from now on).
-void RegisterMeta(const SurfaceMeta& meta, uint32_t slices);
+// past: fills from before it was known count (a target's first clear comes before its first bind).
+void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past = true);
 [[nodiscard]] bool MetaClearPending(const SurfaceMeta& meta, uint32_t base_layer,
                                     uint32_t layer_count);
 // Takes the pending clear of these slices: true once per fill.
@@ -21,6 +22,8 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
                    bool& word_known, uint32_t& word);
 // The same for a colour target, decoded. False: no clear (or one with no decodable colour).
 bool TakeColorClear(const ColorAttachment& color, double out[4]);
+// Whether the pending clear's key says the colour (0 or 1 in each channel), not the target's registers.
+[[nodiscard]] bool MetaClearNamesColour(const SurfaceMeta& meta);
 
 [[nodiscard]] bool AnyMetaClearPending();
 // A pass that only takes the target's pending clear.
@@ -38,6 +41,11 @@ bool DecodeFillWord(uint32_t pixel_format, uint32_t word, double out[4]);
 #ifdef __OBJC__
 // Makes a pending surface fill of this texture now (a pass that only clears).
 void MaterializeSurfaceFill(id<MTLTexture> base);
+// `texture` is an image that a T# with compression names: a fast clear of that compression data is made before its next
+// use (NoteSampled), as for a target.
+void NoteClearableImage(id<MTLTexture> texture, const ColorAttachment& color);
+// psm_texture: the GPU wrote this texture of the address.
+void MarkImageWritten(uint64_t address, id<MTLTexture> texture);
 // The same for the depth buffer at `address` (or the stencil with it): a pending fast clear (HTILE)
 // or fill of it. depth: the surface's texture.
 void MaterializeDepthClear(uint64_t address, id<MTLTexture> depth);

@@ -17,6 +17,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_target_internal.h"
 #include "graphics/psm/psm_texture.h"
 
 #include <string_view>
@@ -42,6 +43,7 @@ namespace Common {
 // --- stubs ---------------------------------------------------------------------------------------
 
 namespace Libs::Graphics::Psm {
+void NoteClearableImage(id<MTLTexture>, const ColorAttachment&) {}
 bool LastMetadataFill(uint64_t, uint64_t, uint32_t&) {
 	return false;
 }

@@ -665,14 +665,18 @@ const std::shared_ptr<const DetilePlan>& PlanOf(Surface& s) {
 	return s.plan;
 }
 
+bool MetadataCounts(const Surface& s) {
+	static const bool on = EnvBool("NPS5_PSM_META_SAMPLED", true);
+	return on && !s.is_depth && !s.is_stencil && s.samples == 1 && !s.layout.volume && s.layout.layers == 1 &&
+	       s.layout.layout_levels <= 1 && s.block == 1;
+}
+
 // An image that a T# reads with compression, and whose compression data says that all of it is cleared: the hardware
 // shows the clear colour, not its memory, which is whatever was there before (a target that is cleared when it is made,
 // by a fill of that data, and that nothing is drawn to). What is drawn to has no need of it: its texture is newer.
 // NPS5_PSM_META_SAMPLED=0: its memory.
 bool ClearedInMetadata(const Surface& s, uint32_t& word) {
-	static const bool on = EnvBool("NPS5_PSM_META_SAMPLED", true);
-	if (!on || s.meta == 0 || s.is_depth || s.is_stencil || s.samples != 1 || s.layout.volume || s.layout.layers != 1 ||
-	    s.layout.layout_levels > 1 || s.block != 1) {
+	if (s.meta == 0 || !MetadataCounts(s)) {
 		return false;
 	}
 	TileSizeAlign size {};
@@ -712,18 +716,39 @@ bool ClearedInMetadata(const Surface& s, uint32_t& word) {
 	return true;
 }
 
-// Of a T# that is about to be read: its compression data.
-void NoteCompression(Surface& s, const uint32_t* words, const ViewUse& use) {
-	s.meta = 0;
-	if (use.r128 || use.storage) {
-		return;
+// The compression data a T# names, as of a colour target that it is the texture of. False: none.
+bool NoteCompression(Surface& s, const uint32_t* words, const ViewUse& use, ColorAttachment& color) {
+	if (use.r128) {
+		return false;
 	}
 	ShaderTextureResource t {};
 	std::memcpy(t.fields, words, 32);
-	if (t.MetaCompress()) {
-		s.meta           = t.MetaAddr() << 8u;
-		s.meta_alpha_msb = t.DccAlphaPos();
+	if (!t.MetaCompress() || t.MetaAddr() == 0) {
+		if (!use.storage) {
+			s.meta = 0;
+		}
+		return false;
 	}
+	s.meta           = t.MetaAddr() << 8u;
+	s.meta_alpha_msb = t.DccAlphaPos();
+	TileSizeAlign size {};
+	if (!MetadataCounts(s) ||
+	    !TileGetDccSize(s.layout.width, s.layout.height, 1, s.bytes, 1, s.layout.tile, size) || size.size == 0) {
+		return false;
+	}
+	color.bound              = true;
+	color.surface.address    = s.address;
+	color.surface.format     = s.layout.format;
+	color.surface.tile       = s.layout.tile;
+	color.surface.width      = s.layout.width;
+	color.surface.height     = s.layout.height;
+	color.pixel_format       = s.pixel_format;
+	color.bytes_per_element  = s.bytes;
+	color.meta.kind          = MetaKind::Dcc;
+	color.meta.address       = s.meta;
+	color.meta.size          = size.size;
+	color.meta.dcc_alpha_msb = s.meta_alpha_msb;
+	return true;
 }
 
 void Upload(Surface& s) {
@@ -1813,7 +1838,9 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		// ResolveSurface can drop entries only through DropSurface, which it does not call.
 		id<MTLTexture> view = nil;
 		if (surface != nullptr) {
-			NoteCompression(*surface, words, use);
+			if (ColorAttachment color; NoteCompression(*surface, words, use, color)) {
+				NoteClearableImage(surface->texture, color);
+			}
 			EnsureCurrent(*surface);
 			view = surface->texture != nil ? ViewOf(*surface, w, use) : nil;
 		}
@@ -2440,6 +2467,20 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 		        uint32_t(s->layout.tile));
 	}
 	return true;
+}
+
+void MarkImageWritten(uint64_t address, id<MTLTexture> texture) {
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->texture == texture) {
+				if (!p->gpu_written) {
+					G().registry_epoch++; // T#s of the address resolve again
+				}
+				NoteWritten(*p);
+				return;
+			}
+		}
+	}
 }
 
 void MarkTargetWritten(uint64_t address) {

@@ -1110,7 +1110,7 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 	}
 }
 
-void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
+void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	if (meta.kind == MetaKind::None || meta.address == 0 || meta.size == 0) {
 		return;
 	}
@@ -1127,7 +1127,7 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices) {
 	range.size   = meta.size;
 	range.slices = std::max(slices, 1u);
 	// The oldest fill first.
-	for (uint32_t i = 0; i < g_fills.size(); i++) {
+	for (uint32_t i = 0; past && i < g_fills.size(); i++) {
 		auto& fill = g_fills[(g_fill_next + i) % g_fills.size()];
 		if (fill.size != 0 && fill.address < meta.address + meta.size &&
 		    fill.address + fill.size > meta.address) {
@@ -1165,6 +1165,11 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 		        static_cast<unsigned>(meta.kind), word);
 	}
 	return true;
+}
+
+bool MetaClearNamesColour(const SurfaceMeta& meta) {
+	const auto it = g_meta.find(meta.address);
+	return it != g_meta.end() && it->second.word_known && (it->second.word & 0x3fu) == 0;
 }
 
 bool TakeColorClear(const ColorAttachment& color, double out[4]) {
