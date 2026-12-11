@@ -19,7 +19,7 @@
 
 namespace Keel {
 
-inline constexpr uint32_t kRenderAbi = 2; // 2: Regs::dirty/serial, frame_end, sync_bindless (additive; a renderer may leave all three null / ignore them)
+inline constexpr uint32_t kRenderAbi = 3; // 2: Regs::dirty/serial, frame_end, sync_bindless; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
 
 struct DrawAuto {
 	uint32_t vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
@@ -129,6 +129,13 @@ struct Renderer {
 	// per-frame and per-submission housekeeping (ABI 2; null = nothing to do)
 	void (*frame_end)()                                                 = nullptr; // a frame ended (garbage collection, counters)
 	void (*sync_bindless)()                                             = nullptr; // start of a submission: refresh bindless heaps
+	// ABI 3 (asked by the command processor): all optional, null = nothing to do / not supported (the caller falls back)
+	void (*draw_packet)(uint32_t fence)                                 = nullptr; // per-draw hint: what the packet in front of the draw touches (psm_stage.h DrawPacket)
+	bool (*query_result)(uint64_t address, uint64_t value)              = nullptr; // an occlusion query result for `address`; false: not taken
+	void (*flush_query_results)()                                       = nullptr; // write the batched query results
+	const uint8_t* (*snapshot_gds)(uint32_t dw_offset, uint32_t dw_count) = nullptr; // read GDS once the open tick completed, then release_gds; null: use read_gds
+	void (*release_gds)(const uint8_t* data)                            = nullptr;
+	void (*lod_report)(uint64_t dst, uint32_t a, uint32_t b)            = nullptr; // GET_LOD_STATS gpu report (semantics: lead to specify; psm not mapped yet)
 	// stream control (see above)
 	void     (*connect)(const StreamLink&)                         = nullptr;
 	void     (*disconnect)()                                       = nullptr;

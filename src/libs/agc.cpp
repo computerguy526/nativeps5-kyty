@@ -1,4 +1,13 @@
 #include "libs/agc.h"
+#if defined(KEEL_GPU)
+#include "keel/cp.h"
+#include "keel/cp/rig.h"
+namespace Libs::Graphics { class CommandBuffer; class RenderContext; }
+namespace Keel::Cp { // src/keel/cp/ports_kyty.cpp
+void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)());
+void FillKytyPorts(Ports* p);
+}
+#endif
 
 #include "common/guestAddress.h" // nps5: pointer parameters are host pointers, addresses in guest data are guest values
 #include "common/hleWaitStats.h"
@@ -215,15 +224,6 @@ struct RegisterDefaultsStorage {
 #include "libs/agcRegisterDefaults.inc"
 
 #include <fmt/format.h>
-#if defined(KEEL_GPU)
-#include "keel/cp.h"
-#include "keel/cp/rig.h"
-namespace Libs::Graphics { class CommandBuffer; class RenderContext; }
-namespace Keel::Cp { // src/keel/cp/ports_kyty.cpp
-void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)());
-void FillKytyPorts(Ports* p);
-}
-#endif
 
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_MAX_VERSION      = 13;
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION = 13;

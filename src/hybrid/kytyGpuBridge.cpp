@@ -39,6 +39,8 @@
 #include "hybrid/footprintGovernor.h"
 #if defined(KEEL_GPU)
 #include "keel/diag.h"
+#include "keel/front_gmem.h"
+#include "keel/gmem.h"
 #endif
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/kytyLogConsole.h"
@@ -761,6 +763,47 @@ void* BridgeFunction(const char* name) {
 void* g_staged[g_row_count];
 bool  g_stage_only = false;
 
+#if defined(KEEL_GPU)
+// KEEL_GMEM=0|1|2 (default 0): keel/gmem.h's range table next to Kyty's tracker. 1: the table is fed with every registration (nothing
+// reads it yet: Kyty's tracker still answers); 2: shadow, the table is compared with the host's range table after every change and
+// with Kyty's reads, mismatches counted and printed as "[keel-shadow] gmem: N compared, M mismatches" at shutdown.
+int g_keel_gmem_mode = 0;
+
+int KeelGmemModeFromEnv() { return Keel::Front::GmemMode(std::getenv("KEEL_GMEM")); }
+
+void KeelGmemStart() {
+	g_keel_gmem_mode = g_hosted_memory ? KeelGmemModeFromEnv() : 0;
+	if (g_keel_gmem_mode == 0) {
+		return;
+	}
+	KeelGmemHost h {};
+	h.user          = g_host.user;
+	h.bias          = g_host_info.guest_bias;
+	h.host_page     = g_host_info.host_page_size;
+	h.protect_guest = g_host.protect_guest;
+	h.query_memory  = g_host.query_memory;
+	h.ref_copy_out  = [](void*, uint64_t addr, void* dst, uint64_t size) {
+		return Libs::LibKernel::Memory::GuestReadCopyNoFault(dst, addr, size);
+	};
+	keel_gmem_init(&h);
+	keel_gmem_shadow_enable(g_keel_gmem_mode == 2);
+	Log(0, "keel gmem: mode %d (%s)", g_keel_gmem_mode, g_keel_gmem_mode == 2 ? "shadow" : "fed, not read");
+}
+
+void KeelGmemStop() {
+	if (g_keel_gmem_mode == 0) {
+		return;
+	}
+	if (g_keel_gmem_mode == 2) {
+		std::fprintf(stderr, "[keel-shadow] gmem: %llu compared, %llu mismatches\n",
+		             static_cast<unsigned long long>(keel_gmem_shadow_checks()),
+		             static_cast<unsigned long long>(keel_gmem_shadow_mismatches()));
+	}
+	keel_gmem_shutdown();
+	g_keel_gmem_mode = 0;
+}
+#endif
+
 int ApiInit(const KytyGpuHostCallbacks* host) {
 	if (host == nullptr) {
 		return KYTY_GPU_E_ARGUMENT;
@@ -801,6 +844,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 			};
 		}
 		g_hosted_memory = (g_host_info.flags & KYTY_GPU_HOST_HOSTED_MEMORY) != 0;
+#if defined(KEEL_GPU)
+		KeelGmemStart();
+#endif
 		if (g_hosted_memory) {
 			if (g_host.protect_guest == nullptr) {
 				Log(2, "init: a hosted-memory host needs protect_guest");
@@ -1540,6 +1586,7 @@ void ClosePadAudioStreams() {
 void ApiShutdown() {
 	std::lock_guard lock(g_lifecycle);
 #if defined(KEEL_GPU)
+	KeelGmemStop();
 	Keel::Diag::Runtime::Shutdown(); // stops its threads and removes its handlers; mode 2 prints the [keel-shadow] line
 #endif
 	g_shutdown_requested.store(true, std::memory_order_release);
@@ -1572,6 +1619,11 @@ void ApiShutdown() {
 }
 
 int ApiRegisterMemory(uint64_t base, uint64_t size, uint32_t flags, const void* alias) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_register(base, size, flags, static_cast<const uint8_t*>(alias), KEEL_GMEM_NO_ARENA);
+	}
+#endif
 	if (!g_hosted_memory) {
 		Log(2,
 		    "register_memory(0x%llx, 0x%llx, 0x%x, %p): only a hosted-memory (ABI 1.6) host "
@@ -1589,6 +1641,11 @@ int ApiRegisterMemory(uint64_t base, uint64_t size, uint32_t flags, const void* 
 }
 
 int ApiUnregisterMemory(uint64_t base, uint64_t size) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_unregister(base, size);
+	}
+#endif
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
 	}
@@ -1610,6 +1667,11 @@ int ApiInvalidateMemory(uint64_t base, uint64_t size) {
 
 // ABI 1.9 (RenderContext::DiscardForHostOverwrite): 1 when whole pages were handed to the CPU.
 int ApiDiscardMemory(uint64_t base, uint64_t size) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_discard(base, size);
+	}
+#endif
 	if (!g_hosted_memory || !g_memory_ready.load(std::memory_order_acquire)) {
 		return 0;
 	}
@@ -1617,6 +1679,11 @@ int ApiDiscardMemory(uint64_t base, uint64_t size) {
 }
 
 int ApiProtectMemory(uint64_t base, uint64_t size, uint32_t flags) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_protect(base, size, flags);
+	}
+#endif
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
 	}

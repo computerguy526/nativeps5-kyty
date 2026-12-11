@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <mutex>
 #include <cstdlib>
 #include <cstring>
@@ -129,6 +130,39 @@ bool On(const char* word, Getter get, bool def) {
 
 } // namespace
 
+namespace {
+std::atomic<void (*)(const std::string&)> g_role_log {nullptr};
+std::atomic<uint32_t>                     g_role_logged {0}; // one bit per role
+const char* Long(Qos q) {
+	switch (q) {
+		case Qos::Background: return "background";
+		case Qos::Utility: return "utility";
+		case Qos::UserInitiated: return "user-initiated";
+		case Qos::UserInteractive: return "user-interactive";
+		case Qos::Unspecified: break;
+	}
+	return "default";
+}
+void LogRoleOnce(Role role, Qos wanted, Qos was, bool qos_set, bool joined, bool tried_join, WorkgroupMode mode, bool have_wg) {
+	const uint32_t bit = 1u << static_cast<unsigned>(role);
+	if ((g_role_logged.fetch_or(bit) & bit) != 0) {
+		return;
+	}
+	const char* wg = mode == WorkgroupMode::Off ? "off" : joined ? "joined" : tried_join ? "failed" : have_wg ? "not for this role" : "none";
+	std::string line = std::string("[keel-qos] ") + Info(role).name + ": " + (qos_set ? std::string(Long(wanted)) + " (was " + Long(was) + ")" : std::string("unchanged (") + Long(was) + ")") + ", workgroup " + wg + "\n";
+	if (auto* fn = g_role_log.load()) {
+		fn(line);
+	} else {
+		std::fwrite(line.data(), 1, line.size(), stderr);
+	}
+}
+} // namespace
+
+void SetRoleLog(void (*log)(const std::string& line)) {
+	g_role_log.store(log);
+	g_role_logged.store(0);
+}
+
 WorkgroupMode WorkgroupModeOf(Getter get) {
 	const char* v = (get != nullptr ? get : Env)("KEEL_QOS_WORKGROUP");
 	if (v == nullptr || *v == 0) return WorkgroupMode::Host;
@@ -155,6 +189,7 @@ Applied ApplyRole(Role role, const char* thread_name, Getter get) {
 	if (thread_name != nullptr) {
 		pthread_setname_np(thread_name);
 	}
+	const Qos was = CurrentQos();
 	if (Info(role).applied && out.wanted != Qos::Unspecified) {
 		out.qos = pthread_set_qos_class_self_np(ToApple(out.wanted), 0) == 0;
 	}
@@ -173,6 +208,8 @@ Applied ApplyRole(Role role, const char* thread_name, Getter get) {
 			out.joined = true;
 		}
 	}
+	LogRoleOnce(role, out.wanted, was, out.qos, out.joined, JoinsFrameWorkgroup(role) && Info(role).applied && out.wanted != Qos::Unspecified && WorkgroupModeOf(get) != WorkgroupMode::Off && (g_frame_wg.load() != nullptr || WorkgroupModeOf(get) == WorkgroupMode::Audio),
+	            WorkgroupModeOf(get), g_frame_wg.load() != nullptr);
 #else
 	(void)thread_name;
 #endif

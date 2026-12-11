@@ -86,6 +86,11 @@ void SetFrameWorkgroup(void* os_workgroup);
 enum class WorkgroupMode : uint8_t { Off, Host, Audio };
 [[nodiscard]] WorkgroupMode WorkgroupModeOf(Getter get = nullptr);
 
+// The first time a role is applied in the process one line says so, so a log proves the switch took effect:
+//   [keel-qos] recorder1: user-interactive (was user-initiated), workgroup joined
+// (workgroup none | joined | failed | off). log: where it goes (null: stderr).
+void SetRoleLog(void (*log)(const std::string& line));
+
 // The join and leave calls, replaceable so tests can count them on synthetic workgroups (null ops: the system's).
 struct WorkgroupOps {
 	int (*join)(void* workgroup, void* token)  = nullptr; // 0: joined

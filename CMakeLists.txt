@@ -794,6 +794,24 @@ if(APPLE)
 	endforeach()
 endif()
 
+# keel_gmem (workstream E): guest memory for the GPU (range table, watch folding, CPU access, shadow). Standalone,
+# the tests need no GPU library and no game data (KeelGmemArenaTests.mm also drives a Metal fill when a device exists).
+# tests/keel/build_gmem_tests.sh builds and runs the same sources without cmake.
+if(APPLE)
+	add_library(keel_gmem STATIC EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/keel/gmem/gmem.cpp")
+	target_include_directories(keel_gmem PUBLIC "${KYTY_SOURCE_DIR}/keel/include" PRIVATE "${KYTY_SOURCE_DIR}/keel/gmem")
+	foreach(gmem_test KeelGmemRangesTests KeelGmemWatchTests KeelGmemShadowTests)
+		string(TOLOWER "${gmem_test}" gmem_target)
+		add_executable(${gmem_target} EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/${gmem_test}.cpp")
+		target_include_directories(${gmem_target} PRIVATE "${KYTY_SOURCE_DIR}/keel/gmem" "${KYTY_TESTS_DIR}/keel")
+		target_link_libraries(${gmem_target} keel_gmem)
+	endforeach()
+	add_executable(keelgmemarenatests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelGmemArenaTests.mm")
+	target_include_directories(keelgmemarenatests PRIVATE "${KYTY_TESTS_DIR}/keel")
+	target_compile_options(keelgmemarenatests PRIVATE -fobjc-arc)
+	target_link_libraries(keelgmemarenatests keel_gmem "-framework Metal" "-framework Foundation")
+endif()
+
 # keel_agc (workstream D): differential test of src/keel/agc against Kyty's libs/agc.cpp. Kyty's object is linked with
 # stubs (tests/keel/KeelAgcStubs.cpp) for the process services its other functions use, hence dynamic_lookup.
 # tests/keel/build_agc_tests.sh builds and runs the same sources without cmake (this is the path run on b1).
@@ -4379,7 +4397,7 @@ if(APPLE)
 	target_link_libraries(kyty_gpu_psm PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
-		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics" compression) # compression: psm_ptrcap_format (Apple's libcompression)
 	set_target_properties(kyty_gpu_psm PROPERTIES PREFIX "" OUTPUT_NAME "kyty_gpu_psm" SUFFIX ".dylib")
 	if(KYTY_GPU_IPO) # ThinLTO, as for kyty_gpu
 		target_compile_options(kyty_gpu_psm PRIVATE -flto=thin)
@@ -4407,13 +4425,13 @@ if(APPLE)
 	target_link_libraries(keel_gpu PRIVATE ${kyty_gpu_link_libraries} ${CMAKE_DL_LIBS}
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a
 		/opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
-		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics")
+		"-framework Metal" "-framework MetalFX" "-framework Foundation" "-framework QuartzCore" "-framework AppKit" "-framework IOSurface" "-framework CoreGraphics" compression) # compression: psm_ptrcap_format (Apple's libcompression)
 	set_target_properties(keel_gpu PROPERTIES PREFIX "" OUTPUT_NAME "keel_gpu" SUFFIX ".dylib")
 	if(KYTY_GPU_IPO)
 		target_compile_options(keel_gpu PRIVATE -flto=thin)
 		target_link_options(keel_gpu PRIVATE -flto=thin)
 	endif()
-	target_link_libraries(keel_gpu PRIVATE keel_diag)
+	target_link_libraries(keel_gpu PRIVATE keel_diag keel_gmem)
 	target_link_libraries(keel_gpu PRIVATE keel_cp_gpu)
 	target_link_options(keel_gpu PRIVATE -Wl,-undefined,error)
 endif()
