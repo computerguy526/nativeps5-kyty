@@ -2,6 +2,7 @@
 #include "graphics/psm/psm_device.h"
 
 #include "common/liveSwitch.h"
+#include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/presentation/autoCap.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
@@ -16,6 +17,7 @@
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_plants.h"
 #include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_settings.h"
@@ -650,6 +652,16 @@ void SetLayer(CAMetalLayer* layer) {
 	                    [](const char* name, const char* value) { (void)::setenv(name, value, 1); });
 }
 
+// The same for a title whose plants stand still: the words, and the rows of its wind programs.
+[[gnu::constructor(101)]] static void ApplyPlants() {
+	const auto* title = Plants::Apply([](const char* name) { return std::getenv(name); },
+	                                  [](const char* name, const char* value) { (void)::setenv(name, value, 1); });
+	if (title != nullptr) {
+		Plants::g_title = title->id;
+		FoliageLever::SetDefaultRows(Plants::Rows(*title));
+	}
+}
+
 void InitDevice() {
 	if (g.ready) {
 		return;
@@ -661,6 +673,10 @@ void InitDevice() {
 	g.queue = [g.device newCommandQueueWithMaxCommandBufferCount:512];
 	PSM_LOG("device: %s (psmetal direct Metal renderer)%s", g.device.name.UTF8String,
 	        EnvBool("NPS5_PSM_FAST", false) ? ", NPS5_PSM_FAST" : "");
+	if (Plants::g_title != nullptr) {
+		const char* steps = std::getenv("KYTY_WIND_STEPS");
+		PSM_LOG("plants: %s has no wind sway by default, KYTY_WIND_STEPS=%s", Plants::g_title, steps != nullptr ? steps : "");
+	}
 	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
 	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
 	g.dump_every = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1));

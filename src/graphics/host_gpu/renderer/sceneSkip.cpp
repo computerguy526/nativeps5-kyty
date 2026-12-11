@@ -89,7 +89,7 @@ Runtime& R() {
 bool FeatureOn() {
 	static const bool on = std::getenv("KYTY_SCENE_KEYS") != nullptr ||
 	                       std::getenv("KYTY_SCENE_SKIP_FILE") != nullptr ||
-	                       std::getenv("KYTY_FOLIAGE_FILE") != nullptr; // nps5 foliage still
+	                       FoliageLever::Enabled(); // nps5 foliage still
 	return on;
 }
 

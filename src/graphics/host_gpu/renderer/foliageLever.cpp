@@ -20,20 +20,33 @@ struct Runtime {
 	bool        steps_key = false; // KYTY_WIND_STEPS_KEY=1 and the table has steps rows
 	// The wind details the prewarm builds (read-only after load).
 	std::vector<uint32_t> prewarm_steps {0};
+	State                 launch; // (read-only after load)
 };
+
+std::string& DefaultRows() {
+	static std::string rows;
+	return rows;
+}
 
 Runtime& R() {
 	static Runtime* rt = [] {
 		auto*       r = new Runtime;
+		const auto& rows = DefaultRows();
 		const char* f = std::getenv("KYTY_FOLIAGE_FILE");
-		if (f == nullptr || f[0] == '\0') return r;
-		std::ifstream in(f);
-		if (!in) {
-			std::fprintf(stderr, "[foliage] table %s not readable: still off\n", f);
-			return r;
-		}
+		if ((f == nullptr || f[0] == '\0') && rows.empty()) return r;
 		std::stringstream ss;
-		ss << in.rdbuf();
+		if (f != nullptr && f[0] != '\0') {
+			std::ifstream in(f);
+			if (in) {
+				ss << in.rdbuf() << '\n';
+			} else {
+				std::fprintf(stderr, "[foliage] table %s not readable: still off\n", f);
+				if (rows.empty()) return r;
+			}
+		} else {
+			f = "(none)";
+		}
+		ss << rows; // (a row the file has too acts once)
 		r->table = ParseTable(ss.str());
 		r->on    = true;
 		if (const char* s = std::getenv("KYTY_FOLIAGE_START"); s != nullptr && s[0] != '\0') {
@@ -62,6 +75,7 @@ Runtime& R() {
 			r->steps_key     = k != nullptr && k[0] == '1' && k[1] == '\0';
 			r->prewarm_steps = PrewarmSteps(r->table, r->state.steps, r->steps_key);
 		}
+		r->launch = r->state;
 		return r;
 	}();
 	return *rt;
@@ -75,6 +89,10 @@ uint32_t Republish(Runtime& r) {
 }
 
 } // namespace
+
+void SetDefaultRows(std::string rows) {
+	DefaultRows() = std::move(rows);
+}
 
 bool Enabled() noexcept {
 	static const bool on = R().on;
@@ -99,6 +117,11 @@ std::vector<Effect> PrewarmEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash, boo
 	if (!PrewarmEnabled()) return {};
 	return PrewarmEffects(R().table, vs_hash, ps_hash, ps_known,
 	                      R().prewarm_steps); // the table is read-only after load
+}
+
+std::vector<Effect> LaunchEffectsLoaded(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
+	if (!PrewarmEnabled()) return {};
+	return StateEffects(R().table, R().launch, vs_hash, ps_hash, ps_known);
 }
 
 void OnKey(std::string& headline, std::string& line2) {

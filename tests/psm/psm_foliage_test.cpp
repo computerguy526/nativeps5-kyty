@@ -133,7 +133,7 @@ struct TestResolved {
 	std::vector<uint32_t>   entry_permutation, permutation_entry;
 };
 
-PSM_TEST(a_list_gets_every_state) {
+PSM_TEST(a_list_gets_the_launch_state) {
 	Start();
 	TestList     list;
 	TestResolved resolved;
@@ -158,8 +158,7 @@ PSM_TEST(a_list_gets_every_state) {
 	const auto stats = ExpandFoliageList<TestSource>(
 	    list, resolved, [](const TestSource& s) { return s.vertex; },
 	    [](const TestSource& s) { return !s.vertex; });
-	// still off / on x fast off / on, without the one the list already has
-	PSM_CHECK(stats.pipelines_seen == 1 && stats.pipelines_added == 3 && list.pipelines.size() == 5);
+	PSM_CHECK(stats.pipelines_seen == 1 && stats.pipelines_added == 1 && list.pipelines.size() == 3);
 	bool launch = false;
 	FoliageLever::OnScene("");
 	const auto wind = Key(Wind, Pixel);

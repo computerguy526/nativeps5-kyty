@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_cache.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_plants.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
@@ -336,6 +337,9 @@ const Program* Get(const ShaderParams& params, InputInfo& input, StagePrep& prep
 	const auto                                       translate = [&] {
 		const auto begin = NowNs();
 		translated       = Translate(params.code, options);
+		if (stage == ShaderType::Vertex) {
+			Plants::NoteTranslated(params.hash, params.code);
+		}
 		state.counters.translated++;
 		state.counters.compile_ns += NowNs() - begin;
 	};
