@@ -67,6 +67,20 @@ struct Limits {
 	return covered;
 }
 
+// True when every page's counter is higher than in the snapshot taken before (same pages, same order): each page of the
+// memory was stored to since. An empty or different-sized pair is never "all changed".
+[[nodiscard]] inline bool AllPagesChanged(const std::vector<uint64_t>& before, const std::vector<uint64_t>& now) {
+	if (before.empty() || before.size() != now.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < before.size(); i++) {
+		if (now[i] <= before[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // A one-shot flush (the governor just activated): everything idle for this long goes now.
 constexpr uint64_t FlushIdleNs = 1'000'000'000u;
 

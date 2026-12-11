@@ -24,6 +24,7 @@
 // Threads: "any thread" where noted, otherwise the recording (GPU) thread.
 
 #include <cstdint>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -59,6 +60,9 @@ enum class WatchReason : uint8_t { Texture, Target, Count }; // what the statist
                                WatchReason why = WatchReason::Texture);
 // The same without arming: only meaningful next to an earlier Version() of the range.
 [[nodiscard]] uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept;
+// The version counter of every host page of the range, in order (0 for a page nothing ever watched): which pages
+// a CPU or buffer store reached between two calls, not only whether any did. Arms nothing.
+void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) noexcept;
 // Advances whenever any version anywhere did: unchanged since a lookup = every cached version still
 // holds. One relaxed load.
 [[nodiscard]] uint64_t Epoch() noexcept;

@@ -1000,6 +1000,14 @@ uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept {
 	return sum;
 }
 
+void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) noexcept {
+	out.clear();
+	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
+		const auto* r = FindRegion(base);
+		for (uint32_t p = first; p < last; p++) out.push_back(r != nullptr ? r->version[p].load(std::memory_order_acquire) : 0);
+	});
+}
+
 uint64_t Version(uint64_t address, uint64_t size, WatchReason why) {
 	uint64_t sum = 1;
 	Add(g_stats.checks);
