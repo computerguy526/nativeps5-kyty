@@ -31,6 +31,7 @@ enum class Need : uint8_t {
 	Now,   // the game waits for it
 	Soon,  // the game asked for it and goes on without it
 	Ahead, // it will be needed at the start (earlier sessions used it)
+	Spare, // the game asked for it, and does as well without it
 	Later, // it may be needed (a list's)
 };
 
@@ -208,7 +209,7 @@ private:
 			}
 			// (Metal's compiler service takes the caller's class: what may be needed runs beside
 			// the game, not instead of it.)
-			if (const auto want = job->need == Need::Later && !boost ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED; want != qos) {
+			if (const auto want = job->need >= Need::Spare && !boost ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED; want != qos) {
 				qos = want;
 				pthread_set_qos_class_self_np(want, 0);
 			}

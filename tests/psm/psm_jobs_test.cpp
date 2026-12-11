@@ -58,13 +58,13 @@ PSM_TEST(the_most_needed_first_and_in_order) {
 	(void)pool.Submit(Need::Now, [&] { gate.Wait(); });
 	PSM_CHECK(gate.Inside(1));
 	const std::pair<Need, char> jobs[] {{Need::Later, 'x'}, {Need::Ahead, 'a'}, {Need::Soon, 's'}, {Need::Later, 'y'},
-	                                    {Need::Now, 'n'},   {Need::Ahead, 'b'}, {Need::Now, 'm'}};
+	                                    {Need::Spare, 'r'}, {Need::Now, 'n'},   {Need::Ahead, 'b'}, {Need::Now, 'm'}};
 	for (const auto& job: jobs) {
 		(void)pool.Submit(job.first, [&log, name = job.second] { log.Add(name); });
 	}
 	gate.Open();
-	PSM_CHECK(log.Has(7));
-	PSM_CHECK(log.text == "nmsabxy");
+	PSM_CHECK(log.Has(8));
+	PSM_CHECK(log.text == "nmsabrxy");
 }
 
 // Builds for later fill all threads but one, so that what the game asks for starts at once.

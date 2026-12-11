@@ -158,7 +158,8 @@ private:
 [[nodiscard]] bool Enabled() noexcept; // NPS5_PSM_LODSTATS=1 and KYTY_LOD_STATS_MODE=gpu (read once)
 // NPS5_PSM_LODSTATS_EVERY=<n> (default 1: every frame): the draws of two frames in every n count, and the reports of the
 // others say what those found. A pixel program that counts stores to memory, and behind one that does the GPU shades
-// what is hidden, too. Not counting: the draw uses its plain program, which is noted.
+// what is hidden, too. Not counting: the draw uses its plain program, which is noted. (A draw whose counting program is
+// not built yet uses the plain one as well, and is not noted: the reports of all the others go on.)
 [[nodiscard]] bool Counting() noexcept;
 void               NoteLeftOut() noexcept;
 [[nodiscard]] bool CountClamped() noexcept; // KYTY_LOD_STATS_COUNT (read once)

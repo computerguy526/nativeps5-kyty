@@ -244,7 +244,7 @@ bool LoadStored(ShaderModule& m, uint64_t& spirv, std::string& msl) {
 	return true;
 }
 
-void Queue(const std::shared_ptr<Job>& job);
+void Queue(const std::shared_ptr<Job>& job, Jobs::Need need = Jobs::Need::Soon);
 
 // True: the module is Ready or Failed. False: it stays Pending, and job is queued again.
 bool Build(const std::shared_ptr<Job>& queued) {
@@ -358,11 +358,11 @@ bool Build(const std::shared_ptr<Job>& queued) {
 }
 
 // (With the mutex held.)
-void Queue(const std::shared_ptr<Job>& job) {
+void Queue(const std::shared_ptr<Job>& job, Jobs::Need need) {
 	auto& s = S();
 	if (s.stop) return; // (s.open keeps it)
 	s.open[job->module] = job;
-	job->queued         = Jobs::ThePool().Submit(Jobs::Need::Soon, [job] { Build(job); });
+	job->queued         = Jobs::ThePool().Submit(need, [job] { Build(job); });
 }
 
 // The job of a module that nobody builds yet: it is the caller's now. (With the mutex held.)
@@ -435,9 +435,10 @@ void ShutdownShaders() {
 }
 
 ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage, uint64_t id, uint32_t flags,
-                              bool wait, uint32_t missing_inputs, uint64_t guest_hash, uint64_t guest_key) {
+                              bool wait, uint32_t missing_inputs, uint64_t guest_hash, uint64_t guest_key, bool spare) {
 	auto&      s     = S();
 	const auto asked = flags;
+	const auto need  = spare ? Jobs::Need::Spare : Jobs::Need::Soon;
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
 	flags |= s.opt;
 	uint64_t key = Mix(ConverterVersion(flags), id);
@@ -477,7 +478,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			job->missing  = missing_inputs;
 			job->spirv.assign(spirv.begin(), spirv.end());
 			if (wait) own = std::move(job);
-			else Queue(job);
+			else Queue(job, need);
 		} else if (entry == nullptr) {
 			entry         = std::make_unique<ShaderModule>();
 			entry->key    = key;
@@ -502,14 +503,14 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			job->base    = base;
 			job->spirv.assign(spirv.begin(), spirv.end());
 			if (wait) own = std::move(job);
-			else Queue(job);
+			else Queue(job, need);
 		} else if (wait && entry->state.load(std::memory_order_acquire) == ShaderState::Pending) {
 			own = TakeOpen(entry.get()); // queued but not started: this thread builds it
 		}
 		module = entry.get();
 	}
 	if (first && guest_key != 0) {
-		Cache::NoteShader(record, ready);
+		Cache::NoteShader(record, ready || spare);
 	}
 	if (own != nullptr) {
 		Build(own);
