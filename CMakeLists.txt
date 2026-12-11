@@ -1112,6 +1112,8 @@ add_executable(keel_padrelay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/Keel
 target_include_directories(keel_padrelay_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_host_select_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelHostSelectTests.cpp")
 target_include_directories(keel_host_select_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+add_executable(keel_vsync_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelVsyncTests.cpp")
+target_include_directories(keel_vsync_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include" "${KYTY_SOURCE_DIR}/graphics/psm")
 add_executable(keel_screen_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelScreenTests.cpp")
 target_include_directories(keel_screen_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 add_executable(keel_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelKeysTests.cpp")
