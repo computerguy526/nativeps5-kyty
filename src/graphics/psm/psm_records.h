@@ -260,6 +260,7 @@ public:
 		uint64_t size = 0, key = 0, frame = 0;
 		bool     taken = false; // its records, and nothing has written there since
 		uint32_t place = 0, count = 0, first = 0, stride = 0; // where, then (Writers::Writer)
+		uint64_t kernel = 0, written_at = 0, written = 0;     // for the log: what wrote it; what has written there since, bytes
 		// Which of the taken records is at `offset`; -1: none.
 		[[nodiscard]] int Index(uint64_t offset) const {
 			if (!taken || offset < first) {
@@ -279,8 +280,13 @@ public:
 	}
 	// Something else writes [address, +size), or somewhere.
 	void Wrote(uint64_t address, uint64_t size) {
-		Each(address, size, [](auto it) {
-			it->second.taken = false;
+		Each(address, size, [&](auto it) {
+			auto& buffer = it->second;
+			if (buffer.taken) {
+				buffer.written_at = address;
+				buffer.written    = size;
+			}
+			buffer.taken = false;
 			return std::next(it);
 		});
 	}

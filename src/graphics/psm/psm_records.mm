@@ -78,6 +78,8 @@ struct State {
 	uint64_t              encoder = 0, frames = 0, told = 0;
 	std::atomic<uint64_t> early {0}, drawn {0}, late {0}, refused {0}, over {0}, free {0};
 	uint64_t              counted = 0, uncopied = 0; // frames; draws whose kernel's records were not taken
+	// ... since nobody knew that there are any; since something else has written there; since it is behind those that were.
+	uint64_t              unknown = 0, rewritten = 0, behind = 0, said = 0;
 	uint64_t              unseen = 0; // OnlyWatches(): written by the GPU in a way that nobody looked behind
 };
 State& S() {
@@ -232,9 +234,9 @@ Slot* TakeSites(std::span<const uint64_t> addresses, bool used) {
 }
 
 // A buffer that a kernel has written: if it is one that writes records, they are taken. How many.
-size_t TakeBuffer(uint64_t address, uint64_t size, uint64_t key) {
+size_t TakeBuffer(uint64_t address, uint64_t size, uint64_t key, uint64_t kernel) {
 	auto&                     s     = S();
-	Buffers::Buffer           buffer {.size = size, .key = key, .frame = Frame()};
+	Buffers::Buffer           buffer {.size = size, .key = key, .frame = Frame(), .kernel = kernel};
 	static std::vector<Taken> records;
 	records.clear();
 	{
@@ -344,6 +346,27 @@ bool Known(uint64_t address, uint32_t count, uint64_t stride) {
 	return known;
 }
 
+// A draw's record was not taken although a dispatch has written it: why. The mutex is held.
+static void SayUncopied(const Buffers::Buffer& buffer, uint64_t base, uint64_t address) {
+	auto&       s   = S();
+	const char* why = "nobody knew of any";
+	s.uncopied++;
+	if (buffer.taken) {
+		why = "it is behind those that were";
+		s.behind++;
+	} else if (buffer.written != 0) {
+		why = "something has written there since";
+		s.rewritten++;
+	} else {
+		s.unknown++;
+	}
+	if (s.said++ % 4096u < 8u && s.said < 40960u) {
+		PSM_LOG("records: not taken, %s: +0x%llx of 0x%llx, %llu bytes by kernel %016llx, %u records from +%u every %u; written since 0x%llx, %llu bytes", why,
+		        static_cast<ULL>(address - base), static_cast<ULL>(base), static_cast<ULL>(buffer.size), static_cast<ULL>(buffer.kernel), buffer.count,
+		        buffer.first, buffer.stride, static_cast<ULL>(buffer.written_at), static_cast<ULL>(buffer.written));
+	}
+}
+
 void BeginDispatch() noexcept {
 	S().bound.clear();
 }
@@ -376,7 +399,7 @@ void AfterDispatch(uint64_t kernel) {
 		return; // it may be one of those that writes them, and it has not run: they are taken at the draw
 	}
 	for (const auto& b: bound) {
-		s.early += TakeBuffer(b.address, b.size, kernel ^ (uint64_t {b.binding} + 1u) * 0x9e3779b97f4a7c15ull);
+		s.early += TakeBuffer(b.address, b.size, kernel ^ (uint64_t {b.binding} + 1u) * 0x9e3779b97f4a7c15ull, kernel);
 	}
 	if (!list.empty() && TakeSites(list, false) != nullptr) {
 		s.early += list.size();
@@ -396,17 +419,18 @@ Place ForDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, u
 	list.clear();
 	// A buffer whose records were not taken behind its dispatch, as it was not known yet where they are: now.
 	for (uint32_t i = 0; i < count; i++) {
-		uint64_t base = 0, size = 0, key = 0;
+		uint64_t base = 0, size = 0, key = 0, kernel = 0;
 		{
 			std::lock_guard        lock(s.mutex);
 			const Buffers::Buffer* buffer = nullptr;
 			if (UseBuffer(address + uint64_t {i} * stride, indexed, elements, buffer, base) < 0 && buffer != nullptr) {
-				size = buffer->size;
-				key  = buffer->key;
+				size   = buffer->size;
+				key    = buffer->key;
+				kernel = buffer->kernel;
 			}
 		}
 		if (size != 0) {
-			s.late += TakeBuffer(base, size, key);
+			s.late += TakeBuffer(base, size, key, kernel);
 		}
 	}
 	bool     taken = false;
@@ -488,7 +512,7 @@ void WatchDraw(uint64_t address, uint32_t count, uint64_t stride, bool indexed, 
 					continue;
 				}
 				key = buffer->key;
-				s.uncopied++;
+				SayUncopied(*buffer, base, at);
 				if (const auto* writer = s.writers.Find(key); writer != nullptr) {
 					bounds = Writers::EntryOf(*writer);
 				}
@@ -571,9 +595,9 @@ void FrameEnd() {
 			known_writers = s.writers.CountKnown(frame);
 		}
 		PSM_LOG("records: %zu kernels write some, %zu of them known; %zu by their address, %zu known | taken behind their dispatch %llu, draws with one of "
-		        "those %llu, taken at the draw %llu, not taken %llu, refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
+		        "those %llu, taken at the draw %llu, not taken %llu (none known %llu, written since %llu, behind %llu), refused %llu, unseen %llu | OVER THEIR BOUNDS %llu | frames without a wait %llu of %llu%s",
 		        writers, known_writers, sites, known, static_cast<ULL>(s.early), static_cast<ULL>(s.drawn), static_cast<ULL>(s.late),
-		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
+		        static_cast<ULL>(s.uncopied), static_cast<ULL>(s.unknown), static_cast<ULL>(s.rewritten), static_cast<ULL>(s.behind), static_cast<ULL>(s.refused), static_cast<ULL>(s.unseen), static_cast<ULL>(s.over), static_cast<ULL>(s.free),
 		        static_cast<ULL>(s.counted), OnlyWatches() ? " (only watched)" : "");
 	}
 }
