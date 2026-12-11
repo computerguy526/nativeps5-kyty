@@ -3,6 +3,7 @@
 // Run under ThreadSanitizer too (CPFLAGS="-fsanitize=thread"). Latency numbers: KEEL_SCHED_LATENCY=1 prints p50/p99.
 #include "../check.h"
 #include "keel/cp/sched.h"
+#include "keel/cp/leadbound.h"
 
 #include <algorithm>
 #include <atomic>
@@ -688,9 +689,74 @@ static void SchedParserShutdownMidParse() {
 	CHECK(true);
 }
 
+// ---- KYTY_CP_LEAD_MAX_MS (rules of Kyty's CpLeadBoundTests) ----------------------------------------------------------------
+struct LeadFake {
+	uint64_t now = 0, cur = 1, known = 0, waited_tick = 0; int waits = 0, refreshes = 0; LeadWait result = LeadWait::Done; uint64_t wait_cost = 0;
+	uint64_t gpu_after_refresh = 0;
+};
+static LeadOps LeadOpsOf(LeadFake& f) {
+	LeadOps o; o.ctx = &f;
+	o.current_tick = [](void* c) { return static_cast<LeadFake*>(c)->cur; };
+	o.known_gpu_tick = [](void* c) { return static_cast<LeadFake*>(c)->known; };
+	o.refresh = [](void* c) { auto* f = static_cast<LeadFake*>(c); f->refreshes++; if (f->gpu_after_refresh > f->known) f->known = f->gpu_after_refresh; };
+	o.wait = [](void* c, uint64_t t, uint64_t) { auto* f = static_cast<LeadFake*>(c); f->waits++; f->waited_tick = t; f->now += f->wait_cost; return f->result; };
+	o.now_ns = [](void* c) { return static_cast<LeadFake*>(c)->now; };
+	return o;
+}
+static void LeadBoundTests() {
+	CHECK_EQ(LeadParseMs(nullptr), 0); CHECK_EQ(LeadParseMs("0"), 0); CHECK_EQ(LeadParseMs("16"), 16); CHECK_EQ(LeadParseMs("-3"), 0);
+	CHECK_EQ(LeadParseMs("abc"), 0); CHECK_EQ(LeadParseMs("16x"), 0); CHECK_EQ(LeadParseMs("16\r\n"), 16); CHECK_EQ(LeadParseMs("999"), 200);
+	CHECK_EQ(LeadParseMs("99999999999999999999999"), 200);
+	CHECK_EQ(LeadWaitTimeoutNs(16), 66'000'000ull); CHECK_EQ(LeadWaitTimeoutNs(1000), 250'000'000ull); CHECK_EQ(LeadWaitTimeoutNs(0), 50'000'000ull);
+	LeadTracker t;
+	t.Submitted(1, 100); t.Submitted(2, 200); t.Submitted(3, 300);
+	CHECK_EQ(t.WaitTick(1000, 50), 2ull);       // 1 and 2 are old; 3 is the last submitted and never returned
+	CHECK_EQ(t.WaitTick(260, 50), 2ull);        // age(1)=160, age(2)=60 > 50: the newest old one
+	CHECK_EQ(t.WaitTick(200, 50), 1ull);        // age(1)=100 > 50, age(2)=0
+	CHECK_EQ(t.WaitTick(120, 50), 0ull);
+	CHECK_EQ(t.WaitTick(50, 50), 0ull);         // submit time later than now counts as age 0
+	t.Completed(1); CHECK_EQ(t.Size(), 2u);
+	t.Abandon(2); CHECK(t.Held()); CHECK_EQ(t.WaitTick(100000, 1), 0ull); CHECK_EQ(t.Size(), 1u);
+	t.Completed(1); CHECK(t.Held()); t.Completed(2); CHECK(!t.Held());
+	LeadTracker full; for (uint64_t i = 1; i <= 300; i++) full.Submitted(i, i); CHECK_EQ(full.Size(), 256u);
+	// the controller
+	LeadFake f; LeadBound b; b.SetLimitMs(16);
+	LeadOps o = LeadOpsOf(f);
+	// four submits 10 ms apart: only the first is older than 16 ms at the fourth; the last recording is never waited for
+	for (int i = 0; i < 3; i++) { f.now = 5'000'000ull * (i + 1); f.cur = i + 2; CHECK_EQ(b.AfterSubmit(o), 0ull); }
+	CHECK_EQ(f.waits, 0);
+	f.now = 40'000'000ull; f.cur = 5; f.wait_cost = 3'000'000;
+	CHECK_EQ(b.AfterSubmit(o), 3'000'000ull);
+	CHECK_EQ(f.waits, 1); CHECK_EQ(f.waited_tick, 3ull); CHECK_EQ(f.refreshes, 1);
+	CHECK_EQ(b.Stats().waits, 1ull);
+	// a refresh that shows the GPU caught up: no wait at all
+	LeadFake g; LeadBound c; c.SetLimitMs(16); LeadOps og = LeadOpsOf(g);
+	g.now = 1; g.cur = 2; c.AfterSubmit(og); g.now = 40'000'000ull; g.cur = 3; g.gpu_after_refresh = 2; c.AfterSubmit(og);
+	CHECK_EQ(g.waits, 0); CHECK_EQ(g.refreshes, 1);
+	// timeout abandons: later submits make no wait until that tick completes
+	LeadFake h; LeadBound d; d.SetLimitMs(16); LeadOps oh = LeadOpsOf(h); h.result = LeadWait::Timeout;
+	h.now = 1; h.cur = 2; d.AfterSubmit(oh); h.now = 100'000'000ull; h.cur = 3; d.AfterSubmit(oh);
+	CHECK_EQ(h.waits, 1); CHECK_EQ(d.Stats().timeouts, 1ull); CHECK(d.Tracker().Held());
+	h.now = 200'000'000ull; h.cur = 4; d.AfterSubmit(oh); CHECK_EQ(h.waits, 1);
+	h.known = 1; h.result = LeadWait::Done; h.now = 210'000'000ull; h.cur = 5; d.AfterSubmit(oh); CHECK(!d.Tracker().Held());
+	// not dispatched: no abandon, retried
+	LeadFake k; LeadBound e; e.SetLimitMs(16); LeadOps ok = LeadOpsOf(k); k.result = LeadWait::NotDispatched;
+	k.now = 1; k.cur = 2; e.AfterSubmit(ok); k.now = 100'000'000ull; k.cur = 3; e.AfterSubmit(ok);
+	CHECK_EQ(e.Stats().undispatched, 1ull); CHECK(!e.Tracker().Held());
+	k.now = 110'000'000ull; k.cur = 4; e.AfterSubmit(ok); CHECK_EQ(k.waits, 2);
+	// failure abandons; switching off clears
+	k.result = LeadWait::Failed; LeadFake m; LeadBound n; n.SetLimitMs(16); LeadOps om = LeadOpsOf(m); m.result = LeadWait::Failed;
+	m.now = 1; m.cur = 2; n.AfterSubmit(om); m.now = 100'000'000ull; m.cur = 3; n.AfterSubmit(om);
+	CHECK_EQ(n.Stats().failures, 1ull); CHECK(n.Tracker().Held());
+	n.SetLimitMs(0); n.AfterSubmit(om); CHECK(!n.Tracker().Held()); CHECK_EQ(n.Tracker().Size(), 0u);
+	// off: never touches the renderer
+	LeadFake z; LeadBound off; LeadOps oz = LeadOpsOf(z); oz.now_ns = nullptr; off.AfterSubmit(oz); CHECK_EQ(z.waits, 0);
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	PureTests();
+	LeadBoundTests();
 	ParkTests(ParkImpl::CondVar, "condvar");
 	const bool os = ParkSelect(ParkImpl::OsSync);
 	if (os) ParkTests(ParkImpl::OsSync, "os_sync"); else std::printf("os_sync_wait_on_address unavailable: skipped\n");
