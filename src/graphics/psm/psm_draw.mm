@@ -1402,9 +1402,6 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	uint32_t          draw_count = args.index_count;
 	Memory::BufferRef arguments;
 	const auto        bind_inputs = [&]() -> bool {
-		key = {};
-		std::fill(std::begin(vertex_views), std::end(vertex_views), BufferView {});
-		index = {};
 		if (!mesh && !BindVertexInput(vertex_info, *vertex_module, key, vertex_views)) {
 			d.counters.unsupported++;
 			return false;
@@ -1452,6 +1449,9 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (const auto tick = Memory::TakeUnorderedTick(); tick != 0 && !Sync::IsFree(tick)) [[unlikely]] {
 		Sync::Wait(tick, Sync::WaitReason::CpuRead);
 		resolve_again();
+		key = {};
+		std::fill(std::begin(vertex_views), std::end(vertex_views), BufferView {});
+		index = {};
 		if (!bind_inputs()) {
 			return true;
 		}
