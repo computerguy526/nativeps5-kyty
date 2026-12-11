@@ -334,6 +334,21 @@ void TestDmaEventsClock() {
 	CHECK_EQ(Fake::Rd(0xa00, 8), uint64_t {1010});
 }
 
+void TestMemSemaphore() {
+	Rig r; Back b(Fake::Table(), Fake::PortsTable(), Opt()); Env e = WithRegs(nullptr);
+	MemSemaphoreOp w; w.counter_addr = 0xb00; w.signal = 0;
+	auto out = b.Execute(OpBuf::Make(OpKind::MemSemaphore, w).View(), e);
+	CHECK(out.result.suspended);                       // counter 0: the wait suspends
+	MemSemaphoreOp sg; sg.counter_addr = 0xb00; sg.signal = 1;
+	b.Execute(OpBuf::Make(OpKind::MemSemaphore, sg).View(), e); b.Execute(OpBuf::Make(OpKind::MemSemaphore, sg).View(), e);
+	CHECK_EQ(Fake::Rd(0xb00, 4), uint64_t {2});        // signals add
+	out = b.Execute(OpBuf::Make(OpKind::MemSemaphore, w).View(), e);
+	CHECK(!out.result.suspended); CHECK_EQ(Fake::Rd(0xb00, 4), uint64_t {1}); // a wait takes one
+	sg.write = 1; b.Execute(OpBuf::Make(OpKind::MemSemaphore, sg).View(), e);
+	CHECK_EQ(Fake::Rd(0xb00, 4), uint64_t {1});        // signal with write sets to 1
+	CHECK(IsLockstep(OpKind::MemSemaphore)); CHECK_EQ(std::string(OpKindName(OpKind::MemSemaphore)), std::string("MemSemaphore"));
+}
+
 void TestReadGuestForCp() {
 	Rig r;
 	Back b(Fake::Table(), Fake::PortsTable(), Opt());
@@ -525,6 +540,7 @@ int main() {
 	TestWriteData();
 	TestDmaEventsClock();
 	TestReadGuestForCp();
+	TestMemSemaphore();
 	TestScheduleParity();
 	TestCarryAndHold();
 	TestStats();

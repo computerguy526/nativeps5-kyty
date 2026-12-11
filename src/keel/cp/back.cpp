@@ -602,6 +602,14 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 		case OpKind::CondExec: C().Add(Ctr::CondExec); out.result = m_d.waits->CondExec(*this, v.As<CondExecOp>()); break;
 		case OpKind::Branch: C().Add(Ctr::Branch); out.result = m_d.waits->Branch(*this, v.As<BranchOp>()); break;
 		case OpKind::LodStats: C().Add(Ctr::LodStats); break; // LOD report: gpu mode needs the renderer's capture path; counted only (see report)
+		case OpKind::MemSemaphore: { // async compute: signal sets (write) or bumps the counter; wait suspends while it is zero, else takes one
+			const auto& m = v.As<MemSemaphoreOp>();
+			uint32_t c = ReadGuestForCp<uint32_t>(m.counter_addr);
+			if (m.signal != 0) { c = m.write != 0 ? 1u : c + 1u; CpWrite(m.counter_addr, &c, sizeof(c)); }
+			else if (c == 0) out.result.suspended = true;
+			else { c--; CpWrite(m.counter_addr, &c, sizeof(c)); }
+			break;
+		}
 		case OpKind::BundleCompact: break;                     // SAROS opt-in: not ported yet
 		case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd: case OpKind::LockstepRead: case OpKind::Count: break;
 	}
