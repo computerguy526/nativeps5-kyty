@@ -144,6 +144,21 @@ int main() {
 		CHECK(!early && late);
 	}
 
+	// v2.0: a long rest (the estimate says minutes) is handed to the box once, after the game has a picture
+	{
+		Machine m;
+		Snapshot run {.replay_done = 3, .replay_total = 100000, .hold_session = true};
+		uint64_t t = 0;
+		bool card_first = false, box_later = false;
+		for (int i = 0; i < 400; i++, t += 100) { // 40 s of a slow rate: 100000 builds at 5 a second is hours
+			run.replay_done = 3 + static_cast<uint64_t>(i) * 1;
+			const auto v = m.Step(t, run, true);
+			card_first = card_first || (i > 3 && i < 30 && v.mode == Mode::Card);
+			box_later  = box_later || (i > 380 && v.mode == Mode::Badge);
+		}
+		CHECK(card_first && box_later);
+	}
+
 	// Badge: delay, hold, fade-out; short compiles never show it.
 	{
 		Machine m;

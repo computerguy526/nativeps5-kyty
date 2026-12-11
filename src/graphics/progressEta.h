@@ -282,6 +282,46 @@ private:
 	uint64_t m_centre_until = 0;
 };
 
+// One dialog from the first build to the last: while the game is held (preparing) the card is in the middle; when the first
+// draw is let go and the list is not built yet, the SAME card stays in the middle (bar, count and time going on) until it is
+// built, so that the card never turns into a box in the middle of the list. Only when what is left is long (more than
+// kStayMaxLeftS by the estimate, or kStayMaxMs after the release) is it handed to the box in the corner, once, and then it stays
+// the box. A game that waits for a build is the box. Pure; call every tick.
+class CardHold {
+public:
+	static constexpr uint64_t kStayMaxMs    = 90000;
+	static constexpr double   kStayMaxLeftS = 45.0;
+	// preparing: the first draw is held; background: queued builds are not done; waits: the game waits for a build.
+	// left_known / left_s: the estimate of what is left (from the estimator), unknown counts as short.
+	Place Tick(uint64_t now_ms, bool preparing, bool background, bool waits, bool left_known, double left_s) {
+		if (preparing) {
+			m_released = 0;
+			m_handed   = false;
+			m_card     = true;
+			return Place::Centre;
+		}
+		if (!background && !waits) { // everything is built
+			m_released = 0;
+			m_handed   = false;
+			m_card     = false;
+			return Place::None;
+		}
+		if (m_released == 0) {
+			m_released = now_ms;
+		}
+		if (m_card && !m_handed && background && !waits && now_ms - m_released < kStayMaxMs && !(left_known && left_s > kStayMaxLeftS)) {
+			return Place::Centre;
+		}
+		m_handed = true;
+		return Place::Corner;
+	}
+
+private:
+	uint64_t m_released = 0;
+	bool     m_handed   = false;
+	bool     m_card     = false; // the card has been up in this stretch of work (builds that come up in play are the box)
+};
+
 // The card's time line is never blank once it has been up for a few seconds: "estimating..." until the rate is known.
 inline constexpr uint64_t kEstimatingAfterMs = 3000;
 [[nodiscard]] inline bool ShowEstimating(bool time_known, uint64_t card_shown_ms) {

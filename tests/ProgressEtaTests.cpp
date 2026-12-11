@@ -279,6 +279,38 @@ int main() {
 		CHECK(CountFraction(w) < 0.001);
 	}
 
+	// one dialog: the card stays in the middle after the first draw is let go, until the list is built (the user's stages:
+	// journal, scene, rest); it is handed to the box once, and only when what is left is long
+	{
+		CardHold h;
+		uint64_t t = 0;
+		// held: the card
+		CHECK(h.Tick(t, true, true, false, false, 0) == Place::Centre);
+		// released at 7.5 s with a part of the list still to build, time unknown: the same card stays
+		for (t = 7500; t < 12000; t += 100) {
+			CHECK(h.Tick(t, false, true, false, false, 0) == Place::Centre);
+		}
+		CHECK(h.Tick(t, false, true, false, true, 30.0) == Place::Centre); // 30 s left: stays
+		CHECK(h.Tick(t + 100, false, false, false, true, 0) == Place::None); // built: gone, no box
+		// a long rest (minutes left): handed to the box once, and it stays the box
+		CardHold g;
+		CHECK(g.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(g.Tick(8000, false, true, false, true, 600.0) == Place::Corner);
+		CHECK(g.Tick(8100, false, true, false, true, 10.0) == Place::Corner); // never back to the middle
+		CHECK(g.Tick(60000, false, false, false, true, 0) == Place::None);
+		// too long after the release: handed over whatever the estimate
+		CardHold k;
+		CHECK(k.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(k.Tick(1000, false, true, false, false, 0) == Place::Centre);
+		CHECK(k.Tick(1000 + CardHold::kStayMaxMs, false, true, false, false, 0) == Place::Corner);
+		// a game that waits for a build is the box, not the card
+		CardHold w;
+		CHECK(w.Tick(0, false, false, true, false, 0) == Place::Corner);
+		// builds that come up in play (nothing was held): the box, never the card
+		CardHold p;
+		CHECK(p.Tick(0, false, true, false, false, 0) == Place::Corner && p.Tick(5000, false, true, false, true, 5.0) == Place::Corner);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

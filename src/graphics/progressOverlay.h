@@ -155,13 +155,19 @@ class Machine {
 public:
 	// Advances the state to `now_ms` (monotonic ms) and returns the view to draw.
 	View Step(uint64_t now_ms, const CompileProgress::Snapshot& s, bool game_frame) {
-		// v2.0: on a first start (a launch hold ran) the card stays until the whole list is built, not until the game's first
-		// non-black frame; a gap between two phases of the work (1.5 s) does not close it.
-		if (s.hold_session && ReplayActive(s)) {
-			m_hold_card_until = now_ms + ProgressEta::Presence::kCardGraceMs;
-		}
-		if (s.hold_session && now_ms < m_hold_card_until) {
-			game_frame = false;
+		// v2.0: on a first start (a launch hold ran) the card stays in the middle until the list is built, not until the game's
+		// first non-black frame (ProgressEta::CardHold: handed to the box once, and only when what is left is long); a gap of
+		// 1.5 s between two phases of the work does not close it.
+		if (s.hold_session) {
+			if (ReplayActive(s)) {
+				m_hold_card_until = now_ms + ProgressEta::Presence::kCardGraceMs;
+			}
+			const bool background = ReplayActive(s) || now_ms < m_hold_card_until;
+			const bool starting = !m_hold_seen && ReplayActive(s); // (the card is up from the first paint)
+			m_hold_seen = m_hold_seen || starting;
+			if (m_hold.Tick(now_ms, !game_frame || starting, background, s.waiting > 0, m_left_known, m_left_s) == ProgressEta::Place::Centre) {
+				game_frame = false;
+			}
 		}
 		uint64_t dt = m_have ? (now_ms >= m_last_ms ? now_ms - m_last_ms : 0) : 0;
 		dt          = std::min(dt, kMaxStepMs);
@@ -246,6 +252,8 @@ public:
 			w.shaders_done  = s.replay_done;
 			w.shaders_total = s.replay_total;
 			const auto left = m_eta.Update(now_ms, ProgressEta::WeightedDone(w), ProgressEta::WeightedTotal(w));
+			m_left_known    = left.known;
+			m_left_s        = left.seconds;
 			if (left.known) {
 				v.left_known  = true;
 				v.left_q      = left.quantised;
@@ -255,6 +263,7 @@ public:
 			}
 		} else {
 			m_eta.Reset();
+			m_left_known = false;
 		}
 		return v;
 	}
@@ -290,6 +299,10 @@ private:
 	double   m_bar              = 0.0;
 	ProgressEta::Estimator m_eta;
 	uint64_t m_hold_card_until = 0;
+	ProgressEta::CardHold m_hold;
+	bool   m_hold_seen = false;
+	bool   m_left_known = false;
+	double m_left_s     = 0;
 };
 
 } // namespace Libs::Graphics::ProgressOverlay

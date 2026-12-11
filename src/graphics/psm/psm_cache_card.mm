@@ -34,6 +34,8 @@ struct Card {
 	Eta::Estimator    estimator;
 	Eta::BoxGate      gate;
 	Eta::Presence     presence;
+	Eta::CardHold     hold;
+	Eta::Estimator::Left est;
 	uint64_t          shown_since = 0; // when the card (the middle one) came up
 	Eta::Place        place = Eta::Place::None; // what is on the screen
 	// The middle card: a panel over the window with the block in the middle (the look of v1.5's: progressEta.h CardOf).
@@ -162,8 +164,8 @@ void BuildBox(Card& c, CAMetalLayer* over) {
 }
 
 // The time left, in words, for the work; "" when it is not known.
-NSString* Left(Card& c, uint64_t now_ms, const Eta::Work& work, bool for_box) {
-	const auto left = c.estimator.Update(now_ms, Eta::WeightedDone(work), Eta::WeightedTotal(work));
+NSString* Left(Card& c, bool for_box) {
+	const auto& left = c.est; // (worked out once a tick)
 	if (!left.known || (for_box && left.seconds < Eta::kBoxMinLeftS)) {
 		return @"";
 	}
@@ -218,11 +220,15 @@ void Tick() {
 		done = all_done;
 		total = all_total;
 	}
-	auto place = Eta::PlaceOf(picture, preparing, background, waits);
+	// The estimate of the whole, once a tick: it is the time line, and it decides how long the card stays.
+	c.est = c.estimator.Update(now_ms, Eta::WeightedDone(all), Eta::WeightedTotal(all));
+	auto place = c.hold.Tick(now_ms, preparing, background, waits, c.est.known || gave_up != 0, gave_up != 0 && !notice ? 1e9 : c.est.seconds);
+	(void)picture;
 	// The box: after some need that lasts, and a second after it (no flicker for the builds of a moment).
 	const bool box = c.gate.Tick(now_ms, place == Eta::Place::Corner);
+	const bool handover = c.place == Eta::Place::Centre && place == Eta::Place::Corner; // the card turns into the box at once
 	if (place != Eta::Place::Centre) {
-		place = box ? Eta::Place::Corner : Eta::Place::None;
+		place = box || handover ? Eta::Place::Corner : Eta::Place::None;
 	}
 	place = c.presence.Tick(now_ms, place); // the card does not close between two phases
 	{ // (what the card sees, for the log: a change of place, and every 5 s)
@@ -313,7 +319,7 @@ void Tick() {
 		c.title.string  = @"PREPARING SHADERS";
 		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : (all_done != 0 ? [NSString stringWithFormat:@"%llu", all_done] : @"");
 		c.percent.string = known ? [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))] : @"";
-		NSString* words = Left(c, now_ms, all, false);
+		NSString* words = Left(c, false);
 		if (words.length == 0 && Eta::ShowEstimating(false, now_ms - c.shown_since)) {
 			words = @"estimating...";
 		}
@@ -322,7 +328,7 @@ void Tick() {
 		// "COMPILING n" (n still to build), "DRAW WAITING" while the game waits for a build, the time under it.
 		const uint64_t todo = all_total > all_done ? all_total - all_done : Jobs::ThePool().GetCounts().queued + Jobs::ThePool().GetCounts().running;
 		NSString*      main = [NSString stringWithFormat:@"COMPILING %llu", std::max<uint64_t>(todo, 1)];
-		NSString*      left = Left(c, now_ms, all, true);
+		NSString*      left = Left(c, true);
 		NSString*      wait = waits ? @"DRAW WAITING" : @"";
 		const float    f    = Eta::Scale(size.height);
 		const int      extras = (wait.length != 0) + (left.length != 0);
