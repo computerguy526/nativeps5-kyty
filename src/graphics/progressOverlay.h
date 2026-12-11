@@ -145,6 +145,14 @@ class Machine {
 public:
 	// Advances the state to `now_ms` (monotonic ms) and returns the view to draw.
 	View Step(uint64_t now_ms, const CompileProgress::Snapshot& s, bool game_frame) {
+		// v2.0: on a first start (a launch hold ran) the card stays until the whole list is built, not until the game's first
+		// non-black frame; a gap between two phases of the work (1.5 s) does not close it.
+		if (s.hold_session && ReplayActive(s)) {
+			m_hold_card_until = now_ms + ProgressEta::Presence::kCardGraceMs;
+		}
+		if (s.hold_session && now_ms < m_hold_card_until) {
+			game_frame = false;
+		}
 		uint64_t dt = m_have ? (now_ms >= m_last_ms ? now_ms - m_last_ms : 0) : 0;
 		dt          = std::min(dt, kMaxStepMs);
 		m_have      = true;
@@ -269,6 +277,7 @@ private:
 	float    m_badge_alpha      = 0.0f;
 	double   m_bar              = 0.0;
 	ProgressEta::Estimator m_eta;
+	uint64_t m_hold_card_until = 0;
 };
 
 } // namespace Libs::Graphics::ProgressOverlay
