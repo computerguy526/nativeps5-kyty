@@ -25,12 +25,12 @@ struct Targets {
 
 // One frame: the motion vectors (none) and the depth, then the upscale pass over a scene whose left `edge` pixels are
 // dark grey and the rest white.
-Image Frame(const Targets& t, uint32_t number, uint32_t edge, bool with_depth, const char* name) {
+Image Frame(const Targets& t, uint32_t number, uint32_t edge, bool with_depth, const char* name, bool cut = false) {
 	std::vector<uint32_t> px(size_t {InW} * InH);
 	for (size_t i = 0; i < px.size(); i++) px[i] = i % InW < edge ? 0xff404040u : 0xffffffffu;
 	const uint64_t scene = Upload(px.data(), px.size() * 4, 65536);
 	uint32_t       constants[16] {};
-	constants[4] = OutW, constants[5] = OutH, constants[6] = InW, constants[7] = InH, constants[11] = number, constants[13] = 1;
+	constants[4] = OutW, constants[5] = OutH, constants[6] = InW, constants[7] = InH, constants[10] = cut ? 1 : 0, constants[11] = number, constants[13] = 1;
 	const uint64_t cb = Upload(constants, sizeof(constants), 256);
 	Cmd            c  = Begin(t.motion);
 	if (with_depth) c.Depth(t.depth, InW, InH, 7, true, true, 0.5f);
@@ -78,6 +78,22 @@ PSM_TEST(upscale_temporal_replaces_the_pass) {
 	EXPECT_RECT(img, 8, 8, OutW / 2 - 16, OutH - 8, {{0.251f, 0.251f, 0.251f, 1}}, 0.03f);
 	EXPECT_RECT(img, OutW / 2 + 16, 8, OutW - 8, OutH - 8, {{1, 1, 1, 1}}, 0.03f);
 	img = Frame(t, 100, InW / 4, true, "upscale_temporal_cut");
+	EXPECT_RECT(img, 8, 8, OutW / 4 - 16, OutH - 8, {{0.251f, 0.251f, 0.251f, 1}}, 0.03f);
+	EXPECT_RECT(img, OutW / 4 + 16, 8, OutW - 8, OutH - 8, {{1, 1, 1, 1}}, 0.03f);
+}
+
+// A cut whose frame number follows the one before: the title says it in another word.
+PSM_TEST(upscale_temporal_takes_the_titles_cut) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto t = New();
+	Image      img;
+	for (uint32_t n = 1; n <= 20; n++) img = Frame(t, n, InW / 2, true, nullptr);
+	if (NearPixel(img.At(40, 70), {{0, 1, 0, 1}}, 0.01f)) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	img = Frame(t, 21, InW / 4, true, "upscale_temporal_titles_cut", true);
 	EXPECT_RECT(img, 8, 8, OutW / 4 - 16, OutH - 8, {{0.251f, 0.251f, 0.251f, 1}}, 0.03f);
 	EXPECT_RECT(img, OutW / 4 + 16, 8, OutW - 8, OutH - 8, {{1, 1, 1, 1}}, 0.03f);
 }

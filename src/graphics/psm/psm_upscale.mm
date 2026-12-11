@@ -56,6 +56,7 @@ struct State {
 	TitlePass    title;
 	bool         titles = false; // a word asks for something at it
 	TitleHistory history;
+	TitleChanges changes;
 	bool         pending = false;   // the draw being made is to be sharpened ...
 	SurfaceDesc  pending_target;    // ... here
 	__weak id<MTLTexture> sharpened = nil;
@@ -375,6 +376,12 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		Report(s);
 		return false;
 	};
+	if (uint32_t frames = 0; constants && s.changes.Observe(frame, action == TitleAction::Scale, frames)) {
+		PSM_LOG("metalfx: flip %llu: the title's upscale pass %ux%u -> %ux%u, %s%s%s (%u frames of the last way)",
+		        static_cast<unsigned long long>(Flip()), frame.in_w, frame.in_h, frame.out_w, frame.out_h,
+		        action == TitleAction::Scale ? "by MetalFX" : why != nullptr ? why : "its own", frame.cut ? ", camera cut" : "",
+		        frame.motion ? "" : ", no motion", frames);
+	}
 	if (why != nullptr) {
 		return fail(why);
 	}
