@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <os/lock.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -1019,6 +1020,7 @@ bool HandleFault(uint64_t address, bool is_write) noexcept {
 }
 
 bool NoteCpuWrite(uint64_t address, uint64_t size) noexcept {
+	LogGuestWrite("the runtime notes a CPU write", address, size);
 	uint32_t opened = 0;
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
 		auto* r = FindRegion(base);
@@ -1118,6 +1120,17 @@ void LogGuestWrite(const char* what, uint64_t address, uint64_t size) {
 	// NPS5_PSM_WRITE_LOG_NOMAP=1: not the game's mapping and unmapping (a pool's pages, by the thousand).
 	static const bool no_maps = std::getenv("NPS5_PSM_WRITE_LOG_NOMAP") != nullptr && std::getenv("NPS5_PSM_WRITE_LOG_NOMAP")[0] == '1';
 	if (no_maps && what[0] == '(') return;
+	// NPS5_PSM_WRITE_LOG_ONCE=1: each (kind, range, writer) once (a frame's buffers otherwise fill the
+	// log within seconds).
+	static const bool once = std::getenv("NPS5_PSM_WRITE_LOG_ONCE") != nullptr && std::getenv("NPS5_PSM_WRITE_LOG_ONCE")[0] == '1';
+	if (once) {
+		static std::mutex                   mutex;
+		static std::unordered_set<uint64_t> seen;
+		const uint64_t key = address ^ (size * 0x9e3779b97f4a7c15ull) ^ (t_writer * 0xc2b2ae3d27d4eb4full) ^
+		                     reinterpret_cast<uintptr_t>(what);
+		const std::scoped_lock lock(mutex);
+		if (!seen.insert(key).second) return;
+	}
 	static std::atomic<uint32_t> lines {0};
 	if (lines.fetch_add(1, std::memory_order_relaxed) < 20000) {
 		std::fprintf(stderr, "[psm] guest write %.3f: %s 0x%llx +0x%llx, tick %llu, GPU at %llu, by %016llx\n", double(NowNs()) / 1e6,
