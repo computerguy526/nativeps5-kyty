@@ -292,6 +292,13 @@ inline bool OverlayCaptured(const std::vector<uint32_t>& w, Inputs& in) {
 				t->second.levels = {std::move(bytes)};
 			}
 			i += 5 + n;
+		} else if (w[i] == 4) { // a vertex attribute: location, vertices, 4 words each (repeated to fill)
+			if (left < 3 || w[i + 2] == 0 || left - 3 < size_t(w[i + 2]) * 4) return false;
+			const uint32_t location = w[i + 1], n = w[i + 2];
+			for (uint32_t v = 0; location < AttributeSlots && v < VertexCount && in.vertices.size() == VertexCount * AttributeSlots * 4; v++) {
+				std::memcpy(&in.vertices[(v * AttributeSlots + location) * 4], &w[i + 3 + (v % n) * 4], 16);
+			}
+			i += 3 + n * 4;
 		} else {
 			return false;
 		}
