@@ -146,6 +146,7 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 }
 } // namespace Memory
 void NoteSampled(id<MTLTexture>) {}
+void MaterializeDepthClear(uint64_t, id<MTLTexture>) {}
 namespace Sync {
 void     BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 void     NoteGpuWrite(uint64_t, uint64_t) {}

@@ -38,6 +38,9 @@ bool DecodeFillWord(uint32_t pixel_format, uint32_t word, double out[4]);
 #ifdef __OBJC__
 // Makes a pending surface fill of this texture now (a pass that only clears).
 void MaterializeSurfaceFill(id<MTLTexture> base);
+// The same for the depth buffer at `address` (or the stencil with it): a pending fast clear (HTILE)
+// or fill of it. depth: the surface's texture.
+void MaterializeDepthClear(uint64_t address, id<MTLTexture> depth);
 #endif
 
 bool DecodeClearWords(Prospero::BufferFormat format, uint32_t word0, uint32_t word1, double out[4]);

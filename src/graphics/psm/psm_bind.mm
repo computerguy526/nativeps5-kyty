@@ -37,6 +37,7 @@ ImageHook g_image_hook = nullptr;
 
 // A read through an unbounded V# (NUM_RECORDS = ~0) binds at most this much.
 constexpr uint64_t UnboundedLimit = uint64_t {256} << 20u;
+constexpr uint64_t MetadataLimit  = uint64_t {8} << 20u;
 // What an instrumented shader counts nothing for.
 constexpr uint32_t NoMipCounter = LodStatsReport::NoCounterFlag;
 
@@ -174,6 +175,11 @@ struct Resolver {
 			    IsMetadataRange(base, ref.size)) {
 				const bool uniform = snapshot.uniform_fill.kind == IR::UniformFillKind::Buffer &&
 				                     snapshot.uniform_fill.resource == index;
+				// Metadata is small. A larger binding that is not known to be filled whole (a heap, a
+				// queue of a whole scene) says nothing about metadata that lies in it too.
+				if (!dispatch->fill && !uniform && ref.size > MetadataLimit) {
+					return;
+				}
 				if (static int logged = 0; !dispatch->fill && !uniform && logged < 24) {
 					logged++;
 					PSM_LOG("metadata writer: cs %016llx, %ux%ux%u groups, buffer %u, stride %u x %u",

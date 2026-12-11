@@ -1615,11 +1615,71 @@ static bool QuickBind() {
 	return on;
 }
 
+// A storage image over a depth buffer or a stencil plane (the same memory as plain numbers: a compute
+// pass that exports depth). It is a texture of its own here, so before a program stores into some of
+// it, it takes what was drawn, a pending fast clear included. The way back is TakeDepthNumbers.
+// NPS5_PSM_IMAGE_FROM_DEPTH=0: it does not (its other texels are what programs left there before).
+static void TakeFromDepth(const uint32_t* words, const ViewUse& use) {
+	static const bool on = EnvBool("NPS5_PSM_IMAGE_FROM_DEPTH", true);
+	if (!on || use.r128) {
+		return;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	const auto address = t.Base40();
+	const auto newest  = [&]() -> Surface* {
+		const auto* list  = SurfacesAt(address);
+		Surface*    plane = nullptr;
+		for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+			auto* p = (*list)[i].get();
+			if ((p->is_depth || p->is_stencil) && p->gpu_written && p->texture != nil &&
+			    p->samples == 1 && p->layout.tile == t.TileMode() &&
+			    (plane == nullptr || p->write_serial > plane->write_serial)) {
+				plane = p;
+			}
+		}
+		return plane;
+	};
+	auto* plane = newest();
+	if (plane == nullptr) {
+		return;
+	}
+	Wanted w;
+	if (!Decode(words, use, w) || w.samples != 1 || w.format.bytes != plane->bytes ||
+	    !SameExtent(*plane, w.layout, 1) || w.layout.layers != plane->layout.layers) {
+		return;
+	}
+	const auto uid = plane->uid;
+	MaterializeDepthClear(address, plane->texture);
+	plane = newest();
+	if (plane == nullptr || plane->uid != uid) {
+		return;
+	}
+	bool  shared = false;
+	auto* image  = ResolveSurface(w, use, &shared);
+	if (image == nullptr || image == plane || image->texture == nil ||
+	    (image->gpu_written && image->write_serial >= plane->write_serial)) {
+		return;
+	}
+	CopyReinterpret(*plane, *image);
+	NoteWritten(*image);
+	image->write_serial = plane->write_serial; // the same contents
+	static uint32_t logged = 0;
+	if (logged++ < 8) {
+		PSM_LOG("%s 0x%llx %ux%u is stored into as an image: its texels go there first",
+		        plane->is_depth ? "depth buffer" : "stencil", (unsigned long long)address,
+		        plane->layout.width, plane->layout.height);
+	}
+}
+
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	CheckOwner("GetTexture");
 	auto& g = G();
 	const MayCommit commits;
 	ApplyUnmaps();
+	if (use.storage) {
+		TakeFromDepth(words, use);
+	}
 	g.stats.lookups++;
 	Key key {};
 	std::memcpy(key.words, words, use.r128 ? 16 : 32);
@@ -1983,7 +2043,7 @@ bool ResolveAlias(Surface& s) {
 // NPS5_PSM_DEPTH_FROM_IMAGE=0: it starts from a clear instead.
 bool TakeDepthNumbers(Surface& s) {
 	static const bool on = EnvBool("NPS5_PSM_DEPTH_FROM_IMAGE", true);
-	if (!on || !s.is_depth || s.samples != 1 || s.memory_newer) {
+	if (!on || (!s.is_depth && !s.is_stencil) || s.samples != 1 || s.memory_newer) {
 		return false;
 	}
 	Surface* newest = nullptr;
@@ -2011,6 +2071,12 @@ bool TakeDepthNumbers(Surface& s) {
 		case MTLPixelFormatR16Unorm:
 		case MTLPixelFormatR16Uint:
 			if (s.pixel_format != MTLPixelFormatDepth16Unorm) {
+				return false;
+			}
+			break;
+		case MTLPixelFormatR8Uint:
+		case MTLPixelFormatR8Unorm: // (a colour target in memory used again is no stencil)
+			if (s.pixel_format != MTLPixelFormatStencil8 || newest->layout.tile != s.layout.tile) {
 				return false;
 			}
 			break;
