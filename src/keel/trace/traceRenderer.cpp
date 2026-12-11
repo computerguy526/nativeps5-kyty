@@ -13,7 +13,7 @@ Keel::Renderer        g_out;
 
 enum Tag : uint32_t {
 	kDrawAuto = 1, kDrawIndex, kDrawIndirect, kDispatch, kFill, kCopy, kWriteData, kReadGds,
-	kEop, kWaitIdle, kPresent, kOnMap, kOnUnmap, kNoteCpuWrite, kOnCpuRead,
+	kEop, kWaitIdle, kPresent, kOnMap, kOnUnmap, kNoteCpuWrite, kOnCpuRead, kBarrier, kLabelFill, kQueryClear, kFlush, kEndRendering,
 };
 
 uint64_t U(bool b) {
@@ -89,6 +89,33 @@ void WaitIdleF(Keel::WaitReason w) {
 	}
 	g_in->wait_idle(w);
 }
+void BarrierF(Keel::BarrierKind k) {
+	g_d->Ordered(kBarrier, {static_cast<uint64_t>(k)});
+	g_in->barrier(k);
+}
+bool LabelFillF(uint64_t dst, uint64_t bytes, uint32_t value) {
+	const bool r = g_in->label_fill(dst, bytes, value);
+	g_d->Ordered(kLabelFill, {dst, bytes, value, U(r)});
+	return r;
+}
+bool TakeQueryClearF(uint64_t dst, uint64_t bytes) {
+	const bool r = g_in->take_query_clear(dst, bytes);
+	g_d->Ordered(kQueryClear, {dst, bytes, U(r)});
+	return r;
+}
+// Timing dependent in practice: only with stream_control.
+uint64_t FlushF(Keel::FlushCause c, bool force) {
+	if (g_opt.stream_control) {
+		g_d->Ordered(kFlush, {static_cast<uint64_t>(c), U(force)});
+	}
+	return g_in->flush(c, force);
+}
+void EndRenderingF() {
+	if (g_opt.stream_control) {
+		g_d->Ordered(kEndRendering, {});
+	}
+	g_in->end_rendering();
+}
 void OnMapF(uint64_t a, uint64_t n) {
 	g_d->Unordered(kOnMap, {a, n});
 	g_in->on_map(a, n);
@@ -138,6 +165,11 @@ const Keel::Renderer* WrapRenderer(const Keel::Renderer* inner, Digest* d, const
 	wrap(&g_out.note_cpu_write, NoteCpuWriteF);
 	wrap(&g_out.on_cpu_read, OnCpuReadF);
 	wrap(&g_out.present, PresentF);
+	wrap(&g_out.barrier, BarrierF);
+	wrap(&g_out.label_fill, LabelFillF);
+	wrap(&g_out.take_query_clear, TakeQueryClearF);
+	wrap(&g_out.flush, FlushF);
+	wrap(&g_out.end_rendering, EndRenderingF);
 	return &g_out;
 }
 
