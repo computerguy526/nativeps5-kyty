@@ -10,6 +10,18 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#define KEEL_CAP_HAS_DISPATCH_IO 1
+#endif
+
 namespace Keel::Cap {
 
 namespace Detail {
@@ -40,12 +52,29 @@ public:
 	~Writer() { Close(); }
 
 	// path == nullptr: keep the bytes in memory (MemoryData), for tests and tools.
+	// Chunk writes of a file capture go through dispatch_io on a serial queue when SetAsync(true) was
+	// called before Open (Apple only; compression moves off the calling thread too). The bytes are the
+	// same as the synchronous path writes; each chunk is ONE dispatch_io_write, so a process killed
+	// mid-write leaves whole chunks followed by at most one cut chunk (the reader stops there).
+	void SetAsync(bool on) { async_ = on; }
+	void SetMaxInflight(size_t bytes) { max_inflight_ = bytes; }
+	bool AsyncActive() const { return io_active_; }
+
 	bool Open(const char* path, const Header& h) {
 		Close();
 		if (path != nullptr) {
-			f_ = std::fopen(path, "wb");
-			if (f_ == nullptr) {
-				return false;
+#if defined(KEEL_CAP_HAS_DISPATCH_IO)
+			if (async_) {
+				if (!OpenAsync(path)) {
+					return false;
+				}
+			} else
+#endif
+			{
+				f_ = std::fopen(path, "wb");
+				if (f_ == nullptr) {
+					return false;
+				}
 			}
 		}
 		memory_ = path == nullptr;
@@ -79,6 +108,11 @@ public:
 		if (!open_ || raw_.empty()) {
 			return true;
 		}
+#if defined(KEEL_CAP_HAS_DISPATCH_IO)
+		if (io_active_) {
+			return FlushAsync();
+		}
+#endif
 		std::vector<uint8_t> comp(ZSTD_compressBound(raw_.size()));
 		const size_t         n = ZSTD_compress(comp.data(), comp.size(), raw_.data(), raw_.size(), 3);
 		const bool           stored = ZSTD_isError(n) || n >= raw_.size();
@@ -97,8 +131,13 @@ public:
 		if (!open_) {
 			return true;
 		}
-		const bool ok = Flush();
-		open_         = false;
+		bool ok = Flush();
+		open_   = false;
+#if defined(KEEL_CAP_HAS_DISPATCH_IO)
+		if (io_active_) {
+			ok = CloseAsync() && ok;
+		}
+#endif
 		if (f_ != nullptr) {
 			std::fclose(f_);
 			f_ = nullptr;
@@ -112,7 +151,119 @@ public:
 	bool                        IsOpen() const { return open_; }
 
 private:
+#if defined(KEEL_CAP_HAS_DISPATCH_IO)
+	struct Async {
+		std::mutex              mu;
+		std::condition_variable cv;
+		size_t                  inflight = 0;
+		int                     error    = 0;
+	};
+	bool OpenAsync(const char* path) {
+		const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0) {
+			return false;
+		}
+		as_     = std::make_shared<Async>();
+		q_      = dispatch_queue_create("keel.cap.writer", DISPATCH_QUEUE_SERIAL);
+		done_   = dispatch_semaphore_create(0);
+		auto sem = done_;
+		io_     = dispatch_io_create(DISPATCH_IO_STREAM, fd, q_, ^(int) {
+            ::close(fd);
+            dispatch_semaphore_signal(sem);
+		});
+		if (io_ == nullptr) {
+			::close(fd);
+			dispatch_release(q_);
+			dispatch_release(done_);
+			q_ = nullptr;
+			done_ = nullptr;
+			return false;
+		}
+		io_active_ = true;
+		return true;
+	}
+	void WriteAsync(std::shared_ptr<std::vector<uint8_t>> bytes, size_t accounted) {
+		auto as = as_;
+		dispatch_data_t d = dispatch_data_create(bytes->data(), bytes->size(), q_, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		dispatch_io_write(io_, 0, d, q_, ^(bool done, dispatch_data_t, int err) {
+			if (done) {
+				std::lock_guard lock(as->mu);
+				if (err != 0 && as->error == 0) {
+					as->error = err;
+				}
+				as->inflight -= accounted;
+				as->cv.notify_all();
+			}
+		});
+		dispatch_release(d);
+	}
+	bool EmitAsync(const void* p, size_t n) {
+		auto b = std::make_shared<std::vector<uint8_t>>(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+		WriteAsync(std::move(b), 0);
+		return true;
+	}
+	bool FlushAsync() {
+		auto raw = std::make_shared<std::vector<uint8_t>>(std::move(raw_));
+		raw_.clear();
+		const size_t n = raw->size();
+		{
+			std::unique_lock lock(as_->mu);
+			as_->cv.wait(lock, [&] { return as_->inflight == 0 || as_->inflight + n <= max_inflight_; });
+			as_->inflight += n;
+		}
+		dispatch_async(q_, ^{
+			std::vector<uint8_t> comp(ZSTD_compressBound(raw->size()));
+			const size_t         c = ZSTD_compress(comp.data(), comp.size(), raw->data(), raw->size(), 3);
+			const bool           stored = ZSTD_isError(c) || c >= raw->size();
+			auto                 out    = std::make_shared<std::vector<uint8_t>>();
+			Detail::Put32(*out, kChunkMagic);
+			Detail::Put32(*out, static_cast<uint32_t>(raw->size()));
+			Detail::Put32(*out, stored ? 0u : static_cast<uint32_t>(c));
+			Detail::Put32(*out, Detail::Check(*raw));
+			if (stored) {
+				out->insert(out->end(), raw->begin(), raw->end());
+			} else {
+				out->insert(out->end(), comp.begin(), comp.begin() + c);
+			}
+			WriteAsync(out, n);
+		});
+		std::lock_guard lock(as_->mu);
+		return as_->error == 0;
+	}
+	bool CloseAsync() {
+		dispatch_sync(q_, ^{}); // every chunk block has issued its write
+		dispatch_io_close(io_, 0);
+		dispatch_semaphore_wait(done_, DISPATCH_TIME_FOREVER); // the channel finished its writes and closed the file
+		bool ok;
+		{
+			std::lock_guard lock(as_->mu);
+			ok = as_->error == 0;
+		}
+		dispatch_release(io_);
+		dispatch_release(q_);
+		dispatch_release(done_);
+		io_ = nullptr;
+		q_ = nullptr;
+		done_ = nullptr;
+		io_active_ = false;
+		as_.reset();
+		return ok;
+	}
+	std::shared_ptr<Async> as_;
+	dispatch_queue_t       q_    = nullptr;
+	dispatch_io_t          io_   = nullptr;
+	dispatch_semaphore_t   done_ = nullptr;
+#endif
+	bool   async_        = false;
+	bool   io_active_    = false;
+	size_t max_inflight_ = 64u << 20;
+
 	bool Emit(const void* p, size_t n) {
+#if defined(KEEL_CAP_HAS_DISPATCH_IO)
+		if (io_active_) {
+			return EmitAsync(p, n);
+		}
+#endif
 		if (memory_) {
 			const auto* b = static_cast<const uint8_t*>(p);
 			mem_.insert(mem_.end(), b, b + n);

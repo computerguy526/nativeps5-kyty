@@ -16,4 +16,7 @@ A capture is GAME DATA: keep it on box 3 / the laptop, never in git, never on b1
 5. Memory: ranges are always recorded, bytes only through the dump and the reads, so a replay is exact for what the
    front end read and the PM4 words, not for textures only the renderer reads (psm reads those through its own alias).
 6. Build the tools: `cmake --build <dir> --target keelreplay keel_cap_roundtrip_tests`. Census: `tools/keel/census.sh`.
-7. Never raise the memory guard for a capture run; the recorder holds one chunk (1 MiB) plus a hash table of reads.
+7. Output goes through dispatch_io on a serial queue (compression too), so the recording thread only queues; `KEEL_CAP_ASYNC=0`
+   writes synchronously. Each chunk is one write: a killed process leaves whole chunks (queued ones are lost) and at most one cut chunk.
+   Instruments shows `CaptureWindow` and per-frame `CaptureFrame` os_signpost intervals (subsystem org.nativeps5.keel, category cap).
+8. Never raise the memory guard for a capture run; the recorder holds one chunk (1 MiB) plus a hash table of reads.

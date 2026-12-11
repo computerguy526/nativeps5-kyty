@@ -3,12 +3,15 @@
 
 #include "keel/cap/capHook.h"
 
+#include <os/log.h>
+#include <os/signpost.h>
 #include <pthread.h>
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace Keel::Cap {
@@ -80,11 +83,51 @@ bool OptionsFromEnv(Options* out) {
 	if (ParseU64(std::getenv("KEEL_CAP_READ_MIB"), &v)) {
 		o.read_budget = v << 20;
 	}
+	if (const char* a = std::getenv("KEEL_CAP_ASYNC"); a != nullptr && std::strcmp(a, "0") == 0) {
+		o.async_io = false;
+	}
 	if (const char* fn = std::getenv("KEEL_CAP_FRAME_FN"); fn != nullptr && *fn != 0) {
 		o.frame_fn = fn;
 	}
 	*out = o;
 	return true;
+}
+
+namespace {
+os_log_t SignpostLog() {
+	static os_log_t log = os_log_create("org.nativeps5.keel", "cap");
+	return log;
+}
+} // namespace
+
+void Recorder::SignpostBegin(bool window) {
+	bool& open = window ? sp_window_open_ : sp_frame_open_;
+	if (open) {
+		return;
+	}
+	open = true;
+	sp_begun_.fetch_add(1);
+	const os_signpost_id_t id = os_signpost_id_make_with_pointer(SignpostLog(), window ? static_cast<void*>(this) : static_cast<void*>(&sp_frame_open_));
+	if (window) {
+		os_signpost_interval_begin(SignpostLog(), id, "CaptureWindow", "frames=%u skip=%u", opt_.frames, opt_.skip);
+	} else {
+		os_signpost_interval_begin(SignpostLog(), id, "CaptureFrame", "n=%u", frames_seen_.load());
+	}
+}
+
+void Recorder::SignpostEnd(bool window) {
+	bool& open = window ? sp_window_open_ : sp_frame_open_;
+	if (!open) {
+		return;
+	}
+	open = false;
+	sp_ended_.fetch_add(1);
+	const os_signpost_id_t id = os_signpost_id_make_with_pointer(SignpostLog(), window ? static_cast<void*>(this) : static_cast<void*>(&sp_frame_open_));
+	if (window) {
+		os_signpost_interval_end(SignpostLog(), id, "CaptureWindow", "frames=%u", frames_seen_.load());
+	} else {
+		os_signpost_interval_end(SignpostLog(), id, "CaptureFrame", "n=%u", frames_seen_.load());
+	}
 }
 
 Recorder::Recorder(const Options& o) : opt_(o) {}
@@ -99,6 +142,8 @@ bool Recorder::Begin() {
 	h.frames       = opt_.frames;
 	h.skip         = opt_.skip;
 	writer_.SetChunkTarget(opt_.chunk_target);
+	writer_.SetAsync(opt_.async_io && !opt_.path.empty());
+	writer_.SetMaxInflight(opt_.max_inflight);
 	return writer_.Open(opt_.path.empty() ? nullptr : opt_.path.c_str(), h);
 }
 
@@ -343,10 +388,19 @@ void Recorder::OpenWindow() {
 	}
 	DumpLocked();
 	window_.store(true, std::memory_order_release);
+	SignpostBegin(true);
+	SignpostBegin(false);
 }
 
 void Recorder::FrameMarker() {
 	const uint32_t n = frames_seen_.fetch_add(1) + 1;
+	if (window_.load(std::memory_order_acquire)) {
+		std::lock_guard lock(mu_);
+		SignpostEnd(false); // the frame that just ended; the next one starts now
+		if (!finished_.load()) {
+			SignpostBegin(false);
+		}
+	}
 	if (window_.load(std::memory_order_acquire)) {
 		Buf b;
 		b.U32(n);
@@ -373,6 +427,8 @@ void Recorder::Finish() {
 	b.U32(frames_seen_.load());
 	b.U64(dropped_.load());
 	EmitLocked(Kind::End, b, 0);
+	SignpostEnd(false);
+	SignpostEnd(true);
 	window_.store(false, std::memory_order_release);
 	finished_.store(true, std::memory_order_release);
 	writer_.Close();
