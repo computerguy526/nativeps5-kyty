@@ -15,8 +15,36 @@ static const bool g_env = [] {
 	setenv("KYTY_DMA_PREFAULT_EXTENT_KB", "4096", 1);
 	setenv("KYTY_GDS_EOP_MODE", "defer", 1);
 	setenv("KYTY_MESH_RESTART", "1", 1);
+	setenv("KYTY_PREDICATION_NO_DRAIN", "2", 1);
 	return true;
 }();
+
+// KYTY_PREDICATION_NO_DRAIN=2: a predicate a program of the same submit writes is the one that counts.
+PSM_TEST(words_predicate_written_by_the_gpu) {
+	CONF_START();
+	const auto     t = NewTarget(32, 32);
+	const uint64_t zero[] = {0}, one[] = {1};
+	const uint64_t on = Upload(zero, 8, 16), off = Upload(one, 8, 16); // what the CPU left there is wrong
+	Cmd            c = Begin(t);
+	Fill(c, {{0, 0, 0, 1}});
+	c.Barrier();
+	CopyWords(c, Upload(one, 8, 16), on, 2);
+	CopyWords(c, Upload(zero, 8, 16), off, 2);
+	c.Barrier();
+	Draw(c, t);
+	for (int half = 0; half < 2; half++) {
+		const uint64_t at = half == 0 ? on : off;
+		c.Packet(Pm4::IT_SET_PREDICATION, {(1u << 8u) | (1u << 12u) | (3u << 16u), static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32u)});
+		c.Scissor(half * 16, 0, 16, 32);
+		c.Vs(CONF_VS(vs_full), W({0.0f}));
+		c.Ps(CONF_PS(ps_color), W({0, 1, 0, 1}));
+		c.w.insert(c.w.end(), {0xc0012d01u, 3u, 2u}); // DRAW_INDEX_AUTO with the predicate bit
+	}
+	c.Packet(Pm4::IT_SET_PREDICATION, {0u, 0u, 0u});
+	const auto img = Render(c, t, "words_predicate_written_by_the_gpu");
+	EXPECT_RECT(img, 0, 0, 16, 32, {{0, 1, 0, 1}});
+	EXPECT_RECT(img, 16, 0, 32, 32, {{0, 0, 0, 1}});
+}
 
 // KYTY_MESH_RESTART: the two quads of a strip, and nothing between them.
 PSM_TEST(words_mesh_restart) {
