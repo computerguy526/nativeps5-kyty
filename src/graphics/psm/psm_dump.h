@@ -31,6 +31,7 @@ void DumpDrawImage(id<MTLTexture> texture);
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel);
 // A picture of it -> $KYTY_DUMP_DIR/<name>.bmp, whatever frame this is (the recording thread; ends the open encoder).
 void DumpTexture(id<MTLTexture> texture, const char* name);
+// NPS5_PSM_DUMP_NO_PASSES=1: a dumped frame without pictures of its passes (its lines, and NPS5_PSM_DUMP_TEXTURES, stay).
 // NPS5_PSM_DUMP_TEXTURES=<n>: at most n textures that the draws of a dumped frame sample (not drawn ones), pictured after the
 // frame (the first dumped frame's; levels from the first): $KYTY_DUMP_DIR/<name>.bmp and a "dumptexture" line.
 void QueueTextureDump(id<MTLTexture> texture, const char* name);

@@ -389,7 +389,8 @@ void DumpPassBegin(MTLRenderPassDescriptor* descriptor) {
 	g_pass.active      = false;
 	const bool busy    = DumpBusy();
 	const auto present = GetCounters().presents.load(std::memory_order_relaxed);
-	if (!busy && !Frames().contains(present) && !(CaptureOn() && Capture().PassesDue(present))) {
+	static const bool no_pictures = EnvBool("NPS5_PSM_DUMP_NO_PASSES", false); // the lines (and textures) only
+	if ((!busy && !Frames().contains(present)) || no_pictures) {
 		return;
 	}
 	if (present != g_last_present) {
