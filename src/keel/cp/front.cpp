@@ -20,7 +20,10 @@
 namespace Keel::Cp {
 
 // ---- services of the ported handlers (front_compat.h) ----
+static thread_local const uint32_t* g_last_packet = nullptr;
 [[noreturn]] void FrontFatal(const char* file, int line, const char* what) {
+	if (g_last_packet != nullptr)
+		std::fprintf(stderr, "[keel-cp front] packet %08x %08x %08x %08x %08x\n", g_last_packet[0], g_last_packet[1], g_last_packet[2], g_last_packet[3], g_last_packet[4]);
 	std::fprintf(stderr, "[keel-cp front] fatal: %s (%s:%d)\n", what, file, line);
 	std::abort();
 }
@@ -174,6 +177,7 @@ bool Front::Step(Execution& e) {
 		return true;
 	}
 	e.suspended = false;
+	g_last_packet = packet; // for the fatal message (the packet words after the header may run past the buffer: padded read only in the message)
 	const uint32_t consumed = handler(*this, header & ~1u, packet + 1, remaining_dw, total_dw) + 1u;
 	if (consumed > remaining_dw) FrontFatal(__FILE__, __LINE__, "handler consumed past the buffer");
 	if (e.suspended) { // the packet runs again when the owner steps again; a choice made from a placeholder answer is dropped

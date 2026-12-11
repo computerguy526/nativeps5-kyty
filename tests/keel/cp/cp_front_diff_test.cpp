@@ -70,7 +70,6 @@ std::vector<uint64_t> RunStream(uint64_t seed, uint32_t* mem, Totals& t, bool ch
 	gen::Options o;
 	o.seed = seed;
 	o.arena_base = reinterpret_cast<uint64_t>(mem);
-	if (std::getenv("KEEL_CP_FRONT_CTX") == nullptr) o.families &= ~gen::kFamContext; // TEMP: generator pushes twice (reported to shadow); KEEL_CP_FRONT_CTX=1 re-enables
 	const gen::Stream s = gen::Generate(o);
 	std::memcpy(mem, s.arena.data(), gen::kArenaDwords * 4);
 	// A skipped (predicated) push with its unpredicated pop is a fatal in Kyty too: streams with context-state packets are never skipped.
