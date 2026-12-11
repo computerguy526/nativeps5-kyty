@@ -90,7 +90,7 @@ constexpr Run kSh[] = {
 	{0x212, 2, true, kAny},   {0x224, 4, true, 0x7f},   {0x228, 1, false, kAny},  {0x240, 16, true, kAny},
 };
 constexpr Run kUc[] = {
-	{0x242, 1, false, kAny}, {0x243, 1, false, kAny}, {0x248, 1, false, kAny}, {0x24A, 1, false, kAny},
+	{0x242, 1, false, kAny}, {0x243, 1, false, 0x1}, {0x248, 1, false, kAny}, {0x24A, 1, false, kAny},
 	{0x24B, 1, false, kAny}, {0x258, 1, false, kAny}, {0x25B, 1, false, kAny}, {0x262, 1, false, kAny},
 };
 
@@ -244,7 +244,7 @@ struct Gen {
 		const uint32_t k = rng.Below(10);
 		const uint32_t at = Alloc(16); const uint64_t a = Addr(at ? at : 4);
 		switch (k) {
-			case 0: case 1: return {Hdr(2, IT_INDEX_TYPE), rng.Below(4)};
+			case 0: case 1: return {Hdr(2, IT_INDEX_TYPE), rng.Below(3)}; // 0..2: Kyty EXITs on index type 3 at the next offset draw
 			case 2: case 3: return {Hdr(3, IT_INDEX_BASE), static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32)};
 			case 4: return {Hdr(2, IT_INDEX_BUFFER_SIZE), rng.Range(1, 100000)};
 			case 5: case 6: { Words w = {Hdr(4, IT_SET_BASE) | (rng.Chance(50) ? 2u : 0u), 1u, static_cast<uint32_t>(a) & ~7u, static_cast<uint32_t>(a >> 32) & 0xffffu};
@@ -253,13 +253,15 @@ struct Gen {
 		}
 	}
 	Words Context() {
+		// Kyty: Push / PushClear EXIT when a push is outstanding, Pop EXITs when none is, R_DISPATCH_RESET (Reset()) clears the push
+		// state, CLEAR_STATE does not touch it. So: depth is 0 or 1; Push/PushClear only at 0, Pop only at 1. Never predicated.
 		const uint32_t k = rng.Below(10);
 		if (k < 2) return {Hdr(2, IT_CLEAR_STATE), rng.Below(16)};
-		if (k < 4) return {Hdr(2, IT_NOP, R_DISPATCH_RESET), 0};
-		// R_CONTEXT_STATE: 0 Clear, 1 Push, 2 Pop, 3 PushClear; Pop only with a push outstanding (the caller keeps push_depth)
-		uint32_t op = rng.Below(4);
-		if (op == 2 && push_depth == 0) op = 1;
-		if (op == 1 || op == 3) push_depth++; else if (op == 2) push_depth--;
+		if (k < 4) { push_depth = 0; return {Hdr(2, IT_NOP, R_DISPATCH_RESET), 0}; }
+		uint32_t op;
+		if (push_depth == 0) { static const uint32_t at0[] = {0, 1, 3}; op = at0[rng.Below(3)]; }
+		else { op = rng.Chance(50) ? 0u : 2u; }
+		if (op == 1 || op == 3) push_depth = 1; else if (op == 2) push_depth = 0;
 		if (rng.Chance(50)) return {Hdr(3, IT_NOP, R_CONTEXT_STATE), op, 0};
 		return {Hdr(5, IT_NOP, R_CONTEXT_STATE), op, 0, 0, 0};
 	}
@@ -567,6 +569,7 @@ std::string Validate(const Stream& s) {
 	if (s.arena.size() != kArenaDwords || s.buffers.empty() || s.buffers[0].offset != 0 || !s.buffers[0].root) return "malformed stream";
 	auto in_arena = [&](uint64_t a, uint64_t bytes) { return a >= s.arena_base && a + bytes <= s.arena_base + 4ull * kArenaDwords; };
 	auto at32 = [&](uint32_t i) { return s.arena[i]; };
+	uint32_t ctx_depth = 0; // R_CONTEXT_STATE push depth along the root buffer
 	for (uint32_t bi = 0; bi < s.buffers.size(); bi++) {
 		const BufferRec& b = s.buffers[bi];
 		if (b.offset + b.dwords > kArenaDwords) return Fail("buffer outside the arena", bi, 0, 0);
@@ -584,13 +587,21 @@ std::string Validate(const Stream& s) {
 			switch (op) {
 				case IT_NOP:
 					if (r == 0) { /* any body */ }
-					else if (r == R_DISPATCH_RESET) e = need(cmd == 0xC0001024u, "dispatch reset form");
+					else if (r == R_DISPATCH_RESET) { e = need(cmd == 0xC0001024u, "dispatch reset form"); if (bi == 0) ctx_depth = 0; }
 					else if (r == R_WAIT_FLIP_DONE) e = need(cmd == 0xC0051018u, "wait flip done form");
 					else if (r == R_PUSH_MARKER || r == R_POP_MARKER) {}
 					else if (r == R_ACQUIRE_MEM) e = need(cmd == 0xC0061050u, "acquire mem NOP form");
 					else if (r == R_FLIP) e = need(cmd == 0xC004105Cu, "flip form");
 					else if (r == R_RELEASE_MEM) e = need(cmd == 0xC0061060u, "release mem NOP form");
-					else if (r == R_CONTEXT_STATE) e = need((len == 3 || len == 5) && p[0] <= 3, "context state form");
+					else if (r == R_CONTEXT_STATE) {
+						e = need((len == 3 || len == 5) && p[0] <= 3, "context state form");
+						if (e.empty()) e = need((h & 1u) == 0, "predicated context state packet");
+						if (e.empty()) e = need(bi == 0, "context state packet outside the root buffer");
+						if (e.empty()) {
+							if (p[0] == 1 || p[0] == 3) { e = need(ctx_depth == 0, "context push with a push outstanding"); ctx_depth = 1; }
+							else if (p[0] == 2) { e = need(ctx_depth == 1, "context pop without a push"); ctx_depth = 0; }
+						}
+					}
 					else e = Fail("custom NOP id without a handler", bi, i, h);
 					if (r == 0 && (p[0] & 0xffff0000u) == 0x68750000u) {
 						const uint32_t tag = p[0];
@@ -602,7 +613,7 @@ std::string Validate(const Stream& s) {
 				case IT_CLEAR_STATE: e = need(cmd == 0xC0001200u && (p[0] & ~0xfu) == 0, "clear state form"); break;
 				case IT_INDEX_BUFFER_SIZE: e = need(cmd == 0xC0001300u, "index buffer size form"); break;
 				case IT_INDEX_BASE: e = need(cmd == 0xC0012600u, "index base form"); break;
-				case IT_INDEX_TYPE: e = need(cmd == 0xC0002A00u, "index type form"); break;
+				case IT_INDEX_TYPE: e = need(cmd == 0xC0002A00u && p[0] <= 2, "index type form"); break;
 				case IT_NUM_INSTANCES: e = need(cmd == 0xC0002F00u, "num instances form"); break;
 				case IT_DISPATCH_DIRECT: e = need(len == 5, "dispatch direct length"); break;
 				case IT_DISPATCH_INDIRECT: e = need(cmd == 0xC0011600u || cmd == 0xC0021600u, "dispatch indirect form"); break;
