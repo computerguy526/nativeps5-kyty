@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics::Psm::MemGov {
 
@@ -49,6 +51,20 @@ struct Limits {
 	l.staging_keep         = Scale(base.staging_keep, permille, 4 * MiB);
 	l.age_frames           = Scale(base.age_frames, permille, 30);
 	return l;
+}
+
+// How many bytes of [begin, end) the ranges (begin, end) cover together. Sorts them.
+[[nodiscard]] inline uint64_t CoveredBytes(uint64_t begin, uint64_t end, std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	std::sort(ranges.begin(), ranges.end());
+	uint64_t covered = 0;
+	for (const auto& [from, to]: ranges) {
+		const uint64_t lo = std::max(from, begin), hi = std::min(to, end);
+		if (hi > lo) {
+			covered += hi - lo;
+			begin = hi;
+		}
+	}
+	return covered;
 }
 
 // A one-shot flush (the governor just activated): everything idle for this long goes now.

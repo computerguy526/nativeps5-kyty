@@ -241,6 +241,7 @@ struct State {
 	uint32_t     mip_skip = 0, mip_skip_min = 1024; // KYTY_TEX_MIP_SKIP, as the shipped renderer's
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
+	uint64_t     target_idle_ns = 0; // a target none of whose memory is its own any more
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
 	std::atomic<uint32_t> forced_permille {0}; // tests: a factor in place of the governor's
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
@@ -2772,6 +2773,7 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.govern      = EnvBool("NPS5_PSM_GOVERN", false);
 	g.idle_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_IDLE_S", 10)) * 1'000'000'000u;
 	g.stale_ns    = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_STALE_S", 2)) * 1'000'000'000u;
+	g.target_idle_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_S", 10)) * 1'000'000'000u;
 	PSM_LOG("textures: trim %d, govern %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
 	        g.govern ? 1 : 0, g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
 	        (unsigned long long)(g.stale_ns / 1'000'000'000u));
@@ -2852,13 +2854,47 @@ static MemGov::Limits CurrentLimits(bool* flush) {
 	return l;
 }
 
+// How much of a target's memory other targets were drawn over after it.
+static uint64_t OverwrittenBytes(const Surface& s) {
+	static std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.clear();
+	for (const auto* t: Targets()) {
+		if (t != &s && t->gpu_written && t->write_serial > s.write_serial && t->address < s.address + s.size &&
+		    s.address < t->address + t->size) {
+			ranges.emplace_back(t->address, t->address + t->size);
+		}
+	}
+	return MemGov::CoveredBytes(s.address, s.address + s.size, ranges);
+}
+
+// Targets that nothing used since frame `idle`, and over all of whose memory others were drawn: their texels are
+// nobody's any more. A frame's transient heap leaves them behind by the hundred, when it puts its images elsewhere
+// (another scene, another size). The texture goes; the next use is like the first.
+// NPS5_PSM_TARGET_IDLE_S=<seconds> (10; 0: they stay).
+static void DropOverwritten(uint64_t idle) {
+	constexpr uint64_t Smallest = 1u << 20u;
+	auto&              g        = G();
+	for (auto* s: Targets()) {
+		if (s->texture == nil || !s->gpu_written || s->use_frame >= idle || s->size < Smallest ||
+		    OverwrittenBytes(*s) < s->size) {
+			continue;
+		}
+		g.stats.dropped_targets++;
+		g.stats.dropped_target_bytes += s->texture_bytes;
+		DropContents(*s);
+		s->gpu_written  = false;
+		s->memory_newer = false;
+		s->write_frame  = 0;
+	}
+}
+
 static void DropIdle() {
 	auto&          g   = G();
 	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	g.times.emplace_back(g.frame, now);
 	bool       flush = false;
 	const auto limit = CurrentLimits(&flush);
-	uint64_t idle = 0, stale = 0; // frames used last before these
+	uint64_t idle = 0, stale = 0, target_idle = 0; // frames used last before these
 	for (const auto& [frame, time]: g.times) {
 		if (limit.idle_ns != 0 && now - time >= limit.idle_ns) {
 			idle = frame;
@@ -2866,9 +2902,15 @@ static void DropIdle() {
 		if (limit.stale_ns != 0 && now - time >= limit.stale_ns) {
 			stale = frame;
 		}
+		if (g.target_idle_ns != 0 && now - time >= g.target_idle_ns) {
+			target_idle = frame;
+		}
 	}
-	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max(g.idle_ns, g.stale_ns)) {
+	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max({g.idle_ns, g.stale_ns, g.target_idle_ns})) {
 		g.times.pop_front();
+	}
+	if (target_idle != 0 && g.trim && (g.frame & 63u) == 0) {
+		DropOverwritten(target_idle);
 	}
 	if ((idle == 0 && stale == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
 		return;
@@ -2973,7 +3015,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	}
 	// What the memory is: targets (and those unused for 120 frames), whole and trimmed textures,
 	// what the trim saved, spare copies.
-	uint64_t target_bytes = 0, idle_targets = 0, whole = 0, trimmed = 0, saved = 0, spare_bytes = 0, idle = 0;
+	uint64_t target_bytes = 0, idle_targets = 0, overwritten = 0, whole = 0, trimmed = 0, saved = 0, spare_bytes = 0, idle = 0;
 	uint32_t held = 0;
 	for (const auto& [address, list]: G().surfaces) {
 		for (const auto& p: list) {
@@ -2987,6 +3029,9 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 			if (s.target || s.gpu_written) {
 				target_bytes += s.texture_bytes;
 				idle_targets += old ? s.texture_bytes : 0;
+				if (old && s.gpu_written && s.size != 0) {
+					overwritten += static_cast<uint64_t>(double(s.texture_bytes) * double(OverwrittenBytes(s)) / double(s.size));
+				}
 				continue;
 			}
 			idle += old ? s.texture_bytes : 0;
@@ -3006,14 +3051,16 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int  more = std::snprintf(
         out, static_cast<size_t>(size),
         "held %u: targets %.0f MB (idle %.0f) whole %.0f trimmed %.0f (saved %.0f) idle %.0f spare %.0f "
-        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu | ",
+        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu "
+        "| idle targets overwritten %.0f MB, dropped %llu (%.0f MB) | ",
         held, double(target_bytes) / mb, double(idle_targets) / mb, double(whole) / mb,
         double(trimmed) / mb, double(saved) / mb, double(idle) / mb, double(spare_bytes) / mb,
         (unsigned long long)now.dropped_idle, (unsigned long long)now.dropped_stale,
         double(now.dropped_bytes) / mb, (unsigned long long)now.trim_grown,
         double(bind.resolve_ns - prev_bind.resolve_ns) / 1e6 / f,
         double(bind.memo_hits - prev_bind.memo_hits) / f,
-        double(bind.memo_asked - prev_bind.memo_asked) / f, (unsigned long long)bind.memo_wrong);
+        double(bind.memo_asked - prev_bind.memo_asked) / f, (unsigned long long)bind.memo_wrong,
+        double(overwritten) / mb, (unsigned long long)now.dropped_targets, double(now.dropped_target_bytes) / mb);
 	prev_bind = bind;
 	if (more < 0 || more >= size) {
 		return more;
