@@ -40,6 +40,7 @@ struct FIn2 { float4 c [[user(locn0)]]; float4 d [[user(locn5)]]; };
 fragment float4 fs_missing(FIn2 in [[stage_in]]) { return in.c + in.d; }
 struct FOut2 { float4 a [[color(0), index(0)]]; float4 b [[color(0), index(1)]]; };
 fragment FOut2 fs_two(FIn in [[stage_in]]) { return {in.c, in.c}; }
+fragment uint4 fs_integers(FIn in [[stage_in]]) { return uint4(in.c); }
 struct VIn { float2 p [[attribute(3)]]; };
 vertex VOut vs_in(VIn in [[stage_in]]) { VOut o; o.pos = float4(in.p, 0.5, 1); o.c = float4(0, 1, 0, 1); return o; }
 )";
@@ -188,6 +189,30 @@ PSM_TEST(pipeline_of_two_sources_has_one_target) {
 	key.color_format[1] = MTLPixelFormatRGBA16Float;
 	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) == nil);
 	PSM_CHECK(state == PipelineState::Failed);
+}
+
+// A shader that writes integers in a pass whose first target is none, with that target's writes off: Metal has no
+// pipeline for it. The draw is known by its outputs and gets a pass of its own; one without a target is fine.
+PSM_TEST(outputs_go_with_the_targets) {
+	using enum OutputType;
+	const OutputType integers[8] {Uint}, floats[8] {Float, None, Float}, none[8] {};
+	PipelineKey      key = BaseKey(1, 7);
+	key.color_format[0]  = MTLPixelFormatRG11B10Float;
+	key.blend[0].write_mask = 0;
+	PSM_CHECK(OutputsMismatch(key, integers) && !OutputsMismatch(key, floats) && !OutputsMismatch(key, none));
+	auto*         vs    = MakeModule(@"vs", ShaderType::Vertex, 1);
+	auto*         fs    = MakeModule(@"fs_integers", ShaderType::Pixel, 7);
+	PipelineState state = PipelineState::Pending;
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) == nil && state == PipelineState::Failed);
+	key.color_format[0] = MTLPixelFormatR8Uint;
+	PSM_CHECK(!OutputsMismatch(key, integers) && OutputsMismatch(key, floats) && !OutputsMismatch(key, none));
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) != nil);
+	key.color_format[0] = 0; // only depth, or a target in another slot
+	key.color_format[1] = MTLPixelFormatRG11B10Float;
+	PSM_CHECK(!OutputsMismatch(key, integers) && !OutputsMismatch(key, floats));
+	PSM_CHECK(GetRenderPipeline(key, vs, fs, -1, state) != nil);
+	key.color_format[2] = MTLPixelFormatR32Uint;
+	PSM_CHECK(!OutputsMismatch(key, integers) && OutputsMismatch(key, floats));
 }
 
 PSM_TEST(pipeline_background) {

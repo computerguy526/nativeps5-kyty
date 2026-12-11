@@ -1853,12 +1853,14 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	// In a pass with more targets than its own, which asks for another pipeline: while that one is not built and
 	// the one for its own targets is (a list has it), it takes a pass of its own instead of waiting. The same if
 	// Metal has no pipeline for the larger set. NPS5_PSM_APART=1 (off). Always: a draw that blends with two
-	// sources, where that pass has several colour targets (Metal ends the process at such a pipeline).
+	// sources, where that pass has several colour targets (Metal ends the process at such a pipeline), and one
+	// whose shader has an output of another type than a target of that pass (a mask of integers, its colours off).
 	static const bool apart = EnvBool("NPS5_PSM_APART", false);
-	if ((apart || job.pixel_info.dual_source_blending) && encoder != nil && !pass.no_targets &&
+	if (encoder != nil && !pass.no_targets &&
 	    (active.color_mask != pass.color_mask || active.has_depth != pass.depth.bound || active.has_stencil != pass.depth.has_stencil)) {
 		set_formats(active.formats);
-		bool leave = Cache::BlendProblem(key) != nullptr;
+		bool leave = Cache::BlendProblem(key) != nullptr ||
+		             (pixel_module != nullptr && OutputsMismatch(key, pixel_module->refl.color_type));
 		if (apart && !leave) {
 			pipeline = pipeline_of(active.formats, 0, state);
 			if (pipeline == nil) [[unlikely]] {
