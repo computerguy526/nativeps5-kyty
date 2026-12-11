@@ -82,7 +82,8 @@ void EndPass(EndReason) { g_ends++; }
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor*) { return nil; }
 void EndRenderPass() {}
 namespace Guard {
-bool Watch(id<MTLCommandBuffer>, bool) { return true; }
+bool Watch(id<MTLCommandBuffer>, bool, const char*) { return true; }
+bool Leaving() noexcept { return false; }
 } // namespace Guard
 BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }

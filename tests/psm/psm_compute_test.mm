@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_program.h"
@@ -160,9 +161,10 @@ bool     CountClamped() noexcept { return false; }
 uint64_t CounterAddress() { return 0; }
 } // namespace LodStats
 namespace Guard {
-void NoteShader(uint64_t) {}
+void NoteShader(uint64_t) noexcept {}
 bool MaySubmit() noexcept { return true; }
 bool AwaitRecovery() noexcept { return true; }
+ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::NotGuarded; }
 } // namespace Guard
 namespace Records {
 void AfterDispatch() {}

@@ -458,8 +458,9 @@ void DumpFrame(id<MTLTexture> source) {
 		             static_cast<unsigned long long>(present), w, h,
 		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 	}];
-	(void)Guard::Watch(cb, true);
-	[cb commit];
+	if (Guard::WatchSide(cb, "frame dump")) {
+		[cb commit];
+	}
 }
 
 void AttachCompletion(id<MTLCommandBuffer> cb) {
@@ -577,8 +578,9 @@ void SplitCommandBuffer(std::string label) {
 		        alone * 1e3, label.c_str());
 	}];
 	AttachCompletion(g.cb);
-	(void)Guard::Watch(g.cb);
-	[g.cb commit];
+	if (Guard::Watch(g.cb) || !Guard::Leaving()) {
+		[g.cb commit];
+	}
 	g.cb = nil;
 	(void)CommandBuffer(); // the tick is still open: waits look for an open command buffer
 }

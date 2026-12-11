@@ -283,6 +283,25 @@ int main(int argc, char** argv) {
 	setenv("NPS5_PSM_GUARD", "1", 1);
 	G::ResetForTest(dir.c_str());
 
+	// 16. Once it is decided that the process ends, side buffers are not committed any more either; while a stall holds
+	// frames back they are. A buffer that Metal ignored since an earlier one was at fault is a victim too.
+	std::remove((dir + "/psm_deny.learned").c_str());
+	G::ResetForTest(dir.c_str());
+	g_exit_code = 0;
+	G::NoteShader(0x4444000000000006ull);
+	const auto ignored = G::NoteCommitForTest(now += 1000 * Ms);
+	G::StepForTest(now += 900 * Ms); // (twice: a longer gap starts the window again)
+	G::StepForTest(now += 900 * Ms);
+	CHECK(!G::MaySubmit() && !G::Leaving());
+	G::NoteShader(0x5555000000000007ull);
+	CHECK(G::NoteErrorForTest(ignored, now, 4, "Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)") == 2);
+	CHECK(G::Leaving() && !G::AwaitRecovery() && g_exit_code == 0);
+	G::StepForTest(now += 300 * Ms);
+	CHECK(g_exit_code == 86);
+	g_exit_code = 0;
+	G::ResetForTest(dir.c_str());
+	CHECK(!G::Denied(0x4444000000000006ull) && !G::Leaving() && G::MaySubmit());
+
 	std::printf(g_failed == 0 ? "guard_unit_test: PASS\n" : "guard_unit_test: %d FAILED\n", g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

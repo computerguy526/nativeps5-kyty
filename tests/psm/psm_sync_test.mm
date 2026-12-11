@@ -6,6 +6,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
@@ -164,6 +165,10 @@ bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
 } // namespace Memory
+
+namespace Guard {
+ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::NotGuarded; }
+} // namespace Guard
 
 } // namespace Libs::Graphics::Psm
 

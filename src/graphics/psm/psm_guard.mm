@@ -82,6 +82,7 @@ State& S() {
 }
 std::atomic<bool>     g_stopped {false};
 std::atomic<bool>     g_on {false}; // State::enabled, without the lock
+std::atomic<bool>     g_leaving {false};
 std::atomic<uint64_t> g_work {0};
 std::atomic<uint64_t> g_clamps {0}, g_splits {0};
 std::atomic<ExitFn>   g_exit {nullptr};
@@ -255,6 +256,7 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	}
 	if (it != s.in_flight.end()) it->second.verdict = verdict;
 	if (verdict == 2 || s.exiting) return verdict;
+	g_leaving.store(true);
 	g_stopped.store(true);
 	s.stalled       = false; // for good: AwaitRecovery says no
 	s.stats.stopped = true;
@@ -268,7 +270,8 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	if (it != s.in_flight.end()) fault.shaders = it->second.shaders;
 	s.faults.push_back(std::move(fault));
 	if (s.fault_ns == 0) s.fault_ns = now;
-	if (!victim) FinishFaults(s, lock, now); // the buffer at fault is known: no need to wait
+	// The buffer at fault is known, or nobody would end the wait for it (no watchdog thread).
+	if (!victim || s.fault_wait_ns == 0) FinishFaults(s, lock, now);
 	return verdict;
 }
 
@@ -302,6 +305,7 @@ void Step(uint64_t now) {
 	}
 	if (stall >= s.exit_ns) {
 		s.exiting = true;
+		g_leaving.store(true);
 		Report(s, "GPU stall, leaving before the system's GPU timeout", stall / Ms);
 		lock.unlock();
 		Leave(88);
@@ -331,8 +335,13 @@ int Failed(uint64_t id, uint64_t now, int code, bool oom, bool victim, const std
 	return Fail(s, lock, id, now, code, oom, victim, text, std::move(encoders), who);
 }
 
+// Discarded for another buffer's fault, or never run since an earlier one was at fault ("Ignored (for causing
+// prior/excessive GPU errors) (...SubmissionsIgnored)").
 bool IsVictim(const std::string& text) {
-	return text.find("InnocentVictim") != std::string::npos || text.find("victim of GPU") != std::string::npos;
+	for (const char* sign: {"InnocentVictim", "victim of GPU", "SubmissionsIgnored", "Ignored (for causing"}) {
+		if (text.find(sign) != std::string::npos) return true;
+	}
+	return false;
 }
 
 uint64_t Commit(uint64_t now, bool side = false, const void* key = nullptr, const char* label = nullptr) {
@@ -502,6 +511,7 @@ bool Fatal(const char* why) noexcept {
 		return true;
 	}
 	s.exiting = true;
+	g_leaving.store(true);
 	g_stopped.store(true);
 	const auto now   = NowNs();
 	const auto since = s.in_flight.empty() ? now : std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
@@ -510,6 +520,8 @@ bool Fatal(const char* why) noexcept {
 	Leave(88);
 	return true;
 }
+
+bool Leaving() noexcept { return g_leaving.load(std::memory_order_relaxed); }
 
 void SetExitForTest(ExitFn fn) noexcept { g_exit.store(fn); }
 void StepForTest(uint64_t now_ns) noexcept { Step(now_ns); }
@@ -551,6 +563,7 @@ void ResetForTest(const char* dir) noexcept {
 		Setup(dir);
 	}
 	g_stopped.store(false);
+	g_leaving.store(false);
 	g_work.store(0);
 	g_clamps.store(0);
 	g_splits.store(0);
@@ -562,6 +575,7 @@ void Init(id<MTLDevice> device) {
 		std::lock_guard lock(s.mutex);
 		Setup(nullptr);
 		s.device = device;
+		if (EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) s.fault_wait_ns = 0; // it is the thread that ends the wait
 		const auto pct = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_MEM_PCT", 80), 10, 95));
 		s.mem_limit    = device != nil ? device.recommendedMaxWorkingSetSize / 100 * pct : 0;
 		std::fprintf(stderr,

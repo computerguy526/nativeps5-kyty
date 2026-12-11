@@ -83,6 +83,8 @@ enum class ErrorVerdict { NotGuarded = 0, Tolerated = 1, Fatal = 2 };
 // A fatal GPU state that is not a command buffer's error (a timeout of the renderer's own): the guard's report of what
 // is in flight, the learned deny entry as for a stall, exit 88. False without a guard: the caller's own exit.
 bool Fatal(const char* why) noexcept;
+// An error or a stall has decided that the process ends: nothing is committed any more, side buffers neither.
+[[nodiscard]] bool Leaving() noexcept;
 
 // Tests: the exit function (default _exit) and the clock can be replaced.
 using ExitFn = void (*)(int code);
@@ -108,6 +110,11 @@ void Init(id<MTLDevice> device);
 // shaders noted so far and the work counted stay with the recorded buffer, whose draws they are.
 // label: what a side buffer is, for the report ("psm uploads"); a static string.
 [[nodiscard]] bool Watch(id<MTLCommandBuffer> cb, bool side = false, const char* label = nullptr);
+// The same for a side buffer, which is committed even while the guard holds back frames (a stall may end, and others wait
+// for it): false only when the process ends (Leaving).
+[[nodiscard]] inline bool WatchSide(id<MTLCommandBuffer> cb, const char* label = nullptr) {
+	return Watch(cb, true, label) || !Leaving();
+}
 // THE door for a command buffer that came back with an error, from any completion handler (psm_sync's and psm_device's
 // run before the guard's own): once a buffer, whoever comes first. Tolerated: an out-of-memory within the allowance (32 a
 // minute), go on. Fatal: the guard has stopped the renderer and leaves the process itself (86) with its report - at once
