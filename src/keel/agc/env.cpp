@@ -9,6 +9,12 @@ namespace Keel::Agc {
 
 namespace {
 
+bool DefaultHosted() {
+	return false;
+}
+
+void DefaultOnInit(uint32_t) {}
+
 bool DefaultTrinity() {
 	return false;
 }
@@ -46,6 +52,8 @@ void Env::Set(const Env& env) {
 	g_env = env;
 	if (g_env.trinity_mode == nullptr) g_env.trinity_mode = defaults.trinity_mode;
 	if (g_env.note_flip_packet == nullptr) g_env.note_flip_packet = defaults.note_flip_packet;
+	if (g_env.on_agc_init == nullptr) g_env.on_agc_init = defaults.on_agc_init;
+	if (g_env.hosted_active == nullptr) g_env.hosted_active = defaults.hosted_active;
 	if (g_env.error == nullptr) g_env.error = defaults.error;
 	if (g_env.fatal == nullptr) g_env.fatal = defaults.fatal;
 }

@@ -20,6 +20,10 @@ struct Env {
 	                    const void* cursor_down, uint32_t reserved_dw) = nullptr;
 	// A guest function is called through the host (a command buffer's grow callback). Null: direct.
 	uint64_t (*call_guest)(uint64_t function, uint64_t a0, uint64_t a1, uint64_t a2) = nullptr;
+	// sceAgcInit ran with this register-defaults version (the host tells the command processor).
+	void (*on_agc_init)(uint32_t version) = nullptr;
+	// The host runtime owns guest memory (tables handed to the game are built there).
+	bool (*hosted_active)() = nullptr;
 	// Text for an error the library recovers from (printf format).
 	void (*error)(const char* text) = nullptr;
 	// An argument the library does not accept (Kyty: EXIT_NOT_IMPLEMENTED). Must not return.

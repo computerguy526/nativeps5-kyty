@@ -2,37 +2,11 @@
 #ifndef KEEL_AGC_INTERNAL_H_
 #define KEEL_AGC_INTERNAL_H_
 
-// Private to src/keel/agc/*.cpp: the shared types, constants and error macros of the AGC library
-// functions. The public face is keel/agc/agc.h.
-
+// Private to src/keel/agc/*.cpp that write PM4: shared types and constants on top of macros.h.
 #include "keel/agc/agc.h"
-#include "keel/agc/env.h"
-
-#include "common/guestAddress.h"
-#include "graphics/guest_gpu/pm4.h"
-
-#include <algorithm>
-#include <cinttypes>
-#include <cstdint>
-#include <cstring>
-#include <array>
-#include <mutex>
-#include <span>
-#include <vector>
-
-#define KEEL_PM4(len, op, r)   KYTY_PM4(len, op, r)
-#define KEEL_PM4_R(cmd_id)     KYTY_PM4_R(cmd_id)
-#define KEEL_PM4_LEN(cmd_id)   KYTY_PM4_LEN(cmd_id)
-
-#define KEEL_AGC_ERR(...)      ::Keel::Agc::Env::Error(__VA_ARGS__)
-#define KEEL_AGC_NOT_IMPL(x)   ((x) ? ::Keel::Agc::Env::Fatal(#x, __FILE__, __LINE__) : (void)0)
-#define KEEL_AGC_EXIT_IF(x)    KEEL_AGC_NOT_IMPL(x)
+#include "keel/agc/macros.h"
 
 namespace Keel::Agc {
-
-namespace Pm4 = ::Libs::Graphics::Pm4;
-
-static constexpr int OK = 0;
 
 inline bool is_trinity_mode() {
 	return Env::Get().trinity_mode();
@@ -67,8 +41,6 @@ inline void reg_indirect_write_packet(uint32_t* cmd, uint64_t vaddr, uint32_t nu
 	cmd[3] = 0x80000000u;
 	cmd[4] = num_regs & 0x3fffu;
 }
-
-static constexpr int GRAPHICS5_ERROR_INVALID_PACKET = static_cast<int>(0x8a6c000cu);
 
 static constexpr int      GRAPHICS5_DRIVER_ERROR_INVALID_VALUE    = static_cast<int>(0x8a6c0033u);
 static constexpr int      GRAPHICS5_DRIVER_ERROR_INVALID_ARGUMENT = static_cast<int>(0x8a6c0035u);
