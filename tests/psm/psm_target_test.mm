@@ -488,6 +488,31 @@ PSM_TEST(a_kind_change_keeps_the_clear_its_memory_holds) {
 		RegisterMeta(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 1);
 		PSM_CHECK(!MetaClearPending(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 0, 1));
 	}
+	// rev-psm 12-13: a slice of the arming write taken before the kind change (a pass made that clear and drew): the memory
+	// no longer holds the clear the write left, so nothing is kept (it used to come back from the write's coverage).
+	SetMetaKindKeepForTest(1);
+	SurfaceMeta dcc2 {MetaKind::Dcc, A, 0x20000};
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	PSM_CHECK(MetaClearPending(dcc2, 0, 1) && MetaClearPending(dcc2, 1, 1));
+	PSM_CHECK(TakeMetaClear(dcc2, 0, 1, known, word)); // layer 0 drawn
+	RegisterMeta(htile, 1);
+	PSM_CHECK(!MetaClearPending(htile, 0, 1));
+	// ... and the same with nothing taken keeps it (control: both slices still armed).
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	RegisterMeta(htile, 1);
+	PSM_CHECK(MetaClearPending(htile, 0, 1));
+	// ... a slice written over since (a word that is no clear) also ends it.
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	NoteMetadataWrite(A + 0x10000, 0x10000, true, 0x01010101); // (no DCC clear code)
+	PSM_CHECK(MetaClearPending(dcc2, 0, 1) && !MetaClearPending(dcc2, 1, 1));
+	RegisterMeta(htile, 1);
+	PSM_CHECK(!MetaClearPending(htile, 0, 1));
 	SetMetaKindKeepForTest(-1);
 	Reset();
 }

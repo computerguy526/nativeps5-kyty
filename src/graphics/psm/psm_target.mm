@@ -519,6 +519,7 @@ struct MetaRange {
 	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
 	uint64_t use_frame = 0;                    // the last frame a pass bound its image (META_DROP_COVERED)
 	uint64_t fill_address = 0, fill_size = 0;  // the memory of the last write that armed a clear (META_KIND_KEEP)
+	uint64_t fill_bits = 0; // the slices that write armed (this layout): one taken or disarmed since = the memory says more than it
 };
 struct Fill {
 	uint64_t address = 0, size = 0;
@@ -673,6 +674,7 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 		range.word         = fill.word;
 		range.fill_address = fill.address;
 		range.fill_size    = fill.size;
+		range.fill_bits    = bits;
 	} else {
 		range.armed &= ~bits;
 	}
@@ -1492,15 +1494,18 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	if (range.armed != 0 && range.kind != meta.kind) {
 		// NPS5_PSM_META_KIND_KEEP: the same memory is another image's compression data now (a transient heap lays
 		// its images out anew). What that memory says is what the last write left: a clear for the new kind too when
-		// the word clears for it and the write covered its slices.
+		// the word clears for it and the write covered its slices. Only while every slice that write armed is still armed: a
+		// slice taken since (a pass made the clear and drew) or written over since says the memory no longer holds that clear.
 		const uint64_t keep =
-		    MetaKindKeep() && WordClears(meta.kind, range.word_known, range.word)
+		    MetaKindKeep() && WordClears(meta.kind, range.word_known, range.word) && range.fill_bits != 0 &&
+		            (range.armed & range.fill_bits) == range.fill_bits
 		        ? MetaRules::CoveredSlices(meta.address, meta.size, std::max(slices, 1u), range.fill_address, range.fill_size)
 		        : 0;
 		if (keep != 0) [[unlikely]] {
 			NoteMetaKindKept(meta.address, range.kind, meta.kind, keep);
 		}
-		range.armed = keep;
+		range.armed     = keep;
+		range.fill_bits = keep; // (in the new layout)
 		if (keep == 0) {
 			g_armed--;
 		}
