@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_pass.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_deadrt.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_stage.h"
@@ -35,6 +36,9 @@ struct Attached {
 	char           load    = '-';   // pass log: L/C/D
 	uint64_t       bytes   = 0;     // tile <-> memory bytes of a load or a store
 	uint64_t       flush   = 0;     // depth: g_guest_flush at the last draw that wrote it
+	bool           used    = false; // NPS5_PSM_DEADRT: a draw of the pass had it (colour: wrote it)
+	bool           read_after = false; // NPS5_PSM_DEADRT: read while the pass was open, after its store
+	bool           dead    = false; // NPS5_PSM_DEADRT: its store proved dead (DeadRt::DeadByNext)
 };
 
 struct OpenPass {
@@ -263,9 +267,92 @@ void NoteLoadAction(id<MTLTexture> texture, MTLLoadAction load) {
 	it->second.used = true;
 }
 
+// NPS5_PSM_DEADRT=1 (off): the census of dead stores and unneeded loads (psm_deadrt.h); changes nothing on the
+// GPU. NPS5_PSM_DEADRT_ACT=1 (off; implies the census): a store proved dead (DeadRt::DeadByNext) is left out
+// (MTLStoreActionDontCare). Both: the pass about to begin is prepared before the open one ends (Begin).
+int g_deadrt_test = -1; // tests: 0 off, 1 census, 2 census + act
+int DeadRtMode() {
+	if (g_deadrt_test >= 0) [[unlikely]] {
+		return g_deadrt_test;
+	}
+	static const int mode = EnvBool("NPS5_PSM_DEADRT_ACT", false) ? 2 : EnvBool("NPS5_PSM_DEADRT", false) ? 1 : 0;
+	return mode;
+}
+DeadRt::Ledger g_ledger;
+bool           g_attaching = false; // Begin's AcquireTarget calls: not reads
+
+const void* BaseKey(id<MTLTexture> texture) {
+	if (texture == nil) {
+		return nullptr;
+	}
+	id<MTLTexture> parent = texture.parentTexture;
+	return (__bridge const void*)(parent != nil ? parent : texture);
+}
+
+DeadRt::Sub SubOf(const Attached& a, const ActivePass& active) {
+	return {BaseKey(a.texture), a.mip, a.layer, std::max(a.layers, 1u), active.width, active.height};
+}
+
+DeadRt::Load LoadOf(char load) {
+	return load == 'L' ? DeadRt::Load::Load : load == 'C' ? DeadRt::Load::Clear : DeadRt::Load::DontCare;
+}
+
+template <typename F>
+void ForAttached(OpenPass& pass, F&& f) {
+	for (auto& c: pass.color) {
+		if (c.texture != nil) {
+			f(c);
+		}
+	}
+	for (auto* plane: {&pass.depth, &pass.stencil}) {
+		if (plane->texture != nil) {
+			f(*plane);
+		}
+	}
+}
+
+// Something reads `texture` (any piece of it). While the open pass holds it, the read comes after the pass's store.
+void DeadRtRead(id<MTLTexture> texture) {
+	if (DeadRtMode() == 0 || texture == nil || g_attaching) {
+		return;
+	}
+	const void* key  = BaseKey(texture);
+	bool        held = false;
+	if (g_pass.open) {
+		ForAttached(g_pass, [&](Attached& a) {
+			if (BaseKey(a.texture) == key) {
+				a.read_after = true;
+				held         = true;
+			}
+		});
+	}
+	if (!held) {
+		g_ledger.Read(key);
+	}
+}
+
 void StoreActions() {
 	id<MTLRenderCommandEncoder> encoder = g_pass.active.encoder;
-	const auto action = [](const Attached& a) {
+	const int                   deadrt  = DeadRtMode();
+	const int                   reason  = static_cast<int>(g_last_reason);
+	const auto action = [&](const Attached& a) {
+		if (deadrt != 0) [[unlikely]] {
+			if (a.load == 'L') {
+				g_ledger.Loaded(a.bytes, !a.used);
+			}
+			if (a.written || StoreUnwritten()) {
+				const bool act = a.dead && deadrt == 2;
+				g_ledger.Stored(SubOf(a, g_pass.active), a.bytes, reason, a.dead, act);
+				if (a.read_after) {
+					g_ledger.Read(BaseKey(a.texture));
+				}
+				if (act) {
+					return MTLStoreActionDontCare;
+				}
+			} else if (a.read_after) {
+				g_ledger.Read(BaseKey(a.texture));
+			}
+		}
 		if (!a.written && !StoreUnwritten()) {
 			g_counters.unstored++;
 			return MTLStoreActionDontCare;
@@ -307,7 +394,7 @@ void LogPass(const char* reason) {
 		if (a.texture != nil) {
 			append(" %s%u=0x%llx.%u.%u:f%u:%c%c", name, index, static_cast<unsigned long long>(a.address),
 			       a.mip, a.layer, static_cast<unsigned>(a.texture.pixelFormat), a.load,
-			       a.written ? 'S' : '-');
+			       a.dead ? 'X' : a.written ? 'S' : '-');
 		}
 	};
 	const auto& a = g_pass.active;
@@ -467,9 +554,38 @@ bool UsesExtra(const PassInfo& pass, const PassInfo& requested) {
 	                             (pass.depth.has_stencil && !requested.depth.has_stencil)));
 }
 
-bool Begin(const PassInfo& pass) {
-	auto& open = g_pass;
-	open       = {};
+// The pass that ends before `next` begins, when it is still open (NPS5_PSM_DEADRT): each attachment it will store
+// is proved dead or not (DeadRt::DeadByNext against next's attachments and load actions).
+void ProveDead(const OpenPass& next, std::span<const void* const> sampled, bool sampled_complete) {
+	std::array<DeadRt::Next, MaxColorTargets + 2> list {};
+	size_t                                        count = 0;
+	for (const auto* a: {&next.color[0], &next.color[1], &next.color[2], &next.color[3], &next.color[4],
+	                     &next.color[5], &next.color[6], &next.color[7], &next.depth, &next.stencil}) {
+		if (a->texture != nil) {
+			list[count++] = {{BaseKey(a->texture), a->mip, a->layer, std::max(a->layers, 1u), next.active.width,
+			                  next.active.height},
+			                 LoadOf(a->load)};
+		}
+	}
+	// Dispatches held for the open pass are encoded between the two (BeginRenderPass).
+	const bool clean = !Sync::HoldsDispatches();
+	ForAttached(g_pass, [&](Attached& a) {
+		a.dead = clean && a.written && !a.read_after &&
+		         DeadRt::DeadByNext(SubOf(a, g_pass.active), std::span(list.data(), count), sampled, sampled_complete);
+	});
+}
+
+// end_open: the open pass is still open (NPS5_PSM_DEADRT); it ends with `why` once this pass is prepared, before
+// anything of it is marked or encoded. sampled: what the draw that begins it samples.
+bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReason::Targets,
+           std::span<const void* const> sampled = {}, bool sampled_complete = false) {
+	OpenPass       open;
+	const uint64_t old_serial = end_open && g_pass.open ? g_pass.active.serial : 0;
+	const auto     end_old    = [&]() {
+		if (end_open && g_pass.open) {
+			EndPass(why);
+		}
+	};
 
 	// Textures first: creating or replacing one may need another encoder.
 	id<MTLTexture> textures[MaxColorTargets] = {};
@@ -481,9 +597,12 @@ bool Begin(const PassInfo& pass) {
 	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
 		const auto& c = pass.color[slot];
 		if (c.bound) {
+			g_attaching    = true;
 			textures[slot] = AcquireTarget(c.surface, &fresh[slot]);
+			g_attaching    = false;
 			if (textures[slot] == nil) {
 				Unsupported("pass: no colour texture");
+				end_old();
 				return false;
 			}
 			RegisterMeta(c.meta, c.surface.volume ? c.surface.depth : c.surface.layers);
@@ -498,12 +617,15 @@ bool Begin(const PassInfo& pass) {
 	}
 	const auto& d = pass.depth;
 	if (d.bound) {
-		depth = AcquireTarget(d.surface, &fresh_depth);
+		g_attaching = true;
+		depth       = AcquireTarget(d.surface, &fresh_depth);
 		if (d.has_stencil) {
 			stencil = AcquireTarget(d.stencil, &fresh_stencil);
 		}
+		g_attaching = false;
 		if (depth == nil || (d.has_stencil && stencil == nil)) {
 			Unsupported("pass: no depth texture");
+			end_old();
 			return false;
 		}
 		RegisterMeta(d.meta, d.surface.layers);
@@ -558,7 +680,7 @@ bool Begin(const PassInfo& pass) {
 		o.mip     = c.mip;
 		o.layer   = c.base_layer;
 		o.layers  = c.layer_count;
-		if (load != MTLLoadActionLoad) {
+		if (load != MTLLoadActionLoad && !end_open) {
 			MarkWritten(o);
 		}
 	}
@@ -583,7 +705,7 @@ bool Begin(const PassInfo& pass) {
 		open.depth.address = d.surface.address;
 		open.depth.layer   = d.base_layer;
 		open.depth.layers  = d.layer_count;
-		if (clear) {
+		if (clear && !end_open) {
 			MarkWritten(open.depth);
 		}
 		if (d.has_stencil) {
@@ -602,11 +724,29 @@ bool Begin(const PassInfo& pass) {
 			open.stencil.address = d.stencil.address;
 			open.stencil.layer   = d.base_layer;
 			open.stencil.layers  = d.layer_count;
-			if (stencil_clear) {
+			if (stencil_clear && !end_open) {
 				MarkWritten(open.stencil);
 			}
 		}
 	}
+
+	// The pass before ends here (NPS5_PSM_DEADRT), knowing what this one does to its attachments.
+	open.active.width  = pass.width;
+	open.active.height = pass.height;
+	if (end_open && g_pass.open && g_pass.active.serial == old_serial) {
+		ProveDead(open, sampled, sampled_complete);
+	}
+	end_old();
+	// Cleared or not loaded: written (after the end of the pass before, as when it ended first).
+	ForAttached(open, [&](Attached& a) {
+		if (a.load != 'L') {
+			MarkWritten(a);
+		}
+		if (DeadRtMode() != 0) [[unlikely]] {
+			g_ledger.Attached({BaseKey(a.texture), a.mip, a.layer, std::max(a.layers, 1u), pass.width, pass.height},
+			                  LoadOf(a.load));
+		}
+	});
 
 	id<MTLTexture> seen = Seen::On() ? Seen::PassBegins(pass, d.bound && rp.depthAttachment.loadAction == MTLLoadActionClear) : nil;
 	if (seen != nil) {
@@ -637,6 +777,7 @@ bool Begin(const PassInfo& pass) {
 	active.layers          = pass.layers;
 	active.has_depth       = d.bound;
 	active.has_stencil     = d.bound && d.has_stencil;
+	g_pass                 = open;
 	g_counters.passes++;
 	if (pass.no_targets) {
 		g_counters.no_target_passes++;
@@ -649,9 +790,12 @@ void MarkDraw(const PassInfo& pass) {
 	for (uint32_t slot = 0; slot < MaxColorTargets; slot++) {
 		if (pass.color[slot].bound && pass.color[slot].write_mask != 0) {
 			MarkWritten(g_pass.color[slot]);
+			g_pass.color[slot].used = true;
 		}
 	}
 	if (pass.depth.bound) {
+		g_pass.depth.used = true;
+		g_pass.stencil.used |= pass.depth.has_stencil;
 		if (pass.depth.depth_write) {
 			MarkWritten(g_pass.depth);
 			g_pass.depth.flush = g_guest_flush;
@@ -662,16 +806,29 @@ void MarkDraw(const PassInfo& pass) {
 	}
 }
 
+// A predicted pass that ends without a draw that used more than its own targets: the guess is forgotten.
+void SettlePrediction() {
+	if (g_pass.predicted && !g_pass.extra_used) {
+		g_counters.mispredicted++;
+		auto& follow = g_follow[g_pass.requested_key];
+		follow.hits  = 0;
+		follow.misses++;
+	}
+	g_pass.predicted = false;
+}
+
 const char* const kEndNames[] = {"targets", "clear",  "feedback", "compute", "blit",
                                  "barrier", "commit", "flip",     "resolve", "other"};
 static_assert(sizeof(kEndNames) / sizeof(kEndNames[0]) == static_cast<size_t>(EndReason::Count));
+static_assert(static_cast<int>(EndReason::Count) == DeadRt::Reasons);
 
 } // namespace
 
 const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	CheckOwner("BeginOrContinue");
+	EndReason end_why = EndReason::Targets;
 	if (g_pass.open) {
-		EndReason why = EndReason::Targets;
+		EndReason& why = end_why;
 		if (CanContinue(pass, why)) {
 			g_counters.continued++;
 			if (pass.no_targets) {
@@ -692,7 +849,20 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 		if (why == EndReason::Targets) {
 			Learn(pass);
 		}
-		EndPass(why);
+		if (DeadRtMode() == 0) {
+			EndPass(why);
+		}
+	}
+	// NPS5_PSM_DEADRT: the open pass ends in Begin, once it is known what this one does to its targets.
+	const bool end_open = g_pass.open;
+	const void*     sampled_keys[32];
+	const uint32_t  sampled_count = end_open ? std::min<uint32_t>(g_sampled_count, 32) : 0;
+	const bool      sampled_complete = g_sampled_count < 32;
+	for (uint32_t i = 0; i < sampled_count; i++) {
+		sampled_keys[i] = BaseKey(g_sampled[i]);
+	}
+	if (end_open) {
+		SettlePrediction(); // as EndPass would have, before this pass is predicted
 	}
 	// The same targets come back several times a frame; the pass before tells them apart.
 	const auto targets   = TargetsKey(pass);
@@ -709,7 +879,8 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 		}
 	}
 	const auto loaded = g_counters.load_bytes;
-	const bool begun  = Begin(predicted ? planned : pass);
+	const bool begun  = Begin(predicted ? planned : pass, end_open, end_why, std::span(sampled_keys, sampled_count),
+	                          sampled_complete);
 	if (again) {
 		g_counters.again[static_cast<int>(g_last_reason)]++;
 		g_counters.again_bytes += g_counters.load_bytes - loaded;
@@ -758,12 +929,7 @@ void EndPass(EndReason reason) {
 	}
 	StoreActions();
 	EndRenderPass();
-	if (g_pass.predicted && !g_pass.extra_used) {
-		g_counters.mispredicted++;
-		auto& follow = g_follow[g_pass.requested_key];
-		follow.hits  = 0;
-		follow.misses++;
-	}
+	SettlePrediction();
 	g_pass = {};
 }
 
@@ -968,7 +1134,27 @@ void MaterializeDepthClear(uint64_t address, id<MTLTexture> depth) {
 	MutableTargetCounters().sampled_clears++;
 }
 
+void NoteTargetRead(id<MTLTexture> texture) {
+	DeadRtRead(texture);
+}
+
+void NoteTargetDropped(id<MTLTexture> texture) {
+	if (DeadRtMode() != 0 && texture != nil) [[unlikely]] {
+		g_ledger.Dropped(BaseKey(texture));
+	}
+}
+
+void SetDeadRtForTest(int mode) noexcept {
+	g_deadrt_test = mode;
+	g_ledger      = {};
+}
+
+DeadRt::Counts GetDeadRtCounts() {
+	return g_ledger.Get();
+}
+
 void NoteTextureUsed(id<MTLTexture> texture) {
+	DeadRtRead(texture);
 	if (texture == nil || !StoreStats()) {
 		return;
 	}
@@ -1081,6 +1267,38 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 	if (StoreStats()) {
 		append(" wasted %.1f stores %.1f MiB", per(now.wasted_stores, last.wasted_stores),
 		       per(now.wasted_bytes, last.wasted_bytes) / 1048576.0);
+	}
+	if (DeadRtMode() != 0) [[unlikely]] {
+		static DeadRt::Counts dl;
+		const auto&           dn  = g_ledger.Get();
+		const auto            mib = [&](uint64_t a, uint64_t b) { return per(a, b) / 1048576.0; };
+		append(" deadrt: stored %.1f MiB (%.1f) dead next %.1f MiB (%.1f) later %.1f MiB (%.1f) live %.1f dropped %.1f open %.1f"
+		       " waiting %zu acted %.1f MiB broken %llu; loaded %.1f MiB (%.1f) unused %.1f MiB (%.1f); later by end:",
+		       mib(dn.stored_bytes, dl.stored_bytes), per(dn.stores, dl.stores), mib(dn.dead_next_bytes, dl.dead_next_bytes),
+		       per(dn.dead_next, dl.dead_next), mib(dn.dead_later_bytes, dl.dead_later_bytes), per(dn.dead_later, dl.dead_later),
+		       mib(dn.live_bytes, dl.live_bytes), mib(dn.dropped_bytes, dl.dropped_bytes), mib(dn.open_bytes, dl.open_bytes),
+		       g_ledger.Waiting(), mib(dn.acted_bytes, dl.acted_bytes), static_cast<unsigned long long>(dn.broken),
+		       mib(dn.load_bytes, dl.load_bytes), per(dn.loads, dl.loads), mib(dn.load_unused_bytes, dl.load_unused_bytes),
+		       per(dn.load_unused, dl.load_unused));
+		for (int i = 0; i < static_cast<int>(EndReason::Count) && i < DeadRt::Reasons; i++) {
+			if (dn.later_by_reason[i] != dl.later_by_reason[i]) {
+				append(" %s %.1f", kEndNames[i], mib(dn.later_by_reason[i], dl.later_by_reason[i]));
+			}
+		}
+		append(" next by end:");
+		for (int i = 0; i < static_cast<int>(EndReason::Count) && i < DeadRt::Reasons; i++) {
+			if (dn.next_by_reason[i] != dl.next_by_reason[i]) {
+				append(" %s %.1f", kEndNames[i], mib(dn.next_by_reason[i], dl.next_by_reason[i]));
+			}
+		}
+		if (dn.broken != dl.broken) {
+			static int said = 0;
+			if (said++ < 8) {
+				PSM_LOG("deadrt: BROKEN: %llu stores proved dead were read before they were overwritten",
+				        static_cast<unsigned long long>(dn.broken - dl.broken));
+			}
+		}
+		dl = dn;
 	}
 	if (now.no_target_draws != last.no_target_draws) {
 		append(" no targets: %.1f passes %.1f draws", per(now.no_target_passes, last.no_target_passes),

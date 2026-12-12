@@ -349,6 +349,7 @@ void DropTexture(Surface& s) {
 	if (s.texture == nil) {
 		return;
 	}
+	NoteTargetDropped(s.texture); // NPS5_PSM_DEADRT
 	// psmmem keeps the allocation until the recorded tick completed. Views hold their parent.
 	Memory::RemoveResident(s.texture);
 	std::vector<View> views;
@@ -919,6 +920,7 @@ void Upload(Surface& s) {
 
 void Rename(Surface& s) {
 	auto& g = G();
+	NoteTargetRead(s.texture); // NPS5_PSM_DEADRT: it may come back as a spare
 	Spare old {s.texture, std::move(s.views), s.serial, s.use_tick};
 	s.views.clear();
 	s.texture = nil;
@@ -1095,6 +1097,7 @@ Surface* NewSurface(const TextureLayoutDesc& layout, uint64_t address, uint32_t 
 // A copy of every level and slice both hold, in the main command buffer.
 void CopyTexture(id<MTLTexture> from, id<MTLTexture> to) {
 	EndPass(EndReason::Blit);
+	NoteTargetRead(from);
 	id<MTLBlitCommandEncoder> blit   = BlitEncoder();
 	const auto                levels = std::min(from.mipmapLevelCount, to.mipmapLevelCount);
 	const auto                slices = std::min(from.arrayLength, to.arrayLength);
@@ -1116,6 +1119,7 @@ void CopyReinterpret(const Surface& from, Surface& to) {
 	if (from.texture == nil || to.texture == nil) {
 		return;
 	}
+	NoteTargetRead(from.texture);
 	const uint32_t width  = std::min(from.layout.width, to.layout.width);
 	const uint32_t height = std::min(from.layout.height, to.layout.height);
 	const uint64_t row    = uint64_t {width} * from.bytes;
@@ -1162,6 +1166,7 @@ void CopyBlocks(const Surface& from, Surface& to) {
 	if (from.texture == nil || to.texture == nil) {
 		return;
 	}
+	NoteTargetRead(from.texture);
 	const uint32_t block  = to.block;
 	const uint32_t width  = std::min(from.layout.width, (to.layout.width + block - 1) / block);
 	const uint32_t height = std::min(from.layout.height, (to.layout.height + block - 1) / block);
@@ -1235,6 +1240,7 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	}
 	if (content) {
 		EndPass(EndReason::Blit);
+		NoteTargetRead(old); // NPS5_PSM_DEADRT: copied into the new one below
 	}
 	DropTexture(s);
 	if (!MakeTexture(s, usage)) {
@@ -2002,6 +2008,9 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.texture     = entry->view;
 	ref.resource_id = entry->resource_id;
 	ref.base        = s.texture;
+	if (s.target) {
+		NoteTargetRead(s.texture); // NPS5_PSM_DEADRT (not while a pass attaches it)
+	}
 	ref.version     = entry->serial;
 	ref.target      = s.target;
 	ref.mark        = s.write_mark;
@@ -2405,6 +2414,7 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 	}
 	s->use_tick  = Sync::CurrentTick();
 	s->use_frame = g.frame;
+	NoteTargetRead(s->texture); // NPS5_PSM_DEADRT: a copy, resolve or scaler takes it (nothing when a pass attaches it)
 	if (s->pixel_format != info.pixel_format) {
 		// The sRGB twin of the texture.
 		Wanted w;
@@ -2420,6 +2430,21 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		return ViewOf(*s, w, use);
 	}
 	return s->texture;
+}
+
+id<MTLTexture> WidenTarget(const SurfaceDesc& d, MTLTextureUsage usage) {
+	const auto info = TargetInfo(d);
+	if (!info.IsValid() || info.block != 1 || d.address == 0 || d.samples != 1) {
+		return nil;
+	}
+	Surface* s = FindTarget(d, info, TargetLayout(d));
+	if (s == nullptr || s->texture == nil) {
+		return nil;
+	}
+	if ((s->usage & usage) != usage && !Recreate(*s, s->usage | usage, s->layout.layers, s->layout.levels)) {
+		return nil;
+	}
+	return AcquireTarget(d);
 }
 
 void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
@@ -2652,6 +2677,7 @@ id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 	if (best == nullptr) {
 		return nil;
 	}
+	NoteTargetRead(best->texture); // NPS5_PSM_DEADRT
 	Wanted w;
 	w.format.pixel_format    = SrgbToLinear(best->pixel_format); // the encoded values
 	w.format.host_to_storage = {};

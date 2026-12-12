@@ -276,6 +276,52 @@ PSM_TEST(temporal_settles_on_the_picture) {
 	}
 }
 
+// NPS5_PSM_MFX_DIRECT: a target with ShaderWrite takes MetalFX's output itself (no scratch, no copy); a target as psm
+// makes it (RenderTarget|ShaderRead) gets it through the copy. The same bits either way, frame after frame.
+PSM_TEST(temporal_into_the_target_itself_is_the_same_picture) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn);
+	id<MTLTexture> depth = Make(MTLPixelFormatDepth32Float, 480, 270, Drawn);
+	id<MTLTexture> motion = Make(MTLPixelFormatRG16Float, 480, 270, Drawn);
+	id<MTLTexture> out[2] = {Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn),
+	                         Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn | MTLTextureUsageShaderWrite)};
+	std::vector<std::vector<float>> got[2];
+	for (int arm = 0; arm < 2; arm++) {
+		for (int frame = 0; frame < 4; frame++) {
+			__block bool ok = false;
+			id<MTLTexture> o = out[arm];
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				Upload(cb, in, Gradient(480, 270, 480 - frame * 16, 270));
+				Still(cb, depth, motion);
+				Scaler::TemporalJob job;
+				job.color = in;
+				job.depth = depth;
+				job.motion = motion;
+				job.output = o;
+				job.in_w = 480;
+				job.in_h = 270;
+				job.jitter[0] = frame % 2 == 0 ? 0.25f : -0.25f;
+				job.jitter[1] = frame % 2 == 0 ? -0.25f : 0.25f;
+				job.mv_scale[0] = -480;
+				job.mv_scale[1] = -270;
+				job.depth_reversed = true;
+				job.reset = frame == 0;
+				ok = Scaler::Temporal(cb, job);
+			});
+			PSM_CHECK(ok);
+			got[arm].push_back(ReadBack(o));
+		}
+	}
+	for (int frame = 0; frame < 4; frame++) {
+		const auto& a = got[0][frame];
+		const auto& b = got[1][frame];
+		PSM_CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+	}
+}
+
 PSM_TEST(temporal_reads_only_the_content_of_a_larger_texture) {
 	if (!Ready() || !Scaler::SupportsTemporal()) {
 		PsmTest::Skipped() = true;

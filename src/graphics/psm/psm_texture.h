@@ -157,6 +157,9 @@ MTLResourceID GetSamplerId(const uint32_t* words, bool point = false);
 // Guest bytes the CPU wrote last are uploaded first (upload command buffer; not fresh). Never ends
 // the open pass unless it replaces the object (then EndPass(EndReason::Blit) and a copy).
 id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh = nullptr);
+// The same, with `usage` added for good (the contents are copied into the new texture once; nil: no such target yet,
+// or it cannot be made). NPS5_PSM_MFX_DIRECT: ShaderWrite, so that MetalFX writes the title's target itself.
+id<MTLTexture> WidenTarget(const SurfaceDesc& desc, MTLTextureUsage usage);
 // Alternative: a texture psmrt made itself becomes the surface's texture.
 void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
 // A pass (or a copy/resolve) wrote the surface: the texture is newer than guest memory.

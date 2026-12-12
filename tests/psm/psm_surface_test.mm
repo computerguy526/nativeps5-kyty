@@ -174,6 +174,8 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 }
 } // namespace Memory
 void NoteSampled(id<MTLTexture>) {}
+void NoteTargetRead(id<MTLTexture>) {}
+void NoteTargetDropped(id<MTLTexture>) {}
 void DumpTexture(id<MTLTexture>, const char*) {}
 void MaterializeDepthClear(uint64_t, id<MTLTexture>) {}
 namespace Sync {
@@ -740,6 +742,38 @@ PSM_TEST(target_is_sampled_without_a_copy) {
 	PSM_CHECK(GetTexture(t.w, Sampled2D).base == written);
 	PSM_EQ(GetTextureStats().uploads, uploads);
 	PSM_CHECK(FindSurface(d.address) == written);
+	PSM_CHECK(Submit());
+}
+
+// WidenTarget (NPS5_PSM_MFX_DIRECT): a target gains ShaderWrite once, keeps its place and is what AcquireTarget gives;
+// no target there, a block format or MSAA: nil.
+PSM_TEST(a_target_is_widened_once) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x1400000;
+	d.format  = BufferFormat::k16_16_16_16Float;
+	d.width   = 96;
+	d.height  = 54;
+	PSM_CHECK(WidenTarget(d, MTLTextureUsageShaderWrite) == nil); // not a target yet
+	bool       fresh  = false;
+	const auto target = AcquireTarget(d, &fresh);
+	PSM_CHECK(target != nil && fresh && (target.usage & MTLTextureUsageShaderWrite) == 0);
+	MarkTargetWritten(d.address);
+	const auto wide = WidenTarget(d, MTLTextureUsageShaderWrite);
+	PSM_CHECK(wide != nil && wide != target);
+	PSM_CHECK((wide.usage & MTLTextureUsageShaderWrite) != 0 && (wide.usage & MTLTextureUsageRenderTarget) != 0);
+	PSM_CHECK(wide.width == 96 && wide.height == 54 && wide.pixelFormat == target.pixelFormat);
+	PSM_CHECK(AcquireTarget(d, &fresh) == wide && !fresh);
+	PSM_CHECK(FindSurface(d.address) == wide);
+	PSM_CHECK(WidenTarget(d, MTLTextureUsageShaderWrite) == wide); // once
+	SurfaceDesc m = d;
+	m.address     = GuestBase + 0x1800000;
+	m.samples     = 4;
+	(void)AcquireTarget(m, &fresh);
+	PSM_CHECK(WidenTarget(m, MTLTextureUsageShaderWrite) == nil);
 	PSM_CHECK(Submit());
 }
 
