@@ -500,6 +500,10 @@ uint64_t KnownGpuTick() noexcept {
 	return S().completed.load(std::memory_order_acquire);
 }
 
+const std::atomic<uint64_t>* CompletedTickWord() noexcept {
+	return &S().completed;
+}
+
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept {
 	S().recording.store(is_recording_thread, std::memory_order_relaxed);
 }

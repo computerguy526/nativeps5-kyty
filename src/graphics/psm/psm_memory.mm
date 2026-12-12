@@ -1198,6 +1198,10 @@ bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
 
+const std::atomic<uint64_t>* PendingNewestWord() noexcept {
+	return &g_pending_newest;
+}
+
 bool ReadbackRange(uint64_t address, uint64_t size) {
 	const uint64_t tick = GpuWriteTick(address, size);
 	if (tick == 0 || g_timeline.wait == nullptr) return false;

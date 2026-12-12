@@ -67,7 +67,9 @@ public:
 	bool Read(uint64_t addr, uint64_t size, void* dst) override { return back->ReadGuestForCp(addr, dst, size); }
 	bool GpuOwes(uint64_t addr, uint64_t size) override {
 		const Renderer* r = back->Rend();
-		return r != nullptr && r->is_gpu_written != nullptr && r->is_gpu_written(addr, size);
+		if (r == nullptr || r->is_gpu_written == nullptr) return false;
+		if (r->NothingGpuWritten()) return false; // the usual case (no uncompleted tick writes guest memory): no call
+		return r->is_gpu_written(addr, size);
 	}
 };
 

@@ -59,7 +59,7 @@ struct Config {
 	bool     labels_auto           = false;  // NPS5_PSM_LABELS=auto: the word policy learns which words the game's CPU writes too (those are written at record time)
 	bool     label_reset           = false;  // NPS5_PSM_LABEL_RESET: in split mode too, a zero is written at record time
 	bool     indirect_threads      = true;   // KEEL_CP_INDIRECT_THREADS (bug fix, default on; 0 = off for A/B): a DISPATCH_INDIRECT whose counts are threads (initiator bit 5) is read by the CP and sent as a direct dispatch, as Kyty's ExecDispatchIndirect does under psm; off: the renderer gets the address and takes the counts for groups
-	bool     frame_tick            = false;  // KEEL_CP_FRAME_TICK: a finished submission notes the newest tick with recorded work (Renderer::recorded_tick, as Kyty), not the open tick, as what FrameEnd waits for
+	bool     frame_tick            = true;   // KEEL_CP_FRAME_TICK (bug fix, default on; 0 = off for A/B): a finished submission first has the renderer record its queued draws, then notes the newest tick with recorded work (Renderer::recorded_tick, as Kyty) as what FrameEnd waits for. Off: the open tick at that moment, which the draw stage can commit with draws of the submission still queued; FrameEnd then returns, the game takes the frame's memory back and the stage reads it (Rayman TNT1: a shader program of 0xffffffff words, rc 65)
 	bool     callee_copy           = true;   // KEEL_CP_CALLEE_COPY (bug fix, default on; 0 = off for A/B): an INDIRECT_BUFFER / branch callee whose bytes uncompleted GPU work owns (Renderer::is_gpu_written) is read in order into a copy and parsed from it, as Kyty's CheckCommandBytes; off: parsed in place, before the GPU wrote it (conformance cpseq_commands_a_shader_wrote)
 	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)
@@ -67,7 +67,8 @@ struct Config {
 	uint32_t bad_max               = 16;     // KEEL_CP_BAD_MAX
 	const char* dump_bad_dir       = nullptr; // KEEL_CP_DUMP_BAD
 	// diagnostics
-	bool     stats                 = false;  // KEEL_CP_STATS
+	bool     stats                 = false;  // KEEL_CP_STATS: a "[keel-cp] KeelCp <n>f: ..." line on stderr every 100 frames
+	uint32_t stats_every           = 100;    // frames between two lines (no word; tests set it)
 	bool     signposts             = false;  // KEEL_SIGNPOSTS
 	bool     shadow_exit           = false;  // KEEL_CP_SHADOW_EXIT
 };

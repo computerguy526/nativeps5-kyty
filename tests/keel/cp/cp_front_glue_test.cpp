@@ -7,6 +7,9 @@
 #include "keel/cp.h"
 #include "keel/cp/front_glue.h"
 #include "keel/cp/shadow.h"
+#include "keel/cp/stats.h"
+#include <atomic>
+#include <cstring>
 
 #include <chrono>
 #include <thread>
@@ -95,6 +98,33 @@ static void StartThroughScheduler() {
 	CHECK_EQ(n, 2u);
 	glue::SetFront(nullptr);
 	Fake::g = nullptr;
+}
+
+// KEEL_CP_STATS: the "KeelCp <n>f" line is printed every stats_every frame ends (it never was before 12-13: nothing called
+// stats::ReportFrame). Negative control: word off, no line.
+static std::atomic<int> g_stats_lines {0};
+static std::atomic<bool> g_stats_shape {true};
+static void StatsLineIsPrinted() {
+	for (int word = 0; word < 2; word++) {
+		Fake::State fs; Fake::g = &fs;
+		RegisterFront();
+		Config cfg; cfg.mode = Mode::Keel; cfg.cp_seq = false; cfg.stats = word == 1; cfg.stats_every = 4;
+		g_stats_lines = 0;
+		stats::SetReportSink([](const char* line) { g_stats_lines++; if (std::strncmp(line, "KeelCp ", 7) != 0) g_stats_shape = false; });
+		CHECK(Start(Fake::Table(), Fake::PortsTable(), cfg));
+		static Words w;
+		w = DrawAuto(3);
+		for (int f = 0; f < 9; f++) {
+			CHECK(Submit(0, Addr(w.data()), static_cast<uint32_t>(w.size()), 0) != 0);
+			FrameEnd();
+		}
+		Shutdown(); // runs what was posted, joins the recorder
+		CHECK_EQ(g_stats_lines.load(), word == 1 ? 2 : 0); // frames 4 and 8
+		CHECK(g_stats_shape.load());
+		stats::SetReportSink(nullptr);
+		glue::SetFront(nullptr);
+		Fake::g = nullptr;
+	}
 }
 
 // The shadow's own guest read must survive an indirect register list at an unreadable address (a crash in the first ASTRO shadow run).
@@ -274,7 +304,104 @@ static void FrameTickWord() {
 	CHECK_EQ(CompletedTick(none), uint64_t {0});
 }
 
+// KEEL_CP_CALLEE_COPY's question "does uncompleted GPU work own the callee?" costs one renderer call per INDIRECT_BUFFER. A renderer
+// that hands out its two counters (render.h ABI 7) is not called while no uncompleted tick writes guest memory; it is called (and
+// believed) as soon as one does. Negative control: without the counters every callee asks.
+static uint64_t g_owes_calls = 0;
+static bool     g_owes_answer = false;
+static void GpuWrittenFastPath() {
+	Words callee = DrawAuto(7);
+	Words w = {Hdr(4, 0x3F), static_cast<uint32_t>(Addr(callee.data())), static_cast<uint32_t>(Addr(callee.data()) >> 32), static_cast<uint32_t>(callee.size())};
+	Cat(w, DrawAuto(1));
+	std::atomic<uint64_t> newest {0}, done {0};
+	struct Case { bool words; uint64_t newest, done; bool owed; uint64_t calls; };
+	const Case cases[] = {
+	    {false, 0, 0, false, 1}, // no counters: asked
+	    {true, 0, 0, false, 0},  // nothing ever written: not asked
+	    {true, 5, 5, false, 0},  // the newest writing tick completed: not asked
+	    {true, 5, 9, true, 0},   // ... whatever the renderer would say (it is not asked)
+	    {true, 6, 5, false, 1},  // a writing tick is not completed: asked
+	    {true, 6, 5, true, 1},   // ... and believed: the callee is read in order
+	};
+	uint64_t seq = 40;
+	for (const Case& c : cases) {
+		Env e;
+		Keel::Renderer rend = *Fake::Table();
+		g_owes_calls = 0; g_owes_answer = c.owed;
+		rend.is_gpu_written = [](uint64_t, uint64_t) { g_owes_calls++; return g_owes_answer; };
+		newest = c.newest; done = c.done;
+		if (c.words) { rend.gpu_written_newest = &newest; rend.gpu_done_tick = &done; }
+		CHECK_EQ(rend.NothingGpuWritten(), c.words && c.newest <= c.done);
+		back::Options bo; bo.idle_flush_draws = 0; bo.gfx_slice_draws = 0;
+		e.back = std::make_unique<back::Back>(&rend, Fake::PortsTable(), bo);
+		back::CoreOptions co;
+		e.core = std::make_unique<back::EngineCore>(*e.back, co);
+		e.back->SetDeps(e.core->AsDeps());
+		e.rt.back = e.back.get(); e.rt.core = e.core.get(); e.rt.renderer = &rend;
+		ResetFrontGlue();
+		Fake::Wr(Addr(callee.data()), callee.data(), callee.size() * 4u); // what the ordered read answers (the fake guest memory)
+		auto s = Sub(w, seq++);
+		const auto r = RunFrontSlice(s, e.rt);
+		CHECK(r.end == sched::SliceEnd::Complete);
+		CHECK_EQ(g_owes_calls, c.calls);
+		CHECK_EQ(Calls(e, "draw_auto").size(), 2u); // the callee's draw and the caller's, either way
+		const bool read_in_order = !Calls(e, "on_cpu_read").empty();
+		CHECK_EQ(read_in_order, c.calls == 1 && c.owed); // the ordered read only when the renderer was asked and said "owed"
+		ResetFrontGlue(); // (the per-queue front holds this case's back)
+	}
+}
+
+// Rayman TNT1 rc 65 (keel_ry1, 12-13): a submission ended with draws still queued for the renderer's draw stage; the tick noted for
+// FrameEnd was the open one; the stage committed that tick on its own (a pass commit) and recorded the rest of the queue into the
+// next; FrameEnd saw its tick complete and returned; the game took the frame's memory back; the stage read a shader program out
+// of it. The fake models the stage: draws are queued, the queue is recorded only when the recording thread asks (recorded_tick,
+// as psm's RecordedTick -> DrainQueuedDraws), and recording them here commits the open tick first.
+static int      g_stage_queued = 0;
+static uint64_t g_stage_last_recorded_in = 0;
+static void FrameEndCoversQueuedDraws() {
+	Words w = DrawAuto(5);
+	Cat(w, DrawAuto(6));
+	for (int word = 1; word >= 0; word--) {
+		Env e;
+		CHECK(e.cfg.frame_tick); // the default
+		e.cfg.frame_tick = word == 1;
+		e.st.tick = 9;
+		Keel::Renderer rend = *Fake::Table();
+		g_stage_queued = 0; g_stage_last_recorded_in = 0;
+		rend.draw_auto = [](uint64_t, const Keel::Regs&, const Keel::DrawAuto&) { g_stage_queued++; }; // queued, not recorded
+		rend.recorded_tick = [] {
+			if (g_stage_queued != 0) { // the stage: commits the open tick (pass commit), records what is queued into the next
+				Fake::g->tick++;
+				g_stage_last_recorded_in = Fake::g->tick;
+				g_stage_queued = 0;
+			}
+			return Fake::g->tick;
+		};
+		back::Options bo; bo.idle_flush_draws = 0; bo.gfx_slice_draws = 0;
+		e.back = std::make_unique<back::Back>(&rend, Fake::PortsTable(), bo);
+		back::CoreOptions co;
+		e.core = std::make_unique<back::EngineCore>(*e.back, co);
+		e.back->SetDeps(e.core->AsDeps());
+		e.rt.back = e.back.get(); e.rt.core = e.core.get(); e.rt.renderer = &rend;
+		ResetFrontGlue();
+		auto s = Sub(w, 70 + static_cast<uint64_t>(word));
+		const auto r = RunFrontSlice(s, e.rt);
+		CHECK(r.end == sched::SliceEnd::Complete);
+		if (word == 1) {
+			CHECK_EQ(g_stage_queued, 0);                  // every draw of the submission is recorded when it completes
+			CHECK_EQ(r.tick, g_stage_last_recorded_in);   // ... in a tick the frame end waits for
+			CHECK_EQ(r.tick, uint64_t {10});
+		} else { // negative control (the bug): the open tick is noted, the draws are still queued behind it
+			CHECK_EQ(g_stage_queued, 2);
+			CHECK_EQ(r.tick, uint64_t {9});
+		}
+		ResetFrontGlue();
+	}
+}
+
 int main() {
+	FrameEndCoversQueuedDraws();
+	GpuWrittenFastPath();
 	FrameTickWord();
 	BiasDefaultIsZero();
 	RootBufferIsReadAtGuestPlusBias();
@@ -288,5 +415,6 @@ int main() {
 	CallsEqualOps();
 	BlockedWaitRetry();
 	StartThroughScheduler();
+	StatsLineIsPrinted();
 	return Finish("cp_front_glue_test");
 }

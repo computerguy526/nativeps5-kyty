@@ -82,6 +82,11 @@ bool FlushHeld(void* ctx) { return static_cast<State*>(ctx)->back->HeldFlushPend
 void ReleaseHeld(void* ctx) { static_cast<State*>(ctx)->back->ReleaseHeld(); }
 bool CarryPending(void* ctx) { return static_cast<State*>(ctx)->back->CarryPending(); }
 void FlushCarry(void* ctx) { static_cast<State*>(ctx)->back->FlushCarry(); }
+// KEEL_CP_STATS: the frame's line is made on the recorder thread (its meter is the recorder's own); the game's thread only posts.
+void StatsFrame(void* ctx) {
+	auto* st = static_cast<State*>(ctx);
+	(void)stats::ReportFrame(st->config.stats_every, stats::ReportSink());
+}
 void BeforePick(void* ctx) {
 	auto* st = static_cast<State*>(ctx);
 	if (st->renderer->drain_draws != nullptr) st->renderer->drain_draws();
@@ -163,6 +168,7 @@ void FrameEnd() {
 	if (st == nullptr) return;
 	st->sched->FrameEnd();
 	stats::NoteFrame();
+	if (st->config.stats) (void)st->sched->TryPost(&StatsFrame, st); // (the line was never printed before 12-13: nothing called ReportFrame)
 }
 void Post(void (*fn)(void*), void* arg) { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->Post(fn, arg); }
 void PostSync(void (*fn)(void*), void* arg) { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->PostSync(fn, arg); }

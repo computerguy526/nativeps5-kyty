@@ -120,7 +120,7 @@ PSM_TEST(indirect_refusal_is_reported_to_the_caller) {
 }
 
 PSM_TEST(abi2_additions_default_to_assume_everything_changed_and_are_optional) {
-	PSM_EQ(Keel::kRenderAbi, 5u);
+	PSM_EQ(Keel::kRenderAbi, 7u);
 	const Keel::Regs r;
 	PSM_CHECK(r.dirty == ~uint64_t {0} && r.serial == 0);
 	const Keel::Renderer empty;

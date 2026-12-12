@@ -127,6 +127,9 @@ struct Snapshot {
 int FormatStatsLine(const Snapshot& now, const Snapshot& before, char* out, size_t cap) noexcept;
 // Called at each frame boundary by the recorder: prints through `sink` every `every` frames when enabled; returns true when it did.
 bool ReportFrame(uint32_t every, void (*sink)(const char*)) noexcept;
+// Where Keel::Cp::FrameEnd's KEEL_CP_STATS line goes: default (nullptr) "[keel-cp] <line>\n" on stderr. Tests set their own.
+void SetReportSink(void (*sink)(const char*)) noexcept;
+[[nodiscard]] void (*ReportSink() noexcept)(const char*);
 // "ops 3110 draws .. waits 22 (label 19 flip 1 reg 2 other 0) flushes ..": the tail of Keel::Cp::FormatStats
 int FormatSummary(const Counters&, char* out, size_t cap) noexcept;
 

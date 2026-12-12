@@ -6,11 +6,17 @@
 // PrepareCpuFlip, NoteCpWrite (graphicsRun.cpp). The memory ports keep the shape of keel/gmem.h (keel_gmem_read_ptr / copy_out /
 // write) so keel_gmem replaces them by assignment (KEEL_GMEM=1) without a change in the CP.
 #include "keel/cp_ports.h"
+#include "keel/cp.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <execinfo.h>
+#include <pthread.h>
+#include <unistd.h>
 
+#include "common/fatalHook.h"
 #include "common/guestAddress.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "common/liveSwitch.h"
@@ -92,12 +98,34 @@ uint64_t KNowNs() {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// A fatal error (EXIT / EXIT_IF) under Keel's CP says where it happened: the failing thread's name, the command processor's
+// counters, and the return addresses (the report itself has no stack on macOS). The Rayman TNT1 rc 65 of 12-13 ("unknown RDNA2
+// instruction family", keel_ry1) left nothing to tell which draw or which thread decoded the bad program. Chains to the hook that
+// was installed before (the refused-program record).
+std::atomic<Common::FatalHookFn> g_prev_fatal {nullptr};
+void KFatalContext(std::string_view text) {
+	static std::atomic<bool> once {false};
+	if (!once.exchange(true)) {
+		char name[64] = {};
+		(void)pthread_getname_np(pthread_self(), name, sizeof name);
+		char line[700] = {};
+		(void)Keel::Cp::FormatStats(line, sizeof line);
+		std::fprintf(stderr, "[keel-cp] fatal on thread '%s'%s | %s\n", name, Keel::Cp::IsRecordingThread() ? " (the recorder)" : "", line);
+		void*     frames[40];
+		const int n = backtrace(frames, 40);
+		std::fflush(stderr);
+		backtrace_symbols_fd(frames, n, STDERR_FILENO);
+	}
+	if (const auto prev = g_prev_fatal.load(std::memory_order_acquire); prev != nullptr && prev != &KFatalContext) prev(text);
+}
+
 } // namespace
 
 // Called by the bridge hook before Keel::Cp::Start: the Kyty render context and the way to reach the recording command buffer.
 void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)()) {
 	g_b.current_buffer.store(current_buffer, std::memory_order_release);
 	g_b.renderer.store(renderer, std::memory_order_release);
+	if (const auto prev = Common::SetFatalHook(&KFatalContext); prev != &KFatalContext) g_prev_fatal.store(prev, std::memory_order_release);
 }
 
 void FillKytyPorts(Ports* p) {

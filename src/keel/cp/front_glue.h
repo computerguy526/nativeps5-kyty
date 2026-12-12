@@ -17,9 +17,11 @@ void RegisterFront(RegsHasher hasher = nullptr);
 // submission's root buffer, INDIRECT_BUFFER / COND_EXEC callees) into host pointers with this bias; everything else goes through
 // the ports as guest addresses. Call before the first Submit and before the first shadow stream (the owner of the guest space
 // knows the bias; keel_cp never asks Kyty).
-// The GPU tick a finished submission notes for FrameEnd's wait (sched m_consumed_ticks). Default: the open tick. With
-// KEEL_CP_FRAME_TICK and a renderer that knows (Renderer::recorded_tick): the newest tick with recorded work, as Kyty's
-// Psm::Sync::RecordedTick. After a slice end that committed, the open tick is empty; waiting for it made the game's thread
+// The GPU tick a finished submission notes for FrameEnd's wait (sched m_consumed_ticks). With KEEL_CP_FRAME_TICK (default on)
+// and a renderer that knows (Renderer::recorded_tick): the newest tick with recorded work, as Kyty's Psm::Sync::RecordedTick,
+// which first records the draws the submission queued for the draw stage. That is the point: the game takes a frame's memory
+// back when FrameEnd returns, so every draw of the frame must be recorded in a tick FrameEnd waits for. Word off / no hook: the
+// open tick, with draws possibly still queued behind it (the stage can commit that tick and record them into the next one). After a slice end that committed, the open tick is empty; waiting for it made the game's thread
 // ask for a commit of the next frame's first work and wait for that.
 [[nodiscard]] uint64_t CompletedTick(const glue::Runtime& rt) noexcept;
 void SetGuestBias(uint64_t bias) noexcept;

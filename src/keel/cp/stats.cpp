@@ -178,6 +178,16 @@ bool ReportFrame(uint32_t every, void (*sink)(const char*)) noexcept {
 	return true;
 }
 
+namespace {
+void StderrSink(const char* line) { std::fprintf(stderr, "[keel-cp] %s\n", line); }
+std::atomic<void (*)(const char*)> g_report_sink {nullptr};
+} // namespace
+void SetReportSink(void (*sink)(const char*)) noexcept { g_report_sink.store(sink, std::memory_order_release); }
+void (*ReportSink() noexcept)(const char*) {
+	auto* s = g_report_sink.load(std::memory_order_acquire);
+	return s != nullptr ? s : &StderrSink;
+}
+
 int FormatSummary(const Counters& c, char* out, size_t cap) noexcept {
 	auto g = [&](Ctr k) { return static_cast<unsigned long long>(c.Get(k)); };
 	return std::snprintf(out, cap,

@@ -19,7 +19,7 @@
 
 namespace Keel {
 
-inline constexpr uint32_t kRenderAbi = 6; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 5: queue_query_clear; 6: recorded_tick; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
+inline constexpr uint32_t kRenderAbi = 7; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 5: queue_query_clear; 6: recorded_tick; 7: gpu_written_newest, gpu_done_tick; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
 
 struct DrawAuto {
 	uint32_t vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
@@ -135,6 +135,15 @@ struct Renderer {
 	// ABI 6: the newest tick that holds recorded work: the open tick if anything is recorded in it, else the one before
 	// (psm Sync::RecordedTick; records the queued draws first). What a frame end waits for. null = not supported.
 	uint64_t (*recorded_tick)()                                         = nullptr;
+	// ABI 7: the two counters behind is_gpu_written, for the caller to read inline: the newest tick that writes guest memory, and
+	// the newest completed tick. While *gpu_written_newest <= *gpu_done_tick no range has a pending GPU write (is_gpu_written is
+	// false for every range) and the call can be left out (NothingGpuWritten). Both may only err towards "ask". null = always ask.
+	const std::atomic<uint64_t>* gpu_written_newest                     = nullptr;
+	const std::atomic<uint64_t>* gpu_done_tick                          = nullptr;
+	[[nodiscard]] bool NothingGpuWritten() const noexcept {
+		return gpu_written_newest != nullptr && gpu_done_tick != nullptr &&
+		       gpu_written_newest->load(std::memory_order_acquire) <= gpu_done_tick->load(std::memory_order_acquire);
+	}
 	// ABI 3 (asked by the command processor): all optional, null = nothing to do / not supported (the caller falls back)
 	void (*draw_packet)(uint32_t fence)                                 = nullptr; // per-draw hint: what the packet in front of the draw touches (psm_stage.h DrawPacket)
 	bool (*query_result)(uint64_t address, uint64_t value)              = nullptr; // an occlusion query result for `address`; false: not taken
