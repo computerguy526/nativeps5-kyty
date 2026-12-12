@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "keel/cp/back_ports.h"
+#include "keel/cp/stats.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -91,9 +92,10 @@ void EngineCore::NoteTimelineWrite(uint64_t addr, const void* data, uint64_t siz
 	if (m_o.journal) m_journal.Record(addr, data, size);
 }
 
-bool EngineCore::ReadValue(Back& b, uint64_t addr, uint32_t size, uint64_t* value) {
+bool EngineCore::ReadValue(Back& b, uint64_t addr, uint32_t size, uint64_t* value, bool now) {
 	*value = 0;
 	if (m_o.journal) { std::lock_guard<std::mutex> g(m_mu); if (m_journal.Lookup(addr, size, value, nullptr, nullptr)) return true; }
+	if (now) return b.ReadGuestNow(addr, value, size);
 	return b.ReadGuestForCp(addr, value, size); // may settle GPU work: never under the lock
 }
 
@@ -108,11 +110,17 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 	// retried by the scheduler anyway).
 	for (int attempt = 0;; attempt++) {
 		const uint64_t gen = Completions();
-		ReadValue(b, op.addr, in.size, &in.memory);
+		ReadValue(b, op.addr, in.size, &in.memory, m_o.wait_now); // KEEL_CP_WAIT_NOW: no settle, the wait is asked again
 		std::lock_guard<std::mutex> g(m_mu);
 		ev = waits::EvalWaitRegMem(m_engine.table(), in);
 		if (ev.passed) { for (auto& st: m_stuck) if (st.addr == op.addr) st = StuckSlot {}; m_engine.table().NoteWaited(op.addr, in.size); return r; }
 		if (Completions() == gen || attempt >= 3) break;
+	}
+	// KEEL_CP_WAIT_NOW: a word the GPU still owes goes to the GPU (the slice rule decides; nothing waits for it here), so a retry
+	// sees it once the GPU is done, as Kyty's idle loop commits what a suspended queue waits for.
+	if (!ev.flush && m_o.wait_now && b.Rend()->gpu_write_pending != nullptr && b.Rend()->gpu_write_pending(op.addr, in.size)) {
+		stats::Global().Add(stats::Ctr::WaitNowFlushes);
+		ev.flush = true;
 	}
 	if (ev.flush) b.MaybeFlush(FlushCause::Other, true);
 	ReportStuck(b, op, in, ev);

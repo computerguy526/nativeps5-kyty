@@ -21,7 +21,8 @@ struct CoreOptions {
 	bool split_flips = true;        // KYTY_LABEL_SPLIT_FLIPS
 	bool flip_watermark = false;    // KYTY_FLIP_WATERMARK
 	int  predication_no_drain = 0;  // KYTY_PREDICATION_NO_DRAIN
-	bool flip_hooks = true;         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
+	bool flip_hooks = true;
+	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
 };
 
@@ -64,7 +65,7 @@ public:
 	[[nodiscard]] uint64_t StuckReports() const noexcept { return m_stuck_reports; }
 
 private:
-	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value);
+	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value, bool now = false);
 	void NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick);
 	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&);
 	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; };

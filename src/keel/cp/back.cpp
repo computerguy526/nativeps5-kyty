@@ -5,6 +5,8 @@
 #include "keel/cp/back.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -274,7 +276,20 @@ bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
 }
 
 bool Back::ReadGuestForCp(uint64_t addr, void* dst, uint64_t size) {
+	// KEEL_CP_READ_LOG=n (diagnostic, off): n lines naming the CP-side guest reads whose bytes the GPU still owes (the read settles
+	// GPU work): the op being executed (none = the front's own read), address, size.
+	static int64_t left = [] { const char* v = std::getenv("KEEL_CP_READ_LOG"); return v != nullptr ? std::strtoll(v, nullptr, 10) : 0LL; }();
+	if (left > 0 && m_r->gpu_write_pending != nullptr && m_r->gpu_write_pending(addr, size)) [[unlikely]] {
+		left--;
+		std::fprintf(stderr, "[keel-cp] read owed: op %s addr %llx size %llu\n", m_cur_kind == OpKind::Count ? "none" : OpKindName(m_cur_kind),
+		             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+	}
 	if (m_r->on_cpu_read != nullptr) { C().Add(Ctr::CpuReadSettles); (void)m_r->on_cpu_read(addr, size); }
+	return m_p->copy_out != nullptr && m_p->copy_out(addr, dst, size);
+}
+
+bool Back::ReadGuestNow(uint64_t addr, void* dst, uint64_t size) {
+	C().Add(Ctr::CpuReadsNow);
 	return m_p->copy_out != nullptr && m_p->copy_out(addr, dst, size);
 }
 
@@ -616,6 +631,8 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
 	m_event_id = env.event_id;
+	m_cur_kind = k;
+	struct CurKind { OpKind& k; ~CurKind() { k = OpKind::Count; } } cur_kind {m_cur_kind};
 	uint32_t fence = DrawPacketFence(k);
 	if (m_o.query_order && k == OpKind::WriteData && QueueQueryClear(v.As<WriteDataOp>(), reinterpret_cast<const uint32_t*>(v.data)))
 		fence = kDrawPacketKeeps; // a queued clear of query memory drains nothing (Kyty ExecuteOp: query_clear keeps)

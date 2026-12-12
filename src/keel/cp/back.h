@@ -199,6 +199,9 @@ public:
 	// design 2.2: renderer->on_cpu_read (settle what the GPU owes), then ports->copy_out. false: not readable.
 	bool ReadGuestForCp(uint64_t addr, void* dst, uint64_t size);
 	template <typename T> T ReadGuestForCp(uint64_t addr) { T v {}; ReadGuestForCp(addr, &v, sizeof(T)); return v; }
+	// Reads without settling what the GPU owes there (Kyty ReadGuestNow): for WAIT_REG_MEM, which is asked again until the value
+	// is there (KEEL_CP_WAIT_NOW).
+	bool ReadGuestNow(uint64_t addr, void* dst, uint64_t size);
 
 	// Writes through ports->write (tells the renderer) and notes the labels port.
 	bool CpWrite(uint64_t addr, const void* data, uint64_t size);
@@ -249,6 +252,7 @@ private:
 	uint32_t                 m_held_checks = 0; // KEEL_CP_FLUSH_ASK: draws (dispatches x4) since the held submit was last looked at
 	uint64_t        m_submit_id = 0;
 	int             m_event_id = 0;
+	OpKind          m_cur_kind = OpKind::Count; // the op being executed (Count: none, e.g. a front read); KEEL_CP_READ_LOG
 	bool            m_carry = false;
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;

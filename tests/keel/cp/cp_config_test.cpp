@@ -26,6 +26,8 @@ int main() {
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLIP_HOOKS", "0"}}; Config c = With(kv, 2); CHECK(!c.flip_hooks); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.host_threads); } // KEEL_CP_HOST_THREADS: a bug fix, on by default
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_HOST_THREADS", "0"}}; Config c = With(kv, 2); CHECK(!c.host_threads); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wait_now); } // KEEL_CP_WAIT_NOW: off unless asked for
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAIT_NOW", "1"}}; Config c = With(kv, 2); CHECK(c.wait_now); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLUSH_ASK", "1"}}; Config c = With(kv, 2); CHECK(c.flush_ask); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "1"}}; Config c = With(kv, 2); CHECK(c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "0"}}; Config c = With(kv, 2); CHECK(!c.draw_stage); }
