@@ -6,6 +6,7 @@
 
 #include "common/guestAddress.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
@@ -664,8 +665,10 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto r = static_cast<int>(reason);
 	s.stats.waits[r].fetch_add(1, std::memory_order_relaxed);
-	s.stats.wait_ns[r].fetch_add(NowNs() - start, std::memory_order_relaxed);
+	const auto waited = NowNs() - start;
+	s.stats.wait_ns[r].fetch_add(waited, std::memory_order_relaxed);
 	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
+	Fr::Wait(static_cast<uint64_t>(r), waited / 1000u, tick, s.completed.load(std::memory_order_relaxed));
 }
 
 uint64_t Activity() noexcept {

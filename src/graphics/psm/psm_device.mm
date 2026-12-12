@@ -18,6 +18,7 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
 #include <mach/mach.h>
@@ -43,6 +44,7 @@
 #include "graphics/psm/psm_texture.h"
 #include "graphics/psm/psm_upscale.h"
 #include "hybrid/exitReason.h"
+#include "kernel/memory.h"
 #include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
@@ -112,6 +114,7 @@ struct GpuGaps {
 };
 GpuGaps g_gpu_gaps;
 std::atomic<uint64_t> g_committed {0}, g_completed {0};
+uint64_t              g_cb_serial = 0; // command buffers opened (the recording thread; flight recorder ids)
 std::atomic<uint64_t> g_oldest_commit_ns {0};
 
 std::mutex                                g_unsupported_mutex;
@@ -596,9 +599,20 @@ void DumpFrame(id<MTLTexture> source) {
 
 void AttachCompletion(id<MTLCommandBuffer> cb) {
 	g_committed.fetch_add(1);
-	const double committed = CACurrentMediaTime(); // the clock of GPUStartTime
+	const double   committed = CACurrentMediaTime(); // the clock of GPUStartTime
+	const uint64_t serial    = g_cb_serial;
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-		if (done.status == MTLCommandBufferStatusError || done.error != nil || Guard::Injected(done)) {
+		const bool failed = done.status == MTLCommandBufferStatusError || done.error != nil || Guard::Injected(done);
+		if (Fr::On()) {
+			const double gpu = done.GPUEndTime - done.GPUStartTime;
+			Fr::Complete(serial, gpu > 0 ? static_cast<uint64_t>(gpu * 1e6) : 0, static_cast<uint64_t>(done.status),
+			             done.error != nil ? static_cast<int64_t>(done.error.code) : -1, failed,
+			             static_cast<uint64_t>(std::max(0.0, CACurrentMediaTime() - committed) * 1e6));
+			if (failed) {
+				Fr::ErrorDump();
+			}
+		}
+		if (failed) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
 			             done.error != nil ? done.error.description.UTF8String : "status error");
 			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does). With the guard its door
@@ -692,6 +706,7 @@ void SplitCommandBuffer(std::string label) {
 	const uint64_t  tick   = Sync::CurrentTick();
 	// Right after the pass's own NPS5_PSM_PASSLOG / NPS5_PSM_CSLOG line: `index` joins the two.
 	PSM_LOG("pass-rec %llu: %s", static_cast<unsigned long long>(index), label.c_str());
+	Fr::Commit(g_cb_serial, tick, Fr::CauseSplit);
 	[g.cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		static double first = 0, last = 0;
 		const double  start = done.GPUStartTime, end = done.GPUEndTime;
@@ -761,6 +776,7 @@ uint64_t UnsupportedTotal() noexcept { return g_unsupported_total.load(std::memo
 void FatalGpu(const char* why, int code) {
 	namespace Why = Hybrid::ExitReason;
 	std::fprintf(stderr, "[psm] fatal: %s\n", why);
+	Fr::FatalDump("gpufatal"); // before the guard's report and exit
 	if (Guard::Fatal(why)) { // with a guard: its report of what was in flight, the deny entry, exit 88
 		sleep(2);            // (another thread is in it already: it leaves, with what it knows)
 	}
@@ -851,6 +867,14 @@ void SetLayer(CAMetalLayer* layer) {
 	}
 }
 
+static void MemExtraForRecorder(FlightRec::MemExtra& e) {
+	const auto ds      = LibKernel::Memory::GetDebugStats();
+	e.direct_alloc_mb  = ds.direct_allocated >> 20u;
+	e.direct_mapped_mb = ds.direct_mapped >> 20u;
+	e.flexible_mb      = ds.flexible_used >> 20u;
+	e.value            = ds.direct_total >> 20u;
+}
+
 void InitDevice() {
 	if (g.ready) {
 		return;
@@ -929,6 +953,7 @@ void InitDevice() {
 	}
 	Cache::StartCard();
 	StartWatchdog();
+	FlightRec::SetMemExtraProvider(&MemExtraForRecorder); // the 1 Hz EvMemExtra (swapchain.cpp's on the Vulkan path)
 	g.ready = true;
 }
 
@@ -958,6 +983,7 @@ id<MTLCommandBuffer> CommandBuffer() {
 		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
 		                        : MTLCommandBufferErrorOptionNone;
 		g.cb = [g.queue commandBufferWithDescriptor:desc];
+		g_cb_serial++;
 		BeginCommandBuffer(g.cb);
 	}
 	return g.cb;
@@ -986,6 +1012,31 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 		                                            z != nil ? 1 : 0];
 	}
 	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		uint8_t         codes[10] {};
+		uint64_t        count = 0;
+		for (uint32_t i = 0; i < 8; i++) {
+			MTLRenderPassColorAttachmentDescriptor* a = descriptor.colorAttachments[i];
+			if (a.texture != nil) {
+				codes[i] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(a.loadAction)));
+				count++;
+			}
+		}
+		if (descriptor.depthAttachment.texture != nil) {
+			codes[8] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(descriptor.depthAttachment.loadAction)));
+			count++;
+		}
+		if (descriptor.stencilAttachment.texture != nil) {
+			codes[9] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(descriptor.stencilAttachment.loadAction)));
+			count++;
+		}
+		id<MTLTexture> c0 = descriptor.colorAttachments[0].texture;
+		id<MTLTexture> sz = c0 != nil ? c0 : descriptor.depthAttachment.texture;
+		Fr::Encoder(Fr::KindRender, ++fr_serial,
+		            Fr::PackSize(c0 != nil ? c0.pixelFormat : 0, sz != nil ? sz.width : 0, sz != nil ? sz.height : 0),
+		            Fr::PackLoads(codes, count), g.presents);
+	}
 	DumpPassBegin(descriptor);
 	if (PassCommit()) {
 		g.pass_draws = PassDraws();
@@ -1045,6 +1096,10 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 		                                             (unsigned long long)g.presents];
 	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		Fr::Encoder(Fr::KindCompute, ++fr_serial, 0, 0, g.presents);
+	}
 	if (loose) {
 		Sync::BeginsLoose();
 	}
@@ -1071,6 +1126,10 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 	g.blit = [CommandBuffer() blitCommandEncoder];
 	g.blit.label = @"blit";
 	g_counters.blit_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		Fr::Encoder(Fr::KindBlit, ++fr_serial, 0, 0, g.presents);
+	}
 	if (g.hooks_sync) {
 		Sync::OnBlitEncoderBegin(g.blit);
 	}
@@ -1100,6 +1159,10 @@ uint64_t Commit(const char* cause) {
 	CommitUploads();
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
+	if (Fr::On()) {
+		Fr::Commit(g_cb_serial, tick,
+		           std::strcmp(cause, "frame") == 0 ? Fr::CauseFrame : std::strcmp(cause, "present") == 0 ? Fr::CausePresent : Fr::CauseOther);
+	}
 	AttachCompletion(g.cb);
 	// Held back while the GPU stalls: a tick that is never committed never completes.
 	bool watched = !GuardOn() || Guard::Watch(g.cb);
@@ -1178,6 +1241,7 @@ void PresentTexture(id<MTLTexture> texture) {
 		}
 	}
 	Commit("present");
+	Fr::Present(g.presents); // EvPsmFrame + the recorder's present (gap/slow-frame triggers)
 	Sync::BoundFrames();
 	DumpTextureQueue();
 	DumpFrame(texture);

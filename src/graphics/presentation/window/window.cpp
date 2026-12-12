@@ -686,6 +686,7 @@ void WindowContext::ProcessEvent(double time_s) {
 				if (pressed && !event->key.repeat) {
 					const auto n = Libs::Graphics::Psm::CaptureKeyPresses().fetch_add(1) + 1;
 					std::fprintf(stderr, "[capture] key '=' pressed (%u): capturing the next frames\n", n);
+					FlightRec::Trigger("key"); // KYTY_FLIGHTREC on: the rings of the moment too (no-op when off)
 				}
 				return;
 			}

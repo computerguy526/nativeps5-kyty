@@ -3,6 +3,7 @@
 #include "graphics/psm/psm_pass.h"
 
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_deadrt.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
@@ -665,8 +666,13 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 		auto*         a        = rp.colorAttachments[slot];
 		double        clear[4] = {};
 		bool          cleared  = TakeColorClear(c, clear);
-		cleared |= TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count,
-		                           clear);
+		if (cleared) {
+			Fr::Take(c.surface.address, Fr::TakeColorClear, slot, g_serial + 1);
+		}
+		if (TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count, clear)) {
+			cleared = true;
+			Fr::Take(c.surface.address, Fr::TakeSurfaceFill, slot, g_serial + 1);
+		}
 		MTLLoadAction load     = cleared || fresh[slot] ? MTLLoadActionClear : MTLLoadActionLoad;
 		if (load == MTLLoadActionLoad && pass.full_overwrite && DontCareLoads()) {
 			load = MTLLoadActionDontCare;
@@ -695,6 +701,9 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 		double     filled[4]  = {};
 		const bool fill       = TakeSurfaceFill(d.surface, d.pixel_format, 0, d.base_layer,
 		                                        d.layer_count, filled);
+		if (meta_clear || fill) {
+			Fr::Take(d.surface.address, meta_clear ? Fr::TakeMetaClear : Fr::TakeSurfaceFill, 8, g_serial + 1);
+		}
 		const bool clear      = d.depth_clear || meta_clear || fresh_depth || fill;
 		// The draw's own clear comes after the fill.
 		const double depth_value =

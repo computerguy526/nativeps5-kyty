@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/lodStatsEarlyDraw.h"
 #include "graphics/host_gpu/renderer/occlusionDrawSkip.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_state.h"
@@ -2491,6 +2492,11 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		Sync::NoteVertexReadsImages();
 	}
 	LogDraw(ctx, ucfg, args, d, job, active, "ok");
+	if (Fr::On()) {
+		Fr::Draw(vertex->info.shader_hash,
+		         pixel_module != nullptr && d.pixel_slot.prep.program != nullptr ? d.pixel_slot.prep.program->info.shader_hash : 0,
+		         args.index_count, active.serial);
+	}
 	NoteIndices(d, args, vertex->info.shader_hash, instance_count, std::ranges::any_of(key.blend, [](const auto& b) { return b.enable != 0; }), pass.color_mask == 0);
 	profile.Mark(Lap::Encode);
 	if (Upscale::DrawActive() && pixel_module != nullptr) [[unlikely]] {
