@@ -5,10 +5,12 @@
 // psm-flags: -framework MetalFX
 #include "graphics/host_gpu/renderer/sharpenLogic.h"
 #include "graphics/psm/psm_scaler.h"
+#include "graphics/psm/psm_scaler_memo.h"
 #include "graphics/psm/psm_upscale_logic.h"
 #include "psm_test.h"
 
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -48,11 +50,25 @@ void BlitEnd(id<MTLBlitCommandEncoder> e) { End(e); }
 void ComputeBegin(id<MTLComputeCommandEncoder> e) { Begin(e); }
 void ComputeEnd(id<MTLComputeCommandEncoder> e) { End(e); }
 
+// NPS5_PSM_SCALER_PREWARM=1 with NPS5_PSM_SCALER_MEMO=<file> (the second run of this binary): the memo names the first
+// temporal scaler temporal_settles_on_the_picture asks for, so that one is made ahead and taken; every other is made in
+// its call as without the switch.
+bool PrewarmRun() {
+	const char* on = std::getenv("NPS5_PSM_SCALER_PREWARM");
+	const char* at = std::getenv("NPS5_PSM_SCALER_MEMO");
+	return on != nullptr && on[0] == '1' && at != nullptr && at[0] != 0;
+}
+ScalerMemo::Key FirstTemporalKey() {
+	return {1, MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA16Float,
+	        480, 270, 960, 540, 0, 0};
+}
+
 bool Ready() {
 	if (PsmTest::Device() == nil) {
 		return false;
 	}
 	if (g_all == nil) {
+		if (PrewarmRun()) (void)ScalerMemo::Save(std::getenv("NPS5_PSM_SCALER_MEMO"), FirstTemporalKey());
 		g_all = [PsmTest::Device() newFence];
 		Scaler::Init(PsmTest::Device(), {BlitBegin, BlitEnd, ComputeBegin, ComputeEnd});
 	}
@@ -219,6 +235,7 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PsmTest::Skipped() = true;
 		return;
 	}
+	const auto taken_before = Scaler::GetStats().prewarm_taken;
 	for (const bool r32: {false, true}) {
 		id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
 		id<MTLTexture> depth = Make(r32 ? MTLPixelFormatR32Float : MTLPixelFormatDepth32Float, 480, 270, Drawn);
@@ -248,6 +265,14 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PSM_CHECK(after.temporal - before.temporal == 8);
 		PSM_CHECK(after.resets - before.resets == 1); // the first frame of a scaler only
 		PSM_CHECK(after.bytes > before.bytes);        // it is counted
+		// The memo's scaler (the first) was taken ready-made and gives the same picture (the checks above); the second
+		// (another depth format) was made here, and the memo now names it.
+		PSM_CHECK(after.prewarm_taken - taken_before == (PrewarmRun() ? 1u : 0u));
+		if (PrewarmRun()) {
+			ScalerMemo::Key now {};
+			PSM_CHECK(ScalerMemo::Load(std::getenv("NPS5_PSM_SCALER_MEMO"), now));
+			PSM_CHECK((now == FirstTemporalKey()) == !r32);
+		}
 	}
 }
 
