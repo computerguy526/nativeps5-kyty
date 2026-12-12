@@ -95,6 +95,8 @@ struct State {
 	// frame dumps
 	int         dump_left = 0, dump_index = 0;
 	DumpTimes   dump_times;
+	bool        dump_due   = false; // this present's picture is saved (decided once, in PresentTexture)
+	bool        dump_saved = false; // NPS5_PSM_DUMP_SHOWN: and was, from the window's picture
 	std::string dump_dir;
 	// NPS5_PSM_PASS_COMMIT
 	std::string pass_note;      // the open compute encoder's dispatch
@@ -491,6 +493,102 @@ void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
 	}
 }
 
+// NPS5_PSM_DUMP_SHOWN (0, a diagnostic): 1, the saved frames (KYTY_DUMP_FRAMES) are what the present pass drew into the
+// window's drawable, copied in the present's own command buffer after that pass: the picture the screen gets, not a
+// second read of the display buffer in a later command buffer of its own; 2, both (that second read as srcframe_*.bmp).
+// The window's drawables are then not framebuffer-only.
+int DumpShownMode() {
+	static const int mode = static_cast<int>(std::clamp<int64_t>(EnvInt("NPS5_PSM_DUMP_SHOWN", 0), 0, 2));
+	return mode;
+}
+
+namespace {
+// A w x h BGRA8 texture `source` is drawn into (scaled) with the present shader, read back once `cb` completes.
+id<MTLTexture> EncodeDumpCopy(id<MTLCommandBuffer> cb, id<MTLTexture> source, uint32_t w, uint32_t h, bool as_shown) {
+	MTLTextureDescriptor* desc =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:w
+	                                                      height:h
+	                                                   mipmapped:NO];
+	desc.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	desc.storageMode = MTLStorageModeShared;
+	id<MTLTexture> small = [g.device newTextureWithDescriptor:desc];
+	if (small == nil || g.present_pipeline == nil) {
+		return nil;
+	}
+	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = small;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+	if (as_shown) {
+		[enc setRenderPipelineState:g.present_pipeline]; // the window's picture is shown as it is
+	} else {
+		SetPresentPipeline(enc);
+	}
+	[enc setFragmentTexture:source atIndex:0];
+	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
+	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[enc endEncoding];
+	return small;
+}
+
+// Once `cb` completes: `small` as a top-down BGRA BMP <path>/<name>, and the [kyty-dump] line.
+void SaveDumpWhenDone(id<MTLCommandBuffer> cb, id<MTLTexture> small, uint32_t w, uint32_t h, std::string path,
+                      std::string name, uint64_t present) {
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+		[small getBytes:pixels.data()
+		    bytesPerRow:w * 4
+		     fromRegion:MTLRegionMake2D(0, 0, w, h)
+		    mipmapLevel:0];
+		uint64_t sum = 0;
+		for (size_t i = 0; i < pixels.size(); i += 4) {
+			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
+		}
+		uint8_t header[54] {};
+		const uint32_t size = 54 + w * h * 4;
+		header[0] = 'B';
+		header[1] = 'M';
+		std::memcpy(header + 2, &size, 4);
+		const uint32_t offset = 54, dib = 40, bpp_planes = 1u | (32u << 16u);
+		const int32_t  width = static_cast<int32_t>(w), height = -static_cast<int32_t>(h);
+		std::memcpy(header + 10, &offset, 4);
+		std::memcpy(header + 14, &dib, 4);
+		std::memcpy(header + 18, &width, 4);
+		std::memcpy(header + 22, &height, 4);
+		std::memcpy(header + 26, &bpp_planes, 4);
+		const std::string file = path + "/" + name;
+		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
+			std::fwrite(header, 1, sizeof(header), out);
+			std::fwrite(pixels.data(), 1, pixels.size(), out);
+			std::fclose(out);
+		}
+		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name.c_str(),
+		             static_cast<unsigned long long>(present), w, h,
+		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
+	}];
+}
+
+// NPS5_PSM_DUMP_SHOWN: in the present's command buffer, right after the present pass drew `shown` (the drawable).
+void DumpShown(id<MTLTexture> shown) {
+	g.dump_saved = false;
+	if (DumpShownMode() == 0 || !g.dump_due || shown == nil) {
+		return;
+	}
+	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
+	const uint32_t    w = full ? static_cast<uint32_t>(shown.width) : 960u, h = full ? static_cast<uint32_t>(shown.height) : 540u;
+	id<MTLTexture>    small = EncodeDumpCopy(CommandBuffer(), shown, w, h, true);
+	if (small == nil) {
+		return;
+	}
+	char name[64];
+	std::snprintf(name, sizeof(name), "frame_%03d.bmp", g.dump_index);
+	SaveDumpWhenDone(CommandBuffer(), small, w, h, g.dump_dir, name, g.presents);
+	g.dump_saved = true;
+}
+} // namespace
+
 // 960x540 top-down BGRA BMP of `source` (read back through a scaled copy); NPS5_PSM_DUMP_FULL=1: of its own size (33 MB
 // a picture at 4K).
 void DumpFrame(id<MTLTexture> source) {
@@ -518,80 +616,35 @@ void DumpFrame(id<MTLTexture> source) {
 		return;
 	}
 	if (!captured) {
-		if (g.dump_left <= 0 || !g.dump_times.Due(g.presents, CACurrentMediaTime())) {
+		if (!g.dump_due || (DumpShownMode() == 1 && g.dump_saved)) {
+			if (g.dump_due && DumpShownMode() == 1) {
+				SurfLogDumped();
+				g.dump_index++;
+				g.dump_left--;
+			}
 			return;
 		}
 	}
 	static const bool full_word = EnvBool("NPS5_PSM_DUMP_FULL", false);
 	const bool        full      = full_word || captured;
 	const uint32_t    w = full ? static_cast<uint32_t>(source.width) : 960u, h = full ? static_cast<uint32_t>(source.height) : 540u;
-	MTLTextureDescriptor* desc =
-	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-	                                                       width:w
-	                                                      height:h
-	                                                   mipmapped:NO];
-	desc.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-	desc.storageMode = MTLStorageModeShared;
-	id<MTLTexture> small = [g.device newTextureWithDescriptor:desc];
-	if (small == nil || g.present_pipeline == nil) {
+	id<MTLCommandBuffer> cb    = [g.queue commandBuffer];
+	id<MTLTexture>       small = EncodeDumpCopy(cb, source, w, h, false);
+	if (small == nil) {
 		return;
 	}
-	id<MTLCommandBuffer>     cb   = [g.queue commandBuffer];
-	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-	pass.colorAttachments[0].texture     = small;
-	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
-	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-	SetPresentPipeline(enc);
-	[enc setFragmentTexture:source atIndex:0];
-	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
-	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-	[enc endEncoding];
 	SurfLogDumped();
-	const int      index   = captured ? capture.Number() : g.dump_index++;
-	const uint64_t present = g.presents;
-	std::string    path    = g.dump_dir;
+	const int index = captured ? capture.Number() : g.dump_index++;
 	if (!captured) {
 		g.dump_left--;
 	}
-	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
-		[small getBytes:pixels.data()
-		    bytesPerRow:w * 4
-		     fromRegion:MTLRegionMake2D(0, 0, w, h)
-		    mipmapLevel:0];
-		uint64_t sum = 0;
-		for (size_t i = 0; i < pixels.size(); i += 4) {
-			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
-		}
-		char name[64];
-		if (captured) {
-			std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(present));
-		} else {
-			std::snprintf(name, sizeof(name), "frame_%03d.bmp", index);
-		}
-		uint8_t header[54] {};
-		const uint32_t size = 54 + w * h * 4;
-		header[0] = 'B';
-		header[1] = 'M';
-		std::memcpy(header + 2, &size, 4);
-		const uint32_t offset = 54, dib = 40, bpp_planes = 1u | (32u << 16u);
-		const int32_t  width = static_cast<int32_t>(w), height = -static_cast<int32_t>(h);
-		std::memcpy(header + 10, &offset, 4);
-		std::memcpy(header + 14, &dib, 4);
-		std::memcpy(header + 18, &width, 4);
-		std::memcpy(header + 22, &height, 4);
-		std::memcpy(header + 26, &bpp_planes, 4);
-		const std::string file = path + "/" + name;
-		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
-			std::fwrite(header, 1, sizeof(header), out);
-			std::fwrite(pixels.data(), 1, pixels.size(), out);
-			std::fclose(out);
-		}
-		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name,
-		             static_cast<unsigned long long>(present), w, h,
-		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
-	}];
+	char name[64];
+	if (captured) {
+		std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(g.presents));
+	} else {
+		std::snprintf(name, sizeof(name), shown_too || DumpShownMode() != 0 ? "srcframe_%03d.bmp" : "frame_%03d.bmp", index);
+	}
+	SaveDumpWhenDone(cb, small, w, h, g.dump_dir, name, g.presents);
 	if (Guard::WatchSide(cb, "frame dump")) {
 		[cb commit];
 	}
@@ -835,7 +888,7 @@ void SetLayer(CAMetalLayer* layer) {
 	if (layer != nil) {
 		layer.device             = g.device;
 		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
-		layer.framebufferOnly    = YES;
+		layer.framebufferOnly    = DumpShownMode() == 0; // NPS5_PSM_DUMP_SHOWN reads the drawable
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
 		// Paced: one on the screen, one waiting for its place, one to draw into.
 		const bool paced = PacingOwn() || (PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0));
@@ -1192,6 +1245,8 @@ void PresentTexture(id<MTLTexture> texture) {
 		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
 	}
 	Cache::FollowScene();
+	g.dump_due   = texture != nil && g.dump_left > 0 && g.dump_times.Due(g.presents, CACurrentMediaTime());
+	g.dump_saved = false;
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {
 			EndEncoders();
@@ -1234,6 +1289,7 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderEnd(enc);
 				}
 				[enc endEncoding];
+				DumpShown(drawable.texture);
 				const double interval = PaceInterval();
 				PaceLayer(g.layer, interval);
 				Present(drawable, interval);
