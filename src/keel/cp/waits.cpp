@@ -104,10 +104,15 @@ void FrontValues::NoteWrite(uint64_t begin, uint64_t end, const void* bytes, uin
 		v.known = true;
 	}
 	if (m_v.size() >= 64) {
-		m_v.erase(m_v.begin());
-		V lost;
-		lost.begin = 0; lost.end = UINT64_MAX; // an unknown older write over every byte
-		m_v.insert(m_v.begin(), lost);
+		// The oldest real value folds into one "unknown older write over every byte" entry at the front (kept once: erasing
+		// the front each time removed that entry, not a value, and the list grew by one per write).
+		const bool has_lost = m_v.front().begin == 0 && m_v.front().end == UINT64_MAX && !m_v.front().known;
+		m_v.erase(m_v.begin() + (has_lost ? 1 : 0));
+		if (!has_lost) {
+			V lost;
+			lost.begin = 0; lost.end = UINT64_MAX;
+			m_v.insert(m_v.begin(), lost);
+		}
 	}
 	m_v.push_back(v);
 }

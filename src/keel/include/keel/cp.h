@@ -41,7 +41,7 @@ struct Config {
 	uint32_t lead_max_ms           = 0;      // KYTY_CP_LEAD_MAX_MS
 	uint32_t predication_no_drain  = 0;      // KYTY_PREDICATION_NO_DRAIN (SAROS: 2)
 	uint32_t gds_eop_mode          = 0;      // KYTY_GDS_EOP_MODE (0 = now, 1 = defer)
-	uint32_t lod_stats_mode        = 0;      // KYTY_LOD_STATS_MODE (0 = off, 1 = gpu)
+	uint32_t lod_stats_mode        = 1;      // KYTY_LOD_STATS_MODE (1 = gpu, the default as in Kyty; 0 = any other mode: zero fill)
 	bool     indirect_gpu_args     = false;  // KYTY_INDIRECT_GPU_ARGS
 	bool     native_indirect       = false;  // KYTY_NATIVE_INDIRECT
 	bool     indirect_runs         = false;  // KYTY_INDIRECT_RUNS

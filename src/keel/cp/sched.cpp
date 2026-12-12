@@ -259,7 +259,10 @@ void Scheduler::PostSync(void (*fn)(void*), void* arg) {
 }
 
 void Scheduler::NotifyProgress() {
-	if (!m_has_blocked.exchange(false, std::memory_order_acq_rel)) return; // cheap when nothing is blocked
+	// The epoch first: a slice running now (its queue not yet marked blocked, so the exchange below finds nothing) sees it moved
+	// and is retried instead of parking up to blocked_wait_ms on a wake that already happened.
+	m_notify_epoch.fetch_add(1, std::memory_order_seq_cst);
+	if (!m_has_blocked.exchange(false, std::memory_order_seq_cst)) return; // cheap when nothing is blocked
 	m_stats.progress_wakeups.fetch_add(1, std::memory_order_relaxed);
 	{
 		LockGuard g(m_lock);
@@ -453,6 +456,7 @@ void Scheduler::RecorderMain() {
 		}
 
 		SliceResult r;
+		const uint64_t epoch = m_notify_epoch.load(std::memory_order_seq_cst);
 		{
 			SignpostScope sp(Sp::Slice, submission.queue, submission.sequence);
 			m_stats.slices.fetch_add(1, std::memory_order_relaxed);
@@ -472,8 +476,11 @@ void Scheduler::RecorderMain() {
 				m_stats.slice_yield.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				m_stats.slice_blocked.fetch_add(1, std::memory_order_relaxed);
-				submission.blocked = true;
-				m_has_blocked.store(true, std::memory_order_release);
+				m_has_blocked.store(true, std::memory_order_seq_cst);
+				// A NotifyProgress during the slice (a label completed after the wait read its word) found no blocked queue to
+				// wake: leave this one runnable so the next pick retries it.
+				submission.blocked = m_notify_epoch.load(std::memory_order_seq_cst) == epoch;
+				if (!submission.blocked) m_stats.progress_wakeups.fetch_add(1, std::memory_order_relaxed);
 			}
 			const uint32_t qi = submission.queue;
 			m_queues[qi].push_front(std::move(submission));

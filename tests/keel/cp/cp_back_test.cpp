@@ -204,6 +204,25 @@ void TestIndirectAndInstances() {
 	r.st.calls.clear();
 	b.Execute(OpBuf::Make(OpKind::DrawIndirectMulti, m).View(), WithRegs(&g_regs));
 	CHECK_EQ(CountCalls(r.st, "draw_auto"), size_t {2});
+	// KYTY_INDIRECT_RUNS run of 3 DRAW_INDIRECT packets (records 3) that the renderer declines: the CPU path draws all three
+	// consecutive records (keelreview 12-13: only the first was drawn), and the instance count is the last record's.
+	uint32_t run[12] = {3, 1, 0, 0, 4, 2, 0, 0, 5, 6, 0, 0};
+	Fake::Wr(0x34000, run, sizeof(run));
+	DrawIndirectOp ru; ru.args_base = 0x34000; ru.max_count_or_count = 3; ru.stride = 16;
+	r.st.calls.clear();
+	b.Execute(OpBuf::Make(OpKind::DrawIndirect, ru).View(), WithRegs(&g_regs));
+	CHECK_EQ(CountCalls(r.st, "draw_indirect a=34000 s=16 m=3"), size_t {1});
+	CHECK_EQ(CountCalls(r.st, "draw_auto"), size_t {3});
+	CHECK_EQ(CountCalls(r.st, "draw_auto id=1 v=3 i=1"), size_t {1});
+	CHECK_EQ(CountCalls(r.st, "draw_auto id=1 v=4 i=2"), size_t {1});
+	CHECK_EQ(CountCalls(r.st, "draw_auto id=1 v=5 i=6"), size_t {1});
+	CHECK_EQ(b.InstancesKnown(), 6u);
+	// a single packet (records 0) still draws one record
+	r.st.calls.clear();
+	DrawIndirectOp one; one.args_base = 0x34000; one.data_offset = 16;
+	b.Execute(OpBuf::Make(OpKind::DrawIndirect, one).View(), WithRegs(&g_regs));
+	CHECK_EQ(CountCalls(r.st, "draw_auto"), size_t {1});
+	CHECK_EQ(CountCalls(r.st, "draw_auto id=1 v=4 i=2"), size_t {1});
 }
 
 void TestEndOfPipeSchedules() {

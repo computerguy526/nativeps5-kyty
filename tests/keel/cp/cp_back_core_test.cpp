@@ -110,6 +110,17 @@ void TestFlips(Fake::Schedule s) {
 	bool wrote = false, flipped = false, intr = false;
 	for (auto& e : r.st.events) { wrote |= e.rfind("write 5300", 0) == 0; flipped |= e.rfind("flip_complete", 0) == 0; intr |= e == "interrupt 33 0"; }
 	CHECK(wrote && flipped && intr);
+	// round 3: a deferred flip label retires the journal value under its word too (WRITE_DATA 0, flip label 7, wait == 7)
+	r.st.write_data_ok = true;
+	uint32_t zero = 0; WriteDataOp wd; wd.dst = 0x5500; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &zero, 4));
+	f.variant = static_cast<uint32_t>(FlipVariant::Label); f.dst = 0x5500; f.value = 7;
+	r.Run(OpBuf::Make(OpKind::Flip, f));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5500, 4), uint64_t {7});
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5500, 7)).View(), E());
+	CHECK(!res.result.suspended);
+	r.st.write_data_ok = false;
 }
 
 void TestPredicationCondBranch(Fake::Schedule s) {
@@ -169,6 +180,37 @@ std::string RunStream(Fake::Schedule s) {
 }
 } // namespace
 
+
+// keelreview 12-13: a GPU-timeline WRITE_DATA leaves its value in the wait journal; a later end-of-pipe label over the same word
+// must retire that value, or a WAIT_REG_MEM after the label completed reads the journal's old value and never passes.
+void TestJournalLabelOver(Fake::Schedule s) {
+	Rig r(s);
+	r.st.write_data_ok = true; // the renderer takes WRITE_DATA onto the GPU timeline (fake: memory untouched)
+	r.back->BeginSubmission();
+	uint32_t zero = 0; WriteDataOp wd; wd.dst = 0x5300; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &zero, 4));
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5300, 1, 0)));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5300, 4), uint64_t {1});
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5300, 1)).View(), E());
+	CHECK(!res.result.suspended);
+	res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5300, 0)).View(), E());
+	CHECK(res.result.suspended);
+}
+
+// Review round 2: a WRITE_DATA journaled AFTER the label (newer than it) is still the answer once the label completed.
+void TestJournalNewerThanLabel(Fake::Schedule s) {
+	Rig r(s);
+	r.st.write_data_ok = true;
+	r.back->BeginSubmission();
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5400, 1, 0)));
+	uint32_t two = 2; WriteDataOp wd; wd.dst = 0x5400; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &two, 4));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5400, 2)).View(), E());
+	CHECK(!res.result.suspended);
+}
+
 int main() {
 	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
 		TestSplitLabelVisibility(s);
@@ -176,6 +218,8 @@ int main() {
 		TestWriteDataBehindLabel(s);
 		TestFlips(s);
 		TestPredicationCondBranch(s);
+		TestJournalLabelOver(s);
+		TestJournalNewerThanLabel(s);
 	}
 	const std::string a = RunStream(Fake::Schedule::Immediate);
 	CHECK(a.find("wait suspended") == std::string::npos);

@@ -28,6 +28,12 @@ struct Image {
 
 	// Makes [base, base+size) addressable (guest view = base + bias). false: address occupied.
 	bool Ensure(uint64_t base, uint64_t size, uint64_t* newly) {
+		if (size == 0) {
+			return true;
+		}
+		if (base + size < base || base + size + kPage - 1 < base + size) {
+			return false; // a range past the top of the address space (a corrupt record): wrapped, it mapped nothing and was "fine"
+		}
 		uint64_t s = base & ~(kPage - 1), e = (base + size + kPage - 1) & ~(kPage - 1);
 		if (e <= s) {
 			return true;
@@ -58,6 +64,29 @@ struct Image {
 				*newly += gap_end - cur;
 			}
 			cur = gap_end;
+		}
+		return true;
+	}
+	// Every byte of [base, base+size) is in the image (mapped by a Register / Mem / Submit record before).
+	bool Covers(uint64_t base, uint64_t size) const {
+		if (size == 0) {
+			return true;
+		}
+		if (base + size < base) {
+			return false;
+		}
+		uint64_t cur = base;
+		const uint64_t end = base + size;
+		while (cur < end) {
+			auto it = mapped.upper_bound(cur);
+			if (it == mapped.begin()) {
+				return false;
+			}
+			--it;
+			if (it->second <= cur) {
+				return false;
+			}
+			cur = it->second;
 		}
 		return true;
 	}
@@ -387,6 +416,18 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				stats->Problem("submit record is cut");
 				break;
 			}
+			if (nbytes != 0 && static_cast<uint64_t>(dw) * 4u > nbytes) {
+				// the words the library would parse run past the bytes the record holds (a corrupt record); a record with no
+				// words at all is a counts-only submit (the recorder could not read them) and replays as recorded
+				stats->Problem("submit record holds fewer words than its dw_num");
+				break;
+			}
+			if (nbytes == 0 && dw != 0 && !rp.image.Covers(addr, static_cast<uint64_t>(dw) * 4u)) {
+				// a counts-only submit (the recorder could not read its words) replays only over memory earlier records put
+				// there; elsewhere the library would parse unmapped memory: skipped and counted (not a mismatch)
+				++stats->submits_unmapped;
+				break;
+			}
 			if (nbytes != 0 && !rp.Mem(addr, words, nbytes, false)) {
 				break;
 			}
@@ -499,9 +540,9 @@ std::string FormatStats(const ReplayStats& s) {
 	std::snprintf(t, sizeof(t),
 	              "records %" PRIu64 ", calls %" PRIu64 " (skipped duplicate submits %" PRIu64 ", skipped calls %" PRIu64 "), submits %" PRIu64 " (%" PRIu64
 	              " words), faults %" PRIu64 ", frames %" PRIu64 ", mem %" PRIu64
-	              " bytes, mismatches %" PRIu64 "%s\n",
+	              " bytes, mismatches %" PRIu64 "%s%s\n",
 	              s.records, s.calls, s.calls_skipped_submit, s.calls_skipped, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
-	              s.mismatches, s.truncated ? ", TRUNCATED" : "");
+	              s.mismatches, s.truncated ? ", TRUNCATED" : "", s.submits_unmapped != 0 ? ", counts-only submits over unmapped memory skipped" : "");
 	out += t;
 	std::snprintf(t, sizeof(t),
 	              "host callbacks: log %" PRIu64 " add %" PRIu64 " del %" PRIu64 " deliver %" PRIu64

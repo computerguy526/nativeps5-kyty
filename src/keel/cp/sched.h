@@ -207,6 +207,7 @@ private:
 	uint64_t m_progress      = 0;                              // recorder writes, CanGoOn reads (recorder)
 	bool     m_processing = false, m_accepting = true, m_stopping = false; // (L)
 	std::atomic<bool> m_has_blocked {false};
+	std::atomic<uint64_t> m_notify_epoch {0}; // NotifyProgress calls: a slice that saw one arrive while it ran is retried, not parked
 	bool     m_graphics_done = true;                           // (submit lock)
 	std::atomic<int> m_done_num {0};
 	bool     m_stopped = false;

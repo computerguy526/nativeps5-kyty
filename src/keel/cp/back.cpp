@@ -491,8 +491,9 @@ void Back::DrawIndirect(const OpView& v, const Env& env, bool multi) {
 			return;
 		}
 	}
-	// CPU path: one record, or every record of a multi draw
-	uint32_t n = multi ? op.max_count_or_count : 1u;
+	// CPU path: every record of a KYTY_INDIRECT_RUNS run (records consecutive packets; Kyty ExecDrawIndirect run_records), or every
+	// record of a multi draw. A run drawn as its first record only lost the other packets' draws when the renderer declined it.
+	uint32_t n = records;
 	if (multi && op.count_addr != 0) n = std::min(ReadGuestForCp<uint32_t>(op.count_addr), op.max_count_or_count);
 	for (uint32_t i = 0; i < n; i++) CpuIndirectOne(op, env, args + static_cast<uint64_t>(i) * stride);
 }

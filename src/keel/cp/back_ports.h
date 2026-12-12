@@ -39,6 +39,8 @@ public:
 	Deps AsDeps() noexcept { return {this, this, this}; }
 	labels::Engine& Engine() noexcept { return m_engine; } // callers on a second thread hold Mu()
 	std::mutex&     Mu() noexcept { return m_mu; }
+	// A label recorded over [addr, addr+size): the wait-journal values under it are older than it (caller holds Mu()).
+	void RetireJournalLocked(uint64_t addr, uint64_t size) { m_journal.Forget(addr, size); }
 	[[nodiscard]] uint64_t Completions() const noexcept { return m_completions.load(std::memory_order_relaxed); }
 	class Keel::Cp::Flip& FlipPart() noexcept { return m_flip; }
 

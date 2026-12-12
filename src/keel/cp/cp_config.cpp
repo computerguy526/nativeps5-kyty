@@ -14,7 +14,10 @@ uint32_t U(const char* (*get)(const char*), const char* n, uint32_t def) {
 bool B(const char* (*get)(const char*), const char* n, bool def) {
 	const char* v = get(n);
 	if (v == nullptr || *v == 0) return def;
-	return !(v[0] == '0' || v[0] == 'n' || v[0] == 'f');
+	// Off: 0, n/no, f/false, off (any case). "off" used to read as on (only the first letter was looked at).
+	if (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F') return false;
+	if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+	return true;
 }
 const char* GetEnv(const char* n) { return std::getenv(n); }
 } // namespace
@@ -48,7 +51,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	const char* gds       = get("KYTY_GDS_EOP_MODE");
 	c.gds_eop_mode        = gds != nullptr && std::strcmp(gds, "defer") == 0 ? 1u : 0u;
 	const char* lod       = get("KYTY_LOD_STATS_MODE");
-	c.lod_stats_mode      = lod != nullptr && std::strcmp(lod, "gpu") == 0 ? 1u : 0u;
+	c.lod_stats_mode      = lod == nullptr || *lod == 0 || std::strcmp(lod, "gpu") == 0 ? 1u : 0u; // Kyty LodStatsCounter::Enabled: unset = gpu
 	c.indirect_gpu_args   = B(get, "KYTY_INDIRECT_GPU_ARGS", c.indirect_gpu_args);
 	c.native_indirect     = B(get, "KYTY_NATIVE_INDIRECT", c.native_indirect);
 	c.indirect_runs       = B(get, "KYTY_INDIRECT_RUNS", c.indirect_runs);
