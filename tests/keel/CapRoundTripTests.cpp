@@ -202,8 +202,11 @@ int main() {
 	CHECK(IsDuplicateSubmitExport("x", "AgcDriverSubmitDcb"));
 	CHECK(!IsDuplicateSubmitExport("x", "AgcDriverSubmitFlip"));
 	CHECK(!IsDuplicateSubmitExport("", ""));
+	CHECK(!SkipAllCallsFromEnv(nullptr) && !SkipAllCallsFromEnv("") && !SkipAllCallsFromEnv("0"));
+	CHECK(SkipAllCallsFromEnv("1") && SkipAllCallsFromEnv("yes") && SkipAllCallsFromEnv("00"));
 	{
 		ReplayStats z;
+		CHECK(z.calls_skipped == 0);
 		CHECK(z.calls_skipped_submit == 0);
 	}
 	// ---- the register-level call helper ----
@@ -337,6 +340,19 @@ int main() {
 		stop.stop_on_error = true;
 		CHECK(Replay(in2, &real, stop, &st2) == 1);
 		CHECK(st2.records < st.records);
+	}
+
+	// ---- KEEL_REPLAY_SKIP_CALLS: every Call record is skipped and counted, the rest replays ----
+	{
+		auto real = Fake::Api();
+		Reader in;
+		CHECK(in.LoadMemory(A));
+		setenv("KEEL_REPLAY_SKIP_CALLS", "1", 1);
+		ReplayStats st;
+		Replay(in, &real, {}, &st);
+		unsetenv("KEEL_REPLAY_SKIP_CALLS");
+		CHECK(st.calls == 0 && st.calls_skipped == 5 && st.submits == 2 && st.frames == 2);
+		CHECK(FormatStats(st).find("skipped calls 5") != std::string::npos);
 	}
 
 	// ---- a truncated capture replays its prefix and says so ----

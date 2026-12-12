@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "keel/cap/capReplay.h"
 
+#include <cstdlib>
+
 #include "keel/cap/capRecorder.h"
 #include "keel/cap/rangeTable.h"
 
@@ -186,6 +188,10 @@ void Expect(ReplayStats* st, const char* what, int64_t recorded, int64_t got) {
 }
 
 } // namespace
+
+bool SkipAllCallsFromEnv(const char* v) {
+	return v != nullptr && v[0] != 0 && !(v[0] == '0' && v[1] == 0);
+}
 
 bool IsDuplicateSubmitExport(const std::string& nid, const std::string& fn) {
 	return nid == "AhGvpITrf4M" || nid == "UglJIZjGssM" || nid == "gSRnr79F8tQ" ||
@@ -375,6 +381,11 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				stats->Problem("call of export " + std::to_string(idx) + " has no entry");
 				break;
 			}
+			if (SkipAllCallsFromEnv(std::getenv("KEEL_REPLAY_SKIP_CALLS"))) {
+				// parity replay: only the Submit/Mem/Register/... records drive the library
+				++stats->calls_skipped;
+				break;
+			}
 			if (IsDuplicateSubmitExport(rp.nids[idx], rp.fns[idx])) {
 				// the capture also holds a SubmitDcb/SubmitAcb record for this call, with the packet
 				// words; a Call record has only registers, so its Packet pointer points at nothing
@@ -441,10 +452,10 @@ std::string FormatStats(const ReplayStats& s) {
 		}
 	}
 	std::snprintf(t, sizeof(t),
-	              "records %" PRIu64 ", calls %" PRIu64 " (skipped duplicate submits %" PRIu64 "), submits %" PRIu64 " (%" PRIu64
+	              "records %" PRIu64 ", calls %" PRIu64 " (skipped duplicate submits %" PRIu64 ", skipped calls %" PRIu64 "), submits %" PRIu64 " (%" PRIu64
 	              " words), faults %" PRIu64 ", frames %" PRIu64 ", mem %" PRIu64
 	              " bytes, mismatches %" PRIu64 "%s\n",
-	              s.records, s.calls, s.calls_skipped_submit, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
+	              s.records, s.calls, s.calls_skipped_submit, s.calls_skipped, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
 	              s.mismatches, s.truncated ? ", TRUNCATED" : "");
 	out += t;
 	std::snprintf(t, sizeof(t),

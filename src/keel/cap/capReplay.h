@@ -32,6 +32,7 @@ struct ReplayStats {
 	uint64_t records = 0, by_kind[32] = {};
 	uint64_t calls = 0, submits = 0, submit_words = 0, mem_bytes = 0, faults = 0, frames = 0;
 	uint64_t mapped_bytes = 0;
+	uint64_t calls_skipped = 0;        // all Call records, when KEEL_REPLAY_SKIP_CALLS is set
 	uint64_t calls_skipped_submit = 0; // Call records of AgcDriverSubmitDcb/Acb (the Submit records replay them)
 	uint64_t cb_log = 0, cb_add = 0, cb_del = 0, cb_deliver = 0, cb_query = 0, cb_protect = 0,
 	         cb_call_guest = 0, cb_call_guest_unknown = 0, cb_exit = 0, cb_main = 0;
@@ -46,6 +47,9 @@ struct ReplayStats {
 		}
 	}
 };
+
+// KEEL_REPLAY_SKIP_CALLS value: set and neither empty nor "0" skips every Call record.
+bool SkipAllCallsFromEnv(const char* v);
 
 // True for the exports whose Call records duplicate a SubmitDcb/SubmitAcb record.
 bool IsDuplicateSubmitExport(const std::string& nid, const std::string& fn);
