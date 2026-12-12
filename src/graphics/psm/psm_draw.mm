@@ -2450,14 +2450,26 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	if (pixel_module != nullptr) {
 		d.pixel_slot.pass = active.serial;
 	}
-	const auto note = [](const StageBindings& bindings) {
+	// NPS5_PSM_PASSWRITE_LOG=n (off): n lines, from frame NPS5_PSM_PASSWRITE_FRAME on, naming the draws that mark their pass
+	// as writing memory (the next passes' vertex stage then waits for it): stage, shader hash, which flag and why.
+	const auto note = [&](const StageBindings& bindings, char stage, const ShaderModule* module, uint64_t hash) {
 		if (bindings.writes_memory || bindings.unknown_access) {
 			Sync::NotePassWritesMemory();
+			static int64_t       left  = EnvInt("NPS5_PSM_PASSWRITE_LOG", 0);
+			static const int64_t first = EnvInt("NPS5_PSM_PASSWRITE_FRAME", 0);
+			if (left > 0 && static_cast<int64_t>(d.frame) >= first) [[unlikely]] {
+				left--;
+				PSM_LOG("passwrite f%llu p%llu %cs %016llx wm %d (refl %d) ua %d bda %d addr %d", static_cast<unsigned long long>(d.frame),
+				        static_cast<unsigned long long>(active.serial), stage, static_cast<unsigned long long>(hash),
+				        bindings.writes_memory ? 1 : 0, module != nullptr && module->refl.writes_memory ? 1 : 0,
+				        bindings.unknown_access ? 1 : 0, (stage == 'v' ? vertex : pixel)->info.info.bda_writes ? 1 : 0,
+				        (stage == 'v' ? vertex : pixel)->info.has_address_writes ? 1 : 0);
+			}
 		}
 	};
-	note(vertex_bind);
+	note(vertex_bind, 'v', vertex_module, vertex->info.shader_hash);
 	if (pixel_module != nullptr) {
-		note(pixel_bind);
+		note(pixel_bind, 'p', pixel_module, pixel->info.shader_hash);
 	}
 	if (vertex_bind.reads_images) {
 		Sync::NoteVertexReadsImages();
