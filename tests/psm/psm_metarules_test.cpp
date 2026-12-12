@@ -46,6 +46,9 @@ PSM_TEST(proven_fill_takes_colour_images_wholly_inside) {
 	fresh.gpu_written = false; // never drawn: nothing kept to be stale
 	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, fresh));
 	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0, lum));
+	FillImage now = lum;
+	now.written_this_frame = true; // may be written after the fill in submission order: kept
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, now));
 }
 
 PSM_TEST_MAIN()

@@ -1175,11 +1175,14 @@ PSM_TEST(a_proven_fill_over_a_small_image_is_its_memory) {
 	PSM_EQ(NoteProvenFill(d.address - 0x40000, 0x100000), 0u); // off: nothing
 	PSM_CHECK(AcquireTarget(d) == target && GetTextureStats().uploads == uploads);
 	setenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES", "1", 1);
+	PSM_EQ(NoteProvenFill(d.address - 0x40000, 0x100000), 0u); // written in this frame: kept (may come after the fill)
+	TextureFrameEnd();
+	const auto uploads_next = GetTextureStats().uploads;
 	PSM_EQ(NoteProvenFill(d.address + 0x1000, 0x100000), 0u); // not wholly inside: kept
 	PSM_EQ(NoteProvenFill(d.address - 0x40000, 0x100000), 1u);
 	bool fresh = true;
 	PSM_CHECK(AcquireTarget(d, &fresh) == target && !fresh);
-	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	PSM_EQ(GetTextureStats().uploads, uploads_next + 1);
 	const auto texels = ReadTexture(target, 4);
 	g_gpu_write       = 0;
 	PSM_EQ(texels[0], 0x00);
