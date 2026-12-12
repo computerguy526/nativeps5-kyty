@@ -13,6 +13,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "keel/cp/bundle.h"
 #include "keel/cp/front.h"
 #include "keel/cp/shadow.h"
 
@@ -91,9 +92,24 @@ struct Glue {
 };
 Glue g_glue;
 
+// KYTY_BUNDLE_COMPACT: the front asks this at every direct dispatch (Kyty CommandProcessor::DispatchDirect); a match becomes a
+// BundleCompact op that Back executes on the CPU. The code bytes are read through the ports of the live runtime.
+bundle::KernelMatcher g_bundle_kernels;
+bool IsBundleKernel(uint64_t cs_code_addr) {
+	const glue::Runtime* rt = g_glue.rt;
+	if (rt == nullptr || rt->ports == nullptr) return false;
+	bool first = false;
+	const bool match = g_bundle_kernels.Is(cs_code_addr, rt->ports->copy_out, &first);
+	if (first) std::fprintf(stderr, "[keel-cp] bundle compaction kernel at 0x%010llx: CPU stand-in on\n", static_cast<unsigned long long>(cs_code_addr));
+	return match;
+}
+
 FrontConfig MakeConfig(const glue::Runtime& rt) {
 	FrontConfig c;
-	if (rt.config != nullptr) { c.indirect_runs = true; } // the live profiles: KYTY_INDIRECT_RUNS default on
+	if (rt.config != nullptr) {
+		c.indirect_runs = true; // the live profiles: KYTY_INDIRECT_RUNS default on
+		if (rt.config->bundle_compact) c.is_bundle_kernel = &IsBundleKernel;
+	}
 	return c;
 }
 

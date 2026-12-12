@@ -84,6 +84,7 @@ struct Options {
 	bool     occlusion_always_visible = true; // EVENT_WRITE 0x39 without a renderer query path: publish "visible"
 	bool     lod_stats_gpu    = false;
 	bool     bundle_compact   = false;
+	bool     indirect_threads = true;  // KEEL_CP_INDIRECT_THREADS: DISPATCH_INDIRECT with thread counts -> CP read + direct dispatch
 	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
 	bool     flush_ask        = false; // KEEL_CP_FLUSH_ASK: an optional submit asks Renderer::slice_end (psm's hold / dry rule), as Kyty's
 	                                   // BufferFlush does (CommandScheduler::Flush under psm); off: it commits (Renderer::flush)
@@ -107,7 +108,7 @@ inline constexpr uint32_t kDrawPacketKeeps = 0xffu, kDrawPacketLabel = 93u;
 	switch (k) {
 		case OpKind::DrawIndex: case OpKind::DrawAuto: case OpKind::WaitRegMem: case OpKind::EventWrite:
 		case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd: case OpKind::LockstepRead:
-		case OpKind::BundleCompact: case OpKind::Count:
+		case OpKind::Count:
 			return kDrawPacketKeeps;
 		case OpKind::EndOfPipe: case OpKind::ReleaseMem: return kDrawPacketLabel;
 		default: return 32u + static_cast<uint32_t>(k);
@@ -240,6 +241,7 @@ private:
 	void    ReferenceClock(const ReferenceClockOp&);
 	void    DmaData(const DmaDataOp&);
 	void    LodStats(const LodStatsOp&);
+	void    BundleCompact(const BundleCompactOp&); // KYTY_BUNDLE_COMPACT: the compaction kernel's dispatch, done by the CPU
 	void    AfterDraw(bool dispatch, const Env&, Outcome&);
 	bool    PassOpen() const noexcept;
 
@@ -257,6 +259,7 @@ private:
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;
+	uint32_t        m_bundle_lines = 0; // log lines printed by BundleCompact (at most 16 a run)
 	const StreamLink* m_link = nullptr;
 	void (*m_flush_hook)(void*) = nullptr; void* m_flush_hook_ctx = nullptr;
 	void NoteFlushed() noexcept { if (m_flush_hook != nullptr) m_flush_hook(m_flush_hook_ctx); }

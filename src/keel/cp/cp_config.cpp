@@ -62,6 +62,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.flip_hooks          = B(get, "KEEL_CP_FLIP_HOOKS", c.flip_hooks);
 	c.host_threads        = B(get, "KEEL_CP_HOST_THREADS", c.host_threads);
 	c.wait_now            = B(get, "KEEL_CP_WAIT_NOW", c.wait_now);
+	c.indirect_threads    = B(get, "KEEL_CP_INDIRECT_THREADS", c.indirect_threads);
 	const char* bp        = get("KEEL_CP_BAD_PACKET");
 	c.bad_packet_exit     = bp != nullptr && std::strcmp(bp, "exit") == 0;
 	c.bad_max             = U(get, "KEEL_CP_BAD_MAX", c.bad_max);

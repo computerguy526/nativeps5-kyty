@@ -78,7 +78,7 @@ void TestFenceTable() {
 		const uint32_t f = DrawPacketFence(kind);
 		const bool keeps = kind == OpKind::DrawIndex || kind == OpKind::DrawAuto || kind == OpKind::WaitRegMem || kind == OpKind::EventWrite ||
 		                   kind == OpKind::ReadCheck || kind == OpKind::StreamBegin || kind == OpKind::StreamEnd || kind == OpKind::LockstepRead ||
-		                   kind == OpKind::BundleCompact || kind == OpKind::Count;
+		                   kind == OpKind::Count;
 		const bool label = kind == OpKind::EndOfPipe || kind == OpKind::ReleaseMem;
 		if (keeps) CHECK_EQ(f, kDrawPacketKeeps);
 		else if (label) CHECK_EQ(f, kDrawPacketLabel);
@@ -86,7 +86,7 @@ void TestFenceTable() {
 	}
 	// what must drain the stage: everything that records renderer work other than a direct draw, or writes guest memory
 	for (auto k : {OpKind::DrawIndirect, OpKind::DrawIndirectMulti, OpKind::DispatchDirect, OpKind::DispatchIndirect, OpKind::WriteData,
-	               OpKind::DmaData, OpKind::Flip, OpKind::WaitFlipDone, OpKind::ReferenceClock, OpKind::DumpConstRam})
+	               OpKind::DmaData, OpKind::Flip, OpKind::WaitFlipDone, OpKind::ReferenceClock, OpKind::DumpConstRam, OpKind::BundleCompact})
 		CHECK(DrawPacketFence(k) != kDrawPacketKeeps && DrawPacketFence(k) != kDrawPacketLabel);
 }
 

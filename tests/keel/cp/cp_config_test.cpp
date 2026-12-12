@@ -26,6 +26,8 @@ int main() {
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLIP_HOOKS", "0"}}; Config c = With(kv, 2); CHECK(!c.flip_hooks); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.host_threads); } // KEEL_CP_HOST_THREADS: a bug fix, on by default
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_HOST_THREADS", "0"}}; Config c = With(kv, 2); CHECK(!c.host_threads); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.indirect_threads && !c.bundle_compact); } // KEEL_CP_INDIRECT_THREADS: a bug fix, on by default; KYTY_BUNDLE_COMPACT: the profile's word
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_INDIRECT_THREADS", "0"}, {"KYTY_BUNDLE_COMPACT", "1"}}; Config c = With(kv, 3); CHECK(!c.indirect_threads && c.bundle_compact); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wait_now); } // KEEL_CP_WAIT_NOW: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAIT_NOW", "1"}}; Config c = With(kv, 2); CHECK(c.wait_now); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLUSH_ASK", "1"}}; Config c = With(kv, 2); CHECK(c.flush_ask); CHECK(!c.draw_stage); }

@@ -10,12 +10,15 @@
 #include <cstring>
 #include <memory>
 
+#include "keel/cp/bundle.h"
+
 namespace Keel::Cp::back {
 
 using stats::Ctr;
 namespace {
 stats::Counters& C() { return stats::Global(); }
 constexpr uint64_t kNullPage = 0x10000;
+constexpr uint32_t kUseThreadDimensions = 1u << 5u; // COMPUTE_DISPATCH_INITIATOR: the counts are threads, not groups
 constexpr uint32_t kInstanceCountOffset = 4; // IndirectInstanceCountOffset: instance_count in a DrawIndirectArgs / DrawIndexedIndirectArgs record
 struct DrawIndirectArgs { uint32_t vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location; };
 struct DrawIndexedIndirectArgs { uint32_t index_count_per_instance, instance_count, start_index_location; int32_t base_vertex_location; uint32_t start_instance_location; };
@@ -61,6 +64,7 @@ Options Options::From(const Config& c) noexcept {
 	o.gfx_slice_draws = c.gfx_slice_draws;
 	o.lod_stats_gpu   = c.lod_stats_mode != 0;
 	o.bundle_compact  = c.bundle_compact;
+	o.indirect_threads = c.indirect_threads;
 	o.draw_stage      = c.draw_stage;
 	o.flush_ask       = c.flush_ask;
 	o.slice_drain     = c.slice_drain;
@@ -237,6 +241,40 @@ void Back::LodStats(const LodStatsOp& op) {
 	}
 	static const uint8_t zeros[4096] = {};
 	for (uint64_t off = 0; off < size; off += sizeof(zeros)) CpWrite(dst + off, zeros, std::min<uint64_t>(sizeof(zeros), size - off));
+}
+
+// Port of CommandProcessor::ExecBundleCompact (KYTY_BUNDLE_COMPACT): the front turned the compaction kernel's dispatch into this
+// op (its user data); the CPU reads the index + record input, the bins' dispatch arguments and the output region (the trailer
+// lives there), compacts, and writes the output back as a CP write. The reads settle what the GPU owes (the arguments are GPU
+// written). A layout that is not plausible, or memory that cannot be read, is skipped and counted, never walked.
+void Back::BundleCompact(const BundleCompactOp& op) {
+	namespace BC = Libs::Graphics::BundleCompact;
+	const BC::Params p = BC::Decode(op.user_data);
+	if (!BC::Valid(p)) {
+		C().Add(Ctr::BadPackets);
+		std::fprintf(stderr, "[keel-cp] bundle compact: implausible layout n=%u r=%u trailer=%u, skipped\n", p.n, p.r, p.trailer);
+		return;
+	}
+	std::vector<uint8_t> input(BC::InputBytes(p));
+	bool ok = ReadGuestForCp(p.input, input.data(), input.size());
+	const uint64_t       args_extent = ok ? BC::ArgsExtent(p, input.data()) : 0;
+	std::vector<uint8_t> args(std::max<uint64_t>(args_extent, 16u));
+	if (ok && args_extent != 0) ok = ReadGuestForCp(p.args, args.data(), args_extent);
+	std::vector<uint8_t> output(BC::OutputBytes(p));
+	ok = ok && ReadGuestForCp(p.output, output.data(), output.size());
+	if (!ok) {
+		C().Add(Ctr::BadPackets);
+		if (m_bundle_lines < 16) { m_bundle_lines++; std::fprintf(stderr, "[keel-cp] bundle compact: memory not readable (in %llx args %llx out %llx), skipped\n", static_cast<unsigned long long>(p.input), static_cast<unsigned long long>(p.args), static_cast<unsigned long long>(p.output)); }
+		return;
+	}
+	const uint32_t k = BC::Compact(p, input.data(), args.data(), output.data());
+	CpWrite(p.output, output.data(), output.size());
+	C().Add(Ctr::BundleCompacts);
+	if (m_bundle_lines < 16) {
+		m_bundle_lines++;
+		std::fprintf(stderr, "[keel-cp] bundle compact: %u of %u records (R=%u, trailer %u) args 0x%010llx in 0x%010llx out 0x%010llx\n", k, p.n, p.r, p.trailer,
+		             static_cast<unsigned long long>(p.args), static_cast<unsigned long long>(p.input), static_cast<unsigned long long>(p.output));
+	}
 }
 
 void Back::ReleaseHeld() noexcept {
@@ -466,7 +504,17 @@ void Back::Dispatch(const OpView& v, const Env& env) {
 		d.groups[0] = op.x; d.groups[1] = op.y; d.groups[2] = op.z; d.mode = op.mode;
 	} else {
 		const auto& op = v.As<DispatchIndirectOp>();
-		d.indirect_addr = op.args_addr; d.mode = op.mode;
+		d.mode = op.mode;
+		if (m_o.indirect_threads && (op.mode & kUseThreadDimensions) != 0) {
+			// Port of ExecDispatchIndirect's thread-count form: the renderer's indirect path takes the record for group counts, so
+			// the CP reads it (through the settle) and sends a direct dispatch that keeps the thread bit.
+			uint32_t counts[3] {};
+			ReadGuestForCp(op.args_addr, counts, sizeof(counts));
+			d.groups[0] = counts[0]; d.groups[1] = counts[1]; d.groups[2] = counts[2];
+			C().Add(Ctr::IndirectThreadReads);
+		} else {
+			d.indirect_addr = op.args_addr;
+		}
 	}
 	d.async = env.async_queue;
 	m_r->dispatch(m_submit_id, *env.regs, d);
@@ -678,7 +726,7 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 			else { c--; CpWrite(m.counter_addr, &c, sizeof(c)); }
 			break;
 		}
-		case OpKind::BundleCompact: break;                     // SAROS opt-in: not ported yet
+		case OpKind::BundleCompact: BundleCompact(v.As<BundleCompactOp>()); break;
 		case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd: case OpKind::LockstepRead: case OpKind::Count: break;
 	}
 	return out;
