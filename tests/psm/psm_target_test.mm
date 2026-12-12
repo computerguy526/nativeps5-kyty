@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_target.h"
