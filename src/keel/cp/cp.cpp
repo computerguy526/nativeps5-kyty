@@ -123,6 +123,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	co.notify_progress = &NotifyProgressThunk;
 	co.flip_hooks = c.flip_hooks;
 	co.wait_now = c.wait_now;
+	co.predication_clean = c.pred_clean;
 	st->core = std::make_unique<back::EngineCore>(*st->back, co);
 	st->back->SetDeps(st->core->AsDeps());
 

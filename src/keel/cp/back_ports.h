@@ -21,6 +21,7 @@ struct CoreOptions {
 	bool split_flips = true;        // KYTY_LABEL_SPLIT_FLIPS
 	bool flip_watermark = false;    // KYTY_FLIP_WATERMARK
 	int  predication_no_drain = 0;  // KYTY_PREDICATION_NO_DRAIN
+	bool predication_clean = true;  // KEEL_CP_PRED_CLEAN: mode 2 asks Renderer::gpu_write_pending for the "clean read" half of its rule
 	bool flip_hooks = true;
 	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run

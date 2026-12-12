@@ -177,7 +177,14 @@ Result EngineCore::Predication(Back& b, const PredicationOp& op) {
 		if (op.address == 0) return r;
 		bool label = false;
 		{ std::lock_guard<std::mutex> g(m_mu); label = m_engine.table().NewestTick(op.address, 8) != 0; }
-		const waits::BoolPredicate plan = waits::PlanBoolPredicate(m_o.predication_no_drain, op.wait_op != 0, label, false, false, m_o.journal);
+		// KYTY_PREDICATION_NO_DRAIN=2 (Kyty ExecPredication): the drain is skipped only when no deferred label covers the predicate and
+		// the 8 bytes are clean. Clean here: the renderer says no GPU work still owes them (Kyty's strict clean read). Without this
+		// answer every boolean predicate drained (SAROS: ~23 forced submits and GPU waits a frame). KEEL_CP_PRED_CLEAN=0: as before.
+		bool clean = false;
+		if (m_o.predication_clean && m_o.predication_no_drain == 2 && op.wait_op != 0 && !label && rd->gpu_write_pending != nullptr)
+			clean = !rd->gpu_write_pending(op.address, 8);
+		if (clean) stats::Global().Add(stats::Ctr::PredicationClean);
+		const waits::BoolPredicate plan = waits::PlanBoolPredicate(m_o.predication_no_drain, op.wait_op != 0, label, clean, false, m_o.journal);
 		if (plan.drain) {
 			b.MaybeFlush(FlushCause::Other, true);
 			if (rd->current_tick != nullptr && rd->wait_tick != nullptr) rd->wait_tick(rd->current_tick() - 1);
