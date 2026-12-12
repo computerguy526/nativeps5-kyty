@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <thread>
 #include <time.h>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics::Psm::StallSampleRun {
@@ -74,7 +75,15 @@ Regs Look(thread_act_t t) {
 	return r;
 }
 
-std::string CodeName(uint64_t pc) {
+std::string CodeNameSlow(uint64_t pc);
+// Only the sampler thread asks: no lock.
+const std::string& CodeName(uint64_t pc) {
+	static auto* names = new std::unordered_map<uint64_t, std::string>;
+	auto         it    = names->find(pc);
+	if (it == names->end()) it = names->emplace(pc, CodeNameSlow(pc)).first;
+	return it->second;
+}
+std::string CodeNameSlow(uint64_t pc) {
 	Dl_info info {};
 	if (dladdr(reinterpret_cast<void*>(pc), &info) != 0 && info.dli_sname != nullptr) {
 		const char* image = info.dli_fname != nullptr ? info.dli_fname : "?";
@@ -146,7 +155,7 @@ void Start(uint64_t threshold_ms, std::string (*describe)(uint64_t), int mode) {
 	std::thread([threshold_ms, describe] {
 		pthread_setname_np("psm-stallsample");
 		for (;;) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			std::this_thread::sleep_for(std::chrono::milliseconds(g_mode >= 2 ? 2 : 4));
 			if (StallSample::Overdue(Now(), g_last_frame.load(std::memory_order_relaxed), threshold_ms)) SampleOnce(describe);
 		}
 	}).detach();

@@ -1,6 +1,7 @@
 // psm: MetalFX and the sharpen (psm_scaler.h). The settings of the scalers are those of the shipped
 // stack's driver bridge (KosmicKrisp mtl_fx.m), without Metal 4.
 
+#include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_scaler.h"
 
 #include "graphics/psm/psm_scaler_memo.h"
@@ -482,8 +483,10 @@ id<MTLTexture> Scratch(MTLPixelFormat format, NSUInteger width, NSUInteger heigh
 	                                                         mipmapped:NO];
 	d.storageMode          = MTLStorageModePrivate;
 	d.usage                = usage;
+	OpTime::Scope  op(OpTime::Op::ScratchNew);
 	id<MTLTexture> texture = [s.device newTextureWithDescriptor:d];
 	if (texture != nil) {
+		op.Bytes(texture.allocatedSize);
 		texture.label = @"psm scaler";
 		s.scratch.push_back({texture, slot, s.calls});
 		s.stats.bytes += texture.allocatedSize;
@@ -524,6 +527,7 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 			}
 		}
 		if (e->temporal == nil && SupportsTemporal()) {
+			OpTime::Scope op(OpTime::Op::ScalerMake);
 			e->temporal = MakeTemporal(s.device, e->key);
 			if (w.on && e->temporal != nil) {
 				const bool saved = ScalerMemo::Save(w.path, MemoKey(e->key));
@@ -602,7 +606,10 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	const bool reset          = job.reset || e->fresh;
 	scaler.reset              = reset ? YES : NO;
 	scaler.fence              = s.fence;
-	[scaler encodeToCommandBuffer:cb];
+	{
+		OpTime::Scope op(OpTime::Op::ScalerEncode);
+		[scaler encodeToCommandBuffer:cb];
+	}
 	s.stats.resets += reset ? 1 : 0;
 	scaler.colorTexture  = nil;
 	scaler.depthTexture  = nil;

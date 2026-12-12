@@ -22,6 +22,7 @@
 #include <pthread.h>
 
 #include "graphics/psm/psm_longframe.h"
+#include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_stallsample_run.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
@@ -297,6 +298,7 @@ void LongFrameLine() {
 	static const uint64_t threshold_ms = static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0)));
 	static LongFrame::Tracker tracker(threshold_ms);
 	if (!tracker.On()) return;
+	OpTime::On().store(true, std::memory_order_relaxed);
 	static const int  sample_mode = static_cast<int>(EnvInt("NPS5_PSM_LONG_FRAME_SAMPLE", 0));
 	static const bool sampling    = sample_mode != 0;
 	if (sampling) {
@@ -313,6 +315,11 @@ void LongFrameLine() {
 	for (int i = 0; i < static_cast<int>(Sync::WaitReason::Count); i++) {
 		c.push_back({wait_names[i], y.wait_ns[i]});
 	}
+	for (int i = 0; i < static_cast<int>(OpTime::Op::Count); i++) {
+		c.push_back({OpTime::Name(static_cast<OpTime::Op>(i)), OpTime::Of(static_cast<OpTime::Op>(i)).ns.load(std::memory_order_relaxed)});
+	}
+	static OpTime::Snapshot made_last;
+	const std::string       made = OpTime::Grown(made_last);
 	// CPU time of every thread of the process (user + system), named when it has a name; and the process's page faults.
 	thread_act_array_t threads = nullptr;
 	mach_msg_type_number_t count = 0;
@@ -346,6 +353,7 @@ void LongFrameLine() {
 		last_faults = ev.faults;
 		last_cow    = ev.cow_faults;
 	}
+	if (!made.empty()) note += (note.empty() ? "" : " | ") + made;
 	const auto line    = tracker.Observe(NowNs(), g.presents, c, note);
 	const auto sampled = sampling ? StallSampleRun::Take() : std::string();
 	if (!line.empty()) {
@@ -688,7 +696,10 @@ void SplitCommandBuffer(std::string label) {
 	}];
 	AttachCompletion(g.cb);
 	if (Guard::Watch(g.cb) || !Guard::Leaving()) {
-		[g.cb commit];
+		{
+			OpTime::Scope op(OpTime::Op::CbCommit);
+			[g.cb commit];
+		}
 	}
 	g.cb = nil;
 	(void)CommandBuffer(); // the tick is still open: waits look for an open command buffer
@@ -1084,7 +1095,10 @@ uint64_t Commit(const char* cause) {
 		g.cb = nil;
 		return tick;
 	}
-	[g.cb commit];
+	{
+		OpTime::Scope op(OpTime::Op::CbCommit);
+		[g.cb commit];
+	}
 	g.cb = nil;
 	g_counters.commits.fetch_add(1, std::memory_order_relaxed);
 	return tick;
