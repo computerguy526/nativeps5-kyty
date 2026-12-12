@@ -373,6 +373,31 @@ int main() {
 		CHECK(B != A); // only the recorded host flags differ
 	}
 
+	// ---- run_on_main: the library's main-queue job runs through the option; without it -1 ----
+	for (int with = 0; with < 2; ++with) {
+		auto real = Fake::Api();
+		Fake::g_probe_main = true;
+		Reader in;
+		CHECK(in.LoadMemory(A));
+		ReplayOptions ro;
+		if (with != 0) {
+			ro.run_on_main = [](void (*fn)(void*), void* a, int) {
+				fn(a);
+				return 0;
+			};
+		}
+		ReplayStats st;
+		Replay(in, &real, ro, &st);
+		Fake::g_probe_main = false;
+		CHECK(st.cb_main == 1);
+		CHECK(with != 0 ? (Fake::g.main_rc == 0 && Fake::g.main_ran == 1) : (Fake::g.main_rc == -1 && Fake::g.main_ran == 0));
+	}
+
+	{
+		int ran = 0;
+		CHECK(DispatchOnMainQueue([](void* a) { ++*static_cast<int*>(a); }, &ran, 1) == 0 && ran == 1); // main thread: inline
+	}
+
 	// ---- a truncated capture replays its prefix and says so ----
 	{
 		std::vector<uint8_t> cut(A.begin(), A.begin() + A.size() * 6 / 10);

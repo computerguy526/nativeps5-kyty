@@ -31,7 +31,10 @@ void test_thunk_2();
 
 namespace Fake {
 
+inline bool g_probe_main = false; // Start() asks the host for its main queue (survives Init)
+
 struct State {
+	int  main_rc = 99, main_ran = 0;
 	KytyGpuHostCallbacks host {};
 	KytyGpuHostInfo      info {};
 	std::vector<uint64_t> trace; // every driven call, folded to numbers
@@ -89,6 +92,9 @@ inline int Init(const KytyGpuHostCallbacks* host) {
 inline int Start() {
 	g.host.log(g.host.user, 0, "fake start");
 	g.host.add_gpu_event(g.host.user, 5, KYTY_GPU_EVENT_EOP_INTERRUPT, 9, nullptr);
+	if (g_probe_main) {
+		g.main_rc = g.host.run_on_main_thread(g.host.user, [](void*) { ++g.main_ran; }, nullptr, 1);
+	}
 	T(2);
 	return 0;
 }

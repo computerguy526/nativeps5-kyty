@@ -6,7 +6,9 @@
 // Captures are game data: keep them out of git. The library must start headless (see capReplay.h).
 #include "keel/cap/capReplay.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <thread>
 
 #include <cinttypes>
 #include <cstdio>
@@ -84,6 +86,19 @@ int main(int argc, char** argv) {
 			return 2;
 		}
 		ReplayStats st;
+		if (SkipAllCallsFromEnv(std::getenv("KEEL_REPLAY_MAIN_QUEUE"))) {
+			// The library's window loop runs on the process main thread (SDL needs it): Replay runs on
+			// a worker and this thread serves the main queue until the worker is done.
+			opt.run_on_main = &DispatchOnMainQueue;
+			std::thread worker([&] {
+				const int rc = Replay(r, api, opt, &st);
+				std::fputs(FormatStats(st).c_str(), stdout);
+				std::fflush(stdout);
+				std::_Exit(rc);
+			});
+			worker.detach();
+			dispatch_main();
+		}
 		const int   rc = Replay(r, api, opt, &st);
 		std::fputs(FormatStats(st).c_str(), stdout);
 		return rc;

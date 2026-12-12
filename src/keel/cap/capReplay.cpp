@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unordered_map>
 
 namespace Keel::Cap {
@@ -145,8 +147,12 @@ struct Replayer {
 			}
 			return 0;
 		};
-		host.run_on_main_thread = [](void* u, void (*)(void*), void*, int) {
-			static_cast<Replayer*>(u)->st->cb_main++;
+		host.run_on_main_thread = [](void* u, void (*fn)(void*), void* arg, int wait) {
+			auto* self = static_cast<Replayer*>(u);
+			self->st->cb_main++;
+			if (self->opt.run_on_main != nullptr) {
+				return self->opt.run_on_main(fn, arg, wait);
+			}
 			return -1; // no main queue in a replay
 		};
 		host.call_guest = [](void* u, uint64_t fn, const uint64_t* a) -> uint64_t {
@@ -188,6 +194,17 @@ void Expect(ReplayStats* st, const char* what, int64_t recorded, int64_t got) {
 }
 
 } // namespace
+
+int DispatchOnMainQueue(void (*fn)(void*), void* arg, int wait) {
+	if (pthread_main_np() != 0) {
+		fn(arg);
+	} else if (wait != 0) {
+		dispatch_sync_f(dispatch_get_main_queue(), arg, fn);
+	} else {
+		dispatch_async_f(dispatch_get_main_queue(), arg, fn);
+	}
+	return 0;
+}
 
 bool SkipAllCallsFromEnv(const char* v) {
 	return v != nullptr && v[0] != 0 && !(v[0] == '0' && v[1] == 0);

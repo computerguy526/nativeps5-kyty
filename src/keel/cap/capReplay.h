@@ -26,7 +26,15 @@ struct ReplayOptions {
 	std::string app0;             // answer of app0_path ("" = null)
 	bool        stop_on_error = false;
 	uint64_t    max_records   = 0; // 0 = all
+	// Serves the library's run_on_main_thread (fn(arg) on the process main thread; wait != 0 returns
+	// after fn ran). Null = the replay has no main queue and answers -1. keelreplay sets it when
+	// KEEL_REPLAY_MAIN_QUEUE=1 and then runs the main thread's queue while Replay runs on a worker.
+	int (*run_on_main)(void (*fn)(void*), void* arg, int wait) = nullptr;
 };
+
+// The main-queue executor keelreplay installs: dispatch_async_f / dispatch_sync_f on the main queue
+// (inline when already on the main thread).
+int DispatchOnMainQueue(void (*fn)(void*), void* arg, int wait);
 
 struct ReplayStats {
 	uint64_t records = 0, by_kind[32] = {};
