@@ -186,7 +186,7 @@ void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>&
 	char line[96];
 	WriteAll(2, text);
 	if (s.dir.empty()) return;
-	::mkdir(s.dir.c_str(), 0755);
+	(void)Why::MakeDirs(s.dir); // (~/.nps5/psm: ~/.nps5 may not be there either)
 	if (const int fd = ::open((s.dir + "/psm_guard.report").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
 		std::snprintf(line, sizeof(line), "--- pid %d uptime_ns %llu\n", getpid(), static_cast<unsigned long long>(NowNs()));
 		WriteAll(fd, line + text);
