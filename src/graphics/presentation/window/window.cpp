@@ -1549,6 +1549,13 @@ static void WindowCreate(WindowContext& context) {
 	// Pad input (motion sensors above all) must not depend on the window's keyboard focus:
 	// padFocus.h.
 	(void)ApplyPadBackgroundInput();
+	// KEEL_HEADLESS=1 (replay over ssh, no WindowServer): SDL's dummy video driver, no window of the
+	// system. Only a renderer that draws without a surface (psm) starts then; it runs without
+	// presentation. Default: untouched.
+	const bool headless = HeadlessRequested(std::getenv("KEEL_HEADLESS"));
+	if (headless) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+	}
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
@@ -1556,6 +1563,7 @@ static void WindowCreate(WindowContext& context) {
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
 	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
+	window_flags          = HeadlessWindowFlags(window_flags, headless);
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
 	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
