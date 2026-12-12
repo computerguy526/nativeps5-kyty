@@ -659,6 +659,9 @@ void MarkDraw(const PassInfo& pass) {
 		if (pass.depth.stencil_write) {
 			MarkWritten(g_pass.stencil);
 		}
+		if (pass.depth.depth_write || pass.depth.stencil_write) {
+			NoteHtileDrawn(pass.depth.meta); // NPS5_PSM_HTILE_EXPAND
+		}
 	}
 }
 

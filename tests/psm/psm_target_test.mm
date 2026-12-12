@@ -61,6 +61,9 @@ namespace Sync {
 void AskVertexWait() noexcept {}
 void NoteImage(const void*, bool) {}
 void NeedsPassEnd() noexcept {}
+bool FillOwn(uint64_t, uint64_t, uint32_t) {
+	return true;
+}
 } // namespace Sync
 namespace Memory {
 uint32_t g_guest_word = 0xffffffffu; // what every guest dword reads as

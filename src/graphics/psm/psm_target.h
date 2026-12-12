@@ -169,6 +169,13 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word);
 // Whether the range touches the metadata of a known target (a cheap test; any dispatch may ask).
 [[nodiscard]] bool IsMetadataRange(uint64_t address, uint64_t size);
+// NPS5_PSM_HTILE_EXPAND=1 (psm_htile_expand.h): a draw wrote depth or stencil of the target this HTILE belongs to.
+void NoteHtileDrawn(const SurfaceMeta& meta);
+// A dispatch is about to bind [address, +size): HTILEs there that draws wrote since their last game write get the
+// expanded word first (on the GPU, before the dispatch). Returns how many.
+uint32_t ExpandHtileBeforeUse(uint64_t address, uint64_t size);
+[[nodiscard]] bool     HtileExpandOn();
+[[nodiscard]] uint64_t HtileExpands();
 
 #ifdef __OBJC__
 // A draw or dispatch about to be encoded samples this texture (TextureRef::base; before its

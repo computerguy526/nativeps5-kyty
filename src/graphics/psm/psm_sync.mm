@@ -1777,6 +1777,25 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	PacketWrote();
 }
 
+bool FillOwn(uint64_t dst, uint64_t bytes, uint32_t value) {
+	auto& s = S();
+	if (bytes < 4u || ((dst | bytes) & 3u) != 0) {
+		return false;
+	}
+	const auto ref = Memory::ResolveOrdered(dst, bytes);
+	if (!ref || ref.size < bytes) {
+		return false;
+	}
+	NoteGpuWrite(dst, bytes);
+	NoteSmallWrite(dst, bytes);
+	if (!EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, bytes / 4u)) {
+		return false;
+	}
+	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
+	return true;
+}
+
 bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
 	FlushQueryResults(); // who sees the label may read them
 	auto& s = S();

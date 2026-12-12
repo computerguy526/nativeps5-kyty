@@ -16,8 +16,10 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_format.h"
+#include "graphics/psm/psm_htile_expand.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
@@ -797,10 +799,23 @@ bool MetaPeek() {
 
 } // namespace
 
+// HTILEs as the depth block leaves them (psm_htile_expand.h).
+namespace {
+
+HtileExpand::Tracker& HtileTracker() {
+	static auto* tracker = new HtileExpand::Tracker; // recording thread
+	return *tracker;
+}
+
+uint64_t g_htile_expands = 0;
+
+} // namespace
+
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word) {
 	if (size == 0 || address == 0) {
 		return;
 	}
+	HtileTracker().Written(address, size);
 	Fill fill {address, size, word_known, word};
 	const Fill told = fill;
 	if (DumpBusy()) [[unlikely]] {
@@ -881,6 +896,38 @@ bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word) {
 		}
 	}
 	return false;
+}
+
+// --- HTILE as the depth block leaves it (psm_htile_expand.h) -------------------------------------
+
+bool HtileExpandOn() {
+	static const bool on = EnvBool("NPS5_PSM_HTILE_EXPAND", false);
+	return on;
+}
+
+void NoteHtileDrawn(const SurfaceMeta& meta) {
+	if (meta.kind == MetaKind::Htile && HtileExpandOn()) [[unlikely]] {
+		HtileTracker().Drawn(meta.address, meta.size, meta.stencil_compressed);
+	}
+}
+
+uint32_t ExpandHtileBeforeUse(uint64_t address, uint64_t size) {
+	auto& tracker = HtileTracker();
+	if (!tracker.AnyPending()) [[likely]] {
+		return 0;
+	}
+	return tracker.Take(address, size, [](const HtileExpand::Fill& fill) {
+		const bool done = Sync::FillOwn(fill.address, fill.size, fill.word);
+		if (g_htile_expands++ < 8) {
+			PSM_LOG("htile expand: 0x%llx+0x%llx word %08x before a kernel reads it (drawn since its last clear)%s",
+			        static_cast<unsigned long long>(fill.address), static_cast<unsigned long long>(fill.size),
+			        fill.word, done ? "" : ": NOT MAPPED");
+		}
+	});
+}
+
+uint64_t HtileExpands() {
+	return g_htile_expands;
 }
 
 bool IsMetadataRange(uint64_t address, uint64_t size) {

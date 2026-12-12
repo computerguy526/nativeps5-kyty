@@ -203,6 +203,12 @@ bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 bool IsMetadataRange(uint64_t, uint64_t) {
 	return false;
 }
+bool HtileExpandOn() {
+	return false;
+}
+uint32_t ExpandHtileBeforeUse(uint64_t, uint64_t) {
+	return 0;
+}
 
 void Unsupported(const char* what) {
 	std::fprintf(stderr, "unsupported: %s\n", what);

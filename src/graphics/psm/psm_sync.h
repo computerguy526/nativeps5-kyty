@@ -158,6 +158,9 @@ void Barrier(BarrierKind kind);
 // the CPU at once when no recorded, uncompleted GPU work touches either range; else on the GPU
 // timeline.
 void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
+// A fill psm makes itself (not a guest packet: no metadata or surface rules), always on the GPU timeline behind what is
+// recorded (HtileExpand: the words the depth block would have left). False: the memory is not mapped.
+bool FillOwn(uint64_t dst, uint64_t bytes, uint32_t value);
 // A label-sized fill behind uncompleted GPU work, with CP-visible labels (KYTY_LABEL_MODE=split):
 // recorded on the GPU timeline WITHOUT marking the bytes as GPU-written, so that the command
 // processor's own wait on the label does not drain the GPU (it takes the value from the deferred
