@@ -22,6 +22,8 @@ for t in "$HERE"/*_test.cpp "$HERE"/*_test.mm "$HERE"/*/*_test.cpp "$HERE"/*/*_t
       -Wall -Wno-unused-function -Wno-deprecated-declarations -Wno-nullability-completeness "${INC[@]}" ${FL[@]+"${FL[@]}"} \
       "$t" ${SRC[@]+"${SRC[@]}"} "${FW[@]}" -o "$OUT/$n" > "$OUT/$n.log" 2>&1; then
     echo "BUILD FAIL $n"; grep -m5 "error" "$OUT/$n.log"; fail=$((fail+1)); bad+=("$n"); continue; fi
+  # A game may have started since the first check (the suite takes minutes): every test waits for the GPU again.
+  [ ! -x "$HERE/conf/gpu_gate.sh" ] || "$HERE/conf/gpu_gate.sh" --wait || { echo "psm tests: stopped before $n, the GPU stayed taken ($pass passed, $fail failed so far)"; exit 4; }
   if "$OUT/$n" > "$OUT/$n.out" 2>&1; then pass=$((pass+1)); echo "PASS $n: $(tail -1 "$OUT/$n.out")"
   else fail=$((fail+1)); bad+=("$n"); echo "FAIL $n"; grep -E "^FAIL|FAIL " "$OUT/$n.out" | head -8; fi
 done
