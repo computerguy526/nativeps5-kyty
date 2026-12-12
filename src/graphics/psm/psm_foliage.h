@@ -9,6 +9,7 @@
 
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
+#include "graphics/psm/psm_foliage_counts.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shaderVertexAliases.h"
@@ -19,6 +20,8 @@
 #include <memory>
 
 namespace Libs::Graphics::Psm {
+
+static_assert(FoliageCounts::kOpNoStore == FoliageLever::kOpNoStore && FoliageCounts::kOpAlias == FoliageLever::kOpAlias);
 
 // One effect into a vertex program's input info, and so into its static key (none: cleared).
 inline void ApplyFoliageEffect(ShaderVertexInputInfo& info, const FoliageLever::Effect& effect) {
@@ -42,7 +45,9 @@ inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t 
 	if (!FoliageLever::Active() || info.logical_stage != ShaderType::Vertex) [[likely]] {
 		return;
 	}
-	ApplyFoliageEffect(info, FoliageLever::ForDraw(vertex, pixel, pixel != 0));
+	const auto effect = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
+	FoliageCounts::The().Note(effect.ops, effect.pins.count);
+	ApplyFoliageEffect(info, effect);
 }
 
 // A pipeline list: its wind pipelines once more in the state they are drawn in, so that the first draw

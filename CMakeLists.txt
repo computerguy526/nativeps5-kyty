@@ -954,6 +954,9 @@ add_executable(load_card_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LoadCardTests
 target_include_directories(load_card_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(launch_phase_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LaunchPhaseTests.cpp")
 target_include_directories(launch_phase_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# psm foliage lever counters (graphics/psm/psm_foliage_counts.h), header only, no GPU.
+add_executable(psm_foliage_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PsmFoliageCountsTests.cpp")
+target_include_directories(psm_foliage_counts_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 levelprep: shader level database, save-slot tiers, background prepare queue (header only), no GPU.
 add_executable(level_db_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LevelDbTests.cpp")

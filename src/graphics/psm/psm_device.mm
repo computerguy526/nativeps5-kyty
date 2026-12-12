@@ -13,6 +13,7 @@
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_foliage_counts.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
@@ -404,6 +405,12 @@ void PerfLine() {
 	             static_cast<unsigned long long>(g_unsupported_total.load()),
 	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f,
 	             (draw.query_only + draw.switched_off) / f, draw.apart / f);
+	if (FoliageLever::Active()) { // the lever on psm's draws (psm_foliage_counts.h)
+		const auto fc = FoliageCounts::The().Take();
+		std::fprintf(stderr,
+		             "[psm] foliage: lever draws/f %.1f (feedback store left out %.1f, pinned %.1f, aliased %.1f) of %.1f vertex draws/f\n",
+		             fc.effect / f, fc.nostore / f, fc.pinned / f, fc.alias / f, fc.looked / f);
+	}
 	{
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();
