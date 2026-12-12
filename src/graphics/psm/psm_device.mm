@@ -297,9 +297,10 @@ void LongFrameLine() {
 	static const uint64_t threshold_ms = static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0)));
 	static LongFrame::Tracker tracker(threshold_ms);
 	if (!tracker.On()) return;
-	static const bool sampling = EnvInt("NPS5_PSM_LONG_FRAME_SAMPLE", 0) != 0;
+	static const int  sample_mode = static_cast<int>(EnvInt("NPS5_PSM_LONG_FRAME_SAMPLE", 0));
+	static const bool sampling    = sample_mode != 0;
 	if (sampling) {
-		StallSampleRun::Start(threshold_ms, &Memory::DescribeAddress);
+		StallSampleRun::Start(threshold_ms, &Memory::DescribeAddress, sample_mode);
 		StallSampleRun::NoteFrame(NowNs());
 	}
 	const auto m = Memory::GetStats();

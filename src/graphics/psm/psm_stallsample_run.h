@@ -8,7 +8,8 @@
 namespace Libs::Graphics::Psm::StallSampleRun {
 
 // Starts the thread (once). describe(value) names the memory a register value points into ("" when it knows none).
-void Start(uint64_t threshold_ms, std::string (*describe)(uint64_t));
+// mode 2: whole call chains, and the frame's own threads also while they wait (psm_stallsample.h StackThread).
+void Start(uint64_t threshold_ms, std::string (*describe)(uint64_t), int mode = 1);
 // Every frame: the time its end was reached.
 void NoteFrame(uint64_t now_ns) noexcept;
 // What was sampled since the last call, as the line's text ("" when nothing).

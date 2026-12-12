@@ -55,6 +55,25 @@ private:
 	uint64_t                                                             total_ = 0;
 };
 
+// NPS5_PSM_LONG_FRAME_SAMPLE=2: the call chain of a sampled thread as one text, the innermost first ("a < b < c"). Frames
+// that repeat the one before are folded; at most `depth` are kept.
+[[nodiscard]] inline std::string JoinStack(const std::vector<std::string>& frames, size_t depth = 16) {
+	std::string out;
+	size_t      kept = 0;
+	for (size_t i = 0; i < frames.size() && kept < depth; i++) {
+		if (i > 0 && frames[i] == frames[i - 1]) continue;
+		if (kept++ > 0) out += " < ";
+		out += frames[i];
+	}
+	return out;
+}
+
+// Whether a waiting (not running) thread is sampled in mode 2: only the threads a frame passes through.
+[[nodiscard]] inline bool StackThread(const std::string& name, bool first_thread) {
+	return first_thread || name == "psm draws" || name == "kyty:Thread_Gpu" || name == "kyty:CpSequencer" ||
+	       name == "psm completion" || name == "psm events";
+}
+
 // Whether the sampler should look now: a frame is overdue by half the threshold.
 [[nodiscard]] constexpr bool Overdue(uint64_t now_ns, uint64_t last_frame_ns, uint64_t threshold_ms) {
 	return threshold_ms != 0 && last_frame_ns != 0 && now_ns > last_frame_ns &&

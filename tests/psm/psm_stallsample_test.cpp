@@ -27,4 +27,14 @@ PSM_TEST(counts_the_top_and_clears) {
 	PSM_CHECK(line.find("Parse") == std::string::npos);                 // only the top 2
 	PSM_CHECK(c.Total() == 0 && c.Take().empty());
 }
+PSM_TEST(stack_text_folds_repeats_and_caps) {
+	PSM_CHECK(JoinStack({}) .empty());
+	PSM_CHECK(JoinStack({"a", "b", "b", "c"}) == "a < b < c");
+	PSM_CHECK(JoinStack({"a", "b", "c", "d"}, 2) == "a < b");
+}
+
+PSM_TEST(waiting_threads_sampled_are_the_frames_own) {
+	PSM_CHECK(StackThread("psm draws", false) && StackThread("kyty:Thread_Gpu", false) && StackThread("", true));
+	PSM_CHECK(!StackThread("tbb_thead", false) && !StackThread("", false));
+}
 PSM_TEST_MAIN()
