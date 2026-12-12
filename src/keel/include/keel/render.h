@@ -19,7 +19,7 @@
 
 namespace Keel {
 
-inline constexpr uint32_t kRenderAbi = 4; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
+inline constexpr uint32_t kRenderAbi = 5; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 5: queue_query_clear; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
 
 struct DrawAuto {
 	uint32_t vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
@@ -136,6 +136,10 @@ struct Renderer {
 	void (*draw_packet)(uint32_t fence)                                 = nullptr; // per-draw hint: what the packet in front of the draw touches (psm_stage.h DrawPacket)
 	bool (*query_result)(uint64_t address, uint64_t value)              = nullptr; // an occlusion query result for `address`; false: not taken
 	void (*flush_query_results)()                                       = nullptr; // write the batched query results
+	// ABI 5 (optional, null = never queued): a WRITE_DATA of zeros over occlusion-query memory (the game's clear of a query block) is
+	// queued with the batched results instead of written now (psm Sync::QueueQueryClear). true: queued; the op then drains nothing
+	// (draw_packet keeps) and take_query_clear answers true for it. Recording thread only (psm keeps the queued clear per thread).
+	bool (*queue_query_clear)(uint64_t dst, const void* data, uint64_t bytes) = nullptr;
 	const uint8_t* (*snapshot_gds)(uint32_t dw_offset, uint32_t dw_count) = nullptr; // read GDS once the open tick completed, then release_gds; null: use read_gds
 	void (*release_gds)(const uint8_t* data)                            = nullptr;
 	void (*lod_report)(uint64_t dst, uint32_t size, uint32_t control)   = nullptr; // GET_LOD_STATS: report at this point of the stream (dst 0: none; size bytes; the packet's control dword: reset bits); psm answers when NPS5_PSM_LODSTATS=1

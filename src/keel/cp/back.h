@@ -91,6 +91,10 @@ struct Options {
 	                                   // slice_end, as Kyty's CommandScheduler::Flush does under psm. Without it psm answers from a pass
 	                                   // state the stage has not reached yet (queued draws), commits, and its Flush then records the
 	                                   // queued draws and cuts the pass at the commit (a store + load of every target).
+	bool     query_order      = false; // KEEL_CP_QUERY_ORDER: EVENT_WRITE 0x39 asks Renderer::query_result first (the answer on the
+	                                   // GPU timeline, batched) and a WRITE_DATA of zeros over query memory asks queue_query_clear
+	                                   // before draw_packet (queued: the stage is not drained); Kyty graphicsRun ExecEventWrite /
+	                                   // ExecuteOp under psm. Off: the CP writes both at once.
 	static Options From(const Config&) noexcept;
 };
 
@@ -229,6 +233,7 @@ private:
 	void    ReleaseMem(const ReleaseMemOp&, const Env&);
 	void    EventWrite(const EventWriteOp&, const Env&);
 	void    WriteData(const WriteDataOp&, const uint32_t* src);
+	bool    QueueQueryClear(const WriteDataOp&, const uint32_t* src); // KEEL_CP_QUERY_ORDER
 	void    ReferenceClock(const ReferenceClockOp&);
 	void    DmaData(const DmaDataOp&);
 	void    LodStats(const LodStatsOp&);

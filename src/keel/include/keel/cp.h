@@ -49,6 +49,7 @@ struct Config {
 	bool     bundle_compact        = false;  // KYTY_BUNDLE_COMPACT
 	uint32_t gfx_slice_draws       = 0;      // GFX_SLICE_DRAWS
 	bool     flush_ask             = false;  // KEEL_CP_FLUSH_ASK: the back's optional submits (idle GPU, end-of-pipe batch) ask the renderer's slice rule (hold / wait / commit) as Kyty's BufferFlush does, instead of committing
+	bool     query_order           = false;  // KEEL_CP_QUERY_ORDER: occlusion dumps (EVENT_WRITE 0x39) go through Renderer::query_result and the game's clears of query memory through queue_query_clear, as Kyty's command processor does under psm (NPS5_PSM_QUERY_ORDER / _BATCH); off: the CP writes both now
 	bool     slice_drain           = false;  // KEEL_CP_SLICE_DRAIN: the slice-end question (Renderer::slice_end) is asked after the renderer's draw stage is drained, as Kyty's CommandScheduler::Flush does, so the renderer sees its open pass and holds instead of cutting it
 	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)

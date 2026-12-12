@@ -159,6 +159,7 @@ void ApiLodReport(uint64_t dst, uint32_t size, uint32_t control) { P::LodReport(
 // ABI 3
 void ApiDrawPacket(uint32_t fence) { P::DrawPacket(fence); }
 bool ApiQueryResult(uint64_t address, uint64_t value) { return P::Sync::QueryResult(address, value); }
+bool ApiQueueQueryClear(uint64_t dst, const void* data, uint64_t bytes) { return P::Sync::QueueQueryClear(dst, data, bytes); }
 void ApiFlushQueryResults() { P::Sync::FlushQueryResults(); }
 const uint8_t* ApiSnapshotGds(uint32_t dw_offset, uint32_t dw_count) { return P::Sync::SnapshotGds(dw_offset, dw_count); }
 void ApiReleaseGds(const uint8_t* data) { P::Sync::ReleaseGds(data); }
@@ -194,6 +195,7 @@ const Keel::Renderer kPsm = [] {
 	r.wait_tick_for = ApiWaitTickFor;
 	r.lod_report = ApiLodReport;
 	r.draw_packet = ApiDrawPacket; r.query_result = ApiQueryResult; r.flush_query_results = ApiFlushQueryResults;
+	r.queue_query_clear = ApiQueueQueryClear;
 	r.snapshot_gds = ApiSnapshotGds; r.release_gds = ApiReleaseGds;
 	return r;
 }();

@@ -71,7 +71,7 @@ enum class Ctr : uint8_t {
 	Predication, CondExec, Branch,
 	FlushRequests, FlushesTaken, FlushesHeld, FlushesSkippedInPass, SliceYields,
 	DrainsDraws, DrainsLabel, DrainsPriority, CpuReadSettles,
-	Submissions, Carries, BadPackets,
+	Submissions, Carries, BadPackets, QueryResults, QueryClears,
 	Count
 };
 [[nodiscard]] const char* CtrName(Ctr c) noexcept;

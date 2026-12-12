@@ -62,6 +62,7 @@ Options Options::From(const Config& c) noexcept {
 	o.draw_stage      = c.draw_stage;
 	o.flush_ask       = c.flush_ask;
 	o.slice_drain     = c.slice_drain;
+	o.query_order     = c.query_order;
 	return o;
 }
 
@@ -546,11 +547,27 @@ void Back::EventWrite(const EventWriteOp& op, const Env&) {
 			constexpr uint64_t ready = 1ull << 63u;
 			const uint64_t value = ready | m_synthetic_occlusion;
 			m_synthetic_occlusion = (m_synthetic_occlusion + 1u) & (ready - 1u);
+			// KEEL_CP_QUERY_ORDER: the renderer takes the answer onto the GPU timeline (psm: ordered after a recorded write of that
+			// memory, batched, written before anything may read it); taken: the CP writes nothing (Kyty ExecEventWrite under psm).
+			if (m_o.query_order && m_r->query_result != nullptr && m_r->query_result(op.address, value)) { C().Add(Ctr::QueryResults); break; }
 			CpWrite(op.address, &value, sizeof(value));
 			break;
 		}
 		default: break; // unknown event types are counted by Events, not fatal (design 4.1)
 	}
+}
+
+// KEEL_CP_QUERY_ORDER: a WRITE_DATA that is not "one address" may be the game's clear of an occlusion-query block; the renderer
+// queues it with its batched answers (psm Sync::QueueQueryClear: zeros over memory it has answered queries in) and Back::WriteData
+// then finds it taken (take_query_clear). Only packets WriteData would execute are offered.
+bool Back::QueueQueryClear(const WriteDataOp& op, const uint32_t* src) {
+	if (m_r->queue_query_clear == nullptr || src == nullptr || op.dw_num == 0) return false;
+	const uint32_t dst_sel = ((op.write_control >> 30u) & 1u) | ((op.write_control >> 7u) & 0x1eu);
+	const bool     one     = ((op.write_control >> 16u) & 1u) != 0;
+	if (one || !(dst_sel == 0 || dst_sel == 2 || dst_sel == 4 || dst_sel == 5 || dst_sel == 6)) return false;
+	if (!m_r->queue_query_clear(op.dst, src, uint64_t {op.dw_num} * 4u)) return false;
+	C().Add(Ctr::QueryClears);
+	return true;
 }
 
 void Back::WriteData(const WriteDataOp& op, const uint32_t* src) {
@@ -599,7 +616,10 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
 	m_event_id = env.event_id;
-	if (m_o.draw_stage && m_r->draw_packet != nullptr) m_r->draw_packet(DrawPacketFence(k));
+	uint32_t fence = DrawPacketFence(k);
+	if (m_o.query_order && k == OpKind::WriteData && QueueQueryClear(v.As<WriteDataOp>(), reinterpret_cast<const uint32_t*>(v.data)))
+		fence = kDrawPacketKeeps; // a queued clear of query memory drains nothing (Kyty ExecuteOp: query_clear keeps)
+	if (m_o.draw_stage && m_r->draw_packet != nullptr) m_r->draw_packet(fence);
 	Outcome out;
 	switch (k) {
 		case OpKind::DrawIndex: return DrawIndex(v, env);

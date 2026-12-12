@@ -58,6 +58,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.draw_stage          = B(get, "KEEL_CP_DRAW_STAGE", c.draw_stage);
 	c.flush_ask           = B(get, "KEEL_CP_FLUSH_ASK", c.flush_ask);
 	c.slice_drain         = B(get, "KEEL_CP_SLICE_DRAIN", c.slice_drain);
+	c.query_order         = B(get, "KEEL_CP_QUERY_ORDER", c.query_order);
 	const char* bp        = get("KEEL_CP_BAD_PACKET");
 	c.bad_packet_exit     = bp != nullptr && std::strcmp(bp, "exit") == 0;
 	c.bad_max             = U(get, "KEEL_CP_BAD_MAX", c.bad_max);
