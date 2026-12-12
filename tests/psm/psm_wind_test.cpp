@@ -1,6 +1,12 @@
 // psm-src: src/graphics/host_gpu/renderer/foliageLever.cpp
 // psm-src: src/graphics/shader/shaderStaticKey.cpp
-// psm-flags: -Wno-invalid-offsetof
+// psm-src: src/graphics/shader/recompiler/frontend/decode/ExportOps.cpp
+// psm-src: src/graphics/shader/recompiler/frontend/decode/ImageOps.cpp
+// psm-src: src/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp
+// psm-src: src/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp
+// psm-src: src/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp
+// psm-src: src/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp
+// psm-flags: -Wno-invalid-offsetof -DFMT_HEADER_ONLY
 // The wind detail (KYTY_WIND_STEPS) on psm's draws, CPU only, with a made-up table: the count a listed
 // vertex program gets in its input info, next to the foliage lever's own effects.
 
@@ -11,10 +17,18 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
 namespace Common { // (shaderStaticKey.cpp's checks)
 void DbgExitIfHandler(const char* expr, const char*, int line) {
 	std::fprintf(stderr, "exit if %s (%d)\n", expr, line);
+	std::abort();
+}
+// (the feedback-store detector's decoder, psm_foliage.h)
+[[noreturn]] void DbgExitHandler(const char*, int, std::string_view) {
+	std::abort();
+}
+[[noreturn]] void DbgNotImplementedHandler(const char*, const char*, int) {
 	std::abort();
 }
 } // namespace Common
