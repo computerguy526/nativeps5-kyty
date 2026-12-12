@@ -97,7 +97,8 @@ inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t 
 		return;
 	}
 	auto effect = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
-	if ((effect.ops & FoliageLever::kOpNoStore) == 0 && FeedbackStoreAutoF1(vertex, code)) {
+	// (every program once, listed ones too: the log names both)
+	if (FeedbackStoreAutoF1(vertex, code) && (effect.ops & FoliageLever::kOpNoStore) == 0) {
 		effect.ops |= FoliageLever::kOpNoStore;
 	}
 	FoliageCounts::The().Note(effect.ops, effect.pins.count);
