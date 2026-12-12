@@ -25,6 +25,7 @@
 #include "graphics/psm/psm_target_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -1238,6 +1239,19 @@ void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
 	SurfaceBytes(surface.width, surface.height, surface.depth, bytes_per_element, surface.samples,
 	             least, most);
 	g_target_bytes[surface.address] = least;
+}
+
+static std::atomic<int> g_meta_over_fill {-1};
+bool MetaOverFill() {
+	int on = g_meta_over_fill.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_OVER_FILL", false) ? 1 : 0;
+		g_meta_over_fill.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaOverFillForTest(int on) noexcept {
+	g_meta_over_fill.store(on, std::memory_order_relaxed);
 }
 
 bool DropSurfaceFill(uint64_t address) {

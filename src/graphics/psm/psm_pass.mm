@@ -193,6 +193,17 @@ bool CanContinue(const PassInfo& pass, EndReason& why) {
 	return true;
 }
 
+// NPS5_PSM_META_OVER_FILL: an armed memory fill gave way to the clear that the image's compression data says.
+static void NoteMetaOverFill(uint64_t address, const char* how) {
+	const auto n = ++MutableTargetCounters().meta_over_fill;
+	if (n <= 16 || SurfLogHits(address, 1)) [[unlikely]] {
+		PSM_LOG("meta over fill #%llu p%llu: image 0x%llx (%s): its compression data's clear colour, not the armed fill's word",
+		        static_cast<unsigned long long>(n),
+		        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+		        static_cast<unsigned long long>(address), how);
+	}
+}
+
 void MarkWritten(Attached& a) {
 	if (a.texture != nil && !a.written) {
 		a.written = true;
@@ -669,7 +680,13 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 		if (cleared) {
 			Fr::Take(c.surface.address, Fr::TakeColorClear, slot, g_serial + 1);
 		}
-		if (TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count, clear)) {
+		if (cleared && MetaOverFill()) {
+			// The compression data says cleared: that colour is what the target shows, whatever a fill left in its memory.
+			double filled[4] = {};
+			if (TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count, filled)) {
+				NoteMetaOverFill(c.surface.address, "a pass");
+			}
+		} else if (TakeSurfaceFill(c.surface, c.pixel_format, c.mip, c.base_layer, c.layer_count, clear)) {
 			cleared = true;
 			Fr::Take(c.surface.address, Fr::TakeSurfaceFill, slot, g_serial + 1);
 		}
@@ -1002,16 +1019,17 @@ void ForgetClearableImage(id<MTLTexture> texture) {
 	g_clearable_images.erase((__bridge const void*)texture);
 }
 
-static void ClearImage(id<MTLTexture> base) {
+// 0: nothing made; otherwise the address of the image that was cleared.
+static uint64_t ClearImage(id<MTLTexture> base) {
 	const auto it = g_clearable_images.find((__bridge const void*)base);
 	if (it == g_clearable_images.end() || !MetaClearPending(it->second.meta, 0, 1) ||
 	    !MetaClearNamesColour(it->second.meta) || (base.usage & MTLTextureUsageRenderTarget) == 0) {
-		return;
+		return 0;
 	}
 	const auto color = it->second;
 	double value[4] = {};
 	if (!TakeColorClear(color, value)) {
-		return;
+		return 0;
 	}
 	EndPass(EndReason::Clear);
 	MTLRenderPassDescriptor* rp         = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1023,6 +1041,7 @@ static void ClearImage(id<MTLTexture> base) {
 	EndRenderPass();
 	MarkImageWritten(color.surface.address, base);
 	MutableTargetCounters().sampled_clears++;
+	return color.surface.address;
 }
 
 std::string ClearLogImages(uint64_t meta) {
@@ -1092,18 +1111,18 @@ static bool ClearOwnTexture(id<MTLTexture> base, const ColorAttachment& color) {
 	return true;
 }
 
-static void MaterializePendingClear(id<MTLTexture> base) {
+// Returns the address of the image whose compression data's clear was made into `base` just now (0: none was).
+static uint64_t MaterializePendingClear(id<MTLTexture> base) {
 	if (!AnyMetaClearPending()) {
-		return;
+		return 0;
 	}
 	const auto it = g_clearable.find((__bridge const void*)base);
 	if (it == g_clearable.end()) {
-		ClearImage(base); // (a target knows the colours that only its registers have)
-		return;
+		return ClearImage(base); // (a target knows the colours that only its registers have)
 	}
 	const auto color = it->second.color;
 	if (!MetaClearPending(color.meta, color.base_layer, color.layer_count)) {
-		return;
+		return 0;
 	}
 	if (FindSurface(color.surface.address) != base) {
 		// Another image was drawn over the memory since (a frame's images in one heap, in turns). The hardware shows this
@@ -1111,11 +1130,13 @@ static void MaterializePendingClear(id<MTLTexture> base) {
 		// Otherwise the clear stays for whatever the game does next.
 		if (ClearOwnOn() && color.layer_count == 1 && color.base_layer == 0 && ClearOwnTexture(base, color)) {
 			MutableTargetCounters().sampled_clears++;
+			return color.surface.address;
 		}
-		return;
+		return 0;
 	}
 	ClearTarget(color);
 	MutableTargetCounters().sampled_clears++;
+	return color.surface.address;
 }
 
 void MaterializeDepthClear(uint64_t address, id<MTLTexture> depth) {
@@ -1190,7 +1211,13 @@ void NoteSampled(id<MTLTexture> base) {
 	if (base == nil) {
 		return;
 	}
-	MaterializePendingClear(base);
+	if (const auto cleared = MaterializePendingClear(base); cleared != 0 && MetaOverFill()) {
+		// The image is read through compression data that says cleared: the clear colour is what it shows. A fill of its
+		// memory that is still armed (zeros) would be made over that colour here (psm_target.h MetaOverFill).
+		if (DropSurfaceFill(cleared)) {
+			NoteMetaOverFill(cleared, "sampled");
+		}
+	}
 	MaterializeSurfaceFill(base);
 	Sync::NoteImage((__bridge const void*)base, false);
 	if (g_sampled_count < 32) {

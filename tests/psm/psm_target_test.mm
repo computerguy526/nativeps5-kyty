@@ -144,12 +144,17 @@ void PassBegan(uint64_t serial) {
 	g_pass = serial;
 }
 } // namespace Seen
-void MarkImageWritten(uint64_t, id<MTLTexture>) {}
+std::map<uint64_t, id<MTLTexture>> g_newest; // FindSurface's answer where another image was drawn over a target's memory
+bool g_mark_makes_newest = false; // as the texture registry: an image that is written is the newest at its address
+void MarkImageWritten(uint64_t address, id<MTLTexture> texture) {
+	if (g_mark_makes_newest) {
+		g_newest[address] = texture;
+	}
+}
 bool SurfLogHits(uint64_t, uint64_t) { return false; }
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
 }
-std::map<uint64_t, id<MTLTexture>> g_newest; // FindSurface's answer where another image was drawn over a target's memory
 id<MTLTexture> FindSurface(uint64_t address) {
 	if (const auto it = g_newest.find(address); it != g_newest.end()) {
 		return it->second;
@@ -232,6 +237,7 @@ void Reset() {
 	g_written.clear();
 	g_begins = g_ends = 0;
 	g_next_fresh = false;
+	g_mark_makes_newest = false;
 }
 
 } // namespace
@@ -1001,6 +1007,93 @@ PSM_TEST(surface_fill_clears) {
 	PSM_EQ(px[0], 0xff778899u);
 	PSM_EQ(px[256 * 250 - 1], 0xff778899u);
 	PSM_EQ(GetTargetCounters().fills_consumed, 3u);
+}
+
+// NPS5_PSM_META_OVER_FILL=1 (rayflick3 12-13): an image whose compression data says "cleared" while a fill of its memory is
+// armed shows the clear colour (the hardware reads it through that data), in a pass that takes both and when it is sampled.
+// Off: the fill's word is made last (a 0,0,0,1 layer became 0,0,0,0: one title's dark frames).
+PSM_TEST(a_compression_clear_wins_over_an_armed_fill) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	for (const int on: {0, 1}) {
+		SetMetaOverFillForTest(on);
+		// A pass of the target takes both.
+		Reset();
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			auto rt                         = Color(0x100000, 64, 64);
+			rt.info.cmask_fast_clear_enable = true;
+			rt.cmask.addr                   = 0x700000;
+			rt.clear_word0.word0            = 0xff445566u;
+			Set(hw, 0, rt);
+			Masks(hw, 0xf);
+			(void)BeginOrContinue(BuildPass(hw));
+			EndPass(EndReason::Other);
+			(void)ConsumeSurfaceFill(0x100000, 0x4000, 0); // the game zero-fills its memory ...
+			PSM_CHECK(SurfaceFillPending(0x100000));
+			NoteMetadataWrite(0x700000, 0x10000, true, 0); // ... and clears its compression data
+			PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+			PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+			PSM_NEAR(g_last_pass.colorAttachments[0].clearColor.alpha, on ? 1.0 : 0.0, 0);
+			PSM_CHECK(!SurfaceFillPending(0x100000)); // taken in both cases
+			EndPass(EndReason::Other);
+			g_cb = nil;
+		}));
+		PSM_EQ(GetTargetCounters().meta_over_fill, on ? 1u : 0u);
+		// Sampled through a T# that names the data, in its own texture (another image is the newest at the address until the
+		// clear is made): the clear colour stays.
+		SetClearOwnForTest(true);
+		Reset();
+		g_named_meta.clear();
+		id<MTLBuffer>          out   = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+		__block id<MTLTexture> layer = nil;
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			auto rt                         = Color(0x100000, 64, 64);
+			rt.info.cmask_fast_clear_enable = true;
+			rt.cmask.addr                   = 0x700000;
+			rt.clear_word0.word0            = 0xff445566u;
+			Set(hw, 0, rt);
+			Masks(hw, 0xf);
+			(void)BeginOrContinue(BuildPass(hw));
+			EndPass(EndReason::Other);
+			layer = FindSurface(0x100000);
+			auto* td           = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+			td.usage           = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			td.storageMode     = MTLStorageModePrivate;
+			g_newest[0x100000] = [PsmTest::Device() newTextureWithDescriptor:td];
+			(void)ConsumeSurfaceFill(0x100000, 0x4000, 0);
+			PSM_CHECK(SurfaceFillPending(0x100000));
+			NoteMetadataWrite(0x700000, 0x10000, true, 0);
+			g_named_meta[(__bridge const void*)layer] = 0x700000;
+			g_mark_makes_newest                       = true;
+			NoteSampled(layer);
+			PSM_CHECK(FindSurface(0x100000) == layer);
+			PSM_CHECK(!SurfaceFillPending(0x100000)); // dropped (on) or made over the clear (off)
+			EndPass(EndReason::Blit);
+			[BlitEncoder() copyFromTexture:layer
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(64, 64, 1)
+			                      toBuffer:out
+			             destinationOffset:0
+			        destinationBytesPerRow:256
+			      destinationBytesPerImage:256 * 64];
+			[g_blit endEncoding];
+			g_blit = nil;
+			g_cb   = nil;
+		}));
+		const auto* px = static_cast<const uint32_t*>(out.contents);
+		PSM_EQ(px[0], on ? 0xff445566u : 0u);
+		PSM_EQ(px[64 * 64 - 1], on ? 0xff445566u : 0u);
+		PSM_EQ(GetTargetCounters().meta_over_fill, on ? 1u : 0u);
+		SetClearOwnForTest(false);
+	}
+	SetMetaOverFillForTest(-1);
 }
 
 // NPS5_PSM_FILL_SUPERSEDE=1 (rayflick 12-13): a fill armed for the targets inside it ends where the GPU writes another image
