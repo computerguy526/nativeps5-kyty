@@ -755,6 +755,11 @@ target_include_directories(cp_lead_bound_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(limiter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LimiterTests.cpp")
 target_include_directories(limiter_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
+# KYTY_FRAME_TIMES_LOG: rows written by a writer thread, never by the thread that presents; the present/flip stall sequence
+# with a stalled sink and its negative control (common/frameTimesLog.h, header only), no GPU.
+add_executable(frame_times_log_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameTimesLogTests.cpp")
+target_include_directories(frame_times_log_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # KYTY_MOVIE_LEAN: movie state word, gate, keep/drop decisions and pass tally on synthetic command streams
 # (renderer/movieLean.h, header only), no GPU.
 add_executable(movie_lean_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MovieLeanTests.cpp")
