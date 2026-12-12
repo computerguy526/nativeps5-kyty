@@ -58,21 +58,24 @@ private:
 // "made: texture make 12x 48.0 MiB, staging make 1x 64.0 MiB" for what grew since `last` (which is brought up to date);
 // "" when nothing did.
 struct Snapshot {
-	uint64_t count[static_cast<int>(Op::Count)] {}, bytes[static_cast<int>(Op::Count)] {};
+	uint64_t count[static_cast<int>(Op::Count)] {}, bytes[static_cast<int>(Op::Count)] {}, ns[static_cast<int>(Op::Count)] {};
 };
 inline std::string Grown(Snapshot& last) {
 	std::string out;
 	for (int i = 0; i < static_cast<int>(Op::Count); i++) {
 		const auto&    t = Of(static_cast<Op>(i));
 		const uint64_t c = t.count.load(std::memory_order_relaxed), b = t.bytes.load(std::memory_order_relaxed);
+		const uint64_t n = t.ns.load(std::memory_order_relaxed);
 		if (c != last.count[i]) {
 			char buf[96];
-			std::snprintf(buf, sizeof(buf), "%s%s %llux %.1f MiB", out.empty() ? "made: " : ", ", Name(static_cast<Op>(i)),
-			              static_cast<unsigned long long>(c - last.count[i]), double(b - last.bytes[i]) / 1048576.0);
+			std::snprintf(buf, sizeof(buf), "%s%s %llux %.1f MiB %.1f ms", out.empty() ? "made: " : ", ", Name(static_cast<Op>(i)),
+			              static_cast<unsigned long long>(c - last.count[i]), double(b - last.bytes[i]) / 1048576.0,
+			              double(n - last.ns[i]) / 1e6);
 			out += buf;
 		}
 		last.count[i] = c;
 		last.bytes[i] = b;
+		last.ns[i]    = n;
 	}
 	return out;
 }

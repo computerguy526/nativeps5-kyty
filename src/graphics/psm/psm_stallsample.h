@@ -70,8 +70,7 @@ private:
 
 // Whether a waiting (not running) thread is sampled in mode 2: only the threads a frame passes through.
 [[nodiscard]] inline bool StackThread(const std::string& name, bool first_thread) {
-	return first_thread || name == "psm draws" || name == "kyty:Thread_Gpu" || name == "kyty:CpSequencer" ||
-	       name == "psm completion" || name == "psm events";
+	return first_thread || name == "psm draws" || name == "kyty:Thread_Gpu" || name == "kyty:CpSequencer";
 }
 
 // Whether the sampler should look now: a frame is overdue by half the threshold.

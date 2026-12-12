@@ -366,6 +366,9 @@ id<MTLBuffer>       g_null;
 UnfairLock          g_res_lock;
 id<MTLResidencySet> g_sets[int(ResidencyClass::Count)];
 std::atomic<bool>   g_set_dirty[int(ResidencyClass::Count)];
+// A diagnostic (ResidencyDiag): what the commits of each set carried.
+std::atomic<uint64_t> g_res_added[int(ResidencyClass::Count)], g_res_removed[int(ResidencyClass::Count)],
+    g_res_commit_ns[int(ResidencyClass::Count)], g_res_commits[int(ResidencyClass::Count)];
 struct ResidentEntry {
 	ResidencyClass    cls;
 	id<MTLAllocation> held; // an address in the map is never reused by another allocation
@@ -1845,6 +1848,32 @@ uint32_t BackPointer(uint64_t address, uint64_t size) {
 
 // === residency ===================================================================================
 
+std::string ResidencyDiag() {
+	static uint64_t last[int(ResidencyClass::Count)][4] {};
+	std::string     out;
+	for (int i = 0; i < int(ResidencyClass::Count); i++) {
+		const uint64_t now[4] = {g_res_added[i].load(), g_res_removed[i].load(), g_res_commit_ns[i].load(), g_res_commits[i].load()};
+		if (now[3] != last[i][3]) {
+			uint64_t count = 0, bytes = 0;
+			{
+				const Guard lock(g_res_lock);
+				if (g_sets[i] != nil) {
+					count = g_sets[i].allocationCount;
+					bytes = g_sets[i].allocatedSize;
+				}
+			}
+			char buf[160];
+			std::snprintf(buf, sizeof(buf), "%s%s set %llu commits %.1f ms +%llu -%llu of %llu (%.0f MiB)", out.empty() ? "residency: " : ", ",
+			              i == int(ResidencyClass::Static) ? "static" : "dynamic", (unsigned long long)(now[3] - last[i][3]),
+			              double(now[2] - last[i][2]) / 1e6, (unsigned long long)(now[0] - last[i][0]),
+			              (unsigned long long)(now[1] - last[i][1]), (unsigned long long)count, double(bytes) / 1048576.0);
+			out += buf;
+		}
+		for (int k = 0; k < 4; k++) last[i][k] = now[k];
+	}
+	return out;
+}
+
 id<MTLResidencySet> ResidencySet(ResidencyClass cls) {
 	return g_sets[int(cls)];
 }
@@ -1861,6 +1890,7 @@ void AddResident(id<MTLAllocation> allocation, ResidencyClass cls) {
 	}
 	[g_sets[int(cls)] addAllocation:allocation];
 	g_set_dirty[int(cls)].store(true, std::memory_order_release);
+	g_res_added[int(cls)].fetch_add(1, std::memory_order_relaxed);
 	Add(g_stats.residency_count);
 }
 
@@ -1885,6 +1915,8 @@ void CommitSets() {
 		[g_sets[i] commit];
 		Add(g_stats.residency_commits);
 		Add(g_stats.residency_ns, NowNs() - start);
+		g_res_commit_ns[i].fetch_add(NowNs() - start, std::memory_order_relaxed);
+		g_res_commits[i].fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
@@ -1917,6 +1949,7 @@ void ReleaseCompleted() {
             const auto it = g_resident.find((__bridge const void*)a);
             if (it == g_resident.end()) return;
             [g_sets[int(it->second.cls)] removeAllocation:a];
+            g_res_removed[int(it->second.cls)].fetch_add(1, std::memory_order_relaxed);
             g_set_dirty[int(it->second.cls)].store(true, std::memory_order_release);
             g_resident.erase(it);
             g_stats.residency_count.fetch_sub(1, std::memory_order_relaxed);

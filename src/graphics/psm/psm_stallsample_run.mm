@@ -117,7 +117,7 @@ void SampleOnce(std::string (*describe)(uint64_t)) {
 		mach_msg_type_number_t   n = THREAD_BASIC_INFO_COUNT;
 		if (thread_info(threads[i], THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &n) != KERN_SUCCESS) continue;
 		const bool running = info.run_state == TH_STATE_RUNNING;
-		if (!running) {
+		if (!running || g_mode >= 3) { // mode 3: only the frame's own threads, running or not
 			if (g_mode < 2) continue;
 			char name[64] = "";
 			if (const pthread_t pt = pthread_from_mach_thread_np(threads[i]); pt != nullptr) (void)pthread_getname_np(pt, name, sizeof(name));
@@ -167,7 +167,7 @@ void NoteFrame(uint64_t now_ns) noexcept {
 
 std::string Take() {
 	const std::lock_guard lock(g_mutex);
-	return g_counts.Take(g_mode >= 2 ? 14 : 6);
+	return g_counts.Take(g_mode >= 2 ? 40 : 6);
 }
 
 } // namespace Libs::Graphics::Psm::StallSampleRun

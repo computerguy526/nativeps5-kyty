@@ -353,7 +353,9 @@ void LongFrameLine() {
 		last_faults = ev.faults;
 		last_cow    = ev.cow_faults;
 	}
+	const std::string res = Memory::ResidencyDiag();
 	if (!made.empty()) note += (note.empty() ? "" : " | ") + made;
+	if (!res.empty()) note += (note.empty() ? "" : " | ") + res;
 	const auto line    = tracker.Observe(NowNs(), g.presents, c, note);
 	const auto sampled = sampling ? StallSampleRun::Take() : std::string();
 	if (!line.empty()) {

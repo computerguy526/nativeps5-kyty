@@ -20,10 +20,10 @@ PSM_TEST(grown_names_what_grew_since_the_last_look) {
 	Snapshot last;
 	(void)Grown(last);
 	PSM_CHECK(Grown(last).empty());
-	Note(Op::StagingNew, 5, 64u << 20u);
-	Note(Op::CbCommit, 5);
+	Note(Op::StagingNew, 2'500'000, 64u << 20u);
+	Note(Op::CbCommit, 0);
 	const std::string line = Grown(last);
-	PSM_CHECK(line == "made: staging make 1x 64.0 MiB, command buffer commit 1x 0.0 MiB");
+	PSM_CHECK(line == "made: staging make 1x 64.0 MiB 2.5 ms, command buffer commit 1x 0.0 MiB 0.0 ms");
 	PSM_CHECK(Grown(last).empty());
 }
 PSM_TEST_MAIN()

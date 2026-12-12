@@ -254,6 +254,9 @@ uint32_t BackPointer(uint64_t address, uint64_t size);
 // Static: guest windows, upload chunks, BDA tables. Dynamic: textures/heaps of the other packages.
 enum class ResidencyClass : uint8_t { Static, Dynamic, Count };
 [[nodiscard]] id<MTLResidencySet> ResidencySet(ResidencyClass cls);
+// A diagnostic for the long-frame line, called once a frame: what each set's commits since the last call carried
+// ("residency: dynamic set 2 commits 44.1 ms +1061 -0 of 4203 (2100 MiB)"); "" when no commit.
+std::string ResidencyDiag();
 // Any thread. The allocation is held until RemoveResident's tick completed.
 void AddResident(id<MTLAllocation> allocation, ResidencyClass cls = ResidencyClass::Dynamic);
 void RemoveResident(id<MTLAllocation> allocation);
