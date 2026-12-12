@@ -423,8 +423,9 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				break;
 			}
 			if (nbytes == 0 && dw != 0 && !rp.image.Covers(addr, static_cast<uint64_t>(dw) * 4u)) {
-				// a counts-only submit (no words recorded) replays only over memory earlier records put there
-				stats->Problem("counts-only submit outside the replayed memory");
+				// a counts-only submit (the recorder could not read its words) replays only over memory earlier records put
+				// there; elsewhere the library would parse unmapped memory: skipped and counted (not a mismatch)
+				++stats->submits_unmapped;
 				break;
 			}
 			if (nbytes != 0 && !rp.Mem(addr, words, nbytes, false)) {
@@ -539,9 +540,9 @@ std::string FormatStats(const ReplayStats& s) {
 	std::snprintf(t, sizeof(t),
 	              "records %" PRIu64 ", calls %" PRIu64 " (skipped duplicate submits %" PRIu64 ", skipped calls %" PRIu64 "), submits %" PRIu64 " (%" PRIu64
 	              " words), faults %" PRIu64 ", frames %" PRIu64 ", mem %" PRIu64
-	              " bytes, mismatches %" PRIu64 "%s\n",
+	              " bytes, mismatches %" PRIu64 "%s%s\n",
 	              s.records, s.calls, s.calls_skipped_submit, s.calls_skipped, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
-	              s.mismatches, s.truncated ? ", TRUNCATED" : "");
+	              s.mismatches, s.truncated ? ", TRUNCATED" : "", s.submits_unmapped != 0 ? ", counts-only submits over unmapped memory skipped" : "");
 	out += t;
 	std::snprintf(t, sizeof(t),
 	              "host callbacks: log %" PRIu64 " add %" PRIu64 " del %" PRIu64 " deliver %" PRIu64

@@ -451,11 +451,7 @@ int main() {
 			short_words = short_words || p.find("fewer words than its dw_num") != std::string::npos;
 		}
 		CHECK(short_words);
-		bool outside = false;
-		for (const auto& p : st.problems) {
-			outside = outside || p.find("counts-only submit outside") != std::string::npos;
-		}
-		CHECK(outside);
+		CHECK(st.submits_unmapped == 1); // counted, not a mismatch
 		CHECK(st.submits == 2); // only capture A's two submits reached the library
 	}
 

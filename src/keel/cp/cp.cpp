@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #include "keel/cp/back.h"
 #include "keel/cp/back_ports.h"
@@ -150,11 +152,10 @@ void Shutdown() {
 	// Not freed: label completions, deferred writes and EOP interrupts the renderer still holds (defer_priority) point at Back,
 	// EngineCore and the ports, and the renderer runs them when it shuts down after us (agc Shutdown -> ShutdownGpu) or when a
 	// late tick completes. Freeing here was a use-after-free at exit: the State is kept (reachable, one per Start).
-	static std::atomic<State*> g_retired[8] {};
-	for (auto& slot : g_retired) {
-		State* none = nullptr;
-		if (slot.compare_exchange_strong(none, st)) return;
-	}
+	static std::mutex          retired_mu;
+	static std::vector<State*> retired;
+	std::lock_guard<std::mutex> g(retired_mu);
+	retired.push_back(st);
 }
 bool Running() noexcept { return g_state.load(std::memory_order_acquire) != nullptr; }
 

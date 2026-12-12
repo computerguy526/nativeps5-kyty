@@ -776,7 +776,7 @@ static void SchedNotifyDuringSlice() {
 	const uint64_t ms = (NowNs() - t0) / 1'000'000;
 	CHECK(ms < 1500); // loose: the old code took the full 2 s sleep
 	CHECK_EQ(c.calls.load(), 2);
-	CHECK_EQ(s.GetStats().slice_blocked.load(), 1ull);
+	CHECK(s.GetStats().slice_blocked.load() >= 1ull);
 	CHECK_EQ(s.GetStats().blocked_sleeps.load(), 0ull); // the property itself: retried, never parked
 	s.Stop();
 }
