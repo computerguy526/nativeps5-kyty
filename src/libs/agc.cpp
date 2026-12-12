@@ -2,9 +2,24 @@
 #if defined(KEEL_GPU)
 #include "keel/cp.h"
 #include "keel/cp/front_glue.h"
+#include "keel/cp/cp_threads.h"
+#include "keel/cp/host_threads.h"
 #include "keel/cp/rig.h"
+#include "keel/threads.h"
+#include "common/cpuPlacement.h"
+#include "common/threads.h"
 namespace Libs::Graphics { class CommandBuffer; class RenderContext; }
 namespace Keel::Cp { // src/keel/cp/ports_kyty.cpp
+// KEEL_CP_HOST_THREADS (default on): keel_cp's threads get what Kyty's CP threads give themselves (keel/cp/host_threads.h).
+inline void KytyHostThreadRole(Keel::Threads::Role role, const char* name) {
+	static const HostThreadOps ops {
+	    [] { Common::RaiseCurrentThreadPriority(); },
+	    [](Keel::Threads::Role r, const char* n) { (void)Keel::Threads::ApplyRole(r, n); },
+	    [] { Common::PlaceCurrentThread(Common::ThreadRole::Cp); },
+	    [] { Common::PlaceCurrentThreadSequencer(); },
+	};
+	ApplyHostThread(ops, role, name);
+}
 void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)());
 void FillKytyPorts(Ports* p);
 }
@@ -124,6 +139,9 @@ void Initialize() {
 		Keel::Cp::RegisterFront(&Keel::Cp::shadow::HashRegs); // the slice runner (KEEL_CP=1) and the shadow's reference front (KEEL_CP=2)
 		static Keel::Cp::Ports cp_ports;
 		Keel::Cp::FillKytyPorts(&cp_ports);
+		if (cp_config.host_threads) {
+			Keel::Cp::SetRoleApplier(&Keel::Cp::KytyHostThreadRole); // before Start: the threads apply it first thing
+		}
 		Keel::Cp::BindKytyPorts(g_renderer, []() -> CommandBuffer& { return g_renderer->GetCommandScheduler().Current(); });
 		const Keel::Renderer*   cp_renderer = Keel::Current();
 		const Keel::Cp::Ports*  cp_use      = &cp_ports;

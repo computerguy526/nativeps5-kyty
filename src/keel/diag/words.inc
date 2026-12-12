@@ -20,6 +20,7 @@ KEEL_WORD(KEEL_CP_BAD_MAX, Int, "16", "keel", "keel_cp: abandoned bad buffers pe
 KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer dumps (local, game data, never in git)")
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
+KEEL_WORD(KEEL_CP_HOST_THREADS, Bool, "1", "keel", "keel_cp: its parser / recorder threads take the host priority, NPS5_QOS_GPU registration and placement as Kyty CP threads do; 0 = off")
 KEEL_WORD(KEEL_CP_FLIP_HOOKS, Bool, "1", "keel", "keel_cp: after each flip run the host frame-boundary hooks (Kyty CpFlipHooks: live switches, scene poll, foliage lever scene); 0 = off")
 KEEL_WORD(KEEL_CP_QUERY_ORDER, Bool, "0", "keel", "keel_cp: occlusion dumps via Renderer::query_result, query-memory clears via queue_query_clear (Kyty under psm)")
 KEEL_WORD(KEEL_CP_SHADOW_EXIT, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
