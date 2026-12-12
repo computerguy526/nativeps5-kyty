@@ -59,7 +59,8 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 		if (c.found && c.write_guest && c.size != 0) {
 			const uint64_t v = c.value;
 			p->write(c.address, &v, static_cast<uint64_t>(c.size));
-			m_journal.Forget(c.address, c.size); // the label is newer than any journal value under it
+			// No journal Forget here: Write retired the values older than this label; a value journaled since (a later
+			// GPU-timeline WRITE_DATA over the word) is newer than the label and stays the answer.
 		}
 		m_completions.fetch_add(1, std::memory_order_relaxed);
 	}

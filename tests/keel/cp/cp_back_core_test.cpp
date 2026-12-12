@@ -187,6 +187,19 @@ void TestJournalLabelOver(Fake::Schedule s) {
 	CHECK(res.result.suspended);
 }
 
+// Review round 2: a WRITE_DATA journaled AFTER the label (newer than it) is still the answer once the label completed.
+void TestJournalNewerThanLabel(Fake::Schedule s) {
+	Rig r(s);
+	r.st.write_data_ok = true;
+	r.back->BeginSubmission();
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5400, 1, 0)));
+	uint32_t two = 2; WriteDataOp wd; wd.dst = 0x5400; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &two, 4));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5400, 2)).View(), E());
+	CHECK(!res.result.suspended);
+}
+
 int main() {
 	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
 		TestSplitLabelVisibility(s);
@@ -195,6 +208,7 @@ int main() {
 		TestFlips(s);
 		TestPredicationCondBranch(s);
 		TestJournalLabelOver(s);
+		TestJournalNewerThanLabel(s);
 	}
 	const std::string a = RunStream(Fake::Schedule::Immediate);
 	CHECK(a.find("wait suspended") == std::string::npos);
