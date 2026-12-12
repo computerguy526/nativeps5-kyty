@@ -61,6 +61,11 @@ bool DecodeClearWords(Prospero::BufferFormat format, uint32_t word0, uint32_t wo
 bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8_t code,
                    double out[4]);
 
+// NPS5_PSM_SURF_LOG (psm_surflog.h, a diagnostic): whether this memory is logged in this frame (psm_texture.mm), and the
+// metadata ranges over it with their state (psm_target.mm).
+[[nodiscard]] bool SurfLogHits(uint64_t address, uint64_t size);
+void               SurfLogMeta(const char* why, uint64_t address, uint64_t size);
+
 TargetCounters& MutableTargetCounters();
 void            ResetTargetStateForTests();
 

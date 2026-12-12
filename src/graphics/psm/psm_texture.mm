@@ -15,11 +15,14 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_surflog.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <string>
 #include <cstring>
 #include <dlfcn.h>
 #include <deque>
@@ -264,6 +267,39 @@ struct State {
 State& G() {
 	static auto* state = new State;
 	return *state;
+}
+
+// NPS5_PSM_SURF_LOG (psm_surflog.h).
+SurfLog::Window& SurfWindow() {
+	static SurfLog::Window w = [] {
+		SurfLog::Window v;
+		v.Init(std::getenv("NPS5_PSM_SURF_LOG"), std::getenv("NPS5_PSM_SURF_LOG_AT"), EnvInt("NPS5_PSM_SURF_LOG_FRAMES", 6));
+		return v;
+	}();
+	return w;
+}
+unsigned long long SurfPresent() {
+	return static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed));
+}
+void SurfLine(const char* what, const Surface& s) {
+	PSM_LOG("surf p%llu f%llu %s: #%llu 0x%llx+0x%llx %ux%ux%u pf %u fmt %u tile %u%s%s%s%s%s wf %llu uf %llu acq %llu ws %llu meta %llx",
+	        SurfPresent(), (unsigned long long)G().frame, what, (unsigned long long)s.uid, (unsigned long long)s.address,
+	        (unsigned long long)s.size, s.layout.width, s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers,
+	        s.pixel_format, uint32_t(s.layout.format), uint32_t(s.layout.tile), s.target ? " target" : " read-only",
+	        s.gpu_written ? " gpu" : "", s.has_content ? " content" : " empty", s.memory_newer ? " memnewer" : "",
+	        s.texture == nil ? " notex" : "", (unsigned long long)s.write_frame, (unsigned long long)s.use_frame,
+	        (unsigned long long)s.acquired, (unsigned long long)s.write_serial, (unsigned long long)s.meta);
+}
+void SurfAll(const char* what, uint64_t address, uint64_t size) {
+	for (const auto& [base, list]: G().surfaces) {
+		for (const auto& p: list) {
+			if (p->address < address + size && address < p->address + p->size) {
+				const bool whole = address <= p->address && address + size >= p->address + p->size;
+				SurfLine(whole ? "  over (whole)" : "  over (part)", *p);
+			}
+		}
+	}
+	SurfLogMeta(what, address, size);
 }
 
 // --- textures ------------------------------------------------------------------------------------
@@ -943,6 +979,9 @@ bool CopyFromMirror(Surface& s);
 
 // NPS5_PSM_TEX_LOG=<lines>: guest bytes uploaded again, from present NPS5_PSM_TEX_LOG_AT (600) on.
 void LogUpload(const Surface& s, const char* why) {
+	if (SurfWindow().Hits(s.address, s.size)) [[unlikely]] {
+		SurfLine((std::string("upload, ") + why).c_str(), s);
+	}
 	static int64_t       left = EnvInt("NPS5_PSM_TEX_LOG", 0);
 	static const int64_t at   = EnvInt("NPS5_PSM_TEX_LOG_AT", 600);
 	// NPS5_PSM_TEX_LOG_TARGETS=1: only of images the GPU can write and of ones with compression, the first three of each.
@@ -1487,6 +1526,9 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 			return nullptr;
 		}
 	}
+	if (SurfWindow().Hits(best->address, best->size)) [[unlikely]] {
+		SurfLine(use.storage ? "T# lookup, storage" : "T# lookup, sampled", *best);
+	}
 	return best;
 }
 
@@ -1764,6 +1806,9 @@ struct MayCommit {
 // The GPU writes the surface in the tick being recorded.
 void NoteWritten(Surface& s) {
 	auto& g        = G();
+	if (s.write_frame != g.frame && SurfWindow().Hits(s.address, s.size)) [[unlikely]] {
+		SurfLine("written (first this frame)", s);
+	}
 	if (!s.gpu_written) {
 		// A T# of the same memory in another form may now be a copy of it (FindMirror).
 		if (const auto* list = SurfacesAt(s.address); list != nullptr && list->size() > 1) {
@@ -2416,14 +2461,19 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 			return nil;
 		}
 	}
+	const char* path = "fresh";
 	if (TakeDepthNumbers(*s)) {
 		// Not fresh: the image's texels.
+		path = "depth numbers";
 	} else if (s->has_content) {
 		EnsureCurrent(*s);
+		path = "kept";
 		if (ResolveAlias(*s) && fresh != nullptr) {
 			*fresh = true;
+			path   = "kept, alias: fresh";
 		}
 	} else if (FilledInMemory(*s)) {
+		path = "filled in memory";
 		// Never drawn to, but its memory was just filled (a compute clear): it starts from that.
 		s->version = Memory::Version(s->address, s->size);
 		g.stats.memory_uploads++;
@@ -2431,6 +2481,9 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		Upload(*s);
 	} else if (fresh != nullptr) {
 		*fresh = true;
+	}
+	if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+		SurfLine((std::string("target taken, ") + path).c_str(), *s);
 	}
 	s->use_tick  = Sync::CurrentTick();
 	s->use_frame = g.frame;
@@ -2499,8 +2552,17 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 	s->acquired = g.next_acquire++;
 }
 
+bool SurfLogHits(uint64_t address, uint64_t size) {
+	return SurfWindow().Hits(address, size);
+}
+
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	auto& g = G();
+	if (size >= 4096 && SurfWindow().Hits(address, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu f%llu buffer write 0x%llx+0x%llx", SurfPresent(), (unsigned long long)g.frame,
+		        (unsigned long long)address, (unsigned long long)size);
+		SurfAll("buffer write", address, size);
+	}
 	// A buffer write of a kept surface's own bytes (not the binding of a whole heap, which says nothing): they count.
 	for (size_t i = 0; i < g.kept.size();) {
 		const auto [lo, hi] = g.kept[i];
@@ -3202,6 +3264,14 @@ void TextureFrameEnd() {
 	CheckTextures();
 	auto& g = G();
 	g.frame++;
+	if (SurfWindow().On()) [[unlikely]] {
+		const bool was = SurfWindow().Active();
+		SurfWindow().Frame(g.frame, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (SurfWindow().Active() || was) {
+			PSM_LOG("surf p%llu f%llu ---- frame %s", SurfPresent(), (unsigned long long)g.frame,
+			        SurfWindow().Active() ? "logged" : "log ends");
+		}
+	}
 	if ((g.frame & 15u) == 0) {
 		ApplyUnmaps();
 		DropIdle();
