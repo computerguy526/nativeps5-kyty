@@ -41,10 +41,6 @@ inline constexpr Row Allowed[] = {
     {"Libs::Graphics::InitializeSplashScreen", "no splash screen"},
     {"Libs::Graphics::RenderDocInit", "no such tool on macOS"},
     {"Libs::Graphics::RenderDocRequestCapture", "no such tool on macOS"},
-    // Numbers for a log.
-    {"Libs::Graphics::LowLatency::BeginCpuFlip", "times of the latency log"},
-    {"Libs::Graphics::LowLatency::EndCpuFlip", "times of the latency log"},
-    {"Libs::Graphics::LowLatency::TakeCpuFlipFrame", "times of the latency log"},
     // KYTY_CERT_SETTLE: the caller only adds up what comes back, for a log line.
     {"Libs::Graphics::TextureCache::ReleaseSupersededGpuOwnership", "psm's images own no guest memory"},
     {"Libs::Graphics::BufferCache::SettleRefusedPages", "psm refuses no reads"},
