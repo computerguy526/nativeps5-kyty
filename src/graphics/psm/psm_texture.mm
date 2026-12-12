@@ -2719,6 +2719,7 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word) {
 		if (s->memory_newer || !MetaRules::ProvenFillTakes(address, size, image)) {
 			continue;
 		}
+		G().note_changes++; // WRITE_NOTE_ONCE's shadow count: this image takes its memory again
 		s->memory_newer = true;
 		s->proven_clear = in_order;
 		s->proven_word  = word;
