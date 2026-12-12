@@ -212,6 +212,7 @@ void TestOneBuffer(Gpu& gpu) {
 	(void)M::BdaPageTable();
 	bool same = true, inside = true, table = true;
 	for (const auto& r: ranges) (void)M::Resolve(r.address, r.size);
+	M::FlushPendingBda(); // NPS5_PSM_WINDOW_BATCH=1: the table gets the new windows here
 	const auto made = M::GetStats().windows_made;
 	for (const auto& r: ranges) {
 		const auto ref = M::Resolve(r.address, r.size);

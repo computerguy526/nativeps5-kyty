@@ -484,6 +484,13 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 		// Committed work may read the page table as it changes: the memory is resident first.
 		if (g_bda_live && g_batch_publish && g_bda_table != nullptr) {
 			// One residency commit for the whole burst (FlushPendingBda) instead of one per window.
+			// The table's pieces are made now: a draw that asks for the table next gets the one that will hold them.
+			if (!g_bda_flat) {
+				for (uint64_t page = lo >> HostPageBits; page < hi >> HostPageBits; page += BdaChunkBytes / sizeof(uint64_t)) {
+					BdaUseChunk(page * sizeof(uint64_t) / BdaChunkBytes);
+				}
+				BdaUseChunk(((hi >> HostPageBits) - 1) * sizeof(uint64_t) / BdaChunkBytes);
+			}
 			w->pending = true;
 			g_bda_pending.push_back(w);
 			Add(g_stats.bda_pages, (hi - lo) >> HostPageBits);
@@ -1721,6 +1728,7 @@ void CommitSets() {
 
 // What completed ticks were the last to use leaves its set, then is freed, outside every lock.
 void ReleaseCompleted() {
+	FlushPendingBda(); // a retired window's entries leave only after its replacement's are in
 	const uint64_t       done = g_timeline.completed != nullptr ? DoneTick() : 0;
 	std::vector<Window*> gone;
 	{

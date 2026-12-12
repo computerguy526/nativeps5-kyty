@@ -248,6 +248,8 @@ void AddResident(id<MTLAllocation> allocation, ResidencyClass cls = ResidencyCla
 void RemoveResident(id<MTLAllocation> allocation);
 // psm_device: before every [cb commit]. Also releases what completed ticks used last.
 void CommitResidency();
+// NPS5_PSM_WINDOW_BATCH: the windows made since the last call enter the page table now (one residency commit).
+void FlushPendingBda();
 
 #endif // __OBJC__
 
