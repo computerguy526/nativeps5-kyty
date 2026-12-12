@@ -760,9 +760,27 @@ void PublishSources(const ShaderRecompiler::IR::CompiledShaderInfo& info,
 			continue;
 		}
 		ShaderBufferResource descriptor {};
-		std::memcpy(&descriptor, resources.buffers[i].dwords.data(), sizeof(descriptor));
+		std::copy_n(resources.buffers[i].dwords.begin(), 4, descriptor.fields);
 		if (const auto size = descriptor.GetSize(); size >= 4096u) {
 			(void)PublishTarget(descriptor.Base48(), size);
+		}
+	}
+}
+
+// NPS5_PSM_HTILE_EXPAND (psm_htile_expand.h): an HTILE this dispatch binds, which draws wrote since the game last
+// wrote it, gets the words the depth block would have left before the kernel runs. (A plain fill is left alone: it
+// only writes the words.)
+void ExpandHtiles(const ShaderRecompiler::IR::CompiledShaderInfo& info,
+                  const ShaderRecompiler::IR::ResourceSnapshot&   resources) {
+	if (!HtileExpandOn()) [[likely]] {
+		return;
+	}
+	const auto count = std::min(info.info.buffers.size(), resources.buffers.size());
+	for (size_t i = 0; i < count; i++) {
+		ShaderBufferResource descriptor {};
+		std::copy_n(resources.buffers[i].dwords.begin(), 4, descriptor.fields);
+		if (const auto base = descriptor.Base48(); base != 0) {
+			(void)ExpandHtileBeforeUse(base, descriptor.GetSize());
 		}
 	}
 }
@@ -886,6 +904,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		return;
 	}
 
+	if (!fill) {
+		ExpandHtiles(program->info, *input.stage.resources); // NPS5_PSM_HTILE_EXPAND
+	}
 	if (g_dispatch_hook != nullptr && !gpu_counts) [[unlikely]] {
 		if (g_dispatch_hook(program->info, *input.stage.resources)) {
 			return;

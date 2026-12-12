@@ -65,6 +65,9 @@ void NeedsPassEnd() noexcept {}
 bool HoldsDispatches() noexcept {
 	return g_held;
 }
+bool FillOwn(uint64_t, uint64_t, uint32_t) {
+	return true;
+}
 } // namespace Sync
 namespace Memory {
 uint32_t g_guest_word = 0xffffffffu; // what every guest dword reads as
