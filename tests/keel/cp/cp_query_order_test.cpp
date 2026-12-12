@@ -188,9 +188,30 @@ void TestNoStage() {
 	CHECK(r.m.fences.empty());
 	CHECK_EQ(r.m.taken, 1u);
 }
+
+// conformance query_answers_alone (keelonecp 12-13): a declined (or unordered) dump publishes the answer into all 16 DB slots,
+// 16 bytes apart, and leaves the other counter of each pair alone (Kyty ExecEventWrite). Negative control: before the fix only
+// slot 0 was written, so slot 15 kept the clear's zeros.
+void TestDumpAllDbs() {
+	for (const bool word : {false, true}) {
+		Rig r(word);
+		r.m.take_results = false; // declined: the CP writes
+		std::vector<uint8_t> marks(32u * 8u, 0x5a);
+		Fake::Wr(0xa0000, marks.data(), marks.size());
+		r.Dump(0xa0000);
+		CHECK_EQ(Fake::Rd(0xa0008 + 15u * 16u), 0x5a5a5a5a5a5a5a5aull); // the other counter of a pair: untouched
+		r.Dump(0xa0008); // the end counters, 8 bytes into the block
+		for (uint32_t db = 0; db < 16u; db++) {
+			CHECK_EQ(Fake::Rd(0xa0000 + db * 16u), (1ull << 63u) | 0u);
+			CHECK_EQ(Fake::Rd(0xa0008 + db * 16u), (1ull << 63u) | 1u);
+		}
+		CHECK_EQ(Fake::Rd(0xa0000 + 32u * 8u, 1), uint64_t {0}); // nothing past the last end slot
+	}
+}
 } // namespace
 
 int main() {
+	TestDumpAllDbs();
 	TestOff();
 	TestDumpTaken();
 	TestClearQueued();

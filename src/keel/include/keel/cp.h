@@ -49,7 +49,7 @@ struct Config {
 	bool     bundle_compact        = false;  // KYTY_BUNDLE_COMPACT
 	uint32_t gfx_slice_draws       = 0;      // GFX_SLICE_DRAWS
 	bool     flush_ask             = false;  // KEEL_CP_FLUSH_ASK: the back's optional submits (idle GPU, end-of-pipe batch) ask the renderer's slice rule (hold / wait / commit) as Kyty's BufferFlush does, instead of committing
-	bool     query_order           = false;  // KEEL_CP_QUERY_ORDER: occlusion dumps (EVENT_WRITE 0x39) go through Renderer::query_result and the game's clears of query memory through queue_query_clear, as Kyty's command processor does under psm (NPS5_PSM_QUERY_ORDER / _BATCH); off: the CP writes both now
+	bool     query_order           = true;   // KEEL_CP_QUERY_ORDER (parity fix, default on since keelonecp 12-13; 0 = off for A/B): occlusion dumps (EVENT_WRITE 0x39) go through Renderer::query_result and the game's clears of query memory through queue_query_clear, as Kyty's command processor does under psm (NPS5_PSM_QUERY_ORDER / _BATCH); off: the CP writes both now
 	bool     slice_drain           = false;  // KEEL_CP_SLICE_DRAIN: the slice-end question (Renderer::slice_end) is asked after the renderer's draw stage is drained, as Kyty's CommandScheduler::Flush does, so the renderer sees its open pass and holds instead of cutting it
 	bool     wait_now              = false;  // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads its word without settling GPU work (Kyty ReadDecision SiteWait -> ReadGuestNow); a failed wait on a word the GPU owes asks the slice rule to commit, the scheduler asks again. Off: every wait read commits and waits for the GPU (SAROS: ~157 a frame)
 	bool     host_threads          = true;   // KEEL_CP_HOST_THREADS (bug fix, default on; 0 = off for A/B): the host's role applier (SetRoleApplier) is installed before Start, so keel:cp-rec / keel:cp-parse get what Kyty's CP threads give themselves (priority / NPS5_QOS_GPU registration, placement)
@@ -60,6 +60,7 @@ struct Config {
 	bool     label_reset           = false;  // NPS5_PSM_LABEL_RESET: in split mode too, a zero is written at record time
 	bool     indirect_threads      = true;   // KEEL_CP_INDIRECT_THREADS (bug fix, default on; 0 = off for A/B): a DISPATCH_INDIRECT whose counts are threads (initiator bit 5) is read by the CP and sent as a direct dispatch, as Kyty's ExecDispatchIndirect does under psm; off: the renderer gets the address and takes the counts for groups
 	bool     frame_tick            = false;  // KEEL_CP_FRAME_TICK: a finished submission notes the newest tick with recorded work (Renderer::recorded_tick, as Kyty), not the open tick, as what FrameEnd waits for
+	bool     callee_copy           = true;   // KEEL_CP_CALLEE_COPY (bug fix, default on; 0 = off for A/B): an INDIRECT_BUFFER / branch callee whose bytes uncompleted GPU work owns (Renderer::is_gpu_written) is read in order into a copy and parsed from it, as Kyty's CheckCommandBytes; off: parsed in place, before the GPU wrote it (conformance cpseq_commands_a_shader_wrote)
 	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)
 	bool     bad_packet_exit       = false;  // KEEL_CP_BAD_PACKET=exit (default abandon)

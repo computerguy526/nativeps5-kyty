@@ -606,7 +606,7 @@ void Back::EventWrite(const EventWriteOp& op, const Env&) {
 			if (!valid_cache_index) { C().Add(Ctr::BadPackets); break; }
 			barrier(BarrierKind::AcquireMem); break; // (noted only), psm_seam_sync.mm GuestBarrierKind::CbDb/MetaWriteback
 		case 0x0d: case 0x0e: case 0x12: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x38: case 0x3a: break; // ignored as Kyty does
-		case 0x39: { // occlusion counter dump. render.h has no query path yet: the always-visible publication of Kyty's performance mode.
+		case 0x39: { // occlusion counter dump: the always-visible publication of Kyty's performance mode (or psm's ordered answer).
 			if (op.event_index != 1 || op.address == 0 || (op.address & 7u) != 0) { C().Add(Ctr::BadPackets); break; }
 			constexpr uint64_t ready = 1ull << 63u;
 			const uint64_t value = ready | m_synthetic_occlusion;
@@ -614,7 +614,10 @@ void Back::EventWrite(const EventWriteOp& op, const Env&) {
 			// KEEL_CP_QUERY_ORDER: the renderer takes the answer onto the GPU timeline (psm: ordered after a recorded write of that
 			// memory, batched, written before anything may read it); taken: the CP writes nothing (Kyty ExecEventWrite under psm).
 			if (m_o.query_order && m_r->query_result != nullptr && m_r->query_result(op.address, value)) { C().Add(Ctr::QueryResults); break; }
-			CpWrite(op.address, &value, sizeof(value));
+			// The PS5 layout holds one interleaved begin/end pair per DB (16): the answer goes into every DB's slot, 16 bytes apart, as
+			// Kyty's ExecEventWrite writes it (a single 8-byte write left 15 DBs at the clear's zeros: "not visible", conformance
+			// query_answers_alone). The bytes between the slots (the other counter of each pair) are left alone.
+			for (uint32_t db = 0; db < 16u; db++) CpWrite(op.address + uint64_t {db} * 16u, &value, sizeof(value));
 			break;
 		}
 		default: break; // unknown event types are counted by Events, not fatal (design 4.1)
