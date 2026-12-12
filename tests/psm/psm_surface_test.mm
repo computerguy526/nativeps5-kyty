@@ -653,6 +653,34 @@ PSM_TEST(staging_is_bounded) {
 	PSM_CHECK(even[0] == 0x30 && even.back() == 0x30 && odd[0] == 0x31 && odd.back() == 0x31);
 }
 
+// NPS5_PSM_STAGING_LIMIT_MB: the same level load under a limit above it: no wait for an earlier upload, the same texels.
+PSM_TEST(staging_limit_raised_records_a_level_load_without_waiting) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	TextureStagingLimitForTest(1024ull << 20u);
+	TextureLayoutDesc d;
+	d.format = BufferFormat::k8_8_8_8UNorm;
+	d.tile   = TileMode::kStandard64KB;
+	d.width = d.height = 1024; // 4 MiB
+	const uint64_t      base = GuestBase + 0x3400000; // 12 MiB left in the window: 3 at a time
+	std::vector<TextureRef> refs;
+	const auto          waits = GetTextureStats().staging_waits;
+	for (uint32_t i = 0; i < 128; i++) { // 512 MiB of uploads
+		const uint64_t address = base + (i % 2) * 0x400000;
+		std::memset(Guest(address), 0x30 + static_cast<int>(i % 2), 0x400000);
+		g_version++;
+		g_epoch++;
+		refs.push_back(GetTexture(Tsharp(address, d.format, d.width, d.height, d.tile).w, Sampled2D));
+		g_tick++; // the copy of the next round is another texture
+	}
+	PSM_CHECK(GetTextureStats().staging_waits == waits);
+	TextureStagingLimitForTest(0);
+	const auto even = ReadTexture(refs[126].texture, 4), odd = ReadTexture(refs[127].texture, 4);
+	PSM_CHECK(even[0] == 0x30 && even.back() == 0x30 && odd[0] == 0x31 && odd.back() == 0x31);
+}
+
 PSM_TEST(linear_texture) {
 	if (PsmTest::Device() == nil) {
 		return;

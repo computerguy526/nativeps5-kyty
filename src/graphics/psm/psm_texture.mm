@@ -1,3 +1,4 @@
+#include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_texture.h"
 
 #include "graphics/psm/psm.h"
@@ -42,6 +43,11 @@ constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
 constexpr uint64_t SnapshotBytes   = 4ull << 20u;  // re-uploads up to here take the guest bytes at once
 constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
 constexpr uint64_t StagingLimit    = 128ull << 20u; // more waits for earlier uploads (level loads)
+// NPS5_PSM_STAGING_LIMIT_MB=<n> (default 128): a level's first frame uploads ~280 MiB of textures at once; at 128 the
+// recording threads stop two or three times in that frame until the GPU has finished earlier uploads (the long frame's
+// critical path once the scaler and the windows are made ahead). A higher limit lets the frame be recorded without
+// waiting; the extra chunks are idle a frame later and freed by the frame-end trim (staging_keep).
+std::atomic<uint64_t> g_staging_limit {StagingLimit};
 constexpr uint64_t FlushBytes      = 32ull << 20u; // staging bytes of one upload command buffer
 constexpr uint64_t BlockStripBytes = 8ull << 20u;  // CopyBlocks
 constexpr uint32_t TargetQuiet     = 3;           // frames without a GPU write before guest bytes count again
@@ -305,11 +311,13 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	d.sampleCount         = s.samples;
 	d.storageMode         = MTLStorageModePrivate;
 	d.usage               = usage;
+	OpTime::Scope  op(OpTime::Op::TextureNew);
 	id<MTLTexture> texture = [g.device newTextureWithDescriptor:d];
 	if (texture == nil) {
 		Unsupported("texture allocation failed");
 		return false;
 	}
+	op.Bytes(texture.allocatedSize);
 	Memory::AddResident(texture);
 	s.texture       = texture;
 	s.usage         = usage;
@@ -471,7 +479,7 @@ Chunk* TakeChunk(uint64_t bytes) {
 			best->busy->store(true, std::memory_order_release);
 			return best;
 		}
-		if (total + want > StagingLimit) {
+		if (total + want > g_staging_limit.load(std::memory_order_relaxed)) {
 			// Idle ones are too small for this: freed. Otherwise the oldest upload is waited for.
 			if (std::erase_if(g.chunks, [](const Chunk& c) {
 				    return !c.busy->load(std::memory_order_acquire);
@@ -489,7 +497,11 @@ Chunk* TakeChunk(uint64_t bytes) {
 		}
 		Chunk c;
 		c.size   = want;
-		c.buffer = [g.device newBufferWithLength:want options:MTLResourceStorageModePrivate];
+		{
+			OpTime::Scope op(OpTime::Op::StagingNew);
+			op.Bytes(want);
+			c.buffer = [g.device newBufferWithLength:want options:MTLResourceStorageModePrivate];
+		}
 		if (c.buffer == nil) {
 			return nullptr;
 		}
@@ -538,6 +550,8 @@ void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBu
 // buffer's event value.
 void FlushPending(bool signal) {
 	auto& g = G();
+	OpTime::Scope op(OpTime::Op::UploadFlush);
+	op.Bytes(g.pending_staging);
 	id<MTLCommandBuffer> cb = [g.queue commandBuffer];
 	cb.label                = @"psm uploads";
 	if (g.order_next != 0) {
@@ -2771,6 +2785,10 @@ MTLResourceID GetSamplerId(const uint32_t* words, bool point) {
 // --- frames --------------------------------------------------------------------------------------
 
 void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	if (const int64_t mb = EnvInt("NPS5_PSM_STAGING_LIMIT_MB", 0); mb >= 32 && mb <= 4096) {
+		g_staging_limit.store(static_cast<uint64_t>(mb) << 20u, std::memory_order_relaxed);
+		PSM_LOG("textures: staging limit %lld MiB (NPS5_PSM_STAGING_LIMIT_MB)", static_cast<long long>(mb));
+	}
 	auto& g = G();
 	if (g.device != nil) {
 		return;
@@ -2990,6 +3008,9 @@ static void DropIdle() {
 }
 
 void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
+void TextureStagingLimitForTest(uint64_t bytes) noexcept {
+	g_staging_limit.store(bytes != 0 ? bytes : StagingLimit, std::memory_order_relaxed);
+}
 void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
 void TextureGovernForTest(bool on, uint32_t permille) noexcept {
 	G().govern = on;

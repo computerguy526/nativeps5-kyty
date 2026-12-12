@@ -313,6 +313,129 @@ void TestBatchPublish(Gpu& gpu) {
 	UnmapGuest(at, 400 * MB);
 }
 
+// DescribeAddress (the stall sampler's naming of a register value).
+void TestDescribe() {
+	const uint64_t at = Base + (uint64_t {28} << 30u);
+	MapGuest(at, 64 * MB);
+	Fill(at, 8 * MB, 3);
+	const auto ref = M::Resolve(at + 2 * MB, 4096);
+	CHECK(ref);
+	const std::string in_window = M::DescribeAddress(at + 2 * MB);
+	CHECK(in_window.find("in win 0x") != std::string::npos);
+	const std::string view = M::DescribeAddress(reinterpret_cast<uint64_t>(ref.buffer.contents) + ref.offset);
+	CHECK(view.find("view of win 0x") != std::string::npos);
+	const std::string gap = M::DescribeAddress(at + 60 * MB); // mapped, no window made over it
+	CHECK(gap.find("mapped") != std::string::npos || gap.find("in win") != std::string::npos);
+	CHECK(M::DescribeAddress(0).empty());
+	CHECK(M::DescribeAddress(uint64_t {1} << 50u).empty());
+	UnmapGuest(at, 64 * MB);
+}
+
+// NPS5_PSM_PREMAP: windows made at the flips from a remembered list.
+uint64_t WindowBytesIn(uint64_t lo, uint64_t hi) {
+	uint64_t n = 0;
+	for (const auto& [base, w]: M::g_windows) {
+		if (!w->alias && base < hi && w->end > lo) n += std::min(w->end, hi) - std::max(base, lo);
+	}
+	return n;
+}
+
+void WriteList(const std::string& path, const std::vector<std::pair<uint64_t, uint64_t>>& v) {
+	FILE* f = std::fopen(path.c_str(), "w");
+	for (const auto& [lo, hi]: v) std::fprintf(f, "0x%llx 0x%llx\n", lo, hi);
+	std::fclose(f);
+}
+
+void TestPremap(Gpu& gpu) {
+	const std::string path = std::string(std::getenv("TMPDIR") != nullptr ? std::getenv("TMPDIR") : "/tmp") + "/psm_premap_test.txt";
+	const uint64_t at = Base + (uint64_t {40} << 30u);
+	MapGuest(at, 96 * MB);
+	Fill(at, 64 * MB, 7); // the game wrote the first 64 MB; the rest is untouched
+	WriteList(path, {{at, at + 96 * MB}});
+	// Paced: no flip makes more than its share, and untouched memory gets no window.
+	M::SetPremap(path.c_str(), 16, 3072);
+	CHECK(WindowBytesIn(at, at + 96 * MB) == 0);
+	uint64_t biggest = 0, last = 0;
+	for (int i = 0; i < 12; i++) {
+		M::FrameEnd();
+		const uint64_t now = WindowBytesIn(at, at + 96 * MB);
+		biggest = std::max(biggest, now - last);
+		last    = now;
+	}
+	CHECK(biggest <= 16 * MB);
+	CHECK(last >= 64 * MB - 16 * MB); // (a touched piece may hold an untouched tail)
+	CHECK(WindowBytesIn(at + 80 * MB, at + 96 * MB) == 0);
+	CHECK(M::GetStats().premap_bytes >= 48 * MB);
+	// What was made reads what the game wrote.
+	if (gpu.bda != nil) {
+		(void)M::BdaPageTable();
+		M::CommitResidency();
+		uint32_t v[2] {};
+		gpu.Bda(at + 4096, 1, v, Base + 5 * MB);
+		CHECK(v[0] == 7 + 1024);
+	}
+	// The game keeps writing while the flips make windows.
+	std::atomic<bool> stop {false};
+	std::thread       writer([&] {
+		       for (uint32_t i = 0; !stop.load(); i++) Words(at + 32 * MB)[i % 4096] = 99 + i;
+	});
+	M::SetPremap(path.c_str(), 8, 3072);
+	for (int i = 0; i < 20; i++) M::FrameEnd();
+	stop = true;
+	writer.join();
+	CHECK(M::Resolve(at + 32 * MB, 4096).buffer != nil);
+	// A budget stops it: the cap in all.
+	const uint64_t at2 = at + (uint64_t {1} << 30u);
+	MapGuest(at2, 64 * MB);
+	Fill(at2, 64 * MB, 3);
+	WriteList(path, {{at2, at2 + 64 * MB}});
+	const uint64_t before = M::GetStats().premap_bytes;
+	M::SetPremap(path.c_str(), 64, 20);
+	for (int i = 0; i < 8; i++) M::FrameEnd();
+	CHECK(M::GetStats().premap_bytes - before <= 20 * MB);
+	CHECK(WindowBytesIn(at2, at2 + 64 * MB) <= 20 * MB);
+	// Memory that is not there yet waits for the game, then is made.
+	const uint64_t late = at + (uint64_t {2} << 30u);
+	WriteList(path, {{late, late + 16 * MB}});
+	M::SetPremap(path.c_str(), 16, 3072);
+	for (int i = 0; i < 4; i++) M::FrameEnd();
+	CHECK(WindowBytesIn(late, late + 16 * MB) == 0);
+	MapGuest(late, 16 * MB);
+	Fill(late, 16 * MB, 5);
+	M::FrameEnd();
+	CHECK(WindowBytesIn(late, late + 16 * MB) == 16 * MB);
+	// A piece that has a window already costs nothing.
+	const uint64_t made = M::GetStats().premap_bytes;
+	M::SetPremap(path.c_str(), 16, 3072);
+	M::FrameEnd();
+	CHECK(M::GetStats().premap_bytes == made);
+	// The list written again holds the old ranges and the windows now.
+	WriteList(path, {{at2, at2 + 16 * MB}});
+	M::SetPremap(path.c_str(), 16, 3072);
+	const auto keep = M::PremapCollect();
+	bool has_late = false, has_old = false;
+	for (const auto& r: keep) {
+		has_late |= r.lo <= late && r.hi >= late + 16 * MB;
+		has_old |= r.lo <= at2 && r.hi >= at2 + 16 * MB;
+	}
+	CHECK(has_late && has_old);
+	M::PremapWrite(keep);
+	std::string text;
+	if (FILE* f = std::fopen(path.c_str(), "r")) {
+		char b[4096];
+		for (size_t n; (n = std::fread(b, 1, sizeof(b), f)) > 0;) text.append(b, n);
+		std::fclose(f);
+	}
+	CHECK(Libs::Graphics::Psm::Premap::Parse(text) == keep);
+	// Off: no list, no windows.
+	M::SetPremap(nullptr, 16, 3072);
+	CHECK(M::g_premap_queue.Pending() == 0);
+	(void)std::remove(path.c_str());
+	UnmapGuest(late, 16 * MB);
+	UnmapGuest(at2, 64 * MB);
+	UnmapGuest(at, 96 * MB);
+}
+
 // psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
 // over the border that had no window. Returns the words read old.
 uint32_t StaleWords(Gpu& gpu, uint64_t border, bool ordered) {
@@ -861,6 +984,8 @@ PSM_TEST(guest_memory) {
 	TestOneBuffer(gpu);
 	TestCut();
 	TestBatchPublish(gpu);
+	TestDescribe();
+	TestPremap(gpu);
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);

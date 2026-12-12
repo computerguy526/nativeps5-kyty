@@ -26,6 +26,7 @@
 #include "graphics/psm/psm_heaps.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #ifdef __OBJC__
@@ -127,6 +128,7 @@ struct Stats {
 	uint64_t resolves = 0, resolve_fast = 0, resolve_failed = 0, clamped = 0;
 	uint64_t windows = 0, window_bytes = 0, windows_made = 0, windows_retired = 0, window_ns = 0;
 	uint64_t window_flushes = 0; // batched window publications (NPS5_PSM_WINDOW_BATCH)
+	uint64_t premap_bytes = 0, premap_pieces = 0; // windows made ahead of use (NPS5_PSM_PREMAP)
 	uint64_t window_merges = 0; // windows replaced by a larger one over a border
 	uint64_t windows_cut = 0;     // large windows that gave pages to a window over their border
 	uint64_t retired_peak = 0;    // most bytes of replaced windows waiting for their tick
@@ -189,6 +191,16 @@ void SetUntracked(bool untracked);
 // New windows enter the BDA page table together at the next CommitResidency (one residency commit for
 // a burst). Default off; NPS5_PSM_WINDOW_BATCH=1.
 void SetBatchPublish(bool on);
+// A diagnostic: names the memory a 64-bit value points into, for a register of a stalled thread (psm_stallsample.h): a host
+// pointer into a window's view or into the guest arena, or a guest address: "win <guest base>+<MB>MB <what>", "guest
+// <address> no window", ... "" for anything else. Takes the window lock: never from a thread that is stopped.
+std::string DescribeAddress(uint64_t value);
+// NPS5_PSM_PREMAP=<file>: the guest ranges that had windows in earlier sessions are made again, at most
+// `mb_per_frame` MB at each flip and `cap_mb` MB in all, while the game loads (their pages already
+// touched), so the draw that needs them finds them. The file is written again at exit and every few
+// minutes (earlier ranges stay). Default off. A null or empty path turns it off.
+// `budget_us`: the longest a flip looks through the list (NPS5_PSM_PREMAP_US, 1500 in a game; 0: no limit).
+void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb, uint64_t budget_us = 0);
 
 // --- guest range -> buffer ----------------------------------------------------------------------
 // One contiguous buffer holding [address, +size). A range running past its mapping is clamped
@@ -243,6 +255,9 @@ uint32_t BackPointer(uint64_t address, uint64_t size);
 // Static: guest windows, upload chunks, BDA tables. Dynamic: textures/heaps of the other packages.
 enum class ResidencyClass : uint8_t { Static, Dynamic, Count };
 [[nodiscard]] id<MTLResidencySet> ResidencySet(ResidencyClass cls);
+// A diagnostic for the long-frame line, called once a frame: what each set's commits since the last call carried
+// ("residency: dynamic set 2 commits 44.1 ms +1061 -0 of 4203 (2100 MiB)"); "" when no commit.
+std::string ResidencyDiag();
 // Any thread. The allocation is held until RemoveResident's tick completed.
 void AddResident(id<MTLAllocation> allocation, ResidencyClass cls = ResidencyClass::Dynamic);
 void RemoveResident(id<MTLAllocation> allocation);
