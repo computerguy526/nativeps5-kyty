@@ -256,6 +256,46 @@ void TestOneBuffer(Gpu& gpu) {
 	UnmapGuest(at + 260 * MB, bytes - 260 * MB);
 }
 
+// NPS5_PSM_WINDOW_BATCH: a burst of new windows costs one residency commit, enters the table at the
+// next CommitResidency, and a window replaced before that never enters it.
+void TestBatchPublish(Gpu& gpu) {
+	const uint64_t at = Base + (uint64_t {20} << 30u);
+	MapGuest(at, 400 * MB);
+	(void)M::BdaPageTable(); // the table is live
+	M::SetBatchPublish(true);
+	const auto before = M::GetStats();
+	for (int i = 0; i < 8; i++) (void)M::Resolve(at + uint64_t(i) * 20 * MB + 64, 256);
+	const auto mid = M::GetStats();
+	CHECK(mid.windows_made - before.windows_made == 8);
+	CHECK(mid.residency_commits - before.residency_commits == 0);
+	uint32_t missing = 0;
+	for (int i = 0; i < 8; i++) missing += M::g_bda_table[(at + uint64_t(i) * 20 * MB + 64) >> 14u] == 0;
+	CHECK(missing == 8);
+	// One of them is replaced by a larger window before the flush.
+	(void)M::Resolve(at + 100 * MB, 30 * MB);
+	M::CommitResidency();
+	const auto after = M::GetStats();
+	CHECK(after.residency_commits - mid.residency_commits <= 2);
+	CHECK(after.window_flushes - before.window_flushes == 1);
+	bool table = true;
+	for (const auto& [base, w]: M::g_windows) {
+		if (base < at || base >= at + 400 * MB) continue;
+		table &= !w->pending;
+		for (uint64_t a = base; a < w->end; a += 4 * MB) table &= M::g_bda_table[a >> 14u] == M::GpuAddress(a);
+	}
+	CHECK(table);
+	CHECK(M::g_bda_pending.empty());
+	// Still right for the GPU.
+	if (gpu.bda != nil) {
+		uint32_t v[2] {};
+		Words(at + 64)[0] = 4242;
+		gpu.Bda(at + 64, 1, v, Base + 5 * MB);
+		CHECK(v[0] == 4242);
+	}
+	M::SetBatchPublish(false);
+	UnmapGuest(at, 400 * MB);
+}
+
 // psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
 // over the border that had no window. Returns the words read old.
 uint32_t StaleWords(Gpu& gpu, uint64_t border, bool ordered) {
@@ -803,6 +843,7 @@ PSM_TEST(guest_memory) {
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
 	TestOneBuffer(gpu);
 	TestCut();
+	TestBatchPublish(gpu);
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);
