@@ -43,5 +43,10 @@ int main() {
 		CHECK(!c.cp_seq_prefetch); // retired: prefetch is inert under psm, never turned on
 		CHECK(c.bad_packet_exit); CHECK_EQ(c.bad_max, 3u); CHECK(c.decision_memory); }
 	{ static const Kv kv[] = {{"KEEL_CP", "2"}, {"KYTY_LABEL_MODE", "off"}}; Config c = With(kv, 2); CHECK(c.mode == Mode::Shadow); CHECK(!c.label_split); }
+	// keelreview 12-13: "off" (any case) turns a word off; on/1/yes stay on; KYTY_LOD_STATS_MODE unset = gpu as Kyty, "zero" = 0
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLIP_HOOKS", "off"}, {"KEEL_CP_PRED_CLEAN", "OFF"}, {"KYTY_CP_WAIT_JOURNAL", "Off"}, {"KEEL_CP_DRAW_STAGE", "on"}, {"KEEL_CP_FLUSH_ASK", "yes"}};
+		Config c = With(kv, 6); CHECK(!c.flip_hooks); CHECK(!c.pred_clean); CHECK(!c.wait_journal); CHECK(c.draw_stage); CHECK(c.flush_ask); }
+	{ Config c = With(nullptr, 0); CHECK_EQ(c.lod_stats_mode, 1u); }
+	{ static const Kv kv[] = {{"KYTY_LOD_STATS_MODE", "zero"}}; Config c = With(kv, 1); CHECK_EQ(c.lod_stats_mode, 0u); }
 	return Finish("cp_config_test");
 }
