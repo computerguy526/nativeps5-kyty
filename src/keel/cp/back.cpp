@@ -60,6 +60,7 @@ Options Options::From(const Config& c) noexcept {
 	o.lod_stats_gpu   = c.lod_stats_mode != 0;
 	o.bundle_compact  = c.bundle_compact;
 	o.draw_stage      = c.draw_stage;
+	o.flush_ask       = c.flush_ask;
 	return o;
 }
 
@@ -253,6 +254,13 @@ bool Back::PassOpen() const noexcept { return m_link != nullptr && m_link->pass_
 bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
 	if (m_r->flush == nullptr) return false;
 	if (!force && PassOpen()) { C().Add(Ctr::FlushesSkippedInPass); return false; }
+	if (!force && m_o.flush_ask && m_r->slice_end != nullptr) {
+		// An optional submit (idle GPU, end-of-pipe batch): the renderer decides, as at a slice end. Kyty's BufferFlush does the
+		// same under psm; a direct commit here was 15 extra command buffers a frame on ASTRO. The request counts as made.
+		stats::Scope s(stats::Region::Flush);
+		m_flush.OnFlushTaken();
+		return SliceEnd() == FlushAnswer::Commit;
+	}
 	stats::Scope s(stats::Region::Flush);
 	m_r->flush(c, force);
 	m_hold.Release();
@@ -330,7 +338,11 @@ void Back::AfterDraw(bool dispatch, const Env& env, Outcome& out) {
 	uint64_t   gpu = 0, cur = m_r->current_tick != nullptr ? m_r->current_tick() : 0;
 	gpu = (m_link != nullptr && m_link->gpu_tick != nullptr) ? m_link->gpu_tick->load(std::memory_order_relaxed)
 	                                                         : (m_r->known_gpu_tick != nullptr ? m_r->known_gpu_tick() : 0);
-	if (m_flush.OnDraw(dispatch, cur, gpu, in_pass)) MaybeFlush(FlushCause::Other, false);
+	// A held submit goes out once the GPU is down to its last submission (Kyty MaybeReleaseHeldFlush: asked every 16 draws or 4 dispatches).
+	if (m_o.flush_ask && m_hold.held && (m_held_checks += dispatch ? 4u : 1u) >= 16u) {
+		m_held_checks = 0;
+		if (m_r->backlog == nullptr || m_r->backlog() <= 1) (void)MaybeFlush(FlushCause::Other, false);
+	} else if (m_flush.OnDraw(dispatch, cur, gpu, in_pass)) MaybeFlush(FlushCause::Other, false);
 	if (!env.async_queue && m_flush.OnSliceDraw(env.other_queue_runnable)) {
 		C().Add(Ctr::SliceYields);
 		out.yield_slice = true;

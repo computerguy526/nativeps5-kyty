@@ -85,6 +85,8 @@ struct Options {
 	bool     lod_stats_gpu    = false;
 	bool     bundle_compact   = false;
 	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
+	bool     flush_ask        = false; // KEEL_CP_FLUSH_ASK: an optional submit asks Renderer::slice_end (psm's hold / dry rule), as Kyty's
+	                                   // BufferFlush does (CommandScheduler::Flush under psm); off: it commits (Renderer::flush)
 	static Options From(const Config&) noexcept;
 };
 
@@ -235,6 +237,7 @@ private:
 	Deps            m_d;
 	FlushPolicy     m_flush;
 	Keel::Front::HoldTracker m_hold;
+	uint32_t                 m_held_checks = 0; // KEEL_CP_FLUSH_ASK: draws (dispatches x4) since the held submit was last looked at
 	uint64_t        m_submit_id = 0;
 	int             m_event_id = 0;
 	bool            m_carry = false;
