@@ -90,14 +90,9 @@ static void StartThroughScheduler() {
 	w = DrawAuto(3); Cat(w, DrawAuto(4));
 	CHECK(Submit(0, Addr(w.data()), static_cast<uint32_t>(w.size()), 0) != 0);
 	FrameEnd();
-	for (int i = 0; i < 3000; i++) {
-		size_t n = 0; for (auto& c : fs.calls) if (c.rfind("draw_auto", 0) == 0) n++;
-		if (n >= 2) break;
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-	}
+	Shutdown(); // finishes the admitted submission and joins the recorder; the fake's call list is read only after that (no race)
 	size_t n = 0; for (auto& c : fs.calls) if (c.rfind("draw_auto", 0) == 0) n++;
 	CHECK_EQ(n, 2u);
-	Shutdown();
 	glue::SetFront(nullptr);
 	Fake::g = nullptr;
 }
@@ -134,7 +129,132 @@ static void ShadowUsesGivenReader() {
 	CHECK(g_reads >= 1);
 }
 
+// ---- guest bias (KEEL_CP=1 crashed at flip 0 in ASTRO: the submission's guest address was read as a host pointer) ----
+// One block, two halves: the "guest-numbered" half holds DECOY streams, the bytes the game really wrote are `bias` higher (the host
+// view). A front that forgets the bias parses the decoy (other draw counts) instead of faulting, so the test fails by value.
+struct BiasedSpace {
+	static constexpr size_t kHalfWords = 4096;
+	std::vector<uint32_t> block = std::vector<uint32_t>(2 * kHalfWords, 0);
+	uint64_t bias = kHalfWords * sizeof(uint32_t);
+	size_t   used = 0;
+	// Places `real` in the host view and `decoy` at the same guest-numbered spot; returns the GUEST address.
+	uint64_t Put(const Words& real, const Words& decoy) {
+		const size_t at = used; used += std::max(real.size(), decoy.size()) + 8;
+		std::memcpy(&block[at], decoy.data(), decoy.size() * 4);
+		std::memcpy(&block[kHalfWords + at], real.data(), real.size() * 4);
+		return Addr(&block[at]);
+	}
+	BiasedSpace() { SetGuestBias(bias); }
+	~BiasedSpace() { SetGuestBias(0); }
+};
+static std::vector<std::string> DrawCounts(const Env& e) {
+	std::vector<std::string> v;
+	for (auto& c : e.st.calls) if (c.rfind("draw_auto", 0) == 0 && c.find(" v=") != std::string::npos) v.push_back(c.substr(c.find(" v=") + 3, c.find(' ', c.find(" v=") + 1) - c.find(" v=") - 3));
+	return v;
+}
+static sched::Submission SubAt(uint64_t guest_addr, uint32_t dwords, uint64_t seq, uint32_t queue_id = 0) {
+	sched::Submission s; s.kind = queue_id == 0 ? sched::Kind::Graphics : sched::Kind::Compute; s.queue_id = queue_id; s.queue = sched::QueueIndex(queue_id);
+	s.addr = guest_addr; s.dwords = dwords; s.sequence = seq; return s;
+}
+
+static void BiasDefaultIsZero() { CHECK_EQ(GuestBias(), 0u); }
+
+static void RootBufferIsReadAtGuestPlusBias() {
+	Env e;
+	BiasedSpace sp;
+	CHECK_EQ(GuestBias(), sp.bias);
+	Words real = DrawAuto(5); Cat(real, DrawAuto(7));
+	Words decoy = DrawAuto(91); Cat(decoy, DrawAuto(92));
+	const uint64_t guest = sp.Put(real, decoy);
+	auto s = SubAt(guest, static_cast<uint32_t>(real.size()), 11);
+	const auto r = RunFrontSlice(s, e.rt);
+	CHECK(r.end == sched::SliceEnd::Complete && r.progress);
+	const auto d = DrawCounts(e);
+	CHECK(d.size() == 2 && d[0] == "5" && d[1] == "7");
+}
+
+// INDIRECT_BUFFER callee and chain: the packet holds guest addresses; the callee bytes are at guest + bias too.
+static void IndirectBufferIsReadAtGuestPlusBias() {
+	Env e;
+	BiasedSpace sp;
+	const uint64_t callee = sp.Put(DrawAuto(21), DrawAuto(93));
+	const uint64_t chain  = sp.Put(DrawAuto(23), DrawAuto(94));
+	Words real = DrawAuto(20);
+	Cat(real, Words {Hdr(4, 0x3F), static_cast<uint32_t>(callee), static_cast<uint32_t>(callee >> 32), 3u});
+	Cat(real, DrawAuto(22));
+	Cat(real, Words {Hdr(4, 0x3F), static_cast<uint32_t>(chain), static_cast<uint32_t>(chain >> 32), 3u | (1u << 20)});
+	Words decoy(real.size(), 0x80000000u); // type-2 filler: a front without the bias draws nothing
+	const uint64_t guest = sp.Put(real, decoy);
+	auto s = SubAt(guest, static_cast<uint32_t>(real.size()), 12);
+	const auto r = RunFrontSlice(s, e.rt);
+	CHECK(r.end == sched::SliceEnd::Complete);
+	const auto d = DrawCounts(e);
+	CHECK(d.size() == 4 && d[0] == "20" && d[1] == "21" && d[2] == "22" && d[3] == "23");
+}
+
+// A compute queue's submission takes the same path (AgcDriverSubmitAcb).
+static void ComputeQueueIsReadAtGuestPlusBias() {
+	Env e;
+	BiasedSpace sp;
+	const Words real = {Hdr(5, 0x15), 2, 3, 4, 1};  // DISPATCH_DIRECT 2 3 4
+	const Words decoy = {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u};
+	const uint64_t guest = sp.Put(real, decoy);
+	auto s = SubAt(guest, static_cast<uint32_t>(real.size()), 13, 0x20);
+	const auto r = RunFrontSlice(s, e.rt);
+	CHECK(r.end == sched::SliceEnd::Complete);
+	CHECK_EQ(Calls(e, "dispatch").size(), 1u);
+}
+
+// The whole path the game takes: Start, Submit(guest address) from another thread, the recorder thread parses at guest + bias.
+// Lifetime: the buffer outlives Shutdown; Shutdown joins the recorder before the state goes (TSan: build with CPFLAGS=-fsanitize=thread).
+static void SubmitThroughSchedulerWithBias() {
+	Fake::State fs; Fake::g = &fs;
+	static BiasedSpace* sp = new BiasedSpace(); // outlives the recorder thread
+	RegisterFront();
+	Config cfg; cfg.mode = Mode::Keel; cfg.cp_seq = false;
+	CHECK(Start(Fake::Table(), Fake::PortsTable(), cfg));
+	Words real = DrawAuto(31); Cat(real, DrawAuto(32)); Cat(real, DrawAuto(33));
+	Words decoy(real.size(), 0x80000000u);
+	const uint64_t guest = sp->Put(real, decoy);
+	std::thread game([&] { CHECK(Submit(0, guest, static_cast<uint32_t>(real.size()), 0) != 0); FrameEnd(); });
+	game.join();
+	auto draws = [&] { size_t n = 0; for (auto& c : fs.calls) if (c.rfind("draw_auto", 0) == 0) n++; return n; };
+	Shutdown(); // finishes what was admitted, then joins the recorder (fs.calls is only read after the join: no race with it)
+	CHECK_EQ(draws(), 3u);
+	CHECK(!Running());
+	CHECK_EQ(Submit(0, guest, static_cast<uint32_t>(real.size()), 0), 0u); // after Shutdown: refused, nothing touched
+	glue::SetFront(nullptr);
+	SetGuestBias(0);
+	Fake::g = nullptr;
+}
+
+// The shadow's reference front (KEEL_CP=2) gets a HOST root pointer from Kyty, but the callee address inside the packet is a guest one.
+static void ShadowIndirectBufferUsesBias() {
+	BiasedSpace sp;
+	RegisterFront();
+	std::unique_ptr<shadow::FrontRef> ref(shadow::GetFrontRefFactory()());
+	const uint64_t callee = sp.Put(DrawAuto(41), DrawAuto(95));
+	Words w = {Hdr(4, 0x3F), static_cast<uint32_t>(callee), static_cast<uint32_t>(callee >> 32), 3u};
+	auto hc = std::make_unique<Libs::Graphics::HW::Context>(); auto hu = std::make_unique<Libs::Graphics::HW::UserConfig>(); auto hs = std::make_unique<Libs::Graphics::HW::Shader>();
+	shadow::KeelFrontStart st; st.regs.ctx = hc.get(); st.regs.uc = hu.get(); st.regs.sh = hs.get(); st.commands = w.data(); st.dwords = w.size(); st.guest_read = &FakeGuestRead;
+	ref->Begin(st);
+	shadow::Tuple t; bool has_regs = false, race = false; shadow::RegsDigest rd; uint64_t dirty = 0;
+	std::vector<uint32_t> counts;
+	for (int i = 0; i < 8 && ref->Next(&t, &has_regs, &rd, &dirty, &race) == shadow::FrontRef::Step::Op; ++i) {
+		if (t.kind == OpKind::DrawAuto) { DrawAutoOp op {}; std::memcpy(&op, t.payload, sizeof op); counts.push_back(op.vertex_count); }
+	}
+	CHECK(counts.size() == 1 && counts[0] == 41u);
+	glue::SetFront(nullptr);
+}
+
 int main() {
+	BiasDefaultIsZero();
+	RootBufferIsReadAtGuestPlusBias();
+	IndirectBufferIsReadAtGuestPlusBias();
+	ComputeQueueIsReadAtGuestPlusBias();
+	ShadowIndirectBufferUsesBias();
+	SubmitThroughSchedulerWithBias();
+	BiasDefaultIsZero();
 	ShadowUsesGivenReader();
 	ShadowSurvivesUnreadableIndirect();
 	CallsEqualOps();

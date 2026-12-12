@@ -12,6 +12,13 @@ namespace Keel::Cp {
 using RegsHasher = shadow::RegsDigest (*)(const Libs::Graphics::HW::Context&, const Libs::Graphics::HW::UserConfig&, const Libs::Graphics::HW::Shader&);
 // `hasher`: shadow::HashRegs (shadow_kyty.cpp, keel_gpu only) for the KEEL_CP=2 reference; null: the register digest is not filled.
 void RegisterFront(RegsHasher hasher = nullptr);
+// Guest memory is host memory at guest + bias (nativeps5: 2^40; 0 where guest == host, the default). Every address keel_cp is
+// handed is a GUEST address: Submit()'s buffers, the addresses inside packets. The front turns the ones it parses from (the
+// submission's root buffer, INDIRECT_BUFFER / COND_EXEC callees) into host pointers with this bias; everything else goes through
+// the ports as guest addresses. Call before the first Submit and before the first shadow stream (the owner of the guest space
+// knows the bias; keel_cp never asks Kyty).
+void SetGuestBias(uint64_t bias) noexcept;
+[[nodiscard]] uint64_t GuestBias() noexcept;
 // Tests: the runner without the scheduler (one submission, one slice).
 sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt);
 // Tests: drop the per-queue fronts and the in-flight submission states (a new Runtime starts clean).
