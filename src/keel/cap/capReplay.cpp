@@ -187,6 +187,11 @@ void Expect(ReplayStats* st, const char* what, int64_t recorded, int64_t got) {
 
 } // namespace
 
+bool IsDuplicateSubmitExport(const std::string& nid, const std::string& fn) {
+	return nid == "AhGvpITrf4M" || nid == "UglJIZjGssM" || nid == "gSRnr79F8tQ" ||
+	       fn == "AgcDriverSubmitDcb" || fn == "AgcDriverSubmitAcb";
+}
+
 int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplayStats* stats) {
 	Replayer rp;
 	rp.api = api;
@@ -370,6 +375,12 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				stats->Problem("call of export " + std::to_string(idx) + " has no entry");
 				break;
 			}
+			if (IsDuplicateSubmitExport(rp.nids[idx], rp.fns[idx])) {
+				// the capture also holds a SubmitDcb/SubmitAcb record for this call, with the packet
+				// words; a Call record has only registers, so its Packet pointer points at nothing
+				++stats->calls_skipped_submit;
+				break;
+			}
 			++stats->calls;
 			InvokeWithRegs(rp.entries[idx], regs, stack, d);
 			break;
@@ -430,10 +441,10 @@ std::string FormatStats(const ReplayStats& s) {
 		}
 	}
 	std::snprintf(t, sizeof(t),
-	              "records %" PRIu64 ", calls %" PRIu64 ", submits %" PRIu64 " (%" PRIu64
+	              "records %" PRIu64 ", calls %" PRIu64 " (skipped duplicate submits %" PRIu64 "), submits %" PRIu64 " (%" PRIu64
 	              " words), faults %" PRIu64 ", frames %" PRIu64 ", mem %" PRIu64
 	              " bytes, mismatches %" PRIu64 "%s\n",
-	              s.records, s.calls, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
+	              s.records, s.calls, s.calls_skipped_submit, s.submits, s.submit_words, s.faults, s.frames, s.mem_bytes,
 	              s.mismatches, s.truncated ? ", TRUNCATED" : "");
 	out += t;
 	std::snprintf(t, sizeof(t),

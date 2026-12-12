@@ -194,6 +194,18 @@ extern "C" uint64_t Probe(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, ui
 } // namespace
 
 int main() {
+	// Call records of the submit exports are skipped on replay (SubmitDcb/SubmitAcb records carry them)
+	CHECK(IsDuplicateSubmitExport("gSRnr79F8tQ", ""));
+	CHECK(IsDuplicateSubmitExport("AhGvpITrf4M", ""));
+	CHECK(IsDuplicateSubmitExport("UglJIZjGssM", ""));
+	CHECK(IsDuplicateSubmitExport("x", "AgcDriverSubmitAcb"));
+	CHECK(IsDuplicateSubmitExport("x", "AgcDriverSubmitDcb"));
+	CHECK(!IsDuplicateSubmitExport("x", "AgcDriverSubmitFlip"));
+	CHECK(!IsDuplicateSubmitExport("", ""));
+	{
+		ReplayStats z;
+		CHECK(z.calls_skipped_submit == 0);
+	}
 	// ---- the register-level call helper ----
 	{
 		uint64_t regs[9] = {10, 11, 12, 13, 14, 15, 16, 17, 0};
