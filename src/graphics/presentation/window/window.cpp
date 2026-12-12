@@ -31,6 +31,7 @@
 #include "graphics/presentation/window/macosMenu.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/psm/psm_capture.h"
 #include "graphics/presentation/window/windowTitle.h"
 #include "keel/host.h"
 #include "keel/host/keys.h"
@@ -734,6 +735,21 @@ void WindowContext::ProcessEvent(double time_s) {
 				}
 				break;
 #endif
+			case SDLK_EQUALS: {
+				// NPS5_PSM_CAPTURE_KEY=1 (diagnostic, off): '=' captures the next frames and passes (psm_capture.h).
+				static const bool capture_key = [] {
+					const char* v = std::getenv("NPS5_PSM_CAPTURE_KEY");
+					return v != nullptr && v[0] == '1';
+				}();
+				if (!capture_key) {
+					break;
+				}
+				if (pressed && !event->key.repeat) {
+					const auto n = Libs::Graphics::Psm::CaptureKeyPresses().fetch_add(1) + 1;
+					std::fprintf(stderr, "[capture] key '=' pressed (%u): capturing the next frames\n", n);
+				}
+				return;
+			}
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();

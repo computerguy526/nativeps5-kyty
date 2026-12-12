@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_pacing.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_capture.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
@@ -19,6 +20,10 @@
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
+#include <mach/mach.h>
+#include <pthread.h>
+
+#include "graphics/psm/psm_longframe.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
@@ -310,6 +315,57 @@ void BuildPresentPipeline() {
 	g.present_sampler             = [g.device newSamplerStateWithDescriptor:sampler];
 }
 
+// NPS5_PSM_LONG_FRAME_MS: what grew during a frame that took longer (psm_longframe.h).
+void LongFrameLine() {
+	static LongFrame::Tracker tracker(static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0))));
+	if (!tracker.On()) return;
+	const auto m = Memory::GetStats();
+	const auto y = Sync::GetStats();
+	static constexpr const char* wait_names[] = {"wait cpuread", "wait cpuwrite", "wait tick", "wait idle", "wait lead",
+	                                             "wait upload",  "wait gds",      "wait unmap", "wait shutdown"};
+	std::vector<LongFrame::Counter> c {{"window make", m.window_ns}, {"residency commit", m.residency_ns},
+	                                   {"fault handling", m.fault_ns}, {"watch arming", m.arm_ns},
+	                                   {"progress wait", y.progress_ns}};
+	for (int i = 0; i < static_cast<int>(Sync::WaitReason::Count); i++) {
+		c.push_back({wait_names[i], y.wait_ns[i]});
+	}
+	// CPU time of every thread of the process (user + system), named when it has a name; and the process's page faults.
+	thread_act_array_t threads = nullptr;
+	mach_msg_type_number_t count = 0;
+	if (task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS) {
+		for (mach_msg_type_number_t i = 0; i < count; i++) {
+			thread_basic_info_data_t info {};
+			mach_msg_type_number_t   n = THREAD_BASIC_INFO_COUNT;
+			thread_identifier_info_data_t id {};
+			mach_msg_type_number_t        idn = THREAD_IDENTIFIER_INFO_COUNT;
+			if (thread_info(threads[i], THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &n) == KERN_SUCCESS &&
+			    thread_info(threads[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id), &idn) == KERN_SUCCESS) {
+				char name[64] = "";
+				if (const pthread_t pt = pthread_from_mach_thread_np(threads[i]); pt != nullptr) {
+					(void)pthread_getname_np(pt, name, sizeof(name));
+				}
+				const uint64_t ns = (uint64_t(info.user_time.seconds) + uint64_t(info.system_time.seconds)) * 1'000'000'000ull +
+				                    (uint64_t(info.user_time.microseconds) + uint64_t(info.system_time.microseconds)) * 1000ull;
+				c.push_back({std::string("cpu ") + (name[0] != 0 ? name : "?") + " #" + std::to_string(id.thread_id), ns});
+			}
+			mach_port_deallocate(mach_task_self(), threads[i]);
+		}
+		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_t));
+	}
+	static int32_t last_faults = 0, last_cow = 0;
+	std::string    note;
+	task_events_info_data_t ev {};
+	mach_msg_type_number_t  evn = TASK_EVENTS_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&ev), &evn) == KERN_SUCCESS) {
+		note = "page faults +" + std::to_string(ev.faults - last_faults) + " (copy-on-write +" +
+		       std::to_string(ev.cow_faults - last_cow) + ")";
+		last_faults = ev.faults;
+		last_cow    = ev.cow_faults;
+	}
+	const auto line = tracker.Observe(NowNs(), g.presents, c, note);
+	if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+}
+
 void PerfLine() {
 	const auto now = NowNs();
 	if (g.last_perf_ns == 0) {
@@ -425,13 +481,36 @@ void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
 // 960x540 top-down BGRA BMP of `source` (read back through a scaled copy); NPS5_PSM_DUMP_FULL=1: of its own size (33 MB
 // a picture at 4K).
 void DumpFrame(id<MTLTexture> source) {
-	if (g.dump_left <= 0 || source == nil) {
+	// NPS5_PSM_CAPTURE_KEY=1: the '=' key's capture (psm_capture.h) comes first, full size, whatever else is asked for.
+	auto&      capture  = Capture();
+	const bool captured = CaptureOn() && capture.FrameDue(g.presents);
+	const bool last     = CaptureOn() && capture.LastFrame(g.presents);
+	if (CaptureOn()) {
+		// NPS5_PSM_CAPTURE_AT=<present> (tests): as if '=' had been pressed after that present.
+		static const int64_t press_at = EnvInt("NPS5_PSM_CAPTURE_AT", 0);
+		if (press_at > 0 && g.presents == static_cast<uint64_t>(press_at)) {
+			CaptureKeyPresses().fetch_add(1, std::memory_order_relaxed);
+		}
+		capture.AfterPresent(g.presents, CaptureKeyPresses().load(std::memory_order_relaxed));
+		if (capture.FrameDue(g.presents + 1) && !captured && !last) {
+			PSM_LOG("capture %d: the next %d frames and the passes of the first ones go to %s", capture.Number(),
+			        static_cast<int>(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)), g.dump_dir.c_str());
+		}
+	}
+	if (last) {
+		PSM_LOG("captured: capture %d is saved in %s", capture.Number(), g.dump_dir.c_str());
+		std::fprintf(stderr, "[capture] captured (%d) in %s\n", capture.Number(), g.dump_dir.c_str());
+	}
+	if (source == nil) {
 		return;
 	}
-	if (!g.dump_times.Due(g.presents, CACurrentMediaTime())) {
-		return;
+	if (!captured) {
+		if (g.dump_left <= 0 || !g.dump_times.Due(g.presents, CACurrentMediaTime())) {
+			return;
+		}
 	}
-	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
+	static const bool full_word = EnvBool("NPS5_PSM_DUMP_FULL", false);
+	const bool        full      = full_word || captured;
 	const uint32_t    w = full ? static_cast<uint32_t>(source.width) : 960u, h = full ? static_cast<uint32_t>(source.height) : 540u;
 	MTLTextureDescriptor* desc =
 	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -455,10 +534,12 @@ void DumpFrame(id<MTLTexture> source) {
 	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[enc endEncoding];
-	const int      index   = g.dump_index++;
+	const int      index   = captured ? capture.Number() : g.dump_index++;
 	const uint64_t present = g.presents;
 	std::string    path    = g.dump_dir;
-	g.dump_left--;
+	if (!captured) {
+		g.dump_left--;
+	}
 	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
 		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
 		[small getBytes:pixels.data()
@@ -470,7 +551,11 @@ void DumpFrame(id<MTLTexture> source) {
 			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
 		}
 		char name[64];
-		std::snprintf(name, sizeof(name), "frame_%03d.bmp", index);
+		if (captured) {
+			std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(present));
+		} else {
+			std::snprintf(name, sizeof(name), "frame_%03d.bmp", index);
+		}
 		uint8_t header[54] {};
 		const uint32_t size = 54 + w * h * 4;
 		header[0] = 'B';
@@ -781,6 +866,13 @@ void InitDevice() {
 	}
 	g.hooks_sync = EnvBool("NPS5_PSM_FENCES", true);
 	g.dump_left  = static_cast<int>(EnvInt("KYTY_DUMP_FRAMES", 0));
+	CaptureOn() = EnvBool("NPS5_PSM_CAPTURE_KEY", false);
+	Capture().Configure(static_cast<int>(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)), static_cast<int>(EnvInt("NPS5_PSM_CAPTURE_PASSES", 2)));
+	if (CaptureOn()) {
+		PSM_LOG("capture key: '=' saves the next %lld frames and the passes of %lld of them in %s",
+		        static_cast<long long>(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)), static_cast<long long>(EnvInt("NPS5_PSM_CAPTURE_PASSES", 2)),
+		        std::getenv("KYTY_DUMP_DIR") != nullptr ? std::getenv("KYTY_DUMP_DIR") : ".");
+	}
 	g.dump_times.Init(std::getenv("NPS5_PSM_DUMP_AT"), static_cast<int>(EnvInt("NPS5_PSM_DUMP_BURST", 20)),
 	                  static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1)));
 	if (const char* dir = std::getenv("KYTY_DUMP_DIR"); dir != nullptr) {
@@ -1079,6 +1171,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	TextureFrameEnd();
 	ClearLogFrame();
 	Memory::FrameEnd();
+	LongFrameLine();
 	PerfLine();
 }
 

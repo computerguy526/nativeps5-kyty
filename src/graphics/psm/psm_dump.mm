@@ -1,6 +1,7 @@
 // psm (diagnosis): pictures of every render pass of chosen frames (psm_dump.h).
 
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_capture.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
@@ -321,7 +322,7 @@ void DumpPassBegin(MTLRenderPassDescriptor* descriptor) {
 	g_pass.active      = false;
 	const bool busy    = DumpBusy();
 	const auto present = GetCounters().presents.load(std::memory_order_relaxed);
-	if (!busy && !Frames().contains(present)) {
+	if (!busy && !Frames().contains(present) && !(CaptureOn() && Capture().PassesDue(present))) {
 		return;
 	}
 	if (present != g_last_present) {

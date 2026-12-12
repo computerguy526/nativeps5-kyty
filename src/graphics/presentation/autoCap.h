@@ -14,6 +14,10 @@
 //  - headroom of a capped game comes from the frame work time (GPU service time of a frame,
 //  Estimator::OnWork), not from
 //    the presented interval, which saturates at the cap: a probe up needs work-fps >= the next cap.
+//  - ceiling (KYTY_FPS_AUTOCAP_MAX, fps, default none): never above it. An adaptive display gets
+//    the ceiling as its cap; a fixed display faster than the ceiling picks only R/n <= it (120 Hz,
+//    60: 60, 40 or 30); a fixed display at or below it is as without (60 Hz: 60, or 30 when the
+//    game cannot hold 60).
 // This header is pure (no SDL / no objc) so tests/AutoCapTests.cpp can compile it standalone.
 
 #include <algorithm>
@@ -105,7 +109,8 @@ public:
 	static constexpr double kSettleS    = 1.0;
 	static constexpr double kProbeFailS = 12.0;
 
-	explicit Controller(double floor_fps = kDefaultFloorFps): m_floor(floor_fps) {}
+	explicit Controller(double floor_fps = kDefaultFloorFps, double max_fps = 0.0)
+	    : m_floor(floor_fps), m_max(max_fps) {}
 
 	// New screen (or display mode): restart from n = 2. Returns the new cap (0 = none).
 	double SetScreen(const Screen& s, double t) {
@@ -132,7 +137,7 @@ public:
 		if (m_cap == 0.0) {
 			// uncapped: the presented rate is the game's real rate; cap once it sustains a capped
 			// rate >= floor
-			const double nc = PickCap(R, present_fps, m_floor);
+			const double nc = PickCap(R, Ceiled(present_fps), m_floor);
 			if (nc > 0.0) {
 				if (m_above < 0.0) m_above = t;
 				const double need = (nc >= R - 1e-6 ? kFullUpS : kUpS) * m_backoff;
@@ -148,12 +153,15 @@ public:
 		// capped: a miss shows in the presented rate or in the work rate
 		const double cap_fps = work_fps > 0.0 ? std::fmin(present_fps, work_fps) : present_fps;
 		const double n       = std::round(R / m_cap);
-		const double up_cap  = n >= 2.0 ? R / (n - 1.0) : 0.0;
+		double       up_cap  = n >= 2.0 ? R / (n - 1.0) : 0.0;
+		if (m_max > 0.0 && up_cap > m_max + 1e-6) {
+			up_cap = 0.0; // the ceiling: no probe above it
+		}
 		if (cap_fps < 0.93 * m_cap) {
 			m_above = -1.0;
 			if (m_below < 0.0) m_below = t;
 			if (t - m_below >= kDownS) {
-				const double nc = PickCap(R, cap_fps, m_floor); // 0 = uncapped
+				const double nc = PickCap(R, Ceiled(cap_fps), m_floor); // 0 = uncapped
 				if (nc < m_cap - 1e-6) {
 					if (t - m_last_up < kProbeFailS && m_backoff < 16) m_backoff *= 2;
 					Apply(nc, t);
@@ -180,10 +188,14 @@ public:
 
 private:
 	double Initial() const {
-		if (m_screen.adaptive || m_screen.refresh_hz <= 0.0) return 0.0;
-		const double c = m_screen.refresh_hz / 2.0;
+		if (m_screen.adaptive) return m_max > 0.0 ? m_max : 0.0;
+		if (m_screen.refresh_hz <= 0.0) return 0.0;
+		double c = m_screen.refresh_hz / 2.0;
+		if (m_max > 0.0 && c > m_max + 1e-6) c = PickCap(m_screen.refresh_hz, m_max, m_floor);
 		return c >= m_floor ? c : 0.0;
 	}
+	// An estimate held to the ceiling (none: as it is).
+	double Ceiled(double fps) const { return m_max > 0.0 ? std::fmin(fps, m_max) : fps; }
 	void Apply(double cap, double t) {
 		m_cap     = cap;
 		m_changed = true;
@@ -193,6 +205,7 @@ private:
 
 	Screen m_screen;
 	double m_floor = kDefaultFloorFps;
+	double m_max   = 0.0; // KYTY_FPS_AUTOCAP_MAX; 0 = none
 	double m_cap   = 0.0;
 	double m_below = -1.0, m_above = -1.0;
 	double m_last_up = -1e9;

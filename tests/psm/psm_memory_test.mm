@@ -1,3 +1,4 @@
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // psm_memory.mm on synthetic memory: an arena laid out like the runtime's (host = guest + bias, holes,
 // separately mapped neighbours), a store trap that calls HandleFault, and real GPU compute over it.
 // No game, no other kyty code (psm_memory.mm is part of this translation unit).
@@ -212,6 +213,7 @@ void TestOneBuffer(Gpu& gpu) {
 	(void)M::BdaPageTable();
 	bool same = true, inside = true, table = true;
 	for (const auto& r: ranges) (void)M::Resolve(r.address, r.size);
+	M::FlushPendingBda(); // NPS5_PSM_WINDOW_BATCH=1: the table gets the new windows here
 	const auto made = M::GetStats().windows_made;
 	for (const auto& r: ranges) {
 		const auto ref = M::Resolve(r.address, r.size);
@@ -254,6 +256,62 @@ void TestOneBuffer(Gpu& gpu) {
 	CHECK(fresh);
 	UnmapGuest(at, 256 * MB);
 	UnmapGuest(at + 260 * MB, bytes - 260 * MB);
+}
+
+// NPS5_PSM_WINDOW_BATCH: a burst of new windows costs one residency commit, enters the table at the
+// next CommitResidency, and a window replaced before that never enters it.
+void TestBatchPublish(Gpu& gpu) {
+	const uint64_t at = Base + (uint64_t {20} << 30u);
+	MapGuest(at, 400 * MB);
+	(void)M::BdaPageTable(); // the table is live
+	M::SetBatchPublish(true);
+	const auto before = M::GetStats();
+	for (int i = 0; i < 8; i++) (void)M::Resolve(at + uint64_t(i) * 20 * MB + 64, 256);
+	const auto mid = M::GetStats();
+	CHECK(mid.windows_made - before.windows_made == 8);
+	CHECK(mid.residency_commits - before.residency_commits == 0);
+	uint32_t missing = 0;
+	for (int i = 0; i < 8; i++) missing += M::g_bda_table[(at + uint64_t(i) * 20 * MB + 64) >> 14u] == 0;
+	CHECK(missing == 8);
+	// One of them is replaced by a larger window before the flush.
+	(void)M::Resolve(at + 100 * MB, 30 * MB);
+	M::CommitResidency();
+	const auto after = M::GetStats();
+	CHECK(after.residency_commits - mid.residency_commits <= 2);
+	CHECK(after.window_flushes - before.window_flushes == 1);
+	bool table = true;
+	for (const auto& [base, w]: M::g_windows) {
+		if (base < at || base >= at + 400 * MB) continue;
+		table &= !w->pending;
+		for (uint64_t a = base; a < w->end; a += 4 * MB) table &= M::g_bda_table[a >> 14u] == M::GpuAddress(a);
+	}
+	CHECK(table);
+	CHECK(M::g_bda_pending.empty());
+	// Still right for the GPU.
+	if (gpu.bda != nil) {
+		uint32_t v[2] {};
+		Words(at + 64)[0] = 4242;
+		gpu.Bda(at + 64, 1, v, Base + 5 * MB);
+		CHECK(v[0] == 4242);
+	}
+	// A window the fault scan of CommitResidency makes is in the table when that commit's work runs.
+	if (gpu.bda != nil) {
+		const uint64_t far = Base + (uint64_t {30} << 30u), out = Base + 5 * MB;
+		MapGuest(far, 16 * MB);
+		uint32_t v[2] {};
+		gpu.Bda(far, 1, v, out);
+		CHECK(v[0] == 0xdead); // untouched when it was looked at
+		Words(far)[0] = 91;
+		g_done        = g_tick.fetch_add(1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (the scan runs every 2 ms at most)
+		M::CommitResidency();
+		CHECK(M::g_bda_table[far >> 14u] != 0);
+		gpu.Bda(far, 1, v, out);
+		CHECK(v[0] == 91);
+		UnmapGuest(far, 16 * MB);
+	}
+	M::SetBatchPublish(false);
+	UnmapGuest(at, 400 * MB);
 }
 
 // psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
@@ -803,6 +861,7 @@ PSM_TEST(guest_memory) {
 	ResidencySpeed("dynamic", M::ResidencyClass::Dynamic);
 	TestOneBuffer(gpu);
 	TestCut();
+	TestBatchPublish(gpu);
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);

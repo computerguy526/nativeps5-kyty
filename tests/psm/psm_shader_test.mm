@@ -1,3 +1,4 @@
+// psm-src: src/graphics/psm/psm_segptr.cpp
 // psm shader tests on the local GPU (synthetic shaders): the argument buffer ABI (slots, sizes
 // table, push constants), loop budgets, the unchecked variant, missing pixel inputs, rect lists.
 // psm-src: src/graphics/psm/psm_spirv.cpp

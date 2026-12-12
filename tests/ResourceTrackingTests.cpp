@@ -3097,6 +3097,50 @@ void TestDynamicSrtReadRemainsExplicit() {
         "unified memory-offset layout is inconsistent");
 }
 
+// psm rc 65: a draw's pixel input count (SPI_PS_IN_CONTROL.NUM_INTERP) below an input its pixel
+// program reads. The translator asks PixelInputPastCount and refuses the program (its draws are
+// skipped) instead of reaching CollectShaderInfo, which stops the emulator on the same reads.
+void TestPixelInputsPastTheDrawsCount() {
+  using Libs::Graphics::ShaderPixelInputInfo;
+  const auto make = [](uint32_t interpolated, uint32_t flat, uint32_t field) {
+    auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
+    fixture->Emit(ValueOpcode::GetInterpolationParameter,
+                  {Value(interpolated), Value(1u), Value(0u)});
+    fixture->Emit(ValueOpcode::GetAttribute, {Value(flat), Value(0u)});
+    fixture->Emit(ValueOpcode::GetParameterField, {Value(field), Value(0x09u)});
+    return fixture;
+  };
+  // Inputs 0..2 read: a count of 3 or more has them all.
+  auto inside = make(2u, 0u, 1u);
+  Check(PixelInputPastCount(inside->program, 3u) == UINT32_MAX &&
+            PixelInputPastCount(inside->program, 8u) == UINT32_MAX,
+        "inputs below the draw's count were reported");
+  // The highest input at or past the count, whichever read it is.
+  Check(PixelInputPastCount(inside->program, 2u) == 2u &&
+            PixelInputPastCount(inside->program, 1u) == 2u &&
+            PixelInputPastCount(inside->program, 0u) == 2u,
+        "an interpolated input past the draw's count was not the one reported");
+  auto flat = make(0u, 4u, 1u);
+  Check(PixelInputPastCount(flat->program, 2u) == 4u, "a flat input past the count was missed");
+  auto field = make(0u, 0u, 5u);
+  Check(PixelInputPastCount(field->program, 2u) == 5u,
+        "a parameter field past the count was missed");
+  // Only pixel programs have the count.
+  Fixture compute(ShaderType::Compute);
+  Check(PixelInputPastCount(compute.program, 0u) == UINT32_MAX,
+        "a compute program was given a pixel input count");
+  // The reads CollectShaderInfo stops on are the ones reported (the failure of rc 65).
+  auto crash = make(2u, 0u, 0u);
+  crash->PlanAndTrack();
+  ShaderPixelInputInfo pixel{};
+  pixel.input_num = 2;
+  Check(PixelInputPastCount(crash->program, pixel.input_num) == 2u,
+        "the rc 65 read was not reported");
+  CheckFatal([&] { CollectShaderInfo(crash->program, {.pixel = &pixel}); },
+             "interpolation parameter reference is out of range",
+             "info collection accepted the read the translator refuses");
+}
+
 void TestPhiValidation() {
   Fixture fixture;
   auto *left = fixture.block;
@@ -5148,6 +5192,7 @@ int main() {
     Run("draw-uniform scalar image", TestUniformScalarBufferImage);
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
+    Run("pixel inputs past the draw's count", TestPixelInputsPastTheDrawsCount);
     Run("phi validation", TestPhiValidation);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
     Run("guarded sampler phi", TestGuardedSamplerPhi);
