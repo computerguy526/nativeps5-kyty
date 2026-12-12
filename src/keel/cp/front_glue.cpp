@@ -96,6 +96,7 @@ class KeelFrontRef final : public shadow::FrontRef {
 public:
 	KeelFrontRef() : m_front(m_sink, m_reader, 0, Cfg()) {}
 	void Begin(const shadow::KeelFrontStart& s) override {
+		m_reader.fn = s.guest_read;
 		FrontState& st = m_front.State();
 		st.ctx = *s.regs.ctx; st.ucfg = *s.regs.uc; st.sh = *s.regs.sh;
 		if (s.context_state_pushed && s.saved_regs.ctx != nullptr) st.saved_ctx = *s.saved_regs.ctx;
@@ -146,7 +147,9 @@ private:
 		// The shadow reads the guest memory Kyty is about to read. A page that is not readable right now (a tracked or unmapped
 		// range) must not take the process down: the copy fails, the front sees zeros ("stopping") and the ReadCheck hash then
 		// differs from Kyty's, which is counted as a read divergence, not a crash.
+		bool (*fn)(uint64_t, uint64_t, void*) = nullptr;
 		bool Read(uint64_t addr, uint64_t size, void* dst) override {
+			if (fn != nullptr) return fn(addr, size, dst);
 #if defined(__APPLE__)
 			mach_vm_size_t out = 0;
 			if (mach_vm_read_overwrite(mach_task_self(), addr, size, reinterpret_cast<mach_vm_address_t>(dst), &out) != KERN_SUCCESS || out != size) {

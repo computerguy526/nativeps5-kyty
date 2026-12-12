@@ -317,6 +317,10 @@ struct ShadowKytyAccess {
 };
 
 namespace ShadowTap {
+namespace {
+// The resolver's own guest read (synchronizes GPU-written pages; the plain pointer read faults on armed pages).
+bool ReadViaCp(uint64_t addr, uint64_t size, void* dst) { Libs::Graphics::ReadGuestForCp(addr, size, dst); return true; }
+} // namespace
 namespace detail {
 bool g_on =
 #if defined(KEEL_GPU)
@@ -427,6 +431,7 @@ void Begin(const void* key, uint32_t queue, uint64_t stream_id, const Libs::Grap
 	if (!f.ref) return;
 	shadow::KeelFrontStart start;
 	ShadowKytyAccess::Fill(front_state, start);
+	start.guest_read = &ReadViaCp;
 	start.queue = queue; start.stream_id = stream_id; start.commands = commands; start.dwords = dwords;
 	f.ref->Begin(start);
 	f.stream = stream_id; f.following = true;

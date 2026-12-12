@@ -119,7 +119,23 @@ static void ShadowSurvivesUnreadableIndirect() {
 	CHECK(true); // reached here: no fault
 }
 
+static int g_reads = 0;
+static bool FakeGuestRead(uint64_t, uint64_t size, void* dst) { ++g_reads; std::memset(dst, 0, size); return true; }
+// KeelFrontStart::guest_read replaces the plain read (Kyty's resolver read in the live shadow).
+static void ShadowUsesGivenReader() {
+	RegisterFront();
+	std::unique_ptr<shadow::FrontRef> ref(shadow::GetFrontRefFactory()());
+	auto hc = std::make_unique<Libs::Graphics::HW::Context>(); auto hu = std::make_unique<Libs::Graphics::HW::UserConfig>(); auto hs = std::make_unique<Libs::Graphics::HW::Shader>();
+	Words w = {Hdr(5, 0x9F), 0x10, 0, 0, 2};
+	shadow::KeelFrontStart st; st.regs.ctx = hc.get(); st.regs.uc = hu.get(); st.regs.sh = hs.get(); st.commands = w.data(); st.dwords = w.size(); st.guest_read = &FakeGuestRead;
+	ref->Begin(st);
+	shadow::Tuple t; bool has_regs = false, race = false; shadow::RegsDigest rd; uint64_t dirty = 0;
+	for (int i = 0; i < 8 && ref->Next(&t, &has_regs, &rd, &dirty, &race) == shadow::FrontRef::Step::Op; ++i) {}
+	CHECK(g_reads >= 1);
+}
+
 int main() {
+	ShadowUsesGivenReader();
 	ShadowSurvivesUnreadableIndirect();
 	CallsEqualOps();
 	BlockedWaitRetry();

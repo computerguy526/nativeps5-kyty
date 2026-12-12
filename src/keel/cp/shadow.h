@@ -153,6 +153,9 @@ struct KeelFrontStart {            // Kyty's front state at the start of a strea
 	bool       ce_complete = false;
 	uint32_t   queue = 0;
 	uint64_t   stream_id = 0;
+	// How Keel's front reads guest bytes (a lockstep read in Kyty's resolver: GPU-written pages are synchronized first). nullptr: a plain
+	// safe copy. Returns false when the bytes cannot be read.
+	bool (*guest_read)(uint64_t addr, uint64_t size, void* dst) = nullptr;
 	const uint32_t* commands = nullptr; // the stream's root buffer
 	size_t     dwords = 0;
 };
