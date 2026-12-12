@@ -1240,6 +1240,10 @@ void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
 	g_target_bytes[surface.address] = least;
 }
 
+bool DropSurfaceFill(uint64_t address) {
+	return !g_surface_fills.empty() && g_surface_fills.erase(address) != 0;
+}
+
 bool SurfaceFillPending(uint64_t address) {
 	return !g_surface_fills.empty() && g_surface_fills.contains(address);
 }

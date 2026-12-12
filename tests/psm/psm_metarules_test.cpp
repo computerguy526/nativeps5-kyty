@@ -31,4 +31,21 @@ PSM_TEST(alias_write_ends_other_fills_only) {
 	PSM_CHECK(!FillSuperseded(0x300000, 0x40000, 0x340000, 0x10000)); // next to it
 }
 
+PSM_TEST(proven_fill_takes_colour_images_wholly_inside) {
+	FillImage lum {0x408cc70000, 0x9000, true, true, false}; // a 1/8-size image inside a 5.25 MiB zero fill
+	PSM_CHECK(ProvenFillTakes(0x408c820000, 0x540000, lum));
+	FillImage partial {0x408ccb0000, 0x540000, true, true, false}; // sticks out past the fill: today's rule
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, partial));
+	FillImage depth = lum;
+	depth.depth_or_stencil = true;
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, depth));
+	FillImage msaa = lum;
+	msaa.single_sample = false;
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, msaa));
+	FillImage fresh = lum;
+	fresh.gpu_written = false; // never drawn: nothing kept to be stale
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0x540000, fresh));
+	PSM_CHECK(!ProvenFillTakes(0x408c820000, 0, lum));
+}
+
 PSM_TEST_MAIN()

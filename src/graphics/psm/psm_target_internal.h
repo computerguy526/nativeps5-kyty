@@ -43,6 +43,8 @@ uint32_t NoteImageWritten(uint64_t address, uint64_t size);
 void MetaRulesReload();
 // ConsumeSurfaceFill armed a clear of this surface.
 [[nodiscard]] bool SurfaceFillPending(uint64_t address);
+// Ends the armed surface fill at this base (its memory is taken instead). Returns whether there was one.
+bool DropSurfaceFill(uint64_t address);
 // Takes it: false when it does not cover this whole level-0 slice-0 attachment, or the word is no
 // value of the format. Depth and stencil: out[0].
 bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t mip,
