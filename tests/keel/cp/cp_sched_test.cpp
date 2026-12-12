@@ -753,6 +753,32 @@ static void LeadBoundTests() {
 	LeadFake z; LeadBound off; LeadOps oz = LeadOpsOf(z); oz.now_ns = nullptr; off.AfterSubmit(oz); CHECK_EQ(z.waits, 0);
 }
 
+
+// keelreview 12-13: a NotifyProgress that lands while the blocked queue's slice runs (the label completed after the wait read its
+// word) must not be lost: the queue is retried at once, not after blocked_wait_ms. No spin, a 2 s sleep: the old code took 2 s.
+static void SchedNotifyDuringSlice() {
+	struct Ctx { Scheduler* s = nullptr; std::atomic<int> calls {0}; } c;
+	Executor e;
+	e.ctx = &c;
+	e.run_slice = [](void* p, Submission&) {
+		auto* x = static_cast<Ctx*>(p);
+		SliceResult r;
+		if (x->calls.fetch_add(1) == 0) { x->s->NotifyProgress(); r.end = SliceEnd::Blocked; return r; } // the wake arrives mid-slice
+		r.end = SliceEnd::Complete; r.progress = true; return r;
+	};
+	Config cfg; cfg.blocked_spin_ns = 0; cfg.blocked_wait_ms = 2000; cfg.parser_thread = false;
+	Scheduler s(e, cfg);
+	c.s = &s;
+	CHECK(s.Start());
+	const uint64_t t0 = NowNs();
+	CHECK(s.Submit(0x20, 0x1000, 4, 0) != 0);
+	CHECK(WaitFor([&] { return s.GetStats().completed.load() == 1; }, 5000));
+	const uint64_t ms = (NowNs() - t0) / 1'000'000;
+	CHECK(ms < 500);
+	CHECK_EQ(c.calls.load(), 2);
+	s.Stop();
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	PureTests();
@@ -782,6 +808,7 @@ int main() {
 	SchedServiceCommands();
 	SchedSyncSpin();
 	SchedCanGoOn();
+	SchedNotifyDuringSlice();
 	SchedShutdownInFlight();
 	SchedStress();
 	SchedParserPipeline();
