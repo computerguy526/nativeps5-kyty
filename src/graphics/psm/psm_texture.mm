@@ -105,6 +105,8 @@ struct Surface {
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
 	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
+	uint64_t proven_take  = 0;     // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES: frame + 1 of the take not uploaded yet (log)
+	uint64_t proven_logged = 0;    // frame + 1 of its last take line (one per image per 300 frames)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
 	uint64_t write_mark   = 0;    // Sync::ImageWriteMark of the last one
 	uint64_t write_frame  = 0;
@@ -1044,6 +1046,17 @@ void EnsureCurrent(Surface& s) {
 			s.gpu_written = false;
 			g.stats.memory_uploads++;
 			LogUpload(s, "a buffer write covered it");
+			if (s.proven_take != 0) { // ordering probe: does the upload wait for the fill's recorded GPU write?
+				static uint32_t probes = 0;
+				if (s.proven_logged == s.proven_take && probes < 4000) {
+					probes++;
+					PSM_LOG("proven upload #%u f%llu: image #%llu 0x%llx %ux%u pf %u, gpu write tick %llu (0 = reads memory now)%s",
+					        probes, (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address,
+					        s.layout.width, s.layout.height, s.pixel_format,
+					        (unsigned long long)Memory::GpuWriteTick(s.address, s.live), s.uploaded ? " rewrite" : "");
+				}
+				s.proven_take = 0;
+			}
 			Upload(s);
 			return;
 		}
@@ -2659,12 +2672,17 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
 		s->memory_newer = true;
 		(void)DropSurfaceFill(s->address); // the memory is the one source now
 		taken++;
+		// All game long: one line per image per 300 frames (at most 4000), with the wall time (first walk/jump).
 		static uint32_t logged = 0;
-		if (++logged <= 64 || std::has_single_bit(logged)) {
-			PSM_LOG("proven fill takes images #%u f%llu: fill 0x%llx+0x%llx, image 0x%llx+0x%llx %ux%u pf %u written f%llu%s", logged,
-			        (unsigned long long)G().frame, (unsigned long long)address, (unsigned long long)size,
-			        (unsigned long long)s->address, (unsigned long long)s->size, s->layout.width, s->layout.height,
-			        s->pixel_format, (unsigned long long)s->write_frame, s->uploaded ? " uploaded-before" : "");
+		s->proven_take = G().frame + 1u;
+		if ((s->proven_logged == 0 || G().frame + 1u >= s->proven_logged + 300u) && logged < 4000) {
+			logged++;
+			s->proven_logged = G().frame + 1u;
+			PSM_LOG("proven fill takes images #%u f%llu t%.1f: fill 0x%llx+0x%llx, image #%llu 0x%llx+0x%llx %ux%u pf %u written f%llu%s",
+			        logged, (unsigned long long)G().frame, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), (unsigned long long)address,
+			        (unsigned long long)size, (unsigned long long)s->uid, (unsigned long long)s->address,
+			        (unsigned long long)s->size, s->layout.width, s->layout.height, s->pixel_format,
+			        (unsigned long long)s->write_frame, s->uploaded ? " uploaded-before" : "");
 		}
 		if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
 			SurfLine("memory newer, a proven fill holds it", *s);
