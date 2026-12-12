@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace K = Libs::Graphics::CpSeq;
@@ -350,6 +352,36 @@ void ReportCb(void* ctx, bool match, const std::string& detail) {
 	(void)ctx; (void)match; (void)detail;
 #endif
 }
+// KEEL_CP_SMOKE_STOP=<idle seconds>: fast smoke tier. Once KEEL_CP_SMOKE_MIN (default 50000) items were compared and the count has not
+// moved for the idle time, print the tally and exit 0 (a mismatch exits 3 at once with KEEL_CP_SHADOW_EXIT=1 as before).
+void StartSmokeWatch(State& st) {
+	const char* e = std::getenv("KEEL_CP_SMOKE_STOP");
+	const int idle = e != nullptr ? std::atoi(e) : 0;
+	if (idle <= 0) return;
+	const char* m = std::getenv("KEEL_CP_SMOKE_MIN");
+	const uint64_t min_items = m != nullptr ? std::strtoull(m, nullptr, 10) : 50000;
+	std::thread([&st, idle, min_items] {
+		uint64_t last = 0; int still = 0;
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			uint64_t total = 0;
+			{
+				std::lock_guard<std::mutex> lock(st.mu);
+				for (auto& kv: st.streams) if (kv.second.cmp) total += kv.second.cmp->Totals().Compared();
+			}
+			still = (total == last) ? still + 1 : 0;
+			last = total;
+			if (total >= min_items && still >= idle) {
+				Report();
+#if defined(KEEL_GPU)
+				Keel::Diag::Log("[keel-shadow-detail] cp: smoke stop, " + std::to_string(total) + " compared, idle " + std::to_string(idle) + " s\n");
+#endif
+				std::fflush(stdout);
+				std::_Exit(0);
+			}
+		}
+	}).detach();
+}
 shadow::Comparator& Cmp(State& st, Follow& f) {
 	if (!f.cmp) {
 		f.cmp = std::make_unique<shadow::Comparator>(&ReportCb, &st);
@@ -358,6 +390,7 @@ shadow::Comparator& Cmp(State& st, Follow& f) {
 			const char* e = std::getenv("KEEL_CP_SHADOW_EXIT");
 			st.exit_on_mismatch = e != nullptr && e[0] == '1';
 			std::atexit([] { Report(); });
+			StartSmokeWatch(st);
 		}
 	}
 	return *f.cmp;

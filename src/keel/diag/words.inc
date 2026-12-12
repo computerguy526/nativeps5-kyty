@@ -20,6 +20,8 @@ KEEL_WORD(KEEL_CP_BAD_MAX, Int, "16", "keel", "keel_cp: abandoned bad buffers pe
 KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer dumps (local, game data, never in git)")
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SHADOW_EXIT, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
+KEEL_WORD(KEEL_CP_SMOKE_STOP, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
+KEEL_WORD(KEEL_CP_SMOKE_MIN, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
 KEEL_WORD(KEEL_SIGNPOSTS, Bool, "0", "keel", "1: os_signpost intervals and events for submissions, slices, waits, flushes (keel.cp)")
 KEEL_WORD(NPS5_EXIT_REASON, Path, "", "kyty", "file for the exit-reason line (v1 <reason> <code> <pid> <unix s> <words>); 0: none")
 KEEL_WORD(KYTY_LIVE_FILE, Path, "", "kyty", "live switch file: KEY=VALUE lines applied at the next guest flip")
