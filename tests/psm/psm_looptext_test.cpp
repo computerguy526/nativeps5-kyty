@@ -158,4 +158,18 @@ PSM_TEST(what_a_text_is_stored_under) {
 	}
 }
 
+// ShaderFlagNodeCall: the node test of a ray kernel is called, not inlined; nothing else of the text changes, and a text without one
+// stays as it is.
+PSM_TEST(the_node_test_is_called) {
+	const std::string head = "#include <metal_stdlib>\n\nstatic inline __attribute__((always_inline))\nulong get_bda_pointer(ulong a)\n{\n    return a;\n}\n\n";
+	const std::string node = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(uint _1, float _2)\n{\n    return uint4(_1);\n}\n\n";
+	const std::string tail = "kernel void main0(uint i [[thread_index_in_threadgroup]])\n{\n    uint4 r = bvh_node_test(i, 1.0);\n}\n";
+	std::string       msl  = head + node + tail;
+	PSM_CHECK(MslCallNodeTest(msl));
+	PSM_CHECK(msl == head + "static __attribute__((noinline))\nuint4 bvh_node_test(uint _1, float _2)\n{\n    return uint4(_1);\n}\n\n" + tail);
+	PSM_CHECK(!MslCallNodeTest(msl)); // (once)
+	std::string plain = head + tail;
+	PSM_CHECK(!MslCallNodeTest(plain) && plain == head + tail);
+}
+
 PSM_TEST_MAIN()

@@ -268,6 +268,9 @@ uint32_t MslGroupPages(std::string& msl);
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);
 bool MslRectList(std::string& msl);
+// ShaderFlagNodeCall: a ray kernel's node test (bvh_node_test, emitted always inline) becomes a function that is called. True: there
+// was one. (Its kernels compile in 11-12 s instead of 18-20 s.)
+bool MslCallNodeTest(std::string& msl);
 
 // The texts of a pipeline's vertex and pixel function, rewritten so that the vertex function hands over only the
 // components the pixel function reads, packed into as few parameters as they need (inputs interpolated in the same
