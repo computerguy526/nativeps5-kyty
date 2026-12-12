@@ -65,6 +65,7 @@ Options Options::From(const Config& c) noexcept {
 	o.lod_stats_gpu   = c.lod_stats_mode != 0;
 	o.bundle_compact  = c.bundle_compact;
 	o.indirect_threads = c.indirect_threads;
+	o.stream_labels = c.stream_labels;
 	o.draw_stage      = c.draw_stage;
 	o.flush_ask       = c.flush_ask;
 	o.slice_drain     = c.slice_drain;
@@ -642,7 +643,13 @@ void Back::WriteData(const WriteDataOp& op, const uint32_t* src) {
 	const uint32_t* data = one ? src + (op.dw_num - 1u) : src;
 	const uint64_t  bytes = one ? 4u : uint64_t {op.dw_num} * 4u;
 	if (!one && m_r->take_query_clear != nullptr && m_r->take_query_clear(op.dst, bytes)) return;
-	if (m_r->write_data != nullptr && m_r->write_data(op.dst, data, bytes)) { m_d.labels->DropCpVisible(op.dst, bytes); m_d.labels->NoteTimelineWrite(op.dst, data, bytes); return; }
+	bool gpu = true;
+	if (m_o.stream_labels && (bytes == 4 || bytes == 8)) { // a label word: the policy first (psm_seam_sync TryWriteDataGpu)
+		const LabelsPort::Word w = m_d.labels->WriteWord(*this, op.dst, data, static_cast<uint32_t>(bytes));
+		if (w == LabelsPort::Word::Done) { m_d.labels->NoteTimelineWrite(op.dst, data, bytes); return; }
+		gpu = w == LabelsPort::Word::Gpu;
+	}
+	if (gpu && m_r->write_data != nullptr && m_r->write_data(op.dst, data, bytes)) { m_d.labels->DropCpVisible(op.dst, bytes); m_d.labels->NoteTimelineWrite(op.dst, data, bytes); return; }
 	C().Add(Ctr::WriteDataCpu);
 	if (bytes <= 8 && m_d.labels->PendingOverlaps(op.dst, bytes)) {
 		LabelWrite w;
@@ -669,7 +676,12 @@ void Back::DmaData(const DmaDataOp& op) {
 	if (op.dst_sel == 2) { if (op.src_sel != 3) C().Add(Ctr::BadPackets); return; }
 	bool dst_gds = false, src_gds = false;
 	if (!gds(op.dst_sel, dst_gds)) { C().Add(Ctr::BadPackets); return; }
-	if (op.src_sel == 2) { if (m_r->fill) m_r->fill(op.dst, op.num_bytes, static_cast<uint32_t>(op.src & 0xffffffffu), dst_gds); return; }
+	if (op.src_sel == 2) {
+		const uint32_t value = static_cast<uint32_t>(op.src & 0xffffffffu);
+		if (!dst_gds && m_o.stream_labels && op.num_bytes <= 8 && m_d.labels->Fill(*this, op.dst, op.num_bytes, value)) return; // a label word
+		if (m_r->fill) m_r->fill(op.dst, op.num_bytes, value, dst_gds);
+		return;
+	}
 	if (!gds(op.src_sel, src_gds) || (src_gds && dst_gds)) { C().Add(Ctr::BadPackets); return; }
 	if (m_r->copy) m_r->copy(op.dst, op.src, op.num_bytes, dst_gds, src_gds);
 }

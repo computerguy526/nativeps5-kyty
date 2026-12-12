@@ -23,6 +23,7 @@ KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer d
 KEEL_WORD(KEEL_CP_WAIT_NOW, Bool, "0", "keel", "keel_cp: WAIT_REG_MEM reads without settling GPU work (Kyty ReadGuestNow); owed words are committed, not waited for")
 KEEL_WORD(KEEL_CP_HOST_THREADS, Bool, "1", "keel", "keel_cp: its parser / recorder threads take the host priority, NPS5_QOS_GPU registration and placement as Kyty CP threads do; 0 = off")
 KEEL_WORD(KEEL_CP_PRED_CLEAN, Bool, "1", "keel", "keel_cp: KYTY_PREDICATION_NO_DRAIN=2 skips the drain when the renderer owes the predicate nothing (Kyty ExecPredication clean read); 0 = off")
+KEEL_WORD(KEEL_CP_STREAM_LABELS, Bool, "1", "keel", "keel_cp: DMA fills and WRITE_DATA of a 4/8-byte word follow the label policy (NPS5_PSM_LABELS; psm_seam_sync FillLabel): resets at record time, the rest on the label path; 0 = off")
 KEEL_WORD(KEEL_CP_INDIRECT_THREADS, Bool, "1", "keel", "keel_cp: an indirect dispatch with thread counts is read by the CP and sent direct (Kyty ExecDispatchIndirect under psm); 0 = off")
 KEEL_WORD(KEEL_CP_FLIP_HOOKS, Bool, "1", "keel", "keel_cp: after each flip run the host frame-boundary hooks (Kyty CpFlipHooks: live switches, scene poll, foliage lever scene); 0 = off")
 KEEL_WORD(KEEL_CP_QUERY_ORDER, Bool, "0", "keel", "keel_cp: occlusion dumps via Renderer::query_result, query-memory clears via queue_query_clear (Kyty under psm)")

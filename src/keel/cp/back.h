@@ -53,6 +53,14 @@ public:
 	virtual void NoteTimelineWrite(uint64_t addr, const void* data, uint64_t size) { (void)addr; (void)data; (void)size; }
 	// A GPU-timeline write took the bytes: drop CP-visible labels over them.
 	virtual void DropCpVisible(uint64_t addr, uint64_t size) = 0;
+	// The label policy for stream writes of one word (psm_seam_sync.mm FillLabel / TryWriteDataGpu + WriteLabel).
+	// Fill: a DMA fill of 4 or 8 bytes. true: done (written at record time, deferred behind a pending label, or filled on the
+	// GPU timeline as a label). false: the caller sends the renderer's general fill.
+	virtual bool Fill(Back&, uint64_t addr, uint64_t size, uint32_t value) { (void)addr; (void)size; (void)value; return false; }
+	// WriteWord: a WRITE_DATA of 4 or 8 bytes. Done: on the timeline as a label. Cpu: the caller's CPU path (behind a visible
+	// label, else written now). Gpu: the caller asks Renderer::write_data, as for any other size.
+	enum class Word : uint8_t { Gpu, Cpu, Done };
+	virtual Word WriteWord(Back&, uint64_t addr, const uint32_t* data, uint32_t size) { (void)addr; (void)data; (void)size; return Word::Gpu; }
 };
 class WaitsPort {
 public:
@@ -84,6 +92,7 @@ struct Options {
 	bool     occlusion_always_visible = true; // EVENT_WRITE 0x39 without a renderer query path: publish "visible"
 	bool     lod_stats_gpu    = false;
 	bool     bundle_compact   = false;
+	bool     stream_labels = true;     // KEEL_CP_STREAM_LABELS: 4/8-byte DMA fills and WRITE_DATA ask LabelsPort::Fill / WriteWord first
 	bool     indirect_threads = true;  // KEEL_CP_INDIRECT_THREADS: DISPATCH_INDIRECT with thread counts -> CP read + direct dispatch
 	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
 	bool     flush_ask        = false; // KEEL_CP_FLUSH_ASK: an optional submit asks Renderer::slice_end (psm's hold / dry rule), as Kyty's

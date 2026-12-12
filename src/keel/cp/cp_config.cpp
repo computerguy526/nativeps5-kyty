@@ -64,6 +64,10 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.wait_now            = B(get, "KEEL_CP_WAIT_NOW", c.wait_now);
 	c.indirect_threads    = B(get, "KEEL_CP_INDIRECT_THREADS", c.indirect_threads);
 	c.pred_clean          = B(get, "KEEL_CP_PRED_CLEAN", c.pred_clean);
+	c.stream_labels       = B(get, "KEEL_CP_STREAM_LABELS", c.stream_labels);
+	const char* plm       = get("NPS5_PSM_LABELS");
+	c.labels_auto         = plm != nullptr && std::strcmp(plm, "auto") == 0;
+	c.label_reset         = B(get, "NPS5_PSM_LABEL_RESET", c.label_reset);
 	const char* bp        = get("KEEL_CP_BAD_PACKET");
 	c.bad_packet_exit     = bp != nullptr && std::strcmp(bp, "exit") == 0;
 	c.bad_max             = U(get, "KEEL_CP_BAD_MAX", c.bad_max);

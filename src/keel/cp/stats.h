@@ -73,6 +73,7 @@ enum class Ctr : uint8_t {
 	DrainsDraws, DrainsLabel, DrainsPriority, CpuReadSettles,
 	Submissions, Carries, BadPackets, QueryResults, QueryClears, CpuReadsNow, WaitNowFlushes,
 	BundleCompacts, IndirectThreadReads, PredicationClean,
+	LabelCpuNow, LabelTimeline, LabelBehind,
 	Count
 };
 [[nodiscard]] const char* CtrName(Ctr c) noexcept;

@@ -124,6 +124,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	co.flip_hooks = c.flip_hooks;
 	co.wait_now = c.wait_now;
 	co.predication_clean = c.pred_clean;
+	co.labels_auto = c.labels_auto; co.label_reset = c.label_reset;
 	st->core = std::make_unique<back::EngineCore>(*st->back, co);
 	st->back->SetDeps(st->core->AsDeps());
 

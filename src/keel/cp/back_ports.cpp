@@ -44,7 +44,7 @@ FlipHooks MakeHooks(FlipUser* u, bool flip_hooks) {
 } // namespace
 
 EngineCore::EngineCore(Back& back, const CoreOptions& o)
-    : m_back(back), m_o(o), m_engine(labels::Mode::Split), m_user {this, &back},
+    : m_back(back), m_o(o), m_engine(o.labels_auto ? labels::Mode::Auto : labels::Mode::Split, o.label_reset), m_user {this, &back},
       m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user, o.flip_hooks)) {}
 
 void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint32_t context) {
@@ -90,6 +90,96 @@ void EngineCore::NoteTimelineWrite(uint64_t addr, const void* data, uint64_t siz
 	uint64_t v = 0; if (data != nullptr) std::memcpy(&v, data, size < 8 ? size : 8);
 	NoteEvent('t', addr, static_cast<uint32_t>(size), v, 0);
 	if (m_o.journal) m_journal.Record(addr, data, size);
+}
+
+// DecideLabel (psm_seam_sync.mm 575): where a stream write of one word goes. The guest bytes are read without a fault and
+// outside the lock; the engine ignores them when a label is pending over the word or the GPU wrote it.
+labels::Action EngineCore::Decide(Back& b, uint64_t addr, uint32_t size, uint64_t value) {
+	const Renderer* r = b.Rend();
+	const Ports*    p = b.Prt();
+	labels::StreamWrite w;
+	w.address = addr; w.size = size; w.value = value;
+	w.gpu_written = (r->is_mapped != nullptr && !r->is_mapped(addr, size)) || (r->is_gpu_written != nullptr && r->is_gpu_written(addr, size));
+	if (!w.gpu_written && p->copy_out != nullptr && !p->copy_out(addr, &w.memory, size)) w.memory = 0;
+	bool new_cpu_word = false;
+	labels::PolicyStats s;
+	uint64_t n = 0;
+	labels::Action a;
+	{
+		std::lock_guard<std::mutex> g(m_mu);
+		a = m_engine.Decide(w, &new_cpu_word);
+		n = ++m_decides;
+		if ((n & 0x3fffu) == 0) s = m_engine.policy().Stats();
+	}
+	if ((n & 0x3fffu) == 0)
+		std::fprintf(stderr, "[keel-cp] labels: %s | record-time resets %llu, record-time class writes %llu, timeline %llu, behind end-of-pipe %llu | words the game's CPU writes %llu, timeline writes over such a word %llu\n",
+		             m_o.labels_auto ? "auto" : "split", static_cast<unsigned long long>(s.cpu_now_reset), static_cast<unsigned long long>(s.cpu_now_class),
+		             static_cast<unsigned long long>(s.timeline), static_cast<unsigned long long>(s.behind), static_cast<unsigned long long>(s.cpu_words), static_cast<unsigned long long>(s.late_risk));
+	(void)new_cpu_word;
+	return a;
+}
+
+// RegisterLabel (psm_seam_sync.mm 389): the GPU writes the word itself; the CP sees the value at once, sleepers on the word wake
+// when the tick that carries the write completed. A WRITE_DATA first drops the CP's view of older labels there (ExecWriteData).
+void EngineCore::AddTimeline(Back& b, uint64_t addr, uint32_t size, uint64_t value, bool drop_visible) {
+	const Renderer* r = b.Rend();
+	const uint64_t  tick = r->current_tick != nullptr ? r->current_tick() : 0;
+	labels::LabelId id = 0;
+	{
+		std::lock_guard<std::mutex> g(m_mu);
+		if (drop_visible) m_engine.OnCpWrite(addr, size);
+		id = m_engine.OnTimelineFill(addr, size, tick, value);
+		NoteEvent('T', addr, size, value, tick);
+	}
+	stats::Global().Add(stats::Ctr::LabelTimeline);
+	if (id == 0) return;
+	auto* a = new CompleteArg {this, id, false, 0, 0};
+	r->defer_priority(&RunComplete, a, DeferKind::Generic);
+}
+
+// FillLabel (psm_seam_sync.mm 641).
+bool EngineCore::Fill(Back& b, uint64_t addr, uint64_t size, uint32_t value) {
+	if (size > 8 || (size & 3u) != 0 || size == 0) return false;
+	const Renderer* r = b.Rend();
+	const uint32_t  bytes = static_cast<uint32_t>(size);
+	const uint64_t  wide = uint64_t {value} | (uint64_t {value} << 32u);
+	switch (Decide(b, addr, bytes, wide)) {
+		case labels::Action::CpNow: {
+			if (r->log_guest_write != nullptr) r->log_guest_write("a label at record time", addr, bytes);
+			(void)b.CpWrite(addr, &wide, bytes);
+			if (value != 0 && b.Prt()->wake_address != nullptr) b.Prt()->wake_address(addr);
+			stats::Global().Add(stats::Ctr::LabelCpuNow);
+			return true;
+		}
+		case labels::Action::BehindLabel: {
+			LabelWrite w;
+			w.dst = addr; w.bytes = bytes; w.source = LabelSource::WriteData; w.value = bytes == 8 ? wide : value;
+			w.tick = r->current_tick != nullptr ? r->current_tick() : 0;
+			if (!Write(b, w)) (void)b.CpWrite(addr, &wide, bytes);
+			stats::Global().Add(stats::Ctr::LabelBehind);
+			return true;
+		}
+		case labels::Action::Timeline: break;
+	}
+	if (r->label_fill == nullptr || !r->label_fill(addr, bytes, value)) return false;
+	AddTimeline(b, addr, bytes, bytes == 8 ? wide : value, false);
+	return true;
+}
+
+// TryWriteDataGpu's label half and WriteLabel (psm_seam_sync.mm 679, 723).
+LabelsPort::Word EngineCore::WriteWord(Back& b, uint64_t addr, const uint32_t* data, uint32_t size) {
+	if (size != 4 && size != 8) return Word::Gpu;
+	const Renderer* r = b.Rend();
+	uint64_t value = 0;
+	std::memcpy(&value, data, size);
+	const labels::Action a = Decide(b, addr, size, value);
+	if (a != labels::Action::Timeline) {
+		stats::Global().Add(a == labels::Action::CpNow ? stats::Ctr::LabelCpuNow : stats::Ctr::LabelBehind);
+		return Word::Cpu; // behind the visible label over it (Back::WriteData), else written now
+	}
+	if (r->label_fill == nullptr || !r->label_fill(addr, 4, data[0]) || (size == 8 && !r->label_fill(addr + 4, 4, data[1]))) return Word::Gpu;
+	AddTimeline(b, addr, size, value, true);
+	return Word::Done;
 }
 
 bool EngineCore::ReadValue(Back& b, uint64_t addr, uint32_t size, uint64_t* value, bool now) {

@@ -21,6 +21,8 @@ struct CoreOptions {
 	bool split_flips = true;        // KYTY_LABEL_SPLIT_FLIPS
 	bool flip_watermark = false;    // KYTY_FLIP_WATERMARK
 	int  predication_no_drain = 0;  // KYTY_PREDICATION_NO_DRAIN
+	bool labels_auto = false;       // NPS5_PSM_LABELS=auto (else the split policy)
+	bool label_reset = false;       // NPS5_PSM_LABEL_RESET
 	bool predication_clean = true;  // KEEL_CP_PRED_CLEAN: mode 2 asks Renderer::gpu_write_pending for the "clean read" half of its rule
 	bool flip_hooks = true;
 	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
@@ -46,6 +48,8 @@ public:
 	void NoteCpWrite(uint64_t addr, uint64_t size) override;
 	void DropCpVisible(uint64_t addr, uint64_t size) override;
 	void NoteTimelineWrite(uint64_t addr, const void* data, uint64_t size) override;
+	bool Fill(Back&, uint64_t addr, uint64_t size, uint32_t value) override;
+	Word WriteWord(Back&, uint64_t addr, const uint32_t* data, uint32_t size) override;
 	// WaitsPort
 	Result WaitRegMem(Back&, const WaitRegMemOp&) override;
 	Result Predication(Back&, const PredicationOp&) override;
@@ -66,6 +70,9 @@ public:
 	[[nodiscard]] uint64_t StuckReports() const noexcept { return m_stuck_reports; }
 
 private:
+	labels::Action Decide(Back&, uint64_t addr, uint32_t size, uint64_t value);
+	void AddTimeline(Back&, uint64_t addr, uint32_t size, uint64_t value, bool drop_visible);
+	uint64_t m_decides = 0; // under Mu()
 	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value, bool now = false);
 	void NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick);
 	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&);

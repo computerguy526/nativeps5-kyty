@@ -88,7 +88,8 @@ const char* CtrName(Ctr c) noexcept {
 	    "wait-flip", "wait-reg", "wait-other", "wait-passed", "predication", "cond-exec", "branch", "flush-requests", "flushes",
 	    "flushes-held", "flushes-in-pass", "slice-yields", "drains-draws", "drains-label", "drains-priority", "cpu-read-settles",
 	    "submissions", "carries", "bad-packets", "query-results", "query-clears", "cpu-reads-now", "wait-now-flushes",
-	    "bundle-compacts", "indirect-thread-reads", "predication-clean"};
+	    "bundle-compacts", "indirect-thread-reads", "predication-clean",
+	    "label-cpu-now", "label-timeline", "label-behind"};
 	static_assert(sizeof(n) / sizeof(n[0]) == static_cast<size_t>(Ctr::Count));
 	return static_cast<size_t>(c) < static_cast<size_t>(Ctr::Count) ? n[static_cast<size_t>(c)] : "?";
 }
