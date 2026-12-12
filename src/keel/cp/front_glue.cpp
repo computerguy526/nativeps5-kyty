@@ -17,7 +17,12 @@
 #include "keel/cp/shadow.h"
 
 namespace Keel::Cp {
+uint64_t& FrontGuestBias() noexcept; // front.cpp (front_compat.h: the ported handlers' HostPtr uses the same word)
 namespace {
+// Host pointer of a guest address the front parses from.
+const uint32_t* HostWords(uint64_t guest_addr) noexcept {
+	return guest_addr != 0 ? reinterpret_cast<const uint32_t*>(guest_addr + FrontGuestBias()) : nullptr;
+}
 RegsHasher g_hasher = nullptr; // shadow::HashRegs of keel_gpu (shadow_kyty.cpp); null in standalone builds
 }
 namespace {
@@ -176,6 +181,9 @@ shadow::FrontRef* MakeFrontRef() { return new KeelFrontRef(); }
 
 void ResetFrontGlue() { g_glue = Glue {}; }
 
+void SetGuestBias(uint64_t bias) noexcept { FrontGuestBias() = bias; }
+uint64_t GuestBias() noexcept { return FrontGuestBias(); }
+
 sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 	if (g_glue.rt != &rt) { g_glue = Glue {}; g_glue.rt = &rt; }
 	back::Back& back = *rt.back;
@@ -204,7 +212,8 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 		q.front.SetFlipWatermark(s.flip_watermark);
 		back.BeginSubmission();
 		if (!graphics) back.FlushCarry(); // a carried graphics recording goes out before this queue's first dispatch
-		q.front.BeginStream(ss.exec, std::span<const uint32_t>(reinterpret_cast<const uint32_t*>(s.addr), s.dwords));
+		// s.addr is a GUEST address (Scheduler::Submit keeps what the game gave); the bytes are at guest + bias.
+		q.front.BeginStream(ss.exec, std::span<const uint32_t>(HostWords(s.addr), s.dwords));
 	}
 	q.sink.async_queue = !graphics;
 	q.sink.event_id = static_cast<int>(s.queue_id);
