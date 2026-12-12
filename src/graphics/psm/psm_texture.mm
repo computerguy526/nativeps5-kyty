@@ -2561,6 +2561,33 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 
 void SurfLogDumped() {
 	SurfWindow().Dumped();
+	// NPS5_PSM_DUMP_SURFS=<n> (a diagnostic, 0): with each saved frame, a picture of each of at most n images of at least
+	// 720 texels across that the GPU wrote in that frame (the newest of its address), p<present>_<address>_<pf>.bmp.
+	static const int64_t most = EnvInt("NPS5_PSM_DUMP_SURFS", 0);
+	if (most <= 0) {
+		return;
+	}
+	auto&                 g = G();
+	std::vector<Surface*> list;
+	for (const auto& [address, surfaces]: g.surfaces) {
+		Surface* newest = nullptr;
+		for (const auto& p: surfaces) {
+			if (p->texture != nil && p->gpu_written && p->write_frame + 1u >= g.frame && p->layout.width >= 720 &&
+			    (newest == nullptr || p->write_serial > newest->write_serial)) {
+				newest = p.get();
+			}
+		}
+		if (newest != nullptr) {
+			list.push_back(newest);
+		}
+	}
+	std::sort(list.begin(), list.end(), [](const Surface* a, const Surface* b) { return a->address < b->address; });
+	char name[96];
+	for (size_t i = 0; i < list.size() && static_cast<int64_t>(i) < most; i++) {
+		std::snprintf(name, sizeof(name), "p%llu_%llx_pf%u", SurfPresent(), (unsigned long long)list[i]->address,
+		              list[i]->pixel_format);
+		DumpTexture(list[i]->texture, name);
+	}
 }
 
 bool SurfLogHits(uint64_t address, uint64_t size) {
