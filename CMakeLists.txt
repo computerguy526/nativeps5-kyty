@@ -821,8 +821,10 @@ if(APPLE)
 		"${KYTY_TESTS_DIR}/keel/KeelAgcStubs.cpp" ${keel_agc_test_src}
 		"${KYTY_SOURCE_DIR}/libs/agc.cpp" "${KYTY_SOURCE_DIR}/common/guestAddress.cpp")
 	target_include_directories(keel_agc_diff_tests PRIVATE ${inc_headers})
-	target_link_libraries(keel_agc_diff_tests fmt::fmt)
+	# libs/agc.cpp includes vulkan/vulkan_core.h and tracy/Tracy.hpp (via common/profiler.h): take both from their targets.
+	target_link_libraries(keel_agc_diff_tests fmt::fmt Vulkan::Headers TracyClient)
 	target_link_options(keel_agc_diff_tests PRIVATE -Wl,-undefined,dynamic_lookup)
+	add_test(NAME keel_agc_diff COMMAND $<TARGET_FILE:keel_agc_diff_tests>) # needs the target built first (ninja keel_agc_diff_tests)
 endif()
 
 # keel_cp (workstream cp): our own command processor. keel_cp = the pure parts (src/keel/cp/*.cpp, threads.mm) as a static
