@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
 #include "graphics/psm/psm_surflog.h"
+#include "graphics/psm/psm_cover.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
 
 #include <algorithm>
@@ -261,6 +262,12 @@ struct State {
 State& G() {
 	static auto* state = new State;
 	return *state;
+}
+
+// NPS5_PSM_COVER_SLACK (psm_cover.h).
+uint32_t CoverSlack() {
+	static const uint32_t slack = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_COVER_SLACK", 1000), 0, 4000));
+	return slack;
 }
 
 // NPS5_PSM_SURF_LOG (psm_surflog.h).
@@ -2383,8 +2390,7 @@ bool FilledInMemory(const Surface& s) {
 	uint64_t written = 0; // MemoryFill::write of the newest, 0: none
 	for (const auto& [address, f]: g.fills) {
 		// As for NoteMemoryWritten: the whole image, and no more than about it.
-		if (address <= s.address && address + f.size >= s.address + s.size - s.size / 16u &&
-		    f.size <= 2u * s.size + 65536u) {
+		if (Cover::Covers(address, f.size, s.address, s.size, CoverSlack())) {
 			written = std::max(written, f.write);
 		}
 	}
@@ -2559,8 +2565,7 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	for (auto* s: Targets()) {
 		// The whole image (its last blocks may be left out as padding), and no more than about it: the
 		// binding of a whole heap says nothing about what the shader wrote.
-		if (s->gpu_written && s->samples == 1 && address <= s->address &&
-		    address + size >= s->address + s->size - s->size / 16u && size <= 2u * s->size + 65536u) {
+		if (s->gpu_written && s->samples == 1 && Cover::Covers(address, size, s->address, s->size, CoverSlack())) {
 			s->memory_newer = true;
 		}
 	}
@@ -2585,7 +2590,7 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 		return false;
 	}
 	// The whole image (its last blocks may be left out as padding), as NoteMemoryWritten.
-	if (size < s->size - s->size / 16u || size > 2u * s->size + 65536u) {
+	if (!Cover::SizeFits(size, s->size, CoverSlack())) {
 		return false;
 	}
 	// The memory has newer bytes: the CPU's, a buffer write's, or another target's.
