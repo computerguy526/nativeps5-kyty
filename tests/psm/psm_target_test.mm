@@ -545,6 +545,36 @@ PSM_TEST(pass_merging) {
 	}));
 }
 
+// NPS5_PSM_PROVEN_FILL_TAKES_IMAGES=2 (rev-psm 12-13): ClearWithFillWord clears with a render pass, which reaches one level
+// of one slice. An image with more levels or slices is refused (the caller uploads its bytes instead); before, level 0 was
+// cleared and the image was taken as current, its other levels stale. Control: a one-level 2D target is cleared.
+PSM_TEST(fill_word_clear_only_of_one_level_one_slice) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb       = cb;
+		const auto make = [](bool mips, uint32_t layers) {
+			auto* td        = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:mips];
+			td.usage        = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			td.storageMode  = MTLStorageModePrivate;
+			if (layers > 1) {
+				td.textureType = MTLTextureType2DArray;
+				td.arrayLength = layers;
+			}
+			return [PsmTest::Device() newTextureWithDescriptor:td];
+		};
+		const int begins = g_begins;
+		PSM_CHECK(ClearWithFillWord(make(false, 1), 0x100000, 0));
+		PSM_EQ(g_begins, begins + 1);
+		PSM_CHECK(!ClearWithFillWord(make(true, 1), 0x100000, 0));  // 7 levels
+		PSM_CHECK(!ClearWithFillWord(make(false, 4), 0x100000, 0)); // 4 slices
+		PSM_EQ(g_begins, begins + 1);
+		PSM_EQ(g_begins, g_ends);
+	}));
+}
+
 // NPS5_PSM_SEEN's image beside the depth: in the pass's formats, not among its targets.
 PSM_TEST(pass_with_an_image_beside_its_depth) {
 	if (PsmTest::Device() == nil) {

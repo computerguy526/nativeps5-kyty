@@ -1380,7 +1380,10 @@ uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
 }
 
 bool ClearWithFillWord(id<MTLTexture> texture, uint64_t address, uint32_t word) {
-	if (texture == nil || (texture.usage & MTLTextureUsageRenderTarget) == 0 || texture.sampleCount != 1) {
+	// A render pass clears one level of one slice: an image with more levels or slices would keep stale ones while the
+	// caller takes all of it as current (rev-psm 12-13). Those take the bytes instead (the caller's ordered upload).
+	if (texture == nil || (texture.usage & MTLTextureUsageRenderTarget) == 0 || texture.sampleCount != 1 ||
+	    texture.textureType != MTLTextureType2D || texture.mipmapLevelCount != 1 || texture.arrayLength != 1) {
 		return false;
 	}
 	double     value[4];
