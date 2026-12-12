@@ -37,6 +37,12 @@ struct State {
 	std::atomic<int>       nlisteners {0};
 	std::atomic<uint64_t>  faults {0}, fault_handled {0}, cpu_writes {0};
 	std::atomic<bool>      shadow {false};
+	// Deferred shadow (keel_gmem_shadow_defer): a register / unregister / protect called from INSIDE the host's own table lock
+	// (the runtime does this) must not call the host's query_memory, which takes that lock: the ranges to compare are queued
+	// and keel_gmem_shadow_poll() compares them later from a thread that holds no lock of the host's.
+	std::atomic<bool>      shadow_defer {false};
+	std::mutex             sh_mu;
+	std::vector<std::pair<uint64_t, uint64_t>> sh_queue;
 	std::atomic<uint64_t>  shadow_checks {0}, shadow_bad {0}, read_calls {0};
 };
 
@@ -117,6 +123,13 @@ void Mismatch(const char* what, uint64_t addr, const char* detail) {
 // Compares our pieces near [base, base+size) with the reference's answers. Caller holds g.mu, table already updated.
 void ShadowCheckRange(uint64_t base, uint64_t size) {
 	if (!g.shadow.load(std::memory_order_relaxed) || g.host.query_memory == nullptr) {
+		return;
+	}
+	if (g.shadow_defer.load(std::memory_order_relaxed)) {
+		std::lock_guard qk(g.sh_mu);
+		if (g.sh_queue.size() < 100000) {
+			g.sh_queue.emplace_back(base, size);
+		}
 		return;
 	}
 	Pieces near;
@@ -468,6 +481,91 @@ void keel_gmem_listen(const KeelGmemListener* l) {
 }
 
 void keel_gmem_shadow_enable(bool on) { g.shadow.store(on); }
+void keel_gmem_shadow_defer(bool on) { g.shadow_defer.store(on); }
+
+namespace {
+struct Probe {
+	uint64_t addr = 0, b = 0, size = 0;
+	uint32_t flags = 0;
+	bool     ours = false, alias = false;
+};
+// Our answer at `addr`, under g.mu (a copy: the host is asked without it).
+Probe OurAnswer(uint64_t addr) {
+	Probe pr;
+	pr.addr = addr;
+	uint64_t     b = 0;
+	const Piece* p = nullptr;
+	if (g.table.Find(addr, &b, &p)) {
+		pr.ours  = true;
+		pr.b     = b;
+		pr.size  = p->size;
+		pr.flags = p->flags;
+		pr.alias = p->alias != nullptr;
+	}
+	return pr;
+}
+// true: the host's answer agrees with the probe.
+bool HostAgrees(const Probe& pr, char* detail, size_t n) {
+	uint64_t    rb = 0, rs = 0;
+	uint32_t    rf = 0;
+	const void* ra = nullptr;
+	const bool  ref_has = g.host.query_memory(g.host.user, pr.addr, &rb, &rs, &rf, &ra) == 0;
+	if (ref_has != pr.ours) {
+		std::snprintf(detail, n, "registered: ours %d reference %d", pr.ours, ref_has);
+		return false;
+	}
+	if (pr.ours && (pr.b != rb || pr.size != rs || pr.flags != rf || pr.alias != (ra != nullptr))) {
+		std::snprintf(detail, n, "ours [0x%llx +0x%llx f%x a%d] ref [0x%llx +0x%llx f%x a%d]", static_cast<unsigned long long>(pr.b),
+		              static_cast<unsigned long long>(pr.size), pr.flags, pr.alias, static_cast<unsigned long long>(rb),
+		              static_cast<unsigned long long>(rs), rf, ra != nullptr);
+		return false;
+	}
+	return true;
+}
+} // namespace
+
+void keel_gmem_shadow_poll(void) {
+	std::vector<std::pair<uint64_t, uint64_t>> queue;
+	{
+		std::lock_guard qk(g.sh_mu);
+		queue.swap(g.sh_queue);
+	}
+	if (queue.empty() || g.host.query_memory == nullptr || !g.shadow.load(std::memory_order_relaxed)) {
+		return;
+	}
+	// Phase 1 under g.mu: the addresses (as ShadowCheckRange picks them) and our answers. Phase 2 without it: the host's.
+	std::vector<Probe> probes;
+	{
+		std::lock_guard lk(g.mu);
+		for (const auto& [base, size]: queue) {
+			const uint64_t lo = base > 0 ? base - 1 : 0;
+			Pieces         near;
+			g.table.Inside(lo, size + 2, &near);
+			probes.push_back(OurAnswer(lo));
+			probes.push_back(OurAnswer(base + size));
+			for (const auto& [a, n]: near) {
+				probes.push_back(OurAnswer(a));
+				probes.push_back(OurAnswer(a + n - 1));
+			}
+		}
+	}
+	for (const auto& pr: probes) {
+		char d[200];
+		g.shadow_checks.fetch_add(1);
+		if (HostAgrees(pr, d, sizeof d)) {
+			continue;
+		}
+		// The host's table and ours are changed by two calls of one operation: ask again, both sides fresh, before counting.
+		Probe again;
+		{
+			std::lock_guard lk(g.mu);
+			again = OurAnswer(pr.addr);
+		}
+		if (!HostAgrees(again, d, sizeof d)) {
+			Mismatch("range check (deferred)", pr.addr, d);
+		}
+	}
+}
 uint64_t keel_gmem_shadow_mismatches(void) { return g.shadow_bad.load(); }
 uint64_t keel_gmem_shadow_checks(void) { return g.shadow_checks.load(); }
 
