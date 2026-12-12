@@ -128,6 +128,12 @@ ViewUse ViewUseOf(const IR::ImageResource&) {
 }
 // A 1x1 texture whose red is the T#'s first word (0: null).
 uint64_t TextureStamp() noexcept { return 0; }
+uint64_t TexturePlanGlobal() noexcept { return 0; }
+uint64_t TexturePlanSurfaceGen(const void*) noexcept { return 0; }
+uint64_t TexturePlanAddressGen(uint64_t) noexcept { return 0; }
+uint64_t TexturePlanTouch(void*) { return 0; }
+uint64_t TextureAddressOf(const uint32_t*) noexcept { return 0; }
+TexturePlanCounts GetTexturePlanCounts() noexcept { return {}; }
 void TouchTexture(void*) {}
 TextureMetaFacts TextureMetaOf(const uint32_t*, const ViewUse&) {
 	return {};
