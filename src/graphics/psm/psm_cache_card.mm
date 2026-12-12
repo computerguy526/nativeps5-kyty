@@ -35,6 +35,7 @@ struct Card {
 	Eta::BoxGate      gate;
 	Eta::Presence     presence;
 	Eta::CardHold     hold;
+	Eta::TailWatch    tail; // a few builds that stand are no work to show; a few that go on are
 	Eta::Estimator::Left est;
 	uint64_t          shown_since = 0; // when the card (the middle one) came up
 	Eta::Place        place = Eta::Place::None; // what is on the screen
@@ -211,7 +212,7 @@ void Tick() {
 		done      = first.shaders_done + first.pipelines_done + first.kernels_done;
 		total     = first.shaders_total + first.pipelines_total + first.kernels_total;
 	}
-	bool background = running && !Eta::IsTail(all.shaders_done + all.pipelines_done + all.kernels_done, all.shaders_total + all.pipelines_total + all.kernels_total);
+	bool background = running && !c.tail.Tick(now_ms, all.shaders_done + all.pipelines_done + all.kernels_done, all.shaders_total + all.pipelines_total + all.kernels_total);
 	c.ticks++;
 	// ONE source for the card and the box: everything that is built, of every kind and in every phase, as one total.
 	const auto sum = [](const Eta::Work& w) { return std::pair<uint64_t, uint64_t> {w.shaders_done + w.pipelines_done + w.kernels_done, w.shaders_total + w.pipelines_total + w.kernels_total}; };

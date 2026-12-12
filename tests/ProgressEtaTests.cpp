@@ -319,6 +319,34 @@ int main() {
 		CHECK(h.Tick(0, true, true, false, false, 0) == Place::Centre);
 		CHECK(h.Tick(5000, false, !IsTail(5522, 5524), false, false, 0) == Place::None);
 	}
+	// ... but only when it STANDS: a few live builds in play that go on are work for the box
+	{
+		TailWatch w; // the warm start's tail: 2 left, nothing moves
+		CHECK(!w.Tick(0, 5522, 5524));
+		CHECK(!w.Tick(TailWatch::kTailStallMs - 1, 5522, 5524));
+		CHECK(w.Tick(TailWatch::kTailStallMs, 5522, 5524));
+		CHECK(w.Tick(90000, 5522, 5524));
+		CHECK(!w.Tick(90100, 5523, 5524)); // one finished: it moves again, not a tail until it stands again
+		CHECK(w.Tick(90100 + TailWatch::kTailStallMs, 5523, 5524));
+		CHECK(w.Tick(90200 + TailWatch::kTailStallMs, 5524, 5524)); // all built: nothing to show
+		TailWatch p; // a level in play asks for 2 more: the total grows, they build within seconds: shown all the time
+		uint64_t t = 200000, done = 5524, total = 5526;
+		for (int i = 0; i < 2; i++, t += 2500, done++) {
+			CHECK(!p.Tick(t, done, total));
+			CHECK(!p.Tick(t + 2000, done, total));
+		}
+		CHECK(p.Tick(t, done, total)); // done
+		TailWatch b; // a big rest is never a tail, however long it stands
+		CHECK(!b.Tick(0, 5000, 5524) && !b.Tick(600000, 5000, 5524));
+		TailWatch g; // three of three that never start: a tail after the stall
+		CHECK(!g.Tick(0, 0, 3) && g.Tick(TailWatch::kTailStallMs, 0, 3));
+		// with the card: the live build that goes on keeps the box; the stood tail lets it go
+		CardHold h;
+		TailWatch tw;
+		CHECK(h.Tick(0, false, !tw.Tick(0, 5524, 5526), false, false, 0) == Place::Corner);
+		CHECK(h.Tick(3000, false, !tw.Tick(3000, 5525, 5526), false, false, 0) == Place::Corner);
+		CHECK(h.Tick(9000, false, !tw.Tick(9000, 5525, 5526), false, false, 0) == Place::None);
+	}
 
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;

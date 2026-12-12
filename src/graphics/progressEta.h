@@ -294,6 +294,30 @@ inline constexpr uint64_t kTailMin = 3, kTailPerMille = 10; // 3 builds, 1 %
 	return left <= std::max<uint64_t>(kTailMin, total * kTailPerMille / 1000);
 }
 
+// A tail is only a tail when it STANDS: a few builds that go on (the live builds of a level in play: 2 of 5,526) are work to
+// show, in the box; the same few that have not moved for kTailStallMs are the ones that never finish. done >= total: none.
+class TailWatch {
+public:
+	static constexpr uint64_t kTailStallMs = 6000; // (the estimator's StallMs: the same "it stands")
+	bool Tick(uint64_t now_ms, uint64_t done, uint64_t total) {
+		if (done >= total) {
+			m_have = false;
+			return true;
+		}
+		if (!m_have || done != m_done || total != m_total) {
+			m_have  = true;
+			m_done  = done;
+			m_total = total;
+			m_since = now_ms;
+		}
+		return IsTail(done, total) && now_ms - m_since >= kTailStallMs;
+	}
+
+private:
+	bool     m_have = false;
+	uint64_t m_done = 0, m_total = 0, m_since = 0;
+};
+
 // One dialog from the first build to the last: while the game is held (preparing) the card is in the middle; when the first
 // draw is let go and the list is not built yet, the SAME card stays in the middle (bar, count and time going on) until it is
 // built, so that the card never turns into a box in the middle of the list. Only when what is left is long (more than
