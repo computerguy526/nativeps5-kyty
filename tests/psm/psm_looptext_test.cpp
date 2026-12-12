@@ -1,3 +1,4 @@
+// psm-src: src/graphics/psm/psm_segptr.cpp
 // The bounds on kernels' loops in the generated text (psm_spirv.h, NPS5_PSM_BOUNDS) and the count of those that ran out
 // (NPS5_PSM_LOOP_COUNT, psm_loops.h). The converter alone: no GPU. Made-up programs.
 // psm-src: src/graphics/psm/psm_spirv.cpp

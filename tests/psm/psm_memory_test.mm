@@ -1,3 +1,4 @@
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // psm_memory.mm on synthetic memory: an arena laid out like the runtime's (host = guest + bias, holes,
 // separately mapped neighbours), a store trap that calls HandleFault, and real GPU compute over it.
 // No game, no other kyty code (psm_memory.mm is part of this translation unit).
