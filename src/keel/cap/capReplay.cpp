@@ -206,6 +206,28 @@ int DispatchOnMainQueue(void (*fn)(void*), void* arg, int wait) {
 	return 0;
 }
 
+// KEEL_REPLAY_ALLOW_CALLS=a,b: with KEEL_REPLAY_SKIP_CALLS, the Call records whose export name or NID
+// contains one of the comma-separated words still replay (shader registration, for instance).
+bool CallAllowed(const char* allow, const std::string& nid, const std::string& fn) {
+	if (allow == nullptr) {
+		return false;
+	}
+	const std::string list = allow;
+	size_t            pos  = 0;
+	while (pos <= list.size()) {
+		size_t end = list.find(',', pos);
+		if (end == std::string::npos) {
+			end = list.size();
+		}
+		const std::string w = list.substr(pos, end - pos);
+		if (!w.empty() && (fn.find(w) != std::string::npos || nid.find(w) != std::string::npos)) {
+			return true;
+		}
+		pos = end + 1;
+	}
+	return false;
+}
+
 bool SkipAllCallsFromEnv(const char* v) {
 	return v != nullptr && v[0] != 0 && !(v[0] == '0' && v[1] == 0);
 }
@@ -403,7 +425,8 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				stats->Problem("call of export " + std::to_string(idx) + " has no entry");
 				break;
 			}
-			if (SkipAllCallsFromEnv(std::getenv("KEEL_REPLAY_SKIP_CALLS"))) {
+			if (SkipAllCallsFromEnv(std::getenv("KEEL_REPLAY_SKIP_CALLS")) &&
+			    !CallAllowed(std::getenv("KEEL_REPLAY_ALLOW_CALLS"), rp.nids[idx], rp.fns[idx])) {
 				// parity replay: only the Submit/Mem/Register/... records drive the library
 				++stats->calls_skipped;
 				break;

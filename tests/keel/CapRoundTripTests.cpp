@@ -204,6 +204,9 @@ int main() {
 	CHECK(!IsDuplicateSubmitExport("", ""));
 	CHECK(!SkipAllCallsFromEnv(nullptr) && !SkipAllCallsFromEnv("") && !SkipAllCallsFromEnv("0"));
 	CHECK(SkipAllCallsFromEnv("1") && SkipAllCallsFromEnv("yes") && SkipAllCallsFromEnv("00"));
+	CHECK(!CallAllowed(nullptr, "n", "AgcCreateShader") && !CallAllowed("", "n", "AgcCreateShader"));
+	CHECK(CallAllowed("Shader", "n", "AgcCreateShader") && CallAllowed("x,Shader", "n", "AgcCreateShader"));
+	CHECK(CallAllowed("abc", "xabcx", "f") && !CallAllowed("Flip,Draw", "n", "AgcCreateShader") && !CallAllowed(",,", "n", "f"));
 	{
 		ReplayStats z;
 		CHECK(z.calls_skipped == 0);

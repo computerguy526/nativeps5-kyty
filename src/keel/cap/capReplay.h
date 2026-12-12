@@ -59,6 +59,9 @@ struct ReplayStats {
 // KEEL_REPLAY_SKIP_CALLS value: set and neither empty nor "0" skips every Call record.
 bool SkipAllCallsFromEnv(const char* v);
 
+// KEEL_REPLAY_ALLOW_CALLS words (comma separated): an export whose name or NID contains one is not skipped.
+bool CallAllowed(const char* allow, const std::string& nid, const std::string& fn);
+
 // True for the exports whose Call records duplicate a SubmitDcb/SubmitAcb record.
 bool IsDuplicateSubmitExport(const std::string& nid, const std::string& fn);
 
