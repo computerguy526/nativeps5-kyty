@@ -22,7 +22,7 @@ rc=0
 JOBS=${KEEL_CP_JOBS:-4}
 run_one() { t=$1; clang++ $FLAGS -I"$TREE/tests/keel" "$TREE/tests/keel/cp/$t.cpp" "${objs[@]}" -framework Foundation -framework CoreFoundation -framework CoreAudio -o "$OUT/$t" && "$OUT/$t"; }
 for t in "${tests[@]}"; do
-  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.2; done
   ( run_one "$t" >"$OUT/$t.log" 2>&1; echo $? >"$OUT/$t.rc" ) &
 done
 wait
