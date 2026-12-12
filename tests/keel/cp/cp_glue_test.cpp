@@ -4,6 +4,7 @@
 #include "../check.h"
 #include "keel/cp.h"
 #include "keel/cp/cp_glue.h"
+#include "keel/cp/back_ports.h"
 #include "fake_renderer.h"
 
 #include <atomic>
@@ -75,6 +76,28 @@ int main() {
 		for (const auto& t : fs2.timing) CHECK(t != "wait_tick"); // the unbounded wait is not used
 		CHECK(waits >= 1);
 		Shutdown();
+		glue::SetFront(nullptr);
+	}
+	// keelreview 12-13: a label completion the renderer still holds at Shutdown runs after it without touching freed memory
+	// (run under ASan: CPFLAGS=-fsanitize=address; the old Shutdown deleted the EngineCore the completion points at).
+	{
+		Fake::State fs3; Fake::g = &fs3; fs3.schedule = Fake::Schedule::NLate; fs3.late = 100; // nothing completes on its own
+		static std::atomic<int> labels {0};
+		glue::Front lf; lf.run_slice = [](void*, sched::Submission&, glue::Runtime& rt) -> sched::SliceResult {
+			back::LabelWrite w; w.dst = 0x7000; w.value = 0x77; w.bytes = 4; w.tick = 1;
+			if (rt.core->Write(*rt.back, w)) labels++;
+			return {sched::SliceEnd::Complete, true, 0};
+		};
+		glue::SetFront(&lf);
+		Config lc; lc.mode = Mode::Keel; lc.cp_seq = false;
+		CHECK(Start(Fake::Table(), Fake::PortsTable(), lc));
+		CHECK(Submit(0, 0x4000, 8, 0) != 0);
+		for (int i = 0; i < 2000 && labels.load() < 1; i++) usleep(1000);
+		CHECK_EQ(labels.load(), 1);
+		Shutdown();
+		CHECK(!Running());
+		Fake::CompleteAll(); // the renderer runs what it held: the label lands
+		CHECK_EQ(Fake::Rd(0x7000, 4), uint64_t {0x77});
 		glue::SetFront(nullptr);
 	}
 	return Finish("cp_glue_test");
