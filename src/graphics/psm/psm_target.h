@@ -199,7 +199,8 @@ struct TargetCounters {
 	uint64_t meta_clears = 0, meta_writes = 0, eliminates = 0, resolves = 0, depth_copies = 0,
 	         unsupported = 0, feedback_breaks = 0, flip_misses = 0, sampled_clears = 0,
 	         fills_consumed = 0, fills_armed = 0, fill_clears = 0,
-	         meta_over_fill = 0; // NPS5_PSM_META_OVER_FILL: armed memory fills that gave way to a compression-data clear
+	         meta_over_fill = 0, // NPS5_PSM_META_OVER_FILL: armed memory fills that gave way to a compression-data clear
+	         meta_kind_kept = 0; // NPS5_PSM_META_KIND_KEEP: armed clears kept when a range's memory became another kind's
 };
 [[nodiscard]] TargetCounters GetTargetCounters();
 

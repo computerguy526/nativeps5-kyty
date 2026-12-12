@@ -518,6 +518,7 @@ struct MetaRange {
 	uint32_t word       = 0;
 	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
 	uint64_t use_frame = 0;                    // the last frame a pass bound its image (META_DROP_COVERED)
+	uint64_t fill_address = 0, fill_size = 0;  // the memory of the last write that armed a clear (META_KIND_KEEP)
 };
 struct Fill {
 	uint64_t address = 0, size = 0;
@@ -632,6 +633,16 @@ unsigned long long Presents() {
 	return static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed));
 }
 
+// NPS5_PSM_META_KIND_KEEP: a clear kept across a kind change of its range (first 16 lines, and in the surface log window).
+void NoteMetaKindKept(uint64_t base, MetaKind from, MetaKind to, uint64_t bits) {
+	const auto n = ++g_counters.meta_kind_kept;
+	if (n <= 16 || SurfLogHits(base, 1)) [[unlikely]] {
+		PSM_LOG("meta kind keep #%llu p%llu: 0x%llx %s -> %s keeps its armed clear (slices %llx)", static_cast<unsigned long long>(n),
+		        Presents(), static_cast<unsigned long long>(base), KindName(from), KindName(to),
+		        static_cast<unsigned long long>(bits));
+	}
+}
+
 // Applies a write to one range; true when it changed the range's state.
 void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 	const uint64_t armed_before = range.armed;
@@ -646,19 +657,7 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 			}
 		}
 	} said {base, range, fill, armed_before};
-	const uint32_t slices = std::clamp(range.slices, 1u, 64u);
-	const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
-	uint64_t       bits   = 0;
-	for (uint32_t i = 0; i < slices; i++) {
-		const uint64_t begin = base + i * slice;
-		const uint64_t end   = begin + slice;
-		const uint64_t lo    = std::max(begin, fill.address);
-		const uint64_t hi    = std::min(end, fill.address + fill.size);
-		// The computed metadata size is padded to blocks; the game clears what it uses of it.
-		if (hi > lo && (hi - lo) * 2u >= slice) {
-			bits |= uint64_t {1} << i;
-		}
-	}
+	const uint64_t bits = MetaRules::CoveredSlices(base, range.size, range.slices, fill.address, fill.size);
 	if (bits == 0) {
 		return;
 	}
@@ -670,8 +669,10 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 			NoteMissedClear(base, static_cast<uint32_t>(range.kind), fill.word);
 		}
 		range.armed |= bits;
-		range.word_known = fill.word_known;
-		range.word       = fill.word;
+		range.word_known   = fill.word_known;
+		range.word         = fill.word;
+		range.fill_address = fill.address;
+		range.fill_size    = fill.size;
 	} else {
 		range.armed &= ~bits;
 	}
@@ -1241,6 +1242,19 @@ void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
 	g_target_bytes[surface.address] = least;
 }
 
+static std::atomic<int> g_meta_kind_keep {-1};
+bool MetaKindKeep() {
+	int on = g_meta_kind_keep.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_KIND_KEEP", false) ? 1 : 0;
+		g_meta_kind_keep.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaKindKeepForTest(int on) noexcept {
+	g_meta_kind_keep.store(on, std::memory_order_relaxed);
+}
+
 static std::atomic<int> g_meta_over_fill {-1};
 bool MetaOverFill() {
 	int on = g_meta_over_fill.load(std::memory_order_relaxed);
@@ -1476,8 +1490,20 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 		return;
 	}
 	if (range.armed != 0 && range.kind != meta.kind) {
-		range.armed = 0;
-		g_armed--;
+		// NPS5_PSM_META_KIND_KEEP: the same memory is another image's compression data now (a transient heap lays
+		// its images out anew). What that memory says is what the last write left: a clear for the new kind too when
+		// the word clears for it and the write covered its slices.
+		const uint64_t keep =
+		    MetaKindKeep() && WordClears(meta.kind, range.word_known, range.word)
+		        ? MetaRules::CoveredSlices(meta.address, meta.size, std::max(slices, 1u), range.fill_address, range.fill_size)
+		        : 0;
+		if (keep != 0) [[unlikely]] {
+			NoteMetaKindKept(meta.address, range.kind, meta.kind, keep);
+		}
+		range.armed = keep;
+		if (keep == 0) {
+			g_armed--;
+		}
 	}
 	range.kind   = meta.kind;
 	range.size   = meta.size;

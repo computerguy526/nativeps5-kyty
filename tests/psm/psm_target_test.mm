@@ -436,6 +436,61 @@ PSM_TEST(metadata_arms_clears) {
 	PSM_CHECK(!MetaClearPending(h, 0, 1));
 }
 
+// NPS5_PSM_META_KIND_KEEP=1 (rayflick4 12-13): a transient heap lays its images out anew, and an HTILE ends up keyed where a
+// DCC range was. The game's HTILE clear (word 0 over the HTILE) arms the range while it is still the DCC's; when the depth
+// pass registers its HTILE there, the clear must stay (memory says cleared). Off: dropped (the old behaviour, the Rayman dark
+// frame: the depth pre-pass loads stale depth and every draw fails the depth test).
+PSM_TEST(a_kind_change_keeps_the_clear_its_memory_holds) {
+	using MetaRules::CoveredSlices;
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0x2000), 1ull);
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0x0c00), 0ull); // under half of the slice
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 2, 0x1000, 0x1000), 1ull); // the first of two slices
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 2, 0x0, 0x10000), 3ull);
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x4000, 0x1000), 0ull); // elsewhere
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0), 0ull);
+	const uint64_t A = 0x4091f50000ull;
+	SurfaceMeta    dcc {MetaKind::Dcc, A, 0xc000};
+	SurfaceMeta    htile {MetaKind::Htile, A, 0x20000};
+	bool           known = false;
+	uint32_t       word  = 0;
+	for (int on = 0; on <= 1; on++) {
+		Reset();
+		SetMetaKindKeepForTest(on);
+		RegisterMeta(dcc, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0); // the game's HTILE clear, while the key is the DCC's
+		PSM_CHECK(MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1); // the depth pass
+		PSM_EQ(MetaClearPending(htile, 0, 1), on == 1);
+		PSM_EQ(TakeMetaClear(htile, 0, 1, known, word), on == 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the write covered only the DCC's bytes, under half of the HTILE: not a clear of it.
+		Reset();
+		RegisterMeta(dcc, 1);
+		NoteMetadataWrite(A, 0xc000, true, 0);
+		PSM_CHECK(MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the clear was taken before the kind changed: nothing comes back.
+		Reset();
+		RegisterMeta(htile, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0);
+		PSM_CHECK(TakeMetaClear(htile, 0, 1, known, word));
+		RegisterMeta(dcc, 1);
+		PSM_CHECK(!MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the last write's word does not clear for the new kind (a CMASK needs 0; HTILE 0x...f is expanded).
+		Reset();
+		RegisterMeta(htile, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0x40404040);
+		PSM_CHECK(MetaClearPending(htile, 0, 1));
+		RegisterMeta(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 1);
+		PSM_CHECK(!MetaClearPending(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 0, 1));
+	}
+	SetMetaKindKeepForTest(-1);
+	Reset();
+}
+
 // --- passes --------------------------------------------------------------------------------------
 
 // psm_metarules.h wired into g_meta (rayflick 12-13): NPS5_PSM_META_SIZE_RULE and _META_DROP_COVERED, each off = today.

@@ -48,6 +48,10 @@ void MetaRulesReload();
 // and a sampled image whose clear is made loses the armed fill. The hardware reads such an image through the compression
 // data: what the fill left in its memory is not seen. Off: the fill's word is made last and wins (one title: a 0,0,0,1
 // layer turned 0,0,0,0 whenever its memory had an armed fill - dark frames).
+// NPS5_PSM_META_KIND_KEEP=1 (default off): RegisterMeta keeps an armed clear when the range's kind changes and the last
+// arming write's word clears for the new kind too (psm_metarules.h CoveredSlices).
+[[nodiscard]] bool MetaKindKeep();
+void               SetMetaKindKeepForTest(int on) noexcept; // 1 / 0; -1: the environment again
 [[nodiscard]] bool MetaOverFill();
 void               SetMetaOverFillForTest(int on) noexcept; // 1 / 0; -1: the environment again
 // Ends the armed surface fill at this base (its memory is taken instead). Returns whether there was one.

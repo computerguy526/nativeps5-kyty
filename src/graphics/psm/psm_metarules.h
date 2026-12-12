@@ -9,6 +9,9 @@
 //                                    target was not bound in this or the previous frame is stale: dropped, not armed.
 //   NPS5_PSM_ALIAS_WRITE_SUPERSEDES=1 old KYTY_ALIAS_WRITE_SUPERSEDES, psm side: an image's GPU write ends the armed surface fills
 //                                    of the other images inside its memory (those bytes are older than the write).
+//   NPS5_PSM_META_KIND_KEEP=1        (rayflick4 12-13) a metadata range whose memory becomes another kind's (an HTILE where a DCC
+//                                    range was keyed) keeps the clear its last write armed when that word clears for the new
+//                                    kind and the write covered the new slices (CoveredSlices); without it the clear is dropped.
 #include "graphics/host_gpu/renderer/metaReadState.h"
 
 #include <cstdint>
@@ -50,6 +53,25 @@ struct FillImage {
 	return fill_size != 0 && image.size != 0 && image.gpu_written && !image.written_this_frame && image.single_sample &&
 	       !image.depth_or_stencil &&
 	       image.address >= fill_address && image.address + image.size <= fill_address + fill_size;
+}
+
+// The slices (one bit each, up to 64) of a metadata range that a write covers: at least half of a slice (the computed
+// metadata size is padded to blocks; the game clears what it uses of it).
+[[nodiscard]] constexpr uint64_t CoveredSlices(uint64_t base, uint64_t size, uint32_t slices, uint64_t write_address,
+                                               uint64_t write_size) noexcept {
+	const uint32_t n     = slices < 1u ? 1u : slices > 64u ? 64u : slices;
+	const uint64_t slice = size / n > 0 ? size / n : 1;
+	uint64_t       bits  = 0;
+	for (uint32_t i = 0; write_size != 0 && i < n; i++) {
+		const uint64_t begin = base + i * slice;
+		const uint64_t end   = begin + slice;
+		const uint64_t lo    = begin > write_address ? begin : write_address;
+		const uint64_t hi    = end < write_address + write_size ? end : write_address + write_size;
+		if (hi > lo && (hi - lo) * 2u >= slice) {
+			bits |= uint64_t {1} << i;
+		}
+	}
+	return bits;
 }
 
 } // namespace Libs::Graphics::Psm::MetaRules
