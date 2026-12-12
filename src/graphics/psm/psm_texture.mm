@@ -287,7 +287,8 @@ void SurfLine(const char* what, const Surface& s) {
 void SurfAll(const char* what, uint64_t address, uint64_t size) {
 	for (const auto& [base, list]: G().surfaces) {
 		for (const auto& p: list) {
-			if (p->address < address + size && address < p->address + p->size) {
+			// Live ones (used in the last 4 frames) and ones with a pending upload decision; the rest is history.
+			if (p->address < address + size && address < p->address + p->size && p->use_frame + 4u >= G().frame) {
 				const bool whole = address <= p->address && address + size >= p->address + p->size;
 				SurfLine(whole ? "  over (whole)" : "  over (part)", *p);
 			}
@@ -2511,6 +2512,10 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 	}
 	s->target   = true;
 	s->acquired = g.next_acquire++;
+}
+
+void SurfLogDumped() {
+	SurfWindow().Dumped();
 }
 
 bool SurfLogHits(uint64_t address, uint64_t size) {
