@@ -1503,10 +1503,10 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 
 	if (cp.Branch(reinterpret_cast<uint64_t>(compare_addr), mask, reference, function)) {
 		// nps5: the buffers' words are read at guest + bias.
-		cp.ProcessIndirectBuffer({HostPtr(then_buffer), then_num_dw}, true);
+		cp.CallIndirect(reinterpret_cast<uint64_t>(then_buffer), then_num_dw, true);
 	} else if (mode == 2 && else_num_dw != 0) {
 		EXIT_NOT_IMPLEMENTED(else_buffer == nullptr);
-		cp.ProcessIndirectBuffer({HostPtr(else_buffer), else_num_dw}, true);
+		cp.CallIndirect(reinterpret_cast<uint64_t>(else_buffer), else_num_dw, true);
 	}
 
 	return payload_dw;
@@ -2067,8 +2067,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectBuffer) {
 		     indirect_num_dw, buffer[2]);
 	}
 
-	cp.ProcessIndirectBuffer({HostPtr(indirect_buffer), indirect_num_dw},
-	                         (control & (1u << 20u)) != 0);
+	cp.CallIndirect(reinterpret_cast<uint64_t>(indirect_buffer), indirect_num_dw, (control & (1u << 20u)) != 0);
 
 	return 3;
 }

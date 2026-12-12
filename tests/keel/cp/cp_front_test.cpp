@@ -140,6 +140,56 @@ static void IndirectBuffers() {
 	CHECK_EQ(r.sink.ops[2].As<DrawAutoOp>().vertex_count, 9u); // the chain
 }
 
+// conformance cpseq_commands_a_shader_wrote (keelonecp 12-13): a callee the GPU still owes is read in order (GuestReader::Read)
+// and parsed from that copy; one nobody owes is parsed in place without a read. Kyty: CheckCommandBytes -> LockstepRead.
+static void CalleeTheGpuOwes() {
+	Words callee = DrawAuto(7);                        // what memory holds when the packet is parsed (the GPU has not written yet)
+	const Words written = DrawAuto(11);                // what the GPU's write puts there (the ordered read's answer)
+	Words chain = DrawAuto(9);
+	auto stream = [&] {
+		Words w = {Hdr(4, 0x3F), static_cast<uint32_t>(Addr(callee.data())), static_cast<uint32_t>(Addr(callee.data()) >> 32), static_cast<uint32_t>(callee.size())};
+		Cat(w, DrawAuto(1));
+		w.insert(w.end(), {Hdr(4, 0x3F), static_cast<uint32_t>(Addr(chain.data())), static_cast<uint32_t>(Addr(chain.data()) >> 32), static_cast<uint32_t>(chain.size()) | (1u << 20)});
+		return w;
+	};
+	{ // owed: copy, the caller resumes after it, the chain (not owed) is in place
+		Rig r;
+		r.reader.owes = [&](uint64_t a, uint64_t n) { return a == Addr(callee.data()) && n == callee.size() * 4u; };
+		r.reader.script = {written};
+		const Words w = stream();
+		CHECK(r.Run(w));
+		CHECK_EQ(r.sink.ops.size(), 3u);
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[0].As<DrawAutoOp>().vertex_count == 11u);
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[1].As<DrawAutoOp>().vertex_count == 1u);
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[2].As<DrawAutoOp>().vertex_count == 9u);
+		CHECK_EQ(r.reader.calls.size(), size_t {1});
+		CHECK_EQ(r.front.CalleeCopies(), uint64_t {1});
+	}
+	{ // owed chain target: the copy replaces the cursor (no return)
+		Rig r;
+		r.reader.owes = [&](uint64_t a, uint64_t) { return a == Addr(chain.data()); };
+		r.reader.script = {DrawAuto(13)};
+		const Words w = stream();
+		CHECK(r.Run(w));
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[0].As<DrawAutoOp>().vertex_count == 7u);
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[2].As<DrawAutoOp>().vertex_count == 13u);
+	}
+	{ // negative controls: nobody owes it -> in place, no read; word off -> in place even when owed
+		Rig r;
+		const Words w = stream();
+		CHECK(r.Run(w));
+		CHECK(r.sink.ops.size() == 3u && r.sink.ops[0].As<DrawAutoOp>().vertex_count == 7u);
+		CHECK_EQ(r.reader.calls.size(), size_t {0});
+		FrontConfig off; off.callee_copy = false;
+		Rig q(off);
+		q.reader.owes = [](uint64_t, uint64_t) { return true; };
+		q.reader.script = {written};
+		CHECK(q.Run(w));
+		CHECK(q.sink.ops.size() == 3u && q.sink.ops[0].As<DrawAutoOp>().vertex_count == 7u);
+		CHECK_EQ(q.front.CalleeCopies(), uint64_t {0});
+	}
+}
+
 static void RegIndirectOrderAndGarbage() {
 	// Reference: the same register written directly.
 	Rig direct;
@@ -330,6 +380,7 @@ int main() {
 	NullPageIndirect();
 	NumInstancesFrontView();
 	IndirectBuffers();
+	CalleeTheGpuOwes();
 	RegIndirectOrderAndGarbage();
 	ContextClearDefaults();
 	BadHeader_f04ef148();

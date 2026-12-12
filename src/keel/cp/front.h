@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include <memory>
+#include <vector>
+
 #include "keel/cp/decode.h"
 #include "keel/cp/front_state.h"
 #include "keel/cp/ops.h"
@@ -26,6 +29,8 @@ public:
 	virtual bool Read(uint64_t guest_addr, uint64_t size, void* dst) = 0;
 	// Before a bad header is re-read: let writers and the GPU catch up on that address (design 4.6). Default: nothing.
 	virtual void Settle(const void* /*where*/) {}
+	// Uncompleted GPU work owns some of these guest bytes (Renderer::is_gpu_written). Default: never.
+	virtual bool GpuOwes(uint64_t /*guest_addr*/, uint64_t /*size*/) { return false; }
 };
 
 // Argument records of the draw front methods (Kyty's DrawIndexArgs / DrawAutoArgs / IndirectDrawRegisters, values only).
@@ -61,6 +66,7 @@ struct FrontConfig {
 	bool indirect_runs = true;                          // KYTY_INDIRECT_RUNS
 	uint32_t zero_header_retries = 4;                   // a zero header mid-buffer is "not written yet": the slice suspends and retries this many times, then the level is abandoned
 	bool reread_garbage_lists = true;                   // a SET_*_REG_INDIRECT list with unknown entries is "not written yet": read once more
+	bool callee_copy = true;                            // KEEL_CP_CALLEE_COPY (bug fix, default on): an INDIRECT_BUFFER / branch callee the GPU still owes is read in order (GuestReader::Read, which settles) into a copy, as Kyty's CheckCommandBytes; off: parsed in place
 	bool (*is_bundle_kernel)(uint64_t cs_code_addr) = nullptr; // BundleCompact stand-in (null: off)
 	// KYTY_CONTEXT_CLEAR_DEFAULTS: (context offset, value) pairs a context-state Clear / PushClear loads (empty: the file stays empty).
 	std::span<const std::pair<uint32_t, uint32_t>> context_clear_defaults {};
@@ -70,12 +76,14 @@ struct FrontConfig {
 struct Cursor {
 	std::span<const uint32_t> commands;
 	uint32_t                  offset_dw = 0;
+	std::shared_ptr<const std::vector<uint32_t>> copy; // the words `commands` points into when the callee was read in order (callee_copy)
 };
 
 // One command stream being parsed (a submission's buffer chain).
 struct Execution {
 	std::vector<Cursor>       stack;
 	std::span<const uint32_t> next_buffer;
+	std::shared_ptr<const std::vector<uint32_t>> next_copy; // owner of next_buffer's words when it is a copy
 	bool                      chain = false, suspended = false, made_progress = false;
 	uint64_t                  packets = 0;       // packets completed in this stream
 	uint32_t                  bad_packets = 0;   // buffer levels abandoned for a bad header
@@ -171,6 +179,10 @@ public:
 	void SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op, const volatile void* address, uint32_t count_in_dwords);
 	[[nodiscard]] bool ShouldSkipPredicatedPackets() const { return s_.predicate_skip; }
 	void ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
+	// A callee at a guest address (INDIRECT_BUFFER, COND_EXEC / branch targets): parsed in place, or (callee_copy) read in order
+	// into a copy when the GPU still owes some of its bytes.
+	void CallIndirect(uint64_t guest_addr, uint32_t num_dw, bool chain);
+	[[nodiscard]] uint64_t CalleeCopies() const noexcept { return callee_copies_; }
 	void SuspendPm4() { exec_->suspended = true; }
 	[[nodiscard]] bool IsReferenceFront() const { return true; }
 
@@ -194,6 +206,7 @@ private:
 	uint64_t         unsupported_ = 0;
 	uint16_t         pending_flags_ = 0;
 	uint64_t         indirect_rereads_ = 0, indirect_garbage_ = 0;
+	uint64_t         callee_copies_ = 0;
 	decode::BadPacketPolicy own_policy_;
 
 	Result Submit(OpKind kind, const void* payload, const void* data = nullptr, uint32_t data_size = 0);

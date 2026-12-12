@@ -190,6 +190,7 @@ bool Front::Step(Execution& e) {
 	if (consumed > remaining_dw) FrontFatal(__FILE__, __LINE__, "handler consumed past the buffer");
 	if (e.suspended) { // the packet runs again when the owner steps again; a choice made from a placeholder answer is dropped
 		e.next_buffer = {};
+		e.next_copy.reset();
 		e.chain       = false;
 		return false;
 	}
@@ -198,11 +199,12 @@ bool Front::Step(Execution& e) {
 	if (!e.next_buffer.empty()) {
 		// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 		if (e.chain) {
-			cursor = Cursor {e.next_buffer, 0};
+			cursor = Cursor {e.next_buffer, 0, std::move(e.next_copy)};
 		} else {
-			e.stack.push_back({e.next_buffer, 0});
+			e.stack.push_back({e.next_buffer, 0, std::move(e.next_copy)});
 		}
 		e.next_buffer = {};
+		e.next_copy.reset();
 	}
 	return true;
 }
@@ -211,6 +213,24 @@ void Front::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain
 	if (!exec_->next_buffer.empty()) FrontFatal(__FILE__, __LINE__, "two buffer switches in one packet");
 	exec_->next_buffer = commands;
 	exec_->chain       = chain;
+}
+
+void Front::CallIndirect(uint64_t guest_addr, uint32_t num_dw, bool chain) {
+	const auto* host = HostPtr(reinterpret_cast<const uint32_t*>(guest_addr));
+	const uint64_t bytes = uint64_t {num_dw} * sizeof(uint32_t);
+	if (cfg_.callee_copy && reader_.GpuOwes(guest_addr, bytes)) {
+		// Commands a shader (or a DMA on the GPU timeline) wrote earlier in this stream: the words in memory are not the ones the
+		// GPU will have written by the time this packet executes. Read them in order (settles that GPU work), parse the copy
+		// (Kyty CheckCommandBytes / LockstepRead; conformance cpseq_commands_a_shader_wrote).
+		auto copy = std::make_shared<std::vector<uint32_t>>(num_dw);
+		if (reader_.Read(guest_addr, bytes, copy->data())) {
+			++callee_copies_;
+			ProcessIndirectBuffer({copy->data(), num_dw}, chain);
+			exec_->next_copy = std::move(copy);
+			return;
+		}
+	}
+	ProcessIndirectBuffer({host, num_dw}, chain);
 }
 
 // ---- op emission ----

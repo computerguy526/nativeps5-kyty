@@ -65,6 +65,10 @@ class BackReader final : public GuestReader {
 public:
 	back::Back* back = nullptr;
 	bool Read(uint64_t addr, uint64_t size, void* dst) override { return back->ReadGuestForCp(addr, dst, size); }
+	bool GpuOwes(uint64_t addr, uint64_t size) override {
+		const Renderer* r = back->Rend();
+		return r != nullptr && r->is_gpu_written != nullptr && r->is_gpu_written(addr, size);
+	}
 };
 
 struct QueueFront {
@@ -108,6 +112,7 @@ FrontConfig MakeConfig(const glue::Runtime& rt) {
 	FrontConfig c;
 	if (rt.config != nullptr) {
 		c.indirect_runs = true; // the live profiles: KYTY_INDIRECT_RUNS default on
+		c.callee_copy   = rt.config->callee_copy;
 		if (rt.config->bundle_compact) c.is_bundle_kernel = &IsBundleKernel;
 	}
 	return c;

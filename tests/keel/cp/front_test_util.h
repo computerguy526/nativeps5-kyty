@@ -64,6 +64,8 @@ public:
 		return true;
 	}
 	void Settle(const void*) override { settles++; if (on_settle) on_settle(); }
+	std::function<bool(uint64_t, uint64_t)> owes; // GpuOwes answer (unset: never)
+	bool GpuOwes(uint64_t addr, uint64_t size) override { return owes && owes(addr, size); }
 };
 
 inline uint64_t Addr(const void* p) { return reinterpret_cast<uint64_t>(p); }
