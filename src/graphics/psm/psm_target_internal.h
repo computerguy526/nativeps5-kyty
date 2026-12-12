@@ -45,6 +45,9 @@ void MetaRulesReload();
 [[nodiscard]] bool SurfaceFillPending(uint64_t address);
 // Ends the armed surface fill at this base (its memory is taken instead). Returns whether there was one.
 bool DropSurfaceFill(uint64_t address);
+// Clears a single-sample colour texture with a fill word in a render pass of its own, in encoding order (after the fill
+// dispatch that is already encoded). False when the format cannot take the word (the caller uploads instead).
+bool ClearWithFillWord(id<MTLTexture> texture, uint64_t address, uint32_t word);
 // Takes it: false when it does not cover this whole level-0 slice-0 attachment, or the word is no
 // value of the format. Depth and stencil: out[0].
 bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t mip,

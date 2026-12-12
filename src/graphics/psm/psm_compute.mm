@@ -953,7 +953,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		return;
 	}
 	if (fill) { // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES (off: nothing)
-		(void)NoteProvenFill(fill_address, fill_size);
+		(void)NoteProvenFill(fill_address, fill_size, fill_word);
 	}
 
 	if (!fill) {

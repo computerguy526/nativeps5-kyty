@@ -92,7 +92,7 @@ void TextureFrameEnd();
 void NoteMemoryWritten(uint64_t address, uint64_t size);
 // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES=1 (default off): a proven fill's colour images wholly inside it take their memory again
 // (psm_metarules.h ProvenFillTakes). Returns how many.
-uint32_t NoteProvenFill(uint64_t address, uint64_t size);
+uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word = 0);
 // A dispatch about to be encoded reads [address, +size) as a buffer: when that is the memory of one
 // drawn image and nothing newer is in it, its texels go there first. True: they were written.
 bool PublishTarget(uint64_t address, uint64_t size);
