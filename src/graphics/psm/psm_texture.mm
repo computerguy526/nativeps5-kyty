@@ -14,6 +14,7 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_surflog.h"
 #include "graphics/psm/psm_cover.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
@@ -2597,6 +2598,32 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 			s->memory_newer = true;
 		}
 	}
+}
+
+uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
+	const char* v = std::getenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES"); // per fill (rare): the unit test turns it on midway
+	if (v == nullptr || v[0] != '1' || size == 0) {
+		return 0;
+	}
+	uint32_t taken = 0;
+	for (auto* s: Targets()) {
+		MetaRules::FillImage image;
+		image.address          = s->address;
+		image.size             = s->size;
+		image.gpu_written      = s->gpu_written;
+		image.single_sample    = s->samples == 1;
+		image.depth_or_stencil = s->is_depth || s->is_stencil;
+		if (s->memory_newer || !MetaRules::ProvenFillTakes(address, size, image)) {
+			continue;
+		}
+		s->memory_newer = true;
+		(void)DropSurfaceFill(s->address); // the memory is the one source now
+		taken++;
+		if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+			SurfLine("memory newer, a proven fill holds it", *s);
+		}
+	}
+	return taken;
 }
 
 bool PublishTarget(uint64_t address, uint64_t size) {
