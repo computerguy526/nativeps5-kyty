@@ -11,14 +11,23 @@ set -u
 REPLAY=${1:?keelreplay}; CAP=${2:?capture}; LIB=${3:?library}; OUT=${4:-$(mktemp -d)}
 mkdir -p "$OUT"
 rc=0
+# CP_PARITY_PAR=1: the six replays of one capture run at once (the compare below is unchanged); default is one after the other.
 for sched in immediate late1 late3; do
 	for mode in 0 1; do
 		f="$OUT/cp${mode}_${sched}.digest"
 		rm -f "$f" "$f.fx"
-		if ! KEEL_RIG=1 KEEL_RIG_SCHEDULE=$sched KEEL_RIG_DIGEST="$f" KEEL_RIG_CALLS=1 KEEL_CP=$mode \
-		     NPS5_HAPTICS=0 NPS5_RUMBLE_SCALE=0 "$REPLAY" replay "$CAP" "$LIB" > "$OUT/cp${mode}_${sched}.log" 2>&1; then
-			echo "replay failed: mode $mode schedule $sched (see $OUT/cp${mode}_${sched}.log)"; rc=2; continue
-		fi
+		(
+		KEEL_RIG=1 KEEL_RIG_SCHEDULE=$sched KEEL_RIG_DIGEST="$f" KEEL_RIG_CALLS=1 KEEL_CP=$mode \
+		     NPS5_HAPTICS=0 NPS5_RUMBLE_SCALE=0 "$REPLAY" replay "$CAP" "$LIB" > "$OUT/cp${mode}_${sched}.log" 2>&1
+		echo $? > "$OUT/cp${mode}_${sched}.rc"
+		) &
+		[ "${CP_PARITY_PAR:-0}" = 1 ] || wait
+	done
+done
+wait
+for sched in immediate late1 late3; do
+	for mode in 0 1; do
+		[ "$(cat "$OUT/cp${mode}_${sched}.rc" 2>/dev/null)" = 0 ] || { echo "replay failed: mode $mode schedule $sched (see $OUT/cp${mode}_${sched}.log)"; rc=2; }
 	done
 	a="$OUT/cp0_${sched}.digest"; b="$OUT/cp1_${sched}.digest"
 	if [ -f "$a" ] && [ -f "$b" ]; then
