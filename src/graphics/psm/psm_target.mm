@@ -1089,6 +1089,18 @@ uint32_t FillBytes(uint32_t pixel_format) {
 	return 0;
 }
 
+// NPS5_PSM_FILL_OTHERS=0 (1): a fill arms no clear of the targets that lie inside it further on (only of the one at its start).
+// NPS5_PSM_FILL_AGE=<frames> (2): how many frames later an armed surface fill is still taken.
+// NPS5_PSM_FILL_SUPERSEDE=1 (0): the GPU writing another image over an armed range ends that arm (the fill is not the last writer).
+bool FillOthers() {
+	static const bool on = EnvBool("NPS5_PSM_FILL_OTHERS", true);
+	return on;
+}
+uint64_t FillAge() {
+	static const uint64_t age = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_FILL_AGE", 2), 0, 2));
+	return age;
+}
+
 int64_t FillClearMode() {
 	static const int64_t mode = EnvInt("NPS5_PSM_FILL_CLEAR", 1);
 	return mode;
@@ -1199,7 +1211,7 @@ bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t
 	SurfaceBytes(surface.width, surface.height, surface.depth, FillBytes(pixel_format),
 	             surface.samples, least, most);
 	if (mip != 0 || base_layer != 0 || layer_count != 1 || surface.levels != 1 || surface.volume ||
-	    least == 0 || fill.size < least || FrameNumber() - fill.frame > 2 ||
+	    least == 0 || fill.size < least || FrameNumber() - fill.frame > FillAge() ||
 	    !DecodeFillWord(pixel_format, fill.word, out)) {
 		return false;
 	}
@@ -1212,10 +1224,10 @@ bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 		return false;
 	}
 	const auto frame = FrameNumber();
-	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > 2; });
+	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > FillAge(); });
 	const uint64_t end    = address + size;
 	uint32_t       others = 0;
-	for (auto it = g_target_bytes.upper_bound(address);
+	for (auto it = FillOthers() ? g_target_bytes.upper_bound(address) : g_target_bytes.end();
 	     it != g_target_bytes.end() && it->first < end; ++it) {
 		if (it->second <= end - it->first) {
 			ArmSurfaceFill(it->first, end - it->first, word);
@@ -1267,6 +1279,31 @@ void SurfLogMeta(const char* why, uint64_t address, uint64_t size) {
 	}
 }
 
+bool FillSupersede() {
+	static const bool on = EnvBool("NPS5_PSM_FILL_SUPERSEDE", false);
+	return on;
+}
+
+uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
+	if (g_surface_fills.empty() || !FillSupersede() || size == 0) {
+		return 0;
+	}
+	uint32_t dropped = 0;
+	for (auto it = g_surface_fills.begin(); it != g_surface_fills.end();) {
+		if (it->first != address && it->first < address + size && address < it->first + it->second.size) {
+			if (SurfLogHits(it->first, it->second.size)) [[unlikely]] {
+				PSM_LOG("surf p%llu surface fill ENDED 0x%llx: image 0x%llx+0x%llx written over it", Presents(),
+				        (unsigned long long)it->first, (unsigned long long)address, (unsigned long long)size);
+			}
+			it = g_surface_fills.erase(it);
+			dropped++;
+		} else {
+			++it;
+		}
+	}
+	return dropped;
+}
+
 void MaterializeSurfaceFill(id<MTLTexture> base) {
 	if (g_surface_fills.empty() || base == nil) {
 		return;
@@ -1284,7 +1321,7 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 		}
 		double     value[4];
 		const auto format = static_cast<uint32_t>(base.pixelFormat);
-		if (FrameNumber() - fill.frame > 2 || !DecodeFillWord(format, fill.word, value)) {
+		if (FrameNumber() - fill.frame > FillAge() || !DecodeFillWord(format, fill.word, value)) {
 			return;
 		}
 		EndPass(EndReason::Clear);

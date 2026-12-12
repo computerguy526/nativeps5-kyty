@@ -144,6 +144,7 @@ void PassBegan(uint64_t serial) {
 }
 } // namespace Seen
 void MarkImageWritten(uint64_t, id<MTLTexture>) {}
+bool SurfLogHits(uint64_t, uint64_t) { return false; }
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
 }
@@ -931,6 +932,41 @@ PSM_TEST(surface_fill_clears) {
 	PSM_EQ(px[0], 0xff778899u);
 	PSM_EQ(px[256 * 250 - 1], 0xff778899u);
 	PSM_EQ(GetTargetCounters().fills_consumed, 3u);
+}
+
+// NPS5_PSM_FILL_SUPERSEDE=1 (rayflick 12-13): a fill armed for the targets inside it ends where the GPU writes another image
+// over that memory afterwards (a frame heap that the next frame lays out anew): the fill is no longer the last writer there.
+PSM_TEST(an_image_written_over_an_armed_fill_ends_it) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	setenv("NPS5_PSM_FILL_SUPERSEDE", "1", 1);
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x100000, 256, 250));
+		Set(hw, 1, Color(0x300000, 256, 250));
+		Masks(hw, 0xff);
+		(void)BeginOrContinue(BuildPass(hw)); // both are targets now
+		EndPass(EndReason::Other);
+		// One zero fill over both: the second is a target inside it ("others").
+		(void)ConsumeSurfaceFill(0x100000, 0x240000, 0);
+		PSM_CHECK(SurfaceFillPending(0x100000) && SurfaceFillPending(0x300000));
+		// The image at its own start is no other: nothing ends.
+		PSM_EQ(NoteImageWritten(0x300000, 0x40000), 0u);
+		PSM_CHECK(SurfaceFillPending(0x300000));
+		// Another image drawn over the second one's memory: its arm ends, the first one's stays (no overlap).
+		PSM_EQ(NoteImageWritten(0x2f0000, 0x20000), 1u);
+		PSM_CHECK(!SurfaceFillPending(0x300000) && SurfaceFillPending(0x100000));
+		// Its next pass loads what it has.
+		PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[1].loadAction), static_cast<int>(MTLLoadActionLoad));
+		PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+		EndPass(EndReason::Other);
+		g_cb = nil;
+	}));
+	unsetenv("NPS5_PSM_FILL_SUPERSEDE");
 }
 
 PSM_TEST(eliminate_and_resolve) {
