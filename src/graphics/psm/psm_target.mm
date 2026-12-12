@@ -1379,6 +1379,29 @@ uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
 	return dropped;
 }
 
+bool ClearWithFillWord(id<MTLTexture> texture, uint64_t address, uint32_t word) {
+	if (texture == nil || (texture.usage & MTLTextureUsageRenderTarget) == 0 || texture.sampleCount != 1) {
+		return false;
+	}
+	double     value[4];
+	const auto format = static_cast<uint32_t>(texture.pixelFormat);
+	if (format == PixelDepth32Float || format == PixelDepth16Unorm || format == PixelStencil8 ||
+	    !DecodeFillWord(format, word, value)) {
+		return false;
+	}
+	EndPass(EndReason::Clear);
+	MTLRenderPassDescriptor* rp       = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].clearColor  = MTLClearColorMake(value[0], value[1], value[2], value[3]);
+	rp.colorAttachments[0].texture     = texture;
+	rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	(void)BeginRenderPass(rp);
+	EndRenderPass();
+	(void)address;
+	g_counters.fill_clears++;
+	return true;
+}
+
 void MaterializeSurfaceFill(id<MTLTexture> base) {
 	if (g_surface_fills.empty() || base == nil) {
 		return;

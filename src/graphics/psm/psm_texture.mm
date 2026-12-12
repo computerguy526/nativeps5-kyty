@@ -100,6 +100,8 @@ struct Surface {
 	bool     gpu_written = false; // the texture is newer than guest memory
 	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
 	uint64_t proven_take  = 0;     // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES: frame + 1 of the take not uploaded yet (log)
+	bool     proven_clear = false; // =2: at its next use, cleared with proven_word in order instead of read from memory
+	uint32_t proven_word  = 0;
 	uint64_t proven_logged = 0;    // frame + 1 of its last take line (one per image per 300 frames)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
 	uint64_t write_mark   = 0;    // Sync::ImageWriteMark of the last one
@@ -1022,6 +1024,28 @@ void EnsureCurrent(Surface& s) {
 	if (s.mirror_uid != 0 && CopyFromMirror(s)) {
 		return;
 	}
+	if (s.memory_newer && s.proven_clear) {
+		s.proven_clear = false;
+		if (ClearWithFillWord(s.texture, s.address, s.proven_word)) {
+			s.memory_newer = false;
+			s.proven_take  = 0;
+			s.has_content  = true;
+			s.gpu_written  = true;
+			s.write_serial = g.next_write++;
+			s.write_frame  = g.frame;
+			static uint32_t cleared = 0;
+			if (cleared++ < 64) {
+				PSM_LOG("proven fill cleared #%u f%llu: image #%llu 0x%llx %ux%u pf %u word %08x (in order)", cleared,
+				        (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address,
+				        s.layout.width, s.layout.height, s.pixel_format, s.proven_word);
+			}
+			return;
+		}
+		// The format cannot take the word: the bytes, after the work that writes them.
+		if (g.may_commit) {
+			(void)Memory::ResolveOrdered(s.address, s.live);
+		}
+	}
 	if (s.memory_newer) {
 		s.memory_newer = false;
 		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
@@ -1821,6 +1845,7 @@ void NoteWritten(Surface& s) {
 	s.has_content  = true;
 	s.gpu_written  = true;
 	s.memory_newer = false;
+	s.proven_clear = false;
 	s.write_serial = g.next_write++;
 	s.write_mark   = Sync::ImageWriteMark();
 	const auto tick = Sync::CurrentTick();
@@ -2613,11 +2638,15 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	}
 }
 
-uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
+uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word) {
 	const char* v = std::getenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES"); // per fill (rare): the unit test turns it on midway
-	if (v == nullptr || v[0] != '1' || size == 0) {
+	if (v == nullptr || (v[0] != '1' && v[0] != '2') || size == 0) {
 		return 0;
 	}
+	// 1: the image is read from guest memory at its next use (that upload is not ordered after the recorded fill:
+	// first runs, one-time garbage when an effect image's memory first comes into play). 2: it is cleared with the
+	// fill's word at its next use, in encoding order, after the fill (what the hardware leaves there).
+	const bool in_order = v[0] == '2';
 	uint32_t taken = 0;
 	for (auto* s: Targets()) {
 		MetaRules::FillImage image;
@@ -2631,7 +2660,9 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
 			continue;
 		}
 		s->memory_newer = true;
-		(void)DropSurfaceFill(s->address); // the memory is the one source now
+		s->proven_clear = in_order;
+		s->proven_word  = word;
+		(void)DropSurfaceFill(s->address); // the memory (or the word) is the one source now
 		taken++;
 		// All game long: one line per image per 300 frames (at most 4000), with the wall time (first walk/jump).
 		static uint32_t logged = 0;

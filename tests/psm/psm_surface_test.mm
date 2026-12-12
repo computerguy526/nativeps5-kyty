@@ -89,6 +89,11 @@ BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }
 uint32_t NoteImageWritten(uint64_t, uint64_t) { return 0; }
 bool DropSurfaceFill(uint64_t) { return false; }
+uint32_t g_word_clears = 0;
+bool ClearWithFillWord(id<MTLTexture>, uint64_t, uint32_t) { // the real one encodes a clear pass (psm_target)
+	g_word_clears++;
+	return true;
+}
 void SurfLogMeta(const char*, uint64_t, uint64_t) {}
 Counters& GetCounters() noexcept {
 	static Counters c;
@@ -1125,6 +1130,18 @@ PSM_TEST(a_proven_fill_over_a_small_image_is_its_memory) {
 	g_gpu_write       = 0;
 	PSM_EQ(texels[0], 0x00);
 	PSM_EQ(texels.back(), 0x00);
+	// =2: no read of memory at all; the next use clears it with the fill's word, in encoding order.
+	MarkTargetWritten(d.address);
+	TextureFrameEnd();
+	setenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES", "2", 1);
+	const auto uploads_2 = GetTextureStats().uploads;
+	const auto clears_2  = g_word_clears;
+	PSM_EQ(NoteProvenFill(d.address - 0x40000, 0x100000, 0u), 1u);
+	PSM_CHECK(AcquireTarget(d) == target);
+	PSM_EQ(g_word_clears, clears_2 + 1u);
+	PSM_EQ(GetTextureStats().uploads, uploads_2);
+	PSM_CHECK(AcquireTarget(d) == target); // once
+	PSM_EQ(g_word_clears, clears_2 + 1u);
 	unsetenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES");
 }
 
