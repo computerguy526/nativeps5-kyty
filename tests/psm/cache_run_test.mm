@@ -158,6 +158,7 @@ static int Session() {
 	InitShaders(g_device, dir);
 	InitPipelines(dir.c_str());
 	if (Has("list")) {
+		if (Has("slow-shader")) SetShaderFaultsForTest(1, 3000); // the first build fails and is tried again 3 s later
 		Cache::StartPrepare(PrepareKernel, ListOf(std::getenv("CR_LIST")), WarmKernel);
 		if (Has("hold")) { // as a game's first draw
 			(void)Cache::WaitPrepared();
@@ -576,6 +577,21 @@ PSM_TEST(the_first_draw_waits_for_a_list_once) {
 	PSM_CHECK(!fs::exists(e / "psm.prepared"));
 	PSM_CHECK(RunSession(e, "list hold no-draw", {list}).text.find("FIRST 16 ") != std::string::npos);
 	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
+}
+
+// A shader that was not ready in time (a slow or busy Mac) leaves its items unbuilt: the list is not marked as built, and the
+// next start waits for it again (else they would be built while the game runs, at every start).
+PSM_TEST(what_was_not_ready_in_time_is_waited_for_again) {
+	const auto a = Dir("late-a"), b = Dir("late-b");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto r    = RunSession(b, "list hold no-draw slow-shader", {list, "NPS5_PSM_PREPARE_SHADER_WAIT_MS=200"});
+	PSM_CHECK(r.text.find(": not built in time") != std::string::npos);
+	PSM_CHECK(r.text.find("not built in time: the list is not marked as built") != std::string::npos);
+	PSM_CHECK(!fs::exists(b / "psm.prepared"));
+	const auto again = RunSession(b, "list hold no-draw", {list});
+	PSM_CHECK(again.text.find("FIRST 16 BUILT 16\n") != std::string::npos);
+	PSM_CHECK(fs::exists(b / "psm.prepared"));
 }
 
 // What draws do without is built all the same, but the first one does not wait for it.

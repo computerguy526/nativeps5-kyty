@@ -54,6 +54,7 @@ struct State {
 	std::unordered_set<const ShaderModule*> kernels; // (mutex) the list's that are built
 	std::atomic<bool>       stop {false}, running {false}, first {false}; // first: the journal's
 	std::atomic<size_t>     total {0}, done {0}, built {0};
+	std::atomic<size_t>     late {0}; // not built only because a shader they needed was not ready in time: <title>.prepared is not written
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
 	std::atomic<bool>       counted {true}; // everything is queued (false while a list is being read)
@@ -96,6 +97,13 @@ Hold HoldWord() {
 // What an item that is being built cannot be built for.
 thread_local std::string t_why;
 thread_local bool        t_not_needed = false; // ... and nothing asks for it
+thread_local bool        t_late       = false; // ... only because a shader it needs was not ready in time (it may be next time)
+
+// How long an item waits for a shader that another thread builds (NPS5_PSM_PREPARE_SHADER_WAIT_MS, default 30 s).
+std::chrono::milliseconds ShaderWait() {
+	static const auto ms = std::chrono::milliseconds(std::max<int64_t>(0, Env("NPS5_PSM_PREPARE_SHADER_WAIT_MS", 30000)));
+	return ms;
+}
 
 const char* StageText(uint32_t stage) {
 	switch (static_cast<ShaderType>(stage)) {
@@ -112,6 +120,7 @@ void Refuse(const ShaderRecord& record, const std::string& why) {
 	std::snprintf(name, sizeof(name), "%s %016llx: ", StageText(record.stage), static_cast<unsigned long long>(record.program));
 	t_why        = name + why;
 	t_not_needed = why == NotNeeded;
+	t_late       = false;
 }
 
 // Built, or null (no result in the store for it, denied, or it failed).
@@ -125,12 +134,14 @@ ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 			module    = PrepareShaderModule(own, program->spirv, program->id, false);
 		}
 	}
-	for (int i = 0; module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Pending; i++) {
+	const auto since = std::chrono::steady_clock::now();
+	while (module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
 		if (HelpShaderModule(module)) { // the game asked for it, and nobody had started
 			continue;
 		}
-		if (i > 300000 || S().stop.load(std::memory_order_relaxed)) { // 30 s
+		if (std::chrono::steady_clock::now() - since > ShaderWait() || S().stop.load(std::memory_order_relaxed)) {
 			Refuse(record, "not built in time");
+			t_late = !S().stop.load(std::memory_order_relaxed);
 			return nullptr;
 		}
 		usleep(100);
@@ -261,6 +272,15 @@ void PrintDone(const char* what, size_t built, size_t total) {
 // The first draws of later sessions need not wait for this list.
 void NoteListPrepared() {
 	auto& s = S();
+	if (const auto late = s.late.load(); late != 0 && !s.stop.load() && !s.prepared.empty()) {
+		// (A slow or busy Mac: what was not ready in time is no failure of the list's. Marked as built, it would be built while
+		// the game runs at every later start, and the first draw would not wait for it.)
+		static std::atomic<bool> said {false};
+		if (!said.exchange(true)) {
+			std::fprintf(stderr, "[psm] cache: %zu of the list's items were not built in time: the list is not marked as built\n", late);
+		}
+		return;
+	}
 	if (!s.stop.load() && !s.prepared.empty()) {
 		std::ofstream(TitleFile(".prepared"), std::ios::trunc) << s.prepared << '\n';
 	}
@@ -361,10 +381,14 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 		@autoreleasepool {
 			t_why.clear();
 			t_not_needed = false;
+			t_late       = false;
 			if (BuildItem(known, item, listed) || t_not_needed) {
 				s.built.fetch_add(1);
 				s.kinds_built[KindOf(known, item)].fetch_add(1);
 			} else if (!s.stop.load(std::memory_order_relaxed)) {
+				if (t_late) {
+					s.late.fetch_add(1);
+				}
 				NoteNotBuilt(listed);
 			}
 		}
@@ -534,6 +558,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.total      = 0;
 		s.done       = 0;
 		s.built      = 0;
+		s.late       = 0;
 		s.left       = 1;
 		s.first_left = 1;
 		s.first_total = 0;
