@@ -169,6 +169,24 @@ std::string RunStream(Fake::Schedule s) {
 }
 } // namespace
 
+
+// keelreview 12-13: a GPU-timeline WRITE_DATA leaves its value in the wait journal; a later end-of-pipe label over the same word
+// must retire that value, or a WAIT_REG_MEM after the label completed reads the journal's old value and never passes.
+void TestJournalLabelOver(Fake::Schedule s) {
+	Rig r(s);
+	r.st.write_data_ok = true; // the renderer takes WRITE_DATA onto the GPU timeline (fake: memory untouched)
+	r.back->BeginSubmission();
+	uint32_t zero = 0; WriteDataOp wd; wd.dst = 0x5300; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &zero, 4));
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5300, 1, 0)));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5300, 4), uint64_t {1});
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5300, 1)).View(), E());
+	CHECK(!res.result.suspended);
+	res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5300, 0)).View(), E());
+	CHECK(res.result.suspended);
+}
+
 int main() {
 	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
 		TestSplitLabelVisibility(s);
@@ -176,6 +194,7 @@ int main() {
 		TestWriteDataBehindLabel(s);
 		TestFlips(s);
 		TestPredicationCondBranch(s);
+		TestJournalLabelOver(s);
 	}
 	const std::string a = RunStream(Fake::Schedule::Immediate);
 	CHECK(a.find("wait suspended") == std::string::npos);

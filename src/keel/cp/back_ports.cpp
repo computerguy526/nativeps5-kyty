@@ -59,6 +59,7 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 		if (c.found && c.write_guest && c.size != 0) {
 			const uint64_t v = c.value;
 			p->write(c.address, &v, static_cast<uint64_t>(c.size));
+			m_journal.Forget(c.address, c.size); // the label is newer than any journal value under it
 		}
 		m_completions.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -74,6 +75,9 @@ bool EngineCore::Write(Back& b, const LabelWrite& w) {
 		std::lock_guard<std::mutex> g(m_mu);
 		if (w.source == LabelSource::WriteData) id = m_engine.OnBehind(w.dst, w.bytes, w.tick, w.value);
 		else id = m_engine.OnEndOfPipe(w.dst, w.bytes, w.tick, w.value);
+		// A journal value under a label is final no longer: while the label is pending the overlay answers waits, once it
+		// completed the word in memory is the label's (a journal hit would keep a WAIT_REG_MEM on the old value forever).
+		if (id != 0) m_journal.Forget(w.dst, w.bytes);
 		NoteEvent(id == 0 ? 'x' : (w.source == LabelSource::WriteData ? 'w' : 'e'), w.dst, w.bytes, w.value, w.tick);
 	}
 	if (id == 0) return false;
