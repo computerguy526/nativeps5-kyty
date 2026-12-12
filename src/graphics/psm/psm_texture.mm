@@ -2613,6 +2613,7 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
 		image.gpu_written      = s->gpu_written;
 		image.single_sample    = s->samples == 1;
 		image.depth_or_stencil = s->is_depth || s->is_stencil;
+		image.written_this_frame = s->write_frame >= G().frame;
 		if (s->memory_newer || !MetaRules::ProvenFillTakes(address, size, image)) {
 			continue;
 		}
@@ -2620,10 +2621,11 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
 		(void)DropSurfaceFill(s->address); // the memory is the one source now
 		taken++;
 		static uint32_t logged = 0;
-		if (++logged <= 8 || std::has_single_bit(logged)) {
-			PSM_LOG("proven fill takes images #%u: fill 0x%llx+0x%llx, image 0x%llx+0x%llx %ux%u pf %u", logged,
-			        (unsigned long long)address, (unsigned long long)size, (unsigned long long)s->address,
-			        (unsigned long long)s->size, s->layout.width, s->layout.height, s->pixel_format);
+		if (++logged <= 64 || std::has_single_bit(logged)) {
+			PSM_LOG("proven fill takes images #%u f%llu: fill 0x%llx+0x%llx, image 0x%llx+0x%llx %ux%u pf %u written f%llu%s", logged,
+			        (unsigned long long)G().frame, (unsigned long long)address, (unsigned long long)size,
+			        (unsigned long long)s->address, (unsigned long long)s->size, s->layout.width, s->layout.height,
+			        s->pixel_format, (unsigned long long)s->write_frame, s->uploaded ? " uploaded-before" : "");
 		}
 		if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
 			SurfLine("memory newer, a proven fill holds it", *s);

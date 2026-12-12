@@ -38,13 +38,17 @@ namespace Libs::Graphics::Psm::MetaRules {
 // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES (old TextureCache::InvalidateMemoryFromGPU, textureCache.cpp: every image a GPU buffer
 // write overlaps takes the buffer's bytes at its next use, whatever the sizes): for a proven fill (a kernel known to write its
 // whole range), a GPU-written single-sample colour image wholly inside the range takes its memory again. Partial overlaps keep
-// today's cover rule (psm's memory outside the fill may be older than the image), as do depth and stencil.
+// today's cover rule (psm's memory outside the fill may be older than the image), as do depth and stencil. Only images the GPU
+// wrote in an EARLIER frame (the old path drops GPU ownership of bytes the GPU owns; an image written in the fill's frame may be
+// written after it in submission order: first rfpf run, one-time "explosions" with these marked too).
 struct FillImage {
 	uint64_t address = 0, size = 0;
 	bool     gpu_written = false, single_sample = true, depth_or_stencil = false;
+	bool     written_this_frame = false; // the GPU wrote it in the frame of the fill (its bytes may come after it)
 };
 [[nodiscard]] constexpr bool ProvenFillTakes(uint64_t fill_address, uint64_t fill_size, const FillImage& image) noexcept {
-	return fill_size != 0 && image.size != 0 && image.gpu_written && image.single_sample && !image.depth_or_stencil &&
+	return fill_size != 0 && image.size != 0 && image.gpu_written && !image.written_this_frame && image.single_sample &&
+	       !image.depth_or_stencil &&
 	       image.address >= fill_address && image.address + image.size <= fill_address + fill_size;
 }
 
