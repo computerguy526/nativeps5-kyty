@@ -5,6 +5,11 @@
 #include "keel/cp/front_glue.h"
 
 #include <cstdio>
+#include <cstring>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <memory>
 #include <unordered_map>
 
@@ -138,7 +143,23 @@ private:
 		}
 	};
 	struct Reader final : GuestReader {
-		bool Read(uint64_t addr, uint64_t size, void* dst) override { std::memcpy(dst, reinterpret_cast<const void*>(addr), size); return true; }
+		// The shadow reads the guest memory Kyty is about to read. A page that is not readable right now (a tracked or unmapped
+		// range) must not take the process down: the copy fails, the front sees zeros ("stopping") and the ReadCheck hash then
+		// differs from Kyty's, which is counted as a read divergence, not a crash.
+		bool Read(uint64_t addr, uint64_t size, void* dst) override {
+#if defined(__APPLE__)
+			mach_vm_size_t out = 0;
+			if (mach_vm_read_overwrite(mach_task_self(), addr, size, reinterpret_cast<mach_vm_address_t>(dst), &out) != KERN_SUCCESS || out != size) {
+				++failed_reads;
+				if (failed_reads == 1) std::fprintf(stderr, "[keel-shadow-detail] cp: guest read of %llu bytes at 0x%llx failed (page not readable), zero-filled\n", (unsigned long long)size, (unsigned long long)addr);
+				return false;
+			}
+			return true;
+#else
+			std::memcpy(dst, reinterpret_cast<const void*>(addr), size); return true;
+#endif
+		}
+		uint64_t failed_reads = 0;
 	};
 	static FrontConfig Cfg() { FrontConfig c; c.read_check = true; return c; }
 	Sink      m_sink;

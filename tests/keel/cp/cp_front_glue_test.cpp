@@ -6,6 +6,7 @@
 #include "front_test_util.h"
 #include "keel/cp.h"
 #include "keel/cp/front_glue.h"
+#include "keel/cp/shadow.h"
 
 #include <chrono>
 #include <thread>
@@ -101,7 +102,25 @@ static void StartThroughScheduler() {
 	Fake::g = nullptr;
 }
 
+// The shadow's own guest read must survive an indirect register list at an unreadable address (a crash in the first ASTRO shadow run).
+static void ShadowSurvivesUnreadableIndirect() {
+	RegisterFront();
+	const auto factory = shadow::GetFrontRefFactory();
+	CHECK(factory != nullptr);
+	if (factory == nullptr) return;
+	std::unique_ptr<shadow::FrontRef> ref(factory());
+	Words w = {Hdr(5, 0x9F), 0x10, 0, 0, 2}; // SET_CONTEXT_REG_INDIRECT, 2 pairs at address 0x10 (unmapped)
+	auto hc = std::make_unique<Libs::Graphics::HW::Context>(); auto hu = std::make_unique<Libs::Graphics::HW::UserConfig>(); auto hs = std::make_unique<Libs::Graphics::HW::Shader>();
+	shadow::KeelFrontStart st; st.regs.ctx = hc.get(); st.regs.uc = hu.get(); st.regs.sh = hs.get(); st.commands = w.data(); st.dwords = static_cast<size_t>(w.size());
+	ref->Begin(st);
+	shadow::Tuple t; bool has_regs = false, race = false; shadow::RegsDigest rd; uint64_t dirty = 0;
+	int steps = 0;
+	while (steps < 8 && ref->Next(&t, &has_regs, &rd, &dirty, &race) == shadow::FrontRef::Step::Op) ++steps;
+	CHECK(true); // reached here: no fault
+}
+
 int main() {
+	ShadowSurvivesUnreadableIndirect();
 	CallsEqualOps();
 	BlockedWaitRetry();
 	StartThroughScheduler();
