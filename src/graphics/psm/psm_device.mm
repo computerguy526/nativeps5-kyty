@@ -531,6 +531,7 @@ void DumpFrame(id<MTLTexture> source) {
 	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
 	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[enc endEncoding];
+	SurfLogDumped();
 	const int      index   = captured ? capture.Number() : g.dump_index++;
 	const uint64_t present = g.presents;
 	std::string    path    = g.dump_dir;

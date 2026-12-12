@@ -57,4 +57,27 @@ PSM_TEST(frames_are_capped) {
 	PSM_EQ(n, 64);
 }
 
+PSM_TEST(at_dump_follows_the_saved_frames) {
+	Window w;
+	w.Init("1000-2000", "dump", 2);
+	PSM_CHECK(w.On());
+	w.Frame(1, 0.0);
+	PSM_CHECK(!w.Active());
+	w.Dumped(); // frame 1 saved
+	w.Frame(2, 0.1);
+	PSM_CHECK(w.Active() && w.Hits(0x1000, 4));
+	w.Dumped(); // a burst: frame 2 saved too
+	w.Frame(3, 0.2);
+	PSM_CHECK(w.Active());
+	w.Frame(4, 0.3);
+	PSM_CHECK(w.Active());
+	w.Frame(5, 0.4);
+	PSM_CHECK(!w.Active());
+	Window t; // a time list ignores dumps
+	t.Init("1000-2000", "100", 2);
+	t.Dumped();
+	t.Frame(1, 0.0);
+	PSM_CHECK(!t.Active());
+}
+
 PSM_TEST_MAIN()

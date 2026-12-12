@@ -65,6 +65,7 @@ bool DecodeDccCode(const SurfaceMeta& meta, Prospero::BufferFormat format, uint8
 // metadata ranges over it with their state (psm_target.mm).
 [[nodiscard]] bool SurfLogHits(uint64_t address, uint64_t size);
 void               SurfLogMeta(const char* why, uint64_t address, uint64_t size);
+void               SurfLogDumped(); // psm_device: this frame is saved as a picture
 
 TargetCounters& MutableTargetCounters();
 void            ResetTargetStateForTests();
