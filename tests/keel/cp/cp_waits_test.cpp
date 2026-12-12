@@ -95,6 +95,15 @@ static void SelfLabelIdiom() {
 }
 
 // decision memory (off in live profiles; the rules are tested for when it is turned on)
+// keelreview 12-13: the value list stays bounded (it grew by one entry per write past 64) and old bytes stay "unknown".
+static void FrontValuesBounded() {
+	FrontValues f;
+	for (uint32_t i = 0; i < 1000; i++) f.NoteWrite(0x1000 + i * 8, 0x1000 + i * 8 + 4, &i, 4, false);
+	CHECK(f.Count() <= 65);
+	uint32_t v = 0; bool pending = false;
+	CHECK(f.Known(0x1000 + 999 * 8, 4, &v, false, &pending) && v == 999u); // the newest value is known
+	CHECK(!f.Known(0x1000, 4, &v, false, &pending) && pending);              // a value that fell off is unknown, not stale
+}
 static void FrontValuesRules() {
 	FrontValues f;
 	uint32_t v = 0; bool pending = false;
@@ -211,7 +220,7 @@ static void CondExecAndBranch() {
 
 int main() {
 	CompareAllFunctions(); SplitLabelWaitAgainstPendingValue(); CpSeesLabelAtRecordTime(); NoLabelSuspendAndFlushRule();
-	WaitTwoWords64(); InvalidFunction(); SelfLabelIdiom(); FrontValuesRules(); JournalRules(); PredicationNoDrainModes();
+	WaitTwoWords64(); InvalidFunction(); SelfLabelIdiom(); FrontValuesRules(); FrontValuesBounded(); JournalRules(); PredicationNoDrainModes();
 	PredicateSkipRules(); OcclusionRules(); CondExecAndBranch();
 	return Finish("cp_waits_test");
 }
