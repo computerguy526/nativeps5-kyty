@@ -54,14 +54,15 @@ using ListLoader = std::function<ListInput()>;
 struct PrepareTimes {
 	uint32_t held = 0, beside = 0;
 	uint64_t wall_ns = 0, translate_ns = 0, convert_ns = 0, library_ns = 0, pipeline_ns = 0, kernel_ns = 0;
+	uint32_t start = 0, learned = 0, final_threads = 0; // the prepare's thread count: first, what this Mac had learned (0: nothing), and where the adapting ended
 };
 [[nodiscard]] inline std::string FormatPrepareTimes(const PrepareTimes& t) {
 	const auto sec  = [](uint64_t ns) { return static_cast<double>(ns) / 1e9; };
-	char       line[360];
+	char       line[460];
 	std::snprintf(line, sizeof(line),
-	              "[psm] cache: prepare time: %.1f s, builds at once %u while held, %u beside the game; added up: list programs %.1f s, MSL "
-	              "%.1f s, Metal libraries %.1f s, render pipelines %.1f s, kernels %.1f s",
-	              sec(t.wall_ns), t.held, t.beside, sec(t.translate_ns), sec(t.convert_ns), sec(t.library_ns), sec(t.pipeline_ns),
+	              "[psm] cache: prepare time: %.1f s, builds at once %u while held (start %u, learned %u, final %u), %u beside the game; added up: "
+	              "list programs %.1f s, MSL %.1f s, Metal libraries %.1f s, render pipelines %.1f s, kernels %.1f s",
+	              sec(t.wall_ns), t.held, t.start, t.learned, t.final_threads, t.beside, sec(t.translate_ns), sec(t.convert_ns), sec(t.library_ns), sec(t.pipeline_ns),
 	              sec(t.kernel_ns));
 	return line;
 }

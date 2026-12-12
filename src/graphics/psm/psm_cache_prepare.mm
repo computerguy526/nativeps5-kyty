@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_prepare_tune.h"
 #include "graphics/psm/psm_shader.h"
 
 #import <Foundation/Foundation.h>
@@ -58,6 +59,12 @@ struct State {
 	std::atomic<uint64_t>   translate_ns {0}, kernel_ns {0}; // all threads: the list's programs (guest code -> SPIR-V), kernels made
 	std::atomic<uint64_t>   timed_ns {0}; // the last "prepare time" line while the game waits
 	std::atomic<uint32_t>   at_once {0};  // builds at once while the first draw waits (0: not boosted)
+	std::atomic<uint32_t>   tune_start {0}, tune_remembered {0}, tune_final {0}; // the threads: first, learned before (0: none), where it ended
+	std::atomic<bool>       tuning {false}; // the thread count is adapted (Tune)
+	std::mutex              tune_mutex;
+	std::unique_ptr<Prepare::PrepareTuner> tuner; // (tune_mutex)
+	std::string             tune_key;
+	std::filesystem::path   tune_file;
 	uint64_t                base_convert = 0, base_library = 0, base_pipeline = 0; // (fixed while running) those counters at the start
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
@@ -286,7 +293,7 @@ void SayTimes() {
 	std::fprintf(stderr, "%s\n",
 	             FormatPrepareTimes({s.at_once.load(), Jobs::ThePool().Threads(), ElapsedNs(), s.translate_ns.load(),
 	                                 since(shaders.convert_ns, s.base_convert), since(shaders.library_ns, s.base_library),
-	                                 since(pipes.compile_ns, s.base_pipeline), s.kernel_ns.load()})
+	                                 since(pipes.compile_ns, s.base_pipeline), s.kernel_ns.load(), s.tune_start.load(), s.tune_remembered.load(), s.tune_final.load()})
 	                 .c_str());
 }
 
@@ -321,6 +328,8 @@ void NoteListPrepared() {
 }
 
 // One less to wait for of what the first draw needs.
+void SaveTuning();
+
 void FirstLess() {
 	auto& s = S();
 	if (s.first_left.fetch_sub(1) != 1) {
@@ -333,6 +342,7 @@ void FirstLess() {
 		NoteListPrepared(); // (what it does not wait for now it does not wait for later either)
 	}
 	if (!PrepareRun()) {
+		SaveTuning();
 		Jobs::ThePool().Boost(0);
 	}
 	{
@@ -390,6 +400,77 @@ void SayDisk() {
 	}
 }
 
+// The prepare's thread count (psm_prepare_tune.h): where it starts, from what this Mac learned; NPS5_PSM_PREPARE_THREADS fixes it.
+void StartTuning() {
+	auto&      s     = S();
+	const auto cores = Jobs::ActiveCores();
+	const auto metal = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
+	uint32_t   start = Prepare::StartThreads(cores, metal), remembered = 0;
+	s.tuning         = false;
+	if (const auto word = Prepare::ThreadsWord(std::getenv("NPS5_PSM_PREPARE_THREADS"))) {
+		start = *word;
+	} else {
+		const auto hi = std::max(cores, 2u);
+		char       model[64] = {};
+		size_t     size      = sizeof(model) - 1;
+		(void)sysctlbyname("hw.model", model, &size, nullptr, 0);
+		char   os[32] = {};
+		size = sizeof(os) - 1;
+		(void)sysctlbyname("kern.osrelease", os, &size, nullptr, 0);
+		s.tune_key  = Prepare::MachineKey(model, cores, metal, std::atoi(os));
+		const auto dir = TitleFile("").parent_path();
+		s.tune_file = dir.empty() ? std::filesystem::path() : dir / "psm.prepare_threads";
+		if (!s.tune_file.empty()) {
+			if (const auto learned = Prepare::LoadLearned(s.tune_file, s.tune_key)) {
+				remembered = *learned;
+				start      = std::clamp(*learned, 2u, hi);
+			}
+		}
+		std::scoped_lock lock(s.tune_mutex);
+		s.tuner  = std::make_unique<Prepare::PrepareTuner>(start, 2u, hi);
+		s.tuning = true;
+	}
+	s.at_once = start;
+	s.tune_start = start;
+	s.tune_remembered = remembered;
+	s.tune_final = start;
+	std::fprintf(stderr, "[psm] cache: prepare with %u threads (%u cores active; Metal compiles %u at once; learned before: %u; %s)\n", start,
+	             cores, metal, remembered, s.tuning.load() ? "adapting" : "fixed");
+	Jobs::ThePool().Boost(start);
+}
+
+// After each item: the count follows the items finished per second (one thread at a time).
+void Tune() {
+	auto& s = S();
+	if (!s.tuning.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::unique_lock lock(s.tune_mutex, std::try_to_lock);
+	if (!lock.owns_lock() || !s.tuning.load() || s.tuner == nullptr) {
+		return;
+	}
+	const auto now = static_cast<double>(ElapsedNs()) / 1e9;
+	const auto n   = s.tuner->Feed(s.done.load(), now);
+	s.tune_final   = s.tuner->Best();
+	if (n != s.at_once.load()) {
+		s.at_once = n;
+		Jobs::ThePool().Boost(n);
+	}
+}
+
+// The end of a prepare that adapted: what it settled on is where the next one starts.
+void SaveTuning() {
+	auto&            s = S();
+	std::scoped_lock lock(s.tune_mutex);
+	if (!s.tuning.exchange(false) || s.tuner == nullptr) {
+		return;
+	}
+	s.tune_final = s.tuner->Best();
+	if (s.tuner->Windows() >= 6 && !s.tune_file.empty()) {
+		Prepare::SaveLearned(s.tune_file, s.tune_key, s.tune_final.load());
+	}
+}
+
 // One less of all. The last: what only the preparing needed leaves memory.
 void Less() {
 	auto& s = S();
@@ -403,6 +484,7 @@ void Less() {
 	}
 	SavePipelines();
 	ReleasePipelineArchive();
+	SaveTuning();
 	if (const auto total = s.total.load(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 		SayDisk();
@@ -447,6 +529,7 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 	}
 	s.done.fetch_add(1);
 	s.kinds_done[KindOf(known, item)].fetch_add(1);
+	Tune();
 	if (tier == Tier::First || tier == Tier::ListFirst) {
 		s.first_done[KindOf(known, item)].fetch_add(1);
 	}
@@ -614,6 +697,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.translate_ns = 0;
 		s.kernel_ns  = 0;
 		s.at_once    = 0;
+		s.tuning     = false;
 		s.timed_ns   = 0;
 		s.base_convert  = GetShaderCounters().convert_ns;
 		s.base_library  = GetShaderCounters().library_ns;
@@ -635,11 +719,9 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.begin      = std::chrono::steady_clock::now();
 		s.begin_footprint = Footprint();
 	}
-	// Nothing is drawn yet: as many builds at once as Metal runs.
+	// Nothing is drawn yet: all the threads this Mac can use build (psm_prepare_tune.h; StartTuning).
 	if (s.hold != Hold::None || PrepareRun()) {
-		const auto most = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
-		s.at_once       = std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u);
-		Jobs::ThePool().Boost(s.at_once.load());
+		StartTuning();
 	}
 	// What the scene the game starts in uses comes first, and the first draw waits for that only. On a first start with a
 	// list (this Mac has not built it: no <title>.prepared), the first draw waits for all of it, the journal's too.

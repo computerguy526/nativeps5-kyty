@@ -71,6 +71,13 @@ inline uint32_t DefaultThreads() {
 	return static_cast<uint32_t>(std::clamp<int64_t>(want, v != nullptr ? 1 : 2, 12));
 }
 
+// The cores this process may use now (hw.activecpu: those that are on, not hw.ncpu). 0: unknown.
+inline uint32_t ActiveCores() {
+	int    cores = 0;
+	size_t size  = sizeof(cores);
+	return sysctlbyname("hw.activecpu", &cores, &size, nullptr, 0) == 0 && cores > 0 ? static_cast<uint32_t>(cores) : 0u;
+}
+
 class Pool {
 public:
 	explicit Pool(uint32_t threads): m_count(std::max(threads, 1u)) {}
@@ -181,7 +188,10 @@ private:
 		if (m_queue.empty()) {
 			return false;
 		}
-		if (m_boost != 0 || !IsAhead(*m_queue.begin()->second)) {
+		if (m_boost != 0) {
+			return m_running < m_boost; // (Boost() may lower it while threads run: they finish their item and wait)
+		}
+		if (!IsAhead(*m_queue.begin()->second)) {
 			return true;
 		}
 		return m_count == 1 ? m_ahead == 0 : m_ahead + 1 < m_count;

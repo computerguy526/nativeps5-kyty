@@ -196,6 +196,31 @@ PSM_TEST(threads_by_default) {
 	PSM_CHECK(DefaultThreads() >= 2 && DefaultThreads() <= 12);
 }
 
+// The cores this Mac has on; the count of a prepare itself is tested in psm_prepare_tune_test.
+PSM_TEST(active_cores) {
+	PSM_CHECK(ActiveCores() >= 1);
+}
+
+// Boost(n) runs n at once, also fewer than the pool's own count, and can be lowered while it runs.
+PSM_TEST(boost_limits_what_runs_at_once) {
+	Pool                  pool(4);
+	std::atomic<int>      now {0}, most {0}, done {0};
+	const auto            job = [&] {
+        const int n = ++now;
+        for (int m = most.load(); n > m && !most.compare_exchange_weak(m, n);) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        --now;
+        ++done;
+	};
+	pool.Boost(2);
+	for (int i = 0; i < 20; i++) pool.Submit(Need::Spare, job);
+	for (int i = 0; i < 400 && done.load() < 20; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(done.load() == 20);
+	PSM_CHECK(most.load() == 2);
+	pool.Boost(0);
+	pool.Stop();
+}
+
 PSM_TEST(waits_add_up_once) {
 	auto&      waits  = TheWaits();
 	const auto before = waits.TotalNs();

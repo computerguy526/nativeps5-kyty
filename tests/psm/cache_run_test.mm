@@ -14,6 +14,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
@@ -596,8 +597,8 @@ PSM_TEST(what_was_not_ready_in_time_is_waited_for_again) {
 
 // A prepare says where its time went (a slow one: which step), and how many builds ran at once.
 PSM_TEST(a_prepare_says_where_its_time_went) {
-	const auto line = Cache::FormatPrepareTimes({6, 4, 180000000000ull, 900000000000ull, 120000000000ull, 30000000000ull, 4000000000ull, 500000000ull});
-	PSM_CHECK(line == "[psm] cache: prepare time: 180.0 s, builds at once 6 while held, 4 beside the game; added up: list programs 900.0 s, "
+	const auto line = Cache::FormatPrepareTimes({6, 4, 180000000000ull, 900000000000ull, 120000000000ull, 30000000000ull, 4000000000ull, 500000000ull, 9, 11, 10});
+	PSM_CHECK(line == "[psm] cache: prepare time: 180.0 s, builds at once 6 while held (start 9, learned 11, final 10), 4 beside the game; added up: list programs 900.0 s, "
 	                  "MSL 120.0 s, Metal libraries 30.0 s, render pipelines 4.0 s, kernels 0.5 s");
 	const auto a = Dir("times-a"), b = Dir("times-b");
 	CHECK_COLD(RunSession(a, ""));
@@ -605,16 +606,16 @@ PSM_TEST(a_prepare_says_where_its_time_went) {
 	const auto at = r.text.rfind("[psm] cache: prepare time: ");
 	PSM_CHECK(at != std::string::npos);
 	double   wall = 0, programs = -1, msl = -1, libraries = -1, pipelines = -1, kernels = -1;
-	unsigned held = 0, beside = 0;
+	unsigned held = 0, beside = 0, pstart = 0, plearned = 0, pfinal = 0;
 	PSM_EQ(std::sscanf(r.text.c_str() + at,
-	                   "[psm] cache: prepare time: %lf s, builds at once %u while held, %u beside the game; added up: list programs %lf s, MSL %lf s, "
+	                   "[psm] cache: prepare time: %lf s, builds at once %u while held (start %u, learned %u, final %u), %u beside the game; added up: list programs %lf s, MSL %lf s, "
 	                   "Metal libraries %lf s, render pipelines %lf s, kernels %lf s",
-	                   &wall, &held, &beside, &programs, &msl, &libraries, &pipelines, &kernels),
-	       8);
-	PSM_CHECK(held >= 2 && beside >= 1); // (the first draw waited: boosted)
+	                   &wall, &held, &pstart, &plearned, &pfinal, &beside, &programs, &msl, &libraries, &pipelines, &kernels),
+	       11);
+	PSM_CHECK(held >= 2 && beside >= 1 && pstart >= 2 && pfinal >= 2); // (the first draw waited: boosted)
 	PSM_CHECK(wall >= 0 && programs >= 0 && msl >= 0 && libraries >= 0 && pipelines >= 0 && kernels >= 0);
 	// (this prepare's own, not the process's since it started; 0.1 s steps)
-	PSM_CHECK(msl + libraries + pipelines + kernels <= (wall + 0.1) * held + 0.5);
+	PSM_CHECK(msl + libraries + pipelines + kernels <= (wall + 0.1) * std::max({held, pstart, pfinal, Jobs::ActiveCores()}) + 0.5);
 }
 
 // What draws do without is built all the same, but the first one does not wait for it.

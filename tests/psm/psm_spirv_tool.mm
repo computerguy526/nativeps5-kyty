@@ -1,6 +1,8 @@
 // psm_spirv_tool: offline check of the psm shader converter (graphics/psm/psm_spirv.h).
 //   psm_spirv_tool <dir|file.spv>... [--out DIR (write .metal)] [--flags N] [--jobs N] [--no-compile]
 //                  [--pipelines (also build compute pipeline states)] [--max-words N]
+//                  [--salt TEXT (a comment line first: Metal's own cache misses)] [--times FILE (name, stage, words,
+//                  convert ms, library ms, pipeline ms per shader)]
 // Every .spv -> MSL -> newLibraryWithSource on the local GPU; prints the pass count and the reasons
 // of the failures by count. Local shader dumps only; nothing it writes belongs in git.
 #include "graphics/psm/psm_spirv.h"
@@ -56,7 +58,7 @@ std::string FirstError(const std::string& text) {
 
 int main(int argc, char** argv) {
 	std::vector<fs::path> files;
-	std::string           out;
+	std::string           out, salt, times_path;
 	uint32_t              flags = 0, jobs = 2, math = 1, missing = 0;
 	uint64_t              max_words = 0;
 	bool                  compile = true, pipelines = false;
@@ -69,6 +71,8 @@ int main(int argc, char** argv) {
 		else if (a == "--math" && i + 1 < argc) math = std::strtoul(argv[++i], nullptr, 0);
 		else if (a == "--max-words" && i + 1 < argc) max_words = std::strtoull(argv[++i], nullptr, 0);
 		else if (a == "--no-compile") compile = false;
+		else if (a == "--salt" && i + 1 < argc) salt = argv[++i];
+		else if (a == "--times" && i + 1 < argc) times_path = argv[++i];
 		else if (a == "--pipelines") pipelines = true;
 		else if (fs::is_directory(a)) {
 			for (const auto& e: fs::directory_iterator(a)) {
@@ -79,6 +83,10 @@ int main(int argc, char** argv) {
 	std::ranges::sort(files);
 	if (!out.empty()) fs::create_directories(out);
 	id<MTLDevice>      device = compile ? MTLCreateSystemDefaultDevice() : nil; // (--no-compile: no Metal at all)
+	if (device != nil) {
+		device.shouldMaximizeConcurrentCompilation = YES; // (as psm_shader.mm)
+		std::printf("Metal: %lu compile tasks at once\n", static_cast<unsigned long>(device.maximumConcurrentCompilationTaskCount));
+	}
 	// A vertex function that writes the locations a pixel shader reads.
 	std::mutex                          pass_mutex;
 	std::map<uint32_t, id<MTLFunction>> pass_functions;
@@ -97,7 +105,8 @@ int main(int argc, char** argv) {
 		return function;
 	};
 	std::atomic<size_t> next {0}, passed {0}, skipped {0};
-	std::atomic<uint64_t> convert_ns {0}, compile_ns {0};
+	std::atomic<uint64_t> convert_ns {0}, compile_ns {0}, pipeline_ns {0};
+	std::FILE*            times = times_path.empty() ? nullptr : std::fopen(times_path.c_str(), "w");
 	std::mutex         mutex;
 	std::map<std::string, std::vector<std::string>> failures;
 	const auto work = [&] {
@@ -135,11 +144,21 @@ int main(int argc, char** argv) {
 				fail("reflection codec");
 				continue;
 			}
+			if (!salt.empty()) r.msl = "// " + salt + "\n" + r.msl;
 			if (!out.empty()) {
 				std::ofstream o(fs::path(out) / (name + ".metal"), std::ios::binary);
 				o << r.msl;
 			}
+			const auto note = [&](std::chrono::steady_clock::time_point library_end) {
+				if (times == nullptr) return;
+				const auto now = std::chrono::steady_clock::now();
+				std::scoped_lock lock(mutex);
+				std::fprintf(times, "%s\t%u\t%zu\t%.1f\t%.1f\t%.1f\n", name.c_str(), static_cast<uint32_t>(stage), words.size(),
+				             std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(library_end - t1).count(),
+				             std::chrono::duration<double, std::milli>(now - library_end).count());
+			};
 			if (!compile) {
+				note(t1);
 				passed++;
 				continue;
 			}
@@ -149,7 +168,8 @@ int main(int argc, char** argv) {
 			options.preserveInvariance = YES;
 			NSError* error             = nil;
 			id<MTLLibrary> library = [device newLibraryWithSource:@(r.msl.c_str()) options:options error:&error];
-			compile_ns += (std::chrono::steady_clock::now() - t1).count();
+			const auto t2 = std::chrono::steady_clock::now();
+			compile_ns += (t2 - t1).count();
 			if (library == nil) {
 				const std::string text = error.localizedDescription.UTF8String;
 				fail("msl: " + FirstError(text));
@@ -203,11 +223,13 @@ int main(int argc, char** argv) {
 					}
 					pso = [device newRenderPipelineStateWithDescriptor:d error:&error];
 				}
+				pipeline_ns += (std::chrono::steady_clock::now() - t2).count();
 				if (pso == nil) {
 					fail(std::string("pipeline: ") + FirstError(error.localizedDescription.UTF8String));
 					continue;
 				}
 			}
+			note(t2);
 			passed++;
 		}
 	};
@@ -221,8 +243,10 @@ int main(int argc, char** argv) {
 		for (size_t i = 0; i < std::min<size_t>(names.size(), 4); i++) std::printf(" %s", names[i].c_str());
 		std::printf("\n");
 	}
-	std::printf("%zu/%zu pass (%zu skipped), convert %.2f ms avg, compile %.1f ms avg\n", passed.load(), files.size(),
+	if (times != nullptr) std::fclose(times);
+	std::printf("%zu/%zu pass (%zu skipped), convert %.2f ms avg, compile %.1f ms avg, pipeline %.1f ms avg\n", passed.load(), files.size(),
 	            skipped.load(), double(convert_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)),
-	            double(compile_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)));
+	            double(compile_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)),
+	            double(pipeline_ns) / 1e6 / double(std::max<size_t>(files.size(), 1)));
 	return sorted.empty() ? 0 : 1;
 }
