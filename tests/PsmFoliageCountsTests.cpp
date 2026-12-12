@@ -50,6 +50,11 @@ int main() {
 	for (auto& x: th) x.join();
 	s = c.Take();
 	CHECK(s.looked == 40000 && s.effect == 20000 && s.nostore == 20000);
+	// other stages: counted apart, never as lever draws
+	c.NoteOtherStage(C::kOpNoStore);
+	c.NoteOtherStage(0);
+	s = c.Take();
+	CHECK(s.other_stage == 2 && s.other_nostore == 1 && s.effect == 0 && s.looked == 0);
 	// the shared instance
 	C::The().Note(C::kOpNoStore, 0);
 	CHECK(C::The().Take().nostore == 1);

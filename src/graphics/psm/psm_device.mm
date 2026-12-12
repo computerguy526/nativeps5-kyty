@@ -408,8 +408,10 @@ void PerfLine() {
 	if (FoliageLever::Active()) { // the lever on psm's draws (psm_foliage_counts.h)
 		const auto fc = FoliageCounts::The().Take();
 		std::fprintf(stderr,
-		             "[psm] foliage: lever draws/f %.1f (feedback store left out %.1f, pinned %.1f, aliased %.1f) of %.1f vertex draws/f\n",
-		             fc.effect / f, fc.nostore / f, fc.pinned / f, fc.alias / f, fc.looked / f);
+		             "[psm] foliage: lever draws/f %.1f (feedback store left out %.1f, pinned %.1f, aliased %.1f) of %.1f vertex draws/f; "
+		             "listed programs drawn as other stages %.1f/f (nostore rows %.1f/f)\n",
+		             fc.effect / f, fc.nostore / f, fc.pinned / f, fc.alias / f, fc.looked / f, fc.other_stage / f,
+		             fc.other_nostore / f);
 	}
 	{
 		const auto shaders  = GetShaderCounters();

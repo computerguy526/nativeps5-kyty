@@ -42,7 +42,18 @@ inline void ApplyFoliageEffect(ShaderVertexInputInfo& info, const FoliageLever::
 // A draw's vertex program, before its program is looked up (pixel: 0 without a pixel program).
 // Mesh and tessellation programs are never touched.
 inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t pixel) {
-	if (!FoliageLever::Active() || info.logical_stage != ShaderType::Vertex) [[likely]] {
+	if (!FoliageLever::Active()) [[likely]] {
+		return;
+	}
+	if (info.logical_stage != ShaderType::Vertex) {
+		static const bool count_other = [] {
+			const char* w = std::getenv("NPS5_PSM_FOLIAGE_STAGES");
+			return w != nullptr && *w == '1';
+		}();
+		if (count_other) { // NPS5_PSM_FOLIAGE_STAGES=1: are listed programs drawn as mesh programs?
+			const auto e = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
+			if (e.Any()) FoliageCounts::The().NoteOtherStage(e.ops);
+		}
 		return;
 	}
 	const auto effect = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
