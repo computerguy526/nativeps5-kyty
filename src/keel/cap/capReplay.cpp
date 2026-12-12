@@ -28,6 +28,12 @@ struct Image {
 
 	// Makes [base, base+size) addressable (guest view = base + bias). false: address occupied.
 	bool Ensure(uint64_t base, uint64_t size, uint64_t* newly) {
+		if (size == 0) {
+			return true;
+		}
+		if (base + size < base || base + size + kPage - 1 < base + size) {
+			return false; // a range past the top of the address space (a corrupt record): wrapped, it mapped nothing and was "fine"
+		}
 		uint64_t s = base & ~(kPage - 1), e = (base + size + kPage - 1) & ~(kPage - 1);
 		if (e <= s) {
 			return true;
@@ -385,6 +391,12 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 			const int32_t  rr     = c.I32();
 			if (c.Bad()) {
 				stats->Problem("submit record is cut");
+				break;
+			}
+			if (nbytes != 0 && static_cast<uint64_t>(dw) * 4u > nbytes) {
+				// the words the library would parse run past the bytes the record holds (a corrupt record); a record with no
+				// words at all is a counts-only submit (the recorder could not read them) and replays as recorded
+				stats->Problem("submit record holds fewer words than its dw_num");
 				break;
 			}
 			if (nbytes != 0 && !rp.Mem(addr, words, nbytes, false)) {

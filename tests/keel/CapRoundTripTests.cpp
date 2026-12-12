@@ -401,6 +401,51 @@ int main() {
 		CHECK(DispatchOnMainQueue([](void* a) { ++*static_cast<int*>(a); }, &ran, 1) == 0 && ran == 1); // main thread: inline
 	}
 
+	// ---- keelreview 12-13: a Mem record whose range wraps past 2^64 is a problem, not a write through an unmapped pointer ----
+	{
+		Reader src;
+		CHECK(src.LoadMemory(A));
+		Writer w;
+		Header h;
+		w.Open(nullptr, h);
+		Record r;
+		while (src.Next(&r)) {
+			if (r.kind == Kind::End) {
+				continue;
+			}
+			w.Append(r.kind, r.thread, r.payload);
+		}
+		Buf b;
+		b.U64(0xffffffffffffc000ull);
+		std::vector<uint8_t> bytes(0x8000, 0x5a);
+		b.Bytes(bytes.data(), static_cast<uint32_t>(bytes.size()));
+		w.Append(Kind::Mem, 0, b.Data());
+		Buf sub; // a submit whose dw_num runs past its words
+		sub.U64(0x40000000ull);
+		sub.U32(1000);
+		sub.U8(0);
+		const uint32_t two[2] = {0x80000000u, 0x80000000u};
+		sub.Bytes(two, sizeof(two));
+		sub.I32(0);
+		w.Append(Kind::SubmitDcb, 0, sub.Data());
+		w.Close();
+		auto real = Fake::Api();
+		Reader in;
+		CHECK(in.LoadMemory(w.MemoryData()));
+		ReplayStats st;
+		Replay(in, &real, {}, &st);
+		bool said = false;
+		for (const auto& p : st.problems) {
+			said = said || p.find("cannot map guest memory for Mem") != std::string::npos;
+		}
+		CHECK(said);
+		bool short_words = false;
+		for (const auto& p : st.problems) {
+			short_words = short_words || p.find("fewer words than its dw_num") != std::string::npos;
+		}
+		CHECK(short_words);
+	}
+
 	// ---- a truncated capture replays its prefix and says so ----
 	{
 		std::vector<uint8_t> cut(A.begin(), A.begin() + A.size() * 6 / 10);
