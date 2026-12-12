@@ -8,6 +8,7 @@
 
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_maskcopy.h"
+#include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_dump.h"
 
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -515,6 +516,7 @@ struct MetaRange {
 	bool     word_known = false;
 	uint32_t word       = 0;
 	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
+	uint64_t use_frame = 0;                    // the last frame a pass bound its image (META_DROP_COVERED)
 };
 struct Fill {
 	uint64_t address = 0, size = 0;
@@ -529,6 +531,48 @@ std::map<uint64_t, MetaRange> g_meta;
 std::array<Fill, 64> g_fills;
 uint32_t             g_fill_next = 0;
 uint32_t             g_armed     = 0; // ranges with a pending clear
+
+uint64_t FrameNumber();
+// psm_metarules.h: the Vulkan path's transient-memory rules (default off).
+struct MetaRuleWords {
+	bool size = false, covered = false, alias = false;
+	MetaRuleWords() { Reload(); }
+	void Reload() {
+		size    = EnvBool("NPS5_PSM_META_SIZE_RULE", false);
+		covered = EnvBool("NPS5_PSM_META_DROP_COVERED", false);
+		alias   = EnvBool("NPS5_PSM_ALIAS_WRITE_SUPERSEDES", false);
+	}
+};
+MetaRuleWords& RuleWords() {
+	static MetaRuleWords words;
+	return words;
+}
+bool MetaSizeRule() {
+	return RuleWords().size;
+}
+bool MetaDropCovered() {
+	return RuleWords().covered;
+}
+bool AliasWriteSupersedes() {
+	return RuleWords().alias;
+}
+uint32_t g_meta_dropped = 0; // ranges the two meta rules dropped (log)
+
+void DropMeta(std::map<uint64_t, MetaRange>::iterator it, const char* why, uint64_t address, uint64_t size) {
+	if (SurfLogHits(it->first, it->second.size) || g_meta_dropped < 16) [[unlikely]] {
+		PSM_LOG("meta rule (%s) p%llu: range 0x%llx %s+0x%llx dropped by the write 0x%llx+0x%llx (bound p%llu)", why,
+		        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+		        (unsigned long long)it->first, it->second.kind == MetaKind::Htile ? "HTILE" : it->second.kind == MetaKind::Dcc ? "DCC" : "CMASK",
+		        (unsigned long long)it->second.size, (unsigned long long)address, (unsigned long long)size,
+		        (unsigned long long)it->second.use_frame);
+	}
+	g_meta_dropped++;
+	if (it->second.armed != 0) {
+		g_armed--;
+	}
+	g_meta.erase(it);
+}
+
 
 uint64_t SliceBits(uint32_t slices) {
 	return slices >= 64 ? ~uint64_t {0} : (uint64_t {1} << slices) - 1u;
@@ -883,13 +927,23 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	bool       known = false;
 	// Ranges start at their key; a fill can start up to a few MiB below one (one fill over several
 	// targets' metadata), and inside one (a slice).
-	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size;) {
 		if (it->first + it->second.size > address) {
 			known = true;
+			if (MetaSizeRule() && MetaRules::OversizedAtBase(address, size, it->first, it->second.size)) {
+				DropMeta(it++, "size", address, size);
+				continue;
+			}
+			if (MetaDropCovered() && MetaRules::CoveredStale(it->second.kind == MetaKind::Htile, address, size, it->first,
+			                                                 it->second.use_frame, FrameNumber())) {
+				DropMeta(it++, "covered", address, size);
+				continue;
+			}
 			// (what a word that is not known may be is a guess for targets: kernels write all kinds of things to the
 			// memory of an image that a frame does not use)
 			ApplyFill(it->first, it->second, it->second.target ? fill : told);
 		}
+		++it;
 	}
 	if (known) {
 		g_counters.meta_writes++;
@@ -1285,12 +1339,29 @@ bool FillSupersede() {
 }
 
 uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
-	if (g_surface_fills.empty() || !FillSupersede() || size == 0) {
+	if (size == 0) {
+		return 0;
+	}
+	if (MetaDropCovered()) {
+		for (auto it = g_meta.upper_bound(address); it != g_meta.end() && it->first < address + size;) {
+			if (MetaRules::CoveredStale(it->second.kind == MetaKind::Htile, address, size, it->first, it->second.use_frame,
+			                            FrameNumber())) {
+				DropMeta(it++, "covered by an image", address, size);
+			} else {
+				++it;
+			}
+		}
+	}
+	if (g_surface_fills.empty() || !(FillSupersede() || AliasWriteSupersedes())) {
 		return 0;
 	}
 	uint32_t dropped = 0;
 	for (auto it = g_surface_fills.begin(); it != g_surface_fills.end();) {
-		if (it->first != address && it->first < address + size && address < it->first + it->second.size) {
+		// The armed surface's own bytes (a base's arm records the whole fill, which covers the others' memory too).
+		const auto own    = g_target_bytes.find(it->first);
+		const auto extent = own != g_target_bytes.end() && own->second != 0 ? std::min(own->second, it->second.size)
+		                                                                    : it->second.size;
+		if (MetaRules::FillSuperseded(it->first, extent, address, size)) {
 			if (SurfLogHits(it->first, it->second.size)) [[unlikely]] {
 				PSM_LOG("surf p%llu surface fill ENDED 0x%llx: image 0x%llx+0x%llx written over it", Presents(),
 				        (unsigned long long)it->first, (unsigned long long)address, (unsigned long long)size);
@@ -1356,6 +1427,7 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	const auto [it, inserted] = g_meta.try_emplace(meta.address);
 	auto& range               = it->second;
 	range.target |= past;
+	range.use_frame = FrameNumber();
 	if (!inserted && range.kind == meta.kind && range.size >= meta.size) {
 		return;
 	}
@@ -1660,6 +1732,10 @@ void ResetTargetStateForTests() {
 	g_counters  = {};
 	g_surface_fills.clear();
 	g_target_bytes.clear();
+}
+
+void MetaRulesReload() {
+	RuleWords().Reload();
 }
 
 } // namespace Libs::Graphics::Psm
