@@ -56,6 +56,7 @@ struct State {
 	std::atomic<size_t>     total {0}, done {0}, built {0};
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
+	std::atomic<bool>       counted {true}; // everything is queued (false while a list is being read)
 	std::atomic<uint64_t>   gave_up_ms {0}; // the first draw went on before the prepare was done (CACurrentMediaTime ms); 0: no
 	std::chrono::steady_clock::time_point begin;
 	uint64_t                              begin_footprint = 0;
@@ -543,6 +544,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		for (auto& n: s.kinds) n = 0;
 		for (auto& n: s.kinds_built) n = 0;
 		s.hold       = list ? HoldWord() : Hold::None;
+		s.counted    = !list;
 		s.stop       = false;
 		s.running    = true;
 		s.first      = true;
@@ -586,6 +588,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
 				Add(state.list.records, {rest, items.end()}, Tier::Listed);
 			}
+			state.counted = true;
 			if (hold != Hold::None) {
 				FirstLess();
 			}
@@ -670,6 +673,10 @@ bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all) {
 	fill(first, s.first_done, s.first_kinds);
 	fill(all, s.kinds_done, s.kinds);
 	return s.running.load();
+}
+
+bool PrepareTotalKnown() {
+	return S().counted.load(std::memory_order_relaxed);
 }
 
 uint64_t PrepareGaveUpMs() {

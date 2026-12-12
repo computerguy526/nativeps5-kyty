@@ -282,6 +282,89 @@ private:
 	uint64_t m_centre_until = 0;
 };
 
+// The last few builds of a list may never finish (an entry nothing can build, a build that waits for the game): a card or a box
+// that stays for them says "100 %" for minutes. What is left is a tail, and no work to show, when it is at most this many
+// builds or this share of the whole (the game that really waits for one is the box, by `waits`).
+inline constexpr uint64_t kTailMin = 3, kTailPerMille = 10; // 3 builds, 1 %
+[[nodiscard]] inline bool IsTail(uint64_t done, uint64_t total) {
+	if (done >= total) {
+		return true;
+	}
+	const uint64_t left = total - done;
+	return left <= std::max<uint64_t>(kTailMin, total * kTailPerMille / 1000);
+}
+
+// A tail is only a tail when it STANDS: a few builds that go on (the live builds of a level in play: 2 of 5,526) are work to
+// show, in the box; the same few that have not moved for kTailStallMs are the ones that never finish. done >= total: none.
+class TailWatch {
+public:
+	static constexpr uint64_t kTailStallMs = 6000; // (the estimator's StallMs: the same "it stands")
+	bool Tick(uint64_t now_ms, uint64_t done, uint64_t total) {
+		if (done >= total) {
+			m_have = false;
+			return true;
+		}
+		if (!m_have || done != m_done || total != m_total) {
+			m_have  = true;
+			m_done  = done;
+			m_total = total;
+			m_since = now_ms;
+		}
+		return IsTail(done, total) && now_ms - m_since >= kTailStallMs;
+	}
+
+private:
+	bool     m_have = false;
+	uint64_t m_done = 0, m_total = 0, m_since = 0;
+};
+
+// One dialog from the first build to the last: while the game is held (preparing) the card is in the middle; when the first
+// draw is let go and the list is not built yet, the SAME card stays in the middle (bar, count and time going on) until it is
+// built, so that the card never turns into a box in the middle of the list. Only when what is left is long (more than
+// kStayMaxLeftS by the estimate, or kStayMaxMs after the release) is it handed to the box in the corner, once, and then it stays
+// the box. A game that waits for a build is the box. Pure; call every tick.
+class CardHold {
+public:
+	static constexpr uint64_t kStayMaxMs    = 90000;
+	static constexpr double   kStayMaxLeftS = 45.0;
+	// preparing: the first draw is held; background: queued builds are not done; waits: the game waits for a build.
+	// left_known / left_s: the estimate of what is left (from the estimator), unknown counts as short.
+	Place Tick(uint64_t now_ms, bool preparing, bool background, bool waits, bool left_known, double left_s) {
+		if (preparing) {
+			m_released = 0;
+			m_handed   = false;
+			m_card     = true;
+			return Place::Centre;
+		}
+		if (!background && !waits) { // everything is built
+			m_released = 0;
+			m_handed   = false;
+			m_card     = false;
+			return Place::None;
+		}
+		if (m_released == 0) {
+			m_released = now_ms;
+		}
+		if (m_card && !m_handed && background && !waits && now_ms - m_released < kStayMaxMs && !(left_known && left_s > kStayMaxLeftS)) {
+			return Place::Centre;
+		}
+		m_handed = true;
+		return Place::Corner;
+	}
+
+private:
+	uint64_t m_released = 0;
+	bool     m_handed   = false;
+	bool     m_card     = false; // the card has been up in this stretch of work (builds that come up in play are the box)
+};
+
+// The card's time line is never blank once it has been up for a few seconds: "estimating..." until the rate is known.
+inline constexpr uint64_t kEstimatingAfterMs = 3000;
+[[nodiscard]] inline bool ShowEstimating(bool time_known, uint64_t card_shown_ms) {
+	return !time_known && card_shown_ms >= kEstimatingAfterMs;
+}
+inline constexpr const char* kEstimatingText = "estimating...";
+
 // The box also gives the time, when it is known and more than this.
 inline constexpr uint32_t kBoxMinLeftS = 5;
 

@@ -2085,8 +2085,12 @@ struct SystemOverlay::Impl {
 				              col(255, 255, 255), text);
 				// card3: count-based only (X / T and the bar); no time-based ETA.
 				float line_y = y + small_size + gap * 0.5f;
-				if (view.left_known) { // v2.0: the time left (progressEta.h), the same words as the Metal renderer's card
-					ProgressEta::FormatLeft(text, sizeof(text), view.left_q);
+				if (view.left_known || view.left_estimating) { // v2.0: the time left (progressEta.h), the same words as the Metal renderer's card
+					if (view.left_known) {
+						ProgressEta::FormatLeft(text, sizeof(text), view.left_q);
+					} else {
+						std::snprintf(text, sizeof(text), "%s", ProgressEta::kEstimatingText);
+					}
 					draw->AddText(font, small_size,
 					              {(screen.x - text_width(small_size, text)) * 0.5f, line_y},
 					              col(255, 255, 255), text);
