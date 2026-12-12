@@ -19,7 +19,7 @@
 
 namespace Keel {
 
-inline constexpr uint32_t kRenderAbi = 5; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 5: queue_query_clear; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
+inline constexpr uint32_t kRenderAbi = 6; // 2: Regs::dirty/serial, frame_end, sync_bindless; 4: wait_tick_for; 5: queue_query_clear; 6: recorded_tick; 3: draw_packet, query_result, flush_query_results, snapshot_gds, release_gds, lod_report (additive; every one optional: null = nothing to do)
 
 struct DrawAuto {
 	uint32_t vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
@@ -132,6 +132,9 @@ struct Renderer {
 	// ABI 4: bounded wait for a tick (the command processor's lead bound): true = the tick completed, false = timeout_ns passed first.
 	// Never forces a flush (wait_tick does); null = not supported.
 	bool (*wait_tick_for)(uint64_t tick, uint64_t timeout_ns)           = nullptr;
+	// ABI 6: the newest tick that holds recorded work: the open tick if anything is recorded in it, else the one before
+	// (psm Sync::RecordedTick; records the queued draws first). What a frame end waits for. null = not supported.
+	uint64_t (*recorded_tick)()                                         = nullptr;
 	// ABI 3 (asked by the command processor): all optional, null = nothing to do / not supported (the caller falls back)
 	void (*draw_packet)(uint32_t fence)                                 = nullptr; // per-draw hint: what the packet in front of the draw touches (psm_stage.h DrawPacket)
 	bool (*query_result)(uint64_t address, uint64_t value)              = nullptr; // an occlusion query result for `address`; false: not taken

@@ -59,6 +59,7 @@ struct Config {
 	bool     labels_auto           = false;  // NPS5_PSM_LABELS=auto: the word policy learns which words the game's CPU writes too (those are written at record time)
 	bool     label_reset           = false;  // NPS5_PSM_LABEL_RESET: in split mode too, a zero is written at record time
 	bool     indirect_threads      = true;   // KEEL_CP_INDIRECT_THREADS (bug fix, default on; 0 = off for A/B): a DISPATCH_INDIRECT whose counts are threads (initiator bit 5) is read by the CP and sent as a direct dispatch, as Kyty's ExecDispatchIndirect does under psm; off: the renderer gets the address and takes the counts for groups
+	bool     frame_tick            = false;  // KEEL_CP_FRAME_TICK: a finished submission notes the newest tick with recorded work (Renderer::recorded_tick, as Kyty), not the open tick, as what FrameEnd waits for
 	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)
 	bool     bad_packet_exit       = false;  // KEEL_CP_BAD_PACKET=exit (default abandon)

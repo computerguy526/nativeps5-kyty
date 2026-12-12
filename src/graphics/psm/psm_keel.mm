@@ -193,6 +193,7 @@ const Keel::Renderer kPsm = [] {
 	r.label_fill = ApiLabelFill; r.take_query_clear = ApiTakeQueryClear; r.is_gpu_written = ApiIsGpuWritten;
 	r.log_guest_write = ApiLogGuestWrite; r.presents = ApiPresents;
 	r.wait_tick_for = ApiWaitTickFor;
+	r.recorded_tick = [] { return P::Sync::RecordedTick(); };
 	r.lod_report = ApiLodReport;
 	r.draw_packet = ApiDrawPacket; r.query_result = ApiQueryResult; r.flush_query_results = ApiFlushQueryResults;
 	r.queue_query_clear = ApiQueueQueryClear;

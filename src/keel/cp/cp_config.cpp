@@ -68,6 +68,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	const char* plm       = get("NPS5_PSM_LABELS");
 	c.labels_auto         = plm != nullptr && std::strcmp(plm, "auto") == 0;
 	c.label_reset         = B(get, "NPS5_PSM_LABEL_RESET", c.label_reset);
+	c.frame_tick          = B(get, "KEEL_CP_FRAME_TICK", c.frame_tick);
 	const char* bp        = get("KEEL_CP_BAD_PACKET");
 	c.bad_packet_exit     = bp != nullptr && std::strcmp(bp, "exit") == 0;
 	c.bad_max             = U(get, "KEEL_CP_BAD_MAX", c.bad_max);

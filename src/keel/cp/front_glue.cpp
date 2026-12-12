@@ -200,6 +200,12 @@ shadow::FrontRef* MakeFrontRef() { return new KeelFrontRef(); }
 
 void ResetFrontGlue() { g_glue = Glue {}; }
 
+uint64_t CompletedTick(const glue::Runtime& rt) noexcept {
+	const Renderer* r = rt.renderer;
+	if (r == nullptr) return 0;
+	if (rt.config != nullptr && rt.config->frame_tick && r->recorded_tick != nullptr) return r->recorded_tick();
+	return r->current_tick != nullptr ? r->current_tick() : 0;
+}
 void SetGuestBias(uint64_t bias) noexcept { FrontGuestBias() = bias; }
 uint64_t GuestBias() noexcept { return FrontGuestBias(); }
 
@@ -211,7 +217,7 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 		back.FlushCarry();
 		rt.core->PrepareCpuFlip(back, s.request_id);
 		result.end = sched::SliceEnd::Complete; result.progress = true;
-		result.tick = rt.renderer != nullptr && rt.renderer->current_tick != nullptr ? rt.renderer->current_tick() : 0;
+		result.tick = CompletedTick(rt);
 		return result;
 	}
 	auto& slot = g_glue.queues[s.queue];
@@ -284,7 +290,7 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 		back.EndSubmission();
 		g_glue.subs.erase(s.sequence);
 		result.end = sched::SliceEnd::Complete;
-		result.tick = rt.renderer != nullptr && rt.renderer->current_tick != nullptr ? rt.renderer->current_tick() : 0;
+		result.tick = CompletedTick(rt);
 	} else {
 		result.end = blocked ? sched::SliceEnd::Blocked : (yielded ? sched::SliceEnd::Yielded : sched::SliceEnd::Blocked);
 	}

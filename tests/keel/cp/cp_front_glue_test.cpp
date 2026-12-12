@@ -247,7 +247,35 @@ static void ShadowIndirectBufferUsesBias() {
 	glue::SetFront(nullptr);
 }
 
+// KEEL_CP_FRAME_TICK: the tick a finished submission notes for FrameEnd. Off: the open tick. On: the renderer's newest tick
+// with recorded work (here: the one before the open tick, as after a slice end that committed).
+static uint64_t g_recorded_calls = 0;
+static void FrameTickWord() {
+	Words w = DrawAuto(5);
+	for (int word = 0; word < 2; word++) {
+		for (int hook = 0; hook < 2; hook++) {
+			Env e;
+			e.cfg.frame_tick = word == 1;
+			e.st.tick = 9;
+			Keel::Renderer rend = *Fake::Table();
+			g_recorded_calls = 0;
+			if (hook == 1) rend.recorded_tick = [] { g_recorded_calls++; return Fake::g->tick - 1; };
+			e.rt.renderer = &rend;
+			CHECK_EQ(CompletedTick(e.rt), uint64_t {word == 1 && hook == 1 ? 8u : 9u});
+			auto s = Sub(w, 1);
+			const auto r = RunFrontSlice(s, e.rt);
+			CHECK(r.end == sched::SliceEnd::Complete);
+			CHECK_EQ(r.tick, uint64_t {word == 1 && hook == 1 ? 8u : 9u}); // (the fake's slice end commits nothing: the tick stays 9)
+			CHECK(word == 1 && hook == 1 ? g_recorded_calls == 2 : g_recorded_calls == 0); // off: the renderer is not asked
+			CHECK_EQ(Calls(e, "draw_auto").size(), 1u);
+		}
+	}
+	glue::Runtime none;
+	CHECK_EQ(CompletedTick(none), uint64_t {0});
+}
+
 int main() {
+	FrameTickWord();
 	BiasDefaultIsZero();
 	RootBufferIsReadAtGuestPlusBias();
 	IndirectBufferIsReadAtGuestPlusBias();

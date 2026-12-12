@@ -19,7 +19,7 @@ int main() {
 		CHECK(!c.decision_memory); // 0 in every live profile (labels' finding); only the wait journal is live
 		CHECK(c.wait_journal); CHECK(c.label_split); CHECK_EQ(c.eop_flush_batch, 64u);
 		CHECK(!c.cp_seq_prefetch); CHECK(!c.bad_packet_exit); CHECK_EQ(c.bad_max, 16u); CHECK(c.dump_bad_dir == nullptr);
-		CHECK(!c.draw_stage); CHECK(!c.flush_ask); CHECK(!c.slice_drain); } // KEEL_CP_DRAW_STAGE, KEEL_CP_FLUSH_ASK, KEEL_CP_SLICE_DRAIN: off unless asked for
+		CHECK(!c.draw_stage); CHECK(!c.flush_ask); CHECK(!c.slice_drain); CHECK(!c.frame_tick); } // KEEL_CP_DRAW_STAGE, KEEL_CP_FLUSH_ASK, KEEL_CP_SLICE_DRAIN, KEEL_CP_FRAME_TICK: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_SLICE_DRAIN", "1"}}; Config c = With(kv, 2); CHECK(c.slice_drain); CHECK(!c.flush_ask); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_SLICE_DRAIN", "0"}}; Config c = With(kv, 2); CHECK(!c.slice_drain); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.flip_hooks); } // KEEL_CP_FLIP_HOOKS: a bug fix, on by default
@@ -32,6 +32,7 @@ int main() {
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"NPS5_PSM_LABELS", "split"}}; Config c = With(kv, 2); CHECK(c.stream_labels && !c.labels_auto); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wait_now); } // KEEL_CP_WAIT_NOW: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAIT_NOW", "1"}}; Config c = With(kv, 2); CHECK(c.wait_now); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FRAME_TICK", "1"}}; Config c = With(kv, 2); CHECK(c.frame_tick); CHECK(!c.flush_ask); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLUSH_ASK", "1"}}; Config c = With(kv, 2); CHECK(c.flush_ask); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "1"}}; Config c = With(kv, 2); CHECK(c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "0"}}; Config c = With(kv, 2); CHECK(!c.draw_stage); }
