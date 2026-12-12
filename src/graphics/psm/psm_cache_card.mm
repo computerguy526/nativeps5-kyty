@@ -192,14 +192,19 @@ void Tick() {
 	preparing             = preparing && (gave_up == 0 || notice);
 	bool       picture    = GetCounters().presents.load(std::memory_order_relaxed) != 0;
 	const bool waits      = c.rule.Tick(Jobs::TheWaits().TotalNs()) && !preparing;
-	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, then 20 s of it behind the game for the box.
+	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, 3 s of none (the card goes: builds after it
+	// are play's, the box), then 20 s of it behind the game for the box.
 	static const bool demo = std::getenv("NPS5_PSM_CARD_DEMO") != nullptr;
 	static uint64_t   demo_start = 0; // the first real picture: the clock of the other checks' words
 	if (demo && demo_start == 0 && picture) {
 		demo_start = now_ms;
 	}
-	if (demo && demo_start != 0 && now_ms - demo_start < 40000) {
-		const uint64_t t = now_ms - demo_start;
+	if (demo && demo_start != 0 && now_ms - demo_start >= 20000 && now_ms - demo_start < 23000) {
+		first = all = Eta::Work {};
+		running = preparing = false;
+		done = total = 0;
+	} else if (demo && demo_start != 0 && now_ms - demo_start < 43000) {
+		const uint64_t t = now_ms - demo_start < 20000 ? now_ms - demo_start : now_ms - demo_start - 3000;
 		const double   part = double(t % 20000) / 20000.0;
 		const auto     fill = [part](Eta::Work& w) {
             w = {static_cast<uint64_t>(300 * part), 300, static_cast<uint64_t>(100 * part), 100, static_cast<uint64_t>(30 * part), 30};
