@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::Psm::ScalerMemo {
 
@@ -140,6 +141,68 @@ private:
 	std::optional<H>        held_;
 	uint64_t                hits_ = 0, misses_ = 0, waits_ = 0;
 };
+
+// NPS5_PSM_SCALER_ALSO=<w>x<h>[,<w>x<h>...] (default off): the input sizes a game switches between while it runs
+// (ASTRO's automatic 720p/540p render scale: 1280x720,960x540). A temporal scaler's key holds its input size, so the
+// first frame at the other size made a scaler in the frame (50-450 ms), and the one of the size left behind was
+// freed after 600 idle calls, to be made again at the next switch. With the word, once a scaler of a listed size is
+// made, one of every other listed size (all else the same) is made ahead by the helper thread, and scalers of listed
+// sizes are kept (one more scaler's memory, ~115-140 MiB at 2432x1368 output).
+using Size = std::pair<uint32_t, uint32_t>;
+
+// The sizes of the word, in order, without repeats; empty for no word or a word with anything wrong in it (the word
+// is all or nothing: a typo never keeps scalers by half).
+[[nodiscard]] inline std::vector<Size> ParseAlso(const char* text) {
+	std::vector<Size> out;
+	if (text == nullptr || *text == 0) return out;
+	std::string word(text);
+	size_t      at = 0;
+	while (at <= word.size()) {
+		const size_t      comma = word.find(',', at);
+		const std::string item  = word.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+		const size_t      x     = item.find('x');
+		if (x == std::string::npos || x == 0 || x + 1 >= item.size() || item.size() > 11) return {};
+		uint32_t wh[2] = {0, 0};
+		for (int part = 0; part < 2; part++) {
+			const std::string digits = part == 0 ? item.substr(0, x) : item.substr(x + 1);
+			for (const char c: digits) {
+				if (c < '0' || c > '9') return {};
+			}
+			wh[part] = static_cast<uint32_t>(std::stoul(digits));
+			if (wh[part] < 16 || wh[part] > 16384) return {};
+		}
+		const Size size {wh[0], wh[1]};
+		bool       seen = false;
+		for (const auto& s: out) seen = seen || s == size;
+		if (!seen) out.push_back(size);
+		if (comma == std::string::npos) break;
+		at = comma + 1;
+	}
+	return out;
+}
+
+// A key's input size is one of the word's: its scaler is kept.
+[[nodiscard]] inline bool Kept(const Key& key, const std::vector<Size>& also) {
+	for (const auto& s: also) {
+		if (key[5] == s.first && key[6] == s.second) return true;
+	}
+	return false;
+}
+
+// The keys to make ahead once `made` is made: the other listed sizes with everything else of `made` (none when `made`
+// is not of a listed size, and none that would not be a sane key, e.g. an input wider than the output).
+[[nodiscard]] inline std::vector<Key> AlsoKeys(const Key& made, const std::vector<Size>& also) {
+	std::vector<Key> out;
+	if (!Kept(made, also)) return out;
+	for (const auto& s: also) {
+		if (made[5] == s.first && made[6] == s.second) continue;
+		Key k = made;
+		k[5]  = s.first;
+		k[6]  = s.second;
+		if (Sane(k)) out.push_back(k);
+	}
+	return out;
+}
 
 // Writes the memo through a temporary file (a reader never sees a half-written one). False: could not.
 inline bool Save(const std::string& path, const Key& key) {

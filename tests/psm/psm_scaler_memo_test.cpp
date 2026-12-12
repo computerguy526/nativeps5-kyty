@@ -104,3 +104,45 @@ PSM_TEST(pool_take_waits_for_the_helper) {
 	helper.join();
 }
 PSM_TEST_MAIN()
+
+// NPS5_PSM_SCALER_ALSO (speedfill): sizes, kept keys, keys made ahead.
+PSM_TEST(also_word_parses_all_or_nothing) {
+	const auto two = ParseAlso("1280x720,960x540");
+	PSM_CHECK(two.size() == 2 && two[0] == Size(1280, 720) && two[1] == Size(960, 540));
+	PSM_CHECK(ParseAlso("1280x720,1280x720").size() == 1); // a repeat counts once
+	PSM_CHECK(ParseAlso(nullptr).empty());
+	PSM_CHECK(ParseAlso("").empty());
+	PSM_CHECK(ParseAlso("1280x720,").empty());   // an empty item
+	PSM_CHECK(ParseAlso("1280x720,960").empty()); // no x
+	PSM_CHECK(ParseAlso("1280x720,x540").empty());
+	PSM_CHECK(ParseAlso("1280x720,96ax540").empty());
+	PSM_CHECK(ParseAlso("8x8").empty());          // under 16
+	PSM_CHECK(ParseAlso("99999x540").empty());    // over 16384
+	PSM_CHECK(ParseAlso("-960x540").empty());
+}
+
+PSM_TEST(also_keys_and_kept) {
+	const auto also = ParseAlso("1280x720,960x540");
+	PSM_CHECK(Kept(Astro, also));
+	PSM_CHECK(!Kept(Astro, {}));
+	const auto ahead = AlsoKeys(Astro, also);
+	PSM_CHECK(ahead.size() == 1);
+	Key low = Astro;
+	low[5]  = 960;
+	low[6]  = 540;
+	PSM_CHECK(ahead[0] == low && Kept(low, also));
+	const auto back = AlsoKeys(low, also); // a session that starts low makes the high one ahead
+	PSM_CHECK(back.size() == 1 && back[0] == Astro);
+	Key other = Astro;
+	other[5]  = 1920;
+	other[6]  = 1080;
+	PSM_CHECK(!Kept(other, also) && AlsoKeys(other, also).empty()); // not a listed size: nothing ahead
+	Key small = Astro;
+	small[7]  = 1000;
+	small[8]  = 600; // output smaller than 1280x720: only sane keys come ahead
+	Key small_low = small;
+	small_low[5] = 960;
+	small_low[6] = 540;
+	PSM_CHECK(AlsoKeys(small_low, also).empty());
+	PSM_CHECK(AlsoKeys(Astro, ParseAlso("1280x720")).empty()); // only its own size
+}

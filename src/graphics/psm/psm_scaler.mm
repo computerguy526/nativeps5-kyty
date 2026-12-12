@@ -70,6 +70,7 @@ struct Prewarmed {
 struct Prewarm {
 	bool                         on = false;
 	std::string                  path;
+	std::vector<ScalerMemo::Size> also; // NPS5_PSM_SCALER_ALSO (psm_scaler_memo.h)
 	ScalerMemo::Pool<Prewarmed>  pool;
 };
 Prewarm& W() {
@@ -107,6 +108,12 @@ ScalerMemo::Key MemoKey(const std::array<NSUInteger, 11>& k) {
 void StartPrewarm(id<MTLDevice> device) {
 	auto& w = W();
 	w.on    = EnvInt("NPS5_PSM_SCALER_PREWARM", 0) != 0;
+	if (const char* a = std::getenv("NPS5_PSM_SCALER_ALSO"); a != nullptr && *a != 0) {
+		w.also = ScalerMemo::ParseAlso(a);
+		PSM_LOG("metalfx: NPS5_PSM_SCALER_ALSO=%s: %s", a,
+		        w.also.empty() ? "not understood (want <w>x<h>[,<w>x<h>...]): off"
+		                       : "scalers of these input sizes are made ahead and kept");
+	}
 	if (!w.on) return;
 	if (const char* p = std::getenv("NPS5_PSM_SCALER_MEMO"); p != nullptr && *p != 0) {
 		w.path = p;
@@ -138,6 +145,37 @@ void StartPrewarm(id<MTLDevice> device) {
 		        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
 		        ok && !kept ? " (the session asked for another: dropped)" : "");
 	}).detach();
+}
+
+// NPS5_PSM_SCALER_ALSO: a scaler of a listed size is there; the other listed sizes are made by a helper thread (one at
+// a time: the pool holds one), unless one is there already.
+bool HaveTemporal(const std::array<NSUInteger, 11>& key);
+void PrewarmAlso(id<MTLDevice> device, const std::array<NSUInteger, 11>& made) {
+	auto& w = W();
+	if (w.also.empty()) return;
+	for (const auto& memo: ScalerMemo::AlsoKeys(MemoKey(made), w.also)) {
+		std::array<NSUInteger, 11> k {};
+		for (size_t i = 0; i < k.size(); i++) k[i] = static_cast<NSUInteger>(memo[i]);
+		if (HaveTemporal(k) || !w.pool.Begin(memo)) continue;
+		std::thread([device, k] {
+			pthread_setname_np("psm scaler also");
+			const uint64_t start  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			const uint64_t before = device.currentAllocatedSize;
+			Prewarmed      made_ahead;
+			@autoreleasepool {
+				made_ahead.scaler = MakeTemporal(device, k);
+			}
+			const uint64_t after = device.currentAllocatedSize;
+			made_ahead.bytes     = made_ahead.scaler != nil && after > before ? after - before : 0;
+			const bool ok        = made_ahead.scaler != nil;
+			const bool kept      = W().pool.Finish(ok ? std::optional<Prewarmed>(made_ahead) : std::nullopt);
+			PSM_LOG("metalfx: also %s a temporal scaler %lux%lu -> %lux%lu off the frame in %.1f ms%s",
+			        ok ? "made" : "COULD NOT make", (unsigned long)k[5], (unsigned long)k[6], (unsigned long)k[7],
+			        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
+			        ok && !kept ? " (the session asked for another: dropped)" : "");
+		}).detach();
+		return; // the pool holds one: the next listed size after this one is taken
+	}
 }
 
 // The kernel of host_gpu/shaders/gpu_cas_sharpen.comp (its CPU reference: sharpenLogic.h CasTexel).
@@ -286,8 +324,9 @@ bool FullReady() {
 void Sweep() {
 	auto& s = S();
 	std::erase_if(s.entries, [&](const Entry& e) {
-		if (s.calls - e.last_use <= IdleCalls) {
-			return false;
+		if (s.calls - e.last_use <= IdleCalls ||
+		    (e.key[0] == 1 && e.temporal != nil && ScalerMemo::Kept(MemoKey(e.key), W().also))) {
+			return false; // NPS5_PSM_SCALER_ALSO: kept
 		}
 		s.stats.bytes -= e.bytes;
 		return true;
@@ -301,6 +340,13 @@ void Sweep() {
 	});
 	s.stats.scalers  = static_cast<uint32_t>(s.entries.size());
 	s.stats.textures = static_cast<uint32_t>(s.scratch.size());
+}
+
+bool HaveTemporal(const std::array<NSUInteger, 11>& key) {
+	for (const auto& e: S().entries) {
+		if (e.key == key && e.temporal != nil) return true;
+	}
+	return false;
 }
 
 Entry* Find(const std::array<NSUInteger, 11>& key) {
@@ -518,7 +564,7 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 		auto&          w      = W();
 		uint64_t       ahead  = 0;
 		bool           taken  = false;
-		if (w.on) {
+		if (w.on || !w.also.empty()) {
 			if (auto made = w.pool.Take(MemoKey(e->key)); made.has_value() && made->scaler != nil) {
 				e->temporal = made->scaler;
 				ahead       = made->bytes;
@@ -539,6 +585,9 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 		if (taken) {
 			e->bytes = ahead;
 			s.stats.bytes += ahead;
+		}
+		if (e->temporal != nil) {
+			PrewarmAlso(s.device, e->key);
 		}
 	}
 	auto scaler = e->temporal;
