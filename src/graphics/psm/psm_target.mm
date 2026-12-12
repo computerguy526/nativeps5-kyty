@@ -579,8 +579,28 @@ void NoteMissedClear(uint64_t base, uint32_t kind, uint32_t word) {
 	        static_cast<unsigned long long>(base), kind, word, ClearLogImages(base).c_str());
 }
 
+const char* KindName(MetaKind kind) {
+	return kind == MetaKind::Htile ? "HTILE" : kind == MetaKind::Dcc ? "DCC" : kind == MetaKind::Cmask ? "CMASK" : "?";
+}
+
+unsigned long long Presents() {
+	return static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed));
+}
+
 // Applies a write to one range; true when it changed the range's state.
 void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
+	const uint64_t armed_before = range.armed;
+	struct Said {
+		uint64_t base; const MetaRange& range; const Fill& fill; const uint64_t& before;
+		~Said() {
+			if (SurfLogHits(base, range.size)) [[unlikely]] {
+				PSM_LOG("surf p%llu meta fill 0x%llx %s+0x%llx slices %u%s: write 0x%llx+0x%llx word %d %08x, armed %llx -> %llx",
+				        Presents(), (unsigned long long)base, KindName(range.kind), (unsigned long long)range.size, range.slices,
+				        range.target ? " target" : "", (unsigned long long)fill.address, (unsigned long long)fill.size,
+				        fill.word_known ? 1 : 0, fill.word, (unsigned long long)before, (unsigned long long)range.armed);
+			}
+		}
+	} said {base, range, fill, armed_before};
 	const uint32_t slices = std::clamp(range.slices, 1u, 64u);
 	const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
 	uint64_t       bits   = 0;
@@ -819,6 +839,10 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	HtileTracker().Written(address, size);
 	Fill fill {address, size, word_known, word};
 	const Fill told = fill;
+	if (SurfLogHits(address, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu metadata write 0x%llx+0x%llx word %d %08x", Presents(), (unsigned long long)address,
+		        (unsigned long long)size, word_known ? 1 : 0, word);
+	}
 	if (DumpBusy()) [[unlikely]] {
 		PSM_LOG("cslog metadata write 0x%llx+0x%llx word %d %08x meta %d", static_cast<unsigned long long>(address),
 		        static_cast<unsigned long long>(size), word_known ? 1 : 0, word, IsMetadataRange(address, size) ? 1 : 0);
@@ -1084,6 +1108,10 @@ void SurfaceBytes(uint64_t width, uint64_t height, uint64_t depth, uint32_t byte
 }
 
 void ArmSurfaceFill(uint64_t base, uint64_t size, uint32_t word) {
+	if (SurfLogHits(base, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu surface fill ARMED 0x%llx+0x%llx word %08x", Presents(), (unsigned long long)base,
+		        (unsigned long long)size, word);
+	}
 	g_surface_fills[base] = {size, word, FrameNumber()};
 	g_counters.fills_armed++;
 }
@@ -1161,6 +1189,11 @@ bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t
 	}
 	const auto fill = it->second;
 	g_surface_fills.erase(it);
+	if (SurfLogHits(surface.address, fill.size)) [[unlikely]] {
+		PSM_LOG("surf p%llu surface fill TAKEN by a pass 0x%llx %ux%u pf %u word %08x armed at p%llu", Presents(),
+		        (unsigned long long)surface.address, surface.width, surface.height, pixel_format, fill.word,
+		        (unsigned long long)fill.frame);
+	}
 	uint64_t least = 0;
 	uint64_t most  = 0;
 	SurfaceBytes(surface.width, surface.height, surface.depth, FillBytes(pixel_format),
@@ -1218,6 +1251,22 @@ bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	return true;
 }
 
+void SurfLogMeta(const char* why, uint64_t address, uint64_t size) {
+	for (const auto& [base, range]: g_meta) {
+		if (base < address + size && address < base + range.size) {
+			PSM_LOG("  %s: metadata 0x%llx %s+0x%llx slices %u%s armed %llx word %d %08x", why, (unsigned long long)base,
+			        KindName(range.kind), (unsigned long long)range.size, range.slices, range.target ? " target" : "",
+			        (unsigned long long)range.armed, range.word_known ? 1 : 0, range.word);
+		}
+	}
+	for (const auto& [base, fill]: g_surface_fills) {
+		if (base < address + size && address < base + fill.size) {
+			PSM_LOG("  %s: surface fill pending 0x%llx+0x%llx word %08x armed p%llu", why, (unsigned long long)base,
+			        (unsigned long long)fill.size, fill.word, (unsigned long long)fill.frame);
+		}
+	}
+}
+
 void MaterializeSurfaceFill(id<MTLTexture> base) {
 	if (g_surface_fills.empty() || base == nil) {
 		return;
@@ -1229,6 +1278,10 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 		const auto address = it->first;
 		const auto fill    = it->second;
 		g_surface_fills.erase(it);
+		if (SurfLogHits(address, fill.size)) [[unlikely]] {
+			PSM_LOG("surf p%llu surface fill MADE (sampled) 0x%llx word %08x armed at p%llu", Presents(),
+			        (unsigned long long)address, fill.word, (unsigned long long)fill.frame);
+		}
 		double     value[4];
 		const auto format = static_cast<uint32_t>(base.pixelFormat);
 		if (FrameNumber() - fill.frame > 2 || !DecodeFillWord(format, fill.word, value)) {
@@ -1305,6 +1358,10 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 	auto& range = g_meta.find(meta.address)->second;
 	word_known  = range.word_known;
 	word        = range.word;
+	if (SurfLogHits(meta.address, range.size)) [[unlikely]] {
+		PSM_LOG("surf p%llu meta clear TAKEN 0x%llx %s layers %u+%u word %d %08x", Presents(), (unsigned long long)meta.address,
+		        KindName(range.kind), base_layer, layer_count, word_known ? 1 : 0, word);
+	}
 	range.armed &= ~(SliceBits(layer_count) << base_layer);
 	if (range.armed == 0) {
 		g_armed--;
