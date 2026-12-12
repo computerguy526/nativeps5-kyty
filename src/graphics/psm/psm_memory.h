@@ -199,7 +199,8 @@ std::string DescribeAddress(uint64_t value);
 // `mb_per_frame` MB at each flip and `cap_mb` MB in all, while the game loads (their pages already
 // touched), so the draw that needs them finds them. The file is written again at exit and every few
 // minutes (earlier ranges stay). Default off. A null or empty path turns it off.
-void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb);
+// `budget_us`: the longest a flip looks through the list (NPS5_PSM_PREMAP_US, 1500 in a game; 0: no limit).
+void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb, uint64_t budget_us = 0);
 
 // --- guest range -> buffer ----------------------------------------------------------------------
 // One contiguous buffer holding [address, +size). A range running past its mapping is clamped

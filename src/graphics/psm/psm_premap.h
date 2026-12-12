@@ -83,6 +83,17 @@ inline std::string Format(const std::vector<Range>& v) {
 	return out;
 }
 
+// One flip's share of the work: at most `bytes` of windows made and, when `ns` is not 0, at most that long looking
+// (a piece the game has not touched costs a walk over its pages every time it is asked; dozens of them a flip were
+// 10-17 ms of every frame after a level's start). The first piece of a flip is always looked at.
+struct StepBudget {
+	uint64_t bytes = 0, ns = 0;
+	[[nodiscard]] constexpr bool More(uint32_t pieces_done, uint64_t spent_bytes, uint64_t elapsed_ns) const {
+		if (spent_bytes >= bytes) return false;
+		return pieces_done == 0 || ns == 0 || elapsed_ns < ns;
+	}
+};
+
 // Pieces of at most `piece` bytes (not crossing a multiple of it), handed out front to back. A piece the
 // caller could not use yet goes back with Defer: it comes round again, up to `max_attempts` times.
 class Queue {

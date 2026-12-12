@@ -398,6 +398,7 @@ std::vector<Premap::Range>   g_premap_known; // loaded from the file (earlier se
 std::string                  g_premap_path;
 uint64_t                     g_premap_per_frame = 0; // bytes a flip (0: off)
 uint64_t                     g_premap_cap       = 0; // bytes in all
+uint64_t                     g_premap_budget_ns = 0; // the longest a flip looks through the list (0: no limit)
 uint64_t                     g_premap_made      = 0;
 uint64_t                     g_premap_save_changes = 0; // g_window_changes at the last save
 uint64_t                     g_premap_save_frame   = 0;
@@ -1306,7 +1307,7 @@ void SetBatchPublish(bool on) {
 	g_batch_publish = on;
 }
 
-void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb) {
+void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb, uint64_t budget_us) {
 	const Guard lock(g_win_lock);
 	g_premap_queue.Clear();
 	g_premap_known.clear();
@@ -1317,6 +1318,7 @@ void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb) {
 	g_premap_path      = path;
 	g_premap_per_frame = mb_per_frame << 20u;
 	g_premap_cap       = cap_mb << 20u;
+	g_premap_budget_ns = budget_us * 1000u;
 	g_premap_save_frame = g_frame;
 	if (FILE* f = std::fopen(path, "r"); f != nullptr) {
 		std::string text;
@@ -1341,7 +1343,10 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g_quick_resolve.store(EnvOn("NPS5_PSM_QUICK_RESOLVE", false), std::memory_order_relaxed);
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
 	if (const char* v = std::getenv("NPS5_PSM_PREMAP"); v != nullptr && *v != 0) {
-		SetPremap(v, EnvMb("NPS5_PSM_PREMAP_MB", 48), EnvMb("NPS5_PSM_PREMAP_CAP_MB", 3072));
+		// (EnvMb gives bytes; SetPremap takes MB: psm-hitch4 passed the bytes on, so neither limit held in a game.)
+		const char* us = std::getenv("NPS5_PSM_PREMAP_US");
+		SetPremap(v, EnvMb("NPS5_PSM_PREMAP_MB", 48) >> 20u, EnvMb("NPS5_PSM_PREMAP_CAP_MB", 3072) >> 20u,
+		          us != nullptr && *us != 0 ? std::strtoull(us, nullptr, 0) : 1500);
 	}
 	if (g_bda_eager) g_resident_frames = 0; // it maps memory on suspicion: idle says nothing
 	g_touched    = EnvOn("NPS5_PSM_TOUCHED", false);
@@ -1670,7 +1675,9 @@ void PremapStep() {
 	if (g_premap_per_frame == 0 || g_premap_queue.Pending() == 0) return;
 	uint64_t spent = 0;
 	Premap::Range r;
-	for (uint32_t n = 0; n < PremapScan && spent < g_premap_per_frame && g_premap_queue.Pop(r); n++) {
+	const Premap::StepBudget budget {g_premap_per_frame, g_premap_budget_ns};
+	const uint64_t           start = NowNs();
+	for (uint32_t n = 0; n < PremapScan && budget.More(n, spent, NowNs() - start) && g_premap_queue.Pop(r); n++) {
 		uint64_t base = 0, end = 0;
 		if (!FindRun(r.lo, base, end)) {
 			(void)g_premap_queue.Defer(r); // not mapped (yet)

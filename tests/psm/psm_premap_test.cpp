@@ -77,4 +77,17 @@ PSM_TEST(queue_load_replaces_and_zero_piece_is_empty) {
 	PSM_CHECK(q.Pending() == 0);
 }
 
+PSM_TEST(step_budget_stops_on_bytes_or_time_after_the_first_piece) {
+	constexpr StepBudget b {48u << 20u, 1'500'000};
+	PSM_CHECK(b.More(0, 0, 0));
+	PSM_CHECK(b.More(0, 0, 9'000'000));         // the first piece of a flip, however late
+	PSM_CHECK(b.More(3, 1u << 20u, 1'000'000)); // inside both
+	PSM_CHECK(!b.More(3, 1u << 20u, 1'500'000)); // time is up
+	PSM_CHECK(!b.More(1, 48u << 20u, 10));       // bytes are up
+	PSM_CHECK(!b.More(0, 48u << 20u, 0));
+	constexpr StepBudget unlimited {16u << 20u, 0}; // no time limit (psm-hitch4's way)
+	PSM_CHECK(unlimited.More(60, 0, 90'000'000));
+	PSM_CHECK(!(StepBudget {}).More(0, 0, 0)); // off
+}
+
 PSM_TEST_MAIN()
