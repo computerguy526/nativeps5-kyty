@@ -8,6 +8,7 @@
 // psm-src: src/graphics/psm/psm_compute.mm
 // psm-src: src/graphics/psm/psm_cache.cpp
 // psm-src: src/graphics/psm/psm_cache_run.cpp
+// psm-src: src/common/flightRec.cpp
 // psm-flags: -DXXH_INLINE_ALL
 
 #include "graphics/guest_gpu/hardwareContext.h"

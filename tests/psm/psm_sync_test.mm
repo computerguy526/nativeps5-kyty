@@ -2,6 +2,7 @@
 // chain on a real device. The device, memory and pass packages are small stand-ins; all data is
 // generated.
 // psm-src: src/graphics/psm/psm_sync.mm
+// psm-src: src/common/flightRec.cpp
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"

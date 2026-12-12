@@ -4,6 +4,7 @@
 // psm-src: src/graphics/psm/psm_pass.mm
 // psm-src: src/graphics/psm/psm_format.cpp
 // psm-src: src/graphics/guest_gpu/gpu_format.cpp
+// psm-src: src/common/flightRec.cpp
 #include "psm_test.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"

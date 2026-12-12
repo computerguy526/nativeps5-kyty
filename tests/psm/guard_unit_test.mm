@@ -1,4 +1,5 @@
 // psm-src: src/graphics/psm/psm_guard.mm
+// psm-src: src/common/flightRec.cpp
 // psmetal guard unit tests: no GPU, synthetic clock. guard_unit_test <scratch dir>
 // Build: clang++ -std=c++20 -fobjc-arc -I src src/graphics/psm/psm_guard.mm tests/psm/guard_unit_test.mm
 //        -framework Metal -framework Foundation -o guard_unit_test
