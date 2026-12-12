@@ -407,6 +407,11 @@ void DumpFrame(id<MTLTexture> source) {
 	const bool captured = CaptureOn() && capture.FrameDue(g.presents);
 	const bool last     = CaptureOn() && capture.LastFrame(g.presents);
 	if (CaptureOn()) {
+		// NPS5_PSM_CAPTURE_AT=<present> (tests): as if '=' had been pressed after that present.
+		static const int64_t press_at = EnvInt("NPS5_PSM_CAPTURE_AT", 0);
+		if (press_at > 0 && g.presents == static_cast<uint64_t>(press_at)) {
+			CaptureKeyPresses().fetch_add(1, std::memory_order_relaxed);
+		}
 		capture.AfterPresent(g.presents, CaptureKeyPresses().load(std::memory_order_relaxed));
 		if (capture.FrameDue(g.presents + 1) && !captured && !last) {
 			PSM_LOG("capture %d: the next %d frames and the passes of the first ones go to %s", capture.Number(),
