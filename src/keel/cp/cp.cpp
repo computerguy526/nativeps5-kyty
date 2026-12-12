@@ -149,8 +149,12 @@ void Shutdown() {
 	if (st->renderer != nullptr && st->renderer->disconnect != nullptr) st->renderer->disconnect();
 	// Not freed: label completions, deferred writes and EOP interrupts the renderer still holds (defer_priority) point at Back,
 	// EngineCore and the ports, and the renderer runs them when it shuts down after us (agc Shutdown -> ShutdownGpu) or when a
-	// late tick completes. Freeing here was a use-after-free at exit: the State is left to the process (one per Start).
-	(void)st;
+	// late tick completes. Freeing here was a use-after-free at exit: the State is kept (reachable, one per Start).
+	static std::atomic<State*> g_retired[8] {};
+	for (auto& slot : g_retired) {
+		State* none = nullptr;
+		if (slot.compare_exchange_strong(none, st)) return;
+	}
 }
 bool Running() noexcept { return g_state.load(std::memory_order_acquire) != nullptr; }
 
