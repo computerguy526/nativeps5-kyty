@@ -161,6 +161,10 @@ void NoteSmallFill(uint64_t address, uint64_t size, uint32_t word);
 // The word of the newest one that touches the range. False: none does, or it does not cover it.
 [[nodiscard]] bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word);
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word);
+// A masked copy (psm_maskcopy.h) to [address, +size) is recorded, element i from 32-bit element i & mask at source: each piece
+// of metadata in it gets the word that the source holds for it (mixed: no clear). A piece whose source is not one run, or
+// cannot be read, keeps its state. Returns the pieces noted.
+uint32_t NoteMetadataCopy(uint64_t address, uint64_t size, uint64_t source, uint32_t mask);
 // psmsync: a dispatch or DMA proven to write `word` to every dword of [address, +size) is about to
 // run. A live surface whose memory it covers is cleared instead (its next pass loads with Clear;
 // anything that samples it before gets the clear first, through NoteSampled). True: the range is

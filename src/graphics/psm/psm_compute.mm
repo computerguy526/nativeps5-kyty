@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_loops.h"
+#include "graphics/psm/psm_maskcopy.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
@@ -347,6 +348,51 @@ bool ResolveBufferFill(const ShaderComputeInputInfo& input, const uint32_t group
 	address = descriptor.Base48();
 	word    = fill.value;
 	return true;
+}
+
+// NPS5_PSM_META_MASKCOPY (psm_maskcopy.h): a dispatch of a masked-copy kernel whose source words are all one word, over
+// all of its destination, is a fill with that word - of an image's memory too (its next pass clears, ConsumeSurfaceFill).
+// The source is the game's own memory; one that the GPU still writes is not read.
+bool ResolveMaskCopyFill(const Program& program, const ShaderComputeInputInfo& input, uint64_t& address, uint64_t& size,
+                         uint32_t& word) {
+	const auto& rules = MaskCopy::EnvRules();
+	if (rules.empty()) {
+		return false;
+	}
+	const auto& info      = program.info.info;
+	const auto& resources = *input.stage.resources;
+	for (const auto& rule: rules) {
+		if (rule.hash != program.info.shader_hash || rule.dst >= info.buffers.size() || rule.src >= info.buffers.size() ||
+		    resources.buffers.size() != info.buffers.size() || !info.buffers[rule.dst].written || info.buffers[rule.dst].read ||
+		    info.buffers[rule.src].written) {
+			continue;
+		}
+		ShaderBufferResource dst, src;
+		std::copy_n(resources.buffers[rule.dst].dwords.begin(), 4, dst.fields);
+		std::copy_n(resources.buffers[rule.src].dwords.begin(), 4, src.fields);
+		const uint64_t bytes = dst.GetSize();
+		const auto     w     = MaskCopy::Decide(rule, resources.flattened_srt, bytes / 4u, 0);
+		if (!w.known || dst.Base48() == 0 || (dst.Base48() & 3u) != 0 || src.Base48() == 0 || w.bytes < 256 || w.bytes != (bytes & ~uint64_t {3})) {
+			return false;
+		}
+		const uint64_t n = w.fill ? 1 : MaskCopy::SourceWords(w.mask, w.bytes / 4u);
+		uint32_t       words[64];
+		if (n == 0 || n > std::size(words) || Sync::GpuWritePending(src.Base48(), n * 4u) || !Memory::Read(src.Base48(), words, n * 4u) ||
+		    !MaskCopy::UniformWord({words, static_cast<size_t>(n)}, word)) {
+			return false;
+		}
+		address = dst.Base48();
+		size    = w.bytes;
+		static const int64_t lines = EnvInt("NPS5_PSM_META_MASKCOPY_LOG", 0);
+		if (static int64_t logged = 0; logged < lines) {
+			logged++;
+			PSM_LOG("metadata maskcopy: cs %016llx is a fill of 0x%llx+0x%llx with %08x (mask %08x)",
+			        static_cast<unsigned long long>(rule.hash), static_cast<unsigned long long>(address),
+			        static_cast<unsigned long long>(size), word, w.mask);
+		}
+		return true;
+	}
+	return false;
 }
 
 // The game's own fill kernels, which the recompiler does not prove: one written buffer, no images,
@@ -896,7 +942,8 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	                                                       fill_address, fill_size, fill_word) ||
 	                                (!thread_dimensions &&
 	                                 ResolvePatternFill(*program, input, counts, fill_address,
-	                                                    fill_size, fill_word)));
+	                                                    fill_size, fill_word)) ||
+	                                ResolveMaskCopyFill(*program, input, fill_address, fill_size, fill_word));
 	LogLarge(*program, input, counts, fill, fill_address, fill_size, fill_word);
 	if (fill) {
 		NoteSmallFill(fill_address, fill_size, fill_word);
