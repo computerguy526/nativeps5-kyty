@@ -355,6 +355,24 @@ int main() {
 		CHECK(FormatStats(st).find("skipped calls 5") != std::string::npos);
 	}
 
+	// ---- KEEL_REPLAY_NO_MAIN_QUEUE: the host info the library sees has no main-queue flag ----
+	{
+		auto  real = Fake::Api();
+		Options opt;
+		opt.dump_budget = 0;
+		const KytyGpuApi* api = WrapApi(&real, opt, g_test_slots, 3);
+		Reader in;
+		CHECK(in.LoadMemory(A));
+		setenv("KEEL_REPLAY_NO_MAIN_QUEUE", "1", 1);
+		ReplayStats st;
+		const int rc = Replay(in, api, {}, &st);
+		unsetenv("KEEL_REPLAY_NO_MAIN_QUEUE");
+		std::vector<uint8_t> B = ActiveRecorder()->MemoryData();
+		Unwrap();
+		CHECK(rc == 0 && st.mismatches == 0);
+		CHECK(B != A); // only the recorded host flags differ
+	}
+
 	// ---- a truncated capture replays its prefix and says so ----
 	{
 		std::vector<uint8_t> cut(A.begin(), A.begin() + A.size() * 6 / 10);

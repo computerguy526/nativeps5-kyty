@@ -228,6 +228,11 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 			rp.info.guest_hi          = c.U64();
 			rp.info.host_page_size    = c.U32();
 			rp.info.tracker_page_size = c.U32();
+			if (SkipAllCallsFromEnv(std::getenv("KEEL_REPLAY_NO_MAIN_QUEUE"))) {
+				// a library that runs a window loop on the host's main queue (the real keel_gpu) cannot
+				// start in a replay, which has no main queue: it takes its own renderer thread instead
+				rp.info.flags &= ~static_cast<uint32_t>(KYTY_GPU_HOST_MAIN_QUEUE);
+			}
 			(void)c.Str(); // recorded library build
 			const uint32_t n = c.U32();
 			for (uint32_t i = 0; i < n && !c.Bad(); ++i) {
