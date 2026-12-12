@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -92,6 +93,12 @@ bool PrepareProgress(uint64_t& done, uint64_t& total);
 // The same by kind (shaders, pipelines, kernels), for the card's bar and the time left: what the first draw waits for, and
 // everything that is queued (running: something is still built).
 bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all);
+
+// What a second start on this Mac finds on disk (said once a prepare is done): our cache folder and Metal's own cache of
+// this app, which keeps every library and pipeline built (a warm prepare of a whole list takes seconds). Metal's is
+// <user cache folder>/<bundle id>/com.apple.metal; empty: not known (no bundle id). Bytes of all files under a folder, 0: none.
+[[nodiscard]] std::filesystem::path MetalCacheFolder(const std::string& user_cache, const std::string& bundle);
+[[nodiscard]] uint64_t              FolderBytes(const std::filesystem::path& folder);
 
 // The card over the game's window (psm_cache_card.mm): "PREPARING SHADERS" while that runs,
 // "COMPILING SHADERS" while the game waits for builds.

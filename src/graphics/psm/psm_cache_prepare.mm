@@ -291,11 +291,14 @@ void SayTimes() {
 }
 
 void PrintDone(const char* what, size_t built, size_t total) {
-	auto& s = S();
-	std::fprintf(stderr,
-	             "[psm] cache: prepared %zu of %zu %s in %.2f s, %llu pipelines from the archive; process memory %+lld MB meanwhile\n",
-	             built, total, what, static_cast<double>(ElapsedNs()) / 1e9,
-	             static_cast<unsigned long long>(GetPipelineCounters().archive_hits),
+	auto&      s = S();
+	const auto c = GetPipelineCounters();
+	char       archive[64] = "";
+	if (c.archive_open || c.archive_hits != 0) { // (NPS5_PSM_ARCHIVE; otherwise Metal's own cache serves the known ones)
+		std::snprintf(archive, sizeof(archive), ", %llu pipelines from the archive", static_cast<unsigned long long>(c.archive_hits));
+	}
+	std::fprintf(stderr, "[psm] cache: prepared %zu of %zu %s in %.2f s%s; process memory %+lld MB meanwhile\n", built, total, what,
+	             static_cast<double>(ElapsedNs()) / 1e9, archive,
 	             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
 	SayTimes();
 }
@@ -373,6 +376,20 @@ void Say() {
 	_exit(0);
 }
 
+// The disk that keeps a prepare for the next start: ours and Metal's.
+void SayDisk() {
+	@autoreleasepool {
+		char user[1024] = {};
+		(void)confstr(_CS_DARWIN_USER_CACHE_DIR, user, sizeof(user));
+		NSString*  bundle = NSBundle.mainBundle.bundleIdentifier;
+		const auto metal  = MetalCacheFolder(user, bundle != nil ? bundle.UTF8String : "");
+		const auto ours   = TitleFile("").parent_path();
+		std::fprintf(stderr, "[psm] cache: on disk for the next start: ours %llu MB, Metal's %s %llu MB\n",
+		             static_cast<unsigned long long>(FolderBytes(ours) >> 20u), metal.empty() ? "(no bundle id)" : metal.c_str(),
+		             static_cast<unsigned long long>(FolderBytes(metal) >> 20u));
+	}
+}
+
 // One less of all. The last: what only the preparing needed leaves memory.
 void Less() {
 	auto& s = S();
@@ -388,6 +405,7 @@ void Less() {
 	ReleasePipelineArchive();
 	if (const auto total = s.total.load(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
+		SayDisk();
 	}
 	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
 	NoteListPrepared();
@@ -664,6 +682,30 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	}
 	FirstLess();
 	Less();
+}
+
+std::filesystem::path MetalCacheFolder(const std::string& user_cache, const std::string& bundle) {
+	if (user_cache.empty() || bundle.empty() || bundle == "." || bundle == ".." || bundle.find('/') != std::string::npos) {
+		return {};
+	}
+	return std::filesystem::path(user_cache) / bundle / "com.apple.metal";
+}
+
+uint64_t FolderBytes(const std::filesystem::path& folder) {
+	std::error_code error;
+	uint64_t        bytes = 0;
+	if (folder.empty() || !std::filesystem::is_directory(folder, error)) {
+		return 0;
+	}
+	for (auto it = std::filesystem::recursive_directory_iterator(folder, std::filesystem::directory_options::skip_permission_denied, error);
+	     !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+		std::error_code ignored;
+		if (it->is_regular_file(ignored)) {
+			const auto size = it->file_size(ignored);
+			bytes += ignored ? 0 : size;
+		}
+	}
+	return bytes;
 }
 
 bool WaitPrepared(int64_t wait_ms) {

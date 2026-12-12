@@ -887,6 +887,24 @@ PSM_TEST(use_counts_and_order_are_kept) {
 	}
 }
 
+// What a second start finds on disk: Metal's cache folder of the app, and the bytes under a folder.
+PSM_TEST(the_disk_of_the_next_start_is_counted) {
+	PSM_CHECK(Cache::MetalCacheFolder("/c/", "com.x.y") == fs::path("/c/com.x.y/com.apple.metal"));
+	PSM_CHECK(Cache::MetalCacheFolder("/c", "").empty());   // (a tool without a bundle)
+	PSM_CHECK(Cache::MetalCacheFolder("", "com.x.y").empty());
+	PSM_CHECK(Cache::MetalCacheFolder("/c", "../x").empty() && Cache::MetalCacheFolder("/c", "..").empty()); // (never outside the cache folder)
+	const auto dir = fs::temp_directory_path() / ("psm-disk-" + std::to_string(getpid()));
+	fs::create_directories(dir / "a" / "b");
+	std::ofstream(dir / "one", std::ios::binary) << std::string(1000, 'x');
+	std::ofstream(dir / "a" / "b" / "two", std::ios::binary) << std::string(24, 'y');
+	PSM_CHECK(Cache::FolderBytes(dir) == 1024);
+	PSM_CHECK(Cache::FolderBytes(dir / "a") == 24);
+	PSM_CHECK(Cache::FolderBytes(dir / "none") == 0);
+	PSM_CHECK(Cache::FolderBytes({}) == 0);
+	PSM_CHECK(Cache::FolderBytes(dir / "one") == 0); // (a file is no folder)
+	fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--session") == 0) {
 		@autoreleasepool {
