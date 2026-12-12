@@ -199,6 +199,8 @@ void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 void NoteMemoryWritten(uint64_t, uint64_t) {}
 uint32_t NoteProvenFill(uint64_t, uint64_t, uint32_t) { return 0; }
 uint32_t NoteMetadataCopy(uint64_t, uint64_t, uint64_t, uint32_t) { return 0; }
+uint64_t MemoryNoteEpoch() { return 1; }
+uint64_t MemoryNoteChanges() { return 0; }
 void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;
@@ -348,6 +350,11 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
+int  WriteNoteOnce() noexcept { return 0; }
+bool ResolveLaps() noexcept { return false; }
+uint64_t BeginWriteNote() noexcept { return 1; }
+bool VersionsReadSince(uint64_t, uint64_t, uint64_t) noexcept { return true; }
+void CountResolve(ResolveCount, uint64_t) noexcept {}
 } // namespace Memory
 } // namespace Psm
 } // namespace Libs::Graphics

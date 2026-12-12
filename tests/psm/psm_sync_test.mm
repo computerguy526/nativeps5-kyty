@@ -38,6 +38,13 @@ struct Write {
 };
 std::vector<Write> g_writes;
 int                g_metadata = 0;
+// NPS5_PSM_WRITE_NOTE_ONCE stand-ins
+int      g_note_once      = 0;
+bool     g_versions_read  = false;
+uint64_t g_surface_epoch  = 1, g_surface_changes = 0;
+bool     g_notes_change   = false; // NoteMemoryWritten changes something each time (negative control)
+int      g_memory_notes   = 0;
+uint64_t g_counts[16]     = {};
 } // namespace
 
 void Unsupported(const char* what) {
@@ -115,7 +122,16 @@ void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
 void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
-void NoteMemoryWritten(uint64_t, uint64_t) {}
+void NoteMemoryWritten(uint64_t, uint64_t) {
+	g_memory_notes++;
+	g_surface_changes += g_notes_change ? 1u : 0u;
+}
+uint64_t MemoryNoteEpoch() {
+	return g_surface_epoch;
+}
+uint64_t MemoryNoteChanges() {
+	return g_surface_changes;
+}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;
 }
@@ -165,6 +181,22 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 }
 bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
+}
+int WriteNoteOnce() noexcept {
+	return g_note_once;
+}
+bool ResolveLaps() noexcept {
+	return false;
+}
+uint64_t BeginWriteNote() noexcept {
+	static uint64_t serial = 0;
+	return ++serial;
+}
+bool VersionsReadSince(uint64_t, uint64_t, uint64_t) noexcept {
+	return std::exchange(g_versions_read, false);
+}
+void CountResolve(ResolveCount what, uint64_t value) noexcept {
+	g_counts[size_t(what)] += value;
 }
 } // namespace Memory
 
@@ -554,6 +586,65 @@ PSM_TEST(label_fills_do_not_cut_a_pass) {
 	PSM_CHECK(g_render == nil);
 	Sync::WaitIdle();
 	PSM_EQ(*Word(1024 + 60), 9u);
+}
+
+// NPS5_PSM_WRITE_NOTE_ONCE: a range written again in the same tick and encoder is noted once, unless
+// page versions were read or surfaces changed in between; =2 notes it all the same and checks it.
+PSM_TEST(write_notes_once_per_tick_and_encoder) {
+	if (!Start()) {
+		return;
+	}
+	using RC = Memory::ResolveCount;
+	const auto notes = [](int once, auto&& between) {
+		g_note_once = once;
+		g_writes.clear();
+		g_memory_notes = 0;
+		(void)ComputeEncoder();
+		Sync::NoteGpuWrite(Base + 4096, 8192);
+		between();
+		Sync::NoteGpuWrite(Base + 4096, 8192);
+		const int marked = int(g_writes.size());
+		PSM_CHECK(g_memory_notes == marked);
+		(void)Commit("test");
+		return marked;
+	};
+	const auto nothing = [] {};
+	PSM_CHECK(notes(0, nothing) == 2); // off: as before
+	PSM_CHECK(notes(1, nothing) == 1); // on: the repeat is left out
+	PSM_CHECK(g_counts[size_t(RC::NoteRepeats)] == 1);
+	// Negative controls: each of these makes the repeat count again.
+	PSM_CHECK(notes(1, [] { g_versions_read = true; }) == 2);           // a version reader in between
+	PSM_CHECK(notes(1, [] { g_surface_epoch++; }) == 2);                // a surface changed
+	PSM_CHECK(notes(1, [] { (void)Commit("tick"); (void)ComputeEncoder(); }) == 2); // another tick
+	PSM_CHECK(notes(1, [] { EndEncoders(); (void)ComputeEncoder(); }) == 2);        // another encoder
+	// Another range (same base, smaller) is noted: only equal ranges are repeats.
+	g_note_once = 1;
+	g_writes.clear();
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base + 4096, 8192);
+	Sync::NoteGpuWrite(Base + 4096, 4096);
+	Sync::NoteGpuWrite(Base + 8192, 8192);
+	PSM_CHECK(g_writes.size() == 3);
+	(void)Commit("ranges");
+	// The first note of a tick is never left out: the same range in the next tick counts.
+	g_note_once = 1;
+	g_writes.clear();
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base, 256);
+	(void)Commit("a");
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base, 256);
+	PSM_CHECK(g_writes.size() == 2 && g_writes[0].tick != g_writes[1].tick);
+	(void)Commit("b");
+	// Shadow: noted twice, checked, nothing wrong; then a NoteMemoryWritten that changes something is caught.
+	const auto shadow = g_counts[size_t(RC::NoteShadow)];
+	PSM_CHECK(notes(2, nothing) == 2);
+	PSM_CHECK(g_counts[size_t(RC::NoteShadow)] == shadow + 1 && g_counts[size_t(RC::NoteWrong)] == 0);
+	g_notes_change = true;
+	PSM_CHECK(notes(2, nothing) == 2);
+	g_notes_change = false;
+	PSM_CHECK(g_counts[size_t(RC::NoteWrong)] == 1);
+	g_note_once = 0;
 }
 
 PSM_TEST(shutdown_runs_everything) {

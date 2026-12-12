@@ -91,6 +91,10 @@ bool EnvOn(const char* name, bool fallback) {
 	const char* v = std::getenv(name);
 	return v == nullptr || *v == 0 ? fallback : !(v[0] == '0' && v[1] == 0);
 }
+int64_t EnvInt(const char* name, int64_t fallback) {
+	const char* v = std::getenv(name);
+	return v == nullptr || *v == 0 ? fallback : std::strtoll(v, nullptr, 0);
+}
 uint64_t EnvMb(const char* name, uint64_t fallback_mb) {
 	const char* v = std::getenv(name);
 	return (v == nullptr || *v == 0 ? fallback_mb : std::strtoull(v, nullptr, 0)) << 20u;
@@ -118,6 +122,9 @@ struct AtomicStats {
 	    window_ns {0}, window_flushes {0}, premap_bytes {0}, premap_pieces {0}, window_merges {0}, alias_ranges {0},
 	    windows_evicted {0}, windows_cut {0}, retired_peak {0},
 	    window_waits {0}, windows_unordered {0}, any_marks {0}, blind_queries {0};
+	// ResolveRange's remembered windows (NPS5_PSM_QUICK_RESOLVE / NPS5_PSM_RESOLVE_WINDOWED), by outcome.
+	std::atomic<uint64_t> quick_hits {0}, quick_void_global {0}, quick_void_window {0}, quick_flip {0},
+	    quick_empty {0}, quick_other {0}, quick_shadow {0}, quick_wrong {0}, versions_read_flags {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
 	std::atomic<uint64_t> uploads {0}, upload_bytes {0}, upload_chunks {0};
 	std::atomic<uint64_t> faults {0}, fault_pages {0}, watch_calls {0}, watch_pages {0},
@@ -333,7 +340,32 @@ struct Window {
 	bool          alias = false; // over pages that also have another buffer (counted: alias_ranges)
 	bool          listed = false; // retired: still in the page table
 	bool          pending = false; // made, not in the page table yet (g_bda_pending)
+	uint64_t      serial  = 0;     // its generation counter: g_window_gen[serial % WindowGens]
 };
+
+// NPS5_PSM_RESOLVE_WINDOWED: what ResolveRange remembers of a window holds while that window's
+// generation stays (RetireWindow, TrimWindow), not only while no window anywhere changed (the global
+// g_window_changes, which a title that makes a window or two a frame moves several times a frame).
+// Windows share a counter when their serials meet modulo the table: a change of one only makes the
+// other's entries miss. Counters never go back, so an entry of a window that went never holds again.
+constexpr uint32_t    WindowGens = 4096;
+std::atomic<uint64_t> g_window_gen[WindowGens] {};
+uint64_t              g_window_serial = 1; // under g_win_lock
+std::atomic<uint64_t>& WindowGen(const Window* w) noexcept {
+	return g_window_gen[w->serial % WindowGens];
+}
+void NewWindowSerial(Window* w) noexcept {
+	w->serial = g_window_serial++;
+}
+#ifdef PSM_MEMORY_TESTS
+bool g_test_no_gen_bump = false; // a window that changes without saying so (the shadow check's negative control)
+#endif
+void BumpWindowGen(const Window* w) noexcept {
+#ifdef PSM_MEMORY_TESTS
+	if (g_test_no_gen_bump) return;
+#endif
+	WindowGen(w).fetch_add(1, std::memory_order_acq_rel);
+}
 
 UnfairLock                  g_win_lock;
 // NPS5_PSM_WINDOW_BATCH=1: new windows enter the page table together, after one residency commit
@@ -494,6 +526,7 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 		return nullptr;
 	}
 	auto* w   = new Window();
+	NewWindowSerial(w);
 	w->base   = lo;
 	w->end    = hi;
 	w->origin = lo;
@@ -533,6 +566,30 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 // holds as long as it does not.
 std::atomic<uint64_t> g_window_changes {1};
 std::atomic<bool>     g_quick_resolve {false}; // NPS5_PSM_QUICK_RESOLVE (ResolveRange)
+std::atomic<int>      g_resolve_windowed {0};            // NPS5_PSM_RESOLVE_WINDOWED (ResolveRange)
+std::atomic<uint32_t> g_resolve_windowed_bits {20}; // NPS5_PSM_RESOLVE_WINDOWED_BITS
+std::atomic<int>      g_note_once {0};                   // NPS5_PSM_WRITE_NOTE_ONCE (VersionsReadSince)
+std::atomic<bool>     g_resolve_laps {false};            // NPS5_PSM_RESOLVE_LAPS (ResolveLaps)
+// With it: the serial of the newest write note (BeginWriteNote) and, per 4 MiB of addresses (modulo the
+// table), the serial that was newest when something last read page versions there. A reader stores before it
+// reads (one load when nothing was noted since); a note made before such a read has an older serial.
+constexpr uint32_t    ReadRegionBits = 22, ReadRegions = 4096, ReadRegionsMost = 64;
+std::atomic<uint64_t> g_note_serial {1};
+std::atomic<uint64_t> g_read_serial[ReadRegions] {};
+std::atomic<uint64_t> g_read_serial_all {0}; // a read wider than ReadRegionsMost regions
+inline void NoteVersionsRead(uint64_t address, uint64_t size) noexcept {
+	if (g_note_once.load(std::memory_order_relaxed) == 0 || size == 0) return;
+	const uint64_t now   = g_note_serial.load(std::memory_order_seq_cst);
+	const uint64_t first = address >> ReadRegionBits, last = (address + size - 1) >> ReadRegionBits;
+	if (last - first >= ReadRegionsMost) {
+		if (g_read_serial_all.load(std::memory_order_relaxed) != now) g_read_serial_all.store(now, std::memory_order_seq_cst);
+		return;
+	}
+	for (uint64_t r = first; r <= last; r++) {
+		auto& at = g_read_serial[r % ReadRegions];
+		if (at.load(std::memory_order_relaxed) != now) at.store(now, std::memory_order_seq_cst);
+	}
+}
 
 // Takes a window out of use; its buffer lives until `tick` completed. g_win_lock held; the caller
 // has unlinked it. The GPU work recorded so far may read any of its pages through pointers (a page
@@ -544,6 +601,7 @@ void RetireWindow(Window* w) {
 		std::erase(g_bda_pending, w);
 	}
 	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
+	BumpWindowGen(w);
 	w->listed = g_bda_table != nullptr && !w->alias;
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
 		if (g_slots[slot] == w) g_slots[slot] = nullptr;
@@ -587,6 +645,7 @@ uint64_t WriteTickFor(uint64_t lo, uint64_t hi) {
 // A live window keeps [lo, hi) only; its buffer stays as it is. Another window has the other pages.
 void TrimWindow(Window* w, uint64_t lo, uint64_t hi) {
 	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
+	BumpWindowGen(w);
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
 		if (g_slots[slot] == w) g_slots[slot] = nullptr;
 	}
@@ -664,6 +723,7 @@ Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi
 		Add(g_stats.windows_cut);
 		if (base < lo && end > hi) { // both ends stay: two windows of one buffer
 			auto* behind = new Window(*w);
+			NewWindowSerial(behind); // a window of its own from here on
 			if (w->pending) g_bda_pending.push_back(behind);
 			TrimWindow(behind, hi, end);
 			Add(g_stats.windows);
@@ -1058,6 +1118,7 @@ void ResyncProtection(uint64_t address, uint64_t size) noexcept {
 }
 
 uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept {
+	NoteVersionsRead(address, size);
 	uint64_t sum = 1;
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
 		const auto* r = FindRegion(base);
@@ -1068,6 +1129,7 @@ uint64_t PeekVersion(uint64_t address, uint64_t size) noexcept {
 }
 
 void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) noexcept {
+	NoteVersionsRead(address, size);
 	out.clear();
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
 		const auto* r = FindRegion(base);
@@ -1076,6 +1138,7 @@ void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) n
 }
 
 uint64_t Version(uint64_t address, uint64_t size, WatchReason why) {
+	NoteVersionsRead(address, size);
 	uint64_t sum = 1;
 	Add(g_stats.checks);
 	ForEachRegion(address, size, [&](uint64_t base, uint32_t first, uint32_t last) {
@@ -1100,6 +1163,7 @@ uint64_t Version(uint64_t address, uint64_t size, WatchReason why) {
 }
 
 uint64_t Stamp(uint64_t address, uint64_t size) noexcept {
+	NoteVersionsRead(address, size);
 	if ((g_watch_mode.load(std::memory_order_relaxed) & WatchStamps) == 0) return 0;
 	uint64_t sum = 1;
 	Add(g_stats.stamp_checks);
@@ -1114,7 +1178,36 @@ void SetWatchMode(uint32_t mode) noexcept {
 }
 
 uint64_t Epoch() noexcept {
+	// (not a read of any range: an unchanged epoch only skips a range's check that came after its last note)
 	return g_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t BeginWriteNote() noexcept {
+	return g_note_serial.fetch_add(1, std::memory_order_seq_cst) + 1;
+}
+
+bool VersionsReadSince(uint64_t address, uint64_t size, uint64_t serial) noexcept {
+	const uint64_t first = address >> ReadRegionBits, last = (address + size - 1) >> ReadRegionBits;
+	bool           read  = size == 0 || last - first >= ReadRegionsMost ||
+	              g_read_serial_all.load(std::memory_order_seq_cst) >= serial;
+	for (uint64_t r = first; r <= last && !read; r++) {
+		read = g_read_serial[r % ReadRegions].load(std::memory_order_seq_cst) >= serial;
+	}
+	if (read) Add(g_stats.versions_read_flags);
+	return read;
+}
+
+std::atomic<uint64_t> g_resolve_counts[size_t(ResolveCount::Count)] {};
+static_assert(size_t(ResolveCount::Count) <= std::size(Stats {}.resolve_counts));
+bool ResolveLaps() noexcept {
+	return g_resolve_laps.load(std::memory_order_relaxed);
+}
+void CountResolve(ResolveCount what, uint64_t value) noexcept {
+	g_resolve_counts[size_t(what)].fetch_add(value, std::memory_order_relaxed);
+}
+
+int WriteNoteOnce() noexcept {
+	return g_note_once.load(std::memory_order_relaxed);
 }
 
 void SetFaultAheadPages(uint32_t host_pages) noexcept {
@@ -1363,6 +1456,11 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g_batch_publish = EnvOn("NPS5_PSM_WINDOW_BATCH", g_batch_publish);
 	g_untracked  = EnvOn("NPS5_PSM_UNTRACKED", g_untracked || EnvOn("NPS5_PSM_FENCES", true));
 	g_quick_resolve.store(EnvOn("NPS5_PSM_QUICK_RESOLVE", false), std::memory_order_relaxed);
+	g_resolve_windowed.store(int(std::clamp<int64_t>(EnvInt("NPS5_PSM_RESOLVE_WINDOWED", 0), 0, 2)), std::memory_order_relaxed);
+	g_resolve_windowed_bits.store(uint32_t(std::clamp<int64_t>(EnvInt("NPS5_PSM_RESOLVE_WINDOWED_BITS", 20), 12, 40)),
+	                              std::memory_order_relaxed);
+	g_note_once.store(int(std::clamp<int64_t>(EnvInt("NPS5_PSM_WRITE_NOTE_ONCE", 0), 0, 2)), std::memory_order_relaxed);
+	g_resolve_laps.store(EnvOn("NPS5_PSM_RESOLVE_LAPS", false), std::memory_order_relaxed);
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
 	if (const char* v = std::getenv("NPS5_PSM_PREMAP"); v != nullptr && *v != 0) {
 		// (EnvMb gives bytes; SetPremap takes MB: psm-hitch4 passed the bytes on, so neither limit held in a game.)
@@ -1417,6 +1515,7 @@ void Shutdown() {
 		g_premap_queue.Clear();
 		g_premap_per_frame = 0;
 		g_window_changes.fetch_add(1, std::memory_order_acq_rel);
+		for (auto& gen: g_window_gen) gen.fetch_add(1, std::memory_order_acq_rel);
 		for (auto& [base, w]: g_windows) delete w;
 		for (auto* w: g_alias) delete w;
 		for (auto* w: g_retired) delete w;
@@ -1472,28 +1571,86 @@ namespace {
 // What this thread found of a window, for this frame (a window must be seen in use once a frame:
 // EvictIdle) and while g_window_changes stays. NPS5_PSM_QUICK_RESOLVE=1 (off): a draw resolves about
 // twelve ranges, nearly all in windows its thread has just used; each took the lock.
+// NPS5_PSM_RESOLVE_WINDOWED=1 (off): while the window's own generation stays (WindowGen) instead,
+// in 64 sets of 4 (QuickEntry) of 2^NPS5_PSM_RESOLVE_WINDOWED_BITS bytes (20) instead of 64 of 16 MiB; =2: the same
+// entries answer, the lock answers as well, the lock's answer is used and a difference is counted
+// (quick_wrong) and logged.
 struct QuickWindow {
-	uint64_t changes = 0, flip = 0;
+	uint64_t changes = 0, gen = 0, serial = 0;
+	uint32_t flip = 0;
 	uint64_t base = 1, end = 0, origin = 0, gpu = 0;
 	__unsafe_unretained id<MTLBuffer> buffer = nil;
 };
+constexpr uint32_t QuickEntries = 256;
+
+constexpr uint32_t QuickWays = 4, QuickSets = QuickEntries / QuickWays;
+
+// The entry that may answer for `address`: without the word the one of its 16 MiB (64 of them); with
+// it, of the 4 ways of its set (64 sets of 2^bits bytes) the one whose window holds the address, else
+// the one to fill (a way of a window that changed, else the next in turn). SAROS: several windows lie
+// in one 16 MiB, and one entry each thrashed (2.5 k of 6.1 k resolves a frame went to the lock).
+inline QuickWindow& QuickEntry(QuickWindow* table, uint8_t* turn, uint64_t address, int windowed) noexcept {
+	if (windowed == 0) return table[(address >> SlotBits) % 64u];
+	const uint32_t set = uint32_t((address >> g_resolve_windowed_bits.load(std::memory_order_relaxed)) % QuickSets);
+	QuickWindow*   ways = table + set * QuickWays;
+	for (uint32_t i = 0; i < QuickWays; i++) {
+		if (address >= ways[i].base && address < ways[i].end) return ways[i];
+	}
+	for (uint32_t i = 0; i < QuickWays; i++) {
+		if (ways[i].end == 0) return ways[i];
+	}
+	return ways[turn[set]++ % QuickWays];
+}
+
+// Whether `q` answers [address, +size) now, by the rule of the mode; the miss counted by its reason.
+inline bool QuickAnswers(const QuickWindow& q, uint64_t address, uint64_t size, int windowed) noexcept {
+	if (q.end == 0) {
+		Add(g_stats.quick_empty);
+		return false;
+	}
+	if (size == 0 || address < q.base || address >= q.end || size > q.end - address) {
+		Add(g_stats.quick_other);
+		return false;
+	}
+	if (q.flip != g_flip.load(std::memory_order_relaxed)) {
+		Add(g_stats.quick_flip);
+		return false;
+	}
+	const bool window_same = g_window_gen[q.serial % WindowGens].load(std::memory_order_acquire) == q.gen;
+	if (windowed == 0) {
+		if (q.changes == g_window_changes.load(std::memory_order_acquire)) return true;
+		// another window changed (this one still holds) / this one did
+		Add(window_same ? g_stats.quick_void_global : g_stats.quick_void_window);
+		return false;
+	}
+	if (!window_same) {
+		Add(g_stats.quick_void_window);
+		return false;
+	}
+	return true;
+}
 
 BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_wait) {
 	BufferRef ref;
 	Add(g_stats.resolves);
-	const bool                      quick = g_quick_resolve.load(std::memory_order_relaxed);
-	static thread_local QuickWindow remembered[64];
-	auto&                           q = remembered[(address >> SlotBits) % 64u];
-	if (quick && q.changes == g_window_changes.load(std::memory_order_acquire) &&
-	    q.flip == g_flip.load(std::memory_order_relaxed) && size != 0 && address >= q.base &&
-	    address < q.end && size <= q.end - address) {
-		Add(g_stats.resolve_fast);
+	const int  windowed = g_resolve_windowed.load(std::memory_order_relaxed);
+	const bool quick    = windowed != 0 || g_quick_resolve.load(std::memory_order_relaxed);
+	static thread_local QuickWindow remembered[QuickEntries];
+	static thread_local uint8_t     turn[QuickSets];
+	auto&                           q = QuickEntry(remembered, turn, address, windowed);
+	BufferRef                       shadow;
+	if (quick && QuickAnswers(q, address, size, windowed)) {
+		Add(g_stats.quick_hits); // (counted as resolve_fast too: FormatStats)
 		ref.buffer      = q.buffer;
 		ref.offset      = address - q.origin;
 		ref.gpu_address = q.gpu + (address - q.base);
 		ref.size        = size;
-		if (access != Access::Read) MarkGpuWritten(address, size);
-		return ref;
+		if (windowed != 2) {
+			if (access != Access::Read) MarkGpuWritten(address, size);
+			return ref;
+		}
+		shadow = ref;
+		ref    = {};
 	}
 	may_wait = may_wait && g_timeline.wait != nullptr;
 	for (bool again = true; again;) {
@@ -1510,6 +1667,8 @@ BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_
 				ref.alias       = w->alias;
 				if (quick && !w->alias) {
 					q = {g_window_changes.load(std::memory_order_relaxed),
+					     WindowGen(w).load(std::memory_order_relaxed),
+					     w->serial,
 					     g_flip.load(std::memory_order_relaxed),
 					     w->base,
 					     w->end,
@@ -1519,7 +1678,7 @@ BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_
 				}
 			} else if (tick == 0) {
 				Add(g_stats.resolve_failed);
-				return ref;
+				break;
 			}
 		}
 		if (tick != 0) {
@@ -1530,6 +1689,24 @@ BufferRef ResolveRange(uint64_t address, uint64_t size, Access access, bool may_
 			again    = true;
 		}
 	}
+	if (shadow.buffer != nil) {
+		Add(g_stats.quick_shadow);
+		if (shadow.buffer != ref.buffer || shadow.offset != ref.offset || shadow.gpu_address != ref.gpu_address ||
+		    shadow.size != ref.size || ref.alias) {
+			const auto wrong = g_stats.quick_wrong.fetch_add(1, std::memory_order_relaxed);
+			if (wrong < 8) {
+				std::fprintf(stderr,
+				             "[psm] resolve windowed: WRONG 0x%llx+0x%llx remembered gpu 0x%llx size 0x%llx, lock gpu 0x%llx "
+				             "size 0x%llx alias %d\n",
+				             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+				             static_cast<unsigned long long>(shadow.gpu_address),
+				             static_cast<unsigned long long>(shadow.size),
+				             static_cast<unsigned long long>(ref.gpu_address), static_cast<unsigned long long>(ref.size),
+				             int(ref.alias));
+			}
+		}
+	}
+	if (!ref) return ref;
 	if (access != Access::Read) MarkGpuWritten(address, size);
 	return ref;
 }
@@ -2133,6 +2310,17 @@ Stats GetStats() noexcept {
 #define PSM_COPY(name) s.name = g_stats.name.load(std::memory_order_relaxed)
 	PSM_COPY(resolves);
 	PSM_COPY(resolve_fast);
+	PSM_COPY(quick_hits);
+	PSM_COPY(quick_void_global);
+	PSM_COPY(quick_void_window);
+	PSM_COPY(quick_flip);
+	PSM_COPY(quick_empty);
+	PSM_COPY(quick_other);
+	PSM_COPY(quick_shadow);
+	PSM_COPY(quick_wrong);
+	PSM_COPY(versions_read_flags);
+	for (size_t i = 0; i < size_t(ResolveCount::Count); i++) s.resolve_counts[i] = g_resolve_counts[i].load(std::memory_order_relaxed);
+	s.resolve_fast += s.quick_hits;
 	PSM_COPY(resolve_failed);
 	PSM_COPY(clamped);
 	PSM_COPY(windows);
@@ -2247,8 +2435,34 @@ int FormatStats(char* out, int size, uint32_t frames) {
         per(now.pending_scans, last.pending_scans),
         double(now.pending_scanned - last.pending_scanned) /
             double(std::max<uint64_t>(now.pending_scans - last.pending_scans, 1)));
+	int more = 0;
+	if (len >= 0 && len < size && (g_quick_resolve.load(std::memory_order_relaxed) || g_resolve_windowed.load(std::memory_order_relaxed) != 0 ||
+	                                   now.resolve_counts[size_t(ResolveCount::Notes)] != 0)) {
+		more = std::snprintf(out + len, size_t(size - len),
+		                     " | quick %s %.0f/f (void global %.1f window %.1f flip %.1f empty %.1f other %.1f) shadow %.0f/f wrong %llu "
+		                     "vread %.0f/f",
+		                     g_resolve_windowed.load(std::memory_order_relaxed) != 0 ? "windowed" : "global",
+		                     per(now.quick_hits, last.quick_hits), per(now.quick_void_global, last.quick_void_global),
+		                     per(now.quick_void_window, last.quick_void_window), per(now.quick_flip, last.quick_flip),
+		                     per(now.quick_empty, last.quick_empty), per(now.quick_other, last.quick_other),
+		                     per(now.quick_shadow, last.quick_shadow), static_cast<unsigned long long>(now.quick_wrong),
+		                     per(now.versions_read_flags, last.versions_read_flags));
+		if (more < 0) more = 0;
+		const auto c = [&](ResolveCount k) { return per(now.resolve_counts[size_t(k)], last.resolve_counts[size_t(k)]); };
+		if (more >= 0 && len + more < size) {
+			const int extra = std::snprintf(
+			    out + len + more, size_t(size - len - more),
+			    " | notes %.0f/f once %d (repeats %.0f resets %.0f shadow %.0f wrong %llu) laps lookup %.3f notes %.3f (mark %.3f surfaces %.3f) ms/f",
+			    c(ResolveCount::Notes), g_note_once.load(std::memory_order_relaxed), c(ResolveCount::NoteRepeats),
+			    c(ResolveCount::NoteResets), c(ResolveCount::NoteShadow),
+			    static_cast<unsigned long long>(now.resolve_counts[size_t(ResolveCount::NoteWrong)]),
+			    c(ResolveCount::LookupNs) * 1e-6, c(ResolveCount::NotesNs) * 1e-6, c(ResolveCount::MarkNs) * 1e-6,
+			    c(ResolveCount::SurfacesNs) * 1e-6);
+			if (extra > 0) more += extra;
+		}
+	}
 	last = now;
-	return std::min(len, size > 0 ? size - 1 : 0);
+	return std::min(len + more, size > 0 ? size - 1 : 0);
 }
 
 int FormatWatchStats(char* out, int size, uint32_t frames) {

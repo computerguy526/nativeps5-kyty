@@ -154,8 +154,11 @@ struct Resolver {
 		const auto base       = address & ~uint64_t {3};
 		const auto adjustment = static_cast<uint32_t>(address - base);
 		// Ordered: it may commit and wait; ResolveStage then resolves the stage again.
+		static const bool laps    = Memory::ResolveLaps(); // NPS5_PSM_RESOLVE_LAPS (off)
+		const uint64_t    lookup0 = laps ? NowNs() : 0;
 		const auto ref = address != 0 && size != 0 ? Memory::ResolveOrdered(base, size + adjustment)
 		                                           : Memory::BufferRef {};
+		if (laps) Memory::CountResolve(Memory::ResolveCount::LookupNs, NowNs() - lookup0);
 		if (!ref || ref.size <= adjustment) {
 			Null(slot, index);
 			return;
@@ -171,10 +174,12 @@ struct Resolver {
 		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
 		// says written, the function writes nothing.)
 		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
+			const uint64_t notes0 = laps ? NowNs() : 0;
 			NoteWrites(index, descriptor, address, ref.size - adjustment);
 			if (dispatch != nullptr) {
 				Records::NoteBuffer(index, address, ref.size - adjustment);
 			}
+			if (laps) Memory::CountResolve(Memory::ResolveCount::NotesNs, NowNs() - notes0);
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {

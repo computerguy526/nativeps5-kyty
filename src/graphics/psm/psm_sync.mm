@@ -2329,6 +2329,64 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 	}
 }
 
+// NPS5_PSM_WRITE_NOTE_ONCE=1 (off): the ranges noted in this tick and encoder, while nothing read page
+// versions of them since (Memory::VersionsReadSince) and no surface changed how it takes buffer writes
+// (MemoryNoteEpoch). A range noted again then would bump the versions of pages already bumped for the same
+// tick, mark the same tick pending over the same pages and flag the same surfaces: a dispatch writing a
+// buffer that others of the same command buffer write too. =2: noted all the same and checked that nothing
+// but the versions moved. NPS5_PSM_RESOLVE_LAPS=1 counts the repeats without the word.
+struct NotedWrite {
+	uint64_t lo = 0, hi = 0, tick = 0, serial = 0, surfaces = 0, note = 0;
+};
+static NotedWrite g_noted[64]; // the owner thread's
+
+// True: the range was noted as it would be now; the caller leaves Memory::MarkGpuWritten and
+// NoteMemoryWritten out.
+static bool WriteNotedAlready(const State& s, uint64_t address, uint64_t size) {
+	const int once = Memory::WriteNoteOnce();
+	if (size == 0 || (once == 0 && !Memory::ResolveLaps())) {
+		return false;
+	}
+	Memory::CountResolve(Memory::ResolveCount::Notes);
+	const NotedWrite now {address, address + size, CurrentTick(), s.encoder_serial, MemoryNoteEpoch(), 0};
+	auto&            e = g_noted[(address >> 8u ^ size * 0x9e3779b97f4a7c15ull >> 58u) % std::size(g_noted)];
+	bool             repeat = e.lo == now.lo && e.hi == now.hi && e.tick == now.tick && e.serial == now.serial &&
+	                    e.surfaces == now.surfaces && e.note != 0;
+	if (repeat && once != 0 && Memory::VersionsReadSince(address, size, e.note)) {
+		Memory::CountResolve(Memory::ResolveCount::NoteResets);
+		repeat = false;
+	}
+	if (!repeat) {
+		e      = now;
+		e.note = once != 0 ? Memory::BeginWriteNote() : 1; // before the notes the caller makes now
+		return false;
+	}
+	Memory::CountResolve(Memory::ResolveCount::NoteRepeats);
+	if (once == 1) {
+		return true;
+	}
+	if (once == 2) {
+		// Noted all the same: the pages must already be pending at this tick, and the surfaces must not change.
+		const uint64_t pending = Memory::GpuWriteTick(address, size);
+		const uint64_t changes = MemoryNoteChanges();
+		Memory::MarkGpuWritten(address, size);
+		NoteMemoryWritten(address, size);
+		Memory::CountResolve(Memory::ResolveCount::NoteShadow);
+		if (pending != now.tick || MemoryNoteChanges() != changes) {
+			Memory::CountResolve(Memory::ResolveCount::NoteWrong);
+			if (static int logged = 0; logged < 8) {
+				logged++;
+				PSM_LOG("write note once: WRONG 0x%llx+0x%llx tick %llu pending %llu surfaces changed %llu",
+				        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+				        static_cast<unsigned long long>(now.tick), static_cast<unsigned long long>(pending),
+				        static_cast<unsigned long long>(MemoryNoteChanges() - changes));
+			}
+		}
+		return true;
+	}
+	return false; // (counted only)
+}
+
 void NoteGpuWrite(uint64_t address, uint64_t size) {
 	CheckOwner("NoteGpuWrite");
 	auto& s = S();
@@ -2344,8 +2402,17 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 			g_hooks[i].wrote(address, size);
 		}
 	}
-	Memory::MarkGpuWritten(address, size);
-	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
+	if (!WriteNotedAlready(s, address, size)) {
+		static const bool laps = Memory::ResolveLaps();
+		const uint64_t    t0   = laps ? NowNs() : 0;
+		Memory::MarkGpuWritten(address, size);
+		const uint64_t t1 = laps ? NowNs() : 0;
+		NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
+		if (laps) {
+			Memory::CountResolve(Memory::ResolveCount::MarkNs, t1 - t0);
+			Memory::CountResolve(Memory::ResolveCount::SurfacesNs, NowNs() - t1);
+		}
+	}
 	if (s.marks != nullptr && !(s.reads != nullptr && s.collects)) { // (a dispatch's: PlanDispatch)
 		const bool open = s.compute_open && !s.compute_loose; // else the next one
 		s.pending_writes.Add(address, address + size, s.encoder_serial + (open ? 0u : 1u), false, *s.marks);

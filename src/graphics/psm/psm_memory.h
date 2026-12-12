@@ -80,6 +80,29 @@ void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) n
 // of the range and unchanged since = nothing there changed and all of it is still watched. 0: not
 // kept (NPS5_PSM_WATCH), ask Version().
 [[nodiscard]] uint64_t Stamp(uint64_t address, uint64_t size) noexcept;
+// NPS5_PSM_WRITE_NOTE_ONCE (0 off, 1 on, 2 shadow): Sync::NoteGpuWrite notes a range once per tick and
+// encoder while nothing reads page versions of it in between. BeginWriteNote: the serial of a note about
+// to be made (before its version bumps). VersionsReadSince: whether Version, PeekVersion, PageVersions or
+// Stamp may have read versions of [address, +size) after the note of that serial began (4 MiB regions,
+// modulo a table: errs towards yes). Without the word nothing is recorded.
+[[nodiscard]] int      WriteNoteOnce() noexcept;
+[[nodiscard]] uint64_t BeginWriteNote() noexcept;
+[[nodiscard]] bool     VersionsReadSince(uint64_t address, uint64_t size, uint64_t serial) noexcept;
+// Counted for the "| quick" part of FormatStats (other modules' share of resolving).
+enum class ResolveCount : uint8_t {
+	LookupNs,   // NPS5_PSM_RESOLVE_LAPS=1: in ResolveOrdered for bound buffers (Bind)
+	NotesNs,    // the same: in the written-range notes of those buffers
+	Notes,      // Sync::NoteGpuWrite calls
+	NoteRepeats, // of them: a range noted before in this tick and encoder, nothing between read versions
+	NoteResets, // the table of noted ranges dropped: versions were read
+	NoteShadow, // NPS5_PSM_WRITE_NOTE_ONCE=2: repeats noted all the same and checked
+	NoteWrong,  // of them: the notes changed something
+	MarkNs,     // NPS5_PSM_RESOLVE_LAPS=1: in Memory::MarkGpuWritten from Sync::NoteGpuWrite
+	SurfacesNs, // the same: in NoteMemoryWritten
+	Count
+};
+void CountResolve(ResolveCount what, uint64_t value = 1) noexcept;
+[[nodiscard]] bool ResolveLaps() noexcept; // NPS5_PSM_RESOLVE_LAPS=1 (off): the laps and note counts above
 // NPS5_PSM_WATCH, a sum of (default 0):
 //   1  stamps: an unchanged texture is checked by its stamp, not by a counter per page
 //   2  whole ranges: a store into a watched texture opens all the pages watched with it (the texture is
@@ -128,6 +151,12 @@ bool Write(uint64_t address, const void* data, uint64_t size);
 // --- statistics --------------------------------------------------------------------------------
 struct Stats {
 	uint64_t resolves = 0, resolve_fast = 0, resolve_failed = 0, clamped = 0;
+	// ResolveRange's remembered windows: answered (in resolve_fast too); missed because another window changed
+	// (only without NPS5_PSM_RESOLVE_WINDOWED) / this window changed / a new flip / nothing there / another
+	// range there; =2: answers checked against the lock, wrong ones. versions_read: repeats VersionsReadSince turned down.
+	uint64_t quick_hits = 0, quick_void_global = 0, quick_void_window = 0, quick_flip = 0, quick_empty = 0,
+	         quick_other = 0, quick_shadow = 0, quick_wrong = 0, versions_read_flags = 0;
+	uint64_t resolve_counts[12] {}; // by ResolveCount
 	uint64_t windows = 0, window_bytes = 0, windows_made = 0, windows_retired = 0, window_ns = 0;
 	uint64_t window_flushes = 0; // batched window publications (NPS5_PSM_WINDOW_BATCH)
 	uint64_t premap_bytes = 0, premap_pieces = 0; // windows made ahead of use (NPS5_PSM_PREMAP)

@@ -207,6 +207,10 @@ struct State {
 	uint64_t registry_epoch = 1;
 	uint64_t next_id = 1, next_serial = 1, next_write = 1, next_acquire = 1;
 	uint64_t frame = 1;
+	// Surfaces that stopped counting a buffer write over them (memory_newer cleared) other than by a
+	// new write serial; with next_id, next_write, registry_epoch and frame: MemoryNoteEpoch.
+	uint64_t note_epoch = 1;
+	uint64_t note_changes = 0; // what NoteMemoryWritten changed (MemoryNoteChanges)
 
 	// uploads
 	std::vector<Pending>  pending;
@@ -1044,6 +1048,7 @@ void EnsureCurrent(Surface& s) {
 		s.proven_clear = false;
 		if (ClearWithFillWord(s.texture, s.address, s.proven_word)) {
 			s.memory_newer = false;
+			G().note_epoch++;
 			s.proven_take  = 0;
 			s.has_content  = true;
 			s.gpu_written  = true;
@@ -1064,6 +1069,7 @@ void EnsureCurrent(Surface& s) {
 	}
 	if (s.memory_newer) {
 		s.memory_newer = false;
+		G().note_epoch++;
 		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
 			s.stamp       = Memory::Stamp(s.address, s.size);
 			s.version     = Memory::Version(s.address, s.size);
@@ -2634,6 +2640,15 @@ bool SurfLogHits(uint64_t address, uint64_t size) {
 	return SurfWindow().Hits(address, size);
 }
 
+uint64_t MemoryNoteEpoch() {
+	const auto& g = G();
+	return g.note_epoch + g.next_id + g.next_write + g.registry_epoch + g.frame;
+}
+
+uint64_t MemoryNoteChanges() {
+	return G().note_changes;
+}
+
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	auto& g = G();
 	if (size >= 4096 && SurfWindow().Hits(address, size)) [[unlikely]] {
@@ -2655,6 +2670,7 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 		}
 		g.kept[i] = g.kept.back();
 		g.kept.pop_back();
+		g.note_changes++;
 	}
 	if (size < 4096 || !g.memory_over_targets) {
 		return;
@@ -2666,12 +2682,17 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 				g.fills.clear();
 			}
 		}
-		g.fills[address] = {size, g.next_write, g.frame};
+		auto& fill = g.fills[address];
+		if (fill.size != size || fill.write != g.next_write || fill.frame != g.frame) {
+			fill = {size, g.next_write, g.frame};
+			g.note_changes++;
+		}
 	}
 	for (auto* s: Targets()) {
 		// The whole image (its last blocks may be left out as padding), and no more than about it: the
 		// binding of a whole heap says nothing about what the shader wrote.
 		if (s->gpu_written && s->samples == 1 && Cover::Covers(address, size, s->address, s->size, CoverSlack())) {
+			g.note_changes += s->memory_newer ? 0u : 1u;
 			s->memory_newer = true;
 		}
 	}
@@ -2785,6 +2806,7 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 	for (auto* t: keep) {
 		t->memory_newer = false;
 	}
+	G().note_epoch++;
 	if (compute != nil) {
 		Sync::BeforeDispatch(compute, true);
 		(void)EncodeTile(compute, *plan, staging.buffer, staging.offset, dst.buffer, dst.offset,
@@ -3174,6 +3196,7 @@ static void DropOverwritten(uint64_t idle, uint64_t snap) {
 		DropContents(*s);
 		s->gpu_written  = false;
 		s->memory_newer = false;
+		g.note_epoch++;
 		s->write_frame  = 0;
 		s->idle_pages.clear();
 	}
