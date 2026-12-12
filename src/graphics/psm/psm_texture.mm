@@ -1803,6 +1803,7 @@ void NoteWritten(Surface& s) {
 			g.registry_epoch++;
 		}
 	}
+	(void)NoteImageWritten(s.address, s.size); // (nothing to do without armed surface fills)
 	s.has_content  = true;
 	s.gpu_written  = true;
 	s.memory_newer = false;

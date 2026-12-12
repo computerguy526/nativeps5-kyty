@@ -35,6 +35,9 @@ void ClearTarget(const ColorAttachment& color);
 
 // A colour/depth/stencil surface is a target (surface fills look for targets inside their range).
 void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element);
+// The GPU writes the image at `address` (draw or kernel): NPS5_PSM_FILL_SUPERSEDE ends the armed fills of other surfaces over
+// that memory (the fill is no longer the last writer there). Returns how many.
+uint32_t NoteImageWritten(uint64_t address, uint64_t size);
 // ConsumeSurfaceFill armed a clear of this surface.
 [[nodiscard]] bool SurfaceFillPending(uint64_t address);
 // Takes it: false when it does not cover this whole level-0 slice-0 attachment, or the word is no

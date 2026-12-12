@@ -87,6 +87,8 @@ bool Leaving() noexcept { return false; }
 } // namespace Guard
 BindStats GetBindStats() noexcept { return {}; }
 bool SurfaceFillPending(uint64_t) { return false; }
+uint32_t NoteImageWritten(uint64_t, uint64_t) { return 0; }
+void SurfLogMeta(const char*, uint64_t, uint64_t) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) {
 		g_cb = [PsmTest::Queue() commandBuffer];
