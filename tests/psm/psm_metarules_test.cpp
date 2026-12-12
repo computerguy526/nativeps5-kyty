@@ -1,0 +1,34 @@
+// psm_metarules.h: the Vulkan path's transient-memory rules as psm decides them (synthetic addresses).
+#include "graphics/psm/psm_metarules.h"
+#include "psm_test.h"
+
+using namespace Libs::Graphics::Psm::MetaRules;
+
+PSM_TEST(size_rule_only_at_the_base_and_only_larger) {
+	PSM_CHECK(OversizedAtBase(0x408fff0000, 0x540000, 0x408fff0000, 0x20000));  // a 5.25 MiB image fill over an HTILE key
+	PSM_CHECK(!OversizedAtBase(0x408fff0000, 0x20000, 0x408fff0000, 0x20000)); // the metadata's own size: a clear
+	PSM_CHECK(!OversizedAtBase(0x408fff0000, 0x10000, 0x408fff0000, 0x20000)); // one slice: a clear
+	PSM_CHECK(!OversizedAtBase(0x408ffe0000, 0x540000, 0x408fff0000, 0x20000)); // from below: not this rule
+	PSM_CHECK(!OversizedAtBase(0x408fff0000, 0x540000, 0x408fff0000, 0));       // no size known
+}
+
+PSM_TEST(covered_htile_is_stale_only_when_idle_two_frames) {
+	// A key inside a fill that starts below it, depth bound 2 frames ago: stale.
+	PSM_CHECK(CoveredStale(true, 0x408fff0000, 0x540000, 0x4090460000, 98, 100));
+	// Bound this frame or the last: kept (its next clear may come before its next bind).
+	PSM_CHECK(!CoveredStale(true, 0x408fff0000, 0x540000, 0x4090460000, 99, 100));
+	PSM_CHECK(!CoveredStale(true, 0x408fff0000, 0x540000, 0x4090460000, 100, 100));
+	// DCC/CMASK: never by this rule (the Vulkan rule is HTILE only).
+	PSM_CHECK(!CoveredStale(false, 0x408fff0000, 0x540000, 0x4090460000, 1, 100));
+	// At the write's base (the size rule's case) or outside it: not covered.
+	PSM_CHECK(!CoveredStale(true, 0x4090460000, 0x540000, 0x4090460000, 1, 100));
+	PSM_CHECK(!CoveredStale(true, 0x408fff0000, 0x10000, 0x4090460000, 1, 100));
+}
+
+PSM_TEST(alias_write_ends_other_fills_only) {
+	PSM_CHECK(FillSuperseded(0x300000, 0x40000, 0x2f0000, 0x20000)); // another image drawn over the armed one
+	PSM_CHECK(!FillSuperseded(0x300000, 0x40000, 0x300000, 0x40000)); // its own write: TakeSurfaceFill's
+	PSM_CHECK(!FillSuperseded(0x300000, 0x40000, 0x340000, 0x10000)); // next to it
+}
+
+PSM_TEST_MAIN()

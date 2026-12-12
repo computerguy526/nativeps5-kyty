@@ -427,6 +427,44 @@ PSM_TEST(metadata_arms_clears) {
 
 // --- passes --------------------------------------------------------------------------------------
 
+// psm_metarules.h wired into g_meta (rayflick 12-13): NPS5_PSM_META_SIZE_RULE and _META_DROP_COVERED, each off = today.
+PSM_TEST(meta_rules_size_and_covered) {
+	Reset();
+	SurfaceMeta h {MetaKind::Htile, 0x7040000, 0x20000};
+	SurfaceMeta at {MetaKind::Htile, 0x7000000, 0x20000};
+	RegisterMeta(h, 1);
+	RegisterMeta(at, 1);
+	// Off (negative control): a 1 MiB zero fill from 0x7000000 arms both keys, as before.
+	unsetenv("NPS5_PSM_META_SIZE_RULE");
+	unsetenv("NPS5_PSM_META_DROP_COVERED");
+	MetaRulesReload();
+	NoteMetadataWrite(0x7000000, 0x100000, true, 0);
+	PSM_CHECK(MetaClearPending(h, 0, 1) && MetaClearPending(at, 0, 1));
+	bool     known = false;
+	uint32_t word  = 0;
+	PSM_CHECK(TakeMetaClear(h, 0, 1, known, word) && TakeMetaClear(at, 0, 1, known, word));
+	// Size rule: the key at the fill's base is dropped (the fill is an image's), the one inside is still armed.
+	setenv("NPS5_PSM_META_SIZE_RULE", "1", 1);
+	MetaRulesReload();
+	NoteMetadataWrite(0x7000000, 0x100000, true, 0);
+	PSM_CHECK(!IsMetadataRange(0x7000000, 4) && MetaClearPending(h, 0, 1));
+	PSM_CHECK(TakeMetaClear(h, 0, 1, known, word));
+	// ... its own size is still a clear.
+	RegisterMeta(at, 1);
+	NoteMetadataWrite(0x7000000, 0x20000, true, 0);
+	PSM_CHECK(MetaClearPending(at, 0, 1));
+	PSM_CHECK(TakeMetaClear(at, 0, 1, known, word));
+	// Drop covered: the inside key's depth was bound this frame: kept and armed.
+	setenv("NPS5_PSM_META_DROP_COVERED", "1", 1);
+	MetaRulesReload();
+	NoteMetadataWrite(0x6ff0000, 0x100000, true, 0);
+	PSM_CHECK(MetaClearPending(h, 0, 1));
+	PSM_CHECK(TakeMetaClear(h, 0, 1, known, word));
+	unsetenv("NPS5_PSM_META_SIZE_RULE");
+	unsetenv("NPS5_PSM_META_DROP_COVERED");
+	MetaRulesReload();
+}
+
 PSM_TEST(pass_merging) {
 	if (PsmTest::Device() == nil) {
 		return;
