@@ -67,6 +67,29 @@ struct Image {
 		}
 		return true;
 	}
+	// Every byte of [base, base+size) is in the image (mapped by a Register / Mem / Submit record before).
+	bool Covers(uint64_t base, uint64_t size) const {
+		if (size == 0) {
+			return true;
+		}
+		if (base + size < base) {
+			return false;
+		}
+		uint64_t cur = base;
+		const uint64_t end = base + size;
+		while (cur < end) {
+			auto it = mapped.upper_bound(cur);
+			if (it == mapped.begin()) {
+				return false;
+			}
+			--it;
+			if (it->second <= cur) {
+				return false;
+			}
+			cur = it->second;
+		}
+		return true;
+	}
 	~Image() {
 		for (auto& [s, e] : mapped) {
 			munmap(reinterpret_cast<void*>(s + bias), e - s);
@@ -397,6 +420,11 @@ int Replay(Reader& in, const KytyGpuApi* api, const ReplayOptions& opt, ReplaySt
 				// the words the library would parse run past the bytes the record holds (a corrupt record); a record with no
 				// words at all is a counts-only submit (the recorder could not read them) and replays as recorded
 				stats->Problem("submit record holds fewer words than its dw_num");
+				break;
+			}
+			if (nbytes == 0 && dw != 0 && !rp.image.Covers(addr, static_cast<uint64_t>(dw) * 4u)) {
+				// a counts-only submit (no words recorded) replays only over memory earlier records put there
+				stats->Problem("counts-only submit outside the replayed memory");
 				break;
 			}
 			if (nbytes != 0 && !rp.Mem(addr, words, nbytes, false)) {

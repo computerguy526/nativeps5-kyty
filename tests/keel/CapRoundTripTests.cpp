@@ -428,6 +428,13 @@ int main() {
 		sub.Bytes(two, sizeof(two));
 		sub.I32(0);
 		w.Append(Kind::SubmitDcb, 0, sub.Data());
+		Buf counts; // a counts-only submit (no words) over memory no record mapped
+		counts.U64(0x3fff00000000ull);
+		counts.U32(4096);
+		counts.U8(0);
+		counts.Bytes(nullptr, 0);
+		counts.I32(0);
+		w.Append(Kind::SubmitDcb, 0, counts.Data());
 		w.Close();
 		auto real = Fake::Api();
 		Reader in;
@@ -444,6 +451,12 @@ int main() {
 			short_words = short_words || p.find("fewer words than its dw_num") != std::string::npos;
 		}
 		CHECK(short_words);
+		bool outside = false;
+		for (const auto& p : st.problems) {
+			outside = outside || p.find("counts-only submit outside") != std::string::npos;
+		}
+		CHECK(outside);
+		CHECK(st.submits == 2); // only capture A's two submits reached the library
 	}
 
 	// ---- a truncated capture replays its prefix and says so ----
