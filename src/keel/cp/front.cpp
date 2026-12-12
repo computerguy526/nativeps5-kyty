@@ -11,6 +11,7 @@
 #include "keel/cp/front_dispatch.h"
 
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -225,6 +226,11 @@ void Front::CallIndirect(uint64_t guest_addr, uint32_t num_dw, bool chain) {
 		auto copy = std::make_shared<std::vector<uint32_t>>(num_dw);
 		if (reader_.Read(guest_addr, bytes, copy->data())) {
 			++callee_copies_;
+			// Diagnostic: the 1st, 2nd, 4th, ... copy of the process (address, words) on stderr.
+			static std::atomic<uint64_t> s_copies {0};
+			const uint64_t n = s_copies.fetch_add(1, std::memory_order_relaxed) + 1u;
+			if ((n & (n - 1u)) == 0) std::fprintf(stderr, "[keel-cp] callee copy #%llu: 0x%llx %u words (the GPU owed it)\n",
+			                                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(guest_addr), num_dw);
 			ProcessIndirectBuffer({copy->data(), num_dw}, chain);
 			exec_->next_copy = std::move(copy);
 			return;
