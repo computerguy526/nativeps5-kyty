@@ -93,9 +93,6 @@ void NoteMemoryWritten(uint64_t address, uint64_t size);
 // A dispatch about to be encoded reads [address, +size) as a buffer: when that is the memory of one
 // drawn image and nothing newer is in it, its texels go there first. True: they were written.
 bool PublishTarget(uint64_t address, uint64_t size);
-// NPS5_PSM_FILL_INSIDE=1: a proven fill over [address, address + size) makes the memory newer for every GPU-written image
-// wholly inside it (they read the fill at their next use). Returns how many.
-uint32_t NoteFillInside(uint64_t address, uint64_t size);
 // Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
 void TextureUnmap(uint64_t address, uint64_t size);
 // Tests: NPS5_PSM_TEX_TRIM after TextureInit.
