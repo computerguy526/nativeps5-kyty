@@ -1,4 +1,5 @@
 #include "conf/conf_host.h"
+#include "psm_test.h"
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -59,7 +60,9 @@ bool MapGuest(uint64_t guest, uint64_t size) {
 	return p != MAP_FAILED;
 }
 
+std::string g_cp_line; // the library's "keel_cp: KEEL_CP=n ..." init line (older libraries have no keel_cp_report door)
 void CbLog(void*, int level, const char* message) {
+	if (std::strstr(message, "keel_cp: KEEL_CP=") != nullptr) g_cp_line = message;
 	if (level > 0 || Verbose()) std::fprintf(stderr, "  [lib %d] %s\n", level, message);
 }
 int  CbAddEvent(void*, int64_t, uint32_t, int64_t, void*) { return 0; }
@@ -465,6 +468,30 @@ void Record(const char* name, const void* data, size_t size) {
 		std::fclose(f);
 	}
 }
+
+// Per case: "CPRAN <case> cp=<keel|kyty|n/a> sub=<submissions Keel's CP took during the case> env=<KEEL_CP>" so a result can
+// say which command processor produced it. cp=keel needs sub>0 (Keel's CP running but not fed by the case is "keel-idle").
+namespace {
+unsigned long long CpSub(const char* line) {
+	const char* p = std::strstr(line, " sub ");
+	return p != nullptr ? std::strtoull(p + 5, nullptr, 10) : 0;
+}
+unsigned long long g_cp_before = 0;
+void CaseNote(const char* name, int phase) {
+	using Fn = int (*)(char*, int);
+	static Fn  fn = nullptr; static bool looked = false;
+	if (!looked && g_lib != nullptr) { looked = true; fn = reinterpret_cast<Fn>(dlsym(g_lib, "keel_cp_report")); }
+	char line[800] = {};
+	int  running = -1;
+	if (fn != nullptr) running = fn(line, sizeof line);
+	if (phase == 0) { g_cp_before = running > 0 ? CpSub(line) : 0; return; }
+	const char* env = std::getenv("KEEL_CP");
+	const char* cp  = fn == nullptr ? (g_cp_line.find("runs the command processor") != std::string::npos ? "keel?" : (g_lib == nullptr ? "n/a" : "kyty?"))
+	                                : (running > 0 ? ((CpSub(line) - g_cp_before) > 0 ? "keel" : "keel-idle") : "kyty");
+	std::printf("CPRAN %s cp=%s sub=%llu env=%s\n", name, cp, running > 0 ? CpSub(line) - g_cp_before : 0ull, env != nullptr ? env : "-");
+}
+const bool g_cp_hooked = (PsmTest::CaseHook() = &CaseNote, true);
+} // namespace
 
 int RunMain(int argc, char** argv, int (*body)(int, char**)) {
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);

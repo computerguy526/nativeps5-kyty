@@ -5,6 +5,8 @@
 
 #include <cstring>
 
+extern "C" int keel_cp_report(char* out, int size); // the conformance host's door (cp.cpp)
+
 namespace {
 struct Kv { const char* k; const char* v; };
 const Kv* g_env = nullptr; size_t g_n = 0;
@@ -43,5 +45,9 @@ int main() {
 		CHECK(!c.cp_seq_prefetch); // retired: prefetch is inert under psm, never turned on
 		CHECK(c.bad_packet_exit); CHECK_EQ(c.bad_max, 3u); CHECK(c.decision_memory); }
 	{ static const Kv kv[] = {{"KEEL_CP", "2"}, {"KYTY_LABEL_MODE", "off"}}; Config c = With(kv, 2); CHECK(c.mode == Mode::Shadow); CHECK(!c.label_split); }
+	{ char b[64]; std::memset(b, 'x', sizeof b); // the harness door: no CP started -> "running=0", return 0; never writes past `size`
+		CHECK_EQ(keel_cp_report(b, 64), 0); CHECK(std::strcmp(b, "running=0") == 0);
+		char t[4]; std::memset(t, 'x', sizeof t); CHECK_EQ(keel_cp_report(t, 4), 0); CHECK(t[3] == 0); // truncated, terminated
+		CHECK_EQ(keel_cp_report(nullptr, 8), 0); CHECK_EQ(keel_cp_report(b, 0), 0); }
 	return Finish("cp_config_test");
 }

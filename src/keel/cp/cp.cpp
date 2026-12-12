@@ -189,3 +189,14 @@ int FormatStats(char* out, int size) {
 }
 
 } // namespace Keel::Cp
+
+// Test / harness door (dlsym by name): which command processor took the submissions. Returns 1 when Keel's runs, else 0;
+// `out` gets "running=<0|1> <FormatStats line>". The conformance host prints it per case (tests/psm/conf/conf_host.mm).
+extern "C" __attribute__((visibility("default"))) int keel_cp_report(char* out, int size) {
+	if (out == nullptr || size <= 0) return 0;
+	if (!Keel::Cp::Running()) { std::snprintf(out, static_cast<size_t>(size), "running=0"); return 0; }
+	char line[640] = {};
+	(void)Keel::Cp::FormatStats(line, sizeof line);
+	std::snprintf(out, static_cast<size_t>(size), "running=1 %s", line);
+	return 1;
+}
