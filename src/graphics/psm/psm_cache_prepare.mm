@@ -6,6 +6,8 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_memcap.h"
+#include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_prepare_tune.h"
@@ -61,6 +63,7 @@ struct State {
 	std::atomic<uint32_t>   at_once {0};  // builds at once while the first draw waits (0: not boosted)
 	std::atomic<uint32_t>   tune_start {0}, tune_remembered {0}, tune_final {0}; // the threads: first, learned before (0: none), where it ended
 	std::atomic<bool>       tuning {false}; // the thread count is adapted (Tune)
+	std::atomic<bool>       tune_capped {false}; // the memory controller held builds back meanwhile: what the tuner saw is not learned
 	std::mutex              tune_mutex;
 	std::unique_ptr<Prepare::PrepareTuner> tuner; // (tune_mutex)
 	std::string             tune_key;
@@ -263,6 +266,50 @@ void NoteNotBuilt(bool listed) {
 	}
 }
 
+// --- builds and the memory limit (psm_memcap.h) ------------------------------------------------------------------------
+// The self guard's thread calls Listen with each sample; the pool reads the level.
+std::atomic<uint32_t> g_mem_steps {0}, g_mem_lowest {0};
+
+MemCap::Controller& MemController() {
+	static auto* controller = new MemCap::Controller(MemCap::FromEnv()); // (the guard's thread only, after Install)
+	return *controller;
+}
+
+void ListenFootprint(uint64_t counted_mib, uint64_t limit_mib) {
+	auto&      c   = MemController();
+	const auto was = c.Current();
+	const auto now = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	if (!c.Step(counted_mib, limit_mib, now)) {
+		return;
+	}
+	Jobs::ThePool().SetMemLevel(c.Current());
+	g_mem_steps.store(c.Steps(), std::memory_order_relaxed);
+	g_mem_lowest.store(static_cast<uint32_t>(c.Lowest()), std::memory_order_relaxed);
+	char line[320];
+	(void)MemCap::FormatStep(line, sizeof(line), was, c, counted_mib, limit_mib, Jobs::ThePool().FullCount());
+	std::fprintf(stderr, "%s\n", line);
+}
+
+void InstallBuildMemCap() {
+	static std::atomic<bool> done {false};
+	if (done.exchange(true)) {
+		return;
+	}
+	const auto& config = MemController().GetConfig();
+	if (!config.enabled) {
+		std::fprintf(stderr, "[psm] builds: memory-aware build count off (NPS5_PSM_BUILD_MEMCAP=0)\n");
+		return;
+	}
+	Hybrid::g_footprint_listener.store(&ListenFootprint, std::memory_order_release);
+	std::fprintf(stderr,
+	             "[psm] builds: fewer at once near the memory limit: half below %llu MiB of headroom, one below %llu, background paused "
+	             "below %llu (back up after +%llu MiB for %llu ms; NPS5_PSM_BUILD_MEMCAP=0 off)\n",
+	             static_cast<unsigned long long>(config.half_mib), static_cast<unsigned long long>(config.one_mib),
+	             static_cast<unsigned long long>(config.pause_mib), static_cast<unsigned long long>(config.rise_mib),
+	             static_cast<unsigned long long>(config.rise_ms));
+}
+
 // The process's memory footprint (what the memory guard counts).
 uint64_t Footprint() {
 	task_vm_info_data_t    info {};
@@ -308,6 +355,11 @@ void PrintDone(const char* what, size_t built, size_t total) {
 	             static_cast<double>(ElapsedNs()) / 1e9, archive,
 	             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
 	SayTimes();
+	if (const auto steps = g_mem_steps.load(std::memory_order_relaxed); steps != 0) {
+		std::fprintf(stderr, "[psm] cache: builds held back near the memory limit meanwhile: %u steps, tightest %s, now %s\n", steps,
+		             MemCap::Name(static_cast<MemCap::Level>(g_mem_lowest.load(std::memory_order_relaxed))),
+		             MemCap::Name(Jobs::ThePool().MemLevel()));
+	}
 }
 
 // The first draws of later sessions need not wait for this list.
@@ -445,6 +497,10 @@ void Tune() {
 	if (!s.tuning.load(std::memory_order_relaxed)) {
 		return;
 	}
+	if (Jobs::ThePool().MemLevel() != MemCap::Level::Full) { // (fewer builds for memory: the rate says nothing about threads)
+		s.tune_capped.store(true, std::memory_order_relaxed);
+		return;
+	}
 	std::unique_lock lock(s.tune_mutex, std::try_to_lock);
 	if (!lock.owns_lock() || !s.tuning.load() || s.tuner == nullptr) {
 		return;
@@ -466,7 +522,7 @@ void SaveTuning() {
 		return;
 	}
 	s.tune_final = s.tuner->Best();
-	if (s.tuner->Windows() >= 6 && !s.tune_file.empty()) {
+	if (s.tuner->Windows() >= 6 && !s.tune_file.empty() && !s.tune_capped.load()) {
 		Prepare::SaveLearned(s.tune_file, s.tune_key, s.tune_final.load());
 	}
 }
@@ -676,6 +732,7 @@ std::vector<Records::Item> ListItems() {
 
 void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	auto& s = S();
+	InstallBuildMemCap(); // (live and background builds too, with or without a prepare)
 	SetDescribe(DescribeState);
 	if (!IsOpen() || Env("NPS5_PSM_PREPARE", 1) == 0) {
 		return;
@@ -698,6 +755,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.kernel_ns  = 0;
 		s.at_once    = 0;
 		s.tuning     = false;
+		s.tune_capped = false;
 		s.timed_ns   = 0;
 		s.base_convert  = GetShaderCounters().convert_ns;
 		s.base_library  = GetShaderCounters().library_ns;

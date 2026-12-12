@@ -6,6 +6,8 @@
 //
 //   NPS5_PSM_JOB_THREADS=<n>   threads (default: the Mac's fast cores - 2, 2 to 12)
 
+#include "graphics/psm/psm_memcap.h"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -177,6 +179,26 @@ public:
 	}
 	[[nodiscard]] uint32_t Threads() const { return m_count; }
 
+	// The memory controller's level (psm_memcap.h): how many builds may start while the process nears its memory limit.
+	// Builds that something waits for keep at least one; one the game waits for now always starts when no other such
+	// build runs. Tighter levels let what runs finish.
+	void SetMemLevel(MemCap::Level level) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_mem = level;
+		}
+		m_work.notify_all();
+	}
+	[[nodiscard]] MemCap::Level MemLevel() {
+		std::scoped_lock lock(m_mutex);
+		return m_mem;
+	}
+	// The count the memory levels are a part of: the boost while the game waits for all of it, else the threads.
+	[[nodiscard]] uint32_t FullCount() {
+		std::scoped_lock lock(m_mutex);
+		return m_boost != 0 ? m_boost : m_count;
+	}
+
 private:
 	using Key = std::pair<uint8_t, uint64_t>;
 	static Key  KeyOf(const Job& job) { return {static_cast<uint8_t>(job.need), job.order}; }
@@ -187,6 +209,17 @@ private:
 	[[nodiscard]] bool MayStart() const {
 		if (m_queue.empty()) {
 			return false;
+		}
+		if (m_mem != MemCap::Level::Full) {
+			const Job& head   = *m_queue.begin()->second;
+			const bool needed = head.need <= Need::Soon || (m_boost != 0 && head.need == Need::Ahead);
+			const auto cap    = MemCap::Cap(m_mem, m_boost != 0 ? m_boost : m_count, needed);
+			if (m_running >= cap && !(head.need == Need::Now && m_running_now == 0)) {
+				return false;
+			}
+			if (head.need == Need::Now && m_running_now == 0) {
+				return true; // (the game waits for it: past the boost and the kept thread too)
+			}
 		}
 		if (m_boost != 0) {
 			return m_running < m_boost; // (Boost() may lower it while threads run: they finish their item and wait)
@@ -202,7 +235,7 @@ private:
 		auto qos = QOS_CLASS_UNSPECIFIED;
 		for (;;) {
 			Handle job;
-			bool   ahead = false, boost = false;
+			bool   ahead = false, boost = false, now = false;
 			{
 				std::unique_lock lock(m_mutex);
 				m_work.wait(lock, [&] { return m_stop || MayStart(); });
@@ -214,6 +247,8 @@ private:
 				job->state = Job::State::Running;
 				ahead      = IsAhead(*job);
 				m_ahead += ahead ? 1 : 0;
+				now = job->need == Need::Now;
+				m_running_now += now ? 1 : 0;
 				m_running++;
 				boost = m_boost != 0;
 			}
@@ -229,6 +264,7 @@ private:
 				std::scoped_lock lock(m_mutex);
 				job->state = Job::State::Done;
 				m_ahead -= ahead ? 1 : 0;
+				m_running_now -= now ? 1 : 0;
 				m_running--;
 				m_done++;
 			}
@@ -241,7 +277,8 @@ private:
 	std::map<Key, Handle>    m_queue;
 	std::vector<std::thread> m_threads;
 	uint32_t                 m_count = 1, m_boost = 0, m_ahead = 0;
-	uint64_t                 m_order = 0, m_running = 0, m_done = 0;
+	uint64_t                 m_order = 0, m_running = 0, m_done = 0, m_running_now = 0;
+	MemCap::Level            m_mem = MemCap::Level::Full;
 	bool                     m_stop = false;
 };
 
