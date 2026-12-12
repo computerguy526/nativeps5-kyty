@@ -78,6 +78,8 @@ struct QueueFront {
 struct SubState {
 	Execution exec;
 	bool      began = false;
+	uint64_t  blocked_since_ns = 0; // diagnostic: first blocked slice without progress since the last progress
+	bool      blocked_said = false;
 };
 
 struct Glue {
@@ -85,6 +87,7 @@ struct Glue {
 	std::unordered_map<uint32_t, std::unique_ptr<QueueFront>> queues;
 	std::unordered_map<uint64_t, SubState>                  subs; // by admission sequence
 	bool                                                    logged_ce = false;
+	int                                                     blocked_lines = 0; // diagnostic lines printed (blocked submissions)
 };
 Glue g_glue;
 
@@ -242,6 +245,23 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 	}
 	const bool progressed = ss.exec.packets != packets_before;
 	const bool complete = ss.exec.Done();
+	// Diagnostic: a submission that stays blocked for 2 s says once where it stands (the packet it cannot pass and the words before it).
+	if (progressed || complete) { ss.blocked_since_ns = 0; }
+	else if (blocked && rt.ports != nullptr && rt.ports->now_ns != nullptr && !ss.blocked_said) {
+		const uint64_t now = rt.ports->now_ns();
+		if (ss.blocked_since_ns == 0) ss.blocked_since_ns = now;
+		else if (now - ss.blocked_since_ns >= 2'000'000'000ull && !ss.exec.stack.empty() && g_glue.blocked_lines < 8) {
+			ss.blocked_said = true; ++g_glue.blocked_lines; // at most 8 lines a run (a paused game blocks its compute queues for good reason)
+			const Cursor& cur = ss.exec.stack.back();
+			std::fprintf(stderr, "[keel-cp] submission %llu of queue 0x%x (guest 0x%llx, %u dwords) blocked 2 s at packet %llu, depth %zu, offset %u of %zu:",
+			             (unsigned long long)s.sequence, s.queue_id, (unsigned long long)s.addr, s.dwords, (unsigned long long)ss.exec.packets, ss.exec.stack.size(), cur.offset_dw, cur.commands.size());
+			const uint32_t from = cur.offset_dw >= 24 ? cur.offset_dw - 24 : 0;
+			for (uint32_t i = from; i < cur.commands.size() && i < cur.offset_dw + 12; i++) std::fprintf(stderr, "%s%08x", i == cur.offset_dw ? " | " : " ", cur.commands[i]);
+			std::fprintf(stderr, "\n");
+			char line[1024];
+			if (rt.sched != nullptr && rt.sched->FormatStats(line, sizeof(line)) > 0) std::fprintf(stderr, "[keel-cp] %s\n", line);
+		}
+	}
 	result.progress = progressed;
 	if (progressed) (void)glue::EndSlice(rt, true);
 	if (complete) {

@@ -5,6 +5,9 @@
 #ifndef KEEL_CP_BACK_PORTS_H_
 #define KEEL_CP_BACK_PORTS_H_
 
+#include <atomic>
+#include <mutex>
+
 #include "keel/cp/back.h"
 #include "keel/cp/flip.h"
 #include "keel/cp/labels.h"
@@ -21,12 +24,17 @@ struct CoreOptions {
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
 };
 
+// Threads: the ports are called on the CP's recorder thread; Complete runs on the renderer's completion runner (another thread
+// under psm). The label table, the word policy and the journal are plain containers, so every use of them is under Mu()
+// (Kyty's table sat under m_queue_mutex). The lock is never held across a renderer or port call that may wait for the GPU.
 class EngineCore final : public LabelsPort, public WaitsPort, public FlipsPort {
 public:
 	struct FlipUser { EngineCore* core; Back* back; };
 	EngineCore(Back& back, const CoreOptions& o);
 	Deps AsDeps() noexcept { return {this, this, this}; }
-	labels::Engine& Engine() noexcept { return m_engine; }
+	labels::Engine& Engine() noexcept { return m_engine; } // callers on a second thread hold Mu()
+	std::mutex&     Mu() noexcept { return m_mu; }
+	[[nodiscard]] uint64_t Completions() const noexcept { return m_completions.load(std::memory_order_relaxed); }
 	class Keel::Cp::Flip& FlipPart() noexcept { return m_flip; }
 
 	// LabelsPort
@@ -48,12 +56,25 @@ public:
 	// Completion of a table label on the completion runner (public for tests).
 	void Complete(labels::LabelId id, bool interrupt, int event_id, uint32_t context);
 	// Register the timeline writes queued during the last tick at a tick boundary (sched calls it at flush).
-	void OnTickBoundary(uint64_t tick) { m_engine.RegisterQueued(tick); }
+	void OnTickBoundary(uint64_t tick) { std::lock_guard<std::mutex> g(m_mu); m_engine.RegisterQueued(tick); }
+
+	// Diagnostic: the label events of late (a ring), printed when a WAIT_REG_MEM stays unanswered for 2 s ("[keel-cp] wait stuck").
+	struct LabelEvent { char kind; uint8_t bytes; uint64_t addr, value, tick; };
+	[[nodiscard]] uint64_t StuckReports() const noexcept { return m_stuck_reports; }
 
 private:
 	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value);
+	void NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick);
+	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&);
+	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; };
+	LabelEvent      m_events[256] {};
+	uint64_t        m_event_count = 0;
+	StuckSlot       m_stuck[8] {};   // one per waited word (several queues wait at once)
+	uint64_t        m_stuck_reports = 0;
 	Back&           m_back;
 	CoreOptions     m_o;
+	std::mutex      m_mu;            // m_engine, m_journal, the diagnostic ring
+	std::atomic<uint64_t> m_completions {0}; // labels completed so far (a wait that failed across one evaluates again)
 	labels::Engine  m_engine;
 	waits::Journal  m_journal;
 	waits::Predicate m_predicate;
