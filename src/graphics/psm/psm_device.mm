@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_capture.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_foliage_counts.h"
@@ -455,6 +456,9 @@ void PerfLine() {
 	}
 	if (FormatTextureStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] tex: %s\n", line);
+	}
+	if (FormatBindPlanStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] bind plan: %s\n", line);
 	}
 	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] mem: %s\n", line);

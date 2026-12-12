@@ -128,12 +128,30 @@ struct TextureRef {
 	// between calls TouchTexture(surface) first (surface null: a null texture, nothing to call).
 	bool           stable      = false;
 	void*          surface     = nullptr;
+	// NPS5_PSM_BIND_PLAN: stable, and no compression data in play (no clear to wait for, no meta to note).
+	bool           plannable   = false;
 };
 // What GetTexture does for a surface it has found: contents brought up to date, its use noted.
 // TextureStamp() moves when that replaced the texture.
 void TouchTexture(void* surface);
 // Changes whenever a stable answer may; 0: none may be kept now.
 [[nodiscard]] uint64_t TextureStamp() noexcept;
+// NPS5_PSM_BIND_PLAN (psm_bindplan.h), recording thread. Global: 0 while no plan may be used (strict,
+// unmaps or failed uploads pending), else it moves when the guest map changes or any surface is dropped
+// (plans hold surface pointers). Generation of a surface / of an address: moves whenever what a T# of
+// that address resolves to may (a surface made there, turned target, first written, recreated, its
+// first level changed). PlanTouch: TouchTexture, then the surface's serial; 0: it may not be bound
+// from a plan now (a target, a mirror's copy, compression data).
+[[nodiscard]] uint64_t TexturePlanGlobal() noexcept;
+[[nodiscard]] uint64_t TexturePlanSurfaceGen(const void* surface) noexcept;
+[[nodiscard]] uint64_t TexturePlanAddressGen(uint64_t address) noexcept;
+[[nodiscard]] uint64_t TexturePlanTouch(void* surface);
+// The guest address of a T# (BASE_ADDRESS).
+[[nodiscard]] uint64_t TextureAddressOf(const uint32_t* words) noexcept;
+struct TexturePlanCounts {
+	uint64_t moves = 0, drops = 0;
+};
+[[nodiscard]] TexturePlanCounts GetTexturePlanCounts() noexcept;
 
 // The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
 // Storage use: marks the surface as GPU-written by the current command buffer.
