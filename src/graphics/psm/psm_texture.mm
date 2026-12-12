@@ -2599,6 +2599,33 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	}
 }
 
+// NPS5_PSM_FILL_INSIDE=1 (rayflick 12-13, 0): a proven fill (a kernel that writes one word over all of its range) makes the
+// memory newer for every GPU-written image wholly inside it, whatever its size against the fill's (NoteMemoryWritten's cover
+// rule asks for about the image's own size: the binding of a whole heap says nothing). Rayman TNT1: one frame's 5.25 MiB zero
+// fill lies over the other frame's 1/8-size luminance images; the hardware zeroes them, psm kept the old ones (dark frames).
+bool FillInsideOn() {
+	const char* v = std::getenv("NPS5_PSM_FILL_INSIDE"); // read per fill (rare): the unit test turns it on midway
+	return v != nullptr && v[0] == '1';
+}
+
+uint32_t NoteFillInside(uint64_t address, uint64_t size) {
+	if (!FillInsideOn() || size < 4096) {
+		return 0;
+	}
+	uint32_t marked = 0;
+	for (auto* s: Targets()) {
+		if (s->gpu_written && !s->memory_newer && s->samples == 1 && s->address >= address &&
+		    s->address + s->size <= address + size) {
+			s->memory_newer = true;
+			marked++;
+			if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+				SurfLine("memory newer, inside a fill", *s);
+			}
+		}
+	}
+	return marked;
+}
+
 bool PublishTarget(uint64_t address, uint64_t size) {
 	const auto newest = [&]() -> Surface* {
 		auto*    list  = SurfacesAt(address);

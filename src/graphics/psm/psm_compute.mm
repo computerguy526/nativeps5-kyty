@@ -953,6 +953,9 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		g_stats.surface_fills++; // a surface's next pass clears instead
 		return;
 	}
+	if (fill) {
+		(void)NoteFillInside(fill_address, fill_size); // NPS5_PSM_FILL_INSIDE: images wholly inside it read the fill
+	}
 
 	if (!fill) {
 		ExpandHtiles(program->info, *input.stage.resources); // NPS5_PSM_HTILE_EXPAND

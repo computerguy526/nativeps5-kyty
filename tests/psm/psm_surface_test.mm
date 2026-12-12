@@ -1081,6 +1081,44 @@ PSM_TEST(memory_clear_over_a_target) {
 	PSM_EQ(texels.back(), 0x40);
 }
 
+// NPS5_PSM_FILL_INSIDE=1 (rayflick 12-13): a proven fill much larger than an image, wholly over it, is that image's newest
+// bytes (the cover rule alone keeps it: the fill is far bigger than the image). Off: kept as before.
+PSM_TEST(a_fill_over_a_small_image_is_its_memory) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x2c40000;
+	d.format  = BufferFormat::k8_8_8_8UNorm;
+	d.width = d.height = 128; // one 64 KiB block
+	const auto target = AcquireTarget(d);
+	auto*      pass   = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture     = target;
+	pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+	[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
+	MarkTargetWritten(d.address);
+	// A 1 MiB zero fill from 256 KiB below the image: far more than the image's own size.
+	std::memset(Guest(d.address - 0x40000), 0, 0x100000);
+	g_gpu_write = g_tick;
+	NoteMemoryWritten(d.address - 0x40000, 0x100000);
+	const auto uploads = GetTextureStats().uploads;
+	PSM_EQ(NoteFillInside(d.address - 0x40000, 0x100000), 0u); // off: nothing
+	PSM_CHECK(AcquireTarget(d) == target && GetTextureStats().uploads == uploads);
+	setenv("NPS5_PSM_FILL_INSIDE", "1", 1);
+	PSM_EQ(NoteFillInside(d.address + 0x1000, 0x100000), 0u); // not wholly inside: kept
+	PSM_EQ(NoteFillInside(d.address - 0x40000, 0x100000), 1u);
+	bool fresh = true;
+	PSM_CHECK(AcquireTarget(d, &fresh) == target && !fresh);
+	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	const auto texels = ReadTexture(target, 4);
+	g_gpu_write       = 0;
+	PSM_EQ(texels[0], 0x00);
+	PSM_EQ(texels.back(), 0x00);
+}
+
 PSM_TEST(a_smaller_texture_over_a_target_mirrors_it) {
 	if (PsmTest::Device() == nil) {
 		return;
