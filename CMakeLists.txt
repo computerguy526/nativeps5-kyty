@@ -1627,6 +1627,10 @@ target_include_directories(exit_program_flush_tests PRIVATE ${inc_headers} "${KY
 # nps5 prepresume: KYTY_PREPARE_CARD_NOTE, the loading card's resume line (graphics/prepareCardNote.h), header only.
 add_executable(prepare_card_note_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PrepareCardNoteTests.cpp")
 target_include_directories(prepare_card_note_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 mem16: 16 GB Mac rule of the self memory limit (hybrid/compressedCount.h), header only.
+add_executable(compressed_count_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CompressedCountTests.cpp")
+target_include_directories(compressed_count_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 memgov: KYTY_FOOTPRINT_GOVERNOR state machine (hybrid/footprintGovernor.h), header only.
 add_executable(footprint_governor_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FootprintGovernorTests.cpp")
 target_include_directories(footprint_governor_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2639,6 +2643,7 @@ if(BUILD_TESTING)
 	add_test(NAME exit_program_flush COMMAND $<TARGET_FILE:exit_program_flush_tests>)
 	add_test(NAME prepare_card_note COMMAND $<TARGET_FILE:prepare_card_note_tests>)
 	add_test(NAME footprint_governor COMMAND $<TARGET_FILE:footprint_governor_tests>)
+	add_test(NAME compressed_count COMMAND $<TARGET_FILE:compressed_count_tests>)
 	add_test(NAME level_release COMMAND $<TARGET_FILE:level_release_tests>)
 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -3877,6 +3882,7 @@ if(BUILD_TESTING)
 		exit_program_flush_tests
 		prepare_card_note_tests
 		footprint_governor_tests
+		compressed_count_tests
 		device_compat_tests
 		shader_precompile_tests
 		common_tests

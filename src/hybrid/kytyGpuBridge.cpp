@@ -31,6 +31,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "hybrid/compressedCount.h"
 #include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
 #include "hybrid/kytyGpuApi.h"
@@ -58,6 +59,7 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/sysctl.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -1202,6 +1204,23 @@ void StartSelfMemoryLimit() {
 	if (limit <= 0) {
 		return;
 	}
+	// 16 GB Mac rule (USER 2026-12-03; hybrid/compressedCount.h): compressed pages count at their
+	// compressed size on Macs with <= 16 GiB, for the limit, the governor and the level release.
+	// NPS5_SELF_MEM_COUNT_COMPRESSED=1/0 forces it on/off. Bigger Macs: unchanged.
+	uint64_t ram_bytes = 0;
+	{
+		size_t size = sizeof(ram_bytes);
+		if (sysctlbyname("hw.memsize", &ram_bytes, &size, nullptr, 0) != 0) {
+			ram_bytes = 0;
+		}
+	}
+	const bool count_compressed =
+	    Hybrid::CompressedCountEnabled(std::getenv("NPS5_SELF_MEM_COUNT_COMPRESSED"), ram_bytes);
+	std::fprintf(stderr,
+	             "[selfguard] kyty: compressed pages count %s (RAM %llu MiB, "
+	             "NPS5_SELF_MEM_COUNT_COMPRESSED=1/0 forces)\n",
+	             count_compressed ? "at their compressed size (16 GB rule)" : "in full",
+	             static_cast<unsigned long long>(ram_bytes >> 20u));
 	// KYTY_FOOTPRINT_GOVERNOR=1 (default off): see hybrid/footprintGovernor.h. Never changes the
 	// limit.
 	const auto gov_config = Hybrid::FootprintConfigFromEnv(
@@ -1245,8 +1264,9 @@ void StartSelfMemoryLimit() {
 			             level_config.factor_permille / 10);
 		}
 	}
-	std::thread([limit, gov_config, level_config] {
-		uint64_t                  peak = 0;
+	std::thread([limit, gov_config, level_config, count_compressed] {
+		uint64_t                  peak    = 0;
+		uint64_t                  samples = 0;
 		Hybrid::FootprintGovernor governor(gov_config);
 		Hybrid::LevelRelease      level(level_config);
 		const auto*               level_phase =
@@ -1257,8 +1277,30 @@ void StartSelfMemoryLimit() {
 			mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
 			if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info),
 			              &count) == KERN_SUCCESS) {
-				const uint64_t mib = info.phys_footprint >> 20u;
+				const uint64_t full_mib = info.phys_footprint >> 20u;
+				uint64_t       counted  = info.phys_footprint;
+				if (count_compressed) {
+					vm_statistics64_data_t vm {};
+					mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
+					if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+					                      reinterpret_cast<host_info64_t>(&vm),
+					                      &vm_count) == KERN_SUCCESS) {
+						counted = Hybrid::CountedFootprintBytes(
+						    info.phys_footprint, info.compressed,
+						    vm.total_uncompressed_pages_in_compressor, vm.compressor_page_count,
+						    true);
+					}
+				}
+				const uint64_t mib = counted >> 20u;
 				peak               = std::max(peak, mib);
+				if (count_compressed && (++samples % 120u) == 0) { // every 30 s
+					std::fprintf(stderr,
+					             "[selfguard] counted %llu MiB (full footprint %llu, task compressed "
+					             "%llu MiB), limit %ld\n",
+					             static_cast<unsigned long long>(mib),
+					             static_cast<unsigned long long>(full_mib),
+					             static_cast<unsigned long long>(info.compressed >> 20u), limit);
+				}
 				if (governor.Usable()) {
 					const auto now_ms = static_cast<uint64_t>(
 					    std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1309,8 +1351,10 @@ void StartSelfMemoryLimit() {
 				if (mib > static_cast<uint64_t>(limit)) {
 					std::fprintf(stderr,
 					             "[RED] self memory limit: kyty: footprint %llu MiB > %ld MiB, "
-					             "exiting with code 86\n",
-					             static_cast<unsigned long long>(mib), limit);
+					             "exiting with code 86 (full footprint %llu MiB, compressed %s)\n",
+					             static_cast<unsigned long long>(mib), limit,
+					             static_cast<unsigned long long>(full_mib),
+					             count_compressed ? "at compressed size" : "in full");
 					std::fflush(stderr);
 					std::fflush(stdout);
 					// Whoever started the process can tell it from a GPU error (hybrid/exitReason.h).
