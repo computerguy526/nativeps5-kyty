@@ -16,6 +16,7 @@
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_foliage_counts.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_flightrec.h"
@@ -503,34 +504,11 @@ int DumpShownMode() {
 }
 
 namespace {
-// A w x h BGRA8 texture `source` is drawn into (scaled) with the present shader, read back once `cb` completes.
-id<MTLTexture> EncodeDumpCopy(id<MTLCommandBuffer> cb, id<MTLTexture> source, uint32_t w, uint32_t h, bool as_shown) {
-	MTLTextureDescriptor* desc =
-	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-	                                                       width:w
-	                                                      height:h
-	                                                   mipmapped:NO];
-	desc.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-	desc.storageMode = MTLStorageModeShared;
-	id<MTLTexture> small = [g.device newTextureWithDescriptor:desc];
-	if (small == nil || g.present_pipeline == nil) {
-		return nil;
-	}
-	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-	pass.colorAttachments[0].texture     = small;
-	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
-	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-	if (as_shown) {
-		[enc setRenderPipelineState:g.present_pipeline]; // the window's picture is shown as it is
-	} else {
-		SetPresentPipeline(enc);
-	}
-	[enc setFragmentTexture:source atIndex:0];
-	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
-	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-	[enc endEncoding];
-	return small;
+// The scaled copy (psm_dump_copy.h) with the present shader; as_shown: the window's picture, shown as it is.
+id<MTLTexture> DumpCopy(id<MTLCommandBuffer> cb, id<MTLTexture> source, uint32_t w, uint32_t h, bool as_shown, bool ordered) {
+	const bool pq = !as_shown && g.present_pq && g.present_pq_pipeline != nil;
+	return EncodeDumpCopy(g.device, cb, source, w, h, pq ? g.present_pq_pipeline : g.present_pipeline, g.present_sampler,
+	                      ordered, pq ? &g.pq_to_sdr : nullptr, pq ? sizeof(g.pq_to_sdr) : 0);
 }
 
 // Once `cb` completes: `small` as a top-down BGRA BMP <path>/<name>, and the [kyty-dump] line.
@@ -578,7 +556,7 @@ void DumpShown(id<MTLTexture> shown) {
 	}
 	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
 	const uint32_t    w = full ? static_cast<uint32_t>(shown.width) : 960u, h = full ? static_cast<uint32_t>(shown.height) : 540u;
-	id<MTLTexture>    small = EncodeDumpCopy(CommandBuffer(), shown, w, h, true);
+	id<MTLTexture>    small = DumpCopy(CommandBuffer(), shown, w, h, true, false);
 	if (small == nil) {
 		return;
 	}
@@ -629,7 +607,10 @@ void DumpFrame(id<MTLTexture> source) {
 	const bool        full      = full_word || captured;
 	const uint32_t    w = full ? static_cast<uint32_t>(source.width) : 960u, h = full ? static_cast<uint32_t>(source.height) : 540u;
 	id<MTLCommandBuffer> cb    = [g.queue commandBuffer];
-	id<MTLTexture>       small = EncodeDumpCopy(cb, source, w, h, false);
+	// NPS5_PSM_DUMP_ORDERED=0: the read of the display buffer as before 12-13, in a command buffer that waits for nothing
+	// (it could show the buffer's picture of two frames before: the A-B-A "repeated frames" of all-frame captures).
+	static const bool ordered = EnvBool("NPS5_PSM_DUMP_ORDERED", true);
+	id<MTLTexture>       small = DumpCopy(cb, source, w, h, false, ordered && g.hooks_sync);
 	if (small == nil) {
 		return;
 	}
