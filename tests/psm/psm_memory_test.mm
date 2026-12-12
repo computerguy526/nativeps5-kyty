@@ -313,6 +313,24 @@ void TestBatchPublish(Gpu& gpu) {
 	UnmapGuest(at, 400 * MB);
 }
 
+// DescribeAddress (the stall sampler's naming of a register value).
+void TestDescribe() {
+	const uint64_t at = Base + (uint64_t {28} << 30u);
+	MapGuest(at, 64 * MB);
+	Fill(at, 8 * MB, 3);
+	const auto ref = M::Resolve(at + 2 * MB, 4096);
+	CHECK(ref);
+	const std::string in_window = M::DescribeAddress(at + 2 * MB);
+	CHECK(in_window.find("in win 0x") != std::string::npos);
+	const std::string view = M::DescribeAddress(reinterpret_cast<uint64_t>(ref.buffer.contents) + ref.offset);
+	CHECK(view.find("view of win 0x") != std::string::npos);
+	const std::string gap = M::DescribeAddress(at + 60 * MB); // mapped, no window made over it
+	CHECK(gap.find("mapped") != std::string::npos || gap.find("in win") != std::string::npos);
+	CHECK(M::DescribeAddress(0).empty());
+	CHECK(M::DescribeAddress(uint64_t {1} << 50u).empty());
+	UnmapGuest(at, 64 * MB);
+}
+
 // psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
 // over the border that had no window. Returns the words read old.
 uint32_t StaleWords(Gpu& gpu, uint64_t border, bool ordered) {
@@ -861,6 +879,7 @@ PSM_TEST(guest_memory) {
 	TestOneBuffer(gpu);
 	TestCut();
 	TestBatchPublish(gpu);
+	TestDescribe();
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);

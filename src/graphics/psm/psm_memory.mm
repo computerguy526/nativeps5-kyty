@@ -1244,6 +1244,43 @@ void SetUntracked(bool untracked) {
 	g_untracked = untracked;
 }
 
+std::string DescribeAddress(uint64_t value) {
+	char buf[160];
+	const Guard lock(g_win_lock);
+	// A host pointer into a window's own view.
+	for (const auto& [base, w]: g_windows) {
+		const auto view = reinterpret_cast<uint64_t>(w->buffer.contents) + (w->base - w->origin);
+		if (value >= view && value < view + (w->end - w->base)) {
+			std::snprintf(buf, sizeof(buf), "view of win 0x%llx+%lluMB (+0x%llx)", static_cast<unsigned long long>(w->base),
+			              static_cast<unsigned long long>((w->end - w->base) >> 20u), static_cast<unsigned long long>(value - view));
+			return buf;
+		}
+	}
+	// A host pointer into the guest arena, or a guest address.
+	uint64_t guest = value;
+	const char* kind = "guest";
+	if (const uint64_t bias = Guest::Bias(); bias != 0 && value >= bias && value - bias < AddressLimit) {
+		guest = value - bias;
+		kind  = "arena";
+	}
+	if (guest == 0 || guest >= AddressLimit) return {};
+	const auto it = FirstBehind(guest);
+	if (it != g_windows.end() && guest >= it->second->base && guest < it->second->end) {
+		std::snprintf(buf, sizeof(buf), "%s 0x%llx in win 0x%llx+%lluMB (used f-%llu)", kind, static_cast<unsigned long long>(guest),
+		              static_cast<unsigned long long>(it->second->base),
+		              static_cast<unsigned long long>((it->second->end - it->second->base) >> 20u),
+		              static_cast<unsigned long long>(g_frame - it->second->used));
+		return buf;
+	}
+	uint64_t run_base = 0, run_end = 0;
+	if (FindRun(guest, run_base, run_end)) {
+		std::snprintf(buf, sizeof(buf), "%s 0x%llx mapped (run 0x%llx+%lluMB), no window", kind, static_cast<unsigned long long>(guest),
+		              static_cast<unsigned long long>(run_base), static_cast<unsigned long long>((run_end - run_base) >> 20u));
+		return buf;
+	}
+	return {};
+}
+
 void SetBatchPublish(bool on) {
 	g_batch_publish = on;
 }

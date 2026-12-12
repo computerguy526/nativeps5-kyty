@@ -26,6 +26,7 @@
 #include "graphics/psm/psm_heaps.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #ifdef __OBJC__
@@ -189,6 +190,10 @@ void SetUntracked(bool untracked);
 // New windows enter the BDA page table together at the next CommitResidency (one residency commit for
 // a burst). Default off; NPS5_PSM_WINDOW_BATCH=1.
 void SetBatchPublish(bool on);
+// A diagnostic: names the memory a 64-bit value points into, for a register of a stalled thread (psm_stallsample.h): a host
+// pointer into a window's view or into the guest arena, or a guest address: "win <guest base>+<MB>MB <what>", "guest
+// <address> no window", ... "" for anything else. Takes the window lock: never from a thread that is stopped.
+std::string DescribeAddress(uint64_t value);
 
 // --- guest range -> buffer ----------------------------------------------------------------------
 // One contiguous buffer holding [address, +size). A range running past its mapping is clamped
