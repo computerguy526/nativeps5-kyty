@@ -7,6 +7,7 @@
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_lodstats.h"
+#include "graphics/psm/psm_maskcopy.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
@@ -181,6 +182,10 @@ struct Resolver {
 				                     snapshot.uniform_fill.resource == index;
 				// Metadata is small. A larger binding that is not known to be filled whole (a heap, a
 				// queue of a whole scene) says nothing about metadata that lies in it too.
+				// NPS5_PSM_META_MASKCOPY (off): a masked-copy kernel says itself what it writes (psm_maskcopy.h).
+				if (!dispatch->fill && !uniform && MaskCopyWrite(index, base, ref.size)) {
+					return;
+				}
 				if (!dispatch->fill && !uniform && ref.size > MetadataLimit) {
 					return;
 				}
@@ -207,6 +212,52 @@ struct Resolver {
 				}
 			}
 		}
+	}
+
+	// True: the kernel is one of NPS5_PSM_META_MASKCOPY's and its write was noted - count elements, each piece of metadata
+	// with the word that the source holds for it - instead of a write of an unknown word to the whole binding.
+	[[nodiscard]] bool MaskCopyWrite(uint32_t index, uint64_t base, uint64_t size) const {
+		const auto& rules = MaskCopy::EnvRules();
+		static const bool said = [&rules] {
+			uint32_t rejected = 0;
+			(void)MaskCopy::EnvRules(&rejected);
+			if (rejected != 0 || !rules.empty()) {
+				PSM_LOG("metadata: masked-copy rules %zu, left out %u", rules.size(), rejected);
+			}
+			return true;
+		}();
+		(void)said;
+		if (rules.empty()) {
+			return false;
+		}
+		const auto* rule = MaskCopy::Find(rules, info.shader_hash, index);
+		if (rule == nullptr || rule->src >= info.info.buffers.size() || info.info.buffers[rule->src].written) {
+			return false;
+		}
+		const auto w = MaskCopy::Decide(*rule, snapshot.flattened_srt, size / 4u, 0);
+		if (!w.known) {
+			return false;
+		}
+		const auto source = Decode<ShaderBufferResource>(snapshot.buffers[rule->src]);
+		uint32_t   word   = 0;
+		const bool read   = w.fill && source.Base48() != 0 && Memory::Read(source.Base48(), &word, sizeof(word));
+		uint32_t   noted  = 0;
+		if (w.fill && read && w.bytes != 0) {
+			NoteMetadataWrite(base, w.bytes, true, word);
+		} else if (!w.fill && w.bytes != 0) {
+			noted = NoteMetadataCopy(base, w.bytes, source.Base48(), w.mask);
+		}
+		// (A fill whose word could not be read, a piece that wraps in the source: the ranges keep their state.)
+		static const int64_t lines = EnvInt("NPS5_PSM_META_MASKCOPY_LOG", 0);
+		if (static int64_t logged = 0; logged < lines) {
+			logged++;
+			PSM_LOG("metadata maskcopy f%llu: cs %016llx 0x%llx+0x%llx of 0x%llx %s word %08x%s mask %08x src 0x%llx pieces %u",
+			        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+			        static_cast<unsigned long long>(info.shader_hash), static_cast<unsigned long long>(base),
+			        static_cast<unsigned long long>(w.bytes), static_cast<unsigned long long>(size), w.fill ? "fill" : "copy", word,
+			        w.fill && !read ? " (not read)" : "", w.mask, static_cast<unsigned long long>(source.Base48()), noted);
+		}
+		return true;
 	}
 
 	// Whether the stage reads metadata of about `size` bytes: what it writes to other metadata is a

@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_maskcopy.h"
 #include "graphics/psm/psm_dump.h"
 
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -874,6 +875,50 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	if (word_known && size <= (uint64_t {8} << 20u)) {
 		g_fills[g_fill_next++ % g_fills.size()] = fill;
 	}
+}
+
+uint32_t NoteMetadataCopy(uint64_t address, uint64_t size, uint64_t source, uint32_t mask) {
+	if (size == 0 || address == 0 || source == 0) {
+		return 0;
+	}
+	std::vector<uint32_t> words;
+	uint32_t              noted = 0;
+	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+		auto& range = it->second;
+		if (it->first + range.size <= address) {
+			continue;
+		}
+		const uint32_t slices = std::clamp(range.slices, 1u, 64u);
+		const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
+		for (uint32_t i = 0; i < slices; i++) {
+			const uint64_t lo = (std::max(it->first + i * slice, address) + 3u) & ~uint64_t {3};
+			const uint64_t hi = std::min(it->first + (i + 1) * slice, address + size) & ~uint64_t {3};
+			uint64_t       from = 0;
+			if (hi <= lo || !MaskCopy::SourceRun(mask, (lo - address) / 4u, (hi - lo) / 4u, from)) {
+				continue;
+			}
+			words.resize((hi - lo) / 4u);
+			if (!Memory::Read(source + from * 4u, words.data(), hi - lo)) {
+				continue;
+			}
+			Fill       fill {lo, hi - lo, true, 0xffffffffu}; // mixed: a copy, no clear
+			const bool one = MaskCopy::UniformWord(words, fill.word);
+			static const int64_t lines = EnvInt("NPS5_PSM_META_MASKCOPY_LOG", 0);
+			if (static int64_t logged = 0; logged < lines) {
+				logged++;
+				PSM_LOG("metadata copy f%llu: 0x%llx kind %u slice %u/%u: %s %08x, armed %llx",
+				        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+				        static_cast<unsigned long long>(it->first), static_cast<unsigned>(range.kind), i, slices,
+				        one ? "word" : "mixed, first", one ? fill.word : words[0], static_cast<unsigned long long>(range.armed));
+			}
+			ApplyFill(it->first, range, fill);
+			noted++;
+		}
+	}
+	if (noted != 0) {
+		g_counters.meta_writes++;
+	}
+	return noted;
 }
 
 namespace {
