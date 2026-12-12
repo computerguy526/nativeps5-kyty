@@ -2,6 +2,7 @@
 // Owner: part shadow. Canonical tuples, comparator, dirty soundness, text format.
 #include "../check.h"
 #include "keel/cp/shadow.h"
+#include "keel/cp/shadow_watch.h"
 #include <cstring>
 using namespace Keel::Cp;
 using namespace Keel::Cp::shadow;
@@ -91,5 +92,35 @@ int main() {
 	}
 	// shadow off = zero cost: a null Report is legal and nothing allocates for equal ops (counters only)
 	{ Comparator c(nullptr, nullptr); c.BeginStream(1); CHECK(c.Op(base, base)); CHECK_EQ(c.Totals().ops, 1u); }
+	// watcher rules (shadow_watch.h): a live game's count never stands still, so the tally must go out on a timer
+	{
+		Watch w(WatchRule{10, 0, 50000});
+		CHECK(!w.Tick(0).line); CHECK(!w.Tick(0).line);              // nothing compared yet: no line
+		Watch::Act a = w.Tick(5); CHECK(a.line && !a.stop);           // the first compared items: a line at once
+		int lines = 0; uint64_t n = 5;
+		for (int s = 0; s < 60; s++) { n += 100; a = w.Tick(n); CHECK(!a.stop); lines += a.line ? 1 : 0; } // a rendering game, 60 s
+		CHECK_EQ(lines, 6);                                           // one line per 10 s
+		lines = 0; for (int s = 0; s < 60; s++) lines += w.Tick(n).line ? 1 : 0;
+		CHECK(lines <= 1);                                            // idle: at most the line that reports the last count
+		lines = 0; for (int s = 0; s < 30; s++) lines += w.Tick(n).line ? 1 : 0;
+		CHECK_EQ(lines, 0);                                           // ... and then silence
+		a = w.Tick(n + 1); CHECK(a.line);                             // it moves again after a long pause: a line
+	}
+	{ // the last count always reaches a line: stop feeding right after a line, the remainder is printed one period later
+		Watch w(WatchRule{10, 0, 50000}); CHECK(w.Tick(1).line); CHECK(!w.Tick(7).line);
+		int lines = 0, at = -1; for (int s = 0; s < 12; s++) if (w.Tick(7).line) { lines++; at = s; }
+		CHECK_EQ(lines, 1); CHECK(at <= 9);
+	}
+	{ // smoke stop as before: min items reached and the count still for the idle time; never while it moves
+		Watch w(WatchRule{10, 3, 100}); uint64_t n = 0; bool stopped = false;
+		for (int s = 0; s < 50; s++) { n += 10; stopped = stopped || w.Tick(n).stop; }
+		CHECK(!stopped); CHECK(n >= 100);                             // moving count: no stop (the live-game case)
+		CHECK(!w.Tick(n).stop); CHECK(!w.Tick(n).stop); CHECK(w.Tick(n).stop); // still for 3 s
+		Watch few(WatchRule{10, 3, 100}); (void)few.Tick(50); bool s2 = false; for (int s = 0; s < 20; s++) s2 = s2 || few.Tick(50).stop;
+		CHECK(!s2);                                                   // below the minimum: no stop
+		Watch off(WatchRule{0, 0, 0}); bool any = false; for (uint64_t i = 1; i < 40; i++) { const auto x = off.Tick(i * 3); any = any || x.line || x.stop; }
+		CHECK(!any);                                                  // both rules off: nothing
+		Watch only(WatchRule{0, 2, 1}); (void)only.Tick(9); CHECK(!only.Tick(9).line); CHECK(only.Tick(9).stop); // smoke without lines
+	}
 	return Finish("cp_shadow_test");
 }

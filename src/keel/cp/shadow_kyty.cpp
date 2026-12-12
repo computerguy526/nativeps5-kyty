@@ -4,6 +4,7 @@
 // Built into keel_gpu only (not in the keel_cp static library).
 #include "keel/cp/shadow.h"
 #include "keel/cp/shadow_tap.h"
+#include "keel/cp/shadow_watch.h"
 
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/cpOps.h"
@@ -13,6 +14,7 @@
 #include "keel/diag.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -356,16 +358,20 @@ void ReportCb(void* ctx, bool match, const std::string& detail) {
 	(void)ctx; (void)match; (void)detail;
 #endif
 }
-// KEEL_CP_SMOKE_STOP=<idle seconds>: fast smoke tier. Once KEEL_CP_SMOKE_MIN (default 50000) items were compared and the count has not
-// moved for the idle time, print the tally and exit 0 (a mismatch exits 3 at once with KEEL_CP_SHADOW_EXIT=1 as before).
-void StartSmokeWatch(State& st) {
-	const char* e = std::getenv("KEEL_CP_SMOKE_STOP");
-	const int idle = e != nullptr ? std::atoi(e) : 0;
-	if (idle <= 0) return;
-	const char* m = std::getenv("KEEL_CP_SMOKE_MIN");
-	const uint64_t min_items = m != nullptr ? std::strtoull(m, nullptr, 10) : 50000;
-	std::thread([&st, idle, min_items] {
-		uint64_t last = 0; int still = 0;
+// The watcher thread (shadow_watch.h has the rules), started with the first comparator:
+//  - a [keel-shadow] cp line with the first compared items and then every KEEL_CP_SHADOW_LINE_S seconds (default 10, 0: off) while
+//    the count moves. A game run ends by a signal, so the atexit report never runs: without these lines a KEEL_CP=2 run that
+//    rendered for minutes printed no tally at all. The last line wins (keel_gate.py).
+//  - KEEL_CP_SMOKE_STOP=<idle seconds>: fast smoke tier. Once KEEL_CP_SMOKE_MIN (default 50000) items were compared and the count
+//    has not moved for the idle time, print the tally and exit 0 (a mismatch exits 3 at once with KEEL_CP_SHADOW_EXIT=1 as before).
+void StartWatch(State& st) {
+	shadow::WatchRule rule;
+	if (const char* e = std::getenv("KEEL_CP_SHADOW_LINE_S"); e != nullptr && *e != 0) rule.line_every = static_cast<uint32_t>(std::max(0, std::atoi(e)));
+	if (const char* e = std::getenv("KEEL_CP_SMOKE_STOP"); e != nullptr) rule.smoke_idle = static_cast<uint32_t>(std::max(0, std::atoi(e)));
+	if (const char* m = std::getenv("KEEL_CP_SMOKE_MIN"); m != nullptr) rule.smoke_min = std::strtoull(m, nullptr, 10);
+	if (rule.line_every == 0 && rule.smoke_idle == 0) return;
+	std::thread([&st, rule] {
+		shadow::Watch watch(rule);
 		for (;;) {
 			std::this_thread::sleep_for(std::chrono::seconds(1));
 			uint64_t total = 0;
@@ -373,12 +379,11 @@ void StartSmokeWatch(State& st) {
 				std::lock_guard<std::mutex> lock(st.mu);
 				for (auto& kv: st.streams) if (kv.second.cmp) total += kv.second.cmp->Totals().Compared();
 			}
-			still = (total == last) ? still + 1 : 0;
-			last = total;
-			if (total >= min_items && still >= idle) {
-				Report();
+			const auto act = watch.Tick(total);
+			if (act.line || act.stop) Report();
+			if (act.stop) {
 #if defined(KEEL_GPU)
-				Keel::Diag::Log("[keel-shadow-detail] cp: smoke stop, " + std::to_string(total) + " compared, idle " + std::to_string(idle) + " s\n");
+				Keel::Diag::Log("[keel-shadow-detail] cp: smoke stop, " + std::to_string(total) + " compared, idle " + std::to_string(rule.smoke_idle) + " s\n");
 #endif
 				std::fflush(stdout);
 				std::_Exit(0);
@@ -394,7 +399,7 @@ shadow::Comparator& Cmp(State& st, Follow& f) {
 			const char* e = std::getenv("KEEL_CP_SHADOW_EXIT");
 			st.exit_on_mismatch = e != nullptr && e[0] == '1';
 			std::atexit([] { Report(); });
-			StartSmokeWatch(st);
+			StartWatch(st);
 		}
 	}
 	return *f.cmp;

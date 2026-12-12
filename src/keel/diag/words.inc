@@ -22,6 +22,7 @@ KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics li
 KEEL_WORD(KEEL_CP_SHADOW_EXIT, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
 KEEL_WORD(KEEL_CP_SMOKE_STOP, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
 KEEL_WORD(KEEL_CP_SMOKE_MIN, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
+KEEL_WORD(KEEL_CP_SHADOW_LINE_S, Int, "10", "keel", "keel_cp shadow (KEEL_CP=2): seconds between [keel-shadow] cp lines while the count moves (0: only at exit)")
 KEEL_WORD(KEEL_SIGNPOSTS, Bool, "0", "keel", "1: os_signpost intervals and events for submissions, slices, waits, flushes (keel.cp)")
 KEEL_WORD(NPS5_EXIT_REASON, Path, "", "kyty", "file for the exit-reason line (v1 <reason> <code> <pid> <unix s> <words>); 0: none")
 KEEL_WORD(KYTY_LIVE_FILE, Path, "", "kyty", "live switch file: KEY=VALUE lines applied at the next guest flip")
