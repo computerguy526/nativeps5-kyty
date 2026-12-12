@@ -670,6 +670,9 @@ void SetDefaultRows(std::string rows);
 }
 // The pins of one draw's vertex program (none while STILL is off).
 [[nodiscard]] Effect ForDraw(uint64_t vs_hash, uint64_t ps_hash, bool ps_known);
+// The table has a fast row with nostore for this vertex program (any scene, any pixel program):
+// the feedback-store detector's "listed" (feedbackStore.h).
+[[nodiscard]] bool ListedNoStore(uint64_t vs_hash);
 // Window thread: Shift+8. -> headline and line 2 for the toast.
 void OnKey(std::string& headline, std::string& line2);
 // The table has fast rows (Shift+7 is the FAST key then; else Shift+7 stays grass).

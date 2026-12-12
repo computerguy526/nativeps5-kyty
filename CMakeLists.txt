@@ -1152,6 +1152,21 @@ add_executable(lane_local_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(lane_local_tests common fmt::fmt)
 target_include_directories(lane_local_tests PRIVATE ${inc_headers})
+# nps5 foliage feedback-store detector (graphics/host_gpu/renderer/feedbackStore.h): synthetic instructions and
+# hand-assembled MUBUF words through the decoder.
+add_executable(feedback_store_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FeedbackStoreTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(feedback_store_tests common fmt::fmt)
+target_include_directories(feedback_store_tests PRIVATE ${inc_headers})
 
 if(KYTY_X86_64_V3)
 	add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")

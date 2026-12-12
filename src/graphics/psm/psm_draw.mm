@@ -53,6 +53,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <unordered_map>
 #include <unistd.h>
 #include <utility>
@@ -1450,7 +1451,7 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 		ApplyPixelState(ctx, ucfg, mesh, pass, pixel_info);
 	}
 	ApplyClipSpace(ctx, vertex_info);
-	ApplyFoliage(vertex_info, vertex_params.hash, pixel_params.hash); // (KYTY_FOLIAGE_FILE)
+	ApplyFoliage(vertex_info, vertex_params.hash, pixel_params.hash, vertex_params.code); // (KYTY_FOLIAGE_FILE)
 	if (DrawSwitchedOff(g_skip_vertex, g_skip_pixel, vertex_params.hash, pixel_params.hash, ps_active,
 	                    indirect ? 0u : args.index_count)) [[unlikely]] {
 		counts.switched_off++;
@@ -1570,6 +1571,22 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 	if (vertex == nullptr) {
 		counts.unsupported++;
 		return Prepared::Done;
+	}
+	// NPS5_PSM_VS_WRITES=1: name each vertex program that writes memory (a feedback store, e.g. the wind
+	// programs' atomic) once, with the foliage lever's ops it got and whether its row has any: the
+	// candidates for lever rows. (Elided stores keep their bindings, so a lever variant still counts.)
+	static const bool vs_writes = EnvBool("NPS5_PSM_VS_WRITES", false);
+	if (vs_writes && !mesh && WritesMemory(vertex->info)) [[unlikely]] {
+		static std::mutex                   mu;
+		static std::unordered_set<uint64_t> seen;
+		std::lock_guard                     lock(mu);
+		if (seen.insert(vertex_params.hash).second) {
+			const auto row = FoliageLever::ForDraw(vertex_params.hash, ps_active ? pixel_params.hash : 0, ps_active);
+			std::fprintf(stderr, "[psm] vs writes memory: %016llx ps %016llx wind_ops %u lever row %s (ops %u pins %u)\n",
+			             static_cast<unsigned long long>(vertex_params.hash),
+			             static_cast<unsigned long long>(ps_active ? pixel_params.hash : 0), vertex_info.wind_ops,
+			             row.Any() ? "yes" : "no", row.ops, row.pins.count);
+		}
 	}
 	if (mesh) {
 		// More than Metal takes: once more, with smaller groups. (The first pipeline would fail, and the draws

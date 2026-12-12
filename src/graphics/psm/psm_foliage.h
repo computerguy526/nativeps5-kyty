@@ -7,6 +7,7 @@
 // titles whose plants stand still by default (psm_plants.h). A pipeline list gets the launch state;
 // with KYTY_FOLIAGE_PREWARM=1 also the states the keys switch to (0: neither).
 
+#include "graphics/host_gpu/renderer/feedbackStore.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/pipeline/foliageListExpand.h"
 #include "graphics/psm/psm_foliage_counts.h"
@@ -18,6 +19,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <span>
+#include <unordered_map>
 
 namespace Libs::Graphics::Psm {
 
@@ -39,9 +43,45 @@ inline void ApplyFoliageEffect(ShaderVertexInputInfo& info, const FoliageLever::
 	}
 }
 
+// The feedback-store detector (feedbackStore.h) on a vertex program's guest code, once per program:
+// true = it has returnless buffer atomics and the lever's table lists no nostore row for it, and
+// KYTY_FOLIAGE_AUTO_F1=1 asks for f1 on such programs. Logs each detected program once.
+inline bool FeedbackStoreAutoF1(uint64_t vertex, std::span<const uint32_t> code) {
+	static const int detect = [] {
+		const char* w = std::getenv("KYTY_FOLIAGE_DETECT");
+		return w == nullptr ? -1 : (*w == '1' ? 1 : 0); // unset: while the lever has a table
+	}();
+	static const bool auto_f1 = [] {
+		const char* w = std::getenv("KYTY_FOLIAGE_AUTO_F1");
+		return w != nullptr && *w == '1' && w[1] == '\0';
+	}();
+	if (detect == 0 || (detect < 0 && !FoliageLever::Enabled()) || code.empty()) {
+		return false;
+	}
+	static std::mutex                         mu;
+	static std::unordered_map<uint64_t, bool> seen; // program -> auto f1
+	{
+		std::lock_guard lock(mu);
+		if (const auto it = seen.find(vertex); it != seen.end()) return it->second;
+	}
+	ShaderRecompiler::Decoder::Program decoded;
+	ShaderRecompiler::Decoder::DecodeProgram(code, decoded);
+	const auto found  = FeedbackStore::Scan(true, decoded.instructions);
+	const bool listed = found.Any() && FoliageLever::ListedNoStore(vertex);
+	const bool apply  = found.Any() && !listed && auto_f1;
+	std::lock_guard lock(mu);
+	if (seen.emplace(vertex, apply).second && found.Any()) {
+		std::fprintf(stderr, "[foliage] %s feedback-store VS %016llx: %u returnless buffer atomics (%u max)%s\n",
+		             listed ? "listed" : "unlisted", static_cast<unsigned long long>(vertex), found.atomics, found.max,
+		             apply ? ", f1 (KYTY_FOLIAGE_AUTO_F1)" : "");
+	}
+	return apply;
+}
+
 // A draw's vertex program, before its program is looked up (pixel: 0 without a pixel program).
 // Mesh and tessellation programs are never touched.
-inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t pixel) {
+inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t pixel,
+                         std::span<const uint32_t> code = {}) {
 	if (!FoliageLever::Active()) [[likely]] {
 		return;
 	}
@@ -56,7 +96,10 @@ inline void ApplyFoliage(ShaderVertexInputInfo& info, uint64_t vertex, uint64_t 
 		}
 		return;
 	}
-	const auto effect = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
+	auto effect = FoliageLever::ForDraw(vertex, pixel, pixel != 0);
+	if ((effect.ops & FoliageLever::kOpNoStore) == 0 && FeedbackStoreAutoF1(vertex, code)) {
+		effect.ops |= FoliageLever::kOpNoStore;
+	}
 	FoliageCounts::The().Note(effect.ops, effect.pins.count);
 	ApplyFoliageEffect(info, effect);
 }
