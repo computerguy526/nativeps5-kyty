@@ -19,6 +19,7 @@ KEEL_WORD(KEEL_CP_BAD_PACKET, Str, "abandon", "keel", "keel_cp: abandon = drop t
 KEEL_WORD(KEEL_CP_BAD_MAX, Int, "16", "keel", "keel_cp: abandoned bad buffers per run before a named exit")
 KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer dumps (local, game data, never in git)")
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
+KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
 KEEL_WORD(KEEL_CP_SHADOW_EXIT, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
 KEEL_WORD(KEEL_CP_SMOKE_STOP, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")
 KEEL_WORD(KEEL_CP_SMOKE_MIN, Bool, "0", "keel", "keel_cp shadow (KEEL_CP=2): stop at the first mismatch")

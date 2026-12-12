@@ -61,6 +61,7 @@ Options Options::From(const Config& c) noexcept {
 	o.bundle_compact  = c.bundle_compact;
 	o.draw_stage      = c.draw_stage;
 	o.flush_ask       = c.flush_ask;
+	o.slice_drain     = c.slice_drain;
 	return o;
 }
 
@@ -210,6 +211,7 @@ void Back::EndSubmission() noexcept {
 
 FlushAnswer Back::SliceEnd() noexcept {
 	if (m_r->slice_end == nullptr) return FlushAnswer::Commit;
+	if (m_o.slice_drain && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); m_r->drain_draws(); } // the pass state first (Kyty CommandScheduler::Flush)
 	const uint64_t activity = m_r->activity != nullptr ? m_r->activity() : 0;
 	const bool     idle     = m_hold.Idle(activity);
 	const FlushAnswer a     = m_r->slice_end(idle);

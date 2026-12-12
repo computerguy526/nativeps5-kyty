@@ -87,6 +87,10 @@ struct Options {
 	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
 	bool     flush_ask        = false; // KEEL_CP_FLUSH_ASK: an optional submit asks Renderer::slice_end (psm's hold / dry rule), as Kyty's
 	                                   // BufferFlush does (CommandScheduler::Flush under psm); off: it commits (Renderer::flush)
+	bool     slice_drain      = false; // KEEL_CP_SLICE_DRAIN: SliceEnd drains the renderer's draw stage (drain_draws) before it asks
+	                                   // slice_end, as Kyty's CommandScheduler::Flush does under psm. Without it psm answers from a pass
+	                                   // state the stage has not reached yet (queued draws), commits, and its Flush then records the
+	                                   // queued draws and cuts the pass at the commit (a store + load of every target).
 	static Options From(const Config&) noexcept;
 };
 
