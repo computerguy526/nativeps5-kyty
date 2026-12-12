@@ -41,21 +41,31 @@ PSM_TEST(nothing_grew_is_said) {
 	PSM_CHECK(line.find("no counter grew") != std::string::npos);
 }
 
-PSM_TEST(a_changed_counter_set_resets) {
+PSM_TEST(a_new_counter_counts_whole) {
 	Tracker t(50);
 	(void)t.Observe(10, 1, {{"a", 0}});
-	PSM_CHECK(t.Observe(200'000'010, 2, {{"a", 0}, {"b", 0}}).empty());
+	const std::string line = t.Observe(200'000'010, 2, {{"a", 0}, {"thread 7", 40'000'000}}, "faults 12");
+	PSM_CHECK(line.find("thread 7 40.0 ms") != std::string::npos);
+	PSM_CHECK(line.find("| faults 12") != std::string::npos);
 }
 
-PSM_TEST(at_most_eight) {
+PSM_TEST(a_vanished_counter_is_harmless) {
+	Tracker t(50);
+	(void)t.Observe(10, 1, {{"a", 5}, {"gone", 9}});
+	const std::string line = t.Observe(200'000'010, 2, {{"a", 5'000'005}});
+	PSM_CHECK(line.find("a 5.0 ms") != std::string::npos);
+}
+
+PSM_TEST(at_most_ten) {
 	Tracker t(10);
-	std::vector<Counter> c(12, Counter {"x", 0});
+	std::vector<Counter> c;
+	for (int i = 0; i < 12; i++) c.push_back({"x" + std::to_string(i), 0});
 	(void)t.Observe(1, 1, c);
 	for (auto& k: c) k.total_ns = 5'000'000;
 	const std::string line = t.Observe(100'000'001, 2, c);
 	size_t n = 0;
-	for (size_t p = line.find(" x "); p != std::string::npos; p = line.find(" x ", p + 1)) n++;
-	PSM_CHECK(n == 8);
+	for (size_t p = line.find("5.0 ms"); p != std::string::npos; p = line.find("5.0 ms", p + 1)) n++;
+	PSM_CHECK(n == 10);
 }
 
 PSM_TEST_MAIN()

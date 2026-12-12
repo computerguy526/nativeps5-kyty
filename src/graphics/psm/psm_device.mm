@@ -18,6 +18,9 @@
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
+#include <mach/mach.h>
+#include <pthread.h>
+
 #include "graphics/psm/psm_longframe.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
@@ -302,7 +305,40 @@ void LongFrameLine() {
 	for (int i = 0; i < static_cast<int>(Sync::WaitReason::Count); i++) {
 		c.push_back({wait_names[i], y.wait_ns[i]});
 	}
-	const auto line = tracker.Observe(NowNs(), g.presents, c);
+	// CPU time of every thread of the process (user + system), named when it has a name; and the process's page faults.
+	thread_act_array_t threads = nullptr;
+	mach_msg_type_number_t count = 0;
+	if (task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS) {
+		for (mach_msg_type_number_t i = 0; i < count; i++) {
+			thread_basic_info_data_t info {};
+			mach_msg_type_number_t   n = THREAD_BASIC_INFO_COUNT;
+			thread_identifier_info_data_t id {};
+			mach_msg_type_number_t        idn = THREAD_IDENTIFIER_INFO_COUNT;
+			if (thread_info(threads[i], THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &n) == KERN_SUCCESS &&
+			    thread_info(threads[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id), &idn) == KERN_SUCCESS) {
+				char name[64] = "";
+				if (const pthread_t pt = pthread_from_mach_thread_np(threads[i]); pt != nullptr) {
+					(void)pthread_getname_np(pt, name, sizeof(name));
+				}
+				const uint64_t ns = (uint64_t(info.user_time.seconds) + uint64_t(info.system_time.seconds)) * 1'000'000'000ull +
+				                    (uint64_t(info.user_time.microseconds) + uint64_t(info.system_time.microseconds)) * 1000ull;
+				c.push_back({std::string("cpu ") + (name[0] != 0 ? name : "?") + " #" + std::to_string(id.thread_id), ns});
+			}
+			mach_port_deallocate(mach_task_self(), threads[i]);
+		}
+		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_t));
+	}
+	static int32_t last_faults = 0, last_cow = 0;
+	std::string    note;
+	task_events_info_data_t ev {};
+	mach_msg_type_number_t  evn = TASK_EVENTS_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&ev), &evn) == KERN_SUCCESS) {
+		note = "page faults +" + std::to_string(ev.faults - last_faults) + " (copy-on-write +" +
+		       std::to_string(ev.cow_faults - last_cow) + ")";
+		last_faults = ev.faults;
+		last_cow    = ev.cow_faults;
+	}
+	const auto line = tracker.Observe(NowNs(), g.presents, c, note);
 	if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
 }
 

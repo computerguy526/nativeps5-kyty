@@ -11,13 +11,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace Libs::Graphics::Psm::LongFrame {
 
 struct Counter {
-	const char* name;
+	std::string name;
 	uint64_t    total_ns; // running total
 };
 
@@ -28,41 +29,44 @@ public:
 	[[nodiscard]] bool On() const { return threshold_ns_ != 0; }
 
 	// Once per frame. Returns the line when the frame was long (and `frame` counts the frames so far), else empty.
-	// A counter that grew by under 0.5 ms is left out; the biggest come first (at most 8).
-	std::string Observe(uint64_t now_ns, uint64_t frame, const std::vector<Counter>& counters) {
+	// A counter that grew by under 0.5 ms is left out; the biggest come first (at most 10). A counter not seen before
+	// (a thread that began) counts with its whole total. `note` ends the line (page faults, ...).
+	std::string Observe(uint64_t now_ns, uint64_t frame, const std::vector<Counter>& counters, const std::string& note = {}) {
 		std::string out;
 		if (!On()) return out;
-		if (last_ns_ != 0 && now_ns - last_ns_ >= threshold_ns_ && counters.size() == last_.size()) {
+		if (last_ns_ != 0 && now_ns - last_ns_ >= threshold_ns_) {
 			struct Grown {
-				const char* name;
-				uint64_t    ns;
+				const std::string* name;
+				uint64_t           ns;
 			};
 			std::vector<Grown> grown;
-			for (size_t i = 0; i < counters.size(); i++) {
-				const uint64_t d = counters[i].total_ns >= last_[i] ? counters[i].total_ns - last_[i] : 0;
-				if (d >= 500'000ull) grown.push_back({counters[i].name, d});
+			for (const auto& c: counters) {
+				const auto     it   = last_.find(c.name);
+				const uint64_t base = it != last_.end() ? it->second : 0;
+				const uint64_t d    = c.total_ns >= base ? c.total_ns - base : 0;
+				if (d >= 500'000ull) grown.push_back({&c.name, d});
 			}
 			std::sort(grown.begin(), grown.end(), [](const Grown& a, const Grown& b) { return a.ns > b.ns; });
-			char buf[96];
+			char buf[160];
 			std::snprintf(buf, sizeof(buf), "[psm] long frame %llu: %.1f ms since the last |",
 			              static_cast<unsigned long long>(frame), double(now_ns - last_ns_) / 1e6);
 			out = buf;
 			if (grown.empty()) out += " no counter grew by 0.5 ms (time spent in the game or the OS)";
-			for (size_t i = 0; i < grown.size() && i < 8; i++) {
-				std::snprintf(buf, sizeof(buf), " %s %.1f ms%s", grown[i].name, double(grown[i].ns) / 1e6,
-				              i + 1 < grown.size() && i + 1 < 8 ? "," : "");
+			for (size_t i = 0; i < grown.size() && i < 10; i++) {
+				std::snprintf(buf, sizeof(buf), " %s %.1f ms%s", grown[i].name->c_str(), double(grown[i].ns) / 1e6,
+				              i + 1 < grown.size() && i + 1 < 10 ? "," : "");
 				out += buf;
 			}
+			if (!note.empty()) out += " | " + note;
 		}
 		last_ns_ = now_ns;
-		last_.resize(counters.size());
-		for (size_t i = 0; i < counters.size(); i++) last_[i] = counters[i].total_ns;
+		for (const auto& c: counters) last_[c.name] = c.total_ns;
 		return out;
 	}
 
 private:
-	uint64_t              threshold_ns_ = 0, last_ns_ = 0;
-	std::vector<uint64_t> last_;
+	uint64_t                          threshold_ns_ = 0, last_ns_ = 0;
+	std::map<std::string, uint64_t>   last_;
 };
 
 } // namespace Libs::Graphics::Psm::LongFrame
