@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_cache.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -45,6 +46,24 @@ struct ListInput {
 	                                    // first draw does not wait for them and their pipelines
 };
 using ListLoader = std::function<ListInput()>;
+
+// "[psm] cache: prepare time: ..." : where a prepare's time went, added up over all its threads (so it can be more than the
+// wall time; each step's wall time on its thread, waits inside it included), and how many builds ran at once while the
+// game's first draw waited (held; 0: it did not) and beside the game (the pool's own count).
+struct PrepareTimes {
+	uint32_t held = 0, beside = 0;
+	uint64_t wall_ns = 0, translate_ns = 0, convert_ns = 0, library_ns = 0, pipeline_ns = 0, kernel_ns = 0;
+};
+[[nodiscard]] inline std::string FormatPrepareTimes(const PrepareTimes& t) {
+	const auto sec  = [](uint64_t ns) { return static_cast<double>(ns) / 1e9; };
+	char       line[360];
+	std::snprintf(line, sizeof(line),
+	              "[psm] cache: prepare time: %.1f s, builds at once %u while held, %u beside the game; added up: list programs %.1f s, MSL "
+	              "%.1f s, Metal libraries %.1f s, render pipelines %.1f s, kernels %.1f s",
+	              sec(t.wall_ns), t.held, t.beside, sec(t.translate_ns), sec(t.convert_ns), sec(t.library_ns), sec(t.pipeline_ns),
+	              sec(t.kernel_ns));
+	return line;
+}
 
 // After Cache::Open, InitShaders and InitPipelines: the journal's records are built on the pool
 // (psm_jobs.h) and stay in memory. list (on a thread of its own): what is built behind them, its

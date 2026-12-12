@@ -55,6 +55,10 @@ struct State {
 	std::atomic<bool>       stop {false}, running {false}, first {false}; // first: the journal's
 	std::atomic<size_t>     total {0}, done {0}, built {0};
 	std::atomic<size_t>     late {0}; // not built only because a shader they needed was not ready in time: <title>.prepared is not written
+	std::atomic<uint64_t>   translate_ns {0}, kernel_ns {0}; // all threads: the list's programs (guest code -> SPIR-V), kernels made
+	std::atomic<uint64_t>   timed_ns {0}; // the last "prepare time" line while the game waits
+	std::atomic<uint32_t>   at_once {0};  // builds at once while the first draw waits (0: not boosted)
+	uint64_t                base_convert = 0, base_library = 0, base_pipeline = 0; // (fixed while running) those counters at the start
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
 	std::atomic<bool>       counted {true}; // everything is queued (false while a list is being read)
@@ -127,7 +131,11 @@ void Refuse(const ShaderRecord& record, const std::string& why) {
 ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 	ShaderModule* module = PrepareShaderModule(record, {}, 0, !listed);
 	if (module == nullptr && listed && S().list.program) {
-		if (const auto program = S().list.program(record); program.has_value()) {
+		const auto begin   = std::chrono::steady_clock::now();
+		const auto program = S().list.program(record);
+		S().translate_ns.fetch_add(static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
+		if (program.has_value()) {
 			auto own  = record;
 			own.guest = program->guest_key;
 			own.variant |= program->variant;
@@ -177,7 +185,10 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 					return true;
 				}
 			}
+			const auto begin = std::chrono::steady_clock::now();
 			const bool built = kernel(*module);
+			S().kernel_ns.fetch_add(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
 			if (listed) {
 				(void)ParkShaderModules(module); // nothing else uses it
 			}
@@ -197,6 +208,10 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 		return false;
 	}
 	const auto* vertex_module   = Shader(*vertex, listed);
+	if (vertex_module == nullptr) { // (not the pixel stage now: its Refuse would forget that this one was only late)
+		t_why = "pipeline of " + t_why;
+		return false;
+	}
 	const auto* fragment_module = fragment != nullptr ? Shader(*fragment, listed) : nullptr;
 	if (vertex_module == nullptr || (fragment != nullptr && fragment_module == nullptr)) {
 		t_why = "pipeline of " + t_why;
@@ -260,6 +275,21 @@ void Note(bool running) {
 	NotePrepare(s.built.load(), s.total.load(), ElapsedNs(), running);
 }
 
+// Where the time went, added up over all threads (seconds), and how many builds ran at once: a slow prepare says which step is slow.
+// (The shader and pipeline counters are the process's: what they had at the start is taken off. Builds the game asks for meanwhile
+// are in them too.)
+void SayTimes() {
+	auto&      s        = S();
+	const auto shaders  = GetShaderCounters();
+	const auto pipes    = GetPipelineCounters();
+	const auto since    = [](uint64_t now, uint64_t base) { return now - std::min(now, base); };
+	std::fprintf(stderr, "%s\n",
+	             FormatPrepareTimes({s.at_once.load(), Jobs::ThePool().Threads(), ElapsedNs(), s.translate_ns.load(),
+	                                 since(shaders.convert_ns, s.base_convert), since(shaders.library_ns, s.base_library),
+	                                 since(pipes.compile_ns, s.base_pipeline), s.kernel_ns.load()})
+	                 .c_str());
+}
+
 void PrintDone(const char* what, size_t built, size_t total) {
 	auto& s = S();
 	std::fprintf(stderr,
@@ -267,6 +297,7 @@ void PrintDone(const char* what, size_t built, size_t total) {
 	             built, total, what, static_cast<double>(ElapsedNs()) / 1e9,
 	             static_cast<unsigned long long>(GetPipelineCounters().archive_hits),
 	             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
+	SayTimes();
 }
 
 // The first draws of later sessions need not wait for this list.
@@ -325,6 +356,9 @@ void Say() {
 	} else if (s.hold != Hold::None && s.first.load()) {
 		const auto total = s.first_total.load();
 		std::fprintf(stderr, "[psm] cache: preparing: %zu of %zu before the game's first draw\n", total - std::min(total, s.first_left.load()), total);
+		if (auto timed = s.timed_ns.load(); now - timed >= 30000000000ull && s.timed_ns.compare_exchange_strong(timed, now)) {
+			SayTimes(); // (every 30 s)
+		}
 	}
 }
 
@@ -559,6 +593,13 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.done       = 0;
 		s.built      = 0;
 		s.late       = 0;
+		s.translate_ns = 0;
+		s.kernel_ns  = 0;
+		s.at_once    = 0;
+		s.timed_ns   = 0;
+		s.base_convert  = GetShaderCounters().convert_ns;
+		s.base_library  = GetShaderCounters().library_ns;
+		s.base_pipeline = GetPipelineCounters().compile_ns;
 		s.left       = 1;
 		s.first_left = 1;
 		s.first_total = 0;
@@ -579,7 +620,8 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	// Nothing is drawn yet: as many builds at once as Metal runs.
 	if (s.hold != Hold::None || PrepareRun()) {
 		const auto most = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
-		Jobs::ThePool().Boost(std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u));
+		s.at_once       = std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u);
+		Jobs::ThePool().Boost(s.at_once.load());
 	}
 	// What the scene the game starts in uses comes first, and the first draw waits for that only. On a first start with a
 	// list (this Mac has not built it: no <title>.prepared), the first draw waits for all of it, the journal's too.
