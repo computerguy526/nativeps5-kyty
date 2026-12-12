@@ -23,7 +23,11 @@ bool HookDeferLabel(void* user, uint64_t dst, uint32_t value, bool interrupt) {
 	auto* u = static_cast<FlipUser*>(user);
 	const uint64_t tick = u->back->Rend()->current_tick != nullptr ? u->back->Rend()->current_tick() : 0;
 	labels::FlipLabel fl;
-	{ std::lock_guard<std::mutex> g(u->core->Mu()); fl = labels::DeferFlipLabel(u->core->Engine(), dst, value, interrupt, tick, true); }
+	{
+		std::lock_guard<std::mutex> g(u->core->Mu());
+		fl = labels::DeferFlipLabel(u->core->Engine(), dst, value, interrupt, tick, true);
+		if (fl.deferred) u->core->RetireJournalLocked(dst, sizeof(uint32_t)); // as EngineCore::Write: the label is newer
+	}
 	if (!fl.deferred) return false;
 	auto* a = new CompleteArg {u->core, fl.id, interrupt, u->back->EventId(), 0};
 	u->back->Rend()->defer_priority(&RunComplete, a, interrupt ? DeferKind::EopInterrupt : DeferKind::Generic);
@@ -78,7 +82,7 @@ bool EngineCore::Write(Back& b, const LabelWrite& w) {
 		else id = m_engine.OnEndOfPipe(w.dst, w.bytes, w.tick, w.value);
 		// A journal value under a label is final no longer: while the label is pending the overlay answers waits, once it
 		// completed the word in memory is the label's (a journal hit would keep a WAIT_REG_MEM on the old value forever).
-		if (id != 0) m_journal.Forget(w.dst, w.bytes);
+		if (id != 0) RetireJournalLocked(w.dst, w.bytes);
 		NoteEvent(id == 0 ? 'x' : (w.source == LabelSource::WriteData ? 'w' : 'e'), w.dst, w.bytes, w.value, w.tick);
 	}
 	if (id == 0) return false;

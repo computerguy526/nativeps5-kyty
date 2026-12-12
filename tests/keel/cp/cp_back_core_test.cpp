@@ -110,6 +110,17 @@ void TestFlips(Fake::Schedule s) {
 	bool wrote = false, flipped = false, intr = false;
 	for (auto& e : r.st.events) { wrote |= e.rfind("write 5300", 0) == 0; flipped |= e.rfind("flip_complete", 0) == 0; intr |= e == "interrupt 33 0"; }
 	CHECK(wrote && flipped && intr);
+	// round 3: a deferred flip label retires the journal value under its word too (WRITE_DATA 0, flip label 7, wait == 7)
+	r.st.write_data_ok = true;
+	uint32_t zero = 0; WriteDataOp wd; wd.dst = 0x5500; wd.dw_num = 1;
+	r.Run(OpBuf::Make(OpKind::WriteData, wd, &zero, 4));
+	f.variant = static_cast<uint32_t>(FlipVariant::Label); f.dst = 0x5500; f.value = 7;
+	r.Run(OpBuf::Make(OpKind::Flip, f));
+	Fake::Flush(FlushCause::SliceEnd, true); Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(0x5500, 4), uint64_t {7});
+	auto res = r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5500, 7)).View(), E());
+	CHECK(!res.result.suspended);
+	r.st.write_data_ok = false;
 }
 
 void TestPredicationCondBranch(Fake::Schedule s) {
