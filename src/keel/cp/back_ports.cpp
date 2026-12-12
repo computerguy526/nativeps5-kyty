@@ -30,14 +30,21 @@ bool HookDeferLabel(void* user, uint64_t dst, uint32_t value, bool interrupt) {
 }
 void HookWriteNow(void* user, uint64_t dst, uint32_t value) { static_cast<FlipUser*>(user)->back->CpWrite(dst, &value, 4); }
 void HookFlush(void* user, bool suspending) { static_cast<FlipUser*>(user)->back->MaybeFlush(FlushCause::Other, suspending); }
-FlipHooks MakeHooks(FlipUser* u) {
-	FlipHooks h; h.user = u; h.defer_label = HookDeferLabel; h.write_label_now = HookWriteNow; h.flush = HookFlush; return h;
+// After the flip's flush, as Kyty's ExecFlip runs CpFlipHooks after GetScheduler().Flush().
+void HookAfterFlip(void* user) {
+	const Ports* p = static_cast<FlipUser*>(user)->back->Prt();
+	if (p != nullptr && p->after_flip != nullptr) p->after_flip();
+}
+FlipHooks MakeHooks(FlipUser* u, bool flip_hooks) {
+	FlipHooks h; h.user = u; h.defer_label = HookDeferLabel; h.write_label_now = HookWriteNow; h.flush = HookFlush;
+	if (flip_hooks) h.after_flip = HookAfterFlip;
+	return h;
 }
 } // namespace
 
 EngineCore::EngineCore(Back& back, const CoreOptions& o)
     : m_back(back), m_o(o), m_engine(labels::Mode::Split), m_user {this, &back},
-      m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user)) {}
+      m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user, o.flip_hooks)) {}
 
 void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint32_t context) {
 	const Ports* p = m_back.Prt();

@@ -31,6 +31,9 @@ struct Ports {
 	// time
 	uint64_t (*reference_clock)() = nullptr; // the guest GPU clock (label data_sel = clock)
 	uint64_t (*now_ns)()          = nullptr;
+	// optional: the host's frame-boundary hooks after each guest flip (Kyty CpFlipHooks: live switches, scene poll with the foliage
+	// lever's scene, page manager). Null = none. Not part of Complete().
+	void (*after_flip)() = nullptr;
 
 	[[nodiscard]] bool Complete() const noexcept {
 		return interrupt && wake_address && flip_submit && flip_wait_slot && flip_complete && flip_done && flip_prepare && flip_pending && flip_next_request_id && read_ptr && copy_out &&

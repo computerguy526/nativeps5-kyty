@@ -121,6 +121,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	co.journal = c.wait_journal; co.split_write_data = c.split_write_data; co.split_flips = c.split_flips;
 	co.flip_watermark = false; co.predication_no_drain = static_cast<int>(c.predication_no_drain);
 	co.notify_progress = &NotifyProgressThunk;
+	co.flip_hooks = c.flip_hooks;
 	st->core = std::make_unique<back::EngineCore>(*st->back, co);
 	st->back->SetDeps(st->core->AsDeps());
 

@@ -22,6 +22,8 @@ int main() {
 		CHECK(!c.draw_stage); CHECK(!c.flush_ask); CHECK(!c.slice_drain); } // KEEL_CP_DRAW_STAGE, KEEL_CP_FLUSH_ASK, KEEL_CP_SLICE_DRAIN: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_SLICE_DRAIN", "1"}}; Config c = With(kv, 2); CHECK(c.slice_drain); CHECK(!c.flush_ask); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_SLICE_DRAIN", "0"}}; Config c = With(kv, 2); CHECK(!c.slice_drain); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.flip_hooks); } // KEEL_CP_FLIP_HOOKS: a bug fix, on by default
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLIP_HOOKS", "0"}}; Config c = With(kv, 2); CHECK(!c.flip_hooks); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FLUSH_ASK", "1"}}; Config c = With(kv, 2); CHECK(c.flush_ask); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "1"}}; Config c = With(kv, 2); CHECK(c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "0"}}; Config c = With(kv, 2); CHECK(!c.draw_stage); }

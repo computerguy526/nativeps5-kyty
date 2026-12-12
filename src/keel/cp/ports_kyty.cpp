@@ -13,7 +13,10 @@
 
 #include "common/guestAddress.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "common/liveSwitch.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/memory.h"
@@ -38,6 +41,14 @@ RenderContext& R() { return *g_b.renderer.load(std::memory_order_acquire); }
 auto&          VO() { return R().GetVideoOut(); }
 
 void KInterrupt(int event_id, uint32_t context_id) { R().TriggerInterrupt(event_id, context_id); }
+
+// Kyty's ExecFlip / PrepareCpuFlip frame boundary (graphicsRun.cpp CpFlipHooks, then PageManager::NoteCpFlip). CpDecide::Report
+// (Kyty CP statistics) and the Vulkan pipeline cache's WaitRtKernelsAtFlip have no part under Keel's CP.
+void KAfterFlip() {
+	::Live::OnCpFlip();
+	Libs::Graphics::SceneSkip::OnCpFlip();
+	Libs::Graphics::PageManager::NoteCpFlip();
+}
 
 void KWake(uint64_t addr) {
 	Libs::LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(Guest::Ptr<volatile void>(addr), sizeof(uint32_t));
@@ -106,6 +117,7 @@ void FillKytyPorts(Ports* p) {
 	p->write                = KWrite;
 	p->reference_clock      = KRefClock;
 	p->now_ns               = KNowNs;
+	p->after_flip           = KAfterFlip;
 }
 
 } // namespace Keel::Cp

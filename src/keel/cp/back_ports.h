@@ -21,6 +21,7 @@ struct CoreOptions {
 	bool split_flips = true;        // KYTY_LABEL_SPLIT_FLIPS
 	bool flip_watermark = false;    // KYTY_FLIP_WATERMARK
 	int  predication_no_drain = 0;  // KYTY_PREDICATION_NO_DRAIN
+	bool flip_hooks = true;         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
 };
 
