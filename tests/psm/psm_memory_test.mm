@@ -293,6 +293,22 @@ void TestBatchPublish(Gpu& gpu) {
 		gpu.Bda(at + 64, 1, v, Base + 5 * MB);
 		CHECK(v[0] == 4242);
 	}
+	// A window the fault scan of CommitResidency makes is in the table when that commit's work runs.
+	if (gpu.bda != nil) {
+		const uint64_t far = Base + (uint64_t {30} << 30u), out = Base + 5 * MB;
+		MapGuest(far, 16 * MB);
+		uint32_t v[2] {};
+		gpu.Bda(far, 1, v, out);
+		CHECK(v[0] == 0xdead); // untouched when it was looked at
+		Words(far)[0] = 91;
+		g_done        = g_tick.fetch_add(1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (the scan runs every 2 ms at most)
+		M::CommitResidency();
+		CHECK(M::g_bda_table[far >> 14u] != 0);
+		gpu.Bda(far, 1, v, out);
+		CHECK(v[0] == 91);
+		UnmapGuest(far, 16 * MB);
+	}
 	M::SetBatchPublish(false);
 	UnmapGuest(at, 400 * MB);
 }

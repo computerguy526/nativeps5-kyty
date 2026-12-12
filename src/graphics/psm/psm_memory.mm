@@ -1808,6 +1808,7 @@ void CommitResidency() {
 			ScanBdaFaults();
 		}
 	}
+	FlushPendingBda(); // windows the scan just made are in the table before this commit's work runs
 	CommitSets();
 }
 
