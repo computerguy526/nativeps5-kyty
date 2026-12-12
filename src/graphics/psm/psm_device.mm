@@ -17,6 +17,7 @@
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_longframe.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
@@ -284,6 +285,24 @@ void BuildPresentPipeline() {
 	sampler.minFilter             = MTLSamplerMinMagFilterLinear;
 	sampler.magFilter             = MTLSamplerMinMagFilterLinear;
 	g.present_sampler             = [g.device newSamplerStateWithDescriptor:sampler];
+}
+
+// NPS5_PSM_LONG_FRAME_MS: what grew during a frame that took longer (psm_longframe.h).
+void LongFrameLine() {
+	static LongFrame::Tracker tracker(static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0))));
+	if (!tracker.On()) return;
+	const auto m = Memory::GetStats();
+	const auto y = Sync::GetStats();
+	static constexpr const char* wait_names[] = {"wait cpuread", "wait cpuwrite", "wait tick", "wait idle", "wait lead",
+	                                             "wait upload",  "wait gds",      "wait unmap", "wait shutdown"};
+	std::vector<LongFrame::Counter> c {{"window make", m.window_ns}, {"residency commit", m.residency_ns},
+	                                   {"fault handling", m.fault_ns}, {"watch arming", m.arm_ns},
+	                                   {"progress wait", y.progress_ns}};
+	for (int i = 0; i < static_cast<int>(Sync::WaitReason::Count); i++) {
+		c.push_back({wait_names[i], y.wait_ns[i]});
+	}
+	const auto line = tracker.Observe(NowNs(), g.presents, c);
+	if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 void PerfLine() {
@@ -1055,6 +1074,7 @@ void PresentTexture(id<MTLTexture> texture) {
 	TextureFrameEnd();
 	ClearLogFrame();
 	Memory::FrameEnd();
+	LongFrameLine();
 	PerfLine();
 }
 
