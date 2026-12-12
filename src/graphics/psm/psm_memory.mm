@@ -118,7 +118,7 @@ bool ProtectGuest(uint64_t address, uint64_t size, bool writable) noexcept {
 struct AtomicStats {
 	std::atomic<uint64_t> resolves {0}, resolve_fast {0}, resolve_failed {0}, clamped {0};
 	std::atomic<uint64_t> windows {0}, window_bytes {0}, windows_made {0}, windows_retired {0},
-	    window_ns {0}, window_merges {0}, alias_ranges {0},
+	    window_ns {0}, window_flushes {0}, window_merges {0}, alias_ranges {0},
 	    windows_evicted {0}, windows_cut {0}, retired_peak {0},
 	    window_waits {0}, windows_unordered {0}, any_marks {0}, blind_queries {0};
 	std::atomic<uint64_t> residency_commits {0}, residency_ns {0}, residency_count {0};
@@ -335,9 +335,14 @@ struct Window {
 	bool          settled = false; // was cut, or took part of a cut window: joined whole next time
 	bool          alias = false; // over pages that also have another buffer (counted: alias_ranges)
 	bool          listed = false; // retired: still in the page table
+	bool          pending = false; // made, not in the page table yet (g_bda_pending)
 };
 
 UnfairLock                  g_win_lock;
+// NPS5_PSM_WINDOW_BATCH=1: new windows enter the page table together, after one residency commit
+// (FlushPendingBda, at every command commit), not each after a commit of its own.
+bool                        g_batch_publish = false;
+std::vector<Window*>        g_bda_pending;       // under g_win_lock
 std::map<uint64_t, Window*> g_windows;           // by base, never overlapping; under g_win_lock
 Window*                     g_slots[SlotCount];  // the window last found for each 16 MiB of addresses
 std::vector<Window*>        g_alias;             // the exceptions (a union past g_max_union)
@@ -402,7 +407,7 @@ void BdaUseChunk(uint64_t chunk) {
 }
 
 // Publishes (or with `gone` takes back) a window's pages. g_win_lock held.
-void BdaWindow(const Window& w, bool gone) {
+void BdaWindow(const Window& w, bool gone, bool count = true) {
 	if (g_bda_table == nullptr || w.alias) return;
 	const uint64_t first = w.base >> HostPageBits, last = w.end >> HostPageBits;
 	for (uint64_t page = first; page < last; page++) {
@@ -421,7 +426,7 @@ void BdaWindow(const Window& w, bool gone) {
 	}
 	if (gone) {
 		g_stats.bda_pages.fetch_sub(last - first, std::memory_order_relaxed);
-	} else {
+	} else if (count) {
 		Add(g_stats.bda_pages, last - first);
 	}
 }
@@ -482,8 +487,22 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	AddResident(buffer, ResidencyClass::Static);
 	if (!alias) {
 		// Committed work may read the page table as it changes: the memory is resident first.
-		if (g_bda_live) CommitSets();
-		BdaWindow(*w, false);
+		if (g_bda_live && g_batch_publish && g_bda_table != nullptr) {
+			// One residency commit for the whole burst (FlushPendingBda) instead of one per window.
+			// The table's pieces are made now: a draw that asks for the table next gets the one that will hold them.
+			if (!g_bda_flat) {
+				for (uint64_t page = lo >> HostPageBits; page < hi >> HostPageBits; page += BdaChunkBytes / sizeof(uint64_t)) {
+					BdaUseChunk(page * sizeof(uint64_t) / BdaChunkBytes);
+				}
+				BdaUseChunk(((hi >> HostPageBits) - 1) * sizeof(uint64_t) / BdaChunkBytes);
+			}
+			w->pending = true;
+			g_bda_pending.push_back(w);
+			Add(g_stats.bda_pages, (hi - lo) >> HostPageBits);
+		} else {
+			if (g_bda_live) CommitSets();
+			BdaWindow(*w, false);
+		}
 	}
 	Add(g_stats.windows);
 	Add(g_stats.windows_made);
@@ -502,6 +521,10 @@ std::atomic<bool>     g_quick_resolve {false}; // NPS5_PSM_QUICK_RESOLVE (Resolv
 // next to one the game unmaps): they leave the page table once that has completed, and the buffer
 // lives on until what may have read the table before has completed too (ReleaseCompleted).
 void RetireWindow(Window* w) {
+	if (w->pending) {
+		w->pending = false;
+		std::erase(g_bda_pending, w);
+	}
 	g_window_changes.fetch_add(1, std::memory_order_acq_rel);
 	w->listed = g_bda_table != nullptr && !w->alias;
 	for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits; slot++) {
@@ -623,6 +646,7 @@ Window* CoverWindow(uint64_t lo, uint64_t hi, uint64_t wish_lo, uint64_t wish_hi
 		Add(g_stats.windows_cut);
 		if (base < lo && end > hi) { // both ends stay: two windows of one buffer
 			auto* behind = new Window(*w);
+			if (w->pending) g_bda_pending.push_back(behind);
 			TrimWindow(behind, hi, end);
 			Add(g_stats.windows);
 			Add(g_stats.window_bytes, end - base);
@@ -1228,12 +1252,17 @@ void SetUntracked(bool untracked) {
 	g_untracked = untracked;
 }
 
+void SetBatchPublish(bool on) {
+	g_batch_publish = on;
+}
+
 void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	if (g_device != nil) return;
 	g_device = device;
 	g_queue  = queue;
 	// psm_sync's fences order every encoder, and shaders reach the windows through pointers Metal does
 	// not see: its own tracking would only add barriers.
+	g_batch_publish = EnvOn("NPS5_PSM_WINDOW_BATCH", g_batch_publish);
 	g_untracked  = EnvOn("NPS5_PSM_UNTRACKED", g_untracked || EnvOn("NPS5_PSM_FENCES", true));
 	g_quick_resolve.store(EnvOn("NPS5_PSM_QUICK_RESOLVE", false), std::memory_order_relaxed);
 	g_bda_eager  = EnvOn("NPS5_PSM_BDA_EAGER", false);
@@ -1707,6 +1736,7 @@ void CommitSets() {
 
 // What completed ticks were the last to use leaves its set, then is freed, outside every lock.
 void ReleaseCompleted() {
+	FlushPendingBda(); // a retired window's entries leave only after its replacement's are in
 	const uint64_t       done = g_timeline.completed != nullptr ? DoneTick() : 0;
 	std::vector<Window*> gone;
 	{
@@ -1759,7 +1789,20 @@ void ReleaseCompleted() {
 
 } // namespace
 
+void FlushPendingBda() {
+	const Guard lock(g_win_lock);
+	if (g_bda_pending.empty()) return;
+	CommitSets();
+	for (auto* w: g_bda_pending) {
+		w->pending = false;
+		BdaWindow(*w, false, false);
+	}
+	Add(g_stats.window_flushes);
+	g_bda_pending.clear();
+}
+
 void CommitResidency() {
+	FlushPendingBda();
 	// Every commit, not every flip: a loading screen can go seconds without one, with everything that
 	// was replaced meanwhile still counted against the GPU's memory.
 	ReleaseCompleted();
@@ -1773,6 +1816,7 @@ void CommitResidency() {
 			ScanBdaFaults();
 		}
 	}
+	FlushPendingBda(); // windows the scan just made are in the table before this commit's work runs
 	CommitSets();
 }
 
@@ -1880,6 +1924,7 @@ Stats GetStats() noexcept {
 	PSM_COPY(windows_retired);
 	PSM_COPY(window_ns);
 	PSM_COPY(window_merges);
+	PSM_COPY(window_flushes);
 	PSM_COPY(alias_ranges);
 	PSM_COPY(windows_evicted);
 	PSM_COPY(windows_cut);

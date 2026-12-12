@@ -1763,6 +1763,22 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 			}
 		}
 	}
+	// The pixel input count is the draw's (SPI_PS_IN_CONTROL.NUM_INTERP), not the program's. A draw
+	// whose count is below an input the program reads (psm rc 65: the draw's registers came from
+	// register lists that held no register writes yet) gets the program refused and its draws
+	// skipped, instead of stopping the emulator in CollectShaderInfo.
+	if (ir.stage == ShaderType::Pixel && options.input_info.pixel != nullptr) {
+		const auto count = options.input_info.pixel->input_num;
+		if (const auto past = IR::PixelInputPastCount(ir, count); past != UINT32_MAX) {
+			auto reason = fmt::format("reads pixel input {} of a draw with {} (SPI_PS_IN_CONTROL)",
+			                          past, count);
+			NoteSkippedProgram(options, 0, reason);
+			TranslateResult skipped;
+			skipped.skip_dispatch = true;
+			skipped.skip_reason   = std::move(reason);
+			return skipped;
+		}
+	}
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {

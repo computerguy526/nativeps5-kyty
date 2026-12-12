@@ -126,6 +126,7 @@ bool Write(uint64_t address, const void* data, uint64_t size);
 struct Stats {
 	uint64_t resolves = 0, resolve_fast = 0, resolve_failed = 0, clamped = 0;
 	uint64_t windows = 0, window_bytes = 0, windows_made = 0, windows_retired = 0, window_ns = 0;
+	uint64_t window_flushes = 0; // batched window publications (NPS5_PSM_WINDOW_BATCH)
 	uint64_t window_merges = 0; // windows replaced by a larger one over a border
 	uint64_t windows_cut = 0;     // large windows that gave pages to a window over their border
 	uint64_t retired_peak = 0;    // most bytes of replaced windows waiting for their tick
@@ -185,6 +186,9 @@ void Shutdown();
 // Windows are hazard-tracked by Metal only without psm_sync's fences (NPS5_PSM_FENCES=0 or
 // NPS5_PSM_UNTRACKED=0): tracking sees buffer bindings only, never BDA or argument-buffer pointers.
 void SetUntracked(bool untracked);
+// New windows enter the BDA page table together at the next CommitResidency (one residency commit for
+// a burst). Default off; NPS5_PSM_WINDOW_BATCH=1.
+void SetBatchPublish(bool on);
 
 // --- guest range -> buffer ----------------------------------------------------------------------
 // One contiguous buffer holding [address, +size). A range running past its mapping is clamped
@@ -244,6 +248,8 @@ void AddResident(id<MTLAllocation> allocation, ResidencyClass cls = ResidencyCla
 void RemoveResident(id<MTLAllocation> allocation);
 // psm_device: before every [cb commit]. Also releases what completed ticks used last.
 void CommitResidency();
+// NPS5_PSM_WINDOW_BATCH: the windows made since the last call enter the page table now (one residency commit).
+void FlushPendingBda();
 
 #endif // __OBJC__
 
