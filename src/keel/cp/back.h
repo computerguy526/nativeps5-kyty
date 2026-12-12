@@ -84,8 +84,25 @@ struct Options {
 	bool     occlusion_always_visible = true; // EVENT_WRITE 0x39 without a renderer query path: publish "visible"
 	bool     lod_stats_gpu    = false;
 	bool     bundle_compact   = false;
+	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
 	static Options From(const Config&) noexcept;
 };
+
+// What an op touches, for the renderer's draw stage (psm_stage.h DrawPacket; port of CommandProcessor::ExecuteOp's rule):
+// kDrawPacketKeeps: queued draws may stay queued (direct draws; waits, whose reads settle by themselves; events, whose
+// barriers go with the next draw; ops that do nothing). kDrawPacketLabel: an end-of-pipe label. Anything else: 32 + kind,
+// the stage records its queued draws first. Without the call on the recording thread psm queues no draw at all.
+inline constexpr uint32_t kDrawPacketKeeps = 0xffu, kDrawPacketLabel = 93u;
+[[nodiscard]] constexpr uint32_t DrawPacketFence(OpKind k) noexcept {
+	switch (k) {
+		case OpKind::DrawIndex: case OpKind::DrawAuto: case OpKind::WaitRegMem: case OpKind::EventWrite:
+		case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd: case OpKind::LockstepRead:
+		case OpKind::BundleCompact: case OpKind::Count:
+			return kDrawPacketKeeps;
+		case OpKind::EndOfPipe: case OpKind::ReleaseMem: return kDrawPacketLabel;
+		default: return 32u + static_cast<uint32_t>(k);
+	}
+}
 
 struct Env { // what the recorder tells Back per op beyond the op itself
 	const Regs* regs = nullptr; // the draw/dispatch snapshot (op.header->snapshot resolved by sched), null otherwise

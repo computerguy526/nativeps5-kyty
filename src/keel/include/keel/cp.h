@@ -48,6 +48,7 @@ struct Config {
 	bool     indirect_draw_index   = false;  // KYTY_INDIRECT_DRAW_INDEX
 	bool     bundle_compact        = false;  // KYTY_BUNDLE_COMPACT
 	uint32_t gfx_slice_draws       = 0;      // GFX_SLICE_DRAWS
+	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)
 	bool     bad_packet_exit       = false;  // KEEL_CP_BAD_PACKET=exit (default abandon)
 	uint32_t bad_max               = 16;     // KEEL_CP_BAD_MAX

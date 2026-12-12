@@ -59,6 +59,7 @@ Options Options::From(const Config& c) noexcept {
 	o.gfx_slice_draws = c.gfx_slice_draws;
 	o.lod_stats_gpu   = c.lod_stats_mode != 0;
 	o.bundle_compact  = c.bundle_compact;
+	o.draw_stage      = c.draw_stage;
 	return o;
 }
 
@@ -584,6 +585,7 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
 	m_event_id = env.event_id;
+	if (m_o.draw_stage && m_r->draw_packet != nullptr) m_r->draw_packet(DrawPacketFence(k));
 	Outcome out;
 	switch (k) {
 		case OpKind::DrawIndex: return DrawIndex(v, env);

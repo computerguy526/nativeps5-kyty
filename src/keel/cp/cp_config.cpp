@@ -55,6 +55,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.indirect_draw_index = B(get, "KYTY_INDIRECT_DRAW_INDEX", c.indirect_draw_index);
 	c.bundle_compact      = B(get, "KYTY_BUNDLE_COMPACT", c.bundle_compact);
 	c.gfx_slice_draws     = U(get, "KYTY_GFX_SLICE_DRAWS", c.gfx_slice_draws);
+	c.draw_stage          = B(get, "KEEL_CP_DRAW_STAGE", c.draw_stage);
 	const char* bp        = get("KEEL_CP_BAD_PACKET");
 	c.bad_packet_exit     = bp != nullptr && std::strcmp(bp, "exit") == 0;
 	c.bad_max             = U(get, "KEEL_CP_BAD_MAX", c.bad_max);

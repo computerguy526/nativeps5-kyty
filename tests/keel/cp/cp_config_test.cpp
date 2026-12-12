@@ -18,7 +18,10 @@ int main() {
 		CHECK(c.mode == Mode::Kyty);
 		CHECK(!c.decision_memory); // 0 in every live profile (labels' finding); only the wait journal is live
 		CHECK(c.wait_journal); CHECK(c.label_split); CHECK_EQ(c.eop_flush_batch, 64u);
-		CHECK(!c.cp_seq_prefetch); CHECK(!c.bad_packet_exit); CHECK_EQ(c.bad_max, 16u); CHECK(c.dump_bad_dir == nullptr); }
+		CHECK(!c.cp_seq_prefetch); CHECK(!c.bad_packet_exit); CHECK_EQ(c.bad_max, 16u); CHECK(c.dump_bad_dir == nullptr);
+		CHECK(!c.draw_stage); } // KEEL_CP_DRAW_STAGE: off unless asked for
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "1"}}; Config c = With(kv, 2); CHECK(c.draw_stage); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_DRAW_STAGE", "0"}}; Config c = With(kv, 2); CHECK(!c.draw_stage); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KYTY_PREDICATION_NO_DRAIN", "2"}, {"KYTY_GDS_EOP_MODE", "defer"}, {"KYTY_CP_SEQ_PREFETCH", "1"},
 	                          {"KEEL_CP_BAD_PACKET", "exit"}, {"KEEL_CP_BAD_MAX", "3"}, {"KYTY_LOD_STATS_MODE", "gpu"}, {"KYTY_CP_DECISION_MEMORY", "1"}};
 		Config c = With(kv, 8);
