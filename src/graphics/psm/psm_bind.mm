@@ -1,6 +1,7 @@
 // psm: stage resource binder (psm_bind.h).
 
 #include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_bindplan.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bindless.h"
@@ -113,6 +114,48 @@ int64_t ImageMemoMode() {
 	return mode;
 }
 
+// NPS5_PSM_BIND_PLAN (psm_bindplan.h): 0 off, 1 on, 2 shadow (everything is resolved all the same and
+// compared with what the plan holds; nothing of the plan is used). Read once; with it on, BIND_MEMO is
+// not asked.
+int64_t BindPlanMode() {
+	static const int64_t mode = [] {
+		const auto m = EnvInt("NPS5_PSM_BIND_PLAN", 0);
+		if (m < 0 || m > 2) {
+			PSM_LOG("bind plan: NPS5_PSM_BIND_PLAN=%lld unknown, off", static_cast<long long>(m));
+			return int64_t {0};
+		}
+		if (m != 0) {
+			PSM_LOG("bind plan: mode %lld%s", static_cast<long long>(m), m == 2 ? " (shadow)" : "");
+		}
+		return m;
+	}();
+	return mode;
+}
+
+// The texture registry as a plan sees it.
+struct RegistryWorld {
+	uint64_t Global() { return TexturePlanGlobal(); }
+	uint64_t SurfaceGen(const void* s) { return TexturePlanSurfaceGen(s); }
+	uint64_t AddressGen(uint64_t a) { return TexturePlanAddressGen(a); }
+	uint64_t Touch(void* s) { return TexturePlanTouch(s); }
+};
+
+BindPlan::Table& PlanTable() {
+	static auto* table = new BindPlan::Table(2048); // recording thread; 8,192 plans
+	return *table;
+}
+
+// The key: the image count, then the image and the sampler descriptor values.
+void PlanKey(const IR::ResourceSnapshot& snapshot, std::vector<uint32_t>& key) {
+	static_assert(sizeof(IR::DescriptorValue) % 4 == 0);
+	constexpr size_t words = sizeof(IR::DescriptorValue) / 4;
+	key.resize(1 + (snapshot.images.size() + snapshot.samplers.size()) * words);
+	key[0] = static_cast<uint32_t>(snapshot.images.size());
+	std::memcpy(key.data() + 1, snapshot.images.data(), snapshot.images.size() * sizeof(IR::DescriptorValue));
+	std::memcpy(key.data() + 1 + snapshot.images.size() * words, snapshot.samplers.data(),
+	            snapshot.samplers.size() * sizeof(IR::DescriptorValue));
+}
+
 // The surfaces of the images of the stage being resolved.
 std::vector<void*>& BoundSurfaces() {
 	static auto* list = new std::vector<void*>;
@@ -130,6 +173,14 @@ ImageMemo& ImageMemoOf(const ShaderModule& module, const IR::ResourceSnapshot& s
 	return (*memos)[hash % ImageMemos];
 }
 
+// The argument slots that BIND_MEMO and a bind plan keep: images and samplers (everything but buffers,
+// shader data and the fixed blocks).
+bool IsPlanSlot(Kind kind) {
+	return !(kind == Kind::Buffers || kind == Kind::UniformBuffers || kind == Kind::Gds ||
+	         kind == Kind::BdaPagetable || kind == Kind::FaultBuffer || kind == Kind::FlattenedSrt ||
+	         kind == Kind::ShaderData || kind == Kind::MipStats || kind == Kind::SharedMemory);
+}
+
 struct Resolver {
 	const IR::CompiledShaderInfo& info;
 	const IR::ResourceSnapshot&   snapshot;
@@ -139,6 +190,11 @@ struct Resolver {
 	bool                          evaluated = false; // the write ranges, for this stage
 	bool                          stable    = true;  // every image so far may be kept (ImageMemo)
 	bool                          counts    = false; // the stage counts what it samples (LodStats)
+	// NPS5_PSM_BIND_PLAN: what the images resolved to, for a plan (null: no plan is made); plan_ok:
+	// every one may be kept.
+	std::vector<BindPlan::SurfaceUse>* plan_uses   = nullptr;
+	std::vector<BindPlan::Field>*      plan_fields = nullptr;
+	bool                               plan_ok     = true;
 	bool                          marks     = false; // a vertex stage whose reads are ordered (StageBindings::memory_mark)
 
 	// Guest buffer `index` at argument slot `slot`.
@@ -154,8 +210,11 @@ struct Resolver {
 		const auto base       = address & ~uint64_t {3};
 		const auto adjustment = static_cast<uint32_t>(address - base);
 		// Ordered: it may commit and wait; ResolveStage then resolves the stage again.
+		static const bool laps    = Memory::ResolveLaps(); // NPS5_PSM_RESOLVE_LAPS (off)
+		const uint64_t    lookup0 = laps ? NowNs() : 0;
 		const auto ref = address != 0 && size != 0 ? Memory::ResolveOrdered(base, size + adjustment)
 		                                           : Memory::BufferRef {};
+		if (laps) Memory::CountResolve(Memory::ResolveCount::LookupNs, NowNs() - lookup0);
 		if (!ref || ref.size <= adjustment) {
 			Null(slot, index);
 			return;
@@ -171,10 +230,12 @@ struct Resolver {
 		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
 		// says written, the function writes nothing.)
 		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
+			const uint64_t notes0 = laps ? NowNs() : 0;
 			NoteWrites(index, descriptor, address, ref.size - adjustment);
 			if (dispatch != nullptr) {
 				Records::NoteBuffer(index, address, ref.size - adjustment);
 			}
+			if (laps) Memory::CountResolve(Memory::ResolveCount::NotesNs, NowNs() - notes0);
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {
@@ -347,14 +408,32 @@ struct Resolver {
 			TextureRef ref;
 			if (g_image_hook != nullptr && dispatch == nullptr && g_image_hook(info, index, ref)) [[unlikely]] {
 				// (the hook's texture)
+				plan_ok = false;
 			} else if (dispatch != nullptr || !Fills::StandInActive() ||
 			    !Fills::StandIn(info, index, words.data(), use, ref)) {
 				ref = GetTexture(words.data(), use);
 			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
 			if (counts && index < info.bindings.mip_stats_count) {
-				out.shader_data[info.bindings.MipStatsOffsetDword() + index] = LodStats::Field(
+				const auto dword = info.bindings.MipStatsOffsetDword() + index;
+				out.shader_data[dword] = LodStats::Field(
 				    snapshot.images[index].dwords.data(), ref.first_level, LodStats::CountClamped());
+				if (plan_fields != nullptr) {
+					plan_fields->push_back({dword, out.shader_data[dword]});
+				}
+			}
+			if (plan_uses != nullptr) {
+				plan_ok &= ref.plannable;
+				BindPlan::SurfaceUse use;
+				use.surface = ref.surface;
+				if (ref.surface != nullptr) {
+					use.gen    = TexturePlanSurfaceGen(ref.surface);
+					use.serial = ref.version;
+				} else {
+					use.address = TextureAddressOf(words.data());
+					use.gen     = TexturePlanAddressGen(use.address);
+				}
+				plan_uses->push_back(use);
 			}
 			stable &= ref.stable;
 			if (ref.surface != nullptr && ImageMemoMode() != 0) {
@@ -549,7 +628,8 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		ImageMemo* memo  = nullptr;
 		bool       known = false;
 		uint64_t   stamp = 0;
-		if (ImageMemoMode() != 0 && dispatch == nullptr && !module.refl.uses_bindless && !resolver.counts &&
+		if (ImageMemoMode() != 0 && BindPlanMode() == 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		    !resolver.counts &&
 		    !snapshot.images.empty()) {
 			memo  = &ImageMemoOf(module, snapshot);
 			stamp = TextureStamp();
@@ -571,7 +651,60 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				}
 			}
 		}
-		const bool reuse = known && ImageMemoMode() != 2;
+		// NPS5_PSM_BIND_PLAN: images and samplers as a plan holds them.
+		const auto plan_mode = BindPlanMode();
+		const bool lap       = plan_mode != 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		                       !snapshot.images.empty() && !Fills::StandInActive();
+		uint64_t   image_ns  = 0;
+		BindPlan::Entry* plan      = nullptr;
+		bool             plan_held = false;
+		uint64_t         plan_hash = 0, plan_global = 0;
+		static auto*     plan_key    = new std::vector<uint32_t>;
+		static auto*     plan_uses   = new std::vector<BindPlan::SurfaceUse>;
+		static auto*     plan_fields = new std::vector<BindPlan::Field>;
+		if (lap) {
+			const auto t0 = NowNs();
+			g_stats.plan_asked++;
+			g_stats.plan_counting += resolver.counts ? 1 : 0;
+			PlanKey(snapshot, *plan_key);
+			plan_hash   = XXH3_64bits_withSeed(plan_key->data(), plan_key->size() * 4u,
+			                                   reinterpret_cast<uintptr_t>(&module));
+			plan_global = TexturePlanGlobal();
+			plan        = PlanTable().Find(plan_hash, &module, *plan_key);
+			if (plan != nullptr) {
+				g_stats.plan_found++;
+				if (plan->aux != 0 && plan->aux == TextureStamp()) {
+					g_stats.plan_memo_rule++;
+				}
+				RegistryWorld world;
+				plan_held = BindPlan::Holds(*plan, world);
+				if (plan_held && g_image_hook != nullptr) { // the hook may take an image now
+					for (uint32_t i = 0; i < info.info.images.size() && plan_held; i++) {
+						TextureRef ignored;
+						plan_held = !g_image_hook(info, i, ignored);
+					}
+				}
+			}
+			if (plan_held) {
+				g_stats.plan_held++;
+				if (plan_mode == 1) {
+					for (const auto& [slot, value]: plan->slots) {
+						args.slots[slot] = value;
+					}
+					for (const auto& field: plan->fields) {
+						out.shader_data[field.dword] = field.value;
+					}
+				}
+			} else {
+				plan = nullptr;
+			}
+			plan_uses->clear();
+			plan_fields->clear();
+			resolver.plan_uses   = plan_uses;
+			resolver.plan_fields = plan_fields;
+			g_stats.plan_cost_ns += NowNs() - t0;
+		}
+		const bool reuse  = (known && ImageMemoMode() != 2) || (plan_held && plan_mode == 1);
 		bool       differ = false;
 		// Shader data last: the buffers pack their base adjustments into it.
 		const SlotBinding* shader_data = nullptr;
@@ -588,7 +721,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 					break;
 				case Kind::Samplers:
 					if (!reuse) {
+						const auto t0 = lap ? NowNs() : 0;
 						resolver.Samplers(binding, resources);
+						image_ns += lap ? NowNs() - t0 : 0;
 					}
 					break;
 				case Kind::Gds:
@@ -623,9 +758,61 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				}
 				default:
 					if (!reuse) {
+						const auto t0 = lap ? NowNs() : 0;
 						resolver.Images(binding, resources);
+						image_ns += lap ? NowNs() - t0 : 0;
 					}
 					break;
+			}
+		}
+		if (lap && !reuse) {
+			g_stats.plan_image_ns += image_ns;
+			if (plan != nullptr) { // =2: what the plan holds against what was resolved
+				g_stats.plan_compared++;
+				bool same = true;
+				for (const auto& [slot, value]: plan->slots) {
+					same &= args.slots[slot] == value;
+				}
+				for (const auto& field: plan->fields) {
+					same &= out.shader_data[field.dword] == field.value;
+				}
+				if (same) {
+					g_stats.plan_held_image_ns += image_ns;
+				} else {
+					RegistryWorld world;
+					if (!BindPlan::GensHold(*plan, world)) {
+						g_stats.plan_raced++; // the resolve itself moved the registry
+					} else if (g_stats.plan_wrong++ < 16) {
+						PSM_LOG("bind plan: WRONG: shader %016llx plan %llu binds other images or fields than it holds",
+						        static_cast<unsigned long long>(module.key), static_cast<unsigned long long>(plan->uid));
+					}
+				}
+			}
+			// A new plan: every image may be kept, and nothing moved while they were resolved.
+			bool moved = plan_global == 0 || TexturePlanGlobal() != plan_global;
+			for (size_t i = 0; i < plan_uses->size() && !moved; i++) {
+				const auto& use = (*plan_uses)[i];
+				moved = (use.surface != nullptr ? TexturePlanSurfaceGen(use.surface)
+				                                : TexturePlanAddressGen(use.address)) != use.gen;
+			}
+			if (!resolver.plan_ok) {
+				g_stats.plan_unstable++;
+			} else if (moved) {
+				g_stats.plan_moved++;
+			} else {
+				g_stats.plan_recorded++;
+				auto& entry  = PlanTable().Insert(plan_hash, &module, *plan_key);
+				entry.global = plan_global;
+				entry.aux    = TextureStamp();
+				entry.surfaces.assign(plan_uses->begin(), plan_uses->end());
+				entry.fields.assign(plan_fields->begin(), plan_fields->end());
+				for (const auto& binding: refl.bindings) {
+					if (IsPlanSlot(binding.kind)) {
+						for (uint32_t i = 0; i < binding.count; i++) {
+							entry.slots.emplace_back(binding.slot + i, args.slots[binding.slot + i]);
+						}
+					}
+				}
 			}
 		}
 		if (known && !reuse) { // NPS5_PSM_BIND_MEMO=2
@@ -648,11 +835,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				memo->samplers = snapshot.samplers;
 				memo->slots.clear();
 				for (const auto& binding: refl.bindings) {
-					const auto kind = binding.kind;
-					if (kind == Kind::Buffers || kind == Kind::UniformBuffers || kind == Kind::Gds ||
-					    kind == Kind::BdaPagetable || kind == Kind::FaultBuffer ||
-					    kind == Kind::FlattenedSrt || kind == Kind::ShaderData ||
-					    kind == Kind::MipStats || kind == Kind::SharedMemory) {
+					if (!IsPlanSlot(binding.kind)) {
 						continue;
 					}
 					for (uint32_t i = 0; i < binding.count; i++) {
@@ -748,6 +931,35 @@ void SetImageHook(ImageHook hook) {
 
 BindStats GetBindStats() noexcept {
 	return g_stats;
+}
+
+int FormatBindPlanStats(char* out, int size, uint32_t frames) {
+	static BindStats prev;
+	const auto       now = g_stats;
+	if (BindPlanMode() == 0 || frames == 0) {
+		prev = now;
+		return 0;
+	}
+	const double f      = frames;
+	const auto   d      = [&](uint64_t BindStats::*m) { return double(now.*m - prev.*m) / f; };
+	const auto   counts = GetTexturePlanCounts();
+	static TexturePlanCounts prev_counts;
+	const double asked  = d(&BindStats::plan_asked);
+	const int    n      = std::snprintf(
+        out, static_cast<size_t>(size),
+        "mode %lld asked %.0f/f (counting %.0f) found %.0f held %.0f (%.1f %%; BIND_MEMO's rule %.0f) | images ns "
+        "%.3f ms/f, plan lookups %.3f ms/f, held-for %.3f ms/f | recorded %.1f/f, not kept: unstable %.1f moved "
+        "%.1f | compared %llu wrong %llu raced %llu | registry moves %.1f/f drops %.2f/f",
+        static_cast<long long>(BindPlanMode()), asked, d(&BindStats::plan_counting), d(&BindStats::plan_found),
+        d(&BindStats::plan_held), asked > 0 ? 100.0 * d(&BindStats::plan_held) / asked : 0.0,
+        d(&BindStats::plan_memo_rule), d(&BindStats::plan_image_ns) / 1e6, d(&BindStats::plan_cost_ns) / 1e6,
+        d(&BindStats::plan_held_image_ns) / 1e6, d(&BindStats::plan_recorded), d(&BindStats::plan_unstable),
+        d(&BindStats::plan_moved), (unsigned long long)now.plan_compared, (unsigned long long)now.plan_wrong,
+        (unsigned long long)now.plan_raced, double(counts.moves - prev_counts.moves) / f,
+        double(counts.drops - prev_counts.drops) / f);
+	prev        = now;
+	prev_counts = counts;
+	return n;
 }
 
 // Declares the GPU-written images of the stage to the encoder, once per encoder and usage.

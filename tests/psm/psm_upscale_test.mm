@@ -5,10 +5,12 @@
 // psm-flags: -framework MetalFX
 #include "graphics/host_gpu/renderer/sharpenLogic.h"
 #include "graphics/psm/psm_scaler.h"
+#include "graphics/psm/psm_scaler_memo.h"
 #include "graphics/psm/psm_upscale_logic.h"
 #include "psm_test.h"
 
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -48,11 +50,25 @@ void BlitEnd(id<MTLBlitCommandEncoder> e) { End(e); }
 void ComputeBegin(id<MTLComputeCommandEncoder> e) { Begin(e); }
 void ComputeEnd(id<MTLComputeCommandEncoder> e) { End(e); }
 
+// NPS5_PSM_SCALER_PREWARM=1 with NPS5_PSM_SCALER_MEMO=<file> (the second run of this binary): the memo names the first
+// temporal scaler temporal_settles_on_the_picture asks for, so that one is made ahead and taken; every other is made in
+// its call as without the switch.
+bool PrewarmRun() {
+	const char* on = std::getenv("NPS5_PSM_SCALER_PREWARM");
+	const char* at = std::getenv("NPS5_PSM_SCALER_MEMO");
+	return on != nullptr && on[0] == '1' && at != nullptr && at[0] != 0;
+}
+ScalerMemo::Key FirstTemporalKey() {
+	return {1, MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA16Float,
+	        480, 270, 960, 540, 0, 0};
+}
+
 bool Ready() {
 	if (PsmTest::Device() == nil) {
 		return false;
 	}
 	if (g_all == nil) {
+		if (PrewarmRun()) (void)ScalerMemo::Save(std::getenv("NPS5_PSM_SCALER_MEMO"), FirstTemporalKey());
 		g_all = [PsmTest::Device() newFence];
 		Scaler::Init(PsmTest::Device(), {BlitBegin, BlitEnd, ComputeBegin, ComputeEnd});
 	}
@@ -219,6 +235,7 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PsmTest::Skipped() = true;
 		return;
 	}
+	const auto taken_before = Scaler::GetStats().prewarm_taken;
 	for (const bool r32: {false, true}) {
 		id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
 		id<MTLTexture> depth = Make(r32 ? MTLPixelFormatR32Float : MTLPixelFormatDepth32Float, 480, 270, Drawn);
@@ -248,6 +265,60 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PSM_CHECK(after.temporal - before.temporal == 8);
 		PSM_CHECK(after.resets - before.resets == 1); // the first frame of a scaler only
 		PSM_CHECK(after.bytes > before.bytes);        // it is counted
+		// The memo's scaler (the first) was taken ready-made and gives the same picture (the checks above); the second
+		// (another depth format) was made here, and the memo now names it.
+		PSM_CHECK(after.prewarm_taken - taken_before == (PrewarmRun() ? 1u : 0u));
+		if (PrewarmRun()) {
+			ScalerMemo::Key now {};
+			PSM_CHECK(ScalerMemo::Load(std::getenv("NPS5_PSM_SCALER_MEMO"), now));
+			PSM_CHECK((now == FirstTemporalKey()) == !r32);
+		}
+	}
+}
+
+// NPS5_PSM_MFX_DIRECT: a target with ShaderWrite takes MetalFX's output itself (no scratch, no copy); a target as psm
+// makes it (RenderTarget|ShaderRead) gets it through the copy. The same bits either way, frame after frame.
+PSM_TEST(temporal_into_the_target_itself_is_the_same_picture) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn);
+	id<MTLTexture> depth = Make(MTLPixelFormatDepth32Float, 480, 270, Drawn);
+	id<MTLTexture> motion = Make(MTLPixelFormatRG16Float, 480, 270, Drawn);
+	id<MTLTexture> out[2] = {Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn),
+	                         Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn | MTLTextureUsageShaderWrite)};
+	std::vector<std::vector<float>> got[2];
+	for (int arm = 0; arm < 2; arm++) {
+		for (int frame = 0; frame < 4; frame++) {
+			__block bool ok = false;
+			id<MTLTexture> o = out[arm];
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				Upload(cb, in, Gradient(480, 270, 480 - frame * 16, 270));
+				Still(cb, depth, motion);
+				Scaler::TemporalJob job;
+				job.color = in;
+				job.depth = depth;
+				job.motion = motion;
+				job.output = o;
+				job.in_w = 480;
+				job.in_h = 270;
+				job.jitter[0] = frame % 2 == 0 ? 0.25f : -0.25f;
+				job.jitter[1] = frame % 2 == 0 ? -0.25f : 0.25f;
+				job.mv_scale[0] = -480;
+				job.mv_scale[1] = -270;
+				job.depth_reversed = true;
+				job.reset = frame == 0;
+				ok = Scaler::Temporal(cb, job);
+			});
+			PSM_CHECK(ok);
+			got[arm].push_back(ReadBack(o));
+		}
+	}
+	for (int frame = 0; frame < 4; frame++) {
+		const auto& a = got[0][frame];
+		const auto& b = got[1][frame];
+		PSM_CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 	}
 }
 

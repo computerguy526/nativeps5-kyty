@@ -8,6 +8,8 @@
 #include "graphics/psm/psm_cache.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -46,6 +48,25 @@ struct ListInput {
 };
 using ListLoader = std::function<ListInput()>;
 
+// "[psm] cache: prepare time: ..." : where a prepare's time went, added up over all its threads (so it can be more than the
+// wall time; each step's wall time on its thread, waits inside it included), and how many builds ran at once while the
+// game's first draw waited (held; 0: it did not) and beside the game (the pool's own count).
+struct PrepareTimes {
+	uint32_t held = 0, beside = 0;
+	uint64_t wall_ns = 0, translate_ns = 0, convert_ns = 0, library_ns = 0, pipeline_ns = 0, kernel_ns = 0;
+	uint32_t start = 0, learned = 0, final_threads = 0; // the prepare's thread count: first, what this Mac had learned (0: nothing), and where the adapting ended
+};
+[[nodiscard]] inline std::string FormatPrepareTimes(const PrepareTimes& t) {
+	const auto sec  = [](uint64_t ns) { return static_cast<double>(ns) / 1e9; };
+	char       line[460];
+	std::snprintf(line, sizeof(line),
+	              "[psm] cache: prepare time: %.1f s, builds at once %u while held (start %u, learned %u, final %u), %u beside the game; added up: "
+	              "list programs %.1f s, MSL %.1f s, Metal libraries %.1f s, render pipelines %.1f s, kernels %.1f s",
+	              sec(t.wall_ns), t.held, t.start, t.learned, t.final_threads, t.beside, sec(t.translate_ns), sec(t.convert_ns), sec(t.library_ns), sec(t.pipeline_ns),
+	              sec(t.kernel_ns));
+	return line;
+}
+
 // After Cache::Open, InitShaders and InitPipelines: the journal's records are built on the pool
 // (psm_jobs.h) and stay in memory. list (on a thread of its own): what is built behind them, its
 // kernels first and by `warm`; none of that stays in memory. As long as this Mac has not built all of
@@ -65,11 +86,20 @@ void StopPrepare(); // what is being built is finished, the rest is left
 [[nodiscard]] bool PrepareStopped();
 // When WaitPrepared gave up (its limit; CACurrentMediaTime in ms), 0: it did not. For the card.
 [[nodiscard]] uint64_t PrepareGaveUpMs();
+// Whether everything the prepare will build is counted (the list is read and queued): until then a total is not the total and
+// the card shows no percent.
+[[nodiscard]] bool PrepareTotalKnown();
 // done of total of what WaitPrepared waits for; running. For the card.
 bool PrepareProgress(uint64_t& done, uint64_t& total);
 // The same by kind (shaders, pipelines, kernels), for the card's bar and the time left: what the first draw waits for, and
 // everything that is queued (running: something is still built).
 bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all);
+
+// What a second start on this Mac finds on disk (said once a prepare is done): our cache folder and Metal's own cache of
+// this app, which keeps every library and pipeline built (a warm prepare of a whole list takes seconds). Metal's is
+// <user cache folder>/<bundle id>/com.apple.metal; empty: not known (no bundle id). Bytes of all files under a folder, 0: none.
+[[nodiscard]] std::filesystem::path MetalCacheFolder(const std::string& user_cache, const std::string& bundle);
+[[nodiscard]] uint64_t              FolderBytes(const std::filesystem::path& folder);
 
 // The card over the game's window (psm_cache_card.mm): "PREPARING SHADERS" while that runs,
 // "COMPILING SHADERS" while the game waits for builds.

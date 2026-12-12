@@ -37,6 +37,7 @@
 //   NPS5_PSM_RAY_NODES=<n>       hierarchy nodes a ray of a kernel may test (default 0: KYTY_RT_NODE_BUDGET's, psm_settings.h)
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
+//   NPS5_PSM_NODE_CALL=1         ray kernels call their node test (NPS5_PSM_SHADER_OPT bit 2048; Rayman's play word)
 
 namespace Libs::Graphics::Psm {
 
@@ -387,6 +388,7 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	if (Env("NPS5_PSM_WAVE_ALL", WaveAllDefault ? 1 : 0) != 0) s.opt |= ShaderFlagWaveAll;
 	if (Env("NPS5_PSM_BOUNDS", BoundsDefault ? 1 : 0) != 0) s.opt |= ShaderFlagBounds;
 	if (Env("NPS5_PSM_LOOP_COUNT", 0) != 0) s.opt |= ShaderFlagLoopCount;
+	if (Env("NPS5_PSM_NODE_CALL", 0) != 0) s.opt |= ShaderFlagNodeCall; // (= NPS5_PSM_SHADER_OPT bit 2048)
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);

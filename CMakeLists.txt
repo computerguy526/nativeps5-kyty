@@ -1064,6 +1064,9 @@ add_executable(load_card_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LoadCardTests
 target_include_directories(load_card_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(launch_phase_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LaunchPhaseTests.cpp")
 target_include_directories(launch_phase_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# psm foliage lever counters (graphics/psm/psm_foliage_counts.h), header only, no GPU.
+add_executable(psm_foliage_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PsmFoliageCountsTests.cpp")
+target_include_directories(psm_foliage_counts_tests PRIVATE "${KYTY_SOURCE_DIR}")
 
 # nps5 levelprep: shader level database, save-slot tiers, background prepare queue (header only), no GPU.
 add_executable(level_db_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LevelDbTests.cpp")
@@ -1293,6 +1296,21 @@ add_executable(lane_local_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(lane_local_tests common fmt::fmt)
 target_include_directories(lane_local_tests PRIVATE ${inc_headers})
+# nps5 foliage feedback-store detector (graphics/host_gpu/renderer/feedbackStore.h): synthetic instructions and
+# hand-assembled MUBUF words through the decoder.
+add_executable(feedback_store_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FeedbackStoreTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/CodegenOptions.cpp"
+)
+target_link_libraries(feedback_store_tests common fmt::fmt)
+target_include_directories(feedback_store_tests PRIVATE ${inc_headers})
 
 if(KYTY_X86_64_V3)
 	add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")
@@ -1771,6 +1789,10 @@ target_include_directories(exit_program_flush_tests PRIVATE ${inc_headers} "${KY
 # nps5 prepresume: KYTY_PREPARE_CARD_NOTE, the loading card's resume line (graphics/prepareCardNote.h), header only.
 add_executable(prepare_card_note_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PrepareCardNoteTests.cpp")
 target_include_directories(prepare_card_note_tests PRIVATE "${KYTY_SOURCE_DIR}")
+# nps5 mem16: 16 GB Mac rule of the self memory limit (hybrid/compressedCount.h), header only.
+add_executable(compressed_count_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CompressedCountTests.cpp")
+target_include_directories(compressed_count_tests PRIVATE "${KYTY_SOURCE_DIR}")
+
 # nps5 memgov: KYTY_FOOTPRINT_GOVERNOR state machine (hybrid/footprintGovernor.h), header only.
 add_executable(footprint_governor_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FootprintGovernorTests.cpp")
 target_include_directories(footprint_governor_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -2783,6 +2805,7 @@ if(BUILD_TESTING)
 	add_test(NAME exit_program_flush COMMAND $<TARGET_FILE:exit_program_flush_tests>)
 	add_test(NAME prepare_card_note COMMAND $<TARGET_FILE:prepare_card_note_tests>)
 	add_test(NAME footprint_governor COMMAND $<TARGET_FILE:footprint_governor_tests>)
+	add_test(NAME compressed_count COMMAND $<TARGET_FILE:compressed_count_tests>)
 	add_test(NAME level_release COMMAND $<TARGET_FILE:level_release_tests>)
 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
@@ -4021,6 +4044,7 @@ if(BUILD_TESTING)
 		exit_program_flush_tests
 		prepare_card_note_tests
 		footprint_governor_tests
+		compressed_count_tests
 		device_compat_tests
 		shader_precompile_tests
 		common_tests

@@ -130,6 +130,12 @@ ViewUse ViewUseOf(const IR::ImageResource&) {
 }
 // A 1x1 texture whose red is the T#'s first word (0: null).
 uint64_t TextureStamp() noexcept { return 0; }
+uint64_t TexturePlanGlobal() noexcept { return 0; }
+uint64_t TexturePlanSurfaceGen(const void*) noexcept { return 0; }
+uint64_t TexturePlanAddressGen(uint64_t) noexcept { return 0; }
+uint64_t TexturePlanTouch(void*) { return 0; }
+uint64_t TextureAddressOf(const uint32_t*) noexcept { return 0; }
+TexturePlanCounts GetTexturePlanCounts() noexcept { return {}; }
 void TouchTexture(void*) {}
 TextureMetaFacts TextureMetaOf(const uint32_t*, const ViewUse&) {
 	return {};
@@ -201,6 +207,8 @@ void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 void NoteMemoryWritten(uint64_t, uint64_t) {}
 uint32_t NoteProvenFill(uint64_t, uint64_t, uint32_t) { return 0; }
 uint32_t NoteMetadataCopy(uint64_t, uint64_t, uint64_t, uint32_t) { return 0; }
+uint64_t MemoryNoteEpoch() { return 1; }
+uint64_t MemoryNoteChanges() { return 0; }
 void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;
@@ -350,6 +358,11 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
+int  WriteNoteOnce() noexcept { return 0; }
+bool ResolveLaps() noexcept { return false; }
+uint64_t BeginWriteNote() noexcept { return 1; }
+bool VersionsReadSince(uint64_t, uint64_t, uint64_t) noexcept { return true; }
+void CountResolve(ResolveCount, uint64_t) noexcept {}
 } // namespace Memory
 } // namespace Psm
 } // namespace Libs::Graphics

@@ -159,6 +159,8 @@ void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) n
 	for (uint64_t page = address >> 14u; page <= (address + size - 1) >> 14u; page++) out.push_back(g_page_stores[page]);
 }
 uint64_t Epoch() noexcept { return g_epoch; }
+uint64_t g_map_generation = 1;
+uint64_t MapGeneration() noexcept { return g_map_generation; }
 uint64_t GpuWriteTick(uint64_t, uint64_t) noexcept { return g_gpu_write; }
 void     AddResident(id<MTLAllocation>, ResidencyClass) { g_resident++; }
 void     RemoveResident(id<MTLAllocation>) { g_resident--; }
@@ -186,6 +188,8 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 }
 } // namespace Memory
 void NoteSampled(id<MTLTexture>) {}
+void NoteTargetRead(id<MTLTexture>) {}
+void NoteTargetDropped(id<MTLTexture>) {}
 void DumpTexture(id<MTLTexture>, const char*) {}
 void MaterializeDepthClear(uint64_t, id<MTLTexture>) {}
 namespace Sync {
@@ -524,6 +528,63 @@ PSM_TEST(cpu_rewritten_textures_are_renamed) {
 }
 
 // Range stamps (NPS5_PSM_WATCH=1): a store somewhere else does not have the texture's pages counted again.
+// NPS5_PSM_BIND_PLAN: a surface's generation moves only with what a T# of its address resolves to; an upload of new
+// contents keeps it and the serial; a rename keeps the generation but not the serial; a surface made at another address
+// moves neither (BIND_MEMO's stamp moves: the control); a surface made at the same address moves it; the guest map moves
+// the registry-wide value.
+PSM_TEST(bind_plan_generations) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	const uint64_t address = GuestBase + 0x2800000, other = GuestBase + 0x2900000;
+	const auto     t       = Tsharp(address, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
+	std::memset(Guest(address), 7, 4 * 256);
+	const auto ref = GetTexture(t.w, Sampled2D);
+	PSM_CHECK(ref.plannable && ref.surface != nullptr);
+	PSM_EQ(TextureAddressOf(t.w), address);
+	(void)ReadTexture(ref.texture, 1);
+	const auto gen    = TexturePlanSurfaceGen(ref.surface);
+	const auto global = TexturePlanGlobal();
+	PSM_CHECK(global != 0);
+	PSM_EQ(TexturePlanTouch(ref.surface), ref.version);
+	g_tick += 4; // the GPU is done with it
+	// New contents, the GPU done with the old ones: uploaded into the same texture.
+	const auto uploads = GetTextureStats().uploads;
+	std::memset(Guest(address), 8, 4 * 256);
+	g_version++;
+	g_epoch++;
+	PSM_EQ(TexturePlanTouch(ref.surface), ref.version);
+	PSM_EQ(GetTextureStats().uploads, uploads + 1);
+	PSM_EQ(TexturePlanSurfaceGen(ref.surface), gen);
+	// A surface made elsewhere: the stamp moves, this generation does not; the other address's does.
+	const auto stamp      = TextureStamp();
+	const auto other_gen  = TexturePlanAddressGen(other);
+	const auto t2         = Tsharp(other, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
+	(void)GetTexture(t2.w, Sampled2D);
+	PSM_CHECK(TextureStamp() != stamp);
+	PSM_EQ(TexturePlanSurfaceGen(ref.surface), gen);
+	PSM_CHECK(TexturePlanAddressGen(other) != other_gen);
+	PSM_EQ(TexturePlanGlobal(), global);
+	// Rewritten while the GPU may still read it: another texture object (serial), the same generation.
+	std::memset(Guest(address), 9, 4 * 256);
+	g_version++;
+	g_epoch++;
+	g_tick++;
+	g_lag = 3;
+	PSM_CHECK(TexturePlanTouch(ref.surface) != ref.version);
+	g_tick += 4;
+	g_lag = 1;
+	// Another form of the same memory: a surface made at the address moves its generation.
+	const auto t3 = Tsharp(address, BufferFormat::k8_8_8_8UNorm, 16, 4, TileMode::kLinear);
+	(void)GetTexture(t3.w, Sampled2D);
+	PSM_CHECK(TexturePlanSurfaceGen(ref.surface) != gen);
+	PSM_CHECK(TexturePlanAddressGen(address) != 0);
+	// The guest map changed: no plan of before holds.
+	Memory::g_map_generation++;
+	PSM_CHECK(TexturePlanGlobal() != global);
+}
+
 PSM_TEST(an_unchanged_range_is_not_counted_again) {
 	if (PsmTest::Device() == nil) {
 		return;
@@ -665,6 +726,34 @@ PSM_TEST(staging_is_bounded) {
 	PSM_CHECK(even[0] == 0x30 && even.back() == 0x30 && odd[0] == 0x31 && odd.back() == 0x31);
 }
 
+// NPS5_PSM_STAGING_LIMIT_MB: the same level load under a limit above it: no wait for an earlier upload, the same texels.
+PSM_TEST(staging_limit_raised_records_a_level_load_without_waiting) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	TextureStagingLimitForTest(1024ull << 20u);
+	TextureLayoutDesc d;
+	d.format = BufferFormat::k8_8_8_8UNorm;
+	d.tile   = TileMode::kStandard64KB;
+	d.width = d.height = 1024; // 4 MiB
+	const uint64_t      base = GuestBase + 0x3400000; // 12 MiB left in the window: 3 at a time
+	std::vector<TextureRef> refs;
+	const auto          waits = GetTextureStats().staging_waits;
+	for (uint32_t i = 0; i < 128; i++) { // 512 MiB of uploads
+		const uint64_t address = base + (i % 2) * 0x400000;
+		std::memset(Guest(address), 0x30 + static_cast<int>(i % 2), 0x400000);
+		g_version++;
+		g_epoch++;
+		refs.push_back(GetTexture(Tsharp(address, d.format, d.width, d.height, d.tile).w, Sampled2D));
+		g_tick++; // the copy of the next round is another texture
+	}
+	PSM_CHECK(GetTextureStats().staging_waits == waits);
+	TextureStagingLimitForTest(0);
+	const auto even = ReadTexture(refs[126].texture, 4), odd = ReadTexture(refs[127].texture, 4);
+	PSM_CHECK(even[0] == 0x30 && even.back() == 0x30 && odd[0] == 0x31 && odd.back() == 0x31);
+}
+
 PSM_TEST(linear_texture) {
 	if (PsmTest::Device() == nil) {
 		return;
@@ -724,6 +813,38 @@ PSM_TEST(target_is_sampled_without_a_copy) {
 	PSM_CHECK(GetTexture(t.w, Sampled2D).base == written);
 	PSM_EQ(GetTextureStats().uploads, uploads);
 	PSM_CHECK(FindSurface(d.address) == written);
+	PSM_CHECK(Submit());
+}
+
+// WidenTarget (NPS5_PSM_MFX_DIRECT): a target gains ShaderWrite once, keeps its place and is what AcquireTarget gives;
+// no target there, a block format or MSAA: nil.
+PSM_TEST(a_target_is_widened_once) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc d;
+	d.address = GuestBase + 0x1400000;
+	d.format  = BufferFormat::k16_16_16_16Float;
+	d.width   = 96;
+	d.height  = 54;
+	PSM_CHECK(WidenTarget(d, MTLTextureUsageShaderWrite) == nil); // not a target yet
+	bool       fresh  = false;
+	const auto target = AcquireTarget(d, &fresh);
+	PSM_CHECK(target != nil && fresh && (target.usage & MTLTextureUsageShaderWrite) == 0);
+	MarkTargetWritten(d.address);
+	const auto wide = WidenTarget(d, MTLTextureUsageShaderWrite);
+	PSM_CHECK(wide != nil && wide != target);
+	PSM_CHECK((wide.usage & MTLTextureUsageShaderWrite) != 0 && (wide.usage & MTLTextureUsageRenderTarget) != 0);
+	PSM_CHECK(wide.width == 96 && wide.height == 54 && wide.pixelFormat == target.pixelFormat);
+	PSM_CHECK(AcquireTarget(d, &fresh) == wide && !fresh);
+	PSM_CHECK(FindSurface(d.address) == wide);
+	PSM_CHECK(WidenTarget(d, MTLTextureUsageShaderWrite) == wide); // once
+	SurfaceDesc m = d;
+	m.address     = GuestBase + 0x1800000;
+	m.samples     = 4;
+	(void)AcquireTarget(m, &fresh);
+	PSM_CHECK(WidenTarget(m, MTLTextureUsageShaderWrite) == nil);
 	PSM_CHECK(Submit());
 }
 

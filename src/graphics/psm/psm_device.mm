@@ -13,8 +13,10 @@
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_capture.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
+#include "graphics/psm/psm_foliage_counts.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_early.h"
@@ -24,6 +26,8 @@
 #include <pthread.h>
 
 #include "graphics/psm/psm_longframe.h"
+#include "graphics/psm/psm_optime.h"
+#include "graphics/psm/psm_stallsample_run.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_messages.h"
 #include "graphics/psm/psm_pass.h"
@@ -317,8 +321,16 @@ void BuildPresentPipeline() {
 
 // NPS5_PSM_LONG_FRAME_MS: what grew during a frame that took longer (psm_longframe.h).
 void LongFrameLine() {
-	static LongFrame::Tracker tracker(static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0))));
+	static const uint64_t threshold_ms = static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_LONG_FRAME_MS", 0)));
+	static LongFrame::Tracker tracker(threshold_ms);
 	if (!tracker.On()) return;
+	OpTime::On().store(true, std::memory_order_relaxed);
+	static const int  sample_mode = static_cast<int>(EnvInt("NPS5_PSM_LONG_FRAME_SAMPLE", 0));
+	static const bool sampling    = sample_mode != 0;
+	if (sampling) {
+		StallSampleRun::Start(threshold_ms, &Memory::DescribeAddress, sample_mode);
+		StallSampleRun::NoteFrame(NowNs());
+	}
 	const auto m = Memory::GetStats();
 	const auto y = Sync::GetStats();
 	static constexpr const char* wait_names[] = {"wait cpuread", "wait cpuwrite", "wait tick", "wait idle", "wait lead",
@@ -329,6 +341,11 @@ void LongFrameLine() {
 	for (int i = 0; i < static_cast<int>(Sync::WaitReason::Count); i++) {
 		c.push_back({wait_names[i], y.wait_ns[i]});
 	}
+	for (int i = 0; i < static_cast<int>(OpTime::Op::Count); i++) {
+		c.push_back({OpTime::Name(static_cast<OpTime::Op>(i)), OpTime::Of(static_cast<OpTime::Op>(i)).ns.load(std::memory_order_relaxed)});
+	}
+	static OpTime::Snapshot made_last;
+	const std::string       made = OpTime::Grown(made_last);
 	// CPU time of every thread of the process (user + system), named when it has a name; and the process's page faults.
 	thread_act_array_t threads = nullptr;
 	mach_msg_type_number_t count = 0;
@@ -362,8 +379,14 @@ void LongFrameLine() {
 		last_faults = ev.faults;
 		last_cow    = ev.cow_faults;
 	}
-	const auto line = tracker.Observe(NowNs(), g.presents, c, note);
-	if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+	const std::string res = Memory::ResidencyDiag();
+	if (!made.empty()) note += (note.empty() ? "" : " | ") + made;
+	if (!res.empty()) note += (note.empty() ? "" : " | ") + res;
+	const auto line    = tracker.Observe(NowNs(), g.presents, c, note);
+	const auto sampled = sampling ? StallSampleRun::Take() : std::string();
+	if (!line.empty()) {
+		std::fprintf(stderr, "%s%s%s\n", line.c_str(), sampled.empty() ? "" : " | ", sampled.c_str());
+	}
 }
 
 void PerfLine() {
@@ -407,6 +430,14 @@ void PerfLine() {
 	             static_cast<unsigned long long>(g_unsupported_total.load()),
 	             draw.encode_ns / 1e6 / f, g.encode_ns / 1e6 / f,
 	             (draw.query_only + draw.switched_off) / f, draw.apart / f);
+	if (FoliageLever::Active()) { // the lever on psm's draws (psm_foliage_counts.h)
+		const auto fc = FoliageCounts::The().Take();
+		std::fprintf(stderr,
+		             "[psm] foliage: lever draws/f %.1f (feedback store left out %.1f, pinned %.1f, aliased %.1f) of %.1f vertex draws/f; "
+		             "listed programs drawn as other stages %.1f/f (nostore rows %.1f/f)\n",
+		             fc.effect / f, fc.nostore / f, fc.pinned / f, fc.alias / f, fc.looked / f, fc.other_stage / f,
+		             fc.other_nostore / f);
+	}
 	{
 		const auto shaders  = GetShaderCounters();
 		const auto programs = GetProgramCounters();
@@ -449,6 +480,9 @@ void PerfLine() {
 	}
 	if (FormatTextureStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] tex: %s\n", line);
+	}
+	if (FormatBindPlanStats(line, sizeof(line), frames) > 0) {
+		std::fprintf(stderr, "[psm] bind plan: %s\n", line);
 	}
 	if (Memory::FormatStats(line, sizeof(line), frames) > 0) {
 		std::fprintf(stderr, "[psm] mem: %s\n", line);
@@ -702,7 +736,10 @@ void SplitCommandBuffer(std::string label) {
 	}];
 	AttachCompletion(g.cb);
 	if (Guard::Watch(g.cb) || !Guard::Leaving()) {
-		[g.cb commit];
+		{
+			OpTime::Scope op(OpTime::Op::CbCommit);
+			[g.cb commit];
+		}
 	}
 	g.cb = nil;
 	(void)CommandBuffer(); // the tick is still open: waits look for an open command buffer
@@ -1098,7 +1135,10 @@ uint64_t Commit(const char* cause) {
 		g.cb = nil;
 		return tick;
 	}
-	[g.cb commit];
+	{
+		OpTime::Scope op(OpTime::Op::CbCommit);
+		[g.cb commit];
+	}
 	g.cb = nil;
 	g_counters.commits.fetch_add(1, std::memory_order_relaxed);
 	return tick;

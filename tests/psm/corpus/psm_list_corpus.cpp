@@ -6,6 +6,7 @@
 //   DIR/<guest key>.spv   a shader permutation's SPIR-V
 //   DIR/index.tsv         guest key, program, stage, exit code, guest key of the result and its variant, why not
 //   DIR/left_out.tsv      entries of the list that make no record
+//   DIR/times.tsv         guest key, stage, SPIR-V words, wall ms and CPU ms of its translation (child process)
 //   DIR/list.psm          the records (psm_cache.h), what `cache_prepare --list DIR` builds
 //   DIR/own.psm           those of the list alone, without what sessions learned (cache_tool harvest)
 //   DIR/mine.psm         the same by the names this renderer has for them (cache_tool coverage)
@@ -30,6 +31,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -139,6 +141,7 @@ int main(int argc, char** argv) {
 	}
 	std::FILE* index = std::fopen((out + "/index.tsv").c_str(), "w");
 	if (index == nullptr) return 2;
+	std::FILE* times = std::fopen((out + "/times.tsv").c_str(), "w");
 	std::vector<Job>                                        live;
 	size_t                                                  next = 0;
 	std::map<uint32_t, std::pair<size_t, size_t>>           stages; // ok, not
@@ -151,8 +154,9 @@ int main(int argc, char** argv) {
 			if (j.said.size() < 65536) j.said.append(buffer, static_cast<size_t>(n));
 		}
 		::close(j.fd);
-		int status = 0;
-		waitpid(j.pid, &status, 0);
+		int           status = 0;
+		struct rusage usage {};
+		wait4(j.pid, &status, 0, &usage);
 		const auto& r      = *records[j.record];
 		const int   rc     = late ? 124 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 		const auto  reason = rc == 0 ? std::string() : late ? "timeout" : Reason(j.said);
@@ -162,6 +166,16 @@ int main(int argc, char** argv) {
 		if (rc != 0) why[{r.stage, reason}]++;
 		std::fprintf(index, "%016" PRIx64 "\t%016" PRIx64 "\t%u\t%d\t%s\t%s\n", r.guest, r.program, r.stage, rc,
 		             key != std::string::npos ? j.said.substr(key + 4, j.said.find('\n', key) - key - 4).c_str() : "-", reason.c_str());
+		if (times != nullptr) {
+			const auto cpu_us = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000ll + usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+			const auto wall   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j.started).count();
+			std::error_code error;
+			char            name[32];
+			std::snprintf(name, sizeof(name), "/%016" PRIx64 ".spv", r.guest);
+			const auto bytes = rc == 0 ? std::filesystem::file_size(out + name, error) : 0;
+			std::fprintf(times, "%016" PRIx64 "\t%u\t%llu\t%.1f\t%.1f\n", r.guest, r.stage, static_cast<unsigned long long>(error ? 0 : bytes / 4), wall,
+			             static_cast<double>(cpu_us) / 1000.0);
+		}
 		if (rc == 0 && key != std::string::npos) variant[r.guest] = static_cast<uint32_t>(std::atoi(j.said.c_str() + key + 4 + 17));
 	};
 	while (next < records.size() || !live.empty()) {
@@ -206,6 +220,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	std::fclose(index);
+	if (times != nullptr) std::fclose(times);
 	// The same records by the names a draw or dispatch has for them.
 	Cache::Records                       mine;
 	std::map<uint64_t, uint64_t>         renamed; // record keys

@@ -22,6 +22,7 @@ struct Stats {
 	uint64_t refused = 0, resets = 0;
 	uint32_t scalers = 0, textures = 0; // alive
 	uint64_t bytes = 0;                 // of the scalers (measured when made) and textures alive
+	uint64_t prewarm_taken = 0;         // scalers a frame took ready-made (NPS5_PSM_SCALER_PREWARM)
 };
 [[nodiscard]] Stats GetStats() noexcept;
 

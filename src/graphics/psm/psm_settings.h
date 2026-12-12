@@ -281,6 +281,12 @@ inline constexpr Word PlayHeaps[] = {
 inline constexpr Word PlayClearOwn[] = {
     {"NPS5_PSM_CLEAR_OWN", "1"},
 };
+// Ray kernels whose node test is a function of its own, called (psm_spirv.h ShaderFlagNodeCall): its four ray kernels build in
+// 11-12 s instead of 18-20 s each (b2 M6, 2026-12-13: cold list 159.0 -> 146.4 s). The game runs with -noraytracing and has never
+// dispatched them (none of them in a journal of 1,303 used programs), so no frame changes.
+inline constexpr Word PlayNodeCall[] = {
+    {"NPS5_PSM_NODE_CALL", "1"},
+};
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
@@ -290,6 +296,7 @@ inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA01325", PlaySpatial},
     {"PPSA34056", PlayHeaps},
     {"PPSA34056", PlayClearOwn},
+    {"PPSA34056", PlayNodeCall},
 };
 
 // get, set: as ApplyFast. Whether the word is on.

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -368,6 +369,125 @@ static id<MTLTexture> ImageOf(const IR::CompiledShaderInfo& pixel, const IR::Res
 	           : ref.base;
 }
 
+// NPS5_PSM_MFX_DIRECT=1 (off): the title's upscale target gets ShaderWrite for good (WidenTarget; its lossless
+// compression goes), so that MetalFX writes it itself: no scratch output and no copy into the target (psm_scaler After).
+// The same picture bit for bit (psmpass-2026-12-12: work/psmetal/psmpass/mfxval.mm on captured inputs).
+static bool MfxDirect() {
+	static const bool on = EnvBool("NPS5_PSM_MFX_DIRECT", false);
+	return on;
+}
+
+// NPS5_PSM_MFX_CAPTURE=<dir>[,<frames>[,<skip>]] (off; diagnosis, local runs only, never a release): the inputs and
+// settings of the temporal scaler for <frames> (16) evaluations after <skip> (600): <dir>/mfx<k>.{color,depth,motion}
+// raw texels (whole textures, rows tight) and one line of mfx<k>.txt. Game data: the directory stays on the machine.
+struct MfxCapture {
+	std::string dir;
+	uint32_t    frames = 0, skip = 0, seen = 0;
+	bool        on     = false;
+};
+static MfxCapture& Capture() {
+	static MfxCapture c = [] {
+		MfxCapture   out;
+		const char* word = std::getenv("NPS5_PSM_MFX_CAPTURE");
+		if (word == nullptr || *word == '\0') {
+			return out;
+		}
+		std::string w = word;
+		const auto  a = w.find(',');
+		out.dir       = w.substr(0, a);
+		out.frames    = 16;
+		out.skip      = 600;
+		if (a != std::string::npos) {
+			out.frames = static_cast<uint32_t>(std::strtoul(w.c_str() + a + 1, nullptr, 10));
+			if (const auto b = w.find(',', a + 1); b != std::string::npos) {
+				out.skip = static_cast<uint32_t>(std::strtoul(w.c_str() + b + 1, nullptr, 10));
+			}
+		}
+		out.on = !out.dir.empty() && out.frames > 0;
+		PSM_LOG("metalfx: capture of %u evaluations after %u into %s", out.frames, out.skip, out.dir.c_str());
+		return out;
+	}();
+	return c;
+}
+static uint32_t TexelBytes(MTLPixelFormat f) {
+	switch (f) {
+		case MTLPixelFormatRGBA16Float:
+		case MTLPixelFormatRG32Float: return 8;
+		case MTLPixelFormatRGBA32Float: return 16;
+		case MTLPixelFormatDepth16Unorm:
+		case MTLPixelFormatR16Float: return 2;
+		case MTLPixelFormatRG16Float:
+		case MTLPixelFormatRG11B10Float:
+		case MTLPixelFormatRGBA8Unorm:
+		case MTLPixelFormatBGRA8Unorm:
+		case MTLPixelFormatRGB10A2Unorm:
+		case MTLPixelFormatR32Float:
+		case MTLPixelFormatDepth32Float: return 4;
+		default: return 0;
+	}
+}
+// Before the scaler is encoded: copies of its inputs, written out when the GPU has made them.
+static void CaptureInputs(const Scaler::TemporalJob& job, id<MTLTexture> output) {
+	auto& c = Capture();
+	if (!c.on || c.seen++ < c.skip || c.seen > c.skip + c.frames) {
+		return;
+	}
+	const uint32_t k = c.seen - c.skip - 1;
+	id<MTLTexture> textures[3] {job.color, job.depth, job.motion};
+	id<MTLBuffer>  buffers[3] {};
+	for (int i = 0; i < 3; i++) {
+		const uint32_t bytes = TexelBytes(textures[i].pixelFormat);
+		if (bytes == 0) {
+			PSM_LOG("metalfx: capture: format %lu has no size here; nothing captured", (unsigned long)textures[i].pixelFormat);
+			c.on = false;
+			return;
+		}
+		buffers[i] = [Device() newBufferWithLength:uint64_t {bytes} * textures[i].width * textures[i].height
+		                                   options:MTLResourceStorageModeShared];
+		if (buffers[i] == nil) {
+			return;
+		}
+		[BlitEncoder() copyFromTexture:textures[i]
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(textures[i].width, textures[i].height, 1)
+		                      toBuffer:buffers[i]
+		             destinationOffset:0
+		        destinationBytesPerRow:uint64_t {bytes} * textures[i].width
+		      destinationBytesPerImage:uint64_t {bytes} * textures[i].width * textures[i].height];
+	}
+	EndEncoders();
+	char line[640];
+	std::snprintf(line, sizeof(line),
+	              "k %u flip %llu color %lu %lux%lu depth %lu %lux%lu motion %lu %lux%lu output %lu %lux%lu usage 0x%lx in %ux%u "
+	              "jitter %.9g %.9g mv_scale %.9g %.9g mv_bias %.9g %.9g reversed %d exposure %d reset %d\n",
+	              k, static_cast<unsigned long long>(Flip()), (unsigned long)job.color.pixelFormat, (unsigned long)job.color.width,
+	              (unsigned long)job.color.height, (unsigned long)job.depth.pixelFormat, (unsigned long)job.depth.width,
+	              (unsigned long)job.depth.height, (unsigned long)job.motion.pixelFormat, (unsigned long)job.motion.width,
+	              (unsigned long)job.motion.height, (unsigned long)output.pixelFormat, (unsigned long)output.width,
+	              (unsigned long)output.height, (unsigned long)output.usage, job.in_w, job.in_h, static_cast<double>(job.jitter[0]),
+	              static_cast<double>(job.jitter[1]), static_cast<double>(job.mv_scale[0]), static_cast<double>(job.mv_scale[1]),
+	              static_cast<double>(job.mv_bias[0]), static_cast<double>(job.mv_bias[1]), job.depth_reversed ? 1 : 0,
+	              job.auto_exposure ? 1 : 0, job.reset ? 1 : 0);
+	const std::string base = c.dir + "/mfx" + std::to_string(k), text = line;
+	id<MTLBuffer> b0 = buffers[0], b1 = buffers[1], b2 = buffers[2];
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		const char* names[3] {".color", ".depth", ".motion"};
+		id<MTLBuffer> list[3] {b0, b1, b2};
+		for (int i = 0; i < 3; i++) {
+			if (FILE* f = std::fopen((base + names[i]).c_str(), "wb"); f != nullptr) {
+				std::fwrite(list[i].contents, 1, list[i].length, f);
+				std::fclose(f);
+			}
+		}
+		if (FILE* f = std::fopen((base + ".txt").c_str(), "w"); f != nullptr) {
+			std::fputs(text.c_str(), f);
+			std::fclose(f);
+		}
+	}];
+}
+
 // A draw of the title's own upscale pass. True: MetalFX has made it.
 static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
                       const IR::ResourceSnapshot& resources, const PassInfo& pass) {
@@ -430,6 +550,14 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 	    output.width != frame.out_w || output.height != frame.out_h) {
 		return fail("the sizes do not fit");
 	}
+	if (MfxDirect() && (output.usage & MTLTextureUsageShaderWrite) == 0) {
+		id<MTLTexture> wide = WidenTarget(target, MTLTextureUsageShaderWrite);
+		PSM_LOG("metalfx: the title's target %lux%lu takes MetalFX's output itself%s", (unsigned long)output.width,
+		        (unsigned long)output.height, wide != nil && (wide.usage & MTLTextureUsageShaderWrite) != 0 ? "" : ": NOT made");
+		if (wide != nil) {
+			output = wide;
+		}
+	}
 	const bool temporal = mode == MetalFx::Mode::Temporal;
 	if (temporal) {
 		ShaderTextureResource t {};
@@ -482,6 +610,7 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		job.reset          = s.history.Observe(frame) || s.full_last != (full != nil); // (another scaler than the last)
 		s.full_last        = full != nil;
 		job.sharpen        = full != nil ? s.sharpen : 0.0f;
+		CaptureInputs(job, output);
 		ok                 = Scaler::Temporal(CommandBuffer(), job) && (full == nil || Scaler::Shrink(CommandBuffer(), full, output));
 	} else {
 		Scaler::SpatialJob job;

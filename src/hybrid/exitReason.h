@@ -89,13 +89,32 @@ template <typename Get>
 	return dir.empty() ? std::string() : dir + "/psm_exit.reason";
 }
 
+// A folder and every folder above it that is not there yet (as mkdir -p). The default guard folder ~/.nps5/psm is two
+// levels below a HOME that may have neither. False: it is not there afterwards.
+inline bool MakeDirs(const std::string& dir) {
+	if (dir.empty()) {
+		return false;
+	}
+	for (size_t at = dir.find('/', 1); ; at = dir.find('/', at + 1)) {
+		const std::string part = at == std::string::npos ? dir : dir.substr(0, at);
+		if (!part.empty() && part.back() != '/') {
+			(void)::mkdir(part.c_str(), 0755); // (EEXIST and the like: the stat below decides)
+		}
+		if (at == std::string::npos) {
+			break;
+		}
+	}
+	struct stat info {};
+	return ::stat(dir.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+}
+
 // The whole file is this line: nobody reads half of it. False: it cannot be written (nothing else goes wrong then).
 inline bool Write(const std::string& path, const std::string& line) {
 	if (path.empty()) {
 		return false;
 	}
 	if (const auto slash = path.rfind('/'); slash != std::string::npos && slash != 0) {
-		(void)::mkdir(path.substr(0, slash).c_str(), 0755);
+		(void)MakeDirs(path.substr(0, slash));
 	}
 	const std::string next = path + ".new";
 	const int         fd   = ::open(next.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

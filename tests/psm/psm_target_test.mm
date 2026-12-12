@@ -58,9 +58,13 @@ bool                               g_next_fresh = false;
 
 void Unsupported(const char*) {}
 namespace Sync {
+bool g_held = false; // dispatches held for the open pass
 void AskVertexWait() noexcept {}
 void NoteImage(const void*, bool) {}
 void NeedsPassEnd() noexcept {}
+bool HoldsDispatches() noexcept {
+	return g_held;
+}
 bool FillOwn(uint64_t, uint64_t, uint32_t) {
 	return true;
 }
@@ -1152,6 +1156,260 @@ PSM_TEST(unwritten_is_kept_without_store) {
 	PSM_CHECK(std::memcmp(before.contents, after.contents, N * N * 8) == 0);
 	const auto* px = static_cast<const uint32_t*>(before.contents);
 	PSM_CHECK(px[N * (N - 4) + 3] != px[N * (N - 4) + 4]); // the triangle's pattern is there
+}
+
+// --- NPS5_PSM_DEADRT: dead stores (psm_deadrt.h) -------------------------------------------------------
+
+namespace {
+// Colour X alone, then X + Y with a first draw that covers both (no load of X): X's store in the first pass is dead.
+// (Each test its own addresses: pass prediction remembers pairs of passes across tests.)
+PassInfo DeadRtFirst(HW::Context& hw, uint32_t n, uint64_t x = 0x100000) {
+	Set(hw, 0, Color(x, n, n));
+	Masks(hw, 0xf);
+	return BuildPass(hw);
+}
+PassInfo DeadRtSecond(HW::Context& hw, uint32_t n, uint64_t x = 0x100000) {
+	Set(hw, 0, Color(x, n, n));
+	Set(hw, 1, Color(x + 0x100000, n, n));
+	Masks(hw, 0xff);
+	auto p           = BuildPass(hw);
+	p.full_overwrite = true;
+	return p;
+}
+} // namespace
+
+// The census changes nothing; the acting mode leaves out exactly the store the next pass overwrites, and the
+// picture is the same bit for bit.
+PSM_TEST(deadrt_dead_store_left_out_same_picture) {
+	id<MTLDevice> device = PsmTest::Device();
+	if (device == nil) {
+		return;
+	}
+	constexpr NSUInteger N   = 512;
+	id<MTLLibrary>       lib = PsmTest::Library(
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "vertex float4 full(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2) * 2 - 1; return float4(p, 0.5, 1); }\n"
+         "vertex float4 tri(uint i [[vertex_id]]) { return float4(i == 1 ? 1 : -1, i == 2 ? 1 : -1, 0.75, 1); }\n"
+         "fragment float4 one(float4 p [[position]]) { return float4(fract(p.x / 7), fract(p.y / 5), 0.5, 1); }\n"
+         "struct Two { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
+         "fragment Two two(float4 p [[position]]) { return {float4(fract(p.y / 3), 0.25, fract(p.x / 11), 1), float4(0.5)}; }\n");
+	const auto pipeline = [&](NSString* vs, NSString* fs, int colours) {
+		MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction               = [lib newFunctionWithName:vs];
+		d.fragmentFunction             = [lib newFunctionWithName:fs];
+		for (int i = 0; i < colours; i++) {
+			d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		}
+		NSError* error = nil;
+		id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:d error:&error];
+		PSM_CHECK(state != nil);
+		return state;
+	};
+	id<MTLRenderPipelineState> first  = pipeline(@"tri", @"one", 1);
+	id<MTLRenderPipelineState> second = pipeline(@"full", @"two", 2);
+	id<MTLBuffer>              out[3];
+	uint64_t                   stored[3] {};
+	for (int mode = 0; mode < 3; mode++) {
+		Reset();
+		SetDeadRtForTest(mode);
+		const uint64_t stored_before = GetPassCounters().store_bytes;
+		out[mode]         = PsmTest::Buffer(nullptr, N * N * 4);
+		id<MTLBuffer> buf = out[mode];
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			g_next_fresh = true;
+			id<MTLRenderCommandEncoder> e = BeginOrContinue(DeadRtFirst(hw, N)).encoder;
+			g_next_fresh = false;
+			[e setRenderPipelineState:first];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			e = BeginOrContinue(DeadRtSecond(hw, N)).encoder;
+			PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionDontCare));
+			[e setRenderPipelineState:second];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			EndPass(EndReason::Commit);
+			[BlitEncoder() copyFromTexture:FindSurface(0x100000)
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(N, N, 1)
+			                      toBuffer:buf
+			             destinationOffset:0
+			        destinationBytesPerRow:N * 4
+			      destinationBytesPerImage:N * N * 4];
+			[g_blit endEncoding];
+			g_blit = nil;
+			g_cb   = nil;
+		}));
+		stored[mode]   = GetPassCounters().store_bytes - stored_before;
+		const auto c   = GetDeadRtCounts();
+		PSM_EQ(c.broken, 0u);
+		if (mode == 0) {
+			PSM_EQ(c.stores, 0u); // off: nothing counted
+		} else {
+			PSM_EQ(c.dead_next, 1u);
+			PSM_EQ(c.dead_next_bytes, uint64_t {N} * N * 4);
+			PSM_EQ(c.acted_bytes, mode == 2 ? uint64_t {N} * N * 4 : 0u);
+		}
+	}
+	SetDeadRtForTest(-1);
+	PSM_EQ(stored[1], stored[0]);
+	PSM_EQ(stored[2], stored[0] - uint64_t {N} * N * 4);
+	PSM_CHECK(std::memcmp(out[0].contents, out[1].contents, N * N * 4) == 0);
+	PSM_CHECK(std::memcmp(out[0].contents, out[2].contents, N * N * 4) == 0);
+	const auto* px = static_cast<const uint32_t*>(out[0].contents);
+	PSM_CHECK(px[3] != px[N * 3]); // the second pass's pattern
+}
+
+// Every way the store stays: a read between the passes (copy, readback, resolve, sampling), a next pass that does not
+// cover it or loads it, the next draw sampling it, dispatches held for the pass.
+PSM_TEST(deadrt_stores_that_stay) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	constexpr uint32_t N = 64;
+	uint64_t           x   = 0x1000000; // X; Y at X + 1 MiB; each case its own (pass prediction): x += before each
+	const auto         run = [&](void (^between)(HW::Context&), void (^next)(HW::Context&, PassInfo&)) {
+        Reset();
+        SetDeadRtForTest(2);
+        __block DeadRt::Counts counts;
+        PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			g_next_fresh = true;
+			const auto first = BeginOrContinue(DeadRtFirst(hw, N, x)).serial;
+			g_next_fresh = false;
+			between(hw);
+			auto p = DeadRtSecond(hw, N, x);
+			next(hw, p);
+			PSM_CHECK(BeginOrContinue(p).serial != first);
+			EndPass(EndReason::Commit);
+			[g_blit endEncoding];
+			g_blit = nil;
+			g_cb   = nil;
+		}));
+        counts = GetDeadRtCounts();
+        SetDeadRtForTest(-1);
+        return counts;
+	};
+	const auto none = ^(HW::Context&, PassInfo&) {};
+	const auto nothing = ^(HW::Context&) {};
+	// The base case is dead.
+	x += 0x400000;
+	PSM_EQ(run(nothing, none).dead_next, 1u);
+	// A copy / readback / resolve between (psmtex says so; the pass ends for the blit).
+	x += 0x400000;
+	auto c = run(^(HW::Context&) {
+		EndPass(EndReason::Blit);
+		NoteTargetRead(FindSurface(x));
+	}, none);
+	PSM_EQ(c.dead_next, 0u);
+	PSM_EQ(c.live, 1u);
+	PSM_EQ(c.acted, 0u);
+	x += 0x400000;
+	c = run(^(HW::Context&) { EndPass(EndReason::Resolve); }, none); // the pass ended first: nothing proved
+	PSM_EQ(c.dead_next, 0u);
+	PSM_EQ(c.dead_later, 1u); // (the census still sees it overwritten)
+	// The next draw samples it: a feedback end, no proof.
+	x += 0x400000;
+	c = run(^(HW::Context&) { NoteSampled(FindSurface(x)); }, none);
+	PSM_EQ(c.dead_next + c.acted, 0u);
+	// The next pass covers a part of it, or loads it.
+	x += 0x400000;
+	c = run(nothing, ^(HW::Context&, PassInfo& p) { p.width = N / 2; });
+	PSM_EQ(c.dead_next, 0u);
+	x += 0x400000;
+	c = run(nothing, ^(HW::Context&, PassInfo& p) { p.full_overwrite = false; });
+	PSM_EQ(c.dead_next, 0u);
+	PSM_EQ(c.live, 1u);
+	// Dispatches held for the open pass would run between the two.
+	x += 0x400000;
+	c = run(^(HW::Context&) { Sync::g_held = true; }, none);
+	Sync::g_held = false;
+	PSM_EQ(c.dead_next, 0u);
+	// The next draw samples another texture: still dead.
+	x += 0x400000;
+	c = run(^(HW::Context&) {
+		g_next_fresh = true;
+		SurfaceDesc other;
+		other.address = 0x700000;
+		other.width   = N;
+		other.height  = N;
+		NoteSampled(AcquireTarget(other, nullptr));
+		g_next_fresh = false;
+	}, none);
+	PSM_EQ(c.dead_next, 1u);
+	PSM_EQ(c.broken, 0u);
+}
+
+// Depth and stencil: a depth clear over a pass that wrote both proves only the depth store dead.
+PSM_TEST(deadrt_depth_cleared_stencil_kept) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	SetDeadRtForTest(2);
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		hw.SetDepthRenderTarget(Depth(0x300000, 128, 128, 0x400000));
+		DepthOn(hw, true);
+		Masks(hw, 0);
+		auto p = BuildPass(hw);
+		PSM_CHECK(p.depth.bound && p.depth.has_stencil);
+		p.depth.stencil_write = true;
+		g_next_fresh = true;
+		(void)BeginOrContinue(p);
+		g_next_fresh = false;
+		p.depth.depth_clear   = true; // the next draw clears depth only
+		p.depth.stencil_write = false;
+		PSM_CHECK(BeginOrContinue(p).new_pass);
+		PSM_EQ(static_cast<int>(g_last_pass.depthAttachment.loadAction), static_cast<int>(MTLLoadActionClear));
+		PSM_EQ(static_cast<int>(g_last_pass.stencilAttachment.loadAction), static_cast<int>(MTLLoadActionLoad));
+		EndPass(EndReason::Commit);
+		g_cb = nil;
+	}));
+	const auto c = GetDeadRtCounts();
+	PSM_EQ(c.dead_next, 1u);
+	PSM_EQ(c.dead_next_bytes, 128u * 128u * 4u);
+	PSM_EQ(c.live, 1u); // the stencil, loaded by the next pass
+	PSM_EQ(c.broken, 0u);
+	SetDeadRtForTest(-1);
+}
+
+// A store overwritten only after another pass: counted as dead later, never acted on; sampled in between: live.
+PSM_TEST(deadrt_census_later) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	for (int sample = 0; sample < 2; sample++) {
+		Reset();
+		SetDeadRtForTest(2);
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			g_next_fresh = true;
+			(void)BeginOrContinue(DeadRtFirst(hw, 64, 0x2100000));
+			Set(hw, 0, Color(0x500000, 64, 64)); // a pass on something else
+			(void)BeginOrContinue(BuildPass(hw));
+			g_next_fresh = false;
+			if (sample != 0) {
+				NoteSampled(FindSurface(0x2100000)); // that pass's draw samples the first target
+			}
+			(void)BeginOrContinue(DeadRtSecond(hw, 64, 0x2100000));
+			EndPass(EndReason::Commit);
+			g_cb = nil;
+		}));
+		const auto c = GetDeadRtCounts();
+		PSM_EQ(c.acted, 0u);
+		PSM_EQ(c.stores, 4u);
+		PSM_EQ(c.dead_later, sample == 0 ? 1u : 0u);
+		PSM_EQ(c.live, sample == 0 ? 0u : 1u);
+		char line[1024];
+		PSM_CHECK(FormatPassStats(line, sizeof(line), 1) > 0);
+		PSM_CHECK(std::string(line).find("deadrt: stored") != std::string::npos);
+		SetDeadRtForTest(-1);
+	}
 }
 
 PSM_TEST_MAIN()

@@ -110,4 +110,28 @@ PSM_TEST(the_file_is_the_last_line_and_gone_at_the_next_start) {
 	::rmdir(dir.c_str());
 }
 
+PSM_TEST(the_folders_above_are_made_too) {
+	// The default guard folder is ~/.nps5/psm: on a new Mac (or a launcher's fresh HOME) ~/.nps5 is not there either, and the
+	// report, the learned deny list and this file were lost (one mkdir made only the last folder).
+	const auto dir = TempDir();
+	PSM_CHECK(!dir.empty());
+	const auto deep = dir + "/hm/.nps5/psm";
+	PSM_CHECK(MakeDirs(deep));
+	PSM_CHECK(MakeDirs(deep)); // (there already)
+	PSM_CHECK(MakeDirs(deep + "/")); // (a trailing slash)
+	PSM_CHECK(!MakeDirs(""));
+	const auto path = dir + "/other/.nps5/psm/psm_exit.reason";
+	PSM_CHECK(Say(Reason::GpuStall, "x", path));
+	PSM_CHECK(Read(path).rfind("v1 gpu-stall 88 ", 0) == 0);
+	Forget(path);
+	const auto file = dir + "/plain";
+	PSM_CHECK(Write(file, "x\n"));
+	PSM_CHECK(!MakeDirs(file)); // (a file where a folder should be)
+	PSM_CHECK(!Say(Reason::GpuStall, "x", file + "/below/psm_exit.reason"));
+	::unlink(file.c_str());
+	for (const auto* d: {"/other/.nps5/psm", "/other/.nps5", "/other", "/hm/.nps5/psm", "/hm/.nps5", "/hm", ""}) {
+		::rmdir((dir + d).c_str());
+	}
+}
+
 PSM_TEST_MAIN()

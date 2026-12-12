@@ -15,6 +15,7 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_cache_prepare.h"
 #include "graphics/psm/psm_cache_run.h"
+#include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_shader.h"
@@ -159,6 +160,7 @@ static int Session() {
 	InitShaders(g_device, dir);
 	InitPipelines(dir.c_str());
 	if (Has("list")) {
+		if (Has("slow-shader")) SetShaderFaultsForTest(1, 3000); // the first build fails and is tried again 3 s later
 		Cache::StartPrepare(PrepareKernel, ListOf(std::getenv("CR_LIST")), WarmKernel);
 		if (Has("hold")) { // as a game's first draw
 			(void)Cache::WaitPrepared();
@@ -579,6 +581,44 @@ PSM_TEST(the_first_draw_waits_for_a_list_once) {
 	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
 }
 
+// A shader that was not ready in time (a slow or busy Mac) leaves its items unbuilt: the list is not marked as built, and the
+// next start waits for it again (else they would be built while the game runs, at every start).
+PSM_TEST(what_was_not_ready_in_time_is_waited_for_again) {
+	const auto a = Dir("late-a"), b = Dir("late-b");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto r    = RunSession(b, "list hold no-draw slow-shader", {list, "NPS5_PSM_PREPARE_SHADER_WAIT_MS=200"});
+	PSM_CHECK(r.text.find(": not built in time") != std::string::npos);
+	PSM_CHECK(r.text.find("not built in time: the list is not marked as built") != std::string::npos);
+	PSM_CHECK(!fs::exists(b / "psm.prepared"));
+	const auto again = RunSession(b, "list hold no-draw", {list});
+	PSM_CHECK(again.text.find("FIRST 16 BUILT 16\n") != std::string::npos);
+	PSM_CHECK(fs::exists(b / "psm.prepared"));
+}
+
+// A prepare says where its time went (a slow one: which step), and how many builds ran at once.
+PSM_TEST(a_prepare_says_where_its_time_went) {
+	const auto line = Cache::FormatPrepareTimes({6, 4, 180000000000ull, 900000000000ull, 120000000000ull, 30000000000ull, 4000000000ull, 500000000ull, 9, 11, 10});
+	PSM_CHECK(line == "[psm] cache: prepare time: 180.0 s, builds at once 6 while held (start 9, learned 11, final 10), 4 beside the game; added up: list programs 900.0 s, "
+	                  "MSL 120.0 s, Metal libraries 30.0 s, render pipelines 4.0 s, kernels 0.5 s");
+	const auto a = Dir("times-a"), b = Dir("times-b");
+	CHECK_COLD(RunSession(a, ""));
+	const auto r  = RunSession(b, "list hold no-draw", {ListByScene(a)});
+	const auto at = r.text.rfind("[psm] cache: prepare time: ");
+	PSM_CHECK(at != std::string::npos);
+	double   wall = 0, programs = -1, msl = -1, libraries = -1, pipelines = -1, kernels = -1;
+	unsigned held = 0, beside = 0, pstart = 0, plearned = 0, pfinal = 0;
+	PSM_EQ(std::sscanf(r.text.c_str() + at,
+	                   "[psm] cache: prepare time: %lf s, builds at once %u while held (start %u, learned %u, final %u), %u beside the game; added up: list programs %lf s, MSL %lf s, "
+	                   "Metal libraries %lf s, render pipelines %lf s, kernels %lf s",
+	                   &wall, &held, &pstart, &plearned, &pfinal, &beside, &programs, &msl, &libraries, &pipelines, &kernels),
+	       11);
+	PSM_CHECK(held >= 2 && beside >= 1 && pstart >= 2 && pfinal >= 2); // (the first draw waited: boosted)
+	PSM_CHECK(wall >= 0 && programs >= 0 && msl >= 0 && libraries >= 0 && pipelines >= 0 && kernels >= 0);
+	// (this prepare's own, not the process's since it started; 0.1 s steps)
+	PSM_CHECK(msl + libraries + pipelines + kernels <= (wall + 0.1) * std::max({held, pstart, pfinal, Jobs::ActiveCores()}) + 0.5);
+}
+
 // What draws do without is built all the same, but the first one does not wait for it.
 PSM_TEST(the_first_draw_does_not_wait_for_what_it_can_do_without) {
 	const auto a = Dir("spare-a"), b = Dir("spare-b"), c = Dir("spare-c");
@@ -847,6 +887,24 @@ PSM_TEST(use_counts_and_order_are_kept) {
 	for (const auto& p: records.pipelines) {
 		PSM_CHECK(records.usage[p.Key()].uses >= 6); // 5 draws and the twin's
 	}
+}
+
+// What a second start finds on disk: Metal's cache folder of the app, and the bytes under a folder.
+PSM_TEST(the_disk_of_the_next_start_is_counted) {
+	PSM_CHECK(Cache::MetalCacheFolder("/c/", "com.x.y") == fs::path("/c/com.x.y/com.apple.metal"));
+	PSM_CHECK(Cache::MetalCacheFolder("/c", "").empty());   // (a tool without a bundle)
+	PSM_CHECK(Cache::MetalCacheFolder("", "com.x.y").empty());
+	PSM_CHECK(Cache::MetalCacheFolder("/c", "../x").empty() && Cache::MetalCacheFolder("/c", "..").empty()); // (never outside the cache folder)
+	const auto dir = fs::temp_directory_path() / ("psm-disk-" + std::to_string(getpid()));
+	fs::create_directories(dir / "a" / "b");
+	std::ofstream(dir / "one", std::ios::binary) << std::string(1000, 'x');
+	std::ofstream(dir / "a" / "b" / "two", std::ios::binary) << std::string(24, 'y');
+	PSM_CHECK(Cache::FolderBytes(dir) == 1024);
+	PSM_CHECK(Cache::FolderBytes(dir / "a") == 24);
+	PSM_CHECK(Cache::FolderBytes(dir / "none") == 0);
+	PSM_CHECK(Cache::FolderBytes({}) == 0);
+	PSM_CHECK(Cache::FolderBytes(dir / "one") == 0); // (a file is no folder)
+	fs::remove_all(dir);
 }
 
 int main(int argc, char** argv) {

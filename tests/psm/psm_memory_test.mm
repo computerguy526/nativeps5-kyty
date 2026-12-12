@@ -314,6 +314,129 @@ void TestBatchPublish(Gpu& gpu) {
 	UnmapGuest(at, 400 * MB);
 }
 
+// DescribeAddress (the stall sampler's naming of a register value).
+void TestDescribe() {
+	const uint64_t at = Base + (uint64_t {28} << 30u);
+	MapGuest(at, 64 * MB);
+	Fill(at, 8 * MB, 3);
+	const auto ref = M::Resolve(at + 2 * MB, 4096);
+	CHECK(ref);
+	const std::string in_window = M::DescribeAddress(at + 2 * MB);
+	CHECK(in_window.find("in win 0x") != std::string::npos);
+	const std::string view = M::DescribeAddress(reinterpret_cast<uint64_t>(ref.buffer.contents) + ref.offset);
+	CHECK(view.find("view of win 0x") != std::string::npos);
+	const std::string gap = M::DescribeAddress(at + 60 * MB); // mapped, no window made over it
+	CHECK(gap.find("mapped") != std::string::npos || gap.find("in win") != std::string::npos);
+	CHECK(M::DescribeAddress(0).empty());
+	CHECK(M::DescribeAddress(uint64_t {1} << 50u).empty());
+	UnmapGuest(at, 64 * MB);
+}
+
+// NPS5_PSM_PREMAP: windows made at the flips from a remembered list.
+uint64_t WindowBytesIn(uint64_t lo, uint64_t hi) {
+	uint64_t n = 0;
+	for (const auto& [base, w]: M::g_windows) {
+		if (!w->alias && base < hi && w->end > lo) n += std::min(w->end, hi) - std::max(base, lo);
+	}
+	return n;
+}
+
+void WriteList(const std::string& path, const std::vector<std::pair<uint64_t, uint64_t>>& v) {
+	FILE* f = std::fopen(path.c_str(), "w");
+	for (const auto& [lo, hi]: v) std::fprintf(f, "0x%llx 0x%llx\n", lo, hi);
+	std::fclose(f);
+}
+
+void TestPremap(Gpu& gpu) {
+	const std::string path = std::string(std::getenv("TMPDIR") != nullptr ? std::getenv("TMPDIR") : "/tmp") + "/psm_premap_test.txt";
+	const uint64_t at = Base + (uint64_t {40} << 30u);
+	MapGuest(at, 96 * MB);
+	Fill(at, 64 * MB, 7); // the game wrote the first 64 MB; the rest is untouched
+	WriteList(path, {{at, at + 96 * MB}});
+	// Paced: no flip makes more than its share, and untouched memory gets no window.
+	M::SetPremap(path.c_str(), 16, 3072);
+	CHECK(WindowBytesIn(at, at + 96 * MB) == 0);
+	uint64_t biggest = 0, last = 0;
+	for (int i = 0; i < 12; i++) {
+		M::FrameEnd();
+		const uint64_t now = WindowBytesIn(at, at + 96 * MB);
+		biggest = std::max(biggest, now - last);
+		last    = now;
+	}
+	CHECK(biggest <= 16 * MB);
+	CHECK(last >= 64 * MB - 16 * MB); // (a touched piece may hold an untouched tail)
+	CHECK(WindowBytesIn(at + 80 * MB, at + 96 * MB) == 0);
+	CHECK(M::GetStats().premap_bytes >= 48 * MB);
+	// What was made reads what the game wrote.
+	if (gpu.bda != nil) {
+		(void)M::BdaPageTable();
+		M::CommitResidency();
+		uint32_t v[2] {};
+		gpu.Bda(at + 4096, 1, v, Base + 5 * MB);
+		CHECK(v[0] == 7 + 1024);
+	}
+	// The game keeps writing while the flips make windows.
+	std::atomic<bool> stop {false};
+	std::thread       writer([&] {
+		       for (uint32_t i = 0; !stop.load(); i++) Words(at + 32 * MB)[i % 4096] = 99 + i;
+	});
+	M::SetPremap(path.c_str(), 8, 3072);
+	for (int i = 0; i < 20; i++) M::FrameEnd();
+	stop = true;
+	writer.join();
+	CHECK(M::Resolve(at + 32 * MB, 4096).buffer != nil);
+	// A budget stops it: the cap in all.
+	const uint64_t at2 = at + (uint64_t {1} << 30u);
+	MapGuest(at2, 64 * MB);
+	Fill(at2, 64 * MB, 3);
+	WriteList(path, {{at2, at2 + 64 * MB}});
+	const uint64_t before = M::GetStats().premap_bytes;
+	M::SetPremap(path.c_str(), 64, 20);
+	for (int i = 0; i < 8; i++) M::FrameEnd();
+	CHECK(M::GetStats().premap_bytes - before <= 20 * MB);
+	CHECK(WindowBytesIn(at2, at2 + 64 * MB) <= 20 * MB);
+	// Memory that is not there yet waits for the game, then is made.
+	const uint64_t late = at + (uint64_t {2} << 30u);
+	WriteList(path, {{late, late + 16 * MB}});
+	M::SetPremap(path.c_str(), 16, 3072);
+	for (int i = 0; i < 4; i++) M::FrameEnd();
+	CHECK(WindowBytesIn(late, late + 16 * MB) == 0);
+	MapGuest(late, 16 * MB);
+	Fill(late, 16 * MB, 5);
+	M::FrameEnd();
+	CHECK(WindowBytesIn(late, late + 16 * MB) == 16 * MB);
+	// A piece that has a window already costs nothing.
+	const uint64_t made = M::GetStats().premap_bytes;
+	M::SetPremap(path.c_str(), 16, 3072);
+	M::FrameEnd();
+	CHECK(M::GetStats().premap_bytes == made);
+	// The list written again holds the old ranges and the windows now.
+	WriteList(path, {{at2, at2 + 16 * MB}});
+	M::SetPremap(path.c_str(), 16, 3072);
+	const auto keep = M::PremapCollect();
+	bool has_late = false, has_old = false;
+	for (const auto& r: keep) {
+		has_late |= r.lo <= late && r.hi >= late + 16 * MB;
+		has_old |= r.lo <= at2 && r.hi >= at2 + 16 * MB;
+	}
+	CHECK(has_late && has_old);
+	M::PremapWrite(keep);
+	std::string text;
+	if (FILE* f = std::fopen(path.c_str(), "r")) {
+		char b[4096];
+		for (size_t n; (n = std::fread(b, 1, sizeof(b), f)) > 0;) text.append(b, n);
+		std::fclose(f);
+	}
+	CHECK(Libs::Graphics::Psm::Premap::Parse(text) == keep);
+	// Off: no list, no windows.
+	M::SetPremap(nullptr, 16, 3072);
+	CHECK(M::g_premap_queue.Pending() == 0);
+	(void)std::remove(path.c_str());
+	UnmapGuest(late, 16 * MB);
+	UnmapGuest(at2, 64 * MB);
+	UnmapGuest(at, 96 * MB);
+}
+
 // psmconf's case: one command buffer writes the 64 KiB before a window border, then reads a range
 // over the border that had no window. Returns the words read old.
 uint32_t StaleWords(Gpu& gpu, uint64_t border, bool ordered) {
@@ -816,6 +939,141 @@ void ResidencySpeed(const char* what, M::ResidencyClass cls) {
 	std::printf("  32 leave: %.1f us\n", double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-3);
 }
 
+// NPS5_PSM_RESOLVE_WINDOWED: a remembered window answers while it stays, whatever other windows do;
+// the global rule (NPS5_PSM_QUICK_RESOLVE) gives it up at every change anywhere. Mode 2 checks each answer.
+void TestWindowed() {
+	namespace MM = Libs::Graphics::Psm::Memory;
+	const uint64_t at = Base + (uint64_t {20} << 30u);
+	MapGuest(at, 64 * MB);
+	MapGuest(at + 128 * MB, 1024 * MB); // somewhere else: windows made there are "other windows"
+	MM::g_resolve_windowed_bits.store(20); // entries of 1 MiB: ranges below apart by more are apart in the table
+	const auto stats = [] { return M::GetStats(); };
+	uint64_t   churns = 0;
+	const auto churn  = [&](uint64_t) { // other windows change: two windows there, then a range over their border
+		const uint64_t o = at + 128 * MB + (2 * churns++ + 1) * 16 * MB;
+		(void)M::Resolve(o - 8 * MB, 64);
+		(void)M::Resolve(o + 8 * MB, 64);
+		(void)M::Resolve(o - MB, 2 * MB);
+	};
+	const auto run = [&](int windowed, bool quick) {
+		MM::g_resolve_windowed.store(windowed);
+		MM::g_quick_resolve.store(quick);
+		M::FrameEnd();
+		const auto a = M::Resolve(at + 4096, 256); // remembered
+		CHECK(a && a.size == 256);
+		auto before = stats();
+		const auto b = M::Resolve(at + 8192, 512);
+		CHECK(b.buffer == a.buffer && b.gpu_address == a.gpu_address + 4096);
+		CHECK(stats().quick_hits == before.quick_hits + 1);
+		before = stats();
+		const auto changes = MM::g_window_changes.load();
+		churn(1);
+		CHECK(MM::g_window_changes.load() != changes); // the churn did change windows
+		const auto c = M::Resolve(at + 4096, 256);
+		CHECK(c.buffer == a.buffer && c.gpu_address == a.gpu_address);
+		return std::pair {stats().quick_hits - before.quick_hits, stats().quick_void_global - before.quick_void_global};
+	};
+	// The global rule: the churn voids it (negative control).
+	const auto [global_hits, global_void] = run(0, true);
+	CHECK(global_hits == 0 && global_void == 1);
+	// Per window: it still answers.
+	const auto [window_hits, window_void] = run(1, false);
+	CHECK(window_hits == 1 && window_void == 0);
+	// Its own window changes: no answer, and the next one is the new window's.
+	{
+		const auto a     = M::Resolve(at + 4096, 256);
+		auto       before = stats();
+		const auto over  = M::Resolve(at + 16 * MB - MB, 2 * MB); // over the border: the window goes
+		CHECK(over && over.size == 2 * MB);
+		const auto b = M::Resolve(at + 4096, 256);
+		CHECK(stats().quick_void_window == before.quick_void_window + 1);
+		CHECK(b.gpu_address + 16 * MB - MB - 4096 == over.gpu_address); // one buffer for the pages now
+		(void)a;
+		before = stats();
+		CHECK(M::Resolve(at + 4096, 256).gpu_address == b.gpu_address);
+		CHECK(stats().quick_hits == before.quick_hits + 1);
+		// A new flip: asked once more under the lock (the window is seen in use: EvictIdle).
+		M::FrameEnd();
+		before = stats();
+		CHECK(M::Resolve(at + 4096, 256).gpu_address == b.gpu_address);
+		CHECK(stats().quick_flip == before.quick_flip + 1 && stats().quick_hits == before.quick_hits);
+	}
+	// A range past the window's end, and one not mapped: never answered from the entry.
+	{
+		const auto before = stats();
+		const auto whole  = M::Resolve(at, 64 * MB);
+		CHECK(whole && whole.size == 64 * MB);
+		CHECK(!M::Resolve(at + 70 * MB, 16));
+		CHECK(stats().quick_hits == before.quick_hits);
+	}
+	// Mode 2: every answer checked against the lock, through churn here and there.
+	MM::g_resolve_windowed.store(2);
+	{
+		const auto before = stats();
+		for (uint64_t i = 0; i < 200; i++) {
+			(void)M::Resolve(at + (i % 7) * 4096, 64);
+			(void)M::Resolve(at + 32 * MB + (i % 5) * 4096, 64);
+			if (i % 10 == 3) churn(1 + i % 3);
+			if (i % 50 == 7) (void)M::Resolve(at + 48 * MB - MB, 2 * MB); // own windows change too
+		}
+		CHECK(stats().quick_shadow > before.quick_shadow + 100);
+		CHECK(stats().quick_wrong == before.quick_wrong);
+		// Negative control: a window that goes without its generation moving is caught.
+		const uint64_t n = at + 256 * MB;
+		MapGuest(n, 64 * MB);
+		const auto old = M::Resolve(n + 4096, 64);
+		CHECK(M::Resolve(n + 4096, 64).gpu_address == old.gpu_address); // remembered
+		MM::g_test_no_gen_bump = true;
+		const auto wrong = stats().quick_wrong;
+		UnmapGuest(n, 64 * MB); // the window goes (its buffer stays for the open tick)
+		MapGuest(n, 64 * MB);
+		const auto now = M::Resolve(n + 4096, 64); // the entry still claims it: the lock answers another buffer
+		MM::g_test_no_gen_bump = false;
+		CHECK(now && now.buffer != old.buffer); // the lock's answer was used
+		CHECK(stats().quick_wrong == wrong + 1);
+		// The same with the generation moving: no answer from the entry, nothing wrong.
+		const auto again = M::Resolve(n + 4096, 64);
+		UnmapGuest(n, 64 * MB);
+		MapGuest(n, 64 * MB);
+		const auto shadowed = stats().quick_shadow;
+		CHECK(M::Resolve(n + 4096, 64).buffer != again.buffer);
+		CHECK(stats().quick_wrong == wrong + 1 && stats().quick_shadow == shadowed);
+		UnmapGuest(n, 64 * MB);
+	}
+	MM::g_resolve_windowed.store(0);
+	MM::g_resolve_windowed_bits.store(20);
+	MM::g_quick_resolve.store(false);
+	UnmapGuest(at, 64 * MB);
+	UnmapGuest(at + 128 * MB, 1024 * MB);
+}
+
+// NPS5_PSM_WRITE_NOTE_ONCE's reader record: a read of versions of a range after a note's serial began turns
+// a repeat of that note down; reads elsewhere and reads before do not; a wide read turns everything down.
+void TestNoteReads() {
+	namespace MM = Libs::Graphics::Psm::Memory;
+	const uint64_t at = Base + (uint64_t {24} << 30u);
+	MapGuest(at, 64 * MB);
+	MM::g_note_once.store(1);
+	(void)M::Version(at, 4096);                          // before the note
+	const auto n = M::BeginWriteNote();
+	CHECK(!M::VersionsReadSince(at, 4096, n));
+	(void)M::PeekVersion(at + 32 * MB, 4096);            // another 4 MiB
+	CHECK(!M::VersionsReadSince(at, 4096, n));
+	(void)M::Stamp(at + 1024, 16);                       // the same 4 MiB: negative control
+	CHECK(M::VersionsReadSince(at, 4096, n));
+	const auto n2 = M::BeginWriteNote();
+	CHECK(!M::VersionsReadSince(at, 4096, n2));
+	std::vector<uint64_t> pages;
+	M::PageVersions(at + 4 * MB - 4096, 8192, pages);    // over the border into this range's region
+	CHECK(M::VersionsReadSince(at + 4 * MB, 4096, n2) && M::VersionsReadSince(at, 4096, n2));
+	const auto n3 = M::BeginWriteNote();
+	(void)M::PeekVersion(at + 40 * MB, 1024 * MB);       // wide: everything counts as read
+	CHECK(M::VersionsReadSince(at, 4096, n3));
+	CHECK(M::VersionsReadSince(at, 512 * MB, M::BeginWriteNote())); // a note this wide never repeats
+	MM::g_note_once.store(0);
+	UnmapGuest(at, 64 * MB);
+}
+
 } // namespace
 
 PSM_TEST(guest_memory) {
@@ -862,10 +1120,14 @@ PSM_TEST(guest_memory) {
 	TestOneBuffer(gpu);
 	TestCut();
 	TestBatchPublish(gpu);
+	TestDescribe();
+	TestPremap(gpu);
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);
 	TestThreads();
+	TestWindowed();
+	TestNoteReads();
 	Speed();
 	char line[1024];
 	M::FormatStats(line, sizeof(line), 1);

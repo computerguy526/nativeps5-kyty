@@ -93,6 +93,11 @@ void NoteMemoryWritten(uint64_t address, uint64_t size);
 // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES=1 (default off): a proven fill's colour images wholly inside it take their memory again
 // (psm_metarules.h ProvenFillTakes). Returns how many.
 uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word = 0);
+// NPS5_PSM_WRITE_NOTE_ONCE: unchanged = NoteMemoryWritten of a range it was just given changes nothing
+// (no surface was made, written, dropped or refreshed since, no new frame). MemoryNoteChanges: how often
+// NoteMemoryWritten changed anything (its shadow check).
+[[nodiscard]] uint64_t MemoryNoteEpoch();
+[[nodiscard]] uint64_t MemoryNoteChanges();
 // A dispatch about to be encoded reads [address, +size) as a buffer: when that is the memory of one
 // drawn image and nothing newer is in it, its texels go there first. True: they were written.
 bool PublishTarget(uint64_t address, uint64_t size);
@@ -100,6 +105,8 @@ bool PublishTarget(uint64_t address, uint64_t size);
 void TextureUnmap(uint64_t address, uint64_t size);
 // Tests: NPS5_PSM_TEX_TRIM after TextureInit.
 void TextureTrimForTest(bool trim) noexcept;
+// Tests: NPS5_PSM_STAGING_LIMIT_MB in bytes (0: the default).
+void TextureStagingLimitForTest(uint64_t bytes) noexcept;
 // Tests: NPS5_PSM_GOVERN on/off, and the governor's factor in permille (0: read the real one).
 void TextureGovernForTest(bool on, uint32_t permille) noexcept;
 // Tests: NPS5_PSM_TARGET_REWRITTEN on/off.
@@ -121,12 +128,30 @@ struct TextureRef {
 	// between calls TouchTexture(surface) first (surface null: a null texture, nothing to call).
 	bool           stable      = false;
 	void*          surface     = nullptr;
+	// NPS5_PSM_BIND_PLAN: stable, and no compression data in play (no clear to wait for, no meta to note).
+	bool           plannable   = false;
 };
 // What GetTexture does for a surface it has found: contents brought up to date, its use noted.
 // TextureStamp() moves when that replaced the texture.
 void TouchTexture(void* surface);
 // Changes whenever a stable answer may; 0: none may be kept now.
 [[nodiscard]] uint64_t TextureStamp() noexcept;
+// NPS5_PSM_BIND_PLAN (psm_bindplan.h), recording thread. Global: 0 while no plan may be used (strict,
+// unmaps or failed uploads pending), else it moves when the guest map changes or any surface is dropped
+// (plans hold surface pointers). Generation of a surface / of an address: moves whenever what a T# of
+// that address resolves to may (a surface made there, turned target, first written, recreated, its
+// first level changed). PlanTouch: TouchTexture, then the surface's serial; 0: it may not be bound
+// from a plan now (a target, a mirror's copy, compression data).
+[[nodiscard]] uint64_t TexturePlanGlobal() noexcept;
+[[nodiscard]] uint64_t TexturePlanSurfaceGen(const void* surface) noexcept;
+[[nodiscard]] uint64_t TexturePlanAddressGen(uint64_t address) noexcept;
+[[nodiscard]] uint64_t TexturePlanTouch(void* surface);
+// The guest address of a T# (BASE_ADDRESS).
+[[nodiscard]] uint64_t TextureAddressOf(const uint32_t* words) noexcept;
+struct TexturePlanCounts {
+	uint64_t moves = 0, drops = 0;
+};
+[[nodiscard]] TexturePlanCounts GetTexturePlanCounts() noexcept;
 
 // The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
 // Storage use: marks the surface as GPU-written by the current command buffer.
@@ -165,6 +190,9 @@ MTLResourceID GetSamplerId(const uint32_t* words, bool point = false);
 // Guest bytes the CPU wrote last are uploaded first (upload command buffer; not fresh). Never ends
 // the open pass unless it replaces the object (then EndPass(EndReason::Blit) and a copy).
 id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh = nullptr);
+// The same, with `usage` added for good (the contents are copied into the new texture once; nil: no such target yet,
+// or it cannot be made). NPS5_PSM_MFX_DIRECT: ShaderWrite, so that MetalFX writes the title's target itself.
+id<MTLTexture> WidenTarget(const SurfaceDesc& desc, MTLTextureUsage usage);
 // Alternative: a texture psmrt made itself becomes the surface's texture.
 void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
 // A pass (or a copy/resolve) wrote the surface: the texture is newer than guest memory.

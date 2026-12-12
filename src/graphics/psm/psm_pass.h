@@ -3,6 +3,7 @@
 
 // psm: Metal render passes from PassInfo (psm_target.h): load/store actions, clears, pass merging.
 
+#include "graphics/psm/psm_deadrt.h"
 #include "graphics/psm/psm_target.h"
 
 #include <array>
@@ -102,9 +103,16 @@ struct PassCounters {
 // The pass log (NPS5_PSM_PASSLOG) also names what comes between passes.
 void NotePassLog(const char* what);
 #ifdef __OBJC__
-// Something outside the passes reads the texture (NPS5_PSM_STORE_STATS).
+// Something outside the passes reads the texture (NPS5_PSM_STORE_STATS, NPS5_PSM_DEADRT).
 void NoteTextureUsed(id<MTLTexture> texture);
+// NPS5_PSM_DEADRT (psm_deadrt.h): psmtex reads a target's texture (a copy, a resolve, a bind, a present) / frees it
+// or gives up its contents. Nothing when the census is off.
+void NoteTargetRead(id<MTLTexture> texture);
+void NoteTargetDropped(id<MTLTexture> texture);
 #endif
+// Tests: NPS5_PSM_DEADRT as 0 (off), 1 (census) or 2 (census + NPS5_PSM_DEADRT_ACT); clears the census. -1: the words.
+void SetDeadRtForTest(int mode) noexcept;
+[[nodiscard]] DeadRt::Counts GetDeadRtCounts();
 [[nodiscard]] PassCounters GetPassCounters();
 // "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
 // difference to the previous call divided by `frames`. NUL-terminated; returns the length.

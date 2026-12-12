@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_prepare_tune.h"
 #include "graphics/psm/psm_shader.h"
 
 #import <Foundation/Foundation.h>
@@ -54,8 +55,20 @@ struct State {
 	std::unordered_set<const ShaderModule*> kernels; // (mutex) the list's that are built
 	std::atomic<bool>       stop {false}, running {false}, first {false}; // first: the journal's
 	std::atomic<size_t>     total {0}, done {0}, built {0};
+	std::atomic<size_t>     late {0}; // not built only because a shader they needed was not ready in time: <title>.prepared is not written
+	std::atomic<uint64_t>   translate_ns {0}, kernel_ns {0}; // all threads: the list's programs (guest code -> SPIR-V), kernels made
+	std::atomic<uint64_t>   timed_ns {0}; // the last "prepare time" line while the game waits
+	std::atomic<uint32_t>   at_once {0};  // builds at once while the first draw waits (0: not boosted)
+	std::atomic<uint32_t>   tune_start {0}, tune_remembered {0}, tune_final {0}; // the threads: first, learned before (0: none), where it ended
+	std::atomic<bool>       tuning {false}; // the thread count is adapted (Tune)
+	std::mutex              tune_mutex;
+	std::unique_ptr<Prepare::PrepareTuner> tuner; // (tune_mutex)
+	std::string             tune_key;
+	std::filesystem::path   tune_file;
+	uint64_t                base_convert = 0, base_library = 0, base_pipeline = 0; // (fixed while running) those counters at the start
 	std::atomic<size_t>     left {0}, first_left {0}; // items, and one for who still adds some
 	std::atomic<size_t>     first_total {0};
+	std::atomic<bool>       counted {true}; // everything is queued (false while a list is being read)
 	std::atomic<uint64_t>   gave_up_ms {0}; // the first draw went on before the prepare was done (CACurrentMediaTime ms); 0: no
 	std::chrono::steady_clock::time_point begin;
 	uint64_t                              begin_footprint = 0;
@@ -95,6 +108,13 @@ Hold HoldWord() {
 // What an item that is being built cannot be built for.
 thread_local std::string t_why;
 thread_local bool        t_not_needed = false; // ... and nothing asks for it
+thread_local bool        t_late       = false; // ... only because a shader it needs was not ready in time (it may be next time)
+
+// How long an item waits for a shader that another thread builds (NPS5_PSM_PREPARE_SHADER_WAIT_MS, default 30 s).
+std::chrono::milliseconds ShaderWait() {
+	static const auto ms = std::chrono::milliseconds(std::max<int64_t>(0, Env("NPS5_PSM_PREPARE_SHADER_WAIT_MS", 30000)));
+	return ms;
+}
 
 const char* StageText(uint32_t stage) {
 	switch (static_cast<ShaderType>(stage)) {
@@ -111,25 +131,32 @@ void Refuse(const ShaderRecord& record, const std::string& why) {
 	std::snprintf(name, sizeof(name), "%s %016llx: ", StageText(record.stage), static_cast<unsigned long long>(record.program));
 	t_why        = name + why;
 	t_not_needed = why == NotNeeded;
+	t_late       = false;
 }
 
 // Built, or null (no result in the store for it, denied, or it failed).
 ShaderModule* Shader(const ShaderRecord& record, bool listed) {
 	ShaderModule* module = PrepareShaderModule(record, {}, 0, !listed);
 	if (module == nullptr && listed && S().list.program) {
-		if (const auto program = S().list.program(record); program.has_value()) {
+		const auto begin   = std::chrono::steady_clock::now();
+		const auto program = S().list.program(record);
+		S().translate_ns.fetch_add(static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
+		if (program.has_value()) {
 			auto own  = record;
 			own.guest = program->guest_key;
 			own.variant |= program->variant;
 			module    = PrepareShaderModule(own, program->spirv, program->id, false);
 		}
 	}
-	for (int i = 0; module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Pending; i++) {
+	const auto since = std::chrono::steady_clock::now();
+	while (module != nullptr && module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
 		if (HelpShaderModule(module)) { // the game asked for it, and nobody had started
 			continue;
 		}
-		if (i > 300000 || S().stop.load(std::memory_order_relaxed)) { // 30 s
+		if (std::chrono::steady_clock::now() - since > ShaderWait() || S().stop.load(std::memory_order_relaxed)) {
 			Refuse(record, "not built in time");
+			t_late = !S().stop.load(std::memory_order_relaxed);
 			return nullptr;
 		}
 		usleep(100);
@@ -165,7 +192,10 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 					return true;
 				}
 			}
+			const auto begin = std::chrono::steady_clock::now();
 			const bool built = kernel(*module);
+			S().kernel_ns.fetch_add(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
 			if (listed) {
 				(void)ParkShaderModules(module); // nothing else uses it
 			}
@@ -185,6 +215,10 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 		return false;
 	}
 	const auto* vertex_module   = Shader(*vertex, listed);
+	if (vertex_module == nullptr) { // (not the pixel stage now: its Refuse would forget that this one was only late)
+		t_why = "pipeline of " + t_why;
+		return false;
+	}
 	const auto* fragment_module = fragment != nullptr ? Shader(*fragment, listed) : nullptr;
 	if (vertex_module == nullptr || (fragment != nullptr && fragment_module == nullptr)) {
 		t_why = "pipeline of " + t_why;
@@ -248,24 +282,54 @@ void Note(bool running) {
 	NotePrepare(s.built.load(), s.total.load(), ElapsedNs(), running);
 }
 
+// Where the time went, added up over all threads (seconds), and how many builds ran at once: a slow prepare says which step is slow.
+// (The shader and pipeline counters are the process's: what they had at the start is taken off. Builds the game asks for meanwhile
+// are in them too.)
+void SayTimes() {
+	auto&      s        = S();
+	const auto shaders  = GetShaderCounters();
+	const auto pipes    = GetPipelineCounters();
+	const auto since    = [](uint64_t now, uint64_t base) { return now - std::min(now, base); };
+	std::fprintf(stderr, "%s\n",
+	             FormatPrepareTimes({s.at_once.load(), Jobs::ThePool().Threads(), ElapsedNs(), s.translate_ns.load(),
+	                                 since(shaders.convert_ns, s.base_convert), since(shaders.library_ns, s.base_library),
+	                                 since(pipes.compile_ns, s.base_pipeline), s.kernel_ns.load(), s.tune_start.load(), s.tune_remembered.load(), s.tune_final.load()})
+	                 .c_str());
+}
+
 void PrintDone(const char* what, size_t built, size_t total) {
-	auto& s = S();
-	std::fprintf(stderr,
-	             "[psm] cache: prepared %zu of %zu %s in %.2f s, %llu pipelines from the archive; process memory %+lld MB meanwhile\n",
-	             built, total, what, static_cast<double>(ElapsedNs()) / 1e9,
-	             static_cast<unsigned long long>(GetPipelineCounters().archive_hits),
+	auto&      s = S();
+	const auto c = GetPipelineCounters();
+	char       archive[64] = "";
+	if (c.archive_open || c.archive_hits != 0) { // (NPS5_PSM_ARCHIVE; otherwise Metal's own cache serves the known ones)
+		std::snprintf(archive, sizeof(archive), ", %llu pipelines from the archive", static_cast<unsigned long long>(c.archive_hits));
+	}
+	std::fprintf(stderr, "[psm] cache: prepared %zu of %zu %s in %.2f s%s; process memory %+lld MB meanwhile\n", built, total, what,
+	             static_cast<double>(ElapsedNs()) / 1e9, archive,
 	             (static_cast<long long>(Footprint()) - static_cast<long long>(s.begin_footprint)) / 1048576);
+	SayTimes();
 }
 
 // The first draws of later sessions need not wait for this list.
 void NoteListPrepared() {
 	auto& s = S();
+	if (const auto late = s.late.load(); late != 0 && !s.stop.load() && !s.prepared.empty()) {
+		// (A slow or busy Mac: what was not ready in time is no failure of the list's. Marked as built, it would be built while
+		// the game runs at every later start, and the first draw would not wait for it.)
+		static std::atomic<bool> said {false};
+		if (!said.exchange(true)) {
+			std::fprintf(stderr, "[psm] cache: %zu of the list's items were not built in time: the list is not marked as built\n", late);
+		}
+		return;
+	}
 	if (!s.stop.load() && !s.prepared.empty()) {
 		std::ofstream(TitleFile(".prepared"), std::ios::trunc) << s.prepared << '\n';
 	}
 }
 
 // One less to wait for of what the first draw needs.
+void SaveTuning();
+
 void FirstLess() {
 	auto& s = S();
 	if (s.first_left.fetch_sub(1) != 1) {
@@ -278,6 +342,7 @@ void FirstLess() {
 		NoteListPrepared(); // (what it does not wait for now it does not wait for later either)
 	}
 	if (!PrepareRun()) {
+		SaveTuning();
 		Jobs::ThePool().Boost(0);
 	}
 	{
@@ -304,6 +369,9 @@ void Say() {
 	} else if (s.hold != Hold::None && s.first.load()) {
 		const auto total = s.first_total.load();
 		std::fprintf(stderr, "[psm] cache: preparing: %zu of %zu before the game's first draw\n", total - std::min(total, s.first_left.load()), total);
+		if (auto timed = s.timed_ns.load(); now - timed >= 30000000000ull && s.timed_ns.compare_exchange_strong(timed, now)) {
+			SayTimes(); // (every 30 s)
+		}
 	}
 }
 
@@ -316,6 +384,91 @@ void Say() {
 	std::fflush(stdout);
 	Close();
 	_exit(0);
+}
+
+// The disk that keeps a prepare for the next start: ours and Metal's.
+void SayDisk() {
+	@autoreleasepool {
+		char user[1024] = {};
+		(void)confstr(_CS_DARWIN_USER_CACHE_DIR, user, sizeof(user));
+		NSString*  bundle = NSBundle.mainBundle.bundleIdentifier;
+		const auto metal  = MetalCacheFolder(user, bundle != nil ? bundle.UTF8String : "");
+		const auto ours   = TitleFile("").parent_path();
+		std::fprintf(stderr, "[psm] cache: on disk for the next start: ours %llu MB, Metal's %s %llu MB\n",
+		             static_cast<unsigned long long>(FolderBytes(ours) >> 20u), metal.empty() ? "(no bundle id)" : metal.c_str(),
+		             static_cast<unsigned long long>(FolderBytes(metal) >> 20u));
+	}
+}
+
+// The prepare's thread count (psm_prepare_tune.h): where it starts, from what this Mac learned; NPS5_PSM_PREPARE_THREADS fixes it.
+void StartTuning() {
+	auto&      s     = S();
+	const auto cores = Jobs::ActiveCores();
+	const auto metal = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
+	uint32_t   start = Prepare::StartThreads(cores, metal), remembered = 0;
+	s.tuning         = false;
+	if (const auto word = Prepare::ThreadsWord(std::getenv("NPS5_PSM_PREPARE_THREADS"))) {
+		start = *word;
+	} else {
+		const auto hi = std::max(cores, 2u);
+		char       model[64] = {};
+		size_t     size      = sizeof(model) - 1;
+		(void)sysctlbyname("hw.model", model, &size, nullptr, 0);
+		char   os[32] = {};
+		size = sizeof(os) - 1;
+		(void)sysctlbyname("kern.osrelease", os, &size, nullptr, 0);
+		s.tune_key  = Prepare::MachineKey(model, cores, metal, std::atoi(os));
+		const auto dir = TitleFile("").parent_path();
+		s.tune_file = dir.empty() ? std::filesystem::path() : dir / "psm.prepare_threads";
+		if (!s.tune_file.empty()) {
+			if (const auto learned = Prepare::LoadLearned(s.tune_file, s.tune_key)) {
+				remembered = *learned;
+				start      = std::clamp(*learned, 2u, hi);
+			}
+		}
+		std::scoped_lock lock(s.tune_mutex);
+		s.tuner  = std::make_unique<Prepare::PrepareTuner>(start, 2u, hi);
+		s.tuning = true;
+	}
+	s.at_once = start;
+	s.tune_start = start;
+	s.tune_remembered = remembered;
+	s.tune_final = start;
+	std::fprintf(stderr, "[psm] cache: prepare with %u threads (%u cores active; Metal compiles %u at once; learned before: %u; %s)\n", start,
+	             cores, metal, remembered, s.tuning.load() ? "adapting" : "fixed");
+	Jobs::ThePool().Boost(start);
+}
+
+// After each item: the count follows the items finished per second (one thread at a time).
+void Tune() {
+	auto& s = S();
+	if (!s.tuning.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::unique_lock lock(s.tune_mutex, std::try_to_lock);
+	if (!lock.owns_lock() || !s.tuning.load() || s.tuner == nullptr) {
+		return;
+	}
+	const auto now = static_cast<double>(ElapsedNs()) / 1e9;
+	const auto n   = s.tuner->Feed(s.done.load(), now);
+	s.tune_final   = s.tuner->Best();
+	if (n != s.at_once.load()) {
+		s.at_once = n;
+		Jobs::ThePool().Boost(n);
+	}
+}
+
+// The end of a prepare that adapted: what it settled on is where the next one starts.
+void SaveTuning() {
+	auto&            s = S();
+	std::scoped_lock lock(s.tune_mutex);
+	if (!s.tuning.exchange(false) || s.tuner == nullptr) {
+		return;
+	}
+	s.tune_final = s.tuner->Best();
+	if (s.tuner->Windows() >= 6 && !s.tune_file.empty()) {
+		Prepare::SaveLearned(s.tune_file, s.tune_key, s.tune_final.load());
+	}
 }
 
 // One less of all. The last: what only the preparing needed leaves memory.
@@ -331,8 +484,10 @@ void Less() {
 	}
 	SavePipelines();
 	ReleasePipelineArchive();
+	SaveTuning();
 	if (const auto total = s.total.load(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
+		SayDisk();
 	}
 	(void)MemGov::Relieve("after preparing"); // NPS5_PSM_RELIEF
 	NoteListPrepared();
@@ -360,16 +515,21 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 		@autoreleasepool {
 			t_why.clear();
 			t_not_needed = false;
+			t_late       = false;
 			if (BuildItem(known, item, listed) || t_not_needed) {
 				s.built.fetch_add(1);
 				s.kinds_built[KindOf(known, item)].fetch_add(1);
 			} else if (!s.stop.load(std::memory_order_relaxed)) {
+				if (t_late) {
+					s.late.fetch_add(1);
+				}
 				NoteNotBuilt(listed);
 			}
 		}
 	}
 	s.done.fetch_add(1);
 	s.kinds_done[KindOf(known, item)].fetch_add(1);
+	Tune();
 	if (tier == Tier::First || tier == Tier::ListFirst) {
 		s.first_done[KindOf(known, item)].fetch_add(1);
 	}
@@ -533,6 +693,15 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.total      = 0;
 		s.done       = 0;
 		s.built      = 0;
+		s.late       = 0;
+		s.translate_ns = 0;
+		s.kernel_ns  = 0;
+		s.at_once    = 0;
+		s.tuning     = false;
+		s.timed_ns   = 0;
+		s.base_convert  = GetShaderCounters().convert_ns;
+		s.base_library  = GetShaderCounters().library_ns;
+		s.base_pipeline = GetPipelineCounters().compile_ns;
 		s.left       = 1;
 		s.first_left = 1;
 		s.first_total = 0;
@@ -543,16 +712,16 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		for (auto& n: s.kinds) n = 0;
 		for (auto& n: s.kinds_built) n = 0;
 		s.hold       = list ? HoldWord() : Hold::None;
+		s.counted    = !list;
 		s.stop       = false;
 		s.running    = true;
 		s.first      = true;
 		s.begin      = std::chrono::steady_clock::now();
 		s.begin_footprint = Footprint();
 	}
-	// Nothing is drawn yet: as many builds at once as Metal runs.
+	// Nothing is drawn yet: all the threads this Mac can use build (psm_prepare_tune.h; StartTuning).
 	if (s.hold != Hold::None || PrepareRun()) {
-		const auto most = static_cast<uint32_t>(Device().maximumConcurrentCompilationTaskCount);
-		Jobs::ThePool().Boost(std::clamp(std::max(most, Jobs::ThePool().Threads()), 2u, 16u));
+		StartTuning();
 	}
 	// What the scene the game starts in uses comes first, and the first draw waits for that only. On a first start with a
 	// list (this Mac has not built it: no <title>.prepared), the first draw waits for all of it, the journal's too.
@@ -586,6 +755,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
 				Add(state.list.records, {rest, items.end()}, Tier::Listed);
 			}
+			state.counted = true;
 			if (hold != Hold::None) {
 				FirstLess();
 			}
@@ -594,6 +764,30 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	}
 	FirstLess();
 	Less();
+}
+
+std::filesystem::path MetalCacheFolder(const std::string& user_cache, const std::string& bundle) {
+	if (user_cache.empty() || bundle.empty() || bundle == "." || bundle == ".." || bundle.find('/') != std::string::npos) {
+		return {};
+	}
+	return std::filesystem::path(user_cache) / bundle / "com.apple.metal";
+}
+
+uint64_t FolderBytes(const std::filesystem::path& folder) {
+	std::error_code error;
+	uint64_t        bytes = 0;
+	if (folder.empty() || !std::filesystem::is_directory(folder, error)) {
+		return 0;
+	}
+	for (auto it = std::filesystem::recursive_directory_iterator(folder, std::filesystem::directory_options::skip_permission_denied, error);
+	     !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+		std::error_code ignored;
+		if (it->is_regular_file(ignored)) {
+			const auto size = it->file_size(ignored);
+			bytes += ignored ? 0 : size;
+		}
+	}
+	return bytes;
 }
 
 bool WaitPrepared(int64_t wait_ms) {
@@ -670,6 +864,10 @@ bool PrepareWork(ProgressEta::Work& first, ProgressEta::Work& all) {
 	fill(first, s.first_done, s.first_kinds);
 	fill(all, s.kinds_done, s.kinds);
 	return s.running.load();
+}
+
+bool PrepareTotalKnown() {
+	return S().counted.load(std::memory_order_relaxed);
 }
 
 uint64_t PrepareGaveUpMs() {

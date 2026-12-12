@@ -267,6 +267,87 @@ int main() {
 		CHECK(std::lround(shown * 100.0) == 65);
 	}
 
+	// the time line is never blank for long: estimating... until the rate is known
+	CHECK(!ShowEstimating(false, 2999) && ShowEstimating(false, 3000) && !ShowEstimating(true, 60000));
+	CHECK(std::string(kEstimatingText) == "estimating...");
+	// honest count: more work found (the list read after the journal) lowers the fraction instead of leaving it full
+	{
+		Work w;
+		w.shaders_total = 1; w.shaders_done = 1; // the journal's one item, before the list is counted
+		CHECK(CountFraction(w) == 1.0);
+		w.shaders_total = 5487; // the list is queued
+		CHECK(CountFraction(w) < 0.001);
+	}
+
+	// one dialog: the card stays in the middle after the first draw is let go, until the list is built (the user's stages:
+	// journal, scene, rest); it is handed to the box once, and only when what is left is long
+	{
+		CardHold h;
+		uint64_t t = 0;
+		// held: the card
+		CHECK(h.Tick(t, true, true, false, false, 0) == Place::Centre);
+		// released at 7.5 s with a part of the list still to build, time unknown: the same card stays
+		for (t = 7500; t < 12000; t += 100) {
+			CHECK(h.Tick(t, false, true, false, false, 0) == Place::Centre);
+		}
+		CHECK(h.Tick(t, false, true, false, true, 30.0) == Place::Centre); // 30 s left: stays
+		CHECK(h.Tick(t + 100, false, false, false, true, 0) == Place::None); // built: gone, no box
+		// a long rest (minutes left): handed to the box once, and it stays the box
+		CardHold g;
+		CHECK(g.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(g.Tick(8000, false, true, false, true, 600.0) == Place::Corner);
+		CHECK(g.Tick(8100, false, true, false, true, 10.0) == Place::Corner); // never back to the middle
+		CHECK(g.Tick(60000, false, false, false, true, 0) == Place::None);
+		// too long after the release: handed over whatever the estimate
+		CardHold k;
+		CHECK(k.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(k.Tick(1000, false, true, false, false, 0) == Place::Centre);
+		CHECK(k.Tick(1000 + CardHold::kStayMaxMs, false, true, false, false, 0) == Place::Corner);
+		// a game that waits for a build is the box, not the card
+		CardHold w;
+		CHECK(w.Tick(0, false, false, true, false, 0) == Place::Corner);
+		// builds that come up in play (nothing was held): the box, never the card
+		CardHold p;
+		CHECK(p.Tick(0, false, true, false, false, 0) == Place::Corner && p.Tick(5000, false, true, false, true, 5.0) == Place::Corner);
+	}
+
+	// a tail that never finishes (5522 of 5524, the run of the warm start) is no work to show
+	CHECK(IsTail(5522, 5524) && IsTail(5524, 5524) && IsTail(97, 100) && IsTail(0, 3));
+	CHECK(!IsTail(5400, 5524) && !IsTail(0, 100) && !IsTail(90, 100) && !IsTail(5000, 5524));
+	{
+		CardHold h; // the card for the real work, none for the tail
+		CHECK(h.Tick(0, true, true, false, false, 0) == Place::Centre);
+		CHECK(h.Tick(5000, false, !IsTail(5522, 5524), false, false, 0) == Place::None);
+	}
+	// ... but only when it STANDS: a few live builds in play that go on are work for the box
+	{
+		TailWatch w; // the warm start's tail: 2 left, nothing moves
+		CHECK(!w.Tick(0, 5522, 5524));
+		CHECK(!w.Tick(TailWatch::kTailStallMs - 1, 5522, 5524));
+		CHECK(w.Tick(TailWatch::kTailStallMs, 5522, 5524));
+		CHECK(w.Tick(90000, 5522, 5524));
+		CHECK(!w.Tick(90100, 5523, 5524)); // one finished: it moves again, not a tail until it stands again
+		CHECK(w.Tick(90100 + TailWatch::kTailStallMs, 5523, 5524));
+		CHECK(w.Tick(90200 + TailWatch::kTailStallMs, 5524, 5524)); // all built: nothing to show
+		TailWatch p; // a level in play asks for 2 more: the total grows, they build within seconds: shown all the time
+		uint64_t t = 200000, done = 5524, total = 5526;
+		for (int i = 0; i < 2; i++, t += 2500, done++) {
+			CHECK(!p.Tick(t, done, total));
+			CHECK(!p.Tick(t + 2000, done, total));
+		}
+		CHECK(p.Tick(t, done, total)); // done
+		TailWatch b; // a big rest is never a tail, however long it stands
+		CHECK(!b.Tick(0, 5000, 5524) && !b.Tick(600000, 5000, 5524));
+		TailWatch g; // three of three that never start: a tail after the stall
+		CHECK(!g.Tick(0, 0, 3) && g.Tick(TailWatch::kTailStallMs, 0, 3));
+		// with the card: the live build that goes on keeps the box; the stood tail lets it go
+		CardHold h;
+		TailWatch tw;
+		CHECK(h.Tick(0, false, !tw.Tick(0, 5524, 5526), false, false, 0) == Place::Corner);
+		CHECK(h.Tick(3000, false, !tw.Tick(3000, 5525, 5526), false, false, 0) == Place::Corner);
+		CHECK(h.Tick(9000, false, !tw.Tick(9000, 5525, 5526), false, false, 0) == Place::None);
+	}
+
 	std::printf("ProgressEtaTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

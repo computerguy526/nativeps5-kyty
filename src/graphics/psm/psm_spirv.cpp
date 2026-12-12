@@ -1307,12 +1307,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		};
 		if ((flags & ShaderFlagFastTrig) != 0) fast({"sin(", "cos("});
 		if ((flags & ShaderFlagFastRoots) != 0) fast({"rsqrt(", "sqrt("});
-		if ((flags & ShaderFlagNodeCall) != 0) {
-			const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
-			if (const auto at = msl.find(inlined); at != std::string::npos) {
-				msl.replace(at, inlined.size(), "static __attribute__((noinline))\nuint4 bvh_node_test(");
-			}
-		}
+		if ((flags & ShaderFlagNodeCall) != 0) (void)MslCallNodeTest(msl);
 		if ((scan_options.constant_reads || scan_options.device_vars != nullptr) && scan.has_array_length) {
 			// SPIRV-Cross declares the size tables of storage buffers only.
 			const auto main_at = msl.find(" main0(");
@@ -2386,6 +2381,14 @@ bool MslFitMesh(std::string& msl, uint32_t pixel_inputs) {
 		msl = std::move(text);
 	}
 	return changed;
+}
+
+bool MslCallNodeTest(std::string& msl) {
+	const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
+	const auto        at      = msl.find(inlined);
+	if (at == std::string::npos) return false;
+	msl.replace(at, inlined.size(), "static __attribute__((noinline))\nuint4 bvh_node_test(");
+	return true;
 }
 
 bool MslRectList(std::string& msl) {

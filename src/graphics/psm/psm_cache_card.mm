@@ -34,7 +34,10 @@ struct Card {
 	Eta::Estimator    estimator;
 	Eta::BoxGate      gate;
 	Eta::Presence     presence;
-	Eta::Bar          bar;
+	Eta::CardHold     hold;
+	Eta::TailWatch    tail; // a few builds that stand are no work to show; a few that go on are
+	Eta::Estimator::Left est;
+	uint64_t          shown_since = 0; // when the card (the middle one) came up
 	Eta::Place        place = Eta::Place::None; // what is on the screen
 	// The middle card: a panel over the window with the block in the middle (the look of v1.5's: progressEta.h CardOf).
 	CALayer *panel = nil, *track = nil, *fill = nil, *ring = nil, *arc = nil, *sweep = nil;
@@ -162,8 +165,8 @@ void BuildBox(Card& c, CAMetalLayer* over) {
 }
 
 // The time left, in words, for the work; "" when it is not known.
-NSString* Left(Card& c, uint64_t now_ms, const Eta::Work& work, bool for_box) {
-	const auto left = c.estimator.Update(now_ms, Eta::WeightedDone(work), Eta::WeightedTotal(work));
+NSString* Left(Card& c, bool for_box) {
+	const auto& left = c.est; // (worked out once a tick)
 	if (!left.known || (for_box && left.seconds < Eta::kBoxMinLeftS)) {
 		return @"";
 	}
@@ -189,14 +192,19 @@ void Tick() {
 	preparing             = preparing && (gave_up == 0 || notice);
 	bool       picture    = GetCounters().presents.load(std::memory_order_relaxed) != 0;
 	const bool waits      = c.rule.Tick(Jobs::TheWaits().TotalNs()) && !preparing;
-	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, then 20 s of it behind the game for the box.
+	// NPS5_PSM_CARD_DEMO=1 (checks only, off): 20 s of made-up work for the card, 3 s of none (the card goes: builds after it
+	// are play's, the box), then 20 s of it behind the game for the box.
 	static const bool demo = std::getenv("NPS5_PSM_CARD_DEMO") != nullptr;
 	static uint64_t   demo_start = 0; // the first real picture: the clock of the other checks' words
 	if (demo && demo_start == 0 && picture) {
 		demo_start = now_ms;
 	}
-	if (demo && demo_start != 0 && now_ms - demo_start < 40000) {
-		const uint64_t t = now_ms - demo_start;
+	if (demo && demo_start != 0 && now_ms - demo_start >= 20000 && now_ms - demo_start < 23000) {
+		first = all = Eta::Work {};
+		running = preparing = false;
+		done = total = 0;
+	} else if (demo && demo_start != 0 && now_ms - demo_start < 43000) {
+		const uint64_t t = now_ms - demo_start < 20000 ? now_ms - demo_start : now_ms - demo_start - 3000;
 		const double   part = double(t % 20000) / 20000.0;
 		const auto     fill = [part](Eta::Work& w) {
             w = {static_cast<uint64_t>(300 * part), 300, static_cast<uint64_t>(100 * part), 100, static_cast<uint64_t>(30 * part), 30};
@@ -209,7 +217,7 @@ void Tick() {
 		done      = first.shaders_done + first.pipelines_done + first.kernels_done;
 		total     = first.shaders_total + first.pipelines_total + first.kernels_total;
 	}
-	bool background = running && Eta::WeightedDone(all) < Eta::WeightedTotal(all);
+	bool background = running && !c.tail.Tick(now_ms, all.shaders_done + all.pipelines_done + all.kernels_done, all.shaders_total + all.pipelines_total + all.kernels_total);
 	c.ticks++;
 	// ONE source for the card and the box: everything that is built, of every kind and in every phase, as one total.
 	const auto sum = [](const Eta::Work& w) { return std::pair<uint64_t, uint64_t> {w.shaders_done + w.pipelines_done + w.kernels_done, w.shaders_total + w.pipelines_total + w.kernels_total}; };
@@ -218,13 +226,32 @@ void Tick() {
 		done = all_done;
 		total = all_total;
 	}
-	auto place = Eta::PlaceOf(picture, preparing, background, waits);
+	// The estimate of the whole, once a tick: it is the time line, and it decides how long the card stays.
+	c.est = c.estimator.Update(now_ms, Eta::WeightedDone(all), Eta::WeightedTotal(all));
+	auto place = c.hold.Tick(now_ms, preparing, background, waits, c.est.known || gave_up != 0, gave_up != 0 && !notice ? 1e9 : c.est.seconds);
+	(void)picture;
 	// The box: after some need that lasts, and a second after it (no flicker for the builds of a moment).
 	const bool box = c.gate.Tick(now_ms, place == Eta::Place::Corner);
+	const bool handover = c.place == Eta::Place::Centre && place == Eta::Place::Corner; // the card turns into the box at once
 	if (place != Eta::Place::Centre) {
-		place = box ? Eta::Place::Corner : Eta::Place::None;
+		place = box || handover ? Eta::Place::Corner : Eta::Place::None;
 	}
 	place = c.presence.Tick(now_ms, place); // the card does not close between two phases
+	{ // (what the card sees, for the log: a change of place, and every 5 s)
+		static Eta::Place last_place = Eta::Place::None;
+		static uint64_t   last_say   = 0;
+		if (place != last_place || now_ms - last_say >= 5000) {
+			if (place != Eta::Place::None || last_place != Eta::Place::None) {
+				std::fprintf(stderr, "[psm] card: %s (preparing %d, background %d, waits %d, picture %d) first %llu/%llu all %llu/%llu\n",
+				             place == Eta::Place::Centre ? "centre" : place == Eta::Place::Corner ? "corner" : "none", preparing, background, waits, picture,
+				             static_cast<unsigned long long>(first.shaders_done + first.pipelines_done + first.kernels_done),
+				             static_cast<unsigned long long>(first.shaders_total + first.pipelines_total + first.kernels_total),
+				             static_cast<unsigned long long>(all_done), static_cast<unsigned long long>(all_total));
+			}
+			last_place = place;
+			last_say   = now_ms;
+		}
+	}
 	CAMetalLayer* over = Layer();
 	LayerDumpTick(over); // (checks only: a word that is not set costs one flag read)
 	if (place == Eta::Place::None || over == nil) {
@@ -235,7 +262,6 @@ void Tick() {
 			c.estimator.Reset();
 			[CATransaction commit];
 		}
-		(void)c.bar.Update(0, false);
 		return;
 	}
 	if (c.ticks < 3 && place == Eta::Place::Corner) {
@@ -243,6 +269,9 @@ void Tick() {
 	}
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
+	if (place != Eta::Place::Centre) {
+		c.shown_since = 0;
+	}
 	if (place != c.place) { // the card's look to the box's: the same source goes on (the estimator is not reset)
 		Remove(c);
 		c.place = place;
@@ -253,7 +282,9 @@ void Tick() {
 		}
 	}
 	const CGSize size = over.bounds.size; // the window's, in points: a window of another size or fullscreen is read again each tick
-	const double fraction = c.bar.Update(Eta::CountFraction(all), all_total != 0 || preparing, all_done);
+	// One unit: the count's fraction (honest: it goes down only when more work is found), no percent until all is counted.
+	const bool   counted  = PrepareTotalKnown() && all_total != 0;
+	const double fraction = Eta::CountFraction(all);
 	if (place == Eta::Place::Centre) {
 		const auto g = Eta::CardOf(size.width, size.height);
 		const CGFloat H = size.height;
@@ -265,7 +296,10 @@ void Tick() {
 		c.track.frame  = CGRectMake(g.bar.x, top(g.bar.y, g.bar.h), g.bar.w, g.bar.h);
 		c.track.cornerRadius = g.bar.h * 0.5;
 		c.fill.cornerRadius  = g.bar.h * 0.5;
-		const bool known = all_total != 0;
+		const bool known = counted;
+		if (c.shown_since == 0) {
+			c.shown_since = now_ms;
+		}
 		c.fill.frame   = CGRectMake(0, 0, known ? std::max<CGFloat>(g.bar.h, g.bar.w * fraction) : g.bar.w * 0.25, g.bar.h);
 		if (!known) { // v1.5: nothing counted yet, a pill sweeps along the track
 			if ([c.fill animationForKey:@"sweep"] == nil) {
@@ -288,16 +322,19 @@ void Tick() {
 		c.counts.frame  = CGRectMake(g.bar.x, top(g.counts_y, line), g.bar.w / 2, line);
 		c.percent.frame = CGRectMake(g.bar.x + g.bar.w / 2, top(g.counts_y, line), g.bar.w / 2, line);
 		c.left.frame    = CGRectMake(0, top(g.left_y, line), size.width, line);
-		c.title.string  = known ? @"PREPARING SHADERS" : @"LOADING";
-		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : @"";
+		c.title.string  = @"PREPARING SHADERS";
+		c.counts.string  = known ? [NSString stringWithFormat:@"%llu / %llu", done, total] : (all_done != 0 ? [NSString stringWithFormat:@"%llu", all_done] : @"");
 		c.percent.string = known ? [NSString stringWithFormat:@"%u%%", static_cast<unsigned>(std::lround(fraction * 100.0))] : @"";
-		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY"
-		                          : Left(c, now_ms, all, false);
+		NSString* words = Left(c, false);
+		if (words.length == 0 && Eta::ShowEstimating(false, now_ms - c.shown_since)) {
+			words = @"estimating...";
+		}
+		c.left.string    = notice ? @"THIS IS TAKING LONGER THAN IT MAY: THE GAME GOES ON, THE REST IS BUILT WHILE YOU PLAY" : words;
 	} else {
 		// "COMPILING n" (n still to build), "DRAW WAITING" while the game waits for a build, the time under it.
 		const uint64_t todo = all_total > all_done ? all_total - all_done : Jobs::ThePool().GetCounts().queued + Jobs::ThePool().GetCounts().running;
 		NSString*      main = [NSString stringWithFormat:@"COMPILING %llu", std::max<uint64_t>(todo, 1)];
-		NSString*      left = Left(c, now_ms, all, true);
+		NSString*      left = Left(c, true);
 		NSString*      wait = waits ? @"DRAW WAITING" : @"";
 		const float    f    = Eta::Scale(size.height);
 		const int      extras = (wait.length != 0) + (left.length != 0);

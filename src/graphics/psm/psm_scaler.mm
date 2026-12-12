@@ -1,7 +1,16 @@
 // psm: MetalFX and the sharpen (psm_scaler.h). The settings of the scalers are those of the shipped
 // stack's driver bridge (KosmicKrisp mtl_fx.m), without Metal 4.
 
+#include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_scaler.h"
+
+#include "graphics/psm/psm_scaler_memo.h"
+
+#include <thread>
+#include <optional>
+#include <pthread.h>
+#include <string>
+#include <time.h>
 
 #include "graphics/psm/psm.h"
 
@@ -51,6 +60,122 @@ struct State {
 State& S() {
 	static auto* state = new State; // never destroyed
 	return *state;
+}
+
+// NPS5_PSM_SCALER_PREWARM (psm_scaler_memo.h): the temporal scaler made ahead by a helper thread.
+struct Prewarmed {
+	id<MTLFXTemporalScaler> scaler = nil;
+	uint64_t                bytes  = 0;
+};
+struct Prewarm {
+	bool                         on = false;
+	std::string                  path;
+	std::vector<ScalerMemo::Size> also; // NPS5_PSM_SCALER_ALSO (psm_scaler_memo.h)
+	ScalerMemo::Pool<Prewarmed>  pool;
+};
+Prewarm& W() {
+	static auto* w = new Prewarm; // never destroyed
+	return *w;
+}
+
+id<MTLFXTemporalScaler> MakeTemporal(id<MTLDevice> device, const std::array<NSUInteger, 11>& k) {
+	auto* d                 = [MTLFXTemporalScalerDescriptor new];
+	d.colorTextureFormat    = static_cast<MTLPixelFormat>(k[1]);
+	d.depthTextureFormat    = static_cast<MTLPixelFormat>(k[2]);
+	d.motionTextureFormat   = static_cast<MTLPixelFormat>(k[3]);
+	d.outputTextureFormat   = static_cast<MTLPixelFormat>(k[4]);
+	d.inputWidth            = k[5];
+	d.inputHeight           = k[6];
+	d.outputWidth           = k[7];
+	d.outputHeight          = k[8];
+	d.autoExposureEnabled   = k[9] != 0 ? YES : NO;
+	d.requiresSynchronousInitialization = YES;
+	if (k[10] != 0) {
+		d.inputContentPropertiesEnabled = YES;
+		d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+		d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+	}
+	return [d newTemporalScalerWithDevice:device];
+}
+
+ScalerMemo::Key MemoKey(const std::array<NSUInteger, 11>& k) {
+	ScalerMemo::Key out {};
+	for (size_t i = 0; i < k.size(); i++) out[i] = k[i];
+	return out;
+}
+
+// Once, when the device is known: the memo's scaler is made on a thread of its own.
+void StartPrewarm(id<MTLDevice> device) {
+	auto& w = W();
+	w.on    = EnvInt("NPS5_PSM_SCALER_PREWARM", 0) != 0;
+	if (const char* a = std::getenv("NPS5_PSM_SCALER_ALSO"); a != nullptr && *a != 0) {
+		w.also = ScalerMemo::ParseAlso(a);
+		PSM_LOG("metalfx: NPS5_PSM_SCALER_ALSO=%s: %s", a,
+		        w.also.empty() ? "not understood (want <w>x<h>[,<w>x<h>...]): off"
+		                       : "scalers of these input sizes are made ahead and kept");
+	}
+	if (!w.on) return;
+	if (const char* p = std::getenv("NPS5_PSM_SCALER_MEMO"); p != nullptr && *p != 0) {
+		w.path = p;
+	} else if (const char* dir = std::getenv("NPS5_PSM_CACHE_DIR"); dir != nullptr && *dir != 0) {
+		w.path = std::string(dir) + "/psm.scaler.memo";
+	}
+	ScalerMemo::Key memo {};
+	if (!ScalerMemo::Load(w.path, memo)) {
+		PSM_LOG("metalfx: scaler prewarm on, no memo yet (%s): the first scaler is made in its frame", w.path.c_str());
+		return;
+	}
+	if (![MTLFXTemporalScalerDescriptor supportsDevice:device] || !w.pool.Begin(memo)) return;
+	std::thread([device, memo] {
+		pthread_setname_np("psm scaler prewarm");
+		std::array<NSUInteger, 11> k {};
+		for (size_t i = 0; i < k.size(); i++) k[i] = static_cast<NSUInteger>(memo[i]);
+		const uint64_t start  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		const uint64_t before = device.currentAllocatedSize;
+		Prewarmed      made;
+		@autoreleasepool {
+			made.scaler = MakeTemporal(device, k);
+		}
+		const uint64_t after = device.currentAllocatedSize;
+		made.bytes           = made.scaler != nil && after > before ? after - before : 0;
+		const bool ok        = made.scaler != nil;
+		const bool kept      = W().pool.Finish(ok ? std::optional<Prewarmed>(made) : std::nullopt);
+		PSM_LOG("metalfx: prewarm %s a temporal scaler %lux%lu -> %lux%lu off the frame in %.1f ms%s",
+		        ok ? "made" : "COULD NOT make", (unsigned long)k[5], (unsigned long)k[6], (unsigned long)k[7],
+		        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
+		        ok && !kept ? " (the session asked for another: dropped)" : "");
+	}).detach();
+}
+
+// NPS5_PSM_SCALER_ALSO: a scaler of a listed size is there; the other listed sizes are made by a helper thread (one at
+// a time: the pool holds one), unless one is there already.
+bool HaveTemporal(const std::array<NSUInteger, 11>& key);
+void PrewarmAlso(id<MTLDevice> device, const std::array<NSUInteger, 11>& made) {
+	auto& w = W();
+	if (w.also.empty()) return;
+	for (const auto& memo: ScalerMemo::AlsoKeys(MemoKey(made), w.also)) {
+		std::array<NSUInteger, 11> k {};
+		for (size_t i = 0; i < k.size(); i++) k[i] = static_cast<NSUInteger>(memo[i]);
+		if (HaveTemporal(k) || !w.pool.Begin(memo)) continue;
+		std::thread([device, k] {
+			pthread_setname_np("psm scaler also");
+			const uint64_t start  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			const uint64_t before = device.currentAllocatedSize;
+			Prewarmed      made_ahead;
+			@autoreleasepool {
+				made_ahead.scaler = MakeTemporal(device, k);
+			}
+			const uint64_t after = device.currentAllocatedSize;
+			made_ahead.bytes     = made_ahead.scaler != nil && after > before ? after - before : 0;
+			const bool ok        = made_ahead.scaler != nil;
+			const bool kept      = W().pool.Finish(ok ? std::optional<Prewarmed>(made_ahead) : std::nullopt);
+			PSM_LOG("metalfx: also %s a temporal scaler %lux%lu -> %lux%lu off the frame in %.1f ms%s",
+			        ok ? "made" : "COULD NOT make", (unsigned long)k[5], (unsigned long)k[6], (unsigned long)k[7],
+			        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
+			        ok && !kept ? " (the session asked for another: dropped)" : "");
+		}).detach();
+		return; // the pool holds one: the next listed size after this one is taken
+	}
 }
 
 // The kernel of host_gpu/shaders/gpu_cas_sharpen.comp (its CPU reference: sharpenLogic.h CasTexel).
@@ -199,8 +324,9 @@ bool FullReady() {
 void Sweep() {
 	auto& s = S();
 	std::erase_if(s.entries, [&](const Entry& e) {
-		if (s.calls - e.last_use <= IdleCalls) {
-			return false;
+		if (s.calls - e.last_use <= IdleCalls ||
+		    (e.key[0] == 1 && e.temporal != nil && ScalerMemo::Kept(MemoKey(e.key), W().also))) {
+			return false; // NPS5_PSM_SCALER_ALSO: kept
 		}
 		s.stats.bytes -= e.bytes;
 		return true;
@@ -214,6 +340,13 @@ void Sweep() {
 	});
 	s.stats.scalers  = static_cast<uint32_t>(s.entries.size());
 	s.stats.textures = static_cast<uint32_t>(s.scratch.size());
+}
+
+bool HaveTemporal(const std::array<NSUInteger, 11>& key) {
+	for (const auto& e: S().entries) {
+		if (e.key == key && e.temporal != nil) return true;
+	}
+	return false;
 }
 
 Entry* Find(const std::array<NSUInteger, 11>& key) {
@@ -369,6 +502,7 @@ void Init(id<MTLDevice> device, const Order& order) {
 		s.fence.label = @"psm scaler";
 		s.word        = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
 		s.word.label  = @"psm scaler order";
+		StartPrewarm(device);
 	}
 }
 
@@ -395,8 +529,10 @@ id<MTLTexture> Scratch(MTLPixelFormat format, NSUInteger width, NSUInteger heigh
 	                                                         mipmapped:NO];
 	d.storageMode          = MTLStorageModePrivate;
 	d.usage                = usage;
+	OpTime::Scope  op(OpTime::Op::ScratchNew);
 	id<MTLTexture> texture = [s.device newTextureWithDescriptor:d];
 	if (texture != nil) {
+		op.Bytes(texture.allocatedSize);
 		texture.label = @"psm scaler";
 		s.scratch.push_back({texture, slot, s.calls});
 		s.stats.bytes += texture.allocatedSize;
@@ -425,26 +561,34 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	e->last_use = s.calls;
 	if (e->fresh && e->temporal == nil) {
 		const uint64_t before = s.device.currentAllocatedSize;
-		if (SupportsTemporal()) {
-			auto* d                 = [MTLFXTemporalScalerDescriptor new];
-			d.colorTextureFormat    = job.color.pixelFormat;
-			d.depthTextureFormat    = job.depth.pixelFormat;
-			d.motionTextureFormat   = job.motion.pixelFormat;
-			d.outputTextureFormat   = job.output.pixelFormat;
-			d.inputWidth            = job.color.width;
-			d.inputHeight           = job.color.height;
-			d.outputWidth           = job.output.width;
-			d.outputHeight          = job.output.height;
-			d.autoExposureEnabled   = job.auto_exposure ? YES : NO;
-			d.requiresSynchronousInitialization = YES;
-			if (content) {
-				d.inputContentPropertiesEnabled = YES;
-				d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:s.device];
-				d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:s.device];
+		auto&          w      = W();
+		uint64_t       ahead  = 0;
+		bool           taken  = false;
+		if (w.on || !w.also.empty()) {
+			if (auto made = w.pool.Take(MemoKey(e->key)); made.has_value() && made->scaler != nil) {
+				e->temporal = made->scaler;
+				ahead       = made->bytes;
+				taken       = true;
+				s.stats.prewarm_taken++;
 			}
-			e->temporal = [d newTemporalScalerWithDevice:s.device];
 		}
-		NoteMade(*e, "temporal", before, e->temporal != nil);
+		if (e->temporal == nil && SupportsTemporal()) {
+			OpTime::Scope op(OpTime::Op::ScalerMake);
+			e->temporal = MakeTemporal(s.device, e->key);
+			if (w.on && e->temporal != nil) {
+				const bool saved = ScalerMemo::Save(w.path, MemoKey(e->key));
+				PSM_LOG("metalfx: scaler prewarm: made in the frame; memo %s (%s)", saved ? "written" : "NOT written",
+				        w.path.c_str());
+			}
+		}
+		NoteMade(*e, taken ? "temporal (prewarmed, taken)" : "temporal", before, e->temporal != nil);
+		if (taken) {
+			e->bytes = ahead;
+			s.stats.bytes += ahead;
+		}
+		if (e->temporal != nil) {
+			PrewarmAlso(s.device, e->key);
+		}
 	}
 	auto scaler = e->temporal;
 	if (scaler == nil) {
@@ -511,7 +655,10 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	const bool reset          = job.reset || e->fresh;
 	scaler.reset              = reset ? YES : NO;
 	scaler.fence              = s.fence;
-	[scaler encodeToCommandBuffer:cb];
+	{
+		OpTime::Scope op(OpTime::Op::ScalerEncode);
+		[scaler encodeToCommandBuffer:cb];
+	}
 	s.stats.resets += reset ? 1 : 0;
 	scaler.colorTexture  = nil;
 	scaler.depthTexture  = nil;
