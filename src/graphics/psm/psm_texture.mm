@@ -2658,6 +2658,12 @@ uint32_t NoteProvenFill(uint64_t address, uint64_t size) {
 		s->memory_newer = true;
 		(void)DropSurfaceFill(s->address); // the memory is the one source now
 		taken++;
+		static uint32_t logged = 0;
+		if (++logged <= 8 || std::has_single_bit(logged)) {
+			PSM_LOG("proven fill takes images #%u: fill 0x%llx+0x%llx, image 0x%llx+0x%llx %ux%u pf %u", logged,
+			        (unsigned long long)address, (unsigned long long)size, (unsigned long long)s->address,
+			        (unsigned long long)s->size, s->layout.width, s->layout.height, s->pixel_format);
+		}
 		if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
 			SurfLine("memory newer, a proven fill holds it", *s);
 		}
