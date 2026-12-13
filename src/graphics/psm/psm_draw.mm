@@ -1547,6 +1547,10 @@ uint32_t Mode4Prove() {
 	static const uint32_t prove = MeshProveDraws(std::getenv("NPS5_PSM_MESH_PROVE"));
 	return prove;
 }
+bool Mode4ProveNonZero() {
+	static const bool nonzero = MeshProveNonZero(std::getenv("NPS5_PSM_MESH_PROVE_NONZERO"));
+	return nonzero;
+}
 uint64_t Mode4Idle() {
 	static const uint64_t idle = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_MESH_START_MS", 2000), 50, 60000)) * 1'000'000u;
 	return idle;
@@ -1587,7 +1591,9 @@ void Mode4Harvest() {
 			        got[9], c.expected[0], c.expected[1], c.expected[2], c.expected[3], c.expected[4], c.expected[5],
 			        c.expected[6], c.expected[7], c.expected[8], c.expected[9]);
 		}
-		if (const auto it = m.sites.find(c.address); it != m.sites.end() && it->second.Result(c.gen, equal, prove)) {
+		const bool nonzero = MeshRecordNonZero(c.expected);
+		if (const auto it = m.sites.find(c.address);
+		    it != m.sites.end() && it->second.Result(c.gen, equal, prove, nonzero, Mode4ProveNonZero())) {
 			m.refused_sites++;
 			PSM_LOG("mesh site 0x%llx: refused for the level (its GPU conversion differed from the CPU's; %llu sites so)",
 			        static_cast<unsigned long long>(c.address), static_cast<unsigned long long>(m.refused_sites));

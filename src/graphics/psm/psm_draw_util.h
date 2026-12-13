@@ -456,25 +456,32 @@ inline bool DirectMeshDraw(const uint32_t out[10], const DrawArgs& indirect, Dra
 // Then for `prove` draws (NPS5_PSM_MESH_PROVE, 3) the draw reads the record on the CPU, as mode 0, and the GPU's conversion
 // of the same record is compared with the CPU twin's of the words the CPU read: all equal -> Trusted (GPU from then on);
 // one difference -> Refused (CPU, as mode 0) until the idle restart (a level's end). prove = MeshProveAll: every draw is
-// compared and drawn from the CPU (watch). Pure: psm_draw_util_test.
+// compared and drawn from the CPU (watch). NPS5_PSM_MESH_PROVE_NONZERO=1 (default off): also require at least one
+// non-empty equal compare before Trusted. Pure: psm_draw_util_test / psm_mesh4_v2_test.
 enum class MeshPath : uint8_t { Gpu, Prove, Cpu };
 inline constexpr uint32_t MeshProveAll = UINT32_MAX;
+// Whether a converted indirect mesh record (psm_ngg.h ConvertMeshRecord) draws non-empty work.
+[[nodiscard]] constexpr bool MeshRecordNonZero(const uint32_t out[10]) {
+	return out[0] != 0 && out[1] != 0 && out[4] != 0;
+}
 struct MeshSite {
 	enum class State : uint8_t { New, Proving, Trusted, Refused };
-	State    state   = State::New;
-	uint64_t inputs  = 0, writers = 0; // what it was proved with
-	uint32_t proved  = 0;              // equal compares
-	uint32_t gen     = 0;              // a compare of an older generation is not counted
-	uint64_t last_ns = 0;              // its last draw
+	State    state          = State::New;
+	uint64_t inputs         = 0, writers = 0; // what it was proved with
+	uint32_t proved         = 0;              // equal compares
+	uint32_t gen            = 0;              // a compare of an older generation is not counted
+	uint64_t last_ns        = 0;              // its last draw
+	bool     nonzero_proved = false;          // at least one non-empty equal compare in this generation
 	// A draw of the site at `now`: which path. *gen_out: the generation a Prove compare belongs to.
 	MeshPath Draw(uint64_t in, uint64_t wr, uint64_t now, uint64_t idle_ns, uint32_t prove, uint32_t* gen_out = nullptr) {
 		const bool idle = last_ns != 0 && now >= last_ns + idle_ns;
 		last_ns         = now;
 		if (state == State::New || idle || (state != State::Refused && (in != inputs || wr != writers))) {
-			state  = prove == 0 ? State::Trusted : State::Proving;
-			inputs = in;
-			writers = wr;
-			proved = 0;
+			state          = prove == 0 ? State::Trusted : State::Proving;
+			inputs         = in;
+			writers        = wr;
+			proved         = 0;
+			nonzero_proved = false;
 			gen++;
 		}
 		if (gen_out != nullptr) {
@@ -487,7 +494,8 @@ struct MeshSite {
 		}
 	}
 	// What a Prove draw's compare found. Returns true when the site went Refused by it.
-	bool Result(uint32_t of_gen, bool equal, uint32_t prove) {
+	// nonzero: the compared record drew non-empty work; require_nonzero: NPS5_PSM_MESH_PROVE_NONZERO=1 (default off).
+	bool Result(uint32_t of_gen, bool equal, uint32_t prove, bool nonzero = false, bool require_nonzero = false) {
 		if (of_gen != gen || state != State::Proving) {
 			return false;
 		}
@@ -495,7 +503,13 @@ struct MeshSite {
 			state = State::Refused;
 			return true;
 		}
-		if (prove != MeshProveAll && ++proved >= prove) {
+		if (nonzero) {
+			nonzero_proved = true;
+		}
+		if (proved < UINT32_MAX) {
+			++proved;
+		}
+		if (prove != MeshProveAll && proved >= prove && (!require_nonzero || nonzero_proved)) {
 			state = State::Trusted;
 		}
 		return false;
@@ -512,6 +526,10 @@ struct MeshSite {
 	char*      end   = nullptr;
 	const auto value = std::strtoll(word, &end, 10);
 	return end != word && *end == '\0' && value >= 0 && value <= 60 ? static_cast<uint32_t>(value) : 3u;
+}
+// NPS5_PSM_MESH_PROVE_NONZERO: "1" requires at least one non-empty equal compare before Trusted; default off.
+[[nodiscard]] inline bool MeshProveNonZero(const char* word) {
+	return word != nullptr && std::strcmp(word, "1") == 0;
 }
 // Which mode-4 draws may take the GPU path at all (the rest read on the CPU, as mode 0). One reason per draw, the first.
 enum class MeshRefusal : uint8_t { None, Count, Split, Restart, NoSize, NoRoom, NoKernel, Total };
