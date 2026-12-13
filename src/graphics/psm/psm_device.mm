@@ -18,6 +18,7 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_dump_times.h"
+#include "graphics/psm/psm_present_order.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_guard.h"
@@ -1233,20 +1234,14 @@ void PresentTexture(id<MTLTexture> texture) {
 			EndEncoders();
 			// The frame's work goes to the GPU before this thread may block for a drawable.
 			static const bool split = EnvBool("NPS5_PSM_PRESENT_SPLIT", true);
-			// NPS5_PSM_PRESENT_AFTER_FRAME=1 (a diagnostic, off): the present's command buffer starts on the GPU only once the
-			// frame's last one has completed (a shared event), whatever the fences say; the CPU does not wait.
-			static const bool after_frame = split && EnvBool("NPS5_PSM_PRESENT_AFTER_FRAME", false);
-			static id<MTLSharedEvent> frame_event = after_frame ? [g.device newSharedEvent] : nil;
-			static uint64_t           frame_value = 0;
-			if (frame_event != nil) {
-				[CommandBuffer() encodeSignalEvent:frame_event value:++frame_value];
-			}
+			// NPS5_PSM_PRESENT_AFTER_FRAME=1 (off): the present waits on the GPU for the frame's last command buffer
+			// (psm_present_order.h); the CPU does not wait.
+			static FrameGate gate(split && EnvBool("NPS5_PSM_PRESENT_AFTER_FRAME", false) ? g.device : nil);
+			gate.FrameEnd(gate.On() ? CommandBuffer() : nil);
 			if (split) {
 				Commit("frame");
 			}
-			if (frame_event != nil) {
-				[CommandBuffer() encodeWaitForEvent:frame_event value:frame_value];
-			}
+			gate.PresentStart(gate.On() ? CommandBuffer() : nil);
 			FollowWindow();
 			const auto          asked    = NowNs();
 			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
