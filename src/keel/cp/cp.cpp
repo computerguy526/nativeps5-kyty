@@ -141,6 +141,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	ex.flush_held = &FlushHeld; ex.release_held = &ReleaseHeld; ex.carry_pending = &CarryPending; ex.flush_carry = &FlushCarry;
 	sched::Config sc = sched::ConfigFromEnv();
 	sc.frame_fence = c.frame_fence; sc.parser_thread = c.cp_seq && g_front->parser != nullptr;
+	if (c.wake_parity) sc.blocked_wait_us = 1000; // KEEL_CP_WAKE_PARITY: Kyty's 1 ms (WaitFor takes microseconds), not 1 s
 	st->sched = std::make_unique<sched::Scheduler>(ex, sc);
 
 	st->runtime = {st->back.get(), st->core.get(), st->sched.get(), r, p, &st->config};
@@ -185,6 +186,10 @@ bool TryPost(void (*fn)(void*), void* arg) {
 	return st != nullptr && st->sched->TryPost(fn, arg);
 }
 void NotifyProgress() { if (State* st = g_state.load(std::memory_order_acquire)) st->sched->NotifyProgress(); }
+void NotifyPresent() {
+	State* st = g_state.load(std::memory_order_acquire);
+	if (st != nullptr && st->config.wake_parity) st->sched->NotifyProgress();
+}
 bool IsRecordingThread() noexcept { return sched::Scheduler::IsRecordingThread(); }
 bool CanGoOn(uint64_t* progress) {
 	State* st = g_state.load(std::memory_order_acquire);

@@ -398,7 +398,7 @@ void Scheduler::RecorderMain() {
 				const bool     stopping = m_stopping;
 				uint64_t       sleep_ns = 0;
 				if (!m_cfg.wakeups) {
-					sleep_ns = 100ull * 1'000'000ull;
+					sleep_ns = m_cfg.blocked_wait_us != 0 ? m_cfg.blocked_wait_us * 100ull : 100ull * 1'000'000ull; // Kyty: 100 us
 				} else {
 					if (spin_deadline == 0) spin_deadline = now + m_cfg.blocked_spin_ns;
 					if (now < spin_deadline) {
@@ -408,7 +408,7 @@ void Scheduler::RecorderMain() {
 						m_lock.Lock();
 					} else {
 						m_stats.blocked_sleeps.fetch_add(1, std::memory_order_relaxed);
-						sleep_ns = m_cfg.blocked_wait_ms * 1'000'000ull;
+						sleep_ns = m_cfg.blocked_wait_us != 0 ? m_cfg.blocked_wait_us * 1'000ull : m_cfg.blocked_wait_ms * 1'000'000ull;
 					}
 				}
 				if (sleep_ns != 0) {

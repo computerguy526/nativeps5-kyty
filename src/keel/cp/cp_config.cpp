@@ -65,6 +65,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.flip_hooks          = B(get, "KEEL_CP_FLIP_HOOKS", c.flip_hooks);
 	c.host_threads        = B(get, "KEEL_CP_HOST_THREADS", c.host_threads);
 	c.wait_now            = B(get, "KEEL_CP_WAIT_NOW", c.wait_now);
+	c.wake_parity         = B(get, "KEEL_CP_WAKE_PARITY", c.wake_parity);
 	c.indirect_threads    = B(get, "KEEL_CP_INDIRECT_THREADS", c.indirect_threads);
 	c.pred_clean          = B(get, "KEEL_CP_PRED_CLEAN", c.pred_clean);
 	c.stream_labels       = B(get, "KEEL_CP_STREAM_LABELS", c.stream_labels);

@@ -37,6 +37,8 @@ int main() {
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"NPS5_PSM_LABELS", "split"}}; Config c = With(kv, 2); CHECK(c.stream_labels && !c.labels_auto); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wait_now); } // KEEL_CP_WAIT_NOW: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAIT_NOW", "1"}}; Config c = With(kv, 2); CHECK(c.wait_now); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wake_parity); } // KEEL_CP_WAKE_PARITY: off unless asked for
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAKE_PARITY", "1"}}; Config c = With(kv, 2); CHECK(c.wake_parity); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FRAME_TICK", "1"}}; Config c = With(kv, 2); CHECK(c.frame_tick); CHECK(!c.flush_ask); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.frame_tick); } // KEEL_CP_FRAME_TICK: on whenever keel_cp runs (USER 12-13)
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FRAME_TICK", "0"}}; Config c = With(kv, 2); CHECK(!c.frame_tick); }

@@ -94,6 +94,7 @@ struct Config {
 	uint64_t fence_timeout_ns   = 2'000'000'000; // a front held this long runs anyway (logged once, never fatal)
 	uint64_t sync_spin_ns       = 0;           // KYTY_SYNC_COMMAND_SPIN_US
 	uint64_t blocked_wait_ms    = 1000;        // sleep when every queue waits and the spin is over (100 with wakeups off)
+	uint64_t blocked_wait_us    = 0;           // nonzero (KEEL_CP_WAKE_PARITY: 1000): the same sleep in MICROseconds as Kyty's WaitFor(1000), wakeups off: a tenth (Kyty 100 us); 0 = blocked_wait_ms
 	uint64_t shutdown_grace_ns  = 2'000'000'000; // Stop(): queues that make no progress for this long are abandoned
 	bool     parser_thread      = true;        // KYTY_CP_SEQ
 	RingConfig ring;                           // the parser's op ring (+ KYTY_CP_SEQ_SPIN_US, _WAKE)

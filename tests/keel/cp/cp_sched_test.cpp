@@ -781,6 +781,45 @@ static void SchedNotifyDuringSlice() {
 	s.Stop();
 }
 
+// v2keel 12-13 (KEEL_CP_WAKE_PARITY): a queue blocked on something nothing notifies (a guest CPU write, a present that does not
+// reach Keel) is retried after Kyty's 1 ms park (WaitFor(1000) = microseconds), not after 1 s. Negative control: the 12-11 port
+// (blocked_wait_ms 1000, blocked_wait_us 0) takes the full second. Returns the ms from submit to completion.
+static uint64_t BlockedUntilSilentWrite(uint64_t wait_ms, uint64_t wait_us, bool wakeups) {
+	struct Ctx { std::atomic<bool> ready {false}; std::atomic<int> calls {0}; } c;
+	Executor e;
+	e.ctx = &c;
+	e.run_slice = [](void* p, Submission&) {
+		auto* x = static_cast<Ctx*>(p);
+		x->calls.fetch_add(1);
+		SliceResult r;
+		if (!x->ready.load()) { r.end = SliceEnd::Blocked; return r; }
+		r.end = SliceEnd::Complete; r.progress = true; return r;
+	};
+	Config cfg; cfg.blocked_spin_ns = 0; cfg.blocked_wait_ms = wait_ms; cfg.blocked_wait_us = wait_us; cfg.wakeups = wakeups;
+	cfg.parser_thread = false;
+	Scheduler s(e, cfg);
+	CHECK(s.Start());
+	const uint64_t t0 = NowNs();
+	CHECK(s.Submit(0x20, 0x1000, 4, 0) != 0);
+	SleepUs(20000);
+	c.ready.store(true); // the word changes; nobody calls NotifyProgress
+	CHECK(WaitFor([&] { return s.GetStats().completed.load() == 1; }, 5000));
+	const uint64_t ms = (NowNs() - t0) / 1'000'000;
+	s.Stop();
+	return ms;
+}
+static void SchedBlockedParkParity() {
+	const uint64_t parity = BlockedUntilSilentWrite(1000, 1000, true);
+	std::printf("blocked park: parity (1 ms) %llu ms\n", (unsigned long long)parity);
+	CHECK(parity >= 19 && parity < 300);
+	const uint64_t parity_off = BlockedUntilSilentWrite(1000, 1000, false); // KYTY_CP_WAKEUPS=0: 100 us
+	CHECK(parity_off >= 19 && parity_off < 300);
+	const uint64_t old = BlockedUntilSilentWrite(1000, 0, true); // negative control: the old 1 s park
+	std::printf("blocked park: old (1 s) %llu ms\n", (unsigned long long)old);
+	CHECK(old >= 900);
+	Config d; CHECK_EQ(d.blocked_wait_us, 0ull); CHECK_EQ(d.blocked_wait_ms, 1000ull); // default unchanged (word off)
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	PureTests();
@@ -798,6 +837,7 @@ int main() {
 	RingContention(65536, 20'000, 20'000, 1);
 	RingContention(4096, 0, 0, 16);
 	RingLockstep();
+	SchedBlockedParkParity();
 	RingStopUnblocks();
 	SnapshotTests();
 	IntakeTests();

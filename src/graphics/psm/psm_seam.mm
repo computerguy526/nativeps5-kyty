@@ -2,6 +2,9 @@
 // to, defined on top of the psm packages. The real host_gpu headers are used (same layouts as the
 // front end's objects); their Vulkan-backed members are never constructed: the stubs in
 // psm_seam_stubs.S stand in for every constructor/method not defined here and count their calls.
+#if defined(KEEL_GPU)
+#include "keel/cp.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -303,6 +306,11 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	m_gpu_notify = m_gpu.get();
 }
 void RenderContext::NotifyGpuProgress() {
+#if defined(KEEL_GPU)
+	// KEEL_CP=1 + KEEL_CP_WAKE_PARITY: a present frees the buffer a queue suspended in WAIT_FLIP_DONE waits for. Kyty's GuestGpu
+	// is woken here; with Keel's CP the guest queues are Keel's, so wake its scheduler too (else it parks until its timeout).
+	if (Keel::Cp::Running()) Keel::Cp::NotifyPresent();
+#endif
 	std::shared_lock lock(m_gpu_notify_mutex);
 	if (m_gpu_notify != nullptr) {
 		m_gpu_notify->NotifyProgress();

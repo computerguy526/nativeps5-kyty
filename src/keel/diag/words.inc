@@ -21,6 +21,7 @@ KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
 KEEL_WORD(KEEL_CP_WAIT_NOW, Bool, "0", "keel", "keel_cp: WAIT_REG_MEM reads without settling GPU work (Kyty ReadGuestNow); owed words are committed, not waited for")
+KEEL_WORD(KEEL_CP_WAKE_PARITY, Bool, "0", "keel", "keel_cp: blocked queues park 1 ms (Kyty), not 1 s; a present wakes the Keel scheduler (Rayman 1 s stalls under KYTY_PACER)")
 KEEL_WORD(KEEL_CP_HOST_THREADS, Bool, "1", "keel", "keel_cp: its parser / recorder threads take the host priority, NPS5_QOS_GPU registration and placement as Kyty CP threads do; 0 = off")
 KEEL_WORD(KEEL_CP_PRED_CLEAN, Bool, "1", "keel", "keel_cp: KYTY_PREDICATION_NO_DRAIN=2 skips the drain when the renderer owes the predicate nothing (Kyty ExecPredication clean read); 0 = off")
 KEEL_WORD(KEEL_CP_STREAM_LABELS, Bool, "1", "keel", "keel_cp: DMA fills and WRITE_DATA of a 4/8-byte word follow the label policy (NPS5_PSM_LABELS; psm_seam_sync FillLabel): resets at record time, the rest on the label path; 0 = off")

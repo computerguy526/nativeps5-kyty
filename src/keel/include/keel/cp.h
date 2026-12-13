@@ -61,6 +61,7 @@ struct Config {
 	bool     indirect_threads      = true;   // KEEL_CP_INDIRECT_THREADS (bug fix, default on; 0 = off for A/B): a DISPATCH_INDIRECT whose counts are threads (initiator bit 5) is read by the CP and sent as a direct dispatch, as Kyty's ExecDispatchIndirect does under psm; off: the renderer gets the address and takes the counts for groups
 	bool     frame_tick            = true;   // KEEL_CP_FRAME_TICK (bug fix, default on; 0 = off for A/B): a finished submission first has the renderer record its queued draws, then notes the newest tick with recorded work (Renderer::recorded_tick, as Kyty) as what FrameEnd waits for. Off: the open tick at that moment, which the draw stage can commit with draws of the submission still queued; FrameEnd then returns, the game takes the frame's memory back and the stage reads it (Rayman TNT1: a shader program of 0xffffffff words, rc 65)
 	bool     callee_copy           = true;   // KEEL_CP_CALLEE_COPY (bug fix, default on; 0 = off for A/B): an INDIRECT_BUFFER / branch callee whose bytes uncompleted GPU work owns (Renderer::is_gpu_written) is read in order into a copy and parsed from it, as Kyty's CheckCommandBytes; off: parsed in place, before the GPU wrote it (conformance cpseq_commands_a_shader_wrote)
+	bool     wake_parity           = false;  // KEEL_CP_WAKE_PARITY: Kyty's blocked-queue timing. When every queue waits the recorder parks 1 ms (Kyty WaitFor(1000) is MICROseconds; 100 us with KYTY_CP_WAKEUPS=0), not 1 s / 100 ms, and a present (RenderContext::NotifyGpuProgress) wakes Keel's scheduler as it wakes Kyty's GuestGpu. Off: the 12-11 port (1 s park; presents never wake Keel), which stalls ~1 s per wait when a queue sits in WAIT_FLIP_DONE / WAIT_REG_MEM with no GPU label in flight (Rayman KYTY_PACER=30: ~5 fps)
 	bool     draw_stage            = false;  // KEEL_CP_DRAW_STAGE: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread
 	// bad packets (design 4.6)
 	bool     bad_packet_exit       = false;  // KEEL_CP_BAD_PACKET=exit (default abandon)
@@ -93,6 +94,7 @@ void     FrameEnd();                                          // sceAgcSuspendPo
 void     Post(void (*fn)(void*), void* arg);
 void     PostSync(void (*fn)(void*), void* arg);
 bool     TryPost(void (*fn)(void*), void* arg);
+void     NotifyPresent();                                     // a present happened: wakes the scheduler when KEEL_CP_WAKE_PARITY is on (else nothing)
 void     NotifyProgress();                                    // something a blocked queue may wait for changed
 bool     IsRecordingThread() noexcept;
 bool     CanGoOn(uint64_t* progress);                         // psm's run-on question
