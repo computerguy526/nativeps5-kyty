@@ -149,10 +149,12 @@ PSM_TEST(flips_are_not_told_at_once_without_the_wait_for_the_frame) {
 	PSM_CHECK(is(Frames(nullptr, "1", nullptr), true, true)); // turns it on
 	PSM_CHECK(is(Frames("", "1", "0"), true, true));
 	PSM_CHECK(is(Frames("0", "1", nullptr), false, false)); // is left out
-	PSM_CHECK(is(Frames("0", "1", "3"), false, false));
+	PSM_CHECK(is(Frames("0", "1", "3"), true, true)); // the delayed mesh record is never without the wait
 	PSM_CHECK(is(Frames(nullptr, "0", "3"), true, false));
 	PSM_CHECK(is(Frames(nullptr, nullptr, "3"), true, false));
-	PSM_CHECK(is(Frames("0", nullptr, "3"), false, false));
+	PSM_CHECK(is(Frames("0", nullptr, "3"), true, false));
+	PSM_CHECK(is(Frames("0", "0", "3"), true, false));
+	PSM_CHECK(is(Frames("0", nullptr, "2"), false, false)); // (the other modes read the record on the CPU)
 	PSM_CHECK(is(Frames(nullptr, nullptr, "0"), false, false));
 }
 
@@ -193,9 +195,20 @@ PSM_TEST(a_safe_delayed_record_needs_the_guard) {
 		start({{"NPS5_PSM_MESH_SAFE", "2"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", mode}, {"NPS5_PSM_GUARD_ON", "1"}});
 		PSM_CHECK(env.size() == 3 && env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
 	}
-	// Nor for somebody who plays.
-	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}});
-	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+	// Somebody who plays: only with both words, and then with everything that the safe form sets; the wait for the
+	// frame cannot be taken out of it.
+	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_FRAME_DONE", "0"},
+	       {"NPS5_PSM_DELAYED_ANYWAY", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "3" && env["NPS5_PSM_GUARD_ON"] == "1" && env["NPS5_PSM_FRAME_DONE"] == "1");
+	PSM_CHECK(env["NPS5_PSM_CLAMP_DRAWS"] == "1" && env["NPS5_PSM_DELAYED_ANYWAY"] == "0");
+	for (const Words& words: {Words {{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}},
+	                          Words {{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", "0"}},
+	                          Words {{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", "2"}},
+	                          Words {{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}},
+	                          Words {{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_MESH_SAFE", "1"}}, Words {{"NPS5_PSM_PLAY", "1"}}}) {
+		start(words);
+		PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+	}
 }
 
 // Whoever plays has the title's list, whatever else is set: every title there is one for.
@@ -397,6 +410,43 @@ PSM_TEST(play_words_of_each_title) {
 		env = {{"NPS5_TITLE_ID", title.id}};
 		PSM_CHECK(!ApplyPlay(get, set) && env.size() == 1);
 	}
+}
+
+// meshnow K2: mode 4 (the same-frame record) has mode 3's rules: only with NPS5_PSM_MESH_SAFE=1 and the guard, PLAY keeps it
+// only then, FRAME_DONE and CLAMP_DRAWS forced, the frame wait never off; ApplySafety refuses it without MESH_SAFE=1.
+PSM_TEST(mode4_has_the_safe_form_s_rules) {
+	std::map<std::string, std::string> env;
+	const auto get = [&](const char* name) -> const char* {
+		const auto it = env.find(name);
+		return it == env.end() ? nullptr : it->second.c_str();
+	};
+	const auto set   = [&](const char* name, const char* value) { env[name] = value; };
+	const auto start = [&](std::map<std::string, std::string> words) {
+		env = std::move(words);
+		return Apply(get, set);
+	};
+	auto ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "4"}, {"NPS5_PSM_MESH_SAFE", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "4" && !ignored.mesh && env["NPS5_PSM_FRAME_DONE"] == "1" &&
+	          env["NPS5_PSM_CLAMP_DRAWS"] == "1" && env["NPS5_PSM_GUARD_ON"] == "1");
+	for (const char* safe: {"0", "2"}) {
+		ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "4"}, {"NPS5_PSM_MESH_SAFE", safe}});
+		PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && !env.contains("NPS5_PSM_CLAMP_DRAWS"));
+	}
+	ignored = start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "4"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0" && ignored.mesh);
+	// PLAY keeps it only with both words
+	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "4"}, {"NPS5_PSM_MESH_SAFE", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "4" && env["NPS5_PSM_FRAME_DONE"] == "1");
+	start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_NATIVE_MESH_INDIRECT", "4"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	// the frame wait cannot be taken out of it (control: mode 0 lets it go)
+	const auto waits = [](const char* mode) { return Frames("0", nullptr, mode).done; };
+	PSM_CHECK(waits("4") && waits("3") && !waits("0") && !waits(nullptr));
+	// the default stays 0, and mode 3's words are as they were
+	start({});
+	PSM_CHECK(!env.contains("NPS5_PSM_NATIVE_MESH_INDIRECT") || env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "0");
+	start({{"NPS5_PSM_NATIVE_MESH_INDIRECT", "3"}, {"NPS5_PSM_MESH_SAFE", "1"}});
+	PSM_CHECK(env["NPS5_PSM_NATIVE_MESH_INDIRECT"] == "3" && env["NPS5_PSM_CLAMP_DRAWS"] == "1");
 }
 
 PSM_TEST_MAIN()

@@ -90,6 +90,10 @@ struct MeshIndirectInputs {
 	uint32_t primitive_size    = 3;
 	uint32_t primitive_step    = 3;
 	uint32_t primitives_per_group = 1;
+	// Mode 4 (meshdesign 12-13): an indexed record whose first index + count is not inside the index buffer, or one
+	// without a known index buffer size, draws nothing (the mesh shader reads its indices at base + first x size).
+	// 0: as before (mode 3, byte for byte).
+	uint32_t clamp_first = 0;
 };
 static constexpr uint32_t MeshIndirectPushOffset = 16;  // bytes: the 128-byte push block
 static constexpr uint32_t MeshIndirectBytes      = 144; // {groups, instances, 1, 0}, push block
@@ -135,6 +139,8 @@ extern NSString* const ClampRecordsKernel; // MSL; function psm_clamp_records
 bool EncodeClampRecords(id<MTLBuffer> records, uint64_t offset, const ClampInputs& in, uint32_t count, id<MTLBuffer> out,
                         uint64_t out_offset, id<MTLBuffer> left_out);
 extern NSString* const MeshIndirectKernel; // MSL; function psm_mesh_indirect
+// meshnow K5: builds psm_mesh_indirect and psm_clamp_records now (at start), so no draw waits for their compile.
+void PrebuildMeshKernels();
 // Records the kernel on the compute encoder (ends the open pass). `out`: MeshIndirectBytes of upload
 // memory, the push block already in it. False: nothing recorded.
 bool EncodeMeshIndirect(id<MTLBuffer> record, uint64_t record_offset, const MeshIndirectInputs& in,

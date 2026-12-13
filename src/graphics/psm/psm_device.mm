@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_capture.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cputime.h"
 #include "graphics/psm/psm_draw.h"
@@ -969,6 +970,13 @@ void InitDevice() {
 	Memory::Init(g.device, g.queue);
 	Sync::Initialize();
 	Records::Init();
+	if (EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 4) { // meshnow K5: mode 4's kernels before the first frame
+		const auto begin = NowNs();
+		PrebuildMeshKernels();
+		Records::Prebuild();
+		PSM_LOG("mesh indirect mode 4: driver kernels built at start (%.1f ms)", static_cast<double>(NowNs() - begin) / 1e6);
+	}
+	Compute::MarkBuiltinsReady();
 	Early::Init();
 	TextureInit(g.device, g.queue);
 	Upscale::Init();

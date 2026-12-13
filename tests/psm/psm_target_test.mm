@@ -82,6 +82,8 @@ Counters& GetCounters() noexcept {
 	static Counters counters;
 	return counters;
 }
+id<MTLDevice> Device() noexcept { return nil; }
+id<MTLCommandBuffer> CommandBuffer() { return g_cb; }
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* rp) {
 	[g_blit endEncoding];
 	g_blit      = nil;

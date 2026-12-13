@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_dissolve.h"
 #include "graphics/psm/psm_draw_skip.h"
 #include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_foliage.h"
@@ -22,6 +23,8 @@
 #include "graphics/psm/psm_jobs.h"
 #include "graphics/psm/psm_lodstats.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_mesh_bypass.h"
+#include "graphics/psm/psm_mesh_dissolve.h"
 #include "graphics/psm/psm_ngg.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_pipeline.h"
@@ -55,6 +58,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_set>
+#include <type_traits>
 #include <unordered_map>
 #include <unistd.h>
 #include <utility>
@@ -336,8 +340,9 @@ struct DrawJob {
 	HW::UserConfig ucfg;
 	// NPS5_PSM_THREADS=3: and these (split: of PrepareInputs, 0 for a queued draw).
 	HW::Shader shaders;
-	bool       skip = false;  // there is nothing to draw
-	bool       whole = false; // it is prepared by the stage
+	bool       skip           = false; // there is nothing to draw
+	bool       whole          = false; // it is prepared by the stage
+	bool       probe_dissolve = false; // NPS5_PSM_MESH_BYPASS=2: record GPU output in Mode4 probe ring
 };
 
 struct DrawState {
@@ -517,9 +522,134 @@ bool BindVertexInput(const ShaderVertexInputInfo& info, const ShaderModule& modu
 	return true;
 }
 
+// Keep the full raster state in es for a possible continuation. Scale after
+// jitter, including negative viewport heights, leaving the depth range alone.
+void SetReducedRaster(id<MTLRenderCommandEncoder> encoder, const EncoderState& es, uint32_t divisor) {
+	// The low-res gate excludes shaders that select multiple viewports.
+	auto v = es.viewports[0];
+	v.originX /= divisor;
+	v.originY /= divisor;
+	v.width /= divisor;
+	v.height /= divisor;
+	const auto& r = es.scissors[0];
+	const auto x = Dissolve::ReduceSpan(r.x, r.width, divisor);
+	const auto y = Dissolve::ReduceSpan(r.y, r.height, divisor);
+	const MTLScissorRect scissor {x.origin, y.origin, x.length, y.length};
+	[encoder setViewport:v];
+	[encoder setScissorRect:scissor];
+}
+
+// A second draw may already have resolved new stages when it proves this
+// isn't a single-draw pass. Preserve the resolved bindings in reusable slots.
+// The encoder cache itself is unchanged until after BeginOrContinue returns.
+struct DissolveReplay {
+	StageBindings vertex, pixel;
+	uint32_t push[32];
+	bool mesh, vertex_push, pixel_push;
+	ShaderMeshInputInfo shape;
+	MeshDraw mesh_draw;
+	decltype(ShaderModule::refl.workgroup) threads;
+	IndexView index;
+	int64_t base;
+	uint32_t count, first, first_instance;
+};
+
+DissolveReplay& ReplayState() {
+	static DissolveReplay replay;
+	return replay;
+}
+
+void RebindDissolve(id<MTLRenderCommandEncoder> encoder) {
+	const auto& es = D().encoder;
+	auto& r = ReplayState();
+	[encoder setViewports:es.viewports count:es.viewport_count];
+	[encoder setScissorRects:es.scissors count:es.viewport_count];
+	[encoder setCullMode:static_cast<MTLCullMode>(es.cull)];
+	[encoder setFrontFacingWinding:static_cast<MTLWinding>(es.winding)];
+	[encoder setDepthClipMode:static_cast<MTLDepthClipMode>(es.clip)];
+	[encoder setDepthBias:es.bias[0] slopeScale:es.bias[1] clamp:es.bias[2]];
+	[encoder setBlendColorRed:es.blend[0] green:es.blend[1] blue:es.blend[2] alpha:es.blend[3]];
+	[encoder setDepthStencilState:es.depth_stencil];
+	[encoder setRenderPipelineState:es.pipeline];
+	ApplyStage(encoder, r.mesh ? EncoderStage::Mesh : EncoderStage::Vertex, r.vertex);
+	ApplyStage(encoder, EncoderStage::Fragment, r.pixel);
+	for (uint32_t b = 0; b < PipelineKey::MaxVertexBuffers; ++b) {
+		const auto& v = es.vertex[b];
+		if (v.buffer) [encoder setVertexBuffer:v.buffer offset:v.offset atIndex:VertexBufferTop - b];
+	}
+	if (r.mesh) [encoder setMeshBytes:r.push length:PushConstantBytes atIndex:PushBufferIndex];
+	else if (r.vertex_push) [encoder setVertexBytes:r.push length:PushConstantBytes atIndex:PushBufferIndex];
+	if (r.pixel_push) [encoder setFragmentBytes:r.push length:PushConstantBytes atIndex:PushBufferIndex];
+}
+
+// Keep the converted record intact until FinishDissolve knows whether the pass stood alone.
+Memory::UploadRef ExpandMeshDissolve(const Memory::UploadRef& source, const Dissolve::Options& options) {
+	static_assert(MeshIndirectBytes == 36 * sizeof(uint32_t) && MeshIndirectPushOffset == 16);
+	static NSString* const code = [NSString stringWithUTF8String:MeshDissolve::Kernel(options.tail_budget != 0).c_str()];
+	auto pipeline = Compute::BuiltinPipeline("psm_mesh_dissolve", code, @"psm_mesh_dissolve");
+	if (!pipeline) return {};
+	constexpr uint32_t slots = MeshDissolve::Bins + 1;
+	auto out = Memory::Alloc(slots * MeshIndirectBytes, 16);
+	if (!out.buffer) return {};
+	const MeshDissolve::Params params {options.stride, Dissolve::Minimum(options.tail_budget)};
+	auto encoder = ComputeEncoder();
+	Sync::BeforeDispatch(encoder, true); // order after EncodeMeshIndirect on concurrent encoders
+	[encoder setComputePipelineState:pipeline];
+	[encoder setBuffer:source.buffer offset:source.offset atIndex:0];
+	[encoder setBuffer:out.buffer offset:out.offset atIndex:1];
+	[encoder setBytes:&params length:sizeof(params) atIndex:2];
+	[encoder dispatchThreads:MTLSizeMake(slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(slots, 1, 1)];
+	return out;
+}
+
+struct MeshDissolveReplay {
+	Memory::UploadRef full, reduced;
+	MTLSize threads;
+};
+MeshDissolveReplay& MeshReplay() {
+	static MeshDissolveReplay replay;
+	return replay;
+}
+
+void IssueMeshDissolve(id<MTLRenderCommandEncoder> encoder, const Dissolve::Decision& decision, uint32_t, bool) {
+	const auto& r = MeshReplay();
+	const auto selection = MeshDissolve::Select(decision);
+	const auto& records = selection.reduced ? r.reduced : r.full;
+	for (uint32_t i = 0; i < selection.runs; ++i) {
+		const auto offset = records.offset + (selection.first + i) * MeshIndirectBytes;
+		[encoder setMeshBuffer:records.buffer offset:offset + MeshIndirectPushOffset atIndex:PushBufferIndex];
+		[encoder drawMeshThreadgroupsWithIndirectBuffer:records.buffer indirectBufferOffset:offset
+		                   threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:r.threads];
+	}
+}
+
+void IssueDissolve(id<MTLRenderCommandEncoder> encoder, const Dissolve::Decision& decision, uint32_t total, bool rebind) {
+	auto& r = ReplayState();
+	if (rebind) RebindDissolve(encoder);
+	decision.IssueRanges(total, [&](uint32_t offset, uint32_t n) {
+		if (r.mesh) {
+			if (n != r.mesh_draw.instance_count || r.mesh_draw.first_instance != r.first_instance + offset) {
+				r.mesh_draw.first_instance = r.first_instance + offset;
+				r.mesh_draw.instance_count = n;
+				MeshPush(r.mesh_draw, r.push, r.shape.split_groups != 0);
+				[encoder setMeshBytes:r.push length:PushConstantBytes atIndex:PushBufferIndex];
+			}
+			EncodeMesh(encoder, r.shape, r.mesh_draw, r.threads);
+		} else if (r.index.buffer) {
+			[encoder drawIndexedPrimitives:MTLPrimitiveTypePoint indexCount:r.count indexType:r.index.type
+			                   indexBuffer:r.index.buffer indexBufferOffset:r.index.offset instanceCount:n
+			                    baseVertex:r.base baseInstance:(r.first_instance + offset)];
+		} else {
+			[encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:r.first vertexCount:1
+			          instanceCount:n baseInstance:(r.first_instance + offset)];
+		}
+	});
+	r.index = {};
+}
+
 void SetRasterState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const HW::Context& ctx,
                     const HW::UserConfig& ucfg, const ActivePass& active, const PassInfo& pass,
-                    bool indexed_viewports, const float (&move)[2], bool& empty) {
+                    bool indexed_viewports, const float (&move)[2], bool& empty, uint32_t divisor) {
 	const auto& vp    = ctx.GetScreenViewport();
 	const auto  count = indexed_viewports ? 16u : 1u;
 
@@ -548,17 +678,24 @@ void SetRasterState(id<MTLRenderCommandEncoder> encoder, EncoderState& es, const
 	if (empty) {
 		return;
 	}
-	if (es.viewport_count != count ||
-	    std::memcmp(es.viewports, viewports, sizeof(MTLViewport) * count) != 0) {
-		[encoder setViewports:viewports count:count];
+	if (divisor) [[unlikely]] {
+		es.viewport_count = count;
 		std::memcpy(es.viewports, viewports, sizeof(MTLViewport) * count);
-	}
-	if (es.viewport_count != count ||
-	    std::memcmp(es.scissors, scissors, sizeof(MTLScissorRect) * count) != 0) {
-		[encoder setScissorRects:scissors count:count];
 		std::memcpy(es.scissors, scissors, sizeof(MTLScissorRect) * count);
+		SetReducedRaster(encoder, es, divisor);
+	} else {
+		if (es.viewport_count != count ||
+		    std::memcmp(es.viewports, viewports, sizeof(MTLViewport) * count) != 0) {
+			[encoder setViewports:viewports count:count];
+			std::memcpy(es.viewports, viewports, sizeof(MTLViewport) * count);
+		}
+		if (es.viewport_count != count ||
+		    std::memcmp(es.scissors, scissors, sizeof(MTLScissorRect) * count) != 0) {
+			[encoder setScissorRects:scissors count:count];
+			std::memcpy(es.scissors, scissors, sizeof(MTLScissorRect) * count);
+		}
+		es.viewport_count = count;
 	}
-	es.viewport_count = count;
 
 	const auto& mode = ctx.GetModeControl();
 	const bool  rect = Prospero::IsRectList(ucfg.GetPrimType());
@@ -1010,7 +1147,9 @@ int64_t NativeMeshIndirect() {
 	// CPU had not waited for (one of them without this path), and the reason is not known yet.
 	static const int64_t mode = [] {
 		const auto value = EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0);
-		return value == 2 || value == 3 ? value : int64_t {0};
+		// 4 (meshdesign 12-13): mode 1's same-frame conversion, hardened (first + count clamp, MESH_SAFE, frame wait),
+		// per record site after a proof on the CPU path (Mode4Draw). Only with NPS5_PSM_MESH_SAFE=1 (psm_settings.h).
+		return value == 2 || value == 3 || value == 4 ? value : int64_t {0};
 	}();
 	return mode;
 }
@@ -1201,18 +1340,30 @@ enum class DelayedRecord : uint8_t { Cpu, Nothing, Draw }; // Cpu: the caller re
 DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed,
                               uint64_t frame, bool copy, DrawArgs& direct) {
 	static const bool     anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
-	static Records::Start start;
+	static Records::Start start {static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_MESH_START_MS", 2000), 50, 60000)) * 1'000'000u};
 	const uint64_t        counts  = anyway ? 0 : g_native_counts_frame;
 	const uint64_t        started = Records::On() ? start.Draw(frame, NowNs()) : 0; // (NPS5_PSM_MESH_SAFE)
-	const uint64_t        since   = frame + 1u - std::max(counts, started); // frames
-	const bool            waits   = std::max(counts, started) != 0 && since < 300;
+	// NPS5_PSM_MESH_HOLD (psm_records.h HoldFrames): how many frames that is, 300 unless the word says fewer.
+	static const uint64_t hold = [] {
+		const uint64_t frames = Records::HoldFrames(std::getenv("NPS5_PSM_MESH_HOLD"));
+		if (frames != Records::HoldDefault) {
+			PSM_LOG("delayed mesh record: read on the CPU for %llu frames behind a level's start or an unknown kernel's counts (NPS5_PSM_MESH_HOLD)",
+			        static_cast<unsigned long long>(frames));
+		}
+		return frames;
+	}();
+	const auto            held    = Records::HoldAt(frame, counts, started, hold);
+	const bool            waits   = held.waits;
+	static uint64_t       held_frames = 0;
+	held_frames += waits ? 1u : 0u;
 	if (static bool waited = false; waits != waited) {
 		waited = waits;
-		PSM_LOG("delayed mesh record f%llu: %s", static_cast<unsigned long long>(frame),
+		PSM_LOG("delayed mesh record f%llu: %s (no mesh draw for %llu ms before this one; %llu frames held so far)", static_cast<unsigned long long>(frame),
 		        !waits ? "delayed again" : started > counts ? "read on the CPU, a level starts"
-		                                                    : "read on the CPU while the game draws with counts of its own kernels");
+		                                                    : "read on the CPU while the game draws with counts of its own kernels",
+		        static_cast<unsigned long long>(start.Gap() / 1'000'000u), static_cast<unsigned long long>(held_frames));
 	}
-	if (waits && since < 290) { // (from then on there is a result for the first frame that does not wait)
+	if (!held.converts) { // (from HoldLead frames before its end there is a result for the first frame that does not wait)
 		return DelayedRecord::Cpu;
 	}
 	struct Record {
@@ -1256,6 +1407,13 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 		std::memcpy(out, static_cast<const uint8_t*>(record.buffer.contents) + Stride * newest,
 		            sizeof(out));
 	}
+	// (Read before this frame's copy, which may go into its slot.)
+	static const bool steady = EnvBool("NPS5_PSM_MESH_STEADY", true);
+	const int         before = steady ? record.ring.Before(newest, done) : -1;
+	uint32_t          prev[10] {};
+	if (before >= 0) {
+		std::memcpy(prev, static_cast<const uint8_t*>(record.buffer.contents) + Stride * before, sizeof(prev));
+	}
 	if (copy) {
 		const int  slot   = record.ring.Writable(newest, done);
 		const auto source = Memory::Resolve(args.args_addr, indexed ? 20 : 16);
@@ -1270,6 +1428,21 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 	if (waits) {
 		return DelayedRecord::Cpu;
 	}
+	if (steady && newest >= 0) {
+		static uint64_t still = 0, moved = 0;
+		const auto      use = SteadyRecord(out, before >= 0 ? prev : nullptr);
+		(use == StaleRecord::Cpu ? moved : still)++;
+		if (use == StaleRecord::Cpu && (moved <= 4 || moved % 1000u == 0)) {
+			PSM_LOG("delayed mesh record f%llu 0x%llx: changed (groups %u x%u count %u, before %u x%u count %u), read on the CPU "
+			        "this frame (NPS5_PSM_MESH_STEADY; %llu so, %llu held still)",
+			        static_cast<unsigned long long>(frame), static_cast<unsigned long long>(args.args_addr), out[0], out[1],
+			        out[4], prev[0], prev[1], prev[4], static_cast<unsigned long long>(moved),
+			        static_cast<unsigned long long>(still));
+		}
+		if (use == StaleRecord::Cpu) {
+			return DelayedRecord::Cpu;
+		}
+	}
 	const bool draws = newest >= 0 && DirectMeshDraw(out, args, direct);
 	(draws ? drawn : nothing)++;
 	if (drawn + nothing <= 16 || (drawn + nothing) % 2000u == 0) {
@@ -1280,6 +1453,273 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
 		        static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(nothing));
 	}
 	return draws ? DelayedRecord::Draw : DelayedRecord::Nothing;
+}
+
+// --- NPS5_PSM_NATIVE_MESH_INDIRECT=4 (meshdesign 12-13) -----------------------------------------------------------------
+// The record of an indirect mesh draw is converted on the GPU right before the draw, in the same frame (mode 1's path:
+// EncodeMeshIndirect into the draw's upload slot, drawMeshThreadgroupsWithIndirectBuffer), with the first + count clamp
+// (MeshIndirectInputs::clamp_first). A record site (its address) is drawn that way only once it has proved itself
+// (MeshSite, psm_draw_util.h): its first NPS5_PSM_MESH_PROVE draws (3; "all": every draw, a watch) are read on the CPU as in
+// mode 0, and the GPU's conversion of the same record, encoded where a trusted draw's would be, is compared with the CPU
+// twin's of the words the CPU read. A difference: the site stays on the CPU path until it is idle for
+// NPS5_PSM_MESH_START_MS (2 s, a level's end). Not eligible (CPU, as mode 0): MeshEligible's reasons, no room, no kernel.
+// No hold: mode 4 never looks at g_native_counts_frame (FRAME_DONE and the bounded records of MESH_SAFE are that guard).
+struct Mode4 {
+	struct Check {
+		uint64_t address = 0, tick = 0; // tick 0: free
+		uint32_t gen = 0, expected[10] {}, words[5] {};
+		uint64_t frame = 0;
+	};
+	struct ProbeSlot {
+		uint64_t tick = 0; // 0: free
+	};
+	static constexpr uint32_t Checks = 32, CheckBytes = 64, MostSites = 64, ProbeSlots = 8;
+	id<MTLBuffer>                          checks = nil;
+	Check                                  check[Checks];
+	id<MTLBuffer>                          probes = nil;
+	uint32_t                               probe_stride = 0;
+	ProbeSlot                              probe[ProbeSlots];
+	MeshDissolveGate                       dissolve_gate;
+	std::atomic<uint64_t>                  direct_dissolve_frame {0}; // frame + 1 of last direct dissolve draw
+	std::unordered_map<uint64_t, MeshSite> sites;
+	uint64_t gpu = 0, prove = 0, cpu = 0, ok = 0, differ = 0, refused_sites = 0, no_check = 0, bypassed = 0;
+	uint64_t refusal[static_cast<int>(MeshRefusal::Total)] {};
+	uint64_t told_reason[static_cast<int>(MeshRefusal::Total)] {};
+	uint64_t last_line = 0;
+	uint32_t told_differ = 0;
+	bool     told_bypass = false;
+};
+Mode4& M4() {
+	static auto* m = new Mode4; // the GPU writes its check buffer
+	return *m;
+}
+MeshBypassMode Mode4BypassMode() {
+	if (MeshDissolve::Enabled()) return MeshBypassMode::Off;
+	static const MeshBypassMode mode = ParseMeshBypass(std::getenv("NPS5_PSM_MESH_BYPASS"));
+	return mode;
+}
+void Mode4ProbeHarvest(uint64_t frame) {
+	auto& m = M4();
+	if (const uint64_t df = m.direct_dissolve_frame.load(std::memory_order_acquire); df != 0) {
+		m.dissolve_gate.NoteDirectDissolve(df - 1u);
+	}
+	if (m.probes == nil) {
+		return;
+	}
+	const auto* base = static_cast<const uint8_t*>(m.probes.contents);
+	for (uint32_t i = 0; i < Mode4::ProbeSlots; i++) {
+		if (m.probe[i].tick == 0 || !Sync::IsFree(m.probe[i].tick)) {
+			continue;
+		}
+		uint32_t out[2] {};
+		std::memcpy(out, base + uint64_t {i} * m.probe_stride, sizeof(out));
+		m.dissolve_gate.NoteGpuResult(out[0], out[1], frame);
+		m.probe[i].tick = 0;
+	}
+}
+int Mode4ProbeAcquire(Memory::UploadRef& out) {
+	auto& m = M4();
+	if (m.probes == nil) {
+		m.probe_stride = static_cast<uint32_t>((MeshIndirectBytes + 255u) & ~255u);
+		m.probes       = [Device() newBufferWithLength:uint64_t {Mode4::ProbeSlots} * m.probe_stride
+		                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+		if (m.probes == nil) {
+			return -1;
+		}
+		Memory::AddResident(m.probes);
+	}
+	for (uint32_t i = 0; i < Mode4::ProbeSlots; i++) {
+		if (m.probe[i].tick == 0) {
+			out.buffer = m.probes;
+			out.offset = uint64_t {i} * m.probe_stride;
+			out.cpu    = static_cast<uint8_t*>(m.probes.contents) + out.offset;
+			return static_cast<int>(i);
+		}
+	}
+	return -1;
+}
+void Mode4ProbeMark(int slot) {
+	if (slot >= 0) {
+		M4().probe[slot].tick = Sync::CurrentTick();
+	}
+}
+uint32_t Mode4Prove() {
+	static const uint32_t prove = MeshProveDraws(std::getenv("NPS5_PSM_MESH_PROVE"));
+	return prove;
+}
+uint64_t Mode4Idle() {
+	static const uint64_t idle = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_MESH_START_MS", 2000), 50, 60000)) * 1'000'000u;
+	return idle;
+}
+// (raw bytes as the key: no padding may hide in them, or a site would prove itself again on every draw)
+static_assert(std::has_unique_object_representations_v<MeshIndirectInputs>);
+uint64_t InputsKey(const MeshIndirectInputs& in) {
+	uint64_t h = 1469598103934665603ull;
+	const auto* p = reinterpret_cast<const uint8_t*>(&in);
+	for (size_t i = 0; i < sizeof(in); i++) {
+		h = (h ^ p[i]) * 1099511628211ull;
+	}
+	return h;
+}
+// The compares the GPU is done with.
+void Mode4Harvest() {
+	auto& m = M4();
+	if (m.checks == nil) {
+		return;
+	}
+	const auto prove = Mode4Prove();
+	for (uint32_t i = 0; i < Mode4::Checks; i++) {
+		auto& c = m.check[i];
+		if (c.tick == 0 || !Sync::IsFree(c.tick)) {
+			continue;
+		}
+		if (c.address == 0) { // its CPU read failed: the GPU is done with the slot, nothing to compare
+			c.tick = 0;
+			continue;
+		}
+		const auto* got   = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(m.checks.contents) + uint64_t {i} * Mode4::CheckBytes);
+		const bool  equal = std::memcmp(got, c.expected, sizeof(c.expected)) == 0;
+		(equal ? m.ok : m.differ)++;
+		if (!equal && m.told_differ++ < 16) {
+			PSM_LOG("mesh site 0x%llx f%llu: compare DIFFERS, record %x %x %x %x %x | gpu %x %x %x %x %x %x %x %x %x %x | cpu %x %x %x %x %x %x %x %x %x %x",
+			        static_cast<unsigned long long>(c.address), static_cast<unsigned long long>(c.frame), c.words[0], c.words[1],
+			        c.words[2], c.words[3], c.words[4], got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8],
+			        got[9], c.expected[0], c.expected[1], c.expected[2], c.expected[3], c.expected[4], c.expected[5],
+			        c.expected[6], c.expected[7], c.expected[8], c.expected[9]);
+		}
+		if (const auto it = m.sites.find(c.address); it != m.sites.end() && it->second.Result(c.gen, equal, prove)) {
+			m.refused_sites++;
+			PSM_LOG("mesh site 0x%llx: refused for the level (its GPU conversion differed from the CPU's; %llu sites so)",
+			        static_cast<unsigned long long>(c.address), static_cast<unsigned long long>(m.refused_sites));
+		}
+		c.tick = 0;
+	}
+}
+// The counters, every 100 frames (K6).
+void Mode4Line(uint64_t frame) {
+	auto& m = M4();
+	if (frame < m.last_line + 100u) {
+		return;
+	}
+	m.last_line = frame;
+	uint64_t trusted = 0, proving = 0, refused = 0;
+	for (const auto& [address, site]: m.sites) {
+		trusted += site.state == MeshSite::State::Trusted ? 1u : 0u;
+		proving += site.state == MeshSite::State::Proving ? 1u : 0u;
+		refused += site.state == MeshSite::State::Refused ? 1u : 0u;
+	}
+	const auto* r = m.refusal;
+	PSM_LOG("mesh sites f%llu: trusted %llu proving %llu refused %llu | draws gpu %llu cpu %llu prove %llu (count %llu split %llu "
+	        "restart %llu nosize %llu noroom %llu nokernel %llu; no check slot %llu) | compare ok %llu differ %llu | lazy builds %llu",
+	        static_cast<unsigned long long>(frame), static_cast<unsigned long long>(trusted), static_cast<unsigned long long>(proving),
+	        static_cast<unsigned long long>(refused), static_cast<unsigned long long>(m.gpu), static_cast<unsigned long long>(m.cpu),
+	        static_cast<unsigned long long>(m.prove), static_cast<unsigned long long>(r[1]), static_cast<unsigned long long>(r[2]),
+	        static_cast<unsigned long long>(r[3]), static_cast<unsigned long long>(r[4]), static_cast<unsigned long long>(r[5]),
+	        static_cast<unsigned long long>(r[6]), static_cast<unsigned long long>(m.no_check), static_cast<unsigned long long>(m.ok),
+	        static_cast<unsigned long long>(m.differ), static_cast<unsigned long long>(Compute::LazyBuiltinBuilds()));
+	if (const auto bypass = Mode4BypassMode(); bypass != MeshBypassMode::Off) {
+		PSM_LOG("mesh bypass f%llu: mode %u bypassed %llu triggers %llu", static_cast<unsigned long long>(frame),
+		        static_cast<unsigned>(bypass), static_cast<unsigned long long>(m.bypassed),
+		        static_cast<unsigned long long>(m.dissolve_gate.Triggers()));
+	}
+}
+void Mode4Refuse(MeshRefusal why, const DrawArgs& args) {
+	auto& m = M4();
+	m.cpu++;
+	static const char* const names[] = {"-", "multi-draw or count address", "shrunk mesh (split groups)", "restart markers",
+	                                    "indexed without an index buffer size", "no room for its site", "no conversion kernel"};
+	if (m.told_reason[static_cast<int>(why)]++ == 0) {
+		PSM_LOG("mesh indirect mode 4: 0x%llx read on the CPU: %s (once per reason)", static_cast<unsigned long long>(args.args_addr),
+		        names[static_cast<int>(why)]);
+	}
+	m.refusal[static_cast<int>(why)]++;
+}
+// Which path this mode-4 draw takes. Prove: the check conversion is recorded and the record read on the CPU here; the
+// caller draws from the CPU read as mode 0 does (Prepared::Refused).
+MeshPath Mode4Draw(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bool indexed, bool restart, bool shrunk,
+                   uint64_t frame) {
+	auto& m = M4();
+	Mode4Harvest();
+	Mode4Line(frame);
+	auto why = MeshEligible(args.max_count, args.count_addr, shrunk ? 1u : mesh.split_groups, restart, indexed,
+	                        args.index_buffer_size);
+	if (why == MeshRefusal::None &&
+	    Compute::BuiltinPipeline("psm_mesh_indirect", MeshIndirectKernel, @"psm_mesh_indirect") == nil) {
+		why = MeshRefusal::NoKernel;
+	}
+	if (why != MeshRefusal::None) {
+		Mode4Refuse(why, args);
+		return MeshPath::Cpu;
+	}
+	auto in        = MeshInputs(mesh, args, indexed);
+	in.clamp_first = 1;
+	const uint64_t now = NowNs();
+	auto           it  = m.sites.find(args.args_addr);
+	if (it == m.sites.end()) {
+		if (m.sites.size() >= Mode4::MostSites) {
+			std::erase_if(m.sites, [&](const auto& e) { return e.second.last_ns + Mode4Idle() <= now; });
+		}
+		if (m.sites.size() >= Mode4::MostSites) {
+			Mode4Refuse(MeshRefusal::NoRoom, args);
+			return MeshPath::Cpu;
+		}
+		it = m.sites.emplace(args.args_addr, MeshSite {}).first;
+	}
+	uint32_t   gen  = 0;
+	const auto path = it->second.Draw(InputsKey(in), 0, now, Mode4Idle(), Mode4Prove(), &gen);
+	if (path == MeshPath::Gpu) {
+		m.gpu++;
+		return path;
+	}
+	if (path == MeshPath::Cpu) {
+		m.cpu++;
+		return path;
+	}
+	m.prove++;
+	// The check: the GPU conversion where a trusted draw's would be (before the CPU's wait), then the CPU's read.
+	const uint32_t bytes = indexed ? 20 : 16;
+	if (m.checks == nil) {
+		m.checks = [Device() newBufferWithLength:uint64_t {Mode4::Checks} * Mode4::CheckBytes
+		                                 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+		if (m.checks != nil) {
+			Memory::AddResident(m.checks);
+		}
+	}
+	int slot = -1;
+	for (uint32_t i = 0; i < Mode4::Checks && m.checks != nil; i++) {
+		if (m.check[i].tick == 0) {
+			slot = static_cast<int>(i);
+			break;
+		}
+	}
+	const auto record = Memory::Resolve(args.args_addr, bytes);
+	if (slot < 0 || !record) {
+		m.no_check++; // drawn from the CPU read all the same; the site stays proving
+		return path;
+	}
+	auto& c = m.check[slot];
+	std::memset(static_cast<uint8_t*>(m.checks.contents) + uint64_t(slot) * Mode4::CheckBytes, 0xff, Mode4::CheckBytes);
+	Sync::NoteGpuRead(args.args_addr, bytes);
+	if (!EncodeMeshIndirect(record.buffer, record.offset, in, m.checks, uint64_t(slot) * Mode4::CheckBytes)) {
+		m.no_check++;
+		return path;
+	}
+	(void)Sync::OnCpuRead(args.args_addr, bytes);
+	uint32_t words[5] {};
+	if (!Memory::Read(args.args_addr, words, bytes)) {
+		m.no_check++;
+		c.tick = Sync::CurrentTick(); // (let the GPU finish with the slot; not compared)
+		c.gen  = UINT32_MAX;
+		c.address = 0;
+		return path;
+	}
+	c.address = args.args_addr;
+	c.gen     = gen;
+	c.frame   = frame;
+	std::memcpy(c.words, words, sizeof(words));
+	ConvertMeshRecord(in, words, c.expected);
+	c.tick = Sync::CurrentTick();
+	return path;
 }
 
 // NPS5_PSM_DRAWPROF=1: where a draw's CPU time goes, one line every 300 frames.
@@ -1396,6 +1836,7 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 		return Prepared::Refused; // the caller reads the record on the CPU
 	}
 
+	job.probe_dissolve = false;
 	auto& pass = job.pass;
 	pass       = PassInfo {};
 	BuildPass(ctx, pass);
@@ -1460,7 +1901,63 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 					           : Prepared::Refused;
 			}
 		}
-		if (NativeMeshIndirect() != 1 || args.max_count != 1 || args.count_addr != 0) {
+		bool mode4_gpu = false;
+		if (NativeMeshIndirect() == 4) {
+			if (const auto bypass = Mode4BypassMode(); bypass != MeshBypassMode::Off) {
+				const auto&          b = ctx.GetBlendControl(0);
+				const MeshBypassInfo info {
+				    .dissolve_on   = Dissolve::Config().ms > 0,
+				    .vertex_hash   = vertex_params.hash,
+				    .dissolve_hash = Dissolve::Vertex,
+				    .point_list    = primitive.type == MTLPrimitiveTypePoint,
+				    .blend_enable  = static_cast<bool>(b.enable),
+				    .blend_bypass  = static_cast<bool>(ctx.GetRenderTarget(0).info.blend_bypass),
+				    .color_mask    = pass.color_mask,
+				    .layers        = pass.layers,
+				    .depth_bound   = pass.depth.bound,
+				    .depth_clear   = pass.depth.depth_clear,
+				    .stencil_clear = pass.depth.stencil_clear,
+				    .stencil_write = pass.depth.stencil_write,
+				};
+				if (MeshBypassMatches(bypass, info)) {
+					auto& m         = M4();
+					bool  do_bypass = bypass != MeshBypassMode::Demand;
+					if (bypass == MeshBypassMode::Demand) {
+						Mode4ProbeHarvest(d.frame);
+						do_bypass = m.dissolve_gate.ShouldBypass(d.frame);
+					}
+					if (do_bypass) {
+						m.bypassed++;
+						Mode4Line(d.frame);
+						if (!m.told_bypass) {
+							m.told_bypass = true;
+							PSM_LOG("mesh indirect mode 4: 0x%llx vs %016llx bypassed to CPU path (NPS5_PSM_MESH_BYPASS=%u)",
+							        static_cast<unsigned long long>(args.args_addr),
+							        static_cast<unsigned long long>(vertex_params.hash),
+							        static_cast<unsigned>(bypass));
+						}
+						return Prepared::Refused;
+					}
+					job.probe_dissolve = true;
+				}
+			}
+			static const bool restart_on = EnvBool("KYTY_MESH_RESTART", false) && EnvBool("NPS5_PSM_MESH_RESTART", false);
+			const uint32_t    isize      = args.index_type == 1 ? 4 : (args.index_type == 2 ? 1 : 2);
+			const bool        restart    = restart_on && indexed &&
+			                       RestartMarker(ucfg.GetPrimitiveResetControl(), ctx.GetPrimitiveResetIndex(), ucfg.GetPrimType(), isize)
+			                           .has_value();
+			bool shrunk = false; // a large mesh is drawn in parts (ShrinkMesh below): its push block needs a group dword per part
+			if (d.large_any.load(std::memory_order_acquire)) {
+				const std::lock_guard lock(d.large_mutex);
+				shrunk = d.large_meshes.find(vertex_params.hash) != d.large_meshes.end();
+			}
+			if (!FinishMeshStage(vertex_info)) {
+				counts.unsupported++;
+				return Prepared::Done;
+			}
+			mode4_gpu = Mode4Draw(vertex_info.mesh, args, indexed, restart, shrunk, d.frame) == MeshPath::Gpu;
+		}
+		if (!mode4_gpu && (NativeMeshIndirect() != 1 || args.max_count != 1 || args.count_addr != 0)) {
 			if (NativeMeshIndirect() == 2 && args.max_count == 1 && FinishMeshStage(vertex_info)) {
 				CheckMeshIndirect(vertex_info.mesh, args, indexed, d.frame);
 			}
@@ -2077,8 +2574,14 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	}
 	// An indirect mesh draw: its record becomes threadgroup counts and push dwords on the GPU.
 	Memory::UploadRef mesh_args;
+	int               probe_slot = -1;
 	if (mesh && indirect) {
-		mesh_args = Memory::Alloc(MeshIndirectBytes, 16);
+		if (job.probe_dissolve) {
+			probe_slot = Mode4ProbeAcquire(mesh_args);
+		}
+		if (probe_slot < 0) {
+			mesh_args = Memory::Alloc(MeshIndirectBytes, 16);
+		}
 		if (mesh_args.buffer == nil) {
 			d.counters.unsupported++;
 			return true;
@@ -2086,12 +2589,16 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		// No threadgroups until the kernel has written them: upload memory holds older bytes.
 		std::memset(mesh_args.cpu, 0, MeshIndirectPushOffset);
 		std::memcpy(static_cast<uint8_t*>(mesh_args.cpu) + MeshIndirectPushOffset, push, sizeof(push));
-		const auto in = MeshInputs(vertex_info.mesh, args, indexed);
+		auto in = MeshInputs(vertex_info.mesh, args, indexed);
+		in.clamp_first = NativeMeshIndirect() == 4 ? 1u : 0u; // (mode 4: first + count inside the index buffer)
 		Sync::NoteGpuRead(args.args_addr, indexed ? 20 : 16);
 		if (!EncodeMeshIndirect(arguments.buffer, arguments.offset, in, mesh_args.buffer,
 		                        mesh_args.offset)) {
 			d.counters.unsupported++;
 			return true;
+		}
+		if (probe_slot >= 0) {
+			Mode4ProbeMark(probe_slot);
 		}
 	}
 
@@ -2175,7 +2682,48 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		NoteVertexSplit(pass);
 		EndPass(EndReason::Barrier);
 	}
-	const auto&                 active  = BeginOrContinue(pass);
+	const auto indexed_viewports = [&] {
+		const auto& outputs = vertex_info.stage.program->info.outputs;
+		return std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
+			return output.kind == IR::StageOutputKind::ViewportIndex;
+		});
+	};
+	// Only the observed programs, with the observed guest state. No extra outputs, shader stores or
+	// instrumentation variants. Mode 4 checks both counts on the GPU. Begin checks actual loads.
+	const auto& options = Dissolve::Config();
+	const bool gpu_candidate = mesh && indirect && MeshDissolve::Enabled() && NativeMeshIndirect() == 4 && !options.divisor;
+	Memory::UploadRef reduced;
+	bool dissolve = false;
+	if (options.ms > 0 && vertex->info.shader_hash == Dissolve::Vertex && (!options.divisor || !indexed_viewports()) &&
+	    (counted || gpu_candidate) && primitive.type == MTLPrimitiveTypePoint &&
+	    pixel_module != nullptr && counting_module == nullptr && !Seen::On() &&
+	    job.twice == 0 && d.mesh_segments.empty() && pass.color_mask == 1 && pass.layers == 1 &&
+	    pass.depth.bound && !pass.depth.depth_clear && !pass.depth.stencil_clear &&
+	    !pass.depth.stencil_write && !ctx.GetRenderTarget(0).info.blend_bypass) [[unlikely]] {
+		const auto& b = ctx.GetBlendControl(0);
+		const auto stores = [](const Program& program, const ShaderModule& module, const StageBindings& bind) {
+			return WritesMemory(program.info) || program.info.info.bda_writes || module.refl.writes_memory ||
+			       bind.writes_memory || bind.unknown_access;
+		};
+		const Dissolve::Draw draw {
+		    vertex->info.shader_hash, pixel->info.shader_hash, pass.width, pass.height,
+		    pass.formats.color[0], pass.formats.samples, pass.color[0].write_mask,
+		    static_cast<uint32_t>(ucfg.GetPrimType()), args.index_count, instance_count,
+		    b.enable != 0, static_cast<uint32_t>(b.color_srcblend), static_cast<uint32_t>(b.color_comb_fcn),
+		    static_cast<uint32_t>(b.color_destblend),
+		    depth.z_enable != 0, pass.depth.depth_write, depth.stencil_enable != 0, static_cast<uint32_t>(depth.zfunc),
+		    stores(*vertex, *vertex_module, vertex_bind) || stores(*pixel, *pixel_module, pixel_bind)};
+		if (gpu_candidate) {
+			if (Dissolve::MatchesState(draw)) reduced = ExpandMeshDissolve(mesh_args, options);
+			dissolve = reduced.buffer != nil;
+		} else {
+			dissolve = Dissolve::Matches(draw, options.tail_budget);
+		}
+		if (dissolve && Mode4BypassMode() == MeshBypassMode::Demand) [[unlikely]] {
+			M4().direct_dissolve_frame.store(d.frame + 1u, std::memory_order_release);
+		}
+	}
+	const auto&                 active  = BeginOrContinue(pass, dissolve ? options.ms : 0);
 	id<MTLRenderCommandEncoder> encoder = active.encoder;
 	profile.Mark(Lap::Pass);
 	id<MTLRenderPipelineState> pipeline = nil;
@@ -2283,11 +2831,6 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 
 	profile.Mark(Lap::Pipeline);
 	// State.
-	const auto& outputs = vertex_info.stage.program->info.outputs;
-	const bool  indexed_viewports =
-	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
-		    return output.kind == IR::StageOutputKind::ViewportIndex;
-	    });
 	// NPS5_PSM_METALFX_JITTER: what is drawn of the scene. Not what only covers the screen: it would read beside its pixels.
 	float move[2] {};
 	if (pass.depth.bound && !ctx.GetClipControl().clip_disable && Upscale::DrawActive() &&
@@ -2295,7 +2838,8 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		(void)Upscale::SceneMove(pass.depth.surface.width, pass.depth.surface.height, move);
 	}
 	bool empty = false;
-	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports, move, empty);
+	const auto divisor = dissolve && active.new_pass ? DissolveDivisor() : 0;
+	SetRasterState(encoder, es, ctx, ucfg, active, pass, indexed_viewports(), move, empty, divisor);
 	if (empty) {
 		LogDraw(ctx, ucfg, args, d, job, active, "empty scissor");
 		return true;
@@ -2501,7 +3045,46 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 			}
 		}
 	};
-	issue();
+	// One pending draw at most. Keep its values in a reusable slot, including
+	// the original base instance and, for scratch only, the full-size bindings.
+	if (reduced.buffer && active.new_pass && TimingDissolve()) [[unlikely]] {
+		const auto* threads = vertex_module->refl.workgroup;
+		MeshReplay() = {mesh_args, reduced, MTLSizeMake(threads[0], threads[1], threads[2])};
+		d.counters.mesh_draws++;
+		d.counters.indirect_draws++;
+		// The pass uses the scalar count for logging only. Both real counts stay on the GPU.
+		HoldDissolve(0, IssueMeshDissolve, es.scissors[0]);
+	} else if (dissolve && active.new_pass && TimingDissolve()) [[unlikely]] {
+		auto& r = ReplayState();
+		r.mesh = mesh;
+		r.first_instance = first_instance;
+		if (divisor) {
+			r.vertex = vertex_bind;
+			r.pixel = pixel_bind;
+			r.vertex_push = vertex_module->refl.uses_push;
+			r.pixel_push = pixel_module->refl.uses_push;
+		}
+		if (divisor || mesh) std::memcpy(r.push, push, sizeof(push));
+		if (mesh) {
+			r.shape = vertex_info.mesh;
+			r.mesh_draw = mesh_draw;
+			std::memcpy(r.threads, vertex_module->refl.workgroup, sizeof(r.threads));
+			d.counters.mesh_draws++;
+		} else if (index.buffer != nil) {
+			r.index = index;
+			r.count = draw_count;
+			r.base = int64_t {vertex_offset} + args.base_vertex;
+		} else {
+			r.index = {};
+			r.first = static_cast<uint32_t>(vertex_offset + static_cast<int32_t>(args.first_vertex));
+		}
+		HoldDissolve(instance_count, IssueDissolve, es.scissors[0]);
+	} else {
+		issue();
+	}
+	if (probe_slot >= 0) {
+		Mode4ProbeMark(probe_slot);
+	}
 	if (job.twice != 0 && pixel_module != nullptr && pixel_module->refl.color_type[job.twice] != OutputType::None) {
 		const uint32_t slot = job.twice, to = job.twice_to;
 		set_formats(active.formats);

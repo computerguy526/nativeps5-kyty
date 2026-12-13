@@ -8,6 +8,8 @@
 #include "graphics/host_gpu/renderer/cache/addressBases.h"
 #include "graphics/host_gpu/renderer/cache/dmaPrefaultExtent.h"
 
+#include "graphics/psm/psm_dissolve.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +25,18 @@ namespace Libs::Graphics::Psm::Settings {
 // As EnvBool (psm.h).
 [[nodiscard]] inline bool On(const char* text, bool fallback) {
 	return IsSet(text) ? std::strtoll(text, nullptr, 0) != 0 : fallback;
+}
+
+// NPS5_PSM_DISSOLVE=1 (off): halve instances of the measured 720p debris draw after
+// NPS5_PSM_DISSOLVE_PASSES=1|2 (default 2) consecutive single-draw passes above
+// NPS5_PSM_DISSOLVE_MS (pass GPU ms, default 12). Invalid or nonpositive limits disable it.
+// The glow and depth of omitted particles are lost.
+// NPS5_PSM_DISSOLVE_LOWRES=2|4 selects reduced resolution instead, taking precedence over cap/stride/skip.
+// NPS5_PSM_DISSOLVE_STRIDE=2..8 and NPS5_PSM_DISSOLVE_SKIP=2..3 independently opt in and replace the half cap.
+// NPS5_PSM_DISSOLVE_ALWAYS=1 applies the chosen reduction to every qualifying pass regardless of GPU time.
+// No profile enables any of these. Dissolve::Config() reads all words once for draw and pass.
+[[nodiscard]] inline double DissolveMs(const char* psm, const char* ms) {
+	return Dissolve::Threshold(psm, ms);
 }
 
 // NPS5_PSM_CS_ONE_LANE (psmcs, default off): which wave64 compute programs the recompiler may run one guest
@@ -195,13 +209,19 @@ struct FrameWords {
 };
 [[nodiscard]] inline FrameWords Frames(const char* done, const char* flip_now, const char* mesh_indirect) {
 	const bool asked = On(flip_now, false);
-	const bool waits = On(done, asked || (IsSet(mesh_indirect) && std::strtoll(mesh_indirect, nullptr, 0) == 3));
+	// The delayed mesh record is never without the wait, whatever the other word says: every GPU stall with that mode
+	// (five runs, three levels) had it off, and the mode takes away the only other wait of a frame.
+	// Mode 4 (meshdesign 12-13, the same-frame record) too: it was never run without the wait, and mode 1's two GPU faults
+	// came before the wait existed.
+	const auto mode    = IsSet(mesh_indirect) ? std::strtoll(mesh_indirect, nullptr, 0) : 0;
+	const bool delayed = mode == 3 || mode == 4;
+	const bool waits   = delayed || On(done, asked);
 	return {waits, asked && waits};
 }
 
 // NPS5_PSM_MESH_SAFE=1 (off): the delayed mesh record (NPS5_PSM_NATIVE_MESH_INDIRECT=3, which somebody has to have set)
 // with everything that keeps a GPU from the game's memory (psm_records.h). Not without the guard: no delayed record then.
-// After ApplyPlay, which forbids that mode. NPS5_PSM_MESH_SAFE=2 only watches: never with that mode, and nothing else is set.
+// After ApplyPlay, which forbids that mode without this word. NPS5_PSM_MESH_SAFE=2 only watches: never with that mode, and nothing else is set.
 template <typename Get, typename Set>
 void ApplyMeshSafe(Get&& get, Set&& set) {
 	const char* mesh = get("NPS5_PSM_NATIVE_MESH_INDIRECT");
@@ -211,7 +231,8 @@ void ApplyMeshSafe(Get&& get, Set&& set) {
 		}
 		return;
 	}
-	if (!On(get("NPS5_PSM_MESH_SAFE"), false) || !IsSet(mesh) || std::strtoll(mesh, nullptr, 0) != 3) {
+	if (!On(get("NPS5_PSM_MESH_SAFE"), false) || !IsSet(mesh) ||
+	    (std::strtoll(mesh, nullptr, 0) != 3 && std::strtoll(mesh, nullptr, 0) != 4)) { // (4: the same-frame record)
 		return;
 	}
 	if (!On(get("NPS5_PSM_GUARD_ON"), false)) {
@@ -239,7 +260,7 @@ inline constexpr Word PlayWords[] = {
 // And these whatever it says: the GPU is never left to a game without them.
 inline constexpr Word PlaySafeWords[] = {
     {"NPS5_PSM_GUARD_ON", "1"},
-    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}, // (3 stalled the GPU in some levels)
+    {"NPS5_PSM_NATIVE_MESH_INDIRECT", "0"}, // (3 stalled the GPU in some levels: only with NPS5_PSM_MESH_SAFE=1 beside it)
 };
 // What single titles need, in front of PlayWords.
 struct PlayTitle {
@@ -307,6 +328,15 @@ inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA34056", PlayBlockViewsFirst},
 };
 
+// Whether the environment itself asks for the safe form of the delayed mesh record: both words, as they are.
+template <typename Get>
+[[nodiscard]] bool MeshSafeAsked(Get&& get) {
+	const char* mesh = get("NPS5_PSM_NATIVE_MESH_INDIRECT");
+	const char* safe = get("NPS5_PSM_MESH_SAFE");
+	return IsSet(mesh) && (std::strtoll(mesh, nullptr, 0) == 3 || std::strtoll(mesh, nullptr, 0) == 4) && IsSet(safe) &&
+	       std::strtoll(safe, nullptr, 0) == 1;
+}
+
 // get, set: as ApplyFast. Whether the word is on.
 template <typename Get, typename Set>
 bool ApplyPlay(Get&& get, Set&& set) {
@@ -320,7 +350,12 @@ bool ApplyPlay(Get&& get, Set&& set) {
 			}
 		}
 	};
+	// The delayed mesh record stays only where both of its words ask for it (ApplyMeshSafe then adds the rest).
+	const bool delayed = MeshSafeAsked(get);
 	for (const auto& word: PlaySafeWords) {
+		if (delayed && std::strcmp(word.name, "NPS5_PSM_NATIVE_MESH_INDIRECT") == 0) {
+			continue;
+		}
 		set(word.name, word.value);
 	}
 	const char* id = get("NPS5_TITLE_ID");
@@ -369,7 +404,8 @@ Ignored ApplySafety(Get&& get, Set&& set) {
 		}
 	}
 	const auto number = [&](const char* name) { return IsSet(get(name)) ? std::strtoll(get(name), nullptr, 0) : 0; };
-	if (number("NPS5_PSM_NATIVE_MESH_INDIRECT") == 3 && number("NPS5_PSM_MESH_SAFE") != 1) {
+	if ((number("NPS5_PSM_NATIVE_MESH_INDIRECT") == 3 || number("NPS5_PSM_NATIVE_MESH_INDIRECT") == 4) &&
+	    number("NPS5_PSM_MESH_SAFE") != 1) {
 		ignored.mesh = true;
 		set("NPS5_PSM_NATIVE_MESH_INDIRECT", "0");
 	}

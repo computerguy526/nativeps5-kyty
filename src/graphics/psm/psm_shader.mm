@@ -754,7 +754,7 @@ ShaderCounters GetShaderCounters() {
 	c.disk_hits  = s.disk_hits;
 	c.convert_ns = s.convert_ns;
 	c.library_ns = s.library_ns;
-	c.pending    = c.requested - c.ready - c.failed;
+	c.pending    = PendingOf(c.requested, c.ready, c.failed);
 	return c;
 }
 

@@ -16,7 +16,8 @@
 //  - A kernel is known once the records of its that draws used were right in eight frames. While a frame draws with a
 //    record that was not taken, or whose kernel is not known, the delayed mesh record is read on the CPU, as without it
 //    (psm_draw.mm DelayedMeshDraw). A record that no dispatch wrote through a binding is known by its address (Sites).
-//  - So it is in a level's first 300 frames (Start): both stalls that there were came right behind a level's load.
+//  - So it is in a level's first 300 frames (Start): every stall that there was came 3 to 16 frames behind a level's first
+//    delayed record.
 // What this does not bound: how many pixels a draw covers.
 // NPS5_PSM_MESH_SAFE=2: only watches, with the mesh record read on the CPU (NPS5_PSM_NATIVE_MESH_INDIRECT=0, which it sets):
 // the records are looked at behind the dispatches that wrote them, and counted; every draw reads the game's own record,
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <numeric>
 #include <unordered_map>
@@ -329,23 +331,63 @@ private:
 	std::map<uint64_t, Buffer> m_buffers; // by address
 };
 
-// When a level has started, by the frames' mesh draws: at the first one, and at one that comes a quarter of a second or
-// more behind the one before it (a load).
+// When a level has started, by the frames' mesh draws: at the first one, and at one that comes two seconds or more behind
+// the one before it (a load). NPS5_PSM_MESH_START_MS says how long. It was a quarter of a second: a level's particles are
+// away for that long many times a minute (four false starts in 100 s of one level, each 300 frames with the wait).
 class Start {
 public:
-	static constexpr uint64_t Pause = 250'000'000; // ns
+	static constexpr uint64_t Pause = 2'000'000'000; // ns
+	explicit Start(uint64_t pause = Pause): m_pause(pause) {}
 	// A mesh draw in `frame` at `now`. The frame + 1 of the last start.
 	uint64_t Draw(uint64_t frame, uint64_t now) {
-		if (m_started == 0 || now >= m_last + Pause) {
+		m_gap = m_started == 0 ? 0 : now - m_last;
+		if (m_started == 0 || now >= m_last + m_pause) {
 			m_started = frame + 1u;
 		}
 		m_last = now;
 		return m_started;
 	}
+	// How long before the last draw there was none, ns (0: it was the first).
+	[[nodiscard]] uint64_t Gap() const { return m_gap; }
 
 private:
-	uint64_t m_started = 0, m_last = 0;
+	uint64_t m_pause, m_started = 0, m_last = 0, m_gap = 0;
 };
+
+// How long the delayed mesh record is read on the CPU (as with NPS5_PSM_NATIVE_MESH_INDIRECT=0) behind a level's start
+// (Start) or behind a frame that drew with counts of a kernel that is not known yet (psm_draw.mm g_native_counts_frame),
+// in frames. NPS5_PSM_MESH_HOLD=<frames> (meshsafe 12-13; default 300, as before). Fewer is the safe form's one
+// remaining cost: each held frame stands still for the mid-frame wait (5-14 ms in ASTRO's Sky, mana tree, aloy), a level
+// start holds 300-670 of them. Never fewer than HoldLeast: every stall of the mode came 3 to 16 frames behind a level's
+// first delayed record (all of them without the frame wait, which the mode now always has: meshind 12-12).
+inline constexpr uint64_t HoldDefault = 300, HoldLeast = 32;
+inline constexpr uint64_t HoldLead    = 10; // frames before its end the hold starts converting again (a result is there then)
+[[nodiscard]] inline uint64_t HoldFrames(const char* word) {
+	if (word == nullptr || *word == '\0') {
+		return HoldDefault;
+	}
+	char*      end   = nullptr;
+	const auto value = std::strtoll(word, &end, 0);
+	if (end == word || *end != '\0' || value <= 0) {
+		return HoldDefault;
+	}
+	return std::clamp<uint64_t>(static_cast<uint64_t>(value), HoldLeast, HoldDefault);
+}
+// Frame `frame`; counts, started: frame + 1 of the last frame with an unknown kernel's counts / of the last level start
+// (0: none). waits: the record is read on the CPU; converts: its conversion is recorded (so a result is there when the
+// hold ends).
+struct Hold {
+	bool waits = false, converts = true;
+};
+[[nodiscard]] constexpr Hold HoldAt(uint64_t frame, uint64_t counts, uint64_t started, uint64_t hold) {
+	const uint64_t from = std::max(counts, started);
+	if (from == 0 || from > frame + 1u) {
+		return {};
+	}
+	const uint64_t since = frame + 1u - from;
+	const bool     waits = since < hold;
+	return {waits, !waits || since + HoldLead >= hold};
+}
 
 // --- psm_records.mm ---------------------------------------------------------------------------------------------
 inline constexpr uint32_t FrameTotal   = (1u << 26u) / 16u; // vertices x instances of all draws of a frame, in 16s
@@ -354,6 +396,7 @@ inline constexpr uint32_t RecordStride = 32;                // of the taken ones
 [[nodiscard]] bool On() noexcept;          // draws read the taken records
 [[nodiscard]] bool OnlyWatches() noexcept; // they do not
 void               Init();
+void               Prebuild(); // meshnow K5: psm_take_records built now
 // Any thread: all `count` records of a draw, `stride` bytes apart, are known. elements: of its index buffer.
 [[nodiscard]] bool Known(uint64_t address, uint32_t count, uint64_t stride, bool indexed, uint32_t elements);
 // The recording thread. A dispatch: before its resources are bound, for each buffer it may write, and behind it, in its

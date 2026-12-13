@@ -6,6 +6,7 @@
 #include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_deadrt.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dissolve_lowres.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_stage.h"
@@ -15,7 +16,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 
 static_assert(static_cast<unsigned>(MTLPixelFormatDepth16Unorm) ==
               Libs::Graphics::Psm::PixelDepth16Unorm);
@@ -43,7 +48,117 @@ struct Attached {
 	bool           dead    = false; // NPS5_PSM_DEADRT: its store proved dead (DeadRt::DeadByNext)
 };
 
+// The spike window measures whole frames. Only this encoder's fragment interval may
+// arm the lever. Each in-flight pass owns its samples until its command buffer finishes.
+struct DissolveHistory {
+	explicit DissolveHistory(const Dissolve::Options& options): governor(options) {}
+	std::mutex mutex;
+	Dissolve::Governor governor;
+	// Never reuse a sample pair until its completion handler has resolved it.
+	std::array<id<MTLCounterSampleBuffer>, 8> free {};
+	size_t count = 0;
+};
+
+struct DissolvePass {
+	std::shared_ptr<DissolveHistory> history;
+	id<MTLCounterSampleBuffer> samples = nil;
+	MTLTimestamp cpu = 0, gpu = 0;
+	uint64_t frame = 0;
+	uint32_t instances = 0;
+	DissolveIssue issue = nullptr;
+	MTLScissorRect scissor {};
+	Dissolve::Decision plan;
+	Dissolve::LowRes* low = nullptr;
+	MTLRenderPassDescriptor* scene = nil;
+};
+
+void AttachSamples(MTLRenderPassDescriptor* rp, id<MTLCounterSampleBuffer> samples) {
+	auto* a = rp.sampleBufferAttachments[0];
+	a.sampleBuffer = samples;
+	a.startOfVertexSampleIndex = 0; // vertex start .. fragment end: the whole single-draw pass (fragment-only read ~0.005 ms)
+	a.endOfVertexSampleIndex = MTLCounterDontSample;
+	a.startOfFragmentSampleIndex = MTLCounterDontSample;
+	a.endOfFragmentSampleIndex = 1;
+}
+
+std::optional<DissolvePass> TimeDissolve(MTLRenderPassDescriptor* rp, double /*ms*/) {
+	id<MTLDevice> device = Device();
+	if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] ||
+	    rp.sampleBufferAttachments[0].sampleBuffer) return {};
+	static auto history = std::make_shared<DissolveHistory>(Dissolve::Config());
+	DissolvePass t;
+	t.history = history;
+	{
+		std::lock_guard lock(history->mutex);
+		if (history->count) t.samples = std::exchange(history->free[--history->count], nil);
+	}
+	if (t.samples.device != device) {
+		id<MTLCounterSet> timestamps = nil;
+		for (id<MTLCounterSet> set in device.counterSets) {
+			if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+				timestamps = set;
+				break;
+			}
+		}
+		if (!timestamps) return {};
+		auto* desc = [MTLCounterSampleBufferDescriptor new];
+		desc.counterSet = timestamps;
+		desc.storageMode = MTLStorageModeShared;
+		desc.sampleCount = 2;
+		t.samples = [device newCounterSampleBufferWithDescriptor:desc error:nil];
+		if (!t.samples) return {};
+	}
+	t.frame = GetCounters().presents.load(std::memory_order_relaxed);
+	[device sampleTimestamps:&t.cpu gpuTimestamp:&t.gpu];
+	return t;
+}
+
+// Attachments are fixed at encoder creation. Reserve scratch only when already
+// hot. The actual draw still waits for the single-draw check in FinishDissolve.
+id<MTLRenderCommandEncoder> BeginDissolve(DissolvePass& t, MTLRenderPassDescriptor* scene, uint64_t serial) {
+	const auto divisor = Dissolve::Config().divisor;
+	if (divisor) {
+		{
+			std::lock_guard lock(t.history->mutex);
+			t.plan = t.history->governor.Plan(t.frame, serial, 1, divisor);
+		}
+		if (t.plan.divisor) {
+			static Dissolve::LowRes cache;
+			if (cache.Prepare(scene, divisor)) {
+				if (auto down = BeginRenderPass(cache.down)) {
+					cache.Reduce(down, scene.depthAttachment.texture);
+					EndRenderPass();
+					// The reduction may have consumed the original vertex wait.
+					Sync::AskVertexWait();
+					AttachSamples(cache.particles, t.samples);
+					if (auto encoder = BeginRenderPass(cache.particles)) {
+						t.low = &cache;
+						t.scene = scene;
+						return encoder;
+					}
+				}
+			}
+			// Unsupported source or failed setup: full draw, no instance cap.
+			if (t.plan.engaged) PSM_LOG("dissolve lowres %u unavailable, keeping full size", divisor);
+			t.plan = {};
+		}
+	}
+	AttachSamples(scene, t.samples);
+	return BeginRenderPass(scene);
+}
+
+double ResolveDissolve(id<MTLCounterSampleBuffer> samples, MTLTimestamp cpu, MTLTimestamp gpu) {
+	MTLTimestamp end_cpu = 0, end_gpu = 0;
+	[samples.device sampleTimestamps:&end_cpu gpuTimestamp:&end_gpu];
+	NSData* data = [samples resolveCounterRange:NSMakeRange(0, 2)];
+	MTLCounterResultTimestamp pair[2];
+	if (data.length != sizeof(pair)) return 0;
+	[data getBytes:pair length:sizeof(pair)];
+	return Dissolve::FragmentMs({cpu, gpu}, {end_cpu, end_gpu}, pair[0].timestamp, pair[1].timestamp);
+}
+
 struct OpenPass {
+	std::optional<DissolvePass> dissolve;
 	bool       open = false;
 	Attached   color[MaxColorTargets];
 	Attached   depth;
@@ -248,6 +363,73 @@ bool PassLog() {
 	}
 	const auto now = static_cast<int64_t>(GetCounters().presents.load(std::memory_order_relaxed));
 	return now >= at && now < at + frames;
+}
+
+// Called before the next draw changes encoder state, or before store actions at EndPass.
+void FinishDissolve(uint32_t draws) {
+	auto t = std::exchange(g_pass.dissolve, std::nullopt);
+	auto& active = g_pass.active;
+	const auto serial = active.serial;
+	const auto history = t->history;
+	const bool measure = draws == 1 && t->issue;
+	auto decision = t->plan;
+	if (!Dissolve::Config().divisor || !measure) {
+		// Invalidate outstanding history on a continuation or a skipped draw.
+		std::lock_guard lock(history->mutex);
+		decision = history->governor.Plan(t->frame, serial, t->issue ? draws : 0);
+	}
+	const auto n = decision.Instances(t->instances);
+	if (t->issue && (!t->low || measure)) t->issue(active.encoder, decision, t->instances, false);
+	const auto samples = t->samples;
+	const auto cpu = t->cpu, gpu = t->gpu;
+	const bool sample_gpu = measure && !decision.skip;
+	const bool log = measure && PassLog();
+	if (decision.skip && log) {
+		PSM_LOG("dissolve skipped f%llu p%llu", static_cast<unsigned long long>(t->frame),
+		        static_cast<unsigned long long>(serial));
+	}
+	const Dissolve::Sample sample {t->frame, serial, decision.cap, decision.divisor, decision.stride};
+	// Register on the particle buffer before changing encoders (pass-commit diagnostics).
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		const double ms = sample_gpu && cb.status == MTLCommandBufferStatusCompleted ? ResolveDissolve(samples, cpu, gpu) : 0;
+		if (sample_gpu && log) {
+			PSM_LOG("dissolve sample f%llu p%llu fragment %.3f ms instances %u capped %d lowres %u stride %u",
+			        static_cast<unsigned long long>(sample.frame), static_cast<unsigned long long>(sample.serial),
+			        ms, n, sample.capped ? 1 : 0, sample.divisor, sample.stride);
+		}
+		std::lock_guard lock(history->mutex);
+		if (sample_gpu) history->governor.Complete(sample, ms);
+		if (history->count < history->free.size()) history->free[history->count++] = samples;
+	}];
+
+	if (t->low) {
+		// Keep the logical guest attachments for feedback, store actions and the ledger.
+		// The encoder owner may call EndPass while switching physical encoders.
+		const bool open = std::exchange(g_pass.open, false);
+		EndRenderPass();
+		if (!measure && t->issue) Sync::AskVertexWait();
+		active.encoder = BeginRenderPass(t->scene);
+		g_pass.open = open;
+		if (!active.encoder) {
+			g_pass.open = false;
+			Unsupported("dissolve: could not reopen scene");
+			return;
+		}
+		if (measure) {
+			[active.encoder setScissorRect:t->scissor];
+			t->low->Composite(active.encoder);
+		} else {
+			// Another draw arrived. Scratch contains no guest work. Replay the
+			// original at full size before the incoming draw changes any state.
+			active.serial = ++g_serial;
+			if (t->issue) t->issue(active.encoder, decision, t->instances, true);
+		}
+	}
+	if (decision.engaged) {
+		PSM_LOG("dissolve engaged f%llu p%llu trigger fragment %.3f ms instances %u -> %u lowres %u stride %u skip %u",
+		        static_cast<unsigned long long>(t->frame), static_cast<unsigned long long>(serial),
+		        decision.ms, t->instances, n, decision.divisor, decision.stride, Dissolve::Config().skip);
+	}
 }
 
 char LoadName(MTLLoadAction action) {
@@ -594,7 +776,7 @@ void ProveDead(const OpenPass& next, std::span<const void* const> sampled, bool 
 // end_open: the open pass is still open (NPS5_PSM_DEADRT); it ends with `why` once this pass is prepared, before
 // anything of it is marked or encoded. sampled: what the draw that begins it samples.
 bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReason::Targets,
-           std::span<const void* const> sampled = {}, bool sampled_complete = false) {
+           std::span<const void* const> sampled = {}, bool sampled_complete = false, double dissolve_ms = 0) {
 	OpenPass       open;
 	const uint64_t old_serial = end_open && g_pass.open ? g_pass.active.serial : 0;
 	const auto     end_old    = [&]() {
@@ -787,7 +969,11 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 		a.storeAction = MTLStoreActionStore;
 	}
 
-	id<MTLRenderCommandEncoder> encoder = BeginRenderPass(rp);
+	if (dissolve_ms > 0 && seen == nil && open.color[0].load == 'L' && open.depth.load == 'L' &&
+	    open.stencil.load != 'C') [[unlikely]] {
+		open.dissolve = TimeDissolve(rp, dissolve_ms);
+	}
+	id<MTLRenderCommandEncoder> encoder = open.dissolve ? BeginDissolve(*open.dissolve, rp, g_serial + 1) : BeginRenderPass(rp);
 	if (encoder == nil) {
 		return false;
 	}
@@ -807,7 +993,7 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 	active.layers          = pass.layers;
 	active.has_depth       = d.bound;
 	active.has_stencil     = d.bound && d.has_stencil;
-	g_pass                 = open;
+	g_pass                 = std::move(open);
 	g_counters.passes++;
 	if (pass.no_targets) {
 		g_counters.no_target_passes++;
@@ -857,12 +1043,34 @@ static_assert(static_cast<int>(EndReason::Count) == DeadRt::Reasons);
 
 } // namespace
 
+bool TimingDissolve() {
+	return g_pass.dissolve.has_value();
+}
+
+uint32_t DissolveDivisor() {
+	return g_pass.dissolve ? g_pass.dissolve->plan.divisor : 0;
+}
+
+void HoldDissolve(uint32_t instances, DissolveIssue issue, MTLScissorRect scissor) {
+	g_pass.dissolve->scissor = scissor;
+	g_pass.dissolve->instances = instances;
+	g_pass.dissolve->issue = issue;
+}
+
 const ActivePass& BeginOrContinue(const PassInfo& pass) {
+	return BeginOrContinue(pass, 0);
+}
+
+const ActivePass& BeginOrContinue(const PassInfo& pass, double dissolve_ms) {
 	CheckOwner("BeginOrContinue");
 	EndReason end_why = EndReason::Targets;
 	if (g_pass.open) {
 		EndReason& why = end_why;
 		if (CanContinue(pass, why)) {
+			if (g_pass.dissolve) [[unlikely]] {
+				FinishDissolve(g_pass.draws + 1);
+				if (!g_pass.active.encoder) return g_pass.active;
+			}
 			g_counters.continued++;
 			if (pass.no_targets) {
 				g_counters.no_target_draws++;
@@ -913,7 +1121,7 @@ const ActivePass& BeginOrContinue(const PassInfo& pass) {
 	}
 	const auto loaded = g_counters.load_bytes;
 	const bool begun  = Begin(predicted ? planned : pass, end_open, end_why, std::span(sampled_keys, sampled_count),
-	                          sampled_complete);
+	                          sampled_complete, predicted ? 0 : dissolve_ms);
 	if (again) {
 		g_counters.again[static_cast<int>(g_last_reason)]++;
 		g_counters.again_bytes += g_counters.load_bytes - loaded;
@@ -960,8 +1168,11 @@ void EndPass(EndReason reason) {
 	if (PassLog()) [[unlikely]] {
 		LogPass(kEndNames[static_cast<int>(reason)]);
 	}
-	StoreActions();
-	EndRenderPass();
+	if (g_pass.dissolve) [[unlikely]] FinishDissolve(g_pass.draws);
+	if (g_pass.active.encoder) {
+		StoreActions();
+		EndRenderPass();
+	}
 	SettlePrediction();
 	g_pass = {};
 }

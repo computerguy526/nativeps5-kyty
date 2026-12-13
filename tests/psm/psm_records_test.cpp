@@ -37,12 +37,21 @@ PSM_TEST(a_level_starts_behind_a_pause) {
 	constexpr auto Ms = uint64_t {1'000'000};
 	uint64_t       now = 5000 * Ms, frame = 100;
 	PSM_EQ(start.Draw(frame, now), 101u); // the first one
+	PSM_EQ(start.Gap(), 0u);
 	for (int i = 0; i < 400; i++) PSM_EQ(start.Draw(++frame, now += 33 * Ms), 101u);
-	PSM_EQ(start.Draw(frame, now += 249 * Ms), 101u);
-	PSM_EQ(start.Draw(++frame, now += 250 * Ms), frame + 1u); // a load
+	PSM_EQ(start.Gap(), 33 * Ms);
+	// A level's particles are away for a moment, or a frame takes long: no start (what a quarter of a second was taken for).
+	for (const uint64_t away: {250u, 700u, 1999u}) PSM_EQ(start.Draw(++frame, now += away * Ms), 101u);
+	PSM_EQ(start.Draw(++frame, now += 2000 * Ms), frame + 1u); // a load
+	PSM_EQ(start.Gap(), 2000 * Ms);
 	const auto started = frame + 1u;
 	PSM_EQ(start.Draw(++frame, now += 16 * Ms), started);
 	PSM_EQ(start.Draw(frame += 200, now += 5000 * Ms), frame + 1u); // none for long
+	// The pause is the caller's to say.
+	Start quick(250 * Ms);
+	PSM_EQ(quick.Draw(10, now), 11u);
+	PSM_EQ(quick.Draw(11, now += 249 * Ms), 11u);
+	PSM_EQ(quick.Draw(12, now += 250 * Ms), 13u);
 }
 
 PSM_TEST(a_record_is_known_after_eight_right_ones) {
@@ -183,6 +192,51 @@ PSM_TEST(records_are_forgotten_and_bounded_in_number) {
 	sites.Forget(101 + Sites::Remembered);
 	PSM_EQ(sites.Size(), size_t {1});
 	PSM_CHECK(sites.Find(0x1000) != nullptr && sites.Use(0x900000, true, 6, 400) != nullptr);
+}
+
+PSM_TEST(the_hold_word_is_bounded) {
+	PSM_CHECK(HoldFrames(nullptr) == HoldDefault);
+	PSM_CHECK(HoldFrames("") == HoldDefault);
+	PSM_CHECK(HoldFrames("abc") == HoldDefault);
+	PSM_CHECK(HoldFrames("60x") == HoldDefault);
+	PSM_CHECK(HoldFrames("0") == HoldDefault);
+	PSM_CHECK(HoldFrames("-5") == HoldDefault);
+	PSM_CHECK(HoldFrames("60") == 60);
+	PSM_CHECK(HoldFrames("1") == HoldLeast);   // never inside the window where every stall came (3-16 frames)
+	PSM_CHECK(HoldFrames("16") == HoldLeast);
+	PSM_CHECK(HoldFrames("5000") == HoldDefault); // never longer than before
+	PSM_CHECK(HoldFrames("300") == HoldDefault);
+}
+
+PSM_TEST(the_hold_reads_on_the_cpu_then_converts_then_lets_go) {
+	// Nothing started, no unknown counts: never held.
+	PSM_CHECK(!HoldAt(0, 0, 0, 300).waits);
+	PSM_CHECK(HoldAt(0, 0, 0, 300).converts);
+	PSM_CHECK(!HoldAt(5000, 0, 0, 60).waits);
+	// The default is what it was: held 300 frames, converting from the 290th.
+	const uint64_t start = 100; // frame 99 started (frame + 1)
+	for (uint64_t f = 99; f < 99 + 400; f++) {
+		const auto h     = HoldAt(f, 0, start, HoldDefault);
+		const auto since = f + 1u - start;
+		PSM_CHECK(h.waits == (since < 300));
+		PSM_CHECK(h.converts == (since >= 290));
+	}
+	// A shorter hold: the same shape, from its own end.
+	int waited = 0, converted_while_waiting = 0;
+	for (uint64_t f = 99; f < 99 + 400; f++) {
+		const auto h = HoldAt(f, 0, start, 60);
+		waited += h.waits ? 1 : 0;
+		converted_while_waiting += h.waits && h.converts ? 1 : 0;
+		PSM_CHECK(h.waits || h.converts); // a frame that does not wait always converts
+	}
+	PSM_CHECK(waited == 60);
+	PSM_CHECK(converted_while_waiting == static_cast<int>(HoldLead));
+	// The later of the two starts counts; unknown counts restart the hold.
+	PSM_CHECK(HoldAt(200, 150, 100, 60).waits);   // 51 frames since the counts
+	PSM_CHECK(!HoldAt(220, 150, 100, 60).waits);  // 71
+	PSM_CHECK(HoldAt(220, 200, 100, 60).waits);
+	// A start that is not yet (a later frame's): no hold, no wrap-around.
+	PSM_CHECK(!HoldAt(10, 0, 50, 60).waits);
 }
 
 PSM_TEST_MAIN()

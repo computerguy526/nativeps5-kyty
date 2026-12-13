@@ -4,6 +4,7 @@
 // psm: Metal render passes from PassInfo (psm_target.h): load/store actions, clears, pass merging.
 
 #include "graphics/psm/psm_deadrt.h"
+#include "graphics/psm/psm_dissolve.h"
 #include "graphics/psm/psm_target.h"
 
 #include <array>
@@ -63,6 +64,15 @@ struct ActivePass {
 // attachments of it (same texture, level, layer; the rest of the attachments stay bound with write
 // mask 0), otherwise a new pass. The reference is valid until the next call.
 const ActivePass& BeginOrContinue(const PassInfo& pass);
+// A matched first draw may request fragment timestamps. Hold only its final Metal draw
+// until a continuation (issue in full) or EndPass (one draw confirmed).
+const ActivePass& BeginOrContinue(const PassInfo& pass, double dissolve_ms);
+[[nodiscard]] bool TimingDissolve();
+#ifdef __OBJC__
+using DissolveIssue = void (*)(id<MTLRenderCommandEncoder>, const Dissolve::Decision&, uint32_t instances, bool rebind);
+[[nodiscard]] uint32_t DissolveDivisor();
+void HoldDissolve(uint32_t instances, DissolveIssue issue, MTLScissorRect scissor);
+#endif
 // The same in a pass of its own, with the draw's own targets only: the pipeline for the larger set is not
 // built yet, the one for this set is.
 const ActivePass& BeginApart(const PassInfo& pass);

@@ -20,6 +20,7 @@ static const bool g_env = [] {
 	const char* safe = std::getenv("NPS5_PSM_MESH_SAFE");
 	setenv("NPS5_PSM_MESH_SAFE", safe != nullptr && std::strcmp(safe, "0") == 0 ? "0" : "1", 1);
 	setenv("NPS5_PSM_GUARD_ON", "1", 1);
+	setenv("NPS5_PSM_MESH_START_MS", "250", 1); // (a level's start is two seconds without a mesh draw in a game; the cases here pause 400 ms)
 	setenv("NPS5_PSM_LABELS", "auto", 0);
 	return true;
 }();

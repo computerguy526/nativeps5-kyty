@@ -823,4 +823,25 @@ PSM_TEST(dispatches_in_order_see_each_other) {
 	for (uint32_t i = 0; i < 64; i++) PSM_EQ(*Word(8192 + i * 4u), 1220u + i);
 }
 
+// meshnow K5: a kernel expected at start and built only at its first use afterwards counts as a lazy build; one built at
+// start (before MarkBuiltinsReady) or not expected does not, nor does a lookup of one already built.
+PSM_TEST(lookup_after_init_compiles_nothing) {
+	if (PsmTest::Device() == nil) return;
+	NSString* const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	                       "kernel void k5_a(device uint* d [[buffer(0)]]) { d[0] = 1u; }\n"
+	                       "kernel void k5_b(device uint* d [[buffer(0)]]) { d[0] = 2u; }\n"
+	                       "kernel void k5_c(device uint* d [[buffer(0)]]) { d[0] = 3u; }\n";
+	const auto before = Psm::Compute::LazyBuiltinBuilds();
+	Psm::Compute::ExpectBuiltin("k5_a");
+	Psm::Compute::ExpectBuiltin("k5_b");
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_a", src, @"k5_a") != nil); // at start
+	Psm::Compute::MarkBuiltinsReady();
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_a", src, @"k5_a") != nil); // cached: nothing compiled
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before);
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_c", src, @"k5_c") != nil); // not expected at start
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before);
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_b", src, @"k5_b") != nil); // control: expected, left for its first use
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before + 1);
+}
+
 PSM_TEST_MAIN()

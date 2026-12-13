@@ -362,7 +362,8 @@ void TakeAgain() {
 } // namespace
 
 bool On() noexcept {
-	static const bool on = EnvBool("NPS5_PSM_MESH_SAFE", false) && !OnlyWatches() && EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3;
+	static const bool on = EnvBool("NPS5_PSM_MESH_SAFE", false) && !OnlyWatches() &&
+	                       (EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 3 || EnvInt("NPS5_PSM_NATIVE_MESH_INDIRECT", 0) == 4);
 	return on;
 }
 
@@ -377,6 +378,11 @@ void Init() {
 		PSM_LOG("records: NPS5_PSM_MESH_SAFE, counts that the GPU reads are %s",
 		        OnlyWatches() ? "watched: every draw is as without it" : "taken and bounded");
 	}
+}
+
+void Prebuild() {
+	Compute::ExpectBuiltin("psm_take_records");
+	(void)Compute::BuiltinPipeline("psm_take_records", Kernel, @"psm_take_records");
 }
 
 // Whether a record is bounded and its kernel (or it) known. The mutex is held.

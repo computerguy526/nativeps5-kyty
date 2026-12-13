@@ -36,6 +36,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace Libs::Graphics::Psm::Sync {
 
@@ -1518,13 +1519,35 @@ void Barrier(BarrierKind kind) {
 
 namespace Libs::Graphics::Psm::Compute {
 
+namespace {
+std::mutex                      g_builtin_mutex;
+std::vector<std::string>        g_expected_builtins; // (g_builtin_mutex)
+std::atomic<bool>               g_builtins_ready {false};
+std::atomic<uint64_t>           g_lazy_builds {0};
+} // namespace
+
+void ExpectBuiltin(const char* key) {
+	std::lock_guard lock(g_builtin_mutex);
+	g_expected_builtins.emplace_back(key);
+}
+void MarkBuiltinsReady() {
+	g_builtins_ready.store(true, std::memory_order_release);
+}
+uint64_t LazyBuiltinBuilds() {
+	return g_lazy_builds.load(std::memory_order_relaxed);
+}
+
 id<MTLComputePipelineState> BuiltinPipeline(const char* key, NSString* source, NSString* function) {
-	static std::mutex                                                   mutex;
 	static std::unordered_map<std::string, id<MTLComputePipelineState>> cache;
-	std::lock_guard                                                     lock(mutex);
+	std::lock_guard                                                     lock(g_builtin_mutex);
 	const auto it = cache.find(key);
 	if (it != cache.end()) {
 		return it->second;
+	}
+	if (g_builtins_ready.load(std::memory_order_acquire) &&
+	    std::find(g_expected_builtins.begin(), g_expected_builtins.end(), key) != g_expected_builtins.end()) {
+		g_lazy_builds.fetch_add(1, std::memory_order_relaxed);
+		PSM_LOG("driver kernel %s built at its first use, not at start (lazy build)", key);
 	}
 	NSError*        error   = nil;
 	id<MTLLibrary>  library = [Device() newLibraryWithSource:source options:nil error:&error];

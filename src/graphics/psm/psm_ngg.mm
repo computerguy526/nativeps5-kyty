@@ -216,6 +216,10 @@ void ConvertMeshRecord(const MeshIndirectInputs& in, const uint32_t record[5], u
 	    groups * instances > MaxTotalGroups || primitives > MaxPrimitives / instances) {
 		groups = instances = 0;
 	}
+	if (in.clamp_first != 0 && indexed &&
+	    (in.index_buffer_size == 0 || record[2] > in.index_buffer_size || count > in.index_buffer_size - record[2])) {
+		groups = instances = 0;
+	}
 	const uint64_t base    = uint64_t {in.index_base_lo} | (uint64_t {in.index_base_hi} << 32u);
 	const uint64_t address = indexed ? base + uint64_t {record[2]} * in.index_size : 0u;
 	out[0] = groups;
@@ -278,18 +282,23 @@ bool EncodeClampRecords(id<MTLBuffer> records, uint64_t offset, const ClampInput
 NSString* const MeshIndirectKernel = @R"(
 #include <metal_stdlib>
 using namespace metal;
-struct In { uint indexed, index_size, base_lo, base_hi, index_buffer_size, prim_size, prim_step, per_group; };
+struct In { uint indexed, index_size, base_lo, base_hi, index_buffer_size, prim_size, prim_step, per_group, clamp_first; };
 kernel void psm_mesh_indirect(device const uint* r [[buffer(0)]], device uint* o [[buffer(1)]],
                               constant In& in [[buffer(2)]]) {
   const bool indexed = in.indexed != 0u;
+  const uint first = r[2]; // (each word of the game's is read once)
   const uint count = indexed && in.index_buffer_size != 0u ? min(r[0], in.index_buffer_size) : r[0];
   const uint prims = count < in.prim_size ? 0u : (count - in.prim_size) / in.prim_step + 1u;
   uint groups = prims == 0u ? 0u : (prims - 1u) / in.per_group + 1u;
   uint instances = r[1];
   if (groups > 65535u || instances > 65535u || groups == 0u || instances == 0u ||
       groups * instances > 65536u || prims > 1048576u / instances) { groups = 0u; instances = 0u; }
+  if (in.clamp_first != 0u && indexed &&
+      (in.index_buffer_size == 0u || first > in.index_buffer_size || count > in.index_buffer_size - first)) {
+    groups = 0u; instances = 0u;
+  }
   const ulong base = ulong(in.base_lo) | (ulong(in.base_hi) << 32);
-  const ulong address = indexed ? base + ulong(r[2]) * ulong(in.index_size) : 0ul;
+  const ulong address = indexed ? base + ulong(first) * ulong(in.index_size) : 0ul;
   o[0] = groups; o[1] = instances; o[2] = 1u; o[3] = 0u;
   o[4] = count;
   o[5] = indexed ? r[3] : r[2];
@@ -315,6 +324,13 @@ bool EncodeMeshIndirect(id<MTLBuffer> record, uint64_t record_offset, const Mesh
 	[encoder setBytes:&in length:sizeof(in) atIndex:2];
 	[encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 	return true;
+}
+
+void PrebuildMeshKernels() {
+	Compute::ExpectBuiltin("psm_mesh_indirect");
+	Compute::ExpectBuiltin("psm_clamp_records");
+	(void)Compute::BuiltinPipeline("psm_mesh_indirect", MeshIndirectKernel, @"psm_mesh_indirect");
+	(void)Compute::BuiltinPipeline("psm_clamp_records", ClampRecordsKernel, @"psm_clamp_records");
 }
 
 void EncodeMesh(id<MTLRenderCommandEncoder> encoder, const ShaderMeshInputInfo& mesh,

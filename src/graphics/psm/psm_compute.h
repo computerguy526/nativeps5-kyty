@@ -119,6 +119,12 @@ void               NoteDrawTarget(uint64_t address);
 // function of psm's own built-in library source. `key` must be a static string.
 id<MTLComputePipelineState> BuiltinPipeline(const char* key, NSString* source, NSString* function);
 #endif
+// meshnow K5: the driver kernels a mode needs are built at start (MarkBuiltinsReady after them); one of those built later
+// (at its first use, on the GPU thread: an 818-ms frame in the psm8 playtest) counts as a lazy build. Keys that are
+// expected at start: ExpectBuiltin before MarkBuiltinsReady.
+void     ExpectBuiltin(const char* key);
+void     MarkBuiltinsReady();
+uint64_t LazyBuiltinBuilds();
 
 } // namespace Libs::Graphics::Psm::Compute
 

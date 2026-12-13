@@ -684,7 +684,7 @@ PipelineCounters GetPipelineCounters() {
 	c.requested  = s.requested.load(std::memory_order_relaxed);
 	c.ready      = s.ready.load(std::memory_order_relaxed);
 	c.failed     = s.failed.load(std::memory_order_relaxed);
-	c.pending    = c.requested - std::min(c.requested, c.ready + c.failed);
+	c.pending    = PendingOf(c.requested, c.ready, c.failed);
 	c.compile_ns   = s.compile_ns.load(std::memory_order_relaxed);
 	c.archive_hits = s.archive_hits.load(std::memory_order_relaxed);
 	{

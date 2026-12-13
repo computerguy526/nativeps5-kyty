@@ -111,6 +111,12 @@ id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fr
 // Tests: the next `builds` library builds fail as a lost compiler connection does.
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms);
 
+// Modules asked for and not built yet. A module may be built more than once (a second build to compare its text with the
+// one built ahead of it), so builds can outnumber requests: never below 0 (the totals line showed 2^64 - 57).
+[[nodiscard]] constexpr uint64_t PendingOf(uint64_t requested, uint64_t ready, uint64_t failed) {
+	return requested - (requested < ready + failed ? requested : ready + failed);
+}
+
 struct ShaderCounters {
 	uint64_t requested = 0, ready = 0, failed = 0, pending = 0, disk_hits = 0;
 	uint64_t convert_ns = 0, library_ns = 0;

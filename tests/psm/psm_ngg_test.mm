@@ -12,6 +12,10 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 namespace Libs::Graphics::Psm {
 void Unsupported(const char*) {}
 static id<MTLComputeCommandEncoder> g_encoder;
@@ -22,7 +26,12 @@ namespace Sync {
 void BeforeDispatch(id<MTLComputeCommandEncoder>, bool) {}
 } // namespace Sync
 namespace Compute {
-id<MTLComputePipelineState> BuiltinPipeline(const char*, NSString* source, NSString* function) {
+static std::vector<std::string> g_expected, g_built;
+void ExpectBuiltin(const char* key) {
+	g_expected.emplace_back(key);
+}
+id<MTLComputePipelineState> BuiltinPipeline(const char* key, NSString* source, NSString* function) {
+	g_built.emplace_back(key);
 	id<MTLDevice>  device  = PsmTest::Device();
 	NSError*       error   = nil;
 	id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
@@ -352,6 +361,103 @@ PSM_TEST(mesh_split_refuses) {
 	const auto fan = SplitMesh(Prospero::PrimitiveType::kTriFan, 1);
 	PSM_CHECK(SplitMeshDraw(fan, 2u + 70000u, 1, parts) == MeshSplit::Fan && parts.empty());
 	PSM_CHECK(SplitMeshDraw(list, 0xFFFFFFF0u, 60000, parts) == MeshSplit::TooMany && parts.empty());
+}
+
+// meshnow K1: mode 4's conversion keeps first + count inside the index buffer (the mesh shader reads its indices at
+// base + first x size). The old rule (clamp_first 0, kept for mode 3) is the negative control.
+PSM_TEST(first_plus_count_stays_in_the_index_buffer) {
+	auto           in        = Inputs(true); // 900 indices
+	const uint32_t record[5] = {6, 1, 900 - 2, 0, 0};
+	uint32_t       out[10] {};
+	ConvertMeshRecord(in, record, out); // old rule
+	const uint64_t base = uint64_t {in.index_base_lo} | (uint64_t {in.index_base_hi} << 32u);
+	const uint64_t past = base + uint64_t {in.index_buffer_size} * in.index_size;
+	const uint64_t end  = (uint64_t {out[8]} | (uint64_t {out[9]} << 32u)) + uint64_t {out[4]} * in.index_size;
+	PSM_CHECK(out[0] > 0 && end > past); // control: the old kernel reads past the buffer
+	in.clamp_first = 1;
+	ConvertMeshRecord(in, record, out);
+	PSM_EQ(out[0], 0u);
+	PSM_EQ(out[1], 0u);
+	const uint32_t inside[5] = {6, 1, 900 - 6, 0, 0}; // exactly to the end: drawn
+	ConvertMeshRecord(in, inside, out);
+	PSM_CHECK(out[0] > 0 && out[1] == 1);
+	const uint32_t huge_first[5] = {3, 1, 0xfffffffeu, 0, 0}; // first + count wraps 32 bits
+	ConvertMeshRecord(in, huge_first, out);
+	PSM_EQ(out[0], 0u);
+	in.indexed    = 0; // not indexed: no index buffer, nothing to clamp
+	in.index_size = 0;
+	ConvertMeshRecord(in, record, out);
+	PSM_CHECK(out[0] > 0);
+}
+
+PSM_TEST(an_indexed_record_without_a_buffer_size_is_not_eligible) {
+	auto in              = Inputs(true);
+	in.index_buffer_size = 0;
+	const uint32_t record[5] = {6, 1, 0, 0, 0};
+	uint32_t       out[10] {};
+	ConvertMeshRecord(in, record, out);
+	PSM_CHECK(out[0] > 0); // control: the old rule draws it, unbounded
+	in.clamp_first = 1;
+	ConvertMeshRecord(in, record, out);
+	PSM_EQ(out[0], 0u);
+}
+
+PSM_TEST(kernel_and_twin_agree) {
+	id<MTLDevice> device = PsmTest::Device();
+	if (device == nil) {
+		return;
+	}
+	constexpr uint32_t N = 10000;
+	uint32_t           seed = 0x2468aceu;
+	const auto         next = [&] {
+		seed = seed * 1664525u + 1013904223u;
+		return seed;
+	};
+	std::vector<uint32_t> records(N * 5);
+	std::vector<MeshIndirectInputs> inputs(N);
+	for (uint32_t i = 0; i < N; i++) {
+		auto& in                = inputs[i];
+		in.indexed              = next() & 1u;
+		in.index_size           = in.indexed != 0 ? (next() % 3 == 0 ? 4u : (next() & 1u) ? 2u : 1u) : 0u;
+		in.index_base_lo        = next();
+		in.index_base_hi        = next() & 0xffu;
+		in.index_buffer_size    = next() % 4 == 0 ? 0u : next() % 5000u;
+		in.primitive_size       = 3;
+		in.primitive_step       = (next() & 1u) ? 3u : 1u;
+		in.primitives_per_group = 1u + next() % 128u;
+		in.clamp_first          = next() % 8 == 0 ? 0u : 1u;
+		for (uint32_t w = 0; w < 5; w++) { // garbage, small and edge values
+			const uint32_t r = next();
+			records[i * 5 + w] = (r & 3u) == 0 ? next() : (r & 3u) == 1 ? next() % 70000u : (r & 3u) == 2 ? next() % 16u : in.index_buffer_size - (next() & 7u);
+		}
+	}
+	id<MTLBuffer> rec = [device newBufferWithBytes:records.data() length:records.size() * 4 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [device newBufferWithLength:uint64_t {N} * 64 options:MTLResourceStorageModeShared];
+	PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_encoder = [cb computeCommandEncoder];
+		for (uint32_t i = 0; i < N; i++) {
+			PSM_CHECK(EncodeMeshIndirect(rec, uint64_t {i} * 20, inputs[i], out, uint64_t {i} * 64));
+		}
+		[g_encoder endEncoding];
+		g_encoder = nil;
+	});
+	uint32_t differ = 0;
+	for (uint32_t i = 0; i < N; i++) {
+		uint32_t expected[10] {};
+		ConvertMeshRecord(inputs[i], records.data() + i * 5, expected);
+		differ += std::memcmp(static_cast<const uint8_t*>(out.contents) + uint64_t {i} * 64, expected, sizeof(expected)) != 0 ? 1u : 0u;
+	}
+	PSM_EQ(differ, 0u);
+}
+
+// meshnow K5: mode 4's kernels are asked for (and so built) at start, and expected there.
+PSM_TEST(mesh_kernels_are_built_at_start) {
+	Compute::g_expected.clear();
+	Compute::g_built.clear();
+	PrebuildMeshKernels();
+	const auto has = [](const std::vector<std::string>& v, const char* k) { return std::find(v.begin(), v.end(), k) != v.end(); };
+	PSM_CHECK(has(Compute::g_expected, "psm_mesh_indirect") && has(Compute::g_expected, "psm_clamp_records"));
+	PSM_CHECK(has(Compute::g_built, "psm_mesh_indirect") && has(Compute::g_built, "psm_clamp_records"));
 }
 
 PSM_TEST_MAIN()
