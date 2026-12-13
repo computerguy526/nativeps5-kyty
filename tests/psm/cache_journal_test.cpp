@@ -609,3 +609,43 @@ PSM_TEST(a_prebuilt_library_is_found_for_its_compiler_only) {
 }
 
 PSM_TEST_MAIN()
+
+// --- how much of a list the first draw waits for (HoldsList) ---
+
+PSM_TEST(a_list_this_mac_has_not_built_holds_the_first_draw) {
+	const Records none;
+	PSM_CHECK(HoldsList(false, false, false, none));
+	PSM_CHECK(HoldsList(false, false, true, none));
+}
+
+PSM_TEST(a_prepare_run_always_holds) {
+	Records named;
+	named.Add(Sh(1));
+	named.usage[Sh(1).Key()].levels = {"title"};
+	PSM_CHECK(HoldsList(true, true, false, named));
+	PSM_CHECK(HoldsList(true, true, true, named));
+}
+
+PSM_TEST(a_built_list_does_not_hold_without_the_warm_word) {
+	Records young; // what a prepare run leaves: a few records, no scene
+	for (const uint64_t n: {1, 2, 3}) young.Add(Sh(n));
+	young.Add(Pi(1, 2, 7));
+	PSM_CHECK(!HoldsList(true, false, false, young)); // negative control: the old rule
+}
+
+PSM_TEST(the_first_session_after_a_prepare_holds_with_the_warm_word) {
+	Records young;
+	for (const uint64_t n: {1, 2, 3}) young.Add(Sh(n));
+	young.Add(Pi(1, 2, 7));
+	PSM_CHECK(HoldsList(true, false, true, young));
+	PSM_CHECK(HoldsList(true, false, true, Records {})); // an empty journal too
+}
+
+PSM_TEST(a_journal_that_names_a_scene_does_not_hold_a_built_list) {
+	Records played;
+	for (const uint64_t n: {1, 2, 3}) played.Add(Sh(n));
+	played.Add(Pi(1, 2, 7));
+	played.usage[Pi(1, 2, 7).Key()].levels = {"ps_logo"};
+	PSM_CHECK(!HoldsList(true, false, true, played)); // its own records hold the start (WaitPrepared)
+	PSM_CHECK(HoldsList(false, false, true, played)); // but not a list this Mac has not built
+}

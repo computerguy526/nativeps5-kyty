@@ -289,6 +289,15 @@ PSM_TEST(play_is_one_word) {
 	PSM_CHECK(env["NPS5_PSM_FRAME_DONE"] == "1" && env["NPS5_PSM_FLIP_NOW"] == "1");
 	PSM_CHECK(env["NPS5_PSM_QUERY_BATCH"] == "1" && env["NPS5_PSM_QUERY_SKIP"] == "1");
 	PSM_CHECK(!env.contains("NPS5_PSM_BLOCK_VIEWS") && !env.contains("NPS5_PSM_PACING"));
+	// The title whose light cookies are blocks a kernel makes gets the block views; somebody's own "0" stays, and no
+	// other title gets them from it.
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA34056"}}) && env["NPS5_PSM_BLOCK_VIEWS"] == "2");
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA07631"}}) && env["NPS5_PSM_BLOCK_VIEWS"] == "1"); // (as before)
+	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA34056"}, {"NPS5_PSM_BLOCK_VIEWS", "0"}}) && env["NPS5_PSM_BLOCK_VIEWS"] == "0");
+	for (const char* other: {"PPSA21567", "PPSA01325", "PPSA19461", "PPSA28997"}) {
+		PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", other}}) && !env.contains("NPS5_PSM_BLOCK_VIEWS"));
+	}
+	PSM_CHECK(start({{"NPS5_TITLE_ID", "PPSA34056"}}) == false && !env.contains("NPS5_PSM_BLOCK_VIEWS")); // (not playing: nothing)
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_PSM_FRAME_DONE", "0"}}) && env["NPS5_PSM_FRAME_DONE"] == "0");
 	PSM_CHECK(!env.contains("NPS5_PSM_FLIP_NOW") && !env.contains("NPS5_PSM_QUERY_BATCH")); // (single titles only)
 	PSM_CHECK(start({{"NPS5_PSM_PLAY", "1"}, {"NPS5_TITLE_ID", "PPSA21567"}, {"NPS5_PSM_FLIP_NOW", "0"}}) && env["NPS5_PSM_FLIP_NOW"] == "0");
@@ -357,7 +366,7 @@ PSM_TEST(play_words_of_each_title) {
 	const Words spatial  = {{"NPS5_PSM_FLUSH_DRY", "150"}, {"KYTY_METALFX", "spatial"}, {"KYTY_METALFX_PASS", "67008a703cf06422:input"}, {"KYTY_METALFX_MAX_IN_W", "4096"}};
 	const Words virtual_textures = {{"NPS5_PSM_BLOCK_VIEWS", "1"}, {"KYTY_BACK_ADDRESS_BASES", "1"}, {"KYTY_BACK_ADDRESS_BASES_GFX", "1"}};
 	const Words heaps = {{"KYTY_DMA_PREFAULT_BASES_KB", "16384"}, {"KYTY_BDA_FAULT_NEIGHBOURS_KB", "4096"}, {"NPS5_PSM_CLEAR_OWN", "1"},
-	                     {"NPS5_PSM_NODE_CALL", "1"}};
+	                     {"NPS5_PSM_NODE_CALL", "1"}, {"NPS5_PSM_BLOCK_VIEWS", "2"}};
 	struct Title {
 		const char* id;
 		Words       own; // (the profile's words, MetalFX's among them, are the launcher's)

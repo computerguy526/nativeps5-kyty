@@ -558,6 +558,105 @@ PSM_TEST(a_kind_change_keeps_the_clear_its_memory_holds) {
 	Reset();
 }
 
+// presentfix 12-13, NPS5_PSM_META_LAST_WRITE: one title's start layout puts a 1920x1080 layer's DCC (0xc000 bytes) where
+// the other frame's depth has its HTILE (0x20000 bytes). Each frame of the layer: the frame heap is zero-filled (arms the
+// range, still typed HTILE, word 0), the game writes the layer's DCC clear code 0x40404040 over the first 0xc000 bytes
+// (under half of the HTILE: ignored), the layer is bound (HTILE -> DCC). With META_KIND_KEEP alone the zero fill's arm is
+// kept and the layer is cleared with word 0 = (0,0,0,0) instead of 0x40 = (0,0,0,1): the black frames.
+PSM_TEST(the_last_write_decides_a_range_that_changes_kind) {
+	const uint64_t A = 0x4091f50000ull, Heap = 0x4091ad0000ull;
+	SurfaceMeta    dcc {MetaKind::Dcc, A, 0xc000};
+	SurfaceMeta    htile {MetaKind::Htile, A, 0x20000};
+	bool           known = false;
+	uint32_t       word  = 0xffffffffu;
+	const auto     frame_of_the_layer = [&] {
+		RegisterMeta(htile, 1);                        // the depth of the frame before
+		NoteMetadataWrite(Heap, 0x540000, true, 0);    // the frame heap's zero fill
+		PSM_CHECK(MetaClearPending(htile, 0, 1));
+		NoteMetadataWrite(A, 0xc000, true, 0x40404040); // the layer's own DCC clear
+		PSM_CHECK(MetaClearPending(htile, 0, 1));      // (as an HTILE the range is as it was)
+		RegisterMeta(dcc, 1);                          // the layer is bound
+	};
+	SetMetaKindKeepForTest(1);
+	// The broken chain (word off): the clear the layer gets is the zero fill's.
+	Reset();
+	SetMetaLastWriteForTest(0);
+	frame_of_the_layer();
+	PSM_CHECK(TakeMetaClear(dcc, 0, 1, known, word));
+	PSM_EQ(word, 0u);
+	PSM_EQ(GetTargetCounters().meta_last_write, 0ull);
+	// Word on: the game's.
+	Reset();
+	SetMetaLastWriteForTest(1);
+	frame_of_the_layer();
+	PSM_CHECK(TakeMetaClear(dcc, 0, 1, known, word));
+	PSM_CHECK(known);
+	PSM_EQ(word, 0x40404040u);
+	PSM_EQ(GetTargetCounters().meta_last_write, 1ull);
+	PSM_CHECK(!MetaClearPending(dcc, 0, 1));
+	// ... and the next frame, the depth's turn (DCC -> HTILE with the game's whole HTILE clear), is as before.
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	RegisterMeta(htile, 1);
+	PSM_CHECK(TakeMetaClear(htile, 0, 1, known, word));
+	PSM_EQ(word, 0u);
+	// ... and the layer's frame again, many times over: its own word every time.
+	for (int i = 0; i < 4; i++) {
+		frame_of_the_layer();
+		PSM_CHECK(TakeMetaClear(dcc, 0, 1, known, word));
+		PSM_EQ(word, 0x40404040u);
+		NoteMetadataWrite(A, 0x20000, true, 0);
+		RegisterMeta(htile, 1);
+		PSM_CHECK(TakeMetaClear(htile, 0, 1, known, word));
+	}
+	// Word on without META_KIND_KEEP: the same (the write arms the new layout by itself).
+	Reset();
+	SetMetaKindKeepForTest(0);
+	frame_of_the_layer();
+	PSM_CHECK(TakeMetaClear(dcc, 0, 1, known, word));
+	PSM_EQ(word, 0x40404040u);
+	SetMetaKindKeepForTest(1);
+	// Negative control: the partial write's word is no DCC clear code: the stale arm is not kept, nothing is armed.
+	Reset();
+	RegisterMeta(htile, 1);
+	NoteMetadataWrite(Heap, 0x540000, true, 0);
+	NoteMetadataWrite(A, 0xc000, true, 0x01010101);
+	RegisterMeta(dcc, 1);
+	PSM_CHECK(!MetaClearPending(dcc, 0, 1));
+	// Negative control: the partial write does not cover the new layout either (a few bytes): nothing is armed.
+	Reset();
+	RegisterMeta(htile, 1);
+	NoteMetadataWrite(Heap, 0x540000, true, 0);
+	NoteMetadataWrite(A, 0x1000, true, 0x40404040);
+	RegisterMeta(dcc, 1);
+	PSM_CHECK(!MetaClearPending(dcc, 0, 1));
+	// Negative control: a whole write after the partial one is the newest: META_KIND_KEEP's rule, its word.
+	Reset();
+	RegisterMeta(htile, 1);
+	NoteMetadataWrite(A, 0xc000, true, 0x40404040);
+	NoteMetadataWrite(Heap, 0x540000, true, 0);
+	RegisterMeta(dcc, 1);
+	PSM_CHECK(TakeMetaClear(dcc, 0, 1, known, word));
+	PSM_EQ(word, 0u);
+	// Negative control: the kind does not change: a partial write changes nothing (as with the word off).
+	Reset();
+	RegisterMeta(htile, 1);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	NoteMetadataWrite(A, 0xc000, true, 0x40404040);
+	RegisterMeta(htile, 1);
+	PSM_CHECK(TakeMetaClear(htile, 0, 1, known, word));
+	PSM_EQ(word, 0u);
+	// Negative control: no partial write at all: META_KIND_KEEP as before (the existing test's cases).
+	Reset();
+	RegisterMeta(dcc, 1);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	RegisterMeta(htile, 1);
+	PSM_CHECK(MetaClearPending(htile, 0, 1));
+	PSM_EQ(GetTargetCounters().meta_last_write, 0ull);
+	SetMetaKindKeepForTest(-1);
+	SetMetaLastWriteForTest(-1);
+	Reset();
+}
+
 // --- passes --------------------------------------------------------------------------------------
 
 // psm_metarules.h wired into g_meta (rayflick 12-13): NPS5_PSM_META_SIZE_RULE and _META_DROP_COVERED, each off = today.

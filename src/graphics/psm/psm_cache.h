@@ -154,6 +154,12 @@ private:
 [[nodiscard]] std::string FirstScene(const Records& records);
 // Whether a record was used in that scene, or nobody knows where.
 [[nodiscard]] bool UsedIn(const Records& records, const Records::Item& item, const std::string& scene);
+// Whether the first draw waits for a list's items (psm_cache_prepare.mm; NPS5_PSM_PREPARE_HOLD says how much of it): in a
+// prepare run, while this Mac has not built the whole list once (prepared false), and, with warm_hold
+// (NPS5_PSM_PREPARE_WARM_HOLD=1), in the first session after a prepare run too: the journal names no scene yet, so nothing
+// the game draws first is the journal's. Metal's cache has every result then, so that wait is the seconds of loading them;
+// without it the game's first frames build them live.
+[[nodiscard]] bool HoldsList(bool prepared, bool prepare_run, bool warm_hold, const Records& journal);
 
 // --- diagnostics ---------------------------------------------------------------------------------
 
