@@ -14,6 +14,8 @@
 //                                 it all once: "all" (default), "scene" (the scene the game starts in; all of a
 //                                 list that names none) or "none"; the rest is built beside the game, what the
 //                                 scene it enters needs before the rest
+//   NPS5_PSM_PREPARE_WARM_HOLD=1  the same wait in the first session after a prepare run (the list is built on this Mac,
+//                                 the journal names no scene yet): seconds, from Metal's cache; default 0: none
 //   NPS5_PSM_PREPARE_SCENES=a,b   these count as the scene it starts in
 //   KYTY_PIPELINE_LIST_PREPARE=1  a prepare run: everything is built, then the process ends (exit code 0)
 //   NPS5_PSM_DIAG_LIVE_KEYS=1     names every live build's nearest record and what differs

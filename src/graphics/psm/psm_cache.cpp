@@ -601,6 +601,10 @@ bool UsedIn(const Records& records, const Records::Item& item, const std::string
 	return usage == nullptr || usage->levels.empty() || std::ranges::find(usage->levels, scene) != usage->levels.end();
 }
 
+bool HoldsList(bool prepared, bool prepare_run, bool warm_hold, const Records& journal) {
+	return prepare_run || !prepared || (warm_hold && FirstScene(journal).empty());
+}
+
 // --- diagnostics ---------------------------------------------------------------------------------
 
 std::string ExplainMiss(const ShaderRecord& live, const Records& known) {

@@ -808,7 +808,11 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 				auto       items = ListItems();
 				const bool whole = !state.list.records.order.empty() && state.list.pending == 0;
 				const auto text  = whole ? PreparedText(state.list.records) : std::string();
-				const auto rest  = Waited(items, !text.empty() && IsPrepared(text) && !PrepareRun() ? Hold::None : hold);
+				const bool held  = HoldsList(!text.empty() && IsPrepared(text), PrepareRun(), Env("NPS5_PSM_PREPARE_WARM_HOLD", 0) != 0, state.records);
+				const auto rest  = Waited(items, held ? hold : Hold::None);
+				if (held && !text.empty() && IsPrepared(text) && !PrepareRun()) {
+					std::fprintf(stderr, "[psm] cache: list built on this Mac, but the journal names no scene yet (first session): the first draw waits for it (NPS5_PSM_PREPARE_WARM_HOLD)\n");
+				}
 				state.prepared   = text;
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
 				Add(state.list.records, {rest, items.end()}, Tier::Listed);
