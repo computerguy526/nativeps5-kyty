@@ -293,6 +293,47 @@ PSM_TEST(build_exported_slots) {
 	PSM_CHECK(p.color_mask == 0 && p.depth.bound && !p.Empty() && p.width == 2048u);
 }
 
+// NPS5_PSM_TARGET_LIMITS: a slice max beyond Metal's array limit (a game run asked 6212 slices of a 2D colour target
+// and Metal aborted) makes a one-slice target with the word; without it the pass still asks 6212 (old behaviour).
+PSM_TEST(a_slice_max_beyond_the_array_limit_makes_a_one_slice_target) {
+	for (int on: {0, 1}) {
+		SetTargetLimitsForTest(on);
+		HW::Context hw;
+		auto        rt = Color(0x100000, 1440, 810);
+		rt.view.base_array_slice_index = 0;
+		rt.view.last_array_slice_index = 6211;
+		Set(hw, 0, rt);
+		auto z = Depth(0x1000000, 1440, 810);
+		z.depth_view.slice_start = 0;
+		z.depth_view.slice_max   = 6211;
+		hw.SetDepthRenderTarget(z);
+		DepthOn(hw, true);
+		Masks(hw, 0xf);
+		const auto p = BuildPass(hw);
+		PSM_CHECK(p.color[0].bound && p.depth.bound);
+		PSM_EQ(p.color[0].surface.layers, on ? 1u : 6212u);
+		PSM_EQ(p.color[0].layer_count, on ? 1u : 6212u);
+		PSM_EQ(p.depth.surface.layers, on ? 1u : 6212u);
+		PSM_EQ(p.depth.layer_count, on ? 1u : 6212u);
+		// Negative control: a real array within the limit keeps its slices with the word.
+		rt.view.last_array_slice_index = 5;
+		Set(hw, 0, rt);
+		z.depth_view.slice_max = 5;
+		hw.SetDepthRenderTarget(z);
+		const auto q = BuildPass(hw);
+		PSM_EQ(q.color[0].surface.layers, 6u);
+		PSM_EQ(q.color[0].layer_count, 6u);
+		PSM_EQ(q.depth.surface.layers, 6u);
+		// A first slice beyond the limit: refused with the word.
+		rt.view.base_array_slice_index = 3000;
+		rt.view.last_array_slice_index = 6211;
+		Set(hw, 0, rt);
+		const auto r = BuildPass(hw);
+		PSM_CHECK(r.color[0].bound == (on == 0));
+	}
+	SetTargetLimitsForTest(-1);
+}
+
 PSM_TEST(build_depth_only) {
 	HW::Context hw;
 	hw.SetDepthRenderTarget(Depth(0x1000000, 2048, 2048));

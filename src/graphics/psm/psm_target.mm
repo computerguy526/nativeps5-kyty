@@ -23,6 +23,7 @@
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_texture_limits.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,33 @@
 #include <map>
 
 namespace Libs::Graphics::Psm {
+
+// NPS5_PSM_TARGET_LIMITS (psm_texture_limits.h, default off): a target's slice max beyond Metal's array limit is
+// clamped to it; a texture descriptor still over a limit is refused instead of aborting the process.
+static std::atomic<int> g_target_limits {-1};
+bool TargetLimits() {
+	int on = g_target_limits.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_TARGET_LIMITS", false) ? 1 : 0;
+		g_target_limits.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetTargetLimitsForTest(int on) noexcept {
+	g_target_limits.store(on, std::memory_order_relaxed);
+}
+static std::atomic<uint32_t> g_target_limit_notes {0};
+void NoteTargetLimit(uint64_t address, const char* what, uint32_t asked, uint32_t kept) {
+	if (g_target_limit_notes.fetch_add(1, std::memory_order_relaxed) < 16) {
+		PSM_LOG("target limit #%u: %s target 0x%llx slice max %u -> %u (Metal array limit %u)",
+		        g_target_limit_notes.load(std::memory_order_relaxed), what, (unsigned long long)address, asked, kept,
+		        TextureLimits::MaxLayers);
+	}
+}
+uint32_t TargetLimitNotesForTest() noexcept {
+	return g_target_limit_notes.load(std::memory_order_relaxed);
+}
+
 
 namespace {
 
@@ -91,6 +119,13 @@ bool BuildColor(const HW::RenderTarget& rt, uint32_t mask, ColorAttachment& out,
 	uint32_t       last   = rt.view.last_array_slice_index;
 	if (volume) {
 		last = std::min(last, std::max(depth >> mip, 1u) - 1u);
+	} else if (last >= TextureLimits::MaxLayers && TargetLimits()) {
+		const uint32_t asked = last;
+		if (!TextureLimits::ClampTargetSlices(rt.view.base_array_slice_index, last)) {
+			why = "target: colour layers";
+			return false;
+		}
+		NoteTargetLimit(rt.base.addr, "colour", asked, last);
 	}
 	const uint32_t first = std::min(rt.view.base_array_slice_index, last);
 
@@ -200,6 +235,14 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 		why = "target: depth state";
 		return false;
 	}
+	uint32_t slice_max = z.depth_view.slice_max;
+	if (slice_max >= TextureLimits::MaxLayers && TargetLimits()) {
+		if (!TextureLimits::ClampTargetSlices(z.depth_view.slice_start, slice_max)) {
+			why = "target: depth layers";
+			return false;
+		}
+		NoteTargetLimit(address, "depth", z.depth_view.slice_max, slice_max);
+	}
 	const auto mip  = z.depth_view.current_mip_level;
 	auto&      s    = out.surface;
 	s.address       = address;
@@ -207,7 +250,7 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 	s.tile          = Prospero::TileMode::kDepth;
 	s.width         = std::max((uint32_t {z.size.x_max} + 1u) >> mip, 1u);
 	s.height        = std::max((uint32_t {z.size.y_max} + 1u) >> mip, 1u);
-	s.layers        = z.depth_view.slice_max + 1u;
+	s.layers        = slice_max + 1u;
 	s.samples       = samples;
 	s.is_depth      = true;
 	if (s.width > 16384 || s.height > 16384) {
@@ -218,7 +261,7 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 	out.pixel_format      = z16 ? PixelDepth16Unorm : PixelDepth32Float;
 	out.bytes_per_element = z16 ? 2 : 4;
 	out.base_layer        = z.depth_view.slice_start;
-	out.layer_count       = z.depth_view.slice_max - z.depth_view.slice_start + 1u;
+	out.layer_count       = slice_max - z.depth_view.slice_start + 1u;
 	out.has_stencil =
 	    z.stencil_info.format == Prospero::StencilFormat::k8UInt && stencil_address != 0;
 	if (out.has_stencil) {
