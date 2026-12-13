@@ -193,6 +193,7 @@ struct Stats {
 // "mem win 40/640MB up 12.3MB ..." of the difference to the previous call divided by `frames`.
 int FormatStats(char* out, int size, uint32_t frames);
 int FormatWatchStats(char* out, int size, uint32_t frames); // the write watch by reason
+int FormatCensus(char* out, int size); // NPS5_PSM_CENSUS: the mapped game memory and the windows, one line
 
 // At a flip: releases what completed ticks used last, scans the BDA fault bitmap and lets go of
 // windows nothing resolved for NPS5_PSM_RESIDENT_FRAMES flips (default 120, 0: never; with

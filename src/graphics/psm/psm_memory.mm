@@ -2327,6 +2327,65 @@ void FrameEnd() {
 	PremapMaybeSave();
 }
 
+// NPS5_PSM_CENSUS (psm_texture.mm): the game memory the GPU can reach (mapped ranges), how much of it has pages (touched by anyone,
+// CPU or GPU) or is compressed, the same for the part under windows, the windows by last use, and our own upload buffers.
+int FormatCensus(char* out, int size) {
+	std::vector<std::pair<uint64_t, uint64_t>> runs, wins;
+	uint64_t win_age[3] {}, win_count[3] {}; // used in 16 flips, 16-119, 120+
+	uint64_t retired = 0;
+	{
+		const Guard lock(g_runs_lock);
+		runs.assign(g_runs.begin(), g_runs.end());
+	}
+	{
+		const Guard lock(g_win_lock);
+		for (const auto& [base, w]: g_windows) {
+			wins.emplace_back(w->base, w->end);
+			const uint64_t age = g_frame - w->used;
+			const int      i   = age < 16 ? 0 : age < 120 ? 1 : 2;
+			win_age[i] += w->end - w->base;
+			win_count[i]++;
+		}
+		for (const auto* w: g_retired) retired += w->end - w->base;
+	}
+	const auto count = [](const std::vector<std::pair<uint64_t, uint64_t>>& list, uint64_t& present, uint64_t& out_pages) {
+		static std::vector<int> disp;
+		uint64_t                total = 0;
+		for (const auto& [lo, hi]: list) {
+			total += hi - lo;
+			for (uint64_t at = lo & ~(HostPage - 1); at < hi;) {
+				const uint64_t      stop  = std::min(hi, at + (uint64_t {64} << 20u));
+				mach_vm_size_t      pages = (stop - at + HostPage - 1) / HostPage;
+				disp.assign(pages, 0);
+				if (mach_vm_page_range_query(mach_task_self(), mach_vm_address_t(Guest::Ptr<void>(at)), pages * HostPage,
+				                             reinterpret_cast<mach_vm_address_t>(disp.data()), &pages) == KERN_SUCCESS) {
+					for (mach_vm_size_t i = 0; i < pages; i++) {
+						present   += (disp[i] & VM_PAGE_QUERY_PAGE_PRESENT) != 0 ? 1 : 0;
+						out_pages += (disp[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0 ? 1 : 0;
+					}
+				}
+				at = stop;
+			}
+		}
+		return total;
+	};
+	uint64_t       run_present = 0, run_out = 0, win_present = 0, win_out = 0;
+	const uint64_t run_bytes = count(runs, run_present, run_out);
+	const uint64_t win_bytes = count(wins, win_present, win_out);
+	uint64_t       ring_free = 0, ring_busy = 0;
+	for (const auto& c: g_free) ring_free += c.size;
+	for (const auto& c: g_busy) ring_busy += c.size;
+	const double mb = 1048576.0, page = double(HostPage) / mb;
+	return std::snprintf(out, size_t(size),
+	                     "game memory mapped for the GPU %.0f MB in %zu ranges: pages present %.0f MB, compressed %.0f MB | under windows %.0f MB in %zu: "
+	                     "present %.0f compressed %.0f; windows used in 16 flips %llu (%.0f MB) 16-119 %llu (%.0f) 120+ %llu (%.0f) leaving %.0f MB | "
+	                     "upload ring free %.0f busy %.0f open %.0f MB | residents %zu",
+	                     double(run_bytes) / mb, runs.size(), double(run_present) * page, double(run_out) * page, double(win_bytes) / mb, wins.size(),
+	                     double(win_present) * page, double(win_out) * page, (unsigned long long)win_count[0], double(win_age[0]) / mb,
+	                     (unsigned long long)win_count[1], double(win_age[1]) / mb, (unsigned long long)win_count[2], double(win_age[2]) / mb,
+	                     double(retired) / mb, double(ring_free) / mb, double(ring_busy) / mb, double(g_chunk.size) / mb, g_resident.size());
+}
+
 Stats GetStats() noexcept {
 	Stats s;
 #define PSM_COPY(name) s.name = g_stats.name.load(std::memory_order_relaxed)

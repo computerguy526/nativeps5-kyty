@@ -65,7 +65,7 @@ bool TargetLimits() { // NPS5_PSM_TARGET_LIMITS (psm_target.mm): off here
 }
 namespace {
 constexpr uint64_t        GuestBase = 0x40000000ull;
-constexpr uint64_t        GuestSize = 64ull << 20u;
+constexpr uint64_t        GuestSize = 96ull << 20u;
 id<MTLBuffer>             g_guest;
 id<MTLCommandBuffer>      g_cb;
 id<MTLBlitCommandEncoder> g_blit;
@@ -161,6 +161,7 @@ void PageVersions(uint64_t address, uint64_t size, std::vector<uint64_t>& out) n
 	out.clear();
 	for (uint64_t page = address >> 14u; page <= (address + size - 1) >> 14u; page++) out.push_back(g_page_stores[page]);
 }
+int      FormatCensus(char*, int) { return 0; }
 uint64_t Epoch() noexcept { return g_epoch; }
 uint64_t g_map_generation = 1;
 uint64_t MapGeneration() noexcept { return g_map_generation; }
@@ -1070,6 +1071,152 @@ PSM_TEST(rewritten_targets_leave) {
 	bool fresh = false;
 	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh); // its next use is like its first
 	TextureTargetRewrittenForTest(false);
+	PSM_CHECK(Submit());
+}
+
+// NPS5_PSM_TARGET_REACHED: a transient heap put another image ACROSS an idle target (over a part of it and on past its end):
+// with the word the idle one leaves although not all of its memory was drawn over, and its next use is like its first.
+// Negative controls: off, nothing leaves; an image drawn INSIDE a target (a smaller one at its address) does not take it;
+// the newer image itself stays; a target that is still used stays.
+PSM_TEST(reached_targets_leave) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc a;
+	a.address = GuestBase + 0x4800000;
+	a.format  = BufferFormat::k8_8_8_8UNorm;
+	a.width = a.height = 1024; // 4 MiB
+	SurfaceDesc across = a;    // from its middle to 2 MiB past its end
+	across.address += 0x200000;
+	SurfaceDesc inner = a; // inside `kept`
+	SurfaceDesc kept  = a;
+	kept.address      = GuestBase + 0x5000000;
+	inner.address     = kept.address;
+	inner.height      = 512;
+	inner.format      = BufferFormat::k16_16Float;
+	SurfaceDesc used = a; // reached, but used every frame
+	used.address     = GuestBase + 0x5800000;
+	SurfaceDesc over = across;
+	over.address     = used.address + 0x200000;
+	const auto draw = [](const SurfaceDesc& d) {
+		(void)AcquireTarget(d);
+		MarkTargetWritten(d.address);
+	};
+	const auto wait = [&](bool touch) {
+		const auto before = GetTextureStats().dropped_targets;
+		for (int frame = 0; frame < 144; frame++) {
+			if (touch) {
+				(void)AcquireTarget(used);
+			}
+			TextureFrameEnd();
+			usleep(12000);
+		}
+		return GetTextureStats().dropped_targets - before;
+	};
+	draw(a);
+	draw(kept);
+	draw(used);
+	draw(across);
+	draw(inner);
+	draw(over);
+	PSM_CHECK(Submit());
+	TextureTargetReachedForTest(false);
+	const auto reached = GetTextureStats().dropped_reached;
+	(void)wait(true); // (those of the cases before)
+	PSM_EQ(wait(true), uint64_t {0}); // off: half of `a` is still its own, it stays
+	PSM_CHECK(FindSurface(a.address) != nil);
+	TextureTargetReachedForTest(true);
+	PSM_EQ(wait(true), uint64_t {1}); // `a` only
+	PSM_EQ(GetTextureStats().dropped_reached - reached, uint64_t {1});
+	PSM_CHECK(FindSurface(a.address) == nil);
+	PSM_CHECK(FindSurface(across.address) != nil && FindSurface(kept.address) != nil && FindSurface(used.address) != nil);
+	bool fresh = true;
+	PSM_CHECK(AcquireTarget(kept, &fresh) != nil && !fresh); // its texels are still its own
+	PSM_CHECK(AcquireTarget(used, &fresh) != nil && !fresh);
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh); // its next use is like its first
+	MarkTargetWritten(a.address);
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && !fresh);
+	// `a` is now the newest over that memory: `across` is the one reached from outside. `used`, no longer touched, leaves too.
+	PSM_CHECK(Submit());
+	PSM_EQ(wait(false), uint64_t {2});
+	PSM_CHECK(FindSurface(a.address) != nil && FindSurface(used.address) == nil);
+	TextureTargetReachedForTest(false);
+	PSM_CHECK(Submit());
+}
+
+// NPS5_PSM_TARGET_IDLE_FRAMES: a dead target (all of its memory drawn over by newer ones) leaves by frames, not by time:
+// after 8 unused frames with no wait at all. Negative controls: off, nothing leaves in 64 frames without time passing; at 4
+// frames it is still there; a target that is used each frame stays; one that is not dead stays. What left counts when it is
+// drawn again or asked for by a T# again (the in-game proof counters).
+PSM_TEST(dead_targets_leave_after_frames) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	SurfaceDesc a;
+	a.address = GuestBase + 0x4000000;
+	a.format  = BufferFormat::k8_8_8_8UNorm;
+	a.width = a.height = 512; // 1 MiB
+	SurfaceDesc cover = a;    // over all of it and more
+	cover.width = cover.height = 1024;
+	SurfaceDesc b = a; // dead too, but used every frame
+	b.address     = GuestBase + 0x4400000;
+	SurfaceDesc cover_b = cover;
+	cover_b.address     = b.address;
+	SurfaceDesc alive = a; // nothing over it
+	alive.address     = GuestBase + 0x5400000;
+	const auto draw = [](const SurfaceDesc& d) {
+		(void)AcquireTarget(d);
+		MarkTargetWritten(d.address);
+	};
+	const auto frames = [&](int n) {
+		const auto before = GetTextureStats().dropped_targets;
+		for (int frame = 0; frame < n; frame++) {
+			(void)AcquireTarget(b);
+			TextureFrameEnd();
+		}
+		return GetTextureStats().dropped_targets - before;
+	};
+	for (int i = 0; i < 160; i++) { // (those of the cases before leave by time)
+		TextureFrameEnd();
+		usleep(12000);
+	}
+	draw(a);
+	draw(b);
+	draw(alive);
+	draw(cover);
+	draw(cover_b);
+	PSM_CHECK(Submit());
+	const auto held = GetTextureStats().texture_bytes;
+	PSM_EQ(frames(64), uint64_t {0}); // off: no time has passed, nothing leaves
+	PSM_CHECK(GetTextureStats().texture_bytes == held);
+	draw(a); // (its use is now)
+	draw(cover);
+	TextureTargetIdleFramesForTest(8);
+	PSM_EQ(frames(4), uint64_t {0});
+	PSM_EQ(frames(12), uint64_t {1}); // `a` only: `b` is used, `alive` and the covers are not dead
+	PSM_CHECK(GetTextureStats().texture_bytes + (1u << 20u) <= held);
+	bool fresh = false;
+	PSM_CHECK(AcquireTarget(alive, &fresh) != nil && !fresh);
+	PSM_CHECK(AcquireTarget(b, &fresh) != nil); // (ResolveAlias: fresh, as without the word)
+	PSM_CHECK(AcquireTarget(cover, &fresh) != nil && !fresh);
+	// what left is counted when it comes back: asked for by a T#, then drawn
+	const auto before = GetTextureStats();
+	ViewUse    sampled;
+	sampled.identity = true;
+	const auto t     = Tsharp(a.address, a.format, a.width, a.height, TileMode::kRenderTarget);
+	(void)GetTexture(t.w, sampled);
+	PSM_EQ(GetTextureStats().drop_sampled[0] - before.drop_sampled[0], uint64_t {1});
+	(void)GetTexture(t.w, sampled);
+	PSM_EQ(GetTextureStats().drop_sampled[0] - before.drop_sampled[0], uint64_t {1}); // once
+	draw(a); // (asked for already: not counted as drawn again)
+	PSM_EQ(GetTextureStats().drop_redrawn[0] - before.drop_redrawn[0], uint64_t {0});
+	draw(cover);
+	PSM_EQ(frames(16), uint64_t {1}); // `a` again
+	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh);
+	PSM_EQ(GetTextureStats().drop_redrawn[0] - before.drop_redrawn[0], uint64_t {1});
+	TextureTargetIdleFramesForTest(0);
 	PSM_CHECK(Submit());
 }
 

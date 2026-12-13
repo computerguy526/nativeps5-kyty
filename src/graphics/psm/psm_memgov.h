@@ -85,6 +85,21 @@ struct Limits {
 	return true;
 }
 
+// NPS5_PSM_TARGET_REACHED: does the image [other, +other_size), drawn later, take a part of [base, +size) away from the image
+// there? Yes when the two share more than a slack (64 KiB, and a sixteenth of the smaller one: sizes are computed with padding,
+// neighbours in a heap may seem to touch) and the later one also has that much outside: it is another image placed across
+// this one, not one of its levels, slices or a smaller extent at its address (those lie inside it).
+[[nodiscard]] constexpr bool ReachedFromOutside(uint64_t base, uint64_t size, uint64_t other, uint64_t other_size) noexcept {
+	if (size == 0 || other_size == 0 || other >= base + size || base >= other + other_size) {
+		return false;
+	}
+	const uint64_t lo = std::max(base, other), hi = std::min(base + size, other + other_size);
+	const uint64_t slack   = std::max<uint64_t>(65536, std::min(size, other_size) / 16);
+	const uint64_t shared  = hi - lo;
+	const uint64_t outside = other_size - shared;
+	return shared > slack && outside > slack;
+}
+
 // A one-shot flush (the governor just activated): everything idle for this long goes now.
 constexpr uint64_t FlushIdleNs = 1'000'000'000u;
 

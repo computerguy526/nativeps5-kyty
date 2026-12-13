@@ -112,6 +112,35 @@ PSM_TEST(ranges_cover_bytes_once) {
 	PSM_CHECK(CoveredBytes(100, 200, outside) == 0);
 }
 
+// NPS5_PSM_TARGET_REACHED: a later image across a part of this one takes its memory; one inside it, one next to it and one
+// that only seems to touch it through padding do not.
+PSM_TEST(reached_from_outside_only_by_an_image_across_it) {
+	constexpr uint64_t B = 0x10000000, S = 8 * MiB;
+	// across its second half and on: yes; across its start from below: yes
+	PSM_CHECK(ReachedFromOutside(B, S, B + 4 * MiB, 8 * MiB));
+	PSM_CHECK(ReachedFromOutside(B, S, B - 6 * MiB, 8 * MiB));
+	// all of it and more (the old rule's case) is also a yes
+	PSM_CHECK(ReachedFromOutside(B, S, B - MiB, 16 * MiB));
+	// negative controls: inside it (a level, a slice, a smaller extent at its address), the same range, next to it, far away
+	PSM_CHECK(!ReachedFromOutside(B, S, B, 2 * MiB));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + 6 * MiB, 2 * MiB));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + 3 * MiB, MiB));
+	PSM_CHECK(!ReachedFromOutside(B, S, B, S));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + S, 8 * MiB));
+	PSM_CHECK(!ReachedFromOutside(B, S, B - 8 * MiB, 8 * MiB));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + 64 * MiB, 8 * MiB));
+	// padding: a neighbour whose computed size laps 64 KiB (or a sixteenth of the smaller) into it, or an inner image that
+	// sticks that little out of its end
+	PSM_CHECK(!ReachedFromOutside(B, S, B - 8 * MiB, 8 * MiB + 65536));
+	PSM_CHECK(!ReachedFromOutside(B, S, B - 8 * MiB, 8 * MiB + S / 16));
+	PSM_CHECK(ReachedFromOutside(B, S, B - 8 * MiB, 8 * MiB + S / 16 + 1));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + 6 * MiB, 2 * MiB + 65536));
+	PSM_CHECK(!ReachedFromOutside(B, S, B + 4 * MiB, 4 * MiB + 4 * MiB / 16));
+	PSM_CHECK(ReachedFromOutside(B, S, B + 4 * MiB, 4 * MiB + 4 * MiB / 15 + 2));
+	// nothing
+	PSM_CHECK(!ReachedFromOutside(B, 0, B, S) && !ReachedFromOutside(B, S, B, 0));
+}
+
 PSM_TEST(relief_is_off_unless_asked_and_returns_freed_pages) {
 	unsetenv("NPS5_PSM_RELIEF");
 	PSM_CHECK(Relieve("test") == 0);
