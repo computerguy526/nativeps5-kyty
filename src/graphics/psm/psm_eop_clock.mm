@@ -72,6 +72,7 @@ Mode GetMode() {
 		switch (choice) {
 			case Psm::EopClock::Choice::CbTime:
 				Psm::EopClock::g_on.store(true);
+				Psm::Sync::SetCompletionTimes(&Psm::EopClock::NoteCompleted);
 				PSM_LOG("end-of-pipe clock: GPU times of the command buffers (NPS5_PSM_EOP_CBTIME=1, as KYTY_EOP_TIMESTAMPS=cbtime; "
 				        "GPUStartTime/GPUEndTime, no timestamp queries)");
 				return Mode::CbTime;

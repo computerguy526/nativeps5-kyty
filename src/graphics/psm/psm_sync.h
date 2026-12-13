@@ -318,6 +318,10 @@ void                NoteRunOn() noexcept;
 [[nodiscard]] bool     TraceOn() noexcept;
 void                   Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
+// NPS5_PSM_EOP_CBTIME (psm_eop_clock.mm): called by each command buffer's completed handler with its tick and
+// GPUStartTime/GPUEndTime, before the tick counts as complete. nullptr (default): nothing is called.
+using CompletionTimes = void (*)(uint64_t tick, double gpu_start, double gpu_end) noexcept;
+void SetCompletionTimes(CompletionTimes hook) noexcept;
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
 // NPS5_PSM_FLIP_NOW=1 (off): what a flush may hold back (psm_flush.h) is neither the tick that tells the game of a
 // flip nor one that a thread of the game waits for. A held one is committed with the next frame's work in it, and
