@@ -360,6 +360,7 @@ KEEL_WORD(NPS5_PSM_LIST, Bool, "", "psm", "Metal renderer: the title's pipeline 
 KEEL_WORD(NPS5_PSM_LODSTATS, Bool, "", "psm", "Metal renderer: texture streaming gets its answers (KYTY_LOD_STATS_MODE=gpu): full texture detail")
 KEEL_WORD(NPS5_PSM_MESH_RESTART, Bool, "", "psm", "Metal renderer: strips with restart markers")
 KEEL_WORD(NPS5_PSM_METALFX_JITTER, Bool, "", "psm", "Metal renderer: `1`: its own camera jitter for MetalFX temporal, where the title's is too small for it")
+KEEL_WORD(NPS5_PSM_META_LAST_WRITE, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_target.mm")
 KEEL_WORD(NPS5_PSM_MFX_DIRECT, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_upscale.mm")
 KEEL_WORD(NPS5_PSM_NATIVE_MESH_INDIRECT, Bool, "", "psm", "Metal renderer: `0` (default): mesh draws whose counts the GPU writes are looked at by the CPU first")
 KEEL_WORD(NPS5_PSM_PACING, Bool, "", "psm", "Metal renderer: frames come on the screen at the rate KYTY_PACER holds the game to")
