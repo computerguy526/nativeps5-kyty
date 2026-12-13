@@ -52,6 +52,15 @@ void MetaRulesReload();
 // arming write's word clears for the new kind too (psm_metarules.h CoveredSlices).
 [[nodiscard]] bool MetaKindKeep();
 void               SetMetaKindKeepForTest(int on) noexcept; // 1 / 0; -1: the environment again
+// NPS5_PSM_META_LAST_WRITE=1 (presentfix 12-13, default off): a write that touches a compression-data range without
+// covering a slice of its present layout (the next image's own clear of its smaller data, in memory another image's larger
+// data used the frame before) is remembered. When the range becomes that image's kind, the write decides: the older arm is
+// not kept (META_KIND_KEEP would keep it, with the older write's word), and the write arms the new layout with its own
+// word when that clears for the new kind. One title, one start layout: a layer's DCC clear code 0x40 (0,0,0,1) written
+// into a range still typed HTILE was ignored and the layer was cleared with the frame heap's zero fill, (0,0,0,0): a
+// black picture every second frame.
+[[nodiscard]] bool MetaLastWrite();
+void               SetMetaLastWriteForTest(int on) noexcept; // 1 / 0; -1: the environment again
 [[nodiscard]] bool MetaOverFill();
 // NPS5_PSM_TARGET_LIMITS (psm_texture_limits.h, default off).
 [[nodiscard]] bool TargetLimits();

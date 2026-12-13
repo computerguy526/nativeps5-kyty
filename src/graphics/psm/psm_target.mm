@@ -551,6 +551,11 @@ bool FullOverwriteState(const HW::Context& hw, const PassInfo& pass) {
 
 namespace {
 
+struct Fill {
+	uint64_t address = 0, size = 0;
+	bool     word_known = false;
+	uint32_t word       = 0;
+};
 struct MetaRange {
 	uint64_t size   = 0;
 	MetaKind kind   = MetaKind::None;
@@ -563,11 +568,9 @@ struct MetaRange {
 	uint64_t use_frame = 0;                    // the last frame a pass bound its image (META_DROP_COVERED)
 	uint64_t fill_address = 0, fill_size = 0;  // the memory of the last write that armed a clear (META_KIND_KEEP)
 	uint64_t fill_bits = 0; // the slices that write armed (this layout): one taken or disarmed since = the memory says more than it
-};
-struct Fill {
-	uint64_t address = 0, size = 0;
-	bool     word_known = false;
-	uint32_t word       = 0;
+	// NPS5_PSM_META_LAST_WRITE: the newest write that touched the range without covering a slice of its layout (it is
+	// another image's compression data by now, of another size); size 0: none since the last write that did cover one.
+	Fill part;
 };
 
 // By metadata base address. A few dozen entries a title.
@@ -703,8 +706,12 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 	} said {base, range, fill, armed_before};
 	const uint64_t bits = MetaRules::CoveredSlices(base, range.size, range.slices, fill.address, fill.size);
 	if (bits == 0) {
+		if (MetaLastWrite() && fill.size != 0 && fill.address < base + range.size && fill.address + fill.size > base) {
+			range.part = fill; // (RegisterMeta: what the memory says once it is read as another layout)
+		}
 		return;
 	}
+	range.part  = {};
 	const bool was = range.armed != 0;
 	if (WordClears(range.kind, fill.word_known, fill.word)) {
 		range.fills++;
@@ -1300,6 +1307,19 @@ void SetMetaKindKeepForTest(int on) noexcept {
 	g_meta_kind_keep.store(on, std::memory_order_relaxed);
 }
 
+static std::atomic<int> g_meta_last_write {-1};
+bool MetaLastWrite() {
+	int on = g_meta_last_write.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_LAST_WRITE", false) ? 1 : 0;
+		g_meta_last_write.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaLastWriteForTest(int on) noexcept {
+	g_meta_last_write.store(on, std::memory_order_relaxed);
+}
+
 static std::atomic<int> g_meta_over_fill {-1};
 bool MetaOverFill() {
 	int on = g_meta_over_fill.load(std::memory_order_relaxed);
@@ -1534,6 +1554,15 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	if (!inserted && range.kind == meta.kind && range.size >= meta.size) {
 		return;
 	}
+	// NPS5_PSM_META_LAST_WRITE: a write newer than the one that armed the range touched it without covering a slice of the
+	// old layout (the new image's own clear of its smaller compression data). The memory holds that write now: the old arm
+	// is not kept, and the write arms the new layout when its word clears for the new kind.
+	const Fill part = MetaLastWrite() && range.kind != meta.kind ? std::exchange(range.part, {}) : Fill {};
+	if (range.armed != 0 && range.kind != meta.kind && part.size != 0) {
+		range.armed     = 0;
+		range.fill_bits = 0;
+		g_armed--;
+	}
 	if (range.armed != 0 && range.kind != meta.kind) {
 		// NPS5_PSM_META_KIND_KEEP: the same memory is another image's compression data now (a transient heap lays
 		// its images out anew). What that memory says is what the last write left: a clear for the new kind too when
@@ -1553,9 +1582,29 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 			g_armed--;
 		}
 	}
+	const MetaKind kind_before = range.kind;
 	range.kind   = meta.kind;
 	range.size   = meta.size;
 	range.slices = std::max(slices, 1u);
+	if (part.size != 0 && WordClears(meta.kind, part.word_known, part.word)) {
+		const uint64_t bits = MetaRules::CoveredSlices(meta.address, meta.size, range.slices, part.address, part.size);
+		if (bits != 0) {
+			g_armed += range.armed == 0 ? 1u : 0u;
+			range.armed |= bits;
+			range.word_known   = part.word_known;
+			range.word         = part.word;
+			range.fill_address = part.address;
+			range.fill_size    = part.size;
+			range.fill_bits    = bits;
+			const auto n       = ++g_counters.meta_last_write;
+			if (n <= 16 || SurfLogHits(meta.address, 1)) [[unlikely]] {
+				PSM_LOG("meta last write #%llu p%llu: 0x%llx %s -> %s takes the write 0x%llx+0x%llx word %08x (slices %llx)",
+				        static_cast<unsigned long long>(n), Presents(), static_cast<unsigned long long>(meta.address),
+				        KindName(kind_before), KindName(meta.kind), static_cast<unsigned long long>(part.address),
+				        static_cast<unsigned long long>(part.size), part.word, static_cast<unsigned long long>(bits));
+			}
+		}
+	}
 	// The oldest fill first.
 	for (uint32_t i = 0; past && i < g_fills.size(); i++) {
 		auto& fill = g_fills[(g_fill_next + i) % g_fills.size()];
