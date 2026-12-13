@@ -271,6 +271,92 @@ MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved
 	return stats;
 }
 
+uint32_t AddPixelForm(PipelineList::File& list, uint32_t permutation, uint64_t guest, uint32_t max_push) {
+	if (permutation >= list.permutations.size() || list.permutations[permutation].shader >= list.shaders.size()) {
+		return UINT32_MAX;
+	}
+	const auto from = list.permutations[permutation].shader;
+	const auto own  = list.permutations[permutation].push_data_cursor;
+	if (static_cast<ShaderType>(list.shaders[from].stage) != ShaderType::Pixel) {
+		return UINT32_MAX;
+	}
+	const auto info = std::make_unique<ShaderPixelInputInfo>();
+	if (!ReadAt(list.shaders[from].input_info, 0, *info)) {
+		return UINT32_MAX;
+	}
+	info->stage = {};
+	ShaderSanitizeStoredInputInfo(*info);
+	if (info->input_num > std::size(info->interpolator_settings)) {
+		return UINT32_MAX;
+	}
+	std::vector<uint32_t> state;
+	BuildStageStaticKey(*info, state);
+	if (state != list.shaders[from].static_state) {
+		return UINT32_MAX;
+	}
+	const auto            mapping = info->target_export_mapping;
+	const auto            modes   = std::to_array(info->target_output_mode);
+	std::vector<uint32_t> written;
+	for (uint32_t i = 0; i < 8; i++) {
+		if (modes[i] != 0) {
+			written.push_back(i);
+		}
+	}
+	if (written.empty()) {
+		return UINT32_MAX;
+	}
+	// A written target: its channels as they are or swapped, by what it writes as it is, unsigned or signed integers
+	// (more than four targets: their channels only, 256 forms at most).
+	const uint32_t Forms = written.size() <= 4 ? 6 : 2;
+	uint32_t       count = 1;
+	for (size_t i = 0; i < written.size(); i++) {
+		count *= Forms;
+	}
+	for (uint32_t form = 1; form < count; form++) { // (0: the list's own)
+		info->target_export_mapping = mapping;
+		std::ranges::copy(modes, info->target_output_mode);
+		bool possible = true;
+		auto rest     = form;
+		for (const auto i: written) {
+			const auto choice = rest % Forms;
+			rest /= Forms;
+			if ((choice & 1u) != 0) {
+				possible = possible && mapping[i].IsIdentity();
+				info->target_export_mapping[i] = Prospero::ColorMappingBgra;
+			}
+			if (const auto integers = choice / 2; integers != 0) {
+				possible = possible && (modes[i] == 1 || modes[i] == 2 || modes[i] == 3 || modes[i] == 9);
+				info->target_output_mode[i] = integers == 1 ? 7 : 10;
+			}
+		}
+		if (!possible) {
+			continue;
+		}
+		if (info->dual_source_blending) {
+			info->target_export_mapping[1] = info->target_export_mapping[0];
+		}
+		BuildStageStaticKey(*info, state);
+		for (uint32_t n = 0; n <= max_push + 1; n++) {
+			const auto push = n == 0 ? own : n - 1; // its own first
+			if (n != 0 && push == own) {
+				continue;
+			}
+			const auto& s = list.shaders[from];
+			if (GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base, push, state,
+			                list.permutations[permutation].specialization) != guest) {
+				continue;
+			}
+			auto bytes = s.input_info;
+			WriteAt(bytes, offsetof(ShaderPixelInputInfo, target_export_mapping), info->target_export_mapping);
+			WriteAt(bytes, offsetof(ShaderPixelInputInfo, target_output_mode), info->target_output_mode);
+			PipelineList::Resolved none;
+			const auto             shader = AddShader(list, none, from, std::move(state), std::move(bytes));
+			return AddPermutation(list, none, permutation, shader, push);
+		}
+	}
+	return UINT32_MAX;
+}
+
 size_t AddLearned(const PipelineList::File& list, Records& records) {
 	const auto before = records.pipelines.size();
 	for (const auto& [id, bytes]: list.others) {

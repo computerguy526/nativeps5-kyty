@@ -33,6 +33,16 @@ struct MatchStats {
 };
 MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved);
 
+// A pixel stage of the list once more, in the form a draw of a session asked for it: the session's pipeline is in no
+// list (so MatchDraws, which goes by the list's pipelines, makes no twin), and its targets are others than the
+// Vulkan renderer's (a swapped channel order, integers: the forms of MatchDraws). `guest` is the session's
+// GuestShader of it; keys are hashes, so the form is found by trying each written target's forms, with the
+// permutation's own push data and then every one up to max_push. Adds the shader and one permutation of
+// `permutation` to the list (keys and state only, as the list's own). The permutation's number; UINT32_MAX: not a
+// pixel stage, its inputs are not what its key says, or no form makes the key (then the list is unchanged).
+// cache_tool harvest.
+uint32_t AddPixelForm(PipelineList::File& list, uint32_t permutation, uint64_t guest, uint32_t max_push = 40);
+
 // What this renderer's own sessions learned, in the list itself (its section MetalPipelines): pipelines of
 // the list's stages that the Vulkan renderer does not have, above all those of passes with more targets than
 // a draw has (psm_pass.h). Written by cache_tool harvest.

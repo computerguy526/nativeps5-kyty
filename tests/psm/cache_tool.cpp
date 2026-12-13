@@ -315,7 +315,7 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 	}
 	const char*                     names[] {"?", "vs", "ps", "?", "cs", "ms"};
 	std::map<std::string, size_t>   left;
-	size_t                          seen = 0, known = 0, pushes = 0;
+	size_t                          seen = 0, known = 0, pushes = 0, forms = 0;
 	// A stage the list has for draws with other push data (a pixel stage for mesh draws only, say): once more.
 	const auto by_push = [&](const ShaderRecord& r) {
 		const auto count = file.permutations.size();
@@ -332,6 +332,19 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 				pushes++;
 				return true;
 			}
+		}
+		return false;
+	};
+	// A pixel stage the list has for other targets only (the session's pipeline is in no list: psm_cache_list.h AddPixelForm).
+	const auto by_targets = [&](const ShaderRecord& r) {
+		if (r.stage != 2) return false;
+		const auto count = static_cast<uint32_t>(file.permutations.size());
+		for (uint32_t i = 0; i < count; i++) {
+			if (file.permutations[i].shader >= file.shaders.size() || file.shaders[file.permutations[i].shader].hash != r.program) continue;
+			if (AddPixelForm(file, i, r.guest) == UINT32_MAX) continue;
+			name[r.guest] = r.guest;
+			forms++;
+			return true;
 		}
 		return false;
 	};
@@ -355,6 +368,7 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 				uint64_t twin = 0;
 				auto     n    = name.find(stages[i].guest);
 				if (n == name.end() && by_push(stages[i])) n = name.find(stages[i].guest);
+				if (n == name.end() && by_targets(stages[i])) n = name.find(stages[i].guest);
 				if (n == name.end() && stages[i].stage == 2) {
 					twin  = CountingTwin;
 					auto plain = stages[i];
@@ -407,8 +421,9 @@ static int Harvest(const char* out_path, const char* in_path, const std::string&
 	const auto    result = PipelineList::Encode(file);
 	std::ofstream to(out_path, std::ios::binary | std::ios::trunc);
 	to.write(reinterpret_cast<const char*>(result.data()), static_cast<std::streamsize>(result.size()));
-	std::printf("%zu pipelines in the journals: %zu the list has, %zu new (%zu learned in all), %zu stages with other push data; %zu bytes -> %zu\n",
-	            seen, known, learned.pipelines.size() - before, learned.pipelines.size(), pushes, bytes.size(), result.size());
+	std::printf("%zu pipelines in the journals: %zu the list has, %zu new (%zu learned in all), %zu stages with other push data, %zu pixel stages for "
+	            "other targets; %zu bytes -> %zu\n",
+	            seen, known, learned.pipelines.size() - before, learned.pipelines.size(), pushes, forms, bytes.size(), result.size());
 	for (const auto& [why, n]: left) std::printf("  left: %4zu %s\n", n, why.c_str());
 	return to.good() ? 0 : 1;
 }
