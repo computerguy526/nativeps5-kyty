@@ -17,11 +17,16 @@ Keel::Cp::Config With(const Kv* kv, size_t n) { g_env = kv; g_n = n; return Keel
 int main() {
 	using namespace Keel::Cp;
 	{ Config c = With(nullptr, 0); // nothing set
-		CHECK(c.mode == Mode::Kyty);
+		CHECK(c.mode == Mode::Kyty); CHECK(!c.wake_parity);
 		CHECK(!c.decision_memory); // 0 in every live profile (labels' finding); only the wait journal is live
 		CHECK(c.wait_journal); CHECK(c.label_split); CHECK_EQ(c.eop_flush_batch, 64u);
 		CHECK(!c.cp_seq_prefetch); CHECK(!c.bad_packet_exit); CHECK_EQ(c.bad_max, 16u); CHECK(c.dump_bad_dir == nullptr);
 		CHECK(!c.draw_stage); CHECK(!c.flush_ask); CHECK(!c.slice_drain); CHECK(c.frame_tick); } // KEEL_CP_DRAW_STAGE, KEEL_CP_FLUSH_ASK, KEEL_CP_SLICE_DRAIN: off unless asked for; KEEL_CP_FRAME_TICK: on (a bug fix)
+	{ static const Kv kv[] = {{"KEEL_CP_WAKE_PARITY", "1"}};
+		Config c = With(kv, 1);
+		CHECK(c.wake_parity); CHECK(c.mode == Mode::Kyty);
+		CHECK(!c.wait_now); CHECK(!c.draw_stage); CHECK(!c.flush_ask); CHECK(!c.slice_drain);
+		CHECK(c.frame_tick); CHECK(c.wait_journal); CHECK(c.label_split); CHECK(!c.stats); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FRAME_TICK", "0"}}; Config c = With(kv, 2); CHECK(!c.frame_tick); CHECK(!c.stats); CHECK_EQ(c.stats_every, 100u); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_STATS", "1"}}; Config c = With(kv, 2); CHECK(c.stats); CHECK_EQ(c.stats_every, 100u); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_STATS", "0"}}; Config c = With(kv, 2); CHECK(!c.stats); }
