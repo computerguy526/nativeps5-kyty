@@ -62,6 +62,7 @@
 #include "keel/front_convert.h"
 #include "keel/render.h"
 #endif
+#include "graphics/psm/psm_blank.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
@@ -480,14 +481,42 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }
-Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool,
-                                               CommandBuffer*) {
-	Psm::Sync::NoteFlip();
+// Blank / black flips (psm_blank.h): the old path clears the frame to black and presents it.
+namespace {
+Psm::Blank::Counts       g_blank;
+std::atomic<bool>        g_blank_other_bus {false};
+std::atomic<int>         g_blank_last {-1};
+} // namespace
+
+Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
+                                               CommandBuffer* producer) {
+	static const bool word = Psm::EnvBool("NPS5_PSM_BLANK_FLIPS", true);
+	const auto verdict = Psm::Blank::Decide(word, producer != nullptr,
+	                                        Psm::GetCounters().presents.load(std::memory_order_relaxed),
+	                                        g_blank_other_bus.load(std::memory_order_relaxed));
+	const auto total   = g_blank.Note(verdict, opaque);
+	const bool changed = g_blank_last.exchange(static_cast<int>(verdict)) != static_cast<int>(verdict);
+	if (Psm::Blank::LineDue(total, changed)) {
+		char text[256];
+		(void)g_blank.Text(text, sizeof(text));
+		PSM_LOG("blank flip %s %ux%u at present %llu: %s; blank flips %s", opaque ? "black" : "blank", width, height,
+		        static_cast<unsigned long long>(Psm::GetCounters().presents.load(std::memory_order_relaxed)),
+		        Psm::Blank::Name(verdict), text);
+	}
+	Psm::Sync::NoteFlip(); // (as before, either thread)
 	auto& frame  = m_impl->Take();
 	frame        = {};
 	frame.width  = width;
 	frame.height = height;
 	frame.blank  = true;
+	if (verdict == Psm::Blank::Verdict::Show) {
+		// As PrepareFrame: shown here, at the flip packet (a cleared drawable, nothing drawn on it).
+		Psm::PresentTexture(nil);
+		if (Psm::Sync::FlipNow()) {
+			Psm::Sync::NoteFlip();
+		}
+		m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+	}
 	return frame;
 }
 bool           Presenter::PresentLastFrame() { return true; }
@@ -495,7 +524,15 @@ bool           Presenter::IsHdrSupported() const noexcept { return false; }
 bool           Presenter::NeedsSystemOverlayRefresh() const noexcept { return false; }
 RenderContext& Presenter::Renderer() const noexcept { return *m_impl->window->render_context; }
 void           Presenter::Present(Frame&) {}
-void           Presenter::Present(std::span<const Layer>) {}
+void           Presenter::Present(std::span<const Layer> layers) {
+	// (vblank thread) psm shows one bus: a blank frame on another one stops blank flips being shown.
+	for (const auto& layer: layers) {
+		if (layer.frame != nullptr && layer.frame->blank && layer.bus != 0 &&
+		    !g_blank_other_bus.exchange(true, std::memory_order_relaxed)) {
+			PSM_LOG("blank flip on bus %d: blank flips are no longer shown (psm shows one bus)", layer.bus);
+		}
+	}
+}
 void           Presenter::ClearLayer(int) {}
 void           Presenter::Discard(Frame&) {}
 

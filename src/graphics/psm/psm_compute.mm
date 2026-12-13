@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_counts.h"
@@ -951,10 +952,12 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 	}
 	if (fill && ConsumeSurfaceFill(fill_address, fill_size, fill_word)) {
 		g_stats.surface_fills++; // a surface's next pass clears instead
+		Fr::Fill(fill_address, fill_size, fill_word, Fr::FillSurface);
 		return;
 	}
 	if (fill) { // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES (off: nothing)
 		(void)NoteProvenFill(fill_address, fill_size, fill_word);
+		Fr::Fill(fill_address, fill_size, fill_word, Fr::FillEncoded);
 	}
 
 	if (!fill) {
@@ -1058,6 +1061,7 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 			[encoder dispatchThreadgroups:groups threadsPerThreadgroup:group];
 		});
 		g_stats.dispatches++;
+		Fr::Dispatch(program->info.shader_hash, counts[0], counts[1], counts[2], Sync::CurrentTick());
 		if (!pictures.empty()) {
 			NotePictures(pictures);
 		}
@@ -1110,6 +1114,8 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		        threadsPerThreadgroup:pipeline->group];
 	}
 	g_stats.dispatches++;
+	Fr::Dispatch(program->info.shader_hash, gpu_counts ? 0 : counts[0], gpu_counts ? 0 : counts[1], gpu_counts ? 0 : counts[2],
+	             Sync::CurrentTick());
 	Records::AfterDispatch(program->info.shader_hash);
 	if (DumpBusy()) [[unlikely]] {
 		DumpDispatch(*program, prep, gpu_counts ? static_cast<const uint32_t*>(guarded.cpu) : nullptr);

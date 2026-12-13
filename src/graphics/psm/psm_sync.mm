@@ -9,6 +9,7 @@
 
 #include "common/guestAddress.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
@@ -554,6 +555,12 @@ bool DeviceLost() noexcept {
 	return S().lost.load(std::memory_order_relaxed);
 }
 
+static std::atomic<CompletionTimes> g_completion_times {nullptr};
+
+void SetCompletionTimes(CompletionTimes hook) noexcept {
+	g_completion_times.store(hook, std::memory_order_relaxed);
+}
+
 uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	auto&      s    = S();
 	if (!s.small_fills.empty() || !s.held.empty()) {
@@ -585,6 +592,10 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 		}
 		if (done.status == MTLCommandBufferStatusError || Guard::Injected(done)) {
 			ReportCommandBufferError(tick, done);
+		}
+		// NPS5_PSM_EOP_CBTIME: the tick's GPU times, before it counts as complete (psm_eop_clock.h).
+		if (const auto times = g_completion_times.load(std::memory_order_relaxed); times != nullptr) [[unlikely]] {
+			times(tick, done.GPUStartTime, done.GPUEndTime);
 		}
 		Completed(tick);
 	}];
@@ -677,8 +688,10 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto r = static_cast<int>(reason);
 	s.stats.waits[r].fetch_add(1, std::memory_order_relaxed);
-	s.stats.wait_ns[r].fetch_add(NowNs() - start, std::memory_order_relaxed);
+	const auto waited = NowNs() - start;
+	s.stats.wait_ns[r].fetch_add(waited, std::memory_order_relaxed);
 	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
+	Fr::Wait(static_cast<uint64_t>(r), waited / 1000u, tick, s.completed.load(std::memory_order_relaxed));
 }
 
 uint64_t Activity() noexcept {

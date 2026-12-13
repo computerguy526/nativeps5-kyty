@@ -43,6 +43,17 @@ uint32_t NoteImageWritten(uint64_t address, uint64_t size);
 void MetaRulesReload();
 // ConsumeSurfaceFill armed a clear of this surface.
 [[nodiscard]] bool SurfaceFillPending(uint64_t address);
+// NPS5_PSM_META_OVER_FILL=1 (rayflick3 12-13, default off): when an image's compression data says "cleared" and a fill of
+// its memory is armed too, the clear colour is what the image shows - a pass that takes both starts from the clear colour,
+// and a sampled image whose clear is made loses the armed fill. The hardware reads such an image through the compression
+// data: what the fill left in its memory is not seen. Off: the fill's word is made last and wins (one title: a 0,0,0,1
+// layer turned 0,0,0,0 whenever its memory had an armed fill - dark frames).
+// NPS5_PSM_META_KIND_KEEP=1 (default off): RegisterMeta keeps an armed clear when the range's kind changes and the last
+// arming write's word clears for the new kind too (psm_metarules.h CoveredSlices).
+[[nodiscard]] bool MetaKindKeep();
+void               SetMetaKindKeepForTest(int on) noexcept; // 1 / 0; -1: the environment again
+[[nodiscard]] bool MetaOverFill();
+void               SetMetaOverFillForTest(int on) noexcept; // 1 / 0; -1: the environment again
 // Ends the armed surface fill at this base (its memory is taken instead). Returns whether there was one.
 bool DropSurfaceFill(uint64_t address);
 // Clears a single-sample colour texture with a fill word in a render pass of its own, in encoding order (after the fill

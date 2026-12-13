@@ -259,10 +259,16 @@ static void              RegisterPendingLabels();
 static void              NoteEndOfPipeLabel();
 
 // ---- CommandScheduler -------------------------------------------------------------------------------
-CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this) {
 	g_guest_scheduler = this;
+	// KYTY_EOP_TIMESTAMPS=cbtime on psm (NPS5_PSM_EOP_CBTIME, psm_eop_clock.mm), as the Vulkan scheduler makes it.
+	if (role == Role::Guest && EopTimestamps::CbTimeEnabled()) {
+		EopCompletionClock::CreateGuest(graphics, m_master.Handle());
+	}
+	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
+	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
 	if (LazyLead() > 0) {
 		setenv("KYTY_FLUSH_DEFER", std::to_string(LazyLead()).c_str(), 0);
 		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");
@@ -1029,7 +1035,7 @@ PSM_OFF(4, "__ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv")
 PSM_OFF(5, "__ZN4Libs8Graphics13NoteCubeFrameEv")
 PSM_OFF(6, "__ZN4Libs8Graphics9MovieLean6ActiveEv")
 PSM_OFF(7, "__ZN4Libs8Graphics8DrawPrep13UntouchedModeEv")
-PSM_OFF(8, "__ZN4Libs8Graphics13EopTimestamps7GetModeEv")
+// 8 EopTimestamps::GetMode: psm_eop_clock.mm (NPS5_PSM_EOP_CBTIME)
 PSM_OFF(9, "__ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy")
 PSM_OFF(10, "__ZN4Libs8Graphics9MovieLean10NoteShaderEyy")
 PSM_OFF(11, "__ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb")

@@ -4,12 +4,14 @@
 // psm-src: src/graphics/psm/psm_pass.mm
 // psm-src: src/graphics/psm/psm_format.cpp
 // psm-src: src/graphics/guest_gpu/gpu_format.cpp
+// psm-src: src/common/flightRec.cpp
 #include "psm_test.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_seen.h"
 #include "graphics/psm/psm_target.h"
@@ -143,12 +145,17 @@ void PassBegan(uint64_t serial) {
 	g_pass = serial;
 }
 } // namespace Seen
-void MarkImageWritten(uint64_t, id<MTLTexture>) {}
+std::map<uint64_t, id<MTLTexture>> g_newest; // FindSurface's answer where another image was drawn over a target's memory
+bool g_mark_makes_newest = false; // as the texture registry: an image that is written is the newest at its address
+void MarkImageWritten(uint64_t address, id<MTLTexture> texture) {
+	if (g_mark_makes_newest) {
+		g_newest[address] = texture;
+	}
+}
 bool SurfLogHits(uint64_t, uint64_t) { return false; }
 void MarkTargetWritten(uint64_t address) {
 	g_written[address]++;
 }
-std::map<uint64_t, id<MTLTexture>> g_newest; // FindSurface's answer where another image was drawn over a target's memory
 id<MTLTexture> FindSurface(uint64_t address) {
 	if (const auto it = g_newest.find(address); it != g_newest.end()) {
 		return it->second;
@@ -231,6 +238,7 @@ void Reset() {
 	g_written.clear();
 	g_begins = g_ends = 0;
 	g_next_fresh = false;
+	g_mark_makes_newest = false;
 }
 
 } // namespace
@@ -429,6 +437,86 @@ PSM_TEST(metadata_arms_clears) {
 	PSM_CHECK(!MetaClearPending(h, 0, 1));
 }
 
+// NPS5_PSM_META_KIND_KEEP=1 (rayflick4 12-13): a transient heap lays its images out anew, and an HTILE ends up keyed where a
+// DCC range was. The game's HTILE clear (word 0 over the HTILE) arms the range while it is still the DCC's; when the depth
+// pass registers its HTILE there, the clear must stay (memory says cleared). Off: dropped (the old behaviour, the Rayman dark
+// frame: the depth pre-pass loads stale depth and every draw fails the depth test).
+PSM_TEST(a_kind_change_keeps_the_clear_its_memory_holds) {
+	using MetaRules::CoveredSlices;
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0x2000), 1ull);
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0x0c00), 0ull); // under half of the slice
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 2, 0x1000, 0x1000), 1ull); // the first of two slices
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 2, 0x0, 0x10000), 3ull);
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x4000, 0x1000), 0ull); // elsewhere
+	PSM_EQ(CoveredSlices(0x1000, 0x2000, 1, 0x1000, 0), 0ull);
+	const uint64_t A = 0x4091f50000ull;
+	SurfaceMeta    dcc {MetaKind::Dcc, A, 0xc000};
+	SurfaceMeta    htile {MetaKind::Htile, A, 0x20000};
+	bool           known = false;
+	uint32_t       word  = 0;
+	for (int on = 0; on <= 1; on++) {
+		Reset();
+		SetMetaKindKeepForTest(on);
+		RegisterMeta(dcc, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0); // the game's HTILE clear, while the key is the DCC's
+		PSM_CHECK(MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1); // the depth pass
+		PSM_EQ(MetaClearPending(htile, 0, 1), on == 1);
+		PSM_EQ(TakeMetaClear(htile, 0, 1, known, word), on == 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the write covered only the DCC's bytes, under half of the HTILE: not a clear of it.
+		Reset();
+		RegisterMeta(dcc, 1);
+		NoteMetadataWrite(A, 0xc000, true, 0);
+		PSM_CHECK(MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the clear was taken before the kind changed: nothing comes back.
+		Reset();
+		RegisterMeta(htile, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0);
+		PSM_CHECK(TakeMetaClear(htile, 0, 1, known, word));
+		RegisterMeta(dcc, 1);
+		PSM_CHECK(!MetaClearPending(dcc, 0, 1));
+		RegisterMeta(htile, 1);
+		PSM_CHECK(!MetaClearPending(htile, 0, 1));
+		// Negative control: the last write's word does not clear for the new kind (a CMASK needs 0; HTILE 0x...f is expanded).
+		Reset();
+		RegisterMeta(htile, 1);
+		NoteMetadataWrite(A, 0x20000, true, 0x40404040);
+		PSM_CHECK(MetaClearPending(htile, 0, 1));
+		RegisterMeta(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 1);
+		PSM_CHECK(!MetaClearPending(SurfaceMeta {MetaKind::Cmask, A, 0x1000}, 0, 1));
+	}
+	// rev-psm 12-13: a slice of the arming write taken before the kind change (a pass made that clear and drew): the memory
+	// no longer holds the clear the write left, so nothing is kept (it used to come back from the write's coverage).
+	SetMetaKindKeepForTest(1);
+	SurfaceMeta dcc2 {MetaKind::Dcc, A, 0x20000};
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	PSM_CHECK(MetaClearPending(dcc2, 0, 1) && MetaClearPending(dcc2, 1, 1));
+	PSM_CHECK(TakeMetaClear(dcc2, 0, 1, known, word)); // layer 0 drawn
+	RegisterMeta(htile, 1);
+	PSM_CHECK(!MetaClearPending(htile, 0, 1));
+	// ... and the same with nothing taken keeps it (control: both slices still armed).
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	RegisterMeta(htile, 1);
+	PSM_CHECK(MetaClearPending(htile, 0, 1));
+	// ... a slice written over since (a word that is no clear) also ends it.
+	Reset();
+	RegisterMeta(dcc2, 2);
+	NoteMetadataWrite(A, 0x20000, true, 0);
+	NoteMetadataWrite(A + 0x10000, 0x10000, true, 0x01010101); // (no DCC clear code)
+	PSM_CHECK(MetaClearPending(dcc2, 0, 1) && !MetaClearPending(dcc2, 1, 1));
+	RegisterMeta(htile, 1);
+	PSM_CHECK(!MetaClearPending(htile, 0, 1));
+	SetMetaKindKeepForTest(-1);
+	Reset();
+}
+
 // --- passes --------------------------------------------------------------------------------------
 
 // psm_metarules.h wired into g_meta (rayflick 12-13): NPS5_PSM_META_SIZE_RULE and _META_DROP_COVERED, each off = today.
@@ -541,6 +629,36 @@ PSM_TEST(pass_merging) {
 		char line[256];
 		PSM_CHECK(FormatPassStats(line, sizeof(line), 1) > 20);
 		PSM_CHECK(std::string(line).find("load_mib=") != std::string::npos);
+	}));
+}
+
+// NPS5_PSM_PROVEN_FILL_TAKES_IMAGES=2 (rev-psm 12-13): ClearWithFillWord clears with a render pass, which reaches one level
+// of one slice. An image with more levels or slices is refused (the caller uploads its bytes instead); before, level 0 was
+// cleared and the image was taken as current, its other levels stale. Control: a one-level 2D target is cleared.
+PSM_TEST(fill_word_clear_only_of_one_level_one_slice) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb       = cb;
+		const auto make = [](bool mips, uint32_t layers) {
+			auto* td        = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:mips];
+			td.usage        = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			td.storageMode  = MTLStorageModePrivate;
+			if (layers > 1) {
+				td.textureType = MTLTextureType2DArray;
+				td.arrayLength = layers;
+			}
+			return [PsmTest::Device() newTextureWithDescriptor:td];
+		};
+		const int begins = g_begins;
+		PSM_CHECK(ClearWithFillWord(make(false, 1), 0x100000, 0));
+		PSM_EQ(g_begins, begins + 1);
+		PSM_CHECK(!ClearWithFillWord(make(true, 1), 0x100000, 0));  // 7 levels
+		PSM_CHECK(!ClearWithFillWord(make(false, 4), 0x100000, 0)); // 4 slices
+		PSM_EQ(g_begins, begins + 1);
+		PSM_EQ(g_begins, g_ends);
 	}));
 }
 
@@ -970,6 +1088,93 @@ PSM_TEST(surface_fill_clears) {
 	PSM_EQ(px[0], 0xff778899u);
 	PSM_EQ(px[256 * 250 - 1], 0xff778899u);
 	PSM_EQ(GetTargetCounters().fills_consumed, 3u);
+}
+
+// NPS5_PSM_META_OVER_FILL=1 (rayflick3 12-13): an image whose compression data says "cleared" while a fill of its memory is
+// armed shows the clear colour (the hardware reads it through that data), in a pass that takes both and when it is sampled.
+// Off: the fill's word is made last (a 0,0,0,1 layer became 0,0,0,0: one title's dark frames).
+PSM_TEST(a_compression_clear_wins_over_an_armed_fill) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	for (const int on: {0, 1}) {
+		SetMetaOverFillForTest(on);
+		// A pass of the target takes both.
+		Reset();
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			auto rt                         = Color(0x100000, 64, 64);
+			rt.info.cmask_fast_clear_enable = true;
+			rt.cmask.addr                   = 0x700000;
+			rt.clear_word0.word0            = 0xff445566u;
+			Set(hw, 0, rt);
+			Masks(hw, 0xf);
+			(void)BeginOrContinue(BuildPass(hw));
+			EndPass(EndReason::Other);
+			(void)ConsumeSurfaceFill(0x100000, 0x4000, 0); // the game zero-fills its memory ...
+			PSM_CHECK(SurfaceFillPending(0x100000));
+			NoteMetadataWrite(0x700000, 0x10000, true, 0); // ... and clears its compression data
+			PSM_CHECK(BeginOrContinue(BuildPass(hw)).new_pass);
+			PSM_EQ(static_cast<int>(g_last_pass.colorAttachments[0].loadAction), static_cast<int>(MTLLoadActionClear));
+			PSM_NEAR(g_last_pass.colorAttachments[0].clearColor.alpha, on ? 1.0 : 0.0, 0);
+			PSM_CHECK(!SurfaceFillPending(0x100000)); // taken in both cases
+			EndPass(EndReason::Other);
+			g_cb = nil;
+		}));
+		PSM_EQ(GetTargetCounters().meta_over_fill, on ? 1u : 0u);
+		// Sampled through a T# that names the data, in its own texture (another image is the newest at the address until the
+		// clear is made): the clear colour stays.
+		SetClearOwnForTest(true);
+		Reset();
+		g_named_meta.clear();
+		id<MTLBuffer>          out   = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+		__block id<MTLTexture> layer = nil;
+		PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			g_cb = cb;
+			HW::Context hw;
+			auto rt                         = Color(0x100000, 64, 64);
+			rt.info.cmask_fast_clear_enable = true;
+			rt.cmask.addr                   = 0x700000;
+			rt.clear_word0.word0            = 0xff445566u;
+			Set(hw, 0, rt);
+			Masks(hw, 0xf);
+			(void)BeginOrContinue(BuildPass(hw));
+			EndPass(EndReason::Other);
+			layer = FindSurface(0x100000);
+			auto* td           = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+			td.usage           = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			td.storageMode     = MTLStorageModePrivate;
+			g_newest[0x100000] = [PsmTest::Device() newTextureWithDescriptor:td];
+			(void)ConsumeSurfaceFill(0x100000, 0x4000, 0);
+			PSM_CHECK(SurfaceFillPending(0x100000));
+			NoteMetadataWrite(0x700000, 0x10000, true, 0);
+			g_named_meta[(__bridge const void*)layer] = 0x700000;
+			g_mark_makes_newest                       = true;
+			NoteSampled(layer);
+			PSM_CHECK(FindSurface(0x100000) == layer);
+			PSM_CHECK(!SurfaceFillPending(0x100000)); // dropped (on) or made over the clear (off)
+			EndPass(EndReason::Blit);
+			[BlitEncoder() copyFromTexture:layer
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(64, 64, 1)
+			                      toBuffer:out
+			             destinationOffset:0
+			        destinationBytesPerRow:256
+			      destinationBytesPerImage:256 * 64];
+			[g_blit endEncoding];
+			g_blit = nil;
+			g_cb   = nil;
+		}));
+		const auto* px = static_cast<const uint32_t*>(out.contents);
+		PSM_EQ(px[0], on ? 0xff445566u : 0u);
+		PSM_EQ(px[64 * 64 - 1], on ? 0xff445566u : 0u);
+		PSM_EQ(GetTargetCounters().meta_over_fill, on ? 1u : 0u);
+		SetClearOwnForTest(false);
+	}
+	SetMetaOverFillForTest(-1);
 }
 
 // NPS5_PSM_FILL_SUPERSEDE=1 (rayflick 12-13): a fill armed for the targets inside it ends where the GPU writes another image

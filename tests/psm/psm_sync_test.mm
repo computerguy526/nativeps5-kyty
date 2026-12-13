@@ -2,13 +2,17 @@
 // chain on a real device. The device, memory and pass packages are small stand-ins; all data is
 // generated.
 // psm-src: src/graphics/psm/psm_sync.mm
+// psm-src: src/common/flightRec.cpp
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_present_order.h"
+#include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "psm_test.h"
@@ -645,6 +649,118 @@ PSM_TEST(write_notes_once_per_tick_and_encoder) {
 	g_notes_change = false;
 	PSM_CHECK(g_counts[size_t(RC::NoteWrong)] == 1);
 	g_note_once = 0;
+
+// rayflick6 12-13: a frame dump's pass in a command buffer of its own after the frame (psm_device DumpFrame) reads a
+// display buffer that a kernel wrote without Metal tracking it (an argument-table storage image; here an untracked
+// texture). Ordered (psmsync's fences), it reads what the kernel wrote, every time. The negative control, the same
+// pass unordered (as before 12-13), may run before the kernel's write lands and read the old picture: reported, not
+// required (a race), but where it shows it shows the A-B-A "repeated frames" of all-frame captures.
+namespace {
+uint32_t DumpAfterSlowKernel(bool ordered, FrameGate* gate = nullptr, bool fenced_kernel = true) {
+	id<MTLDevice> device = PsmTest::Device();
+	auto* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+	td.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	td.storageMode = MTLStorageModeShared;
+	td.hazardTrackingMode = MTLHazardTrackingModeUntracked; // as a write through an argument table
+	id<MTLTexture> picture = [device newTextureWithDescriptor:td];
+	std::vector<uint32_t> old(64 * 64, 0xff0000ffu); // red (RGBA8: r in the low byte)
+	[picture replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:old.data() bytesPerRow:64 * 4];
+	static NSString* source =
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "kernel void slow_picture(texture2d<float, access::write> t [[texture(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+	     "  uint x = i.x * 977u + i.y;\n"
+	     "  for (uint k = 0; k < 20000; k++) x = x * 1664525u + 1013904223u;\n"
+	     "  if (i.x < 64u && i.y < 64u) t.write(x == 0x12345u ? float4(0, 0, 1, 1) : float4(0, 1, 0, 1), i);\n}\n";
+	id<MTLComputePipelineState> kernel = Compute::BuiltinPipeline("slow_picture", source, @"slow_picture");
+	PSM_CHECK(kernel != nil);
+	if (fenced_kernel) {
+		id<MTLComputeCommandEncoder> e = ComputeEncoder();
+		Sync::BeginDispatchRanges();
+		Sync::BeforeDispatch(e, false);
+		[e setComputePipelineState:kernel];
+		[e setTexture:picture atIndex:0];
+		[e dispatchThreads:MTLSizeMake(64 * 16, 64 * 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+	} else { // a write the fence chain does not see (what the present raced in Rayman)
+		EndEncoders();
+		id<MTLComputeCommandEncoder> e = [CommandBuffer() computeCommandEncoder];
+		[e setComputePipelineState:kernel];
+		[e setTexture:picture atIndex:0];
+		[e dispatchThreads:MTLSizeMake(64 * 16, 64 * 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+		[e endEncoding];
+	}
+	if (gate != nullptr) {
+		gate->FrameEnd(CommandBuffer());
+	}
+	(void)Commit("frame");
+	static id<MTLRenderPipelineState> show = [] {
+		NSError*       error = nil;
+		id<MTLLibrary> lib   = [PsmTest::Device() newLibraryWithSource:@(PresentShaderSource) options:nil error:&error];
+		auto*          desc  = [MTLRenderPipelineDescriptor new];
+		desc.vertexFunction                  = [lib newFunctionWithName:@"psm_present_vs"];
+		desc.fragmentFunction                = [lib newFunctionWithName:@"psm_present_fs"];
+		desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		return [PsmTest::Device() newRenderPipelineStateWithDescriptor:desc error:&error];
+	}();
+	PSM_CHECK(show != nil);
+	id<MTLSamplerState>  sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+	id<MTLCommandBuffer> cb      = [PsmTest::Queue() commandBuffer]; // the dump's own, as DumpFrame's
+	if (gate != nullptr) {
+		gate->PresentStart(cb);
+	}
+	id<MTLTexture>       small   = EncodeDumpCopy(device, cb, picture, 8, 8, show, sampler, ordered);
+	PSM_CHECK(small != nil);
+	[cb commit];
+	[cb waitUntilCompleted];
+	uint32_t bgra = 0;
+	[small getBytes:&bgra bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
+	Sync::WaitIdle();
+	return bgra & 0x00ffffffu; // B G R
+}
+} // namespace
+
+PSM_TEST(a_frame_dump_reads_what_the_frame_wrote) {
+	if (!Start()) return;
+	constexpr uint32_t Green = 0x0000ff00u, Red = 0x00ff0000u; // BGRA8 in memory: b, g, r
+	int ordered_new = 0, unordered_old = 0, unordered_new = 0;
+	for (int i = 0; i < 6; i++) {
+		ordered_new += DumpAfterSlowKernel(true) == Green ? 1 : 0;
+		const auto u = DumpAfterSlowKernel(false);
+		unordered_old += u == Red ? 1 : 0;
+		unordered_new += u == Green ? 1 : 0;
+	}
+	PSM_EQ(ordered_new, 6);
+	std::printf("     negative control (unordered dump): %d of 6 read the old picture, %d the new one%s\n", unordered_old,
+	            unordered_new, unordered_old == 0 ? " (no race this time: inconclusive)" : "");
+	PSM_EQ(unordered_old + unordered_new, 6); // nothing else than one of the two pictures
+}
+
+// rayflick6 12-13: NPS5_PSM_PRESENT_AFTER_FRAME (psm_present_order.h). The present's command buffer waits on the GPU for
+// the frame's last one, so it shows a write that no fence orders (here: a kernel in an encoder without the psmsync
+// hooks). Negative controls: without the gate (reported: a race), and a gate that is off (nil device) does nothing.
+PSM_TEST(a_present_after_the_frame_shows_what_the_frame_wrote) {
+	if (!Start()) return;
+	constexpr uint32_t Green = 0x0000ff00u, Red = 0x00ff0000u;
+	FrameGate gate(PsmTest::Device());
+	PSM_CHECK(gate.On());
+	int gated_new = 0, bare_old = 0, bare_new = 0;
+	for (int i = 0; i < 6; i++) {
+		gated_new += DumpAfterSlowKernel(false, &gate, false) == Green ? 1 : 0;
+		const auto u = DumpAfterSlowKernel(false, nullptr, false);
+		bare_old += u == Red ? 1 : 0;
+		bare_new += u == Green ? 1 : 0;
+	}
+	PSM_EQ(gated_new, 6);
+	PSM_EQ(gate.Value(), uint64_t {6});
+	std::printf("     negative control (no gate, unfenced kernel): %d of 6 showed the old picture, %d the new one%s\n", bare_old,
+	            bare_new, bare_old == 0 ? " (no race this time: inconclusive)" : "");
+	PSM_EQ(bare_old + bare_new, 6);
+	FrameGate off(nil);
+	PSM_CHECK(!off.On());
+	off.FrameEnd(CommandBuffer()); // nothing encoded
+	off.PresentStart(CommandBuffer());
+	PSM_EQ(off.Value(), uint64_t {0});
+	(void)Commit("off");
+	Sync::WaitIdle();
 }
 
 PSM_TEST(shutdown_runs_everything) {

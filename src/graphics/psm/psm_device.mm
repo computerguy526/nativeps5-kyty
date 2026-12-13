@@ -18,8 +18,11 @@
 #include "graphics/psm/psm_draw.h"
 #include "graphics/psm/psm_foliage_counts.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_dump_times.h"
+#include "graphics/psm/psm_present_order.h"
 #include "graphics/psm/psm_early.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_pipeline.h"
 #include <mach/mach.h>
@@ -45,6 +48,7 @@
 #include "graphics/psm/psm_texture.h"
 #include "graphics/psm/psm_upscale.h"
 #include "hybrid/exitReason.h"
+#include "kernel/memory.h"
 #include "loader/systemContent.h"
 
 #import <AppKit/AppKit.h>
@@ -95,6 +99,8 @@ struct State {
 	// frame dumps
 	int         dump_left = 0, dump_index = 0;
 	DumpTimes   dump_times;
+	bool        dump_due   = false; // this present's picture is saved (decided once, in PresentTexture)
+	bool        dump_saved = false; // NPS5_PSM_DUMP_SHOWN: and was, from the window's picture
 	std::string dump_dir;
 	// NPS5_PSM_PASS_COMMIT
 	std::string pass_note;      // the open compute encoder's dispatch
@@ -114,6 +120,7 @@ struct GpuGaps {
 };
 GpuGaps g_gpu_gaps;
 std::atomic<uint64_t> g_committed {0}, g_completed {0};
+uint64_t              g_cb_serial = 0; // command buffers opened (the recording thread; flight recorder ids)
 std::atomic<uint64_t> g_oldest_commit_ns {0};
 
 std::mutex                                g_unsupported_mutex;
@@ -512,6 +519,79 @@ void SetPresentPipeline(id<MTLRenderCommandEncoder> encoder) {
 	}
 }
 
+// NPS5_PSM_DUMP_SHOWN (0, a diagnostic): 1, the saved frames (KYTY_DUMP_FRAMES) are what the present pass drew into the
+// window's drawable, copied in the present's own command buffer after that pass: the picture the screen gets, not a
+// second read of the display buffer in a later command buffer of its own; 2, both (that second read as srcframe_*.bmp).
+// The window's drawables are then not framebuffer-only.
+int DumpShownMode() {
+	static const int mode = static_cast<int>(std::clamp<int64_t>(EnvInt("NPS5_PSM_DUMP_SHOWN", 0), 0, 2));
+	return mode;
+}
+
+namespace {
+// The scaled copy (psm_dump_copy.h) with the present shader; as_shown: the window's picture, shown as it is.
+id<MTLTexture> DumpCopy(id<MTLCommandBuffer> cb, id<MTLTexture> source, uint32_t w, uint32_t h, bool as_shown, bool ordered) {
+	const bool pq = !as_shown && g.present_pq && g.present_pq_pipeline != nil;
+	return EncodeDumpCopy(g.device, cb, source, w, h, pq ? g.present_pq_pipeline : g.present_pipeline, g.present_sampler,
+	                      ordered, pq ? &g.pq_to_sdr : nullptr, pq ? sizeof(g.pq_to_sdr) : 0);
+}
+
+// Once `cb` completes: `small` as a top-down BGRA BMP <path>/<name>, and the [kyty-dump] line.
+void SaveDumpWhenDone(id<MTLCommandBuffer> cb, id<MTLTexture> small, uint32_t w, uint32_t h, std::string path,
+                      std::string name, uint64_t present) {
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+		[small getBytes:pixels.data()
+		    bytesPerRow:w * 4
+		     fromRegion:MTLRegionMake2D(0, 0, w, h)
+		    mipmapLevel:0];
+		uint64_t sum = 0;
+		for (size_t i = 0; i < pixels.size(); i += 4) {
+			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
+		}
+		uint8_t header[54] {};
+		const uint32_t size = 54 + w * h * 4;
+		header[0] = 'B';
+		header[1] = 'M';
+		std::memcpy(header + 2, &size, 4);
+		const uint32_t offset = 54, dib = 40, bpp_planes = 1u | (32u << 16u);
+		const int32_t  width = static_cast<int32_t>(w), height = -static_cast<int32_t>(h);
+		std::memcpy(header + 10, &offset, 4);
+		std::memcpy(header + 14, &dib, 4);
+		std::memcpy(header + 18, &width, 4);
+		std::memcpy(header + 22, &height, 4);
+		std::memcpy(header + 26, &bpp_planes, 4);
+		const std::string file = path + "/" + name;
+		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
+			std::fwrite(header, 1, sizeof(header), out);
+			std::fwrite(pixels.data(), 1, pixels.size(), out);
+			std::fclose(out);
+		}
+		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name.c_str(),
+		             static_cast<unsigned long long>(present), w, h,
+		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
+	}];
+}
+
+// NPS5_PSM_DUMP_SHOWN: in the present's command buffer, right after the present pass drew `shown` (the drawable).
+void DumpShown(id<MTLTexture> shown) {
+	g.dump_saved = false;
+	if (DumpShownMode() == 0 || !g.dump_due || shown == nil) {
+		return;
+	}
+	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
+	const uint32_t    w = full ? static_cast<uint32_t>(shown.width) : 960u, h = full ? static_cast<uint32_t>(shown.height) : 540u;
+	id<MTLTexture>    small = DumpCopy(CommandBuffer(), shown, w, h, true, false);
+	if (small == nil) {
+		return;
+	}
+	char name[64];
+	std::snprintf(name, sizeof(name), "frame_%03d.bmp", g.dump_index);
+	SaveDumpWhenDone(CommandBuffer(), small, w, h, g.dump_dir, name, g.presents);
+	g.dump_saved = true;
+}
+} // namespace
+
 // 960x540 top-down BGRA BMP of `source` (read back through a scaled copy); NPS5_PSM_DUMP_FULL=1: of its own size (33 MB
 // a picture at 4K).
 void DumpFrame(id<MTLTexture> source) {
@@ -539,80 +619,38 @@ void DumpFrame(id<MTLTexture> source) {
 		return;
 	}
 	if (!captured) {
-		if (g.dump_left <= 0 || !g.dump_times.Due(g.presents, CACurrentMediaTime())) {
+		if (!g.dump_due || (DumpShownMode() == 1 && g.dump_saved)) {
+			if (g.dump_due && DumpShownMode() == 1) {
+				SurfLogDumped();
+				g.dump_index++;
+				g.dump_left--;
+			}
 			return;
 		}
 	}
 	static const bool full_word = EnvBool("NPS5_PSM_DUMP_FULL", false);
 	const bool        full      = full_word || captured;
 	const uint32_t    w = full ? static_cast<uint32_t>(source.width) : 960u, h = full ? static_cast<uint32_t>(source.height) : 540u;
-	MTLTextureDescriptor* desc =
-	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-	                                                       width:w
-	                                                      height:h
-	                                                   mipmapped:NO];
-	desc.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-	desc.storageMode = MTLStorageModeShared;
-	id<MTLTexture> small = [g.device newTextureWithDescriptor:desc];
-	if (small == nil || g.present_pipeline == nil) {
+	id<MTLCommandBuffer> cb    = [g.queue commandBuffer];
+	// NPS5_PSM_DUMP_ORDERED=0: the read of the display buffer as before 12-13, in a command buffer that waits for nothing
+	// (it could show the buffer's picture of two frames before: the A-B-A "repeated frames" of all-frame captures).
+	static const bool ordered = EnvBool("NPS5_PSM_DUMP_ORDERED", true);
+	id<MTLTexture>       small = DumpCopy(cb, source, w, h, false, ordered && g.hooks_sync);
+	if (small == nil) {
 		return;
 	}
-	id<MTLCommandBuffer>     cb   = [g.queue commandBuffer];
-	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-	pass.colorAttachments[0].texture     = small;
-	pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
-	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-	SetPresentPipeline(enc);
-	[enc setFragmentTexture:source atIndex:0];
-	[enc setFragmentSamplerState:g.present_sampler atIndex:0];
-	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-	[enc endEncoding];
 	SurfLogDumped();
-	const int      index   = captured ? capture.Number() : g.dump_index++;
-	const uint64_t present = g.presents;
-	std::string    path    = g.dump_dir;
+	const int index = captured ? capture.Number() : g.dump_index++;
 	if (!captured) {
 		g.dump_left--;
 	}
-	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-		std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
-		[small getBytes:pixels.data()
-		    bytesPerRow:w * 4
-		     fromRegion:MTLRegionMake2D(0, 0, w, h)
-		    mipmapLevel:0];
-		uint64_t sum = 0;
-		for (size_t i = 0; i < pixels.size(); i += 4) {
-			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
-		}
-		char name[64];
-		if (captured) {
-			std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(present));
-		} else {
-			std::snprintf(name, sizeof(name), "frame_%03d.bmp", index);
-		}
-		uint8_t header[54] {};
-		const uint32_t size = 54 + w * h * 4;
-		header[0] = 'B';
-		header[1] = 'M';
-		std::memcpy(header + 2, &size, 4);
-		const uint32_t offset = 54, dib = 40, bpp_planes = 1u | (32u << 16u);
-		const int32_t  width = static_cast<int32_t>(w), height = -static_cast<int32_t>(h);
-		std::memcpy(header + 10, &offset, 4);
-		std::memcpy(header + 14, &dib, 4);
-		std::memcpy(header + 18, &width, 4);
-		std::memcpy(header + 22, &height, 4);
-		std::memcpy(header + 26, &bpp_planes, 4);
-		const std::string file = path + "/" + name;
-		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
-			std::fwrite(header, 1, sizeof(header), out);
-			std::fwrite(pixels.data(), 1, pixels.size(), out);
-			std::fclose(out);
-		}
-		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name,
-		             static_cast<unsigned long long>(present), w, h,
-		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
-	}];
+	char name[64];
+	if (captured) {
+		std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(g.presents));
+	} else {
+		std::snprintf(name, sizeof(name), shown_too || DumpShownMode() != 0 ? "srcframe_%03d.bmp" : "frame_%03d.bmp", index);
+	}
+	SaveDumpWhenDone(cb, small, w, h, g.dump_dir, name, g.presents);
 	if (Guard::WatchSide(cb, "frame dump")) {
 		[cb commit];
 	}
@@ -620,9 +658,20 @@ void DumpFrame(id<MTLTexture> source) {
 
 void AttachCompletion(id<MTLCommandBuffer> cb) {
 	g_committed.fetch_add(1);
-	const double committed = CACurrentMediaTime(); // the clock of GPUStartTime
+	const double   committed = CACurrentMediaTime(); // the clock of GPUStartTime
+	const uint64_t serial    = g_cb_serial;
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-		if (done.status == MTLCommandBufferStatusError || done.error != nil || Guard::Injected(done)) {
+		const bool failed = done.status == MTLCommandBufferStatusError || done.error != nil || Guard::Injected(done);
+		if (Fr::On()) {
+			const double gpu = done.GPUEndTime - done.GPUStartTime;
+			Fr::Complete(serial, gpu > 0 ? static_cast<uint64_t>(gpu * 1e6) : 0, static_cast<uint64_t>(done.status),
+			             done.error != nil ? static_cast<int64_t>(done.error.code) : -1, failed,
+			             static_cast<uint64_t>(std::max(0.0, CACurrentMediaTime() - committed) * 1e6));
+			if (failed) {
+				Fr::ErrorDump();
+			}
+		}
+		if (failed) {
 			std::fprintf(stderr, "[psm] cberror: %s\n",
 			             done.error != nil ? done.error.description.UTF8String : "status error");
 			// Out of memory is tolerated up to 32 times a minute (as the Kyty+KK guard does). With the guard its door
@@ -716,6 +765,7 @@ void SplitCommandBuffer(std::string label) {
 	const uint64_t  tick   = Sync::CurrentTick();
 	// Right after the pass's own NPS5_PSM_PASSLOG / NPS5_PSM_CSLOG line: `index` joins the two.
 	PSM_LOG("pass-rec %llu: %s", static_cast<unsigned long long>(index), label.c_str());
+	Fr::Commit(g_cb_serial, tick, Fr::CauseSplit);
 	[g.cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		static double first = 0, last = 0;
 		const double  start = done.GPUStartTime, end = done.GPUEndTime;
@@ -785,6 +835,7 @@ uint64_t UnsupportedTotal() noexcept { return g_unsupported_total.load(std::memo
 void FatalGpu(const char* why, int code) {
 	namespace Why = Hybrid::ExitReason;
 	std::fprintf(stderr, "[psm] fatal: %s\n", why);
+	Fr::FatalDump("gpufatal"); // before the guard's report and exit
 	if (Guard::Fatal(why)) { // with a guard: its report of what was in flight, the deny entry, exit 88
 		sleep(2);            // (another thread is in it already: it leaves, with what it knows)
 	}
@@ -843,7 +894,7 @@ void SetLayer(CAMetalLayer* layer) {
 	if (layer != nil) {
 		layer.device             = g.device;
 		layer.pixelFormat        = MTLPixelFormatBGRA8Unorm;
-		layer.framebufferOnly    = YES;
+		layer.framebufferOnly    = DumpShownMode() == 0; // NPS5_PSM_DUMP_SHOWN reads the drawable
 		layer.displaySyncEnabled = EnvBool("NPS5_PSM_VSYNC", false);
 		// Paced: one on the screen, one waiting for its place, one to draw into.
 		const bool paced = PacingOwn() || (PacingOn() && (g_limit_milli.Get() != 0 || g_limit.Get() != 0 || g_pacer.Get() != 0));
@@ -873,6 +924,14 @@ void SetLayer(CAMetalLayer* layer) {
 		Plants::g_title = title->id;
 		FoliageLever::SetDefaultRows(Plants::Rows(*title));
 	}
+}
+
+static void MemExtraForRecorder(FlightRec::MemExtra& e) {
+	const auto ds      = LibKernel::Memory::GetDebugStats();
+	e.direct_alloc_mb  = ds.direct_allocated >> 20u;
+	e.direct_mapped_mb = ds.direct_mapped >> 20u;
+	e.flexible_mb      = ds.flexible_used >> 20u;
+	e.value            = ds.direct_total >> 20u;
 }
 
 void InitDevice() {
@@ -953,6 +1012,7 @@ void InitDevice() {
 	}
 	Cache::StartCard();
 	StartWatchdog();
+	FlightRec::SetMemExtraProvider(&MemExtraForRecorder); // the 1 Hz EvMemExtra (swapchain.cpp's on the Vulkan path)
 	g.ready = true;
 }
 
@@ -982,6 +1042,7 @@ id<MTLCommandBuffer> CommandBuffer() {
 		                        ? MTLCommandBufferErrorOptionEncoderExecutionStatus
 		                        : MTLCommandBufferErrorOptionNone;
 		g.cb = [g.queue commandBufferWithDescriptor:desc];
+		g_cb_serial++;
 		BeginCommandBuffer(g.cb);
 	}
 	return g.cb;
@@ -1010,6 +1071,31 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor)
 		                                            z != nil ? 1 : 0];
 	}
 	g_counters.render_passes.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		uint8_t         codes[10] {};
+		uint64_t        count = 0;
+		for (uint32_t i = 0; i < 8; i++) {
+			MTLRenderPassColorAttachmentDescriptor* a = descriptor.colorAttachments[i];
+			if (a.texture != nil) {
+				codes[i] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(a.loadAction)));
+				count++;
+			}
+		}
+		if (descriptor.depthAttachment.texture != nil) {
+			codes[8] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(descriptor.depthAttachment.loadAction)));
+			count++;
+		}
+		if (descriptor.stencilAttachment.texture != nil) {
+			codes[9] = static_cast<uint8_t>(Fr::LoadCode(static_cast<int>(descriptor.stencilAttachment.loadAction)));
+			count++;
+		}
+		id<MTLTexture> c0 = descriptor.colorAttachments[0].texture;
+		id<MTLTexture> sz = c0 != nil ? c0 : descriptor.depthAttachment.texture;
+		Fr::Encoder(Fr::KindRender, ++fr_serial,
+		            Fr::PackSize(c0 != nil ? c0.pixelFormat : 0, sz != nil ? sz.width : 0, sz != nil ? sz.height : 0),
+		            Fr::PackLoads(codes, count), g.presents);
+	}
 	DumpPassBegin(descriptor);
 	if (PassCommit()) {
 		g.pass_draws = PassDraws();
@@ -1069,6 +1155,10 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 		                                             (unsigned long long)g.presents];
 	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		Fr::Encoder(Fr::KindCompute, ++fr_serial, 0, 0, g.presents);
+	}
 	if (loose) {
 		Sync::BeginsLoose();
 	}
@@ -1095,6 +1185,10 @@ id<MTLBlitCommandEncoder> BlitEncoder() {
 	g.blit = [CommandBuffer() blitCommandEncoder];
 	g.blit.label = @"blit";
 	g_counters.blit_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (Fr::On()) {
+		static uint64_t fr_serial = 0;
+		Fr::Encoder(Fr::KindBlit, ++fr_serial, 0, 0, g.presents);
+	}
 	if (g.hooks_sync) {
 		Sync::OnBlitEncoderBegin(g.blit);
 	}
@@ -1124,6 +1218,10 @@ uint64_t Commit(const char* cause) {
 	CommitUploads();
 	Memory::CommitResidency();
 	const uint64_t tick = Sync::OnCommit(g.cb);
+	if (Fr::On()) {
+		Fr::Commit(g_cb_serial, tick,
+		           std::strcmp(cause, "frame") == 0 ? Fr::CauseFrame : std::strcmp(cause, "present") == 0 ? Fr::CausePresent : Fr::CauseOther);
+	}
 	AttachCompletion(g.cb);
 	// Held back while the GPU stalls: a tick that is never committed never completes.
 	bool watched = !GuardOn() || Guard::Watch(g.cb);
@@ -1153,14 +1251,21 @@ void PresentTexture(id<MTLTexture> texture) {
 		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
 	}
 	Cache::FollowScene();
+	g.dump_due   = texture != nil && g.dump_left > 0 && g.dump_times.Due(g.presents, CACurrentMediaTime());
+	g.dump_saved = false;
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {
 			EndEncoders();
 			// The frame's work goes to the GPU before this thread may block for a drawable.
 			static const bool split = EnvBool("NPS5_PSM_PRESENT_SPLIT", true);
+			// NPS5_PSM_PRESENT_AFTER_FRAME=1 (off): the present waits on the GPU for the frame's last command buffer
+			// (psm_present_order.h); the CPU does not wait.
+			static FrameGate gate(split && EnvBool("NPS5_PSM_PRESENT_AFTER_FRAME", false) ? g.device : nil);
+			gate.FrameEnd(gate.On() ? CommandBuffer() : nil);
 			if (split) {
 				Commit("frame");
 			}
+			gate.PresentStart(gate.On() ? CommandBuffer() : nil);
 			FollowWindow();
 			const auto          asked    = NowNs();
 			id<CAMetalDrawable> drawable = [g.layer nextDrawable];
@@ -1195,6 +1300,7 @@ void PresentTexture(id<MTLTexture> texture) {
 					Sync::OnRenderEncoderEnd(enc);
 				}
 				[enc endEncoding];
+				DumpShown(drawable.texture);
 				const double interval = PaceInterval();
 				PaceLayer(g.layer, interval);
 				Present(drawable, interval);
@@ -1202,6 +1308,7 @@ void PresentTexture(id<MTLTexture> texture) {
 		}
 	}
 	Commit("present");
+	Fr::Present(g.presents); // EvPsmFrame + the recorder's present (gap/slow-frame triggers)
 	Sync::BoundFrames();
 	DumpTextureQueue();
 	DumpFrame(texture);

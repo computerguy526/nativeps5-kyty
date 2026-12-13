@@ -1451,6 +1451,11 @@ void StartSelfMemoryLimit() {
 						             limit, level.FactorPermille() / 10, level.Windows());
 					}
 				}
+				if (const auto listener =
+				        Hybrid::g_footprint_listener.load(std::memory_order_acquire);
+				    listener != nullptr) {
+					listener(mib, static_cast<uint64_t>(limit));
+				}
 				if (mib > static_cast<uint64_t>(limit)) {
 					std::fprintf(stderr,
 					             "[RED] self memory limit: kyty: footprint %llu MiB > %ld MiB, "

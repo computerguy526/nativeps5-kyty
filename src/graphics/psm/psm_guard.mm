@@ -1,5 +1,6 @@
 // psmetal guard (see psm_guard.h). Self-contained: Metal + libc/libc++ only.
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_flightrec.h"
 
 #include "hybrid/exitReason.h"
 #if defined(KEEL_GPU)
@@ -120,6 +121,8 @@ void Leave(const State& s, Why::Reason reason, const std::string& words) {
 	(void)Why::Say(reason, words, path);
 #endif
 	const int code = Why::Code(reason);
+	Fr::Guard(Fr::GuardLeave, static_cast<uint64_t>(code));
+	Fr::FatalDump("guard"); // the flight recorder's rings before the process leaves (_exit runs no atexit)
 	if (const auto fn = g_exit.load()) {
 		fn(code);
 		return;
@@ -290,6 +293,7 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	if (it != s.in_flight.end() && it->second.verdict != 0) return it->second.verdict; // another handler brought it
 	if (!s.enabled) return 1;
 	s.stats.errors++;
+	Fr::Guard(Fr::GuardError, static_cast<uint64_t>(static_cast<int64_t>(code)), id, oom ? 1u : 0u);
 	int verdict = 3;
 	if (oom) {
 		// Momentary (wired memory short): the buffer's work is lost. 32 a minute as kk-safe.
@@ -350,6 +354,7 @@ void Step(uint64_t now) {
 		std::snprintf(line, sizeof(line), "[psm] guard: no command buffer completed for %llu ms: submitting stopped\n",
 		              static_cast<unsigned long long>(stall / Ms));
 		WriteAll(2, line);
+		Fr::Guard(Fr::GuardStall, stall / Ms, s.in_flight.begin()->first);
 	}
 	if (stall >= s.exit_ns) {
 		s.exiting = true;
@@ -371,6 +376,7 @@ void Complete(uint64_t id, uint64_t now) {
 		s.stats.stopped = false;
 		s.stats.recovered++;
 		g_stopped.store(false);
+		Fr::Guard(Fr::GuardRecovered, 0, id);
 		WriteAll(2, "[psm] guard: the GPU goes on: submitting again\n");
 	}
 }

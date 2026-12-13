@@ -2978,6 +2978,15 @@ id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 			}
 		}
 	}
+	if (best != nullptr && SurfWindow().Hits(best->address, best->size)) [[unlikely]] {
+		// NPS5_PSM_SURF_LOG: what a present shows, and every other surface it could have shown.
+		SurfLine("displayed", *best);
+		for (const auto& p: *SurfacesAt(address)) {
+			if (p.get() != best) {
+				SurfLine("  display candidate", *p);
+			}
+		}
+	}
 	if (best == nullptr) {
 		return nil;
 	}

@@ -111,6 +111,64 @@ void MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups) {
 	}
 }
 
+MeshSplit SplitMeshDraw(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances, std::vector<MeshPart>& out) {
+	out.clear();
+	const uint32_t primitives = mesh.InputPrimitiveCount(count);
+	if (primitives == 0 || instances == 0 || mesh.primitives_per_group == 0) {
+		return MeshSplit::Empty;
+	}
+	if (MeshDrawFits(mesh, count, instances)) {
+		return MeshSplit::Fits;
+	}
+	const auto type = static_cast<Prospero::PrimitiveType>(mesh.input_primitive);
+	if (type == Prospero::PrimitiveType::kTriFan) {
+		return MeshSplit::Fan;
+	}
+	const bool strip = mesh.InputPrimitiveStep() != mesh.InputPrimitiveSize();
+	// Instances a part: as many as fit with one group each.
+	const uint32_t inst_part = std::min<uint32_t>(instances, MaxTotalGroups);
+	// Groups a part with that many instances, then primitives (whole groups; strips: even).
+	uint64_t groups = std::min<uint64_t>(MaxGroups, MaxTotalGroups / inst_part);
+	uint64_t prims  = std::min<uint64_t>(groups * mesh.primitives_per_group, MaxPrimitives / inst_part);
+	if (prims > mesh.primitives_per_group) {
+		prims -= prims % mesh.primitives_per_group;
+	}
+	if (strip && prims > 1) {
+		prims &= ~uint64_t {1};
+	}
+	if (prims == 0) {
+		return MeshSplit::TooMany;
+	}
+	const uint64_t prim_parts = (primitives + prims - 1) / prims;
+	const uint64_t inst_parts = (instances + inst_part - 1) / inst_part;
+	if (prim_parts * inst_parts > MaxSplitParts) {
+		return MeshSplit::TooMany;
+	}
+	for (uint64_t i = 0; i < inst_parts; i++) {
+		const auto first_instance = static_cast<uint32_t>(i * inst_part);
+		const auto n_inst         = std::min<uint32_t>(inst_part, instances - first_instance);
+		for (uint64_t p = 0; p < prim_parts; p++) {
+			const auto first = static_cast<uint32_t>(p * prims);
+			out.push_back({first, static_cast<uint32_t>(std::min<uint64_t>(prims, primitives - first)), first_instance, n_inst});
+		}
+	}
+	return MeshSplit::Split;
+}
+
+MeshDraw MeshPartDraw(const ShaderMeshInputInfo& mesh, const MeshDraw& draw, const MeshPart& part) {
+	MeshDraw   d     = draw;
+	const auto start = part.first_primitive * mesh.InputPrimitiveStep();
+	d.count          = mesh.InputVertexCount(part.primitives);
+	if (draw.index_size != 0) {
+		d.index_address += uint64_t {start} * draw.index_size;
+	} else {
+		d.first_vertex += start;
+	}
+	d.first_instance += part.first_instance;
+	d.instance_count = part.instances;
+	return d;
+}
+
 // As DrawPrep::DecidePrimitiveRestart with custom markers allowed (host_gpu/renderer/renderDraw.cpp).
 std::optional<uint32_t> RestartMarker(uint32_t control, uint32_t reset_index,
                                       Prospero::PrimitiveType type, uint32_t index_size) {
