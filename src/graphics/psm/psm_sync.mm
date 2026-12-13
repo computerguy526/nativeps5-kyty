@@ -1,6 +1,7 @@
 // psm: timeline, completion operations, fences, CP memory packets (psm_sync.h).
 
 #include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_eop_clock.h"
 
 #include "graphics/psm/psm_guard.h"
 
@@ -573,6 +574,10 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 		}
 		if (done.status == MTLCommandBufferStatusError || Guard::Injected(done)) {
 			ReportCommandBufferError(tick, done);
+		}
+		// NPS5_PSM_EOP_CBTIME: the tick's GPU times, before it counts as complete (psm_eop_clock.h).
+		if (EopClock::On()) [[unlikely]] {
+			EopClock::NoteCompleted(tick, done.GPUStartTime, done.GPUEndTime);
 		}
 		Completed(tick);
 	}];

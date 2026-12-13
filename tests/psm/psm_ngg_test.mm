@@ -273,4 +273,85 @@ PSM_TEST(mesh_record_kernel_matches_the_twin) {
 	}
 }
 
+// NPS5_PSM_MESH_SPLIT: a draw over the bounds becomes parts that each fit and together cover every primitive of every
+// instance exactly once, in order.
+namespace {
+ShaderMeshInputInfo SplitMesh(Prospero::PrimitiveType type, uint32_t per_group) {
+	ShaderMeshInputInfo m;
+	m.input_primitive      = static_cast<uint32_t>(type);
+	m.primitives_per_group = per_group;
+	m.max_vertices         = 64;
+	m.max_primitives       = per_group;
+	return m;
+}
+// Checks the parts of a draw: each fits, the primitive ranges tile [0, primitives) for every instance range, and the
+// part draws address the right indices / vertices.
+void CheckParts(const ShaderMeshInputInfo& m, uint32_t count, uint32_t instances, bool indexed) {
+	std::vector<MeshPart> parts;
+	PSM_CHECK(!MeshDrawFits(m, count, instances));
+	PSM_CHECK(SplitMeshDraw(m, count, instances, parts) == MeshSplit::Split);
+	PSM_CHECK(!parts.empty() && parts.size() <= MaxSplitParts);
+	const uint32_t primitives = m.InputPrimitiveCount(count);
+	const bool     strip      = m.InputPrimitiveStep() != m.InputPrimitiveSize();
+	MeshDraw       draw;
+	draw.count = count; draw.instance_count = instances; draw.first_vertex = 7; draw.first_instance = 3;
+	draw.index_size = indexed ? 2 : 0; draw.index_address = indexed ? 0x10000 : 0;
+	uint64_t covered = 0;
+	uint32_t next_prim = 0, inst = 0;
+	for (const auto& p: parts) {
+		const auto d = MeshPartDraw(m, draw, p);
+		PSM_CHECK(MeshDrawFits(m, d.count, d.instance_count));
+		PSM_CHECK(m.InputPrimitiveCount(d.count) == p.primitives);
+		if (p.first_instance != inst) { // a new instance range starts at primitive 0
+			PSM_CHECK(next_prim == primitives);
+			PSM_CHECK(p.first_instance == inst + parts[0].instances);
+			inst = p.first_instance; next_prim = 0;
+		}
+		PSM_CHECK(p.first_primitive == next_prim);
+		if (strip) {
+			PSM_CHECK(p.first_primitive % 2 == 0); // the winding stays
+		}
+		const uint32_t start = p.first_primitive * m.InputPrimitiveStep();
+		if (indexed) {
+			PSM_CHECK(d.index_address == 0x10000 + uint64_t {start} * 2 && d.first_vertex == 7);
+		} else {
+			PSM_CHECK(d.first_vertex == 7 + start && d.index_address == 0);
+		}
+		PSM_CHECK(d.first_instance == 3 + p.first_instance);
+		next_prim += p.primitives;
+		covered += uint64_t {p.primitives} * p.instances;
+	}
+	PSM_CHECK(next_prim == primitives);
+	PSM_CHECK(covered == uint64_t {primitives} * instances);
+}
+} // namespace
+
+PSM_TEST(mesh_split_too_many_groups) {
+	const auto list = SplitMesh(Prospero::PrimitiveType::kTriList, 1);
+	CheckParts(list, 3u * 70000u, 1, true);    // 70,000 groups
+	CheckParts(list, 3u * 70000u, 1, false);
+	const auto strip = SplitMesh(Prospero::PrimitiveType::kTriStrip, 3);
+	CheckParts(strip, 2u + 3u * 70001u, 1, true);
+}
+PSM_TEST(mesh_split_too_many_instances) {
+	const auto list = SplitMesh(Prospero::PrimitiveType::kTriList, 64);
+	CheckParts(list, 3u * 64u * 300u, 400, true); // 300 groups x 400 instances
+	CheckParts(list, 3u * 64u, 70000, false);     // one group, 70,000 instances
+}
+PSM_TEST(mesh_split_too_many_primitives) {
+	const auto list = SplitMesh(Prospero::PrimitiveType::kTriList, 128);
+	CheckParts(list, 3u * 128u * 9000u, 1, true); // 1.15 M primitives, 9,000 groups
+}
+// Negative controls: draws that fit are not split, fans and absurd draws stay left out.
+PSM_TEST(mesh_split_refuses) {
+	std::vector<MeshPart> parts;
+	const auto list = SplitMesh(Prospero::PrimitiveType::kTriList, 64);
+	PSM_CHECK(SplitMeshDraw(list, 3u * 64u * 10u, 2, parts) == MeshSplit::Fits && parts.empty());
+	PSM_CHECK(SplitMeshDraw(list, 0, 1, parts) == MeshSplit::Empty);
+	PSM_CHECK(SplitMeshDraw(list, 300, 0, parts) == MeshSplit::Empty);
+	const auto fan = SplitMesh(Prospero::PrimitiveType::kTriFan, 1);
+	PSM_CHECK(SplitMeshDraw(fan, 2u + 70000u, 1, parts) == MeshSplit::Fan && parts.empty());
+	PSM_CHECK(SplitMeshDraw(list, 0xFFFFFFF0u, 60000, parts) == MeshSplit::TooMany && parts.empty());
+}
+
 PSM_TEST_MAIN()

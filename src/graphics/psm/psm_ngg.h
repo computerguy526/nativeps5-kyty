@@ -48,6 +48,24 @@ struct MeshDraw {
 [[nodiscard]] bool     MeshDrawFits(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances);
 void                   MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups);
 
+// NPS5_PSM_MESH_SPLIT=1 (default off): a direct mesh draw over MeshDrawFits' bounds (more than 65,535 groups, groups x
+// instances over 65,536 or primitives x instances over 2^20) is drawn as parts that each fit, instead of being left
+// out. A part is whole primitives (strips: an even number, so the winding stays) and a range of instances; each part
+// is pushed as a draw of its own (as the primitive-restart segments are), so a shader's primitive and group ids start
+// again at each part: hence opt-in. Fans cannot be cut (every triangle shares the first vertex). A draw of more than
+// MaxSplitParts parts stays left out (a garbage count must not become a long GPU job).
+struct MeshPart {
+	uint32_t first_primitive = 0, primitives = 0;
+	uint32_t first_instance = 0, instances = 0; // relative to the draw's
+};
+inline constexpr uint32_t MaxSplitParts = 64;
+enum class MeshSplit : uint8_t { Fits, Split, Fan, TooMany, Empty };
+// The parts of a draw of `count` vertices/indices and `instances` (out is cleared; filled only for Split).
+[[nodiscard]] MeshSplit SplitMeshDraw(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances,
+                                      std::vector<MeshPart>& out);
+// The draw of one part.
+[[nodiscard]] MeshDraw MeshPartDraw(const ShaderMeshInputInfo& mesh, const MeshDraw& draw, const MeshPart& part);
+
 // Primitive restart (KYTY_MESH_RESTART=1). A mesh shader fetches its own indices and knows no
 // marker, so every run of a strip or fan between two of them is drawn by itself.
 struct MeshSegment {

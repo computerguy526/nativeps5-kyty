@@ -82,6 +82,19 @@ struct State {
 	// statistics
 	uint64_t last_ns = 0, last_scaled = 0, last_skipped = 0, last_kept = 0, last_failed = 0, last_input = 0;
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+	// Render sizes of the evaluations since the last report (dynamic resolution: KYTY_EOP_TIMESTAMPS=cbtime): size -> count.
+	std::array<std::pair<uint32_t, uint32_t>, 8> sizes {};
+	void NoteSize(uint32_t w, uint32_t h) {
+		const uint32_t key = (w << 16u) | (h & 0xffffu);
+		for (auto& [k, n]: sizes) {
+			if (n == 0 || k == key) {
+				k = key;
+				n++;
+				return;
+			}
+		}
+		sizes.back() = {0xffffffffu, sizes.back().second + 1}; // "other"
+	}
 	explicit State(const UeSettings& settings): adapter(settings) {}
 };
 State* g_state = nullptr; // set by Init, never freed
@@ -191,6 +204,20 @@ void Report(State& s) {
 	        static_cast<unsigned long long>(stats.sharpened),
 	        static_cast<unsigned long long>(stats.resets), stats.scalers, stats.textures,
 	        static_cast<double>(stats.bytes) / 1048576.0);
+	if (s.sizes[0].second != 0 && s.sizes[1].second != 0) { // more than one render size in the window
+		char   text[256] = "";
+		size_t at        = 0;
+		for (const auto& [k, n]: s.sizes) {
+			if (n != 0 && at < sizeof(text)) {
+				at += static_cast<size_t>(k == 0xffffffffu ? std::snprintf(text + at, sizeof(text) - at, " other %u", n)
+				                                           : std::snprintf(text + at, sizeof(text) - at, " %ux%u %u", k >> 16u, k & 0xffffu, n));
+			}
+		}
+		PSM_LOG("metalfx 10 s render sizes:%s", text);
+	} else if (s.sizes[0].second != 0) {
+		PSM_LOG("metalfx 10 s render sizes: %ux%u %u", s.sizes[0].first >> 16u, s.sizes[0].first & 0xffffu, s.sizes[0].second);
+	}
+	s.sizes        = {};
 	s.last_ns      = now;
 	s.last_scaled  = a.scaled;
 	s.last_skipped = a.skipped;
@@ -318,6 +345,7 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 	s.adapter.Done(flip, ok);
 	s.in_w  = job.frame.in_w;
 	s.in_h  = job.frame.in_h;
+	s.NoteSize(s.in_w, s.in_h);
 	s.out_w = job.frame.out_w;
 	s.out_h = job.frame.out_h;
 	Report(s);
@@ -642,6 +670,7 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		        frame.in_w, frame.in_h, frame.out_w, frame.out_h);
 	}
 	s.in_w = frame.in_w, s.in_h = frame.in_h, s.out_w = frame.out_w, s.out_h = frame.out_h;
+	s.NoteSize(s.in_w, s.in_h);
 	if (full != nil) {
 		s.out_w = static_cast<uint32_t>(full.width), s.out_h = static_cast<uint32_t>(full.height);
 	}

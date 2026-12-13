@@ -1077,6 +1077,46 @@ void CheckMeshIndirect(const ShaderMeshInputInfo& mesh, const DrawArgs& args, bo
 
 // NPS5_PSM_CLAMP_DRAWS=1 (off): the records of indirect draws go through ClampRecords. (A garbage one keeps the GPU busy
 // for seconds: 16 million vertices of full-screen triangles are enough.)
+// A direct mesh draw over MeshDrawFits' bounds (psm_ngg.h MeshSplit): left out, as before, unless NPS5_PSM_MESH_SPLIT=1
+// draws it in parts. Counted either way; the first 8 and then one in 64 get a line.
+void EncodeMeshOver(id<MTLRenderCommandEncoder> encoder, const ShaderMeshInputInfo& mesh, const MeshDraw& draw,
+                    const uint32_t workgroup[3], uint32_t* push, bool split_groups, uint64_t shader) {
+	static const bool             word = EnvBool("NPS5_PSM_MESH_SPLIT", false);
+	static std::atomic<uint64_t>  over {0}, split {0}, parts_total {0}, dropped {0};
+	thread_local std::vector<MeshPart> parts;
+	const auto verdict = SplitMeshDraw(mesh, draw.count, draw.instance_count, parts);
+	const auto n       = over.fetch_add(1, std::memory_order_relaxed) + 1;
+	const bool drawn   = word && verdict == MeshSplit::Split;
+	if (drawn) {
+		split.fetch_add(1, std::memory_order_relaxed);
+		parts_total.fetch_add(parts.size(), std::memory_order_relaxed);
+		for (const auto& part: parts) {
+			const auto one = MeshPartDraw(mesh, draw, part);
+			MeshPush(one, push, split_groups);
+			[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+			EncodeMesh(encoder, mesh, one, workgroup);
+		}
+		// The push block holds the draw's own dwords again (later stages of this draw read it).
+		MeshPush(draw, push, split_groups);
+	} else {
+		dropped.fetch_add(1, std::memory_order_relaxed);
+		Unsupported("mesh draw too large");
+	}
+	if (n <= 8 || n % 64 == 0) {
+		const char* what = drawn                           ? "drawn in parts"
+		                   : verdict == MeshSplit::Split   ? "left out (NPS5_PSM_MESH_SPLIT=1 draws it in parts)"
+		                   : verdict == MeshSplit::Fan     ? "left out (a fan cannot be cut)"
+		                   : verdict == MeshSplit::TooMany ? "left out (more parts than a draw may have)"
+		                                                   : "left out";
+		PSM_LOG("mesh draw over the bounds (shader %016llx): %u vertices, %u instances, %u groups of %u primitives, type %u: %s, "
+		        "%zu parts; so far %llu over, %llu split (%llu parts), %llu left out",
+		        static_cast<unsigned long long>(shader), draw.count, draw.instance_count, MeshGroups(mesh, draw.count),
+		        mesh.primitives_per_group, mesh.input_primitive, what, drawn ? parts.size() : size_t {0},
+		        static_cast<unsigned long long>(n), static_cast<unsigned long long>(split.load()),
+		        static_cast<unsigned long long>(parts_total.load()), static_cast<unsigned long long>(dropped.load()));
+	}
+}
+
 bool ClampsDraws() {
 	static const bool on = EnvBool("NPS5_PSM_CLAMP_DRAWS", false);
 	return on;
@@ -2379,17 +2419,30 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 				                      threadsPerMeshThreadgroup:MTLSizeMake(threads[0], threads[1],
 				                                                            threads[2])];
 				d.counters.indirect_draws++;
-			} else if (!d.mesh_segments.empty()) {
-				for (const auto& segment: d.mesh_segments) {
-					MeshDraw part = mesh_draw;
-					part.count    = segment.count;
-					part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
-					MeshPush(part, push, vertex_info.mesh.split_groups != 0);
-					[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
-					EncodeMesh(encoder, vertex_info.mesh, part, vertex_module->refl.workgroup);
-				}
 			} else {
-				EncodeMesh(encoder, vertex_info.mesh, mesh_draw, vertex_module->refl.workgroup);
+				// pushed: the push block already holds this draw's dwords.
+				const auto encode = [&](const MeshDraw& one, bool pushed) {
+					if (!MeshDrawFits(vertex_info.mesh, one.count, one.instance_count)) {
+						EncodeMeshOver(encoder, vertex_info.mesh, one, vertex_module->refl.workgroup, push,
+						               vertex_info.mesh.split_groups != 0, vertex->info.shader_hash);
+						return;
+					}
+					if (!pushed) {
+						MeshPush(one, push, vertex_info.mesh.split_groups != 0);
+						[encoder setMeshBytes:push length:PushConstantBytes atIndex:PushBufferIndex];
+					}
+					EncodeMesh(encoder, vertex_info.mesh, one, vertex_module->refl.workgroup);
+				};
+				if (!d.mesh_segments.empty()) {
+					for (const auto& segment: d.mesh_segments) {
+						MeshDraw part = mesh_draw;
+						part.count    = segment.count;
+						part.index_address += uint64_t {segment.first} * mesh_draw.index_size;
+						encode(part, false);
+					}
+				} else {
+					encode(mesh_draw, true);
+				}
 			}
 			d.counters.mesh_draws++;
 		} else if (indirect) {
