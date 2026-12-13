@@ -1233,8 +1233,19 @@ void PresentTexture(id<MTLTexture> texture) {
 			EndEncoders();
 			// The frame's work goes to the GPU before this thread may block for a drawable.
 			static const bool split = EnvBool("NPS5_PSM_PRESENT_SPLIT", true);
+			// NPS5_PSM_PRESENT_AFTER_FRAME=1 (a diagnostic, off): the present's command buffer starts on the GPU only once the
+			// frame's last one has completed (a shared event), whatever the fences say; the CPU does not wait.
+			static const bool after_frame = split && EnvBool("NPS5_PSM_PRESENT_AFTER_FRAME", false);
+			static id<MTLSharedEvent> frame_event = after_frame ? [g.device newSharedEvent] : nil;
+			static uint64_t           frame_value = 0;
+			if (frame_event != nil) {
+				[CommandBuffer() encodeSignalEvent:frame_event value:++frame_value];
+			}
 			if (split) {
 				Commit("frame");
+			}
+			if (frame_event != nil) {
+				[CommandBuffer() encodeWaitForEvent:frame_event value:frame_value];
 			}
 			FollowWindow();
 			const auto          asked    = NowNs();
