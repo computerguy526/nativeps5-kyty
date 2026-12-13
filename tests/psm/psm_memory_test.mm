@@ -332,6 +332,68 @@ void TestDescribe() {
 	UnmapGuest(at, 64 * MB);
 }
 
+uint64_t WindowBytesIn(uint64_t lo, uint64_t hi);
+void     WriteList(const std::string& path, const std::vector<std::pair<uint64_t, uint64_t>>& v);
+
+bool ListCovers(const std::vector<Libs::Graphics::Psm::Premap::Range>& list, uint64_t lo, uint64_t hi) {
+	for (const auto& r: list) {
+		if (r.lo <= lo && r.hi >= hi) return true;
+	}
+	return false;
+}
+
+// NPS5_PSM_PREMAP_ALL (entryhitch): a window the session made and lost again (idle) is still in the list it writes; windows
+// the list makes ahead stay through the grace. Negative controls: the same without ALL / without grace.
+void TestPremapAll() {
+	const std::string path = std::string(std::getenv("TMPDIR") != nullptr ? std::getenv("TMPDIR") : "/tmp") + "/psm_premap_all_test.txt";
+	const uint64_t    at   = Base + (uint64_t {44} << 30u);
+	const auto        old_frames = M::g_resident_frames;
+	const auto        old_budget = M::g_resident_budget;
+	MapGuest(at, 64 * MB);
+	Fill(at, 64 * MB, 9);
+	for (const bool all: {false, true}) {
+		WriteList(path, {});
+		M::g_premap_all   = all;
+		M::g_premap_grace = 0;
+		M::SetPremap(path.c_str(), 16, 3072);
+		M::g_resident_frames = 4;
+		M::g_resident_budget = 0;
+		CHECK(M::Resolve(at + 1 * MB, 4096)); // a window the game's draw asked for (a streaming burst)
+		CHECK(WindowBytesIn(at, at + 2 * MB) != 0);
+		for (int i = 0; i < 12; i++) M::FrameEnd(); // idle: evicted
+		CHECK(WindowBytesIn(at, at + 2 * MB) == 0);
+		const auto list = M::PremapCollect();
+		CHECK(ListCovers(list, at + 1 * MB, at + 1 * MB + 4096) == all); // ALL keeps it; without ALL it is lost
+	}
+	// Grace: the list makes [at+16 MB, +32 MB) ahead; with grace 100 it outlives 4 idle flips, without grace it does not.
+	for (const uint64_t grace: {uint64_t {0}, uint64_t {100}}) {
+		for (int i = 0; i < 12; i++) M::FrameEnd(); // nothing left from before
+		WriteList(path, {{at + 16 * MB, at + 32 * MB}});
+		M::g_premap_all   = true;
+		M::g_premap_grace = grace;
+		M::SetPremap(path.c_str(), 16, 3072);
+		M::g_resident_frames = 4;
+		M::FrameEnd(); // made here
+		bool made = WindowBytesIn(at + 16 * MB, at + 32 * MB) == 16 * MB;
+		for (int i = 0; i < 3 && !made; i++) {
+			M::FrameEnd();
+			made = WindowBytesIn(at + 16 * MB, at + 32 * MB) == 16 * MB;
+		}
+		CHECK(made);
+		for (int i = 0; i < 12; i++) M::FrameEnd();
+		CHECK((WindowBytesIn(at + 16 * MB, at + 32 * MB) != 0) == (grace != 0));
+		for (int i = 0; i < 120 && WindowBytesIn(at + 16 * MB, at + 32 * MB) != 0; i++) M::FrameEnd();
+		CHECK(WindowBytesIn(at + 16 * MB, at + 32 * MB) == 0); // after the grace it is idle like any other
+	}
+	M::SetPremap(nullptr, 16, 3072);
+	M::g_premap_all      = false;
+	M::g_premap_grace    = 0;
+	M::g_resident_frames = old_frames;
+	M::g_resident_budget = old_budget;
+	(void)std::remove(path.c_str());
+	UnmapGuest(at, 64 * MB);
+}
+
 // NPS5_PSM_PREMAP: windows made at the flips from a remembered list.
 uint64_t WindowBytesIn(uint64_t lo, uint64_t hi) {
 	uint64_t n = 0;
@@ -1122,6 +1184,7 @@ PSM_TEST(guest_memory) {
 	TestBatchPublish(gpu);
 	TestDescribe();
 	TestPremap(gpu);
+	TestPremapAll();
 	TestOrdered(gpu);
 	TestEviction(gpu);
 	TestUpload(gpu);

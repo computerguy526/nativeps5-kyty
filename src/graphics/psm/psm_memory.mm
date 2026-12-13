@@ -440,6 +440,14 @@ uint64_t                     g_premap_budget_ns = 0; // the longest a flip looks
 uint64_t                     g_premap_made      = 0;
 uint64_t                     g_premap_save_changes = 0; // g_window_changes at the last save
 uint64_t                     g_premap_save_frame   = 0;
+// NPS5_PSM_PREMAP_ALL=1 (entryhitch 12-13, default off): the list keeps every window made in the session, not only the ones alive
+// at a save (a level's streaming burst is evicted before the next save: it never reached the list); windows the list makes
+// ahead are kept from idle eviction for NPS5_PSM_PREMAP_GRACE flips (default 600), so they are still there when the game
+// first draws from them.
+bool                         g_premap_all    = false;
+uint64_t                     g_premap_grace  = 0;
+bool                         g_premap_making = false; // PremapStep is making windows (g_win_lock held)
+std::vector<Premap::Range>   g_premap_seen;           // windows made since the last collect (with g_premap_all)
 constexpr uint32_t           PremapAttempts  = 900;  // flips a piece may wait for its memory
 constexpr uint32_t           PremapScan      = 64;   // pieces looked at a flip
 constexpr uint64_t           PremapSaveFrames = 1800;
@@ -540,6 +548,10 @@ Window* MakeWindow(uint64_t lo, uint64_t hi, bool alias) {
 	w->buffer = buffer;
 	w->alias  = alias;
 	w->used   = g_frame;
+	if (g_premap_all && g_premap_per_frame != 0 && !alias) {
+		g_premap_seen.push_back({lo, hi});
+		if (g_premap_making) w->used = g_frame + g_premap_grace; // not idle before the game had a chance to use it
+	}
 	AddResident(buffer, ResidencyClass::Static);
 	if (!alias) {
 		// Committed work may read the page table as it changes: the memory is resident first.
@@ -809,7 +821,7 @@ void EvictIdle() {
 	}
 	std::vector<Window*> idle;
 	for (const auto& [base, w]: g_windows) {
-		if (g_frame - w->used < g_resident_frames) continue;
+		if (w->used > g_frame || g_frame - w->used < g_resident_frames) continue; // (in a premap grace: used is ahead)
 		bool stays = false;
 		for (uint64_t slot = w->base >> SlotBits; slot <= (w->end - 1) >> SlotBits && !stays; slot++) {
 			stays = TestBit(g_bda_used, slot);
@@ -1441,6 +1453,7 @@ void SetPremap(const char* path, uint64_t mb_per_frame, uint64_t cap_mb, uint64_
 	g_premap_path.clear();
 	g_premap_per_frame = 0;
 	g_premap_made      = 0;
+	g_premap_seen.clear();
 	if (path == nullptr || *path == 0 || mb_per_frame == 0) return;
 	g_premap_path      = path;
 	g_premap_per_frame = mb_per_frame << 20u;
@@ -1477,6 +1490,8 @@ void Init(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	if (const char* v = std::getenv("NPS5_PSM_PREMAP"); v != nullptr && *v != 0) {
 		// (EnvMb gives bytes; SetPremap takes MB: psm-hitch4 passed the bytes on, so neither limit held in a game.)
 		const char* us = std::getenv("NPS5_PSM_PREMAP_US");
+		g_premap_all   = EnvOn("NPS5_PSM_PREMAP_ALL", false);
+		g_premap_grace = g_premap_all ? static_cast<uint64_t>(std::max<int64_t>(0, EnvInt("NPS5_PSM_PREMAP_GRACE", 600))) : 0;
 		SetPremap(v, EnvMb("NPS5_PSM_PREMAP_MB", 48) >> 20u, EnvMb("NPS5_PSM_PREMAP_CAP_MB", 3072) >> 20u,
 		          us != nullptr && *us != 0 ? std::strtoull(us, nullptr, 0) : 1500);
 	}
@@ -1908,7 +1923,9 @@ void PremapStep() {
 			g_premap_queue.Clear(); // the memory budget is the limit: no more of the list
 			return;
 		}
+		g_premap_making = true;
 		MapGaps(r.lo, hi);
+		g_premap_making = false;
 		g_premap_made += size;
 		spent += size;
 		Add(g_stats.premap_bytes, size);
@@ -1918,6 +1935,11 @@ void PremapStep() {
 
 // The list to keep: the earlier one and every window now. g_win_lock held.
 std::vector<Premap::Range> PremapCollect() {
+	if (g_premap_all && !g_premap_seen.empty()) {
+		g_premap_known.insert(g_premap_known.end(), g_premap_seen.begin(), g_premap_seen.end());
+		g_premap_known = Premap::Normalize(std::move(g_premap_known), HostPage);
+		g_premap_seen.clear();
+	}
 	std::vector<Premap::Range> all = g_premap_known;
 	for (const auto& [base, w]: g_windows) {
 		if (!w->alias) all.push_back({w->base, w->end});
@@ -2395,7 +2417,7 @@ Stats GetStats() noexcept {
 	{
 		const Guard lock(g_win_lock);
 		for (const auto& [base, w]: g_windows) {
-			if (g_frame - w->used < 120) s.used_bytes += w->end - w->base;
+			if (w->used > g_frame || g_frame - w->used < 120) s.used_bytes += w->end - w->base;
 		}
 		for (const auto* w: g_retired) s.retired_bytes += w->end - w->base;
 	}
