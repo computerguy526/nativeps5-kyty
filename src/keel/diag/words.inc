@@ -305,6 +305,7 @@ KEEL_WORD(NPS5_AO2_PUSH_ROOM, Bool, "", "recomp", "1 = an AudioOut2 blocking pus
 KEEL_WORD(NPS5_ASTRO_GI_PROBES_OFF, Bool, "", "recomp", "ASTRO BOT EU 01.019 patch point gi_probes (load-zero at the global-illumination probe flag): default on since v1.5.0 (flatter indirect light, faster); `0` = the game's probes")
 KEEL_WORD(NPS5_ASTRO_UPSCALING, Str, "", "recomp", "ASTRO BOT upscaling setting: off (native 1080p) | metalfx900 | metalfx720 | metalfx720t | gameres720 (01.019: game temporal upscale + KYTY_SHARPEN, default since v1.5.0; 01.007 keeps metalfx720)")
 KEEL_WORD(NPS5_AVPLAYER_CLOSE_CALLER_CTX, Bool, "", "recomp", "set by games; read in pkg/pack/profile_test.go")
+KEEL_WORD(NPS5_AVPLAYER_JUMP_EVENT, Bool, "", "recomp", "set by games; read in pkg/runtime/modules/libSceAvPlayer/ps4_avplayer.cpp")
 KEEL_WORD(NPS5_AVPLAYER_UNITY, Bool, "", "recomp", "set by games; read in pkg/runtime/modules/libSceAvPlayer/ps4_avplayer.cpp")
 KEEL_WORD(NPS5_AVPLAYER_VT, Bool, "", "recomp", "set by games; read in pkg/runtime/modules/libSceAvPlayer/avplayer_vt.h")
 KEEL_WORD(NPS5_CACHE_STABLE_DIR, Bool, "", "launcher", "1 = the cache dir is named by title, GPU and hardware class only (no stack key; a missing dir is an APFS clone of the newest older sibling, STACK.txt records the stack), 0 = off; unset = the profile's row")
