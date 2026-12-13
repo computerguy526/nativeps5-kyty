@@ -60,6 +60,9 @@ bool LastMetadataFill(uint64_t, uint64_t, uint32_t&) {
 bool DumpBusy() {
 	return false;
 }
+bool TargetLimits() { // NPS5_PSM_TARGET_LIMITS (psm_target.mm): off here
+	return false;
+}
 namespace {
 constexpr uint64_t        GuestBase = 0x40000000ull;
 constexpr uint64_t        GuestSize = 64ull << 20u;

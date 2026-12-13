@@ -53,6 +53,11 @@ void MetaRulesReload();
 [[nodiscard]] bool MetaKindKeep();
 void               SetMetaKindKeepForTest(int on) noexcept; // 1 / 0; -1: the environment again
 [[nodiscard]] bool MetaOverFill();
+// NPS5_PSM_TARGET_LIMITS (psm_texture_limits.h, default off).
+[[nodiscard]] bool TargetLimits();
+void               SetTargetLimitsForTest(int on) noexcept; // -1: read the environment again
+void               NoteTargetLimit(uint64_t address, const char* what, uint32_t asked, uint32_t kept);
+[[nodiscard]] uint32_t TargetLimitNotesForTest() noexcept;
 void               SetMetaOverFillForTest(int on) noexcept; // 1 / 0; -1: the environment again
 // Ends the armed surface fill at this base (its memory is taken instead). Returns whether there was one.
 bool DropSurfaceFill(uint64_t address);

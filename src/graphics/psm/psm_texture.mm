@@ -15,6 +15,7 @@
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_texture_limits.h"
 #include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_surflog.h"
 #include "graphics/psm/psm_cover.h"
@@ -368,6 +369,22 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	d.sampleCount         = s.samples;
 	d.storageMode         = MTLStorageModePrivate;
 	d.usage               = usage;
+	if (TargetLimits()) {
+		// Metal asserts (aborts the process) on a descriptor over its limits: refuse it instead.
+		if (const char* why = TextureLimits::Beyond(static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
+		                                            static_cast<uint32_t>(d.depth), static_cast<uint32_t>(d.arrayLength),
+		                                            static_cast<uint32_t>(d.mipmapLevelCount), s.layout.volume);
+		    why != nullptr) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				PSM_LOG("texture refused (%s): 0x%llx %lux%lux%lu layers %lu levels %lu", why,
+				        (unsigned long long)s.address, (unsigned long)d.width, (unsigned long)d.height,
+				        (unsigned long)d.depth, (unsigned long)d.arrayLength, (unsigned long)d.mipmapLevelCount);
+			}
+			Unsupported("texture beyond Metal limits");
+			return false;
+		}
+	}
 	OpTime::Scope  op(OpTime::Op::TextureNew);
 	id<MTLTexture> texture = [g.device newTextureWithDescriptor:d];
 	if (texture == nil) {
