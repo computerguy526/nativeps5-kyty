@@ -649,6 +649,7 @@ PSM_TEST(write_notes_once_per_tick_and_encoder) {
 	g_notes_change = false;
 	PSM_CHECK(g_counts[size_t(RC::NoteWrong)] == 1);
 	g_note_once = 0;
+}
 
 // rayflick6 12-13: a frame dump's pass in a command buffer of its own after the frame (psm_device DumpFrame) reads a
 // display buffer that a kernel wrote without Metal tracking it (an argument-table storage image; here an untracked
