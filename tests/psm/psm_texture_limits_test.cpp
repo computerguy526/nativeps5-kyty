@@ -65,4 +65,38 @@ PSM_TEST(a_first_slice_beyond_the_limit_or_after_the_last_is_refused) {
 	PSM_CHECK(!TextureLimits::ClampTargetSlices(4, last));
 }
 
+// NPS5_PSM_BLOCK_VIEWS (BlockViewOf). The shapes are those of a game run: a BC4 array of four 512x512 slices whose
+// blocks a kernel stored through a 128x128 image of 8-byte texels that had three slices; the array read all zero.
+PSM_TEST(a_block_array_over_a_target_with_its_first_slices) {
+	using TextureLimits::BlockViewLayers;
+	using TextureLimits::BlockViewOf;
+	// The run's shapes: off and the old rule refuse it (the bug), the new mode takes the target's slices.
+	PSM_CHECK(BlockViewOf(0, 4, 512, 512, 4, 128, 128, 3) == BlockViewLayers::None);
+	PSM_CHECK(BlockViewOf(1, 4, 512, 512, 4, 128, 128, 3) == BlockViewLayers::None);
+	PSM_CHECK(BlockViewOf(2, 4, 512, 512, 4, 128, 128, 3) == BlockViewLayers::First);
+	PSM_CHECK(BlockViewOf(2, 4, 512, 512, 4, 128, 128, 1) == BlockViewLayers::First);
+	// Exactly the T#'s layers: both modes, as before (a virtual-texture pool).
+	PSM_CHECK(BlockViewOf(1, 4, 512, 512, 4, 128, 128, 4) == BlockViewLayers::All);
+	PSM_CHECK(BlockViewOf(2, 4, 512, 512, 4, 128, 128, 4) == BlockViewLayers::All);
+	PSM_CHECK(BlockViewOf(1, 4, 8192, 8192, 1, 2048, 2048, 1) == BlockViewLayers::All);
+	PSM_CHECK(BlockViewOf(0, 4, 512, 512, 4, 128, 128, 4) == BlockViewLayers::None);
+}
+
+PSM_TEST(other_memory_is_never_a_block_view) {
+	using TextureLimits::BlockViewLayers;
+	using TextureLimits::BlockViewOf;
+	for (const int mode: {1, 2}) {
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 4, 128, 128, 5) == BlockViewLayers::None); // more layers than the T#
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 4, 128, 64, 3) == BlockViewLayers::None);  // another extent
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 4, 512, 512, 3) == BlockViewLayers::None); // texels, not blocks
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 4, 127, 128, 3) == BlockViewLayers::None);
+		PSM_CHECK(BlockViewOf(mode, 1, 512, 512, 4, 512, 512, 3) == BlockViewLayers::None); // not block-compressed
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 4, 128, 128, 0) == BlockViewLayers::None);
+		PSM_CHECK(BlockViewOf(mode, 4, 512, 512, 0, 128, 128, 0) == BlockViewLayers::None);
+	}
+	// Extents that are not whole blocks round up (a 6x6 mip has 2x2 blocks).
+	PSM_CHECK(BlockViewOf(2, 4, 6, 6, 2, 2, 2, 1) == BlockViewLayers::First);
+	PSM_CHECK(BlockViewOf(2, 4, 6, 6, 2, 1, 1, 1) == BlockViewLayers::None);
+}
+
 PSM_TEST_MAIN()

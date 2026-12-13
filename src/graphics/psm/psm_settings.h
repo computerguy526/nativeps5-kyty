@@ -287,6 +287,13 @@ inline constexpr Word PlayClearOwn[] = {
 inline constexpr Word PlayNodeCall[] = {
     {"NPS5_PSM_NODE_CALL", "1"},
 };
+// Light cookies whose blocks a kernel makes: a block-compressed array of four slices, stored slice by slice through an
+// image of plain words that has three of them. Read from guest memory the array is all zero and the lights that shine
+// through it are off: no dappled light under the trees (2026-12-13: the old renderer's array has three pictures, this
+// one's had none). 2: a target with only the first slices will do (psm_texture_limits.h BlockViewOf).
+inline constexpr Word PlayBlockViewsFirst[] = {
+    {"NPS5_PSM_BLOCK_VIEWS", "2"},
+};
 inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA07631", PlayVirtualTextures},
     {"PPSA21567", PlayQueries},
@@ -297,6 +304,7 @@ inline constexpr PlayTitle PlayTitles[] = {
     {"PPSA34056", PlayHeaps},
     {"PPSA34056", PlayClearOwn},
     {"PPSA34056", PlayNodeCall},
+    {"PPSA34056", PlayBlockViewsFirst},
 };
 
 // get, set: as ApplyFast. Whether the word is on.

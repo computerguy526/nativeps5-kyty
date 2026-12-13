@@ -62,6 +62,24 @@ inline bool ClampTargetSlices(uint32_t first, uint32_t& last) {
 	return true;
 }
 
+// NPS5_PSM_BLOCK_VIEWS: a block-compressed T# over a target whose texels are its blocks (the game makes them on the
+// GPU and stores them through an image of plain words). `mode` 0: never; 1: a target with the T#'s extent in blocks
+// and exactly its layers; 2: also a target with fewer layers than the T# - a game that stores an array slice by slice
+// through an image that so far has only the slices it stored (its other slices are whatever guest memory holds: they
+// are read from there first). A target with more layers than the T# is other memory.
+enum class BlockViewLayers { None, All, First };
+inline BlockViewLayers BlockViewOf(int mode, uint32_t block, uint32_t view_width, uint32_t view_height, uint32_t view_layers,
+                                   uint32_t target_width, uint32_t target_height, uint32_t target_layers) {
+	if (mode <= 0 || block <= 1 || view_layers == 0 || target_layers == 0 ||
+	    target_width != (view_width + block - 1) / block || target_height != (view_height + block - 1) / block) {
+		return BlockViewLayers::None;
+	}
+	if (target_layers == view_layers) {
+		return BlockViewLayers::All;
+	}
+	return mode >= 2 && target_layers < view_layers ? BlockViewLayers::First : BlockViewLayers::None;
+}
+
 } // namespace Libs::Graphics::Psm::TextureLimits
 
 #endif /* EMULATOR_SRC_GRAPHICS_PSM_PSM_TEXTURE_LIMITS_H_ */

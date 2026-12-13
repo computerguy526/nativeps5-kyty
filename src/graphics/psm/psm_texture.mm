@@ -1039,6 +1039,7 @@ void Rename(Surface& s) {
 }
 
 bool CopyFromMirror(Surface& s);
+uint32_t MirrorLayers(const Surface& s);
 
 // NPS5_PSM_TEX_LOG=<lines>: guest bytes uploaded again, from present NPS5_PSM_TEX_LOG_AT (600) on.
 void LogUpload(const Surface& s, const char* why) {
@@ -1087,8 +1088,20 @@ void EnsureCurrent(Surface& s) {
 	if (s.texture == nil) {
 		return;
 	}
-	if (s.mirror_uid != 0 && CopyFromMirror(s)) {
-		return;
+	if (s.mirror_uid != 0) {
+		// A target with fewer layers than this array (NPS5_PSM_BLOCK_VIEWS=2): the other layers are guest memory's, read
+		// once before the target's blocks go over the first ones (a new texture's texels can hold anything).
+		if (!s.has_content && MirrorLayers(s) < s.layout.layers) {
+			s.stamp   = Memory::Stamp(s.address, s.size);
+			s.version = Memory::Version(s.address, s.live);
+			LogUpload(s, "new, under a target with its first layers");
+			ClearWritten(s);
+			Upload(s);
+			s.mirror_serial = 0;
+		}
+		if (CopyFromMirror(s)) {
+			return;
+		}
 	}
 	if (s.memory_newer && s.proven_clear) {
 		s.proven_clear = false;
@@ -1401,20 +1414,26 @@ std::vector<std::unique_ptr<Surface>>* SurfacesAt(uint64_t address) {
 // A live target whose rows of blocks a T# of another extent shares (the same pitch): its texels are
 // where the T# says. A block-compressed T#: one whose texels are the T#'s blocks (the game made
 // them on the GPU: virtual-texture pages; NPS5_PSM_BLOCK_VIEWS=1, off until a game ran with it). nullptr: none
-// (other memory layout: the memory was only reused).
+// (other memory layout: the memory was only reused). NPS5_PSM_BLOCK_VIEWS=2: also a target that has only the first
+// slices of a block-compressed array so far (TextureLimits::BlockViewOf).
+int BlockViewMode() {
+	static const auto mode = static_cast<int>(EnvInt("NPS5_PSM_BLOCK_VIEWS", 0));
+	return mode;
+}
+
 Surface* FindMirror(const Wanted& w) {
-	static const bool block_views = EnvBool("NPS5_PSM_BLOCK_VIEWS", false);
-	const uint32_t    block       = w.format.block;
-	const auto*       list        = SurfacesAt(w.address);
+	const int      block_views = BlockViewMode();
+	const uint32_t block       = w.format.block;
+	const auto*    list        = SurfacesAt(w.address);
 	if (list == nullptr || w.samples != 1 || w.layout.volume || w.layout.layout_levels != 1 ||
-	    (block != 1 && !block_views)) {
+	    (block != 1 && block_views <= 0)) {
 		return nullptr;
 	}
 	const auto same_rows = [&](const Surface& s) {
 		if (block != 1) {
-			return s.block == 1 && s.layout.width == (w.layout.width + block - 1) / block &&
-			       s.layout.height == (w.layout.height + block - 1) / block &&
-			       s.layout.layers == w.layout.layers;
+			return s.block == 1 &&
+			       TextureLimits::BlockViewOf(block_views, block, w.layout.width, w.layout.height, w.layout.layers, s.layout.width,
+			                                  s.layout.height, s.layout.layers) != TextureLimits::BlockViewLayers::None;
 		}
 		return TileGetTexturePitch(s.layout.format, s.layout.width, s.layout.tile) ==
 		       TileGetTexturePitch(w.layout.format, w.layout.width, w.layout.tile);
@@ -1428,6 +1447,18 @@ Surface* FindMirror(const Wanted& w) {
 		}
 	}
 	return live;
+}
+
+// The layers of the target a surface mirrors (UINT32_MAX: it has none).
+uint32_t MirrorLayers(const Surface& s) {
+	const auto* list = SurfacesAt(s.address);
+	for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+		const auto& live = *(*list)[i];
+		if (live.uid == s.mirror_uid && live.gpu_written && live.texture != nil) {
+			return live.layout.layers;
+		}
+	}
+	return UINT32_MAX;
 }
 
 bool CopyFromMirror(Surface& s) {
