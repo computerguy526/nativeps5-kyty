@@ -268,6 +268,12 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.cfg_clone_regions) {
 		b.Text("cfg_clone_regions1");
 	}
+	if (options.cfg_break_merge) {
+		b.Text("cfg_break_merge1"); // only when on: the default fingerprint is unchanged
+	}
+	if (options.cfg_skip_route) {
+		b.Text("cfg_skip_route1");
+	}
 	if (options.heap_key_mask) {
 		b.Text("heap_key_mask");
 	}

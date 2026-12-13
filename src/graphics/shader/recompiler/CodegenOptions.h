@@ -442,6 +442,15 @@ struct CodegenOptions {
 	// the same instructions. Ghost of Yotei's CS 0x2b6417d1a9a30084 ran as a 158-block dispatcher
 	// loop for ~3 s of GPU time per frame.
 	bool cfg_clone_regions = false;
+	// KYTY_CFG_BREAK_MERGE=1 (default 0): in a loop, a selection whose arms break to the loop's merge from nested
+	// selections takes the merge found with those breaks ignored (ShaderCFG.cpp MergeIgnoringLoopBreaks) instead of
+	// the loop's own merge ("duplicate structured merge block": a dispatcher loop before). Same instructions, same order.
+	bool cfg_break_merge = false;
+	// KYTY_CFG_SKIP_ROUTE=1 (default 0): a selection whose one arm jumps to its merge over a block that another branch
+	// also enters (an S_CBRANCH_EXECZ skip over a region with a second entry) is routed through one goto variable and a
+	// select block instead of falling back to the dispatcher loop (ShaderCFG.cpp RouteOneSkipEdge). No instruction is
+	// copied; cloning (KYTY_CFG_CLONE_REGIONS) refuses such regions when they hold a loop.
+	bool cfg_skip_route = false;
 	// KYTY_STORAGE_LENGTH_ZERO=1 (default 0): a storage-buffer OpArrayLength of 0 counts as
 	// unbounded (0xffffffff), leaving the bounds check to the device. NVIDIA returns 0 for a
 	// binding of 2 GiB or more (Insomniac binds its whole vertex pool, 3 GiB, through one V#); with

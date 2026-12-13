@@ -160,6 +160,8 @@ CodegenOptions FromEnvironment() {
 	}
 	options.cfg_clone_exits   = EnvFlag("KYTY_CFG_CLONE_EXITS", options.cfg_clone_exits);
 	options.cfg_clone_regions = EnvFlag("KYTY_CFG_CLONE_REGIONS", options.cfg_clone_regions);
+	options.cfg_break_merge   = EnvFlag("KYTY_CFG_BREAK_MERGE", options.cfg_break_merge);
+	options.cfg_skip_route    = EnvFlag("KYTY_CFG_SKIP_ROUTE", options.cfg_skip_route);
 	options.indirect_raw_outline =
 	    EnvFlag("KYTY_INDIRECT_RAW_OUTLINE", options.indirect_raw_outline);
 	options.huge_helper_outline = EnvFlag("KYTY_HUGE_HELPER_OUTLINE", options.huge_helper_outline);

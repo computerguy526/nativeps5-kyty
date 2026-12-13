@@ -4,7 +4,9 @@
 #include "graphics/shader/recompiler/CodegenOptions.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <iterator>
 #include <map>
@@ -1390,6 +1392,72 @@ uint32_t MergeIgnoringReturnArms(const Graph& graph, const BasicBlock& header) {
 	return UINT32_MAX;
 }
 
+// KYTY_CFG_BREAK_MERGE=1 (CodegenOptions::cfg_break_merge, default off; in the codegen fingerprint when on). In a loop, a selection whose arms
+// leave the loop (break to its merge) from inside nested selections besides one common continuation in the loop: global
+// post-dominance sees the breaks and finds the loop's merge (or nothing inside the loop), which is the loop's own merge,
+// so structurization failed ("duplicate structured merge block") and the program ran as a dispatcher loop. With the
+// edges that leave the loop ignored (a break to the loop merge is legal from a nested selection), and the loop's
+// continue target as the end of an iteration, the nearest block all remaining paths from both arms pass is the merge.
+// Every other path from the arms that stays in the loop must reach it before anything that follows it. The same
+// instructions run in the same order: only where the selection's merge sits changes.
+bool CfgBreakMerge() {
+	return GetCodegenOptions().cfg_break_merge;
+}
+
+uint32_t MergeIgnoringLoopBreaks(const Graph& graph, const NaturalLoop& loop, const BasicBlock& header) {
+	const auto count   = graph.blocks.size();
+	const auto in_loop = [&](uint32_t id) {
+		return id < count && id != loop.header && Contains(loop.body_blocks, id);
+	};
+	// Blocks reachable from the starts inside the loop (no back edge, no break), never entering `blocked`; the continue
+	// target ends a path.
+	const auto reach = [&](std::initializer_list<uint32_t> starts, uint32_t blocked) {
+		std::vector<bool>     seen(count, false);
+		std::vector<uint32_t> pending;
+		for (const auto start: starts) {
+			if (start != blocked && in_loop(start)) pending.push_back(start);
+		}
+		while (!pending.empty()) {
+			const auto id = pending.back();
+			pending.pop_back();
+			if (seen[id]) continue;
+			seen[id] = true;
+			if (id == loop.continue_block) continue;
+			const auto* block = graph.FindBlock(id);
+			if (block == nullptr) continue;
+			for (const auto next: block->successors) {
+				if (next != blocked && next != header.id && in_loop(next)) pending.push_back(next);
+			}
+		}
+		return seen;
+	};
+	const auto true_target  = header.terminator.true_block;
+	const auto false_target = header.terminator.false_block;
+	if (!in_loop(true_target) || !in_loop(false_target)) return UINT32_MAX;
+	const auto from_true  = reach({true_target}, UINT32_MAX);
+	const auto from_false = reach({false_target}, UINT32_MAX);
+	std::vector<uint32_t> valid;
+	for (uint32_t m = 0; m < count; m++) {
+		if (m == header.id || !from_true[m] || !from_false[m]) {
+			continue;
+		}
+		const auto avoiding = reach({true_target, false_target}, m);
+		const auto after    = reach({m}, UINT32_MAX);
+		bool       joins    = false;
+		for (uint32_t id = 0; id < count && !joins; id++) {
+			joins = id != m && avoiding[id] && after[id];
+		}
+		if (!joins) valid.push_back(m);
+	}
+	for (const auto m: valid) {
+		const auto after = reach({m}, UINT32_MAX);
+		if (std::ranges::all_of(valid, [&](uint32_t other) { return other == m || after[other]; })) {
+			return m;
+		}
+	}
+	return UINT32_MAX;
+}
+
 uint32_t FindSelectionMerge(const Graph& graph, const BasicBlock& block) {
 	const auto  global_merge = graph.FindNearestCommonPostDominator(block.terminator.true_block,
 	                                                                block.terminator.false_block);
@@ -1447,6 +1515,11 @@ uint32_t FindSelectionMerge(const Graph& graph, const BasicBlock& block) {
 	    graph.Dominates(block.id, false_target) &&
 	    IsInsideLoopConstruct(graph, *loop, true_target)) {
 		return false_target;
+	}
+	if (CfgBreakMerge() && global_merge != loop->continue_block && !IsInsideLoopConstruct(graph, *loop, global_merge)) {
+		if (const auto merge = MergeIgnoringLoopBreaks(graph, *loop, block); merge != UINT32_MAX) {
+			return merge;
+		}
 	}
 	return global_merge;
 }
@@ -1932,6 +2005,9 @@ uint32_t Graph::FindNearestCommonPostDominator(uint32_t block_a, uint32_t block_
 
 namespace {
 
+// KYTY_CFG_SKIP_ROUTE's goto variables (RouteSharedSelectionArm numbers its own from 0).
+constexpr uint32_t SkipRouteVariableBase = 0x10000u;
+
 struct GotoRouteBlocks {
 	uint32_t              before = UINT32_MAX;
 	std::vector<uint32_t> blocks;
@@ -2183,6 +2259,93 @@ bool RouteSharedSelectionArm(Graph& graph, uint32_t route_variable) {
 			PlaceGotoRouteBlocks(graph, block_count, route);
 			RebuildPredecessors(graph);
 			RecomputeAnalyses(graph);
+			return true;
+		}
+	}
+	return false;
+}
+
+// KYTY_CFG_SKIP_ROUTE=1 (CodegenOptions::cfg_skip_route, default off; in the codegen fingerprint when on). A selection whose one arm jumps
+// straight to its merge M while the other arm A runs into a block J that is also entered from outside the selection,
+// and J then goes on to M: the GCN "skip when no lane is active" branch (S_CBRANCH_EXECZ / VCCZ over the rest of a
+// region that an enclosing branch also enters). Without cloning J's whole continuation (refused when it holds a
+// loop), the region has two entries and the program ran as a dispatcher loop. Routed instead: every edge into J sets a
+// goto variable to 0, the arm to M sets it to 1, and all of them meet in one new select block G (1: M, 0: J) placed
+// before J. The selection then merges at G, and G is an ordinary selection whose merge is M. The guest's instructions
+// run in the same order on every path; only empty blocks and one boolean are added.
+bool CfgSkipRoute() {
+	return GetCodegenOptions().cfg_skip_route;
+}
+
+bool IsNaturalLoopHeader(const Graph& graph, uint32_t block_id) {
+	return std::ranges::any_of(graph.natural_loops, [&](const NaturalLoop& loop) { return loop.header == block_id; });
+}
+
+bool RouteOneSkipEdge(Graph& graph, uint32_t header_id, uint32_t route_variable) {
+	const auto* header = graph.FindBlock(header_id);
+	if (header == nullptr || header->terminator.kind != TerminatorKind::ConditionalBranch ||
+	    header->terminator.loop_header || IsNaturalLoopHeader(graph, header_id) ||
+	    IsInnermostLoopControlConditional(graph, *header)) {
+		return false;
+	}
+	const auto merge = FindSelectionMerge(graph, *header);
+	if (merge == UINT32_MAX || graph.FindBlock(merge) == nullptr) {
+		return false;
+	}
+	const auto true_target  = header->terminator.true_block;
+	const auto false_target = header->terminator.false_block;
+	if ((true_target == merge) == (false_target == merge)) {
+		return false;
+	}
+	const auto arm    = true_target == merge ? false_target : true_target;
+	const auto region = SelectionRegion(graph, *header, merge);
+	const auto* loop  = FindInnermostContainingLoop(graph, header_id);
+	for (const auto entered: region) {
+		const auto* block = graph.FindBlock(entered);
+		if (block == nullptr || entered == arm || IsNaturalLoopHeader(graph, entered) ||
+		    FindInnermostContainingLoop(graph, entered) != loop || FindInnermostContainingLoop(graph, merge) != loop ||
+		    std::ranges::none_of(block->predecessors, [&](uint32_t predecessor) {
+			    return predecessor != header_id && !Contains(region, predecessor);
+		    })) {
+			continue;
+		}
+		// Every path from the arm reaches J before M, and J leads on to M.
+		if (CanReachBefore(graph, arm, merge, entered) || !CanReachBefore(graph, entered, merge, header_id)) {
+			continue;
+		}
+		const auto original_count = static_cast<uint32_t>(graph.blocks.size());
+		const auto select         = AppendGotoSelectBlock(graph, route_variable, merge, entered);
+		std::vector<uint32_t> route_blocks;
+		const auto predecessors = graph.FindBlock(entered)->predecessors;
+		for (const auto predecessor: predecessors) {
+			const auto set   = AppendGotoSetBlock(graph, route_variable, false, select);
+			auto*      block = graph.FindBlock(predecessor);
+			ReplaceValue(block->successors, entered, set);
+			ReplaceTerminatorTarget(block->terminator, entered, set);
+			route_blocks.push_back(set);
+		}
+		const auto skip       = AppendGotoSetBlock(graph, route_variable, true, select);
+		auto*      skip_block = graph.FindBlock(header_id);
+		ReplaceValue(skip_block->successors, merge, skip);
+		ReplaceTerminatorTarget(skip_block->terminator, merge, skip);
+		route_blocks.push_back(skip);
+		route_blocks.push_back(select);
+		PlaceGotoRouteBlocks(graph, original_count, {entered, std::move(route_blocks)});
+		RebuildPredecessors(graph);
+		RecomputeAnalyses(graph);
+		return true;
+	}
+	return false;
+}
+
+// One skip edge routed (the first selection, in block order, that has one). False: none left.
+bool RouteSkipEdge(Graph& graph, uint32_t route_variable) {
+	if (graph.irreducible) {
+		return false;
+	}
+	const auto block_count = static_cast<uint32_t>(graph.blocks.size());
+	for (uint32_t block_id = 0; block_id < block_count; block_id++) {
+		if (RouteOneSkipEdge(graph, block_id, route_variable)) {
 			return true;
 		}
 	}
@@ -2634,12 +2797,35 @@ bool CloneSharedExitBlocks(Graph& graph) {
 
 } // namespace
 
+// KYTY_CFG_TRACE=1 (diagnostic, default off; no effect on the code): why each structurization attempt failed, on
+// stderr; =2 also the input graph.
+static int CfgTraceLevel() {
+	static const int level = [] {
+		const char* value = std::getenv("KYTY_CFG_TRACE");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	return level;
+}
+static void CfgTrace(const char* attempt, const Graph& result) {
+	if (CfgTraceLevel() > 0) {
+		std::fprintf(stderr, "[cfgtrace] %s: %s (blocks %zu)\n", attempt,
+		             result.unsupported_reason.empty() ? "ok" : result.unsupported_reason.c_str(), result.blocks.size());
+	}
+	if (CfgTraceLevel() > 2) {
+		std::fputs(GraphToString(result).c_str(), stderr);
+	}
+}
+
 bool Structurize(Graph& graph) {
+	if (CfgTraceLevel() > 1) {
+		std::fputs(GraphToString(graph).c_str(), stderr);
+	}
 	Graph structured = graph;
 	if (StructurizeImpl(structured)) {
 		graph = std::move(structured);
 		return true;
 	}
+	CfgTrace("plain", structured);
 
 	const auto failure_kind = structured.failure_kind;
 	// Structurization inserts and renumbers blocks. Recover source identity for a
@@ -2665,6 +2851,22 @@ bool Structurize(Graph& graph) {
 			graph = std::move(structured);
 			return true;
 		}
+		CfgTrace("route", structured);
+	}
+	if (CfgSkipRoute() && !graph.irreducible && !graph.unsupported) {
+		// Skip routes one at a time (ids apart from RouteSharedSelectionArm's), each kept, until the graph structures.
+		Graph skipped = graph;
+		for (uint32_t route = 0; route < route_budget; route++) {
+			if (!RouteSkipEdge(skipped, SkipRouteVariableBase + route)) {
+				break;
+			}
+			structured = skipped;
+			if (StructurizeImpl(structured)) {
+				graph = std::move(structured);
+				return true;
+			}
+			CfgTrace("skip route", structured);
+		}
 	}
 	if (GetCodegenOptions().cfg_clone_exits && !graph.irreducible && !graph.unsupported) {
 		Graph cloned = graph;
@@ -2674,6 +2876,7 @@ bool Structurize(Graph& graph) {
 				graph = std::move(structured);
 				return true;
 			}
+			CfgTrace("clone exits", structured);
 		}
 	}
 	if (GetCodegenOptions().cfg_clone_regions && !graph.irreducible && !graph.unsupported) {
@@ -2690,6 +2893,7 @@ bool Structurize(Graph& graph) {
 			graph = std::move(structured);
 			return true;
 		}
+		CfgTrace("clone regions", structured);
 	}
 	SetFailure(graph, failure_kind, failure_block, failure_reason);
 	return false;
