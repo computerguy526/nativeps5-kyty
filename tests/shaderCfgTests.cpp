@@ -9844,21 +9844,25 @@ void TestNewShaderRecompilerCfgBreakMerge() {
 void TestNewShaderRecompilerCfgSkipRoute() {
   const uint32_t shader[] = {
       EncodeSopc(0x06, 0, 0),    // 0: outer condition
-      EncodeSopp(0x05, 5),       // 1: -> J (word 7) or A
-      EncodeSMovB32(2, 129),     // 2: A
-      EncodeSopc(0x06, 1, 1),    // 3: H
-      EncodeSopp(0x08, 10),      // 4: H: execz -> M (word 15) or B
-      EncodeSMovB32(3, 129),     // 5: B
-      EncodeSMovB32(4, 129),     // 6: B, falls into J
-      EncodeSopc(0x06, 2, 2),    // 7: J
-      EncodeSopp(0x08, 6),       // 8: J: execz -> M or K
-      EncodeSMovB32(5, 129),     // 9: K
-      EncodeSopc(0x06, 4, 4),    // 10: loop header
-      EncodeSopp(0x05, 2),       // 11: -> loop exit (word 14) or body
-      EncodeSMovB32(6, 129),     // 12: body
-      EncodeSopp(0x02, 0xfffcu), // 13: back edge -> word 10
-      EncodeSMovB32(7, 129),     // 14: after the loop, falls into M
-      EncodeSMovB32(8, 129),     // 15: M
+      EncodeSopp(0x05, 9),       // 1: -> J (word 11) or A
+      EncodeSopc(0x06, 9, 9),    // 2: A: an if of its own in front of H (else the shared-arm route applies)
+      EncodeSopp(0x05, 2),       // 3: -> A2 (word 6) or A1
+      EncodeSMovB32(2, 129),     // 4: A1
+      EncodeSopp(0x02, 1),       // 5: A1 -> H (word 7)
+      EncodeSMovB32(10, 129),    // 6: A2, falls into H
+      EncodeSopc(0x06, 1, 1),    // 7: H
+      EncodeSopp(0x08, 10),      // 8: H: execz -> M (word 19) or B
+      EncodeSMovB32(3, 129),     // 9: B
+      EncodeSMovB32(4, 129),     // 10: B, falls into J
+      EncodeSopc(0x06, 2, 2),    // 11: J
+      EncodeSopp(0x08, 6),       // 12: J: execz -> M or K
+      EncodeSMovB32(5, 129),     // 13: K
+      EncodeSopc(0x06, 4, 4),    // 14: loop header
+      EncodeSopp(0x05, 2),       // 15: -> loop exit (word 18) or body
+      EncodeSMovB32(6, 129),     // 16: body
+      EncodeSopp(0x02, 0xfffcu), // 17: back edge -> word 14
+      EncodeSMovB32(7, 129),     // 18: after the loop, falls into M
+      EncodeSMovB32(8, 129),     // 19: M
       0xbf810000u,
   };
   ShaderRecompiler::Decoder::Program decoded;

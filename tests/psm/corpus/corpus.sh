@@ -3,19 +3,20 @@
 #   corpus.sh build                      psm_corpus_dump (from the objects of a finished kyty_gpu_psm build) + psm_spirv_tool
 #   corpus.sh dump <name> <programs.bin> <env file>   SPIR-V of every permutation of a program cache -> $C/spv/<name>
 #   corpus.sh convert <name>...          SPIR-V -> MSL -> library -> pipeline; failures by cause (compile only, no GPU work)
+#   corpus.sh cfgtest                    builds and runs cfg_routes_test (recompiler CFG options) from the same objects (no game data)
 # The env file holds the title's KYTY_* words (KEY=value lines: the runner's dry run prints them): they change the code.
-#   PSM_TREE   the checkout that built kyty_gpu_psm (its build directory: build-psm), read only
+#   PSM_TREE   the checkout that built kyty_gpu_psm (its build directory: build-psm, or PSM_BUILD), read only
 #   PSM_SRC    the checkout whose converter is tested (default: this one)
 #   PSM_CORPUS work directory (about 0.1 MB of SPIR-V a module); JOBS (default 4)
 # Everything it writes is made from the game's shaders: local, never in git.
 set -uo pipefail
 export PATH=/opt/homebrew/bin:$PATH
 HERE=$(cd "$(dirname "$0")" && pwd); SRC=${PSM_SRC:-$(cd "$HERE/../../.." && pwd)}
-R=${PSM_TREE:-$HOME/nps5/rb/psm}; C=${PSM_CORPUS:-$HOME/nps5/rb/psmcorpus}; J=${JOBS:-4}
+R=${PSM_TREE:-$HOME/nps5/rb/psm}; BD=${PSM_BUILD:-$R/build-psm}; C=${PSM_CORPUS:-$HOME/nps5/rb/psmcorpus}; J=${JOBS:-4}
 mkdir -p "$C/bin" "$C/spv" || exit 1
 case "${1:-}" in
 build)
-  cd "$R/build-psm" || exit 1
+  cd "$BD" || exit 1
   ninja -t commands kyty_gpu_psm > "$C/cmds.txt" || exit 1
   # The compile flags of one psm source, and the library's link line as a program's.
   cc=$(grep "psm_seam_codegen.cpp.o -c" "$C/cmds.txt" | sed -E 's/^ccache //; s/ -MD -MT .*$//; s/ -Dkyty_gpu_psm_EXPORTS//')
@@ -42,5 +43,14 @@ convert)
     nice -n 8 "$C/bin/psm_spirv_tool" "$C/spv/$n" --flags 0x700 --pipelines --jobs "$J" > "$C/conv.$n.log" 2>&1
     echo "== $n: $(tail -1 "$C/conv.$n.log")"; head -24 "$C/conv.$n.log" | grep -v " pass (" | cut -c1-230
   done ;;
-*) sed -n '2,12p' "$0"; exit 2 ;;
+cfgtest)
+  cd "$BD" || exit 1
+  ninja -t commands kyty_gpu_psm > "$C/cmds.txt" || exit 1
+  cc=$(grep "psm_seam_codegen.cpp.o -c" "$C/cmds.txt" | sed -E 's/^ccache //; s/ -MD -MT .*$//; s/ -Dkyty_gpu_psm_EXPORTS//')
+  ln=$(tail -1 "$C/cmds.txt" | sed -E 's/^: && //; s/ -dynamiclib / /; s/ -install_name [^ ]+//; s/ -o kyty_gpu_psm.dylib / /; s/ && :$//; s/ -Wl,-undefined,error / /')
+  # shellcheck disable=SC2086 # (a command line)
+  $cc -I"$SRC/src" -fexceptions -fno-color-diagnostics -o "$C/bin/cfg_routes_test.o" -c "$SRC/tests/psm/corpus/cfg_routes_test.cpp" || exit 2
+  bash -c "$ln $C/bin/cfg_routes_test.o -Wl,-rpath,/opt/homebrew/lib -o $C/bin/cfg_routes_test" || exit 2
+  "$C/bin/cfg_routes_test" ;;
+*) sed -n '2,13p' "$0"; exit 2 ;;
 esac
