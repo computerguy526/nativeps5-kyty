@@ -8,6 +8,7 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_output_adapt.h"
 
 #include <array>
 #include <atomic>
@@ -186,9 +187,17 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 	NSError*                   error = nil;
 	id<MTLRenderPipelineState> pipeline = nil;
 	const char* const          problem  = Cache::BlendProblem(key);
+	const bool                 adapt    = OutputAdapt::AdaptOutputsEnabled() && fs != nullptr &&
+	                                      (key.VariantKind() == PipelineKey::SwapOutputs ||
+	                                       OutputAdapt::NeedsAdapt(key.color_format, fs->refl.color_type));
+	const uint32_t* const      adapt_fmts = adapt ? key.color_format : nullptr;
 	id<MTLFunction> mesh_fragment = fragment;
 	if (problem == nullptr && key.mesh != 0 && key.OwnFunctions()) {
-		mesh_fragment = VariantFunctions(vs, fs, key.variant).fragment;
+		mesh_fragment = VariantFunctions(vs, fs, key.variant, adapt_fmts).fragment;
+	} else if (problem == nullptr && key.mesh != 0 && adapt) {
+		if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+			mesh_fragment = adapted;
+		}
 	}
 	if (problem != nullptr) { // (Metal would end the process)
 	} else if (key.mesh != 0 && mesh_fragment == nil && key.OwnFunctions()) {
@@ -232,9 +241,15 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 	} else {
 		const bool own    = key.OwnFunctions();
-		const auto linked = own ? VariantFunctions(vs, fs, key.variant) : LinkFunctions(vs, fs);
+		const auto linked = own ? VariantFunctions(vs, fs, key.variant, adapt_fmts) : LinkFunctions(vs, fs, adapt_fmts);
+		id<MTLFunction> base_fragment = fragment;
+		if (!own && linked.vertex == nil && adapt) {
+			if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+				base_fragment = adapted;
+			}
+		}
 		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
-		                                         : MakePipelineDescriptor(key, vertex, fragment);
+		                                         : MakePipelineDescriptor(key, vertex, base_fragment);
 		id<MTLBinaryArchive> archive = nil;
 		{
 			std::lock_guard lock(s.mutex);
@@ -260,7 +275,12 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		if (pipeline == nil && linked.vertex != nil && !own) {
 			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
-			d        = MakePipelineDescriptor(key, vertex, fragment);
+			if (adapt) {
+				if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+					base_fragment = adapted;
+				}
+			}
+			d        = MakePipelineDescriptor(key, vertex, base_fragment);
 			error    = nil;
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
 		}
