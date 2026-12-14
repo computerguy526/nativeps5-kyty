@@ -18,11 +18,14 @@ id<MTLDevice>        Device() noexcept {
 	return g_device;
 }
 void Unsupported(const char*) {}
-LinkedFunctions LinkFunctions(const ShaderModule*, const ShaderModule*) { // (psm_shader.mm; off)
+LinkedFunctions LinkFunctions(const ShaderModule*, const ShaderModule*, const uint32_t*) { // (psm_shader.mm; off)
 	return {};
 }
-LinkedFunctions VariantFunctions(const ShaderModule*, const ShaderModule*, uint32_t) {
+LinkedFunctions VariantFunctions(const ShaderModule*, const ShaderModule*, uint32_t, const uint32_t*) {
 	return {};
+}
+id<MTLFunction> AdaptFragmentFunction(const ShaderModule*, const uint32_t (&)[8]) {
+	return nil;
 }
 id<MTLFunction> FitMeshFunction(const ShaderModule*, const ShaderModule*) {
 	return nil;

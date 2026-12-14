@@ -26,6 +26,7 @@
 #include "graphics/psm/psm_mesh_bypass.h"
 #include "graphics/psm/psm_mesh_dissolve.h"
 #include "graphics/psm/psm_ngg.h"
+#include "graphics/psm/psm_output_adapt.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_pointer_reads.h"
@@ -2743,7 +2744,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	    (active.color_mask != pass.color_mask || active.has_depth != pass.depth.bound || active.has_stencil != pass.depth.has_stencil)) {
 		set_formats(active.formats);
 		bool leave = Cache::BlendProblem(key) != nullptr ||
-		             (pixel_module != nullptr && OutputsMismatch(key, pixel_module->refl.color_type));
+		             (!OutputAdapt::AdaptOutputsEnabled() && pixel_module != nullptr && OutputsMismatch(key, pixel_module->refl.color_type));
 		if (apart && !leave) {
 			pipeline = pipeline_of(active.formats, 0, state);
 			if (pipeline == nil) [[unlikely]] {

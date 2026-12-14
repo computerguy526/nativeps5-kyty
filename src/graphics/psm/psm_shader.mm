@@ -4,6 +4,7 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_output_adapt.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_settings.h"
 
@@ -38,6 +39,7 @@
 //   NPS5_PSM_SHADER_DENY=<hash>,...  guest shaders never run (psm_shader.h)
 //   NPS5_PSM_MSL_DUMP=<dir>      writes <stage>_<key>.metal (local only)
 //   NPS5_PSM_NODE_CALL=1         ray kernels call their node test (NPS5_PSM_SHADER_OPT bit 2048; Rayman's play word)
+//   NPS5_PSM_ADAPT_OUTPUTS=1     adapt pixel [[color(n)]] MSL output types to attachment pixel formats (default 0)
 
 namespace Libs::Graphics::Psm {
 
@@ -63,6 +65,7 @@ struct State {
 	int64_t                  math      = 1;
 	bool                     unchecked = false;
 	bool                     link      = false; // NPS5_PSM_LINK
+	bool                     adapt_outputs = false; // NPS5_PSM_ADAPT_OUTPUTS
 	uint32_t                 opt       = 0; // ShaderFlags added to every module
 	uint32_t                 budget    = 0; // NPS5_PSM_LOOP_BUDGET (0: the default)
 	std::mutex               mutex;
@@ -300,7 +303,8 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			}
 			s.library_ns += NowNs() - t1;
 		}
-		if (s.link && error.empty() && !recorded && (m.stage == ShaderType::Vertex || m.stage == ShaderType::Pixel)) {
+		if ((s.link || (s.adapt_outputs && m.stage == ShaderType::Pixel)) && error.empty() && !recorded &&
+		    (m.stage == ShaderType::Vertex || m.stage == ShaderType::Pixel)) {
 			std::scoped_lock lock(s.library_mutex);
 			s.texts[&m] = msl;
 		}
@@ -381,6 +385,7 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	s.math      = std::clamp<int64_t>(Env("NPS5_PSM_MATH", 1), 0, 2);
 	s.unchecked = Env("NPS5_PSM_UNCHECKED", 0) != 0;
 	s.link      = Env("NPS5_PSM_LINK", 0) != 0;
+	s.adapt_outputs = OutputAdapt::AdaptOutputsEnabled();
 	s.budget   = static_cast<uint32_t>(std::clamp<int64_t>(Env("NPS5_PSM_LOOP_BUDGET", 0), 0, 1 << 20));
 	SetGraphicsLoopBudget(s.budget);
 	SetRayNodeLimit(Settings::RayNodes(std::getenv("NPS5_PSM_RAY_NODES")));
@@ -646,7 +651,8 @@ static bool ChangeTexts(std::string& vertex, std::string& pixel, uint32_t varian
 	}
 }
 
-LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant) {
+LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant,
+                                 const uint32_t* color_formats) {
 	if (vertex == nullptr || fragment == nullptr || fragment->stage != ShaderType::Pixel) return {};
 	// A mesh shader stays as it is: only what changes nothing but the pixels' text has one.
 	const bool mesh = vertex->stage == ShaderType::Mesh && (variant & 0xffu) == PipelineKey::SwapOutputs;
@@ -657,6 +663,11 @@ LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule*
 	LinkedFunctions out;
 	NSError*        error = nil;
 	const bool      fits  = ChangeTexts(vs, fs, variant);
+	if (fits && color_formats != nullptr) {
+		uint32_t formats[8] {};
+		std::memcpy(formats, color_formats, sizeof(formats));
+		(void)OutputAdapt::MslAdaptOutputs(fs, formats);
+	}
 	@autoreleasepool {
 		if (fits && mesh) {
 			out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
@@ -671,12 +682,18 @@ LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule*
 	return out.fragment != nil ? out : LinkedFunctions {};
 }
 
-LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment) {
+LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment,
+                              const uint32_t* color_formats) {
 	auto& s = S();
 	if (!s.link || vertex == nullptr || fragment == nullptr || vertex->stage != ShaderType::Vertex || fragment->stage != ShaderType::Pixel) return {};
 	std::string vs = TextOf(*vertex), fs = TextOf(*fragment);
 	LinkStats   stats;
 	if (vs.empty() || fs.empty() || !MslLink(vs, fs, &stats)) return {};
+	if (color_formats != nullptr) {
+		uint32_t formats[8] {};
+		std::memcpy(formats, color_formats, sizeof(formats));
+		(void)OutputAdapt::MslAdaptOutputs(fs, formats);
+	}
 	LinkedFunctions out;
 	@autoreleasepool {
 		const auto make = [](const std::string& msl) -> id<MTLFunction> {
@@ -703,6 +720,27 @@ LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fr
 		             double(slots[1]) / double(n), double(components[1]) / double(n));
 	}
 	return out;
+}
+
+id<MTLFunction> AdaptFragmentFunction(const ShaderModule* fragment, const uint32_t (&color_formats)[8]) {
+	if (!OutputAdapt::AdaptOutputsEnabled() || fragment == nullptr || fragment->stage != ShaderType::Pixel) return nil;
+	std::string fs = TextOf(*fragment);
+	if (fs.empty() || !OutputAdapt::MslAdaptOutputs(fs, color_formats)) return nil;
+	id<MTLFunction> fn = nil;
+	@autoreleasepool {
+		NSError*       error   = nil;
+		id<MTLLibrary> library = MakeLibrary(fs, Cache::HashText(fs), &error);
+		if (library == nil) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1) < 16) {
+				std::fprintf(stderr, "[psm] adapt outputs of %s failed: %.300s\n", KeyName(*fragment).c_str(),
+				             error != nil ? error.localizedDescription.UTF8String : "?");
+			}
+		} else {
+			fn = [library newFunctionWithName:@"main0"];
+		}
+	}
+	return fn;
 }
 
 uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {

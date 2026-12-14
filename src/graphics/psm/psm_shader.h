@@ -96,9 +96,15 @@ void RaiseShaderModule(const ShaderModule* module);
 struct LinkedFunctions {
 	id<MTLFunction> vertex = nil, fragment = nil;
 };
-LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment);
+LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fragment,
+                              const uint32_t* color_formats = nullptr);
 // The functions of a pipeline variant (PipelineKey::variant), linked as above. Nil: it cannot be.
-LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant);
+LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule* fragment, uint32_t variant,
+                                 const uint32_t* color_formats = nullptr);
+// NPS5_PSM_ADAPT_OUTPUTS=1 (default 0): a pixel function whose [[color(n)]] outputs have a different
+// numeric class than color_formats[n], rewritten with MslAdaptOutputs (psm_output_adapt.h). Nil: off,
+// no mismatch, or not in the expected form.
+id<MTLFunction> AdaptFragmentFunction(const ShaderModule* fragment, const uint32_t (&color_formats)[8]);
 // A mesh function that Metal refused as too large, made again for this pixel function with less to hand over
 // (MslFitMesh). Nil: it cannot be. Any thread; takes as long as compiling it.
 id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fragment);
