@@ -292,7 +292,11 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 		}
 	}
 	result.progress = progressed;
+	// KEEL_CP_WAIT_ASK: a wait on a word the GPU owes asked for the slice rule instead of a commit; a slice without progress asks too
+	// (its question is then "idle" when the recording was held and nothing was added: psm commits unless the GPU has enough).
+	const bool ask = back.TakeAsk();
 	if (progressed) (void)glue::EndSlice(rt, true);
+	else if (ask) { stats::Global().Add(stats::Ctr::AsksNoProgress); (void)glue::EndSlice(rt, true); }
 	if (complete) {
 		back.EndSubmission();
 		g_glue.subs.erase(s.sequence);

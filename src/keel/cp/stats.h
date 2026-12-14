@@ -74,6 +74,9 @@ enum class Ctr : uint8_t {
 	Submissions, Carries, BadPackets, QueryResults, QueryClears, CpuReadsNow, WaitNowFlushes,
 	BundleCompacts, IndirectThreadReads, PredicationClean,
 	LabelCpuNow, LabelTimeline, LabelBehind,
+	// keeldrain 12-14 (KEEL_CP_STATS diagnostics): forced commits by source, failed WAIT_REG_MEM evaluations by class, asks
+	FlushForcedWaitLabel, FlushForcedOwed, FlushForcedOther, CarryFlushes, WaitFailLabel, WaitFailOwed, WaitFailPlain,
+	WaitAsks, AsksNoProgress,
 	Count
 };
 [[nodiscard]] const char* CtrName(Ctr c) noexcept;
@@ -117,9 +120,39 @@ private:
 Meter& RecorderMeter() noexcept; // the recorder thread's (only that thread touches it; the reporter runs there too)
 Meter& ParserMeter() noexcept;
 
+// keeldrain 12-14: wall time of the recorder's non-op parts (KEEL_CP_STATS only; off: one relaxed load per scope).
+// Park: every queue waits (sched spin + sleep). Idle: no submission. Drain: drain_draws (pick + slice end). Ask: slice_end.
+// Flush: a commit the back takes itself. Fence: draw_packet that settles the draw stage. Susp*: a suspended WAIT_REG_MEM, first
+// failed evaluation to its pass, by the class of the first failure (label pending / word the GPU owes / neither).
+enum class Tm : uint8_t { Park, Idle, Drain, Ask, Flush, Fence, SuspLabel, SuspOwed, SuspPlain, Count };
+struct Timers {
+	std::atomic<uint64_t> ns[static_cast<size_t>(Tm::Count)] {};
+	std::atomic<uint64_t> n[static_cast<size_t>(Tm::Count)] {};
+	void Add(Tm t, uint64_t d) noexcept {
+		ns[static_cast<size_t>(t)].fetch_add(d, std::memory_order_relaxed);
+		n[static_cast<size_t>(t)].fetch_add(1, std::memory_order_relaxed);
+	}
+};
+Timers& GlobalTimers() noexcept;
+namespace detail { extern std::atomic<bool> g_timing; }
+void EnableTiming(bool on) noexcept;
+[[nodiscard]] inline bool TimingOn() noexcept { return detail::g_timing.load(std::memory_order_relaxed); }
+class Timed {
+public:
+	explicit Timed(Tm t) noexcept : m_t(t), m_start(TimingOn() ? NowNs() : 0) {}
+	~Timed() { if (m_start != 0) GlobalTimers().Add(m_t, NowNs() - m_start); }
+	Timed(const Timed&)            = delete;
+	Timed& operator=(const Timed&) = delete;
+private:
+	Tm       m_t;
+	uint64_t m_start;
+};
+
 struct Snapshot {
 	uint64_t c[static_cast<size_t>(Ctr::Count)] {};
 	uint64_t ns[static_cast<size_t>(Slot::Count)] {};
+	uint64_t tm_ns[static_cast<size_t>(Tm::Count)] {};
+	uint64_t tm_n[static_cast<size_t>(Tm::Count)] {};
 	uint64_t frames = 0;
 };
 [[nodiscard]] Snapshot Take(const Counters&, const Meter& recorder, const Meter& parser) noexcept;

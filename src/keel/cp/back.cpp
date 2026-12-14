@@ -219,10 +219,11 @@ void Back::EndSubmission() noexcept {
 
 FlushAnswer Back::SliceEnd() noexcept {
 	if (m_r->slice_end == nullptr) return FlushAnswer::Commit;
-	if (m_o.slice_drain && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); m_r->drain_draws(); } // the pass state first (Kyty CommandScheduler::Flush)
+	if (m_o.slice_drain && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); stats::Timed t(stats::Tm::Drain); m_r->drain_draws(); } // the pass state first (Kyty CommandScheduler::Flush)
 	const uint64_t activity = m_r->activity != nullptr ? m_r->activity() : 0;
 	const bool     idle     = m_hold.Idle(activity);
-	const FlushAnswer a     = m_r->slice_end(idle);
+	FlushAnswer    a;
+	{ stats::Timed t(stats::Tm::Ask); a = m_r->slice_end(idle); }
 	m_hold.OnAnswer(a, activity);
 	if (a == FlushAnswer::Hold) { C().Add(Ctr::FlushesHeld); if (m_r->note_flush_held) m_r->note_flush_held(); }
 	else if (a == FlushAnswer::Commit) { C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); m_carry = false; NoteFlushed(); }
@@ -281,7 +282,7 @@ void Back::BundleCompact(const BundleCompactOp& op) {
 void Back::ReleaseHeld() noexcept {
 	if (!m_hold.held) return;
 	m_hold.Release();
-	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::SliceEnd, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
+	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); stats::Timed t(stats::Tm::Flush); m_r->flush(FlushCause::SliceEnd, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
 	m_carry = false;
 }
 
@@ -290,7 +291,8 @@ void Back::FlushCarry() noexcept {
 	m_carry = false;
 	m_hold.Release();
 	if (m_r->end_rendering != nullptr) m_r->end_rendering();
-	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); m_r->flush(FlushCause::Other, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
+	C().Add(Ctr::CarryFlushes);
+	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); stats::Timed t(stats::Tm::Flush); m_r->flush(FlushCause::Other, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
 }
 
 bool Back::PassOpen() const noexcept { return m_link != nullptr && m_link->pass_open != nullptr && *m_link->pass_open; }
@@ -306,6 +308,8 @@ bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
 		return SliceEnd() == FlushAnswer::Commit;
 	}
 	stats::Scope s(stats::Region::Flush);
+	if (force) C().Add(Ctr::FlushForcedOther); // every forced MaybeFlush (the wait sources are counted at their call)
+	stats::Timed t(stats::Tm::Flush);
 	m_r->flush(c, force);
 	m_hold.Release();
 	m_flush.OnFlushTaken();
@@ -700,7 +704,10 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	uint32_t fence = DrawPacketFence(k);
 	if (m_o.query_order && k == OpKind::WriteData && QueueQueryClear(v.As<WriteDataOp>(), reinterpret_cast<const uint32_t*>(v.data)))
 		fence = kDrawPacketKeeps; // a queued clear of query memory drains nothing (Kyty ExecuteOp: query_clear keeps)
-	if (m_o.draw_stage && m_r->draw_packet != nullptr) m_r->draw_packet(fence);
+	if (m_o.draw_stage && m_r->draw_packet != nullptr) {
+		if (fence == kDrawPacketKeeps) m_r->draw_packet(fence);
+		else { stats::Timed t(stats::Tm::Fence); m_r->draw_packet(fence); }
+	}
 	Outcome out;
 	switch (k) {
 		case OpKind::DrawIndex: return DrawIndex(v, env);
