@@ -9,6 +9,8 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memgov.h"
+#include "graphics/psm/psm_mem_growth.h"
+#include "graphics/psm/psm_tex_reuse.h"
 #include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
@@ -67,7 +69,8 @@ struct View {
 	uint32_t       type   = 0;
 	uint16_t       level = 0, levels = 1, slice = 0, slices = 1;
 	SwizzleInfo    swizzle;
-	id<MTLTexture> texture = nil;
+	id<MTLTexture> texture   = nil;
+	uint64_t       use_frame = 0, use_tick = 0;
 };
 
 // A texture a surface was renamed away from, kept for the next rename (no allocation, no residency
@@ -277,6 +280,10 @@ struct State {
 	uint64_t     target_idle_frames = 0; // NPS5_PSM_TARGET_IDLE_FRAMES: a dead target leaves after this many frames unused (0: by time only)
 	bool         target_reached   = false; // NPS5_PSM_TARGET_REACHED: an idle target a newer one was drawn into from outside leaves
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
+	TexReuse::Config reuse;            // NPS5_PSM_TEX_COMPARE_NONDEPTH / TEX_ADDR_CAP / VIEW_CAP (all default off)
+	uint64_t     compare_nondepth_lookups = 0; // ResolveSurface calls with use.depth_compare && !w.format.depth
+	uint64_t     addr_cap_evictions       = 0;
+	uint64_t     view_cap_evictions       = 0;
 	std::atomic<uint32_t> forced_permille {0}; // tests: a factor in place of the governor's
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
 	struct Kept { // the guest bytes of a surface with a kept_hash
@@ -1532,11 +1539,45 @@ uint32_t FirstLevel(const Surface& s, const Wanted& w, const ViewUse& use) {
 	return std::min(first, l.levels - 1);
 }
 
+// NPS5_PSM_TEX_ADDR_CAP=<n> (default off): evicts oldest GPU-completed read-only textures at
+// `address` beyond the cap. Never evicts targets, current-frame uses, or in-flight GPU ticks.
+void EvictAddressExcess(uint64_t address) {
+	auto& g = G();
+	if (g.reuse.addr_cap == 0) {
+		return;
+	}
+	auto* list = SurfacesAt(address);
+	if (list == nullptr || list->size() <= g.reuse.addr_cap) {
+		return;
+	}
+	std::vector<TexReuse::AddrSlot> slots;
+	slots.reserve(list->size());
+	for (size_t i = 0; i < list->size(); i++) {
+		const auto& s = *(*list)[i];
+		slots.push_back({i, s.texture != nil, s.target || s.gpu_written, s.dropped_kind != 0,
+		                 s.use_frame, s.use_tick, s.texture_bytes});
+	}
+	std::vector<size_t> evict;
+	if (TexReuse::SelectAddrEvictions(slots, g.reuse.addr_cap, g.frame, Sync::KnownGpuTick(), evict) == 0) {
+		return;
+	}
+	for (const size_t idx: evict) {
+		auto& victim = *(*list)[idx];
+		g.addr_cap_evictions++;
+		g.stats.dropped_stale++;
+		g.stats.dropped_bytes += victim.texture_bytes;
+		DropContents(victim);
+	}
+}
+
 // The surface a T# reads (or, storage, writes).
 // *shared: several GPU-written surfaces could serve it (transient memory used in two formats): the
 // answer is the newest write, so it changes within a frame.
 Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	auto&    g    = G();
+	if (use.depth_compare && !w.format.depth) [[unlikely]] {
+		g.compare_nondepth_lookups++;
+	}
 	uint32_t live_targets = 0;
 	Surface* best = nullptr;
 	uint64_t best_score = 0;
@@ -1558,7 +1599,8 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 						g.stats.drop_redrawn[s.dropped_kind - 1]++;
 						s.dropped_kind = 0;
 					}
-				} else if (!(use.depth_compare && !s.is_depth)) {
+				} else if (!TexReuse::DepthCompareMismatch(g.reuse.compare_nondepth, use.depth_compare,
+				                                           w.format.depth, s.is_depth)) {
 					const uint64_t score = 1 + (exact ? 1 : 0) + (s.layout.layout_levels == w.layout.layout_levels ? 2 : 0) + 16 + s.write_serial * 4;
 					if (score > left_score) {
 						left_score = score;
@@ -1582,7 +1624,8 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 			if (use.storage && !exact) {
 				continue;
 			}
-			if (use.depth_compare && !s.is_depth) {
+			if (TexReuse::DepthCompareMismatch(g.reuse.compare_nondepth, use.depth_compare,
+			                                   w.format.depth, s.is_depth)) {
 				continue;
 			}
 			// The newest GPU-written one first, then the exact one.
@@ -1688,6 +1731,10 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	if (s.texture == nil) {
 		if (!MakeTexture(s, usage)) {
 			return nullptr;
+		}
+		if (g.reuse.addr_cap != 0 && !s.target && !s.gpu_written) {
+			s.use_frame = g.frame; // protect the newly created surface from immediate eviction
+			EvictAddressExcess(w.address);
 		}
 	} else if ((usage & ~s.usage) != 0 || layers > s.layout.layers || levels > s.layout.levels) {
 		if (!Recreate(s, usage | s.usage, layers, levels)) {
@@ -1851,9 +1898,14 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 	    v.levels == level_max && v.slice == 0 && v.slices == slice_max && v.swizzle.IsIdentity()) {
 		return s.texture;
 	}
-	for (const auto& o: s.views) {
+	auto& g = G();
+	for (auto& o: s.views) {
 		if (o.type == v.type && o.format == v.format && o.level == v.level && o.levels == v.levels &&
 		    o.slice == v.slice && o.slices == v.slices && o.swizzle == v.swizzle) {
+			if (g.reuse.view_cap != 0) {
+				o.use_frame = g.frame;
+				o.use_tick  = Sync::CurrentTick();
+			}
 			return o.texture;
 		}
 	}
@@ -1868,8 +1920,30 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 		Unsupported("texture view creation failed");
 		return nil;
 	}
-	G().stats.views++;
+	if (g.reuse.view_cap != 0) {
+		v.use_frame = g.frame;
+		v.use_tick  = Sync::CurrentTick();
+	}
+	g.stats.views++;
 	s.views.push_back(v);
+	if (g.reuse.view_cap != 0 && s.views.size() > g.reuse.view_cap) {
+		std::vector<TexReuse::ViewSlot> slots;
+		slots.reserve(s.views.size());
+		for (size_t i = 0; i < s.views.size(); i++) {
+			slots.push_back({i, s.views[i].use_frame, s.views[i].use_tick});
+		}
+		std::vector<size_t> evict_desc;
+		if (TexReuse::SelectViewEvictions(slots, g.reuse.view_cap, g.frame, Sync::KnownGpuTick(), evict_desc) != 0) {
+			for (const size_t idx: evict_desc) {
+				id<MTLTexture> old_view = s.views[idx].texture;
+				Sync::DeferOperation([old_view]() mutable { old_view = nil; });
+				s.views.erase(s.views.begin() + static_cast<ptrdiff_t>(idx));
+				g.view_cap_evictions++;
+			}
+			// Invalidate cached Entry::view raw pointers for this surface (caller reads s.serial next).
+			s.serial = g.next_serial++;
+		}
+	}
 	return v.texture;
 }
 
@@ -3246,6 +3320,11 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.target_rewritten = EnvBool("NPS5_PSM_TARGET_REWRITTEN", false);
 	g.target_reached   = EnvBool("NPS5_PSM_TARGET_REACHED", false);
 	g.target_idle_frames = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_FRAMES", 0), 0, 100000));
+	g.reuse = TexReuse::FromEnv();
+	if (g.reuse.AnyOn()) {
+		PSM_LOG("textures: reuse compare_nondepth %d, addr_cap %u, view_cap %u",
+		        g.reuse.compare_nondepth ? 1 : 0, g.reuse.addr_cap, g.reuse.view_cap);
+	}
 	if (g.target_idle_frames != 0 || g.target_reached) {
 		PSM_LOG("textures: dead targets leave after %llu frames unused (0: after %llu s), reached from outside %d",
 		        (unsigned long long)g.target_idle_frames, (unsigned long long)(g.target_idle_ns / 1'000'000'000u), g.target_reached ? 1 : 0);
@@ -3441,25 +3520,47 @@ static void DropIdle() {
 	if (target_idle != 0 && g.trim && ((g.frame & 63u) == 0 || limit.target_idle_ns < 5'000'000'000u)) {
 		DropOverwritten(target_idle, target_snap);
 	}
-	if ((idle == 0 && stale == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
+	if ((idle == 0 && stale == 0 && g.reuse.addr_cap == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
 		return;
 	}
+	const uint64_t completed_tick = g.reuse.addr_cap != 0 ? Sync::KnownGpuTick() : 0;
 	for (auto& [address, list]: g.surfaces) {
-		for (auto& p: list) {
-			auto& s = *p;
-			if (s.texture == nil || s.target || s.gpu_written || !s.has_content) {
-				continue;
+		if (idle != 0 || stale != 0) {
+			for (auto& p: list) {
+				auto& s = *p;
+				if (s.texture == nil || s.target || s.gpu_written || !s.has_content) {
+					continue;
+				}
+				if (s.use_frame < idle) {
+					g.stats.dropped_idle++;
+					g.stats.dropped_bytes += s.texture_bytes;
+					DropContents(s);
+				} else if (s.use_frame < stale && s.version != 0 &&
+				           Memory::PeekVersion(s.address, s.live) != s.version) {
+					g.stats.dropped_stale++;
+					g.stats.dropped_bytes += s.texture_bytes;
+					DropContents(s);
+				} else if (g.reuse.addr_cap != 0 && s.mirror_uid != 0) {
+					bool     mirror_alive  = false;
+					uint64_t mirror_serial = 0;
+					for (const auto& q: list) {
+						if (q->uid == s.mirror_uid && q->gpu_written && q->texture != nil) {
+							mirror_alive  = true;
+							mirror_serial = q->write_serial;
+							break;
+						}
+					}
+					if (TexReuse::IsStaleMirror(true, true, s.use_frame, stale, s.use_tick, completed_tick,
+					                            mirror_alive, mirror_serial, s.mirror_serial)) {
+						g.stats.dropped_stale++;
+						g.stats.dropped_bytes += s.texture_bytes;
+						DropContents(s);
+					}
+				}
 			}
-			if (s.use_frame < idle) {
-				g.stats.dropped_idle++;
-				g.stats.dropped_bytes += s.texture_bytes;
-				DropContents(s);
-			} else if (s.use_frame < stale && s.version != 0 &&
-			           Memory::PeekVersion(s.address, s.live) != s.version) {
-				g.stats.dropped_stale++;
-				g.stats.dropped_bytes += s.texture_bytes;
-				DropContents(s);
-			}
+		}
+		if (g.reuse.addr_cap != 0 && list.size() > g.reuse.addr_cap) {
+			EvictAddressExcess(address);
 		}
 	}
 }
@@ -3471,6 +3572,9 @@ void TextureStagingLimitForTest(uint64_t bytes) noexcept {
 void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
 void TextureTargetReachedForTest(bool on) noexcept { G().target_reached = on; }
 void TextureTargetIdleFramesForTest(uint64_t frames) noexcept { G().target_idle_frames = frames; }
+void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept {
+	G().reuse = {compare_nondepth, addr_cap, view_cap};
+}
 void TextureGovernForTest(bool on, uint32_t permille) noexcept {
 	G().govern = on;
 	G().forced_permille.store(permille, std::memory_order_relaxed);
@@ -3612,9 +3716,11 @@ static void CheckTextures() {
 }
 
 static void Census();
+static void MemGrowthStep();
 void TextureFrameEnd() {
 	CheckTextures();
 	Census();
+	MemGrowthStep();
 	auto& g = G();
 	g.frame++;
 	if (SurfWindow().On()) [[unlikely]] {
@@ -3640,6 +3746,30 @@ void TextureFrameEnd() {
 	}
 	if ((g.frame & 63u) != 0) {
 		return;
+	}
+	if (g.reuse.addr_cap != 0) {
+		std::vector<uint64_t> empty_addrs;
+		for (auto& [address, list]: g.surfaces) {
+			std::vector<TexReuse::AddrSlot> slots;
+			slots.reserve(list.size());
+			for (size_t i = 0; i < list.size(); i++) {
+				const auto& s = *list[i];
+				slots.push_back({i, s.texture != nil, s.target || s.gpu_written, s.dropped_kind != 0,
+				                 s.use_frame, s.use_tick, s.texture_bytes});
+			}
+			std::vector<size_t> prunes;
+			if (TexReuse::SelectDeadShellPrunes(slots, g.reuse.addr_cap, prunes) != 0) {
+				for (const size_t idx: prunes) {
+					DropSurface(list, idx);
+				}
+				if (list.empty()) {
+					empty_addrs.push_back(address);
+				}
+			}
+		}
+		for (const uint64_t address: empty_addrs) {
+			g.surfaces.erase(address);
+		}
 	}
 	if (g.entries.size() > 65536) {
 		g.entries.clear();
@@ -3921,6 +4051,92 @@ static void Census() {
 	char line[2048];
 	if (Memory::FormatCensus(line, sizeof(line)) > 0) {
 		PSM_LOG("census: t %.0f %s", t, line);
+	}
+}
+
+// NPS5_PSM_MEM_GROWTH=1 (default off): every N frames (default 60; NPS5_PSM_MEM_GROWTH_EVERY=<N> or
+// NPS5_PSM_MEM_GROWTH=<N>), logs the top allocation classes by bytes and count with deltas (targets,
+// textures, views, heaps, windows) plus the top growing guest addresses/shapes.
+static void MemGrowthStep() {
+	static MemGrowth::Tracker tracker(MemGrowth::FromEnv());
+	auto&                     g = G();
+	if (!tracker.ShouldSample(g.frame)) {
+		return;
+	}
+	MemGrowth::Snapshot snap;
+	snap.frame                    = g.frame;
+	snap.time_ns                  = ClockNs();
+	snap.footprint_bytes          = MemGov::Footprint();
+	snap.compare_nondepth_lookups = g.compare_nondepth_lookups;
+	snap.addr_cap_evictions       = g.addr_cap_evictions;
+	snap.view_cap_evictions       = g.view_cap_evictions;
+
+	auto& c_targets  = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Targets)];
+	auto& c_textures = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Textures)];
+	auto& c_views    = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Views)];
+	auto& c_heaps    = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Heaps)];
+	auto& c_windows  = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Windows)];
+
+	for (const auto& [address, list]: g.surfaces) {
+		MemGrowth::AddrStat a;
+		a.address            = address;
+		uint64_t largest_tex = 0;
+		for (const auto& p: list) {
+			const auto& s = *p;
+			if (s.texture == nil) {
+				continue;
+			}
+			a.live++;
+			a.bytes += s.texture_bytes;
+			c_views.count += s.views.size();
+			if (s.texture_bytes >= largest_tex) {
+				largest_tex    = s.texture_bytes;
+				a.width        = s.layout.width;
+				a.height       = s.layout.height;
+				a.depth_layer  = s.layout.volume ? s.layout.depth : s.layout.layers;
+				a.pixel_format = s.pixel_format;
+			}
+			for (const auto& spare: s.spares) {
+				c_textures.count++;
+				c_textures.bytes += s.texture_bytes;
+				c_views.count += spare.views.size();
+				a.bytes += s.texture_bytes;
+			}
+			if (s.target || s.gpu_written) {
+				c_targets.count++;
+				c_targets.bytes += s.texture_bytes;
+				a.targets++;
+			} else {
+				c_textures.count++;
+				c_textures.bytes += s.texture_bytes;
+				a.ro++;
+				if (s.mirror_uid != 0) {
+					snap.mirrored_count++;
+					snap.mirrored_bytes += s.texture_bytes;
+					a.mirrored++;
+				}
+			}
+		}
+		if (a.live != 0) {
+			snap.addrs.push_back(a);
+		}
+	}
+	for (const auto& chunk: g.chunks) {
+		c_heaps.count++;
+		c_heaps.bytes += chunk.size;
+	}
+	const auto mem = Memory::GetAllocSnapshot();
+	c_heaps.count += mem.upload_ring_count + mem.bda_count;
+	c_heaps.bytes += mem.upload_ring_bytes + mem.bda_bytes;
+	c_windows.count   = mem.windows_count;
+	c_windows.bytes   = mem.windows_bytes;
+	snap.mapped_bytes = mem.mapped_bytes;
+	snap.device_bytes = g.device != nil ? uint64_t(g.device.currentAllocatedSize) : mem.device_bytes;
+
+	const auto report = tracker.Step(snap);
+	PSM_LOG("%s", report.summary_line.c_str());
+	if (!report.addrs_line.empty()) {
+		PSM_LOG("%s", report.addrs_line.c_str());
 	}
 }
 

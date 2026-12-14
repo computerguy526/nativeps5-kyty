@@ -195,6 +195,16 @@ int FormatStats(char* out, int size, uint32_t frames);
 int FormatWatchStats(char* out, int size, uint32_t frames); // the write watch by reason
 int FormatCensus(char* out, int size); // NPS5_PSM_CENSUS: the mapped game memory and the windows, one line
 
+// NPS5_PSM_MEM_GROWTH (psm_mem_growth.h): recording-thread snapshot of psm_memory's live allocations.
+struct AllocSnapshot {
+	uint64_t windows_count     = 0, windows_bytes     = 0; // active + retiring guest-memory windows
+	uint64_t upload_ring_count = 0, upload_ring_bytes = 0; // upload ring chunks (free + busy + open)
+	uint64_t bda_count         = 0, bda_bytes         = 0; // BDA page table, fault bitmap, null buffer
+	uint64_t mapped_ranges     = 0, mapped_bytes      = 0;
+	uint64_t device_bytes      = 0;
+};
+[[nodiscard]] AllocSnapshot GetAllocSnapshot() noexcept;
+
 // At a flip: releases what completed ticks used last, scans the BDA fault bitmap and lets go of
 // windows nothing resolved for NPS5_PSM_RESIDENT_FRAMES flips (default 120, 0: never; with
 // NPS5_PSM_RESIDENT_MB only while more than that is allocated on the device).

@@ -2386,6 +2386,54 @@ int FormatCensus(char* out, int size) {
 	                     double(retired) / mb, double(ring_free) / mb, double(ring_busy) / mb, double(g_chunk.size) / mb, g_resident.size());
 }
 
+AllocSnapshot GetAllocSnapshot() noexcept {
+	AllocSnapshot s;
+	s.mapped_bytes = g_mapped_bytes.load(std::memory_order_relaxed);
+	{
+		const Guard lock(g_runs_lock);
+		s.mapped_ranges = g_runs.size();
+	}
+	{
+		const Guard lock(g_win_lock);
+		for (const auto& [base, w]: g_windows) {
+			s.windows_count++;
+			s.windows_bytes += w->end - w->base;
+		}
+		for (const auto* w: g_retired) {
+			s.windows_count++;
+			s.windows_bytes += w->end - w->base;
+		}
+		if (g_bda_buffer != nil) {
+			s.bda_count++;
+			s.bda_bytes += g_bda_buffer.allocatedSize;
+		}
+		if (g_bda_fault != nil) {
+			s.bda_count++;
+			s.bda_bytes += g_bda_fault.allocatedSize;
+		}
+		if (g_null != nil) {
+			s.bda_count++;
+			s.bda_bytes += g_null.allocatedSize;
+		}
+	}
+	for (const auto& c: g_free) {
+		s.upload_ring_count++;
+		s.upload_ring_bytes += c.size;
+	}
+	for (const auto& c: g_busy) {
+		s.upload_ring_count++;
+		s.upload_ring_bytes += c.size;
+	}
+	if (g_chunk.buffer != nil) {
+		s.upload_ring_count++;
+		s.upload_ring_bytes += g_chunk.size;
+	}
+	if (g_device != nil) {
+		s.device_bytes = g_device.currentAllocatedSize;
+	}
+	return s;
+}
+
 Stats GetStats() noexcept {
 	Stats s;
 #define PSM_COPY(name) s.name = g_stats.name.load(std::memory_order_relaxed)

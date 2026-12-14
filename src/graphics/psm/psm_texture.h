@@ -118,6 +118,8 @@ void TextureTargetRewrittenForTest(bool on) noexcept;
 void TextureTargetReachedForTest(bool on) noexcept;
 // Tests: NPS5_PSM_TARGET_IDLE_FRAMES (0: off).
 void TextureTargetIdleFramesForTest(uint64_t frames) noexcept;
+// Tests: NPS5_PSM_TEX_COMPARE_NONDEPTH, NPS5_PSM_TEX_ADDR_CAP, NPS5_PSM_VIEW_CAP (all default off).
+void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept;
 
 #ifdef __OBJC__
 
