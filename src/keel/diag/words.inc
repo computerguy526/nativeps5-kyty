@@ -21,7 +21,7 @@ KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
 KEEL_WORD(KEEL_CP_WAIT_NOW, Bool, "0", "keel", "keel_cp: WAIT_REG_MEM reads without settling GPU work (Kyty ReadGuestNow); owed words are committed, not waited for")
-KEEL_WORD(KEEL_CP_WAIT_ASK, Bool, "0", "keel", "keel_cp (with KEEL_CP_WAIT_NOW): a failed wait on a word the GPU owes asks the slice rule at its slice end instead of committing at once (Kyty: the suspended queue's slice end asks)")
+KEEL_WORD(KEEL_CP_WAIT_ASK, Bool, "0", "keel", "keel_cp: a failed wait on a label of the open tick (or an owed word, KEEL_CP_WAIT_NOW) asks the slice rule at its slice end instead of forcing a commit (Kyty: the blocked slice's CommandScheduler::Flush)")
 KEEL_WORD(KEEL_CP_WAKE_PARITY, Bool, "0", "keel", "keel_cp: blocked queues park 1 ms (Kyty), not 1 s; a present wakes the Keel scheduler (Rayman 1 s stalls under KYTY_PACER)")
 KEEL_WORD(KEEL_CP_HOST_THREADS, Bool, "1", "keel", "keel_cp: its parser / recorder threads take the host priority, NPS5_QOS_GPU registration and placement as Kyty CP threads do; 0 = off")
 KEEL_WORD(KEEL_CP_PRED_CLEAN, Bool, "1", "keel", "keel_cp: KYTY_PREDICATION_NO_DRAIN=2 skips the drain when the renderer owes the predicate nothing (Kyty ExecPredication clean read); 0 = off")

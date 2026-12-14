@@ -226,13 +226,18 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 	bool       owed = false;
 	if (!ev.flush && m_o.wait_now && b.Rend()->gpu_write_pending != nullptr && b.Rend()->gpu_write_pending(op.addr, in.size)) {
 		owed = true;
-		if (m_o.wait_ask) { // KEEL_CP_WAIT_ASK: the slice end asks the slice rule (Kyty: CommandScheduler::Flush), nothing is forced here
-			stats::Global().Add(stats::Ctr::WaitAsks);
-			b.RequestAsk();
-		} else {
+		if (!m_o.wait_ask) {
 			stats::Global().Add(stats::Ctr::WaitNowFlushes);
 			ev.flush = true;
 		}
+	}
+	// KEEL_CP_WAIT_ASK: a wait on a label of the open tick or on a word the GPU owes commits nothing here; its slice ends with the
+	// slice rule's question (Kyty: a blocked slice reaches CommandScheduler::Flush, no commit at the wait; psm holds inside a pass, and
+	// sched releases a held recording before it parks with every queue waiting).
+	if (m_o.wait_ask && (label_flush || owed)) {
+		stats::Global().Add(stats::Ctr::WaitAsks);
+		b.RequestAsk();
+		ev.flush = false;
 	}
 	// keeldrain diagnostics: failed evaluations by class (a label in flight, a word the GPU owes, neither)
 	stats::Global().Add(ev.label_tick != 0 ? stats::Ctr::WaitFailLabel : owed ? stats::Ctr::WaitFailOwed : stats::Ctr::WaitFailPlain);
