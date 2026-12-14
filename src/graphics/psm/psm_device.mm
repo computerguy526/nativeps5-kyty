@@ -6,6 +6,8 @@
 #include "graphics/host_gpu/renderer/foliageLever.h"
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/autoCap.h"
+#include "keel/host/link.h"
+#include "keel/host/signpost.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
 #include "graphics/psm/psm_cache_prepare.h"
@@ -191,7 +193,9 @@ bool PacingOwn() {
 	return PacingMode() == 2;
 }
 
-// The interval in force, seconds; 0: none.
+// The interval in force, seconds; 0: none. The NUMERIC words only (KYTY_FPS_LIMIT_MILLI, KYTY_FPS_LIMIT, KYTY_PACER=<fps>): the auto
+// pacer (KYTY_PACER=1) is the front end's own controller and stays the only one; its interval must not reach this side (laptop pair
+// keelpm 2026-12-11: holding frames here on the auto pacer's interval made it step its interval up in a loop, 33 -> 75 ms).
 double PaceInterval() {
 	if (!PacingOn()) {
 		return 0.0;
@@ -211,7 +215,10 @@ Pacing::Rhythm        g_rhythm;
 uint64_t              g_held      = 0; // frames that were given a least time since the last line
 std::atomic<uint64_t> g_drawable_ns {0}; // waited for drawables since the last line
 
+std::atomic<double> g_last_shown {0.0}; // when the previous frame was on the screen (KEEL_PACE=link)
+
 void NoteShown(double at, double done, double interval) {
+	g_last_shown.store(at, std::memory_order_relaxed);
 	char     line[200] = "";
 	uint64_t held = 0, frames = 0;
 	{
@@ -224,6 +231,11 @@ void NoteShown(double at, double done, double interval) {
 			g_held = 0;
 		}
 	}
+	if (line[0] != 0 && Keel::Host::LinkEnabled()) {
+		auto& clock = Keel::Host::LinkClock::Get();
+		std::fprintf(stderr, "[psm] keel-link: period %.3f ms, on the grid %u, fell back %u, callbacks %u\n", clock.Period() * 1000.0,
+		             clock.Used(), clock.Fallbacks(), clock.Feeds());
+	}
 	if (line[0] != 0) {
 		std::fprintf(stderr, "[psm] pacing: interval %.1f ms, %s, held back at least %llu, drawables waited for %.2f ms a frame\n",
 		             interval * 1000.0, line, static_cast<unsigned long long>(held),
@@ -233,6 +245,7 @@ void NoteShown(double at, double done, double interval) {
 
 // Presents, at least `interval` (0: none) after the frame before, or what the frames' own rhythm makes of it.
 void Present(id<CAMetalDrawable> drawable, double interval) {
+	KEEL_SIGNPOST_INTERVAL(sp, "present");
 	// NPS5_PSM_SHOWN=1: the times frames are on the screen are logged, paced or not.
 	static const bool log = EnvBool("NPS5_PSM_SHOWN", false);
 	const auto        screen = AutoCap::Snapshot();
@@ -242,6 +255,10 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 		least = std::max(least, g_rhythm.Duration(screen.refresh_hz, screen.adaptive));
 		g_held += least > 0.0 ? 1 : 0;
 	}
+	// KEEL_PACE=link (KEEL_HOST=1): with an interval in force, the frame is aimed at a refresh of the display's own clock
+	// (keel/host/link.h); no grid yet (or an adaptive screen) = the path below, unchanged.
+	if (Keel::Host::AdaptiveEnabled()) Keel::Host::LinkClock::Get().SetInterval(interval);
+	const bool link = Keel::Host::LinkEnabled() && interval > 0.0;
 	if (log || PacingOwn() || interval > 0.0) {
 		const auto done = std::make_shared<std::atomic<double>>(0.0);
 		[g.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {

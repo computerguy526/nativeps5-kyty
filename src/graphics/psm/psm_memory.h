@@ -23,6 +23,7 @@
 //
 // Threads: "any thread" where noted, otherwise the recording (GPU) thread.
 
+#include <atomic>
 #include "graphics/psm/psm_heaps.h"
 
 #include <cstdint>
@@ -123,6 +124,9 @@ void LogGuestWrite(const char* what, uint64_t address, uint64_t size);
 void MarkGpuWrittenAnywhere();
 // An uncompleted tick writes part of the range. Any thread.
 [[nodiscard]] bool IsGpuWritten(uint64_t address, uint64_t size) noexcept;
+// The newest tick that writes guest memory (never taken back): at or below the completed tick, IsGpuWritten is false for every
+// range. For callers that read it inline (keel/render.h gpu_written_newest).
+[[nodiscard]] const std::atomic<uint64_t>* PendingNewestWord() noexcept;
 // The newest uncompleted tick writing part of the range, 0 when none. Any thread.
 // Does not know stores through guest pointers (MarkGpuWrittenAnywhere).
 [[nodiscard]] uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept;

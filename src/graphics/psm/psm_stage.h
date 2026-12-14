@@ -9,6 +9,9 @@
 
 #include "graphics/psm/psm.h"
 
+#if defined(KEEL_GPU)
+#include "keel/threads.h"
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -162,6 +165,9 @@ private:
 		t_on_ahead = !m_records;
 		pthread_setname_np(name);
 		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if defined(KEEL_GPU)
+		(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Recorder2, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
 		uint64_t   tail = 0;
 		const auto work = [&] { return m_head.load(std::memory_order_acquire) != tail; };
 		for (;;) {

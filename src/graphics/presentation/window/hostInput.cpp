@@ -10,6 +10,8 @@
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/window/hostInputPulse.h"
 #include "graphics/presentation/window/mouseTouch.h"
+#include "keel/host.h"
+#include "keel/host/keyboard.h"
 #include "libs/controller.h"
 
 #include <SDL3/SDL.h>
@@ -589,11 +591,48 @@ void DefaultKeyboardInput(int key_code, bool down) {
 	}
 }
 
+// KEEL_HOST=1: the default keyboard through keel/host/keyboard.h (tests/keel/KeelKeyboardTests.cpp); the same calls as above.
+namespace KeelKb = Keel::Host::Keyboard;
+static_assert(KeelKb::kBtnL3 == Controller::PAD_BUTTON_L3 && KeelKb::kBtnR3 == Controller::PAD_BUTTON_R3 &&
+              KeelKb::kBtnOptions == Controller::PAD_BUTTON_OPTIONS && KeelKb::kBtnUp == Controller::PAD_BUTTON_UP &&
+              KeelKb::kBtnRight == Controller::PAD_BUTTON_RIGHT && KeelKb::kBtnDown == Controller::PAD_BUTTON_DOWN &&
+              KeelKb::kBtnLeft == Controller::PAD_BUTTON_LEFT && KeelKb::kBtnL2 == Controller::PAD_BUTTON_L2 &&
+              KeelKb::kBtnR2 == Controller::PAD_BUTTON_R2 && KeelKb::kBtnL1 == Controller::PAD_BUTTON_L1 &&
+              KeelKb::kBtnR1 == Controller::PAD_BUTTON_R1 && KeelKb::kBtnTriangle == Controller::PAD_BUTTON_TRIANGLE &&
+              KeelKb::kBtnCircle == Controller::PAD_BUTTON_CIRCLE && KeelKb::kBtnCross == Controller::PAD_BUTTON_CROSS &&
+              KeelKb::kBtnSquare == Controller::PAD_BUTTON_SQUARE);
+static_assert(static_cast<int>(KeelKb::LeftX) == static_cast<int>(Controller::Axis::LeftX) &&
+              static_cast<int>(KeelKb::LeftY) == static_cast<int>(Controller::Axis::LeftY) &&
+              static_cast<int>(KeelKb::RightX) == static_cast<int>(Controller::Axis::RightX) &&
+              static_cast<int>(KeelKb::RightY) == static_cast<int>(Controller::Axis::RightY));
+
+void KeelDefaultKeyboardInput(int key_code, bool down) {
+	static KeelKb::StickKeys sticks;
+	const auto               a = KeelKb::Resolve(static_cast<uint32_t>(key_code));
+	switch (a.kind) {
+		case KeelKb::Kind::Button: SetButton(a.button, down); break;
+		case KeelKb::Kind::Stick:
+			Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, static_cast<Controller::Axis>(a.axis),
+			                    sticks.Set(a.axis, a.positive, down));
+			break;
+		case KeelKb::Kind::Setting: CycleSettingOnPress(static_cast<Controller::Setting>(a.setting), down); break;
+		case KeelKb::Kind::TouchPad: SetTouchPad(a.touch_x, down); break;
+		case KeelKb::Kind::TouchPadMode:
+			if (down) {
+				HostInputToggleTouchPadMode();
+			}
+			break;
+		case KeelKb::Kind::None: break;
+	}
+}
+
 void ApplyHostKey(int key_code, bool down) {
 	Common::HostInputTrace("apply-key", key_code, down);
 	const auto& map = GetInputMap();
 	if (map.Custom()) {
 		SetControl(map.FindKey(key_code), down);
+	} else if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		KeelDefaultKeyboardInput(key_code, down);
 	} else {
 		DefaultKeyboardInput(key_code, down);
 	}

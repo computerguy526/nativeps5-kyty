@@ -33,6 +33,10 @@
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/psm/psm_capture.h"
 #include "graphics/presentation/window/windowTitle.h"
+#include "keel/host.h"
+#include "keel/host/keys.h"
+#include "keel/host/screen.h"
+#include "keel/host/signpost.h"
 #include "libs/controller.h"
 #include "libs/wheelHost.h"
 #include "loader/systemContent.h"
@@ -583,6 +587,60 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// KEEL_HOST=1: the window-level keys through keel/host/keys.h (tests/keel/KeelKeysTests.cpp pins them against the switch below).
+// True: the key is the window's and the game never sees it.
+static bool HandleKeelKey(WindowLoopState& game, const SDL_Event& event, bool pressed) {
+	namespace K = Keel::Host::Keys;
+	KEEL_SIGNPOST_EVENT("key");
+#if defined(__APPLE__)
+	constexpr bool kApple = true;
+#else
+	constexpr bool kApple = false;
+#endif
+	const auto route = K::RouteKey(static_cast<uint32_t>(event.key.key), static_cast<uint16_t>(event.key.mod), pressed,
+	                               {kApple, Keel::Host::CaptureHandler() != nullptr});
+	if (!route.consumed) {
+		return false;
+	}
+	if (!route.fire) {
+		return true;
+	}
+	switch (route.action) {
+		case K::Action::Quit: GameEventQuit(game); break;
+		case K::Action::ToggleFullscreen: ToggleDesktopFullscreen(); break;
+		case K::Action::FramerateHotkey:
+#if defined(__APPLE__)
+			if (!event.key.repeat) {
+				CallHostFramerateHotkey();
+			}
+#endif
+			break;
+		case K::Action::ToggleMouseToJoystick: HostInputToggleMouseToJoystick(); break;
+		case K::Action::CycleKeyboardPlayer: Controller::CycleKeyboardPlayer(); break;
+		case K::Action::OverlayCycleLimit:
+			// as the original: Ctrl cycles the limit (and shows the overlay); a Ctrl press that did not cycle is a Shift or plain press
+			if (VideoOut::CycleFrameLimit()) {
+				if (!PerformanceOverlayEnabled()) {
+					TogglePerformanceOverlay();
+				}
+			} else if ((event.key.mod & SDL_KMOD_SHIFT) != 0) {
+				TogglePerformanceOverlayDetails();
+			} else {
+				TogglePerformanceOverlay();
+			}
+			break;
+		case K::Action::OverlayDetails: TogglePerformanceOverlayDetails(); break;
+		case K::Action::OverlayToggle: TogglePerformanceOverlay(); break;
+		case K::Action::Capture:
+			if (auto* handler = Keel::Host::CaptureHandler()) {
+				handler();
+			}
+			break;
+		case K::Action::Game: return false;
+	}
+	return true;
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
@@ -628,7 +686,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				case KeyRoute::Owner::Game: break;
 			}
 		}
-		switch (event->key.key) {
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel && HandleKeelKey(game, *event, pressed)) {
+			return;
+		}
+		if (Keel::Host::Selected() == Keel::Host::Impl::Kyty) switch (event->key.key) {
 #if defined(__APPLE__)
 			// winresize: F11 and Cmd+Ctrl+F (the macOS shortcut) toggle desktop fullscreen;
 			// Alt+Enter too. Cmd+Q quits cleanly instead of being forwarded to game pad input.
@@ -1346,9 +1407,41 @@ SDL_DisplayID BuiltinDisplayId() {
 #endif
 }
 
+// KEEL_HOST=1: the same placement through keel/host/screen.h (pure arithmetic, tests/keel/KeelScreenTests.cpp); only the display
+// queries and the SDL calls are here.
+void PlaceWindowKeel(SDL_Window* window, int w, int h) {
+	const auto spec = Keel::Host::ParseScreenSpec(std::getenv("NPS5_WINDOW_SCREEN"));
+	int            n   = 0;
+	SDL_DisplayID* ids = SDL_GetDisplays(&n);
+	const SDL_DisplayID builtin = spec.which == "builtin" ? BuiltinDisplayId() : 0;
+	const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+	std::vector<Keel::Host::Display> displays;
+	for (int i = 0; i < n && ids != nullptr; ++i) {
+		SDL_Rect usable {};
+		(void)SDL_GetDisplayUsableBounds(ids[i], &usable);
+		displays.push_back({{usable.x, usable.y, usable.w, usable.h}, ids[i] == builtin, ids[i] == primary});
+	}
+	SDL_free(ids);
+	const auto choice = Keel::Host::ChooseDisplay(spec, displays);
+	if (choice.ignored) LOGF("[window] ignoring NPS5_WINDOW_SCREEN=%s\n", std::getenv("NPS5_WINDOW_SCREEN"));
+	if (displays.empty() || displays[static_cast<size_t>(choice.index)].usable.w <= 0 || displays[static_cast<size_t>(choice.index)].usable.h <= 0) return;
+	const auto&  usable = displays[static_cast<size_t>(choice.index)].usable;
+	const int    slot   = TakeWindowSlot();
+	if (slot >= 0) g_window_slot = slot;
+	const auto placed = Keel::Host::PlaceRect(usable, w, h, Keel::Host::ParsePercent(std::getenv("NPS5_WINDOW_PERCENT")), spec.corner, slot);
+	SDL_SetWindowSize(window, placed.rect.w, placed.rect.h);
+	SDL_SetWindowPosition(window, placed.rect.x, placed.rect.y);
+	if (const char* t = std::getenv("NPS5_WINDOW_TOP"); t != nullptr && std::atoi(t) != 0) SDL_SetWindowAlwaysOnTop(window, true);
+	std::fprintf(stderr, "%s\n", Keel::Host::FormatPlacement(choice.index, choice.kind, placed).c_str());
+}
+
 // Applies the placement to a freshly created window of content size w x h. Logs '[window] display N
 // (builtin) at x,y size WxH'.
 void PlaceWindow(SDL_Window* window, int w, int h) {
+	if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		PlaceWindowKeel(window, w, h);
+		return;
+	}
 	std::string spec = "builtin:tl";
 	if (const char* v = std::getenv("NPS5_WINDOW_SCREEN"); v != nullptr && *v != '\0') spec = v;
 	std::string screen = spec;
@@ -1457,6 +1550,13 @@ static void WindowCreate(WindowContext& context) {
 	// Pad input (motion sensors above all) must not depend on the window's keyboard focus:
 	// padFocus.h.
 	(void)ApplyPadBackgroundInput();
+	// KEEL_HEADLESS=1 (replay over ssh, no WindowServer): SDL's dummy video driver, no window of the
+	// system. Only a renderer that draws without a surface (psm) starts then; it runs without
+	// presentation. Default: untouched.
+	const bool headless = HeadlessRequested(std::getenv("KEEL_HEADLESS"));
+	if (headless) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+	}
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
@@ -1464,6 +1564,7 @@ static void WindowCreate(WindowContext& context) {
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
 	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
+	window_flags          = HeadlessWindowFlags(window_flags, headless);
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
 	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user

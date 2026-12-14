@@ -127,6 +127,7 @@ inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
 // frame it waits for. Without it that frame's packets have only been read: a game that takes the frame's memory back
 // then overwrites what the GPU has not read yet, the end of the frame first (what is drawn last, a HUD).
 [[nodiscard]] bool     FrameDoneWaits() noexcept;
+[[nodiscard]] const std::atomic<uint64_t>* CompletedTickWord() noexcept; // what KnownGpuTick reads, to read inline
 [[nodiscard]] uint64_t RecordedTick() noexcept; // recording thread: the tick that ends what is recorded now
 void                   WaitFrameDone(uint64_t tick);
 // A fatal command-buffer error was seen (timeout, page fault...): nothing more is committed.

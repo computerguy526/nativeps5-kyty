@@ -17,7 +17,12 @@
 #import <Metal/Metal.h>
 
 #include "common/guestAddress.h"
+#if defined(KEEL_GPU)
+#include "keel/cap/capHook.h"
+#include "keel/render.h"
+#endif
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_ptrcap.h"
 #include "graphics/psm/psm_premap.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_writelog.h"
@@ -1342,6 +1347,10 @@ bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
 
+const std::atomic<uint64_t>* PendingNewestWord() noexcept {
+	return &g_pending_newest;
+}
+
 bool ReadbackRange(uint64_t address, uint64_t size) {
 	const uint64_t tick = GpuWriteTick(address, size);
 	if (tick == 0 || g_timeline.wait == nullptr) return false;
@@ -1367,6 +1376,9 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 		std::memset(out, 0, usable);
 		return false;
 	}
+#endif
+#if defined(KEEL_GPU)
+	Keel::Cap::NoteGuestRead(address, out, usable); // keelcap: what psm read of guest memory through its own alias
 #endif
 	return usable == size;
 }
@@ -2314,6 +2326,7 @@ void ScanBdaFaults() {
 } // namespace
 
 void FrameEnd() {
+	PtrCap::OnFlip(); // NPS5_PSM_PTRCAP: no-op unless the word is set
 	g_flip.fetch_add(1, std::memory_order_relaxed);
 	{
 		const Guard lock(g_win_lock);

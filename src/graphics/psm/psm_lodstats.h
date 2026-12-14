@@ -171,4 +171,10 @@ void               NoteLeftOut() noexcept;
 
 } // namespace Libs::Graphics::Psm::LodStats
 
+namespace Libs::Graphics::Psm {
+// GET_LOD_STATS at this point of the stream (destination: guest address of the report or 0, size, the packet's control dword):
+// LodStatsCounter::Report forwards here; Keel::Renderer::lod_report too.
+void LodReport(uint64_t destination, uint32_t size, uint32_t control);
+} // namespace Libs::Graphics::Psm
+
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_LODSTATS_H_

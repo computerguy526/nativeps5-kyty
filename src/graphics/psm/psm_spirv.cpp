@@ -1,4 +1,5 @@
 #include "graphics/psm/psm_spirv.h"
+#include "graphics/psm/psm_segptr.h"
 
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 
@@ -1274,6 +1275,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		}
 		if ((flags & ShaderFlagSwapCap) != 0) MslSwapCap(msl);
 		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
+		if ((flags & ShaderFlagSegmentPtr) != 0 && refl.uses_bda) MslSegmentPointers(msl, SegmentPointerCount);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
 		if ((flags & ShaderFlagDispatchBudget) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute &&

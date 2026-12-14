@@ -4,6 +4,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/window/headlessFlags.h"
 #include "graphics/presentation/window/presentGeometry.h"
 
 #include <SDL3/SDL.h>

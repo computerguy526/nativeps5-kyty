@@ -3,6 +3,10 @@
 #include "graphics/psm/psm_flightrec.h"
 
 #include "hybrid/exitReason.h"
+#if defined(KEEL_GPU)
+#include "keel/diag.h"
+#include "keel/front_exit.h"
+#endif
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -99,7 +103,23 @@ Limits                g_limits;
 // Ends the process: what happened goes to the file that the launcher reads (hybrid/exitReason.h), as the code says it.
 void Leave(const State& s, Why::Reason reason, const std::string& words) {
 	const auto path = Why::Path([](const char* name) { return std::getenv(name); }, s.dir);
+#if defined(KEEL_GPU)
+	// KEEL_DIAG: 1 = Keel writes the reason file, 2 = Kyty's writer runs and Keel compares its own line (keel/front_exit.h).
+	{
+		const auto plan = Keel::Front::PlanExit(Keel::Diag::Runtime::Mode());
+		const auto line = Why::Line(reason, static_cast<long>(::getpid()), static_cast<long long>(::time(nullptr)), words);
+		bool       done = false;
+		if (plan.keel_says) {
+			done = Keel::Diag::Runtime::SayExit(static_cast<Keel::Diag::ExitReason::Reason>(static_cast<int>(reason)), words, path,
+			                                    plan.pass_kyty_line ? line : std::string());
+		}
+		if (plan.kyty_says_first || (plan.kyty_says_if_keel_failed && !done)) {
+			(void)Why::Write(path, line);
+		}
+	}
+#else
 	(void)Why::Say(reason, words, path);
+#endif
 	const int code = Why::Code(reason);
 	Fr::Guard(Fr::GuardLeave, static_cast<uint64_t>(code));
 	Fr::FatalDump("guard"); // the flight recorder's rings before the process leaves (_exit runs no atexit)

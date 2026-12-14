@@ -1,3 +1,5 @@
+// psm-src: src/graphics/psm/psm_segptr.cpp
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // psm_compute + psm_bind: a dispatch from guest registers to Metal on a real device: buffers,
 // null V#s, flattened SRT, push data, GDS, the sizes table, direct, indirect and
 // GPU-written indirect arguments, refused sizes. The shader is hand-written MSL in the psm binding

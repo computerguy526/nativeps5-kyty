@@ -1,3 +1,4 @@
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // psm_vbuf.mm: V# fields, vertex formats, and vertex/index buffers over synthetic guest memory.
 #define PSM_MEMORY_TESTS 1
 #include "graphics/psm/psm_memory.mm"

@@ -2,6 +2,9 @@
 // to, defined on top of the psm packages. The real host_gpu headers are used (same layouts as the
 // front end's objects); their Vulkan-backed members are never constructed: the stubs in
 // psm_seam_stubs.S stand in for every constructor/method not defined here and count their calls.
+#if defined(KEEL_GPU)
+#include "keel/cp.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,6 +30,7 @@
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <SDL3/SDL.h>
@@ -50,10 +54,17 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "keel/host.h"
+#include "keel/host/layer.h"
+#include "keel/host/link.h"
 #include "kernel/memory.h"
 #undef private
 #undef protected
 
+#if defined(KEEL_GPU)
+#include "keel/front_convert.h"
+#include "keel/render.h"
+#endif
 #include "graphics/psm/psm_blank.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
@@ -107,6 +118,23 @@ void SetLayerSize(double width, double height, double scale); // psm_device.mm
 
 // The view of the game's picture: says how large it is when that changes (another window size, fullscreen, another
 // display). The main thread.
+// KEEL_PACE=link: the display link's callback (main thread run loop) feeds the process-wide LinkClock.
+@interface KeelLinkTarget : NSObject
+- (void)tick:(CADisplayLink*)link API_AVAILABLE(macos(14.0));
+@end
+@implementation KeelLinkTarget
+- (void)tick:(CADisplayLink*)link API_AVAILABLE(macos(14.0)) {
+	auto& clock = Keel::Host::LinkClock::Get();
+	clock.Feed(link.timestamp, link.targetTimestamp, link.duration);
+	// KEEL_PACE=adaptive: the rate the interval in force needs, asked of the panel (debounced in rate.h).
+	Keel::Host::FrameRange range;
+	if (Keel::Host::AdaptiveEnabled() && clock.Control(link.timestamp, &range)) {
+		link.preferredFrameRateRange = range.set ? CAFrameRateRangeMake(range.min, range.max, range.preferred) : CAFrameRateRangeDefault;
+		std::fprintf(stderr, "[psm] keel-link: panel rate request %s %.1f fps\n", range.set ? "pinned to" : "released,", range.set ? range.preferred : 0.0f);
+	}
+}
+@end
+
 @interface PsmGameView : NSView
 @end
 @implementation PsmGameView
@@ -147,6 +175,16 @@ constinit thread_local Site* t_site  = nullptr;
 constinit thread_local Site* t_scope = nullptr;
 } // namespace GpuOpProfiler::Detail
 
+#if defined(KEEL_GPU)
+namespace {
+// KEEL_GPU: the front end reaches the renderer through keel/render.h (psm_keel.mm fills the table).
+Keel::Regs KeelRegs(Libs::Graphics::CommandBuffer& buffer) {
+	return Keel::Regs {buffer.m_registers, buffer.m_user_config, buffer.m_shaders};
+}
+const Keel::Renderer& KR() { return *Keel::Current(); }
+} // namespace
+#endif
+
 // ---- RenderExecutor: draws and dispatches -------------------------------------------------------------
 namespace {
 struct EncodeTimer {
@@ -155,7 +193,11 @@ struct EncodeTimer {
 };
 } // namespace
 
-void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexArgs& args) {
+void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args) {
+#if defined(KEEL_GPU)
+	KR().draw_index(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawIndex(args, DrawOffsetSource::IndirectArgs));
+	return;
+#endif
 	Psm::DrawArgs draw {};
 	draw.kind              = Psm::DrawArgs::Kind::Indexed;
 	draw.index_count       = args.index_count;
@@ -170,7 +212,11 @@ void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexA
 	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
 }
 
-void RenderExecutor::DrawAuto(uint64_t, CommandBuffer& buffer, const DrawAutoArgs& args) {
+void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
+#if defined(KEEL_GPU)
+	KR().draw_auto(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawAuto(args, DrawOffsetSource::IndirectArgs));
+	return;
+#endif
 	Psm::DrawArgs draw {};
 	draw.kind              = Psm::DrawArgs::Kind::Auto;
 	draw.index_count       = args.vertex_count;
@@ -183,8 +229,11 @@ void RenderExecutor::DrawAuto(uint64_t, CommandBuffer& buffer, const DrawAutoArg
 	(void)Psm::Draw(buffer.GetRegisters(), buffer.GetUserConfig(), buffer.GetShaders(), draw);
 }
 
-bool RenderExecutor::DrawIndirectNative(uint64_t, CommandBuffer& buffer,
+bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffer,
                                         const DrawIndirectSource& source) {
+#if defined(KEEL_GPU)
+	return KR().draw_indirect(submit_id, KeelRegs(buffer), Keel::Front::MakeDrawIndirect(source));
+#endif
 	static const bool native = Psm::EnvBool("NPS5_PSM_NATIVE_INDIRECT", true);
 	if (!native) {
 		return false;
@@ -205,6 +254,10 @@ bool RenderExecutor::DrawIndirectNative(uint64_t, CommandBuffer& buffer,
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t x,
                                     uint32_t y, uint32_t z, uint32_t mode, bool async_compute) {
 	EncodeTimer                 timer;
+#if defined(KEEL_GPU)
+	KR().dispatch(submit_id, KeelRegs(buffer), Keel::Front::MakeDispatchDirect(x, y, z, mode, async_compute));
+	return;
+#endif
 	Psm::Compute::DispatchArgs args {};
 	args.groups[0] = x;
 	args.groups[1] = y;
@@ -218,6 +271,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, u
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                       uint64_t args_addr, uint32_t mode, bool async_compute) {
 	EncodeTimer                 timer;
+#if defined(KEEL_GPU)
+	KR().dispatch(submit_id, KeelRegs(buffer), Keel::Front::MakeDispatchIndirect(args_addr, mode, async_compute));
+	return;
+#endif
 	Psm::Compute::DispatchArgs args {};
 	args.mode      = mode;
 	args.indirect  = args_addr;
@@ -249,6 +306,11 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	m_gpu_notify = m_gpu.get();
 }
 void RenderContext::NotifyGpuProgress() {
+#if defined(KEEL_GPU)
+	// KEEL_CP=1 + KEEL_CP_WAKE_PARITY: a present frees the buffer a queue suspended in WAIT_FLIP_DONE waits for. Kyty's GuestGpu
+	// is woken here; with Keel's CP the guest queues are Keel's, so wake its scheduler too (else it parks until its timeout).
+	if (Keel::Cp::Running()) Keel::Cp::NotifyPresent();
+#endif
 	std::shared_lock lock(m_gpu_notify_mutex);
 	if (m_gpu_notify != nullptr) {
 		m_gpu_notify->NotifyProgress();
@@ -263,44 +325,80 @@ void RenderContext::ShutdownGpu() {
 		m_gpu->Shutdown();
 		m_gpu.reset();
 	}
+#if defined(KEEL_GPU)
+	KR().shutdown();
+#else
 	Psm::ShutdownDevice();
+#endif
 }
 GuestGpu&                 RenderContext::GetGpu() const { return *m_gpu; }
 VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const { return *m_video_out; }
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+#if defined(KEEL_GPU)
+	return KR().handle_fault(fault_vaddr, access == PageFaultAccess::Write);
+#else
 	return Psm::Memory::HandleFault(fault_vaddr, access == PageFaultAccess::Write);
+#endif
 }
 bool RenderContext::IsStoreInPlaceCandidate(uint64_t) noexcept { return false; }
 bool RenderContext::TryStoreInPlace(uint64_t, uint64_t, uint64_t, const void*, uint64_t) noexcept {
 	return false;
 }
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::DiscardForHostOverwrite(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(vaddr, size);
+#else
 	Psm::Memory::NoteCpuWrite(vaddr, size);
+#endif
 	return true;
 }
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+#if defined(KEEL_GPU)
+	return KR().is_mapped(vaddr, size);
+#else
 	return Psm::Memory::IsMapped(vaddr, size);
+#endif
 }
 bool RenderContext::SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	(void)KR().on_cpu_read(vaddr, size);
+#else
 	(void)Psm::Sync::OnCpuRead(vaddr, size);
+#endif
 	return true;
 }
 std::string RenderContext::DescribeGpuBackingForRead(uint64_t, uint64_t) { return "psm"; }
 void        RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	KR().on_map(vaddr, size);
+#else
 	Psm::Memory::OnMap(vaddr, size);
+#endif
 }
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	KR().on_unmap(vaddr, size);
+#else
 	Psm::TextureUnmap(vaddr, size);
 	Psm::Memory::OnUnmap(vaddr, size);
+#endif
 }
 void RenderContext::RunGarbageCollector() {}
 void RenderContext::NoteGuestProtection(uint64_t, uint64_t, bool, bool) noexcept {}
@@ -365,7 +463,9 @@ Presenter::~Presenter() = default;
 
 // Recording (GPU) thread, at the flip packet: the frame is shown right here.
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info, bool hdr, bool) {
+#if !defined(KEEL_GPU)
 	Psm::Sync::NoteFlip();
+#endif
 	auto& frame   = m_impl->Take();
 	frame.address = info.data.address;
 	frame.width   = info.extent.width;
@@ -375,12 +475,17 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo& info,
 	frame.blank   = false;
 	const bool swap = info.pixel_format == vk::Format::eB8G8R8A8Srgb ||
 	                  info.pixel_format == vk::Format::eA2R10G10B10UnormPack32 || info.bgra16;
+#if defined(KEEL_GPU)
+	// Psm::Sync::NoteFlip before the present and again when it committed the frame: ApiPresent (psm_keel.mm).
+	KR().present(Keel::PresentInfo {frame.address, frame.width, frame.height, frame.pitch, frame.format, swap, hdr});
+#else
 	Psm::PresentGuestBuffer(frame.address, frame.width, frame.height, frame.pitch, frame.format,
 	                        swap, hdr);
 	// That committed the frame: the tick that will tell the game of the flip is the one after it.
 	if (Psm::Sync::FlipNow()) {
 		Psm::Sync::NoteFlip();
 	}
+#endif
 	m_impl->window->loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	return frame;
 }
@@ -484,6 +589,43 @@ void WindowContext::CreateVulkan() {
 		layer.drawableSize    = CGSizeMake(size.width * ns_window.backingScaleFactor,
 		                                   size.height * ns_window.backingScaleFactor);
 		[content addSubview:view];
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+			// KEEL_HOST=1: the layer's numbers come from keel/host/layer.h and the window is published for start(const HostWindow*).
+			const auto settings = Keel::Host::MakeLayerSettings(size.width, size.height, ns_window.backingScaleFactor,
+			                                                    Keel::Host::CurrentPlan().drawables, std::getenv("NPS5_PSM_VSYNC"),
+			                                                    std::getenv("NPS5_PSM_DRAWABLES"));
+			layer.pixelFormat              = MTLPixelFormatBGRA8Unorm;
+			layer.framebufferOnly          = settings.framebuffer_only;
+			layer.contentsScale            = settings.scale;
+			layer.drawableSize             = CGSizeMake(settings.pixel_w, settings.pixel_h);
+			layer.maximumDrawableCount     = static_cast<NSUInteger>(settings.drawables);
+			layer.displaySyncEnabled       = settings.display_sync;
+			layer.allowsNextDrawableTimeout = settings.drawable_timeout;
+			NSScreen* screen               = ns_window.screen;
+			const double max_fps           = screen != nil ? static_cast<double>(screen.maximumFramesPerSecond) : 0.0;
+			const bool   adaptive          = screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval;
+			Keel::Host::PublishWindow(Keel::Host::MakeHostWindow((__bridge void*)ns_window, (__bridge void*)layer, settings, max_fps, adaptive));
+			PSM_LOG("keel-host: layer %ux%u scale %.1f drawables %d vsync %d refresh %.0f%s", settings.pixel_w, settings.pixel_h,
+			        settings.scale, settings.drawables, settings.display_sync ? 1 : 0, max_fps, adaptive ? " adaptive" : "");
+		}
+		if (Keel::Host::LinkEnabled()) {
+			if (@available(macOS 14.0, *)) {
+				static KeelLinkTarget* target = [KeelLinkTarget new];
+				CADisplayLink* link           = [content displayLinkWithTarget:target selector:@selector(tick:)];
+				[link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+				NSScreen* screen = ns_window.screen;
+				const bool adaptive_panel = screen != nil && screen.minimumRefreshInterval < screen.maximumRefreshInterval;
+				// link: an adaptive panel has no grid (falls back). adaptive: the rate is ours to pin, so the grid is the pinned rate's.
+				Keel::Host::LinkClock::Get().SetAdaptive(adaptive_panel && !Keel::Host::AdaptiveEnabled());
+				if (adaptive_panel && screen.minimumRefreshInterval > 0.0 && screen.maximumRefreshInterval > 0.0) {
+					Keel::Host::LinkClock::Get().SetPanel({1.0 / screen.maximumRefreshInterval, 1.0 / screen.minimumRefreshInterval});
+				}
+				PSM_LOG("keel-host: KEEL_PACE=%s, display link running (%s)", Keel::Host::AdaptiveEnabled() ? "adaptive" : "link",
+				        adaptive_panel ? (Keel::Host::AdaptiveEnabled() ? "adaptive screen: rate requested from the interval" : "adaptive screen: no grid, falls back") : "fixed refresh");
+			} else {
+				PSM_LOG("keel-host: KEEL_PACE=link needs macOS 14, off");
+			}
+		}
 		Psm::SetLayer(layer);
 		PSM_LOG("window: Metal layer %.0fx%.0f", layer.drawableSize.width,
 		        layer.drawableSize.height);

@@ -103,6 +103,9 @@ enum ShaderFlags : uint32_t {
 	// its loop budget, and the most iterations of all of them are kept (psm_loops.h), in the uint4 at [[buffer(2)]]. Not with
 	// ShaderFlagLoopReset, where a budget is none of the thread's.
 	ShaderFlagLoopCount = 1u << 27u,
+	// (NPS5_PSM_SHADER_OPT bit 1048576; keel-gmem A2, off until tests/psm/val/ptr_ab.mm has measured it.) get_bda_pointer first
+	// tests the affine guest -> GPU segments of the page table buffer's tail (psm_segptr.h), then the table.
+	ShaderFlagSegmentPtr = 1u << 28u,
 };
 inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
 inline constexpr uint32_t LoopCountBufferIndex      = 2;
@@ -115,7 +118,7 @@ inline constexpr uint32_t ShaderFlagBounds = ShaderFlagSizedBudget | ShaderFlagS
 inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
-inline constexpr uint32_t ShaderOptMask    = 0x73fffu; // (bits 14 and 15 are flags that are no options)
+inline constexpr uint32_t ShaderOptMask    = 0x173fffu; // (bits 14 and 15 are flags that are no options)
 inline constexpr uint32_t ShaderOptDefault = 7;
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };

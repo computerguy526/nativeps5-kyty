@@ -31,9 +31,18 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "keel/cap/capRecorder.h"
+#if defined(KEEL_GPU)
+#include "keel/agc/nids.h"
+#endif
 #include "hybrid/compressedCount.h"
 #include "hybrid/exitReason.h"
 #include "hybrid/footprintGovernor.h"
+#if defined(KEEL_GPU)
+#include "keel/diag.h"
+#include "keel/front_gmem.h"
+#include "keel/gmem.h"
+#endif
 #include "hybrid/kytyGpuApi.h"
 #include "hybrid/kytyLogConsole.h"
 #include "hybrid/levelRelease.h"
@@ -44,6 +53,8 @@
 #include "hybrid/ue5HostBridge.h"
 #include "hybrid/virtualPad.h"
 #include "kernel/eventQueue.h"
+#include "keel/host.h"
+#include "keel/host/kyty_pad_backend.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "kytyGitVersion.h"
@@ -754,10 +765,85 @@ void* BridgeFunction(const char* name) {
 void* g_staged[g_row_count];
 bool  g_stage_only = false;
 
+#if defined(KEEL_GPU)
+// KEEL_GMEM=0|1|2 (default 0): keel/gmem.h's range table next to Kyty's tracker. 1: the table is fed with every registration (nothing
+// reads it yet: Kyty's tracker still answers); 2: shadow, the table is compared with the host's range table after every change and
+// with Kyty's reads, mismatches counted and printed as "[keel-shadow] gmem: N compared, M mismatches" at shutdown.
+int g_keel_gmem_mode = 0;
+// Shadow mode compares from a thread of its own: the runtime registers memory from inside its own table lock, and a comparison
+// that asks the host (query_memory) from inside that call would wait on the lock it is holding (the b1 start-up stall).
+std::atomic<bool> g_keel_gmem_poll_stop {false};
+std::thread       g_keel_gmem_poll;
+
+int KeelGmemModeFromEnv() { return Keel::Front::GmemMode(std::getenv("KEEL_GMEM")); }
+
+void KeelGmemStart() {
+	g_keel_gmem_mode = g_hosted_memory ? KeelGmemModeFromEnv() : 0;
+	if (g_keel_gmem_mode == 0) {
+		return;
+	}
+	KeelGmemHost h {};
+	h.user          = g_host.user;
+	h.bias          = g_host_info.guest_bias;
+	h.host_page     = g_host_info.host_page_size;
+	h.protect_guest = g_host.protect_guest;
+	h.query_memory  = g_host.query_memory;
+	h.ref_copy_out  = [](void*, uint64_t addr, void* dst, uint64_t size) {
+		return Libs::LibKernel::Memory::GuestReadCopyNoFault(dst, addr, size);
+	};
+	keel_gmem_init(&h);
+	keel_gmem_shadow_enable(g_keel_gmem_mode == 2);
+	if (g_keel_gmem_mode == 2) {
+		keel_gmem_shadow_defer(true);
+		g_keel_gmem_poll_stop.store(false);
+		g_keel_gmem_poll = std::thread([] {
+			uint64_t last_line_checks = 0;
+			int      ticks            = 0;
+			while (!g_keel_gmem_poll_stop.load(std::memory_order_acquire)) {
+				keel_gmem_shadow_poll();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				// A run is usually ended by a signal (no shutdown): the counters go out every 10 s while they change; the last line wins.
+				if (++ticks % 200 == 0 && keel_gmem_shadow_checks() != last_line_checks) {
+					last_line_checks = keel_gmem_shadow_checks();
+					std::fprintf(stderr, "[keel-shadow] gmem: %llu compared, %llu mismatches\n",
+					             static_cast<unsigned long long>(last_line_checks),
+					             static_cast<unsigned long long>(keel_gmem_shadow_mismatches()));
+				}
+			}
+		});
+	}
+	Log(0, "keel gmem: mode %d (%s)", g_keel_gmem_mode, g_keel_gmem_mode == 2 ? "shadow" : "fed, not read");
+}
+
+void KeelGmemStop() {
+	if (g_keel_gmem_mode == 0) {
+		return;
+	}
+	if (g_keel_gmem_poll.joinable()) {
+		g_keel_gmem_poll_stop.store(true, std::memory_order_release);
+		g_keel_gmem_poll.join();
+		keel_gmem_shadow_poll(); // what was queued since
+	}
+	if (g_keel_gmem_mode == 2) {
+		std::fprintf(stderr, "[keel-shadow] gmem: %llu compared, %llu mismatches\n",
+		             static_cast<unsigned long long>(keel_gmem_shadow_checks()),
+		             static_cast<unsigned long long>(keel_gmem_shadow_mismatches()));
+	}
+	keel_gmem_shutdown();
+	g_keel_gmem_mode = 0;
+}
+#endif
+
 int ApiInit(const KytyGpuHostCallbacks* host) {
 	if (host == nullptr) {
 		return KYTY_GPU_E_ARGUMENT;
 	}
+#if defined(KEEL_GPU)
+	{ // KEEL_DIAG=0|1|2 (default 0: nothing of Keel's diagnostics acts); the mode is read from the environment by Init.
+		Keel::Diag::Runtime::InitOptions diag_options;
+		(void)Keel::Diag::Runtime::Init(diag_options);
+	}
+#endif
 	Libs::Graphics::Dlss::ProbeBinaryImport("bridge init");
 	if ((host->abi_version >> 16u) != KYTY_GPU_ABI_VERSION_MAJOR ||
 	    host->struct_size < KYTY_GPU_HOST_CALLBACKS_SIZE_1_3) {
@@ -788,6 +874,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 			};
 		}
 		g_hosted_memory = (g_host_info.flags & KYTY_GPU_HOST_HOSTED_MEMORY) != 0;
+#if defined(KEEL_GPU)
+		KeelGmemStart();
+#endif
 		if (g_hosted_memory) {
 			if (g_host.protect_guest == nullptr) {
 				Log(2, "init: a hosted-memory host needs protect_guest");
@@ -856,6 +945,11 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 	Libs::InitLibKernel_1_Mem(&symbols);
 
 	uint32_t missing = 0;
+#if defined(KEEL_GPU)
+	// keel (side branch): KEEL_AGC=1 binds Keel's AGC functions, 2 runs both and compares (src/keel/agc/nids.h).
+	const auto keel_agc_mode = Keel::Agc::ModeFromEnvironment();
+	uint32_t   keel_agc_bound = 0;
+#endif
 	for (uint32_t i = 0; i < g_row_count; ++i) {
 		void* target = nullptr;
 		if (g_rows[i].binding == KYTY_GPU_BINDING_BRIDGE) {
@@ -863,6 +957,12 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 		} else if (const auto* record = symbols.FindByNid(g_rows[i].nid, Loader::SymbolType::Func);
 		           record != nullptr) {
 			target = reinterpret_cast<void*>(record->vaddr);
+#if defined(KEEL_GPU)
+			if (const void* keel = Keel::Agc::Resolve(g_rows[i].function, keel_agc_mode); keel != nullptr) {
+				target = const_cast<void*>(keel);
+				++keel_agc_bound;
+			}
+#endif
 		}
 		if (target == nullptr) {
 			Log(2, "init: %s %s (%s) has no implementation", g_rows[i].library, g_rows[i].nid,
@@ -879,6 +979,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
 	if (missing != 0) {
 		return KYTY_GPU_E_UNKNOWN_NID;
 	}
+#if defined(KEEL_GPU)
+	Log(0, "init: KEEL_AGC=%d (%u exports bound to keel_agc)", static_cast<int>(keel_agc_mode), keel_agc_bound);
+#endif
 	g_state.store(State::Initialized);
 	Log(0, "init: %u graphics NIDs bound (Kyty %s, source %s)", g_row_count, KYTY_GIT_VERSION,
 	    KYTY_NPS5_SRC_SHA);
@@ -1513,7 +1616,15 @@ int ApiStartGraphics() {
 		Log(0, "input relay: off (the host plays a scripted pad)");
 	}
 	if (g_host.publish_pad != nullptr && !scripted_pad) {
-		g_relay = std::thread(Relay);
+		// KEEL_HOST=1 (keel/* only, default 0): the same relay through Keel's host shell (src/keel/host).
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+			g_relay = std::thread([] {
+				Keel::Host::RunKytyPadRelay(g_host, g_relay_stop, g_relay_period_us,
+				                            [](const char* line) { Log(0, "%s", line); });
+			});
+		} else {
+			g_relay = std::thread(Relay);
+		}
 	}
 	// A hosted-memory host owns the fault handler and calls handle_fault for Kyty's watched pages.
 	if (!g_hosted_memory &&
@@ -1551,6 +1662,10 @@ void ClosePadAudioStreams() {
 
 void ApiShutdown() {
 	std::lock_guard lock(g_lifecycle);
+#if defined(KEEL_GPU)
+	KeelGmemStop();
+	Keel::Diag::Runtime::Shutdown(); // stops its threads and removes its handlers; mode 2 prints the [keel-shadow] line
+#endif
 	g_shutdown_requested.store(true, std::memory_order_release);
 	// A UE5 shader library extraction still inside the host stops at its next group (bounded wait).
 	Libs::Graphics::Ue5CodeWarm::RequestCancel();
@@ -1581,6 +1696,11 @@ void ApiShutdown() {
 }
 
 int ApiRegisterMemory(uint64_t base, uint64_t size, uint32_t flags, const void* alias) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_register(base, size, flags, static_cast<const uint8_t*>(alias), KEEL_GMEM_NO_ARENA);
+	}
+#endif
 	if (!g_hosted_memory) {
 		Log(2,
 		    "register_memory(0x%llx, 0x%llx, 0x%x, %p): only a hosted-memory (ABI 1.6) host "
@@ -1598,6 +1718,11 @@ int ApiRegisterMemory(uint64_t base, uint64_t size, uint32_t flags, const void* 
 }
 
 int ApiUnregisterMemory(uint64_t base, uint64_t size) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_unregister(base, size);
+	}
+#endif
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
 	}
@@ -1619,6 +1744,11 @@ int ApiInvalidateMemory(uint64_t base, uint64_t size) {
 
 // ABI 1.9 (RenderContext::DiscardForHostOverwrite): 1 when whole pages were handed to the CPU.
 int ApiDiscardMemory(uint64_t base, uint64_t size) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_discard(base, size);
+	}
+#endif
 	if (!g_hosted_memory || !g_memory_ready.load(std::memory_order_acquire)) {
 		return 0;
 	}
@@ -1626,6 +1756,11 @@ int ApiDiscardMemory(uint64_t base, uint64_t size) {
 }
 
 int ApiProtectMemory(uint64_t base, uint64_t size, uint32_t flags) {
+#if defined(KEEL_GPU)
+	if (g_keel_gmem_mode != 0) {
+		(void)keel_gmem_protect(base, size, flags);
+	}
+#endif
 	if (!g_hosted_memory) {
 		return KYTY_GPU_E_NOT_IMPLEMENTED;
 	}
@@ -1871,7 +2006,19 @@ extern "C" __attribute__((used)) void* KytyGpuLazyResolve(uint32_t index) {
 }
 
 extern "C" KYTY_GPU_EXPORT const KytyGpuApi* KytyGpuGetApi(uint32_t abi_version) {
-	return (abi_version >> 16u) == KYTY_GPU_ABI_VERSION_MAJOR ? &g_api : nullptr;
+	if ((abi_version >> 16u) != KYTY_GPU_ABI_VERSION_MAJOR) {
+		return nullptr;
+	}
+	// keelcap: KEEL_CAP=<file>[,<frames>[,<skip>]] records everything that crosses this table
+	// (src/keel/cap/capRecorder.h). Unset = this table itself, no wrapper, no cost.
+	static const KytyGpuApi* const api = [] {
+		Keel::Cap::Options opt;
+		if (Keel::Cap::OptionsFromEnv(&opt)) {
+			return Keel::Cap::WrapApi(&g_api, opt, g_kyty_gpu_slots, g_row_count);
+		}
+		return &g_api;
+	}();
+	return api;
 }
 
 static int ResolvePadAudioController(bool prefer_ps5) {

@@ -1,3 +1,4 @@
+// psm-src: src/graphics/psm/psm_segptr.cpp
 // psm_bindless: a synthetic kernel with runtime image arrays (its SPIR-V converted by psm_spirv), on
 // a real device: keys of a guest table, keys out of range, T#s that change between two dispatches of
 // one command buffer, the feedback path, runtime T#s, a 2D texture of a 3D array, replaced textures,
