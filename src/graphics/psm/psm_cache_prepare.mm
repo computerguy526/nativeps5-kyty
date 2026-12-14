@@ -10,6 +10,7 @@
 #include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_prepare_count.h"
 #include "graphics/psm/psm_prepare_tune.h"
 #include "graphics/psm/psm_shader.h"
 
@@ -82,11 +83,22 @@ struct State {
 	std::atomic<size_t>     kinds_done[3] {}, first_kinds[3] {}, first_done[3] {}; // (for the card's time left: built or not)
 	std::map<std::string, std::vector<Jobs::Handle>> by_scene; // (mutex) the list's pipelines that wait, by scene
 	std::string             followed;                          // (mutex) the scene FollowScene saw last
+	PrepareCount::Tally     tally; // what was not built, and what is in the total twice (psm_prepare_count.h)
 };
 
 State& S() {
 	static auto* state = new State; // never destroyed: the threads may outlive main()
 	return *state;
+}
+
+// The totals with each item once: one of the journal's that failed and that the list has too counts as the list's.
+size_t Total() {
+	const auto total = S().total.load();
+	return total - std::min(total, S().tally.Twice());
+}
+size_t FirstTotal() {
+	const auto total = S().first_total.load();
+	return total - std::min(total, S().tally.TwiceFirst());
 }
 
 int64_t Env(const char* name, int64_t fallback) {
@@ -257,12 +269,21 @@ bool BuildItem(const Records& known, const Records::Item& item, bool listed) {
 	return built;
 }
 
-// A line for each item that cannot be built, up to 64 (NPS5_PSM_PREPARE_LOG=1: all of them).
+// A line for each item that cannot be built (NPS5_PSM_PREPARE_LOG=1); otherwise one at the end, a count per reason (SayNotBuilt).
+bool EachNotBuilt() {
+	static const bool each = Env("NPS5_PSM_PREPARE_LOG", 0) != 0;
+	return each;
+}
+
 void NoteNotBuilt(bool listed) {
-	static std::atomic<uint32_t> lines {0};
-	static const uint32_t        most = Env("NPS5_PSM_PREPARE_LOG", 0) != 0 ? UINT32_MAX : 64;
-	if (lines.fetch_add(1) < most) {
+	if (EachNotBuilt()) {
 		std::fprintf(stderr, "[psm] cache: not built (%s): %s\n", listed ? "list" : "journal", t_why.c_str());
+	}
+}
+
+void SayNotBuilt() {
+	if (const auto said = S().tally.Summary(); !said.empty()) {
+		std::fprintf(stderr, "[psm] cache: %s%s\n", said.c_str(), EachNotBuilt() ? "" : " (NPS5_PSM_PREPARE_LOG=1: a line each)");
 	}
 }
 
@@ -326,7 +347,7 @@ uint64_t ElapsedNs() {
 
 void Note(bool running) {
 	auto& s = S();
-	NotePrepare(s.built.load(), s.total.load(), ElapsedNs(), running);
+	NotePrepare(s.built.load(), Total(), ElapsedNs(), running);
 }
 
 // Where the time went, added up over all threads (seconds), and how many builds ran at once: a slow prepare says which step is slow.
@@ -388,7 +409,7 @@ void FirstLess() {
 		return;
 	}
 	if (s.hold != Hold::None) {
-		PrintDone("of what the first draw waits for", s.built.load(), s.first_total.load());
+		PrintDone("of what the first draw waits for", s.built.load(), FirstTotal());
 	}
 	if (s.hold == Hold::All) {
 		NoteListPrepared(); // (what it does not wait for now it does not wait for later either)
@@ -414,12 +435,16 @@ void Say() {
 		return;
 	}
 	if (PrepareRun()) {
+		const auto kind = [&](size_t k) { // (each item once)
+			const auto n = s.kinds[k].load();
+			return n - std::min(n, s.tally.Twice(static_cast<PrepareCount::Kind>(k)));
+		};
 		std::printf("KYTY_EVENT: prepare-progress frame=0 t=%.1f phase=pipelines shaders=%zu/%zu pipelines=%zu/%zu compute=%zu/%zu\n",
-		            static_cast<double>(now) / 1e9, s.kinds_built[0].load(), s.kinds[0].load(), s.kinds_built[1].load(), s.kinds[1].load(),
-		            s.kinds_built[2].load(), s.kinds[2].load());
+		            static_cast<double>(now) / 1e9, s.kinds_built[0].load(), kind(0), s.kinds_built[1].load(), kind(1),
+		            s.kinds_built[2].load(), kind(2));
 		std::fflush(stdout);
 	} else if (s.hold != Hold::None && s.first.load()) {
-		const auto total = s.first_total.load();
+		const auto total = FirstTotal();
 		std::fprintf(stderr, "[psm] cache: preparing: %zu of %zu before the game's first draw\n", total - std::min(total, s.first_left.load()), total);
 		if (auto timed = s.timed_ns.load(); now - timed >= 30000000000ull && s.timed_ns.compare_exchange_strong(timed, now)) {
 			SayTimes(); // (every 30 s)
@@ -541,7 +566,8 @@ void Less() {
 	SavePipelines();
 	ReleasePipelineArchive();
 	SaveTuning();
-	if (const auto total = s.total.load(); total != 0) {
+	SayNotBuilt();
+	if (const auto total = Total(); total != 0) {
 		PrintDone("known shaders and pipelines", s.built.load(), total);
 		SayDisk();
 	}
@@ -579,6 +605,8 @@ void Run(const Records& known, const Records::Item& item, Tier tier) {
 				if (t_late) {
 					s.late.fetch_add(1);
 				}
+				s.tally.Failed(listed, static_cast<PrepareCount::Kind>(KindOf(known, item)), PrepareCount::KeyOf(known, item),
+				               tier == Tier::First || tier == Tier::ListFirst, t_why);
 				NoteNotBuilt(listed);
 			}
 		}
@@ -767,6 +795,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.prepared.clear();
 		s.by_scene.clear();
 		s.followed.clear();
+		s.tally.Clear();
 		for (auto& n: s.kinds) n = 0;
 		for (auto& n: s.kinds_built) n = 0;
 		s.hold       = list ? HoldWord() : Hold::None;
@@ -786,6 +815,15 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	auto       items = PrepareOrder(s.records, StoredTextBytes);
 	const auto scene = FirstScene(s.records);
 	const bool all   = Env("NPS5_PSM_PREPARE_ALL", 0) != 0 || (s.hold == Hold::All && !std::filesystem::exists(TitleFile(".prepared")));
+	// NPS5_PSM_PREPARE_DEDUP=1 (default off; a list the first draw waits for): the journal's items whose text is not stored for this
+	// text ABI wait for the list. Those it has too are built from it only; the others are queued then, as they would have been.
+	const bool                 dedup = list && s.hold != Hold::None && Env("NPS5_PSM_PREPARE_DEDUP", 0) != 0;
+	std::vector<Records::Item> unstored;
+	if (dedup) {
+		auto split = PrepareCount::HoldUnstored(s.records, items, [](const ShaderRecord& r) { return StoredTextBytes(r) != 0; });
+		items      = std::move(split.now);
+		unstored   = std::move(split.held);
+	}
 	const auto rest  = std::ranges::stable_partition(items, [&](const Records::Item& item) {
 		return all || UsedIn(s.records, item, scene);
 	});
@@ -795,13 +833,14 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	if (list) {
 		s.left.fetch_add(1);
 		s.first_left.fetch_add(s.hold != Hold::None ? 1 : 0);
-		s.loader = std::thread([load = std::move(list), hold = s.hold] {
+		s.loader = std::thread([load = std::move(list), hold = s.hold, unstored = std::move(unstored), dedup, all, scene] {
 			pthread_setname_np("psm-prepare");
 			pthread_set_qos_class_self_np(hold != Hold::None ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 			auto& state = S();
 			state.list  = load();
 			for (const auto& line: state.list.left_out) {
 				t_why = line;
+				state.tally.LeftOut();
 				NoteNotBuilt(true);
 			}
 			if (!state.stop.load()) {
@@ -813,9 +852,27 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 				if (held && !text.empty() && IsPrepared(text) && !PrepareRun()) {
 					std::fprintf(stderr, "[psm] cache: list built on this Mac, but the journal names no scene yet (first session): the first draw waits for it (NPS5_PSM_PREPARE_WARM_HOLD)\n");
 				}
+				if (!dedup) {
+					for (auto it = items.begin(); it != items.end(); ++it) { // the journal's too (no stored text): counted once
+						if (PrepareCount::InJournal(state.records, state.list.records, *it)) {
+							state.tally.Twin(static_cast<PrepareCount::Kind>(KindOf(state.list.records, *it)), PrepareCount::KeyOf(state.list.records, *it),
+							                 it < rest);
+						}
+					}
+				}
 				state.prepared   = text;
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
 				Add(state.list.records, {rest, items.end()}, Tier::Listed);
+				if (!unstored.empty()) { // (NPS5_PSM_PREPARE_DEDUP; this thread still holds the first draw)
+					auto       left  = PrepareCount::NotCovered(state.records, unstored, state.list.records, items);
+					const auto later = std::ranges::stable_partition(left, [&](const Records::Item& item) {
+						return all || UsedIn(state.records, item, scene);
+					});
+					std::fprintf(stderr, "[psm] cache: %zu of the journal's items have no stored text for this text ABI: %zu of them the list has too, "
+					             "built from it only (NPS5_PSM_PREPARE_DEDUP)\n", unstored.size(), unstored.size() - left.size());
+					Add(state.records, {left.begin(), later.begin()}, Tier::First);
+					Add(state.records, {later.begin(), left.end()}, Tier::Rest);
+				}
 			}
 			state.counted = true;
 			if (hold != Hold::None) {
@@ -939,7 +996,7 @@ uint64_t PrepareGaveUpMs() {
 bool PrepareProgress(uint64_t& done, uint64_t& total) {
 	auto& s          = S();
 	const auto left  = s.first_left.load();
-	total            = s.first_total;
+	total            = FirstTotal();
 	done             = total - std::min<uint64_t>(total, left);
 	return s.first.load();
 }
