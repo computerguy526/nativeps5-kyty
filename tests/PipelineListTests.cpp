@@ -5,11 +5,16 @@
 // ones; the no-code check finds copied code; the shader journal takes list content for the replay.
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineListGameFile.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -771,6 +776,137 @@ void TestDataFiles() {
 	CHECK(again.files == file.files && again.shaders[1].file == material);
 }
 
+// A fake of the runtime's package-backed files (ps5recomp kernel/vfs/nps5_segfile.h): a missing host file whose
+// <file>.nps5seg/manifest.json names a member ("pkg_path") of a package held in memory here. Reads come back in
+// pieces of at most 7 bytes (the helper's reads are bounded too).
+struct FakePackage {
+	std::map<std::string, std::vector<uint8_t>> members;
+	int                                         lookups = 0;
+	int                                         reads   = 0;
+};
+FakePackage* g_package = nullptr;
+
+void* FakeLookup(const char* host) {
+	g_package->lookups++;
+	namespace fs = std::filesystem;
+	std::error_code error;
+	if (fs::exists(host, error)) return nullptr; // (the runtime serves only a missing file)
+	std::ifstream in(std::string(host) + ".nps5seg/manifest.json");
+	std::string   text {std::istreambuf_iterator<char>(in), {}};
+	const auto    key = text.find("\"pkg_path\": \"");
+	if (key == std::string::npos) return nullptr;
+	const auto start = key + 13;
+	const auto name  = text.substr(start, text.find('"', start) - start);
+	auto       found = g_package->members.find(name);
+	return found == g_package->members.end() ? nullptr : &found->second;
+}
+uint64_t FakeSize(const void* file) {
+	return static_cast<const std::vector<uint8_t>*>(file)->size();
+}
+long FakePread(void* file, void* buf, size_t n, uint64_t off, void* /*reader*/) {
+	g_package->reads++;
+	const auto& bytes = *static_cast<const std::vector<uint8_t>*>(file);
+	if (off >= bytes.size()) return 0;
+	const size_t k = std::min<size_t>({n, 7, bytes.size() - static_cast<size_t>(off)});
+	std::memcpy(buf, bytes.data() + off, k);
+	return static_cast<long>(k);
+}
+
+void PutFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+	std::filesystem::create_directories(path.parent_path());
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+// The list's data files in a game folder made from a package (only the executables are real files; every other
+// file is a stub <file>.nps5seg/manifest.json, nps5 pkgsource.make_game_folder): the list loaders
+// (psm_cache_translate.cpp GameFiles, pipelineCache.cpp ListSource) open <eboot dir>/<data file> with
+// PipelineListGameFile, which reads a missing file through the host process's package reader. Before, such a list
+// resolved 0 shaders (PPSA34056 from its .pkg on the Metal renderer: "0 of 3205").
+void TestDataFilesFromPackage() {
+	namespace fs          = std::filesystem;
+	auto                  recording = MakeRecording("level_a", vk::PrimitiveTopology::eTriangleList);
+	std::vector<uint64_t> offsets;
+	const auto            data = Image(recording.sources, offsets);
+	PipelineList::Builder     builder(TestInfo());
+	const auto                material = builder.AddFile("d/sub/material.dat");
+	PipelineList::ExportStats export_stats;
+	builder.AddJournals(recording.sources, recording.entries, recording.pipelines, LocatorFor(data, material), export_stats);
+	PipelineList::File list;
+	CHECK(PipelineList::Decode(PipelineList::Encode(builder.Finish()), list) && list.files.size() == 1);
+
+	const auto root = fs::temp_directory_path() / ("kyty_pkglist_" + std::to_string(std::random_device {}()));
+	fs::remove_all(root);
+	const auto app0 = root / "app0";
+	PutFile(app0 / "eboot.bin", std::vector<uint8_t>(64, 0));
+	const auto stub = app0 / "d/sub/material.dat.nps5seg/manifest.json";
+	fs::create_directories(stub.parent_path());
+	std::ofstream(stub) << "{\"format\": \"nps5pkgref/1\", \"total_size\": " << data.size()
+	                    << ", \"pkg_path\": \"d/sub/material.dat\"}\n";
+
+	FakePackage package;
+	package.members["d/sub/material.dat"] = data;
+	g_package                             = &package;
+	const PipelineListHostFiles fake {FakeLookup, FakeSize, FakePread};
+	const PipelineListHostFiles none {};
+
+	// How the loaders read: the executable, else the data file by name beside it (one file object each).
+	auto resolve = [&](bool& through_host) {
+		std::map<uint32_t, std::unique_ptr<PipelineListGameFile>> files;
+		through_host = false;
+		PipelineList::ResolveStats stats;
+		(void)PipelineList::Resolve(
+		    list, InputSizes,
+		    [&](PipelineList::CodeFile which, uint64_t offset, std::span<uint8_t> out) {
+			    const auto index = static_cast<uint32_t>(which);
+			    auto&      file  = files[index];
+			    if (file == nullptr) {
+				    file = std::make_unique<PipelineListGameFile>(index == 0 ? app0 / "eboot.bin"
+				                                                             : app0 / list.files[index - 1]);
+				    through_host = through_host || file->ThroughHost();
+			    }
+			    return file->Ok() && file->Read(offset, out);
+		    },
+		    {}, stats);
+		return stats.resolved;
+	};
+	bool through_host = false;
+	// No runtime in the process (the list tools, or a runtime without the package reader): nothing resolves.
+	PipelineListHostFilesOverride() = &none;
+	CHECK(resolve(through_host) == 0 && !through_host);
+	// With the runtime's package reader: every shader resolves from the package member, read in pieces.
+	PipelineListHostFilesOverride() = &fake;
+	CHECK(resolve(through_host) == 2 && through_host && package.reads > 2);
+	{
+		PipelineListGameFile file(app0 / "d/sub/material.dat");
+		uint64_t             size = 0;
+		std::vector<uint8_t> tail(4);
+		CHECK(file.Ok() && file.ThroughHost() && file.Size(size) && size == data.size());
+		CHECK(file.Read(size - 4, tail) && std::equal(tail.begin(), tail.end(), data.end() - 4));
+		CHECK(!file.Read(size - 3, tail) && !file.Read(size + 10, tail)); // past the end: refused, not short
+		CHECK(!PipelineListGameFile(app0 / "d/sub/other.dat").Ok());      // no host file, no stub
+		CHECK(!PipelineListGameFile(app0 / "eboot.bin").ThroughHost());   // a real file is read as one
+	}
+	// Another version's package (one changed code byte): that shader is refused, as with a folder.
+	package.members["d/sub/material.dat"][offsets[1] + 17] ^= 1;
+	CHECK(resolve(through_host) == 1);
+	package.members["d/sub/material.dat"][offsets[1] + 17] ^= 1;
+	// A real file beside the stub wins (as in the guest's VFS): its bytes are read, the package is not asked.
+	auto changed = data;
+	changed[offsets[0] + 5] ^= 1;
+	PutFile(app0 / "d/sub/material.dat", changed);
+	const int reads_before = package.reads;
+	CHECK(resolve(through_host) == 1 && !through_host && package.reads == reads_before);
+	// The folder form (the real data file, nothing of the package): every shader, as before.
+	PutFile(app0 / "d/sub/material.dat", data);
+	fs::remove_all(app0 / "d/sub/material.dat.nps5seg");
+	CHECK(resolve(through_host) == 2 && !through_host);
+
+	PipelineListHostFilesOverride() = nullptr;
+	g_package                       = nullptr;
+	fs::remove_all(root);
+}
+
 // A list of an earlier vertex input layout gets the added fields inserted; a shader the layout
 // cannot describe (non-zero skip dword), other stages and other sizes keep their bytes.
 void TestUpgradeVertexLayout() {
@@ -975,6 +1111,7 @@ int main() {
 	TestExportAndRoundTrip();
 	TestUpgradeVertexLayout();
 	TestDataFiles();
+	TestDataFilesFromPackage();
 	TestResolve();
 	TestMergedStage();
 	TestMerge();

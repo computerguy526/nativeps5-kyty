@@ -40,8 +40,13 @@ public:
 		const auto index = static_cast<uint32_t>(which);
 		auto&      file  = m_files[index];
 		if (file == nullptr && index <= m_list.files.size()) {
-			file = std::make_unique<PipelineListGameFile>(
-			    index == 0 ? m_executable : m_executable.parent_path() / m_list.files[index - 1]);
+			const auto path = index == 0 ? m_executable : m_executable.parent_path() / m_list.files[index - 1];
+			file            = std::make_unique<PipelineListGameFile>(path);
+			// (a data file of a package-form or segmented dump has no host file: the runtime reads it, as the guest's)
+			if (file->ThroughHost() || !file->Ok()) {
+				std::fprintf(stderr, "[psm] cache: list file %s: %s\n", path.c_str(),
+				             file->ThroughHost() ? "read through the runtime (package or segmented file)" : "not found");
+			}
 		}
 		return file != nullptr && file->Ok() && file->Read(offset, out);
 	}

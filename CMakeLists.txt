@@ -1415,7 +1415,7 @@ add_executable(pipeline_list_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp"
 )
-target_link_libraries(pipeline_list_tests Vulkan::Headers xxhash libzstd_static)
+target_link_libraries(pipeline_list_tests Vulkan::Headers xxhash libzstd_static common ZArchive::zarchive)
 target_include_directories(pipeline_list_tests PRIVATE ${inc_headers})
 
 # Generated stages (pipeline/generatedStage.h, KYTY_JOURNAL_GENERATED_STAGES): recipe identities and the list's
