@@ -291,6 +291,7 @@ struct State {
 	uint64_t     target_idle_ns = 0; // a target none of whose memory is its own any more
 	uint64_t     target_snap_ns = 0; // NPS5_PSM_TARGET_REWRITTEN: idle this long, its pages are counted
 	bool         target_rewritten = false;
+	bool         keep_partial = false; // NPS5_PSM_TARGET_KEEP_PARTIAL
 	uint64_t     target_idle_frames = 0; // NPS5_PSM_TARGET_IDLE_FRAMES: a dead target leaves after this many frames unused (0: by time only)
 	bool         target_reached   = false; // NPS5_PSM_TARGET_REACHED: an idle target a newer one was drawn into from outside leaves
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
@@ -349,7 +350,7 @@ bool SurfDim(const Surface& s) {
 		}
 		return d;
 	}();
-	static int           left = 600;
+	static int           left = 3000;
 	static const int64_t from = EnvInt("NPS5_PSM_SURF_LOG_DIM_AT", 0); // the first frame
 	if (dim.first == 0 || s.layout.width != dim.first || s.layout.height != dim.second || left <= 0 ||
 	    static_cast<int64_t>(G().frame) < from) {
@@ -1251,8 +1252,10 @@ int64_t ReuploadLogFrom() {
 	return from;
 }
 void LogReupload(const Surface& s, const char* why) {
-	static int left = 300;
-	if (ReuploadLogFrom() <= 0 || static_cast<int64_t>(G().frame) < ReuploadLogFrom() || !s.gpu_written || !s.target || left <= 0) {
+	static int           left   = 300;
+	static const int64_t layers = EnvInt("NPS5_PSM_TARGET_REUPLOAD_LOG_LAYERS", 1); // only images with that many layers
+	if (ReuploadLogFrom() <= 0 || static_cast<int64_t>(G().frame) < ReuploadLogFrom() || !s.gpu_written || !s.target || left <= 0 ||
+	    static_cast<int64_t>(s.layout.layers) < layers) {
 		return;
 	}
 	left--;
@@ -1384,6 +1387,27 @@ void EnsureCurrent(Surface& s) {
 		}
 		g.stats.kept++;
 		return;
+	}
+	if (g.keep_partial && s.has_content && s.gpu_written && s.target && !s.armed_pages.empty()) {
+		static thread_local std::vector<uint64_t> now;
+		Memory::PageVersions(s.address, s.size, now);
+		if (MemGov::KeepsWrittenTexels(s.armed_pages, now)) {
+			if (Sync::GpuWritePending(s.address, s.size)) {
+				s.stamp = s.epoch = s.check_frame = 0; // a GPU write on its way may be one over all of it: asked again
+			} else {
+				s.version = version;
+			}
+			g.stats.kept_partial++;
+			static uint32_t lines = 0;
+			if (lines < 64) {
+				lines++;
+				PSM_LOG("keep-partial #%u f%llu: image #%llu 0x%llx %ux%ux%u pf %u keeps the GPU's texels, stores reached %zu of %zu pages (write f%llu)",
+				        lines, (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address, s.layout.width,
+				        s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers, s.pixel_format,
+				        MemGov::PagesChanged(s.armed_pages, now), now.size(), (unsigned long long)s.write_frame);
+			}
+			return;
+		}
 	}
 	s.version = version;
 	if (s.has_content && !s.target && !Sync::IsFree(s.use_tick)) {
@@ -2258,7 +2282,7 @@ void NoteWritten(Surface& s) {
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
 		s.kept_hash = 0;
-		if (ReuploadLogFrom() > 0) [[unlikely]] Memory::PageVersions(s.address, s.size, s.armed_pages);
+		if (g.keep_partial || ReuploadLogFrom() > 0) Memory::PageVersions(s.address, s.size, s.armed_pages);
 		if (SharesPages(s)) {
 			s.kept_hash = GuestHash(s);
 			const State::Kept range {s.address, s.address + s.size};
@@ -3635,6 +3659,9 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.target_idle_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_S", 10)) * 1'000'000'000u;
 	g.target_snap_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_SNAP_S", 2)) * 1'000'000'000u;
 	g.target_rewritten = EnvBool("NPS5_PSM_TARGET_REWRITTEN", false);
+	// NPS5_PSM_TARGET_KEEP_PARTIAL=1 (off): an image the GPU wrote is read back from guest memory only when stores reached
+	// every page of it since (MemGov::KeepsWrittenTexels); a store into a part of its pages leaves its texels.
+	g.keep_partial = EnvBool("NPS5_PSM_TARGET_KEEP_PARTIAL", false);
 	g.target_reached   = EnvBool("NPS5_PSM_TARGET_REACHED", false);
 	g.target_idle_frames = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_FRAMES", 0), 0, 100000));
 	g.reuse = TexReuse::FromEnv();
@@ -3891,6 +3918,7 @@ void TextureStagingLimitForTest(uint64_t bytes) noexcept {
 	g_staging_limit.store(bytes != 0 ? bytes : StagingLimit, std::memory_order_relaxed);
 }
 void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
+void TextureKeepPartialForTest(bool on) noexcept { G().keep_partial = on; }
 void TextureTargetReachedForTest(bool on) noexcept { G().target_reached = on; }
 void TextureTargetIdleFramesForTest(uint64_t frames) noexcept { G().target_idle_frames = frames; }
 void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept {

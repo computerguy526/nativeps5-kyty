@@ -85,6 +85,22 @@ struct Limits {
 	return true;
 }
 
+// NPS5_PSM_TARGET_KEEP_PARTIAL: an image the GPU wrote whose guest pages changed afterwards. Guest memory never got the
+// GPU's texels, so reading the image back from memory is right only when a store has reached every page of it (the
+// game replaced it); when stores reached some pages only (something next to it, one level or face, a pool's bookkeeping),
+// the pages they did not reach still hold what was there before the GPU drew: the image keeps its texels. `before`: the
+// page counters at the GPU write, `now`: today's. False without a comparable snapshot (the old behaviour).
+[[nodiscard]] inline size_t PagesChanged(const std::vector<uint64_t>& before, const std::vector<uint64_t>& now) {
+	size_t n = 0;
+	for (size_t i = 0; i < before.size() && i < now.size(); i++) {
+		n += now[i] != before[i] ? 1u : 0u;
+	}
+	return n;
+}
+[[nodiscard]] inline bool KeepsWrittenTexels(const std::vector<uint64_t>& before, const std::vector<uint64_t>& now) {
+	return !before.empty() && before.size() == now.size() && PagesChanged(before, now) < now.size();
+}
+
 // NPS5_PSM_TARGET_REACHED: does the image [other, +other_size), drawn later, take a part of [base, +size) away from the image
 // there? Yes when the two share more than a slack (64 KiB, and a sixteenth of the smaller one: sizes are computed with padding,
 // neighbours in a heap may seem to touch) and the later one also has that much outside: it is another image placed across
