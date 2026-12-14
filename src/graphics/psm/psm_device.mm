@@ -253,6 +253,27 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 			NoteShown(shown.presentedTime, done->load(), interval);
 		}];
 	}
+	// NPS5_PSM_DISPLAY_STALL_MS=<ms> (default 0 = off): a line whenever the picture on the screen stays the same for longer
+	// than that (gap between two shown frames' presentedTime; dropped frames, presentedTime 0, are counted, not timed).
+	static const double stall_ms = static_cast<double>(EnvInt("NPS5_PSM_DISPLAY_STALL_MS", 0));
+	if (stall_ms > 0.0) {
+		static std::atomic<double>   last_shown {0.0};
+		static std::atomic<uint64_t> dropped {0};
+		const uint64_t               present_no = g.presents;
+		[drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+			const double t = shown.presentedTime;
+			if (t <= 0.0) {
+				dropped.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			const double before = last_shown.exchange(t, std::memory_order_relaxed);
+			if (before > 0.0 && (t - before) * 1000.0 > stall_ms) {
+				std::fprintf(stderr, "[psm] display stall: the picture stayed %.0f ms (present %llu, %llu dropped so far)\n",
+				             (t - before) * 1000.0, static_cast<unsigned long long>(present_no),
+				             static_cast<unsigned long long>(dropped.load(std::memory_order_relaxed)));
+			}
+		}];
+	}
 	if (least > 0.0) {
 		[g.cb presentDrawable:drawable afterMinimumDuration:least];
 	} else {
