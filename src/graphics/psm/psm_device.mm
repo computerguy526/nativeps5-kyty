@@ -22,6 +22,8 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_dump_times.h"
+#include "graphics/psm/psm_level_start.h"
+#include <dlfcn.h>
 #include "graphics/psm/psm_present_order.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_flightrec.h"
@@ -104,6 +106,13 @@ struct State {
 	bool        dump_due   = false; // this present's picture is saved (decided once, in PresentTexture)
 	bool        dump_saved = false; // NPS5_PSM_DUMP_SHOWN: and was, from the window's picture
 	std::string dump_dir;
+	// level start (psm_level_start.h): NPS5_PSM_LEVEL_START=1 / NPS5_PSM_DUMP_AFTER_LEVEL
+	bool          level_on = false, level_scene_only = false, level_generic_only = false;
+	LevelDetector level_det;
+	LevelDumps    level_dumps;
+	std::string   level_scene, level_file; // the scene last seen; this present's level picture name ("" = none)
+	double        level_t0 = 0, level_last = 0;
+	uint64_t      level_draws = 0;
 	// NPS5_PSM_PASS_COMMIT
 	std::string pass_note;      // the open compute encoder's dispatch
 	uint64_t    pass_draws = 0; // PassDraws() when the open render pass began
@@ -592,7 +601,7 @@ void SaveDumpWhenDone(id<MTLCommandBuffer> cb, id<MTLTexture> small, uint32_t w,
 // NPS5_PSM_DUMP_SHOWN: in the present's command buffer, right after the present pass drew `shown` (the drawable).
 void DumpShown(id<MTLTexture> shown) {
 	g.dump_saved = false;
-	if (DumpShownMode() == 0 || !g.dump_due || shown == nil) {
+	if (DumpShownMode() == 0 || !g.dump_due || shown == nil || !g.level_file.empty()) {
 		return;
 	}
 	static const bool full = EnvBool("NPS5_PSM_DUMP_FULL", false);
@@ -659,12 +668,14 @@ void DumpFrame(id<MTLTexture> source) {
 		return;
 	}
 	SurfLogDumped();
-	const int index = captured ? capture.Number() : g.dump_index++;
-	if (!captured) {
+	const int index = captured ? capture.Number() : level_pic ? 0 : g.dump_index++;
+	if (!captured && !level_pic) {
 		g.dump_left--;
 	}
-	char name[64];
-	if (captured) {
+	char name[128];
+	if (level_pic) {
+		std::snprintf(name, sizeof(name), "%s", g.level_file.c_str()); // NPS5_PSM_DUMP_AFTER_LEVEL: own names and budget
+	} else if (captured) {
 		std::snprintf(name, sizeof(name), "capture%d_p%06llu.bmp", index, static_cast<unsigned long long>(g.presents));
 	} else {
 		std::snprintf(name, sizeof(name), shown_too || DumpShownMode() != 0 ? "srcframe_%03d.bmp" : "frame_%03d.bmp", index);
@@ -991,6 +1002,29 @@ void InitDevice() {
 	}
 	g.dump_times.Init(std::getenv("NPS5_PSM_DUMP_AT"), static_cast<int>(EnvInt("NPS5_PSM_DUMP_BURST", 20)),
 	                  static_cast<int>(EnvInt("KYTY_DUMP_FRAMES_EVERY", 1)));
+	{
+		// NPS5_PSM_LEVEL_START=1 (off): the level-start line; NPS5_PSM_DUMP_AFTER_LEVEL=+3,+8,+f120,level=<name>,max=<n>
+		// (off): pictures after each level start (psm_level_start.h). NPS5_PSM_LEVEL_SOURCE=auto|scene|generic.
+		const char* spec = std::getenv("NPS5_PSM_DUMP_AFTER_LEVEL");
+		g.level_dumps.Init(spec);
+		g.level_on = EnvBool("NPS5_PSM_LEVEL_START", false) || g.level_dumps.On();
+		if (g.level_on) {
+			LevelRule rule;
+			rule.min_draws     = static_cast<uint32_t>(std::max<int64_t>(1, EnvInt("NPS5_PSM_LEVEL_MIN_DRAWS", rule.min_draws)));
+			rule.stable_frames = static_cast<int>(std::max<int64_t>(1, EnvInt("NPS5_PSM_LEVEL_STABLE_FRAMES", rule.stable_frames)));
+			rule.stable_s      = static_cast<double>(EnvInt("NPS5_PSM_LEVEL_STABLE_MS", static_cast<int64_t>(rule.stable_s * 1000))) / 1000.0;
+			rule.load_s        = static_cast<double>(EnvInt("NPS5_PSM_LEVEL_LOAD_MS", static_cast<int64_t>(rule.load_s * 1000))) / 1000.0;
+			rule.max_dt_ms     = static_cast<double>(EnvInt("NPS5_PSM_LEVEL_MAX_DT_MS", static_cast<int64_t>(rule.max_dt_ms)));
+			const char* src    = std::getenv("NPS5_PSM_LEVEL_SOURCE");
+			g.level_scene_only   = src != nullptr && std::strcmp(src, "scene") == 0;
+			g.level_generic_only = src != nullptr && std::strcmp(src, "generic") == 0;
+			rule.named           = g.level_scene_only;
+			g.level_det.Init(rule);
+			g.level_det.SetDefaultName(MapArg(std::getenv("NPS5_GUEST_ARGS")));
+			g.level_t0 = CACurrentMediaTime();
+			PSM_LOG("level start: on (source %s), pictures \"%s\"", src != nullptr ? src : "auto", spec != nullptr ? spec : "");
+		}
+	}
 	if (const char* dir = std::getenv("KYTY_DUMP_DIR"); dir != nullptr) {
 		g.dump_dir = dir;
 	} else {
@@ -1268,6 +1302,49 @@ uint64_t Commit(const char* cause) {
 	return tick;
 }
 
+// The scene the runtime says the game is in (nps5_vfs_current_scene), "" without one.
+static std::string RuntimeScene() {
+	using Fn             = const char* (*)();
+	static const auto fn = reinterpret_cast<Fn>(::dlsym(RTLD_DEFAULT, "nps5_vfs_current_scene"));
+	std::string       out;
+	if (fn != nullptr) {
+		if (const char* name = fn(); name != nullptr) {
+			for (; *name > ' ' && *name < 127 && out.size() < 64; name++) out += *name;
+		}
+	}
+	return out;
+}
+
+// NPS5_PSM_LEVEL_START=1 / NPS5_PSM_DUMP_AFTER_LEVEL=...: once per present; "[psm] level start: <name|?> t=<s> flip=<n>
+// source=<signal>" once per level (psm_level_start.h); g.level_file names this present's picture, if one is due.
+static void LevelTick() {
+	g.level_file.clear();
+	if (!g.level_on) return;
+	const double now     = CACurrentMediaTime();
+	const uint64_t draws = DrawsEncodedTotal();
+	LevelFrame     f;
+	f.t     = now - g.level_t0;
+	f.flip  = g.presents;
+	f.dt_ms = g.presents <= 1 ? 0.0 : (now - g.level_last) * 1000.0;
+	f.draws = static_cast<uint32_t>(draws - g.level_draws);
+	g.level_last  = now;
+	g.level_draws = draws;
+	if (!g.level_generic_only) {
+		if (std::string scene = RuntimeScene(); !scene.empty() && scene != g.level_scene) {
+			g.level_scene = scene;
+			g.level_det.Hint(scene, "scene");
+		}
+	}
+	LevelEvent e;
+	if (g.level_det.Frame(f, e)) {
+		std::fprintf(stderr, "[psm] level start: %s t=%.1f flip=%llu source=%s\n", e.name.empty() ? "?" : e.name.c_str(), e.t,
+		             static_cast<unsigned long long>(e.flip), e.source);
+		g.level_dumps.Level(e);
+	}
+	LevelDump d;
+	if (g.level_dumps.Due(f.t, f.flip, d)) g.level_file = d.file;
+}
+
 void PresentTexture(id<MTLTexture> texture) {
 	NoteTextureUsed(texture);
 	g.presents++;
@@ -1277,7 +1354,9 @@ void PresentTexture(id<MTLTexture> texture) {
 		g_counters.picture.store(static_cast<uint64_t>(texture.width) << 32u | texture.height, std::memory_order_relaxed);
 	}
 	Cache::FollowScene();
-	g.dump_due   = texture != nil && g.dump_left > 0 && g.dump_times.Due(g.presents, CACurrentMediaTime());
+	LevelTick();
+	g.dump_due   = texture != nil && ((g.dump_left > 0 && g.dump_times.Due(g.presents, CACurrentMediaTime())) || !g.level_file.empty());
+	if (texture == nil) g.level_file.clear();
 	g.dump_saved = false;
 	if (g.layer != nil && g.present_pipeline != nil) {
 		@autoreleasepool {

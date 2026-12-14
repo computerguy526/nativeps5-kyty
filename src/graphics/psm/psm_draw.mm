@@ -67,6 +67,9 @@
 
 namespace Libs::Graphics::Psm {
 
+static std::atomic<uint64_t> g_draws_total {0}; // draws encoded since the start (the level-start rule, psm_level_start.h)
+uint64_t                     DrawsEncodedTotal() { return g_draws_total.load(std::memory_order_relaxed); }
+
 namespace {
 
 namespace IR = ShaderRecompiler::IR;
@@ -3116,6 +3119,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		}
 	}
 	d.counters.draws++;
+	g_draws_total.fetch_add(1, std::memory_order_relaxed);
 	NoteDrawEncoded(pass);
 	Sync::DrawEncoded(reads_anywhere);
 	d.vertex_slot.pass = active.serial;

@@ -74,6 +74,8 @@ struct DrawCounters {
 	uint64_t encode_ns         = 0; // CPU time in Draw()
 };
 DrawCounters TakeDrawCounters();
+// Draws encoded since the start, never reset (the level-start rule reads the difference per frame).
+uint64_t DrawsEncodedTotal();
 
 // At a flip: counters, background compiles and the periodic pipeline-archive save.
 void DrawFrameEnd();
