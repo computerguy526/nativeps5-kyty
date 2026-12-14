@@ -112,6 +112,29 @@ void TestAskWithoutNow() {
 	CHECK(!r.back->TakeAsk());
 }
 
+// A wait on a label of the open tick that does not (yet) hold the value: off = a forced commit (the label's tick must reach the GPU);
+// on = no commit at the wait, the slice end asks. With or without WAIT_NOW.
+void TestLabelOpenTick(bool now, bool ask) {
+	Rig r(now, ask);
+	EndOfPipeOp e; e.dst = 0x9400; e.value = 0x55; e.event_write_source = 2; e.eop_event_type = 0x2f; e.event_index = 6; e.size = 4; e.interrupt_selector = 0;
+	r.back->Execute(OpBuf::Make(OpKind::EndOfPipe, e).View(), E());
+	const size_t before = Forced(r.st);
+	const uint64_t lf = Ctr(stats::Ctr::FlushForcedWaitLabel), fails = Ctr(stats::Ctr::WaitFailLabel);
+	CHECK(r.Wait(0x9400, 0x66)); // waits for a later value than the label's
+	CHECK_EQ(Ctr(stats::Ctr::WaitFailLabel), fails + 1);
+	if (ask) {
+		CHECK_EQ(Forced(r.st), before);
+		CHECK_EQ(Ctr(stats::Ctr::FlushForcedWaitLabel), lf);
+		CHECK(r.back->TakeAsk());
+	} else {
+		CHECK_EQ(Forced(r.st), before + 1);
+		CHECK_EQ(Ctr(stats::Ctr::FlushForcedWaitLabel), lf + 1);
+		CHECK(!r.back->TakeAsk());
+	}
+	CHECK(!r.Wait(0x9400, 0x55)); // the label's own value passes at record time (CP-visible), nothing asked
+	CHECK(!r.back->TakeAsk());
+}
+
 // ---- glue level: the slice end -------------------------------------------------------------------------------------------
 struct GlueEnv {
 	Fake::State st;
@@ -231,6 +254,10 @@ int main() {
 	TestOnAsks();
 	TestOnNotOwed();
 	TestAskWithoutNow();
+	TestLabelOpenTick(true, false);
+	TestLabelOpenTick(true, true);
+	TestLabelOpenTick(false, false);
+	TestLabelOpenTick(false, true);
 	GlueNoProgress(false);
 	GlueNoProgress(true);
 	GlueProgressAsksOnce();

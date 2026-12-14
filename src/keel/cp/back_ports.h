@@ -25,7 +25,7 @@ struct CoreOptions {
 	bool label_reset = false;       // NPS5_PSM_LABEL_RESET
 	bool predication_clean = true;  // KEEL_CP_PRED_CLEAN: mode 2 asks Renderer::gpu_write_pending for the "clean read" half of its rule
 	bool flip_hooks = true;
-	bool wait_ask = false;          // KEEL_CP_WAIT_ASK: an owed word's failed wait asks at the slice end (Back::RequestAsk), no forced commit
+	bool wait_ask = false;          // KEEL_CP_WAIT_ASK: a failed wait on an open-tick label / owed word asks at the slice end (Back::RequestAsk), no forced commit
 	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
 };
