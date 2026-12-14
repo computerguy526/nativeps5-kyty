@@ -9,6 +9,13 @@
 //                                    target was not bound in this or the previous frame is stale: dropped, not armed.
 //   NPS5_PSM_ALIAS_WRITE_SUPERSEDES=1 old KYTY_ALIAS_WRITE_SUPERSEDES, psm side: an image's GPU write ends the armed surface fills
 //                                    of the other images inside its memory (those bytes are older than the write).
+//   (v2ray 12-14, the surface-fill side the rayport audit found missing; ConsumeSurfaceFill / g_surface_fills):
+//   NPS5_PSM_FILL_SIZE_RULE=1        a fill at a metadata range's base, larger than it, is an ordinary buffer write for the
+//                                    surfaces too: nothing is armed and it is not consumed; and a fill arms no clear of another
+//                                    target inside it (not at its base) that a pass bound in this or the previous frame.
+//   NPS5_PSM_META_DROP_COVERED_ALL=1 META_DROP_COVERED for CMASK and DCC ranges too (owner idle >= 2 frames), not only HTILE.
+//   NPS5_PSM_FILL_WRITE_SUPERSEDES=1 a fill ends the older armed fills it overlaps (their bytes are older than it); it re-arms
+//                                    only what it arms itself.
 //   NPS5_PSM_META_KIND_KEEP=1        (rayflick4 12-13) a metadata range whose memory becomes another kind's (an HTILE where a DCC
 //                                    range was keyed) keeps the clear its last write armed when that word clears for the new
 //                                    kind and the write covered the new slices (CoveredSlices); without it the clear is dropped.
@@ -36,6 +43,24 @@ namespace Libs::Graphics::Psm::MetaRules {
 [[nodiscard]] constexpr bool FillSuperseded(uint64_t fill_base, uint64_t fill_size, uint64_t image_address,
                                             uint64_t image_size) noexcept {
 	return fill_base != image_address && fill_base < image_address + image_size && image_address < fill_base + fill_size;
+}
+
+// FILL_SIZE_RULE, liveness: a target inside a fill that does not start at it, bound this frame or the last, is live
+// (Vulkan MetaKeyStale's other side: its next clear may come before its next bind; the fill is another resource's).
+[[nodiscard]] constexpr bool OtherTargetLive(uint64_t use_frame, uint64_t frame) noexcept {
+	return use_frame != 0 && use_frame + 1u >= frame;
+}
+
+// META_DROP_COVERED_ALL: CoveredStale for any metadata kind.
+[[nodiscard]] constexpr bool CoveredStaleAnyKind(uint64_t write_address, uint64_t write_size, uint64_t base,
+                                                 uint64_t use_frame, uint64_t frame) noexcept {
+	return CoveredStale(true, write_address, write_size, base, use_frame, frame);
+}
+
+// FILL_WRITE_SUPERSEDES: an older armed fill (its own extent) that the new fill overlaps, whatever its base.
+[[nodiscard]] constexpr bool FillEndsOlderFill(uint64_t old_base, uint64_t old_extent, uint64_t fill_address,
+                                               uint64_t fill_size) noexcept {
+	return old_extent != 0 && fill_size != 0 && old_base < fill_address + fill_size && fill_address < old_base + old_extent;
 }
 
 // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES (old TextureCache::InvalidateMemoryFromGPU, textureCache.cpp: every image a GPU buffer

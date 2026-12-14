@@ -585,8 +585,12 @@ uint64_t FrameNumber();
 // psm_metarules.h: the Vulkan path's transient-memory rules (default off).
 struct MetaRuleWords {
 	bool size = false, covered = false, alias = false;
+	bool fill_size = false, covered_all = false, fill_supersedes = false; // v2ray 12-14
 	MetaRuleWords() { Reload(); }
 	void Reload() {
+		fill_size       = EnvBool("NPS5_PSM_FILL_SIZE_RULE", false);
+		covered_all     = EnvBool("NPS5_PSM_META_DROP_COVERED_ALL", false);
+		fill_supersedes = EnvBool("NPS5_PSM_FILL_WRITE_SUPERSEDES", false);
 		size    = EnvBool("NPS5_PSM_META_SIZE_RULE", false);
 		covered = EnvBool("NPS5_PSM_META_DROP_COVERED", false);
 		alias   = EnvBool("NPS5_PSM_ALIAS_WRITE_SUPERSEDES", false);
@@ -600,7 +604,13 @@ bool MetaSizeRule() {
 	return RuleWords().size;
 }
 bool MetaDropCovered() {
-	return RuleWords().covered;
+	return RuleWords().covered || RuleWords().covered_all;
+}
+// META_DROP_COVERED(_ALL): whether this range is stale under the write (HTILE only unless _ALL).
+bool CoveredRangeStale(MetaKind kind, uint64_t address, uint64_t size, uint64_t base, uint64_t use_frame) {
+	return RuleWords().covered_all ? MetaRules::CoveredStaleAnyKind(address, size, base, use_frame, FrameNumber())
+	                               : MetaRules::CoveredStale(kind == MetaKind::Htile, address, size, base, use_frame,
+	                                                         FrameNumber());
 }
 bool AliasWriteSupersedes() {
 	return RuleWords().alias;
@@ -988,8 +998,7 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 				DropMeta(it++, "size", address, size);
 				continue;
 			}
-			if (MetaDropCovered() && MetaRules::CoveredStale(it->second.kind == MetaKind::Htile, address, size, it->first,
-			                                                 it->second.use_frame, FrameNumber())) {
+			if (MetaDropCovered() && CoveredRangeStale(it->second.kind, address, size, it->first, it->second.use_frame)) {
 				DropMeta(it++, "covered", address, size);
 				continue;
 			}
@@ -1130,6 +1139,7 @@ struct SurfaceFill {
 };
 std::map<uint64_t, SurfaceFill> g_surface_fills; // by surface base
 std::map<uint64_t, uint64_t>    g_target_bytes;  // bases of targets -> the least bytes they use
+std::map<uint64_t, uint64_t>    g_target_frame;  // bases of targets -> the last frame a pass bound them (FILL_SIZE_RULE)
 
 uint64_t FrameNumber() {
 	return GetCounters().presents.load(std::memory_order_relaxed);
@@ -1292,6 +1302,7 @@ void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
 	SurfaceBytes(surface.width, surface.height, surface.depth, bytes_per_element, surface.samples,
 	             least, most);
 	g_target_bytes[surface.address] = least;
+	g_target_frame[surface.address] = FrameNumber();
 }
 
 static std::atomic<int> g_meta_kind_keep {-1};
@@ -1370,6 +1381,8 @@ bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t
 	return true;
 }
 
+static uint32_t g_fill_rule_logs = 0; // NPS5_PSM_FILL_SIZE_RULE log lines
+
 bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	if (FillClearMode() == 0 || address == 0 || size < 4096) {
 		return false;
@@ -1377,9 +1390,45 @@ bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	const auto frame = FrameNumber();
 	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > FillAge(); });
 	const uint64_t end    = address + size;
+	// NPS5_PSM_FILL_WRITE_SUPERSEDES (v2ray): the older armed fills under this one hold older bytes; it arms again what it
+	// arms itself below.
+	if (RuleWords().fill_supersedes && !g_surface_fills.empty()) {
+		for (auto it = g_surface_fills.begin(); it != g_surface_fills.end();) {
+			const auto own    = g_target_bytes.find(it->first);
+			const auto extent = own != g_target_bytes.end() && own->second != 0 ? std::min(own->second, it->second.size)
+			                                                                    : it->second.size;
+			if (MetaRules::FillEndsOlderFill(it->first, extent, address, size)) {
+				it = g_surface_fills.erase(it);
+				g_counters.fill_rules++;
+			} else {
+				++it;
+			}
+		}
+	}
+	// NPS5_PSM_FILL_SIZE_RULE (v2ray): larger than the compression data at its base = another image's buffer write.
+	const bool size_rule = RuleWords().fill_size;
+	if (size_rule) {
+		const auto meta = g_meta.find(address);
+		if (meta != g_meta.end() && MetaRules::OversizedAtBase(address, size, meta->first, meta->second.size)) {
+			g_counters.fill_rules++;
+			if (g_fill_rule_logs++ < 16) {
+				PSM_LOG("fill size rule p%llu: fill 0x%llx+0x%llx over metadata 0x%llx+0x%llx: a buffer write, nothing armed",
+				        (unsigned long long)FrameNumber(), (unsigned long long)address, (unsigned long long)size,
+				        (unsigned long long)meta->first, (unsigned long long)meta->second.size);
+			}
+			return false;
+		}
+	}
 	uint32_t       others = 0;
 	for (auto it = FillOthers() ? g_target_bytes.upper_bound(address) : g_target_bytes.end();
 	     it != g_target_bytes.end() && it->first < end; ++it) {
+		if (size_rule) {
+			const auto used = g_target_frame.find(it->first);
+			if (used != g_target_frame.end() && MetaRules::OtherTargetLive(used->second, frame)) {
+				g_counters.fill_rules++;
+				continue;
+			}
+		}
 		if (it->second <= end - it->first) {
 			ArmSurfaceFill(it->first, end - it->first, word);
 			others++;
@@ -1441,8 +1490,7 @@ uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
 	}
 	if (MetaDropCovered()) {
 		for (auto it = g_meta.upper_bound(address); it != g_meta.end() && it->first < address + size;) {
-			if (MetaRules::CoveredStale(it->second.kind == MetaKind::Htile, address, size, it->first, it->second.use_frame,
-			                            FrameNumber())) {
+			if (CoveredRangeStale(it->second.kind, address, size, it->first, it->second.use_frame)) {
 				DropMeta(it++, "covered by an image", address, size);
 			} else {
 				++it;
@@ -1899,6 +1947,8 @@ void ResetTargetStateForTests() {
 	g_counters  = {};
 	g_surface_fills.clear();
 	g_target_bytes.clear();
+	g_target_frame.clear();
+	g_fill_rule_logs = 0;
 }
 
 void MetaRulesReload() {

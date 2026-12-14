@@ -699,6 +699,122 @@ PSM_TEST(meta_rules_size_and_covered) {
 	MetaRulesReload();
 }
 
+// v2ray 12-14: the surface-fill side of the transient-memory rules (no device: the arms come before the surface lookup).
+namespace {
+SurfaceDesc Rgba8(uint64_t address, uint32_t w, uint32_t h) {
+	SurfaceDesc d;
+	d.address = address;
+	d.width   = w;
+	d.height  = h;
+	return d;
+}
+void SetFrame(uint64_t frame) {
+	GetCounters().presents.store(frame);
+}
+void Words(const char* size, const char* all, const char* sup) {
+	auto put = [](const char* name, const char* v) { v != nullptr ? setenv(name, v, 1) : unsetenv(name); };
+	put("NPS5_PSM_FILL_SIZE_RULE", size);
+	put("NPS5_PSM_META_DROP_COVERED_ALL", all);
+	put("NPS5_PSM_FILL_WRITE_SUPERSEDES", sup);
+	MetaRulesReload();
+}
+} // namespace
+
+PSM_TEST(fill_size_rule_off_is_today_on_is_a_buffer_write) {
+	const uint64_t frame0 = GetCounters().presents.load();
+	for (int on = 0; on < 2; on++) {
+		Reset();
+		SetFrame(100);
+		Words(on ? "1" : nullptr, nullptr, nullptr);
+		// A 512x512 image's CMASK registered at the base of a 5.25 MiB fill (the image that lies there now is larger).
+		RegisterMeta(SurfaceMeta {MetaKind::Cmask, 0x40925d0000, 0x4000}, 1);
+		NoteTargetSurface(Rgba8(0x40925f0000, 256, 256), 4); // a target inside, idle (bound frame 100, fill at 102)
+		SetFrame(102);
+		(void)ConsumeSurfaceFill(0x40925d0000, 0x540000, 0);
+		PSM_EQ(SurfaceFillPending(0x40925f0000), on == 0); // off: armed as before; on: nothing armed
+		PSM_EQ(GetTargetCounters().fill_rules, on ? 1ull : 0ull);
+		// The metadata's own size is still a clear (no rule), and arms the target inside it.
+		Reset();
+		SetFrame(100);
+		RegisterMeta(SurfaceMeta {MetaKind::Cmask, 0x40925d0000, 0x40000}, 1);
+		NoteTargetSurface(Rgba8(0x40925e0000, 64, 64), 4);
+		SetFrame(102);
+		(void)ConsumeSurfaceFill(0x40925d0000, 0x40000, 0);
+		PSM_CHECK(SurfaceFillPending(0x40925e0000));
+	}
+	Words(nullptr, nullptr, nullptr);
+	SetFrame(frame0);
+	Reset();
+}
+
+PSM_TEST(fill_size_rule_live_others_are_not_armed) {
+	const uint64_t frame0 = GetCounters().presents.load();
+	for (int on = 0; on < 2; on++) {
+		Reset();
+		SetFrame(50);
+		Words(on ? "1" : nullptr, nullptr, nullptr);
+		NoteTargetSurface(Rgba8(0x200000, 256, 256), 4); // idle since frame 50
+		SetFrame(60);
+		NoteTargetSurface(Rgba8(0x300000, 256, 256), 4); // bound last frame
+		SetFrame(61);
+		(void)ConsumeSurfaceFill(0x100000, 0x400000, 0);
+		PSM_CHECK(SurfaceFillPending(0x200000));          // idle: armed either way
+		PSM_EQ(SurfaceFillPending(0x300000), on == 0);    // live: armed only without the word
+	}
+	Words(nullptr, nullptr, nullptr);
+	SetFrame(frame0);
+	Reset();
+}
+
+PSM_TEST(meta_drop_covered_all_kinds) {
+	const uint64_t frame0 = GetCounters().presents.load();
+	for (int on = 0; on < 2; on++) {
+		Reset();
+		SetFrame(10);
+		Words(nullptr, on ? "1" : nullptr, nullptr);
+		SurfaceMeta dcc {MetaKind::Dcc, 0x7040000, 0x20000};
+		RegisterMeta(dcc, 1);
+		SetFrame(20); // idle 10 frames
+		NoteMetadataWrite(0x7000000, 0x100000, true, 0);
+		PSM_EQ(IsMetadataRange(0x7040000, 4), on == 0); // on: dropped as stale; off: kept (HTILE-only rule not even on)
+		// Live (bound this frame): kept and armed with the word too.
+		RegisterMeta(dcc, 1);
+		NoteMetadataWrite(0x7000000, 0x100000, true, 0);
+		PSM_CHECK(IsMetadataRange(0x7040000, 4));
+		// An image written over it two frames later drops it as well (NoteImageWritten).
+		SetFrame(22);
+		(void)NoteImageWritten(0x7000000, 0x100000);
+		PSM_EQ(IsMetadataRange(0x7040000, 4), on == 0);
+	}
+	Words(nullptr, nullptr, nullptr);
+	SetFrame(frame0);
+	Reset();
+}
+
+PSM_TEST(fill_write_supersedes_older_fills) {
+	const uint64_t frame0 = GetCounters().presents.load();
+	for (int on = 0; on < 2; on++) {
+		Reset();
+		SetFrame(5);
+		Words(nullptr, nullptr, on ? "1" : nullptr);
+		NoteTargetSurface(Rgba8(0x100000, 256, 256), 4);
+		NoteTargetSurface(Rgba8(0x200000, 256, 256), 4);
+		(void)ConsumeSurfaceFill(0x0f0000, 0x80000, 0x11111111u); // arms 0x100000 (an "other")
+		PSM_CHECK(SurfaceFillPending(0x100000));
+		// A newer fill from 0x120000 over the second target: it overlaps the first one's arm without arming it again.
+		(void)ConsumeSurfaceFill(0x120000, 0x140000, 0);
+		PSM_CHECK(SurfaceFillPending(0x200000));
+		PSM_EQ(SurfaceFillPending(0x100000), on == 0); // on: the older bytes are gone, the pass loads
+		// A fill next to it ends nothing.
+		(void)ConsumeSurfaceFill(0x0f0000, 0x80000, 0x22222222u);
+		(void)ConsumeSurfaceFill(0x400000, 0x80000, 0);
+		PSM_CHECK(SurfaceFillPending(0x100000) && SurfaceFillPending(0x200000));
+	}
+	Words(nullptr, nullptr, nullptr);
+	SetFrame(frame0);
+	Reset();
+}
+
 PSM_TEST(pass_merging) {
 	if (PsmTest::Device() == nil) {
 		return;
