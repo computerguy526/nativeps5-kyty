@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/liveSwitch.h"
 #include "graphics/host_gpu/renderer/foliageLever.h"
+#include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/autoCap.h"
 #include "graphics/presentation/pacer.h"
 #include "graphics/psm/psm_pacing.h"
@@ -586,11 +587,14 @@ void DumpFrame(id<MTLTexture> source) {
 		if (capture.FrameDue(g.presents + 1) && !captured && !last) {
 			PSM_LOG("capture %d: the next %d frames and the passes of the first ones go to %s", capture.Number(),
 			        static_cast<int>(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)), g.dump_dir.c_str());
+			SceneSkip::ShowToast("Capturing " + std::to_string(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)) + " frames...",
+			                     "capture " + std::to_string(capture.Number()) + " (=)");
 		}
 	}
 	if (last) {
 		PSM_LOG("captured: capture %d is saved in %s", capture.Number(), g.dump_dir.c_str());
 		std::fprintf(stderr, "[capture] captured (%d) in %s\n", capture.Number(), g.dump_dir.c_str());
+		SceneSkip::ShowToast("Capture " + std::to_string(capture.Number()) + " saved", "frames are in the run's .capture folder");
 	}
 	if (source == nil) {
 		return;
