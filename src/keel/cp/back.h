@@ -204,6 +204,9 @@ public:
 	[[nodiscard]] bool CarryPending() const noexcept { return m_carry; }
 	void               FlushCarry() noexcept;
 	uint64_t SubmissionId() const noexcept { return m_submit_id; }
+	// KEEL_CP_WAIT_ASK: a suspended wait asks that its slice end with SliceEnd even without progress. Take: read and clear.
+	void RequestAsk() noexcept { m_ask = true; }
+	[[nodiscard]] bool TakeAsk() noexcept { const bool a = m_ask; m_ask = false; return a; }
 
 	void SetDeps(const Deps& d) noexcept { m_d = d; if (!m_d.labels) m_d.labels = m_null_labels; if (!m_d.waits) m_d.waits = m_null_waits; if (!m_d.flips) m_d.flips = m_null_flips; }
 	// design 2.2: renderer->on_cpu_read (settle what the GPU owes), then ports->copy_out. false: not readable.
@@ -265,6 +268,7 @@ private:
 	int             m_event_id = 0;
 	OpKind          m_cur_kind = OpKind::Count; // the op being executed (Count: none, e.g. a front read); KEEL_CP_READ_LOG
 	bool            m_carry = false;
+	bool            m_ask = false; // KEEL_CP_WAIT_ASK
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;

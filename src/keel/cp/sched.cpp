@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Owner: part sched. See sched.h. Each function names the GuestGpu (graphicsRun.cpp) function it follows.
 #include "keel/cp/sched.h"
+#include "keel/cp/stats.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -336,6 +337,7 @@ void Scheduler::RecorderMain() {
 			const uint32_t obs = m_work.BeginPark();
 			m_lock.Unlock();
 			{
+				stats::Timed tm(stats::Tm::Idle); // keeldrain diagnostics (KEEL_CP_STATS)
 				SignpostScope sp(Sp::Wait, 0, 0);
 				(void)ParkWait(m_work.Word(), obs, 0);
 			}
@@ -394,6 +396,7 @@ void Scheduler::RecorderMain() {
 					}
 				}
 				m_processing = false;
+				stats::Timed   park(stats::Tm::Park); // keeldrain diagnostics (KEEL_CP_STATS): every queue waits
 				const uint64_t now = NowNs();
 				const bool     stopping = m_stopping;
 				uint64_t       sleep_ns = 0;

@@ -25,6 +25,7 @@ struct CoreOptions {
 	bool label_reset = false;       // NPS5_PSM_LABEL_RESET
 	bool predication_clean = true;  // KEEL_CP_PRED_CLEAN: mode 2 asks Renderer::gpu_write_pending for the "clean read" half of its rule
 	bool flip_hooks = true;
+	bool wait_ask = false;          // KEEL_CP_WAIT_ASK: an owed word's failed wait asks at the slice end (Back::RequestAsk), no forced commit
 	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
 };
@@ -78,6 +79,9 @@ private:
 	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value, bool now = false);
 	void NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick);
 	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&);
+	void NoteSuspension(uint64_t addr, int cls, bool passed); // keeldrain diagnostics (recorder thread only)
+	struct SuspSlot { uint64_t addr = 0; int cls = 0; uint64_t since = 0; };
+	SuspSlot m_susp[16] {};
 	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; };
 	LabelEvent      m_events[256] {};
 	uint64_t        m_event_count = 0;

@@ -91,7 +91,7 @@ void StatsFrame(void* ctx) {
 }
 void BeforePick(void* ctx) {
 	auto* st = static_cast<State*>(ctx);
-	if (st->renderer->drain_draws != nullptr) st->renderer->drain_draws();
+	if (st->renderer->drain_draws != nullptr) { stats::Timed t(stats::Tm::Drain); st->renderer->drain_draws(); }
 }
 
 } // namespace
@@ -130,6 +130,8 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	co.notify_progress = &NotifyProgressThunk;
 	co.flip_hooks = c.flip_hooks;
 	co.wait_now = c.wait_now;
+	co.wait_ask = c.wait_ask;
+	stats::EnableTiming(c.stats); // keeldrain diagnostics: recorder wall split in the KEEL_CP_STATS line (no effect on behaviour)
 	co.predication_clean = c.pred_clean;
 	co.labels_auto = c.labels_auto; co.label_reset = c.label_reset;
 	st->core = std::make_unique<back::EngineCore>(*st->back, co);

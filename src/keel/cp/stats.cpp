@@ -89,7 +89,9 @@ const char* CtrName(Ctr c) noexcept {
 	    "flushes-held", "flushes-in-pass", "slice-yields", "drains-draws", "drains-label", "drains-priority", "cpu-read-settles",
 	    "submissions", "carries", "bad-packets", "query-results", "query-clears", "cpu-reads-now", "wait-now-flushes",
 	    "bundle-compacts", "indirect-thread-reads", "predication-clean",
-	    "label-cpu-now", "label-timeline", "label-behind"};
+	    "label-cpu-now", "label-timeline", "label-behind",
+	    "flush-forced-wait-label", "flush-forced-owed", "flush-forced-other", "carry-flushes", "wait-fail-label", "wait-fail-owed",
+	    "wait-fail-plain", "wait-asks", "asks-no-progress"};
 	static_assert(sizeof(n) / sizeof(n[0]) == static_cast<size_t>(Ctr::Count));
 	return static_cast<size_t>(c) < static_cast<size_t>(Ctr::Count) ? n[static_cast<size_t>(c)] : "?";
 }
@@ -133,12 +135,19 @@ uint64_t NowNs() noexcept {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 Meter& RecorderMeter() noexcept { static Meter m; return m; }
+namespace detail { std::atomic<bool> g_timing {false}; }
+void EnableTiming(bool on) noexcept { detail::g_timing.store(on, std::memory_order_relaxed); }
+Timers& GlobalTimers() noexcept { static Timers t; return t; }
 Meter& ParserMeter() noexcept { static Meter m; return m; }
 
 Snapshot Take(const Counters& c, const Meter& rec, const Meter& parser) noexcept {
 	Snapshot s;
 	for (size_t i = 0; i < static_cast<size_t>(Ctr::Count); i++) s.c[i] = c.v[i].load(std::memory_order_relaxed);
 	for (size_t i = 0; i < static_cast<size_t>(Slot::Count); i++) s.ns[i] = (i == static_cast<size_t>(Slot::Parse)) ? parser.Ns(Slot::Own) : rec.Ns(static_cast<Slot>(i));
+	for (size_t i = 0; i < static_cast<size_t>(Tm::Count); i++) {
+		s.tm_ns[i] = GlobalTimers().ns[i].load(std::memory_order_relaxed);
+		s.tm_n[i]  = GlobalTimers().n[i].load(std::memory_order_relaxed);
+	}
 	s.frames = c.frames.load(std::memory_order_relaxed);
 	return s;
 }
@@ -151,7 +160,7 @@ int FormatStatsLine(const Snapshot& n, const Snapshot& b, char* out, size_t cap)
 	auto per = [&](Ctr c) { const auto i = static_cast<size_t>(c); return static_cast<double>(n.c[i] - b.c[i]) / f; };
 	const double wait = ms(Slot::WaitCpuRead) + ms(Slot::WaitLabel) + ms(Slot::WaitFlip) + ms(Slot::WaitUnmap) + ms(Slot::WaitIdle) +
 	                    ms(Slot::WaitShutdown) + ms(Slot::WaitTick);
-	return std::snprintf(out, cap,
+	const int len = std::snprintf(out, cap,
 	    "KeelCp %lluf: rec own %.3f renderer %.3f wait %.3f (cpread %.3f label %.3f flip %.3f unmap %.3f idle %.3f tick %.3f) ms/f | "
 	    "parse %.3f ms/f | ops/f %.1f draws %.1f dispatches %.1f snap %.1f drains %.2f (label %.2f) flushes %.2f (held %.2f) "
 	    "waits %.2f (label %.2f flip %.2f reg %.2f other %.2f) eop %.1f labels %.1f flips %.2f bad %llu",
@@ -162,6 +171,20 @@ int FormatStatsLine(const Snapshot& n, const Snapshot& b, char* out, size_t cap)
 	    per(Ctr::WaitsLabel) + per(Ctr::WaitsFlip) + per(Ctr::WaitsReg) + per(Ctr::WaitsOther), per(Ctr::WaitsLabel), per(Ctr::WaitsFlip),
 	    per(Ctr::WaitsReg), per(Ctr::WaitsOther), per(Ctr::Eop), per(Ctr::Labels), per(Ctr::Flips),
 	    static_cast<unsigned long long>(n.c[static_cast<size_t>(Ctr::BadPackets)]));
+	if (len < 0 || static_cast<size_t>(len) >= cap) return len;
+	// keeldrain 12-14 tail: recorder wall split (ms/f, count/f) + forced commits by source + failed waits by class.
+	auto tm  = [&](Tm t) { const auto i = static_cast<size_t>(t); return static_cast<double>(n.tm_ns[i] - b.tm_ns[i]) / 1e6 / f; };
+	auto tn  = [&](Tm t) { const auto i = static_cast<size_t>(t); return static_cast<double>(n.tm_n[i] - b.tm_n[i]) / f; };
+	const int more = std::snprintf(out + len, cap - static_cast<size_t>(len),
+	    " | t park %.3f (%.1f) idle %.3f (%.1f) drain %.3f (%.1f) ask %.3f (%.1f) flush %.3f (%.1f) fence %.3f (%.1f) ms/f"
+	    " | susp label %.3f (%.1f) owed %.3f (%.1f) plain %.3f (%.1f) ms/f"
+	    " | forced wait-label %.2f owed %.2f other %.2f carry %.2f | fail label %.2f owed %.2f plain %.2f | asks wait %.2f noprog %.2f",
+	    tm(Tm::Park), tn(Tm::Park), tm(Tm::Idle), tn(Tm::Idle), tm(Tm::Drain), tn(Tm::Drain), tm(Tm::Ask), tn(Tm::Ask), tm(Tm::Flush),
+	    tn(Tm::Flush), tm(Tm::Fence), tn(Tm::Fence), tm(Tm::SuspLabel), tn(Tm::SuspLabel), tm(Tm::SuspOwed), tn(Tm::SuspOwed),
+	    tm(Tm::SuspPlain), tn(Tm::SuspPlain), per(Ctr::FlushForcedWaitLabel), per(Ctr::FlushForcedOwed), per(Ctr::FlushForcedOther),
+	    per(Ctr::CarryFlushes), per(Ctr::WaitFailLabel), per(Ctr::WaitFailOwed), per(Ctr::WaitFailPlain), per(Ctr::WaitAsks),
+	    per(Ctr::AsksNoProgress));
+	return more < 0 ? len : len + more;
 }
 
 bool ReportFrame(uint32_t every, void (*sink)(const char*)) noexcept {
@@ -171,7 +194,7 @@ bool ReportFrame(uint32_t every, void (*sink)(const char*)) noexcept {
 	if (every == 0 || sink == nullptr || fr - last.frames < every) return false;
 	RecorderMeter().Flush(NowNs());
 	const Snapshot now = Take(c, RecorderMeter(), ParserMeter());
-	char           line[768];
+	char           line[1536];
 	FormatStatsLine(now, last, line, sizeof(line));
 	sink(line);
 	last = now;

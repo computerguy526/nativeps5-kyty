@@ -212,19 +212,54 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 		ReadValue(b, op.addr, in.size, &in.memory, m_o.wait_now); // KEEL_CP_WAIT_NOW: no settle, the wait is asked again
 		std::lock_guard<std::mutex> g(m_mu);
 		ev = waits::EvalWaitRegMem(m_engine.table(), in);
-		if (ev.passed) { for (auto& st: m_stuck) if (st.addr == op.addr) st = StuckSlot {}; m_engine.table().NoteWaited(op.addr, in.size); return r; }
+		if (ev.passed) {
+			for (auto& st: m_stuck) if (st.addr == op.addr) st = StuckSlot {};
+			m_engine.table().NoteWaited(op.addr, in.size);
+			if (stats::TimingOn()) NoteSuspension(op.addr, 0, true);
+			return r;
+		}
 		if (Completions() == gen || attempt >= 3) break;
 	}
 	// KEEL_CP_WAIT_NOW: a word the GPU still owes goes to the GPU (the slice rule decides; nothing waits for it here), so a retry
 	// sees it once the GPU is done, as Kyty's idle loop commits what a suspended queue waits for.
+	const bool label_flush = ev.flush;
+	bool       owed = false;
 	if (!ev.flush && m_o.wait_now && b.Rend()->gpu_write_pending != nullptr && b.Rend()->gpu_write_pending(op.addr, in.size)) {
-		stats::Global().Add(stats::Ctr::WaitNowFlushes);
-		ev.flush = true;
+		owed = true;
+		if (m_o.wait_ask) { // KEEL_CP_WAIT_ASK: the slice end asks the slice rule (Kyty: CommandScheduler::Flush), nothing is forced here
+			stats::Global().Add(stats::Ctr::WaitAsks);
+			b.RequestAsk();
+		} else {
+			stats::Global().Add(stats::Ctr::WaitNowFlushes);
+			ev.flush = true;
+		}
 	}
-	if (ev.flush) b.MaybeFlush(FlushCause::Other, true);
+	// keeldrain diagnostics: failed evaluations by class (a label in flight, a word the GPU owes, neither)
+	stats::Global().Add(ev.label_tick != 0 ? stats::Ctr::WaitFailLabel : owed ? stats::Ctr::WaitFailOwed : stats::Ctr::WaitFailPlain);
+	if (stats::TimingOn()) NoteSuspension(op.addr, ev.label_tick != 0 ? 1 : owed ? 2 : 3, false);
+	if (ev.flush) {
+		stats::Global().Add(label_flush ? stats::Ctr::FlushForcedWaitLabel : stats::Ctr::FlushForcedOwed);
+		b.MaybeFlush(FlushCause::Other, true);
+	}
 	ReportStuck(b, op, in, ev);
 	r.suspended = true;
 	return r;
+}
+
+// keeldrain diagnostics (KEEL_CP_STATS): a suspension runs from a word's first failed evaluation to its pass; its time goes to the
+// class of the first failure. cls 1 label, 2 owed, 3 plain; passed: close the word's open suspension (if any).
+void EngineCore::NoteSuspension(uint64_t addr, int cls, bool passed) {
+	SuspSlot* slot = nullptr;
+	for (auto& s : m_susp) if (s.addr == addr && s.cls != 0) { slot = &s; break; }
+	if (passed) {
+		if (slot == nullptr) return;
+		const stats::Tm t = slot->cls == 1 ? stats::Tm::SuspLabel : slot->cls == 2 ? stats::Tm::SuspOwed : stats::Tm::SuspPlain;
+		stats::GlobalTimers().Add(t, stats::NowNs() - slot->since);
+		*slot = SuspSlot {};
+		return;
+	}
+	if (slot != nullptr) return; // still the first failure's class
+	for (auto& s : m_susp) if (s.cls == 0) { s.addr = addr; s.cls = cls; s.since = stats::NowNs(); return; }
 }
 
 void EngineCore::NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick) {
