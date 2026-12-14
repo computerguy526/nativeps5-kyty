@@ -91,7 +91,7 @@ const char* CtrName(Ctr c) noexcept {
 	    "bundle-compacts", "indirect-thread-reads", "predication-clean",
 	    "label-cpu-now", "label-timeline", "label-behind",
 	    "flush-forced-wait-label", "flush-forced-owed", "flush-forced-other", "carry-flushes", "wait-fail-label", "wait-fail-owed",
-	    "wait-fail-plain", "wait-asks", "asks-no-progress"};
+	    "wait-fail-plain", "wait-asks", "asks-no-progress", "carry-asks", "carry-stale", "carry-at-compute"};
 	static_assert(sizeof(n) / sizeof(n[0]) == static_cast<size_t>(Ctr::Count));
 	return static_cast<size_t>(c) < static_cast<size_t>(Ctr::Count) ? n[static_cast<size_t>(c)] : "?";
 }
@@ -178,12 +178,13 @@ int FormatStatsLine(const Snapshot& n, const Snapshot& b, char* out, size_t cap)
 	const int more = std::snprintf(out + len, cap - static_cast<size_t>(len),
 	    " | t park %.3f (%.1f) idle %.3f (%.1f) drain %.3f (%.1f) ask %.3f (%.1f) flush %.3f (%.1f) fence %.3f (%.1f) ms/f"
 	    " | susp label %.3f (%.1f) owed %.3f (%.1f) plain %.3f (%.1f) ms/f"
-	    " | forced wait-label %.2f owed %.2f other %.2f carry %.2f | fail label %.2f owed %.2f plain %.2f | asks wait %.2f noprog %.2f",
+	    " | forced wait-label %.2f owed %.2f other %.2f carry %.2f | fail label %.2f owed %.2f plain %.2f | asks wait %.2f noprog %.2f"
+	    " | carry asks %.2f stale %.2f at-compute %.2f",
 	    tm(Tm::Park), tn(Tm::Park), tm(Tm::Idle), tn(Tm::Idle), tm(Tm::Drain), tn(Tm::Drain), tm(Tm::Ask), tn(Tm::Ask), tm(Tm::Flush),
 	    tn(Tm::Flush), tm(Tm::Fence), tn(Tm::Fence), tm(Tm::SuspLabel), tn(Tm::SuspLabel), tm(Tm::SuspOwed), tn(Tm::SuspOwed),
 	    tm(Tm::SuspPlain), tn(Tm::SuspPlain), per(Ctr::FlushForcedWaitLabel), per(Ctr::FlushForcedOwed), per(Ctr::FlushForcedOther),
 	    per(Ctr::CarryFlushes), per(Ctr::WaitFailLabel), per(Ctr::WaitFailOwed), per(Ctr::WaitFailPlain), per(Ctr::WaitAsks),
-	    per(Ctr::AsksNoProgress));
+	    per(Ctr::AsksNoProgress), per(Ctr::CarryAsks), per(Ctr::CarryStale), per(Ctr::CarryAtCompute));
 	return more < 0 ? len : len + more;
 }
 

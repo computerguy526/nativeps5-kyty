@@ -243,6 +243,7 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 		q.front.SetFlip({});
 		q.front.SetFlipWatermark(s.flip_watermark);
 		back.BeginSubmission();
+		if (!graphics && back.CarryPending()) stats::Global().Add(stats::Ctr::CarryAtCompute);
 		if (!graphics) back.FlushCarry(); // a carried graphics recording goes out before this queue's first dispatch
 		// s.addr is a GUEST address (Scheduler::Submit keeps what the game gave); the bytes are at guest + bias.
 		q.front.BeginStream(ss.exec, std::span<const uint32_t>(HostWords(s.addr), s.dwords));

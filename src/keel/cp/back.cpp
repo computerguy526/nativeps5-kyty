@@ -69,6 +69,7 @@ Options Options::From(const Config& c) noexcept {
 	o.draw_stage      = c.draw_stage;
 	o.flush_ask       = c.flush_ask;
 	o.slice_drain     = c.slice_drain;
+	o.carry_ask       = c.carry_ask;
 	o.query_order     = c.query_order;
 	return o;
 }
@@ -214,7 +215,7 @@ Back::~Back() = default;
 
 void Back::BeginSubmission() noexcept { m_submit_id++; C().Add(Ctr::Submissions); }
 void Back::EndSubmission() noexcept {
-	if (PassOpen()) { m_carry = true; C().Add(Ctr::Carries); }
+	if (PassOpen()) { m_carry = true; m_carry_tick = OpenTick(); C().Add(Ctr::Carries); }
 }
 
 FlushAnswer Back::SliceEnd() noexcept {
@@ -288,6 +289,12 @@ void Back::ReleaseHeld() noexcept {
 
 void Back::FlushCarry() noexcept {
 	if (!m_carry) return;
+	if (m_o.carry_ask) {
+		if (!CarryTickOpen()) { m_carry = false; C().Add(Ctr::CarryStale); return; } // a commit since took it
+		C().Add(Ctr::CarryAsks);
+		(void)SliceEnd(); // Kyty: FlushCarry -> BufferFlush -> CommandScheduler::Flush (the slice rule; Commit clears the carry)
+		return;
+	}
 	m_carry = false;
 	m_hold.Release();
 	if (m_r->end_rendering != nullptr) m_r->end_rendering();

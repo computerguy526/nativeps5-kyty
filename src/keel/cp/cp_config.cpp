@@ -61,6 +61,7 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.draw_stage          = B(get, "KEEL_CP_DRAW_STAGE", c.draw_stage);
 	c.flush_ask           = B(get, "KEEL_CP_FLUSH_ASK", c.flush_ask);
 	c.slice_drain         = B(get, "KEEL_CP_SLICE_DRAIN", c.slice_drain);
+	c.carry_ask           = B(get, "KEEL_CP_CARRY_ASK", c.carry_ask);
 	c.query_order         = B(get, "KEEL_CP_QUERY_ORDER", c.query_order);
 	c.flip_hooks          = B(get, "KEEL_CP_FLIP_HOOKS", c.flip_hooks);
 	c.host_threads        = B(get, "KEEL_CP_HOST_THREADS", c.host_threads);
