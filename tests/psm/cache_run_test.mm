@@ -318,6 +318,7 @@ static Result RunSession(const fs::path& dir, const std::string& options, std::v
 	posix_spawn_file_actions_addclose(&actions, out[0]);
 	env.push_back("CR_DIR=" + dir.string());
 	env.push_back("CR_OPTIONS=" + options);
+	env.push_back("NPS5_PSM_PREPARE_LOG=1"); // the \"not built (...)\" line of each item looked for below (else one summary line)
 	std::vector<char*> envp;
 	for (auto& e: env) envp.push_back(e.data());
 	for (char** e = environ; *e != nullptr; e++) envp.push_back(*e);
