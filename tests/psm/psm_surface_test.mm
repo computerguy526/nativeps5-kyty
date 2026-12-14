@@ -190,6 +190,7 @@ bool Read(uint64_t address, void* out, uint64_t size) {
 	std::memcpy(out, static_cast<const uint8_t*>(g_guest.contents) + (address - GuestBase), size);
 	return true;
 }
+AllocSnapshot GetAllocSnapshot() noexcept { return {}; }
 } // namespace Memory
 void NoteSampled(id<MTLTexture>) {}
 void NoteTargetRead(id<MTLTexture>) {}
