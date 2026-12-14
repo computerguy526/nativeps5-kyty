@@ -97,6 +97,7 @@ struct Options {
 	bool     draw_stage       = false; // KEEL_CP_DRAW_STAGE: Renderer::draw_packet before every op (DrawPacketFence)
 	bool     flush_ask        = false; // KEEL_CP_FLUSH_ASK: an optional submit asks Renderer::slice_end (psm's hold / dry rule), as Kyty's
 	                                   // BufferFlush does (CommandScheduler::Flush under psm); off: it commits (Renderer::flush)
+	bool     carry_ask        = false; // KEEL_CP_CARRY_ASK: FlushCarry asks the slice rule (pass open) while the carried tick is open
 	bool     slice_drain      = false; // KEEL_CP_SLICE_DRAIN: SliceEnd drains the renderer's draw stage (drain_draws) before it asks
 	                                   // slice_end, as Kyty's CommandScheduler::Flush does under psm. Without it psm answers from a pass
 	                                   // state the stage has not reached yet (queued draws), commits, and its Flush then records the
@@ -201,7 +202,9 @@ public:
 	void               ReleaseHeld() noexcept;   // ReleaseHeldFlush: submit the held recording now
 	// Carry: a submission ended inside a pass (e289d19e5): the next graphics slice goes on recording it; a compute slice (or an
 	// idle recorder) first ends the carry with FlushCarry.
-	[[nodiscard]] bool CarryPending() const noexcept { return m_carry; }
+	// KEEL_CP_CARRY_ASK: pending only while the carried tick is still the open one (Kyty SubmitDefer::CarryPending): a commit
+	// made since (any cause, the renderer's own included) took the carried recording.
+	[[nodiscard]] bool CarryPending() const noexcept { return m_carry && (!m_o.carry_ask || CarryTickOpen()); }
 	void               FlushCarry() noexcept;
 	uint64_t SubmissionId() const noexcept { return m_submit_id; }
 	// KEEL_CP_WAIT_ASK: a suspended wait asks that its slice end with SliceEnd even without progress. Take: read and clear.
@@ -268,6 +271,12 @@ private:
 	int             m_event_id = 0;
 	OpKind          m_cur_kind = OpKind::Count; // the op being executed (Count: none, e.g. a front read); KEEL_CP_READ_LOG
 	bool            m_carry = false;
+	uint64_t        m_carry_tick = 0; // KEEL_CP_CARRY_ASK: the open tick when the carry began
+	[[nodiscard]] uint64_t OpenTick() const noexcept {
+		if (m_link != nullptr && m_link->tick != nullptr) return m_link->tick->load(std::memory_order_relaxed);
+		return m_r->current_tick != nullptr ? m_r->current_tick() : 0;
+	}
+	[[nodiscard]] bool CarryTickOpen() const noexcept { return OpenTick() == m_carry_tick; }
 	bool            m_ask = false; // KEEL_CP_WAIT_ASK
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
