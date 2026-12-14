@@ -247,6 +247,23 @@ void ConfigWord() {
 	cur = on; n = 3;
 	CHECK(Keel::Cp::ConfigFromGetter(get).wait_ask);
 }
+// psm's run-on question reaches the Keel scheduler only with the word, and only on the recorder thread.
+void RunOnWantedGate() {
+	CHECK(!Keel::Cp::RunOnWanted()); // not started
+	for (const bool ask : {false, true}) {
+		Fake::State fs; Fake::g = &fs;
+		RegisterFront();
+		Config cfg; cfg.mode = Mode::Keel; cfg.cp_seq = false; cfg.wait_ask = ask;
+		CHECK(Start(Fake::Table(), Fake::PortsTable(), cfg));
+		CHECK(!Keel::Cp::RunOnWanted()); // this test's thread is not the recorder
+		uint64_t progress = 7;
+		(void)Keel::Cp::CanGoOn(&progress); // answers (nothing queued) without blocking
+		Shutdown();
+		glue::SetFront(nullptr);
+		Fake::g = nullptr;
+	}
+	CHECK(!Keel::Cp::RunOnWanted());
+}
 } // namespace
 
 int main() {
@@ -263,5 +280,6 @@ int main() {
 	GlueProgressAsksOnce();
 	GlueAnswersAreTheRenderers();
 	ConfigWord();
+	RunOnWantedGate();
 	return Finish("cp_wait_ask_test");
 }
