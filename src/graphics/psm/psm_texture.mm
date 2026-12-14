@@ -109,6 +109,7 @@ struct Surface {
 
 	// NPS5_PSM_TARGET_REWRITTEN: the page counters of its memory when it had been idle a while (use_frame of that moment).
 	std::vector<uint64_t> idle_pages;
+	std::vector<uint64_t> armed_pages; // NPS5_PSM_TARGET_REUPLOAD_LOG: the page counters at the frame's first GPU write
 	uint64_t              idle_pages_use = 0;
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
@@ -348,8 +349,12 @@ bool SurfDim(const Surface& s) {
 		}
 		return d;
 	}();
-	static int left = 600;
-	if (dim.first == 0 || s.layout.width != dim.first || s.layout.height != dim.second || left <= 0) return false;
+	static int           left = 600;
+	static const int64_t from = EnvInt("NPS5_PSM_SURF_LOG_DIM_AT", 0); // the first frame
+	if (dim.first == 0 || s.layout.width != dim.first || s.layout.height != dim.second || left <= 0 ||
+	    static_cast<int64_t>(G().frame) < from) {
+		return false;
+	}
 	left--;
 	return true;
 }
@@ -1239,6 +1244,40 @@ uint64_t GuestHash(const Surface& s) {
 	return XXH3_64bits(bytes.data(), bytes.size()) | 1u;
 }
 
+// NPS5_PSM_TARGET_REUPLOAD_LOG=<first frame> (off; diagnosis): a line when an image the GPU wrote is read from guest
+// memory again: how many of its pages a store reached since that write, which, and the bytes there. 300 lines.
+int64_t ReuploadLogFrom() {
+	static const int64_t from = EnvInt("NPS5_PSM_TARGET_REUPLOAD_LOG", 0);
+	return from;
+}
+void LogReupload(const Surface& s, const char* why) {
+	static int left = 300;
+	if (ReuploadLogFrom() <= 0 || static_cast<int64_t>(G().frame) < ReuploadLogFrom() || !s.gpu_written || !s.target || left <= 0) {
+		return;
+	}
+	left--;
+	std::vector<uint64_t> now;
+	Memory::PageVersions(s.address, s.size, now);
+	size_t changed = 0, first = SIZE_MAX, last = 0, unwatched = 0;
+	const bool known = now.size() == s.armed_pages.size();
+	for (size_t i = 0; i < now.size(); i++) {
+		unwatched += now[i] == 0 ? 1 : 0;
+		if (known && now[i] != s.armed_pages[i]) {
+			changed++;
+			first = std::min(first, i);
+			last  = i;
+		}
+	}
+	uint32_t at0[4] {}, atc[4] {};
+	(void)Memory::Read(s.address, at0, sizeof(at0));
+	const uint64_t page = now.empty() ? 0 : (s.size + now.size() - 1) / now.size();
+	if (changed != 0) (void)Memory::Read(s.address + first * page, atc, sizeof(atc));
+	SurfLine((std::string("REUPLOAD of a GPU-written image, ") + why).c_str(), s);
+	PSM_LOG("reupload #%llu: pages %zu changed %zu%s first %zu last %zu unwatched %zu | bytes at 0: %08x %08x %08x %08x | at first changed: %08x %08x %08x %08x",
+	        (unsigned long long)s.uid, now.size(), changed, known ? "" : " (no snapshot)", first == SIZE_MAX ? 0 : first, last, unwatched,
+	        at0[0], at0[1], at0[2], at0[3], atc[0], atc[1], atc[2], atc[3]);
+}
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
@@ -1289,6 +1328,7 @@ void EnsureCurrent(Surface& s) {
 		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
 			s.stamp       = Memory::Stamp(s.address, s.size);
 			s.version     = Memory::Version(s.address, s.size);
+			LogReupload(s, "a buffer write covered it");
 			ClearWritten(s);
 			g.stats.memory_uploads++;
 			LogUpload(s, "a buffer write covered it");
@@ -1353,6 +1393,7 @@ void EnsureCurrent(Surface& s) {
 			return;
 		}
 	}
+	LogReupload(s, "its guest bytes changed");
 	LogUpload(s, s.has_content ? "its guest bytes changed" : "new");
 	ClearWritten(s);
 	Upload(s);
@@ -2217,6 +2258,7 @@ void NoteWritten(Surface& s) {
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
 		s.kept_hash = 0;
+		if (ReuploadLogFrom() > 0) [[unlikely]] Memory::PageVersions(s.address, s.size, s.armed_pages);
 		if (SharesPages(s)) {
 			s.kept_hash = GuestHash(s);
 			const State::Kept range {s.address, s.address + s.size};
