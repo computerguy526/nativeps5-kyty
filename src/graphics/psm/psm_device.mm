@@ -110,6 +110,7 @@ struct State {
 	bool          level_on = false, level_scene_only = false, level_generic_only = false;
 	LevelDetector level_det;
 	LevelDumps    level_dumps;
+	LevelCapture  level_capture; // NPS5_PSM_CAPTURE_AFTER_LEVEL
 	std::string   level_scene, level_file; // the scene last seen; this present's level picture name ("" = none)
 	double        level_t0 = 0, level_last = 0;
 	uint64_t      level_draws = 0;
@@ -1007,7 +1008,8 @@ void InitDevice() {
 		// (off): pictures after each level start (psm_level_start.h). NPS5_PSM_LEVEL_SOURCE=auto|scene|generic.
 		const char* spec = std::getenv("NPS5_PSM_DUMP_AFTER_LEVEL");
 		g.level_dumps.Init(spec);
-		g.level_on = EnvBool("NPS5_PSM_LEVEL_START", false) || g.level_dumps.On();
+		g.level_capture.Init(std::getenv("NPS5_PSM_CAPTURE_AFTER_LEVEL"));
+		g.level_on = EnvBool("NPS5_PSM_LEVEL_START", false) || g.level_dumps.On() || g.level_capture.On();
 		if (g.level_on) {
 			LevelRule rule;
 			rule.min_draws     = static_cast<uint32_t>(std::max<int64_t>(1, EnvInt("NPS5_PSM_LEVEL_MIN_DRAWS", rule.min_draws)));
@@ -1340,9 +1342,19 @@ static void LevelTick() {
 		std::fprintf(stderr, "[psm] level start: %s t=%.1f flip=%llu source=%s\n", e.name.empty() ? "?" : e.name.c_str(), e.t,
 		             static_cast<unsigned long long>(e.flip), e.source);
 		g.level_dumps.Level(e);
+		g.level_capture.Level(e);
 	}
 	LevelDump d;
 	if (g.level_dumps.Due(f.t, f.flip, d)) g.level_file = d.file;
+	if (g.level_capture.On()) {
+		// The captured frame's own picture wins over a timed one of the same present.
+		std::string picture;
+		if (g.level_capture.Tick(f.t, f.flip, picture)) {
+			std::fprintf(stderr, "[psm] level capture: the frame after present %llu (t=%.2f)\n", static_cast<unsigned long long>(g.presents), f.t);
+			DumpArmFrame();
+		}
+		if (!picture.empty()) g.level_file = picture;
+	}
 }
 
 void PresentTexture(id<MTLTexture> texture) {

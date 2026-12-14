@@ -195,6 +195,12 @@ namespace {
 // A picture of one level and slice, encoded at the command buffer's end (no encoder is open).
 DumpCount g_last_count;
 
+uint64_t g_armed = UINT64_MAX; // DumpArmFrame: the presents so far when it was asked for
+
+bool Armed() {
+	return g_armed != UINT64_MAX && GetCounters().presents.load(std::memory_order_relaxed) == g_armed;
+}
+
 bool CountMode() {
 	return EnvBool("NPS5_PSM_DUMP_COUNT", false); // (read each time: a dumped frame only)
 }
@@ -240,6 +246,9 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 	if (CountMode()) {
 		Count(cb, texture, level, slice, name);
 		return;
+	}
+	if (Armed()) {
+		Count(cb, texture, level, slice, name);
 	}
 	const auto format      = texture.pixelFormat;
 	const bool depth       = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
@@ -327,7 +336,16 @@ bool ImageBudget() {
 
 } // namespace
 
+void DumpArmFrame() {
+	g_armed  = GetCounters().presents.load(std::memory_order_relaxed);
+	g_images = 0;
+}
+
 bool DumpBusy() {
+	if (g_armed != UINT64_MAX) [[unlikely]] {
+		if (Armed()) return true;
+		g_armed = UINT64_MAX;
+	}
 	static const auto frames = List("NPS5_PSM_DUMP_BUSY"), at = List("NPS5_PSM_DUMP_FRAME");
 	static const bool timed = std::getenv("NPS5_PSM_DUMP_FRAME_S") != nullptr;
 	if (!at.empty() || timed) {
@@ -375,7 +393,7 @@ bool DumpBusy() {
 }
 
 void DumpDrawImage(id<MTLTexture> texture) {
-	if (!g_pass.active || texture == nil || (texture.width < 400 && !CountMode()) || !ImageBudget()) {
+	if (!g_pass.active || texture == nil || (texture.width < 400 && !CountMode() && !Armed()) || !ImageBudget()) {
 		return;
 	}
 	for (const auto& at: g_pass.attachments) {
@@ -388,7 +406,7 @@ void DumpDrawImage(id<MTLTexture> texture) {
 }
 
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
-	if (texture == nil || (texture.width < 400 && !CountMode()) || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
+	if (texture == nil || (texture.width < 400 && !CountMode() && !Armed()) || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
 		return;
 	}
 	g_images++;
@@ -510,7 +528,7 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 				}
 				seen = now;
 			}
-			if (at.texture.sampleCount > 1 || ((at.texture.width < 200 || at.texture.height < 100) && !CountMode())) {
+			if (at.texture.sampleCount > 1 || ((at.texture.width < 200 || at.texture.height < 100) && !CountMode() && !Armed())) {
 				continue;
 			}
 			char name[64];

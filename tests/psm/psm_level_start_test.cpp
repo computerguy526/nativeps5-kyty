@@ -169,4 +169,48 @@ PSM_TEST(nothing_without_a_time) {
 	PSM_CHECK(!d.On());
 }
 
+PSM_TEST(capture_frame_and_its_picture) {
+	LevelCapture c;
+	c.Init(nullptr);
+	PSM_CHECK(!c.On());
+	c.Init("+1,+f90");
+	PSM_CHECK(c.On());
+	LevelEvent e;
+	e.index = 1;
+	e.name  = "TNT2_Creepy_castle";
+	e.t     = 10.0;
+	e.flip  = 600;
+	std::string pic;
+	PSM_CHECK(!c.Tick(9.0, 590, pic) && pic.empty()); // no level yet
+	c.Level(e);
+	int      armed = 0;
+	uint64_t armed_flip[2] {};
+	std::vector<std::pair<uint64_t, std::string>> pics;
+	for (uint64_t flip = 601; flip < 800; flip++) {
+		const double t = 10.0 + static_cast<double>(flip - 600) / 60.0;
+		if (c.Tick(t, flip, pic)) {
+			PSM_CHECK(armed < 2);
+			armed_flip[armed++] = flip;
+		}
+		if (!pic.empty()) pics.emplace_back(flip, pic);
+	}
+	PSM_EQ(armed, 2);
+	PSM_EQ(armed_flip[0], 660u); // +1 s at 60 a second
+	PSM_EQ(armed_flip[1], 690u); // +f90
+	PSM_EQ(pics.size(), 2u);
+	// The picture is the present after the armed one: the frame whose passes were captured.
+	PSM_EQ(pics[0].first, 661u);
+	PSM_CHECK(pics[0].second == "capture_L1_TNT2_Creepy_castle_+1.bmp");
+	PSM_EQ(pics[1].first, 691u);
+	PSM_CHECK(pics[1].second == "capture_L1_TNT2_Creepy_castle_+f90.bmp");
+	// The next level: again.
+	e.index = 2;
+	e.t     = 30.0;
+	e.flip  = 1800;
+	c.Level(e);
+	PSM_CHECK(!c.Tick(30.5, 1830, pic));
+	PSM_CHECK(c.Tick(31.0, 1860, pic) && pic.empty());
+	PSM_CHECK(!c.Tick(31.02, 1861, pic) && pic == "capture_L2_TNT2_Creepy_castle_+1.bmp");
+}
+
 PSM_TEST_MAIN()

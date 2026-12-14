@@ -245,6 +245,34 @@ private:
 	bool                     m_on = false, m_matches = true;
 };
 
+// NPS5_PSM_CAPTURE_AFTER_LEVEL=+1[,+2,level=<name>,max=<n>] (off; diagnosis, local runs only): the passes of one whole
+// frame at these times after each level start (the lines and pictures of NPS5_PSM_DUMP_FRAME), and that same frame's
+// picture as capture_L<k>_<name>_+<s>.bmp. The time falls due at a present; the frame drawn after it is the captured
+// one, and its picture is the next present's: passes and picture are of one frame.
+class LevelCapture {
+public:
+	void Init(const char* spec) {
+		m_times.Init(spec);
+		m_file.clear();
+	}
+	[[nodiscard]] bool On() const { return m_times.On(); }
+	void               Level(const LevelEvent& e) { m_times.Level(e); }
+	// Once per present. True: the frame drawn from now on is captured. `picture`: this present's name when it shows a
+	// captured frame ("" otherwise).
+	[[nodiscard]] bool Tick(double t, uint64_t flip, std::string& picture) {
+		picture = m_file;
+		m_file.clear();
+		LevelDump d;
+		if (!m_times.Due(t, flip, d)) return false;
+		m_file = "capture" + d.file.substr(5); // frame_L... -> capture_L...
+		return true;
+	}
+
+private:
+	LevelDumps  m_times;
+	std::string m_file;
+};
+
 } // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_LEVEL_START_H_

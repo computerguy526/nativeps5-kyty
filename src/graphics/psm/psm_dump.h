@@ -27,6 +27,9 @@ void DumpPassEnd(id<MTLCommandBuffer> cb);
 [[nodiscard]] id<MTLTexture> DumpView(id<MTLTexture> texture, uint32_t level, uint32_t slice);
 // Whether the frame being recorded is one of NPS5_PSM_DUMP_BUSY (the recording thread).
 [[nodiscard]] bool DumpBusy();
+// NPS5_PSM_CAPTURE_AFTER_LEVEL: the frame drawn from now to the next present is dumped (as NPS5_PSM_DUMP_FRAME's), with
+// a count line (NaN, infinite, huge) next to every picture.
+void DumpArmFrame();
 // A draw of the open pass stores into it / a kernel just has.
 void DumpDrawImage(id<MTLTexture> texture);
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel);
