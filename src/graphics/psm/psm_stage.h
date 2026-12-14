@@ -322,6 +322,45 @@ void DrainDrawsForLabel() noexcept;
 // one, or runs as soon as they are drained.
 void DrawBarrier(uint32_t kind) noexcept;
 
+// NPS5_PSM_QUEUE_INDIRECT=1 (off): pure eligibility and args-span helpers for queueing GPU-read indirect
+// draws on the draw stage (psm_draw.mm Queueable; unit-tested without Metal).
+inline constexpr uint32_t kMaxQueuedIndirectCount = 4096u;
+
+[[nodiscard]] inline uint64_t IndirectArgsSpan(bool indexed, uint32_t max_count, uint32_t stride) noexcept {
+	const uint64_t record = indexed ? 20u : 16u;
+	if (max_count <= 1u) {
+		return record;
+	}
+	return uint64_t {max_count - 1u} * stride + record;
+}
+
+[[nodiscard]] inline uint64_t ClampedIndirectArgsSpan(uint64_t args_addr, bool indexed, uint32_t max_count,
+                                                      uint32_t stride) noexcept {
+	if (args_addr == 0 || max_count == 0 || max_count > kMaxQueuedIndirectCount) {
+		return 0;
+	}
+	const uint64_t span = IndirectArgsSpan(indexed, max_count, stride);
+	const uint64_t room = UINT64_MAX - args_addr;
+	return span > room ? room : span;
+}
+
+[[nodiscard]] inline bool IndirectArgsQueueable(bool enabled, bool native_indirect, bool is_indirect,
+                                                uint64_t args_addr, uint64_t count_addr, uint32_t max_count,
+                                                uint64_t gpu_instance_address, bool records_on,
+                                                bool records_known) noexcept {
+	if (!enabled || !native_indirect || !is_indirect) {
+		return false;
+	}
+	if (args_addr == 0 || count_addr != 0 || max_count == 0 || max_count > kMaxQueuedIndirectCount ||
+	    gpu_instance_address != 0) {
+		return false;
+	}
+	if (records_on && !records_known) {
+		return false;
+	}
+	return true;
+}
+
 } // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_STAGE_H_

@@ -106,8 +106,15 @@ struct Options {
 	                                   // GPU timeline, batched) and a WRITE_DATA of zeros over query memory asks queue_query_clear
 	                                   // before draw_packet (queued: the stage is not drained); Kyty graphicsRun ExecEventWrite /
 	                                   // ExecuteOp under psm. Off: the CP writes both at once.
+	bool     queue_indirect   = false; // NPS5_PSM_QUEUE_INDIRECT: keep the draw stage open (kDrawPacketKeeps) for GPU-read indirect
+	                                   // draws (native indirect, no count_addr, valid args/count); re-fence if draw_indirect refuses.
 	static Options From(const Config&) noexcept;
 };
+
+// NPS5_PSM_QUEUE_INDIRECT (default off) && NPS5_PSM_NATIVE_INDIRECT (default on), matching psm_draw.mm QueueIndirect().
+[[nodiscard]] bool QueueIndirectFromGetter(const char* (*get)(const char*)) noexcept;
+// True when a DrawIndirect / DrawIndirectMulti op is eligible for the queued GPU indirect path without a pre-fence.
+[[nodiscard]] bool IndirectOpCanKeepFence(OpKind k, const DrawIndirectOp& op, bool has_regs, bool has_draw_indirect) noexcept;
 
 // What an op touches, for the renderer's draw stage (psm_stage.h DrawPacket; port of CommandProcessor::ExecuteOp's rule):
 // kDrawPacketKeeps: queued draws may stay queued (direct draws; waits, whose reads settle by themselves; events, whose
@@ -245,7 +252,7 @@ public:
 private:
 	Outcome DrawIndex(const OpView&, const Env&);
 	Outcome DrawAuto(const OpView&, const Env&);
-	void    DrawIndirect(const OpView&, const Env&, bool multi);
+	void    DrawIndirect(const OpView&, const Env&, bool multi, bool fence_kept);
 	void    CpuIndirectOne(const DrawIndirectOp&, const Env&, uint64_t args_addr);
 	void    Dispatch(const OpView&, const Env&);
 	void    EndOfPipe(const EndOfPipeOp&, const Env&);

@@ -18,7 +18,14 @@ using stats::Ctr;
 namespace {
 stats::Counters& C() { return stats::Global(); }
 constexpr uint64_t kNullPage = 0x10000;
+constexpr uint32_t kMaxQueuedIndirectRecords = 4096u;
 constexpr uint32_t kUseThreadDimensions = 1u << 5u; // COMPUTE_DISPATCH_INITIATOR: the counts are threads, not groups
+
+bool EnvFlag(const char* (*get)(const char*), const char* name, bool fallback) noexcept {
+	const char* v = get != nullptr ? get(name) : nullptr;
+	if (v == nullptr || *v == '\0') return fallback;
+	return std::strtoll(v, nullptr, 0) != 0;
+}
 constexpr uint32_t kInstanceCountOffset = 4; // IndirectInstanceCountOffset: instance_count in a DrawIndirectArgs / DrawIndexedIndirectArgs record
 struct DrawIndirectArgs { uint32_t vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location; };
 struct DrawIndexedIndirectArgs { uint32_t index_count_per_instance, instance_count, start_index_location; int32_t base_vertex_location; uint32_t start_instance_location; };
@@ -71,7 +78,23 @@ Options Options::From(const Config& c) noexcept {
 	o.slice_drain     = c.slice_drain;
 	o.carry_ask       = c.carry_ask;
 	o.query_order     = c.query_order;
+	o.queue_indirect  = QueueIndirectFromGetter([](const char* n) -> const char* { return std::getenv(n); });
 	return o;
+}
+
+bool QueueIndirectFromGetter(const char* (*get)(const char*)) noexcept {
+	return EnvFlag(get, "NPS5_PSM_QUEUE_INDIRECT", false) && EnvFlag(get, "NPS5_PSM_NATIVE_INDIRECT", true);
+}
+
+bool IndirectOpCanKeepFence(OpKind k, const DrawIndirectOp& op, bool has_regs, bool has_draw_indirect) noexcept {
+	if (k != OpKind::DrawIndirect && k != OpKind::DrawIndirectMulti) return false;
+	if (!has_regs || !has_draw_indirect) return false;
+	const bool multi = k == OpKind::DrawIndirectMulti;
+	if (multi && op.count_addr != 0) return false;
+	const uint64_t args = op.args_base + op.data_offset;
+	if (op.args_base == 0 || args < kNullPage) return false;
+	const uint32_t records = multi ? op.max_count_or_count : std::max(op.max_count_or_count, 1u);
+	return records != 0 && records <= kMaxQueuedIndirectRecords;
 }
 
 // ---- pure decode -----------------------------------------------------------------------------------------------------------
@@ -480,7 +503,7 @@ void Back::CpuIndirectOne(const DrawIndirectOp& op, const Env& env, uint64_t arg
 	AfterDraw(false, env, ignored);
 }
 
-void Back::DrawIndirect(const OpView& v, const Env& env, bool multi) {
+void Back::DrawIndirect(const OpView& v, const Env& env, bool multi, bool fence_kept) {
 	const auto& op = v.As<DrawIndirectOp>();
 	C().Add(Ctr::Indirect);
 	if ((op.flags & IndirectFlagSetInstances) != 0) { m_num_instances = op.num_instances; m_pending.clear(); }
@@ -500,6 +523,13 @@ void Back::DrawIndirect(const OpView& v, const Env& env, bool multi) {
 			C().Add(Ctr::Draws);
 			Outcome o; AfterDraw(false, env, o);
 			return;
+		}
+		if (fence_kept) {
+			C().Add(Ctr::IndirectFenceFallback);
+			if (m_o.draw_stage && m_r->draw_packet != nullptr) {
+				stats::Timed t(stats::Tm::Fence);
+				m_r->draw_packet(DrawPacketFence(v.Kind()));
+			}
 		}
 	}
 	// CPU path: every record of a KYTY_INDIRECT_RUNS run (records consecutive packets; Kyty ExecDrawIndirect run_records), or every
@@ -709,8 +739,15 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	m_cur_kind = k;
 	struct CurKind { OpKind& k; ~CurKind() { k = OpKind::Count; } } cur_kind {m_cur_kind};
 	uint32_t fence = DrawPacketFence(k);
+	bool     indirect_kept = false;
 	if (m_o.query_order && k == OpKind::WriteData && QueueQueryClear(v.As<WriteDataOp>(), reinterpret_cast<const uint32_t*>(v.data)))
 		fence = kDrawPacketKeeps; // a queued clear of query memory drains nothing (Kyty ExecuteOp: query_clear keeps)
+	if (m_o.draw_stage && m_o.queue_indirect && (k == OpKind::DrawIndirect || k == OpKind::DrawIndirectMulti) &&
+	    IndirectOpCanKeepFence(k, v.As<DrawIndirectOp>(), env.regs != nullptr, m_r->draw_indirect != nullptr)) {
+		fence         = kDrawPacketKeeps;
+		indirect_kept = true;
+		C().Add(Ctr::IndirectFenceKept);
+	}
 	if (m_o.draw_stage && m_r->draw_packet != nullptr) {
 		if (fence == kDrawPacketKeeps) m_r->draw_packet(fence);
 		else { stats::Timed t(stats::Tm::Fence); m_r->draw_packet(fence); }
@@ -719,8 +756,8 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	switch (k) {
 		case OpKind::DrawIndex: return DrawIndex(v, env);
 		case OpKind::DrawAuto: return DrawAuto(v, env);
-		case OpKind::DrawIndirect: DrawIndirect(v, env, false); break;
-		case OpKind::DrawIndirectMulti: DrawIndirect(v, env, true); break;
+		case OpKind::DrawIndirect: DrawIndirect(v, env, false, indirect_kept); break;
+		case OpKind::DrawIndirectMulti: DrawIndirect(v, env, true, indirect_kept); break;
 		case OpKind::DispatchDirect: case OpKind::DispatchIndirect: Dispatch(v, env); break;
 		case OpKind::EndOfPipe: EndOfPipe(v.As<EndOfPipeOp>(), env); break;
 		case OpKind::ReleaseMem: ReleaseMem(v.As<ReleaseMemOp>(), env); break;

@@ -77,6 +77,7 @@ enum class Ctr : uint8_t {
 	// keeldrain 12-14 (KEEL_CP_STATS diagnostics): forced commits by source, failed WAIT_REG_MEM evaluations by class, asks
 	FlushForcedWaitLabel, FlushForcedOwed, FlushForcedOther, CarryFlushes, WaitFailLabel, WaitFailOwed, WaitFailPlain,
 	WaitAsks, AsksNoProgress, CarryAsks, CarryStale, CarryAtCompute,
+	IndirectFenceKept, IndirectFenceFallback,
 	Count
 };
 [[nodiscard]] const char* CtrName(Ctr c) noexcept;

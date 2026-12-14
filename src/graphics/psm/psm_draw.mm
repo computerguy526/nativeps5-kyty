@@ -1331,8 +1331,8 @@ bool ClampRecords(const DrawArgs& args, bool indexed, uint32_t count, Memory::Bu
 }
 
 // The last frame (+ 1; 0: none) with an indirect draw whose counts the GPU reads from the game's memory (the command
-// processor's thread).
-uint64_t g_native_counts_frame = 0;
+// processor's thread, or the stage thread on a whole-draw fallback).
+std::atomic<uint64_t> g_native_counts_frame {0};
 
 // Mode 3: the GPU converts the record into a slot of its address, behind whatever wrote it; the draw
 // is a direct one with the newest result the GPU is done with, one or two frames old.
@@ -1345,7 +1345,7 @@ DelayedRecord DelayedMeshDraw(const ShaderMeshInputInfo& mesh, const DrawArgs& a
                               uint64_t frame, bool copy, DrawArgs& direct) {
 	static const bool     anyway = EnvBool("NPS5_PSM_DELAYED_ANYWAY", false);
 	static Records::Start start {static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_MESH_START_MS", 2000), 50, 60000)) * 1'000'000u};
-	const uint64_t        counts  = anyway ? 0 : g_native_counts_frame;
+	const uint64_t        counts  = anyway ? 0 : g_native_counts_frame.load(std::memory_order_relaxed);
 	const uint64_t        started = Records::On() ? start.Draw(frame, NowNs()) : 0; // (NPS5_PSM_MESH_SAFE)
 	// NPS5_PSM_MESH_HOLD (psm_records.h HoldFrames): how many frames that is, 300 unless the word says fewer.
 	static const uint64_t hold = [] {
@@ -1799,11 +1799,12 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 // may ask (memory maps, pending GPU writes).
 // target_filter: the colour slots this pass of the draw may write; split: receives the slots left
 // for a second pass.
-enum class Prepared : uint8_t { Done, Refused, Encode }; // nothing to draw | Draw() returns false | EncodeDraw
+enum class Prepared : uint8_t { Done, Refused, Encode, Sync }; // nothing to draw | Draw() returns false | EncodeDraw | drain and draw synchronously
 // Its first part: what the registers say (targets, the stages' inputs). The second, PreparePrograms, finds the programs
 // and their resources; with NPS5_PSM_THREADS=3 it runs on a thread of its own, beside this part of later draws.
 Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
-                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job) {
+                       const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job,
+                       bool queuing = false) {
 	auto& d       = D();
 	auto& profile = PrepareProfile();
 	auto& counts  = PrepareCounters();
@@ -1883,9 +1884,12 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
+	if (queuing && indirect && mesh) {
+		return Prepared::Sync; // mesh indirect draws run synchronously (may touch DelayedMeshDraw/CheckMeshIndirect)
+	}
 	// (Records that are known and bounded keep nothing waiting: psm_records.h.)
 	if (!mesh && indirect && !(Records::On() && args.count_addr == 0 && Records::Known(args.args_addr, args.max_count, args.stride, indexed, args.index_buffer_size))) {
-		g_native_counts_frame = d.frame + 1u;
+		g_native_counts_frame.store(d.frame + 1u, std::memory_order_relaxed);
 	}
 	if (mesh && indirect) {
 		// The engine's per-flip draw with fewer indices than one primitive: it draws nothing,
@@ -2024,7 +2028,8 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 }
 
 Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
-                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job);
+                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job,
+                     bool queuing = false);
 
 Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
                          const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job) {
@@ -2155,8 +2160,9 @@ Prepared PreparePrograms(const HW::Context& ctx, const HW::UserConfig& ucfg, con
 }
 
 Prepared PrepareDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
-                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job) {
-	const auto inputs = PrepareInputs(ctx, ucfg, shaders, args, target_filter, split, job);
+                     const DrawArgs& args, uint32_t target_filter, uint32_t& split, DrawJob& job,
+                     bool queuing) {
+	const auto inputs = PrepareInputs(ctx, ucfg, shaders, args, target_filter, split, job, queuing);
 	return inputs == Prepared::Encode ? PreparePrograms(ctx, ucfg, shaders, args, target_filter, split, job) : inputs;
 }
 
@@ -3170,7 +3176,7 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 	switch (PrepareDraw(ctx, ucfg, shaders, args, target_filter, split, job)) {
 		case Prepared::Done: return true;
 		case Prepared::Refused: return false;
-		case Prepared::Encode: break;
+		case Prepared::Encode: case Prepared::Sync: break;
 	}
 	return EncodeDraw(ctx, ucfg, args, job);
 }
@@ -3429,11 +3435,39 @@ void DrawStage::RunAhead(void* self, uint32_t slot) {
 	}
 }
 
+// NPS5_PSM_QUEUE_INDIRECT=1 (off): let GPU-read native indirect draws queue on the draw stage like Indexed draws.
+bool QueueIndirect() {
+	static const bool on = EnvBool("NPS5_PSM_QUEUE_INDIRECT", false) && EnvBool("NPS5_PSM_NATIVE_INDIRECT", true);
+	return on;
+}
+
 // Whether a draw is one the stage can record later: nothing but registers and guest memory decides
 // what it is, and preparing it neither waits for the GPU nor records anything.
 bool Queueable(const HW::Context& ctx, const DrawArgs& args) {
-	if ((args.kind != DrawArgs::Kind::Auto && args.kind != DrawArgs::Kind::Indexed) ||
-	    args.gpu_instance_address != 0 || !D().initialized) {
+	if (args.gpu_instance_address != 0 || !D().initialized) {
+		return false;
+	}
+	const bool indirect = args.kind == DrawArgs::Kind::AutoIndirect || args.kind == DrawArgs::Kind::IndexedIndirect;
+	if (indirect) {
+		if (!QueueIndirect()) {
+			return false;
+		}
+		const bool     indexed = args.kind == DrawArgs::Kind::IndexedIndirect;
+		const uint64_t span    = ClampedIndirectArgsSpan(args.args_addr, indexed, args.max_count, args.stride);
+		if (span == 0 || args.count_addr != 0) {
+			return false;
+		}
+		// An earlier queued draw that may write the indirect args memory must settle first (SettleQueuedWrites /
+		// OnCpuRead rule), before Records::Known or preparing the draw.
+		DrawStage::SettleWrites(args.args_addr, span);
+		const bool records_on = Records::On();
+		const bool records_known =
+		    records_on && Records::Known(args.args_addr, args.max_count, args.stride, indexed, args.index_buffer_size);
+		if (!IndirectArgsQueueable(true, true, true, args.args_addr, args.count_addr, args.max_count,
+		                           args.gpu_instance_address, records_on, records_known)) {
+			return false;
+		}
+	} else if (args.kind != DrawArgs::Kind::Auto && args.kind != DrawArgs::Kind::Indexed) {
 		return false;
 	}
 	// ConsumeTargetOp: resolves, fast-clear eliminates, depth copies.
@@ -3445,8 +3479,10 @@ bool Queueable(const HW::Context& ctx, const DrawArgs& args) {
 	return mode == 1;
 }
 
-bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& ucfg,
-               const HW::Shader& shaders, const DrawArgs& args) {
+enum class QueueResult : uint8_t { Done, Refused, Sync };
+
+QueueResult QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& ucfg,
+                      const HW::Shader& shaders, const DrawArgs& args) {
 	if (stage.ahead != nullptr) {
 		// Every draw goes through both queues, so a slot is free when the stage is done with it.
 		const auto queued = [&] { return stage.ahead->published - stage.queue.Done(); };
@@ -3456,9 +3492,10 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 		}
 		auto&    job   = stage.jobs[stage.ahead->Reserve()];
 		uint32_t split = 0;
-		switch (PrepareInputs(ctx, ucfg, shaders, args, ~0u, split, job)) {
-			case Prepared::Done: return true;
-			case Prepared::Refused: return false;
+		switch (PrepareInputs(ctx, ucfg, shaders, args, ~0u, split, job, true)) {
+			case Prepared::Done: return QueueResult::Done;
+			case Prepared::Refused: return QueueResult::Refused;
+			case Prepared::Sync: return QueueResult::Sync;
 			case Prepared::Encode: break;
 		}
 		job.skip = job.whole = false;
@@ -3469,13 +3506,14 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 		job.barriers         = std::exchange(stage.barriers, 0u);
 		stage.ahead->Publish();
 		stage.unprepared = true;
-		return true;
+		return QueueResult::Done;
 	}
 	auto&    job   = stage.jobs[stage.queue.Reserve()];
 	uint32_t split = 0;
-	switch (PrepareDraw(ctx, ucfg, shaders, args, ~0u, split, job)) {
-		case Prepared::Done: return true;
-		case Prepared::Refused: return false;
+	switch (PrepareDraw(ctx, ucfg, shaders, args, ~0u, split, job, true)) {
+		case Prepared::Done: return QueueResult::Done;
+		case Prepared::Refused: return QueueResult::Refused;
+		case Prepared::Sync: return QueueResult::Sync;
 		case Prepared::Encode: break;
 	}
 	if (split != 0) { // two passes: the second is prepared once the first is recorded
@@ -3483,7 +3521,7 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 		const bool ok   = EncodeDraw(ctx, ucfg, args, job);
 		uint32_t   none = 0;
 		(void)DrawImpl(ctx, ucfg, shaders, args, split, none);
-		return ok;
+		return ok ? QueueResult::Done : QueueResult::Refused;
 	}
 	bool       stores = false;
 	const bool writes = UnknownStores(stage, job, stores);
@@ -3495,7 +3533,7 @@ bool QueueDraw(DrawStage& stage, const HW::Context& ctx, const HW::UserConfig& u
 	if (writes) {
 		stage.Settle(DrawStage::FenceWrites);
 	}
-	return true;
+	return QueueResult::Done;
 }
 
 } // namespace
@@ -3546,9 +3584,23 @@ bool Draw(const HW::Context& ctx, const HW::UserConfig& user_config, const HW::S
 	const auto begin = NowNs();
 	bool       ok    = false;
 	@autoreleasepool {
+		bool sync = true;
 		if (auto* stage = Stage(); stage != nullptr && t_packets && Queueable(ctx, args)) {
-			ok = QueueDraw(*stage, ctx, user_config, shaders, args);
-		} else {
+			switch (QueueDraw(*stage, ctx, user_config, shaders, args)) {
+				case QueueResult::Done:
+					ok   = true;
+					sync = false;
+					break;
+				case QueueResult::Refused:
+					DrainDraws(); // keep stage drained before caller's CPU indirect fallback
+					ok   = false;
+					sync = false;
+					break;
+				case QueueResult::Sync:
+					break;
+			}
+		}
+		if (sync) {
 			DrainDraws();
 			uint32_t split = 0;
 			ok             = DrawImpl(ctx, user_config, shaders, args, ~0u, split);

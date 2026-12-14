@@ -33,6 +33,10 @@ void ApiDrawIndex(uint64_t, const Keel::Regs& r, const Keel::DrawIndex& a) {
 bool ApiDrawIndirect(uint64_t, const Keel::Regs& r, const Keel::DrawIndirect& a) {
 	static const bool native = P::EnvBool("NPS5_PSM_NATIVE_INDIRECT", true);
 	if (!native) {
+		static const bool queue_indirect = P::EnvBool("NPS5_PSM_QUEUE_INDIRECT", false);
+		if (queue_indirect) {
+			P::DrainDraws();
+		}
 		return false;
 	}
 	return P::Draw(*r.ctx, *r.uc, *r.sh, Keel::Convert::ToPsm(a));
