@@ -336,6 +336,34 @@ bool ImageBudget() {
 
 } // namespace
 
+bool DumpArmed() {
+	return Armed();
+}
+
+void DumpReadImage(id<MTLTexture> view, uint64_t kernel, uint32_t slot) {
+	static std::unordered_map<const void*, uint64_t> seen; // texture -> armed present + 1
+	if (!Armed() || view == nil || view.sampleCount > 1) return;
+	const void* key = (__bridge const void*)(view.parentTexture != nil ? view.parentTexture : view);
+	if (seen.size() > 4096) seen.clear();
+	if (auto& at = seen[key]; at == g_armed + 1) {
+		return;
+	} else {
+		at = g_armed + 1;
+	}
+	EndEncoders();
+	const auto levels = static_cast<uint32_t>(view.mipmapLevelCount);
+	for (const uint32_t level: {0u, levels / 2u, levels - 1u}) {
+		if (level != 0 && (level == levels / 2u ? levels < 3 : levels < 2)) continue;
+		if (DumpView(view, level, 0) == nil) continue;
+		char name[80];
+		std::snprintf(name, sizeof(name), "/p%llu_r_%016llx_i%u_m%u", static_cast<unsigned long long>(g_armed),
+		              static_cast<unsigned long long>(kernel), slot, level);
+		PSM_LOG("dumpread %s: fmt %lu %lux%lu levels %u tex %p", name, static_cast<unsigned long>(view.pixelFormat),
+		        static_cast<unsigned long>(view.width), static_cast<unsigned long>(view.height), levels, key);
+		Picture(CommandBuffer(), view, level, 0, name);
+	}
+}
+
 void DumpArmFrame() {
 	g_armed  = GetCounters().presents.load(std::memory_order_relaxed);
 	g_images = 0;

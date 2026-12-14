@@ -146,6 +146,8 @@ struct TextureRef {
 // What GetTexture does for a surface it has found: contents brought up to date, its use noted.
 // TextureStamp() moves when that replaced the texture.
 void TouchTexture(void* surface);
+// A "surf" line of a TextureRef's surface (diagnosis: NPS5_PSM_CAPTURE_AFTER_LEVEL).
+void LogSurface(const char* what, void* surface);
 // Changes whenever a stable answer may; 0: none may be kept now.
 [[nodiscard]] uint64_t TextureStamp() noexcept;
 // NPS5_PSM_BIND_PLAN (psm_bindplan.h), recording thread. Global: 0 while no plan may be used (strict,

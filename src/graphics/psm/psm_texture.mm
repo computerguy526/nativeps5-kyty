@@ -336,6 +336,23 @@ void SurfLine(const char* what, const Surface& s) {
 	        s.texture == nil ? " notex" : "", (unsigned long long)s.write_frame, (unsigned long long)s.use_frame,
 	        (unsigned long long)s.acquired, (unsigned long long)s.write_serial, (unsigned long long)s.meta);
 }
+// NPS5_PSM_SURF_LOG_DIM=<w>x<h> (off; diagnosis): a line for each frame's first GPU write and for each upload of the
+// images of that extent, 600 lines at most: who filled an image, and when, without knowing its address.
+bool SurfDim(const Surface& s) {
+	static const auto dim = [] {
+		std::pair<uint32_t, uint32_t> d {0, 0};
+		if (const char* w = std::getenv("NPS5_PSM_SURF_LOG_DIM"); w != nullptr) {
+			char* end = nullptr;
+			d.first   = static_cast<uint32_t>(std::strtoul(w, &end, 10));
+			d.second  = *end == 'x' ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)) : 0;
+		}
+		return d;
+	}();
+	static int left = 600;
+	if (dim.first == 0 || s.layout.width != dim.first || s.layout.height != dim.second || left <= 0) return false;
+	left--;
+	return true;
+}
 void SurfAll(const char* what, uint64_t address, uint64_t size) {
 	for (const auto& [base, list]: G().surfaces) {
 		for (const auto& p: list) {
@@ -1183,7 +1200,7 @@ uint32_t MirrorLayers(const Surface& s);
 
 // NPS5_PSM_TEX_LOG=<lines>: guest bytes uploaded again, from present NPS5_PSM_TEX_LOG_AT (600) on.
 void LogUpload(const Surface& s, const char* why) {
-	if (SurfWindow().Hits(s.address, s.size)) [[unlikely]] {
+	if (SurfWindow().Hits(s.address, s.size) || SurfDim(s)) [[unlikely]] {
 		SurfLine((std::string("upload, ") + why).c_str(), s);
 	}
 	static int64_t       left = EnvInt("NPS5_PSM_TEX_LOG", 0);
@@ -2177,7 +2194,7 @@ struct MayCommit {
 // The GPU writes the surface in the tick being recorded.
 void NoteWritten(Surface& s) {
 	auto& g        = G();
-	if (s.write_frame != g.frame && SurfWindow().Hits(s.address, s.size)) [[unlikely]] {
+	if (s.write_frame != g.frame && (SurfWindow().Hits(s.address, s.size) || SurfDim(s))) [[unlikely]] {
 		SurfLine("written (first this frame)", s);
 	}
 	if (!s.gpu_written) {
@@ -2470,6 +2487,10 @@ TextureMetaFacts TextureMetaOf(const uint32_t* words, const ViewUse& use) {
 	}
 	out.fill_waits = SurfaceFillPending(t.Base40());
 	return out;
+}
+
+void LogSurface(const char* what, void* surface) {
+	if (surface != nullptr) SurfLine(what, *static_cast<Surface*>(surface));
 }
 
 void TouchTexture(void* surface) {

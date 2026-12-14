@@ -546,6 +546,11 @@ void LogDispatch(const Program& program, const StagePrep& prep, const char* kind
 		              ref.target ? " target" : "", mf.raw_meta, mf.compressed ? "c" : "", mf.clear_waits ? " CLEARWAITS" : "",
 		              mf.fill_waits ? " FILLWAITS" : "");
 		text += part;
+		if (DumpArmed() && !ref.null) [[unlikely]] { // NPS5_PSM_CAPTURE_AFTER_LEVEL: where each image comes from
+			char what[48];
+			std::snprintf(what, sizeof(what), "cs %016" PRIx64 " i%zu", program.info.shader_hash, i);
+			LogSurface(what, ref.surface);
+		}
 	}
 	for (size_t i = 0; i < info.buffers.size() && i < prep.resources.buffers.size() && i < 12; i++) {
 		ShaderBufferResource v;
@@ -594,6 +599,10 @@ void DumpDispatch(const Program& program, const StagePrep& prep, const uint32_t*
 			auto       words = prep.resources.images[i].dwords;
 			const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
 			DumpKernelImage(ref.null ? nil : ref.texture, hash);
+		} else if (DumpArmed()) {
+			auto       words = prep.resources.images[i].dwords;
+			const auto ref   = GetTexture(words.data(), ViewUseOf(info.images[i]));
+			DumpReadImage(ref.null ? nil : ref.texture, hash, static_cast<uint32_t>(i));
 		}
 	}
 }

@@ -30,6 +30,9 @@ void DumpPassEnd(id<MTLCommandBuffer> cb);
 // NPS5_PSM_CAPTURE_AFTER_LEVEL: the frame drawn from now to the next present is dumped (as NPS5_PSM_DUMP_FRAME's), with
 // a count line (NaN, infinite, huge) next to every picture.
 void DumpArmFrame();
+[[nodiscard]] bool DumpArmed();
+// In an armed frame: pictures and counts of an image a dispatch reads (its first, middle and last level), once a frame.
+void DumpReadImage(id<MTLTexture> view, uint64_t kernel, uint32_t slot);
 // A draw of the open pass stores into it / a kernel just has.
 void DumpDrawImage(id<MTLTexture> texture);
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel);
