@@ -292,6 +292,7 @@ struct State {
 	uint64_t     target_snap_ns = 0; // NPS5_PSM_TARGET_REWRITTEN: idle this long, its pages are counted
 	bool         target_rewritten = false;
 	bool         keep_partial = false; // NPS5_PSM_TARGET_KEEP_PARTIAL
+	bool         grow_keeps = false;   // NPS5_PSM_GROW_KEEPS_WRITTEN
 	uint64_t     target_idle_frames = 0; // NPS5_PSM_TARGET_IDLE_FRAMES: a dead target leaves after this many frames unused (0: by time only)
 	bool         target_reached   = false; // NPS5_PSM_TARGET_REACHED: an idle target a newer one was drawn into from outside leaves
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
@@ -1595,6 +1596,7 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	auto&          g       = G();
 	id<MTLTexture> old     = s.texture;
 	const bool     content = s.has_content;
+	const uint64_t size_before = s.size;
 	s.layout.layers        = std::max(s.layout.layers, layers);
 	s.layout.levels        = std::max(s.layout.levels, levels);
 	s.layout.layout_levels = std::max(s.layout.layout_levels, s.layout.levels);
@@ -1619,8 +1621,32 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	if (!MakeTexture(s, usage)) {
 		return false;
 	}
+	// NPS5_PSM_GROW_KEEPS_WRITTEN. Without it the bigger range is "not watched yet" and its version is the smaller one's:
+	// once the image has been quiet for TargetQuiet frames all of it is read from guest memory, which never got what the
+	// GPU drew, and the drawn layers are lost with the rest. With it the new part is read from memory now (the upload
+	// comes first, the copy of the drawn part goes over it), and the watch starts again over the whole range.
+	const bool grown = g.grow_keeps && content && s.gpu_written && s.target && s.samples == 1 && s.first == 0 && s.size > size_before;
+	if (grown) {
+		Upload(s);
+	}
 	if (content) {
 		CopyTexture(old, s.texture);
+	}
+	if (grown) {
+		s.stamp     = Memory::Stamp(s.address, s.size);
+		s.version   = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
+		s.epoch     = Memory::Epoch();
+		s.kept_hash = 0;
+		if (!s.armed_pages.empty()) Memory::PageVersions(s.address, s.size, s.armed_pages);
+		g.stats.grown_kept++;
+		static uint32_t lines = 0;
+		if (lines < 32) {
+			lines++;
+			PSM_LOG("grow-keeps #%u f%llu: image #%llu 0x%llx %ux%ux%u l%u pf %u grew 0x%llx -> 0x%llx: the GPU's texels kept, the new part from memory",
+			        lines, (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address, s.layout.width,
+			        s.layout.height, s.layout.layers, s.layout.levels, s.pixel_format, (unsigned long long)size_before,
+			        (unsigned long long)s.size);
+		}
 	}
 	g.registry_epoch++;
 	MovedAt(s.address);
@@ -3662,6 +3688,9 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	// NPS5_PSM_TARGET_KEEP_PARTIAL=1 (off): an image the GPU wrote is read back from guest memory only when stores reached
 	// every page of it since (MemGov::KeepsWrittenTexels); a store into a part of its pages leaves its texels.
 	g.keep_partial = EnvBool("NPS5_PSM_TARGET_KEEP_PARTIAL", false);
+	// NPS5_PSM_GROW_KEEPS_WRITTEN=1 (off): an image the GPU wrote that gets more layers or levels (a face of a cube drawn
+	// first, the cube bound afterwards) keeps what the GPU drew; only the new part is guest memory's (Recreate).
+	g.grow_keeps = EnvBool("NPS5_PSM_GROW_KEEPS_WRITTEN", false);
 	g.target_reached   = EnvBool("NPS5_PSM_TARGET_REACHED", false);
 	g.target_idle_frames = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_FRAMES", 0), 0, 100000));
 	g.reuse = TexReuse::FromEnv();
@@ -3919,6 +3948,7 @@ void TextureStagingLimitForTest(uint64_t bytes) noexcept {
 }
 void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
 void TextureKeepPartialForTest(bool on) noexcept { G().keep_partial = on; }
+void TextureGrowKeepsForTest(bool on) noexcept { G().grow_keeps = on; }
 void TextureTargetReachedForTest(bool on) noexcept { G().target_reached = on; }
 void TextureTargetIdleFramesForTest(uint64_t frames) noexcept { G().target_idle_frames = frames; }
 void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept {

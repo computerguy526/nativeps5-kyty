@@ -138,6 +138,7 @@ uint64_t TexturePlanTouch(void*) { return 0; }
 uint64_t TextureAddressOf(const uint32_t*) noexcept { return 0; }
 TexturePlanCounts GetTexturePlanCounts() noexcept { return {}; }
 void TouchTexture(void*) {}
+void LogSurface(const char*, void*) {}
 TextureMetaFacts TextureMetaOf(const uint32_t*, const ViewUse&) {
 	return {};
 }
@@ -250,6 +251,8 @@ bool DumpBusy() {
 	return false;
 }
 void DumpKernelImage(id<MTLTexture>, uint64_t) {}
+bool DumpArmed() { return false; }
+void DumpReadImage(id<MTLTexture>, uint64_t, uint32_t) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) g_cb = [PsmTest::Queue() commandBuffer];
 	return g_cb;

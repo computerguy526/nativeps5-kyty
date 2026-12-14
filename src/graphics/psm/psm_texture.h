@@ -74,6 +74,7 @@ struct TextureStats {
 	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
 	uint64_t kept         = 0; // small GPU-written surfaces a write next to them did not touch
+	uint64_t grown_kept   = 0; // NPS5_PSM_GROW_KEEPS_WRITTEN: GPU-written images that grew and kept their texels
 	uint64_t kept_partial = 0; // NPS5_PSM_TARGET_KEEP_PARTIAL: GPU-written images that stores into some of their pages did not replace
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 	uint64_t dropped_idle = 0, dropped_stale = 0, dropped_bytes = 0; // textures freed, unused
@@ -120,6 +121,8 @@ void TextureGovernForTest(bool on, uint32_t permille) noexcept;
 void TextureTargetRewrittenForTest(bool on) noexcept;
 // Tests: NPS5_PSM_TARGET_KEEP_PARTIAL on/off.
 void TextureKeepPartialForTest(bool on) noexcept;
+// Tests: NPS5_PSM_GROW_KEEPS_WRITTEN on/off.
+void TextureGrowKeepsForTest(bool on) noexcept;
 // Tests: NPS5_PSM_TARGET_REACHED on/off.
 void TextureTargetReachedForTest(bool on) noexcept;
 // Tests: NPS5_PSM_TARGET_IDLE_FRAMES (0: off).

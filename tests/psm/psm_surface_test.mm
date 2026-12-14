@@ -150,9 +150,10 @@ BufferRef ResolveOrdered(uint64_t address, uint64_t size, Access access) {
 	return Resolve(address, size, access);
 }
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept { return Resolve(address, size, Access::Read).size; }
-uint64_t Version(uint64_t, uint64_t, WatchReason) {
+bool g_version_by_range = false; // as the real one: another range has another version
+uint64_t Version(uint64_t, uint64_t size, WatchReason) {
 	g_version_calls++;
-	return g_version;
+	return g_version_by_range ? g_version + (size << 8u) : g_version;
 }
 uint64_t Stamp(uint64_t, uint64_t) noexcept { return g_stamps ? g_version + 100 : 0; }
 uint64_t PeekVersion(uint64_t, uint64_t) noexcept { return g_version; }
@@ -1124,6 +1125,54 @@ PSM_TEST(a_partly_stored_target_keeps_the_gpus_texels) {
 	PSM_CHECK(run(GuestBase + 0x5d00000, true, 0x80000) == std::make_tuple(uint64_t {0}, uint64_t {1}, 0xff));
 	// on, every page stored: read from memory
 	PSM_CHECK(run(GuestBase + 0x5e00000, true, 0x100000) == std::make_tuple(uint64_t {1}, uint64_t {0}, 0x40));
+}
+
+// NPS5_PSM_GROW_KEEPS_WRITTEN: one layer of an array is drawn, then the image is asked for with two layers (a cube whose
+// first face was drawn, bound as a cube). Guest memory holds other bytes: the GPU's picture never went there. Off (the
+// control): once the image has been quiet for a few frames all of it is read from memory and the drawn layer is lost.
+// On: the drawn layer stays, the new layer is memory's, and nothing is read again later.
+PSM_TEST(a_grown_target_keeps_what_the_gpu_drew) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	Memory::g_version_by_range = true;
+	const auto run = [](uint64_t address, bool on) {
+		TextureGrowKeepsForTest(on);
+		SurfaceDesc d;
+		d.address = address;
+		d.format  = BufferFormat::k8_8_8_8UNorm;
+		d.width = d.height = 128; // 64 KiB a layer
+		std::memset(Guest(d.address), 0x40, 0x40000);
+		const auto target = AcquireTarget(d);
+		auto*      pass   = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture     = target;
+		pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		pass.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+		[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
+		MarkTargetWritten(d.address);
+		const auto grown_before = GetTextureStats().grown_kept;
+		d.layers = 2;
+		bool       fresh = true;
+		const auto two   = AcquireTarget(d, &fresh);
+		PSM_CHECK(two != nil && two != target && !fresh && two.arrayLength == 2);
+		PSM_CHECK(Submit());
+		for (int i = 0; i < 6; i++) TextureFrameEnd(); // quiet
+		g_epoch++;                                      // (a store somewhere else)
+		const auto uploads = GetTextureStats().uploads;
+		const auto again   = AcquireTarget(d);
+		PSM_CHECK(again == two);
+		PSM_CHECK(Submit());
+		const int layer0 = ReadTexture(again, 4, 0)[0], layer1 = ReadTexture(again, 4, 1)[0];
+		TextureGrowKeepsForTest(false);
+		return std::make_tuple(GetTextureStats().grown_kept - grown_before, GetTextureStats().uploads - uploads, layer0, layer1);
+	};
+	// off: read from memory later, all of it: the drawn layer is gone
+	PSM_CHECK(run(GuestBase + 0x5c80000, false) == std::make_tuple(uint64_t {0}, uint64_t {1}, 0x40, 0x40));
+	// on: the drawn layer stays, the new one is memory's, nothing is read again
+	PSM_CHECK(run(GuestBase + 0x5d80000, true) == std::make_tuple(uint64_t {1}, uint64_t {0}, 0xff, 0x40));
+	Memory::g_version_by_range = false;
 }
 
 // NPS5_PSM_TARGET_REACHED: a transient heap put another image ACROSS an idle target (over a part of it and on past its end):
