@@ -244,6 +244,71 @@ PSM_TEST(stage_wakes_after_it_slept) {
 	PSM_EQ(c.runs, 200);
 }
 
+PSM_TEST(stage_park_full_ring_releases_just_one_slot) {
+	struct Ctx {
+		std::atomic<bool>     first {false}, second {false};
+		uint32_t              data[2] {};
+		std::vector<uint32_t> out;
+	} c;
+	StageQueue q(2, [](void* p, uint32_t slot) {
+		auto& x    = *static_cast<Ctx*>(p);
+		auto& gate = slot == 0 ? x.first : x.second;
+		gate.wait(false);
+		x.out.push_back(x.data[slot]);
+	}, &c, "full", true, true);
+	while (q.parks.load() == 0) std::this_thread::yield(); // publish to an idle worker
+	for (uint32_t i = 1; i <= 2; i++) {
+		c.data[q.Reserve()] = i;
+		q.Publish();
+	}
+	std::thread release([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		c.first.store(true);
+		c.first.notify_one();
+	});
+	const auto slot = q.Reserve(); // second job cannot finish until this returns
+	PSM_EQ(slot, 0u);
+	PSM_EQ(q.Done(), uint64_t {1});
+	c.data[slot] = 3;
+	q.Publish();
+	release.join();
+	c.second.store(true);
+	c.second.notify_one();
+	q.Drain();
+	PSM_CHECK((c.out == std::vector<uint32_t> {1, 2, 3}));
+	PSM_EQ(q.Done(), q.published);
+}
+
+PSM_TEST(stage_park_matches_spin_across_wraps_drains_and_stop) {
+	const auto play = [](bool park) {
+		struct Ctx {
+			uint32_t              data[8] {};
+			std::vector<uint32_t> out;
+		} c;
+		{
+			StageQueue q(8, [](void* p, uint32_t slot) {
+				auto& x = *static_cast<Ctx*>(p);
+				if (x.data[slot] % 113u == 0) std::this_thread::sleep_for(std::chrono::microseconds(80));
+				x.out.push_back(x.data[slot]);
+			}, &c, "bursts", true, park);
+			for (uint32_t i = 0; i < 8192; i++) {
+				c.data[q.Reserve()] = i;
+				q.Publish();
+				if (i % 23u == 0) {
+					q.Drain();
+					PSM_EQ(c.out.size(), size_t {i + 1u});
+					PSM_EQ(c.out.back(), i);
+				}
+			}
+			// Destroy without draining the last burst.
+		}
+		return c.out;
+	};
+	const auto parked = play(true);
+	PSM_EQ(parked.size(), size_t {8192});
+	PSM_CHECK(parked == play(false));
+}
+
 PSM_TEST(stage_random_streams_give_what_one_thread_gives) {
 	for (uint32_t seed = 1; seed <= 12; seed++) {
 		uint64_t   drains = 0;

@@ -2,6 +2,8 @@
 #include "graphics/psm/psm_order.h"
 #include "psm_test.h"
 
+#include <random>
+
 using namespace Libs::Graphics::Psm;
 
 static Mark S(uint64_t strict, uint64_t loose = 0) { return {strict, loose}; }
@@ -52,6 +54,56 @@ PSM_TEST(marks_of_both_kinds) {
 	PSM_CHECK(m.Newest(0x1000, 0x3000) == S(7)); // the newer one was behind the loose one
 	m.Note(0x1000, 0x2000, 8, true);
 	PSM_CHECK(m.Newest(0x1000, 0x3000) == S(7, 8));
+}
+
+PSM_TEST(mark_groups_keep_both_kinds_and_coverage) {
+	constexpr uint64_t page = 4096, group = 64 * page, alias = 1ull << 30;
+	WriteMarks m(true);
+	m.Note(group, 2 * group - page, 10);
+	m.Note(0, page, 99); // must not leak into a partial leading group
+	m.Note(2 * group + page, 3 * group, 100, true);
+	PSM_CHECK(!m.Known(group, 2 * group));
+	m.Note(2 * group - 1, 2 * group, 12, true);
+	PSM_CHECK(m.Known(group, 2 * group));
+	PSM_CHECK(m.Newest(group - 1, 2 * group + 1) == S(10, 12));
+	m.Note(alias + 2 * group - 1, alias + 2 * group, 13);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(13)); // last loose mark overwritten via an alias
+	m.Note(group, 2 * group, 14, true);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(0, 14));
+	m.NoteAnywhere(21);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(21, 14));
+	PSM_CHECK(!m.Known(group, 2 * group + 1)); // wide marks do not fill holes
+	m.Note(alias - group, alias + group, 30);
+	PSM_CHECK(m.Known(alias - group, alias + group));
+	PSM_CHECK(m.Newest(alias - group, alias + group) == S(99));
+}
+
+PSM_TEST(mark_groups_match_the_page_scan) {
+	WriteMarks flat(false), groups(true);
+	std::mt19937_64 rng(829);
+	constexpr uint64_t sizes[] = {1, 4095, 4096, 262143, 262144, 262145, 700000,
+	                              16ull << 20, WriteMarks::Most, WriteMarks::Most + 1};
+	const auto compare = [&](uint64_t lo, uint64_t hi) {
+		PSM_CHECK(flat.Newest(lo, hi) == groups.Newest(lo, hi));
+		PSM_EQ(flat.Known(lo, hi), groups.Known(lo, hi));
+	};
+	for (int i = 0; i < 3000; i++) {
+		const auto lo = rng() % (1ull << 32);
+		const auto hi = lo + sizes[rng() % 7];
+		const auto mark = rng() % 8192; // out of order too
+		const bool loose = (rng() & 1u) != 0;
+		for (auto* table: {&flat, &groups}) {
+			table->Note(lo, hi, mark, loose);
+			if (i % 79 == 0) table->Note(0, WriteMarks::Most + 1, i, loose);
+			if (i % 113 == 0) table->NoteAnywhere(i);
+		}
+		compare(lo, hi);
+		compare(lo + (1ull << 30), lo + (1ull << 30) + sizes[rng() % std::size(sizes)]);
+		compare(0, 16ull << 20); // reused after each generation change
+	}
+	compare(UINT64_MAX - WriteMarks::Most, UINT64_MAX);
+	compare(9, 9);
+	compare(10, 9);
 }
 
 // A dispatch's writes are noted when its resources are resolved; other encoders may begin before it is encoded.

@@ -7,6 +7,8 @@
 // Ownership: what the stage's thread touches belongs to it from Publish() until Drain() returned;
 // after that it is the producer's again, until the next Publish(). Both hand-overs order memory.
 
+#include "graphics/psm/psm.h"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -27,8 +29,10 @@ public:
 
 	// slots: a power of two. The thread starts here. records: it is the one that owns the renderer (OnStage), not one
 	// that only prepares (OnAhead).
-	StageQueue(uint32_t slots, Run run, void* context, const char* name, bool records = true)
-	    : m_mask(slots - 1u), m_run(run), m_context(context), m_records(records), m_thread([this, name] { Loop(name); }) {}
+	StageQueue(uint32_t slots, Run run, void* context, const char* name, bool records = true,
+	           bool park = EnvBool("NPS5_PSM_STAGE_PARK", false))
+	    : m_mask(slots - 1u), m_run(run), m_context(context), m_records(records), m_park(park),
+	      m_thread([this, name] { Loop(name); }) {}
 	~StageQueue() {
 		m_stop.store(true, std::memory_order_seq_cst);
 		Wake();
@@ -45,7 +49,11 @@ public:
 			m_seen = m_tail.load(std::memory_order_acquire);
 			if (head - m_seen > m_mask) {
 				full++;
-				Spin([&] { return head - (m_seen = m_tail.load(std::memory_order_acquire)) <= m_mask; });
+				if (m_park) {
+					m_seen = WaitForTail(head, m_mask);
+				} else {
+					Spin([&] { return head - (m_seen = m_tail.load(std::memory_order_acquire)) <= m_mask; });
+				}
 			}
 		}
 		return static_cast<uint32_t>(head) & m_mask;
@@ -82,7 +90,11 @@ public:
 		}
 		drains++;
 		const auto begin = std::chrono::steady_clock::now();
-		Spin([this] { return !Busy(); });
+		if (m_park) {
+			WaitForTail(m_head.load(std::memory_order_relaxed), 0);
+		} else {
+			Spin([this] { return !Busy(); });
+		}
 		drain_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                      std::chrono::steady_clock::now() - begin)
 		                                      .count());
@@ -98,8 +110,8 @@ public:
 
 	// The producer's; read them drained.
 	uint64_t published = 0, drains = 0, drain_ns = 0, full = 0;
-	// The stage's; read them drained.
-	uint64_t parks = 0;
+	// The stage can enter its idle wait even while the producer reads the drained counters.
+	std::atomic<uint64_t> parks {0};
 
 private:
 	static void Relax() {
@@ -118,6 +130,27 @@ private:
 			}
 		}
 	}
+	// One producer, so head is fixed until we return. Ask for exactly the completion that
+	// frees a slot (or drains the queue), avoiding a wake per intervening draw. The two
+	// store/load pairs here and in Loop must be seq_cst: either we see that completion or
+	// it sees the request. wait checks the value again before sleeping. An old request is
+	// harmless since tail advances once per job and cannot lap us while we're waiting.
+	uint64_t WaitForTail(uint64_t head, uint64_t allowed) {
+		for (uint32_t i = 0; i < 256u; i++) {
+			const auto tail = Done();
+			if (head - tail <= allowed) {
+				return tail;
+			}
+			Relax();
+		}
+		m_wait_for.store(head - allowed, std::memory_order_seq_cst);
+		auto tail = m_tail.load(std::memory_order_seq_cst);
+		while (head - tail > allowed) {
+			m_tail.wait(tail, std::memory_order_acquire);
+			tail = Done();
+		}
+		return tail;
+	}
 	void Wake() {
 		{
 			const std::lock_guard lock(m_mutex); // the stage is in wait(), or has not looked yet
@@ -132,9 +165,9 @@ private:
 		uint64_t   tail = 0;
 		const auto work = [&] { return m_head.load(std::memory_order_acquire) != tail; };
 		for (;;) {
-			// About 0.1 ms: most gaps between a frame's draws are shorter, and waking it costs the
-			// producer a system call.
-			for (uint32_t i = 0; i < 6000u && !work(); i++) {
+			// Keep the same publication/stop handshake, but park sooner between bursts.
+			const uint32_t spins = m_park ? 512u : 6000u;
+			for (uint32_t i = 0; i < spins && !work(); i++) {
 				Relax();
 			}
 			if (!work()) {
@@ -144,14 +177,21 @@ private:
 					if (m_stop.load(std::memory_order_seq_cst)) {
 						return;
 					}
-					parks++;
+					parks.fetch_add(1, std::memory_order_relaxed);
 					m_wake.wait(lock);
 				}
 				m_parked.store(false, std::memory_order_relaxed);
 			}
 			m_run(m_context, static_cast<uint32_t>(tail) & m_mask);
 			tail++;
-			m_tail.store(tail, std::memory_order_release);
+			if (m_park) {
+				m_tail.store(tail, std::memory_order_seq_cst);
+				if (m_wait_for.load(std::memory_order_seq_cst) == tail) {
+					m_tail.notify_one();
+				}
+			} else {
+				m_tail.store(tail, std::memory_order_release);
+			}
 		}
 	}
 
@@ -161,7 +201,9 @@ private:
 	const Run               m_run;
 	void* const             m_context;
 	const bool              m_records;
+	const bool              m_park;
 	alignas(128) std::atomic<uint64_t> m_head {0}; // published
+	std::atomic<uint64_t>   m_wait_for {0};
 	uint64_t                m_seen = 0;            // the producer's last look at m_tail
 	alignas(128) std::atomic<uint64_t> m_tail {0}; // run
 	alignas(128) std::atomic<bool> m_parked {false};
