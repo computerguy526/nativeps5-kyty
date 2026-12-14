@@ -193,6 +193,10 @@ void NotifyPresent() {
 	if (st != nullptr && st->config.wake_parity) st->sched->NotifyProgress();
 }
 bool IsRecordingThread() noexcept { return sched::Scheduler::IsRecordingThread(); }
+bool RunOnWanted() noexcept {
+	State* st = g_state.load(std::memory_order_acquire);
+	return st != nullptr && st->config.wait_ask && sched::Scheduler::IsRecordingThread();
+}
 bool CanGoOn(uint64_t* progress) {
 	State* st = g_state.load(std::memory_order_acquire);
 	return st != nullptr && st->sched->CanGoOn(progress);

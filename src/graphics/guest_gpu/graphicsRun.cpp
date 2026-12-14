@@ -1,4 +1,5 @@
 #if defined(KEEL_GPU)
+#include "keel/cp.h"            // KEEL_CP_WAIT_ASK: psm's run-on question goes to the Keel scheduler
 #include "keel/cp/shadow_tap.h" // KEEL_CP=2: the live shadow tap (src/keel/cp/shadow_kyty.cpp)
 #include "keel/threads.h"
 #endif
@@ -893,6 +894,12 @@ bool GuestGpu::CanGoOn(uint64_t& progress) {
 }
 
 bool Psm::QueuesCanGoOn(uint64_t& progress) {
+#if defined(KEEL_GPU)
+	// KEEL_CP_WAIT_ASK (keeldrain 12-14): the Keel CP's recorder asks (Kyty's GPU thread does not run then); off: as before (false).
+	if (Keel::Cp::RunOnWanted()) {
+		return Keel::Cp::CanGoOn(&progress);
+	}
+#endif
 	return g_gpu_thread && g_gpu_state != nullptr && g_gpu_state->CanGoOn(progress);
 }
 #endif

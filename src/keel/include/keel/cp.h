@@ -99,6 +99,7 @@ void     NotifyPresent();                                     // a present happe
 void     NotifyProgress();                                    // something a blocked queue may wait for changed
 bool     IsRecordingThread() noexcept;
 bool     CanGoOn(uint64_t* progress);                         // psm's run-on question
+bool     RunOnWanted() noexcept;                              // KEEL_CP_WAIT_ASK: psm's run-on asks CanGoOn (the recorder thread only)
 
 // Driver state that AGC functions write and the CP reads (keel-agc's hand-over list, design 2.4)
 void     SetRegisterDefaultsVersion(uint32_t v);
