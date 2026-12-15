@@ -2,6 +2,8 @@
 // KEEL_CP_ASK_CACHE invalidation contract (race-free validity, link/reset/submission/queue/indirect/standalone-write invalidation), synthetic, no GPU.
 // psm-src: src/keel/cp/back.cpp
 // psm-src: src/keel/cp/stats.cpp
+// psm-src: src/keel/cp/waits.cpp
+// psm-src: src/keel/cp/labels.cpp
 #include "keel/cp/back.h"
 #include "psm_test.h"
 
