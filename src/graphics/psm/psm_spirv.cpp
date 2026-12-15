@@ -1784,27 +1784,86 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 		pos = end + 1;
 	}
 	struct Read {
-		size_t      line = 0, indent = 0;
-		std::string name, base, tail; // tail: ", <table>, <fault buffer>);"
+		size_t      line = 0, next = 0;
+		std::string name;
 		uint32_t    offset = 0;
+	};
+	struct Run {
+		size_t      indent = 0;
+		std::string base, tail; // tail: ", <table>, <fault buffer>);"
+		std::vector<std::string_view> inputs; // views into the original lines
+		bool uses(std::string_view id) const { return std::ranges::find(inputs, id) != inputs.end(); }
 	};
 	const auto identifier = [](std::string_view s) {
 		return !s.empty() && !std::isdigit(static_cast<unsigned char>(s.front())) && std::ranges::all_of(s, WordChar);
 	};
+	// One operand before the offset. Keep its spelling for comparison and emission.
+	// Parse only pure integer expressions: no arbitrary calls, memory references,
+	// comma operators or side effects, even inside the outer parentheses.
+	const auto parse_base = [&](std::string_view s, Run& run) {
+		if (identifier(s)) {
+			run.inputs.push_back(s);
+			return true;
+		}
+		if (!s.starts_with('(') || !s.ends_with(')')) return false;
+		s = s.substr(1, s.size() - 2);
+		const auto take = [&](std::string_view token) {
+			if (!s.starts_with(token)) return false;
+			s.remove_prefix(token.size());
+			return true;
+		};
+		bool compound = false;
+		const auto expression = [&](auto& self, unsigned depth) -> bool {
+			if (depth > 32) return false;
+			for (;;) {
+				if (take("uint2(")) {
+					compound = true;
+					if (!self(self, depth + 1) || !take(", ") || !self(self, depth + 1) || !take(")")) return false;
+				} else if (take("as_type<ulong>(") || take("ulong(") || take("uint(")) {
+					compound = true;
+					if (!self(self, depth + 1) || !take(")")) return false;
+				} else if (take("(")) {
+					if (!self(self, depth + 1) || !take(")")) return false;
+				} else {
+					size_t n = 0;
+					while (n < s.size() && WordChar(s[n])) n++;
+					auto word = s.substr(0, n);
+					if (identifier(word)) {
+						run.inputs.push_back(word);
+					} else {
+						if (word.ends_with("ul")) word.remove_suffix(2);
+						else if (word.ends_with('u')) word.remove_suffix(1);
+						if (word.empty() || word.find_first_not_of("0123456789") != std::string_view::npos) return false;
+					}
+					s.remove_prefix(n);
+				}
+				if (!take(" + ") && !take(" & ") && !take(" | ") && !take(" ^ ") && !take(" - ") &&
+				    !take(" * ") && !take(" << ") && !take(" >> ")) return true;
+				compound = true;
+			}
+		};
+		return expression(expression, 0) && s.empty() && compound && !run.inputs.empty();
+	};
 	// Accept only a direct scalar load into a new local. A cast alone could also make
 	// a writable pointer, and a call taking the address could retain it.
-	const auto load_address = [&](std::string_view body) -> std::string_view {
+	struct Load {
+		std::string_view type, name, address;
+	};
+	const auto parse_load = [&](std::string_view body) -> Load {
 		if (body.starts_with("const ")) body.remove_prefix(6);
 		const auto type = body.substr(0, body.find(' '));
 		if (type != "uint" && type != "int" && type != "float" && type != "ulong") return {};
 		const auto eq = body.find(" = ");
-		if (eq == std::string_view::npos || eq <= type.size() || !identifier(body.substr(type.size() + 1, eq - type.size() - 1))) return {};
+		if (eq == std::string_view::npos || eq <= type.size()) return {};
+		const auto name = body.substr(type.size() + 1, eq - type.size() - 1);
+		if (!identifier(name)) return {};
 		auto rhs = body.substr(eq + 3);
 		if (!rhs.ends_with(';')) return {};
 		rhs.remove_suffix(1);
 		if (rhs.starts_with("(*") && rhs.ends_with(')')) rhs = rhs.substr(1, rhs.size() - 2);
 		if (rhs.starts_with('*')) {
 			rhs.remove_prefix(1);
+			if (rhs.starts_with('(') && rhs.ends_with(')')) rhs = rhs.substr(1, rhs.size() - 2);
 		} else if (rhs.ends_with("[0]") || rhs.ends_with("[0u]")) {
 			rhs = rhs.substr(0, rhs.rfind('['));
 		} else {
@@ -1818,23 +1877,21 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 		rhs.remove_prefix(type.size());
 		if (!rhs.starts_with("*>(")) return {};
 		const auto address = rhs.substr(3, rhs.size() - 4);
-		return identifier(address) ? address : std::string_view();
+		return identifier(address) ? Load{type, name, address} : Load{};
 	};
 	// Count whole tokens across the original shader, including uses after the run.
-	// The declaration must be the only occurrence other than recognized load operands.
+	// Only the declaration, recognized loads and an optional matched guard may use the address.
 	struct Uses {
 		size_t mentions = 0, loads = 0;
 	};
 	std::unordered_map<std::string_view, Uses> uses;
-	std::vector<bool> is_load(lines.size());
+	std::vector<Load> loads(lines.size());
 	for (size_t i = 0; i < lines.size(); i++) {
 		const std::string_view line = lines[i];
 		const auto first = line.find_first_not_of(' ');
 		if (first == std::string_view::npos) continue;
-		if (const auto address = load_address(line.substr(first)); !address.empty()) {
-			is_load[i] = true;
-			uses[address].loads++;
-		}
+		loads[i] = parse_load(line.substr(first));
+		if (!loads[i].address.empty()) uses[loads[i].address].loads++;
 		for (size_t at = first; at < line.size();) {
 			if (!WordChar(line[at])) {
 				at++;
@@ -1845,53 +1902,100 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 			uses[line.substr(start, at - start)].mentions++;
 		}
 	}
+	// Consume the whole guard or none of it, including on the last lookup.
+	// The only assignments allowed are the emitter's copy/zero pair to a uint
+	// declared immediately before the if. No writes to existing locals or memory.
+	const auto guard = [&](const Run& run, Read& r, size_t count) {
+		size_t i = r.next;
+		const auto at = [&](size_t indent) -> std::string_view {
+			if (i >= lines.size() || lines[i].find_first_not_of(' ') != indent) return {};
+			return std::string_view(lines[i]).substr(indent);
+		};
+		const auto take = [&](std::string_view body, size_t indent) {
+			if (at(indent) != body) return false;
+			i++;
+			return true;
+		};
+		const auto pad = run.indent, inner = pad + 4;
+		std::string result;
+		const auto decl = at(pad);
+		if (decl.starts_with("uint ") && decl.ends_with(';')) {
+			result = decl.substr(5, decl.size() - 6);
+			if (!identifier(result) || run.uses(result) || count != 1) return false;
+			i++;
+		}
+		if (!take("if (" + r.name + " != 0ul)", pad) || !take("{", pad)) return false;
+		// All the address's loads must be inside this block.
+		for (size_t n = 0; n < count; n++) {
+			if (at(inner).empty()) return false;
+			const auto& load = loads[i++];
+			if (load.address != r.name || run.uses(load.name)) return false;
+			if (!result.empty()) {
+				if (load.type != "uint" || load.name == result || !take(result + " = " + std::string(load.name) + ";", inner)) return false;
+			}
+		}
+		if (!take("}", pad)) return false;
+		if (!result.empty()) {
+			if (!take("else", pad) || !take("{", pad) || !take(result + " = 0u;", inner) || !take("}", pad)) return false;
+		} else if (at(pad).starts_with("else")) {
+			return false;
+		}
+		r.next = i;
+		return true;
+	};
 	// "ulong _1 = get_bda_pointer(base + 8ul, <table>, <fault buffer>);"
-	const auto parse = [&](size_t i, Read& r) {
+	const auto parse = [&](size_t i, Run& run, Read& r) {
 		const std::string_view line = lines[i];
-		r.indent = line.find_first_not_of(' ');
-		if (r.indent == std::string_view::npos || !line.substr(r.indent).starts_with("ulong ") || !line.ends_with(");")) return false;
-		const auto at = line.find(call, r.indent + 6), end = line.find(table);
+		const auto indent = line.find_first_not_of(' ');
+		if (indent == std::string_view::npos || !line.substr(indent).starts_with("ulong ") || !line.ends_with(");")) return false;
+		const auto at = line.find(call, indent + 6), end = line.find(table);
 		if (at == std::string_view::npos || end == std::string_view::npos || end <= at + call.size()) return false;
-		const auto name = line.substr(r.indent + 6, at - r.indent - 6);
+		const auto name = line.substr(indent + 6, at - indent - 6);
 		if (!identifier(name)) return false;
 		const auto& use = uses.at(name);
-		if (use.loads == 0 || use.mentions != use.loads + 1) return false;
+		if (use.loads == 0) return false;
 
 		const auto expr = line.substr(at + call.size(), end - at - call.size());
-		const auto plus = expr.find(" + ");
-		if (plus == std::string_view::npos || !identifier(expr.substr(0, plus)) || !expr.ends_with("ul")) return false;
+		const auto plus = expr.rfind(" + ");
+		if (plus == std::string_view::npos || !expr.ends_with("ul")) return false;
 		const auto digits = expr.substr(plus + 3, expr.size() - plus - 5);
 		if (digits.empty() || digits.size() > 5 || (digits.size() > 1 && digits.front() == '0') ||
 		    digits.find_first_not_of("0123456789") != std::string_view::npos) return false;
 
-		// The repeated tail must not hide another expression or a second statement.
-		auto fault = line.substr(end + table.size(), line.size() - end - table.size() - 2);
-		if (fault.starts_with("(*") && fault.ends_with(')')) fault = fault.substr(2, fault.size() - 3);
-		constexpr std::string_view set = "spvDescriptorSet0.";
-		if (fault.starts_with(set)) fault.remove_prefix(set.size());
-		if (!identifier(fault)) return false;
+		const auto base = expr.substr(0, plus), tail = line.substr(end);
+		if (run.base.empty()) {
+			if (!parse_base(base, run)) return false;
+			// The repeated tail must not hide another expression or a second statement.
+			auto fault = line.substr(end + table.size(), line.size() - end - table.size() - 2);
+			if (fault.starts_with("(*") && fault.ends_with(')')) fault = fault.substr(2, fault.size() - 3);
+			constexpr std::string_view set = "spvDescriptorSet0.";
+			if (fault.starts_with(set)) fault.remove_prefix(set.size());
+			else run.inputs.push_back(fault);
+			if (!identifier(fault)) return false;
+			run.inputs.push_back("spvDescriptorSet0");
+			run.indent = indent;
+			run.base   = base;
+			run.tail   = tail;
+		} else if (indent != run.indent || base != run.base || tail != run.tail) {
+			return false;
+		}
+		if (run.uses(name)) return false;
 
 		r.line   = i;
+		r.next   = i + 1;
 		r.name   = name;
-		r.tail   = line.substr(end);
-		r.base   = expr.substr(0, plus);
 		r.offset = 0;
 		for (char digit: digits) r.offset = r.offset * 10 + (digit - '0');
-		return true;
+		return use.mentions == use.loads + 1 || (use.mentions == use.loads + 2 && guard(run, r, use.loads));
 	};
-	// Only blank lines and known loads may separate lookups. Even a load must
-	// leave the base untouched (including declarations that shadow it).
-	const auto passes = [&](size_t i, const Read& first) {
+	// Outside a matched guard, only blanks and direct loads may separate lookups.
+	// Neither the declaration nor the cast may refer to a base operand.
+	const auto passes = [&](size_t i, const Run& run) {
 		const auto& line = lines[i];
 		const auto indent = line.find_first_not_of(' ');
 		if (indent == std::string::npos) return true;
-		if (indent != first.indent || !is_load[i]) return false;
-		const auto& base = first.base;
-		for (size_t at = 0; (at = line.find(base, at)) != std::string::npos; at += base.size()) {
-			const auto end = at + base.size();
-			if ((at == 0 || !WordChar(line[at - 1])) && (end == line.size() || !WordChar(line[end]))) return false;
-		}
-		return true;
+		const auto& load = loads[i];
+		return indent == run.indent && !load.address.empty() && !run.uses(load.name) && !run.uses(load.address);
 	};
 	// verify / strict: only reads of the entry point behind its budget's line (where MslLoopCount declares psm_pages_checked).
 	size_t from = 0;
@@ -1909,16 +2013,18 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 	std::unordered_map<size_t, std::vector<std::string>> before;
 	std::unordered_map<size_t, std::string>              changed;
 	for (size_t i = 0; i < lines.size(); i++) {
+		Run  run;
 		Read first;
-		if (i < from || changed.contains(i) || !parse(i, first)) continue;
+		if (i < from || changed.contains(i) || !parse(i, run, first)) continue;
 		std::vector<Read> reads {first};
-		for (size_t j = i + 1; j < lines.size(); j++) {
+		for (size_t j = first.next; j < lines.size() && !changed.contains(j);) {
 			Read next;
-			if (parse(j, next)) {
-				if (next.indent != first.indent || next.base != first.base || next.tail != first.tail || changed.contains(j)) break;
-				reads.push_back(next);
-			} else if (!passes(j, first)) {
-				break;
+			if (parse(j, run, next)) {
+				j = next.next;
+				reads.push_back(std::move(next));
+			} else {
+				if (!passes(j, run)) break;
+				j++;
 			}
 		}
 		uint32_t low = first.offset, high = first.offset;
@@ -1927,14 +2033,14 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 			high = std::max(high, r.offset);
 		}
 		if (reads.size() < MinReads || high - low >= PageBytes) continue;
-		const auto n = std::to_string(groups++), pad = std::string(first.indent, ' '), span = std::to_string(high - low);
+		const auto n = std::to_string(groups++), pad = std::string(run.indent, ' '), span = std::to_string(high - low);
 		before[i] = {
-		    pad + "const ulong psm_lo" + n + " = (" + first.base + ") + " + std::to_string(low) + "ul;",
-		    pad + "const ulong psm_first" + n + call + "psm_lo" + n + first.tail,
+		    pad + "const ulong psm_lo" + n + " = (" + run.base + ") + " + std::to_string(low) + "ul;",
+		    pad + "const ulong psm_first" + n + call + "psm_lo" + n + run.tail,
 		    pad + "ulong psm_last" + n + " = psm_first" + n + ";",
 		    pad + "if ((uint(psm_lo" + n + ") & 16383u) + " + span + "u > 16383u)",
 		    pad + "{",
-		    pad + "    const ulong psm_end" + n + call + "psm_lo" + n + " + " + span + "ul" + first.tail,
+		    pad + "    const ulong psm_end" + n + call + "psm_lo" + n + " + " + span + "ul" + run.tail,
 		    pad + "    psm_last" + n + " = psm_end" + n + " != 0ul ? psm_end" + n + " - " + span + "ul : 0ul;",
 		    pad + "}",
 		};
