@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Keel stall supervisor (keelstall design H1 + H7): turns a silent freeze into a named one.
 //
-//   KEEL_STALL_WATCH   0 off (default) | 1 watch, report and say (never changes guest execution) | 2 = 1 (+ give-ups of their own words)
+//   KEEL_STALL_WATCH   0 off | 1 watch, report and say (never changes guest execution; default) | 2 = 1 (+ give-ups of their own words)
 //   KEEL_STALL_WATCH_S seconds without a flip before the first verdict (default 8)
 //   KEEL_STALL_WORK_S  seconds without any build/prepare progress before a build wait is called stuck (default 30)
 //   KEEL_STALL_REPORT  path of the report (default: stall.txt beside the exit-reason file)

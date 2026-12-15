@@ -31,7 +31,7 @@ Settings SettingsFromEnvironment(const char* (*get)(const char*), const std::str
 	if (get == nullptr) get = &Getenv;
 	Settings s;
 	const char* level = get("KEEL_STALL_WATCH");
-	s.level           = level != nullptr && *level != 0 ? static_cast<int>(std::clamp<long>(std::strtol(level, nullptr, 10), 0, 2)) : 0;
+	s.level           = level != nullptr && *level != 0 ? static_cast<int>(std::clamp<long>(std::strtol(level, nullptr, 10), 0, 2)) : 1; // default 1 (v2.0): watch, report and say; 0 turns it off; 2 adds the give-ups
 	s.model.limit_ms  = EnvU(get, "KEEL_STALL_WATCH_S", 8, 1, 3600) * 1000;
 	s.model.work_ms   = EnvU(get, "KEEL_STALL_WORK_S", 30, 1, 3600) * 1000;
 	s.model.guest_ms  = std::max<uint64_t>(s.model.limit_ms, EnvU(get, "KEEL_STALL_GUEST_S", 30, 1, 3600) * 1000);

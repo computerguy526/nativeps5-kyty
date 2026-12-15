@@ -442,7 +442,7 @@ void Words() {
 		return it == e->end() ? nullptr : it->second.c_str();
 	};
 	auto s = SettingsFromEnvironment(get, "/x");
-	CHECK(s.level == 0);
+	CHECK(s.level == 1); // default on (v2.0)
 	CHECK(s.model.limit_ms == 8000 && s.model.work_ms == 30000);
 	CHECK(s.report == "/x/stall.txt");
 	env = {{"KEEL_STALL_WATCH", "1"}, {"KEEL_STALL_WATCH_S", "3"}, {"KEEL_STALL_WORK_S", "5"}, {"KEEL_STALL_REPORT", "/y/s.txt"}};
@@ -451,6 +451,12 @@ void Words() {
 	env = {{"KEEL_STALL_WATCH", "9"}, {"KEEL_STALL_WATCH_S", "0"}, {"KEEL_STALL_REPORT", "0"}};
 	s = SettingsFromEnvironment(get, "/x");
 	CHECK(s.level == 2 && s.model.limit_ms == 1000 && s.report.empty());
+	env = {{"KEEL_STALL_WATCH", "0"}};
+	s   = SettingsFromEnvironment(get, "/x");
+	CHECK(s.level == 0); // the opt-out stays
+	env = {{"KEEL_STALL_WATCH", ""}};
+	s   = SettingsFromEnvironment(get, "/x");
+	CHECK(s.level == 1);
 }
 
 // The monitor end to end on a fake clock: an orphan label wait, the report, the message; then a flip takes it away.

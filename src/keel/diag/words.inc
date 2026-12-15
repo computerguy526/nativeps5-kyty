@@ -21,7 +21,7 @@ KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
 KEEL_WORD(KEEL_CP_DRAW_STAGE, Bool, "0", "keel", "keel_cp: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread")
-KEEL_WORD(KEEL_STALL_WATCH, Int, "0", "keel", "stall supervisor (keel/stall.h): 0 off; 1 a registered wait older than KEEL_STALL_WATCH_S without a flip gets a named message and stall.txt (observes only); 2 = 1 + the give-ups of their own words")
+KEEL_WORD(KEEL_STALL_WATCH, Int, "1", "keel", "stall supervisor (keel/stall.h): 0 off; 1 (default) a registered wait older than KEEL_STALL_WATCH_S without a flip gets a named message and stall.txt (observes only); 2 = 1 + the give-ups of their own words")
 KEEL_WORD(KEEL_STALL_WATCH_S, Int, "8", "keel", "stall supervisor: seconds without a flip before the first verdict")
 KEEL_WORD(KEEL_STALL_WORK_S, Int, "30", "keel", "stall supervisor: seconds without any build or prepare progress before a build wait is called stuck")
 KEEL_WORD(KEEL_STALL_GUEST_S, Int, "30", "keel", "stall supervisor: seconds with no wait, no submission and no flip before a guest-side report (never a message)")
