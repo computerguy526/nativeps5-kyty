@@ -5,6 +5,7 @@
 // psm-src: src/graphics/psm/psm_shader.mm
 // psm-src: src/graphics/psm/psm_spirv.cpp
 // psm-src: src/graphics/psm/psm_pipeline.mm
+// psm-src: src/keel/diag/stall.cpp
 // psm-flags: -DXXH_INLINE_ALL -Wno-invalid-offsetof
 // psm-flags: -I/opt/homebrew/opt/spirv-cross/include
 // psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
@@ -22,6 +23,9 @@
 #include "psm_mesh_spv.inc"
 #include "psm_shader_spv.inc"
 #include "psm_test.h"
+#include "keel/stall_monitor.h"
+
+#include <thread>
 
 // psm_mesh_spv.inc (glslangValidator --target-env vulkan1.3 -Os -g0 --vn LargeMeshShader):
 //   #version 460
@@ -40,11 +44,13 @@
 //   }
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -162,6 +168,24 @@ static int Session() {
 	Cache::Open(dir);
 	InitShaders(g_device, dir);
 	InitPipelines(dir.c_str());
+	if (Has("stall")) { // the stall supervisor as the library starts it (psm_device.mm StartStallWatch), the prepare's progress as its work
+		Keel::Stall::Providers p;
+		p.sample = [](void*, Keel::Stall::Inputs& in) { in.work = Cache::PrepareProgressSignature(); };
+		p.say    = [](void*, const char* l1, const char* l2, const char*) {
+			if (l1 != nullptr) std::printf("STALL MESSAGE %s / %s\n", l1, l2);
+			std::fflush(stdout);
+		};
+		(void)Keel::Stall::StartFromEnvironment(p, dir);
+		// the player closes the window a while after the message: shutdown ends the injected hold, the first draw goes on
+		std::thread([] {
+			for (int i = 0; i < 400 && !Keel::Stall::TheMonitor().Said(); i++) usleep(50'000);
+			usleep(500'000);
+			std::printf("STALL SAID %d at %llu ms\n", Keel::Stall::TheMonitor().Said() ? 1 : 0,
+			            static_cast<unsigned long long>(Keel::Stall::TheMonitor().MessageMs()));
+			std::fflush(stdout);
+			Keel::Stall::StopWatch();
+		}).detach();
+	}
 	if (Has("list")) {
 		if (Has("slow-shader")) SetShaderFaultsForTest(1, 3000); // the first build fails and is tried again 3 s later
 		Cache::StartPrepare(PrepareKernel, ListOf(std::getenv("CR_LIST")), WarmKernel);
@@ -608,6 +632,43 @@ PSM_TEST(a_loader_that_hangs_does_not_hold_the_first_draw_forever) {
 	// 0: never given up
 	const auto off = RunSession(Dir("hang-d"), "list hold no-draw hang-load", {list, "NPS5_PSM_PREPARE_LOADER_STALL_S=0", "CR_LOAD_SLEEP_MS=2500"});
 	PSM_CHECK(off.text.find("nothing has progressed") == std::string::npos);
+}
+
+// The DRR load stall under the stall supervisor (permanent case): the list loader holds its token and does not come back
+// (NPS5_STALL_INJECT=prepare), the RC5 give-up is off: the first draw's wait is named (build-stuck at the prepare site, nothing
+// progresses) within KEEL_STALL_WORK_S, the report is written, and nothing else changes: when the hold ends, the list is built.
+// With the RC5 give-up sooner than the limit, the first draw goes on before any verdict (no message).
+PSM_TEST(a_loader_that_hangs_is_named_by_the_stall_watch) {
+	const auto a = Dir("stall-a"), b = Dir("stall-b"), c = Dir("stall-c");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list   = ListByScene(a);
+	const auto report = (b / "stall.txt").string();
+	const auto t0     = std::chrono::steady_clock::now();
+	const auto r      = RunSession(b, "list hold no-draw stall", {list, "NPS5_PSM_PREPARE_LOADER_STALL_S=0", "KEEL_STALL_WATCH=1", "KEEL_STALL_WATCH_S=2",
+	                                                         "KEEL_STALL_WORK_S=3", "NPS5_STALL_INJECT=prepare:0", "NPS5_STALL_INJECT_OK=1",
+	                                                         "KEEL_STALL_REPORT=" + report});
+	const auto wall   = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	PSM_CHECK(r.text.find("NPS5_STALL_INJECT prepare") != std::string::npos);
+	PSM_CHECK(r.text.find("STALL MESSAGE The game has stopped responding. / Waiting for the graphics driver's shader compiler.") != std::string::npos);
+	PSM_CHECK(r.text.find("verdict build-stuck") != std::string::npos);
+	const auto at = r.text.find("STALL SAID 1 at ");
+	PSM_CHECK(at != std::string::npos);
+	const auto ms = at != std::string::npos ? std::strtoull(r.text.c_str() + at + 16, nullptr, 10) : 0ull;
+	PSM_CHECK(ms >= 3000 && ms <= 5000); // KEEL_STALL_WORK_S + one poll (+ the start of the prepare)
+	std::printf("STALLCASE verdict=build-stuck site=prepare message_after_start_ms=%llu session_wall_s=%.1f\n", ms, wall);
+	std::ifstream      in(report);
+	std::ostringstream text;
+	text << in.rdbuf();
+	PSM_CHECK(text.str().find("verdict build-stuck") != std::string::npos);
+	PSM_CHECK(text.str().find("prepare") != std::string::npos);
+	PSM_CHECK(r.text.find("cache: prepared") != std::string::npos); // (the hold ended: the list is still built)
+	// the RC5 give-up acts first: no verdict, no message
+	const auto q = RunSession(c, "list hold no-draw stall", {list, "NPS5_PSM_PREPARE_LOADER_STALL_S=1", "KEEL_STALL_WATCH=1", "KEEL_STALL_WATCH_S=4",
+	                                                         "KEEL_STALL_WORK_S=4", "NPS5_STALL_INJECT=prepare:0", "NPS5_STALL_INJECT_OK=1",
+	                                                         "KEEL_STALL_REPORT=" + (c / "stall.txt").string()});
+	PSM_CHECK(q.text.find("nothing has progressed for 1 s") != std::string::npos);
+	PSM_CHECK(q.text.find("STALL MESSAGE") == std::string::npos);
+	PSM_CHECK(q.text.find("[keel-stall] verdict") == std::string::npos);
 }
 
 // A shader that was not ready in time (a slow or busy Mac) leaves its items unbuilt: the list is not marked as built, and the

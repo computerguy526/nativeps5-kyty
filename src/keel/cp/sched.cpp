@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Owner: part sched. See sched.h. Each function names the GuestGpu (graphicsRun.cpp) function it follows.
 #include "keel/cp/sched.h"
+#include "keel/stall.h"
 #include "keel/cp/stats.h"
 #include "keel/cp/waits.h"
 
@@ -175,6 +176,7 @@ void Scheduler::FrameEnd() {
 	if (!prefix_done()) {
 		m_stats.done_waits.fetch_add(1, std::memory_order_relaxed);
 		++m_done_waiters;
+		Stall::Scope waiting(Stall::Site::FrameDone, target);
 		while (!prefix_done()) {
 			const uint32_t obs = m_done_progress.BeginPark();
 			m_lock.Unlock();
@@ -382,6 +384,7 @@ void Scheduler::RecorderMain() {
 				}
 				if (q.front().fence_hold_ns != 0 && Now() - q.front().fence_hold_ns > m_cfg.fence_timeout_ns) {
 					m_stats.fence_timeouts.fetch_add(1, std::memory_order_relaxed);
+					Stall::NoteFenceTimeout();
 					if (tr != nullptr) [[unlikely]] {
 						waits::WaitTraceEntry e {};
 						e.q = q.front().queue_id; e.sub = q.front().sequence;
@@ -465,6 +468,7 @@ void Scheduler::RecorderMain() {
 					m_lock.Unlock();
 					{
 						SignpostScope sp(Sp::Wait, 3, 0);
+						Stall::Scope  parked(Stall::Site::Park, sleep_ns / 1000u);
 						(void)ParkWait(m_work.Word(), obs, stopping ? std::min<uint64_t>(sleep_ns, 10'000'000ull) : sleep_ns);
 					}
 					m_work.EndPark();

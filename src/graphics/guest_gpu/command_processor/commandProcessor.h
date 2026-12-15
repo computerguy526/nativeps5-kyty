@@ -359,6 +359,8 @@ private:
 	                              bool* pending) const;
 	// Resolver: the first failed evaluation of the current WAIT_REG_MEM (stats).
 	uint64_t m_decide_fail_ns    = 0;
+	int      m_stall_slot        = -1; // KEEL_STALL_WATCH: this queue's suspended WAIT_REG_MEM (keel/stall.h; psm builds)
+	uint64_t m_stall_addr        = 0;
 	uint32_t m_decide_fail_class = 0;
 	// Sequencer thread: a snapshot of the front registers for an op; its index.
 	[[nodiscard]] uint32_t TakeSnapshot();

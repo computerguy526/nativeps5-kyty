@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "keel/cp/flip.h"
+#include "keel/stall.h"
 
+#include <cstdio>
 #include <new>
 
 #include "keel/front_eop.h"
@@ -51,6 +53,12 @@ FlipResult Flip::SubmitFlipRequest(int handle, int index, int mode, int64_t arg)
 		r.status = FlipStatus::NoRenderer;
 		return r;
 	}
+	if (Stall::Inject::Take(Stall::Inject::Where::FlipSlot)) [[unlikely]] {
+		Stall::Scope stall(Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 1);
+		std::fprintf(stderr, "[keel-cp] NPS5_STALL_INJECT flipslot: the flip queue stays full, the slot wait does not come back (test)\n");
+		Stall::Inject::Hold();
+	}
+	Stall::LazyScope full; // the whole wait for a slot, all its retries
 	for (uint32_t tries = 0;; ++tries) {
 		uint64_t id  = 0;
 		const int rc = m_p->flip_submit(handle, index, mode, arg, &id);
@@ -74,6 +82,7 @@ FlipResult Flip::SubmitFlipRequest(int handle, int index, int mode, int64_t arg)
 		}
 		++r.queue_full_waits;
 		if (m_p->flip_wait_slot != nullptr) {
+			full.Note(Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 0);
 			m_p->flip_wait_slot(handle);
 		}
 	}

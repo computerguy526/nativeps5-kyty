@@ -1,4 +1,5 @@
 #include "graphics/psm/psm_shader.h"
+#include "keel/stall.h"
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
@@ -535,7 +536,8 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 		Build(own);
 	}
 	if (wait && module->state.load(std::memory_order_acquire) == ShaderState::Pending) {
-		std::unique_lock lock(s.mutex);
+		Keel::Stall::Scope stall(Keel::Stall::Site::Build, guest_key, 5);
+		std::unique_lock   lock(s.mutex);
 		s.done.wait(lock, [&] { return s.stop || module->state.load(std::memory_order_acquire) != ShaderState::Pending; });
 	}
 	return module;

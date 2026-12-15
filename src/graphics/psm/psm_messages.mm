@@ -41,6 +41,7 @@ struct State {
 	int32_t           trophy_grade = 0;
 	uint64_t          trophy_number = 0;
 	NSData*           trophy_png = nil;
+	std::string       stall[3]; // under mutex
 };
 State& S() {
 	static auto* state = new State;
@@ -170,7 +171,12 @@ void Tick() {
 			state.trophy_png = nil;
 		}
 	}
-	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0 || view.dialog[0][0] != 0;
+	{
+		std::scoped_lock lock(state.mutex);
+		for (int i = 0; i < 3; i++) std::snprintf(view.stall[i], sizeof(view.stall[i]), "%s", state.stall[i].c_str());
+	}
+	const bool any = view.toast_alpha > 0 || view.panel_lines != 0 || view.speed[0][0] != 0 || view.trophy[0][0] != 0 || view.dialog[0][0] != 0 ||
+	                 view.stall[0][0] != 0;
 	if (any || std::exchange(shown, any)) {
 		shown = any;
 		Show(over, view);
@@ -282,6 +288,15 @@ void Show(CALayer* root, const View& view) {
 		top          = box.position.y - 8 * f;
 		[root addSublayer:box];
 	}
+	if (view.stall[0][0] != 0) { // in the middle, above a system window's
+		auto* lines = [NSMutableArray arrayWithObject:Line(view.stall[0], 24 * f, NSColor.whiteColor)];
+		for (int i = 1; i < 3; i++) {
+			if (view.stall[i][0] != 0) [lines addObject:Line(view.stall[i], 16 * f, Colour(i == 1 ? SceneSkip::PanelKind::Off : SceneSkip::PanelKind::Heading))];
+		}
+		auto* box    = Box(lines, 20 * f, scale, 1.0f);
+		box.position = CGPointMake((size.width - box.bounds.size.width) / 2, (size.height - box.bounds.size.height) / 2 + 80 * f);
+		[root addSublayer:box];
+	}
 	if (view.dialog[0][0] != 0) { // in the middle
 		auto* box    = Box(@[ Line(view.dialog[0], 22 * f, NSColor.whiteColor), Line(view.dialog[1], 16 * f, Colour(SceneSkip::PanelKind::Heading)) ],
 		                   20 * f, scale, 1.0f);
@@ -306,6 +321,24 @@ static void Start() {
 		return true;
 	}();
 	(void)started;
+}
+
+void ShowStall(const char* line1, const char* line2, const char* line3) {
+	auto& state = S();
+	{
+		std::scoped_lock lock(state.mutex);
+		state.stall[0] = line1 != nullptr ? line1 : "";
+		state.stall[1] = line1 != nullptr && line2 != nullptr ? line2 : "";
+		state.stall[2] = line1 != nullptr && line3 != nullptr ? line3 : "";
+	}
+	Start(); // (the timer runs on the main queue: the window is live while the game and the GPU wait)
+}
+
+bool StallText(char (&out)[3][128]) {
+	auto&            state = S();
+	std::scoped_lock lock(state.mutex);
+	for (int i = 0; i < 3; i++) std::snprintf(out[i], sizeof(out[i]), "%s", state.stall[i].c_str());
+	return out[0][0] != 0;
 }
 
 void FrameEnd() {
