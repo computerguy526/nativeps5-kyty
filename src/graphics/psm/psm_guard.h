@@ -24,6 +24,8 @@
 // Env: NPS5_PSM_GUARD=0 (off; only in tests: psm_settings.h ApplySafety) · NPS5_PSM_GUARD_STOP_MS · NPS5_PSM_GUARD_EXIT_MS (over StallTable) ·
 //      NPS5_PSM_GUARD_MEM_PCT · NPS5_PSM_GUARD_DIR (deny list + report; default NPS5_PSM_CACHE_DIR
 //      or $HOME/.nps5/psm) · NPS5_PSM_GUARD_WORK (units a command buffer, default 4e9)
+//      NPS5_PSM_GUARD_BLAME=oldest|strike (default off = today) · NPS5_PSM_GUARD_VERSION (learned entry version tag) ·
+//      NPS5_PSM_GUARD_DENY_TTL_S (learned entry expiry in seconds, default 2592000 = 30d, 0 = none)
 //      NPS5_PSM_GUARD_INJECT=fault:<n>|victim:<n> (box tests only): the n-th frame buffer is reported as failed
 
 #include <cstddef>
@@ -70,6 +72,8 @@ void               ResetWork() noexcept;
 void NoteShader(uint64_t guest_hash) noexcept;
 // Built-in + NPS5_PSM_SHADER_DENY is psm_shader's; this is the learned list only.
 [[nodiscard]] bool Denied(uint64_t guest_hash) noexcept;
+// Lib/translator version tag written to learned deny entries (entries from other versions are ignored).
+void SetVersionTag(const char* tag) noexcept;
 [[nodiscard]] bool MemoryOk() noexcept;
 
 // How long nothing may come back from the GPU before the guard stops and leaves, by the GPU's family (MTLGPUFamilyApple<n>).
@@ -131,6 +135,9 @@ int      NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* de
 uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept;
 // The GPU's family, from the next ResetForTest on (0: not known).
 void     SetFamilyForTest(int family) noexcept;
+// Override wall-clock seconds for learned entry expiry (0: use real time()).
+void     SetWallTimeForTest(int64_t now_s) noexcept;
+[[nodiscard]] uint32_t StrikesForTest(uint64_t guest_hash) noexcept;
 void     ResetForTest(const char* dir) noexcept;
 
 #ifdef __OBJC__
