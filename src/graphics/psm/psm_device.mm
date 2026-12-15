@@ -24,6 +24,7 @@
 #include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_level_start.h"
 #include <dlfcn.h>
+#include <functional>
 #include "graphics/psm/psm_present_order.h"
 #include "graphics/psm/psm_early.h"
 #include "graphics/psm/psm_flightrec.h"
@@ -1199,8 +1200,35 @@ void EndDispatch() { EndComputeBlit(); }
 
 id<MTLRenderCommandEncoder> RenderEncoder() noexcept { return g.render; }
 
+// NPS5_PSM_CS_WHY=1 (diagnostic, off): who opens the compute encoders, by the function that called ComputeEncoder; the top
+// ones are logged every 10,000 encoders.
+static void NoteComputeCaller(void* from) {
+	static std::unordered_map<void*, uint64_t> counts;
+	static uint64_t                            total = 0;
+	counts[from]++;
+	if (++total % 10000 != 0) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, void*>> top;
+	for (const auto& [at, n]: counts) {
+		top.push_back({n, at});
+	}
+	std::ranges::sort(top, std::greater<>());
+	std::string line;
+	for (size_t i = 0; i < top.size() && i < 8; i++) {
+		Dl_info info {};
+		const bool known = dladdr(top[i].second, &info) != 0 && info.dli_sname != nullptr;
+		line += " " + std::to_string(top[i].first) + "x " + (known ? info.dli_sname : "?") + "+" +
+		        std::to_string(known ? static_cast<char*>(top[i].second) - static_cast<char*>(info.dli_saddr) : 0);
+	}
+	PSM_LOG("cs-why (%llu encoders):%s", static_cast<unsigned long long>(total), line.c_str());
+	counts.clear();
+}
+
 id<MTLComputeCommandEncoder> ComputeEncoder() {
 	CheckOwner("ComputeEncoder");
+	static const bool why = EnvBool("NPS5_PSM_CS_WHY", false);
+	void* const       from = why ? __builtin_return_address(0) : nullptr;
 	const bool loose = Sync::TakeLoose();
 	if (g.compute != nil && Sync::KeepsCompute(loose)) {
 		return g.compute;
@@ -1221,6 +1249,9 @@ id<MTLComputeCommandEncoder> ComputeEncoder() {
 		                                             (unsigned long long)g.presents];
 	}
 	g_counters.compute_encoders.fetch_add(1, std::memory_order_relaxed);
+	if (why) [[unlikely]] {
+		NoteComputeCaller(from);
+	}
 	if (Fr::On()) {
 		static uint64_t fr_serial = 0;
 		Fr::Encoder(Fr::KindCompute, ++fr_serial, 0, 0, g.presents);
