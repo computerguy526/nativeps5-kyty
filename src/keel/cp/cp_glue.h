@@ -29,6 +29,8 @@ struct Front {
 	// Optional: the parser-thread stage (KYTY_CP_SEQ=1). null: the recorder parses directly.
 	sched::ParserFn parser     = nullptr;
 	void*           parser_ctx = nullptr;
+	// Optional (KEEL_CP_WAIT_TRACE=1): dump all queue heads and pending producer packets on ReportStuck.
+	void (*dump_stuck)(void* ctx, Runtime& rt, uint64_t wait_addr, uint32_t wait_size) = nullptr;
 };
 
 void SetFront(const Front* front) noexcept; // null: none

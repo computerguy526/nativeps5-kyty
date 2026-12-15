@@ -25,10 +25,14 @@ enum class Kind : uint8_t {
 };
 
 struct Entry {
-	LabelId  id = 0;
+	LabelId  id = 0; // strictly monotonic registration sequence (defines "newer" per overlapping address: a.id < b.id)
 	uint64_t address = 0, size = 0, tick = 0, value = 0;
 	Kind     kind = Kind::CpWrite;
 	bool     cp_visible = false, cp_waited = false, superseded = false;
+	uint8_t  superseded_mask = 0; // KEEL_CP_LABEL_ORDER: per-byte mask for size <= 8 covered by a newer completed label
+	// KEEL_CP_WAIT_TRACE: producer identity recorded at registration (UINT32_MAX / 0 when trace is off)
+	uint32_t producer_q = UINT32_MAX;
+	uint64_t producer_sub = 0, producer_packet = 0;
 };
 
 // What completing a label asks of the caller (the completion runner).
@@ -71,13 +75,26 @@ public:
 	// Completions that overtook an older overlapping pending label (should stay 0: write order per address).
 	[[nodiscard]] uint64_t OrderInversions() const noexcept { return m_inversions; }
 	[[nodiscard]] uint64_t Dropped() const noexcept { return m_dropped; }
+	// KEEL_CP_LABEL_ORDER (default off): when on, completing label B (registration sequence B.id) supersedes every
+	// overlapping byte of any older pending label A (A.id < B.id), so an older completion callback never overwrites a
+	// newer value while preserving EOP deferral, CP visibility of live bytes, notify_progress and interrupts.
+	void                   SetOrderWrites(bool on) noexcept { m_order_writes = on; }
+	[[nodiscard]] bool     OrderWrites() const noexcept { return m_order_writes; }
+	[[nodiscard]] uint64_t OrderSuppressed() const noexcept { return m_suppressed; }
+	// KEEL_CP_WAIT_TRACE: record producer metadata on a pending entry and expose pending entries for ReportStuck.
+	void SetProducer(LabelId id, uint32_t q, uint64_t sub, uint64_t packet) noexcept;
+	[[nodiscard]] const std::deque<Entry>& Entries() const noexcept { return m_entries; }
 
 private:
 	LabelId Add(const Entry& e);
 	std::deque<Entry> m_entries; // registration order
 	LabelId           m_next = 1;
-	uint64_t          m_inversions = 0, m_dropped = 0;
+	uint64_t          m_inversions = 0, m_dropped = 0, m_suppressed = 0;
+	bool              m_order_writes = false;
 };
+
+// KEEL_CP_LABEL_ORDER env parser (default off).
+[[nodiscard]] bool LabelOrderFromGetter(const char* (*get)(const char*)) noexcept;
 
 // ---- the word policy (psm_labels.h Policy, NPS5_PSM_LABELS) ----
 enum class Mode : uint8_t { Split, Auto };
@@ -129,7 +146,9 @@ struct StreamWrite {
 
 class Engine {
 public:
-	explicit Engine(Mode mode = Mode::Split, bool reset_now = false) : m_policy(mode, reset_now) {}
+	explicit Engine(Mode mode = Mode::Split, bool reset_now = false, bool order_writes = false) : m_policy(mode, reset_now) {
+		m_table.SetOrderWrites(order_writes);
+	}
 	Table&        table() { return m_table; }
 	const Table&  table() const { return m_table; }
 	Policy&       policy() { return m_policy; }

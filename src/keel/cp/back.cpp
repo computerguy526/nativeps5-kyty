@@ -11,6 +11,7 @@
 #include <memory>
 
 #include "keel/cp/bundle.h"
+#include "keel/cp/waits.h"
 
 namespace Keel::Cp::back {
 
@@ -32,6 +33,9 @@ struct DrawIndexedIndirectArgs { uint32_t index_count_per_instance, instance_cou
 
 uint32_t IndexSize(uint32_t type_and_size) noexcept { return type_and_size == 0 ? 2u : type_and_size == 1 ? 4u : 1u; }
 uint32_t IndexType(uint32_t type_and_size) noexcept { return type_and_size > 2 ? 0u : type_and_size; }
+uint8_t  EncodeFlushAnswer(FlushAnswer a) noexcept {
+	return a == FlushAnswer::Commit ? 1u : a == FlushAnswer::Hold ? 2u : 3u;
+}
 
 // Default ports -----------------------------------------------------------------------------------------------------------
 class NullLabels final : public LabelsPort {
@@ -266,6 +270,16 @@ FlushAnswer Back::SliceEnd() noexcept {
 	FlushAnswer    a;
 	{ stats::Timed t(stats::Tm::Ask); a = m_r->slice_end(idle); }
 	m_hold.OnAnswer(a, activity);
+	if (auto* tr = waits::ActiveWaitTrace()) [[unlikely]] {
+		const auto& ctx = waits::CurrentWaitTraceContext();
+		waits::WaitTraceEntry e {};
+		e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+		e.op = waits::WaitTraceOp::SliceEnd;
+		e.tick = OpenTick(); e.ask = idle ? 1u : 0u; e.answer = EncodeFlushAnswer(a);
+		e.held = m_hold.held ? 1u : 0u; e.carry = (m_carry && a != FlushAnswer::Commit) ? 1u : 0u;
+		e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+		tr->Record(e);
+	}
 	if (m_o.ask_cache) {
 		if (a == FlushAnswer::Hold && HasAskCacheSources()) {
 			m_ask_cache = {true, PassOpen(), activity, OpenTick(), GpuTick(), m_ask_op_seq};

@@ -2,6 +2,7 @@
 // Owner: part sched. See sched.h. Each function names the GuestGpu (graphicsRun.cpp) function it follows.
 #include "keel/cp/sched.h"
 #include "keel/cp/stats.h"
+#include "keel/cp/waits.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -358,17 +359,36 @@ void Scheduler::RecorderMain() {
 		} else {
 			int  selected  = -1;
 			bool fence_held = false;
+			auto* tr = waits::ActiveWaitTrace();
+			const uint64_t oldest_now = (tr != nullptr && !m_in_flight.empty()) ? m_in_flight.front() : 0;
 			for (uint32_t offset = 0; offset < kQueueCount; offset++) {
 				const uint32_t id = (m_next_queue + offset) % kQueueCount;
 				auto&          q  = m_queues[id];
 				if (q.empty() || q.front().blocked) continue;
 				if (!FencePassedLocked(q.front())) {
-					if (q.front().fence_hold_ns == 0) q.front().fence_hold_ns = Now();
+					const bool first_hold = q.front().fence_hold_ns == 0;
+					if (first_hold) q.front().fence_hold_ns = Now();
+					if (tr != nullptr && first_hold) [[unlikely]] {
+						waits::WaitTraceEntry e {};
+						e.q = q.front().queue_id; e.sub = q.front().sequence;
+						e.op = waits::WaitTraceOp::FenceHold;
+						e.addr = q.front().addr; e.frame_fence = q.front().frame_fence;
+						e.oldest_inflight = oldest_now;
+						tr->Record(e);
+					}
 					fence_held = true;
 					continue;
 				}
 				if (q.front().fence_hold_ns != 0 && Now() - q.front().fence_hold_ns > m_cfg.fence_timeout_ns) {
 					m_stats.fence_timeouts.fetch_add(1, std::memory_order_relaxed);
+					if (tr != nullptr) [[unlikely]] {
+						waits::WaitTraceEntry e {};
+						e.q = q.front().queue_id; e.sub = q.front().sequence;
+						e.op = waits::WaitTraceOp::FenceTimeout;
+						e.addr = q.front().addr; e.frame_fence = q.front().frame_fence;
+						e.oldest_inflight = oldest_now;
+						tr->Record(e);
+					}
 					if (!m_fence_logged.exchange(true)) {
 						std::fprintf(stderr, "keel cp: frame fence: queue %u waited over 2 s for the previous frame; running it anyway\n", id);
 					}
@@ -378,9 +398,23 @@ void Scheduler::RecorderMain() {
 			}
 			if (fence_held && selected >= 0) m_stats.fence_holds.fetch_add(1, std::memory_order_relaxed);
 			if (selected < 0 && m_exec.flush_held != nullptr && m_exec.flush_held(m_exec.ctx)) { // what every queue waits for may be held
+				if (tr != nullptr) [[unlikely]] {
+					waits::WaitTraceEntry e {};
+					e.op = waits::WaitTraceOp::SchedReleaseHeld;
+					e.held = 1; e.carry = (m_exec.carry_pending != nullptr && m_exec.carry_pending(m_exec.ctx)) ? 1u : 0u;
+					e.oldest_inflight = oldest_now;
+					tr->Record(e);
+				}
 				m_lock.Unlock(); m_exec.release_held(m_exec.ctx); m_lock.Lock(); m_lock.Unlock(); continue;
 			}
 			if (selected < 0 && m_exec.carry_pending != nullptr && m_exec.carry_pending(m_exec.ctx)) {
+				if (tr != nullptr) [[unlikely]] {
+					waits::WaitTraceEntry e {};
+					e.op = waits::WaitTraceOp::SchedFlushCarry;
+					e.held = 0; e.carry = 1;
+					e.oldest_inflight = oldest_now;
+					tr->Record(e);
+				}
 				m_lock.Unlock(); m_exec.flush_carry(m_exec.ctx); continue;
 			}
 			if (selected < 0) {
@@ -436,6 +470,13 @@ void Scheduler::RecorderMain() {
 			m_next_queue   = (static_cast<uint32_t>(selected) + 1) % kQueueCount;
 			m_processing   = true;
 			has_submission = true;
+			if (tr != nullptr) [[unlikely]] {
+				m_active_sub = submission;
+				m_has_active = true;
+				auto& ctx = waits::CurrentWaitTraceContext();
+				ctx.q = submission.queue_id; ctx.sub = submission.sequence; ctx.packet = 0;
+				ctx.frame_fence = submission.frame_fence; ctx.oldest_inflight = oldest_now;
+			}
 		}
 		m_lock.Unlock();
 
@@ -473,6 +514,7 @@ void Scheduler::RecorderMain() {
 		}
 		bool wake_done = false;
 		m_lock.Lock();
+		if (m_has_active) m_has_active = false;
 		if (!complete) {
 			submission.started = true;
 			if (r.end == SliceEnd::Yielded) {
@@ -515,6 +557,54 @@ int Scheduler::FormatStats(char* out, int size) const {
 	    (unsigned long long)m_stats.slice_blocked.load(), (unsigned long long)m_stats.slice_yield.load(), (unsigned long long)m_stats.fence_holds.load(),
 	    (unsigned long long)m_stats.service_cmds.load(), (unsigned long long)m_stats.done_waits.load(),
 	    (unsigned long long)m_stats.progress_wakeups.load(), (unsigned long long)m_stats.abandoned.load());
+}
+
+size_t Scheduler::SnapshotQueueHeads(QueueHeadSnapshot* out, size_t max_out, uint64_t* oldest_inflight) {
+	LockGuard g(m_lock);
+	if (oldest_inflight != nullptr) *oldest_inflight = m_in_flight.empty() ? 0 : m_in_flight.front();
+	if (out == nullptr || max_out == 0) return 0;
+	size_t n = 0;
+	for (uint32_t qi = 0; qi < kQueueCount && n < max_out; ++qi) {
+		const bool active_here = m_has_active && m_active_sub.queue == qi;
+		const auto& q = m_queues[qi];
+		if (!active_here && q.empty()) continue;
+		QueueHeadSnapshot h {};
+		h.queue = qi;
+		if (active_here) {
+			h.queue_id    = m_active_sub.queue_id;
+			h.depth       = static_cast<uint32_t>(q.size() + 1u);
+			h.sequence    = m_active_sub.sequence;
+			h.addr        = m_active_sub.addr;
+			h.dwords      = m_active_sub.dwords;
+			h.frame_fence = m_active_sub.frame_fence;
+			h.started     = true;
+			h.blocked     = m_active_sub.blocked;
+			h.active      = true;
+			if (!q.empty()) {
+				h.next_sequence = q.front().sequence;
+				h.next_addr     = q.front().addr;
+				h.next_dwords   = q.front().dwords;
+			}
+		} else {
+			const auto& f = q.front();
+			h.queue_id    = f.queue_id;
+			h.depth       = static_cast<uint32_t>(q.size());
+			h.sequence    = f.sequence;
+			h.addr        = f.addr;
+			h.dwords      = f.dwords;
+			h.frame_fence = f.frame_fence;
+			h.started     = f.started;
+			h.blocked     = f.blocked;
+			h.active      = false;
+			if (q.size() > 1) {
+				h.next_sequence = q[1].sequence;
+				h.next_addr     = q[1].addr;
+				h.next_dwords   = q[1].dwords;
+			}
+		}
+		out[n++] = h;
+	}
+	return n;
 }
 
 int StubVersion() noexcept { return 1; }

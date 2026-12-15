@@ -23,12 +23,31 @@ bool HookDeferLabel(void* user, uint64_t dst, uint32_t value, bool interrupt) {
 	auto* u = static_cast<FlipUser*>(user);
 	const uint64_t tick = u->back->Rend()->current_tick != nullptr ? u->back->Rend()->current_tick() : 0;
 	labels::FlipLabel fl;
+	uint64_t inversions = 0;
+	auto* tr = waits::ActiveWaitTrace();
 	{
 		std::lock_guard<std::mutex> g(u->core->Mu());
 		fl = labels::DeferFlipLabel(u->core->Engine(), dst, value, interrupt, tick, true);
-		if (fl.deferred) u->core->RetireJournalLocked(dst, sizeof(uint32_t)); // as EngineCore::Write: the label is newer
+		if (fl.deferred) {
+			u->core->RetireJournalLocked(dst, sizeof(uint32_t)); // as EngineCore::Write: the label is newer
+			if (tr != nullptr) [[unlikely]] {
+				const auto& ctx = waits::CurrentWaitTraceContext();
+				u->core->Engine().table().SetProducer(fl.id, ctx.q, ctx.sub, ctx.packet);
+				inversions = u->core->Engine().table().OrderInversions();
+			}
+		}
 	}
 	if (!fl.deferred) return false;
+	if (tr != nullptr) [[unlikely]] {
+		const auto& ctx = waits::CurrentWaitTraceContext();
+		waits::WaitTraceEntry e {};
+		e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+		e.op = waits::WaitTraceOp::LabelReg;
+		e.addr = dst; e.value = value; e.label_id = fl.id; e.tick = tick;
+		e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+		e.inversions = inversions; e.aux = static_cast<uint8_t>(LabelSource::Flip);
+		tr->Record(e);
+	}
 	auto* a = new CompleteArg {u->core, fl.id, interrupt, u->back->EventId(), 0};
 	u->back->Rend()->defer_priority(&RunComplete, a, interrupt ? DeferKind::EopInterrupt : DeferKind::Generic);
 	return true;
@@ -48,16 +67,27 @@ FlipHooks MakeHooks(FlipUser* u, bool flip_hooks) {
 } // namespace
 
 EngineCore::EngineCore(Back& back, const CoreOptions& o)
-    : m_back(back), m_o(o), m_engine(o.labels_auto ? labels::Mode::Auto : labels::Mode::Split, o.label_reset), m_user {this, &back},
+    : m_back(back), m_o(o), m_engine(o.labels_auto ? labels::Mode::Auto : labels::Mode::Split, o.label_reset, o.label_order), m_user {this, &back},
       m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user, o.flip_hooks)) {}
 
 void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint32_t context) {
 	const Ports* p = m_back.Prt();
 	labels::Completion c;
+	uint32_t prod_q = UINT32_MAX;
+	uint64_t prod_sub = 0, prod_pkt = 0, entry_tick = 0, inversions = 0;
+	auto*    tr = waits::ActiveWaitTrace();
 	{
 		// The guest write is inside the lock: a wait on the recorder thread sees the label pending or the word written, never
 		// neither. p->write is a store through the alias, it does not wait for the GPU.
 		std::lock_guard<std::mutex> g(m_mu);
+		if (tr != nullptr) [[unlikely]] {
+			if (const auto* en = m_engine.table().Find(id)) {
+				prod_q     = en->producer_q;
+				prod_sub   = en->producer_sub;
+				prod_pkt   = en->producer_packet;
+				entry_tick = en->tick;
+			}
+		}
 		c = m_engine.table().Complete(id);
 		if (c.found) NoteEvent('c', c.address, static_cast<uint32_t>(c.size), c.value, 0);
 		if (c.found && c.write_guest && c.size != 0) {
@@ -66,7 +96,18 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 			// No journal Forget here: Write retired the values older than this label; a value journaled since (a later
 			// GPU-timeline WRITE_DATA over the word) is newer than the label and stays the answer.
 		}
+		if (tr != nullptr) [[unlikely]] inversions = m_engine.table().OrderInversions();
 		m_completions.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (tr != nullptr && c.found) [[unlikely]] {
+		waits::WaitTraceEntry e {};
+		e.q = prod_q; e.sub = prod_sub; e.packet = prod_pkt;
+		e.op = waits::WaitTraceOp::LabelComplete;
+		e.addr = c.address; e.value = c.value; e.label_id = id; e.tick = entry_tick;
+		e.write_guest = c.write_guest ? 1u : 0u;
+		e.inversions  = inversions;
+		e.aux         = static_cast<uint8_t>(c.kind);
+		tr->Record(e);
 	}
 	if (c.found && c.wake && p->wake_address != nullptr) p->wake_address(c.address);
 	if (c.notify_progress && m_o.notify_progress != nullptr) m_o.notify_progress();
@@ -76,14 +117,34 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 bool EngineCore::Write(Back& b, const LabelWrite& w) {
 	const Renderer* r = b.Rend();
 	labels::LabelId id = 0;
+	uint64_t        inversions = 0;
+	auto*           tr = waits::ActiveWaitTrace();
 	{
 		std::lock_guard<std::mutex> g(m_mu);
 		if (w.source == LabelSource::WriteData) id = m_engine.OnBehind(w.dst, w.bytes, w.tick, w.value);
 		else id = m_engine.OnEndOfPipe(w.dst, w.bytes, w.tick, w.value);
 		// A journal value under a label is final no longer: while the label is pending the overlay answers waits, once it
 		// completed the word in memory is the label's (a journal hit would keep a WAIT_REG_MEM on the old value forever).
-		if (id != 0) RetireJournalLocked(w.dst, w.bytes);
+		if (id != 0) {
+			RetireJournalLocked(w.dst, w.bytes);
+			if (tr != nullptr) [[unlikely]] {
+				const auto& ctx = waits::CurrentWaitTraceContext();
+				m_engine.table().SetProducer(id, ctx.q, ctx.sub, ctx.packet);
+			}
+		}
+		if (tr != nullptr) [[unlikely]] inversions = m_engine.table().OrderInversions();
 		NoteEvent(id == 0 ? 'x' : (w.source == LabelSource::WriteData ? 'w' : 'e'), w.dst, w.bytes, w.value, w.tick);
+	}
+	if (tr != nullptr) [[unlikely]] {
+		const auto& ctx = waits::CurrentWaitTraceContext();
+		waits::WaitTraceEntry e {};
+		e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+		e.op = waits::WaitTraceOp::LabelReg;
+		e.addr = w.dst; e.value = w.value; e.label_id = id; e.tick = w.tick;
+		e.held = b.HeldFlushPending() ? 1u : 0u; e.carry = b.CarryPending() ? 1u : 0u;
+		e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+		e.inversions = inversions; e.aux = static_cast<uint8_t>(w.source);
+		tr->Record(e);
 	}
 	if (id == 0) return false;
 	stats::Global().Add(stats::Ctr::Labels);
@@ -134,11 +195,31 @@ void EngineCore::AddTimeline(Back& b, uint64_t addr, uint32_t size, uint64_t val
 	const Renderer* r = b.Rend();
 	const uint64_t  tick = r->current_tick != nullptr ? r->current_tick() : 0;
 	labels::LabelId id = 0;
+	uint64_t        inversions = 0;
+	auto*           tr = waits::ActiveWaitTrace();
 	{
 		std::lock_guard<std::mutex> g(m_mu);
 		if (drop_visible) m_engine.OnCpWrite(addr, size);
 		id = m_engine.OnTimelineFill(addr, size, tick, value);
+		if (tr != nullptr) [[unlikely]] {
+			if (id != 0) {
+				const auto& ctx = waits::CurrentWaitTraceContext();
+				m_engine.table().SetProducer(id, ctx.q, ctx.sub, ctx.packet);
+			}
+			inversions = m_engine.table().OrderInversions();
+		}
 		NoteEvent('T', addr, size, value, tick);
+	}
+	if (tr != nullptr) [[unlikely]] {
+		const auto& ctx = waits::CurrentWaitTraceContext();
+		waits::WaitTraceEntry e {};
+		e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+		e.op = waits::WaitTraceOp::LabelReg;
+		e.addr = addr; e.value = value; e.label_id = id; e.tick = tick;
+		e.held = b.HeldFlushPending() ? 1u : 0u; e.carry = b.CarryPending() ? 1u : 0u;
+		e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+		e.inversions = inversions; e.aux = static_cast<uint8_t>(labels::Kind::Timeline);
+		tr->Record(e);
 	}
 	stats::Global().Add(stats::Ctr::LabelTimeline);
 	if (id == 0) return;
@@ -204,6 +285,8 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 	in.current_tick = b.Rend()->current_tick != nullptr ? b.Rend()->current_tick() : 0;
 	waits::WaitEval ev;
 	Result r;
+	auto*  tr = waits::ActiveWaitTrace();
+	uint64_t inversions = 0;
 	// The word is read outside the lock (the read may settle GPU work). A label that completed between the read and the
 	// evaluation left the table and its value is in memory, not in what was read: evaluate again (bounded; a failed wait is
 	// retried by the scheduler anyway).
@@ -212,10 +295,23 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 		ReadValue(b, op.addr, in.size, &in.memory, m_o.wait_now); // KEEL_CP_WAIT_NOW: no settle, the wait is asked again
 		std::lock_guard<std::mutex> g(m_mu);
 		ev = waits::EvalWaitRegMem(m_engine.table(), in);
+		if (tr != nullptr) [[unlikely]] inversions = m_engine.table().OrderInversions();
 		if (ev.passed) {
 			for (auto& st: m_stuck) if (st.addr == op.addr) st = StuckSlot {};
 			m_engine.table().NoteWaited(op.addr, in.size);
 			if (stats::TimingOn()) NoteSuspension(op.addr, 0, true);
+			if (tr != nullptr) [[unlikely]] {
+				ClearTraceWaitFail(op.addr);
+				const auto& ctx = waits::CurrentWaitTraceContext();
+				waits::WaitTraceEntry e {};
+				e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+				e.op = waits::WaitTraceOp::WaitPass;
+				e.addr = op.addr; e.value = ev.value; e.ref = op.ref; e.tick = in.current_tick;
+				e.held = b.HeldFlushPending() ? 1u : 0u; e.carry = b.CarryPending() ? 1u : 0u;
+				e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+				e.inversions = inversions;
+				tr->Record(e);
+			}
 			return r;
 		}
 		if (Completions() == gen || attempt >= 3) break;
@@ -234,7 +330,8 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 	// KEEL_CP_WAIT_ASK: a wait on a label of the open tick or on a word the GPU owes commits nothing here; its slice ends with the
 	// slice rule's question (Kyty: a blocked slice reaches CommandScheduler::Flush, no commit at the wait; psm holds inside a pass, and
 	// sched releases a held recording before it parks with every queue waiting).
-	if (m_o.wait_ask && (label_flush || owed)) {
+	const bool ask_requested = m_o.wait_ask && (label_flush || owed);
+	if (ask_requested) {
 		stats::Global().Add(stats::Ctr::WaitAsks);
 		b.RequestAsk();
 		ev.flush = false;
@@ -245,6 +342,19 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 	if (ev.flush) {
 		stats::Global().Add(label_flush ? stats::Ctr::FlushForcedWaitLabel : stats::Ctr::FlushForcedOwed);
 		b.MaybeFlush(FlushCause::Other, true);
+	}
+	if (tr != nullptr) [[unlikely]] {
+		const auto& ctx = waits::CurrentWaitTraceContext();
+		waits::WaitTraceEntry e {};
+		e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+		e.op = waits::WaitTraceOp::WaitFail;
+		e.addr = op.addr; e.value = ev.value; e.ref = op.ref;
+		e.tick = ev.label_tick != 0 ? ev.label_tick : in.current_tick;
+		e.owed = owed ? 1u : 0u; e.ask = ask_requested ? 1u : 0u;
+		e.held = b.HeldFlushPending() ? 1u : 0u; e.carry = b.CarryPending() ? 1u : 0u;
+		e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+		e.inversions = inversions;
+		if (ShouldTraceWaitFail(e)) tr->Record(e);
 	}
 	ReportStuck(b, op, in, ev);
 	r.suspended = true;
@@ -267,6 +377,30 @@ void EngineCore::NoteSuspension(uint64_t addr, int cls, bool passed) {
 	for (auto& s : m_susp) if (s.cls == 0) { s.addr = addr; s.cls = cls; s.since = stats::NowNs(); return; }
 }
 
+bool EngineCore::ShouldTraceWaitFail(const waits::WaitTraceEntry& e) noexcept {
+	WaitTraceLast* free_slot = nullptr;
+	for (auto& s : m_last_wait_fail) {
+		if (s.valid && s.q == e.q && s.addr == e.addr) {
+			if (s.sub == e.sub && s.packet == e.packet && s.value == e.value && s.ref == e.ref && s.tick == e.tick &&
+			    s.owed == e.owed && s.ask == e.ask && s.held == e.held && s.carry == e.carry && s.inversions == e.inversions) {
+				return false; // unchanged retry: preserve pre-hang producer trace in the ring
+			}
+			s = {e.q, e.sub, e.packet, e.addr, e.value, e.ref, e.tick, e.inversions, e.owed, e.ask, e.held, e.carry, true};
+			return true;
+		}
+		if (!s.valid && free_slot == nullptr) free_slot = &s;
+	}
+	WaitTraceLast& dst = free_slot != nullptr ? *free_slot : m_last_wait_fail[0];
+	dst = {e.q, e.sub, e.packet, e.addr, e.value, e.ref, e.tick, e.inversions, e.owed, e.ask, e.held, e.carry, true};
+	return true;
+}
+
+void EngineCore::ClearTraceWaitFail(uint64_t addr) noexcept {
+	for (auto& s : m_last_wait_fail) {
+		if (s.valid && s.addr == addr) s.valid = false;
+	}
+}
+
 void EngineCore::NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick) {
 	m_events[m_event_count++ % 256] = LabelEvent {kind, static_cast<uint8_t>(bytes > 255 ? 255 : bytes), addr, value, tick};
 }
@@ -285,20 +419,53 @@ void EngineCore::ReportStuck(Back& b, const WaitRegMemOp& op, const waits::WaitI
 	}
 	if (slot->said || m_stuck_reports >= 8 || now - slot->since_ns < 2'000'000'000ull) return;
 	slot->said = true; ++m_stuck_reports;
-	std::lock_guard<std::mutex> g(m_mu);
-	const Renderer* r = b.Rend();
-	std::fprintf(stderr, "[keel-cp] wait stuck 2 s: WAIT_REG_MEM%d addr 0x%" PRIx64 " func %u ref 0x%" PRIx64 " mask 0x%" PRIx64 ": memory 0x%" PRIx64
-	             ", seen by the cp 0x%" PRIx64 "%s, newest pending label tick %" PRIu64 ", open tick %" PRIu64 ", gpu tick %" PRIu64 ", flush asked %d, journal %d\n",
-	             in.size * 8, op.addr, op.func, static_cast<uint64_t>(op.ref), static_cast<uint64_t>(op.mask), in.memory, ev.value, ev.overlay ? " (label overlay)" : "",
-	             ev.label_tick, in.current_tick, r != nullptr && r->known_gpu_tick != nullptr ? r->known_gpu_tick() : 0, ev.flush ? 1 : 0, m_o.journal ? 1 : 0);
-	const uint64_t n = m_event_count < 256 ? m_event_count : 256;
-	for (uint64_t i = 0; i < n; i++) {
-		const LabelEvent& e = m_events[(m_event_count - n + i) % 256];
-		const bool hit = e.addr < op.addr + in.size && op.addr < e.addr + (e.bytes != 0 ? e.bytes : 1);
-		if (!hit && i + 12 < n) continue; // every event on the word, and the last 12 of any
-		std::fprintf(stderr, "[keel-cp] wait stuck:   %s%c addr 0x%" PRIx64 "+%u value 0x%" PRIx64 " tick %" PRIu64 "\n", hit ? "* " : "  ", e.kind, e.addr, e.bytes, e.value, e.tick);
+	const bool do_trace = m_o.wait_trace || waits::WaitTraceEnabled();
+	{
+		std::lock_guard<std::mutex> g(m_mu);
+		const Renderer* r = b.Rend();
+		std::fprintf(stderr, "[keel-cp] wait stuck 2 s: WAIT_REG_MEM%d addr 0x%" PRIx64 " func %u ref 0x%" PRIx64 " mask 0x%" PRIx64 ": memory 0x%" PRIx64
+		             ", seen by the cp 0x%" PRIx64 "%s, newest pending label tick %" PRIu64 ", open tick %" PRIu64 ", gpu tick %" PRIu64 ", flush asked %d, journal %d\n",
+		             in.size * 8, op.addr, op.func, static_cast<uint64_t>(op.ref), static_cast<uint64_t>(op.mask), in.memory, ev.value, ev.overlay ? " (label overlay)" : "",
+		             ev.label_tick, in.current_tick, r != nullptr && r->known_gpu_tick != nullptr ? r->known_gpu_tick() : 0, ev.flush ? 1 : 0, m_o.journal ? 1 : 0);
+		const uint64_t n = m_event_count < 256 ? m_event_count : 256;
+		for (uint64_t i = 0; i < n; i++) {
+			const LabelEvent& e = m_events[(m_event_count - n + i) % 256];
+			const bool hit = e.addr < op.addr + in.size && op.addr < e.addr + (e.bytes != 0 ? e.bytes : 1);
+			if (!hit && i + 12 < n) continue; // every event on the word, and the last 12 of any
+			std::fprintf(stderr, "[keel-cp] wait stuck:   %s%c addr 0x%" PRIx64 "+%u value 0x%" PRIx64 " tick %" PRIu64 "\n", hit ? "* " : "  ", e.kind, e.addr, e.bytes, e.value, e.tick);
+		}
+		std::fprintf(stderr, "[keel-cp] wait stuck:   (kinds: e end-of-pipe label, w write-data label, x label write not deferred, c label completed, p cp write, d visible labels dropped, t gpu-timeline write; * = on the waited word; %" PRIu64 " events in all)\n", m_event_count);
+		if (do_trace) [[unlikely]] {
+			const auto& entries = m_engine.table().Entries();
+			std::fprintf(stderr, "[keel-cp] wait trace: pending labels=%zu inversions=%" PRIu64 " suppressed=%" PRIu64 " order=%d\n",
+			             entries.size(), m_engine.table().OrderInversions(), m_engine.table().OrderSuppressed(),
+			             m_engine.table().OrderWrites() ? 1 : 0);
+			for (const auto& pe : entries) {
+				const bool hit = pe.address < op.addr + in.size && op.addr < pe.address + (pe.size != 0 ? pe.size : 1);
+				std::fprintf(stderr, "[keel-cp] wait trace:   %slid=%" PRIu64 " kind=%u addr=0x%" PRIx64 "+%" PRIu64 " val=0x%" PRIx64
+				             " tick=%" PRIu64 " vis=%d sup=%d mask=0x%x prod_q=0x%x prod_sub=%" PRIu64 " prod_pkt=%" PRIu64 "\n",
+				             hit ? "* " : "  ", pe.id, static_cast<unsigned>(pe.kind), pe.address, pe.size, pe.value, pe.tick,
+				             pe.cp_visible ? 1 : 0, pe.superseded ? 1 : 0, static_cast<unsigned>(pe.superseded_mask),
+				             pe.producer_q, pe.producer_sub, pe.producer_packet);
+			}
+			if (auto* tr = waits::ActiveWaitTrace()) {
+				std::vector<waits::WaitTraceEntry> snap(256);
+				const size_t cnt = tr->Snapshot(snap.data(), snap.size());
+				std::fprintf(stderr, "[keel-cp] wait trace: ring %zu/%zu (total %" PRIu64 ")\n", cnt, tr->Capacity(), tr->TotalRecorded());
+				char line[320];
+				for (size_t i = 0; i < cnt; ++i) {
+					const auto& te = snap[i];
+					const bool  hit = te.addr != 0 && te.addr < op.addr + in.size && op.addr < te.addr + 8u;
+					if (!hit && i + 32 < cnt) continue;
+					(void)waits::FormatWaitTraceEntry(te, line, sizeof(line));
+					std::fprintf(stderr, "[keel-cp] wait trace:   %s%s\n", hit ? "* " : "  ", line);
+				}
+			}
+		}
 	}
-	std::fprintf(stderr, "[keel-cp] wait stuck:   (kinds: e end-of-pipe label, w write-data label, x label write not deferred, c label completed, p cp write, d visible labels dropped, t gpu-timeline write; * = on the waited word; %" PRIu64 " events in all)\n", m_event_count);
+	if (do_trace && m_o.dump_stuck != nullptr) [[unlikely]] {
+		m_o.dump_stuck(m_o.dump_stuck_ctx, op.addr, in.size);
+	}
 }
 
 Result EngineCore::Predication(Back& b, const PredicationOp& op) {

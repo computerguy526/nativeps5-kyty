@@ -30,6 +30,8 @@ void SetGuestBias(uint64_t bias) noexcept;
 sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt);
 // Tests: drop the per-queue fronts and the in-flight submission states (a new Runtime starts clean).
 void ResetFrontGlue();
+// KEEL_CP_WAIT_TRACE: dump all queue heads and pending producer/wait packets from active + queued submissions.
+void DumpQueueHeadsAndProducers(sched::Scheduler* sched, uint64_t wait_addr, uint32_t wait_size) noexcept;
 } // namespace Keel::Cp
 
 #endif

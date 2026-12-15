@@ -129,6 +129,23 @@ struct Stats { // relaxed counters, any thread may read
 	    abandoned {0}, post_inline {0}, bad_queue {0}, idle_waits {0}, frame_done_waits {0};
 };
 
+// Snapshot of one non-empty queue head (and next queued submission if any) for KEEL_CP_WAIT_TRACE ReportStuck dump.
+struct QueueHeadSnapshot {
+	uint32_t queue = 0;
+	uint32_t queue_id = 0;
+	uint32_t depth = 0;
+	uint64_t sequence = 0;
+	uint64_t addr = 0;
+	uint32_t dwords = 0;
+	uint64_t frame_fence = 0;
+	bool     started = false;
+	bool     blocked = false;
+	bool     active = false;
+	uint64_t next_sequence = 0;
+	uint64_t next_addr = 0;
+	uint32_t next_dwords = 0;
+};
+
 // The pure rule: does a front started at admission with `frame_fence` pass? `oldest` = smallest in-flight sequence (0: none).
 [[nodiscard]] constexpr bool FenceOpen(uint64_t frame_fence, bool started, uint64_t oldest_in_flight, bool timed_out) noexcept {
 	return frame_fence == 0 || started || oldest_in_flight == 0 || oldest_in_flight > frame_fence || timed_out;
@@ -170,6 +187,8 @@ public:
 	[[nodiscard]] Stats& GetStats() noexcept { return m_stats; }
 	[[nodiscard]] const Config& GetConfig() const noexcept { return m_cfg; }
 	int FormatStats(char* out, int size) const;
+	// KEEL_CP_WAIT_TRACE: snapshot all non-empty queue heads (including the active executing submission).
+	size_t SnapshotQueueHeads(QueueHeadSnapshot* out, size_t max_out, uint64_t* oldest_inflight = nullptr);
 
 private:
 	struct Sync { std::atomic<uint32_t> state {0}; };
@@ -207,6 +226,8 @@ private:
 	uint32_t m_submission_count = 0;                           // (L)
 	uint64_t m_progress      = 0;                              // recorder writes, CanGoOn reads (recorder)
 	bool     m_processing = false, m_accepting = true, m_stopping = false; // (L)
+	Submission m_active_sub {};                                            // (L) valid when m_has_active (KEEL_CP_WAIT_TRACE)
+	bool       m_has_active = false;                                       // (L)
 	std::atomic<bool> m_has_blocked {false};
 	std::atomic<uint64_t> m_notify_epoch {0}; // NotifyProgress calls: a slice that saw one arrive while it ran is retried, not parked
 	bool     m_graphics_done = true;                           // (submit lock)

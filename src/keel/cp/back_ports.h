@@ -27,7 +27,11 @@ struct CoreOptions {
 	bool flip_hooks = true;
 	bool wait_ask = false;          // KEEL_CP_WAIT_ASK: a failed wait on an open-tick label / owed word asks at the slice end (Back::RequestAsk), no forced commit
 	bool wait_now = false;          // KEEL_CP_WAIT_NOW: WAIT_REG_MEM reads the word without settling GPU work (Kyty ReadGuestNow)         // KEEL_CP_FLIP_HOOKS: Ports::after_flip at every flip's frame boundary
+	bool label_order = false;       // KEEL_CP_LABEL_ORDER: deferred label writes to the same address apply in registration order
+	bool wait_trace = false;        // KEEL_CP_WAIT_TRACE: bounded wait/producer trace ring + full stuck dump
 	void (*notify_progress)() = nullptr; // sched's NotifyProgress: a label completed, a suspended queue may run
+	void (*dump_stuck)(void* ctx, uint64_t wait_addr, uint32_t wait_size) = nullptr; // KEEL_CP_WAIT_TRACE: dump queue heads + pending producers
+	void* dump_stuck_ctx = nullptr;
 };
 
 // Threads: the ports are called on the CP's recorder thread; Complete runs on the renderer's completion runner (another thread
@@ -83,9 +87,18 @@ private:
 	struct SuspSlot { uint64_t addr = 0; int cls = 0; uint64_t since = 0; };
 	SuspSlot m_susp[16] {};
 	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; };
+	struct WaitTraceLast {
+		uint32_t q = UINT32_MAX;
+		uint64_t sub = 0, packet = 0, addr = 0, value = 0, ref = 0, tick = 0, inversions = 0;
+		uint8_t  owed = 0, ask = 0, held = 0, carry = 0;
+		bool     valid = false;
+	};
+	bool            ShouldTraceWaitFail(const waits::WaitTraceEntry& e) noexcept;
+	void            ClearTraceWaitFail(uint64_t addr) noexcept;
 	LabelEvent      m_events[256] {};
 	uint64_t        m_event_count = 0;
 	StuckSlot       m_stuck[8] {};   // one per waited word (several queues wait at once)
+	WaitTraceLast   m_last_wait_fail[8] {};
 	uint64_t        m_stuck_reports = 0;
 	Back&           m_back;
 	CoreOptions     m_o;

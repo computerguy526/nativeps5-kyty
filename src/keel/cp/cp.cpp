@@ -5,7 +5,9 @@
 #include "keel/cp.h"
 
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -16,6 +18,7 @@
 #include "keel/cp/leadctl.h"
 #include "keel/cp/sched.h"
 #include "keel/cp/stats.h"
+#include "keel/cp/waits.h"
 
 namespace Keel::Cp {
 namespace {
@@ -93,6 +96,24 @@ void BeforePick(void* ctx) {
 	auto* st = static_cast<State*>(ctx);
 	if (st->renderer->drain_draws != nullptr) { stats::Timed t(stats::Tm::Drain); st->renderer->drain_draws(); }
 }
+void DumpStuckThunk(void* ctx, uint64_t wait_addr, uint32_t wait_size) {
+	auto* st = static_cast<State*>(ctx);
+	if (g_front != nullptr && g_front->dump_stuck != nullptr) {
+		g_front->dump_stuck(g_front->ctx, st->runtime, wait_addr, wait_size);
+		return;
+	}
+	if (st->sched == nullptr) return;
+	sched::QueueHeadSnapshot heads[sched::kQueueCount] {};
+	uint64_t oldest = 0;
+	const size_t n = st->sched->SnapshotQueueHeads(heads, sched::kQueueCount, &oldest);
+	std::fprintf(stderr, "[keel-cp] wait trace: queue heads=%zu oldest_inflight=%" PRIu64 "\n", n, oldest);
+	for (size_t i = 0; i < n; ++i) {
+		const auto& h = heads[i];
+		std::fprintf(stderr, "[keel-cp] wait trace:   q 0x%x sub %" PRIu64 " depth %u active %d started %d blocked %d fence %" PRIu64
+		             " addr 0x%" PRIx64 " dw %u\n",
+		             h.queue_id, h.sequence, h.depth, h.active ? 1 : 0, h.started ? 1 : 0, h.blocked ? 1 : 0, h.frame_fence, h.addr, h.dwords);
+	}
+}
 
 } // namespace
 
@@ -134,6 +155,14 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	stats::EnableTiming(c.stats); // keeldrain diagnostics: recorder wall split in the KEEL_CP_STATS line (no effect on behaviour)
 	co.predication_clean = c.pred_clean;
 	co.labels_auto = c.labels_auto; co.label_reset = c.label_reset;
+	co.label_order = labels::LabelOrderFromGetter([](const char* n) -> const char* { return std::getenv(n); });
+	const bool wait_trace = waits::WaitTraceFromGetter([](const char* n) -> const char* { return std::getenv(n); });
+	waits::EnableWaitTrace(wait_trace);
+	co.wait_trace = wait_trace;
+	if (wait_trace) {
+		co.dump_stuck     = &DumpStuckThunk;
+		co.dump_stuck_ctx = st.get();
+	}
 	st->core = std::make_unique<back::EngineCore>(*st->back, co);
 	st->back->SetDeps(st->core->AsDeps());
 
@@ -155,6 +184,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 void Shutdown() {
 	State* st = g_state.exchange(nullptr);
 	if (st == nullptr) return;
+	waits::EnableWaitTrace(false);
 	st->sched->Stop();
 	if (st->renderer != nullptr && st->renderer->disconnect != nullptr) st->renderer->disconnect();
 	// Not freed: label completions, deferred writes and EOP interrupts the renderer still holds (defer_priority) point at Back,

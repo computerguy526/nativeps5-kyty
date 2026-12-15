@@ -3,6 +3,8 @@
 // psm_flush.h AskFlush rules. No GPU.
 // psm-src: src/keel/cp/back.cpp
 // psm-src: src/keel/cp/stats.cpp
+// psm-src: src/keel/cp/waits.cpp
+// psm-src: src/keel/cp/labels.cpp
 #include "graphics/psm/psm_flush.h"
 #include "keel/cp/back.h"
 #include "psm_test.h"

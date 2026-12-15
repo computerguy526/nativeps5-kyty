@@ -4,6 +4,7 @@
 // emits them (the recorder parses directly: cfg.cp_seq / the parser thread is a later stage; the ring form uses the same Front).
 #include "keel/cp/front_glue.h"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #if defined(__APPLE__)
@@ -54,6 +55,32 @@ public:
 			env.regs = &regs;
 		}
 		env.async_queue = async_queue; env.other_queue_runnable = other_runnable; env.event_id = event_id;
+		if (auto* tr = waits::ActiveWaitTrace()) [[unlikely]] {
+			const OpKind k = h.kind;
+			if (k == OpKind::EndOfPipe || k == OpKind::ReleaseMem || k == OpKind::WriteData || k == OpKind::DmaData ||
+			    k == OpKind::Flip || k == OpKind::WaitFlipDone || k == OpKind::MemSemaphore) {
+				const auto& ctx = waits::CurrentWaitTraceContext();
+				waits::WaitTraceEntry e {};
+				e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+				e.op = waits::WaitTraceOp::Step;
+				e.aux = static_cast<uint8_t>(k);
+				e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+				e.held = back->HeldFlushPending() ? 1u : 0u; e.carry = back->CarryPending() ? 1u : 0u;
+				if (k == OpKind::EndOfPipe) { const auto& op = v.As<EndOfPipeOp>(); e.addr = op.dst; e.value = op.value; }
+				else if (k == OpKind::ReleaseMem) {
+					const auto& op = v.As<ReleaseMemOp>();
+					e.addr = op.body[2] | (static_cast<uint64_t>(op.body[3]) << 32u);
+					e.value = op.body[4] | (static_cast<uint64_t>(op.body[5]) << 32u);
+				} else if (k == OpKind::WriteData) {
+					const auto& op = v.As<WriteDataOp>();
+					e.addr = op.dst;
+					if (data != nullptr && op.dw_num != 0) std::memcpy(&e.value, data, op.dw_num >= 2 ? 8u : 4u);
+				} else if (k == OpKind::DmaData) { const auto& op = v.As<DmaDataOp>(); e.addr = op.dst; e.value = op.src; }
+				else if (k == OpKind::Flip) { const auto& op = v.As<FlipOp>(); e.addr = op.dst; e.value = op.value; }
+				else if (k == OpKind::MemSemaphore) { const auto& op = v.As<MemSemaphoreOp>(); e.addr = op.counter_addr; e.value = op.signal; }
+				tr->Record(e);
+			}
+		}
 		const back::Outcome o = back->Execute(v, env);
 		if (IsLockstep(h.kind)) { lockstep_pending = true; lockstep_kind = h.kind; lockstep_result = o.result; }
 		if (o.yield_slice) yield = true;
@@ -121,6 +148,9 @@ FrontConfig MakeConfig(const glue::Runtime& rt) {
 }
 
 sched::SliceResult Slice(void*, sched::Submission& s, glue::Runtime& rt) { return RunFrontSlice(s, rt); }
+void DumpStuck(void*, glue::Runtime& rt, uint64_t wait_addr, uint32_t wait_size) {
+	DumpQueueHeadsAndProducers(rt.sched, wait_addr, wait_size);
+}
 
 // ---- shadow FrontRef: Keel's front as the reference of a Kyty stream (KEEL_CP=2) ----
 class KeelFrontRef final : public shadow::FrontRef {
@@ -254,7 +284,12 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 	q.sink.yield = false; q.sink.lockstep_pending = false;
 	bool blocked = false, yielded = false;
 	uint64_t packets_before = ss.exec.packets;
+	const bool trace = waits::WaitTraceEnabled();
 	while (!ss.exec.Done()) {
+		if (trace) [[unlikely]] {
+			auto& ctx = waits::CurrentWaitTraceContext();
+			ctx.q = s.queue_id; ctx.sub = s.sequence; ctx.packet = ss.exec.packets; ctx.frame_fence = s.frame_fence;
+		}
 		const bool ok = q.front.Step(ss.exec);
 		if (ss.exec.exit_requested) { // KEEL_CP_BAD_PACKET=exit / too many bad buffers: end the submission, the owner reports it
 			std::fprintf(stderr, "[keel-cp] %s: bad packets, submission %llu ended\n", decode::kBadExitName, (unsigned long long)s.sequence);
@@ -267,6 +302,17 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 				if (q.sink.lockstep_result.suspended) { blocked = true; break; } // the packet is parsed (and its op emitted) again at the retry
 				q.front.Answer(q.sink.lockstep_kind, q.sink.lockstep_result.value);
 				continue;
+			}
+			if (trace && ss.exec.packets != packets_before) [[unlikely]] {
+				if (auto* tr = waits::ActiveWaitTrace()) {
+					const auto& ctx = waits::CurrentWaitTraceContext();
+					waits::WaitTraceEntry e {};
+					e.q = ctx.q; e.sub = ctx.sub; e.packet = ctx.packet;
+					e.op = waits::WaitTraceOp::Step;
+					e.frame_fence = ctx.frame_fence; e.oldest_inflight = ctx.oldest_inflight;
+					e.held = back.HeldFlushPending() ? 1u : 0u; e.carry = back.CarryPending() ? 1u : 0u;
+					tr->Record(e);
+				}
 			}
 			blocked = true; // a front-only wait (constant-engine counters, REWIND)
 			break;
@@ -309,10 +355,66 @@ sched::SliceResult RunFrontSlice(sched::Submission& s, glue::Runtime& rt) {
 	return result;
 }
 
+void DumpQueueHeadsAndProducers(sched::Scheduler* sched, uint64_t wait_addr, uint32_t wait_size) noexcept {
+	if (sched == nullptr) return;
+	sched::QueueHeadSnapshot heads[sched::kQueueCount] {};
+	uint64_t oldest = 0;
+	const size_t n = sched->SnapshotQueueHeads(heads, sched::kQueueCount, &oldest);
+	std::fprintf(stderr, "[keel-cp] wait trace: queue heads=%zu oldest_inflight=%" PRIu64 "\n", n, oldest);
+	auto dump_span = [&](const char* tag, const uint32_t* words, size_t dwords) {
+		if (words == nullptr || dwords == 0) return;
+		waits::PendingPacket pkts[16] {};
+		const size_t np = waits::ScanPendingProducers(words, dwords, pkts, 16, 256);
+		for (size_t i = 0; i < np; ++i) {
+			const auto& p = pkts[i];
+			const uint64_t psz = p.size != 0 ? p.size : 4u;
+			const bool hit = p.addr != 0 && p.addr < wait_addr + wait_size && wait_addr < p.addr + psz;
+			std::fprintf(stderr, "[keel-cp] wait trace:     %s%s %s +dw %u addr 0x%" PRIx64 "+%u val/ref 0x%" PRIx64 " func %u\n",
+			             hit ? "* " : "  ", tag, waits::PendingPacketKindName(p.kind), p.offset_dw, p.addr, p.size, p.value, p.func);
+		}
+	};
+	for (size_t i = 0; i < n; ++i) {
+		const auto& h = heads[i];
+		const auto it = g_glue.subs.find(h.sequence);
+		uint64_t cur_pkt = 0;
+		uint32_t cur_off = 0;
+		size_t   cur_sz  = 0;
+		size_t   cur_dep = 0;
+		if (it != g_glue.subs.end() && !it->second.exec.stack.empty()) {
+			cur_pkt = it->second.exec.packets;
+			cur_dep = it->second.exec.stack.size();
+			cur_off = it->second.exec.stack.back().offset_dw;
+			cur_sz  = it->second.exec.stack.back().commands.size();
+		}
+		std::fprintf(stderr, "[keel-cp] wait trace:   q 0x%x sub %" PRIu64 " depth %u active %d started %d blocked %d fence %" PRIu64
+		             " addr 0x%" PRIx64 " dw %u pkt %" PRIu64 " stack %zu off %u/%zu\n",
+		             h.queue_id, h.sequence, h.depth, h.active ? 1 : 0, h.started ? 1 : 0, h.blocked ? 1 : 0, h.frame_fence,
+		             h.addr, h.dwords, cur_pkt, cur_dep, cur_off, cur_sz);
+		if (it != g_glue.subs.end() && !it->second.exec.stack.empty()) {
+			const auto& stack = it->second.exec.stack;
+			for (size_t f = stack.size(); f > 0; --f) {
+				const Cursor& cur = stack[f - 1];
+				if (cur.offset_dw < cur.commands.size()) {
+					dump_span(f == stack.size() ? "cur" : "caller", cur.commands.data() + cur.offset_dw,
+					          cur.commands.size() - cur.offset_dw);
+				}
+			}
+		} else if (h.addr != 0 && h.dwords != 0) {
+			dump_span("head", HostWords(h.addr), h.dwords);
+		}
+		if (h.depth > 1 && h.next_addr != 0 && h.next_dwords != 0) {
+			std::fprintf(stderr, "[keel-cp] wait trace:     next sub %" PRIu64 " addr 0x%" PRIx64 " dw %u\n",
+			             h.next_sequence, h.next_addr, h.next_dwords);
+			dump_span("next", HostWords(h.next_addr), h.next_dwords);
+		}
+	}
+}
+
 void RegisterFront(RegsHasher hasher) {
 	if (hasher != nullptr) g_hasher = hasher;
 	static glue::Front front;
 	front.run_slice = &Slice;
+	front.dump_stuck = &DumpStuck;
 	glue::SetFront(&front);
 	shadow::SetFrontRefFactory(&MakeFrontRef);
 }
