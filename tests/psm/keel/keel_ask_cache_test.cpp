@@ -120,8 +120,8 @@ Keel::Renderer MakeRenderer() {
 	return r;
 }
 
-Keel::Ports MakePorts() {
-	Keel::Ports p {};
+Ports MakePorts() {
+	Ports p {};
 	p.copy_out      = [](uint64_t, void* dst, uint64_t sz) { std::memset(dst, 0, sz); return true; };
 	p.write         = [](uint64_t, const void*, uint64_t) { return true; };
 	p.interrupt     = [](int, uint32_t) {};
