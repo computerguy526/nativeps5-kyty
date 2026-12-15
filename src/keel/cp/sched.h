@@ -93,6 +93,9 @@ struct Config {
 	uint64_t blocked_spin_ns    = 50'000;      // KYTY_CP_BLOCKED_SPIN_US
 	uint64_t fence_timeout_ns   = 2'000'000'000; // a front held this long runs anyway (logged once, never fatal)
 	uint64_t sync_spin_ns       = 0;           // KYTY_SYNC_COMMAND_SPIN_US
+	bool     fence_trip         = false;       // KEEL_CP_FENCE_TRIP: fence_trip_count timeouts within fence_trip_window_ns turn the frame fence off
+	uint32_t fence_trip_count   = 3;
+	uint64_t fence_trip_window_ns = 10'000'000'000;
 	uint64_t blocked_wait_ms    = 1000;        // sleep when every queue waits and the spin is over (100 with wakeups off)
 	uint64_t blocked_wait_us    = 0;           // nonzero (KEEL_CP_WAKE_PARITY: 1000): the same sleep in MICROseconds as Kyty's WaitFor(1000), wakeups off: a tenth (Kyty 100 us); 0 = blocked_wait_ms
 	uint64_t shutdown_grace_ns  = 2'000'000'000; // Stop(): queues that make no progress for this long are abandoned
@@ -125,7 +128,7 @@ private:
 
 struct Stats { // relaxed counters, any thread may read
 	std::atomic<uint64_t> submitted {0}, completed {0}, slices {0}, slice_blocked {0}, slice_yield {0}, fence_holds {0},
-	    fence_timeouts {0}, service_cmds {0}, done_waits {0}, blocked_spins {0}, blocked_sleeps {0}, progress_wakeups {0},
+	    fence_timeouts {0}, fence_trips {0}, service_cmds {0}, done_waits {0}, blocked_spins {0}, blocked_sleeps {0}, progress_wakeups {0},
 	    abandoned {0}, post_inline {0}, bad_queue {0}, idle_waits {0}, frame_done_waits {0};
 };
 
@@ -234,6 +237,9 @@ private:
 	std::atomic<int> m_done_num {0};
 	bool     m_stopped = false;
 	std::atomic<bool> m_fence_logged {false};
+	std::atomic<bool> m_fence_tripped {false}; // KEEL_CP_FENCE_TRIP: the fence is off for the session
+	uint64_t m_fence_times[8] {};              // recent timeout times (ns), under m_lock
+	uint32_t m_fence_n = 0;
 	uint64_t m_last_admitted = 0; // (submit lock)
 
 	std::unique_ptr<OpRing>  m_ring;

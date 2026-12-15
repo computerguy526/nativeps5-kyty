@@ -820,6 +820,43 @@ static void SchedBlockedParkParity() {
 	Config d; CHECK_EQ(d.blocked_wait_us, 0ull); CHECK_EQ(d.blocked_wait_ms, 1000ull); // default unchanged (word off)
 }
 
+// KEEL_CP_FENCE_TRIP (H4): 3 frame-fence timeouts within 10 s switch the fence off for the session. Fake clock (Executor::now_ns,
+// Fake::fake_now). One stuck submission `a` is in flight; each later queue-0 submission is fence-held and runs after the timeout.
+// gap_ns = fake time between two timeouts. Returns true when a 4th submission then runs WITHOUT the clock moving (the fence is off).
+static bool FenceTripRun(bool trip, uint64_t gap_ns, uint64_t* trips_out) {
+	Fake f;
+	Config cfg = QuickConfig(); cfg.fence_timeout_ns = 50'000'000ull; cfg.fence_trip = trip;
+	Executor e = MakeExec(f);
+	e.now_ns = [](void* c) { return static_cast<Fake*>(c)->fake_now.load(); };
+	Scheduler s(e, cfg);
+	CHECK(s.Start());
+	(void)s.Submit(0x20, 1, 4, 1); // never released: stays in flight
+	s.FrameEnd();
+	for (int i = 1; i <= 3; i++) {
+		(void)s.Submit(0, 10 + i, 4, 0);
+		const uint64_t holds0 = s.GetStats().fence_holds.load();
+		SleepUs(30000); // the recorder sees the hold (the clock has not moved)
+		f.fake_now += gap_ns; // past the 50 ms timeout
+		s.NotifyProgress();
+		CHECK(WaitFor([&] { return s.GetStats().completed.load() == (uint64_t)i; }));
+		(void)holds0;
+	}
+	(void)s.Submit(0, 20, 4, 0); // clock not moved: only an open fence lets it run
+	const bool ran = WaitFor([&] { return s.GetStats().completed.load() == 4; }, 400);
+	*trips_out = s.GetStats().fence_trips.load();
+	std::atomic<bool> tick {true}; // the stuck submission is abandoned by the grace period, which reads the fake clock too: keep it moving
+	std::thread mover([&] { while (tick.load()) { f.fake_now += 100'000'000ull; s.NotifyProgress(); SleepUs(5000); } });
+	s.Stop();
+	tick = false; mover.join();
+	return ran;
+}
+static void SchedFenceTrip() {
+	uint64_t trips = 0;
+	CHECK(FenceTripRun(true, 100'000'000ull, &trips)); CHECK_EQ(trips, 1ull);   // 3 timeouts within 10 s: tripped
+	CHECK(!FenceTripRun(false, 100'000'000ull, &trips)); CHECK_EQ(trips, 0ull); // negative control: word off, the fence keeps holding
+	CHECK(!FenceTripRun(true, 6'000'000'000ull, &trips)); CHECK_EQ(trips, 0ull); // 6 s apart: never 3 inside 10 s
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	PureTests();
@@ -838,6 +875,7 @@ int main() {
 	RingContention(4096, 0, 0, 16);
 	RingLockstep();
 	SchedBlockedParkParity();
+	SchedFenceTrip();
 	RingStopUnblocks();
 	SnapshotTests();
 	IntakeTests();

@@ -172,6 +172,7 @@ bool Start(const Renderer* r, const Ports* p, const Config& c) {
 	ex.flush_held = &FlushHeld; ex.release_held = &ReleaseHeld; ex.carry_pending = &CarryPending; ex.flush_carry = &FlushCarry;
 	sched::Config sc = sched::ConfigFromEnv();
 	sc.frame_fence = c.frame_fence; sc.parser_thread = c.cp_seq && g_front->parser != nullptr;
+	sc.fence_trip = c.fence_trip;
 	if (c.wake_parity) sc.blocked_wait_us = 1000; // KEEL_CP_WAKE_PARITY: Kyty's 1 ms (WaitFor takes microseconds), not 1 s
 	st->sched = std::make_unique<sched::Scheduler>(ex, sc);
 

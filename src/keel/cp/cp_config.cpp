@@ -66,7 +66,8 @@ Config ConfigFromGetter(const char* (*get)(const char*)) noexcept {
 	c.flip_hooks          = B(get, "KEEL_CP_FLIP_HOOKS", c.flip_hooks);
 	c.host_threads        = B(get, "KEEL_CP_HOST_THREADS", c.host_threads);
 	c.wait_now            = B(get, "KEEL_CP_WAIT_NOW", c.wait_now);
-	c.wake_parity         = B(get, "KEEL_CP_WAKE_PARITY", c.wake_parity);
+	c.wake_parity         = B(get, "KEEL_CP_WAKE_PARITY", c.mode == Mode::Keel); // on by default under the Keel CP (v2keel 12-14: Rayman 5.7 -> 29.5 fps); KEEL_CP_WAKE_PARITY=0 is the off switch
+	c.fence_trip          = B(get, "KEEL_CP_FENCE_TRIP", c.fence_trip);
 	c.wait_ask            = B(get, "KEEL_CP_WAIT_ASK", c.wait_ask);
 	c.indirect_threads    = B(get, "KEEL_CP_INDIRECT_THREADS", c.indirect_threads);
 	c.pred_clean          = B(get, "KEEL_CP_PRED_CLEAN", c.pred_clean);

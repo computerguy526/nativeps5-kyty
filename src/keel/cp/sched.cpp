@@ -275,6 +275,7 @@ void Scheduler::NotifyProgress() {
 
 // ---- questions the recorder / psm asks ---------------------------------------------------------------------------------------
 bool Scheduler::FencePassedLocked(const Submission& s) const {
+	if (m_fence_tripped.load(std::memory_order_relaxed)) return true; // KEEL_CP_FENCE_TRIP
 	const bool timed_out = s.fence_hold_ns != 0 && Now() - s.fence_hold_ns > m_cfg.fence_timeout_ns;
 	return FenceOpen(s.frame_fence, s.started, m_in_flight.empty() ? 0 : m_in_flight.front(), timed_out);
 }
@@ -388,6 +389,17 @@ void Scheduler::RecorderMain() {
 						e.addr = q.front().addr; e.frame_fence = q.front().frame_fence;
 						e.oldest_inflight = oldest_now;
 						tr->Record(e);
+					}
+					if (m_cfg.fence_trip && m_cfg.fence_trip_count >= 1 && m_cfg.fence_trip_count <= 8) {
+						const uint64_t t = Now();
+						m_fence_times[m_fence_n++ % 8] = t;
+						uint32_t recent = 0;
+						for (uint32_t i = 0; i < m_fence_n && i < 8; i++) if (t - m_fence_times[i] <= m_cfg.fence_trip_window_ns) recent++;
+						if (recent >= m_cfg.fence_trip_count && !m_fence_tripped.exchange(true)) {
+							m_stats.fence_trips.fetch_add(1, std::memory_order_relaxed);
+							std::fprintf(stderr, "keel cp: FenceLoop: %u frame-fence timeouts within %llu s; the frame fence is off for the rest of the session (KEEL_CP_FENCE_TRIP)\n",
+							             recent, static_cast<unsigned long long>(m_cfg.fence_trip_window_ns / 1'000'000'000ull));
+						}
 					}
 					if (!m_fence_logged.exchange(true)) {
 						std::fprintf(stderr, "keel cp: frame fence: queue %u waited over 2 s for the previous frame; running it anyway\n", id);

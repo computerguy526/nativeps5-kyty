@@ -17,7 +17,7 @@ Keel::Cp::Config With(const Kv* kv, size_t n) { g_env = kv; g_n = n; return Keel
 int main() {
 	using namespace Keel::Cp;
 	{ Config c = With(nullptr, 0); // nothing set
-		CHECK(c.mode == Mode::Kyty); CHECK(!c.wake_parity);
+		CHECK(c.mode == Mode::Kyty); CHECK(!c.wake_parity); CHECK(!c.fence_trip);
 		CHECK(!c.decision_memory); // 0 in every live profile (labels' finding); only the wait journal is live
 		CHECK(c.wait_journal); CHECK(c.label_split); CHECK_EQ(c.eop_flush_batch, 64u);
 		CHECK(!c.cp_seq_prefetch); CHECK(!c.bad_packet_exit); CHECK_EQ(c.bad_max, 16u); CHECK(c.dump_bad_dir == nullptr);
@@ -42,7 +42,12 @@ int main() {
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"NPS5_PSM_LABELS", "split"}}; Config c = With(kv, 2); CHECK(c.stream_labels && !c.labels_auto); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wait_now); } // KEEL_CP_WAIT_NOW: off unless asked for
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAIT_NOW", "1"}}; Config c = With(kv, 2); CHECK(c.wait_now); }
-	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(!c.wake_parity); } // KEEL_CP_WAKE_PARITY: off unless asked for
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.wake_parity); CHECK(!c.fence_trip); } // KEEL_CP_WAKE_PARITY: on by default under the Keel CP (H4); KEEL_CP_FENCE_TRIP: off
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAKE_PARITY", "0"}}; Config c = With(kv, 2); CHECK(!c.wake_parity); } // the off switch
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAKE_PARITY", "off"}}; Config c = With(kv, 2); CHECK(!c.wake_parity); }
+	{ static const Kv kv[] = {{"KEEL_CP", "2"}}; Config c = With(kv, 1); CHECK(c.mode == Mode::Shadow); CHECK(!c.wake_parity); } // shadow runs no Keel scheduler: unchanged
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FENCE_TRIP", "1"}}; Config c = With(kv, 2); CHECK(c.fence_trip); }
+	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FENCE_TRIP", "0"}}; Config c = With(kv, 2); CHECK(!c.fence_trip); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_WAKE_PARITY", "1"}}; Config c = With(kv, 2); CHECK(c.wake_parity); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}, {"KEEL_CP_FRAME_TICK", "1"}}; Config c = With(kv, 2); CHECK(c.frame_tick); CHECK(!c.flush_ask); }
 	{ static const Kv kv[] = {{"KEEL_CP", "1"}}; Config c = With(kv, 1); CHECK(c.frame_tick); } // KEEL_CP_FRAME_TICK: on whenever keel_cp runs (USER 12-13)
