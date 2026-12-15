@@ -281,7 +281,7 @@ std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texe
 	id<MTLBuffer> out = PsmTest::Buffer(nullptr, w * h * bytes_per_texel);
 	(void)CommandBuffer();
 	[BlitEncoder() copyFromTexture:texture
-	                   sourceSlice:0
+	                   sourceSlice:slice
 	                   sourceLevel:0
 	                  sourceOrigin:MTLOriginMake(0, 0, 0)
 	                    sourceSize:MTLSizeMake(w, h, 1)
