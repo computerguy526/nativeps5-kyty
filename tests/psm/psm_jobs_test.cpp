@@ -265,4 +265,44 @@ PSM_TEST(the_card_shows_while_the_game_waits) {
 	}
 }
 
+// DRR load stall: while the memory controller pauses background builds, a job the first draw waits for (first) is never held
+// at 0, not even behind a background head; background jobs stay held. Full level: nothing changes.
+PSM_TEST(first_draw_jobs_run_while_the_memory_is_paused) {
+	Pool pool(4);
+	pool.SetMemLevel(Libs::Graphics::Psm::MemCap::Level::Pause);
+	std::atomic<int> background {0}, first {0};
+	Gate             gate;
+	// a background head (Ahead without a boost, then Later) in front of the first-draw jobs
+	(void)pool.Submit(Need::Ahead, [&] { background++; });
+	(void)pool.Submit(Need::Later, [&] { background++; });
+	auto a = pool.Submit(Need::Later, [&] { first++; gate.Wait(); }, true);
+	PSM_CHECK(gate.Inside(1));
+	PSM_CHECK(a != nullptr && first.load() == 1 && background.load() == 0);
+	// one at a time (the pause cap for a needed job is 1): the next first job waits for the first
+	std::atomic<int> second {0};
+	(void)pool.Submit(Need::Later, [&] { second++; }, true);
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+	PSM_CHECK(second.load() == 0 && background.load() == 0);
+	gate.Open();
+	for (int i = 0; i < 500 && second.load() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(second.load() == 1 && background.load() == 0);
+	// memory back: the background goes on
+	pool.SetMemLevel(Libs::Graphics::Psm::MemCap::Level::Full);
+	for (int i = 0; i < 500 && background.load() < 2; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(background.load() == 2);
+}
+
+PSM_TEST(first_draw_jobs_keep_their_place_when_memory_is_full) {
+	Gate gate;
+	Log  log;
+	Pool pool(1);
+	(void)pool.Submit(Need::Now, [&] { gate.Wait(); });
+	PSM_CHECK(gate.Inside(1));
+	(void)pool.Submit(Need::Ahead, [&] { log.Add('a'); });
+	(void)pool.Submit(Need::Ahead, [&] { log.Add('f'); }, true);
+	gate.Open();
+	PSM_CHECK(log.Has(2));
+	PSM_CHECK(log.text == "af"); // (by need and submit order, as without the flag)
+}
+
 PSM_TEST_MAIN()

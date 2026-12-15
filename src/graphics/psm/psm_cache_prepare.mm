@@ -11,6 +11,7 @@
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
 #include "graphics/psm/psm_prepare_count.h"
+#include "graphics/psm/psm_prepare_stage.h"
 #include "graphics/psm/psm_prepare_tune.h"
 #include "graphics/psm/psm_shader.h"
 
@@ -83,6 +84,13 @@ struct State {
 	std::atomic<size_t>     kinds_done[3] {}, first_kinds[3] {}, first_done[3] {}; // (for the card's time left: built or not)
 	std::map<std::string, std::vector<Jobs::Handle>> by_scene; // (mutex) the list's pipelines that wait, by scene
 	std::string             followed;                          // (mutex) the scene FollowScene saw last
+	Stage::Tracker          start_stage {"start"}, loader_stage {"loader"}; // where each thread of the prepare is (psm_prepare_stage.h)
+	std::mutex              token_mutex;      // the list loader's token of the first draw's wait: token, adding, gave_up
+	bool                    token = false, adding = false, gave_up = false;
+	std::thread             watch;            // heartbeat lines + the token's give-up (joined by StopPrepare)
+	std::atomic<bool>       watch_stop {false};
+	std::mutex              watch_mutex;
+	std::condition_variable watch_cv;
 	PrepareCount::Tally     tally; // what was not built, and what is in the total twice (psm_prepare_count.h)
 };
 
@@ -345,6 +353,22 @@ uint64_t ElapsedNs() {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - S().begin).count());
 }
 
+uint64_t ElapsedMs() {
+	return ElapsedNs() / 1000000ull;
+}
+
+// Where a thread of the prepare is: "[psm] cache: <who> stage <x> done in N ms" when the one before ended (a stall names its stage).
+void EnterStage(Stage::Tracker& who, const char* name) {
+	if (const auto line = who.Enter(name, ElapsedMs()); !line.empty()) {
+		std::fprintf(stderr, "[psm] cache: %s\n", line.c_str());
+	}
+}
+void LeaveStage(Stage::Tracker& who) {
+	if (const auto line = who.Leave(ElapsedMs()); !line.empty()) {
+		std::fprintf(stderr, "[psm] cache: %s\n", line.c_str());
+	}
+}
+
 void Note(bool running) {
 	auto& s = S();
 	NotePrepare(s.built.load(), Total(), ElapsedNs(), running);
@@ -424,6 +448,22 @@ void FirstLess() {
 		Note(s.left.load() > 1);
 	}
 	s.changed.notify_all();
+}
+
+// The list loader gives its token of the first draw's wait back (once: whoever comes first, the loader or the watch).
+bool ReleaseLoaderToken(bool gave_up) {
+	auto& s = S();
+	{
+		std::scoped_lock lock(s.token_mutex);
+		if (!s.token || (gave_up && s.adding)) {
+			return false;
+		}
+		s.token   = false;
+		s.adding  = false;
+		s.gave_up = s.gave_up || gave_up;
+	}
+	FirstLess();
+	return true;
 }
 
 // While the game waits: a line every 5 s, and for a prepare run the launcher's (common/kytyEvents.h).
@@ -638,8 +678,9 @@ void Add(const Records& known, std::span<const Records::Item> items, Tier tier) 
 		if (tier == Tier::First || tier == Tier::ListFirst) {
 			s.first_kinds[KindOf(known, item)].fetch_add(1);
 		}
+		// (what the first draw waits for is never held at 0 by the memory levels, psm_jobs.h)
 		auto job = Jobs::ThePool().Submit(tier == Tier::Listed ? Jobs::Need::Later : Jobs::Need::Ahead,
-		                                  [&known, item, tier] { Run(known, item, tier); });
+		                                  [&known, item, tier] { Run(known, item, tier); }, tier == Tier::First || tier == Tier::ListFirst);
 		if (tier != Tier::Listed || !item.pipeline) {
 			continue;
 		}
@@ -756,6 +797,61 @@ std::vector<Records::Item> ListItems() {
 	return items;
 }
 
+// Any number that changes when the prepare makes progress of any kind (psm_prepare_stage.h LoaderWatch).
+uint64_t ProgressSignature() {
+	auto&      s = S();
+	const auto c = Jobs::ThePool().GetCounts();
+	return s.translate_ns.load() + s.kernel_ns.load() + s.built.load() * 7919u + s.done.load() * 104729u + s.total.load() * 31u +
+	       c.running * 1000003u + c.done * 15485863u + GetShaderCounters().convert_ns + GetShaderCounters().library_ns +
+	       GetPipelineCounters().compile_ns;
+}
+
+// While the first draw waits for the list loader's token: a line every NPS5_PSM_PREPARE_BEAT_S s (5) naming the stage a thread of
+// the prepare is in, with the first count and the pool's; and, when the token is all that is outstanding and the prepare shows no
+// progress at all for NPS5_PSM_PREPARE_LOADER_STALL_S s (30; 0 = never), the token is given up: the list's items are queued behind
+// the game (as for a prepared list) instead of the first draw waiting on a loader that does not come back.
+void WatchLoop() {
+	auto&            s          = S();
+	const auto       beat_ms    = static_cast<uint64_t>(std::max<int64_t>(Env("NPS5_PSM_PREPARE_BEAT_S", 5), 0)) * 1000;
+	const auto       limit_ms   = Stage::StallLimitMs(std::getenv("NPS5_PSM_PREPARE_LOADER_STALL_S"));
+	Stage::LoaderWatch watch;
+	std::unique_lock lock(s.watch_mutex);
+	while (!s.watch_stop.load() && !s.stop.load() && s.first.load()) {
+		s.watch_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return s.watch_stop.load(); });
+		if (s.watch_stop.load() || !s.first.load()) {
+			break;
+		}
+		const auto now = ElapsedMs();
+		bool       say = false;
+		for (auto* who: {&s.start_stage, &s.loader_stage}) {
+			if (const auto line = who->Beat(now, beat_ms); !line.empty()) {
+				std::fprintf(stderr, "[psm] cache: %s\n", line.c_str());
+				say = true;
+			}
+		}
+		if (say) {
+			const auto c = Jobs::ThePool().GetCounts();
+			std::fprintf(stderr, "[psm] cache: waiting: first_left %zu, left %zu, built %zu of %zu; pool %llu queued %llu running %llu done, memory level %s\n",
+			             s.first_left.load(), s.left.load(), s.built.load(), s.total.load(), static_cast<unsigned long long>(c.queued),
+			             static_cast<unsigned long long>(c.running), static_cast<unsigned long long>(c.done), MemCap::Name(Jobs::ThePool().MemLevel()));
+		}
+		bool only_token = false;
+		{
+			std::scoped_lock token_lock(s.token_mutex);
+			only_token = s.token && !s.adding && s.first_left.load() == 1;
+		}
+		if (watch.Stalled(now, ProgressSignature(), only_token, limit_ms)) {
+			std::fprintf(stderr, "[psm] cache: the list loader holds the first draw (stage %s) and nothing has progressed for %llu s "
+			             "(NPS5_PSM_PREPARE_LOADER_STALL_S): the first draw goes on, the list is queued behind it\n",
+			             s.loader_stage.Name().c_str(), static_cast<unsigned long long>(limit_ms / 1000));
+			lock.unlock();
+			(void)ReleaseLoaderToken(true);
+			lock.lock();
+			watch.Reset();
+		}
+	}
+}
+
 } // namespace
 
 void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
@@ -764,6 +860,9 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	SetDescribe(DescribeState);
 	if (!IsOpen() || Env("NPS5_PSM_PREPARE", 1) == 0) {
 		return;
+	}
+	if (!s.running.load() && s.watch.joinable()) {
+		s.watch.join(); // (the last prepare's: it ends when the first draw is released)
 	}
 	{
 		std::scoped_lock lock(s.mutex);
@@ -803,15 +902,24 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 		s.stop       = false;
 		s.running    = true;
 		s.first      = true;
+		{
+			std::scoped_lock token_lock(s.token_mutex);
+			s.token   = list && s.hold != Hold::None;
+			s.adding  = false;
+			s.gave_up = false;
+		}
+		s.watch_stop = false;
 		s.begin      = std::chrono::steady_clock::now();
 		s.begin_footprint = Footprint();
 	}
 	// Nothing is drawn yet: all the threads this Mac can use build (psm_prepare_tune.h; StartTuning).
+	EnterStage(s.start_stage, "start-tuning");
 	if (s.hold != Hold::None || PrepareRun()) {
 		StartTuning();
 	}
 	// What the scene the game starts in uses comes first, and the first draw waits for that only. On a first start with a
 	// list (this Mac has not built it: no <title>.prepared), the first draw waits for all of it, the journal's too.
+	EnterStage(s.start_stage, "journal-order");
 	auto       items = PrepareOrder(s.records, StoredTextBytes);
 	const auto scene = FirstScene(s.records);
 	const bool all   = Env("NPS5_PSM_PREPARE_ALL", 0) != 0 || (s.hold == Hold::All && !std::filesystem::exists(TitleFile(".prepared")));
@@ -827,9 +935,11 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 	const auto rest  = std::ranges::stable_partition(items, [&](const Records::Item& item) {
 		return all || UsedIn(s.records, item, scene);
 	});
+	EnterStage(s.start_stage, "journal-add");
 	Add(s.records, {items.begin(), rest.begin()}, Tier::First);
 	Add(s.records, {rest.begin(), rest.end()}, Tier::Rest);
 	Note(!items.empty());
+	LeaveStage(s.start_stage);
 	if (list) {
 		s.left.fetch_add(1);
 		s.first_left.fetch_add(s.hold != Hold::None ? 1 : 0);
@@ -837,21 +947,36 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 			pthread_setname_np("psm-prepare");
 			pthread_set_qos_class_self_np(hold != Hold::None ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 			auto& state = S();
+			EnterStage(state.loader_stage, "list-load");
 			state.list  = load();
+			EnterStage(state.loader_stage, "list-left-out");
 			for (const auto& line: state.list.left_out) {
 				t_why = line;
 				state.tally.LeftOut();
 				NoteNotBuilt(true);
 			}
+			// Still the loader's token of the first draw's wait? (the watch gives it up when nothing progresses: then the list's items
+			// are queued behind the game, as for a prepared list)
+			bool keep = false;
+			{
+				std::scoped_lock token_lock(state.token_mutex);
+				keep          = state.token;
+				state.adding  = keep;
+			}
+			const Hold eff = keep ? hold : Hold::None;
 			if (!state.stop.load()) {
+				EnterStage(state.loader_stage, "list-items");
 				auto       items = ListItems();
 				const bool whole = !state.list.records.order.empty() && state.list.pending == 0;
+				EnterStage(state.loader_stage, "list-prepared-text");
 				const auto text  = whole ? PreparedText(state.list.records) : std::string();
+				EnterStage(state.loader_stage, "list-waited");
 				const bool held  = HoldsList(!text.empty() && IsPrepared(text), PrepareRun(), Env("NPS5_PSM_PREPARE_WARM_HOLD", 0) != 0, state.records);
-				const auto rest  = Waited(items, held ? hold : Hold::None);
+				const auto rest  = Waited(items, held ? eff : Hold::None);
 				if (held && !text.empty() && IsPrepared(text) && !PrepareRun()) {
 					std::fprintf(stderr, "[psm] cache: list built on this Mac, but the journal names no scene yet (first session): the first draw waits for it (NPS5_PSM_PREPARE_WARM_HOLD)\n");
 				}
+				EnterStage(state.loader_stage, "list-twins");
 				if (!dedup) {
 					for (auto it = items.begin(); it != items.end(); ++it) { // the journal's too (no stored text): counted once
 						if (PrepareCount::InJournal(state.records, state.list.records, *it)) {
@@ -861,6 +986,7 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 					}
 				}
 				state.prepared   = text;
+				EnterStage(state.loader_stage, "list-add");
 				Add(state.list.records, {items.begin(), rest}, Tier::ListFirst);
 				Add(state.list.records, {rest, items.end()}, Tier::Listed);
 				if (!unstored.empty()) { // (NPS5_PSM_PREPARE_DEDUP; this thread still holds the first draw)
@@ -870,16 +996,23 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 					});
 					std::fprintf(stderr, "[psm] cache: %zu of the journal's items have no stored text for this text ABI: %zu of them the list has too, "
 					             "built from it only (NPS5_PSM_PREPARE_DEDUP)\n", unstored.size(), unstored.size() - left.size());
-					Add(state.records, {left.begin(), later.begin()}, Tier::First);
+					Add(state.records, {left.begin(), later.begin()}, keep ? Tier::First : Tier::Rest);
 					Add(state.records, {later.begin(), left.end()}, Tier::Rest);
 				}
 			}
 			state.counted = true;
+			LeaveStage(state.loader_stage);
 			if (hold != Hold::None) {
-				FirstLess();
+				(void)ReleaseLoaderToken(false);
 			}
 			Less();
 		});
+		if (s.hold != Hold::None) {
+			s.watch = std::thread([] {
+				pthread_setname_np("psm-prepare-watch");
+				WatchLoop();
+			});
+		}
 	}
 	FirstLess();
 	Less();
@@ -959,6 +1092,11 @@ void FollowScene() {
 void StopPrepare() {
 	auto& s = S();
 	s.stop  = true;
+	s.watch_stop = true;
+	s.watch_cv.notify_all();
+	if (s.watch.joinable()) {
+		s.watch.join();
+	}
 	if (s.loader.joinable()) {
 		s.loader.join();
 	}

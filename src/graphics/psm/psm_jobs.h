@@ -43,6 +43,7 @@ struct Job {
 	Need                  need  = Need::Later; // (the pool's mutex: all of these)
 	uint64_t              order = 0;
 	State                 state = State::Queued;
+	bool                  first = false; // the first draw waits for it (psm_cache_prepare.mm First/ListFirst): the memory levels never hold it at 0
 };
 using Handle = std::shared_ptr<Job>;
 
@@ -88,10 +89,11 @@ public:
 	Pool& operator=(const Pool&) = delete;
 
 	// Any thread. After Stop(): the job is dropped.
-	Handle Submit(Need need, std::function<void()> work) {
-		auto job  = std::make_shared<Job>();
-		job->work = std::move(work);
-		job->need = need;
+	Handle Submit(Need need, std::function<void()> work, bool first = false) {
+		auto job   = std::make_shared<Job>();
+		job->work  = std::move(work);
+		job->need  = need;
+		job->first = first;
 		{
 			std::scoped_lock lock(m_mutex);
 			if (m_stop) {
@@ -207,12 +209,34 @@ private:
 	// A build takes up to seconds and cannot be interrupted: one thread is kept for what the game
 	// asks for.
 	[[nodiscard]] bool MayStart() const {
+		return Pick() != m_queue.end();
+	}
+
+	// The queued job to start now, or end(). The head by order (need, then submit order), as before; except that while the
+	// memory controller holds background builds back, a job the first draw waits for (Job::first) is never held at 0: when
+	// the head may not start, the first such job behind it may (DRR load stall: they are what the held first draw waits on,
+	// and a background head must not starve them).
+	[[nodiscard]] std::map<Key, Handle>::const_iterator Pick() const {
 		if (m_queue.empty()) {
-			return false;
+			return m_queue.end();
 		}
+		const auto head = m_queue.begin();
+		if (MayStartJob(*head->second)) {
+			return head;
+		}
+		if (m_mem != MemCap::Level::Full && !head->second->first) {
+			for (auto it = std::next(head); it != m_queue.end(); ++it) {
+				if (it->second->first && MayStartJob(*it->second)) {
+					return it;
+				}
+			}
+		}
+		return m_queue.end();
+	}
+
+	[[nodiscard]] bool MayStartJob(const Job& head) const {
 		if (m_mem != MemCap::Level::Full) {
-			const Job& head   = *m_queue.begin()->second;
-			const bool needed = head.need <= Need::Soon || (m_boost != 0 && head.need == Need::Ahead);
+			const bool needed = head.need <= Need::Soon || head.first || (m_boost != 0 && head.need == Need::Ahead);
 			const auto cap    = MemCap::Cap(m_mem, m_boost != 0 ? m_boost : m_count, needed);
 			if (m_running >= cap && !(head.need == Need::Now && m_running_now == 0)) {
 				return false;
@@ -224,7 +248,7 @@ private:
 		if (m_boost != 0) {
 			return m_running < m_boost; // (Boost() may lower it while threads run: they finish their item and wait)
 		}
-		if (!IsAhead(*m_queue.begin()->second)) {
+		if (!IsAhead(head)) {
 			return true;
 		}
 		return m_count == 1 ? m_ahead == 0 : m_ahead + 1 < m_count;
@@ -242,8 +266,9 @@ private:
 				if (m_stop) {
 					return;
 				}
-				job = m_queue.begin()->second;
-				m_queue.erase(m_queue.begin());
+				const auto pick = Pick();
+				job             = pick->second;
+				m_queue.erase(pick);
 				job->state = Job::State::Running;
 				ahead      = IsAhead(*job);
 				m_ahead += ahead ? 1 : 0;

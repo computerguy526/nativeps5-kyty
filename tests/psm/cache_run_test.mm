@@ -116,6 +116,9 @@ static bool WarmKernel(const ShaderModule& m) {
 // A pipeline list: somebody else's records, and the programs of the scene below from "the game's files".
 static Cache::ListLoader ListOf(const char* path) {
 	return [file = std::string(path != nullptr ? path : "")] {
+		if (Has("hang-load")) { // a loader that does not come back for a while (DRR load stall)
+			usleep(static_cast<useconds_t>(std::atoi(std::getenv("CR_LOAD_SLEEP_MS")) * 1000));
+		}
 		Cache::ListInput in;
 		(void)Cache::ReadRecords(file, in.records);
 		in.program = [](const Cache::ShaderRecord& record) -> std::optional<Cache::ListedProgram> {
@@ -580,6 +583,31 @@ PSM_TEST(the_first_draw_waits_for_a_list_once) {
 	PSM_CHECK(!fs::exists(e / "psm.prepared"));
 	PSM_CHECK(RunSession(e, "list hold no-draw", {list}).text.find("FIRST 16 ") != std::string::npos);
 	CHECK_WARM(RunSession(Dir("hold-d"), "list hold no-wait", {list, "NPS5_PSM_PREPARE_HOLD=all"})); // a game that draws at once
+}
+
+// DRR load stall: the list loader holds the first draw's wait; a loader that does not come back and shows no progress for
+// NPS5_PSM_PREPARE_LOADER_STALL_S lets the first draw go on, the list is built behind it, and the stages name where it was.
+PSM_TEST(a_loader_that_hangs_does_not_hold_the_first_draw_forever) {
+	const auto a = Dir("hang-a"), b = Dir("hang-b"), c = Dir("hang-c");
+	CHECK_COLD(RunSession(a, ""));
+	const auto list = ListByScene(a);
+	const auto r    = RunSession(b, "list hold no-draw hang-load", {list, "NPS5_PSM_PREPARE_LOADER_STALL_S=1", "NPS5_PSM_PREPARE_BEAT_S=1", "CR_LOAD_SLEEP_MS=4000"});
+	PSM_CHECK(r.text.find("the list loader holds the first draw (stage list-load) and nothing has progressed for 1 s") != std::string::npos);
+	PSM_CHECK(r.text.find("start stage start-tuning") != std::string::npos || r.text.find("start stage journal-order") != std::string::npos);
+	PSM_CHECK(r.text.find("loader stage list-load: still in it after") != std::string::npos);
+	PSM_CHECK(r.text.find("loader stage list-load done in") != std::string::npos);
+	PSM_CHECK(r.text.find("loader stage list-add done in") != std::string::npos);
+	PSM_CHECK(r.text.find("waiting: first_left") != std::string::npos);
+	// the list is still built, behind the game
+	PSM_CHECK(r.text.find("cache: prepared") != std::string::npos);
+	// a loader that comes back in time (default limit 30 s): no give-up, the first draw waits as before
+	const auto ok = RunSession(c, "list hold no-draw hang-load", {list, "CR_LOAD_SLEEP_MS=1500"});
+	PSM_CHECK(ok.text.find("nothing has progressed") == std::string::npos);
+	PSM_CHECK(ok.text.find("FIRST 16 BUILT 16\n") != std::string::npos);
+	PSM_CHECK(ok.text.find("loader stage list-add done in") != std::string::npos);
+	// 0: never given up
+	const auto off = RunSession(Dir("hang-d"), "list hold no-draw hang-load", {list, "NPS5_PSM_PREPARE_LOADER_STALL_S=0", "CR_LOAD_SLEEP_MS=2500"});
+	PSM_CHECK(off.text.find("nothing has progressed") == std::string::npos);
 }
 
 // A shader that was not ready in time (a slow or busy Mac) leaves its items unbuilt: the list is not marked as built, and the
