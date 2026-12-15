@@ -1071,6 +1071,11 @@ uint64_t PrepareProgressSignature() {
 	return ProgressSignature();
 }
 
+bool PrepareHoldsGame() {
+	auto& s = S();
+	return s.running.load(std::memory_order_relaxed) && s.first.load(std::memory_order_relaxed);
+}
+
 bool WaitListed(int64_t wait_ms) {
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);

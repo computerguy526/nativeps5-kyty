@@ -307,7 +307,8 @@ enum class Verdict : uint8_t {
 	Working,     // a build or prepare wait, its work still moving (the prepare card): nothing to say
 	Late,        // the waited word is owed by a GPU tick that is still running: it will end
 	Gpu,         // GPU work in flight and not completing: the GPU guard owns it (exit 88)
-	BuildStuck,  // a build/prepare wait and no build progress at all for KEEL_STALL_WORK_S
+	BuildStuck,  // a build wait and no build progress at all for KEEL_STALL_WORK_S
+	PrepareStuck, // the shader prepare is up (its wait or Inputs::preparing) and no progress at all for KEEL_STALL_WORK_S
 	OrphanLabel, // a CP label wait, the GPU idle, nobody known to owe the word
 	LostLabel,   // a pending label whose tick completed long ago was never written (the game's CPU may poll it)
 	Blocked,     // a wait for completion work (ticks, priority operations, staging) with the GPU idle: the runner is blocked
@@ -322,6 +323,7 @@ enum class Verdict : uint8_t {
 		case Verdict::Late: return "late";
 		case Verdict::Gpu: return "gpu";
 		case Verdict::BuildStuck: return "build-stuck";
+		case Verdict::PrepareStuck: return "prepare-stuck";
 		case Verdict::OrphanLabel: return "orphan-label";
 		case Verdict::LostLabel: return "lost-label";
 		case Verdict::Blocked: return "blocked";
@@ -333,7 +335,7 @@ enum class Verdict : uint8_t {
 }
 // The verdicts the player is told of.
 [[nodiscard]] constexpr bool Says(Verdict v) noexcept {
-	return v == Verdict::BuildStuck || v == Verdict::OrphanLabel || v == Verdict::LostLabel || v == Verdict::Blocked || v == Verdict::Present;
+	return v == Verdict::BuildStuck || v == Verdict::PrepareStuck || v == Verdict::OrphanLabel || v == Verdict::LostLabel || v == Verdict::Blocked || v == Verdict::Present;
 }
 // The verdicts that write a report.
 [[nodiscard]] constexpr bool Reports(Verdict v) noexcept {
@@ -343,6 +345,7 @@ enum class Verdict : uint8_t {
 [[nodiscard]] constexpr const char* VerdictWords(Verdict v) noexcept {
 	switch (v) {
 		case Verdict::BuildStuck: return "Waiting for the graphics driver's shader compiler.";
+		case Verdict::PrepareStuck: return "Shader preparation is not progressing.";
 		case Verdict::OrphanLabel: return "Waiting for a signal from the game's renderer that does not come.";
 		case Verdict::LostLabel: return "A signal from the graphics card did not reach the game.";
 		case Verdict::Blocked: return "The renderer's completion work is blocked.";
@@ -373,6 +376,7 @@ struct Inputs {
 	const WaitView* waits = nullptr;
 	size_t          n     = 0;
 	bool            stopping = false;
+	bool            preparing = false;                    // the shader prepare / its loading card is up: label waits are the game's, held behind it
 };
 
 struct Decision {
@@ -460,12 +464,22 @@ private:
 		if (gpu_busy && now - m_done_ms >= m_c.limit_ms) return Verdict::Gpu; // the guard's (stop 3 s, exit 88)
 		// the oldest wait that is old enough (Park sleeps are short by construction: in the report only)
 		const WaitView* oldest = nullptr;
+		const WaitView* prep   = nullptr; // a prepare wait of any age, or a build wait that is old enough
 		bool            any    = false;
 		for (size_t i = 0; i < in.n; i++) {
 			const auto& w = in.waits[i];
 			if (w.site == Site::Park || w.site == Site::None) continue;
 			any = true;
+			if ((w.site == Site::Prepare || (w.site == Site::Build && w.age_ms >= m_c.limit_ms)) && (prep == nullptr || w.age_ms > prep->age_ms)) prep = &w;
 			if (w.age_ms >= m_c.limit_ms && (oldest == nullptr || w.age_ms > oldest->age_ms)) oldest = &w;
+		}
+		// The prepare explains every other wait (the game's label waits are held behind it, the oldest of them may be older than the
+		// prepare wait itself: seen on the first start of a title, "orphan label" at 17 s of a healthy prepare). Only its progress counts.
+		if (in.preparing || prep != nullptr) {
+			if (prep != nullptr) d.wait = *prep;
+			else if (oldest != nullptr) d.wait = *oldest;
+			if (now - m_work_ms < m_c.work_ms) return Verdict::Working;
+			return prep != nullptr && prep->site == Site::Build && !in.preparing ? Verdict::BuildStuck : Verdict::PrepareStuck;
 		}
 		if (oldest != nullptr) {
 			d.wait = *oldest;

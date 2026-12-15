@@ -39,14 +39,14 @@ PSM_TEST(stall_label_late_says_nothing) {
 	Cleanup(c);
 }
 
-// A pipeline compile that never comes back: build-stuck. The draw is held first by the start prepare, whose list holds that
+// A pipeline compile that never comes back: prepare-stuck. The draw is held first by the start prepare, whose list holds that
 // compile (the prepare site is the oldest wait; seen on b2 12-15: "wait prepare age 3316 ms", no work progress).
 PSM_TEST(stall_build_never_returns) {
 	STALL_CASE();
 	const auto c = RunAgain("build", {"NPS5_STALL_INJECT=build:0", "NPS5_PSM_PIPE_WAIT_MS=-1"}, "[keel-stall] message: ");
 	if (Skip(c)) return Cleanup(c);
 	PSM_CHECK(Text(c.out).find("NPS5_STALL_INJECT build") != std::string::npos);
-	ExpectMessage(c, "build-stuck", "prepare");
+	ExpectMessage(c, "prepare-stuck", "prepare");
 	Cleanup(c);
 }
 
