@@ -39,8 +39,9 @@ struct Slot {
 	uint32_t threads = 0; // that ran out of their loop budget
 	uint32_t swaps   = 0; // compare-and-swaps that ran out of retries
 	uint32_t most    = 0; // iterations of one thread
-	uint32_t unused  = 0;
+	uint32_t pages   = 0; // NPS5_PSM_PAGE_GROUPS=verify: bit 31 = a grouped page look-up differed; below: threads that compared
 };
+inline constexpr uint32_t PagesMismatch = 0x80000000u;
 static_assert(sizeof(Slot) == 16);
 inline constexpr uint32_t MaxKernels = 4096; // further ones share the first slot
 
@@ -94,13 +95,20 @@ struct Kernel {
 		std::snprintf(text, sizeof(text), " = 2^%.1f", work);
 		out += text;
 	}
+	if (slot.pages != 0) {
+		std::snprintf(text, sizeof(text), "; pages compared by %u threads%s", slot.pages & ~PagesMismatch,
+		              (slot.pages & PagesMismatch) != 0 ? ", PAGE MISMATCH" : "");
+		out += text;
+	}
 	return out + (kernel.unknown ? " (some sizes unknown)" : "");
 }
 
 // The lines of a report: the sum, then at most `most_lines` kernels: those that ran out, and those with the most work.
 // kernels[i] has slots[i].
+// page_verify (NPS5_PSM_PAGE_GROUPS=verify): the first line also says what the grouped page look-ups compared: PASS (some
+// threads compared, no difference), FAIL (a difference), VACUOUS (nothing compared). Kernels with a difference come first.
 [[nodiscard]] inline std::vector<std::string> Report(std::span<const Kernel> kernels, std::span<const Slot> slots, double bound,
-                                                     size_t most_lines) {
+                                                     size_t most_lines, bool page_verify = false) {
 	struct Entry {
 		size_t index;
 		bool   out;
@@ -118,7 +126,7 @@ struct Kernel {
 		if (kernels[i].words == 0 && slot.most == 0) {
 			continue; // (no loop, as far as is known)
 		}
-		const bool ran_out = slot.threads != 0 || slot.swaps != 0;
+		const bool ran_out = slot.threads != 0 || slot.swaps != 0 || (slot.pages & PagesMismatch) != 0;
 		entries.push_back({i, ran_out, Work(kernels[i], slot)});
 		threads += slot.threads;
 		swaps += slot.swaps;
@@ -136,6 +144,18 @@ struct Kernel {
 	}
 	if (unknown != 0) {
 		std::snprintf(text, sizeof(text), ", %zu kernels with sizes unknown", unknown);
+		lines.back() += text;
+	}
+	if (page_verify) {
+		uint64_t compared = 0;
+		size_t   kernels_compared = 0, mismatched = 0;
+		for (size_t i = 0; i < slots.size(); i++) { // (all slots: a kernel without a loop bound has none)
+			compared += slots[i].pages & ~PagesMismatch;
+			kernels_compared += (slots[i].pages & ~PagesMismatch) != 0 ? 1 : 0;
+			mismatched += (slots[i].pages & PagesMismatch) != 0 ? 1 : 0;
+		}
+		std::snprintf(text, sizeof(text), " | page groups verify: %" PRIu64 " threads in %zu kernels compared, %zu mismatched -> %s", compared,
+		              kernels_compared, mismatched, mismatched != 0 ? "FAIL" : compared != 0 ? "PASS" : "VACUOUS");
 		lines.back() += text;
 	}
 	std::ranges::sort(entries, [](const Entry& a, const Entry& b) { return a.out != b.out ? a.out : a.work > b.work; });

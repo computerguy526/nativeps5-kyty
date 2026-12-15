@@ -45,4 +45,19 @@ PSM_TEST(what_is_not_known_is_not_claimed) {
 	PSM_CHECK(Has(Line(Kernel {0, 0, UINT32_MAX, 10, false}, {1, 0, 3, 0}), "without a place of their own) RAN OUT: threads 1"));
 }
 
+PSM_TEST(page_groups_verify_says_pass_fail_or_vacuous) {
+	const Kernel kernels[] = {{}, {0xabc, 100, 262144, 1000, false}, {0xdef, 50, 262144, 4000, false}};
+	const Slot   clean[]   = {{}, {0, 0, 16, 300}, {0, 0, 4, 0}};
+	auto         lines     = Report(kernels, clean, 43.0, 2, true);
+	PSM_CHECK(Has(lines[0], "| page groups verify: 300 threads in 1 kernels compared, 0 mismatched -> PASS"));
+	PSM_CHECK(Has(lines[1], "cs 0000000000000abc") && Has(lines[1], "; pages compared by 300 threads") && !Has(lines[1], "MISMATCH"));
+	const Slot bad[] = {{}, {0, 0, 16, 300}, {0, 0, 4, PagesMismatch | 7}};
+	lines            = Report(kernels, bad, 43.0, 1, true);
+	PSM_CHECK(Has(lines[0], "307 threads in 2 kernels compared, 1 mismatched -> FAIL") && Has(lines[0], "in 1 of 2 kernels"));
+	PSM_CHECK(Has(lines[1], "cs 0000000000000def") && Has(lines[1], "pages compared by 7 threads, PAGE MISMATCH")); // (first)
+	const Slot none[] = {{}, {0, 0, 16, 0}, {0, 0, 4, 0}};
+	PSM_CHECK(Has(Report(kernels, none, 43.0, 2, true)[0], "0 threads in 0 kernels compared, 0 mismatched -> VACUOUS"));
+	PSM_CHECK(!Has(Report(kernels, none, 43.0, 2)[0], "page groups")); // (without the word: not said)
+}
+
 PSM_TEST_MAIN()

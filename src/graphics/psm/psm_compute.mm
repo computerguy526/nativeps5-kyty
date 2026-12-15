@@ -1184,7 +1184,8 @@ std::vector<std::string> LoopReport(size_t most_kernels) {
 	}
 	std::vector<Loops::Slot> slots(c.kernels.size()); // (as far as the GPU has come)
 	std::memcpy(slots.data(), c.buffer.contents, slots.size() * sizeof(Loops::Slot));
-	return Loops::Report(c.kernels, slots, std::log2(static_cast<double>(DispatchWork())), most_kernels);
+	static const bool page_verify = Settings::ComputePageGroups(std::getenv("NPS5_PSM_PAGE_GROUPS")) == Settings::PageGroups::Verify;
+	return Loops::Report(c.kernels, slots, std::log2(static_cast<double>(DispatchWork())), most_kernels, page_verify);
 }
 
 void SetDispatchHook(DispatchHook hook) {

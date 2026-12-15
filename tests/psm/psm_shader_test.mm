@@ -1053,6 +1053,62 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(results[0] == results[1] && faults[0] == faults[1]);
 	CHECK(std::ranges::count(results[0], 0ull) > 100 && std::ranges::count(results[0], 0ull) < Bases * 4); // both kinds of page
 	CHECK(faults[0][0] != 0);
+
+	// NPS5_PSM_PAGE_GROUPS=verify: the reads keep their own values, the comparison is counted in the loop count slot's word 3;
+	// a grouped form that is wrong across a page's end (the mutant) is caught.
+	std::string verify = text;
+	verify.replace(verify.find("[[buffer(2)]]"), 13, "[[buffer(3)]]");
+	verify.replace(verify.find("{\n    ulong _7 = bases[id];"), 2, "{\n    uint psm_budget = 8u;\n");
+	auto unchecked = verify;
+	CHECK(MslGroupPages(unchecked, true) == 1 && unchecked.find("psm_pages_checked += psm_page_check(psm_loop_hits, _101, ") != std::string::npos);
+	CHECK(MslLoopCount(unchecked, nullptr, true) && unchecked.find("uint psm_pages_checked = 0u;") != std::string::npos &&
+	      unchecked.find("psm_pages_ended(psm_loop_hits, psm_pages_checked);") != std::string::npos);
+	CHECK(unchecked.find("ulong _101 = get_bda_pointer(") != std::string::npos); // (its own look-up stays)
+	auto mutant = unchecked;
+	const std::string pick = "const ulong page = offset + d < 16384u ? first : last;";
+	mutant.replace(mutant.find(pick), pick.size(), "const ulong page = first;");
+	for (int side = 0; side < 2; side++) {
+		NSError*       error   = nil;
+		id<MTLLibrary> library = [device newLibraryWithSource:@((side == 0 ? unchecked : mutant).c_str()) options:nil error:&error];
+		CHECK(library != nil);
+		if (library == nil) {
+			std::printf("%s\n", error.localizedDescription.UTF8String);
+			return;
+		}
+		id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"] error:&error];
+		id<MTLBuffer> table = [device newBufferWithLength:(Pages + 4) * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> fault = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> in    = [device newBufferWithBytes:bases.data() length:bases.size() * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> hits  = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		std::memset(fault.contents, 0, 64);
+		std::memset(hits.contents, 0, 16);
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : 0x100000000ull + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
+		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:0];
+		[e setBuffer:in offset:0 atIndex:1];
+		[e setBuffer:hits offset:0 atIndex:2];
+		[e setBuffer:out offset:0 atIndex:3];
+		[e useResource:table usage:MTLResourceUsageRead];
+		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		const uint32_t pages = static_cast<uint32_t*>(hits.contents)[3];
+		CHECK((pages & 0x7fffffffu) == Bases); // every thread compared
+		CHECK(((pages & 0x80000000u) != 0) == (side == 1));
+		if (side == 0) {
+			std::vector<uint64_t> own(static_cast<uint64_t*>(out.contents), static_cast<uint64_t*>(out.contents) + Bases * 8);
+			CHECK(own == results[0]); // the values are those without groups
+		}
+	}
 }
 
 // 64-bit atomics: result-less minimum and maximum on buffers and RG32Uint textures (Apple9), bitwise

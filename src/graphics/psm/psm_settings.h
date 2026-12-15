@@ -39,6 +39,21 @@ namespace Libs::Graphics::Psm::Settings {
 	return Dissolve::Threshold(psm, ms);
 }
 
+// NPS5_PSM_PAGE_GROUPS (raygpu round 3, default off): ShaderFlagPageGroups (one page table look-up for a run of reads off one
+// guest pointer, exact by construction; NPS5_PSM_SHADER_OPT bit 128 does it for every stage) for compute kernels only.
+// "1"/"on": the grouped form. "verify": the reads keep their own look-ups and are compared with the grouped ones (needs
+// NPS5_PSM_LOOP_COUNT=1; the "[psm] loops:" line says "page groups verify ... PASS|FAIL|VACUOUS"), a diagnostic, never a timing.
+enum class PageGroups : uint8_t { Off, On, Verify };
+[[nodiscard]] inline PageGroups ComputePageGroups(const char* text) {
+	if (!IsSet(text)) {
+		return PageGroups::Off;
+	}
+	if (std::strcmp(text, "verify") == 0 || std::strcmp(text, "2") == 0) {
+		return PageGroups::Verify;
+	}
+	return std::strcmp(text, "on") == 0 || On(text, false) ? PageGroups::On : PageGroups::Off;
+}
+
 // NPS5_PSM_CS_ONE_LANE (psmcs, default off): which wave64 compute programs the recompiler may run one guest
 // lane per Metal thread (when it proves them lane-local) instead of two. psm decides per program when it
 // translates it, so the recompiler's code generation (and its fingerprint) is the same either way; the

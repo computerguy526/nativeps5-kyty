@@ -67,6 +67,7 @@ struct State {
 	bool                     link      = false; // NPS5_PSM_LINK
 	bool                     adapt_outputs = false; // NPS5_PSM_ADAPT_OUTPUTS
 	uint32_t                 opt       = 0; // ShaderFlags added to every module
+	uint32_t                 cs_opt    = 0; // and to every compute module (NPS5_PSM_PAGE_GROUPS)
 	uint32_t                 budget    = 0; // NPS5_PSM_LOOP_BUDGET (0: the default)
 	std::mutex               mutex;
 	std::condition_variable  done;
@@ -174,7 +175,8 @@ uint64_t TextAbi(uint32_t flags) {
 
 uint64_t ShaderTextAbi() {
 	auto& s = S();
-	return Mix(TextAbi(s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u)), s.link ? 1 : 0);
+	const uint64_t h = Mix(TextAbi(s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u)), s.link ? 1 : 0);
+	return s.cs_opt != 0 ? Mix(h, s.cs_opt) : h; // (a list prepared without it is not prepared)
 }
 
 namespace {
@@ -394,6 +396,15 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	if (Env("NPS5_PSM_BOUNDS", BoundsDefault ? 1 : 0) != 0) s.opt |= ShaderFlagBounds;
 	if (Env("NPS5_PSM_LOOP_COUNT", 0) != 0) s.opt |= ShaderFlagLoopCount;
 	if (Env("NPS5_PSM_NODE_CALL", 0) != 0) s.opt |= ShaderFlagNodeCall; // (= NPS5_PSM_SHADER_OPT bit 2048)
+	switch (Settings::ComputePageGroups(std::getenv("NPS5_PSM_PAGE_GROUPS"))) {
+		case Settings::PageGroups::Off: break;
+		case Settings::PageGroups::On: s.cs_opt = ShaderFlagPageGroups; break;
+		case Settings::PageGroups::Verify: s.cs_opt = ShaderFlagPageGroups | ShaderFlagPageVerify; break;
+	}
+	if (s.cs_opt != 0) {
+		std::fprintf(stderr, "[psm] page groups: compute kernels, %s%s\n", (s.cs_opt & ShaderFlagPageVerify) != 0 ? "verify (reads compared)" : "grouped",
+		             (s.cs_opt & ShaderFlagPageVerify) != 0 && (s.opt & ShaderFlagLoopCount) == 0 ? " - NO NPS5_PSM_LOOP_COUNT: nothing is compared" : "");
+	}
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;
 	if (!s.dump.empty()) std::filesystem::create_directories(s.dump, error);
@@ -446,7 +457,7 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 	const auto asked = flags;
 	const auto need  = spare ? Jobs::Need::Spare : Jobs::Need::Soon;
 	if (s.unchecked) flags |= ShaderFlagUnchecked;
-	flags |= s.opt;
+	flags |= s.opt | (stage == ShaderType::Compute ? s.cs_opt : 0u);
 	uint64_t key = Mix(ConverterVersion(flags), id);
 	key          = Mix(key, (uint64_t {flags} << 32u) | missing_inputs);
 	key          = Mix(key, static_cast<uint64_t>(stage));
@@ -588,7 +599,8 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 		Build(again);
 		return again->module;
 	}
-	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
+	const uint32_t flags  = asked | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u) |
+	                       (record.stage == static_cast<uint32_t>(ShaderType::Compute) ? s.cs_opt : 0u);
 	const auto     stored = FindText(record, flags, id);
 	const bool     have   = stored.has_value();
 	if (!have && spirv.empty()) return nullptr;
@@ -745,7 +757,8 @@ id<MTLFunction> AdaptFragmentFunction(const ShaderModule* fragment, const uint32
 
 uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {
 	auto&          s     = S();
-	const uint32_t flags = Cache::FlagsOf(record.variant) | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u);
+	const uint32_t flags = Cache::FlagsOf(record.variant) | s.opt | (s.unchecked ? ShaderFlagUnchecked : 0u) |
+	                       (record.stage == static_cast<uint32_t>(ShaderType::Compute) ? s.cs_opt : 0u);
 	const auto     found = FindText(record, flags, 0);
 	return found.has_value() ? Cache::GetStore().TextBytes(found->text) : 0;
 }

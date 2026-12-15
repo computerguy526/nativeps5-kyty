@@ -106,6 +106,11 @@ enum ShaderFlags : uint32_t {
 	// (NPS5_PSM_SHADER_OPT bit 1048576; keel-gmem A2, off until tests/psm/val/ptr_ab.mm has measured it.) get_bda_pointer first
 	// tests the affine guest -> GPU segments of the page table buffer's tail (psm_segptr.h), then the table.
 	ShaderFlagSegmentPtr = 1u << 28u,
+	// Compute (no bit of NPS5_PSM_SHADER_OPT: NPS5_PSM_PAGE_GROUPS=verify, a diagnostic, with NPS5_PSM_LOOP_COUNT=1): the reads keep
+	// their own look-ups (the values are those without groups) and each one is compared with what ShaderFlagPageGroups would
+	// have read; a difference sets bit 31 of the kernel's loop count slot word 3, and each thread that compared adds 1 to its
+	// low bits (psm_loops.h: Slot::pages). Without the loop count (no loop, or no NPS5_PSM_LOOP_COUNT) the reads stay ungrouped.
+	ShaderFlagPageVerify = 1u << 29u,
 };
 inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
 inline constexpr uint32_t LoopCountBufferIndex      = 2;
@@ -256,7 +261,8 @@ uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
 
 // A step of SpirvToMsl (tests): ShaderFlagLoopCount. False: not the expected form, the text stays. uncounted: the
 // compare-and-swap loops with a cap of their own outside of the entry point, whose end is not seen.
-bool MslLoopCount(std::string& msl, uint32_t* uncounted = nullptr);
+// page_verify: also counts the threads that compared grouped page look-ups (MslGroupPages(msl, true) before it).
+bool MslLoopCount(std::string& msl, uint32_t* uncounted = nullptr, bool page_verify = false);
 
 // A step of SpirvToMsl (tests): bounds-checked dword reads without a branch. Returns the reads.
 uint32_t MslSelectReads(std::string& msl);
@@ -266,7 +272,8 @@ uint32_t MslVectorReads(std::string& msl);
 // A step of SpirvToMsl (tests): three or more reads in a row off one guest pointer look the page table
 // up once or twice (the first and the last read's page), as far as no read may be skipped in between.
 // The same pages are asked for, so the same ones are noted as missing. Returns the groups found.
-uint32_t MslGroupPages(std::string& msl);
+// verify (ShaderFlagPageVerify, needs MslLoopCount(msl, .., true) after it): the reads stay as they are and are compared.
+uint32_t MslGroupPages(std::string& msl, bool verify = false);
 
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);

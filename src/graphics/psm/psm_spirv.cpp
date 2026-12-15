@@ -1274,7 +1274,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			if ((flags & ShaderFlagSelectReads) != 0) MslSelectReads(msl);
 		}
 		if ((flags & ShaderFlagSwapCap) != 0) MslSwapCap(msl);
-		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
+		// (NPS5_PSM_PAGE_GROUPS=verify: only where the loop count's slot is there to say what it found.)
+		const bool counted     = (flags & ShaderFlagLoopCount) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute && scan.budget_var != 0;
+		const bool page_verify = (flags & ShaderFlagPageVerify) != 0;
+		if ((flags & ShaderFlagPageGroups) != 0 && (!page_verify || counted)) MslGroupPages(msl, page_verify);
 		if ((flags & ShaderFlagSegmentPtr) != 0 && refl.uses_bda) MslSegmentPointers(msl, SegmentPointerCount);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
@@ -1282,8 +1285,8 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		    scan.budget_var != 0 && MslDispatchBudget(msl)) {
 			refl.loop_words = std::max<uint32_t>(LoopBodyWords(spirv), 1u);
 		}
-		if ((flags & ShaderFlagLoopCount) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute && scan.budget_var != 0) {
-			MslLoopCount(msl);
+		if (counted) {
+			MslLoopCount(msl, nullptr, page_verify && (flags & ShaderFlagPageGroups) != 0);
 		}
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
@@ -1444,7 +1447,7 @@ uint32_t SizedComputeBudget(uint32_t loop_words) {
 	return SizedLoopBudget(loop_words, LoopBudgetCompute);
 }
 
-bool MslLoopCount(std::string& msl, uint32_t* uncounted) {
+bool MslLoopCount(std::string& msl, uint32_t* uncounted, bool page_verify) {
 	const std::string use = "using namespace metal;\n", entry = " main0(", budget = "    uint psm_budget = ";
 	const auto        main = msl.find(entry);
 	const auto        own  = main == std::string::npos ? main : msl.find(budget, main);
@@ -1453,8 +1456,10 @@ bool MslLoopCount(std::string& msl, uint32_t* uncounted) {
 	if (end == std::string::npos || msl.find(use) == std::string::npos || msl.find(use) > main || msl.compare(main + entry.size(), 1, ")") == 0) {
 		return false;
 	}
-	const std::string say = "psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);\n";
-	std::string       out = msl.substr(0, line + 1) + "    const uint psm_budget_given = psm_budget;\n    uint psm_swaps_out = 0u;\n";
+	const std::string say = std::string("psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);") +
+	                        (page_verify ? " psm_pages_ended(psm_loop_hits, psm_pages_checked);\n" : "\n");
+	std::string       out = msl.substr(0, line + 1) + "    const uint psm_budget_given = psm_budget;\n    uint psm_swaps_out = 0u;\n" +
+	                  (page_verify ? "    uint psm_pages_checked = 0u;\n" : "");
 	const std::string spent = "if (psm_retry == 0u) break;";
 	uint32_t          swaps = 0;
 	for (size_t pos = line + 1; pos <= end; ) { // the entry point's lines
@@ -1492,7 +1497,13 @@ bool MslLoopCount(std::string& msl, uint32_t* uncounted) {
 	           "    if (out) atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed);\n"
 	           "    if (swaps != 0u) atomic_fetch_add_explicit(hits + 1, swaps, memory_order_relaxed);\n"
 	           "    if (used > atomic_load_explicit(hits + 2, memory_order_relaxed)) atomic_fetch_max_explicit(hits + 2, used, memory_order_relaxed);\n"
-	           "}\n");
+	           "}\n" +
+	               std::string(page_verify ? "static inline __attribute__((always_inline)) void psm_pages_ended(device atomic_uint* hits, uint checked)\n"
+	                                         "{\n"
+	                                         "    if (checked != 0u && (atomic_load_explicit(hits + 3, memory_order_relaxed) & 0x7fffffffu) < 0x40000000u)\n"
+	                                         "        atomic_fetch_add_explicit(hits + 3, 1u, memory_order_relaxed);\n"
+	                                         "}\n"
+	                                       : ""));
 	msl = std::move(out);
 	return true;
 }
@@ -1760,7 +1771,7 @@ uint32_t MslVectorReads(std::string& msl) {
 	return rows;
 }
 
-uint32_t MslGroupPages(std::string& msl) {
+uint32_t MslGroupPages(std::string& msl, bool verify) {
 	constexpr uint32_t    PageBytes = 16384, MinReads = 3;
 	const std::string     call = " = get_bda_pointer(", table = ", (*spvDescriptorSet0.bda_pagetable), ";
 	std::vector<std::string> lines;
@@ -1827,12 +1838,24 @@ uint32_t MslGroupPages(std::string& msl) {
 		}
 		return true;
 	};
+	// verify: only reads of the entry point behind its budget's line (where MslLoopCount declares psm_pages_checked).
+	size_t from = 0;
+	if (verify) {
+		from = lines.size();
+		for (size_t i = 0, main = lines.size(); i < lines.size(); i++) {
+			if (main == lines.size() && lines[i].find(" main0(") != std::string::npos) main = i;
+			if (main != lines.size() && lines[i].starts_with("    uint psm_budget = ")) {
+				from = i + 1;
+				break;
+			}
+		}
+	}
 	uint32_t                                             groups = 0;
 	std::unordered_map<size_t, std::vector<std::string>> before;
 	std::unordered_map<size_t, std::string>              changed;
 	for (size_t i = 0; i < lines.size(); i++) {
 		Read first;
-		if (changed.contains(i) || !parse(i, first)) continue;
+		if (i < from || changed.contains(i) || !parse(i, first)) continue;
 		std::vector<Read> reads {first};
 		for (size_t j = i + 1; j < lines.size(); j++) {
 			Read next;
@@ -1861,8 +1884,9 @@ uint32_t MslGroupPages(std::string& msl) {
 		    pad + "}",
 		};
 		for (const auto& r: reads) {
-			changed[r.line] = pad + "ulong " + r.name + " = psm_in_page(psm_first" + n + ", psm_last" + n + ", uint(psm_lo" + n + ") & 16383u, " +
-			                  std::to_string(r.offset - low) + "u);";
+			const auto grouped = "psm_in_page(psm_first" + n + ", psm_last" + n + ", uint(psm_lo" + n + ") & 16383u, " + std::to_string(r.offset - low) + "u)";
+			changed[r.line]    = verify ? lines[r.line] + "\n" + pad + "psm_pages_checked += psm_page_check(psm_loop_hits, " + r.name + ", " + grouped + ");"
+			                            : pad + "ulong " + r.name + " = " + grouped + ";";
 		}
 	}
 	const std::string use = "using namespace metal;\n";
@@ -1881,7 +1905,12 @@ uint32_t MslGroupPages(std::string& msl) {
 	out.insert(out.find(use) + use.size(),
 	           "static inline __attribute__((always_inline)) ulong psm_in_page(ulong first, ulong last, uint offset, uint d)\n"
 	           "{\n    const ulong page = offset + d < 16384u ? first : last;\n"
-	           "    return page != 0ul ? page + ulong(d) : 0ul;\n}\n");
+	           "    return page != 0ul ? page + ulong(d) : 0ul;\n}\n" +
+	               std::string(verify ? "static inline __attribute__((always_inline)) uint psm_page_check(device atomic_uint* hits, ulong own, ulong grouped)\n"
+	                                    "{\n"
+	                                    "    if (own != grouped) atomic_fetch_or_explicit(hits + 3, 0x80000000u, memory_order_relaxed);\n"
+	                                    "    return 1u;\n}\n"
+	                                  : ""));
 	msl = std::move(out);
 	return groups;
 }

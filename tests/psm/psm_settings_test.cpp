@@ -49,6 +49,18 @@ PSM_TEST(cs_one_lane) {
 	PSM_CHECK(CsOneLane("1ee410d969a9880d,4bf3b92602fbe696", false, b));
 }
 
+// NPS5_PSM_PAGE_GROUPS: off unless asked; 1 / on = grouped, verify / 2 = compared; anything else is off.
+PSM_TEST(page_groups) {
+	PSM_CHECK(ComputePageGroups(nullptr) == PageGroups::Off);
+	PSM_CHECK(ComputePageGroups("") == PageGroups::Off);
+	PSM_CHECK(ComputePageGroups("0") == PageGroups::Off);
+	PSM_CHECK(ComputePageGroups("x") == PageGroups::Off);
+	PSM_CHECK(ComputePageGroups("1") == PageGroups::On);
+	PSM_CHECK(ComputePageGroups("on") == PageGroups::On);
+	PSM_CHECK(ComputePageGroups("verify") == PageGroups::Verify);
+	PSM_CHECK(ComputePageGroups("2") == PageGroups::Verify);
+}
+
 // KYTY_PIPELINE_SKIP: 1 (the shared preset) and not set leave the frame's budget in charge.
 PSM_TEST(draws_wait_for_pipelines) {
 	PSM_EQ(DrawWaitMs(nullptr, nullptr, nullptr), NoFixedWait);
