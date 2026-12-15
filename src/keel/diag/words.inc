@@ -356,7 +356,7 @@ KEEL_WORD(NPS5_NP_WEBAPI_INIT_OK, Bool, "", "recomp", "set by games; read in pkg
 KEEL_WORD(NPS5_OUTPUT, Str, "", "recomp", "set by games; read in pkg/emitter/patchoutput_test.go")
 KEEL_WORD(NPS5_PATCH_LEVELS, Str, "", "recomp", "per-level boolean patch flags: `<flag>:*=<v>,<level>=<v>,...` (ASTRO per-level GI: gi_probes, 1 = probes off); recomp nps5-one-recomp-v2rc5b")
 KEEL_WORD(NPS5_PATCH_LIVE_INVERT, Bool, "", "kyty", "`1` = the patch flag on means the feature is off (the toast and panel show the feature: GI ON when gi_probes is 0)")
-KEEL_WORD(NPS5_PATCH_LIVE_KEY, Str, "", "kyty", "`<patch key>` of one run-time patch setting that Shift+6 toggles live (toast `<label>: ON/OFF`, 4 help panel line with KYTY_SCENE_KEYS=1); ASTRO BOT EU 01.019 profile: `gi_probes` (v1.5.0, default unset = no key)")
+KEEL_WORD(NPS5_PATCH_LIVE_KEY, Str, "", "kyty", "`<patch key>` of one run-time patch setting that Shift+6 toggles live (toast `<label>: ON/OFF`, 4 help panel line with KYTY_SCENE_KEYS=1); ASTRO BOT EU 01.019 profile: `gi_probes` (v1.5.0, default unset = no key); on the Metal renderer ON is refused unless NPS5_PSM_TEX_COMPARE_NONDEPTH=1")
 KEEL_WORD(NPS5_PATCH_LIVE_LABEL, Str, "", "kyty", "name the Shift+6 toast and panel line show for NPS5_PATCH_LIVE_KEY (ASTRO BOT EU 01.019: `GI`)")
 KEEL_WORD(NPS5_PHYS_DTCLAMP_OBJ, Str, "", "kyty", "set by games; read in src/graphics/host_gpu/renderer/sceneSkip.cpp")
 KEEL_WORD(NPS5_PHYS_LIVE_OBJONLY, Bool, "", "kyty", "`1` = the live physics key toggles only the object dt clamps (a title without a world step shim; profile word of PPSA01325)")
