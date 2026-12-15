@@ -165,6 +165,30 @@ void Qos() {
 	}).join();
 #endif
 }
+
+// rcreview 12-15: the worker's first dispatch (an event queued before Start) asks Running(), as the overlay filter does; it must
+// see true, and reading it must not race with Start's jthread assignment (TSan: keel_pad_thread_tests built with -fsanitize=thread).
+PadThread* g_asked = nullptr;
+std::atomic<int> g_running_seen {0}, g_running_missed {0};
+void RunningFromWorker() {
+	setenv("KEEL_PAD_THREAD", "1", 1);
+	PadThread pad;
+	g_asked = &pad;
+	for (int i = 0; i < 4; ++i) {
+		SDL_Event e {};
+		e.type = PadThread::First;
+		e.gdevice.which = 7;
+		CHECK(SDL_PushEvent(&e));
+	}
+	pad.Start([](SDL_Event& e) {
+		if (e.gdevice.which != 7) return;
+		(g_asked->Running() ? g_running_seen : g_running_missed)++;
+	}, [] {});
+	std::this_thread::sleep_for(50ms);
+	pad.Stop();
+	CHECK(g_running_seen == 4 && g_running_missed == 0);
+	CHECK(!pad.Running());
+}
 } // namespace
 
 int main() {
@@ -173,6 +197,7 @@ int main() {
 	unsetenv("KEEL_QOS_TABLE");
 	Stall(false);
 	Stall(true);
+	RunningFromWorker();
 	Qos();
 	Ordering();
 	VirtualButton();

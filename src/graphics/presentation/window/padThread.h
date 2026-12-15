@@ -4,6 +4,7 @@
 #include "keel/host/frame_qos.h"
 
 #include <SDL3/SDL.h>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,9 @@ public:
 		const char* value = std::getenv("KEEL_PAD_THREAD");
 		if (!value || std::strcmp(value, "1") != 0 || Running()) return;
 
+		// Running() is read by the worker's first dispatch (the overlay filter) and the window thread: set before the thread
+		// exists, not by the jthread assignment the worker races with (rcreview 12-15).
+		running.store(true, std::memory_order_release);
 		worker = std::jthread([dispatch, tick](std::stop_token stop) {
 			Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::PadInput);
 			constexpr int batch = 64;
@@ -38,9 +42,12 @@ public:
 		});
 	}
 
-	// Start, Stop, Running and WaitEvent are window-thread only.
-	void Stop() { worker = std::jthread {}; }
-	bool Running() const { return worker.joinable(); }
+	// Start, Stop and WaitEvent are window-thread only; Running is safe from any thread (the worker asks it too).
+	void Stop() {
+		worker = std::jthread {}; // joins
+		running.store(false, std::memory_order_release);
+	}
+	bool Running() const { return running.load(std::memory_order_acquire); }
 
 	bool WaitEvent(SDL_Event* event, int timeout) const {
 		if (!Running()) return SDL_WaitEventTimeout(event, timeout);
@@ -61,7 +68,8 @@ public:
 	}
 
 private:
-	std::jthread worker;
+	std::atomic<bool> running {false};
+	std::jthread      worker;
 };
 
 extern PadThread g_pad_thread;
