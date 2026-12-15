@@ -277,6 +277,31 @@ void TestStallLabelScope(Fake::Schedule s) {
 	}
 	Stall::g_level.store(0);
 }
+// pg-drr 12-15: a label whose address lies outside the guest window (a misread packet; two 'psm completion' SIGSEGVs in
+// KWrite on Rayman) completes without its guest write and wake; its interrupt still comes; labels inside the window
+// (up to the last word below 2^40) are written as before.
+void TestLabelOutsideGuestWindow(Fake::Schedule s) {
+	CHECK(GuestWindow(0x5000, 4) && GuestWindow(GuestWindowLimit - 4, 4) && !GuestWindow(GuestWindowLimit - 2, 4));
+	CHECK(!GuestWindow(0, 4) && !GuestWindow(0x5000, 0) && !GuestWindow(0x48662001e1a0ull, 4) && !GuestWindow(UINT64_MAX - 3, 4));
+	Rig r(s);
+	r.back->BeginSubmission();
+	const uint64_t bad = 0x48662001e1a0ull, last = GuestWindowLimit - 8;
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(bad, 0x66, 2)));
+	r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(last, 0x77, 0)));
+	Fake::Flush(FlushCause::SliceEnd, true);
+	Fake::CompleteAll();
+	CHECK_EQ(Fake::Rd(bad, 4), uint64_t {0});        // never written
+	CHECK_EQ(Fake::Rd(last, 4), uint64_t {0x77});    // the window's last words still are
+	CHECK_EQ(r.core->RefusedWrites(), uint64_t {1});
+	bool wrote_bad = false, woke_bad = false, interrupt = false;
+	for (const auto& e: r.st.events) {
+		wrote_bad |= e.rfind("write 48662001e1a0", 0) == 0;
+		woke_bad |= e.rfind("wake 48662001e1a0", 0) == 0;
+		interrupt |= e == "interrupt 33 5";
+	}
+	CHECK(!wrote_bad && !woke_bad && interrupt);
+	CHECK(r.core->Completions() >= 2);
+}
 int main() {
 	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
 		TestSplitLabelVisibility(s);
@@ -287,6 +312,7 @@ int main() {
 		TestJournalLabelOver(s);
 		TestJournalNewerThanLabel(s);
 		TestStallLabelScope(s);
+		TestLabelOutsideGuestWindow(s);
 	}
 	const std::string a = RunStream(Fake::Schedule::Immediate);
 	CHECK(a.find("wait suspended") == std::string::npos);

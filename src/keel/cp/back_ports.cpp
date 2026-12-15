@@ -130,6 +130,19 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 		}
 		c = m_engine.table().Complete(id);
 		if (c.found) NoteEvent('c', c.address, static_cast<uint32_t>(c.size), c.value, 0);
+		if (c.found && c.write_guest && c.size != 0 && !GuestWindow(c.address, static_cast<uint64_t>(c.size))) [[unlikely]] {
+			// A label address no guest mapping can have (a corrupt or misread packet): the write would fault in the host.
+			// The label completes (its waits and interrupt still happen); the write and the wake are left out.
+			const uint64_t n = m_refused_writes.fetch_add(1, std::memory_order_relaxed);
+			if (n < 8) {
+				std::fprintf(stderr,
+				             "[keel-cp] label 0x%" PRIx64 " (size %u, value 0x%" PRIx64 ", kind %u) is outside the guest window: "
+				             "completed without its guest write (%" PRIu64 " so far)\n",
+				             c.address, static_cast<unsigned>(c.size), c.value, static_cast<unsigned>(c.kind), n + 1);
+			}
+			c.write_guest = false;
+			c.wake        = false;
+		}
 		if (c.found && c.write_guest && c.size != 0) {
 			const uint64_t v = c.value;
 			p->write(c.address, &v, static_cast<uint64_t>(c.size));
