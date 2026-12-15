@@ -88,6 +88,8 @@ void StopPrepare(); // what is being built is finished, the rest is left
 [[nodiscard]] uint64_t PrepareGaveUpMs();
 // Any number that changes when the prepare or a build makes progress of any kind (the stall supervisor's "work").
 [[nodiscard]] uint64_t PrepareProgressSignature();
+// The prepare is holding the game's first draw (its card is up): the stall supervisor reads the prepare's progress then, not the labels.
+[[nodiscard]] bool PrepareHoldsGame();
 // Whether everything the prepare will build is counted (the list is read and queued): until then a total is not the total and
 // the card shows no percent.
 [[nodiscard]] bool PrepareTotalKnown();

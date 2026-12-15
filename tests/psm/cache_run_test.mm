@@ -635,7 +635,7 @@ PSM_TEST(a_loader_that_hangs_does_not_hold_the_first_draw_forever) {
 }
 
 // The DRR load stall under the stall supervisor (permanent case): the list loader holds its token and does not come back
-// (NPS5_STALL_INJECT=prepare), the RC5 give-up is off: the first draw's wait is named (build-stuck at the prepare site, nothing
+// (NPS5_STALL_INJECT=prepare), the RC5 give-up is off: the first draw's wait is named (prepare-stuck at the prepare site, nothing
 // progresses) within KEEL_STALL_WORK_S, the report is written, and nothing else changes: when the hold ends, the list is built.
 // With the RC5 give-up sooner than the limit, the first draw goes on before any verdict (no message).
 PSM_TEST(a_loader_that_hangs_is_named_by_the_stall_watch) {
@@ -649,17 +649,17 @@ PSM_TEST(a_loader_that_hangs_is_named_by_the_stall_watch) {
 	                                                         "KEEL_STALL_REPORT=" + report});
 	const auto wall   = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	PSM_CHECK(r.text.find("NPS5_STALL_INJECT prepare") != std::string::npos);
-	PSM_CHECK(r.text.find("STALL MESSAGE The game has stopped responding. / Waiting for the graphics driver's shader compiler.") != std::string::npos);
-	PSM_CHECK(r.text.find("verdict build-stuck") != std::string::npos);
+	PSM_CHECK(r.text.find("STALL MESSAGE The game has stopped responding. / Shader preparation is not progressing.") != std::string::npos);
+	PSM_CHECK(r.text.find("verdict prepare-stuck") != std::string::npos);
 	const auto at = r.text.find("STALL SAID 1 at ");
 	PSM_CHECK(at != std::string::npos);
 	const auto ms = at != std::string::npos ? std::strtoull(r.text.c_str() + at + 16, nullptr, 10) : 0ull;
 	PSM_CHECK(ms >= 3000 && ms <= 5000); // KEEL_STALL_WORK_S + one poll (+ the start of the prepare)
-	std::printf("STALLCASE verdict=build-stuck site=prepare message_after_start_ms=%llu session_wall_s=%.1f\n", ms, wall);
+	std::printf("STALLCASE verdict=prepare-stuck site=prepare message_after_start_ms=%llu session_wall_s=%.1f\n", ms, wall);
 	std::ifstream      in(report);
 	std::ostringstream text;
 	text << in.rdbuf();
-	PSM_CHECK(text.str().find("verdict build-stuck") != std::string::npos);
+	PSM_CHECK(text.str().find("verdict prepare-stuck") != std::string::npos);
 	PSM_CHECK(text.str().find("prepare") != std::string::npos);
 	PSM_CHECK(r.text.find("cache: prepared") != std::string::npos); // (the hold ended: the list is still built)
 	// the RC5 give-up acts first: no verdict, no message

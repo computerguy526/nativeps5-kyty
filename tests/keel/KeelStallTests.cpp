@@ -130,14 +130,82 @@ void ModelRows() {
 			CHECK(d.verdict == Verdict::None || d.verdict == Verdict::Working);
 		}
 	}
-	// Prepare without progress: Working until KEEL_STALL_WORK_S, then BuildStuck
+	// Prepare without progress: Working until KEEL_STALL_WORK_S, then PrepareStuck (its own words)
 	{
 		Run      r;
 		uint64_t when = 0;
 		r.waits       = {W(Site::Prepare, 0)};
 		const auto d  = r.Until(0, 60000, &when, 0);
-		CHECK(d.verdict == Verdict::BuildStuck);
+		CHECK(d.verdict == Verdict::PrepareStuck);
 		CHECK(when >= 30000 && when <= 30500);
+		CHECK(std::string(VerdictWords(d.verdict)) == "Shader preparation is not progressing.");
+		CHECK(Says(d.verdict));
+	}
+	// First-start prepare card (12-15 night, Rayman): the game's label waits are older than the prepare wait and the GPU is idle.
+	// While the prepare progresses: no verdict at all, over ten minutes; the labels are not an orphan.
+	{
+		Run r;
+		r.waits = {W(Site::Label, 0, 0x4088000000), W(Site::Label, 0, 0x4088000040), W(Site::Prepare, 0)};
+		r.in.preparing = true;
+		for (uint64_t t = 0; t <= 600000; t += 500) {
+			r.in.work         = t / 2000;
+			r.waits[0].age_ms = t;
+			r.waits[1].age_ms = t > 100 ? t - 100 : 0;
+			r.waits[2].age_ms = t > 160 ? t - 160 : 0;
+			const auto d      = r.At(t);
+			CHECK(d.verdict == Verdict::None || d.verdict == Verdict::Working);
+			CHECK(!d.changed || !Says(d.verdict));
+		}
+	}
+	// ... also when only the preparing flag says so (no prepare wait registered) and when only the prepare wait does (no flag)
+	{
+		Run r;
+		r.waits        = {W(Site::Label, 0, 1)};
+		r.in.preparing = true;
+		for (uint64_t t = 0; t <= 120000; t += 500) {
+			r.in.work         = t / 2000;
+			r.waits[0].age_ms = t;
+			CHECK(!Says(r.At(t).verdict));
+		}
+		Run q;
+		q.waits = {W(Site::Label, 0, 1), W(Site::Prepare, 0)};
+		for (uint64_t t = 0; t <= 120000; t += 500) {
+			q.in.work         = t / 2000;
+			q.waits[0].age_ms = t;
+			q.waits[1].age_ms = t > 50 ? t - 50 : 0;
+			CHECK(!Says(q.At(t).verdict));
+		}
+	}
+	// Prepare stuck behind label waits: PrepareStuck at KEEL_STALL_WORK_S, never OrphanLabel (the flag alone, no waits either)
+	{
+		Run      r;
+		uint64_t when  = 0;
+		r.waits        = {W(Site::Label, 0, 1)};
+		r.in.preparing = true;
+		const auto d   = r.Until(0, 60000, &when, 0);
+		CHECK(d.verdict == Verdict::PrepareStuck);
+		CHECK(when >= 30000 && when <= 30500);
+		Run q;
+		q.in.preparing = true;
+		CHECK(q.Until(0, 60000, &when, 0).verdict == Verdict::PrepareStuck);
+	}
+	// Gameplay (the prepare is over: no flag, no prepare wait): the orphan label still fires with the same label waits
+	{
+		Run      r;
+		uint64_t when = 0;
+		r.waits       = {W(Site::Label, 0, 0x4088000000), W(Site::Label, 0, 0x4088000040)};
+		r.in.work     = 7;
+		CHECK(r.Until(0, 20000, &when, 0).verdict == Verdict::OrphanLabel);
+		CHECK(when >= 8000 && when <= 8500);
+		// a young build wait does not hide it
+		Run q;
+		q.waits = {W(Site::Label, 0, 1), W(Site::Build, 0, 2)};
+		for (uint64_t t = 0; t <= 9000; t += 500) {
+			q.waits[0].age_ms = t;
+			q.waits[1].age_ms = 100;
+			(void)q.At(t);
+		}
+		CHECK(q.At(9500).verdict == Verdict::OrphanLabel);
 	}
 	// Build: shorter work limit (as the tests set it)
 	{
