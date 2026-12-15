@@ -49,4 +49,21 @@ PSM_TEST(nothing_before_the_first_and_after_the_last_time) {
 	PSM_CHECK((saved == std::vector<uint64_t> {1, 2}));
 }
 
+PSM_TEST(a_trigger_saves_the_next_frames_besides_the_rule) {
+	DumpTimes             times;
+	std::vector<uint64_t> saved;
+	times.Init(nullptr, 20, 100);
+	for (uint64_t k = 1; k <= 300; k++) {
+		if (k == 150) times.Arm(3);
+		if (k == 151) times.Arm(1); // a second trigger inside the first one's frames adds none
+		if (times.Due(k, static_cast<double>(k) * 0.020)) saved.push_back(k);
+	}
+	PSM_CHECK((saved == std::vector<uint64_t> {100, 150, 151, 152, 200, 300}));
+	DumpTimes listed;
+	listed.Init("100", 2, 1);
+	listed.Arm(0); // at least one
+	PSM_CHECK(listed.Due(1, 0.0));
+	PSM_CHECK(!listed.Due(2, 0.02));
+}
+
 PSM_TEST_MAIN()

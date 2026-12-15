@@ -33,7 +33,15 @@ public:
 
 	// Once for every frame, `frame` from 1, `now` in seconds of any clock: is it saved? A time that comes while the
 	// frames of the one before are still being saved starts after them.
+	// A trigger (KYTY_DUMP_FRAMES_TRIGGER: the file appeared): the next n frames are saved, before and besides what
+	// the list or the every-n rule asks for.
+	void Arm(int n) { m_armed = std::max(m_armed, std::max(n, 1)); }
+
 	[[nodiscard]] bool Due(uint64_t frame, double now) {
+		if (m_armed > 0) {
+			m_armed--;
+			return true;
+		}
 		if (!m_listed) return frame % m_every == 0;
 		if (!m_started) m_started = true, m_zero = now;
 		if (m_left == 0 && m_next < m_at.size() && now - m_zero >= m_at[m_next]) m_left = m_burst, m_next++;
@@ -48,6 +56,7 @@ private:
 	uint64_t            m_every   = 1;
 	int                 m_burst   = 1;
 	int                 m_left    = 0;
+	int                 m_armed   = 0;
 	double              m_zero    = 0;
 	bool                m_listed  = false;
 	bool                m_started = false;

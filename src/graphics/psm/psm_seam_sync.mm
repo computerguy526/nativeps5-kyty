@@ -279,11 +279,10 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	g_guest_scheduler = this;
 	Keel::Stall::SetDebtProvider(1, &KytyLabelDebt, nullptr);
 	// KYTY_EOP_TIMESTAMPS=cbtime on psm (NPS5_PSM_EOP_CBTIME, psm_eop_clock.mm), as the Vulkan scheduler makes it.
+	// (Keel: the tick mirror is set in Fx::Connect.)
 	if (role == Role::Guest && EopTimestamps::CbTimeEnabled()) {
 		EopCompletionClock::CreateGuest(graphics, m_master.Handle());
 	}
-	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
-	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
 	if (LazyLead() > 0) {
 		setenv("KYTY_FLUSH_DEFER", std::to_string(LazyLead()).c_str(), 0);
 		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");

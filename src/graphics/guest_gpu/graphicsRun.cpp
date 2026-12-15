@@ -5,7 +5,6 @@
 #endif
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "keel/host/frame_qos.h"
-#include "hybrid/kytySnapState.h"
 
 #include "common/assert.h"
 #include "common/cpuPlacement.h"

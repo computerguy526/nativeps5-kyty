@@ -356,6 +356,13 @@ void Present(id<CAMetalDrawable> drawable, double interval) {
 			}
 		}];
 	}
+	if (link) {
+		const double at = Keel::Host::LinkClock::Get().PresentTime(CACurrentMediaTime(), g_last_shown.load(std::memory_order_relaxed), interval);
+		if (at > 0.0) {
+			[g.cb presentDrawable:drawable atTime:at];
+			return;
+		}
+	}
 	if (least > 0.0) {
 		[g.cb presentDrawable:drawable afterMinimumDuration:least];
 	} else {
@@ -702,6 +709,15 @@ void DumpFrame(id<MTLTexture> source) {
 	if (source == nil) {
 		return;
 	}
+	// KYTY_DUMP_FRAMES_TRIGGER=<file> (as the Vulkan swapchain's): the file appeared -> it goes, and the next
+	// NPS5_PSM_DUMP_BURST frames are saved (within the KYTY_DUMP_FRAMES budget; from the next present on: this one's is decided in PresentTexture).
+	static const char* trigger = std::getenv("KYTY_DUMP_FRAMES_TRIGGER");
+	if (trigger != nullptr && *trigger != 0 && access(trigger, F_OK) == 0 && unlink(trigger) == 0) {
+		g.dump_times.Arm(static_cast<int>(EnvInt("NPS5_PSM_DUMP_BURST", 20)));
+	}
+	// NPS5_PSM_DUMP_SHOWN: the frame's picture is the window's (DumpShown); =2 also this read of the display buffer.
+	const bool shown_too = !captured && g.dump_saved;
+	const bool level_pic = !captured && !g.level_file.empty();
 	if (!captured) {
 		if (!g.dump_due || (DumpShownMode() == 1 && g.dump_saved)) {
 			if (g.dump_due && DumpShownMode() == 1) {
