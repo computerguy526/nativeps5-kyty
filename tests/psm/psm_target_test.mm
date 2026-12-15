@@ -64,6 +64,13 @@ bool g_held = false; // dispatches held for the open pass
 void AskVertexWait() noexcept {}
 void NoteImage(const void*, bool) {}
 void NeedsPassEnd() noexcept {}
+uint32_t HoldAcross() noexcept {
+	return 0;
+}
+bool HeldClearOf(const void*, uint64_t, uint64_t) noexcept {
+	return false;
+}
+void NoteHeldAcross() noexcept {}
 bool HoldsDispatches() noexcept {
 	return g_held;
 }
@@ -92,6 +99,7 @@ id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* rp) {
 	g_encoder = [g_cb renderCommandEncoderWithDescriptor:rp];
 	return g_encoder;
 }
+void KeepHeldForNextPass() noexcept {}
 void EndRenderPass() {
 	[g_encoder endEncoding];
 	g_encoder = nil;
