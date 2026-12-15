@@ -692,10 +692,16 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto start = NowNs();
 	{
-		Keel::Stall::Scope waiting(Keel::Stall::Site::GpuTick, tick, static_cast<uint64_t>(reason));
+		// KEEL_STALL_WATCH: registered only once the wait has blocked for one 20 ms period (a short wait never writes the table),
+		// with the age of the whole wait.
+		const uint64_t     stall_stamp = Keel::Stall::On() ? Keel::Stall::Stamp() : 0;
+		Keel::Stall::LazyScope waiting;
 		std::unique_lock   lock(s.mutex);
 		while (s.completed.load(std::memory_order_relaxed) < tick && !s.lost.load()) {
 			s.done_cv.wait_for(lock, std::chrono::milliseconds(20));
+			if (stall_stamp != 0 && s.completed.load(std::memory_order_relaxed) < tick) {
+				waiting.NoteSince(stall_stamp, Keel::Stall::Site::GpuTick, tick, static_cast<uint64_t>(reason));
+			}
 			if (!recording && tick >= s.current.load(std::memory_order_relaxed) &&
 			    NowNs() - start > 100'000'000u) {
 				break; // the recording thread did not commit it: it may wait for this thread
@@ -944,9 +950,11 @@ void WaitPriorityOperations(uint64_t tick) {
 	if (tick >= CurrentTick() && CurrentTickHasPriorityWork() && Recording()) {
 		(void)Flush(FlushCause::Wait);
 	}
-	Keel::Stall::Scope waiting(Keel::Stall::Site::Priority, tick);
+	const uint64_t     stall_stamp = Keel::Stall::On() ? Keel::Stall::Stamp() : 0; // registered once the first wait timed out
+	Keel::Stall::LazyScope waiting;
 	std::unique_lock   lock(s.mutex);
 	while (!PriorityDoneLocked(s, tick) && !s.lost.load()) {
+		if (stall_stamp != 0) waiting.NoteSince(stall_stamp, Keel::Stall::Site::Priority, tick, 0);
 		s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
 	}
 }

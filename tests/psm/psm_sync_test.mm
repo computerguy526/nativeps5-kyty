@@ -774,7 +774,7 @@ static size_t Registered() {
 PSM_TEST(stall_scopes_are_left_on_every_path) {
 	if (!Start()) return;
 	Keel::Stall::g_level.store(1);
-	const auto taken = Keel::Stall::g_registry.taken.load();
+	const auto taken = Keel::Stall::Taken();
 	Sync::WaitIdle();
 	Sync::Wait(1, Sync::WaitReason::Tick); // long complete: returns before any slot
 	PSM_EQ(Registered(), size_t {0});
@@ -790,7 +790,7 @@ PSM_TEST(stall_scopes_are_left_on_every_path) {
 	Sync::WaitPriorityOperations(tick);
 	PSM_EQ(ran.load(), 1);
 	PSM_CHECK(during.load() >= 1);
-	PSM_CHECK(Keel::Stall::g_registry.taken.load() > taken);
+	PSM_CHECK(Keel::Stall::Taken() > taken);
 	PSM_EQ(Registered(), size_t {0});
 	// an injected hold in an interrupt operation: the runner's slot ages; it ends when the supervisor stops (shutdown)
 	std::atomic<uint64_t> flips {0};

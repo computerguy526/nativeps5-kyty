@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -74,9 +75,30 @@ inline std::atomic<uint64_t (*)()> g_clock {nullptr}; // tests: a fake clock (ns
 [[nodiscard]] inline bool On() noexcept {
 	return g_level.load(std::memory_order_relaxed) != 0;
 }
-[[nodiscard]] inline uint64_t NowNs() noexcept {
+// The clock. Begin stamps with mach_approximate_time (~1 ns, 14 us steps; clock_gettime_nsec_np costs ~9 ns, mach_absolute_time
+// ~5 ns): a wait is judged in seconds. The stamp is kept as raw ticks and scaled to ns by whoever reads it (ToNs, the monitor).
+// A fake clock (tests) returns ns and wins everywhere (ToNs is then the identity).
+struct TickScale {
+	uint32_t numer = 1, denom = 1;
+	TickScale() noexcept {
+		mach_timebase_info_data_t tb {};
+		if (mach_timebase_info(&tb) == 0 && tb.denom != 0) {
+			numer = tb.numer;
+			denom = tb.denom;
+		}
+	}
+};
+[[nodiscard]] inline uint64_t Stamp() noexcept {
 	if (auto* c = g_clock.load(std::memory_order_relaxed); c != nullptr) [[unlikely]] return c();
-	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	return mach_approximate_time();
+}
+[[nodiscard]] inline uint64_t ToNs(uint64_t stamp) noexcept {
+	if (g_clock.load(std::memory_order_relaxed) != nullptr) [[unlikely]] return stamp;
+	static const TickScale scale;
+	return (stamp / scale.denom) * scale.numer + (stamp % scale.denom) * scale.numer / scale.denom;
+}
+[[nodiscard]] inline uint64_t NowNs() noexcept {
+	return ToNs(Stamp());
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -84,15 +106,16 @@ inline std::atomic<uint64_t (*)()> g_clock {nullptr}; // tests: a fake clock (ns
 inline constexpr uint32_t kSlots = 64;
 inline constexpr uint32_t kBusy  = 0xffffffffu; // a slot being filled
 
-struct Slot {
+struct alignas(64) Slot { // one cache line a slot: two threads never share a line
 	std::atomic<uint32_t> site {0}; // Site; 0 free, kBusy being filled
 	std::atomic<uint32_t> thread {0};
 	std::atomic<uint64_t> since_ns {0}, a {0}, b {0}, owed {0};
+	std::atomic<uint64_t> taken {0}; // how often this slot was taken (written by the thread that holds it only)
 	std::atomic<uint64_t> gen {0}; // a sequence lock: odd while the slot is written (a reader that saw it change drops what it read)
 };
 struct Registry {
 	Slot                  slots[kSlots];
-	std::atomic<uint64_t> taken {0}, overflow {0};
+	alignas(64) std::atomic<uint64_t> overflow {0}; // only a full table writes here
 };
 inline Registry g_registry;
 
@@ -106,11 +129,19 @@ inline Registry g_registry;
 	return tag;
 }
 
+// Waits begun since the start (sum over the slots; the monitor and the tests read it, the hot path never touches a shared counter).
+[[nodiscard]] inline uint64_t Taken() noexcept {
+	uint64_t n = 0;
+	for (uint32_t k = 0; k < kSlots; k++) n += g_registry.slots[k].taken.load(std::memory_order_relaxed);
+	return n;
+}
+
 // A slot for `site` (any thread). -1: off or the table is full (counted).
-inline int Begin(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
+inline int BeginAt(uint64_t stamp, Site site, uint64_t a, uint64_t b) noexcept {
 	auto&          r     = g_registry;
 	const uint32_t tag   = ThreadTag();
-	const uint32_t start = (tag * 2654435761u) % kSlots;
+	static thread_local uint32_t hint = 0xffffffffu; // the slot this thread took last: free again after its End, on its own line
+	const uint32_t start = hint != 0xffffffffu ? hint : (tag * 2654435761u) % kSlots;
 	for (uint32_t i = 0; i < kSlots; i++) {
 		const uint32_t k        = (start + i) % kSlots;
 		Slot&          s        = r.slots[k];
@@ -119,28 +150,34 @@ inline int Begin(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
 		    !s.site.compare_exchange_strong(expected, kBusy, std::memory_order_acquire, std::memory_order_relaxed)) {
 			continue;
 		}
-		s.gen.fetch_add(1, std::memory_order_relaxed); // odd
+		const uint64_t g = s.gen.load(std::memory_order_relaxed); // this thread holds the slot: the only writer
+		s.gen.store(g + 1, std::memory_order_relaxed); // odd
 		std::atomic_thread_fence(std::memory_order_release);
-		s.since_ns.store(NowNs(), std::memory_order_relaxed);
+		s.since_ns.store(stamp, std::memory_order_relaxed); // raw ticks (ToNs)
 		s.a.store(a, std::memory_order_relaxed);
 		s.b.store(b, std::memory_order_relaxed);
 		s.owed.store(0, std::memory_order_relaxed);
 		s.thread.store(tag, std::memory_order_relaxed);
 		s.site.store(static_cast<uint32_t>(site), std::memory_order_relaxed);
-		s.gen.fetch_add(1, std::memory_order_release); // even
-		r.taken.fetch_add(1, std::memory_order_relaxed);
+		s.gen.store(g + 2, std::memory_order_release); // even
+		s.taken.store(s.taken.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		hint = k;
 		return static_cast<int>(k);
 	}
 	r.overflow.fetch_add(1, std::memory_order_relaxed);
 	return -1;
 }
+inline int Begin(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
+	return BeginAt(Stamp(), site, a, b);
+}
 inline void End(int slot) noexcept {
 	if (slot < 0 || slot >= static_cast<int>(kSlots)) return;
 	Slot& s = g_registry.slots[slot];
-	s.gen.fetch_add(1, std::memory_order_relaxed); // odd
+	const uint64_t g = s.gen.load(std::memory_order_relaxed); // the holder is the only writer
+	s.gen.store(g + 1, std::memory_order_relaxed); // odd
 	std::atomic_thread_fence(std::memory_order_release);
 	s.site.store(kBusy, std::memory_order_relaxed);
-	s.gen.fetch_add(1, std::memory_order_release); // even
+	s.gen.store(g + 2, std::memory_order_release); // even
 	s.site.store(0, std::memory_order_release);    // free: a Begin may take it now
 }
 // What the waiter knows of who still owes its word (a GPU tick; 0: nobody it knows of).
@@ -177,6 +214,11 @@ public:
 	void Note(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
 		if (m_slot < 0 && g_level.load(std::memory_order_relaxed) != 0) [[unlikely]] m_slot = Begin(site, a, b);
 	}
+	// Late registration for a wait that began at `stamp` (Stamp() taken when it began): a fast wait never writes the table, a
+	// blocked one is in it with its true age. The caller reads Stamp() only when On().
+	void NoteSince(uint64_t stamp, Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
+		if (m_slot < 0 && g_level.load(std::memory_order_relaxed) != 0) [[unlikely]] m_slot = BeginAt(stamp, site, a, b);
+	}
 
 private:
 	int m_slot = -1;
@@ -201,7 +243,7 @@ inline size_t Snapshot(WaitView* out, size_t max_out, uint64_t now_ns) noexcept 
 		if (site == 0 || site == kBusy) continue;
 		WaitView v;
 		v.site            = static_cast<Site>(site);
-		const uint64_t at = s.since_ns.load(std::memory_order_relaxed);
+		const uint64_t at = ToNs(s.since_ns.load(std::memory_order_relaxed));
 		v.a               = s.a.load(std::memory_order_relaxed);
 		v.b               = s.b.load(std::memory_order_relaxed);
 		v.owed            = s.owed.load(std::memory_order_relaxed);

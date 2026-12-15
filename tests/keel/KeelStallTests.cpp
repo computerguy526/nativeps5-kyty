@@ -332,9 +332,9 @@ void RegistryTests() {
 	// off: nothing taken
 	{
 		g_level.store(0);
-		const auto taken = g_registry.taken.load();
+		const auto taken = Taken();
 		{ Scope s(Site::GpuTick); }
-		CHECK_EQ(g_registry.taken.load(), taken);
+		CHECK_EQ(Taken(), taken);
 		g_level.store(1);
 	}
 	// full: counted, nothing waits
@@ -517,6 +517,52 @@ void MonitorEndToEnd() {
 	g_level.store(0);
 }
 
+// Micro-benchmark of the on-path cost (ns per Scope, watch off and on, one thread and 4 threads on distinct work). Prints the
+// numbers; the checks are loose bounds that catch a regression to a contended or fenced path, not a stopwatch of the machine.
+double NsPerScope(int level, int threads, uint32_t iters) {
+	g_level.store(level);
+	std::atomic<int> ready {0};
+	std::atomic<bool> go {false};
+	std::vector<std::thread> ts;
+	std::atomic<uint64_t> sink {0}, cpu_ns {0};
+	for (int t = 0; t < threads; t++) {
+		ts.emplace_back([&, t] {
+			ready.fetch_add(1);
+			while (!go.load()) {}
+			uint64_t acc = 0;
+			const uint64_t c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); // CPU time of this thread: a busy machine does not count
+			for (uint32_t i = 0; i < iters; i++) {
+				Scope s(Site::GpuTick, i, static_cast<uint64_t>(t));
+				acc += i;
+			}
+			cpu_ns.fetch_add(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0);
+			sink.fetch_add(acc);
+		});
+	}
+	while (ready.load() < threads) {}
+	go.store(true);
+	for (auto& t: ts) t.join();
+	g_level.store(1);
+	return static_cast<double>(cpu_ns.load()) / static_cast<double>(iters) / threads; // CPU ns per Scope
+}
+void Bench() {
+	constexpr uint32_t kN = 2'000'000;
+	(void)NsPerScope(1, 1, 100000); // warm
+	const double off1 = NsPerScope(0, 1, kN), on1 = NsPerScope(1, 1, kN);
+	const double off4 = NsPerScope(0, 4, kN), on4 = NsPerScope(1, 4, kN);
+	std::printf("bench ns/scope: off 1t %.2f, on 1t %.2f; off 4t %.2f, on 4t %.2f\n", off1, on1, off4, on4);
+#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+	constexpr bool kTimed = false; // instrumented: the numbers say nothing about the real cost
+#else
+	constexpr bool kTimed = true;
+#endif
+	CHECK(!kTimed || off1 < 3.0);
+	CHECK(!kTimed || on1 < 25.0);
+	CHECK(!kTimed || on4 < 120.0);
+	WaitView v[kSlots];
+	CHECK_EQ(Snapshot(v, kSlots, NowNs()), 0u);
+}
+
 } // namespace
 
 int main() {
@@ -525,5 +571,6 @@ int main() {
 	InjectWords();
 	Words();
 	MonitorEndToEnd();
+	Bench();
 	return Finish("KeelStallTests");
 }
