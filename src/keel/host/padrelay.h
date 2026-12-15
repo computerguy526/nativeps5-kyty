@@ -90,7 +90,10 @@ public:
 	~PadRelay();
 
 	// One round at `now_us` (monotonic microseconds): periodic checks, read, publish, apply output.
-	void Step(uint64_t now_us);
+	void Step(uint64_t now_us, bool events = false);
+	// In event mode Step only services output and sensor maintenance. The
+	// controller callback owns the touch map and orientation history.
+	void PublishEvent(const PadSample& data, bool has_sensors, uint64_t now_us);
 
 	// Counters for tests and status lines.
 	uint64_t Published() const { return m_published; }
@@ -102,6 +105,9 @@ public:
 private:
 	void Log(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 	void ApplyOutput();
+	KytyGpuPadState Encode(const PadSample& data);
+	void PrepareGyro(const PadSample& data, uint64_t now_us, float gyro[3]);
+	void SendMotion(const Hybrid::PadMotion::Sample& sample);
 	void Recheck(uint64_t now_us);
 
 	PadBackend&                m_pad;

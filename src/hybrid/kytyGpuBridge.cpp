@@ -62,6 +62,7 @@
 #include "libs/controller.h"
 #include "libs/dualSenseHaptics.h"
 #include "libs/padData.h"
+#include "libs/padEvents.h"
 #include "loader/symbolDatabase.h"
 #include "loader/timer.h"
 #include "loader/x64InstructionEmulator.h"
@@ -1616,10 +1617,15 @@ int ApiStartGraphics() {
 		Log(0, "input relay: off (the host plays a scripted pad)");
 	}
 	if (g_host.publish_pad != nullptr && !scripted_pad) {
-		// KEEL_HOST=1 (keel/* only, default 0): the same relay through Keel's host shell (src/keel/host).
-		if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		// Both host modes use the event subscription when requested.
+		if (Libs::Controller::PadEventsEnabled() || Keel::Host::Selected() == Keel::Host::Impl::Keel) {
 			g_relay = std::thread([] {
-				Keel::Host::RunKytyPadRelay(g_host, g_relay_stop, g_relay_period_us,
+				auto callbacks = g_host;
+				// With the script override, keep output but leave port 0 to its sole writer.
+				if (Libs::Controller::PadEventsEnabled() && (g_host_info.flags & KYTY_GPU_HOST_SCRIPTED_PAD)) {
+					callbacks.publish_pad = nullptr;
+				}
+				Keel::Host::RunKytyPadRelay(callbacks, g_relay_stop, g_relay_period_us,
 				                            [](const char* line) { Log(0, "%s", line); });
 			});
 		} else {

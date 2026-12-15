@@ -9,6 +9,7 @@
 #include "hybrid/virtualPad.h"
 #include "libs/controller.h"
 #include "libs/padData.h"
+#include "libs/padEvents.h"
 
 #include <SDL3/SDL.h>
 
@@ -24,6 +25,11 @@ namespace {
 namespace Controller = Libs::Controller;
 namespace PM         = Hybrid::PadMotion;
 
+uint64_t NowUs() {
+	const auto now = std::chrono::steady_clock::now().time_since_epoch();
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
 class KytyPadBackend final : public PadBackend {
 public:
 	explicit KytyPadBackend(int handle): m_handle(handle) {}
@@ -31,6 +37,11 @@ public:
 	bool ReadState(PadSample& out) override {
 		Controller::PadData data {};
 		if (Controller::PadReadState(m_handle, &data) != 0) return false;
+		Convert(data, out);
+		return true;
+	}
+
+	void Convert(const Controller::PadData& data, PadSample& out) {
 		out.buttons   = data.buttons;
 		out.sticks[0] = data.left_stick_x;
 		out.sticks[1] = data.left_stick_y;
@@ -53,7 +64,6 @@ public:
 			Common::LatTrace::Log("pad", out.buttons);
 			m_last_buttons = out.buttons;
 		}
-		return true;
 	}
 
 	PadSensors Sensors() override {
@@ -150,7 +160,8 @@ void RunKytyPadRelay(const KytyGpuHostCallbacks& host, const std::atomic<bool>& 
 		const bool ok = virtual_pad.Start(kind);
 		if (log) log(ok ? "input relay: ASTROHYBRID_PAD_VIRTUAL: virtual pad attached" : "input relay: ASTROHYBRID_PAD_VIRTUAL: FAILED to attach");
 	}
-	if (log) log("input relay: keel host (KEEL_HOST=1)");
+	const bool events = Controller::PadEventsEnabled();
+	if (log) log(events ? "input relay: event-driven (KEEL_PAD=1)" : "input relay: keel host (KEEL_HOST=1)");
 	KytyPadBackend backend(handle);
 	PadRelayConfig cfg;
 	cfg.motion_env = std::getenv("ASTROHYBRID_PAD_MOTION");
@@ -158,10 +169,23 @@ void RunKytyPadRelay(const KytyGpuHostCallbacks& host, const std::atomic<bool>& 
 	cfg.motion_rec = std::getenv("ASTROHYBRID_PAD_MOTION_REC");
 	cfg.dyld_path  = std::getenv("DYLD_LIBRARY_PATH");
 	PadRelay relay(backend, host, cfg, log);
-	const auto step = [&relay] {
-		const auto now = std::chrono::steady_clock::now().time_since_epoch();
-		relay.Step(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
-	};
+	struct Subscription {
+		KytyPadBackend& backend;
+		PadRelay& relay;
+		int handle;
+		~Subscription() {
+			if (handle >= 0) Controller::SetPadEvent(handle, nullptr, nullptr);
+		}
+	} subscription{backend, relay, events && host.publish_pad != nullptr ? handle : -1};
+	if (subscription.handle >= 0) {
+		Controller::SetPadEvent(handle, [](void* context, const Controller::PadData& data, bool sensors) {
+			auto& sub = *static_cast<Subscription*>(context);
+			PadSample sample;
+			sub.backend.Convert(data, sample);
+			sub.relay.PublishEvent(sample, sensors, NowUs());
+		}, &subscription);
+	}
+	const auto step = [&relay, events] { relay.Step(NowUs(), events); };
 	// KEEL_PAD_THREAD=1: the old shape (a thread sleeping for the period). Default under KEEL_HOST=1: a GCD timer on a serial
 	// queue at user-interactive QoS with a small leeway (input latency, and the kernel schedules it like the UI it serves).
 	const char* thread_env = std::getenv("KEEL_PAD_THREAD");

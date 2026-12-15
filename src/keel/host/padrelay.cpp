@@ -100,7 +100,65 @@ void PadRelay::Recheck(uint64_t now_us) {
 	}
 }
 
-void PadRelay::Step(uint64_t now_us) {
+KytyGpuPadState PadRelay::Encode(const PadSample& data) {
+	KytyGpuPadState state {};
+	state.buttons   = data.buttons;
+	std::memcpy(state.sticks, data.sticks, 4);
+	state.l2        = data.l2;
+	state.r2        = data.r2;
+	state.connected = data.connected ? 1 : 0;
+	Hybrid::PadTouch::Contact contacts[2];
+	m_slots.Map(data.touch_num, data.touch, contacts);
+	for (int i = 0; i < 2; ++i) {
+		state.touch[i].active = contacts[i].active ? 1 : 0;
+		state.touch[i].x      = contacts[i].x;
+		state.touch[i].y      = contacts[i].y;
+		state.touch[i].id     = contacts[i].id;
+	}
+	return state;
+}
+
+void PadRelay::PrepareGyro(const PadSample& data, uint64_t now_us, float gyro[3]) {
+	const float* q      = data.orientation;
+	// A pad without a gyroscope (emulated tilt) reports orientation only: derive the rate.
+	if (m_prev_valid && gyro[0] == 0.0f && gyro[1] == 0.0f && gyro[2] == 0.0f) {
+		(void)PM::RateFromOrientation(m_prev_q, q, static_cast<float>(now_us - m_prev_us) * 1e-6f, gyro);
+	}
+	std::memcpy(m_prev_q, q, sizeof(m_prev_q));
+	m_prev_us    = now_us;
+	m_prev_valid = true;
+}
+
+void PadRelay::SendMotion(const PM::Sample& sample) {
+	KytyGpuPadMotion sensors {};
+	std::memcpy(sensors.acceleration, sample.accel, sizeof sensors.acceleration);
+	std::memcpy(sensors.angular_velocity, sample.gyro, sizeof sensors.angular_velocity);
+	m_host.publish_pad_motion(m_host.user, 0, &sensors);
+}
+
+void PadRelay::PublishEvent(const PadSample& data, bool has_sensors, uint64_t now_us) {
+	if (m_host.publish_pad == nullptr) return;
+	const auto state = Encode(data);
+	if (m_host.publish_pad_motion != nullptr && PM::Wanted(m_cfg.motion_env, has_sensors)) {
+		float gyro[3] = {data.gyro[0], data.gyro[1], data.gyro[2]};
+		PrepareGyro(data, now_us, gyro);
+		PM::Sample sample;
+		if (PM::FromPadData(data.accel_g, gyro, now_us, &sample)) {
+			SendMotion(sample);
+			if (m_rec != nullptr) {
+				const auto text = PM::FormatTraceLine(sample);
+				std::fwrite(text.data(), 1, text.size(), m_rec);
+			}
+		}
+	} else if (m_prev_valid) {
+		// No following tick to age out a disconnected sensor's last rotation.
+		SendMotion(PM::Sample{});
+		m_prev_valid = false;
+	}
+	m_host.publish_pad(m_host.user, 0, &state);
+}
+
+void PadRelay::Step(uint64_t now_us, bool events) {
 	KEEL_SIGNPOST_INTERVAL(sp, "pad_step");
 	if (!m_started) {
 		m_started = true;
@@ -109,32 +167,24 @@ void PadRelay::Step(uint64_t now_us) {
 	if (now_us < m_check_us) m_check_us = now_us; // a clock that went back must not turn every round into a re-check
 	if (now_us - m_check_us >= m_cfg.recheck_us) Recheck(now_us);
 
+	if (events) {
+		if (m_motion && m_cfg.motion_log && now_us - m_log_us >= m_cfg.log_period_us) {
+			m_log_us = now_us;
+			const auto status = m_pad.Motion();
+			const auto plan = PM::PlanRelay(m_pad_has_sensors, status.have && status.live);
+			const auto line = m_pad.StatusLine(m_pad_has_sensors, status, plan.motion_flagged);
+			if (!line.empty()) Log("%s", line.c_str());
+		}
+		ApplyOutput();
+		return;
+	}
+
 	PadSample data;
 	if (m_pad.ReadState(data) && m_host.publish_pad != nullptr) {
-		KytyGpuPadState state {};
-		state.buttons   = data.buttons;
-		std::memcpy(state.sticks, data.sticks, 4);
-		state.l2        = data.l2;
-		state.r2        = data.r2;
-		state.connected = data.connected ? 1 : 0;
-		Hybrid::PadTouch::Contact contacts[2];
-		m_slots.Map(data.touch_num, data.touch, contacts);
-		for (int i = 0; i < 2; ++i) {
-			state.touch[i].active = contacts[i].active ? 1 : 0;
-			state.touch[i].x      = contacts[i].x;
-			state.touch[i].y      = contacts[i].y;
-			state.touch[i].id     = contacts[i].id;
-		}
+		const auto state = Encode(data);
 		if (m_motion) {
 			float       gyro[3] = {data.gyro[0], data.gyro[1], data.gyro[2]};
-			const float* q      = data.orientation;
-			// A pad without a gyroscope (emulated tilt) reports orientation only: derive the rate.
-			if (m_prev_valid && gyro[0] == 0.0f && gyro[1] == 0.0f && gyro[2] == 0.0f) {
-				(void)PM::RateFromOrientation(m_prev_q, q, static_cast<float>(now_us - m_prev_us) * 1e-6f, gyro);
-			}
-			std::memcpy(m_prev_q, q, sizeof(m_prev_q));
-			m_prev_us    = now_us;
-			m_prev_valid = true;
+			PrepareGyro(data, now_us, gyro);
 			const PadMotionStatus st = m_pad.Motion();
 			const auto plan = PM::PlanRelay(m_pad_has_sensors, st.have && st.live);
 			if (plan.motion_flagged != m_motion_held) {
@@ -148,10 +198,7 @@ void PadRelay::Step(uint64_t now_us) {
 			}
 			PM::Sample sample;
 			if (PM::FromPadData(data.accel_g, gyro, now_us, &sample)) {
-				KytyGpuPadMotion sensors {};
-				std::memcpy(sensors.acceleration, sample.accel, sizeof sensors.acceleration);
-				std::memcpy(sensors.angular_velocity, sample.gyro, sizeof sensors.angular_velocity);
-				m_host.publish_pad_motion(m_host.user, 0, &sensors);
+				SendMotion(sample);
 				m_last_sample = sample;
 				++m_motion_n;
 				m_rate.Add(now_us);
