@@ -206,6 +206,8 @@ struct State {
 		id<MTLBuffer> buffer  = nil;
 		uint64_t      offset  = 0;
 		uint32_t      dwords = 0, value = 0;
+		id<MTLBuffer> src    = nil; // a staged write (NPS5_PSM_WD_HOLD): copied, not filled
+		uint64_t      src_offset = 0;
 	};
 	std::vector<SmallFill> small_fills;
 
@@ -1766,12 +1768,35 @@ static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder) {
 		BeforeDispatch(encoder, true);
 		[encoder setComputePipelineState:pipeline];
 		bool first = true;
+		bool copies = false; // the pipeline set is the fill's
+		id<MTLComputePipelineState> copy_pipeline = nil; // (found with the first staged write)
 		for (const auto& fill: s.small_fills) {
 			if (s.concurrent_open && !std::exchange(first, false)) {
 				[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers]; // two may be to one address
 			}
 			if (s.marks != nullptr) {
 				s.marks->Note(fill.address, fill.address + fill.dwords * 4u, s.encoder_serial);
+			}
+			if (fill.src != nil) {
+				if (copy_pipeline == nil) {
+					copy_pipeline = Compute::BuiltinPipeline("psm_copy", g_kernels, @"psm_copy");
+				}
+				if (copy_pipeline == nil) {
+					continue;
+				}
+				if (!copies) {
+					[encoder setComputePipelineState:copy_pipeline];
+					copies = true;
+				}
+				[encoder setBuffer:fill.buffer offset:fill.offset atIndex:0];
+				[encoder setBuffer:fill.src offset:fill.src_offset atIndex:1];
+				const auto group = std::min<uint64_t>(copy_pipeline.maxTotalThreadsPerThreadgroup, 256);
+				[encoder dispatchThreads:MTLSizeMake(fill.dwords, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint64_t>(group, fill.dwords), 1, 1)];
+				continue;
+			}
+			if (copies) {
+				[encoder setComputePipelineState:pipeline];
+				copies = false;
 			}
 			[encoder setBuffer:fill.buffer offset:fill.offset atIndex:0];
 			[encoder setBytes:&fill.value length:sizeof(fill.value) atIndex:1];
@@ -1981,17 +2006,6 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 		return false;
 	}
 	static const bool wd_hold = EnvBool("NPS5_PSM_WD_HOLD", false);
-	if (wd_hold) [[unlikely]] { // (the word's own log: sizes of the writes that reach the GPU timeline, and whether a pass was open)
-		static uint64_t seen = 0, sizes[4] = {}, open = 0;
-		sizes[bytes <= 4 ? 0 : bytes <= 8 ? 1 : bytes <= 16 ? 2 : 3]++;
-		open += S().pass_open ? 1u : 0u;
-		if (++seen % 5000 == 0) {
-			PSM_LOG("wd-hold: %llu GPU writes: <=4 B %llu, <=8 B %llu, <=16 B %llu, more %llu; pass open %llu",
-			        static_cast<unsigned long long>(seen), static_cast<unsigned long long>(sizes[0]),
-			        static_cast<unsigned long long>(sizes[1]), static_cast<unsigned long long>(sizes[2]),
-			        static_cast<unsigned long long>(sizes[3]), static_cast<unsigned long long>(open));
-		}
-	}
 	Memory::UploadRef staged;
 	if (!wd_hold) { // (the word off: as it was, the upload first)
 		staged = Memory::Upload(data, bytes, 16);
@@ -2002,15 +2016,14 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	NoteGpuWrite(dst, bytes);
 	NoteSmallWrite(dst, bytes);
 	if (auto& s = S(); HoldLogic::MayQueueWrite(wd_hold, s.pass_open, bytes, s.small_fills.size())) [[unlikely]] {
-		uint32_t   words[4] = {};
-		const auto n        = HoldLogic::SplitWrite(data, bytes, words);
-		for (size_t i = 0; i < n; i++) {
-			s.small_fills.push_back({dst + i * 4u, ref.buffer, ref.offset + i * 4u, 1u, words[i]});
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer != nil) {
+			s.small_fills.push_back({dst, ref.buffer, ref.offset, static_cast<uint32_t>(bytes / 4u), 0, staged.buffer, staged.offset});
+			s.stats.fills_held.fetch_add(1, std::memory_order_relaxed);
+			s.stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+			PacketWrote();
+			return true;
 		}
-		s.stats.fills_held.fetch_add(n, std::memory_order_relaxed);
-		s.stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
-		PacketWrote();
-		return true;
 	}
 	if (wd_hold) {
 		staged = Memory::Upload(data, bytes, 16);

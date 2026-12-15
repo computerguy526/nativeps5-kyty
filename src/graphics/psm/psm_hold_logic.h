@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace Libs::Graphics::Psm::HoldLogic {
@@ -28,23 +27,14 @@ template <typename R, typename I>
 	return bytes != 0 && !std::ranges::any_of(ranges, [&](const R& r) { return address < r.end && r.begin < address + bytes; });
 }
 
-// NPS5_PSM_WD_HOLD (off): a WRITE_DATA of one to four dwords on the GPU timeline, while a render pass is open, is queued like a
-// label-sized fill (psm_sync.mm small_fills): the next compute encoder or the commit writes it, so that it does not cut the
-// pass. At most Queued of them wait.
+// NPS5_PSM_WD_HOLD (off): a WRITE_DATA on the GPU timeline, while a render pass is open, is queued like a label-sized fill
+// (psm_sync.mm small_fills): its data is staged, and the next compute encoder or the commit copies it, so that it does not
+// cut the pass. At most Queued of them wait.
 inline constexpr size_t   Queued   = 1024;
-inline constexpr uint64_t MaxBytes = 16; // (a query's counter pair is 16 bytes)
+inline constexpr uint64_t MaxBytes = 4096; // a larger one is data: it keeps its encoder
 
 [[nodiscard]] constexpr bool MayQueueWrite(bool word, bool pass_open, uint64_t bytes, size_t queued) noexcept {
-	return word && pass_open && bytes != 0 && bytes <= MaxBytes && (bytes & 3u) == 0 && queued + bytes / 4u <= Queued;
-}
-
-// The dwords of such a write, one fill each (a fill writes one value): how many (1 to 4), values to `out`.
-[[nodiscard]] inline size_t SplitWrite(const void* data, uint64_t bytes, uint32_t out[4]) noexcept {
-	const size_t n = static_cast<size_t>(bytes / 4u);
-	for (size_t i = 0; i < n && i < 4; i++) {
-		std::memcpy(&out[i], static_cast<const uint8_t*>(data) + i * 4u, 4);
-	}
-	return n;
+	return word && pass_open && bytes != 0 && bytes <= MaxBytes && (bytes & 3u) == 0 && queued < Queued;
 }
 
 } // namespace Libs::Graphics::Psm::HoldLogic

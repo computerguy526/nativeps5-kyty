@@ -216,6 +216,7 @@ PSM_TEST(wd_hold_in_pass) {
 	Half(c, t, true, {{0, 1, 0, 1}});
 	c.WriteData(a + 40, {777u});
 	c.WriteData(a + 64, {1u, 2u, 3u, 4u}); // sixteen bytes: a query's pair
+	c.WriteData(a + 128, {10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u});
 	CopyCs(c, a, b, 256); // reads what they wrote: they come first
 	const auto img = Render(c, t, "wd_hold_in_pass");
 	EXPECT_RECT(img, 0, 0, 32, 32, {{1, 0, 0, 1}});
@@ -232,6 +233,9 @@ PSM_TEST(wd_hold_in_pass) {
 		PSM_EQ(w[16], 1u);
 		PSM_EQ(w[19], 4u);
 		PSM_EQ(w[20], 120u);
+		PSM_EQ(w[32], 10u);
+		PSM_EQ(w[63], 41u);
+		PSM_EQ(w[64], 164u);
 	}
 }
 

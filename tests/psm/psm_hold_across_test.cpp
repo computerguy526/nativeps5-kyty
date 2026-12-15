@@ -212,29 +212,18 @@ PSM_TEST(agrees_with_brute_force_on_random_sets) {
 	}
 }
 
-PSM_TEST(write_queues_only_with_the_word_a_pass_and_label_size) {
+PSM_TEST(write_queues_only_with_the_word_a_pass_and_a_staged_size) {
 	PSM_CHECK(MayQueueWrite(true, true, 4, 0));
-	PSM_CHECK(MayQueueWrite(true, true, 8, 0));
-	PSM_CHECK(!MayQueueWrite(false, true, 4, 0)); // word off: as before
-	PSM_CHECK(!MayQueueWrite(true, false, 4, 0)); // no pass open: the compute encoder is the one that is open or wanted anyway
-	PSM_CHECK(MayQueueWrite(true, true, 16, 0));  // a query's counter pair
-	PSM_CHECK(!MayQueueWrite(true, true, 20, 0)); // data, not a label
-	PSM_CHECK(!MayQueueWrite(true, true, 12 + 6, 0));
+	PSM_CHECK(MayQueueWrite(true, true, 16, 0));
+	PSM_CHECK(MayQueueWrite(true, true, 248 + 8, 0)); // a query slot's counters
+	PSM_CHECK(MayQueueWrite(true, true, MaxBytes, 0));
+	PSM_CHECK(!MayQueueWrite(true, true, MaxBytes + 4, 0)); // data: its own encoder
+	PSM_CHECK(!MayQueueWrite(false, true, 4, 0));           // word off: as before
+	PSM_CHECK(!MayQueueWrite(true, false, 4, 0));           // no pass open
 	PSM_CHECK(!MayQueueWrite(true, true, 0, 0));
 	PSM_CHECK(!MayQueueWrite(true, true, 6, 0));
-	PSM_CHECK(MayQueueWrite(true, true, 8, Queued - 2));
-	PSM_CHECK(!MayQueueWrite(true, true, 8, Queued - 1));
-	PSM_CHECK(MayQueueWrite(true, true, 16, Queued - 4));
-	PSM_CHECK(!MayQueueWrite(true, true, 16, Queued - 3));
-	PSM_CHECK(!MayQueueWrite(true, true, 4, Queued));
-}
-
-PSM_TEST(split_write_keeps_each_dword) {
-	const uint32_t data[4] = {0xdeadbeef, 0x01020304, 7, 8};
-	uint32_t       out[4]  = {};
-	PSM_CHECK(SplitWrite(data, 4, out) == 1 && out[0] == 0xdeadbeef);
-	PSM_CHECK(SplitWrite(data, 8, out) == 2 && out[0] == 0xdeadbeef && out[1] == 0x01020304);
-	PSM_CHECK(SplitWrite(data, 16, out) == 4 && out[2] == 7 && out[3] == 8);
+	PSM_CHECK(MayQueueWrite(true, true, 8, Queued - 1));
+	PSM_CHECK(!MayQueueWrite(true, true, 8, Queued));
 }
 
 // The frame this is for: a one-draw pass, a label write, again and again on one target. Each write that cuts the pass
