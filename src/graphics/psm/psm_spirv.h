@@ -111,6 +111,9 @@ enum ShaderFlags : uint32_t {
 	// have read; a difference sets bit 31 of the kernel's loop count slot word 3, and each thread that compared adds 1 to its
 	// low bits (psm_loops.h: Slot::pages). Without the loop count (no loop, or no NPS5_PSM_LOOP_COUNT) the reads stay ungrouped.
 	ShaderFlagPageVerify = 1u << 29u,
+	// Compute (NPS5_PSM_PAGE_GROUPS=strict, with NPS5_PSM_LOOP_COUNT=1): ShaderFlagPageGroups only in kernels that have a loop budget and only
+	// in the reads the verify form compares (behind the budget's line); every other kernel and read keeps its own look-ups.
+	ShaderFlagPageStrict = 1u << 30u,
 };
 inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
 inline constexpr uint32_t LoopCountBufferIndex      = 2;
@@ -273,7 +276,8 @@ uint32_t MslVectorReads(std::string& msl);
 // up once or twice (the first and the last read's page), as far as no read may be skipped in between.
 // The same pages are asked for, so the same ones are noted as missing. Returns the groups found.
 // verify (ShaderFlagPageVerify, needs MslLoopCount(msl, .., true) after it): the reads stay as they are and are compared.
-uint32_t MslGroupPages(std::string& msl, bool verify = false);
+// behind_budget (also implied by verify; ShaderFlagPageStrict): only reads behind the entry point's psm_budget line are grouped.
+uint32_t MslGroupPages(std::string& msl, bool verify = false, bool behind_budget = false);
 
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);

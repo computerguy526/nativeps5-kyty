@@ -59,6 +59,8 @@ PSM_TEST(page_groups) {
 	PSM_CHECK(ComputePageGroups("on") == PageGroups::On);
 	PSM_CHECK(ComputePageGroups("verify") == PageGroups::Verify);
 	PSM_CHECK(ComputePageGroups("2") == PageGroups::Verify);
+	PSM_CHECK(ComputePageGroups("strict") == PageGroups::Strict);
+	PSM_CHECK(ComputePageGroups("3") == PageGroups::Strict);
 }
 
 // KYTY_PIPELINE_SKIP: 1 (the shared preset) and not set leave the frame's budget in charge.

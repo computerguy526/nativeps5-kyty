@@ -400,10 +400,11 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 		case Settings::PageGroups::Off: break;
 		case Settings::PageGroups::On: s.cs_opt = ShaderFlagPageGroups; break;
 		case Settings::PageGroups::Verify: s.cs_opt = ShaderFlagPageGroups | ShaderFlagPageVerify; break;
+		case Settings::PageGroups::Strict: s.cs_opt = ShaderFlagPageGroups | ShaderFlagPageStrict; break;
 	}
 	if (s.cs_opt != 0) {
-		std::fprintf(stderr, "[psm] page groups: compute kernels, %s%s\n", (s.cs_opt & ShaderFlagPageVerify) != 0 ? "verify (reads compared)" : "grouped",
-		             (s.cs_opt & ShaderFlagPageVerify) != 0 && (s.opt & ShaderFlagLoopCount) == 0 ? " - NO NPS5_PSM_LOOP_COUNT: nothing is compared" : "");
+		std::fprintf(stderr, "[psm] page groups: compute kernels, %s%s\n", (s.cs_opt & ShaderFlagPageVerify) != 0 ? "verify (reads compared)" : (s.cs_opt & ShaderFlagPageStrict) != 0 ? "strict (budgeted kernels only)" : "grouped",
+		             (s.cs_opt & (ShaderFlagPageVerify | ShaderFlagPageStrict)) != 0 && (s.opt & ShaderFlagLoopCount) == 0 ? " - NO NPS5_PSM_LOOP_COUNT: nothing is compared/grouped" : "");
 	}
 	if (const char* dump = std::getenv("NPS5_PSM_MSL_DUMP"); dump != nullptr && *dump != 0) s.dump = dump;
 	std::error_code error;

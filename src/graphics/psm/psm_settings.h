@@ -43,13 +43,16 @@ namespace Libs::Graphics::Psm::Settings {
 // guest pointer, exact by construction; NPS5_PSM_SHADER_OPT bit 128 does it for every stage) for compute kernels only.
 // "1"/"on": the grouped form. "verify": the reads keep their own look-ups and are compared with the grouped ones (needs
 // NPS5_PSM_LOOP_COUNT=1; the "[psm] loops:" line says "page groups verify ... PASS|FAIL|VACUOUS"), a diagnostic, never a timing.
-enum class PageGroups : uint8_t { Off, On, Verify };
+enum class PageGroups : uint8_t { Off, On, Verify, Strict };
 [[nodiscard]] inline PageGroups ComputePageGroups(const char* text) {
 	if (!IsSet(text)) {
 		return PageGroups::Off;
 	}
 	if (std::strcmp(text, "verify") == 0 || std::strcmp(text, "2") == 0) {
 		return PageGroups::Verify;
+	}
+	if (std::strcmp(text, "strict") == 0 || std::strcmp(text, "3") == 0) {
+		return PageGroups::Strict; // (grouped only where verify compares: kernels with a loop budget, reads behind it; needs LOOP_COUNT)
 	}
 	return std::strcmp(text, "on") == 0 || On(text, false) ? PageGroups::On : PageGroups::Off;
 }

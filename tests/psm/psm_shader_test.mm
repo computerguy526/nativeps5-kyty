@@ -1059,6 +1059,13 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	std::string verify = text;
 	verify.replace(verify.find("[[buffer(2)]]"), 13, "[[buffer(3)]]");
 	verify.replace(verify.find("{\n    ulong _7 = bases[id];"), 2, "{\n    uint psm_budget = 8u;\n");
+	// NPS5_PSM_PAGE_GROUPS=strict: the same grouped text as the plain form where a budget line is (reads behind it), and no group at all without one.
+	{
+		auto strict = verify, plain = verify, none = text;
+		CHECK(MslGroupPages(strict, false, true) == 1 && MslGroupPages(plain) == 1 && strict == plain);
+		CHECK(strict.find("psm_page_check") == std::string::npos && strict.find("psm_in_page(") != std::string::npos);
+		CHECK(MslGroupPages(none, false, true) == 0 && none == text);
+	}
 	auto unchecked = verify;
 	CHECK(MslGroupPages(unchecked, true) == 1 && unchecked.find("psm_pages_checked += psm_page_check(psm_loop_hits, _101, ") != std::string::npos);
 	CHECK(MslLoopCount(unchecked, nullptr, true) && unchecked.find("uint psm_pages_checked = 0u;") != std::string::npos &&

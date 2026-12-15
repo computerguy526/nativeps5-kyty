@@ -1277,7 +1277,8 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		// (NPS5_PSM_PAGE_GROUPS=verify: only where the loop count's slot is there to say what it found.)
 		const bool counted     = (flags & ShaderFlagLoopCount) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute && scan.budget_var != 0;
 		const bool page_verify = (flags & ShaderFlagPageVerify) != 0;
-		if ((flags & ShaderFlagPageGroups) != 0 && (!page_verify || counted)) MslGroupPages(msl, page_verify);
+		const bool page_strict = (flags & ShaderFlagPageStrict) != 0; // (=strict: exactly the reads verify compares, nothing else)
+		if ((flags & ShaderFlagPageGroups) != 0 && ((!page_verify && !page_strict) || counted)) MslGroupPages(msl, page_verify, page_strict);
 		if ((flags & ShaderFlagSegmentPtr) != 0 && refl.uses_bda) MslSegmentPointers(msl, SegmentPointerCount);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
@@ -1771,7 +1772,7 @@ uint32_t MslVectorReads(std::string& msl) {
 	return rows;
 }
 
-uint32_t MslGroupPages(std::string& msl, bool verify) {
+uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 	constexpr uint32_t    PageBytes = 16384, MinReads = 3;
 	const std::string     call = " = get_bda_pointer(", table = ", (*spvDescriptorSet0.bda_pagetable), ";
 	std::vector<std::string> lines;
@@ -1838,9 +1839,9 @@ uint32_t MslGroupPages(std::string& msl, bool verify) {
 		}
 		return true;
 	};
-	// verify: only reads of the entry point behind its budget's line (where MslLoopCount declares psm_pages_checked).
+	// verify / strict: only reads of the entry point behind its budget's line (where MslLoopCount declares psm_pages_checked).
 	size_t from = 0;
-	if (verify) {
+	if (verify || behind_budget) {
 		from = lines.size();
 		for (size_t i = 0, main = lines.size(); i < lines.size(); i++) {
 			if (main == lines.size() && lines[i].find(" main0(") != std::string::npos) main = i;
