@@ -212,4 +212,53 @@ PSM_TEST(agrees_with_brute_force_on_random_sets) {
 	}
 }
 
+PSM_TEST(write_queues_only_with_the_word_a_pass_and_label_size) {
+	PSM_CHECK(MayQueueWrite(true, true, 4, 0));
+	PSM_CHECK(MayQueueWrite(true, true, 8, 0));
+	PSM_CHECK(!MayQueueWrite(false, true, 4, 0)); // word off: as before
+	PSM_CHECK(!MayQueueWrite(true, false, 4, 0)); // no pass open: the compute encoder is the one that is open or wanted anyway
+	PSM_CHECK(!MayQueueWrite(true, true, 12, 0)); // data, not a label
+	PSM_CHECK(!MayQueueWrite(true, true, 0, 0));
+	PSM_CHECK(!MayQueueWrite(true, true, 6, 0));
+	PSM_CHECK(MayQueueWrite(true, true, 8, Queued - 2));
+	PSM_CHECK(!MayQueueWrite(true, true, 8, Queued - 1));
+	PSM_CHECK(!MayQueueWrite(true, true, 4, Queued));
+}
+
+PSM_TEST(split_write_keeps_each_dword) {
+	const uint32_t data[2] = {0xdeadbeef, 0x01020304};
+	uint32_t       out[2]  = {};
+	PSM_CHECK(SplitWrite(data, 4, out) == 1 && out[0] == 0xdeadbeef);
+	PSM_CHECK(SplitWrite(data, 8, out) == 2 && out[0] == 0xdeadbeef && out[1] == 0x01020304);
+}
+
+// The frame this is for: a one-draw pass, a label write, again and again on one target. Each write that cuts the pass
+// costs a compute encoder and a pass; queued, the pass goes on and the writes come in one encoder at the commit.
+PSM_TEST(a_stream_of_draws_and_writes_makes_one_pass_when_the_writes_queue) {
+	for (const bool word: {false, true}) {
+		size_t passes = 1, encoders = 0, queued = 0;
+		bool   pass_open = true;
+		for (int k = 0; k < 120; k++) {
+			if (MayQueueWrite(word, pass_open, 4, queued)) {
+				queued++;
+			} else {
+				pass_open = false; // the write is an encoder of its own and ends the pass
+				encoders++;
+			}
+			if (!pass_open) { // the next draw begins a pass again
+				pass_open = true;
+				passes++;
+			}
+		}
+		if (queued != 0) {
+			encoders++; // the commit writes them
+		}
+		if (word) {
+			PSM_CHECK(passes == 1 && encoders == 1 && queued == 120);
+		} else {
+			PSM_CHECK(passes == 121 && encoders == 120 && queued == 0);
+		}
+	}
+}
+
 PSM_TEST_MAIN()

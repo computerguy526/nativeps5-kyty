@@ -1980,12 +1980,33 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	if (!ref || ref.size < bytes) {
 		return false;
 	}
-	const auto staged = Memory::Upload(data, bytes, 16);
-	if (staged.buffer == nil) {
-		return false;
+	static const bool wd_hold = EnvBool("NPS5_PSM_WD_HOLD", false);
+	Memory::UploadRef staged;
+	if (!wd_hold) { // (the word off: as it was, the upload first)
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer == nil) {
+			return false;
+		}
 	}
 	NoteGpuWrite(dst, bytes);
 	NoteSmallWrite(dst, bytes);
+	if (auto& s = S(); HoldLogic::MayQueueWrite(wd_hold, s.pass_open, bytes, s.small_fills.size())) [[unlikely]] {
+		uint32_t   words[2] = {};
+		const auto n        = HoldLogic::SplitWrite(data, bytes, words);
+		for (size_t i = 0; i < n; i++) {
+			s.small_fills.push_back({dst + i * 4u, ref.buffer, ref.offset + i * 4u, 1u, words[i]});
+		}
+		s.stats.fills_held.fetch_add(n, std::memory_order_relaxed);
+		s.stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+		PacketWrote();
+		return true;
+	}
+	if (wd_hold) {
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer == nil) {
+			return false;
+		}
+	}
 	if (!EncodeDwords("psm_copy", ref.buffer, ref.offset, staged.buffer, staged.offset, 0,
 	                  bytes / 4u)) {
 		return false;

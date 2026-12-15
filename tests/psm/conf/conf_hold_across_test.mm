@@ -12,6 +12,7 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("NPS5_PSM_HOLD_DISPATCH", "1", 0);
 	setenv("NPS5_PSM_HOLD_ACROSS", "32", 0);
+	setenv("NPS5_PSM_WD_HOLD", "1", 0);
 	setenv("NPS5_PSM_DEPTH_FEEDBACK", "1", 0);
 	return true;
 }();
@@ -33,6 +34,12 @@ static int WrongWords(uint64_t a, uint32_t n, uint32_t first) {
 	int bad = 0;
 	for (uint32_t i = 0; i < n; i++) bad += HostAs<uint32_t>(a)[i] != first + i;
 	return bad;
+}
+
+// One half of the target.
+static void Half(Cmd& c, const Cmd::Target& t, bool right, V4f colour) {
+	c.Scissor(right ? t.w / 2 : 0, 0, t.w / 2, t.h);
+	Fill(c, colour);
 }
 
 // Passes on three targets with a dispatch between each: nothing in them has to do with the dispatches.
@@ -191,6 +198,55 @@ PSM_TEST(across_many) {
 		EXPECT_RECT(im, (i % 8) * 8, ((i / 8) % 8) * 8, (i % 8) * 8 + 8, ((i / 8) % 8) * 8 + 8, {{(i % 8) / 7.0f, ((i / 8) % 8) / 7.0f, i % 2 == 0 ? 0.0f : 1.0f, 1}});
 	}
 	for (uint32_t i = 0; i < 100; i++) PSM_EQ(WrongWords(a + i * 256, 64, i * 1000), 0);
+}
+
+// A WRITE_DATA over memory that a dispatch wrote, in the middle of a pass (NPS5_PSM_WD_HOLD=1): the pass goes on, the CPU sees
+// the value, a later reader sees it, a second write to the same place wins.
+PSM_TEST(wd_hold_in_pass) {
+	CONF_START();
+	const auto     t = NewTarget(64, 32);
+	const uint64_t a = Alloc(4096), b = Alloc(4096);
+	Cmd            c = Begin(t);
+	FillCs(c, a, 256, 100);
+	c.Barrier();
+	Half(c, t, false, {{1, 0, 0, 1}});
+	c.WriteData(a + 8, {5555u});
+	c.WriteData(a + 16, {1u, 2u});
+	c.WriteData(a + 16, {3u, 4u}); // over the same two
+	Half(c, t, true, {{0, 1, 0, 1}});
+	c.WriteData(a + 40, {777u});
+	CopyCs(c, a, b, 256); // reads what they wrote: they come first
+	const auto img = Render(c, t, "wd_hold_in_pass");
+	EXPECT_RECT(img, 0, 0, 32, 32, {{1, 0, 0, 1}});
+	EXPECT_RECT(img, 32, 0, 64, 32, {{0, 1, 0, 1}});
+	for (const uint64_t base: {a, b}) {
+		CpuReads(base, 1024);
+		const auto* w = HostAs<uint32_t>(base);
+		PSM_EQ(w[0], 100u);
+		PSM_EQ(w[2], 5555u);
+		PSM_EQ(w[4], 3u);
+		PSM_EQ(w[5], 4u);
+		PSM_EQ(w[10], 777u);
+		PSM_EQ(w[11], 111u);
+	}
+}
+
+// Many of them between draws of one pass, and a CPU that waits for the last (a label).
+PSM_TEST(wd_hold_label_chain) {
+	CONF_START();
+	const auto     t = NewTarget(64, 32);
+	const uint64_t a = Alloc(4096);
+	Cmd            c = Begin(t);
+	FillCs(c, a, 1024, 0);
+	c.Barrier();
+	for (uint32_t i = 0; i < 40; i++) {
+		c.Scissor((i % 8) * 8, (i / 8) * 8 % 32, 8, 8);
+		Fill(c, {{(i % 8) / 7.0f, 1, 0, 1}});
+		c.WriteData(a + i * 4, {9000u + i});
+	}
+	PSM_CHECK(SubmitAndWait(c.w));
+	CpuReads(a, 4096);
+	for (uint32_t i = 0; i < 40; i++) PSM_EQ(HostAs<uint32_t>(a)[i], 9000u + i);
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }
