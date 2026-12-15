@@ -984,32 +984,46 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	    "static inline ulong get_bda_pointer(ulong a, device T& t, device F& f)\n{\n"
 	    "    const ulong p = t._m0[a >> 14ul];\n"
 	    "    if (p == 0ul) atomic_fetch_or_explicit((device atomic_uint*)&f._m0[a >> 19ul], 1u << (uint(a >> 14ul) & 31u), memory_order_relaxed);\n"
-	    "    return p == 0ul ? 0ul : p + (a & 16383ul);\n}\n"
+	    "    return p == 0ul ? t._m0[0] + (a & 16383ul) : p + (a & 16383ul);\n}\n"
 	    "kernel void main0(constant Set& spvDescriptorSet0 [[buffer(0)]], device const ulong* bases [[buffer(1)]], device ulong* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n{\n"
 	    "    ulong _7 = bases[id];\n    uint2 _8 = as_type<uint2>(_7);\n    uint hit = 0u;\n";
-	const auto look = [](const std::string& indent, int name, const std::string& address) {
-		const auto v = "_" + std::to_string(name);
-		return indent + "ulong " + v + " = get_bda_pointer(" + address + ", (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n" + indent + "if (" + v +
-		       " != 0ul)\n" + indent + "{\n" + indent + "    hit++;\n" + indent + "}\n" + indent + "out[id * 8u + " + std::to_string(name - 100) + "u] = " + v + ";\n";
+	// The conservative matcher (v2rc4fix, 58_cx_pagegroups_fix) groups only a plain "IDENT + Nul" address whose result feeds nothing but
+	// direct scalar loads, with nothing but those loads between the look-ups: so a read is the look-up and its load, the values are stored behind the run.
+	const auto reads = [](const std::string& indent, int first, const std::vector<std::string>& offsets, const std::string& stop = "", int stop_after = -1) {
+		std::string t, stores;
+		for (size_t i = 0; i < offsets.size(); i++) {
+			const auto v = "_" + std::to_string(first + int(i));
+			t += indent + "ulong " + v + " = get_bda_pointer(_7 + " + offsets[i] + "ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n";
+			t += indent + "uint w" + v + " = *reinterpret_cast<device uint*>(" + v + ");\n";
+			if (int(i) == stop_after) t += stop;
+			stores += indent + "out[id * 8u + " + std::to_string(first + int(i) - 100) + "u] = ulong(w" + v + ");\n";
+		}
+		return t + stores;
 	};
-	// (A base with the first offset 0, offsets out of order, one far one; a group of two stays alone.)
-	const std::string text = head + look("    ", 100, "as_type<ulong>(_8) + ulong(0u)") + look("    ", 101, "(as_type<ulong>(_8) + ulong(0u)) + 64ul") +
-	                         look("    ", 102, "(as_type<ulong>(_8) + ulong(0u)) + 8ul") + look("    ", 103, "(as_type<ulong>(_8) + ulong(0u)) + 4096ul") + "    _7 = _7 + 4ul;\n" +
-	                         look("    ", 104, "_7 + 12ul") + look("    ", 105, "_7 + 8ul") + "    _7 = _7 + 4ul;\n" + look("    ", 106, "_7 + 12ul") + look("    ", 107, "_7 + 8ul") + "}\n";
+	// (offsets out of order, one far one; a group of two stays alone.)
+	const std::string text = head + reads("    ", 100, {"0", "64", "8", "4096"}) + "    _7 = _7 + 4ul;\n" + reads("    ", 104, {"12", "8"}) + "    _7 = _7 + 4ul;\n" +
+	                         reads("    ", 106, {"12", "8"}) + "}\n";
 	auto grouped = text;
 	CHECK(MslGroupPages(grouped) == 1);
 	CHECK(grouped.find("psm_in_page(psm_first0, psm_last0, uint(psm_lo0) & 16383u, 4096u)") != std::string::npos);
 	// A run ends where a read may be skipped, and where the base changes.
 	for (const char* stop: {"    if (hit == 9u)\n    {\n        return;\n    }\n", "    _7 = _7 + 4ul;\n"}) {
-		std::string cut = head;
-		for (int i = 0; i < 4; i++) cut += look("    ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + (i == 1 ? stop : "");
-		cut += "}\n";
+		auto cut = head + reads("    ", 100, {"0", "4", "8", "12"}, stop, 1) + "}\n";
 		CHECK(MslGroupPages(cut) == 0);
 	}
 	std::string nested = head;
-	for (int i = 0; i < 3; i++) nested += "    if (hit == " + std::to_string(i) + "u)\n    {\n" + look("        ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + "    }\n";
+	for (int i = 0; i < 3; i++) nested += "    if (hit == " + std::to_string(i) + "u)\n    {\n" + reads("        ", 100 + i, {std::to_string(4 * i)}) + "    }\n";
 	nested += "}\n";
 	CHECK(MslGroupPages(nested) == 0);
+	// The holes of 52_cx_pagegroups_review: a run is NOT grouped when its address is stored through, kept as a pointer, or its base is reassigned inside it.
+	{
+		std::string stored = head + reads("    ", 100, {"0", "4", "8"}) + "    *reinterpret_cast<device uint*>(_101) = 1u;\n" + "}\n";
+		CHECK(MslGroupPages(stored) == 0);
+		std::string moved = head + "    ulong _100 = get_bda_pointer(_7 + 0ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_100 = *reinterpret_cast<device uint*>(_100);\n"
+		                    "    _7 = _7 + 8ul;\n    ulong _101 = get_bda_pointer(_7 + 4ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_101 = *reinterpret_cast<device uint*>(_101);\n"
+		                    "    ulong _102 = get_bda_pointer(_7 + 8ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_102 = *reinterpret_cast<device uint*>(_102);\n}\n";
+		CHECK(MslGroupPages(moved) == 0);
+	}
 
 	constexpr uint32_t    Pages = 64, Bases = 4096;
 	std::vector<uint64_t> bases;
@@ -1030,8 +1044,11 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		id<MTLBuffer> in    = [device newBufferWithBytes:bases.data() length:bases.size() * 8 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> data  = [device newBufferWithLength:(Pages + 2) * 16384 options:MTLResourceStorageModeShared]; // what the guest pages hold; page 64 = the sentinel of a missing page
+		for (uint32_t i = 0; i < (Pages + 2) * 16384 / 4; i++) static_cast<uint32_t*>(data.contents)[i] = i * 2654435761u + 1u;
 		std::memset(fault.contents, 0, 64);
-		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : 0x100000000ull + uint64_t(p * 37 % 64) * 16384u;
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : data.gpuAddress + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(table.contents)[0] = data.gpuAddress + uint64_t(Pages) * 16384u;
 		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
 		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
 		id<MTLCommandBuffer>         cb = [queue commandBuffer];
@@ -1040,6 +1057,7 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		[e setBuffer:args offset:0 atIndex:0];
 		[e setBuffer:in offset:0 atIndex:1];
 		[e setBuffer:out offset:0 atIndex:2];
+		[e useResource:data usage:MTLResourceUsageRead];
 		[e useResource:table usage:MTLResourceUsageRead];
 		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -1051,7 +1069,7 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		faults[side].assign(static_cast<uint32_t*>(fault.contents), static_cast<uint32_t*>(fault.contents) + 16);
 	}
 	CHECK(results[0] == results[1] && faults[0] == faults[1]);
-	CHECK(std::ranges::count(results[0], 0ull) > 100 && std::ranges::count(results[0], 0ull) < Bases * 4); // both kinds of page
+	CHECK(std::ranges::count(results[0], results[0][0]) < Bases * 4); // (a missing page reads the sentinel page; both kinds of page are in the bases, the fault word below shows the missing ones)
 	CHECK(faults[0][0] != 0);
 
 	// NPS5_PSM_PAGE_GROUPS=verify: the reads keep their own values, the comparison is counted in the loop count slot's word 3;
@@ -1089,9 +1107,12 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> hits  = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> data  = [device newBufferWithLength:(Pages + 2) * 16384 options:MTLResourceStorageModeShared]; // what the guest pages hold; page 64 = the sentinel of a missing page
+		for (uint32_t i = 0; i < (Pages + 2) * 16384 / 4; i++) static_cast<uint32_t*>(data.contents)[i] = i * 2654435761u + 1u;
 		std::memset(fault.contents, 0, 64);
 		std::memset(hits.contents, 0, 16);
-		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : 0x100000000ull + uint64_t(p * 37 % 64) * 16384u;
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : data.gpuAddress + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(table.contents)[0] = data.gpuAddress + uint64_t(Pages) * 16384u;
 		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
 		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
 		id<MTLCommandBuffer>         cb = [queue commandBuffer];
@@ -1101,6 +1122,7 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		[e setBuffer:in offset:0 atIndex:1];
 		[e setBuffer:hits offset:0 atIndex:2];
 		[e setBuffer:out offset:0 atIndex:3];
+		[e useResource:data usage:MTLResourceUsageRead];
 		[e useResource:table usage:MTLResourceUsageRead];
 		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
