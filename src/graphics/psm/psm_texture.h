@@ -160,6 +160,10 @@ void LogSurface(const char* what, void* surface);
 [[nodiscard]] uint64_t TexturePlanSurfaceGen(const void* surface) noexcept;
 [[nodiscard]] uint64_t TexturePlanAddressGen(uint64_t address) noexcept;
 [[nodiscard]] uint64_t TexturePlanTouch(void* surface);
+// The per-address generations are kept only with NPS5_PSM_BIND_PLAN set (rcreview 12-15: with the word off the map grew by
+// every address ever moved and nothing read it); a surface's own generation always moves. Tests: track without the word.
+void                   TexturePlanTrackAddresses(bool on) noexcept;
+[[nodiscard]] size_t   TexturePlanAddressCount() noexcept;
 // The guest address of a T# (BASE_ADDRESS).
 [[nodiscard]] uint64_t TextureAddressOf(const uint32_t* words) noexcept;
 struct TexturePlanCounts {

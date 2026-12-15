@@ -543,6 +543,7 @@ PSM_TEST(bind_plan_generations) {
 		return;
 	}
 	Init();
+	TexturePlanTrackAddresses(true); // (the word's state; off, address generations are not kept: next test)
 	const uint64_t address = GuestBase + 0x2800000, other = GuestBase + 0x2900000;
 	const auto     t       = Tsharp(address, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
 	std::memset(Guest(address), 7, 4 * 256);
@@ -589,6 +590,27 @@ PSM_TEST(bind_plan_generations) {
 	// The guest map changed: no plan of before holds.
 	Memory::g_map_generation++;
 	PSM_CHECK(TexturePlanGlobal() != global);
+	TexturePlanTrackAddresses(false);
+}
+
+// rcreview 12-15: NPS5_PSM_BIND_PLAN off: surfaces made at new addresses add nothing to the address map (it grew by every address
+// ever moved).
+PSM_TEST(bind_plan_off_keeps_no_address_map) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Init();
+	TexturePlanTrackAddresses(false);
+	const auto before = TexturePlanAddressCount();
+	for (uint64_t i = 0; i < 16; i++) {
+		const uint64_t a = GuestBase + 0x3000000 + i * 0x10000;
+		std::memset(Guest(a), 3, 4 * 256);
+		const auto t = Tsharp(a, BufferFormat::k8UNorm, 64, 4, TileMode::kLinear);
+		const auto r = GetTexture(t.w, Sampled2D);
+		PSM_CHECK(r.surface != nullptr);
+		PSM_EQ(TexturePlanAddressGen(a), 0u);
+	}
+	PSM_EQ(TexturePlanAddressCount(), before);
 }
 
 PSM_TEST(an_unchanged_range_is_not_counted_again) {

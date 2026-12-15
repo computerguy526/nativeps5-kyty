@@ -477,11 +477,19 @@ void DropTexture(Surface& s) {
 
 // What a T# of `address` resolves to may have changed: the surfaces there and the address get a new
 // generation (NPS5_PSM_BIND_PLAN). Every registry_epoch move names its address here.
+bool g_plan_track_test = false; // TexturePlanTrackAddresses (recording thread)
+bool PlanTracksAddresses() noexcept {
+	static const bool word = EnvInt("NPS5_PSM_BIND_PLAN", 0) != 0; // (psm_bind.mm BindPlanMode reads the same word)
+	return word || g_plan_track_test;
+}
+
 void MovedAt(uint64_t address) {
 	auto& g = G();
 	const auto gen = ++g.plan_counter;
 	g.plan_moves++;
-	g.plan_addresses[address] = gen;
+	if (PlanTracksAddresses()) {
+		g.plan_addresses[address] = gen;
+	}
 	if (const auto it = g.surfaces.find(address); it != g.surfaces.end()) {
 		for (auto& p: it->second) {
 			p->plan_gen = gen;
@@ -2451,6 +2459,14 @@ uint64_t TexturePlanAddressGen(uint64_t address) noexcept {
 	const auto& g  = G();
 	const auto  it = g.plan_addresses.find(address);
 	return it != g.plan_addresses.end() ? it->second : 0;
+}
+
+void TexturePlanTrackAddresses(bool on) noexcept {
+	g_plan_track_test = on;
+}
+
+size_t TexturePlanAddressCount() noexcept {
+	return G().plan_addresses.size();
 }
 
 uint64_t TexturePlanTouch(void* surface) {
