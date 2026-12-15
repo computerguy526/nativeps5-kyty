@@ -72,18 +72,25 @@ enum : uint64_t { GuardStall = 1, GuardRecovered = 2, GuardError = 3, GuardLeave
 // Waits shorter than this are only counted in light mode.
 inline constexpr uint64_t kLongWaitUs = 1000;
 
-// The frame's tally (the recording thread writes most; waits come from any thread).
+// The frame's tally. Atomics, relaxed (rcreview 12-15): with NPS5_PSM_THREADS the draw stage encodes draws and passes while the
+// recording thread commits and presents (resets); waits come from any thread.
 struct Tally {
-	uint64_t              render = 0, compute = 0, blit = 0, commits = 0, draws = 0, dispatches = 0;
+	std::atomic<uint64_t> render {0}, compute {0}, blit {0}, commits {0}, draws {0}, dispatches {0};
 	std::atomic<uint64_t> waits {0}, wait_us {0};
 };
+inline uint64_t Bump(std::atomic<uint64_t>& v) noexcept {
+	return v.fetch_add(1, std::memory_order_relaxed);
+}
+inline uint64_t TakeCount(std::atomic<uint64_t>& v) noexcept {
+	return v.exchange(0, std::memory_order_relaxed);
+}
 inline Tally& FrameTally() noexcept {
 	static Tally t;
 	return t;
 }
 // The open command buffer's encoders (EvPsmCommit a2).
 struct CbTally {
-	uint64_t render = 0, compute = 0, blit = 0;
+	std::atomic<uint64_t> render {0}, compute {0}, blit {0};
 };
 inline CbTally& OpenCb() noexcept {
 	static CbTally t;
@@ -101,14 +108,14 @@ inline void Encoder(uint64_t kind, uint64_t serial, uint64_t size = 0, uint64_t 
 	auto& f = FrameTally();
 	auto& c = OpenCb();
 	if (kind == KindRender) {
-		f.render++;
-		c.render++;
+		Bump(f.render);
+		Bump(c.render);
 	} else if (kind == KindCompute) {
-		f.compute++;
-		c.compute++;
+		Bump(f.compute);
+		Bump(c.compute);
 	} else {
-		f.blit++;
-		c.blit++;
+		Bump(f.blit);
+		Bump(c.blit);
 	}
 	FlightRec::Rec(FlightRec::EvPsmEncoder, PackEncoder(kind, serial), size, loads, present);
 }
@@ -118,9 +125,9 @@ inline void Commit(uint64_t serial, uint64_t tick, uint64_t cause) noexcept {
 		return;
 	}
 	auto& c = OpenCb();
-	FrameTally().commits++;
-	FlightRec::Rec(FlightRec::EvPsmCommit, serial, tick, PackEncoders(c.render, c.compute, c.blit), cause);
-	c = {};
+	Bump(FrameTally().commits);
+	const uint64_t render = TakeCount(c.render), compute = TakeCount(c.compute), blit = TakeCount(c.blit);
+	FlightRec::Rec(FlightRec::EvPsmCommit, serial, tick, PackEncoders(render, compute, blit), cause);
 }
 
 // Metal's completion thread: the shared ring (no thread ring per completion thread).
@@ -147,7 +154,7 @@ inline void Draw(uint64_t vs, uint64_t ps, uint64_t index_count, uint64_t pass_s
 	if (!On()) [[likely]] {
 		return;
 	}
-	const uint64_t index = FrameTally().draws++;
+	const uint64_t index = Bump(FrameTally().draws);
 	// (flightRecDrawPack.h PackA2 layout: index << 32 | count << 8 | stages)
 	FlightRec::Rec(FlightRec::EvDraw, vs, ps, (Sat(index, 32) << 32u) | (Sat(index_count, 23) << 8u) | (ps != 0 ? 2u : 1u),
 	               pass_serial);
@@ -157,7 +164,7 @@ inline void Dispatch(uint64_t cs, uint64_t x, uint64_t y, uint64_t z, uint64_t t
 	if (!On()) [[likely]] {
 		return;
 	}
-	const uint64_t index = FrameTally().dispatches++;
+	const uint64_t index = Bump(FrameTally().dispatches);
 	FlightRec::Rec(FlightRec::EvDispatch, cs, PackGroups(x, y, z), Sat(index, 32) << 32u, tick);
 }
 
@@ -189,10 +196,10 @@ inline void Present(uint64_t present) noexcept {
 		return;
 	}
 	auto& f = FrameTally();
-	FlightRec::Rec(FlightRec::EvPsmFrame, present, PackEncoders(f.render, f.compute, f.blit, f.commits),
-	               PackPair(f.draws, f.dispatches),
-	               PackWaits(f.waits.exchange(0, std::memory_order_relaxed), f.wait_us.exchange(0, std::memory_order_relaxed)));
-	f.render = f.compute = f.blit = f.commits = f.draws = f.dispatches = 0;
+	const uint64_t render = TakeCount(f.render), compute = TakeCount(f.compute), blit = TakeCount(f.blit), commits = TakeCount(f.commits);
+	const uint64_t draws = TakeCount(f.draws), dispatches = TakeCount(f.dispatches);
+	FlightRec::Rec(FlightRec::EvPsmFrame, present, PackEncoders(render, compute, blit, commits), PackPair(draws, dispatches),
+	               PackWaits(TakeCount(f.waits), TakeCount(f.wait_us)));
 	FlightRec::NotePresent();
 }
 

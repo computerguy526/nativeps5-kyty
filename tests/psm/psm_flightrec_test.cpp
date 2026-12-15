@@ -5,7 +5,9 @@
 
 #include "graphics/psm/psm_flightrec.h"
 
+#include <atomic>
 #include <cstdlib>
+#include <thread>
 
 using namespace Libs::Graphics::Psm;
 
@@ -98,6 +100,34 @@ PSM_TEST(verbose_and_light) {
 	const uint32_t done = Count(FlightRec::EvPsmComplete);
 	Fr::Complete(5, 1200, 4, -1, false, 3000);
 	PSM_CHECK(Count(FlightRec::EvPsmComplete) == done + 1);
+	FlightRec::Detail::g_level.store(2);
+}
+
+// rcreview 12-15: the draw stage counts draws (NPS5_PSM_THREADS) while the recording thread presents (takes and resets the tally):
+// no count is lost or torn. Old plain integers lost increments here (and TSan named the race).
+PSM_TEST(tally_counts_survive_a_concurrent_present) {
+	FlightRec::Detail::g_on.store(-1);
+	if (!FlightRec::On()) {
+		return;
+	}
+	FlightRec::Detail::g_level.store(1); // light: counted, no record per draw
+	auto& f = Fr::FrameTally();
+	(void)Fr::TakeCount(f.draws);
+	constexpr uint64_t N = 400000;
+	std::atomic<bool>  done {false};
+	std::thread        stage([&] {
+		for (uint64_t i = 0; i < N; i++) {
+			Fr::Draw(1, 2, 3, 4);
+		}
+		done.store(true);
+	});
+	uint64_t seen = 0;
+	while (!done.load()) {
+		seen += Fr::TakeCount(f.draws); // what Present does
+	}
+	stage.join();
+	seen += Fr::TakeCount(f.draws);
+	PSM_EQ(seen, N);
 	FlightRec::Detail::g_level.store(2);
 }
 
