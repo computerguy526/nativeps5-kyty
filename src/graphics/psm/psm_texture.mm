@@ -7,7 +7,6 @@
 #include "graphics/host_gpu/renderer/image/gbCopyRemap.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_dump.h"
-#include "graphics/psm/psm_first_use.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_mem_growth.h"
@@ -119,7 +118,6 @@ struct Surface {
 	uint32_t proven_word  = 0;
 	uint64_t proven_logged = 0;    // frame + 1 of its last take line (one per image per 300 frames)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
-	uint64_t alias_checked_write = 0; // NPS5_PSM_ALIAS_CLEAR_ALL: g.next_write when last checked
 	uint64_t write_mark   = 0;    // Sync::ImageWriteMark of the last one
 	uint64_t write_frame  = 0;
 	uint64_t acquired     = 0;    // order of AcquireTarget
@@ -190,7 +188,6 @@ struct Pending {
 	id<MTLTexture>                    texture = nil;
 	std::shared_ptr<const DetilePlan> plan;
 	UploadTransform                   transform = UploadTransform::None;
-	bool                              zero_short = false;
 	uint64_t                          staging   = 0;
 	uint64_t                          surface   = 0; // Surface::uid
 	Memory::UploadRef                 snapshot; // the guest bytes as they were (nil: read by the GPU)
@@ -228,16 +225,6 @@ struct State {
 	uint64_t note_changes = 0; // what NoteMemoryWritten changed (MemoryNoteChanges)
 
 	// uploads
-	FirstUse::Options first_use;
-	struct ZeroBlit {
-		id<MTLTexture> texture = nil;
-		uint32_t       bytes   = 0;
-		uint32_t       block   = 1;
-		bool           volume  = false;
-	};
-	std::vector<id<MTLTexture>> clear_targets;
-	std::vector<ZeroBlit>       zero_blit_textures;
-	id<MTLBuffer>               zero_blit_buffer = nil;
 	std::vector<Pending>  pending;
 	uint64_t              pending_staging = 0;
 	std::vector<Chunk>    chunks;
@@ -416,10 +403,6 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	d.arrayLength         = s.layout.volume ? 1 : s.layout.layers;
 	d.sampleCount         = s.samples;
 	d.storageMode         = MTLStorageModePrivate;
-	// A sampled MSAA image has no upload path. It needs render usage for the probe too.
-	if ((g.first_use.targets || g.first_use.all_textures) && s.samples > 1) {
-		usage |= MTLTextureUsageRenderTarget;
-	}
 	d.usage               = usage;
 	if (TargetLimits()) {
 		// Metal asserts (aborts the process) on a descriptor over its limits: refuse it instead.
@@ -444,11 +427,6 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 		return false;
 	}
 	op.Bytes(texture.allocatedSize);
-	if ((g.first_use.targets || g.first_use.all_textures) && (usage & MTLTextureUsageRenderTarget) != 0) {
-		g.clear_targets.push_back(texture);
-	} else if (g.first_use.all_textures) {
-		g.zero_blit_textures.push_back({texture, s.bytes, s.block, s.layout.volume});
-	}
 	Memory::AddResident(texture);
 	s.texture       = texture;
 	s.usage         = usage;
@@ -691,44 +669,8 @@ bool TakeStaging(uint64_t bytes, Staging& out) {
 	return true;
 }
 
-// A clamped window can omit whole regions. Detile skips those but the usual blit
-// sees the full staging allocation, including bytes left by a previous user.
-void EncodeShortUpload(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBuffer> staging,
-                       uint64_t staging_offset, const Memory::BufferRef& src) {
-	auto valid = p.plan->linear && p.staging != 0 ? TransformedPlan(*p.plan) : *p.plan;
-	DetilePlan missing;
-	missing.bytes = valid.bytes;
-	const auto bytes = FirstUse::SplitMissing(valid.regions, missing.regions, src.size);
-	if (bytes != 0) {
-		const auto zero = Memory::Alloc(bytes, 256);
-		if (zero.cpu != nullptr) {
-			std::memset(zero.cpu, 0, bytes);
-			EncodeTextureCopies(encoder, missing, zero.buffer, zero.offset, bytes, p.texture);
-			static uint32_t logged = 0;
-			if (logged++ < 32) {
-				PSM_LOG("zero short upload 0x%llx: %llu/%llu bytes available, %zu missing regions",
-				        (unsigned long long)p.address, (unsigned long long)src.size, (unsigned long long)p.size,
-				        missing.regions.size());
-			}
-		} else {
-			Unsupported("zero short upload allocation");
-		}
-	}
-	if (!valid.regions.empty()) {
-		if (p.staging == 0) {
-			EncodeTextureCopies(encoder, valid, src.buffer, src.offset, src.size, p.texture);
-		} else {
-			EncodeTextureCopies(encoder, valid, staging, staging_offset, p.staging, p.texture);
-		}
-	}
-}
-
 void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBuffer> staging,
                    uint64_t staging_offset, const Memory::BufferRef& src) {
-	if (p.zero_short && src.size < p.size) {
-		EncodeShortUpload(encoder, p, staging, staging_offset, src);
-		return;
-	}
 	if (p.plan->linear && p.transform == UploadTransform::None) {
 		EncodeTextureCopies(encoder, *p.plan, src.buffer, src.offset, src.size, p.texture);
 	} else if (p.plan->linear) {
@@ -737,29 +679,6 @@ void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBu
 	} else {
 		EncodeTextureCopies(encoder, *p.plan, staging, staging_offset, p.staging, p.texture);
 	}
-}
-
-// Reusable CPU-zeroed shared buffer for non-render-targetable texture zeroing (RGB9E5Float, BC*,
-// ShaderRead-only). Shared memory is zeroed immediately before any upload or main command buffer reads it.
-id<MTLBuffer> EnsureZeroBuffer(uint64_t bytes) {
-	auto& g = G();
-	if (g.zero_blit_buffer != nil && g.zero_blit_buffer.length >= bytes) {
-		return g.zero_blit_buffer;
-	}
-	const uint64_t size = std::max(bytes, FirstUse::ZeroStripBytes);
-	id<MTLBuffer>  buf  = [g.device newBufferWithLength:size options:MTLResourceStorageModeShared];
-	if (buf == nil) {
-		Unsupported("zero new texture buffer allocation");
-		return nil;
-	}
-	std::memset(buf.contents, 0, size);
-	buf.label = @"psm zero blit";
-	if (g.zero_blit_buffer != nil) {
-		id<MTLBuffer> old = g.zero_blit_buffer;
-		Sync::DeferOperation([old]() mutable { old = nil; });
-	}
-	g.zero_blit_buffer = buf;
-	return buf;
 }
 
 // Records g.pending into one upload command buffer and commits it. signal: the main command
@@ -772,48 +691,6 @@ void FlushPending(bool signal) {
 	cb.label                = @"psm uploads";
 	if (g.order_next != 0) {
 		[cb encodeWaitForEvent:g.order value:g.order_next];
-	}
-	for (id<MTLTexture> texture: g.clear_targets) {
-		if (!FirstUse::ClearTarget(cb, texture)) {
-			Unsupported("zero new target encoder");
-		}
-	}
-	g.clear_targets.clear();
-	if (!g.zero_blit_textures.empty()) {
-		std::vector<std::vector<FirstUse::BlitZeroCopy>> plans(g.zero_blit_textures.size());
-		uint64_t                                         need = 0;
-		for (size_t i = 0; i < g.zero_blit_textures.size(); i++) {
-			const auto& z = g.zero_blit_textures[i];
-			need = std::max(need, FirstUse::BuildBlitZeroPlan(static_cast<uint32_t>(z.texture.width),
-			                                                  static_cast<uint32_t>(z.texture.height),
-			                                                  static_cast<uint32_t>(z.texture.depth),
-			                                                  static_cast<uint32_t>(z.texture.arrayLength),
-			                                                  static_cast<uint32_t>(z.texture.mipmapLevelCount),
-			                                                  z.bytes, z.block, z.volume, FirstUse::ZeroStripBytes,
-			                                                  plans[i]));
-		}
-		if (need != 0) {
-			if (id<MTLBuffer> zero = EnsureZeroBuffer(need); zero != nil) {
-				id<MTLBlitCommandEncoder> zblit = [cb blitCommandEncoder];
-				for (size_t i = 0; i < g.zero_blit_textures.size(); i++) {
-					if (plans[i].empty()) {
-						continue;
-					}
-					FirstUse::EncodeBlitZero(zblit, g.zero_blit_textures[i].texture, zero, plans[i]);
-					static uint32_t logged = 0;
-					if (logged++ < 16) {
-						id<MTLTexture> t = g.zero_blit_textures[i].texture;
-						PSM_LOG("zero new non-RT texture #%u: %lux%lux%lu layers %lu levels %lu pf %lu", logged,
-						        static_cast<unsigned long>(t.width), static_cast<unsigned long>(t.height),
-						        static_cast<unsigned long>(t.depth), static_cast<unsigned long>(t.arrayLength),
-						        static_cast<unsigned long>(t.mipmapLevelCount),
-						        static_cast<unsigned long>(t.pixelFormat));
-					}
-				}
-				[zblit endEncoding];
-			}
-		}
-		g.zero_blit_textures.clear();
 	}
 	Staging staging;
 	// Shared with the completion handler.
@@ -859,9 +736,6 @@ void FlushPending(bool signal) {
 		for (size_t i = 0; i < g.pending.size(); i++) {
 			const auto& p = g.pending[i];
 			if (!sources[i] || (p.staging != 0 && !room)) {
-				if (p.zero_short) {
-					EncodeShortUpload(blit, p, nil, 0, {});
-				}
 				continue;
 			}
 			EncodeBlitsOf(blit, p, staging.buffer, offset, sources[i]);
@@ -919,11 +793,11 @@ void FlushPending(bool signal) {
 // Inside the main command buffer: guest bytes the GPU writes in this or an uncompleted tick.
 void UploadInline(const Pending& p) {
 	const auto src = Memory::Resolve(p.address, p.size);
+	if (!src) {
+		return;
+	}
 	Staging staging;
-	if (!src || !TakeStaging(p.staging, staging)) {
-		if (p.zero_short) {
-			EncodeShortUpload(BlitEncoder(), p, nil, 0, {});
-		}
+	if (!TakeStaging(p.staging, staging)) {
 		return;
 	}
 	if (p.staging != 0) {
@@ -1105,7 +979,6 @@ bool ClearWaits(const Surface& s) {
 
 void Upload(Surface& s) {
 	auto& g = G();
-	const bool zero_short = g.first_use.short_uploads && !s.has_content;
 	s.has_content = true;
 	if (s.samples > 1) {
 		return;
@@ -1117,7 +990,6 @@ void Upload(Surface& s) {
 		return;
 	}
 	Pending p;
-	p.zero_short = zero_short;
 	p.address   = s.address;
 	p.size      = s.live;
 	p.texture   = s.texture;
@@ -2394,11 +2266,6 @@ static void TakeFromDepth(const uint32_t* words, const ViewUse& use) {
 	}
 }
 
-namespace {
-bool ResolveAlias(Surface& s, bool* clear_all = nullptr);
-void ClearSurfaceNow(Surface& s, const char* why);
-} // namespace
-
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	CheckOwner("GetTexture");
 	auto& g = G();
@@ -2495,12 +2362,6 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 			return NullRef(use);
 		}
 		NoteImageMeta(s, words, use);
-	}
-	if (g.first_use.alias_clear_all && s.gpu_written && s.alias_checked_write != g.next_write) {
-		s.alias_checked_write = g.next_write;
-		if (ResolveAlias(s)) {
-			ClearSurfaceNow(s, use.storage ? "storage T#" : "sampled T#");
-		}
 	}
 	EnsureCurrent(s);
 	if (entry->serial != s.serial) {
@@ -2812,118 +2673,13 @@ const std::vector<Surface*>& Targets() {
 	return g.targets;
 }
 
-// Clears every mip and slice/depth plane of `s` in-order on the main command buffer.
-void ClearSurfaceNow(Surface& s, const char* why) {
-	if (s.texture == nil) {
-		return;
-	}
-	if ((s.usage & MTLTextureUsageRenderTarget) != 0) {
-		EndPass(EndReason::Clear);
-		for (NSUInteger mip = 0; mip < s.texture.mipmapLevelCount; ++mip) {
-			auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-			FirstUse::ZeroAttachment(pass, s.texture.pixelFormat, mip, s.texture.arrayLength, s.texture.depth).texture =
-			    s.texture;
-			if (BeginRenderPass(pass) == nil) {
-				Unsupported("alias clear encoder");
-				return;
-			}
-			EndRenderPass();
-		}
-	} else if (s.samples == 1) {
-		std::vector<FirstUse::BlitZeroCopy> copies;
-		const uint64_t need = FirstUse::BuildBlitZeroPlan(
-		    static_cast<uint32_t>(s.texture.width), static_cast<uint32_t>(s.texture.height),
-		    static_cast<uint32_t>(s.texture.depth), static_cast<uint32_t>(s.texture.arrayLength),
-		    static_cast<uint32_t>(s.texture.mipmapLevelCount), s.bytes, s.block, s.layout.volume,
-		    FirstUse::ZeroStripBytes, copies);
-		if (need == 0) {
-			return;
-		}
-		id<MTLBuffer> zero = EnsureZeroBuffer(need);
-		if (zero == nil) {
-			return;
-		}
-		EndPass(EndReason::Blit);
-		FirstUse::EncodeBlitZero(BlitEncoder(), s.texture, zero, copies);
-	}
-	static uint32_t logged = 0;
-	if (logged++ < 16) {
-		PSM_LOG("alias clear #%u f%llu: 0x%llx+0x%llx %ux%ux%u l%u pf %u (%s)", logged,
-		        static_cast<unsigned long long>(G().frame), static_cast<unsigned long long>(s.address),
-		        static_cast<unsigned long long>(s.size), s.layout.width, s.layout.height,
-		        s.layout.volume ? s.layout.depth : s.layout.layers, s.layout.levels, s.pixel_format, why);
-	}
-}
-
 // Another target that covers the surface's whole guest range was written after it (transient heaps):
 // its texels are stale. True: they may be dropped. A reinterpretation of the same image (address,
 // extent, element size) is copied over instead.
-// With NPS5_PSM_ALIAS_CLEAR_ALL=1, also catches cross-boundary partial overlap (ReachedFromOutside)
-// and multi-target full coverage, and reports whether all mips/slices must be cleared in-order.
-bool ResolveAlias(Surface& s, bool* clear_all) {
-	if (clear_all != nullptr) {
-		*clear_all = false;
-	}
+bool ResolveAlias(Surface& s) {
 	auto& g = G();
 	if (!g.alias_fresh || !s.gpu_written) {
 		return false;
-	}
-	// Two float formats of one size are two images in turn, not one image read as another.
-	const auto floats = [](const Surface& t) {
-		return Format(t.layout.format).numeric == Prospero::TextureNumericClass::Float &&
-		       (t.pixel_format == MTLPixelFormatR32Float || t.pixel_format == MTLPixelFormatRG11B10Float ||
-		        t.pixel_format == MTLPixelFormatRG16Float || t.pixel_format == MTLPixelFormatRG32Float ||
-		        t.pixel_format == MTLPixelFormatRGBA16Float);
-	};
-	if (g.first_use.alias_clear_all) {
-		const auto span_of = [&](const Surface& t) {
-			FirstUse::TargetSpan sp;
-			sp.uid                 = t.uid;
-			sp.address             = t.address;
-			sp.size                = t.size;
-			sp.write_serial        = t.write_serial;
-			sp.width               = t.layout.width;
-			sp.height              = t.layout.height;
-			sp.depth               = t.layout.volume ? t.layout.depth : 1u;
-			sp.samples             = t.samples;
-			sp.bytes               = t.bytes;
-			sp.volume              = t.layout.volume;
-			sp.is_depth_or_stencil = t.is_depth || t.is_stencil;
-			sp.is_float            = floats(t);
-			return sp;
-		};
-		static std::vector<FirstUse::TargetSpan> spans;
-		spans.clear();
-		for (auto* t: Targets()) {
-			if (t != &s && t->gpu_written && t->write_serial > s.write_serial &&
-			    t->address < s.address + s.size && s.address < t->address + t->size) {
-				spans.push_back(span_of(*t));
-			}
-		}
-		if (spans.empty()) {
-			return false;
-		}
-		const auto res = FirstUse::EvaluateAlias(span_of(s), spans, true);
-		if (res.action == FirstUse::AliasAction::Keep) {
-			return false;
-		}
-		if (res.action == FirstUse::AliasAction::CopyReinterpret) {
-			for (auto* t: Targets()) {
-				if (t->uid == res.copy_uid) {
-					s.write_serial = res.newest_serial;
-					CopyReinterpret(*t, s);
-					return false;
-				}
-			}
-			return false;
-		}
-		g.stats.alias_fresh++;
-		s.write_serial        = res.newest_serial;
-		s.alias_checked_write = g.next_write;
-		if (clear_all != nullptr) {
-			*clear_all = s.layout.levels > 1 || s.layout.layers > 1 || s.layout.volume;
-		}
-		return true;
 	}
 	Surface* newest = nullptr;
 	for (auto* t: Targets()) {
@@ -2938,6 +2694,13 @@ bool ResolveAlias(Surface& s, bool* clear_all) {
 	}
 	const bool same = newest->address == s.address && newest->bytes == s.bytes &&
 	                  newest->samples == s.samples && SameExtent(*newest, s.layout, s.samples);
+	// Two float formats of one size are two images in turn, not one image read as another.
+	const auto floats = [](const Surface& t) {
+		return Format(t.layout.format).numeric == Prospero::TextureNumericClass::Float &&
+		       (t.pixel_format == MTLPixelFormatR32Float || t.pixel_format == MTLPixelFormatRG11B10Float ||
+		        t.pixel_format == MTLPixelFormatRG16Float || t.pixel_format == MTLPixelFormatRG32Float ||
+		        t.pixel_format == MTLPixelFormatRGBA16Float);
+	};
 	if (!same || (floats(*newest) && floats(s)) || s.samples > 1 || s.is_depth || s.is_stencil || newest->is_depth ||
 	    newest->is_stencil) {
 		g.stats.alias_fresh++;
@@ -3083,18 +2846,7 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 	} else if (s->has_content) {
 		EnsureCurrent(*s);
 		path = "kept";
-		if (g.first_use.alias_clear_all) {
-			bool clear_all = false;
-			if (ResolveAlias(*s, &clear_all)) {
-				if (clear_all || fresh == nullptr) {
-					ClearSurfaceNow(*s, "acquire target");
-					path = "kept, alias: cleared";
-				} else {
-					*fresh = true;
-					path   = "kept, alias: fresh";
-				}
-			}
-		} else if (ResolveAlias(*s) && fresh != nullptr) {
+		if (ResolveAlias(*s) && fresh != nullptr) {
 			*fresh = true;
 			path   = "kept, alias: fresh";
 		}
@@ -3636,12 +3388,6 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.ready       = [device newSharedEvent];
 	g.order       = [device newSharedEvent];
 	g.fence       = [device newFence];
-	g.first_use   = FirstUse::FromEnv();
-	if (g.first_use.targets || g.first_use.short_uploads || g.first_use.all_textures || g.first_use.alias_clear_all) {
-		PSM_LOG("first use: zero new targets %d, zero short uploads %d, zero new textures %d, alias clear all %d",
-		        g.first_use.targets, g.first_use.short_uploads, g.first_use.all_textures,
-		        g.first_use.alias_clear_all);
-	}
 	g.strict      = EnvBool("NPS5_PSM_TEX_STRICT", false);
 	g.rt_reupload = EnvBool("NPS5_PSM_RT_REUPLOAD", false);
 	g.alias_fresh = EnvBool("NPS5_PSM_ALIAS_FRESH", true);
@@ -3696,14 +3442,13 @@ void CommitUploads() {
 		return;
 	}
 	if (!g.ready_open) {
-		if (!g.pending.empty() || !g.clear_targets.empty() || !g.zero_blit_textures.empty()) {
+		if (!g.pending.empty()) {
 			FlushPending(false);
 		}
 		return;
 	}
 	g.ready_open = false;
-	if (g.pending.empty() && g.clear_targets.empty() && g.zero_blit_textures.empty() &&
-	    g.in_flight->load(std::memory_order_acquire) == 0) {
+	if (g.pending.empty() && g.in_flight->load(std::memory_order_acquire) == 0) {
 		g.ready.signaledValue = g.ready_next; // nothing to wait for
 		return;
 	}
@@ -3913,9 +3658,6 @@ static void DropIdle() {
 }
 
 void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
-void TextureFirstUseForTest(bool targets, bool short_uploads, bool all_textures, bool alias_clear_all) noexcept {
-	G().first_use = {targets, short_uploads, all_textures, alias_clear_all};
-}
 void TextureStagingLimitForTest(uint64_t bytes) noexcept {
 	g_staging_limit.store(bytes != 0 ? bytes : StagingLimit, std::memory_order_relaxed);
 }

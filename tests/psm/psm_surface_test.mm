@@ -13,7 +13,6 @@
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_detile.h"
 #include "graphics/psm/psm_device.h"
-#include "graphics/psm/psm_first_use.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
@@ -74,7 +73,6 @@ id<MTLComputeCommandEncoder> g_compute;
 uint64_t                  g_tick = 1, g_version = 1, g_epoch = 1, g_gpu_write = 0;
 uint64_t                  g_version_calls = 0;
 bool                      g_stamps = false; // NPS5_PSM_WATCH=1
-bool                      g_poison_uploads = false;
 uint64_t                  g_lag = 1; // ticks the GPU is behind
 int                       g_ends = 0, g_unsupported = 0, g_resident = 0;
 } // namespace
@@ -186,9 +184,6 @@ UploadRef Alloc(uint64_t size, uint64_t align) {
 	ref.buffer = ring;
 	ref.offset = used;
 	ref.cpu    = static_cast<uint8_t*>(ring.contents) + used;
-	if (g_poison_uploads) {
-		std::memset(ref.cpu, 0xcd, size);
-	}
 	used += size;
 	return ref;
 }
@@ -280,14 +275,14 @@ bool Submit() {
 	return cb.error == nil;
 }
 
-std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texel, NSUInteger slice = 0, NSUInteger mip = 0) {
-	const auto w = std::max<NSUInteger>(texture.width >> mip, 1);
-	const auto h = std::max<NSUInteger>(texture.height >> mip, 1);
+// First `count` bytes of level 0, slice 0.
+std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texel) {
+	const auto    w = texture.width, h = texture.height;
 	id<MTLBuffer> out = PsmTest::Buffer(nullptr, w * h * bytes_per_texel);
 	(void)CommandBuffer();
 	[BlitEncoder() copyFromTexture:texture
-	                   sourceSlice:slice
-	                   sourceLevel:mip
+	                   sourceSlice:0
+	                   sourceLevel:0
 	                  sourceOrigin:MTLOriginMake(0, 0, 0)
 	                    sourceSize:MTLSizeMake(w, h, 1)
 	                      toBuffer:out
@@ -1628,87 +1623,6 @@ PSM_TEST(samplers) {
 	PSM_CHECK(GetSampler(unnormalized) != nil);
 	uint32_t minimum[4] = {1u << 29u, 0, (1u << 20u) | (1u << 22u), 0};
 	PSM_CHECK(GetSampler(minimum) != nil);
-}
-
-PSM_TEST(first_use_zero_precedes_writes_and_growth_copies) {
-	if (PsmTest::Device() == nil) return;
-	Init();
-	TextureFirstUseForTest(true, false);
-	SurfaceDesc d;
-	d.address = GuestBase + 0x5a00000;
-	d.width = d.height = 64;
-	d.format = BufferFormat::k8_8_8_8UNorm;
-	d.levels = 2;
-	bool fresh = false;
-	const auto first = AcquireTarget(d, &fresh);
-	PSM_CHECK(fresh && first != nil);
-	PSM_CHECK(ReadTexture(first, 4, 0, 1) == std::vector<uint8_t>(32 * 32 * 4, 0));
-	auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-	auto* color = pass.colorAttachments[0];
-	color.texture = first;
-	color.loadAction = MTLLoadActionClear;
-	color.storeAction = MTLStoreActionStore;
-	color.clearColor = MTLClearColorMake(1, 1, 1, 1);
-	[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
-	MarkTargetWritten(d.address);
-	d.layers = 3;
-	const auto grown = AcquireTarget(d, &fresh);
-	PSM_CHECK(!fresh && grown != first);
-	PSM_CHECK(ReadTexture(grown, 4) == std::vector<uint8_t>(64 * 64 * 4, 255));
-	PSM_CHECK(ReadTexture(grown, 4, 2, 1) == std::vector<uint8_t>(32 * 32 * 4, 0));
-	PSM_CHECK(AcquireTarget(d, &fresh) == grown && !fresh);
-	PSM_CHECK(ReadTexture(grown, 4) == std::vector<uint8_t>(64 * 64 * 4, 255));
-	// A storage image has a guest upload on the same upload command buffer as its clear.
-	const uint64_t address = GuestBase + 0x5b00000;
-	std::memset(Guest(address), 0x5b, 65536);
-	ViewUse use;
-	use.storage = use.identity = true;
-	const auto image = GetTexture(Tsharp(address, d.format, 128, 128, TileMode::kRenderTarget).w, use);
-	PSM_CHECK(ReadTexture(image.base, 4) == std::vector<uint8_t>(65536, 0x5b));
-	TextureFirstUseForTest(false, false);
-}
-
-PSM_TEST(first_use_short_array_plan) {
-	for (auto tile: {TileMode::kStandard64KB, TileMode::kLinear}) {
-		TextureLayoutDesc d;
-		d.format = BufferFormat::k8_8_8_8UNorm;
-		d.width = d.height = 128;
-		d.layers = 2;
-		d.tile = tile;
-		DetilePlan plan, missing;
-		PSM_CHECK(BuildDetilePlan(d, plan));
-		PSM_EQ(plan.guest_bytes, 131072u);
-		PSM_EQ(FirstUse::SplitMissing(plan.regions, missing.regions, 65536), 65536u);
-		PSM_CHECK(plan.regions.size() == 1 && plan.regions.front().slice == 0);
-		PSM_CHECK(missing.regions.size() == 1 && missing.regions.front().slice == 1 &&
-		          missing.regions.front().linear_offset == 0);
-	}
-}
-
-PSM_TEST(first_use_short_array_keeps_the_mapped_slice) {
-	if (PsmTest::Device() == nil) return;
-	Init();
-	const uint64_t address = GuestBase + GuestSize - 65536;
-	std::memset(Guest(address), 0x37, 65536);
-	const auto t = Tsharp(address, BufferFormat::k8_8_8_8UNorm, 128, 128, TileMode::kStandard64KB,
-	                      1, Prospero::ImageType::kColor2DArray, 2);
-	ViewUse array;
-	array.dim = ViewUse::Dim::D2Array;
-	g_poison_uploads = true;
-	for (bool on : {false, true}) {
-		TextureFirstUseForTest(false, on);
-		for (bool inline_upload : {false, true}) {
-			TextureUnmap(address, 65536);
-			g_gpu_write = inline_upload ? g_tick : 0;
-			const auto ref = GetTexture(t.w, array);
-			PSM_CHECK(!ref.null && ref.base.arrayLength == 2);
-			PSM_CHECK(ReadTexture(ref.base, 4) == std::vector<uint8_t>(65536, 0x37));
-			PSM_CHECK(ReadTexture(ref.base, 4, 1) == std::vector<uint8_t>(65536, on ? 0 : 0xcd));
-		}
-	}
-	g_gpu_write = 0;
-	g_poison_uploads = false;
-	TextureFirstUseForTest(false, false);
 }
 
 PSM_TEST_MAIN()
