@@ -1356,6 +1356,73 @@ PSM_TEST(surface_fill_clears) {
 	PSM_EQ(GetTargetCounters().fills_consumed, 3u);
 }
 
+// raylive 12-15: one place holds a target (RGBA8 here, the last acquired there) and a kernel's storage image of another
+// format (RG11B10) in turn. A zero fill of the place is armed; the kernel's storage image is the newest write there when its
+// bind (NoteSampled) makes the fill. The clear goes into the storage image, and that image - not the last acquired target -
+// must stay the newest, or the kernel's output is sampled from the other format's texture (pink noise every second frame).
+PSM_TEST(a_fill_made_into_a_storage_image_marks_that_image) {
+	if (PsmTest::Device() == nil) {
+		return;
+	}
+	Reset();
+	g_mark_makes_newest = true;
+	MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+	                                                                              width:64
+	                                                                             height:64
+	                                                                          mipmapped:NO];
+	td.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> storage = [PsmTest::Device() newTextureWithDescriptor:td];
+	id<MTLBuffer>  out     = PsmTest::Buffer(nullptr, 64 * 64 * 4);
+	__block int begins_at_bind = 0, marks_before = 0;
+	__block id<MTLTexture> sampled = nil, target = nil;
+	PSM_CHECK(PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		g_cb = cb;
+		HW::Context hw;
+		Set(hw, 0, Color(0x100000, 64, 64));
+		Masks(hw, 0xf);
+		(void)BeginOrContinue(BuildPass(hw)); // the target of the place: acquired last there
+		EndPass(EndReason::Other);
+		target = g_textures[0x100000];
+		PSM_CHECK(ConsumeSurfaceFill(0x100000, 0x4000, 0)); // the frame heap's zero fill: armed
+		g_newest[0x100000] = storage;                       // the kernel's storage lookup: newest write of the place
+		const int begins   = g_begins;
+		marks_before       = g_written[0x100000];
+		NoteSampled(storage); // its bind makes the fill, before the dispatch
+		begins_at_bind = g_begins - begins;
+		// The kernel writes it (a clear to 1.0 stands in for the dispatch).
+		MTLRenderPassDescriptor* rp        = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture     = storage;
+		rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+		// Its output is sampled: the newest image of the place.
+		sampled = FindSurface(0x100000);
+		NoteSampled(sampled); // nothing left to make
+		EndPass(EndReason::Blit);
+		[BlitEncoder() copyFromTexture:sampled
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(64, 64, 1)
+		                      toBuffer:out
+		             destinationOffset:0
+		        destinationBytesPerRow:256
+		      destinationBytesPerImage:256 * 64];
+		[g_blit endEncoding];
+		g_blit = nil;
+		g_cb   = nil;
+	}));
+	PSM_EQ(begins_at_bind, 1);                      // the fill is made at the storage bind
+	PSM_CHECK(!SurfaceFillPending(0x100000));
+	PSM_CHECK(sampled == storage);                  // the kernel's image is still the newest
+	PSM_CHECK(sampled != target);
+	PSM_EQ(g_written[0x100000], marks_before);      // the last acquired target was not marked again
+	const auto* px = static_cast<const uint32_t*>(out.contents);
+	PSM_CHECK(px[0] != 0u && px[64 * 64 - 1] != 0u); // the kernel's texels, not the fill's zeros
+}
+
 // NPS5_PSM_META_OVER_FILL=1 (rayflick3 12-13): an image whose compression data says "cleared" while a fill of its memory is
 // armed shows the clear colour (the hardware reads it through that data), in a pass that takes both and when it is sampled.
 // Off: the fill's word is made last (a 0,0,0,1 layer became 0,0,0,0: one title's dark frames).

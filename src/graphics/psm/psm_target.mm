@@ -1585,7 +1585,10 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 		a.storeAction = MTLStoreActionStore;
 		(void)BeginRenderPass(rp);
 		EndRenderPass();
-		MarkTargetWritten(address);
+		// The texture that was cleared, not the target acquired last at the address: another format's surface of the same
+		// memory would become the newest write without holding it (raylive 12-15: a kernel's RG11B10 storage image got the
+		// fill, the RGB10A2 target of that place was marked, and the kernel's output was sampled from it - pink noise).
+		MarkImageWritten(address, base);
 		g_counters.fill_clears++;
 		return;
 	}
