@@ -1352,6 +1352,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			};
 			cap("spvMeshSizes.x", refl.mesh_vertices);
 			cap("spvMeshSizes.y", refl.mesh_primitives);
+			(void)MslMeshClipDistance(msl);
 		}
 		if (missing_inputs != 0 && !MslDropInputs(msl, missing_inputs)) {
 			result.error = "missing inputs: unexpected MSL";
@@ -2521,6 +2522,41 @@ std::string LatePrimitiveValue(const std::string& msl, const std::string& name) 
 }
 
 } // namespace
+
+bool MslMeshClipDistance(std::string& msl) {
+	// SPIRV-Cross declares a mesh output's per-vertex block member with the array's own dimensions in front
+	// ("float gl_ClipDistance [[clip_distance]] [32][1];": vertices, then distances), which Metal refuses, and it
+	// leaves the member out of the copy into the vertex. One vertex's member is the distances alone.
+	static const std::string Mark = " [[clip_distance]] [";
+	const auto               block = msl.find("struct spvPerVertex");
+	const auto               open  = block != std::string::npos ? msl.find("\n{\n", block) : block;
+	const auto               close = open != std::string::npos ? msl.find("\n};", open) : open;
+	if (close == std::string::npos) return false;
+	const auto mark = msl.find(Mark, open);
+	if (mark == std::string::npos || mark > close) return false;
+	const auto line = msl.rfind('\n', mark) + 1, eol = msl.find('\n', mark);
+	const auto name_end = mark, name_begin = msl.rfind(' ', name_end - 1) + 1;
+	const auto first = mark + Mark.size();
+	const auto vertices_end = msl.find_first_not_of("0123456789", first);
+	if (name_begin <= line + 6 || msl.compare(line, name_begin - line, "    float ") != 0 || vertices_end == first ||
+	    vertices_end == std::string::npos || msl.compare(vertices_end, 2, "][") != 0) {
+		return false;
+	}
+	const auto count_begin = vertices_end + 2;
+	const auto count_end   = msl.find_first_not_of("0123456789", count_begin);
+	if (count_end == count_begin || count_end == std::string::npos || msl.compare(count_end, 2, "];") != 0 || count_end + 2 != eol) {
+		return false;
+	}
+	const auto name  = msl.substr(name_begin, name_end - name_begin);
+	const auto count = msl.substr(count_begin, count_end - count_begin);
+	static const std::string Make = "        spvPerVertex spvV = {};\n";
+	const auto               make = msl.find(Make, close);
+	if (make == std::string::npos || msl.find("spvV." + name, make) != std::string::npos) return false; // (a copy is there)
+	// (the copy goes in first: it is after the declaration)
+	msl.insert(make + Make.size(), "        for (uint spvC = 0u; spvC < " + count + "u; spvC++) spvV." + name + "[spvC] = " + name + "[spvVI][spvC];\n");
+	msl.erase(first, count_begin - first);
+	return true;
+}
 
 bool MslFitMesh(std::string& msl, uint32_t pixel_inputs) {
 	std::vector<Member> vertex, primitive;

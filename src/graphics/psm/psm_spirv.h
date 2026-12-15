@@ -315,6 +315,12 @@ bool MslSwapOutputs(std::string& pixel, uint32_t a, uint32_t b);
 // nothing of that kind, or it is not in the expected form; the text stays.
 bool MslFitMesh(std::string& msl, uint32_t pixel_inputs);
 
+// A mesh function's clip distances: the per-vertex block member of the text SPIRV-Cross makes has the vertex array's
+// dimension in front of the distance count ("[[clip_distance]] [32][1]", which Metal refuses) and is never copied
+// into the vertex. It becomes "[1]" (the distances of one vertex) and the copy is added. False: no such member, or
+// not in the expected form; the text stays.
+bool MslMeshClipDistance(std::string& msl);
+
 // Reflection as bytes for the disk cache.
 std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);
 bool                 DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl);
