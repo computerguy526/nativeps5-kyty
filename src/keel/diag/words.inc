@@ -364,6 +364,8 @@ KEEL_WORD(NPS5_PSM_BLOCK_VIEWS, Bool, "", "psm", "Metal renderer: texture pages 
 KEEL_WORD(NPS5_PSM_CLEAR_OWN, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_pass.mm")
 KEEL_WORD(NPS5_PSM_CODE_HASH, Bool, "", "psm", "Metal renderer: program code is hashed again only after a write")
 KEEL_WORD(NPS5_PSM_DEPTH_FEEDBACK, Bool, "", "psm", "Metal renderer: a pass goes on when its depth is sampled")
+KEEL_WORD(NPS5_PSM_DISSOLVE_STRIDE, Int, "", "psm", "set by games; read in src/graphics/psm/psm_dissolve.h")
+KEEL_WORD(NPS5_PSM_DISSOLVE_TAIL, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_dissolve.h")
 KEEL_WORD(NPS5_PSM_FAST, Bool, "", "psm", "Metal renderer: the speed words in one (default off; a word that is set itself wins)")
 KEEL_WORD(NPS5_PSM_FLIP_NOW, Bool, "", "psm", "Metal renderer: even motion: the game hears of a flip as soon as its frame is done (only with NPS5_PSM_FRAME_DONE=1)")
 KEEL_WORD(NPS5_PSM_FLUSH_DRY, Int, "", "psm", "Metal renderer: `<draws>`: a GPU that has run dry gets what is recorded once that many draws are (0, default: off)")
