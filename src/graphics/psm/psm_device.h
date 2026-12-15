@@ -52,6 +52,8 @@ void PresentGuestBuffer(uint64_t address, uint32_t width, uint32_t height, uint3
 [[nodiscard]] id<MTLCommandBuffer> CommandBuffer();
 // psm_pass: begins a render encoder (ends any other encoder first) / ends it.
 id<MTLRenderCommandEncoder>          BeginRenderPass(MTLRenderPassDescriptor* descriptor);
+// The next BeginRenderPass does not encode the held dispatches first (NPS5_PSM_HOLD_ACROSS; psm_sync.h).
+void                                 KeepHeldForNextPass() noexcept;
 void                                 EndRenderPass();
 [[nodiscard]] id<MTLRenderCommandEncoder> RenderEncoder() noexcept; // nil: none open
 [[nodiscard]] id<MTLComputeCommandEncoder> ComputeEncoder();

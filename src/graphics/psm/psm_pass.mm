@@ -973,6 +973,17 @@ bool Begin(const PassInfo& pass, bool end_open = false, EndReason why = EndReaso
 	    open.stencil.load != 'C') [[unlikely]] {
 		open.dissolve = TimeDissolve(rp, dissolve_ms);
 	}
+	// NPS5_PSM_HOLD_ACROSS: dispatches held for the pass before stay held when nothing this pass attaches is theirs.
+	if (Sync::HoldAcross() != 0 && Sync::HoldsDispatches() && !open.dissolve && seen == nil) [[unlikely]] {
+		bool clear = true;
+		ForAttached(open, [&](Attached& a) {
+			clear = clear && Sync::HeldClearOf(BaseKey(a.texture), a.address, std::max<uint64_t>(a.bytes, a.texture.allocatedSize));
+		});
+		if (clear) {
+			KeepHeldForNextPass();
+			Sync::NoteHeldAcross();
+		}
+	}
 	id<MTLRenderCommandEncoder> encoder = open.dissolve ? BeginDissolve(*open.dissolve, rp, g_serial + 1) : BeginRenderPass(rp);
 	if (encoder == nil) {
 		return false;

@@ -1044,6 +1044,24 @@ void DispatchImpl(HW::Context& registers, HW::Shader& shaders, const DispatchArg
 		loops_place = NoteLoops(kernel, program->info.shader_hash, module.refl.loop_words, all, bound);
 	}
 	const bool unknown = bindings.unknown_access || module.refl.uses_bda || module.refl.uses_bindless || bindings.shares_memory;
+	if (Sync::HoldWanted()) [[unlikely]] { // (NPS5_PSM_HOLD_DISPATCH: why this one is not held, for the sync line)
+		using No = Sync::HoldNo;
+		if (!Sync::MayHoldDispatch()) {
+			Sync::NoteHoldRefused(No::Plan);
+		} else if (unknown) {
+			Sync::NoteHoldRefused(No::Unknown);
+		} else if (gpu_counts) {
+			Sync::NoteHoldRefused(No::Indirect);
+		} else if (timed) {
+			Sync::NoteHoldRefused(No::Timed);
+		} else if (bindings.reads_pointers) {
+			Sync::NoteHoldRefused(No::Pointers);
+		} else if (bindings.tick != Sync::CurrentTick()) {
+			Sync::NoteHoldRefused(No::Tick);
+		} else if (Fills::DispatchActive() || DumpBusy()) {
+			Sync::NoteHoldRefused(No::Busy);
+		}
+	}
 	// In the middle of a render pass that has no use for what it makes: behind the pass (Sync::HoldDispatch).
 	if (Sync::MayHoldDispatch() && !unknown && !gpu_counts && !timed && !bindings.reads_pointers && bindings.tick == Sync::CurrentTick() &&
 	    !Fills::DispatchActive() && !DumpBusy()) {

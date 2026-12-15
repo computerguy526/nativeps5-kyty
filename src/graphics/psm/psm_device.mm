@@ -1110,9 +1110,13 @@ id<MTLCommandBuffer> CommandBuffer() {
 	return g.cb;
 }
 
+static bool g_keep_held = false;
+
+void KeepHeldForNextPass() noexcept { g_keep_held = true; }
+
 id<MTLRenderCommandEncoder> BeginRenderPass(MTLRenderPassDescriptor* descriptor) {
 	CheckOwner("BeginRenderPass");
-	if (Sync::HoldsDispatches()) [[unlikely]] { // they waited for the pass before
+	if (const bool keep = std::exchange(g_keep_held, false); Sync::HoldsDispatches() && !keep) [[unlikely]] { // they waited for the pass before
 		(void)ComputeEncoder();
 	}
 	EndComputeBlit();

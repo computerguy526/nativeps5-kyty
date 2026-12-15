@@ -4,6 +4,7 @@
 #include "keel/threads.h"
 #endif
 #include "graphics/psm/psm_sync.h"
+#include "graphics/psm/psm_hold_logic.h"
 
 #include "graphics/psm/psm_guard.h"
 
@@ -72,9 +73,10 @@ struct AtomicStats {
 	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, query_clears {0}, gpu_ns {0}, cb_errors {0},
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
-	    loose_older {0}, loose_newest {0}, dispatches_held {0};
+	    loose_older {0}, loose_newest {0}, dispatches_held {0}, held_across {0};
 	std::atomic<uint64_t> progress_waits {0}, progress_ns {0}, run_ons {0};
 	std::array<std::atomic<uint64_t>, N<VertexWhy>()> order_why {};
+	std::array<std::atomic<uint64_t>, N<HoldNo>()>    hold_no {};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -214,6 +216,7 @@ struct State {
 		bool        write = false;
 	};
 	bool                  hold = false, plans = false;
+	uint32_t              hold_across = 0; // NPS5_PSM_HOLD_ACROSS: how many may stay held past a pass begin
 	std::vector<std::function<void(id<MTLComputeCommandEncoder>)>> held;
 	std::vector<Range>    held_ranges, plan_ranges;
 	std::vector<ImageUse> held_images, plan_images;
@@ -419,6 +422,7 @@ void Initialize() {
 	s.concurrent_turns = EnvInt("NPS5_PSM_CONCURRENT", 0) == 2;
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
 	s.hold           = EnvBool("NPS5_PSM_HOLD_DISPATCH", false);
+	s.hold_across    = s.hold ? static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_HOLD_ACROSS", 0), 0, 64)) : 0u;
 	s.sync_all      = EnvBool("NPS5_PSM_SYNC_ALL", false);
 	s.vertex_turns   = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 2;
 	s.vertex_precise = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 1;
@@ -1177,7 +1181,29 @@ void BeginDispatchRanges() noexcept {
 
 bool MayHoldDispatch() noexcept {
 	const auto& s = S();
-	return s.plans && s.pass_open && s.held.size() < 16;
+	return s.plans && s.pass_open && s.held.size() < HoldLogic::Cap(s.hold_across);
+}
+
+bool HoldWanted() noexcept {
+	const auto& s = S();
+	return s.hold && s.pass_open;
+}
+
+void NoteHoldRefused(HoldNo why) noexcept {
+	S().stats.hold_no[static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteHeldAcross() noexcept {
+	S().stats.held_across.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t HoldAcross() noexcept {
+	return S().hold_across;
+}
+
+bool HeldClearOf(const void* image, uint64_t address, uint64_t bytes) noexcept {
+	const auto& s = S();
+	return HoldLogic::ClearOfAttachment(s.held_ranges, s.held_images, image, address, bytes);
 }
 
 bool HoldsDispatches() noexcept {
@@ -2521,6 +2547,8 @@ Stats GetStats() noexcept {
 	r.loose_older      = a.loose_older.load();
 	r.loose_newest     = a.loose_newest.load();
 	r.dispatches_held  = a.dispatches_held.load();
+	r.held_across      = a.held_across.load();
+	for (int i = 0; i < N<HoldNo>(); i++) r.hold_no[i] = a.hold_no[i].load();
 	r.progress_waits   = a.progress_waits.load();
 	r.progress_ns      = a.progress_ns.load();
 	r.run_ons          = a.run_ons.load();
@@ -2593,6 +2621,19 @@ int FormatStats(char* out, int size) {
 	    static_cast<unsigned long long>(now.fills_held - old.fills_held));
 	if (const auto n = now.dispatches_held - old.dispatches_held; n != 0) {
 		add(" held-cs %llu", static_cast<unsigned long long>(n));
+	}
+	if (S().hold) {
+		static constexpr const char* no_names[] = {"plan", "full", "unknown", "indirect", "timed", "pointers", "tick", "busy"};
+		static_assert(std::size(no_names) == N<HoldNo>());
+		text += " | hold-no";
+		for (int i = 0; i < N<HoldNo>(); i++) {
+			if (const auto n = now.hold_no[i] - old.hold_no[i]; n != 0) {
+				add(" %s=%llu", no_names[i], static_cast<unsigned long long>(n));
+			}
+		}
+		if (const auto n = now.held_across - old.held_across; n != 0) {
+			add(" across=%llu", static_cast<unsigned long long>(n));
+		}
 	}
 	add(" label %llu wd-cpu %llu", static_cast<unsigned long long>(now.label_fills - old.label_fills),
 	    static_cast<unsigned long long>(now.writes_cpu - old.writes_cpu));

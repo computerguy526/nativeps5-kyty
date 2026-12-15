@@ -219,6 +219,18 @@ void NoteImageAccess(uint64_t address, bool write); // concurrent compute encode
 // encoded first, which ends the pass: a range or an image of a draw or of another dispatch (NoteGpuRead, NoteGpuWrite,
 // NoteImage, HeldWrites), any other encoder, a commit.
 [[nodiscard]] bool MayHoldDispatch() noexcept; // the one whose resources were resolved last (BeginDispatchRanges)
+// Why a dispatch that came while a pass was open (HoldWanted) was not held, counted on the sync line ("hold-no").
+enum class HoldNo : uint8_t { Plan, Full, Unknown, Indirect, Timed, Pointers, Tick, Busy, Count };
+[[nodiscard]] bool HoldWanted() noexcept; // the word is on and a pass is open
+void               NoteHoldRefused(HoldNo why) noexcept;
+// NPS5_PSM_HOLD_ACROSS=<n> (off; with HOLD_DISPATCH=1): up to n (2..64) dispatches stay held when the next render pass
+// begins, not only inside one: the passes that only a dispatch between them keeps apart run first, the dispatches go
+// into one compute encoder when something touches what they use (or n are held). The pass begins without them when its
+// attachments (HeldClearOfPass) are nothing that a held dispatch reads or writes: the image itself, or the guest memory
+// of it. Doubt keeps the old flush at the pass begin.
+[[nodiscard]] uint32_t HoldAcross() noexcept; // 0: off
+[[nodiscard]] bool     HeldClearOf(const void* image, uint64_t address, uint64_t bytes) noexcept;
+void                   NoteHeldAcross() noexcept; // a pass began and the held ones stayed
 [[nodiscard]] bool HoldsDispatches() noexcept;
 [[nodiscard]] bool HeldWrites(uint64_t address, uint64_t size) noexcept;
 // An image the GPU writes is bound (image: its allocation).
@@ -307,6 +319,7 @@ struct Stats {
 	// for: none, an older one, one of the last four.
 	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 	uint64_t dispatches_held = 0; // NPS5_PSM_HOLD_DISPATCH
+	uint64_t held_across = 0, hold_no[8] {}; // pass begins that kept held dispatches (HOLD_ACROSS); refusals by HoldNo
 	uint64_t progress_waits = 0, progress_ns = 0; // WaitProgress: a queue of the game's that can do nothing but wait
 	uint64_t run_ons = 0; // ... another could, and did (NPS5_PSM_RUN_ON)
 };
