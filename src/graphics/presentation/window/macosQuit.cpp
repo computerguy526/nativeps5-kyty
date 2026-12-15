@@ -16,37 +16,36 @@ namespace {
 
 using IdFn   = void* (*)(void*, SEL);
 
-using TerminateFn = void (*)(void*, SEL, void*);
-TerminateFn g_system_terminate = nullptr; // NSApp's terminate: before ours (the fallback, hostQuit.h FallBack)
-void*       g_app              = nullptr;
-
-void RequestQuit(const char* from, void* sender) {
+void RequestQuit(const char* from) {
+	uint32_t   n         = 0;
 	const bool fall_back = HostQuit::RequestAt([](SDL_Event* e) {
 		if (!SDL_PushEvent(e)) {
 			std::fprintf(stderr, "[quit] SDL_PushEvent failed: %s (the latch still ends the loop)\n",
 			             SDL_GetError());
 		}
-	}, SDL_GetTicks() + 1);
-	const auto n = HostQuit::Requests().load();
-	if (fall_back && g_system_terminate != nullptr && g_app != nullptr) {
+	}, SDL_GetTicks() + 1, &n);
+	if (fall_back) {
+		// The loop has not stepped since the first request: NSApplication's own terminate: would not help (SDL's application
+		// class and delegate turn it into the same SDL quit event), so the process ends here, without the close-time saves
+		// (the user asked twice; a Force Quit would skip them as well).
 		std::fprintf(stderr, "[quit] requested by %s (request %u): the window loop has not taken the first one up for %llu s; "
-		                     "the system's quit\n", from, n, static_cast<unsigned long long>(HostQuit::kFallbackMs / 1000));
-		g_system_terminate(g_app, sel_registerName("terminate:"), sender);
-		return;
+		                     "ending the process now\n", from, n, static_cast<unsigned long long>(HostQuit::kFallbackMs / 1000));
+		std::fflush(nullptr);
+		std::_Exit(0);
 	}
 	std::fprintf(stderr, "[quit] requested by %s (request %u): ending the window loop\n", from, n);
 }
 
 // NSApplication terminate: (Cmd+Q, the app menu, the Dock once the delegate agrees): a quit
 // request, not an exit; the renderer ends the process after its saves.
-void TerminateReplacement(void* /*self*/, SEL /*cmd*/, void* sender) {
-	RequestQuit("terminate:", sender);
+void TerminateReplacement(void* /*self*/, SEL /*cmd*/, void* /*sender*/) {
+	RequestQuit("terminate:");
 }
 
 // The quit Apple Event (what the Dock's Quit and `tell application ... to quit` send):
 // handled here directly, so it does not depend on NSApplication's handler reaching terminate:.
 void HandleQuitEvent(void* /*self*/, SEL /*cmd*/, void* /*event*/, void* /*reply*/) {
-	RequestQuit("the quit Apple Event", nullptr);
+	RequestQuit("the quit Apple Event");
 }
 
 constexpr uint32_t FourCC(const char (&s)[5]) {
@@ -75,9 +74,7 @@ void MacosQuitInstall() {
 	}
 	installed = true;
 	// 1. terminate: on NSApp's own class (SDL's application class, a host's own, or plain).
-	g_app = app;
 	if (Class cls = object_getClass(static_cast<id>(app)); cls != nullptr) {
-		g_system_terminate = reinterpret_cast<TerminateFn>(class_getMethodImplementation(cls, sel_registerName("terminate:")));
 		class_replaceMethod(cls, sel_registerName("terminate:"),
 		                    reinterpret_cast<IMP>(TerminateReplacement), "v@:@");
 	}

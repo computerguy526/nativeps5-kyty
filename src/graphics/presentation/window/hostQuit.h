@@ -48,8 +48,9 @@ inline bool Requested() noexcept {
 
 // The fallback (rcreview 12-15): the latch ends the app only when the window loop steps again. While the main thread is
 // busy elsewhere (a long prepare hold, a stuck step) Quit, logout and shutdown were swallowed. A Quit repeated at least
-// kFallbackMs after the first one, which the loop has not taken up yet, goes to the system's own quit (NSApplication's
-// terminate:). Once the loop ended (its close-time saves run) a repeat never cuts them short.
+// kFallbackMs after the first one, which the loop has not taken up yet, ends the process at once (macosQuit.cpp;
+// NSApplication's terminate: is no use, SDL turns it into the same event). Once the loop ended (its close-time saves run)
+// a repeat never cuts them short.
 inline constexpr uint64_t kFallbackMs = 5000;
 inline std::atomic<uint64_t>& FirstRequestMs() noexcept {
 	static std::atomic<uint64_t> ms {0};
@@ -66,10 +67,11 @@ inline void MarkServed() noexcept {
 [[nodiscard]] constexpr bool FallBack(uint32_t request_number, uint64_t first_ms, uint64_t now_ms, bool served) noexcept {
 	return !served && request_number >= 2 && first_ms != 0 && now_ms >= first_ms + kFallbackMs;
 }
-// Request with the time (ms, any monotonic clock that is never 0 here): true when this request should go to the system's quit.
+// Request with the time (ms, any monotonic clock that is never 0 here): true when this request should end the process (FallBack).
 template <class Push>
-bool RequestAt(Push&& push, uint64_t now_ms) {
+bool RequestAt(Push&& push, uint64_t now_ms, uint32_t* number = nullptr) {
 	const uint32_t n     = Request(push);
+	if (number != nullptr) *number = n;
 	uint64_t       first = 0;
 	(void)FirstRequestMs().compare_exchange_strong(first, now_ms, std::memory_order_acq_rel);
 	first = FirstRequestMs().load(std::memory_order_acquire);

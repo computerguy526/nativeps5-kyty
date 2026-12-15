@@ -54,7 +54,9 @@ int main() {
 	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000));
 	CHECK(FirstRequestMs().load() == 50000);
 	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs - 1));
-	CHECK(RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs));
+	uint32_t number = 0;
+	CHECK(RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs, &number));
+	CHECK(number == Requests().load()); // the number the decision used
 	MarkServed();
 	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs * 3));
 	CHECK(FirstRequestMs().load() == 50000);
