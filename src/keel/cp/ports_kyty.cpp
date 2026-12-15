@@ -7,6 +7,7 @@
 // write) so keel_gmem replaces them by assignment (KEEL_GMEM=1) without a change in the CP.
 #include "keel/cp_ports.h"
 #include "keel/cp.h"
+#include "keel/cp/back.h"
 
 #include <atomic>
 #include <chrono>
@@ -85,7 +86,7 @@ bool KCopyOut(uint64_t addr, void* dst, uint64_t size) {
 	return addr != 0 && Libs::LibKernel::Memory::GuestReadCopyNoFault(dst, addr, size);
 }
 bool KWrite(uint64_t addr, const void* src, uint64_t size) {
-	if (addr == 0 || size == 0) {
+	if (!Keel::Cp::back::GuestWindow(addr, size)) { // outside the guest window: host memory that is not the guest's (pg-drr 12-15)
 		return false;
 	}
 	std::memcpy(Guest::Ptr<void>(addr), src, size);

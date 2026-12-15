@@ -49,6 +49,8 @@ public:
 	// A label recorded over [addr, addr+size): the wait-journal values under it are older than it (caller holds Mu()).
 	void RetireJournalLocked(uint64_t addr, uint64_t size) { m_journal.Forget(addr, size); }
 	[[nodiscard]] uint64_t Completions() const noexcept { return m_completions.load(std::memory_order_relaxed); }
+	// Label completions whose guest write was refused: the address lies outside the guest window (GuestWindow).
+	[[nodiscard]] uint64_t RefusedWrites() const noexcept { return m_refused_writes.load(std::memory_order_relaxed); }
 	class Keel::Cp::Flip& FlipPart() noexcept { return m_flip; }
 
 	// LabelsPort
@@ -107,6 +109,7 @@ private:
 	Back&           m_back;
 	CoreOptions     m_o;
 	std::mutex      m_mu;            // m_engine, m_journal, the diagnostic ring
+	std::atomic<uint64_t> m_refused_writes {0};
 	std::atomic<uint64_t> m_completions {0}; // labels completed so far (a wait that failed across one evaluates again)
 	labels::Engine  m_engine;
 	waits::Journal  m_journal;

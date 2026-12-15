@@ -24,6 +24,15 @@
 
 namespace Keel::Cp::back {
 
+// The guest window: guest addresses are below 1 TiB (the runtime reserves [bias, bias + 2^40) and nothing else). A CP write
+// to a guest address outside it lands in host memory that is not the guest's: a label whose packet carried such an address
+// (pg-drr 12-15: two 'psm completion' SIGSEGVs in KWrite at guest 0x21d889136280 and 0x48662001e1a0, Rayman, Keel CP) is
+// completed without its guest write. size 0 is never a write.
+inline constexpr uint64_t GuestWindowLimit = uint64_t {1} << 40u;
+[[nodiscard]] inline constexpr bool GuestWindow(uint64_t addr, uint64_t size) noexcept {
+	return addr != 0 && size != 0 && addr < GuestWindowLimit && size <= GuestWindowLimit - addr;
+}
+
 class Back;
 
 enum class LabelSource : uint8_t { Eop, Flip, WriteData };
