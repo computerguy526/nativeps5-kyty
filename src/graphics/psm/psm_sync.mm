@@ -1981,6 +1981,17 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 		return false;
 	}
 	static const bool wd_hold = EnvBool("NPS5_PSM_WD_HOLD", false);
+	if (wd_hold) [[unlikely]] { // (the word's own log: sizes of the writes that reach the GPU timeline, and whether a pass was open)
+		static uint64_t seen = 0, sizes[4] = {}, open = 0;
+		sizes[bytes <= 4 ? 0 : bytes <= 8 ? 1 : bytes <= 16 ? 2 : 3]++;
+		open += S().pass_open ? 1u : 0u;
+		if (++seen % 5000 == 0) {
+			PSM_LOG("wd-hold: %llu GPU writes: <=4 B %llu, <=8 B %llu, <=16 B %llu, more %llu; pass open %llu",
+			        static_cast<unsigned long long>(seen), static_cast<unsigned long long>(sizes[0]),
+			        static_cast<unsigned long long>(sizes[1]), static_cast<unsigned long long>(sizes[2]),
+			        static_cast<unsigned long long>(sizes[3]), static_cast<unsigned long long>(open));
+		}
+	}
 	Memory::UploadRef staged;
 	if (!wd_hold) { // (the word off: as it was, the upload first)
 		staged = Memory::Upload(data, bytes, 16);
@@ -1991,7 +2002,7 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	NoteGpuWrite(dst, bytes);
 	NoteSmallWrite(dst, bytes);
 	if (auto& s = S(); HoldLogic::MayQueueWrite(wd_hold, s.pass_open, bytes, s.small_fills.size())) [[unlikely]] {
-		uint32_t   words[2] = {};
+		uint32_t   words[4] = {};
 		const auto n        = HoldLogic::SplitWrite(data, bytes, words);
 		for (size_t i = 0; i < n; i++) {
 			s.small_fills.push_back({dst + i * 4u, ref.buffer, ref.offset + i * 4u, 1u, words[i]});
