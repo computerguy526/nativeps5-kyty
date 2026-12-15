@@ -108,13 +108,52 @@ struct Options {
 	                                   // ExecuteOp under psm. Off: the CP writes both at once.
 	bool     queue_indirect   = false; // NPS5_PSM_QUEUE_INDIRECT: keep the draw stage open (kDrawPacketKeeps) for GPU-read indirect
 	                                   // draws (native indirect, no count_addr, valid args/count); re-fence if draw_indirect refuses.
+	bool     ask_cache        = false; // KEEL_CP_ASK_CACHE: cache a SliceEnd() Hold answer until a recording op runs or tick/gpu_tick/
+	                                   // pass_open/activity changes (with backlog >= idle threshold); avoids FlushCarry WaitProgress(100) stalls.
 	static Options From(const Config&) noexcept;
 };
 
 // NPS5_PSM_QUEUE_INDIRECT (default off) && NPS5_PSM_NATIVE_INDIRECT (default on), matching psm_draw.mm QueueIndirect().
 [[nodiscard]] bool QueueIndirectFromGetter(const char* (*get)(const char*)) noexcept;
+// KEEL_CP_ASK_CACHE (default off).
+[[nodiscard]] bool AskCacheFromGetter(const char* (*get)(const char*)) noexcept;
 // True when a DrawIndirect / DrawIndirectMulti op is eligible for the queued GPU indirect path without a pre-fence.
 [[nodiscard]] bool IndirectOpCanKeepFence(OpKind k, const DrawIndirectOp& op, bool has_regs, bool has_draw_indirect) noexcept;
+
+// Pure cache-reuse rule for KEEL_CP_ASK_CACHE: matches psm_flush.h AskFlush idle thresholds so a cached Hold never
+// suppresses a Commit when the GPU runs dry (backlog < 1 in pass, < lazy outside pass) or state changes.
+struct HoldAskState {
+	bool     valid     = false;
+	bool     pass_open = false;
+	uint64_t activity  = 0;
+	uint64_t tick      = 0;
+	uint64_t gpu_tick  = 0;
+	uint64_t op_seq    = 0;
+};
+[[nodiscard]] constexpr uint64_t AskCacheBacklog(uint64_t tick, uint64_t gpu_tick) noexcept {
+	return (tick > 0 && tick - 1u > gpu_tick) ? (tick - 1u - gpu_tick) : 0u;
+}
+[[nodiscard]] constexpr uint64_t AskCacheMinBacklog(bool pass_open, int64_t lazy_lead) noexcept {
+	if (pass_open) return 1u;
+	return lazy_lead > 0 ? static_cast<uint64_t>(lazy_lead) : 2u;
+}
+[[nodiscard]] constexpr bool AskCacheCanReuse(const HoldAskState& c, bool held, bool pass_open, uint64_t activity,
+                                              uint64_t tick, uint64_t gpu_tick, uint64_t op_seq,
+                                              int64_t lazy_lead) noexcept {
+	if (!c.valid || !held || lazy_lead <= 0) return false;
+	if (c.op_seq != op_seq || c.activity != activity || c.tick != tick || c.gpu_tick != gpu_tick || c.pass_open != pass_open)
+		return false;
+	return AskCacheBacklog(tick, gpu_tick) >= AskCacheMinBacklog(pass_open, lazy_lead);
+}
+[[nodiscard]] constexpr bool OpInvalidatesAskCache(OpKind k) noexcept {
+	switch (k) {
+		case OpKind::WaitRegMem: case OpKind::ReadCheck: case OpKind::StreamBegin: case OpKind::StreamEnd:
+		case OpKind::LockstepRead: case OpKind::Count:
+			return false;
+		default:
+			return true;
+	}
+}
 
 // What an op touches, for the renderer's draw stage (psm_stage.h DrawPacket; port of CommandProcessor::ExecuteOp's rule):
 // kDrawPacketKeeps: queued draws may stay queued (direct draws; waits, whose reads settle by themselves; events, whose
@@ -215,7 +254,7 @@ public:
 	void               FlushCarry() noexcept;
 	uint64_t SubmissionId() const noexcept { return m_submit_id; }
 	// KEEL_CP_WAIT_ASK: a suspended wait asks that its slice end with SliceEnd even without progress. Take: read and clear.
-	void RequestAsk() noexcept { m_ask = true; }
+	void RequestAsk() noexcept { m_ask = true; m_ask_cache.valid = false; }
 	[[nodiscard]] bool TakeAsk() noexcept { const bool a = m_ask; m_ask = false; return a; }
 
 	void SetDeps(const Deps& d) noexcept { m_d = d; if (!m_d.labels) m_d.labels = m_null_labels; if (!m_d.waits) m_d.waits = m_null_waits; if (!m_d.flips) m_d.flips = m_null_flips; }
@@ -283,8 +322,20 @@ private:
 		if (m_link != nullptr && m_link->tick != nullptr) return m_link->tick->load(std::memory_order_relaxed);
 		return m_r->current_tick != nullptr ? m_r->current_tick() : 0;
 	}
+	[[nodiscard]] uint64_t GpuTick() const noexcept {
+		if (m_link != nullptr && m_link->gpu_tick != nullptr) return m_link->gpu_tick->load(std::memory_order_relaxed);
+		return m_r->known_gpu_tick != nullptr ? m_r->known_gpu_tick() : 0;
+	}
+	[[nodiscard]] bool HasAskCacheSources() const noexcept {
+		const bool has_cur = (m_link != nullptr && m_link->tick != nullptr) || m_r->current_tick != nullptr;
+		const bool has_gpu = (m_link != nullptr && m_link->gpu_tick != nullptr) || m_r->known_gpu_tick != nullptr;
+		const bool has_pass = m_link != nullptr && m_link->pass_open != nullptr;
+		return has_cur && has_gpu && has_pass && m_r->activity != nullptr;
+	}
 	[[nodiscard]] bool CarryTickOpen() const noexcept { return OpenTick() == m_carry_tick; }
 	bool            m_ask = false; // KEEL_CP_WAIT_ASK
+	HoldAskState    m_ask_cache;   // KEEL_CP_ASK_CACHE
+	uint64_t        m_ask_op_seq = 0;
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;

@@ -79,11 +79,16 @@ Options Options::From(const Config& c) noexcept {
 	o.carry_ask       = c.carry_ask;
 	o.query_order     = c.query_order;
 	o.queue_indirect  = QueueIndirectFromGetter([](const char* n) -> const char* { return std::getenv(n); });
+	o.ask_cache       = AskCacheFromGetter([](const char* n) -> const char* { return std::getenv(n); });
 	return o;
 }
 
 bool QueueIndirectFromGetter(const char* (*get)(const char*)) noexcept {
 	return EnvFlag(get, "NPS5_PSM_QUEUE_INDIRECT", false) && EnvFlag(get, "NPS5_PSM_NATIVE_INDIRECT", true);
+}
+
+bool AskCacheFromGetter(const char* (*get)(const char*)) noexcept {
+	return EnvFlag(get, "KEEL_CP_ASK_CACHE", false);
 }
 
 bool IndirectOpCanKeepFence(OpKind k, const DrawIndirectOp& op, bool has_regs, bool has_draw_indirect) noexcept {
@@ -243,12 +248,31 @@ void Back::EndSubmission() noexcept {
 
 FlushAnswer Back::SliceEnd() noexcept {
 	if (m_r->slice_end == nullptr) return FlushAnswer::Commit;
+	if (m_o.ask_cache && HasAskCacheSources()) {
+		const uint64_t activity = m_r->activity();
+		const uint64_t tick     = OpenTick();
+		const uint64_t gpu      = GpuTick();
+		const bool     pass     = PassOpen();
+		const int64_t  lazy     = m_r->lazy_lead != nullptr ? m_r->lazy_lead() : 2;
+		if (AskCacheCanReuse(m_ask_cache, m_hold.held, pass, activity, tick, gpu, m_ask_op_seq, lazy)) {
+			C().Add(Ctr::AskCacheHits);
+			C().Add(Ctr::FlushesHeld);
+			return FlushAnswer::Hold;
+		}
+	}
 	if (m_o.slice_drain && m_r->drain_draws != nullptr) { C().Add(Ctr::DrainsDraws); stats::Timed t(stats::Tm::Drain); m_r->drain_draws(); } // the pass state first (Kyty CommandScheduler::Flush)
 	const uint64_t activity = m_r->activity != nullptr ? m_r->activity() : 0;
 	const bool     idle     = m_hold.Idle(activity);
 	FlushAnswer    a;
 	{ stats::Timed t(stats::Tm::Ask); a = m_r->slice_end(idle); }
 	m_hold.OnAnswer(a, activity);
+	if (m_o.ask_cache) {
+		if (a == FlushAnswer::Hold && HasAskCacheSources()) {
+			m_ask_cache = {true, PassOpen(), activity, OpenTick(), GpuTick(), m_ask_op_seq};
+		} else {
+			m_ask_cache.valid = false;
+		}
+	}
 	if (a == FlushAnswer::Hold) { C().Add(Ctr::FlushesHeld); if (m_r->note_flush_held) m_r->note_flush_held(); }
 	else if (a == FlushAnswer::Commit) { C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); m_carry = false; NoteFlushed(); }
 	return a;
@@ -306,6 +330,7 @@ void Back::BundleCompact(const BundleCompactOp& op) {
 void Back::ReleaseHeld() noexcept {
 	if (!m_hold.held) return;
 	m_hold.Release();
+	m_ask_cache.valid = false;
 	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); stats::Timed t(stats::Tm::Flush); m_r->flush(FlushCause::SliceEnd, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
 	m_carry = false;
 }
@@ -313,13 +338,14 @@ void Back::ReleaseHeld() noexcept {
 void Back::FlushCarry() noexcept {
 	if (!m_carry) return;
 	if (m_o.carry_ask) {
-		if (!CarryTickOpen()) { m_carry = false; C().Add(Ctr::CarryStale); return; } // a commit since took it
+		if (!CarryTickOpen()) { m_carry = false; m_ask_cache.valid = false; C().Add(Ctr::CarryStale); return; } // a commit since took it
 		C().Add(Ctr::CarryAsks);
 		(void)SliceEnd(); // Kyty: FlushCarry -> BufferFlush -> CommandScheduler::Flush (the slice rule; Commit clears the carry)
 		return;
 	}
 	m_carry = false;
 	m_hold.Release();
+	m_ask_cache.valid = false;
 	if (m_r->end_rendering != nullptr) m_r->end_rendering();
 	C().Add(Ctr::CarryFlushes);
 	if (m_r->flush != nullptr) { stats::Scope s(stats::Region::Flush); stats::Timed t(stats::Tm::Flush); m_r->flush(FlushCause::Other, true); C().Add(Ctr::FlushesTaken); m_flush.OnFlushTaken(); NoteFlushed(); }
@@ -342,6 +368,7 @@ bool Back::MaybeFlush(FlushCause c, bool force) noexcept {
 	stats::Timed t(stats::Tm::Flush);
 	m_r->flush(c, force);
 	m_hold.Release();
+	m_ask_cache.valid = false;
 	m_flush.OnFlushTaken();
 	C().Add(Ctr::FlushesTaken);
 	NoteFlushed();
@@ -357,7 +384,10 @@ bool Back::ReadGuestForCp(uint64_t addr, void* dst, uint64_t size) {
 		std::fprintf(stderr, "[keel-cp] read owed: op %s addr %llx size %llu\n", m_cur_kind == OpKind::Count ? "none" : OpKindName(m_cur_kind),
 		             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
 	}
-	if (m_r->on_cpu_read != nullptr) { C().Add(Ctr::CpuReadSettles); (void)m_r->on_cpu_read(addr, size); }
+	if (m_r->on_cpu_read != nullptr) {
+		C().Add(Ctr::CpuReadSettles);
+		if (m_r->on_cpu_read(addr, size)) m_ask_cache.valid = false;
+	}
 	return m_p->copy_out != nullptr && m_p->copy_out(addr, dst, size);
 }
 
@@ -735,6 +765,7 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	const OpKind k = v.Kind();
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
+	if (m_o.ask_cache && OpInvalidatesAskCache(k)) m_ask_op_seq++;
 	m_event_id = env.event_id;
 	m_cur_kind = k;
 	struct CurKind { OpKind& k; ~CurKind() { k = OpKind::Count; } } cur_kind {m_cur_kind};

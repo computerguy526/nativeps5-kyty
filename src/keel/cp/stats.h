@@ -78,6 +78,7 @@ enum class Ctr : uint8_t {
 	FlushForcedWaitLabel, FlushForcedOwed, FlushForcedOther, CarryFlushes, WaitFailLabel, WaitFailOwed, WaitFailPlain,
 	WaitAsks, AsksNoProgress, CarryAsks, CarryStale, CarryAtCompute,
 	IndirectFenceKept, IndirectFenceFallback,
+	AskCacheHits,
 	Count
 };
 [[nodiscard]] const char* CtrName(Ctr c) noexcept;
