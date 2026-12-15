@@ -20,6 +20,8 @@ KEEL_WORD(KEEL_CP_BAD_MAX, Int, "16", "keel", "keel_cp: abandoned bad buffers pe
 KEEL_WORD(KEEL_CP_DUMP_BAD, Path, "", "keel", "keel_cp: directory for bad-buffer dumps (local, game data, never in git)")
 KEEL_WORD(KEEL_CP_STATS, Bool, "0", "keel", "keel_cp: print the cp statistics line every 100 frames")
 KEEL_WORD(KEEL_CP_SLICE_DRAIN, Bool, "0", "keel", "keel_cp: drain the renderer draw stage before the slice-end question (Kyty CommandScheduler::Flush), so an open pass is held, not cut")
+KEEL_WORD(KEEL_CP_DRAW_STAGE, Bool, "0", "keel", "keel_cp: tell the renderer what each op touches (draw_packet), so psm's draw stage (NPS5_PSM_THREADS) records draws on its own thread")
+KEEL_WORD(KEEL_CP_FLUSH_ASK, Bool, "0", "keel", "keel_cp: the back's optional submits (idle GPU, end-of-pipe batch) ask the renderer's slice rule (hold / wait / commit) as Kyty's BufferFlush does, instead of committing")
 KEEL_WORD(KEEL_CP_WAIT_NOW, Bool, "0", "keel", "keel_cp: WAIT_REG_MEM reads without settling GPU work (Kyty ReadGuestNow); owed words are committed, not waited for")
 KEEL_WORD(KEEL_CP_WAIT_ASK, Bool, "0", "keel", "keel_cp: a failed wait on a label of the open tick (or an owed word, KEEL_CP_WAIT_NOW) asks the slice rule at its slice end instead of forcing a commit (Kyty: the blocked slice's CommandScheduler::Flush)")
 KEEL_WORD(KEEL_CP_CARRY_ASK, Bool, "0", "keel", "keel_cp: a carried recording (submission ended inside a pass) goes out through the slice rule with its pass open, only while its tick is still the open one (Kyty FlushCarry -> CommandScheduler::Flush); off: end the pass, forced commit")
