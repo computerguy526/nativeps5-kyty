@@ -542,6 +542,19 @@ enum class MeshRefusal : uint8_t { None, Count, Split, Restart, NoSize, NoRoom, 
 	return MeshRefusal::None;
 }
 
+// NPS5_PSM_RECT_INDIRECT (psm_draw.mm): what psm_rect_indirect makes of one non-indexed indirect record of a rectangle list
+// {vertex count, instances, first vertex, first instance}: six vertices for every three of the guest, the first vertex doubled
+// (the rect-list vertex variant divides vertex_id again), nothing for an absurd record. The kernel text is the same arithmetic.
+struct RectRecord {
+	uint32_t vertices = 0, instances = 0, first = 0, first_instance = 0;
+};
+[[nodiscard]] constexpr RectRecord RectIndirectRecord(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                                      uint32_t first_instance) {
+	const uint32_t rects = vertex_count / 3u;
+	const bool     ok    = rects <= 4194304u && instance_count <= 65536u;
+	return {ok ? rects * 6u : 0u, ok ? instance_count : 0u, first_vertex * 2u, first_instance};
+}
+
 } // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_DRAW_UTIL_H_

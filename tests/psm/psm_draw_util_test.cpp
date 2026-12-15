@@ -571,4 +571,22 @@ PSM_TEST(mode4_eligibility) {
 	PSM_CHECK(MeshEligible(1, 0, 0, false, false, 0) == MeshRefusal::None);
 }
 
+// NPS5_PSM_RECT_INDIRECT: an indirect rectangle-list record as the rect vertex variant draws it.
+PSM_TEST(rect_indirect_record_six_vertices_a_rectangle) {
+	const auto r = RectIndirectRecord(6, 2, 9, 4);
+	PSM_CHECK(r.vertices == 12 && r.instances == 2 && r.first == 18 && r.first_instance == 4);
+	PSM_CHECK(RectIndirectRecord(3, 1, 0, 0).vertices == 6);
+	PSM_CHECK(RectIndirectRecord(5, 1, 0, 0).vertices == 6); // a partial rectangle draws nothing more
+	PSM_CHECK(RectIndirectRecord(0, 1, 0, 0).vertices == 0);
+}
+
+// Negative controls: absurd records (garbage the GPU has not written yet) draw nothing.
+PSM_TEST(rect_indirect_record_absurd_draws_nothing) {
+	PSM_CHECK(RectIndirectRecord(0xffffffffu, 1, 0, 0).vertices == 0);
+	PSM_CHECK(RectIndirectRecord(0xffffffffu, 1, 0, 0).instances == 0);
+	PSM_CHECK(RectIndirectRecord(6, 70000, 0, 0).vertices == 0);
+	PSM_CHECK(RectIndirectRecord(3u * 4194304u, 1, 0, 0).vertices == 6u * 4194304u);
+	PSM_CHECK(RectIndirectRecord(3u * 4194305u, 1, 0, 0).vertices == 0);
+}
+
 PSM_TEST_MAIN()

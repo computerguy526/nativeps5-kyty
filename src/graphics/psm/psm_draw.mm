@@ -1800,6 +1800,29 @@ bool DrawImpl(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shad
 // target_filter: the colour slots this pass of the draw may write; split: receives the slots left
 // for a second pass.
 enum class Prepared : uint8_t { Done, Refused, Encode, Sync }; // nothing to draw | Draw() returns false | EncodeDraw | drain and draw synchronously
+// NPS5_PSM_RECT_INDIRECT=1 (default off): a non-indexed indirect draw of a rectangle list without vertex buffers is drawn
+// natively (the vertex variant that makes the fourth corner, ShaderFlagRectList) from records converted on the GPU behind
+// whatever wrote them (psm_rect_indirect: n guest vertices -> n / 3 * 6, the first vertex doubled, as the direct draw does)
+// instead of going back to the caller, whose CPU read of the record waits for the whole frame. Pure: RectIndirectRecord.
+bool RectIndirectOn() {
+	static const bool on = EnvBool("NPS5_PSM_RECT_INDIRECT", false);
+	return on;
+}
+
+NSString* const RectIndirectKernel = @R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void psm_rect_indirect(device const uint* r [[buffer(0)]], device uint* o [[buffer(1)]],
+                              constant uint2& in [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  if (i >= in.x) return;
+  device const uint* s = r + i * (in.y / 4u);
+  device uint* d = o + i * 4u;
+  const uint rects = s[0] / 3u;
+  const bool ok = rects <= 4194304u && s[1] <= 65536u;
+  d[0] = ok ? rects * 6u : 0u; d[1] = ok ? s[1] : 0u; d[2] = s[2] * 2u; d[3] = s[3];
+}
+)";
+
 // Its first part: what the registers say (targets, the stages' inputs). The second, PreparePrograms, finds the programs
 // and their resources; with NPS5_PSM_THREADS=3 it runs on a thread of its own, beside this part of later draws.
 Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,
@@ -1843,7 +1866,8 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 		counts.unsupported++;
 		return Prepared::Done;
 	}
-	if (indirect && (primitive.fan || primitive.quads || primitive.rects)) {
+	if (indirect && (primitive.fan || primitive.quads || primitive.rects) &&
+	    !(primitive.rects && !indexed && RectIndirectOn())) {
 		return Prepared::Refused; // the caller reads the record on the CPU
 	}
 
@@ -2246,7 +2270,8 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 	};
 	// Rectangles: the vertex variant that makes the fourth corner (no vertex buffers).
 	const bool rect_variant = primitive.rects && !mesh && vertex_info.buffers_num == 0 &&
-	                          args.kind == DrawArgs::Kind::Auto;
+	                          (args.kind == DrawArgs::Kind::Auto ||
+	                           (args.kind == DrawArgs::Kind::AutoIndirect && RectIndirectOn())); // NPS5_PSM_RECT_INDIRECT
 	if (rect_variant) {
 		vertex_flags |= ShaderFlagRectList;
 	} else if (primitive.rects) {
@@ -2658,6 +2683,35 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		return true;
 	}
 
+	// NPS5_PSM_RECT_INDIRECT: the records become six vertices a rectangle on the GPU (before the pass: a compute encoder).
+	if (rect_variant && indirect) {
+		const uint32_t n         = std::min(record_count, 4096u);
+		auto           converted = Memory::Alloc(uint64_t {n} * 16u, 16);
+		id<MTLComputePipelineState> convert =
+		    Compute::BuiltinPipeline("psm_rect_indirect", RectIndirectKernel, @"psm_rect_indirect");
+		if (converted.buffer == nil || convert == nil || n == 0 || record_stride % 4u != 0) {
+			d.counters.unsupported++;
+			return true;
+		}
+		std::memset(converted.cpu, 0, uint64_t {n} * 16u); // (nothing drawn until the kernel has written them)
+		Sync::NoteGpuRead(args.args_addr, uint64_t {n - 1u} * args.stride + 16u);
+		id<MTLComputeCommandEncoder> ce = ComputeEncoder();
+		Sync::BeforeDispatch(ce, true);
+		const uint32_t in[2] = {n, static_cast<uint32_t>(record_stride)};
+		[ce setComputePipelineState:convert];
+		[ce setBuffer:arguments.buffer offset:arguments.offset atIndex:0];
+		[ce setBuffer:converted.buffer offset:converted.offset atIndex:1];
+		[ce setBytes:in length:sizeof(in) atIndex:2];
+		[ce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(n, 64u), 1, 1)];
+		arguments.buffer = converted.buffer;
+		arguments.offset = converted.offset;
+		record_stride    = 16;
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+			PSM_LOG("rect indirect: %u record(s) of 0x%llx drawn natively", n, static_cast<unsigned long long>(args.args_addr));
+		}
+	}
+
 	// NPS5_PSM_SEEN (psm_seen.h): a draw behind an equal test, and one of the pre-pass before it.
 	const auto seen_draw = [&](Seen::Draw& out) {
 		out.mesh        = {args.index_addr, index.count, vertex_offset + args.base_vertex};
@@ -3016,7 +3070,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 					                indirectBuffer:arguments.buffer
 					          indirectBufferOffset:offset];
 				} else {
-					[encoder drawPrimitives:primitive.type
+					[encoder drawPrimitives:rect_variant ? MTLPrimitiveTypeTriangle : primitive.type
 					          indirectBuffer:arguments.buffer
 					    indirectBufferOffset:offset];
 				}
