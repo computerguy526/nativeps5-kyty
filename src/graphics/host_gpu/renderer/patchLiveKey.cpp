@@ -67,7 +67,7 @@ Runtime& R() {
 		    },
 		    [r](int i) { return r->api.get(i); });
 #if defined(KYTY_PSM)
-		if (cfg.enabled) r->ctl.SetRefuseOn(RefusedOnMetal(cfg.patch));
+		if (cfg.enabled) r->ctl.SetRefuseOn(RefusedOnMetal(cfg.patch, EnvIsOne(std::getenv("NPS5_PSM_TEX_COMPARE_NONDEPTH"))));
 #endif
 		if (cfg.enabled) {
 			std::fprintf(stderr, "[patchkey] NPS5_PATCH_LIVE_KEY=%s: %s\n", cfg.patch.c_str(),

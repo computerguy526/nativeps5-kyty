@@ -88,9 +88,11 @@ inline Config ParseConfig(const char* patch, const char* label, const char* inve
 
 // The Metal renderer (psm, build define KYTY_PSM) cannot hold some settings: the key refuses to switch the feature ON
 // and says why (a line a player can read). Pure: nullptr = nothing refused.
-//   gi_probes: the probes' textures grow from 0.9 to 7.6 GB in 14 s on that renderer and the game ends at the memory limit.
-inline const char* RefusedOnMetal(std::string_view patch) noexcept {
-	return patch == "gi_probes" ? "not in the Metal renderer (too much memory)" : nullptr;
+//   gi_probes: without the texture-reuse fix (NPS5_PSM_TEX_COMPARE_NONDEPTH=1) the probes' textures grow from 0.9 to
+//   7.6 GB in 14 s on that renderer and the game ends at the memory limit. With the fix the key works.
+// `tex_reuse_fixed`: NPS5_PSM_TEX_COMPARE_NONDEPTH is 1 (EnvIsOne of the word).
+inline const char* RefusedOnMetal(std::string_view patch, bool tex_reuse_fixed) noexcept {
+	return (patch == "gi_probes" && !tex_reuse_fixed) ? "not in the Metal renderer (too much memory)" : nullptr;
 }
 
 class Controller {

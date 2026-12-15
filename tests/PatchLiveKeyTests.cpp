@@ -145,12 +145,13 @@ int main() {
 
   // the Metal renderer refuses what it cannot hold: ON is refused with a reason, OFF always works
   {
-    CHECK(RefusedOnMetal("gi_probes") != nullptr);
-    CHECK(RefusedOnMetal("cheat_jump") == nullptr && RefusedOnMetal("") == nullptr);
+    CHECK(RefusedOnMetal("gi_probes", false) != nullptr);
+    CHECK(RefusedOnMetal("gi_probes", true) == nullptr); // texture-reuse fix on: the key works
+    CHECK(RefusedOnMetal("cheat_jump", false) == nullptr && RefusedOnMetal("", false) == nullptr);
     Fake f;
     f.flags[0] = 0;
     Controller k = Make(f, ParseConfig("alpha", "GI", nullptr));
-    k.SetRefuseOn(RefusedOnMetal("gi_probes"));
+    k.SetRefuseOn(RefusedOnMetal("gi_probes", false));
     auto set = [&f](int i, int on) { return f.set(i, on); };
     auto r = k.OnKey(true, set);
     CHECK(r.consumed && r.refused && !r.changed && !r.failed);
@@ -160,6 +161,18 @@ int main() {
     f.flags[0] = 1; // somebody switched it on: the key still switches it off
     r = k.OnKey(true, set);
     CHECK(r.changed && !r.refused && f.flags[0] == 0);
+  }
+
+  // fix on: Shift+6 switches GI on and off
+  {
+    Fake f;
+    f.flags[0] = 1;
+    Controller k = Make(f, ParseConfig("alpha", "GI", nullptr));
+    k.SetRefuseOn(RefusedOnMetal("gi_probes", true));
+    auto set = [&f](int i, int on) { return f.set(i, on); };
+    auto r = k.OnKey(true, set);
+    CHECK(r.changed && !r.refused && f.flags[0] == 0);
+    CHECK(k.PanelLine().find("not in this renderer") == std::string::npos);
   }
 
   // routing
