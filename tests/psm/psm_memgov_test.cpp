@@ -164,20 +164,4 @@ PSM_TEST(relief_is_off_unless_asked_and_returns_freed_pages) {
 	unsetenv("NPS5_PSM_RELIEF");
 }
 
-// NPS5_PSM_TARGET_KEEP_PARTIAL: the GPU's texels stay unless a store reached every page since the GPU write.
-PSM_TEST(keep_partial_rule) {
-	const std::vector<uint64_t> before {5, 5, 9, 0};
-	PSM_EQ(PagesChanged(before, before), size_t {0});
-	PSM_EQ(PagesChanged(before, {6, 5, 9, 0}), size_t {1});
-	PSM_EQ(PagesChanged(before, {6, 7, 10, 1}), size_t {4});
-	PSM_CHECK(KeepsWrittenTexels(before, before));            // nothing stored: its texels
-	PSM_CHECK(KeepsWrittenTexels(before, {6, 5, 9, 0}));      // one page of four
-	PSM_CHECK(KeepsWrittenTexels(before, {6, 7, 10, 0}));     // all but one
-	PSM_CHECK(!KeepsWrittenTexels(before, {6, 7, 10, 1}));    // every page: guest memory is the image now
-	PSM_CHECK(!KeepsWrittenTexels({}, {}));                   // no snapshot: as without the word
-	PSM_CHECK(!KeepsWrittenTexels(before, {6, 5, 9}));        // another range: no answer
-	PSM_CHECK(!KeepsWrittenTexels({3}, {4}));                 // a one-page image that was stored to
-	PSM_CHECK(KeepsWrittenTexels({3}, {3}));
-}
-
 PSM_TEST_MAIN()

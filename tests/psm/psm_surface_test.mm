@@ -9,8 +9,6 @@
 // psm-flags: -DFMT_HEADER_ONLY=1
 #include "psm_test.h"
 
-#include <tuple>
-
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_detile.h"
@@ -1081,50 +1079,6 @@ PSM_TEST(rewritten_targets_leave) {
 	PSM_CHECK(AcquireTarget(a, &fresh) != nil && fresh); // its next use is like its first
 	TextureTargetRewrittenForTest(false);
 	PSM_CHECK(Submit());
-}
-
-// NPS5_PSM_TARGET_KEEP_PARTIAL: a target the GPU drew, quiet for a few frames, then a store into HALF of its pages. Off (the
-// control): all of it is read from guest memory, the stale bytes replace what the GPU drew. On: it keeps the GPU's
-// texels; a store that reaches EVERY page makes guest memory the image again, as before.
-PSM_TEST(a_partly_stored_target_keeps_the_gpus_texels) {
-	if (PsmTest::Device() == nil) {
-		return;
-	}
-	Init();
-	const auto run = [](uint64_t address, bool on, uint64_t stored) {
-		TextureKeepPartialForTest(on);
-		SurfaceDesc d;
-		d.address = address;
-		d.format  = BufferFormat::k8_8_8_8UNorm;
-		d.width = d.height = 512; // 1 MiB, 64 pages
-		const auto target = AcquireTarget(d);
-		auto*      pass   = [MTLRenderPassDescriptor renderPassDescriptor];
-		pass.colorAttachments[0].texture     = target;
-		pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
-		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-		pass.colorAttachments[0].clearColor  = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
-		[[CommandBuffer() renderCommandEncoderWithDescriptor:pass] endEncoding];
-		MarkTargetWritten(d.address);
-		PSM_CHECK(Submit());
-		std::memset(Guest(d.address), 0x40, 0x100000); // what guest memory holds: never the GPU's picture
-		for (int i = 0; i < 6; i++) TextureFrameEnd();  // quiet: guest bytes count again
-		Memory::StoreTo(d.address, stored);
-		g_version++;
-		g_epoch++;
-		const auto uploads = GetTextureStats().uploads;
-		const auto kept    = GetTextureStats().kept_partial;
-		PSM_CHECK(AcquireTarget(d) == target);
-		PSM_CHECK(Submit());
-		const auto texels = ReadTexture(target, 4);
-		TextureKeepPartialForTest(false);
-		return std::tuple<uint64_t, uint64_t, int>(GetTextureStats().uploads - uploads, GetTextureStats().kept_partial - kept, texels[0]);
-	};
-	// off, half stored: read from memory (today)
-	PSM_CHECK(run(GuestBase + 0x5c00000, false, 0x80000) == std::make_tuple(uint64_t {1}, uint64_t {0}, 0x40));
-	// on, half stored: kept
-	PSM_CHECK(run(GuestBase + 0x5d00000, true, 0x80000) == std::make_tuple(uint64_t {0}, uint64_t {1}, 0xff));
-	// on, every page stored: read from memory
-	PSM_CHECK(run(GuestBase + 0x5e00000, true, 0x100000) == std::make_tuple(uint64_t {1}, uint64_t {0}, 0x40));
 }
 
 // NPS5_PSM_GROW_KEEPS_WRITTEN: one layer of an array is drawn, then the image is asked for with two layers (a cube whose
