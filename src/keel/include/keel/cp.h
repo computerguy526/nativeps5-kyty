@@ -84,6 +84,7 @@ struct Config {
 
 bool     Start(const Renderer*, const Ports*, const Config&); // threads up; false: stays on Kyty
 void     Shutdown();
+void     NoteRendererReset() noexcept;                   // the renderer restarted its ticks/queues in place: drop the KEEL_CP_ASK_CACHE answer (no-op when the cache is off or Start has not run)
 [[nodiscard]] bool Running() noexcept;                        // Start succeeded and Shutdown has not run
 
 // AgcDriverSubmitDcb / SubmitMultiDcbs / SubmitAcb. Memory is borrowed until the submission completed. Any guest thread; no wait.

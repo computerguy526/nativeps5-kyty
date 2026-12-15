@@ -186,6 +186,7 @@ void Shutdown() {
 	if (st == nullptr) return;
 	waits::EnableWaitTrace(false);
 	st->sched->Stop();
+	if (st->back != nullptr) st->back->OnRendererReset();
 	if (st->renderer != nullptr && st->renderer->disconnect != nullptr) st->renderer->disconnect();
 	// Not freed: label completions, deferred writes and EOP interrupts the renderer still holds (defer_priority) point at Back,
 	// EngineCore and the ports, and the renderer runs them when it shuts down after us (agc Shutdown -> ShutdownGpu) or when a
@@ -194,6 +195,9 @@ void Shutdown() {
 	static std::vector<State*> retired;
 	std::lock_guard<std::mutex> g(retired_mu);
 	retired.push_back(st);
+}
+void NoteRendererReset() noexcept {
+	if (State* st = g_state.load(std::memory_order_acquire); st != nullptr && st->back != nullptr) st->back->OnRendererReset();
 }
 bool Running() noexcept { return g_state.load(std::memory_order_acquire) != nullptr; }
 

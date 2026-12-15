@@ -92,7 +92,8 @@ bool QueueIndirectFromGetter(const char* (*get)(const char*)) noexcept {
 }
 
 bool AskCacheFromGetter(const char* (*get)(const char*)) noexcept {
-	return EnvFlag(get, "KEEL_CP_ASK_CACHE", false);
+	// FlipNow can make a tick wanted by another thread without changing any mirrored counter.
+	return EnvFlag(get, "KEEL_CP_ASK_CACHE", false) && !EnvFlag(get, "NPS5_PSM_FLIP_NOW", false);
 }
 
 bool IndirectOpCanKeepFence(OpKind k, const DrawIndirectOp& op, bool has_regs, bool has_draw_indirect) noexcept {
@@ -245,20 +246,30 @@ Back::Back(const Renderer* r, const Ports* p, const Options& o, const Deps& d)
 }
 Back::~Back() = default;
 
-void Back::BeginSubmission() noexcept { m_submit_id++; C().Add(Ctr::Submissions); }
+void Back::BeginSubmission() noexcept {
+	InvalidateAskCache();
+	m_submit_id++;
+	C().Add(Ctr::Submissions);
+}
 void Back::EndSubmission() noexcept {
 	if (PassOpen()) { m_carry = true; m_carry_tick = OpenTick(); C().Add(Ctr::Carries); }
 }
 
 FlushAnswer Back::SliceEnd() noexcept {
-	if (m_r->slice_end == nullptr) return FlushAnswer::Commit;
-	if (m_o.ask_cache && HasAskCacheSources()) {
+	if (m_r->slice_end == nullptr) { InvalidateAskCache(); return FlushAnswer::Commit; }
+	if (m_o.ask_cache && m_ask_invalidated.exchange(false, std::memory_order_acquire)) m_ask_cache.valid = false;
+	if (m_o.ask_cache && m_ask_cache.valid && m_ask_cache.op_seq == m_ask_op_seq && HasAskCacheSources()) {
 		const uint64_t activity = m_r->activity();
 		const uint64_t tick     = OpenTick();
 		const uint64_t gpu      = GpuTick();
 		const bool     pass     = PassOpen();
 		const int64_t  lazy     = m_r->lazy_lead != nullptr ? m_r->lazy_lead() : 2;
-		if (AskCacheCanReuse(m_ask_cache, m_hold.held, pass, activity, tick, gpu, m_ask_op_seq, lazy)) {
+		// Check again after the callbacks in case the front settled while we sampled the key.
+		if (m_ask_cache.pass_serial == PassSerial() &&
+		    AskCacheCanReuse(m_ask_cache, m_hold.held, pass, activity, tick, gpu, m_ask_op_seq, lazy) &&
+		    !m_ask_invalidated.load(std::memory_order_acquire)) {
+			// A repeated idle loop must still enter the renderer's wait/progress path.
+			m_ask_cache.valid = false;
 			C().Add(Ctr::AskCacheHits);
 			C().Add(Ctr::FlushesHeld);
 			return FlushAnswer::Hold;
@@ -282,7 +293,7 @@ FlushAnswer Back::SliceEnd() noexcept {
 	}
 	if (m_o.ask_cache) {
 		if (a == FlushAnswer::Hold && HasAskCacheSources()) {
-			m_ask_cache = {true, PassOpen(), activity, OpenTick(), GpuTick(), m_ask_op_seq};
+			m_ask_cache = {true, PassOpen(), activity, OpenTick(), GpuTick(), m_ask_op_seq, PassSerial()};
 		} else {
 			m_ask_cache.valid = false;
 		}
@@ -400,7 +411,7 @@ bool Back::ReadGuestForCp(uint64_t addr, void* dst, uint64_t size) {
 	}
 	if (m_r->on_cpu_read != nullptr) {
 		C().Add(Ctr::CpuReadSettles);
-		if (m_r->on_cpu_read(addr, size)) m_ask_cache.valid = false;
+		if (m_r->on_cpu_read(addr, size)) InvalidateAskCache();
 	}
 	return m_p->copy_out != nullptr && m_p->copy_out(addr, dst, size);
 }
@@ -411,6 +422,7 @@ bool Back::ReadGuestNow(uint64_t addr, void* dst, uint64_t size) {
 }
 
 bool Back::CpWrite(uint64_t addr, const void* data, uint64_t size) {
+	InvalidateAskCache();
 	const bool ok = m_p->write != nullptr && m_p->write(addr, data, size);
 	m_d.labels->NoteCpWrite(addr, size);
 	return ok;
@@ -435,6 +447,7 @@ void RunDeferredEop(void* arg) {
 } // namespace
 
 void Back::DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool interrupt, int event_id, uint32_t context) {
+	InvalidateAskCache();
 	auto* w = new DeferredWrite {this, addr, value, bytes, interrupt, event_id, context};
 	m_r->defer_priority(&RunDeferredWrite, w, interrupt ? DeferKind::EopInterrupt : DeferKind::Generic);
 	C().Add(Ctr::Labels);
@@ -442,6 +455,7 @@ void Back::DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool i
 
 // Keel::Front::EopPlanFor run (psm_seam_sync.mm RunEop): barrier now, interrupt and/or flip completion when the tick completed.
 void Back::EndOfPipeEffects(Keel::Front::EopVariant v, int event_id, uint32_t context_id, uint64_t flip_request) {
+	InvalidateAskCache();
 	const auto plan = Keel::Front::EopPlanFor(v);
 	if (plan.barrier && m_r->barrier != nullptr) m_r->barrier(BarrierKind::GfxEop);
 	if (!plan.interrupt && !plan.flip) return;
@@ -525,6 +539,8 @@ void Back::CpuIndirectOne(const DrawIndirectOp& op, const Env& env, uint64_t arg
 	m_pending.clear();
 	C().Add(Ctr::IndirectCpuPath);
 	if (env.regs == nullptr) return;
+	// AfterDraw may have cached a Hold between records of this same packet.
+	if (m_o.ask_cache) ++m_ask_op_seq;
 	Outcome ignored;
 	if (!indexed) {
 		const auto a = ReadGuestForCp<DrawIndirectArgs>(args_addr);
@@ -779,7 +795,17 @@ Outcome Back::Execute(const OpView& v, const Env& env) {
 	const OpKind k = v.Kind();
 	stats::Scope scope(stats::RegionOf(k));
 	stats::Global().NoteOp(k);
-	if (m_o.ask_cache && OpInvalidatesAskCache(k)) m_ask_op_seq++;
+	if (m_o.ask_cache) {
+		// Even a passing wait can be the first op after resuming another queue.
+		if (v.header->queue != m_ask_queue || env.async_queue != m_ask_async || env.event_id != m_event_id ||
+		    env.other_queue_runnable != m_ask_other_runnable) {
+			m_ask_cache.valid = false;
+			m_ask_queue = v.header->queue;
+			m_ask_async = env.async_queue;
+			m_ask_other_runnable = env.other_queue_runnable;
+		}
+		if (OpInvalidatesAskCache(k)) ++m_ask_op_seq;
+	}
 	m_event_id = env.event_id;
 	m_cur_kind = k;
 	struct CurKind { OpKind& k; ~CurKind() { k = OpKind::Count; } } cur_kind {m_cur_kind};

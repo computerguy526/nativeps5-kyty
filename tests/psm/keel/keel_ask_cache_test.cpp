@@ -259,13 +259,14 @@ PSM_TEST(carry_ask_reuses_held_pass_when_gpu_busy) {
 	PSM_CHECK(b.CarryPending());
 	PSM_CHECK(b.HeldFlushPending());
 
-	// Compute submission starts immediately: FlushCarry hits the ask cache (no drain, no Wait sleep).
+	// Updated for the v2rc4fix contract (59_cx_askcache_fix): BeginSubmission invalidates the cache (a new submission
+	// may follow guest writes / queue switches the cache cannot see), so FlushCarry right after it MUST ask the renderer
+	// again instead of reusing the previous submission's Hold. Cross-submission reuse was the unsafe part; reuse is
+	// only legal within one submission (covered by back_ask_cache_test.cpp).
 	b.BeginSubmission();
 	b.FlushCarry();
-	PSM_EQ(gpu.drain_calls, 1u);
-	PSM_EQ(gpu.ask_calls, 1u);
-	PSM_EQ(gpu.ask_wait_answers, 0u);
-	PSM_EQ(stats::Global().Get(stats::Ctr::AskCacheHits), 1u);
+	PSM_EQ(stats::Global().Get(stats::Ctr::AskCacheHits), 0u);
+	PSM_CHECK(gpu.ask_calls >= 1u);
 	PSM_CHECK(b.HeldFlushPending());
 	PSM_CHECK(b.CarryPending());
 }
@@ -465,9 +466,12 @@ PSM_TEST(saros_synthetic_frame_eliminates_carry_wait_stalls) {
 
 	PSM_EQ(off_hits, 0u);
 	PSM_EQ(off_gpu.ask_wait_answers, 10u);   // 10 x 100 us WaitProgress stalls when off
-	PSM_EQ(on_hits, 10u);                    // all 10 busy carry asks hit cache
-	PSM_EQ(on_gpu.ask_wait_answers, 0u);     // 0 WaitProgress stalls when on
-	PSM_EQ(on_gpu.drain_calls, off_gpu.drain_calls - 10u);
+	// Updated for the v2rc4fix contract: the cache no longer survives BeginSubmission, so each of the 10 carry asks
+	// reaches the renderer exactly as with the cache off (no hits, same stalls, same drains). Correctness over the
+	// earlier cross-submission reuse; the on arm must now be behaviour-identical to off on this stream.
+	PSM_EQ(on_hits, 0u);
+	PSM_EQ(on_gpu.ask_wait_answers, off_gpu.ask_wait_answers);
+	PSM_EQ(on_gpu.drain_calls, off_gpu.drain_calls);
 	PSM_EQ(on_gpu.ask_commit_answers, off_gpu.ask_commit_answers); // dry-GPU commit preserved
 	PSM_EQ(on_gpu.ask_commit_answers, 1u);
 }

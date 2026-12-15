@@ -1775,6 +1775,7 @@ uint32_t MslVectorReads(std::string& msl) {
 uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 	constexpr uint32_t    PageBytes = 16384, MinReads = 3;
 	const std::string     call = " = get_bda_pointer(", table = ", (*spvDescriptorSet0.bda_pagetable), ";
+	if (msl.find(call) == std::string::npos) return 0;
 	std::vector<std::string> lines;
 	for (size_t pos = 0; pos < msl.size();) {
 		auto end = msl.find('\n', pos);
@@ -1787,55 +1788,108 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 		std::string name, base, tail; // tail: ", <table>, <fault buffer>);"
 		uint32_t    offset = 0;
 	};
-	// "ulong _1 = get_bda_pointer(<base> + 8ul, <table>, <fault buffer>);"
-	const auto parse = [&](size_t i, Read& r) {
-		const auto& line = lines[i];
-		r.indent         = line.find_first_not_of(' ');
-		if (r.indent == std::string::npos || line.compare(r.indent, 6, "ulong ") != 0) return false;
-		const auto at = line.find(call), end = line.find(table);
-		if (at == std::string::npos || end == std::string::npos || !line.ends_with(");")) return false;
-		r.line = i;
-		r.name = line.substr(r.indent + 6, at - r.indent - 6);
-		r.tail = line.substr(end);
-		r.base = line.substr(at + call.size(), end - at - call.size());
-		r.offset = 0;
-		const auto plus = r.base.rfind(" + ");
-		if (plus != std::string::npos && r.base.ends_with("ul")) {
-			const auto digits = r.base.substr(plus + 3, r.base.size() - plus - 5);
-			if (!digits.empty() && digits.size() < 6 && digits.find_first_not_of("0123456789") == std::string::npos) {
-				r.offset = static_cast<uint32_t>(std::strtoul(digits.c_str(), nullptr, 10));
-				r.base.resize(plus);
-				if (r.base.starts_with("(") && r.base.ends_with(")")) { // one pair around all of it
-					int    depth = 0;
-					size_t k     = 0;
-					for (; k < r.base.size(); k++) {
-						depth += r.base[k] == '(' ? 1 : r.base[k] == ')' ? -1 : 0;
-						if (depth == 0) break;
-					}
-					if (k + 1 == r.base.size()) r.base = r.base.substr(1, r.base.size() - 2);
-				}
-			}
+	const auto identifier = [](std::string_view s) {
+		return !s.empty() && !std::isdigit(static_cast<unsigned char>(s.front())) && std::ranges::all_of(s, WordChar);
+	};
+	// Accept only a direct scalar load into a new local. A cast alone could also make
+	// a writable pointer, and a call taking the address could retain it.
+	const auto load_address = [&](std::string_view body) -> std::string_view {
+		if (body.starts_with("const ")) body.remove_prefix(6);
+		const auto type = body.substr(0, body.find(' '));
+		if (type != "uint" && type != "int" && type != "float" && type != "ulong") return {};
+		const auto eq = body.find(" = ");
+		if (eq == std::string_view::npos || eq <= type.size() || !identifier(body.substr(type.size() + 1, eq - type.size() - 1))) return {};
+		auto rhs = body.substr(eq + 3);
+		if (!rhs.ends_with(';')) return {};
+		rhs.remove_suffix(1);
+		if (rhs.starts_with("(*") && rhs.ends_with(')')) rhs = rhs.substr(1, rhs.size() - 2);
+		if (rhs.starts_with('*')) {
+			rhs.remove_prefix(1);
+		} else if (rhs.ends_with("[0]") || rhs.ends_with("[0u]")) {
+			rhs = rhs.substr(0, rhs.rfind('['));
+		} else {
+			return {};
 		}
+		constexpr std::string_view cast = "reinterpret_cast<device ";
+		if (!rhs.starts_with(cast) || !rhs.ends_with(')')) return {};
+		rhs.remove_prefix(cast.size());
+		if (rhs.starts_with("const ")) rhs.remove_prefix(6);
+		if (!rhs.starts_with(type)) return {};
+		rhs.remove_prefix(type.size());
+		if (!rhs.starts_with("*>(")) return {};
+		const auto address = rhs.substr(3, rhs.size() - 4);
+		return identifier(address) ? address : std::string_view();
+	};
+	// Count whole tokens across the original shader, including uses after the run.
+	// The declaration must be the only occurrence other than recognized load operands.
+	struct Uses {
+		size_t mentions = 0, loads = 0;
+	};
+	std::unordered_map<std::string_view, Uses> uses;
+	std::vector<bool> is_load(lines.size());
+	for (size_t i = 0; i < lines.size(); i++) {
+		const std::string_view line = lines[i];
+		const auto first = line.find_first_not_of(' ');
+		if (first == std::string_view::npos) continue;
+		if (const auto address = load_address(line.substr(first)); !address.empty()) {
+			is_load[i] = true;
+			uses[address].loads++;
+		}
+		for (size_t at = first; at < line.size();) {
+			if (!WordChar(line[at])) {
+				at++;
+				continue;
+			}
+			const auto start = at++;
+			while (at < line.size() && WordChar(line[at])) at++;
+			uses[line.substr(start, at - start)].mentions++;
+		}
+	}
+	// "ulong _1 = get_bda_pointer(base + 8ul, <table>, <fault buffer>);"
+	const auto parse = [&](size_t i, Read& r) {
+		const std::string_view line = lines[i];
+		r.indent = line.find_first_not_of(' ');
+		if (r.indent == std::string_view::npos || !line.substr(r.indent).starts_with("ulong ") || !line.ends_with(");")) return false;
+		const auto at = line.find(call, r.indent + 6), end = line.find(table);
+		if (at == std::string_view::npos || end == std::string_view::npos || end <= at + call.size()) return false;
+		const auto name = line.substr(r.indent + 6, at - r.indent - 6);
+		if (!identifier(name)) return false;
+		const auto& use = uses.at(name);
+		if (use.loads == 0 || use.mentions != use.loads + 1) return false;
+
+		const auto expr = line.substr(at + call.size(), end - at - call.size());
+		const auto plus = expr.find(" + ");
+		if (plus == std::string_view::npos || !identifier(expr.substr(0, plus)) || !expr.ends_with("ul")) return false;
+		const auto digits = expr.substr(plus + 3, expr.size() - plus - 5);
+		if (digits.empty() || digits.size() > 5 || (digits.size() > 1 && digits.front() == '0') ||
+		    digits.find_first_not_of("0123456789") != std::string_view::npos) return false;
+
+		// The repeated tail must not hide another expression or a second statement.
+		auto fault = line.substr(end + table.size(), line.size() - end - table.size() - 2);
+		if (fault.starts_with("(*") && fault.ends_with(')')) fault = fault.substr(2, fault.size() - 3);
+		constexpr std::string_view set = "spvDescriptorSet0.";
+		if (fault.starts_with(set)) fault.remove_prefix(set.size());
+		if (!identifier(fault)) return false;
+
+		r.line   = i;
+		r.name   = name;
+		r.tail   = line.substr(end);
+		r.base   = expr.substr(0, plus);
+		r.offset = 0;
+		for (char digit: digits) r.offset = r.offset * 10 + (digit - '0');
 		return true;
 	};
-	// Whether a line keeps the reads before and after it in one straight run with the same base.
-	const auto passes = [&](const std::string& line, size_t indent, const std::string& base) {
-		const auto first = line.find_first_not_of(' ');
-		if (first == std::string::npos) return true;
-		if (first < indent) return false;
-		const auto body = std::string_view(line).substr(first);
-		for (const char* word: {"break;", "continue;", "return", "discard_fragment", "for (", "while (", "switch ("}) {
-			if (body.find(word) != std::string_view::npos) return false;
-		}
-		if (body == "do") return false;
-		const auto name = body.substr(0, body.find_first_not_of("_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
-		const auto after = body.substr(name.size());
-		if (!name.empty() && !after.starts_with(" _")) { // not a declaration: something is assigned (or called)
-			for (size_t at = 0; (at = base.find(name, at)) != std::string::npos; at += name.size()) {
-				const bool start = at == 0 || !WordChar(base[at - 1]);
-				const bool stop  = at + name.size() >= base.size() || !WordChar(base[at + name.size()]);
-				if (start && stop) return false;
-			}
+	// Only blank lines and known loads may separate lookups. Even a load must
+	// leave the base untouched (including declarations that shadow it).
+	const auto passes = [&](size_t i, const Read& first) {
+		const auto& line = lines[i];
+		const auto indent = line.find_first_not_of(' ');
+		if (indent == std::string::npos) return true;
+		if (indent != first.indent || !is_load[i]) return false;
+		const auto& base = first.base;
+		for (size_t at = 0; (at = line.find(base, at)) != std::string::npos; at += base.size()) {
+			const auto end = at + base.size();
+			if ((at == 0 || !WordChar(line[at - 1])) && (end == line.size() || !WordChar(line[end]))) return false;
 		}
 		return true;
 	};
@@ -1861,11 +1915,11 @@ uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 		for (size_t j = i + 1; j < lines.size(); j++) {
 			Read next;
 			if (parse(j, next)) {
-				if (next.indent == first.indent && next.base == first.base && next.tail == first.tail && !changed.contains(j)) reads.push_back(next);
-				if (next.indent < first.indent) break;
-				continue;
+				if (next.indent != first.indent || next.base != first.base || next.tail != first.tail || changed.contains(j)) break;
+				reads.push_back(next);
+			} else if (!passes(j, first)) {
+				break;
 			}
-			if (!passes(lines[j], first.indent, first.base)) break;
 		}
 		uint32_t low = first.offset, high = first.offset;
 		for (const auto& r: reads) {

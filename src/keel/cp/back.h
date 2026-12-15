@@ -12,6 +12,7 @@
 #ifndef KEEL_CP_BACK_H_
 #define KEEL_CP_BACK_H_
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -108,8 +109,7 @@ struct Options {
 	                                   // ExecuteOp under psm. Off: the CP writes both at once.
 	bool     queue_indirect   = false; // NPS5_PSM_QUEUE_INDIRECT: keep the draw stage open (kDrawPacketKeeps) for GPU-read indirect
 	                                   // draws (native indirect, no count_addr, valid args/count); re-fence if draw_indirect refuses.
-	bool     ask_cache        = false; // KEEL_CP_ASK_CACHE: cache a SliceEnd() Hold answer until a recording op runs or tick/gpu_tick/
-	                                   // pass_open/activity changes (with backlog >= idle threshold); avoids FlushCarry WaitProgress(100) stalls.
+	bool     ask_cache        = false; // KEEL_CP_ASK_CACHE: reuse a Hold once within an unchanged queue and submission.
 	static Options From(const Config&) noexcept;
 };
 
@@ -129,6 +129,7 @@ struct HoldAskState {
 	uint64_t tick      = 0;
 	uint64_t gpu_tick  = 0;
 	uint64_t op_seq    = 0;
+	uint64_t pass_serial = 0;
 };
 [[nodiscard]] constexpr uint64_t AskCacheBacklog(uint64_t tick, uint64_t gpu_tick) noexcept {
 	return (tick > 0 && tick - 1u > gpu_tick) ? (tick - 1u - gpu_tick) : 0u;
@@ -270,7 +271,10 @@ public:
 	// "when the tick completed, write these bytes, then wake the address": the guest-visible half of a split label.
 	// interrupt: after the write, ports->interrupt(event_id, context). Runs on the renderer's completion runner via defer_priority.
 	void DeferGuestWrite(uint64_t addr, uint64_t value, uint32_t bytes, bool interrupt = false, int event_id = 0, uint32_t context = 0);
-	void SetLink(const StreamLink* l) noexcept { m_link = l; }
+	// Reconnecting the same link is also a reset. For an in-place renderer reset without
+	// reconnecting, the owner must notify us even if all mirrored counters were restored.
+	void SetLink(const StreamLink* l) noexcept { m_link = l; OnRendererReset(); }
+	void OnRendererReset() noexcept { InvalidateAskCache(); }
 	// Called after every flush the back took (MaybeFlush, ReleaseHeld, FlushCarry, a Commit answer of SliceEnd): the lead bound hook.
 	void SetFlushHook(void (*fn)(void*), void* ctx) noexcept { m_flush_hook = fn; m_flush_hook_ctx = ctx; }
 
@@ -333,9 +337,21 @@ private:
 		return has_cur && has_gpu && has_pass && m_r->activity != nullptr;
 	}
 	[[nodiscard]] bool CarryTickOpen() const noexcept { return OpenTick() == m_carry_tick; }
+	[[nodiscard]] uint64_t PassSerial() const noexcept {
+		return m_link && m_link->pass_serial ? *m_link->pass_serial : 0;
+	}
 	bool            m_ask = false; // KEEL_CP_WAIT_ASK
-	HoldAskState    m_ask_cache;   // KEEL_CP_ASK_CACHE
+	// Only the recorder reads/writes the cached answer (including valid) and sequence.
+	// A front-thread settle posts an invalidation. Consume it before lookup, never after
+	// slice_end, so a settle during an ask survives publication of the new Hold.
+	void InvalidateAskCache() noexcept {
+		if (m_o.ask_cache) m_ask_invalidated.store(true, std::memory_order_release);
+	}
+	std::atomic<bool> m_ask_invalidated {false};
+	HoldAskState    m_ask_cache;
 	uint64_t        m_ask_op_seq = 0;
+	uint32_t        m_ask_queue = 0;
+	bool            m_ask_async = false, m_ask_other_runnable = false;
 	uint32_t        m_num_instances = 1;
 	std::vector<Pending> m_pending;
 	uint64_t        m_synthetic_occlusion = 0;
