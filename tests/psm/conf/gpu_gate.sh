@@ -8,7 +8,7 @@
 #   gpu_gate.sh --wait     waits until the GPU is free, at most GPU_GATE_WAIT_S seconds (default 900), then answers as above
 # For tests: GPU_GATE_LOCKS (space-separated lock files, default the three above), GPU_GATE_PROCS (process names, default
 # "nps5-title ps4_app"), GPU_GATE_POLL_S (default 5).
-D=${NPS5_HOME:-/path/to/nativeps5}
+D=${NPS5_HOME:-}  # workspace root (lock files); unset = only the box lock is checked
 [ "${FORCE:-}" = 1 ] && exit 0
 LOCKS=${GPU_GATE_LOCKS-"$D/work/rayspeed/offq/OWNER $D/work/LAPTOP_LOCK $HOME/nps5val/LOCK"}
 PROCS=${GPU_GATE_PROCS-"nps5-title ps4_app"}

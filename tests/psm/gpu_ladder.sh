@@ -12,7 +12,7 @@
 # gpu_ladder_test.sh tries all of it with made-up folders and a script in the place of the program (GPU_LADDER_TEST).
 set -u
 STEPS="100 200 300 400 500 750 1000 1500 2000"
-HOME_DIR=/path/to/nativeps5
+HOME_DIR=${NPS5_HOME:?set NPS5_HOME to the nativeps5 workspace}
 REPORTS_1=/Library/Logs/DiagnosticReports
 REPORTS_2=$HOME/Library/Logs/DiagnosticReports
 LIMIT=120   # seconds in all

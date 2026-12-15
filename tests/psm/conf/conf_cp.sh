@@ -8,7 +8,7 @@
 # differ between the values). Refuses while a game or LAPTOP_LOCK holds the GPU (conf.sh's gate); FORCE=1 overrides.
 set -u
 LIB=${1:?keel_gpu.dylib}; FILTER=${2:-}
-W=${CONF_W:-$(cd "$(dirname "$0")/../../.." && pwd)}; D=${NPS5_HOME:-/path/to/nativeps5}
+W=${CONF_W:-$(cd "$(dirname "$0")/../../.." && pwd)}; D=${NPS5_HOME:?set NPS5_HOME to the nativeps5 workspace (or CONF_SH)}
 SH=${CONF_SH:-$D/work/psmetal/conf.sh}; OUT=${CONF_OUT:-${TMPDIR:-/tmp}/conf_cp}; CPS=${CONF_CPS:-"0 1"}
 mkdir -p "$OUT"; : > "$OUT/summary.txt"
 for cp in $CPS; do
