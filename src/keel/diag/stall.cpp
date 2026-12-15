@@ -70,10 +70,10 @@ std::string VerdictText(const Decision& d, const Inputs& in, uint64_t since_star
 	return line;
 }
 
-void Lines(const Decision& d, bool closing, char (&out)[3][128]) {
+void Lines(const Decision& d, bool closing, char (&out)[3][128], bool saved) {
 	std::snprintf(out[0], sizeof(out[0]), "The game has stopped responding.");
 	std::snprintf(out[1], sizeof(out[1]), "%s", VerdictWords(d.verdict));
-	if (closing) std::snprintf(out[2], sizeof(out[2]), "A report was saved. You can close the window.");
+	if (closing) std::snprintf(out[2], sizeof(out[2]), "%s", saved ? "A report was saved. You can close the window." : "You can close the window.");
 	else out[2][0] = 0;
 }
 
@@ -88,15 +88,16 @@ bool Monitor::Configure(const Settings& s, const Providers& p) {
 	return s.level != 0;
 }
 
-void Monitor::Append(const std::string& text) {
-	if (m_s.report.empty()) return;
+bool Monitor::Append(const std::string& text) {
+	if (m_s.report.empty()) return false;
 	if (const auto slash = m_s.report.rfind('/'); slash != std::string::npos && slash != 0) {
 		(void)::mkdir(m_s.report.substr(0, slash).c_str(), 0755);
 	}
 	if (std::FILE* f = std::fopen(m_s.report.c_str(), "ab"); f != nullptr) {
-		(void)std::fwrite(text.data(), 1, text.size(), f);
-		(void)std::fclose(f);
+		const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+		return std::fclose(f) == 0 && written;
 	}
+	return false;
 }
 
 Decision Monitor::Step(uint64_t now_ns) {
@@ -128,7 +129,7 @@ Decision Monitor::Step(uint64_t now_ns) {
 			std::string text = "Keel stall report " + std::to_string(m_reports) + " (KEEL_STALL_WATCH=" + std::to_string(m_s.level) + ")\n" + v;
 			text += "waits (" + std::to_string(n) + " registered, " + std::to_string(g_registry.overflow.load()) + " not recorded, table full):\n";
 			text += TableText(m_waits, n);
-			Append(text); // first: whatever the extra provider does, the verdict is on disk
+			m_saved = Append(text) || m_saved; // first: whatever the extra provider does, the verdict is on disk
 			if (m_p.extra != nullptr) {
 				std::string more = m_p.extra(m_p.ctx);
 				if (!more.empty()) {
@@ -154,7 +155,7 @@ Decision Monitor::Step(uint64_t now_ns) {
 	}
 	if (d.close_now && m_p.say != nullptr) {
 		char lines[3][128];
-		Lines(d, true, lines);
+		Lines(d, true, lines, m_saved);
 		m_p.say(m_p.ctx, lines[0], lines[1], lines[2]);
 		std::fprintf(stderr, "[keel-stall] message: %s / %s / %s\n", lines[0], lines[1], lines[2]);
 	}

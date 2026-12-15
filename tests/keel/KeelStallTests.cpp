@@ -99,6 +99,27 @@ void ModelRows() {
 			CHECK(d.verdict == Verdict::None || d.verdict == Verdict::Late);
 		}
 	}
+	// rcreview 12-15: owed by the open tick (never committed) with the GPU idle: nothing will run it, OrphanLabel. Negative controls:
+	// the owed tick committed (open tick past it), the open tick unknown, the GPU busy: Late.
+	{
+		Run r;
+		r.in.gpu_tick_done = 10;
+		r.in.open_tick     = 11;
+		r.waits            = {W(Site::Label, 0, 0x1000, 11)};
+		CHECK(r.Until(0, 20000, nullptr, 0).verdict == Verdict::OrphanLabel);
+	}
+	for (int k = 0; k < 3; k++) {
+		Run r;
+		r.in.gpu_tick_done = 10;
+		r.in.open_tick     = k == 0 ? 12 : k == 1 ? 0 : 11;
+		if (k == 2) r.in.gpu_committed = 5; // busy: completed stays 0, the GPU never finishes inside 8 s here
+		r.waits = {W(Site::Label, 0, 0x1000, 11)};
+		for (uint64_t t = 0; t <= 20000; t += 500) {
+			r.waits[0].age_ms = t;
+			const auto d      = r.At(t);
+			CHECK(d.verdict != Verdict::OrphanLabel);
+		}
+	}
 	// a label wait while the GPU works (committed != completed, completing): Late, not orphan
 	{
 		Run r;
@@ -521,6 +542,36 @@ void MonitorEndToEnd() {
 	// value 1 changed nothing: the registry is empty again, and the monitor wrote one report
 	WaitView v[kSlots];
 	CHECK_EQ(Snapshot(v, kSlots, clock_ns), 0u);
+	g_clock.store(nullptr);
+	g_level.store(0);
+	// rcreview 12-15: the closing line claims a saved report only when one is on disk
+	Decision d;
+	d.verdict = Verdict::OrphanLabel;
+	char lines[3][128];
+	Lines(d, true, lines, true);
+	CHECK(std::string(lines[2]).find("report was saved") != std::string::npos);
+	Lines(d, true, lines, false);
+	CHECK(std::string(lines[2]) == "You can close the window.");
+	// a monitor without a report path: the close line (KEEL_STALL_CLOSE_S) does not claim one
+	Fake     g;
+	Settings s2   = s;
+	s2.report     = "";
+	s2.model.close_ms = 1000;
+	Providers p2  = p;
+	p2.ctx        = &g;
+	static std::string last3;
+	p2.say = [](void*, const char* l1, const char*, const char* l3) { if (l1 != nullptr && l3 != nullptr) last3 = l3; };
+	Monitor m2;
+	CHECK(m2.Configure(s2, p2));
+	g_clock.store(+[] { return clock_ns; });
+	g_level.store(1);
+	const int w2 = Begin(Site::Label, 0xbeef0, 1);
+	for (int i = 0; i < 20; i++) {
+		(void)m2.Step(clock_ns);
+		clock_ns += 500'000'000ull;
+	}
+	End(w2);
+	CHECK(last3 == "You can close the window.");
 	g_clock.store(nullptr);
 	g_level.store(0);
 }

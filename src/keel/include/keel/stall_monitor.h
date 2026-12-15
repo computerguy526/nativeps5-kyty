@@ -31,7 +31,8 @@ struct Providers {
 
 std::string TableText(const WaitView* waits, size_t n);
 std::string VerdictText(const Decision& d, const Inputs& in, uint64_t since_start_ms);
-void        Lines(const Decision& d, bool closing, char (&out)[3][128]);
+// saved: a report is on disk (else line 3 does not say so: KEEL_STALL_REPORT=0, an unwritable path).
+void        Lines(const Decision& d, bool closing, char (&out)[3][128], bool saved = true);
 
 class Monitor {
 public:
@@ -47,7 +48,7 @@ public:
 	[[nodiscard]] uint64_t ReportMs() const noexcept { return m_report_ms.load(std::memory_order_relaxed); }
 
 private:
-	void Append(const std::string& text);
+	bool Append(const std::string& text); // true: written
 
 	Settings              m_s;
 	Providers             m_p;
@@ -55,6 +56,7 @@ private:
 	WaitView              m_waits[kSlots] {};
 	uint64_t              m_start_ns = 0;
 	uint32_t              m_reports  = 0;
+	bool                  m_saved    = false; // a report reached the disk
 	std::atomic<uint64_t> m_verdicts {0}, m_message_ms {0}, m_report_ms {0};
 	std::atomic<bool>     m_said {false}, m_stop {false};
 	void*                 m_thread = nullptr;

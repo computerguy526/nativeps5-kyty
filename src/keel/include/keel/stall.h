@@ -366,6 +366,7 @@ struct Inputs {
 	uint64_t        flips         = 0;
 	uint64_t        gpu_committed = 0, gpu_completed = 0; // command buffers
 	uint64_t        gpu_tick_done = 0;                    // the newest completed tick (owed ticks are compared with it)
+	uint64_t        open_tick     = 0;                    // the tick being recorded, not committed (0: unknown); ticks below it are committed
 	uint64_t        work          = 0;                    // any number that moves when builds/prepare make progress
 	Debt            debt {};                              // the oldest pending label (id 0: none or not asked)
 	uint64_t        fence_timeouts = 0;
@@ -473,7 +474,12 @@ private:
 				case Site::Build: return now - m_work_ms >= m_c.work_ms ? Verdict::BuildStuck : Verdict::Working;
 				case Site::Label:
 				case Site::LabelKyty:
-					if (oldest->owed != 0 && oldest->owed > in.gpu_tick_done) return Verdict::Late;
+					if (oldest->owed != 0 && oldest->owed > in.gpu_tick_done) {
+						// Owed by a tick that was never committed while the GPU is idle: nothing will run it (rcreview 12-15:
+						// a wait on a label of the open tick was Late forever, the hang it is meant to name stayed silent).
+						if (!gpu_busy && in.open_tick != 0 && oldest->owed >= in.open_tick) return Verdict::OrphanLabel;
+						return Verdict::Late;
+					}
 					return gpu_busy ? Verdict::Late : Verdict::OrphanLabel;
 				case Site::FlipSlot: return Verdict::Present;
 				default: return gpu_busy ? Verdict::Late : Verdict::Blocked;

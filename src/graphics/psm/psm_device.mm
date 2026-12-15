@@ -187,6 +187,7 @@ void StallSample(void*, Keel::Stall::Inputs& in) {
 	in.gpu_committed = g_committed.load(std::memory_order_relaxed);
 	in.gpu_completed = g_completed.load(std::memory_order_relaxed);
 	in.gpu_tick_done = Sync::KnownGpuTick();
+	in.open_tick     = Sync::CurrentTick();
 	in.work          = Cache::PrepareProgressSignature();
 }
 void StallSay(void*, const char* line1, const char* line2, const char* line3) {
