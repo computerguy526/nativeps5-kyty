@@ -1,6 +1,7 @@
 // psmetal: builds the known shaders, pipelines and kernels ahead of their use (psm_cache_prepare.h).
 
 #include "graphics/psm/psm_cache_prepare.h"
+#include "keel/stall.h"
 
 #include "graphics/psm/psm_cache_run.h"
 #include "graphics/psm/psm_cache_state.h"
@@ -948,6 +949,10 @@ void StartPrepare(KernelBuilder kernel, ListLoader list, KernelBuilder warm) {
 			pthread_set_qos_class_self_np(hold != Hold::None ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 			auto& state = S();
 			EnterStage(state.loader_stage, "list-load");
+			if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Prepare)) [[unlikely]] {
+				std::fprintf(stderr, "[psm] cache: NPS5_STALL_INJECT prepare: the list loader holds its token and does not come back (test)\n");
+				Keel::Stall::Inject::Hold(); // (the RC5 watch gives the token up after NPS5_PSM_PREPARE_LOADER_STALL_S)
+			}
 			state.list  = load();
 			EnterStage(state.loader_stage, "list-left-out");
 			for (const auto& line: state.list.left_out) {
@@ -1051,7 +1056,8 @@ bool WaitPrepared(int64_t wait_ms) {
 		// (a list on the slowest Mac: about 30 minutes)
 		wait_ms = PrepareRun() ? 24ll * 3600 * 1000 : Env("NPS5_PSM_PREPARE_WAIT_S", s.hold != Hold::None ? 3600 : 60) * 1000;
 	}
-	std::unique_lock lock(s.mutex);
+	Keel::Stall::Scope waiting(Keel::Stall::Site::Prepare, s.first_left.load(), static_cast<uint64_t>(wait_ms));
+	std::unique_lock   lock(s.mutex);
 	const bool done = s.changed.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return !s.first.load(); });
 	if (!done) {
 		s.gave_up_ms = std::max<uint64_t>(1, static_cast<uint64_t>(CACurrentMediaTime() * 1000.0));
@@ -1059,6 +1065,10 @@ bool WaitPrepared(int64_t wait_ms) {
 		             static_cast<long long>(wait_ms / 1000));
 	}
 	return done;
+}
+
+uint64_t PrepareProgressSignature() {
+	return ProgressSignature();
 }
 
 bool WaitListed(int64_t wait_ms) {

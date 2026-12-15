@@ -25,6 +25,7 @@ struct View {
 	char                 trophy[2][96] {}; // an unlocked trophy, below it; empty: none
 	const void*          trophy_icon = nullptr; // its picture (an NSImage that somebody else keeps)
 	char                 dialog[2][96] {}; // a window of the system's that the game waits for, in the middle; empty: none
+	char                 stall[3][128] {}; // the stall supervisor's message (keel/stall.h), in the middle; empty: none
 };
 
 // An error or sign-in window of the system's (libs/dialog.h): said for a few seconds, then closed, as a player would: the
@@ -72,6 +73,11 @@ void SpeedText(View& view, const Numbers& numbers, bool details);
 
 // Every flip (any thread): starts the messages once a key that can show one is on.
 void FrameEnd();
+// The stall supervisor's message (any thread; the main thread shows it at its next tick, also while the game and the GPU are idle).
+// line1 null: it goes.
+void ShowStall(const char* line1, const char* line2, const char* line3);
+// What is shown now (tests): false when nothing.
+bool StallText(char (&out)[3][128]);
 // The layers of a view, in `root` (a layer of the whole picture, origin at the bottom left). Main
 // thread. The ones of the last view go.
 #ifdef __OBJC__

@@ -1,6 +1,7 @@
 // psmetal: render pipeline and depth-stencil state caches (psm_pipeline.h).
 
 #include "graphics/psm/psm_pipeline.h"
+#include "keel/stall.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
@@ -182,6 +183,10 @@ bool MeshRefused(NSError* error) {
 // vs, fs: the modules the two functions are from.
 void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment, const ShaderModule* vs,
              const ShaderModule* fs) {
+	if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Build)) [[unlikely]] {
+		std::fprintf(stderr, "[psm] NPS5_STALL_INJECT build: this pipeline's compile does not come back (test)\n");
+		Keel::Stall::Inject::Hold();
+	}
 	auto&                      s     = S();
 	const auto                 begin = NowNs();
 	NSError*                   error = nil;
@@ -589,7 +594,8 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
 			s.requested.fetch_add(1, std::memory_order_relaxed);
 			if (wait_ms < 0) {
-				Jobs::WaitScope waiting;
+				Jobs::WaitScope    waiting;
+				Keel::Stall::Scope stall(Keel::Stall::Site::Build, normal.vertex_key, 1);
 				Compile(entry.get(), normal, vs, fs, vertex, fragment);
 			} else {
 				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs, vertex, fragment] {
@@ -614,6 +620,7 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			return slot->state.load(std::memory_order_acquire) != PipelineState::Pending;
 		};
 		if (wait_ms < 0) {
+			Keel::Stall::Scope stall(Keel::Stall::Site::Build, key.vertex_key, 2);
 			s.done_cv.wait(lock, done);
 		} else {
 			s.done_cv.wait_for(lock, std::chrono::milliseconds(wait_ms), done);

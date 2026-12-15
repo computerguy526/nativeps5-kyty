@@ -4,6 +4,7 @@
 #include "keel/threads.h"
 #endif
 #include "graphics/psm/psm_sync.h"
+#include "keel/stall.h"
 #include "graphics/psm/psm_hold_logic.h"
 
 #include "graphics/psm/psm_guard.h"
@@ -54,6 +55,7 @@ struct Op {
 	Common::UniqueFunction<void> fn;
 	uint64_t                     tick  = 0;
 	uint64_t                     after = 0; // the draws queued before it (SetDrawOrder)
+	OpKind                       kind  = OpKind::Generic;
 };
 
 // A CPU fill/copy larger than this goes to the GPU even without pending GPU work on its range.
@@ -347,6 +349,12 @@ void RunnerThread() {
 		auto*      hook_context = s.hook_context;
 		lock.unlock();
 		@autoreleasepool {
+			Keel::Stall::Scope running(Keel::Stall::Site::Priority, op.tick, 1); // (b 1: the runner runs it)
+			if (op.kind == OpKind::EopInterrupt && Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Eop)) [[unlikely]] {
+				PSM_LOG("NPS5_STALL_INJECT eop: the end-of-pipe interrupt operation of tick %llu blocks the runner (test)",
+				        static_cast<unsigned long long>(op.tick));
+				Keel::Stall::Inject::Hold();
+			}
 			op.fn();
 			op.fn = {};
 			if (hook != nullptr) {
@@ -684,7 +692,8 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto start = NowNs();
 	{
-		std::unique_lock lock(s.mutex);
+		Keel::Stall::Scope waiting(Keel::Stall::Site::GpuTick, tick, static_cast<uint64_t>(reason));
+		std::unique_lock   lock(s.mutex);
 		while (s.completed.load(std::memory_order_relaxed) < tick && !s.lost.load()) {
 			s.done_cv.wait_for(lock, std::chrono::milliseconds(20));
 			if (!recording && tick >= s.current.load(std::memory_order_relaxed) &&
@@ -865,14 +874,14 @@ void WaitIdle(WaitReason reason) {
 
 // --- completion operations --------------------------------------------------------------------
 
-void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind /*kind*/) {
+void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind kind) {
 	auto&      s      = S();
 	const auto queued = s.draw_queued.load(std::memory_order_relaxed);
 	const auto after  = queued != nullptr ? queued() : 0u;
 	{
 		std::lock_guard lock(s.mutex);
 		const auto      tick = s.current.load(std::memory_order_relaxed);
-		s.priority.push_back({std::move(op), tick, after});
+		s.priority.push_back({std::move(op), tick, after, kind});
 		s.activity.fetch_add(1, std::memory_order_relaxed);
 		s.priority_tick.store(tick, std::memory_order_relaxed);
 	}
@@ -907,6 +916,7 @@ static void PopOperations(bool wait_for_priority) {
 				if (!wait_for_priority || t_runner) {
 					return;
 				}
+				Keel::Stall::Scope waiting(Keel::Stall::Site::Drain, tick);
 				s.done_cv.wait(lock, [&] { return PriorityDoneLocked(s, tick); });
 			}
 			op = std::move(s.pending.front());
@@ -934,7 +944,8 @@ void WaitPriorityOperations(uint64_t tick) {
 	if (tick >= CurrentTick() && CurrentTickHasPriorityWork() && Recording()) {
 		(void)Flush(FlushCause::Wait);
 	}
-	std::unique_lock lock(s.mutex);
+	Keel::Stall::Scope waiting(Keel::Stall::Site::Priority, tick);
+	std::unique_lock   lock(s.mutex);
 	while (!PriorityDoneLocked(s, tick) && !s.lost.load()) {
 		s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
 	}

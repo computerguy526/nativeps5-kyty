@@ -25,6 +25,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "keel/stall.h"
+
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -258,11 +260,24 @@ static bool              HasPendingLabels();
 static void              RegisterPendingLabels();
 static void              NoteEndOfPipeLabel();
 
+// The stall supervisor's question while frames have stopped: the oldest deferred label of the Kyty command processor (try-lock only).
+static bool KytyLabelDebt(void* /*ctx*/, Keel::Stall::Debt& out) {
+	if (g_guest_scheduler == nullptr) return false;
+	auto& gpu = g_guest_scheduler->Context().GetGpu();
+	if (!gpu.HasDeferredLabels() || !gpu.m_queue_mutex.TryLock()) return false;
+	for (const auto& label: gpu.m_deferred_labels) {
+		if (out.id == 0 || label.tick < out.tick) out = {(label.address ^ (label.tick << 20u)) | 1u, label.tick, label.address};
+	}
+	gpu.m_queue_mutex.Unlock();
+	return out.id != 0;
+}
+
 // ---- CommandScheduler -------------------------------------------------------------------------------
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this) {
 	g_guest_scheduler = this;
+	Keel::Stall::SetDebtProvider(1, &KytyLabelDebt, nullptr);
 	// KYTY_EOP_TIMESTAMPS=cbtime on psm (NPS5_PSM_EOP_CBTIME, psm_eop_clock.mm), as the Vulkan scheduler makes it.
 	if (role == Role::Guest && EopTimestamps::CbTimeEnabled()) {
 		EopCompletionClock::CreateGuest(graphics, m_master.Handle());
@@ -932,6 +947,12 @@ void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id) {
 
 uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int flip_mode,
                              int64_t flip_arg) {
+	if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::FlipSlot)) [[unlikely]] {
+		Keel::Stall::Scope stall(Keel::Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 1);
+		PSM_LOG("NPS5_STALL_INJECT flipslot: the flip queue stays full, the slot wait does not come back (test)");
+		Keel::Stall::Inject::Hold();
+	}
+	Keel::Stall::LazyScope full; // the whole wait for a slot, all its retries
 	for (;;) {
 		uint64_t   request_id = 0;
 		auto&      video_out  = buffer.GetContext().GetVideoOut();
@@ -946,6 +967,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 			     "\n",
 			     result, handle, index, flip_mode, flip_arg);
 		}
+		full.Note(Keel::Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 0);
 		video_out.WaitForSubmitSlot(handle);
 	}
 }

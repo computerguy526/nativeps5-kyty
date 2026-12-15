@@ -11,6 +11,7 @@
 #include "keel/cp/back.h"
 #include "keel/cp/back_ports.h"
 #include "keel/cp/stats.h"
+#include "keel/stall.h"
 
 using namespace Keel;
 using namespace Keel::Cp;
@@ -211,6 +212,71 @@ void TestJournalNewerThanLabel(Fake::Schedule s) {
 	CHECK(!res.result.suspended);
 }
 
+
+// KEEL_STALL_WATCH: a suspended WAIT_REG_MEM holds one Label slot (with the tick that owes the word) from its first failure to its
+// pass; the label debt names the oldest pending label; NPS5_STALL_INJECT=label drops one completion (the word is never written,
+// the interrupt still comes) and the debt stays.
+size_t LabelSlots(uint64_t addr, uint64_t* owed = nullptr) {
+	Stall::WaitView v[Stall::kSlots];
+	const size_t    n = Stall::Snapshot(v, Stall::kSlots, Stall::NowNs());
+	size_t          k = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (v[i].site == Stall::Site::Label && v[i].a == addr) {
+			k++;
+			if (owed != nullptr) *owed = v[i].owed;
+		}
+	}
+	return k;
+}
+void TestStallLabelScope(Fake::Schedule s) {
+	Stall::g_level.store(1);
+	{
+		Rig r(s);
+		r.back->BeginSubmission();
+		r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5800, 0x11, 0)));
+		CHECK_EQ(LabelSlots(0x5800), size_t {0});
+		for (int i = 0; i < 3; i++) CHECK(r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5800, 0x22)).View(), E()).result.suspended);
+		CHECK_EQ(LabelSlots(0x5800), size_t {1}); // one wait, not one per retry
+		Stall::Debt d;
+		const bool has = EngineCore::DebtThunk(r.core.get(), d);
+		if (s == Fake::Schedule::Immediate) CHECK(!has); // completed at once: nothing owed
+		else CHECK(has && d.address == 0x5800 && d.tick != 0);
+		Fake::Flush(FlushCause::SliceEnd, true);
+		Fake::CompleteAll();
+		Stall::Debt none;
+		CHECK(!EngineCore::DebtThunk(r.core.get(), none));
+		r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5800, 0x22, 0)));
+		Fake::Flush(FlushCause::SliceEnd, true);
+		Fake::CompleteAll();
+		CHECK(!r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5800, 0x22)).View(), E()).result.suspended);
+		CHECK_EQ(LabelSlots(0x5800), size_t {0}); // left at the pass
+		// a wait nobody answers keeps its slot until the core goes (the c6 class), and the slot goes with the core
+		CHECK(r.back->Execute(OpBuf::Make(OpKind::WaitRegMem, Wait(0x5900, 0x33)).View(), E()).result.suspended);
+		uint64_t owed = 99;
+		CHECK_EQ(LabelSlots(0x5900, &owed), size_t {1});
+		CHECK_EQ(owed, uint64_t {0}); // nobody owes it
+	}
+	CHECK_EQ(LabelSlots(0x5900), size_t {0});
+	// injection: the next CP-written label's completion is dropped
+	{
+		Rig r(s);
+		Stall::Inject::Arm(Stall::Inject::Parse("label:0", "1"));
+		r.back->BeginSubmission();
+		r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5a00, 0x44, 2)));
+		Fake::Flush(FlushCause::SliceEnd, true);
+		Fake::CompleteAll();
+		CHECK_EQ(Fake::Rd(0x5a00, 4), uint64_t {0});           // never written
+		CHECK(!r.st.events.empty() && r.st.events.back() == "interrupt 33 5"); // the interrupt still came
+		Stall::Debt d;
+		CHECK(EngineCore::DebtThunk(r.core.get(), d) && d.address == 0x5a00); // the debt the supervisor finds
+		r.Run(OpBuf::Make(OpKind::EndOfPipe, Eop32(0x5b00, 0x55, 0)));   // once only
+		Fake::Flush(FlushCause::SliceEnd, true);
+		Fake::CompleteAll();
+		CHECK_EQ(Fake::Rd(0x5b00, 4), uint64_t {0x55});
+		Stall::Inject::Arm({});
+	}
+	Stall::g_level.store(0);
+}
 int main() {
 	for (auto s : {Fake::Schedule::Immediate, Fake::Schedule::OneLate, Fake::Schedule::NLate}) {
 		TestSplitLabelVisibility(s);
@@ -220,6 +286,7 @@ int main() {
 		TestPredicationCondBranch(s);
 		TestJournalLabelOver(s);
 		TestJournalNewerThanLabel(s);
+		TestStallLabelScope(s);
 	}
 	const std::string a = RunStream(Fake::Schedule::Immediate);
 	CHECK(a.find("wait suspended") == std::string::npos);

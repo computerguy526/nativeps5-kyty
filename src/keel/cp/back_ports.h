@@ -12,6 +12,7 @@
 #include "keel/cp/flip.h"
 #include "keel/cp/labels.h"
 #include "keel/cp/waits.h"
+#include "keel/stall.h"
 
 namespace Keel::Cp::back {
 
@@ -41,6 +42,7 @@ class EngineCore final : public LabelsPort, public WaitsPort, public FlipsPort {
 public:
 	struct FlipUser { EngineCore* core; Back* back; };
 	EngineCore(Back& back, const CoreOptions& o);
+	~EngineCore();
 	Deps AsDeps() noexcept { return {this, this, this}; }
 	labels::Engine& Engine() noexcept { return m_engine; } // callers on a second thread hold Mu()
 	std::mutex&     Mu() noexcept { return m_mu; }
@@ -75,6 +77,8 @@ public:
 	// Diagnostic: the label events of late (a ring), printed when a WAIT_REG_MEM stays unanswered for 2 s ("[keel-cp] wait stuck").
 	struct LabelEvent { char kind; uint8_t bytes; uint64_t addr, value, tick; };
 	[[nodiscard]] uint64_t StuckReports() const noexcept { return m_stuck_reports; }
+	// The stall supervisor's question (try-lock): the oldest label owed to the game (public for tests).
+	static bool DebtThunk(void* ctx, Stall::Debt& out);
 
 private:
 	labels::Action Decide(Back&, uint64_t addr, uint32_t size, uint64_t value);
@@ -82,11 +86,11 @@ private:
 	uint64_t m_decides = 0; // under Mu()
 	bool ReadValue(Back&, uint64_t addr, uint32_t size, uint64_t* value, bool now = false);
 	void NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t value, uint64_t tick);
-	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&);
+	void ReportStuck(Back&, const WaitRegMemOp&, const waits::WaitInput&, const waits::WaitEval&, uint64_t owed_tick);
 	void NoteSuspension(uint64_t addr, int cls, bool passed); // keeldrain diagnostics (recorder thread only)
 	struct SuspSlot { uint64_t addr = 0; int cls = 0; uint64_t since = 0; };
 	SuspSlot m_susp[16] {};
-	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; };
+	struct StuckSlot { uint64_t addr = 0, since_ns = 0; bool said = false; int stall = -1; }; // stall: the supervisor's slot (KEEL_STALL_WATCH)
 	struct WaitTraceLast {
 		uint32_t q = UINT32_MAX;
 		uint64_t sub = 0, packet = 0, addr = 0, value = 0, ref = 0, tick = 0, inversions = 0;

@@ -11,6 +11,7 @@
 // This header is the memo's text and the pool's bookkeeping. Pure: tests/psm/psm_scaler_memo_test.cpp.
 
 #include <array>
+#include "keel/stall.h"
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -107,6 +108,7 @@ public:
 			return std::nullopt;
 		}
 		if (state_ == State::Making) waits_++;
+		Keel::Stall::Scope stall(Keel::Stall::Site::Build, 0, 6);
 		cv_.wait(lock, [&] { return state_ != State::Making; });
 		if (state_ != State::Ready) return std::nullopt;
 		std::optional<H> out = std::move(held_);

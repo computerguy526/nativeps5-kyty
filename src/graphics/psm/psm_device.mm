@@ -1,5 +1,9 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
 #include "graphics/psm/psm_device.h"
+#if defined(KEEL_GPU)
+#include "keel/cp.h"
+#include "keel/stall_monitor.h"
+#endif
 
 #include "common/emulatorConfig.h"
 #include "common/liveSwitch.h"
@@ -174,6 +178,54 @@ void StartWatchdog() {
 		}
 	}).detach();
 }
+
+// ---- stall supervisor (keel/stall.h, KEEL_STALL_WATCH) -------------------------------------------------
+#if defined(KEEL_GPU)
+namespace {
+void StallSample(void*, Keel::Stall::Inputs& in) {
+	in.flips         = g_counters.presents.load(std::memory_order_relaxed);
+	in.gpu_committed = g_committed.load(std::memory_order_relaxed);
+	in.gpu_completed = g_completed.load(std::memory_order_relaxed);
+	in.gpu_tick_done = Sync::KnownGpuTick();
+	in.work          = Cache::PrepareProgressSignature();
+}
+void StallSay(void*, const char* line1, const char* line2, const char* line3) {
+	Messages::ShowStall(line1, line2, line3);
+}
+std::string StallExtra(void*) {
+	char cp[1024] {};
+	(void)Keel::Cp::FormatStats(cp, sizeof(cp));
+	char line[256];
+	std::snprintf(line, sizeof(line), "renderer: presents %llu, command buffers committed %llu completed %llu, tick %llu known done %llu\n",
+	              static_cast<unsigned long long>(g_counters.presents.load()), static_cast<unsigned long long>(g_committed.load()),
+	              static_cast<unsigned long long>(g_completed.load()), static_cast<unsigned long long>(Sync::CurrentTick()),
+	              static_cast<unsigned long long>(Sync::KnownGpuTick()));
+	FlightRec::Trigger("stall"); // KYTY_FLIGHTREC: the rings of the last seconds (asynchronous)
+	return std::string(line) + "keel cp: " + cp + "\n";
+}
+} // namespace
+
+void StartStallWatch() {
+	Keel::Stall::Inject::SetFlipCounter(&g_counters.presents);
+	Keel::Stall::Providers p;
+	p.sample = &StallSample;
+	p.say    = &StallSay;
+	p.extra  = &StallExtra;
+	// stall.txt beside the exit-reason file (NPS5_EXIT_REASON's folder, else the guard's)
+	const auto get    = [](const char* name) { return std::getenv(name); };
+	const auto reason = Hybrid::ExitReason::Path(get, Hybrid::ExitReason::GuardDir(get));
+	std::string dir   = reason;
+	if (const auto slash = dir.rfind('/'); slash != std::string::npos) dir.resize(slash);
+	else dir.clear();
+	(void)Keel::Stall::StartFromEnvironment(p, dir);
+}
+void StopStallWatch() {
+	Keel::Stall::StopWatch();
+}
+#else
+void StartStallWatch() {}
+void StopStallWatch() {}
+#endif
 
 // ---- pacing (psm_pacing.h) -------------------------------------------------------------------------
 // The front end's own words (videoOut.cpp has the same switches and throttles the game by them).
@@ -1075,6 +1127,7 @@ void InitDevice() {
 	}
 	Cache::StartCard();
 	StartWatchdog();
+	StartStallWatch();
 	FlightRec::SetMemExtraProvider(&MemExtraForRecorder); // the 1 Hz EvMemExtra (swapchain.cpp's on the Vulkan path)
 	g.ready = true;
 }
@@ -1083,6 +1136,7 @@ void ShutdownDevice() {
 	if (!g.ready) {
 		return;
 	}
+	StopStallWatch(); // first: shutdown waits are no stall, injected holds return
 	Commit("shutdown");
 	Cache::StopPrepare();
 	DrawShutdown();

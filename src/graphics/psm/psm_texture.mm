@@ -1,5 +1,6 @@
 #include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_texture.h"
+#include "keel/stall.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
@@ -624,7 +625,10 @@ Chunk* TakeChunk(uint64_t bytes) {
 			if (!g.sent.empty()) {
 				const auto sent = g.sent.front();
 				g.sent.pop_front();
-				[sent.cb waitUntilCompleted];
+				{
+					Keel::Stall::Scope stall(Keel::Stall::Site::Staging);
+					[sent.cb waitUntilCompleted];
+				}
 				sent.busy->store(false, std::memory_order_release);
 				g.stats.staging_waits++;
 				continue;

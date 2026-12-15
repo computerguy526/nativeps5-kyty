@@ -1,6 +1,7 @@
 // psm: compute dispatches (psm_compute.h).
 
 #include "graphics/psm/psm_compute.h"
+#include "keel/stall.h"
 #include "graphics/psm/psm_ptrcap.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -118,6 +119,7 @@ Pipeline BuildOnce(const ShaderModule& module, uint64_t hash, bool keep) {
 		if (b.building.insert(module.key).second) {
 			break;
 		}
+		Keel::Stall::Scope stall(Keel::Stall::Site::Build, module.key, 3);
 		b.changed.wait(lock);
 	}
 	lock.unlock();
@@ -287,9 +289,10 @@ PipelineState WaitKernel(Kernel& kernel, const Program& program, bool may_leave_
 	const auto         begin   = Jobs::Waits::Now();
 	uint64_t           waited  = 0;
 	{
-		Jobs::WaitScope  waiting;
-		auto&            b = TheBuilt();
-		std::unique_lock lock(b.mutex);
+		Jobs::WaitScope    waiting;
+		Keel::Stall::Scope stall(Keel::Stall::Site::Build, program.info.shader_hash, 4);
+		auto&              b = TheBuilt();
+		std::unique_lock   lock(b.mutex);
 		while ((state = kernel.state.load(std::memory_order_acquire)) == PipelineState::Pending && waited < limit) {
 			b.changed.wait_for(lock, std::chrono::nanoseconds(std::min<uint64_t>(limit - waited, 20'000'000u)));
 			if (Jobs::ThePool().Dropped(kernel.job)) { // shutting down

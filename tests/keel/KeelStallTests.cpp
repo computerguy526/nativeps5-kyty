@@ -399,6 +399,10 @@ void InjectWords() {
 	CHECK(p.where == Where::None && p.refused != nullptr);
 	p = Parse("label:0", "0");
 	CHECK(p.where == Where::None && p.refused != nullptr);
+	p = Parse("label:0", "1", "1"); // the release bundle: refused even with the test word
+	CHECK(p.where == Where::None && p.refused != nullptr);
+	p = Parse("label:0", "1", "0");
+	CHECK(p.where == Where::Label && p.refused == nullptr);
 	p = Parse("labelx:0", "1");
 	CHECK(p.where == Where::None && p.refused != nullptr);
 	p = Parse("0", "1");

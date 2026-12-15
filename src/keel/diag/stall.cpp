@@ -41,7 +41,7 @@ Settings SettingsFromEnvironment(const char* (*get)(const char*), const std::str
 	} else if (!default_dir.empty()) {
 		s.report = default_dir + "/stall.txt";
 	}
-	s.inject = Inject::Parse(get("NPS5_STALL_INJECT"), get("NPS5_STALL_INJECT_OK"));
+	s.inject = Inject::Parse(get("NPS5_STALL_INJECT"), get("NPS5_STALL_INJECT_OK"), get("NPS5_RELEASE"));
 	return s;
 }
 
@@ -144,8 +144,8 @@ Decision Monitor::Step(uint64_t now_ns) {
 			char lines[3][128];
 			Lines(d, false, lines);
 			if (m_p.say != nullptr) m_p.say(m_p.ctx, lines[0], lines[1], lines[2]);
-			std::fprintf(stderr, "[keel-stall] message: %s / %s (%" PRIu64 " ms after start, verdict %s, wait age %" PRIu64 " ms)\n", lines[0], lines[1],
-			             since_ms, VerdictName(d.verdict), d.wait.age_ms);
+			std::fprintf(stderr, "[keel-stall] message: %s / %s (%" PRIu64 " ms after start, verdict %s, site %s, wait age %" PRIu64 " ms, no flip for %" PRIu64 " ms)\n",
+			             lines[0], lines[1], since_ms, VerdictName(d.verdict), SiteName(d.wait.site), d.wait.age_ms, d.stalled_ms);
 			m_said.store(true, std::memory_order_relaxed);
 			m_message_ms.store(since_ms, std::memory_order_relaxed);
 		} else if (m_said.exchange(false, std::memory_order_relaxed)) {

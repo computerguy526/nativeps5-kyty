@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 namespace Keel::Cp::back {
 
@@ -68,7 +69,25 @@ FlipHooks MakeHooks(FlipUser* u, bool flip_hooks) {
 
 EngineCore::EngineCore(Back& back, const CoreOptions& o)
     : m_back(back), m_o(o), m_engine(o.labels_auto ? labels::Mode::Auto : labels::Mode::Split, o.label_reset, o.label_order), m_user {this, &back},
-      m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user, o.flip_hooks)) {}
+      m_flip(back.Rend(), back.Prt(), FlipConfig {o.split_flips, o.flip_watermark, 100000}, MakeHooks(&m_user, o.flip_hooks)) {
+	Stall::SetDebtProvider(0, &EngineCore::DebtThunk, this);
+}
+
+EngineCore::~EngineCore() {
+	Stall::ClearDebtProvider(0, this);
+	for (auto& st: m_stuck) Stall::End(st.stall);
+}
+
+// The oldest pending label (the supervisor asks only while frames have stopped; never waits for the lock).
+bool EngineCore::DebtThunk(void* ctx, Stall::Debt& out) {
+	auto* core = static_cast<EngineCore*>(ctx);
+	std::unique_lock<std::mutex> g(core->m_mu, std::try_to_lock);
+	if (!g.owns_lock()) return false;
+	for (const auto& e: core->m_engine.table().Entries()) {
+		if (out.id == 0 || e.tick < out.tick) out = {e.id, e.tick, e.address};
+	}
+	return out.id != 0;
+}
 
 void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint32_t context) {
 	const Ports* p = m_back.Prt();
@@ -80,6 +99,27 @@ void EngineCore::Complete(labels::LabelId id, bool interrupt, int event_id, uint
 		// The guest write is inside the lock: a wait on the recorder thread sees the label pending or the word written, never
 		// neither. p->write is a store through the alias, it does not wait for the GPU.
 		std::lock_guard<std::mutex> g(m_mu);
+		// NPS5_STALL_INJECT label / labellate (tests): the next completion of a label the CP writes is dropped, or comes late.
+		if (Stall::Inject::g_where.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+			const auto* en = m_engine.table().Find(id);
+			if (en != nullptr && en->kind == labels::Kind::CpWrite) {
+				if (Stall::Inject::Take(Stall::Inject::Where::Label)) {
+					std::fprintf(stderr, "[keel-cp] NPS5_STALL_INJECT label: the completion of label 0x%" PRIx64 " (tick %" PRIu64 ") is dropped (test)\n",
+					             en->address, en->tick);
+					if (interrupt) p->interrupt(event_id, context);
+					return;
+				}
+				if (Stall::Inject::Take(Stall::Inject::Where::LabelLate)) {
+					const uint64_t ms = Stall::Inject::DelayMs();
+					std::fprintf(stderr, "[keel-cp] NPS5_STALL_INJECT labellate: label 0x%" PRIx64 " completes %" PRIu64 " ms late (test)\n", en->address, ms);
+					std::thread([this, id, interrupt, event_id, context, ms] {
+						Stall::Inject::Hold(ms);
+						Complete(id, interrupt, event_id, context);
+					}).detach();
+					return;
+				}
+			}
+		}
 		if (tr != nullptr) [[unlikely]] {
 			if (const auto* en = m_engine.table().Find(id)) {
 				prod_q     = en->producer_q;
@@ -297,7 +337,7 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 		ev = waits::EvalWaitRegMem(m_engine.table(), in);
 		if (tr != nullptr) [[unlikely]] inversions = m_engine.table().OrderInversions();
 		if (ev.passed) {
-			for (auto& st: m_stuck) if (st.addr == op.addr) st = StuckSlot {};
+			for (auto& st: m_stuck) if (st.addr == op.addr) { Stall::End(st.stall); st = StuckSlot {}; }
 			m_engine.table().NoteWaited(op.addr, in.size);
 			if (stats::TimingOn()) NoteSuspension(op.addr, 0, true);
 			if (tr != nullptr) [[unlikely]] {
@@ -356,7 +396,7 @@ Result EngineCore::WaitRegMem(Back& b, const WaitRegMemOp& op) {
 		e.inversions = inversions;
 		if (ShouldTraceWaitFail(e)) tr->Record(e);
 	}
-	ReportStuck(b, op, in, ev);
+	ReportStuck(b, op, in, ev, ev.label_tick != 0 ? ev.label_tick : owed ? in.current_tick : 0);
 	r.suspended = true;
 	return r;
 }
@@ -407,16 +447,21 @@ void EngineCore::NoteEvent(char kind, uint64_t addr, uint32_t bytes, uint64_t va
 
 // A wait that nothing answers for 2 s is a fault somewhere (the writer of the word is missing, or the word is not where we read):
 // say once per address what is waited for and what we know of the word. At most 8 lines a run.
-void EngineCore::ReportStuck(Back& b, const WaitRegMemOp& op, const waits::WaitInput& in, const waits::WaitEval& ev) {
+void EngineCore::ReportStuck(Back& b, const WaitRegMemOp& op, const waits::WaitInput& in, const waits::WaitEval& ev, uint64_t owed_tick) {
 	const Ports* p = b.Prt();
 	const uint64_t now = p != nullptr && p->now_ns != nullptr ? p->now_ns() : 0;
 	StuckSlot* slot = nullptr;
 	for (auto& st: m_stuck) if (st.addr == op.addr) { slot = &st; break; }
 	if (slot == nullptr) {
 		for (auto& st: m_stuck) if (st.addr == 0) { slot = &st; break; }
-		if (slot != nullptr) { slot->addr = op.addr; slot->since_ns = now; slot->said = false; }
+		if (slot != nullptr) {
+			slot->addr = op.addr; slot->since_ns = now; slot->said = false;
+			slot->stall = Stall::On() ? Stall::Begin(Stall::Site::Label, op.addr, op.ref) : -1; // one wait until it passes
+			Stall::SetOwed(slot->stall, owed_tick);
+		}
 		return;
 	}
+	Stall::SetOwed(slot->stall, owed_tick);
 	if (slot->said || m_stuck_reports >= 8 || now - slot->since_ns < 2'000'000'000ull) return;
 	slot->said = true; ++m_stuck_reports;
 	const bool do_trace = m_o.wait_trace || waits::WaitTraceEnabled();

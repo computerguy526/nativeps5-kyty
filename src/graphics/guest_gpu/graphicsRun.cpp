@@ -103,6 +103,7 @@
 #if defined(KYTY_PSM)
 #include "graphics/psm/psm_runon.h"
 #include "graphics/psm/psm_stage.h"
+#include "keel/stall.h"
 #endif
 
 namespace Libs::Graphics {
@@ -2153,6 +2154,23 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	else
 		HangWatchdog::NoteQueueWait(queue, "WAIT_REG_MEM", op.addr, op.ref, value, op.mask, op.func,
 		                            op.size);
+#if defined(KYTY_PSM)
+	// KEEL_STALL_WATCH: one registered wait from the first failed evaluation to the pass (the queue retries the same packet).
+	if (passed || m_stall_addr != op.addr) [[likely]] {
+		if (m_stall_slot >= 0) [[unlikely]] {
+			Keel::Stall::End(m_stall_slot);
+			m_stall_slot = -1;
+		}
+		m_stall_addr = 0;
+	}
+	if (!passed && m_stall_slot < 0 && Keel::Stall::On()) [[unlikely]] {
+		m_stall_slot = Keel::Stall::Begin(Keel::Stall::Site::LabelKyty, op.addr, op.ref);
+		m_stall_addr = op.addr;
+	}
+	if (!passed && m_stall_slot >= 0 && g_gpu_state != nullptr) [[unlikely]] {
+		Keel::Stall::SetOwed(m_stall_slot, g_gpu_state->DeferredLabelTick(op.addr, sizeof(T)));
+	}
+#endif
 	if (HangTrace::CpTraceEnabled()) {
 		// One row per wait: the first failed evaluation, and the pass (aux = failed retries).
 		struct WaitTrace {
@@ -5256,6 +5274,15 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 		        timestamps != nullptr        ? timestamps->TakeDeferred(timestamp_slot, value)
 		        : completion_time != nullptr ? completion_time->DeferredValue(tick, value)
 		                                     : value;
+#if defined(KYTY_PSM)
+		    // NPS5_STALL_INJECT label (tests): this end-of-pipe label is never written and stays pending.
+		    if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Label)) [[unlikely]] {
+			    std::fprintf(stderr, "[psm] NPS5_STALL_INJECT label: the deferred label 0x%llx (tick %llu) is dropped (test)\n",
+			                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(tick));
+			    if (interrupt) renderer->TriggerInterrupt(event_id, interrupt_context_id);
+			    return;
+		    }
+#endif
 		    const bool sent = gpu.TrySendCommand([renderer, &gpu, address, written, size, tick,
 		                                          interrupt, event_id, interrupt_context_id,
 		                                          trace_queue, prior, reuse_trace] {

@@ -16,6 +16,7 @@
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "psm_test.h"
+#include "keel/stall.h"
 
 #include <atomic>
 #include <mutex>
@@ -762,6 +763,58 @@ PSM_TEST(a_present_after_the_frame_shows_what_the_frame_wrote) {
 	PSM_EQ(off.Value(), uint64_t {0});
 	(void)Commit("off");
 	Sync::WaitIdle();
+}
+
+// KEEL_STALL_WATCH: every wait of psm_sync takes its registry slot and leaves it on every path (an early return on a completed
+// tick, a real wait, the runner's operations, a priority-operation wait, an injected end-of-pipe hold that ends at shutdown).
+static size_t Registered() {
+	Keel::Stall::WaitView v[Keel::Stall::kSlots];
+	return Keel::Stall::Snapshot(v, Keel::Stall::kSlots, Keel::Stall::NowNs());
+}
+PSM_TEST(stall_scopes_are_left_on_every_path) {
+	if (!Start()) return;
+	Keel::Stall::g_level.store(1);
+	const auto taken = Keel::Stall::g_registry.taken.load();
+	Sync::WaitIdle();
+	Sync::Wait(1, Sync::WaitReason::Tick); // long complete: returns before any slot
+	PSM_EQ(Registered(), size_t {0});
+	SlowStore(0, 5);
+	std::atomic<int> ran {0};
+	std::atomic<size_t> during {0};
+	Sync::DeferPriorityOperation([&] {
+		during = Registered(); // the runner's own slot is taken while it runs this
+		ran++;
+	});
+	const auto tick = Sync::Flush(Sync::FlushCause::SliceEnd);
+	Sync::Wait(tick, Sync::WaitReason::Tick);
+	Sync::WaitPriorityOperations(tick);
+	PSM_EQ(ran.load(), 1);
+	PSM_CHECK(during.load() >= 1);
+	PSM_CHECK(Keel::Stall::g_registry.taken.load() > taken);
+	PSM_EQ(Registered(), size_t {0});
+	// an injected hold in an interrupt operation: the runner's slot ages; it ends when the supervisor stops (shutdown)
+	std::atomic<uint64_t> flips {0};
+	Keel::Stall::Inject::SetFlipCounter(&flips);
+	Keel::Stall::Inject::Arm(Keel::Stall::Inject::Parse("eop:0", "1"));
+	Sync::DeferPriorityOperation([&] { ran++; }, Sync::OpKind::EopInterrupt);
+	const auto held = Sync::Flush(Sync::FlushCause::SliceEnd);
+	bool       seen = false;
+	for (int i = 0; i < 200 && !seen; i++) {
+		Keel::Stall::WaitView v[Keel::Stall::kSlots];
+		const size_t          n = Keel::Stall::Snapshot(v, Keel::Stall::kSlots, Keel::Stall::NowNs());
+		for (size_t k = 0; k < n; k++) seen |= v[k].site == Keel::Stall::Site::Priority && v[k].a == held && v[k].age_ms >= 100;
+		usleep(10'000);
+	}
+	PSM_CHECK(seen);
+	PSM_EQ(ran.load(), 1); // held
+	Keel::Stall::g_stopping.store(true);
+	Sync::WaitPriorityOperations(held);
+	PSM_EQ(ran.load(), 2);
+	PSM_EQ(Registered(), size_t {0});
+	Keel::Stall::g_stopping.store(false);
+	Keel::Stall::Inject::Arm({});
+	Keel::Stall::Inject::SetFlipCounter(nullptr);
+	Keel::Stall::g_level.store(0);
 }
 
 PSM_TEST(shutdown_runs_everything) {

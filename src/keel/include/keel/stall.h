@@ -6,7 +6,7 @@
 //   KEEL_STALL_WORK_S  seconds without any build/prepare progress before a build wait is called stuck (default 30)
 //   KEEL_STALL_REPORT  path of the report (default: stall.txt beside the exit-reason file)
 //   NPS5_STALL_INJECT  <site>:<after_flips>[:<ms>] test rig (label, labellate, prepare, build, eop, flipslot); honoured only with
-//                      NPS5_STALL_INJECT_OK=1 (a test word no preset carries: a release run never injects)
+//                      NPS5_STALL_INJECT_OK=1 (a test word no preset carries) and never with NPS5_RELEASE=1 (the release bundle)
 //
 // Three parts, all here so that the psm sources (also built without keel_diag) and the Keel CP can use them:
 //   - the wait registry: a fixed table of 64 slots, lock-free. With the word off a Scope costs one relaxed load. Taking a slot is
@@ -88,7 +88,7 @@ struct Slot {
 	std::atomic<uint32_t> site {0}; // Site; 0 free, kBusy being filled
 	std::atomic<uint32_t> thread {0};
 	std::atomic<uint64_t> since_ns {0}, a {0}, b {0}, owed {0};
-	std::atomic<uint64_t> gen {0}; // +1 at every End (a reader that saw another generation drops what it read)
+	std::atomic<uint64_t> gen {0}; // a sequence lock: odd while the slot is written (a reader that saw it change drops what it read)
 };
 struct Registry {
 	Slot                  slots[kSlots];
@@ -119,12 +119,15 @@ inline int Begin(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
 		    !s.site.compare_exchange_strong(expected, kBusy, std::memory_order_acquire, std::memory_order_relaxed)) {
 			continue;
 		}
+		s.gen.fetch_add(1, std::memory_order_relaxed); // odd
+		std::atomic_thread_fence(std::memory_order_release);
 		s.since_ns.store(NowNs(), std::memory_order_relaxed);
 		s.a.store(a, std::memory_order_relaxed);
 		s.b.store(b, std::memory_order_relaxed);
 		s.owed.store(0, std::memory_order_relaxed);
 		s.thread.store(tag, std::memory_order_relaxed);
-		s.site.store(static_cast<uint32_t>(site), std::memory_order_release);
+		s.site.store(static_cast<uint32_t>(site), std::memory_order_relaxed);
+		s.gen.fetch_add(1, std::memory_order_release); // even
 		r.taken.fetch_add(1, std::memory_order_relaxed);
 		return static_cast<int>(k);
 	}
@@ -134,8 +137,11 @@ inline int Begin(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
 inline void End(int slot) noexcept {
 	if (slot < 0 || slot >= static_cast<int>(kSlots)) return;
 	Slot& s = g_registry.slots[slot];
-	s.gen.fetch_add(1, std::memory_order_relaxed);
-	s.site.store(0, std::memory_order_release);
+	s.gen.fetch_add(1, std::memory_order_relaxed); // odd
+	std::atomic_thread_fence(std::memory_order_release);
+	s.site.store(kBusy, std::memory_order_relaxed);
+	s.gen.fetch_add(1, std::memory_order_release); // even
+	s.site.store(0, std::memory_order_release);    // free: a Begin may take it now
 }
 // What the waiter knows of who still owes its word (a GPU tick; 0: nobody it knows of).
 inline void SetOwed(int slot, uint64_t tick) noexcept {
@@ -159,6 +165,23 @@ private:
 	int m_slot = -1;
 };
 
+// A wait that becomes one inside a retry loop: taken at the first Note, left at the end of the scope (one wait, not one per retry).
+class LazyScope {
+public:
+	LazyScope() noexcept = default;
+	~LazyScope() {
+		if (m_slot >= 0) [[unlikely]] End(m_slot);
+	}
+	LazyScope(const LazyScope&)            = delete;
+	LazyScope& operator=(const LazyScope&) = delete;
+	void Note(Site site, uint64_t a = 0, uint64_t b = 0) noexcept {
+		if (m_slot < 0 && g_level.load(std::memory_order_relaxed) != 0) [[unlikely]] m_slot = Begin(site, a, b);
+	}
+
+private:
+	int m_slot = -1;
+};
+
 // One registered wait as the monitor reads it.
 struct WaitView {
 	Site     site   = Site::None;
@@ -173,7 +196,8 @@ inline size_t Snapshot(WaitView* out, size_t max_out, uint64_t now_ns) noexcept 
 	for (uint32_t k = 0; k < kSlots && n < max_out; k++) {
 		const Slot&    s    = g_registry.slots[k];
 		const uint64_t g1   = s.gen.load(std::memory_order_acquire);
-		const uint32_t site = s.site.load(std::memory_order_acquire);
+		if ((g1 & 1u) != 0) continue; // being written
+		const uint32_t site = s.site.load(std::memory_order_relaxed);
 		if (site == 0 || site == kBusy) continue;
 		WaitView v;
 		v.site            = static_cast<Site>(site);
@@ -183,7 +207,8 @@ inline size_t Snapshot(WaitView* out, size_t max_out, uint64_t now_ns) noexcept 
 		v.owed            = s.owed.load(std::memory_order_relaxed);
 		v.thread          = s.thread.load(std::memory_order_relaxed);
 		v.slot            = k;
-		if (s.gen.load(std::memory_order_acquire) != g1 || s.site.load(std::memory_order_acquire) != site) continue;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (s.gen.load(std::memory_order_relaxed) != g1) continue;
 		v.age_ms = now_ns > at ? (now_ns - at) / 1'000'000u : 0;
 		out[n++] = v;
 	}
@@ -442,8 +467,8 @@ struct Plan {
 	const char* refused     = nullptr; // why it is not honoured (null: honoured, or nothing asked)
 };
 
-// value: NPS5_STALL_INJECT, ok: NPS5_STALL_INJECT_OK. Pure.
-[[nodiscard]] inline Plan Parse(const char* value, const char* ok) noexcept {
+// value: NPS5_STALL_INJECT, ok: NPS5_STALL_INJECT_OK, release: NPS5_RELEASE (the release app bundle, nps5 keelrt.py). Pure.
+[[nodiscard]] inline Plan Parse(const char* value, const char* ok, const char* release = nullptr) noexcept {
 	Plan p;
 	if (value == nullptr || *value == 0 || std::strcmp(value, "0") == 0) return p;
 	static constexpr struct {
@@ -466,7 +491,10 @@ struct Plan {
 		if (end != nullptr && *end == ':') p.ms = std::strtoull(end + 1, nullptr, 10);
 	}
 	if (p.where == Where::LabelLate && p.ms == 0) p.ms = 1000;
-	if (ok == nullptr || std::strcmp(ok, "1") != 0) {
+	if (release != nullptr && std::strcmp(release, "1") == 0) {
+		p.refused = "a release (NPS5_RELEASE=1) never injects";
+		p.where   = Where::None;
+	} else if (ok == nullptr || std::strcmp(ok, "1") != 0) {
 		p.refused = "a test word: needs NPS5_STALL_INJECT_OK=1 (never in a preset)";
 		p.where   = Where::None;
 	}
