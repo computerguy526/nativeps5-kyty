@@ -555,6 +555,16 @@ struct RectRecord {
 	return {ok ? rects * 6u : 0u, ok ? instance_count : 0u, first_vertex * 2u, first_instance};
 }
 
+// NPS5_PSM_RECT_INDIRECT: whether an indirect rectangle-list draw is drawn natively (the rect vertex variant, records converted
+// on the GPU). Only a non-indexed draw without vertex buffers that is not a mesh draw takes that variant, and the converter needs
+// 4-byte aligned records (a single record's stride is not used). Every other indirect rectangle list is refused up front, so the
+// caller's CPU read of the record draws it, as before the word (rcreview 12-15: with vertex buffers it was drawn as plain
+// triangles; an odd stride dropped it).
+[[nodiscard]] constexpr bool RectIndirectNative(bool on, bool indexed, bool mesh, uint32_t vertex_buffers, uint32_t max_count,
+                                                uint64_t stride) {
+	return on && !indexed && !mesh && vertex_buffers == 0 && (max_count <= 1u || stride % 4u == 0u);
+}
+
 } // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_DRAW_UTIL_H_

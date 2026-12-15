@@ -1908,6 +1908,11 @@ Prepared PrepareInputs(const HW::Context& ctx, const HW::UserConfig& ucfg, const
 	}
 	const bool mesh = vertex_info.logical_stage == ShaderType::Mesh;
 	profile.Mark(Lap::PrepareVs);
+	// NPS5_PSM_RECT_INDIRECT let indirect rectangle lists through above; those the native path cannot draw go to the CPU read.
+	if (indirect && primitive.rects &&
+	    !RectIndirectNative(RectIndirectOn(), indexed, mesh, vertex_info.buffers_num, args.max_count, args.stride)) {
+		return Prepared::Refused;
+	}
 	if (queuing && indirect && mesh) {
 		return Prepared::Sync; // mesh indirect draws run synchronously (may touch DelayedMeshDraw/CheckMeshIndirect)
 	}
@@ -2689,7 +2694,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		auto           converted = Memory::Alloc(uint64_t {n} * 16u, 16);
 		id<MTLComputePipelineState> convert =
 		    Compute::BuiltinPipeline("psm_rect_indirect", RectIndirectKernel, @"psm_rect_indirect");
-		if (converted.buffer == nil || convert == nil || n == 0 || record_stride % 4u != 0) {
+		if (converted.buffer == nil || convert == nil || n == 0 || (n > 1u && record_stride % 4u != 0)) {
 			d.counters.unsupported++;
 			return true;
 		}
@@ -2697,7 +2702,7 @@ bool EncodeDraw(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawAr
 		Sync::NoteGpuRead(args.args_addr, uint64_t {n - 1u} * args.stride + 16u);
 		id<MTLComputeCommandEncoder> ce = ComputeEncoder();
 		Sync::BeforeDispatch(ce, true);
-		const uint32_t in[2] = {n, static_cast<uint32_t>(record_stride)};
+		const uint32_t in[2] = {n, n > 1u ? static_cast<uint32_t>(record_stride) : 16u}; // (one record: its stride is not used)
 		[ce setComputePipelineState:convert];
 		[ce setBuffer:arguments.buffer offset:arguments.offset atIndex:0];
 		[ce setBuffer:converted.buffer offset:converted.offset atIndex:1];

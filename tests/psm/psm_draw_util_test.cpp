@@ -589,4 +589,16 @@ PSM_TEST(rect_indirect_record_absurd_draws_nothing) {
 	PSM_CHECK(RectIndirectRecord(3u * 4194305u, 1, 0, 0).vertices == 0);
 }
 
+// rcreview 12-15: only what the rect vertex variant draws is native; the rest stays on the CPU read (no plain triangles, no drop).
+PSM_TEST(rect_indirect_native_only_for_the_rect_variant) {
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 1, 0));    // one record: its stride is not used
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 8, 16));
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 1, 18));
+	PSM_CHECK(!RectIndirectNative(false, false, false, 0, 1, 16)); // word off
+	PSM_CHECK(!RectIndirectNative(true, true, false, 0, 1, 20));   // indexed
+	PSM_CHECK(!RectIndirectNative(true, false, true, 0, 1, 16));   // a mesh draw
+	PSM_CHECK(!RectIndirectNative(true, false, false, 1, 1, 16));  // vertex buffers: no rect variant
+	PSM_CHECK(!RectIndirectNative(true, false, false, 0, 4, 18));  // records the converter cannot step
+}
+
 PSM_TEST_MAIN()
