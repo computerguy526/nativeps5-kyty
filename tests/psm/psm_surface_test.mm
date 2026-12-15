@@ -276,7 +276,7 @@ bool Submit() {
 }
 
 // First `count` bytes of level 0, slice 0.
-std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texel) {
+std::vector<uint8_t> ReadTexture(id<MTLTexture> texture, uint32_t bytes_per_texel, NSUInteger slice = 0) {
 	const auto    w = texture.width, h = texture.height;
 	id<MTLBuffer> out = PsmTest::Buffer(nullptr, w * h * bytes_per_texel);
 	(void)CommandBuffer();
