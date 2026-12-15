@@ -1563,7 +1563,11 @@ static void WindowCreate(WindowContext& context) {
 
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
-	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
+	// NPS5_WINDOW_SCREEN set + fullscreen: create the window windowed, place it on the chosen display, then enter
+	// fullscreen there (SDL_WINDOW_FULLSCREEN at creation goes to the primary display, ignoring the word).
+	const bool place_before_fullscreen =
+	    Config::FullscreenEnabled() && Keel::Host::PlaceBeforeFullscreen(std::getenv("NPS5_WINDOW_SCREEN"));
+	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled() && !place_before_fullscreen);
 	window_flags          = HeadlessWindowFlags(window_flags, headless);
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
@@ -1598,10 +1602,13 @@ static void WindowCreate(WindowContext& context) {
 	}
 
 	RefreshDisplayLuminance(context.window);
-	if (Config::FullscreenEnabled()) {
+	if (Config::FullscreenEnabled() && !place_before_fullscreen) {
 		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	} else {
 		PlaceWindow(context.window, width, height);
+		if (place_before_fullscreen && !SDL_SetWindowFullscreen(context.window, true)) {
+			LOGF("[window] fullscreen on the chosen display failed: %s\n", SDL_GetError());
+		}
 	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);

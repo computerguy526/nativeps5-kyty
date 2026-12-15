@@ -44,6 +44,17 @@ int main() {
 		CHECK(c.index == 0 && std::string(c.kind) == "main (no builtin)");
 		CHECK(ChooseDisplay(ParseScreenSpec(nullptr), {}).index == 0);       // no display at all: no crash
 	}
+	// ---- fullscreen on the chosen display (12-15: fullscreen runs opened on the external primary display)
+	{
+		CHECK(!PlaceBeforeFullscreen(nullptr) && !PlaceBeforeFullscreen("") && PlaceBeforeFullscreen("builtin") && PlaceBeforeFullscreen("builtin:tl"));
+		std::vector<Display> d = {{{0, 0, 3840, 2160}, false, true}, {{-1512, 0, 1512, 945}, true, false}};
+		auto c = ChooseDisplay(ParseScreenSpec("builtin"), d);
+		CHECK(c.index == 1);                                                   // external main + panel: builtin picks the panel
+		c = ChooseDisplay(ParseScreenSpec("builtin:tl"), d);
+		CHECK(c.index == 1 && std::string(c.kind) == "builtin");
+		const auto placed = PlaceRect(d[1].usable, 1920, 1080, 40, Corner::TopLeft, -1); // builtin:tl + NPS5_WINDOW_PERCENT=40
+		CHECK(placed.rect.x == -1512 && placed.rect.w == 604 && placed.rect.x + placed.rect.w <= 0); // wholly on the panel, not on [0]
+	}
 	// ---- percent
 	CHECK(ParsePercent(nullptr) == 33 && ParsePercent("") == 33 && ParsePercent("50") == 50 && ParsePercent("100") == 100);
 	CHECK(ParsePercent("0") == 33 && ParsePercent("101") == 33 && ParsePercent("5x") == 33 && ParsePercent("-3") == 33);

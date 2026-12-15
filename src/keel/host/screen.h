@@ -55,6 +55,10 @@ inline ScreenSpec ParseScreenSpec(const char* env) {
 	return s;
 }
 
+// Fullscreen + an explicit NPS5_WINDOW_SCREEN: the window must be placed on the chosen display first and enter fullscreen there
+// (a window created already fullscreen lands on the primary display, so builtin/index words were ignored).
+inline bool PlaceBeforeFullscreen(const char* env) { return env != nullptr && *env != '\0'; }
+
 struct DisplayChoice {
 	int         index = 0;          // into the display list (0 when empty)
 	const char* kind  = "main";
