@@ -270,8 +270,9 @@ struct Debt {
 };
 using DebtFn = bool (*)(void* ctx, Debt& out);
 struct DebtProvider {
-	std::atomic<DebtFn> fn {nullptr};
-	std::atomic<void*>  ctx {nullptr};
+	std::atomic<DebtFn>   fn {nullptr};
+	std::atomic<void*>    ctx {nullptr};
+	std::atomic<uint32_t> calls {0}; // monitor calls in flight (ClearDebtProvider waits for them: the owner is destroyed next)
 };
 inline DebtProvider g_debt[2];
 inline void SetDebtProvider(int which, DebtFn fn, void* ctx) noexcept {
@@ -279,9 +280,24 @@ inline void SetDebtProvider(int which, DebtFn fn, void* ctx) noexcept {
 	g_debt[which].ctx.store(ctx, std::memory_order_relaxed);
 	g_debt[which].fn.store(fn, std::memory_order_release);
 }
+// Returns only when no call of the provider is running any more, so its owner may be destroyed right after (rcreview 12-15: the
+// monitor asked a destroyed command processor while the process shut down). The monitor's calls never wait, so this is short.
 inline void ClearDebtProvider(int which, void* ctx) noexcept {
 	if (which < 0 || which > 1) return;
-	if (g_debt[which].ctx.load(std::memory_order_relaxed) == ctx) g_debt[which].fn.store(nullptr, std::memory_order_release);
+	auto& p = g_debt[which];
+	if (p.ctx.load(std::memory_order_relaxed) == ctx) p.fn.store(nullptr, std::memory_order_seq_cst);
+	while (p.calls.load(std::memory_order_seq_cst) != 0) usleep(100);
+}
+// The monitor's question to one provider (false: none, busy or nothing pending). Pairs with ClearDebtProvider: the count is raised
+// before fn is read, so a Clear that saw no call in flight has hidden fn from every later call.
+inline bool AskDebt(int which, Debt& out) noexcept {
+	if (which < 0 || which > 1) return false;
+	auto& p = g_debt[which];
+	p.calls.fetch_add(1, std::memory_order_seq_cst);
+	const DebtFn fn = p.fn.load(std::memory_order_seq_cst);
+	const bool   ok = fn != nullptr && fn(p.ctx.load(std::memory_order_relaxed), out);
+	p.calls.fetch_sub(1, std::memory_order_release);
+	return ok;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

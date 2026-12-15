@@ -7,6 +7,8 @@
 #include "keel/stall.h"
 #include "keel/stall_monitor.h"
 
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -571,7 +573,42 @@ void Bench() {
 
 } // namespace
 
+// rcreview 12-15: ClearDebtProvider returns only after a running question has left the provider (its owner is destroyed next: the
+// Kyty GuestGpu at ShutdownGpu, the Keel EngineCore); after it no question reaches the provider. Negative control: without the wait
+// in ClearDebtProvider `left` is false when it returns.
+std::atomic<bool> g_in_provider {false}, g_left {false};
+std::atomic<int>  g_provider_calls {0};
+bool SlowProvider(void*, Debt& out) {
+	g_provider_calls.fetch_add(1);
+	g_in_provider.store(true);
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	out = {7, 3, 0x1000};
+	g_left.store(true);
+	return true;
+}
+void DebtProviderShutdown() {
+	int owner = 0;
+	SetDebtProvider(1, &SlowProvider, &owner);
+	Debt        got;
+	std::thread asker([&] { (void)AskDebt(1, got); });
+	while (!g_in_provider.load()) std::this_thread::yield();
+	ClearDebtProvider(1, &owner);
+	CHECK(g_left.load()); // the running question had finished
+	asker.join();
+	CHECK(got.id == 7);
+	Debt after;
+	CHECK(!AskDebt(1, after) && after.id == 0); // gone
+	CHECK(g_provider_calls.load() == 1);
+	// another owner's clear leaves it (and still returns)
+	SetDebtProvider(1, &SlowProvider, &owner);
+	int other = 0;
+	ClearDebtProvider(1, &other);
+	CHECK(AskDebt(1, after) && after.id == 7);
+	ClearDebtProvider(1, &owner);
+}
+
 int main() {
+	DebtProviderShutdown();
 	ModelRows();
 	RegistryTests();
 	InjectWords();

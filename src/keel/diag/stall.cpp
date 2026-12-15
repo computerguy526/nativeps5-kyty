@@ -108,10 +108,9 @@ Decision Monitor::Step(uint64_t now_ns) {
 	in.stopping       = g_stopping.load(std::memory_order_relaxed);
 	if (m_model.WantsDebt(in.now_ms)) {
 		Debt best;
-		for (auto& p: g_debt) {
-			const DebtFn fn = p.fn.load(std::memory_order_acquire);
-			Debt         d;
-			if (fn != nullptr && fn(p.ctx.load(std::memory_order_relaxed), d) && d.id != 0 && (best.id == 0 || d.tick < best.tick)) best = d;
+		for (int which = 0; which < 2; which++) {
+			Debt d;
+			if (AskDebt(which, d) && d.id != 0 && (best.id == 0 || d.tick < best.tick)) best = d;
 		}
 		in.debt = best;
 	}

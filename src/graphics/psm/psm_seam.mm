@@ -38,6 +38,7 @@
 #define private public
 #define protected public
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "keel/stall.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -317,6 +318,9 @@ void RenderContext::NotifyGpuProgress() {
 	}
 }
 void RenderContext::ShutdownGpu() {
+	// The stall monitor still runs (it stops in the device shutdown below): its label-debt question reads this GuestGpu, which is
+	// destroyed next. Take the question away first; this returns once no call of it is running.
+	Keel::Stall::ClearDebtProvider(1, nullptr);
 	{
 		std::unique_lock lock(m_gpu_notify_mutex);
 		m_gpu_notify = nullptr;
