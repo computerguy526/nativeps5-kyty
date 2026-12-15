@@ -140,9 +140,15 @@ struct Renderer {
 	// false for every range) and the call can be left out (NothingGpuWritten). Both may only err towards "ask". null = always ask.
 	const std::atomic<uint64_t>* gpu_written_newest                     = nullptr;
 	const std::atomic<uint64_t>* gpu_done_tick                          = nullptr;
-	[[nodiscard]] bool NothingGpuWritten() const noexcept {
-		return gpu_written_newest != nullptr && gpu_done_tick != nullptr &&
-		       gpu_written_newest->load(std::memory_order_acquire) <= gpu_done_tick->load(std::memory_order_acquire);
+	[[nodiscard]] bool NothingGpuWritten() const noexcept { return NothingGpuWrittenWith(nullptr); }
+	// done is read first (rcreview 12-15): both only grow, so a newest read after it is at least as new, and a write marked between
+	// the two reads (another thread, at a tick above done) is seen. The other order could pair an old newest with a newer done and
+	// answer "nothing" while that write is pending. between: a test hook run between the two reads.
+	[[nodiscard]] bool NothingGpuWrittenWith(void (*between)()) const noexcept {
+		if (gpu_written_newest == nullptr || gpu_done_tick == nullptr) return false;
+		const uint64_t done = gpu_done_tick->load(std::memory_order_acquire);
+		if (between != nullptr) between();
+		return gpu_written_newest->load(std::memory_order_acquire) <= done;
 	}
 	// ABI 3 (asked by the command processor): all optional, null = nothing to do / not supported (the caller falls back)
 	void (*draw_packet)(uint32_t fence)                                 = nullptr; // per-draw hint: what the packet in front of the draw touches (psm_stage.h DrawPacket)

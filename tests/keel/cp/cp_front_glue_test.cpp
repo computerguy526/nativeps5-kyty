@@ -351,6 +351,22 @@ static void GpuWrittenFastPath() {
 	}
 }
 
+// rcreview 12-15: NothingGpuWritten reads done before newest. Pending write at 5 (done 4); between the two reads it completes (done 5)
+// and another thread marks a write at 6. The answer must be "written" (6 pending); newest-then-done read 5 <= 5: "nothing".
+static std::atomic<uint64_t> g_nw_newest {0}, g_nw_done {0};
+void NothingWrittenReadOrder() {
+	Keel::Renderer r {};
+	r.gpu_written_newest = &g_nw_newest;
+	r.gpu_done_tick      = &g_nw_done;
+	g_nw_newest = 5; g_nw_done = 4;
+	CHECK(!r.NothingGpuWrittenWith(+[] { g_nw_done = 5; g_nw_newest = 6; }));
+	g_nw_newest = 5; g_nw_done = 4;
+	CHECK(!r.NothingGpuWrittenWith(+[] { g_nw_done = 5; }));  // done advanced past the old newest only: still answers from the first read
+	g_nw_newest = 5; g_nw_done = 5;
+	CHECK(r.NothingGpuWrittenWith(nullptr));
+	CHECK(r.NothingGpuWritten());
+}
+
 // Rayman TNT1 rc 65 (keel_ry1, 12-13): a submission ended with draws still queued for the renderer's draw stage; the tick noted for
 // FrameEnd was the open one; the stage committed that tick on its own (a pass commit) and recorded the rest of the queue into the
 // next; FrameEnd saw its tick complete and returned; the game took the frame's memory back; the stage read a shader program out
@@ -402,6 +418,7 @@ static void FrameEndCoversQueuedDraws() {
 int main() {
 	FrameEndCoversQueuedDraws();
 	GpuWrittenFastPath();
+	NothingWrittenReadOrder();
 	FrameTickWord();
 	BiasDefaultIsZero();
 	RootBufferIsReadAtGuestPlusBias();
