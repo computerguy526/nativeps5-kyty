@@ -1228,6 +1228,10 @@ target_include_directories(keel_screen_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYT
 add_executable(keel_keys_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelKeysTests.cpp")
 target_link_libraries(keel_keys_tests SDL3::SDL3-static)
 target_include_directories(keel_keys_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
+# Quit from the Dock / Cmd+Q / the menu reaches the window loop's shutdown (hostQuit.h), header only.
+add_executable(host_quit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostQuitTests.cpp")
+target_link_libraries(host_quit_tests SDL3::SDL3-static)
+target_include_directories(host_quit_tests PRIVATE "${KYTY_SOURCE_DIR}")
 add_executable(keel_menu_layer_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/keel/KeelMenuLayerTests.cpp")
 target_include_directories(keel_menu_layer_tests PRIVATE "${KYTY_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/keel/include")
 

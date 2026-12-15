@@ -29,6 +29,8 @@
 #include "graphics/presentation/window/gamepadTouchDispatch.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/macosMenu.h"
+#include "graphics/presentation/window/macosQuit.h"
+#include "graphics/presentation/window/hostQuit.h"
 #include "graphics/presentation/window/padFocus.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/psm/psm_capture.h"
@@ -800,6 +802,7 @@ void WindowContext::ProcessEvent(double time_s) {
 		case SDL_EVENT_QUIT: GameEventQuit(game); break;
 
 		case SDL_EVENT_TERMINATING: GameEventTerminate(game); break;
+		// (HostQuit::IsQuitEvent names these two: tests/HostQuitTests.cpp)
 
 		case SDL_EVENT_LOW_MEMORY: GameEventLowMemory(); break;
 
@@ -1194,6 +1197,11 @@ void WindowContext::RunBegin() {
 bool WindowContext::RunStep(int max_wait_ms) {
 	auto& r      = *g_run;
 	auto& script = r.script;
+	if (!loop.need_exit && HostQuit::Requested()) {
+		// A quit that did not come as an SDL event (hostQuit.h): the loop ends all the same.
+		LOGF("Event: quit (latched request)\n");
+		loop.need_exit = true;
+	}
 	if (loop.need_exit) {
 		return false;
 	}
@@ -1613,6 +1621,7 @@ static void WindowCreate(WindowContext& context) {
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	MacosMenuInit(context.window);
+	MacosQuitInstall(); // Dock / Cmd+Q / app menu Quit end the loop like the close button (hostQuit.h)
 	context.UpdateIcon();
 }
 
