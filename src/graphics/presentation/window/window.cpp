@@ -1233,6 +1233,7 @@ bool WindowContext::RunStep(int max_wait_ms) {
 		loop.need_exit = true;
 	}
 	if (loop.need_exit) {
+		HostQuit::MarkServed(); // a repeated Quit no longer falls back to the system's (the close-time saves run next)
 		return false;
 	}
 	// Refresh the title on the main thread without making presentation wait for it.

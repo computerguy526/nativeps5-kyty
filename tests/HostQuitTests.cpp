@@ -44,6 +44,21 @@ int main() {
 	CHECK(Request([&](SDL_Event* e) { queue.push_back(*e); }) == 2);
 	CHECK(queue.size() == 2);
 
+	// rcreview 12-15: the fallback. A repeat at least kFallbackMs after the first, the loop not stepping: the system's quit.
+	CHECK(!FallBack(1, 1000, 999999, false));                 // the first request never falls back
+	CHECK(!FallBack(2, 1000, 1000 + kFallbackMs - 1, false)); // too soon: a double click on Quit
+	CHECK(FallBack(2, 1000, 1000 + kFallbackMs, false));
+	CHECK(!FallBack(3, 1000, 1000 + kFallbackMs * 4, true));  // the loop ended: its saves are never cut short
+	CHECK(!FallBack(2, 0, 99999, false));                      // no first time known
+	// RequestAt keeps the first time (requests 1 and 2 above had none: the first RequestAt sets it)
+	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000));
+	CHECK(FirstRequestMs().load() == 50000);
+	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs - 1));
+	CHECK(RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs));
+	MarkServed();
+	CHECK(!RequestAt([&](SDL_Event* e) { queue.push_back(*e); }, 50000 + kFallbackMs * 3));
+	CHECK(FirstRequestMs().load() == 50000);
+
 	if (g_fail != 0) {
 		std::printf("host_quit_tests: %d failed\n", g_fail);
 		return 1;

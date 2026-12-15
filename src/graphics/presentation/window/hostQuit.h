@@ -46,6 +46,36 @@ inline bool Requested() noexcept {
 	return Requests().load(std::memory_order_acquire) != 0;
 }
 
+// The fallback (rcreview 12-15): the latch ends the app only when the window loop steps again. While the main thread is
+// busy elsewhere (a long prepare hold, a stuck step) Quit, logout and shutdown were swallowed. A Quit repeated at least
+// kFallbackMs after the first one, which the loop has not taken up yet, goes to the system's own quit (NSApplication's
+// terminate:). Once the loop ended (its close-time saves run) a repeat never cuts them short.
+inline constexpr uint64_t kFallbackMs = 5000;
+inline std::atomic<uint64_t>& FirstRequestMs() noexcept {
+	static std::atomic<uint64_t> ms {0};
+	return ms;
+}
+inline std::atomic<bool>& ServedFlag() noexcept {
+	static std::atomic<bool> served {false};
+	return served;
+}
+// The window loop ended (for a quit, the close button, anything): later requests are its business.
+inline void MarkServed() noexcept {
+	ServedFlag().store(true, std::memory_order_release);
+}
+[[nodiscard]] constexpr bool FallBack(uint32_t request_number, uint64_t first_ms, uint64_t now_ms, bool served) noexcept {
+	return !served && request_number >= 2 && first_ms != 0 && now_ms >= first_ms + kFallbackMs;
+}
+// Request with the time (ms, any monotonic clock that is never 0 here): true when this request should go to the system's quit.
+template <class Push>
+bool RequestAt(Push&& push, uint64_t now_ms) {
+	const uint32_t n     = Request(push);
+	uint64_t       first = 0;
+	(void)FirstRequestMs().compare_exchange_strong(first, now_ms, std::memory_order_acq_rel);
+	first = FirstRequestMs().load(std::memory_order_acquire);
+	return FallBack(n, first, now_ms, ServedFlag().load(std::memory_order_acquire));
+}
+
 // What one loop step does: the loop ends for a quit event taken from the queue and for a latched
 // request even when its event never arrived. `type` = the event of this step (0 = none).
 constexpr bool LoopShouldEnd(uint32_t type, bool latched) noexcept {
