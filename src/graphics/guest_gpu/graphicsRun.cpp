@@ -4,6 +4,8 @@
 #include "keel/threads.h"
 #endif
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "keel/host/frame_qos.h"
+#include "hybrid/kytySnapState.h"
 
 #include "common/assert.h"
 #include "common/cpuPlacement.h"
@@ -2644,6 +2646,7 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	// The command processor is the frame-rate limit; keep it ahead of guest spin loops.
 	Common::RaiseCurrentThreadPriority();
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::CommandProcessor); // KEEL_QOS_TABLE=1 only
 #if defined(KEEL_GPU)
 	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Recorder1, nullptr); // KEEL_QOS_ROLES=1 only; 0 touches nothing
 #endif

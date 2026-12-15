@@ -2,6 +2,7 @@
 #include "keel/threads.h"
 #endif
 #include "graphics/guest_gpu/command_processor/cpSequencer.h"
+#include "keel/host/frame_qos.h"
 
 #include "common/assert.h"
 #include "common/cpuPlacement.h"
@@ -258,6 +259,7 @@ void Sequencer::Run() {
 	KYTY_PROFILER_THREAD("CpSequencer");
 	// The resolver waits for it at every ordering point, like a CP waits for its fetcher.
 	Common::RaiseCurrentThreadPriority();
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::CommandProcessor); // KEEL_QOS_TABLE=1 only
 #if defined(KEEL_GPU)
 	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Parser, nullptr); // KEEL_QOS_ROLES=1 only
 #endif

@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "keel/host/frame_qos.h"
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
 #include "libs/errno.h"
@@ -228,7 +229,7 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 // gamepad call) is always the INNERMOST lock. Never acquire a Kyty pad mutex (g_router_mutex,
 // GameController::m_mutex, the haptics locks) while holding the SDL joystick lock, and do not hold
 // GameController::m_mutex across SDL gamepad calls in SetDevices / StopHostPad (they run on the
-// main thread from pad-added events). The inverse order deadlocked the main thread (window pump)
+// window or pad thread from pad-added events). The inverse order deadlocked the main thread (window pump)
 // against the pad relay thread: spinning wheel, controller dead.
 
 // Maps host gamepads to players; the keyboard follows the configured keyboard player.
@@ -1062,6 +1063,7 @@ NetPadState NetPadFromPacket(const NetPadWire::Packet& packet) {
 }
 
 void NetPadRun(int listen_fd) {
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Pad);
 	using Clock               = std::chrono::steady_clock;
 	int                client = -1;
 	NetPadWire::Framer framer;

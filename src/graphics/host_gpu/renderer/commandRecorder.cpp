@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/spinGate.h"
 #include "common/threads.h"
+#include "keel/host/frame_qos.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamCopyAudit.h"
 #include "graphics/host_gpu/renderer/cache/unmapDrainDecision.h"
@@ -823,6 +824,7 @@ void CommandRecorder::Run(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("CP recorder");
 	// On the critical path of every drain and submission, like the CP itself.
 	Common::RaiseCurrentThreadPriority();
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Render); // KEEL_QOS_TABLE=1 only
 	// KYTY_CPU_RESERVE=cp+recorder: its own physical core; cp: off the CP's core, with the other
 	// threads (common/cpuPlacement.h).
 	Common::PlaceCurrentThread(Common::ThreadRole::Recorder);

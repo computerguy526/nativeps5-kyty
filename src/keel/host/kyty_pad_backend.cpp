@@ -1,5 +1,6 @@
 #include "keel/host/kyty_pad_backend.h"
 
+#include "keel/host/frame_qos.h"
 #include "keel/host/ticker.h"
 
 #include "common/emulatorConfig.h"
@@ -142,6 +143,10 @@ private:
 } // namespace
 
 void RunKytyPadRelay(const KytyGpuHostCallbacks& host, const std::atomic<bool>& stop, long period_us, const LogFn& log) {
+	// Keep the sleeping relay selector independent of the SDL input worker.
+	const char* thread_env = std::getenv("KEEL_PAD_RELAY_THREAD");
+	const bool threaded = thread_env != nullptr && thread_env[0] == '1';
+	if (threaded) ApplyFrameQos(FrameThread::Pad);
 	if (Controller::PadInit() != 0) {
 		if (log) log("input relay: Kyty's PadInit failed");
 		return;
@@ -186,10 +191,9 @@ void RunKytyPadRelay(const KytyGpuHostCallbacks& host, const std::atomic<bool>& 
 		}, &subscription);
 	}
 	const auto step = [&relay, events] { relay.Step(NowUs(), events); };
-	// KEEL_PAD_THREAD=1: the old shape (a thread sleeping for the period). Default under KEEL_HOST=1: a GCD timer on a serial
+	// KEEL_PAD_RELAY_THREAD=1: the old shape (a thread sleeping for the period). Default under KEEL_HOST=1: a GCD timer on a serial
 	// queue at user-interactive QoS with a small leeway (input latency, and the kernel schedules it like the UI it serves).
-	const char* thread_env = std::getenv("KEEL_PAD_THREAD");
-	if (thread_env != nullptr && thread_env[0] == '1') {
+	if (threaded) {
 		while (!stop.load(std::memory_order_acquire)) {
 			step();
 			std::this_thread::sleep_for(std::chrono::microseconds(period_us));

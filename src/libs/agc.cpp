@@ -4,6 +4,7 @@
 #include "keel/cp/front_glue.h"
 #include "keel/cp/cp_threads.h"
 #include "keel/cp/host_threads.h"
+#include "keel/host/frame_qos.h"
 #include "keel/cp/rig.h"
 #include "keel/threads.h"
 #include "common/cpuPlacement.h"
@@ -19,6 +20,11 @@ inline void KytyHostThreadRole(Keel::Threads::Role role, const char* name) {
 	    [] { Common::PlaceCurrentThreadSequencer(); },
 	};
 	ApplyHostThread(ops, role, name);
+	if (role == Keel::Threads::Role::Parser || role == Keel::Threads::Role::Recorder1) {
+		Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::CommandProcessor); // KEEL_QOS_TABLE=1 only
+	} else if (role == Keel::Threads::Role::Recorder2) {
+		Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Render);
+	}
 }
 void BindKytyPorts(Libs::Graphics::RenderContext* renderer, Libs::Graphics::CommandBuffer& (*current_buffer)());
 void FillKytyPorts(Ports* p);

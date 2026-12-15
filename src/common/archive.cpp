@@ -1,6 +1,7 @@
 #include "common/archive.h"
 
 #include "common/cpuPlacement.h"
+#include "keel/host/frame_qos.h"
 #include "common/stringUtils.h"
 
 #include <algorithm>
@@ -212,6 +213,7 @@ private:
 
 	void Loop() {
 		Common::PlaceCurrentThreadCold(); // file I/O
+		Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Loader); // KEEL_QOS_TABLE=1 only
 		for (;;) {
 			Request* request;
 			{

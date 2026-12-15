@@ -12,6 +12,7 @@
 
 #define KYTY_GPU_BUILDING_DLL
 #include "common/abi.h"
+#include "keel/host/frame_qos.h"
 #include "common/emulatorConfig.h"
 #include "common/flightRec.h"
 #include "common/guestAddress.h"
@@ -400,6 +401,7 @@ void ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
 }
 
 void Relay() {
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Pad); // KEEL_QOS_TABLE=1 only
 	namespace Controller = Libs::Controller;
 	if (Controller::PadInit() != 0) {
 		Log(2, "input relay: Kyty's PadInit failed");

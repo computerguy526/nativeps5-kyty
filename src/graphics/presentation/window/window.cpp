@@ -32,10 +32,12 @@
 #include "graphics/presentation/window/macosQuit.h"
 #include "graphics/presentation/window/hostQuit.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "graphics/presentation/window/padThread.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/psm/psm_capture.h"
 #include "graphics/presentation/window/windowTitle.h"
 #include "keel/host.h"
+#include "keel/host/frame_qos.h"
 #include "keel/host/keys.h"
 #include "keel/host/screen.h"
 #include "keel/host/signpost.h"
@@ -643,6 +645,18 @@ static bool HandleKeelKey(WindowLoopState& game, const SDL_Event& event, bool pr
 	return true;
 }
 
+static void DispatchPadEvent(SDL_Event* event, double time_s);
+
+// The system overlay's input filter keeps unsynchronised session state that the window thread also updates (visibility
+// events). With KEEL_PAD_THREAD=1 pad events reach it from the pad worker, so both callers take this lock; it is only
+// taken while the worker runs, so the default path is unchanged. The filter body does not call SDL window APIs for pad events.
+static std::mutex g_overlay_filter_mutex;
+static bool FilterSystemOverlayInput(const SDL_Event& event) {
+	if (!g_pad_thread.Running()) return ProcessSystemOverlayInput(event);
+	std::scoped_lock lock(g_overlay_filter_mutex);
+	return ProcessSystemOverlayInput(event);
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
@@ -786,7 +800,7 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
-	if (ProcessSystemOverlayInput(*event)) {
+	if (FilterSystemOverlayInput(*event)) {
 		return;
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
@@ -929,6 +943,17 @@ void WindowContext::ProcessEvent(double time_s) {
 			break;
 		}
 
+		default:
+			if (event->type >= PadThread::First && event->type <= PadThread::Last) {
+				DispatchPadEvent(event, time_s);
+			}
+	}
+}
+
+// Shared by the original window loop and the optional sole SDL pad consumer.
+// Keep all mapping, device routing and Controller update entry points identical.
+static void DispatchPadEvent(SDL_Event* event, double time_s) {
+	switch (event->type) {
 		case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
 			EventController c {};
 
@@ -1192,6 +1217,11 @@ void WindowContext::RunBegin() {
 	if (g_run->progress_title) {
 		RefreshProgressTitle(window, SDL_GetTicks());
 	}
+	g_pad_thread.Start([](SDL_Event& event) {
+		// Same order as the window thread's ProcessEvent: a controller captured by a system dialog or keyboard never reaches the game.
+		if (FilterSystemOverlayInput(event)) return;
+		DispatchPadEvent(&event, static_cast<double>(event.common.timestamp) * 1.0e-9);
+	}, HostInputPollGamepad);
 }
 
 bool WindowContext::RunStep(int max_wait_ms) {
@@ -1300,6 +1330,7 @@ bool WindowContext::RunStep(int max_wait_ms) {
 }
 
 void WindowContext::RunEnd() {
+	g_pad_thread.Stop();
 	SDL_RemoveEventWatch(LiveResizeWatch, this);
 	g_run.reset();
 }
@@ -1712,6 +1743,7 @@ void WindowRunEnd() {
 	auto       state = std::make_shared<State>();
 	const auto begin = std::chrono::steady_clock::now();
 	std::thread([&cache, state] {
+		Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Loader);
 		cache.Save();
 		{
 			std::lock_guard lock(state->mutex);
@@ -1746,6 +1778,7 @@ void WindowRunEnd() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		g_pad_thread.Stop();
 		MacosMenuShutdown();
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
