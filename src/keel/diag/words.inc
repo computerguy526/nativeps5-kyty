@@ -385,6 +385,7 @@ KEEL_WORD(NPS5_PSM_LIST, Bool, "", "psm", "Metal renderer: the title's pipeline 
 KEEL_WORD(NPS5_PSM_LODSTATS, Bool, "", "psm", "Metal renderer: texture streaming gets its answers (KYTY_LOD_STATS_MODE=gpu): full texture detail")
 KEEL_WORD(NPS5_PSM_LOOP_COUNT, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_compute.mm")
 KEEL_WORD(NPS5_PSM_MESH_BYPASS, Int, "", "psm", "set by games; read in src/graphics/psm/psm_draw.mm")
+KEEL_WORD(NPS5_PSM_MESH_DISSOLVE, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_mesh_dissolve.h")
 KEEL_WORD(NPS5_PSM_MESH_PROVE, Int, "", "psm", "set by games; read in src/graphics/psm/psm_draw.mm")
 KEEL_WORD(NPS5_PSM_MESH_RESTART, Bool, "", "psm", "Metal renderer: strips with restart markers")
 KEEL_WORD(NPS5_PSM_MESH_SAFE, Bool, "", "psm", "set by games; read in src/graphics/psm/psm_records.mm")
