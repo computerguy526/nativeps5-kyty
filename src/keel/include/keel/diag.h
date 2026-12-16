@@ -322,7 +322,7 @@ constexpr uint64_t Bit(Ev e) noexcept { return 1ull << static_cast<unsigned>(e);
 // Events that fire per draw / per binding: counted only in light mode.
 constexpr uint64_t kHighRateMask = Bit(EvDraw) | Bit(EvDispatch) | Bit(EvBind) | Bit(EvBindState) | Bit(EvTarget) |
                                    Bit(EvTexture) | Bit(EvUpload) | Bit(EvSyncSkip) | Bit(EvBindResult) |
-                                   Bit(EvSnapRead) | Bit(EvTexUpload);
+                                   Bit(EvSnapRead) | Bit(EvTexUpload) | Bit(EvPsmEncoder) | Bit(EvPsmFill) | Bit(EvPsmTake);
 
 class Recorder {
 public:

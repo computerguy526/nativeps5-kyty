@@ -455,7 +455,8 @@ static void FlightEvents() {
 	EV(EvFault); EV(EvRehash); EV(EvBufCreate); EV(EvTrigger); EV(EvFrameSum); EV(EvTables); EV(EvBindResult); EV(EvSubmit);
 	EV(EvNativeSubmit); EV(EvCpWrite); EV(EvIndirect); EV(EvSnapRead); EV(EvUploadBig); EV(EvTexUpload); EV(EvPipeCompile); EV(EvGcPass);
 	EV(EvFileOpen); EV(EvHeartbeat); EV(EvFrame); EV(EvMem); EV(EvMemExtra); EV(EvCounters); EV(EvStall); EV(EvBacktrace); EV(EvZcImport);
-	EV(EvZcUnmap); EV(EvZcSkip); EV(EvZcEvent); EV(EvNote); EV(EvBusyReserved); EV(EvLimiter); EV(EvLimiter2); EV(EvCount);
+	EV(EvZcUnmap); EV(EvZcSkip); EV(EvZcEvent); EV(EvNote); EV(EvBusyReserved); EV(EvLimiter); EV(EvLimiter2);
+	EV(EvPsmEncoder); EV(EvPsmCommit); EV(EvPsmComplete); EV(EvPsmWait); EV(EvPsmFill); EV(EvPsmTake); EV(EvPsmGuard); EV(EvPsmFrame); EV(EvCount);
 #undef EV
 	CHECK_EQ(static_cast<int>(KF::BindCpuDirty), static_cast<int>(::FlightRec::BindCpuDirty));
 	CHECK_EQ(static_cast<int>(KF::BindNoRegion), static_cast<int>(::FlightRec::BindNoRegion));

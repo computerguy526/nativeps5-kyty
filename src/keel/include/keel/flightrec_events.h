@@ -86,6 +86,31 @@ enum Ev : uint16_t {
 	// EvLimiter2: a0 top-wait us | full drains << 32 | unmaps << 48, a1 compile us | lock us << 32,
 	// a2 queue age us | guest cpu us << 32, a3 present interval us | draws << 32
 	EvLimiter2,
+	// --- psm (direct-Metal renderer, graphics/psm/psm_flightrec.h packs the words) ---
+	// EvPsmEncoder (per encoder, verbose): a0 kind (1 render, 2 compute, 3 blit) | serial << 8, a1 render:
+	// c0 Metal pixel format << 32 | width << 16 | height, a2 load actions (2 bits per slot c0..c7, z at 16, s at 18;
+	// 0 none/dont-care, 1 load, 2 clear) | attachments << 24, a3 present index
+	EvPsmEncoder,
+	// EvPsmCommit (light): a0 command buffer serial, a1 psm tick, a2 render | compute << 16 | blit << 32 encoders in it,
+	// a3 cause (1 frame, 2 present, 3 split, 4 other)
+	EvPsmCommit,
+	// EvPsmComplete (light, shared ring, Metal's completion thread): a0 serial, a1 GPU us (end - start), a2 status |
+	// (error code + 1) << 8 | error << 31, a3 commit -> completion us
+	EvPsmComplete,
+	// EvPsmWait (light when >= 1 ms, else verbose): a0 WaitReason + 1, a1 waited us, a2 tick waited for, a3 completed tick
+	EvPsmWait,
+	// EvPsmFill (verbose): a0 guest addr, a1 bytes, a2 fill word, a3 kind (1 consumed by a surface, 2 proven fill
+	// noted, 3 encoded)
+	EvPsmFill,
+	// EvPsmTake (verbose): a render pass took a pending clear: a0 surface guest addr, a1 kind (1 surface fill, 2 meta
+	// clear, 3 colour clear), a2 slot, a3 pass serial
+	EvPsmTake,
+	// EvPsmGuard (light): a0 kind (1 stall: submitting stopped, 2 recovered, 3 command buffer error, 4 leaving, 5 fatal),
+	// a1 ms or error code, a2 guard buffer id, a3 extra
+	EvPsmGuard,
+	// EvPsmFrame (light, per present): a0 present, a1 render | compute << 16 | blit << 32 | commits << 48, a2 draws |
+	// dispatches << 32, a3 waits | wait us (saturated at 2^48-1) << 16
+	EvPsmFrame,
 	EvCount
 };
 
