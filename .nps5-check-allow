@@ -5,3 +5,8 @@ assets/sounds/trophy-unlock.wav
 # Upstream KytyPS5 test source (identical to upstream at tag u59-windows-20261024-int21): large because it
 # holds many test cases in one file.
 tests/ShaderRecompilerComputeTests.cpp
+# Settings / exit-reason / flight-recorder path tests: their home folders are made-up inputs the
+# path logic is tested on (redaction, settings file location); no real paths.
+tests/keel/KeelDiagTests.cpp
+tests/psm/psm_exit_reason_test.cpp
+tests/psm/psm_settings_test.cpp
