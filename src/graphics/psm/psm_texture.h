@@ -73,6 +73,7 @@ struct TextureStats {
 	uint64_t snapshots = 0; // rewritten textures copied on the CPU at record time
 	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
+	uint64_t storage_over_targets = 0; // writers (storage T#s) of another shape over a live target: not a miss, they write what they need
 	uint64_t kept         = 0; // small GPU-written surfaces a write next to them did not touch
 	uint64_t grown_kept   = 0; // NPS5_PSM_GROW_KEEPS_WRITTEN: GPU-written images that grew and kept their texels
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since

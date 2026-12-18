@@ -1754,6 +1754,14 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	} else if (auto* list = SurfacesAt(w.address); list != nullptr) {
 		for (const auto& p: *list) {
 			if (p->gpu_written && g.frame - p->write_frame < 2) {
+				if (use.storage) {
+					// A writer of another shape over memory a target used (a frame's transient heap gives the bytes to the
+					// next pass): on the console too those bytes are the old image's, so the program fills what it reads.
+					// Its texture starting from guest memory changes nothing; counted apart, so that shape misses are
+					// only the reads that miss what the GPU drew.
+					g.stats.storage_over_targets++;
+					break;
+				}
 				// Read from guest memory, which does not have what the GPU drew.
 				static std::atomic<uint32_t> logged {0};
 				if (logged.fetch_add(1, std::memory_order_relaxed) < 24) {
@@ -4325,7 +4333,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int           n   = more + std::snprintf(
         out, static_cast<size_t>(size),
         "device %.0f MB textures %llu (%.0f MB) staging %.0f MB (waits %llu, retries %llu) lookups %.0f (full %.1f) uploads %.2f/%.2f MB renames %.2f recreates %.2f "
-        "alias fresh %.2f copy %.2f shape misses %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu kept %llu",
+        "alias fresh %.2f copy %.2f shape misses %.2f storage over targets %.2f memory clears %.2f target hits %.1f null %.1f views %llu samplers %llu kept %llu",
         double(G().device.currentAllocatedSize) / 1048576.0, (unsigned long long)now.textures,
         double(now.texture_bytes) / 1048576.0, double(staging) / 1048576.0,
         (unsigned long long)now.staging_waits, (unsigned long long)now.upload_retries,
@@ -4337,6 +4345,7 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(now.alias_fresh - prev.alias_fresh) / f,
         double(now.alias_copies - prev.alias_copies) / f,
         double(now.shape_misses - prev.shape_misses) / f,
+        double(now.storage_over_targets - prev.storage_over_targets) / f,
         double(now.memory_uploads - prev.memory_uploads) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
         (unsigned long long)now.views, (unsigned long long)now.samplers, (unsigned long long)now.kept);
