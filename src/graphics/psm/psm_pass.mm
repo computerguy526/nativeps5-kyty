@@ -533,18 +533,30 @@ void StoreActions() {
 	id<MTLRenderCommandEncoder> encoder = g_pass.active.encoder;
 	const int                   deadrt  = DeadRtMode();
 	const int                   reason  = static_cast<int>(g_last_reason);
+	// NPS5_PSM_DEADRT_LEARN=<n> (off; with NPS5_PSM_DEADRT_ACT=1): psm_deadrt.h "The learned rule".
+	static const bool learn_set = [] {
+		g_ledger.SetLearn(static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_DEADRT_LEARN", 0), 0, 100000)));
+		if (g_ledger.Learn() != 0) {
+			PSM_LOG("deadrt: learned rule on: a piece overwritten before a read %u times in a row is not stored%s", g_ledger.Learn(),
+			        DeadRtMode() == 2 ? "" : " (needs NPS5_PSM_DEADRT_ACT=1: off)");
+		}
+		return true;
+	}();
+	(void)learn_set;
 	const auto action = [&](const Attached& a) {
 		if (deadrt != 0) [[unlikely]] {
 			if (a.load == 'L') {
 				g_ledger.Loaded(a.bytes, !a.used);
 			}
 			if (a.written || StoreUnwritten()) {
-				const bool act = a.dead && deadrt == 2;
-				g_ledger.Stored(SubOf(a, g_pass.active), a.bytes, reason, a.dead, act);
+				const auto sub     = SubOf(a, g_pass.active);
+				const bool act     = a.dead && deadrt == 2;
+				const bool learned = deadrt == 2 && !a.dead && !a.read_after && g_ledger.PredictDead(sub);
+				g_ledger.Stored(sub, a.bytes, reason, a.dead, act, learned);
 				if (a.read_after) {
 					g_ledger.Read(BaseKey(a.texture));
 				}
-				if (act) {
+				if (act || learned) {
 					return MTLStoreActionDontCare;
 				}
 			} else if (a.read_after) {
@@ -1555,6 +1567,11 @@ int FormatPassStats(char* out, int size, uint32_t frames) {
 			if (dn.next_by_reason[i] != dl.next_by_reason[i]) {
 				append(" %s %.1f", kEndNames[i], mib(dn.next_by_reason[i], dl.next_by_reason[i]));
 			}
+		}
+		if (g_ledger.Learn() != 0 && (dn.learned != dl.learned || dn.learned_broken != dl.learned_broken)) {
+			PSM_LOG("deadrt learned: left out %.1f MiB (%.1f stores), broken %llu, banned pieces %llu",
+			        mib(dn.learned_bytes, dl.learned_bytes), per(dn.learned, dl.learned),
+			        static_cast<unsigned long long>(dn.learned_broken), static_cast<unsigned long long>(dn.banned));
 		}
 		if (dn.broken != dl.broken) {
 			static int said = 0;

@@ -99,6 +99,31 @@ struct Counts {
 	uint64_t broken = 0;                 // a store proved dead was read before it was overwritten
 	uint64_t later_by_reason[Reasons] {}; // dead_later bytes by why the storing pass ended
 	uint64_t next_by_reason[Reasons] {};  // dead_next bytes by the same
+	// NPS5_PSM_DEADRT_LEARN: stores left out because their piece was overwritten before a read the last n times
+	uint64_t learned = 0, learned_bytes = 0;
+	uint64_t learned_broken = 0; // such a store was read before it was overwritten (one wrong read; the piece is banned)
+	uint64_t banned         = 0; // pieces read at least once after a store: never predicted again
+};
+
+// The learned rule (NPS5_PSM_DEADRT_LEARN=<n>, off by default): most dead stores are not proved at the end of
+// their pass (DeadByNext) but settle later, when a later pass overwrites the piece (dead_later). A piece (a
+// texture's level, slices and render area) whose last n settled stores were all dead, and none ever read
+// first, is predicted dead: its store is left out. Every prediction stays in the ledger and is still settled;
+// one read before the overwrite counts learned_broken and bans the piece for good (a read of it was wrong
+// once). A piece that was ever read first is never predicted.
+struct PieceKey {
+	[[nodiscard]] static uint64_t Of(const Sub& s) {
+		uint64_t   h   = 0xcbf29ce484222325ull;
+		const auto mix = [&h](uint64_t v) {
+			h = (h ^ v) * 0x100000001b3ull;
+			h ^= h >> 29u;
+		};
+		mix(reinterpret_cast<uintptr_t>(s.texture));
+		mix(s.level | (uint64_t {s.layer} << 32u));
+		mix(s.layers);
+		mix(s.width | (uint64_t {s.height} << 32u));
+		return h;
+	}
 };
 
 // The census of where stores go (count only; it changes nothing).
@@ -106,8 +131,20 @@ class Ledger {
 public:
 	static constexpr size_t MaxWaiting = 8192;
 
+	// The learned rule: off with 0 (the default).
+	void SetLearn(uint32_t n) { learn_n_ = n; }
+	[[nodiscard]] uint32_t Learn() const { return learn_n_; }
+	// The learned rule's answer for a store of `sub` about to be made (not proved dead by the next pass).
+	[[nodiscard]] bool PredictDead(const Sub& sub) const {
+		if (learn_n_ == 0 || sub.texture == nullptr) {
+			return false;
+		}
+		const auto it = pieces_.find(PieceKey::Of(sub));
+		return it != pieces_.end() && !it->second.banned && it->second.dead_run >= learn_n_;
+	}
 	// A pass that ends stores `sub` (`bytes`). proved: DeadByNext said so; acted: and the store was left out.
-	void Stored(const Sub& sub, uint64_t bytes, int reason, bool proved, bool acted) {
+	// learned: left out by the learned rule (PredictDead), not proved.
+	void Stored(const Sub& sub, uint64_t bytes, int reason, bool proved, bool acted, bool learned = false) {
 		reason = std::clamp(reason, 0, Reasons - 1);
 		c_.stores++;
 		c_.stored_bytes += bytes;
@@ -131,7 +168,11 @@ public:
 			c_.acted++;
 			c_.acted_bytes += bytes;
 		}
-		list.push_back({sub, bytes, static_cast<uint8_t>(reason), proved});
+		if (learned) {
+			c_.learned++;
+			c_.learned_bytes += bytes;
+		}
+		list.push_back({sub, bytes, static_cast<uint8_t>(reason), proved, learned});
 		if (++count_ > MaxWaiting) {
 			GiveUp();
 		}
@@ -183,9 +224,37 @@ private:
 	struct Wait {
 		Sub      sub;
 		uint64_t bytes  = 0;
-		uint8_t  reason = 0;
-		bool     proved = false;
+		uint8_t  reason  = 0;
+		bool     proved  = false;
+		bool     learned = false; // left out by the learned rule
 	};
+	struct Piece {
+		uint32_t dead_run = 0; // settled dead in a row
+		bool     banned   = false;
+	};
+
+	// The learned rule's record: a settled store that was not proved at the end of its pass.
+	void Record(const Wait& w, Fate fate) {
+		if (learn_n_ == 0 || (fate != Fate::Dead && fate != Fate::Live)) {
+			return;
+		}
+		if (pieces_.size() > MaxPieces) {
+			pieces_.clear(); // (forgets what it learned; never predicts on less)
+		}
+		auto& piece = pieces_[PieceKey::Of(w.sub)];
+		if (fate == Fate::Dead) {
+			piece.dead_run = piece.dead_run < UINT32_MAX ? piece.dead_run + 1 : piece.dead_run;
+			return;
+		}
+		if (w.learned) {
+			c_.learned_broken++;
+		}
+		if (!piece.banned) {
+			piece.banned = true;
+			c_.banned++;
+		}
+		piece.dead_run = 0;
+	}
 
 	void Settle(const Wait& w, Fate fate) {
 		count_--;
@@ -194,6 +263,7 @@ private:
 			c_.broken += fate == Fate::Live ? 1u : 0u;
 			return;
 		}
+		Record(w, fate);
 		switch (fate) {
 			case Fate::Dead:
 				c_.dead_later++;
@@ -238,9 +308,13 @@ private:
 		count_ = 0;
 	}
 
+	static constexpr size_t MaxPieces = 32768;
+
 	std::unordered_map<const void*, std::vector<Wait>> waiting_;
 	size_t                                             count_ = 0;
 	Counts                                             c_;
+	std::unordered_map<uint64_t, Piece>                pieces_;
+	uint32_t                                           learn_n_ = 0;
 };
 
 } // namespace Libs::Graphics::Psm::DeadRt

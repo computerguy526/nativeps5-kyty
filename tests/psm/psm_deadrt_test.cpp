@@ -200,4 +200,101 @@ PSM_TEST(census_gives_up_when_too_much_waits) {
 	PSM_EQ(l.Waiting(), 1u);
 }
 
+// --- the learned rule (NPS5_PSM_DEADRT_LEARN) ----------------------------------------------------------
+
+namespace {
+// One frame of a piece that a later pass overwrites (cleared) before anything reads it.
+void DeadFrame(Ledger& l, int tex, bool left_out = false) {
+	l.Stored(S(tex), 10, Targets, false, false, left_out);
+	l.Attached(S(tex), Load::Clear);
+}
+} // namespace
+
+PSM_TEST(learn_off_never_predicts) {
+	Ledger l;
+	for (int i = 0; i < 100; i++) {
+		DeadFrame(l, 0);
+	}
+	PSM_CHECK(!l.PredictDead(S(0)));
+	PSM_EQ(l.Get().dead_later, 100u);
+}
+
+PSM_TEST(learn_predicts_after_n_dead_in_a_row) {
+	Ledger l;
+	l.SetLearn(3);
+	DeadFrame(l, 0);
+	DeadFrame(l, 0);
+	PSM_CHECK(!l.PredictDead(S(0)));
+	DeadFrame(l, 0);
+	PSM_CHECK(l.PredictDead(S(0)));
+	PSM_CHECK(!l.PredictDead(S(1)));            // another texture
+	PSM_CHECK(!l.PredictDead(S(0, 128, 256)));  // another render area of it: another piece
+	PSM_CHECK(!l.PredictDead(S(0, 256, 256, 1))); // another level
+}
+
+PSM_TEST(learn_a_piece_read_once_is_never_predicted) {
+	Ledger l;
+	l.SetLearn(2);
+	l.Stored(S(0), 10, Targets, false, false);
+	l.Read(T(0)); // read first: needed
+	for (int i = 0; i < 10; i++) {
+		DeadFrame(l, 0);
+	}
+	PSM_CHECK(!l.PredictDead(S(0)));
+	PSM_EQ(l.Get().banned, 1u);
+	PSM_EQ(l.Get().learned_broken, 0u); // (nothing was left out)
+}
+
+PSM_TEST(learn_a_wrong_prediction_counts_and_bans) {
+	Ledger l;
+	l.SetLearn(2);
+	DeadFrame(l, 0);
+	DeadFrame(l, 0);
+	PSM_CHECK(l.PredictDead(S(0)));
+	// Left out on the prediction, then loaded by the next pass: one wrong read.
+	l.Stored(S(0), 10, Targets, false, false, true);
+	l.Attached(S(0), Load::Load);
+	PSM_EQ(l.Get().learned, 1u);
+	PSM_EQ(l.Get().learned_bytes, 10u);
+	PSM_EQ(l.Get().learned_broken, 1u);
+	PSM_EQ(l.Get().broken, 0u); // (the proof's own check is apart)
+	PSM_CHECK(!l.PredictDead(S(0)));
+	for (int i = 0; i < 10; i++) {
+		DeadFrame(l, 0);
+	}
+	PSM_CHECK(!l.PredictDead(S(0))); // banned for good
+}
+
+PSM_TEST(learn_right_predictions_keep_it_on) {
+	Ledger l;
+	l.SetLearn(2);
+	DeadFrame(l, 0);
+	DeadFrame(l, 0);
+	for (int i = 0; i < 5; i++) {
+		PSM_CHECK(l.PredictDead(S(0)));
+		DeadFrame(l, 0, true);
+	}
+	PSM_EQ(l.Get().learned, 5u);
+	PSM_EQ(l.Get().learned_broken, 0u);
+	PSM_CHECK(l.PredictDead(S(0)));
+}
+
+PSM_TEST(learn_dropped_and_open_teach_nothing) {
+	Ledger l;
+	l.SetLearn(1);
+	l.Stored(S(0), 10, Targets, false, false);
+	l.Dropped(T(0));
+	PSM_CHECK(!l.PredictDead(S(0)));
+	DeadFrame(l, 0);
+	PSM_CHECK(l.PredictDead(S(0)));
+}
+
+PSM_TEST(learn_proved_stores_do_not_teach) {
+	Ledger l;
+	l.SetLearn(1);
+	l.Stored(S(0), 10, Targets, true, true);
+	l.Attached(S(0), Load::Clear);
+	PSM_CHECK(!l.PredictDead(S(0))); // proved stores are the proof's business
+}
+
 PSM_TEST_MAIN()
