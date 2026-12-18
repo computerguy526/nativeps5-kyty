@@ -73,6 +73,7 @@ KEEL_WORD(APS5_TEX_MIP_SKIP_LEVELS, Int, "", "anyps5", "set by games; read in co
 KEEL_WORD(APS5_VK_PIPELINE_CACHE_MAX_MIB, Int, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp")
 KEEL_WORD(APS5_WATCH_RUNS, Bool, "", "anyps5", "set by games; read in core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp")
 KEEL_WORD(ASTROHYBRID_CACHE_TITLE_ID, Str, "", "kyty", "title id the pipeline list and cache files are keyed by (a Kyty title without it ignores its kyplst list)")
+KEEL_WORD(ASTROHYBRID_PAD_PREFER, Str, "", "kyty", "which pad plays: auto = the pad last connected or pressed is player 1; ps, xbox, switch or generic = a pad of that family when one is connected (set by a game row; read in src/libs/controller.cpp)")
 KEEL_WORD(KK_COMPILE_STATS, Int, "", "launcher", "set by games; read in tests/test_game.py")
 KEEL_WORD(KK_METAL_CACHE_ID, Str, "", "launcher", "name of a private OS Metal shader cache for this configuration; use a fresh one per arm of a shader comparison")
 KEEL_WORD(KK_MSL_COMPRESS, Bool, "", "launcher", "set by games; read in kosmickrisp/tests/msldrop/run.sh")
