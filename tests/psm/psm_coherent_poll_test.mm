@@ -18,20 +18,39 @@ constexpr uint32_t kGroups = 192;
 constexpr uint32_t kLanes  = 32;
 constexpr uint32_t kBudget = 1u << 18; // psm_budget's start value
 
-enum class Form { Plain, Coherent, Atomic };
-const char* Name(Form f) { return f == Form::Plain ? "plain   " : f == Form::Coherent ? "coherent" : "atomic  "; }
+// BufferCoherent / BufferAtomicX2: the DESCRIPTOR-buffer forms (KYTY_COHERENT_BUFFER_ATOMIC). The first is the
+// Coherent + Volatile storage-buffer block the emitter made for a GLC buffer_load_dword (a `volatile coherent device`
+// access through the bound buffer); the second is what the word makes of a DWORDX2 {flag, payload} slot: one relaxed
+// device atomic load per dword, the flag dword polled, a device fence, then the payload dword.
+enum class Form { Plain, Coherent, Atomic, BufferCoherent, BufferAtomicX2 };
+const char* Name(Form f) {
+	switch (f) {
+		case Form::Plain: return "plain   ";
+		case Form::Coherent: return "coherent";
+		case Form::Atomic: return "atomic  ";
+		case Form::BufferCoherent: return "buf glc ";
+		case Form::BufferAtomicX2: return "buf atom";
+	}
+	return "?";
+}
 
 std::string Kernel(Form form) {
-	const bool atomic_access = form == Form::Atomic;
+	const bool x2            = form == Form::BufferAtomicX2;
+	const bool atomic_access = form == Form::Atomic || x2;
+	const bool buffer_glc    = form == Form::BufferCoherent;
+	// The slot of workgroup i: flags[i] / data[i], or dwords 2i / 2i+1 of one buffer for the DWORDX2 form.
+	auto flag_ref = [&](const char* i) { return x2 ? std::string("data[2u * uint(") + i + ")]" : std::string("flags[") + i + "]"; };
+	auto data_ref = [&](const char* i) { return x2 ? std::string("data[2u * uint(") + i + ") + 1u]" : std::string("data[") + i + "]"; };
+	const std::string pf = flag_ref("p"), pd = data_ref("p"), tf = flag_ref("tile"), td = data_ref("tile");
 	// Coherent: the text SPIRV-Cross makes for a Coherent + Volatile PhysicalStorageBuffer access (KYTY_INDIRECT_COHERENT).
-	std::string at = form == Form::Coherent ? "(reinterpret_cast<coherent device uint*>(&" : "(";
-	std::string ae = form == Form::Coherent ? "))[0]" : ")";
-	std::string load_flag  = atomic_access ? "atomic_load_explicit((device atomic_uint*)&flags[p], memory_order_relaxed)" : at + "flags[p]" + ae;
-	std::string load_data  = atomic_access ? "atomic_load_explicit((device atomic_uint*)&data[p], memory_order_relaxed)" : at + "data[p]" + ae;
-	std::string store_data = atomic_access ? "atomic_store_explicit((device atomic_uint*)&data[tile], tile + 1u, memory_order_relaxed)"
-	                                       : at + "data[tile]" + ae + " = tile + 1u";
-	std::string store_flag = atomic_access ? "atomic_store_explicit((device atomic_uint*)&flags[tile], 1u, memory_order_relaxed)"
-	                                       : at + "flags[tile]" + ae + " = 1u";
+	std::string at = buffer_glc ? "(*reinterpret_cast<volatile coherent device uint*>(&" : form == Form::Coherent ? "(reinterpret_cast<coherent device uint*>(&" : "(";
+	std::string ae = buffer_glc ? "))" : form == Form::Coherent ? "))[0]" : ")";
+	std::string load_flag  = atomic_access ? "atomic_load_explicit((device atomic_uint*)&" + pf + ", memory_order_relaxed)" : at + pf + ae;
+	std::string load_data  = atomic_access ? "atomic_load_explicit((device atomic_uint*)&" + pd + ", memory_order_relaxed)" : at + pd + ae;
+	std::string store_data = atomic_access ? "atomic_store_explicit((device atomic_uint*)&" + td + ", tile + 1u, memory_order_relaxed)"
+	                                       : at + td + ae + " = tile + 1u";
+	std::string store_flag = atomic_access ? "atomic_store_explicit((device atomic_uint*)&" + tf + ", 1u, memory_order_relaxed)"
+	                                       : at + tf + ae + " = 1u";
 	std::string fence = atomic_access ? "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);" : "";
 	return "#include <metal_stdlib>\n#include <metal_atomic>\nusing namespace metal;\n"
 	       "kernel void scan(device uint* counter [[buffer(0)]], device uint* data [[buffer(1)]], device uint* flags [[buffer(2)]],\n"
@@ -78,7 +97,7 @@ Result Scan(Form form) {
 	PSM_CHECK(pipeline != nil);
 	if (pipeline == nil) return r;
 	id<MTLBuffer> counter = PsmTest::Buffer(nullptr, 4);
-	id<MTLBuffer> data    = PsmTest::Buffer(nullptr, kGroups * 4);
+	id<MTLBuffer> data    = PsmTest::Buffer(nullptr, kGroups * 8);
 	id<MTLBuffer> flags   = PsmTest::Buffer(nullptr, kGroups * 4);
 	id<MTLBuffer> out     = PsmTest::Buffer(nullptr, kGroups * 4);
 	id<MTLBuffer> cut     = PsmTest::Buffer(nullptr, 4);
@@ -129,6 +148,22 @@ PSM_TEST(coherent_pointer_poll_measured) {
 	const auto r = Scan(Form::Coherent);
 	if (!r.ran) return;
 	PSM_CHECK(r.cut <= kGroups);
+}
+
+// A GLC buffer_load_dword poll through the descriptor buffer (the emitter's Coherent + Volatile block): measured like the
+// BDA forms. Without the word the look-back scan loses prefixes (cuts, wrong sums) when Metal keeps the flag cached.
+PSM_TEST(buffer_glc_poll_measured) {
+	const auto r = Scan(Form::BufferCoherent);
+	if (!r.ran) return;
+	PSM_CHECK(r.cut <= kGroups);
+}
+
+// The word's descriptor-buffer form with a DWORDX2 {flag, payload} slot: correct sums, no budget cut.
+PSM_TEST(buffer_atomic_x2_poll_sees_other_workgroups) {
+	const auto r = Scan(Form::BufferAtomicX2);
+	if (!r.ran) return;
+	PSM_EQ(r.cut, 0u);
+	PSM_EQ(r.wrong, 0u);
 }
 
 PSM_TEST_MAIN()

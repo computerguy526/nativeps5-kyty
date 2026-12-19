@@ -185,6 +185,9 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.coherent_bda_atomic) {
 		b.Text("coherent_bda_atomic");
 	}
+	if (options.coherent_buffer_atomic) {
+		b.Text("coherent_buffer_atomic");
+	}
 	if (options.buffer_pair_atomic) {
 		// The bound-V# pairs depend on the device (8-byte aligned bindings).
 		b.Text(Spirv::GetHostBufferPairAtomics() ? "buffer_pair_atomic" : "buffer_pair_atomic_bda");

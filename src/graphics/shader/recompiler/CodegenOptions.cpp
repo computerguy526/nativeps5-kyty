@@ -152,6 +152,8 @@ CodegenOptions FromEnvironment() {
 	options.indirect_coherent      = EnvFlag("KYTY_INDIRECT_COHERENT", options.indirect_coherent);
 	options.coherent_bda_atomic =
 	    EnvFlag("KYTY_COHERENT_BDA_ATOMIC", options.coherent_bda_atomic);
+	options.coherent_buffer_atomic =
+	    EnvFlag("KYTY_COHERENT_BUFFER_ATOMIC", options.coherent_buffer_atomic);
 	options.buffer_pair_atomic     = EnvFlag("KYTY_BUFFER_PAIR_ATOMIC", options.buffer_pair_atomic);
 	options.indirect_format_compact =
 	    EnvFlag("KYTY_INDIRECT_FORMAT_COMPACT", options.indirect_format_compact);

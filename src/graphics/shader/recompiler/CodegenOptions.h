@@ -330,6 +330,12 @@ struct CodegenOptions {
 	// decoupled look-back scan spins until psm_budget runs out (PPSA03671 CS 7e7bc09f4cadad5d,
 	// 80 ms; tests/psm/psm_coherent_poll_test.mm measures the three forms). Relaxed atomics are.
 	bool coherent_bda_atomic = false;
+	// KYTY_COHERENT_BUFFER_ATOMIC=1 (default 0): the same for a 32-bit GLC/DLC access through a
+	// DESCRIPTOR buffer (the Coherent+Volatile storage-buffer block): a load is a device-scope
+	// relaxed OpAtomicLoad plus the acquire-release barrier, a store the barrier plus an
+	// OpAtomicStore; a DWORDX2+ coherent load is one atomic load per dword. Part of the codegen
+	// fingerprint.
+	bool coherent_buffer_atomic = false;
 	// KYTY_BUFFER_PAIR_ATOMIC=1 (default 0; on in the PPSA01417 title preset): a raw
 	// BUFFER_LOAD_DWORDX2 / BUFFER_STORE_DWORDX2 with GLC or DLC, through a bound V# or one the
 	// shader computed (BDA), whose two dwords are contiguous, in range and 8-byte aligned at run

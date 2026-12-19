@@ -470,6 +470,17 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 static uint32_t EmitCoherentWordLoad(EmitterState& state, uint32_t pointer) {
 	const auto mode  = GetCoherentLoadMode();
 	const auto value = state.builder.AllocateId();
+	if (GetCodegenOptions().coherent_buffer_atomic) {
+		// KYTY_COHERENT_BUFFER_ATOMIC: relaxed device-scope atomic load, then the acquire barrier
+		// so the loads after it (the published payload) are not older than the flag. A DWORDX2+
+		// load reaches here once per dword: the flag dword is polled atomically, the barrier
+		// follows each dword, then the rest is read.
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		EmitDeviceAtomicMemoryBarrier(state);
+		return value;
+	}
 	if (mode == CoherentLoadMode::Acquire || mode == CoherentLoadMode::Relaxed) {
 		const uint32_t semantics =
 		    mode == CoherentLoadMode::Acquire
@@ -492,8 +503,9 @@ static uint32_t EmitCoherentWordLoad(EmitterState& state, uint32_t pointer) {
 uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                           uint32_t index) {
 	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
-	if (resource.memory_access != spv::MemoryAccessMaskNone &&
-	    GetCoherentLoadMode() != CoherentLoadMode::Plain) {
+	if (resource.memory_access != spv::MemoryAccessMaskNone && resource.element_bits == 32u &&
+	    (GetCoherentLoadMode() != CoherentLoadMode::Plain ||
+	     GetCodegenOptions().coherent_buffer_atomic)) {
 		return EmitCoherentWordLoad(ctx.state, pointer);
 	}
 	const auto value = ctx.state.builder.AllocateId();
@@ -685,9 +697,17 @@ void StoreSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo me
 
 void StoreWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource, uint32_t index,
                        uint32_t data) {
-	ctx.state.builder.AddFunction(spv::OpStore,
-	                              EmitMemoryElementPointer(ctx.state, resource, index), data,
-	                              resource.memory_access);
+	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
+	if (resource.memory_access != spv::MemoryAccessMaskNone && resource.element_bits == 32u &&
+	    GetCodegenOptions().coherent_buffer_atomic) {
+		// KYTY_COHERENT_BUFFER_ATOMIC: release barrier, then a relaxed device-scope atomic store.
+		EmitDeviceAtomicMemoryBarrier(ctx.state);
+		ctx.state.builder.AddFunction(spv::OpAtomicStore, pointer,
+		                              ConstantU32(ctx.state, spv::ScopeDevice),
+		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), data);
+		return;
+	}
+	ctx.state.builder.AddFunction(spv::OpStore, pointer, data, resource.memory_access);
 }
 
 void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -3716,7 +3736,9 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                             access.byte_offset, ConstantU32(state, 2)));
 	// KYTY_COHERENT_LOAD_MODE / _ACQUIRE: a coherent scalar load as the vector ones (not Plain).
 	const bool coherent = access.memory_access != spv::MemoryAccessMaskNone &&
-	                      GetCoherentLoadMode() != CoherentLoadMode::Plain;
+	                      access.element_bits == 32u &&
+	                      (GetCoherentLoadMode() != CoherentLoadMode::Plain ||
+	                       GetCodegenOptions().coherent_buffer_atomic);
 	const auto load     = [&](uint32_t pointer) {
 		return coherent ? EmitCoherentWordLoad(state, pointer)
 		                : EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
