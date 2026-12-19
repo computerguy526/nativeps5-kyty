@@ -403,12 +403,11 @@ private:
 			return finish(true);
 		}
 		if (op == ValueOpcode::Phi) {
-			if (m_type == RuntimeValueType::Integer && !ValidateArguments(*inst, false)) {
-				return finish(false);
-			}
+			// A Phi that is not loop-invariant is rejected before its arms are walked (upstream
+			// 6611b0263).
 			const auto invariant = ResolveInvariantPhi(m_program, value);
 			if (invariant.IsEmpty() ||
-			    (m_type != RuntimeValueType::Any && !ValidateArguments(*inst, false))) {
+			    (m_type == RuntimeValueType::Integer && !ValidateArguments(*inst, false))) {
 				return finish(false);
 			}
 			return finish(Validate(invariant));
