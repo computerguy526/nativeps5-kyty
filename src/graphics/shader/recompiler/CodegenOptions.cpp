@@ -396,6 +396,7 @@ CodegenOptions FromEnvironment() {
 		options.ps_per_vertex = EnvFlag("KYTY_PS_PER_VERTEX", options.ps_per_vertex);
 	}
 	options.clip_guard    = EnvFlag("KYTY_CLIP_GUARD", options.clip_guard);
+	options.dpp_quad_perm = EnvFlag("KYTY_DPP_QUAD_PERM", options.dpp_quad_perm);
 	options.lds_slots         = EnvFlagVendor("KYTY_LDS_SLOTS", options.lds_slots);
 	options.float_store_clamp = EnvFlag("KYTY_FLOAT_STORE_CLAMP", options.float_store_clamp);
 	options.vte_cntl          = EnvFlag("KYTY_VTE_CNTL", options.vte_cntl);

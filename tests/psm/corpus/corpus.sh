@@ -5,6 +5,7 @@
 #   corpus.sh convert <name>...          SPIR-V -> MSL -> library -> pipeline; failures by cause (compile only, no GPU work)
 #   corpus.sh cfgtest                    builds and runs cfg_routes_test (recompiler CFG options) from the same objects (no game data)
 #   corpus.sh coherenttest               builds and runs coherent_bda_test (KYTY_COHERENT_BDA_ATOMIC) from the same objects
+#   corpus.sh quadtest                   builds and runs dpp_quad_test (KYTY_DPP_QUAD_PERM) from the same objects
 # The env file holds the title's KYTY_* words (KEY=value lines: the runner's dry run prints them): they change the code.
 #   PSM_TREE   the checkout that built kyty_gpu_psm (its build directory: build-psm, or PSM_BUILD), read only
 #   PSM_SRC    the checkout whose converter is tested (default: this one)
@@ -62,6 +63,15 @@ coherenttest)
   $cc -I"$SRC/src" -fexceptions -fno-color-diagnostics -o "$C/bin/coherent_bda_test.o" -c "$SRC/tests/psm/corpus/coherent_bda_test.cpp" || exit 2
   bash -c "$ln $C/bin/coherent_bda_test.o -Wl,-rpath,/opt/homebrew/lib -o $C/bin/coherent_bda_test" || exit 2
   "$C/bin/coherent_bda_test" ;;
+quadtest)
+  cd "$BD" || exit 1
+  ninja -t commands kyty_gpu_psm > "$C/cmds.txt" || exit 1
+  cc=$(grep "psm_seam_codegen.cpp.o -c" "$C/cmds.txt" | sed -E 's/^ccache //; s/ -MD -MT .*$//; s/ -Dkyty_gpu_psm_EXPORTS//')
+  ln=$(tail -1 "$C/cmds.txt" | sed -E 's/^: && //; s/ -dynamiclib / /; s/ -install_name [^ ]+//; s/ -o kyty_gpu_psm.dylib / /; s/ && :$//; s/ -Wl,-undefined,error / /')
+  # shellcheck disable=SC2086 # (a command line)
+  $cc -I"$SRC/src" -fexceptions -fno-color-diagnostics -o "$C/bin/dpp_quad_test.o" -c "$SRC/tests/psm/corpus/dpp_quad_test.cpp" || exit 2
+  bash -c "$ln $C/bin/dpp_quad_test.o -Wl,-rpath,/opt/homebrew/lib -o $C/bin/dpp_quad_test" || exit 2
+  "$C/bin/dpp_quad_test" ;;
 *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
 

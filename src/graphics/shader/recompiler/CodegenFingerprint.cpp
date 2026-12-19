@@ -375,6 +375,9 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.mad_flush) {
 		b.Text("mad_flush");
 	}
+	if (options.dpp_quad_perm) {
+		b.Text("dpp_quad_perm");
+	}
 	if (!options.position_slice_lds) {
 		b.Text("position_slice_lds_off");
 	}

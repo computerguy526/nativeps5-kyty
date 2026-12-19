@@ -1002,6 +1002,11 @@ struct CodegenOptions {
 	// KYTY_CLIP_GUARD=0 (AMD test 3 diagnostic, default on): vertex shaders do not reserve a clip
 	// plane for the zero-position cull (the "emitted zero-position clip guard").
 	bool clip_guard = true;
+	// KYTY_DPP_QUAD_PERM=1 (default off; upstream 704a1249c): in a pixel shader a DPP quad_perm
+	// read, and the source-EXEC check of a DPP write, use OpGroupNonUniformQuadBroadcast instead
+	// of a subgroup shuffle, so helper lanes (derivative neighbours) are read as on the guest.
+	// Joins the fingerprint only when on.
+	bool dpp_quad_perm = false;
 	// KYTY_LDS_SLOTS=1 (default off; strxno/KytyPS5-GT7 220abc01c, adapted): a non-compute stage
 	// keeps its LDS in a function-scope array of its own invocation, which the driver puts in local
 	// memory because it is indexed dynamically. When every LDS access of the program is a dword
