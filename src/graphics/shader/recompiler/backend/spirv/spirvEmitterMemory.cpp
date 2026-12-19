@@ -228,6 +228,18 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	const auto missing = ConstantU32(state, state.program.info.uses_bvh ? ~0u : 0u);
 	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing, [&]() {
 		auto pointer = state.builder.AllocateId();
+		if (coherent && GetCodegenOptions().coherent_bda_atomic) {
+			// KYTY_COHERENT_BDA_ATOMIC: a relaxed device-scope atomic load, then an acquire barrier
+			// so the loads after it (the published payload) are not older than the flag.
+			state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+			                          bda);
+			const auto value = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+			                          ConstantU32(state, spv::ScopeDevice),
+			                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+			EmitDeviceAtomicMemoryBarrier(state);
+			return value;
+		}
 		if (coherent) {
 			const auto block = state.builder.DecoratedType(
 			    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
@@ -1594,7 +1606,16 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 				    const auto pointer = state.builder.AllocateId();
 				    state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
 				                              pointer, host);
-				    if (bits == 32u && IndirectLoadCoherent(ctx, inst)) {
+				    if (bits == 32u && IndirectLoadCoherent(ctx, inst) &&
+				        GetCodegenOptions().coherent_bda_atomic) {
+					    // KYTY_COHERENT_BDA_ATOMIC: release barrier, then a relaxed device-scope
+					    // atomic store (a `coherent device` store is not seen by other cores).
+					    EmitDeviceAtomicMemoryBarrier(state);
+					    state.builder.AddFunction(spv::OpAtomicStore, pointer,
+					                              ConstantU32(state, spv::ScopeDevice),
+					                              ConstantU32(state, spv::MemorySemanticsMaskNone),
+					                              value);
+				    } else if (bits == 32u && IndirectLoadCoherent(ctx, inst)) {
 					    // KYTY_INDIRECT_COHERENT: a GLC/DLC store is Coherent and Volatile, so a
 					    // polling workgroup of the same dispatch sees it.
 					    const auto block = state.builder.DecoratedType(

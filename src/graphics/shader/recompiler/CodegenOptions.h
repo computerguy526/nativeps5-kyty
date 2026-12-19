@@ -322,6 +322,14 @@ struct CodegenOptions {
 	// (Ratchet & Clank's 0xba61d861c2b03285) spins forever on a partition flag another workgroup
 	// published.
 	bool indirect_coherent = false;
+	// KYTY_COHERENT_BDA_ATOMIC=1 (default 0): a coherent dword load or store through BDA (GLC/DLC
+	// through a computed V# with KYTY_INDIRECT_COHERENT, or a coherent GLOBAL load) is a
+	// device-scope relaxed OpAtomicLoad followed by a device-scope acquire-release barrier, a store
+	// the barrier and then an OpAtomicStore. On Metal a `coherent device` access (what the Coherent
+	// decoration becomes) is not seen by a workgroup on another core while the dispatch runs: a
+	// decoupled look-back scan spins until psm_budget runs out (PPSA03671 CS 7e7bc09f4cadad5d,
+	// 80 ms; tests/psm/psm_coherent_poll_test.mm measures the three forms). Relaxed atomics are.
+	bool coherent_bda_atomic = false;
 	// KYTY_BUFFER_PAIR_ATOMIC=1 (default 0; on in the PPSA01417 title preset): a raw
 	// BUFFER_LOAD_DWORDX2 / BUFFER_STORE_DWORDX2 with GLC or DLC, through a bound V# or one the
 	// shader computed (BDA), whose two dwords are contiguous, in range and 8-byte aligned at run
