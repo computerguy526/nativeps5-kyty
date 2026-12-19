@@ -18,6 +18,7 @@
 #include "graphics/psm/psm_plants.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_sync.h"
+#include "graphics/host_gpu/renderer/pipeline/cacheIdentity.h"
 #include "graphics/shader/recompiler/CodegenFingerprint.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -25,6 +26,7 @@
 #include "graphics/shader/shaderVertexAliases.h"
 #include "kernel/memory.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -36,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <xxhash.h>
 
 namespace Libs::Graphics::Psm {
@@ -200,6 +203,35 @@ const char* StageName(ShaderType stage) {
 
 std::mutex& CsLaneMutex();
 
+// The codegen fingerprint with the switches that change no translation (logs, dumps, statistics, run-mode
+// words: cacheIdentity.h) recorded as unset, as the Vulkan renderer's program cache keys it: a prepare run's
+// programs.bin is the next run's, whatever diagnostic words either set. With none of them set it is
+// CodegenFingerprint() byte for byte. Said once: the identity's hash and the switches that count.
+std::vector<uint8_t> CodegenIdentity() {
+	auto fingerprint = ShaderRecompiler::CodegenFingerprint();
+	if (const auto* off = std::getenv("KYTY_CACHE_IDENTITY_DIAG_NEUTRAL"); off != nullptr && std::strcmp(off, "0") == 0) {
+		return fingerprint;
+	}
+	CacheIdentity::Result result;
+	auto                  identity = CacheIdentity::Neutralize(
+	    fingerprint, ShaderRecompiler::CodegenSwitches(),
+	    [](const char* name) { return static_cast<const char*>(std::getenv(name)); },
+	    [](std::string_view name, std::string_view value) { return ShaderRecompiler::FingerprintSwitchValue(name, value); },
+	    &result);
+	std::string left_out, counted;
+	for (const auto& name: result.neutralized) left_out += (left_out.empty() ? "" : ",") + name;
+	for (const char* name: ShaderRecompiler::CodegenSwitches()) {
+		if (std::getenv(name) != nullptr && std::find(result.neutralized.begin(), result.neutralized.end(), name) == result.neutralized.end()) {
+			counted += (counted.empty() ? "" : ",") + std::string(name);
+		}
+	}
+	std::printf("[psm] program cache identity %016llx (%zu bytes; switches counted: %s; left out: %s%s)\n",
+	            static_cast<unsigned long long>(XXH3_64bits(identity.data(), identity.size())), identity.size(),
+	            counted.empty() ? "none" : counted.c_str(), left_out.empty() ? "none" : left_out.c_str(),
+	            result.section_found ? "" : "; switch section not found");
+	return identity;
+}
+
 void InitDisk(State& state) {
 	if (state.disk_tried) {
 		return;
@@ -213,7 +245,7 @@ void InitDisk(State& state) {
 	settings.path           = std::filesystem::path(dir) / "psm.programs.bin";
 	{
 		std::scoped_lock lock(CsLaneMutex());
-		settings.identity = ShaderRecompiler::CodegenFingerprint();
+		settings.identity = CodegenIdentity();
 	}
 	settings.periodic_saves = true;
 	std::error_code error;

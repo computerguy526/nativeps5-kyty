@@ -33,7 +33,13 @@ const char* const kSwitches[] = {"KYTY_BDA_FENCE",      "KYTY_BDA_FENCE_DIAG",
                                  "KYTY_FAST_MATH_DENY", "KYTY_FAST_MATH_LOG",
                                  "KYTY_GPU_ACCURACY",   "KYTY_IR_VALIDATE",
                                  "KYTY_PS_PER_VERTEX",  "KYTY_SHADER_CALLS_SPLIT_THREADS",
-                                 "KYTY_TRANSLATE_STATS"};
+                                 "KYTY_TRANSLATE_STATS",
+                                 // run-mode words (what a run does, not what it translates)
+                                 "KYTY_PIPELINE_LIST_PREPARE", "KYTY_SHADER_PREPARE_ALWAYS",
+                                 "NPS5_PSM_PREPARE_ALL", "KYTY_PIPELINE_PREFETCH_PROGRAMS",
+                                 "KYTY_JOURNAL_GUEST_CODE",
+                                 // a codegen switch whose name has the shape of a run-mode word
+                                 "KYTY_SELECTOR_SHARED_LIST"};
 
 // CodegenFingerprint's FingerprintSwitchValue: paths are not codegen, KYTY_BDA_FENCE verify/1
 // alike.
@@ -125,6 +131,32 @@ int main() {
 	      Identity({{"KYTY_FAST_MATH_DENY", "/b/other.txt"}}));
 	CHECK(Identity({{"KYTY_PS_PER_VERTEX", "unpack"}}) != Identity({{"KYTY_PS_PER_VERTEX", "1"}}));
 
+	// Run-mode words (a prepare run, its list, prefetch, journals): never part of the identity, in any
+	// combination and with a codegen word beside them: a prepare run's cache is the next run's.
+	{
+		const Env prepare {{"KYTY_PIPELINE_LIST_PREPARE", "1"},
+		                   {"KYTY_SHADER_PREPARE_ALWAYS", "worldmap,hub_*"},
+		                   {"NPS5_PSM_PREPARE_ALL", "1"},
+		                   {"KYTY_PIPELINE_PREFETCH_PROGRAMS", "1"},
+		                   {"KYTY_JOURNAL_GUEST_CODE", "1"}};
+		CHECK(Fingerprint(prepare) != plain); // the raw fingerprint would have rekeyed
+		CHECK(Identity(prepare) == plain);
+		for (const auto& [name, value]: prepare) CHECK(Identity({{name, value}}) == plain);
+		Env mixed = prepare;
+		mixed["KYTY_GPU_ACCURACY"]      = "low";
+		mixed["KYTY_TRANSLATE_STATS"] = "1";
+		CHECK(Identity(mixed) == Identity({{"KYTY_GPU_ACCURACY", "low"}}));
+		CHECK(Identity(mixed) != plain);
+		// A codegen switch named like a run-mode word counts.
+		CHECK(Identity({{"KYTY_SELECTOR_SHARED_LIST", "1"}}) != plain);
+		CHECK(!CacheIdentity::IsRunModeSwitch("KYTY_SELECTOR_SHARED_LIST"));
+		CHECK(CacheIdentity::IsRunModeSwitch("KYTY_PIPELINE_LIST_PREPARE"));
+		CHECK(!CacheIdentity::IsRunModeSwitch("KYTY_GPU_ACCURACY"));
+		CHECK(!CacheIdentity::IsRunModeSwitch("KYTY_BDA_FENCE"));
+		// An identity from before this change (no run-mode word set, as every cache on disk was
+		// written) is byte-equal: nothing already warm is lost.
+		CHECK(Identity({}) == plain);
+	}
 	// Another fingerprint format (the tail is not the section these inputs give): unchanged.
 	{
 		auto other = Fingerprint({{"KYTY_TRANSLATE_STATS", "1"}});

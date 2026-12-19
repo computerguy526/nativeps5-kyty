@@ -11,6 +11,7 @@
 #include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memgov.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_prepare_count.h"
 #include "graphics/psm/psm_prepare_stage.h"
 #include "graphics/psm/psm_prepare_tune.h"
@@ -501,6 +502,9 @@ void Say() {
 	            s.kinds_built[2].load());
 	std::fflush(stdout);
 	Close();
+	// _exit skips every destructor: the program cache's last save is made here (a prepare run's programs.bin
+	// is what the next start loads; the saver thread alone left it out or half-written).
+	FlushProgramCache();
 	_exit(0);
 }
 
