@@ -1,5 +1,6 @@
 // psmetal: the layers over the picture as a picture (psm_layer_dump.h). Checks only.
 
+#include "graphics/dump_io.h"
 #include "graphics/psm/psm_layer_dump.h"
 
 #include "graphics/psm/psm.h"
@@ -53,8 +54,9 @@ void LayerDumpTick(CAMetalLayer* over) {
 		static int        n    = 0;
 		char              name[512];
 		std::snprintf(name, sizeof(name), "%s/layers_%d_%.0fs.png", dir != nullptr ? dir : ".", ++n, now - zero);
-		[png writeToFile:[NSString stringWithUTF8String:name] atomically:YES];
-		std::fprintf(stderr, "[psm] layers: saved %s\n", name);
+		if (DumpIo::WriteFile(name, png.bytes, png.length)) { // the folder is made first; no "saved" line for a file that was not
+			std::fprintf(stderr, "[psm] layers: saved %s\n", name);
+		}
 		CGImageRelease(image);
 	}
 	CGContextRelease(ctx);

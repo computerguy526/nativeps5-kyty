@@ -1,3 +1,4 @@
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "common/assert.h"
@@ -7260,7 +7261,7 @@ static void VerifyVsbDeref(RenderContext& context, CommandBuffer& buffer, int64_
 		    dir != nullptr && dir[0] != '\0') {
 			const auto path =
 			    fmt::format("{}/f{}_d{}_{:016x}_deref.bin", dir, frame, draw_index, vs_hash);
-			if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
+			if (auto* f = Libs::Graphics::DumpIo::Open(path, "wb"); f != nullptr) {
 				// {'VSBD', version 1, i64 frame, u32 draw, u32 windows, u32 bytes, u64 pool base},
 				// then per window {u32 record, u32 words[4], u64 cur offset, u64 prev offset, u8
 				// flags[2], u8 pad[2], gpu cur, gpu prev, guest cur, guest prev}.
@@ -7439,7 +7440,7 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 			        dir != nullptr && dir[0] != '\0') {
 				    const auto path = fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}.bin", dir,
 				                                  frame, draw_index, vs_hash, index, base, stride);
-				    if (auto* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
+				    if (auto* f = Libs::Graphics::DumpIo::Open(path, "wb"); f != nullptr) {
 					    std::fwrite(gpu, 1, bytes, f);
 					    std::fclose(f);
 				    }
@@ -7447,7 +7448,7 @@ static void VerifyVsbDraw(RenderContext& context, CommandBuffer& buffer, const D
 					    const auto bpath =
 					        fmt::format("{}/f{}_d{}_{:016x}_vsb{}_{:x}_s{}_bound.bin", dir, frame,
 					                    draw_index, vs_hash, index, base, stride);
-					    if (auto* f = std::fopen(bpath.c_str(), "wb"); f != nullptr) {
+					    if (auto* f = Libs::Graphics::DumpIo::Open(bpath, "wb"); f != nullptr) {
 						    std::fwrite(drew, 1, bytes, f);
 						    std::fclose(f);
 					    }

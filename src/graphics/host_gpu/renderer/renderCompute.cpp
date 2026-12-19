@@ -10,6 +10,7 @@
 #include "common/staticOnce.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/dump_io.h"
 #include "graphics/guest_gpu/command_processor/naniteShadeStats.h"
 #include "graphics/guest_gpu/command_processor/passCensus.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -696,7 +697,7 @@ static void CsDumpFull(RenderContext& context, const ShaderComputeInputInfo& inp
 		std::printf("%s\n", line.c_str());
 		if (ok) {
 			if (std::FILE* f =
-			        std::fopen(fmt::format("{}_p{}_{:x}.bin", prefix, i, address).c_str(), "wb");
+			        Libs::Graphics::DumpIo::Open(fmt::format("{}_p{}_{:x}.bin", prefix, i, address), "wb");
 			    f != nullptr) {
 				std::fwrite(words, 1, sizeof(words), f);
 				std::fclose(f);
@@ -1298,7 +1299,7 @@ static void DispatchDump(RenderContext& context, CommandBuffer& command,
 			const auto name =
 			    fmt::format("{}/d{:03}_{}_{:016x}_b{}_{:x}.bin", DispatchDumpDir(), ordinal,
 			                phase == 0 ? "before" : "after", hash, piece.binding, piece.base);
-			if (FILE* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
+			if (FILE* file = Libs::Graphics::DumpIo::Open(name, "wb"); file != nullptr) {
 				std::fwrite(download->Mapped().data() + piece.offset, 1, piece.bytes, file);
 				std::fclose(file);
 			}
@@ -3621,10 +3622,7 @@ static void Write(vk::Device device, Entry& e) {
 	const char* dir = std::getenv("KYTY_DUMP_DIR");
 	std::string base =
 	    dir != nullptr && dir[0] != 0 ? std::string(dir) + "/" + e.name : std::string(e.name);
-	if (auto* f = std::fopen((base + ".raw").c_str(), "wb"); f != nullptr) {
-		std::fwrite(src, 1, n * e.texel * e.layers, f);
-		std::fclose(f);
-	}
+	Libs::Graphics::DumpIo::WriteFile(base + ".raw", src, n * e.texel * e.layers); // folder made, a failure reported
 	uint8_t    header[54] {};
 	const auto bytes = static_cast<uint32_t>(n * 4);
 	const auto put   = [&](size_t at, uint32_t value) { std::memcpy(header + at, &value, 4); };
@@ -3638,11 +3636,7 @@ static void Write(vk::Device device, Entry& e) {
 	header[26] = 1;
 	header[28] = 32;
 	put(34, bytes);
-	if (auto* f = std::fopen((base + ".bmp").c_str(), "wb"); f != nullptr) {
-		std::fwrite(header, 1, sizeof(header), f);
-		std::fwrite(bmp.data(), 1, bytes, f);
-		std::fclose(f);
-	}
+	Libs::Graphics::DumpIo::WriteFile(base + ".bmp", {{header, sizeof(header)}, {bmp.data(), bytes}});
 	std::fprintf(
 	    stderr, "[nanprobe] wrote %s: nonzero %.2f%% low 0x%08x..0x%08x high 0x%08x..0x%08x\n",
 	    e.name,

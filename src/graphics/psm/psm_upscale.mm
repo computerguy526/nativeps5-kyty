@@ -3,6 +3,7 @@
 
 #include "graphics/psm/psm_upscale.h"
 
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/renderer/sharpenLogic.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
@@ -504,15 +505,9 @@ static void CaptureInputs(const Scaler::TemporalJob& job, id<MTLTexture> output)
 		const char* names[3] {".color", ".depth", ".motion"};
 		id<MTLBuffer> list[3] {b0, b1, b2};
 		for (int i = 0; i < 3; i++) {
-			if (FILE* f = std::fopen((base + names[i]).c_str(), "wb"); f != nullptr) {
-				std::fwrite(list[i].contents, 1, list[i].length, f);
-				std::fclose(f);
-			}
+			DumpIo::WriteFile(base + names[i], list[i].contents, list[i].length);
 		}
-		if (FILE* f = std::fopen((base + ".txt").c_str(), "w"); f != nullptr) {
-			std::fputs(text.c_str(), f);
-			std::fclose(f);
-		}
+		DumpIo::WriteFile(base + ".txt", text.data(), text.size());
 	}];
 }
 

@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/guestAddress.h"
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/astroTileGrid.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -1361,10 +1362,7 @@ void FindLog(const char* kind, const PreparedBindings& bindings, TextureCache& c
 				const char* dir = std::getenv("KYTY_DUMP_DIR");
 				const auto path = fmt::format("{}/mfxcb_{}_{}_{:x}.bin", dir != nullptr ? dir : ".",
 				                              call, index, source.address);
-				if (auto* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
-					std::fwrite(Guest::Ptr<const uint8_t>(source.address), 1, source.size, file);
-					std::fclose(file);
-				}
+				Libs::Graphics::DumpIo::WriteFile(path, Guest::Ptr<const uint8_t>(source.address), source.size);
 			}
 			index++;
 		}
@@ -1559,12 +1557,8 @@ void ResAudit(const char* kind, const PreparedBindings& bindings, TextureCache& 
 					while (n < 0x20000 && words[n] != 0xbf810000u) {
 						n++;
 					}
-					if (auto* file = std::fopen(
-					        fmt::format("{}/resaudit_{:016x}_code.bin", dir, hash).c_str(), "wb");
-					    file != nullptr) {
-						std::fwrite(words, 4, n + 1, file);
-						std::fclose(file);
-					}
+					Libs::Graphics::DumpIo::WriteFile(fmt::format("{}/resaudit_{:016x}_code.bin", dir, hash), words,
+					                                  size_t {n + 1} * 4);
 				}
 				if (call < 2 || call == 2000 || call == 2001 || call == 8000 || call == 8001 ||
 				    call == 20000 || call == 20001) {
@@ -1573,16 +1567,9 @@ void ResAudit(const char* kind, const PreparedBindings& bindings, TextureCache& 
 					for (const auto& source: bindings.buffer_sources) {
 						list += fmt::format(" {:x}:{}", source.address, source.size);
 						if (source.address != 0 && source.size >= 4 && source.size <= (4u << 20u)) {
-							if (auto* file =
-							        std::fopen(fmt::format("{}/resaudit_{:016x}_{}_{}_{:x}.bin",
-							                               dir, hash, call, index, source.address)
-							                       .c_str(),
-							                   "wb");
-							    file != nullptr) {
-								std::fwrite(Guest::Ptr<const uint8_t>(source.address), 1,
-								            source.size, file);
-								std::fclose(file);
-							}
+							Libs::Graphics::DumpIo::WriteFile(
+							    fmt::format("{}/resaudit_{:016x}_{}_{}_{:x}.bin", dir, hash, call, index, source.address),
+							    Guest::Ptr<const uint8_t>(source.address), source.size);
 						}
 						index++;
 					}

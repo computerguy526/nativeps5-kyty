@@ -1,4 +1,5 @@
 // psmetal: device, queue, the one open command buffer and its encoders, commit, present, perf line.
+#include "graphics/dump_io.h"
 #include "graphics/psm/psm_device.h"
 #if defined(KEEL_GPU)
 #include "keel/cp.h"
@@ -650,14 +651,12 @@ void SaveDumpWhenDone(id<MTLCommandBuffer> cb, id<MTLTexture> small, uint32_t w,
 		std::memcpy(header + 22, &height, 4);
 		std::memcpy(header + 26, &bpp_planes, 4);
 		const std::string file = path + "/" + name;
-		if (FILE* out = std::fopen(file.c_str(), "wb"); out != nullptr) {
-			std::fwrite(header, 1, sizeof(header), out);
-			std::fwrite(pixels.data(), 1, pixels.size(), out);
-			std::fclose(out);
+		// The folder is made first; a file that can not be written says so (DumpIo) and gets no "present ... mean" line.
+		if (DumpIo::WriteFile(file, {{header, sizeof(header)}, {pixels.data(), pixels.size()}})) {
+			std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name.c_str(),
+			             static_cast<unsigned long long>(present), w, h,
+			             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 		}
-		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.2f\n", name.c_str(),
-		             static_cast<unsigned long long>(present), w, h,
-		             static_cast<double>(sum) / (static_cast<double>(w) * h * 3));
 	}];
 }
 
@@ -1102,6 +1101,9 @@ void InitDevice() {
 		g.dump_dir = dir;
 	} else {
 		g.dump_dir = ".";
+	}
+	if (!DumpIo::EnsureDir(g.dump_dir)) { // made now: a missing KYTY_DUMP_DIR must not eat the first capture
+		std::fprintf(stderr, "[kyty-dump] FAILED to make the dump folder %s: %s\n", g.dump_dir.c_str(), std::strerror(errno));
 	}
 	if (GuardOn()) {
 		Guard::Init(g.device);

@@ -1,5 +1,6 @@
 // psm (diagnosis): pictures of every render pass of chosen frames (psm_dump.h).
 
+#include "graphics/dump_io.h"
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_capture.h"
 
@@ -155,11 +156,7 @@ void WriteBmp(const std::string& path, const std::vector<float>& values, bool de
 	std::memcpy(header + 18, &width, 4);
 	std::memcpy(header + 22, &height, 4);
 	std::memcpy(header + 26, &planes, 4);
-	if (FILE* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
-		std::fwrite(header, 1, sizeof(header), f);
-		std::fwrite(pixels.data(), 1, pixels.size(), f);
-		std::fclose(f);
-	}
+	DumpIo::WriteFile(path, {{header, sizeof(header)}, {pixels.data(), pixels.size()}}); // folder made, a failure reported
 }
 
 } // namespace
@@ -297,20 +294,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 					pairs[i * 2 + 0] = words[i * 4 + 0];
 					pairs[i * 2 + 1] = words[i * 4 + 1];
 				}
-				if (FILE* f = std::fopen((path + ".u32").c_str(), "wb"); f != nullptr) {
-					std::fwrite(pairs.data(), 4, pairs.size(), f);
-					std::fclose(f);
-				}
+				DumpIo::WriteFile(path + ".u32", pairs.data(), pairs.size() * 4);
 			}
 		} else {
 			std::memcpy(values.data(), out.contents, values.size() * sizeof(float));
 			if (one) {
 				std::vector<float> first(size_t {W} * H);
 				for (size_t i = 0; i < first.size(); i++) first[i] = values[i * 4];
-				if (FILE* f = std::fopen((path + ".f32").c_str(), "wb"); f != nullptr) {
-					std::fwrite(first.data(), 4, first.size(), f);
-					std::fclose(f);
-				}
+				DumpIo::WriteFile(path + ".f32", first.data(), first.size() * 4);
 			}
 		}
 		float  lo = 1e30f, hi = -1e30f;
