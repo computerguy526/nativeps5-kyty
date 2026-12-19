@@ -441,6 +441,8 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThanEqual32, true, true);
 			return;
 		case O::V_CMP_NLE_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordGreaterThan32, true, false);
+			return;
 		case O::V_CMPX_NLE_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordGreaterThan32, true, true);
 			return;

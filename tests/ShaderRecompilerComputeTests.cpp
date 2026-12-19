@@ -35413,6 +35413,7 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CMP_GE_F16:
   case Opcode::V_CMP_U_F16:
   case Opcode::V_CMP_NGT_F16:
+  case Opcode::V_CMP_NLE_F16:
   case Opcode::V_CMP_NEQ_F16:
   case Opcode::V_CMP_NLT_F16:
   case Opcode::V_CMPX_LT_F16:
@@ -55618,7 +55619,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorVopcCmpNltF16CapturedSdwaAndEdges);
   AddCase(VectorVopcCmpUF16CapturedSdwaAndEdges);
   AddCase(VectorVopcCmpxNgtF16CapturedSdwaExecMask);
-  AddCase(VectorVopcCmpxNleF16CapturedSdwaExecMask);
+  AddCase([] { return VectorVopcCmpNleF16CapturedSdwa(false); });
+  AddCase([] { return VectorVopcCmpNleF16CapturedSdwa(true); });
   AddCase(VectorVopcCmpxNgeF16CapturedSdwaExecMask);
   AddCase(VectorCompareInvertedMaskSelect);
   AddCase(BranchSelect);
@@ -63172,7 +63174,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorVopcCmpNgtF16CapturedSdwaAndEdges());
     RunCase(&vulkan, VectorVopcCmpxNgtF16CapturedSdwaExecMask());
-    RunCase(&vulkan, VectorVopcCmpxNleF16CapturedSdwaExecMask());
+    for (bool cmpx : {false, true}) RunCase(&vulkan, VectorVopcCmpNleF16CapturedSdwa(cmpx));
     RunCase(&vulkan, VectorVopcCmpxNgeF16CapturedSdwaExecMask());
     RunCase(&vulkan, VectorCompareF16Ops());
     RunCase(&vulkan, Wave32VccMasksPreserveOtherHalf());
