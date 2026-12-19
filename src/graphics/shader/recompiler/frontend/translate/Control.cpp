@@ -557,6 +557,7 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 	const auto m0       = GetCodegenOptions().movrel_full_m0
 	                          ? m0_value
 	                          : ir.BitwiseAnd(m0_value, IR::U32(IR::Value(0xffu)));
+	const auto exec     = ir.GetExec(); // Read once per instruction (upstream 682906bc9).
 	// Between its first lane write and last lane read a VGPR holds spilled SGPRs, which no
 	// indexed register tuple overlaps, so the first such VGPR above the base ends the tuple
 	// (upstream ca2fd3141).
@@ -567,7 +568,7 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 		}
 		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
-		const auto write = ir.LogicalAnd(ir.GetExec(), match);
+		const auto write = ir.LogicalAnd(exec, match);
 		ir.SetVectorReg(reg, ir.Select(write, value, ir.GetVectorReg(reg)));
 	}
 }
