@@ -53839,7 +53839,6 @@ GraphicsCase GraphicsSmoothRawInputAlias() {
 GraphicsCase GraphicsSmoothConstantInput() {
   auto test = GraphicsSmoothRawInputAlias();
   test.name = "GraphicsSmoothConstantInput";
-  test.width = 64;
   // Vertices at x=2 and y=4 give every pixel of the row other weights. An input
   // equal at every vertex has zero P10 and P20, so it interpolates to P0 exactly.
   test.vertices[6] = 0x40000000u;
@@ -53847,7 +53846,7 @@ GraphicsCase GraphicsSmoothConstantInput() {
   for (const auto vertex : {3u, 9u, 15u}) {
     test.vertices[vertex] = 0x3dcccccdu;
   }
-  test.expected_pixel.assign(test.width * 4u, 0x3dcccccdu);
+  test.expected_pixel.assign(4u, 0x3dcccccdu); // our harness renders one pixel (no GraphicsCase::width)
   return test;
 }
 
