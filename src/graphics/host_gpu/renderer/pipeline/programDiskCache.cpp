@@ -790,9 +790,10 @@ bool ProgramDiskCache::Save(bool final_save) {
 	Put<uint64_t>(header, XXH3_64bits(header.data(), header.size()));
 
 	const auto& path      = m_settings.path;
-	// A temporary of this process's own: two processes saving the same cache (a prepare run and a run
-	// started beside it) shared one "<file>.tmp", wrote into one inode and left the longer writer's
-	// bytes behind the shorter one's records (a "damaged tail" of 150 MiB behind 777 good records).
+	// A temporary of this process's own: two processes saving the same cache (a prepare run and a
+	// run started beside it) shared one "<file>.tmp", wrote into one inode and left the longer
+	// writer's bytes behind the shorter one's records (a "damaged tail" of 150 MiB behind 777 good
+	// records).
 	auto temp_path = path;
 	temp_path += "." + std::to_string(ProcessId()) + ".tmp";
 	bool     ok      = true;

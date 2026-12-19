@@ -23,8 +23,9 @@ namespace Libs::Graphics::Psm {
 void SetupCodegen();
 
 void SetupCodegen() {
-	// Once: InitDevice calls it before Cache::StartPrepare (prepare threads translate programs and key the
-	// program cache on the codegen identity, which includes this host state), the window set-up again.
+	// Once: InitDevice calls it before Cache::StartPrepare (prepare threads translate programs and
+	// key the program cache on the codegen identity, which includes this host state), the window
+	// set-up again.
 	static std::atomic<bool> done {false};
 	if (!FirstCall(done)) {
 		return;
