@@ -338,8 +338,9 @@ private:
 				default: return false;
 			}
 		}
-		// Integer-only dependency checks do not depend on the active EXEC mask.
-		if (!require_uniform && m_validated_dependencies.contains(inst)) return true;
+		auto& validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
+		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
+		if (cacheable && validated.contains(inst)) return true;
 		if (!m_visiting.insert(inst).second) {
 			return !require_uniform;
 		}
