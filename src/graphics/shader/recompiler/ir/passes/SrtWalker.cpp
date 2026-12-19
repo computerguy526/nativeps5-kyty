@@ -338,7 +338,7 @@ private:
 				default: return false;
 			}
 		}
-		auto& validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
+		auto&      validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
 		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
 		if (cacheable && validated.contains(inst)) return true;
 		if (!m_visiting.insert(inst).second) {

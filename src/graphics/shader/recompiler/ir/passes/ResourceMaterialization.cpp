@@ -1313,9 +1313,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.conversion_format =
 		    depth_bits || srgb_decode ? format : ImageConversionFormat(format);
 		// An unconverted storage view applies its swizzle only to stores, which drop the channels
-		// its format lacks, so a swizzle that only fills those is the identity (upstream 0a87c6cf8).
-		// Indirect table candidates keep theirs: a table with filtered accesses requires equal
-		// swizzles (upstream b4e48c7ff).
+		// its format lacks, so a swizzle that only fills those is the identity (upstream
+		// 0a87c6cf8). Indirect table candidates keep theirs: a table with filtered accesses
+		// requires equal swizzles (upstream b4e48c7ff).
 		const auto swizzle = DescriptorImageSwizzle(descriptor);
 		if (image.conversion_format != Prospero::BufferFormat::kInvalid ||
 		    (storage && (image.indirect_root != ImageResource::NoIndirectImage ||

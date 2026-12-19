@@ -317,7 +317,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
 		const auto delta = Binary(state, spv::OpFSub, TypeF32(state),
 		                          select(LoadVertexParameter(state, input, vertex, chan)), base);
-		sum = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, delta, weight, sum);
+		sum              = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, delta, weight, sum);
 	}
 	return sum;
 }
