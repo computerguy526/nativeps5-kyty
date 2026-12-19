@@ -63,6 +63,8 @@ id<MTLDevice>        Device() noexcept {
 	return g_device;
 }
 void Unsupported(const char*) {}
+void FlushProgramCache(); // psm_program.cpp (program disk cache) is not linked into this test; EndPrepareRun calls it
+void FlushProgramCache() {}
 namespace Guard {
 bool Denied(uint64_t) noexcept;
 bool Denied(uint64_t) noexcept { // the learned deny list (psm_guard)
