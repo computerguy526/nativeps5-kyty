@@ -1036,6 +1036,8 @@ static void MemExtraForRecorder(FlightRec::MemExtra& e) {
 	e.value            = ds.direct_total >> 20u;
 }
 
+void SetupCodegen(); // psm_seam_codegen.cpp (once)
+
 void InitDevice() {
 	if (g.ready) {
 		return;
@@ -1137,6 +1139,11 @@ void InitDevice() {
 	}
 	std::string title;
 	(void)Loader::SystemContentParamSfoGetString("TITLE_ID", &title);
+	// The recompiler's host state before anything translates or keys the program cache: the prepare
+	// threads started below do both, and SetupCodegen ran only after InitDevice before (a prepare run's
+	// identity then lacked bindless_images/no_vertex_subgroups/no_ps_per_vertex/ps_per_vertex_unpack1/
+	// skipbuf, so the next run refused its programs.bin, and its programs were built without that state).
+	SetupCodegen();
 	Cache::Open(cache_dir, title);
 	InitShaders(g.device, cache_dir);
 	if (Cache::IsOpen()) {

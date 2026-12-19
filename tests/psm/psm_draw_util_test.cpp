@@ -601,4 +601,13 @@ PSM_TEST(rect_indirect_native_only_for_the_rect_variant) {
 	PSM_CHECK(!RectIndirectNative(true, false, false, 0, 4, 18));  // records the converter cannot step
 }
 
+PSM_TEST(first_call_only_once) {
+	std::atomic<bool> done {false};
+	PSM_CHECK(FirstCall(done));
+	PSM_CHECK(!FirstCall(done));
+	PSM_CHECK(!FirstCall(done));
+	std::atomic<bool> other {false};
+	PSM_CHECK(FirstCall(other)); // per flag
+}
+
 PSM_TEST_MAIN()

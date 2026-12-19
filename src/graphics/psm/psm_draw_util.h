@@ -565,6 +565,15 @@ struct RectRecord {
 	return on && !indexed && !mesh && vertex_buffers == 0 && (max_count <= 1u || stride % 4u == 0u);
 }
 
+// --- start-up order -----------------------------------------------------------------------------
+
+// True for the first caller only (thread-safe). psm's SetupCodegen (the recompiler's host state:
+// bindless images, subgroups, per-vertex inputs, 64-bit atomics) runs from InitDevice before the
+// prepare threads start, and again from the window set-up, where it is then a no-op.
+inline bool FirstCall(std::atomic<bool>& done) {
+	return !done.exchange(true, std::memory_order_acq_rel);
+}
+
 } // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_DRAW_UTIL_H_
