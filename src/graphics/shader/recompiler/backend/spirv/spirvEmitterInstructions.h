@@ -206,6 +206,7 @@ EMIT_NATIVE(FPMul64, OpFMul, F64, uint32_t, uint32_t)
 inline constexpr auto EmitFPFma64 =
     EmitGlsl<GLSLstd450Fma, IR::Type::F64, uint32_t, uint32_t, uint32_t>;
 uint32_t              EmitFPRecip64(EmitterState& state, uint32_t arg0);
+inline constexpr auto EmitFPRecipSqrt64 = EmitGlsl<GLSLstd450InverseSqrt, IR::Type::F64, uint32_t>;
 // V_FMA_F32/V_FMAC_F32/V_FMAMK_F32/V_FMAAK_F32 (fused). Upstream d8be245c2 also decorates the
 // GLSL Fma NoContraction; the decoration does not change a fused result, so it is left out here.
 inline constexpr auto EmitFPFma32 =

@@ -261,6 +261,7 @@ ShareRule RuleFor(const EmitterState& state, const IR::Inst& inst) {
 		case Op::FPMul64:
 		case Op::FPFma64:
 		case Op::FPRecip64:
+		case Op::FPRecipSqrt64:
 		case Op::FPMin32:
 		case Op::FPMax32:
 		case Op::FPMin64:

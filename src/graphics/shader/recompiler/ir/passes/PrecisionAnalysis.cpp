@@ -15,6 +15,7 @@ bool PrecisionGenerator(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::FPRecip32:
 		case ValueOpcode::FPRecip64:
+		case ValueOpcode::FPRecipSqrt64:
 		case ValueOpcode::FPRecipIFlag32:
 		case ValueOpcode::FPRecipSqrt32:
 		case ValueOpcode::FPSqrt:

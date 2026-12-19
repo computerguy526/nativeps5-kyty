@@ -206,7 +206,6 @@ VALUE_OPCODE(FPAdd64, F64, F64, F64)
 VALUE_OPCODE(FPMul64, F64, F64, F64)
 VALUE_OPCODE(FPFma64, F64, F64, F64, F64)
 VALUE_OPCODE(FPRecip64, F64, F64)
-VALUE_OPCODE(FPRecipSqrt64, F64, F64)
 VALUE_OPCODE(FPMin32, F32, F32, F32)
 VALUE_OPCODE(FPMax32, F32, F32, F32)
 VALUE_OPCODE(FPMin64, F64, F64, F64)
@@ -432,3 +431,5 @@ VALUE_OPCODE(SelectU32, U32, U1, U32, U32)
 // parameter: pixel input index, field code (ShaderParameterFieldCode). Last: the opcodes above keep
 // their numbers.
 VALUE_OPCODE(GetParameterField, F32, U32, U32)
+// V_RSQ_F64 (upstream cb38bd538). Appended: the opcodes above keep their numbers.
+VALUE_OPCODE(FPRecipSqrt64, F64, F64)
