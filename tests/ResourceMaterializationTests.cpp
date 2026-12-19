@@ -1226,40 +1226,71 @@ void TestRawSmallSintStorage() {
   SetCodegenOptions(saved);
 }
 
-// A storage table with filtered accesses materializes when its candidates share one swizzle,
-// whatever their formats (upstream b4e48c7ff).
+// An indirect storage table keeps every candidate's swizzle, even one that only fills the channels
+// its format lacks: the candidates of one table must agree (upstream b4e48c7ff, adapted to our
+// table-indexed indirect images).
 void TestIndirectStorageSwizzles() {
+  using namespace Libs::Graphics::ShaderRecompiler;
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using F = Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+  using Libs::Graphics::Prospero::TileMode;
+  const auto saved = GetCodegenOptions();
+  auto options = saved;
+  options.storage_swizzle_canon = false;
+  SetCodegenOptions(options);
+  const auto x001 = Libs::Graphics::DstSel(4, 0, 0, 1);
+  constexpr uint32_t table_offset = 0x100u;
+  WorkgroupTableMemory memory;
+  memory.words.resize((table_offset + 2u * 32u) / 4u);
+  const F formats[2] = {F::k8UNorm, F::k8_8UNorm};
+  for (uint32_t row = 0; row < 2u; ++row) {
+    const uint32_t words[8] = {
+        0x0120fc00u + row, static_cast<uint32_t>(formats[row]) << 20u | 0xc0000000u, 0x007fc07fu,
+        static_cast<uint32_t>(ImageType::kColor2D) << 28u |
+            static_cast<uint32_t>(TileMode::kRenderTarget) << 20u | x001,
+        0u, 0u, 0u, 0u};
+    std::copy_n(words, 8, memory.words.begin() + (table_offset + row * 32u) / 4u);
+  }
   Program program;
-  AddValueBlock(program);
   program.stage = Libs::Graphics::ShaderType::Compute;
   program.srt_plan_complete = program.resource_tracking_complete = true;
-  const auto x001 = Libs::Graphics::DstSel(4, 0, 0, 1);
-  for (const auto format : {F::k8UNorm, F::k8_8UNorm}) {
-    DescriptorSource source;
-    source.dword_count = 8u;
-    source.dwords.fill(Value(0u));
-    source.dwords[0] = Value(0x100u);
-    source.dwords[1] = Value(uint32_t(format) << 20u);
-    source.dwords[3] =
-        Value(x001 | (uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u));
-    program.descriptor_sources.push_back(source);
-  }
-  DescriptorSource root;
-  root.dword_count = 8u;
-  root.dwords.fill(Value(0u));
-  root.indirect_descriptor.emplace(DescriptorSource::IndirectDescriptor{}).sources = {0, 1};
-  program.descriptor_sources.push_back(root);
-  program.info.images.push_back({.source = 2u, .resource_class = ImageResourceClass::Storage,
-      .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
-      .written = true});
+  AddValueBlock(program);
+  DescriptorSource table;
+  table.dword_count = 2u;
+  table.dwords.fill(Value(0u));
+  table.dwords[0] = Value(static_cast<uint32_t>(memory.base));
+  program.descriptor_sources.push_back(table);
+  DescriptorSource image;
+  image.dword_count = 8u;
+  image.dwords.fill(Value(0u));
+  auto &indirect = image.indirect_descriptor.emplace();
+  indirect.table_source = 0u;
+  indirect.table_offset = table_offset;
+  indirect.table_stride = 32u;
+  indirect.key_count = Value(2u);
+  program.descriptor_sources.push_back(image);
+  program.info.images.push_back(
+      {.source = 1u,
+       .resource_class = ImageResourceClass::Storage,
+       .numeric_class = Libs::Graphics::Prospero::TextureNumericClass::Float,
+       .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+       .written = true});
   auto plan = ExtractResourcePlan(program);
-  const SrtRuntime runtime{};
+  const SrtRuntime runtime{.userdata = &memory, .read_specialization_memory = ReadWorkgroupTable};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
-  Check(MaterializeResources(plan, runtime, snapshot, specialization),
-        "indirect storage candidates sharing one swizzle were incompatible");
+  const bool materialized = MaterializeResources(plan, runtime, snapshot, specialization);
+  Check(materialized, "an indirect storage table of two candidates failed to materialize");
+  if (materialized) {
+    size_t kept = 0;
+    for (const auto &spec : specialization.images) {
+      if (spec.shader_swizzle == x001) kept++;
+    }
+    Check(specialization.images.size() >= 2u && kept >= 2u,
+          "an indirect storage candidate lost its fill swizzle (the table's candidates disagree)");
+  }
+  SetCodegenOptions(saved);
 }
 
 
