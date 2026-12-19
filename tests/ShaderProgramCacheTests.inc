@@ -78,6 +78,14 @@ void RemoveTestFile(const std::filesystem::path &path) {
   auto temp = path;
   temp += ".tmp";
   std::filesystem::remove(temp, error);
+  if (path.has_parent_path() && std::filesystem::is_directory(path.parent_path(), error)) {
+    for (const auto &entry : std::filesystem::directory_iterator(path.parent_path(), error)) {
+      const auto file_name = entry.path().filename().string();
+      if (file_name.rfind(path.filename().string() + ".", 0) == 0 && file_name.size() > 4 &&
+          file_name.compare(file_name.size() - 4, 4, ".tmp") == 0)
+        std::filesystem::remove(entry.path(), error);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -488,9 +496,16 @@ void CheckCacheFile() {
     Require(name, "adds", stats.added_sources == 3 && stats.added_permutations == 3,
             "duplicate or missing additions");
     Require(name, "flush", cache.Flush(), "the save failed");
-    auto temp = path;
-    temp += ".tmp";
-    Require(name, "atomic write", std::filesystem::exists(path) && !std::filesystem::exists(temp),
+    // The temporary file carries the process id (two processes saving one cache must not share it) and
+    // is gone after the rename.
+    size_t temporaries = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path.parent_path())) {
+      const auto file_name = entry.path().filename().string();
+      if (file_name.rfind(path.filename().string() + ".", 0) == 0 &&
+          file_name.size() > 4 && file_name.compare(file_name.size() - 4, 4, ".tmp") == 0)
+        temporaries++;
+    }
+    Require(name, "atomic write", std::filesystem::exists(path) && temporaries == 0,
             "the save left no file or a temporary file");
   }
   const auto file = ReadFileBytes(path);

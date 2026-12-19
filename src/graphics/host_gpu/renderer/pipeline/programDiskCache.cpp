@@ -6,12 +6,18 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -21,6 +27,15 @@
 namespace Libs::Graphics {
 
 namespace {
+
+// The id of this process (names its temporary save file).
+uint64_t ProcessId() {
+#ifdef _WIN32
+	return static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+	return static_cast<uint64_t>(::getpid());
+#endif
+}
 
 uint64_t NowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -775,8 +790,11 @@ bool ProgramDiskCache::Save(bool final_save) {
 	Put<uint64_t>(header, XXH3_64bits(header.data(), header.size()));
 
 	const auto& path      = m_settings.path;
-	auto        temp_path = path;
-	temp_path += ".tmp";
+	// A temporary of this process's own: two processes saving the same cache (a prepare run and a run
+	// started beside it) shared one "<file>.tmp", wrote into one inode and left the longer writer's
+	// bytes behind the shorter one's records (a "damaged tail" of 150 MiB behind 777 good records).
+	auto temp_path = path;
+	temp_path += "." + std::to_string(ProcessId()) + ".tmp";
 	bool     ok      = true;
 	uint64_t written = 0;
 	if (path.has_parent_path() && !Common::File::IsDirectoryExisting(path.parent_path())) {
