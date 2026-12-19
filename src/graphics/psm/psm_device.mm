@@ -693,6 +693,11 @@ void DumpFrame(id<MTLTexture> source) {
 			CaptureKeyPresses().fetch_add(1, std::memory_order_relaxed);
 		}
 		capture.AfterPresent(g.presents, CaptureKeyPresses().load(std::memory_order_relaxed));
+		// The passes of the first NPS5_PSM_CAPTURE_PASSES frames: the frame drawn next is dumped pass by pass (as NPS5_PSM_DUMP_FRAME's).
+		// PassesDue had no caller, so a capture only ever wrote its final pictures.
+		if (capture.PassesDue(g.presents)) {
+			DumpArmFrame();
+		}
 		if (capture.FrameDue(g.presents + 1) && !captured && !last) {
 			PSM_LOG("capture %d: the next %d frames and the passes of the first ones go to %s", capture.Number(),
 			        static_cast<int>(EnvInt("NPS5_PSM_CAPTURE_FRAMES", 60)), g.dump_dir.c_str());

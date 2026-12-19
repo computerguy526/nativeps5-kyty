@@ -206,4 +206,26 @@ PSM_TEST(counts_of_values_that_are_no_numbers) {
 	PSM_CHECK(!Written("/counted.bmp"));
 }
 
+// The '=' capture arms the frame drawn after each of its first presents (DumpArmFrame, from DumpFrame's PassesDue): that frame's
+// passes are written without NPS5_PSM_DUMP_PASSES, into a folder that did not exist.
+PSM_TEST(an_armed_capture_frame_writes_its_passes_into_a_new_folder) {
+	if (Device() == nil) return;
+	const std::string dir = Folder() + "/capture/nested";
+	setenv("KYTY_DUMP_DIR", dir.c_str(), 1);
+	GetCounters().presents.store(7, std::memory_order_relaxed);
+	DumpArmFrame();
+	PSM_CHECK(DumpArmed());
+	Pass(Texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 256, 1, 1), 0, 0, false);
+	Pass(Texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 256, 1, 1), 0, 0, false);
+	struct stat info {};
+	for (const char* name: {"/p7_00_c0.bmp", "/p7_01_c0.bmp"}) {
+		PSM_CHECK(::stat((dir + name).c_str(), &info) == 0 && info.st_size > 54);
+	}
+	GetCounters().presents.store(8, std::memory_order_relaxed); // the next frame is not armed
+	PSM_CHECK(!DumpArmed());
+	Pass(Texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 256, 1, 1), 0, 0, false);
+	PSM_CHECK(::stat((dir + "/p8_00_c0.bmp").c_str(), &info) != 0);
+	setenv("KYTY_DUMP_DIR", Folder().c_str(), 1);
+}
+
 PSM_TEST_MAIN()
