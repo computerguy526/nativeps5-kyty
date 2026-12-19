@@ -343,6 +343,16 @@ uint32_t CanonicalStorageSwizzle(uint32_t swizzle, Prospero::BufferFormat format
 	return ShaderImageIdentitySwizzle;
 }
 
+// Reads the format's channels in order, a missing Y or Z as 0 and a missing W as 1.
+uint32_t FormatFillSwizzle(Prospero::BufferFormat format) {
+	switch (Format::GetFormatInfo(format).component_count) {
+		case 1: return DstSel(4, 0, 0, 1);
+		case 2: return DstSel(4, 5, 0, 1);
+		case 3: return DstSel(4, 5, 6, 1);
+		default: return ShaderImageIdentitySwizzle;
+	}
+}
+
 Prospero::BufferFormat ImageConversionFormat(Prospero::BufferFormat format) {
 	return Prospero::RemapTextureFormat(format) != format ? format
 	                                                      : Prospero::BufferFormat::kInvalid;
@@ -1302,8 +1312,12 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		    !(format == Prospero::BufferFormat::k8Srgb && Prospero::Srgb8ViewActive());
 		image.conversion_format =
 		    depth_bits || srgb_decode ? format : ImageConversionFormat(format);
-		if (storage || image.conversion_format != Prospero::BufferFormat::kInvalid) {
-			image.shader_swizzle = DescriptorImageSwizzle(descriptor);
+		// An unconverted storage view applies its swizzle only to stores, which drop the channels
+		// its format lacks, so a swizzle that only fills those is the identity (upstream 0a87c6cf8).
+		const auto swizzle = DescriptorImageSwizzle(descriptor);
+		if (image.conversion_format != Prospero::BufferFormat::kInvalid ||
+		    (storage && swizzle != FormatFillSwizzle(format))) {
+			image.shader_swizzle = swizzle;
 		}
 		if (storage && GetCodegenOptions().storage_swizzle_canon &&
 		    image.conversion_format == Prospero::BufferFormat::kInvalid) {

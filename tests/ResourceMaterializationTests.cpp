@@ -1226,6 +1226,60 @@ void TestRawSmallSintStorage() {
   SetCodegenOptions(saved);
 }
 
+// A storage swizzle that fills only the channels an unconverted format lacks becomes the identity
+// (upstream 0a87c6cf8, adapted to this harness).
+void TestStorageFillSwizzle() {
+  using namespace Libs::Graphics::ShaderRecompiler;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::DstSel;
+  using Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  using Libs::Graphics::Prospero::ImageType;
+  using Libs::Graphics::Prospero::TextureNumericClass;
+  using Libs::Graphics::Prospero::TileMode;
+  const auto saved = GetCodegenOptions();
+  auto options = saved;
+  options.storage_swizzle_canon = false;
+  SetCodegenOptions(options);
+  const auto x001 = DstSel(4, 0, 0, 1), xyz1 = DstSel(4, 5, 6, 1);
+  struct Case { F format; TextureNumericClass numeric; uint32_t swizzle; uint32_t expected; };
+  for (const auto test : {Case{F::k8UNorm, TextureNumericClass::Float, x001, ShaderImageIdentitySwizzle},
+                          Case{F::k8_8UNorm, TextureNumericClass::Float, DstSel(4, 5, 0, 1), ShaderImageIdentitySwizzle},
+                          Case{F::k8_8UNorm, TextureNumericClass::Float, x001, x001},
+                          Case{F::k8_8_8_8UNorm, TextureNumericClass::Float, xyz1, xyz1}}) {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    AddValueBlock(program);
+    DescriptorSource source;
+    source.dword_count = 8;
+    const uint32_t words[8] = {
+        0x0120fc00u, static_cast<uint32_t>(test.format) << 20u | 0xc0000000u, 0x007fc07fu,
+        static_cast<uint32_t>(ImageType::kColor2D) << 28u |
+            static_cast<uint32_t>(TileMode::kRenderTarget) << 20u | test.swizzle,
+        0u, 0u, 0u, 0u};
+    for (uint32_t i = 0; i < 8; i++) {
+      source.dwords[i] = Value(words[i]);
+    }
+    program.descriptor_sources.push_back(source);
+    program.info.images.push_back({.source = 0,
+                                   .resource_class = ImageResourceClass::Storage,
+                                   .numeric_class = test.numeric,
+                                   .dimension = ImageDimension::Dim2D,
+                                   .written = true});
+    auto plan = ExtractResourcePlan(program);
+    const SrtRuntime runtime{};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              specialization.images.size() == 1 &&
+              specialization.images[0].shader_swizzle == test.expected,
+          "a storage swizzle was dropped where it stores a channel, or kept where it only fills");
+  }
+  SetCodegenOptions(saved);
+}
+
 } // namespace
 
 namespace Common {
@@ -1254,6 +1308,7 @@ int main() {
   TestMultisampleDepthReadAsSingleSample();
   TestNullBufferShare();
   TestRawSmallSintStorage();
+  TestStorageFillSwizzle();
   for (const bool image_reach : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(image_reach);
   TestWorkgroupDividedImageKeys();
   std::puts("ResourceMaterializationTests: all cases passed");
