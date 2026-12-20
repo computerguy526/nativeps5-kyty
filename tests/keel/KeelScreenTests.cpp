@@ -77,6 +77,10 @@ int main() {
 		p = PlaceRect(u, 1920, 1080, 33, Corner::TopLeft, 3);   CHECK(p.rect == (Rect {498, 28, 498, 280}));
 		p = PlaceRect(u, 1920, 1080, 33, Corner::TopLeft, 4);   CHECK(p.rect == (Rect {498, 336, 498, 280}));
 		p = PlaceRect(u, 1920, 1080, 33, Corner::TopLeft, 9);   CHECK(p.rect == (Rect {0, 28, 498, 280})); // wraps over the columns
+		// a lone window keeps the place it asked for (NPS5_WINDOW_SCREEN=1:center put it top-left); later windows stack
+		p = PlaceRect(u, 1920, 1080, 33, Corner::Center, 0);    CHECK(p.rect == (Rect {507, 332, 498, 280}) && p.slot == 0);
+		p = PlaceRect(u, 1920, 1080, 33, Corner::BottomRight, 0); CHECK(p.rect == (Rect {1014, 665, 498, 280}));
+		p = PlaceRect(u, 1920, 1080, 33, Corner::Center, 1);    CHECK(p.rect == (Rect {0, 336, 498, 280}));
 		// 100 %: height bound wins for a 16:10 area (bound 1512x945 contains 1680 wide? 1512*1080/1920=850 < 945: width bound)
 		p = PlaceRect(u, 1920, 1080, 100, Corner::Center, -1);
 		CHECK(p.rect == (Rect {0, 47, 1512, 850}));

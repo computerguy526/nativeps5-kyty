@@ -1551,8 +1551,10 @@ void PlaceWindow(SDL_Window* window, int w, int h) {
 		x = left ? usable.x : usable.x + usable.w - ww;
 		y = top ? usable.y + title_bar : usable.y + usable.h - wh;
 	}
-	if (const int slot = TakeWindowSlot(); slot >= 0) {
-		g_window_slot   = slot;
+	if (const int slot = TakeWindowSlot(); slot >= 0) g_window_slot = slot;
+	// the first window (slot 0) keeps the corner or centre it asked for; the grid is for a second
+	// window onward
+	if (const int slot = g_window_slot; slot > 0 || (slot == 0 && corner == 't')) {
 		const int pitch = wh + title_bar;
 		const int rows  = std::max(1, usable.h / pitch);
 		const int cols  = std::max(1, usable.w / ww);

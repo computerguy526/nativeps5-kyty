@@ -125,7 +125,9 @@ inline Placement PlaceRect(const Rect& usable, int w, int h, long percent, Corne
 		x = left ? usable.x : usable.x + usable.w - ww;
 		y = top ? usable.y + title_bar : usable.y + usable.h - wh;
 	}
-	if (slot >= 0) {
+	// the first window (slot 0) keeps the corner or centre it asked for; the grid is for a second
+	// window onward (and for the default top-left, where slot 0 is the same spot)
+	if (slot > 0 || (slot == 0 && corner == Corner::TopLeft)) {
 		const int pitch = wh + title_bar;
 		const int rows  = std::max(1, usable.h / pitch);
 		const int cols  = std::max(1, usable.w / ww);
