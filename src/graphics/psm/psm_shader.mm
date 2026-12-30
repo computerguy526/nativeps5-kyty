@@ -80,6 +80,7 @@ struct State {
 	std::unordered_map<std::string, id<MTLLibrary>>             libraries; // by text hash
 	std::unordered_map<const ShaderModule*, std::string>        texts; // (library_mutex) for LinkFunctions and VariantFunctions: those the store has not
 	std::string                                                 compiler;  // of prebuilt libraries
+	std::string                                                 safe_compiler; // m0 variant of compiler
 	bool                     stop = false;
 	std::atomic<uint64_t>    requested {0}, ready {0}, failed {0}, disk_hits {0}, convert_ns {0}, library_ns {0};
 };
@@ -190,15 +191,19 @@ uint64_t RecordModuleKey(const Cache::ShaderRecord& record, uint32_t asked) {
 }
 
 // A library of this text: one this process has, one built ahead of time, or from source.
-id<MTLLibrary> MakeLibrary(const std::string& msl, const Cache::TextHash& hash, NSError** error) {
-	auto&      s    = S();
-	const auto name = hash.Empty() ? std::string() : hash.Hex();
+id<MTLLibrary> MakeLibrary(const std::string& msl, const Cache::TextHash& hash, NSError** error,
+                           bool safe_math = false) {
+	auto&      s        = S();
+	const auto math     = safe_math ? MTLMathModeSafe : static_cast<MTLMathMode>(s.math);
+	const bool use_safe = math == MTLMathModeSafe && s.math != 0;
+	const auto name     = hash.Empty() ? std::string() : (use_safe ? hash.Hex() + "-m0" : hash.Hex());
 	if (!name.empty()) {
 		{
 			std::scoped_lock lock(s.library_mutex);
 			if (const auto it = s.libraries.find(name); it != s.libraries.end()) return it->second;
 		}
-		if (const auto path = Cache::GetStore().Metallib(hash, s.compiler); !path.empty()) {
+		const auto& compiler = use_safe ? s.safe_compiler : s.compiler;
+		if (const auto path = Cache::GetStore().Metallib(hash, compiler); !path.empty()) {
 			NSError*       ignored = nil;
 			id<MTLLibrary> library = [s.device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&ignored];
 			if (library != nil) {
@@ -210,7 +215,7 @@ id<MTLLibrary> MakeLibrary(const std::string& msl, const Cache::TextHash& hash, 
 	}
 	MTLCompileOptions* options = [MTLCompileOptions new];
 	options.languageVersion    = MTLLanguageVersion3_2;
-	options.mathMode           = static_cast<MTLMathMode>(s.math);
+	options.mathMode           = math;
 	options.preserveInvariance = YES;
 	NSString*      source      = [[NSString alloc] initWithBytes:msl.data() length:msl.size() encoding:NSUTF8StringEncoding];
 	id<MTLLibrary> library     = [s.device newLibraryWithSource:source options:options error:error];
@@ -291,7 +296,7 @@ bool Build(const std::shared_ptr<Job>& queued) {
 			id<MTLLibrary> library  = nil;
 			bool fault = false; // (tests)
 			for (uint32_t n = s.faults.load(); n != 0 && !fault;) fault = s.faults.compare_exchange_weak(n, n - 1);
-			if (!fault) library = MakeLibrary(msl, m.text, &ns_error);
+			if (!fault) library = MakeLibrary(msl, m.text, &ns_error, m.safe_math);
 			if (library == nil) {
 				error = std::string("msl: ") + (ns_error != nil ? ns_error.localizedDescription.UTF8String : "?");
 				// The compiler's own messages name the source: those errors are the shader's.
@@ -418,7 +423,9 @@ void InitShaders(id<MTLDevice> device, const std::string& cache_dir) {
 	@autoreleasepool {
 		// Libraries built ahead of time are for one OS version's Metal and one set of options.
 		const auto os = NSProcessInfo.processInfo.operatingSystemVersion;
-		s.compiler = "m" + std::to_string(s.math) + "-os" + std::to_string(os.majorVersion) + "." + std::to_string(os.minorVersion);
+		const auto os_tag = "-os" + std::to_string(os.majorVersion) + "." + std::to_string(os.minorVersion);
+		s.compiler      = "m" + std::to_string(s.math) + os_tag;
+		s.safe_compiler = "m0" + os_tag;
 	}
 	device.shouldMaximizeConcurrentCompilation = YES;
 }
@@ -506,8 +513,9 @@ ShaderModule* GetShaderModule(std::span<const uint32_t> spirv, ShaderType stage,
 			entry->spirv  = id;
 			entry->live   = true;
 			first         = base == nullptr; // (else: once it is known whether the text is the same)
-			entry->stage = stage;
-			entry->flags = flags;
+			entry->stage     = stage;
+			entry->flags     = flags;
+			entry->safe_math = ShaderSafeMath(guest_hash);
 			s.requested++;
 			if (ShaderDenied(guest_hash)) {
 				entry->error = "on the deny list";
@@ -614,8 +622,9 @@ ShaderModule* PrepareShaderModule(const Cache::ShaderRecord& record, std::span<c
 	module->record = record;
 	module->spirv  = have ? stored->spirv : id;
 	module->text   = have ? stored->text : Cache::TextHash {};
-	module->ahead  = true;
-	module->kept   = keep;
+	module->ahead     = true;
+	module->kept      = keep;
+	module->safe_math = ShaderSafeMath(record.program);
 	auto job      = std::make_shared<Job>();
 	job->module    = module.get();
 	job->missing   = record.missing;
@@ -648,7 +657,7 @@ id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fr
 	std::string msl = TextOf(*mesh);
 	if (msl.empty() || !MslFitMesh(msl, fragment != nullptr ? fragment->refl.input_locations : 0u)) return nil;
 	NSError*        error    = nil;
-	id<MTLFunction> function = [MakeLibrary(msl, {}, &error) newFunctionWithName:@"main0"];
+	id<MTLFunction> function = [MakeLibrary(msl, {}, &error, mesh->safe_math) newFunctionWithName:@"main0"];
 	static std::atomic<uint32_t> logged {0};
 	if (logged.fetch_add(1) < 8) {
 		std::fprintf(stderr, "[psm] mesh shader %s puts out more than Metal takes: less of it%s%.300s\n", KeyName(*mesh).c_str(),
@@ -685,9 +694,9 @@ LinkedFunctions VariantFunctions(const ShaderModule* vertex, const ShaderModule*
 	}
 	@autoreleasepool {
 		if (fits && mesh) {
-			out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
-		} else if (fits) out.vertex = [MakeLibrary(vs, {}, &error) newFunctionWithName:@"main0"];
-		if (out.vertex != nil) out.fragment = [MakeLibrary(fs, {}, &error) newFunctionWithName:@"main0"];
+			out.fragment = [MakeLibrary(fs, {}, &error, fragment->safe_math) newFunctionWithName:@"main0"];
+		} else if (fits) out.vertex = [MakeLibrary(vs, {}, &error, vertex->safe_math) newFunctionWithName:@"main0"];
+		if (out.vertex != nil) out.fragment = [MakeLibrary(fs, {}, &error, fragment->safe_math) newFunctionWithName:@"main0"];
 	}
 	static std::atomic<uint32_t> logged {0};
 	if (out.fragment == nil && logged.fetch_add(1) < 16) {
@@ -711,17 +720,17 @@ LinkedFunctions LinkFunctions(const ShaderModule* vertex, const ShaderModule* fr
 	}
 	LinkedFunctions out;
 	@autoreleasepool {
-		const auto make = [](const std::string& msl) -> id<MTLFunction> {
+		const auto make = [](const std::string& msl, bool safe_math) -> id<MTLFunction> {
 			NSError*       error   = nil;
-			id<MTLLibrary> library = MakeLibrary(msl, {}, &error);
+			id<MTLLibrary> library = MakeLibrary(msl, {}, &error, safe_math);
 			if (library == nil) {
 				static std::atomic<uint32_t> logged {0};
 				if (logged.fetch_add(1) < 8) std::fprintf(stderr, "[psm] link: %.400s\n", error != nil ? error.localizedDescription.UTF8String : "?");
 			}
 			return [library newFunctionWithName:@"main0"];
 		};
-		out.vertex = make(vs);
-		if (out.vertex != nil) out.fragment = make(fs);
+		out.vertex = make(vs, vertex->safe_math);
+		if (out.vertex != nil) out.fragment = make(fs, fragment->safe_math);
 	}
 	if (out.fragment == nil) return {};
 	static std::atomic<uint64_t> pipelines {0}, slots[2], components[2];
@@ -744,7 +753,7 @@ id<MTLFunction> AdaptFragmentFunction(const ShaderModule* fragment, const uint32
 	id<MTLFunction> fn = nil;
 	@autoreleasepool {
 		NSError*       error   = nil;
-		id<MTLLibrary> library = MakeLibrary(fs, Cache::HashText(fs), &error);
+		id<MTLLibrary> library = MakeLibrary(fs, Cache::HashText(fs), &error, fragment->safe_math);
 		if (library == nil) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1) < 16) {
@@ -765,6 +774,23 @@ uint64_t StoredTextBytes(const Cache::ShaderRecord& record) {
 	const auto     found = FindText(record, flags, 0);
 	return found.has_value() ? Cache::GetStore().TextBytes(found->text) : 0;
 }
+
+namespace {
+void AppendHashFile(const char* path, std::vector<uint64_t>& hashes) {
+	if (path == nullptr || *path == 0) return;
+	std::ifstream in(path);
+	std::string   line;
+	while (std::getline(in, line)) {
+		const auto comment = line.find('#');
+		if (comment != std::string::npos) line.resize(comment);
+		const auto begin = line.find_first_not_of(" \t\r\n");
+		if (begin == std::string::npos) continue;
+		char*      end  = nullptr;
+		const auto hash = std::strtoull(line.c_str() + begin, &end, 16);
+		if (end != line.c_str() + begin) hashes.push_back(hash);
+	}
+}
+} // namespace
 
 bool ShaderDenied(uint64_t guest_hash) {
 	static const std::vector<uint64_t> list = [] {
@@ -790,6 +816,18 @@ bool ShaderDenied(uint64_t guest_hash) {
 	// Guard::Denied: the shaders that were in flight at a GPU stall or error of an earlier run.
 	return guest_hash != 0 &&
 	       (std::ranges::find(list, guest_hash) != list.end() || Guard::Denied(guest_hash));
+}
+
+bool ShaderSafeMath(uint64_t guest_hash) {
+	static const std::vector<uint64_t> list = [] {
+		// 8a83497a293619d2 (pixel): sky/sun-glare shader emits NaNs under MTLMathModeRelaxed (black column).
+		std::vector<uint64_t> hashes {0x8a83497a293619d2ull};
+		AppendHashFile(std::getenv("KYTY_FAST_MATH_DENY"), hashes);
+		std::sort(hashes.begin(), hashes.end());
+		hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+		return hashes;
+	}();
+	return guest_hash != 0 && std::binary_search(list.begin(), list.end(), guest_hash);
 }
 
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms) {

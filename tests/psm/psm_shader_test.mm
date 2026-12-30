@@ -459,6 +459,8 @@ static void RetryTest() {
 	const auto after = GetShaderCounters();
 	// The deny list: refused at once, by guest hash.
 	CHECK(ShaderDenied(0x4a8a48db9945ef24ull) && !ShaderDenied(0x4a8a48db9945ef25ull) && !ShaderDenied(0));
+	// Safe-math list: known relaxed-math NaN shaders keep MTLMathModeSafe.
+	CHECK(ShaderSafeMath(0x8a83497a293619d2ull) && !ShaderSafeMath(0x8a83497a293619d3ull) && !ShaderSafeMath(0));
 	CHECK(GetShaderModule(SumFrag, ShaderType::Pixel, 24, 0, true, 0, 0x4a8a48db9945ef24ull)->state ==
 	      ShaderState::Failed);
 	CHECK(GetShaderModule(SumFrag, ShaderType::Pixel, 25, 0, true, 0, 0x1234)->state == ShaderState::Ready);

@@ -36,6 +36,7 @@ struct ShaderModule {
 	bool                     ahead = false; // made by PrepareShaderModule
 	bool                     kept  = false; // (then:) it stays in memory
 	bool                     parked = false; // not in memory (ParkShaderModules) until it is asked for
+	bool                     safe_math = false; // MTLMathModeSafe even when NPS5_PSM_MATH > 0
 	mutable std::atomic<bool> warm {false};  // its kernel is in Metal's cache on disk
 	ShaderType              stage = ShaderType::Unknown;
 	uint32_t                 flags = 0;
@@ -113,6 +114,10 @@ id<MTLFunction> FitMeshFunction(const ShaderModule* mesh, const ShaderModule* fr
 // Guest shaders that are never run (Failed at once): those known to hang the GPU, and
 // NPS5_PSM_SHADER_DENY=<hash>[,<hash>...] (hexadecimal; "none" first: without the built-in ones).
 [[nodiscard]] bool ShaderDenied(uint64_t guest_hash);
+
+// Guest shaders compiled with MTLMathModeSafe even when NPS5_PSM_MATH > 0: known NaN/precision
+// cases and KYTY_FAST_MATH_DENY hashes.
+[[nodiscard]] bool ShaderSafeMath(uint64_t guest_hash);
 
 // Tests: the next `builds` library builds fail as a lost compiler connection does.
 void SetShaderFaultsForTest(uint32_t builds, uint32_t retry_ms);
